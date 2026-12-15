@@ -3,7 +3,7 @@
   "date": "2026-12-15",
   "title": "Day 1: Clean-Room M0 (5/5) & Full M1 (4/4) PE64 Loader, .pdata ISA Rewriter, and Win64/GDK HLE Boot Tracer",
   "plain_title": "Day 1: Foundation & game-code loader complete (M0 + M1 4/4)",
-  "stage": "M1 (4/4 complete) -> M2",
+  "stage": "M2 Part 1 (3/4 gates)",
   "brand": "ReXS",
   "summary": "Bootstrapped the standalone clean-room ReXS workspace (M0 5/5 complete) and completed all four M1 gates (4/4): lossless 5-domain FlightRecorder (rows_lost == 0), PE32+ base relocations + static TLS (M1-G2), section-bounded eager .pdata AMD-ISA decoder/rewriter + read-only rexs-inspect recon across 299,257 functions / 22.48M instructions (M1-G3), and the new rexs-hle Win64/GDK API-Set resolver, stateful XMem/XSystem/XAsync/DStorage/DXGI/D3D12 boot shims, and end-to-end tracer reaching RHI device & command-queue creation (M1-G4).",
   "plain_summary": "We kicked off the clean-room ReXS project from a fresh repository, locked in automated safety and license checks across Windows and Linux, and completed all four loader, CPU instruction translation, and Windows/console API translation milestones needed to initialize a graphics device and command queue safely.",
@@ -11,11 +11,11 @@
     "Completed M0 (5/5): automated clean-room policy, permissive license enforcement, dual-OS CI, and private GitLab backup mirror.",
     "Completed M1-G1 & M1-G2: bounds-checked PE32+ header/section/import mapper, base relocations, and per-thread static TLS slot allocator.",
     "Completed M1-G3: eager .pdata AMD-ISA rewriter (clzero, extrq, insertq, monitorx, mwaitx) verified on a real 120 MB PE64 binary (299,257 functions, 22,485,869 decoded instructions, 21 AMD-ISA sites, 0 unhandled #UD traps).",
-    "Completed M1-G4: added clean-room rexs-hle crate with Windows API-Set + Xbox GDK import resolution (90.6% coverage across 68 DLLs / 587 symbols on real recon), stateful XMem/XSystem/XAsync/DStorage/D3D12 boot shims bridged to rexs-rhi, and lossless FlightRecorder telemetry (rows_lost == 0)."
+    "Completed M1-G4: added clean-room rexs-hle crate with Windows API-Set + Xbox GDK import resolution (90.6% coverage across 68 DLLs / 587 symbols on real recon), stateful XMem/XSystem/XAsync/DStorage/D3D12 boot shims bridged to rexs-rhi, and lossless FlightRecorder telemetry (rows_lost == 0).",
+    "Completed M2 Part 1 (M2-G2 & M2-G3): built the sparse 48-bit 2-level 64 KiB GPU VA page table (O(1) translate, host-shared dirty tracking), 4 KiB small-texture pool (84.38% alignment waste reduction across 100 small textures), fence-gated adaptive placed-resource reuse, capped directional DMA readbacks, and 3 deterministic 64x64 RGBA8 ReferenceRhiDevice draw oracles wired into FlightRecorder (rows_lost == 0)."
   ],
   "plain_next_focus": [
-    "Bring up live Vulkan 1.3/1.4 and Direct3D 12 hardware device creation, bindless descriptor indexing, and timeline semaphore submission (M2-G2).",
-    "Build the 2-level 64 KiB GPU virtual address page table and typed SSA shader compiler pipeline (M2-G3)."
+    "Bring up live Vulkan 1.3/1.4 and Direct3D 12 hardware device creation, bindless descriptor indexing, and typed SSA shader lowering in M2 Part 2 (M2-G4)."
   ],
   "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"],
   "commits": [
@@ -100,6 +100,18 @@
       "title": "M1-G3/G4: Section-bounded .pdata table parser & clean-room rexs-hle runtime",
       "detail": "Replaced fixed 262k .pdata entry cap with section-bounds validation + 4M OOM guard (verified >300k synthetic entries and 299,257 real PE64 functions), added crates/rexs-hle (API-Set/GDK classifier, XMem/XSystem/XAsync/DStorage/DXGI/D3D12 shims bridged to rexs-rhi::GraphicsDevice, and lossless audit_imports), and passed end-to-end m1_boot_tracer integration test with rows_lost == 0.",
       "artifact": "crates/rexs-hle/tests/m1_boot_tracer.rs"
+    },
+    {
+      "subsystem": "RHI",
+      "title": "M2-G2: 2-level 64 KiB GPU VA page table, 4 KiB small-texture pool & bounded adaptive reuse",
+      "detail": "Implemented sparse 48-bit 2-level 64 KiB GPU VA page table with O(1) translation and HostMappedDynamic-only dirty coalescing (gpu_va.rs), 4 KiB small-texture pool cutting alignment waste by 84.38% across 100 small textures, fence-epoch gated LRU reuse driven smoothly by AdaptiveVramController headroom/pressure, and directional DMA upload + per-frame readback cap enforcement (allocator.rs).",
+      "artifact": "crates/rexs-rhi/src/allocator.rs"
+    },
+    {
+      "subsystem": "RHI",
+      "title": "M2-G3: Clean-room RHI command IR, ReferenceRhiDevice software rasterizer & hash gates",
+      "detail": "Defined CommandOp IR (ClearColor, SetPipeline, DrawIndexedTriangle, DrawTexturedQuad, Barrier), deterministic pure-Rust ReferenceRhiDevice implementing GraphicsDevice with exact integer/fixed-point rasterization, and FNV-1a / SHA-256 visual hash-gate verification across 3 canonical 64x64 RGBA8 scenes plus m2_rhi_oracle_telemetry trace (rows_lost == 0).",
+      "artifact": "progress/traces/m2-rhi-oracle-telemetry.json"
     }
   ],
   "verified": [
@@ -128,7 +140,6 @@
     "Hardware Vulkan 1.3/1.4 and D3D12 device backends are trait/capability prototypes only (M2); real hardware FPS and frametime metrics remain Not yet measured."
   ],
   "next_day_focus": [
-    "Begin M2-G2 live Vulkan 1.3/1.4 + D3D12 reference oracle backend bring-up (bindless descriptor indexing, BDA, 128 B push-constant spill, timeline semaphores).",
-    "Implement M2-G3 2-level 64 KiB GPU VA page table and typed SSA shader compiler pipeline."
+    "Begin M2 Part 2 (M2-G4): live Vulkan 1.3/1.4 + D3D12 hardware device bring-up (bindless descriptor indexing, BDA, 128 B push-constant spill, timeline semaphores), typed SSA shader lowering, and SSIM >= 0.995 parity vs ReferenceRhiDevice."
   ]
 }

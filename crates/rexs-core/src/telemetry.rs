@@ -208,6 +208,12 @@ pub struct MemoryTelemetry {
     pub small_tex_saved_alignment_bytes: u64,
     pub placed_reuse_hits: u64,
     pub placed_reuse_misses: u64,
+    pub va_mapped_pages: u64,
+    pub va_map_ops: u64,
+    pub va_unmap_ops: u64,
+    pub va_fault_count: u64,
+    pub va_dirty_flushes: u64,
+    pub va_dirty_pages_flushed: u64,
     pub vram_budget_bytes: u64,
     pub vram_usage_bytes: u64,
     pub vram_headroom_bytes: u64,
@@ -230,6 +236,12 @@ impl Default for MemoryTelemetry {
             small_tex_saved_alignment_bytes: 0,
             placed_reuse_hits: 0,
             placed_reuse_misses: 0,
+            va_mapped_pages: 0,
+            va_map_ops: 0,
+            va_unmap_ops: 0,
+            va_fault_count: 0,
+            va_dirty_flushes: 0,
+            va_dirty_pages_flushed: 0,
             vram_budget_bytes: 0,
             vram_usage_bytes: 0,
             vram_headroom_bytes: 0,
@@ -673,6 +685,28 @@ impl TelemetrySnapshot {
             out,
             "    \"placed_reuse_misses\": {},",
             self.memory.placed_reuse_misses
+        );
+        let _ = writeln!(
+            out,
+            "    \"va_mapped_pages\": {},",
+            self.memory.va_mapped_pages
+        );
+        let _ = writeln!(out, "    \"va_map_ops\": {},", self.memory.va_map_ops);
+        let _ = writeln!(out, "    \"va_unmap_ops\": {},", self.memory.va_unmap_ops);
+        let _ = writeln!(
+            out,
+            "    \"va_fault_count\": {},",
+            self.memory.va_fault_count
+        );
+        let _ = writeln!(
+            out,
+            "    \"va_dirty_flushes\": {},",
+            self.memory.va_dirty_flushes
+        );
+        let _ = writeln!(
+            out,
+            "    \"va_dirty_pages_flushed\": {},",
+            self.memory.va_dirty_pages_flushed
         );
         let _ = writeln!(
             out,
@@ -1435,6 +1469,95 @@ impl FlightRecorder {
         state.memory.vram_headroom_bytes = budget_bytes.saturating_sub(usage_bytes);
         state.memory.pressure_0_1 = pressure_0_1.clamp(0.0, 1.0);
         state.memory.reported_budget_clamp_ratio = clamp_ratio.clamp(0.0, 1.0);
+    }
+
+    /// Records a 2-level 64 KiB GPU VA page-table map operation and span.
+    pub fn record_va_map(
+        &self,
+        base_va: u64,
+        page_count: u64,
+        class: TelemetryMemoryClass,
+        resource_id: u64,
+        duration_us: u64,
+    ) {
+        let mut state = self.lock_state();
+        state.memory.va_map_ops = state.memory.va_map_ops.saturating_add(1);
+        state.memory.va_mapped_pages = state.memory.va_mapped_pages.saturating_add(page_count);
+        let mut fields = BTreeMap::new();
+        fields.insert("base_va".to_owned(), TelemetryValue::U64(base_va));
+        fields.insert("page_count".to_owned(), TelemetryValue::U64(page_count));
+        fields.insert(
+            "memory_class".to_owned(),
+            TelemetryValue::Str(class.as_str().to_owned()),
+        );
+        fields.insert("resource_id".to_owned(), TelemetryValue::U64(resource_id));
+        self.push_event_locked(
+            &mut state,
+            SubsystemDomain::Memory,
+            "va.map",
+            Some(duration_us),
+            format!(
+                "Mapped {page_count} x 64 KiB VA pages at 0x{base_va:012x} ({})",
+                class.as_str()
+            ),
+            fields,
+        );
+    }
+
+    /// Records a 2-level 64 KiB GPU VA page-table unmap operation and span.
+    pub fn record_va_unmap(&self, base_va: u64, page_count: u64, duration_us: u64) {
+        let mut state = self.lock_state();
+        state.memory.va_unmap_ops = state.memory.va_unmap_ops.saturating_add(1);
+        state.memory.va_mapped_pages = state.memory.va_mapped_pages.saturating_sub(page_count);
+        let mut fields = BTreeMap::new();
+        fields.insert("base_va".to_owned(), TelemetryValue::U64(base_va));
+        fields.insert("page_count".to_owned(), TelemetryValue::U64(page_count));
+        self.push_event_locked(
+            &mut state,
+            SubsystemDomain::Memory,
+            "va.unmap",
+            Some(duration_us),
+            format!("Unmapped {page_count} x 64 KiB VA pages at 0x{base_va:012x}"),
+            fields,
+        );
+    }
+
+    /// Records an unmapped or out-of-range GPU VA page fault event.
+    pub fn record_va_fault(&self, gpu_va: u64, reason: &str) {
+        let mut state = self.lock_state();
+        state.memory.va_fault_count = state.memory.va_fault_count.saturating_add(1);
+        let mut fields = BTreeMap::new();
+        fields.insert("gpu_va".to_owned(), TelemetryValue::U64(gpu_va));
+        fields.insert("reason".to_owned(), TelemetryValue::Str(reason.to_owned()));
+        self.push_event_locked(
+            &mut state,
+            SubsystemDomain::Memory,
+            "va.fault",
+            None,
+            format!("GPU VA fault at 0x{gpu_va:012x}: {reason}"),
+            fields,
+        );
+    }
+
+    /// Records a single-pass dirty-page flush for `HostMappedDynamic` / host-shared VA pages.
+    pub fn record_va_dirty_flush(&self, span_count: u64, page_count: u64, duration_us: u64) {
+        let mut state = self.lock_state();
+        state.memory.va_dirty_flushes = state.memory.va_dirty_flushes.saturating_add(1);
+        state.memory.va_dirty_pages_flushed = state
+            .memory
+            .va_dirty_pages_flushed
+            .saturating_add(page_count);
+        let mut fields = BTreeMap::new();
+        fields.insert("span_count".to_owned(), TelemetryValue::U64(span_count));
+        fields.insert("page_count".to_owned(), TelemetryValue::U64(page_count));
+        self.push_event_locked(
+            &mut state,
+            SubsystemDomain::Memory,
+            "va.dirty_flush",
+            Some(duration_us),
+            format!("Flushed {page_count} dirty host-shared VA pages across {span_count} coalesced span(s)"),
+            fields,
+        );
     }
 
     // ---- Domain (c): RHI & Frame Pacing ----

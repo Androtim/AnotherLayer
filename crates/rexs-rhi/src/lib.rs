@@ -1,5 +1,29 @@
 //! Thin clean-room RHI trait definitions (Vulkan 1.3/1.4 + D3D12),
-//! directional memory ownership classes, and closed-loop adaptive VRAM control.
+//! directional memory ownership classes, 2-level 64 KiB GPU VA page table,
+//! 4 KiB small-texture pool + bounded reuse allocator, deterministic
+//! reference draw oracles, and closed-loop adaptive VRAM control.
+
+pub mod allocator;
+pub mod gpu_va;
+pub mod oracle;
+
+pub use allocator::{
+    AllocatorConfig, DmaBufferHandle, DmaTransferReceipt, GpuResourceAllocator,
+    PlacedResourceHandle, PlacedReuseKey, SmallTexSlabSize, SmallTextureAlloc, SmallTexturePool,
+    DEFAULT_PER_FRAME_READBACK_CAP_BYTES, DEFAULT_REUSE_CACHE_CEILING_BYTES, SMALL_TEX_BLOCK_BYTES,
+    SMALL_TEX_MAX_BYTES, STANDARD_TEXTURE_PLACEMENT_BYTES,
+};
+pub use gpu_va::{
+    DirtyPageSpan, GpuVaPageTable, PageFlags, PageMapping, VaTranslation, GPU_PAGE_MASK,
+    GPU_PAGE_SHIFT, GPU_PAGE_SIZE, GPU_VA_BITS, GPU_VA_LIMIT, L1_BITS, L1_ENTRY_COUNT, L2_BITS,
+    L2_ENTRY_COUNT,
+};
+pub use oracle::{
+    build_oracle_clear_color, build_oracle_gradient_triangle, fnv1a_64,
+    init_reference_queue_and_fence, run_all_m2_oracles, sha256, sha256_hex, CommandList, CommandOp,
+    CullMode, OracleFrameOutput, OraclePipelineDesc, OracleTextureHandle, OracleVertex,
+    ReferenceRhiDevice, ResourceState, ScissorRect, ViewportRect, WindingOrder, ORACLE_TARGET_SIZE,
+};
 
 use rexs_core::{ErrorKind, RexsError};
 

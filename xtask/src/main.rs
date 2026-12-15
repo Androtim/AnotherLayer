@@ -434,6 +434,19 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
         );
     }
 
+    if let Some(val) = load_json(
+        root,
+        "progress/traces/m2-rhi-oracle-telemetry.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_m1_flight_trace(
+            &val,
+            "progress/traces/m2-rhi-oracle-telemetry.json",
+            &mut violations,
+        );
+    }
+
     if violations.is_empty() {
         Ok(checked)
     } else {

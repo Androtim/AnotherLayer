@@ -15,6 +15,8 @@
     entries: [],
     trace: null,
     flight: null,
+    flightM1: null,
+    flightM2: null,
     activeTick: 34,
   };
 
@@ -795,17 +797,21 @@
     }
 
     if (pill) {
-      pill.textContent = flight.rows_lost === 0 ? "0 lost log rows" : `${flight.rows_lost} lost rows`;
-      pill.className = `pill ${flight.rows_lost === 0 ? "pill-pass" : "pill-in_progress"}`;
+      const m1Lost = Number(STATE.flightM1?.rows_lost || 0);
+      const m2Lost = Number(STATE.flightM2?.rows_lost || 0);
+      const totalLost = m1Lost + m2Lost;
+      pill.textContent = totalLost === 0 ? "0 lost log rows" : `${totalLost} lost rows`;
+      pill.className = `pill ${totalLost === 0 ? "pill-pass" : "pill-in_progress"}`;
     }
     if (rawMeta) {
       rawMeta.textContent = `${flight.event_count || 0} recorded events · JSONL`;
     }
 
-    const ldr = flight.loader || {};
-    const mem = flight.memory || {};
-    const rhi = flight.rhi || {};
-    const hle = flight.hle || {};
+    const ldr = (STATE.flightM1 || flight).loader || {};
+    const mem = (STATE.flightM2 || flight).memory || {};
+    const rhi = (STATE.flightM2 || flight).rhi || {};
+    const hle = (STATE.flightM1 || flight).hle || {};
+    const checksums = (STATE.flightM2 || flight).hle?.visual_hash_checksums || hle.visual_hash_checksums || [];
 
     const subsystems = [
       {
@@ -822,20 +828,20 @@
         title: "Memory & DMA",
         badge: "Healthy",
         badgeClass: "pill-pass",
-        summary: `Using ${formatBytesMib(mem.vram_usage_bytes)} of ${formatBytesMib(mem.vram_budget_bytes)} budget, with ${mem.small_tex_pool_hits || 0} small-texture pool hits saving ${formatMibCompact(mem.small_tex_saved_alignment_bytes)}.`,
+        summary: `Using ${formatBytesMib(mem.vram_usage_bytes)} of ${formatBytesMib(mem.vram_budget_bytes)} budget, with ${mem.small_tex_pool_hits || 0} small-texture pool hits saving ${formatMibCompact(mem.small_tex_saved_alignment_bytes)} (${mem.va_mapped_pages || 0} VA pages mapped).`,
         metrics: [
           ["Placed reuse", `${mem.placed_reuse_hits || 0} hits`],
           ["Readback cap hits", `${mem.readback_cap_hits || 0}`],
         ],
       },
       {
-        title: "Frame Pacing",
-        badge: "Synthetic",
-        badgeClass: "pill-blue",
-        summary: `Recorded ${rhi.frame_count || 0} synthetic pacing steps averaging ${Number(rhi.mean_ms || 0).toFixed(2)} ms (${Number(rhi.p95_ms || 0).toFixed(2)} ms at p95) with ${rhi.fence_wait_stalls || 0} fence stalls.`,
+        title: "Draw Oracles & Pacing",
+        badge: checksums.length > 0 ? `${checksums.length} Hash Gates` : "Synthetic",
+        badgeClass: checksums.length > 0 ? "pill-pass" : "pill-blue",
+        summary: `Executed ${rhi.frame_count || 0} deterministic reference frames averaging ${Number(rhi.mean_ms || 0).toFixed(2)} ms (${Number(rhi.p95_ms || 0).toFixed(2)} ms at p95) with ${rhi.fence_wait_stalls || 0} fence stalls.`,
         metrics: [
-          ["1% low rate", `${Number(rhi.fps_1pct_low || 0).toFixed(1)}`],
-          ["PSO cache hits", `${rhi.pso_cache_hits || 0}/${(rhi.pso_cache_hits || 0) + (rhi.pso_cache_misses || 0)}`],
+          ["Visual gates", `${checksums.length} verified`],
+          ["PSO compiles", `${rhi.pso_shader_compiles || 0}`],
         ],
       },
       {
@@ -914,6 +920,26 @@
     rawGrid.appendChild(memBox);
     rawGrid.appendChild(hleBox);
     rawBody.appendChild(rawGrid);
+
+    if (checksums.length > 0) {
+      const hashBox = el("div");
+      hashBox.appendChild(el("h4", "tech-subhead", "Deterministic Visual Hash Gates"));
+      const hashScroll = el("div", "table-scroll");
+      const hashTable = el("table", "data-table mono");
+      hashTable.innerHTML = "<thead><tr><th>Scene</th><th class='num'>Frame</th><th>FNV-1a 64-bit</th></tr></thead>";
+      const hashTbody = el("tbody");
+      for (const chk of checksums) {
+        const tr = el("tr");
+        tr.appendChild(el("td", null, chk.label));
+        tr.appendChild(el("td", "num", chk.frame_index));
+        tr.appendChild(el("td", null, chk.fnv1a_64_hex));
+        hashTbody.appendChild(tr);
+      }
+      hashTable.appendChild(hashTbody);
+      hashScroll.appendChild(hashTable);
+      hashBox.appendChild(hashScroll);
+      rawBody.appendChild(hashBox);
+    }
 
     // Recent event stream
     if (Array.isArray(flight.recent_events) && flight.recent_events.length > 0) {
@@ -1011,12 +1037,13 @@
     switchRoute(window.location.hash || "#updates");
 
     try {
-      const [config, milestones, devlogIndex, trace, flight] = await Promise.all([
+      const [config, milestones, devlogIndex, trace, flightM1, flightM2] = await Promise.all([
         fetchJson("../progress/config.json"),
         fetchJson("../progress/milestones.json"),
         fetchJson("../progress/devlog/index.json"),
         fetchJson("../progress/traces/m0-adaptive-vram-trace.json"),
         fetchJson("../progress/traces/m1-loader-isa-telemetry.json").catch(() => null),
+        fetchJson("../progress/traces/m2-rhi-oracle-telemetry.json").catch(() => null),
       ]);
 
       const entryPayloads = await Promise.all(
@@ -1028,7 +1055,9 @@
       STATE.milestones = milestones;
       STATE.entries = entryPayloads;
       STATE.trace = trace;
-      STATE.flight = flight;
+      STATE.flightM1 = flightM1;
+      STATE.flightM2 = flightM2;
+      STATE.flight = flightM2 || flightM1;
 
       applyBranding();
       renderUpdatesView();

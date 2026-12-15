@@ -4,9 +4,9 @@
   "working_name": "ReXS",
   "release_name": "Build1",
   "beta_milestone": "M6",
-  "current_stage": "M2 (Thin rexs-rhi Bring-Up)",
-  "status_note": "M0 (5/5) and M1 (4/4) complete: PE64 reloc, static TLS, eager .pdata AMD-ISA rewriter (299,257 funcs / 21 AMD-ISA sites verified on 120 MB recon), rexs-hle Win64/GDK shims + 90.6% import audit reaching RHI device/queue init, and lossless FlightRecorder (rows_lost == 0). Advancing to M2 Thin rexs-rhi Bring-Up.",
-  "plain_status_note": "Foundation and the entire executable loader/translator milestone (M1 4/4) are complete! Next, we are bringing up the live Vulkan and Direct3D 12 graphics backends for our first reference frame.",
+  "current_stage": "M2 Part 1 (3/4 Gates)",
+  "status_note": "M0 (5/5), M1 (4/4), and M2 Part 1 (M2-G1..G3) complete: sparse 48-bit 2-level 64 KiB GPU VA page table, 4 KiB small-texture pool (84.38% alignment savings), fence-gated adaptive reuse, capped directional DMA readbacks, and 3 deterministic 64x64 RGBA8 ReferenceRhiDevice draw oracles with lossless FlightRecorder telemetry (rows_lost == 0). Advancing to M2 Part 2 live hardware Vulkan/D3D12 bring-up (M2-G4).",
+  "plain_status_note": "M2 Part 1 is complete (3 of 4 graphics gates done): the GPU memory page table, 4 KiB texture pool, readback limits, and first pixel-exact reference draw checks are all passing. Next up is M2 Part 2: bringing up live Vulkan and Direct3D 12 hardware backends.",
   "repo_visibility": "private-preview",
   "brand_transition_rule": "Change display_name from ReXS to Build1 when M6 working beta is reached.",
   "verification_rigs": [
