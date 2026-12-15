@@ -5,6 +5,7 @@ pub mod audio_apu;
 pub mod audio_wasapi;
 pub mod bvh_builder;
 pub mod evdev;
+pub mod evdev_device;
 pub mod fidelityfx;
 pub mod input;
 pub mod input_win32;
@@ -36,6 +37,10 @@ pub use bvh_builder::{
 pub use evdev::{
     parse_input_events, EvdevGamepadState, EvdevGamepadTracker, LinuxInputEvent,
     LINUX_INPUT_EVENT_BYTES,
+};
+pub use evdev_device::{
+    capability_has_bit, discover_gamepads, discover_gamepads_in, is_gamepad,
+    parse_capability_bitmap, EvdevDeviceInfo, EvdevReader, EvdevStreamDecoder,
 };
 pub use fidelityfx::{
     FfxContextHandle, FfxCreateContextDesc, FfxDispatchDesc, FfxEffectKind, FfxQueryRequest,
