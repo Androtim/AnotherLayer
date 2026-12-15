@@ -796,8 +796,13 @@ fn run_m3_pressure_soak(out_path: PathBuf) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    // D3D12 is optional off Windows; this probe only needs Vulkan.
     let d3d_dev = match D3D12Device::new_best_hardware(Some(&recorder)) {
-        Ok(dev) => dev,
+        Ok(dev) => Some(dev),
+        Err(err) if !cfg!(windows) => {
+            eprintln!("D3D12 unavailable, continuing Vulkan-only: {err}");
+            None
+        }
         Err(err) => {
             eprintln!("D3D12Device bring-up failed: {err}");
             return ExitCode::FAILURE;
@@ -1051,7 +1056,9 @@ fn run_m3_pressure_soak(out_path: PathBuf) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        if let Ok((_, d3d_used, _, _)) = d3d_dev.query_video_memory_details() {
+        if let Some(Ok((_, d3d_used, _, _))) =
+            d3d_dev.as_ref().map(|d| d.query_video_memory_details())
+        {
             peak_d3d_used_bytes = peak_d3d_used_bytes.max(d3d_used);
         }
 
@@ -1215,10 +1222,10 @@ fn run_m3_pressure_soak(out_path: PathBuf) -> ExitCode {
         .trim_end();
 
     let vk_info = vk_dev.adapter_info();
-    let d3d_info = d3d_dev.adapter_info();
-    let d3d_caps = d3d_dev.capabilities().d3d12.expect("d3d12 caps");
-    let (d3d_budget_b, d3d_usage_b, _, _) =
-        d3d_dev.query_video_memory_details().unwrap_or((0, 0, 0, 0));
+    let (d3d_budget_b, d3d_usage_b, _, _) = d3d_dev
+        .as_ref()
+        .and_then(|d| d.query_video_memory_details().ok())
+        .unwrap_or((0, 0, 0, 0));
 
     let mut full_json = String::with_capacity(base_json.len() + 16384);
     full_json.push_str(without_brace);
@@ -1387,34 +1394,40 @@ fn run_m3_pressure_soak(out_path: PathBuf) -> ExitCode {
         (peak_used_mib * 1024.0 * 1024.0) as u64
     );
     full_json.push_str("    },\n");
-    full_json.push_str("    \"d3d12\": {\n");
-    let _ = writeln!(
-        full_json,
-        "      \"device_name\": \"{}\",",
-        escape_json(&d3d_info.description)
-    );
-    let _ = writeln!(
-        full_json,
-        "      \"luid_hex\": \"{}\",",
-        format_luid_hex(&d3d_dev.capabilities().adapter_luid)
-    );
-    let _ = writeln!(
-        full_json,
-        "      \"shader_model\": \"{}.{}\",",
-        d3d_caps.shader_model_major, d3d_caps.shader_model_minor
-    );
-    let _ = writeln!(
-        full_json,
-        "      \"memory_budget_bytes\": {},",
-        d3d_budget_b
-    );
-    let _ = writeln!(full_json, "      \"memory_used_bytes\": {},", d3d_usage_b);
-    let _ = writeln!(
-        full_json,
-        "      \"peak_memory_used_bytes\": {}",
-        peak_d3d_used_bytes
-    );
-    full_json.push_str("    }\n");
+    if let Some(d3d_dev) = d3d_dev.as_ref() {
+        let d3d_info = d3d_dev.adapter_info();
+        let d3d_caps = d3d_dev.capabilities().d3d12.expect("d3d12 caps");
+        full_json.push_str("    \"d3d12\": {\n");
+        let _ = writeln!(
+            full_json,
+            "      \"device_name\": \"{}\",",
+            escape_json(&d3d_info.description)
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"luid_hex\": \"{}\",",
+            format_luid_hex(&d3d_dev.capabilities().adapter_luid)
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"shader_model\": \"{}.{}\",",
+            d3d_caps.shader_model_major, d3d_caps.shader_model_minor
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"memory_budget_bytes\": {},",
+            d3d_budget_b
+        );
+        let _ = writeln!(full_json, "      \"memory_used_bytes\": {},", d3d_usage_b);
+        let _ = writeln!(
+            full_json,
+            "      \"peak_memory_used_bytes\": {}",
+            peak_d3d_used_bytes
+        );
+        full_json.push_str("    }\n");
+    } else {
+        full_json.push_str("    \"d3d12\": null\n");
+    }
     full_json.push_str("  },\n");
 
     full_json.push_str("  \"samples\": [\n");
@@ -1500,8 +1513,13 @@ fn run_m4_rayquery_probe(out_path: PathBuf) -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
+    // D3D12 is optional off Windows; this probe only needs Vulkan.
     let d3d_dev = match D3D12Device::new_best_hardware(Some(&recorder)) {
-        Ok(dev) => dev,
+        Ok(dev) => Some(dev),
+        Err(err) if !cfg!(windows) => {
+            eprintln!("D3D12 unavailable, continuing Vulkan-only: {err}");
+            None
+        }
         Err(err) => {
             eprintln!("D3D12Device bring-up failed: {err}");
             return ExitCode::FAILURE;
@@ -1515,8 +1533,10 @@ fn run_m4_rayquery_probe(out_path: PathBuf) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let (d3d_budget_b, d3d_usage_b, _, _) =
-        d3d_dev.query_video_memory_details().unwrap_or((0, 0, 0, 0));
+    let (d3d_budget_b, d3d_usage_b, _, _) = d3d_dev
+        .as_ref()
+        .and_then(|d| d.query_video_memory_details().ok())
+        .unwrap_or((0, 0, 0, 0));
 
     let mut alloc = GpuResourceAllocator::new(AllocatorConfig::default());
     let mut ctrl = AdaptiveVramController::new(AdaptiveBudgetConfig::default())
@@ -1634,8 +1654,6 @@ fn run_m4_rayquery_probe(out_path: PathBuf) -> ExitCode {
         .trim_end();
 
     let vk_info = vk_dev.adapter_info();
-    let d3d_info = d3d_dev.adapter_info();
-    let d3d_caps = d3d_dev.capabilities().d3d12.expect("d3d12 caps");
 
     let mut full_json = String::with_capacity(base_json.len() + 4096);
     full_json.push_str(without_brace);
@@ -1806,30 +1824,36 @@ fn run_m4_rayquery_probe(out_path: PathBuf) -> ExitCode {
         vk_budget.budget_bytes
     );
     full_json.push_str("    },\n");
-    full_json.push_str("    \"d3d12\": {\n");
-    let _ = writeln!(
-        full_json,
-        "      \"device_name\": \"{}\",",
-        escape_json(&d3d_info.description)
-    );
-    let _ = writeln!(
-        full_json,
-        "      \"luid_hex\": \"{}\",",
-        format_luid_hex(&d3d_dev.capabilities().adapter_luid)
-    );
-    let _ = writeln!(
-        full_json,
-        "      \"shader_model\": \"{}.{}\",",
-        d3d_caps.shader_model_major, d3d_caps.shader_model_minor
-    );
-    let _ = writeln!(full_json, "      \"dxr_tier\": {},", d3d_caps.dxr_tier);
-    let _ = writeln!(
-        full_json,
-        "      \"memory_budget_bytes\": {},",
-        d3d_budget_b
-    );
-    let _ = writeln!(full_json, "      \"memory_used_bytes\": {}", d3d_usage_b);
-    full_json.push_str("    }\n");
+    if let Some(d3d_dev) = d3d_dev.as_ref() {
+        let d3d_info = d3d_dev.adapter_info();
+        let d3d_caps = d3d_dev.capabilities().d3d12.expect("d3d12 caps");
+        full_json.push_str("    \"d3d12\": {\n");
+        let _ = writeln!(
+            full_json,
+            "      \"device_name\": \"{}\",",
+            escape_json(&d3d_info.description)
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"luid_hex\": \"{}\",",
+            format_luid_hex(&d3d_dev.capabilities().adapter_luid)
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"shader_model\": \"{}.{}\",",
+            d3d_caps.shader_model_major, d3d_caps.shader_model_minor
+        );
+        let _ = writeln!(full_json, "      \"dxr_tier\": {},", d3d_caps.dxr_tier);
+        let _ = writeln!(
+            full_json,
+            "      \"memory_budget_bytes\": {},",
+            d3d_budget_b
+        );
+        let _ = writeln!(full_json, "      \"memory_used_bytes\": {}", d3d_usage_b);
+        full_json.push_str("    }\n");
+    } else {
+        full_json.push_str("    \"d3d12\": null\n");
+    }
     full_json.push_str("  }\n");
     full_json.push_str("}\n");
 
@@ -1930,8 +1954,13 @@ fn run_m4_4k_parity_probe(out_path: PathBuf, capture_dir: Option<PathBuf>) -> Ex
         );
         return ExitCode::FAILURE;
     }
+    // D3D12 is optional off Windows; this probe only needs Vulkan.
     let d3d_dev = match D3D12Device::new_best_hardware(Some(&recorder)) {
-        Ok(dev) => dev,
+        Ok(dev) => Some(dev),
+        Err(err) if !cfg!(windows) => {
+            eprintln!("D3D12 unavailable, continuing Vulkan-only: {err}");
+            None
+        }
         Err(err) => {
             eprintln!("D3D12Device bring-up failed: {err}");
             return ExitCode::FAILURE;
@@ -1945,8 +1974,10 @@ fn run_m4_4k_parity_probe(out_path: PathBuf, capture_dir: Option<PathBuf>) -> Ex
             return ExitCode::FAILURE;
         }
     };
-    let (d3d_budget_b, d3d_usage_b, _, _) =
-        d3d_dev.query_video_memory_details().unwrap_or((0, 0, 0, 0));
+    let (d3d_budget_b, d3d_usage_b, _, _) = d3d_dev
+        .as_ref()
+        .and_then(|d| d.query_video_memory_details().ok())
+        .unwrap_or((0, 0, 0, 0));
 
     let mut alloc = GpuResourceAllocator::new(AllocatorConfig::default());
     let mut ctrl = AdaptiveVramController::new(AdaptiveBudgetConfig::default())
@@ -2156,8 +2187,6 @@ fn run_m4_4k_parity_probe(out_path: PathBuf, capture_dir: Option<PathBuf>) -> Ex
         .trim_end();
 
     let vk_info = vk_dev.adapter_info();
-    let d3d_info = d3d_dev.adapter_info();
-    let d3d_caps = d3d_dev.capabilities().d3d12.expect("d3d12 caps");
 
     let mut full_json = String::with_capacity(base_json.len() + 4096);
     full_json.push_str(without_brace);
@@ -2262,30 +2291,36 @@ fn run_m4_4k_parity_probe(out_path: PathBuf, capture_dir: Option<PathBuf>) -> Ex
         vk_budget.budget_bytes
     );
     full_json.push_str("    },\n");
-    full_json.push_str("    \"d3d12\": {\n");
-    let _ = writeln!(
-        full_json,
-        "      \"device_name\": \"{}\",",
-        escape_json(&d3d_info.description)
-    );
-    let _ = writeln!(
-        full_json,
-        "      \"luid_hex\": \"{}\",",
-        format_luid_hex(&d3d_dev.capabilities().adapter_luid)
-    );
-    let _ = writeln!(
-        full_json,
-        "      \"shader_model\": \"{}.{}\",",
-        d3d_caps.shader_model_major, d3d_caps.shader_model_minor
-    );
-    let _ = writeln!(full_json, "      \"dxr_tier\": {},", d3d_caps.dxr_tier);
-    let _ = writeln!(
-        full_json,
-        "      \"memory_budget_bytes\": {},",
-        d3d_budget_b
-    );
-    let _ = writeln!(full_json, "      \"memory_used_bytes\": {}", d3d_usage_b);
-    full_json.push_str("    }\n");
+    if let Some(d3d_dev) = d3d_dev.as_ref() {
+        let d3d_info = d3d_dev.adapter_info();
+        let d3d_caps = d3d_dev.capabilities().d3d12.expect("d3d12 caps");
+        full_json.push_str("    \"d3d12\": {\n");
+        let _ = writeln!(
+            full_json,
+            "      \"device_name\": \"{}\",",
+            escape_json(&d3d_info.description)
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"luid_hex\": \"{}\",",
+            format_luid_hex(&d3d_dev.capabilities().adapter_luid)
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"shader_model\": \"{}.{}\",",
+            d3d_caps.shader_model_major, d3d_caps.shader_model_minor
+        );
+        let _ = writeln!(full_json, "      \"dxr_tier\": {},", d3d_caps.dxr_tier);
+        let _ = writeln!(
+            full_json,
+            "      \"memory_budget_bytes\": {},",
+            d3d_budget_b
+        );
+        let _ = writeln!(full_json, "      \"memory_used_bytes\": {}", d3d_usage_b);
+        full_json.push_str("    }\n");
+    } else {
+        full_json.push_str("    \"d3d12\": null\n");
+    }
     full_json.push_str("  }\n");
     full_json.push_str("}\n");
 
@@ -3226,8 +3261,13 @@ fn run_m4_shader_expanded_probe(out_path: PathBuf) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // D3D12 is optional off Windows; this probe only needs Vulkan.
     let d3d_dev = match D3D12Device::new_best_hardware(Some(&recorder)) {
-        Ok(dev) => dev,
+        Ok(dev) => Some(dev),
+        Err(err) if !cfg!(windows) => {
+            eprintln!("D3D12 unavailable, continuing Vulkan-only: {err}");
+            None
+        }
         Err(err) => {
             eprintln!("D3D12Device bring-up failed: {err}");
             return ExitCode::FAILURE;
@@ -3241,8 +3281,10 @@ fn run_m4_shader_expanded_probe(out_path: PathBuf) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let (d3d_budget_b, d3d_usage_b, _, _) =
-        d3d_dev.query_video_memory_details().unwrap_or((0, 0, 0, 0));
+    let (d3d_budget_b, d3d_usage_b, _, _) = d3d_dev
+        .as_ref()
+        .and_then(|d| d.query_video_memory_details().ok())
+        .unwrap_or((0, 0, 0, 0));
 
     let mut alloc = GpuResourceAllocator::new(AllocatorConfig::default());
     let mut ctrl = AdaptiveVramController::new(AdaptiveBudgetConfig::default())
@@ -3332,8 +3374,6 @@ fn run_m4_shader_expanded_probe(out_path: PathBuf) -> ExitCode {
         .trim_end();
 
     let vk_info = vk_dev.adapter_info();
-    let d3d_info = d3d_dev.adapter_info();
-    let d3d_caps = d3d_dev.capabilities().d3d12.expect("d3d12 caps");
 
     let mut full_json = String::with_capacity(base_json.len() + 3072);
     full_json.push_str(without_brace);
@@ -3474,30 +3514,36 @@ fn run_m4_shader_expanded_probe(out_path: PathBuf) -> ExitCode {
         vk_budget.budget_bytes
     );
     full_json.push_str("    },\n");
-    full_json.push_str("    \"d3d12\": {\n");
-    let _ = writeln!(
-        full_json,
-        "      \"device_name\": \"{}\",",
-        escape_json(&d3d_info.description)
-    );
-    let _ = writeln!(
-        full_json,
-        "      \"luid_hex\": \"{}\",",
-        format_luid_hex(&d3d_dev.capabilities().adapter_luid)
-    );
-    let _ = writeln!(
-        full_json,
-        "      \"shader_model\": \"{}.{}\",",
-        d3d_caps.shader_model_major, d3d_caps.shader_model_minor
-    );
-    let _ = writeln!(full_json, "      \"dxr_tier\": {},", d3d_caps.dxr_tier);
-    let _ = writeln!(
-        full_json,
-        "      \"memory_budget_bytes\": {},",
-        d3d_budget_b
-    );
-    let _ = writeln!(full_json, "      \"memory_used_bytes\": {}", d3d_usage_b);
-    full_json.push_str("    }\n");
+    if let Some(d3d_dev) = d3d_dev.as_ref() {
+        let d3d_info = d3d_dev.adapter_info();
+        let d3d_caps = d3d_dev.capabilities().d3d12.expect("d3d12 caps");
+        full_json.push_str("    \"d3d12\": {\n");
+        let _ = writeln!(
+            full_json,
+            "      \"device_name\": \"{}\",",
+            escape_json(&d3d_info.description)
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"luid_hex\": \"{}\",",
+            format_luid_hex(&d3d_dev.capabilities().adapter_luid)
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"shader_model\": \"{}.{}\",",
+            d3d_caps.shader_model_major, d3d_caps.shader_model_minor
+        );
+        let _ = writeln!(full_json, "      \"dxr_tier\": {},", d3d_caps.dxr_tier);
+        let _ = writeln!(
+            full_json,
+            "      \"memory_budget_bytes\": {},",
+            d3d_budget_b
+        );
+        let _ = writeln!(full_json, "      \"memory_used_bytes\": {}", d3d_usage_b);
+        full_json.push_str("    }\n");
+    } else {
+        full_json.push_str("    \"d3d12\": null\n");
+    }
     full_json.push_str("  }\n");
     full_json.push_str("}\n");
 
@@ -4883,8 +4929,13 @@ fn run_m5_30min_soak_probe(
         return ExitCode::FAILURE;
     }
 
+    // D3D12 is optional off Windows; the soak only needs Vulkan.
     let d3d_dev = match D3D12Device::new_best_hardware(Some(&recorder)) {
-        Ok(dev) => dev,
+        Ok(dev) => Some(dev),
+        Err(err) if !cfg!(windows) => {
+            eprintln!("D3D12 unavailable, continuing Vulkan-only: {err}");
+            None
+        }
         Err(err) => {
             eprintln!("D3D12Device bring-up failed: {err}");
             return ExitCode::FAILURE;
@@ -5040,7 +5091,8 @@ fn run_m5_30min_soak_probe(
             return ExitCode::FAILURE;
         }
     };
-    if let Ok((_, d3d_used, _, _)) = d3d_dev.query_video_memory_details() {
+    if let Some(Ok((_, d3d_used, _, _))) = d3d_dev.as_ref().map(|d| d.query_video_memory_details())
+    {
         peak_d3d_used_bytes = peak_d3d_used_bytes.max(d3d_used);
     }
     let t0_stats = engine.stats();
@@ -5211,7 +5263,9 @@ fn run_m5_30min_soak_probe(
                     return ExitCode::FAILURE;
                 }
             };
-            if let Ok((_, d3d_used, _, _)) = d3d_dev.query_video_memory_details() {
+            if let Some(Ok((_, d3d_used, _, _))) =
+                d3d_dev.as_ref().map(|d| d.query_video_memory_details())
+            {
                 peak_d3d_used_bytes = peak_d3d_used_bytes.max(d3d_used);
             }
 
@@ -5430,10 +5484,10 @@ fn run_m5_30min_soak_probe(
     }
 
     let vk_info = vk_dev.adapter_info();
-    let d3d_info = d3d_dev.adapter_info();
-    let d3d_caps = d3d_dev.capabilities().d3d12.expect("d3d12 caps");
-    let (d3d_budget_b, d3d_usage_b, _, _) =
-        d3d_dev.query_video_memory_details().unwrap_or((0, 0, 0, 0));
+    let (d3d_budget_b, d3d_usage_b, _, _) = d3d_dev
+        .as_ref()
+        .and_then(|d| d.query_video_memory_details().ok())
+        .unwrap_or((0, 0, 0, 0));
     drop(engine);
 
     let snap = recorder.snapshot(64);
@@ -5684,34 +5738,40 @@ fn run_m5_30min_soak_probe(
         base_budget.budget_bytes
     );
     full_json.push_str("    },\n");
-    full_json.push_str("    \"d3d12\": {\n");
-    let _ = writeln!(
-        full_json,
-        "      \"device_name\": \"{}\",",
-        escape_json(&d3d_info.description)
-    );
-    let _ = writeln!(
-        full_json,
-        "      \"luid_hex\": \"{}\",",
-        format_luid_hex(&d3d_dev.capabilities().adapter_luid)
-    );
-    let _ = writeln!(
-        full_json,
-        "      \"shader_model\": \"{}.{}\",",
-        d3d_caps.shader_model_major, d3d_caps.shader_model_minor
-    );
-    let _ = writeln!(
-        full_json,
-        "      \"memory_budget_bytes\": {},",
-        d3d_budget_b
-    );
-    let _ = writeln!(full_json, "      \"memory_used_bytes\": {},", d3d_usage_b);
-    let _ = writeln!(
-        full_json,
-        "      \"peak_memory_used_bytes\": {}",
-        peak_d3d_used_bytes
-    );
-    full_json.push_str("    }\n");
+    if let Some(d3d_dev) = d3d_dev.as_ref() {
+        let d3d_info = d3d_dev.adapter_info();
+        let d3d_caps = d3d_dev.capabilities().d3d12.expect("d3d12 caps");
+        full_json.push_str("    \"d3d12\": {\n");
+        let _ = writeln!(
+            full_json,
+            "      \"device_name\": \"{}\",",
+            escape_json(&d3d_info.description)
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"luid_hex\": \"{}\",",
+            format_luid_hex(&d3d_dev.capabilities().adapter_luid)
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"shader_model\": \"{}.{}\",",
+            d3d_caps.shader_model_major, d3d_caps.shader_model_minor
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"memory_budget_bytes\": {},",
+            d3d_budget_b
+        );
+        let _ = writeln!(full_json, "      \"memory_used_bytes\": {},", d3d_usage_b);
+        let _ = writeln!(
+            full_json,
+            "      \"peak_memory_used_bytes\": {}",
+            peak_d3d_used_bytes
+        );
+        full_json.push_str("    }\n");
+    } else {
+        full_json.push_str("    \"d3d12\": null\n");
+    }
     full_json.push_str("  },\n");
 
     full_json.push_str("  \"samples\": [\n");
