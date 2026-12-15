@@ -204,6 +204,7 @@ pub enum VectorAluOp {
     VCvtU32F32,
     VCvtI32F32,
     VRcpF32,
+    VRsqF32,
     VSqrtF32,
     VAddNcU32,
     VLshlrevB32,
@@ -611,7 +612,9 @@ impl Rdna2Decoder {
             3 => VectorAluOp::VAddF32,
             4 => VectorAluOp::VSubF32,
             8 => VectorAluOp::VMulF32,
-            20 => VectorAluOp::VLshlrevB32,
+            15 => VectorAluOp::VMinF32,
+            16 => VectorAluOp::VMaxF32,
+            26 => VectorAluOp::VLshlrevB32,
             22 => VectorAluOp::VLshrrevB32,
             27 => VectorAluOp::VAndB32,
             28 => VectorAluOp::VOrB32,
@@ -652,7 +655,8 @@ impl Rdna2Decoder {
             7 => VectorAluOp::VCvtU32F32,
             8 => VectorAluOp::VCvtI32F32,
             42 => VectorAluOp::VRcpF32,
-            45 => VectorAluOp::VSqrtF32,
+            46 => VectorAluOp::VRsqF32,
+            51 => VectorAluOp::VSqrtF32,
             other => VectorAluOp::Unknown(0x180 + u16::from(other)),
         };
         Ok(Rdna2Instruction {
@@ -734,7 +738,7 @@ impl Rdna2Decoder {
             0x108 => VectorAluOp::VMulF32,
             0x10F => VectorAluOp::VMinF32,
             0x110 => VectorAluOp::VMaxF32,
-            0x114 => VectorAluOp::VLshlrevB32,
+            0x11A => VectorAluOp::VLshlrevB32,
             0x116 => VectorAluOp::VLshrrevB32,
             0x11B => VectorAluOp::VAndB32,
             0x11C => VectorAluOp::VOrB32,
@@ -746,6 +750,8 @@ impl Rdna2Decoder {
             0x186 => VectorAluOp::VCvtF32U32,
             0x187 => VectorAluOp::VCvtU32F32,
             0x1AA => VectorAluOp::VRcpF32,
+            0x1AE => VectorAluOp::VRsqF32,
+            0x1B3 => VectorAluOp::VSqrtF32,
             other => VectorAluOp::Unknown(other),
         };
         let has_src2 = matches!(op, VectorAluOp::VFmaF32 | VectorAluOp::VCndmaskB32);
@@ -1189,6 +1195,24 @@ impl Rdna2Encoder {
         }
     }
 
+    pub fn v_rsq_f32(&mut self, vdst: u8, src0: Rdna2Operand) {
+        let (s0, lit) = src0.to_src9();
+        self.words
+            .push((0b011_1111 << 25) | (u32::from(vdst) << 17) | (46u32 << 9) | u32::from(s0));
+        if let Some(l) = lit {
+            self.words.push(l);
+        }
+    }
+
+    pub fn v_sqrt_f32(&mut self, vdst: u8, src0: Rdna2Operand) {
+        let (s0, lit) = src0.to_src9();
+        self.words
+            .push((0b011_1111 << 25) | (u32::from(vdst) << 17) | (51u32 << 9) | u32::from(s0));
+        if let Some(l) = lit {
+            self.words.push(l);
+        }
+    }
+
     pub fn v_add_f32(&mut self, vdst: u8, src0: Rdna2Operand, vsrc1: u8) {
         let (s0, lit) = src0.to_src9();
         self.words
@@ -1228,7 +1252,7 @@ impl Rdna2Encoder {
     pub fn v_lshlrev_b32(&mut self, vdst: u8, shift: Rdna2Operand, vsrc1: u8) {
         let (s0, lit) = shift.to_src9();
         self.words.push(
-            (20u32 << 25) | (u32::from(vdst) << 17) | (u32::from(vsrc1) << 9) | u32::from(s0),
+            (26u32 << 25) | (u32::from(vdst) << 17) | (u32::from(vsrc1) << 9) | u32::from(s0),
         );
         if let Some(l) = lit {
             self.words.push(l);
@@ -1686,5 +1710,79 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// Decodes one raw word sequence and returns the first vector ALU op.
+    fn decode_valu_op(words: &[u32]) -> VectorAluOp {
+        match Rdna2Decoder::decode(words).expect("decode")[0].kind {
+            Rdna2InsnKind::VectorAlu { op, .. } => op,
+            ref other => panic!("expected VectorAlu, got {other:?}"),
+        }
+    }
+
+    const fn vop1(op: u32) -> u32 {
+        (0b011_1111 << 25) | (2 << 17) | (op << 9) | 256 // vdst=v2, src0=v0
+    }
+
+    const fn vop2(op: u32) -> u32 {
+        (op << 25) | (2 << 17) | (1 << 9) | 256 // vdst=v2, vsrc1=v1, src0=v0
+    }
+
+    const fn vop3(op: u32) -> [u32; 2] {
+        [(0b110101 << 26) | (op << 16) | 2, (1 << 9) | 256]
+    }
+
+    #[test]
+    fn valu_opcodes_match_amd_rdna2_isa() {
+        // Spec: AMD RDNA2 machine-readable ISA (https://gpuopen.com/machine-readable-isa/),
+        // VOP1 / VOP2 / VOP3 opcode fields. VOP3 = 256 + VOP2 opcode, 384 + VOP1 opcode.
+        assert_eq!(decode_valu_op(&[vop2(15)]), VectorAluOp::VMinF32); // V_MIN_F32
+        assert_eq!(decode_valu_op(&[vop2(16)]), VectorAluOp::VMaxF32); // V_MAX_F32
+        assert_eq!(decode_valu_op(&[vop2(26)]), VectorAluOp::VLshlrevB32); // V_LSHLREV_B32
+        assert_eq!(decode_valu_op(&[vop1(42)]), VectorAluOp::VRcpF32); // V_RCP_F32
+        assert_eq!(decode_valu_op(&[vop1(46)]), VectorAluOp::VRsqF32); // V_RSQ_F32
+        assert_eq!(decode_valu_op(&[vop1(51)]), VectorAluOp::VSqrtF32); // V_SQRT_F32
+        assert_eq!(decode_valu_op(&vop3(271)), VectorAluOp::VMinF32);
+        assert_eq!(decode_valu_op(&vop3(272)), VectorAluOp::VMaxF32);
+        assert_eq!(decode_valu_op(&vop3(282)), VectorAluOp::VLshlrevB32);
+        assert_eq!(decode_valu_op(&vop3(426)), VectorAluOp::VRcpF32);
+        assert_eq!(decode_valu_op(&vop3(430)), VectorAluOp::VRsqF32);
+        assert_eq!(decode_valu_op(&vop3(435)), VectorAluOp::VSqrtF32);
+        assert_eq!(decode_valu_op(&vop3(331)), VectorAluOp::VFmaF32); // V_FMA_F32
+    }
+
+    #[test]
+    fn opcodes_that_are_not_shifts_or_sqrt_stay_unknown() {
+        // VOP2 20 is V_MAX_U32 (not a left shift); VOP1 45 is not V_SQRT_F32 (that is 51).
+        assert_eq!(decode_valu_op(&[vop2(20)]), VectorAluOp::Unknown(20));
+        assert!(matches!(
+            decode_valu_op(&[vop1(45)]),
+            VectorAluOp::Unknown(_)
+        ));
+        assert_eq!(decode_valu_op(&vop3(276)), VectorAluOp::Unknown(276));
+    }
+
+    #[test]
+    fn encoder_round_trips_lshlrev_rsq_sqrt() {
+        let mut enc = Rdna2Encoder::new();
+        enc.v_lshlrev_b32(3, Rdna2Operand::InlineInt(4), 5);
+        enc.v_rsq_f32(6, Rdna2Operand::Vgpr(7));
+        enc.v_sqrt_f32(8, Rdna2Operand::Vgpr(9));
+        let insns = Rdna2Decoder::decode(&enc.finish()).expect("decode");
+        let ops: Vec<VectorAluOp> = insns
+            .iter()
+            .map(|i| match i.kind {
+                Rdna2InsnKind::VectorAlu { op, .. } => op,
+                ref other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            ops,
+            [
+                VectorAluOp::VLshlrevB32,
+                VectorAluOp::VRsqF32,
+                VectorAluOp::VSqrtF32
+            ]
+        );
     }
 }
