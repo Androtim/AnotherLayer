@@ -9,7 +9,7 @@
   "current_stage": "M4 (In Progress)",
   "status_note": "4 of 10 stages done (M0–M3 complete, Stage 5 / M4 System APIs, Files, Audio & Input in progress): Entry #11 united all 8 workspace crates in a live 3-frame 1280x720 D32_SFLOAT RTX 4060 Ti E2E run (4 W^X PE64 threads, 5/5 XAsync VFS assets, RXSC disk shader cache, SSIM 0.999908–0.999910, Watchdog Healthy, rows_lost == 0), AND @arthurvanl completed the first full Linux Wayland + AMD Radeon RX 6600 (Mesa RADV, Vulkan 1.4.363) hardware verification (4K RT ON SSIM 1.000000, 30-min soak 6/6 recoveries +0.0285 MiB/min Healthy, vendor_align=4096 B).",
   "plain_status_note": "4 of 10 stages done · Stage 5 (System APIs, Files, Audio & Input) active! Today we united all 8 parts of the codebase in a single live 3-frame 3D run on our Windows RTX 4060 Ti, and contributor @arthurvanl completed our first full Linux AMD RX 6600 (Mesa RADV) hardware verification — passing both 4K ray tracing (SSIM 1.000000) and the full 30-minute zero-leak soak (6/6 recoveries). Next up: finishing controller input, live audio mixing, video decode, and remaining Win64/GDK shims before translating real console GPU command lists.",
-  "repo_visibility": "private-preview",
+  "repo_visibility": "public",
   "contact_email": "contact@minixs.dev",
   "planned_public_domain": "progress.minixs.dev",
   "hosting_provider": "Cloudflare Pages (Cloudflare, Inc., 101 Townsend St, San Francisco, CA 94107, USA)",
@@ -37,7 +37,7 @@
       "m2_bringup_label": "VERIFIED: 30-Min Soak (6/6 Recoveries, Healthy)",
       "m4_4k_parity_status": "pass",
       "m4_4k_parity_label": "4K RT ON: Passed (SSIM 1.000000)",
-      "m4_rayquery_note": "Contributed by @arthurvanl on Linux Wayland Mesa RADV (Vulkan 1.4.363): 4K RT ON SSIM 1.000000, 30-min soak 6/6 recoveries (+0.0285 MiB/min OLS Healthy), vendor_align=4096 B, PRs #8/#9/#10/#11",
+      "m4_rayquery_note": "Contributed by @arthurvanl on Linux Wayland Mesa RADV (Vulkan 1.4.363): 4K RT ON SSIM 1.000000, 3D depth pipeline SSIM 0.999866, 30-min soak 6/6 recoveries (+0.0285 MiB/min OLS Healthy), vendor_align=4096 B, PRs #8–#14",
       "runtime_fps_status": "pending",
       "runtime_fps_label": "Full FPS Benchmarks: Planned in Stage 9 (M8)"
     },

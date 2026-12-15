@@ -12,7 +12,7 @@ ReXS (working engineering codename for **XBuild**, starting with beta **`XBuild 
 
 ## Contributors
 
-- **[@arthurvanl](https://github.com/arthurvanl) (Arthur)** — Linux Mesa RADV (`AMD Radeon RX 6600`) hardware verification across all probe suites, non-Windows Vulkan-only probe fixes ([#8](https://github.com/Androtim/ReXS/pull/8), [#10](https://github.com/Androtim/ReXS/pull/10)), SPIR-V `OpGroupNonUniformQuadBroadcast` / `OpGroupNonUniformQuadSwap` opcode fix ([#9](https://github.com/Androtim/ReXS/pull/9)), and `xg_layout` BC5/BC7 & 3D mip-chain unit tests ([#11](https://github.com/Androtim/ReXS/pull/11))
+- **[@arthurvanl](https://github.com/arthurvanl) (Arthur)** — Linux Mesa RADV (`AMD Radeon RX 6600`) hardware verification across all probe suites, non-Windows Vulkan-only probe fixes ([#8](https://github.com/Androtim/ReXS/pull/8), [#10](https://github.com/Androtim/ReXS/pull/10), [#14](https://github.com/Androtim/ReXS/pull/14)), SPIR-V `OpGroupNonUniformQuadBroadcast` / `OpGroupNonUniformQuadSwap` opcode fix ([#9](https://github.com/Androtim/ReXS/pull/9)), `xg_layout` BC5/BC7 & 3D mip-chain unit tests ([#11](https://github.com/Androtim/ReXS/pull/11)), `--wsi-probe` Wayland/X11 rapid-resize smoke harness ([#12](https://github.com/Androtim/ReXS/pull/12)), and RDNA2 `v_lshlrev_b32` / `v_sqrt_f32` opcode fixes + `v_rsq_f32` & VOP2 `min`/`max` ([#13](https://github.com/Androtim/ReXS/pull/13))
 
 ---
 
