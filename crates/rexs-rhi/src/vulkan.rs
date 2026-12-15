@@ -114,6 +114,10 @@ const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: u32 = 1_000_059_000;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2: u32 = 1_000_059_001;
 pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2: u32 = 1_000_059_006;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES: u32 = 1_000_071_004;
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceSubgroupProperties.html
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES: u32 = 1_000_094_000;
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceSubgroupSizeControlProperties.html
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES: u32 = 1_000_225_000;
 pub(crate) const VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO: u32 = 1_000_207_002;
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkTimelineSemaphoreSubmitInfo.html
 pub(crate) const VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO: u32 = 1_000_207_003;
@@ -292,6 +296,28 @@ pub(crate) struct VkPhysicalDeviceProperties2 {
     s_type: u32,
     p_next: *mut c_void,
     properties: VkPhysicalDevicePropertiesHeader,
+}
+
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceSubgroupProperties.html
+#[repr(C)]
+struct VkPhysicalDeviceSubgroupProperties {
+    s_type: u32,
+    p_next: *mut c_void,
+    subgroup_size: u32,
+    supported_stages: u32,
+    supported_operations: u32,
+    quad_operations_in_all_stages: VkBool32,
+}
+
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceSubgroupSizeControlProperties.html
+#[repr(C)]
+struct VkPhysicalDeviceSubgroupSizeControlProperties {
+    s_type: u32,
+    p_next: *mut c_void,
+    min_subgroup_size: u32,
+    max_subgroup_size: u32,
+    max_compute_workgroup_subgroups: u32,
+    required_subgroup_size_stages: u32,
 }
 
 #[repr(C)]
@@ -1498,6 +1524,15 @@ pub(crate) fn inspect_physical_device(
     let mut id_props: VkPhysicalDeviceIDProperties = unsafe { zeroed() };
     id_props.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
 
+    // Subgroup size properties are only filled in when the driver supports them; zero means
+    // "not reported" (e.g. no VK_EXT_subgroup_size_control).
+    let mut sg_ctrl_props: VkPhysicalDeviceSubgroupSizeControlProperties = unsafe { zeroed() };
+    sg_ctrl_props.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
+    let mut sg_props: VkPhysicalDeviceSubgroupProperties = unsafe { zeroed() };
+    sg_props.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+    sg_props.p_next = (&raw mut sg_ctrl_props).cast();
+    id_props.p_next = (&raw mut sg_props).cast();
+
     let mut props2: VkPhysicalDeviceProperties2 = unsafe { zeroed() };
     props2.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
     props2.p_next = (&raw mut id_props).cast();
@@ -1585,6 +1620,9 @@ pub(crate) fn inspect_physical_device(
         pageable_device_local_memory,
         ray_query,
         subgroup_size_control,
+        subgroup_size: sg_props.subgroup_size,
+        min_subgroup_size: sg_ctrl_props.min_subgroup_size,
+        max_subgroup_size: sg_ctrl_props.max_subgroup_size,
         push_constant_limit_bytes: props2.properties.max_push_constants_size,
     };
 
