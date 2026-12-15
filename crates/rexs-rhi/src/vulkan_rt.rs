@@ -34,10 +34,11 @@ use rexs_core::{
     ErrorKind, FlightRecorder, RexsError, SubsystemDomain, TelemetryMemoryClass, TelemetryValue,
 };
 use rexs_shader::{
-    build_expanded_test_texture_rgba8, reference_4k_rtoff_rgba8, reference_4k_rton_rgba8,
-    reference_compute_alu_f32, reference_compute_loop_f32, reference_expanded_tex_branch_rgba8,
-    reference_rayquery_triangle_rgba8, reference_ubo_compute_f32, reference_valu_f32,
-    CompiledRdna2Shader, M4_4K_RT_TRIANGLE_VERTICES, M4_TRIANGLE_VERTICES,
+    build_expanded_test_texture_rgba8, pkrtz_words_match, reference_4k_rtoff_rgba8,
+    reference_4k_rton_rgba8, reference_compute_alu_f32, reference_compute_loop_f32,
+    reference_expanded_tex_branch_rgba8, reference_pkrtz_f16x2, reference_rayquery_triangle_rgba8,
+    reference_ubo_compute_f32, reference_valu_f32, CompiledRdna2Shader, M4_4K_RT_TRIANGLE_VERTICES,
+    M4_TRIANGLE_VERTICES,
 };
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -642,6 +643,54 @@ pub fn execute_rdna2_valu(
         fnv1a_64_hex: format!("0x{:016x}", fnv1a_64(&out_bytes)),
         sha256_hex: sha256_hex(&out_bytes),
         exec_time_us,
+    })
+}
+
+/// Result of running the RDNA2 `v_cvt_pkrtz_f16_f32` kernel on physical Vulkan hardware.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PkrtzRunResult {
+    pub element_count: usize,
+    /// Packed `f16x2` words read back from the GPU.
+    pub gpu_words: Vec<u32>,
+    pub cpu_words: Vec<u32>,
+    /// Number of words whose halves do not match the reference (NaNs match as NaN).
+    pub mismatched_words: usize,
+    pub sha256_hex: String,
+    pub exec_time_us: u64,
+}
+
+/// Runs the compiled `v_cvt_pkrtz_f16_f32` kernel on `input` and checks every packed word
+/// against [`rexs_shader::reference_pkrtz_f16x2`] (bit-exact, NaN as a class).
+pub fn execute_rdna2_pkrtz(
+    vk_dev: &VulkanDevice,
+    allocator: &mut GpuResourceAllocator,
+    compiled: &CompiledRdna2Shader,
+    input: &[f32],
+    recorder: Option<&FlightRecorder>,
+) -> Result<PkrtzRunResult, RexsError> {
+    let start = Instant::now();
+    let out_bytes = run_rdna2_compute_f32_pipeline(vk_dev, allocator, compiled, input, recorder)?;
+    let gpu_words: Vec<u32> = out_bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let cpu_words = reference_pkrtz_f16x2(input);
+    let mismatched_words = if gpu_words.len() == cpu_words.len() {
+        gpu_words
+            .iter()
+            .zip(cpu_words.iter())
+            .filter(|(g, r)| !pkrtz_words_match(**g, **r))
+            .count()
+    } else {
+        gpu_words.len().max(cpu_words.len())
+    };
+    Ok(PkrtzRunResult {
+        element_count: gpu_words.len(),
+        gpu_words,
+        cpu_words,
+        mismatched_words,
+        sha256_hex: sha256_hex(&out_bytes),
+        exec_time_us: start.elapsed().as_micros().max(1) as u64,
     })
 }
 

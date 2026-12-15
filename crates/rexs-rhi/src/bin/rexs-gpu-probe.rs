@@ -11,25 +11,26 @@ use rexs_rhi::{
     enumerate_d3d12_adapters, enumerate_vulkan_adapters, enumerate_vulkan_instance_extensions,
     execute_m5_render_graph, execute_rdna2_3d_graphics, execute_rdna2_4k_rtoff,
     execute_rdna2_4k_rton, execute_rdna2_compute_alu, execute_rdna2_compute_loop,
-    execute_rdna2_expanded_tex_branch, execute_rdna2_rayquery_triangle, execute_rdna2_ubo_compute,
-    execute_rdna2_valu, negotiate_wsi_extensions, probe_display_capabilities, probe_host_wsi,
-    run_resize_smoke, AdaptiveBudgetConfig, AdaptiveVramController, AllocatorConfig,
-    CommandQueueDesc, CommandQueueKind, D3D12Device, ExternalVulkanPressure, GpuResourceAllocator,
-    GraphicsDevice, M5RenderGraphShaders, MemoryGrowthWatchdog, MemorySample, Parity4kRunResult,
-    PresentMode, PressureLevel, ReferenceRhiDevice, SwapchainBridge, SwapchainColorFormat,
-    SwapchainConfig, SwapchainState, VendorDriverProfile, VulkanDevice, VulkanPlacedBlock,
-    VulkanStreamingConfig, VulkanStreamingEngine, WatchdogConfig, WatchdogVerdict, WsiPlatform,
-    WsiSessionHint, DEFAULT_REUSE_CACHE_CEILING_BYTES, M4_3D_HEIGHT, M4_3D_WIDTH, M4_4K_HEIGHT,
-    M4_4K_WIDTH, ORACLE_TARGET_SIZE, VALU_MAX_ULP,
+    execute_rdna2_expanded_tex_branch, execute_rdna2_pkrtz, execute_rdna2_rayquery_triangle,
+    execute_rdna2_ubo_compute, execute_rdna2_valu, negotiate_wsi_extensions,
+    probe_display_capabilities, probe_host_wsi, run_resize_smoke, AdaptiveBudgetConfig,
+    AdaptiveVramController, AllocatorConfig, CommandQueueDesc, CommandQueueKind, D3D12Device,
+    ExternalVulkanPressure, GpuResourceAllocator, GraphicsDevice, M5RenderGraphShaders,
+    MemoryGrowthWatchdog, MemorySample, Parity4kRunResult, PresentMode, PressureLevel,
+    ReferenceRhiDevice, SwapchainBridge, SwapchainColorFormat, SwapchainConfig, SwapchainState,
+    VendorDriverProfile, VulkanDevice, VulkanPlacedBlock, VulkanStreamingConfig,
+    VulkanStreamingEngine, WatchdogConfig, WatchdogVerdict, WsiPlatform, WsiSessionHint,
+    DEFAULT_REUSE_CACHE_CEILING_BYTES, M4_3D_HEIGHT, M4_3D_WIDTH, M4_4K_HEIGHT, M4_4K_WIDTH,
+    ORACLE_TARGET_SIZE, VALU_MAX_ULP,
 };
 use rexs_shader::{
     build_rdna2_ubo_compute_program, compile_m4_3d_fragment_shader, compile_m4_3d_vertex_shader,
     compile_m4_4k_rtoff_shader, compile_m4_4k_rton_shader, compile_m4_compute_alu_shader,
-    compile_m4_compute_loop_shader, compile_m4_expanded_tex_branch_shader,
+    compile_m4_compute_loop_shader, compile_m4_expanded_tex_branch_shader, compile_m4_pkrtz_shader,
     compile_m4_rayquery_shader, compile_m4_valu_shader, compile_m5_indirect_args_compute_shader,
     compile_m5_shadow_depth_vertex_shader, compile_m5_shadow_lit_fragment_shader,
-    m4_ubo_compute_bindings, LocalShaderCache, ShaderCacheKeyInput, ShaderStage, WaveTarget,
-    DEFAULT_COMPILER_VERSION, M4_LOOP_ITERATIONS,
+    m4_ubo_compute_bindings, pkrtz_words_match, LocalShaderCache, ShaderCacheKeyInput, ShaderStage,
+    WaveTarget, DEFAULT_COMPILER_VERSION, M4_LOOP_ITERATIONS,
 };
 use std::collections::BTreeMap;
 use std::env;
@@ -55,6 +56,7 @@ enum ProbeMode {
     M5RenderGraph,
     Wsi,
     M4ValuParity,
+    M4PkrtzParity,
 }
 
 fn default_trace_path(mode: ProbeMode) -> PathBuf {
@@ -71,6 +73,7 @@ fn default_trace_path(mode: ProbeMode) -> PathBuf {
         ProbeMode::M5Soak30Min => "progress/traces/m5-30min-soak-hardware.json",
         ProbeMode::M5RenderGraph => "progress/traces/m5-render-graph-hardware.json",
         ProbeMode::M4ValuParity => "progress/traces/m4-valu-parity-hardware.json",
+        ProbeMode::M4PkrtzParity => "progress/traces/m4-pkrtz-parity-hardware.json",
         ProbeMode::Wsi => "progress/traces/wsi-probe.json",
     };
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -154,6 +157,10 @@ fn main() -> ExitCode {
                 mode = ProbeMode::M4ValuParity;
                 i += 1;
             }
+            "--m4-pkrtz-parity" => {
+                mode = ProbeMode::M4PkrtzParity;
+                i += 1;
+            }
             "--m5-30min-soak" => {
                 mode = ProbeMode::M5Soak30Min;
                 i += 1;
@@ -235,6 +242,7 @@ fn main() -> ExitCode {
         }
         ProbeMode::Wsi => return run_wsi_probe(out_path),
         ProbeMode::M4ValuParity => return run_m4_valu_parity_probe(out_path),
+        ProbeMode::M4PkrtzParity => return run_m4_pkrtz_parity_probe(out_path),
         ProbeMode::M2Bringup => {}
     }
 
@@ -3856,6 +3864,140 @@ fn run_m4_valu_parity_probe(out_path: PathBuf) -> ExitCode {
     }
     println!(
         "[trace] wrote M4 VALU parity telemetry to {} (rows_lost={})",
+        out_path.display(),
+        snap.rows_lost
+    );
+    ExitCode::SUCCESS
+}
+
+/// `--m4-pkrtz-parity`: runs the RDNA2 `v_cvt_pkrtz_f16_f32` kernel (integer round-toward-zero
+/// lowering) on the GPU over edge-case inputs and checks every packed word against an
+/// independent reference. Vulkan-only; needs no D3D12 device.
+fn run_m4_pkrtz_parity_probe(out_path: PathBuf) -> ExitCode {
+    let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+        "m4-pkrtz-parity-hardware",
+        "ReXS",
+        "m4-pkrtz-live",
+        HostCpuFeatures {
+            sse4_2: true,
+            avx: true,
+            avx2: true,
+            xsave: true,
+            sse4a_supported: false,
+            clzero_supported: false,
+        },
+        false,
+        RunKind::LiveHardware,
+    ));
+    let vk_dev = match VulkanDevice::new_best_hardware(Some(&recorder)) {
+        Ok(dev) => dev,
+        Err(err) => {
+            eprintln!("VulkanDevice bring-up failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut alloc = GpuResourceAllocator::new(AllocatorConfig::default());
+    let compiled = match compile_m4_pkrtz_shader(WaveTarget::Wave32, Some(&recorder)) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("RDNA2 pkrtz shader compilation failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // 64 inputs: exact halves, round-down cases, half denormals / underflow, overflow, Inf, NaN, +-0.
+    let mut inputs: Vec<f32> = vec![
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        1.0015,
+        -1.0015,
+        1.000_976_6,
+        65504.0,
+        65519.0,
+        65520.0,
+        65535.0,
+        65536.0,
+        1.0e9,
+        f32::MAX,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        2f32.powi(-14),
+        2f32.powi(-15),
+        2f32.powi(-24),
+        2f32.powi(-24) * 1.9,
+        2f32.powi(-25),
+        2f32.powi(-30),
+        std::f32::consts::PI,
+        0.333_333_34,
+        123.456,
+    ];
+    while inputs.len() < 64 {
+        let i = inputs.len() as f32;
+        inputs.push((i * 0.731_f32).sin() * 10f32.powi((inputs.len() % 9) as i32 - 4));
+    }
+    alloc.begin_frame();
+    let run = match execute_rdna2_pkrtz(&vk_dev, &mut alloc, &compiled, &inputs, Some(&recorder)) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("RDNA2 pkrtz GPU execution failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let pass = run.mismatched_words == 0 && run.element_count == inputs.len();
+    println!(
+        "[m4-pkrtz] {} `{}` {} words | mismatched={} ({} us) sha256={}",
+        if pass { "PASS" } else { "FAIL" },
+        vk_dev.adapter_info().device_name,
+        run.element_count,
+        run.mismatched_words,
+        run.exec_time_us,
+        run.sha256_hex
+    );
+    if !pass {
+        for (i, ((g, r), x)) in run
+            .gpu_words
+            .iter()
+            .zip(run.cpu_words.iter())
+            .zip(inputs.iter())
+            .enumerate()
+        {
+            if !pkrtz_words_match(*g, *r) {
+                eprintln!("  [{i}] x={x:e} gpu=0x{g:08x} ref=0x{r:08x}");
+            }
+        }
+        return ExitCode::FAILURE;
+    }
+    let snap = recorder.snapshot(64);
+    if !snap.is_lossless() {
+        eprintln!("FAIL: rows_lost={}", snap.rows_lost);
+        return ExitCode::FAILURE;
+    }
+    let info = vk_dev.adapter_info();
+    let json = format!(
+        "{{\n  \"trace_id\": \"m4-pkrtz-parity-hardware\",\n  \"rows_lost\": {},\n  \"m4_pkrtz_parity\": {{\n    \"element_count\": {},\n    \"mismatched_words\": {},\n    \"gpu_sha256\": \"{}\",\n    \"exec_time_us\": {}\n  }},\n  \"hardware_probe\": {{\n    \"vulkan\": {{\"device_name\": \"{}\", \"vendor_id\": \"0x{:04x}\", \"api_version\": \"{}\"}}\n  }}\n}}\n",
+        snap.rows_lost,
+        run.element_count,
+        run.mismatched_words,
+        run.sha256_hex,
+        run.exec_time_us,
+        escape_json(&info.device_name),
+        info.vendor_id,
+        info.api_version_string()
+    );
+    if let Some(parent) = out_path.parent() {
+        if let Err(err) = fs::create_dir_all(parent) {
+            eprintln!("Failed to create trace directory: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Err(err) = fs::write(&out_path, json) {
+        eprintln!("Failed to write {}: {err}", out_path.display());
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "[trace] wrote M4 pkrtz parity telemetry to {} (rows_lost={})",
         out_path.display(),
         snap.rows_lost
     );

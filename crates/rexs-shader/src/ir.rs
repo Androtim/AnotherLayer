@@ -1847,6 +1847,32 @@ fn lift_vector_alu(
             let r = module.push_op(entry, IrType::F32, IrOp::SqrtF32(f), StageTag::Shared);
             vgpr_val.insert(vdst, (r, IrType::F32));
         }
+        VectorAluOp::VCvtPkrtzF16F32 => {
+            let a = resolve_operand_f32(module, entry, src0, vgpr_val, sgpr_val);
+            let b = resolve_operand_f32(
+                module,
+                entry,
+                src1.unwrap_or(Rdna2Operand::InlineFloatBits(0)),
+                vgpr_val,
+                sgpr_val,
+            );
+            let lo = lower_f32_to_f16_rtz(module, entry, a);
+            let hi = lower_f32_to_f16_rtz(module, entry, b);
+            let sixteen = module.push_op(entry, IrType::U32, IrOp::ConstU32(16), StageTag::Shared);
+            let hi_shifted = module.push_op(
+                entry,
+                IrType::U32,
+                IrOp::ShlU32(hi, sixteen),
+                StageTag::Shared,
+            );
+            let r = module.push_op(
+                entry,
+                IrType::U32,
+                IrOp::OrU32(lo, hi_shifted),
+                StageTag::Shared,
+            );
+            vgpr_val.insert(vdst, (r, IrType::U32));
+        }
         VectorAluOp::VMinF32 => {
             let a = resolve_operand_f32(module, entry, src0, vgpr_val, sgpr_val);
             let b = resolve_operand_f32(
@@ -2139,6 +2165,120 @@ fn resolve_operand_f32(
         ),
         _ => module.push_op(entry, IrType::F32, IrOp::ConstF32(0.0), StageTag::Shared),
     }
+}
+
+/// Lowers one `f32 -> f16` conversion with round-toward-zero to integer IR ops and returns the
+/// 16 result bits in the low half of a `U32`. Done with integer math (instead of
+/// `OpFConvert` + `FPRoundingMode RTZ`) so it needs no `Float16` / float-controls device
+/// support and gives identical results on every vendor.
+///
+/// Cases (`exp` is the biased f32 exponent): `exp == 255` -> Inf / quiet NaN; `exp >= 143`
+/// (finite, too large) -> largest finite half `0x7BFF` (round toward zero never reaches Inf);
+/// `exp >= 113` -> normal half, mantissa truncated; otherwise a half denormal (or zero),
+/// `(1.mant) >> (126 - exp)`, which is `0` for f32 zero / denormals.
+// Spec: IEEE 754-2019 binary16 (5 exponent bits, bias 15, 10 mantissa bits); AMD RDNA2 ISA
+// V_CVT_PKRTZ_F16_F32 (round toward zero, ignores the current rounding mode).
+fn lower_f32_to_f16_rtz(module: &mut ShaderModule, entry: BlockId, x: ValueId) -> ValueId {
+    let c = |m: &mut ShaderModule, v: u32| {
+        m.push_op(entry, IrType::U32, IrOp::ConstU32(v), StageTag::Shared)
+    };
+    let u = |m: &mut ShaderModule, op: IrOp| m.push_op(entry, IrType::U32, op, StageTag::Shared);
+    let b = |m: &mut ShaderModule, op: IrOp| m.push_op(entry, IrType::Bool, op, StageTag::Shared);
+
+    let bits = u(module, IrOp::BitcastF32ToU32(x));
+    let c16 = c(module, 16);
+    let c_sign = c(module, 0x8000);
+    let c_abs = c(module, 0x7FFF_FFFF);
+    let c23 = c(module, 23);
+    let c_mant = c(module, 0x7F_FFFF);
+    let c13 = c(module, 13);
+
+    let sign_shifted = u(module, IrOp::ShrU32(bits, c16));
+    let sign = u(module, IrOp::AndU32(sign_shifted, c_sign));
+    let abs = u(module, IrOp::AndU32(bits, c_abs));
+    let exp = u(module, IrOp::ShrU32(abs, c23));
+    let mant = u(module, IrOp::AndU32(abs, c_mant));
+
+    // Normal range: ((exp - 112) << 10) | (mant >> 13).
+    let c112 = c(module, 112);
+    let c10 = c(module, 10);
+    let e_half = u(module, IrOp::SubU32(exp, c112));
+    let e_shift = u(module, IrOp::ShlU32(e_half, c10));
+    let m_trunc = u(module, IrOp::ShrU32(mant, c13));
+    let normal = u(module, IrOp::OrU32(e_shift, m_trunc));
+
+    // Denormal range: (0x800000 | mant) >> (126 - exp), zero once the shift reaches 32.
+    let c_implicit = c(module, 0x80_0000);
+    let c126 = c(module, 126);
+    let c32 = c(module, 32);
+    let c0 = c(module, 0);
+    let full_mant = u(module, IrOp::OrU32(mant, c_implicit));
+    let shift = u(module, IrOp::SubU32(c126, exp));
+    let shift_ok = b(module, IrOp::CmpLtU32(shift, c32));
+    let safe_shift = u(
+        module,
+        IrOp::Select {
+            cond: shift_ok,
+            if_true: shift,
+            if_false: c0,
+        },
+    );
+    let shifted = u(module, IrOp::ShrU32(full_mant, safe_shift));
+    let denormal = u(
+        module,
+        IrOp::Select {
+            cond: shift_ok,
+            if_true: shifted,
+            if_false: c0,
+        },
+    );
+
+    // Inf / NaN: Inf -> 0x7C00, NaN -> quiet NaN keeping the top mantissa bits.
+    let c_inf = c(module, 0x7C00);
+    let c_qnan = c(module, 0x7E00);
+    let nan_payload = u(module, IrOp::OrU32(c_qnan, m_trunc));
+    let mant_zero = b(module, IrOp::CmpEqU32(mant, c0));
+    let special = u(
+        module,
+        IrOp::Select {
+            cond: mant_zero,
+            if_true: c_inf,
+            if_false: nan_payload,
+        },
+    );
+
+    let c113 = c(module, 113);
+    let c143 = c(module, 143);
+    let c255 = c(module, 255);
+    let c_max = c(module, 0x7BFF);
+    let ge_normal = b(module, IrOp::CmpGeU32(exp, c113));
+    let ge_overflow = b(module, IrOp::CmpGeU32(exp, c143));
+    let is_special = b(module, IrOp::CmpEqU32(exp, c255));
+    let r1 = u(
+        module,
+        IrOp::Select {
+            cond: ge_normal,
+            if_true: normal,
+            if_false: denormal,
+        },
+    );
+    let r2 = u(
+        module,
+        IrOp::Select {
+            cond: ge_overflow,
+            if_true: c_max,
+            if_false: r1,
+        },
+    );
+    let r3 = u(
+        module,
+        IrOp::Select {
+            cond: is_special,
+            if_true: special,
+            if_false: r2,
+        },
+    );
+    u(module, IrOp::OrU32(r3, sign))
 }
 
 fn resolve_operand_u32(

@@ -206,6 +206,8 @@ pub enum VectorAluOp {
     VRcpF32,
     VRsqF32,
     VSqrtF32,
+    /// `V_CVT_PKRTZ_F16_F32`: two f32 -> packed f16x2, round toward zero (low = src0, high = src1).
+    VCvtPkrtzF16F32,
     VAddNcU32,
     VLshlrevB32,
     VLshrrevB32,
@@ -615,6 +617,8 @@ impl Rdna2Decoder {
             15 => VectorAluOp::VMinF32,
             16 => VectorAluOp::VMaxF32,
             26 => VectorAluOp::VLshlrevB32,
+            // Spec: AMD RDNA2 ISA, VOP2 V_CVT_PKRTZ_F16_F32 = 47 (VOP3 = 256 + 47 = 303)
+            47 => VectorAluOp::VCvtPkrtzF16F32,
             22 => VectorAluOp::VLshrrevB32,
             27 => VectorAluOp::VAndB32,
             28 => VectorAluOp::VOrB32,
@@ -744,6 +748,7 @@ impl Rdna2Decoder {
             0x11C => VectorAluOp::VOrB32,
             0x11D => VectorAluOp::VXorB32,
             0x12B => VectorAluOp::VFmacF32,
+            0x12F => VectorAluOp::VCvtPkrtzF16F32,
             0x14B => VectorAluOp::VFmaF32,
             0x181 => VectorAluOp::VMovB32,
             0x185 => VectorAluOp::VCvtF32I32,
@@ -1190,6 +1195,16 @@ impl Rdna2Encoder {
         let (s0, lit) = src0.to_src9();
         self.words
             .push((0b011_1111 << 25) | (u32::from(vdst) << 17) | (42u32 << 9) | u32::from(s0));
+        if let Some(l) = lit {
+            self.words.push(l);
+        }
+    }
+
+    pub fn v_cvt_pkrtz_f16_f32(&mut self, vdst: u8, src0: Rdna2Operand, vsrc1: u8) {
+        let (s0, lit) = src0.to_src9();
+        self.words.push(
+            (47u32 << 25) | (u32::from(vdst) << 17) | (u32::from(vsrc1) << 9) | u32::from(s0),
+        );
         if let Some(l) = lit {
             self.words.push(l);
         }
@@ -1749,6 +1764,8 @@ mod tests {
         assert_eq!(decode_valu_op(&vop3(430)), VectorAluOp::VRsqF32);
         assert_eq!(decode_valu_op(&vop3(435)), VectorAluOp::VSqrtF32);
         assert_eq!(decode_valu_op(&vop3(331)), VectorAluOp::VFmaF32); // V_FMA_F32
+        assert_eq!(decode_valu_op(&[vop2(47)]), VectorAluOp::VCvtPkrtzF16F32); // V_CVT_PKRTZ_F16_F32
+        assert_eq!(decode_valu_op(&vop3(303)), VectorAluOp::VCvtPkrtzF16F32);
     }
 
     #[test]
