@@ -62,4 +62,4 @@ jobs:
       - name: Check crate licenses and sources
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          arguments: check licenses
+          arguments: licenses

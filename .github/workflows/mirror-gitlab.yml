@@ -1,0 +1,29 @@
+name: Mirror to Private GitLab
+
+on:
+  push:
+    branches: [main]
+    tags: ['*']
+  workflow_dispatch:
+
+jobs:
+  mirror:
+    name: Push mirror to private GitLab
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full git history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Mirror refs to GitLab
+        env:
+          GITLAB_MIRROR_TOKEN: ${{ secrets.GITLAB_MIRROR_TOKEN }}
+          GITLAB_MIRROR_REPO: ${{ vars.GITLAB_MIRROR_REPO }}
+        run: |
+          if [ -z "$GITLAB_MIRROR_TOKEN" ] || [ -z "$GITLAB_MIRROR_REPO" ]; then
+            echo "Mirror secret or variable not configured; skipping."
+            exit 0
+          fi
+          AUTH=$(printf "oauth2:%s" "$GITLAB_MIRROR_TOKEN" | base64 -w0)
+          git -c http.extraHeader="Authorization: Basic ${AUTH}" push "https://gitlab.com/${GITLAB_MIRROR_REPO}.git" "HEAD:refs/heads/main" --tags
