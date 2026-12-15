@@ -73,15 +73,15 @@
   },
   "rhi": {
     "frame_count": 1,
-    "mean_ms": 17.8820,
-    "p50_ms": 17.8820,
-    "p95_ms": 17.8820,
-    "p99_ms": 17.8820,
-    "fps_mean": 55.9222,
-    "fps_1pct_low": 55.9222,
-    "fps_0_1pct_low": 55.9222,
-    "cpu_time_us": 17882,
-    "gpu_time_us": 17882,
+    "mean_ms": 35.7080,
+    "p50_ms": 35.7080,
+    "p95_ms": 35.7080,
+    "p99_ms": 35.7080,
+    "fps_mean": 28.0049,
+    "fps_1pct_low": 28.0049,
+    "fps_0_1pct_low": 28.0049,
+    "cpu_time_us": 35708,
+    "gpu_time_us": 35708,
     "command_submissions": 1,
     "fence_wait_stalls": 0,
     "pso_shader_compiles": 1,
@@ -102,13 +102,13 @@
     ]
   },
   "recent_events": [
-    {"seq":1,"timestamp_ns":160458500,"thread_tag":11607861069573327826,"domain":"rhi","kind":"vulkan.device_init","duration_us":null,"message":"Vulkan 1.4.357 initialized on `NVIDIA GeForce RTX 4060 Ti` (baseline=true, memory_budget=true)","fields":{"api_version":"1.4.357","async_transfer_queue":true,"baseline_bindless":true,"device_id":10243,"device_name":"NVIDIA GeForce RTX 4060 Ti","instance_api":"1.4.357","vendor_id":4318}},
-    {"seq":2,"timestamp_ns":328595900,"thread_tag":11607861069573327826,"domain":"rhi","kind":"d3d12.device_init","duration_us":null,"message":"D3D12 initialized on `NVIDIA GeForce RTX 4060 Ti` (SM 6.7, Tier 3, DXR 3)","fields":{"baseline_bindless":true,"device_name":"NVIDIA GeForce RTX 4060 Ti","dxr_tier":3,"resource_binding_tier":3,"shader_model":"6.7"}},
-    {"seq":3,"timestamp_ns":328856800,"thread_tag":11607861069573327826,"domain":"rhi","kind":"vulkan.streaming_init","duration_us":null,"message":"Vulkan async transfer streaming ready (distinct_xfer=true, rebar=true, host_cached=true, vendor_img_align=1024 B, effective_align=4096 B)","fields":{"distinct_async_transfer_queue":true,"effective_small_tex_alignment_bytes":4096,"observed_vendor_alignment_bytes":1024,"readback_host_cached":true,"sub_64kib_packing_supported":true,"upload_ring_rebar":true}},
-    {"seq":4,"timestamp_ns":329211900,"thread_tag":11607861069573327826,"domain":"rhi","kind":"shader.rayquery_lower","duration_us":null,"message":"Lowered 0 RDNA2 IMAGE_BVH64_INTERSECT_RAY op(s) -> 0 SPV_KHR_ray_query ops in `m4_rdna2_tex_sample_branch`","fields":{"bvh64_ops_lowered":0,"ray_query_ops_emitted":0,"shader":"m4_rdna2_tex_sample_branch"}},
-    {"seq":5,"timestamp_ns":329381300,"thread_tag":11607861069573327826,"domain":"rhi","kind":"shader.rdna2_to_spirv","duration_us":470,"message":"Compiled RDNA2 shader `m4_rdna2_tex_sample_branch` (52 insns -> 616 SPIR-V 1.5 words, ray_query=false, wqm_lowered=1)","fields":{"bvh64_ops_lowered":0,"rdna2_insns":52,"shader":"m4_rdna2_tex_sample_branch","spirv_words":616,"uses_ray_query":false,"wave64_ops_lowered":1,"wqm_ops_lowered":1}},
-    {"seq":6,"timestamp_ns":343629500,"thread_tag":11607861069573327826,"domain":"memory","kind":"dma.readback","duration_us":null,"message":"DMA readback 16384 B (DeviceLocal#1 -> Readback#2)","fields":{"bytes":16384,"dst_id":2,"src_id":1}},
-    {"seq":7,"timestamp_ns":347330500,"thread_tag":11607861069573327826,"domain":"rhi","kind":"vulkan.rdna2_expanded_tex_branch","duration_us":17882,"message":"Live Vulkan RDNA2 IMAGE_SAMPLE + if/else (64x64): SSIM=1.000000 diff_px=0 pooled_align=4096 B saved=61440 B fnv1a=0x6636909315dd4ab5","fields":{"diff_pixels":0,"fnv1a_64_hex":"0x6636909315dd4ab5","small_tex_aligned_bytes":4096,"small_tex_saved_bytes":61440,"ssim":1.000000}}
+    {"seq":1,"timestamp_ns":146430000,"thread_tag":11607861069573327826,"domain":"rhi","kind":"vulkan.device_init","duration_us":null,"message":"Vulkan 1.4.357 initialized on `NVIDIA GeForce RTX 4060 Ti` (baseline=true, memory_budget=true)","fields":{"api_version":"1.4.357","async_transfer_queue":true,"baseline_bindless":true,"device_id":10243,"device_name":"NVIDIA GeForce RTX 4060 Ti","instance_api":"1.4.357","vendor_id":4318}},
+    {"seq":2,"timestamp_ns":323347700,"thread_tag":11607861069573327826,"domain":"rhi","kind":"d3d12.device_init","duration_us":null,"message":"D3D12 initialized on `NVIDIA GeForce RTX 4060 Ti` (SM 6.7, Tier 3, DXR 3)","fields":{"baseline_bindless":true,"device_name":"NVIDIA GeForce RTX 4060 Ti","dxr_tier":3,"resource_binding_tier":3,"shader_model":"6.7"}},
+    {"seq":3,"timestamp_ns":323596700,"thread_tag":11607861069573327826,"domain":"rhi","kind":"vulkan.streaming_init","duration_us":null,"message":"Vulkan async transfer streaming ready (distinct_xfer=true, rebar=true, host_cached=true, vendor_img_align=1024 B, effective_align=4096 B)","fields":{"distinct_async_transfer_queue":true,"effective_small_tex_alignment_bytes":4096,"observed_vendor_alignment_bytes":1024,"readback_host_cached":true,"sub_64kib_packing_supported":true,"upload_ring_rebar":true}},
+    {"seq":4,"timestamp_ns":324071400,"thread_tag":11607861069573327826,"domain":"rhi","kind":"shader.rayquery_lower","duration_us":null,"message":"Lowered 0 RDNA2 IMAGE_BVH64_INTERSECT_RAY op(s) -> 0 SPV_KHR_ray_query ops in `m4_rdna2_tex_sample_branch`","fields":{"bvh64_ops_lowered":0,"ray_query_ops_emitted":0,"shader":"m4_rdna2_tex_sample_branch"}},
+    {"seq":5,"timestamp_ns":324338200,"thread_tag":11607861069573327826,"domain":"rhi","kind":"shader.rdna2_to_spirv","duration_us":683,"message":"Compiled RDNA2 shader `m4_rdna2_tex_sample_branch` (52 insns -> 616 SPIR-V 1.5 words, ray_query=false, wqm_lowered=1)","fields":{"bvh64_ops_lowered":0,"rdna2_insns":52,"shader":"m4_rdna2_tex_sample_branch","spirv_words":616,"uses_ray_query":false,"wave64_ops_lowered":1,"wqm_ops_lowered":1}},
+    {"seq":6,"timestamp_ns":356299000,"thread_tag":11607861069573327826,"domain":"memory","kind":"dma.readback","duration_us":null,"message":"DMA readback 16384 B (DeviceLocal#1 -> Readback#2)","fields":{"bytes":16384,"dst_id":2,"src_id":1}},
+    {"seq":7,"timestamp_ns":360135300,"thread_tag":11607861069573327826,"domain":"rhi","kind":"vulkan.rdna2_expanded_tex_branch","duration_us":35708,"message":"Live Vulkan RDNA2 IMAGE_SAMPLE + if/else (64x64): SSIM=1.000000 diff_px=0 pooled_align=4096 B saved=61440 B fnv1a=0x6636909315dd4ab5","fields":{"diff_pixels":0,"fnv1a_64_hex":"0x6636909315dd4ab5","small_tex_aligned_bytes":4096,"small_tex_saved_bytes":61440,"ssim":1.000000}}
   ],
   "m4_shader_expanded": {
     "wave_target": "wave32",
@@ -134,7 +134,7 @@
     "small_tex_saved_alignment_bytes": 61440,
     "observed_vendor_alignment_bytes": 1024,
     "effective_small_tex_alignment_bytes": 4096,
-    "exec_time_us": 17882
+    "exec_time_us": 35708
   },
   "hardware_probe": {
     "vulkan": {

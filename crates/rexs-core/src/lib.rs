@@ -1,7 +1,9 @@
 //! Core shared types, build metadata, structured errors, and telemetry primitives for ReXS.
 
+pub mod hash;
 pub mod telemetry;
 
+pub use hash::{sha256, sha256_hex};
 pub use telemetry::{
     sanitize_label, AmdIsaInstruction, ClassByteCounters, FlightRecorder, HleCallDisposition,
     HleTelemetry, ImportCallCounts, LoaderTelemetry, MemoryTelemetry, ProvenanceMetadata,

@@ -764,6 +764,9 @@ impl Rdna2Decoder {
         })
     }
 
+    /// Decodes a 64-bit RDNA2 `SMEM` instruction (`0b111101` / `0x3D`), including
+    /// `S_LOAD_DWORD*` and `S_BUFFER_LOAD_DWORD` (`0x08`) / `S_BUFFER_LOAD_DWORDX4` (`0x0A`).
+    // Spec: https://gpuopen.com/documentation/amd-isa-documentation/
     fn decode_smem(words: &[u32], pc: usize, w0: u32) -> Result<Rdna2Instruction, RexsError> {
         let w1 = *words.get(pc + 1).ok_or_else(|| {
             RexsError::parse(
@@ -771,6 +774,8 @@ impl Rdna2Decoder {
                 format!("truncated SMEM instruction at word {pc}"),
             )
         })?;
+        // SMEM word 0: [31:26]=0b111101, [25:18]=OP, [16]=GLC, [14]=DLC, [12:6]=SDATA, [5:0]=SBASE/2
+        // SMEM word 1: [31:25]=SOFFSET (0x7D=NULL), [20:0]=OFFSET
         let op_raw = ((w0 >> 18) & 0xFF) as u8;
         let sdata = ((w0 >> 6) & 0x7F) as u8;
         let sbase = ((w0 & 0x3F) as u8).saturating_mul(2);
@@ -1373,15 +1378,34 @@ impl Rdna2Encoder {
         );
     }
 
-    pub fn s_load_dwordx4(&mut self, sdata: u8, sbase_sgpr: u8, offset: u32) {
+    fn encode_smem(&mut self, opcode: u8, sdata: u8, sbase_sgpr: u8, offset: u32) {
+        // Spec: https://gpuopen.com/documentation/amd-isa-documentation/
+        // SMEM: [31:26]=0b111101, [25:18]=OP, [14]=DLC, [12:6]=SDATA, [5:0]=SBASE/2;
+        // w1[31:25]=SOFFSET (0x7D=NULL), w1[20:0]=OFFSET.
         self.words.push(
             (0b111101 << 26)
-                | (0x02u32 << 18)
+                | (u32::from(opcode) << 18)
                 | (1u32 << 14)
                 | (u32::from(sdata & 0x7F) << 6)
                 | u32::from((sbase_sgpr / 2) & 0x3F),
         );
-        self.words.push(offset & 0x001F_FFFF);
+        self.words.push((0x7Du32 << 25) | (offset & 0x001F_FFFF));
+    }
+
+    pub fn s_load_dwordx4(&mut self, sdata: u8, sbase_sgpr: u8, offset: u32) {
+        self.encode_smem(0x02, sdata, sbase_sgpr, offset);
+    }
+
+    /// Encodes AMD RDNA2 `S_BUFFER_LOAD_DWORD` (`SMEM` opcode `0x08`).
+    // Spec: https://gpuopen.com/documentation/amd-isa-documentation/
+    pub fn s_buffer_load_dword(&mut self, sdata: u8, sbase_sgpr: u8, offset: u32) {
+        self.encode_smem(0x08, sdata, sbase_sgpr, offset);
+    }
+
+    /// Encodes AMD RDNA2 `S_BUFFER_LOAD_DWORDX4` (`SMEM` opcode `0x0A`).
+    // Spec: https://gpuopen.com/documentation/amd-isa-documentation/
+    pub fn s_buffer_load_dwordx4(&mut self, sdata: u8, sbase_sgpr: u8, offset: u32) {
+        self.encode_smem(0x0A, sdata, sbase_sgpr, offset);
     }
 
     pub fn global_load_dword(&mut self, vdst: u8, vaddr: u8, saddr_sgpr: u8, offset: i16) {
@@ -1629,5 +1653,38 @@ mod tests {
         assert!(Rdna2Decoder::decode(&[(0b111100 << 26) | (0xE6 << 18)]).is_err());
         // VOP1 with literal marker 0xFF but missing literal word
         assert!(Rdna2Decoder::decode(&[(0b011_1111 << 25) | (1 << 9) | 255]).is_err());
+    }
+
+    #[test]
+    fn decodes_smem_s_buffer_load_dword_and_dwordx4() {
+        let mut enc = Rdna2Encoder::new();
+        enc.s_buffer_load_dwordx4(12, 0, 0);
+        enc.s_buffer_load_dword(16, 4, 16);
+        enc.s_endpgm();
+        let words = enc.finish();
+        let decoded = Rdna2Decoder::decode(&words).expect("SMEM buffer loads decode");
+        assert_eq!(decoded.len(), 3);
+        assert!(matches!(
+            decoded[0].kind,
+            Rdna2InsnKind::Memory {
+                op: MemOp::SBufferLoadDwordx4,
+                data_reg: 12,
+                sbase_or_srsrc: 0,
+                offset: 0,
+                is_scalar: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            decoded[1].kind,
+            Rdna2InsnKind::Memory {
+                op: MemOp::SBufferLoadDword,
+                data_reg: 16,
+                sbase_or_srsrc: 4,
+                offset: 16,
+                is_scalar: true,
+                ..
+            }
+        ));
     }
 }

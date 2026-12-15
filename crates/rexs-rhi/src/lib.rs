@@ -53,8 +53,9 @@ pub use vulkan_3d::{
 pub use vulkan_rt::{
     execute_rdna2_4k_rtoff, execute_rdna2_4k_rton, execute_rdna2_compute_alu,
     execute_rdna2_compute_loop, execute_rdna2_expanded_tex_branch, execute_rdna2_rayquery_triangle,
-    ComputeAluRunResult, ComputeLoopRunResult, ExpandedTexBranchRunResult, Parity4kRunResult,
-    RayQueryRunResult, M4_4K_HEIGHT, M4_4K_READBACK_CHUNK_BYTES, M4_4K_WIDTH,
+    execute_rdna2_ubo_compute, ComputeAluRunResult, ComputeLoopRunResult,
+    ExpandedTexBranchRunResult, Parity4kRunResult, RayQueryRunResult, UboComputeRunResult,
+    UboPassDispatchResult, M4_4K_HEIGHT, M4_4K_READBACK_CHUNK_BYTES, M4_4K_WIDTH,
 };
 pub use vulkan_streaming::{
     ExternalVulkanPressure, VendorImageAlignmentInfo, VulkanPlacedBlock, VulkanSmallTextureHandle,

@@ -851,6 +851,24 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
 
     if let Some(val) = load_json(
         root,
+        "progress/traces/m4-shader-cache-ubo-hardware.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_live_hardware_trace(
+            &val,
+            "progress/traces/m4-shader-cache-ubo-hardware.json",
+            &mut violations,
+        );
+        validate_m4_shader_cache_ubo_trace(
+            &val,
+            "progress/traces/m4-shader-cache-ubo-hardware.json",
+            &mut violations,
+        );
+    }
+
+    if let Some(val) = load_json(
+        root,
         "progress/traces/m4-3d-graphics-hardware.json",
         &mut violations,
     ) {
@@ -1642,6 +1660,45 @@ fn validate_m5_30min_soak_trace(val: &JsonVal, path: &str, violations: &mut Vec<
             path: path.to_owned(),
             rule: "devlog-schema",
             detail: "M5 30-min soak trace missing `samples` array".to_owned(),
+        }),
+    }
+}
+
+fn validate_m4_shader_cache_ubo_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
+    let Some(obj) = val.as_obj() else {
+        return;
+    };
+    let Some(m4) = obj.get("m4_shader_cache_ubo").and_then(JsonVal::as_obj) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M4 shader cache + UBO trace missing `m4_shader_cache_ubo` object".to_owned(),
+        });
+        return;
+    };
+    for (key, min_val) in [
+        ("cache_hits", 1.0),
+        ("cache_misses", 1.0),
+        ("corrupt_evictions", 1.0),
+        ("ubo_param_sets", 2.0),
+        ("cold_compile_us", 1.0),
+        ("warm_load_us", 1.0),
+    ] {
+        match m4.get(key) {
+            Some(JsonVal::Num(n)) if *n >= min_val => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M4 shader cache + UBO trace requires `{key} >= {min_val}`"),
+            }),
+        }
+    }
+    match m4.get("diff_elements") {
+        Some(JsonVal::Num(d)) if *d == 0.0 => {}
+        _ => violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M4 shader cache + UBO trace requires `diff_elements == 0`".to_owned(),
         }),
     }
 }

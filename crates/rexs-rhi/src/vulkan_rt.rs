@@ -36,8 +36,8 @@ use rexs_core::{
 use rexs_shader::{
     build_expanded_test_texture_rgba8, reference_4k_rtoff_rgba8, reference_4k_rton_rgba8,
     reference_compute_alu_f32, reference_compute_loop_f32, reference_expanded_tex_branch_rgba8,
-    reference_rayquery_triangle_rgba8, CompiledRdna2Shader, M4_4K_RT_TRIANGLE_VERTICES,
-    M4_TRIANGLE_VERTICES,
+    reference_rayquery_triangle_rgba8, reference_ubo_compute_f32, CompiledRdna2Shader,
+    M4_4K_RT_TRIANGLE_VERTICES, M4_TRIANGLE_VERTICES,
 };
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -78,6 +78,7 @@ const VK_FORMAT_R32G32B32_SFLOAT: u32 = 106;
 const VK_INDEX_TYPE_NONE_KHR: u32 = 1_000_165_000;
 const VK_DESCRIPTOR_TYPE_SAMPLER: u32 = 0;
 const VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: u32 = 2;
+const VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: u32 = 6;
 const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: u32 = 7;
 const VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: u32 = 1_000_150_000;
 const VK_FILTER_NEAREST: u32 = 0;
@@ -87,6 +88,7 @@ const VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: u32 = 5;
 const VK_SHADER_STAGE_COMPUTE_BIT: VkFlags = 0x0000_0020;
 const VK_PIPELINE_BIND_POINT_COMPUTE: u32 = 1;
 
+const VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT: VkFlags = 0x0000_0010;
 const VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT: VkFlags = 0x0002_0000;
 const VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR: VkFlags = 0x0008_0000;
 const VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR: VkFlags = 0x0010_0000;
@@ -109,6 +111,7 @@ const VK_QUERY_RESULT_WAIT_BIT: VkFlags = 0x0000_0002;
 
 const VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT: VkFlags = 0x0000_0800;
 const VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR: VkFlags = 0x0200_0000;
+const VK_ACCESS_UNIFORM_READ_BIT: VkFlags = 0x0000_0008;
 const VK_ACCESS_SHADER_READ_BIT: VkFlags = 0x0000_0020;
 const VK_ACCESS_SHADER_WRITE_BIT: VkFlags = 0x0000_0040;
 const VK_ACCESS_TRANSFER_READ_BIT: VkFlags = 0x0000_0800;
@@ -578,6 +581,32 @@ pub struct ComputeLoopRunResult {
     pub gpu_sha256_hex: String,
     pub ref_fnv1a_64_hex: String,
     pub ref_sha256_hex: String,
+    pub exec_time_us: u64,
+}
+
+/// Per-dispatch parity result for one dynamic UBO parameter set.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UboPassDispatchResult {
+    pub param_set_index: usize,
+    pub element_count: usize,
+    pub diff_elements: usize,
+    pub bit_exact_match: bool,
+    pub sha256_match: bool,
+    pub gpu_fnv1a_64_hex: String,
+    pub gpu_sha256_hex: String,
+    pub ref_fnv1a_64_hex: String,
+    pub ref_sha256_hex: String,
+    pub dispatch_time_us: u64,
+}
+
+/// Result of executing an RDNA2 SMEM UBO (`s_buffer_load_dwordx4`) SPIR-V 1.5 shader
+/// across multiple dynamic UBO parameter sets without pipeline recompilation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UboComputeRunResult {
+    pub passes: Vec<UboPassDispatchResult>,
+    pub total_diff_elements: usize,
+    pub all_bit_exact: bool,
+    pub all_sha256_match: bool,
     pub exec_time_us: u64,
 }
 
@@ -1249,6 +1278,536 @@ fn run_rdna2_compute_f32_pipeline(
     let _ = allocator.release_placed(gpu_placed.id, 1, recorder);
 
     exec_res
+}
+
+/// Executes an RDNA2 SMEM Uniform Buffer (`s_buffer_load_dwordx4` / `s_buffer_load_dword`)
+/// SPIR-V 1.5 compute shader on live Vulkan hardware across multiple UBO parameter sets
+/// using a single compiled `VkPipeline` (proving dynamic UBO updates need zero recompile).
+pub fn execute_rdna2_ubo_compute(
+    vk_dev: &VulkanDevice,
+    allocator: &mut GpuResourceAllocator,
+    spirv_words: &[u32],
+    input: &[f32],
+    ubo_sets: &[&[[f32; 4]]],
+    recorder: Option<&FlightRecorder>,
+) -> Result<UboComputeRunResult, RexsError> {
+    if ubo_sets.is_empty() || input.is_empty() {
+        return Err(RexsError::invalid_input(
+            "rhi::vulkan_rt",
+            "execute_rdna2_ubo_compute requires non-empty input and UBO sets",
+        ));
+    }
+
+    let total_start = Instant::now();
+    let rt_fns = unsafe { RtDeviceFns::load(vk_dev)? };
+    let dfns = vk_dev.device_fns();
+    let dev = vk_dev.vk_device();
+
+    let byte_len = std::mem::size_of_val(input) as u64;
+    let max_ubo_vec4s = ubo_sets.iter().map(|s| s.len()).max().unwrap_or(1).max(4);
+    let ubo_bytes_len = (max_ubo_vec4s * 16) as u64;
+    let in_bytes: Vec<u8> = input.iter().flat_map(|f| f.to_le_bytes()).collect();
+
+    let gpu_placed =
+        allocator.alloc_placed(TelemetryMemoryClass::DeviceLocal, byte_len, 4096, recorder)?;
+    let rb_handle = allocator.alloc_readback_buffer(byte_len, recorder)?;
+
+    let (ubo_buf, ubo_mem) = vk_dev.create_buffer_with_memory(
+        ubo_bytes_len,
+        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+    )?;
+    let (up_buf, up_mem) = vk_dev.create_buffer_with_memory(
+        byte_len,
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+    )?;
+    let (in_buf, in_mem) = vk_dev.create_buffer_with_memory(
+        byte_len,
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+    )?;
+    let (out_buf, out_mem) = vk_dev.create_buffer_with_memory(
+        byte_len,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+    )?;
+    let (rb_buf, rb_mem) = vk_dev.create_buffer_with_memory(
+        byte_len,
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+            | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+            | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+    )?;
+
+    let mut shader_mod: VkShaderModule = VK_NULL_HANDLE;
+    let mut set_layout: VkDescriptorSetLayout = VK_NULL_HANDLE;
+    let mut pipe_layout: VkPipelineLayout = VK_NULL_HANDLE;
+    let mut desc_pool: VkDescriptorPool = VK_NULL_HANDLE;
+    let mut pipeline: VkPipeline = VK_NULL_HANDLE;
+
+    let exec_res = (|| -> Result<Vec<UboPassDispatchResult>, RexsError> {
+        unsafe { upload_host_buffer(vk_dev, up_mem, &in_bytes)? };
+
+        let mod_info = VkShaderModuleCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO_VAL,
+            p_next: ptr::null(),
+            flags: 0,
+            code_size: spirv_words.len() * 4,
+            p_code: spirv_words.as_ptr(),
+        };
+        let res =
+            unsafe { (dfns.create_shader_module)(dev, &mod_info, ptr::null(), &mut shader_mod) };
+        if res != VK_SUCCESS {
+            return Err(RexsError::new(
+                ErrorKind::BackendFailure,
+                "rhi::vulkan_rt",
+                format!("vkCreateShaderModule(UBO) failed: {res}"),
+            ));
+        }
+
+        let bindings = [
+            VkDescriptorSetLayoutBinding {
+                binding: 0,
+                descriptor_type: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                p_immutable_samplers: ptr::null(),
+            },
+            VkDescriptorSetLayoutBinding {
+                binding: 1,
+                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                p_immutable_samplers: ptr::null(),
+            },
+            VkDescriptorSetLayoutBinding {
+                binding: 2,
+                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                p_immutable_samplers: ptr::null(),
+            },
+        ];
+        let dsl_info = VkDescriptorSetLayoutCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            binding_count: 3,
+            p_bindings: bindings.as_ptr(),
+        };
+        let res = unsafe {
+            (rt_fns.create_descriptor_set_layout)(dev, &dsl_info, ptr::null(), &mut set_layout)
+        };
+        if res != VK_SUCCESS {
+            return Err(RexsError::new(
+                ErrorKind::BackendFailure,
+                "rhi::vulkan_rt",
+                format!("vkCreateDescriptorSetLayout(UBO) failed: {res}"),
+            ));
+        }
+
+        let pl_info = VkPipelineLayoutCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO_VAL,
+            p_next: ptr::null(),
+            flags: 0,
+            set_layout_count: 1,
+            p_set_layouts: &set_layout,
+            push_constant_range_count: 0,
+            p_push_constant_ranges: ptr::null(),
+        };
+        let res =
+            unsafe { (dfns.create_pipeline_layout)(dev, &pl_info, ptr::null(), &mut pipe_layout) };
+        if res != VK_SUCCESS {
+            return Err(RexsError::new(
+                ErrorKind::BackendFailure,
+                "rhi::vulkan_rt",
+                format!("vkCreatePipelineLayout(UBO) failed: {res}"),
+            ));
+        }
+
+        let pool_sizes = [
+            VkDescriptorPoolSize {
+                ty: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                descriptor_count: 1,
+            },
+            VkDescriptorPoolSize {
+                ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptor_count: 2,
+            },
+        ];
+        let dp_info = VkDescriptorPoolCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            max_sets: 1,
+            pool_size_count: 2,
+            p_pool_sizes: pool_sizes.as_ptr(),
+        };
+        let res =
+            unsafe { (rt_fns.create_descriptor_pool)(dev, &dp_info, ptr::null(), &mut desc_pool) };
+        if res != VK_SUCCESS {
+            return Err(RexsError::new(
+                ErrorKind::BackendFailure,
+                "rhi::vulkan_rt",
+                format!("vkCreateDescriptorPool(UBO) failed: {res}"),
+            ));
+        }
+
+        let alloc_ds = VkDescriptorSetAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            p_next: ptr::null(),
+            descriptor_pool: desc_pool,
+            descriptor_set_count: 1,
+            p_set_layouts: &set_layout,
+        };
+        let mut desc_set: VkDescriptorSet = VK_NULL_HANDLE;
+        let res = unsafe { (rt_fns.allocate_descriptor_sets)(dev, &alloc_ds, &mut desc_set) };
+        if res != VK_SUCCESS {
+            return Err(RexsError::new(
+                ErrorKind::BackendFailure,
+                "rhi::vulkan_rt",
+                format!("vkAllocateDescriptorSets(UBO) failed: {res}"),
+            ));
+        }
+
+        let ubo_info = VkDescriptorBufferInfo {
+            buffer: ubo_buf,
+            offset: 0,
+            range: ubo_bytes_len,
+        };
+        let buf_in_info = VkDescriptorBufferInfo {
+            buffer: in_buf,
+            offset: 0,
+            range: VK_WHOLE_SIZE,
+        };
+        let buf_out_info = VkDescriptorBufferInfo {
+            buffer: out_buf,
+            offset: 0,
+            range: VK_WHOLE_SIZE,
+        };
+        let writes = [
+            VkWriteDescriptorSet {
+                s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                p_next: ptr::null(),
+                dst_set: desc_set,
+                dst_binding: 0,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                p_image_info: ptr::null(),
+                p_buffer_info: &ubo_info,
+                p_texel_buffer_view: ptr::null(),
+            },
+            VkWriteDescriptorSet {
+                s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                p_next: ptr::null(),
+                dst_set: desc_set,
+                dst_binding: 1,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                p_image_info: ptr::null(),
+                p_buffer_info: &buf_in_info,
+                p_texel_buffer_view: ptr::null(),
+            },
+            VkWriteDescriptorSet {
+                s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                p_next: ptr::null(),
+                dst_set: desc_set,
+                dst_binding: 2,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                p_image_info: ptr::null(),
+                p_buffer_info: &buf_out_info,
+                p_texel_buffer_view: ptr::null(),
+            },
+        ];
+        unsafe { (rt_fns.update_descriptor_sets)(dev, 3, writes.as_ptr(), 0, ptr::null()) };
+
+        let entry = b"main\0";
+        let cp_info = VkComputePipelineCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            stage: VkPipelineShaderStageCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL,
+                p_next: ptr::null(),
+                flags: 0,
+                stage: VK_SHADER_STAGE_COMPUTE_BIT,
+                module: shader_mod,
+                p_name: entry.as_ptr(),
+                p_specialization_info: ptr::null(),
+            },
+            layout: pipe_layout,
+            base_pipeline_handle: VK_NULL_HANDLE,
+            base_pipeline_index: -1,
+        };
+        let res = unsafe {
+            (rt_fns.create_compute_pipelines)(
+                dev,
+                VK_NULL_HANDLE,
+                1,
+                &cp_info,
+                ptr::null(),
+                &mut pipeline,
+            )
+        };
+        if res != VK_SUCCESS {
+            return Err(RexsError::new(
+                ErrorKind::BackendFailure,
+                "rhi::vulkan_rt",
+                format!("vkCreateComputePipelines(UBO) failed: {res}"),
+            ));
+        }
+
+        let mut passes = Vec::with_capacity(ubo_sets.len());
+        let groups = (input.len() as u32).div_ceil(64);
+        for (idx, &ubo_vec4s) in ubo_sets.iter().enumerate() {
+            let pass_start = Instant::now();
+            let mut ubo_bytes = vec![0u8; ubo_bytes_len as usize];
+            for (v_idx, vec4) in ubo_vec4s.iter().enumerate() {
+                for (c_idx, &f) in vec4.iter().enumerate() {
+                    let off = v_idx * 16 + c_idx * 4;
+                    ubo_bytes[off..off + 4].copy_from_slice(&f.to_le_bytes());
+                }
+            }
+            unsafe { upload_host_buffer(vk_dev, ubo_mem, &ubo_bytes)? };
+
+            let cmd = vk_dev.alloc_and_begin_cmd()?;
+            unsafe {
+                if idx == 0 {
+                    (dfns.cmd_copy_buffer)(cmd, up_buf, in_buf, 1, &[0, 0, byte_len]);
+                }
+                let barriers_in = [
+                    VkBufferMemoryBarrier {
+                        s_type: VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                        p_next: ptr::null(),
+                        src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                        dst_access_mask: VK_ACCESS_SHADER_READ_BIT,
+                        src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                        dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                        buffer: in_buf,
+                        offset: 0,
+                        size: VK_WHOLE_SIZE,
+                    },
+                    VkBufferMemoryBarrier {
+                        s_type: VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                        p_next: ptr::null(),
+                        src_access_mask: 0,
+                        dst_access_mask: VK_ACCESS_UNIFORM_READ_BIT,
+                        src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                        dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                        buffer: ubo_buf,
+                        offset: 0,
+                        size: VK_WHOLE_SIZE,
+                    },
+                ];
+                (dfns.cmd_pipeline_barrier)(
+                    cmd,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    0,
+                    0,
+                    ptr::null(),
+                    2,
+                    barriers_in.as_ptr(),
+                    0,
+                    ptr::null(),
+                );
+                (dfns.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+                (rt_fns.cmd_bind_descriptor_sets)(
+                    cmd,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    pipe_layout,
+                    0,
+                    1,
+                    &desc_set,
+                    0,
+                    ptr::null(),
+                );
+                (rt_fns.cmd_dispatch)(cmd, groups, 1, 1);
+
+                let b_out = VkBufferMemoryBarrier {
+                    s_type: VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                    p_next: ptr::null(),
+                    src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
+                    dst_access_mask: VK_ACCESS_TRANSFER_READ_BIT,
+                    src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                    dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                    buffer: out_buf,
+                    offset: 0,
+                    size: VK_WHOLE_SIZE,
+                };
+                (dfns.cmd_pipeline_barrier)(
+                    cmd,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    0,
+                    0,
+                    ptr::null(),
+                    1,
+                    &b_out,
+                    0,
+                    ptr::null(),
+                );
+                (dfns.cmd_copy_buffer)(cmd, out_buf, rb_buf, 1, &[0, 0, byte_len]);
+                let b_rb = VkBufferMemoryBarrier {
+                    s_type: VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                    p_next: ptr::null(),
+                    src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                    dst_access_mask: VK_ACCESS_HOST_READ_BIT,
+                    src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                    dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                    buffer: rb_buf,
+                    offset: 0,
+                    size: VK_WHOLE_SIZE,
+                };
+                (dfns.cmd_pipeline_barrier)(
+                    cmd,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_HOST_BIT,
+                    0,
+                    0,
+                    ptr::null(),
+                    1,
+                    &b_rb,
+                    0,
+                    ptr::null(),
+                );
+            }
+
+            allocator.submit_readback(&gpu_placed, &rb_handle, byte_len, recorder)?;
+            let sub_res = vk_dev.submit_and_wait(cmd);
+            unsafe {
+                (dfns.free_command_buffers)(dev, vk_dev.command_pool(), 1, &cmd);
+            }
+            sub_res?;
+
+            let out_bytes = unsafe { readback_host_buffer(vk_dev, rb_mem, byte_len as usize)? };
+            let gpu_output: Vec<f32> = out_bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            let cpu_ref = reference_ubo_compute_f32(input, ubo_vec4s);
+            let diff_elements = gpu_output
+                .iter()
+                .zip(cpu_ref.iter())
+                .filter(|(g, r)| g.to_bits() != r.to_bits())
+                .count();
+            let bit_exact_match = diff_elements == 0 && gpu_output.len() == cpu_ref.len();
+
+            let ref_bytes: Vec<u8> = cpu_ref.iter().flat_map(|f| f.to_le_bytes()).collect();
+            let gpu_fnv1a_64_hex = format!("0x{:016x}", fnv1a_64(&out_bytes));
+            let gpu_sha256_hex = sha256_hex(&out_bytes);
+            let ref_fnv1a_64_hex = format!("0x{:016x}", fnv1a_64(&ref_bytes));
+            let ref_sha256_hex = sha256_hex(&ref_bytes);
+            let sha256_match = gpu_sha256_hex == ref_sha256_hex;
+            let dispatch_time_us = pass_start.elapsed().as_micros().max(1) as u64;
+
+            if let Some(rec) = recorder {
+                rec.record_visual_hash(
+                    &format!("vulkan_rdna2_ubo_set_{idx}"),
+                    idx as u64,
+                    &gpu_fnv1a_64_hex,
+                );
+                let mut fields = BTreeMap::new();
+                fields.insert(
+                    "param_set_index".to_owned(),
+                    TelemetryValue::U64(idx as u64),
+                );
+                fields.insert(
+                    "diff_elements".to_owned(),
+                    TelemetryValue::U64(diff_elements as u64),
+                );
+                fields.insert(
+                    "bit_exact_match".to_owned(),
+                    TelemetryValue::Bool(bit_exact_match),
+                );
+                fields.insert(
+                    "sha256_match".to_owned(),
+                    TelemetryValue::Bool(sha256_match),
+                );
+                fields.insert(
+                    "gpu_sha256".to_owned(),
+                    TelemetryValue::Str(gpu_sha256_hex.clone()),
+                );
+                rec.emit_event(
+                    SubsystemDomain::Rhi,
+                    "vulkan.rdna2_ubo_compute",
+                    Some(dispatch_time_us),
+                    format!(
+                        "Live Vulkan UBO dispatch #{idx}: diff_elements={diff_elements} bit_exact={bit_exact_match} sha256_match={sha256_match}"
+                    ),
+                    fields,
+                );
+            }
+
+            passes.push(UboPassDispatchResult {
+                param_set_index: idx,
+                element_count: gpu_output.len(),
+                diff_elements,
+                bit_exact_match,
+                sha256_match,
+                gpu_fnv1a_64_hex,
+                gpu_sha256_hex,
+                ref_fnv1a_64_hex,
+                ref_sha256_hex,
+                dispatch_time_us,
+            });
+        }
+        Ok(passes)
+    })();
+
+    unsafe {
+        if pipeline != VK_NULL_HANDLE {
+            (dfns.destroy_pipeline)(dev, pipeline, ptr::null());
+        }
+        if desc_pool != VK_NULL_HANDLE {
+            (rt_fns.destroy_descriptor_pool)(dev, desc_pool, ptr::null());
+        }
+        if pipe_layout != VK_NULL_HANDLE {
+            (dfns.destroy_pipeline_layout)(dev, pipe_layout, ptr::null());
+        }
+        if set_layout != VK_NULL_HANDLE {
+            (rt_fns.destroy_descriptor_set_layout)(dev, set_layout, ptr::null());
+        }
+        if shader_mod != VK_NULL_HANDLE {
+            (dfns.destroy_shader_module)(dev, shader_mod, ptr::null());
+        }
+        (dfns.destroy_buffer)(dev, rb_buf, ptr::null());
+        (dfns.free_memory)(dev, rb_mem, ptr::null());
+        (dfns.destroy_buffer)(dev, out_buf, ptr::null());
+        (dfns.free_memory)(dev, out_mem, ptr::null());
+        (dfns.destroy_buffer)(dev, in_buf, ptr::null());
+        (dfns.free_memory)(dev, in_mem, ptr::null());
+        (dfns.destroy_buffer)(dev, up_buf, ptr::null());
+        (dfns.free_memory)(dev, up_mem, ptr::null());
+        (dfns.destroy_buffer)(dev, ubo_buf, ptr::null());
+        (dfns.free_memory)(dev, ubo_mem, ptr::null());
+    }
+    let _ = allocator.free_dma_buffer(rb_handle.id, recorder);
+    let _ = allocator.release_placed(gpu_placed.id, 1, recorder);
+
+    let passes = exec_res?;
+    let total_diff_elements = passes.iter().map(|p| p.diff_elements).sum();
+    let all_bit_exact = passes.iter().all(|p| p.bit_exact_match);
+    let all_sha256_match = passes.iter().all(|p| p.sha256_match);
+    let exec_time_us = total_start.elapsed().as_micros().max(1) as u64;
+
+    Ok(UboComputeRunResult {
+        passes,
+        total_diff_elements,
+        all_bit_exact,
+        all_sha256_match,
+        exec_time_us,
+    })
 }
 
 /// Builds hardware BLAS + TLAS on the live Vulkan GPU, queries and runs BLAS serialization

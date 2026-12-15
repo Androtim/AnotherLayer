@@ -24,6 +24,7 @@
 - [Entry #7 — 2026-12-15: Real 30-Minute Unattended RTX 4060 Ti Endurance Soak & Leak-Watchdog Proof (`M5`, `--m5-30min-soak`)](#entry-7--2026-12-15-real-30-minute-unattended-rtx-4060-ti-endurance-soak--leak-watchdog-proof-m5---m5-30min-soak)
 - [Entry #8 — 2026-12-15: Live RDNA2 Vertex + Fragment 3D Graphics Pipeline & Depth-Tested Rendering on RTX 4060 Ti (`M4`, `--m4-3d-graphics`)](#entry-8--2026-12-15-live-rdna2-vertex--fragment-3d-graphics-pipeline--depth-tested-rendering-on-rtx-4060-ti-m4---m4-3d-graphics)
 - [Entry #9 — 2026-12-15: Multi-Threaded PE64 Execution, Per-Thread TLS, SEH Unwind Registration & Async VFS Streaming (`M5`, Block B)](#entry-9--2026-12-15-multi-threaded-pe64-execution-per-thread-tls-seh-unwind-registration--async-vfs-streaming-m5-block-b)
+- [Entry #10 — 2026-12-15: RDNA2 Uniform Constant Buffers, Bindless Descriptors, SPIR-V Opcode Audit & Local On-Disk Shader Cache (`M4`/`M5`, Block C)](#entry-10--2026-12-15-rdna2-uniform-constant-buffers-bindless-descriptors-spir-v-opcode-audit--local-on-disk-shader-cache-m4m5-block-c)
 - [Specifications, Citations & Credits](#specifications-citations--credits)
 
 ---
@@ -592,23 +593,114 @@ In `crates/rexs-hle/src/vfs.rs` and `crates/rexs-hle/src/threading.rs`, we imple
 
 ---
 
+## Entry #10 — 2026-12-15: RDNA2 Uniform Constant Buffers, Bindless Descriptors, SPIR-V Opcode Audit & Local On-Disk Shader Cache (`M4`/`M5`, Block C)
+
+### Why We Built This
+Earlier shaders baked numbers directly into instructions or read every input from general storage buffers. In real 3D workloads, camera matrices, lighting colors, and material settings change every frame—so a shader needs to read uniform constant buffers dynamically without ever being recompiled. At the same time, modern scenes reference hundreds of textures per pass, which requires bindless descriptor arrays instead of rebinding pipelines between draws, and storing compiled SPIR-V binaries locally on disk avoids repeating translation work across launches. Finally, external Linux/AMD (`RX 6600` Mesa RADV) testing by `@arthurvanl` in PR `#8` and PR `#9` proved why every SPIR-V opcode constant must be verified automatically against the Khronos Unified Spec.
+
+### 10.1 SMEM Uniform Buffer Loads (`s_buffer_load_dword` / `s_buffer_load_dwordx4`) & Bindless Descriptor Arrays (`crates/rexs-shader`)
+1. **RDNA2 `SMEM` Constant Buffer Decoding & Encoding (`crates/rexs-shader/src/rdna2.rs`):**
+   - AMD RDNA2 Scalar Memory (`SMEM`, primary encoding `0b111101` / `0x3D`) reads uniform constants once per wave into scalar registers (`SGPR`s) using a 4-`SGPR` buffer descriptor (`SBASE = w0[5:0] * 2`), destination `SDATA = w0[12:6]`, `DLC = w0[14]`, `SOFFSET = w1[31:25]` (`0x7D` = `NULL`), and 21-bit byte `OFFSET = w1[20:0]` [3].
+   - `S_BUFFER_LOAD_DWORD` (`OP = 0x08`) loads one 32-bit float/word (`dword_index = offset / 4`) into `s[SDATA]`; `S_BUFFER_LOAD_DWORDX4` (`OP = 0x0A`) loads an aligned 16-byte `vec4` (`vec4_index = offset / 16`) into `s[SDATA..SDATA+3]`.
+   - `lift_rdna2_to_ir_with_inputs` lowers these into typed SSA `IrOp::UniformLoadScalar` and `IrOp::UniformLoadVec4` nodes, extracting scalar components into `state.sgpr_val` so downstream vector FMA/ALU instructions (`v_fma_f32`) read dynamic UBO uniforms natively [3].
+2. **SPIR-V 1.5 `Uniform` (`Block`) UBOs & `OpTypeArray` Layout (`crates/rexs-shader/src/spirv.rs`):**
+   - `BindingKind::UniformBuffer { vec4_count }` emits a `std140`-compatible `OpTypeArray %v4f32 %const_N` (`ArrayStride = 16`), wrapped in a `Block`-decorated `OpTypeStruct` (`Offset = 0`) in `StorageClass::Uniform` (`2`), bound to `VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER` (`6`) [4, 5].
+   - Because SPIR-V forbids forward references from `OpTypeArray` to `OpConstant` lengths, `emit_spirv` emits scalar types and integer constants *before* descriptor compound types.
+3. **Bindless Descriptor Arrays (`SPV_EXT_descriptor_indexing`):**
+   - `BindingKind::SampledImage2dArray` + `IrOp::SampleTexture2dArray` emits `OpExtension "SPV_EXT_descriptor_indexing"` alongside `OpCapability ShaderNonUniform` (`5301`), `OpCapability RuntimeDescriptorArray` (`5302`), and `OpCapability SampledImageArrayNonUniformIndexing` (`5307`) [5].
+   - Pre-allocating the `OpAccessChain`, `OpLoad`, and `OpSampledImage` result IDs before Section 7 lets `emit_spirv` decorate all three with `NonUniform` (`5300`) so any wave lane can index dynamically into a runtime-sized `OpTypeRuntimeArray` of 2D textures without pipeline rebinding.
+4. **Automated Khronos SPIR-V Unified Spec Opcode Audit + Cross-OS Linux/RADV Credit (`@arthurvanl`):**
+   - `@arthurvanl` tested `--m4-shader-loops` and `--m4-shader-expanded` on Linux + `AMD Radeon RX 6600` (Mesa RADV `Vulkan 1.4.363`), contributing PR `#8` (making `D3D12` optional off Windows) and PR `#9` (fixing `OpGroupNonUniformQuadBroadcast = 365` and `OpGroupNonUniformQuadSwap = 366`, which had been off by one at `364`/`365` and failed `spirv-val`) [5, 10].
+   - To make sure an off-by-one SPIR-V opcode can never slip through again, `audit_all_spirv_opcodes_against_khronos_unified_spec` now verifies every single `OP_*`, `CAP_*`, `SC_*`, `DEC_*`, and `EXEC_MODEL_*` constant in `spirv.rs` against the Khronos SPIR-V Unified Spec numeric IDs and asserts zero duplicate opcodes.
+
+<svg viewBox="0 0 820 245" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="ReXS SMEM Uniform Buffers, Bindless Descriptor Indexing, and Atomic RXSC Shader Cache">
+  <rect x="0" y="0" width="820" height="245" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="20" y="24" font-family="sans-serif" font-size="13" font-weight="700" fill="#0f172a">RDNA2 SMEM UBOs, Bindless Descriptor Indexing &amp; Atomic Local SPIR-V Cache (`RXSC`)</text>
+  <rect x="20" y="42" width="184" height="84" rx="6" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.5"/>
+  <text x="112" y="61" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#1e3a8a">RDNA2 SMEM &amp; MIMG</text>
+  <text x="112" y="78" text-anchor="middle" font-family="monospace" font-size="10" fill="#1e40af">s_buffer_load_dword(x4)</text>
+  <text x="112" y="93" text-anchor="middle" font-family="monospace" font-size="10" fill="#1e40af">OP 0x08 / 0x0A -&gt; SGPRs</text>
+  <text x="112" y="108" text-anchor="middle" font-family="monospace" font-size="10" fill="#1e40af">IMAGE_SAMPLE -&gt; Bindless</text>
+  <line x1="204" y1="84" x2="232" y2="84" stroke="#475569" stroke-width="1.8"/>
+  <polygon points="232,80 240,84 232,88" fill="#475569"/>
+  <rect x="240" y="42" width="188" height="84" rx="6" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.5"/>
+  <text x="334" y="61" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#14532d">SHA-256 Cache Key</text>
+  <text x="334" y="78" text-anchor="middle" font-family="monospace" font-size="10" fill="#166534">RDNA2 + Stage + Wave32/64</text>
+  <text x="334" y="93" text-anchor="middle" font-family="monospace" font-size="10" fill="#166534">Bindings + InputLayout</text>
+  <text x="334" y="108" text-anchor="middle" font-family="monospace" font-size="10" fill="#166534">Vendor + Device + Driver</text>
+  <line x1="428" y1="84" x2="456" y2="84" stroke="#475569" stroke-width="1.8"/>
+  <polygon points="456,80 464,84 456,88" fill="#475569"/>
+  <rect x="464" y="42" width="166" height="84" rx="6" fill="#fefce8" stroke="#ca8a04" stroke-width="1.5"/>
+  <text x="547" y="61" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#713f12">Atomic .rxsc Store</text>
+  <text x="547" y="78" text-anchor="middle" font-family="monospace" font-size="10" fill="#854d0e">Temp Write -&gt; Rename</text>
+  <text x="547" y="93" text-anchor="middle" font-family="monospace" font-size="10" fill="#854d0e">Trailing SHA-256 Check</text>
+  <text x="547" y="108" text-anchor="middle" font-family="monospace" font-size="10" fill="#854d0e">Corrupt -&gt; Evict+Heal</text>
+  <line x1="630" y1="84" x2="658" y2="84" stroke="#475569" stroke-width="1.8"/>
+  <polygon points="658,80 666,84 658,88" fill="#475569"/>
+  <rect x="666" y="42" width="134" height="84" rx="6" fill="#faf5ff" stroke="#9333ea" stroke-width="1.5"/>
+  <text x="733" y="61" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#581c87">SPIR-V 1.5 Audit</text>
+  <text x="733" y="78" text-anchor="middle" font-family="monospace" font-size="10" fill="#6b21a8">OpTypeArray (28)</text>
+  <text x="733" y="93" text-anchor="middle" font-family="monospace" font-size="10" fill="#6b21a8">Quad Ops (365/366)</text>
+  <text x="733" y="108" text-anchor="middle" font-family="monospace" font-size="10" fill="#6b21a8">Bindless (5300..07)</text>
+  <rect x="20" y="144" width="248" height="82" rx="6" fill="#fff7ed" stroke="#ea580c" stroke-width="1.5"/>
+  <text x="144" y="164" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#7c2d12">Live Vulkan UBO Pipeline</text>
+  <text x="144" y="181" text-anchor="middle" font-family="monospace" font-size="10" fill="#9a3412">VK_DESCRIPTOR_TYPE_UNIFORM</text>
+  <text x="144" y="196" text-anchor="middle" font-family="monospace" font-size="10" fill="#9a3412">1 Pipeline -&gt; 2 UBO Sets</text>
+  <text x="144" y="211" text-anchor="middle" font-family="monospace" font-size="10" fill="#9a3412">Zero Shader Recompile</text>
+  <line x1="268" y1="185" x2="296" y2="185" stroke="#ea580c" stroke-width="1.8"/>
+  <polygon points="296,181 304,185 296,189" fill="#ea580c"/>
+  <rect x="304" y="144" width="236" height="82" rx="6" fill="#ecfeff" stroke="#0891b2" stroke-width="1.5"/>
+  <text x="422" y="164" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#164e63">RTX 4060 Ti Parity</text>
+  <text x="422" y="181" text-anchor="middle" font-family="monospace" font-size="10" fill="#155e75">Pass 0 &amp; Pass 1: 0 diff</text>
+  <text x="422" y="196" text-anchor="middle" font-family="monospace" font-size="10" fill="#155e75">bit_exact=true SHA-256</text>
+  <text x="422" y="211" text-anchor="middle" font-family="monospace" font-size="10" fill="#155e75">Expanded PR #9: SSIM 1.0</text>
+  <line x1="540" y1="185" x2="568" y2="185" stroke="#0891b2" stroke-width="1.8"/>
+  <polygon points="568,181 576,185 568,189" fill="#0891b2"/>
+  <rect x="576" y="144" width="224" height="82" rx="6" fill="#f8fafc" stroke="#94a3b8" stroke-width="1"/>
+  <text x="688" y="164" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#0f172a">Telemetry &amp; Trace</text>
+  <text x="688" y="181" text-anchor="middle" font-family="monospace" font-size="10" fill="#059669">cold=137 us | warm=65 us</text>
+  <text x="688" y="196" text-anchor="middle" font-family="monospace" font-size="10" fill="#059669">2.11x | 1 Corrupt Evicted</text>
+  <text x="688" y="211" text-anchor="middle" font-family="monospace" font-size="10" fill="#059669">m4-shader-cache-ubo-hw</text>
+</svg>
+
+### 10.2 Machine-Local Atomic On-Disk SPIR-V Shader Cache (`crates/rexs-shader/src/cache.rs`)
+- **Strict Local-Only Design:** `LocalShaderCache` reads and writes strictly on the user's own local filesystem—zero network fetches or shared shader downloads.
+- **Deterministic SHA-256 Key (`rexs_core::sha256`):** Hashes `(rdna2_words, stage, wave_target, workgroup_size, bindings, stage_inputs, compiler_version, device_vendor_id, device_id, driver_version)` so any driver update, GPU swap, wave-width switch, or binding layout change produces a distinct `<key_sha256>.rxsc` file.
+- **Binary Format (`RXSC` v1) & Atomic Write-Rename:** Each `.rxsc` file stores `[magic="RXSC" (4 B) | version=1 (4 B) | key_sha256 (32 B) | rdna2_insn_count (4 B) | compile_us (8 B) | spirv_word_count (4 B) | spirv_words | trailing_sha256 (32 B)]`. New entries write to `<key>.rxsc.tmp.<pid>.<seq>`, flush, and atomically `rename` into place so concurrent threads never observe a half-written cache file.
+- **Self-Healing Corruption Guard:** On cache lookup, any truncated payload, magic/version/key mismatch, SHA-256 digest failure, or `validate_spirv` rejection removes the damaged file, increments `corrupt_evictions`, emits `shader.cache_corrupt_eviction` to `FlightRecorder`, and cleanly recompiles from RDNA2.
+
+### 10.3 Live RTX 4060 Ti Verification (`--m4-shader-cache-ubo` & `--m4-shader-expanded`)
+
+| Shader Cache, UBO & PR #9 Verification Metric | Observed Value (`NVIDIA GeForce RTX 4060 Ti`, Vulkan `1.4.357`) |
+| :--- | :--- |
+| **RDNA2 UBO Shader (`s_buffer_load_dwordx4` + `dword`)** | **`7` RDNA2 insns → `317` SPIR-V 1.5 words** (`uses_uniform_buffers = true`, SHA-256 `6eba504a...0209f0ed`) |
+| **Cold Compile vs. Steady Warm Disk Reload** | **Cold compile: `137 µs`** · **Steady warm disk reload + SHA-256 verify: `65 µs` (`2.11x` faster)** *(first post-rename read on Windows hits `3,147 µs` Defender AV scan before dropping to `65 µs`)* |
+| **Corrupt Entry Recovery & Cache Counters** | **`3` hits** · **`2` misses** · **`1` corrupt eviction** (flipped byte auto-detected by SHA-256, evicted, and healed cleanly) |
+| **Dynamic UBO Parameter Set #0 (No Recompile)** | **`64` `f32`s** · **`diff_elements = 0`** · **`bit_exact = true`** · **`sha256_match = true`** (`4e14528b...41d2d93`, `1,358 µs`) |
+| **Dynamic UBO Parameter Set #1 (Same `VkPipeline`)** | **`64` `f32`s** · **`diff_elements = 0`** · **`bit_exact = true`** · **`sha256_match = true`** (`cf1c3663...6826a01`, `87 µs`) |
+| **PR #9 `--m4-shader-expanded` RTX Cross-Check** | **`52` RDNA2 insns → `616` SPIR-V words** · **`SSIM = 1.000000`** · **`diff_px = 0 / 4,096`** · `fnv1a = 0x6636909315dd4ab5` |
+| **Lossless Flight Telemetry** | **`16` events** · **`rows_lost = 0`** (`progress/traces/m4-shader-cache-ubo-hardware.json`) [10] |
+
+---
+
 ## Specifications, Citations & Credits
 
 ### Technical Specifications & Legal References
 
 - **[1] Microsoft Corporation.** *PE Format (PE and COFF Specification)* & *x64 Calling Convention* — PE32+ headers, `.reloc` base relocations (`DataDirectory[5]`), `.pdata` `RUNTIME_FUNCTION` table (`DataDirectory[3]`), `IMAGE_TLS_DIRECTORY64` (`DataDirectory[9]`), `VirtualAlloc`/`VirtualProtect` `W^X`, and Win64 ABI stack/register rules. `learn.microsoft.com/windows/win32/debug/pe-format`
 - **[2] Advanced Micro Devices (AMD).** *AMD64 Architecture Programmer's Manual, Volume 3: General-Purpose and System Instructions* — `CLZERO`, `EXTRQ`, `INSERTQ`, `MONITORX`, and `MWAITX` encodings and semantics.
-- **[3] Advanced Micro Devices (AMD).** *AMD RDNA 2 Instruction Set Architecture Reference Guide (GFX10.3)* — `SOP*`, `VOP*`, `MIMG`, `s_wqm_b64`, `IMAGE_SAMPLE`, `IMAGE_BVH64_INTERSECT_RAY` (`0xE6`), and scalar conditional branches.
-- **[4] The Khronos Group.** *Vulkan 1.4 Specification* — `VK_EXT_memory_budget`, `VK_KHR_timeline_semaphore`, `VK_KHR_dynamic_rendering`, `VK_KHR_buffer_device_address`, `VK_KHR_push_descriptor`, `VK_KHR_swapchain`, `VK_EXT_swapchain_colorspace`, and WSI extensions. `registry.khronos.org/vulkan/`
-- **[5] The Khronos Group.** *Vulkan Ray Tracing (`VK_KHR_acceleration_structure`, `VK_KHR_ray_query`) & SPIR-V 1.5 Specification (`SPV_KHR_ray_query`)* — Inline ray query traversal, structured control flow (`OpSelectionMerge`, `OpLoopMerge`, `OpPhi`), and `OpImageSampleExplicitLod`.
+- **[3] Advanced Micro Devices (AMD).** *AMD RDNA 2 Instruction Set Architecture Reference Guide (GFX10.3)* — `SOP*`, `VOP*`, `SMEM` (`s_buffer_load_dword` / `s_buffer_load_dwordx4`), `MIMG`, `s_wqm_b64`, `IMAGE_SAMPLE`, `IMAGE_BVH64_INTERSECT_RAY` (`0xE6`), and scalar conditional branches.
+- **[4] The Khronos Group.** *Vulkan 1.4 Specification* — `VK_EXT_memory_budget`, `VK_EXT_descriptor_indexing`, `VK_KHR_timeline_semaphore`, `VK_KHR_dynamic_rendering`, `VK_KHR_buffer_device_address`, `VK_KHR_push_descriptor`, `VK_KHR_swapchain`, `VK_EXT_swapchain_colorspace`, and WSI extensions. `registry.khronos.org/vulkan/`
+- **[5] The Khronos Group.** *Vulkan Ray Tracing (`VK_KHR_acceleration_structure`, `VK_KHR_ray_query`) & SPIR-V 1.5 Unified Specification (`SPV_KHR_ray_query`, `SPV_EXT_descriptor_indexing`)* — Inline ray query traversal, structured control flow (`OpSelectionMerge`, `OpLoopMerge`, `OpPhi`), `OpGroupNonUniformQuadBroadcast` (`365`) / `QuadSwap` (`366`), bindless descriptor arrays (`RuntimeDescriptorArray`, `ShaderNonUniform`), and `OpImageSampleExplicitLod`.
 - **[6] Microsoft Corporation.** *Direct3D 12 & DXGI Specifications (`DirectX-Specs`)* — `ID3D12Device`, Small Resource Placement (`D3D12SmallResources`), `IDXGIAdapter3::QueryVideoMemoryInfo`, `DXGI_FEATURE_PRESENT_ALLOW_TEARING`, and `IDXGIOutput6` HDR10 metadata. `microsoft.github.io/DirectX-Specs`
 - **[7] Microsoft Corporation.** *Microsoft GDK Public Developer Documentation* — Xbox Graphics Texture Layout (`XG` / `XGCreateTextureComputer`), Audio Hardware Acceleration (`AcpHal` / `xapu` / `chad`), and console media lifecycle interfaces.
 - **[8] Advanced Micro Devices (AMD).** *AMD FidelityFX SDK Open-Source Loader Contract* — `ffxCreateContext`, `ffxDestroyContext`, `ffxQuery`, `ffxDispatch`, quality modes, and Halton jitter guidance. `gpuopen.com/manuals/fidelityfx_sdk/`
 - **[9] European Union & French Republic.** *EU Directive 2009/24/EC (Article 6 — Software Interoperability)*; *French Law No. 2004-575 (LCEN Art. 6-III-2)*; and *General Data Protection Regulation (GDPR)*.
-- **[10] ReXS Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #9, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, and `m5-mt-vfs-runtime.json`).
+- **[10] ReXS Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #10, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, and `m4-shader-cache-ubo-hardware.json`).
 
 ### Credits & Acknowledgments
 
 - **Androtim** — Project Founder, Lead Architect & Maintainer (`ReXS` → `XBuild`; beta series `Build 1`, `Build 2`, ...).
+- **[@arthurvanl](https://github.com/arthurvanl) (Arthur)** — Linux Mesa RADV (`AMD Radeon RX 6600`) hardware verification & `spirv-val` audit ([#7](https://github.com/Androtim/ReXS/issues/7)), optional non-Windows D3D12 probe fix (PR `#8`), and `OpGroupNonUniformQuadBroadcast` / `QuadSwap` (`365`/`366`) fix (PR `#9`).
 - **Traktool** — Independent Compatibility Researcher (hardware/memory forensics on PCIe WC readback cliffs & descriptor pinning, plus `OrviaKnowledge` benchmark schema discussions).
 - **Contributors & Hardware Testers** — Permanently recorded in [`CREDITS.md`](../CREDITS.md).

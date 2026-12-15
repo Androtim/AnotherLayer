@@ -1,0 +1,187 @@
+{
+  "schema_version": 1,
+  "run_id": "m4-shader-cache-ubo-hardware",
+  "source": "live_hardware",
+  "source_label": "Live Hardware",
+  "rows_lost": 0,
+  "event_count": 16,
+  "provenance": {
+    "brand": "ReXS",
+    "build_commit": "m4-shader-cache-ubo-live",
+    "crate_version": "0.1.0",
+    "target_os": "windows",
+    "target_arch": "x86_64",
+    "run_kind": "live_hardware",
+    "cpu_features": {
+      "sse4a": false,
+      "clzero": false,
+      "monitorx": false
+    }
+  },
+  "loader": {
+    "pe_sections_mapped": 0,
+    "base_relocs_applied": 0,
+    "base_relocs_dir64": 0,
+    "base_relocs_highlow": 0,
+    "base_relocs_absolute": 0,
+    "static_tls_template_bytes": 0,
+    "static_tls_zero_fill_bytes": 0,
+    "static_tls_callbacks_count": 0,
+    "pdata_runtime_functions_scanned": 0,
+    "amd_isa_detected_total": 0,
+    "amd_isa_rewritten_total": 0,
+    "clzero_detected": 0,
+    "clzero_rewritten": 0,
+    "insertq_detected": 0,
+    "insertq_rewritten": 0,
+    "extrq_detected": 0,
+    "extrq_rewritten": 0,
+    "monitorx_detected": 0,
+    "monitorx_rewritten": 0,
+    "mwaitx_detected": 0,
+    "mwaitx_rewritten": 0,
+    "ud_traps_unhandled": 0,
+    "scan_wall_us": 0,
+    "rewrite_wall_us": 0
+  },
+  "memory": {
+    "classes": {
+      "DeviceLocal": {"live_bytes": 65536, "peak_bytes": 65536, "alloc_count": 1, "free_count": 0},
+      "Upload": {"live_bytes": 0, "peak_bytes": 0, "alloc_count": 0, "free_count": 0},
+      "Readback": {"live_bytes": 0, "peak_bytes": 256, "alloc_count": 1, "free_count": 1},
+      "HostMappedDynamic": {"live_bytes": 0, "peak_bytes": 0, "alloc_count": 0, "free_count": 0},
+      "TransientAliased": {"live_bytes": 0, "peak_bytes": 0, "alloc_count": 0, "free_count": 0}
+    },
+    "dma_upload_bytes": 0,
+    "dma_readback_bytes": 512,
+    "readback_cap_hits": 0,
+    "small_tex_pool_hits": 0,
+    "small_tex_saved_alignment_bytes": 0,
+    "placed_reuse_hits": 0,
+    "placed_reuse_misses": 1,
+    "va_mapped_pages": 0,
+    "va_map_ops": 0,
+    "va_unmap_ops": 0,
+    "va_fault_count": 0,
+    "va_dirty_flushes": 0,
+    "va_dirty_pages_flushed": 0,
+    "vram_budget_bytes": 7529824256,
+    "vram_usage_bytes": 29351936,
+    "vram_headroom_bytes": 7500472320,
+    "pressure_0_1": 0.0000,
+    "reported_budget_clamp_ratio": 1.0000
+  },
+  "rhi": {
+    "frame_count": 0,
+    "mean_ms": 0.0000,
+    "p50_ms": 0.0000,
+    "p95_ms": 0.0000,
+    "p99_ms": 0.0000,
+    "fps_mean": 0.0000,
+    "fps_1pct_low": 0.0000,
+    "fps_0_1pct_low": 0.0000,
+    "cpu_time_us": 0,
+    "gpu_time_us": 0,
+    "command_submissions": 0,
+    "fence_wait_stalls": 0,
+    "pso_shader_compiles": 2,
+    "pso_cache_hits": 3,
+    "pso_cache_misses": 2,
+    "swapchain_resizes": 0
+  },
+  "hle": {
+    "import_calls_handled": 0,
+    "import_calls_stubbed": 0,
+    "import_calls_unhandled": 0,
+    "error_count": 0,
+    "fault_count": 0,
+    "per_symbol_calls": {
+    },
+    "visual_hash_checksums": [
+      {"label": "vulkan_rdna2_ubo_set_0", "frame_index": 0, "fnv1a_64_hex": "0x79f395f2fa1f9139"},
+      {"label": "vulkan_rdna2_ubo_set_1", "frame_index": 1, "fnv1a_64_hex": "0xd7b769152057878b"}
+    ]
+  },
+  "recent_events": [
+    {"seq":1,"timestamp_ns":170259000,"thread_tag":11607861069573327826,"domain":"rhi","kind":"vulkan.device_init","duration_us":null,"message":"Vulkan 1.4.357 initialized on `NVIDIA GeForce RTX 4060 Ti` (baseline=true, memory_budget=true)","fields":{"api_version":"1.4.357","async_transfer_queue":true,"baseline_bindless":true,"device_id":10243,"device_name":"NVIDIA GeForce RTX 4060 Ti","instance_api":"1.4.357","vendor_id":4318}},
+    {"seq":2,"timestamp_ns":335485800,"thread_tag":11607861069573327826,"domain":"rhi","kind":"d3d12.device_init","duration_us":null,"message":"D3D12 initialized on `NVIDIA GeForce RTX 4060 Ti` (SM 6.7, Tier 3, DXR 3)","fields":{"baseline_bindless":true,"device_name":"NVIDIA GeForce RTX 4060 Ti","dxr_tier":3,"resource_binding_tier":3,"shader_model":"6.7"}},
+    {"seq":3,"timestamp_ns":335919200,"thread_tag":11607861069573327826,"domain":"rhi","kind":"shader.rayquery_lower","duration_us":null,"message":"Lowered 0 RDNA2 IMAGE_BVH64_INTERSECT_RAY op(s) -> 0 SPV_KHR_ray_query ops in `m4_rdna2_ubo_compute`","fields":{"bvh64_ops_lowered":0,"ray_query_ops_emitted":0,"shader":"m4_rdna2_ubo_compute"}},
+    {"seq":4,"timestamp_ns":335979500,"thread_tag":11607861069573327826,"domain":"rhi","kind":"shader.rdna2_to_spirv","duration_us":131,"message":"Compiled RDNA2 shader `m4_rdna2_ubo_compute` (7 insns -> 317 SPIR-V 1.5 words, ray_query=false, wqm_lowered=0)","fields":{"bvh64_ops_lowered":0,"rdna2_insns":7,"shader":"m4_rdna2_ubo_compute","spirv_words":317,"uses_ray_query":false,"wave64_ops_lowered":0,"wqm_ops_lowered":0}},
+    {"seq":5,"timestamp_ns":336551000,"thread_tag":11607861069573327826,"domain":"rhi","kind":"shader.cache_miss","duration_us":137,"message":"LocalShaderCache MISS `m4_rdna2_ubo_compute` key=0df19f5920cc... compiled in 137 us (evicted_corrupt=false)","fields":{"cache_hits":0,"cache_misses":1,"compile_time_saved_us":0,"compile_us":137,"corrupt_evictions":0,"evicted_corrupt":false,"key_sha256":"0df19f5920cc87b45dc2b80140e73ee526471ee3b57f42d97607f3d2a9b0b4d1","shader":"m4_rdna2_ubo_compute","spirv_sha256":"6eba504a5a892efece9b9914715b0d1769fa8c04d73ad977d5bd93750209f0ed"}},
+    {"seq":6,"timestamp_ns":339714000,"thread_tag":11607861069573327826,"domain":"rhi","kind":"shader.cache_hit","duration_us":3147,"message":"LocalShaderCache HIT `m4_rdna2_ubo_compute` key=0df19f5920cc... load=3147 us saved=0 us","fields":{"cache_hits":1,"cache_misses":1,"compile_time_saved_us":0,"corrupt_evictions":0,"key_sha256":"0df19f5920cc87b45dc2b80140e73ee526471ee3b57f42d97607f3d2a9b0b4d1","load_us":3147,"shader":"m4_rdna2_ubo_compute","spirv_sha256":"6eba504a5a892efece9b9914715b0d1769fa8c04d73ad977d5bd93750209f0ed"}},
+    {"seq":7,"timestamp_ns":343252800,"thread_tag":11607861069573327826,"domain":"rhi","kind":"shader.cache_corrupt_eviction","duration_us":null,"message":"LocalShaderCache auto-evicted corrupt entry `m4_rdna2_ubo_compute` (SHA-256 integrity checksum mismatch)","fields":{"corrupt_evictions":1,"key_sha256":"0df19f5920cc87b45dc2b80140e73ee526471ee3b57f42d97607f3d2a9b0b4d1","reason":"SHA-256 integrity checksum mismatch","shader":"m4_rdna2_ubo_compute"}},
+    {"seq":8,"timestamp_ns":343268300,"thread_tag":11607861069573327826,"domain":"rhi","kind":"shader.rayquery_lower","duration_us":null,"message":"Lowered 0 RDNA2 IMAGE_BVH64_INTERSECT_RAY op(s) -> 0 SPV_KHR_ray_query ops in `m4_rdna2_ubo_compute`","fields":{"bvh64_ops_lowered":0,"ray_query_ops_emitted":0,"shader":"m4_rdna2_ubo_compute"}},
+    {"seq":9,"timestamp_ns":343284300,"thread_tag":11607861069573327826,"domain":"rhi","kind":"shader.rdna2_to_spirv","duration_us":27,"message":"Compiled RDNA2 shader `m4_rdna2_ubo_compute` (7 insns -> 317 SPIR-V 1.5 words, ray_query=false, wqm_lowered=0)","fields":{"bvh64_ops_lowered":0,"rdna2_insns":7,"shader":"m4_rdna2_ubo_compute","spirv_words":317,"uses_ray_query":false,"wave64_ops_lowered":0,"wqm_ops_lowered":0}},
+    {"seq":10,"timestamp_ns":343826900,"thread_tag":11607861069573327826,"domain":"rhi","kind":"shader.cache_miss","duration_us":31,"message":"LocalShaderCache MISS `m4_rdna2_ubo_compute` key=0df19f5920cc... compiled in 31 us (evicted_corrupt=true)","fields":{"cache_hits":1,"cache_misses":2,"compile_time_saved_us":0,"compile_us":31,"corrupt_evictions":1,"evicted_corrupt":true,"key_sha256":"0df19f5920cc87b45dc2b80140e73ee526471ee3b57f42d97607f3d2a9b0b4d1","shader":"m4_rdna2_ubo_compute","spirv_sha256":"6eba504a5a892efece9b9914715b0d1769fa8c04d73ad977d5bd93750209f0ed"}},
+    {"seq":11,"timestamp_ns":346752200,"thread_tag":11607861069573327826,"domain":"rhi","kind":"shader.cache_hit","duration_us":2911,"message":"LocalShaderCache HIT `m4_rdna2_ubo_compute` key=0df19f5920cc... load=2911 us saved=0 us","fields":{"cache_hits":2,"cache_misses":2,"compile_time_saved_us":0,"corrupt_evictions":1,"key_sha256":"0df19f5920cc87b45dc2b80140e73ee526471ee3b57f42d97607f3d2a9b0b4d1","load_us":2911,"shader":"m4_rdna2_ubo_compute","spirv_sha256":"6eba504a5a892efece9b9914715b0d1769fa8c04d73ad977d5bd93750209f0ed"}},
+    {"seq":12,"timestamp_ns":346963800,"thread_tag":11607861069573327826,"domain":"rhi","kind":"shader.cache_hit","duration_us":65,"message":"LocalShaderCache HIT `m4_rdna2_ubo_compute` key=0df19f5920cc... load=65 us saved=0 us","fields":{"cache_hits":1,"cache_misses":0,"compile_time_saved_us":0,"corrupt_evictions":0,"key_sha256":"0df19f5920cc87b45dc2b80140e73ee526471ee3b57f42d97607f3d2a9b0b4d1","load_us":65,"shader":"m4_rdna2_ubo_compute","spirv_sha256":"6eba504a5a892efece9b9914715b0d1769fa8c04d73ad977d5bd93750209f0ed"}},
+    {"seq":13,"timestamp_ns":348706400,"thread_tag":11607861069573327826,"domain":"memory","kind":"dma.readback","duration_us":null,"message":"DMA readback 256 B (DeviceLocal#1 -> Readback#2)","fields":{"bytes":256,"dst_id":2,"src_id":1}},
+    {"seq":14,"timestamp_ns":349613300,"thread_tag":11607861069573327826,"domain":"rhi","kind":"vulkan.rdna2_ubo_compute","duration_us":1358,"message":"Live Vulkan UBO dispatch #0: diff_elements=0 bit_exact=true sha256_match=true","fields":{"bit_exact_match":true,"diff_elements":0,"gpu_sha256":"4e14528b3ffd5c572aecca3e47ff7ec486ca1f43806664fc7133a789041d2d93","param_set_index":0,"sha256_match":true}},
+    {"seq":15,"timestamp_ns":349632600,"thread_tag":11607861069573327826,"domain":"memory","kind":"dma.readback","duration_us":null,"message":"DMA readback 256 B (DeviceLocal#1 -> Readback#2)","fields":{"bytes":256,"dst_id":2,"src_id":1}},
+    {"seq":16,"timestamp_ns":349703300,"thread_tag":11607861069573327826,"domain":"rhi","kind":"vulkan.rdna2_ubo_compute","duration_us":87,"message":"Live Vulkan UBO dispatch #1: diff_elements=0 bit_exact=true sha256_match=true","fields":{"bit_exact_match":true,"diff_elements":0,"gpu_sha256":"cf1c3663fe2bb25acc4e506c35583799cb0b90577085a3e9d093680fe6826a01","param_set_index":1,"sha256_match":true}}
+  ],
+  "m4_shader_cache_ubo": {
+    "wave_target": "wave32",
+    "rdna2_instructions": 7,
+    "spirv_words": 317,
+    "uses_uniform_buffers": true,
+    "cold_compile_us": 137,
+    "first_disk_warm_load_us": 3147,
+    "warm_load_us": 65,
+    "speedup_x": 2.11,
+    "cache_hits": 3,
+    "cache_misses": 2,
+    "corrupt_evictions": 1,
+    "compile_time_saved_us": 0,
+    "spirv_sha256": "6eba504a5a892efece9b9914715b0d1769fa8c04d73ad977d5bd93750209f0ed",
+    "cache_sha256_match": true,
+    "diff_elements": 0,
+    "bit_exact": true,
+    "sha256_match": true,
+    "ubo_param_sets": 2,
+    "ubo_passes": [
+      {
+        "param_set_index": 0,
+        "element_count": 64,
+        "diff_elements": 0,
+        "bit_exact_match": true,
+        "sha256_match": true,
+        "gpu_fnv1a_64": "0x79f395f2fa1f9139",
+        "gpu_sha256": "4e14528b3ffd5c572aecca3e47ff7ec486ca1f43806664fc7133a789041d2d93",
+        "ref_sha256": "4e14528b3ffd5c572aecca3e47ff7ec486ca1f43806664fc7133a789041d2d93",
+        "dispatch_time_us": 1358
+      },
+      {
+        "param_set_index": 1,
+        "element_count": 64,
+        "diff_elements": 0,
+        "bit_exact_match": true,
+        "sha256_match": true,
+        "gpu_fnv1a_64": "0xd7b769152057878b",
+        "gpu_sha256": "cf1c3663fe2bb25acc4e506c35583799cb0b90577085a3e9d093680fe6826a01",
+        "ref_sha256": "cf1c3663fe2bb25acc4e506c35583799cb0b90577085a3e9d093680fe6826a01",
+        "dispatch_time_us": 87
+      }
+    ],
+    "exec_time_us": 3160
+  },
+  "hardware_probe": {
+    "vulkan": {
+      "device_name": "NVIDIA GeForce RTX 4060 Ti",
+      "vendor_id": "0x10de",
+      "device_id": "0x2803",
+      "api_version": "1.4.357",
+      "driver_version": 2605056000,
+      "luid_hex": "f716010000000000",
+      "memory_budget_bytes": 7529824256
+    },
+    "d3d12": {
+      "device_name": "NVIDIA GeForce RTX 4060 Ti",
+      "luid_hex": "f716010000000000",
+      "shader_model": "6.7",
+      "dxr_tier": 3,
+      "memory_budget_bytes": 7529824256,
+      "memory_used_bytes": 29351936
+    }
+  }
+}
