@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "xtask",
+    "crates/rexs-core",
+    "crates/rexs-loader",
+    "crates/rexs-rhi",
+    "crates/rexs-bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license-file = "LICENSE"
+publish = false
+rust-version = "1.80"
+
+[profile.fast]
+inherits = "dev"
+incremental = true
+debug = 1

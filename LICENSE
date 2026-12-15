@@ -1,0 +1,59 @@
+================================================================================
+ReXS Source-Available Personal-Use & Inbound-PR-Only License
+STATUS: DRAFT v1 (FOR MAINTAINER REVIEW — NOT FINAL LEGAL COUNSEL)
+================================================================================
+
+Copyright (c) 2026 Androtim and ReXS Maintainers. All rights reserved.
+
+NOTE: This document is Draft v1 prepared for maintainer and legal-counsel review
+prior to the first public release. Do not redistribute binaries or solicit
+external releases until the final license text is ratified by the Maintainers.
+
+1. Permitted Personal Use and Local Modification
+Subject to compliance with all terms of this License, You are granted a
+non-exclusive, revocable, non-transferable, non-sublicensable copyright license
+solely for private, Noncommercial personal use to:
+  (a) view, clone, and compile the Software; and
+  (b) modify the Software locally on Your own devices solely for Your private,
+      noncommercial use.
+
+2. No Public Redistribution, Forks, or Third-Party Binaries
+Except as expressly permitted in Section 3, You may NOT distribute, publish,
+mirror, sublicense, or make available to any third party any original or
+modified copy of the Software (whether source code or compiled binaries), nor
+operate public forks, mirrors, or competing release channels.
+
+3. Inbound Pull Request Exception
+You may create a repository fork on the official hosting platform solely to the
+minimum technical extent required by the platform's Terms of Service to prepare
+and submit Pull Requests upstream to the official Maintainers' repository,
+provided that You do not publish binary releases, promote the fork as a
+standalone project, or distribute builds from it.
+
+4. No Commercial Use or Paywalling; Maintainer Exception
+Third-party commercial use, resale, paid hosting, ad-monetized distribution,
+or paywalled/gated builds are strictly prohibited. The Official Maintainers
+(Androtim and designated co-maintainers listed in CREDITS.md) retain exclusive
+rights to compile and distribute official binary releases, and to accept
+voluntary community donations (such as Ko-fi or GitHub Sponsors) that do not
+sell exclusive license rights or paywall builds.
+
+5. Attribution and Notices
+You must preserve all copyright notices, this LICENSE file, and CREDITS.md
+intact in all copies of the Software.
+
+6. Auxiliary Tooling & Third-Party Notices
+Standalone clean-room benchmark schemas or auxiliary tooling explicitly marked
+with an OSI-approved license header (e.g., MIT OR Apache-2.0) in their
+respective subtrees remain governed by those headers where applicable. Third-party
+redistributable SDK components (if any are later integrated) remain subject to
+their respective vendor terms.
+
+7. Disclaimer of Warranty and Limitation of Liability
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING FROM,
+OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

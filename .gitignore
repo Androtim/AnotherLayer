@@ -1,0 +1,31 @@
+# Build artifacts
+/target/
+target/
+**/*.rs.bk
+*.pdb
+
+# Local logs & telemetry outputs
+*.log
+/logs/
+logs/
+
+# Environment & local secrets
+.env
+.env.*
+!.env.example
+
+# Frame captures, dumps, and test artifacts
+/captures/
+captures/
+*.dmp
+*.mdmp
+*.png
+*.rgba
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/

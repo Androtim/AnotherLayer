@@ -1,0 +1,524 @@
+//! Thin clean-room RHI trait definitions (Vulkan 1.3/1.4 + D3D12),
+//! directional memory ownership classes, and closed-loop adaptive VRAM control.
+
+use rexs_core::{ErrorKind, RexsError};
+
+/// Guaranteed minimum push constant range size in bytes per Vulkan specification.
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/html/chap47.html#limits-maxPushConstantsSize
+pub const VULKAN_MIN_PUSH_CONSTANT_BYTES: u32 = 128;
+
+/// Supported graphics backend implementations behind the thin `rexs-rhi` seam.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendKind {
+    Vulkan,
+    D3D12,
+}
+
+/// Five-class directional memory ownership model separating upload, readback,
+/// GPU-private, CPU-private, and coherent-aliased allocations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryClass {
+    CpuPrivate,
+    GpuPrivate,
+    Upload,
+    Readback,
+    CoherentAliased,
+}
+
+/// Vulkan 1.3/1.4 feature and extension capabilities required by `rexs-rhi`.
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VK_EXT_descriptor_indexing.html
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VulkanCapabilities {
+    pub api_version_major: u16,
+    pub api_version_minor: u16,
+    pub descriptor_indexing: bool,
+    pub update_after_bind: bool,
+    pub partially_bound: bool,
+    pub runtime_descriptor_array: bool,
+    pub buffer_device_address: bool,
+    pub push_descriptor: bool,
+    pub timeline_semaphore: bool,
+    pub memory_budget: bool,
+    pub memory_priority: bool,
+    pub pageable_device_local_memory: bool,
+    pub ray_query: bool,
+    pub subgroup_size_control: bool,
+    pub push_constant_limit_bytes: u32,
+}
+
+impl VulkanCapabilities {
+    /// Returns `true` when the Vulkan device satisfies the mandatory ReXS baseline:
+    /// Vulkan >= 1.3, descriptor indexing (`updateAfterBind` + `partiallyBound` +
+    /// `runtimeDescriptorArray`), `VK_KHR_buffer_device_address`,
+    /// `VK_KHR_push_descriptor`, `VK_KHR_timeline_semaphore`, and >= 128 B push constants.
+    #[must_use]
+    pub const fn meets_baseline(&self) -> bool {
+        let ver_ok = (self.api_version_major > 1)
+            || (self.api_version_major == 1 && self.api_version_minor >= 3);
+        ver_ok
+            && self.descriptor_indexing
+            && self.update_after_bind
+            && self.partially_bound
+            && self.runtime_descriptor_array
+            && self.buffer_device_address
+            && self.push_descriptor
+            && self.timeline_semaphore
+            && self.push_constant_limit_bytes >= VULKAN_MIN_PUSH_CONSTANT_BYTES
+    }
+}
+
+/// D3D12 feature capabilities for the Windows reference oracle backend.
+// Spec: https://microsoft.github.io/DirectX-Specs/d3d/ResourceBinding.html
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct D3D12Capabilities {
+    pub shader_model_major: u8,
+    pub shader_model_minor: u8,
+    pub resource_binding_tier: u8,
+    pub dxr_tier: u8,
+    pub enhanced_barriers: bool,
+    pub gpu_upload_heap_supported: bool,
+}
+
+impl D3D12Capabilities {
+    /// Returns `true` when the D3D12 adapter meets SM 6.6 + ResourceBindingTier 3 baseline.
+    #[must_use]
+    pub const fn meets_baseline(&self) -> bool {
+        let sm_ok = (self.shader_model_major > 6)
+            || (self.shader_model_major == 6 && self.shader_model_minor >= 6);
+        sm_ok && self.resource_binding_tier >= 3
+    }
+}
+
+/// Unified capability descriptor exposed by any `GraphicsDevice`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RhiCapabilities {
+    pub backend: BackendKind,
+    pub device_name: String,
+    pub adapter_luid: [u8; 8],
+    pub vulkan: Option<VulkanCapabilities>,
+    pub d3d12: Option<D3D12Capabilities>,
+}
+
+impl RhiCapabilities {
+    /// Verifies that the active backend satisfies ReXS baseline bindless and sync invariants.
+    #[must_use]
+    pub fn supports_baseline_bindless(&self) -> bool {
+        match self.backend {
+            BackendKind::Vulkan => self
+                .vulkan
+                .as_ref()
+                .is_some_and(VulkanCapabilities::meets_baseline),
+            BackendKind::D3D12 => self
+                .d3d12
+                .as_ref()
+                .is_some_and(D3D12Capabilities::meets_baseline),
+        }
+    }
+}
+
+/// Opaque timeline fence identifier managed by a `GraphicsDevice`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FenceHandle(pub u64);
+
+/// Live video-memory telemetry snapshot from `VK_EXT_memory_budget` or `IDXGIAdapter3`.
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VK_EXT_memory_budget.html
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryBudgetSnapshot {
+    pub used_bytes: u64,
+    pub budget_bytes: u64,
+    pub external_process_bytes: u64,
+    pub timestamp_ns: u64,
+}
+
+impl MemoryBudgetSnapshot {
+    /// Validates that the driver reported a usable, non-zero budget.
+    #[must_use]
+    pub const fn is_valid(&self) -> bool {
+        self.budget_bytes > 0
+    }
+
+    /// Returns available device-local headroom in bytes (`0` if over budget).
+    #[must_use]
+    pub const fn headroom_bytes(&self) -> u64 {
+        self.budget_bytes.saturating_sub(self.used_bytes)
+    }
+
+    /// Returns normalized utilization `used_bytes / budget_bytes` (clamped at `2.0`).
+    #[must_use]
+    pub fn utilization_ratio(&self) -> f32 {
+        if self.budget_bytes == 0 {
+            return 0.0;
+        }
+        let ratio = (self.used_bytes as f64 / self.budget_bytes as f64) as f32;
+        ratio.clamp(0.0, 2.0)
+    }
+}
+
+/// Thin graphics backend seam implemented by `Vulkan` and `D3D12` backends.
+pub trait GraphicsDevice {
+    fn backend_kind(&self) -> BackendKind;
+    fn capabilities(&self) -> &RhiCapabilities;
+    fn query_memory_budget(&self) -> Result<MemoryBudgetSnapshot, RexsError>;
+    fn create_fence(&mut self, initial_value: u64) -> Result<FenceHandle, RexsError>;
+    fn signal_fence(&mut self, fence: FenceHandle, value: u64) -> Result<(), RexsError>;
+}
+
+/// Discrete pressure bands used strictly for hysteresis dwell tracking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PressureLevel {
+    Nominal,
+    Elevated,
+    Critical,
+}
+
+/// Scale-invariant configuration for the closed-loop adaptive VRAM controller.
+/// Uses normalized utilization ratios only — never hardcoded VRAM capacity cliffs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AdaptiveBudgetConfig {
+    pub ema_alpha: f32,
+    pub enter_elevated_ratio: f32,
+    pub exit_elevated_ratio: f32,
+    pub enter_critical_ratio: f32,
+    pub exit_critical_ratio: f32,
+    pub hysteresis_dwell_frames: u32,
+    pub min_reported_budget_scale: f32,
+}
+
+impl Default for AdaptiveBudgetConfig {
+    fn default() -> Self {
+        Self {
+            ema_alpha: 0.25,
+            enter_elevated_ratio: 0.82,
+            exit_elevated_ratio: 0.74,
+            enter_critical_ratio: 0.92,
+            exit_critical_ratio: 0.85,
+            hysteresis_dwell_frames: 16,
+            min_reported_budget_scale: 0.65,
+        }
+    }
+}
+
+impl AdaptiveBudgetConfig {
+    /// Validates normalized threshold ordering and hysteresis invariants.
+    pub fn validate(&self) -> Result<(), RexsError> {
+        if !(0.0 < self.ema_alpha && self.ema_alpha <= 1.0) {
+            return Err(RexsError::invalid_input(
+                "rhi::budget",
+                "ema_alpha must lie in (0.0, 1.0]",
+            ));
+        }
+        if !(0.0 < self.exit_elevated_ratio
+            && self.exit_elevated_ratio < self.enter_elevated_ratio
+            && self.enter_elevated_ratio < self.enter_critical_ratio
+            && self.exit_critical_ratio < self.enter_critical_ratio
+            && self.exit_elevated_ratio < self.exit_critical_ratio)
+        {
+            return Err(RexsError::invalid_input(
+                "rhi::budget",
+                "hysteresis enter/exit ratios must be strictly ordered",
+            ));
+        }
+        if !(0.1..=1.0).contains(&self.min_reported_budget_scale) {
+            return Err(RexsError::invalid_input(
+                "rhi::budget",
+                "min_reported_budget_scale must lie in [0.1, 1.0]",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Smooth actuator outputs emitted per frame by `AdaptiveVramController`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BudgetActuators {
+    pub pressure_level: PressureLevel,
+    pub smoothed_utilization: f32,
+    pub throttle_factor: f32,
+    pub transient_aliasing_bias: f32,
+    pub idle_pool_retire_aggressiveness: f32,
+    pub reported_budget_clamp_ratio: f32,
+}
+
+/// Closed-loop adaptive VRAM controller driven solely by live memory-budget utilization.
+/// Responds smoothly in both directions (pressure escalation and full recovery).
+#[derive(Debug, Clone)]
+pub struct AdaptiveVramController {
+    config: AdaptiveBudgetConfig,
+    initialized: bool,
+    smoothed_utilization: f32,
+    pressure_level: PressureLevel,
+    below_exit_dwell: u32,
+}
+
+impl AdaptiveVramController {
+    /// Constructs a validated controller with the given normalized thresholds.
+    pub fn new(config: AdaptiveBudgetConfig) -> Result<Self, RexsError> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            initialized: false,
+            smoothed_utilization: 0.0,
+            pressure_level: PressureLevel::Nominal,
+            below_exit_dwell: 0,
+        })
+    }
+
+    /// Returns the current discrete hysteresis band.
+    #[must_use]
+    pub const fn pressure_level(&self) -> PressureLevel {
+        self.pressure_level
+    }
+
+    /// Ingests a live `MemoryBudgetSnapshot` and computes smooth bidirectional actuators.
+    pub fn update(
+        &mut self,
+        snapshot: &MemoryBudgetSnapshot,
+    ) -> Result<BudgetActuators, RexsError> {
+        if !snapshot.is_valid() {
+            return Err(RexsError::new(
+                ErrorKind::BackendFailure,
+                "rhi::budget",
+                "spurious memory budget snapshot with zero budget_bytes",
+            ));
+        }
+
+        let raw_util = snapshot.utilization_ratio();
+        if !self.initialized {
+            self.smoothed_utilization = raw_util;
+            self.initialized = true;
+        } else {
+            let a = self.config.ema_alpha;
+            self.smoothed_utilization = a * raw_util + (1.0 - a) * self.smoothed_utilization;
+        }
+
+        let u = self.smoothed_utilization;
+        match self.pressure_level {
+            PressureLevel::Nominal => {
+                self.below_exit_dwell = 0;
+                if u >= self.config.enter_critical_ratio {
+                    self.pressure_level = PressureLevel::Critical;
+                } else if u >= self.config.enter_elevated_ratio {
+                    self.pressure_level = PressureLevel::Elevated;
+                }
+            }
+            PressureLevel::Elevated => {
+                if u >= self.config.enter_critical_ratio {
+                    self.pressure_level = PressureLevel::Critical;
+                    self.below_exit_dwell = 0;
+                } else if u <= self.config.exit_elevated_ratio {
+                    self.below_exit_dwell = self.below_exit_dwell.saturating_add(1);
+                    if self.below_exit_dwell >= self.config.hysteresis_dwell_frames {
+                        self.pressure_level = PressureLevel::Nominal;
+                        self.below_exit_dwell = 0;
+                    }
+                } else {
+                    self.below_exit_dwell = 0;
+                }
+            }
+            PressureLevel::Critical => {
+                if u <= self.config.exit_critical_ratio {
+                    self.below_exit_dwell = self.below_exit_dwell.saturating_add(1);
+                    if self.below_exit_dwell >= self.config.hysteresis_dwell_frames {
+                        self.pressure_level = if u <= self.config.exit_elevated_ratio {
+                            PressureLevel::Nominal
+                        } else {
+                            PressureLevel::Elevated
+                        };
+                        self.below_exit_dwell = 0;
+                    }
+                } else {
+                    self.below_exit_dwell = 0;
+                }
+            }
+        }
+
+        let throttle_factor = match self.pressure_level {
+            PressureLevel::Nominal => 0.0,
+            PressureLevel::Elevated | PressureLevel::Critical => {
+                let span =
+                    (self.config.enter_critical_ratio - self.config.exit_elevated_ratio).max(1e-4);
+                let t = ((u - self.config.exit_elevated_ratio) / span).clamp(0.0, 1.0);
+                // Smoothstep avoids hard slope discontinuities at band boundaries.
+                t * t * (3.0 - 2.0 * t)
+            }
+        };
+
+        let clamp_drop = 1.0 - self.config.min_reported_budget_scale;
+        let reported_budget_clamp_ratio = 1.0 - throttle_factor * clamp_drop;
+
+        Ok(BudgetActuators {
+            pressure_level: self.pressure_level,
+            smoothed_utilization: u,
+            throttle_factor,
+            transient_aliasing_bias: throttle_factor,
+            idle_pool_retire_aggressiveness: throttle_factor,
+            reported_budget_clamp_ratio,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockDevice {
+        caps: RhiCapabilities,
+        budget: MemoryBudgetSnapshot,
+        next_fence_id: u64,
+        last_signaled: Option<(FenceHandle, u64)>,
+    }
+
+    impl GraphicsDevice for MockDevice {
+        fn backend_kind(&self) -> BackendKind {
+            self.caps.backend
+        }
+
+        fn capabilities(&self) -> &RhiCapabilities {
+            &self.caps
+        }
+
+        fn query_memory_budget(&self) -> Result<MemoryBudgetSnapshot, RexsError> {
+            Ok(self.budget)
+        }
+
+        fn create_fence(&mut self, _initial_value: u64) -> Result<FenceHandle, RexsError> {
+            let id = self.next_fence_id;
+            self.next_fence_id += 1;
+            Ok(FenceHandle(id))
+        }
+
+        fn signal_fence(&mut self, fence: FenceHandle, value: u64) -> Result<(), RexsError> {
+            self.last_signaled = Some((fence, value));
+            Ok(())
+        }
+    }
+
+    fn snap(used_ratio: f64, budget_gib: u64) -> MemoryBudgetSnapshot {
+        let budget_bytes = budget_gib * 1024 * 1024 * 1024;
+        let used_bytes = ((budget_bytes as f64) * used_ratio) as u64;
+        MemoryBudgetSnapshot {
+            used_bytes,
+            budget_bytes,
+            external_process_bytes: 0,
+            timestamp_ns: 1,
+        }
+    }
+
+    #[test]
+    fn vulkan_and_d3d12_baseline_capability_checks() {
+        let vk_caps = RhiCapabilities {
+            backend: BackendKind::Vulkan,
+            device_name: "Mock Vulkan GPU".to_owned(),
+            adapter_luid: [1; 8],
+            vulkan: Some(VulkanCapabilities {
+                api_version_major: 1,
+                api_version_minor: 3,
+                descriptor_indexing: true,
+                update_after_bind: true,
+                partially_bound: true,
+                runtime_descriptor_array: true,
+                buffer_device_address: true,
+                push_descriptor: true,
+                timeline_semaphore: true,
+                memory_budget: true,
+                memory_priority: true,
+                pageable_device_local_memory: true,
+                ray_query: true,
+                subgroup_size_control: true,
+                push_constant_limit_bytes: 128,
+            }),
+            d3d12: None,
+        };
+        assert!(vk_caps.supports_baseline_bindless());
+
+        let mut dev = MockDevice {
+            caps: vk_caps,
+            budget: snap(0.5, 8),
+            next_fence_id: 1,
+            last_signaled: None,
+        };
+        let fence = dev.create_fence(0).expect("fence created");
+        dev.signal_fence(fence, 42).expect("fence signaled");
+        assert_eq!(dev.last_signaled, Some((fence, 42)));
+        assert_eq!(dev.backend_kind(), BackendKind::Vulkan);
+    }
+
+    #[test]
+    fn adaptive_controller_is_scale_invariant_across_vram_capacities() {
+        let mut ctrl_8g = AdaptiveVramController::new(AdaptiveBudgetConfig::default()).unwrap();
+        let mut ctrl_24g = AdaptiveVramController::new(AdaptiveBudgetConfig::default()).unwrap();
+
+        for ratio in [0.55, 0.70, 0.85, 0.94, 0.80, 0.65] {
+            let a = ctrl_8g.update(&snap(ratio, 8)).unwrap();
+            let b = ctrl_24g.update(&snap(ratio, 24)).unwrap();
+            assert_eq!(a.pressure_level, b.pressure_level);
+            assert!((a.throttle_factor - b.throttle_factor).abs() < 1e-5);
+            assert!((a.reported_budget_clamp_ratio - b.reported_budget_clamp_ratio).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn adaptive_controller_exhibits_bidirectional_hysteresis_and_full_recovery() {
+        let cfg = AdaptiveBudgetConfig {
+            ema_alpha: 0.5,
+            enter_elevated_ratio: 0.82,
+            exit_elevated_ratio: 0.74,
+            enter_critical_ratio: 0.92,
+            exit_critical_ratio: 0.85,
+            hysteresis_dwell_frames: 4,
+            min_reported_budget_scale: 0.65,
+        };
+        let mut ctrl = AdaptiveVramController::new(cfg).unwrap();
+
+        // Start nominal at 60%
+        let nom = ctrl.update(&snap(0.60, 8)).unwrap();
+        assert_eq!(nom.pressure_level, PressureLevel::Nominal);
+        assert_eq!(nom.throttle_factor, 0.0);
+        assert_eq!(nom.reported_budget_clamp_ratio, 1.0);
+
+        // External app pushes usage to 88% -> transitions into Elevated
+        let mut elevated = nom;
+        for _ in 0..4 {
+            elevated = ctrl.update(&snap(0.88, 8)).unwrap();
+        }
+        assert_eq!(elevated.pressure_level, PressureLevel::Elevated);
+        assert!(elevated.throttle_factor > 0.2);
+        assert!(elevated.reported_budget_clamp_ratio < 1.0);
+
+        // Minor dip to 78% (inside hysteresis band [0.74, 0.82]) stays Elevated without chatter
+        for _ in 0..8 {
+            let held = ctrl.update(&snap(0.78, 8)).unwrap();
+            assert_eq!(held.pressure_level, PressureLevel::Elevated);
+        }
+
+        // Spike to 96% -> enters Critical
+        let mut critical = elevated;
+        for _ in 0..6 {
+            critical = ctrl.update(&snap(0.96, 8)).unwrap();
+        }
+        assert_eq!(critical.pressure_level, PressureLevel::Critical);
+        assert!((critical.throttle_factor - 1.0).abs() < 1e-3);
+
+        // External app exits -> usage drops to 55%. Requires dwell frames before stepping down,
+        // then smoothly recovers back to Nominal with full budget scale 1.0.
+        let mut recovered = critical;
+        for _ in 0..20 {
+            recovered = ctrl.update(&snap(0.55, 8)).unwrap();
+        }
+        assert_eq!(recovered.pressure_level, PressureLevel::Nominal);
+        assert_eq!(recovered.throttle_factor, 0.0);
+        assert_eq!(recovered.reported_budget_clamp_ratio, 1.0);
+    }
+
+    #[test]
+    fn rejects_zero_budget_snapshots() {
+        let mut ctrl = AdaptiveVramController::new(AdaptiveBudgetConfig::default()).unwrap();
+        let bad = MemoryBudgetSnapshot {
+            used_bytes: 100,
+            budget_bytes: 0,
+            external_process_bytes: 0,
+            timestamp_ns: 1,
+        };
+        assert!(ctrl.update(&bad).is_err());
+    }
+}
