@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ReXS — Clean-Room Progress &amp; Telemetry Tracker</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="brand-group">
+        <span class="brand-name" id="brand-name">ReXS</span>
+        <span class="brand-bridge" id="brand-bridge">working name &rarr; Build1 @ M6</span>
+        <span class="meta-tag mono" id="stage-tag">M0 &rarr; M1</span>
+        <span class="meta-tag mono" id="visibility-tag">private-preview</span>
+      </div>
+      <nav class="nav-tabs" aria-label="Tracker sections">
+        <a href="#daily" class="nav-tab is-active" data-route="daily">Daily Log</a>
+        <a href="#milestones" class="nav-tab" data-route="milestones">Milestones</a>
+        <a href="#tracing" class="nav-tab" data-route="tracing">Telemetry &amp; Tracing</a>
+        <a href="#architecture" class="nav-tab" data-route="architecture">Architecture &amp; Rules</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container main-shell">
+    <div id="load-error" class="notice-banner is-error hidden" role="alert"></div>
+
+    <!-- VIEW 1: DAILY LOG -->
+    <section id="view-daily" class="view-panel" data-view="daily">
+      <div class="ledger-strip" id="daily-ledger-strip">
+        <div class="ledger-cell">
+          <span class="ledger-label">Stage</span>
+          <span class="ledger-val mono" id="strip-stage">M0 &rarr; M1</span>
+        </div>
+        <div class="ledger-cell">
+          <span class="ledger-label">Latest Entry</span>
+          <span class="ledger-val mono" id="strip-date">—</span>
+        </div>
+        <div class="ledger-cell">
+          <span class="ledger-label">Milestone Gates</span>
+          <span class="ledger-val mono" id="strip-gates">—</span>
+        </div>
+        <div class="ledger-cell ledger-cell-wide">
+          <span class="ledger-label">Status</span>
+          <span class="ledger-val" id="strip-note">Loading status…</span>
+        </div>
+      </div>
+
+      <div class="section-bar">
+        <div>
+          <h1 class="page-title">Daily Engineering Log</h1>
+          <p class="page-subtitle">Chronological record of verified clean-room changes, tests, and open blockers.</p>
+        </div>
+        <div class="filter-group" id="subsystem-filters" role="group" aria-label="Filter by subsystem">
+          <button type="button" class="filter-btn is-active" data-sub="All">All</button>
+          <button type="button" class="filter-btn" data-sub="Core">Core</button>
+          <button type="button" class="filter-btn" data-sub="Loader">Loader</button>
+          <button type="button" class="filter-btn" data-sub="RHI">RHI</button>
+          <button type="button" class="filter-btn" data-sub="Bench">Bench</button>
+          <button type="button" class="filter-btn" data-sub="Infra">Infra</button>
+          <button type="button" class="filter-btn" data-sub="Research">Research</button>
+        </div>
+      </div>
+
+      <div id="devlog-list" class="devlog-list"></div>
+    </section>
+
+    <!-- VIEW 2: MILESTONES -->
+    <section id="view-milestones" class="view-panel hidden" data-view="milestones">
+      <div class="section-bar">
+        <div>
+          <h1 class="page-title" id="milestones-title">Milestone Ledger (M0 &rarr; M6 / Build1)</h1>
+          <p class="page-subtitle">Every milestone enforces a Delete-Before-Advancing declutter audit and zero-fake-metrics policy.</p>
+        </div>
+        <div class="action-group">
+          <button type="button" class="btn-secondary" id="btn-expand-all">Expand All</button>
+          <button type="button" class="btn-secondary" id="btn-collapse-all">Collapse All</button>
+        </div>
+      </div>
+
+      <div class="milestone-rail" id="milestone-rail"></div>
+      <div class="milestone-cards" id="milestone-cards"></div>
+    </section>
+
+    <!-- VIEW 3: TELEMETRY & TRACING -->
+    <section id="view-tracing" class="view-panel hidden" data-view="tracing">
+      <div class="notice-banner" id="trace-disclaimer">
+        <span class="status-tag status-in_progress mono" id="trace-source-tag">Synthetic Harness (M0/M1)</span>
+        <span id="trace-disclaimer-text">Loading trace metadata…</span>
+      </div>
+
+      <div class="section-bar">
+        <div>
+          <h1 class="page-title">Adaptive VRAM Control &amp; Hardware Matrix</h1>
+          <p class="page-subtitle">Closed-loop bidirectional memory pressure trace (<code>rexs-rhi</code> + <code>rexs-bench</code>) and dual-vendor verification ledger.</p>
+        </div>
+      </div>
+
+      <div class="summary-grid" id="trace-summary-grid"></div>
+
+      <article class="panel chart-panel">
+        <div class="chart-header">
+          <div>
+            <h2 class="panel-title">120-Tick Dynamic External VRAM Load Trace</h2>
+            <p class="panel-desc">Idle &rarr; +1.6 GiB external video/app allocation &amp; burst &rarr; closed-loop trim &rarr; external exit &rarr; hysteresis dwell &rarr; full recovery.</p>
+          </div>
+          <div class="chart-legend mono">
+            <span class="legend-item"><i class="swatch swatch-budget"></i>Budget</span>
+            <span class="legend-item"><i class="swatch swatch-used"></i>Used MiB</span>
+            <span class="legend-item"><i class="swatch swatch-rexs"></i>Workload</span>
+            <span class="legend-item"><i class="swatch swatch-ext"></i>External</span>
+            <span class="legend-item"><i class="swatch swatch-pressure"></i>Pressure 0–1</span>
+            <span class="legend-item"><i class="swatch swatch-clamp"></i>Clamp Ratio</span>
+          </div>
+        </div>
+
+        <div class="readout-strip mono" id="trace-readout"></div>
+
+        <div class="chart-frame">
+          <svg id="vram-trace-svg" viewBox="0 0 960 400" preserveAspectRatio="xMidYMid meet" role="img" aria-label="120-tick adaptive VRAM utilization and pressure chart"></svg>
+        </div>
+      </article>
+
+      <article class="panel">
+        <div class="panel-header">
+          <h2 class="panel-title">Dual-Vendor Verification Matrix (OrviaKnowledge Aligned)</h2>
+          <span class="mono panel-meta">Hardware runs: Not yet measured</span>
+        </div>
+        <div class="table-scroll">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Metric</th>
+                <th>Unit</th>
+                <th>Synthetic Harness (M0/M1)</th>
+                <th id="rig-col-1">RTX 4060 Ti (8 GiB) / i7-13700F</th>
+                <th id="rig-col-2">RX 7900 XTX (24 GiB) / i7-10700K</th>
+              </tr>
+            </thead>
+            <tbody id="verification-matrix-body"></tbody>
+          </table>
+        </div>
+      </article>
+    </section>
+
+    <!-- VIEW 4: ARCHITECTURE & CLEAN-ROOM RULES -->
+    <section id="view-architecture" class="view-panel hidden" data-view="architecture">
+      <div class="section-bar">
+        <div>
+          <h1 class="page-title" id="arch-title">Architecture &amp; Clean-Room Provenance Policy</h1>
+          <p class="page-subtitle">Acyclic M1 workspace layout, Two-Room Chinese Wall discipline, and automated enforcement.</p>
+        </div>
+      </div>
+
+      <div class="arch-grid">
+        <article class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">4-Crate M1 Workspace DAG + xtask</h2>
+            <span class="mono panel-meta">Zero orphan crates</span>
+          </div>
+          <div class="crate-list">
+            <div class="crate-row">
+              <div class="crate-name mono">crates/rexs-core</div>
+              <div class="crate-role">Leaf shared crate: <code>BuildInfo</code>, structured <code>RexsError</code>, <code>HostCpuFeatures</code> ISA rewrite flags, and lossless <code>TelemetrySample</code> (<code>rows_lost == 0</code>).</div>
+            </div>
+            <div class="crate-row">
+              <div class="crate-name mono">crates/rexs-loader</div>
+              <div class="crate-role">Clean-room PE32+ (PE64) header, section, RVA mapper, <code>.pdata</code> directory lookup, and Import Lookup Table parser (M1 adds static TLS + eager AMD-ISA rewriter).</div>
+            </div>
+            <div class="crate-row">
+              <div class="crate-name mono">crates/rexs-rhi</div>
+              <div class="crate-role">Thin RHI traits unifying Vulkan 1.3/1.4 and D3D12 oracle, 5-class directional <code>MemoryClass</code> ownership, and normalized <code>AdaptiveVramController</code>.</div>
+            </div>
+            <div class="crate-row">
+              <div class="crate-name mono">crates/rexs-bench</div>
+              <div class="crate-role">Out-of-process RFC 8259 JSON telemetry schema (<code>schema_version: 1</code>) and statistical calculator (mean, p50/p95/p99, 1% &amp; 0.1% lows).</div>
+            </div>
+            <div class="crate-row">
+              <div class="crate-name mono">xtask</div>
+              <div class="crate-role">Automated repo guard: <code>xtask policy</code> (provenance, secrets, >1 MB blobs, GPL strings) and <code>xtask devlog-check</code> (progress/trace JSON validation).</div>
+            </div>
+          </div>
+        </article>
+
+        <article class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">Clean-Room Rule #0 &amp; Firewall</h2>
+            <span class="mono panel-meta">Enforced in CI</span>
+          </div>
+          <ul class="plain-list">
+            <li><strong>Two-Room Chinese Wall:</strong> Room 1 (Black-Box Recon) inspects owned binaries only at binary/runtime boundaries and emits neutral specs into <code>specs/</code>. Room 2 implements strictly from <code>specs/</code> and official vendor manuals.</li>
+            <li><strong>Zero Forbidden Artifacts:</strong> Zero proprietary title names, zero shader-replacement directories, zero binary constant tables, and zero secret patterns (checked on every commit by <code>xtask policy</code>).</li>
+            <li><strong>Permissive Dependency Policy:</strong> <code>cargo-deny</code> (<code>deny.toml</code>) enforces MIT / Apache-2.0 / BSD / ISC / Zlib / Unicode-3.0 only and blocks GPL / LGPL / AGPL / SSPL propagation.</li>
+            <li><strong>Mandatory Provenance Tags:</strong> Every PE/ABI struct, ISA opcode table, and graphics constant carries an adjacent <code>// Spec: &lt;Vendor URL&gt;</code> comment.</li>
+          </ul>
+        </article>
+
+        <article class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">Dual-AI Review &amp; Benchmark Discipline</h2>
+            <span class="mono panel-meta">Evidence-first</span>
+          </div>
+          <ul class="plain-list">
+            <li><strong>14 Banned Dead Ends:</strong> Approaches like non-copy heap compaction, WC ReBAR readbacks, static VRAM <code>if/else</code> cliffs, and low-res-only benchmarks are rejected by <code>CHARTER.md</code> unless backed by paired <code>ABBA</code> proof.</li>
+            <li><strong>Honest Telemetry Separation:</strong> Synthetic unit-harness traces are explicitly tagged <code>Synthetic Harness (M0/M1)</code>; hardware columns stay <code>Not yet measured</code> until paired multi-vendor runs execute.</li>
+            <li><strong>Dual-OS CI + Private Mirror:</strong> Every push to <code>main</code> runs policy, devlog validation, formatting, clippy (<code>-D warnings</code>), workspace tests across Windows + Linux, and <code>cargo-deny</code> before auto-mirroring to private GitLab.</li>
+          </ul>
+        </article>
+
+        <article class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">Bridging Name &amp; Beta Cutover</h2>
+            <span class="mono panel-meta" id="arch-brand-meta">config.json driven</span>
+          </div>
+          <p class="panel-copy" id="arch-brand-copy">Loading branding configuration…</p>
+          <pre class="code-block mono" id="arch-config-preview"></pre>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner mono">
+      <span id="footer-brand">ReXS Local Preview</span>
+      <span>Data loaded live from <code>../progress/*.json</code> &middot; Private Preview Only</span>
+    </div>
+  </footer>
+
+  <script src="./app.js"></script>
+</body>
+</html>

@@ -1,0 +1,95 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-15",
+  "title": "Day 1: Clean-Room M0 Workspace, Policy Guards, M1 Crate Skeleton & Progress Schema",
+  "stage": "M0 -> M1",
+  "brand": "ReXS",
+  "summary": "Bootstrapped the standalone clean-room ReXS workspace from scratch with automated provenance and GPL license enforcement, implemented the 4-crate M1 Rust skeleton, configured private GitHub + auto-mirrored private GitLab CI, aligned telemetry metrics with the shared OrviaKnowledge schema, and added a synthetic 120-tick adaptive VRAM trace plus local-only progress tracker preview.",
+  "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"],
+  "commits": [
+    {
+      "sha": "206de9a",
+      "message": "chore: bootstrap clean-room ReXS workspace (M0)"
+    },
+    {
+      "sha": "dd045b3",
+      "message": "ci: fix cargo-deny invocation and add private GitLab mirror workflow"
+    }
+  ],
+  "shipped": [
+    {
+      "subsystem": "Infra",
+      "title": "Clean-room governance, xtask policy guard & cargo-deny GPL blocklist",
+      "detail": "Added CHARTER.md, LICENSE (Draft v1), CONTRIBUTING.md, CREDITS.md, deny.toml, and xtask policy scanner rejecting banned origin tokens, proprietary identifiers, >1 MB blobs, GPL markers, and secret patterns.",
+      "artifact": "xtask/src/main.rs"
+    },
+    {
+      "subsystem": "Infra",
+      "title": "Dual-OS CI and automatic private GitLab backup mirror",
+      "detail": "Configured GitHub Actions (windows-latest + ubuntu-latest) for policy, fmt, clippy, workspace tests, and cargo-deny license audit, plus mirror-gitlab.yml to mirror main to rexs-group/rexs (private).",
+      "artifact": ".github/workflows/ci.yml"
+    },
+    {
+      "subsystem": "Core",
+      "title": "Shared core primitives and lossless telemetry record",
+      "detail": "Implemented BuildInfo, structured RexsError, HostCpuFeatures ISA rewrite detection (clzero/sse4a), and TelemetrySample enforcing rows_lost == 0.",
+      "artifact": "crates/rexs-core/src/lib.rs"
+    },
+    {
+      "subsystem": "Loader",
+      "title": "Clean-room PE32+ (PE64) parser and RVA mapper",
+      "detail": "Implemented bounds-checked DOS/COFF/Optional64 parsing, section table RVA-to-offset translation, .pdata directory lookup, and Import Lookup Table parsing against Microsoft PE/COFF specs.",
+      "artifact": "crates/rexs-loader/src/lib.rs"
+    },
+    {
+      "subsystem": "RHI",
+      "title": "Thin RHI seam & closed-loop AdaptiveVramController prototype",
+      "detail": "Defined Vulkan 1.3/1.4 + D3D12 baseline capability checks, 5-class directional MemoryClass ownership, and a scale-invariant hysteresis AdaptiveVramController driven by normalized budget utilization.",
+      "artifact": "crates/rexs-rhi/src/lib.rs"
+    },
+    {
+      "subsystem": "Bench",
+      "title": "Clean-room RFC 8259 JSON report & 120-tick synthetic VRAM trace generator",
+      "detail": "Implemented BenchmarkReport (schema_version: 1) and deterministic FrameStats (mean, p50/p95/p99, 1% low, 0.1% low), plus adaptive_vram_trace example emitting progress/traces/m0-adaptive-vram-trace.json.",
+      "artifact": "crates/rexs-bench/examples/adaptive_vram_trace.rs"
+    },
+    {
+      "subsystem": "Research",
+      "title": "Aligned benchmark/trace metrics with OrviaKnowledge schema & built local-only preview",
+      "detail": "Aligned trace metric names/units (peak_vram_mib, min_headroom_mib, pressure_0_1, p95_frametime_ms, p99_frametime_ms) with OrviaKnowledge knowledge-record.schema.json, added xtask devlog-check, and created local-only site/ tracker.",
+      "artifact": "progress/traces/m0-adaptive-vram-trace.json"
+    }
+  ],
+  "verified": [
+    {
+      "command": "cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- policy",
+      "result": "PASS (0 clean-room policy or secret violations)"
+    },
+    {
+      "command": "cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- devlog-check",
+      "result": "PASS (progress config, milestones, devlog, and trace schemas validated)"
+    },
+    {
+      "command": "cargo +1.98.1-x86_64-pc-windows-gnu test --workspace",
+      "result": "PASS (all workspace unit and synthetic trace integration tests green)"
+    },
+    {
+      "command": "cargo +1.98.1-x86_64-pc-windows-gnu clippy --workspace --all-targets -- -D warnings",
+      "result": "PASS (0 warnings)"
+    },
+    {
+      "command": "cargo +1.98.1-x86_64-pc-windows-gnu fmt --all -- --check",
+      "result": "PASS"
+    }
+  ],
+  "open_blockers": [
+    "Hardware Vulkan 1.3/1.4 and D3D12 device backends are trait/capability prototypes only (M2); real hardware FPS and frametime metrics remain Not yet measured.",
+    "Static TLS relocation and eager .pdata AMD-ISA rewriter (clzero, insertq, extrq, wait) are not yet implemented (M1 target).",
+    "Remote GitHub Actions windows-latest + ubuntu-latest runner logs not yet inspected after initial push."
+  ],
+  "next_day_focus": [
+    "Implement PE32+ base relocation walker and static TLS directory mapping in rexs-loader (M1-G2).",
+    "Build clean-room .pdata RUNTIME_FUNCTION parser and AMD-ISA instruction decoder/rewriter unit tests (M1-G3).",
+    "Review local Progress Tracker layout and telemetry views before any future public release."
+  ]
+}

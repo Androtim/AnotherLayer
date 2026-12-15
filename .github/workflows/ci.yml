@@ -43,6 +43,9 @@ jobs:
       - name: Clean-room policy check
         run: cargo run -p xtask -- policy
 
+      - name: Progress & devlog schema check
+        run: cargo run -p xtask -- devlog-check
+
       - name: Formatting check
         run: cargo fmt --all -- --check
 

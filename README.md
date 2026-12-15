@@ -2,15 +2,25 @@
 
 **ReXS** is a clean-room Windows and Linux compatibility layer built from scratch against public hardware and API specifications.
 
+> **Bridging Name (`ReXS` -> `Build1`):** `ReXS` is the working/bridging name during early bring-up (`M0`–`M5`). At working beta (`M6`), the project transitions to **Build1** via a single-field config change in [`progress/config.json`](./progress/config.json).
+
 ## Workspace Layout
 
 | Crate | Purpose |
 | :--- | :--- |
-| [`xtask`](./xtask) | Clean-room policy enforcement (`policy`), banned-origin/secret/license checks, and repo tooling. |
+| [`xtask`](./xtask) | Clean-room policy enforcement (`policy`), progress/devlog schema validation (`devlog-check`), and repo tooling. |
 | [`crates/rexs-core`](./crates/rexs-core) | Shared build metadata, structured `RexsError` types, platform capability summaries, and telemetry records. |
 | [`crates/rexs-loader`](./crates/rexs-loader) | Clean-room PE32+ (PE64) header, section, exception directory, and import table parser. |
 | [`crates/rexs-rhi`](./crates/rexs-rhi) | Thin graphics backend traits (Vulkan 1.3/1.4 + D3D12), memory ownership classes, and closed-loop adaptive VRAM controller. |
 | [`crates/rexs-bench`](./crates/rexs-bench) | Clean-room JSON benchmark/telemetry report schema (`schema_version: 1`) and frame-time statistics calculator. |
+
+## Progress Tracking & Local Preview (`progress/` & `site/`)
+
+- [`progress/config.json`](./progress/config.json) — Display branding (`display_name`), current milestone stage, and hardware rig definitions.
+- [`progress/milestones.json`](./progress/milestones.json) — Gate ledger from `M0` through `M6` (`Build1` beta).
+- [`progress/devlog/`](./progress/devlog/README.md) — Structured daily engineering logs (`YYYY-MM-DD.json`) + `index.json`.
+- [`progress/traces/`](./progress/traces/m0-adaptive-vram-trace.json) — Synthetic unit-harness telemetry traces emitted by `rexs-rhi` + `rexs-bench`.
+- [`site/`](./site/index.html) — Local-only static Progress Tracker preview reading directly from `../progress/` (not deployed publicly).
 
 ## Build & Verification
 
@@ -25,6 +35,7 @@ If building on Windows with the GNU toolchain (`x86_64-pc-windows-gnu` + MSYS2 `
 ```powershell
 $env:PATH = "C:\msys64\mingw64\bin;" + $env:PATH
 cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- policy
+cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- devlog-check
 cargo +1.98.1-x86_64-pc-windows-gnu fmt --all -- --check
 cargo +1.98.1-x86_64-pc-windows-gnu clippy --workspace --all-targets -- -D warnings
 cargo +1.98.1-x86_64-pc-windows-gnu test --workspace
@@ -34,6 +45,7 @@ Or on standard toolchains (Linux / Windows MSVC / CI):
 
 ```bash
 cargo run -p xtask -- policy
+cargo run -p xtask -- devlog-check
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "entries": [
+    {
+      "date": "2026-12-15",
+      "file": "2026-12-15.json",
+      "title": "Day 1: Clean-Room M0 Workspace, Policy Guards, M1 Crate Skeleton & Progress Schema",
+      "stage": "M0 -> M1",
+      "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"]
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "display_name": "ReXS",
+  "working_name": "ReXS",
+  "release_name": "Build1",
+  "beta_milestone": "M6",
+  "current_stage": "M0 -> M1",
+  "status_note": "M0 clean-room workspace, policy/license guards, and 4-crate M1 skeleton verified locally. Entering M1 PE64 TLS + .pdata ISA rewriter.",
+  "repo_visibility": "private-preview",
+  "brand_transition_rule": "Change display_name from ReXS to Build1 when M6 working beta is reached.",
+  "verification_rigs": [
+    {
+      "id": "rig1-nvidia",
+      "label": "RTX 4060 Ti (8 GiB) / i7-13700F",
+      "os": "Windows x86-64",
+      "backends": ["Vulkan 1.3", "D3D12 Oracle"]
+    },
+    {
+      "id": "rig2-amd",
+      "label": "RX 7900 XTX (24 GiB) / i7-10700K",
+      "os": "Windows + Linux x86-64",
+      "backends": ["Vulkan 1.3/1.4", "D3D12 Oracle"]
+    }
+  ]
+}

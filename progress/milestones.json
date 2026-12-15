@@ -1,0 +1,229 @@
+{
+  "schema_version": 1,
+  "milestones": [
+    {
+      "id": "M0",
+      "title": "Foundation & Governance",
+      "target_brand": "ReXS",
+      "status": "in_progress",
+      "summary": "Clean-room repo initialization, license/provenance policy enforcement, workspace crate skeleton, and dual-OS CI.",
+      "exit_criteria": "Git repo initialized with LICENSE (Draft v1), CHARTER.md, CONTRIBUTING.md, CREDITS.md, deny.toml; xtask policy, cargo fmt, cargo clippy, cargo test, and CI workflow green across Windows + Linux.",
+      "gates": [
+        {
+          "id": "M0-G1",
+          "label": "Governance & Clean-Room Charter",
+          "status": "pass",
+          "acceptance_criteria": "LICENSE (Draft v1), CHARTER.md, CONTRIBUTING.md, CREDITS.md, and deny.toml committed with zero banned origins or proprietary references.",
+          "evidence": "Committed in 206de9a; verified by xtask policy."
+        },
+        {
+          "id": "M0-G2",
+          "label": "Automated Clean-Room Policy & License Guard",
+          "status": "pass",
+          "acceptance_criteria": "xtask policy rejects banned tokens, secret patterns, >1 MB blobs, and GPL markers; cargo-deny enforces permissive license allowlist.",
+          "evidence": "xtask policy + xtask devlog-check + deny.toml configured."
+        },
+        {
+          "id": "M0-G3",
+          "label": "4-Crate M1 Skeleton & Unit Test Baseline",
+          "status": "pass",
+          "acceptance_criteria": "rexs-core, rexs-loader, rexs-rhi, and rexs-bench compile with zero warnings under clippy -D warnings and pass unit tests.",
+          "evidence": "All workspace crates build and pass unit/integration tests locally on Windows GNU."
+        },
+        {
+          "id": "M0-G4",
+          "label": "Private Repository & Backup Mirror Automation",
+          "status": "pass",
+          "acceptance_criteria": "Private GitHub primary repo auto-mirrors to private GitLab backup on main branch pushes.",
+          "evidence": "Configured in .github/workflows/mirror-gitlab.yml (dd045b3)."
+        },
+        {
+          "id": "M0-G5",
+          "label": "Cross-OS CI Verification (Windows + Linux)",
+          "status": "in_progress",
+          "acceptance_criteria": "GitHub Actions verify matrix (windows-latest + ubuntu-latest) and cargo-deny license-audit job observed green after latest push.",
+          "evidence": "Workflow defined in .github/workflows/ci.yml; awaiting remote runner confirmation on latest commit."
+        }
+      ]
+    },
+    {
+      "id": "M1",
+      "title": "PE64 Mapping & .pdata ISA Rewriter",
+      "target_brand": "ReXS",
+      "status": "in_progress",
+      "summary": "Clean-room PE32+ mapping, static TLS, eager .pdata AMD-ISA rewriter, and minimal HLE reaching device/queue init.",
+      "exit_criteria": "Clean-room PE64 mapper, static TLS, eager .pdata AMD-ISA rewriter (clzero/insertq/extrq/wait), minimal HLE reaching first GPU device/queue init with 0 unhandled #UD traps and lossless event trace.",
+      "gates": [
+        {
+          "id": "M1-G1",
+          "label": "Clean-Room PE32+ Header, Section & Import Parser",
+          "status": "pass",
+          "acceptance_criteria": "Parses DOS/COFF/Optional64 headers, section tables, RVA-to-offset mapping, and import lookup tables with bounds validation.",
+          "evidence": "Implemented in crates/rexs-loader/src/lib.rs with synthetic PE64 parser tests."
+        },
+        {
+          "id": "M1-G2",
+          "label": "Static TLS Directory Mapping & Relocations",
+          "status": "pending",
+          "acceptance_criteria": "Maps PE32+ base relocations and initializes static TLS slots cleanly across worker threads.",
+          "evidence": "Not yet implemented."
+        },
+        {
+          "id": "M1-G3",
+          "label": "Eager .pdata AMD-ISA Rewriter",
+          "status": "pending",
+          "acceptance_criteria": "Walks .pdata runtime functions and lowers clzero, insertq, extrq, and wait to native x86-64/SSE2 thunks with 0 unhandled #UD traps.",
+          "evidence": "Not yet implemented."
+        },
+        {
+          "id": "M1-G4",
+          "label": "Minimal Win64 HLE & Lossless Event Trace",
+          "status": "pending",
+          "acceptance_criteria": "Minimal Win64 API shims reach first GPU device/queue creation while maintaining rows_lost == 0.",
+          "evidence": "Not yet implemented."
+        }
+      ]
+    },
+    {
+      "id": "M2",
+      "title": "Thin rexs-rhi Bring-Up & First Draw Oracles",
+      "target_brand": "ReXS",
+      "status": "pending",
+      "summary": "Live Vulkan 1.3/1.4 and D3D12 backends, 2-level 64 KiB VA page table, shader IR pipeline, and first deterministic draw parity.",
+      "exit_criteria": "D3D12 oracle + Vulkan 1.3/1.4 backend, 2-level 64 KiB VA page table, 5-class ownership, shader pipeline with >= 98% spirv-val pass rate, 100% GPU differential ISA oracle parity, and first deterministic frame SSIM >= 0.995 vs D3D12 oracle.",
+      "gates": [
+        {
+          "id": "M2-G1",
+          "label": "Thin RHI Seam & 5-Class Memory Ownership Types",
+          "status": "pass",
+          "acceptance_criteria": "GraphicsDevice trait, Vulkan/D3D12 baseline capability checks, 5-class MemoryClass enum, and normalized AdaptiveVramController unit-tested.",
+          "evidence": "Implemented in crates/rexs-rhi/src/lib.rs (4 unit tests passing)."
+        },
+        {
+          "id": "M2-G2",
+          "label": "Live Vulkan 1.3/1.4 & D3D12 Reference Oracle Backends",
+          "status": "pending",
+          "acceptance_criteria": "Hardware device creation, bindless descriptor indexing + BDA + 128 B push constant spill, and timeline semaphore submission.",
+          "evidence": "Not yet implemented."
+        },
+        {
+          "id": "M2-G3",
+          "label": "2-Level 64 KiB GPU VA Page Table & Shader Compiler Pipeline",
+          "status": "pending",
+          "acceptance_criteria": "2-level 64 KiB page table with OOB (0,0,0,0) guard; >= 98% spirv-val pass rate and 100% differential ISA oracle parity.",
+          "evidence": "Not yet implemented."
+        },
+        {
+          "id": "M2-G4",
+          "label": "First Deterministic Frame Parity (SSIM >= 0.995)",
+          "status": "pending",
+          "acceptance_criteria": "Vulkan backend matches D3D12 oracle output on identical GPU LUID with SSIM >= 0.995.",
+          "evidence": "Not yet measured."
+        }
+      ]
+    },
+    {
+      "id": "M3",
+      "title": "Streaming, Memory Reuse & Closed-Loop VRAM Stability",
+      "target_brand": "ReXS",
+      "status": "pending",
+      "summary": "Async transfer streaming, bounded placed reuse, 4 KiB small-texture pools, and live closed-loop VRAM pressure recovery.",
+      "exit_criteria": "Async transfer streaming, 32 MiB bounded placed reuse, 4 KiB small-texture pool (with vendor alignment guard), 4 MiB readback cap, and live closed-loop VRAM pressure recovery passing synthetic thrash/pressure tests with 0 OOM/DRED.",
+      "gates": [
+        {
+          "id": "M3-G1",
+          "label": "Bounded Placed Reuse & Directional Pool Ownership",
+          "status": "pending",
+          "acceptance_criteria": "32 MiB bounded placed reuse, 4 KiB small-texture pool with vendor alignment guard, and 4 MiB readback cap strictly in HOST_CACHED RAM.",
+          "evidence": "Not yet implemented."
+        },
+        {
+          "id": "M3-G2",
+          "label": "Live Closed-Loop VRAM Pressure Recovery",
+          "status": "pending",
+          "acceptance_criteria": "Live DXGI/VK_EXT_memory_budget feedback passes dynamic external-load pressure tests with bidirectional recovery and 0 OOM/DRED.",
+          "evidence": "Synthetic controller verified at M0; live GPU allocator integration pending."
+        }
+      ]
+    },
+    {
+      "id": "M4",
+      "title": "Full Fidelity & Hardware Ray Tracing",
+      "target_brand": "ReXS",
+      "status": "pending",
+      "summary": "Full command-list/shader coverage, inline RayQuery lowering, HDR/VRR swapchain bridge, and 4K visual parity.",
+      "exit_criteria": "Full command-list/shader coverage, hardware RayQuery lowering + serialized AS storage, HDR/VRR swapchain bridge, and deterministic 4K visual parity (SSIM >= 0.990) with RT OFF & RT ON.",
+      "gates": [
+        {
+          "id": "M4-G1",
+          "label": "Hardware RayQuery & Serialized AS Storage",
+          "status": "pending",
+          "acceptance_criteria": "VK_KHR_ray_query + VK_KHR_acceleration_structure parity with DXR 1.1 inline RayQuery.",
+          "evidence": "Not yet implemented."
+        },
+        {
+          "id": "M4-G2",
+          "label": "HDR/VRR Swapchain Bridge & 4K Parity (SSIM >= 0.990)",
+          "status": "pending",
+          "acceptance_criteria": "Deterministic 4K visual parity >= 0.990 SSIM with RT OFF and RT ON across verification rigs.",
+          "evidence": "Not yet measured."
+        }
+      ]
+    },
+    {
+      "id": "M5",
+      "title": "Cross-Platform Linux Parity & Endurance Soaks",
+      "target_brand": "ReXS",
+      "status": "pending",
+      "summary": "Full Linux winevulkan/WSI parity, multi-hour VRAM pressure soak tests, and N >= 3 paired ABBA performance gates.",
+      "exit_criteria": "Full Linux winevulkan/WSI feature parity with Windows, multi-hour VRAM pressure soak tests proving bidirectional quality recovery, 0 validation/TDR errors, and N >= 3 paired ABBA median+IQR gates.",
+      "gates": [
+        {
+          "id": "M5-G1",
+          "label": "Linux winevulkan / WSI Feature Parity",
+          "status": "pending",
+          "acceptance_criteria": "RX 7900 XTX Linux path reaches visual and functional parity with Windows Vulkan path.",
+          "evidence": "Not yet measured."
+        },
+        {
+          "id": "M5-G2",
+          "label": "Multi-Hour Soak & Paired ABBA Gates",
+          "status": "pending",
+          "acceptance_criteria": "Multi-hour endurance soak with 0 validation/TDR errors and N >= 3 paired ABBA median+IQR benchmark verification.",
+          "evidence": "Not yet measured."
+        }
+      ]
+    },
+    {
+      "id": "M6",
+      "title": "Release Hardening & Working Beta (Build1)",
+      "target_brand": "Build1",
+      "status": "pending",
+      "summary": "Reproducible release build, provenance manifest, final LICENSE review, and transition from working name ReXS to Build1.",
+      "exit_criteria": "Automated reproducible build & provenance manifest, final legal review of LICENSE, full regression matrix green on multi-vendor GPU rigs, and maintainer tag for first official release.",
+      "gates": [
+        {
+          "id": "M6-G1",
+          "label": "Reproducible Build & Provenance Manifest",
+          "status": "pending",
+          "acceptance_criteria": "Deterministic release packaging with clean-room provenance manifest and zero banned artifacts.",
+          "evidence": "Not yet implemented."
+        },
+        {
+          "id": "M6-G2",
+          "label": "Final LICENSE Review & Multi-Vendor Matrix",
+          "status": "pending",
+          "acceptance_criteria": "Final legal review of LICENSE plus full regression matrix green on RTX 4060 Ti (8 GiB) and RX 7900 XTX (24 GiB).",
+          "evidence": "Not yet measured."
+        },
+        {
+          "id": "M6-G3",
+          "label": "Working Beta Brand Cutover (ReXS -> Build1)",
+          "status": "pending",
+          "acceptance_criteria": "Tag Build1 working beta release and flip progress/config.json display_name from ReXS to Build1.",
+          "evidence": "Pending M1-M5 completion."
+        }
+      ]
+    }
+  ]
+}

@@ -1,5 +1,7 @@
-//! Repository maintenance & clean-room policy enforcement CLI (`cargo run -p xtask -- policy`).
+//! Repository maintenance, clean-room policy enforcement, and progress-log validation CLI
+//! (`cargo run -p xtask -- policy`, `cargo run -p xtask -- devlog-check`).
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -36,8 +38,30 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("devlog-check") => {
+            let root = parse_root_arg(&args[1..]).unwrap_or_else(default_workspace_root);
+            match check_devlog(&root) {
+                Ok(checked_files) => {
+                    println!(
+                        "xtask devlog-check: PASS ({checked_files} progress/trace files validated under {})",
+                        root.display()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(violations) => {
+                    eprintln!(
+                        "xtask devlog-check: FAILED ({} violation(s)):",
+                        violations.len()
+                    );
+                    for v in violations {
+                        eprintln!("  [{}] {}: {}", v.rule, v.path, v.detail);
+                    }
+                    ExitCode::FAILURE
+                }
+            }
+        }
         _ => {
-            eprintln!("Usage: cargo run -p xtask -- policy [--root <path>]");
+            eprintln!("Usage: cargo run -p xtask -- <policy|devlog-check> [--root <path>]");
             ExitCode::FAILURE
         }
     }
@@ -330,6 +354,636 @@ fn has_exact_upper_alnum_token(text: &str, prefix: &str, tail_len: usize) -> boo
     false
 }
 
+fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
+    let mut violations = Vec::new();
+    let mut checked = 0usize;
+
+    let push_err =
+        |violations: &mut Vec<Violation>, path: &str, rule: &'static str, detail: String| {
+            violations.push(Violation {
+                path: path.to_owned(),
+                rule,
+                detail,
+            });
+        };
+
+    if let Some(val) = load_json(root, "progress/config.json", &mut violations) {
+        checked += 1;
+        if let Some(obj) = val.as_obj() {
+            for key in [
+                "display_name",
+                "working_name",
+                "release_name",
+                "beta_milestone",
+                "current_stage",
+                "status_note",
+                "repo_visibility",
+            ] {
+                if !has_non_empty_str(obj, key) {
+                    push_err(
+                        &mut violations,
+                        "progress/config.json",
+                        "devlog-schema",
+                        format!("missing or empty string field `{key}`"),
+                    );
+                }
+            }
+        } else {
+            push_err(
+                &mut violations,
+                "progress/config.json",
+                "devlog-schema",
+                "root must be a JSON object".to_owned(),
+            );
+        }
+    }
+
+    if let Some(val) = load_json(root, "progress/milestones.json", &mut violations) {
+        checked += 1;
+        validate_milestones(&val, &mut violations);
+    }
+
+    if let Some(val) = load_json(root, "progress/devlog/index.json", &mut violations) {
+        checked += 1;
+        checked += validate_devlog_index(root, &val, &mut violations);
+    }
+
+    if let Some(val) = load_json(
+        root,
+        "progress/traces/m0-adaptive-vram-trace.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_trace(
+            &val,
+            "progress/traces/m0-adaptive-vram-trace.json",
+            &mut violations,
+        );
+    }
+
+    if violations.is_empty() {
+        Ok(checked)
+    } else {
+        Err(violations)
+    }
+}
+
+fn load_json(root: &Path, rel: &str, violations: &mut Vec<Violation>) -> Option<JsonVal> {
+    let full = root.join(rel);
+    let text = match fs::read_to_string(&full) {
+        Ok(t) => t,
+        Err(err) => {
+            violations.push(Violation {
+                path: rel.to_owned(),
+                rule: "devlog-missing",
+                detail: format!("unable to read file: {err}"),
+            });
+            return None;
+        }
+    };
+    match parse_json(&text) {
+        Ok(v) => Some(v),
+        Err(err) => {
+            violations.push(Violation {
+                path: rel.to_owned(),
+                rule: "devlog-json",
+                detail: err,
+            });
+            None
+        }
+    }
+}
+
+fn validate_milestones(val: &JsonVal, violations: &mut Vec<Violation>) {
+    let path = "progress/milestones.json";
+    let Some(obj) = val.as_obj() else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "root must be an object".to_owned(),
+        });
+        return;
+    };
+    let Some(arr) = obj.get("milestones").and_then(JsonVal::as_arr) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "missing `milestones` array".to_owned(),
+        });
+        return;
+    };
+
+    let mut seen_ids = Vec::new();
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(m) = item.as_obj() else {
+            violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("milestones[{idx}] must be an object"),
+            });
+            continue;
+        };
+        if let Some(id) = get_str(m, "id") {
+            seen_ids.push(id.to_owned());
+        } else {
+            violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("milestones[{idx}] missing `id`"),
+            });
+        }
+        if !has_non_empty_str(m, "title") || !has_non_empty_str(m, "exit_criteria") {
+            violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("milestones[{idx}] missing `title` or `exit_criteria`"),
+            });
+        }
+        let status = get_str(m, "status").unwrap_or_default();
+        if !matches!(status, "pass" | "in_progress" | "pending") {
+            violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("milestones[{idx}] invalid status `{status}`"),
+            });
+        }
+        let Some(gates) = m.get("gates").and_then(JsonVal::as_arr) else {
+            violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("milestones[{idx}] missing `gates` array"),
+            });
+            continue;
+        };
+        if gates.is_empty() {
+            violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("milestones[{idx}] `gates` must not be empty"),
+            });
+        }
+        for (g_idx, gate) in gates.iter().enumerate() {
+            let Some(g) = gate.as_obj() else {
+                violations.push(Violation {
+                    path: path.to_owned(),
+                    rule: "devlog-schema",
+                    detail: format!("milestones[{idx}].gates[{g_idx}] must be an object"),
+                });
+                continue;
+            };
+            let g_status = get_str(g, "status").unwrap_or_default();
+            if !has_non_empty_str(g, "id")
+                || !has_non_empty_str(g, "label")
+                || !has_non_empty_str(g, "acceptance_criteria")
+                || !matches!(g_status, "pass" | "in_progress" | "pending")
+            {
+                violations.push(Violation {
+                    path: path.to_owned(),
+                    rule: "devlog-schema",
+                    detail: format!("milestones[{idx}].gates[{g_idx}] invalid fields or status"),
+                });
+            }
+        }
+    }
+
+    for expected in ["M0", "M1", "M2", "M3", "M4", "M5", "M6"] {
+        if !seen_ids.iter().any(|s| s == expected) {
+            violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("missing milestone `{expected}`"),
+            });
+        }
+    }
+}
+
+fn validate_devlog_index(root: &Path, val: &JsonVal, violations: &mut Vec<Violation>) -> usize {
+    let path = "progress/devlog/index.json";
+    let Some(obj) = val.as_obj() else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "root must be an object".to_owned(),
+        });
+        return 0;
+    };
+    let Some(entries) = obj.get("entries").and_then(JsonVal::as_arr) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "missing `entries` array".to_owned(),
+        });
+        return 0;
+    };
+    if entries.is_empty() {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "`entries` must contain at least one day entry".to_owned(),
+        });
+        return 0;
+    }
+
+    let mut count = 0usize;
+    for (idx, item) in entries.iter().enumerate() {
+        let Some(e) = item.as_obj() else {
+            violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("entries[{idx}] must be an object"),
+            });
+            continue;
+        };
+        let date = get_str(e, "date").unwrap_or_default();
+        let file = get_str(e, "file").unwrap_or_default();
+        if !is_valid_iso_date(date) || file.is_empty() || !has_non_empty_str(e, "title") {
+            violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("entries[{idx}] invalid date, file, or title"),
+            });
+            continue;
+        }
+        let entry_rel = format!("progress/devlog/{file}");
+        if let Some(entry_val) = load_json(root, &entry_rel, violations) {
+            count += 1;
+            validate_devlog_entry(&entry_val, &entry_rel, date, violations);
+        }
+    }
+    count
+}
+
+fn validate_devlog_entry(
+    val: &JsonVal,
+    path: &str,
+    expected_date: &str,
+    violations: &mut Vec<Violation>,
+) {
+    let Some(obj) = val.as_obj() else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "entry root must be an object".to_owned(),
+        });
+        return;
+    };
+    if get_str(obj, "date") != Some(expected_date) {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: format!("entry date does not match index date `{expected_date}`"),
+        });
+    }
+    for key in ["title", "stage", "summary"] {
+        if !has_non_empty_str(obj, key) {
+            violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("missing or empty string field `{key}`"),
+            });
+        }
+    }
+    if let Some(subs) = obj.get("subsystems").and_then(JsonVal::as_arr) {
+        for sub in subs {
+            let s = sub.as_str().unwrap_or_default();
+            if !matches!(
+                s,
+                "Core" | "Loader" | "RHI" | "Bench" | "Infra" | "Research"
+            ) {
+                violations.push(Violation {
+                    path: path.to_owned(),
+                    rule: "devlog-schema",
+                    detail: format!("unknown subsystem tag `{s}`"),
+                });
+            }
+        }
+    } else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "missing `subsystems` array".to_owned(),
+        });
+    }
+    for key in ["shipped", "verified", "open_blockers", "next_day_focus"] {
+        if obj.get(key).and_then(JsonVal::as_arr).is_none() {
+            violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("missing array field `{key}`"),
+            });
+        }
+    }
+}
+
+fn validate_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
+    let Some(obj) = val.as_obj() else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "trace root must be an object".to_owned(),
+        });
+        return;
+    };
+    if get_str(obj, "source") != Some("synthetic_unit_harness") {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "synthetic trace must declare `source: \"synthetic_unit_harness\"`".to_owned(),
+        });
+    }
+    let Some(samples) = obj.get("samples").and_then(JsonVal::as_arr) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "missing `samples` array".to_owned(),
+        });
+        return;
+    };
+    if samples.len() != 120 {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: format!("expected 120 trace samples, found {}", samples.len()),
+        });
+    }
+    for (idx, item) in samples.iter().enumerate() {
+        let Some(s) = item.as_obj() else {
+            violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("samples[{idx}] must be an object"),
+            });
+            continue;
+        };
+        for num_key in [
+            "tick",
+            "budget_mib",
+            "used_mib",
+            "external_load_mib",
+            "pressure_0_1",
+        ] {
+            match s.get(num_key) {
+                Some(JsonVal::Num(v)) if *v >= 0.0 => {
+                    if num_key == "pressure_0_1" && *v > 1.0 {
+                        violations.push(Violation {
+                            path: path.to_owned(),
+                            rule: "devlog-schema",
+                            detail: format!("samples[{idx}].pressure_0_1 out of [0, 1] range"),
+                        });
+                    }
+                }
+                _ => {
+                    violations.push(Violation {
+                        path: path.to_owned(),
+                        rule: "devlog-schema",
+                        detail: format!("samples[{idx}] missing non-negative `{num_key}`"),
+                    });
+                }
+            }
+        }
+        let tier = get_str(s, "tier").unwrap_or_default();
+        if !matches!(tier, "Nominal" | "Elevated" | "Critical") {
+            violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("samples[{idx}] invalid tier `{tier}`"),
+            });
+        }
+    }
+}
+
+fn is_valid_iso_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
+fn has_non_empty_str(obj: &BTreeMap<String, JsonVal>, key: &str) -> bool {
+    get_str(obj, key).is_some_and(|s| !s.trim().is_empty())
+}
+
+fn get_str<'a>(obj: &'a BTreeMap<String, JsonVal>, key: &str) -> Option<&'a str> {
+    match obj.get(key) {
+        Some(JsonVal::Str(s)) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+#[derive(Debug)]
+enum JsonVal {
+    Null,
+    Bool,
+    Num(f64),
+    Str(String),
+    Arr(Vec<JsonVal>),
+    Obj(BTreeMap<String, JsonVal>),
+}
+
+impl JsonVal {
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn as_arr(&self) -> Option<&[JsonVal]> {
+        match self {
+            Self::Arr(a) => Some(a.as_slice()),
+            _ => None,
+        }
+    }
+
+    fn as_obj(&self) -> Option<&BTreeMap<String, JsonVal>> {
+        match self {
+            Self::Obj(m) => Some(m),
+            _ => None,
+        }
+    }
+}
+
+fn parse_json(input: &str) -> Result<JsonVal, String> {
+    let mut p = JsonParser {
+        bytes: input.as_bytes(),
+        pos: 0,
+    };
+    let val = p.parse_value()?;
+    p.skip_ws();
+    if p.pos < p.bytes.len() {
+        return Err("trailing characters after JSON".to_owned());
+    }
+    Ok(val)
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self) -> Result<JsonVal, String> {
+        match self.peek() {
+            Some(b'{') => self.parse_object(),
+            Some(b'[') => self.parse_array(),
+            Some(b'"') => self.parse_string().map(JsonVal::Str),
+            Some(b't') => self.expect_lit(b"true", JsonVal::Bool),
+            Some(b'f') => self.expect_lit(b"false", JsonVal::Bool),
+            Some(b'n') => self.expect_lit(b"null", JsonVal::Null),
+            Some(b'-') | Some(b'0'..=b'9') => self.parse_number(),
+            Some(ch) => Err(format!("unexpected JSON token '{}'", ch as char)),
+            None => Err("unexpected EOF in JSON".to_owned()),
+        }
+    }
+
+    fn expect_lit(&mut self, lit: &[u8], out: JsonVal) -> Result<JsonVal, String> {
+        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+            self.pos += lit.len();
+            Ok(out)
+        } else {
+            Err("invalid JSON literal".to_owned())
+        }
+    }
+
+    fn parse_array(&mut self) -> Result<JsonVal, String> {
+        self.pos += 1;
+        let mut items = Vec::new();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(JsonVal::Arr(items));
+        }
+        loop {
+            items.push(self.parse_value()?);
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err("expected ',' or ']' in JSON array".to_owned()),
+            }
+        }
+        Ok(JsonVal::Arr(items))
+    }
+
+    fn parse_object(&mut self) -> Result<JsonVal, String> {
+        self.pos += 1;
+        let mut map = BTreeMap::new();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(JsonVal::Obj(map));
+        }
+        loop {
+            if self.peek() != Some(b'"') {
+                return Err("expected string key in JSON object".to_owned());
+            }
+            let key = self.parse_string()?;
+            if self.peek() != Some(b':') {
+                return Err("expected ':' after key in JSON object".to_owned());
+            }
+            self.pos += 1;
+            let val = self.parse_value()?;
+            map.insert(key, val);
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err("expected ',' or '}' in JSON object".to_owned()),
+            }
+        }
+        Ok(JsonVal::Obj(map))
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        self.pos += 1;
+        let mut raw = Vec::new();
+        while let Some(&b) = self.bytes.get(self.pos) {
+            self.pos += 1;
+            match b {
+                b'"' => {
+                    return String::from_utf8(raw)
+                        .map_err(|_| "invalid UTF-8 in JSON string".to_owned());
+                }
+                b'\\' => {
+                    let esc = *self
+                        .bytes
+                        .get(self.pos)
+                        .ok_or_else(|| "unterminated JSON escape".to_owned())?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => raw.push(b'"'),
+                        b'\\' => raw.push(b'\\'),
+                        b'/' => raw.push(b'/'),
+                        b'b' => raw.push(0x08),
+                        b'f' => raw.push(0x0C),
+                        b'n' => raw.push(b'\n'),
+                        b'r' => raw.push(b'\r'),
+                        b't' => raw.push(b'\t'),
+                        b'u' => {
+                            let hex = self
+                                .bytes
+                                .get(self.pos..self.pos + 4)
+                                .ok_or_else(|| "short \\u escape".to_owned())?;
+                            let hex_str = std::str::from_utf8(hex)
+                                .map_err(|_| "invalid \\u escape".to_owned())?;
+                            let cp = u32::from_str_radix(hex_str, 16)
+                                .map_err(|_| "invalid hex in \\u escape".to_owned())?;
+                            let ch = char::from_u32(cp)
+                                .ok_or_else(|| "invalid unicode codepoint".to_owned())?;
+                            let mut buf = [0u8; 4];
+                            raw.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                            self.pos += 4;
+                        }
+                        _ => return Err("unsupported JSON escape".to_owned()),
+                    }
+                }
+                _ => raw.push(b),
+            }
+        }
+        Err("unterminated JSON string".to_owned())
+    }
+
+    fn parse_number(&mut self) -> Result<JsonVal, String> {
+        let start = self.pos;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        let slice = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| "invalid UTF-8 in number".to_owned())?;
+        let n = slice
+            .parse::<f64>()
+            .map_err(|_| format!("invalid JSON number `{slice}`"))?;
+        if !n.is_finite() {
+            return Err("non-finite JSON number".to_owned());
+        }
+        Ok(JsonVal::Num(n))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,5 +1030,12 @@ mod tests {
         let fake_aws = format!("{}0123456789ABCDEF", concat!("AK", "IA"));
         scan_secrets("config.txt", &fake_aws, &mut v);
         assert!(v.iter().any(|x| x.rule == "secret-pattern"));
+    }
+
+    #[test]
+    fn workspace_progress_and_devlog_pass_schema_check() {
+        let root = default_workspace_root();
+        let checked = check_devlog(&root).expect("workspace progress files should validate");
+        assert!(checked >= 5);
     }
 }
