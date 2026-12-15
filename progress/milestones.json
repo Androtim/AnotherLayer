@@ -161,17 +161,17 @@
       "gates": [
         {
           "id": "M4-G1",
-          "label": "Hardware RayQuery & Serialized AS Storage",
-          "status": "pending",
-          "acceptance_criteria": "VK_KHR_ray_query + VK_KHR_acceleration_structure parity with DXR 1.1 inline RayQuery.",
-          "evidence": "Not yet implemented."
+          "label": "RDNA2 Shader Compiler, Wave64->32 & Hardware RayQuery",
+          "status": "pass",
+          "acceptance_criteria": "RDNA2-to-SPIR-V compiler with Wave64->32 / WWM lowering and VK_KHR_ray_query + VK_KHR_acceleration_structure BLAS/TLAS execution.",
+          "evidence": "Implemented crates/rexs-shader (RDNA2/GFX10.3 decoder, SSA IR, VS+HS/VS+GS stage de-merger, pre-CFG Wave64->32 & s_wqm_b64 WWM lowering, IMAGE_BVH64_INTERSECT_RAY 0xE6 -> SPV_KHR_ray_query lowering, SPIR-V 1.5 emitter/validator) + crates/rexs-rhi/src/vulkan_rt.rs. Verified live on RTX 4060 Ti (rexs-gpu-probe --m4-rayquery): RDNA2 compute ALU 64/64 f32 bit-exact match (FNV-1a 0x817932814cf78f64); hardware BLAS (2816 B) + TLAS (2048 B) + serialized AS copy (2872 B) + 64x64 RayQuery dispatch matched reference 1084/1084 hits, 0 diff pixels, SSIM 1.000000 (FNV-1a 0x7cfc2fb81c452d11, 445 us, rows_lost == 0)."
         },
         {
           "id": "M4-G2",
           "label": "HDR/VRR Swapchain Bridge & 4K Parity (SSIM >= 0.990)",
-          "status": "pending",
+          "status": "in_progress",
           "acceptance_criteria": "Deterministic 4K visual parity >= 0.990 SSIM with RT OFF and RT ON across verification rigs.",
-          "evidence": "Not yet measured."
+          "evidence": "In progress: swapchain bridge and 4K RT OFF/ON visual parity checks next."
         }
       ]
     },

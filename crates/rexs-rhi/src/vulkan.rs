@@ -120,6 +120,10 @@ pub(crate) const VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO: u32 = 1_000_2
 pub(crate) const VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO: u32 = 1_000_207_004;
 const VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO: u32 = 1_000_207_005;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT: u32 = 1_000_237_000;
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceAccelerationStructureFeaturesKHR.html
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR: u32 = 1_000_150_013;
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceRayQueryFeaturesKHR.html
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR: u32 = 1_000_348_013;
 
 const VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: u32 = 2;
 
@@ -190,6 +194,12 @@ const VK_INDEX_TYPE_UINT16: u32 = 0;
 pub(crate) const VK_SEMAPHORE_TYPE_TIMELINE: u32 = 1;
 const VK_PIPELINE_BIND_POINT_GRAPHICS: u32 = 0;
 const VK_COLOR_COMPONENT_ALL: VkFlags = 0xF;
+pub(crate) const VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO_VAL: u32 =
+    VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+pub(crate) const VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL: u32 =
+    VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+pub(crate) const VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO_VAL: u32 =
+    VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
 
 #[repr(C)]
 struct VkApplicationInfo {
@@ -345,6 +355,24 @@ pub(crate) struct VkPhysicalDeviceVulkan13Features {
     dynamic_rendering: VkBool32,
     shader_integer_dot_product: VkBool32,
     maintenance4: VkBool32,
+}
+
+#[repr(C)]
+pub(crate) struct VkPhysicalDeviceAccelerationStructureFeaturesKHR {
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *mut c_void,
+    pub(crate) acceleration_structure: VkBool32,
+    pub(crate) acceleration_structure_capture_replay: VkBool32,
+    pub(crate) acceleration_structure_indirect_build: VkBool32,
+    pub(crate) acceleration_structure_host_commands: VkBool32,
+    pub(crate) descriptor_binding_acceleration_structure_update_after_bind: VkBool32,
+}
+
+#[repr(C)]
+pub(crate) struct VkPhysicalDeviceRayQueryFeaturesKHR {
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *mut c_void,
+    pub(crate) ray_query: VkBool32,
 }
 
 #[repr(C)]
@@ -629,22 +657,22 @@ pub(crate) struct VkImageSubresourceLayers {
 
 #[repr(C)]
 pub(crate) struct VkShaderModuleCreateInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    flags: VkFlags,
-    code_size: usize,
-    p_code: *const u32,
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *const c_void,
+    pub(crate) flags: VkFlags,
+    pub(crate) code_size: usize,
+    pub(crate) p_code: *const u32,
 }
 
 #[repr(C)]
 pub(crate) struct VkPipelineShaderStageCreateInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    flags: VkFlags,
-    stage: VkFlags,
-    module: VkShaderModule,
-    p_name: *const u8,
-    p_specialization_info: *const c_void,
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *const c_void,
+    pub(crate) flags: VkFlags,
+    pub(crate) stage: VkFlags,
+    pub(crate) module: VkShaderModule,
+    pub(crate) p_name: *const u8,
+    pub(crate) p_specialization_info: *const c_void,
 }
 
 #[repr(C)]
@@ -785,13 +813,13 @@ pub(crate) struct VkPipelineRenderingCreateInfo {
 
 #[repr(C)]
 pub(crate) struct VkPipelineLayoutCreateInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    flags: VkFlags,
-    set_layout_count: u32,
-    p_set_layouts: *const u64,
-    push_constant_range_count: u32,
-    p_push_constant_ranges: *const c_void,
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *const c_void,
+    pub(crate) flags: VkFlags,
+    pub(crate) set_layout_count: u32,
+    pub(crate) p_set_layouts: *const u64,
+    pub(crate) push_constant_range_count: u32,
+    pub(crate) p_push_constant_ranges: *const c_void,
 }
 
 #[repr(C)]
@@ -860,7 +888,8 @@ pub(crate) struct VkRenderingInfo {
     p_stencil_attachment: *const c_void,
 }
 
-type FnGetInstanceProcAddr = unsafe extern "system" fn(VkInstance, *const u8) -> *const c_void;
+pub(crate) type FnGetInstanceProcAddr =
+    unsafe extern "system" fn(VkInstance, *const u8) -> *const c_void;
 type FnEnumerateInstanceVersion = unsafe extern "system" fn(*mut u32) -> VkResult;
 type FnCreateInstance = unsafe extern "system" fn(
     *const VkInstanceCreateInfo,
@@ -890,7 +919,8 @@ type FnCreateDevice = unsafe extern "system" fn(
     *const c_void,
     *mut VkDevice,
 ) -> VkResult;
-type FnGetDeviceProcAddr = unsafe extern "system" fn(VkDevice, *const u8) -> *const c_void;
+pub(crate) type FnGetDeviceProcAddr =
+    unsafe extern "system" fn(VkDevice, *const u8) -> *const c_void;
 type FnDestroyDevice = unsafe extern "system" fn(VkDevice, *const c_void);
 type FnGetDeviceQueue = unsafe extern "system" fn(VkDevice, u32, u32, *mut VkQueue);
 type FnDeviceWaitIdle = unsafe extern "system" fn(VkDevice) -> VkResult;
@@ -1215,6 +1245,7 @@ pub struct VulkanAdapterInfo {
     pub async_transfer_queue_family: Option<u32>,
     pub device_local_heap_bytes: u64,
     pub max_image_dimension_2d: u32,
+    pub ray_tracing_supported: bool,
     pub capabilities: VulkanCapabilities,
 }
 
@@ -1296,7 +1327,7 @@ pub(crate) struct DeviceFns {
     pub(crate) cmd_draw_indexed: FnCmdDrawIndexed,
 }
 
-unsafe fn device_proc<T: Copy>(
+pub(crate) unsafe fn device_proc<T: Copy>(
     get_device_proc_addr: FnGetDeviceProcAddr,
     device: VkDevice,
     name: &'static [u8],
@@ -1405,8 +1436,16 @@ pub(crate) fn inspect_physical_device(
     props2.p_next = (&raw mut id_props).cast();
     unsafe { (fns.get_physical_device_properties2)(phys, &mut props2) };
 
+    let mut rq_feats: VkPhysicalDeviceRayQueryFeaturesKHR = unsafe { zeroed() };
+    rq_feats.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+
+    let mut accel_feats: VkPhysicalDeviceAccelerationStructureFeaturesKHR = unsafe { zeroed() };
+    accel_feats.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
+    accel_feats.p_next = (&raw mut rq_feats).cast();
+
     let mut vk13: VkPhysicalDeviceVulkan13Features = unsafe { zeroed() };
     vk13.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+    vk13.p_next = (&raw mut accel_feats).cast();
 
     let mut vk12: VkPhysicalDeviceVulkan12Features = unsafe { zeroed() };
     vk12.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
@@ -1454,6 +1493,11 @@ pub(crate) fn inspect_physical_device(
     let memory_priority = has_ext("VK_EXT_memory_priority");
     let pageable_device_local_memory = has_ext("VK_EXT_pageable_device_local_memory");
     let ray_query = has_ext("VK_KHR_ray_query");
+    let ray_tracing_supported = has_ext("VK_KHR_acceleration_structure")
+        && ray_query
+        && has_ext("VK_KHR_deferred_host_operations")
+        && accel_feats.acceleration_structure == VK_TRUE
+        && rq_feats.ray_query == VK_TRUE;
     let subgroup_size_control =
         vk13.subgroup_size_control == VK_TRUE || has_ext("VK_EXT_subgroup_size_control");
 
@@ -1545,6 +1589,7 @@ pub(crate) fn inspect_physical_device(
         async_transfer_queue_family,
         device_local_heap_bytes,
         max_image_dimension_2d: props2.properties.max_image_dimension_2d,
+        ray_tracing_supported,
         capabilities: caps,
     };
     let dynamic_rendering = vk13.dynamic_rendering == VK_TRUE;
@@ -1794,8 +1839,60 @@ impl VulkanDevice {
             ext_names.push(c"VK_EXT_pageable_device_local_memory".as_ptr().cast());
         }
 
+        let ray_tracing_enabled = adapter_info.ray_tracing_supported;
+        if ray_tracing_enabled {
+            ext_names.push(c"VK_KHR_acceleration_structure".as_ptr().cast());
+            ext_names.push(c"VK_KHR_ray_query".as_ptr().cast());
+            ext_names.push(c"VK_KHR_deferred_host_operations".as_ptr().cast());
+            let mut ext_count = 0u32;
+            let _ = unsafe {
+                (instance_fns.enumerate_device_extension_properties)(
+                    physical_device,
+                    ptr::null(),
+                    &mut ext_count,
+                    ptr::null_mut(),
+                )
+            };
+            let mut exts = vec![unsafe { zeroed::<VkExtensionProperties>() }; ext_count as usize];
+            if ext_count > 0 {
+                let _ = unsafe {
+                    (instance_fns.enumerate_device_extension_properties)(
+                        physical_device,
+                        ptr::null(),
+                        &mut ext_count,
+                        exts.as_mut_ptr(),
+                    )
+                };
+            }
+            if exts
+                .iter()
+                .any(|e| cstr_from_fixed(&e.extension_name) == "VK_KHR_spirv_1_4")
+            {
+                ext_names.push(c"VK_KHR_spirv_1_4".as_ptr().cast());
+            }
+            if exts
+                .iter()
+                .any(|e| cstr_from_fixed(&e.extension_name) == "VK_KHR_buffer_device_address")
+            {
+                ext_names.push(c"VK_KHR_buffer_device_address".as_ptr().cast());
+            }
+        }
+
+        let mut rq_enable: VkPhysicalDeviceRayQueryFeaturesKHR = unsafe { zeroed() };
+        rq_enable.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+        rq_enable.ray_query = VkBool32::from(ray_tracing_enabled);
+
+        let mut accel_enable: VkPhysicalDeviceAccelerationStructureFeaturesKHR =
+            unsafe { zeroed() };
+        accel_enable.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
+        accel_enable.p_next = (&raw mut rq_enable).cast();
+        accel_enable.acceleration_structure = VkBool32::from(ray_tracing_enabled);
+
         let mut vk13_enable: VkPhysicalDeviceVulkan13Features = unsafe { zeroed() };
         vk13_enable.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+        if ray_tracing_enabled {
+            vk13_enable.p_next = (&raw mut accel_enable).cast();
+        }
         vk13_enable.dynamic_rendering = if dynamic_rendering { VK_TRUE } else { VK_FALSE };
         vk13_enable.synchronization2 = VK_TRUE;
 
@@ -1977,13 +2074,28 @@ impl VulkanDevice {
     }
 
     #[must_use]
+    pub const fn supports_hardware_ray_query(&self) -> bool {
+        self.adapter_info.ray_tracing_supported
+    }
+
+    #[must_use]
     pub(crate) const fn vk_device(&self) -> VkDevice {
         self.device
     }
 
     #[must_use]
+    pub(crate) const fn instance_fns(&self) -> &InstanceFns {
+        &self.instance_fns
+    }
+
+    #[must_use]
     pub(crate) const fn device_fns(&self) -> &DeviceFns {
         &self.device_fns
+    }
+
+    #[must_use]
+    pub(crate) const fn command_pool(&self) -> VkCommandPool {
+        self.command_pool
     }
 
     #[must_use]
@@ -2033,7 +2145,7 @@ impl VulkanDevice {
         None
     }
 
-    fn find_memory_type(
+    pub(crate) fn find_memory_type(
         &self,
         type_filter: u32,
         preferred: VkFlags,
@@ -2043,7 +2155,7 @@ impl VulkanDevice {
             .map(|(idx, _)| idx)
     }
 
-    fn create_buffer_with_memory(
+    pub(crate) fn create_buffer_with_memory(
         &self,
         size: u64,
         usage: VkFlags,
@@ -2203,7 +2315,7 @@ impl VulkanDevice {
         Ok((image, memory))
     }
 
-    fn alloc_and_begin_cmd(&self) -> Result<VkCommandBuffer, RexsError> {
+    pub(crate) fn alloc_and_begin_cmd(&self) -> Result<VkCommandBuffer, RexsError> {
         let alloc_info = VkCommandBufferAllocateInfo {
             s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
             p_next: ptr::null(),
@@ -2242,7 +2354,7 @@ impl VulkanDevice {
         Ok(cmd)
     }
 
-    fn submit_and_wait(&self, cmd: VkCommandBuffer) -> Result<(), RexsError> {
+    pub(crate) fn submit_and_wait(&self, cmd: VkCommandBuffer) -> Result<(), RexsError> {
         let res = unsafe { (self.device_fns.end_command_buffer)(cmd) };
         if res != VK_SUCCESS {
             return Err(RexsError::new(

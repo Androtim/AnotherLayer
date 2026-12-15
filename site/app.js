@@ -1092,6 +1092,9 @@
       left.appendChild(
         el("div", "hardware-meta", [cpuLabel, rig.os].filter(Boolean).join(" · "))
       );
+      if (rig.m4_rayquery_note) {
+        left.appendChild(el("div", "hardware-meta", rig.m4_rayquery_note));
+      }
       row.appendChild(left);
 
       const right = el("div", "hardware-right");

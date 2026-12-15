@@ -37,6 +37,14 @@ name = "rexs-rhi"
 version = "0.1.0"
 dependencies = [
  "rexs-core",
+ "rexs-shader",
+]
+
+[[package]]
+name = "rexs-shader"
+version = "0.1.0"
+dependencies = [
+ "rexs-core",
 ]
 
 [[package]]

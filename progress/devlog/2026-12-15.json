@@ -1,21 +1,22 @@
 {
   "schema_version": 1,
   "date": "2026-12-15",
-  "title": "Day 1: M0 (5/5), M1 (4/4), M2 (4/4) & M3 (2/2) Live RTX 4060 Ti Vulkan 1.4 Streaming & Closed-Loop VRAM Recovery",
-  "plain_title": "Day 1: Foundation, loader, graphics bring-up & live RTX 4060 Ti memory recovery complete (M0–M3)",
-  "stage": "M4 (M3 2/2 Complete)",
+  "title": "Day 1: M0–M3 & M4-G1 RDNA2 Shader Compiler + Live RTX 4060 Ti Hardware RayQuery",
+  "plain_title": "Day 1: Foundation, loader, graphics, live VRAM recovery & hardware RayQuery complete (M0–M4-G1)",
+  "stage": "M4 (M4-G1 Complete)",
   "brand": "ReXS",
-  "summary": "Completed M0 (5/5), M1 (4/4), M2 (4/4), and M3 (2/2): live Vulkan 1.4.357 async transfer queue + timeline semaphore streaming (221 async uploads, 6.1 MB), 32 MiB bounded VkDeviceMemory placed reuse (60 hits), 4 KiB small-texture sub-allocator with real vkGetImageMemoryRequirements vendor alignment guard (observed 1024 B -> effective 4096 B, saving 3,686,400 B / 93.75% across 60 textures), 4 MiB HOST_CACHED readback cap (readback_cap_hits=1, 0 stalls), and a 60-tick live RTX 4060 Ti closed-loop VRAM pressure soak under a real 1920 MiB secondary Vulkan DeviceLocal allocation (peak 6127/7181 MiB, min headroom 913 MiB, 14 idle reuse slabs / 28 MiB evicted under pressure, full bidirectional recovery at Tick 47 with 0 OOM/TDR and rows_lost == 0).",
-  "plain_summary": "We built the ReXS codebase from scratch with zero game files, finished the CPU loader and graphics bring-up on Vulkan and Direct3D 12, and completed Stage M3 on a real RTX 4060 Ti—streaming assets in the background, packing small textures tightly, and proving our adaptive memory controller frees unused VRAM under heavy load and recovers smoothly once load clears.",
+  "summary": "Completed M0–M3 and M4-G1: built crates/rexs-shader from public AMD RDNA2/GFX10.3 and Khronos SPIR-V 1.5 specs (RDNA2 instruction decoder, typed SSA IR, VS+HS/VS+GS stage de-merger, pre-CFG Wave64->Wave32 & s_wqm_b64 WWM lowering, IMAGE_BVH64_INTERSECT_RAY 0xE6 -> OpRayQueryKHR lowering, and SPIR-V 1.5 emitter/validator) plus live Vulkan VK_KHR_ray_query & VK_KHR_acceleration_structure execution in crates/rexs-rhi/src/vulkan_rt.rs. Verified live on NVIDIA RTX 4060 Ti via rexs-gpu-probe --m4-rayquery: RDNA2 compute ALU matched CPU bit-for-bit across 64 floats (FNV-1a 0x817932814cf78f64), and hardware BLAS (2816 B) + TLAS (2048 B) + serialized AS copy (2872 B) + 64x64 RayQuery dispatch matched the CPU ray-triangle reference on 1084/1084 hit pixels with 0 diff pixels and SSIM 1.000000 (FNV-1a 0x7cfc2fb81c452d11, 445 us, rows_lost == 0).",
+  "plain_summary": "We built the ReXS codebase from scratch with zero game files, finished the loader, graphics bring-up, and live RTX 4060 Ti memory recovery (M0–M3), and now completed M4-G1: our own RDNA2-to-SPIR-V shader compiler and live hardware ray tracing. Console ray-tracing instructions compile down to Vulkan RayQuery shaders and run directly on the RTX 4060 Ti RT cores, matching our math reference on all 1,084 hit pixels with a perfect 1.000000 SSIM score.",
   "highlights": [
     "Completed Stage M0 (Foundation): fresh codebase with zero game files, automatic safety & license checks, Windows + Linux CI, and private GitLab backup mirror.",
     "Completed Stage M1 (Loader): bounds-checked PE64 loader, static TLS, eager console CPU instruction rewriter (299,257 functions, 0 unhandled traps), and Windows API startup tests (0 lost log rows).",
     "Completed Stage M2 (Graphics): graphics abstraction layer, 64 KiB GPU virtual memory table, and live Vulkan 1.4.357 + D3D12 SM 6.7 bring-up on RTX 4060 Ti (7181 MiB live budget, pixel-exact clear match, triangle SSIM 0.999965).",
     "Completed Stage M3-G1 (Live Streaming): async transfer queue streaming (221 uploads), 32 MiB bounded memory reuse pool (60 hits), 4 KiB small-texture pool saving 93.75% alignment space, and 4 MiB readback cap.",
-    "Completed Stage M3-G2 (Live RTX 4060 Ti Stress Test): ran a real 1.9 GB external GPU allocation alongside ReXS (peak 6127/7181 MiB, min headroom 913 MiB), automatically freeing 28 MiB of idle slabs before recovering smoothly at Tick 47 with zero crashes."
+    "Completed Stage M3-G2 (Live RTX 4060 Ti Stress Test): ran a real 1.9 GB external GPU allocation alongside ReXS (peak 6127/7181 MiB, min headroom 913 MiB), automatically freeing 28 MiB of idle slabs before recovering smoothly at Tick 47 with zero crashes.",
+    "Completed Stage M4-G1 (RDNA2 Shader Compiler & Hardware RayQuery): decoded AMD RDNA2 machine words (including IMAGE_BVH64_INTERSECT_RAY 0xE6 and s_wqm_b64), lowered 64-lane waves to 32-lane Vulkan subgroups, built real GPU BLAS/TLAS + serialized AS storage, and matched 1,084/1,084 ray-traced triangle hits on RTX 4060 Ti with SSIM 1.000000 and 0 pixel differences."
   ],
   "plain_next_focus": [
-    "Start Stage M4: full shader coverage, hardware ray tracing, HDR/VRR display support, and crisp 4K visual checks."
+    "Continue Stage M4-G2: HDR/VRR swapchain bridge and 4K visual checks with ray tracing on and off."
   ],
   "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"],
   "commits": [
@@ -130,9 +131,19 @@
       "title": "M3-G2: Live 60-tick RTX 4060 Ti closed-loop VRAM pressure & bidirectional recovery soak",
       "detail": "Added rexs-gpu-probe --m3-pressure spawning an independent secondary Vulkan DeviceLocal allocator (1920 MiB load, capped safely below 89% of VK_EXT_memory_budget with >= 913 MiB headroom), triggering AdaptiveVramController (pressure=0.55, clamp=0.81), evicting 14 idle 2 MiB VkDeviceMemory slabs (28 MiB) + trimming streaming cache, and recovering bidirectionally to Nominal at Tick 47 (0 OOM, 0 device-lost, rows_lost == 0).",
       "artifact": "progress/traces/m3-live-vram-pressure.json"
+    },
+    {
+      "subsystem": "RHI",
+      "title": "M4-G1: RDNA2-to-SPIR-V 1.5 shader compiler, Wave64->32 / WWM lowering & live RTX 4060 Ti RayQuery",
+      "detail": "Added crates/rexs-shader (RDNA2/GFX10.3 machine-word decoder including IMAGE_BVH64_INTERSECT_RAY 0xE6 and s_wqm_b64, SSA IR, VS+HS/VS+GS stage de-merger, pre-CFG Wave64->Wave32 & WWM lowering, inline RayQuery lowering, and SPIR-V 1.5 emitter/validator) plus crates/rexs-rhi/src/vulkan_rt.rs (BLAS + TLAS build, AS serialization copy, and compute/RayQuery dispatch). Verified live on RTX 4060 Ti: 64-float compute ALU bit-exact match and 64x64 hardware RayQuery triangle matching 1084/1084 hits with 0 diff pixels and SSIM 1.000000.",
+      "artifact": "progress/traces/m4-shader-rayquery-hardware.json"
     }
   ],
   "verified": [
+    {
+      "command": "cargo +1.98.1-x86_64-pc-windows-gnu run -p rexs-rhi --bin rexs-gpu-probe -- --m4-rayquery",
+      "result": "PASS on NVIDIA GeForce RTX 4060 Ti (RDNA2->SPIR-V 1.5 ALU 64/64 f32 bit-exact; hardware BLAS 2816 B + TLAS 2048 B + serialized AS 2872 B; 64x64 RayQuery 1084/1084 hits, 0 diff px, SSIM=1.000000, FNV-1a 0x7cfc2fb81c452d11, rows_lost == 0)"
+    },
     {
       "command": "cargo +1.98.1-x86_64-pc-windows-gnu run -p rexs-rhi --bin rexs-gpu-probe -- --m3-pressure",
       "result": "PASS on NVIDIA GeForce RTX 4060 Ti (60-tick live VK_EXT_memory_budget soak: peak 6127/7181 MiB, min headroom 913 MiB, 14 reuse slabs evicted, recovery T47, vendor img align 1024 B -> 4096 B, readback_cap_hits=1, rows_lost == 0)"
@@ -163,9 +174,9 @@
     }
   ],
   "open_blockers": [
-    "M2–M3 hardware bring-up, streaming, and live VRAM pressure recovery are verified on RTX 4060 Ti; hardware RayQuery, 4K visual parity, gameplay FPS, and Linux RX 7900 XTX parity remain pending for M4–M5."
+    "M2–M3 hardware bring-up, streaming, live VRAM pressure recovery, and M4-G1 RDNA2 shader compilation + hardware RayQuery are verified on RTX 4060 Ti; M4-G2 HDR/VRR swapchain bridge, 4K visual parity, gameplay FPS, and Linux RX 7900 XTX parity remain pending for M4-G2 and M5."
   ],
   "next_day_focus": [
-    "Begin Milestone M4: full command-list/shader coverage, hardware RayQuery + serialized AS storage, HDR/VRR swapchain bridge, and 4K visual parity (SSIM >= 0.990)."
+    "Complete Milestone M4-G2: HDR/VRR swapchain bridge and deterministic 4K visual parity (SSIM >= 0.990) with RT OFF & RT ON."
   ]
 }

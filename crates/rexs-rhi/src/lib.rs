@@ -8,6 +8,7 @@ pub mod d3d12;
 pub mod gpu_va;
 pub mod oracle;
 pub mod vulkan;
+pub mod vulkan_rt;
 pub mod vulkan_streaming;
 
 pub use allocator::{
@@ -29,6 +30,10 @@ pub use oracle::{
     ReferenceRhiDevice, ResourceState, ScissorRect, ViewportRect, WindingOrder, ORACLE_TARGET_SIZE,
 };
 pub use vulkan::{enumerate_vulkan_adapters, VulkanAdapterInfo, VulkanDevice};
+pub use vulkan_rt::{
+    execute_rdna2_compute_alu, execute_rdna2_rayquery_triangle, ComputeAluRunResult,
+    RayQueryRunResult,
+};
 pub use vulkan_streaming::{
     ExternalVulkanPressure, VendorImageAlignmentInfo, VulkanPlacedBlock, VulkanSmallTextureHandle,
     VulkanStreamingConfig, VulkanStreamingEngine, VulkanStreamingStats,

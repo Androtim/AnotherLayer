@@ -478,6 +478,24 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
         );
     }
 
+    if let Some(val) = load_json(
+        root,
+        "progress/traces/m4-shader-rayquery-hardware.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_live_hardware_trace(
+            &val,
+            "progress/traces/m4-shader-rayquery-hardware.json",
+            &mut violations,
+        );
+        validate_m4_rayquery_trace(
+            &val,
+            "progress/traces/m4-shader-rayquery-hardware.json",
+            &mut violations,
+        );
+    }
+
     if violations.is_empty() {
         Ok(checked)
     } else {
@@ -899,6 +917,28 @@ fn validate_m3_pressure_trace(val: &JsonVal, path: &str, violations: &mut Vec<Vi
             path: path.to_owned(),
             rule: "devlog-schema",
             detail: "M3 live pressure trace missing `samples` array".to_owned(),
+        }),
+    }
+}
+
+fn validate_m4_rayquery_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
+    let Some(obj) = val.as_obj() else {
+        return;
+    };
+    let Some(m4) = obj.get("m4_shader_rayquery").and_then(JsonVal::as_obj) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M4 live RayQuery trace missing `m4_shader_rayquery` object".to_owned(),
+        });
+        return;
+    };
+    match m4.get("ssim") {
+        Some(JsonVal::Num(s)) if *s >= 0.990 => {}
+        _ => violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M4 live RayQuery trace requires `ssim >= 0.990`".to_owned(),
         }),
     }
 }
