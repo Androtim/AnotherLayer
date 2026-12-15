@@ -5,7 +5,7 @@
       "id": "M0",
       "title": "Foundation & Governance",
       "target_brand": "ReXS",
-      "status": "in_progress",
+      "status": "pass",
       "summary": "Clean-room repo initialization, license/provenance policy enforcement, workspace crate skeleton, and dual-OS CI.",
       "exit_criteria": "Git repo initialized with LICENSE (Draft v1), CHARTER.md, CONTRIBUTING.md, CREDITS.md, deny.toml; xtask policy, cargo fmt, cargo clippy, cargo test, and CI workflow green across Windows + Linux.",
       "gates": [
@@ -40,9 +40,9 @@
         {
           "id": "M0-G5",
           "label": "Cross-OS CI Verification (Windows + Linux)",
-          "status": "in_progress",
+          "status": "pass",
           "acceptance_criteria": "GitHub Actions verify matrix (windows-latest + ubuntu-latest) and cargo-deny license-audit job observed green after latest push.",
-          "evidence": "Workflow defined in .github/workflows/ci.yml; awaiting remote runner confirmation on latest commit."
+          "evidence": "GitHub Actions CI run 49517730225 on a4e659b passed windows-latest (46s), ubuntu-latest (21s), and cargo-deny (20s); Mirror to Private GitLab run 49517730302 succeeded."
         }
       ]
     },
