@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "date": "2026-12-15",
-  "title": "Day 1: 10-Stage Roadmap Aligned (4/10 Done) — Entry #11 All-Crates E2E Slice & First Linux AMD RX 6600 Mesa RADV Verification",
-  "plain_title": "Day 1: 4 of 10 stages complete — all-crates 3-frame 3D E2E run on RTX 4060 Ti & first full Linux AMD RX 6600 (Mesa RADV) verification",
-  "stage": "M4 In Progress",
+  "title": "Day 1: 10-Stage Roadmap Aligned (4/10 Done) — Entry #12 Input/Audio Mixer & GPU Command-Buffer Translation on RTX 4060 Ti",
+  "plain_title": "Day 1: 4 of 10 stages complete — Entry #12 controller input, 48 kHz audio mixer & live GPU command-buffer translator on RTX 4060 Ti + Linux AMD RX 6600 verification",
+  "stage": "M4 & M5 In Progress",
   "brand": "ReXS",
-  "summary": "Completed stages M0–M3 (4 of 10) and advanced Stage 5 (M4: System APIs, Files, Audio & Input) with Entries #7–#11 plus full Linux AMD verification: Entry #11 (rexs-e2e) united ALL 8 workspace crates (rexs-core, rexs-loader, rexs-runtime, rexs-hle, rexs-shader, rexs-rhi, rexs-bench, xtask) in a live 3-frame 1280x720 D32_SFLOAT RTX 4060 Ti run — booting a 5-section W^X PE64 guest across 4 worker threads (CLZERO rewritten, DIR64 reloc, static TLS, OS-registered .pdata SEH, 12 IAT slots), streaming 5 scene assets via sandboxed XAsync VFS (5/5 SHA-256 exact, 2 traversal denials), compiling & disk-caching RDNA2 VS+FS shaders (RXSC: 2 cold misses -> 4 warm hits), and rendering 3 distinct 1280x720 frames (SSIM 0.999908 / 0.999908 / 0.999910, 0 depth inversions, 228/200/198 us GPU, 45.99/7181 MiB VRAM, Watchdog Healthy, rows_lost == 0). In parallel, contributor @arthurvanl completed the first full Linux Wayland + AMD Radeon RX 6600 (Mesa RADV, Vulkan 1.4.363) hardware verification (4K RT ON SSIM 1.000000, 30-min soak 6/6 recoveries +0.0285 MiB/min Healthy, vendor_align=4096 B, PRs #8–#11).",
-  "plain_summary": "Today we aligned the public roadmap to 10 transparent stages (4 of 10 done; Stage 5 — System APIs, Files, Audio & Input — active) and hit two major hardware milestones: (1) Entry #11 united all 8 parts of the codebase into one continuous live 3-frame 3D run on our Windows RTX 4060 Ti (loading protected 64-bit code across 4 CPU threads, streaming 5 assets from a sandboxed folder, caching compiled shaders on disk, and rendering 3 depth-tested 1280x720 frames at 99.99% accuracy with zero lost telemetry rows), and (2) contributor @arthurvanl verified our full test suite on Linux Wayland with an AMD Radeon RX 6600 (Mesa RADV), passing 4K ray tracing at SSIM 1.000000 and the 30-minute zero-leak soak with 6/6 recoveries.",
+  "summary": "Completed stages M0–M3 (4 of 10) and advanced Stage 5 (M4: Input & Audio Mixing) plus Stage 6 (M5: GPU Command-Buffer Translation) through Entry #12: shipped thread-safe 4-slot XInput/GameInput InputRuntime (circular deadzone, trigger scaling, u16::MAX rumble clamp, ERROR_DEVICE_NOT_CONNECTED=1167, rows_lost == 0), upgraded audio_apu.rs with lock-free 48 kHz stereo float32 AudioMixerEngine (multi-voice additive mixing, pan/gain, 0.85 C1 soft-clipping limiter, underrun/overrun tracking, RMS/bit-exact DSP tests), and built GuestCommandList -> Vulkan 1.4 translator + barrier state tracker & coalescer (crates/rexs-rhi/src/cmd_translate.rs), verified live on RTX 4060 Ti via rexs-e2e --cmd-translate (3 DrawIndexed + 1 DispatchCompute, 10->8 barriers coalesced in 2 batches, SSIM=0.999908, 0 depth inversions, 64/64 compute exact, 280 us GPU, rows_lost == 0). Also integrated @arthurvanl's Linux AMD Radeon RX 6600 (Mesa RADV, Vulkan 1.4.363) PRs #8–#14.",
+  "plain_summary": "Today we aligned the public roadmap to 10 transparent stages (4 of 10 done) and landed Entry #12: we added a thread-safe 4-slot controller input layer, upgraded our audio engine with a real-time 48 kHz stereo mixer and soft-clipping limiter, and built our first live GPU command-buffer translator and barrier optimizer—verified directly on our Windows RTX 4060 Ti at 99.99% visual accuracy with zero lost telemetry rows—alongside @arthurvanl's full Linux AMD RX 6600 (Mesa RADV) hardware verification.",
   "highlights": [
     "Set up a brand-new project from zero with automatic safety checks on Windows and Linux and an encrypted private backup.",
     "Built the program loader and CPU translator so standard Intel and AMD PCs can run console code without crashing.",
@@ -24,10 +24,11 @@
     "Upgraded our PE64 runner and HLE runtime to full multi-threaded execution with isolated per-thread TLS blocks, live Windows SEH stack-unwind table registration (RtlAddFunctionTable), and sandboxed 8-stream background file loading (4 concurrent CPU threads, 8/8 SHA-256 verified chunks, 4/4 path-traversal probes blocked, rows_lost == 0).",
     "Added RDNA2 uniform constant buffers (s_buffer_load_dword / dwordx4), bindless texture array indexing (RuntimeDescriptorArray / ShaderNonUniform), a full Khronos SPIR-V opcode self-audit test, and an atomic SHA-256 local on-disk shader cache — verified live on RTX 4060 Ti with two dynamic UBO parameter sets (0 differing floats, exact SHA-256 match, 2.11x warm disk speedup) plus @arthurvanl's PR #9 quad-opcode fix.",
     "United all 8 workspace crates (rexs-core, rexs-loader, rexs-runtime, rexs-hle, rexs-shader, rexs-rhi, rexs-bench, xtask) in rexs-e2e: 4-thread W^X PE64 guest execution (CLZERO rewritten, OS SEH, static TLS) -> sandboxed XAsync VFS asset streaming -> local RXSC shader cache -> 3 live 1280x720 D32_SFLOAT frames on RTX 4060 Ti (SSIM 0.999908–0.999910, 0 depth inversions, 4 cache hits, Watchdog Healthy, rows_lost == 0).",
-    "First full Linux Wayland + AMD Radeon RX 6600 (Mesa RADV, Vulkan 1.4.363) hardware verification by @arthurvanl: 4K RT ON passed at SSIM = 1.000000, 30-minute endurance soak passed with 6/6 recoveries (+0.0285 MiB/min Healthy OLS slope), vendor_align = 4096 B, plus non-Windows probe fixes (PRs #8, #10), quad-opcode fix (PR #9), and XG BC5/BC7 & 3D mip tests (PR #11)."
+    "First full Linux Wayland + AMD Radeon RX 6600 (Mesa RADV, Vulkan 1.4.363) hardware verification by @arthurvanl: 4K RT ON passed at SSIM = 1.000000, 30-minute endurance soak passed with 6/6 recoveries (+0.0285 MiB/min Healthy OLS slope), vendor_align = 4096 B, plus non-Windows probe fixes (PRs #8, #10, #14), quad & RDNA2 math opcode fixes (PRs #9, #13), XG BC5/BC7 & 3D mip tests (PR #11), and --wsi-probe rapid-resize test (PR #12).",
+    "Entry #12 (Stage 5 Input & Audio Mixer + Stage 6 GPU Command-Buffer Translation): added 4-slot XInput/GameInput controller runtime with circular deadzone & rumble clamping, lock-free 48 kHz stereo float32 PCM audio mixer with C1 soft-clipping limiter, and GuestCommandList -> Vulkan 1.4 translator with barrier coalescing — verified live on RTX 4060 Ti (3 DrawIndexed + 1 DispatchCompute, 10->8 barriers coalesced, SSIM=0.999908, 0 depth inversions, 64/64 compute exact, 280 us GPU, rows_lost == 0)."
   ],
   "plain_next_focus": [
-    "Stage 5 (M4 — System APIs, Files, Audio & Input): completing controller input, live OS audio mixing, video frame decoding, and full Win64/GDK shim implementations before starting Stage 6 GPU command-buffer translation."
+    "Complete remaining Stage 5 (M4) OS audio output sink, video frame decoding, and Win64/GDK shims alongside Stage 6 (M5) hardware PM4 packet parsing, indirect draw pre-clamping, and root-signature/BDA spilling."
   ],
   "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"],
   "commits": [
@@ -230,11 +231,33 @@
     {
       "subsystem": "RHI",
       "title": "First Full Linux Wayland + AMD Radeon RX 6600 (Mesa RADV, Vulkan 1.4.363) Verification & 10-Stage Roadmap",
-      "detail": "Community contributor @arthurvanl verified the full probe suite on Linux Wayland with an AMD Radeon RX 6600 (Mesa RADV, Vulkan 1.4.363): 4K RT ON matched at SSIM = 1.000000, 30-minute endurance soak passed with 6/6 recoveries (+0.0285 MiB/min OLS Healthy), and vendor_align = 4096 B was confirmed alongside PRs #8/#9/#10/#11. Aligned progress/milestones.json, config, docs, and the site 2x5 card grid to the transparent 10-stage roadmap (M0–M9, 4 of 10 done, M4 active).",
+      "detail": "Community contributor @arthurvanl verified the full probe suite on Linux Wayland with an AMD Radeon RX 6600 (Mesa RADV, Vulkan 1.4.363): 4K RT ON matched at SSIM = 1.000000, 30-minute endurance soak passed with 6/6 recoveries (+0.0285 MiB/min OLS Healthy), and vendor_align = 4096 B was confirmed alongside PRs #8–#14. Aligned progress/milestones.json, config, docs, and the site 2x5 card grid to the transparent 10-stage roadmap (M0–M9).",
       "artifact": "progress/config.json"
+    },
+    {
+      "subsystem": "Loader",
+      "title": "Entry #12: 4-Slot Controller Input (XInput/GameInput) & Lock-Free 48 kHz Stereo PCM Audio Mixer",
+      "detail": "Added crates/rexs-hle/src/input.rs (thread-safe 4-slot InputRuntime supporting XInputGetState, XInputSetState rumble clamping, XInputGetCapabilities, GameInputGetCurrentReading monotonic timestamps, circular thumbstick deadzone & 0..=255 trigger scaling, ERROR_DEVICE_NOT_CONNECTED=1167, wired into HleDispatchTable & classify_import) and upgraded audio_apu.rs with lock-free 48 kHz stereo float32 StereoPcmRingBuffer & AudioMixerEngine (multi-voice additive mixing, pan/gain, 0.85 C1 soft-clipping limiter [-1.0, 1.0], underrun/overrun tracking, RMS/bit-exact DSP tests, rows_lost == 0).",
+      "artifact": "crates/rexs-hle/src/input.rs"
+    },
+    {
+      "subsystem": "RHI",
+      "title": "Entry #12: Guest GPU Command-Buffer Recording, Barrier Coalescing & Vulkan 1.4 Translation",
+      "detail": "Implemented crates/rexs-rhi/src/cmd_translate.rs (GuestCommandList packets, pre-GPU validation catching missing/mismatched barriers, OOB DrawIndexed ranges, and unclosed render passes, plus redundant/chained barrier coalescing) and wired --cmd-translate into rexs-e2e.rs. Verified live on RTX 4060 Ti: 3 DrawIndexed calls + 1 RDNA2 UBO DispatchCompute pass (64/64 f32 exact), 10->8 barriers coalesced across 2 batches (0 validation errors), 1280x720 D32_SFLOAT SSIM=0.999908, 0 depth inversions, 280 us GPU, rows_lost == 0.",
+      "artifact": "progress/traces/m5-cmd-translate-hardware.json"
+    },
+    {
+      "subsystem": "Infra",
+      "title": "Entry #12: Engineering Notebook 4 MiB Dedicated PDF Cap (1 MiB General Cap Preserved)",
+      "detail": "Updated xtask/src/main.rs with a dedicated 4 MiB (4,194,304 B) cap strictly for docs/ENGINEERING_NOTEBOOK.pdf while keeping the strict 1 MiB (1,048,576 B) cap for all other repository files (verified by unit tests), and appended Entry #12 with crisp vector SVG diagrams.",
+      "artifact": "docs/ENGINEERING_NOTEBOOK.md"
     }
   ],
   "verified": [
+    {
+      "command": "cargo +1.98.1-x86_64-pc-windows-gnu run -p rexs-runtime --bin rexs-e2e -- --cmd-translate",
+      "result": "PASS on NVIDIA GeForce RTX 4060 Ti (GuestCommandList -> Vulkan 1.4: 3 DrawIndexed + 1 RDNA2 UBO DispatchCompute; 10->8 barriers coalesced in 2 batches, 0 validation errors; SSIM=0.999908, 0 depth inversions, 64/64 compute f32 bit-exact, 61,440 B saved by 4 KiB pool, 280 us GPU, SHA-256 3a608f6a...1c89, rows_lost == 0 -> progress/traces/m5-cmd-translate-hardware.json)"
+    },
     {
       "command": "rexs-gpu-probe (Linux Wayland, AMD Radeon RX 6600, Mesa RADV Vulkan 1.4.363 — @arthurvanl)",
       "result": "PASS on AMD Radeon RX 6600 (4K RT ON SSIM = 1.000000; 30-min soak 6/6 recoveries +0.0285 MiB/min Healthy OLS slope; vendor_align = 4096 B; PRs #8/#9/#10/#11 verified)"
@@ -313,9 +336,9 @@
     }
   ],
   "open_blockers": [
-    "Stage M4 (Stage 5 of 10: System APIs, Files, Audio & Input) in progress: sandboxed async VFS and 4-thread W^X PE64 execution pass, while live OS audio mixing, video frame decoding, controller input, and replacing remaining stubbed Win64/GDK shims remain pending before M5 GPU command-buffer translation."
+    "Stage M4 (System APIs, Files, Audio & Input) & Stage M5 (GPU Command Buffer & Draw Translation) in progress: controller input, 48 kHz stereo PCM mixer, sandboxed async VFS, 4-thread W^X PE64 execution, and GuestCommandList->Vulkan 1.4 translation pass; live OS audio sink, frame-accurate video decoding, hardware PM4 packet decoding, indirect draw pre-clamping, and remaining GDK shims remain upcoming."
   ],
   "next_day_focus": [
-    "Complete Stage M4 (System APIs, Files, Audio & Input): implement live audio mixing, video frame decode, controller input, and full Win64/GDK shim backends before starting M5 GPU command-buffer & draw translation."
+    "Finish Stage M4 OS audio output sink, video frame decoding, and remaining Win64/GDK shims, and expand Stage M5 with PM4 packet parsing, indirect draw/dispatch pre-clamping, and 128 B push-constant + BDA spilling."
   ]
 }

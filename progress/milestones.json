@@ -178,14 +178,14 @@
           "label": "Audio Mixing & Video Frame Decode",
           "status": "in_progress",
           "acceptance_criteria": "Audio coprocessor mixing feeds real OS audio output without underruns, and video decode bridge outputs synchronized RGBA/NV12 frames.",
-          "evidence": "Audio coprocessor heap/queue state machine (audio_apu.rs) and video bridge lifecycle (video_bridge.rs) implemented; real OS audio backend and frame-accurate video decoding remain in progress."
+          "evidence": "Audio coprocessor heap/queue state machine + lock-free 48 kHz stereo PCM AudioMixerEngine (multi-voice gain/pan, 0.85 C1 soft-clipping limiter, underrun/overrun tracking, sine/impulse DSP verified in audio_apu.rs) and video bridge lifecycle (video_bridge.rs) implemented; live OS audio sink & frame-accurate video decoding remain in progress."
         },
         {
           "id": "M4-G3",
           "label": "Controller, Input & System Service Shims",
-          "status": "pending",
+          "status": "in_progress",
           "acceptance_criteria": "Controller/gamepad input polling, rumble/haptics, user profile/storage stubs, and OS timer/event services verified across Windows and Linux.",
-          "evidence": "Planned next in Stage M4."
+          "evidence": "Thread-safe 4-slot InputRuntime (XInputGetState/SetState/Capabilities + GameInput reading timestamps, circular deadzone, trigger scaling, u16::MAX rumble clamping, ERROR_DEVICE_NOT_CONNECTED=1167, HleDispatchTable wiring, rows_lost == 0) implemented in crates/rexs-hle/src/input.rs; OS physical controller polling & remaining system service stubs remain in progress."
         }
       ]
     },
@@ -193,7 +193,7 @@
       "id": "M5",
       "title": "GPU Command Buffer & Draw Translation",
       "target_brand": "ReXS",
-      "status": "pending",
+      "status": "in_progress",
       "plain_description": "Translating real console GPU command lists, render passes, barriers, and compute dispatches into Vulkan/D3D12.",
       "summary": "Translating real console GPU command lists, dynamic render passes, automatic resource barriers, root arguments, indirect draws, and compute dispatches into Vulkan 1.4 and D3D12.",
       "exit_criteria": "Guest GPU command-processor packet parser, state-tracked barrier/layout transitions, root-signature/BDA spilling, indirect pre-clamping, and compute/graphics dispatch translation verified against reference scenes.",
@@ -201,16 +201,16 @@
         {
           "id": "M5-G1",
           "label": "Console GPU Command List & Barrier Translator",
-          "status": "pending",
+          "status": "in_progress",
           "acceptance_criteria": "Parses real console PM4/command-buffer packets into rexs-rhi render passes, pipeline binds, and hazard-free Vulkan/D3D12 barriers.",
-          "evidence": "Pending M4 completion."
+          "evidence": "Implemented GuestCommandList validator, barrier state tracker & coalescer, and Vulkan 1.4 translator in crates/rexs-rhi/src/cmd_translate.rs; verified live on RTX 4060 Ti via rexs-e2e --cmd-translate (3 DrawIndexed + 1 DispatchCompute, 10->8 barriers coalesced in 2 batches, SSIM=0.999908, 0 depth inversions, 64/64 compute exact, rows_lost == 0 -> progress/traces/m5-cmd-translate-hardware.json). Hardware PM4 binary packet decoding remains upcoming."
         },
         {
           "id": "M5-G2",
           "label": "Indirect Draws, Compute Dispatches & Descriptor Binding",
           "status": "pending",
           "acceptance_criteria": "Translates indirect draw/dispatch arguments, 128 B push-constant + BDA spilling, and bindless descriptor tables cleanly.",
-          "evidence": "Pending M4 completion."
+          "evidence": "Direct DrawIndexed & DispatchCompute verified via cmd_translate.rs; indirect draw/dispatch pre-clamping and BDA root spilling planned next."
         }
       ]
     },

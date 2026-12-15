@@ -4,6 +4,7 @@
 //! reference draw oracles, and closed-loop adaptive VRAM control.
 
 pub mod allocator;
+pub mod cmd_translate;
 pub mod d3d12;
 pub mod gpu_va;
 pub mod oracle;
@@ -20,6 +21,13 @@ pub use allocator::{
     PlacedResourceHandle, PlacedReuseKey, SmallTexSlabSize, SmallTextureAlloc, SmallTexturePool,
     DEFAULT_PER_FRAME_READBACK_CAP_BYTES, DEFAULT_REUSE_CACHE_CEILING_BYTES, SMALL_TEX_BLOCK_BYTES,
     SMALL_TEX_MAX_BYTES, STANDARD_TEXTURE_PLACEMENT_BYTES,
+};
+pub use cmd_translate::{
+    execute_translated_guest_command_list, validate_and_lower_command_list, CmdTranslateRunResult,
+    GuestBarrier, GuestBufferDesc, GuestBufferId, GuestBufferRole, GuestCommand, GuestCommandList,
+    GuestExecutionAssets, GuestImageDesc, GuestImageId, GuestImageRole, GuestPipelineDesc,
+    GuestPipelineId, GuestPipelineKind, GuestResourceState, GuestResourceTarget, LoweredCommand,
+    ValidatedCommandSchedule,
 };
 pub use d3d12::{
     enumerate_d3d12_adapters, probe_dxgi_display_capabilities, D3D12AdapterInfo, D3D12Device,

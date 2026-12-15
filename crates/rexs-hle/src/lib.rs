@@ -4,6 +4,7 @@
 pub mod audio_apu;
 pub mod bvh_builder;
 pub mod fidelityfx;
+pub mod input;
 pub mod resolver;
 pub mod runtime;
 pub mod threading;
@@ -12,8 +13,11 @@ pub mod video_bridge;
 pub mod xg_layout;
 
 pub use audio_apu::{
-    AcpHalHandle, AcpShapeContextPool, ApuAllocation, AudioApuRuntime, XApuCommand,
-    XApuConnectionHandle, XApuResult, XDspConnectionHandle,
+    soft_limit_sample, AcpHalHandle, AcpShapeContextPool, ApuAllocation, AudioApuRuntime,
+    AudioMixerEngine, AudioMixerStats, MixerRenderStats, MixerVoiceDesc, MixerVoiceHandle,
+    MixerVoicePcm, StereoPcmRingBuffer, XApuCommand, XApuConnectionHandle, XApuResult,
+    XDspConnectionHandle, AUDIO_MIXER_CHANNELS, AUDIO_MIXER_SAMPLE_RATE_HZ,
+    DEFAULT_MIXER_RING_FRAMES, SOFT_LIMITER_KNEE,
 };
 pub use bvh_builder::{
     compute_prebuild_sizes, BvhAccelKind, BvhBatchedBuildDesc, BvhBuildFlags, BvhBuilderHandle,
@@ -22,6 +26,17 @@ pub use bvh_builder::{
 pub use fidelityfx::{
     FfxContextHandle, FfxCreateContextDesc, FfxDispatchDesc, FfxEffectKind, FfxQueryRequest,
     FfxQueryResult, FfxRuntime, FfxUpscaleQualityMode,
+};
+pub use input::{
+    normalize_thumbstick_circular, normalize_trigger, GameInputReading, InputRuntime,
+    NormalizedStick, XInputCapabilities, XInputGamepad, XInputState, XInputVibration,
+    ERROR_DEVICE_NOT_CONNECTED, ERROR_SUCCESS, XINPUT_DEVSUBTYPE_GAMEPAD, XINPUT_DEVTYPE_GAMEPAD,
+    XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK, XINPUT_GAMEPAD_DPAD_DOWN,
+    XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT, XINPUT_GAMEPAD_DPAD_UP,
+    XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_LEFT_THUMB, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE,
+    XINPUT_GAMEPAD_RIGHT_SHOULDER, XINPUT_GAMEPAD_RIGHT_THUMB, XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE,
+    XINPUT_GAMEPAD_START, XINPUT_GAMEPAD_TRIGGER_THRESHOLD, XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y,
+    XINPUT_MAX_SLOTS,
 };
 pub use resolver::{
     audit_imports, classify_import, DllImportAudit, ImportAuditReport, ImportResolution,
@@ -583,6 +598,112 @@ mod tests {
         )
         .unwrap();
 
+        assert_eq!(rec.snapshot(32).rows_lost, 0);
+    }
+
+    #[test]
+    fn classifies_and_dispatches_xinput_and_audio_mixer_hle_shims() {
+        for (dll, sym) in [
+            ("xinput1_4.dll", "XInputGetState"),
+            ("xinput1_4.dll", "XInputSetState"),
+            ("xinput9_1_0.dll", "XInputGetCapabilities"),
+            ("gameinput.dll", "GameInputGetCurrentReading"),
+            ("xaudio2_9.dll", "XAudio2Create"),
+        ] {
+            assert_eq!(
+                classify_import(
+                    dll,
+                    &ImportSymbol::ByName {
+                        hint: 0,
+                        name: sym.to_owned(),
+                    }
+                ),
+                ImportResolution::HleImplemented,
+                "expected HleImplemented for {dll}!{sym}"
+            );
+        }
+
+        let rec = test_recorder();
+        let mut ctx = HleRuntimeContext::new(HleRuntimeConfig::default()).unwrap();
+        ctx.input
+            .push_input(
+                0,
+                XInputGamepad {
+                    buttons: XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_START,
+                    left_trigger: 255,
+                    right_trigger: 10,
+                    thumb_lx: 20_000,
+                    thumb_ly: 0,
+                    thumb_rx: 0,
+                    thumb_ry: 0,
+                },
+            )
+            .expect("slot 0 connected");
+
+        let st_out = HleDispatchTable::dispatch(
+            &mut ctx,
+            None,
+            "xinput1_4.dll",
+            "XInputGetState",
+            HleCallArgs::XInputSlot {
+                user_index: 0,
+                flags: 0,
+            },
+            &rec,
+        )
+        .unwrap();
+        let HleCallValue::XInputStateResult(Ok(st)) = st_out.value else {
+            panic!("expected XInputStateResult(Ok)");
+        };
+        assert_eq!(st.gamepad.buttons, XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_START);
+
+        let vib_out = HleDispatchTable::dispatch(
+            &mut ctx,
+            None,
+            "xinput1_4.dll",
+            "XInputSetState",
+            HleCallArgs::XInputSetState {
+                user_index: 0,
+                left_motor: 80_000,
+                right_motor: 16_384,
+            },
+            &rec,
+        )
+        .unwrap();
+        let HleCallValue::XInputVibrationResult(Ok(vib)) = vib_out.value else {
+            panic!("expected XInputVibrationResult(Ok)");
+        };
+        assert_eq!(vib.left_motor_speed, u16::MAX);
+        assert_eq!(vib.right_motor_speed, 16_384);
+
+        let disconn = HleDispatchTable::dispatch(
+            &mut ctx,
+            None,
+            "xinput1_4.dll",
+            "XInputGetCapabilities",
+            HleCallArgs::XInputSlot {
+                user_index: 2,
+                flags: 0,
+            },
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(
+            disconn.value,
+            HleCallValue::XInputCapabilitiesResult(Err(ERROR_DEVICE_NOT_CONNECTED))
+        );
+
+        ctx.audio_apu
+            .mixer
+            .submit_voice(MixerVoiceDesc {
+                pcm: MixerVoicePcm::Mono(vec![0.5, -0.5, 0.25, -0.25]),
+                gain: 1.0,
+                pan: 0.0,
+                looping: false,
+            })
+            .expect("submit voice");
+        let mix = ctx.audio_apu.mixer.mix_frames(4, Some(&rec));
+        assert_eq!(mix.frames_written, 4);
         assert_eq!(rec.snapshot(32).rows_lost, 0);
     }
 }

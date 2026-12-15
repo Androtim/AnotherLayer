@@ -145,6 +145,12 @@ fn classify_known_symbol(module_stem: &str, name: &str) -> Option<ImportResoluti
             "SetProcessDPIAware" | "SetProcessDpiAwarenessContext" => {
                 return Some(ImportResolution::HleStubbed)
             }
+            "XInputGetState"
+            | "XInputSetState"
+            | "XInputGetCapabilities"
+            | "GameInputCreate"
+            | "GameInputGetCurrentReading"
+            | "XAudio2Create" => return Some(ImportResolution::HleImplemented),
             _ => return None,
         }
     }
@@ -427,6 +433,7 @@ fn is_native_win32_dll(module_stem: &str) -> bool {
             | "userenv"
             | "setupapi"
             | "hid"
+            | "xinput1_3"
             | "xinput1_4"
             | "xinput9_1_0"
             | "xaudio2_9"

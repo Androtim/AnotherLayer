@@ -669,7 +669,7 @@ pub fn reference_3d_scene_rgba8(
     reference_3d_scene_with_mesh_rgba8(width, height, tex_w, tex_h, tex_rgba8, &vertices, &indices)
 }
 
-fn check_depth_occlusion_inversions(
+pub(crate) fn check_depth_occlusion_inversions(
     gpu_fb: &[u8],
     ref_fb: &[u8],
     width: u32,

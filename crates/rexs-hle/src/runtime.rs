@@ -18,6 +18,9 @@ use crate::fidelityfx::{
     FfxContextHandle, FfxCreateContextDesc, FfxDispatchDesc, FfxQueryRequest, FfxQueryResult,
     FfxRuntime,
 };
+use crate::input::{
+    GameInputReading, InputRuntime, XInputCapabilities, XInputState, XInputVibration,
+};
 use crate::resolver::{classify_import, ImportResolution};
 use crate::threading::{AsyncWorkerPool, ThreadingRuntime, INFINITE};
 use crate::vfs::{SeekOrigin, VfsHandle, VfsRouter};
@@ -227,6 +230,7 @@ pub struct HleRuntimeContext {
     pub fidelityfx: FfxRuntime,
     pub audio_apu: AudioApuRuntime,
     pub video_bridge: VideoBridgeRuntime,
+    pub input: Arc<InputRuntime>,
 }
 
 impl HleRuntimeContext {
@@ -237,6 +241,7 @@ impl HleRuntimeContext {
         let vfs = Arc::new(VfsRouter::new(Arc::clone(&next_handle_id)));
         let threading = Arc::new(ThreadingRuntime::new(Arc::clone(&next_handle_id)));
         let async_pool = Arc::new(AsyncWorkerPool::new(4));
+        let input = Arc::new(InputRuntime::new());
         Ok(Self {
             config,
             vram_ctrl,
@@ -260,6 +265,7 @@ impl HleRuntimeContext {
             fidelityfx: FfxRuntime::new(),
             audio_apu: AudioApuRuntime::new(),
             video_bridge: VideoBridgeRuntime::new(),
+            input,
         })
     }
 
@@ -283,6 +289,12 @@ impl HleRuntimeContext {
     #[must_use]
     pub fn async_pool_handle(&self) -> Arc<AsyncWorkerPool> {
         Arc::clone(&self.async_pool)
+    }
+
+    /// Returns a cloned `Arc` to the `InputRuntime`.
+    #[must_use]
+    pub fn input_handle(&self) -> Arc<InputRuntime> {
+        Arc::clone(&self.input)
     }
 
     // ---- XMem Shims ----
@@ -1430,6 +1442,15 @@ pub enum HleCallArgs {
     },
     BinkOpen(BinkOpenOptions),
     BinkHandle(BinkHandle),
+    XInputSlot {
+        user_index: u32,
+        flags: u32,
+    },
+    XInputSetState {
+        user_index: u32,
+        left_motor: u32,
+        right_motor: u32,
+    },
 }
 
 /// Typed return value emitted by `HleDispatchTable::dispatch`.
@@ -1470,6 +1491,10 @@ pub enum HleCallValue {
     Bink(BinkHandle),
     BinkFrameBuffers(BinkFrameBuffersInfo),
     BinkPlatform(BinkPlatformInfo),
+    XInputStateResult(Result<XInputState, u32>),
+    XInputVibrationResult(Result<XInputVibration, u32>),
+    XInputCapabilitiesResult(Result<XInputCapabilities, u32>),
+    GameInputReadingResult(Result<GameInputReading, u32>),
 }
 
 /// Outcome returned by `HleDispatchTable::dispatch`.
@@ -2295,6 +2320,12 @@ impl HleDispatchTable {
                 disposition: HleCallDisposition::Handled,
                 value: HleCallValue::BinkPlatform(ctx.video_bridge.get_platform_info(recorder)),
             }),
+            "XInputGetState"
+            | "XInputSetState"
+            | "XInputGetCapabilities"
+            | "GameInputGetCurrentReading" => {
+                dispatch_input_symbol(&ctx.input, symbol, args, recorder)
+            }
             _ => {
                 let sym = ImportSymbol::ByName {
                     hint: 0,
@@ -2622,6 +2653,17 @@ impl HleDispatchTable {
                     value: HleCallValue::Bool(ok),
                 })
             }
+            "XInputGetState"
+            | "XInputSetState"
+            | "XInputGetCapabilities"
+            | "GameInputGetCurrentReading" => {
+                let input = {
+                    ctx.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .input_handle()
+                };
+                dispatch_input_symbol(&input, symbol, args, recorder)
+            }
             "XAsyncWait" => {
                 let HleCallArgs::AsyncWait {
                     async_id,
@@ -2700,6 +2742,93 @@ impl HleDispatchTable {
                 }
             }
         }
+    }
+}
+
+fn dispatch_input_symbol(
+    input: &InputRuntime,
+    symbol: &str,
+    args: HleCallArgs,
+    recorder: &FlightRecorder,
+) -> Result<HleCallOutcome, RexsError> {
+    match symbol {
+        "XInputGetState" => {
+            let user_index = match args {
+                HleCallArgs::XInputSlot { user_index, .. } => user_index,
+                HleCallArgs::None => 0,
+                _ => {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "XInputGetState requires HleCallArgs::XInputSlot or None",
+                    ));
+                }
+            };
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::XInputStateResult(
+                    input.xinput_get_state(user_index, recorder),
+                ),
+            })
+        }
+        "XInputSetState" => {
+            let HleCallArgs::XInputSetState {
+                user_index,
+                left_motor,
+                right_motor,
+            } = args
+            else {
+                return Err(RexsError::invalid_input(
+                    "hle::dispatch",
+                    "XInputSetState requires HleCallArgs::XInputSetState",
+                ));
+            };
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::XInputVibrationResult(input.xinput_set_state(
+                    user_index,
+                    left_motor,
+                    right_motor,
+                    recorder,
+                )),
+            })
+        }
+        "XInputGetCapabilities" => {
+            let (user_index, flags) = match args {
+                HleCallArgs::XInputSlot { user_index, flags } => (user_index, flags),
+                HleCallArgs::None => (0, 0),
+                _ => {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "XInputGetCapabilities requires HleCallArgs::XInputSlot or None",
+                    ));
+                }
+            };
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::XInputCapabilitiesResult(
+                    input.xinput_get_capabilities(user_index, flags, recorder),
+                ),
+            })
+        }
+        "GameInputGetCurrentReading" => {
+            let user_index = match args {
+                HleCallArgs::XInputSlot { user_index, .. } => user_index,
+                HleCallArgs::None => 0,
+                _ => {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "GameInputGetCurrentReading requires HleCallArgs::XInputSlot or None",
+                    ));
+                }
+            };
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::GameInputReadingResult(
+                    input.game_input_get_current_reading(user_index, recorder),
+                ),
+            })
+        }
+        _ => unreachable!(),
     }
 }
 

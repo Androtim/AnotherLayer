@@ -26,6 +26,7 @@
 - [Entry #9 — 2026-12-15: Multi-Threaded PE64 Execution, Per-Thread TLS, SEH Unwind Registration & Async VFS Streaming (`M5`, Block B)](#entry-9--2026-12-15-multi-threaded-pe64-execution-per-thread-tls-seh-unwind-registration--async-vfs-streaming-m5-block-b)
 - [Entry #10 — 2026-12-15: RDNA2 Uniform Constant Buffers, Bindless Descriptors, SPIR-V Opcode Audit & Local On-Disk Shader Cache (`M4`/`M5`, Block C)](#entry-10--2026-12-15-rdna2-uniform-constant-buffers-bindless-descriptors-spir-v-opcode-audit--local-on-disk-shader-cache-m4m5-block-c)
 - [Entry #11 — 2026-12-15: Full All-Crates End-to-End Integration Slice (PE64 `W^X` Guest → Async VFS → Cached RDNA2 Shaders → Live Multi-Frame 3D Render on RTX 4060 Ti) (`M5`, Block D)](#entry-11--2026-12-15-full-all-crates-end-to-end-integration-slice-pe64-wx-guest--async-vfs--cached-rdna2-shaders--live-multi-frame-3d-render-on-rtx-4060-ti-m5-block-d)
+- [Entry #12 — 2026-12-15: Stage 5 Input & Audio Mixing + GPU Command-Buffer Translation & Barrier Coalescing on RTX 4060 Ti (`M4`/`M5`, Block E)](#entry-12--2026-12-15-stage-5-input--audio-mixing--gpu-command-buffer-translation--barrier-coalescing-on-rtx-4060-ti-m4m5-block-e)
 - [Specifications, Citations & Credits](#specifications-citations--credits)
 
 ---
@@ -752,6 +753,75 @@ To avoid any merge conflicts with open community PRs (`#1`–`#7`), the integrat
 
 ---
 
+## Entry #12 — 2026-12-15: Stage 5 Input & Audio Mixing + GPU Command-Buffer Translation & Barrier Coalescing on RTX 4060 Ti (`M4`/`M5`, Block E)
+
+### Why We Built This
+Two essential pieces bridge the gap between an engine that renders scripted test scenes and a runtime ready for unmodified 64-bit interactive workloads: (1) **real controller input and real-time audio mixing** inside Stage 5 (`M4`), so guest binaries can poll thumbsticks/triggers, drive controller rumble motors, and mix multiple `48 kHz` audio voices cleanly without clipping or ring-buffer corruption; and (2) **a general GPU command-buffer recorder and barrier state tracker** starting Stage 6 (`M5`), so instead of hardcoding Vulkan API calls per scene, the runtime records neutral command packets (`BeginRenderPass`, `BindGraphicsPipeline`, `ResourceBarrier`, `DrawIndexed`, `DispatchCompute`, `EndRenderPass`), validates every state transition and index bound on the CPU, merges redundant barriers, and translates the lowered command list directly into live **Vulkan 1.4** hardware execution [4, 7].
+
+In parallel, contributor **@arthurvanl** verified the Linux Wayland + **AMD Radeon RX 6600** (`Mesa RADV`, Vulkan `1.4.363`) path across PRs `#10–#14`—confirming `4K RT ON` (`SSIM = 1.000000`), the `30`-minute endurance soak (`6/6` recoveries, `+0.0285 MiB/min` Healthy OLS slope), `4096 B` RADV image alignment, `v_lshlrev_b32` / `v_sqrt_f32` / `v_rsq_f32` / `min`/`max` RDNA2 fixes, `WSI` rapid-resize smoke testing, optional non-Windows D3D12 handling in `--m4-3d-graphics`, and `BC5`/`BC7` + `3D` mip tests [3, 4, 10].
+
+### 12.1 Controller Input (`crates/rexs-hle/src/input.rs`) & `48 kHz` Stereo Audio Mixer (`crates/rexs-hle/src/audio_apu.rs`)
+1. **Thread-Safe 4-Slot Controller Runtime (`InputRuntime`):**
+   - Implements `XInputGetState`, `XInputSetState`, `XInputGetCapabilities`, and `GameInputGetCurrentReading` across `4` virtual slots (`0..4`), wired directly into `classify_import` (`ImportResolution::HleImplemented` for `xinput1_3.dll` / `xinput1_4.dll` / `xinput9_1_0.dll` / `gameinput.dll`), `HleDispatchTable::dispatch`, and lock-split `HleDispatchTable::dispatch_shared` [7].
+   - **Circular Thumbstick Deadzone & Trigger Scaling:** Applies radial Euclidean deadzones (`7849` left, `8689` right) in `f64` (`hypot`) so small stick drift inside the dead circle zeroes cleanly to `(0.0, 0.0, 0.0)` while deflections outside scale smoothly across `[0.0, 1.0]` without directional snapping, and scales `0..=255` analog triggers past threshold `30` into `[0.0, 1.0]`.
+   - **Safety & Concurrency:** Clamps `XInputSetState` rumble motors (`0..=65535`, mapping `NaN`/`Inf` floats to `0`), returns `ERROR_DEVICE_NOT_CONNECTED = 1167` for disconnected or out-of-range (`>= 4`) slots, stamps strictly monotonic microsecond readings, and emits lossless `FlightRecorder` telemetry (`rows_lost == 0`) across concurrent writer/reader threads.
+2. **Lock-Free `48 kHz` Stereo Float32 PCM Mixer (`AudioMixerEngine`):**
+   - Upgrades `audio_apu.rs` alongside `AcpHal`/`xapu`/`chad` with a bounded lock-free SPSC ring buffer (`StereoPcmRingBuffer`) backed by atomic `u32` bit-packed `f32` slots (`Acquire`/`Release` frame cursors, zero `unsafe` blocks).
+   - Mixes multiple mono or stereo voices additively with per-voice `gain` and stereo `pan` (`[-1.0, 1.0]`), sanitizes any non-finite inputs, and passes every sample through a `C1`-continuous **soft-clipping knee limiter**: bit-exact identity within `[-0.85, 0.85]` and smooth `tanh` compression into `[-1.0, 1.0]` above `0.85`.
+   - Tracks `underrun_count` (zero-filling any short reads) and `overrun_count` (dropping excess frames safely without corrupting buffered audio), verified via deterministic `500 Hz + 1000 Hz` orthogonal sine RMS tests, hard-pan bit-exact impulse tests, and saturation/overflow tests (`0` `NaN`/`Inf`, `rows_lost == 0`).
+
+### 12.2 Guest GPU Command List Validator, Barrier Coalescer & Vulkan 1.4 Translator (`crates/rexs-rhi/src/cmd_translate.rs`)
+Raw console GPU command streams issue explicit transitions, render passes, pipeline binds, and draws. Sending unvalidated state straight to Vulkan risks silent data hazards or driver faults, while emitting every redundant guest barrier wastes GPU synchronization cycles. Our translator in [`crates/rexs-rhi/src/cmd_translate.rs`](../crates/rexs-rhi/src/cmd_translate.rs) splits execution into two clean stages:
+
+<svg viewBox="0 0 820 198" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="GuestCommandList validation, barrier state tracking, coalescing, and Vulkan 1.4 execution">
+  <rect x="0" y="0" width="820" height="198" rx="8" fill="#fff" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="18" y="22" font-family="sans-serif" font-size="12" font-weight="700" fill="#0f172a">Guest GPU Command-Buffer Validation, Barrier Coalescing &amp; Vulkan 1.4 Translation</text>
+  <rect x="18" y="38" width="184" height="74" rx="5" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.3"/>
+  <text x="110" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#1e3a8a">1. GuestCommandList</text>
+  <text x="110" y="71" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#1e40af">ResourceBarrier (10 raw)</text>
+  <text x="110" y="85" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#1e40af">DispatchCompute (64 f32)</text>
+  <text x="110" y="99" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#1e40af">BeginPass / 3x DrawIndexed</text>
+  <line x1="202" y1="75" x2="222" y2="75" stroke="#475569" stroke-width="1.5"/>
+  <polygon points="222,71 229,75 222,79" fill="#475569"/>
+  <rect x="229" y="38" width="212" height="74" rx="5" fill="#fff7ed" stroke="#ea580c" stroke-width="1.3"/>
+  <text x="335" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#7c2d12">2. State Tracker &amp; Validator</text>
+  <text x="335" y="71" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#9a3412">Checks ImageLayout/Access</text>
+  <text x="335" y="85" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#9a3412">Rejects OOB &amp; unclosed pass</text>
+  <text x="335" y="99" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#9a3412">0 barrier validation errors</text>
+  <line x1="441" y1="75" x2="461" y2="75" stroke="#475569" stroke-width="1.5"/>
+  <polygon points="461,71 468,75 461,79" fill="#475569"/>
+  <rect x="468" y="38" width="168" height="74" rx="5" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.3"/>
+  <text x="552" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#14532d">3. Barrier Coalescer</text>
+  <text x="552" y="71" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#166534">Folds A-&gt;B-&gt;C into A-&gt;C</text>
+  <text x="552" y="85" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#166534">Drops A-&gt;A read no-ops</text>
+  <text x="552" y="99" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#166534">10 -&gt; 8 barriers (2 batches)</text>
+  <line x1="636" y1="75" x2="656" y2="75" stroke="#475569" stroke-width="1.5"/>
+  <polygon points="656,71 663,75 656,79" fill="#475569"/>
+  <rect x="663" y="38" width="139" height="74" rx="5" fill="#ecfeff" stroke="#0891b2" stroke-width="1.3"/>
+  <text x="732" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#164e63">4. Vulkan 1.4 Exec</text>
+  <text x="732" y="71" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#155e75">RTX 4060 Ti (1280x720)</text>
+  <text x="732" y="85" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#155e75">SSIM = 0.999908 (280 us)</text>
+  <text x="732" y="99" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#155e75">0 inversions | cmp 0/64</text>
+  <rect x="18" y="126" width="784" height="56" rx="5" fill="#faf5ff" stroke="#9333ea" stroke-width="1.2"/>
+  <text x="410" y="145" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#581c87">Live Hardware Verification (rexs-e2e --cmd-translate -&gt; progress/traces/m5-cmd-translate-hardware.json)</text>
+  <text x="410" y="164" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#6b21a8">RDNA2 VS (268w) + FS (295w) + UBO Compute (317w) | 4 KiB pool saved 61,440 B | SHA-256 3a608f6a...1c89 | rows_lost = 0</text>
+</svg>
+
+- **Pre-GPU Validation (`validate_and_lower_command_list`):** Tracks exact `GuestResourceState` for every registered buffer and image (`Undefined`, `CopySrc`, `CopyDst`, `VertexBuffer`, `IndexBuffer`, `UniformBuffer`, `ShaderRead`, `StorageReadWrite`, `ColorAttachment`, `DepthAttachment`) and rejects missing barriers, mismatched `before` states, barriers inside active render passes, unclosed render passes, zero-sized dispatches, and out-of-bounds `DrawIndexed` index/vertex ranges with `RexsError` before touching Vulkan.
+- **Redundant Barrier Coalescing:** Merges back-to-back `ResourceBarrier` packets into a single `vkCmdPipelineBarrier`, folds chained transitions (`A -> B` then `B -> C`) on the same resource into `A -> C`, and drops same-state read no-ops (`A -> A`), reducing `10` raw guest barriers to `8` emitted barriers across `2` pipeline-barrier batches.
+
+### 12.3 Live RTX 4060 Ti Results (`rexs-e2e --cmd-translate`)
+
+| Check / Subsystem | Observed Live Hardware Result (`RTX 4060 Ti`, Vulkan `1.4.357`) |
+| :--- | :--- |
+| **Input Subsystem (`input.rs`)** | `4` virtual slots · circular deadzone + trigger scaling · `u16::MAX` rumble clamp · `ERROR_DEVICE_NOT_CONNECTED (1167)` · concurrent multi-thread reads (`rows_lost = 0`) |
+| **Audio Mixer DSP (`audio_apu.rs`)** | `48 kHz` stereo lock-free ring · `500/1000 Hz` orthogonal sine RMS-exact & impulse bit-exact · `0.85` C1 soft-clipping limiter (`[-1.0, 1.0]`) · underrun/overrun tracking (`rows_lost = 0`) |
+| **Compute Pass (`DispatchCompute`)** | RDNA2 UBO compute (`317` SPIR-V words): **`64 / 64` `f32` bit-exact (`0` diffs)** |
+| **Multi-Draw 3D Render (`3x DrawIndexed`)** | **`1280x720` `D32_SFLOAT`**: **`SSIM = 0.999908`** · `0` depth inversions · `61,440 B` saved by `4 KiB` pool · **`280 µs` GPU** · SHA-256 `3a608f6a...1c89` |
+| **Barrier Validation & Coalescing** | **`10` raw → `8` emitted (`2` coalesced, `2` batches)** · **`0` barrier validation errors** · `0` readback cap hits · **`rows_lost = 0`** [10] |
+
+---
+
 ## Specifications, Citations & Credits
 
 ### Technical Specifications & Legal References
@@ -762,14 +832,14 @@ To avoid any merge conflicts with open community PRs (`#1`–`#7`), the integrat
 - **[4] The Khronos Group.** *Vulkan 1.4 Specification* — `VK_EXT_memory_budget`, `VK_EXT_descriptor_indexing`, `VK_KHR_timeline_semaphore`, `VK_KHR_dynamic_rendering`, `VK_KHR_buffer_device_address`, `VK_KHR_push_descriptor`, `VK_KHR_swapchain`, `VK_EXT_swapchain_colorspace`, and WSI extensions. `registry.khronos.org/vulkan/`
 - **[5] The Khronos Group.** *Vulkan Ray Tracing (`VK_KHR_acceleration_structure`, `VK_KHR_ray_query`) & SPIR-V 1.5 Unified Specification (`SPV_KHR_ray_query`, `SPV_EXT_descriptor_indexing`)* — Inline ray query traversal, structured control flow (`OpSelectionMerge`, `OpLoopMerge`, `OpPhi`), `OpGroupNonUniformQuadBroadcast` (`365`) / `QuadSwap` (`366`), bindless descriptor arrays (`RuntimeDescriptorArray`, `ShaderNonUniform`), and `OpImageSampleExplicitLod`.
 - **[6] Microsoft Corporation.** *Direct3D 12 & DXGI Specifications (`DirectX-Specs`)* — `ID3D12Device`, Small Resource Placement (`D3D12SmallResources`), `IDXGIAdapter3::QueryVideoMemoryInfo`, `DXGI_FEATURE_PRESENT_ALLOW_TEARING`, and `IDXGIOutput6` HDR10 metadata. `microsoft.github.io/DirectX-Specs`
-- **[7] Microsoft Corporation.** *Microsoft GDK Public Developer Documentation* — Xbox Graphics Texture Layout (`XG` / `XGCreateTextureComputer`), Audio Hardware Acceleration (`AcpHal` / `xapu` / `chad`), and console media lifecycle interfaces.
+- **[7] Microsoft Corporation.** *Microsoft GDK & Win32 Public Developer Documentation* — Xbox Graphics Texture Layout (`XG` / `XGCreateTextureComputer`), Audio Hardware Acceleration (`AcpHal` / `xapu` / `chad`), `XAudio2`, `XInput` (`XInputGetState`, `XInputSetState`, `XInputGetCapabilities`), `GameInput`, and console media lifecycle interfaces.
 - **[8] Advanced Micro Devices (AMD).** *AMD FidelityFX SDK Open-Source Loader Contract* — `ffxCreateContext`, `ffxDestroyContext`, `ffxQuery`, `ffxDispatch`, quality modes, and Halton jitter guidance. `gpuopen.com/manuals/fidelityfx_sdk/`
 - **[9] European Union & French Republic.** *EU Directive 2009/24/EC (Article 6 — Software Interoperability)*; *French Law No. 2004-575 (LCEN Art. 6-III-2)*; and *General Data Protection Regulation (GDPR)*.
-- **[10] ReXS Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #11, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, and `m5-e2e-vertical-slice-hardware.json`).
+- **[10] ReXS Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #12, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, and `m5-cmd-translate-hardware.json`).
 
 ### Credits & Acknowledgments
 
 - **Androtim** — Project Founder, Lead Architect & Maintainer (`ReXS` → `XBuild`; beta series `Build 1`, `Build 2`, ...).
-- **[@arthurvanl](https://github.com/arthurvanl) (Arthur)** — Linux Mesa RADV (`AMD Radeon RX 6600`) hardware verification & `spirv-val` audit ([#7](https://github.com/Androtim/ReXS/issues/7)), optional non-Windows D3D12 probe fix (PR `#8`), and `OpGroupNonUniformQuadBroadcast` / `QuadSwap` (`365`/`366`) fix (PR `#9`).
+- **[@arthurvanl](https://github.com/arthurvanl) (Arthur)** — Linux Wayland + Mesa RADV (`AMD Radeon RX 6600`, Vulkan `1.4.363`) hardware verification (`4K RT ON SSIM = 1.000000`, `30`-min soak `6/6` recoveries), `spirv-val` audit ([#7](https://github.com/Androtim/ReXS/issues/7)), and PRs `#8–#14` (optional non-Windows D3D12 probes, `OpGroupNonUniformQuadBroadcast`/`QuadSwap` fix, `xg_layout` `BC5`/`BC7`/`3D` mip tests, `--wsi-probe` rapid-resize test, and RDNA2 `v_lshlrev_b32`/`v_sqrt_f32`/`v_rsq_f32`/VOP2 `min`/`max` fixes).
 - **Traktool** — Independent Compatibility Researcher (hardware/memory forensics on PCIe WC readback cliffs & descriptor pinning, plus `OrviaKnowledge` benchmark schema discussions).
 - **Contributors & Hardware Testers** — Permanently recorded in [`CREDITS.md`](../CREDITS.md).

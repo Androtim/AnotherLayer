@@ -6,29 +6,44 @@
 use rexs_bench::{export_flight_bundle, BenchmarkReport};
 use rexs_core::{FlightRecorder, HostCpuFeatures, ProvenanceMetadata, RunKind};
 use rexs_rhi::{
-    apply_e2e_frame_scene_shift, encode_png_rgba8, execute_rdna2_3d_graphics_with_assets,
+    apply_e2e_frame_scene_shift, build_m4_3d_scene_mesh, build_m4_3d_texture_rgba8,
+    encode_png_rgba8, execute_rdna2_3d_graphics_with_assets, execute_translated_guest_command_list,
     AdaptiveBudgetConfig, AdaptiveVramController, AllocatorConfig, D3D12Device,
-    GpuResourceAllocator, GraphicsDevice, MemoryGrowthWatchdog, MemorySample, VulkanDevice,
-    VulkanStreamingConfig, VulkanStreamingEngine, WatchdogConfig, WatchdogVerdict, M4_3D_HEIGHT,
-    M4_3D_WIDTH,
+    GpuResourceAllocator, GraphicsDevice, GuestBarrier, GuestBufferDesc, GuestBufferId,
+    GuestBufferRole, GuestCommand, GuestCommandList, GuestExecutionAssets, GuestImageDesc,
+    GuestImageId, GuestImageRole, GuestPipelineDesc, GuestPipelineId, GuestPipelineKind,
+    GuestResourceState, GuestResourceTarget, MemoryBudgetSnapshot, MemoryGrowthWatchdog,
+    MemorySample, VulkanDevice, VulkanStreamingConfig, VulkanStreamingEngine, WatchdogConfig,
+    WatchdogVerdict, M4_3D_HEIGHT, M4_3D_WIDTH,
 };
 use rexs_runtime::e2e_pipeline::{
     run_stage1_pe64_wx_guest, run_stage2_async_vfs, run_stage3_shader_cache, ShaderTargetDevice,
+};
+use rexs_shader::{
+    compile_m4_3d_fragment_shader, compile_m4_3d_vertex_shader, compile_m4_ubo_compute_shader,
+    reference_ubo_compute_f32, WaveTarget,
 };
 use std::collections::BTreeSet;
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const FRAME_COUNT: u32 = 3;
 
-fn parse_args() -> Result<(PathBuf, Option<PathBuf>), String> {
+struct E2eCliArgs {
+    out_path: PathBuf,
+    png_path: Option<PathBuf>,
+    cmd_translate: bool,
+}
+
+fn parse_args() -> Result<E2eCliArgs, String> {
     let args: Vec<String> = env::args().skip(1).collect();
-    let mut out_path = PathBuf::from("progress/traces/m5-e2e-vertical-slice-hardware.json");
+    let mut explicit_out: Option<PathBuf> = None;
     let mut png_path: Option<PathBuf> = None;
+    let mut cmd_translate = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -36,15 +51,21 @@ fn parse_args() -> Result<(PathBuf, Option<PathBuf>), String> {
             "--out" | "--output" => {
                 i += 1;
                 let val = args.get(i).ok_or("missing path after --out")?;
-                out_path = PathBuf::from(val);
+                explicit_out = Some(PathBuf::from(val));
             }
             "--png" => {
                 i += 1;
                 let val = args.get(i).ok_or("missing path after --png")?;
                 png_path = Some(PathBuf::from(val));
             }
+            "--cmd-translate" => {
+                cmd_translate = true;
+            }
             "--help" | "-h" => {
-                return Err("Usage: rexs-e2e [--out <trace.json>] [--png <frame2.png>]".to_owned());
+                return Err(
+                    "Usage: rexs-e2e [--cmd-translate] [--out <trace.json>] [--png <frame.png>]"
+                        .to_owned(),
+                );
             }
             other => {
                 return Err(format!("Unknown argument `{other}`"));
@@ -53,7 +74,19 @@ fn parse_args() -> Result<(PathBuf, Option<PathBuf>), String> {
         i += 1;
     }
 
-    Ok((out_path, png_path))
+    let out_path = explicit_out.unwrap_or_else(|| {
+        if cmd_translate {
+            PathBuf::from("progress/traces/m5-cmd-translate-hardware.json")
+        } else {
+            PathBuf::from("progress/traces/m5-e2e-vertical-slice-hardware.json")
+        }
+    });
+
+    Ok(E2eCliArgs {
+        out_path,
+        png_path,
+        cmd_translate,
+    })
 }
 
 fn format_luid_hex(luid: &[u8; 8]) -> String {
@@ -82,14 +115,731 @@ fn escape_json(s: &str) -> String {
     out
 }
 
+fn append_hardware_probe_json(
+    out_json: &mut String,
+    vk_dev: &VulkanDevice,
+    initial_budget: &MemoryBudgetSnapshot,
+    d3d_dev: Option<&D3D12Device>,
+) {
+    let vk_info = vk_dev.adapter_info();
+    let (d3d_budget_b, d3d_usage_b, _, _) = d3d_dev
+        .and_then(|d| d.query_video_memory_details().ok())
+        .unwrap_or((0, 0, 0, 0));
+
+    out_json.push_str("  \"hardware_probe\": {\n");
+    out_json.push_str("    \"vulkan\": {\n");
+    let _ = writeln!(
+        out_json,
+        "      \"device_name\": \"{}\",",
+        escape_json(&vk_info.device_name)
+    );
+    let _ = writeln!(
+        out_json,
+        "      \"vendor_id\": \"0x{:04x}\",",
+        vk_info.vendor_id
+    );
+    let _ = writeln!(
+        out_json,
+        "      \"device_id\": \"0x{:04x}\",",
+        vk_info.device_id
+    );
+    let _ = writeln!(
+        out_json,
+        "      \"api_version\": \"{}\",",
+        vk_info.api_version_string()
+    );
+    let _ = writeln!(
+        out_json,
+        "      \"luid_hex\": \"{}\",",
+        format_luid_hex(&vk_info.adapter_luid)
+    );
+    let _ = writeln!(
+        out_json,
+        "      \"memory_budget_bytes\": {}",
+        initial_budget.budget_bytes
+    );
+    out_json.push_str("    },\n");
+    if let Some(d3d) = d3d_dev {
+        let d3d_info = d3d.adapter_info();
+        let d3d_caps = d3d.capabilities().d3d12.expect("d3d12 caps");
+        out_json.push_str("    \"d3d12\": {\n");
+        let _ = writeln!(
+            out_json,
+            "      \"device_name\": \"{}\",",
+            escape_json(&d3d_info.description)
+        );
+        let _ = writeln!(
+            out_json,
+            "      \"luid_hex\": \"{}\",",
+            format_luid_hex(&d3d.capabilities().adapter_luid)
+        );
+        let _ = writeln!(
+            out_json,
+            "      \"shader_model\": \"{}.{}\",",
+            d3d_caps.shader_model_major, d3d_caps.shader_model_minor
+        );
+        let _ = writeln!(out_json, "      \"dxr_tier\": {},", d3d_caps.dxr_tier);
+        let _ = writeln!(out_json, "      \"memory_budget_bytes\": {},", d3d_budget_b);
+        let _ = writeln!(out_json, "      \"memory_used_bytes\": {}", d3d_usage_b);
+        out_json.push_str("    }\n");
+    } else {
+        out_json.push_str("    \"d3d12\": {\n");
+        out_json.push_str("      \"available\": false\n");
+        out_json.push_str("    }\n");
+    }
+    out_json.push_str("  }\n");
+    out_json.push_str("}\n");
+}
+
+fn write_atomic_json(out_path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed creating trace dir {}: {e}", parent.display()))?;
+        }
+    }
+    let tmp_path = out_path.with_extension("json.tmp");
+    fs::write(&tmp_path, content).map_err(|e| format!("failed writing temp trace: {e}"))?;
+    if let Err(err) = fs::rename(&tmp_path, out_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed renaming trace {}: {err}",
+            out_path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn run_cmd_translate_mode(out_path: &Path, png_path: Option<&Path>) -> ExitCode {
+    let wall_start = Instant::now();
+    let rec = FlightRecorder::new(ProvenanceMetadata::new(
+        "m5-cmd-translate-hardware",
+        "ReXS",
+        "m5-cmd-translate",
+        HostCpuFeatures {
+            sse4_2: true,
+            avx: true,
+            avx2: true,
+            xsave: true,
+            sse4a_supported: false,
+            clzero_supported: false,
+        },
+        false,
+        RunKind::LiveHardware,
+    ));
+
+    let vk_dev = match VulkanDevice::new_best_hardware(Some(&rec)) {
+        Ok(dev) => dev,
+        Err(err) => {
+            eprintln!("[rexs-e2e --cmd-translate] VulkanDevice bring-up failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let d3d_dev = match D3D12Device::new_best_hardware(Some(&rec)) {
+        Ok(dev) => Some(dev),
+        Err(err) if !cfg!(windows) => {
+            eprintln!(
+                "[rexs-e2e --cmd-translate] D3D12 unavailable off Windows, continuing Vulkan-only: {err}"
+            );
+            None
+        }
+        Err(err) => {
+            eprintln!("[rexs-e2e --cmd-translate] D3D12Device bring-up failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let vk_info = vk_dev.adapter_info();
+    let initial_budget = match vk_dev.query_memory_budget() {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("[rexs-e2e --cmd-translate] VK_EXT_memory_budget failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut alloc = GpuResourceAllocator::new(AllocatorConfig::default());
+    let mut ctrl = AdaptiveVramController::new(AdaptiveBudgetConfig::default())
+        .expect("default adaptive config valid");
+    let _ = alloc.update_adaptive_budget(&mut ctrl, &initial_budget, Some(&rec));
+
+    let mut streaming =
+        match VulkanStreamingEngine::new(&vk_dev, VulkanStreamingConfig::default(), Some(&rec)) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("[rexs-e2e --cmd-translate] VulkanStreamingEngine failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+
+    let vs = match compile_m4_3d_vertex_shader(WaveTarget::Wave32, Some(&rec)) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("[rexs-e2e --cmd-translate] VS compile failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let fs = match compile_m4_3d_fragment_shader(WaveTarget::Wave32, Some(&rec)) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("[rexs-e2e --cmd-translate] FS compile failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let cmp = match compile_m4_ubo_compute_shader(WaveTarget::Wave32, Some(&rec)) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("[rexs-e2e --cmd-translate] Compute shader compile failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let tex_w = 32u32;
+    let tex_h = 32u32;
+    let tex_rgba8 = build_m4_3d_texture_rgba8(tex_w, tex_h);
+    let (vertices, indices) = build_m4_3d_scene_mesh(M4_3D_WIDTH, M4_3D_HEIGHT);
+
+    let compute_input_f32: Vec<f32> = (0..64).map(|i| (i as f32) * 0.25 + 1.0).collect();
+    let ubo_vec4s = [[2.0f32, 0.5, 1.25, 0.0], [0.125, 0.0, 0.0, 0.0]];
+    let expected_compute_output_f32 = reference_ubo_compute_f32(&compute_input_f32, &ubo_vec4s);
+    let mut uniform_bytes = Vec::with_capacity(64);
+    for vec4 in ubo_vec4s {
+        for f in vec4 {
+            uniform_bytes.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+    uniform_bytes.resize(64, 0);
+
+    let vb_buf = GuestBufferId(1);
+    let ib_buf = GuestBufferId(2);
+    let ubo_buf = GuestBufferId(3);
+    let cmp_in_buf = GuestBufferId(4);
+    let cmp_out_buf = GuestBufferId(5);
+    let color_img = GuestImageId(1);
+    let depth_img = GuestImageId(2);
+    let tex_img = GuestImageId(3);
+    let cmp_pipe = GuestPipelineId(1);
+    let gfx_pipe = GuestPipelineId(2);
+
+    let mut cmd_list = GuestCommandList::new();
+    cmd_list.register_buffer(
+        vb_buf,
+        GuestBufferDesc {
+            size_bytes: std::mem::size_of_val(vertices.as_slice()) as u64,
+            element_count: vertices.len() as u32,
+            stride_bytes: std::mem::size_of::<rexs_rhi::Vertex3d>() as u32,
+            role: GuestBufferRole::Vertex,
+            initial_state: GuestResourceState::CopyDst,
+        },
+    );
+    cmd_list.register_buffer(
+        ib_buf,
+        GuestBufferDesc {
+            size_bytes: std::mem::size_of_val(indices.as_slice()) as u64,
+            element_count: indices.len() as u32,
+            stride_bytes: 2,
+            role: GuestBufferRole::Index,
+            initial_state: GuestResourceState::CopyDst,
+        },
+    );
+    cmd_list.register_buffer(
+        ubo_buf,
+        GuestBufferDesc {
+            size_bytes: uniform_bytes.len() as u64,
+            element_count: 4,
+            stride_bytes: 16,
+            role: GuestBufferRole::Uniform,
+            initial_state: GuestResourceState::CopyDst,
+        },
+    );
+    cmd_list.register_buffer(
+        cmp_in_buf,
+        GuestBufferDesc {
+            size_bytes: std::mem::size_of_val(compute_input_f32.as_slice()) as u64,
+            element_count: compute_input_f32.len() as u32,
+            stride_bytes: 4,
+            role: GuestBufferRole::ComputeInput,
+            initial_state: GuestResourceState::CopyDst,
+        },
+    );
+    cmd_list.register_buffer(
+        cmp_out_buf,
+        GuestBufferDesc {
+            size_bytes: std::mem::size_of_val(compute_input_f32.as_slice()) as u64,
+            element_count: compute_input_f32.len() as u32,
+            stride_bytes: 4,
+            role: GuestBufferRole::ComputeOutput,
+            initial_state: GuestResourceState::Undefined,
+        },
+    );
+    cmd_list.register_image(
+        color_img,
+        GuestImageDesc {
+            width: M4_3D_WIDTH,
+            height: M4_3D_HEIGHT,
+            role: GuestImageRole::ColorTarget,
+            initial_state: GuestResourceState::Undefined,
+        },
+    );
+    cmd_list.register_image(
+        depth_img,
+        GuestImageDesc {
+            width: M4_3D_WIDTH,
+            height: M4_3D_HEIGHT,
+            role: GuestImageRole::DepthTarget,
+            initial_state: GuestResourceState::Undefined,
+        },
+    );
+    cmd_list.register_image(
+        tex_img,
+        GuestImageDesc {
+            width: tex_w,
+            height: tex_h,
+            role: GuestImageRole::Sampled2d,
+            initial_state: GuestResourceState::CopySrc,
+        },
+    );
+    cmd_list.register_pipeline(
+        cmp_pipe,
+        GuestPipelineDesc {
+            kind: GuestPipelineKind::Compute,
+        },
+    );
+    cmd_list.register_pipeline(
+        gfx_pipe,
+        GuestPipelineDesc {
+            kind: GuestPipelineKind::Graphics,
+        },
+    );
+
+    // Compute pass barriers + dispatch
+    cmd_list.push(GuestCommand::ResourceBarrier(vec![
+        GuestBarrier {
+            target: GuestResourceTarget::Buffer {
+                id: ubo_buf,
+                offset: 0,
+                size: u64::MAX,
+            },
+            before: GuestResourceState::CopyDst,
+            after: GuestResourceState::UniformBuffer,
+        },
+        GuestBarrier {
+            target: GuestResourceTarget::Buffer {
+                id: cmp_in_buf,
+                offset: 0,
+                size: u64::MAX,
+            },
+            before: GuestResourceState::CopyDst,
+            after: GuestResourceState::ShaderRead,
+        },
+        GuestBarrier {
+            target: GuestResourceTarget::Buffer {
+                id: cmp_out_buf,
+                offset: 0,
+                size: u64::MAX,
+            },
+            before: GuestResourceState::Undefined,
+            after: GuestResourceState::StorageReadWrite,
+        },
+    ]));
+    cmd_list.push(GuestCommand::BindComputePipeline(cmp_pipe));
+    cmd_list.push(GuestCommand::BindUniformBuffer {
+        binding: 0,
+        buffer: ubo_buf,
+        offset: 0,
+        size_bytes: uniform_bytes.len() as u64,
+    });
+    cmd_list.push(GuestCommand::BindStorageBuffer {
+        binding: 1,
+        buffer: cmp_in_buf,
+        offset: 0,
+        size_bytes: std::mem::size_of_val(compute_input_f32.as_slice()) as u64,
+        writable: false,
+    });
+    cmd_list.push(GuestCommand::BindStorageBuffer {
+        binding: 2,
+        buffer: cmp_out_buf,
+        offset: 0,
+        size_bytes: std::mem::size_of_val(compute_input_f32.as_slice()) as u64,
+        writable: true,
+    });
+    cmd_list.push(GuestCommand::DispatchCompute {
+        group_count_x: 1,
+        group_count_y: 1,
+        group_count_z: 1,
+    });
+
+    // Graphics pass barriers (with chained & redundant transitions to prove coalescing)
+    cmd_list.push(GuestCommand::ResourceBarrier(vec![
+        GuestBarrier {
+            target: GuestResourceTarget::Buffer {
+                id: vb_buf,
+                offset: 0,
+                size: u64::MAX,
+            },
+            before: GuestResourceState::CopyDst,
+            after: GuestResourceState::ShaderRead,
+        },
+        GuestBarrier {
+            target: GuestResourceTarget::Buffer {
+                id: ib_buf,
+                offset: 0,
+                size: u64::MAX,
+            },
+            before: GuestResourceState::CopyDst,
+            after: GuestResourceState::IndexBuffer,
+        },
+    ]));
+    cmd_list.push(GuestCommand::ResourceBarrier(vec![
+        GuestBarrier {
+            target: GuestResourceTarget::Buffer {
+                id: vb_buf,
+                offset: 0,
+                size: u64::MAX,
+            },
+            before: GuestResourceState::ShaderRead,
+            after: GuestResourceState::VertexBuffer,
+        },
+        GuestBarrier {
+            target: GuestResourceTarget::Buffer {
+                id: ib_buf,
+                offset: 0,
+                size: u64::MAX,
+            },
+            before: GuestResourceState::IndexBuffer,
+            after: GuestResourceState::IndexBuffer,
+        },
+        GuestBarrier {
+            target: GuestResourceTarget::Image {
+                id: color_img,
+                is_depth: false,
+            },
+            before: GuestResourceState::Undefined,
+            after: GuestResourceState::ColorAttachment,
+        },
+        GuestBarrier {
+            target: GuestResourceTarget::Image {
+                id: depth_img,
+                is_depth: true,
+            },
+            before: GuestResourceState::Undefined,
+            after: GuestResourceState::DepthAttachment,
+        },
+        GuestBarrier {
+            target: GuestResourceTarget::Image {
+                id: tex_img,
+                is_depth: false,
+            },
+            before: GuestResourceState::CopySrc,
+            after: GuestResourceState::ShaderRead,
+        },
+    ]));
+
+    // Multi-draw depth-tested 3D render pass (3 DrawIndexed calls)
+    cmd_list.push(GuestCommand::BeginRenderPass {
+        color_target: color_img,
+        depth_target: Some(depth_img),
+        clear_color: [0.06, 0.08, 0.14, 1.0],
+        clear_depth: 1.0,
+        width: M4_3D_WIDTH,
+        height: M4_3D_HEIGHT,
+    });
+    cmd_list.push(GuestCommand::BindGraphicsPipeline(gfx_pipe));
+    cmd_list.push(GuestCommand::SetViewportScissor {
+        x: 0.0,
+        y: 0.0,
+        width: M4_3D_WIDTH as f32,
+        height: M4_3D_HEIGHT as f32,
+        min_depth: 0.0,
+        max_depth: 1.0,
+        scissor_x: 0,
+        scissor_y: 0,
+        scissor_w: M4_3D_WIDTH,
+        scissor_h: M4_3D_HEIGHT,
+    });
+    cmd_list.push(GuestCommand::BindVertexBuffer {
+        slot: 0,
+        buffer: vb_buf,
+        offset: 0,
+        vertex_count: vertices.len() as u32,
+        stride_bytes: std::mem::size_of::<rexs_rhi::Vertex3d>() as u32,
+    });
+    cmd_list.push(GuestCommand::BindIndexBuffer {
+        buffer: ib_buf,
+        offset: 0,
+        index_count: indices.len() as u32,
+    });
+    cmd_list.push(GuestCommand::BindUniformBuffer {
+        binding: 0,
+        buffer: ubo_buf,
+        offset: 0,
+        size_bytes: uniform_bytes.len() as u64,
+    });
+    cmd_list.push(GuestCommand::BindTexture2d {
+        binding: 0,
+        image: tex_img,
+    });
+    cmd_list.push(GuestCommand::DrawIndexed {
+        index_count: 6,
+        instance_count: 1,
+        first_index: 0,
+        vertex_offset: 0,
+        first_instance: 0,
+    });
+    cmd_list.push(GuestCommand::DrawIndexed {
+        index_count: 6,
+        instance_count: 1,
+        first_index: 6,
+        vertex_offset: 0,
+        first_instance: 0,
+    });
+    cmd_list.push(GuestCommand::DrawIndexed {
+        index_count: 9,
+        instance_count: 1,
+        first_index: 12,
+        vertex_offset: 0,
+        first_instance: 0,
+    });
+    cmd_list.push(GuestCommand::EndRenderPass);
+
+    let assets = GuestExecutionAssets {
+        width: M4_3D_WIDTH,
+        height: M4_3D_HEIGHT,
+        vert_spirv_words: &vs.spirv.words,
+        frag_spirv_words: &fs.spirv.words,
+        compute_spirv_words: Some(&cmp.spirv.words),
+        tex_width: tex_w,
+        tex_height: tex_h,
+        tex_rgba8: &tex_rgba8,
+        vertices: &vertices,
+        indices: &indices,
+        uniform_bytes: &uniform_bytes,
+        compute_input_f32: &compute_input_f32,
+        expected_compute_output_f32: &expected_compute_output_f32,
+    };
+
+    let run_res = match execute_translated_guest_command_list(
+        &vk_dev,
+        &mut streaming,
+        &mut alloc,
+        &cmd_list,
+        &assets,
+        Some(&rec),
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("[rexs-e2e --cmd-translate] execution failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if run_res.ssim < 0.995
+        || run_res.depth_occlusion_inversions != 0
+        || run_res.barrier_validation_errors != 0
+        || run_res.compute_diff_elements != 0
+        || alloc.readback_cap_hits() != 0
+    {
+        eprintln!(
+            "[rexs-e2e --cmd-translate] FAIL: SSIM={:.6} inversions={} barrier_errs={} cmp_diff={} cap_hits={}",
+            run_res.ssim,
+            run_res.depth_occlusion_inversions,
+            run_res.barrier_validation_errors,
+            run_res.compute_diff_elements,
+            alloc.readback_cap_hits()
+        );
+        return ExitCode::FAILURE;
+    }
+
+    if let Some(png_dest) = png_path {
+        if let Some(parent) = png_dest.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        let png_bytes = encode_png_rgba8(&run_res.framebuffer_rgba8, run_res.width, run_res.height);
+        if let Err(err) = fs::write(png_dest, &png_bytes) {
+            eprintln!("[rexs-e2e --cmd-translate] failed writing PNG: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let snap = rec.snapshot(64);
+    if !snap.is_lossless() {
+        eprintln!(
+            "[rexs-e2e --cmd-translate] FAIL: rows_lost={}",
+            snap.rows_lost
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let bench_report = match BenchmarkReport::from_frame_times(
+        "m5-cmd-translate-hardware",
+        &vk_info.device_name,
+        "vulkan",
+        run_res.width,
+        run_res.height,
+        false,
+        snap.rows_lost,
+        0.0,
+        &[(run_res.gpu_exec_time_us as f64 / 1000.0).max(0.05)],
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("[rexs-e2e --cmd-translate] BenchmarkReport failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let base_json = snap.to_summary_json();
+    let prefix = base_json
+        .trim_end()
+        .strip_suffix('}')
+        .expect("summary JSON ends with brace")
+        .trim_end();
+
+    let mut out_json = String::with_capacity(base_json.len() + 2048);
+    out_json.push_str(prefix);
+    out_json.push_str(",\n");
+    out_json.push_str("  \"m5_cmd_translate\": {\n");
+    let _ = writeln!(out_json, "    \"width\": {},", run_res.width);
+    let _ = writeln!(out_json, "    \"height\": {},", run_res.height);
+    let _ = writeln!(out_json, "    \"ssim\": {:.6},", run_res.ssim);
+    let _ = writeln!(out_json, "    \"diff_pixels\": {},", run_res.diff_pixels);
+    let _ = writeln!(
+        out_json,
+        "    \"max_channel_diff\": {},",
+        run_res.max_channel_diff
+    );
+    let _ = writeln!(
+        out_json,
+        "    \"depth_occlusion_inversions\": {},",
+        run_res.depth_occlusion_inversions
+    );
+    let _ = writeln!(
+        out_json,
+        "    \"covered_pixels\": {},",
+        run_res.covered_pixels
+    );
+    let _ = writeln!(out_json, "    \"raw_barriers\": {},", run_res.raw_barriers);
+    let _ = writeln!(
+        out_json,
+        "    \"emitted_barriers\": {},",
+        run_res.emitted_barriers
+    );
+    let _ = writeln!(
+        out_json,
+        "    \"coalesced_barriers\": {},",
+        run_res.coalesced_barriers
+    );
+    let _ = writeln!(
+        out_json,
+        "    \"barrier_batches_emitted\": {},",
+        run_res.barrier_batches_emitted
+    );
+    let _ = writeln!(
+        out_json,
+        "    \"barrier_validation_errors\": {},",
+        run_res.barrier_validation_errors
+    );
+    let _ = writeln!(out_json, "    \"draw_calls\": {},", run_res.draw_calls);
+    let _ = writeln!(
+        out_json,
+        "    \"compute_dispatches\": {},",
+        run_res.compute_dispatches
+    );
+    let _ = writeln!(
+        out_json,
+        "    \"render_passes\": {},",
+        run_res.render_passes
+    );
+    let _ = writeln!(
+        out_json,
+        "    \"compute_verified_elements\": {},",
+        run_res.compute_verified_elements
+    );
+    let _ = writeln!(
+        out_json,
+        "    \"compute_diff_elements\": {},",
+        run_res.compute_diff_elements
+    );
+    let _ = writeln!(
+        out_json,
+        "    \"readback_chunks\": {},",
+        run_res.readback_chunks
+    );
+    let _ = writeln!(
+        out_json,
+        "    \"readback_chunk_bytes\": {},",
+        run_res.readback_chunk_bytes
+    );
+    let _ = writeln!(
+        out_json,
+        "    \"small_tex_saved_alignment_bytes\": {},",
+        run_res.small_tex_saved_alignment_bytes
+    );
+    let _ = writeln!(
+        out_json,
+        "    \"gpu_exec_time_us\": {},",
+        run_res.gpu_exec_time_us
+    );
+    let _ = writeln!(
+        out_json,
+        "    \"total_wall_ms\": {:.3},",
+        wall_start.elapsed().as_secs_f64() * 1000.0
+    );
+    let _ = writeln!(
+        out_json,
+        "    \"gpu_fnv1a_64\": \"{}\",",
+        run_res.fnv1a_64_hex
+    );
+    let _ = writeln!(out_json, "    \"gpu_sha256\": \"{}\",", run_res.sha256_hex);
+    let _ = writeln!(
+        out_json,
+        "    \"ref_sha256\": \"{}\"",
+        run_res.ref_sha256_hex
+    );
+    out_json.push_str("  },\n");
+    let _ = writeln!(out_json, "  \"bench_report\": {},", bench_report.to_json());
+    append_hardware_probe_json(&mut out_json, &vk_dev, &initial_budget, d3d_dev.as_ref());
+
+    if let Err(err) = write_atomic_json(out_path, &out_json) {
+        eprintln!("[rexs-e2e --cmd-translate] {err}");
+        return ExitCode::FAILURE;
+    }
+
+    println!(
+        "[rexs-e2e --cmd-translate] PASS on {} | draws={} cmp={} | barriers={}->{} (coalesced={}, batches={}) | SSIM={:.6} | inversions={} | cmp_diff={}/{} | gpu_us={} | rows_lost={} -> {}",
+        vk_info.device_name,
+        run_res.draw_calls,
+        run_res.compute_dispatches,
+        run_res.raw_barriers,
+        run_res.emitted_barriers,
+        run_res.coalesced_barriers,
+        run_res.barrier_batches_emitted,
+        run_res.ssim,
+        run_res.depth_occlusion_inversions,
+        run_res.compute_diff_elements,
+        run_res.compute_verified_elements,
+        run_res.gpu_exec_time_us,
+        snap.rows_lost,
+        out_path.display()
+    );
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
-    let (out_path, png_path) = match parse_args() {
+    let cli = match parse_args() {
         Ok(parsed) => parsed,
         Err(msg) => {
             eprintln!("{msg}");
             return ExitCode::FAILURE;
         }
     };
+    if cli.cmd_translate {
+        return run_cmd_translate_mode(&cli.out_path, cli.png_path.as_deref());
+    }
+    let out_path = cli.out_path;
+    let png_path = cli.png_path;
 
     let run_start = Instant::now();
     let recorder = FlightRecorder::new(ProvenanceMetadata::new(

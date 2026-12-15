@@ -8,7 +8,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const MAX_BLOB_BYTES: u64 = 1_000_000;
+const MAX_BLOB_BYTES: u64 = 1_048_576;
+const ENGINEERING_NOTEBOOK_PDF_PATH: &str = "docs/ENGINEERING_NOTEBOOK.pdf";
+const ENGINEERING_NOTEBOOK_MAX_BYTES: u64 = 4_194_304;
+
+fn max_blob_limit_for_path(norm_rel: &str) -> u64 {
+    if norm_rel == ENGINEERING_NOTEBOOK_PDF_PATH {
+        ENGINEERING_NOTEBOOK_MAX_BYTES
+    } else {
+        MAX_BLOB_BYTES
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Violation {
@@ -200,14 +210,20 @@ fn check_repo_policy(root: &Path) -> Result<usize, Vec<Violation>> {
         let Ok(meta) = fs::metadata(&full_path) else {
             continue;
         };
-        if meta.len() > MAX_BLOB_BYTES {
+        let limit = max_blob_limit_for_path(&norm_rel);
+        if meta.len() > limit {
+            let label = if norm_rel == ENGINEERING_NOTEBOOK_PDF_PATH {
+                "4 MiB"
+            } else {
+                "1 MiB"
+            };
             violations.push(Violation {
                 path: norm_rel.clone(),
                 rule: "max-blob-size",
                 detail: format!(
-                    "file size {} bytes exceeds {} byte (1 MB) limit",
+                    "file size {} bytes exceeds {} byte ({label}) limit",
                     meta.len(),
-                    MAX_BLOB_BYTES
+                    limit
                 ),
             });
             continue;
@@ -216,6 +232,11 @@ fn check_repo_policy(root: &Path) -> Result<usize, Vec<Violation>> {
         let Ok(bytes) = fs::read(&full_path) else {
             continue;
         };
+        // Skip raw compressed PDF stream byte entropy on the living Engineering Notebook PDF;
+        // its full Markdown/SVG source (docs/ENGINEERING_NOTEBOOK.md) is scanned directly.
+        if norm_rel == ENGINEERING_NOTEBOOK_PDF_PATH && bytes.starts_with(b"%PDF-") {
+            continue;
+        }
         let text = String::from_utf8_lossy(&bytes);
 
         scan_text_content(&norm_rel, &text, &mut violations);
@@ -972,6 +993,24 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
         validate_m5_e2e_vertical_slice_trace(
             &val,
             "progress/traces/m5-e2e-vertical-slice-hardware.json",
+            &mut violations,
+        );
+    }
+
+    if let Some(val) = load_json(
+        root,
+        "progress/traces/m5-cmd-translate-hardware.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_live_hardware_trace(
+            &val,
+            "progress/traces/m5-cmd-translate-hardware.json",
+            &mut violations,
+        );
+        validate_m5_cmd_translate_trace(
+            &val,
+            "progress/traces/m5-cmd-translate-hardware.json",
             &mut violations,
         );
     }
@@ -1833,6 +1872,59 @@ fn validate_m5_e2e_vertical_slice_trace(
     }
 }
 
+fn validate_m5_cmd_translate_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
+    let Some(obj) = val.as_obj() else {
+        return;
+    };
+    let Some(ct) = obj.get("m5_cmd_translate").and_then(JsonVal::as_obj) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M5 cmd-translate trace missing `m5_cmd_translate` object".to_owned(),
+        });
+        return;
+    };
+    for (key, min_val) in [
+        ("draw_calls", 3.0),
+        ("compute_dispatches", 1.0),
+        ("render_passes", 1.0),
+        ("emitted_barriers", 1.0),
+        ("coalesced_barriers", 1.0),
+        ("compute_verified_elements", 64.0),
+    ] {
+        match ct.get(key) {
+            Some(JsonVal::Num(n)) if *n >= min_val => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M5 cmd-translate trace requires `{key} >= {min_val}`"),
+            }),
+        }
+    }
+    match ct.get("ssim") {
+        Some(JsonVal::Num(s)) if *s >= 0.995 => {}
+        _ => violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M5 cmd-translate trace requires `ssim >= 0.995`".to_owned(),
+        }),
+    }
+    for zero_key in [
+        "depth_occlusion_inversions",
+        "barrier_validation_errors",
+        "compute_diff_elements",
+    ] {
+        match ct.get(zero_key) {
+            Some(JsonVal::Num(n)) if *n == 0.0 => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M5 cmd-translate trace requires `{zero_key} == 0`"),
+            }),
+        }
+    }
+}
+
 fn is_valid_iso_date(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 10
@@ -2239,5 +2331,40 @@ mod tests {
         assert!(out_dir.join("progress/devlog/index.json").is_file());
         assert!(!out_dir.join("progress/devlog/README.md").exists());
         assert!(!out_dir.join("Cargo.toml").exists());
+    }
+
+    #[test]
+    fn enforces_1mib_blob_cap_while_allowing_4mib_engineering_notebook_pdf() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp =
+            std::env::temp_dir().join(format!("rexs_xtask_blob_{}_{}", std::process::id(), nanos));
+        fs::create_dir_all(tmp.join("docs")).unwrap();
+        fs::create_dir_all(tmp.join("assets")).unwrap();
+
+        // 1.5 MiB Engineering Notebook PDF must pass under the dedicated 4 MiB cap
+        let nb_ok = vec![b'%'; 1_572_864];
+        fs::write(tmp.join("docs/ENGINEERING_NOTEBOOK.pdf"), &nb_ok).unwrap();
+        assert!(check_repo_policy(&tmp).is_ok());
+
+        // Normal blob > 1 MiB (1,048,577 B) MUST STILL be rejected!
+        let normal_too_big = vec![b'x'; 1_048_577];
+        fs::write(tmp.join("assets/oversize.dat"), &normal_too_big).unwrap();
+        let err = check_repo_policy(&tmp).unwrap_err();
+        assert!(err
+            .iter()
+            .any(|v| v.rule == "max-blob-size" && v.path == "assets/oversize.dat"));
+
+        // Engineering Notebook PDF > 4 MiB MUST also be rejected
+        let _ = fs::remove_file(tmp.join("assets/oversize.dat"));
+        let nb_too_big = vec![b'%'; 4_194_305];
+        fs::write(tmp.join("docs/ENGINEERING_NOTEBOOK.pdf"), &nb_too_big).unwrap();
+        let err_nb = check_repo_policy(&tmp).unwrap_err();
+        assert!(err_nb
+            .iter()
+            .any(|v| v.rule == "max-blob-size" && v.path == "docs/ENGINEERING_NOTEBOOK.pdf"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

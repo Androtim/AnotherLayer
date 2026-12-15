@@ -16,10 +16,21 @@ use rexs_core::{
     TelemetryMemoryClass, TelemetryValue,
 };
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 const ACPHAL_DLL: &str = "AcpHal.dll";
 const XAPU_DLL: &str = "xapu.dll";
 const CHAD_DLL: &str = "chad.dll";
+const XAUDIO2_DLL: &str = "xaudio2_9.dll";
+
+/// Canonical host/console audio output sample rate (48 kHz).
+pub const AUDIO_MIXER_SAMPLE_RATE_HZ: u32 = 48_000;
+/// Stereo interleaved channel count (Left, Right).
+pub const AUDIO_MIXER_CHANNELS: usize = 2;
+/// Default stereo ring buffer capacity in frames (~85.3 ms at 48 kHz).
+pub const DEFAULT_MIXER_RING_FRAMES: usize = 4096;
+/// Linear headroom threshold before the C1 smooth soft-clipping knee engages.
+pub const SOFT_LIMITER_KNEE: f32 = 0.85;
 
 /// Opaque handle to an ACP HAL instance (`AcpHalCreate`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -97,7 +108,491 @@ struct XDspSessionState {
     submitted_commands: u64,
 }
 
-/// Unified pure-Rust Xbox audio coprocessor & DSP HLE state machine.
+/// Opaque handle to a registered voice inside [`AudioMixerEngine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MixerVoiceHandle(pub u64);
+
+/// Input PCM waveform buffer for a single mixer voice.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MixerVoicePcm {
+    Mono(Vec<f32>),
+    StereoInterleaved(Vec<f32>),
+}
+
+/// Configuration for registering a voice into [`AudioMixerEngine`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct MixerVoiceDesc {
+    pub pcm: MixerVoicePcm,
+    pub gain: f32,
+    /// Stereo balance in `[-1.0, 1.0]` (`-1.0` = hard left, `0.0` = center unity, `+1.0` = hard right).
+    pub pan: f32,
+    pub looping: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveMixerVoice {
+    pcm: MixerVoicePcm,
+    cursor_frame: usize,
+    gain: f32,
+    pan: f32,
+    looping: bool,
+}
+
+/// Summary metrics produced by a single [`AudioMixerEngine::mix_frames`] quantum.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MixerRenderStats {
+    pub frames_requested: usize,
+    pub frames_written: usize,
+    pub active_voices: usize,
+    pub clipped_samples: u64,
+    pub overrun_events: u64,
+    pub peak_abs: f32,
+    pub rms_left: f32,
+    pub rms_right: f32,
+}
+
+/// Point-in-time status snapshot of [`AudioMixerEngine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioMixerStats {
+    pub sample_rate_hz: u32,
+    pub capacity_frames: usize,
+    pub available_frames: usize,
+    pub underrun_count: u64,
+    pub overrun_count: u64,
+    pub total_frames_mixed: u64,
+    pub total_frames_consumed: u64,
+    pub clipped_samples: u64,
+    pub active_voices: usize,
+}
+
+/// Lock-free bounded 48 kHz stereo `f32` PCM SPSC ring buffer backed by atomic 32-bit slots
+/// (zero `unsafe` code, zero NaN/Inf propagation).
+#[derive(Debug)]
+pub struct StereoPcmRingBuffer {
+    capacity_frames: usize,
+    slots: Box<[AtomicU32]>,
+    write_frame: AtomicUsize,
+    read_frame: AtomicUsize,
+    underrun_count: AtomicU64,
+    overrun_count: AtomicU64,
+}
+
+impl StereoPcmRingBuffer {
+    /// Creates a bounded stereo `f32` ring buffer holding `capacity_frames` stereo frames.
+    #[must_use]
+    pub fn new(capacity_frames: usize) -> Self {
+        let cap = capacity_frames.max(1);
+        let total_samples = cap.saturating_mul(AUDIO_MIXER_CHANNELS);
+        let zero_bits = 0.0f32.to_bits();
+        let slots: Vec<AtomicU32> = (0..total_samples)
+            .map(|_| AtomicU32::new(zero_bits))
+            .collect();
+        Self {
+            capacity_frames: cap,
+            slots: slots.into_boxed_slice(),
+            write_frame: AtomicUsize::new(0),
+            read_frame: AtomicUsize::new(0),
+            underrun_count: AtomicU64::new(0),
+            overrun_count: AtomicU64::new(0),
+        }
+    }
+
+    #[must_use]
+    pub fn capacity_frames(&self) -> usize {
+        self.capacity_frames
+    }
+
+    #[must_use]
+    pub fn available_frames(&self) -> usize {
+        let w = self.write_frame.load(Ordering::Acquire);
+        let r = self.read_frame.load(Ordering::Acquire);
+        w.wrapping_sub(r).min(self.capacity_frames)
+    }
+
+    #[must_use]
+    pub fn free_frames(&self) -> usize {
+        self.capacity_frames.saturating_sub(self.available_frames())
+    }
+
+    #[must_use]
+    pub fn underrun_count(&self) -> u64 {
+        self.underrun_count.load(Ordering::Relaxed)
+    }
+
+    #[must_use]
+    pub fn overrun_count(&self) -> u64 {
+        self.overrun_count.load(Ordering::Relaxed)
+    }
+
+    /// Pushes up to `interleaved_lr.len() / 2` stereo frames into the ring buffer.
+    /// Excess frames beyond free capacity are dropped and counted in `overrun_count`.
+    pub fn push_stereo_frames(&self, interleaved_lr: &[f32]) -> usize {
+        let requested = interleaved_lr.len() / AUDIO_MIXER_CHANNELS;
+        if requested == 0 {
+            return 0;
+        }
+        let r = self.read_frame.load(Ordering::Acquire);
+        let w = self.write_frame.load(Ordering::Relaxed);
+        let used = w.wrapping_sub(r);
+        let free = self.capacity_frames.saturating_sub(used);
+        let to_write = requested.min(free);
+        if to_write < requested {
+            self.overrun_count.fetch_add(1, Ordering::Relaxed);
+        }
+        for i in 0..to_write {
+            let slot_idx = (w.wrapping_add(i) % self.capacity_frames) * AUDIO_MIXER_CHANNELS;
+            let l = sanitize_pcm(interleaved_lr[i * 2]);
+            let r_sample = sanitize_pcm(interleaved_lr[i * 2 + 1]);
+            self.slots[slot_idx].store(l.to_bits(), Ordering::Relaxed);
+            self.slots[slot_idx + 1].store(r_sample.to_bits(), Ordering::Relaxed);
+        }
+        self.write_frame
+            .store(w.wrapping_add(to_write), Ordering::Release);
+        to_write
+    }
+
+    /// Pops up to `out_interleaved_lr.len() / 2` stereo frames from the ring buffer.
+    /// Any remaining trailing frames when the ring runs empty are zero-filled and counted
+    /// in `underrun_count`. Returns the number of live mixed frames read.
+    pub fn pop_stereo_frames(&self, out_interleaved_lr: &mut [f32]) -> usize {
+        let requested = out_interleaved_lr.len() / AUDIO_MIXER_CHANNELS;
+        if requested == 0 {
+            return 0;
+        }
+        let w = self.write_frame.load(Ordering::Acquire);
+        let r = self.read_frame.load(Ordering::Relaxed);
+        let avail = w.wrapping_sub(r).min(self.capacity_frames);
+        let to_read = requested.min(avail);
+        for i in 0..to_read {
+            let slot_idx = (r.wrapping_add(i) % self.capacity_frames) * AUDIO_MIXER_CHANNELS;
+            let l = f32::from_bits(self.slots[slot_idx].load(Ordering::Relaxed));
+            let r_sample = f32::from_bits(self.slots[slot_idx + 1].load(Ordering::Relaxed));
+            out_interleaved_lr[i * 2] = sanitize_pcm(l);
+            out_interleaved_lr[i * 2 + 1] = sanitize_pcm(r_sample);
+        }
+        if to_read < requested {
+            self.underrun_count.fetch_add(1, Ordering::Relaxed);
+            out_interleaved_lr[to_read * 2..requested * 2].fill(0.0);
+        }
+        self.read_frame
+            .store(r.wrapping_add(to_read), Ordering::Release);
+        to_read
+    }
+}
+
+/// Real-time `48 kHz` stereo float32 PCM multi-voice additive mixer with per-voice gain/panning,
+/// C1 soft-clipping limiter (`[-1.0, 1.0]`), bounded ring buffer, and underrun/overrun tracking.
+#[derive(Debug)]
+pub struct AudioMixerEngine {
+    sample_rate_hz: u32,
+    next_voice_id: u64,
+    voices: BTreeMap<MixerVoiceHandle, ActiveMixerVoice>,
+    ring: StereoPcmRingBuffer,
+    total_frames_mixed: u64,
+    total_frames_consumed: AtomicU64,
+    clipped_samples: u64,
+}
+
+impl Default for AudioMixerEngine {
+    fn default() -> Self {
+        Self::new(DEFAULT_MIXER_RING_FRAMES)
+    }
+}
+
+impl AudioMixerEngine {
+    /// Creates a new `48 kHz` stereo `AudioMixerEngine` with `ring_capacity_frames` capacity.
+    #[must_use]
+    pub fn new(ring_capacity_frames: usize) -> Self {
+        Self {
+            sample_rate_hz: AUDIO_MIXER_SAMPLE_RATE_HZ,
+            next_voice_id: 1,
+            voices: BTreeMap::new(),
+            ring: StereoPcmRingBuffer::new(ring_capacity_frames),
+            total_frames_mixed: 0,
+            total_frames_consumed: AtomicU64::new(0),
+            clipped_samples: 0,
+        }
+    }
+
+    /// Registers an audio voice for additive stereo mixing.
+    pub fn submit_voice(&mut self, desc: MixerVoiceDesc) -> Result<MixerVoiceHandle, RexsError> {
+        match &desc.pcm {
+            MixerVoicePcm::Mono(samples) if samples.is_empty() => {
+                return Err(RexsError::invalid_input(
+                    "hle::audio_mixer",
+                    "mono voice PCM buffer must not be empty",
+                ));
+            }
+            MixerVoicePcm::StereoInterleaved(samples)
+                if samples.len() < 2 || samples.len() % 2 != 0 =>
+            {
+                return Err(RexsError::invalid_input(
+                    "hle::audio_mixer",
+                    "stereo voice PCM buffer must be non-empty and even-length",
+                ));
+            }
+            _ => {}
+        }
+        let handle = MixerVoiceHandle(self.next_voice_id);
+        self.next_voice_id += 1;
+        let gain = if desc.gain.is_finite() {
+            desc.gain.max(0.0)
+        } else {
+            0.0
+        };
+        let pan = if desc.pan.is_finite() {
+            desc.pan.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        self.voices.insert(
+            handle,
+            ActiveMixerVoice {
+                pcm: desc.pcm,
+                cursor_frame: 0,
+                gain,
+                pan,
+                looping: desc.looping,
+            },
+        );
+        Ok(handle)
+    }
+
+    /// Updates gain and stereo pan (`[-1.0, 1.0]`) for an active voice.
+    pub fn set_voice_gain_pan(
+        &mut self,
+        handle: MixerVoiceHandle,
+        gain: f32,
+        pan: f32,
+    ) -> Result<(), RexsError> {
+        let voice = self.voices.get_mut(&handle).ok_or_else(|| {
+            RexsError::invalid_input(
+                "hle::audio_mixer",
+                format!("unknown MixerVoiceHandle {}", handle.0),
+            )
+        })?;
+        voice.gain = if gain.is_finite() { gain.max(0.0) } else { 0.0 };
+        voice.pan = if pan.is_finite() {
+            pan.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        Ok(())
+    }
+
+    /// Removes a voice early from the active mixer set.
+    pub fn remove_voice(&mut self, handle: MixerVoiceHandle) -> bool {
+        self.voices.remove(&handle).is_some()
+    }
+
+    /// Mixes `frame_count` stereo `f32` frames at 48 kHz across all active voices, applies
+    /// the `[-1.0, 1.0]` soft-clipping limiter, writes the result into the bounded ring buffer,
+    /// and optionally emits lossless `FlightRecorder` telemetry.
+    pub fn mix_frames(
+        &mut self,
+        frame_count: usize,
+        recorder: Option<&FlightRecorder>,
+    ) -> MixerRenderStats {
+        let mut mix_buf = vec![0.0f32; frame_count * AUDIO_MIXER_CHANNELS];
+        let active_voices_before = self.voices.len();
+
+        let mut finished_handles = Vec::new();
+        for (&handle, voice) in &mut self.voices {
+            let left_gain = voice.gain * (1.0 - voice.pan).clamp(0.0, 1.0);
+            let right_gain = voice.gain * (1.0 + voice.pan).clamp(0.0, 1.0);
+            let total_voice_frames = match &voice.pcm {
+                MixerVoicePcm::Mono(buf) => buf.len(),
+                MixerVoicePcm::StereoInterleaved(buf) => buf.len() / 2,
+            };
+            if total_voice_frames == 0 {
+                finished_handles.push(handle);
+                continue;
+            }
+            for frame_idx in 0..frame_count {
+                if voice.cursor_frame >= total_voice_frames {
+                    if voice.looping {
+                        voice.cursor_frame = 0;
+                    } else {
+                        finished_handles.push(handle);
+                        break;
+                    }
+                }
+                let (in_l, in_r) = match &voice.pcm {
+                    MixerVoicePcm::Mono(buf) => {
+                        let s = sanitize_pcm(buf[voice.cursor_frame]);
+                        (s, s)
+                    }
+                    MixerVoicePcm::StereoInterleaved(buf) => {
+                        let idx = voice.cursor_frame * 2;
+                        (sanitize_pcm(buf[idx]), sanitize_pcm(buf[idx + 1]))
+                    }
+                };
+                let dst = frame_idx * 2;
+                mix_buf[dst] += in_l * left_gain;
+                mix_buf[dst + 1] += in_r * right_gain;
+                voice.cursor_frame += 1;
+            }
+            if !voice.looping && voice.cursor_frame >= total_voice_frames {
+                finished_handles.push(handle);
+            }
+        }
+        for handle in finished_handles {
+            self.voices.remove(&handle);
+        }
+
+        let mut clipped_in_quantum = 0u64;
+        let mut peak_abs = 0.0f32;
+        let mut sum_sq_l = 0.0f64;
+        let mut sum_sq_r = 0.0f64;
+
+        for frame_idx in 0..frame_count {
+            let idx = frame_idx * 2;
+            let (lim_l, clip_l) = soft_limit_sample(mix_buf[idx]);
+            let (lim_r, clip_r) = soft_limit_sample(mix_buf[idx + 1]);
+            if clip_l {
+                clipped_in_quantum += 1;
+            }
+            if clip_r {
+                clipped_in_quantum += 1;
+            }
+            mix_buf[idx] = lim_l;
+            mix_buf[idx + 1] = lim_r;
+            peak_abs = peak_abs.max(lim_l.abs()).max(lim_r.abs());
+            sum_sq_l += f64::from(lim_l) * f64::from(lim_l);
+            sum_sq_r += f64::from(lim_r) * f64::from(lim_r);
+        }
+
+        let overrun_before = self.ring.overrun_count();
+        let frames_written = self.ring.push_stereo_frames(&mix_buf);
+        let overrun_after = self.ring.overrun_count();
+        let overrun_events = overrun_after.saturating_sub(overrun_before);
+
+        self.total_frames_mixed = self
+            .total_frames_mixed
+            .saturating_add(frames_written as u64);
+        self.clipped_samples = self.clipped_samples.saturating_add(clipped_in_quantum);
+
+        let denom = (frame_count.max(1)) as f64;
+        let rms_left = (sum_sq_l / denom).sqrt() as f32;
+        let rms_right = (sum_sq_r / denom).sqrt() as f32;
+
+        if let Some(rec) = recorder {
+            rec.record_hle_call(
+                XAUDIO2_DLL,
+                "XAudio2MixQuantum",
+                HleCallDisposition::Handled,
+            );
+            let mut fields = BTreeMap::new();
+            fields.insert(
+                "sample_rate_hz".to_owned(),
+                TelemetryValue::U64(u64::from(self.sample_rate_hz)),
+            );
+            fields.insert(
+                "frames_requested".to_owned(),
+                TelemetryValue::U64(frame_count as u64),
+            );
+            fields.insert(
+                "frames_written".to_owned(),
+                TelemetryValue::U64(frames_written as u64),
+            );
+            fields.insert(
+                "active_voices".to_owned(),
+                TelemetryValue::U64(active_voices_before as u64),
+            );
+            fields.insert(
+                "clipped_samples".to_owned(),
+                TelemetryValue::U64(clipped_in_quantum),
+            );
+            fields.insert(
+                "overrun_events".to_owned(),
+                TelemetryValue::U64(overrun_events),
+            );
+            fields.insert(
+                "peak_abs".to_owned(),
+                TelemetryValue::F64(f64::from(peak_abs)),
+            );
+            rec.emit_event(
+                SubsystemDomain::Hle,
+                "hle.audio_mix_quantum",
+                None,
+                format!(
+                    "AudioMixerEngine 48kHz mixed {frames_written}/{frame_count} frames ({active_voices_before} voices, clipped={clipped_in_quantum}, overruns={overrun_events})"
+                ),
+                fields,
+            );
+        }
+
+        MixerRenderStats {
+            frames_requested: frame_count,
+            frames_written,
+            active_voices: active_voices_before,
+            clipped_samples: clipped_in_quantum,
+            overrun_events,
+            peak_abs,
+            rms_left,
+            rms_right,
+        }
+    }
+
+    /// Consumes up to `out_interleaved_lr.len() / 2` stereo frames from the ring buffer,
+    /// zero-padding and tracking underruns if insufficient frames are buffered.
+    pub fn read_output_frames(&self, out_interleaved_lr: &mut [f32]) -> usize {
+        let read = self.ring.pop_stereo_frames(out_interleaved_lr);
+        self.total_frames_consumed
+            .fetch_add(read as u64, Ordering::Relaxed);
+        read
+    }
+
+    /// Returns a reference to the underlying lock-free `StereoPcmRingBuffer`.
+    #[must_use]
+    pub fn ring_buffer(&self) -> &StereoPcmRingBuffer {
+        &self.ring
+    }
+
+    /// Returns a point-in-time mixer statistics snapshot.
+    #[must_use]
+    pub fn stats(&self) -> AudioMixerStats {
+        AudioMixerStats {
+            sample_rate_hz: self.sample_rate_hz,
+            capacity_frames: self.ring.capacity_frames(),
+            available_frames: self.ring.available_frames(),
+            underrun_count: self.ring.underrun_count(),
+            overrun_count: self.ring.overrun_count(),
+            total_frames_mixed: self.total_frames_mixed,
+            total_frames_consumed: self.total_frames_consumed.load(Ordering::Relaxed),
+            clipped_samples: self.clipped_samples,
+            active_voices: self.voices.len(),
+        }
+    }
+}
+
+#[inline]
+fn sanitize_pcm(x: f32) -> f32 {
+    if x.is_finite() {
+        x
+    } else {
+        0.0
+    }
+}
+
+/// C1-continuous soft-clipping limiter: bit-exact identity within `[-0.85, 0.85]`
+/// and smooth `tanh` compression into `[-1.0, 1.0]` above the knee.
+#[must_use]
+pub fn soft_limit_sample(x: f32) -> (f32, bool) {
+    if !x.is_finite() {
+        return (0.0, true);
+    }
+    let ax = x.abs();
+    if ax <= SOFT_LIMITER_KNEE {
+        return (x, false);
+    }
+    let headroom = 1.0 - SOFT_LIMITER_KNEE;
+    let excess = (ax - SOFT_LIMITER_KNEE) / headroom;
+    let limited = (SOFT_LIMITER_KNEE + headroom * excess.tanh()).min(1.0);
+    (x.signum() * limited, true)
+}
+
+/// Unified pure-Rust Xbox audio coprocessor, DSP & 48 kHz stereo PCM mixer state machine.
 #[derive(Debug)]
 pub struct AudioApuRuntime {
     next_id: u64,
@@ -105,6 +600,7 @@ pub struct AudioApuRuntime {
     acp_hal_instances: BTreeMap<AcpHalHandle, AcpHalInstance>,
     xapu_connections: BTreeMap<XApuConnectionHandle, XApuConnectionState>,
     xdsp_sessions: BTreeMap<XDspConnectionHandle, XDspSessionState>,
+    pub mixer: AudioMixerEngine,
 }
 
 impl Default for AudioApuRuntime {
@@ -115,13 +611,14 @@ impl Default for AudioApuRuntime {
 
 impl AudioApuRuntime {
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             next_id: 1,
             heap: None,
             acp_hal_instances: BTreeMap::new(),
             xapu_connections: BTreeMap::new(),
             xdsp_sessions: BTreeMap::new(),
+            mixer: AudioMixerEngine::default(),
         }
     }
 
@@ -704,6 +1201,147 @@ mod tests {
 
         apu.apu_free(alloc.virtual_addr, &rec).expect("apu free");
         assert_eq!(apu.heap_used_bytes(), 0);
+        assert_eq!(rec.snapshot(32).rows_lost, 0);
+    }
+
+    #[test]
+    fn mixer_48khz_sine_and_impulse_dsp_are_rms_and_bit_exact() {
+        let rec = test_recorder();
+        let mut mixer = AudioMixerEngine::new(2048);
+
+        // 1) Bit-exact impulse with hard-left / hard-right panning
+        let mut impulse_l = vec![0.0f32; 8];
+        impulse_l[0] = 0.5;
+        impulse_l[3] = -0.25;
+        let mut impulse_r = vec![0.0f32; 8];
+        impulse_r[0] = 0.25;
+        impulse_r[3] = 0.75;
+
+        mixer
+            .submit_voice(MixerVoiceDesc {
+                pcm: MixerVoicePcm::Mono(impulse_l),
+                gain: 1.0,
+                pan: -1.0,
+                looping: false,
+            })
+            .expect("submit left impulse");
+        mixer
+            .submit_voice(MixerVoiceDesc {
+                pcm: MixerVoicePcm::Mono(impulse_r),
+                gain: 1.0,
+                pan: 1.0,
+                looping: false,
+            })
+            .expect("submit right impulse");
+
+        let stats = mixer.mix_frames(8, Some(&rec));
+        assert_eq!(stats.frames_written, 8);
+        assert_eq!(stats.clipped_samples, 0);
+        assert_eq!(stats.overrun_events, 0);
+
+        let mut out = [0.0f32; 16];
+        assert_eq!(mixer.read_output_frames(&mut out), 8);
+        assert_eq!(out[0].to_bits(), 0.5f32.to_bits());
+        assert_eq!(out[1].to_bits(), 0.25f32.to_bits());
+        assert_eq!(out[6].to_bits(), (-0.25f32).to_bits());
+        assert_eq!(out[7].to_bits(), 0.75f32.to_bits());
+
+        // 2) Orthogonal 500 Hz + 1000 Hz sine additive mixing over 480 frames (5 & 10 exact cycles at 48 kHz)
+        let n = 480usize;
+        let sr = AUDIO_MIXER_SAMPLE_RATE_HZ as f32;
+        let sine_a: Vec<f32> = (0..n)
+            .map(|i| (2.0 * std::f32::consts::PI * 500.0 * (i as f32) / sr).sin())
+            .collect();
+        let sine_b: Vec<f32> = (0..n)
+            .map(|i| (2.0 * std::f32::consts::PI * 1000.0 * (i as f32) / sr).sin())
+            .collect();
+
+        mixer
+            .submit_voice(MixerVoiceDesc {
+                pcm: MixerVoicePcm::Mono(sine_a),
+                gain: 0.4,
+                pan: 0.0,
+                looping: false,
+            })
+            .expect("submit sine A");
+        mixer
+            .submit_voice(MixerVoiceDesc {
+                pcm: MixerVoicePcm::Mono(sine_b),
+                gain: 0.3,
+                pan: 0.0,
+                looping: false,
+            })
+            .expect("submit sine B");
+
+        let mix_stats = mixer.mix_frames(n, Some(&rec));
+        assert_eq!(mix_stats.frames_written, n);
+        assert_eq!(mix_stats.clipped_samples, 0);
+
+        // Parseval / orthogonal RMS: sqrt((0.4^2 + 0.3^2) / 2) = sqrt(0.125) = 0.35355338
+        let expected_rms = ((0.4f32 * 0.4 + 0.3 * 0.3) * 0.5).sqrt();
+        assert!((mix_stats.rms_left - expected_rms).abs() < 1e-5);
+        assert!((mix_stats.rms_right - expected_rms).abs() < 1e-5);
+
+        let mut sine_out = vec![0.0f32; n * 2];
+        assert_eq!(mixer.read_output_frames(&mut sine_out), n);
+        assert!(sine_out.iter().all(|s| s.is_finite()));
+        assert_eq!(rec.snapshot(32).rows_lost, 0);
+    }
+
+    #[test]
+    fn mixer_soft_clipping_limiter_and_underrun_overrun_tracking() {
+        let rec = test_recorder();
+        let mut mixer = AudioMixerEngine::new(64);
+
+        // Push 2 loud voices + NaN/Inf poison samples -> soft-limiter must clamp strictly in [-1.0, 1.0]
+        let loud = vec![
+            0.9f32,
+            -0.9,
+            1.5,
+            -2.0,
+            f32::NAN,
+            f32::INFINITY,
+            0.25,
+            -0.25,
+        ];
+        mixer
+            .submit_voice(MixerVoiceDesc {
+                pcm: MixerVoicePcm::Mono(loud.clone()),
+                gain: 1.0,
+                pan: 0.0,
+                looping: true,
+            })
+            .expect("voice 1");
+        mixer
+            .submit_voice(MixerVoiceDesc {
+                pcm: MixerVoicePcm::Mono(loud),
+                gain: 1.0,
+                pan: 0.0,
+                looping: true,
+            })
+            .expect("voice 2");
+
+        let s1 = mixer.mix_frames(48, Some(&rec));
+        assert_eq!(s1.frames_written, 48);
+        assert!(s1.clipped_samples > 0);
+        assert!(s1.peak_abs <= 1.0 && s1.peak_abs > SOFT_LIMITER_KNEE);
+
+        // Mixing another 48 frames into a 64-frame ring with 48 occupied triggers bounded overrun
+        let s2 = mixer.mix_frames(48, Some(&rec));
+        assert_eq!(s2.frames_written, 16);
+        assert_eq!(s2.overrun_events, 1);
+
+        // Reading 80 frames when 64 are buffered triggers bounded underrun + zero-fill tail
+        let mut out = vec![1.0f32; 80 * 2];
+        let read = mixer.read_output_frames(&mut out);
+        assert_eq!(read, 64);
+        assert!(out.iter().all(|s| s.is_finite() && *s >= -1.0 && *s <= 1.0));
+        assert!(out[64 * 2..].iter().all(|&s| s == 0.0));
+
+        let final_stats = mixer.stats();
+        assert_eq!(final_stats.sample_rate_hz, AUDIO_MIXER_SAMPLE_RATE_HZ);
+        assert_eq!(final_stats.overrun_count, 1);
+        assert_eq!(final_stats.underrun_count, 1);
         assert_eq!(rec.snapshot(32).rows_lost, 0);
     }
 }

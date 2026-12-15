@@ -1,0 +1,813 @@
+//! Win64 `XInput` (`xinput1_4.dll` / `xinput9_1_0.dll`) & `GameInput` controller
+//! runtime shims with 4 virtual controller slots, circular thumbstick deadzone
+//! normalization, analog trigger scaling, vibration motor clamping, and lossless
+//! `FlightRecorder` telemetry.
+// Spec: https://learn.microsoft.com/en-us/windows/win32/xinput/getting-started-with-xinput
+// Spec: https://learn.microsoft.com/en-us/gaming/gdk/_content/gc/input/overviews/input-overview
+
+use rexs_core::{FlightRecorder, HleCallDisposition, SubsystemDomain, TelemetryValue};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::Instant;
+
+const XINPUT_DLL: &str = "xinput1_4.dll";
+const GAMEINPUT_DLL: &str = "gameinput.dll";
+
+/// Maximum concurrent virtual controller slots supported by XInput.
+pub const XINPUT_MAX_SLOTS: usize = 4;
+
+/// Win32 status code returned when a controller slot is connected and valid.
+pub const ERROR_SUCCESS: u32 = 0;
+/// Win32 status code returned when a controller slot is disconnected or out of range (`>= 4`).
+pub const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167;
+
+/// Standard XInput left thumbstick deadzone radius.
+pub const XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE: i16 = 7849;
+/// Standard XInput right thumbstick deadzone radius.
+pub const XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE: i16 = 8689;
+/// Standard XInput analog trigger activation threshold (`0..=255`).
+pub const XINPUT_GAMEPAD_TRIGGER_THRESHOLD: u8 = 30;
+
+/// XInput capability device type (`XINPUT_DEVTYPE_GAMEPAD`).
+pub const XINPUT_DEVTYPE_GAMEPAD: u8 = 0x01;
+/// XInput capability subtype (`XINPUT_DEVSUBTYPE_GAMEPAD`).
+pub const XINPUT_DEVSUBTYPE_GAMEPAD: u8 = 0x01;
+
+// Standard XInput digital button bitmasks (`XINPUT_GAMEPAD_*`).
+pub const XINPUT_GAMEPAD_DPAD_UP: u16 = 0x0001;
+pub const XINPUT_GAMEPAD_DPAD_DOWN: u16 = 0x0002;
+pub const XINPUT_GAMEPAD_DPAD_LEFT: u16 = 0x0004;
+pub const XINPUT_GAMEPAD_DPAD_RIGHT: u16 = 0x0008;
+pub const XINPUT_GAMEPAD_START: u16 = 0x0010;
+pub const XINPUT_GAMEPAD_BACK: u16 = 0x0020;
+pub const XINPUT_GAMEPAD_LEFT_THUMB: u16 = 0x0040;
+pub const XINPUT_GAMEPAD_RIGHT_THUMB: u16 = 0x0080;
+pub const XINPUT_GAMEPAD_LEFT_SHOULDER: u16 = 0x0100;
+pub const XINPUT_GAMEPAD_RIGHT_SHOULDER: u16 = 0x0200;
+pub const XINPUT_GAMEPAD_A: u16 = 0x1000;
+pub const XINPUT_GAMEPAD_B: u16 = 0x2000;
+pub const XINPUT_GAMEPAD_X: u16 = 0x4000;
+pub const XINPUT_GAMEPAD_Y: u16 = 0x8000;
+
+/// Raw Win32 `XINPUT_GAMEPAD` state payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct XInputGamepad {
+    pub buttons: u16,
+    pub left_trigger: u8,
+    pub right_trigger: u8,
+    pub thumb_lx: i16,
+    pub thumb_ly: i16,
+    pub thumb_rx: i16,
+    pub thumb_ry: i16,
+}
+
+/// Complete Win32 `XINPUT_STATE` snapshot returned by `XInputGetState`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct XInputState {
+    pub packet_number: u32,
+    pub gamepad: XInputGamepad,
+}
+
+/// Rumble motor intensities (`0..=65535`) matching `XINPUT_VIBRATION`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct XInputVibration {
+    pub left_motor_speed: u16,
+    pub right_motor_speed: u16,
+}
+
+impl XInputVibration {
+    /// Clamps raw `u32` motor intensities cleanly into `[0, 65535]`.
+    #[must_use]
+    pub fn from_u32_clamped(left_motor: u32, right_motor: u32) -> Self {
+        Self {
+            left_motor_speed: left_motor.min(u32::from(u16::MAX)) as u16,
+            right_motor_speed: right_motor.min(u32::from(u16::MAX)) as u16,
+        }
+    }
+
+    /// Clamps normalized floating-point motor intensities (`[0.0, 1.0]`, NaN/Inf-safe)
+    /// into `[0, 65535]`.
+    #[must_use]
+    pub fn from_normalized_clamped(left_motor: f32, right_motor: f32) -> Self {
+        let clamp_one = |v: f32| -> u16 {
+            if !v.is_finite() {
+                return 0;
+            }
+            let c = v.clamp(0.0, 1.0);
+            (f64::from(c) * f64::from(u16::MAX)).round() as u16
+        };
+        Self {
+            left_motor_speed: clamp_one(left_motor),
+            right_motor_speed: clamp_one(right_motor),
+        }
+    }
+}
+
+/// Controller hardware capabilities returned by `XInputGetCapabilities`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XInputCapabilities {
+    pub dev_type: u8,
+    pub sub_type: u8,
+    pub flags: u16,
+    pub gamepad: XInputGamepad,
+    pub vibration: XInputVibration,
+}
+
+impl Default for XInputCapabilities {
+    fn default() -> Self {
+        Self {
+            dev_type: XINPUT_DEVTYPE_GAMEPAD,
+            sub_type: XINPUT_DEVSUBTYPE_GAMEPAD,
+            flags: 0,
+            gamepad: XInputGamepad {
+                buttons: 0xF3FF,
+                left_trigger: u8::MAX,
+                right_trigger: u8::MAX,
+                thumb_lx: i16::MAX,
+                thumb_ly: i16::MAX,
+                thumb_rx: i16::MAX,
+                thumb_ry: i16::MAX,
+            },
+            vibration: XInputVibration {
+                left_motor_speed: u16::MAX,
+                right_motor_speed: u16::MAX,
+            },
+        }
+    }
+}
+
+/// Normalized circular-deadzone thumbstick reading (`[-1.0, 1.0]` axes, `[0.0, 1.0]` magnitude).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct NormalizedStick {
+    pub x: f32,
+    pub y: f32,
+    pub magnitude: f32,
+}
+
+/// `GameInput`-style timestamped and deadzone-normalized controller reading.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct GameInputReading {
+    pub timestamp_us: u64,
+    pub slot: u32,
+    pub packet_number: u32,
+    pub buttons: u16,
+    pub left_trigger: f32,
+    pub right_trigger: f32,
+    pub left_stick: NormalizedStick,
+    pub right_stick: NormalizedStick,
+}
+
+/// Applies circular deadzone scaling to raw signed 16-bit thumbstick axes.
+///
+/// Magnitudes at or below `deadzone` return `(0.0, 0.0, 0.0)`. Beyond `deadzone`,
+/// direction is preserved while magnitude scales smoothly across `[0.0, 1.0]`.
+#[must_use]
+pub fn normalize_thumbstick_circular(raw_x: i16, raw_y: i16, deadzone: i16) -> NormalizedStick {
+    let fx = f64::from(raw_x);
+    let fy = f64::from(raw_y);
+    let mag = fx.hypot(fy);
+    let dz = f64::from(deadzone.max(0));
+
+    if mag <= dz || mag <= 0.0 {
+        return NormalizedStick::default();
+    }
+
+    let nx = fx / mag;
+    let ny = fy / mag;
+    let max_axis = f64::from(i16::MAX);
+    let clamped_mag = mag.min(max_axis);
+    let denom = (max_axis - dz).max(1.0);
+    let norm = ((clamped_mag - dz) / denom).clamp(0.0, 1.0);
+
+    NormalizedStick {
+        x: (nx * norm) as f32,
+        y: (ny * norm) as f32,
+        magnitude: norm as f32,
+    }
+}
+
+/// Scales an 8-bit analog trigger (`0..=255`) using `threshold` into `[0.0, 1.0]`.
+#[must_use]
+pub fn normalize_trigger(raw: u8, threshold: u8) -> f32 {
+    if raw <= threshold {
+        return 0.0;
+    }
+    let span = f32::from(u8::MAX.saturating_sub(threshold).max(1));
+    (f32::from(raw - threshold) / span).clamp(0.0, 1.0)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ControllerSlotState {
+    connected: bool,
+    packet_number: u32,
+    timestamp_us: u64,
+    gamepad: XInputGamepad,
+    vibration: XInputVibration,
+    capabilities: XInputCapabilities,
+}
+
+/// Thread-safe Win64 `XInput` + `GameInput` virtual controller subsystem supporting
+/// up to 4 concurrent slots.
+#[derive(Debug)]
+pub struct InputRuntime {
+    epoch: Instant,
+    last_timestamp_us: AtomicU64,
+    slots: Mutex<[ControllerSlotState; XINPUT_MAX_SLOTS]>,
+}
+
+impl Default for InputRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InputRuntime {
+    /// Creates an `InputRuntime` with slot `0` connected by default and slots `1..4` disconnected.
+    #[must_use]
+    pub fn new() -> Self {
+        let mut slots = [ControllerSlotState::default(); XINPUT_MAX_SLOTS];
+        slots[0].connected = true;
+        slots[0].packet_number = 1;
+        Self {
+            epoch: Instant::now(),
+            last_timestamp_us: AtomicU64::new(1),
+            slots: Mutex::new(slots),
+        }
+    }
+
+    fn monotonic_timestamp_us(&self) -> u64 {
+        let elapsed = (self.epoch.elapsed().as_micros() as u64).max(1);
+        let mut prev = self.last_timestamp_us.load(Ordering::Relaxed);
+        loop {
+            let next = elapsed.max(prev.saturating_add(1));
+            match self.last_timestamp_us.compare_exchange_weak(
+                prev,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => prev = actual,
+            }
+        }
+    }
+
+    /// Connects or disconnects a virtual controller slot (`0..4`).
+    /// Returns `true` if `user_index < 4`, `false` otherwise.
+    pub fn set_connected(&self, user_index: u32, connected: bool) -> bool {
+        let Ok(idx) = usize::try_from(user_index) else {
+            return false;
+        };
+        if idx >= XINPUT_MAX_SLOTS {
+            return false;
+        }
+        let ts = self.monotonic_timestamp_us();
+        let mut guard = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard[idx].connected = connected;
+        guard[idx].packet_number = guard[idx].packet_number.wrapping_add(1);
+        guard[idx].timestamp_us = ts;
+        if !connected {
+            guard[idx].gamepad = XInputGamepad::default();
+            guard[idx].vibration = XInputVibration::default();
+        }
+        true
+    }
+
+    /// Returns `true` when `user_index < 4` and that slot is currently connected.
+    #[must_use]
+    pub fn is_connected(&self, user_index: u32) -> bool {
+        let Ok(idx) = usize::try_from(user_index) else {
+            return false;
+        };
+        if idx >= XINPUT_MAX_SLOTS {
+            return false;
+        }
+        let guard = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard[idx].connected
+    }
+
+    /// Injects a new controller input state into slot `user_index`, advancing its packet counter
+    /// and monotonic `GameInput` timestamp.
+    pub fn push_input(&self, user_index: u32, gamepad: XInputGamepad) -> Result<u32, u32> {
+        let idx = usize::try_from(user_index)
+            .ok()
+            .filter(|&i| i < XINPUT_MAX_SLOTS)
+            .ok_or(ERROR_DEVICE_NOT_CONNECTED)?;
+        let ts = self.monotonic_timestamp_us();
+        let mut guard = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard[idx].connected {
+            return Err(ERROR_DEVICE_NOT_CONNECTED);
+        }
+        guard[idx].gamepad = gamepad;
+        guard[idx].packet_number = guard[idx].packet_number.wrapping_add(1);
+        guard[idx].timestamp_us = ts;
+        Ok(guard[idx].packet_number)
+    }
+
+    /// Reads the last applied vibration setting for slot `user_index`.
+    pub fn current_vibration(&self, user_index: u32) -> Result<XInputVibration, u32> {
+        let idx = usize::try_from(user_index)
+            .ok()
+            .filter(|&i| i < XINPUT_MAX_SLOTS)
+            .ok_or(ERROR_DEVICE_NOT_CONNECTED)?;
+        let guard = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard[idx].connected {
+            return Err(ERROR_DEVICE_NOT_CONNECTED);
+        }
+        Ok(guard[idx].vibration)
+    }
+
+    /// Polls `XInputGetState` for `user_index` (`0..4`) and logs lossless telemetry.
+    pub fn xinput_get_state(
+        &self,
+        user_index: u32,
+        recorder: &FlightRecorder,
+    ) -> Result<XInputState, u32> {
+        let result = {
+            let guard = self
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            usize::try_from(user_index)
+                .ok()
+                .filter(|&i| i < XINPUT_MAX_SLOTS)
+                .and_then(|i| {
+                    let s = guard[i];
+                    if s.connected {
+                        Some(XInputState {
+                            packet_number: s.packet_number,
+                            gamepad: s.gamepad,
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .ok_or(ERROR_DEVICE_NOT_CONNECTED)
+        };
+
+        recorder.record_hle_call(XINPUT_DLL, "XInputGetState", HleCallDisposition::Handled);
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "slot".to_owned(),
+            TelemetryValue::U64(u64::from(user_index)),
+        );
+        match result {
+            Ok(state) => {
+                fields.insert("connected".to_owned(), TelemetryValue::Bool(true));
+                fields.insert(
+                    "error_code".to_owned(),
+                    TelemetryValue::U64(u64::from(ERROR_SUCCESS)),
+                );
+                fields.insert(
+                    "packet_number".to_owned(),
+                    TelemetryValue::U64(u64::from(state.packet_number)),
+                );
+                recorder.emit_event(
+                    SubsystemDomain::Hle,
+                    "hle.xinput_get_state",
+                    None,
+                    format!(
+                        "XInputGetState(slot={user_index}) -> packet={}",
+                        state.packet_number
+                    ),
+                    fields,
+                );
+                Ok(state)
+            }
+            Err(err_code) => {
+                fields.insert("connected".to_owned(), TelemetryValue::Bool(false));
+                fields.insert(
+                    "error_code".to_owned(),
+                    TelemetryValue::U64(u64::from(err_code)),
+                );
+                recorder.emit_event(
+                    SubsystemDomain::Hle,
+                    "hle.xinput_get_state",
+                    None,
+                    format!("XInputGetState(slot={user_index}) -> ERROR_DEVICE_NOT_CONNECTED"),
+                    fields,
+                );
+                Err(err_code)
+            }
+        }
+    }
+
+    /// Applies clamped rumble/haptic motor speeds (`XInputSetState`) for `user_index`.
+    pub fn xinput_set_state(
+        &self,
+        user_index: u32,
+        left_motor: u32,
+        right_motor: u32,
+        recorder: &FlightRecorder,
+    ) -> Result<XInputVibration, u32> {
+        let clamped = XInputVibration::from_u32_clamped(left_motor, right_motor);
+        let result = {
+            let mut guard = self
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            usize::try_from(user_index)
+                .ok()
+                .filter(|&i| i < XINPUT_MAX_SLOTS)
+                .and_then(|i| {
+                    if guard[i].connected {
+                        guard[i].vibration = clamped;
+                        Some(clamped)
+                    } else {
+                        None
+                    }
+                })
+                .ok_or(ERROR_DEVICE_NOT_CONNECTED)
+        };
+
+        recorder.record_hle_call(XINPUT_DLL, "XInputSetState", HleCallDisposition::Handled);
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "slot".to_owned(),
+            TelemetryValue::U64(u64::from(user_index)),
+        );
+        fields.insert(
+            "left_motor_speed".to_owned(),
+            TelemetryValue::U64(u64::from(clamped.left_motor_speed)),
+        );
+        fields.insert(
+            "right_motor_speed".to_owned(),
+            TelemetryValue::U64(u64::from(clamped.right_motor_speed)),
+        );
+        match result {
+            Ok(vib) => {
+                fields.insert(
+                    "error_code".to_owned(),
+                    TelemetryValue::U64(u64::from(ERROR_SUCCESS)),
+                );
+                recorder.emit_event(
+                    SubsystemDomain::Hle,
+                    "hle.xinput_set_state",
+                    None,
+                    format!(
+                        "XInputSetState(slot={user_index}, L={}, R={})",
+                        vib.left_motor_speed, vib.right_motor_speed
+                    ),
+                    fields,
+                );
+                Ok(vib)
+            }
+            Err(err_code) => {
+                fields.insert(
+                    "error_code".to_owned(),
+                    TelemetryValue::U64(u64::from(err_code)),
+                );
+                recorder.emit_event(
+                    SubsystemDomain::Hle,
+                    "hle.xinput_set_state",
+                    None,
+                    format!("XInputSetState(slot={user_index}) -> ERROR_DEVICE_NOT_CONNECTED"),
+                    fields,
+                );
+                Err(err_code)
+            }
+        }
+    }
+
+    /// Queries controller hardware capabilities (`XInputGetCapabilities`).
+    pub fn xinput_get_capabilities(
+        &self,
+        user_index: u32,
+        flags: u32,
+        recorder: &FlightRecorder,
+    ) -> Result<XInputCapabilities, u32> {
+        let result = {
+            let guard = self
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            usize::try_from(user_index)
+                .ok()
+                .filter(|&i| i < XINPUT_MAX_SLOTS)
+                .and_then(|i| {
+                    if guard[i].connected {
+                        Some(guard[i].capabilities)
+                    } else {
+                        None
+                    }
+                })
+                .ok_or(ERROR_DEVICE_NOT_CONNECTED)
+        };
+
+        recorder.record_hle_call(
+            XINPUT_DLL,
+            "XInputGetCapabilities",
+            HleCallDisposition::Handled,
+        );
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "slot".to_owned(),
+            TelemetryValue::U64(u64::from(user_index)),
+        );
+        fields.insert("flags".to_owned(), TelemetryValue::U64(u64::from(flags)));
+        match result {
+            Ok(caps) => {
+                fields.insert(
+                    "error_code".to_owned(),
+                    TelemetryValue::U64(u64::from(ERROR_SUCCESS)),
+                );
+                recorder.emit_event(
+                    SubsystemDomain::Hle,
+                    "hle.xinput_get_capabilities",
+                    None,
+                    format!(
+                        "XInputGetCapabilities(slot={user_index}, type={}, sub={})",
+                        caps.dev_type, caps.sub_type
+                    ),
+                    fields,
+                );
+                Ok(caps)
+            }
+            Err(err_code) => {
+                fields.insert(
+                    "error_code".to_owned(),
+                    TelemetryValue::U64(u64::from(err_code)),
+                );
+                recorder.emit_event(
+                    SubsystemDomain::Hle,
+                    "hle.xinput_get_capabilities",
+                    None,
+                    format!(
+                        "XInputGetCapabilities(slot={user_index}) -> ERROR_DEVICE_NOT_CONNECTED"
+                    ),
+                    fields,
+                );
+                Err(err_code)
+            }
+        }
+    }
+
+    /// Reads a `GameInput`-style timestamped and deadzone-normalized controller snapshot.
+    pub fn game_input_get_current_reading(
+        &self,
+        user_index: u32,
+        recorder: &FlightRecorder,
+    ) -> Result<GameInputReading, u32> {
+        let snapshot = {
+            let guard = self
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            usize::try_from(user_index)
+                .ok()
+                .filter(|&i| i < XINPUT_MAX_SLOTS)
+                .and_then(|i| {
+                    if guard[i].connected {
+                        Some(guard[i])
+                    } else {
+                        None
+                    }
+                })
+                .ok_or(ERROR_DEVICE_NOT_CONNECTED)
+        };
+
+        recorder.record_hle_call(
+            GAMEINPUT_DLL,
+            "GameInputGetCurrentReading",
+            HleCallDisposition::Handled,
+        );
+
+        let slot_state = snapshot?;
+        let ts = if slot_state.timestamp_us == 0 {
+            self.monotonic_timestamp_us()
+        } else {
+            slot_state.timestamp_us
+        };
+
+        let reading = GameInputReading {
+            timestamp_us: ts,
+            slot: user_index,
+            packet_number: slot_state.packet_number,
+            buttons: slot_state.gamepad.buttons,
+            left_trigger: normalize_trigger(
+                slot_state.gamepad.left_trigger,
+                XINPUT_GAMEPAD_TRIGGER_THRESHOLD,
+            ),
+            right_trigger: normalize_trigger(
+                slot_state.gamepad.right_trigger,
+                XINPUT_GAMEPAD_TRIGGER_THRESHOLD,
+            ),
+            left_stick: normalize_thumbstick_circular(
+                slot_state.gamepad.thumb_lx,
+                slot_state.gamepad.thumb_ly,
+                XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE,
+            ),
+            right_stick: normalize_thumbstick_circular(
+                slot_state.gamepad.thumb_rx,
+                slot_state.gamepad.thumb_ry,
+                XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE,
+            ),
+        };
+
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "slot".to_owned(),
+            TelemetryValue::U64(u64::from(user_index)),
+        );
+        fields.insert(
+            "timestamp_us".to_owned(),
+            TelemetryValue::U64(reading.timestamp_us),
+        );
+        fields.insert(
+            "packet_number".to_owned(),
+            TelemetryValue::U64(u64::from(reading.packet_number)),
+        );
+        recorder.emit_event(
+            SubsystemDomain::Hle,
+            "hle.gameinput_reading",
+            None,
+            format!(
+                "GameInputGetCurrentReading(slot={user_index}, ts={}us, pkt={})",
+                reading.timestamp_us, reading.packet_number
+            ),
+            fields,
+        );
+        Ok(reading)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rexs_core::{HostCpuFeatures, ProvenanceMetadata, RunKind};
+    use std::sync::Arc;
+    use std::thread;
+
+    fn test_recorder() -> FlightRecorder {
+        FlightRecorder::new(ProvenanceMetadata::new(
+            "test-input",
+            "ReXS",
+            "dev",
+            HostCpuFeatures::default(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ))
+    }
+
+    #[test]
+    fn circular_deadzone_and_trigger_scaling_are_smooth_and_bounded() {
+        // Inside circular deadzone -> strictly zeroed
+        let inside = normalize_thumbstick_circular(5000, 5000, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE);
+        assert_eq!(inside, NormalizedStick::default());
+
+        // Diagonal outside deadzone preserves 45-degree symmetry and scales smoothly
+        let diag =
+            normalize_thumbstick_circular(18_000, 18_000, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE);
+        assert!(diag.magnitude > 0.0 && diag.magnitude <= 1.0);
+        assert!((diag.x - diag.y).abs() < 1e-6);
+
+        // Full deflection including i16::MIN (-32768) clamps cleanly to magnitude 1.0
+        let full_neg =
+            normalize_thumbstick_circular(i16::MIN, 0, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE);
+        assert!((full_neg.x + 1.0).abs() < 1e-6);
+        assert!((full_neg.magnitude - 1.0).abs() < 1e-6);
+
+        // Trigger threshold & full-pull scaling
+        assert_eq!(
+            normalize_trigger(
+                XINPUT_GAMEPAD_TRIGGER_THRESHOLD,
+                XINPUT_GAMEPAD_TRIGGER_THRESHOLD
+            ),
+            0.0
+        );
+        assert!((normalize_trigger(255, XINPUT_GAMEPAD_TRIGGER_THRESHOLD) - 1.0).abs() < 1e-6);
+        let half = normalize_trigger(142, XINPUT_GAMEPAD_TRIGGER_THRESHOLD);
+        assert!(half > 0.45 && half < 0.55);
+    }
+
+    #[test]
+    fn rumble_motor_clamping_handles_overflow_and_non_finite_values() {
+        let clamped_u32 = XInputVibration::from_u32_clamped(90_000, 12_345);
+        assert_eq!(clamped_u32.left_motor_speed, u16::MAX);
+        assert_eq!(clamped_u32.right_motor_speed, 12_345);
+
+        let clamped_f32 = XInputVibration::from_normalized_clamped(1.75, -0.4);
+        assert_eq!(clamped_f32.left_motor_speed, u16::MAX);
+        assert_eq!(clamped_f32.right_motor_speed, 0);
+
+        let nan_safe = XInputVibration::from_normalized_clamped(f32::NAN, f32::INFINITY);
+        assert_eq!(nan_safe.left_motor_speed, 0);
+        assert_eq!(nan_safe.right_motor_speed, 0);
+    }
+
+    #[test]
+    fn disconnected_and_out_of_range_slots_return_error_device_not_connected() {
+        let rec = test_recorder();
+        let input = InputRuntime::new();
+
+        assert!(input.is_connected(0));
+        assert!(!input.is_connected(1));
+        assert_eq!(
+            input.xinput_get_state(1, &rec),
+            Err(ERROR_DEVICE_NOT_CONNECTED)
+        );
+        assert_eq!(
+            input.xinput_get_state(4, &rec),
+            Err(ERROR_DEVICE_NOT_CONNECTED)
+        );
+        assert_eq!(
+            input.xinput_set_state(2, 1000, 1000, &rec),
+            Err(ERROR_DEVICE_NOT_CONNECTED)
+        );
+        assert_eq!(
+            input.xinput_get_capabilities(3, 0, &rec),
+            Err(ERROR_DEVICE_NOT_CONNECTED)
+        );
+
+        assert!(input.set_connected(1, true));
+        assert!(input.is_connected(1));
+        assert!(input.xinput_get_capabilities(1, 0, &rec).is_ok());
+
+        let vib = input
+            .xinput_set_state(1, 100_000, 32_768, &rec)
+            .expect("connected slot rumble");
+        assert_eq!(vib.left_motor_speed, u16::MAX);
+        assert_eq!(vib.right_motor_speed, 32_768);
+        assert_eq!(input.current_vibration(1), Ok(vib));
+
+        assert!(input.set_connected(1, false));
+        assert_eq!(
+            input.xinput_get_state(1, &rec),
+            Err(ERROR_DEVICE_NOT_CONNECTED)
+        );
+        assert_eq!(rec.snapshot(32).rows_lost, 0);
+    }
+
+    #[test]
+    fn concurrent_reads_and_updates_preserve_monotonic_packets_and_lossless_telemetry() {
+        let rec = Arc::new(test_recorder());
+        let input = Arc::new(InputRuntime::new());
+
+        let writer_input = Arc::clone(&input);
+        let writer = thread::spawn(move || {
+            for step in 1..=32u16 {
+                writer_input
+                    .push_input(
+                        0,
+                        XInputGamepad {
+                            buttons: XINPUT_GAMEPAD_A | (step & 0x000F),
+                            left_trigger: (step * 7).min(255) as u8,
+                            right_trigger: (step * 5).min(255) as u8,
+                            thumb_lx: (step as i16) * 900,
+                            thumb_ly: 0,
+                            thumb_rx: 0,
+                            thumb_ry: -(step as i16) * 800,
+                        },
+                    )
+                    .expect("slot 0 connected");
+            }
+        });
+
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let r_in = Arc::clone(&input);
+            let r_rec = Arc::clone(&rec);
+            readers.push(thread::spawn(move || {
+                let mut prev_pkt = 0u32;
+                let mut prev_ts = 0u64;
+                for _ in 0..24 {
+                    let st = r_in.xinput_get_state(0, &r_rec).expect("slot 0 state");
+                    assert!(st.packet_number >= prev_pkt);
+                    prev_pkt = st.packet_number;
+
+                    let gi = r_in
+                        .game_input_get_current_reading(0, &r_rec)
+                        .expect("slot 0 gameinput");
+                    assert!(gi.timestamp_us >= prev_ts);
+                    assert!(gi.left_stick.magnitude >= 0.0 && gi.left_stick.magnitude <= 1.0);
+                    assert!(gi.right_stick.magnitude >= 0.0 && gi.right_stick.magnitude <= 1.0);
+                    assert!(gi.left_trigger >= 0.0 && gi.left_trigger <= 1.0);
+                    assert!(gi.right_trigger >= 0.0 && gi.right_trigger <= 1.0);
+                    prev_ts = gi.timestamp_us;
+                }
+            }));
+        }
+
+        writer.join().expect("writer join");
+        for r in readers {
+            r.join().expect("reader join");
+        }
+
+        let snap = rec.snapshot(64);
+        assert_eq!(snap.rows_lost, 0);
+        assert_eq!(snap.hle.import_calls_handled, 192);
+    }
+}
