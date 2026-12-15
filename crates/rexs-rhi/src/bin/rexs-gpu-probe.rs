@@ -6,18 +6,20 @@ use rexs_core::{
     FlightRecorder, HostCpuFeatures, ProvenanceMetadata, RunKind, SubsystemDomain, TelemetryValue,
 };
 use rexs_rhi::{
-    build_oracle_clear_color, build_oracle_gradient_triangle, compute_ssim_rgba8, diff_rgba8,
-    downscale_rgba8_box_4x, encode_png_rgba8, enumerate_d3d12_adapters, enumerate_vulkan_adapters,
+    build_oracle_clear_color, build_oracle_gradient_triangle, compute_ssim_rgba8,
+    detect_host_session_hint, diff_rgba8, downscale_rgba8_box_4x, encode_png_rgba8,
+    enumerate_d3d12_adapters, enumerate_vulkan_adapters, enumerate_vulkan_instance_extensions,
     execute_rdna2_3d_graphics, execute_rdna2_4k_rtoff, execute_rdna2_4k_rton,
     execute_rdna2_compute_alu, execute_rdna2_compute_loop, execute_rdna2_expanded_tex_branch,
-    execute_rdna2_rayquery_triangle, execute_rdna2_ubo_compute, probe_display_capabilities,
-    probe_host_wsi, AdaptiveBudgetConfig, AdaptiveVramController, AllocatorConfig,
-    CommandQueueDesc, CommandQueueKind, D3D12Device, ExternalVulkanPressure, GpuResourceAllocator,
-    GraphicsDevice, MemoryGrowthWatchdog, MemorySample, Parity4kRunResult, PresentMode,
-    PressureLevel, ReferenceRhiDevice, SwapchainBridge, SwapchainColorFormat, SwapchainConfig,
-    SwapchainState, VendorDriverProfile, VulkanDevice, VulkanPlacedBlock, VulkanStreamingConfig,
-    VulkanStreamingEngine, WatchdogConfig, WatchdogVerdict, DEFAULT_REUSE_CACHE_CEILING_BYTES,
-    M4_3D_HEIGHT, M4_3D_WIDTH, M4_4K_HEIGHT, M4_4K_WIDTH, ORACLE_TARGET_SIZE,
+    execute_rdna2_rayquery_triangle, execute_rdna2_ubo_compute, negotiate_wsi_extensions,
+    probe_display_capabilities, probe_host_wsi, run_resize_smoke, AdaptiveBudgetConfig,
+    AdaptiveVramController, AllocatorConfig, CommandQueueDesc, CommandQueueKind, D3D12Device,
+    ExternalVulkanPressure, GpuResourceAllocator, GraphicsDevice, MemoryGrowthWatchdog,
+    MemorySample, Parity4kRunResult, PresentMode, PressureLevel, ReferenceRhiDevice,
+    SwapchainBridge, SwapchainColorFormat, SwapchainConfig, SwapchainState, VendorDriverProfile,
+    VulkanDevice, VulkanPlacedBlock, VulkanStreamingConfig, VulkanStreamingEngine, WatchdogConfig,
+    WatchdogVerdict, WsiPlatform, WsiSessionHint, DEFAULT_REUSE_CACHE_CEILING_BYTES, M4_3D_HEIGHT,
+    M4_3D_WIDTH, M4_4K_HEIGHT, M4_4K_WIDTH, ORACLE_TARGET_SIZE,
 };
 use rexs_shader::{
     build_rdna2_ubo_compute_program, compile_m4_3d_fragment_shader, compile_m4_3d_vertex_shader,
@@ -47,6 +49,7 @@ enum ProbeMode {
     M4Parity4k,
     M5Soak,
     M5Soak30Min,
+    Wsi,
 }
 
 fn default_trace_path(mode: ProbeMode) -> PathBuf {
@@ -61,6 +64,7 @@ fn default_trace_path(mode: ProbeMode) -> PathBuf {
         ProbeMode::M4Parity4k => "progress/traces/m4-4k-parity-hardware.json",
         ProbeMode::M5Soak => "progress/traces/m5-soak-abba-hardware.json",
         ProbeMode::M5Soak30Min => "progress/traces/m5-30min-soak-hardware.json",
+        ProbeMode::Wsi => "progress/traces/wsi-probe.json",
     };
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     manifest_dir
@@ -143,6 +147,10 @@ fn main() -> ExitCode {
                 mode = ProbeMode::M5Soak30Min;
                 i += 1;
             }
+            "--wsi-probe" => {
+                mode = ProbeMode::Wsi;
+                i += 1;
+            }
             "--duration-secs" if i + 1 < args.len() => {
                 match args[i + 1].parse::<u64>() {
                     Ok(v) => duration_secs = v,
@@ -183,7 +191,7 @@ fn main() -> ExitCode {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: rexs-gpu-probe [--m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m5-soak | --m5-30min-soak] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]"
+                    "Usage: rexs-gpu-probe [--m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m5-soak | --m5-30min-soak | --wsi-probe] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -207,6 +215,7 @@ fn main() -> ExitCode {
         ProbeMode::M5Soak30Min => {
             return run_m5_30min_soak_probe(out_path, duration_secs, sample_interval_secs, cycles);
         }
+        ProbeMode::Wsi => return run_wsi_probe(out_path),
         ProbeMode::M2Bringup => {}
     }
 
@@ -3519,6 +3528,168 @@ fn run_m4_shader_expanded_probe(out_path: PathBuf) -> ExitCode {
         snap.event_count
     );
     ExitCode::SUCCESS
+}
+
+/// `--wsi-probe`: host WSI session/extension inspection plus a scripted rapid-resize smoke run.
+/// Needs no display server; with no Vulkan device it falls back to the headless path.
+fn run_wsi_probe(out_path: PathBuf) -> ExitCode {
+    let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+        "wsi-probe",
+        "ReXS",
+        "wsi-probe-live",
+        HostCpuFeatures {
+            sse4_2: true,
+            avx: true,
+            avx2: true,
+            xsave: true,
+            sse4a_supported: false,
+            clzero_supported: false,
+        },
+        false,
+        RunKind::LiveHardware,
+    ));
+
+    let env_or_unset = |k: &str| env::var(k).unwrap_or_default();
+    let session = (
+        env_or_unset("XDG_SESSION_TYPE"),
+        env_or_unset("WAYLAND_DISPLAY"),
+        env_or_unset("DISPLAY"),
+    );
+    println!(
+        "[wsi] session: XDG_SESSION_TYPE=`{}` WAYLAND_DISPLAY=`{}` DISPLAY=`{}` hint={:?}",
+        session.0,
+        session.1,
+        session.2,
+        detect_host_session_hint()
+    );
+
+    let vk_dev = VulkanDevice::new_best_hardware(Some(&recorder)).ok();
+    let inst_exts = enumerate_vulkan_instance_extensions().unwrap_or_default();
+    let wsi_exts: Vec<&String> = inst_exts
+        .iter()
+        .filter(|e| {
+            e.contains("surface") || e.contains("swapchain_colorspace") || e.contains("display")
+        })
+        .collect();
+    println!("[wsi] host Vulkan WSI instance extensions: {wsi_exts:?}");
+
+    let host = probe_host_wsi(vk_dev.as_ref());
+    println!(
+        "[wsi] negotiated platform={} fallback_used={} instance={:?} device={:?}",
+        host.platform.as_str(),
+        host.fallback_used,
+        host.instance_extensions,
+        host.device_extensions
+    );
+
+    // Headless CI fallback: no extensions and no display must negotiate `Headless`.
+    let headless = negotiate_wsi_extensions(&[], false, false, WsiSessionHint::Headless);
+    let mut ok = headless.platform == WsiPlatform::Headless;
+    println!("[wsi] headless fallback negotiates headless: {ok}");
+
+    let profile = match vk_dev.as_ref() {
+        Some(dev) => {
+            let info = dev.adapter_info();
+            VendorDriverProfile::from_adapter(info.vendor_id, &info.device_name)
+        }
+        None => VendorDriverProfile::from_adapter(0, "headless"),
+    };
+
+    let mut platforms = vec![host.platform];
+    if host.platform != WsiPlatform::Headless {
+        platforms.push(WsiPlatform::Headless);
+    }
+    let mut runs = String::new();
+    for platform in platforms {
+        for scale_milli in [1250u32, 1500] {
+            let report = match run_resize_smoke(platform, profile, scale_milli, Some(&recorder)) {
+                Ok(r) => r,
+                Err(err) => {
+                    eprintln!(
+                        "[wsi] resize smoke error on {} @{scale_milli}: {err}",
+                        platform.as_str()
+                    );
+                    return ExitCode::FAILURE;
+                }
+            };
+            let passed = report.passed();
+            ok &= passed;
+            println!(
+                "[wsi] resize {} scale={:.2}x: {} ({} recreates, {} swapchain resizes, final physical {}x{})",
+                platform.as_str(),
+                f64::from(scale_milli) / 1000.0,
+                if passed { "PASS" } else { "FAIL" },
+                report.recreate_count,
+                report.swapchain_resizes,
+                report.final_physical_extent.0,
+                report.final_physical_extent.1
+            );
+            for (name, check_ok) in report.checks.iter().filter(|(_, c)| !*c) {
+                eprintln!("[wsi]   FAILED check: {name} ({check_ok})");
+            }
+            if !runs.is_empty() {
+                runs.push_str(",\n");
+            }
+            let _ = write!(
+                runs,
+                "    {{\"platform\": \"{}\", \"scale_milli\": {}, \"passed\": {}, \"recreate_count\": {}, \"swapchain_resizes\": {}, \"final_physical_width\": {}, \"final_physical_height\": {}}}",
+                platform.as_str(),
+                scale_milli,
+                passed,
+                report.recreate_count,
+                report.swapchain_resizes,
+                report.final_physical_extent.0,
+                report.final_physical_extent.1
+            );
+        }
+    }
+
+    let snap = recorder.snapshot(64);
+    ok &= snap.is_lossless();
+    let ext_json = |list: &[&str]| {
+        list.iter()
+            .map(|e| format!("\"{}\"", escape_json(e)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let host_ext_json = wsi_exts
+        .iter()
+        .map(|e| format!("\"{}\"", escape_json(e)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let json = format!(
+        "{{\n  \"trace_id\": \"wsi-probe\",\n  \"passed\": {ok},\n  \"rows_lost\": {},\n  \"session\": {{\"xdg_session_type\": \"{}\", \"wayland_display\": \"{}\", \"display\": \"{}\"}},\n  \"host_wsi_instance_extensions\": [{host_ext_json}],\n  \"negotiated\": {{\"platform\": \"{}\", \"fallback_used\": {}, \"instance_extensions\": [{}], \"device_extensions\": [{}]}},\n  \"headless_fallback_ok\": {},\n  \"resize_runs\": [\n{runs}\n  ]\n}}\n",
+        snap.rows_lost,
+        escape_json(&session.0),
+        escape_json(&session.1),
+        escape_json(&session.2),
+        host.platform.as_str(),
+        host.fallback_used,
+        ext_json(&host.instance_extensions),
+        ext_json(&host.device_extensions),
+        headless.platform == WsiPlatform::Headless,
+    );
+    if let Some(parent) = out_path.parent() {
+        if let Err(err) = fs::create_dir_all(parent) {
+            eprintln!("Failed to create trace directory: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Err(err) = fs::write(&out_path, json) {
+        eprintln!("Failed to write {}: {err}", out_path.display());
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "[wsi] {} wrote {} (rows_lost={})",
+        if ok { "PASS" } else { "FAIL" },
+        out_path.display(),
+        snap.rows_lost
+    );
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 fn run_m4_shader_loops_probe(out_path: PathBuf) -> ExitCode {
