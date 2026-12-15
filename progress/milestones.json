@@ -207,10 +207,10 @@
         },
         {
           "id": "M5-G2",
-          "label": "Indirect Draws, Compute Dispatches & Descriptor Binding",
-          "status": "pending",
-          "acceptance_criteria": "Translates indirect draw/dispatch arguments, 128 B push-constant + BDA spilling, and bindless descriptor tables cleanly.",
-          "evidence": "Direct DrawIndexed & DispatchCompute verified via cmd_translate.rs; indirect draw/dispatch pre-clamping and BDA root spilling planned next."
+          "label": "Indirect Draws, Compute Dispatches & Multi-Pass RenderGraph",
+          "status": "in_progress",
+          "acceptance_criteria": "Translates multi-pass render graphs, indirect draw/dispatch arguments, 128 B push-constant + BDA spilling, and bindless descriptor tables cleanly.",
+          "evidence": "Implemented declarative RenderGraph + Vulkan 1.4 Sync2 barriers (crates/rexs-rhi/src/render_graph.rs) and DrawIndexedIndirect translation (cmd_translate.rs); verified live on RTX 4060 Ti via rexs-gpu-probe --m5-render-graph (Compute indirect-args -> 512x512 D32_SFLOAT shadow map -> 1280x720 lit 3D via 2x vkCmdDrawIndexedIndirect, 8->7 barriers coalesced, SSIM=0.999971, 4.56x shadow contrast, 0 depth inversions, 408 us GPU, rows_lost == 0 -> progress/traces/m5-render-graph-hardware.json). Indirect pre-clamping and 128 B push-constant + BDA root spilling remain upcoming."
         }
       ]
     },

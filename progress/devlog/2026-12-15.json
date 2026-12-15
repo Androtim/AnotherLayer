@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "date": "2026-12-15",
-  "title": "Day 1: 10-Stage Roadmap Aligned (4/10 Done) — Entry #12 Input/Audio Mixer & GPU Command-Buffer Translation on RTX 4060 Ti",
-  "plain_title": "Day 1: 4 of 10 stages complete — Entry #12 controller input, 48 kHz audio mixer & live GPU command-buffer translator on RTX 4060 Ti + Linux AMD RX 6600 verification",
+  "title": "Day 1: 10-Stage Roadmap Aligned (4/10 Done) — Entry #13 Multi-Pass RenderGraph, 2-Pass Shadow Mapping & Indirect Draws on RTX 4060 Ti",
+  "plain_title": "Day 1: 4 of 10 stages complete — Entry #13 multi-pass RenderGraph, real 2-pass shadow mapping & indirect draws on RTX 4060 Ti + Linux AMD RX 6600 verification",
   "stage": "M4 & M5 In Progress",
   "brand": "ReXS",
-  "summary": "Completed stages M0–M3 (4 of 10) and advanced Stage 5 (M4: Input & Audio Mixing) plus Stage 6 (M5: GPU Command-Buffer Translation) through Entry #12: shipped thread-safe 4-slot XInput/GameInput InputRuntime (circular deadzone, trigger scaling, u16::MAX rumble clamp, ERROR_DEVICE_NOT_CONNECTED=1167, rows_lost == 0), upgraded audio_apu.rs with lock-free 48 kHz stereo float32 AudioMixerEngine (multi-voice additive mixing, pan/gain, 0.85 C1 soft-clipping limiter, underrun/overrun tracking, RMS/bit-exact DSP tests), and built GuestCommandList -> Vulkan 1.4 translator + barrier state tracker & coalescer (crates/rexs-rhi/src/cmd_translate.rs), verified live on RTX 4060 Ti via rexs-e2e --cmd-translate (3 DrawIndexed + 1 DispatchCompute, 10->8 barriers coalesced in 2 batches, SSIM=0.999908, 0 depth inversions, 64/64 compute exact, 280 us GPU, rows_lost == 0). Also integrated @arthurvanl's Linux AMD Radeon RX 6600 (Mesa RADV, Vulkan 1.4.363) PRs #8–#14.",
-  "plain_summary": "Today we aligned the public roadmap to 10 transparent stages (4 of 10 done) and landed Entry #12: we added a thread-safe 4-slot controller input layer, upgraded our audio engine with a real-time 48 kHz stereo mixer and soft-clipping limiter, and built our first live GPU command-buffer translator and barrier optimizer—verified directly on our Windows RTX 4060 Ti at 99.99% visual accuracy with zero lost telemetry rows—alongside @arthurvanl's full Linux AMD RX 6600 (Mesa RADV) hardware verification.",
+  "summary": "Completed stages M0–M3 (4 of 10) and advanced Stage 5 (M4) plus Stage 6 (M5: Multi-Pass RenderGraph, Shadow Mapping & Indirect Draws) through Entry #13: built declarative RenderGraph planner (crates/rexs-rhi/src/render_graph.rs) with topological sort, cycle rejection, and Vulkan 1.4 Synchronization2 barrier coalescing, extended cmd_translate.rs with DrawIndexedIndirect validation/translation, and verified a live 3-pass pipeline on RTX 4060 Ti via rexs-gpu-probe --m5-render-graph (RDNA2 Compute indirect-args -> 512x512 D32_SFLOAT shadow map -> 1280x720 lit 3D via 2x vkCmdDrawIndexedIndirect, 8->7 coalesced Sync2 barriers, SSIM=0.999971, 4.56x shadow contrast across 9,173 shadowed vs 257,132 lit pixels, 0 depth inversions, 408 us GPU, rows_lost == 0), alongside @arthurvanl's Linux AMD RX 6600 Mesa RADV verification (PRs #8–#14, #16–#17).",
+  "plain_summary": "Today we aligned the public roadmap to 10 transparent stages (4 of 10 done) and landed Entry #13: we built our automatic multi-pass RenderGraph planner with Synchronization2 barrier optimization, added GPU-driven indirect draw calls, and verified a live 3-pass compute-to-shadow-to-3D scene on our Windows RTX 4060 Ti at 99.997% visual accuracy with a crisp 4.56x cast-shadow contrast ratio and zero lost telemetry rows — alongside @arthurvanl's Linux AMD RX 6600 (Mesa RADV) verification.",
   "highlights": [
     "Set up a brand-new project from zero with automatic safety checks on Windows and Linux and an encrypted private backup.",
     "Built the program loader and CPU translator so standard Intel and AMD PCs can run console code without crashing.",
@@ -25,10 +25,11 @@
     "Added RDNA2 uniform constant buffers (s_buffer_load_dword / dwordx4), bindless texture array indexing (RuntimeDescriptorArray / ShaderNonUniform), a full Khronos SPIR-V opcode self-audit test, and an atomic SHA-256 local on-disk shader cache — verified live on RTX 4060 Ti with two dynamic UBO parameter sets (0 differing floats, exact SHA-256 match, 2.11x warm disk speedup) plus @arthurvanl's PR #9 quad-opcode fix.",
     "United all 8 workspace crates (rexs-core, rexs-loader, rexs-runtime, rexs-hle, rexs-shader, rexs-rhi, rexs-bench, xtask) in rexs-e2e: 4-thread W^X PE64 guest execution (CLZERO rewritten, OS SEH, static TLS) -> sandboxed XAsync VFS asset streaming -> local RXSC shader cache -> 3 live 1280x720 D32_SFLOAT frames on RTX 4060 Ti (SSIM 0.999908–0.999910, 0 depth inversions, 4 cache hits, Watchdog Healthy, rows_lost == 0).",
     "First full Linux Wayland + AMD Radeon RX 6600 (Mesa RADV, Vulkan 1.4.363) hardware verification by @arthurvanl: 4K RT ON passed at SSIM = 1.000000, 30-minute endurance soak passed with 6/6 recoveries (+0.0285 MiB/min Healthy OLS slope), vendor_align = 4096 B, plus non-Windows probe fixes (PRs #8, #10, #14), quad & RDNA2 math opcode fixes (PRs #9, #13), XG BC5/BC7 & 3D mip tests (PR #11), and --wsi-probe rapid-resize test (PR #12).",
-    "Entry #12 (Stage 5 Input & Audio Mixer + Stage 6 GPU Command-Buffer Translation): added 4-slot XInput/GameInput controller runtime with circular deadzone & rumble clamping, lock-free 48 kHz stereo float32 PCM audio mixer with C1 soft-clipping limiter, and GuestCommandList -> Vulkan 1.4 translator with barrier coalescing — verified live on RTX 4060 Ti (3 DrawIndexed + 1 DispatchCompute, 10->8 barriers coalesced, SSIM=0.999908, 0 depth inversions, 64/64 compute exact, 280 us GPU, rows_lost == 0)."
+    "Entry #12 (Stage 5 Input & Audio Mixer + Stage 6 GPU Command-Buffer Translation): added 4-slot XInput/GameInput controller runtime with circular deadzone & rumble clamping, lock-free 48 kHz stereo float32 PCM audio mixer with C1 soft-clipping limiter, and GuestCommandList -> Vulkan 1.4 translator with barrier coalescing — verified live on RTX 4060 Ti (3 DrawIndexed + 1 DispatchCompute, 10->8 barriers coalesced, SSIM=0.999908, 0 depth inversions, 64/64 compute exact, 280 us GPU, rows_lost == 0).",
+    "Entry #13 (Stage 6 Multi-Pass RenderGraph, 2-Pass Shadow Mapping & GPU Indirect Draws): built declarative RenderGraph planner (topological ordering, cycle rejection, Vulkan 1.4 Synchronization2 barrier coalescing) + DrawIndexedIndirect support and verified a live 3-pass Compute->Shadow->3D pipeline on RTX 4060 Ti (512x512 D32_SFLOAT shadow map -> 1280x720 lit 3D via 2x vkCmdDrawIndexedIndirect, SSIM=0.999971, 4.56x shadow contrast, 0 inversions, 408 us GPU, rows_lost == 0), alongside @arthurvanl's PRs #16-#17 (Wave64 subgroup range & VALU parity)."
   ],
   "plain_next_focus": [
-    "Complete remaining Stage 5 (M4) OS audio output sink, video frame decoding, and Win64/GDK shims alongside Stage 6 (M5) hardware PM4 packet parsing, indirect draw pre-clamping, and root-signature/BDA spilling."
+    "Complete remaining Stage 5 (M4) OS audio output sink, video frame decoding, and Win64/GDK shims alongside Stage 6 (M5) hardware PM4 packet parsing, indirect draw pre-clamping, and 128 B push-constant + BDA spilling."
   ],
   "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"],
   "commits": [
@@ -251,9 +252,19 @@
       "title": "Entry #12: Engineering Notebook 4 MiB Dedicated PDF Cap (1 MiB General Cap Preserved)",
       "detail": "Updated xtask/src/main.rs with a dedicated 4 MiB (4,194,304 B) cap strictly for docs/ENGINEERING_NOTEBOOK.pdf while keeping the strict 1 MiB (1,048,576 B) cap for all other repository files (verified by unit tests), and appended Entry #12 with crisp vector SVG diagrams.",
       "artifact": "docs/ENGINEERING_NOTEBOOK.md"
+    },
+    {
+      "subsystem": "RHI",
+      "title": "Entry #13: Declarative Multi-Pass RenderGraph, 2-Pass Shadow Map, Sync2 Barriers & Indirect Draws",
+      "detail": "Implemented crates/rexs-rhi/src/render_graph.rs (RenderGraph topological sort, cycle detection, hazard barrier coalescing, Vulkan 1.4 Synchronization2 VkDependencyInfo emitter, and 3-pass live pipeline), extended cmd_translate.rs with DrawIndexedIndirect validation/translation, and compiled 3 new RDNA2 shaders (compute indirect-args generator, depth-only shadow VS, shadow-sampling lit FS) in rexs-shader. Verified live on RTX 4060 Ti via rexs-gpu-probe --m5-render-graph: 8->7 coalesced Sync2 barriers, 512x512 D32_SFLOAT shadow map -> 1280x720 lit 3D via 2x vkCmdDrawIndexedIndirect, SSIM=0.999971, 4.56x shadow contrast (9,173 shadow px @ 46.2 luma vs 257,132 lit px @ 210.8 luma), 0 depth inversions, 408 us GPU, rows_lost == 0.",
+      "artifact": "progress/traces/m5-render-graph-hardware.json"
     }
   ],
   "verified": [
+    {
+      "command": "cargo +1.98.1-x86_64-pc-windows-gnu run --release -p rexs-rhi --bin rexs-gpu-probe -- --m5-render-graph",
+      "result": "PASS on NVIDIA GeForce RTX 4060 Ti (3-pass RenderGraph: RDNA2 Compute indirect-args -> 512x512 D32_SFLOAT shadow map -> 1280x720 lit 3D via 2x vkCmdDrawIndexedIndirect; 8->7 Sync2 barriers coalesced; SSIM=0.999971, max_ch=1, 0 depth inversions, 9,173 shadow px 46.2 luma vs 257,132 lit px 210.8 luma = 4.56x contrast, 408 us GPU, rows_lost == 0 -> progress/traces/m5-render-graph-hardware.json)"
+    },
     {
       "command": "cargo +1.98.1-x86_64-pc-windows-gnu run -p rexs-runtime --bin rexs-e2e -- --cmd-translate",
       "result": "PASS on NVIDIA GeForce RTX 4060 Ti (GuestCommandList -> Vulkan 1.4: 3 DrawIndexed + 1 RDNA2 UBO DispatchCompute; 10->8 barriers coalesced in 2 batches, 0 validation errors; SSIM=0.999908, 0 depth inversions, 64/64 compute f32 bit-exact, 61,440 B saved by 4 KiB pool, 280 us GPU, SHA-256 3a608f6a...1c89, rows_lost == 0 -> progress/traces/m5-cmd-translate-hardware.json)"
@@ -336,7 +347,7 @@
     }
   ],
   "open_blockers": [
-    "Stage M4 (System APIs, Files, Audio & Input) & Stage M5 (GPU Command Buffer & Draw Translation) in progress: controller input, 48 kHz stereo PCM mixer, sandboxed async VFS, 4-thread W^X PE64 execution, and GuestCommandList->Vulkan 1.4 translation pass; live OS audio sink, frame-accurate video decoding, hardware PM4 packet decoding, indirect draw pre-clamping, and remaining GDK shims remain upcoming."
+    "Stage M4 (System APIs, Files, Audio & Input) & Stage M5 (GPU Command Buffer & Draw Translation) in progress: controller input, 48 kHz stereo PCM mixer, sandboxed async VFS, 4-thread W^X PE64 execution, GuestCommandList->Vulkan 1.4 translation, and multi-pass RenderGraph + 2-pass shadow mapping + vkCmdDrawIndexedIndirect pass; live OS audio sink, frame-accurate video decoding, hardware PM4 packet decoding, indirect draw pre-clamping, 128 B push-constant + BDA spilling, and remaining GDK shims remain upcoming."
   ],
   "next_day_focus": [
     "Finish Stage M4 OS audio output sink, video frame decoding, and remaining Win64/GDK shims, and expand Stage M5 with PM4 packet parsing, indirect draw/dispatch pre-clamping, and 128 B push-constant + BDA spilling."

@@ -822,6 +822,72 @@ Raw console GPU command streams issue explicit transitions, render passes, pipel
 
 ---
 
+## Entry #13 — 2026-12-15: Stage 6 Multi-Pass Render Graph, 2-Pass Shadow Mapping & GPU Indirect Draws (`M5`, Block F)
+
+### Why We Built This
+Real 3D scenes do not render in a single isolated pass. Lighting a scene with cast shadows requires the GPU to run **multiple connected passes in strict dependency order**: first generating draw commands in a compute pass, then rendering the scene from the light's viewpoint into a depth-only **shadow map**, and finally rendering the main camera view while sampling that shadow map and reading the GPU-generated indirect draw arguments. If even one pipeline barrier or image layout transition is missing or misordered, the main pass reads stale or uninitialized memory—producing corrupted geometry or missing shadows.
+
+In plain terms, our new **Render Graph** (`crates/rexs-rhi/src/render_graph.rs`) acts like an automatic air-traffic controller for GPU passes: each pass declares which buffers or textures it reads and writes, the graph automatically sorts passes into a safe execution order (rejecting circular loops), merges redundant transitions, and emits exact **Vulkan 1.4 Synchronization2** barriers (`VkDependencyInfo`, `VkBufferMemoryBarrier2`, `VkImageMemoryBarrier2`) before every pass [4]. Meanwhile, **@arthurvanl** also landed Wave64 subgroup size range reporting (`PR #16`) and `--m4-valu-parity` (`rsq`/`sqrt`/`min`/`max`/`fma`, `PR #17`) on Linux AMD RX 6600 (`Mesa RADV`, Vulkan `1.4.363`) [3, 10].
+
+### 13.1 Declarative Render Graph & `DrawIndexedIndirect` Command Translation
+1. **Typed Transient Resources & Topological Planner (`crates/rexs-rhi/src/render_graph.rs`):**
+   - Models typed transient GPU resources (`Buffer`, `DepthImage`, `ColorImage`) with fine-grained `GraphAccessState` states (`Undefined`, `ComputeWrite`, `IndirectRead`, `DepthAttachmentWrite`, `FragmentShaderRead`, `ColorAttachmentWrite`, `TransferSrc`).
+   - Infers Read-After-Write (`RAW`), Write-After-Write (`WAW`), and Write-After-Read (`WAR`) hazards plus explicit pass dependencies, sorts passes deterministically via Kahn's topological sort (even when passes are registered out of order), rejects dependency cycles and incompatible resource/access pairings, and coalesces duplicate or redundant read-only transitions before emitting exact `VkDependencyInfo` Synchronization2 barriers (`ComputeWrite → IndirectRead`, `DepthAttachmentWrite → FragmentShaderRead`, `ColorAttachmentWrite → TransferSrc`).
+2. **Command-Buffer Indirect Draw Support (`crates/rexs-rhi/src/cmd_translate.rs`):**
+   - Extended `GuestCommandList` and `LoweredCommand` with `GuestBufferRole::IndirectArgs`, `GuestResourceState::IndirectBuffer` (`VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT` / `VK_ACCESS_INDIRECT_COMMAND_READ_BIT`), and `GuestCommand::DrawIndexedIndirect` (`vkCmdDrawIndexedIndirect`), enforcing active render-pass state, indirect barrier checks, 4-byte alignment, and buffer-size bounds before Vulkan emission.
+
+<svg viewBox="0 0 820 220" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="M5 3-pass RenderGraph: Compute indirect args, Shadow-map depth pass, and Lit 3D indirect pass">
+  <rect x="0" y="0" width="820" height="220" rx="8" fill="#fff" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="18" y="22" font-family="sans-serif" font-size="12" font-weight="700" fill="#0f172a">M5 Multi-Pass RenderGraph: Compute Indirect-Args -&gt; 512x512 Shadow Map -&gt; 1280x720 Lit 3D Indirect Pass</text>
+  <rect x="18" y="38" width="176" height="82" rx="5" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.3"/>
+  <text x="106" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#1e3a8a">Pass 0: Compute Indirect</text>
+  <text x="106" y="71" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#1e40af">RDNA2 v_add_nc_u32 (217w)</text>
+  <text x="106" y="85" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#1e40af">Writes 2x IndirectArgs</text>
+  <text x="106" y="99" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#1e40af">idx=216 &amp; idx=24 (40 B)</text>
+  <text x="106" y="113" text-anchor="middle" font-family="monospace" font-size="9" fill="#2563eb">State: ComputeWrite</text>
+  <line x1="194" y1="79" x2="215" y2="79" stroke="#475569" stroke-width="1.5"/>
+  <polygon points="215,75 222,79 215,83" fill="#475569"/>
+  <rect x="222" y="38" width="176" height="82" rx="5" fill="#fff7ed" stroke="#ea580c" stroke-width="1.3"/>
+  <text x="310" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#7c2d12">Pass 1: Shadow Depth</text>
+  <text x="310" y="71" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#9a3412">512x512 D32_SFLOAT</text>
+  <text x="310" y="85" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#9a3412">RDNA2 VS (164w), 0 color</text>
+  <text x="310" y="99" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#9a3412">Light Ortho Occluder</text>
+  <text x="310" y="113" text-anchor="middle" font-family="monospace" font-size="9" fill="#c2410c">DepthAttachmentWrite</text>
+  <line x1="398" y1="79" x2="419" y2="79" stroke="#475569" stroke-width="1.5"/>
+  <polygon points="419,75 426,79 419,83" fill="#475569"/>
+  <rect x="426" y="38" width="186" height="82" rx="5" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.3"/>
+  <text x="519" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#14532d">Sync2 Barriers (8-&gt;7)</text>
+  <text x="519" y="71" text-anchor="middle" font-family="monospace" font-size="9" fill="#166534">ComputeWrite -&gt; IndirectRead</text>
+  <text x="519" y="85" text-anchor="middle" font-family="monospace" font-size="9" fill="#166534">DepthWrite -&gt; FragShaderRead</text>
+  <text x="519" y="99" text-anchor="middle" font-family="monospace" font-size="9" fill="#166534">1 duplicate read coalesced</text>
+  <text x="519" y="113" text-anchor="middle" font-family="monospace" font-size="9" fill="#15803d">vkCmdPipelineBarrier2</text>
+  <line x1="612" y1="79" x2="633" y2="79" stroke="#475569" stroke-width="1.5"/>
+  <polygon points="633,75 640,79 633,83" fill="#475569"/>
+  <rect x="640" y="38" width="162" height="82" rx="5" fill="#ecfeff" stroke="#0891b2" stroke-width="1.3"/>
+  <text x="721" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#164e63">Pass 2: Main Lit 3D</text>
+  <text x="721" y="71" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#155e75">1280x720 RGBA8 + D32</text>
+  <text x="721" y="85" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#155e75">2x CmdDrawIndexedIndirect</text>
+  <text x="721" y="99" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#155e75">FS Samples Shadow (309w)</text>
+  <text x="721" y="113" text-anchor="middle" font-family="monospace" font-size="9" fill="#0e7490">ColorWrite -&gt; TransferSrc</text>
+  <rect x="18" y="134" width="784" height="70" rx="5" fill="#faf5ff" stroke="#9333ea" stroke-width="1.2"/>
+  <text x="410" y="153" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#581c87">Live RTX 4060 Ti Verification (rexs-gpu-probe --m5-render-graph -&gt; progress/traces/m5-render-graph-hardware.json)</text>
+  <text x="410" y="171" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#6b21a8">SSIM = 0.999971 | max_ch = 1 | 0 depth inversions | 9,173 shadow px (46.2 luma) vs 257,132 lit px (210.8 luma) = 4.56x contrast</text>
+  <text x="410" y="189" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#6b21a8">2x 1.76 MiB HOST_CACHED readbacks (0 cap hits) | 408 us GPU | GPU FNV-1a 0x4f07fad8420bb64b | rows_lost = 0</text>
+</svg>
+
+### 13.2 Live 3-Pass RTX 4060 Ti Results (`rexs-gpu-probe --m5-render-graph`)
+
+| Pass / Verification Metric | Observed Live Hardware Result (`RTX 4060 Ti`, Vulkan `1.4.357`) |
+| :--- | :--- |
+| **RenderGraph Planner & Sync2 Barriers** | **`3` passes** topologically scheduled · **`8` raw → `7` emitted (`1` coalesced)** via `vkCmdPipelineBarrier2` (`VkDependencyInfo`) |
+| **Pass 0: Compute Indirect-Args (`RDNA2`)** | `m5_rdna2_indirect_gen_compute` (`4` insns → `217` SPIR-V 1.5 words): computed `[216, 1, 0, 0, 0]` &amp; `[24, 1, 216, 0, 0]` in GPU SSBO (`ComputeWrite → IndirectRead`) |
+| **Pass 1: Shadow-Map Depth Pass** | **`512×512` `VK_FORMAT_D32_SFLOAT`** (`m5_rdna2_shadow_depth_vertex`, `164` SPIR-V words, `0` color attachments) → `DepthAttachmentWrite → FragmentShaderRead` |
+| **Pass 2: Main Lit 3D Indirect Pass** | **`1280×720` `RGBA8` + `D32_SFLOAT`** via **`2× vkCmdDrawIndexedIndirect`** (`m4_rdna2_3d_vertex` `268w` + `m5_rdna2_shadow_lit_fragment` `309w`) |
+| **Visual Parity & Shadow Contrast Proof** | **`SSIM = 0.999971`** · `max_channel_diff = 1` · **`0` depth inversions** · **`9,173` shadowed pixels (`46.2` luma) vs `257,132` lit ground pixels (`210.8` luma) = `4.56×` contrast** |
+| **Readback & Lossless Telemetry** | `2 × 1,843,200 B` `HOST_CACHED` chunks (`0` cap hits) · **`408 µs` GPU** · `rows_lost = 0` (`progress/traces/m5-render-graph-hardware.json`) [10] |
+
+---
+
 ## Specifications, Citations & Credits
 
 ### Technical Specifications & Legal References
@@ -835,11 +901,11 @@ Raw console GPU command streams issue explicit transitions, render passes, pipel
 - **[7] Microsoft Corporation.** *Microsoft GDK & Win32 Public Developer Documentation* — Xbox Graphics Texture Layout (`XG` / `XGCreateTextureComputer`), Audio Hardware Acceleration (`AcpHal` / `xapu` / `chad`), `XAudio2`, `XInput` (`XInputGetState`, `XInputSetState`, `XInputGetCapabilities`), `GameInput`, and console media lifecycle interfaces.
 - **[8] Advanced Micro Devices (AMD).** *AMD FidelityFX SDK Open-Source Loader Contract* — `ffxCreateContext`, `ffxDestroyContext`, `ffxQuery`, `ffxDispatch`, quality modes, and Halton jitter guidance. `gpuopen.com/manuals/fidelityfx_sdk/`
 - **[9] European Union & French Republic.** *EU Directive 2009/24/EC (Article 6 — Software Interoperability)*; *French Law No. 2004-575 (LCEN Art. 6-III-2)*; and *General Data Protection Regulation (GDPR)*.
-- **[10] ReXS Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #12, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, and `m5-cmd-translate-hardware.json`).
+- **[10] ReXS Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #13, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, and `m5-render-graph-hardware.json`).
 
 ### Credits & Acknowledgments
 
 - **Androtim** — Project Founder, Lead Architect & Maintainer (`ReXS` → `XBuild`; beta series `Build 1`, `Build 2`, ...).
-- **[@arthurvanl](https://github.com/arthurvanl) (Arthur)** — Linux Wayland + Mesa RADV (`AMD Radeon RX 6600`, Vulkan `1.4.363`) hardware verification (`4K RT ON SSIM = 1.000000`, `30`-min soak `6/6` recoveries), `spirv-val` audit ([#7](https://github.com/Androtim/ReXS/issues/7)), and PRs `#8–#14` (optional non-Windows D3D12 probes, `OpGroupNonUniformQuadBroadcast`/`QuadSwap` fix, `xg_layout` `BC5`/`BC7`/`3D` mip tests, `--wsi-probe` rapid-resize test, and RDNA2 `v_lshlrev_b32`/`v_sqrt_f32`/`v_rsq_f32`/VOP2 `min`/`max` fixes).
+- **[@arthurvanl](https://github.com/arthurvanl) (Arthur)** — Linux Wayland + Mesa RADV (`AMD Radeon RX 6600`, Vulkan `1.4.363`) hardware verification (`4K RT ON SSIM = 1.000000`, `30`-min soak `6/6` recoveries), `spirv-val` audit ([#7](https://github.com/Androtim/ReXS/issues/7)), and PRs `#8–#14` &amp; `#16–#17` (optional non-Windows D3D12 probes, `OpGroupNonUniformQuadBroadcast`/`QuadSwap` fix, `xg_layout` `BC5`/`BC7`/`3D` mip tests, `--wsi-probe` rapid-resize test, RDNA2 math opcode fixes, Wave64 subgroup size range reporting, and `--m4-valu-parity`).
 - **Traktool** — Independent Compatibility Researcher (hardware/memory forensics on PCIe WC readback cliffs & descriptor pinning, plus `OrviaKnowledge` benchmark schema discussions).
 - **Contributors & Hardware Testers** — Permanently recorded in [`CREDITS.md`](../CREDITS.md).

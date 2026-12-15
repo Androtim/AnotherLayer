@@ -3796,6 +3796,152 @@ pub fn compile_m4_bindless_tex_shader(
     )
 }
 
+/// Builds an RDNA2 compute kernel that computes `VkDrawIndexedIndirectCommand` entries
+/// (`out_indirect[gid.x] = in_params[gid.x] + 1` via `v_add_nc_u32`) for `M5` Pass 0.
+#[must_use]
+pub fn build_rdna2_indirect_args_compute_program() -> Vec<u32> {
+    let mut enc = Rdna2Encoder::new();
+    // s[0..3] = in_params (u32 readonly, binding 0), s[4..7] = out_indirect (u32 rw, binding 1)
+    // v0 = gid.x
+    enc.buffer_load_dword(1, 0, 0, 0);
+    enc.v_add_nc_u32(2, Rdna2Operand::InlineInt(1), 1);
+    enc.buffer_store_dword(2, 0, 4, 0);
+    enc.s_endpgm();
+    enc.finish()
+}
+
+/// Compiles the `M5` Pass 0 RDNA2 indirect-draw-args generator compute shader to SPIR-V 1.5.
+pub fn compile_m5_indirect_args_compute_shader(
+    wave_target: WaveTarget,
+    recorder: Option<&FlightRecorder>,
+) -> Result<CompiledRdna2Shader, RexsError> {
+    let words = build_rdna2_indirect_args_compute_program();
+    let bindings = vec![
+        BindingDesc {
+            set: 0,
+            binding: 0,
+            kind: BindingKind::StorageBufferU32 { readonly: true },
+            name: "indirect_params_in".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 1,
+            kind: BindingKind::StorageBufferU32 { readonly: false },
+            name: "indirect_args_out".to_owned(),
+        },
+    ];
+    compile_rdna2_to_spirv(
+        "m5_rdna2_indirect_gen_compute",
+        ShaderStage::Compute,
+        [64, 1, 1],
+        bindings,
+        &words,
+        wave_target,
+        recorder,
+    )
+}
+
+/// Builds the `M5` Pass 1 RDNA2 depth-only shadow-map vertex shader (`Location 0` `vec4` -> `POS0`).
+#[must_use]
+pub fn build_rdna2_shadow_depth_vertex_program() -> Vec<u32> {
+    let mut enc = Rdna2Encoder::new();
+    enc.exp(12, 0xF, false, true, [0, 1, 2, 3]);
+    enc.s_endpgm();
+    enc.finish()
+}
+
+/// Compiles the `M5` Pass 1 RDNA2 depth-only shadow-map vertex shader to SPIR-V 1.5.
+pub fn compile_m5_shadow_depth_vertex_shader(
+    wave_target: WaveTarget,
+    recorder: Option<&FlightRecorder>,
+) -> Result<CompiledRdna2Shader, RexsError> {
+    let words = build_rdna2_shadow_depth_vertex_program();
+    let stage_inputs = [StageInputAttr {
+        location: 0,
+        ty: IrType::Vec4F32,
+        base_vgpr: 0,
+    }];
+    compile_rdna2_to_spirv_with_inputs(
+        "m5_rdna2_shadow_depth_vertex",
+        ShaderStage::Vertex,
+        [1, 1, 1],
+        Vec::new(),
+        &stage_inputs,
+        &words,
+        wave_target,
+        recorder,
+    )
+}
+
+/// Builds the `M5` Pass 2 RDNA2 shadow-sampling lit fragment shader:
+/// - `v[0..1]` (`Location 0`): interpolated `vec2` shadow-map `(u, v)`
+/// - `v[4..7]` (`Location 1`): interpolated `vec4(base_r, base_g, base_b, receiver_light_depth_biased)`
+/// - `s[0..3]` (`binding 0`): `SampledImage2d` (`512x512 D32_SFLOAT` shadow map)
+/// - `s[4..7]` (`binding 1`): `Sampler` (nearest clamp-to-edge)
+///
+/// Samples the real Pass 1 shadow depth into `v12`, compares `shadow_depth < receiver_depth`,
+/// selects shadow factor (`0.22` in shadow, `1.0` lit), modulates RGB, and exports `MRT0`.
+#[must_use]
+pub fn build_rdna2_shadow_lit_fragment_program() -> Vec<u32> {
+    let mut enc = Rdna2Encoder::new();
+    enc.image_sample_lz(12, 0, 0, 4, 0xF);
+    enc.v_cmp_lt_f32(Rdna2Operand::Vgpr(12), 7);
+    enc.v_mov_b32(16, Rdna2Operand::InlineFloatBits(1.0f32.to_bits()));
+    enc.v_mov_b32(17, Rdna2Operand::Literal32(0.22f32.to_bits()));
+    enc.v_cndmask_b32(18, Rdna2Operand::Vgpr(16), 17);
+    enc.v_mul_f32(20, Rdna2Operand::Vgpr(4), 18);
+    enc.v_mul_f32(21, Rdna2Operand::Vgpr(5), 18);
+    enc.v_mul_f32(22, Rdna2Operand::Vgpr(6), 18);
+    enc.v_mov_b32(23, Rdna2Operand::InlineFloatBits(1.0f32.to_bits()));
+    enc.exp(0, 0xF, false, true, [20, 21, 22, 23]);
+    enc.s_endpgm();
+    enc.finish()
+}
+
+/// Compiles the `M5` Pass 2 RDNA2 shadow-sampling lit fragment shader to SPIR-V 1.5.
+pub fn compile_m5_shadow_lit_fragment_shader(
+    wave_target: WaveTarget,
+    recorder: Option<&FlightRecorder>,
+) -> Result<CompiledRdna2Shader, RexsError> {
+    let words = build_rdna2_shadow_lit_fragment_program();
+    let stage_inputs = [
+        StageInputAttr {
+            location: 0,
+            ty: IrType::Vec2F32,
+            base_vgpr: 0,
+        },
+        StageInputAttr {
+            location: 1,
+            ty: IrType::Vec4F32,
+            base_vgpr: 4,
+        },
+    ];
+    let bindings = vec![
+        BindingDesc {
+            set: 0,
+            binding: 0,
+            kind: BindingKind::SampledImage2d,
+            name: "shadow_map_d32".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 1,
+            kind: BindingKind::Sampler,
+            name: "shadow_sampler".to_owned(),
+        },
+    ];
+    compile_rdna2_to_spirv_with_inputs(
+        "m5_rdna2_shadow_lit_fragment",
+        ShaderStage::Fragment,
+        [1, 1, 1],
+        bindings,
+        &stage_inputs,
+        &words,
+        wave_target,
+        recorder,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3982,5 +4128,24 @@ mod tests {
         assert!(compiled.spirv.validation.uses_bindless_descriptors);
         assert!(compiled.spirv.validation.uses_image_sampling);
         assert_eq!(compiled.ir_module.telemetry.bindless_image_samples, 1);
+    }
+
+    #[test]
+    fn compiles_m5_render_graph_shaders_to_valid_spirv_1_5() {
+        let cmp = compile_m5_indirect_args_compute_shader(WaveTarget::Wave32, None)
+            .expect("M5 indirect args compute shader compiles cleanly");
+        assert_eq!(cmp.spirv.words[0], SPIRV_MAGIC);
+        assert_eq!(cmp.spirv.words[1], SPIRV_VERSION_1_5);
+
+        let shadow_vs = compile_m5_shadow_depth_vertex_shader(WaveTarget::Wave32, None)
+            .expect("M5 shadow depth vertex shader compiles cleanly");
+        assert_eq!(shadow_vs.spirv.words[0], SPIRV_MAGIC);
+        assert_eq!(shadow_vs.spirv.words[1], SPIRV_VERSION_1_5);
+
+        let shadow_fs = compile_m5_shadow_lit_fragment_shader(WaveTarget::Wave32, None)
+            .expect("M5 shadow lit fragment shader compiles cleanly");
+        assert_eq!(shadow_fs.spirv.words[0], SPIRV_MAGIC);
+        assert_eq!(shadow_fs.spirv.words[1], SPIRV_VERSION_1_5);
+        assert!(shadow_fs.spirv.validation.uses_image_sampling);
     }
 }

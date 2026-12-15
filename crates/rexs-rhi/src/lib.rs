@@ -8,6 +8,7 @@ pub mod cmd_translate;
 pub mod d3d12;
 pub mod gpu_va;
 pub mod oracle;
+pub mod render_graph;
 pub mod swapchain;
 pub mod vulkan;
 pub mod vulkan_3d;
@@ -44,6 +45,13 @@ pub use oracle::{
     run_all_m2_oracles, sha256, sha256_hex, CommandList, CommandOp, CullMode, OracleFrameOutput,
     OraclePipelineDesc, OracleTextureHandle, OracleVertex, ReferenceRhiDevice, ResourceState,
     ScissorRect, ViewportRect, WindingOrder, ORACLE_TARGET_SIZE,
+};
+pub use render_graph::{
+    build_m5_render_graph_scene_mesh, execute_m5_render_graph,
+    reference_m5_render_graph_scene_rgba8, CompiledRenderGraph, DrawIndexedIndirectArgs,
+    GraphAccessState, GraphBarrierOp, GraphPassId, GraphResourceDesc, GraphResourceId,
+    GraphResourceKind, M5RenderGraphRunResult, M5RenderGraphShaders, PassKind, PassResourceAccess,
+    RenderGraph, RenderPassNode, ScheduledPass, M5_SHADOW_MAP_SIZE,
 };
 pub use swapchain::{
     probe_display_capabilities, DisplayProbeReport, PresentMode, SwapchainBackbufferView,

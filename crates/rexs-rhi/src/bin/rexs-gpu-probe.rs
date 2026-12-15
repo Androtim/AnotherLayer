@@ -9,25 +9,27 @@ use rexs_rhi::{
     build_oracle_clear_color, build_oracle_gradient_triangle, compute_ssim_rgba8,
     detect_host_session_hint, diff_rgba8, downscale_rgba8_box_4x, encode_png_rgba8,
     enumerate_d3d12_adapters, enumerate_vulkan_adapters, enumerate_vulkan_instance_extensions,
-    execute_rdna2_3d_graphics, execute_rdna2_4k_rtoff, execute_rdna2_4k_rton,
-    execute_rdna2_compute_alu, execute_rdna2_compute_loop, execute_rdna2_expanded_tex_branch,
-    execute_rdna2_rayquery_triangle, execute_rdna2_ubo_compute, execute_rdna2_valu,
-    negotiate_wsi_extensions, probe_display_capabilities, probe_host_wsi, run_resize_smoke,
-    AdaptiveBudgetConfig, AdaptiveVramController, AllocatorConfig, CommandQueueDesc,
-    CommandQueueKind, D3D12Device, ExternalVulkanPressure, GpuResourceAllocator, GraphicsDevice,
-    MemoryGrowthWatchdog, MemorySample, Parity4kRunResult, PresentMode, PressureLevel,
-    ReferenceRhiDevice, SwapchainBridge, SwapchainColorFormat, SwapchainConfig, SwapchainState,
-    VendorDriverProfile, VulkanDevice, VulkanPlacedBlock, VulkanStreamingConfig,
-    VulkanStreamingEngine, WatchdogConfig, WatchdogVerdict, WsiPlatform, WsiSessionHint,
-    DEFAULT_REUSE_CACHE_CEILING_BYTES, M4_3D_HEIGHT, M4_3D_WIDTH, M4_4K_HEIGHT, M4_4K_WIDTH,
-    ORACLE_TARGET_SIZE, VALU_MAX_ULP,
+    execute_m5_render_graph, execute_rdna2_3d_graphics, execute_rdna2_4k_rtoff,
+    execute_rdna2_4k_rton, execute_rdna2_compute_alu, execute_rdna2_compute_loop,
+    execute_rdna2_expanded_tex_branch, execute_rdna2_rayquery_triangle, execute_rdna2_ubo_compute,
+    execute_rdna2_valu, negotiate_wsi_extensions, probe_display_capabilities, probe_host_wsi,
+    run_resize_smoke, AdaptiveBudgetConfig, AdaptiveVramController, AllocatorConfig,
+    CommandQueueDesc, CommandQueueKind, D3D12Device, ExternalVulkanPressure, GpuResourceAllocator,
+    GraphicsDevice, M5RenderGraphShaders, MemoryGrowthWatchdog, MemorySample, Parity4kRunResult,
+    PresentMode, PressureLevel, ReferenceRhiDevice, SwapchainBridge, SwapchainColorFormat,
+    SwapchainConfig, SwapchainState, VendorDriverProfile, VulkanDevice, VulkanPlacedBlock,
+    VulkanStreamingConfig, VulkanStreamingEngine, WatchdogConfig, WatchdogVerdict, WsiPlatform,
+    WsiSessionHint, DEFAULT_REUSE_CACHE_CEILING_BYTES, M4_3D_HEIGHT, M4_3D_WIDTH, M4_4K_HEIGHT,
+    M4_4K_WIDTH, ORACLE_TARGET_SIZE, VALU_MAX_ULP,
 };
 use rexs_shader::{
     build_rdna2_ubo_compute_program, compile_m4_3d_fragment_shader, compile_m4_3d_vertex_shader,
     compile_m4_4k_rtoff_shader, compile_m4_4k_rton_shader, compile_m4_compute_alu_shader,
     compile_m4_compute_loop_shader, compile_m4_expanded_tex_branch_shader,
-    compile_m4_rayquery_shader, compile_m4_valu_shader, m4_ubo_compute_bindings, LocalShaderCache,
-    ShaderCacheKeyInput, ShaderStage, WaveTarget, DEFAULT_COMPILER_VERSION, M4_LOOP_ITERATIONS,
+    compile_m4_rayquery_shader, compile_m4_valu_shader, compile_m5_indirect_args_compute_shader,
+    compile_m5_shadow_depth_vertex_shader, compile_m5_shadow_lit_fragment_shader,
+    m4_ubo_compute_bindings, LocalShaderCache, ShaderCacheKeyInput, ShaderStage, WaveTarget,
+    DEFAULT_COMPILER_VERSION, M4_LOOP_ITERATIONS,
 };
 use std::collections::BTreeMap;
 use std::env;
@@ -50,6 +52,7 @@ enum ProbeMode {
     M4Parity4k,
     M5Soak,
     M5Soak30Min,
+    M5RenderGraph,
     Wsi,
     M4ValuParity,
 }
@@ -66,6 +69,7 @@ fn default_trace_path(mode: ProbeMode) -> PathBuf {
         ProbeMode::M4Parity4k => "progress/traces/m4-4k-parity-hardware.json",
         ProbeMode::M5Soak => "progress/traces/m5-soak-abba-hardware.json",
         ProbeMode::M5Soak30Min => "progress/traces/m5-30min-soak-hardware.json",
+        ProbeMode::M5RenderGraph => "progress/traces/m5-render-graph-hardware.json",
         ProbeMode::M4ValuParity => "progress/traces/m4-valu-parity-hardware.json",
         ProbeMode::Wsi => "progress/traces/wsi-probe.json",
     };
@@ -154,6 +158,10 @@ fn main() -> ExitCode {
                 mode = ProbeMode::M5Soak30Min;
                 i += 1;
             }
+            "--m5-render-graph" => {
+                mode = ProbeMode::M5RenderGraph;
+                i += 1;
+            }
             "--wsi-probe" => {
                 mode = ProbeMode::Wsi;
                 i += 1;
@@ -198,7 +206,7 @@ fn main() -> ExitCode {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: rexs-gpu-probe [--m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m5-soak | --m5-30min-soak | --wsi-probe] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]"
+                    "Usage: rexs-gpu-probe [--m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m4-valu-parity | --m5-soak | --m5-30min-soak | --m5-render-graph | --wsi-probe] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -221,6 +229,9 @@ fn main() -> ExitCode {
         ProbeMode::M5Soak => return run_m5_soak_and_abba_probe(out_path),
         ProbeMode::M5Soak30Min => {
             return run_m5_30min_soak_probe(out_path, duration_secs, sample_interval_secs, cycles);
+        }
+        ProbeMode::M5RenderGraph => {
+            return run_m5_render_graph_probe(out_path, capture_dir);
         }
         ProbeMode::Wsi => return run_wsi_probe(out_path),
         ProbeMode::M4ValuParity => return run_m4_valu_parity_probe(out_path),
@@ -4600,6 +4611,405 @@ fn run_m4_shader_cache_ubo_probe(out_path: PathBuf) -> ExitCode {
         out_path.display(),
         snap.rows_lost,
         snap.event_count
+    );
+    ExitCode::SUCCESS
+}
+
+fn run_m5_render_graph_probe(out_path: PathBuf, capture_dir: Option<PathBuf>) -> ExitCode {
+    let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+        "m5-render-graph-hardware",
+        "ReXS",
+        "m5-render-graph-live",
+        HostCpuFeatures {
+            sse4_2: true,
+            avx: true,
+            avx2: true,
+            xsave: true,
+            sse4a_supported: false,
+            clzero_supported: false,
+        },
+        false,
+        RunKind::LiveHardware,
+    ));
+
+    let vk_dev = match VulkanDevice::new_best_hardware(Some(&recorder)) {
+        Ok(dev) => dev,
+        Err(err) => {
+            eprintln!("VulkanDevice bring-up failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // D3D12 is optional off Windows; this probe only needs Vulkan.
+    let d3d_dev = match D3D12Device::new_best_hardware(Some(&recorder)) {
+        Ok(dev) => Some(dev),
+        Err(err) if !cfg!(windows) => {
+            eprintln!("D3D12 unavailable, continuing Vulkan-only: {err}");
+            None
+        }
+        Err(err) => {
+            eprintln!("D3D12Device bring-up failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let vk_budget = match vk_dev.query_memory_budget() {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("VK_EXT_memory_budget query failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let (d3d_budget_b, d3d_usage_b, _, _) = d3d_dev
+        .as_ref()
+        .and_then(|d| d.query_video_memory_details().ok())
+        .unwrap_or((0, 0, 0, 0));
+
+    let mut alloc = GpuResourceAllocator::new(AllocatorConfig::default());
+    let mut ctrl = AdaptiveVramController::new(AdaptiveBudgetConfig::default())
+        .expect("default adaptive config valid");
+    let _ = alloc.update_adaptive_budget(&mut ctrl, &vk_budget, Some(&recorder));
+
+    let mut streaming = match VulkanStreamingEngine::new(
+        &vk_dev,
+        VulkanStreamingConfig::default(),
+        Some(&recorder),
+    ) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("VulkanStreamingEngine init failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let cmp_shader =
+        match compile_m5_indirect_args_compute_shader(WaveTarget::Wave32, Some(&recorder)) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("M5 indirect-args compute shader compilation failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+    let shadow_vs = match compile_m5_shadow_depth_vertex_shader(WaveTarget::Wave32, Some(&recorder))
+    {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("M5 shadow depth vertex shader compilation failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let main_vs = match compile_m4_3d_vertex_shader(WaveTarget::Wave32, Some(&recorder)) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("M5 main 3D vertex shader compilation failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let main_fs = match compile_m5_shadow_lit_fragment_shader(WaveTarget::Wave32, Some(&recorder)) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("M5 shadow-lit fragment shader compilation failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let m5_shaders = M5RenderGraphShaders {
+        compute_indirect: &cmp_shader,
+        shadow_vert: &shadow_vs,
+        main_vert: &main_vs,
+        main_frag: &main_fs,
+    };
+    let run_res = match execute_m5_render_graph(
+        &vk_dev,
+        &mut streaming,
+        &mut alloc,
+        &m5_shaders,
+        Some(&recorder),
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("M5 render graph execution failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    println!(
+        "[m5-render-graph] PASS `{}` {}x{} (shadow {}x{}) | passes={} barriers={}->{} (coalesced={}) | indirect_draws={} | SSIM={:.6} diff_px={} max_ch={} inversions={} | shadow_px={} lit_px={} luma={:.1} vs {:.1} ({:.2}x contrast) | chunks={} gpu_us={} wall_us={}",
+        vk_dev.adapter_info().device_name,
+        run_res.width,
+        run_res.height,
+        run_res.shadow_map_size,
+        run_res.shadow_map_size,
+        run_res.pass_count,
+        run_res.raw_barriers,
+        run_res.emitted_barriers,
+        run_res.coalesced_barriers,
+        run_res.indirect_draw_count,
+        run_res.ssim,
+        run_res.diff_pixels,
+        run_res.max_channel_diff,
+        run_res.depth_occlusion_inversions,
+        run_res.shadowed_pixel_count,
+        run_res.lit_ground_pixel_count,
+        run_res.shadowed_mean_luma,
+        run_res.lit_ground_mean_luma,
+        run_res.shadow_contrast_ratio,
+        run_res.readback_chunks,
+        run_res.gpu_exec_time_us,
+        run_res.total_wall_time_us,
+    );
+
+    if run_res.ssim < 0.995
+        || run_res.depth_occlusion_inversions != 0
+        || run_res.shadowed_pixel_count < 5000
+        || run_res.shadow_contrast_ratio < 2.5
+        || alloc.readback_cap_hits() != 0
+    {
+        eprintln!(
+            "FAIL: M5 render graph parity/shadow check failed (SSIM={:.6}, inversions={}, shadow_px={}, contrast={:.2}x, cap_hits={})",
+            run_res.ssim,
+            run_res.depth_occlusion_inversions,
+            run_res.shadowed_pixel_count,
+            run_res.shadow_contrast_ratio,
+            alloc.readback_cap_hits()
+        );
+        return ExitCode::FAILURE;
+    }
+
+    if let Some(dir) = &capture_dir {
+        if let Err(err) = fs::create_dir_all(dir) {
+            eprintln!("Failed to create capture dir {}: {err}", dir.display());
+            return ExitCode::FAILURE;
+        }
+        let png_bytes = encode_png_rgba8(&run_res.framebuffer_rgba8, M4_3D_WIDTH, M4_3D_HEIGHT);
+        let png_path = dir.join("m5_render_graph_shadow_rtx4060ti.png");
+        if let Err(err) = fs::write(&png_path, &png_bytes) {
+            eprintln!("Failed to write {}: {err}", png_path.display());
+            return ExitCode::FAILURE;
+        }
+        println!(
+            "[capture] wrote 1280x720 M5 shadow render-graph PNG: {} ({} B)",
+            png_path.display(),
+            png_bytes.len()
+        );
+    }
+
+    let snap = recorder.snapshot(64);
+    assert!(
+        snap.is_lossless(),
+        "FlightRecorder must have rows_lost == 0"
+    );
+
+    let base_json = snap.to_summary_json();
+    let without_brace = base_json
+        .trim_end()
+        .strip_suffix('}')
+        .expect("TelemetrySnapshot ends with brace")
+        .trim_end();
+
+    let vk_info = vk_dev.adapter_info();
+    let mut full_json = String::with_capacity(base_json.len() + 3072);
+    full_json.push_str(without_brace);
+    full_json.push_str(",\n");
+    full_json.push_str("  \"m5_render_graph\": {\n");
+    let _ = writeln!(full_json, "    \"width\": {},", run_res.width);
+    let _ = writeln!(full_json, "    \"height\": {},", run_res.height);
+    let _ = writeln!(
+        full_json,
+        "    \"shadow_map_size\": {},",
+        run_res.shadow_map_size
+    );
+    let _ = writeln!(full_json, "    \"pass_count\": {},", run_res.pass_count);
+    let _ = writeln!(full_json, "    \"raw_barriers\": {},", run_res.raw_barriers);
+    let _ = writeln!(
+        full_json,
+        "    \"emitted_barriers\": {},",
+        run_res.emitted_barriers
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"coalesced_barriers\": {},",
+        run_res.coalesced_barriers
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"indirect_draw_count\": {},",
+        run_res.indirect_draw_count
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"ground_index_count\": {},",
+        run_res.indirect_args_verified[0].index_count
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"occluder_index_count\": {},",
+        run_res.indirect_args_verified[1].index_count
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"covered_pixels\": {},",
+        run_res.covered_pixels
+    );
+    let _ = writeln!(full_json, "    \"ssim\": {:.6},", run_res.ssim);
+    let _ = writeln!(full_json, "    \"diff_pixels\": {},", run_res.diff_pixels);
+    let _ = writeln!(
+        full_json,
+        "    \"max_channel_diff\": {},",
+        run_res.max_channel_diff
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"depth_occlusion_inversions\": {},",
+        run_res.depth_occlusion_inversions
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"shadowed_pixel_count\": {},",
+        run_res.shadowed_pixel_count
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"lit_ground_pixel_count\": {},",
+        run_res.lit_ground_pixel_count
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"shadowed_mean_luma\": {:.3},",
+        run_res.shadowed_mean_luma
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"lit_ground_mean_luma\": {:.3},",
+        run_res.lit_ground_mean_luma
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"shadow_contrast_ratio\": {:.3},",
+        run_res.shadow_contrast_ratio
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"readback_chunks\": {},",
+        run_res.readback_chunks
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"readback_chunk_bytes\": {},",
+        run_res.readback_chunk_bytes
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"readback_cap_hits\": {},",
+        alloc.readback_cap_hits()
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"gpu_exec_time_us\": {},",
+        run_res.gpu_exec_time_us
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"total_wall_time_us\": {},",
+        run_res.total_wall_time_us
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"gpu_fnv1a_64\": \"{}\",",
+        run_res.fnv1a_64_hex
+    );
+    let _ = writeln!(full_json, "    \"gpu_sha256\": \"{}\",", run_res.sha256_hex);
+    let _ = writeln!(
+        full_json,
+        "    \"ref_fnv1a_64\": \"{}\",",
+        run_res.ref_fnv1a_64_hex
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"ref_sha256\": \"{}\"",
+        run_res.ref_sha256_hex
+    );
+    full_json.push_str("  },\n");
+
+    full_json.push_str("  \"hardware_probe\": {\n");
+    full_json.push_str("    \"vulkan\": {\n");
+    let _ = writeln!(
+        full_json,
+        "      \"device_name\": \"{}\",",
+        escape_json(&vk_info.device_name)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"vendor_id\": \"0x{:04x}\",",
+        vk_info.vendor_id
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"device_id\": \"0x{:04x}\",",
+        vk_info.device_id
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"api_version\": \"{}\",",
+        vk_info.api_version_string()
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"luid_hex\": \"{}\",",
+        format_luid_hex(&vk_info.adapter_luid)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"memory_budget_bytes\": {}",
+        vk_budget.budget_bytes
+    );
+    full_json.push_str("    },\n");
+    if let Some(d3d_dev) = d3d_dev.as_ref() {
+        let d3d_info = d3d_dev.adapter_info();
+        let d3d_caps = d3d_dev.capabilities().d3d12.expect("d3d12 caps");
+        full_json.push_str("    \"d3d12\": {\n");
+        let _ = writeln!(
+            full_json,
+            "      \"device_name\": \"{}\",",
+            escape_json(&d3d_info.description)
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"luid_hex\": \"{}\",",
+            format_luid_hex(&d3d_dev.capabilities().adapter_luid)
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"shader_model\": \"{}.{}\",",
+            d3d_caps.shader_model_major, d3d_caps.shader_model_minor
+        );
+        let _ = writeln!(full_json, "      \"dxr_tier\": {},", d3d_caps.dxr_tier);
+        let _ = writeln!(
+            full_json,
+            "      \"memory_budget_bytes\": {},",
+            d3d_budget_b
+        );
+        let _ = writeln!(full_json, "      \"memory_used_bytes\": {}", d3d_usage_b);
+        full_json.push_str("    }\n");
+    } else {
+        full_json.push_str("    \"d3d12\": null\n");
+    }
+    full_json.push_str("  }\n");
+    full_json.push_str("}\n");
+
+    if let Some(parent) = out_path.parent() {
+        if let Err(err) = fs::create_dir_all(parent) {
+            eprintln!("Failed to create trace directory: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Err(err) = fs::write(&out_path, &full_json) {
+        eprintln!("Failed to write {}: {err}", out_path.display());
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "[trace] wrote M5 render-graph hardware telemetry to {} ({} B, rows_lost={})",
+        out_path.display(),
+        full_json.len(),
+        snap.rows_lost
     );
     ExitCode::SUCCESS
 }

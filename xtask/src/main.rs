@@ -1015,6 +1015,24 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
         );
     }
 
+    if let Some(val) = load_json(
+        root,
+        "progress/traces/m5-render-graph-hardware.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_live_hardware_trace(
+            &val,
+            "progress/traces/m5-render-graph-hardware.json",
+            &mut violations,
+        );
+        validate_m5_render_graph_trace(
+            &val,
+            "progress/traces/m5-render-graph-hardware.json",
+            &mut violations,
+        );
+    }
+
     if violations.is_empty() {
         Ok(checked)
     } else {
@@ -1920,6 +1938,56 @@ fn validate_m5_cmd_translate_trace(val: &JsonVal, path: &str, violations: &mut V
                 path: path.to_owned(),
                 rule: "devlog-schema",
                 detail: format!("M5 cmd-translate trace requires `{zero_key} == 0`"),
+            }),
+        }
+    }
+}
+
+fn validate_m5_render_graph_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
+    let Some(obj) = val.as_obj() else {
+        return;
+    };
+    let Some(rg) = obj.get("m5_render_graph").and_then(JsonVal::as_obj) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M5 render-graph trace missing `m5_render_graph` object".to_owned(),
+        });
+        return;
+    };
+    for (key, min_val) in [
+        ("pass_count", 3.0),
+        ("emitted_barriers", 6.0),
+        ("coalesced_barriers", 1.0),
+        ("indirect_draw_count", 2.0),
+        ("shadowed_pixel_count", 5000.0),
+        ("lit_ground_pixel_count", 20000.0),
+        ("shadow_contrast_ratio", 2.5),
+    ] {
+        match rg.get(key) {
+            Some(JsonVal::Num(n)) if *n >= min_val => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M5 render-graph trace requires `{key} >= {min_val}`"),
+            }),
+        }
+    }
+    match rg.get("ssim") {
+        Some(JsonVal::Num(s)) if *s >= 0.995 => {}
+        _ => violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M5 render-graph trace requires `ssim >= 0.995`".to_owned(),
+        }),
+    }
+    for zero_key in ["depth_occlusion_inversions", "readback_cap_hits"] {
+        match rg.get(zero_key) {
+            Some(JsonVal::Num(n)) if *n == 0.0 => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M5 render-graph trace requires `{zero_key} == 0`"),
             }),
         }
     }

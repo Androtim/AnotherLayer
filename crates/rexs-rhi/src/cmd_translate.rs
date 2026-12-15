@@ -111,6 +111,9 @@ const VK_ACCESS_SHADER_WRITE_BIT: VkFlags = 0x0000_0040;
 const VK_ACCESS_COLOR_ATTACHMENT_READ_BIT: VkFlags = 0x0000_0080;
 
 const VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT: VkFlags = 0x0000_0010;
+const VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT: VkFlags = 0x0000_0100;
+const VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT: VkFlags = 0x0000_0002;
+const VK_ACCESS_INDIRECT_COMMAND_READ_BIT: VkFlags = 0x0000_0001;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -266,6 +269,8 @@ type FnCreateComputePipelines = unsafe extern "system" fn(
     *mut VkPipeline,
 ) -> VkResult;
 type FnCmdDispatch = unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32);
+type FnCmdDrawIndexedIndirect =
+    unsafe extern "system" fn(VkCommandBuffer, VkBuffer, VkDeviceSize, u32, u32);
 
 struct TranslateVkFns {
     create_sampler: FnCreateSampler,
@@ -279,6 +284,7 @@ struct TranslateVkFns {
     cmd_bind_descriptor_sets: FnCmdBindDescriptorSets,
     create_compute_pipelines: FnCreateComputePipelines,
     cmd_dispatch: FnCmdDispatch,
+    cmd_draw_indexed_indirect: FnCmdDrawIndexedIndirect,
 }
 
 impl TranslateVkFns {
@@ -301,6 +307,7 @@ impl TranslateVkFns {
             cmd_bind_descriptor_sets: device_proc(gdpa, dev, b"vkCmdBindDescriptorSets\0")?,
             create_compute_pipelines: device_proc(gdpa, dev, b"vkCreateComputePipelines\0")?,
             cmd_dispatch: device_proc(gdpa, dev, b"vkCmdDispatch\0")?,
+            cmd_draw_indexed_indirect: device_proc(gdpa, dev, b"vkCmdDrawIndexedIndirect\0")?,
         })
     }
 }
@@ -326,6 +333,7 @@ pub enum GuestResourceState {
     CopyDst,
     VertexBuffer,
     IndexBuffer,
+    IndirectBuffer,
     UniformBuffer,
     ShaderRead,
     StorageReadWrite,
@@ -363,6 +371,11 @@ impl GuestResourceState {
                 VK_IMAGE_LAYOUT_UNDEFINED,
                 VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
                 VK_ACCESS_INDEX_READ_BIT,
+            ),
+            Self::IndirectBuffer => (
+                VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
             ),
             Self::UniformBuffer => (
                 VK_IMAGE_LAYOUT_UNDEFINED,
@@ -404,6 +417,7 @@ impl GuestResourceState {
             Self::CopyDst => "CopyDst",
             Self::VertexBuffer => "VertexBuffer",
             Self::IndexBuffer => "IndexBuffer",
+            Self::IndirectBuffer => "IndirectBuffer",
             Self::UniformBuffer => "UniformBuffer",
             Self::ShaderRead => "ShaderRead",
             Self::StorageReadWrite => "StorageReadWrite",
@@ -446,6 +460,7 @@ pub enum GuestPipelineKind {
 pub enum GuestBufferRole {
     Vertex,
     Index,
+    IndirectArgs,
     Uniform,
     ComputeInput,
     ComputeOutput,
@@ -542,6 +557,12 @@ pub enum GuestCommand {
         first_index: u32,
         vertex_offset: i32,
         first_instance: u32,
+    },
+    DrawIndexedIndirect {
+        indirect_buffer: GuestBufferId,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
     },
     DispatchCompute {
         group_count_x: u32,
@@ -664,6 +685,12 @@ pub enum LoweredCommand {
         first_index: u32,
         vertex_offset: i32,
         first_instance: u32,
+    },
+    DrawIndexedIndirect {
+        indirect_buffer: GuestBufferId,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
     },
     DispatchCompute {
         group_count_x: u32,
@@ -1259,6 +1286,126 @@ pub fn validate_and_lower_command_list(
                     first_instance: *first_instance,
                 });
             }
+            GuestCommand::DrawIndexedIndirect {
+                indirect_buffer,
+                offset,
+                draw_count,
+                stride,
+            } => {
+                if !in_render_pass {
+                    return Err(RexsError::invalid_input(
+                        "rhi::cmd_translate",
+                        "DrawIndexedIndirect called outside an active render pass",
+                    ));
+                }
+                if bound_gfx_pipeline.is_none() || !viewport_set {
+                    return Err(RexsError::invalid_input(
+                        "rhi::cmd_translate",
+                        "DrawIndexedIndirect requires bound graphics pipeline and viewport/scissor",
+                    ));
+                }
+                let (vb_id, _) = bound_vb.ok_or_else(|| {
+                    RexsError::invalid_input(
+                        "rhi::cmd_translate",
+                        "DrawIndexedIndirect called with no bound vertex buffer",
+                    )
+                })?;
+                let (ib_id, _) = bound_ib.ok_or_else(|| {
+                    RexsError::invalid_input(
+                        "rhi::cmd_translate",
+                        "DrawIndexedIndirect called with no bound index buffer",
+                    )
+                })?;
+                if buffer_states.get(&vb_id).copied() != Some(GuestResourceState::VertexBuffer) {
+                    return Err(RexsError::invalid_input(
+                        "rhi::cmd_translate",
+                        format!("missing barrier on vertex buffer {}", vb_id.0),
+                    ));
+                }
+                if buffer_states.get(&ib_id).copied() != Some(GuestResourceState::IndexBuffer) {
+                    return Err(RexsError::invalid_input(
+                        "rhi::cmd_translate",
+                        format!("missing barrier on index buffer {}", ib_id.0),
+                    ));
+                }
+                if let Some(ubo_id) = bound_ubo {
+                    if buffer_states.get(&ubo_id).copied()
+                        != Some(GuestResourceState::UniformBuffer)
+                    {
+                        return Err(RexsError::invalid_input(
+                            "rhi::cmd_translate",
+                            format!("missing barrier on uniform buffer {}", ubo_id.0),
+                        ));
+                    }
+                }
+                if let Some(tex_id) = bound_tex {
+                    if image_states.get(&tex_id).copied() != Some(GuestResourceState::ShaderRead) {
+                        return Err(RexsError::invalid_input(
+                            "rhi::cmd_translate",
+                            format!("missing barrier on texture image {}", tex_id.0),
+                        ));
+                    }
+                }
+                let ind_desc = cmd_list.buffers.get(indirect_buffer).ok_or_else(|| {
+                    RexsError::invalid_input(
+                        "rhi::cmd_translate",
+                        format!(
+                            "DrawIndexedIndirect references unknown buffer {}",
+                            indirect_buffer.0
+                        ),
+                    )
+                })?;
+                if buffer_states.get(indirect_buffer).copied()
+                    != Some(GuestResourceState::IndirectBuffer)
+                {
+                    return Err(RexsError::invalid_input(
+                        "rhi::cmd_translate",
+                        format!(
+                            "missing IndirectBuffer barrier on buffer {}",
+                            indirect_buffer.0
+                        ),
+                    ));
+                }
+                if *draw_count == 0 {
+                    return Err(RexsError::invalid_input(
+                        "rhi::cmd_translate",
+                        "DrawIndexedIndirect draw_count must be > 0",
+                    ));
+                }
+                if (*offset % 4) != 0 || (*draw_count > 1 && (*stride < 20 || (*stride % 4) != 0)) {
+                    return Err(RexsError::invalid_input(
+                        "rhi::cmd_translate",
+                        format!(
+                            "DrawIndexedIndirect invalid offset/stride alignment (offset={offset}, stride={stride})"
+                        ),
+                    ));
+                }
+                let required_end = if *draw_count == 1 {
+                    offset.saturating_add(20)
+                } else {
+                    offset
+                        .saturating_add(
+                            u64::from(*draw_count - 1).saturating_mul(u64::from(*stride)),
+                        )
+                        .saturating_add(20)
+                };
+                if required_end > ind_desc.size_bytes {
+                    return Err(RexsError::invalid_input(
+                        "rhi::cmd_translate",
+                        format!(
+                            "DrawIndexedIndirect range end {required_end} exceeds buffer {} size {}",
+                            indirect_buffer.0, ind_desc.size_bytes
+                        ),
+                    ));
+                }
+                draw_call_count += *draw_count as usize;
+                lowered_ops.push(LoweredCommand::DrawIndexedIndirect {
+                    indirect_buffer: *indirect_buffer,
+                    offset: *offset,
+                    draw_count: *draw_count,
+                    stride: *stride,
+                });
+            }
             GuestCommand::DispatchCompute {
                 group_count_x,
                 group_count_y,
@@ -1563,7 +1710,9 @@ pub fn execute_translated_guest_command_list(
     )?;
     let (cmp_out_gpu, cmp_out_gpu_mem) = vk_dev.create_buffer_with_memory(
         cmp_bytes,
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+            | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+            | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
     )?;
@@ -2243,7 +2392,7 @@ pub fn execute_translated_guest_command_list(
                 Some(GuestBufferRole::Index) => ib_gpu,
                 Some(GuestBufferRole::Uniform) => ubo_buf,
                 Some(GuestBufferRole::ComputeInput) => cmp_in_gpu,
-                Some(GuestBufferRole::ComputeOutput) => cmp_out_gpu,
+                Some(GuestBufferRole::ComputeOutput | GuestBufferRole::IndirectArgs) => cmp_out_gpu,
                 None => VK_NULL_HANDLE,
             }
         };
@@ -2497,6 +2646,23 @@ pub fn execute_translated_guest_command_list(
                         *first_instance,
                     );
                 },
+                LoweredCommand::DrawIndexedIndirect {
+                    indirect_buffer,
+                    offset,
+                    draw_count,
+                    stride,
+                } => {
+                    let vk_buf = map_vk_buffer(*indirect_buffer);
+                    unsafe {
+                        (vk_fns.cmd_draw_indexed_indirect)(
+                            cmd,
+                            vk_buf,
+                            *offset as VkDeviceSize,
+                            *draw_count,
+                            *stride,
+                        );
+                    }
+                }
                 LoweredCommand::DispatchCompute {
                     group_count_x,
                     group_count_y,
@@ -3162,5 +3328,218 @@ mod tests {
         });
         oob.push(GuestCommand::EndRenderPass);
         assert!(validate_and_lower_command_list(&oob).is_err());
+    }
+
+    #[test]
+    fn validates_and_lowers_draw_indexed_indirect_with_compute_barrier() {
+        let mut list = sample_valid_list();
+        list.register_buffer(
+            GuestBufferId(3),
+            GuestBufferDesc {
+                size_bytes: 64,
+                element_count: 16,
+                stride_bytes: 4,
+                role: GuestBufferRole::IndirectArgs,
+                initial_state: GuestResourceState::Undefined,
+            },
+        );
+        list.register_pipeline(
+            GuestPipelineId(2),
+            GuestPipelineDesc {
+                kind: GuestPipelineKind::Compute,
+            },
+        );
+        list.push(GuestCommand::ResourceBarrier(vec![GuestBarrier {
+            target: GuestResourceTarget::Buffer {
+                id: GuestBufferId(3),
+                offset: 0,
+                size: 64,
+            },
+            before: GuestResourceState::Undefined,
+            after: GuestResourceState::StorageReadWrite,
+        }]));
+        list.push(GuestCommand::BindComputePipeline(GuestPipelineId(2)));
+        list.push(GuestCommand::BindStorageBuffer {
+            binding: 0,
+            buffer: GuestBufferId(3),
+            offset: 0,
+            size_bytes: 64,
+            writable: true,
+        });
+        list.push(GuestCommand::DispatchCompute {
+            group_count_x: 1,
+            group_count_y: 1,
+            group_count_z: 1,
+        });
+        list.push(GuestCommand::ResourceBarrier(vec![
+            GuestBarrier {
+                target: GuestResourceTarget::Buffer {
+                    id: GuestBufferId(3),
+                    offset: 0,
+                    size: 64,
+                },
+                before: GuestResourceState::StorageReadWrite,
+                after: GuestResourceState::IndirectBuffer,
+            },
+            GuestBarrier {
+                target: GuestResourceTarget::Buffer {
+                    id: GuestBufferId(1),
+                    offset: 0,
+                    size: VK_WHOLE_SIZE,
+                },
+                before: GuestResourceState::CopyDst,
+                after: GuestResourceState::VertexBuffer,
+            },
+            GuestBarrier {
+                target: GuestResourceTarget::Buffer {
+                    id: GuestBufferId(2),
+                    offset: 0,
+                    size: VK_WHOLE_SIZE,
+                },
+                before: GuestResourceState::CopyDst,
+                after: GuestResourceState::IndexBuffer,
+            },
+            GuestBarrier {
+                target: GuestResourceTarget::Image {
+                    id: GuestImageId(1),
+                    is_depth: false,
+                },
+                before: GuestResourceState::Undefined,
+                after: GuestResourceState::ColorAttachment,
+            },
+        ]));
+        list.push(GuestCommand::BeginRenderPass {
+            color_target: GuestImageId(1),
+            depth_target: None,
+            clear_color: [0.0; 4],
+            clear_depth: 1.0,
+            width: 1280,
+            height: 720,
+        });
+        list.push(GuestCommand::BindGraphicsPipeline(GuestPipelineId(1)));
+        list.push(GuestCommand::SetViewportScissor {
+            x: 0.0,
+            y: 0.0,
+            width: 1280.0,
+            height: 720.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+            scissor_x: 0,
+            scissor_y: 0,
+            scissor_w: 1280,
+            scissor_h: 720,
+        });
+        list.push(GuestCommand::BindVertexBuffer {
+            slot: 0,
+            buffer: GuestBufferId(1),
+            offset: 0,
+            vertex_count: 15,
+            stride_bytes: 40,
+        });
+        list.push(GuestCommand::BindIndexBuffer {
+            buffer: GuestBufferId(2),
+            offset: 0,
+            index_count: 21,
+        });
+        list.push(GuestCommand::DrawIndexedIndirect {
+            indirect_buffer: GuestBufferId(3),
+            offset: 0,
+            draw_count: 1,
+            stride: 20,
+        });
+        list.push(GuestCommand::DrawIndexedIndirect {
+            indirect_buffer: GuestBufferId(3),
+            offset: 20,
+            draw_count: 1,
+            stride: 20,
+        });
+        list.push(GuestCommand::EndRenderPass);
+
+        let sched = validate_and_lower_command_list(&list).expect("indirect draw schedule valid");
+        assert_eq!(sched.compute_dispatch_count, 1);
+        assert_eq!(sched.draw_call_count, 2);
+        assert_eq!(sched.render_pass_count, 1);
+
+        // Missing IndirectBuffer barrier must fail
+        let mut missing_ind_barrier = sample_valid_list();
+        missing_ind_barrier.register_buffer(
+            GuestBufferId(3),
+            GuestBufferDesc {
+                size_bytes: 64,
+                element_count: 16,
+                stride_bytes: 4,
+                role: GuestBufferRole::IndirectArgs,
+                initial_state: GuestResourceState::Undefined,
+            },
+        );
+        missing_ind_barrier.push(GuestCommand::ResourceBarrier(vec![
+            GuestBarrier {
+                target: GuestResourceTarget::Buffer {
+                    id: GuestBufferId(1),
+                    offset: 0,
+                    size: VK_WHOLE_SIZE,
+                },
+                before: GuestResourceState::CopyDst,
+                after: GuestResourceState::VertexBuffer,
+            },
+            GuestBarrier {
+                target: GuestResourceTarget::Buffer {
+                    id: GuestBufferId(2),
+                    offset: 0,
+                    size: VK_WHOLE_SIZE,
+                },
+                before: GuestResourceState::CopyDst,
+                after: GuestResourceState::IndexBuffer,
+            },
+            GuestBarrier {
+                target: GuestResourceTarget::Image {
+                    id: GuestImageId(1),
+                    is_depth: false,
+                },
+                before: GuestResourceState::Undefined,
+                after: GuestResourceState::ColorAttachment,
+            },
+        ]));
+        missing_ind_barrier.push(GuestCommand::BeginRenderPass {
+            color_target: GuestImageId(1),
+            depth_target: None,
+            clear_color: [0.0; 4],
+            clear_depth: 1.0,
+            width: 1280,
+            height: 720,
+        });
+        missing_ind_barrier.push(GuestCommand::BindGraphicsPipeline(GuestPipelineId(1)));
+        missing_ind_barrier.push(GuestCommand::SetViewportScissor {
+            x: 0.0,
+            y: 0.0,
+            width: 1280.0,
+            height: 720.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+            scissor_x: 0,
+            scissor_y: 0,
+            scissor_w: 1280,
+            scissor_h: 720,
+        });
+        missing_ind_barrier.push(GuestCommand::BindVertexBuffer {
+            slot: 0,
+            buffer: GuestBufferId(1),
+            offset: 0,
+            vertex_count: 15,
+            stride_bytes: 40,
+        });
+        missing_ind_barrier.push(GuestCommand::BindIndexBuffer {
+            buffer: GuestBufferId(2),
+            offset: 0,
+            index_count: 21,
+        });
+        missing_ind_barrier.push(GuestCommand::DrawIndexedIndirect {
+            indirect_buffer: GuestBufferId(3),
+            offset: 0,
+            draw_count: 1,
+            stride: 20,
+        });
+        missing_ind_barrier.push(GuestCommand::EndRenderPass);
+        assert!(validate_and_lower_command_list(&missing_ind_barrier).is_err());
     }
 }
