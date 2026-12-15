@@ -9,10 +9,12 @@ use crate::seh::SehUnwindTable;
 use rexs_core::{
     ErrorKind, FlightRecorder, HleCallDisposition, RexsError, SubsystemDomain, TelemetryValue,
 };
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+use rexs_hle::VfsHandle;
 use rexs_hle::{
     classify_import, HleCallArgs, HleCallValue, HleDispatchTable, HleRuntimeConfig,
     HleRuntimeContext, ImportResolution, SeekOrigin, SimulatedRhiDevice, ThreadingRuntime,
-    VfsHandle, VfsRouter, XAsyncStatus, XSystemDeviceType, WAIT_FAILED,
+    VfsRouter, XAsyncStatus, XSystemDeviceType, WAIT_FAILED,
 };
 use rexs_loader::{
     apply_base_relocations, parse_base_relocations, parse_static_tls,

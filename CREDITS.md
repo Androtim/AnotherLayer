@@ -12,13 +12,14 @@ ReXS (working engineering codename for **XBuild**, starting with beta **`XBuild 
 
 ## Contributors
 
-*(Merged PR authors and subsystem contributors will be listed here with their contributions.)*
+- **[@arthurvanl](https://github.com/arthurvanl) (Arthur)** — Linux Mesa RADV (`AMD Radeon RX 6600`) hardware verification, optional non-Windows D3D12 probe fix ([#8](https://github.com/Androtim/ReXS/pull/8)), and SPIR-V `OpGroupNonUniformQuadBroadcast` / `OpGroupNonUniformQuadSwap` opcode fix ([#9](https://github.com/Androtim/ReXS/pull/9))
 
 ---
 
 ## Reviewers & Hardware Testers
 
-*(Architecture reviewers and community testers contributing verified logs, reproductions, and benchmark runs will be listed here.)*
+- **[@arthurvanl](https://github.com/arthurvanl) (Arthur)** — First live Linux + AMD Mesa RADV (`RX 6600`, Vulkan `1.4.363`) hardware test logs and `spirv-val` verification ([#7](https://github.com/Androtim/ReXS/issues/7))
+- **Traktool** — Independent architecture discussions and shared non-code hardware telemetry research (`OrviaKnowledge`)
 
 ---
 
