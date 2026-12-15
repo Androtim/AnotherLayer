@@ -6,6 +6,9 @@ on:
     tags: ['*']
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   mirror:
     name: Push mirror to private GitLab

@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability or Copyrighted Upload Report
+    url: https://github.com/Androtim/ReXS/security/advisories/new
+    about: Report security issues or accidental copyrighted uploads privately instead of opening a public issue.

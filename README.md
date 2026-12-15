@@ -1,6 +1,6 @@
 # ReXS
 
-**ReXS** is a clean-room Windows and Linux compatibility layer built from scratch against public hardware and API specifications.
+**ReXS** is an independent Windows and Linux compatibility layer built from scratch against public hardware and API specifications.
 
 > **Bridging Name (`ReXS` -> `Build1`):** `ReXS` is the working/bridging name during early bring-up (`M0`–`M5`). At working beta (`M6`), the project transitions to **Build1** via a single-field config change in [`progress/config.json`](./progress/config.json).
 
@@ -8,11 +8,11 @@
 
 | Crate | Purpose |
 | :--- | :--- |
-| [`xtask`](./xtask) | Clean-room policy enforcement (`policy`), progress/devlog schema validation (`devlog-check`), and repo tooling. |
+| [`xtask`](./xtask) | Repository policy enforcement (`policy`), progress/devlog schema validation (`devlog-check`), and repo tooling. |
 | [`crates/rexs-core`](./crates/rexs-core) | Shared build metadata, structured `RexsError` types, platform capability summaries, and telemetry records. |
-| [`crates/rexs-loader`](./crates/rexs-loader) | Clean-room PE32+ (PE64) header, section, exception directory, and import table parser. |
+| [`crates/rexs-loader`](./crates/rexs-loader) | From-scratch PE32+ (PE64) header, section, exception directory, and import table parser. |
 | [`crates/rexs-rhi`](./crates/rexs-rhi) | Thin graphics backend traits (Vulkan 1.3/1.4 + D3D12), memory ownership classes, and closed-loop adaptive VRAM controller. |
-| [`crates/rexs-bench`](./crates/rexs-bench) | Clean-room JSON benchmark/telemetry report schema (`schema_version: 1`) and frame-time statistics calculator. |
+| [`crates/rexs-bench`](./crates/rexs-bench) | Independent JSON benchmark/telemetry report schema (`schema_version: 1`) and frame-time statistics calculator. |
 
 ## Progress Tracking & Local Preview (`progress/` & `site/`)
 
@@ -54,8 +54,9 @@ cargo deny check licenses
 
 ## Documentation & Governance
 
-- [CHARTER.md](./CHARTER.md) — Clean-room architecture charter, banned dead ends, and milestone gates (`M0`–`M6`).
+- [CHARTER.md](./CHARTER.md) — Architecture charter, banned dead ends, and milestone gates (`M0`–`M6`).
 - [LICENSE](./LICENSE) — Draft v1 Custom Personal-Use & Inbound-PR-Only Source-Available License.
-- [CONTRIBUTING.md](./CONTRIBUTING.md) — Clean-room provenance rules, Lightweight Inbound CLA, PR verification, and credit policy.
+- [CONTRIBUTING.md](./CONTRIBUTING.md) — Original-work contribution rules, Lightweight Inbound CLA, PR verification, and credit policy.
+- [SECURITY.md](./SECURITY.md) — Private vulnerability reporting and zero-tolerance prohibited-content policy.
 - [CREDITS.md](./CREDITS.md) — Maintainers, contributors, testers, and public specification references.
 - [deny.toml](./deny.toml) — `cargo-deny` license and dependency allowlist policy.

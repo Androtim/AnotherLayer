@@ -1,0 +1,12 @@
+# Default owner for every path in the repository
+* @Androtim
+
+# Explicit ownership for licensing, governance, security, and CI tooling
+/LICENSE @Androtim
+/CONTRIBUTING.md @Androtim
+/CREDITS.md @Androtim
+/SECURITY.md @Androtim
+/CHARTER.md @Androtim
+/deny.toml @Androtim
+/xtask/ @Androtim
+/.github/ @Androtim
