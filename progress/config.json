@@ -6,7 +6,7 @@
   "beta_milestone": "M6",
   "current_stage": "M4 (M3 2/2 Complete)",
   "status_note": "M0 (5/5), M1 (4/4), M2 (4/4), and M3 (2/2) complete: live Vulkan 1.4.357 async transfer queue streaming, 32 MiB bounded placed reuse, 4 KiB small-texture pool with vendor alignment guard (1024 B -> 4096 B, 93.75% alignment savings), 4 MiB HOST_CACHED readback cap, and 60-tick live RTX 4060 Ti closed-loop VRAM pressure & bidirectional recovery verified (peak 6127/7181 MiB, 14 idle slabs evicted, full recovery at T47, 0 OOM/TDR, rows_lost == 0). Advancing to M4.",
-  "plain_status_note": "Milestone M3 is complete (2 of 2 streaming & memory gates passed): background asset streaming, smart texture packing, and closed-loop VRAM pressure recovery now run live on our RTX 4060 Ti—automatically freeing unused GPU memory under heavy external load and recovering smoothly once load clears. Next up is M4: full shader coverage and hardware ray tracing.",
+  "plain_status_note": "Stages M0 through M3 are complete! Background asset streaming, smart texture packing, and live GPU memory recovery now run on our RTX 4060 Ti—freeing unused VRAM when other apps need space and bouncing back smoothly when they close. Next up is M4: full shaders and hardware ray tracing.",
   "repo_visibility": "private-preview",
   "brand_transition_rule": "Change display_name from ReXS to Build1 when M6 working beta is reached.",
   "verification_rigs": [
@@ -16,7 +16,7 @@
       "os": "Windows x86-64",
       "backends": ["Vulkan 1.3/1.4", "D3D12 Oracle"],
       "m2_bringup_status": "pass",
-      "m2_bringup_label": "M2–M3 GPU & Live VRAM Pressure: PASS (Hash + 60-Tick Soak Verified)",
+      "m2_bringup_label": "M2–M3 GPU & Live VRAM Test: PASS (60-Tick RTX 4060 Ti Verified)",
       "gameplay_fps_status": "pending",
       "gameplay_fps_label": "Gameplay FPS (M5): Coming in M5"
     },

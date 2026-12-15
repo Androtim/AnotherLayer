@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>ReXS — Progress Tracker</title>
+  <title>ReXS — Build1 Tracker</title>
   <script>
     (function () {
       try {
@@ -21,8 +21,8 @@
   <header class="topbar">
     <div class="container topbar-inner">
       <a href="#updates" class="brand-lockup">
-        <span class="brand-name" id="brand-name">ReXS</span>
-        <span class="brand-sub" id="brand-sub">Progress Tracker</span>
+        <span class="brand-mark" id="brand-name">ReXS</span>
+        <span class="brand-sub" id="brand-sub">Build1 Tracker</span>
       </a>
 
       <nav class="nav-tabs" aria-label="Primary sections">
@@ -32,10 +32,10 @@
       </nav>
 
       <button type="button" class="theme-toggle" id="theme-toggle" aria-label="Switch color theme" aria-pressed="false">
-        <svg class="icon-moon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <svg class="icon-moon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
         </svg>
-        <svg class="icon-sun" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <svg class="icon-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <circle cx="12" cy="12" r="4"></circle>
           <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
         </svg>
@@ -50,17 +50,20 @@
     <!-- VIEW 1: UPDATES -->
     <section id="view-updates" class="view-panel" data-view="updates">
       <section class="card summary-card" aria-labelledby="hero-title">
-        <div class="summary-top">
-          <div>
-            <div class="eyebrow" id="hero-eyebrow">Working codename: ReXS &middot; Stage M1</div>
-            <h1 class="hero-title" id="hero-title">Building Build1 from scratch</h1>
+        <div class="summary-banner">
+          <div class="summary-top">
+            <div>
+              <div class="eyebrow" id="hero-eyebrow">Working name: ReXS &middot; Stage M4</div>
+              <h1 class="hero-title" id="hero-title">Building Build1 from scratch</h1>
+            </div>
+            <a href="#roadmap" class="hero-cta">View full roadmap &rarr;</a>
           </div>
-          <a href="#roadmap" class="inline-link">View full roadmap &rarr;</a>
         </div>
 
-        <div class="progress-rail" id="milestone-progress-rail" aria-label="Overall milestone progress"></div>
-
-        <p class="summary-sentence" id="hero-week-note">Loading this week’s update…</p>
+        <div class="summary-body">
+          <div class="progress-rail" id="milestone-progress-rail" aria-label="Overall milestone progress"></div>
+          <p class="summary-sentence" id="hero-week-note">Loading this week’s update…</p>
+        </div>
       </section>
 
       <div class="section-heading">
@@ -75,7 +78,7 @@
     <section id="view-roadmap" class="view-panel hidden" data-view="roadmap">
       <div class="section-heading">
         <h1 class="page-title" id="roadmap-title">Project Roadmap</h1>
-        <p class="section-subtitle">Seven clear stages taking ReXS from a clean-room starting point to the Build1 working beta.</p>
+        <p class="section-subtitle">Seven clear steps taking ReXS from a fresh codebase with zero game files to the Build1 working beta.</p>
       </div>
 
       <div class="timeline" id="roadmap-timeline"></div>
@@ -85,15 +88,15 @@
     <section id="view-telemetry" class="view-panel hidden" data-view="telemetry">
       <div class="section-heading">
         <h1 class="page-title">Live Telemetry &amp; Benchmarks</h1>
-        <p class="section-subtitle">Real automated test telemetry today; live game benchmarks arrive once the graphics pipeline boots at M5.</p>
+        <p class="section-subtitle">Real automated hardware tests today; live game benchmarks arrive once the graphics pipeline boots at M5.</p>
       </div>
 
       <div class="info-banner" id="trace-disclaimer">
-        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <circle cx="12" cy="12" r="10"></circle>
           <path d="M12 16v-4M12 8h.01"></path>
         </svg>
-        <span id="trace-disclaimer-text">Early engineering build — M2 GPU bring-up &amp; M3 live RTX 4060 Ti VRAM pressure recovery verified; live gameplay FPS benchmarks unlock at M5.</span>
+        <span id="trace-disclaimer-text">Early engineering build — M2 graphics bring-up &amp; M3 live RTX 4060 Ti VRAM recovery verified; live gameplay FPS benchmarks unlock at M5.</span>
       </div>
 
       <article class="card chart-card">
@@ -102,11 +105,11 @@
             <div class="chart-title-row">
               <h2 class="card-title">Adaptive VRAM Controller</h2>
               <div class="trace-toggle" role="group" aria-label="Telemetry trace source">
-                <button type="button" class="trace-toggle-btn is-active" data-trace-source="m3" aria-pressed="true">Live RTX 4060 Ti (M3)</button>
-                <button type="button" class="trace-toggle-btn" data-trace-source="m0" aria-pressed="false">Synthetic Harness (M0)</button>
+                <button type="button" class="trace-toggle-btn is-active" data-trace-source="m3" aria-pressed="true">Real RTX 4060 Ti Live Test (M3)</button>
+                <button type="button" class="trace-toggle-btn" data-trace-source="m0" aria-pressed="false">Simulated Stress Test (M0)</button>
               </div>
             </div>
-            <p class="card-desc" id="trace-card-desc">Live 60-tick RTX 4060 Ti VK_EXT_memory_budget soak under a real 1.9 GB external Vulkan allocation — trimming idle slabs and recovering automatically.</p>
+            <p class="card-desc" id="trace-card-desc">Real 60-tick test on our RTX 4060 Ti while another app allocates 1.9 GB of GPU memory — ReXS frees unused slabs automatically and recovers as soon as the app closes.</p>
           </div>
           <div class="chart-legend">
             <span class="legend-item"><i class="swatch swatch-used"></i>Total Used</span>
@@ -120,7 +123,7 @@
         <div class="inline-stats" id="trace-inline-stats"></div>
 
         <div class="chart-frame">
-          <svg id="vram-trace-svg" viewBox="0 0 920 370" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Adaptive VRAM utilization and pressure chart"></svg>
+          <svg id="vram-trace-svg" viewBox="0 0 920 420" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Adaptive VRAM utilization and pressure chart"></svg>
         </div>
 
         <div class="readout-strip" id="trace-readout"></div>
@@ -150,15 +153,15 @@
         <div class="card-head">
           <div>
             <h2 class="card-title">Hardware Verification Matrix</h2>
-            <p class="card-desc">Live M2 graphics bring-up status on target test rigs; full gameplay FPS benchmarks unlock at M5.</p>
+            <p class="card-desc">Live graphics and memory test status on our target test PCs; full gameplay FPS benchmarks unlock at M5.</p>
           </div>
         </div>
         <div class="hardware-list" id="hardware-matrix-list"></div>
       </article>
 
       <div class="card promise-card">
-        <div class="promise-title">100% clean-room &middot; Zero game files or modified shaders &middot; Public progress log</div>
-        <p class="promise-copy">Every commit is checked automatically on Windows and Linux for clean-room provenance, open-source license compliance, and zero proprietary assets.</p>
+        <div class="promise-title">Built from scratch &middot; Zero game files or modified shaders &middot; Open progress log</div>
+        <p class="promise-copy">Every change is checked automatically on Windows and Linux for open-source license compliance and zero proprietary assets.</p>
       </div>
     </section>
   </main>

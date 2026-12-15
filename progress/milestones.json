@@ -3,23 +3,23 @@
   "milestones": [
     {
       "id": "M0",
-      "title": "Foundation & Governance",
+      "title": "Foundation & Safety Checks",
       "target_brand": "ReXS",
       "status": "pass",
-      "plain_description": "Set up a clean-room workspace, open-source license rules, and automated tests on Windows and Linux so every contribution stays safe and verifiable.",
-      "summary": "Clean-room repo initialization, license/provenance policy enforcement, workspace crate skeleton, and dual-OS CI.",
+      "plain_description": "Set up a fresh workspace with zero game files, open-source license rules, and automatic tests on Windows and Linux so every update stays safe and verifiable.",
+      "summary": "Fresh repo setup, license and safety policy checks, workspace crate skeleton, and dual-OS CI.",
       "exit_criteria": "Git repo initialized with LICENSE (Draft v1), CHARTER.md, CONTRIBUTING.md, CREDITS.md, deny.toml; xtask policy, cargo fmt, cargo clippy, cargo test, and CI workflow green across Windows + Linux.",
       "gates": [
         {
           "id": "M0-G1",
-          "label": "Governance & Clean-Room Charter",
+          "label": "Project Charter & Open-Source Rules",
           "status": "pass",
           "acceptance_criteria": "LICENSE (Draft v1), CHARTER.md, CONTRIBUTING.md, CREDITS.md, and deny.toml committed with zero banned origins or proprietary references.",
           "evidence": "Committed in 206de9a; verified by xtask policy."
         },
         {
           "id": "M0-G2",
-          "label": "Automated Clean-Room Policy & License Guard",
+          "label": "Automatic Safety & License Checks",
           "status": "pass",
           "acceptance_criteria": "xtask policy rejects banned tokens, secret patterns, >1 MB blobs, and GPL markers; cargo-deny enforces permissive license allowlist.",
           "evidence": "xtask policy + xtask devlog-check + deny.toml configured."
@@ -52,13 +52,13 @@
       "title": "PE64 Mapping & .pdata ISA Rewriter",
       "target_brand": "ReXS",
       "status": "pass",
-      "plain_description": "Load the executable into memory and translate console-specific CPU instructions so standard Intel and AMD PCs can run the code without crashing.",
-      "summary": "Clean-room PE32+ mapping, static TLS, eager .pdata AMD-ISA rewriter, and minimal Win64/GDK HLE reaching device/queue init.",
-      "exit_criteria": "Clean-room PE64 mapper, static TLS, eager .pdata AMD-ISA rewriter (clzero/insertq/extrq/wait), minimal HLE reaching first GPU device/queue init with 0 unhandled #UD traps and lossless event trace.",
+      "plain_description": "Load the executable into memory and translate console-specific CPU instructions so standard Intel and AMD PCs can run it smoothly.",
+      "summary": "Built-from-scratch PE32+ mapping, static TLS, eager .pdata AMD-ISA rewriter, and minimal Win64/GDK HLE reaching device/queue init.",
+      "exit_criteria": "Built-from-scratch PE64 mapper, static TLS, eager .pdata AMD-ISA rewriter (clzero/insertq/extrq/wait), minimal HLE reaching first GPU device/queue init with 0 unhandled #UD traps and lossless event trace.",
       "gates": [
         {
           "id": "M1-G1",
-          "label": "Clean-Room PE32+ Header, Section & Import Parser",
+          "label": "PE32+ Header, Section & Import Parser",
           "status": "pass",
           "acceptance_criteria": "Parses DOS/COFF/Optional64 headers, section tables, RVA-to-offset mapping, and import lookup tables with bounds validation.",
           "evidence": "Implemented in crates/rexs-loader/src/lib.rs with synthetic PE64 parser tests."
@@ -68,14 +68,14 @@
           "label": "Static TLS Directory Mapping & Relocations",
           "status": "pass",
           "acceptance_criteria": "Maps PE32+ base relocations and initializes static TLS slots cleanly across worker threads.",
-          "evidence": "Implemented clean-room DataDirectory[5] (.reloc DIR64/HIGHLOW/ABSOLUTE) applier and DataDirectory[9] (IMAGE_TLS_DIRECTORY64) template extractor + TlsSlotManager in crates/rexs-loader/src/{reloc,tls}.rs with overflow and multi-slot tests."
+          "evidence": "Implemented DataDirectory[5] (.reloc DIR64/HIGHLOW/ABSOLUTE) applier and DataDirectory[9] (IMAGE_TLS_DIRECTORY64) template extractor + TlsSlotManager in crates/rexs-loader/src/{reloc,tls}.rs with overflow and multi-slot tests."
         },
         {
           "id": "M1-G3",
           "label": "Eager .pdata AMD-ISA Rewriter",
           "status": "pass",
           "acceptance_criteria": "Walks .pdata runtime functions and lowers clzero, insertq, extrq, and wait to native x86-64/SSE2 thunks with 0 unhandled #UD traps.",
-          "evidence": "Implemented clean-room .pdata walker with section-bounds + 4M OOM guard (verified >300k entries), x86-64 length/opcode decoder, eager clzero/extrq/insertq/monitorx/mwaitx rewriter, and read-only rexs-inspect CLI; local 120 MB PE64 recon scanned 299,257 .pdata functions (22,485,869 insns, 21 AMD-ISA sites) in ~255 ms with 0 unhandled #UD traps."
+          "evidence": "Implemented .pdata walker with section-bounds + 4M OOM guard (verified >300k entries), x86-64 length/opcode decoder, eager clzero/extrq/insertq/monitorx/mwaitx rewriter, and read-only rexs-inspect CLI; local 120 MB PE64 recon scanned 299,257 .pdata functions (22,485,869 insns, 21 AMD-ISA sites) in ~255 ms with 0 unhandled #UD traps."
         },
         {
           "id": "M1-G4",
@@ -91,7 +91,7 @@
       "title": "Thin rexs-rhi Bring-Up & First Draw Oracles",
       "target_brand": "ReXS",
       "status": "pass",
-      "plain_description": "Connect the Vulkan and Direct3D 12 graphics backends and render our first pixel-accurate reference frame.",
+      "plain_description": "Connect the Vulkan and Direct3D 12 graphics backends and draw our first pixel-accurate test frames.",
       "summary": "Live Vulkan 1.3/1.4 and D3D12 backends, 2-level 64 KiB VA page table, shader IR pipeline, and first deterministic draw parity.",
       "exit_criteria": "D3D12 oracle + Vulkan 1.3/1.4 backend, 2-level 64 KiB VA page table, 5-class ownership, shader pipeline with >= 98% spirv-val pass rate, 100% GPU differential ISA oracle parity, and first deterministic frame SSIM >= 0.995 vs D3D12 oracle.",
       "gates": [
@@ -113,7 +113,7 @@
           "id": "M2-G3",
           "label": "Deterministic Reference Draw Oracles & Hash Gates",
           "status": "pass",
-          "acceptance_criteria": "Clean-room RHI command list IR (ClearColor, SetPipeline, DrawIndexedTriangle, DrawTexturedQuad, Barrier) executed on ReferenceRhiDevice across 3 canonical 64x64 RGBA8 scenes with cross-platform FNV-1a & SHA-256 hash gates.",
+          "acceptance_criteria": "Original RHI command list IR (ClearColor, SetPipeline, DrawIndexedTriangle, DrawTexturedQuad, Barrier) executed on ReferenceRhiDevice across 3 canonical 64x64 RGBA8 scenes with cross-platform FNV-1a & SHA-256 hash gates.",
           "evidence": "Implemented in crates/rexs-rhi/src/oracle.rs + m2_rhi_oracle_telemetry harness (FNV-1a: 0x0ad3189f66eda325, 0x5159e169e239cf55, 0x2c754b824efe2b25; rows_lost == 0)."
         },
         {
@@ -121,7 +121,7 @@
           "label": "Live Hardware Vulkan 1.3/1.4 & D3D12 Device Bring-Up",
           "status": "pass",
           "acceptance_criteria": "Live Vulkan 1.3/1.4 & D3D12 hardware device/queue bring-up, live VK_EXT_memory_budget & IDXGIAdapter3 budget probes, and real GPU execution + HOST_CACHED readback matching ReferenceRhiDevice oracles.",
-          "evidence": "Verified on NVIDIA GeForce RTX 4060 Ti (Vulkan 1.4.357 + D3D12 SM 6.7 Tier 3 DXR 1.2, matching LUID f716010000000000, live 7181 MiB budget): oracle_clear_color pixel-exact match (FNV-1a 0x0ad3189f66eda325) on both APIs, and Vulkan dynamic-rendering clean-room SPIR-V 1.3 oracle_gradient_triangle SSIM=0.999965 (rows_lost == 0)."
+          "evidence": "Verified on NVIDIA GeForce RTX 4060 Ti (Vulkan 1.4.357 + D3D12 SM 6.7 Tier 3 DXR 1.2, matching LUID f716010000000000, live 7181 MiB budget): oracle_clear_color pixel-exact match (FNV-1a 0x0ad3189f66eda325) on both APIs, and Vulkan dynamic-rendering custom SPIR-V 1.3 oracle_gradient_triangle SSIM=0.999965 (rows_lost == 0)."
         }
       ]
     },
@@ -130,7 +130,7 @@
       "title": "Streaming, Memory Reuse & Closed-Loop VRAM Stability",
       "target_brand": "ReXS",
       "status": "pass",
-      "plain_description": "Add smooth background asset streaming and smart VRAM budgeting so frame rates stay steady even when other apps use GPU memory.",
+      "plain_description": "Add smooth background asset streaming and smart GPU memory budgeting so frame rates stay steady even when other apps use VRAM.",
       "summary": "Async transfer streaming, bounded placed reuse, 4 KiB small-texture pools, and live closed-loop VRAM pressure recovery.",
       "exit_criteria": "Async transfer streaming, 32 MiB bounded placed reuse, 4 KiB small-texture pool (with vendor alignment guard), 4 MiB readback cap, and live closed-loop VRAM pressure recovery passing synthetic thrash/pressure tests with 0 OOM/DRED.",
       "gates": [
@@ -206,14 +206,14 @@
       "target_brand": "Build1",
       "status": "pending",
       "plain_description": "Package a reproducible public build, finalize licensing, and officially switch the project name from ReXS to Build1.",
-      "summary": "Reproducible release build, provenance manifest, final LICENSE review, and transition from working name ReXS to Build1.",
-      "exit_criteria": "Automated reproducible build & provenance manifest, final legal review of LICENSE, full regression matrix green on multi-vendor GPU rigs, and maintainer tag for first official release.",
+      "summary": "Reproducible release build, build & license manifest, final LICENSE review, and transition from working name ReXS to Build1.",
+      "exit_criteria": "Automated reproducible build & license manifest, final legal review of LICENSE, full regression matrix green on multi-vendor GPU rigs, and maintainer tag for first official release.",
       "gates": [
         {
           "id": "M6-G1",
-          "label": "Reproducible Build & Provenance Manifest",
+          "label": "Reproducible Build & License Manifest",
           "status": "pending",
-          "acceptance_criteria": "Deterministic release packaging with clean-room provenance manifest and zero banned artifacts.",
+          "acceptance_criteria": "Deterministic release packaging with open-source license manifest and zero banned artifacts.",
           "evidence": "Not yet implemented."
         },
         {

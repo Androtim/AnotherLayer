@@ -1,21 +1,21 @@
 {
   "schema_version": 1,
   "date": "2026-12-15",
-  "title": "Day 1: Clean-Room M0 (5/5), M1 (4/4), M2 (4/4) & M3 (2/2) Live RTX 4060 Ti Vulkan 1.4 Streaming & Closed-Loop VRAM Recovery",
-  "plain_title": "Day 1: Foundation, loader, graphics bring-up & live RTX 4060 Ti VRAM pressure recovery complete (M0–M3)",
+  "title": "Day 1: M0 (5/5), M1 (4/4), M2 (4/4) & M3 (2/2) Live RTX 4060 Ti Vulkan 1.4 Streaming & Closed-Loop VRAM Recovery",
+  "plain_title": "Day 1: Foundation, loader, graphics bring-up & live RTX 4060 Ti memory recovery complete (M0–M3)",
   "stage": "M4 (M3 2/2 Complete)",
   "brand": "ReXS",
   "summary": "Completed M0 (5/5), M1 (4/4), M2 (4/4), and M3 (2/2): live Vulkan 1.4.357 async transfer queue + timeline semaphore streaming (221 async uploads, 6.1 MB), 32 MiB bounded VkDeviceMemory placed reuse (60 hits), 4 KiB small-texture sub-allocator with real vkGetImageMemoryRequirements vendor alignment guard (observed 1024 B -> effective 4096 B, saving 3,686,400 B / 93.75% across 60 textures), 4 MiB HOST_CACHED readback cap (readback_cap_hits=1, 0 stalls), and a 60-tick live RTX 4060 Ti closed-loop VRAM pressure soak under a real 1920 MiB secondary Vulkan DeviceLocal allocation (peak 6127/7181 MiB, min headroom 913 MiB, 14 idle reuse slabs / 28 MiB evicted under pressure, full bidirectional recovery at Tick 47 with 0 OOM/TDR and rows_lost == 0).",
-  "plain_summary": "We stood up the clean-room ReXS workspace, finished the CPU loader and dual-API graphics bring-up, and completed Milestone M3 (2/2) on real RTX 4060 Ti hardware—streaming assets asynchronously, packing small textures tightly, and proving the adaptive VRAM controller trims memory under external GPU load and recovers smoothly when load clears.",
+  "plain_summary": "We built the ReXS codebase from scratch with zero game files, finished the CPU loader and graphics bring-up on Vulkan and Direct3D 12, and completed Stage M3 on a real RTX 4060 Ti—streaming assets in the background, packing small textures tightly, and proving our adaptive memory controller frees unused VRAM under heavy load and recovers smoothly once load clears.",
   "highlights": [
-    "Completed M0 (5/5): automated clean-room policy, permissive license enforcement, dual-OS CI, and private GitLab backup mirror.",
-    "Completed M1 (4/4): bounds-checked PE64 mapper, static TLS, eager .pdata AMD-ISA rewriter (299,257 functions, 0 unhandled #UD traps), and Win64/GDK HLE boot tracer (rows_lost == 0).",
-    "Completed M2 (4/4): thin GraphicsDevice seam, 2-level 64 KiB GPU VA page table, live Vulkan 1.4.357 + D3D12 SM 6.7 bring-up on RTX 4060 Ti (7181 MiB live budget, pixel-exact clear oracle 0x0ad3189f66eda325, gradient triangle SSIM 0.999965).",
-    "Completed M3-G1 (Live Vulkan Streaming & Pools): implemented distinct async transfer queue + VK_SEMAPHORE_TYPE_TIMELINE streaming (221 async uploads), 32 MiB bounded VkDeviceMemory placed reuse pool (60 hits), 4 KiB small-texture pool with real vkGetImageMemoryRequirements vendor guard (1024 B -> 4096 B, 93.75% alignment savings), and 4 MiB HOST_CACHED readback cap.",
-    "Completed M3-G2 (Live 60-Tick RTX 4060 Ti VRAM Pressure Soak): injected 1920 MiB real secondary Vulkan DeviceLocal pressure (peak 6127/7181 MiB, min headroom 913 MiB), automatically evicting 14 idle 2 MiB reuse slabs (28 MiB) + trimming streaming cache before recovering bidirectionally to Nominal at Tick 47 (0 OOM, 0 device-lost, rows_lost == 0)."
+    "Completed Stage M0 (Foundation): fresh codebase with zero game files, automatic safety & license checks, Windows + Linux CI, and private GitLab backup mirror.",
+    "Completed Stage M1 (Loader): bounds-checked PE64 loader, static TLS, eager console CPU instruction rewriter (299,257 functions, 0 unhandled traps), and Windows API startup tests (0 lost log rows).",
+    "Completed Stage M2 (Graphics): graphics abstraction layer, 64 KiB GPU virtual memory table, and live Vulkan 1.4.357 + D3D12 SM 6.7 bring-up on RTX 4060 Ti (7181 MiB live budget, pixel-exact clear match, triangle SSIM 0.999965).",
+    "Completed Stage M3-G1 (Live Streaming): async transfer queue streaming (221 uploads), 32 MiB bounded memory reuse pool (60 hits), 4 KiB small-texture pool saving 93.75% alignment space, and 4 MiB readback cap.",
+    "Completed Stage M3-G2 (Live RTX 4060 Ti Stress Test): ran a real 1.9 GB external GPU allocation alongside ReXS (peak 6127/7181 MiB, min headroom 913 MiB), automatically freeing 28 MiB of idle slabs before recovering smoothly at Tick 47 with zero crashes."
   ],
   "plain_next_focus": [
-    "Advance to Milestone M4: full command-list/shader coverage, hardware RayQuery + serialized AS storage, and 4K visual parity (SSIM >= 0.990)."
+    "Start Stage M4: full shader coverage, hardware ray tracing, HDR/VRR display support, and crisp 4K visual checks."
   ],
   "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"],
   "commits": [
@@ -31,7 +31,7 @@
   "shipped": [
     {
       "subsystem": "Infra",
-      "title": "Clean-room governance, xtask policy guard & cargo-deny GPL blocklist",
+      "title": "Project charter, xtask safety guard & cargo-deny GPL blocklist",
       "detail": "Added CHARTER.md, LICENSE (Draft v1), CONTRIBUTING.md, CREDITS.md, deny.toml, and xtask policy scanner rejecting banned origin tokens, proprietary identifiers, >1 MB blobs, GPL markers, and secret patterns.",
       "artifact": "xtask/src/main.rs"
     },
@@ -49,19 +49,19 @@
     },
     {
       "subsystem": "Loader",
-      "title": "Clean-room PE32+ (PE64) parser and RVA mapper",
+      "title": "Built-from-scratch PE32+ (PE64) parser and RVA mapper",
       "detail": "Implemented bounds-checked DOS/COFF/Optional64 parsing, section table RVA-to-offset translation, .pdata directory lookup, and Import Lookup Table parsing against Microsoft PE/COFF specs.",
       "artifact": "crates/rexs-loader/src/lib.rs"
     },
     {
       "subsystem": "RHI",
       "title": "Thin RHI seam & closed-loop AdaptiveVramController prototype",
-      "detail": "Defined Vulkan 1.3/1.4 + D3D12 baseline capability checks, 5-class directional MemoryClass ownership, and a scale-invariant hysteresis AdaptiveVramController driven by normalized budget utilization.",
+      "detail": "Defined Vulkan 1.3/1.4 + D3D12 baseline capability checks, 5-class directional MemoryClass ownership, and a scale-independent hysteresis AdaptiveVramController driven by normalized budget utilization.",
       "artifact": "crates/rexs-rhi/src/lib.rs"
     },
     {
       "subsystem": "Bench",
-      "title": "Clean-room RFC 8259 JSON report & 120-tick synthetic VRAM trace generator",
+      "title": "Built-from-scratch RFC 8259 JSON report & 120-tick synthetic VRAM trace generator",
       "detail": "Implemented BenchmarkReport (schema_version: 1) and deterministic FrameStats (mean, p50/p95/p99, 1% low, 0.1% low), plus adaptive_vram_trace example emitting progress/traces/m0-adaptive-vram-trace.json.",
       "artifact": "crates/rexs-bench/examples/adaptive_vram_trace.rs"
     },
@@ -74,19 +74,19 @@
     {
       "subsystem": "Core",
       "title": "Lossless 5-domain FlightRecorder & OrviaKnowledge v0.1 exporter",
-      "detail": "Implemented thread-safe FlightRecorder enforcing rows_lost == 0 across Loader/CPU, 5-class Memory/DMA, RHI/Pacing, HLE/Health, and Provenance, exporting flight_log.jsonl, compact summary JSON, and path-sanitized OrviaKnowledge v0.1 records.",
+      "detail": "Implemented thread-safe FlightRecorder enforcing rows_lost == 0 across Loader/CPU, 5-class Memory/DMA, RHI/Pacing, HLE/Health, and Policy domains, exporting flight_log.jsonl, compact summary JSON, and path-sanitized OrviaKnowledge v0.1 records.",
       "artifact": "crates/rexs-core/src/telemetry.rs"
     },
     {
       "subsystem": "Loader",
       "title": "M1-G2: PE32+ base relocations (.reloc) & static TLS slot allocator",
-      "detail": "Implemented clean-room DataDirectory[5] parser/applier (ABSOLUTE, HIGHLOW with i32 overflow check, DIR64) and DataDirectory[9] IMAGE_TLS_DIRECTORY64 template extractor, callback list parser, and multi-thread TlsSlotManager.",
+      "detail": "Implemented DataDirectory[5] parser/applier (ABSOLUTE, HIGHLOW with i32 overflow check, DIR64) and DataDirectory[9] IMAGE_TLS_DIRECTORY64 template extractor, callback list parser, and multi-thread TlsSlotManager.",
       "artifact": "crates/rexs-loader/src/reloc.rs"
     },
     {
       "subsystem": "Loader",
       "title": "M1-G3: Eager .pdata AMD-ISA scanner/rewriter & rexs-inspect CLI",
-      "detail": "Implemented clean-room .pdata RUNTIME_FUNCTION walker, x86-64 instruction length/opcode decoder, eager clzero/extrq/insertq/monitorx/mwaitx rewriter with bit-exact software emulators, and read-only rexs-inspect audit CLI.",
+      "detail": "Implemented .pdata RUNTIME_FUNCTION walker, x86-64 instruction length/opcode decoder, eager clzero/extrq/insertq/monitorx/mwaitx rewriter with bit-exact software emulators, and read-only rexs-inspect audit CLI.",
       "artifact": "crates/rexs-loader/src/pdata_isa.rs"
     },
     {
@@ -97,7 +97,7 @@
     },
     {
       "subsystem": "Loader",
-      "title": "M1-G3/G4: Section-bounded .pdata table parser & clean-room rexs-hle runtime",
+      "title": "M1-G3/G4: Section-bounded .pdata table parser & original rexs-hle runtime",
       "detail": "Replaced fixed 262k .pdata entry cap with section-bounds validation + 4M OOM guard (verified >300k synthetic entries and 299,257 real PE64 functions), added crates/rexs-hle (API-Set/GDK classifier, XMem/XSystem/XAsync/DStorage/DXGI/D3D12 shims bridged to rexs-rhi::GraphicsDevice, and lossless audit_imports), and passed end-to-end m1_boot_tracer integration test with rows_lost == 0.",
       "artifact": "crates/rexs-hle/tests/m1_boot_tracer.rs"
     },
@@ -109,14 +109,14 @@
     },
     {
       "subsystem": "RHI",
-      "title": "M2-G3: Clean-room RHI command IR, ReferenceRhiDevice software rasterizer & hash gates",
+      "title": "M2-G3: Original RHI command IR, ReferenceRhiDevice software rasterizer & hash gates",
       "detail": "Defined CommandOp IR (ClearColor, SetPipeline, DrawIndexedTriangle, DrawTexturedQuad, Barrier), deterministic pure-Rust ReferenceRhiDevice implementing GraphicsDevice with exact integer/fixed-point rasterization, and FNV-1a / SHA-256 visual hash-gate verification across 3 canonical 64x64 RGBA8 scenes plus m2_rhi_oracle_telemetry trace (rows_lost == 0).",
       "artifact": "progress/traces/m2-rhi-oracle-telemetry.json"
     },
     {
       "subsystem": "RHI",
       "title": "M2-G4: Live Vulkan 1.3/1.4 & Windows D3D12 hardware bring-up, budget probes & GPU draw oracles",
-      "detail": "Implemented zero-dependency dynamic Vulkan 1.3/1.4 loader/device (vulkan.rs) with clean-room SPIR-V 1.3 oracle shaders and dynamic rendering, plus live Windows DXGI/D3D12 COM vtable backend (d3d12.rs) with BackendUnavailable Linux stub, verified via rexs-gpu-probe on RTX 4060 Ti (pixel-exact clear oracle 0x0ad3189f66eda325 on both APIs, Vulkan triangle SSIM 0.999965, live 7181 MiB budget, rows_lost == 0).",
+      "detail": "Implemented zero-dependency dynamic Vulkan 1.3/1.4 loader/device (vulkan.rs) with custom SPIR-V 1.3 oracle shaders and dynamic rendering, plus live Windows DXGI/D3D12 COM vtable backend (d3d12.rs) with BackendUnavailable Linux stub, verified via rexs-gpu-probe on RTX 4060 Ti (pixel-exact clear oracle 0x0ad3189f66eda325 on both APIs, Vulkan triangle SSIM 0.999965, live 7181 MiB budget, rows_lost == 0).",
       "artifact": "progress/traces/m2-live-gpu-bringup.json"
     },
     {
@@ -143,7 +143,7 @@
     },
     {
       "command": "cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- policy",
-      "result": "PASS (0 clean-room policy or secret violations)"
+      "result": "PASS (0 policy or secret violations)"
     },
     {
       "command": "cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- devlog-check",

@@ -31,20 +31,20 @@
     return node;
   }
 
-  function svgCheckIcon() {
+  function svgCheckIcon(size, strokeWidth) {
     const ns = "http://www.w3.org/2000/svg";
     const svg = document.createElementNS(ns, "svg");
     svg.setAttribute("viewBox", "0 0 16 16");
-    svg.setAttribute("width", "14");
-    svg.setAttribute("height", "14");
+    svg.setAttribute("width", String(size || 18));
+    svg.setAttribute("height", String(size || 18));
     svg.setAttribute("fill", "none");
     svg.setAttribute("stroke", "currentColor");
-    svg.setAttribute("stroke-width", "2.2");
+    svg.setAttribute("stroke-width", String(strokeWidth || 2.6));
     svg.setAttribute("stroke-linecap", "round");
     svg.setAttribute("stroke-linejoin", "round");
     svg.setAttribute("aria-hidden", "true");
     const path = document.createElementNS(ns, "path");
-    path.setAttribute("d", "M3.5 8.5l3 3 6-6.5");
+    path.setAttribute("d", "M3.2 8.4l3.1 3.1 6.5-6.8");
     svg.appendChild(path);
     return svg;
   }
@@ -135,20 +135,22 @@
     const cfg = STATE.config;
     const brand = getActiveBrand();
     const release = cfg.release_name || "Build1";
-    const stageShort = (cfg.current_stage || "M1").split(" ")[0];
+    const stageShort = (cfg.current_stage || "M4").split(" ")[0];
+    const doneStages = (STATE.milestones?.milestones || []).filter((m) => m.status === "pass").length;
+    const totalStages = (STATE.milestones?.milestones || []).length || 7;
 
-    document.title = `${brand} — Progress Tracker`;
+    document.title = `${brand} — ${release} Tracker`;
     document.getElementById("brand-name").textContent = brand;
-    document.getElementById("brand-sub").textContent = "Progress Tracker";
+    document.getElementById("brand-sub").textContent = `${release} Tracker`;
     document.getElementById("footer-brand").textContent = `${brand} Local Preview`;
 
     const eyebrow = document.getElementById("hero-eyebrow");
     const heroTitle = document.getElementById("hero-title");
     if (brand === release) {
-      eyebrow.textContent = `${release} Working Beta · Stage ${cfg.current_stage}`;
+      eyebrow.textContent = `${release} Working Beta · Stage ${stageShort} · ${doneStages} of ${totalStages} stages done`;
       heroTitle.textContent = `${release} — Working Beta`;
     } else {
-      eyebrow.textContent = `Working codename: ${cfg.working_name || brand} · Currently in Stage ${stageShort}`;
+      eyebrow.textContent = `Working name: ${cfg.working_name || brand} · Stage ${stageShort} active · ${doneStages} of ${totalStages} stages done`;
       heroTitle.textContent = `Building ${release} from scratch`;
     }
 
@@ -179,52 +181,48 @@
     const m5 = map.get("M5");
     const m6 = map.get("M6");
 
-    const combineState = (items) => {
-      const valid = items.filter(Boolean);
-      if (valid.length === 0) return "pending";
-      if (valid.every((x) => x.status === "pass")) return "pass";
-      if (valid.some((x) => x.status === "in_progress" || x.status === "pass")) return "in_progress";
-      return "pending";
+    const subText = (m, fallback) => {
+      if (!m) return fallback;
+      if (m.status === "pass") return "Done";
+      if (m.status === "in_progress") return "In Progress";
+      return fallback;
     };
-
-    const m1g = gateCount(m1);
-    const m2g = gateCount(m2);
 
     return [
       {
         label: "Foundation",
         state: m0?.status === "pass" ? "done" : m0?.status === "in_progress" ? "active" : "pending",
-        sub: m0?.status === "pass" ? "Done" : `${gateCount(m0).pass}/${gateCount(m0).total}`,
+        sub: subText(m0, `${gateCount(m0).pass}/${gateCount(m0).total}`),
       },
       {
         label: "Loader",
         state: m1?.status === "pass" ? "done" : m1?.status === "in_progress" ? "active" : "pending",
-        sub: m1?.status === "pass" ? "Done" : `${m1g.pass}/${m1g.total}`,
+        sub: subText(m1, `${gateCount(m1).pass}/${gateCount(m1).total}`),
       },
       {
         label: "Graphics",
         state: m2?.status === "pass" ? "done" : m2?.status === "in_progress" ? "active" : "pending",
-        sub: m2?.status === "pass" ? "Done" : m2g.pass > 0 ? `${m2g.pass}/${m2g.total}` : "Next",
+        sub: subText(m2, `${gateCount(m2).pass}/${gateCount(m2).total}`),
       },
       {
         label: "Streaming",
         state: m3?.status === "pass" ? "done" : m3?.status === "in_progress" ? "active" : "pending",
-        sub: m3?.status === "pass" ? "Done" : "M3",
+        sub: subText(m3, `${gateCount(m3).pass}/${gateCount(m3).total}`),
       },
       {
-        label: "Ray & 4K",
+        label: "Shaders & RT",
         state: m4?.status === "pass" ? "done" : m4?.status === "in_progress" ? "active" : "pending",
-        sub: m4?.status === "pass" ? "Done" : "M4",
+        sub: subText(m4, "M4"),
       },
       {
-        label: "Boot",
+        label: "Linux & Soak",
         state: m5?.status === "pass" ? "done" : m5?.status === "in_progress" ? "active" : "pending",
-        sub: "M5",
+        sub: subText(m5, "M5"),
       },
       {
         label: `${STATE.config?.release_name || "Build1"} Beta`,
         state: m6?.status === "pass" ? "done" : m6?.status === "in_progress" ? "active" : "pending",
-        sub: "M6",
+        sub: subText(m6, "M6"),
       },
     ];
   }
@@ -239,13 +237,15 @@
       const node = el("div", `rail-node is-${step.state}`);
       const dot = el("div", "rail-dot");
       if (step.state === "done") {
-        dot.appendChild(svgCheckIcon());
+        dot.appendChild(svgCheckIcon(20, 2.8));
       } else {
         dot.textContent = String(idx + 1);
       }
       node.appendChild(dot);
-      node.appendChild(el("div", "rail-label", step.label));
-      node.appendChild(el("div", "rail-sub", step.sub));
+      const textWrap = el("div", "rail-text");
+      textWrap.appendChild(el("div", "rail-label", step.label));
+      textWrap.appendChild(el("div", "rail-sub", step.sub));
+      node.appendChild(textWrap);
       rail.appendChild(node);
     });
   }
@@ -276,7 +276,12 @@
       if (bullets.length > 0) {
         const ul = el("ul", "highlights-list");
         for (const text of bullets) {
-          ul.appendChild(el("li", null, text));
+          const li = el("li");
+          const icon = el("span", "highlight-check");
+          icon.appendChild(svgCheckIcon(13, 2.8));
+          li.appendChild(icon);
+          li.appendChild(el("span", null, text));
+          ul.appendChild(li);
         }
         card.appendChild(ul);
       }
@@ -398,7 +403,7 @@
       const item = el("div", `timeline-item is-${m.status}`);
       const marker = el("div", "timeline-marker");
       if (m.status === "pass") {
-        marker.appendChild(svgCheckIcon());
+        marker.appendChild(svgCheckIcon(18, 2.8));
       } else {
         marker.textContent = m.id;
       }
@@ -408,7 +413,7 @@
 
       const head = el("div", "roadmap-head");
       const titleRow = el("div", "roadmap-title-row");
-      titleRow.appendChild(el("span", "stage-code mono", m.id));
+      titleRow.appendChild(el("span", `stage-code mono is-${m.status}`, m.id));
       titleRow.appendChild(el("h2", "roadmap-title", m.title));
       if (m.target_brand === STATE.config?.release_name) {
         titleRow.appendChild(el("span", "pill pill-blue", `${STATE.config.release_name} Target`));
@@ -422,6 +427,24 @@
       card.appendChild(head);
 
       card.appendChild(el("p", "roadmap-plain", m.plain_description || m.summary));
+
+      // Visual segmented progress bar inside each milestone card
+      const barRow = el("div", "milestone-bar-row");
+      const segments = el("div", "milestone-segments");
+      segments.style.gridTemplateColumns = `repeat(${Math.max(1, total)}, minmax(0, 1fr))`;
+      for (const g of m.gates) {
+        const segState =
+          g.status === "pass"
+            ? "is-pass"
+            : m.status === "in_progress"
+            ? "is-active"
+            : "";
+        segments.appendChild(el("div", `milestone-seg ${segState}`.trim()));
+      }
+      barRow.appendChild(segments);
+      const pct = total > 0 ? Math.round((passed / total) * 100) : 0;
+      barRow.appendChild(el("span", "milestone-bar-label mono", `${pct}%`));
+      card.appendChild(barRow);
 
       // Subtle engineering checklist toggle (closed by default)
       const details = el("details", "tech-disclosure checklist-disclosure");
@@ -483,8 +506,8 @@
     const descEl = document.getElementById("trace-card-desc");
     if (descEl) {
       descEl.textContent = isLiveM3
-        ? "Live 60-tick RTX 4060 Ti VK_EXT_memory_budget soak under a real 1.9 GB external Vulkan allocation — trimming idle slabs and recovering automatically."
-        : "Simulates another app or video using 1.6 GB VRAM while playing — the controller adjusts smoothly and recovers automatically.";
+        ? "Real 60-tick test on our RTX 4060 Ti while another app allocates 1.9 GB of GPU memory — ReXS frees unused slabs automatically and recovers as soon as the app closes."
+        : "Simulated stress test showing another app using 1.6 GB of GPU memory while playing — the controller adjusts smoothly and recovers automatically.";
     }
 
     const sum = trace.summary || {};
@@ -492,13 +515,13 @@
     statsWrap.innerHTML = "";
     const budgetVal = isLiveM3 ? (sum.live_budget_mib || sum.simulated_budget_mib || 0) : (sum.simulated_budget_mib || 0);
     const stats = [
-      [isLiveM3 ? "Live GPU Budget" : "Simulated Budget", `${Number(budgetVal).toFixed(0)} MiB`],
-      ["Peak Total Used", `${Number(sum.peak_vram_mib || 0).toFixed(0)} MiB`],
-      ["Min Headroom", `${Number(sum.min_headroom_mib || 0).toFixed(0)} MiB`],
-      ["Full Recovery", sum.recovery_tick !== null && sum.recovery_tick !== undefined ? `Tick ${sum.recovery_tick}` : "—"],
+      [isLiveM3 ? "Live GPU Budget" : "Simulated Budget", `${Number(budgetVal).toFixed(0)} MiB`, "is-blue"],
+      ["Peak Total Used", `${Number(sum.peak_vram_mib || 0).toFixed(0)} MiB`, "is-emerald"],
+      ["Min Headroom", `${Number(sum.min_headroom_mib || 0).toFixed(0)} MiB`, "is-amber"],
+      ["Full Recovery", sum.recovery_tick !== null && sum.recovery_tick !== undefined ? `Tick ${sum.recovery_tick}` : "—", "is-violet"],
     ];
-    for (const [k, v] of stats) {
-      const box = el("div");
+    for (const [k, v, tone] of stats) {
+      const box = el("div", `stat-tile ${tone}`);
       box.appendChild(el("div", "inline-stat-k", k));
       box.appendChild(el("div", "inline-stat-v mono", v));
       statsWrap.appendChild(box);
@@ -516,14 +539,14 @@
     if (!svg || samples.length === 0) return;
 
     const W = 920;
-    const padL = 56;
-    const padR = 16;
+    const padL = 62;
+    const padR = 18;
     const plotW = W - padL - padR;
 
-    const topY0 = 24;
-    const topH = 182;
-    const botY0 = 244;
-    const botH = 96;
+    const topY0 = 28;
+    const topH = 205;
+    const botY0 = 275;
+    const botH = 112;
     const maxMib = 8192;
     const n = samples.length;
 
@@ -578,15 +601,16 @@
           x2: W - padR,
           y2: y,
           stroke: "var(--chart-grid)",
-          "stroke-width": 1,
+          "stroke-width": 1.2,
         })
       );
       const lbl = sEl("text", {
-        x: padL - 8,
+        x: padL - 10,
         y: y + 4,
         "text-anchor": "end",
         fill: "var(--chart-axis)",
-        "font-size": 10.5,
+        "font-size": 12,
+        "font-weight": 600,
         "font-family": "var(--font-mono)",
       });
       lbl.textContent = `${mib}`;
@@ -603,15 +627,16 @@
           x2: W - padR,
           y2: y,
           stroke: "var(--chart-grid)",
-          "stroke-width": 1,
+          "stroke-width": 1.2,
         })
       );
       const lbl = sEl("text", {
-        x: padL - 8,
+        x: padL - 10,
         y: y + 4,
         "text-anchor": "end",
         fill: "var(--chart-axis)",
-        "font-size": 10.5,
+        "font-size": 12,
+        "font-weight": 600,
         "font-family": "var(--font-mono)",
       });
       lbl.textContent = p.toFixed(1);
@@ -620,26 +645,27 @@
 
     const topLabel = sEl("text", {
       x: padL,
-      y: topY0 - 8,
+      y: topY0 - 10,
       fill: "var(--chart-title)",
-      "font-size": 11,
-      "font-weight": 600,
+      "font-size": 13,
+      "font-weight": 700,
     });
-    topLabel.textContent = "VRAM Usage vs. Budget (MiB)";
+    topLabel.textContent = "VRAM Usage vs. Available Budget (MiB)";
     svg.appendChild(topLabel);
 
     const botLabel = sEl("text", {
       x: padL,
-      y: botY0 - 8,
+      y: botY0 - 10,
       fill: "var(--chart-title)",
-      "font-size": 11,
-      "font-weight": 600,
+      "font-size": 13,
+      "font-weight": 700,
     });
-    botLabel.textContent = "Controller Pressure (0–1) & Budget Clamp Ratio";
+    botLabel.textContent = "Memory Pressure (0–1) & Automatic Budget Clamp";
     svg.appendChild(botLabel);
 
     // Budget ceiling line
-    const budgetY = yTopOf(trace.summary.simulated_budget_mib);
+    const budgetMib = trace.summary.live_budget_mib || trace.summary.simulated_budget_mib;
+    const budgetY = yTopOf(budgetMib);
     svg.appendChild(
       sEl("line", {
         x1: padL,
@@ -647,10 +673,21 @@
         x2: W - padR,
         y2: budgetY,
         stroke: "var(--chart-budget)",
-        "stroke-width": 1.4,
-        "stroke-dasharray": "5 4",
+        "stroke-width": 2,
+        "stroke-dasharray": "6 5",
       })
     );
+    const budgetTag = sEl("text", {
+      x: W - padR - 4,
+      y: budgetY - 6,
+      "text-anchor": "end",
+      fill: "var(--chart-budget)",
+      "font-size": 11.5,
+      "font-weight": 700,
+      "font-family": "var(--font-mono)",
+    });
+    budgetTag.textContent = `Budget ${Number(budgetMib).toFixed(0)} MiB`;
+    svg.appendChild(budgetTag);
 
     // External app load shaded area + line
     let extArea = `M ${xOf(0).toFixed(2)} ${yTopOf(0).toFixed(2)}`;
@@ -667,7 +704,9 @@
       sEl("polyline", {
         fill: "none",
         stroke: "var(--chart-ext)",
-        "stroke-width": 1.8,
+        "stroke-width": 2.6,
+        "stroke-linejoin": "round",
+        "stroke-linecap": "round",
         points: polylinePts((s) => yTopOf(s.external_load_mib)),
       })
     );
@@ -676,7 +715,9 @@
       sEl("polyline", {
         fill: "none",
         stroke: "var(--chart-workload)",
-        "stroke-width": 2,
+        "stroke-width": 2.8,
+        "stroke-linejoin": "round",
+        "stroke-linecap": "round",
         points: polylinePts((s) => yTopOf(s.rexs_workload_mib)),
       })
     );
@@ -685,7 +726,9 @@
       sEl("polyline", {
         fill: "none",
         stroke: "var(--chart-used)",
-        "stroke-width": 2.4,
+        "stroke-width": 3.2,
+        "stroke-linejoin": "round",
+        "stroke-linecap": "round",
         points: polylinePts((s) => yTopOf(s.used_mib)),
       })
     );
@@ -694,8 +737,10 @@
       sEl("polyline", {
         fill: "none",
         stroke: "var(--chart-clamp)",
-        "stroke-width": 1.8,
-        "stroke-dasharray": "4 3",
+        "stroke-width": 2.5,
+        "stroke-dasharray": "6 4",
+        "stroke-linejoin": "round",
+        "stroke-linecap": "round",
         points: polylinePts((s) => yBotOf(s.reported_budget_clamp_ratio)),
       })
     );
@@ -704,7 +749,9 @@
       sEl("polyline", {
         fill: "none",
         stroke: "var(--chart-pressure)",
-        "stroke-width": 2.1,
+        "stroke-width": 2.8,
+        "stroke-linejoin": "round",
+        "stroke-linecap": "round",
         points: polylinePts((s) => yBotOf(s.pressure_0_1)),
       })
     );
@@ -714,10 +761,11 @@
     for (const tick of xTicks) {
       const lbl = sEl("text", {
         x: xOf(tick),
-        y: botY0 + botH + 18,
+        y: botY0 + botH + 22,
         "text-anchor": "middle",
         fill: "var(--chart-axis)",
-        "font-size": 10.5,
+        "font-size": 12,
+        "font-weight": 600,
         "font-family": "var(--font-mono)",
       });
       lbl.textContent = `T${tick}`;
@@ -731,20 +779,20 @@
       x2: xOf(STATE.activeTick),
       y2: botY0 + botH,
       stroke: "var(--chart-used)",
-      "stroke-width": 1.2,
-      "stroke-dasharray": "3 3",
+      "stroke-width": 1.6,
+      "stroke-dasharray": "4 4",
     });
     const dotUsed = sEl("circle", {
-      r: 4.2,
+      r: 5.5,
       fill: "var(--chart-used)",
       stroke: "var(--chart-dot-stroke)",
-      "stroke-width": 1.5,
+      "stroke-width": 2,
     });
     const dotPressure = sEl("circle", {
-      r: 4.2,
+      r: 5.5,
       fill: "var(--chart-pressure)",
       stroke: "var(--chart-dot-stroke)",
-      "stroke-width": 1.5,
+      "stroke-width": 2,
     });
     svg.appendChild(cursorLine);
     svg.appendChild(dotUsed);
@@ -864,7 +912,7 @@
         ],
       },
       {
-        title: "Memory & DMA",
+        title: "Memory & Streaming",
         badge: m3s ? "Live RTX 4060 Ti" : "Healthy",
         badgeClass: "pill-pass",
         summary: m3s
@@ -876,13 +924,13 @@
         ],
       },
       {
-        title: "Draw Oracles & Pacing",
-        badge: checksums.length > 0 ? `${checksums.length} Hash Gates` : "Synthetic",
+        title: "Graphics & Frame Pacing",
+        badge: checksums.length > 0 ? `${checksums.length} Hash Gates` : "Simulated",
         badgeClass: checksums.length > 0 ? "pill-pass" : "pill-blue",
-        summary: `Executed ${rhi.frame_count || 0} deterministic reference frames averaging ${Number(rhi.mean_ms || 0).toFixed(2)} ms (${Number(rhi.p95_ms || 0).toFixed(2)} ms at p95) with ${rhi.fence_wait_stalls || 0} fence stalls.`,
+        summary: `Executed ${rhi.frame_count || 0} deterministic test frames averaging ${Number(rhi.mean_ms || 0).toFixed(2)} ms (${Number(rhi.p95_ms || 0).toFixed(2)} ms at p95) with ${rhi.fence_wait_stalls || 0} fence stalls.`,
         metrics: [
           ["Visual gates", `${checksums.length} verified`],
-          ["PSO compiles", `${rhi.pso_shader_compiles || 0}`],
+          ["Shader compiles", `${rhi.pso_shader_compiles || 0}`],
         ],
       },
       {
@@ -1019,7 +1067,7 @@
             os: "Windows x86-64",
             backends: ["Vulkan 1.3/1.4", "D3D12 Oracle"],
             m2_bringup_status: "pass",
-            m2_bringup_label: "M2 GPU Bring-Up: Vulkan 1.3/1.4 + D3D12 PASS (Hash-Verified)",
+            m2_bringup_label: "M2–M3 GPU & Live VRAM Test: PASS (60-Tick RTX 4060 Ti Verified)",
             gameplay_fps_status: "pending",
             gameplay_fps_label: "Gameplay FPS (M5): Coming in M5",
           },
