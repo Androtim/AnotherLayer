@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Current telemetry summary schema version.
@@ -1069,13 +1069,18 @@ struct FlightRecorderState {
     events: Vec<TelemetryEvent>,
 }
 
-/// Thread-safe, lossless flight recorder enforcing `rows_lost == 0`.
 #[derive(Debug)]
-pub struct FlightRecorder {
+struct FlightRecorderInner {
     next_seq: AtomicU64,
     rows_lost: AtomicU64,
     start_ns: u64,
     state: Mutex<FlightRecorderState>,
+}
+
+/// Thread-safe, lossless flight recorder enforcing `rows_lost == 0`.
+#[derive(Debug, Clone)]
+pub struct FlightRecorder {
+    inner: Arc<FlightRecorderInner>,
 }
 
 impl FlightRecorder {
@@ -1083,17 +1088,19 @@ impl FlightRecorder {
     #[must_use]
     pub fn new(provenance: ProvenanceMetadata) -> Self {
         Self {
-            next_seq: AtomicU64::new(1),
-            rows_lost: AtomicU64::new(0),
-            start_ns: monotonic_approx_ns(),
-            state: Mutex::new(FlightRecorderState {
-                provenance,
-                loader: LoaderTelemetry::default(),
-                memory: MemoryTelemetry::default(),
-                rhi: RhiTelemetry::default(),
-                hle: HleTelemetry::default(),
-                frame_times_ms: Vec::new(),
-                events: Vec::new(),
+            inner: Arc::new(FlightRecorderInner {
+                next_seq: AtomicU64::new(1),
+                rows_lost: AtomicU64::new(0),
+                start_ns: monotonic_approx_ns(),
+                state: Mutex::new(FlightRecorderState {
+                    provenance,
+                    loader: LoaderTelemetry::default(),
+                    memory: MemoryTelemetry::default(),
+                    rhi: RhiTelemetry::default(),
+                    hle: HleTelemetry::default(),
+                    frame_times_ms: Vec::new(),
+                    events: Vec::new(),
+                }),
             }),
         }
     }
@@ -1101,12 +1108,12 @@ impl FlightRecorder {
     /// Always returns `0` when all emissions succeed; exposed for lossless verification gates.
     #[must_use]
     pub fn rows_lost(&self) -> u64 {
-        self.rows_lost.load(Ordering::Acquire)
+        self.inner.rows_lost.load(Ordering::Acquire)
     }
 
     fn lock_state(&self) -> MutexGuard<'_, FlightRecorderState> {
         // Recover from poison rather than dropping telemetry rows silently.
-        match self.state.lock() {
+        match self.inner.state.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         }
@@ -1121,9 +1128,9 @@ impl FlightRecorder {
         message: impl Into<String>,
         fields: BTreeMap<String, TelemetryValue>,
     ) -> u64 {
-        let seq = self.next_seq.fetch_add(1, Ordering::AcqRel);
+        let seq = self.inner.next_seq.fetch_add(1, Ordering::AcqRel);
         let now = monotonic_approx_ns();
-        let timestamp_ns = now.saturating_sub(self.start_ns);
+        let timestamp_ns = now.saturating_sub(self.inner.start_ns);
         state.events.push(TelemetryEvent {
             seq,
             timestamp_ns,

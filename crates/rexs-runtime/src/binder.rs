@@ -1,29 +1,34 @@
-//! PE64 image binder: `.reloc` base relocation, static TLS setup, eager `.pdata`
-//! AMD-ISA patching, `W^X` protection locking, and live IAT -> `rexs-hle` trampolines.
+//! PE64 image binder: `.reloc` base relocation, per-thread static TLS setup,
+//! eager `.pdata` AMD-ISA patching, `.pdata` SEH unwind registration (`RtlAddFunctionTable`),
+//! `W^X` protection locking, and thread-safe live IAT -> `rexs-hle` trampolines.
 // Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format
 // Spec: https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention
 
 use crate::mapper::{ExecutableThunkArena, MappedPe64Image};
+use crate::seh::SehUnwindTable;
 use rexs_core::{
     ErrorKind, FlightRecorder, HleCallDisposition, RexsError, SubsystemDomain, TelemetryValue,
 };
 use rexs_hle::{
     classify_import, HleCallArgs, HleCallValue, HleDispatchTable, HleRuntimeConfig,
-    HleRuntimeContext, ImportResolution, SimulatedRhiDevice, XSystemDeviceType,
+    HleRuntimeContext, ImportResolution, SeekOrigin, SimulatedRhiDevice, ThreadingRuntime,
+    VfsHandle, VfsRouter, XAsyncStatus, XSystemDeviceType, WAIT_FAILED,
 };
 use rexs_loader::{
     apply_base_relocations, parse_base_relocations, parse_static_tls,
     rewrite_amd_isa_in_mapped_image, scan_pdata_amd_isa, ImportSymbol, IsaRewritePlan,
     PdataIsaScanReport, Pe64Image, RelocationApplyReport, TlsSlotManager,
 };
-use rexs_rhi::GraphicsDevice;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::{self, ThreadId};
 
 /// Configuration for binding and preparing a PE64 image for execution.
 #[derive(Debug, Clone)]
 pub struct RuntimeBindConfig {
     /// Optional explicit RVA inside `.text` where AMD-ISA lowering stubs are written.
-    /// If `None`, the binder automatically locates `0xCC`/`0x90` slack in executable sections.
+    /// If `None`, the binder automatically locates `0xCC`/`0x00` slack in executable sections.
     pub trampoline_cursor_rva: Option<u32>,
     /// Assigned 0-based static TLS module index.
     pub tls_index: u32,
@@ -59,6 +64,92 @@ pub struct BoundTlsState {
     pub initial_thread_slot: Vec<u8>,
 }
 
+/// Thread-safe per-thread static TLS block allocator (`[template_data | zero_fill]`).
+/// Each OS worker thread gets an isolated pinned heap buffer so concurrent threads
+/// never overwrite each other's static TLS slots.
+#[derive(Debug)]
+pub struct PerThreadStaticTls {
+    template_bytes: Vec<u8>,
+    zero_fill_bytes: u32,
+    slots: Mutex<HashMap<ThreadId, Pin<Box<[u8]>>>>,
+}
+
+impl PerThreadStaticTls {
+    #[must_use]
+    pub fn new(template_bytes: Vec<u8>, zero_fill_bytes: u32) -> Self {
+        Self {
+            template_bytes,
+            zero_fill_bytes,
+            slots: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn materialize(&self) -> Pin<Box<[u8]>> {
+        let total = self
+            .template_bytes
+            .len()
+            .saturating_add(self.zero_fill_bytes as usize);
+        let mut buf = Vec::with_capacity(total);
+        buf.extend_from_slice(&self.template_bytes);
+        buf.resize(total, 0);
+        Pin::new(buf.into_boxed_slice())
+    }
+
+    /// Ensures the calling OS thread owns an isolated `[template_data | zero_fill]` block
+    /// and returns its stable host virtual address.
+    pub fn ensure_current_thread_slot(&self) -> u64 {
+        let tid = thread::current().id();
+        let mut guard = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.entry(tid).or_insert_with(|| self.materialize());
+        entry.as_ptr() as usize as u64
+    }
+
+    /// Writes a 64-bit value into the calling thread's isolated static TLS block at `offset`.
+    pub fn write_current_thread_u64(&self, offset: usize, val: u64) -> Result<(), RexsError> {
+        let tid = thread::current().id();
+        let mut guard = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.entry(tid).or_insert_with(|| self.materialize());
+        let dst = entry
+            .as_mut()
+            .get_mut()
+            .get_mut(offset..offset + 8)
+            .ok_or_else(|| {
+                RexsError::invalid_input(
+                    "runtime::tls",
+                    format!("static TLS offset {offset} out of bounds"),
+                )
+            })?;
+        dst.copy_from_slice(&val.to_le_bytes());
+        Ok(())
+    }
+
+    /// Reads a copy of the calling thread's static TLS block if allocated.
+    #[must_use]
+    pub fn snapshot_current_thread_slot(&self) -> Option<Vec<u8>> {
+        let tid = thread::current().id();
+        let guard = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.get(&tid).map(|b| b.as_ref().to_vec())
+    }
+
+    /// Number of distinct OS threads with materialized static TLS blocks.
+    #[must_use]
+    pub fn slot_count(&self) -> usize {
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+}
+
 /// Bound Import Address Table slot metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundIatEntry {
@@ -78,32 +169,41 @@ pub struct RuntimeExecutionReport {
     pub wx_finalized: bool,
     pub bound_iat_slots: usize,
     pub tls_callbacks_count: usize,
+    pub unwind_entry_count: usize,
     pub amd_isa_rewritten: u64,
     pub native_executed: bool,
     pub entry_return_value: u64,
 }
 
 struct RuntimeEnv {
-    hle: HleRuntimeContext,
-    rhi: Option<SimulatedRhiDevice>,
+    hle: Arc<Mutex<HleRuntimeContext>>,
+    rhi: Arc<Mutex<Option<SimulatedRhiDevice>>>,
     recorder: FlightRecorder,
+    static_tls: Option<Arc<PerThreadStaticTls>>,
 }
 
+impl RuntimeEnv {
+    fn ensure_current_thread_static_tls(&self) -> Option<u64> {
+        self.static_tls
+            .as_ref()
+            .map(|tls| tls.ensure_current_thread_slot())
+    }
+}
+
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
 struct IatSlotContext {
     dll_name: String,
     symbol_name: String,
     resolution: ImportResolution,
-    #[cfg_attr(
-        not(all(target_os = "windows", target_arch = "x86_64")),
-        allow(dead_code)
-    )]
-    env_ptr: *mut RuntimeEnv,
+    env: Arc<RuntimeEnv>,
 }
 
-/// Complete bound & `W^X`-protected PE64 runtime ready for native x86-64 execution (Windows)
-/// or IAT dispatch verification (all platforms).
+/// Complete bound & `W^X`-protected PE64 runtime ready for concurrent multi-threaded
+/// native x86-64 execution (Windows) or cross-platform IAT dispatch verification.
 pub struct Pe64Runtime {
     pub pe: Pe64Image,
+    // Declared BEFORE `mapped` so `RtlDeleteFunctionTable` runs before `VirtualFree` on Drop.
+    pub seh_table: SehUnwindTable,
     pub mapped: MappedPe64Image,
     pub reloc_report: RelocationApplyReport,
     pub tls: Option<BoundTlsState>,
@@ -112,7 +212,7 @@ pub struct Pe64Runtime {
     pub bound_iat: Vec<BoundIatEntry>,
     _thunk_arena: ExecutableThunkArena,
     _slot_contexts: Box<[IatSlotContext]>,
-    env: Box<RuntimeEnv>,
+    env: Arc<RuntimeEnv>,
 }
 
 /// Backwards-compatible alias for the bound PE64 runtime state.
@@ -125,16 +225,78 @@ impl Pe64Runtime {
         &self.env.recorder
     }
 
-    /// Returns a reference to the stateful `HleRuntimeContext`.
-    #[must_use]
-    pub fn hle_context(&self) -> &HleRuntimeContext {
-        &self.env.hle
+    /// Locks and returns a guard to the stateful `HleRuntimeContext`.
+    pub fn hle_context(&self) -> MutexGuard<'_, HleRuntimeContext> {
+        self.env
+            .hle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Invokes a bound IAT symbol directly through `HleDispatchTable` (useful on non-Windows
-    /// CI runners and for unit-testing IAT dispatch without jumping into native x86-64 code).
+    /// Returns a shared handle to `HleRuntimeContext` for concurrent multi-thread callers.
+    #[must_use]
+    pub fn shared_hle(&self) -> Arc<Mutex<HleRuntimeContext>> {
+        Arc::clone(&self.env.hle)
+    }
+
+    /// Returns a thread-safe handle to the sandboxed `VfsRouter`.
+    #[must_use]
+    pub fn vfs(&self) -> Arc<VfsRouter> {
+        self.hle_context().vfs_handle()
+    }
+
+    /// Returns a thread-safe handle to the `ThreadingRuntime`.
+    #[must_use]
+    pub fn threading(&self) -> Arc<ThreadingRuntime> {
+        self.hle_context().threading_handle()
+    }
+
+    /// Number of `.pdata` SEH `RUNTIME_FUNCTION` entries registered for this image.
+    #[must_use]
+    pub fn unwind_entry_count(&self) -> usize {
+        self.seh_table.unwind_entry_count()
+    }
+
+    /// Ensures the calling OS thread owns an isolated per-thread static TLS block
+    /// (`[template_data | zero_fill]`) and returns its host virtual address.
+    pub fn ensure_current_thread_static_tls(&self) -> Option<u64> {
+        self.env.ensure_current_thread_static_tls()
+    }
+
+    /// Writes a `u64` into the calling OS thread's isolated static TLS block at `offset`.
+    pub fn write_current_thread_static_tls_u64(
+        &self,
+        offset: usize,
+        val: u64,
+    ) -> Result<(), RexsError> {
+        let Some(tls) = &self.env.static_tls else {
+            return Err(RexsError::invalid_input(
+                "runtime::tls",
+                "PE64 image does not declare static TLS",
+            ));
+        };
+        tls.write_current_thread_u64(offset, val)
+    }
+
+    /// Reads a snapshot of the calling OS thread's isolated static TLS block.
+    #[must_use]
+    pub fn snapshot_current_thread_static_tls(&self) -> Option<Vec<u8>> {
+        self.env
+            .static_tls
+            .as_ref()
+            .and_then(|t| t.snapshot_current_thread_slot())
+    }
+
+    /// Number of distinct OS threads with materialized static TLS blocks.
+    #[must_use]
+    pub fn static_tls_slot_count(&self) -> usize {
+        self.env.static_tls.as_ref().map_or(0, |t| t.slot_count())
+    }
+
+    /// Invokes a bound IAT symbol directly through `HleDispatchTable::dispatch_shared`.
+    /// Safe to invoke concurrently from multiple OS threads.
     pub fn invoke_iat_symbol(
-        &mut self,
+        &self,
         symbol_name: &str,
         arg0: u64,
         arg1: u64,
@@ -150,10 +312,9 @@ impl Pe64Runtime {
                     "runtime::binder",
                     format!("IAT symbol `{symbol_name}` not found in bound table"),
                 )
-            })?
-            .clone();
+            })?;
         dispatch_iat_call(
-            &mut self.env,
+            &self.env,
             &entry.dll_name,
             &entry.symbol_name,
             entry.resolution,
@@ -165,15 +326,16 @@ impl Pe64Runtime {
     }
 
     /// Executes the mapped PE64 `AddressOfEntryPoint` natively as `extern "win64" fn() -> u64`
-    /// on Windows `x86_64` (requires `W^X` protections finalized).
+    /// on Windows `x86_64` (requires `W^X` protections finalized). Safe for concurrent worker calls.
     #[cfg(all(windows, target_arch = "x86_64"))]
-    pub fn execute_entry_point(&mut self) -> Result<u64, RexsError> {
+    pub fn execute_entry_point(&self) -> Result<u64, RexsError> {
         if !self.mapped.is_wx_finalized() {
             return Err(RexsError::invalid_input(
                 "runtime::runner",
                 "W^X protections must be finalized before executing PE64 entry point",
             ));
         }
+        let _ = self.ensure_current_thread_static_tls();
         let entry_addr = self.mapped.entry_point_addr().ok_or_else(|| {
             RexsError::invalid_input(
                 "runtime::runner",
@@ -199,13 +361,43 @@ impl Pe64Runtime {
     }
 
     /// On non-Windows or non-x86_64 targets, returns `ErrorKind::Unsupported` for native
-    /// Win64 execution while keeping all mapping, relocation, TLS, `.pdata`, and IAT binding active.
+    /// Win64 execution while keeping all mapping, relocation, TLS, `.pdata`, SEH, and IAT binding active.
     #[cfg(not(all(windows, target_arch = "x86_64")))]
-    pub fn execute_entry_point(&mut self) -> Result<u64, RexsError> {
+    pub fn execute_entry_point(&self) -> Result<u64, RexsError> {
         Err(RexsError::new(
             ErrorKind::Unsupported,
             "runtime::runner",
             "native PE64 Win64 entry-point execution requires Windows x86_64 host",
+        ))
+    }
+
+    /// Executes an arbitrary mapped RVA `extern "win64" fn(u64) -> u64` on Windows `x86_64`.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub fn execute_rva(&self, rva: u32, arg0: u64) -> Result<u64, RexsError> {
+        if !self.mapped.is_wx_finalized() {
+            return Err(RexsError::invalid_input(
+                "runtime::runner",
+                "W^X protections must be finalized before executing PE64 code",
+            ));
+        }
+        let _ = self.ensure_current_thread_static_tls();
+        let addr = self.mapped.rva_to_host_addr(rva).ok_or_else(|| {
+            RexsError::invalid_input(
+                "runtime::runner",
+                format!("RVA 0x{rva:08x} out of mapped image bounds"),
+            )
+        })?;
+        let func: extern "win64" fn(u64) -> u64 =
+            unsafe { std::mem::transmute::<usize, extern "win64" fn(u64) -> u64>(addr as usize) };
+        Ok(func(arg0))
+    }
+
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    pub fn execute_rva(&self, _rva: u32, _arg0: u64) -> Result<u64, RexsError> {
+        Err(RexsError::new(
+            ErrorKind::Unsupported,
+            "runtime::runner",
+            "native PE64 Win64 execution requires Windows x86_64 host",
         ))
     }
 
@@ -219,6 +411,7 @@ impl Pe64Runtime {
             wx_finalized: self.mapped.is_wx_finalized(),
             bound_iat_slots: self.bound_iat.len(),
             tls_callbacks_count: self.tls.as_ref().map_or(0, |t| t.callback_rvas.len()),
+            unwind_entry_count: self.seh_table.unwind_entry_count(),
             amd_isa_rewritten: self.isa_rewrite_plan.rewritten_inline_or_trampoline,
             native_executed,
             entry_return_value,
@@ -226,8 +419,9 @@ impl Pe64Runtime {
     }
 }
 
-/// Parses, maps, relocates, initializes static TLS, eagerly patches `.pdata` AMD-ISA sites,
-/// binds IAT slots to `rexs-hle` trampolines, and enforces `W^X` page protections.
+/// Parses, maps, relocates, initializes per-thread static TLS, eagerly patches `.pdata` AMD-ISA sites,
+/// binds IAT slots to thread-safe `rexs-hle` trampolines, locks `W^X` page protections, and
+/// registers `.pdata` SEH unwind tables via `RtlAddFunctionTable`.
 pub fn bind_and_prepare_pe64(
     pe_bytes: &[u8],
     config: RuntimeBindConfig,
@@ -250,9 +444,9 @@ pub fn bind_and_prepare_pe64(
         )?
     };
 
-    // 2. Initialize static TLS template, zero-fill slot, and collect callback RVAs
+    // 2. Initialize static TLS template, zero-fill slot, per-thread allocator, and callback VAs
     let tls_plan = parse_static_tls(pe_bytes, &pe, Some(&recorder))?;
-    let tls = if let Some(plan) = tls_plan {
+    let (tls, per_thread_tls) = if let Some(plan) = tls_plan {
         let mgr = TlsSlotManager::new(plan.clone(), config.tls_index);
         {
             let slice = mapped.as_mut_slice()?;
@@ -264,17 +458,26 @@ pub fn bind_and_prepare_pe64(
             .iter()
             .map(|&rva| actual_base.wrapping_add(u64::from(rva)))
             .collect();
-        Some(BoundTlsState {
-            tls_index: config.tls_index,
-            template_bytes: plan.template_data.clone(),
-            zero_fill_bytes: plan.zero_fill_bytes,
-            thread_slot_bytes: plan.total_slot_bytes(),
-            callback_rvas: plan.callback_rvas,
-            callback_vas_rebased,
-            initial_thread_slot,
-        })
+        let thread_slot_bytes = plan.total_slot_bytes();
+        let per_thread = Arc::new(PerThreadStaticTls::new(
+            plan.template_data.clone(),
+            plan.zero_fill_bytes,
+        ));
+        let _ = per_thread.ensure_current_thread_slot();
+        (
+            Some(BoundTlsState {
+                tls_index: config.tls_index,
+                template_bytes: plan.template_data,
+                zero_fill_bytes: plan.zero_fill_bytes,
+                thread_slot_bytes,
+                callback_rvas: plan.callback_rvas,
+                callback_vas_rebased,
+                initial_thread_slot,
+            }),
+            Some(per_thread),
+        )
     } else {
-        None
+        (None, None)
     };
 
     // 3. Eager .pdata AMD-ISA scan + binary rewrite into writable .text BEFORE W^X RX lock
@@ -287,14 +490,14 @@ pub fn bind_and_prepare_pe64(
         rewrite_amd_isa_in_mapped_image(slice, &pdata_scan, trampoline_cursor, Some(&recorder))?
     };
 
-    // 4. Construct pinned HLE runtime environment & bind IAT slots
-    let hle = HleRuntimeContext::new(config.hle_config)?;
-    let mut env = Box::new(RuntimeEnv {
+    // 4. Construct thread-safe shared HLE runtime environment & bind IAT slots
+    let hle = Arc::new(Mutex::new(HleRuntimeContext::new(config.hle_config)?));
+    let env = Arc::new(RuntimeEnv {
         hle,
-        rhi: config.rhi_device,
+        rhi: Arc::new(Mutex::new(config.rhi_device)),
         recorder,
+        static_tls: per_thread_tls,
     });
-    let env_ptr: *mut RuntimeEnv = &mut *env;
 
     let total_symbols: usize = pe.imports.iter().map(|d| d.symbols.len()).sum();
     let mut slot_contexts_vec = Vec::with_capacity(total_symbols);
@@ -311,11 +514,11 @@ pub fn bind_and_prepare_pe64(
                 dll_name: desc.dll_name.clone(),
                 symbol_name,
                 resolution,
-                env_ptr,
+                env: Arc::clone(&env),
             });
         }
     }
-    let mut slot_contexts = slot_contexts_vec.into_boxed_slice();
+    let slot_contexts = slot_contexts_vec.into_boxed_slice();
     let mut bound_iat = Vec::with_capacity(total_symbols);
 
     {
@@ -343,7 +546,7 @@ pub fn bind_and_prepare_pe64(
                         )
                     })?;
 
-                let ctx_ptr: *mut IatSlotContext = &mut slot_contexts[flat_idx];
+                let ctx_ptr: *const IatSlotContext = &slot_contexts[flat_idx];
                 let thunk_addr = emit_iat_thunk(&mut thunk_arena, ctx_ptr, flat_idx)?;
                 slot_dst.copy_from_slice(&thunk_addr.to_le_bytes());
 
@@ -363,6 +566,13 @@ pub fn bind_and_prepare_pe64(
     thunk_arena.finalize_rx()?;
     mapped.finalize_wx_protections(Some(&env.recorder))?;
 
+    // 6. Register .pdata RUNTIME_FUNCTION unwind table (RtlAddFunctionTable on Win64)
+    let seh_table = SehUnwindTable::register(
+        actual_base,
+        &pdata_scan.runtime_functions,
+        Some(&env.recorder),
+    )?;
+
     {
         let mut fields = BTreeMap::new();
         fields.insert(
@@ -373,14 +583,19 @@ pub fn bind_and_prepare_pe64(
             "reloc_delta".to_owned(),
             TelemetryValue::I64(reloc_report.delta),
         );
+        fields.insert(
+            "unwind_entry_count".to_owned(),
+            TelemetryValue::U64(seh_table.unwind_entry_count() as u64),
+        );
         env.recorder.emit_event(
             SubsystemDomain::Loader,
             "runtime.bind_complete",
             None,
             format!(
-                "Bound PE64 image (IAT slots={}, relocs={}, amd_isa_rewritten={}, W^X=true)",
+                "Bound PE64 image (IAT slots={}, relocs={}, seh_entries={}, amd_isa_rewritten={}, W^X=true)",
                 bound_iat.len(),
                 reloc_report.applied_total,
+                seh_table.unwind_entry_count(),
                 isa_rewrite_plan.rewritten_inline_or_trampoline
             ),
             fields,
@@ -389,6 +604,7 @@ pub fn bind_and_prepare_pe64(
 
     Ok(Pe64Runtime {
         pe,
+        seh_table,
         mapped,
         reloc_report,
         tls,
@@ -414,7 +630,6 @@ fn find_exec_trampoline_cursor(pe: &Pe64Image, mapped: &[u8]) -> Option<u32> {
     if end <= start + 64 {
         return None;
     }
-    // Look for a contiguous >= 128-byte 0xCC or 0x00 slack tail inside the executable section.
     let slice = &mapped[start..end];
     let mut run = 0usize;
     for (idx, &b) in slice.iter().enumerate() {
@@ -437,7 +652,7 @@ fn find_exec_trampoline_cursor(pe: &Pe64Image, mapped: &[u8]) -> Option<u32> {
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn emit_iat_thunk(
     arena: &mut ExecutableThunkArena,
-    slot_ctx: *mut IatSlotContext,
+    slot_ctx: *const IatSlotContext,
     _flat_idx: usize,
 ) -> Result<u64, RexsError> {
     // Win64 ABI x86-64 trampoline preserving RCX, RDX, R8, R9 and forwarding `slot_ctx`
@@ -466,10 +681,9 @@ fn emit_iat_thunk(
 #[cfg(not(all(windows, target_arch = "x86_64")))]
 fn emit_iat_thunk(
     arena: &mut ExecutableThunkArena,
-    _slot_ctx: *mut IatSlotContext,
+    _slot_ctx: *const IatSlotContext,
     flat_idx: usize,
 ) -> Result<u64, RexsError> {
-    // Emit a deterministic placeholder marker in the arena and return a synthetic handle.
     let _ = arena.emit_stub(&[0xCC; 16])?;
     Ok(0x7F00_0000_0000_0000 | (flat_idx as u64))
 }
@@ -480,19 +694,15 @@ extern "win64" fn rexs_iat_trampoline(
     arg1: u64,
     arg2: u64,
     arg3: u64,
-    slot_ctx: *mut IatSlotContext,
+    slot_ctx: *const IatSlotContext,
 ) -> u64 {
     if slot_ctx.is_null() {
         return 0;
     }
     unsafe {
         let slot = &*slot_ctx;
-        if slot.env_ptr.is_null() {
-            return 0;
-        }
-        let env = &mut *slot.env_ptr;
         dispatch_iat_call(
-            env,
+            &slot.env,
             &slot.dll_name,
             &slot.symbol_name,
             slot.resolution,
@@ -517,17 +727,267 @@ const fn device_type_code(dt: XSystemDeviceType) -> u64 {
     }
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod win64_abi_mem {
+    pub fn read_c_str(ptr_val: u64) -> Option<String> {
+        if ptr_val < 0x10000 {
+            return None;
+        }
+        let ptr = ptr_val as usize as *const u8;
+        let mut bytes = Vec::new();
+        for i in 0..4096usize {
+            let b = unsafe { *ptr.add(i) };
+            if b == 0 {
+                return Some(String::from_utf8_lossy(&bytes).into_owned());
+            }
+            bytes.push(b);
+        }
+        None
+    }
+
+    pub fn read_utf16_str(ptr_val: u64) -> Option<String> {
+        if ptr_val < 0x10000 {
+            return None;
+        }
+        let ptr = ptr_val as usize as *const u16;
+        let mut units = Vec::new();
+        for i in 0..2048usize {
+            let u = unsafe { *ptr.add(i) };
+            if u == 0 {
+                return Some(String::from_utf16_lossy(&units));
+            }
+            units.push(u);
+        }
+        None
+    }
+
+    pub fn write_u32(ptr_val: u64, val: u32) {
+        if ptr_val >= 0x10000 {
+            unsafe {
+                std::ptr::write_unaligned(ptr_val as usize as *mut u32, val);
+            }
+        }
+    }
+
+    pub fn write_u64(ptr_val: u64, val: u64) {
+        if ptr_val >= 0x10000 {
+            unsafe {
+                std::ptr::write_unaligned(ptr_val as usize as *mut u64, val);
+            }
+        }
+    }
+
+    pub fn copy_to_guest(ptr_val: u64, data: &[u8]) -> bool {
+        if ptr_val < 0x10000 {
+            return false;
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr_val as usize as *mut u8, data.len());
+        }
+        true
+    }
+
+    pub fn read_u64_slice(ptr_val: u64, count: usize) -> Option<Vec<u64>> {
+        if ptr_val < 0x10000 || count == 0 || count > 64 {
+            return None;
+        }
+        let ptr = ptr_val as usize as *const u64;
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            out.push(unsafe { std::ptr::read_unaligned(ptr.add(i)) });
+        }
+        Some(out)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_iat_call(
-    env: &mut RuntimeEnv,
+    env: &Arc<RuntimeEnv>,
     dll_name: &str,
     symbol_name: &str,
     resolution: ImportResolution,
     arg0: u64,
     arg1: u64,
     arg2: u64,
-    _arg3: u64,
+    arg3: u64,
 ) -> Result<u64, RexsError> {
+    // Handle Win64 pointer-heavy or thread-spawning ABI shims cleanly.
+    match symbol_name {
+        "CreateThread" => {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            {
+                if arg2 < 0x10000 {
+                    return Ok(0);
+                }
+                let start_addr = arg2;
+                let param = arg3;
+                let env_ref = Arc::clone(env);
+                let threading = env
+                    .hle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .threading_handle();
+                let (handle, win_tid) = threading.spawn_thread(
+                    "rexs-guest-thread",
+                    Box::new(move || {
+                        let _ = env_ref.ensure_current_thread_static_tls();
+                        let func: extern "win64" fn(u64) -> u32 = unsafe {
+                            std::mem::transmute::<usize, extern "win64" fn(u64) -> u32>(
+                                start_addr as usize,
+                            )
+                        };
+                        func(param)
+                    }),
+                    &env.recorder,
+                )?;
+                let _ = win_tid;
+                return Ok(handle);
+            }
+            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            {
+                let _ = (arg2, arg3);
+                let threading = env
+                    .hle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .threading_handle();
+                let (handle, _tid) = threading.spawn_thread(
+                    "rexs-guest-thread",
+                    Box::new(move || arg0 as u32),
+                    &env.recorder,
+                )?;
+                return Ok(handle);
+            }
+        }
+        "CreateFileA" | "CreateFileW" => {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            {
+                let path_opt = if symbol_name == "CreateFileW" {
+                    win64_abi_mem::read_utf16_str(arg0)
+                } else {
+                    win64_abi_mem::read_c_str(arg0)
+                };
+                let Some(path) = path_opt else {
+                    return Ok(u64::MAX);
+                };
+                let vfs = env
+                    .hle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .vfs_handle();
+                return Ok(
+                    match vfs.create_file(&path, symbol_name == "CreateFileW", &env.recorder) {
+                        Ok(h) => h.0,
+                        Err(_) => u64::MAX,
+                    },
+                );
+            }
+            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            {
+                return Ok(u64::MAX);
+            }
+        }
+        "ReadFile" => {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            {
+                let vfs = env
+                    .hle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .vfs_handle();
+                return match vfs.read_file(VfsHandle(arg0), arg2 as usize, &env.recorder) {
+                    Ok(bytes) => {
+                        if !win64_abi_mem::copy_to_guest(arg1, &bytes) {
+                            return Ok(0);
+                        }
+                        win64_abi_mem::write_u32(arg3, bytes.len() as u32);
+                        Ok(1)
+                    }
+                    Err(_) => Ok(0),
+                };
+            }
+            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            {
+                return Ok(0);
+            }
+        }
+        "GetFileSizeEx" => {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            {
+                let vfs = env
+                    .hle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .vfs_handle();
+                return match vfs.get_file_size_ex(VfsHandle(arg0), &env.recorder) {
+                    Ok(sz) => {
+                        win64_abi_mem::write_u64(arg1, sz);
+                        Ok(1)
+                    }
+                    Err(_) => Ok(0),
+                };
+            }
+            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            {
+                return Ok(0);
+            }
+        }
+        "SetFilePointerEx" => {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            {
+                let Ok(origin) = SeekOrigin::try_from_u32(arg3 as u32) else {
+                    return Ok(0);
+                };
+                let vfs = env
+                    .hle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .vfs_handle();
+                return match vfs.set_file_pointer_ex(
+                    VfsHandle(arg0),
+                    arg1 as i64,
+                    origin,
+                    &env.recorder,
+                ) {
+                    Ok(pos) => {
+                        win64_abi_mem::write_u64(arg2, pos);
+                        Ok(1)
+                    }
+                    Err(_) => Ok(0),
+                };
+            }
+            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            {
+                let _ = SeekOrigin::Begin;
+                return Ok(0);
+            }
+        }
+        "WaitForMultipleObjects" => {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            {
+                let Some(handles) = win64_abi_mem::read_u64_slice(arg1, arg0 as usize) else {
+                    return Ok(u64::from(WAIT_FAILED));
+                };
+                let threading = env
+                    .hle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .threading_handle();
+                return Ok(u64::from(threading.wait_for_multiple_objects(
+                    &handles,
+                    arg2 != 0,
+                    arg3 as u32,
+                    &env.recorder,
+                )));
+            }
+            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            {
+                return Ok(u64::from(WAIT_FAILED));
+            }
+        }
+        _ => {}
+    }
+
     let args = match symbol_name {
         "XMemAlloc" | "XMemAllocDefault" | "VirtualAlloc" => HleCallArgs::Alloc {
             size: arg0.max(4096),
@@ -535,15 +995,36 @@ fn dispatch_iat_call(
             tag: arg2,
         },
         "XMemFree" | "XMemFreeDefault" | "VirtualFree" => HleCallArgs::Free { addr: arg0 },
+        "TlsSetValue" => HleCallArgs::TlsSet {
+            slot: arg0 as u32,
+            value: arg1,
+        },
+        "TlsGetValue" | "TlsFree" => HleCallArgs::TlsSlot(arg0 as u32),
+        "InitializeSRWLock" | "AcquireSRWLockExclusive" | "ReleaseSRWLockExclusive" => {
+            HleCallArgs::SrwLock(arg0)
+        }
+        "CreateEventW" => HleCallArgs::CreateEvent {
+            manual_reset: arg1 != 0,
+            initial_state: arg2 != 0,
+        },
+        "SetEvent" | "ResetEvent" | "CloseHandle" => HleCallArgs::Handle(arg0),
+        "WaitForSingleObject" => HleCallArgs::WaitSingle {
+            handle: arg0,
+            timeout_ms: arg1 as u32,
+        },
+        "XAsyncGetStatus" => HleCallArgs::AsyncQuery {
+            async_id: rexs_hle::XAsyncBlockId(arg0),
+        },
+        "XAsyncWait" => HleCallArgs::AsyncWait {
+            async_id: rexs_hle::XAsyncBlockId(arg0),
+            timeout_ms: arg1 as u32,
+        },
         _ => HleCallArgs::None,
     };
 
-    let rhi_ref: Option<&mut dyn GraphicsDevice> =
-        env.rhi.as_mut().map(|dev| dev as &mut dyn GraphicsDevice);
-
-    let outcome = HleDispatchTable::dispatch(
-        &mut env.hle,
-        rhi_ref,
+    let outcome = HleDispatchTable::dispatch_shared(
+        &env.hle,
+        Some(&env.rhi),
         dll_name,
         symbol_name,
         args,
@@ -562,12 +1043,19 @@ fn dispatch_iat_call(
 
     Ok(match outcome.value {
         HleCallValue::Unit => 0,
+        HleCallValue::Bool(b) => u64::from(b),
         HleCallValue::U32(v) => u64::from(v),
         HleCallValue::U64(v) => v,
+        HleCallValue::VfsHandle(h) => h.0,
         HleCallValue::DeviceType(dt) => device_type_code(dt),
         HleCallValue::TitleMemory(tm) => tm.available_bytes,
         HleCallValue::TaskQueue(q) => q.0,
         HleCallValue::AsyncId(id) => id.0,
+        HleCallValue::AsyncStatus(st) => match st {
+            XAsyncStatus::Pending => 0x8000_000A,
+            XAsyncStatus::Completed(hr) => hr as u64,
+            XAsyncStatus::Canceled => 0x8000_4004,
+        },
         HleCallValue::DxgiFactory(f) => f.0,
         HleCallValue::D3D12Device(d) => d.0,
         HleCallValue::D3D12Queue(q) => q.0,

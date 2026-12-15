@@ -921,6 +921,25 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
         );
     }
 
+    if let Some(val) = load_json(
+        root,
+        "progress/traces/m5-mt-vfs-runtime.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_flight_trace_with_source(
+            &val,
+            "progress/traces/m5-mt-vfs-runtime.json",
+            "live_hardware",
+            &mut violations,
+        );
+        validate_m5_mt_vfs_trace(
+            &val,
+            "progress/traces/m5-mt-vfs-runtime.json",
+            &mut violations,
+        );
+    }
+
     if violations.is_empty() {
         Ok(checked)
     } else {
@@ -1624,6 +1643,36 @@ fn validate_m5_30min_soak_trace(val: &JsonVal, path: &str, violations: &mut Vec<
             rule: "devlog-schema",
             detail: "M5 30-min soak trace missing `samples` array".to_owned(),
         }),
+    }
+}
+
+fn validate_m5_mt_vfs_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
+    let Some(obj) = val.as_obj() else {
+        return;
+    };
+    let Some(m5) = obj.get("m5_mt_vfs").and_then(JsonVal::as_obj) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M5 multi-thread/VFS runtime trace missing `m5_mt_vfs` object".to_owned(),
+        });
+        return;
+    };
+    for (key, min_val) in [
+        ("worker_threads", 4.0),
+        ("async_vfs_reads", 8.0),
+        ("sha256_verified", 8.0),
+        ("traversal_denied", 1.0),
+        ("seh_unwind_entries", 1.0),
+    ] {
+        match m5.get(key) {
+            Some(JsonVal::Num(n)) if *n >= min_val => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M5 multi-thread/VFS trace requires `{key} >= {min_val}`"),
+            }),
+        }
     }
 }
 

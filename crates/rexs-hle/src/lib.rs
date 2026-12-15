@@ -6,6 +6,8 @@ pub mod bvh_builder;
 pub mod fidelityfx;
 pub mod resolver;
 pub mod runtime;
+pub mod threading;
+pub mod vfs;
 pub mod video_bridge;
 pub mod xg_layout;
 
@@ -31,6 +33,11 @@ pub use runtime::{
     XAsyncBlockId, XAsyncStatus, XMemAllocation, XMemTitleMemoryStatus, XSystemDeviceType,
     XSystemRuntimeInfo, XTaskQueueHandle,
 };
+pub use threading::{
+    AsyncWorkerPool, ThreadingRuntime, INFINITE, TLS_OUT_OF_INDEXES, WAIT_FAILED, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
+};
+pub use vfs::{SeekOrigin, VfsHandle, VfsMount, VfsRouter};
 pub use video_bridge::{
     BinkFrameBuffersInfo, BinkHandle, BinkOpenOptions, BinkPlatformInfo, BinkSessionSnapshot,
     VideoBridgeRuntime,

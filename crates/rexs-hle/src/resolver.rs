@@ -126,7 +126,22 @@ fn classify_known_symbol(module_stem: &str, name: &str) -> Option<ImportResoluti
             | "TlsGetValue"
             | "TlsSetValue"
             | "QueryPerformanceCounter"
-            | "QueryPerformanceFrequency" => return Some(ImportResolution::HleImplemented),
+            | "QueryPerformanceFrequency"
+            | "CreateFileW"
+            | "CreateFileA"
+            | "ReadFile"
+            | "GetFileSizeEx"
+            | "SetFilePointerEx"
+            | "CloseHandle"
+            | "CreateThread"
+            | "WaitForSingleObject"
+            | "WaitForMultipleObjects"
+            | "InitializeSRWLock"
+            | "AcquireSRWLockExclusive"
+            | "ReleaseSRWLockExclusive"
+            | "CreateEventW"
+            | "SetEvent"
+            | "ResetEvent" => return Some(ImportResolution::HleImplemented),
             "SetProcessDPIAware" | "SetProcessDpiAwarenessContext" => {
                 return Some(ImportResolution::HleStubbed)
             }

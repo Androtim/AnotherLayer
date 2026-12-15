@@ -432,6 +432,15 @@ impl MappedPe64Image {
         )
     }
 
+    /// Host virtual address for an arbitrary RVA inside `[0, image_size)`.
+    #[must_use]
+    pub fn rva_to_host_addr(&self, rva: u32) -> Option<u64> {
+        if (rva as usize) >= self.image_size {
+            return None;
+        }
+        Some(self.base_addr().wrapping_add(u64::from(rva)))
+    }
+
     /// Returns `true` once `W^X` section protections have been locked.
     #[must_use]
     pub const fn is_wx_finalized(&self) -> bool {
@@ -536,6 +545,10 @@ impl Drop for MappedPe64Image {
     }
 }
 
+// Once `W^X` is finalized, code/rodata pages are immutable (`RX`/`RO`) and `.data` is guest-owned.
+unsafe impl Send for MappedPe64Image {}
+unsafe impl Sync for MappedPe64Image {}
+
 /// Separate `W^X`-protected executable memory arena for native x86-64 IAT trampoline stubs.
 pub struct ExecutableThunkArena {
     base: NonNull<u8>,
@@ -629,6 +642,9 @@ impl Drop for ExecutableThunkArena {
         }
     }
 }
+
+unsafe impl Send for ExecutableThunkArena {}
+unsafe impl Sync for ExecutableThunkArena {}
 
 #[cfg(test)]
 mod tests {

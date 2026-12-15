@@ -7,9 +7,11 @@
 
 pub mod binder;
 pub mod mapper;
+pub mod seh;
 
 pub use binder::{
     bind_and_prepare_pe64, BoundIatEntry, BoundPe64Image, BoundTlsState, Pe64Runtime,
-    RuntimeBindConfig, RuntimeExecutionReport,
+    PerThreadStaticTls, RuntimeBindConfig, RuntimeExecutionReport,
 };
 pub use mapper::{ExecutableThunkArena, MappedPe64Image, MappedSectionProtection, PageProtection};
+pub use seh::{RuntimeFunctionEntry, SehUnwindTable};

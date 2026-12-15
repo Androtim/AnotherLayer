@@ -19,6 +19,8 @@ use crate::fidelityfx::{
     FfxRuntime,
 };
 use crate::resolver::{classify_import, ImportResolution};
+use crate::threading::{AsyncWorkerPool, ThreadingRuntime, INFINITE};
+use crate::vfs::{SeekOrigin, VfsHandle, VfsRouter};
 use crate::video_bridge::{
     BinkFrameBuffersInfo, BinkHandle, BinkOpenOptions, BinkPlatformInfo, VideoBridgeRuntime,
 };
@@ -36,7 +38,9 @@ use rexs_rhi::{
     MemoryBudgetSnapshot, RhiCapabilities, VulkanCapabilities,
 };
 use std::collections::{BTreeMap, VecDeque};
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// Target console/host profile reported by `XSystem` capability shims.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +132,8 @@ struct XAsyncBlockState {
     result_payload: Vec<u8>,
 }
 
+type SharedAsyncBlock = Arc<(Mutex<XAsyncBlockState>, Condvar)>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DxgiFactoryHandle(pub u64);
 
@@ -204,16 +210,18 @@ pub struct HleRuntimeContext {
     next_va: u64,
     allocations: BTreeMap<u64, XMemAllocation>,
     allocated_bytes: u64,
-    next_tls_slot: u32,
     qpc_ticks: u64,
-    next_handle_id: u64,
+    next_handle_id: Arc<AtomicU64>,
     task_queues: BTreeMap<XTaskQueueHandle, XTaskQueueState>,
-    async_blocks: BTreeMap<XAsyncBlockId, XAsyncBlockState>,
+    async_blocks: Arc<Mutex<BTreeMap<XAsyncBlockId, SharedAsyncBlock>>>,
     dxgi_factories: BTreeMap<DxgiFactoryHandle, BackendKind>,
     d3d12_devices: BTreeMap<D3D12DeviceHandle, BackendKind>,
     d3d12_queues: BTreeMap<D3D12CommandQueueHandle, CommandQueueHandle>,
     dstorage_factories: BTreeMap<DStorageFactoryHandle, bool>,
     dstorage_queues: BTreeMap<DStorageQueueHandle, DStorageQueueStatus>,
+    pub vfs: Arc<VfsRouter>,
+    pub threading: Arc<ThreadingRuntime>,
+    pub async_pool: Arc<AsyncWorkerPool>,
     pub bvh_builder: BvhBuilderRuntime,
     pub xg_layout: XgLayoutRuntime,
     pub fidelityfx: FfxRuntime,
@@ -225,22 +233,28 @@ impl HleRuntimeContext {
     /// Constructs a new isolated `HleRuntimeContext` with validated adaptive VRAM parameters.
     pub fn new(config: HleRuntimeConfig) -> Result<Self, RexsError> {
         let vram_ctrl = AdaptiveVramController::new(config.adaptive_budget)?;
+        let next_handle_id = Arc::new(AtomicU64::new(1));
+        let vfs = Arc::new(VfsRouter::new(Arc::clone(&next_handle_id)));
+        let threading = Arc::new(ThreadingRuntime::new(Arc::clone(&next_handle_id)));
+        let async_pool = Arc::new(AsyncWorkerPool::new(4));
         Ok(Self {
             config,
             vram_ctrl,
             next_va: 0x0000_0100_0000_0000,
             allocations: BTreeMap::new(),
             allocated_bytes: 0,
-            next_tls_slot: 1,
             qpc_ticks: 10_000_000,
-            next_handle_id: 1,
+            next_handle_id,
             task_queues: BTreeMap::new(),
-            async_blocks: BTreeMap::new(),
+            async_blocks: Arc::new(Mutex::new(BTreeMap::new())),
             dxgi_factories: BTreeMap::new(),
             d3d12_devices: BTreeMap::new(),
             d3d12_queues: BTreeMap::new(),
             dstorage_factories: BTreeMap::new(),
             dstorage_queues: BTreeMap::new(),
+            vfs,
+            threading,
+            async_pool,
             bvh_builder: BvhBuilderRuntime::new(),
             xg_layout: XgLayoutRuntime::new(),
             fidelityfx: FfxRuntime::new(),
@@ -250,9 +264,25 @@ impl HleRuntimeContext {
     }
 
     fn alloc_id(&mut self) -> u64 {
-        let id = self.next_handle_id;
-        self.next_handle_id += 1;
-        id
+        self.next_handle_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Returns a cloned `Arc` to the sandboxed `VfsRouter`.
+    #[must_use]
+    pub fn vfs_handle(&self) -> Arc<VfsRouter> {
+        Arc::clone(&self.vfs)
+    }
+
+    /// Returns a cloned `Arc` to the `ThreadingRuntime`.
+    #[must_use]
+    pub fn threading_handle(&self) -> Arc<ThreadingRuntime> {
+        Arc::clone(&self.threading)
+    }
+
+    /// Returns a cloned `Arc` to the background `AsyncWorkerPool`.
+    #[must_use]
+    pub fn async_pool_handle(&self) -> Arc<AsyncWorkerPool> {
+        Arc::clone(&self.async_pool)
     }
 
     // ---- XMem Shims ----
@@ -516,13 +546,17 @@ impl HleRuntimeContext {
             ));
         }
         let id = XAsyncBlockId(self.alloc_id());
-        self.async_blocks.insert(
-            id,
-            XAsyncBlockState {
+        let block = Arc::new((
+            Mutex::new(XAsyncBlockState {
                 status: XAsyncStatus::Pending,
                 result_payload: Vec::new(),
-            },
-        );
+            }),
+            Condvar::new(),
+        ));
+        self.async_blocks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, block);
         if let Some(q) = self.task_queues.get_mut(&queue) {
             q.pending.push_back(XTaskWorkItem {
                 async_id: Some(id),
@@ -553,6 +587,144 @@ impl HleRuntimeContext {
         Ok(id)
     }
 
+    /// Begins a real concurrent background VFS file read (`XAsyncBegin` + `AsyncWorkerPool`).
+    /// Returns immediately with a `Pending` `XAsyncBlockId` while a worker thread reads the file.
+    pub fn xasync_begin_file_read(
+        &mut self,
+        queue: XTaskQueueHandle,
+        handle: VfsHandle,
+        offset: u64,
+        len: usize,
+        recorder: &FlightRecorder,
+    ) -> Result<XAsyncBlockId, RexsError> {
+        if !self.task_queues.contains_key(&queue) {
+            return Err(RexsError::invalid_input(
+                "hle::xasync_begin_file_read",
+                format!("invalid XTaskQueueHandle {}", queue.0),
+            ));
+        }
+        let id = XAsyncBlockId(self.alloc_id());
+        let block = Arc::new((
+            Mutex::new(XAsyncBlockState {
+                status: XAsyncStatus::Pending,
+                result_payload: Vec::new(),
+            }),
+            Condvar::new(),
+        ));
+        self.async_blocks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, Arc::clone(&block));
+
+        let vfs_ref = Arc::clone(&self.vfs);
+        let rec_ref = recorder.clone();
+        self.async_pool.submit(Box::new(move || {
+            let res = vfs_ref.read_file_at(handle, offset, len, &rec_ref);
+            let (lock, cv) = &*block;
+            {
+                let mut g = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match res {
+                    Ok(bytes) => {
+                        g.result_payload = bytes;
+                        g.status = XAsyncStatus::Completed(0);
+                    }
+                    Err(_) => {
+                        g.result_payload.clear();
+                        g.status = XAsyncStatus::Completed(-1);
+                    }
+                }
+            }
+            cv.notify_all();
+        }));
+
+        recorder.record_hle_call(
+            "xgameruntime.dll",
+            "XAsyncBegin",
+            HleCallDisposition::Handled,
+        );
+        let mut fields = BTreeMap::new();
+        fields.insert("async_id".to_owned(), TelemetryValue::U64(id.0));
+        fields.insert("vfs_handle".to_owned(), TelemetryValue::U64(handle.0));
+        fields.insert("offset".to_owned(), TelemetryValue::U64(offset));
+        fields.insert("len".to_owned(), TelemetryValue::U64(len as u64));
+        recorder.emit_event(
+            SubsystemDomain::Hle,
+            "hle.xasync_file_read_submitted",
+            None,
+            format!(
+                "XAsyncBegin(file_read handle={}, off={offset}, len={len}) -> id={}",
+                handle.0, id.0
+            ),
+            fields,
+        );
+        Ok(id)
+    }
+
+    /// Submits a callback directly to the concurrent `AsyncWorkerPool` (`XTaskQueueSubmitCallback`).
+    pub fn xtask_queue_submit_callback(
+        &mut self,
+        queue: XTaskQueueHandle,
+        label: impl Into<String>,
+        callback: Box<dyn FnOnce() -> Vec<u8> + Send>,
+        recorder: &FlightRecorder,
+    ) -> Result<XAsyncBlockId, RexsError> {
+        let label = label.into();
+        if !self.task_queues.contains_key(&queue) {
+            return Err(RexsError::invalid_input(
+                "hle::xtask_queue_submit_callback",
+                format!("invalid XTaskQueueHandle {}", queue.0),
+            ));
+        }
+        let id = XAsyncBlockId(self.alloc_id());
+        let block = Arc::new((
+            Mutex::new(XAsyncBlockState {
+                status: XAsyncStatus::Pending,
+                result_payload: Vec::new(),
+            }),
+            Condvar::new(),
+        ));
+        self.async_blocks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, Arc::clone(&block));
+
+        self.async_pool.submit(Box::new(move || {
+            let payload = callback();
+            let (lock, cv) = &*block;
+            {
+                let mut g = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                g.result_payload = payload;
+                g.status = XAsyncStatus::Completed(0);
+            }
+            cv.notify_all();
+        }));
+
+        recorder.record_hle_call(
+            "xgameruntime.dll",
+            "XTaskQueueSubmitCallback",
+            HleCallDisposition::Handled,
+        );
+        let mut fields = BTreeMap::new();
+        fields.insert("async_id".to_owned(), TelemetryValue::U64(id.0));
+        fields.insert("queue_handle".to_owned(), TelemetryValue::U64(queue.0));
+        fields.insert("label".to_owned(), TelemetryValue::Str(label.clone()));
+        recorder.emit_event(
+            SubsystemDomain::Hle,
+            "hle.xtask_queue_submit_callback",
+            None,
+            format!(
+                "XTaskQueueSubmitCallback(queue={}, label={label}) -> id={}",
+                queue.0, id.0
+            ),
+            fields,
+        );
+        Ok(id)
+    }
+
     /// Dispatches up to `max_items` pending work items in `queue`, transitioning attached
     /// `XAsyncBlock` state machines from `Pending` to `Completed(0)`.
     pub fn xtask_queue_dispatch(
@@ -574,9 +746,22 @@ impl HleRuntimeContext {
                 break;
             };
             if let Some(async_id) = item.async_id {
-                if let Some(block) = self.async_blocks.get_mut(&async_id) {
-                    block.status = XAsyncStatus::Completed(item.hresult);
-                    block.result_payload = item.payload;
+                let block_opt = self
+                    .async_blocks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&async_id)
+                    .cloned();
+                if let Some(block) = block_opt {
+                    let (lock, cv) = &*block;
+                    {
+                        let mut g = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        g.status = XAsyncStatus::Completed(item.hresult);
+                        g.result_payload = item.payload;
+                    }
+                    cv.notify_all();
                 }
             }
             q.dispatched_count += 1;
@@ -603,24 +788,86 @@ impl HleRuntimeContext {
         Ok(processed)
     }
 
+    fn lookup_async_block(&self, id: XAsyncBlockId) -> Result<SharedAsyncBlock, RexsError> {
+        self.async_blocks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| {
+                RexsError::invalid_input("hle::xasync", format!("unknown XAsyncBlockId {}", id.0))
+            })
+    }
+
     /// Queries current status of an `XAsyncBlock`.
     pub fn xasync_get_status(
         &self,
         id: XAsyncBlockId,
         recorder: &FlightRecorder,
     ) -> Result<XAsyncStatus, RexsError> {
-        let Some(block) = self.async_blocks.get(&id) else {
-            return Err(RexsError::invalid_input(
-                "hle::xasync_get_status",
-                format!("unknown XAsyncBlockId {}", id.0),
-            ));
-        };
+        let block = self.lookup_async_block(id)?;
+        let status = block
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .status;
         recorder.record_hle_call(
             "xgameruntime.dll",
             "XAsyncGetStatus",
             HleCallDisposition::Handled,
         );
-        Ok(block.status)
+        Ok(status)
+    }
+
+    /// Waits for an `XAsyncBlock` to leave `Pending` (supporting concurrent worker reads).
+    pub fn xasync_wait(
+        &self,
+        id: XAsyncBlockId,
+        timeout_ms: u32,
+        recorder: &FlightRecorder,
+    ) -> Result<XAsyncStatus, RexsError> {
+        let block = self.lookup_async_block(id)?;
+        let (lock, cv) = &*block;
+        let deadline = if timeout_ms == INFINITE {
+            None
+        } else {
+            Some(Instant::now() + Duration::from_millis(u64::from(timeout_ms)))
+        };
+        let mut g = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while matches!(g.status, XAsyncStatus::Pending) {
+            if timeout_ms == 0 {
+                break;
+            }
+            match deadline {
+                None => {
+                    g = cv
+                        .wait(g)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (ng, tr) = cv
+                        .wait_timeout(g, rem)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    g = ng;
+                    if tr.timed_out() {
+                        break;
+                    }
+                }
+            }
+        }
+        let status = g.status;
+        recorder.record_hle_call(
+            "xgameruntime.dll",
+            "XAsyncGetStatus",
+            HleCallDisposition::Handled,
+        );
+        Ok(status)
     }
 
     /// Retrieves completed result payload for an `XAsyncBlock`.
@@ -628,14 +875,13 @@ impl HleRuntimeContext {
         &self,
         id: XAsyncBlockId,
         recorder: &FlightRecorder,
-    ) -> Result<&[u8], RexsError> {
-        let Some(block) = self.async_blocks.get(&id) else {
-            return Err(RexsError::invalid_input(
-                "hle::xasync_get_result",
-                format!("unknown XAsyncBlockId {}", id.0),
-            ));
-        };
-        if !matches!(block.status, XAsyncStatus::Completed(_)) {
+    ) -> Result<Vec<u8>, RexsError> {
+        let block = self.lookup_async_block(id)?;
+        let g = block
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !matches!(g.status, XAsyncStatus::Completed(_)) {
             return Err(RexsError::new(
                 ErrorKind::InvalidInput,
                 "hle::xasync_get_result",
@@ -647,7 +893,7 @@ impl HleRuntimeContext {
             "XAsyncGetResult",
             HleCallDisposition::Handled,
         );
-        Ok(&block.result_payload)
+        Ok(g.result_payload.clone())
     }
 
     // ---- DXGI / D3D12 Bootstrap Shims Bridged to `rexs-rhi::GraphicsDevice` ----
@@ -1001,13 +1247,17 @@ impl HleRuntimeContext {
         Ok(status)
     }
 
-    // ---- Core Win32 Boot Shims ----
+    // ---- Core Win32 Boot, Threading & VFS Shims ----
 
-    pub fn win32_tls_alloc(&mut self, recorder: &FlightRecorder) -> u32 {
-        let slot = self.next_tls_slot;
-        self.next_tls_slot += 1;
-        recorder.record_hle_call("KERNEL32.dll", "TlsAlloc", HleCallDisposition::Handled);
-        slot
+    pub fn win32_tls_alloc(&self, recorder: &FlightRecorder) -> u32 {
+        self.threading.tls_alloc(recorder)
+    }
+
+    pub fn win32_close_handle(&self, handle: u64, recorder: &FlightRecorder) -> bool {
+        if self.vfs.close_handle(VfsHandle(handle), recorder) {
+            return true;
+        }
+        self.threading.close_handle(handle, recorder)
     }
 
     pub fn win32_query_performance_counter(&mut self, recorder: &FlightRecorder) -> u64 {
@@ -1057,8 +1307,56 @@ pub enum HleCallArgs {
         label: String,
         payload: Vec<u8>,
     },
+    AsyncReadFile {
+        queue: XTaskQueueHandle,
+        handle: VfsHandle,
+        offset: u64,
+        len: usize,
+    },
+    TaskQueueSubmitCallback {
+        queue: XTaskQueueHandle,
+        label: String,
+        payload: Vec<u8>,
+    },
     AsyncQuery {
         async_id: XAsyncBlockId,
+    },
+    AsyncWait {
+        async_id: XAsyncBlockId,
+        timeout_ms: u32,
+    },
+    CreateFile {
+        path: String,
+    },
+    ReadFile {
+        handle: VfsHandle,
+        max_bytes: usize,
+    },
+    FileHandle(VfsHandle),
+    SetFilePointer {
+        handle: VfsHandle,
+        distance: i64,
+        origin: SeekOrigin,
+    },
+    Handle(u64),
+    TlsSlot(u32),
+    TlsSet {
+        slot: u32,
+        value: u64,
+    },
+    SrwLock(u64),
+    CreateEvent {
+        manual_reset: bool,
+        initial_state: bool,
+    },
+    WaitSingle {
+        handle: u64,
+        timeout_ms: u32,
+    },
+    WaitMultiple {
+        handles: Vec<u64>,
+        wait_all: bool,
+        timeout_ms: u32,
     },
     D3D12CreateQueue {
         device: D3D12DeviceHandle,
@@ -1147,6 +1445,7 @@ pub enum HleCallValue {
     TaskQueue(XTaskQueueHandle),
     AsyncId(XAsyncBlockId),
     AsyncStatus(XAsyncStatus),
+    VfsHandle(VfsHandle),
     Bytes(Vec<u8>),
     DxgiFactory(DxgiFactoryHandle),
     D3D12Device(D3D12DeviceHandle),
@@ -1250,8 +1549,37 @@ impl HleDispatchTable {
                 disposition: HleCallDisposition::Handled,
                 value: HleCallValue::TaskQueue(ctx.xtask_queue_create(recorder)),
             }),
-            "XAsyncBegin" => {
-                let HleCallArgs::AsyncBegin {
+            "XAsyncBegin" => match args {
+                HleCallArgs::AsyncBegin {
+                    queue,
+                    label,
+                    payload,
+                } => {
+                    let id = ctx.xasync_begin(queue, label, payload, recorder)?;
+                    Ok(HleCallOutcome {
+                        disposition: HleCallDisposition::Handled,
+                        value: HleCallValue::AsyncId(id),
+                    })
+                }
+                HleCallArgs::AsyncReadFile {
+                    queue,
+                    handle,
+                    offset,
+                    len,
+                } => {
+                    let id = ctx.xasync_begin_file_read(queue, handle, offset, len, recorder)?;
+                    Ok(HleCallOutcome {
+                        disposition: HleCallDisposition::Handled,
+                        value: HleCallValue::AsyncId(id),
+                    })
+                }
+                _ => Err(RexsError::invalid_input(
+                    "hle::dispatch",
+                    "XAsyncBegin requires HleCallArgs::AsyncBegin or HleCallArgs::AsyncReadFile",
+                )),
+            },
+            "XTaskQueueSubmitCallback" => {
+                let HleCallArgs::TaskQueueSubmitCallback {
                     queue,
                     label,
                     payload,
@@ -1259,10 +1587,15 @@ impl HleDispatchTable {
                 else {
                     return Err(RexsError::invalid_input(
                         "hle::dispatch",
-                        "XAsyncBegin requires HleCallArgs::AsyncBegin",
+                        "XTaskQueueSubmitCallback requires HleCallArgs::TaskQueueSubmitCallback",
                     ));
                 };
-                let id = ctx.xasync_begin(queue, label, payload, recorder)?;
+                let id = ctx.xtask_queue_submit_callback(
+                    queue,
+                    label,
+                    Box::new(move || payload),
+                    recorder,
+                )?;
                 Ok(HleCallOutcome {
                     disposition: HleCallDisposition::Handled,
                     value: HleCallValue::AsyncId(id),
@@ -1294,6 +1627,23 @@ impl HleDispatchTable {
                     value: HleCallValue::AsyncStatus(status),
                 })
             }
+            "XAsyncWait" => {
+                let HleCallArgs::AsyncWait {
+                    async_id,
+                    timeout_ms,
+                } = args
+                else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "XAsyncWait requires HleCallArgs::AsyncWait",
+                    ));
+                };
+                let status = ctx.xasync_wait(async_id, timeout_ms, recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::AsyncStatus(status),
+                })
+            }
             "XAsyncGetResult" => {
                 let HleCallArgs::AsyncQuery { async_id } = args else {
                     return Err(RexsError::invalid_input(
@@ -1301,7 +1651,7 @@ impl HleDispatchTable {
                         "XAsyncGetResult requires HleCallArgs::AsyncQuery",
                     ));
                 };
-                let bytes = ctx.xasync_get_result(async_id, recorder)?.to_vec();
+                let bytes = ctx.xasync_get_result(async_id, recorder)?;
                 Ok(HleCallOutcome {
                     disposition: HleCallDisposition::Handled,
                     value: HleCallValue::Bytes(bytes),
@@ -1456,6 +1806,238 @@ impl HleDispatchTable {
                 disposition: HleCallDisposition::Handled,
                 value: HleCallValue::U32(ctx.win32_tls_alloc(recorder)),
             }),
+            "TlsSetValue" => {
+                let HleCallArgs::TlsSet { slot, value } = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "TlsSetValue requires HleCallArgs::TlsSet",
+                    ));
+                };
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Bool(ctx.threading.tls_set_value(slot, value, recorder)),
+                })
+            }
+            "TlsGetValue" => {
+                let HleCallArgs::TlsSlot(slot) = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "TlsGetValue requires HleCallArgs::TlsSlot",
+                    ));
+                };
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::U64(ctx.threading.tls_get_value(slot, recorder)),
+                })
+            }
+            "TlsFree" => {
+                let HleCallArgs::TlsSlot(slot) = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "TlsFree requires HleCallArgs::TlsSlot",
+                    ));
+                };
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Bool(ctx.threading.tls_free(slot, recorder)),
+                })
+            }
+            "GetCurrentThreadId" => Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::U32(ctx.threading.get_current_thread_id(recorder)),
+            }),
+            "InitializeSRWLock" => {
+                let HleCallArgs::SrwLock(addr) = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "InitializeSRWLock requires HleCallArgs::SrwLock",
+                    ));
+                };
+                ctx.threading.initialize_srw_lock(addr, recorder);
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Unit,
+                })
+            }
+            "AcquireSRWLockExclusive" => {
+                let HleCallArgs::SrwLock(addr) = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "AcquireSRWLockExclusive requires HleCallArgs::SrwLock",
+                    ));
+                };
+                ctx.threading.acquire_srw_lock_exclusive(addr, recorder);
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Unit,
+                })
+            }
+            "ReleaseSRWLockExclusive" => {
+                let HleCallArgs::SrwLock(addr) = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "ReleaseSRWLockExclusive requires HleCallArgs::SrwLock",
+                    ));
+                };
+                ctx.threading.release_srw_lock_exclusive(addr, recorder);
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Unit,
+                })
+            }
+            "CreateEventW" => {
+                let (manual_reset, initial_state) = match args {
+                    HleCallArgs::CreateEvent {
+                        manual_reset,
+                        initial_state,
+                    } => (manual_reset, initial_state),
+                    _ => (false, false),
+                };
+                let h = ctx
+                    .threading
+                    .create_event(manual_reset, initial_state, recorder);
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::U64(h),
+                })
+            }
+            "SetEvent" => {
+                let HleCallArgs::Handle(h) = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "SetEvent requires HleCallArgs::Handle",
+                    ));
+                };
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Bool(ctx.threading.set_event(h, recorder)),
+                })
+            }
+            "ResetEvent" => {
+                let HleCallArgs::Handle(h) = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "ResetEvent requires HleCallArgs::Handle",
+                    ));
+                };
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Bool(ctx.threading.reset_event(h, recorder)),
+                })
+            }
+            "WaitForSingleObject" => {
+                let HleCallArgs::WaitSingle { handle, timeout_ms } = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "WaitForSingleObject requires HleCallArgs::WaitSingle",
+                    ));
+                };
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::U32(
+                        ctx.threading
+                            .wait_for_single_object(handle, timeout_ms, recorder),
+                    ),
+                })
+            }
+            "WaitForMultipleObjects" => {
+                let HleCallArgs::WaitMultiple {
+                    handles,
+                    wait_all,
+                    timeout_ms,
+                } = args
+                else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "WaitForMultipleObjects requires HleCallArgs::WaitMultiple",
+                    ));
+                };
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::U32(
+                        ctx.threading
+                            .wait_for_multiple_objects(&handles, wait_all, timeout_ms, recorder),
+                    ),
+                })
+            }
+            "CreateFileW" | "CreateFileA" => {
+                let HleCallArgs::CreateFile { path } = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "CreateFileW/A requires HleCallArgs::CreateFile",
+                    ));
+                };
+                let h = ctx
+                    .vfs
+                    .create_file(&path, symbol == "CreateFileW", recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::VfsHandle(h),
+                })
+            }
+            "ReadFile" => {
+                let HleCallArgs::ReadFile { handle, max_bytes } = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "ReadFile requires HleCallArgs::ReadFile",
+                    ));
+                };
+                let bytes = ctx.vfs.read_file(handle, max_bytes, recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Bytes(bytes),
+                })
+            }
+            "GetFileSizeEx" => {
+                let HleCallArgs::FileHandle(handle) = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "GetFileSizeEx requires HleCallArgs::FileHandle",
+                    ));
+                };
+                let sz = ctx.vfs.get_file_size_ex(handle, recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::U64(sz),
+                })
+            }
+            "SetFilePointerEx" => {
+                let HleCallArgs::SetFilePointer {
+                    handle,
+                    distance,
+                    origin,
+                } = args
+                else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "SetFilePointerEx requires HleCallArgs::SetFilePointer",
+                    ));
+                };
+                let pos = ctx
+                    .vfs
+                    .set_file_pointer_ex(handle, distance, origin, recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::U64(pos),
+                })
+            }
+            "CloseHandle" => {
+                let h = match args {
+                    HleCallArgs::Handle(h) => h,
+                    HleCallArgs::FileHandle(fh) => fh.0,
+                    _ => {
+                        return Err(RexsError::invalid_input(
+                            "hle::dispatch",
+                            "CloseHandle requires HleCallArgs::Handle or FileHandle",
+                        ));
+                    }
+                };
+                let ok = ctx.win32_close_handle(h, recorder);
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Bool(ok),
+                })
+            }
             "QueryPerformanceCounter" => Ok(HleCallOutcome {
                 disposition: HleCallDisposition::Handled,
                 value: HleCallValue::U64(ctx.win32_query_performance_counter(recorder)),
@@ -1751,6 +2333,371 @@ impl HleDispatchTable {
                     disposition: disp,
                     value: HleCallValue::Unit,
                 })
+            }
+        }
+    }
+
+    /// Thread-safe concurrent dispatch helper for `Arc<Mutex<HleRuntimeContext>>`.
+    /// Clones `VfsRouter`/`ThreadingRuntime`/`SharedAsyncBlock` handles and drops the
+    /// outer mutex BEFORE performing any blocking wait (`WaitForSingleObject`,
+    /// `WaitForMultipleObjects`, `AcquireSRWLockExclusive`, `XAsyncWait`) or disk I/O.
+    pub fn dispatch_shared(
+        ctx: &Arc<Mutex<HleRuntimeContext>>,
+        rhi_device: Option<&Arc<Mutex<Option<SimulatedRhiDevice>>>>,
+        dll: &str,
+        symbol: &str,
+        args: HleCallArgs,
+        recorder: &FlightRecorder,
+    ) -> Result<HleCallOutcome, RexsError> {
+        match symbol {
+            "TlsAlloc"
+            | "TlsSetValue"
+            | "TlsGetValue"
+            | "TlsFree"
+            | "GetCurrentThreadId"
+            | "InitializeSRWLock"
+            | "AcquireSRWLockExclusive"
+            | "ReleaseSRWLockExclusive"
+            | "CreateEventW"
+            | "SetEvent"
+            | "ResetEvent"
+            | "WaitForSingleObject"
+            | "WaitForMultipleObjects" => {
+                let threading = {
+                    ctx.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .threading_handle()
+                };
+                match symbol {
+                    "TlsAlloc" => Ok(HleCallOutcome {
+                        disposition: HleCallDisposition::Handled,
+                        value: HleCallValue::U32(threading.tls_alloc(recorder)),
+                    }),
+                    "TlsSetValue" => {
+                        let HleCallArgs::TlsSet { slot, value } = args else {
+                            return Err(RexsError::invalid_input(
+                                "hle::dispatch_shared",
+                                "TlsSetValue requires HleCallArgs::TlsSet",
+                            ));
+                        };
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::Bool(
+                                threading.tls_set_value(slot, value, recorder),
+                            ),
+                        })
+                    }
+                    "TlsGetValue" => {
+                        let HleCallArgs::TlsSlot(slot) = args else {
+                            return Err(RexsError::invalid_input(
+                                "hle::dispatch_shared",
+                                "TlsGetValue requires HleCallArgs::TlsSlot",
+                            ));
+                        };
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::U64(threading.tls_get_value(slot, recorder)),
+                        })
+                    }
+                    "TlsFree" => {
+                        let HleCallArgs::TlsSlot(slot) = args else {
+                            return Err(RexsError::invalid_input(
+                                "hle::dispatch_shared",
+                                "TlsFree requires HleCallArgs::TlsSlot",
+                            ));
+                        };
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::Bool(threading.tls_free(slot, recorder)),
+                        })
+                    }
+                    "GetCurrentThreadId" => Ok(HleCallOutcome {
+                        disposition: HleCallDisposition::Handled,
+                        value: HleCallValue::U32(threading.get_current_thread_id(recorder)),
+                    }),
+                    "InitializeSRWLock" => {
+                        let HleCallArgs::SrwLock(addr) = args else {
+                            return Err(RexsError::invalid_input(
+                                "hle::dispatch_shared",
+                                "InitializeSRWLock requires HleCallArgs::SrwLock",
+                            ));
+                        };
+                        threading.initialize_srw_lock(addr, recorder);
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::Unit,
+                        })
+                    }
+                    "AcquireSRWLockExclusive" => {
+                        let HleCallArgs::SrwLock(addr) = args else {
+                            return Err(RexsError::invalid_input(
+                                "hle::dispatch_shared",
+                                "AcquireSRWLockExclusive requires HleCallArgs::SrwLock",
+                            ));
+                        };
+                        threading.acquire_srw_lock_exclusive(addr, recorder);
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::Unit,
+                        })
+                    }
+                    "ReleaseSRWLockExclusive" => {
+                        let HleCallArgs::SrwLock(addr) = args else {
+                            return Err(RexsError::invalid_input(
+                                "hle::dispatch_shared",
+                                "ReleaseSRWLockExclusive requires HleCallArgs::SrwLock",
+                            ));
+                        };
+                        threading.release_srw_lock_exclusive(addr, recorder);
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::Unit,
+                        })
+                    }
+                    "CreateEventW" => {
+                        let (manual_reset, initial_state) = match args {
+                            HleCallArgs::CreateEvent {
+                                manual_reset,
+                                initial_state,
+                            } => (manual_reset, initial_state),
+                            _ => (false, false),
+                        };
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::U64(threading.create_event(
+                                manual_reset,
+                                initial_state,
+                                recorder,
+                            )),
+                        })
+                    }
+                    "SetEvent" => {
+                        let HleCallArgs::Handle(h) = args else {
+                            return Err(RexsError::invalid_input(
+                                "hle::dispatch_shared",
+                                "SetEvent requires HleCallArgs::Handle",
+                            ));
+                        };
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::Bool(threading.set_event(h, recorder)),
+                        })
+                    }
+                    "ResetEvent" => {
+                        let HleCallArgs::Handle(h) = args else {
+                            return Err(RexsError::invalid_input(
+                                "hle::dispatch_shared",
+                                "ResetEvent requires HleCallArgs::Handle",
+                            ));
+                        };
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::Bool(threading.reset_event(h, recorder)),
+                        })
+                    }
+                    "WaitForSingleObject" => {
+                        let HleCallArgs::WaitSingle { handle, timeout_ms } = args else {
+                            return Err(RexsError::invalid_input(
+                                "hle::dispatch_shared",
+                                "WaitForSingleObject requires HleCallArgs::WaitSingle",
+                            ));
+                        };
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::U32(
+                                threading.wait_for_single_object(handle, timeout_ms, recorder),
+                            ),
+                        })
+                    }
+                    "WaitForMultipleObjects" => {
+                        let HleCallArgs::WaitMultiple {
+                            handles,
+                            wait_all,
+                            timeout_ms,
+                        } = args
+                        else {
+                            return Err(RexsError::invalid_input(
+                                "hle::dispatch_shared",
+                                "WaitForMultipleObjects requires HleCallArgs::WaitMultiple",
+                            ));
+                        };
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::U32(threading.wait_for_multiple_objects(
+                                &handles, wait_all, timeout_ms, recorder,
+                            )),
+                        })
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            "CreateFileW" | "CreateFileA" | "ReadFile" | "GetFileSizeEx" | "SetFilePointerEx" => {
+                let vfs = {
+                    ctx.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .vfs_handle()
+                };
+                match symbol {
+                    "CreateFileW" | "CreateFileA" => {
+                        let HleCallArgs::CreateFile { path } = args else {
+                            return Err(RexsError::invalid_input(
+                                "hle::dispatch_shared",
+                                "CreateFileW/A requires HleCallArgs::CreateFile",
+                            ));
+                        };
+                        let h = vfs.create_file(&path, symbol == "CreateFileW", recorder)?;
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::VfsHandle(h),
+                        })
+                    }
+                    "ReadFile" => {
+                        let HleCallArgs::ReadFile { handle, max_bytes } = args else {
+                            return Err(RexsError::invalid_input(
+                                "hle::dispatch_shared",
+                                "ReadFile requires HleCallArgs::ReadFile",
+                            ));
+                        };
+                        let bytes = vfs.read_file(handle, max_bytes, recorder)?;
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::Bytes(bytes),
+                        })
+                    }
+                    "GetFileSizeEx" => {
+                        let HleCallArgs::FileHandle(handle) = args else {
+                            return Err(RexsError::invalid_input(
+                                "hle::dispatch_shared",
+                                "GetFileSizeEx requires HleCallArgs::FileHandle",
+                            ));
+                        };
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::U64(vfs.get_file_size_ex(handle, recorder)?),
+                        })
+                    }
+                    "SetFilePointerEx" => {
+                        let HleCallArgs::SetFilePointer {
+                            handle,
+                            distance,
+                            origin,
+                        } = args
+                        else {
+                            return Err(RexsError::invalid_input(
+                                "hle::dispatch_shared",
+                                "SetFilePointerEx requires HleCallArgs::SetFilePointer",
+                            ));
+                        };
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::U64(
+                                vfs.set_file_pointer_ex(handle, distance, origin, recorder)?,
+                            ),
+                        })
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            "CloseHandle" => {
+                let h = match args {
+                    HleCallArgs::Handle(h) => h,
+                    HleCallArgs::FileHandle(fh) => fh.0,
+                    _ => {
+                        return Err(RexsError::invalid_input(
+                            "hle::dispatch_shared",
+                            "CloseHandle requires HleCallArgs::Handle or FileHandle",
+                        ));
+                    }
+                };
+                let (vfs, threading) = {
+                    let guard = ctx
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    (guard.vfs_handle(), guard.threading_handle())
+                };
+                let ok =
+                    vfs.close_handle(VfsHandle(h), recorder) || threading.close_handle(h, recorder);
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Bool(ok),
+                })
+            }
+            "XAsyncWait" => {
+                let HleCallArgs::AsyncWait {
+                    async_id,
+                    timeout_ms,
+                } = args
+                else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch_shared",
+                        "XAsyncWait requires HleCallArgs::AsyncWait",
+                    ));
+                };
+                let block = {
+                    let guard = ctx
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.lookup_async_block(async_id)?
+                };
+                let (lock, cv) = &*block;
+                let deadline = if timeout_ms == INFINITE {
+                    None
+                } else {
+                    Some(Instant::now() + Duration::from_millis(u64::from(timeout_ms)))
+                };
+                let mut g = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while matches!(g.status, XAsyncStatus::Pending) {
+                    if timeout_ms == 0 {
+                        break;
+                    }
+                    match deadline {
+                        None => {
+                            g = cv
+                                .wait(g)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        }
+                        Some(dl) => {
+                            let rem = dl.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                break;
+                            }
+                            let (ng, tr) = cv
+                                .wait_timeout(g, rem)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            g = ng;
+                            if tr.timed_out() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let status = g.status;
+                recorder.record_hle_call(
+                    "xgameruntime.dll",
+                    "XAsyncGetStatus",
+                    HleCallDisposition::Handled,
+                );
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::AsyncStatus(status),
+                })
+            }
+            _ => {
+                let mut ctx_guard = ctx
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match rhi_device {
+                    Some(rhi_arc) => {
+                        let mut rhi_guard = rhi_arc
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let rhi_opt = rhi_guard.as_mut().map(|d| d as &mut dyn GraphicsDevice);
+                        Self::dispatch(&mut ctx_guard, rhi_opt, dll, symbol, args, recorder)
+                    }
+                    None => Self::dispatch(&mut ctx_guard, None, dll, symbol, args, recorder),
+                }
             }
         }
     }
