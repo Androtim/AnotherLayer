@@ -851,6 +851,24 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
 
     if let Some(val) = load_json(
         root,
+        "progress/traces/m4-3d-graphics-hardware.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_live_hardware_trace(
+            &val,
+            "progress/traces/m4-3d-graphics-hardware.json",
+            &mut violations,
+        );
+        validate_m4_3d_graphics_trace(
+            &val,
+            "progress/traces/m4-3d-graphics-hardware.json",
+            &mut violations,
+        );
+    }
+
+    if let Some(val) = load_json(
+        root,
         "progress/traces/m4-4k-parity-hardware.json",
         &mut violations,
     ) {
@@ -1422,6 +1440,44 @@ fn validate_m4_loops_trace(val: &JsonVal, path: &str, violations: &mut Vec<Viola
             path: path.to_owned(),
             rule: "devlog-schema",
             detail: "M4 loop shader trace requires `diff_elements == 0`".to_owned(),
+        }),
+    }
+}
+
+fn validate_m4_3d_graphics_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
+    let Some(obj) = val.as_obj() else {
+        return;
+    };
+    let Some(m4) = obj.get("m4_3d_graphics").and_then(JsonVal::as_obj) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M4 3D graphics trace missing `m4_3d_graphics` object".to_owned(),
+        });
+        return;
+    };
+    match m4.get("ssim") {
+        Some(JsonVal::Num(s)) if *s >= 0.995 => {}
+        _ => violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M4 3D graphics trace requires `ssim >= 0.995`".to_owned(),
+        }),
+    }
+    match m4.get("depth_occlusion_inversions") {
+        Some(JsonVal::Num(d)) if *d == 0.0 => {}
+        _ => violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M4 3D graphics trace requires `depth_occlusion_inversions == 0`".to_owned(),
+        }),
+    }
+    match m4.get("readback_cap_hits") {
+        Some(JsonVal::Num(c)) if *c == 0.0 => {}
+        _ => violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M4 3D graphics trace requires `readback_cap_hits == 0`".to_owned(),
         }),
     }
 }

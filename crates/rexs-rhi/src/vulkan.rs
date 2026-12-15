@@ -95,6 +95,7 @@ const VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO: u32 = 20;
 const VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO: u32 = 22;
 const VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO: u32 = 23;
 const VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO: u32 = 24;
+const VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO: u32 = 25;
 const VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO: u32 = 26;
 const VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO: u32 = 27;
 const VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO: u32 = 28;
@@ -138,27 +139,31 @@ pub(crate) const VK_MEMORY_PROPERTY_HOST_CACHED_BIT: VkFlags = 0x8;
 const VK_MEMORY_HEAP_DEVICE_LOCAL_BIT: VkFlags = 0x1;
 
 pub(crate) const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37;
-const VK_FORMAT_R32G32_SFLOAT: u32 = 103;
-const VK_FORMAT_R32G32B32A32_SFLOAT: u32 = 109;
+pub(crate) const VK_FORMAT_R32G32_SFLOAT: u32 = 103;
+pub(crate) const VK_FORMAT_R32G32B32A32_SFLOAT: u32 = 109;
+pub(crate) const VK_FORMAT_D32_SFLOAT: u32 = 126;
 
 pub(crate) const VK_IMAGE_TYPE_2D: u32 = 1;
 pub(crate) const VK_IMAGE_TILING_OPTIMAL: u32 = 0;
 pub(crate) const VK_IMAGE_USAGE_TRANSFER_SRC_BIT: VkFlags = 0x0000_0001;
 pub(crate) const VK_IMAGE_USAGE_TRANSFER_DST_BIT: VkFlags = 0x0000_0002;
 pub(crate) const VK_IMAGE_USAGE_SAMPLED_BIT: VkFlags = 0x0000_0004;
-const VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT: VkFlags = 0x0000_0010;
+pub(crate) const VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT: VkFlags = 0x0000_0010;
+pub(crate) const VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT: VkFlags = 0x0000_0020;
 pub(crate) const VK_IMAGE_LAYOUT_UNDEFINED: u32 = 0;
-const VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL: u32 = 2;
+pub(crate) const VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL: u32 = 2;
+pub(crate) const VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL: u32 = 3;
 pub(crate) const VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL: u32 = 6;
 pub(crate) const VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL: u32 = 7;
 pub(crate) const VK_IMAGE_VIEW_TYPE_2D: u32 = 1;
 pub(crate) const VK_IMAGE_ASPECT_COLOR_BIT: VkFlags = 0x1;
+pub(crate) const VK_IMAGE_ASPECT_DEPTH_BIT: VkFlags = 0x2;
 
 pub(crate) const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: VkFlags = 0x0000_0001;
 pub(crate) const VK_BUFFER_USAGE_TRANSFER_DST_BIT: VkFlags = 0x0000_0002;
 pub(crate) const VK_BUFFER_USAGE_STORAGE_BUFFER_BIT: VkFlags = 0x0000_0020;
-const VK_BUFFER_USAGE_INDEX_BUFFER_BIT: VkFlags = 0x0000_0040;
-const VK_BUFFER_USAGE_VERTEX_BUFFER_BIT: VkFlags = 0x0000_0080;
+pub(crate) const VK_BUFFER_USAGE_INDEX_BUFFER_BIT: VkFlags = 0x0000_0040;
+pub(crate) const VK_BUFFER_USAGE_VERTEX_BUFFER_BIT: VkFlags = 0x0000_0080;
 
 pub(crate) const VK_SHARING_MODE_EXCLUSIVE: u32 = 0;
 pub(crate) const VK_SHARING_MODE_CONCURRENT: u32 = 1;
@@ -168,39 +173,68 @@ pub(crate) const VK_COMMAND_BUFFER_LEVEL_PRIMARY: u32 = 0;
 pub(crate) const VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: VkFlags = 0x1;
 
 pub(crate) const VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT: VkFlags = 0x0000_0001;
-const VK_PIPELINE_STAGE_VERTEX_INPUT_BIT: VkFlags = 0x0000_0004;
-const VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT: VkFlags = 0x0000_0400;
+pub(crate) const VK_PIPELINE_STAGE_VERTEX_INPUT_BIT: VkFlags = 0x0000_0004;
+pub(crate) const VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT: VkFlags = 0x0000_0080;
+pub(crate) const VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT: VkFlags = 0x0000_0100;
+pub(crate) const VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT: VkFlags = 0x0000_0200;
+pub(crate) const VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT: VkFlags = 0x0000_0400;
 pub(crate) const VK_PIPELINE_STAGE_TRANSFER_BIT: VkFlags = 0x0000_1000;
 pub(crate) const VK_PIPELINE_STAGE_HOST_BIT: VkFlags = 0x0000_4000;
 
-const VK_ACCESS_INDEX_READ_BIT: VkFlags = 0x0000_0002;
-const VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT: VkFlags = 0x0000_0004;
-const VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT: VkFlags = 0x0000_0100;
+pub(crate) const VK_ACCESS_INDEX_READ_BIT: VkFlags = 0x0000_0002;
+pub(crate) const VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT: VkFlags = 0x0000_0004;
+pub(crate) const VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT: VkFlags = 0x0000_0100;
+pub(crate) const VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT: VkFlags = 0x0000_0200;
+pub(crate) const VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT: VkFlags = 0x0000_0400;
 pub(crate) const VK_ACCESS_TRANSFER_READ_BIT: VkFlags = 0x0000_0800;
 pub(crate) const VK_ACCESS_TRANSFER_WRITE_BIT: VkFlags = 0x0000_1000;
 pub(crate) const VK_ACCESS_HOST_READ_BIT: VkFlags = 0x0000_2000;
 
-const VK_SHADER_STAGE_VERTEX_BIT: VkFlags = 0x1;
-const VK_SHADER_STAGE_FRAGMENT_BIT: VkFlags = 0x10;
-const VK_VERTEX_INPUT_RATE_VERTEX: u32 = 0;
-const VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: u32 = 3;
-const VK_POLYGON_MODE_FILL: u32 = 0;
-const VK_CULL_MODE_BACK_BIT: VkFlags = 0x2;
-const VK_FRONT_FACE_COUNTER_CLOCKWISE: u32 = 0;
-const VK_DYNAMIC_STATE_VIEWPORT: u32 = 0;
-const VK_DYNAMIC_STATE_SCISSOR: u32 = 1;
-const VK_ATTACHMENT_LOAD_OP_CLEAR: u32 = 1;
-const VK_ATTACHMENT_STORE_OP_STORE: u32 = 0;
-const VK_INDEX_TYPE_UINT16: u32 = 0;
+pub(crate) const VK_SHADER_STAGE_VERTEX_BIT: VkFlags = 0x1;
+pub(crate) const VK_SHADER_STAGE_FRAGMENT_BIT: VkFlags = 0x10;
+pub(crate) const VK_VERTEX_INPUT_RATE_VERTEX: u32 = 0;
+pub(crate) const VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: u32 = 3;
+pub(crate) const VK_POLYGON_MODE_FILL: u32 = 0;
+pub(crate) const VK_CULL_MODE_BACK_BIT: VkFlags = 0x2;
+pub(crate) const VK_FRONT_FACE_COUNTER_CLOCKWISE: u32 = 0;
+pub(crate) const VK_COMPARE_OP_LESS: u32 = 1;
+pub(crate) const VK_DYNAMIC_STATE_VIEWPORT: u32 = 0;
+pub(crate) const VK_DYNAMIC_STATE_SCISSOR: u32 = 1;
+pub(crate) const VK_ATTACHMENT_LOAD_OP_CLEAR: u32 = 1;
+pub(crate) const VK_ATTACHMENT_STORE_OP_STORE: u32 = 0;
+pub(crate) const VK_INDEX_TYPE_UINT16: u32 = 0;
 pub(crate) const VK_SEMAPHORE_TYPE_TIMELINE: u32 = 1;
-const VK_PIPELINE_BIND_POINT_GRAPHICS: u32 = 0;
-const VK_COLOR_COMPONENT_ALL: VkFlags = 0xF;
+pub(crate) const VK_PIPELINE_BIND_POINT_GRAPHICS: u32 = 0;
+pub(crate) const VK_COLOR_COMPONENT_ALL: VkFlags = 0xF;
 pub(crate) const VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO_VAL: u32 =
     VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
 pub(crate) const VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL: u32 =
     VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 pub(crate) const VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO_VAL: u32 =
     VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+pub(crate) const VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO_VAL: u32 =
+    VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+pub(crate) const VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO_VAL: u32 =
+    VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+pub(crate) const VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO_VAL: u32 =
+    VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+pub(crate) const VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO_VAL: u32 =
+    VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+pub(crate) const VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO_VAL: u32 =
+    VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+pub(crate) const VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO_VAL: u32 =
+    VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+pub(crate) const VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO_VAL: u32 =
+    VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+pub(crate) const VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO_VAL: u32 =
+    VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+pub(crate) const VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO_VAL: u32 =
+    VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+pub(crate) const VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_VAL: u32 =
+    VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+pub(crate) const VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_VAL: u32 =
+    VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+pub(crate) const VK_STRUCTURE_TYPE_RENDERING_INFO_VAL: u32 = VK_STRUCTURE_TYPE_RENDERING_INFO;
 
 #[repr(C)]
 struct VkApplicationInfo {
@@ -678,138 +712,166 @@ pub(crate) struct VkPipelineShaderStageCreateInfo {
 
 #[repr(C)]
 pub(crate) struct VkVertexInputBindingDescription {
-    binding: u32,
-    stride: u32,
-    input_rate: u32,
+    pub(crate) binding: u32,
+    pub(crate) stride: u32,
+    pub(crate) input_rate: u32,
 }
 
 #[repr(C)]
 pub(crate) struct VkVertexInputAttributeDescription {
-    location: u32,
-    binding: u32,
-    format: u32,
-    offset: u32,
+    pub(crate) location: u32,
+    pub(crate) binding: u32,
+    pub(crate) format: u32,
+    pub(crate) offset: u32,
 }
 
 #[repr(C)]
 pub(crate) struct VkPipelineVertexInputStateCreateInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    flags: VkFlags,
-    vertex_binding_description_count: u32,
-    p_vertex_binding_descriptions: *const VkVertexInputBindingDescription,
-    vertex_attribute_description_count: u32,
-    p_vertex_attribute_descriptions: *const VkVertexInputAttributeDescription,
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *const c_void,
+    pub(crate) flags: VkFlags,
+    pub(crate) vertex_binding_description_count: u32,
+    pub(crate) p_vertex_binding_descriptions: *const VkVertexInputBindingDescription,
+    pub(crate) vertex_attribute_description_count: u32,
+    pub(crate) p_vertex_attribute_descriptions: *const VkVertexInputAttributeDescription,
 }
 
 #[repr(C)]
 pub(crate) struct VkPipelineInputAssemblyStateCreateInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    flags: VkFlags,
-    topology: u32,
-    primitive_restart_enable: VkBool32,
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *const c_void,
+    pub(crate) flags: VkFlags,
+    pub(crate) topology: u32,
+    pub(crate) primitive_restart_enable: VkBool32,
 }
 
 #[repr(C)]
 pub(crate) struct VkViewport {
-    x: f32,
-    y: f32,
-    width: f32,
-    height: f32,
-    min_depth: f32,
-    max_depth: f32,
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) width: f32,
+    pub(crate) height: f32,
+    pub(crate) min_depth: f32,
+    pub(crate) max_depth: f32,
 }
 
 #[repr(C)]
 pub(crate) struct VkRect2D {
-    offset: [i32; 2],
-    extent: [u32; 2],
+    pub(crate) offset: [i32; 2],
+    pub(crate) extent: [u32; 2],
 }
 
 #[repr(C)]
 pub(crate) struct VkPipelineViewportStateCreateInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    flags: VkFlags,
-    viewport_count: u32,
-    p_viewports: *const VkViewport,
-    scissor_count: u32,
-    p_scissors: *const VkRect2D,
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *const c_void,
+    pub(crate) flags: VkFlags,
+    pub(crate) viewport_count: u32,
+    pub(crate) p_viewports: *const VkViewport,
+    pub(crate) scissor_count: u32,
+    pub(crate) p_scissors: *const VkRect2D,
 }
 
 #[repr(C)]
 pub(crate) struct VkPipelineRasterizationStateCreateInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    flags: VkFlags,
-    depth_clamp_enable: VkBool32,
-    rasterizer_discard_enable: VkBool32,
-    polygon_mode: u32,
-    cull_mode: VkFlags,
-    front_face: u32,
-    depth_bias_enable: VkBool32,
-    depth_bias_constant_factor: f32,
-    depth_bias_clamp: f32,
-    depth_bias_slope_factor: f32,
-    line_width: f32,
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *const c_void,
+    pub(crate) flags: VkFlags,
+    pub(crate) depth_clamp_enable: VkBool32,
+    pub(crate) rasterizer_discard_enable: VkBool32,
+    pub(crate) polygon_mode: u32,
+    pub(crate) cull_mode: VkFlags,
+    pub(crate) front_face: u32,
+    pub(crate) depth_bias_enable: VkBool32,
+    pub(crate) depth_bias_constant_factor: f32,
+    pub(crate) depth_bias_clamp: f32,
+    pub(crate) depth_bias_slope_factor: f32,
+    pub(crate) line_width: f32,
 }
 
 #[repr(C)]
 pub(crate) struct VkPipelineMultisampleStateCreateInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    flags: VkFlags,
-    rasterization_samples: VkFlags,
-    sample_shading_enable: VkBool32,
-    min_sample_shading: f32,
-    p_sample_mask: *const u32,
-    alpha_to_coverage_enable: VkBool32,
-    alpha_to_one_enable: VkBool32,
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *const c_void,
+    pub(crate) flags: VkFlags,
+    pub(crate) rasterization_samples: VkFlags,
+    pub(crate) sample_shading_enable: VkBool32,
+    pub(crate) min_sample_shading: f32,
+    pub(crate) p_sample_mask: *const u32,
+    pub(crate) alpha_to_coverage_enable: VkBool32,
+    pub(crate) alpha_to_one_enable: VkBool32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub(crate) struct VkStencilOpState {
+    pub(crate) fail_op: u32,
+    pub(crate) pass_op: u32,
+    pub(crate) depth_fail_op: u32,
+    pub(crate) compare_op: u32,
+    pub(crate) compare_mask: u32,
+    pub(crate) write_mask: u32,
+    pub(crate) reference: u32,
+}
+
+#[repr(C)]
+pub(crate) struct VkPipelineDepthStencilStateCreateInfo {
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *const c_void,
+    pub(crate) flags: VkFlags,
+    pub(crate) depth_test_enable: VkBool32,
+    pub(crate) depth_write_enable: VkBool32,
+    pub(crate) depth_compare_op: u32,
+    pub(crate) depth_bounds_test_enable: VkBool32,
+    pub(crate) stencil_test_enable: VkBool32,
+    pub(crate) front: VkStencilOpState,
+    pub(crate) back: VkStencilOpState,
+    pub(crate) min_depth_bounds: f32,
+    pub(crate) max_depth_bounds: f32,
 }
 
 #[repr(C)]
 pub(crate) struct VkPipelineColorBlendAttachmentState {
-    blend_enable: VkBool32,
-    src_color_blend_factor: u32,
-    dst_color_blend_factor: u32,
-    color_blend_op: u32,
-    src_alpha_blend_factor: u32,
-    dst_alpha_blend_factor: u32,
-    alpha_blend_op: u32,
-    color_write_mask: VkFlags,
+    pub(crate) blend_enable: VkBool32,
+    pub(crate) src_color_blend_factor: u32,
+    pub(crate) dst_color_blend_factor: u32,
+    pub(crate) color_blend_op: u32,
+    pub(crate) src_alpha_blend_factor: u32,
+    pub(crate) dst_alpha_blend_factor: u32,
+    pub(crate) alpha_blend_op: u32,
+    pub(crate) color_write_mask: VkFlags,
 }
 
 #[repr(C)]
 pub(crate) struct VkPipelineColorBlendStateCreateInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    flags: VkFlags,
-    logic_op_enable: VkBool32,
-    logic_op: u32,
-    attachment_count: u32,
-    p_attachments: *const VkPipelineColorBlendAttachmentState,
-    blend_constants: [f32; 4],
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *const c_void,
+    pub(crate) flags: VkFlags,
+    pub(crate) logic_op_enable: VkBool32,
+    pub(crate) logic_op: u32,
+    pub(crate) attachment_count: u32,
+    pub(crate) p_attachments: *const VkPipelineColorBlendAttachmentState,
+    pub(crate) blend_constants: [f32; 4],
 }
 
 #[repr(C)]
 pub(crate) struct VkPipelineDynamicStateCreateInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    flags: VkFlags,
-    dynamic_state_count: u32,
-    p_dynamic_states: *const u32,
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *const c_void,
+    pub(crate) flags: VkFlags,
+    pub(crate) dynamic_state_count: u32,
+    pub(crate) p_dynamic_states: *const u32,
 }
 
 #[repr(C)]
 pub(crate) struct VkPipelineRenderingCreateInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    view_mask: u32,
-    color_attachment_count: u32,
-    p_color_attachment_formats: *const u32,
-    depth_attachment_format: u32,
-    stencil_attachment_format: u32,
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *const c_void,
+    pub(crate) view_mask: u32,
+    pub(crate) color_attachment_count: u32,
+    pub(crate) p_color_attachment_formats: *const u32,
+    pub(crate) depth_attachment_format: u32,
+    pub(crate) stencil_attachment_format: u32,
 }
 
 #[repr(C)]
@@ -825,68 +887,68 @@ pub(crate) struct VkPipelineLayoutCreateInfo {
 
 #[repr(C)]
 pub(crate) struct VkGraphicsPipelineCreateInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    flags: VkFlags,
-    stage_count: u32,
-    p_stages: *const VkPipelineShaderStageCreateInfo,
-    p_vertex_input_state: *const VkPipelineVertexInputStateCreateInfo,
-    p_input_assembly_state: *const VkPipelineInputAssemblyStateCreateInfo,
-    p_tessellation_state: *const c_void,
-    p_viewport_state: *const VkPipelineViewportStateCreateInfo,
-    p_rasterization_state: *const VkPipelineRasterizationStateCreateInfo,
-    p_multisample_state: *const VkPipelineMultisampleStateCreateInfo,
-    p_depth_stencil_state: *const c_void,
-    p_color_blend_state: *const VkPipelineColorBlendStateCreateInfo,
-    p_dynamic_state: *const VkPipelineDynamicStateCreateInfo,
-    layout: VkPipelineLayout,
-    render_pass: u64,
-    subpass: u32,
-    base_pipeline_handle: VkPipeline,
-    base_pipeline_index: i32,
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *const c_void,
+    pub(crate) flags: VkFlags,
+    pub(crate) stage_count: u32,
+    pub(crate) p_stages: *const VkPipelineShaderStageCreateInfo,
+    pub(crate) p_vertex_input_state: *const VkPipelineVertexInputStateCreateInfo,
+    pub(crate) p_input_assembly_state: *const VkPipelineInputAssemblyStateCreateInfo,
+    pub(crate) p_tessellation_state: *const c_void,
+    pub(crate) p_viewport_state: *const VkPipelineViewportStateCreateInfo,
+    pub(crate) p_rasterization_state: *const VkPipelineRasterizationStateCreateInfo,
+    pub(crate) p_multisample_state: *const VkPipelineMultisampleStateCreateInfo,
+    pub(crate) p_depth_stencil_state: *const c_void,
+    pub(crate) p_color_blend_state: *const VkPipelineColorBlendStateCreateInfo,
+    pub(crate) p_dynamic_state: *const VkPipelineDynamicStateCreateInfo,
+    pub(crate) layout: VkPipelineLayout,
+    pub(crate) render_pass: u64,
+    pub(crate) subpass: u32,
+    pub(crate) base_pipeline_handle: VkPipeline,
+    pub(crate) base_pipeline_index: i32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) union VkClearColorValue {
-    float32: [f32; 4],
-    int32: [i32; 4],
-    uint32: [u32; 4],
+    pub(crate) float32: [f32; 4],
+    pub(crate) int32: [i32; 4],
+    pub(crate) uint32: [u32; 4],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-union VkClearValue {
-    color: VkClearColorValue,
-    depth_stencil: [u32; 2],
+pub(crate) union VkClearValue {
+    pub(crate) color: VkClearColorValue,
+    pub(crate) depth_stencil: [u32; 2],
 }
 
 #[repr(C)]
 pub(crate) struct VkRenderingAttachmentInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    image_view: VkImageView,
-    image_layout: u32,
-    resolve_mode: u32,
-    resolve_image_view: VkImageView,
-    resolve_image_layout: u32,
-    load_op: u32,
-    store_op: u32,
-    clear_value: VkClearValue,
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *const c_void,
+    pub(crate) image_view: VkImageView,
+    pub(crate) image_layout: u32,
+    pub(crate) resolve_mode: u32,
+    pub(crate) resolve_image_view: VkImageView,
+    pub(crate) resolve_image_layout: u32,
+    pub(crate) load_op: u32,
+    pub(crate) store_op: u32,
+    pub(crate) clear_value: VkClearValue,
 }
 
 #[repr(C)]
 pub(crate) struct VkRenderingInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    flags: VkFlags,
-    render_area: VkRect2D,
-    layer_count: u32,
-    view_mask: u32,
-    color_attachment_count: u32,
-    p_color_attachments: *const VkRenderingAttachmentInfo,
-    p_depth_attachment: *const c_void,
-    p_stencil_attachment: *const c_void,
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *const c_void,
+    pub(crate) flags: VkFlags,
+    pub(crate) render_area: VkRect2D,
+    pub(crate) layer_count: u32,
+    pub(crate) view_mask: u32,
+    pub(crate) color_attachment_count: u32,
+    pub(crate) p_color_attachments: *const VkRenderingAttachmentInfo,
+    pub(crate) p_depth_attachment: *const c_void,
+    pub(crate) p_stencil_attachment: *const c_void,
 }
 
 pub(crate) type FnGetInstanceProcAddr =
@@ -2129,6 +2191,11 @@ impl VulkanDevice {
     }
 
     #[must_use]
+    pub(crate) const fn dynamic_rendering_enabled(&self) -> bool {
+        self.dynamic_rendering_enabled
+    }
+
+    #[must_use]
     pub(crate) const fn vk_device(&self) -> VkDevice {
         self.device
     }
@@ -2287,12 +2354,22 @@ impl VulkanDevice {
         height: u32,
         usage: VkFlags,
     ) -> Result<(VkImage, VkDeviceMemory), RexsError> {
+        self.create_image_2d_with_format(width, height, VK_FORMAT_R8G8B8A8_UNORM, usage)
+    }
+
+    pub(crate) fn create_image_2d_with_format(
+        &self,
+        width: u32,
+        height: u32,
+        format: u32,
+        usage: VkFlags,
+    ) -> Result<(VkImage, VkDeviceMemory), RexsError> {
         let img_info = VkImageCreateInfo {
             s_type: VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
             p_next: ptr::null(),
             flags: 0,
             image_type: VK_IMAGE_TYPE_2D,
-            format: VK_FORMAT_R8G8B8A8_UNORM,
+            format,
             extent: [width, height, 1],
             mip_levels: 1,
             array_layers: 1,

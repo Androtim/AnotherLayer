@@ -5,8 +5,8 @@
 //! Spec: https://github.com/KhronosGroup/SPIRV-Registry/blob/main/extensions/KHR/SPV_KHR_ray_query.asciidoc
 
 use crate::ir::{
-    lift_rdna2_to_ir, BindingDesc, BindingKind, BlockId, IrOp, IrTerminator, IrType, ShaderModule,
-    ShaderStage, ValueId,
+    lift_rdna2_to_ir, lift_rdna2_to_ir_with_inputs, BindingDesc, BindingKind, BlockId, IrOp,
+    IrTerminator, IrType, ShaderModule, ShaderStage, StageInputAttr, ValueId,
 };
 use crate::passes::{
     demerge_stages, lower_bvh_to_ray_query, lower_wave64_to_wave32, structurize_cfg, WaveTarget,
@@ -2108,12 +2108,70 @@ pub fn compile_rdna2_to_spirv(
     wave_target: WaveTarget,
     recorder: Option<&FlightRecorder>,
 ) -> Result<CompiledRdna2Shader, RexsError> {
+    compile_rdna2_to_spirv_inner(
+        name,
+        stage,
+        workgroup_size,
+        bindings,
+        None,
+        rdna2_words,
+        wave_target,
+        recorder,
+    )
+}
+
+/// Compiles a raw RDNA2 machine-word stream with explicit graphics stage input attribute
+/// / interpolant VGPR mappings (`StageInputAttr`).
+#[allow(clippy::too_many_arguments)]
+pub fn compile_rdna2_to_spirv_with_inputs(
+    name: impl Into<String>,
+    stage: ShaderStage,
+    workgroup_size: [u32; 3],
+    bindings: Vec<BindingDesc>,
+    stage_inputs: &[StageInputAttr],
+    rdna2_words: &[u32],
+    wave_target: WaveTarget,
+    recorder: Option<&FlightRecorder>,
+) -> Result<CompiledRdna2Shader, RexsError> {
+    compile_rdna2_to_spirv_inner(
+        name,
+        stage,
+        workgroup_size,
+        bindings,
+        Some(stage_inputs),
+        rdna2_words,
+        wave_target,
+        recorder,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_rdna2_to_spirv_inner(
+    name: impl Into<String>,
+    stage: ShaderStage,
+    workgroup_size: [u32; 3],
+    bindings: Vec<BindingDesc>,
+    stage_inputs: Option<&[StageInputAttr]>,
+    rdna2_words: &[u32],
+    wave_target: WaveTarget,
+    recorder: Option<&FlightRecorder>,
+) -> Result<CompiledRdna2Shader, RexsError> {
     let start = Instant::now();
     let name = name.into();
     let decoded = Rdna2Decoder::decode(rdna2_words)?;
     let insn_count = decoded.len();
 
-    let lifted = lift_rdna2_to_ir(name.clone(), stage, workgroup_size, bindings, &decoded)?;
+    let lifted = match stage_inputs {
+        Some(inputs) => lift_rdna2_to_ir_with_inputs(
+            name.clone(),
+            stage,
+            workgroup_size,
+            bindings,
+            inputs,
+            &decoded,
+        )?,
+        None => lift_rdna2_to_ir(name.clone(), stage, workgroup_size, bindings, &decoded)?,
+    };
     let mut demerged = demerge_stages(&lifted)?;
     let mut module = demerged.remove(0);
 
@@ -3136,6 +3194,122 @@ pub fn compile_m4_fragment_shader(
         ShaderStage::Fragment,
         [1, 1, 1],
         Vec::new(),
+        &words,
+        wave_target,
+        recorder,
+    )
+}
+
+/// Builds the RDNA2 machine-word stream for the 3D Vertex shader:
+/// - `v[0..3]`: `Location 0` clip-space `vec4` position
+/// - `v[4..5]`: `Location 1` `vec2` UV
+/// - `v[8..11]`: `Location 2` `vec4` vertex lighting/color
+///
+/// Emits `POS0` (`BuiltIn Position`), `PARAM0` (`Location 0` `vec2` UV), and `PARAM1` (`Location 1` `vec4` color).
+#[must_use]
+pub fn build_rdna2_3d_vertex_program() -> Vec<u32> {
+    let mut enc = Rdna2Encoder::new();
+    enc.exp(12, 0xF, false, false, [0, 1, 2, 3]);
+    enc.exp(32, 0x3, false, false, [4, 5, 0, 0]);
+    enc.exp(33, 0xF, false, true, [8, 9, 10, 11]);
+    enc.s_endpgm();
+    enc.finish()
+}
+
+/// Compiles the paired 3D RDNA2 Vertex shader (`OpExecutionModel Vertex`) to SPIR-V 1.5.
+pub fn compile_m4_3d_vertex_shader(
+    wave_target: WaveTarget,
+    recorder: Option<&FlightRecorder>,
+) -> Result<CompiledRdna2Shader, RexsError> {
+    let words = build_rdna2_3d_vertex_program();
+    let stage_inputs = [
+        StageInputAttr {
+            location: 0,
+            ty: IrType::Vec4F32,
+            base_vgpr: 0,
+        },
+        StageInputAttr {
+            location: 1,
+            ty: IrType::Vec2F32,
+            base_vgpr: 4,
+        },
+        StageInputAttr {
+            location: 2,
+            ty: IrType::Vec4F32,
+            base_vgpr: 8,
+        },
+    ];
+    compile_rdna2_to_spirv_with_inputs(
+        "m4_rdna2_3d_vertex",
+        ShaderStage::Vertex,
+        [1, 1, 1],
+        Vec::new(),
+        &stage_inputs,
+        &words,
+        wave_target,
+        recorder,
+    )
+}
+
+/// Builds the RDNA2 machine-word stream for the 3D Fragment shader:
+/// - `v[0..1]`: `Location 0` interpolated `vec2` UV
+/// - `v[4..7]`: `Location 1` interpolated `vec4` vertex lighting/color
+/// - `s[0..3]` (`binding 0`): `SampledImage2d`, `s[4..7]` (`binding 1`): `Sampler`
+///
+/// Samples the 2D texture via `IMAGE_SAMPLE_LZ` (`OpImageSampleExplicitLod`), modulates RGBA by
+/// interpolated lighting color, and exports `MRT0` (`Location 0` `vec4`).
+#[must_use]
+pub fn build_rdna2_3d_fragment_program() -> Vec<u32> {
+    let mut enc = Rdna2Encoder::new();
+    enc.image_sample_lz(12, 0, 0, 4, 0xF);
+    enc.v_mul_f32(16, Rdna2Operand::Vgpr(12), 4);
+    enc.v_mul_f32(17, Rdna2Operand::Vgpr(13), 5);
+    enc.v_mul_f32(18, Rdna2Operand::Vgpr(14), 6);
+    enc.v_mul_f32(19, Rdna2Operand::Vgpr(15), 7);
+    enc.exp(0, 0xF, false, true, [16, 17, 18, 19]);
+    enc.s_endpgm();
+    enc.finish()
+}
+
+/// Compiles the paired 3D RDNA2 Fragment shader (`OpExecutionModel Fragment` with
+/// `OpImageSampleExplicitLod` + lighting modulation) to SPIR-V 1.5.
+pub fn compile_m4_3d_fragment_shader(
+    wave_target: WaveTarget,
+    recorder: Option<&FlightRecorder>,
+) -> Result<CompiledRdna2Shader, RexsError> {
+    let words = build_rdna2_3d_fragment_program();
+    let stage_inputs = [
+        StageInputAttr {
+            location: 0,
+            ty: IrType::Vec2F32,
+            base_vgpr: 0,
+        },
+        StageInputAttr {
+            location: 1,
+            ty: IrType::Vec4F32,
+            base_vgpr: 4,
+        },
+    ];
+    let bindings = vec![
+        BindingDesc {
+            set: 0,
+            binding: 0,
+            kind: BindingKind::SampledImage2d,
+            name: "pooled_tex2d".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 1,
+            kind: BindingKind::Sampler,
+            name: "linear_sampler".to_owned(),
+        },
+    ];
+    compile_rdna2_to_spirv_with_inputs(
+        "m4_rdna2_3d_fragment",
+        ShaderStage::Fragment,
+        [1, 1, 1],
+        bindings,
+        &stage_inputs,
         &words,
         wave_target,
         recorder,

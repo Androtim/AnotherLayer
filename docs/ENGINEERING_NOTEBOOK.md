@@ -22,6 +22,7 @@
 - [Entry #5 — 2026-12-15: Inside the RDNA2-to-SPIR-V Shader Compiler, Wave64→32 / WWM Lowering, Hardware RayQuery, 4K HDR/VRR & General Runtime Shims (`M4` + Block 4, `d660d12`, `70b044f`, `ddad2ef`)](#entry-5--2026-12-15-inside-the-rdna2-to-spir-v-shader-compiler-wave6432--wwm-lowering-hardware-rayquery-4k-hdrrrvrr--general-runtime-shims-m4--block-4-d660d12-70b044f-ddad2ef)
 - [Entry #6 — 2026-12-15: Live PE64 Memory Mapping (W^X), Native IAT Trampolines & Shader Loop Compilation (`OpLoopMerge`)](#entry-6--2026-12-15-live-pe64-memory-mapping-wx-native-iat-trampolines--shader-loop-compilation-oploopmerge)
 - [Entry #7 — 2026-12-15: Real 30-Minute Unattended RTX 4060 Ti Endurance Soak & Leak-Watchdog Proof (`M5`, `--m5-30min-soak`)](#entry-7--2026-12-15-real-30-minute-unattended-rtx-4060-ti-endurance-soak--leak-watchdog-proof-m5---m5-30min-soak)
+- [Entry #8 — 2026-12-15: Live RDNA2 Vertex + Fragment 3D Graphics Pipeline & Depth-Tested Rendering on RTX 4060 Ti (`M4`, `--m4-3d-graphics`)](#entry-8--2026-12-15-live-rdna2-vertex--fragment-3d-graphics-pipeline--depth-tested-rendering-on-rtx-4060-ti-m4---m4-3d-graphics)
 - [Specifications, Citations & Credits](#specifications-citations--credits)
 
 ---
@@ -431,6 +432,82 @@ To avoid false alarms when an external app suddenly opens (`+128 MiB` step jump)
 
 ---
 
+## Entry #8 — 2026-12-15: Live RDNA2 Vertex + Fragment 3D Graphics Pipeline & Depth-Tested Rendering on RTX 4060 Ti (`M4`, `--m4-3d-graphics`)
+
+### Why a Real Depth-Tested 3D Graphics Pipeline Matters
+Up through Entry #7, our live hardware shaders ran either compute kernels (including `4K` ray queries and `8`-iteration FMA loops) or flat `2D` triangle oracles. Real 3D scenes are different: triangles exist at varying depths (`Z`), tilt away from the camera in perspective (`clip.w`), intersect one another in 3D space, and rely on a **Vertex Shader** passing interpolated `UV` coordinates and lighting colors into a **Fragment Shader** that samples a GPU-resident texture while a hardware **Depth Buffer** (`Z-buffer`) decides pixel-by-pixel which surface sits in front.
+
+Painter's algorithm (sorting whole triangles back-to-front on the CPU) breaks down whenever two surfaces physically cross through each other in 3D space. Only a real hardware depth buffer (`VK_FORMAT_D32_SFLOAT` with `VK_COMPARE_OP_LESS` and depth writes enabled) can draw both halves of two intersecting planes cleanly [4].
+
+### 8.1 Extending `rexs-shader` for Paired 3D Vertex & Textured Fragment Stages
+In `crates/rexs-shader`, we added explicit `StageInputAttr` VGPR bindings (`lift_rdna2_to_ir_with_inputs`, `compile_rdna2_to_spirv_with_inputs`) and channel-mask-aware `EXP` (`0b111110`) lifting (`en_mask = 0x3` -> `Vec2F32`, `0xF` -> `Vec4F32`) so RDNA2 graphics stages bind arbitrary vertex inputs and interpolants cleanly [3][5]:
+
+1. **RDNA2 3D Vertex Shader (`m4_rdna2_3d_vertex`, `4` RDNA2 instructions -> `268` SPIR-V 1.5 words):**
+   - Receives `Location 0` clip-space `vec4` position `(x, y, z, w)` in `v[0..3]`, `Location 1` `vec2` UV `(u, v)` in `v[4..5]`, and `Location 2` `vec4` lighting color `(r, g, b, a)` in `v[8..11]`.
+   - Exports `POS0` (`target 12` -> `gl_PerVertex.gl_Position`), `PARAM0` (`target 32`, `en_mask = 0x3` -> `Location 0` `vec2` UV), and `PARAM1` (`target 33`, `en_mask = 0xF` -> `Location 1` `vec4` lighting color).
+2. **RDNA2 3D Fragment Shader (`m4_rdna2_3d_fragment`, `7` RDNA2 instructions -> `295` SPIR-V 1.5 words):**
+   - Receives perspective-interpolated `Location 0` `vec2` UV (`v[0..1]`) and `Location 1` `vec4` color (`v[4..7]`).
+   - Executes `MIMG` `IMAGE_SAMPLE_LZ` (`vaddr = v[0..1]`, `srsrc = s[0..3]` `binding 0` `SampledImage2d`, `ssamp = s[4..7]` `binding 1` `Sampler`) lowered to `OpSampledImage` + `OpImageSampleExplicitLod` (`Lod = 0.0`) into `v[12..15]` [3][5].
+   - Modulates every channel by the interpolated vertex lighting via `v_mul_f32` (`v[16..19] = v[12..15] * v[4..7]`) and exports `MRT0` (`target 0` -> `Location 0` `vec4` RGBA).
+
+### 8.2 Live Vulkan 1.4 Dynamic Rendering, `D32_SFLOAT` Depth Buffer & Bounded Chunked Readback
+In `crates/rexs-rhi/src/vulkan_3d.rs`, `execute_rdna2_3d_graphics` builds a full `1280x720` (`HD 720p`) Vulkan graphics pipeline (`VK_KHR_dynamic_rendering`, zero external crates) [4]:
+
+<svg viewBox="0 0 820 220" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="ReXS Live 3D Vulkan Graphics Pipeline Architecture">
+  <rect x="0" y="0" width="820" height="220" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="20" y="24" font-family="sans-serif" font-size="13" font-weight="700" fill="#0f172a">Live 3D Graphics Pipeline (RDNA2 -&gt; SPIR-V 1.5 -&gt; RTX 4060 Ti Vulkan 1.4 · 1280x720)</text>
+  <rect x="20" y="48" width="138" height="72" rx="6" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.5"/>
+  <text x="89" y="70" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#1e3a8a">Vertex Buffer (40 B/v)</text>
+  <text x="89" y="87" text-anchor="middle" font-family="monospace" font-size="10" fill="#1e40af">Loc0: vec4 clip_pos</text>
+  <text x="89" y="100" text-anchor="middle" font-family="monospace" font-size="10" fill="#1e40af">Loc1: vec2 uv</text>
+  <text x="89" y="113" text-anchor="middle" font-family="monospace" font-size="10" fill="#1e40af">Loc2: vec4 light</text>
+  <line x1="158" y1="84" x2="180" y2="84" stroke="#475569" stroke-width="1.8"/>
+  <polygon points="180,80 188,84 180,88" fill="#475569"/>
+  <rect x="188" y="48" width="136" height="72" rx="6" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.5"/>
+  <text x="256" y="70" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#14532d">RDNA2 3D Vertex</text>
+  <text x="256" y="87" text-anchor="middle" font-family="monospace" font-size="10" fill="#166534">4 insns -&gt; 268 words</text>
+  <text x="256" y="101" text-anchor="middle" font-family="monospace" font-size="10" fill="#166534">POS0 + PARAM0/1</text>
+  <text x="256" y="114" text-anchor="middle" font-family="monospace" font-size="10" fill="#166534">CCW Backface Cull</text>
+  <line x1="324" y1="84" x2="346" y2="84" stroke="#475569" stroke-width="1.8"/>
+  <polygon points="346,80 354,84 346,88" fill="#475569"/>
+  <rect x="354" y="48" width="144" height="72" rx="6" fill="#fefce8" stroke="#ca8a04" stroke-width="1.5"/>
+  <text x="426" y="70" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#713f12">Raster + Z-Buffer</text>
+  <text x="426" y="87" text-anchor="middle" font-family="monospace" font-size="10" fill="#854d0e">VK_FORMAT_D32_SFLOAT</text>
+  <text x="426" y="101" text-anchor="middle" font-family="monospace" font-size="10" fill="#854d0e">VK_COMPARE_OP_LESS</text>
+  <text x="426" y="114" text-anchor="middle" font-family="monospace" font-size="10" fill="#854d0e">Persp 1/w Interp</text>
+  <line x1="498" y1="84" x2="520" y2="84" stroke="#475569" stroke-width="1.8"/>
+  <polygon points="520,80 528,84 520,88" fill="#475569"/>
+  <rect x="528" y="48" width="144" height="72" rx="6" fill="#faf5ff" stroke="#9333ea" stroke-width="1.5"/>
+  <text x="600" y="70" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#581c87">RDNA2 3D Fragment</text>
+  <text x="600" y="87" text-anchor="middle" font-family="monospace" font-size="10" fill="#6b21a8">7 insns -&gt; 295 words</text>
+  <text x="600" y="101" text-anchor="middle" font-family="monospace" font-size="10" fill="#6b21a8">OpImageSampleExplicitLod</text>
+  <text x="600" y="114" text-anchor="middle" font-family="monospace" font-size="10" fill="#6b21a8">tex * light -&gt; MRT0</text>
+  <line x1="672" y1="84" x2="694" y2="84" stroke="#475569" stroke-width="1.8"/>
+  <polygon points="694,80 702,84 694,88" fill="#475569"/>
+  <rect x="702" y="48" width="98" height="72" rx="6" fill="#ecfeff" stroke="#0891b2" stroke-width="1.5"/>
+  <text x="751" y="70" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#164e63">Color + Present</text>
+  <text x="751" y="87" text-anchor="middle" font-family="monospace" font-size="10" fill="#155e75">R8G8B8A8_UNORM</text>
+  <text x="751" y="101" text-anchor="middle" font-family="monospace" font-size="10" fill="#155e75">2x 1.76 MiB RB</text>
+  <text x="751" y="114" text-anchor="middle" font-family="monospace" font-size="10" fill="#155e75">SwapchainBridge</text>
+  <rect x="498" y="146" width="224" height="54" rx="6" fill="#fff7ed" stroke="#ea580c" stroke-width="1.5"/>
+  <text x="610" y="166" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#7c2d12">4 KiB Pooled 32x32 RGBA8 Texture</text>
+  <text x="610" y="183" text-anchor="middle" font-family="monospace" font-size="10" fill="#9a3412">DeviceLocal 4,096 B (saved 61,440 B / 93.75%)</text>
+  <text x="610" y="195" text-anchor="middle" font-family="monospace" font-size="10" fill="#9a3412">VK_FILTER_LINEAR + REPEAT Descriptor Set 0</text>
+  <line x1="600" y1="146" x2="600" y2="128" stroke="#ea580c" stroke-width="1.8"/>
+  <polygon points="596,128 600,120 604,128" fill="#ea580c"/>
+  <rect x="20" y="146" width="458" height="54" rx="6" fill="#f8fafc" stroke="#94a3b8" stroke-width="1"/>
+  <text x="34" y="167" font-family="sans-serif" font-size="11" font-weight="700" fill="#0f172a">Verified RTX 4060 Ti Parity vs. Pure-Rust 3D Z-Buffer Reference</text>
+  <text x="34" y="185" font-family="monospace" font-size="10.5" fill="#059669">SSIM = 0.999908 | max_channel_diff = 1 | depth_occlusion_inversions = 0 | gpu = 658 us</text>
+</svg>
+
+- **Vertex Stream (`40 B` stride):** `Location 0` (`VK_FORMAT_R32G32B32A32_SFLOAT` at offset `0`), `Location 1` (`VK_FORMAT_R32G32_SFLOAT` at offset `16`), `Location 2` (`VK_FORMAT_R32G32B32A32_SFLOAT` at offset `24`), uploaded via `Upload -> DeviceLocal` `vkCmdCopyBuffer`.
+- **Intersecting 3D Scene & Backface Cull (`15` vertices, `21` indices):** Two oppositely tilted `3D` planes (`z = 1.80..4.20`) that physically intersect down the center (`Quad A` cool cyan in front on the left; `Quad B` warm coral-gold in front on the right), occluded by a foreground emerald diamond (`z = 1.35..1.50`), plus a back-facing clockwise triangle discarded by `VK_CULL_MODE_BACK_BIT` (`VK_FRONT_FACE_COUNTER_CLOCKWISE`).
+- **`4 KiB`-Pooled Texture Sampling:** A `32x32` RGBA8 texture (`4,096 B`) uploaded asynchronously through `VulkanStreamingEngine::alloc_and_upload_small_texture` (effective `4 KiB` alignment saving `61,440 B` vs. `64 KiB`), bound at Descriptor Set `0` (`binding 0` `SAMPLED_IMAGE`, `binding 1` `SAMPLER` with `VK_FILTER_LINEAR` and `VK_SAMPLER_ADDRESS_MODE_REPEAT`).
+- **Bounded Chunked Readback & `SwapchainBridge`:** Reads back the `1280x720` (`3,686,400 B`) color target in **`2` bounded `1,843,200 B` (`1.76 MiB`) `HOST_CACHED` chunks** (`0` cap hits against the `4 MiB` limit) while exercising `SwapchainBridge` (`HDR10_A2B10G10R10_UNORM_ST2084`, `ImmediateAllowTearing`, VRR/HDR10 active) [4][6].
+- **Live RTX 4060 Ti Results (`progress/traces/m4-3d-graphics-hardware.json`):** Compared pixel-by-pixel against our pure-Rust 3D reference rasterizer (`8`-bit subpixel top-left rule, perspective `1/w` attribute interpolation, bilinear repeat sampling, `f32` Z-buffer): **`SSIM = 0.999908`**, **`max_channel_diff = 1`** across all `921,600` pixels (`433,534` covered pixels, `0` edge coverage discrepancies), **`depth_occlusion_inversions = 0`**, **`658 µs` GPU execution**, **`rows_lost = 0`** [10].
+
+---
+
 ## Specifications, Citations & Credits
 
 ### Technical Specifications & Legal References
@@ -444,7 +521,7 @@ To avoid false alarms when an external app suddenly opens (`+128 MiB` step jump)
 - **[7] Microsoft Corporation.** *Microsoft GDK Public Developer Documentation* — Xbox Graphics Texture Layout (`XG` / `XGCreateTextureComputer`), Audio Hardware Acceleration (`AcpHal` / `xapu` / `chad`), and console media lifecycle interfaces.
 - **[8] Advanced Micro Devices (AMD).** *AMD FidelityFX SDK Open-Source Loader Contract* — `ffxCreateContext`, `ffxDestroyContext`, `ffxQuery`, `ffxDispatch`, quality modes, and Halton jitter guidance. `gpuopen.com/manuals/fidelityfx_sdk/`
 - **[9] European Union & French Republic.** *EU Directive 2009/24/EC (Article 6 — Software Interoperability)*; *French Law No. 2004-575 (LCEN Art. 6-III-2)*; and *General Data Protection Regulation (GDPR)*.
-- **[10] ReXS Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #7, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json` and `m5-30min-soak-hardware.json`).
+- **[10] ReXS Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #8, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, and `m4-3d-graphics-hardware.json`).
 
 ### Credits & Acknowledgments
 

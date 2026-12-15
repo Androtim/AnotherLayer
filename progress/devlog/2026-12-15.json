@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "date": "2026-12-15",
-  "title": "Day 1: M0–M4 Complete, Entry #7 30-Min Unattended RTX 4060 Ti Soak (+0.0000 MiB/min) Verified",
-  "plain_title": "Day 1: Core engine, graphics, ray tracing, live W^X runtime & 30-minute endurance soak verified",
+  "title": "Day 1: M0–M4 Complete, Entry #7 30-Min Unattended Soak & Entry #8 Live 3D Graphics Pipeline Verified",
+  "plain_title": "Day 1: Core engine, live 3D depth-tested graphics, ray tracing, W^X runtime & 30-minute soak verified",
   "stage": "M5 In Progress",
   "brand": "ReXS",
-  "summary": "Completed M0–M4 and advanced M5 (Entry #7): added --m5-30min-soak to rexs-gpu-probe and executed a real 1,800.00-second (30.0-minute) unattended endurance soak on NVIDIA GeForce RTX 4060 Ti (31 minute samples M00–M30, 180 10s sub-ticks, 6 consecutive +1,920.00 MiB external vkAllocateMemory surge/release cycles). Achieved 6/6 full bidirectional recoveries (minutes 5, 10, 15, 20, 25, 30), 105 fence-gated reuse slab evictions, 1,134 async DMA uploads, 1,315 timeline semaphore completions, 180 byte-exact HOST_CACHED readbacks, 0 OOM, 0 device-lost, rows_lost == 0, and +0.0000 MiB/min steady-state OLS leak-watchdog slope (Healthy). Builds on Entry #6's live W^X PE64 runtime, SPIR-V 1.5 OpLoopMerge + Vertex/Fragment emitters, N=3 ABBA benchmark, and Linux WSI bridge.",
-  "plain_summary": "We finished Stages 0–4 from zero with no copyrighted files and proved Stage 5 endurance in a real 30-minute unattended RTX 4060 Ti stress test (Entry #7). Across 6 back-to-back 1.9 GB external memory spikes over 30 real minutes, the engine smoothly shed idle slabs, recovered 6 out of 6 times, and held a flat +0.0000 MiB/min leak-watchdog slope with zero crashes. Earlier we also ran real x86-64 code in W^X protected memory with zero crashes, verified GPU shader loops bit-exact, cut small-texture memory by 93.8% in paired ABBA tests, and added Linux Wayland/X11 plumbing.",
+  "summary": "Completed M0–M4 and advanced M5 (Entry #7 & Entry #8): added --m4-3d-graphics to rexs-gpu-probe and verified a live 1280x720 Vulkan 1.4 3D graphics pipeline driven by RDNA2-compiled Vertex (4 insns -> 268 SPIR-V words) and Textured Fragment (7 insns -> 295 SPIR-V words) shaders with VK_FORMAT_D32_SFLOAT depth testing, a 4 KiB-pooled 32x32 RGBA8 texture, SwapchainBridge HDR10/VRR pacing, and 2 bounded 1.76 MiB HOST_CACHED readbacks on NVIDIA GeForce RTX 4060 Ti (SSIM 0.999908, max_channel_diff=1, depth_occlusion_inversions=0, 658 us GPU, rows_lost == 0). Also completed Entry #7's 1,800.00-second unattended 30-minute endurance soak (6/6 recoveries, +0.0000 MiB/min OLS slope).",
+  "plain_summary": "We finished Stages 0–4 from zero with no copyrighted files, added a live 3D depth-tested graphics pipeline on our RTX 4060 Ti (Entry #8: real 3D vertex + textured pixel shaders compiled from RDNA2 with hardware depth buffering matching our software 3D reference at 0.999908 SSIM and zero occlusion errors), and proved Stage 5 endurance in a real 30-minute unattended RTX 4060 Ti stress test (Entry #7: 6/6 recoveries, flat +0.0000 MiB/min slope, zero crashes).",
   "highlights": [
     "Set up a brand-new project from zero with automatic safety checks on Windows and Linux and an encrypted private backup.",
     "Built the program loader and CPU translator so standard Intel and AMD PCs can run console code without crashing.",
@@ -19,7 +19,8 @@
     "Expanded our Xbox Series runtime layer across ray-tracing BVH building, texture layout calculation, FidelityFX upscaling, audio coprocessor heaps/queues, and video playback — achieving full non-security symbol coverage across hundreds of public Win64 API-Set and GDK symbols and dozens of system libraries.",
     "Expanded our RDNA2-to-Vulkan shader compiler with real if/else branching and live 2D hardware texture sampling, verified pixel-for-pixel on our RTX 4060 Ti (SSIM = 1.000000, 0 differing pixels out of 4,096).",
     "Built our live PE64 memory runner (rexs-runtime) that maps Windows/console machine code into protected read-only/execute memory, bridges imported calls straight into our Rust HLE shims, and runs natively on x86-64 with zero #UD traps — plus added real GPU loop compilation (OpLoopMerge) and Vertex/Fragment shader stages, verified bit-exact on our RTX 4060 Ti (0 differing floats out of 64, matching SHA-256).",
-    "Passed a real 30-minute unattended RTX 4060 Ti endurance soak (1,800s, 31 samples, 6 back-to-back 1.9 GB external VRAM surges): 6/6 full recoveries, 1,134 background uploads, 180 verified readbacks, zero crashes, and a flat +0.0000 MiB/min leak-watchdog slope."
+    "Passed a real 30-minute unattended RTX 4060 Ti endurance soak (1,800s, 31 samples, 6 back-to-back 1.9 GB external VRAM surges): 6/6 full recoveries, 1,134 background uploads, 180 verified readbacks, zero crashes, and a flat +0.0000 MiB/min leak-watchdog slope.",
+    "Rendered a live 1280x720 depth-tested 3D scene on our RTX 4060 Ti using paired RDNA2-compiled 3D Vertex & Textured Fragment shaders sampling a 4 KiB-pooled texture with hardware D32_SFLOAT depth buffering (SSIM = 0.999908, zero depth-occlusion inversions, max channel diff = 1 across 921,600 pixels)."
   ],
   "plain_next_focus": [
     "Making sure Linux runs just as smoothly as Windows, plus multi-hour stability and speed tests on NVIDIA and AMD graphics cards."
@@ -197,9 +198,19 @@
       "title": "Entry #7: Real 30-Minute Unattended RTX 4060 Ti Endurance Soak & OLS Leak-Watchdog Proof",
       "detail": "Added --m5-30min-soak to rexs-gpu-probe and ran a real 1,800.00-second (30.0-minute) unattended endurance test on NVIDIA GeForce RTX 4060 Ti (31 minute samples M00–M30, 180 10s sub-ticks, 6 consecutive 5-minute +1,920.00 MiB external vkAllocateMemory surge/release cycles). Verified 6/6 full bidirectional recoveries (minutes 5, 10, 15, 20, 25, 30), 105 fence-gated reuse slab evictions, 1,134 async DMA uploads (13,553,664 B), 1,315 timeline fences, 180 byte-exact HOST_CACHED readbacks, 0 OOM, 0 device-lost, rows_lost == 0, and +0.0000 MiB/min steady-state OLS slope (MemoryGrowthWatchdog Healthy).",
       "artifact": "progress/traces/m5-30min-soak-hardware.json"
+    },
+    {
+      "subsystem": "RHI",
+      "title": "Entry #8: Live RDNA2 3D Vertex + Textured Fragment Graphics Pipeline & D32_SFLOAT Depth Testing",
+      "detail": "Extended rexs-shader with explicit StageInputAttr VGPR bindings and channel-mask EXP lifting for paired 3D Vertex (4 insns -> 268 SPIR-V words: clip_pos, uv, lighting color) and Textured Fragment (7 insns -> 295 SPIR-V words: OpImageSampleExplicitLod + v_mul_f32 modulation) stages, plus crates/rexs-rhi/src/vulkan_3d.rs (1280x720 dynamic rendering, VK_FORMAT_D32_SFLOAT depth buffer with VK_COMPARE_OP_LESS, 4 KiB-pooled 32x32 RGBA8 texture, SwapchainBridge HDR10/VRR pacing, and 2 bounded 1.76 MiB HOST_CACHED readbacks). Verified live on RTX 4060 Ti via rexs-gpu-probe --m4-3d-graphics: SSIM = 0.999908, max_channel_diff = 1, depth_occlusion_inversions = 0, 658 us GPU, rows_lost == 0.",
+      "artifact": "progress/traces/m4-3d-graphics-hardware.json"
     }
   ],
   "verified": [
+    {
+      "command": "cargo +1.98.1-x86_64-pc-windows-gnu run -p rexs-rhi --bin rexs-gpu-probe -- --m4-3d-graphics",
+      "result": "PASS on NVIDIA GeForce RTX 4060 Ti (1280x720 D32_SFLOAT depth-tested 3D scene; VS 4 RDNA2 insns -> 268 SPIR-V words + FS 7 RDNA2 insns -> 295 SPIR-V words; 4 KiB-pooled texture saved 61,440 B; 2x 1.76 MiB HOST_CACHED readbacks, 0 cap hits; SSIM=0.999908, max_channel_diff=1, depth_occlusion_inversions=0, 658 us GPU, rows_lost == 0)"
+    },
     {
       "command": "rexs-gpu-probe.exe --m5-30min-soak --output progress/traces/m5-30min-soak-hardware.json",
       "result": "PASS on NVIDIA GeForce RTX 4060 Ti (1,800.00s real wall-clock, 31 samples M00-M30, 180 sub-ticks: 6/6 recoveries at M05/M10/M15/M20/M25/M30 under +1,920 MiB external surge, peak 5,949.66/7,181 MiB, min headroom 969.82 MiB, 105 reuse evictions, 1,134 async uploads, 1,315 timeline fences, 180 readbacks, steady-state OLS slope +0.0000 MiB/min Healthy, 0 OOM, 0 device-lost, rows_lost == 0)"

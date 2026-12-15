@@ -12,8 +12,9 @@ pub mod rdna2;
 pub mod spirv;
 
 pub use ir::{
-    lift_rdna2_to_ir, BindingDesc, BindingKind, BlockId, IrBlock, IrInst, IrOp, IrTerminator,
-    IrType, PassTelemetry, ShaderModule, ShaderStage, StageTag, ValueId,
+    lift_rdna2_to_ir, lift_rdna2_to_ir_with_inputs, BindingDesc, BindingKind, BlockId, IrBlock,
+    IrInst, IrOp, IrTerminator, IrType, PassTelemetry, ShaderModule, ShaderStage, StageInputAttr,
+    StageTag, ValueId,
 };
 pub use passes::{
     demerge_stages, lower_bvh_to_ray_query, lower_wave64_to_wave32, simulate_wave_semantics,
@@ -25,14 +26,16 @@ pub use rdna2::{
     VectorAluOp, VectorCmpOp,
 };
 pub use spirv::{
-    build_expanded_test_texture_rgba8, build_rdna2_4k_rtoff_program, build_rdna2_4k_rton_program,
+    build_expanded_test_texture_rgba8, build_rdna2_3d_fragment_program,
+    build_rdna2_3d_vertex_program, build_rdna2_4k_rtoff_program, build_rdna2_4k_rton_program,
     build_rdna2_compute_alu_program, build_rdna2_compute_loop_program,
     build_rdna2_expanded_tex_branch_program, build_rdna2_rayquery_program,
-    compile_m4_4k_rtoff_shader, compile_m4_4k_rton_shader, compile_m4_compute_alu_shader,
-    compile_m4_compute_loop_shader, compile_m4_expanded_tex_branch_shader,
-    compile_m4_fragment_shader, compile_m4_rayquery_shader, compile_m4_vertex_shader,
-    compile_rdna2_to_spirv, emit_spirv, reference_4k_rtoff_rgba8, reference_4k_rton_rgba8,
-    reference_compute_alu_f32, reference_compute_loop_f32, reference_expanded_tex_branch_rgba8,
+    compile_m4_3d_fragment_shader, compile_m4_3d_vertex_shader, compile_m4_4k_rtoff_shader,
+    compile_m4_4k_rton_shader, compile_m4_compute_alu_shader, compile_m4_compute_loop_shader,
+    compile_m4_expanded_tex_branch_shader, compile_m4_fragment_shader, compile_m4_rayquery_shader,
+    compile_m4_vertex_shader, compile_rdna2_to_spirv, compile_rdna2_to_spirv_with_inputs,
+    emit_spirv, reference_4k_rtoff_rgba8, reference_4k_rton_rgba8, reference_compute_alu_f32,
+    reference_compute_loop_f32, reference_expanded_tex_branch_rgba8,
     reference_rayquery_triangle_rgba8, validate_spirv, CompiledRdna2Shader, SpirvCompileResult,
     SpirvValidationReport, EXEC_MODEL_FRAGMENT, EXEC_MODEL_GL_COMPUTE, EXEC_MODEL_VERTEX,
     M4_4K_RT_TRIANGLE_VERTICES, M4_LOOP_ITERATIONS, M4_TRIANGLE_VERTICES, SPIRV_MAGIC,
@@ -281,5 +284,23 @@ mod tests {
         assert_eq!(fs.spirv.words[1], SPIRV_VERSION_1_5);
         assert_eq!(fs.spirv.validation.execution_model, EXEC_MODEL_FRAGMENT);
         assert!(fs.spirv.validation.instruction_count > 10);
+    }
+
+    #[test]
+    fn compiles_3d_vertex_and_textured_fragment_shaders_to_valid_spirv_1_5() {
+        let vs3d = compile_m4_3d_vertex_shader(WaveTarget::Wave32, None)
+            .expect("RDNA2 3D vertex shader compiles cleanly");
+        assert_eq!(vs3d.spirv.words[0], SPIRV_MAGIC);
+        assert_eq!(vs3d.spirv.words[1], SPIRV_VERSION_1_5);
+        assert_eq!(vs3d.spirv.validation.execution_model, EXEC_MODEL_VERTEX);
+        assert_eq!(vs3d.rdna2_instruction_count, 4);
+
+        let fs3d = compile_m4_3d_fragment_shader(WaveTarget::Wave32, None)
+            .expect("RDNA2 3D fragment shader compiles cleanly");
+        assert_eq!(fs3d.spirv.words[0], SPIRV_MAGIC);
+        assert_eq!(fs3d.spirv.words[1], SPIRV_VERSION_1_5);
+        assert_eq!(fs3d.spirv.validation.execution_model, EXEC_MODEL_FRAGMENT);
+        assert!(fs3d.spirv.validation.uses_image_sampling);
+        assert_eq!(fs3d.ir_module.telemetry.image_sample_ops, 1);
     }
 }

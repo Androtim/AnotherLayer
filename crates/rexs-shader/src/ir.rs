@@ -75,6 +75,14 @@ pub struct BindingDesc {
     pub name: String,
 }
 
+/// Graphics stage input attribute / interpolant mapped into initial RDNA2 VGPRs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StageInputAttr {
+    pub location: u32,
+    pub ty: IrType,
+    pub base_vgpr: u8,
+}
+
 /// Compiler pass counters attached to `ShaderModule` for telemetry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PassTelemetry {
@@ -433,6 +441,46 @@ pub fn lift_rdna2_to_ir(
     bindings: Vec<BindingDesc>,
     insns: &[Rdna2Instruction],
 ) -> Result<ShaderModule, RexsError> {
+    let default_inputs: Vec<StageInputAttr> = match stage {
+        ShaderStage::Vertex => vec![
+            StageInputAttr {
+                location: 0,
+                ty: IrType::Vec2F32,
+                base_vgpr: 0,
+            },
+            StageInputAttr {
+                location: 1,
+                ty: IrType::Vec4F32,
+                base_vgpr: 4,
+            },
+        ],
+        ShaderStage::Fragment => vec![StageInputAttr {
+            location: 0,
+            ty: IrType::Vec4F32,
+            base_vgpr: 0,
+        }],
+        _ => Vec::new(),
+    };
+    lift_rdna2_to_ir_with_inputs(
+        name,
+        stage,
+        workgroup_size,
+        bindings,
+        &default_inputs,
+        insns,
+    )
+}
+
+/// Lifts decoded RDNA2 instructions into typed SSA IR with explicit graphics stage input
+/// attribute / interpolant VGPR mappings (`StageInputAttr`).
+pub fn lift_rdna2_to_ir_with_inputs(
+    name: impl Into<String>,
+    stage: ShaderStage,
+    workgroup_size: [u32; 3],
+    bindings: Vec<BindingDesc>,
+    stage_inputs: &[StageInputAttr],
+    insns: &[Rdna2Instruction],
+) -> Result<ShaderModule, RexsError> {
     if insns.is_empty() {
         return Err(RexsError::invalid_input(
             "shader::ir",
@@ -590,62 +638,50 @@ pub fn lift_rdna2_to_ir(
         let mut state = if b_idx == 0 {
             let mut s = LifterRegState::default();
             match stage {
-                ShaderStage::Vertex => {
-                    let pos_in = module.push_op(
-                        cur_blk,
-                        IrType::Vec2F32,
-                        IrOp::LoadInput { location: 0 },
-                        StageTag::Vertex,
-                    );
-                    for lane in 0..2u32 {
-                        let comp = module.push_op(
+                ShaderStage::Vertex | ShaderStage::Fragment => {
+                    let st_tag = if stage == ShaderStage::Vertex {
+                        StageTag::Vertex
+                    } else {
+                        StageTag::Shared
+                    };
+                    for attr in stage_inputs {
+                        let loaded = module.push_op(
                             cur_blk,
-                            IrType::F32,
-                            IrOp::ExtractVecF32 {
-                                vec: pos_in,
-                                index: lane,
+                            attr.ty,
+                            IrOp::LoadInput {
+                                location: attr.location,
                             },
-                            StageTag::Vertex,
+                            st_tag,
                         );
-                        s.vgpr_val.insert(lane as u8, (comp, IrType::F32));
-                    }
-                    let col_in = module.push_op(
-                        cur_blk,
-                        IrType::Vec4F32,
-                        IrOp::LoadInput { location: 1 },
-                        StageTag::Vertex,
-                    );
-                    for lane in 0..4u32 {
-                        let comp = module.push_op(
-                            cur_blk,
-                            IrType::F32,
-                            IrOp::ExtractVecF32 {
-                                vec: col_in,
-                                index: lane,
-                            },
-                            StageTag::Vertex,
-                        );
-                        s.vgpr_val.insert(4 + lane as u8, (comp, IrType::F32));
-                    }
-                }
-                ShaderStage::Fragment => {
-                    let col_in = module.push_op(
-                        cur_blk,
-                        IrType::Vec4F32,
-                        IrOp::LoadInput { location: 0 },
-                        StageTag::Shared,
-                    );
-                    for lane in 0..4u32 {
-                        let comp = module.push_op(
-                            cur_blk,
-                            IrType::F32,
-                            IrOp::ExtractVecF32 {
-                                vec: col_in,
-                                index: lane,
-                            },
-                            StageTag::Shared,
-                        );
-                        s.vgpr_val.insert(lane as u8, (comp, IrType::F32));
+                        let lanes = match attr.ty {
+                            IrType::F32 => 1u32,
+                            IrType::Vec2F32 => 2,
+                            IrType::Vec3F32 => 3,
+                            IrType::Vec4F32 => 4,
+                            _ => {
+                                s.vgpr_val.insert(attr.base_vgpr, (loaded, attr.ty));
+                                0
+                            }
+                        };
+                        if lanes == 1 {
+                            s.vgpr_val.insert(attr.base_vgpr, (loaded, IrType::F32));
+                        } else {
+                            for lane in 0..lanes {
+                                let comp = module.push_op(
+                                    cur_blk,
+                                    IrType::F32,
+                                    IrOp::ExtractVecF32 {
+                                        vec: loaded,
+                                        index: lane,
+                                    },
+                                    st_tag,
+                                );
+                                s.vgpr_val.insert(
+                                    attr.base_vgpr.saturating_add(lane as u8),
+                                    (comp, IrType::F32),
+                                );
+                            }
+                        }
                     }
                 }
                 _ => {
@@ -1156,18 +1192,23 @@ pub fn lift_rdna2_to_ir(
                         }
                     }
                 }
-                Rdna2InsnKind::Export { target, vsrcs, .. } => {
+                Rdna2InsnKind::Export {
+                    target,
+                    en_mask,
+                    vsrcs,
+                    ..
+                } => {
                     let c0 = resolve_vgpr_f32(&mut module, cur_blk, vsrcs[0], &state.vgpr_val);
                     let c1 = resolve_vgpr_f32(&mut module, cur_blk, vsrcs[1], &state.vgpr_val);
-                    let c2 = resolve_vgpr_f32(&mut module, cur_blk, vsrcs[2], &state.vgpr_val);
-                    let c3 = resolve_vgpr_f32(&mut module, cur_blk, vsrcs[3], &state.vgpr_val);
-                    let vec4 = module.push_op(
-                        cur_blk,
-                        IrType::Vec4F32,
-                        IrOp::MakeVec4F32(c0, c1, c2, c3),
-                        StageTag::Shared,
-                    );
                     if *target == 12 {
+                        let c2 = resolve_vgpr_f32(&mut module, cur_blk, vsrcs[2], &state.vgpr_val);
+                        let c3 = resolve_vgpr_f32(&mut module, cur_blk, vsrcs[3], &state.vgpr_val);
+                        let vec4 = module.push_op(
+                            cur_blk,
+                            IrType::Vec4F32,
+                            IrOp::MakeVec4F32(c0, c1, c2, c3),
+                            StageTag::Shared,
+                        );
                         module.push_void_op(
                             cur_blk,
                             IrOp::StoreBuiltInPosition(vec4),
@@ -1179,11 +1220,39 @@ pub fn lift_rdna2_to_ir(
                         } else {
                             u32::from(*target)
                         };
+                        let exported = if *target >= 32 && *en_mask == 0x3 {
+                            module.push_op(
+                                cur_blk,
+                                IrType::Vec2F32,
+                                IrOp::MakeVec2F32(c0, c1),
+                                StageTag::Shared,
+                            )
+                        } else if *target >= 32 && *en_mask == 0x7 {
+                            let c2 =
+                                resolve_vgpr_f32(&mut module, cur_blk, vsrcs[2], &state.vgpr_val);
+                            module.push_op(
+                                cur_blk,
+                                IrType::Vec3F32,
+                                IrOp::MakeVec3F32(c0, c1, c2),
+                                StageTag::Shared,
+                            )
+                        } else {
+                            let c2 =
+                                resolve_vgpr_f32(&mut module, cur_blk, vsrcs[2], &state.vgpr_val);
+                            let c3 =
+                                resolve_vgpr_f32(&mut module, cur_blk, vsrcs[3], &state.vgpr_val);
+                            module.push_op(
+                                cur_blk,
+                                IrType::Vec4F32,
+                                IrOp::MakeVec4F32(c0, c1, c2, c3),
+                                StageTag::Shared,
+                            )
+                        };
                         module.push_void_op(
                             cur_blk,
                             IrOp::StoreOutput {
                                 location: loc,
-                                value: vec4,
+                                value: exported,
                             },
                             StageTag::Shared,
                         );

@@ -9,6 +9,7 @@ pub mod gpu_va;
 pub mod oracle;
 pub mod swapchain;
 pub mod vulkan;
+pub mod vulkan_3d;
 pub mod vulkan_rt;
 pub mod vulkan_streaming;
 pub mod watchdog;
@@ -43,6 +44,11 @@ pub use swapchain::{
 pub use vulkan::{
     enumerate_vulkan_adapters, enumerate_vulkan_instance_extensions, VulkanAdapterInfo,
     VulkanDevice,
+};
+pub use vulkan_3d::{
+    build_m4_3d_scene_mesh, build_m4_3d_texture_rgba8, execute_rdna2_3d_graphics,
+    reference_3d_scene_rgba8, Graphics3dRunResult, Vertex3d, M4_3D_HEIGHT,
+    M4_3D_READBACK_CHUNK_ROWS, M4_3D_WIDTH,
 };
 pub use vulkan_rt::{
     execute_rdna2_4k_rtoff, execute_rdna2_4k_rton, execute_rdna2_compute_alu,
