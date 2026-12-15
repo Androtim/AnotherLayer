@@ -408,6 +408,13 @@ html[data-theme="dark"] .icon-moon {
   color: #e0e7ff;
 }
 
+.hero-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
 .hero-cta {
   display: inline-flex;
   align-items: center;
@@ -426,6 +433,17 @@ html[data-theme="dark"] .icon-moon {
 .hero-cta:hover {
   background: rgba(255, 255, 255, 0.25);
   border-color: #ffffff;
+}
+
+.hero-cta-primary {
+  background: #ffffff;
+  color: #1d4ed8;
+  border-color: #ffffff;
+}
+
+.hero-cta-primary:hover {
+  background: #eff6ff;
+  border-color: #eff6ff;
 }
 
 .summary-body {
@@ -1776,6 +1794,11 @@ body.modal-open {
 
   .hero-title {
     font-size: 26px;
+  }
+
+  .hero-actions {
+    width: 100%;
+    flex-direction: column;
   }
 
   .hero-cta {
