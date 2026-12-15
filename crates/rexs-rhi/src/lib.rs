@@ -122,10 +122,25 @@ pub struct VulkanCapabilities {
     pub pageable_device_local_memory: bool,
     pub ray_query: bool,
     pub subgroup_size_control: bool,
+    /// Default subgroup (wave) size reported by the driver; `0` if unknown.
+    pub subgroup_size: u32,
+    /// Smallest / largest selectable subgroup size (`VK_EXT_subgroup_size_control`); `0` if unknown.
+    pub min_subgroup_size: u32,
+    pub max_subgroup_size: u32,
     pub push_constant_limit_bytes: u32,
 }
 
 impl VulkanCapabilities {
+    /// Returns `true` when 64-lane subgroups (RDNA `Wave64`) can run: either the default
+    /// subgroup size is 64, or `VK_EXT_subgroup_size_control` lets the pipeline request 64.
+    #[must_use]
+    pub const fn supports_wave64(&self) -> bool {
+        self.subgroup_size == 64
+            || (self.subgroup_size_control
+                && self.min_subgroup_size <= 64
+                && self.max_subgroup_size >= 64)
+    }
+
     /// Returns `true` when the Vulkan device satisfies the mandatory ReXS baseline:
     /// Vulkan >= 1.3, descriptor indexing (`updateAfterBind` + `partiallyBound` +
     /// `runtimeDescriptorArray`), `VK_KHR_buffer_device_address`,
@@ -552,6 +567,9 @@ mod tests {
                 pageable_device_local_memory: true,
                 ray_query: true,
                 subgroup_size_control: true,
+                subgroup_size: 32,
+                min_subgroup_size: 32,
+                max_subgroup_size: 32,
                 push_constant_limit_bytes: 128,
             }),
             d3d12: None,
@@ -661,5 +679,52 @@ mod tests {
             timestamp_ns: 1,
         };
         assert!(ctrl.update(&bad).is_err());
+    }
+
+    #[test]
+    fn wave64_support_follows_subgroup_size_and_size_control() {
+        let base = VulkanCapabilities {
+            api_version_major: 1,
+            api_version_minor: 3,
+            descriptor_indexing: true,
+            update_after_bind: true,
+            partially_bound: true,
+            runtime_descriptor_array: true,
+            buffer_device_address: true,
+            push_descriptor: true,
+            timeline_semaphore: true,
+            memory_budget: true,
+            memory_priority: true,
+            pageable_device_local_memory: true,
+            ray_query: true,
+            subgroup_size_control: true,
+            subgroup_size: 32,
+            min_subgroup_size: 32,
+            max_subgroup_size: 32,
+            push_constant_limit_bytes: 128,
+        };
+        // Fixed 32-lane device (e.g. NVIDIA): no Wave64.
+        assert!(!base.supports_wave64());
+        // RDNA under RADV: default 64, selectable 32..=64.
+        let rdna = VulkanCapabilities {
+            subgroup_size: 64,
+            min_subgroup_size: 32,
+            max_subgroup_size: 64,
+            ..base
+        };
+        assert!(rdna.supports_wave64());
+        // Default 32 but size control can request 64.
+        let selectable = VulkanCapabilities {
+            max_subgroup_size: 64,
+            ..base
+        };
+        assert!(selectable.supports_wave64());
+        // Range reaches 64 but the extension is unavailable: not usable.
+        let no_ctrl = VulkanCapabilities {
+            subgroup_size_control: false,
+            max_subgroup_size: 64,
+            ..base
+        };
+        assert!(!no_ctrl.supports_wave64());
     }
 }

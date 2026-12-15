@@ -344,6 +344,16 @@ fn main() -> ExitCode {
         vk_budget.headroom_bytes() / (1024 * 1024),
         vk_actuators.pressure_level
     );
+    if let Some(vk_caps) = vk_dev.capabilities().vulkan.as_ref() {
+        println!(
+            "[vulkan] subgroup size={} (selectable {}..={}) subgroup_size_control={} wave64={}",
+            vk_caps.subgroup_size,
+            vk_caps.min_subgroup_size,
+            vk_caps.max_subgroup_size,
+            vk_caps.subgroup_size_control,
+            vk_caps.supports_wave64()
+        );
+    }
 
     alloc.begin_frame();
     let vk_clear = vk_dev
