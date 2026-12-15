@@ -3,6 +3,7 @@
 
 pub mod audio_apu;
 pub mod bvh_builder;
+pub mod evdev;
 pub mod fidelityfx;
 pub mod input;
 pub mod resolver;
@@ -22,6 +23,10 @@ pub use audio_apu::{
 pub use bvh_builder::{
     compute_prebuild_sizes, BvhAccelKind, BvhBatchedBuildDesc, BvhBuildFlags, BvhBuilderHandle,
     BvhBuilderRuntime, BvhCopyMode, BvhPrebuildInfo, BvhPrebuildInputs,
+};
+pub use evdev::{
+    parse_input_events, EvdevGamepadState, EvdevGamepadTracker, LinuxInputEvent,
+    LINUX_INPUT_EVENT_BYTES,
 };
 pub use fidelityfx::{
     FfxContextHandle, FfxCreateContextDesc, FfxDispatchDesc, FfxEffectKind, FfxQueryRequest,
