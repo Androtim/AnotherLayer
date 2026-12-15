@@ -52,6 +52,11 @@ cargo test --workspace
 cargo deny check licenses
 ```
 
+## Engineering & Learning Guide
+
+- [`docs/REXS_ENGINEERING_GUIDE.md`](./docs/REXS_ENGINEERING_GUIDE.md) — Edition 2 illustrated engineering guide (Markdown + Mermaid diagrams, verified RTX 4060 Ti telemetry, citations, and credits).
+- [`docs/REXS_ENGINEERING_GUIDE.pdf`](./docs/REXS_ENGINEERING_GUIDE.pdf) — Print-ready PDF edition with crisp inline vector SVG diagrams (`< 600 KB`).
+
 ## Documentation & Governance
 
 - [CHARTER.md](./CHARTER.md) — Architecture charter, banned dead ends, and milestone gates (`M0`–`M6`).
