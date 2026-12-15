@@ -37,7 +37,7 @@
       "m2_bringup_label": "VERIFIED: 30-Min Soak (6/6 Recoveries, Healthy)",
       "m4_4k_parity_status": "pass",
       "m4_4k_parity_label": "4K RT ON: Passed (SSIM 1.000000)",
-      "m4_rayquery_note": "Contributed by @arthurvanl on Linux Wayland Mesa RADV (Vulkan 1.4.363): 4K RT ON SSIM 1.000000, 3D depth pipeline SSIM 0.999866, all-crates rexs-e2e 3-frame pass, Wave64 subgroup_size_control=true, VALU ULP<=1, 30-min soak 6/6 recoveries (+0.0285 MiB/min OLS Healthy), vendor_align=4096 B, PRs #8–#14 & #16–#17",
+      "m4_rayquery_note": "Contributed by @arthurvanl on Linux Wayland Mesa RADV (Vulkan 1.4.363): 4K RT ON SSIM 1.000000, 3D depth pipeline SSIM 0.999866, --m5-render-graph SSIM 0.999995 (4.56x shadow contrast), all-crates rexs-e2e 3-frame pass, Wave64 subgroup_size_control=true, VALU ULP<=1, 30-min soak 6/6 recoveries (+0.0285 MiB/min OLS Healthy), vendor_align=4096 B, PRs #8–#14, #16–#18, #20–#23",
       "runtime_fps_status": "pending",
       "runtime_fps_label": "Full FPS Benchmarks: Planned in Stage 9 (M8)"
     },

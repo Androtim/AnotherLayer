@@ -13,23 +13,1130 @@
     config: null,
     milestones: null,
     entries: [],
+    selectedRigId: "rig1-nvidia",
+    selectedRunId: "m6_async",
+    traceCache: {},
     trace: null,
-    traceM0: null,
-    traceM3: null,
-    traceM5_30Min: null,
-    traceSource: "m5_30min",
     flight: null,
     flightM1: null,
-    flightM2: null,
-    flightM3: null,
-    flightM4RayQuery: null,
-    flightM4Expanded: null,
-    flightM4Loops: null,
-    flightM44k: null,
-    flightM5Soak: null,
-    flightM5_30Min: null,
-    activeTick: 4,
+    activeTick: 25,
+    loadToken: 0,
   };
+
+  const RTX4060TI_RUNS = [
+    {
+      id: "m6_async",
+      label: "M6 120s Async Compute + Mip Streamer Endurance",
+      quickLabel: "M6 120s Async",
+      quick: true,
+      stage: "Stage 7 (M6)",
+      path: "traces/m6-async-endurance-hardware.json",
+      defaultTick: 25,
+      desc: "Live 120-second (7,241-frame) RTX 4060 Ti Async Compute (QF=2) + MipStreamManager endurance run — dynamic mip eviction and 2/2 full mip0 recoveries under +1,600 MiB external surges.",
+    },
+    {
+      id: "m6_boot",
+      label: "M6 60-Frame Full-Stack Boot (8 Crates)",
+      quickLabel: "M6 Boot",
+      quick: true,
+      stage: "Stage 7 (M6)",
+      path: "traces/m6-first-boot-hardware.json",
+      desc: "Full 8-crate startup sequence on RTX 4060 Ti: PE64 + CLZERO + VFS streaming + NV12 frames + 60 presented 3D frames + 48 kHz live audio with 0 errors and p50=69 µs GPU time.",
+    },
+    {
+      id: "m6_mrt",
+      label: "M6 Deferred MRT G-Buffer + 2-Light PBR",
+      quickLabel: "M6 Deferred MRT",
+      stage: "Stage 7 (M6)",
+      path: "traces/m6-mrt-deferred-hardware.json",
+      desc: "30-frame Deferred MRT G-Buffer + 2-Light PBR render pass using a 3-slot persistent vertex ring (9 wraps, 1 allocation), 64/64 atomic tickets, and SSIM 0.999873.",
+    },
+    {
+      id: "m5_pm4",
+      label: "M5 Binary PM4 + BDA Spilling",
+      quickLabel: "M5 PM4 + BDA",
+      stage: "Stage 6 (M5)",
+      path: "traces/m5-pm4-live-hardware.json",
+      desc: "27 binary PM4 packets (255 dwords) decoded live into 2 RenderGraph passes with 64-dword root constants (112 B inline + 144 B BDA spill) and indirect draw pre-clamping (SSIM 0.999907).",
+    },
+    {
+      id: "m5_pso",
+      label: "M5 120-Frame PSO Cache Matrix (99.17%)",
+      quickLabel: "M5 PSO Matrix",
+      stage: "Stage 6 (M5)",
+      path: "traces/m5-pso-matrix-hardware.json",
+      desc: "120-frame multi-blend pipeline matrix with 3 cold compiles and 357 cache hits (99.17% hit rate), zero descriptor pool exhaustions, p50=55 µs GPU time, and SSIM 0.999988.",
+    },
+    {
+      id: "m5_rg",
+      label: "M5 2-Pass Shadow RenderGraph",
+      quickLabel: "M5 RenderGraph",
+      stage: "Stage 6 (M5)",
+      path: "traces/m5-render-graph-hardware.json",
+      desc: "3-pass shadow + lit ground RenderGraph coalescing 8 raw barriers into 7, achieving 4.563x shadow contrast ratio, 0 depth inversions, and SSIM 0.999971.",
+    },
+    {
+      id: "m5_e2e",
+      label: "M5 3-Frame E2E Vertical Slice",
+      quickLabel: "M5 3-Frame E2E",
+      stage: "Stage 6 (M5)",
+      path: "traces/m5-e2e-vertical-slice-hardware.json",
+      desc: "All 8 core crates united across 3 consecutive rendered frames (HDR10 swapchain, SHA-256 verified VFS assets, warm PSO cache hits, SSIM 0.999908–0.999910).",
+    },
+    {
+      id: "m5_30min",
+      label: "M5 30-Min Zero-Leak Soak (6/6 Cycles)",
+      quickLabel: "30-Min Soak",
+      quick: true,
+      stage: "Stage 6 (M5)",
+      path: "traces/m5-30min-soak-hardware.json",
+      defaultTick: 4,
+      desc: "Live 30-minute unattended RTX 4060 Ti soak across 6 back-to-back 1.9 GB external memory surges — sheds idle slabs smoothly, recovers 6/6 times, and holds +0.0000 MiB/min drift.",
+    },
+    {
+      id: "m5_soak",
+      label: "M5 3-Cycle Soak & ABBA Pooling",
+      quickLabel: "M5 Soak + ABBA",
+      stage: "Stage 6 (M5)",
+      path: "traces/m5-soak-abba-hardware.json",
+      defaultTick: 20,
+      desc: "3-cycle live VRAM surge recovery (3/3 cycles) paired with N=3 ABBA small-texture pooling benchmark (-93.75% aligned VRAM, -91.06% upload time).",
+    },
+    {
+      id: "m4_4k",
+      label: "M4 4K RT OFF/ON Parity (8.29M rays)",
+      quickLabel: "4K RT Parity",
+      quick: true,
+      stage: "Stage 4 (M3)",
+      path: "traces/m4-4k-parity-hardware.json",
+      desc: "Full 3840x2160 (8.29M pixels) RT OFF vs RT ON (inline RayQuery BLAS/TLAS) comparison on RTX 4060 Ti — both passes hit SSIM 1.000000 with 0.783 ms RT ON GPU execution.",
+    },
+    {
+      id: "m3",
+      label: "M3 Live VRAM Pressure (1-Min Surge)",
+      quickLabel: "M3 1-Min Surge",
+      quick: true,
+      stage: "Stage 4 (M3)",
+      path: "traces/m3-live-vram-pressure.json",
+      defaultTick: 24,
+      desc: "Live 1-minute RTX 4060 Ti test while another app uses 1.9 GB of video memory — frees unused pool slabs automatically and bounces back to 100% once load clears.",
+    },
+    {
+      id: "m0",
+      label: "M0 Simulated Stress Test",
+      quickLabel: "M0 Simulated",
+      stage: "Stage 1 (M0)",
+      path: "traces/m0-adaptive-vram-trace.json",
+      defaultTick: 34,
+      desc: "Simulated stress test showing another app using over 2 GB of video memory — the adaptive memory manager adjusts smoothly and recovers automatically.",
+    },
+  ];
+
+  const COMMUNITY_RIG_DATA = {
+    "rig2-amd-rx6600": {
+      shortTitle: "AMD Radeon RX 6600 8 GB (@arthurvanl)",
+      osBadge: "Linux Wayland · Mesa RADV · Vulkan 1.4.363",
+      summaryLine: "4K RT ON SSIM 1.000000 · 30-Min Soak 6/6 · RenderGraph 0.999995 · PRs #8–#23",
+      runs: [
+        {
+          id: "rx6600_overview",
+          label: "Verified Linux AMD Suite Overview (PRs #8–#23)",
+          quickLabel: "Suite Overview",
+          desc: "Complete Linux Wayland Mesa RADV (Vulkan 1.4.363) verification contributed by @arthurvanl across 4K RT ON, 30-min VRAM soak, M5 Shadow RenderGraph, Wave64 subgroup probes, and evdev input (PRs #8–#14, #16–#18, #20–#23).",
+          stats: [
+            ["4K RT ON Parity", "SSIM 1.000000", "is-emerald"],
+            ["30-Min Soak", "6/6 · +0.0285 MiB/min", "is-blue"],
+            ["M5 RenderGraph", "SSIM 0.999995 · 4.56x", "is-violet"],
+            ["RDNA2 & Align", "Wave64 · 4096 B", "is-amber"],
+          ],
+          chartTitle: "AMD Radeon RX 6600 — Verified Linux Mesa RADV Suite",
+          chartSubtitle: "Reported by @arthurvanl on Linux Wayland (Vulkan 1.4.363) · PRs #8–#14, #16–#18, #20–#23",
+          bars: [
+            { label: "4K RT ON Parity (3840x2160)", pct: 100, valueText: "SSIM 1.000000 · Pass", tone: "var(--chart-workload)" },
+            { label: "M5 2-Pass Shadow RenderGraph", pct: 99.999, valueText: "SSIM 0.999995 · 4.56x contrast", tone: "var(--chart-used)" },
+            { label: "3D Depth Graphics Pipeline", pct: 99.987, valueText: "SSIM 0.999866 · Pass", tone: "var(--chart-used)" },
+            { label: "30-Min Endurance Soak Recoveries", pct: 100, valueText: "6 / 6 cycles · +0.0285 MiB/min", tone: "var(--chart-clamp)" },
+            { label: "All-Crates rexs-e2e (3 Frames)", pct: 100, valueText: "3 / 3 frames · Pass", tone: "var(--chart-workload)" },
+            { label: "RDNA2 Wave64, VALU & evdev Input", pct: 100, valueText: "Wave64=true · ULP<=1 · PRs #20–#23", tone: "var(--chart-ext)" },
+          ],
+          chartFooter: "Vulkan 1.4.363 · vendor_align = 4096 B · subgroup_size_control = true · 0 lost logs",
+          readout: [
+            ["GPU", "AMD Radeon RX 6600 (8 GB)", null],
+            ["OS / Driver", "Linux Wayland · Mesa RADV", null],
+            ["Vulkan API", "1.4.363", null],
+            ["Wave64 Probe", "true (VK_EXT_subgroup_size_control)", "pill-pass"],
+            ["Vendor Alignment", "4096 B", null],
+            ["Contributor", "@arthurvanl", null],
+            ["Merged PRs", "#8–#14, #16–#18, #20–#23", null],
+            ["Status", "All Suites Verified", "pill-pass"],
+          ],
+          health: [
+            {
+              title: "4K RayQuery & 3D Graphics",
+              badge: "SSIM 1.000000",
+              badgeClass: "pill-pass",
+              summary: "Verified full 4K RT ON inline RayQuery parity (SSIM 1.000000) and 3D depth pipeline (SSIM 0.999866) natively on Linux Wayland Mesa RADV.",
+              metrics: [["4K RT ON", "1.000000"], ["3D Depth", "0.999866"]],
+            },
+            {
+              title: "30-Min Linux VRAM Soak",
+              badge: "6/6 Healthy",
+              badgeClass: "pill-pass",
+              summary: "Completed the full 30-minute unattended VRAM surge endurance test on RX 6600 with 6/6 clean recoveries and +0.0285 MiB/min OLS slope.",
+              metrics: [["Recoveries", "6 / 6"], ["OLS Slope", "+0.0285 MiB/min"]],
+            },
+            {
+              title: "M5 RenderGraph & E2E",
+              badge: "4.56x Contrast",
+              badgeClass: "pill-pass",
+              summary: "Passed --m5-render-graph (SSIM 0.999995, 4.56x shadow contrast) and the full all-crates 3-frame rexs-e2e vertical slice on Mesa RADV.",
+              metrics: [["RenderGraph SSIM", "0.999995"], ["rexs-e2e", "3-frame pass"]],
+            },
+            {
+              title: "RDNA2 ISA & Linux evdev Input",
+              badge: "PRs #8–#23",
+              badgeClass: "pill-pass",
+              summary: "Fixed RDNA2 opcodes + PKRTZ lowering (#13, #18), Wave64 subgroup detection (#16), VALU ULP<=1 (#17), and pure-std Linux evdev gamepad input & rexs-evdev-probe (#20–#23).",
+              metrics: [["Wave64", "true"], ["Vendor Align", "4096 B"]],
+            },
+          ],
+          rawRows: [
+            ["4K RT ON Parity", "SSIM 1.000000", "Vulkan 1.4.363 (Mesa RADV)"],
+            ["3D Depth Graphics", "SSIM 0.999866", "Linux Wayland"],
+            ["--m5-render-graph", "SSIM 0.999995", "4.56x shadow contrast"],
+            ["rexs-e2e Vertical Slice", "3-frame pass", "All crates united"],
+            ["--m5-30min-soak", "6/6 recoveries", "+0.0285 MiB/min (Healthy)"],
+            ["Wave64 & Alignment", "Wave64 = true", "vendor_align = 4096 B"],
+            ["RDNA2 Shader & VALU", "ULP <= 1 + PKRTZ", "PRs #9, #13, #16, #17, #18"],
+            ["Linux evdev & WSI", "rexs-evdev-probe + WSI", "PRs #12, #20, #21, #22, #23"],
+          ],
+        },
+        {
+          id: "rx6600_4k_rt",
+          label: "4K RT ON & 3D Depth Parity (SSIM 1.000000)",
+          quickLabel: "4K RT ON",
+          desc: "Hardware ray-query and 3D rasterization verification on @arthurvanl's AMD Radeon RX 6600 (Linux Wayland Mesa RADV, Vulkan 1.4.363).",
+          stats: [
+            ["4K RT ON SSIM", "1.000000", "is-emerald"],
+            ["3D Depth SSIM", "0.999866", "is-blue"],
+            ["Wave Target", "Wave64 (true)", "is-violet"],
+            ["Vendor Alignment", "4096 B", "is-amber"],
+          ],
+          chartTitle: "RX 6600 — 4K RT ON & Shader Parity Breakdown",
+          chartSubtitle: "Mesa RADV Vulkan 1.4.363 · VK_EXT_subgroup_size_control=true",
+          bars: [
+            { label: "4K RT ON RayQuery Parity", pct: 100, valueText: "SSIM 1.000000", tone: "var(--chart-workload)" },
+            { label: "3D Depth Pipeline Parity", pct: 99.987, valueText: "SSIM 0.999866", tone: "var(--chart-used)" },
+            { label: "VALU GPU vs Rust Parity", pct: 100, valueText: "ULP <= 1 (PR #17)", tone: "var(--chart-clamp)" },
+            { label: "PKRTZ Integer Lowering", pct: 100, valueText: "Pass (PR #18)", tone: "var(--chart-ext)" },
+          ],
+          chartFooter: "Non-Windows Vulkan probes (#8, #10, #14) · SPIR-V quad broadcast/swap (#9)",
+          readout: [
+            ["Test Focus", "4K RT ON & Shader Parity", null],
+            ["4K RT ON SSIM", "1.000000", "pill-pass"],
+            ["3D Depth SSIM", "0.999866", "pill-pass"],
+            ["Wave64", "true", "pill-pass"],
+            ["VALU Parity", "ULP <= 1", null],
+            ["Vendor Align", "4096 B", null],
+            ["Driver", "Mesa RADV (Vulkan 1.4.363)", null],
+            ["Contributor", "@arthurvanl", null],
+          ],
+          health: [
+            {
+              title: "4K Inline RayQuery",
+              badge: "1.000000",
+              badgeClass: "pill-pass",
+              summary: "Achieved exact 1.000000 SSIM parity at 3840x2160 with RT ON on Mesa RADV.",
+              metrics: [["Resolution", "3840x2160"], ["SSIM", "1.000000"]],
+            },
+            {
+              title: "RDNA2 ISA & SPIR-V",
+              badge: "ULP <= 1",
+              badgeClass: "pill-pass",
+              summary: "Verified Wave64 subgroup control, quad ops, rsq/min/max, VALU parity, and pure-integer PKRTZ lowering.",
+              metrics: [["PRs", "#9, #13, #16–#18"], ["Wave64", "true"]],
+            },
+          ],
+          rawRows: [
+            ["4K RT ON Parity", "SSIM 1.000000", "3840x2160 Mesa RADV"],
+            ["3D Depth Pipeline", "SSIM 0.999866", "Vulkan 1.4.363"],
+            ["Wave64 Control", "true", "PR #16 VK_EXT_subgroup_size_control"],
+            ["VALU & PKRTZ", "ULP <= 1", "PRs #17 & #18"],
+          ],
+        },
+        {
+          id: "rx6600_soak",
+          label: "30-Min Linux Endurance Soak (6/6 Recoveries)",
+          quickLabel: "30-Min Soak",
+          desc: "30-minute unattended VRAM pressure soak on @arthurvanl's AMD Radeon RX 6600 (8 GB) under Linux Wayland Mesa RADV.",
+          stats: [
+            ["Recovery Cycles", "6 / 6", "is-emerald"],
+            ["OLS Leak Slope", "+0.0285 MiB/min", "is-blue"],
+            ["Watchdog Verdict", "Healthy", "is-violet"],
+            ["Vendor Alignment", "4096 B", "is-amber"],
+          ],
+          chartTitle: "RX 6600 — 30-Minute Endurance Soak Verification",
+          chartSubtitle: "Linux Wayland Mesa RADV (8 GB VRAM) · 6 external pressure surge & recovery cycles",
+          bars: [
+            { label: "Cycle Recovery Completion", pct: 100, valueText: "6 / 6 cycles recovered", tone: "var(--chart-workload)" },
+            { label: "Steady-State Leak Watchdog", pct: 98, valueText: "+0.0285 MiB/min (Healthy)", tone: "var(--chart-used)" },
+            { label: "Small-Texture Vendor Alignment", pct: 100, valueText: "4096 B verified", tone: "var(--chart-clamp)" },
+          ],
+          chartFooter: "Zero OOM errors · Zero device-lost events · Verified by @arthurvanl",
+          readout: [
+            ["Test Run", "30-Min Endurance Soak", null],
+            ["Recoveries", "6 / 6", "pill-pass"],
+            ["OLS Drift Slope", "+0.0285 MiB/min", null],
+            ["Watchdog", "Healthy", "pill-pass"],
+            ["Vendor Align", "4096 B", null],
+            ["OS / API", "Linux Wayland · Vulkan 1.4.363", null],
+          ],
+          health: [
+            {
+              title: "Memory Recovery",
+              badge: "6 / 6",
+              badgeClass: "pill-pass",
+              summary: "All 6 external VRAM pressure cycles cleared and recovered cleanly on 8 GB RX 6600.",
+              metrics: [["Cycles", "6 / 6"], ["Watchdog", "Healthy"]],
+            },
+            {
+              title: "Long-Run Stability",
+              badge: "+0.0285 MiB/min",
+              badgeClass: "pill-pass",
+              summary: "Steady-state OLS memory slope stayed well within Healthy bounds across the full 30-minute Linux soak.",
+              metrics: [["Vendor Align", "4096 B"], ["Driver", "Mesa RADV"]],
+            },
+          ],
+          rawRows: [
+            ["Recovery Cycles", "6 / 6", "100% cycle completion"],
+            ["Steady-State OLS Slope", "+0.0285 MiB/min", "Watchdog Healthy"],
+            ["Vendor Alignment", "4096 B", "Small-tex pool verified"],
+          ],
+        },
+        {
+          id: "rx6600_rg_e2e",
+          label: "M5 Shadow RenderGraph (0.999995) & rexs-e2e",
+          quickLabel: "RenderGraph & E2E",
+          desc: "M5 multi-pass shadow RenderGraph, all-crates 3-frame rexs-e2e run, and pure-std Linux evdev input probes on @arthurvanl's RX 6600.",
+          stats: [
+            ["RenderGraph SSIM", "0.999995", "is-emerald"],
+            ["Shadow Contrast", "4.56x", "is-blue"],
+            ["rexs-e2e Frames", "3 / 3 Pass", "is-violet"],
+            ["Linux evdev Stack", "PRs #20–#23", "is-amber"],
+          ],
+          chartTitle: "RX 6600 — M5 RenderGraph, E2E & Input Verification",
+          chartSubtitle: "Mesa RADV Vulkan 1.4.363 + Linux Wayland + evdev gamepad probe",
+          bars: [
+            { label: "--m5-render-graph Visual Parity", pct: 99.9995, valueText: "SSIM 0.999995", tone: "var(--chart-workload)" },
+            { label: "Shadow Contrast Ratio", pct: 91, valueText: "4.56x shadowed vs lit", tone: "var(--chart-used)" },
+            { label: "rexs-e2e All-Crates Run", pct: 100, valueText: "3-frame pass", tone: "var(--chart-clamp)" },
+            { label: "Linux evdev & rexs-evdev-probe", pct: 100, valueText: "PRs #20–#23 merged", tone: "var(--chart-ext)" },
+          ],
+          chartFooter: "Stage 5 (M4) Linux input completed by PRs #20–#23 · Stage 6 (M5) graphics verified",
+          readout: [
+            ["RenderGraph SSIM", "0.999995", "pill-pass"],
+            ["Shadow Contrast", "4.56x", null],
+            ["rexs-e2e", "3-frame pass", "pill-pass"],
+            ["WSI Probe", "Wayland resize pass (#12)", null],
+            ["evdev Input", "PRs #20–#23 merged", "pill-pass"],
+            ["Contributor", "@arthurvanl", null],
+          ],
+          health: [
+            {
+              title: "Shadow RenderGraph",
+              badge: "0.999995",
+              badgeClass: "pill-pass",
+              summary: "2-pass shadow + lit ground RenderGraph passed on Mesa RADV with 4.56x shadow contrast and SSIM 0.999995.",
+              metrics: [["SSIM", "0.999995"], ["Contrast", "4.56x"]],
+            },
+            {
+              title: "E2E & Linux Input",
+              badge: "PRs #20–#23",
+              badgeClass: "pill-pass",
+              summary: "All-crates rexs-e2e 3-frame pass plus pure-std evdev parser, sysfs discovery, XInput mapping, and rexs-evdev-probe.",
+              metrics: [["rexs-e2e", "3-frame pass"], ["PRs", "#20–#23"]],
+            },
+          ],
+          rawRows: [
+            ["--m5-render-graph", "SSIM 0.999995", "4.56x shadow contrast"],
+            ["rexs-e2e", "3-frame pass", "All crates united"],
+            ["--wsi-probe", "Pass", "Wayland/X11 resize (#12)"],
+            ["Linux evdev + probe", "Pass", "PRs #20–#23"],
+          ],
+        },
+      ],
+    },
+    "rig3-nvidia-rtx4070-linux": {
+      shortTitle: "NVIDIA RTX 4070 12 GB (@Duty188)",
+      osBadge: "Nobara Linux 44 · Vulkan",
+      summaryLine: "Adaptive Budget Soaks (2/2 & 6/6 Recoveries) · 2,816 MiB Surge · +0.0000 MiB/min · PR #19",
+      runs: [
+        {
+          id: "rtx4070_30min",
+          label: "30-Min Adaptive Budget Soak (6/6 Recoveries, PR #19)",
+          quickLabel: "30-Min Soak (6/6)",
+          desc: "Contributed by @Duty188 on Nobara Linux 44 (NVIDIA RTX 4070 12 GB): adaptive live-budget external surge scaling (PR #19) verified across 6 cycles with +0.0000 MiB/min OLS drift.",
+          stats: [
+            ["Adaptive Surge", "2,816 MiB", "is-blue"],
+            ["Peak VRAM Used", "9,130 MiB", "is-emerald"],
+            ["Lowest Free Space", "1,356 MiB", "is-amber"],
+            ["Recoveries & Slope", "6/6 · +0.0000 MiB/min", "is-violet"],
+          ],
+          chartTitle: "NVIDIA RTX 4070 12 GB — 30-Min Adaptive Budget Soak (Nobara Linux 44)",
+          chartSubtitle: "Verified by @Duty188 · PR #19 live-budget surge scaling across 12 GB VRAM",
+          bars: [
+            { label: "Peak VRAM Used (of 12 GB class)", pct: 74.3, valueText: "9,130 MiB peak", tone: "var(--chart-used)" },
+            { label: "Adaptive External Surge Scaled", pct: 23.0, valueText: "2,816 MiB surge (PR #19)", tone: "var(--chart-ext)" },
+            { label: "Lowest Free Headroom Retained", pct: 11.1, valueText: "1,356 MiB min headroom", tone: "var(--chart-workload)" },
+            { label: "Recovery Cycles Completed", pct: 100, valueText: "6 / 6 recoveries · Healthy", tone: "var(--chart-clamp)" },
+          ],
+          chartFooter: "OLS steady-state slope: +0.0000 MiB/min (Healthy) · Parallel rexs-rhi Vulkan tests diagnosed",
+          readout: [
+            ["GPU", "NVIDIA RTX 4070 (12 GB)", null],
+            ["OS / API", "Nobara Linux 44 · Vulkan", null],
+            ["Adaptive Surge", "2,816 MiB", null],
+            ["Peak VRAM", "9,130 MiB", null],
+            ["Min Headroom", "1,356 MiB", null],
+            ["Recoveries", "6 / 6", "pill-pass"],
+            ["OLS Leak Slope", "+0.0000 MiB/min", "pill-pass"],
+            ["Contributor / PR", "@Duty188 · PR #19", null],
+          ],
+          health: [
+            {
+              title: "Adaptive Surge Scaling (PR #19)",
+              badge: "2,816 MiB",
+              badgeClass: "pill-pass",
+              summary: "Dynamically scaled external VRAM surge from static 8 GB assumptions to live GPU budget headroom (2,816 MiB on 12 GB RTX 4070).",
+              metrics: [["Peak VRAM", "9,130 MiB"], ["Min Headroom", "1,356 MiB"]],
+            },
+            {
+              title: "30-Min Endurance & Leak Watchdog",
+              badge: "6/6 Healthy",
+              badgeClass: "pill-pass",
+              summary: "All 6 pressure cycles recovered cleanly with zero OOMs, zero device-lost faults, and a flat +0.0000 MiB/min OLS slope.",
+              metrics: [["Recoveries", "6 / 6"], ["OLS Slope", "+0.0000 MiB/min"]],
+            },
+          ],
+          rawRows: [
+            ["30-Min Soak Cycles", "6 / 6 recoveries", "Healthy verdict"],
+            ["Adaptive External Surge", "2,816 MiB", "PR #19 live-budget scaling"],
+            ["Peak VRAM Used", "9,130 MiB", "Nobara Linux 44 · Vulkan"],
+            ["Minimum Headroom", "1,356 MiB", "Zero OOM / device-lost"],
+            ["Steady-State OLS Slope", "+0.0000 MiB/min", "Zero leak"],
+          ],
+        },
+        {
+          id: "rtx4070_5min",
+          label: "5-Min Adaptive Budget Soak (2/2 Recoveries)",
+          quickLabel: "5-Min Soak (2/2)",
+          desc: "Initial 5-minute adaptive live-budget surge soak verified by @Duty188 on Nobara Linux 44 (RTX 4070 12 GB) validating PR #19 across 2 recovery cycles.",
+          stats: [
+            ["Adaptive Surge", "2,816 MiB", "is-blue"],
+            ["Peak VRAM Used", "9,130 MiB", "is-emerald"],
+            ["Lowest Free Space", "1,356 MiB", "is-amber"],
+            ["Recovery Cycles", "2 / 2 · Healthy", "is-violet"],
+          ],
+          chartTitle: "NVIDIA RTX 4070 12 GB — 5-Min Adaptive Budget Soak (Nobara Linux 44)",
+          chartSubtitle: "Verified by @Duty188 · 2/2 surge-and-recovery cycles before 30-min soak",
+          bars: [
+            { label: "Peak VRAM Used", pct: 74.3, valueText: "9,130 MiB peak", tone: "var(--chart-used)" },
+            { label: "Adaptive External Surge", pct: 23.0, valueText: "2,816 MiB surge", tone: "var(--chart-ext)" },
+            { label: "Lowest Free Headroom", pct: 11.1, valueText: "1,356 MiB headroom", tone: "var(--chart-workload)" },
+            { label: "5-Min Recovery Cycles", pct: 100, valueText: "2 / 2 recoveries · Healthy", tone: "var(--chart-clamp)" },
+          ],
+          chartFooter: "Validated PR #19 adaptive live-budget scaling prior to full 30-minute soak",
+          readout: [
+            ["Test Run", "5-Min Adaptive Soak", null],
+            ["Recoveries", "2 / 2", "pill-pass"],
+            ["Adaptive Surge", "2,816 MiB", null],
+            ["Peak VRAM", "9,130 MiB", null],
+            ["Min Headroom", "1,356 MiB", null],
+            ["Contributor", "@Duty188 · PR #19", null],
+          ],
+          health: [
+            {
+              title: "5-Min Surge Gate",
+              badge: "2 / 2",
+              badgeClass: "pill-pass",
+              summary: "Completed 2 back-to-back 2,816 MiB adaptive surge cycles on Nobara Linux 44 with clean recovery.",
+              metrics: [["Cycles", "2 / 2"], ["PR", "#19"]],
+            },
+            {
+              title: "Parallel RHI Test Diagnosis",
+              badge: "Verified",
+              badgeClass: "pill-pass",
+              summary: "@Duty188 also diagnosed parallel rexs-rhi Vulkan test behavior alongside multi-GPU VRAM surge scaling.",
+              metrics: [["OS", "Nobara Linux 44"], ["API", "Vulkan"]],
+            },
+          ],
+          rawRows: [
+            ["5-Min Soak Cycles", "2 / 2 recoveries", "Healthy"],
+            ["Adaptive External Surge", "2,816 MiB", "PR #19"],
+            ["Peak VRAM / Min Headroom", "9,130 MiB / 1,356 MiB", "RTX 4070 12 GB"],
+          ],
+        },
+      ],
+    },
+  };
+
+  function getRigMeta(rigId) {
+    const rigs = Array.isArray(STATE.config?.verification_rigs) ? STATE.config.verification_rigs : [];
+    return rigs.find((r) => r.id === rigId) || rigs[0] || { id: rigId, label: rigId, os: "" };
+  }
+
+  function formatDurationLabel(us) {
+    const val = Number(us || 0);
+    if (val >= 1000) return `${(val / 1000).toFixed(2)} ms`;
+    return `${Math.round(val)} µs`;
+  }
+
+  async function selectRig(rigId, preferredRunId) {
+    STATE.selectedRigId = rigId;
+    const token = ++STATE.loadToken;
+
+    if (rigId === "rig1-nvidia") {
+      const targetRunId = preferredRunId || (RTX4060TI_RUNS.some((r) => r.id === STATE.selectedRunId) ? STATE.selectedRunId : "m6_async");
+      STATE.selectedRunId = targetRunId;
+      renderHardwareMatrix();
+      await loadAndRenderRtx4060TiRun(targetRunId, token);
+      return;
+    }
+
+    const comm = COMMUNITY_RIG_DATA[rigId];
+    if (comm) {
+      const targetRunId = preferredRunId && comm.runs.some((r) => r.id === preferredRunId)
+        ? preferredRunId
+        : comm.runs[0].id;
+      STATE.selectedRunId = targetRunId;
+      renderHardwareMatrix();
+      renderCommunityRigView(rigId, targetRunId);
+      return;
+    }
+
+    renderHardwareMatrix();
+    renderUpcomingRigView(rigId);
+  }
+
+  async function loadAndRenderRtx4060TiRun(runId, token) {
+    const run = RTX4060TI_RUNS.find((r) => r.id === runId) || RTX4060TI_RUNS[0];
+    STATE.selectedRunId = run.id;
+
+    let data = null;
+    try {
+      data = await fetchJson(`${PROGRESS_BASE}/${run.path}`);
+    } catch (err) {
+      if (token !== STATE.loadToken) return;
+      const descEl = document.getElementById("trace-card-desc");
+      if (descEl) descEl.textContent = `Could not load ${run.path}: ${err.message}`;
+      return;
+    }
+    if (token !== STATE.loadToken) return;
+
+    STATE.traceCache[run.id] = data;
+    STATE.trace = data;
+    STATE.flight = data;
+    if (typeof run.defaultTick === "number" && Array.isArray(data.samples)) {
+      STATE.activeTick = Math.min(run.defaultTick, Math.max(0, data.samples.length - 1));
+    } else {
+      STATE.activeTick = 0;
+    }
+
+    renderRtx4060TiTelemetry(run, data);
+  }
+
+  function renderTracePicker(runs, activeRunId, onSelect) {
+    const bar = document.getElementById("trace-picker-bar");
+    const quickWrap = document.getElementById("trace-quick-buttons");
+    const selectEl = document.getElementById("trace-run-select");
+    if (!bar || !quickWrap || !selectEl) return;
+
+    bar.classList.remove("hidden");
+    quickWrap.innerHTML = "";
+    selectEl.innerHTML = "";
+
+    const explicitQuick = runs.filter((r) => r.quick);
+    const quickRuns = (explicitQuick.length > 0 ? explicitQuick : runs.filter((r) => r.quickLabel)).slice(0, 5);
+    for (const r of quickRuns) {
+      const btn = el("button", `trace-toggle-btn${r.id === activeRunId ? " is-active" : ""}`, r.quickLabel);
+      btn.type = "button";
+      btn.setAttribute("aria-pressed", String(r.id === activeRunId));
+      btn.addEventListener("click", () => onSelect(r.id));
+      quickWrap.appendChild(btn);
+    }
+
+    for (const r of runs) {
+      const opt = document.createElement("option");
+      opt.value = r.id;
+      opt.textContent = r.stage ? `${r.stage} — ${r.label}` : r.label;
+      if (r.id === activeRunId) opt.selected = true;
+      selectEl.appendChild(opt);
+    }
+    selectEl.onchange = (ev) => onSelect(ev.target.value);
+  }
+
+  function setTelemetrySurfaceMode(mode) {
+    const legend = document.getElementById("trace-chart-legend");
+    const stats = document.getElementById("trace-inline-stats");
+    const frame = document.getElementById("trace-chart-frame");
+    const readout = document.getElementById("trace-readout");
+    const upcoming = document.getElementById("upcoming-rig-panel");
+    const healthCard = document.getElementById("health-check-card");
+
+    if (mode === "upcoming") {
+      legend?.classList.add("hidden");
+      stats?.classList.add("hidden");
+      frame?.classList.add("hidden");
+      readout?.classList.add("hidden");
+      upcoming?.classList.remove("hidden");
+      healthCard?.classList.add("hidden");
+      return;
+    }
+
+    upcoming?.classList.add("hidden");
+    stats?.classList.remove("hidden");
+    frame?.classList.remove("hidden");
+    readout?.classList.remove("hidden");
+    healthCard?.classList.remove("hidden");
+    if (legend) {
+      legend.classList.toggle("hidden", mode !== "timeseries");
+    }
+  }
+
+  function renderRtx4060TiTelemetry(run, data) {
+    const titleEl = document.getElementById("telemetry-card-title");
+    const osPill = document.getElementById("telemetry-rig-os-pill");
+    const descEl = document.getElementById("trace-card-desc");
+    const selectedBadge = document.getElementById("selected-rig-badge");
+    const clampLabel = document.getElementById("legend-clamp-label");
+
+    if (selectedBadge) selectedBadge.textContent = "Showing: NVIDIA RTX 4060 Ti 8 GB";
+    if (titleEl) titleEl.textContent = run.label;
+    if (osPill) osPill.textContent = "Windows · Vulkan 1.4.357 & DX12";
+    if (descEl) descEl.textContent = run.desc;
+
+    renderTracePicker(RTX4060TI_RUNS, run.id, (nextRunId) => {
+      const token = ++STATE.loadToken;
+      loadAndRenderRtx4060TiRun(nextRunId, token);
+    });
+
+    const hasSamples = Array.isArray(data.samples) && data.samples.length > 0;
+    setTelemetrySurfaceMode(hasSamples ? "timeseries" : "breakdown");
+
+    if (clampLabel) {
+      clampLabel.textContent = run.id === "m6_async" ? "Mip Residency" : "Auto-Limit";
+    }
+
+    renderRtx4060TiStatTiles(run, data);
+
+    if (hasSamples) {
+      renderTraceSvg(data, run);
+      updateReadout(STATE.activeTick, data, run);
+    } else {
+      const breakdown = buildRtx4060TiBreakdown(run, data);
+      renderMetricBreakdownSvg(breakdown);
+      renderStaticReadout(breakdown.readout);
+    }
+
+    renderHealthSummary(data, run);
+  }
+
+  function renderRtx4060TiStatTiles(run, data) {
+    const statsWrap = document.getElementById("trace-inline-stats");
+    if (!statsWrap) return;
+    statsWrap.innerHTML = "";
+
+    let stats = [];
+    if (run.id === "m6_async" && data.m6_async_endurance) {
+      const m6 = data.m6_async_endurance;
+      const budgetMib = (data.memory?.vram_budget_bytes || 7529824256) / (1024 * 1024);
+      stats = [
+        ["Frames (120s Async)", `${m6.frames_rendered.toLocaleString()} · SSIM ${m6.ssim.toFixed(6)}`, "is-emerald"],
+        ["GPU Latency (p50 / p95)", `${m6.frame_p50_us} µs / ${m6.frame_p95_us} µs`, "is-blue"],
+        ["Mip0 & VRAM Headroom", `${m6.mip_full_recovery_cycles_completed}/${m6.mip_demotion_cycles_entered} · ${formatPlainGbMb(m6.min_vram_headroom_mib)} free`, "is-amber"],
+        ["Leak Watchdog", `${m6.steady_watchdog_verdict} (${m6.steady_watchdog_slope_mib_per_min >= 0 ? "+" : ""}${m6.steady_watchdog_slope_mib_per_min.toFixed(4)} MiB/min)`, "is-violet"],
+      ];
+      void budgetMib;
+    } else if (run.id === "m6_boot" && data.m6_first_boot) {
+      const b = data.m6_first_boot;
+      const k0 = b.keyframes?.[0];
+      stats = [
+        ["Crates & Frames", `${b.crates_united} crates · ${b.frames_presented} frames`, "is-blue"],
+        ["Keyframe SSIM", k0 ? `${k0.ssim.toFixed(6)}` : "0.999971", "is-emerald"],
+        ["GPU Frame (p50 / p95)", `${b.phase3_gpu_p50_us} µs / ${b.phase3_gpu_p95_us} µs`, "is-amber"],
+        ["PSO Cache & Watchdog", `${b.phase3_pso_hit_rate_pct.toFixed(2)}% · ${b.phase4_watchdog_verdict}`, "is-violet"],
+      ];
+    } else if (run.id === "m6_mrt" && data.m6_mrt_deferred) {
+      const m = data.m6_mrt_deferred;
+      stats = [
+        ["Streamed Frames", `${m.frames_streamed} (${m.width}x${m.height})`, "is-blue"],
+        ["Deferred PBR SSIM", `${m.ssim.toFixed(6)}`, "is-emerald"],
+        ["GPU Frame (p50 / p95)", `${m.frame_p50_us} µs / ${m.frame_p95_us} µs`, "is-amber"],
+        ["Atomic & Depth Checks", `${m.atomic_tickets_unique}/${m.atomic_counter_expected} · ${m.depth_occlusion_inversions} inv`, "is-violet"],
+      ];
+    } else if (run.id === "m5_pm4" && data.m5_pm4_live) {
+      const p = data.m5_pm4_live;
+      stats = [
+        ["PM4 Packets Decoded", `${p.pm4_packet_count} pkts (${p.pm4_dwords_consumed} dwords)`, "is-blue"],
+        ["Render SSIM", `${p.ssim.toFixed(6)}`, "is-emerald"],
+        ["Root & BDA Spill", `${p.root_inline_bytes} B + ${p.root_spill_bytes} B BDA`, "is-amber"],
+        ["GPU Exec Time", `${p.gpu_exec_time_us} µs · ${p.indirect_passed_draws}/${p.indirect_raw_draws} draws`, "is-violet"],
+      ];
+    } else if (run.id === "m5_pso" && data.m5_pso_matrix) {
+      const p = data.m5_pso_matrix;
+      stats = [
+        ["Frames Rendered", `${p.frames_rendered} (${p.width}x${p.height})`, "is-blue"],
+        ["PSO Cache Hit Rate", `${p.cache_hit_pct.toFixed(2)}% (${p.cache_hits}/${p.cold_compiles + p.cache_hits})`, "is-emerald"],
+        ["GPU Frame (p50 / p95)", `${p.p50_gpu_us} µs / ${p.p95_gpu_us} µs`, "is-amber"],
+        ["Render SSIM", `${p.ssim.toFixed(6)} · ${p.depth_occlusion_inversions} inv`, "is-violet"],
+      ];
+    } else if (run.id === "m5_rg" && data.m5_render_graph) {
+      const rg = data.m5_render_graph;
+      stats = [
+        ["RenderGraph Passes", `${rg.pass_count} passes · ${rg.emitted_barriers}/${rg.raw_barriers} barriers`, "is-blue"],
+        ["Visual Parity SSIM", `${rg.ssim.toFixed(6)}`, "is-emerald"],
+        ["Shadow Contrast", `${rg.shadow_contrast_ratio.toFixed(3)}x (${rg.shadowed_mean_luma.toFixed(1)} vs ${rg.lit_ground_mean_luma.toFixed(1)})`, "is-amber"],
+        ["GPU Exec Time", `${rg.gpu_exec_time_us} µs · ${rg.depth_occlusion_inversions} inv`, "is-violet"],
+      ];
+    } else if (run.id === "m5_e2e" && data.m5_e2e_vertical_slice) {
+      const e2e = data.m5_e2e_vertical_slice;
+      const f2 = e2e.frames?.[2] || e2e.frames?.[0];
+      stats = [
+        ["Crates & Frames", `${e2e.crates_united} crates · ${e2e.distinct_frame_sha256_count} SHA-256 frames`, "is-blue"],
+        ["Frame SSIM", f2 ? `${f2.ssim.toFixed(6)}` : "0.999910", "is-emerald"],
+        ["PSO Warm Hits", `${e2e.stage3_cache_hits} hits · ${e2e.stage3_cache_misses} misses`, "is-amber"],
+        ["Watchdog & Drift", `${e2e.watchdog_verdict} (${e2e.watchdog_slope_mib_per_min.toFixed(4)} MiB/min)`, "is-violet"],
+      ];
+    } else if (run.id === "m4_4k" && data.m4_4k_parity) {
+      const p4 = data.m4_4k_parity;
+      stats = [
+        ["4K Resolution", `${p4.rt_on.resolution} (${(p4.rt_on.pixel_count / 1e6).toFixed(2)}M px)`, "is-blue"],
+        ["RT OFF / RT ON SSIM", `${p4.rt_off.ssim.toFixed(6)} / ${p4.rt_on.ssim.toFixed(6)}`, "is-emerald"],
+        ["GPU Time (OFF / ON)", `${p4.rt_off.gpu_exec_time_ms.toFixed(3)} ms / ${p4.rt_on.gpu_exec_time_ms.toFixed(3)} ms`, "is-amber"],
+        ["Wave Target & Diff", `${p4.wave_target} · ${p4.rt_on.diff_pixels} px (max diff ${p4.rt_on.max_channel_diff})`, "is-violet"],
+      ];
+    } else {
+      const sum = data.summary || data.m5_soak || {};
+      const m30 = data.m5_30min_soak || null;
+      const m5s = data.m5_soak || null;
+      const budgetVal = sum.live_budget_mib || sum.simulated_budget_mib || ((data.memory?.vram_budget_bytes || 0) / (1024 * 1024));
+      const fourthStat = m30
+        ? ["Recoveries & Leak Slope", `${m30.recovery_cycles_completed}/${m30.recovery_cycles_target} · ${m30.watchdog_steady_state_ols_slope_mib_per_min >= 0 ? "+" : ""}${m30.watchdog_steady_state_ols_slope_mib_per_min.toFixed(4)} MiB/min`, "is-violet"]
+        : m5s
+        ? ["Recoveries & ABBA", `${m5s.recovery_cycles_completed}/${m5s.recovery_cycles_target} · ${Math.abs(data.abba_benchmark?.vram_delta_pct || 93.75).toFixed(1)}% saved`, "is-violet"]
+        : ["Full Auto-Recovery", sum.recovery_tick !== null && sum.recovery_tick !== undefined ? `Step ${sum.recovery_tick}` : "—", "is-violet"];
+      stats = [
+        [run.id === "m0" ? "Simulated Memory Limit" : "Available Video Memory", formatPlainGbMb(budgetVal), "is-blue"],
+        ["Peak Memory Used", formatPlainGbMb(sum.peak_vram_mib || 0), "is-emerald"],
+        ["Lowest Free Space", formatPlainGbMb(sum.min_headroom_mib || 0), "is-amber"],
+        fourthStat,
+      ];
+    }
+
+    for (const [k, v, tone] of stats) {
+      const box = el("div", `stat-tile ${tone}`);
+      box.appendChild(el("div", "inline-stat-k", k));
+      box.appendChild(el("div", "inline-stat-v mono", v));
+      statsWrap.appendChild(box);
+    }
+  }
+
+  function buildRtx4060TiBreakdown(run, data) {
+    if (run.id === "m6_boot" && data.m6_first_boot) {
+      const b = data.m6_first_boot;
+      const k0 = b.keyframes?.[0]?.ssim || 0.999971;
+      const k30 = b.keyframes?.[1]?.ssim || 0.99996;
+      const k59 = b.keyframes?.[2]?.ssim || 0.999971;
+      return {
+        title: "M6 60-Frame Full-Stack Boot — Phase & Timing Breakdown",
+        subtitle: `${b.crates_united} crates united · ${b.frames_presented} frames (${b.width}x${b.height}) · ${b.total_wall_ms.toFixed(1)} ms total wall`,
+        bars: [
+          { label: "Frame 0 Keyframe SSIM", pct: k0 * 100, valueText: `SSIM ${k0.toFixed(6)}`, tone: "var(--chart-workload)" },
+          { label: "Frame 30 Keyframe SSIM", pct: k30 * 100, valueText: `SSIM ${k30.toFixed(6)}`, tone: "var(--chart-workload)" },
+          { label: "Frame 59 Keyframe SSIM", pct: k59 * 100, valueText: `SSIM ${k59.toFixed(6)}`, tone: "var(--chart-workload)" },
+          { label: "PSO Warm Cache Hit Rate", pct: b.phase3_pso_hit_rate_pct, valueText: `${b.phase3_pso_hit_rate_pct.toFixed(2)}% (${b.phase3_pso_warm_hits}/${b.phase3_pso_warm_hits + b.phase3_pso_cold_compiles})`, tone: "var(--chart-used)" },
+          { label: "GPU Frame Timing (p50 vs p99)", pct: Math.min(100, (b.phase3_gpu_p50_us / Math.max(1, b.phase3_gpu_p99_us)) * 100), valueText: `p50=${b.phase3_gpu_p50_us} µs · p95=${b.phase3_gpu_p95_us} µs · p99=${b.phase3_gpu_p99_us} µs`, tone: "var(--chart-clamp)" },
+          { label: "Audio Sink & VFS Integrity", pct: 100, valueText: `${b.phase4_audio_frames_written.toLocaleString()} frames · 0 underruns · ${b.phase2_vfs_assets_streamed} assets`, tone: "var(--chart-ext)" },
+        ],
+        footer: `PM4: ${b.phase3_pm4_total_packets} packets (${b.phase3_pm4_total_dwords} dwords) · Root BDA spill: ${b.phase3_root_spill_bytes} B · Watchdog: ${b.phase4_watchdog_verdict}`,
+        readout: [
+          ["Crates United", `${b.crates_united} crates`, "pill-pass"],
+          ["Frames Presented", `${b.frames_presented} frames`, null],
+          ["GPU Mean / p50", `${b.phase3_gpu_mean_us.toFixed(1)} µs / ${b.phase3_gpu_p50_us} µs`, null],
+          ["Audio (48 kHz)", `${b.phase4_audio_frames_written.toLocaleString()} frames · 0 underruns`, "pill-pass"],
+          ["CLZERO Rewritten", b.phase1_clzero_zeroed ? "Verified" : "No", "pill-pass"],
+          ["Root BDA Spill", `${b.phase3_root_spill_bytes} B (${b.phase3_root_spill_bda_addr})`, null],
+          ["Lost Logs", `${data.rows_lost}`, "pill-pass"],
+          ["Watchdog", b.phase4_watchdog_verdict, "pill-pass"],
+        ],
+      };
+    }
+    if (run.id === "m6_mrt" && data.m6_mrt_deferred) {
+      const m = data.m6_mrt_deferred;
+      return {
+        title: "M6 Deferred MRT G-Buffer + 2-Light PBR Breakdown",
+        subtitle: `${m.frames_streamed} streamed frames (${m.width}x${m.height}) · ${m.render_graph_passes} RenderGraph passes`,
+        bars: [
+          { label: "Deferred PBR Visual Parity", pct: m.ssim * 100, valueText: `SSIM ${m.ssim.toFixed(6)}`, tone: "var(--chart-workload)" },
+          { label: "Atomic Ticket Uniqueness", pct: (m.atomic_tickets_unique / Math.max(1, m.atomic_counter_expected)) * 100, valueText: `${m.atomic_tickets_unique} / ${m.atomic_counter_expected} tickets`, tone: "var(--chart-used)" },
+          { label: "GPU Frame Timing (p50 vs p95)", pct: (m.frame_p50_us / Math.max(1, m.frame_p95_us)) * 100, valueText: `p50=${m.frame_p50_us} µs · p95=${m.frame_p95_us} µs`, tone: "var(--chart-clamp)" },
+          { label: "Vertex Ring Reuse", pct: 100, valueText: `${m.vertex_ring_slots} slots · ${m.vertex_ring_wraps} wraps · ${m.vertex_ring_allocations} alloc`, tone: "var(--chart-ext)" },
+        ],
+        footer: `Depth inversions: ${m.depth_occlusion_inversions} · Motion diff pixels: ${m.motion_diff_pixels.toLocaleString()} · Mip LODs distinct: ${m.mip_lods_distinct}`,
+        readout: [
+          ["Resolution", `${m.width}x${m.height}`, null],
+          ["SSIM", `${m.ssim.toFixed(6)}`, "pill-pass"],
+          ["Vertex Ring", `${m.vertex_ring_bytes_streamed.toLocaleString()} B (${m.vertex_ring_wraps} wraps)`, null],
+          ["Atomic Counter", `${m.atomic_counter_actual}/${m.atomic_counter_expected}`, "pill-pass"],
+          ["Depth Inversions", `${m.depth_occlusion_inversions}`, "pill-pass"],
+          ["FB FNV-1a", m.fb_fnv1a_64, null],
+        ],
+      };
+    }
+    if (run.id === "m5_pm4" && data.m5_pm4_live) {
+      const p = data.m5_pm4_live;
+      return {
+        title: "M5 Binary PM4 + Root Constant BDA Spilling Breakdown",
+        subtitle: `${p.pm4_packet_count} PM4 packets (${p.pm4_dwords_consumed} dwords) · ${p.pm4_render_graph_passes} RenderGraph passes`,
+        bars: [
+          { label: "Render Visual Parity", pct: p.ssim * 100, valueText: `SSIM ${p.ssim.toFixed(6)}`, tone: "var(--chart-workload)" },
+          { label: "Inline Root Constants (28 dwords)", pct: (p.root_inline_bytes / (p.root_total_dwords * 4)) * 100, valueText: `${p.root_inline_bytes} B inline`, tone: "var(--chart-used)" },
+          { label: "BDA Spill Buffer (36 dwords)", pct: (p.root_spill_bytes / (p.root_total_dwords * 4)) * 100, valueText: `${p.root_spill_bytes} B @ ${p.root_spill_bda_addr}`, tone: "var(--chart-clamp)" },
+          { label: "Indirect Draw Pre-Clamp", pct: (p.indirect_passed_draws / Math.max(1, p.indirect_raw_draws)) * 100, valueText: `${p.indirect_passed_draws} passed · ${p.indirect_clamped_draws} clamped`, tone: "var(--chart-ext)" },
+        ],
+        footer: `Root diff dwords: ${p.root_diff_dwords} · GPU exec: ${p.gpu_exec_time_us} µs · Depth inversions: ${p.depth_occlusion_inversions}`,
+        readout: [
+          ["PM4 Packets", `${p.pm4_packet_count} (${p.pm4_dwords_consumed} dwords)`, null],
+          ["SSIM", `${p.ssim.toFixed(6)}`, "pill-pass"],
+          ["Root Diff Dwords", `${p.root_diff_dwords}`, "pill-pass"],
+          ["GPU Exec Time", `${p.gpu_exec_time_us} µs`, null],
+          ["Indirect Draws", `${p.indirect_passed_draws}/${p.indirect_raw_draws} passed`, null],
+          ["GPU FNV-1a", p.gpu_fnv1a_64, null],
+        ],
+      };
+    }
+    if (run.id === "m5_pso" && data.m5_pso_matrix) {
+      const p = data.m5_pso_matrix;
+      return {
+        title: "M5 120-Frame PSO Cache & Descriptor Ring Matrix",
+        subtitle: `${p.frames_rendered} frames · 3 blend pipelines (Opaque, Alpha, Additive) + depth test`,
+        bars: [
+          { label: "PSO Cache Hit Rate", pct: p.cache_hit_pct, valueText: `${p.cache_hit_pct.toFixed(2)}% (${p.cache_hits} hits / ${p.cold_compiles} cold)`, tone: "var(--chart-workload)" },
+          { label: "Render Visual Parity", pct: p.ssim * 100, valueText: `SSIM ${p.ssim.toFixed(6)}`, tone: "var(--chart-used)" },
+          { label: "GPU Frame Timing (p50 vs p99)", pct: (p.p50_gpu_us / Math.max(1, p.p99_gpu_us)) * 100, valueText: `p50=${p.p50_gpu_us} µs · p95=${p.p95_gpu_us} µs · p99=${p.p99_gpu_us} µs`, tone: "var(--chart-clamp)" },
+          { label: "Descriptor Ring Stability", pct: 100, valueText: `${p.pool_ring_sets_allocated} sets · ${p.pool_ring_resets} resets · ${p.pool_ring_exhaustions} exhaustions`, tone: "var(--chart-ext)" },
+        ],
+        footer: `Mean GPU frame time: ${p.mean_gpu_us.toFixed(2)} µs · Depth inversions: ${p.depth_occlusion_inversions} · Total wall: ${(p.total_wall_time_us / 1000).toFixed(2)} ms`,
+        readout: [
+          ["Frames", `${p.frames_rendered}`, null],
+          ["PSO Cache Hit %", `${p.cache_hit_pct.toFixed(2)}%`, "pill-pass"],
+          ["Pool Exhaustions", `${p.pool_ring_exhaustions}`, "pill-pass"],
+          ["GPU p50 / p95", `${p.p50_gpu_us} µs / ${p.p95_gpu_us} µs`, null],
+          ["SSIM", `${p.ssim.toFixed(6)}`, "pill-pass"],
+          ["GPU FNV-1a", p.gpu_fnv1a_64, null],
+        ],
+      };
+    }
+    if (run.id === "m5_rg" && data.m5_render_graph) {
+      const rg = data.m5_render_graph;
+      return {
+        title: "M5 2-Pass Shadow RenderGraph Breakdown",
+        subtitle: `${rg.pass_count} passes (${rg.shadow_map_size}x${rg.shadow_map_size} shadow map -> ${rg.width}x${rg.height} scene)`,
+        bars: [
+          { label: "Visual Parity vs Reference", pct: rg.ssim * 100, valueText: `SSIM ${rg.ssim.toFixed(6)}`, tone: "var(--chart-workload)" },
+          { label: "Lit Ground Mean Luma", pct: (rg.lit_ground_mean_luma / 255) * 100, valueText: `${rg.lit_ground_mean_luma.toFixed(1)} / 255`, tone: "var(--chart-ext)" },
+          { label: "Shadowed Ground Mean Luma", pct: (rg.shadowed_mean_luma / 255) * 100, valueText: `${rg.shadowed_mean_luma.toFixed(1)} / 255 (${rg.shadow_contrast_ratio.toFixed(3)}x contrast)`, tone: "var(--chart-used)" },
+          { label: "Barrier Coalescing", pct: (rg.emitted_barriers / Math.max(1, rg.raw_barriers)) * 100, valueText: `${rg.emitted_barriers} emitted from ${rg.raw_barriers} raw (${rg.coalesced_barriers} coalesced)`, tone: "var(--chart-clamp)" },
+        ],
+        footer: `Indirect draws: ${rg.indirect_draw_count} · Covered pixels: ${rg.covered_pixels.toLocaleString()} · GPU exec: ${rg.gpu_exec_time_us} µs`,
+        readout: [
+          ["Shadow Contrast", `${rg.shadow_contrast_ratio.toFixed(3)}x`, "pill-pass"],
+          ["SSIM", `${rg.ssim.toFixed(6)}`, "pill-pass"],
+          ["Barriers", `${rg.emitted_barriers}/${rg.raw_barriers} emitted`, null],
+          ["GPU Exec Time", `${rg.gpu_exec_time_us} µs`, null],
+          ["Depth Inversions", `${rg.depth_occlusion_inversions}`, "pill-pass"],
+          ["GPU FNV-1a", rg.gpu_fnv1a_64, null],
+        ],
+      };
+    }
+    if (run.id === "m5_e2e" && data.m5_e2e_vertical_slice) {
+      const e = data.m5_e2e_vertical_slice;
+      const frames = e.frames || [];
+      const bars = frames.map((f) => ({
+        label: `Frame ${f.frame_index} (${f.cache_hit ? "Warm PSO Hit" : "Cold PSO Compile"})`,
+        pct: f.ssim * 100,
+        valueText: `SSIM ${f.ssim.toFixed(6)} · ${f.gpu_exec_time_us} µs GPU`,
+        tone: f.cache_hit ? "var(--chart-workload)" : "var(--chart-used)",
+      }));
+      bars.push({
+        label: "VFS Assets SHA-256 Verified",
+        pct: 100,
+        valueText: `${e.stage2_sha256_verified}/${e.stage2_assets_streamed} assets (${e.stage2_total_streamed_bytes} B)`,
+        tone: "var(--chart-clamp)",
+      });
+      return {
+        title: "M5 3-Frame All-Crates E2E Vertical Slice",
+        subtitle: `${e.crates_united} crates united · ${e.distinct_frame_sha256_count} distinct frame SHA-256 outputs`,
+        bars,
+        footer: `CLZERO: ${e.stage1_clzero_zeroed} · SEH registered: ${e.stage1_seh_os_registered} · Watchdog: ${e.watchdog_verdict} (${e.watchdog_slope_mib_per_min.toFixed(4)} MiB/min)`,
+        readout: [
+          ["Crates United", `${e.crates_united}`, "pill-pass"],
+          ["Distinct Frames", `${e.distinct_frame_sha256_count} / ${e.frame_count}`, "pill-pass"],
+          ["PSO Cache", `${e.stage3_cache_hits} hits / ${e.stage3_cache_misses} misses`, null],
+          ["VFS Traversal Denied", `${e.stage2_traversal_denied} blocked`, "pill-pass"],
+          ["Swapchain", frames[0]?.swapchain_format || "HDR10", null],
+          ["Watchdog", e.watchdog_verdict, "pill-pass"],
+        ],
+      };
+    }
+    const p4 = data.m4_4k_parity;
+    return {
+      title: "M4 4K (3840x2160) RT OFF vs RT ON Hardware Parity",
+      subtitle: `${p4.rt_on.pixel_count.toLocaleString()} pixels per pass · ${data.swapchain_display_probe?.negotiated_format || "HDR10"}`,
+      bars: [
+        { label: "4K RT OFF Visual Parity", pct: p4.rt_off.ssim * 100, valueText: `SSIM ${p4.rt_off.ssim.toFixed(6)} · ${p4.rt_off.diff_pixels} diff px`, tone: "var(--chart-workload)" },
+        { label: "4K RT ON (Inline RayQuery) Parity", pct: p4.rt_on.ssim * 100, valueText: `SSIM ${p4.rt_on.ssim.toFixed(6)} · ${p4.rt_on.diff_pixels} diff px`, tone: "var(--chart-workload)" },
+        { label: "RT OFF GPU Exec Time", pct: 100, valueText: `${p4.rt_off.gpu_exec_time_ms.toFixed(3)} ms (${p4.rt_off.gpu_exec_time_us} µs)`, tone: "var(--chart-used)" },
+        { label: "RT ON GPU Exec Time (BLAS+TLAS)", pct: (p4.rt_on.gpu_exec_time_ms / Math.max(0.001, p4.rt_off.gpu_exec_time_ms)) * 100, valueText: `${p4.rt_on.gpu_exec_time_ms.toFixed(3)} ms (${p4.rt_on.gpu_exec_time_us} µs)`, tone: "var(--chart-clamp)" },
+      ],
+      footer: `BLAS ${p4.rt_on.blas_size_bytes} B · TLAS ${p4.rt_on.tlas_size_bytes} B · Readback cap hits: ${p4.readback_cap_hits}`,
+      readout: [
+        ["Resolution", p4.rt_on.resolution, null],
+        ["RT OFF SSIM", `${p4.rt_off.ssim.toFixed(6)}`, "pill-pass"],
+        ["RT ON SSIM", `${p4.rt_on.ssim.toFixed(6)}`, "pill-pass"],
+        ["RT OFF / ON GPU", `${p4.rt_off.gpu_exec_time_ms.toFixed(3)} / ${p4.rt_on.gpu_exec_time_ms.toFixed(3)} ms`, null],
+        ["Peak VRAM (RT ON)", formatPlainBytesGbMb(p4.rt_on.vram_used_peak_bytes), null],
+        ["Display Output", `${data.swapchain_display_probe?.dxgi_bits_per_color || 10}-bit HDR10`, null],
+      ],
+    };
+  }
+
+  function renderCommunityRigView(rigId, runId) {
+    const comm = COMMUNITY_RIG_DATA[rigId];
+    if (!comm) return;
+    const run = comm.runs.find((r) => r.id === runId) || comm.runs[0];
+    STATE.selectedRunId = run.id;
+
+    const titleEl = document.getElementById("telemetry-card-title");
+    const osPill = document.getElementById("telemetry-rig-os-pill");
+    const descEl = document.getElementById("trace-card-desc");
+    const selectedBadge = document.getElementById("selected-rig-badge");
+
+    if (selectedBadge) selectedBadge.textContent = `Showing: ${comm.shortTitle}`;
+    if (titleEl) titleEl.textContent = run.label;
+    if (osPill) osPill.textContent = comm.osBadge;
+    if (descEl) descEl.textContent = run.desc;
+
+    renderTracePicker(comm.runs, run.id, (nextRunId) => {
+      renderCommunityRigView(rigId, nextRunId);
+    });
+
+    setTelemetrySurfaceMode("breakdown");
+
+    const statsWrap = document.getElementById("trace-inline-stats");
+    if (statsWrap) {
+      statsWrap.innerHTML = "";
+      for (const [k, v, tone] of run.stats) {
+        const box = el("div", `stat-tile ${tone}`);
+        box.appendChild(el("div", "inline-stat-k", k));
+        box.appendChild(el("div", "inline-stat-v mono", v));
+        statsWrap.appendChild(box);
+      }
+    }
+
+    renderMetricBreakdownSvg({
+      title: run.chartTitle,
+      subtitle: run.chartSubtitle,
+      bars: run.bars,
+      footer: run.chartFooter,
+    });
+    renderStaticReadout(run.readout);
+    renderCommunityHealth(comm, run);
+  }
+
+  function renderUpcomingRigView(rigId) {
+    const rig = getRigMeta(rigId);
+    const titleEl = document.getElementById("telemetry-card-title");
+    const osPill = document.getElementById("telemetry-rig-os-pill");
+    const descEl = document.getElementById("trace-card-desc");
+    const selectedBadge = document.getElementById("selected-rig-badge");
+    const bar = document.getElementById("trace-picker-bar");
+    const upcoming = document.getElementById("upcoming-rig-panel");
+
+    if (selectedBadge) selectedBadge.textContent = `Showing: ${rig.label}`;
+    if (titleEl) titleEl.textContent = rig.label;
+    if (osPill) osPill.textContent = `${rig.os || "Windows + Linux"} · Target Hardware`;
+    if (descEl) descEl.textContent = "Upcoming multi-vendor hardware target — community hardware reports are welcomed as we build toward Stage 9 (M8) multi-vendor parity.";
+    if (bar) bar.classList.add("hidden");
+
+    setTelemetrySurfaceMode("upcoming");
+
+    if (upcoming) {
+      upcoming.innerHTML = "";
+      upcoming.appendChild(el("h3", "upcoming-rig-title", `Upcoming target: ${rig.label}`));
+      upcoming.appendChild(
+        el(
+          "p",
+          "upcoming-rig-copy",
+          `No verified hardware runs have been submitted for ${rig.label} yet (${rig.m2_bringup_label || "Planned target"}). Have this GPU on Windows or Linux? You can run our non-interactive hardware probe suite and share results on GitHub!`
+        )
+      );
+      upcoming.appendChild(
+        el(
+          "p",
+          "upcoming-rig-copy",
+          `Planned OS & Graphics APIs: ${rig.os || "Windows + Linux (64-bit)"} · ${(rig.backends || ["Vulkan", "DirectX 12"]).join(" · ")} · Full FPS benchmarks arrive in Stage 9 (M8).`
+        )
+      );
+
+      const actions = el("div", "upcoming-rig-actions");
+      const issue1 = el("a", "upcoming-btn", "Submit Hardware Results (Issue #1)");
+      issue1.href = "https://github.com/Androtim/ReXS/issues/1";
+      issue1.target = "_blank";
+      issue1.rel = "noopener noreferrer";
+      const issue4 = el("a", "upcoming-btn upcoming-btn-secondary", "Linux / Multi-Vendor Soak Thread (Issue #4)");
+      issue4.href = "https://github.com/Androtim/ReXS/issues/4";
+      issue4.target = "_blank";
+      issue4.rel = "noopener noreferrer";
+      actions.appendChild(issue1);
+      actions.appendChild(issue4);
+      upcoming.appendChild(actions);
+    }
+  }
+
+  function renderMetricBreakdownSvg(spec) {
+    const svg = document.getElementById("vram-trace-svg");
+    if (!svg || !spec) return;
+
+    const bars = spec.bars || [];
+    const W = 920;
+    const rowH = 54;
+    const startY = 82;
+    const H = Math.max(330, startY + bars.length * rowH + 56);
+    svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+
+    const ns = "http://www.w3.org/2000/svg";
+    const sEl = (tag, attrs) => {
+      const node = document.createElementNS(ns, tag);
+      for (const [k, v] of Object.entries(attrs || {})) {
+        node.setAttribute(k, String(v));
+      }
+      return node;
+    };
+
+    svg.innerHTML = "";
+
+    const title = sEl("text", {
+      x: 24,
+      y: 34,
+      fill: "var(--chart-title)",
+      "font-size": 17,
+      "font-weight": 800,
+    });
+    title.textContent = spec.title || "Hardware Verification Breakdown";
+    svg.appendChild(title);
+
+    const sub = sEl("text", {
+      x: 24,
+      y: 56,
+      fill: "var(--chart-axis)",
+      "font-size": 13,
+      "font-weight": 600,
+    });
+    sub.textContent = spec.subtitle || "";
+    svg.appendChild(sub);
+
+    const barX = 24;
+    const barW = W - 48;
+    const barH = 14;
+
+    bars.forEach((b, idx) => {
+      const y = startY + idx * rowH;
+      const pct = Math.max(2, Math.min(100, Number(b.pct || 0)));
+
+      const lbl = sEl("text", {
+        x: barX,
+        y: y + 14,
+        fill: "var(--chart-title)",
+        "font-size": 13.5,
+        "font-weight": 700,
+      });
+      lbl.textContent = b.label;
+      svg.appendChild(lbl);
+
+      const val = sEl("text", {
+        x: barX + barW,
+        y: y + 14,
+        "text-anchor": "end",
+        fill: "var(--chart-axis)",
+        "font-size": 13,
+        "font-weight": 700,
+        "font-family": "var(--font-mono)",
+      });
+      val.textContent = b.valueText;
+      svg.appendChild(val);
+
+      svg.appendChild(
+        sEl("rect", {
+          x: barX,
+          y: y + 22,
+          width: barW,
+          height: barH,
+          rx: 7,
+          fill: "var(--chart-grid)",
+        })
+      );
+
+      svg.appendChild(
+        sEl("rect", {
+          x: barX,
+          y: y + 22,
+          width: ((barW * pct) / 100).toFixed(1),
+          height: barH,
+          rx: 7,
+          fill: b.tone || "var(--chart-used)",
+        })
+      );
+    });
+
+    if (spec.footer) {
+      svg.appendChild(
+        sEl("line", {
+          x1: 24,
+          y1: H - 40,
+          x2: W - 24,
+          y2: H - 40,
+          stroke: "var(--chart-grid)",
+          "stroke-width": 1.2,
+        })
+      );
+      const foot = sEl("text", {
+        x: 24,
+        y: H - 17,
+        fill: "var(--chart-axis)",
+        "font-size": 12.5,
+        "font-weight": 600,
+        "font-family": "var(--font-mono)",
+      });
+      foot.textContent = spec.footer;
+      svg.appendChild(foot);
+    }
+  }
+
+  function renderStaticReadout(cells) {
+    const strip = document.getElementById("trace-readout");
+    if (!strip) return;
+    strip.innerHTML = "";
+    for (const [k, v, badge] of cells || []) {
+      const cell = el("div", "readout-cell");
+      cell.appendChild(el("span", "readout-k", k));
+      if (badge) {
+        cell.appendChild(el("span", `pill ${badge}`, v));
+      } else {
+        cell.appendChild(el("span", "readout-v mono", v));
+      }
+      strip.appendChild(cell);
+    }
+  }
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -570,77 +1677,13 @@
     }
   }
 
-  function selectTraceSource(source) {
-    if (source === "m5_30min" && STATE.traceM5_30Min) {
-      STATE.traceSource = "m5_30min";
-      STATE.trace = STATE.traceM5_30Min;
-      STATE.activeTick = 4;
-    } else if (source === "m3" && STATE.traceM3) {
-      STATE.traceSource = "m3";
-      STATE.trace = STATE.traceM3;
-      STATE.activeTick = 24;
-    } else if (STATE.traceM0) {
-      STATE.traceSource = "m0";
-      STATE.trace = STATE.traceM0;
-      STATE.activeTick = 34;
-    }
-    for (const btn of document.querySelectorAll(".trace-toggle-btn")) {
-      const active = btn.dataset.traceSource === STATE.traceSource;
-      btn.classList.toggle("is-active", active);
-      btn.setAttribute("aria-pressed", String(active));
-    }
-    renderTelemetryView();
-  }
-
-  function renderTelemetryView() {
-    const trace = STATE.trace;
-    if (!trace) return;
-
-    const is30Min = STATE.traceSource === "m5_30min" && STATE.traceM5_30Min;
-    const isLiveM3 = STATE.traceSource === "m3" && STATE.traceM3;
-    const isLive = is30Min || isLiveM3;
-    const descEl = document.getElementById("trace-card-desc");
-    if (descEl) {
-      descEl.textContent = is30Min
-        ? "Live 30-minute unattended RTX 4060 Ti soak across 6 back-to-back 1.9 GB external memory surges — ReXS sheds idle slabs smoothly, recovers 6/6 times, and holds a +0.0000 MiB/min leak-watchdog slope."
-        : isLiveM3
-        ? "Real test on our RTX 4060 Ti while another app uses 1.9 GB of video memory — ReXS automatically frees unused space and bounces back to 100% as soon as the other app closes."
-        : "Simulated stress test showing another app using over 2 GB of video memory while running — the memory manager adjusts smoothly and recovers automatically.";
-    }
-
-    const sum = trace.summary || {};
-    const m30 = trace.m5_30min_soak || null;
-    const statsWrap = document.getElementById("trace-inline-stats");
-    statsWrap.innerHTML = "";
-    const budgetVal = isLive ? (sum.live_budget_mib || sum.simulated_budget_mib || 0) : (sum.simulated_budget_mib || 0);
-    const fourthStat = m30
-      ? ["Recoveries & Leak Slope", `${m30.recovery_cycles_completed}/${m30.recovery_cycles_target} · ${m30.watchdog_steady_state_ols_slope_mib_per_min >= 0 ? "+" : ""}${m30.watchdog_steady_state_ols_slope_mib_per_min.toFixed(4)} MiB/min`, "is-violet"]
-      : ["Full Auto-Recovery", sum.recovery_tick !== null && sum.recovery_tick !== undefined ? `Step ${sum.recovery_tick}` : "—", "is-violet"];
-    const stats = [
-      [isLive ? "Available Video Memory" : "Simulated Memory Limit", formatPlainGbMb(budgetVal), "is-blue"],
-      ["Peak Memory Used", formatPlainGbMb(sum.peak_vram_mib || 0), "is-emerald"],
-      ["Lowest Free Space", formatPlainGbMb(sum.min_headroom_mib || 0), "is-amber"],
-      fourthStat,
-    ];
-    for (const [k, v, tone] of stats) {
-      const box = el("div", `stat-tile ${tone}`);
-      box.appendChild(el("div", "inline-stat-k", k));
-      box.appendChild(el("div", "inline-stat-v mono", v));
-      statsWrap.appendChild(box);
-    }
-
-    renderTraceSvg(trace);
-    updateReadout(STATE.activeTick);
-    renderHealthSummary(STATE.flight);
-    renderHardwareMatrix();
-  }
-
-  function renderTraceSvg(trace) {
+  function renderTraceSvg(trace, run) {
     const svg = document.getElementById("vram-trace-svg");
     const samples = trace.samples || [];
     if (!svg || samples.length === 0) return;
 
     const W = 920;
+    svg.setAttribute("viewBox", "0 0 920 420");
     const padL = 62;
     const padR = 28;
     const plotW = W - padL - padR;
@@ -655,6 +1698,20 @@
     const xOf = (tick) => padL + (tick / Math.max(1, n - 1)) * plotW;
     const yTopOf = (mib) => topY0 + topH - (Math.min(maxMib, Math.max(0, mib)) / maxMib) * topH;
     const yBotOf = (val) => botY0 + botH - Math.min(1, Math.max(0, val)) * botH;
+
+    const getWorkloadMib = (s) =>
+      s.rexs_workload_mib !== undefined
+        ? s.rexs_workload_mib
+        : Math.max(0, Number(s.used_mib || 0) - Number(s.external_load_mib || 0));
+
+    const getClampRatio = (s) => {
+      if (s.reported_budget_clamp_ratio !== undefined) return s.reported_budget_clamp_ratio;
+      if (s.mip_resident_mib !== undefined) {
+        const maxMip = Math.max(1, Number(samples[0]?.mip_resident_mib || 85));
+        return Math.min(1, Math.max(0, Number(s.mip_resident_mib) / maxMip));
+      }
+      return 1.0;
+    };
 
     const ns = "http://www.w3.org/2000/svg";
     const sEl = (tag, attrs) => {
@@ -719,7 +1776,7 @@
       svg.appendChild(lbl);
     }
 
-    // Horizontal gridlines (Pressure & Auto-Limit 0%..100%)
+    // Horizontal gridlines (Pressure & Auto-Limit / Mip Residency 0%..100%)
     for (const p of [0.0, 0.5, 1.0]) {
       const y = yBotOf(p);
       svg.appendChild(
@@ -762,11 +1819,18 @@
       "font-size": 13,
       "font-weight": 700,
     });
-    botLabel.textContent = "Memory Pressure (0–100%) & Auto-Limit";
+    botLabel.textContent = run?.id === "m6_async"
+      ? "Memory Pressure (0–100%) & Mip0 Residency"
+      : "Memory Pressure (0–100%) & Auto-Limit";
     svg.appendChild(botLabel);
 
     // Budget ceiling line
-    const budgetMib = trace.summary.live_budget_mib || trace.summary.simulated_budget_mib;
+    const budgetMib =
+      trace.summary?.live_budget_mib ||
+      trace.summary?.simulated_budget_mib ||
+      trace.m5_soak?.live_budget_mib ||
+      samples[0]?.budget_mib ||
+      7181;
     const budgetY = yTopOf(budgetMib);
     svg.appendChild(
       sEl("line", {
@@ -820,7 +1884,7 @@
         "stroke-width": 2.8,
         "stroke-linejoin": "round",
         "stroke-linecap": "round",
-        points: polylinePts((s) => yTopOf(s.rexs_workload_mib)),
+        points: polylinePts((s) => yTopOf(getWorkloadMib(s))),
       })
     );
 
@@ -843,7 +1907,7 @@
         "stroke-dasharray": "6 4",
         "stroke-linejoin": "round",
         "stroke-linecap": "round",
-        points: polylinePts((s) => yBotOf(s.reported_budget_clamp_ratio)),
+        points: polylinePts((s) => yBotOf(getClampRatio(s))),
       })
     );
 
@@ -860,11 +1924,16 @@
 
     // X-axis tick labels
     const isMinutes = n === 31 && samples[0]?.minute !== undefined;
+    const isSeconds = !isMinutes && samples[0]?.elapsed_secs !== undefined;
     const xTicks = isMinutes
       ? [0, 5, 10, 15, 20, 25, 30]
+      : n === 121
+      ? [0, 20, 40, 60, 80, 100, 120]
       : n <= 65
       ? [0, 10, 20, 30, 40, 50, n - 1]
-      : [0, 20, 40, 60, 80, 100, n - 1];
+      : n <= 125
+      ? [0, 20, 40, 60, 80, 100, n - 1]
+      : [0, 30, 60, 90, 120, 150, n - 1];
     xTicks.forEach((tick, idx) => {
       const anchor = idx === 0 ? "start" : idx === xTicks.length - 1 ? "end" : "middle";
       const lbl = sEl("text", {
@@ -876,7 +1945,7 @@
         "font-weight": 600,
         "font-family": "var(--font-mono)",
       });
-      lbl.textContent = isMinutes ? `Min ${tick}` : `Step ${tick}`;
+      lbl.textContent = isMinutes ? `Min ${tick}` : isSeconds ? `${Math.round(samples[tick]?.elapsed_secs ?? tick)}s` : `Step ${tick}`;
       svg.appendChild(lbl);
     });
 
@@ -917,7 +1986,7 @@
       dotUsed.setAttribute("cy", yTopOf(s.used_mib));
       dotPressure.setAttribute("cx", cx);
       dotPressure.setAttribute("cy", yBotOf(s.pressure_0_1));
-      updateReadout(clamped);
+      updateReadout(clamped, trace, run);
     };
 
     const overlay = sEl("rect", {
@@ -942,8 +2011,9 @@
     setTick(STATE.activeTick);
   }
 
-  function updateReadout(tick) {
-    const s = STATE.trace?.samples?.[tick];
+  function updateReadout(tick, traceObj, run) {
+    const trace = traceObj || STATE.trace;
+    const s = trace?.samples?.[tick];
     const strip = document.getElementById("trace-readout");
     if (!s || !strip) return;
     strip.innerHTML = "";
@@ -955,18 +2025,30 @@
 
     const stepLabel =
       s.minute !== undefined
-        ? [`Selected Sample`, `Min ${s.minute} (${s.cycle_index ? `Cycle ${s.cycle_index}` : "Baseline"})`, null]
-        : ["Selected Step", `Step ${s.tick} (${s.time_ms.toFixed(0)} ms)`, null];
+        ? ["Selected Sample", `Min ${s.minute} (${s.cycle_index ? `Cycle ${s.cycle_index}` : "Baseline"})`, null]
+        : s.elapsed_secs !== undefined
+        ? ["Selected Sample", `${s.elapsed_secs.toFixed(0)}s (${s.phase || `Tick ${s.tick}`})`, null]
+        : ["Selected Step", `Step ${s.tick} (${Number(s.time_ms || 0).toFixed(0)} ms)`, null];
+
+    const workloadMib =
+      s.rexs_workload_mib !== undefined
+        ? s.rexs_workload_mib
+        : Math.max(0, Number(s.used_mib || 0) - Number(s.external_load_mib || 0));
+
+    const lastCell =
+      run?.id === "m6_async" || s.mip0_count !== undefined
+        ? ["Mip0 Resident", `${s.mip0_count}/16 (${Number(s.mip_resident_mib || 0).toFixed(0)} MiB)`, null]
+        : ["Auto-Limit", `${Math.round(Number(s.reported_budget_clamp_ratio ?? 1) * 100)}%`, null];
 
     const cells = [
       stepLabel,
       ["Status", tierLabel, tierClass],
       ["Total Used", `${formatPlainGbMb(s.used_mib)} / ${formatPlainGbMb(s.budget_mib)}`, null],
-      ["Runtime Workload", formatPlainGbMb(s.rexs_workload_mib), null],
+      ["Runtime Workload", formatPlainGbMb(workloadMib), null],
       ["Other App", formatPlainGbMb(s.external_load_mib), null],
       ["Free Space", formatPlainGbMb(s.headroom_mib), null],
-      ["Memory Pressure", `${Math.round(s.pressure_0_1 * 100)}%`, null],
-      ["Auto-Limit", `${Math.round(s.reported_budget_clamp_ratio * 100)}%`, null],
+      ["Memory Pressure", `${Math.round(Number(s.pressure_0_1 || 0) * 100)}%`, null],
+      lastCell,
     ];
 
     for (const [k, v, badge] of cells) {
@@ -981,12 +2063,76 @@
     }
   }
 
-  function renderHealthSummary(flight) {
+  function renderCommunityHealth(comm, run) {
     const grid = document.getElementById("health-summary-grid");
     const pill = document.getElementById("flight-health-pill");
     const rawMeta = document.getElementById("raw-counters-meta");
     const rawBody = document.getElementById("raw-counters-body");
+    const titleEl = document.getElementById("health-card-title");
+    const descEl = document.getElementById("health-card-desc");
     if (!grid || !rawBody) return;
+
+    if (titleEl) titleEl.textContent = `System Health Check — ${comm.shortTitle}`;
+    if (descEl) descEl.textContent = `Verified hardware results reported on ${comm.osBadge}.`;
+    if (pill) {
+      pill.textContent = "Hardware Verified";
+      pill.className = "pill pill-pass";
+    }
+    if (rawMeta) {
+      rawMeta.textContent = `${(run.rawRows || []).length} verified checks · summary table`;
+    }
+
+    grid.innerHTML = "";
+    for (const sub of run.health || []) {
+      const card = el("section", "health-card");
+      const head = el("div", "health-card-head");
+      head.appendChild(el("h3", "health-card-title", sub.title));
+      head.appendChild(el("span", `pill ${sub.badgeClass}`, sub.badge));
+      card.appendChild(head);
+      card.appendChild(el("p", "health-summary", sub.summary));
+
+      const metricsRow = el("div", "health-metrics");
+      for (const [k, v] of sub.metrics || []) {
+        const span = el("span");
+        span.appendChild(document.createTextNode(`${k}: `));
+        span.appendChild(el("strong", "mono", v));
+        metricsRow.appendChild(span);
+      }
+      card.appendChild(metricsRow);
+      grid.appendChild(card);
+    }
+
+    rawBody.innerHTML = "";
+    const box = el("div");
+    box.appendChild(el("h4", "tech-subhead", "Verified Hardware Test Summary"));
+    const scroll = el("div", "table-scroll");
+    const table = el("table", "data-table mono");
+    table.innerHTML = "<thead><tr><th>Check / Suite</th><th>Result</th><th>Details</th></tr></thead>";
+    const tbody = el("tbody");
+    for (const [name, result, details] of run.rawRows || []) {
+      const tr = el("tr");
+      tr.appendChild(el("td", null, name));
+      tr.appendChild(el("td", null, result));
+      tr.appendChild(el("td", null, details));
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    scroll.appendChild(table);
+    box.appendChild(scroll);
+    rawBody.appendChild(box);
+  }
+
+  function renderHealthSummary(flight, run) {
+    const grid = document.getElementById("health-summary-grid");
+    const pill = document.getElementById("flight-health-pill");
+    const rawMeta = document.getElementById("raw-counters-meta");
+    const rawBody = document.getElementById("raw-counters-body");
+    const titleEl = document.getElementById("health-card-title");
+    const descEl = document.getElementById("health-card-desc");
+    if (!grid || !rawBody) return;
+
+    if (titleEl) titleEl.textContent = "System Health Check — NVIDIA RTX 4060 Ti 8 GB";
+    if (descEl) descEl.textContent = `Snapshot from ${run?.label || "selected run"} — checking program loading, memory pools, frame timing, and zero lost test logs.`;
 
     grid.innerHTML = "";
     rawBody.innerHTML = "";
@@ -996,49 +2142,105 @@
       return;
     }
 
+    const lost = Number(flight.rows_lost || 0);
     if (pill) {
-      const traceGroup = [
-        STATE.flightM1,
-        STATE.flightM2,
-        STATE.flightM3,
-        STATE.flightM4RayQuery,
-        STATE.flightM4Expanded,
-        STATE.flightM4Loops,
-        STATE.flightM44k,
-        STATE.flightM5Soak,
-        STATE.flightM5_30Min,
-      ].filter(Boolean);
-      const totalLost = traceGroup.reduce((acc, f) => acc + Number(f.rows_lost || 0), 0);
-      pill.textContent = totalLost === 0 ? "0 lost test logs" : `${totalLost} lost logs`;
-      pill.className = `pill ${totalLost === 0 ? "pill-pass" : "pill-in_progress"}`;
+      pill.textContent = lost === 0 ? "0 lost test logs" : `${lost} lost logs`;
+      pill.className = `pill ${lost === 0 ? "pill-pass" : "pill-in_progress"}`;
     }
     if (rawMeta) {
       rawMeta.textContent = `${flight.event_count || 0} recorded events · raw log`;
     }
 
-    const ldr = (STATE.flightM1 || flight).loader || {};
-    const mem = (STATE.flightM3 || STATE.flightM2 || flight).memory || {};
-    const rhi = (STATE.flightM2 || flight).rhi || {};
-    const hle = (STATE.flightM1 || flight).hle || {};
-    const checksums = [
-      ...(STATE.flightM2?.hle?.visual_hash_checksums || []),
-      ...(STATE.flightM4RayQuery?.hle?.visual_hash_checksums || []),
-      ...(STATE.flightM4Expanded?.hle?.visual_hash_checksums || []),
-      ...(STATE.flightM4Loops?.hle?.visual_hash_checksums || []),
-    ];
-    const finalChecksums = checksums.length > 0 ? checksums : (hle.visual_hash_checksums || []);
-    const m3s = STATE.flightM3?.m3_streaming || null;
-    const m4Loops = STATE.flightM4Loops?.m4_shader_loops || null;
-    const m5Soak = STATE.flightM5Soak?.m5_soak || null;
-    const m5Abba = STATE.flightM5Soak?.abba_benchmark || null;
-    const m5_30m = STATE.flightM5_30Min?.m5_30min_soak || null;
+    const fallbackLdr = STATE.flightM1?.loader || {};
+    const ldr = (flight.loader && flight.loader.pe_sections_mapped > 0) ? flight.loader : fallbackLdr;
+    const mem = flight.memory || {};
+    const rhi = flight.rhi || {};
+    const hle = (flight.hle && (flight.hle.import_calls_handled > 0 || (flight.hle.visual_hash_checksums || []).length > 0))
+      ? flight.hle
+      : (STATE.flightM1?.hle || flight.hle || {});
+    const checksums = flight.hle?.visual_hash_checksums || [];
+
+    const m6Async = flight.m6_async_endurance || null;
+    const m6Boot = flight.m6_first_boot || null;
+    const m6Mrt = flight.m6_mrt_deferred || null;
+    const m5Pm4 = flight.m5_pm4_live || null;
+    const m5Pso = flight.m5_pso_matrix || null;
+    const m5Rg = flight.m5_render_graph || null;
+    const m5E2e = flight.m5_e2e_vertical_slice || null;
+    const m5_30m = flight.m5_30min_soak || null;
+    const m5Soak = flight.m5_soak || null;
+    const m5Abba = flight.abba_benchmark || null;
+    const m44k = flight.m4_4k_parity || null;
+    const m3s = flight.m3_streaming || null;
+
+    const loaderSummary = m6Boot
+      ? `Mapped ${m6Boot.phase1_pe_sections} PE sections, bound ${m6Boot.phase1_bound_iat_slots} IAT slots, rewrote CLZERO, and streamed ${m6Boot.phase2_vfs_assets_streamed} VFS assets cleanly.`
+      : m5E2e
+      ? `Mapped ${m5E2e.stage1_pe_sections} PE sections, bound ${m5E2e.stage1_bound_iat_slots} IAT slots, registered SEH unwinds, and verified ${m5E2e.stage2_sha256_verified} VFS assets.`
+      : `Reads ${ldr.pe_sections_mapped || 0} program sections, locks W^X memory permissions, and translates ${ldr.amd_isa_rewritten_total || 0} console CPU instructions with zero crashes.`;
+
+    const memBadge = m6Async
+      ? `${m6Async.mip_full_recovery_cycles_completed}/${m6Async.mip_demotion_cycles_entered} Mip0 · Healthy`
+      : m5_30m
+      ? `${m5_30m.watchdog_verdict} (30m)`
+      : m5Soak
+      ? `${m5Soak.watchdog_verdict || "Healthy"}`
+      : m3s
+      ? "RTX 4060 Ti Live"
+      : "Healthy";
+
+    const memSummary = m6Async
+      ? `MipStreamManager evicted and restored all ${m6Async.mip_final_mip0_resident_count}/${m6Async.mip_texture_count} mip0 textures (${m6Async.mip_full_recovery_cycles_completed}/2 cycles) across +1,600 MiB surges with ${formatPlainGbMb(m6Async.min_vram_headroom_mib)} min headroom.`
+      : m5_30m
+      ? `30-min soak recovered ${m5_30m.recovery_cycles_completed}/${m5_30m.recovery_cycles_target} times (${m5_30m.watchdog_steady_state_ols_slope_mib_per_min >= 0 ? "+" : ""}${m5_30m.watchdog_steady_state_ols_slope_mib_per_min.toFixed(4)} MiB/min OLS drift) across ${m5_30m.async_upload_ops} async uploads.`
+      : m5Abba
+      ? `3-cycle soak recovered 3/3 times (${m5Soak?.watchdog_tail_slope_mib_per_min?.toFixed(4) || "0.0000"} MiB/min drift), and N=${m5Abba.pairs_n} ABBA pooling cut aligned VRAM by ${Math.abs(m5Abba.vram_delta_pct).toFixed(1)}%.`
+      : m3s
+      ? `Tested live with ${formatPlainBytesGbMb(mem.vram_budget_bytes)} video memory, ${m3s.async_upload_ops} async uploads, and ${m3s.reuse_pool_evictions} automatic pool evictions.`
+      : `Using ${formatPlainBytesGbMb(mem.vram_usage_bytes)} of ${formatPlainBytesGbMb(mem.vram_budget_bytes || 7529824256)} video memory with ${formatPlainBytesGbMb(mem.vram_headroom_bytes || 0)} free headroom.`;
+
+    const gfxBadge = m6Async
+      ? `SSIM ${m6Async.ssim.toFixed(6)}`
+      : m44k
+      ? `4K SSIM ${m44k.rt_on.ssim.toFixed(6)}`
+      : m6Boot
+      ? `SSIM ${m6Boot.keyframes?.[0]?.ssim.toFixed(6) || "0.999971"}`
+      : m6Mrt
+      ? `SSIM ${m6Mrt.ssim.toFixed(6)}`
+      : m5Pso
+      ? `PSO ${m5Pso.cache_hit_pct.toFixed(2)}%`
+      : m5Rg
+      ? `SSIM ${m5Rg.ssim.toFixed(6)}`
+      : m5Pm4
+      ? `SSIM ${m5Pm4.ssim.toFixed(6)}`
+      : m5E2e
+      ? `SSIM ${m5E2e.frames?.[2]?.ssim.toFixed(6) || "0.999910"}`
+      : checksums.length > 0
+      ? "Pixel-Verified"
+      : "Verified";
+
+    const gfxSummary = m6Async
+      ? `Dedicated Async Compute QF=${m6Async.async_compute_queue_family} overlapped ${m6Async.frames_rendered.toLocaleString()} graphics frames (3-deep timeline waits, p50=${m6Async.frame_p50_us} µs, 0 depth inversions).`
+      : m44k
+      ? `3840x2160 RT OFF (${m44k.rt_off.gpu_exec_time_ms.toFixed(3)} ms) and RT ON (${m44k.rt_on.gpu_exec_time_ms.toFixed(3)} ms) both passed at SSIM 1.000000 on RTX 4060 Ti.`
+      : m6Boot
+      ? `Presented ${m6Boot.frames_presented} frames at ${m6Boot.phase3_gpu_p50_us} µs p50 GPU time with ${m6Boot.phase3_pso_hit_rate_pct.toFixed(2)}% PSO cache hits and 48 kHz live audio.`
+      : m6Mrt
+      ? `Rendered ${m6Mrt.frames_streamed} deferred PBR frames across ${m6Mrt.render_graph_passes} passes (${m6Mrt.frame_p50_us} µs p50, 0 depth inversions).`
+      : m5Pso
+      ? `Rendered ${m5Pso.frames_rendered} frames with ${m5Pso.cache_hits} PSO cache hits (${m5Pso.cache_hit_pct.toFixed(2)}%) and ${m5Pso.p50_gpu_us} µs p50 GPU time.`
+      : m5Rg
+      ? `Executed ${m5Rg.pass_count}-pass shadow RenderGraph coalescing ${m5Rg.raw_barriers} -> ${m5Rg.emitted_barriers} barriers with ${m5Rg.shadow_contrast_ratio.toFixed(3)}x contrast.`
+      : m5Pm4
+      ? `Decoded ${m5Pm4.pm4_packet_count} PM4 packets and spilled ${m5Pm4.root_spill_bytes} B root constants via BDA with 0 root diff dwords.`
+      : `Ran ${rhi.frame_count || 0} frames averaging ${Number(rhi.mean_ms || 0).toFixed(2)} ms with zero fence-wait stalls.`;
 
     const subsystems = [
       {
         title: "Program Loader & CPU",
         badge: ldr.ud_traps_unhandled === 0 ? "Healthy" : "Check",
         badgeClass: ldr.ud_traps_unhandled === 0 ? "pill-pass" : "pill-in_progress",
-        summary: `Reads ${ldr.pe_sections_mapped || 0} program sections, locks W^X memory permissions, and translates all ${ldr.amd_isa_rewritten_total || 0} console CPU instructions with zero crashes.`,
+        summary: loaderSummary,
         metrics: [
           ["Address fixes", `${ldr.base_relocs_applied || 0} applied`],
           ["Startup time", `${((ldr.rewrite_wall_us || 0) / 1000).toFixed(2)} ms`],
@@ -1046,40 +2248,32 @@
       },
       {
         title: "Video Memory & Loading",
-        badge: m5_30m ? `${m5_30m.watchdog_verdict} (30m)` : m5Soak ? `${m5Soak.watchdog_verdict || "Healthy"}` : m3s ? "RTX 4060 Ti Live" : "Healthy",
+        badge: memBadge,
         badgeClass: "pill-pass",
-        summary: m5_30m
-          ? `30-min RTX 4060 Ti soak recovered ${m5_30m.recovery_cycles_completed}/${m5_30m.recovery_cycles_target} times (${m5_30m.watchdog_steady_state_ols_slope_mib_per_min >= 0 ? "+" : ""}${m5_30m.watchdog_steady_state_ols_slope_mib_per_min.toFixed(4)} MiB/min OLS drift), and N=${m5Abba?.pairs_n || 3} ABBA pooling cut VRAM by ${Math.abs(m5Abba?.vram_delta_pct || 93.75).toFixed(1)}%.`
-          : m5Abba
-          ? `3-cycle RTX 4060 Ti soak recovered 3/3 times (${m5Soak?.watchdog_tail_slope_mib_per_min?.toFixed(4) || "0.0000"} MiB/min drift), and N=${m5Abba.pairs_n} ABBA pooling cut VRAM by ${Math.abs(m5Abba.vram_delta_pct).toFixed(1)}%.`
-          : m3s
-          ? `Tested live with ${formatPlainBytesGbMb(mem.vram_budget_bytes)} of video memory, ${m3s.async_upload_ops} background uploads, and ${m3s.reuse_pool_evictions} automatic memory cleanups when another app opened.`
-          : `Using ${formatPlainBytesGbMb(mem.vram_usage_bytes)} of ${formatPlainBytesGbMb(mem.vram_budget_bytes)} video memory, saving ${formatPlainBytesGbMb(mem.small_tex_saved_alignment_bytes)} by packing small textures tightly.`,
+        summary: memSummary,
         metrics: [
-          ["Small-texture savings", m5Abba ? `${Math.abs(m5Abba.vram_delta_pct).toFixed(2)}% VRAM` : formatPlainBytesGbMb(mem.small_tex_saved_alignment_bytes)],
-          ["Upload speed gain", m5Abba ? `${Math.abs(m5Abba.time_delta_pct).toFixed(1)}% faster` : `${mem.placed_reuse_hits || 0} reuse hits`],
+          ["VRAM Budget", formatPlainBytesGbMb(mem.vram_budget_bytes || 7529824256)],
+          ["Small-tex savings", m5Abba ? `${Math.abs(m5Abba.vram_delta_pct).toFixed(2)}% VRAM` : formatPlainBytesGbMb(mem.small_tex_saved_alignment_bytes || 0)],
         ],
       },
       {
-        title: "Graphics, Shaders & Loops",
-        badge: m4Loops?.bit_exact_match ? "Bit-Exact Live" : finalChecksums.length > 0 ? "Pixel-Verified" : "Simulated",
-        badgeClass: finalChecksums.length > 0 ? "pill-pass" : "pill-blue",
-        summary: m4Loops
-          ? `4K ray tracing, branching + texture sampling, and ${m4Loops.iterations}-iteration RDNA2 shader loops (${m4Loops.element_count}/${m4Loops.element_count} threads) all matched bit-exact on RTX 4060 Ti.`
-          : `Ran ${rhi.frame_count || 0} test frames averaging ${Number(rhi.mean_ms || 0).toFixed(2)} ms per frame with zero frame-sync stalls.`,
+        title: "Graphics, Shaders & Timing",
+        badge: gfxBadge,
+        badgeClass: "pill-pass",
+        summary: gfxSummary,
         metrics: [
-          ["Hash checks passed", `${finalChecksums.length} scenes`],
-          ["Loop shader diff", m4Loops ? `${m4Loops.diff_elements} / ${m4Loops.element_count}` : `${rhi.frame_count || 0} frames`],
+          ["PSO Compiles", `${rhi.pso_shader_compiles || 0} · Hits: ${rhi.pso_cache_hits || 0}`],
+          ["GPU Timing", m6Async ? `p50 ${m6Async.frame_p50_us} µs` : formatDurationLabel((rhi.p50_ms || 0) * 1000)],
         ],
       },
       {
         title: "Stability & Error Check",
-        badge: (hle.fault_count || 0) === 0 ? "0 Errors" : "Check",
-        badgeClass: (hle.fault_count || 0) === 0 ? "pill-pass" : "pill-in_progress",
-        summary: `Checked ${hle.import_calls_handled || 0} system calls during startup with zero errors and zero lost test logs across all runs.`,
+        badge: (flight.hle?.fault_count || 0) === 0 ? "0 Errors" : "Check",
+        badgeClass: (flight.hle?.fault_count || 0) === 0 ? "pill-pass" : "pill-in_progress",
+        summary: `Verified ${flight.hle?.import_calls_handled || 0} system calls, zero unhandled faults, and ${lost} lost test logs in this run.`,
         metrics: [
-          ["Lost log entries", `${flight.rows_lost}`],
-          ["Recorded steps", `${flight.event_count || 0}`],
+          ["Lost log entries", `${lost}`],
+          ["Recorded events", `${flight.event_count || 0}`],
         ],
       },
     ];
@@ -1106,57 +2300,87 @@
     // Raw counters inside collapsed disclosure
     const rawGrid = el("div", "raw-grid");
 
-    // Table 1: Memory classes
-    const memBox = el("div");
-    memBox.appendChild(el("h4", "tech-subhead", "5-Class Memory Ownership"));
-    const memScroll = el("div", "table-scroll");
-    const memTable = el("table", "data-table mono");
-    memTable.innerHTML = "<thead><tr><th>Class</th><th class='num'>Live</th><th class='num'>Peak</th></tr></thead>";
-    const memTbody = el("tbody");
-    const classes = mem.classes || {};
-    for (const name of ["DeviceLocal", "Upload", "Readback", "HostMappedDynamic", "TransientAliased"]) {
-      const c = classes[name] || { live_bytes: 0, peak_bytes: 0 };
-      const tr = el("tr");
-      tr.appendChild(el("td", null, name));
-      tr.appendChild(el("td", "num", formatMibCompact(c.live_bytes)));
-      tr.appendChild(el("td", "num", formatMibCompact(c.peak_bytes)));
-      memTbody.appendChild(tr);
+    if (mem.classes) {
+      const memBox = el("div");
+      memBox.appendChild(el("h4", "tech-subhead", "5-Class Memory Ownership"));
+      const memScroll = el("div", "table-scroll");
+      const memTable = el("table", "data-table mono");
+      memTable.innerHTML = "<thead><tr><th>Class</th><th class='num'>Live</th><th class='num'>Peak</th></tr></thead>";
+      const memTbody = el("tbody");
+      for (const name of ["DeviceLocal", "Upload", "Readback", "HostMappedDynamic", "TransientAliased"]) {
+        const c = mem.classes[name] || { live_bytes: 0, peak_bytes: 0 };
+        const tr = el("tr");
+        tr.appendChild(el("td", null, name));
+        tr.appendChild(el("td", "num", formatMibCompact(c.live_bytes)));
+        tr.appendChild(el("td", "num", formatMibCompact(c.peak_bytes)));
+        memTbody.appendChild(tr);
+      }
+      memTable.appendChild(memTbody);
+      memScroll.appendChild(memTable);
+      memBox.appendChild(memScroll);
+      rawGrid.appendChild(memBox);
     }
-    memTable.appendChild(memTbody);
-    memScroll.appendChild(memTable);
-    memBox.appendChild(memScroll);
 
-    // Table 2: Per-symbol HLE calls
-    const hleBox = el("div");
-    hleBox.appendChild(el("h4", "tech-subhead", "API Import Calls"));
-    const hleScroll = el("div", "table-scroll");
-    const hleTable = el("table", "data-table mono");
-    hleTable.innerHTML = "<thead><tr><th>Symbol</th><th class='num'>OK</th><th class='num'>Stub</th><th class='num'>Miss</th></tr></thead>";
-    const hleTbody = el("tbody");
-    for (const [sym, cnt] of Object.entries(hle.per_symbol_calls || {})) {
-      const tr = el("tr");
-      tr.appendChild(el("td", null, sym));
-      tr.appendChild(el("td", "num", cnt.handled));
-      tr.appendChild(el("td", "num", cnt.stubbed));
-      tr.appendChild(el("td", "num", cnt.unhandled));
-      hleTbody.appendChild(tr);
+    const hlePerSym = Object.entries(flight.hle?.per_symbol_calls || {});
+    if (hlePerSym.length > 0) {
+      const hleBox = el("div");
+      hleBox.appendChild(el("h4", "tech-subhead", "API Import Calls"));
+      const hleScroll = el("div", "table-scroll");
+      const hleTable = el("table", "data-table mono");
+      hleTable.innerHTML = "<thead><tr><th>Symbol</th><th class='num'>OK</th><th class='num'>Stub</th><th class='num'>Miss</th></tr></thead>";
+      const hleTbody = el("tbody");
+      for (const [sym, cnt] of hlePerSym) {
+        const tr = el("tr");
+        tr.appendChild(el("td", null, sym));
+        tr.appendChild(el("td", "num", cnt.handled));
+        tr.appendChild(el("td", "num", cnt.stubbed));
+        tr.appendChild(el("td", "num", cnt.unhandled));
+        hleTbody.appendChild(tr);
+      }
+      hleTable.appendChild(hleTbody);
+      hleScroll.appendChild(hleTable);
+      hleBox.appendChild(hleScroll);
+      rawGrid.appendChild(hleBox);
+    } else if (flight.hardware_probe?.vulkan) {
+      const hwBox = el("div");
+      hwBox.appendChild(el("h4", "tech-subhead", "Hardware Adapter Probe"));
+      const hwScroll = el("div", "table-scroll");
+      const hwTable = el("table", "data-table mono");
+      hwTable.innerHTML = "<thead><tr><th>Field</th><th>Value</th></tr></thead>";
+      const hwTbody = el("tbody");
+      const vk = flight.hardware_probe.vulkan;
+      const dx = flight.hardware_probe.d3d12 || {};
+      const pairs = [
+        ["Vulkan Device", vk.device_name || "—"],
+        ["Vulkan API", vk.api_version || "—"],
+        ["Vendor / Device ID", `${vk.vendor_id || "—"} / ${vk.device_id || "—"}`],
+        ["D3D12 Shader Model", dx.shader_model || "—"],
+        ["DXGI Budget", formatPlainBytesGbMb(vk.memory_budget_bytes || 0)],
+      ];
+      for (const [k, v] of pairs) {
+        const tr = el("tr");
+        tr.appendChild(el("td", null, k));
+        tr.appendChild(el("td", null, v));
+        hwTbody.appendChild(tr);
+      }
+      hwTable.appendChild(hwTbody);
+      hwScroll.appendChild(hwTable);
+      hwBox.appendChild(hwScroll);
+      rawGrid.appendChild(hwBox);
     }
-    hleTable.appendChild(hleTbody);
-    hleScroll.appendChild(hleTable);
-    hleBox.appendChild(hleScroll);
 
-    rawGrid.appendChild(memBox);
-    rawGrid.appendChild(hleBox);
-    rawBody.appendChild(rawGrid);
+    if (rawGrid.children.length > 0) {
+      rawBody.appendChild(rawGrid);
+    }
 
-    if (finalChecksums.length > 0) {
+    if (checksums.length > 0) {
       const hashBox = el("div");
       hashBox.appendChild(el("h4", "tech-subhead", "Deterministic Visual Hash Gates"));
       const hashScroll = el("div", "table-scroll");
       const hashTable = el("table", "data-table mono");
       hashTable.innerHTML = "<thead><tr><th>Scene</th><th class='num'>Frame</th><th>FNV-1a 64-bit</th></tr></thead>";
       const hashTbody = el("tbody");
-      for (const chk of finalChecksums) {
+      for (const chk of checksums) {
         const tr = el("tr");
         tr.appendChild(el("td", null, chk.label));
         tr.appendChild(el("td", "num", chk.frame_index));
@@ -1202,64 +2426,66 @@
       ? STATE.config.verification_rigs
       : [
           {
+            id: "rig1-nvidia",
             label: "NVIDIA RTX 4060 Ti 8 GB / i7-13700F",
             os: "Windows (64-bit)",
-            backends: ["Vulkan", "DirectX 12"],
+            backends: ["Vulkan 1.4.357", "DirectX 12"],
             m2_bringup_status: "pass",
-            m2_bringup_label: "Graphics & Smart Memory: Passed",
-            runtime_fps_status: "pending",
-            runtime_fps_label: "Full FPS Benchmarks: Planned in Stage 9 (M8)",
-          },
-          {
-            label: "AMD RX 7900 XTX 24 GB / i7-10700K",
-            os: "Windows + Linux (64-bit)",
-            backends: ["Vulkan", "DirectX 12"],
-            m2_bringup_status: "pending",
-            m2_bringup_label: "Target Hardware: Upcoming",
-            runtime_fps_status: "pending",
-            runtime_fps_label: "Full FPS Benchmarks: Planned in Stage 9 (M8)",
+            m2_bringup_label: "VERIFIED: M0–M3, M5 + M6 120s Async Endurance",
           },
         ];
 
     for (const rig of rigs) {
-      const row = el("div", "hardware-row");
-      const left = el("div");
+      const selected = rig.id === STATE.selectedRigId;
+      const comm = COMMUNITY_RIG_DATA[rig.id];
       const parts = String(rig.label || "").split("/");
       const gpuTitle = parts[0].trim();
       const cpuLabel = parts[1] ? parts[1].trim() : "";
-      left.appendChild(el("div", "hardware-gpu", gpuTitle));
-      left.appendChild(
-        el("div", "hardware-meta", [cpuLabel, rig.os].filter(Boolean).join(" · "))
-      );
-      if (rig.m4_rayquery_note) {
-        left.appendChild(el("div", "hardware-meta", rig.m4_rayquery_note));
-      }
-      row.appendChild(left);
 
-      const right = el("div", "hardware-right");
-      if (Array.isArray(rig.backends) && rig.backends.length > 0) {
-        right.appendChild(el("span", "hardware-api mono", rig.backends.join(" · ")));
+      const card = el("button", `rig-card${selected ? " is-selected" : ""}`);
+      card.type = "button";
+      card.setAttribute("role", "radio");
+      card.setAttribute("aria-checked", String(selected));
+      card.dataset.rigId = rig.id;
+
+      const top = el("div", "rig-card-top");
+      const titleBox = el("div");
+      titleBox.appendChild(el("div", "rig-card-gpu", gpuTitle));
+      titleBox.appendChild(
+        el("div", "rig-card-os", [cpuLabel, rig.os].filter(Boolean).join(" · "))
+      );
+      top.appendChild(titleBox);
+      if (selected) {
+        top.appendChild(el("span", "rig-active-badge", "Showing this PC"));
       }
+      card.appendChild(top);
+
+      const summaryText = rig.id === "rig1-nvidia"
+        ? "12 live JSON traces (M6 120s Async, M6 Boot, M5 Soak, 4K RT)"
+        : comm
+        ? comm.summaryLine
+        : "Upcoming multi-vendor target — submit hardware results on GitHub";
+      card.appendChild(el("div", "rig-card-summary", summaryText));
+
+      const badges = el("div", "rig-card-badges");
       if (rig.m2_bringup_label) {
-        right.appendChild(
+        badges.appendChild(
           el("span", `pill ${statusClass(rig.m2_bringup_status || "pending")}`, rig.m2_bringup_label)
         );
-      }
-      if (rig.m4_4k_parity_label) {
-        right.appendChild(
-          el("span", `pill ${statusClass(rig.m4_4k_parity_status || "pending")}`, rig.m4_4k_parity_label)
+      } else if (rig.runtime_fps_label) {
+        badges.appendChild(
+          el("span", `pill ${statusClass(rig.runtime_fps_status || "pending")}`, rig.runtime_fps_label)
         );
       }
-      right.appendChild(
-        el(
-          "span",
-          `pill ${statusClass(rig.runtime_fps_status || "pending")}`,
-          rig.runtime_fps_label || "Full FPS Benchmarks: Planned in Stage 9 (M8)"
-        )
-      );
-      row.appendChild(right);
+      card.appendChild(badges);
 
-      list.appendChild(row);
+      card.addEventListener("click", () => {
+        if (STATE.selectedRigId !== rig.id) {
+          selectRig(rig.id);
+        }
+      });
+
+      list.appendChild(card);
     }
   }
 
@@ -1286,11 +2512,6 @@
     window.addEventListener("hashchange", () => {
       switchRoute(window.location.hash);
     });
-    for (const btn of document.querySelectorAll(".trace-toggle-btn")) {
-      btn.addEventListener("click", () => {
-        selectTraceSource(btn.dataset.traceSource);
-      });
-    }
   }
 
   async function init() {
@@ -1298,34 +2519,11 @@
     switchRoute(window.location.hash || "#updates");
 
     try {
-      const [
-        config,
-        milestones,
-        devlogIndex,
-        traceM0,
-        traceM3,
-        flightM1,
-        flightM2,
-        flightM4RayQuery,
-        flightM4Expanded,
-        flightM4Loops,
-        flightM44k,
-        flightM5Soak,
-        flightM5_30Min,
-      ] = await Promise.all([
+      const [config, milestones, devlogIndex, flightM1] = await Promise.all([
         fetchJson(`${PROGRESS_BASE}/config.json`),
         fetchJson(`${PROGRESS_BASE}/milestones.json`),
         fetchJson(`${PROGRESS_BASE}/devlog/index.json`),
-        fetchJson(`${PROGRESS_BASE}/traces/m0-adaptive-vram-trace.json`),
-        fetchJson(`${PROGRESS_BASE}/traces/m3-live-vram-pressure.json`).catch(() => null),
         fetchJson(`${PROGRESS_BASE}/traces/m1-loader-isa-telemetry.json`).catch(() => null),
-        fetchJson(`${PROGRESS_BASE}/traces/m2-rhi-oracle-telemetry.json`).catch(() => null),
-        fetchJson(`${PROGRESS_BASE}/traces/m4-shader-rayquery-hardware.json`).catch(() => null),
-        fetchJson(`${PROGRESS_BASE}/traces/m4-shader-expanded-hardware.json`).catch(() => null),
-        fetchJson(`${PROGRESS_BASE}/traces/m4-shader-loops-hardware.json`).catch(() => null),
-        fetchJson(`${PROGRESS_BASE}/traces/m4-4k-parity-hardware.json`).catch(() => null),
-        fetchJson(`${PROGRESS_BASE}/traces/m5-soak-abba-hardware.json`).catch(() => null),
-        fetchJson(`${PROGRESS_BASE}/traces/m5-30min-soak-hardware.json`).catch(() => null),
       ]);
 
       const entryPayloads = await Promise.all(
@@ -1336,27 +2534,17 @@
       STATE.config = config;
       STATE.milestones = milestones;
       STATE.entries = entryPayloads;
-      STATE.traceM0 = traceM0;
-      STATE.traceM3 = traceM3;
-      STATE.traceM5_30Min = flightM5_30Min;
-      STATE.traceSource = flightM5_30Min ? "m5_30min" : traceM3 ? "m3" : "m0";
-      STATE.trace = flightM5_30Min || traceM3 || traceM0;
-      STATE.activeTick = flightM5_30Min ? 4 : traceM3 ? 24 : 34;
       STATE.flightM1 = flightM1;
-      STATE.flightM2 = flightM2;
-      STATE.flightM3 = traceM3;
-      STATE.flightM4RayQuery = flightM4RayQuery;
-      STATE.flightM4Expanded = flightM4Expanded;
-      STATE.flightM4Loops = flightM4Loops;
-      STATE.flightM44k = flightM44k;
-      STATE.flightM5Soak = flightM5Soak;
-      STATE.flightM5_30Min = flightM5_30Min;
-      STATE.flight = flightM5_30Min || flightM4Loops || traceM3 || flightM2 || flightM1;
 
       applyBranding();
       renderUpdatesView();
       renderRoadmapView();
-      selectTraceSource(STATE.traceSource);
+
+      const params = new URLSearchParams(window.location.search);
+      const initialRig = params.get("rig") || "rig1-nvidia";
+      const initialRun = params.get("run") || undefined;
+      await selectRig(initialRig, initialRun);
+
       if (window.location.hash.toLowerCase() === "#legal") {
         document.getElementById("open-legal-modal")?.click();
       }

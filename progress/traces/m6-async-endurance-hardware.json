@@ -297,7 +297,7 @@
       "shader_model": "6.7",
       "dxr_tier": 3,
       "memory_budget_bytes": 7529824256,
-      "memory_used_bytes": 5934231552,
+      "memory_used_bytes": 5934231552
     }
   }
 }
