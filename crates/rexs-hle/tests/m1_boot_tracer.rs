@@ -1,4 +1,4 @@
-//! End-to-End M1 Tracer Bullet Integration Test:
+//! End-to-End M1 Boot Integration Test:
 //! Synthetic PE64 -> `rexs-loader` (parse + map + relocs + static TLS + eager `.pdata` AMD-ISA scan/rewrite, 0 unhandled `#UD`)
 //! -> `rexs-hle` import resolution & boot shim dispatch (`XSystem`, `XMem`, `XTaskQueue`/`XAsync`, `DXGI`/`D3D12`, `DStorage`)
 //! -> `rexs-rhi` simulated device/queue initialization

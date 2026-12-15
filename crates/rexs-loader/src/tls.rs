@@ -1,4 +1,4 @@
-//! Clean-room PE32+ Static TLS Directory (`DataDirectory[9]`, `IMAGE_TLS_DIRECTORY64`)
+//! From-scratch PE32+ Static TLS Directory (`DataDirectory[9]`, `IMAGE_TLS_DIRECTORY64`)
 //! parser, template extractor, and per-thread TLS slot initializer.
 // Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-tls-section
 
@@ -67,7 +67,7 @@ impl StaticTlsPlan {
     }
 }
 
-/// Clean-room thread-local slot allocator managing sequential TLS indices.
+/// From-scratch thread-local slot allocator managing sequential TLS indices.
 #[derive(Debug)]
 pub struct TlsSlotManager {
     plan: StaticTlsPlan,

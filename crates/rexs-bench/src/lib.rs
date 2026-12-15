@@ -1,4 +1,4 @@
-//! Clean-room JSON benchmark & telemetry report schema (`schema_version: 1`)
+//! Independent JSON benchmark & telemetry report schema (`schema_version: 1`)
 //! and deterministic frame-time statistical summary calculator.
 // Spec: https://www.rfc-editor.org/rfc/rfc8259
 
@@ -333,7 +333,7 @@ pub fn assert_valid_orvia_knowledge_json(input: &str) -> Result<(), RexsError> {
     if project != "shared" {
         return Err(RexsError::parse(
             "rexs-bench",
-            format!("clean-room OrviaKnowledge export must use project=\"shared\", got {project}"),
+            format!("independent OrviaKnowledge export must use project=\"shared\", got {project}"),
         ));
     }
     let prov = obj

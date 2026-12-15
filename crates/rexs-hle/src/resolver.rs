@@ -1,4 +1,4 @@
-//! Clean-room Windows API-Set & Xbox GDK DLL/import classifier and coverage auditor.
+//! From-scratch Windows API-Set & Xbox GDK DLL/import classifier and coverage auditor.
 // Spec: https://learn.microsoft.com/en-us/windows/win32/apiindex/windows-apisets
 // Spec: https://learn.microsoft.com/en-us/gaming/gdk/_content/gc/system/overviews/gdk-dlls
 
@@ -6,14 +6,14 @@ use rexs_core::{FlightRecorder, HleCallDisposition, SubsystemDomain, TelemetryVa
 use rexs_loader::{ImportSymbol, Pe64Image};
 use std::collections::BTreeMap;
 
-/// Clean-room disposition assigned to every PE32+ imported symbol.
+/// Disposition assigned to every PE32+ imported symbol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ImportResolution {
     /// Standard Windows Win32 / UCRT / API-Set contract forwarded to native host OS or Wine.
     NativeHostForward,
     /// Implemented directly in ReXS HLE runtime shims.
     HleImplemented,
-    /// Clean-room deterministic stub (safe no-op / default value) for non-fatal services.
+    /// Deterministic stub (safe no-op / default value) for non-fatal services.
     HleStubbed,
     /// Unmapped import not yet implemented or stubbed.
     Unsupported,

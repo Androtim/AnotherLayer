@@ -1,4 +1,4 @@
-//! Clean-room read-only PE32+ (PE64) static inspection, `.pdata` AMD-ISA audit,
+//! Independent read-only PE32+ (PE64) static inspection, `.pdata` AMD-ISA audit,
 //! and Win64/GDK HLE import coverage CLI (`rexs-inspect`).
 //!
 //! Reads a local PE64 binary strictly read-only, inspects headers, imports, `.reloc`,
@@ -146,7 +146,7 @@ fn main() -> ExitCode {
         }
     };
 
-    // Dry-run rewrite planner (no trampoline arena -> emits clean-room lowering descriptors).
+    // Dry-run rewrite planner (no trampoline arena -> emits independent lowering descriptors).
     let mut dummy_buf = Vec::new();
     let plan =
         match rewrite_amd_isa_in_mapped_image(&mut dummy_buf, &pdata_scan, None, Some(&recorder)) {

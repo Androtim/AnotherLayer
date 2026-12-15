@@ -1,4 +1,4 @@
-//! Clean-room stateful HLE runtime context, core Win64/GDK shims,
+//! From-scratch stateful HLE runtime context, core Win64/GDK shims,
 //! RHI device/queue bootstrap bridge, and dynamic dispatch table.
 // Spec: https://learn.microsoft.com/en-us/gaming/gdk/_content/gc/reference/system/xmem/xmem
 // Spec: https://learn.microsoft.com/en-us/gaming/gdk/_content/gc/reference/system/xsystem/xsystem
@@ -1180,7 +1180,7 @@ pub struct HleCallOutcome {
     pub value: HleCallValue,
 }
 
-/// Clean-room minimal HLE runtime dispatch table routing Win64 & Xbox GDK imports to
+/// Minimal HLE runtime dispatch table routing Win64 & Xbox GDK imports to
 /// stateful `HleRuntimeContext` shims and `rexs_rhi::GraphicsDevice`.
 pub struct HleDispatchTable;
 
@@ -1756,7 +1756,7 @@ impl HleDispatchTable {
     }
 }
 
-/// Clean-room simulated `GraphicsDevice` implementing the `rexs-rhi` trait seam for
+/// Simulated `GraphicsDevice` implementing the `rexs-rhi` trait seam for
 /// M1 HLE bootstrap, device/queue creation verification, and lossless telemetry traces.
 #[derive(Debug, Clone)]
 pub struct SimulatedRhiDevice {

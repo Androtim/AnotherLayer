@@ -1,4 +1,4 @@
-//! Clean-room AMD RDNA2 (GFX10.3) -> SSA IR -> SPIR-V 1.5 shader compiler (`rexs-shader`).
+//! From-scratch AMD RDNA2 (GFX10.3) -> SSA IR -> SPIR-V 1.5 shader compiler (`rexs-shader`).
 //!
 //! Implements:
 //! - RDNA2 machine-word instruction decoder & test encoder (`rdna2`)

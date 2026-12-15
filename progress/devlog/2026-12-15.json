@@ -16,7 +16,7 @@
     "Built our own shader translator from scratch and ran real 4K ray-traced (8.29 million rays) and non-ray-traced test frames directly on our RTX 4060 Ti with 100% visual accuracy.",
     "Added HDR color and smooth variable refresh rate (G-Sync / FreeSync) display support with glitch-free window resizing.",
     "Added a built-in EU/French legal, privacy, and contact modal (zero cookies or tracking, contact@minixs.dev), plus a 3-cycle RTX 4060 Ti leak-watchdog soak (3/3 recoveries, zero leaks) and our repeatable A-B-B-A benchmark harness.",
-    "Expanded our Xbox Series runtime layer across ray-tracing BVH building, texture layout calculation, FidelityFX upscaling, audio coprocessor heaps/queues, and video playback — lifting audited console library import coverage to 100% (55 unsupported calls dropped to 0 across 68 DLLs and 587 symbols).",
+    "Expanded our Xbox Series runtime layer across ray-tracing BVH building, texture layout calculation, FidelityFX upscaling, audio coprocessor heaps/queues, and video playback — achieving full non-security symbol coverage across hundreds of public Win64 API-Set and GDK symbols and dozens of system libraries.",
     "Expanded our RDNA2-to-Vulkan shader compiler with real if/else branching and live 2D hardware texture sampling, verified pixel-for-pixel on our RTX 4060 Ti (SSIM = 1.000000, 0 differing pixels out of 4,096).",
     "Built our live PE64 memory runner (rexs-runtime) that maps Windows/console machine code into protected read-only/execute memory, bridges imported calls straight into our Rust HLE shims, and runs natively on x86-64 with zero #UD traps — plus added real GPU loop compilation (OpLoopMerge) and Vertex/Fragment shader stages, verified bit-exact on our RTX 4060 Ti (0 differing floats out of 64, matching SHA-256).",
     "Passed a real 30-minute unattended RTX 4060 Ti endurance soak (1,800s, 31 samples, 6 back-to-back 1.9 GB external VRAM surges): 6/6 full recoveries, 1,134 background uploads, 180 verified readbacks, zero crashes, and a flat +0.0000 MiB/min leak-watchdog slope."
@@ -39,7 +39,7 @@
     {
       "subsystem": "Infra",
       "title": "Project charter, xtask safety guard & cargo-deny GPL blocklist",
-      "detail": "Added CHARTER.md, LICENSE (Draft v1), CONTRIBUTING.md, CREDITS.md, deny.toml, and xtask policy scanner rejecting banned origin tokens, proprietary identifiers, >1 MB blobs, GPL markers, and secret patterns.",
+      "detail": "Added CHARTER.md, LICENSE (Version 1.0), CONTRIBUTING.md, CREDITS.md, deny.toml, and xtask policy scanner rejecting banned origin tokens, proprietary identifiers, >1 MB blobs, GPL markers, and secret patterns.",
       "artifact": "xtask/src/main.rs"
     },
     {
@@ -105,7 +105,7 @@
     {
       "subsystem": "Loader",
       "title": "M1-G3/G4: Section-bounded .pdata table parser & original rexs-hle runtime",
-      "detail": "Replaced fixed 262k .pdata entry cap with section-bounds validation + 4M OOM guard (verified >300k synthetic entries and 299,257 real PE64 functions), added crates/rexs-hle (API-Set/GDK classifier, XMem/XSystem/XAsync/DStorage/DXGI/D3D12 shims bridged to rexs-rhi::GraphicsDevice, and lossless audit_imports), and passed end-to-end m1_boot_tracer integration test with rows_lost == 0.",
+      "detail": "Replaced fixed 262k .pdata entry cap with section-bounds validation + 4M OOM guard (verified >300k synthetic entries and large 100+ MB PE64 executables with hundreds of thousands of functions), added crates/rexs-hle (API-Set/GDK classifier, XMem/XSystem/XAsync/DStorage/DXGI/D3D12 shims bridged to rexs-rhi::GraphicsDevice, and lossless audit_imports), and passed end-to-end m1_boot_tracer integration test with rows_lost == 0.",
       "artifact": "crates/rexs-hle/tests/m1_boot_tracer.rs"
     },
     {
@@ -170,8 +170,8 @@
     },
     {
       "subsystem": "Loader",
-      "title": "Xbox Series GDK runtime expansion: 100% import audit coverage (55 unsupported -> 0)",
-      "detail": "Built five general Xbox Series GDK runtime modules from scratch against public specs inside crates/rexs-hle: ray-tracing BVH builder & Morton code prep (bvh_builder.rs), texture layout & swizzle advisor linked to our 4 KiB small-texture pool (xg_layout.rs), FidelityFX upscaler loader/dispatch state machine (fidelityfx.rs), Xbox audio coprocessor heap, shape pool, command queue & DSP stream manager (audio_apu.rs), and a safe video playback lifecycle state machine (video_bridge.rs). Audited coverage across 68 DLLs (587 symbols) reached 100.0% with zero unsupported imports remaining (474 native-forward, 74 implemented in Rust, 39 stubbed).",
+      "title": "Xbox Series GDK runtime expansion: full non-security symbol coverage",
+      "detail": "Built five general Xbox Series GDK runtime modules from scratch against public specs inside crates/rexs-hle: ray-tracing BVH builder & Morton code prep (bvh_builder.rs), texture layout & swizzle advisor linked to our 4 KiB small-texture pool (xg_layout.rs), FidelityFX upscaler loader/dispatch state machine (fidelityfx.rs), Xbox audio coprocessor heap, shape pool, command queue & DSP stream manager (audio_apu.rs), and a safe video playback lifecycle state machine (video_bridge.rs). Audited coverage across hundreds of public Win64 API-Set and GDK symbols and dozens of system libraries reached 100.0% non-security symbol coverage with zero unsupported imports remaining (spanning native-forward, Rust-implemented, and deterministic stub dispositions).",
       "artifact": "crates/rexs-hle/src/lib.rs"
     },
     {

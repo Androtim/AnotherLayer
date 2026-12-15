@@ -3086,7 +3086,7 @@ pub fn reference_compute_loop_f32(input: &[f32], iterations: u32) -> Vec<f32> {
         .collect()
 }
 
-/// Builds and compiles a clean-room RDNA2 Vertex shader (`OpExecutionModel Vertex` with
+/// Builds and compiles an original RDNA2 Vertex shader (`OpExecutionModel Vertex` with
 /// `BuiltIn Position` + `Location 0` RGBA color output) to SPIR-V 1.5.
 pub fn compile_m4_vertex_shader(
     wave_target: WaveTarget,
@@ -3112,7 +3112,7 @@ pub fn compile_m4_vertex_shader(
     )
 }
 
-/// Builds and compiles a clean-room RDNA2 Fragment shader (`OpExecutionModel Fragment` with
+/// Builds and compiles an original RDNA2 Fragment shader (`OpExecutionModel Fragment` with
 /// `OriginUpperLeft`, `Location 0` RGBA input -> `Location 0` RGBA output) to SPIR-V 1.5.
 pub fn compile_m4_fragment_shader(
     wave_target: WaveTarget,

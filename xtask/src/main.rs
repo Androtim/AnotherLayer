@@ -1,4 +1,4 @@
-//! Repository maintenance, clean-room policy enforcement, progress-log validation,
+//! Repository maintenance, policy enforcement, progress-log validation,
 //! and static site bundle builder CLI
 //! (`cargo run -p xtask -- policy`, `devlog-check`, `build-site`).
 

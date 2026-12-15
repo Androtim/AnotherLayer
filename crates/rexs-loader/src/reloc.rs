@@ -1,4 +1,4 @@
-//! Clean-room PE32+ Base Relocation Directory (`.reloc`, `DataDirectory[5]`) parser and applier.
+//! From-scratch PE32+ Base Relocation Directory (`.reloc`, `DataDirectory[5]`) parser and applier.
 // Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-reloc-section-image-only
 
 use crate::{read_u16, read_u32, Pe64Image, IMAGE_DIRECTORY_ENTRY_BASERELOC};

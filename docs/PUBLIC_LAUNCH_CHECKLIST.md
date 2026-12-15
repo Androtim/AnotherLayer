@@ -28,8 +28,8 @@ This checklist tracks what is already locked down on `Androtim/ReXS` (working co
 
 Several GitHub security controls return HTTP `403`, `422`, or `404` on a free-tier private repository and unlock as soon as `Androtim/ReXS` is switched to public:
 
-### Step 1: Ratify Final `LICENSE`
-- Replace the `DRAFT v1 (FOR MAINTAINER REVIEW — NOT FINAL LEGAL COUNSEL)` notice in `LICENSE` with your finalized license text before making the repository public.
+### Step 1: Finalize `LICENSE` (Done — Version 1.0)
+- `LICENSE` has been finalized to **Version 1.0** (draft review notice removed).
 
 ### Step 2: Flip Repository Visibility to Public (When Ready)
 - Change visibility in GitHub **Settings -> General -> Danger Zone**, or run:

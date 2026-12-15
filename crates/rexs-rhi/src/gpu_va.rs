@@ -1,4 +1,4 @@
-//! Clean-room 2-level 64 KiB GPU Virtual Address (GPU VA) page table over a sparse 48-bit VA space.
+//! From-scratch 2-level 64 KiB GPU Virtual Address (GPU VA) page table over a sparse 48-bit VA space.
 //!
 //! - L1 root directory (`65,536` slots, bits `[47:32]`, `4 GiB` per L1 slot)
 //! - Lazily allocated L2 leaf tables (`65,536` x `64 KiB` pages, bits `[31:16]`)

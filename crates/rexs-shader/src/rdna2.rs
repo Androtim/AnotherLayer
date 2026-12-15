@@ -1035,7 +1035,7 @@ fn decode_vopc_opcode(op_raw: u8) -> VectorCmpOp {
     }
 }
 
-/// Clean-room AMD RDNA2 (GFX10.3) machine-word encoder used by unit tests and
+/// From-scratch AMD RDNA2 (GFX10.3) machine-word encoder used by unit tests and
 /// compute/rayquery shader fixtures.
 // Spec: https://gpuopen.com/documentation/amd-isa-documentation/
 #[derive(Debug, Default)]

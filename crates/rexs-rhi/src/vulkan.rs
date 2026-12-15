@@ -1,4 +1,4 @@
-//! Clean-room dynamic Vulkan 1.3/1.4 hardware backend (`vulkan-1.dll` / `libvulkan.so.1`).
+//! From-scratch dynamic Vulkan 1.3/1.4 hardware backend (`vulkan-1.dll` / `libvulkan.so.1`).
 //!
 //! - Zero external crate dependencies and zero MSVC runtime linkage required
 //!   (compiles cleanly on `x86_64-pc-windows-gnu` and `x86_64-unknown-linux-gnu`).
@@ -2714,7 +2714,7 @@ impl VulkanDevice {
     }
 
     /// Executes `oracle_gradient_triangle` genuinely on the physical GPU using Vulkan 1.3
-    /// dynamic rendering (`vkCmdBeginRendering`), a graphics pipeline with clean-room SPIR-V 1.3
+    /// dynamic rendering (`vkCmdBeginRendering`), a graphics pipeline with original SPIR-V 1.3
     /// shaders, hardware back-face culling, and scissor `(4,4,56,56)`, followed by `HOST_CACHED`
     /// readback.
     pub fn execute_oracle_gradient_triangle(
@@ -2954,7 +2954,7 @@ impl VulkanDevice {
                 return Err(RexsError::new(
                     ErrorKind::BackendFailure,
                     "rhi::vulkan",
-                    "vkCreateShaderModule failed for clean-room SPIR-V oracle",
+                    "vkCreateShaderModule failed for original SPIR-V oracle",
                 ));
             }
 
@@ -3608,7 +3608,7 @@ impl Drop for VulkanDevice {
 }
 
 // ============================================================================
-// Clean-Room Minimal SPIR-V 1.3 Shader Modules (from Khronos SPIR-V Unified Spec)
+// Original Minimal SPIR-V 1.3 Shader Modules (from Khronos SPIR-V Unified Spec)
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html
 // ============================================================================
 
@@ -3647,7 +3647,7 @@ impl SpirvEmitter {
     }
 }
 
-/// Clean-room SPIR-V 1.3 vertex shader passing `location 0` NDC `vec2` and `location 1` `vec4` color.
+/// Original SPIR-V 1.3 vertex shader passing `location 0` NDC `vec2` and `location 1` `vec4` color.
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html
 #[must_use]
 pub fn build_oracle_triangle_vert_spv() -> Vec<u32> {
@@ -3747,7 +3747,7 @@ pub fn build_oracle_triangle_vert_spv() -> Vec<u32> {
     s.finish()
 }
 
-/// Clean-room SPIR-V 1.3 fragment shader forwarding `location 0` `vec4` color to `location 0`.
+/// Original SPIR-V 1.3 fragment shader forwarding `location 0` `vec4` color to `location 0`.
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html
 #[must_use]
 pub fn build_oracle_triangle_frag_spv() -> Vec<u32> {
@@ -3825,7 +3825,7 @@ mod tests {
     }
 
     #[test]
-    fn clean_room_spirv_oracle_modules_have_valid_framing() {
+    fn original_spirv_oracle_modules_have_valid_framing() {
         validate_spirv_stream(&build_oracle_triangle_vert_spv());
         validate_spirv_stream(&build_oracle_triangle_frag_spv());
     }

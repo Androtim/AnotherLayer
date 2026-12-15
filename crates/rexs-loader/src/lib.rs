@@ -1,4 +1,4 @@
-//! Clean-room PE32+ (PE64) header, section, import, relocation, static TLS,
+//! From-scratch PE32+ (PE64) header, section, import, relocation, static TLS,
 //! and `.pdata` AMD-ISA scanner/rewriter.
 //!
 //! Written strictly from the public Microsoft PE/COFF and AMD64 ISA specifications.
@@ -164,7 +164,7 @@ pub struct ImportDescriptorEntry {
     pub symbols: Vec<ImportSymbol>,
 }
 
-/// Parsed clean-room representation of a PE32+ executable/DLL image.
+/// Parsed from-scratch representation of a PE32+ executable/DLL image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pe64Image {
     pub e_lfanew: u32,

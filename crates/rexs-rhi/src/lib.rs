@@ -1,4 +1,4 @@
-//! Thin clean-room RHI trait definitions (Vulkan 1.3/1.4 + D3D12),
+//! Thin from-scratch RHI trait definitions (Vulkan 1.3/1.4 + D3D12),
 //! directional memory ownership classes, 2-level 64 KiB GPU VA page table,
 //! 4 KiB small-texture pool + bounded reuse allocator, deterministic
 //! reference draw oracles, and closed-loop adaptive VRAM control.

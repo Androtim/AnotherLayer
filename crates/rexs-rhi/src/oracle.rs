@@ -1,4 +1,4 @@
-//! Clean-room RHI command list IR, pure-Rust deterministic software rasterizer
+//! From-scratch RHI command list IR, pure-Rust deterministic software rasterizer
 //! (`ReferenceRhiDevice`), deterministic FNV-1a / SHA-256 hash gates, and the
 //! 3 canonical M2 `64x64 RGBA8` visual oracle scenes.
 
@@ -102,7 +102,7 @@ pub struct OracleVertex {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OracleTextureHandle(pub u64);
 
-/// Clean-room RHI command list IR operations.
+/// Original RHI command list IR operations.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CommandOp {
     ClearColor {

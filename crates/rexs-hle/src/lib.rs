@@ -1,4 +1,4 @@
-//! Clean-room Win64 API-Set & Xbox GDK High-Level Emulation (HLE) resolver,
+//! From-scratch Win64 API-Set & Xbox GDK High-Level Emulation (HLE) resolver,
 //! stateful runtime dispatch shims, RHI bootstrap bridge, and import coverage auditor.
 
 pub mod audio_apu;

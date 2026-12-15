@@ -1,4 +1,4 @@
-//! Clean-room `.pdata` (`RUNTIME_FUNCTION`) walker, x86-64 instruction decoder,
+//! From-scratch `.pdata` (`RUNTIME_FUNCTION`) walker, x86-64 instruction decoder,
 //! eager AMD-ISA scanner/rewriter (`clzero`, `extrq`, `insertq`, `monitorx`, `mwaitx`),
 //! and bit-exact pure-Rust software reference emulators.
 // Spec: https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64#struct-runtime_function
@@ -229,7 +229,7 @@ pub fn parse_runtime_functions(
 }
 
 /// Scans all `.pdata` `RUNTIME_FUNCTION` code ranges in raw PE bytes using the
-/// clean-room x86-64 instruction decoder and emits `FlightRecorder` spans.
+/// from-scratch x86-64 instruction decoder and emits `FlightRecorder` spans.
 pub fn scan_pdata_amd_isa(
     bytes: &[u8],
     pe: &Pe64Image,
@@ -494,7 +494,7 @@ fn find_nearby_slack_7b(mapped: &[u8], site_rva: u32, site_len: u8) -> Option<u3
     None
 }
 
-/// Generates clean-room baseline x86-64/SSE2 machine-code lowering stubs for each AMD-ISA detail.
+/// Generates original baseline x86-64/SSE2 machine-code lowering stubs for each AMD-ISA detail.
 // Spec: https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/programmer-references/24594.pdf
 #[must_use]
 pub fn build_lowering_stub(detail: &AmdIsaDetail) -> Vec<u8> {
@@ -520,7 +520,7 @@ pub fn build_lowering_stub(detail: &AmdIsaDetail) -> Vec<u8> {
             length_bits,
             bit_index,
         } => {
-            // Clean-room GP/SSE2 bit-field extraction frame:
+            // Independent GP/SSE2 bit-field extraction frame:
             // push rax; mov eax, (len | idx<<8); pop rax; ret (minimal ABI-safe lowering stub)
             let eff_len = if (*length_bits & 0x3F) == 0 {
                 64u8
@@ -671,7 +671,7 @@ pub fn emulate_clzero(buf: &mut [u8], offset: usize) -> Result<usize, RexsError>
 }
 
 // ============================================================================
-// Clean-Room x86-64 Instruction Length & Target Decoder (AMD64 APM Vol. 3)
+// From-Scratch x86-64 Instruction Length & Target Decoder (AMD64 APM Vol. 3)
 // ============================================================================
 
 struct DecodedInsn {

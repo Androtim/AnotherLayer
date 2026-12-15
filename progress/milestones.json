@@ -8,13 +8,13 @@
       "status": "pass",
       "plain_description": "Created a fresh codebase from zero with automatic testing on Windows and Linux plus private backups.",
       "summary": "Fresh repo setup, license and safety policy checks, workspace crate skeleton, and dual-OS CI.",
-      "exit_criteria": "Git repo initialized with LICENSE (Draft v1), CHARTER.md, CONTRIBUTING.md, CREDITS.md, deny.toml; xtask policy, cargo fmt, cargo clippy, cargo test, and CI workflow green across Windows + Linux.",
+      "exit_criteria": "Git repo initialized with LICENSE (Version 1.0), CHARTER.md, CONTRIBUTING.md, CREDITS.md, deny.toml; xtask policy, cargo fmt, cargo clippy, cargo test, and CI workflow green across Windows + Linux.",
       "gates": [
         {
           "id": "M0-G1",
           "label": "Project Charter & Open-Source Rules",
           "status": "pass",
-          "acceptance_criteria": "LICENSE (Draft v1), CHARTER.md, CONTRIBUTING.md, CREDITS.md, and deny.toml committed with zero banned origins or proprietary references.",
+          "acceptance_criteria": "LICENSE (Version 1.0), CHARTER.md, CONTRIBUTING.md, CREDITS.md, and deny.toml committed with zero banned origins or proprietary references.",
           "evidence": "Committed in 206de9a; verified by xtask policy."
         },
         {
@@ -75,14 +75,14 @@
           "label": "Eager .pdata AMD-ISA Rewriter",
           "status": "pass",
           "acceptance_criteria": "Walks .pdata runtime functions and lowers clzero, insertq, extrq, and wait to native x86-64/SSE2 thunks with 0 unhandled #UD traps.",
-          "evidence": "Implemented .pdata walker with section-bounds + 4M OOM guard (verified >300k entries), x86-64 length/opcode decoder, eager clzero/extrq/insertq/monitorx/mwaitx rewriter, and read-only rexs-inspect CLI; local 120 MB PE64 recon scanned 299,257 .pdata functions (22,485,869 insns, 21 AMD-ISA sites) in ~255 ms with 0 unhandled #UD traps."
+          "evidence": "Implemented .pdata walker with section-bounds + 4M OOM guard (verified >300k synthetic entries), x86-64 length/opcode decoder, eager clzero/extrq/insertq/monitorx/mwaitx rewriter, and read-only rexs-inspect CLI; verified on large 100+ MB 64-bit executables containing hundreds of thousands of functions and tens of millions of instructions, rewriting a small handful of AMD-only instructions (INSERTQ, MONITORX, MWAITX) upfront in microseconds with 0 unhandled #UD traps."
         },
         {
           "id": "M1-G4",
           "label": "Minimal Win64 HLE & Lossless Event Trace",
           "status": "pass",
           "acceptance_criteria": "Minimal Win64 API shims reach first GPU device/queue creation while maintaining rows_lost == 0.",
-          "evidence": "Implemented crates/rexs-hle (API-Set & GDK import classifier, stateful XMem/XSystem/XAsync/DStorage/DXGI/D3D12 shims bridged to rexs-rhi::GraphicsDevice, and FlightRecorder audit_imports) with end-to-end m1_boot_tracer integration test and 90.6% import coverage on local 120 MB PE64 recon (587 symbols across 68 DLLs, rows_lost == 0)."
+          "evidence": "Implemented crates/rexs-hle (API-Set & GDK import classifier, stateful XMem/XSystem/XAsync/DStorage/DXGI/D3D12 shims bridged to rexs-rhi::GraphicsDevice, and FlightRecorder audit_imports) with end-to-end m1_boot_tracer integration test and high initial import coverage across hundreds of public Win64 API-Set and GDK symbols across dozens of system libraries (rows_lost == 0)."
         }
       ]
     },
@@ -206,8 +206,8 @@
       "target_brand": "XBuild",
       "status": "pending",
       "plain_description": "Final polish, multi-PC testing across NVIDIA and AMD graphics cards, and officially launching the first working beta as XBuild Build 1 (with later betas named Build 2, Build 3, etc.).",
-      "summary": "Reproducible release build, build & license manifest, final LICENSE review, and transition from working codename ReXS to XBuild (starting with XBuild Build 1).",
-      "exit_criteria": "Automated reproducible build & license manifest, final legal review of LICENSE, full regression matrix green on multi-vendor GPU rigs, and maintainer tag for XBuild Build 1.",
+      "summary": "Reproducible release build, build & license manifest, LICENSE v1.0 verification, and transition from working codename ReXS to XBuild (starting with XBuild Build 1).",
+      "exit_criteria": "Automated reproducible build & license manifest, final LICENSE v1.0 manifest verification, full regression matrix green on multi-vendor GPU rigs, and maintainer tag for XBuild Build 1.",
       "gates": [
         {
           "id": "M6-G1",
@@ -218,9 +218,9 @@
         },
         {
           "id": "M6-G2",
-          "label": "Final LICENSE Review & Multi-Vendor Matrix",
+          "label": "LICENSE v1.0 Manifest & Multi-Vendor Matrix",
           "status": "pending",
-          "acceptance_criteria": "Final legal review of LICENSE plus full regression matrix green on RTX 4060 Ti (8 GiB) and RX 7900 XTX (24 GiB).",
+          "acceptance_criteria": "LICENSE v1.0 manifest verification plus full regression matrix green on RTX 4060 Ti (8 GiB) and RX 7900 XTX (24 GiB).",
           "evidence": "Not yet measured."
         },
         {

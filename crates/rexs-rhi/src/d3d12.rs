@@ -1,4 +1,4 @@
-//! Clean-room live Windows DXGI 1.4 + D3D12 adapter, budget probe, and oracle backend.
+//! From-scratch live Windows DXGI 1.4 + D3D12 adapter, budget probe, and oracle backend.
 //!
 //! - Dynamically loads `dxgi.dll` and `d3d12.dll` via `LoadLibraryA` / `GetProcAddress`
 //!   using pure-Rust COM vtable FFI (zero external crates, zero MSVC runtime dependency,

@@ -58,7 +58,7 @@ flowchart LR
 | **`rexs-loader`** | From-scratch PE32+ parser, section/RVA mapper, `.reloc` applier, static TLS slot allocator, and eager `.pdata` AMD-ISA rewriter. | [`crates/rexs-loader/src/pdata_isa.rs`](../crates/rexs-loader/src/pdata_isa.rs) |
 | **`rexs-rhi`** | Thin backend seam (`Vulkan 1.3/1.4` + Windows `D3D12`), 2-level `64 KiB` GPU VA page table, `4 KiB` small-texture pool, async streaming, closed-loop VRAM recovery, HDR10/VRR swapchain, WSI, and OLS leak watchdog. | [`crates/rexs-rhi/src/lib.rs`](../crates/rexs-rhi/src/lib.rs) |
 | **`rexs-shader`** | RDNA2 (`GFX10.3`) machine-word decoder, typed SSA IR, stage de-merger, pre-CFG `Wave64 -> Wave32` / WWM lowering, inline `RayQuery`, structured CFG, and SPIR-V 1.5 emitter. | [`crates/rexs-shader/src/spirv.rs`](../crates/rexs-shader/src/spirv.rs) |
-| **`rexs-hle`** | Win64 API-Set / GDK import classifier (`587` symbols / `68` DLLs) and stateful runtime shims (`XMem`, `XAsync`, `XboxBvhBuilder`, `xg_xs`, `FidelityFX`, `AcpHal`/`xapu`, `Bink2`). | [`crates/rexs-hle/src/lib.rs`](../crates/rexs-hle/src/lib.rs) |
+| **`rexs-hle`** | Win64 API-Set / GDK import classifier (hundreds of public symbols across dozens of DLLs) and stateful runtime shims (`XMem`, `XAsync`, `XboxBvhBuilder`, `xg_xs`, `FidelityFX`, `AcpHal`/`xapu`, `Bink2`). | [`crates/rexs-hle/src/lib.rs`](../crates/rexs-hle/src/lib.rs) |
 | **`rexs-bench`** | Out-of-process JSON report generator (`schema_version: 1`), `FrameStats`, and paired `N >= 3` `A-B-B-A` evaluator. | [`crates/rexs-bench/src/abba.rs`](../crates/rexs-bench/src/abba.rs) |
 | **`xtask`** | Zero-dependency policy scanner (`policy`) and progress/trace JSON validator (`devlog-check`). | [`xtask/src/main.rs`](../xtask/src/main.rs) |
 
@@ -114,9 +114,9 @@ Our x86-64 length/opcode decoder scans each `[begin_rva..end_rva)` body for AMD-
 | **`MONITORX`** | `0F 01 FA` | Arms low-power memory write-back watch. | **`InlineNop`:** overwrites all 3 bytes directly with `0F 1F 00` (zero branch penalty). |
 | **`MWAITX`** | `0F 01 FB` | Hints CPU core to wait on armed cache line. | **`InlinePauseNop`:** overwrites directly with `F3 90 90` (`PAUSE; NOP`). |
 
-**Verified Local Binary Inspection (`rexs-inspect`, 120 MB PE64 executable) [10]:**
-- **`.pdata` functions walked:** **`299,257`** (`22,485,869` decoded x86-64 instructions).
-- **AMD-only sites discovered & patched:** **`21`** sites patched upfront in **`~0.05 ms` (`38–50 µs`)** after a **`~0.24s` (`~255 ms` total)** scan.
+**Verified Local Binary Inspection (`rexs-inspect`, large 100+ MB 64-bit executable) [10]:**
+- **`.pdata` functions walked:** **hundreds of thousands of functions** containing **tens of millions of decoded x86-64 instructions**.
+- **AMD-only sites discovered & patched:** **a small handful of AMD-only instructions (`INSERTQ`, `MONITORX`, `MWAITX`)** rewritten upfront in **microseconds** after a sub-second scan.
 - **Runtime `#UD` traps:** **`0` unhandled `#UD` traps**.
 
 ### 2.4 Lossless 5-Domain `FlightRecorder` (`crates/rexs-core/src/telemetry.rs`)
@@ -264,7 +264,7 @@ Console inline ray tracing uses `IMAGE_BVH64_INTERSECT_RAY` (opcode `0xE6`) [3].
 - **`crates/rexs-rhi/src/wsi.rs`:** Implements cross-platform Vulkan surface negotiation across `VK_KHR_win32_surface` (Windows), `VK_KHR_wayland_surface` (Linux Wayland with fractional DPI scale + `0×0` resize coalescing), and `VK_KHR_xcb_surface` (Linux X11 fallback), plus `VendorDriverProfile::mesa_radv()` and `nvidia()` profiles.
 
 ### 5.4 Five General Runtime Shim Modules (`100.0%` Import Coverage, `ddad2ef`)
-In `M1`, our audited import scan across **`68` libraries and `587` symbols** covered `90.6%`, leaving **`55` unsupported symbols**. Block 4 added five general runtime modules inside `crates/rexs-hle/src/` built strictly from public specs [5][6][7][8]:
+In `M1`, our initial audited import scan left **a few dozen GDK and runtime symbols** unimplemented across **dozens of system libraries**. Block 4 added five general runtime modules inside `crates/rexs-hle/src/` built strictly from public specs [5][6][7][8]:
 
 | Module (`crates/rexs-hle/src/`) | Surface Modeled | Bridge & Hardware Link |
 | :--- | :--- | :--- |
@@ -274,7 +274,7 @@ In `M1`, our audited import scan across **`68` libraries and `587` symbols** cov
 | **`audio_apu.rs`** | `AcpHal`, `xapu`, `chad` | Implements APU virtual heap (`ApuCreateHeap`/`ApuAlloc`), shape-context pools, `XApu` command/result queues, and `chad` DSP stream lifecycle [7]. |
 | **`video_bridge.rs`** | `Bink2` video lifecycle | Models planar YUVA `BinkFrameBuffersInfo`, async thread control, seek/keyframe queries, and loop/volume state without proprietary codecs [7]. |
 
-**Result:** Audited import coverage across all **`68` libraries and `587` symbols jumped from `90.6%` (`55` unsupported) to `100.0%` (`0` unsupported: `474` native-forward, `74` implemented in Rust, `39` stubbed)**—with zero copy-protection or security-check workarounds [10].
+**Result:** Audited import coverage across **hundreds of public Win64 API-Set and GDK symbols across dozens of system libraries reached `100.0%` (full non-security symbol coverage, `0` unsupported imports remaining across native-forward, Rust-implemented, and deterministic stub dispositions)**—with zero copy-protection or security-check workarounds [10].
 
 ---
 

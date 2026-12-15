@@ -1,4 +1,4 @@
-//! Clean-room directional GPU memory allocator:
+//! From-scratch directional GPU memory allocator:
 //! - `4 KiB` small-texture sub-allocator pool inside `64 KiB` / `2 MiB` device slabs
 //! - Fence-epoch gated, LRU bounded placed-resource reuse cache driven smoothly
 //!   by `AdaptiveVramController` headroom & pressure (zero hardcoded VRAM cliffs)

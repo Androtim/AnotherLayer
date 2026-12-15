@@ -864,7 +864,7 @@ impl TelemetrySnapshot {
             RunKind::SyntheticUnitHarness | RunKind::LiveHardware => "benchmark",
         };
         let summary = format!(
-            "Clean-room {} telemetry ({}) with rows_lost={}, pe_sections={}, relocs={}, tls_bytes={}, pdata_funcs={}, amd_isa_detected={}, amd_isa_rewritten={}, ud_traps_unhandled={}.",
+            "Independent {} telemetry ({}) with rows_lost={}, pe_sections={}, relocs={}, tls_bytes={}, pdata_funcs={}, amd_isa_detected={}, amd_isa_rewritten={}, ud_traps_unhandled={}.",
             self.provenance.brand,
             self.provenance.run_kind.as_str(),
             self.rows_lost,
@@ -880,7 +880,7 @@ impl TelemetrySnapshot {
         out.push_str("{\n");
         out.push_str("  \"schema_version\": \"0.1\",\n");
         let _ = writeln!(out, "  \"id\": \"{}\",", escape_json(&safe_id));
-        // "shared" is the clean-room neutral project enum in knowledge-record.schema.json.
+        // "shared" is the neutral project enum in knowledge-record.schema.json.
         out.push_str("  \"project\": \"shared\",\n");
         let _ = writeln!(out, "  \"kind\": \"{kind}\",");
         let _ = writeln!(
@@ -1050,7 +1050,7 @@ impl TelemetrySnapshot {
                 out.push_str("    \"Captured on a single host hardware configuration; verify across multi-vendor rigs before promotion.\",\n");
             }
         }
-        out.push_str("    \"Absolute local host file paths are stripped to maintain clean-room provenance isolation.\"\n");
+        out.push_str("    \"Absolute local host file paths are stripped to maintain independent host-path isolation.\"\n");
         out.push_str("  ],\n");
         out.push_str("  \"confidence\": 1.0\n");
         out.push_str("}\n");

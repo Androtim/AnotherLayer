@@ -7,9 +7,9 @@
 ## 1. Original-Work Rule #0 & Governance Guarantees
 
 1. **Zero-Line Inheritance Firewall:** Zero source lines, zero copied helper functions, zero shader-replacement directories, zero proprietary binary constant tables, and zero proprietary title assets or names may enter this repository.
-2. **Two-Room Separation:**
-   - **Room 1 (Black-Box Recon):** Inspects executables only at binary/runtime boundaries using neutral static/trace inspection tools and emits neutral interface specifications into `specs/`.
-   - **Room 2 (From-Scratch Implementation):** Reads only `specs/`, this repository, and official vendor manuals (Microsoft PE/COFF & DirectX-Specs, Khronos Vulkan 1.3/1.4 & SPIR-V, AMD RDNA ISA manuals).
+2. **Strict Separation Between Inspection & Implementation:**
+   - **Interface Inspection:** Inspects executables only at binary/runtime boundaries using neutral static/trace inspection tools and emits neutral interface specifications into `specs/`.
+   - **From-Scratch Implementation:** Reads only `specs/`, this repository, and official vendor manuals (Microsoft PE/COFF & DirectX-Specs, Khronos Vulkan 1.3/1.4 & SPIR-V, AMD RDNA ISA manuals).
 3. **Mandatory Specification Tags:** Every PE/ABI struct, ISA opcode table, or graphics extension constant carries an adjacent `// Spec: <Official Vendor URL or specs/<id>>` comment.
 4. **Automated Enforcement (`xtask policy` + `cargo-deny`):**
    - `cargo run -p xtask -- policy` rejects banned origin strings, proprietary title identifiers, shader-replacement paths, legacy binary table references, GPL/copyleft license markers in manifests/lockfiles, blobs `> 1 MB`, and secret patterns.
@@ -115,10 +115,10 @@ Every milestone enforces a **"Delete Before Advancing"** declutter audit (purge 
 
 | Gate | Scope | Exit Criteria |
 | :--- | :--- | :--- |
-| **M0** | **Foundation & Governance** | Git repo initialized with `LICENSE` (Draft v1), `CHARTER.md`, `CONTRIBUTING.md`, `CREDITS.md`, `deny.toml`; `xtask policy`, `cargo fmt`, `cargo clippy`, `cargo test`, and CI workflow green across Windows + Linux. |
+| **M0** | **Foundation & Governance** | Git repo initialized with `LICENSE` (Version 1.0), `CHARTER.md`, `CONTRIBUTING.md`, `CREDITS.md`, `deny.toml`; `xtask policy`, `cargo fmt`, `cargo clippy`, `cargo test`, and CI workflow green across Windows + Linux. |
 | **M1** | **PE64 Mapping & `.pdata` ISA Rewriter** | From-scratch PE64 mapper, static TLS, eager `.pdata` AMD-ISA rewriter (`clzero`/`insertq`/`extrq`/`wait`), minimal HLE reaching first GPU device/queue init with `0` unhandled `#UD` traps and lossless event trace. |
 | **M2** | **Thin `rexs-rhi` Bring-Up & First Draw Oracles** | `D3D12` oracle + `Vulkan 1.3/1.4` backend, 2-level `64 KiB` VA page table, 5-class ownership, shader pipeline with `>= 98%` `spirv-val` pass rate, 100% GPU differential ISA oracle parity, and first deterministic frame `SSIM >= 0.995` vs `D3D12` oracle. |
 | **M3** | **Streaming, Memory Reuse & Closed-Loop VRAM Stability** | Async transfer streaming, `32 MiB` bounded placed reuse, `4 KiB` small-texture pool (with vendor alignment guard), `4 MiB` readback cap, and live closed-loop VRAM pressure recovery passing synthetic thrash/pressure tests with `0` OOM/DRED. |
 | **M4** | **Full Fidelity & Hardware Ray Tracing** | Full command-list/shader coverage, hardware `RayQuery` lowering + serialized AS storage, HDR/VRR swapchain bridge, and deterministic 4K visual parity (`SSIM >= 0.990`) with RT OFF & RT ON. |
 | **M5** | **Cross-Platform Linux Parity & Endurance Soaks** | Full Linux `winevulkan`/WSI feature parity with Windows, multi-hour VRAM pressure soak tests proving bidirectional quality recovery, `0` validation/TDR errors, and `N >= 3` paired `ABBA` median+IQR gates. |
-| **M6** | **Release Hardening & `XBuild Build 1` Packaging** | Automated reproducible build & license manifest, final legal review of `LICENSE`, full regression matrix green on multi-vendor GPU rigs, and maintainer tag for first official public beta **`XBuild Build 1`** (followed by `Build 2`, `Build 3`, ...). |
+| **M6** | **Release Hardening & `XBuild Build 1` Packaging** | Automated reproducible build & license manifest, final `LICENSE` v1.0 manifest verification, full regression matrix green on multi-vendor GPU rigs, and maintainer tag for first official public beta **`XBuild Build 1`** (followed by `Build 2`, `Build 3`, ...). |
