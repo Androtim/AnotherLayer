@@ -6,6 +6,7 @@
   "beta_milestone": "M6",
   "current_stage": "M1 (3/4 gates)",
   "status_note": "M0 complete (5/5). M1-G1..G3 complete: PE64 .reloc, static TLS, eager .pdata AMD-ISA rewriter, rexs-inspect CLI, and lossless 5-domain FlightRecorder (rows_lost == 0).",
+  "plain_status_note": "Foundation is complete, and this week we are finishing the game-code loader and CPU instruction translator so Windows and Linux PCs can initialize the graphics device.",
   "repo_visibility": "private-preview",
   "brand_transition_rule": "Change display_name from ReXS to Build1 when M6 working beta is reached.",
   "verification_rigs": [

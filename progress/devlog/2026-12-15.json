@@ -2,9 +2,21 @@
   "schema_version": 1,
   "date": "2026-12-15",
   "title": "Day 1: Clean-Room M0 Workspace, Policy Guards, M1 Crate Skeleton & Progress Schema",
+  "plain_title": "Day 1: Project foundation complete & CPU loader underway",
   "stage": "M1 (3/4 gates)",
   "brand": "ReXS",
   "summary": "Bootstrapped the standalone clean-room ReXS workspace from scratch (M0 5/5 complete), then implemented M1's lossless 5-domain FlightRecorder (rows_lost == 0, JSONL + OrviaKnowledge v0.1 export), PE32+ base relocations + static TLS (M1-G2), eager .pdata AMD-ISA decoder/rewriter + read-only rexs-inspect CLI (M1-G3), and wired the live Subsystem Flight Recorder Monitor into the local Telemetry & Tracing dashboard.",
+  "plain_summary": "We kicked off the clean-room ReXS project from a fresh repository, locked in automated safety and license checks across Windows and Linux, and finished three of the four core loader milestones needed to read and translate game code safely on standard PCs.",
+  "highlights": [
+    "Finished setting up automated clean-room safety, license, and build checks across both Windows and Linux.",
+    "Built the executable loader and memory relocation pieces so Windows 64-bit game binaries map cleanly in memory.",
+    "Built the instruction translator that lets Xbox AMD CPU instructions run cleanly on standard Intel and AMD PCs without crashes.",
+    "Added a lossless telemetry recorder that captures memory, loader, and frame-timing events without dropping a single row."
+  ],
+  "plain_next_focus": [
+    "Connect minimal Windows API shims so the loader can reach its first graphics device and command queue initialization.",
+    "Start bringing up the live Vulkan and Direct3D 12 graphics backends."
+  ],
   "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"],
   "commits": [
     {
