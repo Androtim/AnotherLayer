@@ -2221,6 +2221,21 @@ pub fn build_rdna2_valu_program() -> Vec<u32> {
     enc.finish()
 }
 
+/// Builds an RDNA2 compute kernel exercising `v_cvt_pkrtz_f16_f32`:
+/// `out[i] = pack_f16x2_rtz(x, -x)` with `x = in[i]` (low half = `x`, high half = `-x`).
+/// The `u32` result is written to the output buffer as raw bits.
+#[must_use]
+pub fn build_rdna2_pkrtz_program() -> Vec<u32> {
+    let mut enc = Rdna2Encoder::new();
+    // s[0..3] = input storage buffer, s[4..7] = output storage buffer
+    enc.buffer_load_dword(1, 0, 0, 0);
+    enc.v_mul_f32(2, Rdna2Operand::InlineFloatBits((-1.0f32).to_bits()), 1);
+    enc.v_cvt_pkrtz_f16_f32(3, Rdna2Operand::Vgpr(1), 2);
+    enc.buffer_store_dword(3, 0, 4, 0);
+    enc.s_endpgm();
+    enc.finish()
+}
+
 /// Builds a genuine AMD RDNA2 machine-word inline ray-tracing (`IMAGE_BVH64_INTERSECT_RAY` `0xE6`)
 /// shader that traces 64x64 primary camera rays, blends triangle barycentrics vs a vertical sky
 /// gradient, packs RGBA8, and stores into an output `u32` storage buffer.
@@ -2587,6 +2602,37 @@ pub fn compile_m4_valu_shader(
     ];
     compile_rdna2_to_spirv(
         "m4_rdna2_valu",
+        ShaderStage::Compute,
+        [64, 1, 1],
+        bindings,
+        &words,
+        wave_target,
+        recorder,
+    )
+}
+
+/// Compiles the RDNA2 `v_cvt_pkrtz_f16_f32` parity program to SPIR-V 1.5.
+pub fn compile_m4_pkrtz_shader(
+    wave_target: WaveTarget,
+    recorder: Option<&FlightRecorder>,
+) -> Result<CompiledRdna2Shader, RexsError> {
+    let words = build_rdna2_pkrtz_program();
+    let bindings = vec![
+        BindingDesc {
+            set: 0,
+            binding: 0,
+            kind: BindingKind::StorageBufferF32 { readonly: true },
+            name: "in_buf".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 1,
+            kind: BindingKind::StorageBufferF32 { readonly: false },
+            name: "out_buf".to_owned(),
+        },
+    ];
+    compile_rdna2_to_spirv(
+        "m4_rdna2_pkrtz",
         ShaderStage::Compute,
         [64, 1, 1],
         bindings,
@@ -3105,6 +3151,68 @@ pub fn reference_valu_f32(input: &[f32]) -> Vec<f32> {
             r.min(s).mul_add(2.0, r.max(s))
         })
         .collect()
+}
+
+/// Exact value of a finite binary16 bit pattern (sign ignored), as `f64`.
+// Spec: IEEE 754-2019 binary16: 1 sign, 5 exponent (bias 15), 10 mantissa bits.
+fn half_magnitude_f64(h: u16) -> f64 {
+    let exp = i32::from((h >> 10) & 0x1F);
+    let mant = f64::from(h & 0x3FF);
+    if exp == 0 {
+        mant * 2f64.powi(-24)
+    } else {
+        (1.0 + mant / 1024.0) * 2f64.powi(exp - 15)
+    }
+}
+
+/// Independent reference for `f32 -> f16` round toward zero: the largest finite half whose
+/// magnitude does not exceed `|x|` (searched, not computed with the shader's bit tricks).
+/// NaN returns a quiet NaN pattern; Inf stays Inf; finite overflow saturates to `0x7BFF`.
+#[must_use]
+pub fn reference_f32_to_f16_rtz(x: f32) -> u16 {
+    let sign: u16 = if x.is_sign_negative() { 0x8000 } else { 0 };
+    if x.is_nan() {
+        return sign | 0x7E00;
+    }
+    if x.is_infinite() {
+        return sign | 0x7C00;
+    }
+    let mag = f64::from(x.abs());
+    let mut best: u16 = 0;
+    for h in 0..=0x7BFFu16 {
+        if half_magnitude_f64(h) <= mag {
+            best = h;
+        } else {
+            break;
+        }
+    }
+    sign | best
+}
+
+/// Reference for `m4_rdna2_pkrtz`: `pack(x, -x)` as `(hi << 16) | lo` per input.
+#[must_use]
+pub fn reference_pkrtz_f16x2(input: &[f32]) -> Vec<u32> {
+    input
+        .iter()
+        .map(|&x| {
+            let lo = u32::from(reference_f32_to_f16_rtz(x));
+            let hi = u32::from(reference_f32_to_f16_rtz(-x));
+            (hi << 16) | lo
+        })
+        .collect()
+}
+
+/// Compares two packed `f16x2` words half by half; any NaN must match as NaN (payload and
+/// sign of NaNs are not architecturally defined), everything else bit-exact.
+#[must_use]
+pub fn pkrtz_words_match(gpu: u32, reference: u32) -> bool {
+    let is_nan = |h: u32| (h & 0x7C00) == 0x7C00 && (h & 0x03FF) != 0;
+    [
+        (gpu & 0xFFFF, reference & 0xFFFF),
+        (gpu >> 16, reference >> 16),
+    ]
+    .iter()
+    .all(|&(g, r)| if is_nan(r) { is_nan(g) } else { g == r })
 }
 
 /// Pure-Rust CPU Möller–Trumbore ray-triangle intersection reference for the 64x64

@@ -36,22 +36,23 @@ pub use spirv::{
     build_rdna2_3d_vertex_program, build_rdna2_4k_rtoff_program, build_rdna2_4k_rton_program,
     build_rdna2_compute_alu_program, build_rdna2_compute_loop_program,
     build_rdna2_expanded_tex_branch_program, build_rdna2_indirect_args_compute_program,
-    build_rdna2_rayquery_program, build_rdna2_shadow_depth_vertex_program,
-    build_rdna2_shadow_lit_fragment_program, build_rdna2_ubo_compute_program,
-    build_rdna2_valu_program, compile_m4_3d_fragment_shader, compile_m4_3d_vertex_shader,
-    compile_m4_4k_rtoff_shader, compile_m4_4k_rton_shader, compile_m4_bindless_tex_shader,
-    compile_m4_compute_alu_shader, compile_m4_compute_loop_shader,
-    compile_m4_expanded_tex_branch_shader, compile_m4_fragment_shader, compile_m4_rayquery_shader,
-    compile_m4_ubo_compute_shader, compile_m4_valu_shader, compile_m4_vertex_shader,
-    compile_m5_indirect_args_compute_shader, compile_m5_shadow_depth_vertex_shader,
-    compile_m5_shadow_lit_fragment_shader, compile_rdna2_to_spirv,
-    compile_rdna2_to_spirv_with_inputs, emit_spirv, m4_ubo_compute_bindings,
-    reference_4k_rtoff_rgba8, reference_4k_rton_rgba8, reference_compute_alu_f32,
-    reference_compute_loop_f32, reference_expanded_tex_branch_rgba8,
-    reference_rayquery_triangle_rgba8, reference_ubo_compute_f32, reference_valu_f32,
-    validate_spirv, CompiledRdna2Shader, SpirvCompileResult, SpirvValidationReport,
-    EXEC_MODEL_FRAGMENT, EXEC_MODEL_GL_COMPUTE, EXEC_MODEL_VERTEX, M4_4K_RT_TRIANGLE_VERTICES,
-    M4_LOOP_ITERATIONS, M4_TRIANGLE_VERTICES, SPIRV_MAGIC, SPIRV_VERSION_1_5,
+    build_rdna2_pkrtz_program, build_rdna2_rayquery_program,
+    build_rdna2_shadow_depth_vertex_program, build_rdna2_shadow_lit_fragment_program,
+    build_rdna2_ubo_compute_program, build_rdna2_valu_program, compile_m4_3d_fragment_shader,
+    compile_m4_3d_vertex_shader, compile_m4_4k_rtoff_shader, compile_m4_4k_rton_shader,
+    compile_m4_bindless_tex_shader, compile_m4_compute_alu_shader, compile_m4_compute_loop_shader,
+    compile_m4_expanded_tex_branch_shader, compile_m4_fragment_shader, compile_m4_pkrtz_shader,
+    compile_m4_rayquery_shader, compile_m4_ubo_compute_shader, compile_m4_valu_shader,
+    compile_m4_vertex_shader, compile_m5_indirect_args_compute_shader,
+    compile_m5_shadow_depth_vertex_shader, compile_m5_shadow_lit_fragment_shader,
+    compile_rdna2_to_spirv, compile_rdna2_to_spirv_with_inputs, emit_spirv,
+    m4_ubo_compute_bindings, pkrtz_words_match, reference_4k_rtoff_rgba8, reference_4k_rton_rgba8,
+    reference_compute_alu_f32, reference_compute_loop_f32, reference_expanded_tex_branch_rgba8,
+    reference_f32_to_f16_rtz, reference_pkrtz_f16x2, reference_rayquery_triangle_rgba8,
+    reference_ubo_compute_f32, reference_valu_f32, validate_spirv, CompiledRdna2Shader,
+    SpirvCompileResult, SpirvValidationReport, EXEC_MODEL_FRAGMENT, EXEC_MODEL_GL_COMPUTE,
+    EXEC_MODEL_VERTEX, M4_4K_RT_TRIANGLE_VERTICES, M4_LOOP_ITERATIONS, M4_TRIANGLE_VERTICES,
+    SPIRV_MAGIC, SPIRV_VERSION_1_5,
 };
 
 #[cfg(test)]
@@ -231,6 +232,54 @@ mod tests {
         assert_eq!(reference_valu_f32(&[4.0]), vec![3.0]);
         // x = 1: rsq = sqrt = 1 -> 1*2 + 1.
         assert_eq!(reference_valu_f32(&[1.0]), vec![3.0]);
+    }
+
+    #[test]
+    fn f32_to_f16_rtz_reference_truncates_toward_zero() {
+        // Exactly representable.
+        assert_eq!(reference_f32_to_f16_rtz(1.0), 0x3C00);
+        assert_eq!(reference_f32_to_f16_rtz(-2.0), 0xC000);
+        assert_eq!(reference_f32_to_f16_rtz(65504.0), 0x7BFF);
+        // Above the half midpoint 1 + 1.5 * 2^-10: round-to-nearest would give 0x3C02, RTZ keeps 0x3C01.
+        assert_eq!(reference_f32_to_f16_rtz(1.0015), 0x3C01);
+        assert_eq!(reference_f32_to_f16_rtz(-1.0015), 0xBC01);
+        // Finite overflow saturates to the largest finite half, never Inf.
+        assert_eq!(reference_f32_to_f16_rtz(65535.0), 0x7BFF);
+        assert_eq!(reference_f32_to_f16_rtz(1.0e9), 0x7BFF);
+        // Half denormals: smallest is 2^-24, anything below underflows to zero.
+        assert_eq!(reference_f32_to_f16_rtz(2f32.powi(-24)), 0x0001);
+        assert_eq!(reference_f32_to_f16_rtz(2f32.powi(-24) * 1.9), 0x0001);
+        assert_eq!(reference_f32_to_f16_rtz(2f32.powi(-25)), 0x0000);
+        assert_eq!(reference_f32_to_f16_rtz(-0.0), 0x8000);
+        // Inf and NaN.
+        assert_eq!(reference_f32_to_f16_rtz(f32::INFINITY), 0x7C00);
+        assert_eq!(reference_f32_to_f16_rtz(f32::NEG_INFINITY), 0xFC00);
+        assert_eq!(reference_f32_to_f16_rtz(f32::NAN) & 0x7FFF, 0x7E00);
+        // Packing: low = x, high = -x.
+        assert_eq!(reference_pkrtz_f16x2(&[1.0]), vec![0xBC00_3C00]);
+        assert!(pkrtz_words_match(0x7E01_7C00, 0x7E00_7C00));
+        assert!(!pkrtz_words_match(0x3C00_3C00, 0x3C00_3C01));
+    }
+
+    #[test]
+    fn pkrtz_program_lowers_to_integer_ops_without_float16_capability() {
+        let compiled = compile_m4_pkrtz_shader(WaveTarget::Wave32, None).expect("pkrtz compiles");
+        assert_eq!(compiled.spirv.words[0], SPIRV_MAGIC);
+        let ops: Vec<&IrOp> = compiled
+            .ir_module
+            .blocks
+            .iter()
+            .flat_map(|b| b.ops.iter())
+            .map(|i| &i.op)
+            .collect();
+        // Two conversions, each with an overflow / normal / denormal / special select chain.
+        assert!(
+            ops.iter()
+                .filter(|o| matches!(o, IrOp::Select { .. }))
+                .count()
+                >= 10
+        );
+        assert!(ops.iter().any(|o| matches!(o, IrOp::BitcastF32ToU32(_))));
     }
 
     #[test]
