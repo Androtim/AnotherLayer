@@ -21,6 +21,7 @@
 - [Entry #4 — 2026-12-15: Async Transfer Queues, Timeline Semaphores, Live Closed-Loop VRAM Recovery, Leak Watchdog & Paired ABBA Benchmarks (`M3` + `M5`, `eb029b7`, `d145426`)](#entry-4--2026-12-15-async-transfer-queues-timeline-semaphores-live-closed-loop-vram-recovery-leak-watchdog--paired-abba-benchmarks-m3--m5-eb029b7-d145426)
 - [Entry #5 — 2026-12-15: Inside the RDNA2-to-SPIR-V Shader Compiler, Wave64→32 / WWM Lowering, Hardware RayQuery, 4K HDR/VRR & General Runtime Shims (`M4` + Block 4, `d660d12`, `70b044f`, `ddad2ef`)](#entry-5--2026-12-15-inside-the-rdna2-to-spir-v-shader-compiler-wave6432--wwm-lowering-hardware-rayquery-4k-hdrrrvrr--general-runtime-shims-m4--block-4-d660d12-70b044f-ddad2ef)
 - [Entry #6 — 2026-12-15: Live PE64 Memory Mapping (W^X), Native IAT Trampolines & Shader Loop Compilation (`OpLoopMerge`)](#entry-6--2026-12-15-live-pe64-memory-mapping-wx-native-iat-trampolines--shader-loop-compilation-oploopmerge)
+- [Entry #7 — 2026-12-15: Real 30-Minute Unattended RTX 4060 Ti Endurance Soak & Leak-Watchdog Proof (`M5`, `--m5-30min-soak`)](#entry-7--2026-12-15-real-30-minute-unattended-rtx-4060-ti-endurance-soak--leak-watchdog-proof-m5---m5-30min-soak)
 - [Specifications, Citations & Credits](#specifications-citations--credits)
 
 ---
@@ -334,6 +335,102 @@ Previously, `rexs-shader` handled forward `if/else` selection merges (`OpSelecti
 
 ---
 
+## Entry #7 — 2026-12-15: Real 30-Minute Unattended RTX 4060 Ti Endurance Soak & Leak-Watchdog Proof (`M5`, `--m5-30min-soak`)
+
+### Why a Real 30-Minute Unattended Soak Matters
+Fast synthetic runs only prove that a memory allocator works for a few seconds. Real graphics workloads run for half an hour or longer while other desktop applications open, allocate video memory, and close again. Slow leaks—even `1 MiB` per minute—or slab fragmentation that fails to return memory after repeated pressure spikes only surface when real Vulkan allocations, background DMA transfers, timeline fences, and driver budget queries run continuously over real wall-clock minutes.
+
+To prove long-run stability on live hardware, we added `--m5-30min-soak` to `rexs-gpu-probe` (`crates/rexs-rhi/src/bin/rexs-gpu-probe.rs`) and executed an unattended **`1,800.00`-second (`30.0`-minute)** endurance soak on our local **`NVIDIA GeForce RTX 4060 Ti`** (`8,188 MiB` total VRAM, `7,181.00 MiB` live `VK_EXT_memory_budget` baseline) [4][10].
+
+### 7.1 Real-Time 30-Minute Schedule, External Pressure Cycles & Live `VK_EXT_memory_budget` Loop
+The soak loop runs **`180` sub-ticks** paced strictly by `Instant::now()` wall-clock targets every **`10` seconds**, aggregated into **`31` minute-level telemetry samples (`M00` baseline + `M01`–`M30`)** spanning **`6` consecutive 5-minute stress/recovery cycles**:
+
+1. **Minutes `0–1` (`Baseline`):** `ReXS` holds `67` `64 MiB` `DEVICE_LOCAL` streaming slabs (`4,288 MiB`), a `32.00 MiB` bounded `2 MiB` placed-block reuse pool (`16` slabs), a `16 MiB` ReBAR `Upload` ring, and a `4 MiB` `HOST_CACHED` `Readback` staging buffer (`4,365.99 MiB` total live usage, `2,815.01 MiB` headroom, `60.80%` raw utilization).
+2. **Minutes `2–3` (`ExternalSurge`):** An independent `ExternalVulkanPressure` `VkInstance`/`VkDevice` opens and steps real `DEVICE_LOCAL` `vkAllocateMemory` chunks (`320 MiB/sub-tick`) up to **`+1,920.00 MiB` (`+1.875 GiB`)** while honoring a safety guard (`max_safe_total_util = 0.885`, `min_safe_headroom = 800 MiB`) [4]. Simultaneously, Windows/NVIDIA `VK_EXT_memory_budget` tightens our process `heapBudget` from **`7,181.00 MiB` down to `6,920.10 MiB` (`6,919.48 MiB` min)**—pushing raw utilization past `85.98%` and dropping headroom to **`969.82 MiB`**.
+3. **Smooth Closed-Loop Slab Shedding (Zero Hardcoded `if/else` Cliffs):** `AdaptiveVramController` filters live `VK_EXT_memory_budget` utilization through an exponential moving average (`ema_alpha = 0.40`) and enters `Elevated` above `0.82`. Smoothstep actuators (`throttle_factor` peaking at **`0.4000`**, `reported_budget_clamp_ratio` dropping to **`0.8600`**) drive two automatic responses without any VRAM-tier special cases:
+   - `VulkanStreamingEngine::apply_adaptive_actuators` multiplies headroom smoothstep (`0.05..0.25`), throttle scaling, and clamp ratio to lower `effective_reuse_cap_bytes` from **`32.00 MiB` down to `12.77 MiB`** and immediately frees only fence-retired (`completed_fence >= retired_fence`) LRU `2 MiB` `VkDeviceMemory` slabs (**`105` slabs evicted** across the 6 cycles, **`0` fence stalls**).
+   - `sync_streaming_cache` sheds `64 MiB` streaming slabs smoothly, pulling our own `rexs_workload_mib` down from **`4,365.99 MiB` to `3,705.66 MiB`**, keeping total GPU usage safely at `5,625.66 MiB` (`1,294.44 MiB` headroom) even with `+1,920.00 MiB` of external load active.
+4. **Minute `4` (`Recovery`):** `ExternalVulkanPressure::release_all()` calls `vkFreeMemory` on all external chunks. Within `3` consecutive `10`-second sub-ticks below `exit_elevated_ratio = 0.74` (`30`s hysteresis dwell), `AdaptiveVramController` returns cleanly to `Nominal` (`throttle_factor = 0.0`, `clamp_ratio = 1.0`), `effective_reuse_cap_bytes` returns to **`32.00 MiB`**, and `sync_streaming_cache` + reuse bursts restore our exact **`4,365.99 MiB`** baseline footprint in every single cycle (**`6/6` recoveries at minutes `5, 10, 15, 20, 25, 30`**).
+
+### 7.2 Continuous GPU Work & Rolling Least-Squares Leak Watchdog (`+0.0000 MiB/min`)
+Every `10`-second sub-tick executes real GPU work rather than sleeping idly:
+- **Async Transfer Queue + Timeline Semaphores:** **`1,134` async DMA uploads** (`13,553,664 B`) over the dedicated transfer queue and `ReBAR` staging ring, synchronized by **`1,315` completed `VK_KHR_timeline_semaphore` waits** [4].
+- **Suballocation & Placed Reuse:** **`181` `4 KiB` small-texture allocations** saving **`11,120,640 B`** (`10.61 MiB`) vs. unpooled `64 KiB` alignment, plus **`687` placed-block reuse hits** (`267` misses from pressure-evicted slabs).
+- **Bounded `HOST_CACHED` Readback:** **`180` byte-exact `4 KiB` readback verifications** (`741,376 B` total) plus **`1` verified `4 MiB` cap enforcement hit** (`5 MiB` readback rejected with `ErrorKind::BudgetExhausted`).
+
+Every sample feeds `MemoryGrowthWatchdog` (`crates/rexs-rhi/src/watchdog.rs`), which fits an ordinary least-squares (OLS) linear regression slope in **`MiB/min`** over the rolling steady-state window (`t_i` in minutes, `y_i` in `MiB`):
+
+```text
+  slope_mib_per_min = sum((t_i - mean_t) * (y_i - mean_y)) / sum((t_i - mean_t)^2)
+```
+
+To avoid false alarms when an external app suddenly opens (`+128 MiB` step jump) or closes (`-64 MiB` drop), `full_watchdog` resets its rolling window on large step discontinuities and only flags `LeakDetected` after `4` consecutive climbing intervals exceeding `1.0 MiB/min` and `12.0 MiB` net growth. In parallel, `steady_watchdog` evaluates every steady-state baseline and post-recovery minute sample (`19` samples spanning `M00`–`M30`) against a tighter `0.50 MiB/min` threshold.
+
+<svg viewBox="0 0 820 320" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Measured 30-Minute 6-Cycle RTX 4060 Ti VRAM Endurance Soak">
+  <rect x="0" y="0" width="820" height="320" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="64" y="22" font-family="sans-serif" font-size="13" font-weight="700" fill="#0f172a">RTX 4060 Ti Live 30-Minute Endurance Soak (M00–M30 · 6 Cycles · Steady OLS = +0.0000 MiB/min)</text>
+  <line x1="64.0" y1="38" x2="64.0" y2="268" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="64.0" y="286" text-anchor="middle" font-family="monospace" font-size="11" fill="#475569">M00</text>
+  <line x1="186.0" y1="38" x2="186.0" y2="268" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="186.0" y="286" text-anchor="middle" font-family="monospace" font-size="11" fill="#475569">M05</text>
+  <line x1="308.0" y1="38" x2="308.0" y2="268" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="308.0" y="286" text-anchor="middle" font-family="monospace" font-size="11" fill="#475569">M10</text>
+  <line x1="430.0" y1="38" x2="430.0" y2="268" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="430.0" y="286" text-anchor="middle" font-family="monospace" font-size="11" fill="#475569">M15</text>
+  <line x1="552.0" y1="38" x2="552.0" y2="268" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="552.0" y="286" text-anchor="middle" font-family="monospace" font-size="11" fill="#475569">M20</text>
+  <line x1="674.0" y1="38" x2="674.0" y2="268" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="674.0" y="286" text-anchor="middle" font-family="monospace" font-size="11" fill="#475569">M25</text>
+  <line x1="796.0" y1="38" x2="796.0" y2="268" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="796.0" y="286" text-anchor="middle" font-family="monospace" font-size="11" fill="#475569">M30</text>
+  <line x1="64" y1="268.0" x2="796" y2="268.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="56" y="272.0" text-anchor="end" font-family="monospace" font-size="11" fill="#475569">0 GiB</text>
+  <line x1="64" y1="210.5" x2="796" y2="210.5" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="56" y="214.5" text-anchor="end" font-family="monospace" font-size="11" fill="#475569">2 GiB</text>
+  <line x1="64" y1="153.0" x2="796" y2="153.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="56" y="157.0" text-anchor="end" font-family="monospace" font-size="11" fill="#475569">4 GiB</text>
+  <line x1="64" y1="95.5" x2="796" y2="95.5" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="56" y="99.5" text-anchor="end" font-family="monospace" font-size="11" fill="#475569">6 GiB</text>
+  <line x1="64" y1="38.0" x2="796" y2="38.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="56" y="42.0" text-anchor="end" font-family="monospace" font-size="11" fill="#475569">8 GiB</text>
+  <rect x="149.4" y="38" width="24.4" height="230" fill="#fef3c7" opacity="0.65"/>
+  <rect x="271.4" y="38" width="24.4" height="230" fill="#fef3c7" opacity="0.65"/>
+  <rect x="393.4" y="38" width="24.4" height="230" fill="#fef3c7" opacity="0.65"/>
+  <rect x="515.4" y="38" width="24.4" height="230" fill="#fef3c7" opacity="0.65"/>
+  <rect x="637.4" y="38" width="24.4" height="230" fill="#fef3c7" opacity="0.65"/>
+  <rect x="759.4" y="38" width="24.4" height="230" fill="#fef3c7" opacity="0.65"/>
+  <path d="M 64.0,268.0 L 64.0,268.0 L 88.4,268.0 L 112.8,268.0 L 137.2,223.1 L 161.6,214.1 L 186.0,268.0 L 210.4,268.0 L 234.8,268.0 L 259.2,223.1 L 283.6,214.1 L 308.0,268.0 L 332.4,268.0 L 356.8,268.0 L 381.2,223.1 L 405.6,214.1 L 430.0,268.0 L 454.4,268.0 L 478.8,268.0 L 503.2,223.1 L 527.6,214.1 L 552.0,268.0 L 576.4,268.0 L 600.8,268.0 L 625.2,223.1 L 649.6,214.1 L 674.0,268.0 L 698.4,268.0 L 722.8,268.0 L 747.2,223.1 L 771.6,214.1 L 796.0,268.0 L 796.0,268.0 Z" fill="#f97316" opacity="0.16"/>
+  <polyline fill="none" stroke="#64748b" stroke-width="1.8" stroke-dasharray="5 4" points="64.0,66.4 88.4,66.4 112.8,66.4 137.2,73.7 161.6,73.7 186.0,66.4 210.4,66.4 234.8,66.4 259.2,73.7 283.6,73.7 308.0,66.4 332.4,66.4 356.8,66.4 381.2,73.7 405.6,73.7 430.0,66.4 454.4,66.4 478.8,66.4 503.2,73.7 527.6,73.7 552.0,66.4 576.4,66.4 600.8,66.4 625.2,73.7 649.6,73.7 674.0,66.4 698.4,66.4 722.8,66.4 747.2,73.7 771.6,73.7 796.0,66.4"/>
+  <polyline fill="none" stroke="#f97316" stroke-width="2.2" stroke-linejoin="round" points="64.0,268.0 88.4,268.0 112.8,268.0 137.2,223.1 161.6,214.1 186.0,268.0 210.4,268.0 234.8,268.0 259.2,223.1 283.6,214.1 308.0,268.0 332.4,268.0 356.8,268.0 381.2,223.1 405.6,214.1 430.0,268.0 454.4,268.0 478.8,268.0 503.2,223.1 527.6,214.1 552.0,268.0 576.4,268.0 600.8,268.0 625.2,223.1 649.6,214.1 674.0,268.0 698.4,268.0 722.8,268.0 747.2,223.1 771.6,214.1 796.0,268.0"/>
+  <polyline fill="none" stroke="#2563eb" stroke-width="2.5" stroke-linejoin="round" points="64.0,145.4 88.4,145.4 112.8,145.4 137.2,145.9 161.6,164.0 186.0,145.4 210.4,145.4 234.8,145.4 259.2,145.9 283.6,164.0 308.0,145.4 332.4,145.4 356.8,145.4 381.2,145.9 405.6,164.0 430.0,145.4 454.4,145.4 478.8,145.4 503.2,145.9 527.6,164.0 552.0,145.4 576.4,145.4 600.8,145.4 625.2,145.9 649.6,164.0 674.0,145.4 698.4,145.4 722.8,145.4 747.2,145.9 771.6,164.0 796.0,145.4"/>
+  <polyline fill="none" stroke="#0f172a" stroke-width="2.6" stroke-linejoin="round" points="64.0,145.4 88.4,145.4 112.8,145.4 137.2,101.0 161.6,110.1 186.0,145.4 210.4,145.4 234.8,145.4 259.2,101.0 283.6,110.1 308.0,145.4 332.4,145.4 356.8,145.4 381.2,101.0 405.6,110.1 430.0,145.4 454.4,145.4 478.8,145.4 503.2,101.0 527.6,110.1 552.0,145.4 576.4,145.4 600.8,145.4 625.2,101.0 649.6,110.1 674.0,145.4 698.4,145.4 722.8,145.4 747.2,101.0 771.6,110.1 796.0,145.4"/>
+  <line x1="64" y1="145.4" x2="796" y2="145.4" stroke="#059669" stroke-width="1.8" stroke-dasharray="3 3"/>
+  <text x="790" y="55" text-anchor="end" font-family="monospace" font-size="11" font-weight="700" fill="#059669">Watchdog Steady OLS: 4,365.99 MiB (+0.0000 MiB/min · Healthy)</text>
+  <g font-family="sans-serif" font-size="11" fill="#334155">
+    <line x1="64" y1="305" x2="82" y2="305" stroke="#0f172a" stroke-width="2.6"/>
+    <text x="87" y="309">Total Used VRAM</text>
+    <line x1="199" y1="305" x2="217" y2="305" stroke="#2563eb" stroke-width="2.5"/>
+    <text x="222" y="309">ReXS Workload</text>
+    <line x1="329" y1="305" x2="347" y2="305" stroke="#f97316" stroke-width="2.2"/>
+    <text x="352" y="309">External Surge (+1.88 GiB)</text>
+    <line x1="519" y1="305" x2="537" y2="305" stroke="#64748b" stroke-width="1.8" stroke-dasharray="5 4"/>
+    <text x="542" y="309">VK_EXT_memory_budget</text>
+    <line x1="699" y1="305" x2="717" y2="305" stroke="#059669" stroke-width="1.8" stroke-dasharray="3 3"/>
+    <text x="722" y="309">OLS Trend</text>
+  </g>
+</svg>
+
+| 30-Minute Live Soak Metric (`NVIDIA GeForce RTX 4060 Ti`, `Vulkan 1.4.357`) | Observed Value |
+| :--- | :--- |
+| **Elapsed Wall-Clock Duration / Samples** | **`1,800.00 s` (`30.0` min)** · `31` samples (`M00`–`M30`) · `180` sub-ticks |
+| **External Surge & Bidirectional Recoveries** | **`6 / 6` full recoveries** (minutes `5, 10, 15, 20, 25, 30`) · `+1,920.00 MiB` peak surge |
+| **VRAM Envelope (`VK_EXT_memory_budget`)** | Baseline `4,365.99 MiB` · Peak `5,949.66 MiB` · Min headroom `969.82 MiB` |
+| **Watchdog OLS Slope (`MemoryGrowthWatchdog`)** | **`+0.0000 MiB/min`** (both steady-state `19`-pt & full `31`-pt) · `0` alerts · **`Healthy`** |
+| **Async GPU Transfers, Reuse & Readback** | `1,134` async uploads (`13,553,664 B`) · `1,315` fences · `105` reuse evictions · `180` readbacks |
+| **Error & Telemetry Loss Counters** | **`0` OOM** · **`0` `VK_ERROR_DEVICE_LOST`** · **`rows_lost = 0`** (`progress/traces/m5-30min-soak-hardware.json`) [10] |
+
+---
+
 ## Specifications, Citations & Credits
 
 ### Technical Specifications & Legal References
@@ -347,7 +444,7 @@ Previously, `rexs-shader` handled forward `if/else` selection merges (`OpSelecti
 - **[7] Microsoft Corporation.** *Microsoft GDK Public Developer Documentation* — Xbox Graphics Texture Layout (`XG` / `XGCreateTextureComputer`), Audio Hardware Acceleration (`AcpHal` / `xapu` / `chad`), and console media lifecycle interfaces.
 - **[8] Advanced Micro Devices (AMD).** *AMD FidelityFX SDK Open-Source Loader Contract* — `ffxCreateContext`, `ffxDestroyContext`, `ffxQuery`, `ffxDispatch`, quality modes, and Halton jitter guidance. `gpuopen.com/manuals/fidelityfx_sdk/`
 - **[9] European Union & French Republic.** *EU Directive 2009/24/EC (Article 6 — Software Interoperability)*; *French Law No. 2004-575 (LCEN Art. 6-III-2)*; and *General Data Protection Regulation (GDPR)*.
-- **[10] ReXS Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #6, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`).
+- **[10] ReXS Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #7, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json` and `m5-30min-soak-hardware.json`).
 
 ### Credits & Acknowledgments
 

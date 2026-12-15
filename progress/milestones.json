@@ -196,7 +196,7 @@
           "label": "Multi-Hour Soak, Leak Watchdog & Paired ABBA Gates",
           "status": "in_progress",
           "acceptance_criteria": "Multi-hour endurance soak with 0 validation/TDR errors, steady-state leak watchdog Healthy, and N >= 3 paired ABBA median+IQR benchmark verification.",
-          "evidence": "Implemented rolling OLS MemoryGrowthWatchdog (crates/rexs-rhi/src/watchdog.rs) and N>=3 paired ABBA evaluator (crates/rexs-bench/src/abba.rs). Passed 180-tick 3-cycle live RTX 4060 Ti soak (rexs-gpu-probe --m5-soak): 3/3 full bidirectional recoveries (T42, T102, T162), 0 OOM, 0 device-lost, watchdog Healthy (0.0000 MiB/min tail slope), rows_lost == 0, plus N=3 paired ABBA live GPU test (4 KiB pool vs 64 KiB unpooled: -93.75% VRAM, -91.06% time, SignificantGain). Multi-hour endurance soak and full runtime frame-rate benchmarks remain pending."
+          "evidence": "Implemented rolling OLS MemoryGrowthWatchdog (crates/rexs-rhi/src/watchdog.rs) and N>=3 paired ABBA evaluator (crates/rexs-bench/src/abba.rs). Passed both the 180-tick 3-cycle soak (3/3 recoveries, -93.75% VRAM / -91.06% time N=3 ABBA) and the real 30-minute unattended RTX 4060 Ti soak (rexs-gpu-probe --m5-30min-soak: 1,800.00s, 31 samples M00-M30, 180 sub-ticks, 6/6 full bidirectional recoveries at minutes 5/10/15/20/25/30 under +1,920 MiB external surge, 105 reuse slab evictions, 1,134 async uploads, 1,315 timeline fences, 180 HOST_CACHED readbacks, 0 OOM, 0 device-lost, steady-state OLS slope +0.0000 MiB/min Healthy, rows_lost == 0). Multi-hour soak and full runtime frame-rate benchmarks remain pending."
         }
       ]
     },

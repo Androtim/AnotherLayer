@@ -885,6 +885,24 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
         );
     }
 
+    if let Some(val) = load_json(
+        root,
+        "progress/traces/m5-30min-soak-hardware.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_live_hardware_trace(
+            &val,
+            "progress/traces/m5-30min-soak-hardware.json",
+            &mut violations,
+        );
+        validate_m5_30min_soak_trace(
+            &val,
+            "progress/traces/m5-30min-soak-hardware.json",
+            &mut violations,
+        );
+    }
+
     if violations.is_empty() {
         Ok(checked)
     } else {
@@ -1499,6 +1517,56 @@ fn validate_m5_soak_abba_trace(val: &JsonVal, path: &str, violations: &mut Vec<V
             path: path.to_owned(),
             rule: "devlog-schema",
             detail: "M5 ABBA benchmark requires `pairs_n >= 3`".to_owned(),
+        }),
+    }
+}
+
+fn validate_m5_30min_soak_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
+    let Some(obj) = val.as_obj() else {
+        return;
+    };
+    let Some(soak) = obj.get("m5_30min_soak").and_then(JsonVal::as_obj) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M5 30-min soak trace missing `m5_30min_soak` object".to_owned(),
+        });
+        return;
+    };
+    match soak.get("duration_secs") {
+        Some(JsonVal::Num(d)) if *d >= 1795.0 => {}
+        _ => violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M5 30-min soak trace requires `duration_secs >= 1795`".to_owned(),
+        }),
+    }
+    match soak.get("recovery_cycles_completed") {
+        Some(JsonVal::Num(c)) if *c >= 6.0 => {}
+        _ => violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M5 30-min soak trace requires `recovery_cycles_completed >= 6`".to_owned(),
+        }),
+    }
+    if get_str(soak, "watchdog_verdict") != Some("Healthy") {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M5 30-min soak trace requires `watchdog_verdict: \"Healthy\"`".to_owned(),
+        });
+    }
+    match obj.get("samples").and_then(JsonVal::as_arr) {
+        Some(samples) if samples.len() == 31 => {}
+        Some(samples) => violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: format!("expected 31 M5 30-min samples, found {}", samples.len()),
+        }),
+        None => violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M5 30-min soak trace missing `samples` array".to_owned(),
         }),
     }
 }

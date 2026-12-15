@@ -16,7 +16,8 @@
     trace: null,
     traceM0: null,
     traceM3: null,
-    traceSource: "m3",
+    traceM5_30Min: null,
+    traceSource: "m5_30min",
     flight: null,
     flightM1: null,
     flightM2: null,
@@ -26,7 +27,8 @@
     flightM4Loops: null,
     flightM44k: null,
     flightM5Soak: null,
-    activeTick: 24,
+    flightM5_30Min: null,
+    activeTick: 4,
   };
 
   function el(tag, className, text) {
@@ -582,7 +584,11 @@
   }
 
   function selectTraceSource(source) {
-    if (source === "m3" && STATE.traceM3) {
+    if (source === "m5_30min" && STATE.traceM5_30Min) {
+      STATE.traceSource = "m5_30min";
+      STATE.trace = STATE.traceM5_30Min;
+      STATE.activeTick = 4;
+    } else if (source === "m3" && STATE.traceM3) {
       STATE.traceSource = "m3";
       STATE.trace = STATE.traceM3;
       STATE.activeTick = 24;
@@ -603,23 +609,31 @@
     const trace = STATE.trace;
     if (!trace) return;
 
+    const is30Min = STATE.traceSource === "m5_30min" && STATE.traceM5_30Min;
     const isLiveM3 = STATE.traceSource === "m3" && STATE.traceM3;
+    const isLive = is30Min || isLiveM3;
     const descEl = document.getElementById("trace-card-desc");
     if (descEl) {
-      descEl.textContent = isLiveM3
+      descEl.textContent = is30Min
+        ? "Live 30-minute unattended RTX 4060 Ti soak across 6 back-to-back 1.9 GB external memory surges — ReXS sheds idle slabs smoothly, recovers 6/6 times, and holds a +0.0000 MiB/min leak-watchdog slope."
+        : isLiveM3
         ? "Real test on our RTX 4060 Ti while another app uses 1.9 GB of video memory — ReXS automatically frees unused space and bounces back to 100% as soon as the other app closes."
         : "Simulated stress test showing another app using over 2 GB of video memory while running — the memory manager adjusts smoothly and recovers automatically.";
     }
 
     const sum = trace.summary || {};
+    const m30 = trace.m5_30min_soak || null;
     const statsWrap = document.getElementById("trace-inline-stats");
     statsWrap.innerHTML = "";
-    const budgetVal = isLiveM3 ? (sum.live_budget_mib || sum.simulated_budget_mib || 0) : (sum.simulated_budget_mib || 0);
+    const budgetVal = isLive ? (sum.live_budget_mib || sum.simulated_budget_mib || 0) : (sum.simulated_budget_mib || 0);
+    const fourthStat = m30
+      ? ["Recoveries & Leak Slope", `${m30.recovery_cycles_completed}/${m30.recovery_cycles_target} · ${m30.watchdog_steady_state_ols_slope_mib_per_min >= 0 ? "+" : ""}${m30.watchdog_steady_state_ols_slope_mib_per_min.toFixed(4)} MiB/min`, "is-violet"]
+      : ["Full Auto-Recovery", sum.recovery_tick !== null && sum.recovery_tick !== undefined ? `Step ${sum.recovery_tick}` : "—", "is-violet"];
     const stats = [
-      [isLiveM3 ? "Available Video Memory" : "Simulated Memory Limit", formatPlainGbMb(budgetVal), "is-blue"],
+      [isLive ? "Available Video Memory" : "Simulated Memory Limit", formatPlainGbMb(budgetVal), "is-blue"],
       ["Peak Memory Used", formatPlainGbMb(sum.peak_vram_mib || 0), "is-emerald"],
       ["Lowest Free Space", formatPlainGbMb(sum.min_headroom_mib || 0), "is-amber"],
-      ["Full Auto-Recovery", sum.recovery_tick !== null && sum.recovery_tick !== undefined ? `Step ${sum.recovery_tick}` : "—", "is-violet"],
+      fourthStat,
     ];
     for (const [k, v, tone] of stats) {
       const box = el("div", `stat-tile ${tone}`);
@@ -858,7 +872,12 @@
     );
 
     // X-axis tick labels
-    const xTicks = n <= 65 ? [0, 10, 20, 30, 40, 50, n - 1] : [0, 20, 40, 60, 80, 100, n - 1];
+    const isMinutes = n === 31 && samples[0]?.minute !== undefined;
+    const xTicks = isMinutes
+      ? [0, 5, 10, 15, 20, 25, 30]
+      : n <= 65
+      ? [0, 10, 20, 30, 40, 50, n - 1]
+      : [0, 20, 40, 60, 80, 100, n - 1];
     xTicks.forEach((tick, idx) => {
       const anchor = idx === 0 ? "start" : idx === xTicks.length - 1 ? "end" : "middle";
       const lbl = sEl("text", {
@@ -870,7 +889,7 @@
         "font-weight": 600,
         "font-family": "var(--font-mono)",
       });
-      lbl.textContent = `Step ${tick}`;
+      lbl.textContent = isMinutes ? `Min ${tick}` : `Step ${tick}`;
       svg.appendChild(lbl);
     });
 
@@ -947,8 +966,13 @@
     const tierLabel =
       s.tier === "Nominal" ? "Smooth" : s.tier === "Elevated" ? "Busy" : "High Load";
 
+    const stepLabel =
+      s.minute !== undefined
+        ? [`Selected Sample`, `Min ${s.minute} (${s.cycle_index ? `Cycle ${s.cycle_index}` : "Baseline"})`, null]
+        : ["Selected Step", `Step ${s.tick} (${s.time_ms.toFixed(0)} ms)`, null];
+
     const cells = [
-      ["Selected Step", `Step ${s.tick} (${s.time_ms.toFixed(0)} ms)`, null],
+      stepLabel,
       ["Status", tierLabel, tierClass],
       ["Total Used", `${formatPlainGbMb(s.used_mib)} / ${formatPlainGbMb(s.budget_mib)}`, null],
       ["Runtime Workload", formatPlainGbMb(s.rexs_workload_mib), null],
@@ -995,6 +1019,7 @@
         STATE.flightM4Loops,
         STATE.flightM44k,
         STATE.flightM5Soak,
+        STATE.flightM5_30Min,
       ].filter(Boolean);
       const totalLost = traceGroup.reduce((acc, f) => acc + Number(f.rows_lost || 0), 0);
       pill.textContent = totalLost === 0 ? "0 lost test logs" : `${totalLost} lost logs`;
@@ -1019,6 +1044,7 @@
     const m4Loops = STATE.flightM4Loops?.m4_shader_loops || null;
     const m5Soak = STATE.flightM5Soak?.m5_soak || null;
     const m5Abba = STATE.flightM5Soak?.abba_benchmark || null;
+    const m5_30m = STATE.flightM5_30Min?.m5_30min_soak || null;
 
     const subsystems = [
       {
@@ -1033,9 +1059,11 @@
       },
       {
         title: "Video Memory & Loading",
-        badge: m5Soak ? `${m5Soak.watchdog_verdict || "Healthy"}` : m3s ? "RTX 4060 Ti Live" : "Healthy",
+        badge: m5_30m ? `${m5_30m.watchdog_verdict} (30m)` : m5Soak ? `${m5Soak.watchdog_verdict || "Healthy"}` : m3s ? "RTX 4060 Ti Live" : "Healthy",
         badgeClass: "pill-pass",
-        summary: m5Abba
+        summary: m5_30m
+          ? `30-min RTX 4060 Ti soak recovered ${m5_30m.recovery_cycles_completed}/${m5_30m.recovery_cycles_target} times (${m5_30m.watchdog_steady_state_ols_slope_mib_per_min >= 0 ? "+" : ""}${m5_30m.watchdog_steady_state_ols_slope_mib_per_min.toFixed(4)} MiB/min OLS drift), and N=${m5Abba?.pairs_n || 3} ABBA pooling cut VRAM by ${Math.abs(m5Abba?.vram_delta_pct || 93.75).toFixed(1)}%.`
+          : m5Abba
           ? `3-cycle RTX 4060 Ti soak recovered 3/3 times (${m5Soak?.watchdog_tail_slope_mib_per_min?.toFixed(4) || "0.0000"} MiB/min drift), and N=${m5Abba.pairs_n} ABBA pooling cut VRAM by ${Math.abs(m5Abba.vram_delta_pct).toFixed(1)}%.`
           : m3s
           ? `Tested live with ${formatPlainBytesGbMb(mem.vram_budget_bytes)} of video memory, ${m3s.async_upload_ops} background uploads, and ${m3s.reuse_pool_evictions} automatic memory cleanups when another app opened.`
@@ -1296,6 +1324,7 @@
         flightM4Loops,
         flightM44k,
         flightM5Soak,
+        flightM5_30Min,
       ] = await Promise.all([
         fetchJson(`${PROGRESS_BASE}/config.json`),
         fetchJson(`${PROGRESS_BASE}/milestones.json`),
@@ -1309,6 +1338,7 @@
         fetchJson(`${PROGRESS_BASE}/traces/m4-shader-loops-hardware.json`).catch(() => null),
         fetchJson(`${PROGRESS_BASE}/traces/m4-4k-parity-hardware.json`).catch(() => null),
         fetchJson(`${PROGRESS_BASE}/traces/m5-soak-abba-hardware.json`).catch(() => null),
+        fetchJson(`${PROGRESS_BASE}/traces/m5-30min-soak-hardware.json`).catch(() => null),
       ]);
 
       const entryPayloads = await Promise.all(
@@ -1321,9 +1351,10 @@
       STATE.entries = entryPayloads;
       STATE.traceM0 = traceM0;
       STATE.traceM3 = traceM3;
-      STATE.traceSource = traceM3 ? "m3" : "m0";
-      STATE.trace = traceM3 || traceM0;
-      STATE.activeTick = traceM3 ? 24 : 34;
+      STATE.traceM5_30Min = flightM5_30Min;
+      STATE.traceSource = flightM5_30Min ? "m5_30min" : traceM3 ? "m3" : "m0";
+      STATE.trace = flightM5_30Min || traceM3 || traceM0;
+      STATE.activeTick = flightM5_30Min ? 4 : traceM3 ? 24 : 34;
       STATE.flightM1 = flightM1;
       STATE.flightM2 = flightM2;
       STATE.flightM3 = traceM3;
@@ -1332,7 +1363,8 @@
       STATE.flightM4Loops = flightM4Loops;
       STATE.flightM44k = flightM44k;
       STATE.flightM5Soak = flightM5Soak;
-      STATE.flight = flightM4Loops || traceM3 || flightM2 || flightM1;
+      STATE.flightM5_30Min = flightM5_30Min;
+      STATE.flight = flightM5_30Min || flightM4Loops || traceM3 || flightM2 || flightM1;
 
       applyBranding();
       renderUpdatesView();

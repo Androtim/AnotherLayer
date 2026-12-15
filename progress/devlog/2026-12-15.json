@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "date": "2026-12-15",
-  "title": "Day 1: M0–M4 Complete, Entry #6 Live W^X PE64 Execution & Shader Loops Verified",
-  "plain_title": "Day 1: Core engine, graphics, ray tracing, live W^X runtime & shader loops verified",
+  "title": "Day 1: M0–M4 Complete, Entry #7 30-Min Unattended RTX 4060 Ti Soak (+0.0000 MiB/min) Verified",
+  "plain_title": "Day 1: Core engine, graphics, ray tracing, live W^X runtime & 30-minute endurance soak verified",
   "stage": "M5 In Progress",
   "brand": "ReXS",
-  "summary": "Completed M0–M4 and began M5: added the EU/French legal, GDPR privacy & contact modal (contact@minixs.dev, progress.minixs.dev) to site/ and SECURITY.md, implemented the rolling OLS MemoryGrowthWatchdog (crates/rexs-rhi/src/watchdog.rs), cross-platform Linux Wayland/X11/Win32 WSI & Mesa RADV quirk layer (crates/rexs-rhi/src/wsi.rs), and N>=3 paired ABBA statistical benchmark harness (crates/rexs-bench/src/abba.rs). Verified live on RTX 4060 Ti via rexs-gpu-probe --m5-soak: 180-tick 3-cycle VRAM pressure soak passed with 3/3 full recoveries (T42, T102, T162), 0 OOM, 0 device-lost, watchdog Healthy (0.0000 MiB/min tail slope), rows_lost == 0, plus N=3 paired ABBA GPU comparison (-93.75% aligned VRAM, -91.06% upload time, SignificantGain).",
-  "plain_summary": "We finished the first five stages from a brand-new codebase with zero copyrighted files and kicked off Stage 5 stability and Linux support. Our RTX 4060 Ti passed a 3-cycle memory stress test with a built-in leak watchdog (recovering 3 out of 3 times with zero leaks), our new repeatable A-B-B-A benchmark proved our small-texture pool saves 93.8% of memory and 91.1% of upload time, Linux Wayland/X11 display plumbing is ready for hardware testing, and our progress tracker now includes a clear EU/French legal, privacy, and contact notice.",
+  "summary": "Completed M0–M4 and advanced M5 (Entry #7): added --m5-30min-soak to rexs-gpu-probe and executed a real 1,800.00-second (30.0-minute) unattended endurance soak on NVIDIA GeForce RTX 4060 Ti (31 minute samples M00–M30, 180 10s sub-ticks, 6 consecutive +1,920.00 MiB external vkAllocateMemory surge/release cycles). Achieved 6/6 full bidirectional recoveries (minutes 5, 10, 15, 20, 25, 30), 105 fence-gated reuse slab evictions, 1,134 async DMA uploads, 1,315 timeline semaphore completions, 180 byte-exact HOST_CACHED readbacks, 0 OOM, 0 device-lost, rows_lost == 0, and +0.0000 MiB/min steady-state OLS leak-watchdog slope (Healthy). Builds on Entry #6's live W^X PE64 runtime, SPIR-V 1.5 OpLoopMerge + Vertex/Fragment emitters, N=3 ABBA benchmark, and Linux WSI bridge.",
+  "plain_summary": "We finished Stages 0–4 from zero with no copyrighted files and proved Stage 5 endurance in a real 30-minute unattended RTX 4060 Ti stress test (Entry #7). Across 6 back-to-back 1.9 GB external memory spikes over 30 real minutes, the engine smoothly shed idle slabs, recovered 6 out of 6 times, and held a flat +0.0000 MiB/min leak-watchdog slope with zero crashes. Earlier we also ran real x86-64 code in W^X protected memory with zero crashes, verified GPU shader loops bit-exact, cut small-texture memory by 93.8% in paired ABBA tests, and added Linux Wayland/X11 plumbing.",
   "highlights": [
     "Set up a brand-new project from zero with automatic safety checks on Windows and Linux and an encrypted private backup.",
     "Built the program loader and CPU translator so standard Intel and AMD PCs can run console code without crashing.",
@@ -18,7 +18,8 @@
     "Added a built-in EU/French legal, privacy, and contact modal (zero cookies or tracking, contact@minixs.dev), plus a 3-cycle RTX 4060 Ti leak-watchdog soak (3/3 recoveries, zero leaks) and our repeatable A-B-B-A benchmark harness.",
     "Expanded our Xbox Series runtime layer across ray-tracing BVH building, texture layout calculation, FidelityFX upscaling, audio coprocessor heaps/queues, and video playback — lifting audited console library import coverage to 100% (55 unsupported calls dropped to 0 across 68 DLLs and 587 symbols).",
     "Expanded our RDNA2-to-Vulkan shader compiler with real if/else branching and live 2D hardware texture sampling, verified pixel-for-pixel on our RTX 4060 Ti (SSIM = 1.000000, 0 differing pixels out of 4,096).",
-    "Built our live PE64 memory runner (rexs-runtime) that maps Windows/console machine code into protected read-only/execute memory, bridges imported calls straight into our Rust HLE shims, and runs natively on x86-64 with zero #UD traps — plus added real GPU loop compilation (OpLoopMerge) and Vertex/Fragment shader stages, verified bit-exact on our RTX 4060 Ti (0 differing floats out of 64, matching SHA-256)."
+    "Built our live PE64 memory runner (rexs-runtime) that maps Windows/console machine code into protected read-only/execute memory, bridges imported calls straight into our Rust HLE shims, and runs natively on x86-64 with zero #UD traps — plus added real GPU loop compilation (OpLoopMerge) and Vertex/Fragment shader stages, verified bit-exact on our RTX 4060 Ti (0 differing floats out of 64, matching SHA-256).",
+    "Passed a real 30-minute unattended RTX 4060 Ti endurance soak (1,800s, 31 samples, 6 back-to-back 1.9 GB external VRAM surges): 6/6 full recoveries, 1,134 background uploads, 180 verified readbacks, zero crashes, and a flat +0.0000 MiB/min leak-watchdog slope."
   ],
   "plain_next_focus": [
     "Making sure Linux runs just as smoothly as Windows, plus multi-hour stability and speed tests on NVIDIA and AMD graphics cards."
@@ -190,9 +191,19 @@
       "title": "Entry #6: Shader Loop Control Flow (OpLoopMerge) & Vertex/Fragment SPIR-V 1.5 Emitters",
       "detail": "Added RDNA2 back-edge loop detection, pre-allocated OpPhi backpatching, OpLoopMerge (top-tested while + bottom-tested do-while), and Vertex/Fragment SPIR-V 1.5 stage emitters in crates/rexs-shader. Verified live on RTX 4060 Ti via rexs-gpu-probe --m4-shader-loops running an 11-insn RDNA2 8-iteration FMA loop (274 SPIR-V words, 64 threads) with diff_elements = 0, exact SHA-256 match, and rows_lost = 0.",
       "artifact": "progress/traces/m4-shader-loops-hardware.json"
+    },
+    {
+      "subsystem": "Bench",
+      "title": "Entry #7: Real 30-Minute Unattended RTX 4060 Ti Endurance Soak & OLS Leak-Watchdog Proof",
+      "detail": "Added --m5-30min-soak to rexs-gpu-probe and ran a real 1,800.00-second (30.0-minute) unattended endurance test on NVIDIA GeForce RTX 4060 Ti (31 minute samples M00–M30, 180 10s sub-ticks, 6 consecutive 5-minute +1,920.00 MiB external vkAllocateMemory surge/release cycles). Verified 6/6 full bidirectional recoveries (minutes 5, 10, 15, 20, 25, 30), 105 fence-gated reuse slab evictions, 1,134 async DMA uploads (13,553,664 B), 1,315 timeline fences, 180 byte-exact HOST_CACHED readbacks, 0 OOM, 0 device-lost, rows_lost == 0, and +0.0000 MiB/min steady-state OLS slope (MemoryGrowthWatchdog Healthy).",
+      "artifact": "progress/traces/m5-30min-soak-hardware.json"
     }
   ],
   "verified": [
+    {
+      "command": "rexs-gpu-probe.exe --m5-30min-soak --output progress/traces/m5-30min-soak-hardware.json",
+      "result": "PASS on NVIDIA GeForce RTX 4060 Ti (1,800.00s real wall-clock, 31 samples M00-M30, 180 sub-ticks: 6/6 recoveries at M05/M10/M15/M20/M25/M30 under +1,920 MiB external surge, peak 5,949.66/7,181 MiB, min headroom 969.82 MiB, 105 reuse evictions, 1,134 async uploads, 1,315 timeline fences, 180 readbacks, steady-state OLS slope +0.0000 MiB/min Healthy, 0 OOM, 0 device-lost, rows_lost == 0)"
+    },
     {
       "command": "cargo +1.98.1-x86_64-pc-windows-gnu run -p rexs-rhi --bin rexs-gpu-probe -- --m4-shader-loops",
       "result": "PASS on NVIDIA GeForce RTX 4060 Ti (11 RDNA2 insns -> 274 SPIR-V 1.5 words, 4 blocks, 1 OpLoopMerge; 64 threads x 8 FMA iters: diff_elements=0, bit_exact_match=true, sha256_match=true, sha256=2941438c313e31ac91832c38287af1b6518e225d02b8eca35311dee274cee68a, rows_lost == 0)"
@@ -247,7 +258,7 @@
     }
   ],
   "open_blockers": [
-    "Stage M5 in progress: 3-cycle RTX 4060 Ti soak, MemoryGrowthWatchdog, N=3 paired ABBA harness, and cross-platform WSI tests pass; multi-hour endurance soak, real Linux AMD RX 7900 XTX hardware verification, and live workload frame-rate benchmarks remain pending."
+    "Stage M5 in progress: 30-minute unattended RTX 4060 Ti soak (6/6 recoveries, +0.0000 MiB/min OLS), MemoryGrowthWatchdog, N=3 paired ABBA harness, and cross-platform WSI tests pass; multi-hour endurance soak, real Linux AMD RX 7900 XTX hardware verification, and live workload frame-rate benchmarks remain pending."
   ],
   "next_day_focus": [
     "Complete Stage M5: run multi-hour VRAM endurance soak and real Linux AMD RX 7900 XTX WSI/RADV parity verification before M6 XBuild Build 1 beta cutover."

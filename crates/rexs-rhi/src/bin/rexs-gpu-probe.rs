@@ -27,9 +27,10 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProbeMode {
@@ -40,6 +41,7 @@ enum ProbeMode {
     M4ShaderLoops,
     M4Parity4k,
     M5Soak,
+    M5Soak30Min,
 }
 
 fn default_trace_path(mode: ProbeMode) -> PathBuf {
@@ -51,6 +53,7 @@ fn default_trace_path(mode: ProbeMode) -> PathBuf {
         ProbeMode::M4ShaderLoops => "progress/traces/m4-shader-loops-hardware.json",
         ProbeMode::M4Parity4k => "progress/traces/m4-4k-parity-hardware.json",
         ProbeMode::M5Soak => "progress/traces/m5-soak-abba-hardware.json",
+        ProbeMode::M5Soak30Min => "progress/traces/m5-30min-soak-hardware.json",
     };
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     manifest_dir
@@ -89,6 +92,9 @@ fn escape_json(s: &str) -> String {
 fn main() -> ExitCode {
     let mut custom_out: Option<PathBuf> = None;
     let mut capture_dir: Option<PathBuf> = None;
+    let mut duration_secs: u64 = 1800;
+    let mut sample_interval_secs: u64 = 60;
+    let mut cycles: u32 = 6;
     let mut mode = ProbeMode::M2Bringup;
     let args: Vec<String> = env::args().skip(1).collect();
     let mut i = 0usize;
@@ -118,17 +124,51 @@ fn main() -> ExitCode {
                 mode = ProbeMode::M5Soak;
                 i += 1;
             }
+            "--m5-30min-soak" => {
+                mode = ProbeMode::M5Soak30Min;
+                i += 1;
+            }
+            "--duration-secs" if i + 1 < args.len() => {
+                match args[i + 1].parse::<u64>() {
+                    Ok(v) => duration_secs = v,
+                    Err(err) => {
+                        eprintln!("Invalid --duration-secs `{}`: {err}", args[i + 1]);
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
+            "--sample-interval-secs" if i + 1 < args.len() => {
+                match args[i + 1].parse::<u64>() {
+                    Ok(v) => sample_interval_secs = v,
+                    Err(err) => {
+                        eprintln!("Invalid --sample-interval-secs `{}`: {err}", args[i + 1]);
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
+            "--cycles" if i + 1 < args.len() => {
+                match args[i + 1].parse::<u32>() {
+                    Ok(v) => cycles = v,
+                    Err(err) => {
+                        eprintln!("Invalid --cycles `{}`: {err}", args[i + 1]);
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
             "--capture-dir" if i + 1 < args.len() => {
                 capture_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
-            "--out" if i + 1 < args.len() => {
+            "--out" | "--output" if i + 1 < args.len() => {
                 custom_out = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: rexs-gpu-probe [--m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-4k-parity | --m5-soak] [--capture-dir <dir>] [--out <path>]"
+                    "Usage: rexs-gpu-probe [--m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-4k-parity | --m5-soak | --m5-30min-soak] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -147,6 +187,9 @@ fn main() -> ExitCode {
         ProbeMode::M4ShaderLoops => return run_m4_shader_loops_probe(out_path),
         ProbeMode::M4Parity4k => return run_m4_4k_parity_probe(out_path, capture_dir),
         ProbeMode::M5Soak => return run_m5_soak_and_abba_probe(out_path),
+        ProbeMode::M5Soak30Min => {
+            return run_m5_30min_soak_probe(out_path, duration_secs, sample_interval_secs, cycles);
+        }
         ProbeMode::M2Bringup => {}
     }
 
@@ -3728,4 +3771,1189 @@ fn run_m4_shader_loops_probe(out_path: PathBuf) -> ExitCode {
         snap.event_count
     );
     ExitCode::SUCCESS
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SoakPhase {
+    Baseline,
+    ExternalSurge,
+    Recovery,
+}
+
+impl SoakPhase {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Baseline => "baseline",
+            Self::ExternalSurge => "external_surge",
+            Self::Recovery => "recovery",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Soak30MinSchedule {
+    duration_secs: u64,
+    sample_interval_secs: u64,
+    cycles: u32,
+    sub_tick_secs: u64,
+}
+
+impl Soak30MinSchedule {
+    fn new(duration_secs: u64, sample_interval_secs: u64, cycles: u32) -> Result<Self, String> {
+        if duration_secs == 0 || sample_interval_secs == 0 || cycles == 0 {
+            return Err("duration_secs, sample_interval_secs, and cycles must be > 0".to_owned());
+        }
+        if duration_secs < sample_interval_secs {
+            return Err("duration_secs must be >= sample_interval_secs".to_owned());
+        }
+        let sub_tick_secs = (sample_interval_secs / 6).clamp(1, 10);
+        Ok(Self {
+            duration_secs,
+            sample_interval_secs,
+            cycles,
+            sub_tick_secs,
+        })
+    }
+
+    fn interval_count(&self) -> usize {
+        (self.duration_secs / self.sample_interval_secs) as usize
+    }
+
+    fn total_sample_count(&self) -> usize {
+        self.interval_count() + 1
+    }
+
+    fn sub_ticks_per_interval(&self) -> usize {
+        (self.sample_interval_secs / self.sub_tick_secs).max(1) as usize
+    }
+
+    /// Maps an elapsed interval start second into `(cycle_index, SoakPhase)`.
+    /// Each 5-minute (`300s`) cycle follows: min 0-1 Baseline, min 2-3 ExternalSurge, min 4 Recovery.
+    fn phase_at_second(&self, elapsed_secs: u64) -> (usize, SoakPhase) {
+        let cycle_secs = (self.duration_secs / u64::from(self.cycles)).max(1);
+        let cycle_idx = ((elapsed_secs / cycle_secs) as usize).min(self.cycles as usize - 1);
+        let in_cycle = elapsed_secs.saturating_sub((cycle_idx as u64) * cycle_secs);
+        let surge_start = (cycle_secs * 2) / 5;
+        let recovery_start = (cycle_secs * 4) / 5;
+        let phase = if in_cycle < surge_start {
+            SoakPhase::Baseline
+        } else if in_cycle < recovery_start {
+            SoakPhase::ExternalSurge
+        } else {
+            SoakPhase::Recovery
+        };
+        (cycle_idx, phase)
+    }
+}
+
+struct Soak30MinSample {
+    tick: usize,
+    elapsed_secs: f64,
+    time_ms: f64,
+    cycle_index: usize,
+    phase: &'static str,
+    frame_ms: f64,
+    budget_mib: f64,
+    rexs_workload_mib: f64,
+    external_load_mib: f64,
+    used_mib: f64,
+    headroom_mib: f64,
+    raw_utilization: f32,
+    smoothed_utilization: f32,
+    pressure_0_1: f32,
+    reported_budget_clamp_ratio: f32,
+    reuse_cap_mib: f64,
+    reuse_cached_mib: f64,
+    reuse_evictions: u64,
+    sub_ticks_in_interval: u64,
+    async_uploads_in_interval: u64,
+    readbacks_in_interval: u64,
+    watchdog_slope_mib_per_min: f64,
+    watchdog_verdict: &'static str,
+    tier: &'static str,
+}
+
+fn run_soak_gpu_subtick(
+    engine: &mut VulkanStreamingEngine<'_>,
+    sub_tick_idx: u64,
+    reuse_block_bytes: u64,
+    refill_pool: bool,
+    small_tex_pixels: &[u8],
+    small_tex_ring: &mut Vec<u64>,
+    recorder: &FlightRecorder,
+) -> Result<(u64, u64), rexs_core::RexsError> {
+    let batch_blocks = if refill_pool { 16 } else { 4 };
+    let mut in_flight = Vec::with_capacity(batch_blocks);
+    let mut pattern = vec![0u8; 4096];
+    for (idx, b) in pattern.iter_mut().enumerate() {
+        *b = ((sub_tick_idx as usize + idx) & 0xFF) as u8;
+    }
+
+    let mut uploads_done = 0u64;
+    let mut max_fence = 0u64;
+    for b_idx in 0..batch_blocks {
+        let blk = engine.acquire_placed_buffer(reuse_block_bytes, Some(recorder))?;
+        let fence = engine.upload_buffer_async(&blk, 0, &pattern, Some(recorder))?;
+        uploads_done += 1;
+        max_fence = max_fence.max(fence);
+        if b_idx == 0 {
+            in_flight.push((blk, fence, true));
+        } else {
+            in_flight.push((blk, fence, false));
+        }
+    }
+
+    let (small_tex, tex_fence) =
+        engine.alloc_and_upload_small_texture(32, 32, small_tex_pixels, Some(recorder))?;
+    uploads_done += 1;
+    max_fence = max_fence.max(tex_fence);
+    small_tex_ring.push(small_tex.id);
+    if small_tex_ring.len() > 8 {
+        let old_id = small_tex_ring.remove(0);
+        engine.free_small_texture(old_id, Some(recorder))?;
+    }
+
+    engine.wait_fence(max_fence)?;
+
+    let mut readbacks_done = 0u64;
+    for (blk, fence, verify_readback) in in_flight {
+        if verify_readback {
+            let rb = engine.readback_buffer_capped(&blk, 0, 4096, Some(recorder))?;
+            if rb != pattern {
+                return Err(rexs_core::RexsError::new(
+                    rexs_core::ErrorKind::BackendFailure,
+                    "rhi::soak_30min",
+                    "HOST_CACHED readback payload mismatch",
+                ));
+            }
+            readbacks_done += 1;
+        }
+        engine.retire_placed_buffer(blk, fence, Some(recorder))?;
+    }
+
+    if sub_tick_idx == 1 {
+        let oversized = engine.acquire_placed_buffer(5 * 1024 * 1024, Some(recorder))?;
+        let cap_err = engine
+            .readback_buffer_capped(&oversized, 0, 5 * 1024 * 1024, Some(recorder))
+            .expect_err("5 MiB readback must hit 4 MiB cap");
+        let kind = cap_err.kind();
+        engine.destroy_placed_block_now(oversized, Some(recorder));
+        if kind != rexs_core::ErrorKind::BudgetExhausted {
+            return Err(rexs_core::RexsError::new(
+                rexs_core::ErrorKind::BackendFailure,
+                "rhi::soak_30min",
+                format!("unexpected readback cap error: {cap_err}"),
+            ));
+        }
+    }
+
+    Ok((uploads_done, readbacks_done))
+}
+
+fn run_m5_30min_soak_probe(
+    out_path: PathBuf,
+    duration_secs: u64,
+    sample_interval_secs: u64,
+    cycles: u32,
+) -> ExitCode {
+    let schedule = match Soak30MinSchedule::new(duration_secs, sample_interval_secs, cycles) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("Invalid --m5-30min-soak schedule: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+        "m5-30min-soak-hardware",
+        "ReXS",
+        "m5-30min-soak-live",
+        HostCpuFeatures {
+            sse4_2: true,
+            avx: true,
+            avx2: true,
+            xsave: true,
+            sse4a_supported: false,
+            clzero_supported: false,
+        },
+        false,
+        RunKind::LiveHardware,
+    ));
+
+    let vk_dev = match VulkanDevice::new_best_hardware(Some(&recorder)) {
+        Ok(dev) => dev,
+        Err(err) => {
+            eprintln!("VulkanDevice bring-up failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if !vk_dev.capabilities().supports_baseline_bindless() {
+        eprintln!("Vulkan device does not meet ReXS baseline bindless/sync capabilities");
+        return ExitCode::FAILURE;
+    }
+
+    let d3d_dev = match D3D12Device::new_best_hardware(Some(&recorder)) {
+        Ok(dev) => dev,
+        Err(err) => {
+            eprintln!("D3D12Device bring-up failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let wsi_caps = probe_host_wsi(Some(&vk_dev));
+    let vendor_profile = VendorDriverProfile::from_adapter(
+        vk_dev.adapter_info().vendor_id,
+        &vk_dev.adapter_info().device_name,
+    );
+
+    let mut engine = match VulkanStreamingEngine::new(
+        &vk_dev,
+        VulkanStreamingConfig::default(),
+        Some(&recorder),
+    ) {
+        Ok(eng) => eng,
+        Err(err) => {
+            eprintln!("VulkanStreamingEngine init failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let base_budget = match vk_dev.query_memory_budget() {
+        Ok(b) if b.is_valid() => b,
+        Ok(_) => {
+            eprintln!("VK_EXT_memory_budget reported zero budget");
+            return ExitCode::FAILURE;
+        }
+        Err(err) => {
+            eprintln!("VK_EXT_memory_budget query failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut ctrl = match AdaptiveVramController::new(AdaptiveBudgetConfig {
+        ema_alpha: 0.40,
+        enter_elevated_ratio: 0.82,
+        exit_elevated_ratio: 0.74,
+        enter_critical_ratio: 0.92,
+        exit_critical_ratio: 0.85,
+        hysteresis_dwell_frames: 3,
+        min_reported_budget_scale: 0.65,
+    }) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("AdaptiveVramController config invalid: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut full_watchdog = match MemoryGrowthWatchdog::new(WatchdogConfig::default()) {
+        Ok(w) => w,
+        Err(err) => {
+            eprintln!("MemoryGrowthWatchdog config invalid: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut steady_watchdog = match MemoryGrowthWatchdog::new(WatchdogConfig {
+        window_capacity: 64,
+        min_samples: 6,
+        leak_slope_threshold_mib_per_min: 0.50,
+        min_net_growth_mib: 12.0,
+        required_consecutive_intervals: 4,
+        max_steady_step_jump_mib: 128.0,
+        min_free_reset_drop_mib: 64.0,
+    }) {
+        Ok(w) => w,
+        Err(err) => {
+            eprintln!("Steady MemoryGrowthWatchdog config invalid: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let slab_bytes: u64 = 64 * 1024 * 1024;
+    let base_streaming_target =
+        (((base_budget.budget_bytes as f64) * 0.60) as u64 / slab_bytes).max(4) * slab_bytes;
+    let base_slab_count = (base_streaming_target / slab_bytes) as usize;
+    let external_target_bytes =
+        ((((base_budget.budget_bytes as f64) * 0.27) as u64 / slab_bytes).max(24) * slab_bytes)
+            .clamp(1536 * 1024 * 1024, 1920 * 1024 * 1024);
+    let external_step_bytes: u64 = 320 * 1024 * 1024;
+    let min_safe_headroom_bytes: u64 = 800 * 1024 * 1024;
+    let max_safe_total_util = 0.885f64;
+
+    let upload_chunk = vec![0x5Au8; 64 * 1024];
+    let small_tex_pixels = vec![0x7Fu8; 32 * 32 * 4];
+    let mut streaming_slabs: Vec<VulkanPlacedBlock> = Vec::new();
+    let mut small_tex_ring: Vec<u64> = Vec::new();
+    let reuse_block_bytes: u64 = 2 * 1024 * 1024;
+
+    // Warm up the 32 MiB bounded reuse pool and initial streaming cache.
+    if let Err(err) = run_soak_gpu_subtick(
+        &mut engine,
+        0,
+        reuse_block_bytes,
+        true,
+        &small_tex_pixels,
+        &mut small_tex_ring,
+        &recorder,
+    ) {
+        eprintln!("Warmup subtick failed: {err}");
+        return ExitCode::FAILURE;
+    }
+    if let Err(err) = sync_streaming_cache(
+        &mut engine,
+        &mut streaming_slabs,
+        base_streaming_target,
+        slab_bytes,
+        128,
+        &upload_chunk,
+        &recorder,
+    ) {
+        eprintln!("Initial streaming cache warmup failed: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    let mut external_pressure: Option<ExternalVulkanPressure> = None;
+    let mut samples = Vec::with_capacity(schedule.total_sample_count());
+    let mut cycle_entered = vec![false; schedule.cycles as usize];
+    let mut cycle_recovery_minute: Vec<Option<usize>> = vec![None; schedule.cycles as usize];
+    let mut peak_used_mib = 0.0f64;
+    let mut peak_external_mib = 0.0f64;
+    let mut min_headroom_mib = f64::MAX;
+    let mut peak_pressure = 0.0f32;
+    let mut peak_d3d_used_bytes = 0u64;
+    let mut total_readbacks = 0u64;
+    let mut total_sub_ticks = 0u64;
+
+    println!(
+        "[m5-30min-soak] `{}` duration={}s interval={}s cycles={} ({} samples) | wsi={} | budget={} MiB | base_streaming={} MiB | ext_target={} MiB",
+        vk_dev.adapter_info().device_name,
+        schedule.duration_secs,
+        schedule.sample_interval_secs,
+        schedule.cycles,
+        schedule.total_sample_count(),
+        wsi_caps.platform.as_str(),
+        base_budget.budget_bytes / (1024 * 1024),
+        base_streaming_target / (1024 * 1024),
+        external_target_bytes / (1024 * 1024),
+    );
+    let _ = std::io::stdout().flush();
+
+    let soak_start = Instant::now();
+
+    // Sample 0 (t = 0s baseline)
+    let t0_budget = vk_dev.query_memory_budget().unwrap_or(base_budget);
+    let t0_actuators = match ctrl.update(&t0_budget) {
+        Ok(a) => a,
+        Err(err) => {
+            eprintln!("Initial AdaptiveVramController update failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Ok((_, d3d_used, _, _)) = d3d_dev.query_video_memory_details() {
+        peak_d3d_used_bytes = peak_d3d_used_bytes.max(d3d_used);
+    }
+    let t0_stats = engine.stats();
+    let t0_allocs =
+        (streaming_slabs.len() + small_tex_ring.len() + t0_stats.reuse_pool_cached_blocks) as u64;
+    let t0_sample = MemorySample {
+        timestamp_ms: 0.0,
+        vram_used_bytes: t0_budget.used_bytes,
+        vram_budget_bytes: t0_budget.budget_bytes,
+        ram_working_set_bytes: (small_tex_ring.len() as u64) * 4096 + 16 * 1024 * 1024,
+        active_allocations: t0_allocs,
+        reuse_cache_bytes: t0_stats.reuse_pool_cached_bytes,
+    };
+    let t0_wd = match full_watchdog.record_sample(t0_sample, Some(&recorder)) {
+        Ok(st) => st,
+        Err(err) => {
+            eprintln!("t=0 full watchdog failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let t0_steady_wd = match steady_watchdog.record_sample(t0_sample, Some(&recorder)) {
+        Ok(st) => st,
+        Err(err) => {
+            eprintln!("t=0 steady watchdog failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    recorder.record_vram_budget_sample(
+        t0_budget.budget_bytes,
+        t0_budget.used_bytes,
+        f64::from(t0_actuators.throttle_factor),
+        f64::from(t0_actuators.reported_budget_clamp_ratio),
+    );
+    recorder.record_frame_sample(0.50, 500, 500, 2, 0);
+
+    let baseline_vram_mib = t0_budget.used_bytes as f64 / (1024.0 * 1024.0);
+    let t0_budget_mib = t0_budget.budget_bytes as f64 / (1024.0 * 1024.0);
+    let t0_headroom_mib = t0_budget.headroom_bytes() as f64 / (1024.0 * 1024.0);
+    peak_used_mib = peak_used_mib.max(baseline_vram_mib);
+    min_headroom_mib = min_headroom_mib.min(t0_headroom_mib);
+
+    println!(
+        "  [M00/{:02} C1 baseline] {:?} used={:.0}/{:.0} MiB ext=0 MiB headroom={:.0} MiB reuse_cap={:.1} MiB watchdog={:?} ({:+.2} MiB/min)",
+        schedule.interval_count(),
+        t0_actuators.pressure_level,
+        baseline_vram_mib,
+        t0_budget_mib,
+        t0_headroom_mib,
+        t0_stats.reuse_pool_cap_bytes as f64 / (1024.0 * 1024.0),
+        t0_steady_wd.verdict,
+        t0_wd.slope_mib_per_min,
+    );
+    let _ = std::io::stdout().flush();
+
+    samples.push(Soak30MinSample {
+        tick: 0,
+        elapsed_secs: 0.0,
+        time_ms: 0.0,
+        cycle_index: 0,
+        phase: SoakPhase::Baseline.as_str(),
+        frame_ms: 0.50,
+        budget_mib: t0_budget_mib,
+        rexs_workload_mib: baseline_vram_mib,
+        external_load_mib: 0.0,
+        used_mib: baseline_vram_mib,
+        headroom_mib: t0_headroom_mib,
+        raw_utilization: t0_budget.utilization_ratio(),
+        smoothed_utilization: t0_actuators.smoothed_utilization,
+        pressure_0_1: t0_actuators.throttle_factor,
+        reported_budget_clamp_ratio: t0_actuators.reported_budget_clamp_ratio,
+        reuse_cap_mib: t0_stats.reuse_pool_cap_bytes as f64 / (1024.0 * 1024.0),
+        reuse_cached_mib: t0_stats.reuse_pool_cached_bytes as f64 / (1024.0 * 1024.0),
+        reuse_evictions: t0_stats.reuse_pool_evictions,
+        sub_ticks_in_interval: 0,
+        async_uploads_in_interval: 0,
+        readbacks_in_interval: 0,
+        watchdog_slope_mib_per_min: t0_steady_wd.slope_mib_per_min,
+        watchdog_verdict: t0_steady_wd.verdict.as_str(),
+        tier: pressure_label(t0_actuators.pressure_level),
+    });
+
+    let sub_ticks_per_interval = schedule.sub_ticks_per_interval();
+    for interval_idx in 1..=schedule.interval_count() {
+        let interval_start_sec = ((interval_idx - 1) as u64) * schedule.sample_interval_secs;
+        let interval_end_sec = (interval_idx as u64) * schedule.sample_interval_secs;
+        let (cycle_idx, phase) = schedule.phase_at_second(interval_start_sec);
+
+        match phase {
+            SoakPhase::ExternalSurge => {
+                if external_pressure.is_none() {
+                    match ExternalVulkanPressure::open_best_hardware() {
+                        Ok(ext) => external_pressure = Some(ext),
+                        Err(err) => {
+                            eprintln!(
+                                "Cycle {} ExternalVulkanPressure open failed: {err}",
+                                cycle_idx + 1
+                            );
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+            }
+            SoakPhase::Baseline | SoakPhase::Recovery => {
+                if let Some(ext) = external_pressure.as_mut() {
+                    ext.release_all();
+                }
+                external_pressure = None;
+            }
+        }
+
+        let mut interval_uploads = 0u64;
+        let mut interval_readbacks = 0u64;
+        let mut interval_sub_ticks = 0u64;
+        let mut last_frame_ms = 0.05f64;
+        let mut last_actuators = t0_actuators;
+
+        for sub_idx in 0..sub_ticks_per_interval {
+            total_sub_ticks += 1;
+            interval_sub_ticks += 1;
+            let sub_tick_start = Instant::now();
+            engine.begin_frame();
+
+            if phase == SoakPhase::ExternalSurge {
+                if let Some(ext) = external_pressure.as_mut() {
+                    if let Err(err) = ext.step_toward_safe(
+                        external_target_bytes,
+                        external_step_bytes,
+                        max_safe_total_util,
+                        min_safe_headroom_bytes,
+                        &|| vk_dev.query_memory_budget(),
+                    ) {
+                        eprintln!(
+                            "Sub-tick {total_sub_ticks} external pressure step failed: {err}"
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+
+            let stats_before = engine.stats();
+            let should_refill = phase != SoakPhase::ExternalSurge
+                && stats_before.reuse_pool_cap_bytes == DEFAULT_REUSE_CACHE_CEILING_BYTES
+                && stats_before.reuse_pool_cached_bytes < DEFAULT_REUSE_CACHE_CEILING_BYTES;
+            match run_soak_gpu_subtick(
+                &mut engine,
+                total_sub_ticks,
+                reuse_block_bytes,
+                should_refill,
+                &small_tex_pixels,
+                &mut small_tex_ring,
+                &recorder,
+            ) {
+                Ok((up, rb)) => {
+                    interval_uploads += up;
+                    interval_readbacks += rb;
+                    total_readbacks += rb;
+                }
+                Err(err) => {
+                    eprintln!("Sub-tick {total_sub_ticks} GPU work failed: {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+
+            let live_budget = match vk_dev.query_memory_budget() {
+                Ok(b) => b,
+                Err(err) => {
+                    eprintln!("Sub-tick {total_sub_ticks} query_memory_budget failed: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Ok((_, d3d_used, _, _)) = d3d_dev.query_video_memory_details() {
+                peak_d3d_used_bytes = peak_d3d_used_bytes.max(d3d_used);
+            }
+
+            last_actuators = match ctrl.update(&live_budget) {
+                Ok(a) => a,
+                Err(err) => {
+                    eprintln!(
+                        "Sub-tick {total_sub_ticks} AdaptiveVramController update failed: {err}"
+                    );
+                    return ExitCode::FAILURE;
+                }
+            };
+            if last_actuators.pressure_level != PressureLevel::Nominal {
+                cycle_entered[cycle_idx] = true;
+            }
+
+            if let Err(err) =
+                engine.apply_adaptive_actuators(&last_actuators, &live_budget, Some(&recorder))
+            {
+                eprintln!("Sub-tick {total_sub_ticks} apply_adaptive_actuators failed: {err}");
+                return ExitCode::FAILURE;
+            }
+
+            let desired_streaming = (((base_streaming_target as f64)
+                * f64::from(last_actuators.reported_budget_clamp_ratio))
+                as u64
+                / slab_bytes)
+                .max(4)
+                * slab_bytes;
+            let max_step = if phase == SoakPhase::Recovery { 10 } else { 4 };
+            if let Err(err) = sync_streaming_cache(
+                &mut engine,
+                &mut streaming_slabs,
+                desired_streaming,
+                slab_bytes,
+                max_step,
+                &upload_chunk,
+                &recorder,
+            ) {
+                eprintln!("Sub-tick {total_sub_ticks} sync_streaming_cache failed: {err}");
+                return ExitCode::FAILURE;
+            }
+
+            let sub_us = sub_tick_start.elapsed().as_micros().max(1) as u64;
+            last_frame_ms = (sub_us as f64 / 1000.0).max(0.05);
+
+            // Pace strictly to wall-clock target inside the sample interval.
+            let target_sec = if sub_idx + 1 == sub_ticks_per_interval {
+                interval_end_sec
+            } else {
+                interval_start_sec + ((sub_idx as u64 + 1) * schedule.sub_tick_secs)
+            };
+            let target_elapsed = Duration::from_secs(target_sec);
+            let now_elapsed = soak_start.elapsed();
+            if now_elapsed < target_elapsed {
+                std::thread::sleep(target_elapsed - now_elapsed);
+            }
+        }
+
+        let elapsed = soak_start.elapsed();
+        let elapsed_secs = elapsed.as_secs_f64();
+        let time_ms = elapsed_secs * 1000.0;
+
+        let post_budget = match vk_dev.query_memory_budget() {
+            Ok(b) => b,
+            Err(err) => {
+                eprintln!("Interval {interval_idx} post query_memory_budget failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let ext_bytes = external_pressure
+            .as_ref()
+            .map_or(0, ExternalVulkanPressure::allocated_bytes);
+        let rexs_bytes = post_budget.used_bytes.saturating_sub(ext_bytes);
+        let stats = engine.stats();
+
+        recorder.record_vram_budget_sample(
+            post_budget.budget_bytes,
+            post_budget.used_bytes,
+            f64::from(last_actuators.throttle_factor),
+            f64::from(last_actuators.reported_budget_clamp_ratio),
+        );
+        let frame_us = (last_frame_ms * 1000.0).round().max(50.0) as u64;
+        recorder.record_frame_sample(last_frame_ms, frame_us, frame_us, 2, 0);
+
+        let active_allocs =
+            (streaming_slabs.len() + small_tex_ring.len() + stats.reuse_pool_cached_blocks) as u64;
+        let sample_rec = MemorySample {
+            timestamp_ms: time_ms,
+            vram_used_bytes: post_budget.used_bytes,
+            vram_budget_bytes: post_budget.budget_bytes,
+            ram_working_set_bytes: (small_tex_ring.len() as u64) * 4096 + 16 * 1024 * 1024,
+            active_allocations: active_allocs,
+            reuse_cache_bytes: stats.reuse_pool_cached_bytes,
+        };
+        if let Err(err) = full_watchdog.record_sample(sample_rec, Some(&recorder)) {
+            eprintln!("Interval {interval_idx} full_watchdog failed: {err}");
+            return ExitCode::FAILURE;
+        }
+
+        let is_steady_recovered = ext_bytes == 0
+            && last_actuators.pressure_level == PressureLevel::Nominal
+            && stats.reuse_pool_cap_bytes == DEFAULT_REUSE_CACHE_CEILING_BYTES
+            && streaming_slabs.len() == base_slab_count;
+        if is_steady_recovered {
+            if let Err(err) = steady_watchdog.record_sample(sample_rec, Some(&recorder)) {
+                eprintln!("Interval {interval_idx} steady_watchdog failed: {err}");
+                return ExitCode::FAILURE;
+            }
+            if cycle_entered[cycle_idx]
+                && phase == SoakPhase::Recovery
+                && cycle_recovery_minute[cycle_idx].is_none()
+            {
+                cycle_recovery_minute[cycle_idx] = Some(interval_idx);
+            }
+        }
+
+        let budget_mib = post_budget.budget_bytes as f64 / (1024.0 * 1024.0);
+        let used_mib = post_budget.used_bytes as f64 / (1024.0 * 1024.0);
+        let ext_mib = ext_bytes as f64 / (1024.0 * 1024.0);
+        let rexs_mib = rexs_bytes as f64 / (1024.0 * 1024.0);
+        let headroom_mib = post_budget.headroom_bytes() as f64 / (1024.0 * 1024.0);
+
+        peak_used_mib = peak_used_mib.max(used_mib);
+        peak_external_mib = peak_external_mib.max(ext_mib);
+        min_headroom_mib = min_headroom_mib.min(headroom_mib);
+        peak_pressure = peak_pressure.max(last_actuators.throttle_factor);
+
+        let steady_st = steady_watchdog.status();
+        println!(
+            "  [M{:02}/{:02} C{} {:14}] {:?} used={:.0}/{:.0} MiB ext={:.0} MiB headroom={:.0} MiB reuse_cap={:.1} MiB watchdog={:?} (steady_ols={:+.3} MiB/min)",
+            interval_idx,
+            schedule.interval_count(),
+            cycle_idx + 1,
+            phase.as_str(),
+            last_actuators.pressure_level,
+            used_mib,
+            budget_mib,
+            ext_mib,
+            headroom_mib,
+            stats.reuse_pool_cap_bytes as f64 / (1024.0 * 1024.0),
+            steady_st.verdict,
+            steady_st.slope_mib_per_min,
+        );
+        let _ = std::io::stdout().flush();
+
+        samples.push(Soak30MinSample {
+            tick: interval_idx,
+            elapsed_secs,
+            time_ms,
+            cycle_index: cycle_idx + 1,
+            phase: phase.as_str(),
+            frame_ms: last_frame_ms,
+            budget_mib,
+            rexs_workload_mib: rexs_mib,
+            external_load_mib: ext_mib,
+            used_mib,
+            headroom_mib,
+            raw_utilization: post_budget.utilization_ratio(),
+            smoothed_utilization: last_actuators.smoothed_utilization,
+            pressure_0_1: last_actuators.throttle_factor,
+            reported_budget_clamp_ratio: last_actuators.reported_budget_clamp_ratio,
+            reuse_cap_mib: stats.reuse_pool_cap_bytes as f64 / (1024.0 * 1024.0),
+            reuse_cached_mib: stats.reuse_pool_cached_bytes as f64 / (1024.0 * 1024.0),
+            reuse_evictions: stats.reuse_pool_evictions,
+            sub_ticks_in_interval: interval_sub_ticks,
+            async_uploads_in_interval: interval_uploads,
+            readbacks_in_interval: interval_readbacks,
+            watchdog_slope_mib_per_min: steady_st.slope_mib_per_min,
+            watchdog_verdict: steady_st.verdict.as_str(),
+            tier: pressure_label(last_actuators.pressure_level),
+        });
+    }
+
+    let total_elapsed_secs = soak_start.elapsed().as_secs_f64();
+    let soak_stats = engine.stats();
+    let full_wd_status = full_watchdog.status();
+    let steady_wd_status = steady_watchdog.status();
+
+    for id in small_tex_ring.drain(..) {
+        let _ = engine.free_small_texture(id, Some(&recorder));
+    }
+    for blk in streaming_slabs.drain(..) {
+        engine.destroy_placed_block_now(blk, Some(&recorder));
+    }
+    drop(external_pressure);
+
+    let recovery_cycles_completed = cycle_recovery_minute.iter().filter(|r| r.is_some()).count();
+    if recovery_cycles_completed != schedule.cycles as usize {
+        eprintln!(
+            "FAIL: 30-min soak completed {recovery_cycles_completed}/{} recovery cycles ({cycle_recovery_minute:?})",
+            schedule.cycles
+        );
+        return ExitCode::FAILURE;
+    }
+    if full_watchdog.alerts_emitted() != 0
+        || steady_watchdog.alerts_emitted() != 0
+        || full_wd_status.verdict != WatchdogVerdict::Healthy
+        || steady_wd_status.verdict != WatchdogVerdict::Healthy
+    {
+        eprintln!(
+            "FAIL: 30-min soak triggered MemoryGrowthWatchdog (full={:?}/{}, steady={:?}/{})",
+            full_wd_status.verdict,
+            full_watchdog.alerts_emitted(),
+            steady_wd_status.verdict,
+            steady_watchdog.alerts_emitted(),
+        );
+        return ExitCode::FAILURE;
+    }
+    if steady_wd_status.slope_mib_per_min.abs() > 0.50 {
+        eprintln!(
+            "FAIL: steady-state OLS slope {:.4} MiB/min exceeds 0.50 MiB/min limit",
+            steady_wd_status.slope_mib_per_min
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let vk_info = vk_dev.adapter_info();
+    let d3d_info = d3d_dev.adapter_info();
+    let d3d_caps = d3d_dev.capabilities().d3d12.expect("d3d12 caps");
+    let (d3d_budget_b, d3d_usage_b, _, _) =
+        d3d_dev.query_video_memory_details().unwrap_or((0, 0, 0, 0));
+    drop(engine);
+
+    let snap = recorder.snapshot(64);
+    assert!(
+        snap.is_lossless(),
+        "FlightRecorder must have rows_lost == 0"
+    );
+
+    let base_json = snap.to_summary_json();
+    let without_brace = base_json
+        .trim_end()
+        .strip_suffix('}')
+        .expect("TelemetrySnapshot ends with brace")
+        .trim_end();
+
+    let last = samples.last().expect("at least baseline sample recorded");
+    let recovery_minutes_list: Vec<String> = cycle_recovery_minute
+        .iter()
+        .map(|m| m.map_or_else(|| "null".to_owned(), |v| v.to_string()))
+        .collect();
+    let last_recovery_tick = cycle_recovery_minute.last().and_then(|v| *v).unwrap_or(0);
+
+    let mut full_json = String::with_capacity(base_json.len() + 16_384);
+    full_json.push_str(without_brace);
+    full_json.push_str(",\n");
+    full_json.push_str("  \"trace_id\": \"m5-30min-soak-hardware\",\n");
+    let _ = writeln!(full_json, "  \"ticks\": {},", samples.len());
+    full_json.push_str("  \"summary\": {\n");
+    let _ = writeln!(
+        full_json,
+        "    \"live_budget_mib\": {:.2},",
+        last.budget_mib
+    );
+    let _ = writeln!(full_json, "    \"peak_vram_mib\": {:.2},", peak_used_mib);
+    let _ = writeln!(
+        full_json,
+        "    \"min_headroom_mib\": {:.2},",
+        min_headroom_mib
+    );
+    let _ = writeln!(full_json, "    \"recovery_tick\": {last_recovery_tick},");
+    let _ = writeln!(
+        full_json,
+        "    \"duration_secs\": {:.2},",
+        total_elapsed_secs
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"sample_interval_secs\": {},",
+        schedule.sample_interval_secs
+    );
+    let _ = writeln!(full_json, "    \"cycles\": {}", schedule.cycles);
+    full_json.push_str("  },\n");
+
+    full_json.push_str("  \"m5_30min_soak\": {\n");
+    let _ = writeln!(
+        full_json,
+        "    \"duration_secs\": {:.2},",
+        total_elapsed_secs
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"target_duration_secs\": {},",
+        schedule.duration_secs
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"sample_interval_secs\": {},",
+        schedule.sample_interval_secs
+    );
+    let _ = writeln!(full_json, "    \"sample_count\": {},", samples.len());
+    let _ = writeln!(full_json, "    \"sub_ticks_executed\": {total_sub_ticks},");
+    let _ = writeln!(
+        full_json,
+        "    \"recovery_cycles_completed\": {recovery_cycles_completed},"
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"recovery_cycles_target\": {},",
+        schedule.cycles
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"cycle_recovery_minutes\": [{}],",
+        recovery_minutes_list.join(", ")
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"live_budget_mib\": {:.2},",
+        last.budget_mib
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"baseline_vram_mib\": {:.2},",
+        baseline_vram_mib
+    );
+    let _ = writeln!(full_json, "    \"peak_vram_mib\": {:.2},", peak_used_mib);
+    let _ = writeln!(
+        full_json,
+        "    \"peak_external_load_mib\": {:.2},",
+        peak_external_mib
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"min_headroom_mib\": {:.2},",
+        min_headroom_mib
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"peak_pressure_0_1\": {:.4},",
+        peak_pressure
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"watchdog_verdict\": \"{}\",",
+        steady_wd_status.verdict.as_str()
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"watchdog_alerts_emitted\": {},",
+        full_watchdog.alerts_emitted() + steady_watchdog.alerts_emitted()
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"watchdog_full_series_slope_mib_per_min\": {:.4},",
+        full_wd_status.slope_mib_per_min
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"watchdog_steady_state_ols_slope_mib_per_min\": {:.4},",
+        steady_wd_status.slope_mib_per_min
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"watchdog_steady_state_samples\": {},",
+        steady_wd_status.total_samples
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"async_upload_ops\": {},",
+        soak_stats.async_upload_ops
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"dma_upload_bytes\": {},",
+        soak_stats.async_upload_bytes
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"dma_readback_bytes\": {},",
+        soak_stats.readback_bytes_total
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"readback_verifications\": {total_readbacks},"
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"readback_cap_hits\": {},",
+        soak_stats.readback_cap_hits
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"small_tex_pool_hits\": {},",
+        soak_stats.small_tex_count
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"small_tex_saved_alignment_bytes\": {},",
+        soak_stats.small_tex_saved_alignment_bytes
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"placed_reuse_hits\": {},",
+        soak_stats.reuse_pool_hits
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"placed_reuse_misses\": {},",
+        soak_stats.reuse_pool_misses
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"reuse_pool_evictions\": {},",
+        soak_stats.reuse_pool_evictions
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"timeline_fences_completed\": {},",
+        soak_stats.timeline_fence_completed
+    );
+    let _ = writeln!(full_json, "    \"oom_errors\": 0,");
+    let _ = writeln!(full_json, "    \"device_lost_errors\": 0");
+    full_json.push_str("  },\n");
+
+    full_json.push_str("  \"wsi_probe\": {\n");
+    let _ = writeln!(
+        full_json,
+        "    \"platform\": \"{}\",",
+        wsi_caps.platform.as_str()
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"vendor_small_tex_min_align_bytes\": {},",
+        vendor_profile.min_small_texture_alignment_bytes
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"swapchain_colorspace_enabled\": {},",
+        wsi_caps.swapchain_colorspace_enabled
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"hdr_metadata_enabled\": {}",
+        wsi_caps.hdr_metadata_enabled
+    );
+    full_json.push_str("  },\n");
+
+    full_json.push_str("  \"hardware_probe\": {\n");
+    full_json.push_str("    \"vulkan\": {\n");
+    let _ = writeln!(
+        full_json,
+        "      \"device_name\": \"{}\",",
+        escape_json(&vk_info.device_name)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"vendor_id\": \"0x{:04x}\",",
+        vk_info.vendor_id
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"device_id\": \"0x{:04x}\",",
+        vk_info.device_id
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"api_version\": \"{}\",",
+        vk_info.api_version_string()
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"luid_hex\": \"{}\",",
+        format_luid_hex(&vk_info.adapter_luid)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"memory_budget_bytes\": {}",
+        base_budget.budget_bytes
+    );
+    full_json.push_str("    },\n");
+    full_json.push_str("    \"d3d12\": {\n");
+    let _ = writeln!(
+        full_json,
+        "      \"device_name\": \"{}\",",
+        escape_json(&d3d_info.description)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"luid_hex\": \"{}\",",
+        format_luid_hex(&d3d_dev.capabilities().adapter_luid)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"shader_model\": \"{}.{}\",",
+        d3d_caps.shader_model_major, d3d_caps.shader_model_minor
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"memory_budget_bytes\": {},",
+        d3d_budget_b
+    );
+    let _ = writeln!(full_json, "      \"memory_used_bytes\": {},", d3d_usage_b);
+    let _ = writeln!(
+        full_json,
+        "      \"peak_memory_used_bytes\": {}",
+        peak_d3d_used_bytes
+    );
+    full_json.push_str("    }\n");
+    full_json.push_str("  },\n");
+
+    full_json.push_str("  \"samples\": [\n");
+    for (idx, s) in samples.iter().enumerate() {
+        let comma = if idx + 1 < samples.len() { "," } else { "" };
+        let _ = writeln!(
+            full_json,
+            "    {{\"tick\":{},\"minute\":{},\"elapsed_secs\":{:.2},\"time_ms\":{:.2},\"cycle_index\":{},\"phase\":\"{}\",\"frame_ms\":{:.3},\"budget_mib\":{:.2},\"rexs_workload_mib\":{:.2},\"external_load_mib\":{:.2},\"used_mib\":{:.2},\"headroom_mib\":{:.2},\"raw_utilization\":{:.4},\"smoothed_utilization\":{:.4},\"pressure_0_1\":{:.4},\"reported_budget_clamp_ratio\":{:.4},\"reuse_cap_mib\":{:.2},\"reuse_cached_mib\":{:.2},\"reuse_evictions\":{},\"sub_ticks_in_interval\":{},\"async_uploads_in_interval\":{},\"readbacks_in_interval\":{},\"watchdog_slope_mib_per_min\":{:.4},\"watchdog_verdict\":\"{}\",\"tier\":\"{}\"}}{}",
+            s.tick,
+            s.tick,
+            s.elapsed_secs,
+            s.time_ms,
+            s.cycle_index,
+            s.phase,
+            s.frame_ms,
+            s.budget_mib,
+            s.rexs_workload_mib,
+            s.external_load_mib,
+            s.used_mib,
+            s.headroom_mib,
+            s.raw_utilization,
+            s.smoothed_utilization,
+            s.pressure_0_1,
+            s.reported_budget_clamp_ratio,
+            s.reuse_cap_mib,
+            s.reuse_cached_mib,
+            s.reuse_evictions,
+            s.sub_ticks_in_interval,
+            s.async_uploads_in_interval,
+            s.readbacks_in_interval,
+            s.watchdog_slope_mib_per_min,
+            s.watchdog_verdict,
+            s.tier,
+            comma
+        );
+    }
+    full_json.push_str("  ]\n");
+    full_json.push_str("}\n");
+
+    if let Some(parent) = out_path.parent() {
+        if let Err(err) = fs::create_dir_all(parent) {
+            eprintln!("Failed to create trace directory: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Err(err) = fs::write(&out_path, &full_json) {
+        eprintln!("Failed to write {}: {err}", out_path.display());
+        return ExitCode::FAILURE;
+    }
+
+    println!(
+        "[m5-30min-soak] PASS wrote {}-sample ({:.1}s) {}-cycle trace to {} (rows_lost={}, recoveries={}/{}, steady_ols={:+.4} MiB/min, watchdog={:?})",
+        samples.len(),
+        total_elapsed_secs,
+        schedule.cycles,
+        out_path.display(),
+        snap.rows_lost,
+        recovery_cycles_completed,
+        schedule.cycles,
+        steady_wd_status.slope_mib_per_min,
+        steady_wd_status.verdict,
+    );
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn soak_30min_schedule_and_watchdog_slope_stay_healthy() {
+        let sched = Soak30MinSchedule::new(1800, 60, 6).expect("valid default schedule");
+        assert_eq!(sched.interval_count(), 30);
+        assert_eq!(sched.total_sample_count(), 31);
+        assert_eq!(sched.sub_ticks_per_interval(), 6);
+
+        // Verify 6 cycles of (min 0-1 Baseline, min 2-3 ExternalSurge, min 4 Recovery).
+        for cycle in 0..6u64 {
+            let base = cycle * 300;
+            assert_eq!(
+                sched.phase_at_second(base),
+                (cycle as usize, SoakPhase::Baseline)
+            );
+            assert_eq!(
+                sched.phase_at_second(base + 60),
+                (cycle as usize, SoakPhase::Baseline)
+            );
+            assert_eq!(
+                sched.phase_at_second(base + 120),
+                (cycle as usize, SoakPhase::ExternalSurge)
+            );
+            assert_eq!(
+                sched.phase_at_second(base + 180),
+                (cycle as usize, SoakPhase::ExternalSurge)
+            );
+            assert_eq!(
+                sched.phase_at_second(base + 240),
+                (cycle as usize, SoakPhase::Recovery)
+            );
+        }
+
+        // Feed a 31-sample steady-state series spanning 30 minutes with +/- 2 MiB jitter
+        // into MemoryGrowthWatchdog without sleeping and verify near-zero OLS drift slope.
+        let mut wd = MemoryGrowthWatchdog::new(WatchdogConfig {
+            window_capacity: 64,
+            min_samples: 6,
+            leak_slope_threshold_mib_per_min: 0.50,
+            min_net_growth_mib: 12.0,
+            required_consecutive_intervals: 4,
+            max_steady_step_jump_mib: 128.0,
+            min_free_reset_drop_mib: 64.0,
+        })
+        .expect("watchdog config valid");
+
+        const MIB: u64 = 1024 * 1024;
+        for min in 0..=30u64 {
+            let jitter = if min % 2 == 0 { 2 } else { 0 };
+            let st = wd
+                .record_sample(
+                    MemorySample {
+                        timestamp_ms: (min as f64) * 60_000.0,
+                        vram_used_bytes: (4366 + jitter) * MIB,
+                        vram_budget_bytes: 7181 * MIB,
+                        ram_working_set_bytes: 16 * MIB,
+                        active_allocations: 80,
+                        reuse_cache_bytes: 32 * MIB,
+                    },
+                    None,
+                )
+                .expect("sample valid");
+            assert_eq!(st.verdict, WatchdogVerdict::Healthy);
+        }
+        assert!(wd.status().slope_mib_per_min.abs() < 0.05);
+        assert_eq!(wd.alerts_emitted(), 0);
+    }
 }

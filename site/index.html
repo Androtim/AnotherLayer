@@ -111,11 +111,12 @@
             <div class="chart-title-row">
               <h2 class="card-title">Smart Video Memory Manager</h2>
               <div class="trace-toggle" role="group" aria-label="Telemetry trace source">
-                <button type="button" class="trace-toggle-btn is-active" data-trace-source="m3" aria-pressed="true">Real RTX 4060 Ti Test</button>
+                <button type="button" class="trace-toggle-btn is-active" data-trace-source="m5_30min" aria-pressed="true">30-Min RTX 4060 Ti Soak</button>
+                <button type="button" class="trace-toggle-btn" data-trace-source="m3" aria-pressed="false">1-Min RTX 4060 Ti Surge</button>
                 <button type="button" class="trace-toggle-btn" data-trace-source="m0" aria-pressed="false">Simulated Stress Test</button>
               </div>
             </div>
-            <p class="card-desc" id="trace-card-desc">Real test on our RTX 4060 Ti while another app uses 1.9 GB of video memory — ReXS automatically frees unused space and bounces back to 100% as soon as the other app closes.</p>
+            <p class="card-desc" id="trace-card-desc">Live 30-minute unattended RTX 4060 Ti test across 6 back-to-back 1.9 GB external memory surges — ReXS sheds idle slabs smoothly, recovers 6/6 times, and holds a +0.0000 MiB/min leak-watchdog slope.</p>
           </div>
           <div class="chart-legend">
             <span class="legend-item"><i class="swatch swatch-used"></i>Total Used</span>
