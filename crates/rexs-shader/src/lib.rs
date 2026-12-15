@@ -166,6 +166,48 @@ mod tests {
     }
 
     #[test]
+    fn lowers_rsq_sqrt_min_max_to_glsl_std_450_spirv() {
+        let mut enc = Rdna2Encoder::new();
+        enc.v_mov_b32(2, Rdna2Operand::InlineFloatBits(4.0f32.to_bits()));
+        enc.v_rsq_f32(3, Rdna2Operand::Vgpr(2));
+        enc.v_sqrt_f32(4, Rdna2Operand::Vgpr(2));
+        enc.v_min_f32(5, Rdna2Operand::Vgpr(3), Rdna2Operand::Vgpr(4));
+        enc.v_max_f32(6, Rdna2Operand::Vgpr(3), Rdna2Operand::Vgpr(4));
+        enc.buffer_store_dword(5, 0, 0, 0);
+        enc.buffer_store_dword(6, 0, 0, 4);
+        enc.s_endpgm();
+        let words = enc.finish();
+        let bindings = vec![BindingDesc {
+            set: 0,
+            binding: 0,
+            kind: BindingKind::StorageBufferF32 { readonly: false },
+            name: "out_buf".to_owned(),
+        }];
+        let compiled = compile_rdna2_to_spirv(
+            "valu_rsq_sqrt_minmax",
+            ShaderStage::Compute,
+            [64, 1, 1],
+            bindings,
+            &words,
+            WaveTarget::Wave32,
+            None,
+        )
+        .expect("rsq/sqrt/min/max compile");
+        let ops: Vec<&IrOp> = compiled
+            .ir_module
+            .blocks
+            .iter()
+            .flat_map(|b| b.ops.iter())
+            .map(|i| &i.op)
+            .collect();
+        assert!(ops.iter().any(|o| matches!(o, IrOp::RsqF32(_))));
+        assert!(ops.iter().any(|o| matches!(o, IrOp::SqrtF32(_))));
+        assert!(ops.iter().any(|o| matches!(o, IrOp::MinF32(..))));
+        assert!(ops.iter().any(|o| matches!(o, IrOp::MaxF32(..))));
+        assert_eq!(compiled.spirv.words[0], SPIRV_MAGIC);
+    }
+
+    #[test]
     fn lifts_scalar_scc_if_else_branch_cleanly() {
         let mut enc = Rdna2Encoder::new();
         enc.s_mov_b32(16, Rdna2Operand::InlineInt(3));

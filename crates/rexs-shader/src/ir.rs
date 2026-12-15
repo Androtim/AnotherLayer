@@ -135,6 +135,8 @@ pub enum IrOp {
     MulF32(ValueId, ValueId),
     FmaF32(ValueId, ValueId, ValueId),
     RcpF32(ValueId),
+    RsqF32(ValueId),
+    SqrtF32(ValueId),
     MinF32(ValueId, ValueId),
     MaxF32(ValueId, ValueId),
 
@@ -1833,6 +1835,16 @@ fn lift_vector_alu(
         VectorAluOp::VRcpF32 => {
             let f = resolve_operand_f32(module, entry, src0, vgpr_val, sgpr_val);
             let r = module.push_op(entry, IrType::F32, IrOp::RcpF32(f), StageTag::Shared);
+            vgpr_val.insert(vdst, (r, IrType::F32));
+        }
+        VectorAluOp::VRsqF32 => {
+            let f = resolve_operand_f32(module, entry, src0, vgpr_val, sgpr_val);
+            let r = module.push_op(entry, IrType::F32, IrOp::RsqF32(f), StageTag::Shared);
+            vgpr_val.insert(vdst, (r, IrType::F32));
+        }
+        VectorAluOp::VSqrtF32 => {
+            let f = resolve_operand_f32(module, entry, src0, vgpr_val, sgpr_val);
+            let r = module.push_op(entry, IrType::F32, IrOp::SqrtF32(f), StageTag::Shared);
             vgpr_val.insert(vdst, (r, IrType::F32));
         }
         VectorAluOp::VMinF32 => {

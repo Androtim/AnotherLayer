@@ -147,6 +147,9 @@ const BUILTIN_POSITION: u32 = 0;
 const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
 const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
 
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/GLSL.std.450.html (Sqrt = 31, InverseSqrt = 32)
+const GLSL_STD_450_SQRT: u32 = 31;
+const GLSL_STD_450_INVERSE_SQRT: u32 = 32;
 const GLSL_STD_450_FMIN: u32 = 37;
 const GLSL_STD_450_FMAX: u32 = 40;
 const GLSL_STD_450_FMA: u32 = 50;
@@ -1066,6 +1069,16 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, RexsError
                         .unwrap_or_else(|| f32_map.values().next().unwrap());
                     let id = w.alloc_id();
                     w.emit(OP_F_DIV, &[res_ty, id, one, lookup(*a)?]);
+                    val_map.insert(inst.result.unwrap(), id);
+                }
+                IrOp::RsqF32(a) | IrOp::SqrtF32(a) => {
+                    let inst_no = if matches!(&inst.op, IrOp::RsqF32(_)) {
+                        GLSL_STD_450_INVERSE_SQRT
+                    } else {
+                        GLSL_STD_450_SQRT
+                    };
+                    let id = w.alloc_id();
+                    w.emit(OP_EXT_INST, &[res_ty, id, glsl_ext, inst_no, lookup(*a)?]);
                     val_map.insert(inst.result.unwrap(), id);
                 }
                 IrOp::MinF32(a, b) => {
