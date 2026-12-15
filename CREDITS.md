@@ -12,13 +12,14 @@ ReXS (working engineering codename for **XBuild**, starting with beta **`XBuild 
 
 ## Contributors
 
-- **[@arthurvanl](https://github.com/arthurvanl) (Arthur)** — Linux Mesa RADV (`AMD Radeon RX 6600`) hardware verification, optional non-Windows D3D12 probe fix ([#8](https://github.com/Androtim/ReXS/pull/8)), and SPIR-V `OpGroupNonUniformQuadBroadcast` / `OpGroupNonUniformQuadSwap` opcode fix ([#9](https://github.com/Androtim/ReXS/pull/9))
+- **[@arthurvanl](https://github.com/arthurvanl) (Arthur)** — Linux Mesa RADV (`AMD Radeon RX 6600`) hardware verification across all probe suites, non-Windows Vulkan-only probe fixes ([#8](https://github.com/Androtim/ReXS/pull/8), [#10](https://github.com/Androtim/ReXS/pull/10)), SPIR-V `OpGroupNonUniformQuadBroadcast` / `OpGroupNonUniformQuadSwap` opcode fix ([#9](https://github.com/Androtim/ReXS/pull/9)), and `xg_layout` BC5/BC7 & 3D mip-chain unit tests ([#11](https://github.com/Androtim/ReXS/pull/11))
 
 ---
 
 ## Reviewers & Hardware Testers
 
-- **[@arthurvanl](https://github.com/arthurvanl) (Arthur)** — First live Linux + AMD Mesa RADV (`RX 6600`, Vulkan `1.4.363`) hardware test logs and `spirv-val` verification ([#7](https://github.com/Androtim/ReXS/issues/7))
+- **[@arthurvanl](https://github.com/arthurvanl) (Arthur)** — Full live Linux + AMD Mesa RADV (`RX 6600`, Vulkan `1.4.363`) hardware test suite including 4K RT ON (`SSIM 1.000000`), 30-minute endurance soak (`6/6` recoveries), and `spirv-val` verification ([#1](https://github.com/Androtim/ReXS/issues/1), [#4](https://github.com/Androtim/ReXS/issues/4), [#7](https://github.com/Androtim/ReXS/issues/7))
+- **[@Duty188](https://github.com/Duty188)** — Nobara Linux 44 + NVIDIA RTX 4070 (12 GB) hardware soak testing and multi-GPU adaptive surge scaling diagnosis ([#4](https://github.com/Androtim/ReXS/issues/4), [#7](https://github.com/Androtim/ReXS/issues/7))
 - **Traktool** — Independent architecture discussions and shared non-code hardware telemetry research (`OrviaKnowledge`)
 
 ---
