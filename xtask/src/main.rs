@@ -175,7 +175,7 @@ fn banned_substring_tokens() -> Vec<(&'static str, &'static str)> {
         ("banned-origin", concat!("rp", "cs3")),
         ("banned-origin", concat!("yu", "zu")),
         ("banned-origin", concat!("ryu", "jinx")),
-        // Copyrighted game titles, studio names, trademarks, fictional locations & characters
+        // Copyrighted third-party titles, studio names, trademarks, fictional locations & characters
         ("proprietary-title", concat!("grand ", "theft auto")),
         ("proprietary-title", concat!("g", "ta 6")),
         ("proprietary-title", concat!("g", "ta6")),
@@ -257,6 +257,37 @@ fn banned_substring_tokens() -> Vec<(&'static str, &'static str)> {
         ("banned-key-material", concat!("xvd_", "key")),
         ("banned-key-material", concat!("cik_", "key")),
         ("banned-key-material", concat!("retail_", "key")),
+        // DMCA-sensitive copy/ownership claims & hardcoded backup host/group slugs
+        ("banned-dmca-phrase", concat!("legal ", "copy")),
+        ("banned-dmca-phrase", concat!("own ", "copy")),
+        ("banned-dmca-phrase", concat!("bring ", "your own")),
+        ("banned-backup-slug", concat!("rexs", "-group")),
+        ("banned-backup-host", concat!("git", "lab.com")),
+    ]
+}
+
+fn is_prose_or_doc_path(norm_rel: &str) -> bool {
+    matches!(
+        norm_rel,
+        "README.md" | "LICENSE" | "CONTRIBUTING.md" | "SECURITY.md" | "CHARTER.md" | "CREDITS.md"
+    ) || norm_rel.starts_with("site/")
+        || norm_rel.starts_with("progress/")
+        || norm_rel.starts_with("docs/")
+        || norm_rel.starts_with(".github/")
+}
+
+fn banned_prose_words() -> [&'static str; 10] {
+    [
+        concat!("ga", "me"),
+        concat!("ga", "mes"),
+        concat!("ga", "meplay"),
+        concat!("ga", "ming"),
+        concat!("ga", "mer"),
+        concat!("pl", "ayer"),
+        concat!("pl", "ayers"),
+        concat!("pl", "aying"),
+        concat!("pl", "ayable"),
+        concat!("pl", "ayability"),
     ]
 }
 
@@ -369,6 +400,17 @@ fn scan_text_content(norm_rel: &str, text: &str, violations: &mut Vec<Violation>
                 rule,
                 detail: format!("contains banned identifier `{word}`"),
             });
+        }
+    }
+    if is_prose_or_doc_path(norm_rel) {
+        for word in banned_prose_words() {
+            if contains_ascii_word(&lower, word) {
+                violations.push(Violation {
+                    path: norm_rel.to_owned(),
+                    rule: "banned-prose-term",
+                    detail: format!("contains non-neutral prose term `{word}`"),
+                });
+            }
         }
     }
     scan_secrets(norm_rel, text, violations);
@@ -1578,11 +1620,35 @@ mod tests {
         v.clear();
         scan_text_content(
             "site/index.html",
-            concat!("made by ", "Rock", "star Games in ", "Leo", "nida"),
+            concat!("made by ", "Rock", "star in ", "Leo", "nida"),
             &mut v,
         );
         assert!(v.iter().any(|x| x.rule == "proprietary-studio"));
         assert!(v.iter().any(|x| x.rule == "proprietary-ip"));
+
+        v.clear();
+        scan_text_content(
+            "README.md",
+            concat!(
+                "bring ",
+                "your own ",
+                "legal ",
+                "copy to ",
+                "pl",
+                "ay ",
+                "ga",
+                "mes via ",
+                "rexs",
+                "-group on ",
+                "git",
+                "lab.com"
+            ),
+            &mut v,
+        );
+        assert!(v.iter().any(|x| x.rule == "banned-dmca-phrase"));
+        assert!(v.iter().any(|x| x.rule == "banned-backup-slug"));
+        assert!(v.iter().any(|x| x.rule == "banned-backup-host"));
+        assert!(v.iter().any(|x| x.rule == "banned-prose-term"));
 
         v.clear();
         scan_text_content("notes.txt", concat!("unpack ", "eboot", ".bin"), &mut v);

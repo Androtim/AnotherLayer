@@ -7,7 +7,7 @@
 Please confirm every item before requesting review:
 
 - [ ] **Original work from scratch:** This contribution is 100% original work written by me from public specifications, and I agree to the Lightweight Inbound CLA in [CONTRIBUTING.md](../CONTRIBUTING.md).
-- [ ] **Zero prohibited material:** Contains zero copyrighted game files, modified shaders, encryption/signing keys, DRM or security bypasses, or GPL/LGPL/AGPL code or crates.
+- [ ] **Zero prohibited material:** Contains zero third-party copyrighted binaries, assets, or shaders, zero encryption/signing keys, zero DRM or security bypasses, and zero GPL/LGPL/AGPL code or crates.
 - [ ] **Local checks pass:** I ran the verification checks below locally and pasted the results:
   - `cargo run -p xtask -- policy`
   - `cargo run -p xtask -- devlog-check`

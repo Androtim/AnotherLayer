@@ -21,7 +21,7 @@ ReXS is a **100% from-scratch codebase built solely from public specifications**
 
 By submitting a Pull Request, patch, or commit ("Contribution") to ReXS, you certify and agree that:
 
-1. **Original-Work Warranty:** Your Contribution is 100% original work created from scratch by you (or you hold all necessary rights to submit it), with zero contamination from external compatibility layers, copyleft repositories, or proprietary game assets/SDK headers.
+1. **Original-Work Warranty:** Your Contribution is 100% original work created from scratch by you (or you hold all necessary rights to submit it), with zero contamination from external compatibility layers, copyleft repositories, or proprietary third-party binaries, assets, shaders, or SDK headers.
 2. **Inbound Grant to Maintainers:** You grant the Official Maintainers (listed in [CREDITS.md](./CREDITS.md)) a perpetual, worldwide, non-exclusive, royalty-free, irrevocable copyright and patent license to use, reproduce, modify, distribute, and relicense your Contribution as part of official ReXS source and compiled binary releases.
 3. **Mandatory Attribution:** In return, Maintainers commit to crediting every merged contributor in [CREDITS.md](./CREDITS.md) and applicable release notes.
 

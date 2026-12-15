@@ -30,7 +30,7 @@
     },
     {
       "sha": "dd045b3",
-      "message": "ci: fix cargo-deny invocation and add private GitLab mirror workflow"
+      "message": "ci: fix cargo-deny invocation and add private offsite backup workflow"
     }
   ],
   "shipped": [
@@ -42,8 +42,8 @@
     },
     {
       "subsystem": "Infra",
-      "title": "Dual-OS CI and automatic private GitLab backup mirror",
-      "detail": "Configured GitHub Actions (windows-latest + ubuntu-latest) for policy, fmt, clippy, workspace tests, and cargo-deny license audit, plus mirror-gitlab.yml to mirror main to rexs-group/rexs (private).",
+      "title": "Dual-OS CI and automatic offsite private backup",
+      "detail": "Configured GitHub Actions (windows-latest + ubuntu-latest) for policy, fmt, clippy, workspace tests, and cargo-deny license audit, plus backup-mirror.yml to push refs to an encrypted offsite private backup target.",
       "artifact": ".github/workflows/ci.yml"
     },
     {
@@ -226,7 +226,7 @@
     }
   ],
   "open_blockers": [
-    "Stage M5 in progress: 3-cycle RTX 4060 Ti soak, MemoryGrowthWatchdog, N=3 paired ABBA harness, and cross-platform WSI tests pass; multi-hour endurance soak, real Linux AMD RX 7900 XTX hardware verification, and live gameplay FPS runs remain pending."
+    "Stage M5 in progress: 3-cycle RTX 4060 Ti soak, MemoryGrowthWatchdog, N=3 paired ABBA harness, and cross-platform WSI tests pass; multi-hour endurance soak, real Linux AMD RX 7900 XTX hardware verification, and live workload frame-rate benchmarks remain pending."
   ],
   "next_day_focus": [
     "Complete Stage M5: run multi-hour VRAM endurance soak and real Linux AMD RX 7900 XTX WSI/RADV parity verification before M6 Build1 beta cutover."

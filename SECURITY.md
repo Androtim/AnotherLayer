@@ -23,7 +23,7 @@ We aim to acknowledge private reports promptly and remove or patch confirmed iss
 
 ReXS is built strictly from scratch using public hardware and API specifications. Contributions, issues, or attachments containing any of the following will be rejected and removed immediately:
 
-- **Copyrighted game files or assets:** Game executables, archives, textures, audio, or raw data dumps.
+- **Third-party copyrighted binaries or assets:** Proprietary executables, archives, textures, audio, or raw data dumps.
 - **Modified or extracted shaders:** Proprietary shader binaries, patched shaders, or decompiled shader dumps.
 - **Keys or secrets:** Signing, encryption, console, or platform secrets and private certificates.
 - **DRM or security bypasses:** Code, patches, or instructions designed to circumvent DRM, anti-tamper, anti-cheat, licensing, or platform entitlement checks.

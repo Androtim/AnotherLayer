@@ -35,15 +35,15 @@
           "id": "M0-G4",
           "label": "Private Repository & Backup Mirror Automation",
           "status": "pass",
-          "acceptance_criteria": "Private GitHub primary repo auto-mirrors to private GitLab backup on main branch pushes.",
-          "evidence": "Configured in .github/workflows/mirror-gitlab.yml (dd045b3)."
+          "acceptance_criteria": "Private primary repository auto-mirrors to an encrypted offsite private backup on main branch pushes.",
+          "evidence": "Configured in .github/workflows/backup-mirror.yml (hardened from dd045b3)."
         },
         {
           "id": "M0-G5",
           "label": "Cross-OS CI Verification (Windows + Linux)",
           "status": "pass",
           "acceptance_criteria": "GitHub Actions verify matrix (windows-latest + ubuntu-latest) and cargo-deny license-audit job observed green after latest push.",
-          "evidence": "GitHub Actions CI run 49517730225 on a4e659b passed windows-latest (46s), ubuntu-latest (21s), and cargo-deny (20s); Mirror to Private GitLab run 49517730302 succeeded."
+          "evidence": "GitHub Actions CI run 49517730225 on a4e659b passed windows-latest (46s), ubuntu-latest (21s), and cargo-deny (20s); offsite private backup run 49517730302 succeeded."
         }
       ]
     },
@@ -155,7 +155,7 @@
       "title": "Shaders, Ray Tracing & 4K Display",
       "target_brand": "ReXS",
       "status": "pass",
-      "plain_description": "Translates console graphics shaders on the fly (including hardware ray tracing) with zero modified game files, plus HDR and G-Sync/FreeSync display support.",
+      "plain_description": "Translates console graphics shaders on the fly (including hardware ray tracing) with zero third-party copyrighted binaries, assets, or shaders, plus HDR and G-Sync/FreeSync display support.",
       "summary": "Full command-list/shader coverage, inline RayQuery lowering, HDR10/VRR swapchain bridge, and 4K visual parity.",
       "exit_criteria": "Full command-list/shader coverage, hardware RayQuery lowering + serialized AS storage, HDR/VRR swapchain bridge, and deterministic 4K visual parity (SSIM >= 0.990) with RT OFF & RT ON.",
       "gates": [
@@ -196,7 +196,7 @@
           "label": "Multi-Hour Soak, Leak Watchdog & Paired ABBA Gates",
           "status": "in_progress",
           "acceptance_criteria": "Multi-hour endurance soak with 0 validation/TDR errors, steady-state leak watchdog Healthy, and N >= 3 paired ABBA median+IQR benchmark verification.",
-          "evidence": "Implemented rolling OLS MemoryGrowthWatchdog (crates/rexs-rhi/src/watchdog.rs) and N>=3 paired ABBA evaluator (crates/rexs-bench/src/abba.rs). Passed 180-tick 3-cycle live RTX 4060 Ti soak (rexs-gpu-probe --m5-soak): 3/3 full bidirectional recoveries (T42, T102, T162), 0 OOM, 0 device-lost, watchdog Healthy (0.0000 MiB/min tail slope), rows_lost == 0, plus N=3 paired ABBA live GPU test (4 KiB pool vs 64 KiB unpooled: -93.75% VRAM, -91.06% time, SignificantGain). Multi-hour endurance soak and real game FPS runs remain pending."
+          "evidence": "Implemented rolling OLS MemoryGrowthWatchdog (crates/rexs-rhi/src/watchdog.rs) and N>=3 paired ABBA evaluator (crates/rexs-bench/src/abba.rs). Passed 180-tick 3-cycle live RTX 4060 Ti soak (rexs-gpu-probe --m5-soak): 3/3 full bidirectional recoveries (T42, T102, T162), 0 OOM, 0 device-lost, watchdog Healthy (0.0000 MiB/min tail slope), rows_lost == 0, plus N=3 paired ABBA live GPU test (4 KiB pool vs 64 KiB unpooled: -93.75% VRAM, -91.06% time, SignificantGain). Multi-hour endurance soak and full runtime frame-rate benchmarks remain pending."
         }
       ]
     },

@@ -923,7 +923,7 @@
       ["Selected Step", `Step ${s.tick} (${s.time_ms.toFixed(0)} ms)`, null],
       ["Status", tierLabel, tierClass],
       ["Total Used", `${formatPlainGbMb(s.used_mib)} / ${formatPlainGbMb(s.budget_mib)}`, null],
-      ["App Workload", formatPlainGbMb(s.rexs_workload_mib), null],
+      ["Runtime Workload", formatPlainGbMb(s.rexs_workload_mib), null],
       ["Other App", formatPlainGbMb(s.external_load_mib), null],
       ["Free Space", formatPlainGbMb(s.headroom_mib), null],
       ["Memory Pressure", `${Math.round(s.pressure_0_1 * 100)}%`, null],
@@ -1144,8 +1144,8 @@
             backends: ["Vulkan", "DirectX 12"],
             m2_bringup_status: "pass",
             m2_bringup_label: "Graphics & Smart Memory: Passed",
-            gameplay_fps_status: "pending",
-            gameplay_fps_label: "Speed (FPS) Benchmarks: Coming in Stage M5",
+            runtime_fps_status: "pending",
+            runtime_fps_label: "Full Runtime Benchmarks: Coming in Stage M5",
           },
           {
             label: "AMD RX 7900 XTX 24 GB / i7-10700K",
@@ -1153,8 +1153,8 @@
             backends: ["Vulkan", "DirectX 12"],
             m2_bringup_status: "pending",
             m2_bringup_label: "Graphics Setup: Upcoming",
-            gameplay_fps_status: "pending",
-            gameplay_fps_label: "Speed (FPS) Benchmarks: Coming in Stage M5",
+            runtime_fps_status: "pending",
+            runtime_fps_label: "Full Runtime Benchmarks: Coming in Stage M5",
           },
         ];
 
@@ -1190,8 +1190,8 @@
       right.appendChild(
         el(
           "span",
-          `pill ${statusClass(rig.gameplay_fps_status || "pending")}`,
-          rig.gameplay_fps_label || "Gameplay FPS (M5): Coming in M5"
+          `pill ${statusClass(rig.runtime_fps_status || "pending")}`,
+          rig.runtime_fps_label || "Full Runtime Benchmarks (M5): Coming in M5"
         )
       );
       row.appendChild(right);

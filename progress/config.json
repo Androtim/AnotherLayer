@@ -23,8 +23,8 @@
       "m4_4k_parity_status": "pass",
       "m4_4k_parity_label": "4K Ray Tracing & Display: Passed (100% Match)",
       "m4_rayquery_note": "4K test scenes (RT OFF & ON, 8.29M rays) matched 100% · 3-cycle leak-watchdog soak passed (3/3 recoveries, 0 leaks) · N=3 ABBA pool -93.8% VRAM",
-      "gameplay_fps_status": "in_progress",
-      "gameplay_fps_label": "M5 Soak & ABBA Harness: 3-Cycle Soak Passed (Multi-Hour Pending)"
+      "runtime_fps_status": "in_progress",
+      "runtime_fps_label": "M5 Soak & ABBA Harness: 3-Cycle Soak Passed (Multi-Hour Pending)"
     },
     {
       "id": "rig2-amd",
@@ -33,8 +33,8 @@
       "backends": ["Vulkan", "DirectX 12"],
       "m2_bringup_status": "pending",
       "m2_bringup_label": "Graphics Setup: Upcoming",
-      "gameplay_fps_status": "pending",
-      "gameplay_fps_label": "Speed (FPS) Benchmarks: Coming in Stage M5"
+      "runtime_fps_status": "pending",
+      "runtime_fps_label": "Full Runtime Benchmarks: Coming in Stage M5"
     }
   ]
 }

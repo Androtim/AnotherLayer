@@ -5,7 +5,7 @@ title: "[Feature]: "
 labels: ["enhancement"]
 ---
 
-> **Important reminder:** Never attach copyrighted game files, proprietary SDK headers, third-party code snippets, or encryption/signing keys. All designs must rely solely on public hardware and API specifications.
+> **Important reminder:** Never attach third-party copyrighted binaries, assets, shaders, proprietary SDK headers, third-party code snippets, or encryption/signing keys. All designs must rely solely on public hardware and API specifications.
 
 ## Summary
 

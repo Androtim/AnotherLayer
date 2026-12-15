@@ -5,7 +5,7 @@ title: "[Bug]: "
 labels: ["bug"]
 ---
 
-> **Important reminder:** Never upload copyrighted game files, archives, modified shaders, memory dumps, or encryption/signing keys to GitHub issues.
+> **Important reminder:** Never upload third-party copyrighted binaries, assets, archives, modified shaders, memory dumps, or encryption/signing keys to GitHub issues.
 
 ## Environment
 

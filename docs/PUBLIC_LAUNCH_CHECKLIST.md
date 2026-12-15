@@ -9,7 +9,7 @@ This checklist tracks what is already locked down on `Androtim/ReXS` (while **PR
 - **Repository Ownership (`.github/CODEOWNERS`):**
   - Default owner `* @Androtim`, with explicit protection on `/LICENSE`, `/CONTRIBUTING.md`, `/CREDITS.md`, `/SECURITY.md`, `/CHARTER.md`, `/deny.toml`, `/xtask/`, and `/.github/`.
 - **Contribution & Security Governance:**
-  - `SECURITY.md` defines private reporting channels and a zero-tolerance ban on game files, modified shaders, keys/secrets, DRM or security bypasses, and copyleft code.
+  - `SECURITY.md` defines private reporting channels and a zero-tolerance ban on third-party copyrighted binaries/assets, modified shaders, keys/secrets, DRM or security bypasses, and copyleft code.
   - `CONTRIBUTING.md` establishes original-work rules, specification citation requirements (`// Spec:`), the Lightweight Inbound CLA, PR verification rules, and mandatory contributor attribution.
   - `.github/PULL_REQUEST_TEMPLATE.md` requires every contributor to confirm original work, zero prohibited files, local check outputs, and attribution handle.
   - `.github/ISSUE_TEMPLATE/` (`bug_report.md`, `feature_request.md`, `config.yml`) disables blank issues and routes security or takedown reports privately.
@@ -20,7 +20,7 @@ This checklist tracks what is already locked down on `Androtim/ReXS` (while **PR
 - **Least-Privilege GitHub Actions:**
   - Default workflow `GITHUB_TOKEN` permissions on `Androtim/ReXS` are set to `read` (`can_approve_pull_request_reviews: false`) via `PUT /repos/Androtim/ReXS/actions/permissions/workflow`.
   - `.github/workflows/ci.yml` pins top-level `permissions: contents: read` and `concurrency` (`ci-${{ github.ref }}`, `cancel-in-progress: true`).
-  - `.github/workflows/mirror-gitlab.yml` triggers only on `push` (`main` / tags) and `workflow_dispatch` (never `pull_request`), and pins `permissions: contents: read`, ensuring external PRs can never access `GITLAB_MIRROR_TOKEN`.
+  - `.github/workflows/backup-mirror.yml` triggers only on `push` (`main` / tags) and `workflow_dispatch` (never `pull_request`), pins `permissions: contents: read`, masks remote URLs in logs, and reads the offsite private backup target from encrypted secrets (`BACKUP_MIRROR_URL` or `GITLAB_MIRROR_TOKEN` + `GITLAB_MIRROR_REPO`) so external PRs can never access backup credentials.
 
 ---
 

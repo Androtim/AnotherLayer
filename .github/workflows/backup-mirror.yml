@@ -1,0 +1,64 @@
+name: Offsite Private Backup
+
+on:
+  push:
+    branches: [main]
+    tags: ['*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backup:
+    name: Push offsite private backup
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full git history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sync refs to private offsite backup
+        env:
+          BACKUP_MIRROR_URL: ${{ secrets.BACKUP_MIRROR_URL }}
+          BACKUP_MIRROR_TOKEN: ${{ secrets.BACKUP_MIRROR_TOKEN }}
+          BACKUP_MIRROR_HOST: ${{ secrets.BACKUP_MIRROR_HOST || vars.BACKUP_MIRROR_HOST }}
+          GITLAB_MIRROR_TOKEN: ${{ secrets.GITLAB_MIRROR_TOKEN }}
+          GITLAB_MIRROR_REPO: ${{ secrets.GITLAB_MIRROR_REPO || vars.GITLAB_MIRROR_REPO }}
+        run: |
+          set -euo pipefail
+          TOKEN="${BACKUP_MIRROR_TOKEN:-${GITLAB_MIRROR_TOKEN:-}}"
+          TARGET_URL="${BACKUP_MIRROR_URL:-}"
+          if [ -z "$TARGET_URL" ] && [ -n "${GITLAB_MIRROR_REPO:-}" ]; then
+            case "$GITLAB_MIRROR_REPO" in
+              https://*|http://*|ssh://*)
+                TARGET_URL="$GITLAB_MIRROR_REPO"
+                ;;
+              *)
+                if [ -n "${BACKUP_MIRROR_HOST:-}" ]; then
+                  TARGET_URL="https://${BACKUP_MIRROR_HOST}/${GITLAB_MIRROR_REPO}.git"
+                fi
+                ;;
+            esac
+          fi
+          if [ -z "$TARGET_URL" ]; then
+            echo "Backup target secret not configured; skipping."
+            exit 0
+          fi
+          echo "::add-mask::$TARGET_URL"
+          if [ -n "$TOKEN" ]; then
+            echo "::add-mask::$TOKEN"
+            AUTH=$(printf "oauth2:%s" "$TOKEN" | base64 -w0)
+            echo "::add-mask::$AUTH"
+            if ! git -c http.extraHeader="Authorization: Basic ${AUTH}" push "$TARGET_URL" "HEAD:refs/heads/main" --tags >/dev/null 2>&1; then
+              echo "Offsite private backup push failed (target masked)."
+              exit 1
+            fi
+          else
+            if ! git push "$TARGET_URL" "HEAD:refs/heads/main" --tags >/dev/null 2>&1; then
+              echo "Offsite private backup push failed (target masked)."
+              exit 1
+            fi
+          fi
+          echo "Offsite private backup synced."
