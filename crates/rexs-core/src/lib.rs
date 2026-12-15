@@ -1,5 +1,14 @@
 //! Core shared types, build metadata, structured errors, and telemetry primitives for ReXS.
 
+pub mod telemetry;
+
+pub use telemetry::{
+    sanitize_label, AmdIsaInstruction, ClassByteCounters, FlightRecorder, HleCallDisposition,
+    HleTelemetry, ImportCallCounts, LoaderTelemetry, MemoryTelemetry, ProvenanceMetadata,
+    RelocKindMetric, RhiTelemetry, RunKind, SubsystemDomain, TelemetryEvent, TelemetryMemoryClass,
+    TelemetrySnapshot, TelemetryValue, VisualHashCheckpoint, TELEMETRY_SCHEMA_VERSION,
+};
+
 use std::fmt;
 
 /// Static build metadata describing the compiled `rexs-core` artifact.

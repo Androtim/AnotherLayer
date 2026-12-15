@@ -7,6 +7,7 @@
     milestones: null,
     entries: [],
     trace: null,
+    flight: null,
     subsystemFilter: "All",
     activeTick: 34,
   };
@@ -289,7 +290,253 @@
 
     renderTraceSvg(trace);
     updateReadout(STATE.activeTick);
+    renderFlightRecorderMonitor(STATE.flight);
     renderVerificationMatrix(trace);
+  }
+
+  function formatBytesMib(bytes) {
+    const mib = Number(bytes || 0) / (1024 * 1024);
+    if (mib >= 1024) {
+      return `${mib.toFixed(0)} MiB`;
+    }
+    if (mib >= 1) {
+      return `${mib.toFixed(1)} MiB`;
+    }
+    return `${bytes} B`;
+  }
+
+  function renderFlightKvCard(title, badgeText, badgeClass, rows, extraTableNode) {
+    const card = el("section", "flight-card");
+    const head = el("div", "flight-card-head");
+    head.appendChild(el("h3", "flight-card-title", title));
+    head.appendChild(el("span", `status-tag ${badgeClass} mono`, badgeText));
+    card.appendChild(head);
+
+    const list = el("div", "flight-kv-list");
+    for (const [k, v] of rows) {
+      const row = el("div", "flight-kv-row");
+      row.appendChild(el("span", "flight-kv-k", k));
+      row.appendChild(el("span", "flight-kv-v mono", v));
+      list.appendChild(row);
+    }
+    card.appendChild(list);
+
+    if (extraTableNode) {
+      card.appendChild(extraTableNode);
+    }
+    return card;
+  }
+
+  function renderFlightRecorderMonitor(flight) {
+    const provStrip = document.getElementById("flight-provenance-meta");
+    const grid = document.getElementById("flight-domain-grid");
+    const eventsBody = document.getElementById("flight-events-body");
+    if (!provStrip || !grid || !eventsBody) return;
+
+    grid.innerHTML = "";
+    eventsBody.innerHTML = "";
+
+    if (!flight) {
+      provStrip.textContent = "M1 telemetry trace unavailable";
+      return;
+    }
+
+    const prov = flight.provenance || {};
+    const cpu = prov.cpu_features || {};
+    provStrip.innerHTML = "";
+    provStrip.appendChild(
+      el(
+        "span",
+        `status-tag ${flight.rows_lost === 0 ? "status-pass" : "tier-Critical"} mono`,
+        `rows_lost: ${flight.rows_lost}`
+      )
+    );
+    provStrip.appendChild(el("span", "meta-tag mono", `${flight.source} · ${flight.event_count} events`));
+    provStrip.appendChild(
+      el("span", "meta-tag mono", `${prov.target_os || "?"}/${prov.target_arch || "?"}`)
+    );
+    provStrip.appendChild(
+      el(
+        "span",
+        "meta-tag mono",
+        `sse4a=${Boolean(cpu.sse4a)} clzero=${Boolean(cpu.clzero)} monitorx=${Boolean(cpu.monitorx)}`
+      )
+    );
+
+    const ldr = flight.loader || {};
+    const loaderRows = [
+      ["PE32+ Sections Mapped", `${ldr.pe_sections_mapped || 0}`],
+      [
+        "Base Relocations (DIR64 / HIGHLOW / ABS)",
+        `${ldr.base_relocs_applied || 0} (${ldr.base_relocs_dir64 || 0} / ${ldr.base_relocs_highlow || 0} / ${ldr.base_relocs_absolute || 0})`,
+      ],
+      [
+        "Static TLS (Template + ZeroFill / CBs)",
+        `${ldr.static_tls_template_bytes || 0} B + ${ldr.static_tls_zero_fill_bytes || 0} B (${ldr.static_tls_callbacks_count || 0} CBs)`,
+      ],
+      [".pdata Functions Scanned", `${ldr.pdata_runtime_functions_scanned || 0}`],
+      [
+        "AMD-ISA Rewritten (clzero / extrq / insertq / monx / mwx)",
+        `${ldr.amd_isa_rewritten_total || 0}/${ldr.amd_isa_detected_total || 0} (${ldr.clzero_rewritten || 0}/${ldr.extrq_rewritten || 0}/${ldr.insertq_rewritten || 0}/${ldr.monitorx_rewritten || 0}/${ldr.mwaitx_rewritten || 0})`,
+      ],
+      ["Unhandled #UD Traps", `${ldr.ud_traps_unhandled || 0}`],
+      ["Scan / Rewrite Wall Time", `${ldr.scan_wall_us || 0} us / ${ldr.rewrite_wall_us || 0} us`],
+    ];
+    grid.appendChild(
+      renderFlightKvCard(
+        "a. Loader & CPU (.reloc / TLS / .pdata ISA)",
+        ldr.ud_traps_unhandled === 0 ? "0 #UD TRAPS" : "FAULT",
+        ldr.ud_traps_unhandled === 0 ? "status-pass" : "tier-Critical",
+        loaderRows
+      )
+    );
+
+    const mem = flight.memory || {};
+    const classes = mem.classes || {};
+    const memRows = [
+      [
+        "Async DMA (Upload RAM->VRAM / Readback)",
+        `${formatBytesMib(mem.dma_upload_bytes || 0)} / ${formatBytesMib(mem.dma_readback_bytes || 0)} (cap hits: ${mem.readback_cap_hits || 0})`,
+      ],
+      [
+        "4 KiB Small-Tex Pool Hits / Saved",
+        `${mem.small_tex_pool_hits || 0} hits (${formatBytesMib(mem.small_tex_saved_alignment_bytes || 0)} saved)`,
+      ],
+      [
+        "Placed Resource Reuse (Hits / Misses)",
+        `${mem.placed_reuse_hits || 0} / ${mem.placed_reuse_misses || 0}`,
+      ],
+      [
+        "Live VRAM Used / Budget (Headroom)",
+        `${formatBytesMib(mem.vram_usage_bytes || 0)} / ${formatBytesMib(mem.vram_budget_bytes || 0)} (${formatBytesMib(mem.vram_headroom_bytes || 0)})`,
+      ],
+    ];
+
+    const classTable = el("table", "flight-subtable mono");
+    const cHead = el("thead");
+    const cTr = el("tr");
+    for (const [label, cls] of [
+      ["MemoryClass", null],
+      ["Live", "num"],
+      ["Peak", "num"],
+    ]) {
+      cTr.appendChild(el("th", cls, label));
+    }
+    cHead.appendChild(cTr);
+    classTable.appendChild(cHead);
+    const cBody = el("tbody");
+    for (const name of ["DeviceLocal", "Upload", "Readback", "HostMappedDynamic", "TransientAliased"]) {
+      const c = classes[name] || { live_bytes: 0, peak_bytes: 0 };
+      const tr = el("tr");
+      tr.appendChild(el("td", null, name));
+      tr.appendChild(el("td", "num", formatBytesMib(c.live_bytes)));
+      tr.appendChild(el("td", "num", formatBytesMib(c.peak_bytes)));
+      cBody.appendChild(tr);
+    }
+    classTable.appendChild(cBody);
+
+    grid.appendChild(
+      renderFlightKvCard(
+        "b. Memory & DMA (5-Class Ownership)",
+        `Clamp ${Number(mem.reported_budget_clamp_ratio ?? 1).toFixed(2)}`,
+        "status-pass",
+        memRows,
+        classTable
+      )
+    );
+
+    const rhi = flight.rhi || {};
+    const rhiRows = [
+      ["Synthetic Steps Recorded", `${rhi.frame_count || 0}`],
+      [
+        "Step Latency (mean / p50 / p95 / p99)",
+        `${Number(rhi.mean_ms || 0).toFixed(2)} / ${Number(rhi.p50_ms || 0).toFixed(2)} / ${Number(rhi.p95_ms || 0).toFixed(2)} / ${Number(rhi.p99_ms || 0).toFixed(2)} ms`,
+      ],
+      [
+        "Synthetic Step Rate (mean / 1% / 0.1%)",
+        `${Number(rhi.fps_mean || 0).toFixed(1)} / ${Number(rhi.fps_1pct_low || 0).toFixed(1)} / ${Number(rhi.fps_0_1pct_low || 0).toFixed(1)}`,
+      ],
+      [
+        "CPU vs GPU Time",
+        `${((rhi.cpu_time_us || 0) / 1000).toFixed(1)} ms / ${((rhi.gpu_time_us || 0) / 1000).toFixed(1)} ms`,
+      ],
+      [
+        "Submissions / Fence Stalls",
+        `${rhi.command_submissions || 0} / ${rhi.fence_wait_stalls || 0}`,
+      ],
+      [
+        "PSO Compiles (Cache Hits / Misses)",
+        `${rhi.pso_shader_compiles || 0} (${rhi.pso_cache_hits || 0} / ${rhi.pso_cache_misses || 0})`,
+      ],
+      ["Swapchain Resizes", `${rhi.swapchain_resizes || 0}`],
+    ];
+    grid.appendChild(
+      renderFlightKvCard(
+        "c. RHI & Frame Pacing (Synthetic Step)",
+        "SYNTHETIC",
+        "status-in_progress",
+        rhiRows
+      )
+    );
+
+    const hle = flight.hle || {};
+    const checks = Array.isArray(hle.visual_hash_checksums) ? hle.visual_hash_checksums : [];
+    const hashLabel =
+      checks.length > 0 ? `${checks[0].label}: ${checks[0].fnv1a_64_hex}` : "None";
+    const hleRows = [
+      [
+        "Import Calls (Handled / Stubbed / Unhandled)",
+        `${hle.import_calls_handled || 0} / ${hle.import_calls_stubbed || 0} / ${hle.import_calls_unhandled || 0}`,
+      ],
+      ["Errors / Faults", `${hle.error_count || 0} / ${hle.fault_count || 0}`],
+      ["Visual Hash Checkpoint", hashLabel],
+    ];
+
+    const symTable = el("table", "flight-subtable mono");
+    const sHead = el("thead");
+    const sTr = el("tr");
+    for (const [label, cls] of [
+      ["Import Symbol", null],
+      ["OK", "num"],
+      ["Stub", "num"],
+      ["Miss", "num"],
+    ]) {
+      sTr.appendChild(el("th", cls, label));
+    }
+    sHead.appendChild(sTr);
+    symTable.appendChild(sHead);
+    const sBody = el("tbody");
+    for (const [sym, cnt] of Object.entries(hle.per_symbol_calls || {})) {
+      const tr = el("tr");
+      tr.appendChild(el("td", null, sym));
+      tr.appendChild(el("td", "num", cnt.handled));
+      tr.appendChild(el("td", "num", cnt.stubbed));
+      tr.appendChild(el("td", "num", cnt.unhandled));
+      sBody.appendChild(tr);
+    }
+    symTable.appendChild(sBody);
+
+    grid.appendChild(
+      renderFlightKvCard(
+        "d. HLE & Runtime Health",
+        (hle.fault_count || 0) === 0 ? "HEALTHY" : "FAULT",
+        (hle.fault_count || 0) === 0 ? "status-pass" : "tier-Critical",
+        hleRows,
+        symTable
+      )
+    );
+
+    for (const ev of flight.recent_events || []) {
+      const tr = el("tr");
+      tr.appendChild(el("td", "mono", `#${ev.seq}`));
+      tr.appendChild(el("td", "mono", ev.domain));
+      tr.appendChild(el("td", "mono", ev.kind));
+      tr.appendChild(
+        el("td", "mono", ev.duration_us !== null && ev.duration_us !== undefined ? `${ev.duration_us} us` : "—")
+      );
+      tr.appendChild(el("td", null, ev.message));
+      eventsBody.appendChild(tr);
+    }
   }
 
   function renderTraceSvg(trace) {
@@ -703,11 +950,12 @@
     switchRoute(initialRoute);
 
     try {
-      const [config, milestones, devlogIndex, trace] = await Promise.all([
+      const [config, milestones, devlogIndex, trace, flight] = await Promise.all([
         fetchJson("../progress/config.json"),
         fetchJson("../progress/milestones.json"),
         fetchJson("../progress/devlog/index.json"),
         fetchJson("../progress/traces/m0-adaptive-vram-trace.json"),
+        fetchJson("../progress/traces/m1-loader-isa-telemetry.json").catch(() => null),
       ]);
 
       const entryPayloads = await Promise.all(
@@ -719,6 +967,7 @@
       STATE.milestones = milestones;
       STATE.entries = entryPayloads;
       STATE.trace = trace;
+      STATE.flight = flight;
 
       applyBranding();
       renderDailyView();

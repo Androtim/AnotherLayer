@@ -2,7 +2,7 @@
 //! and deterministic frame-time statistical summary calculator.
 // Spec: https://www.rfc-editor.org/rfc/rfc8259
 
-use rexs_core::RexsError;
+use rexs_core::{FlightRecorder, RexsError, TelemetrySnapshot};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -260,6 +260,109 @@ impl BenchmarkReport {
     }
 }
 
+/// Exports lossless `flight_log.jsonl`, compact telemetry summary JSON, and
+/// sanitized OrviaKnowledge v0.1 JSON for a completed `FlightRecorder` session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlightExportBundle {
+    pub jsonl_stream: String,
+    pub summary_json: String,
+    pub orvia_knowledge_json: String,
+    pub event_count: u64,
+    pub rows_lost: u64,
+}
+
+/// Builds a validated export bundle from a `FlightRecorder`, enforcing `rows_lost == 0`.
+pub fn export_flight_bundle(
+    recorder: &FlightRecorder,
+    max_recent_events: usize,
+) -> Result<FlightExportBundle, RexsError> {
+    let snap: TelemetrySnapshot = recorder.snapshot(max_recent_events);
+    if !snap.is_lossless() {
+        return Err(RexsError::new(
+            rexs_core::ErrorKind::PolicyViolation,
+            "rexs-bench",
+            format!("flight recorder dropped {} rows", snap.rows_lost),
+        ));
+    }
+    let orvia_knowledge_json = snap.to_orvia_knowledge_record_json();
+    assert_valid_orvia_knowledge_json(&orvia_knowledge_json)?;
+    Ok(FlightExportBundle {
+        jsonl_stream: recorder.to_jsonl(),
+        summary_json: snap.to_summary_json(),
+        orvia_knowledge_json,
+        event_count: snap.event_count,
+        rows_lost: snap.rows_lost,
+    })
+}
+
+/// Validates that a JSON string satisfies the required fields and enum constraints
+/// of `OrviaKnowledge` `knowledge-record.schema.json` (`schema_version: "0.1"`).
+pub fn assert_valid_orvia_knowledge_json(input: &str) -> Result<(), RexsError> {
+    let mut parser = JsonParser::new(input);
+    let root = parser.parse_value()?;
+    parser.skip_ws();
+    if !parser.is_eof() {
+        return Err(RexsError::parse(
+            "rexs-bench",
+            "trailing characters after OrviaKnowledge JSON",
+        ));
+    }
+    let obj = root.as_object()?;
+    let ver = get_string(obj, "schema_version")?;
+    if ver != "0.1" {
+        return Err(RexsError::parse(
+            "rexs-bench",
+            format!("expected OrviaKnowledge schema_version 0.1, got {ver}"),
+        ));
+    }
+    for req in ["id", "title", "summary"] {
+        if get_string(obj, req)?.trim().is_empty() {
+            return Err(RexsError::parse(
+                "rexs-bench",
+                format!("empty required field `{req}`"),
+            ));
+        }
+    }
+    let project = get_string(obj, "project")?;
+    if project != "shared" {
+        return Err(RexsError::parse(
+            "rexs-bench",
+            format!("clean-room OrviaKnowledge export must use project=\"shared\", got {project}"),
+        ));
+    }
+    let prov = obj
+        .get("provenance")
+        .and_then(JsonVal::as_array)
+        .ok_or_else(|| RexsError::parse("rexs-bench", "missing provenance array"))?;
+    if prov.is_empty() {
+        return Err(RexsError::parse(
+            "rexs-bench",
+            "provenance array must contain at least 1 entry",
+        ));
+    }
+    let _conditions = obj
+        .get("conditions")
+        .ok_or_else(|| RexsError::parse("rexs-bench", "missing conditions object"))?
+        .as_object()?;
+    let _limitations = obj
+        .get("limitations")
+        .and_then(JsonVal::as_array)
+        .ok_or_else(|| RexsError::parse("rexs-bench", "missing limitations array"))?;
+    let metrics = obj
+        .get("metrics")
+        .and_then(JsonVal::as_array)
+        .ok_or_else(|| RexsError::parse("rexs-bench", "missing metrics array"))?;
+    for m in metrics {
+        let m_obj = m.as_object()?;
+        let _ = get_string(m_obj, "name")?;
+        let _ = get_string(m_obj, "unit")?;
+        if !m_obj.contains_key("value") {
+            return Err(RexsError::parse("rexs-bench", "metric missing `value`"));
+        }
+    }
+    Ok(())
+}
+
 fn escape_json(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -280,9 +383,11 @@ fn escape_json(s: &str) -> String {
 
 #[derive(Debug)]
 enum JsonVal {
+    Null,
     Bool(bool),
     Number(f64),
     Str(String),
+    Array(Vec<JsonVal>),
     Object(BTreeMap<String, JsonVal>),
 }
 
@@ -291,6 +396,13 @@ impl JsonVal {
         match self {
             Self::Object(map) => Ok(map),
             _ => Err(RexsError::parse("rexs-bench", "expected JSON object")),
+        }
+    }
+
+    fn as_array(&self) -> Option<&[JsonVal]> {
+        match self {
+            Self::Array(items) => Some(items.as_slice()),
+            _ => None,
         }
     }
 }
@@ -371,9 +483,11 @@ impl<'a> JsonParser<'a> {
     fn parse_value(&mut self) -> Result<JsonVal, RexsError> {
         match self.peek() {
             Some(b'{') => self.parse_object(),
+            Some(b'[') => self.parse_array(),
             Some(b'"') => self.parse_string().map(JsonVal::Str),
             Some(b't') => self.expect_literal(b"true", JsonVal::Bool(true)),
             Some(b'f') => self.expect_literal(b"false", JsonVal::Bool(false)),
+            Some(b'n') => self.expect_literal(b"null", JsonVal::Null),
             Some(b'-') | Some(b'0'..=b'9') => self.parse_number(),
             Some(ch) => Err(RexsError::parse(
                 "rexs-bench",
@@ -381,6 +495,32 @@ impl<'a> JsonParser<'a> {
             )),
             None => Err(RexsError::parse("rexs-bench", "unexpected end of JSON")),
         }
+    }
+
+    fn parse_array(&mut self) -> Result<JsonVal, RexsError> {
+        self.pos += 1; // '['
+        let mut items = Vec::new();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(JsonVal::Array(items));
+        }
+        loop {
+            items.push(self.parse_value()?);
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => {
+                    return Err(RexsError::parse(
+                        "rexs-bench",
+                        "expected ',' or ']' in JSON array",
+                    ));
+                }
+            }
+        }
+        Ok(JsonVal::Array(items))
     }
 
     fn expect_literal(&mut self, lit: &[u8], val: JsonVal) -> Result<JsonVal, RexsError> {
@@ -549,6 +689,38 @@ mod tests {
 
         let wrong_ver = json.replace("\"schema_version\":1", "\"schema_version\":2");
         assert!(BenchmarkReport::from_json(&wrong_ver).is_err());
+    }
+
+    #[test]
+    fn validates_orvia_knowledge_export_fields_and_units() {
+        use rexs_core::{
+            AmdIsaInstruction, HleCallDisposition, HostCpuFeatures, ProvenanceMetadata, RunKind,
+            TelemetryMemoryClass,
+        };
+
+        let prov = ProvenanceMetadata::new(
+            "bench-orvia-check",
+            "ReXS",
+            "local",
+            HostCpuFeatures::default(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        );
+        let rec = FlightRecorder::new(prov);
+        rec.record_pe_sections_mapped(3, 16_384);
+        rec.record_amd_isa_site(AmdIsaInstruction::Clzero, 0x1000, 3, true, "short_jmp_stub");
+        rec.record_memory_alloc(TelemetryMemoryClass::DeviceLocal, 128 * 1024 * 1024);
+        for ms in [8.1, 8.3, 8.0, 9.2] {
+            rec.record_frame_sample(ms, 900, 6200, 2, 0);
+        }
+        rec.record_hle_call("KERNEL32.dll", "VirtualAlloc", HleCallDisposition::Handled);
+
+        let snap = rec.snapshot(8);
+        let summary = snap.to_summary_json();
+        let orvia = snap.to_orvia_knowledge_record_json();
+
+        assert_valid_orvia_knowledge_json(&orvia).expect("valid OrviaKnowledge v0.1 JSON");
+        assert!(summary.contains("\"rows_lost\": 0"));
     }
 
     #[test]

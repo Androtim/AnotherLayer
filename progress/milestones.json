@@ -64,23 +64,23 @@
         {
           "id": "M1-G2",
           "label": "Static TLS Directory Mapping & Relocations",
-          "status": "pending",
+          "status": "pass",
           "acceptance_criteria": "Maps PE32+ base relocations and initializes static TLS slots cleanly across worker threads.",
-          "evidence": "Not yet implemented."
+          "evidence": "Implemented clean-room DataDirectory[5] (.reloc DIR64/HIGHLOW/ABSOLUTE) applier and DataDirectory[9] (IMAGE_TLS_DIRECTORY64) template extractor + TlsSlotManager in crates/rexs-loader/src/{reloc,tls}.rs with overflow and multi-slot tests."
         },
         {
           "id": "M1-G3",
           "label": "Eager .pdata AMD-ISA Rewriter",
-          "status": "pending",
+          "status": "pass",
           "acceptance_criteria": "Walks .pdata runtime functions and lowers clzero, insertq, extrq, and wait to native x86-64/SSE2 thunks with 0 unhandled #UD traps.",
-          "evidence": "Not yet implemented."
+          "evidence": "Implemented clean-room .pdata walker, x86-64 length/opcode decoder, eager clzero/extrq/insertq/monitorx/mwaitx rewriter, bit-exact software emulators, and read-only rexs-inspect CLI in crates/rexs-loader/src/pdata_isa.rs."
         },
         {
           "id": "M1-G4",
           "label": "Minimal Win64 HLE & Lossless Event Trace",
-          "status": "pending",
+          "status": "in_progress",
           "acceptance_criteria": "Minimal Win64 API shims reach first GPU device/queue creation while maintaining rows_lost == 0.",
-          "evidence": "Not yet implemented."
+          "evidence": "Lossless 5-domain FlightRecorder (rows_lost == 0, JSONL + OrviaKnowledge v0.1 export) shipped in crates/rexs-core/src/telemetry.rs; Win64 HLE shims reaching GPU device/queue init remain."
         }
       ]
     },

@@ -123,6 +123,36 @@
         </div>
       </article>
 
+      <article class="panel" id="flight-recorder-panel">
+        <div class="panel-header">
+          <div>
+            <h2 class="panel-title">Subsystem Flight Recorder Monitor</h2>
+            <p class="panel-desc">Lossless 5-domain telemetry from <code>progress/traces/m1-loader-isa-telemetry.json</code> (<code>FlightRecorder</code>, <code>rows_lost == 0</code>).</p>
+          </div>
+          <div class="flight-meta-strip mono" id="flight-provenance-meta">Loading M1 telemetry…</div>
+        </div>
+
+        <div class="flight-grid" id="flight-domain-grid"></div>
+
+        <div class="flight-events-wrap">
+          <h3 class="subhead">Lossless Event Stream Preview (<code>flight_log.jsonl</code>)</h3>
+          <div class="table-scroll">
+            <table class="data-table flight-events-table">
+              <thead>
+                <tr>
+                  <th>Seq</th>
+                  <th>Domain</th>
+                  <th>Event Kind</th>
+                  <th>Wall</th>
+                  <th>Message</th>
+                </tr>
+              </thead>
+              <tbody id="flight-events-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </article>
+
       <article class="panel">
         <div class="panel-header">
           <h2 class="panel-title">Dual-Vendor Verification Matrix (OrviaKnowledge Aligned)</h2>
@@ -163,11 +193,11 @@
           <div class="crate-list">
             <div class="crate-row">
               <div class="crate-name mono">crates/rexs-core</div>
-              <div class="crate-role">Leaf shared crate: <code>BuildInfo</code>, structured <code>RexsError</code>, <code>HostCpuFeatures</code> ISA rewrite flags, and lossless <code>TelemetrySample</code> (<code>rows_lost == 0</code>).</div>
+              <div class="crate-role">Leaf shared crate: <code>BuildInfo</code>, structured <code>RexsError</code>, <code>HostCpuFeatures</code> ISA flags, and lossless 5-domain <code>FlightRecorder</code> (<code>rows_lost == 0</code>, JSONL + OrviaKnowledge v0.1 export).</div>
             </div>
             <div class="crate-row">
               <div class="crate-name mono">crates/rexs-loader</div>
-              <div class="crate-role">Clean-room PE32+ (PE64) header, section, RVA mapper, <code>.pdata</code> directory lookup, and Import Lookup Table parser (M1 adds static TLS + eager AMD-ISA rewriter).</div>
+              <div class="crate-role">Clean-room PE32+ (PE64) parser, section/RVA mapper, <code>.reloc</code> applier &amp; static TLS slot allocator (M1-G2), eager <code>.pdata</code> AMD-ISA decoder/rewriter (M1-G3), and read-only <code>rexs-inspect</code> CLI.</div>
             </div>
             <div class="crate-row">
               <div class="crate-name mono">crates/rexs-rhi</div>

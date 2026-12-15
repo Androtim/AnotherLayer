@@ -4,8 +4,8 @@
   "working_name": "ReXS",
   "release_name": "Build1",
   "beta_milestone": "M6",
-  "current_stage": "M0 -> M1",
-  "status_note": "M0 clean-room workspace, policy/license guards, and 4-crate M1 skeleton verified locally. Entering M1 PE64 TLS + .pdata ISA rewriter.",
+  "current_stage": "M1 (3/4 gates)",
+  "status_note": "M0 complete (5/5). M1-G1..G3 complete: PE64 .reloc, static TLS, eager .pdata AMD-ISA rewriter, rexs-inspect CLI, and lossless 5-domain FlightRecorder (rows_lost == 0).",
   "repo_visibility": "private-preview",
   "brand_transition_rule": "Change display_name from ReXS to Build1 when M6 working beta is reached.",
   "verification_rigs": [

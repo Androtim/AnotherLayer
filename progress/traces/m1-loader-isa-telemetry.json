@@ -1,0 +1,117 @@
+{
+  "schema_version": 1,
+  "run_id": "m1-loader-isa-telemetry",
+  "source": "synthetic_unit_harness",
+  "source_label": "Synthetic Harness",
+  "rows_lost": 0,
+  "event_count": 13,
+  "provenance": {
+    "brand": "ReXS",
+    "build_commit": "m1-g2-g3-synthetic",
+    "crate_version": "0.1.0",
+    "target_os": "windows",
+    "target_arch": "x86_64",
+    "run_kind": "synthetic_unit_harness",
+    "cpu_features": {
+      "sse4a": false,
+      "clzero": false,
+      "monitorx": false
+    }
+  },
+  "loader": {
+    "pe_sections_mapped": 4,
+    "base_relocs_applied": 4,
+    "base_relocs_dir64": 1,
+    "base_relocs_highlow": 1,
+    "base_relocs_absolute": 2,
+    "static_tls_template_bytes": 16,
+    "static_tls_zero_fill_bytes": 64,
+    "static_tls_callbacks_count": 2,
+    "pdata_runtime_functions_scanned": 2,
+    "amd_isa_detected_total": 7,
+    "amd_isa_rewritten_total": 7,
+    "clzero_detected": 1,
+    "clzero_rewritten": 1,
+    "insertq_detected": 2,
+    "insertq_rewritten": 2,
+    "extrq_detected": 2,
+    "extrq_rewritten": 2,
+    "monitorx_detected": 1,
+    "monitorx_rewritten": 1,
+    "mwaitx_detected": 1,
+    "mwaitx_rewritten": 1,
+    "ud_traps_unhandled": 0,
+    "scan_wall_us": 17,
+    "rewrite_wall_us": 37
+  },
+  "memory": {
+    "classes": {
+      "DeviceLocal": {"live_bytes": 3512729600, "peak_bytes": 3512729600, "alloc_count": 1, "free_count": 0},
+      "Upload": {"live_bytes": 67108864, "peak_bytes": 134217728, "alloc_count": 1, "free_count": 1},
+      "Readback": {"live_bytes": 4194304, "peak_bytes": 4194304, "alloc_count": 1, "free_count": 0},
+      "HostMappedDynamic": {"live_bytes": 67108864, "peak_bytes": 67108864, "alloc_count": 1, "free_count": 0},
+      "TransientAliased": {"live_bytes": 100663296, "peak_bytes": 201326592, "alloc_count": 1, "free_count": 1}
+    },
+    "dma_upload_bytes": 536870912,
+    "dma_readback_bytes": 4194304,
+    "readback_cap_hits": 0,
+    "small_tex_pool_hits": 256,
+    "small_tex_saved_alignment_bytes": 15728640,
+    "placed_reuse_hits": 84,
+    "placed_reuse_misses": 6,
+    "vram_budget_bytes": 8053063680,
+    "vram_usage_bytes": 5714739200,
+    "vram_headroom_bytes": 2338324480,
+    "pressure_0_1": 0.0000,
+    "reported_budget_clamp_ratio": 1.0000
+  },
+  "rhi": {
+    "frame_count": 120,
+    "mean_ms": 8.2053,
+    "p50_ms": 8.2050,
+    "p95_ms": 8.3474,
+    "p99_ms": 8.3492,
+    "fps_mean": 121.8718,
+    "fps_1pct_low": 119.7702,
+    "fps_0_1pct_low": 119.7685,
+    "cpu_time_us": 138000,
+    "gpu_time_us": 774000,
+    "command_submissions": 480,
+    "fence_wait_stalls": 0,
+    "pso_shader_compiles": 12,
+    "pso_cache_hits": 108,
+    "pso_cache_misses": 12,
+    "swapchain_resizes": 1
+  },
+  "hle": {
+    "import_calls_handled": 133,
+    "import_calls_stubbed": 1,
+    "import_calls_unhandled": 0,
+    "error_count": 0,
+    "fault_count": 0,
+    "per_symbol_calls": {
+      "KERNEL32.dll!QueryPerformanceCounter": {"handled": 120, "stubbed": 0, "unhandled": 0},
+      "KERNEL32.dll!TlsAlloc": {"handled": 1, "stubbed": 0, "unhandled": 0},
+      "KERNEL32.dll!VirtualAlloc": {"handled": 12, "stubbed": 0, "unhandled": 0},
+      "USER32.dll!SetProcessDPIAware": {"handled": 0, "stubbed": 1, "unhandled": 0}
+    },
+    "visual_hash_checksums": [
+      {"label": "synthetic_m1_gate", "frame_index": 0, "fnv1a_64_hex": "0x9e3779b97f4a7c15"}
+    ]
+  },
+  "recent_events": [
+    {"seq":1,"timestamp_ns":105800,"thread_tag":11607861069573327826,"domain":"loader","kind":"pe.sections_mapped","duration_us":null,"message":"Mapped 4 PE32+ sections (20480 bytes)","fields":{"image_size_bytes":20480,"sections":4}},
+    {"seq":2,"timestamp_ns":136800,"thread_tag":11607861069573327826,"domain":"loader","kind":"pe.reloc_pass","duration_us":2,"message":"Applied 4 base relocations (dir64=1, highlow=1, abs=2)","fields":{"absolute":2,"delta":1048576,"dir64":1,"highlow":1}},
+    {"seq":3,"timestamp_ns":147300,"thread_tag":11607861069573327826,"domain":"loader","kind":"pe.static_tls","duration_us":null,"message":"Static TLS directory parsed: 16 B template, 64 B zero-fill, 2 callbacks","fields":{"callbacks":2,"template_bytes":16,"zero_fill_bytes":64}},
+    {"seq":4,"timestamp_ns":168500,"thread_tag":11607861069573327826,"domain":"loader","kind":"pdata.scan","duration_us":17,"message":"Scanned 2 .pdata RUNTIME_FUNCTION entries","fields":{"runtime_functions":2}},
+    {"seq":5,"timestamp_ns":186300,"thread_tag":11607861069573327826,"domain":"loader","kind":"isa.rewrite_site","duration_us":null,"message":"clzero at RVA 0x00001003 (3 B) -> short_jmp_relay_trampoline","fields":{"isa":"clzero","len":3,"rewritten":true,"rva":4099,"strategy":"short_jmp_relay_trampoline"}},
+    {"seq":6,"timestamp_ns":189600,"thread_tag":11607861069573327826,"domain":"loader","kind":"isa.rewrite_site","duration_us":null,"message":"extrq at RVA 0x00001006 (6 B) -> direct_call_trampoline","fields":{"isa":"extrq","len":6,"rewritten":true,"rva":4102,"strategy":"direct_call_trampoline"}},
+    {"seq":7,"timestamp_ns":194100,"thread_tag":11607861069573327826,"domain":"loader","kind":"isa.rewrite_site","duration_us":null,"message":"extrq at RVA 0x0000100c (4 B) -> short_jmp_relay_trampoline","fields":{"isa":"extrq","len":4,"rewritten":true,"rva":4108,"strategy":"short_jmp_relay_trampoline"}},
+    {"seq":8,"timestamp_ns":196300,"thread_tag":11607861069573327826,"domain":"loader","kind":"isa.rewrite_site","duration_us":null,"message":"insertq at RVA 0x00001010 (6 B) -> direct_call_trampoline","fields":{"isa":"insertq","len":6,"rewritten":true,"rva":4112,"strategy":"direct_call_trampoline"}},
+    {"seq":9,"timestamp_ns":200400,"thread_tag":11607861069573327826,"domain":"loader","kind":"isa.rewrite_site","duration_us":null,"message":"insertq at RVA 0x00001016 (4 B) -> short_jmp_relay_trampoline","fields":{"isa":"insertq","len":4,"rewritten":true,"rva":4118,"strategy":"short_jmp_relay_trampoline"}},
+    {"seq":10,"timestamp_ns":204400,"thread_tag":11607861069573327826,"domain":"loader","kind":"isa.rewrite_site","duration_us":null,"message":"monitorx at RVA 0x00001060 (3 B) -> inline_nop","fields":{"isa":"monitorx","len":3,"rewritten":true,"rva":4192,"strategy":"inline_nop"}},
+    {"seq":11,"timestamp_ns":206400,"thread_tag":11607861069573327826,"domain":"loader","kind":"isa.rewrite_site","duration_us":null,"message":"mwaitx at RVA 0x00001063 (3 B) -> inline_pause_nop","fields":{"isa":"mwaitx","len":3,"rewritten":true,"rva":4195,"strategy":"inline_pause_nop"}},
+    {"seq":12,"timestamp_ns":207700,"thread_tag":11607861069573327826,"domain":"loader","kind":"isa.rewrite_pass","duration_us":37,"message":"Completed eager AMD-ISA rewrite pass (7 sites)","fields":{"rewritten_sites":7}},
+    {"seq":13,"timestamp_ns":1092100,"thread_tag":11607861069573327826,"domain":"rhi","kind":"rhi.swapchain_resize","duration_us":null,"message":"Swapchain resized to 3840x2160","fields":{"height":2160,"width":3840}}
+  ]
+}

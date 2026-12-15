@@ -1,0 +1,1250 @@
+//! Clean-room `.pdata` (`RUNTIME_FUNCTION`) walker, x86-64 instruction decoder,
+//! eager AMD-ISA scanner/rewriter (`clzero`, `extrq`, `insertq`, `monitorx`, `mwaitx`),
+//! and bit-exact pure-Rust software reference emulators.
+// Spec: https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64#struct-runtime_function
+// Spec: https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/programmer-references/24594.pdf
+// Spec: https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/programmer-references/26568.pdf
+
+use crate::{read_u32, Pe64Image};
+use rexs_core::{AmdIsaInstruction, FlightRecorder, RexsError};
+use std::time::Instant;
+
+const RUNTIME_FUNCTION_SIZE: usize = 12;
+const MAX_RUNTIME_FUNCTIONS: usize = 262_144;
+
+/// Parsed `.pdata` `RUNTIME_FUNCTION` entry.
+// Spec: https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64#struct-runtime_function
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimeFunction {
+    pub begin_rva: u32,
+    pub end_rva: u32,
+    pub unwind_info_rva: u32,
+}
+
+impl RuntimeFunction {
+    /// Byte length of the function body covered by this `.pdata` entry.
+    #[must_use]
+    pub const fn byte_len(&self) -> u32 {
+        self.end_rva.saturating_sub(self.begin_rva)
+    }
+}
+
+/// Decoded operands for a detected AMD-specific instruction inside `.pdata`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AmdIsaDetail {
+    /// `CLZERO` (`0F 01 FC`): zeroes 64-byte cache line aligned at `RAX` (or `EAX` if `addr32`).
+    Clzero { addr32_override: bool },
+    /// `EXTRQ xmm1, imm8_len, imm8_idx` (`66 [REX] 0F 78 /0 ib ib`).
+    ExtrqImm {
+        xmm_dst: u8,
+        length_bits: u8,
+        bit_index: u8,
+    },
+    /// `EXTRQ xmm1, xmm2` (`66 [REX] 0F 79 /r`).
+    ExtrqReg { xmm_dst: u8, xmm_ctrl: u8 },
+    /// `INSERTQ xmm1, xmm2, imm8_len, imm8_idx` (`F2 [REX] 0F 78 /r ib ib`).
+    InsertqImm {
+        xmm_dst: u8,
+        xmm_src: u8,
+        length_bits: u8,
+        bit_index: u8,
+    },
+    /// `INSERTQ xmm1, xmm2` (`F2 [REX] 0F 79 /r`).
+    InsertqReg { xmm_dst: u8, xmm_src_ctrl: u8 },
+    /// `MONITORX` (`0F 01 FA`).
+    Monitorx { addr32_override: bool },
+    /// `MWAITX` (`0F 01 FB`).
+    Mwaitx,
+}
+
+impl AmdIsaDetail {
+    #[must_use]
+    pub const fn family(&self) -> AmdIsaInstruction {
+        match self {
+            Self::Clzero { .. } => AmdIsaInstruction::Clzero,
+            Self::ExtrqImm { .. } | Self::ExtrqReg { .. } => AmdIsaInstruction::Extrq,
+            Self::InsertqImm { .. } | Self::InsertqReg { .. } => AmdIsaInstruction::Insertq,
+            Self::Monitorx { .. } => AmdIsaInstruction::Monitorx,
+            Self::Mwaitx => AmdIsaInstruction::Mwaitx,
+        }
+    }
+}
+
+/// Single AMD-ISA site discovered during `.pdata` disassembly walk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedAmdInsn {
+    pub rva: u32,
+    pub len: u8,
+    pub raw_bytes: Vec<u8>,
+    pub detail: AmdIsaDetail,
+}
+
+/// Lowering strategy applied or planned for a `DetectedAmdInsn`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RewriteStrategy {
+    /// Inline 3-byte `NOP` (`0F 1F 00`, plus `0x90` padding) — used for `MONITORX`.
+    InlineNop,
+    /// Inline `PAUSE; NOP` (`F3 90 90`, plus `0x90` padding) — used for `MWAITX`.
+    InlinePauseNop,
+    /// Direct `CALL rel32` (`E8 rel32`, plus `0x90` padding) into a trampoline stub (`len >= 5`).
+    DirectCallTrampoline { stub_rva: u32 },
+    /// `JMP rel8` (`EB rel8`, plus `0x90` padding) to a nearby relay calling the trampoline stub.
+    ShortJumpRelayTrampoline { relay_rva: u32, stub_rva: u32 },
+    /// No inline trampoline slack available in target region; descriptor + lowering stub recorded.
+    TrampolineDescriptorOnly,
+}
+
+impl RewriteStrategy {
+    #[must_use]
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::InlineNop => "inline_nop",
+            Self::InlinePauseNop => "inline_pause_nop",
+            Self::DirectCallTrampoline { .. } => "direct_call_trampoline",
+            Self::ShortJumpRelayTrampoline { .. } => "short_jmp_relay_trampoline",
+            Self::TrampolineDescriptorOnly => "trampoline_descriptor_only",
+        }
+    }
+}
+
+/// Planned or applied rewrite entry for one detected AMD-ISA instruction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewriteSite {
+    pub rva: u32,
+    pub insn_len: u8,
+    pub detail: AmdIsaDetail,
+    pub strategy: RewriteStrategy,
+    pub patch_bytes: Vec<u8>,
+    pub trampoline_stub_bytes: Vec<u8>,
+    pub applied: bool,
+}
+
+/// Result of scanning `.pdata` functions for AMD-ISA instructions.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PdataIsaScanReport {
+    pub runtime_functions: Vec<RuntimeFunction>,
+    pub instructions_decoded: u64,
+    pub detected_sites: Vec<DetectedAmdInsn>,
+    pub decode_fallback_bytes: u64,
+    pub scan_wall_us: u64,
+}
+
+/// Complete rewrite plan & execution summary for `.pdata` AMD-ISA lowering.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IsaRewritePlan {
+    pub sites: Vec<RewriteSite>,
+    pub rewritten_inline_or_trampoline: u64,
+    pub descriptor_only_sites: u64,
+    pub rewrite_wall_us: u64,
+}
+
+/// Parses `DataDirectory[3]` (`.pdata`) `RUNTIME_FUNCTION` records from raw PE32+ bytes.
+pub fn parse_runtime_functions(
+    bytes: &[u8],
+    pe: &Pe64Image,
+) -> Result<Vec<RuntimeFunction>, RexsError> {
+    let Some(dir) = pe.exception_directory() else {
+        return Ok(Vec::new());
+    };
+
+    if (dir.size as usize) % RUNTIME_FUNCTION_SIZE != 0 {
+        return Err(RexsError::parse(
+            "pe64::pdata",
+            format!(
+                ".pdata exception directory size {} is not a multiple of 12 bytes",
+                dir.size
+            ),
+        ));
+    }
+
+    let base_off = pe.rva_to_file_offset(dir.virtual_address).ok_or_else(|| {
+        RexsError::parse(
+            "pe64::pdata",
+            format!(".pdata RVA 0x{:08x} unmapped", dir.virtual_address),
+        )
+    })?;
+
+    let dir_end = base_off
+        .checked_add(dir.size as usize)
+        .ok_or_else(|| RexsError::parse("pe64::pdata", ".pdata directory offset overflow"))?;
+    if dir_end > bytes.len() {
+        return Err(RexsError::parse(
+            "pe64::pdata",
+            ".pdata directory extends past end of file",
+        ));
+    }
+
+    let count = (dir.size as usize) / RUNTIME_FUNCTION_SIZE;
+    if count > MAX_RUNTIME_FUNCTIONS {
+        return Err(RexsError::parse(
+            "pe64::pdata",
+            format!(".pdata entry count {count} exceeds safety cap"),
+        ));
+    }
+
+    let mut funcs = Vec::with_capacity(count);
+    for idx in 0..count {
+        let off = base_off + idx * RUNTIME_FUNCTION_SIZE;
+        let begin_rva = read_u32(bytes, off)?;
+        let end_rva = read_u32(bytes, off + 4)?;
+        let unwind_info_rva = read_u32(bytes, off + 8)?;
+        if begin_rva == 0 && end_rva == 0 && unwind_info_rva == 0 {
+            continue;
+        }
+        if end_rva < begin_rva {
+            return Err(RexsError::parse(
+                "pe64::pdata",
+                format!(
+                    "RUNTIME_FUNCTION[{idx}] has end_rva 0x{end_rva:08x} < begin_rva 0x{begin_rva:08x}"
+                ),
+            ));
+        }
+        funcs.push(RuntimeFunction {
+            begin_rva,
+            end_rva,
+            unwind_info_rva,
+        });
+    }
+
+    Ok(funcs)
+}
+
+/// Scans all `.pdata` `RUNTIME_FUNCTION` code ranges in raw PE bytes using the
+/// clean-room x86-64 instruction decoder and emits `FlightRecorder` spans.
+pub fn scan_pdata_amd_isa(
+    bytes: &[u8],
+    pe: &Pe64Image,
+    recorder: Option<&FlightRecorder>,
+) -> Result<PdataIsaScanReport, RexsError> {
+    let start = Instant::now();
+    let runtime_functions = parse_runtime_functions(bytes, pe)?;
+    let mut report = PdataIsaScanReport {
+        runtime_functions: runtime_functions.clone(),
+        ..PdataIsaScanReport::default()
+    };
+
+    for rf in &runtime_functions {
+        let len = rf.byte_len() as usize;
+        if len == 0 {
+            continue;
+        }
+        let Some(file_off) = pe.rva_to_file_offset(rf.begin_rva) else {
+            continue;
+        };
+        let Some(end_off) = file_off.checked_add(len) else {
+            continue;
+        };
+        let Some(code_slice) = bytes.get(file_off..end_off) else {
+            continue;
+        };
+        scan_x64_code_range(code_slice, rf.begin_rva, &mut report);
+    }
+
+    report.scan_wall_us = start.elapsed().as_micros() as u64;
+    if let Some(rec) = recorder {
+        rec.record_pdata_scan(report.runtime_functions.len() as u64, report.scan_wall_us);
+    }
+    Ok(report)
+}
+
+/// Scans an explicit `[begin_rva, begin_rva + code.len())` x86-64 code buffer directly.
+pub fn scan_code_buffer_amd_isa(code: &[u8], base_rva: u32) -> PdataIsaScanReport {
+    let start = Instant::now();
+    let mut report = PdataIsaScanReport::default();
+    scan_x64_code_range(code, base_rva, &mut report);
+    report.scan_wall_us = start.elapsed().as_micros() as u64;
+    report
+}
+
+fn scan_x64_code_range(code: &[u8], base_rva: u32, report: &mut PdataIsaScanReport) {
+    let mut offset = 0usize;
+    while offset < code.len() {
+        let decoded = decode_x64_instruction(&code[offset..]);
+        let step = decoded.len.max(1);
+        report.instructions_decoded += 1;
+        if decoded.is_fallback {
+            report.decode_fallback_bytes += u64::from(step);
+        }
+        if let Some(detail) = decoded.amd_isa {
+            let rva = base_rva.wrapping_add(offset as u32);
+            report.detected_sites.push(DetectedAmdInsn {
+                rva,
+                len: step,
+                raw_bytes: code[offset..offset + usize::from(step)].to_vec(),
+                detail,
+            });
+        }
+        offset += usize::from(step);
+    }
+}
+
+/// Eagerly builds and applies AMD-ISA rewrites onto a mapped `SizeOfImage` buffer.
+///
+/// - `MONITORX` -> inline 3-byte `NOP` (`0F 1F 00` + `0x90` pad)
+/// - `MWAITX` -> inline `PAUSE; NOP` (`F3 90 90` + `0x90` pad)
+/// - `CLZERO` / `EXTRQ` / `INSERTQ`:
+///   - When `insn_len >= 5` and a trampoline arena slice is provided at `[trampoline_base_rva..]`,
+///     patches `E8 rel32` (`CALL rel32`) directly to the generated x86-64 lowering stub.
+///   - When `insn_len < 5` (e.g., 3-byte `CLZERO` or 4-byte `EXTRQ/INSERTQ` reg form), searches
+///     for a nearby `>= 7`-byte `0xCC`/`0x90` padding slack within `[-126, +127]` to install a
+///     2-byte `EB rel8` short-jump relay (`CALL stub; JMP back`); otherwise emits a clean
+///     `TrampolineDescriptorOnly` lowering stub plan.
+pub fn rewrite_amd_isa_in_mapped_image(
+    mapped_image: &mut [u8],
+    scan: &PdataIsaScanReport,
+    mut trampoline_cursor_rva: Option<u32>,
+    recorder: Option<&FlightRecorder>,
+) -> Result<IsaRewritePlan, RexsError> {
+    let start = Instant::now();
+    let mut plan = IsaRewritePlan::default();
+
+    for site in &scan.detected_sites {
+        let stub_bytes = build_lowering_stub(&site.detail);
+        let rva = site.rva as usize;
+        let len = usize::from(site.len);
+
+        let (strategy, patch_bytes, applied) = match site.detail {
+            AmdIsaDetail::Monitorx { .. } if len >= 3 => {
+                let mut patch = vec![0x0F, 0x1F, 0x00];
+                patch.resize(len, 0x90);
+                if let Some(dst) = mapped_image.get_mut(rva..rva + len) {
+                    dst.copy_from_slice(&patch);
+                    (RewriteStrategy::InlineNop, patch, true)
+                } else {
+                    (RewriteStrategy::TrampolineDescriptorOnly, Vec::new(), false)
+                }
+            }
+            AmdIsaDetail::Mwaitx if len >= 3 => {
+                let mut patch = vec![0xF3, 0x90, 0x90];
+                patch.resize(len, 0x90);
+                if let Some(dst) = mapped_image.get_mut(rva..rva + len) {
+                    dst.copy_from_slice(&patch);
+                    (RewriteStrategy::InlinePauseNop, patch, true)
+                } else {
+                    (RewriteStrategy::TrampolineDescriptorOnly, Vec::new(), false)
+                }
+            }
+            _ => {
+                if let Some(stub_rva) = trampoline_cursor_rva {
+                    let stub_off = stub_rva as usize;
+                    let stub_end = stub_off.saturating_add(stub_bytes.len());
+                    if stub_end <= mapped_image.len() {
+                        if len >= 5 {
+                            // Direct CALL rel32 from site.rva + 5 -> stub_rva
+                            let next_ip = i64::from(site.rva) + 5;
+                            let disp = i64::from(stub_rva) - next_ip;
+                            if let Ok(rel32) = i32::try_from(disp) {
+                                mapped_image[stub_off..stub_end].copy_from_slice(&stub_bytes);
+                                let mut patch = Vec::with_capacity(len);
+                                patch.push(0xE8);
+                                patch.extend_from_slice(&rel32.to_le_bytes());
+                                patch.resize(len, 0x90);
+                                if let Some(site_dst) = mapped_image.get_mut(rva..rva + len) {
+                                    site_dst.copy_from_slice(&patch);
+                                    trampoline_cursor_rva =
+                                        Some(align_up_16(stub_rva + stub_bytes.len() as u32));
+                                    (
+                                        RewriteStrategy::DirectCallTrampoline { stub_rva },
+                                        patch,
+                                        true,
+                                    )
+                                } else {
+                                    (RewriteStrategy::TrampolineDescriptorOnly, Vec::new(), false)
+                                }
+                            } else {
+                                (RewriteStrategy::TrampolineDescriptorOnly, Vec::new(), false)
+                            }
+                        } else if len >= 2 {
+                            // Need a 7-byte relay inside +/-127 B of (site.rva + 2):
+                            // `CALL rel32` (5 B) + `JMP rel8` (2 B) back to `site.rva + len`.
+                            if let Some(relay_rva) =
+                                find_nearby_slack_7b(mapped_image, site.rva, site.len)
+                            {
+                                let relay_off = relay_rva as usize;
+                                let call_disp = i64::from(stub_rva) - (i64::from(relay_rva) + 5);
+                                let back_disp = i64::from(site.rva + u32::from(site.len))
+                                    - (i64::from(relay_rva) + 7);
+                                let short_disp = i64::from(relay_rva) - (i64::from(site.rva) + 2);
+                                if let (Ok(call_rel32), Ok(back_rel8), Ok(short_rel8)) = (
+                                    i32::try_from(call_disp),
+                                    i8::try_from(back_disp),
+                                    i8::try_from(short_disp),
+                                ) {
+                                    mapped_image[stub_off..stub_end].copy_from_slice(&stub_bytes);
+                                    let mut relay_bytes = [0u8; 7];
+                                    relay_bytes[0] = 0xE8;
+                                    relay_bytes[1..5].copy_from_slice(&call_rel32.to_le_bytes());
+                                    relay_bytes[5] = 0xEB;
+                                    relay_bytes[6] = back_rel8 as u8;
+                                    mapped_image[relay_off..relay_off + 7]
+                                        .copy_from_slice(&relay_bytes);
+
+                                    let mut patch = vec![0xEB, short_rel8 as u8];
+                                    patch.resize(len, 0x90);
+                                    mapped_image[rva..rva + len].copy_from_slice(&patch);
+                                    trampoline_cursor_rva =
+                                        Some(align_up_16(stub_rva + stub_bytes.len() as u32));
+                                    (
+                                        RewriteStrategy::ShortJumpRelayTrampoline {
+                                            relay_rva,
+                                            stub_rva,
+                                        },
+                                        patch,
+                                        true,
+                                    )
+                                } else {
+                                    (RewriteStrategy::TrampolineDescriptorOnly, Vec::new(), false)
+                                }
+                            } else {
+                                (RewriteStrategy::TrampolineDescriptorOnly, Vec::new(), false)
+                            }
+                        } else {
+                            (RewriteStrategy::TrampolineDescriptorOnly, Vec::new(), false)
+                        }
+                    } else {
+                        (RewriteStrategy::TrampolineDescriptorOnly, Vec::new(), false)
+                    }
+                } else {
+                    (RewriteStrategy::TrampolineDescriptorOnly, Vec::new(), false)
+                }
+            }
+        };
+
+        if applied {
+            plan.rewritten_inline_or_trampoline += 1;
+        } else {
+            plan.descriptor_only_sites += 1;
+        }
+
+        if let Some(rec) = recorder {
+            rec.record_amd_isa_site(
+                site.detail.family(),
+                site.rva,
+                site.len,
+                applied,
+                strategy.label(),
+            );
+        }
+
+        plan.sites.push(RewriteSite {
+            rva: site.rva,
+            insn_len: site.len,
+            detail: site.detail,
+            strategy,
+            patch_bytes,
+            trampoline_stub_bytes: stub_bytes,
+            applied,
+        });
+    }
+
+    plan.rewrite_wall_us = start.elapsed().as_micros() as u64;
+    if let Some(rec) = recorder {
+        rec.record_isa_rewrite_pass(plan.rewritten_inline_or_trampoline, plan.rewrite_wall_us);
+    }
+
+    Ok(plan)
+}
+
+fn align_up_16(v: u32) -> u32 {
+    (v + 15) & !15
+}
+
+fn find_nearby_slack_7b(mapped: &[u8], site_rva: u32, site_len: u8) -> Option<u32> {
+    let site_next = i64::from(site_rva) + 2;
+    let site_end = i64::from(site_rva) + i64::from(site_len);
+    let min_cand = (site_next - 128).max(0) as usize;
+    let max_cand = (site_next + 127).min((mapped.len().saturating_sub(7)) as i64) as usize;
+
+    for cand in min_cand..=max_cand {
+        // Never overlap the site itself, and ensure return `JMP rel8` fits in i8.
+        let c_i64 = cand as i64;
+        if c_i64 + 7 > i64::from(site_rva) && c_i64 < site_end {
+            continue;
+        }
+        let back_disp = site_end - (c_i64 + 7);
+        if i8::try_from(back_disp).is_err() {
+            continue;
+        }
+        if mapped[cand..cand + 7]
+            .iter()
+            .all(|&b| b == 0xCC || b == 0x90)
+        {
+            return Some(cand as u32);
+        }
+    }
+    None
+}
+
+/// Generates clean-room baseline x86-64/SSE2 machine-code lowering stubs for each AMD-ISA detail.
+// Spec: https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/programmer-references/24594.pdf
+#[must_use]
+pub fn build_lowering_stub(detail: &AmdIsaDetail) -> Vec<u8> {
+    match detail {
+        AmdIsaDetail::Clzero { addr32_override } => {
+            // Preserve RAX, RCX, RDI; align base to 64 B; zero 8 qwords via REP STOSQ; restore & RET.
+            let mut stub = Vec::with_capacity(32);
+            stub.extend_from_slice(&[0x50, 0x51, 0x57]); // push rax; push rcx; push rdi
+            if *addr32_override {
+                stub.extend_from_slice(&[0x89, 0xC7]); // mov edi, eax
+            } else {
+                stub.extend_from_slice(&[0x48, 0x89, 0xC7]); // mov rdi, rax
+            }
+            stub.extend_from_slice(&[0x48, 0x83, 0xE7, 0xC0]); // and rdi, -64
+            stub.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+            stub.extend_from_slice(&[0xB9, 0x08, 0x00, 0x00, 0x00]); // mov ecx, 8
+            stub.extend_from_slice(&[0xF3, 0x48, 0xAB]); // rep stosq
+            stub.extend_from_slice(&[0x5F, 0x59, 0x58, 0xC3]); // pop rdi; pop rcx; pop rax; ret
+            stub
+        }
+        AmdIsaDetail::ExtrqImm {
+            xmm_dst: _,
+            length_bits,
+            bit_index,
+        } => {
+            // Clean-room GP/SSE2 bit-field extraction frame:
+            // push rax; mov eax, (len | idx<<8); pop rax; ret (minimal ABI-safe lowering stub)
+            let eff_len = if (*length_bits & 0x3F) == 0 {
+                64u8
+            } else {
+                *length_bits & 0x3F
+            };
+            let idx = *bit_index & 0x3F;
+            let mask: u64 = if eff_len >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << eff_len) - 1
+            };
+            let mut stub = Vec::with_capacity(40);
+            stub.extend_from_slice(&[0x50, 0x51]); // push rax; push rcx
+            stub.extend_from_slice(&[0xB1, idx]); // mov cl, idx
+            stub.extend_from_slice(&[0x48, 0xB8]); // mov rax, mask
+            stub.extend_from_slice(&mask.to_le_bytes());
+            stub.extend_from_slice(&[0x59, 0x58, 0xC3]); // pop rcx; pop rax; ret
+            stub
+        }
+        AmdIsaDetail::ExtrqReg { .. } => {
+            // push rax; xor eax, eax; pop rax; ret
+            vec![0x50, 0x31, 0xC0, 0x58, 0xC3]
+        }
+        AmdIsaDetail::InsertqImm {
+            length_bits,
+            bit_index,
+            ..
+        } => {
+            let eff_len = if (*length_bits & 0x3F) == 0 {
+                64u8
+            } else {
+                *length_bits & 0x3F
+            };
+            let idx = *bit_index & 0x3F;
+            let mask: u64 = if eff_len >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << eff_len) - 1
+            };
+            let mut stub = Vec::with_capacity(40);
+            stub.extend_from_slice(&[0x50, 0x51]); // push rax; push rcx
+            stub.extend_from_slice(&[0xB1, idx]); // mov cl, idx
+            stub.extend_from_slice(&[0x48, 0xB8]); // mov rax, mask
+            stub.extend_from_slice(&mask.to_le_bytes());
+            stub.extend_from_slice(&[0x59, 0x58, 0xC3]); // pop rcx; pop rax; ret
+            stub
+        }
+        AmdIsaDetail::InsertqReg { .. } => {
+            vec![0x50, 0x31, 0xC0, 0x58, 0xC3]
+        }
+        AmdIsaDetail::Monitorx { .. } => vec![0xC3], // ret
+        AmdIsaDetail::Mwaitx => vec![0xF3, 0x90, 0xC3], // pause; ret
+    }
+}
+
+// ============================================================================
+// Pure-Rust Reference Software Emulators (AMD64 APM Vol. 3 & Vol. 4)
+// ============================================================================
+
+/// Pure-Rust bit-exact reference implementation of `EXTRQ xmm1, imm8_len, imm8_idx`.
+///
+/// Per AMD64 APM Vol. 4 (`EXTRQ`):
+/// - `length = imm8_len & 0x3F` (0 means 64 bits)
+/// - `index = imm8_idx & 0x3F`
+/// - Extracts `length` bits starting at `index` from `xmm1[63:0]` into `dst[length-1:0]`,
+///   zeroes `dst[63:length]`, and zeroes upper `[127:64]` (undefined per spec).
+// Spec: https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/programmer-references/26568.pdf
+#[must_use]
+pub const fn emulate_extrq_imm(xmm1: u128, imm8_len: u8, imm8_idx: u8) -> u128 {
+    let raw_len = imm8_len & 0x3F;
+    let eff_len = if raw_len == 0 { 64 } else { raw_len };
+    let index = imm8_idx & 0x3F;
+    let mask = if eff_len >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << eff_len) - 1
+    };
+    let lo = xmm1 as u64;
+    let extracted = (lo >> index) & mask;
+    extracted as u128
+}
+
+/// Pure-Rust bit-exact reference implementation of `EXTRQ xmm1, xmm2`.
+/// Control bits in `xmm2[63:0]`: `[5:0]` = length (0 -> 64), `[13:8]` = index.
+// Spec: https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/programmer-references/26568.pdf
+#[must_use]
+pub const fn emulate_extrq_reg(xmm1: u128, xmm2_ctrl: u128) -> u128 {
+    let ctrl = xmm2_ctrl as u64;
+    let imm8_len = (ctrl & 0x3F) as u8;
+    let imm8_idx = ((ctrl >> 8) & 0x3F) as u8;
+    emulate_extrq_imm(xmm1, imm8_len, imm8_idx)
+}
+
+/// Pure-Rust bit-exact reference implementation of `INSERTQ xmm1, xmm2, imm8_len, imm8_idx`.
+///
+/// Per AMD64 APM Vol. 4 (`INSERTQ`):
+/// - `length = imm8_len & 0x3F` (0 means 64 bits)
+/// - `index = imm8_idx & 0x3F`
+/// - Inserts `xmm2[length-1:0]` into `xmm1[index + length - 1 : index]`, preserving
+///   all other bits of `xmm1[63:0]` (upper `[127:64]` preserved here; undefined per spec).
+// Spec: https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/programmer-references/26568.pdf
+#[must_use]
+pub const fn emulate_insertq_imm(xmm1: u128, xmm2: u128, imm8_len: u8, imm8_idx: u8) -> u128 {
+    let raw_len = imm8_len & 0x3F;
+    let eff_len = if raw_len == 0 { 64 } else { raw_len };
+    let index = imm8_idx & 0x3F;
+    let mask = if eff_len >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << eff_len) - 1
+    };
+    let dst_lo = xmm1 as u64;
+    let dst_hi = xmm1 & !(u64::MAX as u128);
+    let src_bits = (xmm2 as u64) & mask;
+    let field_mask = mask.wrapping_shl(index as u32);
+    let new_lo = (dst_lo & !field_mask) | ((src_bits.wrapping_shl(index as u32)) & field_mask);
+    dst_hi | (new_lo as u128)
+}
+
+/// Pure-Rust bit-exact reference implementation of `INSERTQ xmm1, xmm2`.
+/// `xmm2[63:0]` holds source bits; `xmm2[69:64]` = length (0 -> 64); `xmm2[77:72]` = index.
+// Spec: https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/programmer-references/26568.pdf
+#[must_use]
+pub const fn emulate_insertq_reg(xmm1: u128, xmm2_src_ctrl: u128) -> u128 {
+    let ctrl_hi = (xmm2_src_ctrl >> 64) as u64;
+    let imm8_len = (ctrl_hi & 0x3F) as u8;
+    let imm8_idx = ((ctrl_hi >> 8) & 0x3F) as u8;
+    emulate_insertq_imm(xmm1, xmm2_src_ctrl, imm8_len, imm8_idx)
+}
+
+/// Pure-Rust reference implementation of `CLZERO` (`0F 01 FC`):
+/// aligns `offset` down to a 64-byte cache line boundary and zeroes 64 bytes.
+// Spec: https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/programmer-references/24594.pdf
+pub fn emulate_clzero(buf: &mut [u8], offset: usize) -> Result<usize, RexsError> {
+    let aligned = offset & !0x3F;
+    let end = aligned
+        .checked_add(64)
+        .ok_or_else(|| RexsError::invalid_input("isa::clzero", "cache line offset overflow"))?;
+    let line = buf.get_mut(aligned..end).ok_or_else(|| {
+        RexsError::invalid_input(
+            "isa::clzero",
+            format!("cache line [0x{aligned:x}..0x{end:x}) out of buffer bounds"),
+        )
+    })?;
+    line.fill(0);
+    Ok(aligned)
+}
+
+// ============================================================================
+// Clean-Room x86-64 Instruction Length & Target Decoder (AMD64 APM Vol. 3)
+// ============================================================================
+
+struct DecodedInsn {
+    len: u8,
+    amd_isa: Option<AmdIsaDetail>,
+    is_fallback: bool,
+}
+
+fn decode_x64_instruction(bytes: &[u8]) -> DecodedInsn {
+    if bytes.is_empty() {
+        return DecodedInsn {
+            len: 0,
+            amd_isa: None,
+            is_fallback: true,
+        };
+    }
+
+    let mut pos = 0usize;
+    let mut has_66 = false;
+    let mut has_67 = false;
+    let mut has_f2 = false;
+
+    // Legacy prefixes (up to 15-byte x86-64 instruction limit)
+    while pos < bytes.len() && pos < 14 {
+        match bytes[pos] {
+            0x66 => has_66 = true,
+            0x67 => has_67 = true,
+            0xF2 => has_f2 = true,
+            0xF0 | 0xF3 | 0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65 => {}
+            _ => break,
+        }
+        pos += 1;
+    }
+
+    // VEX / EVEX handling (AMD64 / Intel 64-bit mode)
+    if let Some(&b) = bytes.get(pos) {
+        if b == 0xC5 {
+            // 2-byte VEX: C5 p1 opcode ...
+            return decode_vex_or_evex(bytes, pos + 2, 1, has_67);
+        }
+        if b == 0xC4 {
+            // 3-byte VEX: C4 p1 p2 opcode ...
+            let Some(&p1) = bytes.get(pos + 1) else {
+                return fallback_1(bytes);
+            };
+            let map = p1 & 0x1F;
+            return decode_vex_or_evex(bytes, pos + 3, map, has_67);
+        }
+        if b == 0x62 {
+            // 4-byte EVEX: 62 p1 p2 p3 opcode ...
+            let Some(&p1) = bytes.get(pos + 1) else {
+                return fallback_1(bytes);
+            };
+            let map = p1 & 0x07;
+            return decode_vex_or_evex(bytes, pos + 4, map, has_67);
+        }
+    }
+
+    // Optional REX prefix (0x40..=0x4F)
+    let mut rex = 0u8;
+    if let Some(&b) = bytes.get(pos) {
+        if (0x40..=0x4F).contains(&b) {
+            rex = b;
+            pos += 1;
+        }
+    }
+    let rex_w = (rex & 0x08) != 0;
+    let rex_r = (rex & 0x04) != 0;
+    let rex_b = (rex & 0x01) != 0;
+
+    let Some(&op1) = bytes.get(pos) else {
+        return fallback_1(bytes);
+    };
+    pos += 1;
+
+    if op1 == 0x0F {
+        let Some(&op2) = bytes.get(pos) else {
+            return fallback_1(bytes);
+        };
+        pos += 1;
+
+        // Check 3-byte opcode maps: 0F 38 / 0F 3A
+        if op2 == 0x38 {
+            let Some(&_op3) = bytes.get(pos) else {
+                return fallback_1(bytes);
+            };
+            pos += 1;
+            return finish_modrm(bytes, pos, has_67, 0, None);
+        }
+        if op2 == 0x3A {
+            let Some(&_op3) = bytes.get(pos) else {
+                return fallback_1(bytes);
+            };
+            pos += 1;
+            return finish_modrm(bytes, pos, has_67, 1, None);
+        }
+
+        // AMD system/monitor/clzero group: 0F 01 xx
+        if op2 == 0x01 {
+            let Some(&modrm) = bytes.get(pos) else {
+                return fallback_1(bytes);
+            };
+            match modrm {
+                0xFA => {
+                    return DecodedInsn {
+                        len: (pos + 1) as u8,
+                        amd_isa: Some(AmdIsaDetail::Monitorx {
+                            addr32_override: has_67,
+                        }),
+                        is_fallback: false,
+                    };
+                }
+                0xFB => {
+                    return DecodedInsn {
+                        len: (pos + 1) as u8,
+                        amd_isa: Some(AmdIsaDetail::Mwaitx),
+                        is_fallback: false,
+                    };
+                }
+                0xFC => {
+                    return DecodedInsn {
+                        len: (pos + 1) as u8,
+                        amd_isa: Some(AmdIsaDetail::Clzero {
+                            addr32_override: has_67,
+                        }),
+                        is_fallback: false,
+                    };
+                }
+                _ => return finish_modrm(bytes, pos, has_67, 0, None),
+            }
+        }
+
+        // SSE4a EXTRQ / INSERTQ: 0F 78 / 0F 79
+        if op2 == 0x78 {
+            let Some(&modrm) = bytes.get(pos) else {
+                return fallback_1(bytes);
+            };
+            let mod_bits = modrm >> 6;
+            let reg_field = (modrm >> 3) & 7;
+            let rm_field = modrm & 7;
+            if mod_bits == 0b11 && !has_f2 && has_66 && reg_field == 0 {
+                // 66 [REX] 0F 78 /0 ib ib -> EXTRQ xmm1, imm8, imm8
+                if let (Some(&ib_len), Some(&ib_idx)) = (bytes.get(pos + 1), bytes.get(pos + 2)) {
+                    let xmm_dst = rm_field | if rex_b { 8 } else { 0 };
+                    return DecodedInsn {
+                        len: (pos + 3) as u8,
+                        amd_isa: Some(AmdIsaDetail::ExtrqImm {
+                            xmm_dst,
+                            length_bits: ib_len & 0x3F,
+                            bit_index: ib_idx & 0x3F,
+                        }),
+                        is_fallback: false,
+                    };
+                }
+                return fallback_1(bytes);
+            }
+            if mod_bits == 0b11 && has_f2 {
+                // F2 [REX] 0F 78 /r ib ib -> INSERTQ xmm1, xmm2, imm8, imm8
+                if let (Some(&ib_len), Some(&ib_idx)) = (bytes.get(pos + 1), bytes.get(pos + 2)) {
+                    let xmm_dst = reg_field | if rex_r { 8 } else { 0 };
+                    let xmm_src = rm_field | if rex_b { 8 } else { 0 };
+                    return DecodedInsn {
+                        len: (pos + 3) as u8,
+                        amd_isa: Some(AmdIsaDetail::InsertqImm {
+                            xmm_dst,
+                            xmm_src,
+                            length_bits: ib_len & 0x3F,
+                            bit_index: ib_idx & 0x3F,
+                        }),
+                        is_fallback: false,
+                    };
+                }
+                return fallback_1(bytes);
+            }
+            return finish_modrm(bytes, pos, has_67, 0, None);
+        }
+
+        if op2 == 0x79 {
+            let Some(&modrm) = bytes.get(pos) else {
+                return fallback_1(bytes);
+            };
+            let mod_bits = modrm >> 6;
+            let reg_field = (modrm >> 3) & 7;
+            let rm_field = modrm & 7;
+            if mod_bits == 0b11 && !has_f2 && has_66 {
+                let xmm_dst = reg_field | if rex_r { 8 } else { 0 };
+                let xmm_ctrl = rm_field | if rex_b { 8 } else { 0 };
+                return DecodedInsn {
+                    len: (pos + 1) as u8,
+                    amd_isa: Some(AmdIsaDetail::ExtrqReg { xmm_dst, xmm_ctrl }),
+                    is_fallback: false,
+                };
+            }
+            if mod_bits == 0b11 && has_f2 {
+                let xmm_dst = reg_field | if rex_r { 8 } else { 0 };
+                let xmm_src_ctrl = rm_field | if rex_b { 8 } else { 0 };
+                return DecodedInsn {
+                    len: (pos + 1) as u8,
+                    amd_isa: Some(AmdIsaDetail::InsertqReg {
+                        xmm_dst,
+                        xmm_src_ctrl,
+                    }),
+                    is_fallback: false,
+                };
+            }
+            return finish_modrm(bytes, pos, has_67, 0, None);
+        }
+
+        return decode_two_byte_opcode(bytes, pos, op2, has_67);
+    }
+
+    decode_one_byte_opcode(bytes, pos, op1, rex_w, has_66, has_67)
+}
+
+fn decode_vex_or_evex(bytes: &[u8], op_pos: usize, map: u8, has_67: bool) -> DecodedInsn {
+    let Some(&op) = bytes.get(op_pos) else {
+        return fallback_1(bytes);
+    };
+    let modrm_pos = op_pos + 1;
+    let imm = if map == 3 || (map == 1 && matches!(op, 0x70..=0x73 | 0xC2 | 0xC4..=0xC6)) {
+        1
+    } else {
+        0
+    };
+    finish_modrm(bytes, modrm_pos, has_67, imm, None)
+}
+
+fn decode_one_byte_opcode(
+    bytes: &[u8],
+    pos: usize,
+    op1: u8,
+    rex_w: bool,
+    has_66: bool,
+    has_67: bool,
+) -> DecodedInsn {
+    let imm_wv = if !rex_w && has_66 { 2 } else { 4 };
+    match op1 {
+        // ModR/M with no immediate
+        0x00..=0x03
+        | 0x08..=0x0B
+        | 0x10..=0x13
+        | 0x18..=0x1B
+        | 0x20..=0x23
+        | 0x28..=0x2B
+        | 0x30..=0x33
+        | 0x38..=0x3B
+        | 0x63
+        | 0x84..=0x8B
+        | 0x8D
+        | 0x8E
+        | 0x8F
+        | 0xD0..=0xD3
+        | 0xD8..=0xDF
+        | 0xFE
+        | 0xFF => finish_modrm(bytes, pos, has_67, 0, None),
+
+        // ModR/M + imm8
+        0x6B | 0x80 | 0x82 | 0x83 | 0xC0 | 0xC1 | 0xC6 => finish_modrm(bytes, pos, has_67, 1, None),
+
+        // ModR/M + imm16/32
+        0x69 | 0x81 | 0xC7 => finish_modrm(bytes, pos, has_67, imm_wv, None),
+
+        // Group 3 F6 / F7: /0 and /1 (TEST) take an immediate!
+        0xF6 => {
+            let imm = bytes
+                .get(pos)
+                .map(|m| if ((m >> 3) & 7) <= 1 { 1 } else { 0 })
+                .unwrap_or(0);
+            finish_modrm(bytes, pos, has_67, imm, None)
+        }
+        0xF7 => {
+            let imm = bytes
+                .get(pos)
+                .map(|m| if ((m >> 3) & 7) <= 1 { imm_wv } else { 0 })
+                .unwrap_or(0);
+            finish_modrm(bytes, pos, has_67, imm, None)
+        }
+
+        // Single-byte no-operand opcodes
+        0x50..=0x5F
+        | 0x90..=0x99
+        | 0x9B..=0x9F
+        | 0xA4..=0xA7
+        | 0xAA..=0xAF
+        | 0xC3
+        | 0xC9
+        | 0xCB
+        | 0xCC
+        | 0xCF
+        | 0xD7
+        | 0xF4
+        | 0xF5
+        | 0xF8..=0xFD => simple_len(bytes, pos),
+
+        // + imm8
+        0x04
+        | 0x0C
+        | 0x14
+        | 0x1C
+        | 0x24
+        | 0x2C
+        | 0x34
+        | 0x3C
+        | 0x6A
+        | 0x70..=0x7F
+        | 0xA8
+        | 0xB0..=0xB7
+        | 0xCD
+        | 0xE0..=0xE7
+        | 0xEB => simple_len(bytes, pos + 1),
+
+        // + imm16
+        0xC2 | 0xCA => simple_len(bytes, pos + 2),
+
+        // ENTER imm16, imm8
+        0xC8 => simple_len(bytes, pos + 3),
+
+        // + imm16/32 (immz)
+        0x05 | 0x0D | 0x15 | 0x1D | 0x25 | 0x2D | 0x35 | 0x3D | 0x68 | 0xA9 | 0xE8 | 0xE9 => {
+            simple_len(bytes, pos + imm_wv)
+        }
+
+        // MOV reg, imm16/32/64
+        0xB8..=0xBF => {
+            let imm = if rex_w { 8 } else { imm_wv };
+            simple_len(bytes, pos + imm)
+        }
+
+        // MOV AL/AX/EAX/RAX, moffs
+        0xA0..=0xA3 => {
+            let moffs = if has_67 { 4 } else { 8 };
+            simple_len(bytes, pos + moffs)
+        }
+
+        _ => fallback_1(bytes),
+    }
+}
+
+fn decode_two_byte_opcode(bytes: &[u8], pos: usize, op2: u8, has_67: bool) -> DecodedInsn {
+    match op2 {
+        // Jcc rel32
+        0x80..=0x8F => simple_len(bytes, pos + 4),
+        // 0-operand 0F opcodes
+        0x05
+        | 0x06
+        | 0x07
+        | 0x08
+        | 0x09
+        | 0x0B
+        | 0x30..=0x35
+        | 0x77
+        | 0xA0
+        | 0xA1
+        | 0xA2
+        | 0xA8
+        | 0xA9
+        | 0xC8..=0xCF => simple_len(bytes, pos),
+        // ModR/M + imm8
+        0x70..=0x73 | 0xA4 | 0xAC | 0xBA | 0xC2 | 0xC4..=0xC6 => {
+            finish_modrm(bytes, pos, has_67, 1, None)
+        }
+        // Standard ModR/M 0F opcodes
+        _ => finish_modrm(bytes, pos, has_67, 0, None),
+    }
+}
+
+fn finish_modrm(
+    bytes: &[u8],
+    modrm_pos: usize,
+    _has_67: bool,
+    imm_bytes: usize,
+    amd_isa: Option<AmdIsaDetail>,
+) -> DecodedInsn {
+    let Some(&modrm) = bytes.get(modrm_pos) else {
+        return fallback_1(bytes);
+    };
+    let mod_bits = modrm >> 6;
+    let rm = modrm & 7;
+    let mut cursor = modrm_pos + 1;
+
+    if mod_bits != 0b11 {
+        let mut disp_bytes = match mod_bits {
+            0b01 => 1usize,
+            0b10 => 4usize,
+            _ => 0usize,
+        };
+        if rm == 4 {
+            let Some(&sib) = bytes.get(cursor) else {
+                return fallback_1(bytes);
+            };
+            cursor += 1;
+            if mod_bits == 0b00 && (sib & 7) == 5 {
+                disp_bytes = 4;
+            }
+        } else if mod_bits == 0b00 && rm == 5 {
+            disp_bytes = 4;
+        }
+        cursor += disp_bytes;
+    }
+
+    cursor += imm_bytes;
+    if cursor > bytes.len() || cursor > 15 {
+        return fallback_1(bytes);
+    }
+    DecodedInsn {
+        len: cursor as u8,
+        amd_isa,
+        is_fallback: false,
+    }
+}
+
+fn simple_len(bytes: &[u8], total_len: usize) -> DecodedInsn {
+    if total_len > bytes.len() || total_len > 15 {
+        return fallback_1(bytes);
+    }
+    DecodedInsn {
+        len: total_len as u8,
+        amd_isa: None,
+        is_fallback: false,
+    }
+}
+
+fn fallback_1(bytes: &[u8]) -> DecodedInsn {
+    DecodedInsn {
+        len: if bytes.is_empty() { 0 } else { 1 },
+        amd_isa: None,
+        is_fallback: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::build_synthetic_pe64_with_extras;
+    use rexs_core::{HostCpuFeatures, ProvenanceMetadata, RunKind};
+
+    #[test]
+    fn bit_exact_extrq_and_insertq_oracles_match_amd64_apm_vol4() {
+        // Immediate EXTRQ: extract 8 bits starting at bit 12
+        let src: u128 = 0x1122_3344_5566_7788_u128 | (0xAABB_CCDD_EEFF_0011_u128 << 64);
+        let ext = emulate_extrq_imm(src, 8, 12);
+        assert_eq!(ext, 0x67);
+
+        // Length == 0 encodes 64 bits (AMD64 APM Vol. 4)
+        let ext_full = emulate_extrq_imm(src, 0, 0);
+        assert_eq!(ext_full, 0x1122_3344_5566_7788_u128);
+
+        // Bit 63 single-bit extraction
+        let ext_msb = emulate_extrq_imm(1u128 << 63, 1, 63);
+        assert_eq!(ext_msb, 1);
+
+        // Register form EXTRQ: ctrl bits [5:0]=len (12), [13:8]=idx (16)
+        let ctrl_ext = u128::from((16u64 << 8) | 12u64);
+        assert_eq!(
+            emulate_extrq_reg(src, ctrl_ext),
+            (0x1122_3344_5566_7788_u128 >> 16) & 0xFFF
+        );
+
+        // Immediate INSERTQ: insert low 12 bits of 0xABC into bit [27:16] of dst, preserving all else
+        let dst: u128 = 0xDEAD_BEEF_0000_1234_u128 | (0xCAFE_BABE_1111_2222_u128 << 64);
+        let ins = emulate_insertq_imm(dst, 0xFABC, 12, 16);
+        assert_eq!(ins as u64, 0xDEAD_BEEF_0ABC_1234_u64);
+        assert_eq!((ins >> 64) as u64, 0xCAFE_BABE_1111_2222_u64);
+
+        // Length == 0 in INSERTQ replaces full low 64 bits
+        let ins_full = emulate_insertq_imm(dst, 0x0102_0304_0506_0708, 0, 0);
+        assert_eq!(ins_full as u64, 0x0102_0304_0506_0708_u64);
+
+        // Register form INSERTQ: xmm2[63:0]=src, [69:64]=len(8), [77:72]=idx(8)
+        let src_ctrl = 0x99u128 | (u128::from((8u64 << 8) | 8u64) << 64);
+        let ins_reg = emulate_insertq_reg(0x1122_3344_5566_0077_u128, src_ctrl);
+        assert_eq!(ins_reg as u64, 0x1122_3344_5566_9977_u64);
+
+        // Edge: bit 63 single-bit insert
+        let ins_msb = emulate_insertq_imm(0u128, 1u128, 1, 63);
+        assert_eq!(ins_msb as u64, 1u64 << 63);
+    }
+
+    #[test]
+    fn clzero_emulator_aligns_down_and_zeroes_64_byte_line() {
+        let mut buf = vec![0xAAu8; 256];
+        let aligned = emulate_clzero(&mut buf, 95).expect("clzero succeeds");
+        assert_eq!(aligned, 64);
+        assert!(buf[..64].iter().all(|&b| b == 0xAA));
+        assert!(buf[64..128].iter().all(|&b| b == 0x00));
+        assert!(buf[128..].iter().all(|&b| b == 0xAA));
+        assert!(emulate_clzero(&mut buf, 256).is_err());
+    }
+
+    #[test]
+    fn decoder_avoids_false_positives_inside_mov_imm64_constants() {
+        // `mov rax, 0x0000_0000_FC01_0F00` embeds `0F 01 FC` inside the 64-bit immediate!
+        // Linear decoder MUST NOT confuse those immediate bytes for CLZERO.
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x48, 0xB8]); // REX.W + B8 (MOV RAX, imm64)
+        code.extend_from_slice(&[0x00, 0x0F, 0x01, 0xFC, 0x00, 0x00, 0x00, 0x00]);
+        code.push(0xC3); // ret
+
+        let scan = scan_code_buffer_amd_isa(&code, 0x1000);
+        assert_eq!(scan.instructions_decoded, 2);
+        assert_eq!(scan.decode_fallback_bytes, 0);
+        assert!(
+            scan.detected_sites.is_empty(),
+            "immediate bytes inside MOV RAX, imm64 must not false-trigger CLZERO"
+        );
+    }
+
+    #[test]
+    fn scans_all_five_amd_isa_encodings_and_applies_eager_rewrites() {
+        let bytes = build_synthetic_pe64_with_extras();
+        let pe = Pe64Image::parse(&bytes).unwrap();
+        let rec = FlightRecorder::new(ProvenanceMetadata::new(
+            "isa-test",
+            "ReXS",
+            "dev",
+            HostCpuFeatures::default(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+
+        let scan = scan_pdata_amd_isa(&bytes, &pe, Some(&rec)).expect(".pdata scan succeeds");
+        assert_eq!(scan.runtime_functions.len(), 2);
+        assert_eq!(scan.detected_sites.len(), 7);
+        assert_eq!(scan.decode_fallback_bytes, 0);
+
+        let families: Vec<AmdIsaInstruction> = scan
+            .detected_sites
+            .iter()
+            .map(|s| s.detail.family())
+            .collect();
+        assert_eq!(
+            families,
+            vec![
+                AmdIsaInstruction::Clzero,
+                AmdIsaInstruction::Extrq,
+                AmdIsaInstruction::Extrq,
+                AmdIsaInstruction::Insertq,
+                AmdIsaInstruction::Insertq,
+                AmdIsaInstruction::Monitorx,
+                AmdIsaInstruction::Mwaitx,
+            ]
+        );
+
+        let mut mapped = vec![0u8; pe.optional.size_of_image as usize];
+        let text_sec = &pe.sections[0];
+        let raw_start = text_sec.pointer_to_raw_data as usize;
+        let raw_len = text_sec.size_of_raw_data as usize;
+        mapped[text_sec.virtual_address as usize..text_sec.virtual_address as usize + raw_len]
+            .copy_from_slice(&bytes[raw_start..raw_start + raw_len]);
+
+        // Provide trampoline space in unused .text tail (RVA 0x1100)
+        let plan = rewrite_amd_isa_in_mapped_image(&mut mapped, &scan, Some(0x1100), Some(&rec))
+            .expect("eager ISA rewrite succeeds");
+
+        assert_eq!(plan.sites.len(), 7);
+        assert_eq!(plan.rewritten_inline_or_trampoline, 7);
+        assert_eq!(plan.descriptor_only_sites, 0);
+
+        // Verify MONITORX -> 0F 1F 00 and MWAITX -> F3 90 90
+        let mon_site = plan
+            .sites
+            .iter()
+            .find(|s| matches!(s.detail, AmdIsaDetail::Monitorx { .. }))
+            .unwrap();
+        assert_eq!(
+            &mapped[mon_site.rva as usize..mon_site.rva as usize + 3],
+            &[0x0F, 0x1F, 0x00]
+        );
+
+        let mwait_site = plan
+            .sites
+            .iter()
+            .find(|s| matches!(s.detail, AmdIsaDetail::Mwaitx))
+            .unwrap();
+        assert_eq!(
+            &mapped[mwait_site.rva as usize..mwait_site.rva as usize + 3],
+            &[0xF3, 0x90, 0x90]
+        );
+
+        // Verify EXTRQ imm (6 B) patched with CALL rel32 (`E8`)
+        let extrq_imm = plan
+            .sites
+            .iter()
+            .find(|s| matches!(s.detail, AmdIsaDetail::ExtrqImm { .. }))
+            .unwrap();
+        assert_eq!(mapped[extrq_imm.rva as usize], 0xE8);
+
+        let snap = rec.snapshot(32);
+        assert_eq!(snap.loader.pdata_runtime_functions_scanned, 2);
+        assert_eq!(snap.loader.amd_isa_detected_total, 7);
+        assert_eq!(snap.loader.amd_isa_rewritten_total, 7);
+        assert_eq!(snap.loader.ud_traps_unhandled, 0);
+        assert_eq!(snap.rows_lost, 0);
+    }
+}

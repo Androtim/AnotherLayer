@@ -10,4 +10,5 @@ rust-version.workspace = true
 rexs-core = { path = "../rexs-core" }
 
 [dev-dependencies]
+rexs-loader = { path = "../rexs-loader" }
 rexs-rhi = { path = "../rexs-rhi" }

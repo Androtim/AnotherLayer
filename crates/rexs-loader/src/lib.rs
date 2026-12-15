@@ -1,9 +1,26 @@
-//! Clean-room PE32+ (PE64) header, section, and import directory parser.
+//! Clean-room PE32+ (PE64) header, section, import, relocation, static TLS,
+//! and `.pdata` AMD-ISA scanner/rewriter.
 //!
-//! Written strictly from the public Microsoft PE/COFF format specification.
+//! Written strictly from the public Microsoft PE/COFF and AMD64 ISA specifications.
 // Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format
 
-use rexs_core::RexsError;
+pub mod pdata_isa;
+pub mod reloc;
+pub mod tls;
+
+pub use pdata_isa::{
+    build_lowering_stub, emulate_clzero, emulate_extrq_imm, emulate_extrq_reg, emulate_insertq_imm,
+    emulate_insertq_reg, parse_runtime_functions, rewrite_amd_isa_in_mapped_image,
+    scan_code_buffer_amd_isa, scan_pdata_amd_isa, AmdIsaDetail, DetectedAmdInsn, IsaRewritePlan,
+    PdataIsaScanReport, RewriteSite, RewriteStrategy, RuntimeFunction,
+};
+pub use reloc::{
+    apply_base_relocations, parse_base_relocations, BaseRelocationBlock, BaseRelocationEntry,
+    BaseRelocationTable, RelocationApplyReport, RelocationType,
+};
+pub use tls::{parse_static_tls, ImageTlsDirectory64, StaticTlsPlan, TlsSlotManager};
+
+use rexs_core::{FlightRecorder, RexsError};
 
 /// DOS header magic `"MZ"` (`0x5A4D`).
 // Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#ms-dos-stub-image-only
@@ -319,6 +336,138 @@ impl Pe64Image {
             .copied()
             .filter(DataDirectory::is_present)
     }
+
+    /// Returns the `.reloc` base relocation directory entry if present.
+    #[must_use]
+    pub fn reloc_directory(&self) -> Option<DataDirectory> {
+        self.optional
+            .data_directories
+            .get(IMAGE_DIRECTORY_ENTRY_BASERELOC)
+            .copied()
+            .filter(DataDirectory::is_present)
+    }
+
+    /// Returns the `.tls` static TLS directory entry if present.
+    #[must_use]
+    pub fn tls_directory(&self) -> Option<DataDirectory> {
+        self.optional
+            .data_directories
+            .get(IMAGE_DIRECTORY_ENTRY_TLS)
+            .copied()
+            .filter(DataDirectory::is_present)
+    }
+
+    /// Materializes a flat virtual image buffer of `size_of_image` bytes with headers
+    /// and section raw data copied to their virtual addresses.
+    pub fn map_image_buffer(
+        &self,
+        bytes: &[u8],
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<Vec<u8>, RexsError> {
+        let image_len = self.optional.size_of_image as usize;
+        if image_len == 0 || image_len > 512 * 1024 * 1024 {
+            return Err(RexsError::parse(
+                "pe64",
+                format!("unreasonable size_of_image: {image_len} bytes"),
+            ));
+        }
+        let mut mapped = vec![0u8; image_len];
+        let hdr_copy = (self.optional.size_of_headers as usize)
+            .min(bytes.len())
+            .min(image_len);
+        mapped[..hdr_copy].copy_from_slice(&bytes[..hdr_copy]);
+
+        for sec in &self.sections {
+            if sec.size_of_raw_data == 0 {
+                continue;
+            }
+            let raw_start = sec.pointer_to_raw_data as usize;
+            let raw_len = sec.size_of_raw_data as usize;
+            let raw_end = raw_start.checked_add(raw_len).ok_or_else(|| {
+                RexsError::parse("pe64", format!("section {} raw offset overflow", sec.name))
+            })?;
+            let va_start = sec.virtual_address as usize;
+            let copy_len = raw_len.min(sec.mapped_span() as usize);
+            let va_end = va_start.checked_add(copy_len).ok_or_else(|| {
+                RexsError::parse(
+                    "pe64",
+                    format!("section {} virtual span overflow", sec.name),
+                )
+            })?;
+            let src = bytes.get(raw_start..raw_end).ok_or_else(|| {
+                RexsError::parse(
+                    "pe64",
+                    format!("section {} raw bytes out of bounds", sec.name),
+                )
+            })?;
+            let dst = mapped.get_mut(va_start..va_end).ok_or_else(|| {
+                RexsError::parse(
+                    "pe64",
+                    format!("section {} exceeds size_of_image bounds", sec.name),
+                )
+            })?;
+            dst.copy_from_slice(&src[..copy_len]);
+        }
+
+        if let Some(rec) = recorder {
+            rec.record_pe_sections_mapped(self.sections.len() as u64, image_len as u64);
+        }
+        Ok(mapped)
+    }
+}
+
+/// Complete M1 loader & `.pdata` AMD-ISA audit bundle for a parsed PE32+ image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pe64M1Audit {
+    pub reloc_table: BaseRelocationTable,
+    pub reloc_report: RelocationApplyReport,
+    pub tls_plan: Option<StaticTlsPlan>,
+    pub pdata_scan: PdataIsaScanReport,
+    pub isa_rewrite_plan: IsaRewritePlan,
+}
+
+/// Runs the full M1 PE32+ loader pipeline (map -> reloc -> TLS -> `.pdata` scan -> ISA rewrite)
+/// on a raw PE32+ buffer while recording lossless spans to `FlightRecorder`.
+pub fn run_m1_loader_pipeline(
+    bytes: &[u8],
+    rebased_image_base: Option<u64>,
+    trampoline_cursor_rva: Option<u32>,
+    recorder: Option<&FlightRecorder>,
+) -> Result<(Pe64Image, Vec<u8>, Pe64M1Audit), RexsError> {
+    let pe = Pe64Image::parse(bytes)?;
+    let mut mapped = pe.map_image_buffer(bytes, recorder)?;
+
+    let reloc_table = parse_base_relocations(bytes, &pe)?;
+    let target_base = rebased_image_base.unwrap_or(pe.optional.image_base);
+    let reloc_report = apply_base_relocations(
+        &mut mapped,
+        &reloc_table,
+        pe.optional.image_base,
+        target_base,
+        recorder,
+    )?;
+
+    let tls_plan = parse_static_tls(bytes, &pe, recorder)?;
+    if let Some(plan) = &tls_plan {
+        let mgr = TlsSlotManager::new(plan.clone(), 0);
+        mgr.install_index_in_image(&mut mapped)?;
+    }
+
+    let pdata_scan = scan_pdata_amd_isa(bytes, &pe, recorder)?;
+    let isa_rewrite_plan =
+        rewrite_amd_isa_in_mapped_image(&mut mapped, &pdata_scan, trampoline_cursor_rva, recorder)?;
+
+    Ok((
+        pe,
+        mapped,
+        Pe64M1Audit {
+            reloc_table,
+            reloc_report,
+            tls_plan,
+            pdata_scan,
+            isa_rewrite_plan,
+        },
+    ))
 }
 
 fn rva_to_offset(sections: &[SectionHeader], rva: u32) -> Option<usize> {
@@ -443,21 +592,21 @@ fn parse_thunk_table64(
     Ok(symbols)
 }
 
-fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, RexsError> {
+pub(crate) fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, RexsError> {
     let slice = bytes
         .get(offset..offset + 2)
         .ok_or_else(|| RexsError::parse("pe64", "unexpected EOF reading u16"))?;
     Ok(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
-fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, RexsError> {
+pub(crate) fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, RexsError> {
     let slice = bytes
         .get(offset..offset + 4)
         .ok_or_else(|| RexsError::parse("pe64", "unexpected EOF reading u32"))?;
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
-fn read_u64(bytes: &[u8], offset: usize) -> Result<u64, RexsError> {
+pub(crate) fn read_u64(bytes: &[u8], offset: usize) -> Result<u64, RexsError> {
     let slice = bytes
         .get(offset..offset + 8)
         .ok_or_else(|| RexsError::parse("pe64", "unexpected EOF reading u64"))?;
@@ -478,19 +627,198 @@ fn read_c_string(bytes: &[u8], offset: usize) -> Result<String, RexsError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn write_u16(buf: &mut [u8], off: usize, val: u16) {
+    pub(crate) fn write_u16(buf: &mut [u8], off: usize, val: u16) {
         buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
     }
 
-    fn write_u32(buf: &mut [u8], off: usize, val: u32) {
+    pub(crate) fn write_u32(buf: &mut [u8], off: usize, val: u32) {
         buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
     }
 
-    fn write_u64(buf: &mut [u8], off: usize, val: u64) {
+    pub(crate) fn write_u64(buf: &mut [u8], off: usize, val: u64) {
         buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+    }
+
+    /// Rich synthetic PE32+ fixture with `.text` (AMD-ISA instructions + reloc targets + slack),
+    /// `.rdata` (imports + IMAGE_TLS_DIRECTORY64 + TLS template + callbacks),
+    /// `.pdata` (2 RUNTIME_FUNCTION entries), and `.reloc` (DIR64/HIGHLOW/ABSOLUTE).
+    pub(crate) fn build_synthetic_pe64_with_extras() -> Vec<u8> {
+        // Layout:
+        // - Headers: 0x000..0x400
+        // - .text : VA 0x1000, Raw 0x400, Size 0x200
+        // - .rdata: VA 0x2000, Raw 0x600, Size 0x200
+        // - .pdata: VA 0x3000, Raw 0x800, Size 0x200
+        // - .reloc: VA 0x4000, Raw 0xA00, Size 0x200
+        let mut img = vec![0u8; 0xC00];
+
+        write_u16(&mut img, 0, IMAGE_DOS_SIGNATURE);
+        let e_lfanew = 0x80usize;
+        write_u32(&mut img, DOS_LFANEW_OFFSET, e_lfanew as u32);
+        write_u32(&mut img, e_lfanew, IMAGE_NT_SIGNATURE);
+
+        let coff_off = e_lfanew + 4;
+        write_u16(&mut img, coff_off, IMAGE_FILE_MACHINE_AMD64);
+        write_u16(&mut img, coff_off + 2, 4);
+        write_u16(&mut img, coff_off + 16, 240);
+        write_u16(&mut img, coff_off + 18, 0x0022);
+
+        let opt_off = coff_off + COFF_HEADER_SIZE;
+        write_u16(&mut img, opt_off, IMAGE_NT_OPTIONAL_HDR64_MAGIC);
+        img[opt_off + 2] = 14;
+        write_u32(&mut img, opt_off + 4, 0x200);
+        write_u32(&mut img, opt_off + 16, 0x1000);
+        write_u64(&mut img, opt_off + 24, 0x0000_0001_4000_0000);
+        write_u32(&mut img, opt_off + 32, 0x1000);
+        write_u32(&mut img, opt_off + 36, 0x200);
+        write_u32(&mut img, opt_off + 56, 0x5000); // SizeOfImage
+        write_u32(&mut img, opt_off + 60, 0x400);
+        write_u16(&mut img, opt_off + 68, 3);
+        write_u32(&mut img, opt_off + 108, 16);
+
+        let dir_base = opt_off + PE64_OPTIONAL_HEADER_MIN_SIZE;
+        // [1] Import Table: VA 0x2000, size 40
+        write_u32(
+            &mut img,
+            dir_base + IMAGE_DIRECTORY_ENTRY_IMPORT * 8,
+            0x2000,
+        );
+        write_u32(
+            &mut img,
+            dir_base + IMAGE_DIRECTORY_ENTRY_IMPORT * 8 + 4,
+            40,
+        );
+        // [3] Exception Table (.pdata): VA 0x3000, size 24 (2 entries)
+        write_u32(
+            &mut img,
+            dir_base + IMAGE_DIRECTORY_ENTRY_EXCEPTION * 8,
+            0x3000,
+        );
+        write_u32(
+            &mut img,
+            dir_base + IMAGE_DIRECTORY_ENTRY_EXCEPTION * 8 + 4,
+            24,
+        );
+        // [5] Base Relocation Table (.reloc): VA 0x4000, size 16
+        write_u32(
+            &mut img,
+            dir_base + IMAGE_DIRECTORY_ENTRY_BASERELOC * 8,
+            0x4000,
+        );
+        write_u32(
+            &mut img,
+            dir_base + IMAGE_DIRECTORY_ENTRY_BASERELOC * 8 + 4,
+            16,
+        );
+        // [9] TLS Table: VA 0x2100, size 40
+        write_u32(&mut img, dir_base + IMAGE_DIRECTORY_ENTRY_TLS * 8, 0x2100);
+        write_u32(&mut img, dir_base + IMAGE_DIRECTORY_ENTRY_TLS * 8 + 4, 40);
+
+        let sec_base = opt_off + 240;
+        let sections_spec = [
+            (
+                *b".text\0\0\0",
+                0x180u32,
+                0x1000u32,
+                0x200u32,
+                0x400u32,
+                0x6000_0020u32,
+            ),
+            (*b".rdata\0\0", 0x200, 0x2000, 0x200, 0x600, 0x4000_0040),
+            (*b".pdata\0\0", 0x018, 0x3000, 0x200, 0x800, 0x4000_0040),
+            (*b".reloc\0\0", 0x010, 0x4000, 0x200, 0xA00, 0x4200_0040),
+        ];
+        for (i, (name, vsize, va, rsize, ptr, chars)) in sections_spec.iter().enumerate() {
+            let s_off = sec_base + i * SECTION_HEADER_SIZE;
+            img[s_off..s_off + 8].copy_from_slice(name);
+            write_u32(&mut img, s_off + 8, *vsize);
+            write_u32(&mut img, s_off + 12, *va);
+            write_u32(&mut img, s_off + 16, *rsize);
+            write_u32(&mut img, s_off + 20, *ptr);
+            write_u32(&mut img, s_off + 36, *chars);
+        }
+
+        // .text raw 0x400 (VA 0x1000):
+        // Fill 0x400..0x4C0 with 0xCC (INT3 slack for short-jump relays)
+        img[0x400..0x4C0].fill(0xCC);
+        // Function 0 at VA 0x1000..0x1030 (raw 0x400..0x430):
+        //   0x1000: 48 89 C8 (mov rax, rcx) [3 B]
+        //   0x1003: 0F 01 FC (CLZERO) [3 B]
+        //   0x1006: 66 0F 78 C0 08 04 (EXTRQ xmm0, 8, 4) [6 B]
+        //   0x100C: 66 0F 79 C1 (EXTRQ xmm0, xmm1) [4 B]
+        //   0x1010: F2 0F 78 D3 0C 10 (INSERTQ xmm2, xmm3, 12, 16) [6 B]
+        //   0x1016: F2 0F 79 D4 (INSERTQ xmm2, xmm4) [4 B]
+        //   0x101A: C3 (ret) [1 B]
+        let fn0 = [
+            0x48, 0x89, 0xC8, 0x0F, 0x01, 0xFC, 0x66, 0x0F, 0x78, 0xC0, 0x08, 0x04, 0x66, 0x0F,
+            0x79, 0xC1, 0xF2, 0x0F, 0x78, 0xD3, 0x0C, 0x10, 0xF2, 0x0F, 0x79, 0xD4, 0xC3,
+        ];
+        img[0x400..0x400 + fn0.len()].copy_from_slice(&fn0);
+
+        // Reloc data slots in .text:
+        // RVA 0x1040 (raw 0x440): 64-bit pointer 0x0000_0001_4000_2000
+        write_u64(&mut img, 0x440, 0x0000_0001_4000_2000);
+        // RVA 0x1050 (raw 0x450): 32-bit pointer 0x4000_2010
+        write_u32(&mut img, 0x450, 0x4000_2010);
+
+        // Function 1 at VA 0x1060..0x1070 (raw 0x460..0x470):
+        //   0x1060: 0F 01 FA (MONITORX) [3 B]
+        //   0x1063: 0F 01 FB (MWAITX) [3 B]
+        //   0x1066: C3 (ret) [1 B]
+        let fn1 = [0x0F, 0x01, 0xFA, 0x0F, 0x01, 0xFB, 0xC3];
+        img[0x460..0x460 + fn1.len()].copy_from_slice(&fn1);
+
+        // .rdata raw 0x600 (VA 0x2000):
+        // 1 import descriptor + terminator (40 B)
+        write_u32(&mut img, 0x600, 0x2040);
+        write_u32(&mut img, 0x600 + 12, 0x2060);
+        write_u32(&mut img, 0x600 + 16, 0x2070);
+        write_u64(&mut img, 0x640, 0x2080);
+        write_u64(&mut img, 0x648, 0);
+        img[0x660..0x66D].copy_from_slice(b"KERNEL32.dll\0");
+        write_u16(&mut img, 0x680, 1);
+        img[0x682..0x68A].copy_from_slice(b"TlsAlloc");
+
+        // IMAGE_TLS_DIRECTORY64 at VA 0x2100 (raw 0x700):
+        // template data at VA 0x2150..0x2160 (raw 0x750..0x760)
+        // index at VA 0x2140 (raw 0x740)
+        // callbacks at VA 0x2170 (raw 0x770): [0x140001010, 0x140001020, 0]
+        write_u64(&mut img, 0x700, 0x0000_0001_4000_2150);
+        write_u64(&mut img, 0x708, 0x0000_0001_4000_2160);
+        write_u64(&mut img, 0x710, 0x0000_0001_4000_2140);
+        write_u64(&mut img, 0x718, 0x0000_0001_4000_2170);
+        write_u32(&mut img, 0x720, 32); // SizeOfZeroFill
+        write_u32(&mut img, 0x724, 0x0050_0000); // 16-byte alignment (code 5)
+
+        img[0x750..0x760].copy_from_slice(b"REXS_TLS_INIT\0\0\0");
+        write_u64(&mut img, 0x770, 0x0000_0001_4000_1010);
+        write_u64(&mut img, 0x778, 0x0000_0001_4000_1020);
+        write_u64(&mut img, 0x780, 0);
+
+        // .pdata raw 0x800 (VA 0x3000): 2 RUNTIME_FUNCTION entries
+        // [0]: 0x1000..0x101B
+        write_u32(&mut img, 0x800, 0x1000);
+        write_u32(&mut img, 0x804, 0x101B);
+        write_u32(&mut img, 0x808, 0x21A0);
+        // [1]: 0x1060..0x1067
+        write_u32(&mut img, 0x80C, 0x1060);
+        write_u32(&mut img, 0x810, 0x1067);
+        write_u32(&mut img, 0x814, 0x21B0);
+
+        // .reloc raw 0xA00 (VA 0x4000): 1 block (page 0x1000, size 16 = 8 + 4*2)
+        write_u32(&mut img, 0xA00, 0x1000);
+        write_u32(&mut img, 0xA04, 16);
+        // Entry 0: DIR64 (10) at offset 0x040
+        write_u16(&mut img, 0xA08, (10u16 << 12) | 0x040);
+        // Entry 1: HIGHLOW (3) at offset 0x050
+        write_u16(&mut img, 0xA0A, (3u16 << 12) | 0x050);
+        // Entry 2 & 3: ABSOLUTE (0) padding
+        write_u16(&mut img, 0xA0C, 0);
+        write_u16(&mut img, 0xA0E, 0);
+
+        img
     }
 
     fn build_synthetic_pe64() -> Vec<u8> {
@@ -680,5 +1008,45 @@ mod tests {
         let opt_off = 0x80 + 4 + COFF_HEADER_SIZE;
         write_u16(&mut pe32_magic, opt_off, 0x010B);
         assert!(Pe64Image::parse(&pe32_magic).is_err());
+    }
+
+    #[test]
+    fn runs_end_to_end_m1_loader_pipeline_with_lossless_telemetry() {
+        let bytes = build_synthetic_pe64_with_extras();
+        let rec = FlightRecorder::new(rexs_core::ProvenanceMetadata::new(
+            "m1-e2e",
+            "ReXS",
+            "local",
+            rexs_core::HostCpuFeatures::default(),
+            false,
+            rexs_core::RunKind::SyntheticUnitHarness,
+        ));
+
+        let (pe, mapped, audit) = run_m1_loader_pipeline(
+            &bytes,
+            Some(0x0000_0001_4010_0000),
+            Some(0x1100),
+            Some(&rec),
+        )
+        .expect("end-to-end M1 pipeline succeeds");
+
+        assert_eq!(pe.sections.len(), 4);
+        assert_eq!(mapped.len(), 0x5000);
+        assert_eq!(audit.reloc_report.applied_total, 4);
+        assert!(audit.tls_plan.is_some());
+        assert_eq!(audit.pdata_scan.runtime_functions.len(), 2);
+        assert_eq!(audit.isa_rewrite_plan.rewritten_inline_or_trampoline, 7);
+
+        let snap = rec.snapshot(32);
+        assert_eq!(snap.rows_lost, 0);
+        assert_eq!(snap.loader.pe_sections_mapped, 4);
+        assert_eq!(snap.loader.base_relocs_applied, 4);
+        assert_eq!(snap.loader.static_tls_template_bytes, 16);
+        assert_eq!(snap.loader.static_tls_zero_fill_bytes, 32);
+        assert_eq!(snap.loader.static_tls_callbacks_count, 2);
+        assert_eq!(snap.loader.pdata_runtime_functions_scanned, 2);
+        assert_eq!(snap.loader.amd_isa_detected_total, 7);
+        assert_eq!(snap.loader.amd_isa_rewritten_total, 7);
+        assert_eq!(snap.loader.ud_traps_unhandled, 0);
     }
 }

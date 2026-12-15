@@ -421,6 +421,19 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
         );
     }
 
+    if let Some(val) = load_json(
+        root,
+        "progress/traces/m1-loader-isa-telemetry.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_m1_flight_trace(
+            &val,
+            "progress/traces/m1-loader-isa-telemetry.json",
+            &mut violations,
+        );
+    }
+
     if violations.is_empty() {
         Ok(checked)
     } else {
@@ -747,6 +760,42 @@ fn validate_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
                 path: path.to_owned(),
                 rule: "devlog-schema",
                 detail: format!("samples[{idx}] invalid tier `{tier}`"),
+            });
+        }
+    }
+}
+
+fn validate_m1_flight_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
+    let Some(obj) = val.as_obj() else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M1 telemetry root must be an object".to_owned(),
+        });
+        return;
+    };
+    if get_str(obj, "source") != Some("synthetic_unit_harness") {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M1 synthetic trace must declare `source: \"synthetic_unit_harness\"`"
+                .to_owned(),
+        });
+    }
+    match obj.get("rows_lost") {
+        Some(JsonVal::Num(n)) if *n == 0.0 => {}
+        _ => violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M1 trace must declare `rows_lost: 0`".to_owned(),
+        }),
+    }
+    for domain in ["provenance", "loader", "memory", "rhi", "hle"] {
+        if obj.get(domain).and_then(JsonVal::as_obj).is_none() {
+            violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M1 trace missing `{domain}` object"),
             });
         }
     }

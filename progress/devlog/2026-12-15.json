@@ -2,9 +2,9 @@
   "schema_version": 1,
   "date": "2026-12-15",
   "title": "Day 1: Clean-Room M0 Workspace, Policy Guards, M1 Crate Skeleton & Progress Schema",
-  "stage": "M0 -> M1",
+  "stage": "M1 (3/4 gates)",
   "brand": "ReXS",
-  "summary": "Bootstrapped the standalone clean-room ReXS workspace from scratch with automated provenance and GPL license enforcement, implemented the 4-crate M1 Rust skeleton, configured private GitHub + auto-mirrored private GitLab CI, aligned telemetry metrics with the shared OrviaKnowledge schema, and added a synthetic 120-tick adaptive VRAM trace plus local-only progress tracker preview.",
+  "summary": "Bootstrapped the standalone clean-room ReXS workspace from scratch (M0 5/5 complete), then implemented M1's lossless 5-domain FlightRecorder (rows_lost == 0, JSONL + OrviaKnowledge v0.1 export), PE32+ base relocations + static TLS (M1-G2), eager .pdata AMD-ISA decoder/rewriter + read-only rexs-inspect CLI (M1-G3), and wired the live Subsystem Flight Recorder Monitor into the local Telemetry & Tracing dashboard.",
   "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"],
   "commits": [
     {
@@ -58,6 +58,30 @@
       "title": "Aligned benchmark/trace metrics with OrviaKnowledge schema & built local-only preview",
       "detail": "Aligned trace metric names/units (peak_vram_mib, min_headroom_mib, pressure_0_1, p95_frametime_ms, p99_frametime_ms) with OrviaKnowledge knowledge-record.schema.json, added xtask devlog-check, and created local-only site/ tracker.",
       "artifact": "progress/traces/m0-adaptive-vram-trace.json"
+    },
+    {
+      "subsystem": "Core",
+      "title": "Lossless 5-domain FlightRecorder & OrviaKnowledge v0.1 exporter",
+      "detail": "Implemented thread-safe FlightRecorder enforcing rows_lost == 0 across Loader/CPU, 5-class Memory/DMA, RHI/Pacing, HLE/Health, and Provenance, exporting flight_log.jsonl, compact summary JSON, and path-sanitized OrviaKnowledge v0.1 records.",
+      "artifact": "crates/rexs-core/src/telemetry.rs"
+    },
+    {
+      "subsystem": "Loader",
+      "title": "M1-G2: PE32+ base relocations (.reloc) & static TLS slot allocator",
+      "detail": "Implemented clean-room DataDirectory[5] parser/applier (ABSOLUTE, HIGHLOW with i32 overflow check, DIR64) and DataDirectory[9] IMAGE_TLS_DIRECTORY64 template extractor, callback list parser, and multi-thread TlsSlotManager.",
+      "artifact": "crates/rexs-loader/src/reloc.rs"
+    },
+    {
+      "subsystem": "Loader",
+      "title": "M1-G3: Eager .pdata AMD-ISA scanner/rewriter & rexs-inspect CLI",
+      "detail": "Implemented clean-room .pdata RUNTIME_FUNCTION walker, x86-64 instruction length/opcode decoder, eager clzero/extrq/insertq/monitorx/mwaitx rewriter with bit-exact software emulators, and read-only rexs-inspect audit CLI.",
+      "artifact": "crates/rexs-loader/src/pdata_isa.rs"
+    },
+    {
+      "subsystem": "Bench",
+      "title": "M1 synthetic flight telemetry trace & Tracing dashboard monitor",
+      "detail": "Added m1_flight_telemetry generator producing progress/traces/m1-loader-isa-telemetry.json, OrviaKnowledge export validator in rexs-bench, and Subsystem Flight Recorder Monitor panel in site/#tracing.",
+      "artifact": "progress/traces/m1-loader-isa-telemetry.json"
     }
   ],
   "verified": [
@@ -83,13 +107,11 @@
     }
   ],
   "open_blockers": [
-    "Hardware Vulkan 1.3/1.4 and D3D12 device backends are trait/capability prototypes only (M2); real hardware FPS and frametime metrics remain Not yet measured.",
-    "Static TLS relocation and eager .pdata AMD-ISA rewriter (clzero, insertq, extrq, wait) are not yet implemented (M1 target).",
-    "Remote GitHub Actions windows-latest + ubuntu-latest runner logs not yet inspected after initial push."
+    "Minimal Win64 HLE shims reaching first GPU device/queue init remain open for M1-G4.",
+    "Hardware Vulkan 1.3/1.4 and D3D12 device backends are trait/capability prototypes only (M2); real hardware FPS and frametime metrics remain Not yet measured."
   ],
   "next_day_focus": [
-    "Implement PE32+ base relocation walker and static TLS directory mapping in rexs-loader (M1-G2).",
-    "Build clean-room .pdata RUNTIME_FUNCTION parser and AMD-ISA instruction decoder/rewriter unit tests (M1-G3).",
-    "Review local Progress Tracker layout and telemetry views before any future public release."
+    "Implement minimal Win64 HLE API shims for M1-G4 reaching first GPU device/queue init with rows_lost == 0.",
+    "Begin M2-G2 live Vulkan 1.3/1.4 + D3D12 reference oracle backend bring-up and 2-level 64 KiB VA page table."
   ]
 }

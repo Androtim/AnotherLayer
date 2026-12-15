@@ -792,9 +792,130 @@ code {
   touch-action: pan-y;
 }
 
+/* Subsystem Flight Recorder Monitor */
+.flight-meta-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.flight-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.flight-card {
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 12px;
+  min-width: 0;
+}
+
+.flight-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 8px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.flight-card-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.flight-kv-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.flight-kv-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  line-height: 1.4;
+  border-bottom: 1px solid rgba(35, 40, 48, 0.45);
+  padding-bottom: 4px;
+}
+
+.flight-kv-row:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.flight-kv-k {
+  color: var(--text-secondary);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.flight-kv-v {
+  color: var(--text-primary);
+  text-align: right;
+  white-space: nowrap;
+}
+
+.flight-subtable {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 8px;
+  font-size: 11.5px;
+  table-layout: auto;
+}
+
+.flight-subtable td:first-child {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.flight-subtable th,
+.flight-subtable td {
+  padding: 4px 6px;
+  border-top: 1px solid var(--border);
+  text-align: left;
+}
+
+.flight-subtable th {
+  color: var(--text-muted);
+  font-weight: 600;
+  text-transform: uppercase;
+  font-size: 10.5px;
+}
+
+.flight-subtable td.num,
+.flight-subtable th.num {
+  text-align: right;
+}
+
+.flight-events-wrap {
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.flight-events-table {
+  font-size: 12px;
+}
+
 /* Tables */
 .table-scroll {
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
   overflow-x: auto;
 }
 
@@ -926,7 +1047,8 @@ code {
   .summary-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
-  .arch-grid {
+  .arch-grid,
+  .flight-grid {
     grid-template-columns: 1fr;
   }
 }
@@ -954,6 +1076,15 @@ code {
   .nav-tab {
     font-size: 12px;
     padding: 5px 8px;
+  }
+  .meta-tag {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .section-bar > div,
+  .panel-header > div {
+    min-width: 0;
+    max-width: 100%;
   }
   .ledger-strip {
     grid-template-columns: 1fr;
@@ -990,7 +1121,20 @@ code {
     grid-template-columns: 1fr;
     gap: 5px;
   }
-  .summary-grid {
+  .summary-grid,
+  .readout-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .flight-kv-row {
+    flex-direction: column;
+    gap: 2px;
+  }
+  .flight-kv-v {
+    text-align: left;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .flight-subtable {
+    font-size: 10.5px;
   }
 }

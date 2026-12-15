@@ -1,0 +1,359 @@
+//! Clean-room PE32+ Static TLS Directory (`DataDirectory[9]`, `IMAGE_TLS_DIRECTORY64`)
+//! parser, template extractor, and per-thread TLS slot initializer.
+// Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-tls-section
+
+use crate::{read_u32, read_u64, Pe64Image, IMAGE_DIRECTORY_ENTRY_TLS};
+use rexs_core::{FlightRecorder, RexsError};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+const TLS_DIRECTORY64_SIZE: usize = 40;
+const MAX_TLS_TEMPLATE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TLS_CALLBACKS: usize = 1024;
+
+/// Parsed `IMAGE_TLS_DIRECTORY64` structure from PE32+ `DataDirectory[9]`.
+// Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#tls-directory-64-bit-pe32
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageTlsDirectory64 {
+    pub start_address_of_raw_data: u64,
+    pub end_address_of_raw_data: u64,
+    pub address_of_index: u64,
+    pub address_of_callbacks: u64,
+    pub size_of_zero_fill: u32,
+    pub characteristics: u32,
+}
+
+impl ImageTlsDirectory64 {
+    /// Returns the alignment in bytes encoded in bits `[23:20]` of `Characteristics`
+    /// (`IMAGE_SCN_ALIGN_*`), defaulting to 16-byte alignment when unspecified.
+    #[must_use]
+    pub const fn alignment_bytes(&self) -> usize {
+        let code = (self.characteristics >> 20) & 0x0F;
+        if code == 0 || code > 14 {
+            16
+        } else {
+            1usize << (code - 1)
+        }
+    }
+}
+
+/// Extracted static TLS initialization blueprint for a parsed PE32+ image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticTlsPlan {
+    pub directory: ImageTlsDirectory64,
+    pub template_data: Vec<u8>,
+    pub zero_fill_bytes: u32,
+    pub index_rva: Option<u32>,
+    pub callback_vas: Vec<u64>,
+    pub callback_rvas: Vec<u32>,
+}
+
+impl StaticTlsPlan {
+    /// Total byte size of one thread's TLS slot (`template_data.len() + zero_fill_bytes`).
+    #[must_use]
+    pub fn total_slot_bytes(&self) -> usize {
+        self.template_data
+            .len()
+            .saturating_add(self.zero_fill_bytes as usize)
+    }
+
+    /// Materializes a fresh per-thread TLS block initialized with `template_data`
+    /// followed by `zero_fill_bytes` zeroes.
+    #[must_use]
+    pub fn materialize_thread_slot(&self) -> Vec<u8> {
+        let mut slot = Vec::with_capacity(self.total_slot_bytes());
+        slot.extend_from_slice(&self.template_data);
+        slot.resize(self.total_slot_bytes(), 0);
+        slot
+    }
+}
+
+/// Clean-room thread-local slot allocator managing sequential TLS indices.
+#[derive(Debug)]
+pub struct TlsSlotManager {
+    plan: StaticTlsPlan,
+    tls_index: u32,
+    allocated_slots: AtomicU32,
+}
+
+impl TlsSlotManager {
+    /// Creates a new manager with the assigned 0-based TLS index for this module.
+    #[must_use]
+    pub const fn new(plan: StaticTlsPlan, tls_index: u32) -> Self {
+        Self {
+            plan,
+            tls_index,
+            allocated_slots: AtomicU32::new(0),
+        }
+    }
+
+    /// Writes `tls_index` into `AddressOfIndex` inside a mapped `SizeOfImage` buffer.
+    pub fn install_index_in_image(&self, mapped_image: &mut [u8]) -> Result<(), RexsError> {
+        let Some(rva) = self.plan.index_rva else {
+            return Ok(());
+        };
+        let off = rva as usize;
+        let slice = mapped_image.get_mut(off..off + 4).ok_or_else(|| {
+            RexsError::parse(
+                "pe64::tls",
+                format!("TLS AddressOfIndex RVA 0x{rva:08x} out of mapped image bounds"),
+            )
+        })?;
+        slice.copy_from_slice(&self.tls_index.to_le_bytes());
+        Ok(())
+    }
+
+    /// Allocates and initializes a thread's static TLS slot (`template_data` + zero-fill).
+    #[must_use]
+    pub fn allocate_thread_slot(&self) -> Vec<u8> {
+        self.allocated_slots.fetch_add(1, Ordering::Relaxed);
+        self.plan.materialize_thread_slot()
+    }
+
+    /// Number of per-thread TLS slots created so far.
+    #[must_use]
+    pub fn allocated_slot_count(&self) -> u32 {
+        self.allocated_slots.load(Ordering::Relaxed)
+    }
+
+    /// Returns the assigned TLS module index.
+    #[must_use]
+    pub const fn tls_index(&self) -> u32 {
+        self.tls_index
+    }
+}
+
+/// Parses `DataDirectory[9]` (`IMAGE_DIRECTORY_ENTRY_TLS`) if present and extracts
+/// the static TLS initialization template and callback table.
+pub fn parse_static_tls(
+    bytes: &[u8],
+    pe: &Pe64Image,
+    recorder: Option<&FlightRecorder>,
+) -> Result<Option<StaticTlsPlan>, RexsError> {
+    let Some(dir) = pe
+        .optional
+        .data_directories
+        .get(IMAGE_DIRECTORY_ENTRY_TLS)
+        .copied()
+        .filter(|d| d.is_present())
+    else {
+        return Ok(None);
+    };
+
+    if (dir.size as usize) < TLS_DIRECTORY64_SIZE {
+        return Err(RexsError::parse(
+            "pe64::tls",
+            format!(
+                "TLS directory size {} smaller than 40-byte IMAGE_TLS_DIRECTORY64",
+                dir.size
+            ),
+        ));
+    }
+
+    let off = pe.rva_to_file_offset(dir.virtual_address).ok_or_else(|| {
+        RexsError::parse(
+            "pe64::tls",
+            format!("TLS directory RVA 0x{:08x} unmapped", dir.virtual_address),
+        )
+    })?;
+
+    if off.saturating_add(TLS_DIRECTORY64_SIZE) > bytes.len() {
+        return Err(RexsError::parse(
+            "pe64::tls",
+            "IMAGE_TLS_DIRECTORY64 extends past end of buffer",
+        ));
+    }
+
+    let directory = ImageTlsDirectory64 {
+        start_address_of_raw_data: read_u64(bytes, off)?,
+        end_address_of_raw_data: read_u64(bytes, off + 8)?,
+        address_of_index: read_u64(bytes, off + 16)?,
+        address_of_callbacks: read_u64(bytes, off + 24)?,
+        size_of_zero_fill: read_u32(bytes, off + 32)?,
+        characteristics: read_u32(bytes, off + 36)?,
+    };
+
+    let image_base = pe.optional.image_base;
+    let image_size = pe.optional.size_of_image;
+
+    let template_data = if directory.start_address_of_raw_data == 0
+        && directory.end_address_of_raw_data == 0
+    {
+        Vec::new()
+    } else {
+        if directory.end_address_of_raw_data < directory.start_address_of_raw_data {
+            return Err(RexsError::parse(
+                "pe64::tls",
+                "TLS EndAddressOfRawData precedes StartAddressOfRawData",
+            ));
+        }
+        let template_len_u64 = directory
+            .end_address_of_raw_data
+            .saturating_sub(directory.start_address_of_raw_data);
+        let template_len = usize::try_from(template_len_u64)
+            .map_err(|_| RexsError::parse("pe64::tls", "TLS raw template size overflows usize"))?;
+        if template_len > MAX_TLS_TEMPLATE_BYTES {
+            return Err(RexsError::parse(
+                "pe64::tls",
+                format!("TLS raw template size {template_len} exceeds 16 MiB safety cap"),
+            ));
+        }
+        if template_len == 0 {
+            Vec::new()
+        } else {
+            let start_rva = va_to_rva(directory.start_address_of_raw_data, image_base, image_size)?;
+            let start_off = pe.rva_to_file_offset(start_rva).ok_or_else(|| {
+                RexsError::parse(
+                    "pe64::tls",
+                    format!("TLS raw template start RVA 0x{start_rva:08x} unmapped"),
+                )
+            })?;
+            let end_off = start_off.checked_add(template_len).ok_or_else(|| {
+                RexsError::parse("pe64::tls", "TLS raw template file offset overflow")
+            })?;
+            let slice = bytes.get(start_off..end_off).ok_or_else(|| {
+                RexsError::parse("pe64::tls", "TLS raw template extends past end of buffer")
+            })?;
+            slice.to_vec()
+        }
+    };
+
+    let index_rva = if directory.address_of_index == 0 {
+        None
+    } else {
+        Some(va_to_rva(
+            directory.address_of_index,
+            image_base,
+            image_size,
+        )?)
+    };
+
+    let mut callback_vas = Vec::new();
+    let mut callback_rvas = Vec::new();
+    if directory.address_of_callbacks != 0 {
+        let cb_table_rva = va_to_rva(directory.address_of_callbacks, image_base, image_size)?;
+        let mut cb_off = pe.rva_to_file_offset(cb_table_rva).ok_or_else(|| {
+            RexsError::parse(
+                "pe64::tls",
+                format!("TLS callback table RVA 0x{cb_table_rva:08x} unmapped"),
+            )
+        })?;
+        for _ in 0..MAX_TLS_CALLBACKS {
+            let cb_va = read_u64(bytes, cb_off)?;
+            if cb_va == 0 {
+                break;
+            }
+            let cb_rva = va_to_rva(cb_va, image_base, image_size)?;
+            callback_vas.push(cb_va);
+            callback_rvas.push(cb_rva);
+            cb_off += 8;
+        }
+    }
+
+    let plan = StaticTlsPlan {
+        directory,
+        template_data,
+        zero_fill_bytes: directory.size_of_zero_fill,
+        index_rva,
+        callback_vas,
+        callback_rvas,
+    };
+
+    if let Some(rec) = recorder {
+        rec.record_static_tls(
+            plan.template_data.len() as u64,
+            u64::from(plan.zero_fill_bytes),
+            plan.callback_rvas.len() as u64,
+        );
+    }
+
+    Ok(Some(plan))
+}
+
+fn va_to_rva(va: u64, image_base: u64, size_of_image: u32) -> Result<u32, RexsError> {
+    let delta = va.checked_sub(image_base).ok_or_else(|| {
+        RexsError::parse(
+            "pe64::tls",
+            format!("TLS VA 0x{va:016x} below ImageBase 0x{image_base:016x}"),
+        )
+    })?;
+    let rva = u32::try_from(delta).map_err(|_| {
+        RexsError::parse(
+            "pe64::tls",
+            format!("TLS VA 0x{va:016x} exceeds 32-bit RVA"),
+        )
+    })?;
+    if rva >= size_of_image {
+        return Err(RexsError::parse(
+            "pe64::tls",
+            format!("TLS RVA 0x{rva:08x} exceeds SizeOfImage 0x{size_of_image:08x}"),
+        ));
+    }
+    Ok(rva)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{build_synthetic_pe64_with_extras, write_u64};
+    use rexs_core::{HostCpuFeatures, ProvenanceMetadata, RunKind};
+
+    #[test]
+    fn parses_static_tls_template_callbacks_and_initializes_thread_slots() {
+        let bytes = build_synthetic_pe64_with_extras();
+        let pe = Pe64Image::parse(&bytes).unwrap();
+        let rec = FlightRecorder::new(ProvenanceMetadata::new(
+            "tls-test",
+            "ReXS",
+            "dev",
+            HostCpuFeatures::default(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+
+        let plan = parse_static_tls(&bytes, &pe, Some(&rec))
+            .expect("TLS parses cleanly")
+            .expect("TLS directory is present");
+
+        assert_eq!(plan.template_data, b"REXS_TLS_INIT\0\0\0");
+        assert_eq!(plan.zero_fill_bytes, 32);
+        assert_eq!(plan.total_slot_bytes(), 48);
+        assert_eq!(plan.callback_rvas, vec![0x1010, 0x1020]);
+        assert_eq!(plan.index_rva, Some(0x2140));
+        assert_eq!(plan.directory.alignment_bytes(), 16);
+
+        let mgr = TlsSlotManager::new(plan, 7);
+        let mut mapped = vec![0u8; pe.optional.size_of_image as usize];
+        mgr.install_index_in_image(&mut mapped).unwrap();
+        let idx_val = u32::from_le_bytes(mapped[0x2140..0x2144].try_into().unwrap());
+        assert_eq!(idx_val, 7);
+
+        let slot_a = mgr.allocate_thread_slot();
+        let slot_b = mgr.allocate_thread_slot();
+        assert_eq!(slot_a.len(), 48);
+        assert_eq!(&slot_a[..16], b"REXS_TLS_INIT\0\0\0");
+        assert!(slot_a[16..].iter().all(|&b| b == 0));
+        assert_eq!(slot_a, slot_b);
+        assert_eq!(mgr.allocated_slot_count(), 2);
+
+        let snap = rec.snapshot(8);
+        assert_eq!(snap.loader.static_tls_template_bytes, 16);
+        assert_eq!(snap.loader.static_tls_zero_fill_bytes, 32);
+        assert_eq!(snap.loader.static_tls_callbacks_count, 2);
+    }
+
+    #[test]
+    fn rejects_inverted_tls_template_range() {
+        let mut bytes = build_synthetic_pe64_with_extras();
+        let pe = Pe64Image::parse(&bytes).unwrap();
+        let tls_dir = pe
+            .optional
+            .data_directories
+            .get(IMAGE_DIRECTORY_ENTRY_TLS)
+            .unwrap();
+        let off = pe.rva_to_file_offset(tls_dir.virtual_address).unwrap();
+        // Set end_address_of_raw_data < start_address_of_raw_data
+        let start_va = read_u64(&bytes, off).unwrap();
+        write_u64(&mut bytes, off + 8, start_va - 4);
+        assert!(parse_static_tls(&bytes, &pe, None).is_err());
+    }
+}
