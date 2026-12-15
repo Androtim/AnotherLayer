@@ -1,19 +1,27 @@
 //! Generates `progress/traces/m1-loader-isa-telemetry.json` from a deterministic
 //! synthetic M1 harness exercising `rexs-loader` (M1-G2 reloc + static TLS,
-//! M1-G3 `.pdata` AMD-ISA rewriter), `rexs-rhi` (`AdaptiveVramController`), and
-//! `rexs-core` (`FlightRecorder` across all 5 lossless telemetry domains).
+//! M1-G3 `.pdata` AMD-ISA rewriter), `rexs-hle` (M1-G4 import coverage audit &
+//! Win64/GDK HLE boot dispatch reaching `rexs-rhi` device/queue init),
+//! `rexs-rhi` (`AdaptiveVramController` + `GraphicsDevice`), and `rexs-core`
+//! (`FlightRecorder` across all 5 lossless telemetry domains).
 
 use rexs_bench::export_flight_bundle;
 use rexs_core::{
     FlightRecorder, HleCallDisposition, HostCpuFeatures, ProvenanceMetadata, RunKind,
     TelemetryMemoryClass,
 };
+use rexs_hle::{
+    audit_imports, DStorageSourceType, HleCallArgs, HleCallValue, HleDispatchTable,
+    HleRuntimeConfig, HleRuntimeContext, SimulatedRhiDevice,
+};
 use rexs_loader::{
     run_m1_loader_pipeline, IMAGE_DIRECTORY_ENTRY_BASERELOC, IMAGE_DIRECTORY_ENTRY_EXCEPTION,
     IMAGE_DIRECTORY_ENTRY_IMPORT, IMAGE_DIRECTORY_ENTRY_TLS, IMAGE_DOS_SIGNATURE,
     IMAGE_FILE_MACHINE_AMD64, IMAGE_NT_OPTIONAL_HDR64_MAGIC, IMAGE_NT_SIGNATURE,
 };
-use rexs_rhi::{AdaptiveBudgetConfig, AdaptiveVramController, MemoryBudgetSnapshot};
+use rexs_rhi::{
+    AdaptiveBudgetConfig, AdaptiveVramController, CommandQueueKind, MemoryBudgetSnapshot,
+};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -31,7 +39,7 @@ fn put_u64(buf: &mut [u8], off: usize, v: u64) {
 }
 
 fn build_synthetic_m1_pe64() -> Vec<u8> {
-    let mut img = vec![0u8; 0xC00];
+    let mut img = vec![0u8; 0x1000];
     put_u16(&mut img, 0, IMAGE_DOS_SIGNATURE);
     let e_lfanew = 0x80usize;
     put_u32(&mut img, 0x3C, e_lfanew as u32);
@@ -65,7 +73,7 @@ fn build_synthetic_m1_pe64() -> Vec<u8> {
     put_u32(
         &mut img,
         dir_base + IMAGE_DIRECTORY_ENTRY_IMPORT * 8 + 4,
-        40,
+        120,
     );
     put_u32(
         &mut img,
@@ -87,7 +95,7 @@ fn build_synthetic_m1_pe64() -> Vec<u8> {
         dir_base + IMAGE_DIRECTORY_ENTRY_BASERELOC * 8 + 4,
         16,
     );
-    put_u32(&mut img, dir_base + IMAGE_DIRECTORY_ENTRY_TLS * 8, 0x2100);
+    put_u32(&mut img, dir_base + IMAGE_DIRECTORY_ENTRY_TLS * 8, 0x2400);
     put_u32(&mut img, dir_base + IMAGE_DIRECTORY_ENTRY_TLS * 8 + 4, 40);
 
     let sec_base = opt_off + 240;
@@ -100,9 +108,9 @@ fn build_synthetic_m1_pe64() -> Vec<u8> {
             0x400u32,
             0x6000_0020u32,
         ),
-        (*b".rdata\0\0", 0x200, 0x2000, 0x200, 0x600, 0x4000_0040),
-        (*b".pdata\0\0", 0x018, 0x3000, 0x200, 0x800, 0x4000_0040),
-        (*b".reloc\0\0", 0x010, 0x4000, 0x200, 0xA00, 0x4200_0040),
+        (*b".rdata\0\0", 0x600, 0x2000, 0x600, 0x600, 0x4000_0040),
+        (*b".pdata\0\0", 0x018, 0x3000, 0x200, 0xC00, 0x4000_0040),
+        (*b".reloc\0\0", 0x010, 0x4000, 0x200, 0xE00, 0x4200_0040),
     ];
     for (i, (name, vsize, va, rsize, ptr, chars)) in sections.iter().enumerate() {
         let off = sec_base + i * 40;
@@ -131,35 +139,79 @@ fn build_synthetic_m1_pe64() -> Vec<u8> {
     let fn1 = [0x0F, 0x01, 0xFA, 0x0F, 0x01, 0xFB, 0xC3];
     img[0x460..0x460 + fn1.len()].copy_from_slice(&fn1);
 
-    put_u32(&mut img, 0x600, 0x2040);
-    put_u32(&mut img, 0x600 + 12, 0x2060);
-    put_u32(&mut img, 0x600 + 16, 0x2070);
-    put_u64(&mut img, 0x640, 0x2080);
-    img[0x660..0x66D].copy_from_slice(b"KERNEL32.dll\0");
-    put_u16(&mut img, 0x680, 1);
-    img[0x682..0x68A].copy_from_slice(b"TlsAlloc");
+    let dlls: [(&str, &[&str]); 5] = [
+        (
+            "api-ms-win-core-heap-l1-1-0.dll",
+            &["GetProcessHeap", "HeapAlloc"],
+        ),
+        (
+            "xgameruntime.dll",
+            &[
+                "XSystemGetDeviceType",
+                "XMemAlloc",
+                "XTaskQueueCreate",
+                "XAsyncBegin",
+                "XUserGetState",
+            ],
+        ),
+        ("dxgi.dll", &["CreateDXGIFactory2"]),
+        ("d3d12.dll", &["D3D12CreateDevice"]),
+        ("dstorage.dll", &["DStorageGetFactory"]),
+    ];
 
-    put_u64(&mut img, 0x700, 0x0000_0001_4000_2150);
-    put_u64(&mut img, 0x708, 0x0000_0001_4000_2160);
-    put_u64(&mut img, 0x710, 0x0000_0001_4000_2140);
-    put_u64(&mut img, 0x718, 0x0000_0001_4000_2170);
-    put_u32(&mut img, 0x720, 64);
-    put_u32(&mut img, 0x724, 0x0050_0000);
-    img[0x750..0x760].copy_from_slice(b"REXS_TLS_INIT\0\0\0");
-    put_u64(&mut img, 0x770, 0x0000_0001_4000_1010);
-    put_u64(&mut img, 0x778, 0x0000_0001_4000_1020);
+    let mut thunk_cursor = 0x680usize;
+    let mut str_cursor = 0x800usize;
+    for (idx, (dll, syms)) in dlls.iter().enumerate() {
+        let desc_off = 0x600 + idx * 20;
+        let ilt_raw = thunk_cursor;
+        let ilt_rva = (ilt_raw - 0x600 + 0x2000) as u32;
 
-    put_u32(&mut img, 0x800, 0x1000);
-    put_u32(&mut img, 0x804, 0x101B);
-    put_u32(&mut img, 0x808, 0x21A0);
-    put_u32(&mut img, 0x80C, 0x1060);
-    put_u32(&mut img, 0x810, 0x1067);
-    put_u32(&mut img, 0x814, 0x21B0);
+        let dll_name_raw = str_cursor;
+        let dll_name_rva = (dll_name_raw - 0x600 + 0x2000) as u32;
+        img[str_cursor..str_cursor + dll.len()].copy_from_slice(dll.as_bytes());
+        str_cursor += dll.len() + 1;
 
-    put_u32(&mut img, 0xA00, 0x1000);
-    put_u32(&mut img, 0xA04, 16);
-    put_u16(&mut img, 0xA08, (10u16 << 12) | 0x040);
-    put_u16(&mut img, 0xA0A, (3u16 << 12) | 0x050);
+        for (s_i, sym) in syms.iter().enumerate() {
+            let hint_name_raw = str_cursor;
+            let hint_name_rva = (hint_name_raw - 0x600 + 0x2000) as u64;
+            put_u16(&mut img, hint_name_raw, (s_i + 1) as u16);
+            img[hint_name_raw + 2..hint_name_raw + 2 + sym.len()].copy_from_slice(sym.as_bytes());
+            str_cursor += 2 + sym.len() + 1;
+            if str_cursor % 2 != 0 {
+                str_cursor += 1;
+            }
+            put_u64(&mut img, thunk_cursor, hint_name_rva);
+            thunk_cursor += 8;
+        }
+        put_u64(&mut img, thunk_cursor, 0);
+        thunk_cursor += 8;
+
+        put_u32(&mut img, desc_off, ilt_rva);
+        put_u32(&mut img, desc_off + 12, dll_name_rva);
+        put_u32(&mut img, desc_off + 16, ilt_rva);
+    }
+
+    put_u64(&mut img, 0xA00, 0x0000_0001_4000_2450);
+    put_u64(&mut img, 0xA08, 0x0000_0001_4000_2460);
+    put_u64(&mut img, 0xA10, 0x0000_0001_4000_2440);
+    put_u64(&mut img, 0xA18, 0x0000_0001_4000_2470);
+    put_u32(&mut img, 0xA20, 64);
+    put_u32(&mut img, 0xA24, 0x0050_0000);
+    img[0xA50..0xA60].copy_from_slice(b"REXS_TLS_INIT\0\0\0");
+    put_u64(&mut img, 0xA70, 0x0000_0001_4000_1010);
+    put_u64(&mut img, 0xA78, 0);
+
+    put_u32(&mut img, 0xC00, 0x1000);
+    put_u32(&mut img, 0xC04, 0x101B);
+    put_u32(&mut img, 0xC08, 0x24A0);
+    put_u32(&mut img, 0xC0C, 0x1060);
+    put_u32(&mut img, 0xC10, 0x1067);
+    put_u32(&mut img, 0xC14, 0x24B0);
+
+    put_u32(&mut img, 0xE00, 0x1000);
+    put_u32(&mut img, 0xE04, 16);
+    put_u16(&mut img, 0xE08, (10u16 << 12) | 0x040);
+    put_u16(&mut img, 0xE0A, (3u16 << 12) | 0x050);
 
     img
 }
@@ -168,7 +220,7 @@ pub fn generate_m1_flight_recorder() -> FlightRecorder {
     let provenance = ProvenanceMetadata::new(
         "m1-loader-isa-telemetry",
         "ReXS",
-        "m1-g2-g3-synthetic",
+        "m1-g4-synthetic",
         HostCpuFeatures {
             sse4_2: true,
             avx: true,
@@ -180,16 +232,175 @@ pub fn generate_m1_flight_recorder() -> FlightRecorder {
         false,
         RunKind::SyntheticUnitHarness,
     );
-    let rec = FlightRecorder::new(provenance);
+    let mut rec = FlightRecorder::new(provenance);
 
     let pe_bytes = build_synthetic_m1_pe64();
-    let _ = run_m1_loader_pipeline(
+    let (pe, _mapped, _audit) = run_m1_loader_pipeline(
         &pe_bytes,
         Some(0x0000_0001_4010_0000),
         Some(0x1100),
         Some(&rec),
     )
     .expect("synthetic M1 loader pipeline succeeds");
+
+    // Audit PE64 imports & exercise M1-G4 Win64/GDK HLE boot dispatch -> RHI device/queue init
+    let _import_audit = audit_imports(&pe, &mut rec);
+    let mut hle_ctx = HleRuntimeContext::new(HleRuntimeConfig::default()).expect("HLE context");
+    let mut rhi_dev =
+        SimulatedRhiDevice::vulkan_baseline("Mock Vulkan 1.3 Adapter", 7680 * 1024 * 1024);
+
+    let _ = HleDispatchTable::dispatch(
+        &mut hle_ctx,
+        Some(&mut rhi_dev),
+        "xgameruntime.dll",
+        "XSystemGetDeviceType",
+        HleCallArgs::None,
+        &rec,
+    )
+    .expect("XSystemGetDeviceType");
+
+    let HleCallValue::TaskQueue(tq) = HleDispatchTable::dispatch(
+        &mut hle_ctx,
+        None,
+        "xgameruntime.dll",
+        "XTaskQueueCreate",
+        HleCallArgs::None,
+        &rec,
+    )
+    .expect("XTaskQueueCreate")
+    .value
+    else {
+        panic!("expected TaskQueue");
+    };
+
+    let _ = HleDispatchTable::dispatch(
+        &mut hle_ctx,
+        None,
+        "xgameruntime.dll",
+        "XAsyncBegin",
+        HleCallArgs::AsyncBegin {
+            queue: tq,
+            label: "m1_boot".to_owned(),
+            payload: vec![1, 0, 0, 0],
+        },
+        &rec,
+    )
+    .expect("XAsyncBegin");
+
+    let _ = HleDispatchTable::dispatch(
+        &mut hle_ctx,
+        Some(&mut rhi_dev),
+        "dxgi.dll",
+        "CreateDXGIFactory2",
+        HleCallArgs::None,
+        &rec,
+    )
+    .expect("CreateDXGIFactory2");
+
+    let HleCallValue::D3D12Device(d3d_dev) = HleDispatchTable::dispatch(
+        &mut hle_ctx,
+        Some(&mut rhi_dev),
+        "d3d12.dll",
+        "D3D12CreateDevice",
+        HleCallArgs::None,
+        &rec,
+    )
+    .expect("D3D12CreateDevice")
+    .value
+    else {
+        panic!("expected D3D12Device");
+    };
+
+    let HleCallValue::D3D12Queue(direct_q) = HleDispatchTable::dispatch(
+        &mut hle_ctx,
+        Some(&mut rhi_dev),
+        "d3d12.dll",
+        "D3D12CreateCommandQueue",
+        HleCallArgs::D3D12CreateQueue {
+            device: d3d_dev,
+            kind: CommandQueueKind::Direct,
+            priority: 0,
+            label: "m1_direct_queue".to_owned(),
+        },
+        &rec,
+    )
+    .expect("D3D12CreateCommandQueue")
+    .value
+    else {
+        panic!("expected D3D12Queue");
+    };
+
+    let HleCallValue::Fence(fence) = HleDispatchTable::dispatch(
+        &mut hle_ctx,
+        Some(&mut rhi_dev),
+        "d3d12.dll",
+        "D3D12CreateFence",
+        HleCallArgs::D3D12CreateFence {
+            device: d3d_dev,
+            initial_value: 0,
+        },
+        &rec,
+    )
+    .expect("D3D12CreateFence")
+    .value
+    else {
+        panic!("expected Fence");
+    };
+
+    let HleCallValue::DStorageFactory(ds_factory) = HleDispatchTable::dispatch(
+        &mut hle_ctx,
+        None,
+        "dstorage.dll",
+        "DStorageGetFactory",
+        HleCallArgs::None,
+        &rec,
+    )
+    .expect("DStorageGetFactory")
+    .value
+    else {
+        panic!("expected DStorageFactory");
+    };
+
+    let _ = HleDispatchTable::dispatch(
+        &mut hle_ctx,
+        Some(&mut rhi_dev),
+        "dstorage.dll",
+        "DStorageCreateQueue",
+        HleCallArgs::DStorageCreateQueue {
+            factory: ds_factory,
+            source_type: DStorageSourceType::File,
+            capacity: 64,
+        },
+        &rec,
+    )
+    .expect("DStorageCreateQueue");
+
+    let _ = HleDispatchTable::dispatch(
+        &mut hle_ctx,
+        None,
+        "xgameruntime.dll",
+        "XTaskQueueDispatch",
+        HleCallArgs::TaskQueueDispatch {
+            queue: tq,
+            max_items: 8,
+        },
+        &rec,
+    )
+    .expect("XTaskQueueDispatch");
+
+    let _ = HleDispatchTable::dispatch(
+        &mut hle_ctx,
+        Some(&mut rhi_dev),
+        "d3d12.dll",
+        "D3D12SignalFence",
+        HleCallArgs::D3D12SignalFence {
+            queue: direct_q,
+            fence,
+            value: 1,
+        },
+        &rec,
+    )
+    .expect("D3D12SignalFence");
 
     // Populate 5-class Memory & DMA synthetic harness telemetry
     let mib = 1024 * 1024u64;
@@ -200,7 +411,7 @@ pub fn generate_m1_flight_recorder() -> FlightRecorder {
     rec.record_memory_alloc(TelemetryMemoryClass::TransientAliased, 192 * mib);
     rec.record_memory_free(TelemetryMemoryClass::Upload, 64 * mib);
     rec.record_memory_free(TelemetryMemoryClass::TransientAliased, 96 * mib);
-    rec.record_dma_transfer(512 * mib, 4 * mib, 1 == 0);
+    rec.record_dma_transfer(512 * mib, 4 * mib, false);
     rec.record_pool_reuse(256, 256 * 61_440, 84, 6);
 
     let mut ctrl = AdaptiveVramController::new(AdaptiveBudgetConfig::default())
@@ -230,7 +441,7 @@ pub fn generate_m1_flight_recorder() -> FlightRecorder {
     rec.record_pso_activity(12, 108, 12);
     rec.record_swapchain_resize(3840, 2160);
 
-    // Populate minimal Win64 HLE & health telemetry
+    // Record additional Win64 HLE calls
     for _ in 0..12 {
         rec.record_hle_call("KERNEL32.dll", "VirtualAlloc", HleCallDisposition::Handled);
     }

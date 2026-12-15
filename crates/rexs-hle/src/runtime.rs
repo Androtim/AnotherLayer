@@ -1,0 +1,1535 @@
+//! Clean-room stateful HLE runtime context, core Win64/GDK shims,
+//! RHI device/queue bootstrap bridge, and dynamic dispatch table.
+// Spec: https://learn.microsoft.com/en-us/gaming/gdk/_content/gc/reference/system/xmem/xmem
+// Spec: https://learn.microsoft.com/en-us/gaming/gdk/_content/gc/reference/system/xsystem/xsystem
+// Spec: https://learn.microsoft.com/en-us/gaming/gdk/_content/gc/reference/system/xasync/xasync
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-d3d12createdevice
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/dstorage/nf-dstorage-dstoragegetfactory
+
+use crate::resolver::{classify_import, ImportResolution};
+use rexs_core::{
+    ErrorKind, FlightRecorder, HleCallDisposition, HostCpuFeatures, RexsError, SubsystemDomain,
+    TelemetryMemoryClass, TelemetryValue,
+};
+use rexs_loader::ImportSymbol;
+use rexs_rhi::{
+    AdaptiveBudgetConfig, AdaptiveVramController, BackendKind, CommandQueueDesc,
+    CommandQueueHandle, CommandQueueKind, D3D12Capabilities, FenceHandle, GraphicsDevice,
+    MemoryBudgetSnapshot, RhiCapabilities, VulkanCapabilities,
+};
+use std::collections::{BTreeMap, VecDeque};
+use std::time::Instant;
+
+/// Target console/host profile reported by `XSystem` capability shims.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XSystemDeviceType {
+    Unknown,
+    Pc,
+    XboxOne,
+    XboxOneS,
+    XboxOneX,
+    XboxScarlettLockhart,
+    XboxScarlettAnaconda,
+}
+
+impl XSystemDeviceType {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "Unknown",
+            Self::Pc => "Pc",
+            Self::XboxOne => "XboxOne",
+            Self::XboxOneS => "XboxOneS",
+            Self::XboxOneX => "XboxOneX",
+            Self::XboxScarlettLockhart => "XboxScarlettLockhart",
+            Self::XboxScarlettAnaconda => "XboxScarlettAnaconda",
+        }
+    }
+}
+
+/// Runtime info returned by `XSystemGetRuntimeInfo`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XSystemRuntimeInfo {
+    pub os_version_major: u16,
+    pub os_version_minor: u16,
+    pub os_build: u16,
+    pub os_revision: u16,
+    pub device_type: XSystemDeviceType,
+    pub host_cpu: HostCpuFeatures,
+}
+
+/// Live title memory status returned by `XMemQueryTitleMemory`.
+/// Derived dynamically from live RHI/host budget snapshots (never hardcoded tier cliffs).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct XMemTitleMemoryStatus {
+    pub total_budget_bytes: u64,
+    pub available_bytes: u64,
+    pub allocated_title_bytes: u64,
+    pub external_used_bytes: u64,
+    pub budget_clamp_ratio: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XMemAllocation {
+    pub addr: u64,
+    pub size: u64,
+    pub alignment: u64,
+    pub tag: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct XTaskQueueHandle(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct XAsyncBlockId(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XAsyncStatus {
+    Pending,
+    Completed(i32),
+    Canceled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct XTaskWorkItem {
+    async_id: Option<XAsyncBlockId>,
+    hresult: i32,
+    payload: Vec<u8>,
+    label: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct XTaskQueueState {
+    pending: VecDeque<XTaskWorkItem>,
+    dispatched_count: u64,
+}
+
+#[derive(Debug, Clone)]
+struct XAsyncBlockState {
+    status: XAsyncStatus,
+    result_payload: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DxgiFactoryHandle(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct D3D12DeviceHandle(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct D3D12CommandQueueHandle(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DStorageFactoryHandle(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DStorageQueueHandle(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DStorageSourceType {
+    File,
+    Memory,
+}
+
+impl DStorageSourceType {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Memory => "memory",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DStorageQueueStatus {
+    pub handle: DStorageQueueHandle,
+    pub source_type: DStorageSourceType,
+    pub capacity: u32,
+    pub submitted_requests: u64,
+    pub error_count: u32,
+    pub completion_fence: Option<FenceHandle>,
+}
+
+/// Configuration for `HleRuntimeContext` (zero global state).
+#[derive(Debug, Clone)]
+pub struct HleRuntimeConfig {
+    pub device_type: XSystemDeviceType,
+    pub host_cpu: HostCpuFeatures,
+    pub fallback_host_budget_bytes: u64,
+    pub adaptive_budget: AdaptiveBudgetConfig,
+}
+
+impl Default for HleRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            device_type: XSystemDeviceType::XboxScarlettAnaconda,
+            host_cpu: HostCpuFeatures {
+                sse4_2: true,
+                avx: true,
+                avx2: true,
+                xsave: true,
+                sse4a_supported: false,
+                clzero_supported: false,
+            },
+            fallback_host_budget_bytes: 8 * 1024 * 1024 * 1024,
+            adaptive_budget: AdaptiveBudgetConfig::default(),
+        }
+    }
+}
+
+/// Stateful, pure-Rust HLE runtime context managing `XMem`, `XSystem`, `XAsync`/`XTaskQueue`,
+/// `DXGI`/`D3D12` RHI bridge handles, `DStorage` queues, and Win32 boot state.
+pub struct HleRuntimeContext {
+    config: HleRuntimeConfig,
+    vram_ctrl: AdaptiveVramController,
+    next_va: u64,
+    allocations: BTreeMap<u64, XMemAllocation>,
+    allocated_bytes: u64,
+    next_tls_slot: u32,
+    qpc_ticks: u64,
+    next_handle_id: u64,
+    task_queues: BTreeMap<XTaskQueueHandle, XTaskQueueState>,
+    async_blocks: BTreeMap<XAsyncBlockId, XAsyncBlockState>,
+    dxgi_factories: BTreeMap<DxgiFactoryHandle, BackendKind>,
+    d3d12_devices: BTreeMap<D3D12DeviceHandle, BackendKind>,
+    d3d12_queues: BTreeMap<D3D12CommandQueueHandle, CommandQueueHandle>,
+    dstorage_factories: BTreeMap<DStorageFactoryHandle, bool>,
+    dstorage_queues: BTreeMap<DStorageQueueHandle, DStorageQueueStatus>,
+}
+
+impl HleRuntimeContext {
+    /// Constructs a new isolated `HleRuntimeContext` with validated adaptive VRAM parameters.
+    pub fn new(config: HleRuntimeConfig) -> Result<Self, RexsError> {
+        let vram_ctrl = AdaptiveVramController::new(config.adaptive_budget)?;
+        Ok(Self {
+            config,
+            vram_ctrl,
+            next_va: 0x0000_0100_0000_0000,
+            allocations: BTreeMap::new(),
+            allocated_bytes: 0,
+            next_tls_slot: 1,
+            qpc_ticks: 10_000_000,
+            next_handle_id: 1,
+            task_queues: BTreeMap::new(),
+            async_blocks: BTreeMap::new(),
+            dxgi_factories: BTreeMap::new(),
+            d3d12_devices: BTreeMap::new(),
+            d3d12_queues: BTreeMap::new(),
+            dstorage_factories: BTreeMap::new(),
+            dstorage_queues: BTreeMap::new(),
+        })
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_handle_id;
+        self.next_handle_id += 1;
+        id
+    }
+
+    // ---- XMem Shims ----
+
+    /// Allocates aligned guest title memory and records `HostMappedDynamic` + HLE telemetry.
+    pub fn xmem_alloc(
+        &mut self,
+        size: u64,
+        alignment: u64,
+        tag: u64,
+        recorder: &FlightRecorder,
+    ) -> Result<u64, RexsError> {
+        let start = Instant::now();
+        if size == 0 {
+            recorder.record_runtime_error(false, "hle::xmem_alloc", "zero-byte XMemAlloc");
+            return Err(RexsError::invalid_input(
+                "hle::xmem_alloc",
+                "allocation size must be > 0",
+            ));
+        }
+        let align = alignment.max(4096).next_power_of_two();
+        let addr = (self.next_va + (align - 1)) & !(align - 1);
+        self.next_va = addr.saturating_add(size.max(4096));
+        self.allocated_bytes = self.allocated_bytes.saturating_add(size);
+        self.allocations.insert(
+            addr,
+            XMemAllocation {
+                addr,
+                size,
+                alignment: align,
+                tag,
+            },
+        );
+
+        recorder.record_memory_alloc(TelemetryMemoryClass::HostMappedDynamic, size);
+        recorder.record_hle_call("xgameruntime.dll", "XMemAlloc", HleCallDisposition::Handled);
+        let mut fields = BTreeMap::new();
+        fields.insert("addr".to_owned(), TelemetryValue::U64(addr));
+        fields.insert("size_bytes".to_owned(), TelemetryValue::U64(size));
+        fields.insert("alignment".to_owned(), TelemetryValue::U64(align));
+        fields.insert("tag".to_owned(), TelemetryValue::U64(tag));
+        recorder.emit_event(
+            SubsystemDomain::Hle,
+            "hle.xmem_alloc",
+            Some(start.elapsed().as_micros() as u64),
+            format!("XMemAlloc(size={size}, align={align}) -> 0x{addr:012x}"),
+            fields,
+        );
+        Ok(addr)
+    }
+
+    /// Frees a prior `XMemAlloc` reservation.
+    pub fn xmem_free(&mut self, addr: u64, recorder: &FlightRecorder) -> Result<u64, RexsError> {
+        let start = Instant::now();
+        let Some(entry) = self.allocations.remove(&addr) else {
+            recorder.record_runtime_error(
+                false,
+                "hle::xmem_free",
+                &format!("unknown address 0x{addr:012x}"),
+            );
+            return Err(RexsError::invalid_input(
+                "hle::xmem_free",
+                format!("unknown XMem allocation 0x{addr:012x}"),
+            ));
+        };
+        self.allocated_bytes = self.allocated_bytes.saturating_sub(entry.size);
+        recorder.record_memory_free(TelemetryMemoryClass::HostMappedDynamic, entry.size);
+        recorder.record_hle_call("xgameruntime.dll", "XMemFree", HleCallDisposition::Handled);
+        let mut fields = BTreeMap::new();
+        fields.insert("addr".to_owned(), TelemetryValue::U64(addr));
+        fields.insert("freed_bytes".to_owned(), TelemetryValue::U64(entry.size));
+        recorder.emit_event(
+            SubsystemDomain::Hle,
+            "hle.xmem_free",
+            Some(start.elapsed().as_micros() as u64),
+            format!("XMemFree(0x{addr:012x}, {} B)", entry.size),
+            fields,
+        );
+        Ok(entry.size)
+    }
+
+    /// Reports live title memory budget/headroom from live `GraphicsDevice::query_memory_budget`
+    /// driven through `AdaptiveVramController` (zero static capacity cliffs).
+    pub fn xmem_query_title_memory(
+        &mut self,
+        rhi_device: Option<&dyn GraphicsDevice>,
+        recorder: &FlightRecorder,
+    ) -> Result<XMemTitleMemoryStatus, RexsError> {
+        let start = Instant::now();
+        let budget_snap = match rhi_device {
+            Some(dev) => dev.query_memory_budget()?,
+            None => MemoryBudgetSnapshot {
+                used_bytes: self.allocated_bytes,
+                budget_bytes: self.config.fallback_host_budget_bytes,
+                external_process_bytes: 0,
+                timestamp_ns: self.qpc_ticks,
+            },
+        };
+        let total_used = budget_snap.used_bytes.saturating_add(self.allocated_bytes);
+        let combined_snap = MemoryBudgetSnapshot {
+            used_bytes: total_used,
+            budget_bytes: budget_snap.budget_bytes,
+            external_process_bytes: budget_snap.external_process_bytes,
+            timestamp_ns: budget_snap.timestamp_ns,
+        };
+        let actuators = self.vram_ctrl.update(&combined_snap)?;
+        let effective_budget = ((combined_snap.budget_bytes as f64)
+            * f64::from(actuators.reported_budget_clamp_ratio))
+            as u64;
+        let available_bytes = effective_budget.saturating_sub(total_used);
+
+        recorder.record_vram_budget_sample(
+            combined_snap.budget_bytes,
+            total_used,
+            f64::from(actuators.throttle_factor),
+            f64::from(actuators.reported_budget_clamp_ratio),
+        );
+        recorder.record_hle_call(
+            "xgameruntime.dll",
+            "XMemQueryTitleMemory",
+            HleCallDisposition::Handled,
+        );
+
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "budget_bytes".to_owned(),
+            TelemetryValue::U64(effective_budget),
+        );
+        fields.insert(
+            "available_bytes".to_owned(),
+            TelemetryValue::U64(available_bytes),
+        );
+        fields.insert(
+            "allocated_title_bytes".to_owned(),
+            TelemetryValue::U64(self.allocated_bytes),
+        );
+        fields.insert(
+            "clamp_ratio".to_owned(),
+            TelemetryValue::F64(f64::from(actuators.reported_budget_clamp_ratio)),
+        );
+        recorder.emit_event(
+            SubsystemDomain::Hle,
+            "hle.xmem_query_title_memory",
+            Some(start.elapsed().as_micros() as u64),
+            format!(
+                "XMemQueryTitleMemory -> available={} B / budget={} B (clamp={:.3})",
+                available_bytes, effective_budget, actuators.reported_budget_clamp_ratio
+            ),
+            fields,
+        );
+
+        Ok(XMemTitleMemoryStatus {
+            total_budget_bytes: effective_budget,
+            available_bytes,
+            allocated_title_bytes: self.allocated_bytes,
+            external_used_bytes: budget_snap.external_process_bytes,
+            budget_clamp_ratio: actuators.reported_budget_clamp_ratio,
+        })
+    }
+
+    // ---- XSystem Shims ----
+
+    /// Returns the configured logical `XSystemDeviceType`.
+    pub fn xsystem_get_device_type(&self, recorder: &FlightRecorder) -> XSystemDeviceType {
+        recorder.record_hle_call(
+            "xgameruntime.dll",
+            "XSystemGetDeviceType",
+            HleCallDisposition::Handled,
+        );
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "device_type".to_owned(),
+            TelemetryValue::Str(self.config.device_type.as_str().to_owned()),
+        );
+        recorder.emit_event(
+            SubsystemDomain::Hle,
+            "hle.xsystem_get_device_type",
+            None,
+            format!(
+                "XSystemGetDeviceType -> {}",
+                self.config.device_type.as_str()
+            ),
+            fields,
+        );
+        self.config.device_type
+    }
+
+    /// Returns runtime OS/device capability summary.
+    pub fn xsystem_get_runtime_info(&self, recorder: &FlightRecorder) -> XSystemRuntimeInfo {
+        recorder.record_hle_call(
+            "xgameruntime.dll",
+            "XSystemGetRuntimeInfo",
+            HleCallDisposition::Handled,
+        );
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "device_type".to_owned(),
+            TelemetryValue::Str(self.config.device_type.as_str().to_owned()),
+        );
+        fields.insert(
+            "avx2".to_owned(),
+            TelemetryValue::Bool(self.config.host_cpu.avx2),
+        );
+        recorder.emit_event(
+            SubsystemDomain::Hle,
+            "hle.xsystem_get_runtime_info",
+            None,
+            format!(
+                "XSystemGetRuntimeInfo -> {} (avx2={})",
+                self.config.device_type.as_str(),
+                self.config.host_cpu.avx2
+            ),
+            fields,
+        );
+        XSystemRuntimeInfo {
+            os_version_major: 10,
+            os_version_minor: 0,
+            os_build: 25398,
+            os_revision: 1,
+            device_type: self.config.device_type,
+            host_cpu: self.config.host_cpu,
+        }
+    }
+
+    // ---- XAsync & XTaskQueue State Machine ----
+
+    /// Creates a stateful `XTaskQueue` handle.
+    pub fn xtask_queue_create(&mut self, recorder: &FlightRecorder) -> XTaskQueueHandle {
+        let handle = XTaskQueueHandle(self.alloc_id());
+        self.task_queues.insert(handle, XTaskQueueState::default());
+        recorder.record_hle_call(
+            "xgameruntime.dll",
+            "XTaskQueueCreate",
+            HleCallDisposition::Handled,
+        );
+        let mut fields = BTreeMap::new();
+        fields.insert("queue_handle".to_owned(), TelemetryValue::U64(handle.0));
+        recorder.emit_event(
+            SubsystemDomain::Hle,
+            "hle.xtask_queue_create",
+            None,
+            format!("XTaskQueueCreate -> handle={}", handle.0),
+            fields,
+        );
+        handle
+    }
+
+    /// Begins an async operation scheduled on `queue` that completes upon dispatch.
+    pub fn xasync_begin(
+        &mut self,
+        queue: XTaskQueueHandle,
+        label: impl Into<String>,
+        completion_payload: Vec<u8>,
+        recorder: &FlightRecorder,
+    ) -> Result<XAsyncBlockId, RexsError> {
+        let label = label.into();
+        if !self.task_queues.contains_key(&queue) {
+            return Err(RexsError::invalid_input(
+                "hle::xasync_begin",
+                format!("invalid XTaskQueueHandle {}", queue.0),
+            ));
+        }
+        let id = XAsyncBlockId(self.alloc_id());
+        self.async_blocks.insert(
+            id,
+            XAsyncBlockState {
+                status: XAsyncStatus::Pending,
+                result_payload: Vec::new(),
+            },
+        );
+        if let Some(q) = self.task_queues.get_mut(&queue) {
+            q.pending.push_back(XTaskWorkItem {
+                async_id: Some(id),
+                hresult: 0,
+                payload: completion_payload,
+                label: label.clone(),
+            });
+        }
+        recorder.record_hle_call(
+            "xgameruntime.dll",
+            "XAsyncBegin",
+            HleCallDisposition::Handled,
+        );
+        let mut fields = BTreeMap::new();
+        fields.insert("async_id".to_owned(), TelemetryValue::U64(id.0));
+        fields.insert("queue_handle".to_owned(), TelemetryValue::U64(queue.0));
+        fields.insert("label".to_owned(), TelemetryValue::Str(label.clone()));
+        recorder.emit_event(
+            SubsystemDomain::Hle,
+            "hle.xasync_begin",
+            None,
+            format!(
+                "XAsyncBegin(queue={}, label={label}) -> id={}",
+                queue.0, id.0
+            ),
+            fields,
+        );
+        Ok(id)
+    }
+
+    /// Dispatches up to `max_items` pending work items in `queue`, transitioning attached
+    /// `XAsyncBlock` state machines from `Pending` to `Completed(0)`.
+    pub fn xtask_queue_dispatch(
+        &mut self,
+        queue: XTaskQueueHandle,
+        max_items: usize,
+        recorder: &FlightRecorder,
+    ) -> Result<usize, RexsError> {
+        let start = Instant::now();
+        let Some(q) = self.task_queues.get_mut(&queue) else {
+            return Err(RexsError::invalid_input(
+                "hle::xtask_queue_dispatch",
+                format!("invalid XTaskQueueHandle {}", queue.0),
+            ));
+        };
+        let mut processed = 0usize;
+        while processed < max_items {
+            let Some(item) = q.pending.pop_front() else {
+                break;
+            };
+            if let Some(async_id) = item.async_id {
+                if let Some(block) = self.async_blocks.get_mut(&async_id) {
+                    block.status = XAsyncStatus::Completed(item.hresult);
+                    block.result_payload = item.payload;
+                }
+            }
+            q.dispatched_count += 1;
+            processed += 1;
+        }
+        recorder.record_hle_call(
+            "xgameruntime.dll",
+            "XTaskQueueDispatch",
+            HleCallDisposition::Handled,
+        );
+        let mut fields = BTreeMap::new();
+        fields.insert("queue_handle".to_owned(), TelemetryValue::U64(queue.0));
+        fields.insert(
+            "dispatched".to_owned(),
+            TelemetryValue::U64(processed as u64),
+        );
+        recorder.emit_event(
+            SubsystemDomain::Hle,
+            "hle.xtask_queue_dispatch",
+            Some(start.elapsed().as_micros() as u64),
+            format!("XTaskQueueDispatch(queue={}) -> {processed} items", queue.0),
+            fields,
+        );
+        Ok(processed)
+    }
+
+    /// Queries current status of an `XAsyncBlock`.
+    pub fn xasync_get_status(
+        &self,
+        id: XAsyncBlockId,
+        recorder: &FlightRecorder,
+    ) -> Result<XAsyncStatus, RexsError> {
+        let Some(block) = self.async_blocks.get(&id) else {
+            return Err(RexsError::invalid_input(
+                "hle::xasync_get_status",
+                format!("unknown XAsyncBlockId {}", id.0),
+            ));
+        };
+        recorder.record_hle_call(
+            "xgameruntime.dll",
+            "XAsyncGetStatus",
+            HleCallDisposition::Handled,
+        );
+        Ok(block.status)
+    }
+
+    /// Retrieves completed result payload for an `XAsyncBlock`.
+    pub fn xasync_get_result(
+        &self,
+        id: XAsyncBlockId,
+        recorder: &FlightRecorder,
+    ) -> Result<&[u8], RexsError> {
+        let Some(block) = self.async_blocks.get(&id) else {
+            return Err(RexsError::invalid_input(
+                "hle::xasync_get_result",
+                format!("unknown XAsyncBlockId {}", id.0),
+            ));
+        };
+        if !matches!(block.status, XAsyncStatus::Completed(_)) {
+            return Err(RexsError::new(
+                ErrorKind::InvalidInput,
+                "hle::xasync_get_result",
+                format!("XAsyncBlock {} has not completed", id.0),
+            ));
+        }
+        recorder.record_hle_call(
+            "xgameruntime.dll",
+            "XAsyncGetResult",
+            HleCallDisposition::Handled,
+        );
+        Ok(&block.result_payload)
+    }
+
+    // ---- DXGI / D3D12 Bootstrap Shims Bridged to `rexs-rhi::GraphicsDevice` ----
+
+    /// Bridges `CreateDXGIFactory2` to `rexs-rhi`, validating baseline bindless support.
+    pub fn dxgi_create_factory2(
+        &mut self,
+        rhi_device: &dyn GraphicsDevice,
+        recorder: &FlightRecorder,
+    ) -> Result<DxgiFactoryHandle, RexsError> {
+        let start = Instant::now();
+        let caps = rhi_device.capabilities();
+        if !caps.supports_baseline_bindless() {
+            recorder.record_runtime_error(
+                true,
+                "hle::dxgi_create_factory2",
+                "RHI device failed baseline bindless capability check",
+            );
+            return Err(RexsError::new(
+                ErrorKind::Unsupported,
+                "hle::dxgi_create_factory2",
+                "RHI device does not satisfy ReXS baseline bindless capabilities",
+            ));
+        }
+        let handle = DxgiFactoryHandle(self.alloc_id());
+        self.dxgi_factories.insert(handle, caps.backend);
+        recorder.record_hle_call(
+            "dxgi.dll",
+            "CreateDXGIFactory2",
+            HleCallDisposition::Handled,
+        );
+
+        let mut fields = BTreeMap::new();
+        fields.insert("factory_handle".to_owned(), TelemetryValue::U64(handle.0));
+        fields.insert(
+            "device_name".to_owned(),
+            TelemetryValue::Str(caps.device_name.clone()),
+        );
+        recorder.emit_event(
+            SubsystemDomain::Hle,
+            "hle.dxgi_create_factory2",
+            Some(start.elapsed().as_micros() as u64),
+            format!(
+                "CreateDXGIFactory2 -> handle={} ({})",
+                handle.0, caps.device_name
+            ),
+            fields,
+        );
+        Ok(handle)
+    }
+
+    /// Bridges `D3D12CreateDevice` to `rexs_rhi::GraphicsDevice`, capturing live initial VRAM budget.
+    pub fn d3d12_create_device(
+        &mut self,
+        rhi_device: &dyn GraphicsDevice,
+        recorder: &FlightRecorder,
+    ) -> Result<D3D12DeviceHandle, RexsError> {
+        let start = Instant::now();
+        let caps = rhi_device.capabilities();
+        if !caps.supports_baseline_bindless() {
+            recorder.record_runtime_error(
+                true,
+                "hle::d3d12_create_device",
+                "RHI device failed baseline bindless check",
+            );
+            return Err(RexsError::new(
+                ErrorKind::Unsupported,
+                "hle::d3d12_create_device",
+                "RHI device missing baseline bindless support",
+            ));
+        }
+        let snap = rhi_device.query_memory_budget()?;
+        let act = self.vram_ctrl.update(&snap)?;
+        recorder.record_vram_budget_sample(
+            snap.budget_bytes,
+            snap.used_bytes,
+            f64::from(act.throttle_factor),
+            f64::from(act.reported_budget_clamp_ratio),
+        );
+
+        let handle = D3D12DeviceHandle(self.alloc_id());
+        self.d3d12_devices.insert(handle, caps.backend);
+        recorder.record_hle_call(
+            "d3d12.dll",
+            "D3D12CreateDevice",
+            HleCallDisposition::Handled,
+        );
+
+        let mut fields = BTreeMap::new();
+        fields.insert("device_handle".to_owned(), TelemetryValue::U64(handle.0));
+        fields.insert(
+            "device_name".to_owned(),
+            TelemetryValue::Str(caps.device_name.clone()),
+        );
+        fields.insert(
+            "vram_budget_bytes".to_owned(),
+            TelemetryValue::U64(snap.budget_bytes),
+        );
+        recorder.emit_event(
+            SubsystemDomain::Hle,
+            "hle.d3d12_create_device",
+            Some(start.elapsed().as_micros() as u64),
+            format!(
+                "D3D12CreateDevice -> handle={} via {} (budget={} MiB)",
+                handle.0,
+                caps.device_name,
+                snap.budget_bytes / (1024 * 1024)
+            ),
+            fields,
+        );
+        Ok(handle)
+    }
+
+    /// Bridges `ID3D12Device::CreateCommandQueue` directly to `GraphicsDevice::create_command_queue`.
+    pub fn d3d12_create_command_queue(
+        &mut self,
+        device_handle: D3D12DeviceHandle,
+        kind: CommandQueueKind,
+        priority: i32,
+        label: impl Into<String>,
+        rhi_device: &mut dyn GraphicsDevice,
+        recorder: &FlightRecorder,
+    ) -> Result<D3D12CommandQueueHandle, RexsError> {
+        let start = Instant::now();
+        if !self.d3d12_devices.contains_key(&device_handle) {
+            return Err(RexsError::invalid_input(
+                "hle::d3d12_create_command_queue",
+                format!("unknown D3D12DeviceHandle {}", device_handle.0),
+            ));
+        }
+        let label_str = label.into();
+        let rhi_queue = rhi_device.create_command_queue(CommandQueueDesc {
+            kind,
+            priority,
+            label: label_str.clone(),
+        })?;
+        let handle = D3D12CommandQueueHandle(self.alloc_id());
+        self.d3d12_queues.insert(handle, rhi_queue);
+
+        recorder.record_hle_call(
+            "d3d12.dll",
+            "D3D12CreateCommandQueue",
+            HleCallDisposition::Handled,
+        );
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "device_handle".to_owned(),
+            TelemetryValue::U64(device_handle.0),
+        );
+        fields.insert("queue_handle".to_owned(), TelemetryValue::U64(handle.0));
+        fields.insert("rhi_queue_id".to_owned(), TelemetryValue::U64(rhi_queue.0));
+        fields.insert(
+            "queue_kind".to_owned(),
+            TelemetryValue::Str(kind.as_str().to_owned()),
+        );
+        recorder.emit_event(
+            SubsystemDomain::Hle,
+            "hle.d3d12_create_command_queue",
+            Some(start.elapsed().as_micros() as u64),
+            format!(
+                "D3D12CreateCommandQueue(kind={}, label={label_str}) -> hle={} rhi={}",
+                kind.as_str(),
+                handle.0,
+                rhi_queue.0
+            ),
+            fields,
+        );
+        Ok(handle)
+    }
+
+    /// Bridges `ID3D12Device::CreateFence` to `GraphicsDevice::create_fence`.
+    pub fn d3d12_create_fence(
+        &mut self,
+        device_handle: D3D12DeviceHandle,
+        initial_value: u64,
+        rhi_device: &mut dyn GraphicsDevice,
+        recorder: &FlightRecorder,
+    ) -> Result<FenceHandle, RexsError> {
+        if !self.d3d12_devices.contains_key(&device_handle) {
+            return Err(RexsError::invalid_input(
+                "hle::d3d12_create_fence",
+                format!("unknown D3D12DeviceHandle {}", device_handle.0),
+            ));
+        }
+        let fence = rhi_device.create_fence(initial_value)?;
+        recorder.record_hle_call("d3d12.dll", "D3D12CreateFence", HleCallDisposition::Handled);
+        let mut fields = BTreeMap::new();
+        fields.insert("fence_id".to_owned(), TelemetryValue::U64(fence.0));
+        fields.insert(
+            "initial_value".to_owned(),
+            TelemetryValue::U64(initial_value),
+        );
+        recorder.emit_event(
+            SubsystemDomain::Hle,
+            "hle.d3d12_create_fence",
+            None,
+            format!(
+                "D3D12CreateFence(init={initial_value}) -> fence={}",
+                fence.0
+            ),
+            fields,
+        );
+        Ok(fence)
+    }
+
+    /// Bridges `ID3D12CommandQueue::Signal` to `GraphicsDevice::signal_fence`.
+    pub fn d3d12_signal_fence(
+        &mut self,
+        queue_handle: D3D12CommandQueueHandle,
+        fence: FenceHandle,
+        value: u64,
+        rhi_device: &mut dyn GraphicsDevice,
+        recorder: &FlightRecorder,
+    ) -> Result<(), RexsError> {
+        if !self.d3d12_queues.contains_key(&queue_handle) {
+            return Err(RexsError::invalid_input(
+                "hle::d3d12_signal_fence",
+                format!("unknown D3D12CommandQueueHandle {}", queue_handle.0),
+            ));
+        }
+        rhi_device.signal_fence(fence, value)?;
+        recorder.record_hle_call("d3d12.dll", "D3D12SignalFence", HleCallDisposition::Handled);
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "queue_handle".to_owned(),
+            TelemetryValue::U64(queue_handle.0),
+        );
+        fields.insert("fence_id".to_owned(), TelemetryValue::U64(fence.0));
+        fields.insert("value".to_owned(), TelemetryValue::U64(value));
+        recorder.emit_event(
+            SubsystemDomain::Hle,
+            "hle.d3d12_signal_fence",
+            None,
+            format!(
+                "D3D12SignalFence(queue={}, fence={}, value={value})",
+                queue_handle.0, fence.0
+            ),
+            fields,
+        );
+        Ok(())
+    }
+
+    // ---- DirectStorage Minimal Queue-Creation & Status Shims ----
+
+    /// Acquires a DirectStorage factory handle (`DStorageGetFactory`).
+    pub fn dstorage_get_factory(&mut self, recorder: &FlightRecorder) -> DStorageFactoryHandle {
+        let handle = DStorageFactoryHandle(self.alloc_id());
+        self.dstorage_factories.insert(handle, true);
+        recorder.record_hle_call(
+            "dstorage.dll",
+            "DStorageGetFactory",
+            HleCallDisposition::Handled,
+        );
+        let mut fields = BTreeMap::new();
+        fields.insert("factory_handle".to_owned(), TelemetryValue::U64(handle.0));
+        recorder.emit_event(
+            SubsystemDomain::Hle,
+            "hle.dstorage_get_factory",
+            None,
+            format!("DStorageGetFactory -> handle={}", handle.0),
+            fields,
+        );
+        handle
+    }
+
+    /// Creates a DirectStorage queue (`IDStorageFactory::CreateQueue`), allocating a
+    /// completion fence on `rhi_device` when provided.
+    pub fn dstorage_create_queue(
+        &mut self,
+        factory: DStorageFactoryHandle,
+        source_type: DStorageSourceType,
+        capacity: u32,
+        rhi_device: Option<&mut dyn GraphicsDevice>,
+        recorder: &FlightRecorder,
+    ) -> Result<DStorageQueueHandle, RexsError> {
+        let start = Instant::now();
+        if !self.dstorage_factories.contains_key(&factory) {
+            return Err(RexsError::invalid_input(
+                "hle::dstorage_create_queue",
+                format!("unknown DStorageFactoryHandle {}", factory.0),
+            ));
+        }
+        if capacity == 0 {
+            return Err(RexsError::invalid_input(
+                "hle::dstorage_create_queue",
+                "DirectStorage queue capacity must be > 0",
+            ));
+        }
+        let completion_fence = match rhi_device {
+            Some(dev) => Some(dev.create_fence(0)?),
+            None => None,
+        };
+        let handle = DStorageQueueHandle(self.alloc_id());
+        self.dstorage_queues.insert(
+            handle,
+            DStorageQueueStatus {
+                handle,
+                source_type,
+                capacity,
+                submitted_requests: 0,
+                error_count: 0,
+                completion_fence,
+            },
+        );
+        recorder.record_hle_call(
+            "dstorage.dll",
+            "DStorageCreateQueue",
+            HleCallDisposition::Handled,
+        );
+        let mut fields = BTreeMap::new();
+        fields.insert("queue_handle".to_owned(), TelemetryValue::U64(handle.0));
+        fields.insert(
+            "source_type".to_owned(),
+            TelemetryValue::Str(source_type.as_str().to_owned()),
+        );
+        fields.insert(
+            "capacity".to_owned(),
+            TelemetryValue::U64(u64::from(capacity)),
+        );
+        recorder.emit_event(
+            SubsystemDomain::Hle,
+            "hle.dstorage_create_queue",
+            Some(start.elapsed().as_micros() as u64),
+            format!(
+                "DStorageCreateQueue(src={}, cap={capacity}) -> handle={}",
+                source_type.as_str(),
+                handle.0
+            ),
+            fields,
+        );
+        Ok(handle)
+    }
+
+    /// Queries status (`IDStorageQueue::RetrieveErrorRecord`) for a DirectStorage queue.
+    pub fn dstorage_query_queue_status(
+        &self,
+        queue: DStorageQueueHandle,
+        recorder: &FlightRecorder,
+    ) -> Result<&DStorageQueueStatus, RexsError> {
+        let Some(status) = self.dstorage_queues.get(&queue) else {
+            return Err(RexsError::invalid_input(
+                "hle::dstorage_query_queue_status",
+                format!("unknown DStorageQueueHandle {}", queue.0),
+            ));
+        };
+        recorder.record_hle_call(
+            "dstorage.dll",
+            "DStorageQueryStatus",
+            HleCallDisposition::Handled,
+        );
+        Ok(status)
+    }
+
+    // ---- Core Win32 Boot Shims ----
+
+    pub fn win32_tls_alloc(&mut self, recorder: &FlightRecorder) -> u32 {
+        let slot = self.next_tls_slot;
+        self.next_tls_slot += 1;
+        recorder.record_hle_call("KERNEL32.dll", "TlsAlloc", HleCallDisposition::Handled);
+        slot
+    }
+
+    pub fn win32_query_performance_counter(&mut self, recorder: &FlightRecorder) -> u64 {
+        self.qpc_ticks = self.qpc_ticks.saturating_add(1_000);
+        recorder.record_hle_call(
+            "KERNEL32.dll",
+            "QueryPerformanceCounter",
+            HleCallDisposition::Handled,
+        );
+        self.qpc_ticks
+    }
+
+    #[must_use]
+    pub const fn allocated_title_bytes(&self) -> u64 {
+        self.allocated_bytes
+    }
+
+    #[must_use]
+    pub fn d3d12_queue_count(&self) -> usize {
+        self.d3d12_queues.len()
+    }
+
+    #[must_use]
+    pub fn dstorage_queue_count(&self) -> usize {
+        self.dstorage_queues.len()
+    }
+}
+
+/// Typed argument payload for `HleDispatchTable::dispatch`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HleCallArgs {
+    None,
+    Alloc {
+        size: u64,
+        alignment: u64,
+        tag: u64,
+    },
+    Free {
+        addr: u64,
+    },
+    TaskQueueDispatch {
+        queue: XTaskQueueHandle,
+        max_items: usize,
+    },
+    AsyncBegin {
+        queue: XTaskQueueHandle,
+        label: String,
+        payload: Vec<u8>,
+    },
+    AsyncQuery {
+        async_id: XAsyncBlockId,
+    },
+    D3D12CreateQueue {
+        device: D3D12DeviceHandle,
+        kind: CommandQueueKind,
+        priority: i32,
+        label: String,
+    },
+    D3D12CreateFence {
+        device: D3D12DeviceHandle,
+        initial_value: u64,
+    },
+    D3D12SignalFence {
+        queue: D3D12CommandQueueHandle,
+        fence: FenceHandle,
+        value: u64,
+    },
+    DStorageCreateQueue {
+        factory: DStorageFactoryHandle,
+        source_type: DStorageSourceType,
+        capacity: u32,
+    },
+    DStorageQueryQueue {
+        queue: DStorageQueueHandle,
+    },
+}
+
+/// Typed return value emitted by `HleDispatchTable::dispatch`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HleCallValue {
+    Unit,
+    U64(u64),
+    U32(u32),
+    DeviceType(XSystemDeviceType),
+    RuntimeInfo(XSystemRuntimeInfo),
+    TitleMemory(XMemTitleMemoryStatus),
+    TaskQueue(XTaskQueueHandle),
+    AsyncId(XAsyncBlockId),
+    AsyncStatus(XAsyncStatus),
+    Bytes(Vec<u8>),
+    DxgiFactory(DxgiFactoryHandle),
+    D3D12Device(D3D12DeviceHandle),
+    D3D12Queue(D3D12CommandQueueHandle),
+    Fence(FenceHandle),
+    DStorageFactory(DStorageFactoryHandle),
+    DStorageQueue(DStorageQueueHandle),
+    DStorageStatus(DStorageQueueStatus),
+}
+
+/// Outcome returned by `HleDispatchTable::dispatch`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HleCallOutcome {
+    pub disposition: HleCallDisposition,
+    pub value: HleCallValue,
+}
+
+/// Clean-room minimal HLE runtime dispatch table routing Win64 & Xbox GDK imports to
+/// stateful `HleRuntimeContext` shims and `rexs_rhi::GraphicsDevice`.
+pub struct HleDispatchTable;
+
+impl HleDispatchTable {
+    /// Dispatches a guest import `(dll, symbol)` with typed arguments against `ctx` and
+    /// optional `rhi_device`, recording every call and span in `recorder` (`rows_lost == 0`).
+    pub fn dispatch(
+        ctx: &mut HleRuntimeContext,
+        rhi_device: Option<&mut dyn GraphicsDevice>,
+        dll: &str,
+        symbol: &str,
+        args: HleCallArgs,
+        recorder: &FlightRecorder,
+    ) -> Result<HleCallOutcome, RexsError> {
+        match symbol {
+            "XMemAlloc" | "XMemAllocDefault" | "VirtualAlloc" => {
+                let (size, alignment, tag) = match args {
+                    HleCallArgs::Alloc {
+                        size,
+                        alignment,
+                        tag,
+                    } => (size, alignment, tag),
+                    _ => (4096, 4096, 0),
+                };
+                let addr = ctx.xmem_alloc(size, alignment, tag, recorder)?;
+                if symbol == "VirtualAlloc" {
+                    recorder.record_hle_call(dll, symbol, HleCallDisposition::Handled);
+                }
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::U64(addr),
+                })
+            }
+            "XMemFree" | "XMemFreeDefault" | "VirtualFree" => {
+                let HleCallArgs::Free { addr } = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "XMemFree/VirtualFree requires HleCallArgs::Free",
+                    ));
+                };
+                let freed = ctx.xmem_free(addr, recorder)?;
+                if symbol == "VirtualFree" {
+                    recorder.record_hle_call(dll, symbol, HleCallDisposition::Handled);
+                }
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::U64(freed),
+                })
+            }
+            "XMemQueryTitleMemory" | "XMemGetVirtualMemoryInfo" => {
+                let dev_ref = rhi_device.as_deref();
+                let status = ctx.xmem_query_title_memory(dev_ref, recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::TitleMemory(status),
+                })
+            }
+            "XSystemGetDeviceType" => Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::DeviceType(ctx.xsystem_get_device_type(recorder)),
+            }),
+            "XSystemGetRuntimeInfo" => Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::RuntimeInfo(ctx.xsystem_get_runtime_info(recorder)),
+            }),
+            "XTaskQueueCreate" => Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::TaskQueue(ctx.xtask_queue_create(recorder)),
+            }),
+            "XAsyncBegin" => {
+                let HleCallArgs::AsyncBegin {
+                    queue,
+                    label,
+                    payload,
+                } = args
+                else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "XAsyncBegin requires HleCallArgs::AsyncBegin",
+                    ));
+                };
+                let id = ctx.xasync_begin(queue, label, payload, recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::AsyncId(id),
+                })
+            }
+            "XTaskQueueDispatch" => {
+                let HleCallArgs::TaskQueueDispatch { queue, max_items } = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "XTaskQueueDispatch requires HleCallArgs::TaskQueueDispatch",
+                    ));
+                };
+                let count = ctx.xtask_queue_dispatch(queue, max_items, recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::U64(count as u64),
+                })
+            }
+            "XAsyncGetStatus" => {
+                let HleCallArgs::AsyncQuery { async_id } = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "XAsyncGetStatus requires HleCallArgs::AsyncQuery",
+                    ));
+                };
+                let status = ctx.xasync_get_status(async_id, recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::AsyncStatus(status),
+                })
+            }
+            "XAsyncGetResult" => {
+                let HleCallArgs::AsyncQuery { async_id } = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "XAsyncGetResult requires HleCallArgs::AsyncQuery",
+                    ));
+                };
+                let bytes = ctx.xasync_get_result(async_id, recorder)?.to_vec();
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Bytes(bytes),
+                })
+            }
+            "CreateDXGIFactory" | "CreateDXGIFactory1" | "CreateDXGIFactory2" => {
+                let dev = rhi_device.ok_or_else(|| {
+                    RexsError::new(
+                        ErrorKind::BackendFailure,
+                        "hle::dispatch",
+                        "CreateDXGIFactory2 requires attached RHI GraphicsDevice",
+                    )
+                })?;
+                let factory = ctx.dxgi_create_factory2(dev, recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::DxgiFactory(factory),
+                })
+            }
+            "D3D12CreateDevice" | "D3D12CreateDeviceX" | "D3D12XboxCreateDevice" => {
+                let dev = rhi_device.ok_or_else(|| {
+                    RexsError::new(
+                        ErrorKind::BackendFailure,
+                        "hle::dispatch",
+                        "D3D12CreateDevice requires attached RHI GraphicsDevice",
+                    )
+                })?;
+                let d3d_dev = ctx.d3d12_create_device(dev, recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::D3D12Device(d3d_dev),
+                })
+            }
+            "D3D12CreateCommandQueue" => {
+                let dev = rhi_device.ok_or_else(|| {
+                    RexsError::new(
+                        ErrorKind::BackendFailure,
+                        "hle::dispatch",
+                        "D3D12CreateCommandQueue requires attached RHI GraphicsDevice",
+                    )
+                })?;
+                let HleCallArgs::D3D12CreateQueue {
+                    device,
+                    kind,
+                    priority,
+                    label,
+                } = args
+                else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "D3D12CreateCommandQueue requires HleCallArgs::D3D12CreateQueue",
+                    ));
+                };
+                let q =
+                    ctx.d3d12_create_command_queue(device, kind, priority, label, dev, recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::D3D12Queue(q),
+                })
+            }
+            "D3D12CreateFence" => {
+                let dev = rhi_device.ok_or_else(|| {
+                    RexsError::new(
+                        ErrorKind::BackendFailure,
+                        "hle::dispatch",
+                        "D3D12CreateFence requires attached RHI GraphicsDevice",
+                    )
+                })?;
+                let HleCallArgs::D3D12CreateFence {
+                    device,
+                    initial_value,
+                } = args
+                else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "D3D12CreateFence requires HleCallArgs::D3D12CreateFence",
+                    ));
+                };
+                let fence = ctx.d3d12_create_fence(device, initial_value, dev, recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Fence(fence),
+                })
+            }
+            "D3D12SignalFence" => {
+                let dev = rhi_device.ok_or_else(|| {
+                    RexsError::new(
+                        ErrorKind::BackendFailure,
+                        "hle::dispatch",
+                        "D3D12SignalFence requires attached RHI GraphicsDevice",
+                    )
+                })?;
+                let HleCallArgs::D3D12SignalFence {
+                    queue,
+                    fence,
+                    value,
+                } = args
+                else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "D3D12SignalFence requires HleCallArgs::D3D12SignalFence",
+                    ));
+                };
+                ctx.d3d12_signal_fence(queue, fence, value, dev, recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Unit,
+                })
+            }
+            "DStorageGetFactory" => Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::DStorageFactory(ctx.dstorage_get_factory(recorder)),
+            }),
+            "DStorageCreateQueue" => {
+                let HleCallArgs::DStorageCreateQueue {
+                    factory,
+                    source_type,
+                    capacity,
+                } = args
+                else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "DStorageCreateQueue requires HleCallArgs::DStorageCreateQueue",
+                    ));
+                };
+                let q = ctx.dstorage_create_queue(
+                    factory,
+                    source_type,
+                    capacity,
+                    rhi_device,
+                    recorder,
+                )?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::DStorageQueue(q),
+                })
+            }
+            "DStorageQueryStatus" => {
+                let HleCallArgs::DStorageQueryQueue { queue } = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "DStorageQueryStatus requires HleCallArgs::DStorageQueryQueue",
+                    ));
+                };
+                let status = ctx.dstorage_query_queue_status(queue, recorder)?.clone();
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::DStorageStatus(status),
+                })
+            }
+            "TlsAlloc" => Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::U32(ctx.win32_tls_alloc(recorder)),
+            }),
+            "QueryPerformanceCounter" => Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::U64(ctx.win32_query_performance_counter(recorder)),
+            }),
+            _ => {
+                let sym = ImportSymbol::ByName {
+                    hint: 0,
+                    name: symbol.to_owned(),
+                };
+                let res = classify_import(dll, &sym);
+                let disp = res.to_hle_disposition();
+                recorder.record_hle_call(dll, symbol, disp);
+                let mut fields = BTreeMap::new();
+                fields.insert("dll".to_owned(), TelemetryValue::Str(dll.to_owned()));
+                fields.insert("symbol".to_owned(), TelemetryValue::Str(symbol.to_owned()));
+                fields.insert(
+                    "resolution".to_owned(),
+                    TelemetryValue::Str(res.as_str().to_owned()),
+                );
+                recorder.emit_event(
+                    SubsystemDomain::Hle,
+                    match res {
+                        ImportResolution::HleStubbed => "hle.stub_call",
+                        ImportResolution::NativeHostForward => "hle.native_forward",
+                        ImportResolution::HleImplemented => "hle.implemented_noop",
+                        ImportResolution::Unsupported => "hle.unsupported_call",
+                    },
+                    None,
+                    format!("{dll}!{symbol} -> {}", res.as_str()),
+                    fields,
+                );
+                if disp == HleCallDisposition::Unhandled {
+                    return Err(RexsError::new(
+                        ErrorKind::Unsupported,
+                        "hle::dispatch",
+                        format!("unsupported import call {dll}!{symbol}"),
+                    ));
+                }
+                Ok(HleCallOutcome {
+                    disposition: disp,
+                    value: HleCallValue::Unit,
+                })
+            }
+        }
+    }
+}
+
+/// Clean-room simulated `GraphicsDevice` implementing the `rexs-rhi` trait seam for
+/// M1 HLE bootstrap, device/queue creation verification, and lossless telemetry traces.
+#[derive(Debug, Clone)]
+pub struct SimulatedRhiDevice {
+    caps: RhiCapabilities,
+    budget: MemoryBudgetSnapshot,
+    next_queue_id: u64,
+    next_fence_id: u64,
+    pub created_queues: Vec<CommandQueueDesc>,
+    pub signaled_fences: Vec<(FenceHandle, u64)>,
+}
+
+impl SimulatedRhiDevice {
+    /// Constructs a baseline-compliant Vulkan 1.3 simulated RHI device.
+    #[must_use]
+    pub fn vulkan_baseline(device_name: impl Into<String>, budget_bytes: u64) -> Self {
+        Self {
+            caps: RhiCapabilities {
+                backend: BackendKind::Vulkan,
+                device_name: device_name.into(),
+                adapter_luid: [0x52, 0x45, 0x58, 0x53, 0, 0, 0, 1],
+                vulkan: Some(VulkanCapabilities {
+                    api_version_major: 1,
+                    api_version_minor: 3,
+                    descriptor_indexing: true,
+                    update_after_bind: true,
+                    partially_bound: true,
+                    runtime_descriptor_array: true,
+                    buffer_device_address: true,
+                    push_descriptor: true,
+                    timeline_semaphore: true,
+                    memory_budget: true,
+                    memory_priority: true,
+                    pageable_device_local_memory: true,
+                    ray_query: true,
+                    subgroup_size_control: true,
+                    push_constant_limit_bytes: 128,
+                }),
+                d3d12: None,
+            },
+            budget: MemoryBudgetSnapshot {
+                used_bytes: budget_bytes / 4,
+                budget_bytes,
+                external_process_bytes: 0,
+                timestamp_ns: 1,
+            },
+            next_queue_id: 1,
+            next_fence_id: 1,
+            created_queues: Vec::new(),
+            signaled_fences: Vec::new(),
+        }
+    }
+
+    /// Constructs a baseline-compliant D3D12 SM 6.6 reference simulated RHI device.
+    #[must_use]
+    pub fn d3d12_baseline(device_name: impl Into<String>, budget_bytes: u64) -> Self {
+        Self {
+            caps: RhiCapabilities {
+                backend: BackendKind::D3D12,
+                device_name: device_name.into(),
+                adapter_luid: [0x52, 0x45, 0x58, 0x53, 0, 0, 0, 2],
+                vulkan: None,
+                d3d12: Some(D3D12Capabilities {
+                    shader_model_major: 6,
+                    shader_model_minor: 6,
+                    resource_binding_tier: 3,
+                    dxr_tier: 1,
+                    enhanced_barriers: true,
+                    gpu_upload_heap_supported: true,
+                }),
+            },
+            budget: MemoryBudgetSnapshot {
+                used_bytes: budget_bytes / 4,
+                budget_bytes,
+                external_process_bytes: 0,
+                timestamp_ns: 1,
+            },
+            next_queue_id: 1,
+            next_fence_id: 1,
+            created_queues: Vec::new(),
+            signaled_fences: Vec::new(),
+        }
+    }
+
+    /// Updates live simulated VRAM usage to test closed-loop budget feedback.
+    pub fn set_used_bytes(&mut self, used_bytes: u64) {
+        self.budget.used_bytes = used_bytes;
+    }
+}
+
+impl GraphicsDevice for SimulatedRhiDevice {
+    fn backend_kind(&self) -> BackendKind {
+        self.caps.backend
+    }
+
+    fn capabilities(&self) -> &RhiCapabilities {
+        &self.caps
+    }
+
+    fn query_memory_budget(&self) -> Result<MemoryBudgetSnapshot, RexsError> {
+        Ok(self.budget)
+    }
+
+    fn create_command_queue(
+        &mut self,
+        desc: CommandQueueDesc,
+    ) -> Result<CommandQueueHandle, RexsError> {
+        let id = self.next_queue_id;
+        self.next_queue_id += 1;
+        self.created_queues.push(desc);
+        Ok(CommandQueueHandle(id))
+    }
+
+    fn create_fence(&mut self, _initial_value: u64) -> Result<FenceHandle, RexsError> {
+        let id = self.next_fence_id;
+        self.next_fence_id += 1;
+        Ok(FenceHandle(id))
+    }
+
+    fn signal_fence(&mut self, fence: FenceHandle, value: u64) -> Result<(), RexsError> {
+        self.signaled_fences.push((fence, value));
+        Ok(())
+    }
+}

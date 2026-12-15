@@ -7,6 +7,7 @@ name = "rexs-bench"
 version = "0.1.0"
 dependencies = [
  "rexs-core",
+ "rexs-hle",
  "rexs-loader",
  "rexs-rhi",
 ]
@@ -14,6 +15,15 @@ dependencies = [
 [[package]]
 name = "rexs-core"
 version = "0.1.0"
+
+[[package]]
+name = "rexs-hle"
+version = "0.1.0"
+dependencies = [
+ "rexs-core",
+ "rexs-loader",
+ "rexs-rhi",
+]
 
 [[package]]
 name = "rexs-loader"

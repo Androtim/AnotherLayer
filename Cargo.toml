@@ -5,6 +5,7 @@ members = [
     "crates/rexs-core",
     "crates/rexs-loader",
     "crates/rexs-rhi",
+    "crates/rexs-hle",
     "crates/rexs-bench",
 ]
 

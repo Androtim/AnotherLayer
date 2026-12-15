@@ -1,0 +1,468 @@
+//! Clean-room Windows API-Set & Xbox GDK DLL/import classifier and coverage auditor.
+// Spec: https://learn.microsoft.com/en-us/windows/win32/apiindex/windows-apisets
+// Spec: https://learn.microsoft.com/en-us/gaming/gdk/_content/gc/system/overviews/gdk-dlls
+
+use rexs_core::{FlightRecorder, HleCallDisposition, SubsystemDomain, TelemetryValue};
+use rexs_loader::{ImportSymbol, Pe64Image};
+use std::collections::BTreeMap;
+
+/// Clean-room disposition assigned to every PE32+ imported symbol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ImportResolution {
+    /// Standard Windows Win32 / UCRT / API-Set contract forwarded to native host OS or Wine.
+    NativeHostForward,
+    /// Implemented directly in ReXS HLE runtime shims.
+    HleImplemented,
+    /// Clean-room deterministic stub (safe no-op / default value) for non-fatal services.
+    HleStubbed,
+    /// Unmapped import not yet implemented or stubbed.
+    Unsupported,
+}
+
+impl ImportResolution {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NativeHostForward => "native_forward",
+            Self::HleImplemented => "hle_implemented",
+            Self::HleStubbed => "hle_stubbed",
+            Self::Unsupported => "unsupported",
+        }
+    }
+
+    /// Maps import classification to `FlightRecorder`'s `HleCallDisposition`.
+    #[must_use]
+    pub const fn to_hle_disposition(self) -> HleCallDisposition {
+        match self {
+            Self::NativeHostForward | Self::HleImplemented => HleCallDisposition::Handled,
+            Self::HleStubbed => HleCallDisposition::Stubbed,
+            Self::Unsupported => HleCallDisposition::Unhandled,
+        }
+    }
+}
+
+/// Per-DLL import coverage breakdown for a PE32+ binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DllImportAudit {
+    pub dll_name: String,
+    pub total: u64,
+    pub native_forward: u64,
+    pub hle_implemented: u64,
+    pub hle_stubbed: u64,
+    pub unsupported: u64,
+    pub unsupported_symbols: Vec<String>,
+}
+
+/// Complete PE32+ import coverage audit summary.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ImportAuditReport {
+    pub dll_count: usize,
+    pub total_imports: u64,
+    pub native_forward: u64,
+    pub hle_implemented: u64,
+    pub hle_stubbed: u64,
+    pub unsupported: u64,
+    pub per_dll: Vec<DllImportAudit>,
+}
+
+impl ImportAuditReport {
+    /// Percentage of total imports handled (`native_forward + hle_implemented`) or stubbed.
+    #[must_use]
+    pub fn covered_ratio(&self) -> f64 {
+        if self.total_imports == 0 {
+            return 1.0;
+        }
+        let covered = self.native_forward + self.hle_implemented + self.hle_stubbed;
+        (covered as f64) / (self.total_imports as f64)
+    }
+}
+
+/// Classifies a single PE32+ import `(dll_name, symbol)` cleanly using public API-Set,
+/// Win32, DirectX, and Xbox GDK module/symbol rules.
+// Spec: https://learn.microsoft.com/en-us/windows/win32/apiindex/windows-apisets
+#[must_use]
+pub fn classify_import(dll_name: &str, symbol: &ImportSymbol) -> ImportResolution {
+    let dll_lower = dll_name.trim().to_ascii_lowercase();
+    let module_stem = dll_lower.strip_suffix(".dll").unwrap_or(&dll_lower);
+
+    let sym_name = match symbol {
+        ImportSymbol::ByName { name, .. } => Some(name.as_str()),
+        ImportSymbol::ByOrdinal(_) => None,
+    };
+
+    // 1. Symbol-specific HLE hooks take precedence across Win32/API-Set/GDK modules.
+    if let Some(name) = sym_name {
+        if let Some(res) = classify_known_symbol(module_stem, name) {
+            return res;
+        }
+    }
+
+    // 2. Windows API-Set contracts (`api-ms-win-core-*`, `api-ms-win-crt-*`, `ext-ms-win-*`).
+    if is_native_win_apiset(module_stem) || is_native_win32_dll(module_stem) {
+        return ImportResolution::NativeHostForward;
+    }
+
+    // 3. Xbox GDK & DirectX runtime DLL fallback classification.
+    if is_gdk_or_dx_dll(module_stem) {
+        if let Some(name) = sym_name {
+            return classify_gdk_symbol_by_prefix(module_stem, name);
+        }
+        return ImportResolution::Unsupported;
+    }
+
+    ImportResolution::Unsupported
+}
+
+fn classify_known_symbol(module_stem: &str, name: &str) -> Option<ImportResolution> {
+    // Core Win32 memory/TLS/timing hooks implemented in ReXS HLE runtime.
+    if is_native_win_apiset(module_stem) || is_native_win32_dll(module_stem) {
+        match name {
+            "VirtualAlloc"
+            | "VirtualFree"
+            | "VirtualProtect"
+            | "VirtualQuery"
+            | "TlsAlloc"
+            | "TlsFree"
+            | "TlsGetValue"
+            | "TlsSetValue"
+            | "QueryPerformanceCounter"
+            | "QueryPerformanceFrequency" => return Some(ImportResolution::HleImplemented),
+            "SetProcessDPIAware" | "SetProcessDpiAwarenessContext" => {
+                return Some(ImportResolution::HleStubbed)
+            }
+            _ => return None,
+        }
+    }
+
+    // DXGI bootstrap symbols
+    if module_stem == "dxgi" {
+        return Some(match name {
+            "CreateDXGIFactory"
+            | "CreateDXGIFactory1"
+            | "CreateDXGIFactory2"
+            | "DXGIGetDebugInterface1" => ImportResolution::HleImplemented,
+            _ if name.starts_with("DXGI") => ImportResolution::HleStubbed,
+            _ => ImportResolution::Unsupported,
+        });
+    }
+
+    // D3D12 / Xbox D3D12 bootstrap symbols
+    if matches!(module_stem, "d3d12" | "d3d12_x" | "d3d12_xs") {
+        return Some(match name {
+            "D3D12CreateDevice"
+            | "D3D12CreateDeviceX"
+            | "D3D12XboxCreateDevice"
+            | "D3D12GetDebugInterface"
+            | "D3D12SerializeRootSignature"
+            | "D3D12SerializeVersionedRootSignature"
+            | "D3D12CreateRootSignatureDeserializer"
+            | "D3D12EnableExperimentalFeatures" => ImportResolution::HleImplemented,
+            _ if name.starts_with("D3D12") => ImportResolution::HleStubbed,
+            _ => ImportResolution::Unsupported,
+        });
+    }
+
+    // DirectStorage bootstrap symbols
+    if matches!(
+        module_stem,
+        "dstorage" | "dstoragecore" | "dstorage_x" | "dstorage_xs"
+    ) {
+        return Some(match name {
+            "DStorageGetFactory"
+            | "DStorageCreateCompressionCodec"
+            | "DStorageSetConfiguration"
+            | "DStorageSetConfiguration1" => ImportResolution::HleImplemented,
+            _ if name.starts_with("DStorage") => ImportResolution::HleStubbed,
+            _ => ImportResolution::Unsupported,
+        });
+    }
+
+    // GDK core implemented bootstrap symbols
+    match name {
+        "XGameRuntimeInitialize"
+        | "XGameRuntimeUninitialize"
+        | "XMemAlloc"
+        | "XMemAllocDefault"
+        | "XMemFree"
+        | "XMemFreeDefault"
+        | "XMemAllocWithAttributes"
+        | "XMemGetAllocationSize"
+        | "XMemSetAllocationHooks"
+        | "XMemQueryTitleMemory"
+        | "XMemGetVirtualMemoryInfo"
+        | "XSystemGetDeviceType"
+        | "XSystemGetConsoleId"
+        | "XSystemGetXboxLiveSandboxId"
+        | "XSystemGetAppSpecificDeviceId"
+        | "XSystemGetRuntimeInfo"
+        | "XSystemGetAnalyticsInfo"
+        | "XSystemIsHandleValid"
+        | "XAsyncBegin"
+        | "XAsyncSchedule"
+        | "XAsyncComplete"
+        | "XAsyncGetStatus"
+        | "XAsyncGetResult"
+        | "XAsyncGetResultSize"
+        | "XAsyncCancel"
+        | "XAsyncRun"
+        | "XTaskQueueCreate"
+        | "XTaskQueueCreateComposite"
+        | "XTaskQueueCloseHandle"
+        | "XTaskQueueDispatch"
+        | "XTaskQueueSubmitCallback"
+        | "XTaskQueueSubmitDelayedCallback"
+        | "XTaskQueueTerminate"
+        | "XTaskQueueGetCurrentProcessTaskQueue"
+        | "XTaskQueueSetCurrentProcessTaskQueue" => Some(ImportResolution::HleImplemented),
+        _ => None,
+    }
+}
+
+fn classify_gdk_symbol_by_prefix(module_stem: &str, name: &str) -> ImportResolution {
+    if name.starts_with("XMem")
+        || name.starts_with("XSystem")
+        || name.starts_with("XAsync")
+        || name.starts_with("XTaskQueue")
+        || name.starts_with("D3D12")
+        || name.starts_with("DStorage")
+    {
+        return ImportResolution::HleImplemented;
+    }
+    if name.starts_with("XUser")
+        || name.starts_with("XGame")
+        || name.starts_with("XThreadAssert")
+        || name.starts_with("XStore")
+        || name.starts_with("XPackage")
+        || name.starts_with("XLaunch")
+        || name.starts_with("XNetworking")
+        || name.starts_with("XPersistent")
+        || name.starts_with("Xbl")
+        || name.starts_with("HC")
+        || name.starts_with("PIX")
+        || module_stem.starts_with("pix")
+        || module_stem.starts_with("winpix")
+        || module_stem.starts_with("libhttpclient")
+    {
+        return ImportResolution::HleStubbed;
+    }
+    ImportResolution::Unsupported
+}
+
+fn is_native_win_apiset(module_stem: &str) -> bool {
+    module_stem.starts_with("api-ms-win-core-")
+        || module_stem.starts_with("api-ms-win-crt-")
+        || module_stem.starts_with("api-ms-win-security-")
+        || module_stem.starts_with("api-ms-win-eventing-")
+        || module_stem.starts_with("api-ms-win-shcore-")
+        || module_stem.starts_with("api-ms-win-devices-")
+        || module_stem.starts_with("ext-ms-win-")
+}
+
+fn is_native_win32_dll(module_stem: &str) -> bool {
+    matches!(
+        module_stem,
+        "kernel32"
+            | "kernelbase"
+            | "ntdll"
+            | "ucrtbase"
+            | "msvcrt"
+            | "vcruntime140"
+            | "vcruntime140_1"
+            | "msvcp140"
+            | "msvcp140_1"
+            | "msvcp140_2"
+            | "concrt140"
+            | "advapi32"
+            | "user32"
+            | "gdi32"
+            | "ole32"
+            | "oleaut32"
+            | "combase"
+            | "rpcrt4"
+            | "shell32"
+            | "shlwapi"
+            | "ws2_32"
+            | "iphlpapi"
+            | "winhttp"
+            | "bcrypt"
+            | "ncrypt"
+            | "crypt32"
+            | "secur32"
+            | "winmm"
+            | "mmdevapi"
+            | "avrt"
+            | "dbghelp"
+            | "version"
+            | "userenv"
+            | "setupapi"
+            | "hid"
+            | "xinput1_4"
+            | "xinput9_1_0"
+            | "xaudio2_9"
+            | "xaudio2_9redist"
+            | "powrprof"
+            | "wtsapi32"
+            | "imm32"
+            | "dwmapi"
+            | "uxtheme"
+            | "psapi"
+            | "shcore"
+            | "cfgmgr32"
+            | "propsys"
+            | "dxcompiler"
+            | "mfplat"
+            | "mfreadwrite"
+            | "gameinput"
+    )
+}
+
+fn is_gdk_or_dx_dll(module_stem: &str) -> bool {
+    module_stem == "xgameruntime"
+        || module_stem.starts_with("xgameruntime")
+        || module_stem == "xcrdapi"
+        || module_stem.starts_with("libhttpclient")
+        || module_stem.starts_with("xmem")
+        || module_stem.starts_with("xuser")
+        || module_stem.starts_with("xasync")
+        || module_stem.starts_with("xsystem")
+        || module_stem.starts_with("xthreadassert")
+        || module_stem.starts_with("xsapi")
+        || module_stem.starts_with("d3d12")
+        || module_stem == "dxgi"
+        || module_stem.starts_with("dstorage")
+        || module_stem.starts_with("pix")
+        || module_stem.starts_with("winpix")
+        || module_stem == "kernelx"
+}
+
+/// Audits every import in `pe`, categorizing each symbol, recording per-symbol and per-DLL
+/// telemetry into `recorder` with `rows_lost == 0`, and returning a complete breakdown.
+pub fn audit_imports(pe: &Pe64Image, recorder: &mut FlightRecorder) -> ImportAuditReport {
+    let mut report = ImportAuditReport {
+        dll_count: pe.imports.len(),
+        ..ImportAuditReport::default()
+    };
+
+    for desc in &pe.imports {
+        let mut dll_audit = DllImportAudit {
+            dll_name: desc.dll_name.clone(),
+            total: 0,
+            native_forward: 0,
+            hle_implemented: 0,
+            hle_stubbed: 0,
+            unsupported: 0,
+            unsupported_symbols: Vec::new(),
+        };
+
+        for sym in &desc.symbols {
+            let sym_label = match sym {
+                ImportSymbol::ByName { name, .. } => name.clone(),
+                ImportSymbol::ByOrdinal(ord) => format!("#{ord}"),
+            };
+            let res = classify_import(&desc.dll_name, sym);
+            recorder.record_hle_call(&desc.dll_name, &sym_label, res.to_hle_disposition());
+
+            dll_audit.total += 1;
+            report.total_imports += 1;
+            match res {
+                ImportResolution::NativeHostForward => {
+                    dll_audit.native_forward += 1;
+                    report.native_forward += 1;
+                }
+                ImportResolution::HleImplemented => {
+                    dll_audit.hle_implemented += 1;
+                    report.hle_implemented += 1;
+                }
+                ImportResolution::HleStubbed => {
+                    dll_audit.hle_stubbed += 1;
+                    report.hle_stubbed += 1;
+                }
+                ImportResolution::Unsupported => {
+                    dll_audit.unsupported += 1;
+                    report.unsupported += 1;
+                    dll_audit.unsupported_symbols.push(sym_label);
+                }
+            }
+        }
+
+        let mut fields = BTreeMap::new();
+        fields.insert("dll".to_owned(), TelemetryValue::Str(desc.dll_name.clone()));
+        fields.insert("total".to_owned(), TelemetryValue::U64(dll_audit.total));
+        fields.insert(
+            "native_forward".to_owned(),
+            TelemetryValue::U64(dll_audit.native_forward),
+        );
+        fields.insert(
+            "hle_implemented".to_owned(),
+            TelemetryValue::U64(dll_audit.hle_implemented),
+        );
+        fields.insert(
+            "hle_stubbed".to_owned(),
+            TelemetryValue::U64(dll_audit.hle_stubbed),
+        );
+        fields.insert(
+            "unsupported".to_owned(),
+            TelemetryValue::U64(dll_audit.unsupported),
+        );
+        recorder.emit_event(
+            SubsystemDomain::Hle,
+            "hle.import_audit_dll",
+            None,
+            format!(
+                "Audited {}: total={} native={} hle={} stubbed={} unsupported={}",
+                desc.dll_name,
+                dll_audit.total,
+                dll_audit.native_forward,
+                dll_audit.hle_implemented,
+                dll_audit.hle_stubbed,
+                dll_audit.unsupported
+            ),
+            fields,
+        );
+
+        report.per_dll.push(dll_audit);
+    }
+
+    let mut summary_fields = BTreeMap::new();
+    summary_fields.insert(
+        "dll_count".to_owned(),
+        TelemetryValue::U64(report.dll_count as u64),
+    );
+    summary_fields.insert(
+        "total_imports".to_owned(),
+        TelemetryValue::U64(report.total_imports),
+    );
+    summary_fields.insert(
+        "native_forward".to_owned(),
+        TelemetryValue::U64(report.native_forward),
+    );
+    summary_fields.insert(
+        "hle_implemented".to_owned(),
+        TelemetryValue::U64(report.hle_implemented),
+    );
+    summary_fields.insert(
+        "hle_stubbed".to_owned(),
+        TelemetryValue::U64(report.hle_stubbed),
+    );
+    summary_fields.insert(
+        "unsupported".to_owned(),
+        TelemetryValue::U64(report.unsupported),
+    );
+    recorder.emit_event(
+        SubsystemDomain::Hle,
+        "hle.import_audit_summary",
+        None,
+        format!(
+            "Import audit complete across {} DLLs ({} imports): native_forward={}, hle_implemented={}, hle_stubbed={}, unsupported={}",
+            report.dll_count,
+            report.total_imports,
+            report.native_forward,
+            report.hle_implemented,
+            report.hle_stubbed,
+            report.unsupported
+        ),
+        summary_fields,
+    );
+
+    report
+}

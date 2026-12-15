@@ -4,8 +4,8 @@
     {
       "date": "2026-12-15",
       "file": "2026-12-15.json",
-      "title": "Day 1: Clean-Room M0 Workspace, Policy Guards, M1 Crate Skeleton & Progress Schema",
-      "stage": "M0 -> M1",
+      "title": "Day 1: Clean-Room M0 (5/5) & Full M1 (4/4) PE64 Loader, .pdata ISA Rewriter, and Win64/GDK HLE Boot Tracer",
+      "stage": "M1 (4/4 complete) -> M2",
       "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"]
     }
   ]

@@ -1,11 +1,14 @@
-//! Clean-room read-only PE32+ (PE64) static inspection & AMD-ISA audit CLI (`rexs-inspect`).
+//! Clean-room read-only PE32+ (PE64) static inspection, `.pdata` AMD-ISA audit,
+//! and Win64/GDK HLE import coverage CLI (`rexs-inspect`).
 //!
 //! Reads a local PE64 binary strictly read-only, inspects headers, imports, `.reloc`,
-//! static `.tls`, `.pdata` runtime functions, and AMD-specific instructions
-//! (`clzero`, `extrq`, `insertq`, `monitorx`, `mwaitx`), and optionally exports
-//! sanitized JSON / JSONL / OrviaKnowledge v0.1 telemetry without leaking local file paths.
+//! static `.tls`, `.pdata` runtime functions, AMD-specific instructions
+//! (`clzero`, `extrq`, `insertq`, `monitorx`, `mwaitx`), and HLE import coverage,
+//! and optionally exports sanitized JSON / JSONL / OrviaKnowledge v0.1 telemetry
+//! without leaking local file paths.
 
 use rexs_core::{sanitize_label, FlightRecorder, HostCpuFeatures, ProvenanceMetadata, RunKind};
+use rexs_hle::audit_imports;
 use rexs_loader::{
     parse_base_relocations, parse_static_tls, rewrite_amd_isa_in_mapped_image, scan_pdata_amd_isa,
     Pe64Image,
@@ -105,7 +108,7 @@ fn main() -> ExitCode {
     };
 
     let safe_name = sanitize_label(&opts.input_path.to_string_lossy());
-    let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+    let mut recorder = FlightRecorder::new(ProvenanceMetadata::new(
         format!("inspect-{safe_name}"),
         "ReXS",
         "local-recon",
@@ -154,15 +157,40 @@ fn main() -> ExitCode {
             }
         };
 
+    let hle_audit = audit_imports(&pe, &mut recorder);
+
     let snap = recorder.snapshot(64);
     println!("ReXS PE64 Audit: {safe_name}");
     println!(
-        "  ImageBase: 0x{:016x}  SizeOfImage: 0x{:x}  Sections: {}  Imports: {} DLLs",
+        "  ImageBase: 0x{:016x}  SizeOfImage: 0x{:x}  Sections: {}  Imports: {} DLLs ({} symbols)",
         pe.optional.image_base,
         pe.optional.size_of_image,
         pe.sections.len(),
-        pe.imports.len()
+        pe.imports.len(),
+        hle_audit.total_imports
     );
+    println!(
+        "  HLE Coverage: native_forward={}  hle_implemented={}  hle_stubbed={}  unsupported={}  covered={:.1}%",
+        hle_audit.native_forward,
+        hle_audit.hle_implemented,
+        hle_audit.hle_stubbed,
+        hle_audit.unsupported,
+        hle_audit.covered_ratio() * 100.0
+    );
+    for dll in hle_audit.per_dll.iter().filter(|d| d.unsupported > 0) {
+        println!(
+            "    [unsupported] {}: {} / {} (sample: {})",
+            dll.dll_name,
+            dll.unsupported,
+            dll.total,
+            dll.unsupported_symbols
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
     println!(
         "  Relocs: {} blocks ({} entries)  StaticTLS: {}",
         relocs.blocks.len(),

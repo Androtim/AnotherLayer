@@ -10,7 +10,8 @@ use rexs_core::{AmdIsaInstruction, FlightRecorder, RexsError};
 use std::time::Instant;
 
 const RUNTIME_FUNCTION_SIZE: usize = 12;
-const MAX_RUNTIME_FUNCTIONS: usize = 262_144;
+/// Generous OOM sanity guard for `.pdata` (`4_000_000` entries ~= 48 MiB).
+const MAX_RUNTIME_FUNCTIONS_GUARD: usize = 4_000_000;
 
 /// Parsed `.pdata` `RUNTIME_FUNCTION` entry.
 // Spec: https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64#struct-runtime_function
@@ -164,8 +165,9 @@ pub fn parse_runtime_functions(
         )
     })?;
 
+    let dir_size = dir.size as usize;
     let dir_end = base_off
-        .checked_add(dir.size as usize)
+        .checked_add(dir_size)
         .ok_or_else(|| RexsError::parse("pe64::pdata", ".pdata directory offset overflow"))?;
     if dir_end > bytes.len() {
         return Err(RexsError::parse(
@@ -174,11 +176,28 @@ pub fn parse_runtime_functions(
         ));
     }
 
-    let count = (dir.size as usize) / RUNTIME_FUNCTION_SIZE;
-    if count > MAX_RUNTIME_FUNCTIONS {
+    if let Some(sec) = pe.sections.iter().find(|s| {
+        dir.virtual_address >= s.virtual_address
+            && dir.virtual_address.saturating_sub(s.virtual_address) < s.size_of_raw_data
+    }) {
+        let delta = dir.virtual_address.saturating_sub(sec.virtual_address) as usize;
+        let section_remaining = (sec.size_of_raw_data as usize).saturating_sub(delta);
+        if dir_size > section_remaining {
+            return Err(RexsError::parse(
+                "pe64::pdata",
+                format!(
+                    ".pdata directory size {dir_size} exceeds section `{}` raw bounds ({section_remaining} bytes)",
+                    sec.name
+                ),
+            ));
+        }
+    }
+
+    let count = dir_size / RUNTIME_FUNCTION_SIZE;
+    if count > MAX_RUNTIME_FUNCTIONS_GUARD {
         return Err(RexsError::parse(
             "pe64::pdata",
-            format!(".pdata entry count {count} exceeds safety cap"),
+            format!(".pdata entry count {count} exceeds OOM sanity guard ({MAX_RUNTIME_FUNCTIONS_GUARD})"),
         ));
     }
 
@@ -1246,5 +1265,79 @@ mod tests {
         assert_eq!(snap.loader.amd_isa_rewritten_total, 7);
         assert_eq!(snap.loader.ud_traps_unhandled, 0);
         assert_eq!(snap.rows_lost, 0);
+    }
+
+    #[test]
+    fn parses_large_pdata_table_over_300k_entries_and_enforces_section_bounds() {
+        // 305,000 RUNTIME_FUNCTION entries (~3.66 MB) exceeds the old 262,144 cap
+        // while staying cleanly within section bounds and the 4M OOM guard.
+        const ENTRY_COUNT: usize = 305_000;
+        let pdata_bytes = ENTRY_COUNT * RUNTIME_FUNCTION_SIZE;
+        let raw_pdata_off = 0x400usize;
+        let mut img = vec![0u8; raw_pdata_off + pdata_bytes];
+
+        crate::tests::write_u16(&mut img, 0, crate::IMAGE_DOS_SIGNATURE);
+        let e_lfanew = 0x80usize;
+        crate::tests::write_u32(&mut img, 0x3C, e_lfanew as u32);
+        crate::tests::write_u32(&mut img, e_lfanew, crate::IMAGE_NT_SIGNATURE);
+
+        let coff_off = e_lfanew + 4;
+        crate::tests::write_u16(&mut img, coff_off, crate::IMAGE_FILE_MACHINE_AMD64);
+        crate::tests::write_u16(&mut img, coff_off + 2, 1); // 1 section (.pdata)
+        crate::tests::write_u16(&mut img, coff_off + 16, 240);
+
+        let opt_off = coff_off + 20;
+        crate::tests::write_u16(&mut img, opt_off, crate::IMAGE_NT_OPTIONAL_HDR64_MAGIC);
+        crate::tests::write_u32(&mut img, opt_off + 32, 0x1000);
+        crate::tests::write_u32(&mut img, opt_off + 36, 0x200);
+        crate::tests::write_u32(&mut img, opt_off + 56, 0x40_0000);
+        crate::tests::write_u32(&mut img, opt_off + 60, 0x400);
+        crate::tests::write_u32(&mut img, opt_off + 108, 16);
+
+        let dir_base = opt_off + 112;
+        crate::tests::write_u32(
+            &mut img,
+            dir_base + crate::IMAGE_DIRECTORY_ENTRY_EXCEPTION * 8,
+            0x1000,
+        );
+        crate::tests::write_u32(
+            &mut img,
+            dir_base + crate::IMAGE_DIRECTORY_ENTRY_EXCEPTION * 8 + 4,
+            pdata_bytes as u32,
+        );
+
+        let sec_off = opt_off + 240;
+        img[sec_off..sec_off + 8].copy_from_slice(b".pdata\0\0");
+        crate::tests::write_u32(&mut img, sec_off + 8, pdata_bytes as u32);
+        crate::tests::write_u32(&mut img, sec_off + 12, 0x1000);
+        crate::tests::write_u32(&mut img, sec_off + 16, pdata_bytes as u32);
+        crate::tests::write_u32(&mut img, sec_off + 20, raw_pdata_off as u32);
+        crate::tests::write_u32(&mut img, sec_off + 36, 0x4000_0040);
+
+        for i in 0..ENTRY_COUNT {
+            let off = raw_pdata_off + i * RUNTIME_FUNCTION_SIZE;
+            let begin = 0x1000u32 + (i as u32) * 16;
+            crate::tests::write_u32(&mut img, off, begin);
+            crate::tests::write_u32(&mut img, off + 4, begin + 8);
+            crate::tests::write_u32(&mut img, off + 8, 0x2000);
+        }
+
+        let pe = Pe64Image::parse(&img).expect("synthetic large-pdata PE64 parses");
+        let funcs = parse_runtime_functions(&img, &pe).expect(">300k .pdata entries parse cleanly");
+        assert_eq!(funcs.len(), ENTRY_COUNT);
+        assert_eq!(funcs[0].begin_rva, 0x1000);
+        assert_eq!(
+            funcs[ENTRY_COUNT - 1].begin_rva,
+            0x1000u32 + ((ENTRY_COUNT - 1) as u32) * 16
+        );
+
+        // Verify section-bounds guard catches directory size exceeding section raw bounds
+        crate::tests::write_u32(
+            &mut img,
+            dir_base + crate::IMAGE_DIRECTORY_ENTRY_EXCEPTION * 8 + 4,
+            (pdata_bytes + 12) as u32,
+        );
+        let pe_over = Pe64Image::parse(&img).unwrap();
+        assert!(parse_runtime_functions(&img, &pe_over).is_err());
     }
 }

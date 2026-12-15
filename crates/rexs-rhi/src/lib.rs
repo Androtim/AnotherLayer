@@ -120,6 +120,38 @@ impl RhiCapabilities {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FenceHandle(pub u64);
 
+/// Logical command queue class mapped across D3D12 command lists and Vulkan queue families.
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_command_list_type
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CommandQueueKind {
+    Direct,
+    Compute,
+    Copy,
+}
+
+impl CommandQueueKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Compute => "compute",
+            Self::Copy => "copy",
+        }
+    }
+}
+
+/// Creation descriptor for a `GraphicsDevice` command queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandQueueDesc {
+    pub kind: CommandQueueKind,
+    pub priority: i32,
+    pub label: String,
+}
+
+/// Opaque command queue identifier managed by a `GraphicsDevice`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CommandQueueHandle(pub u64);
+
 /// Live video-memory telemetry snapshot from `VK_EXT_memory_budget` or `IDXGIAdapter3`.
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VK_EXT_memory_budget.html
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +191,10 @@ pub trait GraphicsDevice {
     fn backend_kind(&self) -> BackendKind;
     fn capabilities(&self) -> &RhiCapabilities;
     fn query_memory_budget(&self) -> Result<MemoryBudgetSnapshot, RexsError>;
+    fn create_command_queue(
+        &mut self,
+        desc: CommandQueueDesc,
+    ) -> Result<CommandQueueHandle, RexsError>;
     fn create_fence(&mut self, initial_value: u64) -> Result<FenceHandle, RexsError>;
     fn signal_fence(&mut self, fence: FenceHandle, value: u64) -> Result<(), RexsError>;
 }
@@ -364,7 +400,9 @@ mod tests {
     struct MockDevice {
         caps: RhiCapabilities,
         budget: MemoryBudgetSnapshot,
+        next_queue_id: u64,
         next_fence_id: u64,
+        last_queue_desc: Option<CommandQueueDesc>,
         last_signaled: Option<(FenceHandle, u64)>,
     }
 
@@ -379,6 +417,16 @@ mod tests {
 
         fn query_memory_budget(&self) -> Result<MemoryBudgetSnapshot, RexsError> {
             Ok(self.budget)
+        }
+
+        fn create_command_queue(
+            &mut self,
+            desc: CommandQueueDesc,
+        ) -> Result<CommandQueueHandle, RexsError> {
+            let id = self.next_queue_id;
+            self.next_queue_id += 1;
+            self.last_queue_desc = Some(desc);
+            Ok(CommandQueueHandle(id))
         }
 
         fn create_fence(&mut self, _initial_value: u64) -> Result<FenceHandle, RexsError> {
@@ -434,9 +482,23 @@ mod tests {
         let mut dev = MockDevice {
             caps: vk_caps,
             budget: snap(0.5, 8),
+            next_queue_id: 1,
             next_fence_id: 1,
+            last_queue_desc: None,
             last_signaled: None,
         };
+        let queue = dev
+            .create_command_queue(CommandQueueDesc {
+                kind: CommandQueueKind::Direct,
+                priority: 0,
+                label: "main-direct".to_owned(),
+            })
+            .expect("queue created");
+        assert_eq!(queue, CommandQueueHandle(1));
+        assert_eq!(
+            dev.last_queue_desc.as_ref().map(|d| d.kind),
+            Some(CommandQueueKind::Direct)
+        );
         let fence = dev.create_fence(0).expect("fence created");
         dev.signal_fence(fence, 42).expect("fence signaled");
         assert_eq!(dev.last_signaled, Some((fence, 42)));
