@@ -7,8 +7,8 @@
   "first_beta_release": "XBuild Build 1",
   "beta_milestone": "M9",
   "current_stage": "M4 & M5 (In Progress)",
-  "status_note": "4 of 10 stages done (M0–M3 complete; Stage 5 / M4 Input & Audio Mixer + Stage 6 / M5 RenderGraph, Shadow Mapping & Indirect Draws active): Entry #13 shipped declarative multi-pass RenderGraph (topological sort, cycle rejection, Sync2 barrier coalescing) + DrawIndexedIndirect translation, verified live on RTX 4060 Ti via --m5-render-graph (Compute indirect-args -> 512x512 D32_SFLOAT shadow map -> 1280x720 lit 3D indirect draws, SSIM=0.999971, 4.56x shadow contrast, 0 inversions, 408 us GPU, rows_lost == 0), alongside @arthurvanl's Linux AMD RX 6600 Mesa RADV verification (PRs #8–#14, #16–#17, Wave64 & VALU parity).",
-  "plain_status_note": "4 of 10 stages done · Stage 5 (Input & Audio Mixer) and Stage 6 (Multi-Pass RenderGraph, Shadow Mapping & Indirect Draws) active! Entry #13 added our automatic multi-pass RenderGraph planner, 2-pass directional shadow mapping, and GPU-driven indirect draw calls — verified live on our Windows RTX 4060 Ti at 99.997% visual accuracy with a real 4.56x shadow contrast ratio and zero lost telemetry rows, alongside @arthurvanl's Linux AMD RX 6600 Mesa RADV verification.",
+  "status_note": "4 of 10 stages done (M0–M3 complete; Stage 5 / M4 Input & Audio Mixer + Stage 6 / M5 RenderGraph, Shadow Mapping & Indirect Draws active): Entry #13 (64371bd) shipped declarative multi-pass RenderGraph (topological sort, cycle rejection, Sync2 barrier coalescing) + DrawIndexedIndirect translation, verified live on RTX 4060 Ti via --m5-render-graph (Compute indirect-args -> 512x512 D32_SFLOAT shadow map -> 1280x720 lit 3D indirect draws, SSIM=0.999971, 4.56x shadow contrast, 0 inversions, 408 us GPU, rows_lost == 0), alongside @Duty188's PR #19 (adaptive live-budget --m5-30min-soak surge scaling verified 6/6 recoveries, +0.0000 MiB/min Healthy on RTX 4070 Nobara Linux 44) and @arthurvanl's Linux AMD RX 6600 Mesa RADV verification (PRs #8–#14, #16–#17, Wave64 & VALU parity).",
+  "plain_status_note": "4 of 10 stages done · Stage 5 (Input & Audio Mixer) and Stage 6 (Multi-Pass RenderGraph, Shadow Mapping & Indirect Draws) active! Entry #13 (64371bd) added our automatic multi-pass RenderGraph planner, 2-pass directional shadow mapping, and GPU-driven indirect draw calls (99.997% visual accuracy, 4.56x shadow contrast, zero lost telemetry rows on RTX 4060 Ti), alongside @Duty188's PR #19 (30-min RTX 4070 Nobara Linux 44 soak: 6/6 recoveries, zero leaks) and @arthurvanl's Linux AMD RX 6600 Mesa RADV verification.",
   "repo_visibility": "public",
   "contact_email": "contact@minixs.dev",
   "planned_public_domain": "progress.minixs.dev",
@@ -38,6 +38,17 @@
       "m4_4k_parity_status": "pass",
       "m4_4k_parity_label": "4K RT ON: Passed (SSIM 1.000000)",
       "m4_rayquery_note": "Contributed by @arthurvanl on Linux Wayland Mesa RADV (Vulkan 1.4.363): 4K RT ON SSIM 1.000000, 3D depth pipeline SSIM 0.999866, all-crates rexs-e2e 3-frame pass, Wave64 subgroup_size_control=true, VALU ULP<=1, 30-min soak 6/6 recoveries (+0.0285 MiB/min OLS Healthy), vendor_align=4096 B, PRs #8–#14 & #16–#17",
+      "runtime_fps_status": "pending",
+      "runtime_fps_label": "Full FPS Benchmarks: Planned in Stage 9 (M8)"
+    },
+    {
+      "id": "rig3-nvidia-rtx4070-linux",
+      "label": "NVIDIA RTX 4070 12 GB (@Duty188)",
+      "os": "Nobara Linux 44",
+      "backends": ["Vulkan"],
+      "m2_bringup_status": "pass",
+      "m2_bringup_label": "VERIFIED: 30-Min Soak (6/6 Recoveries, +0.0000 MiB/min Healthy, PR #19)",
+      "m4_rayquery_note": "Contributed by @Duty188 on Nobara Linux 44 (NVIDIA RTX 4070 12 GB, Vulkan): adaptive live-budget external surge scaling for --m5-30min-soak (PR #19), verified across 5-min & 30-min endurance soaks (6/6 recoveries, +0.0000 MiB/min OLS Healthy) and parallel rexs-rhi Vulkan test diagnosis",
       "runtime_fps_status": "pending",
       "runtime_fps_label": "Full FPS Benchmarks: Planned in Stage 9 (M8)"
     },

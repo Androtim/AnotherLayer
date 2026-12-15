@@ -125,3 +125,11 @@ Every milestone enforces a **"Delete Before Advancing"** declutter audit (purge 
 | **M7** | **Full Graphics, Audio & Stability Fixes** | Fixing missing shader ops, lighting/shadow/RT artifacts, audio/video sync, controller input responsiveness, and long-session memory stability. |
 | **M8** | **Multi-Vendor Parity & Performance Tuning** | Verifying NVIDIA, AMD (Windows + Linux Mesa RADV), and Intel Arc with repeatable `N >= 3` paired `ABBA` FPS, 1% low frame-pacing, and 4K visual parity (`SSIM >= 0.990`) checks. |
 | **M9** | **First Public Beta (`XBuild Build 1`)** | Final build hardening, launcher support, automated reproducible build & `LICENSE` v1.0 manifest check, release notes, and public beta rollout as **`XBuild Build 1`** (followed by `Build 2`, `Build 3`, ...). |
+
+---
+
+## 8. Non-Affiliation, Trademark Disclaimer & Zero-Material Rule
+
+**XBuild** / **ReXS** is an independent software project built from scratch for hardware and API interoperability. It has **no affiliation, partnership, sponsorship, or endorsement** with Microsoft, AMD, NVIDIA, Intel, Khronos Group, or any other hardware or software vendor. Any third-party company, hardware, API, or specification names appear strictly as plain-text technical references and remain the trademarks of their respective owners.
+
+ReXS and XBuild maintain an absolute **zero-keys, zero-decryption, and zero-proprietary-files** rule: zero encryption or signing keys, zero decryption or security-bypass routines, and zero third-party copyrighted binaries, assets, shaders, or proprietary SDK headers are permitted in this repository.

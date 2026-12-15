@@ -69,3 +69,9 @@ cargo deny check licenses
 - [SECURITY.md](./SECURITY.md) — Private vulnerability reporting and zero-tolerance prohibited-content policy.
 - [CREDITS.md](./CREDITS.md) — Maintainers, contributors, testers, and public specification references.
 - [deny.toml](./deny.toml) — `cargo-deny` license and dependency allowlist policy.
+
+## Non-Affiliation & Trademark Disclaimer
+
+**XBuild** / **ReXS** is an independent interoperability and research software project built from scratch. It has **no affiliation, partnership, sponsorship, or endorsement** with Microsoft, AMD, NVIDIA, Intel, Khronos Group, or any other hardware or software vendor. All third-party product, API, architecture, and company names appear strictly as plain-text technical references for compatibility documentation and hardware verification, and remain the trademarks of their respective owners.
+
+ReXS and XBuild enforce a strict **zero-keys, zero-decryption, and zero-proprietary-files** rule: this repository contains zero encryption or signing keys, zero decryption or copy-protection bypass routines, and zero third-party copyrighted binaries, assets, shaders, or proprietary SDK headers.

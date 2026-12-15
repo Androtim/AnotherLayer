@@ -134,6 +134,7 @@ html,
 body {
   margin: 0;
   padding: 0;
+  width: 100%;
   background-color: var(--bg-page);
   color: var(--text-primary);
   font-family: var(--font-sans);
@@ -224,10 +225,15 @@ code {
 .nav-tabs {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
+  min-width: 0;
 }
 
 .nav-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   color: var(--text-secondary);
   text-decoration: none;
   font-size: 15.5px;
@@ -313,6 +319,12 @@ html[data-theme="dark"] .icon-moon {
 .main-shell {
   padding-top: 32px;
   padding-bottom: 64px;
+  min-width: 0;
+}
+
+.view-panel {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .card {
@@ -596,11 +608,15 @@ html[data-theme="dark"] .icon-moon {
   display: flex;
   flex-direction: column;
   gap: 24px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .day-card {
   padding: 30px 32px;
   border-left: 5px solid #2563eb;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .day-meta {
@@ -636,6 +652,7 @@ html[data-theme="dark"] .icon-moon {
   font-weight: 800;
   letter-spacing: -0.02em;
   line-height: 1.3;
+  overflow-wrap: anywhere;
 }
 
 .day-summary {
@@ -643,6 +660,7 @@ html[data-theme="dark"] .icon-moon {
   font-size: 16.5px;
   color: var(--text-secondary);
   line-height: 1.65;
+  overflow-wrap: anywhere;
 }
 
 .highlights-list {
@@ -652,6 +670,7 @@ html[data-theme="dark"] .icon-moon {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  min-width: 0;
 }
 
 .highlights-list li {
@@ -661,6 +680,12 @@ html[data-theme="dark"] .icon-moon {
   color: var(--text-primary);
   font-size: 16px;
   line-height: 1.6;
+  min-width: 0;
+}
+
+.highlights-list li > span:not(.highlight-check) {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .highlight-check {
@@ -686,6 +711,7 @@ html[data-theme="dark"] .icon-moon {
   font-size: 15.5px;
   color: var(--text-primary);
   line-height: 1.6;
+  overflow-wrap: anywhere;
 }
 
 .next-strip strong {
@@ -760,6 +786,13 @@ html[data-theme="dark"] .icon-moon {
   display: flex;
   flex-direction: column;
   gap: 20px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.disclosure-body > div {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .tech-subhead {
@@ -811,6 +844,11 @@ html[data-theme="dark"] .icon-moon {
   border: 1.5px solid var(--border);
   border-radius: 10px;
   background: var(--bg-hover);
+  min-width: 0;
+}
+
+.tech-shipped-item > div {
+  min-width: 0;
 }
 
 .sub-tag {
@@ -829,12 +867,14 @@ html[data-theme="dark"] .icon-moon {
   font-size: 14.5px;
   font-weight: 700;
   color: var(--text-primary);
+  overflow-wrap: anywhere;
 }
 
 .tech-item-detail {
   font-size: 14px;
   color: var(--text-secondary);
   margin-top: 3px;
+  overflow-wrap: anywhere;
 }
 
 .tech-item-file {
@@ -843,6 +883,8 @@ html[data-theme="dark"] .icon-moon {
   font-size: 12.5px;
   font-weight: 600;
   color: var(--accent-blue);
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .verify-list {
@@ -853,6 +895,13 @@ html[data-theme="dark"] .icon-moon {
   gap: 8px;
   font-size: 14px;
   color: var(--text-secondary);
+  min-width: 0;
+}
+
+.verify-list li,
+.plain-list li {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .tech-two-col {
@@ -1123,6 +1172,10 @@ html[data-theme="dark"] .icon-moon {
   border-top: none;
 }
 
+.gate-row > div {
+  min-width: 0;
+}
+
 .gate-id {
   font-size: 13px;
   font-weight: 700;
@@ -1134,18 +1187,21 @@ html[data-theme="dark"] .icon-moon {
   font-size: 15px;
   font-weight: 700;
   color: var(--text-primary);
+  overflow-wrap: anywhere;
 }
 
 .gate-criteria {
   font-size: 14px;
   color: var(--text-secondary);
   margin-top: 3px;
+  overflow-wrap: anywhere;
 }
 
 .gate-evidence {
   font-size: 13px;
   color: var(--text-muted);
   margin-top: 5px;
+  overflow-wrap: anywhere;
 }
 
 /* Telemetry View */
@@ -1430,6 +1486,12 @@ html[data-theme="dark"] .icon-moon {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 18px;
+  min-width: 0;
+}
+
+.raw-grid > div {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .table-scroll {
@@ -1485,18 +1547,26 @@ html[data-theme="dark"] .icon-moon {
   border: 1.5px solid var(--border);
   border-radius: 12px;
   background: var(--bg-hover);
+  min-width: 0;
+}
+
+.hardware-row > div {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .hardware-gpu {
   font-size: 16.5px;
   font-weight: 700;
   color: var(--text-primary);
+  overflow-wrap: anywhere;
 }
 
 .hardware-meta {
   font-size: 14px;
   color: var(--text-secondary);
   margin-top: 3px;
+  overflow-wrap: anywhere;
 }
 
 .hardware-right {
@@ -1988,5 +2058,149 @@ body.modal-open {
   .legal-fact-row {
     grid-template-columns: 1fr;
     gap: 2px;
+  }
+}
+
+/* Narrow Mobile & 390px Polish (<= 640px / <= 480px) */
+@media (max-width: 640px) {
+  .nav-tabs {
+    flex-wrap: wrap;
+  }
+
+  .nav-tab {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 0;
+  }
+
+  .tech-disclosure > summary {
+    flex-wrap: wrap;
+    gap: 6px 12px;
+  }
+
+  .disclosure-meta {
+    margin-right: 0;
+  }
+}
+
+@media (max-width: 480px) {
+  .container {
+    padding: 0 12px;
+  }
+
+  .topbar-inner {
+    gap: 8px;
+    padding-top: 10px;
+    padding-bottom: 10px;
+  }
+
+  .brand-lockup {
+    flex-shrink: 1;
+    min-width: 0;
+  }
+
+  .brand-sub {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .topbar-actions {
+    margin-left: auto;
+  }
+
+  .nav-tab {
+    padding: 8px 8px;
+    font-size: 13.5px;
+  }
+
+  .card,
+  .day-card,
+  .roadmap-card {
+    padding: 18px 14px;
+  }
+
+  .summary-card {
+    padding: 0;
+  }
+
+  .summary-banner {
+    padding: 20px 16px;
+  }
+
+  .summary-body {
+    padding: 18px 14px 20px;
+  }
+
+  .hero-title {
+    font-size: 24px;
+  }
+
+  .progress-rail {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .rail-node {
+    padding: 10px;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .rail-card-top {
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .rail-sub {
+    font-size: 10.5px;
+    white-space: normal;
+    text-align: right;
+    overflow-wrap: anywhere;
+  }
+
+  .rail-label {
+    font-size: 12.5px;
+    overflow-wrap: anywhere;
+  }
+
+  .tech-disclosure > summary {
+    padding: 12px 14px;
+  }
+
+  .disclosure-body {
+    padding: 14px;
+    gap: 14px;
+  }
+
+  .stat-tile {
+    padding: 12px 14px;
+    min-width: 0;
+  }
+
+  .inline-stat-v {
+    font-size: 16.5px;
+    overflow-wrap: anywhere;
+  }
+
+  .readout-v {
+    font-size: 13.5px;
+    overflow-wrap: anywhere;
+  }
+
+  .timeline {
+    padding-left: 36px;
+  }
+
+  .timeline::before {
+    left: 12px;
+  }
+
+  .timeline-marker {
+    left: -36px;
+    width: 28px;
+    height: 28px;
+    font-size: 10.5px;
   }
 }
