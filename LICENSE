@@ -1,9 +1,9 @@
 ================================================================================
-ReXS Source-Available Personal-Use & Inbound-PR-Only License
+ReXS / XBuild Source-Available Personal-Use & Inbound-PR-Only License
 STATUS: DRAFT v1 (FOR MAINTAINER REVIEW — NOT FINAL LEGAL COUNSEL)
 ================================================================================
 
-Copyright (c) 2026 Androtim and ReXS Maintainers. All rights reserved.
+Copyright (c) 2026 Androtim and ReXS / XBuild Maintainers. All rights reserved.
 
 NOTE: This document is Draft v1 prepared for maintainer and legal-counsel review
 prior to the first public release. Do not redistribute binaries or solicit
@@ -43,7 +43,7 @@ You must preserve all copyright notices, this LICENSE file, and CREDITS.md
 intact in all copies of the Software.
 
 6. Auxiliary Tooling & Third-Party Notices
-Standalone clean-room benchmark schemas or auxiliary tooling explicitly marked
+Standalone from-scratch benchmark schemas or auxiliary tooling explicitly marked
 with an OSI-approved license header (e.g., MIT OR Apache-2.0) in their
 respective subtrees remain governed by those headers where applicable. Third-party
 redistributable SDK components (if any are later integrated) remain subject to

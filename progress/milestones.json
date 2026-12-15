@@ -202,12 +202,12 @@
     },
     {
       "id": "M6",
-      "title": "First Public Beta (Build1)",
-      "target_brand": "Build1",
+      "title": "First Public Beta (XBuild Build 1)",
+      "target_brand": "XBuild",
       "status": "pending",
-      "plain_description": "Final polish, multi-PC testing across NVIDIA and AMD graphics cards, and officially launching the first working beta as Build1.",
-      "summary": "Reproducible release build, build & license manifest, final LICENSE review, and transition from working name ReXS to Build1.",
-      "exit_criteria": "Automated reproducible build & license manifest, final legal review of LICENSE, full regression matrix green on multi-vendor GPU rigs, and maintainer tag for first official release.",
+      "plain_description": "Final polish, multi-PC testing across NVIDIA and AMD graphics cards, and officially launching the first working beta as XBuild Build 1 (with later betas named Build 2, Build 3, etc.).",
+      "summary": "Reproducible release build, build & license manifest, final LICENSE review, and transition from working codename ReXS to XBuild (starting with XBuild Build 1).",
+      "exit_criteria": "Automated reproducible build & license manifest, final legal review of LICENSE, full regression matrix green on multi-vendor GPU rigs, and maintainer tag for XBuild Build 1.",
       "gates": [
         {
           "id": "M6-G1",
@@ -225,9 +225,9 @@
         },
         {
           "id": "M6-G3",
-          "label": "Working Beta Brand Cutover (ReXS -> Build1)",
+          "label": "Working Beta Brand Cutover (ReXS -> XBuild Build 1)",
           "status": "pending",
-          "acceptance_criteria": "Tag Build1 working beta release and flip progress/config.json display_name from ReXS to Build1.",
+          "acceptance_criteria": "Tag XBuild Build 1 working beta release (followed by Build 2, Build 3, ...) and flip progress/config.json display_name from ReXS to XBuild.",
           "evidence": "Pending M1-M5 completion."
         }
       ]

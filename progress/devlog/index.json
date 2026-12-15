@@ -4,8 +4,8 @@
     {
       "date": "2026-12-15",
       "file": "2026-12-15.json",
-      "title": "Day 1: M0 (5/5), M1 (4/4), M2 (4/4) & M3 (2/2) Live RTX 4060 Ti Streaming and Closed-Loop VRAM Recovery",
-      "stage": "M3 (2/2 complete) -> M4",
+      "title": "Day 1: M0–M4 Complete + Entry #6 Live W^X PE64 Execution & Shader Loops Verified",
+      "stage": "M5 In Progress",
       "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"]
     }
   ]

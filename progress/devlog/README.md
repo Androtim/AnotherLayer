@@ -2,11 +2,11 @@
 
 This directory stores structured daily engineering logs (`YYYY-MM-DD.json`) rendered by the local Progress Tracker preview (`site/`) and validated by CI (`cargo run -p xtask -- devlog-check`).
 
-## Branding Rule (`ReXS` -> `Build1`)
+## Branding Rule (`ReXS` -> `XBuild`)
 
-- **ReXS** is the working/bridging name during early milestones (`M0`–`M5`).
-- At working beta (`M6`), the project transitions to **Build1**.
-- All UI titles, headings, and status labels read from [`../config.json`](../config.json) (`display_name`), making the cutover a single-field config change.
+- **ReXS** is the working/engineering codename during early milestones (`M0`–`M5`).
+- At working beta (`M6`), the project transitions to **XBuild**, with beta releases named **Build 1**, **Build 2**, etc. (so the first public beta is **XBuild Build 1**).
+- All UI titles, headings, and status labels read from [`../config.json`](../config.json) (`display_name`, `release_name`, `first_beta_release`), making the cutover a single-field config change.
 
 ## Adding a New Day Entry
 
@@ -20,7 +20,7 @@ This directory stores structured daily engineering logs (`YYYY-MM-DD.json`) rend
    cargo run -p xtask -- devlog-check
    ```
 
-## Clean-Room & Honesty Rules
+## Original-Work & Honesty Rules
 
 - Never include proprietary title names, banned origin strings, shader-override paths, or secrets/tokens (`xtask policy` enforces this).
 - Label every non-hardware simulation as `Synthetic Harness (M0/M1)` (`source: "synthetic_unit_harness"`).

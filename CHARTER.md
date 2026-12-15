@@ -1,16 +1,16 @@
-# ReXS Clean-Room Architecture Charter
+# ReXS (→ XBuild) Architecture Charter
 
-> **Scope & Epistemic Basis:** Standalone architecture and engineering charter for **ReXS**, a clean-room Windows + Linux compatibility layer. Grounded strictly in public hardware/API specifications and empirical hardware verification.
+> **Scope & Design Basis:** Standalone architecture and engineering charter for **ReXS** (working engineering codename during `M0`–`M5`; public product name **XBuild**, starting with beta **`XBuild Build 1`**, followed by `Build 2`, etc.), a Windows + Linux compatibility layer built from scratch. Grounded strictly in public hardware/API specifications and empirical hardware verification.
 
 ---
 
-## 1. Clean-Room Rule #0 & Governance Invariants
+## 1. Original-Work Rule #0 & Governance Guarantees
 
 1. **Zero-Line Inheritance Firewall:** Zero source lines, zero copied helper functions, zero shader-replacement directories, zero proprietary binary constant tables, and zero proprietary title assets or names may enter this repository.
-2. **Two-Room Chinese Wall:**
-   - **Room 1 (Black-Box Recon):** Inspects legally owned executables only at binary/runtime boundaries using neutral static/trace inspection tools and emits neutral interface specifications into `specs/`.
-   - **Room 2 (Clean-Room Implementation):** Reads only `specs/`, this repository, and official vendor manuals (Microsoft PE/COFF & DirectX-Specs, Khronos Vulkan 1.3/1.4 & SPIR-V, AMD RDNA ISA manuals).
-3. **Mandatory Provenance Tags:** Every PE/ABI struct, ISA opcode table, or graphics extension constant carries an adjacent `// Spec: <Official Vendor URL or specs/<id>>` comment.
+2. **Two-Room Separation:**
+   - **Room 1 (Black-Box Recon):** Inspects executables only at binary/runtime boundaries using neutral static/trace inspection tools and emits neutral interface specifications into `specs/`.
+   - **Room 2 (From-Scratch Implementation):** Reads only `specs/`, this repository, and official vendor manuals (Microsoft PE/COFF & DirectX-Specs, Khronos Vulkan 1.3/1.4 & SPIR-V, AMD RDNA ISA manuals).
+3. **Mandatory Specification Tags:** Every PE/ABI struct, ISA opcode table, or graphics extension constant carries an adjacent `// Spec: <Official Vendor URL or specs/<id>>` comment.
 4. **Automated Enforcement (`xtask policy` + `cargo-deny`):**
    - `cargo run -p xtask -- policy` rejects banned origin strings, proprietary title identifiers, shader-replacement paths, legacy binary table references, GPL/copyleft license markers in manifests/lockfiles, blobs `> 1 MB`, and secret patterns.
    - `cargo-deny` (`deny.toml`) enforces a strict permissive dependency allowlist (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `Unicode-3.0`) and blocks GPL/LGPL/AGPL/SSPL propagation.
@@ -23,9 +23,9 @@
 ReXS targets **Windows x86-64** and **Linux x86-64** with a strict acyclic workspace dependency DAG:
 
 - `crates/rexs-core` — Leaf shared crate: build metadata, structured `RexsError`, platform/ISA capability summaries, and lossless telemetry records.
-- `crates/rexs-loader` — Clean-room PE32+ parser, RVA mapper, import/exception directory inspection, and (M1+) static TLS + eager `.pdata` AMD-ISA rewriter (`clzero`, `insertq`, `extrq`, `wait` -> native x86-64/SSE2 thunks).
+- `crates/rexs-loader` — From-scratch PE32+ parser, RVA mapper, import/exception directory inspection, and (M1+) static TLS + eager `.pdata` AMD-ISA rewriter (`clzero`, `insertq`, `extrq`, `wait` -> native x86-64/SSE2 thunks).
 - `crates/rexs-rhi` — Thin graphics abstraction (`rexs-rhi`) unifying a **Vulkan 1.3/1.4** cross-platform backend (Windows + Linux `winevulkan`/WSI) and a **D3D12** Windows reference oracle, plus live memory-budget telemetry and closed-loop adaptive VRAM control.
-- `crates/rexs-bench` — Clean-room JSON benchmark & telemetry schema (`schema_version: 1`) and statistical summary engine (`mean`, `p50`, `p95`, `p99`, `1% low`, `0.1% low`, frame-time stability). Runs strictly out-of-process from any runtime binary.
+- `crates/rexs-bench` — From-scratch JSON benchmark & telemetry schema (`schema_version: 1`) and statistical summary engine (`mean`, `p50`, `p95`, `p99`, `1% low`, `0.1% low`, frame-time stability). Runs strictly out-of-process from any runtime binary.
 - `xtask` — Repository policy verification (`policy`) and automation tasks.
 
 *(Additional runtime crates — `abi`, `mem`, `shader`, `formats`, `d3d12x`, `hle`, `app` — are introduced only when milestone gates unlock them, with zero orphaned workspace crates.)*
@@ -99,7 +99,7 @@ Do not re-introduce any of the following empirically falsified approaches withou
 | **5** | **Blind Helper Thread Scaling (`6 -> 8` workers)** | Adds private RAM and worsens `p99` without reducing GPU idle time. | Eliminate lock contention, coalesce barriers, and track static read-masks. |
 | **6** | **Fixed Write-Watch Gap & Parallel Scan Helper** | Syscall/lock contention regresses scan time (`+9%`). | Single-owner dynamic range coalescing with `64 KiB` page strictness. |
 | **7** | **Remembered Clean Indices & Double Sift** | Redundant tracking regresses mixed workloads (`+4%` per frame). | Single-pass dirty-span filtering. |
-| **8** | **Unsafe Loop-Invariant Descriptor Hoisting** | Hoisting guarded conditional handles past predicates breaks correctness. | Hoist resource/descriptor loads only when uniform execution equivalence is proven. |
+| **8** | **Unsafe Loop-Hoisted Descriptor Loads** | Hoisting guarded conditional handles past predicates breaks correctness. | Hoist resource/descriptor loads only when uniform execution equivalence is proven. |
 | **9** | **Book-Only Pipeline Deferral** | Title creation paths still compile cold PSOs, increasing total builds & startup time. | Hook the single authoritative PSO factory with demand-filtered active catalogs. |
 | **10** | **Static VRAM `if/else` Cliffs & Local Pool Triggers** | Hardcoded `< 8 / < 12 GiB` offsets and boot-time pins cause OOMs or permanent mip blur. | Closed-loop adaptive controller driven by live DXGI / `VK_EXT_memory_budget` hysteresis. |
 | **11** | **Unconditional `VK_EXT_descriptor_buffer`** | Driver instability/device-loss across vendor drivers and stride mismatches. | `VK_EXT_descriptor_indexing` (`updateAfterBind`) + BDA + `VK_KHR_push_descriptor`. |
@@ -116,9 +116,9 @@ Every milestone enforces a **"Delete Before Advancing"** declutter audit (purge 
 | Gate | Scope | Exit Criteria |
 | :--- | :--- | :--- |
 | **M0** | **Foundation & Governance** | Git repo initialized with `LICENSE` (Draft v1), `CHARTER.md`, `CONTRIBUTING.md`, `CREDITS.md`, `deny.toml`; `xtask policy`, `cargo fmt`, `cargo clippy`, `cargo test`, and CI workflow green across Windows + Linux. |
-| **M1** | **PE64 Mapping & `.pdata` ISA Rewriter** | Clean-room PE64 mapper, static TLS, eager `.pdata` AMD-ISA rewriter (`clzero`/`insertq`/`extrq`/`wait`), minimal HLE reaching first GPU device/queue init with `0` unhandled `#UD` traps and lossless event trace. |
+| **M1** | **PE64 Mapping & `.pdata` ISA Rewriter** | From-scratch PE64 mapper, static TLS, eager `.pdata` AMD-ISA rewriter (`clzero`/`insertq`/`extrq`/`wait`), minimal HLE reaching first GPU device/queue init with `0` unhandled `#UD` traps and lossless event trace. |
 | **M2** | **Thin `rexs-rhi` Bring-Up & First Draw Oracles** | `D3D12` oracle + `Vulkan 1.3/1.4` backend, 2-level `64 KiB` VA page table, 5-class ownership, shader pipeline with `>= 98%` `spirv-val` pass rate, 100% GPU differential ISA oracle parity, and first deterministic frame `SSIM >= 0.995` vs `D3D12` oracle. |
 | **M3** | **Streaming, Memory Reuse & Closed-Loop VRAM Stability** | Async transfer streaming, `32 MiB` bounded placed reuse, `4 KiB` small-texture pool (with vendor alignment guard), `4 MiB` readback cap, and live closed-loop VRAM pressure recovery passing synthetic thrash/pressure tests with `0` OOM/DRED. |
 | **M4** | **Full Fidelity & Hardware Ray Tracing** | Full command-list/shader coverage, hardware `RayQuery` lowering + serialized AS storage, HDR/VRR swapchain bridge, and deterministic 4K visual parity (`SSIM >= 0.990`) with RT OFF & RT ON. |
 | **M5** | **Cross-Platform Linux Parity & Endurance Soaks** | Full Linux `winevulkan`/WSI feature parity with Windows, multi-hour VRAM pressure soak tests proving bidirectional quality recovery, `0` validation/TDR errors, and `N >= 3` paired `ABBA` median+IQR gates. |
-| **M6** | **Release Hardening & RC Packaging** | Automated reproducible build & provenance manifest, final legal review of `LICENSE`, full regression matrix green on multi-vendor GPU rigs, and maintainer tag for first official release. |
+| **M6** | **Release Hardening & `XBuild Build 1` Packaging** | Automated reproducible build & license manifest, final legal review of `LICENSE`, full regression matrix green on multi-vendor GPU rigs, and maintainer tag for first official public beta **`XBuild Build 1`** (followed by `Build 2`, `Build 3`, ...). |

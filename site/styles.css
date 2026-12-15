@@ -376,6 +376,11 @@ html[data-theme="dark"] .icon-moon {
   flex-wrap: wrap;
 }
 
+.summary-top > div {
+  min-width: 0;
+  max-width: 100%;
+}
+
 .eyebrow {
   display: inline-block;
   font-size: 13.5px;
@@ -722,6 +727,8 @@ html[data-theme="dark"] .icon-moon {
 .commit-chip {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
+  max-width: 100%;
   gap: 8px;
   padding: 7px 12px;
   background: var(--bg-subtle);
@@ -729,6 +736,7 @@ html[data-theme="dark"] .icon-moon {
   border-radius: 8px;
   font-size: 13.5px;
   color: var(--text-secondary);
+  overflow-wrap: anywhere;
 }
 
 .commit-sha {

@@ -1,6 +1,6 @@
 # Public Launch Security Checklist
 
-This checklist tracks what is already locked down on `Androtim/ReXS` (while **PRIVATE**) and the final switches to flip the moment the repository is ready to become **PUBLIC**.
+This checklist tracks what is already locked down on `Androtim/ReXS` (working codename for **XBuild**; first public beta **`XBuild Build 1`**, followed by `Build 2`, `Build 3`, ...) while **PRIVATE**, and the final switches to flip the moment the repository is ready to become **PUBLIC**.
 
 ---
 

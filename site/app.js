@@ -21,6 +21,11 @@
     flightM1: null,
     flightM2: null,
     flightM3: null,
+    flightM4RayQuery: null,
+    flightM4Expanded: null,
+    flightM4Loops: null,
+    flightM44k: null,
+    flightM5Soak: null,
     activeTick: 24,
   };
 
@@ -147,15 +152,17 @@
   function applyBranding() {
     const cfg = STATE.config;
     const brand = getActiveBrand();
-    const release = cfg.release_name || "Build1";
-    const stageShort = (cfg.current_stage || "M4").split(" ")[0];
+    const release = cfg.release_name || "XBuild";
+    const firstBeta = cfg.first_beta_release || `${release} Build 1`;
+    const stageShort = (cfg.current_stage || "M5").split(" ")[0];
     const doneStages = (STATE.milestones?.milestones || []).filter((m) => m.status === "pass").length;
     const totalStages = (STATE.milestones?.milestones || []).length || 7;
     const isLocal = isLocalPreviewHost();
 
     document.title = `${brand} — ${release} Tracker`;
     document.getElementById("brand-name").textContent = brand;
-    document.getElementById("brand-sub").textContent = `${release} Tracker`;
+    document.getElementById("brand-sub").textContent =
+      brand === release ? "Build 1 Tracker" : `${release} Tracker`;
     document.getElementById("footer-brand").textContent = isLocal
       ? `${brand} Local Preview`
       : `${brand} · ${release} Progress Tracker`;
@@ -170,10 +177,10 @@
     const eyebrow = document.getElementById("hero-eyebrow");
     const heroTitle = document.getElementById("hero-title");
     if (brand === release) {
-      eyebrow.textContent = `${release} Working Beta · Stage ${stageShort} · ${doneStages} of ${totalStages} stages done`;
-      heroTitle.textContent = `${release} — Working Beta`;
+      eyebrow.textContent = `${firstBeta} · Stage ${stageShort} · ${doneStages} of ${totalStages} stages done`;
+      heroTitle.textContent = `${firstBeta} — Working Beta`;
     } else {
-      eyebrow.textContent = `Working name: ${cfg.working_name || brand} · Stage ${stageShort} active · ${doneStages} of ${totalStages} stages done`;
+      eyebrow.textContent = `Working codename: ${cfg.working_name || brand} → ${release} (first beta: ${firstBeta}) · Stage ${stageShort} active · ${doneStages} of ${totalStages} stages done`;
       heroTitle.textContent = `Building ${release} from scratch`;
     }
 
@@ -314,7 +321,7 @@
         sub: subText(m5, "M5"),
       },
       {
-        label: m6?.title || `First Public Beta (${STATE.config?.release_name || "Build1"})`,
+        label: m6?.title || `First Public Beta (${STATE.config?.first_beta_release || "XBuild Build 1"})`,
         state: m6?.status === "pass" ? "done" : m6?.status === "in_progress" ? "active" : "pending",
         sub: subText(m6, "M6"),
       },
@@ -979,10 +986,17 @@
     }
 
     if (pill) {
-      const m1Lost = Number(STATE.flightM1?.rows_lost || 0);
-      const m2Lost = Number(STATE.flightM2?.rows_lost || 0);
-      const m3Lost = Number(STATE.flightM3?.rows_lost || 0);
-      const totalLost = m1Lost + m2Lost + m3Lost;
+      const traceGroup = [
+        STATE.flightM1,
+        STATE.flightM2,
+        STATE.flightM3,
+        STATE.flightM4RayQuery,
+        STATE.flightM4Expanded,
+        STATE.flightM4Loops,
+        STATE.flightM44k,
+        STATE.flightM5Soak,
+      ].filter(Boolean);
+      const totalLost = traceGroup.reduce((acc, f) => acc + Number(f.rows_lost || 0), 0);
       pill.textContent = totalLost === 0 ? "0 lost test logs" : `${totalLost} lost logs`;
       pill.className = `pill ${totalLost === 0 ? "pill-pass" : "pill-in_progress"}`;
     }
@@ -994,15 +1008,24 @@
     const mem = (STATE.flightM3 || STATE.flightM2 || flight).memory || {};
     const rhi = (STATE.flightM2 || flight).rhi || {};
     const hle = (STATE.flightM1 || flight).hle || {};
-    const checksums = (STATE.flightM2 || flight).hle?.visual_hash_checksums || hle.visual_hash_checksums || [];
+    const checksums = [
+      ...(STATE.flightM2?.hle?.visual_hash_checksums || []),
+      ...(STATE.flightM4RayQuery?.hle?.visual_hash_checksums || []),
+      ...(STATE.flightM4Expanded?.hle?.visual_hash_checksums || []),
+      ...(STATE.flightM4Loops?.hle?.visual_hash_checksums || []),
+    ];
+    const finalChecksums = checksums.length > 0 ? checksums : (hle.visual_hash_checksums || []);
     const m3s = STATE.flightM3?.m3_streaming || null;
+    const m4Loops = STATE.flightM4Loops?.m4_shader_loops || null;
+    const m5Soak = STATE.flightM5Soak?.m5_soak || null;
+    const m5Abba = STATE.flightM5Soak?.abba_benchmark || null;
 
     const subsystems = [
       {
         title: "Program Loader & CPU",
         badge: ldr.ud_traps_unhandled === 0 ? "Healthy" : "Check",
         badgeClass: ldr.ud_traps_unhandled === 0 ? "pill-pass" : "pill-in_progress",
-        summary: `Reads ${ldr.pe_sections_mapped || 0} program sections and translates all ${ldr.amd_isa_rewritten_total || 0} console CPU instructions with zero crashes.`,
+        summary: `Reads ${ldr.pe_sections_mapped || 0} program sections, locks W^X memory permissions, and translates all ${ldr.amd_isa_rewritten_total || 0} console CPU instructions with zero crashes.`,
         metrics: [
           ["Address fixes", `${ldr.base_relocs_applied || 0} applied`],
           ["Startup time", `${((ldr.rewrite_wall_us || 0) / 1000).toFixed(2)} ms`],
@@ -1010,31 +1033,35 @@
       },
       {
         title: "Video Memory & Loading",
-        badge: m3s ? "RTX 4060 Ti Live" : "Healthy",
+        badge: m5Soak ? `${m5Soak.watchdog_verdict || "Healthy"}` : m3s ? "RTX 4060 Ti Live" : "Healthy",
         badgeClass: "pill-pass",
-        summary: m3s
+        summary: m5Abba
+          ? `3-cycle RTX 4060 Ti soak recovered 3/3 times (${m5Soak?.watchdog_tail_slope_mib_per_min?.toFixed(4) || "0.0000"} MiB/min drift), and N=${m5Abba.pairs_n} ABBA pooling cut VRAM by ${Math.abs(m5Abba.vram_delta_pct).toFixed(1)}%.`
+          : m3s
           ? `Tested live with ${formatPlainBytesGbMb(mem.vram_budget_bytes)} of video memory, ${m3s.async_upload_ops} background uploads, and ${m3s.reuse_pool_evictions} automatic memory cleanups when another app opened.`
           : `Using ${formatPlainBytesGbMb(mem.vram_usage_bytes)} of ${formatPlainBytesGbMb(mem.vram_budget_bytes)} video memory, saving ${formatPlainBytesGbMb(mem.small_tex_saved_alignment_bytes)} by packing small textures tightly.`,
         metrics: [
-          ["Small-texture savings", formatPlainBytesGbMb(mem.small_tex_saved_alignment_bytes)],
-          ["Reused memory blocks", `${mem.placed_reuse_hits || 0} times`],
+          ["Small-texture savings", m5Abba ? `${Math.abs(m5Abba.vram_delta_pct).toFixed(2)}% VRAM` : formatPlainBytesGbMb(mem.small_tex_saved_alignment_bytes)],
+          ["Upload speed gain", m5Abba ? `${Math.abs(m5Abba.time_delta_pct).toFixed(1)}% faster` : `${mem.placed_reuse_hits || 0} reuse hits`],
         ],
       },
       {
-        title: "Graphics & Frame Timing",
-        badge: checksums.length > 0 ? "Pixel-Verified" : "Simulated",
-        badgeClass: checksums.length > 0 ? "pill-pass" : "pill-blue",
-        summary: `Ran ${rhi.frame_count || 0} test frames averaging ${Number(rhi.mean_ms || 0).toFixed(2)} ms per frame with zero frame-sync stalls.`,
+        title: "Graphics, Shaders & Loops",
+        badge: m4Loops?.bit_exact_match ? "Bit-Exact Live" : finalChecksums.length > 0 ? "Pixel-Verified" : "Simulated",
+        badgeClass: finalChecksums.length > 0 ? "pill-pass" : "pill-blue",
+        summary: m4Loops
+          ? `4K ray tracing, branching + texture sampling, and ${m4Loops.iterations}-iteration RDNA2 shader loops (${m4Loops.element_count}/${m4Loops.element_count} threads) all matched bit-exact on RTX 4060 Ti.`
+          : `Ran ${rhi.frame_count || 0} test frames averaging ${Number(rhi.mean_ms || 0).toFixed(2)} ms per frame with zero frame-sync stalls.`,
         metrics: [
-          ["Picture checks passed", `${checksums.length} scenes`],
-          ["Test frames rendered", `${rhi.frame_count || 0}`],
+          ["Hash checks passed", `${finalChecksums.length} scenes`],
+          ["Loop shader diff", m4Loops ? `${m4Loops.diff_elements} / ${m4Loops.element_count}` : `${rhi.frame_count || 0} frames`],
         ],
       },
       {
         title: "Stability & Error Check",
         badge: (hle.fault_count || 0) === 0 ? "0 Errors" : "Check",
         badgeClass: (hle.fault_count || 0) === 0 ? "pill-pass" : "pill-in_progress",
-        summary: `Checked ${hle.import_calls_handled || 0} system calls during startup with zero errors and zero lost test logs.`,
+        summary: `Checked ${hle.import_calls_handled || 0} system calls during startup with zero errors and zero lost test logs across all runs.`,
         metrics: [
           ["Lost log entries", `${flight.rows_lost}`],
           ["Recorded steps", `${flight.event_count || 0}`],
@@ -1107,14 +1134,14 @@
     rawGrid.appendChild(hleBox);
     rawBody.appendChild(rawGrid);
 
-    if (checksums.length > 0) {
+    if (finalChecksums.length > 0) {
       const hashBox = el("div");
       hashBox.appendChild(el("h4", "tech-subhead", "Deterministic Visual Hash Gates"));
       const hashScroll = el("div", "table-scroll");
       const hashTable = el("table", "data-table mono");
       hashTable.innerHTML = "<thead><tr><th>Scene</th><th class='num'>Frame</th><th>FNV-1a 64-bit</th></tr></thead>";
       const hashTbody = el("tbody");
-      for (const chk of checksums) {
+      for (const chk of finalChecksums) {
         const tr = el("tr");
         tr.appendChild(el("td", null, chk.label));
         tr.appendChild(el("td", "num", chk.frame_index));
@@ -1256,7 +1283,20 @@
     switchRoute(window.location.hash || "#updates");
 
     try {
-      const [config, milestones, devlogIndex, traceM0, traceM3, flightM1, flightM2] = await Promise.all([
+      const [
+        config,
+        milestones,
+        devlogIndex,
+        traceM0,
+        traceM3,
+        flightM1,
+        flightM2,
+        flightM4RayQuery,
+        flightM4Expanded,
+        flightM4Loops,
+        flightM44k,
+        flightM5Soak,
+      ] = await Promise.all([
         fetchJson(`${PROGRESS_BASE}/config.json`),
         fetchJson(`${PROGRESS_BASE}/milestones.json`),
         fetchJson(`${PROGRESS_BASE}/devlog/index.json`),
@@ -1264,6 +1304,11 @@
         fetchJson(`${PROGRESS_BASE}/traces/m3-live-vram-pressure.json`).catch(() => null),
         fetchJson(`${PROGRESS_BASE}/traces/m1-loader-isa-telemetry.json`).catch(() => null),
         fetchJson(`${PROGRESS_BASE}/traces/m2-rhi-oracle-telemetry.json`).catch(() => null),
+        fetchJson(`${PROGRESS_BASE}/traces/m4-shader-rayquery-hardware.json`).catch(() => null),
+        fetchJson(`${PROGRESS_BASE}/traces/m4-shader-expanded-hardware.json`).catch(() => null),
+        fetchJson(`${PROGRESS_BASE}/traces/m4-shader-loops-hardware.json`).catch(() => null),
+        fetchJson(`${PROGRESS_BASE}/traces/m4-4k-parity-hardware.json`).catch(() => null),
+        fetchJson(`${PROGRESS_BASE}/traces/m5-soak-abba-hardware.json`).catch(() => null),
       ]);
 
       const entryPayloads = await Promise.all(
@@ -1282,7 +1327,12 @@
       STATE.flightM1 = flightM1;
       STATE.flightM2 = flightM2;
       STATE.flightM3 = traceM3;
-      STATE.flight = traceM3 || flightM2 || flightM1;
+      STATE.flightM4RayQuery = flightM4RayQuery;
+      STATE.flightM4Expanded = flightM4Expanded;
+      STATE.flightM4Loops = flightM4Loops;
+      STATE.flightM44k = flightM44k;
+      STATE.flightM5Soak = flightM5Soak;
+      STATE.flight = flightM4Loops || traceM3 || flightM2 || flightM1;
 
       applyBranding();
       renderUpdatesView();

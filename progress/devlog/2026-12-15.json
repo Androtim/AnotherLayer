@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "date": "2026-12-15",
-  "title": "Day 1: M0–M4 Complete — HDR10/VRR Swapchain Bridge & Live 4K RT OFF/ON Hardware Parity",
-  "plain_title": "Day 1: Core engine, graphics, smart memory, ray tracing & 4K display support complete",
+  "title": "Day 1: M0–M4 Complete, Entry #6 Live W^X PE64 Execution & Shader Loops Verified",
+  "plain_title": "Day 1: Core engine, graphics, ray tracing, live W^X runtime & shader loops verified",
   "stage": "M5 In Progress",
   "brand": "ReXS",
   "summary": "Completed M0–M4 and began M5: added the EU/French legal, GDPR privacy & contact modal (contact@minixs.dev, progress.minixs.dev) to site/ and SECURITY.md, implemented the rolling OLS MemoryGrowthWatchdog (crates/rexs-rhi/src/watchdog.rs), cross-platform Linux Wayland/X11/Win32 WSI & Mesa RADV quirk layer (crates/rexs-rhi/src/wsi.rs), and N>=3 paired ABBA statistical benchmark harness (crates/rexs-bench/src/abba.rs). Verified live on RTX 4060 Ti via rexs-gpu-probe --m5-soak: 180-tick 3-cycle VRAM pressure soak passed with 3/3 full recoveries (T42, T102, T162), 0 OOM, 0 device-lost, watchdog Healthy (0.0000 MiB/min tail slope), rows_lost == 0, plus N=3 paired ABBA GPU comparison (-93.75% aligned VRAM, -91.06% upload time, SignificantGain).",
@@ -27,7 +27,7 @@
   "commits": [
     {
       "sha": "206de9a",
-      "message": "chore: bootstrap clean-room ReXS workspace (M0)"
+      "message": "chore: bootstrap from-scratch ReXS workspace (M0)"
     },
     {
       "sha": "dd045b3",
@@ -250,6 +250,6 @@
     "Stage M5 in progress: 3-cycle RTX 4060 Ti soak, MemoryGrowthWatchdog, N=3 paired ABBA harness, and cross-platform WSI tests pass; multi-hour endurance soak, real Linux AMD RX 7900 XTX hardware verification, and live workload frame-rate benchmarks remain pending."
   ],
   "next_day_focus": [
-    "Complete Stage M5: run multi-hour VRAM endurance soak and real Linux AMD RX 7900 XTX WSI/RADV parity verification before M6 Build1 beta cutover."
+    "Complete Stage M5: run multi-hour VRAM endurance soak and real Linux AMD RX 7900 XTX WSI/RADV parity verification before M6 XBuild Build 1 beta cutover."
   ]
 }

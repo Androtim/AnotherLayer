@@ -1,4 +1,4 @@
-# Collaborator Starter Issues (`ReXS` / `Build1`)
+# Collaborator Starter Issues (`ReXS` → `XBuild` / `Build 1`, `Build 2`, ...)
 
 > **Status:** Ready to open once `Androtim/ReXS` transitions from private preview to public visibility.  
 > **Contribution rules:** Every PR must follow [`CONTRIBUTING.md`](../CONTRIBUTING.md) (100% original work from public hardware/API specs, `// Spec:` annotations on new ISA/ABI/graphics constants, local verification output pasted in the PR, and zero third-party copyrighted binaries, assets, or shaders). Every merged contributor is permanently credited in [`CREDITS.md`](../CREDITS.md).

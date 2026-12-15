@@ -1,6 +1,6 @@
-# ReXS / Build1 — Append-Only Engineering Lab Notebook
+# ReXS / XBuild — Append-Only Engineering Lab Notebook
 
-**Project:** `ReXS` (bridging name during `M0`–`M5`; transitions to **`Build1`** at `M6` working beta)  
+**Project:** `ReXS` (working/engineering codename during `M0`–`M5`; final product name **`XBuild`** at `M6`, with beta releases named **`Build 1`**, **`Build 2`**, etc. — first public beta: **`XBuild Build 1`**)  
 **Maintainer:** Androtim  
 **Target Platforms:** Windows (x86-64) & Linux (x86-64)  
 **Verified Reference Hardware:** Intel Core i7-13700F · NVIDIA GeForce RTX 4060 Ti (8 GB, `7,181 MiB` live budget) · Vulkan `1.4.357` & DirectX 12 (`SM 6.7`, Tier 3, `DXR 1.2`)
@@ -119,7 +119,7 @@ Our x86-64 length/opcode decoder scans each `[begin_rva..end_rva)` body for AMD-
 - **Runtime `#UD` traps:** **`0` unhandled `#UD` traps**.
 
 ### 2.4 Lossless 5-Domain `FlightRecorder` (`crates/rexs-core/src/telemetry.rs`)
-Every loader, memory, RHI, and HLE action emits events into a mutex-protected, monotonically sequenced `FlightRecorder` organized across 5 domains (`loader`, `memory`, `rhi`, `hle`, `provenance`). Unlike ring buffers that silently drop events under burst load, `FlightRecorder` never discards telemetry (`rows_lost == 0` enforced by invariant), strips host user paths (`sanitize_label`), separates `RunKind` (`SyntheticUnitHarness`, `LocalBinaryRecon`, `LiveHardware`), and exports both `flight_log.jsonl` and sanitized `OrviaKnowledge v0.1` JSON summaries.
+Every loader, memory, RHI, and HLE action emits events into a mutex-protected, monotonically sequenced `FlightRecorder` organized across 5 domains (`loader`, `memory`, `rhi`, `hle`, `provenance`). Unlike ring buffers that silently drop events under burst load, `FlightRecorder` never discards telemetry (`rows_lost == 0` strictly enforced), strips host user paths (`sanitize_label`), separates `RunKind` (`SyntheticUnitHarness`, `LocalBinaryRecon`, `LiveHardware`), and exports both `flight_log.jsonl` and sanitized `OrviaKnowledge v0.1` JSON summaries.
 
 ---
 
@@ -351,6 +351,6 @@ Previously, `rexs-shader` handled forward `if/else` selection merges (`OpSelecti
 
 ### Credits & Acknowledgments
 
-- **Androtim** — Project Founder, Lead Architect & Maintainer (`ReXS` / `Build1`).
+- **Androtim** — Project Founder, Lead Architect & Maintainer (`ReXS` → `XBuild`; beta series `Build 1`, `Build 2`, ...).
 - **Traktool** — Independent Compatibility Researcher (hardware/memory forensics on PCIe WC readback cliffs & descriptor pinning, plus `OrviaKnowledge` benchmark schema discussions).
 - **Contributors & Hardware Testers** — Permanently recorded in [`CREDITS.md`](../CREDITS.md).

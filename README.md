@@ -1,8 +1,8 @@
-# ReXS
+# ReXS (→ XBuild)
 
-**ReXS** is an independent Windows and Linux compatibility layer built from scratch against public hardware and API specifications.
+**ReXS** is the working engineering codename for **XBuild**, an independent Windows and Linux compatibility layer built from scratch against public hardware and API specifications.
 
-> **Bridging Name (`ReXS` -> `Build1`):** `ReXS` is the working/bridging name during early bring-up (`M0`–`M5`). At working beta (`M6`), the project transitions to **Build1** via a single-field config change in [`progress/config.json`](./progress/config.json).
+> **Naming (`ReXS` -> `XBuild`):** `ReXS` is the working/engineering codename during bring-up (`M0`–`M5`) — Rust crate names (`rexs-*`), CLI binaries (`rexs-*`), and repository slug (`Androtim/ReXS`) stay unchanged so nothing breaks. At working beta (`M6`), the public product launches as **XBuild** (with beta releases named **`Build 1`**, **`Build 2`**, etc., starting with **`XBuild Build 1`**) via [`progress/config.json`](./progress/config.json).
 
 ## Workspace Layout
 
@@ -12,12 +12,15 @@
 | [`crates/rexs-core`](./crates/rexs-core) | Shared build metadata, structured `RexsError` types, platform capability summaries, and telemetry records. |
 | [`crates/rexs-loader`](./crates/rexs-loader) | From-scratch PE32+ (PE64) header, section, exception directory, and import table parser. |
 | [`crates/rexs-rhi`](./crates/rexs-rhi) | Thin graphics backend traits (Vulkan 1.3/1.4 + D3D12), memory ownership classes, and closed-loop adaptive VRAM controller. |
-| [`crates/rexs-bench`](./crates/rexs-bench) | Independent JSON benchmark/telemetry report schema (`schema_version: 1`) and frame-time statistics calculator. |
+| [`crates/rexs-shader`](./crates/rexs-shader) | RDNA2 (`GFX10.3`) decoder, SSA IR, pre-CFG `Wave64 -> Wave32` / WWM lowering, RayQuery, loops, and SPIR-V 1.5 emitter. |
+| [`crates/rexs-hle`](./crates/rexs-hle) | Win64 API-Set & GDK runtime shims (`587` audited symbols), XG layout, FidelityFX, audio APU, and BVH builder. |
+| [`crates/rexs-runtime`](./crates/rexs-runtime) | Live `W^X` PE64 virtual memory mapper, `.reloc`/TLS/`.pdata` binder, and Win64 ABI IAT trampolines. |
+| [`crates/rexs-bench`](./crates/rexs-bench) | Independent JSON benchmark/telemetry report schema (`schema_version: 1`) and paired `A-B-B-A` statistics calculator. |
 
 ## Progress Tracking & Local Preview (`progress/` & `site/`)
 
-- [`progress/config.json`](./progress/config.json) — Display branding (`display_name`), current milestone stage, and hardware rig definitions.
-- [`progress/milestones.json`](./progress/milestones.json) — Gate ledger from `M0` through `M6` (`Build1` beta).
+- [`progress/config.json`](./progress/config.json) — Display branding (`display_name`, `release_name: "XBuild"`, `first_beta_release: "XBuild Build 1"`), current milestone stage, and hardware rig definitions.
+- [`progress/milestones.json`](./progress/milestones.json) — Gate ledger from `M0` through `M6` (**`XBuild Build 1`** beta, followed by `Build 2`, `Build 3`, ...).
 - [`progress/devlog/`](./progress/devlog/README.md) — Structured daily engineering logs (`YYYY-MM-DD.json`) + `index.json`.
 - [`progress/traces/`](./progress/traces/m0-adaptive-vram-trace.json) — Synthetic unit-harness telemetry traces emitted by `rexs-rhi` + `rexs-bench`.
 - [`site/`](./site/index.html) — Local-only static Progress Tracker preview reading directly from `../progress/` (not deployed publicly).
