@@ -2088,6 +2088,7 @@ mod tests {
 
     #[test]
     fn vulkan_streaming_engine_runs_or_skips_cleanly_on_headless_ci() {
+        let _gpu_guard = crate::gpu_test_lock();
         let Ok(dev) = VulkanDevice::new_best_hardware(None) else {
             // Headless CI runner without Vulkan ICD must skip cleanly without failing.
             return;

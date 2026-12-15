@@ -1756,6 +1756,7 @@ mod tests {
 
     #[test]
     fn d3d12_probe_handles_windows_hardware_or_headless_gracefully() {
+        let _gpu_guard = crate::gpu_test_lock();
         match enumerate_d3d12_adapters() {
             Ok(adapters) => {
                 assert!(!adapters.is_empty());

@@ -27,6 +27,8 @@
 - [Entry #10 — 2026-12-15: RDNA2 Uniform Constant Buffers, Bindless Descriptors, SPIR-V Opcode Audit & Local On-Disk Shader Cache (`M4`/`M5`, Block C)](#entry-10--2026-12-15-rdna2-uniform-constant-buffers-bindless-descriptors-spir-v-opcode-audit--local-on-disk-shader-cache-m4m5-block-c)
 - [Entry #11 — 2026-12-15: Full All-Crates End-to-End Integration Slice (PE64 `W^X` Guest → Async VFS → Cached RDNA2 Shaders → Live Multi-Frame 3D Render on RTX 4060 Ti) (`M5`, Block D)](#entry-11--2026-12-15-full-all-crates-end-to-end-integration-slice-pe64-wx-guest--async-vfs--cached-rdna2-shaders--live-multi-frame-3d-render-on-rtx-4060-ti-m5-block-d)
 - [Entry #12 — 2026-12-15: Stage 5 Input & Audio Mixing + GPU Command-Buffer Translation & Barrier Coalescing on RTX 4060 Ti (`M4`/`M5`, Block E)](#entry-12--2026-12-15-stage-5-input--audio-mixing--gpu-command-buffer-translation--barrier-coalescing-on-rtx-4060-ti-m4m5-block-e)
+- [Entry #13 — 2026-12-15: Stage 6 Multi-Pass Render Graph, 2-Pass Shadow Mapping & GPU Indirect Draws (`M5`, Block F)](#entry-13--2026-12-15-stage-6-multi-pass-render-graph-2-pass-shadow-mapping--gpu-indirect-draws-m5-block-f)
+- [Entry #14 — 2026-12-15: Stage 5/6 Dynamic PSO Cache, Descriptor Pool Ring, 120-Frame Blend/Depth Matrix, `GameInput#1` / Window Shims & Parallel Test Race Fix (`M4`/`M5`, Block G)](#entry-14--2026-12-15-stage-56-dynamic-pso-cache-descriptor-pool-ring-120-frame-blenddepth-matrix-gameinput1--window-shims--parallel-test-race-fix-m4m5-block-g)
 - [Specifications, Citations & Credits](#specifications-citations--credits)
 
 ---
@@ -888,6 +890,81 @@ In plain terms, our new **Render Graph** (`crates/rexs-rhi/src/render_graph.rs`)
 
 ---
 
+## Entry #14 — 2026-12-15: Stage 5/6 Dynamic PSO Cache, Descriptor Pool Ring, 120-Frame Blend/Depth Matrix, `GameInput#1` / Window Shims & Parallel Test Race Fix (`M4`/`M5`, Block G)
+
+### Why We Built This
+Rebuilding a Vulkan graphics pipeline (`VkPipeline`) from scratch on every draw call stalls the CPU and causes severe frame-time hitches, while allocating fresh descriptor sets every frame without resetting pools eventually exhausts driver memory. At the same time, real 3D scenes mix **solid opaque geometry**, **see-through translucent surfaces** (like tinted glass that must test against the depth buffer without overwriting it), and **additive glowing lights**—each requiring its own pipeline blend and depth state.
+
+In plain terms, **Block G** builds the runtime's automatic pipeline wardrobe and frame-recycling belt:
+1. **Dynamic PSO Cache (`PsoCache`):** Compiles each unique combination of shaders, face culling, depth testing/writing, blend mode, and attachment formats **once**, then hands back the warm GPU pipeline handle in nanoseconds on every subsequent frame (`3` cold compiles on Frame 0 → **`357` warm cache hits** across Frames 1–119, a **`99.17%` hit rate**), with deterministic LRU eviction and full `vkDestroyPipeline` teardown.
+2. **Rotating Descriptor Pool Ring (`DescriptorPoolRing`):** Cycles across `3` multi-frame-in-flight descriptor pools and automatically resets each slot (`vkResetDescriptorPool`) on wraparound so 120+ continuous frames allocate `360` descriptor sets with **`0` leaks and `0` pool exhaustion**.
+3. **Stage 5 Boot-Critical HLE Wiring (`GameInput.dll#1` & Win32 Window Lifecycle):** Resolves `GameInput.dll` ordinal `#1` directly to `GameInputCreate` inside `InputRuntime`, and adds stateful `CreateWindowExA` / `CreateWindowExW` / `ShowWindow` / `DestroyWindow` / `PeekMessageA` window handles and message queues wired to `SwapchainBridge` resize and `0×0` minimize events.
+4. **Parallel `rexs-rhi --lib` Driver Race Fix (`@Duty188` on PR #19):** Eliminated repeated `dlclose` / `FreeLibrary` ICD unloading in `VulkanLoader` via a process-wide `OnceLock` and serialized live GPU/DXGI unit tests under a shared `gpu_test_lock()` mutex so parallel `cargo test -p rexs-rhi --lib` passes 5× in a row with zero driver `SIGSEGV`.
+
+### 14.1 `PsoKey`, Blend/Depth State Matrix & `DescriptorPoolRing` (`crates/rexs-rhi/src/pso_cache.rs`)
+1. **Collision-Safe `PsoKey` (28-byte FNV-1a digest + total ordering):** Captures `(vs_hash, fs_hash, cull_mode, depth_test, depth_write, blend_mode, color_format, depth_format)`. Modifying any single field produces a distinct `PsoKey` and distinct 64-bit digest.
+2. **Three Live Vulkan 1.4 Blend/Depth States Exercised Per Frame (`1280×720`):**
+   - **PSO 0 (`BlendMode::Opaque`, `depth_test = true`, `depth_write = true`, `CullMode::Back`):** Draws a deep cobalt backdrop (`z = 0.72`), a slanted terracotta/coral slab (`z = 0.62 → 0.46`), and a foreground emerald pillar (`z = 0.22`).
+   - **PSO 1 (`BlendMode::AlphaBlend`, `depth_test = true`, `depth_write = false`, `SRC_ALPHA / ONE_MINUS_SRC_ALPHA`):** Draws a translucent cyan glass pane (`alpha = 0.52`, `z = 0.38`) over the opaque scene—blending smoothly over the cobalt/coral layers while being occluded by the closer `z = 0.22` emerald pillar.
+   - **PSO 2 (`BlendMode::Additive`, `depth_test = true`, `depth_write = false`, `SRC_ALPHA / ONE`):** Draws two glowing light diamonds—one in front of the glass (`z = 0.30`) and one behind the glass (`z = 0.42`), proving `depth_write = false` preserved the underlying depth buffer while `depth_test = true` still occluded both behind the `z = 0.22` emerald pillar.
+3. **Cross-Platform Linux + Windows Execution (`--m5-pso-matrix`):** Built strictly Vulkan-only (with D3D12 adapter probing optional on Windows) so Linux contributors (`@arthurvanl` on RX 6600 Mesa RADV and `@Duty188` on RTX 4070 Nobara Linux 44) can run the identical 120-frame hardware suite natively.
+
+<svg viewBox="0 0 820 225" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="M5 Dynamic PSO Cache, DescriptorPoolRing, and 120-Frame Blend/Depth Matrix">
+  <rect x="0" y="0" width="820" height="225" rx="8" fill="#fff" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="18" y="22" font-family="sans-serif" font-size="12" font-weight="700" fill="#0f172a">M5 Dynamic PSO Cache, 3-Slot DescriptorPoolRing &amp; 120-Frame Blend/Depth Matrix (Vulkan 1.4)</text>
+  <rect x="18" y="38" width="184" height="84" rx="5" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.3"/>
+  <text x="110" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#1e3a8a">PsoCache (Bounded LRU)</text>
+  <text x="110" y="71" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#1e40af">Key: VS+FS+Cull+Depth+Blend</text>
+  <text x="110" y="85" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#1e40af">Frame 0: 3 cold compiles</text>
+  <text x="110" y="99" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#1e40af">Frames 1-119: 357 hits</text>
+  <text x="110" y="113" text-anchor="middle" font-family="monospace" font-size="9" fill="#2563eb">Hit Rate = 99.17%</text>
+  <line x1="202" y1="80" x2="222" y2="80" stroke="#475569" stroke-width="1.5"/>
+  <polygon points="222,76 229,80 222,84" fill="#475569"/>
+  <rect x="229" y="38" width="184" height="84" rx="5" fill="#fff7ed" stroke="#ea580c" stroke-width="1.3"/>
+  <text x="321" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#7c2d12">DescriptorPoolRing (3x)</text>
+  <text x="321" y="71" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#9a3412">Slot = frame_idx % 3</text>
+  <text x="321" y="85" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#9a3412">360 sets across 120 frames</text>
+  <text x="321" y="99" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#9a3412">117 vkResetDescriptorPool</text>
+  <text x="321" y="113" text-anchor="middle" font-family="monospace" font-size="9" fill="#c2410c">0 exhaustion | 0 leaks</text>
+  <line x1="413" y1="80" x2="433" y2="80" stroke="#475569" stroke-width="1.5"/>
+  <polygon points="433,76 440,80 433,84" fill="#475569"/>
+  <rect x="440" y="38" width="178" height="84" rx="5" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.3"/>
+  <text x="529" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#14532d">3-PSO Render Matrix</text>
+  <text x="529" y="71" text-anchor="middle" font-family="monospace" font-size="9" fill="#166534">1. Opaque (Depth R+W)</text>
+  <text x="529" y="85" text-anchor="middle" font-family="monospace" font-size="9" fill="#166534">2. AlphaBlend (Depth R, no W)</text>
+  <text x="529" y="99" text-anchor="middle" font-family="monospace" font-size="9" fill="#166534">3. Additive (Depth R, no W)</text>
+  <text x="529" y="113" text-anchor="middle" font-family="monospace" font-size="9" fill="#15803d">1280x720 RGBA8 + D32_SFLOAT</text>
+  <line x1="618" y1="80" x2="638" y2="80" stroke="#475569" stroke-width="1.5"/>
+  <polygon points="638,76 645,80 638,84" fill="#475569"/>
+  <rect x="645" y="38" width="157" height="84" rx="5" fill="#ecfeff" stroke="#0891b2" stroke-width="1.3"/>
+  <text x="723" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#164e63">CPU Reference Audit</text>
+  <text x="723" y="71" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#155e75">SSIM = 0.999988</text>
+  <text x="723" y="85" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#155e75">max_ch_diff = 1</text>
+  <text x="723" y="99" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#155e75">0 depth inversions</text>
+  <text x="723" y="113" text-anchor="middle" font-family="monospace" font-size="9" fill="#0e7490">3 distinct zones + occluder</text>
+  <rect x="18" y="136" width="784" height="72" rx="5" fill="#faf5ff" stroke="#9333ea" stroke-width="1.2"/>
+  <text x="410" y="155" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#581c87">Live RTX 4060 Ti 120-Frame Pacing (rexs-gpu-probe --m5-pso-matrix -&gt; progress/traces/m5-pso-matrix-hardware.json)</text>
+  <text x="410" y="173" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#6b21a8">GPU p50 = 55 us | p95 = 66 us | p99 = 86 us (mean 57.6 us) | 2x 1.76 MiB HOST_CACHED readback (0 cap hits)</text>
+  <text x="410" y="191" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#6b21a8">Zones: Opaque [41,102,219] | Alpha [41,166,233] | Additive [255,255,188] | Emerald [31,199,117] | rows_lost = 0</text>
+</svg>
+
+### 14.2 Stage 5 `GameInput.dll#1`, Window Shims & Parallel `rexs-rhi` Fix
+- **`GameInput.dll` Ordinal `#1` (`crates/rexs-hle/src/resolver.rs`, `input.rs`, `runtime.rs`):** `resolve_ordinal_symbol("GameInput.dll", 1)` and `resolve_import_symbol_name` map `#1` and `GameInput.dll#1` straight to `GameInputCreate`, returning unique non-zero `IGameInput` handles from `InputRuntime` (`0x4749_0001+`) with lossless `FlightRecorder` events (`HleCallDisposition::Handled`).
+- **Window Lifecycle Shims (`crates/rexs-hle/src/window.rs`):** Implements `WindowRuntime` tracking unique non-zero `HWND` handles (`0x0001_0001+`), dimensions, visibility, and a per-window message queue (`WM_CREATE`, `WM_SIZE`, `WM_SHOWWINDOW`, `WM_DESTROY`, `WM_QUIT`) across `CreateWindowExA`, `CreateWindowExW`, `ShowWindow`, `DestroyWindow`, `PeekMessageA`, and `ResizeWindow`, forwarding window creations, resizes, and `0×0` minimizes into `SwapchainBridge`.
+- **Parallel `rexs-rhi --lib` Race Fix (`crates/rexs-rhi/src/vulkan.rs` & `lib.rs`):** Kept the OS Vulkan ICD loader handle resident for process lifetime via `OnceLock` (eliminating concurrent `dlclose` / `FreeLibrary` unloading races) and added a process-wide `gpu_test_lock()` mutex across all live GPU/DXGI/WSI unit tests; verified with `5` consecutive parallel `cargo test -p rexs-rhi --lib` runs (`50/50` tests passing per run).
+
+### 14.3 Live RTX 4060 Ti Results (`rexs-gpu-probe --m5-pso-matrix`)
+
+| Check / Subsystem | Observed Live Hardware Result (`RTX 4060 Ti`, Vulkan `1.4.357`) |
+| :--- | :--- |
+| **Dynamic `PsoCache` (`120` frames × `3` draws)** | **`3` cold compiles** (Frame 0) → **`357` warm cache hits** (Frames 1–119) · **`99.17%` hit rate** |
+| **`DescriptorPoolRing` (`3` frames in flight)** | **`360` sets allocated** · **`117` pool resets (`vkResetDescriptorPool`)** · **`0` exhaustions / `0` leaks** |
+| **GPU 120-Frame Pacing Latency** | **`p50 = 55 µs`** · **`p95 = 66 µs`** · **`p99 = 86 µs`** (`mean = 57.57 µs`, `84.99 ms` total wall across 120 frames) |
+| **Blend & Depth Material Matrix (`1280×720`)** | **`SSIM = 0.999988`** · `max_channel_diff = 1` · **`0` depth inversions** · Opaque `[41, 102, 219]`, Alpha `[41, 166, 233]`, Additive `[255, 255, 188]`, Occluder `[31, 199, 117]` |
+| **Readback & Lossless Telemetry** | `2 × 1,843,200 B` `HOST_CACHED` chunks (`0` cap hits) · `61,440 B` saved by `4 KiB` texture pool · **`rows_lost = 0`** (`progress/traces/m5-pso-matrix-hardware.json`) [10] |
+
+---
+
 ## Specifications, Citations & Credits
 
 ### Technical Specifications & Legal References
@@ -901,11 +978,12 @@ In plain terms, our new **Render Graph** (`crates/rexs-rhi/src/render_graph.rs`)
 - **[7] Microsoft Corporation.** *Microsoft GDK & Win32 Public Developer Documentation* — Xbox Graphics Texture Layout (`XG` / `XGCreateTextureComputer`), Audio Hardware Acceleration (`AcpHal` / `xapu` / `chad`), `XAudio2`, `XInput` (`XInputGetState`, `XInputSetState`, `XInputGetCapabilities`), `GameInput`, and console media lifecycle interfaces.
 - **[8] Advanced Micro Devices (AMD).** *AMD FidelityFX SDK Open-Source Loader Contract* — `ffxCreateContext`, `ffxDestroyContext`, `ffxQuery`, `ffxDispatch`, quality modes, and Halton jitter guidance. `gpuopen.com/manuals/fidelityfx_sdk/`
 - **[9] European Union & French Republic.** *EU Directive 2009/24/EC (Article 6 — Software Interoperability)*; *French Law No. 2004-575 (LCEN Art. 6-III-2)*; and *General Data Protection Regulation (GDPR)*.
-- **[10] ReXS Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #13, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, and `m5-render-graph-hardware.json`).
+- **[10] ReXS Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #14, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, and `m5-pso-matrix-hardware.json`).
 
 ### Credits & Acknowledgments
 
 - **Androtim** — Project Founder, Lead Architect & Maintainer (`ReXS` → `XBuild`; beta series `Build 1`, `Build 2`, ...).
-- **[@arthurvanl](https://github.com/arthurvanl) (Arthur)** — Linux Wayland + Mesa RADV (`AMD Radeon RX 6600`, Vulkan `1.4.363`) hardware verification (`4K RT ON SSIM = 1.000000`, `30`-min soak `6/6` recoveries), `spirv-val` audit ([#7](https://github.com/Androtim/ReXS/issues/7)), and PRs `#8–#14` &amp; `#16–#17` (optional non-Windows D3D12 probes, `OpGroupNonUniformQuadBroadcast`/`QuadSwap` fix, `xg_layout` `BC5`/`BC7`/`3D` mip tests, `--wsi-probe` rapid-resize test, RDNA2 math opcode fixes, Wave64 subgroup size range reporting, and `--m4-valu-parity`).
+- **[@arthurvanl](https://github.com/arthurvanl) (Arthur)** — Linux Wayland + Mesa RADV (`AMD Radeon RX 6600`, Vulkan `1.4.363`) hardware verification (`4K RT ON SSIM = 1.000000`, `30`-min soak `6/6` recoveries), `spirv-val` audit ([#7](https://github.com/Androtim/ReXS/issues/7)), and PRs `#8–#14` &amp; `#16–#18` (optional non-Windows D3D12 probes, `OpGroupNonUniformQuadBroadcast`/`QuadSwap` fix, `xg_layout` `BC5`/`BC7`/`3D` mip tests, `--wsi-probe` rapid-resize test, RDNA2 math opcode fixes, Wave64 subgroup size range reporting, `--m4-valu-parity`, and `v_cvt_pkrtz_f16_f32` / `--m4-pkrtz-parity`).
+- **[@Duty188](https://github.com/Duty188)** — Nobara Linux 44 (`NVIDIA RTX 4070`, Vulkan) hardware verification (`30`-min soak `6/6` recoveries, `+0.0000 MiB/min` Healthy), PR `#19` (adaptive live-budget external surge scaling), and diagnosing the parallel `rexs-rhi --lib` Vulkan test race.
 - **Traktool** — Independent Compatibility Researcher (hardware/memory forensics on PCIe WC readback cliffs & descriptor pinning, plus `OrviaKnowledge` benchmark schema discussions).
 - **Contributors & Hardware Testers** — Permanently recorded in [`CREDITS.md`](../CREDITS.md).

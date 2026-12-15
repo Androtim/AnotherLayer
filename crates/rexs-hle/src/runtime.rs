@@ -21,12 +21,13 @@ use crate::fidelityfx::{
 use crate::input::{
     GameInputReading, InputRuntime, XInputCapabilities, XInputState, XInputVibration,
 };
-use crate::resolver::{classify_import, ImportResolution};
+use crate::resolver::{classify_import, resolve_import_symbol_name, ImportResolution};
 use crate::threading::{AsyncWorkerPool, ThreadingRuntime, INFINITE};
 use crate::vfs::{SeekOrigin, VfsHandle, VfsRouter};
 use crate::video_bridge::{
     BinkFrameBuffersInfo, BinkHandle, BinkOpenOptions, BinkPlatformInfo, VideoBridgeRuntime,
 };
+use crate::window::{CreateWindowDesc, WindowMessage, WindowRuntime, PM_REMOVE, SW_SHOW};
 use crate::xg_layout::{
     XgComputerHandle, XgLayoutRuntime, XgSwizzleMode, XgTextureDesc, XgTextureLayout,
 };
@@ -231,6 +232,7 @@ pub struct HleRuntimeContext {
     pub audio_apu: AudioApuRuntime,
     pub video_bridge: VideoBridgeRuntime,
     pub input: Arc<InputRuntime>,
+    pub window: Arc<WindowRuntime>,
 }
 
 impl HleRuntimeContext {
@@ -242,6 +244,7 @@ impl HleRuntimeContext {
         let threading = Arc::new(ThreadingRuntime::new(Arc::clone(&next_handle_id)));
         let async_pool = Arc::new(AsyncWorkerPool::new(4));
         let input = Arc::new(InputRuntime::new());
+        let window = Arc::new(WindowRuntime::new());
         Ok(Self {
             config,
             vram_ctrl,
@@ -266,6 +269,7 @@ impl HleRuntimeContext {
             audio_apu: AudioApuRuntime::new(),
             video_bridge: VideoBridgeRuntime::new(),
             input,
+            window,
         })
     }
 
@@ -295,6 +299,12 @@ impl HleRuntimeContext {
     #[must_use]
     pub fn input_handle(&self) -> Arc<InputRuntime> {
         Arc::clone(&self.input)
+    }
+
+    /// Returns a cloned `Arc` to the `WindowRuntime`.
+    #[must_use]
+    pub fn window_handle(&self) -> Arc<WindowRuntime> {
+        Arc::clone(&self.window)
     }
 
     // ---- XMem Shims ----
@@ -1451,6 +1461,22 @@ pub enum HleCallArgs {
         left_motor: u32,
         right_motor: u32,
     },
+    CreateWindowEx(CreateWindowDesc),
+    ShowWindow {
+        hwnd: u64,
+        cmd_show: i32,
+    },
+    PeekMessage {
+        hwnd: u64,
+        msg_filter_min: u32,
+        msg_filter_max: u32,
+        remove_flags: u32,
+    },
+    ResizeWindow {
+        hwnd: u64,
+        width: u32,
+        height: u32,
+    },
 }
 
 /// Typed return value emitted by `HleDispatchTable::dispatch`.
@@ -1495,6 +1521,7 @@ pub enum HleCallValue {
     XInputVibrationResult(Result<XInputVibration, u32>),
     XInputCapabilitiesResult(Result<XInputCapabilities, u32>),
     GameInputReadingResult(Result<GameInputReading, u32>),
+    WindowMessage(Option<WindowMessage>),
 }
 
 /// Outcome returned by `HleDispatchTable::dispatch`.
@@ -1519,6 +1546,7 @@ impl HleDispatchTable {
         args: HleCallArgs,
         recorder: &FlightRecorder,
     ) -> Result<HleCallOutcome, RexsError> {
+        let symbol = resolve_import_symbol_name(dll, symbol);
         match symbol {
             "XMemAlloc" | "XMemAllocDefault" | "VirtualAlloc" => {
                 let (size, alignment, tag) = match args {
@@ -2323,8 +2351,13 @@ impl HleDispatchTable {
             "XInputGetState"
             | "XInputSetState"
             | "XInputGetCapabilities"
+            | "GameInputCreate"
             | "GameInputGetCurrentReading" => {
                 dispatch_input_symbol(&ctx.input, symbol, args, recorder)
+            }
+            "CreateWindowExA" | "CreateWindowExW" | "ShowWindow" | "DestroyWindow"
+            | "PeekMessageA" | "ResizeWindow" => {
+                dispatch_window_symbol(&ctx.window, symbol, args, recorder)
             }
             _ => {
                 let sym = ImportSymbol::ByName {
@@ -2380,6 +2413,7 @@ impl HleDispatchTable {
         args: HleCallArgs,
         recorder: &FlightRecorder,
     ) -> Result<HleCallOutcome, RexsError> {
+        let symbol = resolve_import_symbol_name(dll, symbol);
         match symbol {
             "TlsAlloc"
             | "TlsSetValue"
@@ -2656,6 +2690,7 @@ impl HleDispatchTable {
             "XInputGetState"
             | "XInputSetState"
             | "XInputGetCapabilities"
+            | "GameInputCreate"
             | "GameInputGetCurrentReading" => {
                 let input = {
                     ctx.lock()
@@ -2663,6 +2698,15 @@ impl HleDispatchTable {
                         .input_handle()
                 };
                 dispatch_input_symbol(&input, symbol, args, recorder)
+            }
+            "CreateWindowExA" | "CreateWindowExW" | "ShowWindow" | "DestroyWindow"
+            | "PeekMessageA" | "ResizeWindow" => {
+                let window = {
+                    ctx.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .window_handle()
+                };
+                dispatch_window_symbol(&window, symbol, args, recorder)
             }
             "XAsyncWait" => {
                 let HleCallArgs::AsyncWait {
@@ -2810,6 +2854,13 @@ fn dispatch_input_symbol(
                 ),
             })
         }
+        "GameInputCreate" => {
+            let handle = input.game_input_create(recorder);
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::U64(handle),
+            })
+        }
         "GameInputGetCurrentReading" => {
             let user_index = match args {
                 HleCallArgs::XInputSlot { user_index, .. } => user_index,
@@ -2826,6 +2877,108 @@ fn dispatch_input_symbol(
                 value: HleCallValue::GameInputReadingResult(
                     input.game_input_get_current_reading(user_index, recorder),
                 ),
+            })
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn dispatch_window_symbol(
+    window: &WindowRuntime,
+    symbol: &str,
+    args: HleCallArgs,
+    recorder: &FlightRecorder,
+) -> Result<HleCallOutcome, RexsError> {
+    match symbol {
+        "CreateWindowExA" | "CreateWindowExW" => {
+            let desc = match args {
+                HleCallArgs::CreateWindowEx(desc) => desc,
+                HleCallArgs::None => CreateWindowDesc::default(),
+                _ => {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "CreateWindowExA/W requires HleCallArgs::CreateWindowEx or None",
+                    ));
+                }
+            };
+            let hwnd = window.create_window_ex(symbol == "CreateWindowExW", desc, recorder)?;
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::U64(hwnd),
+            })
+        }
+        "ShowWindow" => {
+            let (hwnd, cmd_show) = match args {
+                HleCallArgs::ShowWindow { hwnd, cmd_show } => (hwnd, cmd_show),
+                HleCallArgs::Handle(hwnd) => (hwnd, SW_SHOW),
+                _ => {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "ShowWindow requires HleCallArgs::ShowWindow or Handle",
+                    ));
+                }
+            };
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::Bool(window.show_window(hwnd, cmd_show, recorder)),
+            })
+        }
+        "DestroyWindow" => {
+            let HleCallArgs::Handle(hwnd) = args else {
+                return Err(RexsError::invalid_input(
+                    "hle::dispatch",
+                    "DestroyWindow requires HleCallArgs::Handle",
+                ));
+            };
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::Bool(window.destroy_window(hwnd, recorder)),
+            })
+        }
+        "PeekMessageA" => {
+            let (hwnd, msg_min, msg_max, remove_flags) = match args {
+                HleCallArgs::PeekMessage {
+                    hwnd,
+                    msg_filter_min,
+                    msg_filter_max,
+                    remove_flags,
+                } => (hwnd, msg_filter_min, msg_filter_max, remove_flags),
+                HleCallArgs::Handle(hwnd) => (hwnd, 0, 0, PM_REMOVE),
+                HleCallArgs::None => (0, 0, 0, PM_REMOVE),
+                _ => {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "PeekMessageA requires HleCallArgs::PeekMessage, Handle, or None",
+                    ));
+                }
+            };
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::WindowMessage(window.peek_message_a(
+                    hwnd,
+                    msg_min,
+                    msg_max,
+                    remove_flags,
+                    recorder,
+                )),
+            })
+        }
+        "ResizeWindow" => {
+            let HleCallArgs::ResizeWindow {
+                hwnd,
+                width,
+                height,
+            } = args
+            else {
+                return Err(RexsError::invalid_input(
+                    "hle::dispatch",
+                    "ResizeWindow requires HleCallArgs::ResizeWindow",
+                ));
+            };
+            let _ = window.resize_window(hwnd, width, height, recorder)?;
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::Bool(true),
             })
         }
         _ => unreachable!(),

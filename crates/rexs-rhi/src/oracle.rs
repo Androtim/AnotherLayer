@@ -50,7 +50,7 @@ impl ResourceState {
 }
 
 /// Triangle face culling mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CullMode {
     None,
     Back,

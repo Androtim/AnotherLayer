@@ -185,7 +185,7 @@
           "label": "Controller, Input & System Service Shims",
           "status": "in_progress",
           "acceptance_criteria": "Controller/gamepad input polling, rumble/haptics, user profile/storage stubs, and OS timer/event services verified across Windows and Linux.",
-          "evidence": "Thread-safe 4-slot InputRuntime (XInputGetState/SetState/Capabilities + GameInput reading timestamps, circular deadzone, trigger scaling, u16::MAX rumble clamping, ERROR_DEVICE_NOT_CONNECTED=1167, HleDispatchTable wiring, rows_lost == 0) implemented in crates/rexs-hle/src/input.rs; OS physical controller polling & remaining system service stubs remain in progress."
+          "evidence": "Thread-safe 4-slot InputRuntime (XInputGetState/SetState/Capabilities, GameInput.dll ordinal #1 -> GameInputCreate + GameInputGetCurrentReading timestamps, circular deadzone, trigger scaling, u16::MAX rumble clamping, ERROR_DEVICE_NOT_CONNECTED=1167, HleDispatchTable wiring) and WindowRuntime (CreateWindowExA/W, ShowWindow, DestroyWindow, PeekMessageA message queue + SwapchainBridge resize/0x0 minimize bridging, rows_lost == 0) implemented in crates/rexs-hle/src/{input,window,resolver,runtime}.rs; OS physical controller polling & remaining system service stubs remain in progress."
         }
       ]
     },
@@ -210,7 +210,7 @@
           "label": "Indirect Draws, Compute Dispatches & Multi-Pass RenderGraph",
           "status": "in_progress",
           "acceptance_criteria": "Translates multi-pass render graphs, indirect draw/dispatch arguments, 128 B push-constant + BDA spilling, and bindless descriptor tables cleanly.",
-          "evidence": "Implemented declarative RenderGraph + Vulkan 1.4 Sync2 barriers (crates/rexs-rhi/src/render_graph.rs) and DrawIndexedIndirect translation (cmd_translate.rs); verified live on RTX 4060 Ti via rexs-gpu-probe --m5-render-graph (Compute indirect-args -> 512x512 D32_SFLOAT shadow map -> 1280x720 lit 3D via 2x vkCmdDrawIndexedIndirect, 8->7 barriers coalesced, SSIM=0.999971, 4.56x shadow contrast, 0 depth inversions, 408 us GPU, rows_lost == 0 -> progress/traces/m5-render-graph-hardware.json). Indirect pre-clamping and 128 B push-constant + BDA root spilling remain upcoming."
+          "evidence": "Implemented declarative RenderGraph + Vulkan 1.4 Sync2 barriers (crates/rexs-rhi/src/render_graph.rs), DrawIndexedIndirect translation (cmd_translate.rs), and bounded dynamic PsoCache + 3-slot DescriptorPoolRing (pso_cache.rs); verified live on RTX 4060 Ti via rexs-gpu-probe --m5-render-graph (SSIM=0.999971, 4.56x shadow contrast, 0 depth inversions, 408 us GPU, rows_lost == 0 -> progress/traces/m5-render-graph-hardware.json) and --m5-pso-matrix (120 paced 1280x720 frames across Opaque/AlphaBlend/Additive + depth: 3 cold compiles -> 357 warm hits = 99.17%, 360 sets / 117 pool resets / 0 exhaustions, p50=55 us / p95=66 us / p99=86 us, SSIM=0.999988, 0 depth inversions, rows_lost == 0 -> progress/traces/m5-pso-matrix-hardware.json). Indirect pre-clamping and 128 B push-constant + BDA root spilling remain upcoming."
         }
       ]
     },

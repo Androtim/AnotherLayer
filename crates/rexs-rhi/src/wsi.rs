@@ -738,6 +738,7 @@ mod tests {
 
     #[test]
     fn host_wsi_probe_is_headless_ci_safe() {
+        let _gpu_guard = crate::gpu_test_lock();
         let _ = probe_host_wsi(None);
     }
 

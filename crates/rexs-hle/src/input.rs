@@ -213,6 +213,8 @@ struct ControllerSlotState {
 pub struct InputRuntime {
     epoch: Instant,
     last_timestamp_us: AtomicU64,
+    next_gameinput_handle: AtomicU64,
+    created_instances: AtomicU64,
     slots: Mutex<[ControllerSlotState; XINPUT_MAX_SLOTS]>,
 }
 
@@ -233,8 +235,42 @@ impl InputRuntime {
         Self {
             epoch: Instant::now(),
             last_timestamp_us: AtomicU64::new(1),
+            next_gameinput_handle: AtomicU64::new(0x4749_0001),
+            created_instances: AtomicU64::new(0),
             slots: Mutex::new(slots),
         }
+    }
+
+    /// Creates a live `IGameInput` singleton/instance handle (`GameInput.dll` ordinal `#1` /
+    /// `GameInputCreate`), returning a valid non-zero handle.
+    pub fn game_input_create(&self, recorder: &FlightRecorder) -> u64 {
+        let handle = self.next_gameinput_handle.fetch_add(1, Ordering::Relaxed);
+        let count = self.created_instances.fetch_add(1, Ordering::Relaxed) + 1;
+
+        recorder.record_hle_call(
+            GAMEINPUT_DLL,
+            "GameInputCreate",
+            HleCallDisposition::Handled,
+        );
+
+        let mut fields = BTreeMap::new();
+        fields.insert("handle".to_owned(), TelemetryValue::U64(handle));
+        fields.insert("instance_count".to_owned(), TelemetryValue::U64(count));
+        recorder.emit_event(
+            SubsystemDomain::Hle,
+            "hle.gameinput_create",
+            None,
+            format!("GameInputCreate() -> 0x{handle:x} (instances={count})"),
+            fields,
+        );
+
+        handle
+    }
+
+    /// Number of `GameInputCreate` instances issued by this runtime.
+    #[must_use]
+    pub fn game_input_instance_count(&self) -> u64 {
+        self.created_instances.load(Ordering::Relaxed)
     }
 
     fn monotonic_timestamp_us(&self) -> u64 {

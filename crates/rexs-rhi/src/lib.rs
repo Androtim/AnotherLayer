@@ -8,6 +8,7 @@ pub mod cmd_translate;
 pub mod d3d12;
 pub mod gpu_va;
 pub mod oracle;
+pub mod pso_cache;
 pub mod render_graph;
 pub mod swapchain;
 pub mod vulkan;
@@ -45,6 +46,12 @@ pub use oracle::{
     run_all_m2_oracles, sha256, sha256_hex, CommandList, CommandOp, CullMode, OracleFrameOutput,
     OraclePipelineDesc, OracleTextureHandle, OracleVertex, ReferenceRhiDevice, ResourceState,
     ScissorRect, ViewportRect, WindingOrder, ORACLE_TARGET_SIZE,
+};
+pub use pso_cache::{
+    build_m5_pso_matrix_scene, execute_m5_pso_blend_matrix, reference_m5_pso_matrix_rgba8,
+    BlendMode, DescriptorPoolRing, DescriptorPoolRingStats, DescriptorPoolSlot,
+    M5PsoMatrixRunResult, PsoCache, PsoCacheStats, PsoKey, PsoMatrixDraw, DEFAULT_FRAMES_IN_FLIGHT,
+    M5_PSO_MATRIX_FRAMES,
 };
 pub use render_graph::{
     build_m5_render_graph_scene_mesh, execute_m5_render_graph,
@@ -494,6 +501,19 @@ impl AdaptiveVramController {
             reported_budget_clamp_ratio,
         })
     }
+}
+
+#[cfg(test)]
+static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Serializes live GPU / ICD loader / DXGI unit tests within `rexs-rhi` so parallel
+/// `cargo test -p rexs-rhi --lib` runs never race inside driver `vkCreateInstance` /
+/// `vkDestroyInstance` or `LoadLibrary`/`dlopen` initialization paths.
+#[cfg(test)]
+pub(crate) fn gpu_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    GPU_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]

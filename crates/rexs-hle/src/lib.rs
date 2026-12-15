@@ -10,6 +10,7 @@ pub mod runtime;
 pub mod threading;
 pub mod vfs;
 pub mod video_bridge;
+pub mod window;
 pub mod xg_layout;
 
 pub use audio_apu::{
@@ -39,7 +40,8 @@ pub use input::{
     XINPUT_MAX_SLOTS,
 };
 pub use resolver::{
-    audit_imports, classify_import, DllImportAudit, ImportAuditReport, ImportResolution,
+    audit_imports, classify_import, resolve_import_symbol_name, resolve_ordinal_symbol,
+    DllImportAudit, ImportAuditReport, ImportResolution,
 };
 pub use runtime::{
     D3D12CommandQueueHandle, D3D12DeviceHandle, DStorageFactoryHandle, DStorageQueueHandle,
@@ -56,6 +58,12 @@ pub use vfs::{SeekOrigin, VfsHandle, VfsMount, VfsRouter};
 pub use video_bridge::{
     BinkFrameBuffersInfo, BinkHandle, BinkOpenOptions, BinkPlatformInfo, BinkSessionSnapshot,
     VideoBridgeRuntime,
+};
+pub use window::{
+    CreateWindowDesc, WindowMessage, WindowRuntime, WindowState, CW_USEDEFAULT, PM_NOREMOVE,
+    PM_REMOVE, SIZE_MINIMIZED, SIZE_RESTORED, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWNORMAL, WM_CREATE, WM_DESTROY, WM_QUIT,
+    WM_SHOWWINDOW, WM_SIZE,
 };
 pub use xg_layout::{
     compute_texture_layout, XgComputerHandle, XgFormat, XgLayoutRuntime, XgMipLevelLayout,
@@ -704,6 +712,167 @@ mod tests {
             .expect("submit voice");
         let mix = ctx.audio_apu.mixer.mix_frames(4, Some(&rec));
         assert_eq!(mix.frames_written, 4);
+        assert_eq!(rec.snapshot(32).rows_lost, 0);
+    }
+
+    #[test]
+    fn gameinput_ordinal_1_and_window_lifecycle_dispatch_cleanly() {
+        // 1. GameInput.dll ordinal #1 -> GameInputCreate classification & runtime dispatch
+        assert_eq!(
+            classify_import("GameInput.dll", &ImportSymbol::ByOrdinal(1)),
+            ImportResolution::HleImplemented
+        );
+        assert_eq!(
+            resolve_ordinal_symbol("GameInput.dll", 1),
+            Some("GameInputCreate")
+        );
+        assert_eq!(
+            resolve_import_symbol_name("GameInput.dll", "#1"),
+            "GameInputCreate"
+        );
+        assert_eq!(
+            resolve_import_symbol_name("user32.dll", "GameInput.dll#1"),
+            "GameInputCreate"
+        );
+
+        let rec = test_recorder();
+        let ctx = std::sync::Arc::new(std::sync::Mutex::new(
+            HleRuntimeContext::new(HleRuntimeConfig::default()).unwrap(),
+        ));
+
+        let gi_out = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "GameInput.dll",
+            "#1",
+            HleCallArgs::None,
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(gi_out.disposition, HleCallDisposition::Handled);
+        let HleCallValue::U64(gi_handle) = gi_out.value else {
+            panic!("expected non-zero GameInput handle");
+        };
+        assert_ne!(gi_handle, 0);
+        assert_eq!(ctx.lock().unwrap().input.game_input_instance_count(), 1);
+
+        // 2. Window lifecycle shims via HleDispatchTable + SwapchainBridge resize bridging
+        for sym in [
+            "CreateWindowExA",
+            "CreateWindowExW",
+            "ShowWindow",
+            "DestroyWindow",
+            "PeekMessageA",
+        ] {
+            assert_eq!(
+                classify_import(
+                    "user32.dll",
+                    &ImportSymbol::ByName {
+                        hint: 0,
+                        name: sym.to_owned(),
+                    }
+                ),
+                ImportResolution::HleImplemented,
+                "expected HleImplemented for user32!{sym}"
+            );
+        }
+
+        let bridge = std::sync::Arc::new(std::sync::Mutex::new(
+            rexs_rhi::SwapchainBridge::new(
+                rexs_rhi::SwapchainConfig {
+                    width: 1280,
+                    height: 720,
+                    ..rexs_rhi::SwapchainConfig::default()
+                },
+                rexs_rhi::SwapchainCapabilities::default(),
+                Some(&rec),
+            )
+            .unwrap(),
+        ));
+        ctx.lock()
+            .unwrap()
+            .window
+            .attach_swapchain_bridge(std::sync::Arc::clone(&bridge));
+
+        let win_out = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "user32.dll",
+            "CreateWindowExA",
+            HleCallArgs::CreateWindowEx(CreateWindowDesc {
+                title: "ReXS M4 Test".to_owned(),
+                width: 1280,
+                height: 720,
+                ..CreateWindowDesc::default()
+            }),
+            &rec,
+        )
+        .unwrap();
+        let HleCallValue::U64(hwnd) = win_out.value else {
+            panic!("expected HWND");
+        };
+        assert_ne!(hwnd, 0);
+
+        let show_out = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "user32.dll",
+            "ShowWindow",
+            HleCallArgs::ShowWindow {
+                hwnd,
+                cmd_show: SW_SHOW,
+            },
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(show_out.value, HleCallValue::Bool(false));
+
+        HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "user32.dll",
+            "ResizeWindow",
+            HleCallArgs::ResizeWindow {
+                hwnd,
+                width: 2560,
+                height: 1440,
+            },
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(bridge.lock().unwrap().dimensions(), (2560, 1440));
+
+        let peek_out = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "user32.dll",
+            "PeekMessageA",
+            HleCallArgs::PeekMessage {
+                hwnd,
+                msg_filter_min: WM_CREATE,
+                msg_filter_max: WM_CREATE,
+                remove_flags: PM_REMOVE,
+            },
+            &rec,
+        )
+        .unwrap();
+        let HleCallValue::WindowMessage(Some(msg)) = peek_out.value else {
+            panic!("expected WM_CREATE message");
+        };
+        assert_eq!(msg.hwnd, hwnd);
+        assert_eq!(msg.message, WM_CREATE);
+
+        let destroy_out = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "user32.dll",
+            "DestroyWindow",
+            HleCallArgs::Handle(hwnd),
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(destroy_out.value, HleCallValue::Bool(true));
+        assert_eq!(ctx.lock().unwrap().window.active_window_count(), 0);
         assert_eq!(rec.snapshot(32).rows_lost, 0);
     }
 }

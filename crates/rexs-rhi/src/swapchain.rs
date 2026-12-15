@@ -800,6 +800,7 @@ mod tests {
 
     #[test]
     fn live_display_probe_never_panics_on_headless_or_desktop() {
+        let _gpu_guard = crate::gpu_test_lock();
         let report = probe_display_capabilities(None);
         assert!(report
             .capabilities

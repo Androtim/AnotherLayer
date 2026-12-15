@@ -22,6 +22,7 @@ use std::collections::BTreeMap;
 use std::ffi::{c_void, CStr};
 use std::mem::{size_of, zeroed};
 use std::ptr;
+use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) type VkBool32 = u32;
@@ -1241,35 +1242,49 @@ mod dynlib {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct VulkanLoader {
-    handle: *mut c_void,
+    _handle: *mut c_void,
     vk_get_instance_proc_addr: FnGetInstanceProcAddr,
 }
 
+// SAFETY: Once initialized via `OnceLock`, `vkGetInstanceProcAddr` is process-global,
+// thread-safe per Vulkan specification, and the underlying OS loader handle is kept
+// resident for the process lifetime (never `dlclose`d / `FreeLibrary`ed mid-flight).
+unsafe impl Send for VulkanLoader {}
+unsafe impl Sync for VulkanLoader {}
+
+static VULKAN_LOADER: OnceLock<Result<VulkanLoader, RexsError>> = OnceLock::new();
+
 impl VulkanLoader {
     fn open() -> Result<Self, RexsError> {
-        let handle = unsafe { dynlib::open_vulkan() }.ok_or_else(|| {
-            RexsError::new(
-                ErrorKind::Unsupported,
-                "rhi::vulkan",
-                "Vulkan ICD loader library unavailable on host",
-            )
-        })?;
-        let sym = unsafe { dynlib::symbol(handle, c"vkGetInstanceProcAddr".to_bytes_with_nul()) };
-        if sym.is_null() {
-            unsafe { dynlib::close(handle) };
-            return Err(RexsError::new(
-                ErrorKind::Unsupported,
-                "rhi::vulkan",
-                "vkGetInstanceProcAddr missing from Vulkan loader",
-            ));
-        }
-        let vk_get_instance_proc_addr: FnGetInstanceProcAddr =
-            unsafe { std::mem::transmute::<*const c_void, FnGetInstanceProcAddr>(sym) };
-        Ok(Self {
-            handle,
-            vk_get_instance_proc_addr,
-        })
+        VULKAN_LOADER
+            .get_or_init(|| {
+                let handle = unsafe { dynlib::open_vulkan() }.ok_or_else(|| {
+                    RexsError::new(
+                        ErrorKind::Unsupported,
+                        "rhi::vulkan",
+                        "Vulkan ICD loader library unavailable on host",
+                    )
+                })?;
+                let sym =
+                    unsafe { dynlib::symbol(handle, c"vkGetInstanceProcAddr".to_bytes_with_nul()) };
+                if sym.is_null() {
+                    unsafe { dynlib::close(handle) };
+                    return Err(RexsError::new(
+                        ErrorKind::Unsupported,
+                        "rhi::vulkan",
+                        "vkGetInstanceProcAddr missing from Vulkan loader",
+                    ));
+                }
+                let vk_get_instance_proc_addr: FnGetInstanceProcAddr =
+                    unsafe { std::mem::transmute::<*const c_void, FnGetInstanceProcAddr>(sym) };
+                Ok(Self {
+                    _handle: handle,
+                    vk_get_instance_proc_addr,
+                })
+            })
+            .clone()
     }
 
     unsafe fn global_proc<T: Copy>(&self, name: &'static [u8]) -> Result<T, RexsError> {
@@ -1308,13 +1323,6 @@ impl VulkanLoader {
             ));
         }
         Ok(std::mem::transmute_copy(&p))
-    }
-}
-
-impl Drop for VulkanLoader {
-    fn drop(&mut self) {
-        unsafe { dynlib::close(self.handle) };
-        self.handle = ptr::null_mut();
     }
 }
 
@@ -3947,6 +3955,7 @@ mod tests {
 
     #[test]
     fn vulkan_probe_handles_gpu_present_or_headless_gracefully() {
+        let _gpu_guard = crate::gpu_test_lock();
         match enumerate_vulkan_adapters() {
             Ok(adapters) => {
                 assert!(!adapters.is_empty());

@@ -77,6 +77,38 @@ impl ImportAuditReport {
     }
 }
 
+/// Resolves well-known PE32+ ordinal-only imports (such as `GameInput.dll` `#1` -> `GameInputCreate`)
+/// into their canonical Win32/GDK symbol names.
+#[must_use]
+pub fn resolve_ordinal_symbol(dll_name: &str, ordinal: u16) -> Option<&'static str> {
+    let dll_lower = dll_name.trim().to_ascii_lowercase();
+    let module_stem = dll_lower.strip_suffix(".dll").unwrap_or(&dll_lower);
+    match (module_stem, ordinal) {
+        ("gameinput", 1) => Some("GameInputCreate"),
+        _ => None,
+    }
+}
+
+/// Normalizes a dispatch symbol name, mapping `#<ord>` or `<dll>#<ord>` ordinal strings
+/// into canonical symbol names when known (e.g. `gameinput.dll` + `#1` -> `GameInputCreate`).
+#[must_use]
+pub fn resolve_import_symbol_name<'a>(dll_name: &str, symbol: &'a str) -> &'a str {
+    if let Some(ord_str) = symbol.strip_prefix('#') {
+        if let Ok(ord) = ord_str.trim().parse::<u16>() {
+            if let Some(resolved) = resolve_ordinal_symbol(dll_name, ord) {
+                return resolved;
+            }
+        }
+    } else if let Some((prefix, ord_str)) = symbol.split_once('#') {
+        if let Ok(ord) = ord_str.trim().parse::<u16>() {
+            if let Some(resolved) = resolve_ordinal_symbol(prefix, ord) {
+                return resolved;
+            }
+        }
+    }
+    symbol
+}
+
 /// Classifies a single PE32+ import `(dll_name, symbol)` cleanly using public API-Set,
 /// Win32, DirectX, and Xbox GDK module/symbol rules.
 // Spec: https://learn.microsoft.com/en-us/windows/win32/apiindex/windows-apisets
@@ -87,7 +119,7 @@ pub fn classify_import(dll_name: &str, symbol: &ImportSymbol) -> ImportResolutio
 
     let sym_name = match symbol {
         ImportSymbol::ByName { name, .. } => Some(name.as_str()),
-        ImportSymbol::ByOrdinal(_) => None,
+        ImportSymbol::ByOrdinal(ord) => resolve_ordinal_symbol(dll_name, *ord),
     };
 
     // 1. Symbol-specific HLE hooks take precedence across Win32/API-Set/GDK modules.
@@ -150,6 +182,15 @@ fn classify_known_symbol(module_stem: &str, name: &str) -> Option<ImportResoluti
             | "XInputGetCapabilities"
             | "GameInputCreate"
             | "GameInputGetCurrentReading"
+            | "CreateWindowExA"
+            | "CreateWindowExW"
+            | "ShowWindow"
+            | "DestroyWindow"
+            | "PeekMessageA"
+            | "PeekMessageW"
+            | "TranslateMessage"
+            | "DispatchMessageA"
+            | "PostQuitMessage"
             | "XAudio2Create" => return Some(ImportResolution::HleImplemented),
             _ => return None,
         }
