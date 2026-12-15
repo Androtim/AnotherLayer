@@ -93,6 +93,10 @@ struct IatSlotContext {
     dll_name: String,
     symbol_name: String,
     resolution: ImportResolution,
+    #[cfg_attr(
+        not(all(target_os = "windows", target_arch = "x86_64")),
+        allow(dead_code)
+    )]
     env_ptr: *mut RuntimeEnv,
 }
 
