@@ -161,7 +161,7 @@
       "id": "M4",
       "title": "System APIs, Files, Audio & Input",
       "target_brand": "ReXS",
-      "status": "in_progress",
+      "status": "pass",
       "plain_description": "Sandboxed async VFS streaming, OS audio output, BT.709 video decode, Win32 XInput, kernel sync/timers, and cross-OS input.",
       "summary": "Sandboxed async VFS streaming, live WASAPI/capture OS audio mixer output, studio BT.709 NV12/YUV420p video frame decode, Win32 XInput polling, kernel waitable sync/timers, and sandboxed storage shims.",
       "exit_criteria": "Sandboxed async VFS streaming, Win64/GDK runtime shims connected to live backends, live Windows + Linux controller/input handling, real OS audio mixer output, and real video frame decoding passing unit and integration tests.",
@@ -183,9 +183,9 @@
         {
           "id": "M4-G3",
           "label": "Controller, Input & System Service Shims",
-          "status": "in_progress",
+          "status": "pass",
           "acceptance_criteria": "Controller/gamepad input polling, rumble/haptics, user profile/storage shims, and OS timer/event services verified across Windows and Linux.",
-          "evidence": "4-slot InputRuntime, WindowRuntime -> SwapchainBridge, SysServicesRuntime timers/sync/storage, and Entry #16 physical Windows Win32XInputPoller (crates/rexs-hle/src/input_win32.rs: dynamic LoadLibraryW xinput1_4.dll -> xinput9_1_0.dll polling slots 0..4 + XInputSetState rumble forwarding) plus @arthurvanl PR #20 pure Linux evdev parser (evdev.rs) are verified; keeping M4-G3/M4 active until @arthurvanl's Linux /sys/class/input device-reader PR lands under Issue #15."
+          "evidence": "Complete cross-OS input & system-service stack verified on Windows + Linux CI with zero external crates: 4-slot InputRuntime, WindowRuntime -> SwapchainBridge, SysServicesRuntime timers/sync/storage, Entry #16 physical Windows Win32XInputPoller (xinput1_4.dll -> xinput9_1_0.dll slots 0..4 + rumble forwarding), AND @arthurvanl's pure-std Linux evdev stack (PR #20 evdev.rs parser, PR #21 evdev_device.rs sysfs discovery + O_NONBLOCK reader, PR #22 evdev_map.rs evdev_to_xinput -> InputRuntime::push_input verified end-to-end with xinput_get_state)."
         }
       ]
     },

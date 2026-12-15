@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "date": "2026-12-15",
-  "title": "Day 1: Stage 7 (M6) Deferred MRT G-Buffer, Extended RDNA2 Ops & Dynamic Vertex Ring (Entry #18 Verified on RTX 4060 Ti; 5/10 Stages Complete)",
-  "plain_title": "Day 1: Stage 7 (M6) Deferred Multi-Target Rendering & Extended Shader Ops — Entry #18 verified on RTX 4060 Ti",
-  "stage": "M6 First-Boot & Graphics Readiness Active (5/10 Stages Complete; M4-G3 Awaiting Issue #15 PR)",
+  "title": "Day 1: 6 of 10 Stages Complete (M0–M5 Done!) & Stage 7 (M6) Deferred MRT G-Buffer + Extended RDNA2 Ops (Entry #18 + @arthurvanl PRs #20–#22)",
+  "plain_title": "Day 1: 6 of 10 stages done (M0–M5 complete!) — Stage 7 Deferred Rendering + Linux controller input finished",
+  "stage": "Stage 7 (M6) Active — 6 of 10 Stages Complete (M0–M5 Done!)",
   "brand": "ReXS",
   "summary": "Entry #18 extended Stage 7 (M6) graphics and shader readiness on NVIDIA GeForce RTX 4060 Ti: added 4 RDNA2 instructions in rexs-shader (v_med3_f32 VOP3 0x157, s_load_dwordx8 SMEM 0x03, buffer_atomic_add MUBUF 0x32 -> OpAtomicIAdd 234 with Khronos spec audit, and explicit-LOD image_sample_l MIMG 0x24 -> OpImageSampleExplicitLod), a persistently mapped 3-slot VertexStreamRing streaming 30 animated 3D frames (496,800 B streamed, 9 ring wraps, 1 allocation), and a Vulkan-only 3-pass RenderGraph Deferred MRT pipeline (Compute atomic visibility 64/64 unique=64 & med3_diff=0.0 + mip0 vs mip1 distinct -> Pass 1 MRT G-Buffer RT0 RGBA8 + RT1 R16G16B16A16_SFLOAT + D32_SFLOAT -> Pass 2 2-Light PBR Deferred Lighting at 1280x720 with warm key specular + cool rim/fill light, SSIM=0.999873, max_ch=1, 0 inversions, motion_px=144,964, p50=93 us, rows_lost == 0), building on Entry #17's 60-frame rexs-m6-boot showcase.",
   "plain_summary": "Stage 7 (First Boot & Early Rendering) advanced with Entry #18 on our RTX 4060 Ti! We added four essential RDNA2 GPU shader instructions (including hardware atomic counters and explicit mip-level texture sampling), built a zero-stall dynamic vertex ring buffer that streams animated 3D geometry across 30 frames, and ran a full multi-target Deferred G-Buffer + 2-light PBR lighting pass at 720p with 99.99% accuracy against our software reference.",
