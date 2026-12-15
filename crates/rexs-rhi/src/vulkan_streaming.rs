@@ -109,6 +109,17 @@ pub struct VulkanSmallTextureHandle {
     pub height: u32,
 }
 
+/// Real `VkImage` backed by its own `64 KiB`-aligned individual `VkDeviceMemory` allocation
+/// (used as baseline `A` in paired ABBA comparison against `VulkanSmallTextureHandle`).
+#[derive(Debug, Clone, Copy)]
+pub struct VulkanUnpooledTextureHandle {
+    pub image: VkImage,
+    pub memory: VkDeviceMemory,
+    pub allocated_bytes: u64,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// Snapshot of `VulkanStreamingEngine` runtime counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VulkanStreamingStats {
@@ -1094,6 +1105,198 @@ impl<'dev> VulkanStreamingEngine<'dev> {
                     rec.record_memory_free(TelemetryMemoryClass::DeviceLocal, removed.size_bytes);
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Allocates and uploads a small 2D texture using an individual `64 KiB`-aligned
+    /// `VkDeviceMemory` allocation (unpooled baseline for paired ABBA comparison).
+    pub fn alloc_and_upload_unpooled_texture(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba_pixels: &[u8],
+    ) -> Result<(VulkanUnpooledTextureHandle, u64), RexsError> {
+        let expected_bytes = u64::from(width) * u64::from(height) * 4;
+        if width == 0 || height == 0 || rgba_pixels.len() as u64 != expected_bytes {
+            return Err(RexsError::invalid_input(
+                "rhi::vulkan_streaming",
+                "unpooled texture pixel slice does not match width*height*4",
+            ));
+        }
+
+        let vk_dev = self.device.vk_device();
+        let fns = self.device.device_fns();
+        let img_info = VkImageCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            image_type: VK_IMAGE_TYPE_2D,
+            format: VK_FORMAT_R8G8B8A8_UNORM,
+            extent: [width, height, 1],
+            mip_levels: 1,
+            array_layers: 1,
+            samples: VK_SAMPLE_COUNT_1_BIT,
+            tiling: VK_IMAGE_TILING_OPTIMAL,
+            usage: VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                | VK_IMAGE_USAGE_SAMPLED_BIT,
+            sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+            queue_family_index_count: 0,
+            p_queue_family_indices: ptr::null(),
+            initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+        };
+        let mut image: VkImage = VK_NULL_HANDLE;
+        let res = unsafe { (fns.create_image)(vk_dev, &img_info, ptr::null(), &mut image) };
+        if res != VK_SUCCESS {
+            return Err(RexsError::new(
+                ErrorKind::BackendFailure,
+                "rhi::vulkan_streaming",
+                format!("vkCreateImage(unpooled) failed: {res}"),
+            ));
+        }
+
+        let mut req: VkMemoryRequirements = unsafe { zeroed() };
+        unsafe { (fns.get_image_memory_requirements)(vk_dev, image, &mut req) };
+        let allocated_bytes = align_up(
+            req.size.max(STANDARD_TEXTURE_PLACEMENT_BYTES),
+            STANDARD_TEXTURE_PLACEMENT_BYTES,
+        );
+        let Some((mem_type, _)) = self.device.find_memory_type_with_flags(
+            req.memory_type_bits,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        ) else {
+            unsafe { (fns.destroy_image)(vk_dev, image, ptr::null()) };
+            return Err(RexsError::new(
+                ErrorKind::Unsupported,
+                "rhi::vulkan_streaming",
+                "no DEVICE_LOCAL memory type for unpooled texture",
+            ));
+        };
+
+        let alloc_info = VkMemoryAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            p_next: ptr::null(),
+            allocation_size: allocated_bytes,
+            memory_type_index: mem_type,
+        };
+        let mut memory: VkDeviceMemory = VK_NULL_HANDLE;
+        let alloc_res =
+            unsafe { (fns.allocate_memory)(vk_dev, &alloc_info, ptr::null(), &mut memory) };
+        if alloc_res != VK_SUCCESS {
+            unsafe { (fns.destroy_image)(vk_dev, image, ptr::null()) };
+            return Err(RexsError::new(
+                ErrorKind::BackendFailure,
+                "rhi::vulkan_streaming",
+                format!("vkAllocateMemory(unpooled) failed: {alloc_res}"),
+            ));
+        }
+        let bind_res = unsafe { (fns.bind_image_memory)(vk_dev, image, memory, 0) };
+        if bind_res != VK_SUCCESS {
+            unsafe {
+                (fns.destroy_image)(vk_dev, image, ptr::null());
+                (fns.free_memory)(vk_dev, memory, ptr::null());
+            }
+            return Err(RexsError::new(
+                ErrorKind::BackendFailure,
+                "rhi::vulkan_streaming",
+                format!("vkBindImageMemory(unpooled) failed: {bind_res}"),
+            ));
+        }
+
+        let staging_offset = self.stage_upload_bytes(rgba_pixels)?;
+        let cmd = self.alloc_transfer_cmd()?;
+        let range = VkImageSubresourceRange {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let to_dst = VkImageMemoryBarrier {
+            s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            p_next: ptr::null(),
+            src_access_mask: 0,
+            dst_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+            old_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+            new_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+            dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+            image,
+            subresource_range: range,
+        };
+        unsafe {
+            (fns.cmd_pipeline_barrier)(
+                cmd,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                1,
+                &to_dst,
+            );
+        }
+        let region = VkBufferImageCopy {
+            buffer_offset: staging_offset,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+            image_subresource: VkImageSubresourceLayers {
+                aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            image_offset: [0, 0, 0],
+            image_extent: [width, height, 1],
+        };
+        unsafe {
+            (fns.cmd_copy_buffer_to_image)(
+                cmd,
+                self.upload_buf,
+                image,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                1,
+                &region,
+            );
+        }
+        let fence_val = self.submit_transfer_cmd(cmd)?;
+        self.upload_in_flight.push_back(StagingInFlightSpan {
+            start: staging_offset,
+            end: staging_offset + align_up(expected_bytes, 256),
+            fence: fence_val,
+        });
+
+        Ok((
+            VulkanUnpooledTextureHandle {
+                image,
+                memory,
+                allocated_bytes,
+                width,
+                height,
+            },
+            fence_val,
+        ))
+    }
+
+    /// Frees an unpooled texture after waiting on its upload timeline fence.
+    pub fn free_unpooled_texture(
+        &self,
+        handle: VulkanUnpooledTextureHandle,
+        upload_fence: u64,
+    ) -> Result<(), RexsError> {
+        let completed = self.completed_fence()?;
+        if completed < upload_fence {
+            self.wait_fence(upload_fence)?;
+        }
+        let vk_dev = self.device.vk_device();
+        let fns = self.device.device_fns();
+        unsafe {
+            (fns.destroy_image)(vk_dev, handle.image, ptr::null());
+            (fns.free_memory)(vk_dev, handle.memory, ptr::null());
         }
         Ok(())
     }

@@ -160,6 +160,77 @@
       cfg.plain_status_note || cfg.status_note || "";
 
     document.getElementById("roadmap-title").textContent = "Project Roadmap";
+    applyLegalMetadata();
+  }
+
+  function applyLegalMetadata() {
+    const cfg = STATE.config || {};
+    const email = cfg.contact_email || "contact@minixs.dev";
+    const domain = cfg.planned_public_domain || "progress.minixs.dev";
+    const hosting =
+      cfg.hosting_provider ||
+      "Cloudflare Pages (Cloudflare, Inc., 101 Townsend St, San Francisco, CA 94107, USA)";
+    const brand = getActiveBrand();
+
+    for (const id of ["legal-contact-email", "legal-contact-email-privacy", "legal-contact-email-lcen"]) {
+      const link = document.getElementById(id);
+      if (link) {
+        link.textContent = email;
+        link.setAttribute("href", `mailto:${email}`);
+      }
+    }
+    const domainBadge = document.getElementById("legal-modal-domain");
+    if (domainBadge) domainBadge.textContent = domain;
+    const plannedDomain = document.getElementById("legal-planned-domain");
+    if (plannedDomain) plannedDomain.textContent = domain;
+    const hostEl = document.getElementById("legal-hosting-provider");
+    if (hostEl) hostEl.textContent = hosting;
+    const brandEl = document.getElementById("legal-brand-label");
+    if (brandEl) brandEl.textContent = brand;
+  }
+
+  function initLegalModal() {
+    const openBtn = document.getElementById("open-legal-modal");
+    const closeBtn = document.getElementById("close-legal-modal");
+    const backdrop = document.getElementById("legal-modal-backdrop");
+    const dialog = document.getElementById("legal-modal");
+    if (!openBtn || !closeBtn || !backdrop || !dialog) return;
+
+    const closeModal = () => {
+      if (backdrop.classList.contains("hidden")) return;
+      backdrop.classList.add("hidden");
+      backdrop.setAttribute("aria-hidden", "true");
+      document.body.classList.remove("modal-open");
+      openBtn.focus();
+    };
+
+    const openModal = () => {
+      applyLegalMetadata();
+      backdrop.classList.remove("hidden");
+      backdrop.setAttribute("aria-hidden", "false");
+      document.body.classList.add("modal-open");
+      closeBtn.focus();
+    };
+
+    openBtn.addEventListener("click", openModal);
+    closeBtn.addEventListener("click", closeModal);
+    backdrop.addEventListener("click", (ev) => {
+      if (ev.target === backdrop) closeModal();
+    });
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && !backdrop.classList.contains("hidden")) {
+        ev.preventDefault();
+        closeModal();
+      }
+    });
+    window.addEventListener("hashchange", () => {
+      if (window.location.hash.toLowerCase() === "#legal") {
+        openModal();
+      }
+    });
+    if (window.location.hash.toLowerCase() === "#legal") {
+      openModal();
+    }
   }
 
   function computeRailStages() {
@@ -1148,6 +1219,7 @@
 
   function wireInteractions() {
     initThemeToggle();
+    initLegalModal();
     window.addEventListener("hashchange", () => {
       switchRoute(window.location.hash);
     });
@@ -1195,6 +1267,9 @@
       renderUpdatesView();
       renderRoadmapView();
       selectTraceSource(STATE.traceSource);
+      if (window.location.hash.toLowerCase() === "#legal") {
+        document.getElementById("open-legal-modal")?.click();
+      }
     } catch (err) {
       const banner = document.getElementById("load-error");
       banner.textContent = `Unable to load progress data (${err.message}). Serve D:\\ReXS over HTTP and open /site/.`;

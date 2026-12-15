@@ -11,6 +11,8 @@ pub mod swapchain;
 pub mod vulkan;
 pub mod vulkan_rt;
 pub mod vulkan_streaming;
+pub mod watchdog;
+pub mod wsi;
 
 pub use allocator::{
     AllocatorConfig, DmaBufferHandle, DmaTransferReceipt, GpuResourceAllocator,
@@ -50,6 +52,15 @@ pub use vulkan_rt::{
 pub use vulkan_streaming::{
     ExternalVulkanPressure, VendorImageAlignmentInfo, VulkanPlacedBlock, VulkanSmallTextureHandle,
     VulkanStreamingConfig, VulkanStreamingEngine, VulkanStreamingStats,
+    VulkanUnpooledTextureHandle,
+};
+pub use watchdog::{
+    MemoryGrowthWatchdog, MemorySample, WatchdogConfig, WatchdogStatus, WatchdogVerdict,
+};
+pub use wsi::{
+    detect_host_session_hint, negotiate_wsi_extensions, probe_host_wsi, SurfacePresentStatus,
+    VendorDriverKind, VendorDriverProfile, WsiExtensionSet, WsiPlatform, WsiResizeAction,
+    WsiSessionHint, WsiSurfaceController,
 };
 
 use rexs_core::{ErrorKind, RexsError};

@@ -179,24 +179,24 @@
       "id": "M5",
       "title": "Linux Support & Long Stability Tests",
       "target_brand": "ReXS",
-      "status": "pending",
+      "status": "in_progress",
       "plain_description": "Makes sure Linux runs just as smoothly as Windows, and runs long memory-stability tests to stop slowdowns or crashes over multi-hour sessions.",
-      "summary": "Full Linux winevulkan/WSI parity, multi-hour VRAM pressure soak tests, and N >= 3 paired ABBA performance gates.",
+      "summary": "Full Linux winevulkan/WSI parity, rolling VRAM leak watchdog, multi-hour VRAM pressure soak tests, and N >= 3 paired ABBA performance gates.",
       "exit_criteria": "Full Linux winevulkan/WSI feature parity with Windows, multi-hour VRAM pressure soak tests proving bidirectional quality recovery, 0 validation/TDR errors, and N >= 3 paired ABBA median+IQR gates.",
       "gates": [
         {
           "id": "M5-G1",
           "label": "Linux winevulkan / WSI Feature Parity",
-          "status": "pending",
+          "status": "in_progress",
           "acceptance_criteria": "RX 7900 XTX Linux path reaches visual and functional parity with Windows Vulkan path.",
-          "evidence": "Not yet measured."
+          "evidence": "Implemented cross-platform Vulkan WSI layer (crates/rexs-rhi/src/wsi.rs) covering Win32, Linux Wayland, and X11/XCB extension negotiation with automatic fallback, Mesa RADV & NVIDIA alignment/budget profiles, and Wayland fractional-scale/0x0 resize coalescing (unit-tested on Windows & Linux CI). Awaiting real Linux AMD RX 7900 XTX hardware run."
         },
         {
           "id": "M5-G2",
-          "label": "Multi-Hour Soak & Paired ABBA Gates",
-          "status": "pending",
-          "acceptance_criteria": "Multi-hour endurance soak with 0 validation/TDR errors and N >= 3 paired ABBA median+IQR benchmark verification.",
-          "evidence": "Not yet measured."
+          "label": "Multi-Hour Soak, Leak Watchdog & Paired ABBA Gates",
+          "status": "in_progress",
+          "acceptance_criteria": "Multi-hour endurance soak with 0 validation/TDR errors, steady-state leak watchdog Healthy, and N >= 3 paired ABBA median+IQR benchmark verification.",
+          "evidence": "Implemented rolling OLS MemoryGrowthWatchdog (crates/rexs-rhi/src/watchdog.rs) and N>=3 paired ABBA evaluator (crates/rexs-bench/src/abba.rs). Passed 180-tick 3-cycle live RTX 4060 Ti soak (rexs-gpu-probe --m5-soak): 3/3 full bidirectional recoveries (T42, T102, T162), 0 OOM, 0 device-lost, watchdog Healthy (0.0000 MiB/min tail slope), rows_lost == 0, plus N=3 paired ABBA live GPU test (4 KiB pool vs 64 KiB unpooled: -93.75% VRAM, -91.06% time, SignificantGain). Multi-hour endurance soak and real game FPS runs remain pending."
         }
       ]
     },

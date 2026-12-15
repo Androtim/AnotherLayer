@@ -36,6 +36,7 @@ dependencies = [
 name = "rexs-rhi"
 version = "0.1.0"
 dependencies = [
+ "rexs-bench",
  "rexs-core",
  "rexs-shader",
 ]

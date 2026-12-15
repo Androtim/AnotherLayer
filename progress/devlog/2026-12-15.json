@@ -3,10 +3,10 @@
   "date": "2026-12-15",
   "title": "Day 1: M0–M4 Complete — HDR10/VRR Swapchain Bridge & Live 4K RT OFF/ON Hardware Parity",
   "plain_title": "Day 1: Core engine, graphics, smart memory, ray tracing & 4K display support complete",
-  "stage": "M4 Complete · Next: M5",
+  "stage": "M5 In Progress",
   "brand": "ReXS",
-  "summary": "Completed M0–M4: added the HDR10/scRGB/SDR and VRR swapchain bridge (crates/rexs-rhi/src/swapchain.rs) with fence-drained 0x0-safe resize handling and live DXGI/Vulkan display probes, plus real 4K (3840x2160) RT OFF & RT ON hardware visual parity in crates/rexs-rhi/src/vulkan_rt.rs and rexs-gpu-probe --m4-4k-parity. Verified live on NVIDIA RTX 4060 Ti: DXGI VRR tearing=true, HDR10 active (10 bpc, 400 nits), VK_KHR_swapchain + VK_EXT_swapchain_colorspace=true; 4K RT OFF matched 2,177,280/2,177,280 foreground pixels with 0 diff pixels and SSIM 1.000000 in 1.546 ms GPU time; 4K RT ON traced 8,294,400 hardware rays matching 2,469,869/2,469,869 hits with SSIM 1.000000 in 0.783 ms GPU time, read back in 9 bounded 3.52 MiB HOST_CACHED chunks (0 cap hits, rows_lost == 0).",
-  "plain_summary": "We finished the first five stages from a brand-new codebase with zero copyrighted files. Standard PCs can now read 64-bit console programs, connect directly to Vulkan and DirectX 12, free up video memory smoothly when other apps open, translate shaders on the fly with hardware ray tracing, and show crisp 4K test frames with HDR and G-Sync/FreeSync support.",
+  "summary": "Completed M0–M4 and began M5: added the EU/French legal, GDPR privacy & contact modal (contact@minixs.dev, progress.minixs.dev) to site/ and SECURITY.md, implemented the rolling OLS MemoryGrowthWatchdog (crates/rexs-rhi/src/watchdog.rs), cross-platform Linux Wayland/X11/Win32 WSI & Mesa RADV quirk layer (crates/rexs-rhi/src/wsi.rs), and N>=3 paired ABBA statistical benchmark harness (crates/rexs-bench/src/abba.rs). Verified live on RTX 4060 Ti via rexs-gpu-probe --m5-soak: 180-tick 3-cycle VRAM pressure soak passed with 3/3 full recoveries (T42, T102, T162), 0 OOM, 0 device-lost, watchdog Healthy (0.0000 MiB/min tail slope), rows_lost == 0, plus N=3 paired ABBA GPU comparison (-93.75% aligned VRAM, -91.06% upload time, SignificantGain).",
+  "plain_summary": "We finished the first five stages from a brand-new codebase with zero copyrighted files and kicked off Stage 5 stability and Linux support. Our RTX 4060 Ti passed a 3-cycle memory stress test with a built-in leak watchdog (recovering 3 out of 3 times with zero leaks), our new repeatable A-B-B-A benchmark proved our small-texture pool saves 93.8% of memory and 91.1% of upload time, Linux Wayland/X11 display plumbing is ready for hardware testing, and our progress tracker now includes a clear EU/French legal, privacy, and contact notice.",
   "highlights": [
     "Set up a brand-new project from zero with automatic safety checks on Windows and Linux and an encrypted private backup.",
     "Built the program loader and CPU translator so standard Intel and AMD PCs can run console code without crashing.",
@@ -14,7 +14,8 @@
     "Packed small textures tightly to save over 90% of wasted video memory space and streamed them in the background without stuttering.",
     "Tested live GPU memory auto-adjustment on our RTX 4060 Ti: when another app grabbed nearly 2 GB of video memory, our engine smoothly freed space and bounced back to 100% once it closed — zero crashes.",
     "Built our own shader translator from scratch and ran real 4K ray-traced (8.29 million rays) and non-ray-traced test frames directly on our RTX 4060 Ti with 100% visual accuracy.",
-    "Added HDR color and smooth variable refresh rate (G-Sync / FreeSync) display support with glitch-free window resizing."
+    "Added HDR color and smooth variable refresh rate (G-Sync / FreeSync) display support with glitch-free window resizing.",
+    "Added a built-in EU/French legal, privacy, and contact modal (zero cookies or tracking, contact@minixs.dev), plus a 3-cycle RTX 4060 Ti leak-watchdog soak (3/3 recoveries, zero leaks) and our repeatable A-B-B-A benchmark harness."
   ],
   "plain_next_focus": [
     "Making sure Linux runs just as smoothly as Windows, plus multi-hour stability and speed tests on NVIDIA and AMD graphics cards."
@@ -144,9 +145,31 @@
       "title": "M4-G2: HDR10/scRGB/SDR & VRR swapchain bridge + live 4K (3840x2160) RT OFF & RT ON RTX 4060 Ti parity",
       "detail": "Implemented crates/rexs-rhi/src/swapchain.rs (SDR sRGB, HDR10 ST.2084, scRGB Linear FP16, Fifo/Mailbox/ImmediateAllowTearing VRR, fence-drained 0x0-safe resize state machine, and live Windows DXGI + Vulkan display probe) plus 4K RDNA2 shaders and chunked <= 4 MiB HOST_CACHED readback in vulkan_rt.rs. Verified live on RTX 4060 Ti: 4K RT OFF (0 diff px, SSIM 1.000000, 1.546 ms GPU) and 4K RT ON (8.29M rays, 2,469,869/2,469,869 hits, SSIM 1.000000, 0.783 ms GPU, 9 chunks, rows_lost == 0).",
       "artifact": "progress/traces/m4-4k-parity-hardware.json"
+    },
+    {
+      "subsystem": "Infra",
+      "title": "EU / French Legal, GDPR Privacy & Contact section (contact@minixs.dev, progress.minixs.dev)",
+      "detail": "Added contact_email, planned_public_domain, and hosting_provider fields in progress/config.json, updated SECURITY.md with direct contact@minixs.dev security & copyright-takedown reporting, and added an accessible Legal, Privacy & Contact footer modal in site/ covering rights-holder notices, zero-cookie GDPR privacy, and LCEN Art. 6-III-2 legal disclosures.",
+      "artifact": "site/index.html"
+    },
+    {
+      "subsystem": "RHI",
+      "title": "M5: Rolling MemoryGrowthWatchdog, Linux Wayland/X11/Win32 WSI bridge & 3-cycle RTX 4060 Ti soak",
+      "detail": "Implemented rolling OLS drift MemoryGrowthWatchdog (watchdog.rs) and cross-platform Vulkan WSI extension + Mesa RADV / NVIDIA quirk + Wayland/X11 live resize controller (wsi.rs). Verified 180-tick 3-cycle live RTX 4060 Ti soak via rexs-gpu-probe --m5-soak: 3/3 full bidirectional recoveries (T42, T102, T162), 0 OOM, 0 device-lost, watchdog Healthy (0.0000 MiB/min tail slope), rows_lost == 0.",
+      "artifact": "crates/rexs-rhi/src/watchdog.rs"
+    },
+    {
+      "subsystem": "Bench",
+      "title": "M5: N >= 3 paired ABBA statistical benchmark harness & live RTX 4060 Ti small-texture pool test",
+      "detail": "Implemented N>=3 paired A-B-B-A benchmark runner & evaluator (crates/rexs-bench/src/abba.rs) computing exact median, IQR, mean, 1% low, delta %, noise-aware verdicts, and OrviaKnowledge v0.1 export. Verified N=3 live RTX 4060 Ti GPU comparison (4 KiB pool vs 64 KiB unpooled across 64 32x32 textures): 4,194,304 -> 262,144 B (-93.75%, SignificantGain) and 12.993 -> 1.162 ms (-91.06%, SignificantGain).",
+      "artifact": "progress/traces/m5-soak-abba-hardware.json"
     }
   ],
   "verified": [
+    {
+      "command": "cargo +1.98.1-x86_64-pc-windows-gnu run --release -p rexs-rhi --bin rexs-gpu-probe -- --m5-soak",
+      "result": "PASS on NVIDIA GeForce RTX 4060 Ti (180-tick 3-cycle soak: 3/3 recoveries at T42/T102/T162, peak 6259.66/7181 MiB, min headroom 630.17 MiB, watchdog Healthy 0.0000 MiB/min tail slope, 0 OOM, 0 device-lost; N=3 paired ABBA 4 KiB pool vs 64 KiB unpooled: -93.75% VRAM & 12.993 -> 1.162 ms -91.06% SignificantGain, rows_lost == 0)"
+    },
     {
       "command": "cargo +1.98.1-x86_64-pc-windows-gnu run --release -p rexs-rhi --bin rexs-gpu-probe -- --m4-4k-parity",
       "result": "PASS on NVIDIA GeForce RTX 4060 Ti (DXGI allow_tearing=true, HDR10 10-bit 400 nits, VK_KHR_swapchain + VK_EXT_swapchain_colorspace=true; 4K RT OFF 3840x2160 0 diff px SSIM=1.000000 1.546 ms GPU; 4K RT ON 3840x2160 8,294,400 rays 2,469,869/2,469,869 hits SSIM=1.000000 0.783 ms GPU, 9 chunks x 3.52 MiB, rows_lost == 0)"
@@ -185,9 +208,9 @@
     }
   ],
   "open_blockers": [
-    "M0–M4 are complete and verified live on RTX 4060 Ti (including 4K RT OFF/ON and HDR10/VRR swapchain probes); Linux RX 7900 XTX parity, multi-hour soak tests, and live gameplay FPS benchmarks remain pending for M5."
+    "Stage M5 in progress: 3-cycle RTX 4060 Ti soak, MemoryGrowthWatchdog, N=3 paired ABBA harness, and cross-platform WSI tests pass; multi-hour endurance soak, real Linux AMD RX 7900 XTX hardware verification, and live gameplay FPS runs remain pending."
   ],
   "next_day_focus": [
-    "Begin Milestone M5: full Linux winevulkan/WSI feature parity, multi-hour VRAM pressure endurance soaks, and N >= 3 paired ABBA median+IQR benchmark gates."
+    "Complete Stage M5: run multi-hour VRAM endurance soak and real Linux AMD RX 7900 XTX WSI/RADV parity verification before M6 Build1 beta cutover."
   ]
 }

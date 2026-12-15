@@ -170,9 +170,77 @@
   <footer class="site-footer">
     <div class="container footer-inner">
       <span id="footer-brand">ReXS Local Preview</span>
-      <span>An independent compatibility layer built from scratch &middot; Private local preview</span>
+      <div class="footer-meta">
+        <span>An independent compatibility layer built from scratch &middot; Private local preview</span>
+        <span class="footer-sep" aria-hidden="true">&middot;</span>
+        <button type="button" class="footer-legal-link" id="open-legal-modal">Legal, Privacy &amp; Contact</button>
+      </div>
     </div>
   </footer>
+
+  <div class="modal-backdrop hidden" id="legal-modal-backdrop" aria-hidden="true">
+    <div class="legal-modal card" id="legal-modal" role="dialog" aria-modal="true" aria-labelledby="legal-modal-title" tabindex="-1">
+      <div class="legal-modal-header">
+        <div>
+          <span class="legal-modal-eyebrow" id="legal-modal-domain">progress.minixs.dev</span>
+          <h2 class="legal-modal-title" id="legal-modal-title">Legal, Privacy &amp; Contact</h2>
+        </div>
+        <button type="button" class="legal-modal-close" id="close-legal-modal" aria-label="Close legal, privacy, and contact notice">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 6L6 18M6 6l12 12"></path>
+          </svg>
+        </button>
+      </div>
+
+      <div class="legal-modal-body">
+        <section class="legal-section">
+          <h3 class="legal-section-title">1. Contact &amp; Rights-Holder Notices</h3>
+          <p>
+            For copyright or DMCA inquiries, private security reports, contributor questions, or license inquiries, please contact the project maintainer directly at
+            <a class="legal-link mono" id="legal-contact-email" href="mailto:contact@minixs.dev">contact@minixs.dev</a>.
+          </p>
+          <p class="legal-note">
+            Good-faith rights-holder or security notices are reviewed promptly before any public disclosure or release.
+          </p>
+        </section>
+
+        <section class="legal-section">
+          <h3 class="legal-section-title">2. EU Privacy Notice (GDPR)</h3>
+          <p>
+            This tracker uses <strong>zero tracking cookies</strong>, <strong>zero analytics</strong>, <strong>zero user accounts</strong>, and collects <strong>zero personal data</strong>.
+          </p>
+          <p>
+            The only value stored is your optional Light/Dark color theme choice (<code>rexs-theme</code>), saved locally in your own browser as a strictly necessary interface preference (no cookie banner required).
+          </p>
+          <p>
+            Any contributor listed in <code>CREDITS.md</code> may request a credit update or removal at any time by emailing
+            <a class="legal-link mono" id="legal-contact-email-privacy" href="mailto:contact@minixs.dev">contact@minixs.dev</a>.
+          </p>
+        </section>
+
+        <section class="legal-section">
+          <h3 class="legal-section-title">3. EU / French Legal Notice (<em>Mentions l&eacute;gales</em> &mdash; LCEN Art. 6-III-2)</h3>
+          <p>
+            ReXS / Build1 is a non-commercial, independent personal and community software project built from scratch for software interoperability (EU Directive 2009/24/EC). It contains zero copyrighted game files, zero modified shaders, and zero copy-protection or security-check workarounds.
+          </p>
+          <dl class="legal-facts">
+            <div class="legal-fact-row">
+              <dt>Project &amp; Contact</dt>
+              <dd>Independent non-commercial publisher (<span id="legal-brand-label">ReXS</span>) &middot; <a class="legal-link mono" id="legal-contact-email-lcen" href="mailto:contact@minixs.dev">contact@minixs.dev</a></dd>
+            </div>
+            <div class="legal-fact-row">
+              <dt>Planned Domain</dt>
+              <dd class="mono" id="legal-planned-domain">progress.minixs.dev</dd>
+            </div>
+            <div class="legal-fact-row">
+              <dt>Hosting Provider</dt>
+              <dd id="legal-hosting-provider">Cloudflare Pages (Cloudflare, Inc., 101 Townsend St, San Francisco, CA 94107, USA)</dd>
+            </div>
+          </dl>
+        </section>
+      </div>
+    </div>
+  </div>
 
   <script src="./app.js"></script>
 </body>

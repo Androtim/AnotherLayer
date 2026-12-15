@@ -343,8 +343,16 @@ fn scan_path(norm_rel: &str, violations: &mut Vec<Violation>) {
     }
 }
 
+fn mask_allowed_maintainer_domains(lower: &str) -> String {
+    let allowed_contact = concat!("contact@", "mini", "xs.dev");
+    let allowed_domain = concat!("progress.", "mini", "xs.dev");
+    lower
+        .replace(allowed_contact, "contact@redacted.dev")
+        .replace(allowed_domain, "progress.redacted.dev")
+}
+
 fn scan_text_content(norm_rel: &str, text: &str, violations: &mut Vec<Violation>) {
-    let lower = text.to_ascii_lowercase();
+    let lower = mask_allowed_maintainer_domains(&text.to_ascii_lowercase());
     for (rule, pat) in banned_substring_tokens() {
         if lower.contains(pat) {
             violations.push(Violation {
@@ -673,6 +681,24 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
         validate_m4_4k_parity_trace(
             &val,
             "progress/traces/m4-4k-parity-hardware.json",
+            &mut violations,
+        );
+    }
+
+    if let Some(val) = load_json(
+        root,
+        "progress/traces/m5-soak-abba-hardware.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_live_hardware_trace(
+            &val,
+            "progress/traces/m5-soak-abba-hardware.json",
+            &mut violations,
+        );
+        validate_m5_soak_abba_trace(
+            &val,
+            "progress/traces/m5-soak-abba-hardware.json",
             &mut violations,
         );
     }
@@ -1174,6 +1200,51 @@ fn validate_m4_4k_parity_trace(val: &JsonVal, path: &str, violations: &mut Vec<V
     }
 }
 
+fn validate_m5_soak_abba_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
+    let Some(obj) = val.as_obj() else {
+        return;
+    };
+    let Some(soak) = obj.get("m5_soak").and_then(JsonVal::as_obj) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M5 soak trace missing `m5_soak` object".to_owned(),
+        });
+        return;
+    };
+    match soak.get("recovery_cycles_completed") {
+        Some(JsonVal::Num(c)) if *c >= 3.0 => {}
+        _ => violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M5 soak trace requires `recovery_cycles_completed >= 3`".to_owned(),
+        }),
+    }
+    if get_str(soak, "watchdog_verdict") != Some("Healthy") {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M5 soak trace requires `watchdog_verdict: \"Healthy\"`".to_owned(),
+        });
+    }
+    let Some(abba) = obj.get("abba_benchmark").and_then(JsonVal::as_obj) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M5 soak trace missing `abba_benchmark` object".to_owned(),
+        });
+        return;
+    };
+    match abba.get("pairs_n") {
+        Some(JsonVal::Num(n)) if *n >= 3.0 => {}
+        _ => violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M5 ABBA benchmark requires `pairs_n >= 3`".to_owned(),
+        }),
+    }
+}
+
 fn is_valid_iso_date(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 10
@@ -1481,6 +1552,22 @@ mod tests {
 
         v.clear();
         scan_text_content("README.md", concat!("ported from ", "shad", "ps4"), &mut v);
+        assert!(v.iter().any(|x| x.rule == "banned-origin"));
+
+        v.clear();
+        scan_text_content(
+            "progress/config.json",
+            &format!(
+                "\"contact_email\": \"{}\", \"planned_public_domain\": \"{}\"",
+                concat!("contact@", "mini", "xs.dev"),
+                concat!("progress.", "mini", "xs.dev")
+            ),
+            &mut v,
+        );
+        assert!(v.is_empty(), "official contact domain should pass: {v:?}");
+
+        v.clear();
+        scan_text_content("bad.rs", concat!("forked from ", "mini", "xs"), &mut v);
         assert!(v.iter().any(|x| x.rule == "banned-origin"));
 
         v.clear();

@@ -2,6 +2,12 @@
 //! and deterministic frame-time statistical summary calculator.
 // Spec: https://www.rfc-editor.org/rfc/rfc8259
 
+pub mod abba;
+
+pub use abba::{
+    evaluate_abba_pairs, exact_median_and_quartiles, run_abba_benchmark, AbbaConfig,
+    AbbaGroupStats, AbbaPairObservation, AbbaReport, AbbaVerdict, MIN_ABBA_PAIRS,
+};
 use rexs_core::{FlightRecorder, RexsError, TelemetrySnapshot};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
