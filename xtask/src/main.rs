@@ -112,18 +112,16 @@ fn check_repo_policy(root: &Path) -> Result<usize, Vec<Violation>> {
         let Ok(bytes) = fs::read(&full_path) else {
             continue;
         };
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            continue;
-        };
+        let text = String::from_utf8_lossy(&bytes);
 
-        scan_text_content(&norm_rel, text, &mut violations);
+        scan_text_content(&norm_rel, &text, &mut violations);
 
         let file_name = full_path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default();
         if matches!(file_name, "Cargo.toml" | "Cargo.lock") {
-            scan_manifest_licenses(&norm_rel, text, &mut violations);
+            scan_manifest_licenses(&norm_rel, &text, &mut violations);
         }
     }
 
@@ -157,31 +155,161 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn banned_substring_tokens() -> [(&'static str, &'static str); 18] {
-    [
+fn banned_substring_tokens() -> Vec<(&'static str, &'static str)> {
+    vec![
+        // Modified shader / table override directories
         ("banned-shader-override", concat!("shaders", "/", "replace")),
+        ("banned-shader-override", concat!("shader", "_replace")),
+        ("banned-shader-override", concat!("shader", "replace")),
+        ("banned-shader-override", concat!("custom_", "shaders")),
+        ("banned-shader-override", concat!("replaced_", "shaders")),
         ("banned-table-archive", concat!("c", "pack")),
+        // Legacy GPL-3.0 / disallowed origin fork names
         ("banned-origin", concat!("mini", "vi")),
         ("banned-origin", concat!("mini", "xs")),
         ("banned-origin", concat!("dar", "ner")),
         ("banned-origin", concat!("vic", "tory")),
         ("banned-origin", concat!("rift", "layer")),
         ("banned-origin", concat!("vod", "ka")),
+        ("banned-origin", concat!("shad", "ps4")),
+        ("banned-origin", concat!("rp", "cs3")),
+        ("banned-origin", concat!("yu", "zu")),
+        ("banned-origin", concat!("ryu", "jinx")),
+        // Copyrighted game titles, studio names, trademarks, fictional locations & characters
         ("proprietary-title", concat!("grand ", "theft auto")),
         ("proprietary-title", concat!("g", "ta 6")),
         ("proprietary-title", concat!("g", "ta6")),
         ("proprietary-title", concat!("g", "ta vi")),
         ("proprietary-title", concat!("g", "tavi")),
-        ("proprietary-title", concat!("rock", "star games")),
-        ("proprietary-title", concat!("vice ", "city")),
-        ("proprietary-title", concat!("leo", "nida")),
-        ("proprietary-title", concat!("take", "-two")),
-        ("banned-table-dump", concat!("tables", ".bin")),
+        ("proprietary-title", concat!("g", "ta 5")),
+        ("proprietary-title", concat!("g", "ta5")),
+        ("proprietary-title", concat!("g", "ta v")),
+        ("proprietary-title", concat!("red ", "dead")),
+        ("proprietary-title", concat!("max ", "payne")),
+        ("proprietary-studio", concat!("rock", "star")),
+        ("proprietary-studio", concat!("take", "-two")),
+        ("proprietary-studio", concat!("take ", "two")),
+        ("proprietary-studio", concat!("t2 ", "interactive")),
+        ("proprietary-studio", concat!("rage ", "engine")),
+        ("proprietary-ip", concat!("vice ", "city")),
+        ("proprietary-ip", concat!("leo", "nida")),
+        ("proprietary-ip", concat!("los ", "santos")),
+        ("proprietary-ip", concat!("san ", "andreas")),
+        ("proprietary-ip", concat!("liberty ", "city")),
+        ("proprietary-ip", concat!("port ", "gellhorn")),
+        ("proprietary-ip", concat!("grass", "rivers")),
+        ("proprietary-ip", concat!("lucia ", "caminos")),
+        ("proprietary-ip", concat!("jason ", "duval")),
+        ("proprietary-ip", concat!("cal ", "hampton")),
+        ("proprietary-ip", concat!("boobie ", "ike")),
+        ("proprietary-ip", concat!("raul ", "bautista")),
+        ("proprietary-ip", concat!("brian ", "heder")),
+        // Console executable filenames & archive dumps
+        ("banned-console-binary", concat!("game_", "scarlett")),
+        ("banned-console-binary", concat!("scarlett_", "master")),
+        ("banned-console-binary", concat!("game_", "prospero")),
+        ("banned-console-binary", concat!("prospero_", "master")),
+        ("banned-console-binary", concat!("game_", "orbis")),
+        ("banned-console-binary", concat!("durango_", "master")),
+        ("banned-console-binary", concat!("play", "gta")),
+        ("banned-console-binary", concat!("g", "ta6.exe")),
+        ("banned-console-binary", concat!("g", "tavi.exe")),
+        ("banned-console-binary", concat!("rpf", "7")),
+        ("banned-console-binary", concat!("rpf", "8")),
+        ("banned-console-binary", concat!("msix", "vc")),
+        // DRM / anti-tamper / circumvention / credential-extraction terms
+        ("banned-circumvention", concat!("de", "nuvo")),
+        ("banned-circumvention", concat!("ar", "xan")),
+        ("banned-circumvention", concat!("vm", "protect")),
+        ("banned-circumvention", concat!("the", "mida")),
+        ("banned-circumvention", concat!("secu", "rom")),
+        ("banned-circumvention", concat!("safe", "disc")),
+        ("banned-circumvention", concat!("easy", "anticheat")),
+        ("banned-circumvention", concat!("battle", "ye")),
+        ("banned-circumvention", concat!("bypass ", "drm")),
+        ("banned-circumvention", concat!("drm ", "bypass")),
+        ("banned-circumvention", concat!("bypass_", "drm")),
+        ("banned-circumvention", concat!("drm_", "bypass")),
+        ("banned-circumvention", concat!("bypass ", "anti-tamper")),
+        ("banned-circumvention", concat!("anti-tamper ", "bypass")),
+        ("banned-circumvention", concat!("antitamper ", "bypass")),
+        ("banned-circumvention", concat!("crack ", "drm")),
+        ("banned-circumvention", concat!("drm ", "crack")),
+        ("banned-circumvention", concat!("license_", "bypass")),
+        ("banned-circumvention", concat!("license ", "bypass")),
+        ("banned-circumvention", concat!("entitlement_", "bypass")),
+        ("banned-circumvention", concat!("key", "gen")),
+        ("banned-key-material", concat!("key_", "extract")),
+        ("banned-key-material", concat!("key-", "extract")),
+        ("banned-key-material", concat!("extract_", "key")),
+        ("banned-key-material", concat!("extract ", "key")),
+        ("banned-key-material", concat!("decryption_", "key")),
+        ("banned-key-material", concat!("decryption ", "key")),
+        ("banned-key-material", concat!("title_", "key")),
+        ("banned-key-material", concat!("title ", "key")),
+        ("banned-key-material", concat!("console_", "key")),
+        ("banned-key-material", concat!("console ", "key")),
+        ("banned-key-material", concat!("bootrom_", "key")),
+        ("banned-key-material", concat!("fuse_", "key")),
+        ("banned-key-material", concat!("per_console_", "key")),
+        ("banned-key-material", concat!("sealed_", "key")),
+        ("banned-key-material", concat!("unseal_", "key")),
+        ("banned-key-material", concat!("xvd_", "key")),
+        ("banned-key-material", concat!("cik_", "key")),
+        ("banned-key-material", concat!("retail_", "key")),
     ]
 }
 
-fn banned_word_tokens() -> [(&'static str, &'static str); 1] {
-    [("banned-origin", concat!("la", "rp"))]
+fn banned_word_tokens() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("banned-origin", concat!("la", "rp")),
+        // Console executable / table filenames (word-boundary matched)
+        ("banned-console-binary", concat!("tables", ".bin")),
+        ("banned-console-binary", concat!("eboot", ".bin")),
+        ("banned-console-binary", concat!("default", ".xex")),
+        ("banned-console-binary", concat!("param", ".sfo")),
+        ("banned-console-binary", concat!("boot", ".bin")),
+        ("banned-console-binary", concat!("self", ".bin")),
+        // Dump release group tags (word-boundary matched)
+        ("banned-release-group", concat!("cod", "ex")),
+        ("banned-release-group", concat!("emp", "ress")),
+        ("banned-release-group", concat!("fit", "girl")),
+        ("banned-release-group", concat!("do", "di")),
+        ("banned-release-group", concat!("skid", "row")),
+        ("banned-release-group", concat!("re", "loaded")),
+        ("banned-release-group", concat!("hood", "lum")),
+        ("banned-release-group", concat!("razor", "1911")),
+        ("banned-release-group", concat!("te", "noke")),
+        ("banned-release-group", concat!("fair", "light")),
+        ("banned-release-group", concat!("el", "amigos")),
+        ("banned-release-group", concat!("insane", "ramzes")),
+        ("banned-release-group", concat!("op", "oisso")),
+        ("banned-release-group", concat!("cy", "b1k")),
+        ("banned-release-group", concat!("fuck", "psn")),
+        ("banned-release-group", concat!("ru", "ne")),
+        ("banned-release-group", concat!("c", "py")),
+        ("banned-release-group", concat!("f", "lt")),
+    ]
+}
+
+fn banned_path_extensions() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("banned-console-binary", concat!(".", "rpf")),
+        ("banned-console-binary", concat!(".", "xex")),
+        ("banned-console-binary", concat!(".", "xvc")),
+        ("banned-console-binary", concat!(".", "xvd")),
+        ("banned-console-binary", concat!(".", "pkg")),
+        ("banned-console-binary", concat!(".", "pup")),
+        ("banned-console-binary", concat!(".", "iso")),
+        ("banned-console-binary", concat!(".", "bin")),
+        ("banned-key-material", concat!(".", "key")),
+        ("banned-key-material", concat!(".", "pem")),
+        ("banned-key-material", concat!(".", "p12")),
+        ("banned-key-material", concat!(".", "pfx")),
+        ("banned-key-material", concat!(".", "der")),
+        ("banned-key-material", concat!(".", "jks")),
+        ("banned-key-material", concat!(".", "keystore")),
+    ]
 }
 
 fn scan_path(norm_rel: &str, violations: &mut Vec<Violation>) {
@@ -192,6 +320,24 @@ fn scan_path(norm_rel: &str, violations: &mut Vec<Violation>) {
                 path: norm_rel.to_owned(),
                 rule,
                 detail: format!("banned path segment matching `{pat}`"),
+            });
+        }
+    }
+    for (rule, word) in banned_word_tokens() {
+        if contains_ascii_word(&lower, word) {
+            violations.push(Violation {
+                path: norm_rel.to_owned(),
+                rule,
+                detail: format!("banned path segment matching `{word}`"),
+            });
+        }
+    }
+    for (rule, ext) in banned_path_extensions() {
+        if lower.ends_with(ext) {
+            violations.push(Violation {
+                path: norm_rel.to_owned(),
+                rule,
+                detail: format!("disallowed binary/key file extension `{ext}`"),
             });
         }
     }
@@ -244,6 +390,9 @@ fn scan_manifest_licenses(norm_rel: &str, text: &str, violations: &mut Vec<Viola
         concat!("g", "pl-"),
         concat!("g", "plv"),
         concat!("ss", "pl"),
+        concat!("gnu general ", "public license"),
+        concat!("gnu lesser ", "general public"),
+        concat!("gnu affero ", "general public"),
     ];
     for (line_idx, line) in text.lines().enumerate() {
         let lower = line.to_ascii_lowercase();
@@ -274,26 +423,40 @@ fn scan_secrets(norm_rel: &str, text: &str, violations: &mut Vec<Violation>) {
         concat!("-----BEGIN ", "RSA PRIVATE KEY-----"),
         concat!("-----BEGIN ", "OPENSSH PRIVATE KEY-----"),
         concat!("-----BEGIN ", "EC PRIVATE KEY-----"),
+        concat!("-----BEGIN ", "DSA PRIVATE KEY-----"),
+        concat!("-----BEGIN ", "ENCRYPTED PRIVATE KEY-----"),
         concat!("-----BEGIN ", "PRIVATE KEY-----"),
         concat!("-----BEGIN ", "PGP PRIVATE KEY BLOCK-----"),
+        concat!("PuTTY-User-", "Key-File-"),
     ];
     for hdr in pem_headers {
         if text.contains(hdr) {
             violations.push(Violation {
                 path: norm_rel.to_owned(),
                 rule: "secret-pattern",
-                detail: "contains private key PEM block".to_owned(),
+                detail: "contains private key PEM/key block".to_owned(),
             });
         }
     }
 
     let prefixes = [
-        ("github-token", concat!("gh", "p_"), 20usize),
+        ("gitlab-pat", concat!("gl", "pat-"), 16usize),
+        ("gitlab-runner-token", concat!("gl", "rt-"), 16),
+        ("gitlab-deploy-token", concat!("gl", "dt-"), 16),
+        ("gitlab-oauth-token", concat!("gl", "oas-"), 16),
+        ("github-token", concat!("gh", "p_"), 20),
+        ("github-oauth-token", concat!("gh", "o_"), 20),
+        ("github-user-token", concat!("gh", "u_"), 20),
+        ("github-server-token", concat!("gh", "s_"), 20),
+        ("github-refresh-token", concat!("gh", "r_"), 20),
         ("github-pat", concat!("github", "_pat_"), 20),
         ("slack-token", concat!("xo", "xb-"), 10),
         ("slack-token", concat!("xo", "xp-"), 10),
+        ("slack-token", concat!("xo", "xa-"), 10),
         ("api-key", concat!("s", "k-proj-"), 16),
         ("api-key", concat!("s", "k-live-"), 16),
+        ("api-key", concat!("s", "k-ant-"), 16),
+        ("google-api-key", concat!("AI", "za"), 30),
     ];
     for (label, prefix, min_tail) in prefixes {
         if has_token_with_prefix(text, prefix, min_tail) {
@@ -1278,6 +1441,49 @@ mod tests {
         assert!(v.iter().any(|x| x.rule == "proprietary-title"));
 
         v.clear();
+        scan_text_content(
+            "site/index.html",
+            concat!("made by ", "Rock", "star Games in ", "Leo", "nida"),
+            &mut v,
+        );
+        assert!(v.iter().any(|x| x.rule == "proprietary-studio"));
+        assert!(v.iter().any(|x| x.rule == "proprietary-ip"));
+
+        v.clear();
+        scan_text_content("notes.txt", concat!("unpack ", "eboot", ".bin"), &mut v);
+        assert!(v.iter().any(|x| x.rule == "banned-console-binary"));
+
+        v.clear();
+        scan_text_content(
+            "notes.txt",
+            concat!("release by ", "SKID", "ROW and ", "RU", "NE"),
+            &mut v,
+        );
+        assert_eq!(
+            v.iter()
+                .filter(|x| x.rule == "banned-release-group")
+                .count(),
+            2
+        );
+
+        v.clear();
+        scan_text_content(
+            "crates/rexs-loader/src/lib.rs",
+            concat!("helper to ", "bypass ", "drm and ", "extract_", "key"),
+            &mut v,
+        );
+        assert!(v.iter().any(|x| x.rule == "banned-circumvention"));
+        assert!(v.iter().any(|x| x.rule == "banned-key-material"));
+
+        v.clear();
+        scan_path(&format!("keys/dev{}", concat!(".", "pem")), &mut v);
+        assert!(v.iter().any(|x| x.rule == "banned-key-material"));
+
+        v.clear();
+        scan_text_content("README.md", concat!("ported from ", "shad", "ps4"), &mut v);
+        assert!(v.iter().any(|x| x.rule == "banned-origin"));
+
+        v.clear();
         scan_manifest_licenses(
             "Cargo.lock",
             concat!("license = \"", "G", "PL-3.0\""),
@@ -1289,6 +1495,28 @@ mod tests {
         let fake_aws = format!("{}0123456789ABCDEF", concat!("AK", "IA"));
         scan_secrets("config.txt", &fake_aws, &mut v);
         assert!(v.iter().any(|x| x.rule == "secret-pattern"));
+
+        v.clear();
+        let fake_glpat = format!("{}AbCdEfGh1234567890", concat!("gl", "pat-"));
+        scan_secrets("mirror.yml", &fake_glpat, &mut v);
+        assert!(v.iter().any(|x| x.rule == "secret-pattern"));
+
+        v.clear();
+        let fake_ghp = format!("{}0123456789abcdefghij", concat!("gh", "p_"));
+        scan_secrets("mirror.yml", &fake_ghp, &mut v);
+        assert!(v.iter().any(|x| x.rule == "secret-pattern"));
+
+        v.clear();
+        let fake_ghpat = format!("{}0123456789abcdefghij", concat!("github", "_pat_"));
+        scan_secrets("mirror.yml", &fake_ghpat, &mut v);
+        assert!(v.iter().any(|x| x.rule == "secret-pattern"));
+    }
+
+    #[test]
+    fn workspace_repo_passes_self_policy_scan() {
+        let root = default_workspace_root();
+        let scanned = check_repo_policy(&root).expect("workspace repo including xtask must pass");
+        assert!(scanned >= 30);
     }
 
     #[test]

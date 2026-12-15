@@ -2,22 +2,22 @@
   "schema_version": 1,
   "date": "2026-12-15",
   "title": "Day 1: M0–M4 Complete — HDR10/VRR Swapchain Bridge & Live 4K RT OFF/ON Hardware Parity",
-  "plain_title": "Day 1: Foundation, loader, graphics, VRAM recovery, hardware ray tracing & 4K HDR10/VRR parity complete (M0–M4)",
-  "stage": "M4 Complete — Next: M5",
+  "plain_title": "Day 1: Core engine, graphics, smart memory, ray tracing & 4K display support complete",
+  "stage": "M4 Complete · Next: M5",
   "brand": "ReXS",
   "summary": "Completed M0–M4: added the HDR10/scRGB/SDR and VRR swapchain bridge (crates/rexs-rhi/src/swapchain.rs) with fence-drained 0x0-safe resize handling and live DXGI/Vulkan display probes, plus real 4K (3840x2160) RT OFF & RT ON hardware visual parity in crates/rexs-rhi/src/vulkan_rt.rs and rexs-gpu-probe --m4-4k-parity. Verified live on NVIDIA RTX 4060 Ti: DXGI VRR tearing=true, HDR10 active (10 bpc, 400 nits), VK_KHR_swapchain + VK_EXT_swapchain_colorspace=true; 4K RT OFF matched 2,177,280/2,177,280 foreground pixels with 0 diff pixels and SSIM 1.000000 in 1.546 ms GPU time; 4K RT ON traced 8,294,400 hardware rays matching 2,469,869/2,469,869 hits with SSIM 1.000000 in 0.783 ms GPU time, read back in 9 bounded 3.52 MiB HOST_CACHED chunks (0 cap hits, rows_lost == 0).",
-  "plain_summary": "We finished Stage M4! Starting from a fresh codebase with zero game files, we completed the loader, graphics backends, live VRAM recovery, RDNA2 shader compiler, hardware ray tracing, and now full 4K (3840x2160) visual checks with HDR10 and VRR display support. On the RTX 4060 Ti, both 4K RT OFF and 4K RT ON (shooting 8.29 million hardware rays) scored a 1.000000 SSIM match against our math reference.",
+  "plain_summary": "We finished the first five stages from a brand-new codebase with zero copyrighted files. Standard PCs can now read 64-bit console programs, connect directly to Vulkan and DirectX 12, free up video memory smoothly when other apps open, translate shaders on the fly with hardware ray tracing, and show crisp 4K test frames with HDR and G-Sync/FreeSync support.",
   "highlights": [
-    "Completed Stage M0 (Foundation): fresh codebase with zero game files, automatic safety & license checks, Windows + Linux CI, and private GitLab backup mirror.",
-    "Completed Stage M1 (Loader): bounds-checked PE64 loader, static TLS, eager console CPU instruction rewriter (299,257 functions, 0 unhandled traps), and Windows API startup tests (0 lost log rows).",
-    "Completed Stage M2 (Graphics): graphics abstraction layer, 64 KiB GPU virtual memory table, and live Vulkan 1.4.357 + D3D12 SM 6.7 bring-up on RTX 4060 Ti (7181 MiB live budget, pixel-exact clear match, triangle SSIM 0.999965).",
-    "Completed Stage M3-G1 (Live Streaming): async transfer queue streaming (221 uploads), 32 MiB bounded memory reuse pool (60 hits), 4 KiB small-texture pool saving 93.75% alignment space, and 4 MiB readback cap.",
-    "Completed Stage M3-G2 (Live RTX 4060 Ti Stress Test): ran a real 1.9 GB external GPU allocation alongside ReXS (peak 6127/7181 MiB, min headroom 913 MiB), automatically freeing 28 MiB of idle slabs before recovering smoothly at Tick 47 with zero crashes.",
-    "Completed Stage M4-G1 (RDNA2 Shader Compiler & Hardware RayQuery): decoded AMD RDNA2 machine words (including IMAGE_BVH64_INTERSECT_RAY 0xE6 and s_wqm_b64), lowered 64-lane waves to 32-lane Vulkan subgroups, built real GPU BLAS/TLAS + serialized AS storage, and matched 1,084/1,084 ray-traced triangle hits on RTX 4060 Ti with SSIM 1.000000 and 0 pixel differences.",
-    "Completed Stage M4-G2 (HDR10/VRR Swapchain Bridge & Live 4K Parity): verified HDR10 (10-bit ST.2084) and VRR tearing support on Windows DXGI + Vulkan, tested clean fence-drained window resizing (including 0x0 minimized windows), and verified full 4K (3840x2160) RT OFF (0 pixel diffs, 1.546 ms) and 4K RT ON (8.29M rays, 2,469,869 hits, 0.783 ms) on RTX 4060 Ti with SSIM 1.000000."
+    "Set up a brand-new project from zero with automatic safety checks on Windows and Linux and an encrypted private backup.",
+    "Built the program loader and CPU translator so standard Intel and AMD PCs can run console code without crashing.",
+    "Connected directly to both Vulkan and DirectX 12 on our RTX 4060 Ti and verified our first pixel-accurate test frames.",
+    "Packed small textures tightly to save over 90% of wasted video memory space and streamed them in the background without stuttering.",
+    "Tested live GPU memory auto-adjustment on our RTX 4060 Ti: when another app grabbed nearly 2 GB of video memory, our engine smoothly freed space and bounced back to 100% once it closed — zero crashes.",
+    "Built our own shader translator from scratch and ran real 4K ray-traced (8.29 million rays) and non-ray-traced test frames directly on our RTX 4060 Ti with 100% visual accuracy.",
+    "Added HDR color and smooth variable refresh rate (G-Sync / FreeSync) display support with glitch-free window resizing."
   ],
   "plain_next_focus": [
-    "Begin Stage M5: full Linux display parity and multi-hour stability + benchmark testing on NVIDIA and AMD hardware."
+    "Making sure Linux runs just as smoothly as Windows, plus multi-hour stability and speed tests on NVIDIA and AMD graphics cards."
   ],
   "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"],
   "commits": [

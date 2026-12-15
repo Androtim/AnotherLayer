@@ -3,10 +3,10 @@
   "milestones": [
     {
       "id": "M0",
-      "title": "Foundation & Safety Checks",
+      "title": "Project Setup & Safety",
       "target_brand": "ReXS",
       "status": "pass",
-      "plain_description": "Set up a fresh workspace with zero game files, open-source license rules, and automatic tests on Windows and Linux so every update stays safe and verifiable.",
+      "plain_description": "Created a fresh codebase from zero with automatic testing on Windows and Linux plus private backups.",
       "summary": "Fresh repo setup, license and safety policy checks, workspace crate skeleton, and dual-OS CI.",
       "exit_criteria": "Git repo initialized with LICENSE (Draft v1), CHARTER.md, CONTRIBUTING.md, CREDITS.md, deny.toml; xtask policy, cargo fmt, cargo clippy, cargo test, and CI workflow green across Windows + Linux.",
       "gates": [
@@ -49,10 +49,10 @@
     },
     {
       "id": "M1",
-      "title": "PE64 Mapping & .pdata ISA Rewriter",
+      "title": "Reading Programs & CPU Translation",
       "target_brand": "ReXS",
       "status": "pass",
-      "plain_description": "Load the executable into memory and translate console-specific CPU instructions so standard Intel and AMD PCs can run it smoothly.",
+      "plain_description": "Reads 64-bit console programs into memory and translates console-only CPU instructions so standard Intel and AMD PCs can run them smoothly.",
       "summary": "Built-from-scratch PE32+ mapping, static TLS, eager .pdata AMD-ISA rewriter, and minimal Win64/GDK HLE reaching device/queue init.",
       "exit_criteria": "Built-from-scratch PE64 mapper, static TLS, eager .pdata AMD-ISA rewriter (clzero/insertq/extrq/wait), minimal HLE reaching first GPU device/queue init with 0 unhandled #UD traps and lossless event trace.",
       "gates": [
@@ -88,10 +88,10 @@
     },
     {
       "id": "M2",
-      "title": "Thin rexs-rhi Bring-Up & First Draw Oracles",
+      "title": "Connecting to Your Graphics Card",
       "target_brand": "ReXS",
       "status": "pass",
-      "plain_description": "Connect the Vulkan and Direct3D 12 graphics backends and draw our first pixel-accurate test frames.",
+      "plain_description": "Connects directly to Vulkan and DirectX 12 on your GPU, packs small textures tightly to save memory, and verifies pixel-accurate test frames.",
       "summary": "Live Vulkan 1.3/1.4 and D3D12 backends, 2-level 64 KiB VA page table, shader IR pipeline, and first deterministic draw parity.",
       "exit_criteria": "D3D12 oracle + Vulkan 1.3/1.4 backend, 2-level 64 KiB VA page table, 5-class ownership, shader pipeline with >= 98% spirv-val pass rate, 100% GPU differential ISA oracle parity, and first deterministic frame SSIM >= 0.995 vs D3D12 oracle.",
       "gates": [
@@ -127,10 +127,10 @@
     },
     {
       "id": "M3",
-      "title": "Streaming, Memory Reuse & Closed-Loop VRAM Stability",
+      "title": "Background Loading & Smart Memory",
       "target_brand": "ReXS",
       "status": "pass",
-      "plain_description": "Add smooth background asset streaming and smart GPU memory budgeting so frame rates stay steady even when other apps use VRAM.",
+      "plain_description": "Loads textures in the background without pausing frames, and automatically adjusts GPU memory use when you open or close other apps.",
       "summary": "Async transfer streaming, bounded placed reuse, 4 KiB small-texture pools, and live closed-loop VRAM pressure recovery.",
       "exit_criteria": "Async transfer streaming, 32 MiB bounded placed reuse, 4 KiB small-texture pool (with vendor alignment guard), 4 MiB readback cap, and live closed-loop VRAM pressure recovery passing synthetic thrash/pressure tests with 0 OOM/DRED.",
       "gates": [
@@ -152,10 +152,10 @@
     },
     {
       "id": "M4",
-      "title": "Full Fidelity & Hardware Ray Tracing",
+      "title": "Shaders, Ray Tracing & 4K Display",
       "target_brand": "ReXS",
       "status": "pass",
-      "plain_description": "Turn on full shader coverage, hardware ray tracing, HDR/VRR display support, and verify crisp 4K visual fidelity.",
+      "plain_description": "Translates console graphics shaders on the fly (including hardware ray tracing) with zero modified game files, plus HDR and G-Sync/FreeSync display support.",
       "summary": "Full command-list/shader coverage, inline RayQuery lowering, HDR10/VRR swapchain bridge, and 4K visual parity.",
       "exit_criteria": "Full command-list/shader coverage, hardware RayQuery lowering + serialized AS storage, HDR/VRR swapchain bridge, and deterministic 4K visual parity (SSIM >= 0.990) with RT OFF & RT ON.",
       "gates": [
@@ -177,10 +177,10 @@
     },
     {
       "id": "M5",
-      "title": "Cross-Platform Linux Parity & Endurance Soaks",
+      "title": "Linux Support & Long Stability Tests",
       "target_brand": "ReXS",
       "status": "pending",
-      "plain_description": "Reach full feature parity on Linux, run multi-hour stability tests, and publish our first live GPU benchmarks on NVIDIA and AMD hardware.",
+      "plain_description": "Makes sure Linux runs just as smoothly as Windows, and runs long memory-stability tests to stop slowdowns or crashes over multi-hour sessions.",
       "summary": "Full Linux winevulkan/WSI parity, multi-hour VRAM pressure soak tests, and N >= 3 paired ABBA performance gates.",
       "exit_criteria": "Full Linux winevulkan/WSI feature parity with Windows, multi-hour VRAM pressure soak tests proving bidirectional quality recovery, 0 validation/TDR errors, and N >= 3 paired ABBA median+IQR gates.",
       "gates": [
@@ -202,10 +202,10 @@
     },
     {
       "id": "M6",
-      "title": "Release Hardening & Working Beta (Build1)",
+      "title": "First Public Beta (Build1)",
       "target_brand": "Build1",
       "status": "pending",
-      "plain_description": "Package a reproducible public build, finalize licensing, and officially switch the project name from ReXS to Build1.",
+      "plain_description": "Final polish, multi-PC testing across NVIDIA and AMD graphics cards, and officially launching the first working beta as Build1.",
       "summary": "Reproducible release build, build & license manifest, final LICENSE review, and transition from working name ReXS to Build1.",
       "exit_criteria": "Automated reproducible build & license manifest, final legal review of LICENSE, full regression matrix green on multi-vendor GPU rigs, and maintainer tag for first official release.",
       "gates": [

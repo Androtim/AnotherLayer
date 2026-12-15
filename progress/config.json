@@ -6,32 +6,32 @@
   "beta_milestone": "M6",
   "current_stage": "M5 (M4 Complete)",
   "status_note": "M0–M4 complete: built the HDR10/scRGB/SDR & VRR swapchain bridge (crates/rexs-rhi/src/swapchain.rs) with clean fence-drained 0x0-safe resize handling and live DXGI/Vulkan display probes, and passed the live RTX 4060 Ti 4K (3840x2160) RT OFF & RT ON visual parity gate (rexs-gpu-probe --m4-4k-parity): 4K RT OFF matched 2,177,280/2,177,280 foreground pixels with 0 diff pixels and SSIM 1.000000 (1.546 ms GPU); 4K RT ON shot 8,294,400 hardware rays matching 2,469,869/2,469,869 hits with SSIM 1.000000 (0.783 ms GPU), read back in 9 bounded 3.52 MiB HOST_CACHED chunks (0 cap hits, rows_lost == 0). Next: Stage M5 Linux parity & endurance soaks.",
-  "plain_status_note": "Stage M4 is complete! Our RTX 4060 Ti passed full 4K (3840x2160) visual checks with ray tracing both OFF and ON at a 1.000000 SSIM score (shooting 8.29 million hardware rays in under 1 millisecond), and we added HDR10 and VRR display support with glitch-free window resizing. Next up: Stage M5 (Linux support and long-running stability tests).",
+  "plain_status_note": "Stages 0–4 are complete! Our RTX 4060 Ti passed crisp 4K test scenes both with and without ray tracing (100% visual match, shooting 8.29 million rays in under 1 millisecond), and we added HDR color and variable refresh rate (G-Sync / FreeSync) display support with glitch-free window resizing. Next up: Linux support and long stability tests.",
   "repo_visibility": "private-preview",
   "brand_transition_rule": "Change display_name from ReXS to Build1 when M6 working beta is reached.",
   "verification_rigs": [
     {
       "id": "rig1-nvidia",
       "label": "NVIDIA RTX 4060 Ti 8 GB / i7-13700F",
-      "os": "Windows x86-64",
-      "backends": ["Vulkan 1.3/1.4", "D3D12 Oracle"],
+      "os": "Windows (64-bit)",
+      "backends": ["Vulkan", "DirectX 12"],
       "m2_bringup_status": "pass",
-      "m2_bringup_label": "M2–M4 GPU, VRAM & RT Cores: PASS",
+      "m2_bringup_label": "Graphics & Smart Memory: Passed",
       "m4_4k_parity_status": "pass",
-      "m4_4k_parity_label": "M4 4K RT OFF/ON: PASS (SSIM 1.000000)",
-      "m4_rayquery_note": "4K RT OFF/ON (3840x2160, 8.29M rays) SSIM 1.000000 · HDR10 (10-bit) + VRR tearing verified",
+      "m4_4k_parity_label": "4K Ray Tracing & Display: Passed (100% Match)",
+      "m4_rayquery_note": "4K test scenes (ray tracing OFF & ON, 8.29M rays) matched 100% · HDR & G-Sync/FreeSync verified",
       "gameplay_fps_status": "pending",
-      "gameplay_fps_label": "Gameplay FPS (M5): Coming in M5"
+      "gameplay_fps_label": "Speed (FPS) Benchmarks: Coming in Stage M5"
     },
     {
       "id": "rig2-amd",
       "label": "AMD RX 7900 XTX 24 GB / i7-10700K",
-      "os": "Windows + Linux x86-64",
-      "backends": ["Vulkan 1.3/1.4", "D3D12 Oracle"],
+      "os": "Windows + Linux (64-bit)",
+      "backends": ["Vulkan", "DirectX 12"],
       "m2_bringup_status": "pending",
-      "m2_bringup_label": "M2 GPU Bring-Up: Pending",
+      "m2_bringup_label": "Graphics Setup: Upcoming",
       "gameplay_fps_status": "pending",
-      "gameplay_fps_label": "Gameplay FPS (M5): Coming in M5"
+      "gameplay_fps_label": "Speed (FPS) Benchmarks: Coming in Stage M5"
     }
   ]
 }

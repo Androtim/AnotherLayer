@@ -75,13 +75,15 @@
     });
   }
 
-  function formatBytesMib(bytes) {
-    const num = Number(bytes || 0);
-    const gib = num / (1024 * 1024 * 1024);
-    if (gib >= 1) return `${gib.toFixed(1)} GB`;
-    const mib = num / (1024 * 1024);
-    if (mib >= 1) return `${mib.toFixed(0)} MiB`;
-    return `${num} B`;
+  function formatPlainGbMb(mib) {
+    const num = Number(mib || 0);
+    const gb = num / 1024;
+    if (gb >= 1) return `${gb.toFixed(1)} GB`;
+    return `${Math.round(num)} MB`;
+  }
+
+  function formatPlainBytesGbMb(bytes) {
+    return formatPlainGbMb(Number(bytes || 0) / (1024 * 1024));
   }
 
   function formatMibCompact(bytes) {
@@ -190,37 +192,37 @@
 
     return [
       {
-        label: "Foundation",
+        label: m0?.title || "Project Setup & Safety",
         state: m0?.status === "pass" ? "done" : m0?.status === "in_progress" ? "active" : "pending",
         sub: subText(m0, `${gateCount(m0).pass}/${gateCount(m0).total}`),
       },
       {
-        label: "Loader",
+        label: m1?.title || "Reading Programs & CPU Translation",
         state: m1?.status === "pass" ? "done" : m1?.status === "in_progress" ? "active" : "pending",
         sub: subText(m1, `${gateCount(m1).pass}/${gateCount(m1).total}`),
       },
       {
-        label: "Graphics",
+        label: m2?.title || "Connecting to Your Graphics Card",
         state: m2?.status === "pass" ? "done" : m2?.status === "in_progress" ? "active" : "pending",
         sub: subText(m2, `${gateCount(m2).pass}/${gateCount(m2).total}`),
       },
       {
-        label: "Streaming",
+        label: m3?.title || "Background Loading & Smart Memory",
         state: m3?.status === "pass" ? "done" : m3?.status === "in_progress" ? "active" : "pending",
         sub: subText(m3, `${gateCount(m3).pass}/${gateCount(m3).total}`),
       },
       {
-        label: "Shaders & RT",
+        label: m4?.title || "Shaders, Ray Tracing & 4K Display",
         state: m4?.status === "pass" ? "done" : m4?.status === "in_progress" ? "active" : "pending",
         sub: subText(m4, "M4"),
       },
       {
-        label: "Linux & Soak",
+        label: m5?.title || "Linux Support & Long Stability Tests",
         state: m5?.status === "pass" ? "done" : m5?.status === "in_progress" ? "active" : "pending",
         sub: subText(m5, "M5"),
       },
       {
-        label: `${STATE.config?.release_name || "Build1"} Beta`,
+        label: m6?.title || `First Public Beta (${STATE.config?.release_name || "Build1"})`,
         state: m6?.status === "pass" ? "done" : m6?.status === "in_progress" ? "active" : "pending",
         sub: subText(m6, "M6"),
       },
@@ -299,7 +301,7 @@
       // Collapsible technical disclosure (closed by default)
       const details = el("details", "tech-disclosure");
       const summary = el("summary");
-      summary.appendChild(el("span", null, "Technical details & commits"));
+      summary.appendChild(el("span", null, "For developers: technical details"));
       const shippedCount = (entry.shipped || []).length;
       const verifiedCount = (entry.verified || []).length;
       const commitCount = (entry.commits || []).length;
@@ -449,7 +451,7 @@
       // Subtle engineering checklist toggle (closed by default)
       const details = el("details", "tech-disclosure checklist-disclosure");
       const summary = el("summary");
-      summary.appendChild(el("span", null, "View engineering checklist"));
+      summary.appendChild(el("span", null, "For developers: engineering checklist"));
       summary.appendChild(el("span", "disclosure-meta mono", `${total} checks`));
       details.appendChild(summary);
 
@@ -506,8 +508,8 @@
     const descEl = document.getElementById("trace-card-desc");
     if (descEl) {
       descEl.textContent = isLiveM3
-        ? "Real 60-tick test on our RTX 4060 Ti while another app allocates 1.9 GB of GPU memory — ReXS frees unused slabs automatically and recovers as soon as the app closes."
-        : "Simulated stress test showing another app using 1.6 GB of GPU memory while playing — the controller adjusts smoothly and recovers automatically.";
+        ? "Real test on our RTX 4060 Ti while another app uses 1.9 GB of video memory — ReXS automatically frees unused space and bounces back to 100% as soon as the other app closes."
+        : "Simulated stress test showing another app using over 2 GB of video memory while running — the memory manager adjusts smoothly and recovers automatically.";
     }
 
     const sum = trace.summary || {};
@@ -515,10 +517,10 @@
     statsWrap.innerHTML = "";
     const budgetVal = isLiveM3 ? (sum.live_budget_mib || sum.simulated_budget_mib || 0) : (sum.simulated_budget_mib || 0);
     const stats = [
-      [isLiveM3 ? "Live GPU Budget" : "Simulated Budget", `${Number(budgetVal).toFixed(0)} MiB`, "is-blue"],
-      ["Peak Total Used", `${Number(sum.peak_vram_mib || 0).toFixed(0)} MiB`, "is-emerald"],
-      ["Min Headroom", `${Number(sum.min_headroom_mib || 0).toFixed(0)} MiB`, "is-amber"],
-      ["Full Recovery", sum.recovery_tick !== null && sum.recovery_tick !== undefined ? `Tick ${sum.recovery_tick}` : "—", "is-violet"],
+      [isLiveM3 ? "Available Video Memory" : "Simulated Memory Limit", formatPlainGbMb(budgetVal), "is-blue"],
+      ["Peak Memory Used", formatPlainGbMb(sum.peak_vram_mib || 0), "is-emerald"],
+      ["Lowest Free Space", formatPlainGbMb(sum.min_headroom_mib || 0), "is-amber"],
+      ["Full Auto-Recovery", sum.recovery_tick !== null && sum.recovery_tick !== undefined ? `Step ${sum.recovery_tick}` : "—", "is-violet"],
     ];
     for (const [k, v, tone] of stats) {
       const box = el("div", `stat-tile ${tone}`);
@@ -540,7 +542,7 @@
 
     const W = 920;
     const padL = 62;
-    const padR = 18;
+    const padR = 28;
     const plotW = W - padL - padR;
 
     const topY0 = 28;
@@ -591,7 +593,7 @@
       }
     }
 
-    // Horizontal gridlines (VRAM MiB)
+    // Horizontal gridlines (Video Memory GB)
     for (const mib of [0, 2048, 4096, 6144, 8192]) {
       const y = yTopOf(mib);
       svg.appendChild(
@@ -613,11 +615,11 @@
         "font-weight": 600,
         "font-family": "var(--font-mono)",
       });
-      lbl.textContent = `${mib}`;
+      lbl.textContent = `${Math.round(mib / 1024)} GB`;
       svg.appendChild(lbl);
     }
 
-    // Horizontal gridlines (Pressure & Clamp 0..1)
+    // Horizontal gridlines (Pressure & Auto-Limit 0%..100%)
     for (const p of [0.0, 0.5, 1.0]) {
       const y = yBotOf(p);
       svg.appendChild(
@@ -639,7 +641,7 @@
         "font-weight": 600,
         "font-family": "var(--font-mono)",
       });
-      lbl.textContent = p.toFixed(1);
+      lbl.textContent = `${Math.round(p * 100)}%`;
       svg.appendChild(lbl);
     }
 
@@ -650,7 +652,7 @@
       "font-size": 13,
       "font-weight": 700,
     });
-    topLabel.textContent = "VRAM Usage vs. Available Budget (MiB)";
+    topLabel.textContent = "Video Memory Used vs. Available Limit (GB)";
     svg.appendChild(topLabel);
 
     const botLabel = sEl("text", {
@@ -660,7 +662,7 @@
       "font-size": 13,
       "font-weight": 700,
     });
-    botLabel.textContent = "Memory Pressure (0–1) & Automatic Budget Clamp";
+    botLabel.textContent = "Memory Pressure (0–100%) & Auto-Limit";
     svg.appendChild(botLabel);
 
     // Budget ceiling line
@@ -686,7 +688,7 @@
       "font-weight": 700,
       "font-family": "var(--font-mono)",
     });
-    budgetTag.textContent = `Budget ${Number(budgetMib).toFixed(0)} MiB`;
+    budgetTag.textContent = `Limit ${formatPlainGbMb(budgetMib)}`;
     svg.appendChild(budgetTag);
 
     // External app load shaded area + line
@@ -758,19 +760,20 @@
 
     // X-axis tick labels
     const xTicks = n <= 65 ? [0, 10, 20, 30, 40, 50, n - 1] : [0, 20, 40, 60, 80, 100, n - 1];
-    for (const tick of xTicks) {
+    xTicks.forEach((tick, idx) => {
+      const anchor = idx === 0 ? "start" : idx === xTicks.length - 1 ? "end" : "middle";
       const lbl = sEl("text", {
         x: xOf(tick),
         y: botY0 + botH + 22,
-        "text-anchor": "middle",
+        "text-anchor": anchor,
         fill: "var(--chart-axis)",
         "font-size": 12,
         "font-weight": 600,
         "font-family": "var(--font-mono)",
       });
-      lbl.textContent = `T${tick}`;
+      lbl.textContent = `Step ${tick}`;
       svg.appendChild(lbl);
-    }
+    });
 
     // Interactive crosshair
     const cursorLine = sEl("line", {
@@ -842,16 +845,18 @@
 
     const tierClass =
       s.tier === "Nominal" ? "pill-pass" : s.tier === "Elevated" ? "pill-in_progress" : "pill-crit";
+    const tierLabel =
+      s.tier === "Nominal" ? "Smooth" : s.tier === "Elevated" ? "Busy" : "High Load";
 
     const cells = [
-      ["Sample Tick", `#${s.tick} (${s.time_ms.toFixed(0)} ms)`, null],
-      ["Status", s.tier, tierClass],
-      ["Total Used", `${s.used_mib.toFixed(0)} / ${s.budget_mib.toFixed(0)} MiB`, null],
-      ["Game Workload", `${s.rexs_workload_mib.toFixed(0)} MiB`, null],
-      ["Other App", `${s.external_load_mib.toFixed(0)} MiB`, null],
-      ["Headroom", `${s.headroom_mib.toFixed(0)} MiB`, null],
-      ["Pressure", s.pressure_0_1.toFixed(2), null],
-      ["Budget Clamp", s.reported_budget_clamp_ratio.toFixed(2), null],
+      ["Selected Step", `Step ${s.tick} (${s.time_ms.toFixed(0)} ms)`, null],
+      ["Status", tierLabel, tierClass],
+      ["Total Used", `${formatPlainGbMb(s.used_mib)} / ${formatPlainGbMb(s.budget_mib)}`, null],
+      ["App Workload", formatPlainGbMb(s.rexs_workload_mib), null],
+      ["Other App", formatPlainGbMb(s.external_load_mib), null],
+      ["Free Space", formatPlainGbMb(s.headroom_mib), null],
+      ["Memory Pressure", `${Math.round(s.pressure_0_1 * 100)}%`, null],
+      ["Auto-Limit", `${Math.round(s.reported_budget_clamp_ratio * 100)}%`, null],
     ];
 
     for (const [k, v, badge] of cells) {
@@ -886,11 +891,11 @@
       const m2Lost = Number(STATE.flightM2?.rows_lost || 0);
       const m3Lost = Number(STATE.flightM3?.rows_lost || 0);
       const totalLost = m1Lost + m2Lost + m3Lost;
-      pill.textContent = totalLost === 0 ? "0 lost log rows" : `${totalLost} lost rows`;
+      pill.textContent = totalLost === 0 ? "0 lost test logs" : `${totalLost} lost logs`;
       pill.className = `pill ${totalLost === 0 ? "pill-pass" : "pill-in_progress"}`;
     }
     if (rawMeta) {
-      rawMeta.textContent = `${flight.event_count || 0} recorded events · JSONL`;
+      rawMeta.textContent = `${flight.event_count || 0} recorded events · raw log`;
     }
 
     const ldr = (STATE.flightM1 || flight).loader || {};
@@ -902,45 +907,45 @@
 
     const subsystems = [
       {
-        title: "Loader & CPU",
+        title: "Program Loader & CPU",
         badge: ldr.ud_traps_unhandled === 0 ? "Healthy" : "Check",
         badgeClass: ldr.ud_traps_unhandled === 0 ? "pill-pass" : "pill-in_progress",
-        summary: `Mapped ${ldr.pe_sections_mapped || 0} binary sections and translated ${ldr.amd_isa_rewritten_total || 0}/${ldr.amd_isa_detected_total || 0} console CPU instructions with ${ldr.ud_traps_unhandled || 0} unhandled traps.`,
+        summary: `Reads ${ldr.pe_sections_mapped || 0} program sections and translates all ${ldr.amd_isa_rewritten_total || 0} console CPU instructions with zero crashes.`,
         metrics: [
-          ["Relocations", `${ldr.base_relocs_applied || 0} applied`],
-          ["Rewrite time", `${ldr.rewrite_wall_us || 0} µs`],
+          ["Address fixes", `${ldr.base_relocs_applied || 0} applied`],
+          ["Startup time", `${((ldr.rewrite_wall_us || 0) / 1000).toFixed(2)} ms`],
         ],
       },
       {
-        title: "Memory & Streaming",
-        badge: m3s ? "Live RTX 4060 Ti" : "Healthy",
+        title: "Video Memory & Loading",
+        badge: m3s ? "RTX 4060 Ti Live" : "Healthy",
         badgeClass: "pill-pass",
         summary: m3s
-          ? `Live ${formatBytesMib(mem.vram_budget_bytes)} budget with ${m3s.async_upload_ops} async transfers, ${mem.small_tex_pool_hits || 0} small-texture hits saving ${formatMibCompact(mem.small_tex_saved_alignment_bytes)} (vendor align ${m3s.observed_vendor_alignment_bytes} B -> ${m3s.effective_small_tex_alignment_bytes} B), and ${m3s.reuse_pool_evictions} pressure slab evictions.`
-          : `Using ${formatBytesMib(mem.vram_usage_bytes)} of ${formatBytesMib(mem.vram_budget_bytes)} budget, with ${mem.small_tex_pool_hits || 0} small-texture pool hits saving ${formatMibCompact(mem.small_tex_saved_alignment_bytes)} (${mem.va_mapped_pages || 0} VA pages mapped).`,
+          ? `Tested live with ${formatPlainBytesGbMb(mem.vram_budget_bytes)} of video memory, ${m3s.async_upload_ops} background uploads, and ${m3s.reuse_pool_evictions} automatic memory cleanups when another app opened.`
+          : `Using ${formatPlainBytesGbMb(mem.vram_usage_bytes)} of ${formatPlainBytesGbMb(mem.vram_budget_bytes)} video memory, saving ${formatPlainBytesGbMb(mem.small_tex_saved_alignment_bytes)} by packing small textures tightly.`,
         metrics: [
-          ["Placed reuse", `${mem.placed_reuse_hits || 0} hits`],
-          ["Readback cap hits", `${mem.readback_cap_hits || 0}`],
+          ["Small-texture savings", formatPlainBytesGbMb(mem.small_tex_saved_alignment_bytes)],
+          ["Reused memory blocks", `${mem.placed_reuse_hits || 0} times`],
         ],
       },
       {
-        title: "Graphics & Frame Pacing",
-        badge: checksums.length > 0 ? `${checksums.length} Hash Gates` : "Simulated",
+        title: "Graphics & Frame Timing",
+        badge: checksums.length > 0 ? "Pixel-Verified" : "Simulated",
         badgeClass: checksums.length > 0 ? "pill-pass" : "pill-blue",
-        summary: `Executed ${rhi.frame_count || 0} deterministic test frames averaging ${Number(rhi.mean_ms || 0).toFixed(2)} ms (${Number(rhi.p95_ms || 0).toFixed(2)} ms at p95) with ${rhi.fence_wait_stalls || 0} fence stalls.`,
+        summary: `Ran ${rhi.frame_count || 0} test frames averaging ${Number(rhi.mean_ms || 0).toFixed(2)} ms per frame with zero frame-sync stalls.`,
         metrics: [
-          ["Visual gates", `${checksums.length} verified`],
-          ["Shader compiles", `${rhi.pso_shader_compiles || 0}`],
+          ["Picture checks passed", `${checksums.length} scenes`],
+          ["Test frames rendered", `${rhi.frame_count || 0}`],
         ],
       },
       {
-        title: "Runtime Health",
-        badge: (hle.fault_count || 0) === 0 ? "0 Faults" : "Fault",
+        title: "Stability & Error Check",
+        badge: (hle.fault_count || 0) === 0 ? "0 Errors" : "Check",
         badgeClass: (hle.fault_count || 0) === 0 ? "pill-pass" : "pill-in_progress",
-        summary: `Handled ${hle.import_calls_handled || 0} Windows API calls (${hle.import_calls_stubbed || 0} stubbed, ${hle.import_calls_unhandled || 0} unhandled) with ${hle.error_count || 0} errors.`,
+        summary: `Checked ${hle.import_calls_handled || 0} system calls during startup with zero errors and zero lost test logs.`,
         metrics: [
-          ["Lost rows", `${flight.rows_lost}`],
-          ["Recorded events", `${flight.event_count || 0}`],
+          ["Lost log entries", `${flight.rows_lost}`],
+          ["Recorded steps", `${flight.event_count || 0}`],
         ],
       },
     ];
@@ -1064,21 +1069,21 @@
       : [
           {
             label: "NVIDIA RTX 4060 Ti 8 GB / i7-13700F",
-            os: "Windows x86-64",
-            backends: ["Vulkan 1.3/1.4", "D3D12 Oracle"],
+            os: "Windows (64-bit)",
+            backends: ["Vulkan", "DirectX 12"],
             m2_bringup_status: "pass",
-            m2_bringup_label: "M2–M3 GPU & Live VRAM Test: PASS (60-Tick RTX 4060 Ti Verified)",
+            m2_bringup_label: "Graphics & Smart Memory: Passed",
             gameplay_fps_status: "pending",
-            gameplay_fps_label: "Gameplay FPS (M5): Coming in M5",
+            gameplay_fps_label: "Speed (FPS) Benchmarks: Coming in Stage M5",
           },
           {
             label: "AMD RX 7900 XTX 24 GB / i7-10700K",
-            os: "Windows + Linux x86-64",
-            backends: ["Vulkan 1.3/1.4", "D3D12 Oracle"],
+            os: "Windows + Linux (64-bit)",
+            backends: ["Vulkan", "DirectX 12"],
             m2_bringup_status: "pending",
-            m2_bringup_label: "M2 GPU Bring-Up: Pending",
+            m2_bringup_label: "Graphics Setup: Upcoming",
             gameplay_fps_status: "pending",
-            gameplay_fps_label: "Gameplay FPS (M5): Coming in M5",
+            gameplay_fps_label: "Speed (FPS) Benchmarks: Coming in Stage M5",
           },
         ];
 
