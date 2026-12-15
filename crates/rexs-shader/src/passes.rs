@@ -516,12 +516,15 @@ pub fn structurize_cfg(module: &mut ShaderModule) -> Result<(), RexsError> {
                 s.push(*false_target);
             }
             IrTerminator::LoopBranch {
-                body_target,
-                exit_target,
+                true_target,
+                false_target,
                 ..
             } => {
-                s.push(*body_target);
-                s.push(*exit_target);
+                s.push(*true_target);
+                s.push(*false_target);
+            }
+            IrTerminator::LoopHeaderBranch { target, .. } => {
+                s.push(*target);
             }
             IrTerminator::Return => {}
         }
@@ -546,7 +549,7 @@ pub fn structurize_cfg(module: &mut ShaderModule) -> Result<(), RexsError> {
                 }
                 merges += 1;
             }
-            IrTerminator::LoopBranch { .. } => {
+            IrTerminator::LoopBranch { .. } | IrTerminator::LoopHeaderBranch { .. } => {
                 merges += 1;
             }
             IrTerminator::Branch(_) | IrTerminator::Return => {}

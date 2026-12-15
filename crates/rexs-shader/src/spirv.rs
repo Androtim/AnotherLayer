@@ -115,20 +115,27 @@ const CAP_RAY_QUERY_KHR: u32 = 4472;
 
 const SC_UNIFORM_CONSTANT: u32 = 0;
 const SC_INPUT: u32 = 1;
+const SC_OUTPUT: u32 = 3;
 const SC_FUNCTION: u32 = 7;
 const SC_STORAGE_BUFFER: u32 = 12;
 
-const EXEC_MODEL_GL_COMPUTE: u32 = 5;
+pub const EXEC_MODEL_VERTEX: u32 = 0;
+pub const EXEC_MODEL_FRAGMENT: u32 = 4;
+pub const EXEC_MODEL_GL_COMPUTE: u32 = 5;
+
+const EXEC_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
 const EXEC_MODE_LOCAL_SIZE: u32 = 17;
 
 const DEC_BLOCK: u32 = 2;
 const DEC_ARRAY_STRIDE: u32 = 6;
 const DEC_BUILTIN: u32 = 11;
 const DEC_NON_WRITABLE: u32 = 24;
+const DEC_LOCATION: u32 = 30;
 const DEC_BINDING: u32 = 33;
 const DEC_DESCRIPTOR_SET: u32 = 34;
 const DEC_OFFSET: u32 = 35;
 
+const BUILTIN_POSITION: u32 = 0;
 const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
 const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
 
@@ -144,10 +151,12 @@ pub struct SpirvValidationReport {
     pub version: u32,
     pub bound: u32,
     pub instruction_count: usize,
+    pub execution_model: u32,
     pub uses_ray_query: bool,
     pub uses_subgroup_ops: bool,
     pub uses_image_sampling: bool,
     pub selection_merge_count: usize,
+    pub loop_merge_count: usize,
 }
 
 /// Output of SPIR-V 1.5 codegen.
@@ -215,19 +224,24 @@ impl SpirvWriter {
     }
 }
 
-/// Emits a spec-compliant SPIR-V 1.5 compute module from a structurized `ShaderModule`.
+/// Emits a spec-compliant SPIR-V 1.5 module (`Compute`, `Vertex`, or `Fragment`)
+/// from a structurized `ShaderModule`.
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html
 pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, RexsError> {
-    if module.stage != ShaderStage::Compute {
-        return Err(RexsError::new(
-            ErrorKind::Unsupported,
-            "shader::spirv",
-            format!(
-                "emit_spirv currently expects Compute stage, got {:?}",
-                module.stage
-            ),
-        ));
-    }
+    let exec_model = match module.stage {
+        ShaderStage::Compute => EXEC_MODEL_GL_COMPUTE,
+        ShaderStage::Vertex => EXEC_MODEL_VERTEX,
+        ShaderStage::Fragment => EXEC_MODEL_FRAGMENT,
+        other => {
+            return Err(RexsError::new(
+                ErrorKind::Unsupported,
+                "shader::spirv",
+                format!(
+                    "emit_spirv expects Compute, Vertex, or Fragment stage, got {other:?} (run demerge_stages first)"
+                ),
+            ));
+        }
+    };
     if !module.cfg_structurized {
         return Err(RexsError::invalid_input(
             "shader::spirv",
@@ -242,6 +256,10 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, RexsError
     let mut uses_u64 = false;
     let mut uses_gid = false;
     let mut uses_sub_id = false;
+    let mut uses_builtin_pos = false;
+    let mut input_locs: BTreeMap<u32, IrType> = BTreeMap::new();
+    let mut output_locs: BTreeMap<u32, IrType> = BTreeMap::new();
+    let mut val_types: BTreeMap<ValueId, IrType> = BTreeMap::new();
     let mut const_bools = BTreeSet::new();
     let mut const_u32s = BTreeSet::new();
     let mut const_f32s = BTreeSet::new();
@@ -253,7 +271,20 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, RexsError
 
     for blk in &module.blocks {
         for inst in &blk.ops {
+            if let Some(res) = inst.result {
+                val_types.insert(res, inst.ty);
+            }
             match &inst.op {
+                IrOp::LoadInput { location } => {
+                    input_locs.insert(*location, inst.ty);
+                }
+                IrOp::StoreBuiltInPosition(_) => {
+                    uses_builtin_pos = true;
+                }
+                IrOp::StoreOutput { location, value } => {
+                    let ty = val_types.get(value).copied().unwrap_or(IrType::Vec4F32);
+                    output_locs.insert(*location, ty);
+                }
                 IrOp::RayQueryInit { .. }
                 | IrOp::RayQueryProceed { .. }
                 | IrOp::RayQueryCommittedHit { .. }
@@ -343,6 +374,43 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, RexsError
     } else {
         None
     };
+
+    // Graphics stage PerVertex / Location I/O types & variables
+    let t_pv_struct = if uses_builtin_pos {
+        Some(w.alloc_id())
+    } else {
+        None
+    };
+    let t_ptr_out_pv = if uses_builtin_pos {
+        Some(w.alloc_id())
+    } else {
+        None
+    };
+    let t_ptr_out_v4f32 = if uses_builtin_pos {
+        Some(w.alloc_id())
+    } else {
+        None
+    };
+    let gl_pv_var = if uses_builtin_pos {
+        Some(w.alloc_id())
+    } else {
+        None
+    };
+    let mut stage_ptr_types: BTreeMap<(u32, IrType), u32> = BTreeMap::new();
+    let mut stage_in_vars: BTreeMap<u32, (IrType, u32, u32)> = BTreeMap::new();
+    let mut stage_out_vars: BTreeMap<u32, (IrType, u32, u32)> = BTreeMap::new();
+    for (&loc, &ty) in &input_locs {
+        let ptr_ty = *stage_ptr_types
+            .entry((SC_INPUT, ty))
+            .or_insert_with(|| w.alloc_id());
+        stage_in_vars.insert(loc, (ty, ptr_ty, w.alloc_id()));
+    }
+    for (&loc, &ty) in &output_locs {
+        let ptr_ty = *stage_ptr_types
+            .entry((SC_OUTPUT, ty))
+            .or_insert_with(|| w.alloc_id());
+        stage_out_vars.insert(loc, (ty, ptr_ty, w.alloc_id()));
+    }
 
     let gl_gid_var = if uses_gid { Some(w.alloc_id()) } else { None };
     let gl_sub_id_var = if uses_sub_id {
@@ -490,7 +558,7 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, RexsError
     w.emit(OP_MEMORY_MODEL, &[0, 1]); // Logical, GLSL450
 
     // 5. EntryPoint (SPIR-V 1.4+ requires ALL referenced global variables in interface)
-    let mut ep_ops = vec![EXEC_MODEL_GL_COMPUTE, main_id];
+    let mut ep_ops = vec![exec_model, main_id];
     ep_ops.extend_from_slice(&encode_spirv_string("main"));
     if let Some(gid) = gl_gid_var {
         ep_ops.push(gid);
@@ -498,22 +566,39 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, RexsError
     if let Some(sid) = gl_sub_id_var {
         ep_ops.push(sid);
     }
+    if let Some(pv) = gl_pv_var {
+        ep_ops.push(pv);
+    }
+    for &(_, _, var_id) in stage_in_vars.values() {
+        ep_ops.push(var_id);
+    }
+    for &(_, _, var_id) in stage_out_vars.values() {
+        ep_ops.push(var_id);
+    }
     for bi in &binding_infos {
         ep_ops.push(bi.var_id);
     }
     w.emit(OP_ENTRY_POINT, &ep_ops);
 
-    // 6. ExecutionMode LocalSize
-    w.emit(
-        OP_EXECUTION_MODE,
-        &[
-            main_id,
-            EXEC_MODE_LOCAL_SIZE,
-            module.workgroup_size[0].max(1),
-            module.workgroup_size[1].max(1),
-            module.workgroup_size[2].max(1),
-        ],
-    );
+    // 6. ExecutionMode
+    match module.stage {
+        ShaderStage::Compute => {
+            w.emit(
+                OP_EXECUTION_MODE,
+                &[
+                    main_id,
+                    EXEC_MODE_LOCAL_SIZE,
+                    module.workgroup_size[0].max(1),
+                    module.workgroup_size[1].max(1),
+                    module.workgroup_size[2].max(1),
+                ],
+            );
+        }
+        ShaderStage::Fragment => {
+            w.emit(OP_EXECUTION_MODE, &[main_id, EXEC_MODE_ORIGIN_UPPER_LEFT]);
+        }
+        _ => {}
+    }
 
     // 7. Decorations
     if let Some(gid) = gl_gid_var {
@@ -527,6 +612,19 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, RexsError
             OP_DECORATE,
             &[sid, DEC_BUILTIN, BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID],
         );
+    }
+    if let Some(pv_struct) = t_pv_struct {
+        w.emit(OP_DECORATE, &[pv_struct, DEC_BLOCK]);
+        w.emit(
+            OP_MEMBER_DECORATE,
+            &[pv_struct, 0, DEC_BUILTIN, BUILTIN_POSITION],
+        );
+    }
+    for (&loc, &(_, _, var_id)) in &stage_in_vars {
+        w.emit(OP_DECORATE, &[var_id, DEC_LOCATION, loc]);
+    }
+    for (&loc, &(_, _, var_id)) in &stage_out_vars {
+        w.emit(OP_DECORATE, &[var_id, DEC_LOCATION, loc]);
     }
     for bi in &binding_infos {
         match bi.kind {
@@ -568,6 +666,25 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, RexsError
     w.emit(OP_TYPE_POINTER, &[t_ptr_in_v3u32, SC_INPUT, t_v3u32]);
     if let Some(ptr_u32) = t_ptr_in_u32 {
         w.emit(OP_TYPE_POINTER, &[ptr_u32, SC_INPUT, t_u32]);
+    }
+    if let (Some(pv_struct), Some(ptr_pv), Some(ptr_out_v4)) =
+        (t_pv_struct, t_ptr_out_pv, t_ptr_out_v4f32)
+    {
+        w.emit(OP_TYPE_STRUCT, &[pv_struct, t_v4f32]);
+        w.emit(OP_TYPE_POINTER, &[ptr_pv, SC_OUTPUT, pv_struct]);
+        w.emit(OP_TYPE_POINTER, &[ptr_out_v4, SC_OUTPUT, t_v4f32]);
+    }
+    for (&(sc, ty), &ptr_ty) in &stage_ptr_types {
+        let base_ty = match ty {
+            IrType::F32 => t_f32,
+            IrType::Vec2F32 => t_v2f32,
+            IrType::Vec3F32 => t_v3f32,
+            IrType::Vec4F32 => t_v4f32,
+            IrType::U32 => t_u32,
+            IrType::I32 => t_i32,
+            _ => t_v4f32,
+        };
+        w.emit(OP_TYPE_POINTER, &[ptr_ty, sc, base_ty]);
     }
 
     if let (Some(accel), Some(ptr_accel), Some(rq), Some(ptr_rq)) =
@@ -664,6 +781,15 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, RexsError
     if let (Some(sid), Some(ptr_u32)) = (gl_sub_id_var, t_ptr_in_u32) {
         w.emit(OP_VARIABLE, &[ptr_u32, sid, SC_INPUT]);
     }
+    if let (Some(pv_var), Some(ptr_pv)) = (gl_pv_var, t_ptr_out_pv) {
+        w.emit(OP_VARIABLE, &[ptr_pv, pv_var, SC_OUTPUT]);
+    }
+    for &(_, ptr_ty, var_id) in stage_in_vars.values() {
+        w.emit(OP_VARIABLE, &[ptr_ty, var_id, SC_INPUT]);
+    }
+    for &(_, ptr_ty, var_id) in stage_out_vars.values() {
+        w.emit(OP_VARIABLE, &[ptr_ty, var_id, SC_OUTPUT]);
+    }
     for bi in &binding_infos {
         let sc = match bi.kind {
             BindingKind::AccelerationStructure
@@ -684,6 +810,7 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, RexsError
 
     let mut val_map: BTreeMap<ValueId, u32> = BTreeMap::new();
     let mut rq_vars: BTreeMap<ValueId, u32> = BTreeMap::new();
+    let mut phi_patches: Vec<(usize, ValueId)> = Vec::new();
 
     // Allocate Function-scope RayQuery OpVariable(s) in entry block before any non-OpVariable.
     let mut entry_rq_allocs = Vec::new();
@@ -1002,13 +1129,51 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, RexsError
                     );
                     val_map.insert(inst.result.unwrap(), id);
                 }
+                IrOp::LoadInput { location } => {
+                    let &(_, _, var_id) = stage_in_vars.get(location).ok_or_else(|| {
+                        RexsError::invalid_input(
+                            "shader::spirv",
+                            format!("missing stage input location {location}"),
+                        )
+                    })?;
+                    let loaded = w.alloc_id();
+                    w.emit(OP_LOAD, &[res_ty, loaded, var_id]);
+                    val_map.insert(inst.result.unwrap(), loaded);
+                }
+                IrOp::StoreBuiltInPosition(val) => {
+                    let pv_var = gl_pv_var.ok_or_else(|| {
+                        RexsError::invalid_input("shader::spirv", "missing PerVertex BuiltIn var")
+                    })?;
+                    let ptr_out_v4 = t_ptr_out_v4f32.ok_or_else(|| {
+                        RexsError::invalid_input("shader::spirv", "missing PerVertex ptr type")
+                    })?;
+                    let ptr_id = w.alloc_id();
+                    w.emit(OP_ACCESS_CHAIN, &[ptr_out_v4, ptr_id, pv_var, c_i32_0]);
+                    w.emit(OP_STORE, &[ptr_id, lookup(*val)?]);
+                }
+                IrOp::StoreOutput { location, value } => {
+                    let &(_, _, var_id) = stage_out_vars.get(location).ok_or_else(|| {
+                        RexsError::invalid_input(
+                            "shader::spirv",
+                            format!("missing stage output location {location}"),
+                        )
+                    })?;
+                    w.emit(OP_STORE, &[var_id, lookup(*value)?]);
+                }
                 IrOp::Phi { incoming } => {
                     let id = w.alloc_id();
                     let mut ops = Vec::with_capacity(2 + incoming.len() * 2);
                     ops.push(res_ty);
                     ops.push(id);
-                    for (pred_blk, val) in incoming {
-                        ops.push(lookup(*val)?);
+                    let base_word = w.words.len() + 1;
+                    for (idx, (pred_blk, val)) in incoming.iter().enumerate() {
+                        if let Some(&spv_val) = val_map.get(val) {
+                            ops.push(spv_val);
+                        } else {
+                            // Back-edge value from a block emitted later; patch after block loop.
+                            phi_patches.push((base_word + 2 + idx * 2, *val));
+                            ops.push(0);
+                        }
                         ops.push(block_labels[pred_blk]);
                     }
                     w.emit(OP_PHI, &ops);
@@ -1369,8 +1534,9 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, RexsError
             }
             IrTerminator::LoopBranch {
                 cond,
-                body_target,
-                exit_target,
+                true_target,
+                false_target,
+                merge_block,
                 continue_target,
             } => {
                 let cond_id = val_map.get(cond).copied().ok_or_else(|| {
@@ -1378,21 +1544,42 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, RexsError
                 })?;
                 w.emit(
                     OP_LOOP_MERGE,
-                    &[block_labels[exit_target], block_labels[continue_target], 0],
+                    &[block_labels[merge_block], block_labels[continue_target], 0],
                 );
                 w.emit(
                     OP_BRANCH_CONDITIONAL,
                     &[
                         cond_id,
-                        block_labels[body_target],
-                        block_labels[exit_target],
+                        block_labels[true_target],
+                        block_labels[false_target],
                     ],
                 );
+            }
+            IrTerminator::LoopHeaderBranch {
+                target,
+                merge_block,
+                continue_target,
+            } => {
+                w.emit(
+                    OP_LOOP_MERGE,
+                    &[block_labels[merge_block], block_labels[continue_target], 0],
+                );
+                w.emit(OP_BRANCH, &[block_labels[target]]);
             }
             IrTerminator::Return => {
                 w.emit(OP_RETURN, &[]);
             }
         }
+    }
+
+    for (word_idx, val_id) in phi_patches {
+        let spv_id = val_map.get(&val_id).copied().ok_or_else(|| {
+            RexsError::invalid_input(
+                "shader::spirv",
+                format!("OpPhi incoming SSA value {:?} never defined", val_id),
+            )
+        })?;
+        w.words[word_idx] = spv_id;
     }
 
     w.emit(OP_FUNCTION_END, &[]);
@@ -1444,10 +1631,15 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, RexsError>
     let mut has_shader_cap = false;
     let mut has_ray_query_cap = false;
     let mut has_ray_query_ext = false;
+    let mut execution_model = EXEC_MODEL_GL_COMPUTE;
+    let mut has_entry_point = false;
+    let mut has_origin_upper_left = false;
     let mut uses_ray_query = false;
     let mut uses_subgroup_ops = false;
     let mut uses_image_sampling = false;
     let mut selection_merge_count = 0usize;
+    let mut loop_merge_count = 0usize;
+    let mut expect_merge_terminator = false;
     let mut in_function = false;
     let mut in_block = false;
 
@@ -1464,6 +1656,18 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, RexsError>
         let ops = &words[idx + 1..idx + wc];
         instruction_count += 1;
 
+        if expect_merge_terminator {
+            if !matches!(op, OP_BRANCH | OP_BRANCH_CONDITIONAL) {
+                return Err(RexsError::parse(
+                    "shader::spirv",
+                    format!(
+                        "OpSelectionMerge / OpLoopMerge must be immediately followed by OpBranch or OpBranchConditional (got opcode {op})"
+                    ),
+                ));
+            }
+            expect_merge_terminator = false;
+        }
+
         match op {
             OP_CAPABILITY => {
                 if let Some(&cap) = ops.first() {
@@ -1479,6 +1683,17 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, RexsError>
             OP_EXTENSION => {
                 if ops == encode_spirv_string("SPV_KHR_ray_query").as_slice() {
                     has_ray_query_ext = true;
+                }
+            }
+            OP_ENTRY_POINT => {
+                if let Some(&em) = ops.first() {
+                    execution_model = em;
+                    has_entry_point = true;
+                }
+            }
+            OP_EXECUTION_MODE => {
+                if ops.get(1).copied() == Some(EXEC_MODE_ORIGIN_UPPER_LEFT) {
+                    has_origin_upper_left = true;
                 }
             }
             OP_TYPE_RAY_QUERY_KHR
@@ -1504,7 +1719,24 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, RexsError>
                 uses_image_sampling = true;
             }
             OP_SELECTION_MERGE => {
+                if !in_block || ops.len() < 2 {
+                    return Err(RexsError::parse(
+                        "shader::spirv",
+                        "malformed OpSelectionMerge outside block or missing merge target",
+                    ));
+                }
                 selection_merge_count += 1;
+                expect_merge_terminator = true;
+            }
+            OP_LOOP_MERGE => {
+                if !in_block || ops.len() < 3 {
+                    return Err(RexsError::parse(
+                        "shader::spirv",
+                        "malformed OpLoopMerge outside block or missing merge/continue targets",
+                    ));
+                }
+                loop_merge_count += 1;
+                expect_merge_terminator = true;
             }
             _ => {}
         }
@@ -1646,15 +1878,23 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, RexsError>
             "RayQuery instructions require OpCapability RayQueryKHR and SPV_KHR_ray_query",
         ));
     }
+    if has_entry_point && execution_model == EXEC_MODEL_FRAGMENT && !has_origin_upper_left {
+        return Err(RexsError::parse(
+            "shader::spirv",
+            "Fragment OpEntryPoint requires OpExecutionMode OriginUpperLeft",
+        ));
+    }
 
     Ok(SpirvValidationReport {
         version,
         bound,
         instruction_count,
+        execution_model,
         uses_ray_query,
         uses_subgroup_ops,
         uses_image_sampling,
         selection_merge_count,
+        loop_merge_count,
     })
 }
 
@@ -2754,4 +2994,150 @@ pub fn reference_expanded_tex_branch_rgba8(
         }
     }
     (out, then_pixels, else_pixels)
+}
+
+/// Number of FMA loop iterations executed by `build_rdna2_compute_loop_program`.
+pub const M4_LOOP_ITERATIONS: u32 = 8;
+
+/// Builds a genuine AMD RDNA2 machine-word compute shader containing an 8-iteration
+/// counted FMA accumulation loop (`OpLoopMerge` + `OpPhi`):
+/// ```text
+/// acc = 0.0f32;
+/// for i in 0..8 { acc = fma(acc, 1.125f32, in[gid.x]); }
+/// out[gid.x] = acc;
+/// ```
+#[must_use]
+pub fn build_rdna2_compute_loop_program() -> Vec<u32> {
+    let mut enc = Rdna2Encoder::new();
+    // s[0..3] = in_buf (binding 0), s[4..7] = out_buf (binding 1), v0 = gid.x
+    enc.buffer_load_dword(1, 0, 0, 0);
+    enc.v_mov_b32(2, Rdna2Operand::InlineFloatBits(0.0f32.to_bits()));
+    enc.v_mov_b32(3, Rdna2Operand::Literal32(1.125f32.to_bits()));
+    enc.s_mov_b32(16, Rdna2Operand::InlineInt(0));
+
+    let loop_hdr_off = enc.current_word_offset();
+    enc.s_cmp_lt_u32(
+        Rdna2Operand::Sgpr(16),
+        Rdna2Operand::InlineInt(M4_LOOP_ITERATIONS as i32),
+    );
+    let br_exit = enc.s_cbranch_scc0(0);
+
+    // Loop body: acc = acc * 1.125 + x; i = i + 1; branch loop_hdr
+    enc.v_fma_f32(
+        2,
+        Rdna2Operand::Vgpr(2),
+        Rdna2Operand::Vgpr(3),
+        Rdna2Operand::Vgpr(1),
+    );
+    enc.s_add_u32(16, Rdna2Operand::Sgpr(16), Rdna2Operand::InlineInt(1));
+    let br_back = enc.s_branch(0);
+    enc.patch_sopp_branch(br_back, loop_hdr_off);
+
+    let loop_exit_off = enc.current_word_offset();
+    enc.patch_sopp_branch(br_exit, loop_exit_off);
+    enc.buffer_store_dword(2, 0, 4, 0);
+    enc.s_endpgm();
+    enc.finish()
+}
+
+/// Compiles the M4 RDNA2 8-iteration loop shader (`OpLoopMerge` + `OpPhi`) to SPIR-V 1.5.
+pub fn compile_m4_compute_loop_shader(
+    wave_target: WaveTarget,
+    recorder: Option<&FlightRecorder>,
+) -> Result<CompiledRdna2Shader, RexsError> {
+    let words = build_rdna2_compute_loop_program();
+    let bindings = vec![
+        BindingDesc {
+            set: 0,
+            binding: 0,
+            kind: BindingKind::StorageBufferF32 { readonly: true },
+            name: "in_buf".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 1,
+            kind: BindingKind::StorageBufferF32 { readonly: false },
+            name: "out_buf".to_owned(),
+        },
+    ];
+    compile_rdna2_to_spirv(
+        "m4_rdna2_compute_loop",
+        ShaderStage::Compute,
+        [64, 1, 1],
+        bindings,
+        &words,
+        wave_target,
+        recorder,
+    )
+}
+
+/// Pure-Rust CPU bit-exact FMA reference evaluator for `m4_rdna2_compute_loop`.
+#[must_use]
+pub fn reference_compute_loop_f32(input: &[f32], iterations: u32) -> Vec<f32> {
+    input
+        .iter()
+        .map(|&x| {
+            let mut acc = 0.0f32;
+            for _ in 0..iterations {
+                acc = acc.mul_add(1.125f32, x);
+            }
+            acc
+        })
+        .collect()
+}
+
+/// Builds and compiles a clean-room RDNA2 Vertex shader (`OpExecutionModel Vertex` with
+/// `BuiltIn Position` + `Location 0` RGBA color output) to SPIR-V 1.5.
+pub fn compile_m4_vertex_shader(
+    wave_target: WaveTarget,
+    recorder: Option<&FlightRecorder>,
+) -> Result<CompiledRdna2Shader, RexsError> {
+    // Input location 0 -> v0 (x), v1 (y); location 1 -> v4..v7 (color RGBA)
+    // Set v2 = 0.0, v3 = 1.0, export POS0 (target=12) from v[0..3], PARAM0 (target=32) from v[4..7].
+    let mut enc = Rdna2Encoder::new();
+    enc.v_mov_b32(2, Rdna2Operand::InlineFloatBits(0.0f32.to_bits()));
+    enc.v_mov_b32(3, Rdna2Operand::InlineFloatBits(1.0f32.to_bits()));
+    enc.exp(12, 0xF, false, false, [0, 1, 2, 3]);
+    enc.exp(32, 0xF, false, true, [4, 5, 6, 7]);
+    enc.s_endpgm();
+    let words = enc.finish();
+    compile_rdna2_to_spirv(
+        "m4_rdna2_vertex",
+        ShaderStage::Vertex,
+        [1, 1, 1],
+        Vec::new(),
+        &words,
+        wave_target,
+        recorder,
+    )
+}
+
+/// Builds and compiles a clean-room RDNA2 Fragment shader (`OpExecutionModel Fragment` with
+/// `OriginUpperLeft`, `Location 0` RGBA input -> `Location 0` RGBA output) to SPIR-V 1.5.
+pub fn compile_m4_fragment_shader(
+    wave_target: WaveTarget,
+    recorder: Option<&FlightRecorder>,
+) -> Result<CompiledRdna2Shader, RexsError> {
+    // Input location 0 -> v0..v3; scale RGB by 0.5 + 0.25 tint, preserve alpha, export MRT0 (target=0).
+    let mut enc = Rdna2Encoder::new();
+    enc.v_mov_b32(4, Rdna2Operand::InlineFloatBits(0.5f32.to_bits()));
+    enc.v_mov_b32(5, Rdna2Operand::Literal32(0.25f32.to_bits()));
+    enc.v_fma_f32(
+        0,
+        Rdna2Operand::Vgpr(0),
+        Rdna2Operand::Vgpr(4),
+        Rdna2Operand::Vgpr(5),
+    );
+    enc.exp(0, 0xF, false, true, [0, 1, 2, 3]);
+    enc.s_endpgm();
+    let words = enc.finish();
+    compile_rdna2_to_spirv(
+        "m4_rdna2_fragment",
+        ShaderStage::Fragment,
+        [1, 1, 1],
+        Vec::new(),
+        &words,
+        wave_target,
+        recorder,
+    )
 }

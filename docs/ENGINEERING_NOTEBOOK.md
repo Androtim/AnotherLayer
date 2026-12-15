@@ -20,6 +20,7 @@
 - [Entry #3 — 2026-12-15: Unified vs. Discrete Memory, 2-Level 64 KiB GPU Page Tables, 4 KiB Small-Texture Packing & Live Vulkan 1.4 / D3D12 Bring-Up (`M2`, `7ca94b9`–`4255533`)](#entry-3--2026-12-15-unified-vs-discrete-memory-2-level-64-kib-gpu-page-tables-4-kib-small-texture-packing--live-vulkan-14--d3d12-bring-up-m2-7ca94b94255533)
 - [Entry #4 — 2026-12-15: Async Transfer Queues, Timeline Semaphores, Live Closed-Loop VRAM Recovery, Leak Watchdog & Paired ABBA Benchmarks (`M3` + `M5`, `eb029b7`, `d145426`)](#entry-4--2026-12-15-async-transfer-queues-timeline-semaphores-live-closed-loop-vram-recovery-leak-watchdog--paired-abba-benchmarks-m3--m5-eb029b7-d145426)
 - [Entry #5 — 2026-12-15: Inside the RDNA2-to-SPIR-V Shader Compiler, Wave64→32 / WWM Lowering, Hardware RayQuery, 4K HDR/VRR & General Runtime Shims (`M4` + Block 4, `d660d12`, `70b044f`, `ddad2ef`)](#entry-5--2026-12-15-inside-the-rdna2-to-spir-v-shader-compiler-wave6432--wwm-lowering-hardware-rayquery-4k-hdrrrvrr--general-runtime-shims-m4--block-4-d660d12-70b044f-ddad2ef)
+- [Entry #6 — 2026-12-15: Live PE64 Memory Mapping (W^X), Native IAT Trampolines & Shader Loop Compilation (`OpLoopMerge`)](#entry-6--2026-12-15-live-pe64-memory-mapping-wx-native-iat-trampolines--shader-loop-compilation-oploopmerge)
 - [Specifications, Citations & Credits](#specifications-citations--credits)
 
 ---
@@ -276,11 +277,68 @@ In `M1`, our audited import scan across **`68` libraries and `587` symbols** cov
 
 ---
 
+## Entry #6 — 2026-12-15: Live PE64 Memory Mapping (W^X), Native IAT Trampolines & Shader Loop Compilation (`OpLoopMerge`)
+
+### 6.1 End-to-End PE64 Runtime Execution (`crates/rexs-runtime`)
+Parsing a PE64 binary on disk (`rexs-loader`) proves our static decoder works, but running real x86-64 machine code requires putting those sections into live OS virtual memory, fixing pointers for ASLR, patching AMD-only instructions before the CPU sees them, wiring imported functions into our Rust runtime shims, and locking down page permissions so code is never simultaneously writable and executable (**`W^X`**).
+
+```mermaid
+flowchart LR
+    RAW["Raw PE64 Bytes"] --> MAP["1. VirtualAlloc / mmap (RW) + Copy Sections"]
+    MAP --> REL["2. Apply .reloc (DIR64 / HIGHLOW delta)"]
+    REL --> TLS["3. Init Static TLS (Index + 48 B Slot + Callbacks)"]
+    TLS --> ISA["4. Eager .pdata AMD-ISA Patch (CLZERO -> Relay + Stub)"]
+    ISA --> IAT["5. Bind IAT -> 36 B Win64 ABI Thunk Arena"]
+    IAT --> WX["6. Lock W^X: .text=RX | .rdata/.pdata=R | .data=RW"]
+    WX --> EXEC["7. Native Win64 Entry Execution -> Rust HLE Shims"]
+```
+
+1. **Aligned `W^X` Image Mapping (`crates/rexs-runtime/src/mapper.rs`):**
+   - `MappedPe64Image::map_from_pe` allocates page-aligned virtual memory via Win32 `VirtualAlloc(..., MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)` on Windows (and POSIX `mmap(..., PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS)` on Linux), copies headers and sections to their exact virtual addresses, and leaves the buffer writable only during binding [1].
+   - Once binding finishes, `finalize_wx_protections` invokes `VirtualProtect` / `mprotect` per section (`4 KiB` page granularity): executable `.text` becomes **`PAGE_EXECUTE_READ` (`RX`)**, read-only `.rdata`/`.pdata`/`.reloc`/headers become **`PAGE_READONLY` (`R`)**, and `.data` stays **`PAGE_READWRITE` (`RW`)**. `RWX` is never allocated; even sections marked both `MEM_EXECUTE` and `MEM_WRITE` are clamped strictly to `RX`, and `as_mut_slice()` rejects writes once locked.
+2. **Relocation, Static TLS & Eager `.pdata` Patching (`crates/rexs-runtime/src/binder.rs`):**
+   - Applies `.reloc` (`DIR64` / `HIGHLOW`) against the live OS ASLR delta `actual_base - preferred_image_base`.
+   - Installs `tls_index` at `AddressOfIndex`, materializes the initial `[template_data | zero_fill]` thread slot, and records rebased TLS callback addresses.
+   - Walks `.pdata` `RUNTIME_FUNCTION` records and patches AMD-only sites directly in `.text` while `.text` is still `RW`. For 3-byte `CLZERO` (`0F 01 FC`), it installs a 2-byte `EB rel8` jump to a 7-byte relay (`E8 rel32` + `EB rel8`) in nearby `0xCC` slack that calls our generated `REP STOSQ` cache-line-zeroing stub [2].
+3. **Live `extern "win64"` IAT Trampolines (Zero Global State):**
+   - Each imported symbol in `pe.imports` receives a **36-byte x86-64 Win64 ABI trampoline stub** inside a separate `W^X` `ExecutableThunkArena` (`RW` during emit -> `RX` before execution):
+     ```text
+     48 B8 <slot_ctx_ptr>   ; mov rax, slot_ctx
+     48 83 EC 38            ; sub rsp, 0x38          (keep 16 B stack alignment + 32 B shadow)
+     48 89 44 24 20         ; mov [rsp + 0x20], rax  (5th Win64 arg: *mut IatSlotContext)
+     48 B8 <trampoline_fn>  ; mov rax, rexs_iat_trampoline
+     FF D0                  ; call rax               (RCX, RDX, R8, R9 preserved intact)
+     48 83 C4 38            ; add rsp, 0x38
+     C3                     ; ret
+     ```
+   - The 8-byte host address of each stub is written into its IAT slot (`first_thunk_rva + i * 8`). When mapped x86-64 code executes `CALL qword ptr [rip + disp32]`, control enters `extern "win64" fn rexs_iat_trampoline(arg0, arg1, arg2, arg3, slot_ctx)`, which routes directly into `HleDispatchTable::dispatch` and returns the result in `RAX` [1].
+4. **Verified End-to-End Execution (`crates/rexs-runtime/tests/live_pe64_exec.rs`):**
+   - Synthesizes a 5-section PE64 executable (`.text`, `.rdata`, `.pdata`, `.reloc`, `.data`) containing a `DIR64`-relocated `.data` pointer (`RVA 0x5040`), static TLS (`16 B` template + `32 B` zero-fill + `2` callbacks), `CLZERO` (`0F 01 FC`) at `0x100C`, and two `CALL [rip + disp32]` IAT calls (`XSystemGetDeviceType`, `XMemAlloc`).
+   - On Windows x86-64 (`i7-13700F`), `Pe64Runtime::execute_entry_point()` runs the mapped entry point natively after `W^X` locking: the patched `CLZERO` stub zeroes the `0xAA`-filled 64-byte cache line in `.data` (`0x5000..0x5040`) with **`0` `#UD` traps**, `XSystemGetDeviceType` returns `6` (`XboxScarlettAnaconda`), `XMemAlloc(0x2000, 0x1000, 0x42)` allocates `8,192 B` at `0x0000_0100_0000_0000`, and the entry function returns exact **`0x0000_0100_0000_0006`** with **`rows_lost == 0`**.
+
+### 6.2 Shader Compiler Loop Control Flow (`OpLoopMerge`) & Graphics Stages (`Vertex` / `Fragment`)
+Previously, `rexs-shader` handled forward `if/else` selection merges (`OpSelectionMerge`), which could not express iterative GPU loops. We extended `rdna2.rs`, `ir.rs`, `passes.rs`, and `spirv.rs` to lift backward RDNA2 branches into full structured SPIR-V 1.5 loops and graphics vertex/fragment stages [3][5]:
+
+1. **Back-Edge Detection, Pre-Allocated `OpPhi` & `OpLoopMerge` (`ir.rs` + `spirv.rs`):**
+   - Before lifting basic blocks, `lift_rdna2_to_ir` scans `s_branch` and `s_cbranch_*` instructions for backward targets (`target_block <= current_block`) and records `(header, latch)` pairs.
+   - At each loop header, it scans the loop body `[header..=latch]` for written VGPRs/SGPRs (`s_add_u32`, `s_sub_u32`, `v_fma_f32`, etc.) and pre-allocates **`OpPhi`** nodes at the very top of the header block (seeding the `(preheader, initial_value)` edge). Once the latch block finishes lifting, the `(latch, updated_value)` incoming edge is backpatched onto every header `OpPhi`.
+   - Top-tested loops emit `IrTerminator::LoopBranch` (`OpLoopMerge %merge %continue None` + `OpBranchConditional`), while bottom-tested `do-while` conditional back-edges insert a dedicated continue block (`IrTerminator::LoopHeaderBranch`) so SPIR-V dominance rules hold for both loop shapes [5].
+   - During SPIR-V 1.5 codegen, forward-referenced `OpPhi` back-edge operands are recorded in `phi_patches` and resolved in word memory once every block's SSA values are emitted, and `validate_spirv` verifies that every `OpLoopMerge` is immediately followed by `OpBranch` or `OpBranchConditional`.
+2. **Vertex & Fragment SPIR-V 1.5 Emitters (`rdna2.rs` + `ir.rs` + `spirv.rs`):**
+   - Added RDNA2 `EXP` (`0b111110`) instruction decoding/encoding (`POS0` target `12`, `PARAM0` target `32`, `MRT0` target `0`) and IR ops `LoadInput`, `StoreBuiltInPosition`, and `StoreOutput`.
+   - `emit_spirv` now emits valid **`OpExecutionModel Vertex`** (with `Block`-decorated `PerVertex` `BuiltIn Position` + `Location 0` color output) and **`OpExecutionModel Fragment`** (with `OpExecutionMode OriginUpperLeft` + `Location 0` input -> `Location 0` RGBA output) SPIR-V 1.5 modules alongside `GLCompute` [5].
+3. **Live RTX 4060 Ti Hardware Verification (`rexs-gpu-probe --m4-shader-loops`):**
+   - Compiled an **`11`-instruction RDNA2 compute shader** containing an **8-iteration counted `v_fma_f32` loop** (`acc = fma(acc, 1.125, in[gid.x])`, `s_cmp_lt_u32`, `s_cbranch_scc0`, `s_add_u32`, backward `s_branch`) into **`274` SPIR-V 1.5 words** (`4` IR blocks, `loop_merge_count = 1`, `2` `OpPhi` nodes).
+   - Executed across `64` threads on live **`NVIDIA GeForce RTX 4060 Ti`** (`Vulkan 1.4.357`) and read back via `HOST_CACHED` staging (`256 B`, `0` cap hits, `12,276 µs` incl. pipeline setup):
+     - **`diff_elements = 0 / 64`**, **`bit_exact_match = true`**, **`sha256_match = true`** (`SHA-256 2941438c313e31ac91832c38287af1b6518e225d02b8eca35311dee274cee68a`, `FNV-1a 0x351970b52ce1f1ac`), **`rows_lost = 0`** (`progress/traces/m4-shader-loops-hardware.json`) [10].
+
+---
+
 ## Specifications, Citations & Credits
 
 ### Technical Specifications & Legal References
 
-- **[1] Microsoft Corporation.** *PE Format (PE and COFF Specification)* — PE32+ headers, `.reloc` base relocations (`DataDirectory[5]`), `.pdata` `RUNTIME_FUNCTION` table (`DataDirectory[3]`), and `IMAGE_TLS_DIRECTORY64` (`DataDirectory[9]`). `learn.microsoft.com/windows/win32/debug/pe-format`
+- **[1] Microsoft Corporation.** *PE Format (PE and COFF Specification)* & *x64 Calling Convention* — PE32+ headers, `.reloc` base relocations (`DataDirectory[5]`), `.pdata` `RUNTIME_FUNCTION` table (`DataDirectory[3]`), `IMAGE_TLS_DIRECTORY64` (`DataDirectory[9]`), `VirtualAlloc`/`VirtualProtect` `W^X`, and Win64 ABI stack/register rules. `learn.microsoft.com/windows/win32/debug/pe-format`
 - **[2] Advanced Micro Devices (AMD).** *AMD64 Architecture Programmer's Manual, Volume 3: General-Purpose and System Instructions* — `CLZERO`, `EXTRQ`, `INSERTQ`, `MONITORX`, and `MWAITX` encodings and semantics.
 - **[3] Advanced Micro Devices (AMD).** *AMD RDNA 2 Instruction Set Architecture Reference Guide (GFX10.3)* — `SOP*`, `VOP*`, `MIMG`, `s_wqm_b64`, `IMAGE_SAMPLE`, `IMAGE_BVH64_INTERSECT_RAY` (`0xE6`), and scalar conditional branches.
 - **[4] The Khronos Group.** *Vulkan 1.4 Specification* — `VK_EXT_memory_budget`, `VK_KHR_timeline_semaphore`, `VK_KHR_dynamic_rendering`, `VK_KHR_buffer_device_address`, `VK_KHR_push_descriptor`, `VK_KHR_swapchain`, `VK_EXT_swapchain_colorspace`, and WSI extensions. `registry.khronos.org/vulkan/`
@@ -289,7 +347,7 @@ In `M1`, our audited import scan across **`68` libraries and `587` symbols** cov
 - **[7] Microsoft Corporation.** *Microsoft GDK Public Developer Documentation* — Xbox Graphics Texture Layout (`XG` / `XGCreateTextureComputer`), Audio Hardware Acceleration (`AcpHal` / `xapu` / `chad`), and console media lifecycle interfaces.
 - **[8] Advanced Micro Devices (AMD).** *AMD FidelityFX SDK Open-Source Loader Contract* — `ffxCreateContext`, `ffxDestroyContext`, `ffxQuery`, `ffxDispatch`, quality modes, and Halton jitter guidance. `gpuopen.com/manuals/fidelityfx_sdk/`
 - **[9] European Union & French Republic.** *EU Directive 2009/24/EC (Article 6 — Software Interoperability)*; *French Law No. 2004-575 (LCEN Art. 6-III-2)*; and *General Data Protection Regulation (GDPR)*.
-- **[10] ReXS Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through `ddad2ef`, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, and `progress/traces/*.json`).
+- **[10] ReXS Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #6, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`).
 
 ### Credits & Acknowledgments
 

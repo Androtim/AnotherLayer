@@ -35,7 +35,7 @@ use rexs_core::{
 };
 use rexs_shader::{
     build_expanded_test_texture_rgba8, reference_4k_rtoff_rgba8, reference_4k_rton_rgba8,
-    reference_compute_alu_f32, reference_expanded_tex_branch_rgba8,
+    reference_compute_alu_f32, reference_compute_loop_f32, reference_expanded_tex_branch_rgba8,
     reference_rayquery_triangle_rgba8, CompiledRdna2Shader, M4_4K_RT_TRIANGLE_VERTICES,
     M4_TRIANGLE_VERTICES,
 };
@@ -564,6 +564,23 @@ pub struct ComputeAluRunResult {
     pub exec_time_us: u64,
 }
 
+/// Result of executing the RDNA2-compiled counted loop (`OpLoopMerge`) compute shader on
+/// physical Vulkan hardware via `HOST_CACHED` staging readback.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComputeLoopRunResult {
+    pub element_count: usize,
+    pub iterations: u32,
+    pub gpu_output: Vec<f32>,
+    pub cpu_reference: Vec<f32>,
+    pub diff_elements: usize,
+    pub bit_exact_match: bool,
+    pub gpu_fnv1a_64_hex: String,
+    pub gpu_sha256_hex: String,
+    pub ref_fnv1a_64_hex: String,
+    pub ref_sha256_hex: String,
+    pub exec_time_us: u64,
+}
+
 /// Result of executing the RDNA2 `IMAGE_BVH64_INTERSECT_RAY` -> `OpRayQueryKHR` shader
 /// against a live hardware BLAS + TLAS on RTX RT Cores.
 #[derive(Debug, Clone, PartialEq)]
@@ -731,6 +748,150 @@ pub fn execute_rdna2_compute_alu(
     recorder: Option<&FlightRecorder>,
 ) -> Result<ComputeAluRunResult, RexsError> {
     let start = Instant::now();
+    let out_bytes = run_rdna2_compute_f32_pipeline(vk_dev, allocator, compiled, input, recorder)?;
+    let gpu_output: Vec<f32> = out_bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let cpu_reference = reference_compute_alu_f32(input);
+    let bit_exact_match = gpu_output
+        .iter()
+        .zip(cpu_reference.iter())
+        .all(|(g, r)| g.to_bits() == r.to_bits());
+
+    let hash = fnv1a_64(&out_bytes);
+    let fnv1a_64_hex = format!("0x{hash:016x}");
+    let sha_hex = sha256_hex(&out_bytes);
+    let exec_time_us = start.elapsed().as_micros().max(1) as u64;
+
+    if let Some(rec) = recorder {
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "elements".to_owned(),
+            TelemetryValue::U64(gpu_output.len() as u64),
+        );
+        fields.insert(
+            "bit_exact_match".to_owned(),
+            TelemetryValue::Bool(bit_exact_match),
+        );
+        fields.insert(
+            "fnv1a_64_hex".to_owned(),
+            TelemetryValue::Str(fnv1a_64_hex.clone()),
+        );
+        rec.emit_event(
+            SubsystemDomain::Rhi,
+            "vulkan.rdna2_compute_alu",
+            Some(exec_time_us),
+            format!(
+                "Live Vulkan RDNA2 Compute ALU ({} f32s): bit_exact={} fnv1a={fnv1a_64_hex}",
+                gpu_output.len(),
+                bit_exact_match
+            ),
+            fields,
+        );
+    }
+
+    Ok(ComputeAluRunResult {
+        element_count: gpu_output.len(),
+        gpu_output,
+        cpu_reference,
+        bit_exact_match,
+        fnv1a_64_hex,
+        sha256_hex: sha_hex,
+        exec_time_us,
+    })
+}
+
+/// Executes the RDNA2-compiled counted loop (`OpLoopMerge`) SPIR-V 1.5 shader on the
+/// physical GPU and verifies 100% bit-exact IEEE float parity (`diff_elements == 0`,
+/// exact SHA-256) against `reference_compute_loop_f32`.
+pub fn execute_rdna2_compute_loop(
+    vk_dev: &VulkanDevice,
+    allocator: &mut GpuResourceAllocator,
+    compiled: &CompiledRdna2Shader,
+    input: &[f32],
+    iterations: u32,
+    recorder: Option<&FlightRecorder>,
+) -> Result<ComputeLoopRunResult, RexsError> {
+    let start = Instant::now();
+    let out_bytes = run_rdna2_compute_f32_pipeline(vk_dev, allocator, compiled, input, recorder)?;
+    let gpu_output: Vec<f32> = out_bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let cpu_reference = reference_compute_loop_f32(input, iterations);
+    let diff_elements = gpu_output
+        .iter()
+        .zip(cpu_reference.iter())
+        .filter(|(g, r)| g.to_bits() != r.to_bits())
+        .count();
+    let bit_exact_match = diff_elements == 0 && gpu_output.len() == cpu_reference.len();
+
+    let ref_bytes: Vec<u8> = cpu_reference.iter().flat_map(|f| f.to_le_bytes()).collect();
+    let gpu_fnv1a_64_hex = format!("0x{:016x}", fnv1a_64(&out_bytes));
+    let gpu_sha256_hex = sha256_hex(&out_bytes);
+    let ref_fnv1a_64_hex = format!("0x{:016x}", fnv1a_64(&ref_bytes));
+    let ref_sha256_hex = sha256_hex(&ref_bytes);
+    let exec_time_us = start.elapsed().as_micros().max(1) as u64;
+
+    if let Some(rec) = recorder {
+        rec.record_visual_hash("vulkan_rdna2_compute_loop", 0, &gpu_fnv1a_64_hex);
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "elements".to_owned(),
+            TelemetryValue::U64(gpu_output.len() as u64),
+        );
+        fields.insert(
+            "iterations".to_owned(),
+            TelemetryValue::U64(u64::from(iterations)),
+        );
+        fields.insert(
+            "diff_elements".to_owned(),
+            TelemetryValue::U64(diff_elements as u64),
+        );
+        fields.insert(
+            "bit_exact_match".to_owned(),
+            TelemetryValue::Bool(bit_exact_match),
+        );
+        fields.insert(
+            "gpu_sha256".to_owned(),
+            TelemetryValue::Str(gpu_sha256_hex.clone()),
+        );
+        rec.emit_event(
+            SubsystemDomain::Rhi,
+            "vulkan.rdna2_compute_loop",
+            Some(exec_time_us),
+            format!(
+                "Live Vulkan RDNA2 OpLoopMerge ({} threads x {} iters): diff_elements={diff_elements} bit_exact={bit_exact_match} sha256={gpu_sha256_hex}",
+                gpu_output.len(),
+                iterations
+            ),
+            fields,
+        );
+    }
+
+    Ok(ComputeLoopRunResult {
+        element_count: gpu_output.len(),
+        iterations,
+        gpu_output,
+        cpu_reference,
+        diff_elements,
+        bit_exact_match,
+        gpu_fnv1a_64_hex,
+        gpu_sha256_hex,
+        ref_fnv1a_64_hex,
+        ref_sha256_hex,
+        exec_time_us,
+    })
+}
+
+fn run_rdna2_compute_f32_pipeline(
+    vk_dev: &VulkanDevice,
+    allocator: &mut GpuResourceAllocator,
+    compiled: &CompiledRdna2Shader,
+    input: &[f32],
+    recorder: Option<&FlightRecorder>,
+) -> Result<Vec<u8>, RexsError> {
     let rt_fns = unsafe { RtDeviceFns::load(vk_dev)? };
     let dfns = vk_dev.device_fns();
     let dev = vk_dev.vk_device();
@@ -1087,58 +1248,7 @@ pub fn execute_rdna2_compute_alu(
     let _ = allocator.free_dma_buffer(rb_handle.id, recorder);
     let _ = allocator.release_placed(gpu_placed.id, 1, recorder);
 
-    let out_bytes = exec_res?;
-    let gpu_output: Vec<f32> = out_bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
-    let cpu_reference = reference_compute_alu_f32(input);
-    let bit_exact_match = gpu_output
-        .iter()
-        .zip(cpu_reference.iter())
-        .all(|(g, r)| g.to_bits() == r.to_bits());
-
-    let hash = fnv1a_64(&out_bytes);
-    let fnv1a_64_hex = format!("0x{hash:016x}");
-    let sha_hex = sha256_hex(&out_bytes);
-    let exec_time_us = start.elapsed().as_micros().max(1) as u64;
-
-    if let Some(rec) = recorder {
-        let mut fields = BTreeMap::new();
-        fields.insert(
-            "elements".to_owned(),
-            TelemetryValue::U64(gpu_output.len() as u64),
-        );
-        fields.insert(
-            "bit_exact_match".to_owned(),
-            TelemetryValue::Bool(bit_exact_match),
-        );
-        fields.insert(
-            "fnv1a_64_hex".to_owned(),
-            TelemetryValue::Str(fnv1a_64_hex.clone()),
-        );
-        rec.emit_event(
-            SubsystemDomain::Rhi,
-            "vulkan.rdna2_compute_alu",
-            Some(exec_time_us),
-            format!(
-                "Live Vulkan RDNA2 Compute ALU ({} f32s): bit_exact={} fnv1a={fnv1a_64_hex}",
-                gpu_output.len(),
-                bit_exact_match
-            ),
-            fields,
-        );
-    }
-
-    Ok(ComputeAluRunResult {
-        element_count: gpu_output.len(),
-        gpu_output,
-        cpu_reference,
-        bit_exact_match,
-        fnv1a_64_hex,
-        sha256_hex: sha_hex,
-        exec_time_us,
-    })
+    exec_res
 }
 
 /// Builds hardware BLAS + TLAS on the live Vulkan GPU, queries and runs BLAS serialization

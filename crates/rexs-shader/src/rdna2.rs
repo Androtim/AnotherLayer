@@ -22,6 +22,7 @@ pub enum Rdna2Format {
     Mubuf,
     Global,
     Mimg,
+    Exp,
 }
 
 /// Decoded RDNA2 register / inline constant / 32-bit literal operand.
@@ -340,6 +341,13 @@ pub enum Rdna2InsnKind {
     },
     Bvh64IntersectRay(BvhIntersectRayDesc),
     ImageSample(ImageSampleDesc),
+    Export {
+        target: u8,
+        en_mask: u8,
+        compr: bool,
+        done: bool,
+        vsrcs: [u8; 4],
+    },
     MimgOther {
         opcode: u8,
         vdst: u8,
@@ -385,6 +393,8 @@ impl Rdna2Decoder {
             0b111000 => return Self::decode_mubuf(words, pc, w0),
             // MIMG: 0b111100 (0x3C)
             0b111100 => return Self::decode_mimg(words, pc, w0),
+            // EXP: 0b111110 (0x3E)
+            0b111110 => return Self::decode_exp(words, pc, w0),
             // SMEM: 0b111101 (0x3D)
             0b111101 => return Self::decode_smem(words, pc, w0),
             _ => {}
@@ -970,6 +980,40 @@ impl Rdna2Decoder {
             },
         })
     }
+
+    fn decode_exp(words: &[u32], pc: usize, w0: u32) -> Result<Rdna2Instruction, RexsError> {
+        let w1 = *words.get(pc + 1).ok_or_else(|| {
+            RexsError::parse(
+                "shader::rdna2",
+                format!("truncated EXP instruction at word {pc}"),
+            )
+        })?;
+        // Spec: https://gpuopen.com/documentation/amd-isa-documentation/
+        // EXP Word0: [31:26]=111110, [11]=DONE, [10]=COMPR, [9:4]=TARGET, [3:0]=EN
+        // EXP Word1: [31:24]=VSRC3, [23:16]=VSRC2, [15:8]=VSRC1, [7:0]=VSRC0
+        let done = ((w0 >> 11) & 0x1) != 0;
+        let compr = ((w0 >> 10) & 0x1) != 0;
+        let target = ((w0 >> 4) & 0x3F) as u8;
+        let en_mask = (w0 & 0xF) as u8;
+        let vsrcs = [
+            (w1 & 0xFF) as u8,
+            ((w1 >> 8) & 0xFF) as u8,
+            ((w1 >> 16) & 0xFF) as u8,
+            ((w1 >> 24) & 0xFF) as u8,
+        ];
+        Ok(Rdna2Instruction {
+            word_offset: pc,
+            word_len: 2,
+            format: Rdna2Format::Exp,
+            kind: Rdna2InsnKind::Export {
+                target,
+                en_mask,
+                compr,
+                done,
+                vsrcs,
+            },
+        })
+    }
 }
 
 fn decode_vopc_opcode(op_raw: u8) -> VectorCmpOp {
@@ -1415,6 +1459,22 @@ impl Rdna2Encoder {
                 | (u32::from((srsrc_sgpr / 4) & 0x1F) << 16)
                 | (u32::from(vdst) << 8)
                 | u32::from(vaddr_base),
+        );
+    }
+
+    pub fn exp(&mut self, target: u8, en_mask: u8, compr: bool, done: bool, vsrcs: [u8; 4]) {
+        self.words.push(
+            (0b111110 << 26)
+                | (u32::from(done) << 11)
+                | (u32::from(compr) << 10)
+                | (u32::from(target & 0x3F) << 4)
+                | u32::from(en_mask & 0xF),
+        );
+        self.words.push(
+            u32::from(vsrcs[0])
+                | (u32::from(vsrcs[1]) << 8)
+                | (u32::from(vsrcs[2]) << 16)
+                | (u32::from(vsrcs[3]) << 24),
         );
     }
 }

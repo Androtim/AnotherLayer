@@ -17,7 +17,8 @@
     "Added HDR color and smooth variable refresh rate (G-Sync / FreeSync) display support with glitch-free window resizing.",
     "Added a built-in EU/French legal, privacy, and contact modal (zero cookies or tracking, contact@minixs.dev), plus a 3-cycle RTX 4060 Ti leak-watchdog soak (3/3 recoveries, zero leaks) and our repeatable A-B-B-A benchmark harness.",
     "Expanded our Xbox Series runtime layer across ray-tracing BVH building, texture layout calculation, FidelityFX upscaling, audio coprocessor heaps/queues, and video playback — lifting audited console library import coverage to 100% (55 unsupported calls dropped to 0 across 68 DLLs and 587 symbols).",
-    "Expanded our RDNA2-to-Vulkan shader compiler with real if/else branching and live 2D hardware texture sampling, verified pixel-for-pixel on our RTX 4060 Ti (SSIM = 1.000000, 0 differing pixels out of 4,096)."
+    "Expanded our RDNA2-to-Vulkan shader compiler with real if/else branching and live 2D hardware texture sampling, verified pixel-for-pixel on our RTX 4060 Ti (SSIM = 1.000000, 0 differing pixels out of 4,096).",
+    "Built our live PE64 memory runner (rexs-runtime) that maps Windows/console machine code into protected read-only/execute memory, bridges imported calls straight into our Rust HLE shims, and runs natively on x86-64 with zero #UD traps — plus added real GPU loop compilation (OpLoopMerge) and Vertex/Fragment shader stages, verified bit-exact on our RTX 4060 Ti (0 differing floats out of 64, matching SHA-256)."
   ],
   "plain_next_focus": [
     "Making sure Linux runs just as smoothly as Windows, plus multi-hour stability and speed tests on NVIDIA and AMD graphics cards."
@@ -177,9 +178,29 @@
       "title": "RDNA2 shader compiler: structured if/else branching & live 2D hardware texture sampling",
       "detail": "Added RDNA2 conditional branch decoding (s_cbranch_scc0/1, s_cbranch_vccz/nz, s_branch, v_cmp_eq_u32, v_cmp_lt_u32, v_cndmask_b32), post-dominator structured control flow (OpSelectionMerge + OpBranchConditional + OpPhi), and hardware 2D texture sampling (MIMG IMAGE_SAMPLE / IMAGE_SAMPLE_L / IMAGE_SAMPLE_LZ -> OpImageSampleExplicitLod) in crates/rexs-shader. Verified live on RTX 4060 Ti via rexs-gpu-probe --m4-shader-expanded sampling a real DeviceLocal 4 KiB-pooled RGBA8 texture (61,440 B saved alignment) through a quadrant+checkerboard if/else split: SSIM = 1.000000, diff_pixels = 0/4096, max_channel_diff = 0, rows_lost = 0.",
       "artifact": "progress/traces/m4-shader-expanded-hardware.json"
+    },
+    {
+      "subsystem": "Loader",
+      "title": "Entry #6: Live W^X PE64 Runtime Execution Pipeline (crates/rexs-runtime)",
+      "detail": "Implemented crates/rexs-runtime (mapper.rs + binder.rs): VirtualAlloc/mmap RW image mapping, .reloc DIR64/HIGHLOW rebasing, static TLS slot & callback setup, eager .pdata CLZERO patching before locking W^X (PAGE_EXECUTE_READ / PAGE_READONLY / PAGE_READWRITE, never RWX), and 36-byte Win64 ABI IAT trampolines routing directly into rexs-hle shims. Verified live native Win64 entry execution returning 0x0000_0100_0000_0006 with 0 unhandled #UD traps and rows_lost == 0.",
+      "artifact": "crates/rexs-runtime/tests/live_pe64_exec.rs"
+    },
+    {
+      "subsystem": "RHI",
+      "title": "Entry #6: Shader Loop Control Flow (OpLoopMerge) & Vertex/Fragment SPIR-V 1.5 Emitters",
+      "detail": "Added RDNA2 back-edge loop detection, pre-allocated OpPhi backpatching, OpLoopMerge (top-tested while + bottom-tested do-while), and Vertex/Fragment SPIR-V 1.5 stage emitters in crates/rexs-shader. Verified live on RTX 4060 Ti via rexs-gpu-probe --m4-shader-loops running an 11-insn RDNA2 8-iteration FMA loop (274 SPIR-V words, 64 threads) with diff_elements = 0, exact SHA-256 match, and rows_lost = 0.",
+      "artifact": "progress/traces/m4-shader-loops-hardware.json"
     }
   ],
   "verified": [
+    {
+      "command": "cargo +1.98.1-x86_64-pc-windows-gnu run -p rexs-rhi --bin rexs-gpu-probe -- --m4-shader-loops",
+      "result": "PASS on NVIDIA GeForce RTX 4060 Ti (11 RDNA2 insns -> 274 SPIR-V 1.5 words, 4 blocks, 1 OpLoopMerge; 64 threads x 8 FMA iters: diff_elements=0, bit_exact_match=true, sha256_match=true, sha256=2941438c313e31ac91832c38287af1b6518e225d02b8eca35311dee274cee68a, rows_lost == 0)"
+    },
+    {
+      "command": "cargo +1.98.1-x86_64-pc-windows-gnu test -p rexs-runtime",
+      "result": "PASS (live native Win64 PE64 execution with W^X RX lock, .reloc DIR64, TLS, CLZERO rewrite, and Win64 IAT trampolines -> XSystemGetDeviceType + XMemAlloc returning 0x0000_0100_0000_0006, 0 #UD traps, rows_lost == 0)"
+    },
     {
       "command": "cargo +1.98.1-x86_64-pc-windows-gnu run -p rexs-rhi --bin rexs-gpu-probe -- --m4-shader-expanded",
       "result": "PASS on NVIDIA GeForce RTX 4060 Ti (52 RDNA2 insns -> 616 SPIR-V 1.5 words, 4 blocks, 1 cfg_merge, 1 image_sample; 64x64 sampling 32x32 4 KiB-pooled texture saved 61,440 B, then=2048 else=2048, SSIM=1.000000, diff_px=0/4096, max_ch_diff=0, fnv1a=0x6636909315dd4ab5, rows_lost == 0)"

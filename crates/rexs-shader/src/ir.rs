@@ -41,7 +41,7 @@ pub struct ValueId(pub u32);
 pub struct BlockId(pub u32);
 
 /// IR value types.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum IrType {
     Void,
     Bool,
@@ -107,6 +107,16 @@ pub enum IrOp {
     GlobalInvocationIdX,
     GlobalInvocationIdY,
     SubgroupLocalInvocationId,
+
+    // Graphics stage I/O
+    LoadInput {
+        location: u32,
+    },
+    StoreBuiltInPosition(ValueId),
+    StoreOutput {
+        location: u32,
+        value: ValueId,
+    },
 
     AddF32(ValueId, ValueId),
     SubF32(ValueId, ValueId),
@@ -265,8 +275,14 @@ pub enum IrTerminator {
     },
     LoopBranch {
         cond: ValueId,
-        body_target: BlockId,
-        exit_target: BlockId,
+        true_target: BlockId,
+        false_target: BlockId,
+        merge_block: BlockId,
+        continue_target: BlockId,
+    },
+    LoopHeaderBranch {
+        target: BlockId,
+        merge_block: BlockId,
         continue_target: BlockId,
     },
     Return,
@@ -525,29 +541,186 @@ pub fn lift_rdna2_to_ir(
 
     let mut exit_states: BTreeMap<BlockId, LifterRegState> = BTreeMap::new();
 
+    // Detect natural back-edges (latch -> hdr where hdr <= latch) before lifting blocks
+    // so loop headers pre-allocate OpPhi nodes for loop-carried VGPRs/SGPRs.
+    let mut while_loops: Vec<(BlockId, BlockId)> = Vec::new();
+    let mut dowhile_loops: Vec<(BlockId, BlockId)> = Vec::new();
+    let mut loop_header_latches: BTreeMap<BlockId, Vec<BlockId>> = BTreeMap::new();
+    for (b_idx, &(_, end)) in ranges.iter().enumerate() {
+        let cur = BlockId(b_idx as u32);
+        let last = &insns[end - 1];
+        match last.kind {
+            Rdna2InsnKind::ScalarCtrl {
+                op: ScalarCtrlOp::SBranch,
+                simm16,
+            } => {
+                let target =
+                    resolve_branch_target(last, simm16, &word_to_idx, &start_idx_to_block)?;
+                if target.0 <= cur.0 {
+                    while_loops.push((target, cur));
+                    loop_header_latches.entry(target).or_default().push(cur);
+                }
+            }
+            Rdna2InsnKind::ScalarCtrl {
+                op:
+                    ScalarCtrlOp::SCbranchScc0
+                    | ScalarCtrlOp::SCbranchScc1
+                    | ScalarCtrlOp::SCbranchVccz
+                    | ScalarCtrlOp::SCbranchVccnz,
+                simm16,
+            } => {
+                let target =
+                    resolve_branch_target(last, simm16, &word_to_idx, &start_idx_to_block)?;
+                if target.0 <= cur.0 {
+                    dowhile_loops.push((target, cur));
+                    loop_header_latches.entry(target).or_default().push(cur);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    type PendingLoopPhi = (BlockId, ValueId, bool, u8, IrType);
+    let mut pending_loop_phis: BTreeMap<BlockId, Vec<PendingLoopPhi>> = BTreeMap::new();
+
     for (b_idx, &(start, end)) in ranges.iter().enumerate() {
         let cur_blk = BlockId(b_idx as u32);
         let blk_preds = preds.get(&cur_blk).cloned().unwrap_or_default();
 
         let mut state = if b_idx == 0 {
             let mut s = LifterRegState::default();
-            let gid_x = module.push_op(
-                cur_blk,
-                IrType::U32,
-                IrOp::GlobalInvocationIdX,
-                StageTag::Shared,
-            );
-            s.vgpr_val.insert(0, (gid_x, IrType::U32));
-            if workgroup_size[1] > 1 {
-                let gid_y = module.push_op(
-                    cur_blk,
-                    IrType::U32,
-                    IrOp::GlobalInvocationIdY,
-                    StageTag::Shared,
-                );
-                s.vgpr_val.insert(1, (gid_y, IrType::U32));
+            match stage {
+                ShaderStage::Vertex => {
+                    let pos_in = module.push_op(
+                        cur_blk,
+                        IrType::Vec2F32,
+                        IrOp::LoadInput { location: 0 },
+                        StageTag::Vertex,
+                    );
+                    for lane in 0..2u32 {
+                        let comp = module.push_op(
+                            cur_blk,
+                            IrType::F32,
+                            IrOp::ExtractVecF32 {
+                                vec: pos_in,
+                                index: lane,
+                            },
+                            StageTag::Vertex,
+                        );
+                        s.vgpr_val.insert(lane as u8, (comp, IrType::F32));
+                    }
+                    let col_in = module.push_op(
+                        cur_blk,
+                        IrType::Vec4F32,
+                        IrOp::LoadInput { location: 1 },
+                        StageTag::Vertex,
+                    );
+                    for lane in 0..4u32 {
+                        let comp = module.push_op(
+                            cur_blk,
+                            IrType::F32,
+                            IrOp::ExtractVecF32 {
+                                vec: col_in,
+                                index: lane,
+                            },
+                            StageTag::Vertex,
+                        );
+                        s.vgpr_val.insert(4 + lane as u8, (comp, IrType::F32));
+                    }
+                }
+                ShaderStage::Fragment => {
+                    let col_in = module.push_op(
+                        cur_blk,
+                        IrType::Vec4F32,
+                        IrOp::LoadInput { location: 0 },
+                        StageTag::Shared,
+                    );
+                    for lane in 0..4u32 {
+                        let comp = module.push_op(
+                            cur_blk,
+                            IrType::F32,
+                            IrOp::ExtractVecF32 {
+                                vec: col_in,
+                                index: lane,
+                            },
+                            StageTag::Shared,
+                        );
+                        s.vgpr_val.insert(lane as u8, (comp, IrType::F32));
+                    }
+                }
+                _ => {
+                    let gid_x = module.push_op(
+                        cur_blk,
+                        IrType::U32,
+                        IrOp::GlobalInvocationIdX,
+                        StageTag::Shared,
+                    );
+                    s.vgpr_val.insert(0, (gid_x, IrType::U32));
+                    if workgroup_size[1] > 1 {
+                        let gid_y = module.push_op(
+                            cur_blk,
+                            IrType::U32,
+                            IrOp::GlobalInvocationIdY,
+                            StageTag::Shared,
+                        );
+                        s.vgpr_val.insert(1, (gid_y, IrType::U32));
+                    }
+                }
             }
             s
+        } else if let Some(latches) = loop_header_latches.get(&cur_blk) {
+            let pre_preds: Vec<BlockId> = blk_preds
+                .iter()
+                .copied()
+                .filter(|p| p.0 < cur_blk.0)
+                .collect();
+            let pre_state = if pre_preds.len() == 1 {
+                exit_states.get(&pre_preds[0]).cloned().unwrap_or_default()
+            } else {
+                merge_predecessor_states(&mut module, cur_blk, &pre_preds, &exit_states)
+            };
+            let max_latch_idx = latches.iter().map(|l| l.0 as usize).max().unwrap_or(b_idx);
+            let loop_end_insn = ranges[max_latch_idx].1;
+            let (written_vgprs, written_sgprs) = collect_written_regs(&insns[start..loop_end_insn]);
+            let mut loop_state = pre_state.clone();
+            let primary_latch = latches[0];
+            if let Some(&pre_pred) = pre_preds.first() {
+                for (&reg, &(init_val, ty)) in &pre_state.vgpr_val {
+                    if written_vgprs.contains(&reg) {
+                        let phi_id = module.push_op(
+                            cur_blk,
+                            ty,
+                            IrOp::Phi {
+                                incoming: vec![(pre_pred, init_val)],
+                            },
+                            StageTag::Shared,
+                        );
+                        loop_state.vgpr_val.insert(reg, (phi_id, ty));
+                        pending_loop_phis
+                            .entry(primary_latch)
+                            .or_default()
+                            .push((cur_blk, phi_id, true, reg, ty));
+                    }
+                }
+                for (&reg, &(init_val, ty)) in &pre_state.sgpr_val {
+                    if written_sgprs.contains(&reg) {
+                        let phi_id = module.push_op(
+                            cur_blk,
+                            ty,
+                            IrOp::Phi {
+                                incoming: vec![(pre_pred, init_val)],
+                            },
+                            StageTag::Shared,
+                        );
+                        loop_state.sgpr_val.insert(reg, (phi_id, ty));
+                        pending_loop_phis
+                            .entry(primary_latch)
+                            .or_default()
+                            .push((cur_blk, phi_id, false, reg, ty));
+                    }
+                }
+            }
+            loop_state
         } else if blk_preds.len() == 1 {
             exit_states.get(&blk_preds[0]).cloned().unwrap_or_default()
         } else if blk_preds.len() > 1 {
@@ -564,7 +737,12 @@ pub fn lift_rdna2_to_ir(
 
         for insn in &insns[start..end] {
             match &insn.kind {
-                Rdna2InsnKind::ScalarAlu { op, sdst, src0, .. } => match op {
+                Rdna2InsnKind::ScalarAlu {
+                    op,
+                    sdst,
+                    src0,
+                    src1,
+                } => match op {
                     ScalarAluOp::SWqmB64 => {
                         let exec_mask = module.push_op(
                             cur_blk,
@@ -591,6 +769,34 @@ pub fn lift_rdna2_to_ir(
                                 &state.vgpr_val,
                                 &state.sgpr_val,
                             );
+                            state.sgpr_val.insert(*s, (v, IrType::U32));
+                        }
+                    }
+                    ScalarAluOp::SAddU32
+                    | ScalarAluOp::SAddI32
+                    | ScalarAluOp::SSubU32
+                    | ScalarAluOp::SMulI32 => {
+                        if let Rdna2Operand::Sgpr(s) = sdst {
+                            let a = resolve_operand_u32(
+                                &mut module,
+                                cur_blk,
+                                *src0,
+                                &state.vgpr_val,
+                                &state.sgpr_val,
+                            );
+                            let b = resolve_operand_u32(
+                                &mut module,
+                                cur_blk,
+                                src1.unwrap_or(Rdna2Operand::InlineInt(0)),
+                                &state.vgpr_val,
+                                &state.sgpr_val,
+                            );
+                            let ir_op = match op {
+                                ScalarAluOp::SSubU32 => IrOp::SubU32(a, b),
+                                ScalarAluOp::SMulI32 => IrOp::MulU32(a, b),
+                                _ => IrOp::AddU32(a, b),
+                            };
+                            let v = module.push_op(cur_blk, IrType::U32, ir_op, StageTag::Shared);
                             state.sgpr_val.insert(*s, (v, IrType::U32));
                         }
                     }
@@ -950,6 +1156,39 @@ pub fn lift_rdna2_to_ir(
                         }
                     }
                 }
+                Rdna2InsnKind::Export { target, vsrcs, .. } => {
+                    let c0 = resolve_vgpr_f32(&mut module, cur_blk, vsrcs[0], &state.vgpr_val);
+                    let c1 = resolve_vgpr_f32(&mut module, cur_blk, vsrcs[1], &state.vgpr_val);
+                    let c2 = resolve_vgpr_f32(&mut module, cur_blk, vsrcs[2], &state.vgpr_val);
+                    let c3 = resolve_vgpr_f32(&mut module, cur_blk, vsrcs[3], &state.vgpr_val);
+                    let vec4 = module.push_op(
+                        cur_blk,
+                        IrType::Vec4F32,
+                        IrOp::MakeVec4F32(c0, c1, c2, c3),
+                        StageTag::Shared,
+                    );
+                    if *target == 12 {
+                        module.push_void_op(
+                            cur_blk,
+                            IrOp::StoreBuiltInPosition(vec4),
+                            StageTag::Vertex,
+                        );
+                    } else {
+                        let loc = if *target >= 32 {
+                            u32::from(*target - 32)
+                        } else {
+                            u32::from(*target)
+                        };
+                        module.push_void_op(
+                            cur_blk,
+                            IrOp::StoreOutput {
+                                location: loc,
+                                value: vec4,
+                            },
+                            StageTag::Shared,
+                        );
+                    }
+                }
                 Rdna2InsnKind::ScalarCtrl { op, simm16 } => match op {
                     ScalarCtrlOp::SEndpgm => {
                         term = IrTerminator::Return;
@@ -1034,10 +1273,197 @@ pub fn lift_rdna2_to_ir(
         if let Some(blk) = module.blocks.iter_mut().find(|b| b.id == cur_blk) {
             blk.terminator = term;
         }
+        if let Some(pending) = pending_loop_phis.remove(&cur_blk) {
+            for (hdr_blk, phi_id, is_vgpr, reg, _ty) in pending {
+                let latch_val = if is_vgpr {
+                    state.vgpr_val.get(&reg).map(|(v, _)| *v)
+                } else {
+                    state.sgpr_val.get(&reg).map(|(v, _)| *v)
+                };
+                if let Some(val) = latch_val {
+                    if let Some(hdr) = module.blocks.iter_mut().find(|b| b.id == hdr_blk) {
+                        for inst in &mut hdr.ops {
+                            if inst.result == Some(phi_id) {
+                                if let IrOp::Phi { incoming } = &mut inst.op {
+                                    incoming.push((cur_blk, val));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         exit_states.insert(cur_blk, state);
     }
 
+    // Structurize detected natural loops into explicit LoopBranch / LoopHeaderBranch terminators.
+    for (hdr_blk, latch_blk) in while_loops {
+        if let Some(hdr) = module.blocks.iter_mut().find(|b| b.id == hdr_blk) {
+            if let IrTerminator::CondBranch {
+                cond,
+                true_target,
+                false_target,
+                ..
+            } = hdr.terminator
+            {
+                let true_in_loop = true_target.0 >= hdr_blk.0 && true_target.0 <= latch_blk.0;
+                let merge_block = if true_in_loop {
+                    false_target
+                } else {
+                    true_target
+                };
+                hdr.terminator = IrTerminator::LoopBranch {
+                    cond,
+                    true_target,
+                    false_target,
+                    merge_block,
+                    continue_target: latch_blk,
+                };
+            }
+        }
+    }
+
+    for (hdr_blk, latch_blk) in dowhile_loops {
+        let Some(latch_idx) = module.blocks.iter().position(|b| b.id == latch_blk) else {
+            continue;
+        };
+        let IrTerminator::CondBranch {
+            cond,
+            true_target,
+            false_target,
+            ..
+        } = module.blocks[latch_idx].terminator
+        else {
+            continue;
+        };
+        let exit_blk = if true_target == hdr_blk {
+            false_target
+        } else {
+            true_target
+        };
+        let cont_id = BlockId(module.blocks.len() as u32);
+        let new_true = if true_target == hdr_blk {
+            cont_id
+        } else {
+            true_target
+        };
+        let new_false = if false_target == hdr_blk {
+            cont_id
+        } else {
+            false_target
+        };
+        module.blocks[latch_idx].terminator = IrTerminator::CondBranch {
+            cond,
+            true_target: new_true,
+            false_target: new_false,
+            merge_block: None,
+        };
+
+        let Some(hdr_idx) = module.blocks.iter().position(|b| b.id == hdr_blk) else {
+            continue;
+        };
+        for inst in &mut module.blocks[hdr_idx].ops {
+            if let IrOp::Phi { incoming } = &mut inst.op {
+                for (pred, _) in incoming.iter_mut() {
+                    if *pred == latch_blk {
+                        *pred = cont_id;
+                    }
+                }
+            }
+        }
+
+        let body_id = BlockId((module.blocks.len() + 1) as u32);
+        let mut phi_ops = Vec::new();
+        let mut body_ops = Vec::new();
+        for inst in module.blocks[hdr_idx].ops.drain(..) {
+            if matches!(inst.op, IrOp::Phi { .. }) {
+                phi_ops.push(inst);
+            } else {
+                body_ops.push(inst);
+            }
+        }
+        let body_term = module.blocks[hdr_idx].terminator.clone();
+        module.blocks[hdr_idx].ops = phi_ops;
+        module.blocks[hdr_idx].terminator = IrTerminator::LoopHeaderBranch {
+            target: body_id,
+            merge_block: exit_blk,
+            continue_target: cont_id,
+        };
+
+        module.blocks.insert(
+            hdr_idx + 1,
+            IrBlock {
+                id: body_id,
+                label: format!("loop_body_{}", hdr_blk.0),
+                ops: body_ops,
+                terminator: body_term,
+            },
+        );
+        module.blocks.insert(
+            hdr_idx + 2,
+            IrBlock {
+                id: cont_id,
+                label: format!("loop_cont_{}", hdr_blk.0),
+                ops: Vec::new(),
+                terminator: IrTerminator::Branch(hdr_blk),
+            },
+        );
+    }
+
     Ok(module)
+}
+
+fn collect_written_regs(
+    insns: &[Rdna2Instruction],
+) -> (
+    std::collections::BTreeSet<u8>,
+    std::collections::BTreeSet<u8>,
+) {
+    let mut vgprs = std::collections::BTreeSet::new();
+    let mut sgprs = std::collections::BTreeSet::new();
+    for insn in insns {
+        match &insn.kind {
+            Rdna2InsnKind::ScalarAlu {
+                sdst: Rdna2Operand::Sgpr(s),
+                ..
+            } => {
+                sgprs.insert(*s);
+            }
+            Rdna2InsnKind::VectorAlu { vdst, .. } => {
+                vgprs.insert(*vdst);
+            }
+            Rdna2InsnKind::VectorCmp { sdst: Some(s), .. } => {
+                sgprs.insert(*s);
+            }
+            Rdna2InsnKind::Memory {
+                op,
+                data_reg,
+                is_scalar,
+                ..
+            } => {
+                if matches!(
+                    op,
+                    MemOp::SLoadDword
+                        | MemOp::SLoadDwordx2
+                        | MemOp::SLoadDwordx4
+                        | MemOp::SBufferLoadDword
+                        | MemOp::SBufferLoadDwordx4
+                        | MemOp::BufferLoadDword
+                        | MemOp::BufferLoadDwordx4
+                        | MemOp::GlobalLoadDword
+                        | MemOp::GlobalLoadDwordx4
+                ) {
+                    if *is_scalar {
+                        sgprs.insert(*data_reg);
+                    } else {
+                        vgprs.insert(*data_reg);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (vgprs, sgprs)
 }
 
 fn merge_predecessor_states(

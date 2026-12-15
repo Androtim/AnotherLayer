@@ -1,0 +1,663 @@
+//! Aligned virtual-memory PE64 image mapper and W^X page-protection manager.
+//!
+//! - On Windows (`#[cfg(windows)]`), allocates committed virtual memory via `VirtualAlloc`
+//!   (`PAGE_READWRITE`) and enforces per-section `W^X` protections (`PAGE_READONLY`,
+//!   `PAGE_READWRITE`, `PAGE_EXECUTE_READ` — never `RWX`) via `VirtualProtect`.
+//! - On Linux (`#[cfg(target_os = "linux")]`), uses `mmap` / `mprotect` / `munmap` with
+//!   identical `W^X` semantics so headless CI exercises real virtual memory transitions.
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualalloc
+// Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#section-flags
+
+use rexs_core::{ErrorKind, FlightRecorder, RexsError, SubsystemDomain, TelemetryValue};
+use rexs_loader::Pe64Image;
+use std::collections::BTreeMap;
+use std::ffi::c_void;
+use std::ptr::{self, NonNull};
+use std::slice;
+
+const PAGE_SIZE: usize = 4096;
+const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
+
+/// Strict `W^X` memory protection states (never `RWX`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageProtection {
+    ReadOnly,
+    ReadWrite,
+    ExecuteRead,
+}
+
+impl PageProtection {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "R",
+            Self::ReadWrite => "RW",
+            Self::ExecuteRead => "RX",
+        }
+    }
+
+    #[must_use]
+    pub const fn from_section_characteristics(characteristics: u32) -> Self {
+        if (characteristics & IMAGE_SCN_MEM_EXECUTE) != 0 {
+            // Enforce W^X: executable code sections are never mapped writable at runtime.
+            Self::ExecuteRead
+        } else if (characteristics & IMAGE_SCN_MEM_WRITE) != 0 {
+            Self::ReadWrite
+        } else {
+            Self::ReadOnly
+        }
+    }
+}
+
+/// Recorded protection span for one mapped PE64 section or header region.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MappedSectionProtection {
+    pub name: String,
+    pub rva: u32,
+    pub mapped_bytes: usize,
+    pub protection: PageProtection,
+}
+
+#[cfg(windows)]
+mod os_vm {
+    use super::{c_void, ptr, PageProtection};
+    use rexs_core::{ErrorKind, RexsError};
+
+    const MEM_COMMIT: u32 = 0x0000_1000;
+    const MEM_RESERVE: u32 = 0x0000_2000;
+    const MEM_RELEASE: u32 = 0x0000_8000;
+
+    const PAGE_READONLY: u32 = 0x02;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualAlloc(
+            lp_address: *mut c_void,
+            dw_size: usize,
+            fl_allocation_type: u32,
+            fl_protect: u32,
+        ) -> *mut c_void;
+        fn VirtualProtect(
+            lp_address: *mut c_void,
+            dw_size: usize,
+            fl_new_protect: u32,
+            lpfl_old_protect: *mut u32,
+        ) -> i32;
+        fn VirtualFree(lp_address: *mut c_void, dw_size: usize, dw_free_type: u32) -> i32;
+    }
+
+    const fn to_win32_prot(prot: PageProtection) -> u32 {
+        match prot {
+            PageProtection::ReadOnly => PAGE_READONLY,
+            PageProtection::ReadWrite => PAGE_READWRITE,
+            PageProtection::ExecuteRead => PAGE_EXECUTE_READ,
+        }
+    }
+
+    pub unsafe fn alloc_rw(size: usize) -> Result<(*mut u8, bool), RexsError> {
+        let p = VirtualAlloc(
+            ptr::null_mut(),
+            size,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_READWRITE,
+        );
+        if p.is_null() {
+            return Err(RexsError::new(
+                ErrorKind::BackendFailure,
+                "runtime::mapper",
+                format!("VirtualAlloc({size} bytes, RW) failed"),
+            ));
+        }
+        Ok((p.cast::<u8>(), true))
+    }
+
+    pub unsafe fn protect_range(
+        base: *mut u8,
+        offset: usize,
+        size: usize,
+        prot: PageProtection,
+    ) -> Result<(), RexsError> {
+        if size == 0 {
+            return Ok(());
+        }
+        let mut old_prot = 0u32;
+        let ok = VirtualProtect(
+            base.add(offset).cast::<c_void>(),
+            size,
+            to_win32_prot(prot),
+            &mut old_prot,
+        );
+        if ok == 0 {
+            return Err(RexsError::new(
+                ErrorKind::BackendFailure,
+                "runtime::mapper",
+                format!(
+                    "VirtualProtect(offset=0x{offset:x}, size=0x{size:x}, prot={}) failed",
+                    prot.as_str()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    pub unsafe fn free_vm(base: *mut u8, _size: usize, _os_backed: bool) {
+        if !base.is_null() {
+            let _ = VirtualFree(base.cast::<c_void>(), 0, MEM_RELEASE);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod os_vm {
+    use super::{c_void, ptr, PageProtection};
+    use rexs_core::{ErrorKind, RexsError};
+
+    const PROT_READ: i32 = 0x1;
+    const PROT_WRITE: i32 = 0x2;
+    const PROT_EXEC: i32 = 0x4;
+    const MAP_PRIVATE: i32 = 0x02;
+    const MAP_ANONYMOUS: i32 = 0x20;
+    const MAP_FAILED: *mut c_void = (!0usize) as *mut c_void;
+
+    unsafe extern "C" {
+        fn mmap(
+            addr: *mut c_void,
+            length: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            offset: isize,
+        ) -> *mut c_void;
+        fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
+        fn munmap(addr: *mut c_void, length: usize) -> i32;
+    }
+
+    const fn to_posix_prot(prot: PageProtection) -> i32 {
+        match prot {
+            PageProtection::ReadOnly => PROT_READ,
+            PageProtection::ReadWrite => PROT_READ | PROT_WRITE,
+            PageProtection::ExecuteRead => PROT_READ | PROT_EXEC,
+        }
+    }
+
+    pub unsafe fn alloc_rw(size: usize) -> Result<(*mut u8, bool), RexsError> {
+        let p = mmap(
+            ptr::null_mut(),
+            size,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        if p == MAP_FAILED || p.is_null() {
+            return Err(RexsError::new(
+                ErrorKind::BackendFailure,
+                "runtime::mapper",
+                format!("mmap({size} bytes, RW) failed"),
+            ));
+        }
+        Ok((p.cast::<u8>(), true))
+    }
+
+    pub unsafe fn protect_range(
+        base: *mut u8,
+        offset: usize,
+        size: usize,
+        prot: PageProtection,
+    ) -> Result<(), RexsError> {
+        if size == 0 {
+            return Ok(());
+        }
+        let rc = mprotect(base.add(offset).cast::<c_void>(), size, to_posix_prot(prot));
+        if rc != 0 {
+            return Err(RexsError::new(
+                ErrorKind::BackendFailure,
+                "runtime::mapper",
+                format!(
+                    "mprotect(offset=0x{offset:x}, size=0x{size:x}, prot={}) failed",
+                    prot.as_str()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    pub unsafe fn free_vm(base: *mut u8, size: usize, os_backed: bool) {
+        if os_backed && !base.is_null() {
+            let _ = munmap(base.cast::<c_void>(), size);
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+mod os_vm {
+    use super::PageProtection;
+    use rexs_core::RexsError;
+
+    pub unsafe fn alloc_rw(size: usize) -> Result<(*mut u8, bool), RexsError> {
+        let mut buf = vec![0u8; size].into_boxed_slice();
+        let ptr = buf.as_mut_ptr();
+        std::mem::forget(buf);
+        Ok((ptr, false))
+    }
+
+    pub unsafe fn protect_range(
+        _base: *mut u8,
+        _offset: usize,
+        _size: usize,
+        _prot: PageProtection,
+    ) -> Result<(), RexsError> {
+        Ok(())
+    }
+
+    pub unsafe fn free_vm(base: *mut u8, size: usize, os_backed: bool) {
+        if !os_backed && !base.is_null() {
+            let _ = Vec::from_raw_parts(base, size, size);
+        }
+    }
+}
+
+const fn align_up_page(val: usize) -> usize {
+    (val + (PAGE_SIZE - 1)) & !(PAGE_SIZE - 1)
+}
+
+/// Real virtual-memory mapped PE64 image enforcing `RW -> patch/bind -> W^X (RX/RO/RW)`.
+pub struct MappedPe64Image {
+    base: NonNull<u8>,
+    aligned_size: usize,
+    image_size: usize,
+    entry_point_rva: u32,
+    size_of_headers: u32,
+    sections: Vec<MappedSectionProtection>,
+    wx_finalized: bool,
+    os_backed: bool,
+}
+
+impl MappedPe64Image {
+    /// Allocates an aligned virtual-memory buffer (`PAGE_READWRITE`), copies PE headers
+    /// and section raw data into their virtual addresses, and leaves the image writable
+    /// for relocation, TLS setup, `.pdata` ISA patching, and IAT binding.
+    pub fn map_from_pe(
+        bytes: &[u8],
+        pe: &Pe64Image,
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<Self, RexsError> {
+        let image_size = pe.optional.size_of_image as usize;
+        if image_size == 0 || image_size > 512 * 1024 * 1024 {
+            return Err(RexsError::invalid_input(
+                "runtime::mapper",
+                format!("invalid SizeOfImage: {image_size} bytes"),
+            ));
+        }
+
+        let aligned_size = align_up_page(image_size);
+        let (raw_ptr, os_backed) = unsafe { os_vm::alloc_rw(aligned_size)? };
+        let base = NonNull::new(raw_ptr).ok_or_else(|| {
+            RexsError::new(
+                ErrorKind::BackendFailure,
+                "runtime::mapper",
+                "virtual memory allocator returned null",
+            )
+        })?;
+
+        let mut mapped = Self {
+            base,
+            aligned_size,
+            image_size,
+            entry_point_rva: pe.optional.address_of_entry_point,
+            size_of_headers: pe.optional.size_of_headers,
+            sections: Vec::with_capacity(pe.sections.len()),
+            wx_finalized: false,
+            os_backed,
+        };
+
+        // Zero-initialize entire span and copy PE headers + section contents.
+        let dst = unsafe { slice::from_raw_parts_mut(mapped.base.as_ptr(), mapped.image_size) };
+        dst.fill(0);
+
+        let hdr_copy = (pe.optional.size_of_headers as usize)
+            .min(bytes.len())
+            .min(mapped.image_size);
+        dst[..hdr_copy].copy_from_slice(&bytes[..hdr_copy]);
+
+        for sec in &pe.sections {
+            let va_start = sec.virtual_address as usize;
+            let span = align_up_page(sec.mapped_span() as usize).max(PAGE_SIZE);
+            let prot = PageProtection::from_section_characteristics(sec.characteristics);
+            mapped.sections.push(MappedSectionProtection {
+                name: sec.name.clone(),
+                rva: sec.virtual_address,
+                mapped_bytes: span,
+                protection: prot,
+            });
+
+            if sec.size_of_raw_data == 0 {
+                continue;
+            }
+            let raw_start = sec.pointer_to_raw_data as usize;
+            let raw_len = sec.size_of_raw_data as usize;
+            let raw_end = raw_start.checked_add(raw_len).ok_or_else(|| {
+                RexsError::parse(
+                    "runtime::mapper",
+                    format!("section {} raw offset overflow", sec.name),
+                )
+            })?;
+            let copy_len = raw_len.min(sec.mapped_span() as usize);
+            let va_end = va_start.checked_add(copy_len).ok_or_else(|| {
+                RexsError::parse(
+                    "runtime::mapper",
+                    format!("section {} virtual span overflow", sec.name),
+                )
+            })?;
+            let src = bytes.get(raw_start..raw_end).ok_or_else(|| {
+                RexsError::parse(
+                    "runtime::mapper",
+                    format!("section {} raw bytes out of bounds", sec.name),
+                )
+            })?;
+            let sec_dst = dst.get_mut(va_start..va_end).ok_or_else(|| {
+                RexsError::parse(
+                    "runtime::mapper",
+                    format!("section {} exceeds SizeOfImage", sec.name),
+                )
+            })?;
+            sec_dst.copy_from_slice(&src[..copy_len]);
+        }
+
+        if let Some(rec) = recorder {
+            rec.record_pe_sections_mapped(pe.sections.len() as u64, mapped.aligned_size as u64);
+            let mut fields = BTreeMap::new();
+            fields.insert(
+                "actual_base".to_owned(),
+                TelemetryValue::U64(mapped.base_addr()),
+            );
+            fields.insert(
+                "aligned_size".to_owned(),
+                TelemetryValue::U64(mapped.aligned_size as u64),
+            );
+            fields.insert("os_backed".to_owned(), TelemetryValue::Bool(os_backed));
+            rec.emit_event(
+                SubsystemDomain::Loader,
+                "runtime.map_image_rw",
+                None,
+                format!(
+                    "Mapped PE64 image at 0x{:016x} ({} B, {} sections, initial RW)",
+                    mapped.base_addr(),
+                    mapped.aligned_size,
+                    mapped.sections.len()
+                ),
+                fields,
+            );
+        }
+
+        Ok(mapped)
+    }
+
+    /// Actual mapped virtual base address in host process memory.
+    #[must_use]
+    pub fn base_addr(&self) -> u64 {
+        self.base.as_ptr() as usize as u64
+    }
+
+    /// Logical `SizeOfImage` in bytes.
+    #[must_use]
+    pub const fn image_size(&self) -> usize {
+        self.image_size
+    }
+
+    /// Page-aligned mapped allocation size in bytes.
+    #[must_use]
+    pub const fn aligned_size(&self) -> usize {
+        self.aligned_size
+    }
+
+    /// Entry-point RVA from the Optional Header.
+    #[must_use]
+    pub const fn entry_point_rva(&self) -> u32 {
+        self.entry_point_rva
+    }
+
+    /// Host virtual address of the mapped entry point (`base_addr + entry_point_rva`).
+    #[must_use]
+    pub fn entry_point_addr(&self) -> Option<u64> {
+        if self.entry_point_rva == 0 || (self.entry_point_rva as usize) >= self.image_size {
+            return None;
+        }
+        Some(
+            self.base_addr()
+                .wrapping_add(u64::from(self.entry_point_rva)),
+        )
+    }
+
+    /// Returns `true` once `W^X` section protections have been locked.
+    #[must_use]
+    pub const fn is_wx_finalized(&self) -> bool {
+        self.wx_finalized
+    }
+
+    /// Returns `true` when backed by OS `VirtualAlloc`/`mmap` virtual memory.
+    #[must_use]
+    pub const fn is_os_backed(&self) -> bool {
+        self.os_backed
+    }
+
+    /// Per-section target/enforced `W^X` protections.
+    #[must_use]
+    pub fn section_protections(&self) -> &[MappedSectionProtection] {
+        &self.sections
+    }
+
+    /// Read-only view of the mapped `SizeOfImage` bytes.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        unsafe { slice::from_raw_parts(self.base.as_ptr(), self.image_size) }
+    }
+
+    /// Mutable view of the mapped `SizeOfImage` bytes (rejected once `W^X` is finalized).
+    pub fn as_mut_slice(&mut self) -> Result<&mut [u8], RexsError> {
+        if self.wx_finalized {
+            return Err(RexsError::new(
+                ErrorKind::InvalidInput,
+                "runtime::mapper",
+                "cannot mutate mapped PE64 image after W^X protections are finalized",
+            ));
+        }
+        Ok(unsafe { slice::from_raw_parts_mut(self.base.as_ptr(), self.image_size) })
+    }
+
+    /// Applies strict `W^X` per-section OS page protections (`PAGE_READONLY` for headers/rdata/pdata/reloc,
+    /// `PAGE_READWRITE` for writable data, `PAGE_EXECUTE_READ` for executable `.text` — never `RWX`).
+    pub fn finalize_wx_protections(
+        &mut self,
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<(), RexsError> {
+        if self.wx_finalized {
+            return Ok(());
+        }
+
+        let first_sec_rva = self
+            .sections
+            .iter()
+            .map(|s| s.rva as usize)
+            .min()
+            .unwrap_or(self.aligned_size);
+        let hdr_end = align_up_page(self.size_of_headers as usize).min(first_sec_rva);
+        if hdr_end > 0 {
+            unsafe {
+                os_vm::protect_range(self.base.as_ptr(), 0, hdr_end, PageProtection::ReadOnly)?;
+            }
+        }
+
+        for sec in &self.sections {
+            let start = (sec.rva as usize) & !(PAGE_SIZE - 1);
+            let end = align_up_page((sec.rva as usize).saturating_add(sec.mapped_bytes))
+                .min(self.aligned_size);
+            if end > start {
+                unsafe {
+                    os_vm::protect_range(self.base.as_ptr(), start, end - start, sec.protection)?;
+                }
+            }
+        }
+
+        self.wx_finalized = true;
+
+        if let Some(rec) = recorder {
+            let mut fields = BTreeMap::new();
+            fields.insert(
+                "sections_protected".to_owned(),
+                TelemetryValue::U64(self.sections.len() as u64),
+            );
+            fields.insert("wx_enforced".to_owned(), TelemetryValue::Bool(true));
+            rec.emit_event(
+                SubsystemDomain::Loader,
+                "runtime.finalize_wx",
+                None,
+                format!(
+                    "Finalized W^X page protections across {} PE64 sections at 0x{:016x}",
+                    self.sections.len(),
+                    self.base_addr()
+                ),
+                fields,
+            );
+        }
+
+        Ok(())
+    }
+}
+
+impl Drop for MappedPe64Image {
+    fn drop(&mut self) {
+        unsafe {
+            os_vm::free_vm(self.base.as_ptr(), self.aligned_size, self.os_backed);
+        }
+    }
+}
+
+/// Separate `W^X`-protected executable memory arena for native x86-64 IAT trampoline stubs.
+pub struct ExecutableThunkArena {
+    base: NonNull<u8>,
+    capacity: usize,
+    cursor: usize,
+    finalized: bool,
+    os_backed: bool,
+}
+
+impl ExecutableThunkArena {
+    /// Allocates a page-aligned `PAGE_READWRITE` arena to emit IAT dispatch stubs.
+    pub fn new(min_bytes: usize) -> Result<Self, RexsError> {
+        let capacity = align_up_page(min_bytes.max(PAGE_SIZE));
+        let (raw_ptr, os_backed) = unsafe { os_vm::alloc_rw(capacity)? };
+        let base = NonNull::new(raw_ptr).ok_or_else(|| {
+            RexsError::new(
+                ErrorKind::BackendFailure,
+                "runtime::mapper",
+                "thunk arena allocator returned null",
+            )
+        })?;
+        unsafe {
+            ptr::write_bytes(base.as_ptr(), 0xCC, capacity);
+        }
+        Ok(Self {
+            base,
+            capacity,
+            cursor: 0,
+            finalized: false,
+            os_backed,
+        })
+    }
+
+    /// Emits a 16-byte-aligned stub into the writable arena and returns its host address.
+    pub fn emit_stub(&mut self, bytes: &[u8]) -> Result<u64, RexsError> {
+        if self.finalized {
+            return Err(RexsError::new(
+                ErrorKind::InvalidInput,
+                "runtime::mapper",
+                "cannot emit IAT stub after W^X finalization",
+            ));
+        }
+        let aligned_cursor = (self.cursor + 15) & !15;
+        let end = aligned_cursor.checked_add(bytes.len()).ok_or_else(|| {
+            RexsError::invalid_input("runtime::mapper", "thunk stub offset overflow")
+        })?;
+        if end > self.capacity {
+            return Err(RexsError::invalid_input(
+                "runtime::mapper",
+                "IAT thunk arena exhausted",
+            ));
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                self.base.as_ptr().add(aligned_cursor),
+                bytes.len(),
+            );
+        }
+        self.cursor = end;
+        Ok((self.base.as_ptr() as usize + aligned_cursor) as u64)
+    }
+
+    /// Switches the thunk arena from `RW` to `RX` (`PAGE_EXECUTE_READ`, never `RWX`).
+    pub fn finalize_rx(&mut self) -> Result<(), RexsError> {
+        if self.finalized {
+            return Ok(());
+        }
+        unsafe {
+            os_vm::protect_range(
+                self.base.as_ptr(),
+                0,
+                self.capacity,
+                PageProtection::ExecuteRead,
+            )?;
+        }
+        self.finalized = true;
+        Ok(())
+    }
+
+    #[must_use]
+    pub const fn is_finalized(&self) -> bool {
+        self.finalized
+    }
+}
+
+impl Drop for ExecutableThunkArena {
+    fn drop(&mut self) {
+        unsafe {
+            os_vm::free_vm(self.base.as_ptr(), self.capacity, self.os_backed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_protection_enforces_wx_never_rwx() {
+        // Section marked Execute + Read + Write must still map to ExecuteRead (W^X).
+        assert_eq!(
+            PageProtection::from_section_characteristics(0xE000_0020),
+            PageProtection::ExecuteRead
+        );
+        assert_eq!(
+            PageProtection::from_section_characteristics(0xC000_0040),
+            PageProtection::ReadWrite
+        );
+        assert_eq!(
+            PageProtection::from_section_characteristics(0x4000_0040),
+            PageProtection::ReadOnly
+        );
+    }
+
+    #[test]
+    fn thunk_arena_rejects_writes_after_rx_finalization() {
+        let mut arena = ExecutableThunkArena::new(4096).unwrap();
+        let addr = arena.emit_stub(&[0xC3]).unwrap();
+        assert_ne!(addr, 0);
+        arena.finalize_rx().unwrap();
+        assert!(arena.is_finalized());
+        assert!(arena.emit_stub(&[0xC3]).is_err());
+    }
+}

@@ -1,0 +1,148 @@
+{
+  "schema_version": 1,
+  "run_id": "m4-shader-loops-hardware",
+  "source": "live_hardware",
+  "source_label": "Live Hardware",
+  "rows_lost": 0,
+  "event_count": 6,
+  "provenance": {
+    "brand": "ReXS",
+    "build_commit": "m4-loops-live",
+    "crate_version": "0.1.0",
+    "target_os": "windows",
+    "target_arch": "x86_64",
+    "run_kind": "live_hardware",
+    "cpu_features": {
+      "sse4a": false,
+      "clzero": false,
+      "monitorx": false
+    }
+  },
+  "loader": {
+    "pe_sections_mapped": 0,
+    "base_relocs_applied": 0,
+    "base_relocs_dir64": 0,
+    "base_relocs_highlow": 0,
+    "base_relocs_absolute": 0,
+    "static_tls_template_bytes": 0,
+    "static_tls_zero_fill_bytes": 0,
+    "static_tls_callbacks_count": 0,
+    "pdata_runtime_functions_scanned": 0,
+    "amd_isa_detected_total": 0,
+    "amd_isa_rewritten_total": 0,
+    "clzero_detected": 0,
+    "clzero_rewritten": 0,
+    "insertq_detected": 0,
+    "insertq_rewritten": 0,
+    "extrq_detected": 0,
+    "extrq_rewritten": 0,
+    "monitorx_detected": 0,
+    "monitorx_rewritten": 0,
+    "mwaitx_detected": 0,
+    "mwaitx_rewritten": 0,
+    "ud_traps_unhandled": 0,
+    "scan_wall_us": 0,
+    "rewrite_wall_us": 0
+  },
+  "memory": {
+    "classes": {
+      "DeviceLocal": {"live_bytes": 65536, "peak_bytes": 65536, "alloc_count": 1, "free_count": 0},
+      "Upload": {"live_bytes": 0, "peak_bytes": 0, "alloc_count": 0, "free_count": 0},
+      "Readback": {"live_bytes": 0, "peak_bytes": 256, "alloc_count": 1, "free_count": 1},
+      "HostMappedDynamic": {"live_bytes": 0, "peak_bytes": 0, "alloc_count": 0, "free_count": 0},
+      "TransientAliased": {"live_bytes": 0, "peak_bytes": 0, "alloc_count": 0, "free_count": 0}
+    },
+    "dma_upload_bytes": 0,
+    "dma_readback_bytes": 256,
+    "readback_cap_hits": 0,
+    "small_tex_pool_hits": 0,
+    "small_tex_saved_alignment_bytes": 0,
+    "placed_reuse_hits": 0,
+    "placed_reuse_misses": 1,
+    "va_mapped_pages": 0,
+    "va_map_ops": 0,
+    "va_unmap_ops": 0,
+    "va_fault_count": 0,
+    "va_dirty_flushes": 0,
+    "va_dirty_pages_flushed": 0,
+    "vram_budget_bytes": 7529824256,
+    "vram_usage_bytes": 29351936,
+    "vram_headroom_bytes": 7500472320,
+    "pressure_0_1": 0.0000,
+    "reported_budget_clamp_ratio": 1.0000
+  },
+  "rhi": {
+    "frame_count": 0,
+    "mean_ms": 0.0000,
+    "p50_ms": 0.0000,
+    "p95_ms": 0.0000,
+    "p99_ms": 0.0000,
+    "fps_mean": 0.0000,
+    "fps_1pct_low": 0.0000,
+    "fps_0_1pct_low": 0.0000,
+    "cpu_time_us": 0,
+    "gpu_time_us": 0,
+    "command_submissions": 0,
+    "fence_wait_stalls": 0,
+    "pso_shader_compiles": 1,
+    "pso_cache_hits": 0,
+    "pso_cache_misses": 1,
+    "swapchain_resizes": 0
+  },
+  "hle": {
+    "import_calls_handled": 0,
+    "import_calls_stubbed": 0,
+    "import_calls_unhandled": 0,
+    "error_count": 0,
+    "fault_count": 0,
+    "per_symbol_calls": {
+    },
+    "visual_hash_checksums": [
+      {"label": "vulkan_rdna2_compute_loop", "frame_index": 0, "fnv1a_64_hex": "0x351970b52ce1f1ac"}
+    ]
+  },
+  "recent_events": [
+    {"seq":1,"timestamp_ns":155636000,"thread_tag":11607861069573327826,"domain":"rhi","kind":"vulkan.device_init","duration_us":null,"message":"Vulkan 1.4.357 initialized on `NVIDIA GeForce RTX 4060 Ti` (baseline=true, memory_budget=true)","fields":{"api_version":"1.4.357","async_transfer_queue":true,"baseline_bindless":true,"device_id":10243,"device_name":"NVIDIA GeForce RTX 4060 Ti","instance_api":"1.4.357","vendor_id":4318}},
+    {"seq":2,"timestamp_ns":333479900,"thread_tag":11607861069573327826,"domain":"rhi","kind":"d3d12.device_init","duration_us":null,"message":"D3D12 initialized on `NVIDIA GeForce RTX 4060 Ti` (SM 6.7, Tier 3, DXR 3)","fields":{"baseline_bindless":true,"device_name":"NVIDIA GeForce RTX 4060 Ti","dxr_tier":3,"resource_binding_tier":3,"shader_model":"6.7"}},
+    {"seq":3,"timestamp_ns":333828600,"thread_tag":11607861069573327826,"domain":"rhi","kind":"shader.rayquery_lower","duration_us":null,"message":"Lowered 0 RDNA2 IMAGE_BVH64_INTERSECT_RAY op(s) -> 0 SPV_KHR_ray_query ops in `m4_rdna2_compute_loop`","fields":{"bvh64_ops_lowered":0,"ray_query_ops_emitted":0,"shader":"m4_rdna2_compute_loop"}},
+    {"seq":4,"timestamp_ns":333987500,"thread_tag":11607861069573327826,"domain":"rhi","kind":"shader.rdna2_to_spirv","duration_us":442,"message":"Compiled RDNA2 shader `m4_rdna2_compute_loop` (11 insns -> 274 SPIR-V 1.5 words, ray_query=false, wqm_lowered=0)","fields":{"bvh64_ops_lowered":0,"rdna2_insns":11,"shader":"m4_rdna2_compute_loop","spirv_words":274,"uses_ray_query":false,"wave64_ops_lowered":0,"wqm_ops_lowered":0}},
+    {"seq":5,"timestamp_ns":345323800,"thread_tag":11607861069573327826,"domain":"memory","kind":"dma.readback","duration_us":null,"message":"DMA readback 256 B (DeviceLocal#1 -> Readback#2)","fields":{"bytes":256,"dst_id":2,"src_id":1}},
+    {"seq":6,"timestamp_ns":346317500,"thread_tag":11607861069573327826,"domain":"rhi","kind":"vulkan.rdna2_compute_loop","duration_us":12276,"message":"Live Vulkan RDNA2 OpLoopMerge (64 threads x 8 iters): diff_elements=0 bit_exact=true sha256=2941438c313e31ac91832c38287af1b6518e225d02b8eca35311dee274cee68a","fields":{"bit_exact_match":true,"diff_elements":0,"elements":64,"gpu_sha256":"2941438c313e31ac91832c38287af1b6518e225d02b8eca35311dee274cee68a","iterations":8}}
+  ],
+  "m4_shader_loops": {
+    "wave_target": "wave32",
+    "rdna2_instructions": 11,
+    "spirv_words": 274,
+    "ir_blocks": 4,
+    "loop_merge_count": 1,
+    "cfg_merges_inserted": 1,
+    "element_count": 64,
+    "iterations": 8,
+    "diff_elements": 0,
+    "bit_exact_match": true,
+    "sha256_match": true,
+    "gpu_fnv1a_64": "0x351970b52ce1f1ac",
+    "gpu_sha256": "2941438c313e31ac91832c38287af1b6518e225d02b8eca35311dee274cee68a",
+    "ref_fnv1a_64": "0x351970b52ce1f1ac",
+    "ref_sha256": "2941438c313e31ac91832c38287af1b6518e225d02b8eca35311dee274cee68a",
+    "exec_time_us": 12276
+  },
+  "hardware_probe": {
+    "vulkan": {
+      "device_name": "NVIDIA GeForce RTX 4060 Ti",
+      "vendor_id": "0x10de",
+      "device_id": "0x2803",
+      "api_version": "1.4.357",
+      "luid_hex": "f716010000000000",
+      "memory_budget_bytes": 7529824256
+    },
+    "d3d12": {
+      "device_name": "NVIDIA GeForce RTX 4060 Ti",
+      "luid_hex": "f716010000000000",
+      "shader_model": "6.7",
+      "dxr_tier": 3,
+      "memory_budget_bytes": 7529824256,
+      "memory_used_bytes": 29351936
+    }
+  }
+}
