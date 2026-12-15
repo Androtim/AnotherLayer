@@ -1,5 +1,6 @@
-//! Repository maintenance, clean-room policy enforcement, and progress-log validation CLI
-//! (`cargo run -p xtask -- policy`, `cargo run -p xtask -- devlog-check`).
+//! Repository maintenance, clean-room policy enforcement, progress-log validation,
+//! and static site bundle builder CLI
+//! (`cargo run -p xtask -- policy`, `devlog-check`, `build-site`).
 
 use std::collections::BTreeMap;
 use std::env;
@@ -60,11 +61,114 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("build-site") => {
+            let root = parse_root_arg(&args[1..]).unwrap_or_else(default_workspace_root);
+            match build_site(&root) {
+                Ok((out_dir, count)) => {
+                    println!(
+                        "xtask build-site: PASS ({count} static files written to {})",
+                        out_dir.display()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("xtask build-site: FAILED: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         _ => {
-            eprintln!("Usage: cargo run -p xtask -- <policy|devlog-check> [--root <path>]");
+            eprintln!(
+                "Usage: cargo run -p xtask -- <policy|devlog-check|build-site> [--root <path>]"
+            );
             ExitCode::FAILURE
         }
     }
+}
+
+fn build_site(root: &Path) -> Result<(PathBuf, usize), String> {
+    if let Err(violations) = check_repo_policy(root) {
+        return Err(format!(
+            "repo policy check failed with {} violation(s)",
+            violations.len()
+        ));
+    }
+    if let Err(violations) = check_devlog(root) {
+        return Err(format!(
+            "devlog-check failed with {} violation(s)",
+            violations.len()
+        ));
+    }
+
+    let site_dir = root.join("site");
+    let progress_dir = root.join("progress");
+    let out_dir = root.join("dist-site");
+
+    if out_dir.exists() {
+        fs::remove_dir_all(&out_dir)
+            .map_err(|e| format!("failed to clean {}: {e}", out_dir.display()))?;
+    }
+    fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("failed to create {}: {e}", out_dir.display()))?;
+
+    let mut written = 0usize;
+    for asset in ["index.html", "styles.css", "app.js"] {
+        let src = site_dir.join(asset);
+        let dst = out_dir.join(asset);
+        fs::copy(&src, &dst).map_err(|e| format!("failed to copy {}: {e}", src.display()))?;
+        written += 1;
+    }
+
+    let headers_content = "\
+/*
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+  X-Frame-Options: DENY
+  Permissions-Policy: interest-cohort=()
+
+/index.html
+  Cache-Control: public, max-age=0, must-revalidate
+
+/progress/*
+  Cache-Control: public, max-age=60, must-revalidate
+
+/styles.css
+  Cache-Control: public, max-age=3600
+
+/app.js
+  Cache-Control: public, max-age=3600
+";
+    fs::write(out_dir.join("_headers"), headers_content)
+        .map_err(|e| format!("failed to write _headers: {e}"))?;
+    written += 1;
+
+    let out_progress = out_dir.join("progress");
+    copy_json_tree(&progress_dir, &out_progress, &mut written)?;
+
+    Ok((out_dir, written))
+}
+
+fn copy_json_tree(src_dir: &Path, dst_dir: &Path, written: &mut usize) -> Result<(), String> {
+    let entries =
+        fs::read_dir(src_dir).map_err(|e| format!("failed to read {}: {e}", src_dir.display()))?;
+    let mut paths: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
+    paths.sort();
+
+    for path in paths {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if path.is_dir() {
+            copy_json_tree(&path, &dst_dir.join(name), written)?;
+        } else if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            fs::create_dir_all(dst_dir)
+                .map_err(|e| format!("failed to create {}: {e}", dst_dir.display()))?;
+            let dst = dst_dir.join(name);
+            fs::copy(&path, &dst).map_err(|e| format!("failed to copy {}: {e}", path.display()))?;
+            *written += 1;
+        }
+    }
+    Ok(())
 }
 
 fn parse_root_arg(rest: &[String]) -> Option<PathBuf> {
@@ -144,7 +248,7 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default();
-        if matches!(name, ".git" | "target") {
+        if matches!(name, ".git" | "target" | "dist-site") {
             continue;
         }
         if path.is_dir() {
@@ -1741,5 +1845,21 @@ mod tests {
         let root = default_workspace_root();
         let checked = check_devlog(&root).expect("workspace progress files should validate");
         assert!(checked >= 5);
+    }
+
+    #[test]
+    fn build_site_produces_clean_static_bundle() {
+        let root = default_workspace_root();
+        let (out_dir, count) = build_site(&root).expect("build_site should succeed");
+        assert!(count >= 10);
+        assert!(out_dir.join("index.html").is_file());
+        assert!(out_dir.join("styles.css").is_file());
+        assert!(out_dir.join("app.js").is_file());
+        assert!(out_dir.join("_headers").is_file());
+        assert!(out_dir.join("progress/config.json").is_file());
+        assert!(out_dir.join("progress/milestones.json").is_file());
+        assert!(out_dir.join("progress/devlog/index.json").is_file());
+        assert!(!out_dir.join("progress/devlog/README.md").exists());
+        assert!(!out_dir.join("Cargo.toml").exists());
     }
 }

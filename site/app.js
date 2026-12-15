@@ -133,6 +133,17 @@
     }
   }
 
+  function isLocalPreviewHost() {
+    const host = window.location.hostname;
+    return host === "127.0.0.1" || host === "localhost";
+  }
+
+  function resolveProgressBase() {
+    return window.location.pathname.includes("/site/") ? "../progress" : "./progress";
+  }
+
+  const PROGRESS_BASE = resolveProgressBase();
+
   function applyBranding() {
     const cfg = STATE.config;
     const brand = getActiveBrand();
@@ -140,11 +151,21 @@
     const stageShort = (cfg.current_stage || "M4").split(" ")[0];
     const doneStages = (STATE.milestones?.milestones || []).filter((m) => m.status === "pass").length;
     const totalStages = (STATE.milestones?.milestones || []).length || 7;
+    const isLocal = isLocalPreviewHost();
 
     document.title = `${brand} — ${release} Tracker`;
     document.getElementById("brand-name").textContent = brand;
     document.getElementById("brand-sub").textContent = `${release} Tracker`;
-    document.getElementById("footer-brand").textContent = `${brand} Local Preview`;
+    document.getElementById("footer-brand").textContent = isLocal
+      ? `${brand} Local Preview`
+      : `${brand} · ${release} Progress Tracker`;
+
+    const footerTagline = document.getElementById("footer-tagline");
+    if (footerTagline) {
+      footerTagline.textContent = isLocal
+        ? "An independent compatibility layer built from scratch · Private local preview"
+        : "An independent compatibility layer built from scratch";
+    }
 
     const eyebrow = document.getElementById("hero-eyebrow");
     const heroTitle = document.getElementById("hero-title");
@@ -1236,17 +1257,17 @@
 
     try {
       const [config, milestones, devlogIndex, traceM0, traceM3, flightM1, flightM2] = await Promise.all([
-        fetchJson("../progress/config.json"),
-        fetchJson("../progress/milestones.json"),
-        fetchJson("../progress/devlog/index.json"),
-        fetchJson("../progress/traces/m0-adaptive-vram-trace.json"),
-        fetchJson("../progress/traces/m3-live-vram-pressure.json").catch(() => null),
-        fetchJson("../progress/traces/m1-loader-isa-telemetry.json").catch(() => null),
-        fetchJson("../progress/traces/m2-rhi-oracle-telemetry.json").catch(() => null),
+        fetchJson(`${PROGRESS_BASE}/config.json`),
+        fetchJson(`${PROGRESS_BASE}/milestones.json`),
+        fetchJson(`${PROGRESS_BASE}/devlog/index.json`),
+        fetchJson(`${PROGRESS_BASE}/traces/m0-adaptive-vram-trace.json`),
+        fetchJson(`${PROGRESS_BASE}/traces/m3-live-vram-pressure.json`).catch(() => null),
+        fetchJson(`${PROGRESS_BASE}/traces/m1-loader-isa-telemetry.json`).catch(() => null),
+        fetchJson(`${PROGRESS_BASE}/traces/m2-rhi-oracle-telemetry.json`).catch(() => null),
       ]);
 
       const entryPayloads = await Promise.all(
-        (devlogIndex.entries || []).map((item) => fetchJson(`../progress/devlog/${item.file}`))
+        (devlogIndex.entries || []).map((item) => fetchJson(`${PROGRESS_BASE}/devlog/${item.file}`))
       );
       entryPayloads.sort((a, b) => String(b.date).localeCompare(String(a.date)));
 
@@ -1272,7 +1293,9 @@
       }
     } catch (err) {
       const banner = document.getElementById("load-error");
-      banner.textContent = `Unable to load progress data (${err.message}). Serve D:\\ReXS over HTTP and open /site/.`;
+      banner.textContent = isLocalPreviewHost()
+        ? `Unable to load progress data (${err.message}). Serve the repository root over HTTP and open /site/.`
+        : `Unable to load progress data (${err.message}). Please refresh in a moment.`;
       banner.classList.remove("hidden");
     }
   }
