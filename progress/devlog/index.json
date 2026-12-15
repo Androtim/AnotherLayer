@@ -4,8 +4,8 @@
     {
       "date": "2026-12-15",
       "file": "2026-12-15.json",
-      "title": "Day 1: Clean-Room M0 (5/5) & Full M1 (4/4) PE64 Loader, .pdata ISA Rewriter, and Win64/GDK HLE Boot Tracer",
-      "stage": "M1 (4/4 complete) -> M2",
+      "title": "Day 1: Clean-Room M0 (5/5), M1 (4/4), M2 (4/4) & M3 (2/2) Live RTX 4060 Ti Streaming and Closed-Loop VRAM Recovery",
+      "stage": "M3 (2/2 complete) -> M4",
       "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"]
     }
   ]

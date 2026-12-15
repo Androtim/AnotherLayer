@@ -8,6 +8,7 @@ pub mod d3d12;
 pub mod gpu_va;
 pub mod oracle;
 pub mod vulkan;
+pub mod vulkan_streaming;
 
 pub use allocator::{
     AllocatorConfig, DmaBufferHandle, DmaTransferReceipt, GpuResourceAllocator,
@@ -28,6 +29,10 @@ pub use oracle::{
     ReferenceRhiDevice, ResourceState, ScissorRect, ViewportRect, WindingOrder, ORACLE_TARGET_SIZE,
 };
 pub use vulkan::{enumerate_vulkan_adapters, VulkanAdapterInfo, VulkanDevice};
+pub use vulkan_streaming::{
+    ExternalVulkanPressure, VendorImageAlignmentInfo, VulkanPlacedBlock, VulkanSmallTextureHandle,
+    VulkanStreamingConfig, VulkanStreamingEngine, VulkanStreamingStats,
+};
 
 use rexs_core::{ErrorKind, RexsError};
 

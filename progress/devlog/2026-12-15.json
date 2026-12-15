@@ -1,21 +1,21 @@
 {
   "schema_version": 1,
   "date": "2026-12-15",
-  "title": "Day 1: Clean-Room M0 (5/5), M1 (4/4) & M2 (4/4) Live RTX 4060 Ti Vulkan 1.4 + D3D12 GPU Bring-Up",
-  "plain_title": "Day 1: Foundation, loader & live RTX 4060 Ti graphics bring-up complete (M0 + M1 + M2 4/4)",
-  "stage": "M3 (M2 4/4 Complete)",
+  "title": "Day 1: Clean-Room M0 (5/5), M1 (4/4), M2 (4/4) & M3 (2/2) Live RTX 4060 Ti Vulkan 1.4 Streaming & Closed-Loop VRAM Recovery",
+  "plain_title": "Day 1: Foundation, loader, graphics bring-up & live RTX 4060 Ti VRAM pressure recovery complete (M0–M3)",
+  "stage": "M4 (M3 2/2 Complete)",
   "brand": "ReXS",
-  "summary": "Completed M0 (5/5), M1 (4/4), and all four M2 graphics gates (4/4): lossless 5-domain FlightRecorder (rows_lost == 0), PE32+ base relocations + static TLS + eager .pdata AMD-ISA rewriter across 299,257 functions (M1), sparse 2-level 64 KiB GPU VA page table, 4 KiB small-texture pool, ReferenceRhiDevice oracles, and live hardware Vulkan 1.4.357 + D3D12 SM 6.7 bring-up on NVIDIA GeForce RTX 4060 Ti (8 GiB, LUID f716010000000000) with live VK_EXT_memory_budget & IDXGIAdapter3 budget probes (7181 MiB budget), pixel-exact GPU oracle_clear_color (FNV-1a 0x0ad3189f66eda325) on both APIs, and Vulkan dynamic-rendering clean-room SPIR-V 1.3 oracle_gradient_triangle (SSIM 0.999965).",
-  "plain_summary": "We stood up the clean-room ReXS workspace, completed all loader and console-instruction translation checks, and finished Milestone M2 (4/4) by bringing up both Vulkan and Direct3D 12 on real RTX 4060 Ti hardware—reporting live GPU memory budgets and matching our reference frame checks pixel-for-pixel.",
+  "summary": "Completed M0 (5/5), M1 (4/4), M2 (4/4), and M3 (2/2): live Vulkan 1.4.357 async transfer queue + timeline semaphore streaming (221 async uploads, 6.1 MB), 32 MiB bounded VkDeviceMemory placed reuse (60 hits), 4 KiB small-texture sub-allocator with real vkGetImageMemoryRequirements vendor alignment guard (observed 1024 B -> effective 4096 B, saving 3,686,400 B / 93.75% across 60 textures), 4 MiB HOST_CACHED readback cap (readback_cap_hits=1, 0 stalls), and a 60-tick live RTX 4060 Ti closed-loop VRAM pressure soak under a real 1920 MiB secondary Vulkan DeviceLocal allocation (peak 6127/7181 MiB, min headroom 913 MiB, 14 idle reuse slabs / 28 MiB evicted under pressure, full bidirectional recovery at Tick 47 with 0 OOM/TDR and rows_lost == 0).",
+  "plain_summary": "We stood up the clean-room ReXS workspace, finished the CPU loader and dual-API graphics bring-up, and completed Milestone M3 (2/2) on real RTX 4060 Ti hardware—streaming assets asynchronously, packing small textures tightly, and proving the adaptive VRAM controller trims memory under external GPU load and recovers smoothly when load clears.",
   "highlights": [
     "Completed M0 (5/5): automated clean-room policy, permissive license enforcement, dual-OS CI, and private GitLab backup mirror.",
     "Completed M1 (4/4): bounds-checked PE64 mapper, static TLS, eager .pdata AMD-ISA rewriter (299,257 functions, 0 unhandled #UD traps), and Win64/GDK HLE boot tracer (rows_lost == 0).",
-    "Completed M2-G1..G3: thin GraphicsDevice seam, sparse 48-bit 2-level 64 KiB GPU VA page table, 4 KiB small-texture pool (84.38% alignment waste reduction), fence-gated adaptive reuse, and 3 deterministic ReferenceRhiDevice draw oracles.",
-    "Completed M2-G4 (Live Hardware Bring-Up): dynamic Vulkan 1.4.357 (1.3+ baseline bindless + async transfer queue + timeline semaphores + VK_EXT_memory_budget) and D3D12 (SM 6.7, ResourceBindingTier 3, DXR 1.2, Enhanced Barriers, IDXGIAdapter3 budget) verified on NVIDIA GeForce RTX 4060 Ti (7181 MiB live budget, matching LUID).",
-    "Verified genuine GPU execution & HOST_CACHED readback via rexs-gpu-probe: pixel-exact oracle_clear_color match (FNV-1a 0x0ad3189f66eda325) on both Vulkan and D3D12, plus Vulkan dynamic-rendering clean-room SPIR-V 1.3 oracle_gradient_triangle achieving SSIM 0.999965 vs ReferenceRhiDevice (rows_lost == 0)."
+    "Completed M2 (4/4): thin GraphicsDevice seam, 2-level 64 KiB GPU VA page table, live Vulkan 1.4.357 + D3D12 SM 6.7 bring-up on RTX 4060 Ti (7181 MiB live budget, pixel-exact clear oracle 0x0ad3189f66eda325, gradient triangle SSIM 0.999965).",
+    "Completed M3-G1 (Live Vulkan Streaming & Pools): implemented distinct async transfer queue + VK_SEMAPHORE_TYPE_TIMELINE streaming (221 async uploads), 32 MiB bounded VkDeviceMemory placed reuse pool (60 hits), 4 KiB small-texture pool with real vkGetImageMemoryRequirements vendor guard (1024 B -> 4096 B, 93.75% alignment savings), and 4 MiB HOST_CACHED readback cap.",
+    "Completed M3-G2 (Live 60-Tick RTX 4060 Ti VRAM Pressure Soak): injected 1920 MiB real secondary Vulkan DeviceLocal pressure (peak 6127/7181 MiB, min headroom 913 MiB), automatically evicting 14 idle 2 MiB reuse slabs (28 MiB) + trimming streaming cache before recovering bidirectionally to Nominal at Tick 47 (0 OOM, 0 device-lost, rows_lost == 0)."
   ],
   "plain_next_focus": [
-    "Advance to Milestone M3: async transfer streaming, bounded 32 MiB placed reuse, and live closed-loop VRAM pressure recovery under synthetic external memory load."
+    "Advance to Milestone M4: full command-list/shader coverage, hardware RayQuery + serialized AS storage, and 4K visual parity (SSIM >= 0.990)."
   ],
   "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"],
   "commits": [
@@ -118,9 +118,25 @@
       "title": "M2-G4: Live Vulkan 1.3/1.4 & Windows D3D12 hardware bring-up, budget probes & GPU draw oracles",
       "detail": "Implemented zero-dependency dynamic Vulkan 1.3/1.4 loader/device (vulkan.rs) with clean-room SPIR-V 1.3 oracle shaders and dynamic rendering, plus live Windows DXGI/D3D12 COM vtable backend (d3d12.rs) with BackendUnavailable Linux stub, verified via rexs-gpu-probe on RTX 4060 Ti (pixel-exact clear oracle 0x0ad3189f66eda325 on both APIs, Vulkan triangle SSIM 0.999965, live 7181 MiB budget, rows_lost == 0).",
       "artifact": "progress/traces/m2-live-gpu-bringup.json"
+    },
+    {
+      "subsystem": "RHI",
+      "title": "M3-G1: Live Vulkan async transfer queue streaming, 32 MiB bounded reuse, 4 KiB small-texture pool & 4 MiB HOST_CACHED readback cap",
+      "detail": "Implemented VulkanStreamingEngine (vulkan_streaming.rs) on distinct async transfer queue + VK_SEMAPHORE_TYPE_TIMELINE, ReBAR Upload staging ring (vkCmdCopyBuffer / vkCmdCopyBufferToImage), 32 MiB VkDeviceMemory placed reuse pool gated by vkGetSemaphoreCounterValue, 4 KiB small-texture sub-allocator with vkGetImageMemoryRequirements vendor alignment guard (1024 B observed -> 4096 B effective, 93.75% alignment savings), and 4 MiB per-frame HOST_CACHED readback cap.",
+      "artifact": "crates/rexs-rhi/src/vulkan_streaming.rs"
+    },
+    {
+      "subsystem": "Bench",
+      "title": "M3-G2: Live 60-tick RTX 4060 Ti closed-loop VRAM pressure & bidirectional recovery soak",
+      "detail": "Added rexs-gpu-probe --m3-pressure spawning an independent secondary Vulkan DeviceLocal allocator (1920 MiB load, capped safely below 89% of VK_EXT_memory_budget with >= 913 MiB headroom), triggering AdaptiveVramController (pressure=0.55, clamp=0.81), evicting 14 idle 2 MiB VkDeviceMemory slabs (28 MiB) + trimming streaming cache, and recovering bidirectionally to Nominal at Tick 47 (0 OOM, 0 device-lost, rows_lost == 0).",
+      "artifact": "progress/traces/m3-live-vram-pressure.json"
     }
   ],
   "verified": [
+    {
+      "command": "cargo +1.98.1-x86_64-pc-windows-gnu run -p rexs-rhi --bin rexs-gpu-probe -- --m3-pressure",
+      "result": "PASS on NVIDIA GeForce RTX 4060 Ti (60-tick live VK_EXT_memory_budget soak: peak 6127/7181 MiB, min headroom 913 MiB, 14 reuse slabs evicted, recovery T47, vendor img align 1024 B -> 4096 B, readback_cap_hits=1, rows_lost == 0)"
+    },
     {
       "command": "cargo +1.98.1-x86_64-pc-windows-gnu run -p rexs-rhi --bin rexs-gpu-probe",
       "result": "PASS on NVIDIA GeForce RTX 4060 Ti (Vulkan 1.4.357 + D3D12 SM 6.7 Tier 3 DXR 1.2, pixel-exact clear 0x0ad3189f66eda325, Vulkan triangle SSIM=0.999965, rows_lost == 0)"
@@ -131,11 +147,11 @@
     },
     {
       "command": "cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- devlog-check",
-      "result": "PASS (progress config, milestones, devlog, and live/synthetic trace schemas validated)"
+      "result": "PASS (progress config, milestones, devlog, and M0–M3 live/synthetic trace schemas validated)"
     },
     {
       "command": "cargo +1.98.1-x86_64-pc-windows-gnu test --workspace",
-      "result": "PASS (all workspace unit and M1/M2 integration tests green)"
+      "result": "PASS (all workspace unit and M1/M2/M3 tests green)"
     },
     {
       "command": "cargo +1.98.1-x86_64-pc-windows-gnu clippy --workspace --all-targets -- -D warnings",
@@ -147,9 +163,9 @@
     }
   ],
   "open_blockers": [
-    "M2 hardware bring-up and draw oracles are verified on RTX 4060 Ti; full gameplay FPS, frametime benchmarks, and Linux RX 7900 XTX parity remain Not yet measured until M5."
+    "M2–M3 hardware bring-up, streaming, and live VRAM pressure recovery are verified on RTX 4060 Ti; hardware RayQuery, 4K visual parity, gameplay FPS, and Linux RX 7900 XTX parity remain pending for M4–M5."
   ],
   "next_day_focus": [
-    "Begin Milestone M3: async transfer streaming, bounded 32 MiB placed reuse on live Vulkan/D3D12 heaps, and live closed-loop VRAM pressure recovery tests with 0 OOM/DRED."
+    "Begin Milestone M4: full command-list/shader coverage, hardware RayQuery + serialized AS storage, HDR/VRR swapchain bridge, and 4K visual parity (SSIM >= 0.990)."
   ]
 }

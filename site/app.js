@@ -14,10 +14,14 @@
     milestones: null,
     entries: [],
     trace: null,
+    traceM0: null,
+    traceM3: null,
+    traceSource: "m3",
     flight: null,
     flightM1: null,
     flightM2: null,
-    activeTick: 34,
+    flightM3: null,
+    activeTick: 24,
   };
 
   function el(tag, className, text) {
@@ -203,9 +207,14 @@
         sub: m2?.status === "pass" ? "Done" : m2g.pass > 0 ? `${m2g.pass}/${m2g.total}` : "Next",
       },
       {
-        label: "Shaders",
-        state: combineState([m3, m4]) === "pass" ? "done" : combineState([m3, m4]) === "in_progress" ? "active" : "pending",
-        sub: "M3–M4",
+        label: "Streaming",
+        state: m3?.status === "pass" ? "done" : m3?.status === "in_progress" ? "active" : "pending",
+        sub: m3?.status === "pass" ? "Done" : "M3",
+      },
+      {
+        label: "Ray & 4K",
+        state: m4?.status === "pass" ? "done" : m4?.status === "in_progress" ? "active" : "pending",
+        sub: m4?.status === "pass" ? "Done" : "M4",
       },
       {
         label: "Boot",
@@ -448,15 +457,42 @@
     }
   }
 
+  function selectTraceSource(source) {
+    if (source === "m3" && STATE.traceM3) {
+      STATE.traceSource = "m3";
+      STATE.trace = STATE.traceM3;
+      STATE.activeTick = 24;
+    } else if (STATE.traceM0) {
+      STATE.traceSource = "m0";
+      STATE.trace = STATE.traceM0;
+      STATE.activeTick = 34;
+    }
+    for (const btn of document.querySelectorAll(".trace-toggle-btn")) {
+      const active = btn.dataset.traceSource === STATE.traceSource;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    }
+    renderTelemetryView();
+  }
+
   function renderTelemetryView() {
     const trace = STATE.trace;
     if (!trace) return;
 
+    const isLiveM3 = STATE.traceSource === "m3" && STATE.traceM3;
+    const descEl = document.getElementById("trace-card-desc");
+    if (descEl) {
+      descEl.textContent = isLiveM3
+        ? "Live 60-tick RTX 4060 Ti VK_EXT_memory_budget soak under a real 1.9 GB external Vulkan allocation — trimming idle slabs and recovering automatically."
+        : "Simulates another app or video using 1.6 GB VRAM while playing — the controller adjusts smoothly and recovers automatically.";
+    }
+
     const sum = trace.summary || {};
     const statsWrap = document.getElementById("trace-inline-stats");
     statsWrap.innerHTML = "";
+    const budgetVal = isLiveM3 ? (sum.live_budget_mib || sum.simulated_budget_mib || 0) : (sum.simulated_budget_mib || 0);
     const stats = [
-      ["Simulated Budget", `${Number(sum.simulated_budget_mib || 0).toFixed(0)} MiB`],
+      [isLiveM3 ? "Live GPU Budget" : "Simulated Budget", `${Number(budgetVal).toFixed(0)} MiB`],
       ["Peak Total Used", `${Number(sum.peak_vram_mib || 0).toFixed(0)} MiB`],
       ["Min Headroom", `${Number(sum.min_headroom_mib || 0).toFixed(0)} MiB`],
       ["Full Recovery", sum.recovery_tick !== null && sum.recovery_tick !== undefined ? `Tick ${sum.recovery_tick}` : "—"],
@@ -674,7 +710,8 @@
     );
 
     // X-axis tick labels
-    for (const tick of [0, 20, 40, 60, 80, 100, 119]) {
+    const xTicks = n <= 65 ? [0, 10, 20, 30, 40, 50, n - 1] : [0, 20, 40, 60, 80, 100, n - 1];
+    for (const tick of xTicks) {
       const lbl = sEl("text", {
         x: xOf(tick),
         y: botY0 + botH + 18,
@@ -799,7 +836,8 @@
     if (pill) {
       const m1Lost = Number(STATE.flightM1?.rows_lost || 0);
       const m2Lost = Number(STATE.flightM2?.rows_lost || 0);
-      const totalLost = m1Lost + m2Lost;
+      const m3Lost = Number(STATE.flightM3?.rows_lost || 0);
+      const totalLost = m1Lost + m2Lost + m3Lost;
       pill.textContent = totalLost === 0 ? "0 lost log rows" : `${totalLost} lost rows`;
       pill.className = `pill ${totalLost === 0 ? "pill-pass" : "pill-in_progress"}`;
     }
@@ -808,10 +846,11 @@
     }
 
     const ldr = (STATE.flightM1 || flight).loader || {};
-    const mem = (STATE.flightM2 || flight).memory || {};
+    const mem = (STATE.flightM3 || STATE.flightM2 || flight).memory || {};
     const rhi = (STATE.flightM2 || flight).rhi || {};
     const hle = (STATE.flightM1 || flight).hle || {};
     const checksums = (STATE.flightM2 || flight).hle?.visual_hash_checksums || hle.visual_hash_checksums || [];
+    const m3s = STATE.flightM3?.m3_streaming || null;
 
     const subsystems = [
       {
@@ -826,9 +865,11 @@
       },
       {
         title: "Memory & DMA",
-        badge: "Healthy",
+        badge: m3s ? "Live RTX 4060 Ti" : "Healthy",
         badgeClass: "pill-pass",
-        summary: `Using ${formatBytesMib(mem.vram_usage_bytes)} of ${formatBytesMib(mem.vram_budget_bytes)} budget, with ${mem.small_tex_pool_hits || 0} small-texture pool hits saving ${formatMibCompact(mem.small_tex_saved_alignment_bytes)} (${mem.va_mapped_pages || 0} VA pages mapped).`,
+        summary: m3s
+          ? `Live ${formatBytesMib(mem.vram_budget_bytes)} budget with ${m3s.async_upload_ops} async transfers, ${mem.small_tex_pool_hits || 0} small-texture hits saving ${formatMibCompact(mem.small_tex_saved_alignment_bytes)} (vendor align ${m3s.observed_vendor_alignment_bytes} B -> ${m3s.effective_small_tex_alignment_bytes} B), and ${m3s.reuse_pool_evictions} pressure slab evictions.`
+          : `Using ${formatBytesMib(mem.vram_usage_bytes)} of ${formatBytesMib(mem.vram_budget_bytes)} budget, with ${mem.small_tex_pool_hits || 0} small-texture pool hits saving ${formatMibCompact(mem.small_tex_saved_alignment_bytes)} (${mem.va_mapped_pages || 0} VA pages mapped).`,
         metrics: [
           ["Placed reuse", `${mem.placed_reuse_hits || 0} hits`],
           ["Readback cap hits", `${mem.readback_cap_hits || 0}`],
@@ -1049,6 +1090,11 @@
     window.addEventListener("hashchange", () => {
       switchRoute(window.location.hash);
     });
+    for (const btn of document.querySelectorAll(".trace-toggle-btn")) {
+      btn.addEventListener("click", () => {
+        selectTraceSource(btn.dataset.traceSource);
+      });
+    }
   }
 
   async function init() {
@@ -1056,11 +1102,12 @@
     switchRoute(window.location.hash || "#updates");
 
     try {
-      const [config, milestones, devlogIndex, trace, flightM1, flightM2] = await Promise.all([
+      const [config, milestones, devlogIndex, traceM0, traceM3, flightM1, flightM2] = await Promise.all([
         fetchJson("../progress/config.json"),
         fetchJson("../progress/milestones.json"),
         fetchJson("../progress/devlog/index.json"),
         fetchJson("../progress/traces/m0-adaptive-vram-trace.json"),
+        fetchJson("../progress/traces/m3-live-vram-pressure.json").catch(() => null),
         fetchJson("../progress/traces/m1-loader-isa-telemetry.json").catch(() => null),
         fetchJson("../progress/traces/m2-rhi-oracle-telemetry.json").catch(() => null),
       ]);
@@ -1073,15 +1120,20 @@
       STATE.config = config;
       STATE.milestones = milestones;
       STATE.entries = entryPayloads;
-      STATE.trace = trace;
+      STATE.traceM0 = traceM0;
+      STATE.traceM3 = traceM3;
+      STATE.traceSource = traceM3 ? "m3" : "m0";
+      STATE.trace = traceM3 || traceM0;
+      STATE.activeTick = traceM3 ? 24 : 34;
       STATE.flightM1 = flightM1;
       STATE.flightM2 = flightM2;
-      STATE.flight = flightM2 || flightM1;
+      STATE.flightM3 = traceM3;
+      STATE.flight = traceM3 || flightM2 || flightM1;
 
       applyBranding();
       renderUpdatesView();
       renderRoadmapView();
-      renderTelemetryView();
+      selectTraceSource(STATE.traceSource);
     } catch (err) {
       const banner = document.getElementById("load-error");
       banner.textContent = `Unable to load progress data (${err.message}). Serve D:\\ReXS over HTTP and open /site/.`;

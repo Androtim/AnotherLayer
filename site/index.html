@@ -93,14 +93,20 @@
           <circle cx="12" cy="12" r="10"></circle>
           <path d="M12 16v-4M12 8h.01"></path>
         </svg>
-        <span id="trace-disclaimer-text">Early engineering build — M2 live Vulkan 1.3/1.4 &amp; D3D12 GPU bring-up verified on RTX 4060 Ti; live gameplay FPS benchmarks unlock at M5.</span>
+        <span id="trace-disclaimer-text">Early engineering build — M2 GPU bring-up &amp; M3 live RTX 4060 Ti VRAM pressure recovery verified; live gameplay FPS benchmarks unlock at M5.</span>
       </div>
 
       <article class="card chart-card">
         <div class="card-head">
           <div>
-            <h2 class="card-title">Adaptive VRAM Controller</h2>
-            <p class="card-desc">Simulates another app or video using 1.6 GB VRAM while playing — the controller adjusts smoothly and recovers automatically.</p>
+            <div class="chart-title-row">
+              <h2 class="card-title">Adaptive VRAM Controller</h2>
+              <div class="trace-toggle" role="group" aria-label="Telemetry trace source">
+                <button type="button" class="trace-toggle-btn is-active" data-trace-source="m3" aria-pressed="true">Live RTX 4060 Ti (M3)</button>
+                <button type="button" class="trace-toggle-btn" data-trace-source="m0" aria-pressed="false">Synthetic Harness (M0)</button>
+              </div>
+            </div>
+            <p class="card-desc" id="trace-card-desc">Live 60-tick RTX 4060 Ti VK_EXT_memory_budget soak under a real 1.9 GB external Vulkan allocation — trimming idle slabs and recovering automatically.</p>
           </div>
           <div class="chart-legend">
             <span class="legend-item"><i class="swatch swatch-used"></i>Total Used</span>
@@ -114,7 +120,7 @@
         <div class="inline-stats" id="trace-inline-stats"></div>
 
         <div class="chart-frame">
-          <svg id="vram-trace-svg" viewBox="0 0 920 370" preserveAspectRatio="xMidYMid meet" role="img" aria-label="120-tick adaptive VRAM utilization and pressure chart"></svg>
+          <svg id="vram-trace-svg" viewBox="0 0 920 370" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Adaptive VRAM utilization and pressure chart"></svg>
         </div>
 
         <div class="readout-strip" id="trace-readout"></div>

@@ -116,7 +116,8 @@ body {
   font-size: 15px;
   line-height: 1.6;
   -webkit-font-smoothing: antialiased;
-  overflow-x: hidden;
+  overflow-x: clip;
+  max-width: 100%;
   transition: background-color 0.18s ease, color 0.18s ease;
 }
 
@@ -258,6 +259,8 @@ html[data-theme="dark"] .icon-moon {
   border-radius: 12px;
   box-shadow: var(--shadow-card);
   padding: 24px 28px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 /* Banners */
@@ -272,6 +275,11 @@ html[data-theme="dark"] .icon-moon {
   border-radius: 10px;
   color: var(--text-primary);
   font-size: 14px;
+}
+
+.info-banner > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .info-banner svg {
@@ -926,6 +934,12 @@ html[data-theme="dark"] .icon-moon {
   display: flex;
   flex-direction: column;
   gap: 20px;
+  min-width: 0;
+}
+
+#view-telemetry > * {
+  min-width: 0;
+  max-width: 100%;
 }
 
 #view-telemetry .section-heading {
@@ -945,11 +959,58 @@ html[data-theme="dark"] .icon-moon {
   margin-bottom: 16px;
 }
 
+.card-head > div {
+  min-width: 0;
+  max-width: 100%;
+}
+
 .card-title {
   margin: 0;
   font-size: 18px;
   font-weight: 700;
   letter-spacing: -0.015em;
+}
+
+.chart-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+}
+
+.trace-toggle {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  max-width: 100%;
+  padding: 2px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  gap: 2px;
+}
+
+.trace-toggle-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.trace-toggle-btn:hover {
+  color: var(--text-primary);
+}
+
+.trace-toggle-btn.is-active {
+  background: var(--bg-surface);
+  color: var(--accent-blue);
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.06);
 }
 
 .card-desc {
@@ -1067,6 +1128,7 @@ html[data-theme="dark"] .icon-moon {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
 }
 
 .health-card-head {
@@ -1339,5 +1401,10 @@ html[data-theme="dark"] .icon-moon {
 
   .hardware-right .pill {
     white-space: normal;
+  }
+
+  .trace-toggle-btn {
+    font-size: 11.5px;
+    padding: 4px 8px;
   }
 }

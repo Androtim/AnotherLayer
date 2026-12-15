@@ -8,7 +8,9 @@ use rexs_rhi::{
     build_oracle_clear_color, build_oracle_gradient_triangle, compute_ssim_rgba8, diff_rgba8,
     enumerate_d3d12_adapters, enumerate_vulkan_adapters, AdaptiveBudgetConfig,
     AdaptiveVramController, AllocatorConfig, CommandQueueDesc, CommandQueueKind, D3D12Device,
-    GpuResourceAllocator, GraphicsDevice, ReferenceRhiDevice, VulkanDevice, ORACLE_TARGET_SIZE,
+    ExternalVulkanPressure, GpuResourceAllocator, GraphicsDevice, PressureLevel,
+    ReferenceRhiDevice, VulkanDevice, VulkanPlacedBlock, VulkanStreamingConfig,
+    VulkanStreamingEngine, DEFAULT_REUSE_CACHE_CEILING_BYTES, ORACLE_TARGET_SIZE,
 };
 use std::collections::BTreeMap;
 use std::env;
@@ -16,14 +18,20 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Instant;
 
-fn default_trace_path() -> PathBuf {
+fn default_trace_path(m3_mode: bool) -> PathBuf {
+    let rel = if m3_mode {
+        "progress/traces/m3-live-vram-pressure.json"
+    } else {
+        "progress/traces/m2-live-gpu-bringup.json"
+    };
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     manifest_dir
         .parent()
         .and_then(|p| p.parent())
-        .map(|root| root.join("progress/traces/m2-live-gpu-bringup.json"))
-        .unwrap_or_else(|| PathBuf::from("progress/traces/m2-live-gpu-bringup.json"))
+        .map(|root| root.join(rel))
+        .unwrap_or_else(|| PathBuf::from(rel))
 }
 
 fn format_luid_hex(luid: &[u8; 8]) -> String {
@@ -53,17 +61,22 @@ fn escape_json(s: &str) -> String {
 }
 
 fn main() -> ExitCode {
-    let mut out_path = default_trace_path();
+    let mut custom_out: Option<PathBuf> = None;
+    let mut m3_mode = false;
     let args: Vec<String> = env::args().skip(1).collect();
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
+            "--m3-pressure" | "--m3-vram-stress" => {
+                m3_mode = true;
+                i += 1;
+            }
             "--out" if i + 1 < args.len() => {
-                out_path = PathBuf::from(&args[i + 1]);
+                custom_out = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--help" | "-h" => {
-                println!("Usage: rexs-gpu-probe [--out <path>]");
+                println!("Usage: rexs-gpu-probe [--m3-pressure] [--out <path>]");
                 return ExitCode::SUCCESS;
             }
             other => {
@@ -71,6 +84,11 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+    }
+
+    let out_path = custom_out.unwrap_or_else(|| default_trace_path(m3_mode));
+    if m3_mode {
+        return run_m3_pressure_soak(out_path);
     }
 
     let recorder = FlightRecorder::new(ProvenanceMetadata::new(
@@ -572,6 +590,763 @@ fn main() -> ExitCode {
         out_path.display(),
         snap.rows_lost,
         snap.event_count
+    );
+    ExitCode::SUCCESS
+}
+
+struct M3TickSample {
+    tick: usize,
+    time_ms: f64,
+    frame_ms: f64,
+    budget_mib: f64,
+    rexs_workload_mib: f64,
+    external_load_mib: f64,
+    used_mib: f64,
+    headroom_mib: f64,
+    raw_utilization: f32,
+    smoothed_utilization: f32,
+    pressure_0_1: f32,
+    reported_budget_clamp_ratio: f32,
+    reuse_cap_mib: f64,
+    reuse_cached_mib: f64,
+    reuse_evictions: u64,
+    tier: &'static str,
+}
+
+fn pressure_label(level: PressureLevel) -> &'static str {
+    match level {
+        PressureLevel::Nominal => "Nominal",
+        PressureLevel::Elevated => "Elevated",
+        PressureLevel::Critical => "Critical",
+    }
+}
+
+fn sync_streaming_cache(
+    engine: &mut VulkanStreamingEngine<'_>,
+    slabs: &mut Vec<VulkanPlacedBlock>,
+    target_bytes: u64,
+    slab_bytes: u64,
+    max_slabs_per_tick: usize,
+    payload_chunk: &[u8],
+    recorder: &FlightRecorder,
+) -> Result<(), rexs_core::RexsError> {
+    let target_count = (target_bytes / slab_bytes) as usize;
+    let mut changed = 0usize;
+    while slabs.len() > target_count && changed < max_slabs_per_tick {
+        if let Some(block) = slabs.pop() {
+            engine.destroy_placed_block_now(block, Some(recorder));
+            changed += 1;
+        }
+    }
+    while slabs.len() < target_count && changed < max_slabs_per_tick {
+        let block = engine.acquire_placed_buffer(slab_bytes, Some(recorder))?;
+        let fence = engine.upload_buffer_async(&block, 0, payload_chunk, Some(recorder))?;
+        engine.wait_fence(fence)?;
+        slabs.push(block);
+        changed += 1;
+    }
+    Ok(())
+}
+
+fn run_m3_pressure_soak(out_path: PathBuf) -> ExitCode {
+    let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+        "m3-live-vram-pressure",
+        "ReXS",
+        "m3-live-soak",
+        HostCpuFeatures {
+            sse4_2: true,
+            avx: true,
+            avx2: true,
+            xsave: true,
+            sse4a_supported: false,
+            clzero_supported: false,
+        },
+        false,
+        RunKind::LiveHardware,
+    ));
+
+    let vk_dev = match VulkanDevice::new_best_hardware(Some(&recorder)) {
+        Ok(dev) => dev,
+        Err(err) => {
+            eprintln!("VulkanDevice bring-up failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if !vk_dev.capabilities().supports_baseline_bindless() {
+        eprintln!("Vulkan device does not meet ReXS baseline bindless/sync capabilities");
+        return ExitCode::FAILURE;
+    }
+
+    let d3d_dev = match D3D12Device::new_best_hardware(Some(&recorder)) {
+        Ok(dev) => dev,
+        Err(err) => {
+            eprintln!("D3D12Device bring-up failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut engine = match VulkanStreamingEngine::new(
+        &vk_dev,
+        VulkanStreamingConfig::default(),
+        Some(&recorder),
+    ) {
+        Ok(eng) => eng,
+        Err(err) => {
+            eprintln!("VulkanStreamingEngine init failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let base_budget = match vk_dev.query_memory_budget() {
+        Ok(b) if b.is_valid() => b,
+        Ok(_) => {
+            eprintln!("VK_EXT_memory_budget reported zero budget");
+            return ExitCode::FAILURE;
+        }
+        Err(err) => {
+            eprintln!("VK_EXT_memory_budget query failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut ctrl = match AdaptiveVramController::new(AdaptiveBudgetConfig {
+        ema_alpha: 0.30,
+        enter_elevated_ratio: 0.82,
+        exit_elevated_ratio: 0.74,
+        enter_critical_ratio: 0.92,
+        exit_critical_ratio: 0.85,
+        hysteresis_dwell_frames: 8,
+        min_reported_budget_scale: 0.65,
+    }) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("AdaptiveVramController config invalid: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // Scale-invariant proportional targets (zero hardcoded VRAM capacity cliffs).
+    let slab_bytes: u64 = 64 * 1024 * 1024;
+    let base_streaming_target =
+        (((base_budget.budget_bytes as f64) * 0.60) as u64 / slab_bytes).max(4) * slab_bytes;
+    let external_target_bytes =
+        (((base_budget.budget_bytes as f64) * 0.27) as u64 / slab_bytes).max(2) * slab_bytes;
+    let external_step_bytes: u64 = 256 * 1024 * 1024;
+    let min_safe_headroom_bytes: u64 = 800 * 1024 * 1024;
+    let max_safe_total_util = 0.885f64;
+
+    let upload_chunk = vec![0x5Au8; 64 * 1024];
+    let small_tex_pixels = vec![0x7Fu8; 32 * 32 * 4];
+    let mut streaming_slabs: Vec<VulkanPlacedBlock> = Vec::new();
+    let mut small_tex_ring: Vec<u64> = Vec::new();
+
+    // Pre-populate 32 MiB bounded reuse pool (16 x 2 MiB real VkDeviceMemory slabs)
+    let reuse_block_bytes: u64 = 2 * 1024 * 1024;
+    let mut warmup_blocks = Vec::with_capacity(16);
+    for _ in 0..16 {
+        let blk = match engine.acquire_placed_buffer(reuse_block_bytes, Some(&recorder)) {
+            Ok(b) => b,
+            Err(err) => {
+                eprintln!("Reuse pool warmup failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let fence =
+            match engine.upload_buffer_async(&blk, 0, &upload_chunk[..4096], Some(&recorder)) {
+                Ok(f) => f,
+                Err(err) => {
+                    eprintln!("Reuse warmup async upload failed: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+        warmup_blocks.push((blk, fence));
+    }
+    for (blk, fence) in warmup_blocks {
+        if let Err(err) = engine.wait_fence(fence) {
+            eprintln!("Fence wait failed: {err}");
+            return ExitCode::FAILURE;
+        }
+        if let Err(err) = engine.retire_placed_buffer(blk, fence, Some(&recorder)) {
+            eprintln!("Retire warmup block failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    // Populate initial streaming cache before tick 0 so Phase 1 starts at steady-state load.
+    if let Err(err) = sync_streaming_cache(
+        &mut engine,
+        &mut streaming_slabs,
+        base_streaming_target,
+        slab_bytes,
+        128,
+        &upload_chunk,
+        &recorder,
+    ) {
+        eprintln!("Initial streaming cache warmup failed: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    let mut external_pressure: Option<ExternalVulkanPressure> = None;
+    let mut samples = Vec::with_capacity(60);
+    let soak_start = Instant::now();
+    let mut entered_pressure = false;
+    let mut recovery_tick: Option<usize> = None;
+    let mut peak_used_mib = 0.0f64;
+    let mut peak_external_mib = 0.0f64;
+    let mut min_headroom_mib = f64::MAX;
+    let mut peak_pressure = 0.0f32;
+    let mut peak_d3d_used_bytes = 0u64;
+
+    let vendor_align = engine.vendor_image_alignment();
+    println!(
+        "[m3] `{}` live budget={} MiB | base_streaming={} MiB | vendor_img_align={} B (effective={} B) | distinct_async_xfer={}",
+        vk_dev.adapter_info().device_name,
+        base_budget.budget_bytes / (1024 * 1024),
+        base_streaming_target / (1024 * 1024),
+        vendor_align.observed_alignment_bytes,
+        vendor_align.effective_alignment_bytes,
+        vk_dev.has_distinct_async_transfer_queue()
+    );
+
+    for tick in 0..60usize {
+        let tick_start = Instant::now();
+        engine.begin_frame();
+
+        // Phase transitions
+        if tick == 15 {
+            match ExternalVulkanPressure::open_best_hardware() {
+                Ok(ext) => external_pressure = Some(ext),
+                Err(err) => {
+                    eprintln!("ExternalVulkanPressure open failed: {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else if tick == 40 {
+            if let Some(ext) = external_pressure.as_mut() {
+                ext.release_all();
+            }
+            external_pressure = None;
+        }
+
+        if (15..40).contains(&tick) {
+            if let Some(ext) = external_pressure.as_mut() {
+                if let Err(err) = ext.step_toward_safe(
+                    external_target_bytes,
+                    external_step_bytes,
+                    max_safe_total_util,
+                    min_safe_headroom_bytes,
+                    &|| vk_dev.query_memory_budget(),
+                ) {
+                    eprintln!("External pressure step failed: {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+
+        // Steady async transfer streaming & 4 KiB small-texture pool cycling each tick
+        let cycle_blk = match engine.acquire_placed_buffer(reuse_block_bytes, Some(&recorder)) {
+            Ok(b) => b,
+            Err(err) => {
+                eprintln!("Tick {tick} acquire_placed_buffer failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let mut cycle_pattern = vec![0u8; 4096];
+        for (idx, b) in cycle_pattern.iter_mut().enumerate() {
+            *b = ((tick + idx) & 0xFF) as u8;
+        }
+        let upload_fence =
+            match engine.upload_buffer_async(&cycle_blk, 0, &cycle_pattern, Some(&recorder)) {
+                Ok(f) => f,
+                Err(err) => {
+                    eprintln!("Tick {tick} async upload failed: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+
+        let (small_tex, tex_fence) =
+            match engine.alloc_and_upload_small_texture(32, 32, &small_tex_pixels, Some(&recorder))
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("Tick {tick} small texture upload failed: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+        small_tex_ring.push(small_tex.id);
+        if small_tex_ring.len() > 8 {
+            let old_id = small_tex_ring.remove(0);
+            if let Err(err) = engine.free_small_texture(old_id, Some(&recorder)) {
+                eprintln!("Tick {tick} free_small_texture failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+
+        if let Err(err) = engine.wait_fence(upload_fence.max(tex_fence)) {
+            eprintln!("Tick {tick} timeline wait failed: {err}");
+            return ExitCode::FAILURE;
+        }
+
+        // Verify HOST_CACHED readback integrity and 4 MiB per-frame cap enforcement
+        if tick % 10 == 0 {
+            match engine.readback_buffer_capped(&cycle_blk, 0, 4096, Some(&recorder)) {
+                Ok(rb) if rb == cycle_pattern => {}
+                Ok(_) => {
+                    eprintln!("Tick {tick} HOST_CACHED readback payload mismatch");
+                    return ExitCode::FAILURE;
+                }
+                Err(err) => {
+                    eprintln!("Tick {tick} HOST_CACHED readback failed: {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        if tick == 5 {
+            let oversized = match engine.acquire_placed_buffer(5 * 1024 * 1024, Some(&recorder)) {
+                Ok(b) => b,
+                Err(err) => {
+                    eprintln!("Tick {tick} oversized block alloc failed: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let cap_err = engine
+                .readback_buffer_capped(&oversized, 0, 5 * 1024 * 1024, Some(&recorder))
+                .expect_err("5 MiB readback must hit 4 MiB cap");
+            if cap_err.kind() != rexs_core::ErrorKind::BudgetExhausted {
+                eprintln!("Unexpected readback cap error: {cap_err}");
+                return ExitCode::FAILURE;
+            }
+            engine.destroy_placed_block_now(oversized, Some(&recorder));
+        }
+
+        if let Err(err) = engine.retire_placed_buffer(cycle_blk, upload_fence, Some(&recorder)) {
+            eprintln!("Tick {tick} retire_placed_buffer failed: {err}");
+            return ExitCode::FAILURE;
+        }
+
+        // Poll live VK_EXT_memory_budget & drive closed-loop AdaptiveVramController
+        let live_budget = match vk_dev.query_memory_budget() {
+            Ok(b) => b,
+            Err(err) => {
+                eprintln!("Tick {tick} query_memory_budget failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Ok((_, d3d_used, _, _)) = d3d_dev.query_video_memory_details() {
+            peak_d3d_used_bytes = peak_d3d_used_bytes.max(d3d_used);
+        }
+
+        let actuators = match ctrl.update(&live_budget) {
+            Ok(a) => a,
+            Err(err) => {
+                eprintln!("Tick {tick} AdaptiveVramController update failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+
+        recorder.record_vram_budget_sample(
+            live_budget.budget_bytes,
+            live_budget.used_bytes,
+            f64::from(actuators.throttle_factor),
+            f64::from(actuators.reported_budget_clamp_ratio),
+        );
+
+        if let Err(err) = engine.apply_adaptive_actuators(&actuators, &live_budget, Some(&recorder))
+        {
+            eprintln!("Tick {tick} apply_adaptive_actuators failed: {err}");
+            return ExitCode::FAILURE;
+        }
+
+        // Smoothly scale streaming cache footprint by reported_budget_clamp_ratio
+        let desired_streaming = (((base_streaming_target as f64)
+            * f64::from(actuators.reported_budget_clamp_ratio))
+            as u64
+            / slab_bytes)
+            .max(4)
+            * slab_bytes;
+        let max_step = if tick >= 40 { 8 } else { 4 };
+        if let Err(err) = sync_streaming_cache(
+            &mut engine,
+            &mut streaming_slabs,
+            desired_streaming,
+            slab_bytes,
+            max_step,
+            &upload_chunk,
+            &recorder,
+        ) {
+            eprintln!("Tick {tick} sync_streaming_cache failed: {err}");
+            return ExitCode::FAILURE;
+        }
+
+        // Sample post-actuation live budget for accurate tick telemetry
+        let post_budget = vk_dev.query_memory_budget().unwrap_or(live_budget);
+        let ext_bytes = external_pressure
+            .as_ref()
+            .map_or(0, ExternalVulkanPressure::allocated_bytes);
+        let rexs_bytes = post_budget.used_bytes.saturating_sub(ext_bytes);
+
+        let budget_mib = post_budget.budget_bytes as f64 / (1024.0 * 1024.0);
+        let used_mib = post_budget.used_bytes as f64 / (1024.0 * 1024.0);
+        let ext_mib = ext_bytes as f64 / (1024.0 * 1024.0);
+        let rexs_mib = rexs_bytes as f64 / (1024.0 * 1024.0);
+        let headroom_mib = post_budget.headroom_bytes() as f64 / (1024.0 * 1024.0);
+
+        peak_used_mib = peak_used_mib.max(used_mib);
+        peak_external_mib = peak_external_mib.max(ext_mib);
+        min_headroom_mib = min_headroom_mib.min(headroom_mib);
+        peak_pressure = peak_pressure.max(actuators.throttle_factor);
+
+        if actuators.pressure_level != PressureLevel::Nominal {
+            entered_pressure = true;
+        } else if entered_pressure && tick >= 40 && recovery_tick.is_none() {
+            recovery_tick = Some(tick);
+        }
+
+        let tick_us = tick_start.elapsed().as_micros().max(1) as u64;
+        let frame_ms = (tick_us as f64 / 1000.0).max(0.05);
+        recorder.record_frame_sample(frame_ms, tick_us, tick_us, 2, 0);
+
+        let stats = engine.stats();
+        let time_ms = soak_start.elapsed().as_secs_f64() * 1000.0;
+        if tick % 10 == 0
+            || tick == 15
+            || tick == 25
+            || tick == 39
+            || tick == 40
+            || recovery_tick == Some(tick)
+            || tick == 59
+        {
+            println!(
+                "  [T{tick:02}] {:?} used={:.0}/{:.0} MiB ext={:.0} MiB headroom={:.0} MiB pressure={:.2} clamp={:.2} reuse_cap={:.1} MiB cached={:.1} MiB evict={}",
+                actuators.pressure_level,
+                used_mib,
+                budget_mib,
+                ext_mib,
+                headroom_mib,
+                actuators.throttle_factor,
+                actuators.reported_budget_clamp_ratio,
+                stats.reuse_pool_cap_bytes as f64 / (1024.0 * 1024.0),
+                stats.reuse_pool_cached_bytes as f64 / (1024.0 * 1024.0),
+                stats.reuse_pool_evictions
+            );
+        }
+
+        samples.push(M3TickSample {
+            tick,
+            time_ms,
+            frame_ms,
+            budget_mib,
+            rexs_workload_mib: rexs_mib,
+            external_load_mib: ext_mib,
+            used_mib,
+            headroom_mib,
+            raw_utilization: post_budget.utilization_ratio(),
+            smoothed_utilization: actuators.smoothed_utilization,
+            pressure_0_1: actuators.throttle_factor,
+            reported_budget_clamp_ratio: actuators.reported_budget_clamp_ratio,
+            reuse_cap_mib: stats.reuse_pool_cap_bytes as f64 / (1024.0 * 1024.0),
+            reuse_cached_mib: stats.reuse_pool_cached_bytes as f64 / (1024.0 * 1024.0),
+            reuse_evictions: stats.reuse_pool_evictions,
+            tier: pressure_label(actuators.pressure_level),
+        });
+    }
+
+    // Snapshot final streaming stats before freeing test working set
+    let final_stats = engine.stats();
+    for id in small_tex_ring.drain(..) {
+        let _ = engine.free_small_texture(id, Some(&recorder));
+    }
+    for blk in streaming_slabs.drain(..) {
+        engine.destroy_placed_block_now(blk, Some(&recorder));
+    }
+    drop(external_pressure);
+    drop(engine);
+
+    let last = samples.last().expect("60 samples recorded");
+    if !entered_pressure || recovery_tick.is_none() {
+        eprintln!(
+            "FAIL: M3 soak did not observe both pressure escalation (entered={entered_pressure}) and recovery ({recovery_tick:?})"
+        );
+        return ExitCode::FAILURE;
+    }
+    if final_stats.reuse_pool_evictions == 0
+        || final_stats.readback_cap_hits == 0
+        || final_stats.reuse_pool_cap_bytes != DEFAULT_REUSE_CACHE_CEILING_BYTES
+    {
+        eprintln!(
+            "FAIL: M3 soak invariants not met (evictions={}, rb_cap_hits={}, final_reuse_cap={})",
+            final_stats.reuse_pool_evictions,
+            final_stats.readback_cap_hits,
+            final_stats.reuse_pool_cap_bytes
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let snap = recorder.snapshot(64);
+    assert!(
+        snap.is_lossless(),
+        "FlightRecorder must have rows_lost == 0"
+    );
+
+    let base_json = snap.to_summary_json();
+    let without_brace = base_json
+        .trim_end()
+        .strip_suffix('}')
+        .expect("TelemetrySnapshot ends with brace")
+        .trim_end();
+
+    let vk_info = vk_dev.adapter_info();
+    let d3d_info = d3d_dev.adapter_info();
+    let d3d_caps = d3d_dev.capabilities().d3d12.expect("d3d12 caps");
+    let (d3d_budget_b, d3d_usage_b, _, _) =
+        d3d_dev.query_video_memory_details().unwrap_or((0, 0, 0, 0));
+
+    let mut full_json = String::with_capacity(base_json.len() + 16384);
+    full_json.push_str(without_brace);
+    full_json.push_str(",\n");
+    full_json.push_str("  \"trace_id\": \"m3-live-vram-pressure\",\n");
+    full_json.push_str("  \"ticks\": 60,\n");
+    full_json.push_str("  \"summary\": {\n");
+    let _ = writeln!(
+        full_json,
+        "    \"simulated_budget_mib\": {:.2},",
+        last.budget_mib
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"live_budget_mib\": {:.2},",
+        last.budget_mib
+    );
+    let _ = writeln!(full_json, "    \"peak_vram_mib\": {:.2},", peak_used_mib);
+    let _ = writeln!(
+        full_json,
+        "    \"peak_external_load_mib\": {:.2},",
+        peak_external_mib
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"min_headroom_mib\": {:.2},",
+        min_headroom_mib
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"peak_pressure_0_1\": {:.4},",
+        peak_pressure
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"recovery_tick\": {},",
+        recovery_tick.unwrap_or(59)
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"final_reuse_cap_mib\": {:.2}",
+        last.reuse_cap_mib
+    );
+    full_json.push_str("  },\n");
+
+    full_json.push_str("  \"m3_streaming\": {\n");
+    let _ = writeln!(
+        full_json,
+        "    \"distinct_async_transfer_queue\": {},",
+        final_stats.has_distinct_async_transfer_queue
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"timeline_fence_completed\": {},",
+        final_stats.timeline_fence_completed
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"upload_ring_rebar\": {},",
+        final_stats.upload_ring_rebar
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"readback_is_host_cached\": {},",
+        final_stats.readback_is_host_cached
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"async_upload_ops\": {},",
+        final_stats.async_upload_ops
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"async_upload_bytes\": {},",
+        final_stats.async_upload_bytes
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"small_tex_count\": {},",
+        final_stats.small_tex_count
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"small_tex_saved_alignment_bytes\": {},",
+        final_stats.small_tex_saved_alignment_bytes
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"observed_vendor_alignment_bytes\": {},",
+        final_stats.observed_vendor_alignment_bytes
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"effective_small_tex_alignment_bytes\": {},",
+        final_stats.effective_small_tex_alignment_bytes
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"reuse_pool_base_cap_bytes\": {},",
+        DEFAULT_REUSE_CACHE_CEILING_BYTES
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"reuse_pool_hits\": {},",
+        final_stats.reuse_pool_hits
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"reuse_pool_misses\": {},",
+        final_stats.reuse_pool_misses
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"reuse_pool_evictions\": {},",
+        final_stats.reuse_pool_evictions
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"readback_bytes_total\": {},",
+        final_stats.readback_bytes_total
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"readback_cap_hits\": {},",
+        final_stats.readback_cap_hits
+    );
+    let _ = writeln!(full_json, "    \"oom_errors\": 0,");
+    let _ = writeln!(full_json, "    \"device_lost_errors\": 0");
+    full_json.push_str("  },\n");
+
+    full_json.push_str("  \"hardware_probe\": {\n");
+    full_json.push_str("    \"vulkan\": {\n");
+    let _ = writeln!(
+        full_json,
+        "      \"device_name\": \"{}\",",
+        escape_json(&vk_info.device_name)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"vendor_id\": \"0x{:04x}\",",
+        vk_info.vendor_id
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"device_id\": \"0x{:04x}\",",
+        vk_info.device_id
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"api_version\": \"{}\",",
+        vk_info.api_version_string()
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"luid_hex\": \"{}\",",
+        format_luid_hex(&vk_info.adapter_luid)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"memory_budget_bytes\": {},",
+        base_budget.budget_bytes
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"peak_memory_used_bytes\": {}",
+        (peak_used_mib * 1024.0 * 1024.0) as u64
+    );
+    full_json.push_str("    },\n");
+    full_json.push_str("    \"d3d12\": {\n");
+    let _ = writeln!(
+        full_json,
+        "      \"device_name\": \"{}\",",
+        escape_json(&d3d_info.description)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"luid_hex\": \"{}\",",
+        format_luid_hex(&d3d_dev.capabilities().adapter_luid)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"shader_model\": \"{}.{}\",",
+        d3d_caps.shader_model_major, d3d_caps.shader_model_minor
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"memory_budget_bytes\": {},",
+        d3d_budget_b
+    );
+    let _ = writeln!(full_json, "      \"memory_used_bytes\": {},", d3d_usage_b);
+    let _ = writeln!(
+        full_json,
+        "      \"peak_memory_used_bytes\": {}",
+        peak_d3d_used_bytes
+    );
+    full_json.push_str("    }\n");
+    full_json.push_str("  },\n");
+
+    full_json.push_str("  \"samples\": [\n");
+    for (idx, s) in samples.iter().enumerate() {
+        let comma = if idx + 1 < samples.len() { "," } else { "" };
+        let _ = writeln!(
+            full_json,
+            "    {{\"tick\":{},\"time_ms\":{:.2},\"frame_ms\":{:.3},\"budget_mib\":{:.2},\"rexs_workload_mib\":{:.2},\"external_load_mib\":{:.2},\"used_mib\":{:.2},\"headroom_mib\":{:.2},\"raw_utilization\":{:.4},\"smoothed_utilization\":{:.4},\"pressure_0_1\":{:.4},\"reported_budget_clamp_ratio\":{:.4},\"reuse_cap_mib\":{:.2},\"reuse_cached_mib\":{:.2},\"reuse_evictions\":{},\"tier\":\"{}\"}}{}",
+            s.tick,
+            s.time_ms,
+            s.frame_ms,
+            s.budget_mib,
+            s.rexs_workload_mib,
+            s.external_load_mib,
+            s.used_mib,
+            s.headroom_mib,
+            s.raw_utilization,
+            s.smoothed_utilization,
+            s.pressure_0_1,
+            s.reported_budget_clamp_ratio,
+            s.reuse_cap_mib,
+            s.reuse_cached_mib,
+            s.reuse_evictions,
+            s.tier,
+            comma
+        );
+    }
+    full_json.push_str("  ]\n");
+    full_json.push_str("}\n");
+
+    if let Some(parent) = out_path.parent() {
+        if let Err(err) = fs::create_dir_all(parent) {
+            eprintln!("Failed to create trace directory: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Err(err) = fs::write(&out_path, &full_json) {
+        eprintln!("Failed to write {}: {err}", out_path.display());
+        return ExitCode::FAILURE;
+    }
+
+    println!(
+        "[m3] PASS wrote live 60-tick trace to {} (rows_lost={}, peak={:.0}/{:.0} MiB, min_headroom={:.0} MiB, evictions={}, recovery=T{}, vendor_align={} B)",
+        out_path.display(),
+        snap.rows_lost,
+        peak_used_mib,
+        last.budget_mib,
+        min_headroom_mib,
+        final_stats.reuse_pool_evictions,
+        recovery_tick.unwrap_or(59),
+        final_stats.observed_vendor_alignment_bytes
     );
     ExitCode::SUCCESS
 }

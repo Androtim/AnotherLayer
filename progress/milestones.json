@@ -129,7 +129,7 @@
       "id": "M3",
       "title": "Streaming, Memory Reuse & Closed-Loop VRAM Stability",
       "target_brand": "ReXS",
-      "status": "in_progress",
+      "status": "pass",
       "plain_description": "Add smooth background asset streaming and smart VRAM budgeting so frame rates stay steady even when other apps use GPU memory.",
       "summary": "Async transfer streaming, bounded placed reuse, 4 KiB small-texture pools, and live closed-loop VRAM pressure recovery.",
       "exit_criteria": "Async transfer streaming, 32 MiB bounded placed reuse, 4 KiB small-texture pool (with vendor alignment guard), 4 MiB readback cap, and live closed-loop VRAM pressure recovery passing synthetic thrash/pressure tests with 0 OOM/DRED.",
@@ -137,16 +137,16 @@
         {
           "id": "M3-G1",
           "label": "Bounded Placed Reuse & Directional Pool Ownership",
-          "status": "pending",
+          "status": "pass",
           "acceptance_criteria": "32 MiB bounded placed reuse, 4 KiB small-texture pool with vendor alignment guard, and 4 MiB readback cap strictly in HOST_CACHED RAM.",
-          "evidence": "Not yet implemented."
+          "evidence": "Implemented in crates/rexs-rhi/src/vulkan_streaming.rs: distinct async transfer queue + timeline semaphore (227 completed), ReBAR Upload staging ring (221 async copies, 6,127,616 B), 32 MiB VkDeviceMemory placed reuse pool (60 hits), 4 KiB small-texture pool with vkGetImageMemoryRequirements vendor alignment guard (observed 1024 B -> effective 4096 B, saving 3,686,400 B / 93.75% across 60 textures), and 4 MiB HOST_CACHED readback cap (readback_cap_hits=1, 0 stalls)."
         },
         {
           "id": "M3-G2",
           "label": "Live Closed-Loop VRAM Pressure Recovery",
-          "status": "pending",
+          "status": "pass",
           "acceptance_criteria": "Live DXGI/VK_EXT_memory_budget feedback passes dynamic external-load pressure tests with bidirectional recovery and 0 OOM/DRED.",
-          "evidence": "Synthetic controller verified at M0; live GPU allocator integration pending."
+          "evidence": "Verified via rexs-gpu-probe --m3-pressure (60-tick live RTX 4060 Ti soak): live VK_EXT_memory_budget (7181 MiB) + secondary external Vulkan DeviceLocal pressure (1920 MiB, peak 6127 MiB, min headroom 913 MiB) drove AdaptiveVramController (pressure=0.55, clamp=0.81), evicting 14 idle 2 MiB VkDeviceMemory reuse slabs (28 MiB) and trimming streaming cache before recovering bidirectionally at T47 to Nominal (32 MiB reuse cap, 0 OOM, 0 VK_ERROR_DEVICE_LOST, rows_lost == 0)."
         }
       ]
     },
@@ -154,7 +154,7 @@
       "id": "M4",
       "title": "Full Fidelity & Hardware Ray Tracing",
       "target_brand": "ReXS",
-      "status": "pending",
+      "status": "in_progress",
       "plain_description": "Turn on full shader coverage, hardware ray tracing, HDR/VRR display support, and verify crisp 4K visual fidelity.",
       "summary": "Full command-list/shader coverage, inline RayQuery lowering, HDR/VRR swapchain bridge, and 4K visual parity.",
       "exit_criteria": "Full command-list/shader coverage, hardware RayQuery lowering + serialized AS storage, HDR/VRR swapchain bridge, and deterministic 4K visual parity (SSIM >= 0.990) with RT OFF & RT ON.",

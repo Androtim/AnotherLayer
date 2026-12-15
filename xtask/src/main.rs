@@ -460,6 +460,24 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
         );
     }
 
+    if let Some(val) = load_json(
+        root,
+        "progress/traces/m3-live-vram-pressure.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_live_hardware_trace(
+            &val,
+            "progress/traces/m3-live-vram-pressure.json",
+            &mut violations,
+        );
+        validate_m3_pressure_trace(
+            &val,
+            "progress/traces/m3-live-vram-pressure.json",
+            &mut violations,
+        );
+    }
+
     if violations.is_empty() {
         Ok(checked)
     } else {
@@ -856,6 +874,32 @@ fn validate_flight_trace_with_source(
                 detail: format!("flight trace missing `{domain}` object"),
             });
         }
+    }
+}
+
+fn validate_m3_pressure_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
+    let Some(obj) = val.as_obj() else {
+        return;
+    };
+    if obj.get("m3_streaming").and_then(JsonVal::as_obj).is_none() {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M3 live pressure trace missing `m3_streaming` object".to_owned(),
+        });
+    }
+    match obj.get("samples").and_then(JsonVal::as_arr) {
+        Some(samples) if samples.len() == 60 => {}
+        Some(samples) => violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: format!("expected 60 M3 samples, found {}", samples.len()),
+        }),
+        None => violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M3 live pressure trace missing `samples` array".to_owned(),
+        }),
     }
 }
 
