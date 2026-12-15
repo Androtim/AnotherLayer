@@ -33,6 +33,7 @@
 - [Entry #16 — 2026-12-15: Stage 5 (`M4`) Core Backends — `WASAPI` Live Audio Sink, Win32 `XInput` Poller, Studio BT.709 `NV12`/`YUV420p` Decoder, Kernel Sync/Timers, Sandboxed Storage & `32 GB` Soak Warmup Fix (`M4-G1`/`M4-G2`, Block I)](#entry-16--2026-12-15-stage-5-m4-core-backends--wasapi-live-audio-sink-win32-xinput-poller-studio-bt709-nv12yuv420p-decoder-kernel-synctimers-sandboxed-storage--32-gb-soak-warmup-fix-m4-g1m4-g2-block-i)
 - [Entry #17 — 2026-12-15: Stage 7 (`M6`) First-Boot Bring-Up — Full Multi-Threaded 60-Frame All-8-Crates Boot Harness (`rexs-m6-boot`, Block J)](#entry-17--2026-12-15-stage-7-m6-first-boot-bring-up--full-multi-threaded-60-frame-all-8-crates-boot-harness-rexs-m6-boot-block-j)
 - [Entry #18 — 2026-12-15: Stage 7 (`M6`) Graphics & Shader Readiness — Deferred MRT G-Buffer, Extended RDNA2 Ops & Dynamic Vertex Ring (`--m6-mrt-deferred`, Block K)](#entry-18--2026-12-15-stage-7-m6-graphics--shader-readiness--deferred-mrt-g-buffer-extended-rdna2-ops--dynamic-vertex-ring---m6-mrt-deferred-block-k)
+- [Entry #19 — 2026-12-15: Stage 7 (`M6`) Multi-Queue Async Compute Overlap, Dynamic Mip-Chain VRAM Streaming & 120-Second Continuous Endurance Run (`--m6-async-endurance`, Block L)](#entry-19--2026-12-15-stage-7-m6-multi-queue-async-compute-overlap-dynamic-mip-chain-vram-streaming--120-second-continuous-endurance-run---m6-async-endurance-block-l)
 - [Specifications, Citations & Credits](#specifications-citations--credits)
 
 ---
@@ -1236,6 +1237,70 @@ Authored from scratch against the public AMD RDNA 2 (`GFX10.3`) ISA specificatio
 
 ---
 
+## Entry #19 — 2026-12-15: Stage 7 (`M6`) Multi-Queue Async Compute Overlap, Dynamic Mip-Chain VRAM Streaming & 120-Second Continuous Endurance Run (`--m6-async-endurance`, Block L)
+
+### Plain-English Overview: Why Async Compute Overlap & Dynamic Texture Mip Streaming Matter
+Modern GPUs are not single-lane roads—they contain separate hardware engines that can work at the exact same time:
+1. **Multi-Queue Async Compute + Graphics Overlap:** While the Graphics Queue is busy drawing 3D triangles and lighting pixels for frame `N`, a dedicated **Async Compute Queue** can already start preparing visibility and simulation data for frame `N + 1`. Instead of stopping the CPU between every step, lightweight GPU timeline counters (`VK_KHR_timeline_semaphore`) let both hardware queues hand off work directly on the GPU up to `3` frames deep.
+2. **Closed-Loop Dynamic Mip-Chain Texture Streaming (`MipStreamManager`):** High-resolution textures store a pyramid of detail levels (`mip0` sharpest down to `mip3` smallest), where `mip0` alone uses **75% of a texture's video memory**. When another app opens on the system and squeezes free VRAM, our streamer automatically drops top `mip0`/`mip1` levels on lower-priority textures first to free real GPU memory—and once that external load closes, smoothly restores crisp `mip0` detail across every texture without stuttering or oscillating.
+
+Entry #19 implements both subsystems from scratch in pure Rust + Vulkan 1.4 (`crates/rexs-rhi/src/async_compute.rs` and `crates/rexs-rhi/src/mip_streamer.rs`) and proves them together in a real **120-second (2-minute) continuous 60 Hz Vulkan endurance run** (`rexs-gpu-probe --m6-async-endurance`, Windows + Linux compatible) on our RTX 4060 Ti.
+
+### 19.1 Multi-Queue Async Compute + `VK_KHR_timeline_semaphore` Architecture (`crates/rexs-rhi/src/async_compute.rs`)
+- **Hardware Queue Topology Selection (`select_async_compute_queue`):** Inspects all Vulkan `VkQueueFamilyProperties` and selects:
+  1. `DedicatedFamily`: a separate queue family advertising `VK_QUEUE_COMPUTE_BIT` (`0x2`) without `VK_QUEUE_GRAPHICS_BIT` (`0x1`)—on our RTX 4060 Ti, **Queue Family `2`** (`graphics_qf = 0`, `async_compute_qf = 2`).
+  2. `SecondaryInGraphicsFamily`: cleanly falls back to `queue_index = 1` inside the graphics+compute family if no dedicated compute family exists.
+  3. `SharedGraphicsQueue`: cleanly falls back to `(graphics_qf, 0)` on single-queue GPUs.
+- **3-Deep Pipelined Cross-Queue Timeline (`TimelineDependencyTracker` + `AsyncComputeEnduranceEngine`):**
+  - Two `VK_KHR_timeline_semaphore` counters (`compute_timeline`, `graphics_timeline`) coordinate `ASYNC_FRAMES_IN_FLIGHT = 3` per-slot command buffers and `VK_SHARING_MODE_CONCURRENT` visibility/atomic buffers (`[graphics_qf, compute_qf]`).
+  - For frame `f` (timeline value `v = f + 1`, slot `f % 3`):
+    - **Async Compute Queue** waits on `graphics_timeline >= v - 3` (when `f >= 3`) at `VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT`, runs the compiled RDNA2 compute visibility shader (`s_load_dwordx8` + `v_med3_f32` + `buffer_atomic_add`), and signals `compute_timeline = v`.
+    - **Graphics Queue** waits on `compute_timeline >= v` at `VERTEX_INPUT | FRAGMENT_SHADER`, streams animated `VertexMrt3d` frames via the 3-slot `VertexStreamRing`, renders `1280×720` MRT Deferred G-Buffer (`RT0 RGBA8` + `RT1 RGBA16F` + `D32_SFLOAT`) + 2-Light PBR Lighting, and signals `graphics_timeline = v`.
+
+### 19.2 Closed-Loop Dynamic Mip-Chain VRAM Streamer (`crates/rexs-rhi/src/mip_streamer.rs`)
+- **`MipStreamManager` + `VulkanMipStreamPool` (`16` textures × `1024×1024` RGBA8 × `mip0..mip3` = `85.00 MiB` full footprint):**
+  - Driven directly by `AdaptiveVramController`'s live `BudgetActuators` (`pressure_level`, `throttle_factor`) polled from `VK_EXT_memory_budget` (`Nominal`: `target_min_mip = 0`; `Elevated`: `1` or `2` by priority tier; `Critical`: `2`/`3`).
+  - **Hysteresis & Pacing Guards:** Demotions act promptly (`max_demotions_per_step = 4`, lowest priority first) to free real `DEVICE_LOCAL` `VkDeviceMemory`, while promotions back to `mip0` require `PressureLevel::Nominal`, an `8`-tick dwell window (`promotion_dwell_frames`), and `max_promotions_per_step = 2` (highest priority first) so borderline VRAM jitter never causes texture ping-pong.
+
+<svg viewBox="0 0 820 226" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Stage 7 M6 Multi-Queue Async Compute and Dynamic Mip-Chain Endurance Architecture">
+  <rect x="0" y="0" width="820" height="226" rx="8" fill="#fff" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="18" y="22" font-family="sans-serif" font-size="12" font-weight="700" fill="#0f172a">Stage 7 (M6): Multi-Queue Async Compute Timeline Overlap &amp; Closed-Loop Mip Streamer (120 s)</text>
+  <rect x="18" y="38" width="248" height="102" rx="5" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.3"/>
+  <text x="142" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#1e3a8a">Async Compute Queue (QF 2)</text>
+  <text x="142" y="72" text-anchor="middle" font-family="monospace" font-size="9" fill="#1e40af">Wait: graphics_timeline &gt;= v-3</text>
+  <text x="142" y="86" text-anchor="middle" font-family="monospace" font-size="9" fill="#1e40af">RDNA2 Compute: v_med3 + atomic_add</text>
+  <text x="142" y="100" text-anchor="middle" font-family="monospace" font-size="9" fill="#1e40af">Signal: compute_timeline = v</text>
+  <text x="142" y="116" text-anchor="middle" font-family="monospace" font-size="9" fill="#2563eb">7,241 dispatches | depth = 3</text>
+  <rect x="286" y="38" width="248" height="102" rx="5" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.3"/>
+  <text x="410" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#14532d">Graphics Queue (QF 0)</text>
+  <text x="410" y="72" text-anchor="middle" font-family="monospace" font-size="9" fill="#166534">Wait: compute_timeline &gt;= v</text>
+  <text x="410" y="86" text-anchor="middle" font-family="monospace" font-size="9" fill="#166534">VertexStreamRing + MRT G-Buffer</text>
+  <text x="410" y="100" text-anchor="middle" font-family="monospace" font-size="9" fill="#166534">Deferred PBR 1280x720 D32_SFLOAT</text>
+  <text x="410" y="116" text-anchor="middle" font-family="monospace" font-size="9" fill="#15803d">Signal: graphics_timeline = v</text>
+  <rect x="554" y="38" width="248" height="102" rx="5" fill="#fff7ed" stroke="#ea580c" stroke-width="1.3"/>
+  <text x="678" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#7c2d12">Dynamic MipStreamManager (16x)</text>
+  <text x="678" y="72" text-anchor="middle" font-family="monospace" font-size="9" fill="#9a3412">Nominal: 16/16 @ mip0 (85.0 MiB)</text>
+  <text x="678" y="86" text-anchor="middle" font-family="monospace" font-size="9" fill="#9a3412">Surge (+1,600 MiB): 13.0 MiB (-72 MiB)</text>
+  <text x="678" y="100" text-anchor="middle" font-family="monospace" font-size="9" fill="#9a3412">Release: smooth dwell -&gt; 16/16 mip0</text>
+  <text x="678" y="116" text-anchor="middle" font-family="monospace" font-size="9" fill="#c2410c">2/2 bidirectional recoveries</text>
+  <rect x="18" y="152" width="784" height="60" rx="5" fill="#fef2f2" stroke="#dc2626" stroke-width="1.2"/>
+  <text x="410" y="171" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#7f1d1d">Live 120-Second RTX 4060 Ti Endurance Proof (--m6-async-endurance -&gt; progress/traces/m6-async-endurance-hardware.json)</text>
+  <text x="410" y="188" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#991b1b">7,241 frames | SSIM = 0.999869 | 0 depth inversions | atomic = 64/64 | med3_diff = 0.000000</text>
+  <text x="410" y="202" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#991b1b">p50 = 184 us | p95 = 531 us | p99 = 912 us | Steady OLS = +0.0000 MiB/min (Healthy) | rows_lost = 0</text>
+</svg>
+
+### 19.3 Live 120-Second RTX 4060 Ti Endurance Results (`--m6-async-endurance`)
+
+| Endurance Check / Metric | Observed Live Hardware Result (`RTX 4060 Ti`, Vulkan `1.4.357`) |
+| :--- | :--- |
+| **Duration &amp; Frame Volume** | **`120 s`** continuous `60 Hz` loop · **`7,241` frames** rendered (`1280×720` RGBA8 + `D32_SFLOAT`) · `0` device-lost / `0` OOM |
+| **Multi-Queue Async Compute** | `graphics_qf = 0`, **`async_compute_qf = 2` (`dedicated_async_compute_family`)** · **`7,241`** Compute→Graphics timeline waits, **`7,238`** Graphics→Compute reuse waits, max overlap depth **`3`** |
+| **Dynamic Mip-Chain Streaming** | `16` × `1024×1024` RGBA8 (`mip0..mip3`, `85.0 MiB` full) · `2` external `vkAllocateMemory` surges (target `27%` = `1,920 MiB`, peak **`1,600 MiB`** external, peak total `5,659.32 MiB`, min headroom `807.25 MiB`) → evicted **`72.0 MiB`** (`85.0 → 13.0 MiB`, `40` demotions) and restored **`16/16` `mip0`** (`32` promotions, **`2/2` bidirectional mip recoveries**) |
+| **Compute &amp; Visual Parity** | `atomic_counter = 64/64` (`64` unique tickets), `med3_max_abs_diff = 0.000000` · **`SSIM = 0.999869`**, `max_channel_diff = 1`, **`0` depth inversions** (`fb_fnv1a_64 = 0x4a358d90e667f6fc`) |
+| **Frame Pacing &amp; Leak Watchdog** | **`p50 = 184 µs`**, **`p95 = 531 µs`**, **`p99 = 912 µs`** · `MemoryGrowthWatchdog` steady-state OLS slope **`+0.0000 MiB/min` (`Healthy`)**, `full_watchdog = Healthy` (`0` alerts), **`rows_lost = 0`** (`progress/traces/m6-async-endurance-hardware.json`) [10] |
+
+---
+
 ## Specifications, Citations & Credits
 
 ### Technical Specifications & Legal References
@@ -1249,7 +1314,7 @@ Authored from scratch against the public AMD RDNA 2 (`GFX10.3`) ISA specificatio
 - **[7] Microsoft Corporation.** *Microsoft GDK & Win32 Public Developer Documentation* — Xbox Graphics Texture Layout (`XG` / `XGCreateTextureComputer`), Audio Hardware Acceleration (`AcpHal` / `xapu` / `chad`), `XAudio2`, `XInput` (`XInputGetState`, `XInputSetState`, `XInputGetCapabilities`), `GameInput`, and console media lifecycle interfaces.
 - **[8] Advanced Micro Devices (AMD).** *AMD FidelityFX SDK Open-Source Loader Contract* — `ffxCreateContext`, `ffxDestroyContext`, `ffxQuery`, `ffxDispatch`, quality modes, and Halton jitter guidance. `gpuopen.com/manuals/fidelityfx_sdk/`
 - **[9] European Union & French Republic.** *EU Directive 2009/24/EC (Article 6 — Software Interoperability)*; *French Law No. 2004-575 (LCEN Art. 6-III-2)*; and *General Data Protection Regulation (GDPR)*.
-- **[10] ReXS Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #18, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, and `m6-mrt-deferred-hardware.json`).
+- **[10] ReXS Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #18, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, and `m6-async-endurance-hardware.json`).
 
 ### Credits & Acknowledgments
 

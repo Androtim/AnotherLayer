@@ -747,7 +747,7 @@ pub fn reference_m6_deferred_scene_rgba8(
     (out_rgba8, zbuf, covered)
 }
 
-unsafe fn create_shader_mod(
+pub(crate) unsafe fn create_shader_mod(
     vk_dev: &VulkanDevice,
     words: &[u32],
 ) -> Result<VkShaderModule, RexsError> {
@@ -775,7 +775,7 @@ unsafe fn create_shader_mod(
     Ok(module)
 }
 
-unsafe fn create_view_2d(
+pub(crate) unsafe fn create_view_2d(
     vk_dev: &VulkanDevice,
     image: VkImage,
     format: u32,
@@ -811,7 +811,7 @@ unsafe fn create_view_2d(
     Ok(view)
 }
 
-unsafe fn upload_host_slice<T: Copy>(
+pub(crate) unsafe fn upload_host_slice<T: Copy>(
     vk_dev: &VulkanDevice,
     memory: VkDeviceMemory,
     slice: &[T],
@@ -836,7 +836,7 @@ unsafe fn upload_host_slice<T: Copy>(
     Ok(())
 }
 
-unsafe fn readback_host_vec<T: Copy + Default>(
+pub(crate) unsafe fn readback_host_vec<T: Copy + Default>(
     vk_dev: &VulkanDevice,
     memory: VkDeviceMemory,
     count: usize,

@@ -4,11 +4,13 @@
 //! reference draw oracles, and closed-loop adaptive VRAM control.
 
 pub mod allocator;
+pub mod async_compute;
 pub mod cmd_translate;
 pub mod d3d12;
 pub mod deferred_mrt;
 pub mod gpu_va;
 pub mod m6_boot;
+pub mod mip_streamer;
 pub mod oracle;
 pub mod pm4;
 pub mod pso_cache;
@@ -27,6 +29,11 @@ pub use allocator::{
     PlacedResourceHandle, PlacedReuseKey, SmallTexSlabSize, SmallTextureAlloc, SmallTexturePool,
     DEFAULT_PER_FRAME_READBACK_CAP_BYTES, DEFAULT_REUSE_CACHE_CEILING_BYTES, SMALL_TEX_BLOCK_BYTES,
     SMALL_TEX_MAX_BYTES, STANDARD_TEXTURE_PLACEMENT_BYTES,
+};
+pub use async_compute::{
+    select_async_compute_queue, AsyncComputeEnduranceEngine, AsyncComputeShaders,
+    AsyncComputeTopology, AsyncComputeVerifyReport, FrameTimelinePlan, QueueFamilyProps,
+    QueueSelection, TimelineDependencyStats, TimelineDependencyTracker, ASYNC_FRAMES_IN_FLIGHT,
 };
 pub use cmd_translate::{
     build_m5_pm4_bda_frag_spv, build_m5_pm4_preclamp_and_bda_comp_spv, execute_m5_pm4_live,
@@ -55,6 +62,10 @@ pub use gpu_va::{
 };
 pub use m6_boot::{
     build_m6_frame_pm4_stream, build_m6_pm4_resource_table, M6BootFrameResult, M6BootPipeline,
+};
+pub use mip_streamer::{
+    mip_chain_resident_bytes, mip_level_bytes, MipStreamConfig, MipStreamManager, MipStreamStats,
+    MipStreamStep, MipTextureSlot, MipTransition, VulkanMipStreamPool,
 };
 pub use oracle::{
     build_oracle_clear_color, build_oracle_gradient_triangle, compute_ssim_rgba8, diff_rgba8,

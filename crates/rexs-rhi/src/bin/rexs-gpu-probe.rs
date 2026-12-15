@@ -15,11 +15,12 @@ use rexs_rhi::{
     execute_rdna2_expanded_tex_branch, execute_rdna2_pkrtz, execute_rdna2_rayquery_triangle,
     execute_rdna2_ubo_compute, execute_rdna2_valu, negotiate_wsi_extensions,
     probe_display_capabilities, probe_host_wsi, run_resize_smoke, AdaptiveBudgetConfig,
-    AdaptiveVramController, AllocatorConfig, CommandQueueDesc, CommandQueueKind, D3D12Device,
-    ExternalVulkanPressure, GpuResourceAllocator, GraphicsDevice, M5RenderGraphShaders,
-    M6MrtDeferredShaders, MemoryGrowthWatchdog, MemorySample, Parity4kRunResult, PresentMode,
-    PressureLevel, ReferenceRhiDevice, SwapchainBridge, SwapchainColorFormat, SwapchainConfig,
-    SwapchainState, VendorDriverProfile, VulkanDevice, VulkanPlacedBlock, VulkanStreamingConfig,
+    AdaptiveVramController, AllocatorConfig, AsyncComputeEnduranceEngine, AsyncComputeShaders,
+    CommandQueueDesc, CommandQueueKind, D3D12Device, ExternalVulkanPressure, GpuResourceAllocator,
+    GraphicsDevice, M5RenderGraphShaders, M6MrtDeferredShaders, MemoryGrowthWatchdog, MemorySample,
+    MipStreamConfig, Parity4kRunResult, PresentMode, PressureLevel, ReferenceRhiDevice,
+    SwapchainBridge, SwapchainColorFormat, SwapchainConfig, SwapchainState, VendorDriverProfile,
+    VulkanDevice, VulkanMipStreamPool, VulkanPlacedBlock, VulkanStreamingConfig,
     VulkanStreamingEngine, WatchdogConfig, WatchdogVerdict, WsiPlatform, WsiSessionHint,
     DEFAULT_REUSE_CACHE_CEILING_BYTES, M4_3D_HEIGHT, M4_3D_WIDTH, M4_4K_HEIGHT, M4_4K_WIDTH,
     M5_PSO_MATRIX_FRAMES, ORACLE_TARGET_SIZE, VALU_MAX_ULP,
@@ -61,6 +62,7 @@ enum ProbeMode {
     M5PsoMatrix,
     M5Pm4Live,
     M6MrtDeferred,
+    M6AsyncEndurance,
     Wsi,
     M4ValuParity,
     M4PkrtzParity,
@@ -82,6 +84,7 @@ fn default_trace_path(mode: ProbeMode) -> PathBuf {
         ProbeMode::M5PsoMatrix => "progress/traces/m5-pso-matrix-hardware.json",
         ProbeMode::M5Pm4Live => "progress/traces/m5-pm4-live-hardware.json",
         ProbeMode::M6MrtDeferred => "progress/traces/m6-mrt-deferred-hardware.json",
+        ProbeMode::M6AsyncEndurance => "progress/traces/m6-async-endurance-hardware.json",
         ProbeMode::M4ValuParity => "progress/traces/m4-valu-parity-hardware.json",
         ProbeMode::M4PkrtzParity => "progress/traces/m4-pkrtz-parity-hardware.json",
         ProbeMode::Wsi => "progress/traces/wsi-probe.json",
@@ -123,7 +126,7 @@ fn escape_json(s: &str) -> String {
 fn main() -> ExitCode {
     let mut custom_out: Option<PathBuf> = None;
     let mut capture_dir: Option<PathBuf> = None;
-    let mut duration_secs: u64 = 1800;
+    let mut duration_secs: Option<u64> = None;
     let mut sample_interval_secs: u64 = 60;
     let mut cycles: u32 = 6;
     let mut mode = ProbeMode::M2Bringup;
@@ -191,13 +194,17 @@ fn main() -> ExitCode {
                 mode = ProbeMode::M6MrtDeferred;
                 i += 1;
             }
+            "--m6-async-endurance" => {
+                mode = ProbeMode::M6AsyncEndurance;
+                i += 1;
+            }
             "--wsi-probe" => {
                 mode = ProbeMode::Wsi;
                 i += 1;
             }
             "--duration-secs" if i + 1 < args.len() => {
                 match args[i + 1].parse::<u64>() {
-                    Ok(v) => duration_secs = v,
+                    Ok(v) => duration_secs = Some(v),
                     Err(err) => {
                         eprintln!("Invalid --duration-secs `{}`: {err}", args[i + 1]);
                         return ExitCode::FAILURE;
@@ -235,7 +242,7 @@ fn main() -> ExitCode {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: rexs-gpu-probe [--m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m4-valu-parity | --m5-soak | --m5-30min-soak | --m5-render-graph | --m5-pso-matrix | --m5-pm4-live | --wsi-probe] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]"
+                    "Usage: rexs-gpu-probe [--m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m4-valu-parity | --m5-soak | --m5-30min-soak | --m5-render-graph | --m5-pso-matrix | --m5-pm4-live | --m6-mrt-deferred | --m6-async-endurance | --wsi-probe] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -257,7 +264,12 @@ fn main() -> ExitCode {
         ProbeMode::M4Parity4k => return run_m4_4k_parity_probe(out_path, capture_dir),
         ProbeMode::M5Soak => return run_m5_soak_and_abba_probe(out_path),
         ProbeMode::M5Soak30Min => {
-            return run_m5_30min_soak_probe(out_path, duration_secs, sample_interval_secs, cycles);
+            return run_m5_30min_soak_probe(
+                out_path,
+                duration_secs.unwrap_or(1800),
+                sample_interval_secs,
+                cycles,
+            );
         }
         ProbeMode::M5RenderGraph => {
             return run_m5_render_graph_probe(out_path, capture_dir);
@@ -270,6 +282,13 @@ fn main() -> ExitCode {
         }
         ProbeMode::M6MrtDeferred => {
             return run_m6_mrt_deferred_probe(out_path, capture_dir);
+        }
+        ProbeMode::M6AsyncEndurance => {
+            return run_m6_async_endurance_probe(
+                out_path,
+                duration_secs.unwrap_or(120),
+                capture_dir,
+            );
         }
         ProbeMode::Wsi => return run_wsi_probe(out_path),
         ProbeMode::M4ValuParity => return run_m4_valu_parity_probe(out_path),
@@ -6265,6 +6284,908 @@ fn run_m6_mrt_deferred_probe(out_path: PathBuf, capture_dir: Option<PathBuf>) ->
     }
     println!(
         "[trace] wrote M6 MRT Deferred hardware telemetry to {} ({} B, rows_lost={})",
+        out_path.display(),
+        full_json.len(),
+        snap.rows_lost
+    );
+    ExitCode::SUCCESS
+}
+
+struct M6AsyncSample {
+    tick: usize,
+    elapsed_secs: f64,
+    phase: &'static str,
+    budget_mib: f64,
+    used_mib: f64,
+    external_mib: f64,
+    headroom_mib: f64,
+    pressure_0_1: f32,
+    tier: &'static str,
+    mip_resident_mib: f64,
+    mip0_count: usize,
+    frames_total: u64,
+    watchdog_slope_mib_per_min: f64,
+    watchdog_verdict: &'static str,
+}
+
+fn percentile_us(sorted: &[u64], num: usize, den: usize) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let idx = (sorted.len().saturating_sub(1) * num) / den.max(1);
+    sorted[idx]
+}
+
+fn run_m6_async_endurance_probe(
+    out_path: PathBuf,
+    duration_secs: u64,
+    capture_dir: Option<PathBuf>,
+) -> ExitCode {
+    if duration_secs < 10 {
+        eprintln!("--m6-async-endurance requires --duration-secs >= 10");
+        return ExitCode::FAILURE;
+    }
+
+    let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+        "m6-async-endurance-hardware",
+        "ReXS",
+        "m6-async-endurance",
+        HostCpuFeatures {
+            sse4_2: true,
+            avx: true,
+            avx2: true,
+            xsave: true,
+            sse4a_supported: false,
+            clzero_supported: false,
+        },
+        false,
+        RunKind::LiveHardware,
+    ));
+
+    let vk_dev = match VulkanDevice::new_best_hardware(Some(&recorder)) {
+        Ok(dev) => dev,
+        Err(err) => {
+            eprintln!("VulkanDevice bring-up failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if !vk_dev.capabilities().supports_baseline_bindless() {
+        eprintln!("Vulkan device does not meet ReXS baseline bindless/sync capabilities");
+        return ExitCode::FAILURE;
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    let d3d_dev = D3D12Device::new_best_hardware(Some(&recorder)).ok();
+    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+    let d3d_dev: Option<D3D12Device> = None;
+
+    let mut ctrl = match AdaptiveVramController::new(AdaptiveBudgetConfig {
+        ema_alpha: 0.35,
+        enter_elevated_ratio: 0.82,
+        exit_elevated_ratio: 0.74,
+        enter_critical_ratio: 0.92,
+        exit_critical_ratio: 0.85,
+        hysteresis_dwell_frames: 12,
+        min_reported_budget_scale: 0.65,
+    }) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("AdaptiveVramController config invalid: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut full_watchdog = match MemoryGrowthWatchdog::new(WatchdogConfig::default()) {
+        Ok(w) => w,
+        Err(err) => {
+            eprintln!("MemoryGrowthWatchdog config invalid: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut steady_watchdog = match MemoryGrowthWatchdog::new(WatchdogConfig {
+        window_capacity: 96,
+        min_samples: 6,
+        leak_slope_threshold_mib_per_min: 0.75,
+        min_net_growth_mib: 12.0,
+        required_consecutive_intervals: 4,
+        max_steady_step_jump_mib: 128.0,
+        min_free_reset_drop_mib: 64.0,
+    }) {
+        Ok(w) => w,
+        Err(err) => {
+            eprintln!("Steady MemoryGrowthWatchdog config invalid: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let wave_target = if vk_dev.adapter_info().vendor_id == 0x1002 {
+        WaveTarget::Wave64
+    } else {
+        WaveTarget::Wave32
+    };
+    let visibility_cs = compile_m6_visibility_compute_shader(wave_target, Some(&recorder))
+        .expect("M6 visibility compute shader compiles");
+    let gbuffer_vs = compile_m6_gbuffer_vertex_shader(wave_target, Some(&recorder))
+        .expect("M6 G-Buffer VS compiles");
+    let gbuffer_fs = compile_m6_gbuffer_fragment_shader(wave_target, Some(&recorder))
+        .expect("M6 G-Buffer MRT FS compiles");
+    let lighting_vs = compile_m6_deferred_lighting_vertex_shader(wave_target, Some(&recorder))
+        .expect("M6 deferred lighting VS compiles");
+    let lighting_fs = compile_m6_deferred_lighting_fragment_shader(wave_target, Some(&recorder))
+        .expect("M6 deferred lighting FS compiles");
+
+    let shaders = AsyncComputeShaders {
+        visibility_cs: &visibility_cs,
+        gbuffer_vs: &gbuffer_vs,
+        gbuffer_fs: &gbuffer_fs,
+        lighting_vs: &lighting_vs,
+        lighting_fs: &lighting_fs,
+    };
+
+    let frame0_verts = rexs_rhi::build_m6_deferred_scene_frame(M4_3D_WIDTH, M4_3D_HEIGHT, 0);
+    let mut async_engine = match AsyncComputeEnduranceEngine::new(
+        &vk_dev,
+        M4_3D_WIDTH,
+        M4_3D_HEIGHT,
+        frame0_verts.len(),
+        shaders,
+    ) {
+        Ok(e) => e,
+        Err(err) => {
+            eprintln!("AsyncComputeEnduranceEngine init failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mip_cfg = MipStreamConfig::default();
+    let mut mip_pool = match VulkanMipStreamPool::new(&vk_dev, mip_cfg) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("VulkanMipStreamPool init failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut streaming_engine = match VulkanStreamingEngine::new(
+        &vk_dev,
+        VulkanStreamingConfig::default(),
+        Some(&recorder),
+    ) {
+        Ok(e) => e,
+        Err(err) => {
+            eprintln!("VulkanStreamingEngine init failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let post_init_budget = match vk_dev.query_memory_budget() {
+        Ok(b) if b.is_valid() => b,
+        Ok(_) => {
+            eprintln!("VK_EXT_memory_budget reported zero budget");
+            return ExitCode::FAILURE;
+        }
+        Err(err) => {
+            eprintln!("VK_EXT_memory_budget query failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // Allocate baseline streaming cache to ~58% of live budget so a 27% external
+    // vkAllocateMemory surge reliably crosses Elevated (0.82) without risking OOM.
+    let target_baseline_bytes = ((post_init_budget.budget_bytes as f64) * 0.58) as u64;
+    let delta_bytes = target_baseline_bytes.saturating_sub(post_init_budget.used_bytes);
+    let warmup_slabs = (delta_bytes / SOAK_SLAB_BYTES).max(4);
+    let warmup_target = warmup_slabs * SOAK_SLAB_BYTES;
+    let upload_chunk = vec![0x5Au8; 64 * 1024];
+    let mut streaming_slabs: Vec<VulkanPlacedBlock> = Vec::new();
+    if let Err(err) = sync_streaming_cache(
+        &mut streaming_engine,
+        &mut streaming_slabs,
+        warmup_target,
+        SOAK_SLAB_BYTES,
+        warmup_slabs as usize,
+        &upload_chunk,
+        &recorder,
+    ) {
+        eprintln!("Baseline streaming warmup failed: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    let base_budget = vk_dev.query_memory_budget().unwrap_or(post_init_budget);
+    let (surge_target_bytes, _) = soak_surge_plan(base_budget.budget_bytes, base_budget.used_bytes);
+
+    println!(
+        "[m6-async-endurance] `{}` | gfx_qf={} cmp_qf={} ({}) | duration={}s | budget={} MiB | baseline_used={} MiB | surge_target={} MiB | mip_pool={}x{}x{} ({:.1} MiB)",
+        vk_dev.adapter_info().device_name,
+        vk_dev.graphics_queue_family(),
+        vk_dev.async_compute_queue_family(),
+        vk_dev.async_compute_topology().as_str(),
+        duration_secs,
+        base_budget.budget_bytes / (1024 * 1024),
+        base_budget.used_bytes / (1024 * 1024),
+        surge_target_bytes / (1024 * 1024),
+        mip_cfg.texture_count,
+        mip_cfg.base_width,
+        mip_cfg.mip_levels,
+        mip_pool.stats().full_res_bytes as f64 / (1024.0 * 1024.0),
+    );
+    let _ = std::io::stdout().flush();
+
+    let mut external_pressure: Option<ExternalVulkanPressure> = None;
+    let mut samples: Vec<M6AsyncSample> = Vec::with_capacity(duration_secs as usize + 2);
+    let mut frame_times_us: Vec<u64> = Vec::with_capacity((duration_secs as usize) * 65);
+    let mut peak_used_mib = base_budget.used_bytes as f64 / (1024.0 * 1024.0);
+    let mut peak_external_bytes = 0u64;
+    let mut min_headroom_mib = base_budget.headroom_bytes() as f64 / (1024.0 * 1024.0);
+    let mut peak_d3d_used_bytes = 0u64;
+
+    let mut last_actuators = match ctrl.update(&base_budget) {
+        Ok(a) => a,
+        Err(err) => {
+            eprintln!("Initial AdaptiveVramController update failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let t0_mip = mip_pool.stats();
+    let t0_sample = MemorySample {
+        timestamp_ms: 0.0,
+        vram_used_bytes: base_budget.used_bytes,
+        vram_budget_bytes: base_budget.budget_bytes,
+        ram_working_set_bytes: 32 * 1024 * 1024,
+        active_allocations: (streaming_slabs.len() + t0_mip.texture_count) as u64,
+        reuse_cache_bytes: 0,
+    };
+    let t0_wd = match steady_watchdog.record_sample(t0_sample, Some(&recorder)) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("Initial steady watchdog failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let _ = full_watchdog.record_sample(t0_sample, Some(&recorder));
+    samples.push(M6AsyncSample {
+        tick: 0,
+        elapsed_secs: 0.0,
+        phase: "baseline",
+        budget_mib: base_budget.budget_bytes as f64 / (1024.0 * 1024.0),
+        used_mib: base_budget.used_bytes as f64 / (1024.0 * 1024.0),
+        external_mib: 0.0,
+        headroom_mib: base_budget.headroom_bytes() as f64 / (1024.0 * 1024.0),
+        pressure_0_1: last_actuators.throttle_factor,
+        tier: pressure_label(last_actuators.pressure_level),
+        mip_resident_mib: t0_mip.resident_bytes as f64 / (1024.0 * 1024.0),
+        mip0_count: t0_mip.mip0_resident_count,
+        frames_total: 0,
+        watchdog_slope_mib_per_min: t0_wd.slope_mib_per_min,
+        watchdog_verdict: t0_wd.verdict.as_str(),
+    });
+
+    let frame_period = Duration::from_nanos(16_666_667); // 60 Hz continuous cadence
+    let run_start = Instant::now();
+    let total_dur = Duration::from_secs(duration_secs);
+    let mut frame_idx = 0u64;
+    let mut ctrl_tick = 0u64;
+    let mut next_sample_sec = 1u64;
+    let mut last_verts = frame0_verts.clone();
+    let mut last_steady_wd = t0_wd;
+    let mut last_full_wd = t0_wd;
+
+    let phase_for_elapsed = |sec: f64| -> (&'static str, bool) {
+        let dur_f = duration_secs as f64;
+        if sec < dur_f * 0.125 {
+            ("baseline", false)
+        } else if sec < dur_f * 0.300 {
+            ("surge_1", true)
+        } else if sec < dur_f * 0.500 {
+            ("recovery_1", false)
+        } else if sec < dur_f * 0.675 {
+            ("surge_2", true)
+        } else {
+            ("recovery_2", false)
+        }
+    };
+
+    loop {
+        let now_elapsed = run_start.elapsed();
+        if now_elapsed >= total_dur {
+            break;
+        }
+        let elapsed_secs = now_elapsed.as_secs_f64();
+        let (phase_name, is_surge) = phase_for_elapsed(elapsed_secs);
+
+        // Manage external VRAM surge pressure
+        if is_surge {
+            if external_pressure.is_none() {
+                match ExternalVulkanPressure::open_best_hardware() {
+                    Ok(ext) => external_pressure = Some(ext),
+                    Err(err) => {
+                        eprintln!("ExternalVulkanPressure open failed: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+        } else if let Some(ext) = external_pressure.as_mut() {
+            ext.release_all();
+            external_pressure = None;
+        }
+
+        let work_start = Instant::now();
+        let scene_idx = (frame_idx % 30) as usize;
+        let verts = rexs_rhi::build_m6_deferred_scene_frame(M4_3D_WIDTH, M4_3D_HEIGHT, scene_idx);
+        if let Err(err) = async_engine.submit_frame(frame_idx, &verts) {
+            eprintln!("Frame {frame_idx} AsyncComputeEnduranceEngine::submit_frame failed: {err}");
+            return ExitCode::FAILURE;
+        }
+        last_verts = verts;
+
+        // Every 15 frames (~250 ms at 60 Hz), sample live VRAM budget & step MipStreamManager
+        if frame_idx % 15 == 0 {
+            ctrl_tick += 1;
+            if is_surge {
+                if let Some(ext) = external_pressure.as_mut() {
+                    if let Ok(live) = vk_dev.query_memory_budget() {
+                        let (target, step) = soak_surge_plan(live.budget_bytes, live.used_bytes);
+                        if step > 0 {
+                            let _ = ext.step_toward_safe(
+                                target,
+                                step,
+                                SOAK_MAX_UTIL,
+                                SOAK_MIN_HEADROOM,
+                                &|| vk_dev.query_memory_budget(),
+                            );
+                        }
+                    }
+                }
+            }
+            let live_budget = match vk_dev.query_memory_budget() {
+                Ok(b) => b,
+                Err(err) => {
+                    eprintln!("Frame {frame_idx} query_memory_budget failed: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            last_actuators = match ctrl.update(&live_budget) {
+                Ok(a) => a,
+                Err(err) => {
+                    eprintln!("Frame {frame_idx} AdaptiveVramController failed: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Err(err) = mip_pool.update(&last_actuators, ctrl_tick) {
+                eprintln!("Frame {frame_idx} VulkanMipStreamPool::update failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+
+        let work_us = work_start.elapsed().as_micros().max(1) as u64;
+        frame_times_us.push(work_us);
+        frame_idx += 1;
+
+        // Every ~1s record watchdog + sample telemetry
+        if run_start.elapsed().as_secs() >= next_sample_sec {
+            let cur_elapsed = run_start.elapsed();
+            let cur_sec = cur_elapsed.as_secs_f64();
+            let post_budget = vk_dev.query_memory_budget().unwrap_or(base_budget);
+            let ext_bytes = external_pressure
+                .as_ref()
+                .map_or(0, ExternalVulkanPressure::allocated_bytes);
+            peak_external_bytes = peak_external_bytes.max(ext_bytes);
+            if let Some(Ok((_, d3d_used, _, _))) =
+                d3d_dev.as_ref().map(|d| d.query_video_memory_details())
+            {
+                peak_d3d_used_bytes = peak_d3d_used_bytes.max(d3d_used);
+            }
+            let used_mib = post_budget.used_bytes as f64 / (1024.0 * 1024.0);
+            let budget_mib = post_budget.budget_bytes as f64 / (1024.0 * 1024.0);
+            let headroom_mib = post_budget.headroom_bytes() as f64 / (1024.0 * 1024.0);
+            peak_used_mib = peak_used_mib.max(used_mib);
+            min_headroom_mib = min_headroom_mib.min(headroom_mib);
+
+            let mstats = mip_pool.stats();
+            let rec_sample = MemorySample {
+                timestamp_ms: cur_sec * 1000.0,
+                vram_used_bytes: post_budget.used_bytes,
+                vram_budget_bytes: post_budget.budget_bytes,
+                ram_working_set_bytes: 32 * 1024 * 1024,
+                active_allocations: (streaming_slabs.len() + mstats.texture_count) as u64,
+                reuse_cache_bytes: 0,
+            };
+            if let Ok(fw) = full_watchdog.record_sample(rec_sample, Some(&recorder)) {
+                last_full_wd = fw;
+            }
+            if ext_bytes == 0
+                && last_actuators.pressure_level == PressureLevel::Nominal
+                && mstats.mip0_resident_count == mip_cfg.texture_count
+            {
+                if let Ok(sw) = steady_watchdog.record_sample(rec_sample, Some(&recorder)) {
+                    last_steady_wd = sw;
+                }
+            }
+            recorder.record_vram_budget_sample(
+                post_budget.budget_bytes,
+                post_budget.used_bytes,
+                f64::from(last_actuators.throttle_factor),
+                f64::from(last_actuators.reported_budget_clamp_ratio),
+            );
+            recorder.record_frame_sample((work_us as f64) / 1000.0, work_us, work_us, 2, 0);
+
+            let tick_num = samples.len();
+            samples.push(M6AsyncSample {
+                tick: tick_num,
+                elapsed_secs: cur_sec,
+                phase: phase_name,
+                budget_mib,
+                used_mib,
+                external_mib: ext_bytes as f64 / (1024.0 * 1024.0),
+                headroom_mib,
+                pressure_0_1: last_actuators.throttle_factor,
+                tier: pressure_label(last_actuators.pressure_level),
+                mip_resident_mib: mstats.resident_bytes as f64 / (1024.0 * 1024.0),
+                mip0_count: mstats.mip0_resident_count,
+                frames_total: frame_idx,
+                watchdog_slope_mib_per_min: last_steady_wd.slope_mib_per_min,
+                watchdog_verdict: last_steady_wd.verdict.as_str(),
+            });
+            if next_sample_sec % 15 == 0
+                || mstats.demoted_texture_count > 0 && next_sample_sec % 5 == 0
+            {
+                println!(
+                    "  [T+{:03}s {:<10}] {:?} used={:.0}/{:.0} MiB ext={:.0} MiB | frames={} | mip0={}/{} resident={:.1} MiB rec={}/2 | steady_ols={:+.4} MiB/min",
+                    next_sample_sec,
+                    phase_name,
+                    last_actuators.pressure_level,
+                    used_mib,
+                    budget_mib,
+                    ext_bytes as f64 / (1024.0 * 1024.0),
+                    frame_idx,
+                    mstats.mip0_resident_count,
+                    mip_cfg.texture_count,
+                    mstats.resident_bytes as f64 / (1024.0 * 1024.0),
+                    mstats.full_recovery_cycles_completed,
+                    last_steady_wd.slope_mib_per_min,
+                );
+                let _ = std::io::stdout().flush();
+            }
+            next_sample_sec += 1;
+        }
+
+        let target_deadline = frame_period.mul_f64(frame_idx as f64);
+        let now_after = run_start.elapsed();
+        if now_after < target_deadline && target_deadline <= total_dur {
+            std::thread::sleep(target_deadline - now_after);
+        }
+    }
+
+    if let Some(ext) = external_pressure.as_mut() {
+        ext.release_all();
+    }
+    drop(external_pressure);
+
+    // Ensure mip pool finishes any final promotion before verification
+    if let Ok(final_budget) = vk_dev.query_memory_budget() {
+        if let Ok(final_act) = ctrl.update(&final_budget) {
+            let _ = mip_pool.update(&final_act, ctrl_tick + 100);
+        }
+    }
+
+    let verify = match async_engine.finish_and_verify(&last_verts) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("AsyncComputeEnduranceEngine::finish_and_verify failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // Release warmup streaming slabs cleanly
+    for blk in streaming_slabs {
+        streaming_engine.destroy_placed_block_now(blk, Some(&recorder));
+    }
+
+    frame_times_us.sort_unstable();
+    let frame_p50_us = percentile_us(&frame_times_us, 50, 100);
+    let frame_p95_us = percentile_us(&frame_times_us, 95, 100);
+    let frame_p99_us = percentile_us(&frame_times_us, 99, 100);
+    let mip_stats = mip_pool.stats();
+
+    println!(
+        "[m6-async-endurance] `{}` frames={} | cmp_qf={} ({}) | compute->gfx waits={} gfx->compute waits={} depth={} | mip_recoveries={}/2 mip0={}/{} peak_evicted={:.1} MiB | atomic={}/{} unique={} med3_diff={:.6} | SSIM={:.6} inversions={} | p50={}us p95={}us p99={}us | steady_ols={:+.4} MiB/min ({:?})",
+        vk_dev.adapter_info().device_name,
+        verify.frames_rendered,
+        vk_dev.async_compute_queue_family(),
+        vk_dev.async_compute_topology().as_str(),
+        verify.timeline_stats.compute_to_graphics_waits,
+        verify.timeline_stats.graphics_to_compute_waits,
+        verify.timeline_stats.max_in_flight_depth,
+        mip_stats.full_recovery_cycles_completed,
+        mip_stats.mip0_resident_count,
+        mip_stats.texture_count,
+        mip_stats.peak_evicted_bytes as f64 / (1024.0 * 1024.0),
+        verify.atomic_counter_actual,
+        64,
+        verify.atomic_tickets_unique,
+        verify.med3_max_abs_diff,
+        verify.ssim,
+        verify.depth_occlusion_inversions,
+        frame_p50_us,
+        frame_p95_us,
+        frame_p99_us,
+        last_steady_wd.slope_mib_per_min,
+        last_steady_wd.verdict,
+    );
+
+    if verify.atomic_counter_actual != 64
+        || verify.atomic_tickets_unique != 64
+        || verify.med3_max_abs_diff > 1e-5
+        || verify.ssim < 0.999
+        || verify.depth_occlusion_inversions != 0
+        || mip_stats.full_recovery_cycles_completed < 2
+        || mip_stats.mip0_resident_count != mip_cfg.texture_count
+        || last_steady_wd.verdict != WatchdogVerdict::Healthy
+        || last_full_wd.verdict != WatchdogVerdict::Healthy
+    {
+        eprintln!(
+            "FAIL: M6 Async Endurance gates failed (atomic={}/64, unique={}, med3_diff={}, SSIM={:.6}, inversions={}, mip_rec={}/2, mip0={}/{}, steady={:?}, full={:?})",
+            verify.atomic_counter_actual,
+            verify.atomic_tickets_unique,
+            verify.med3_max_abs_diff,
+            verify.ssim,
+            verify.depth_occlusion_inversions,
+            mip_stats.full_recovery_cycles_completed,
+            mip_stats.mip0_resident_count,
+            mip_cfg.texture_count,
+            last_steady_wd.verdict,
+            last_full_wd.verdict,
+        );
+        return ExitCode::FAILURE;
+    }
+
+    if let Some(dir) = &capture_dir {
+        if let Err(err) = fs::create_dir_all(dir) {
+            eprintln!("Failed to create capture dir {}: {err}", dir.display());
+            return ExitCode::FAILURE;
+        }
+        let png_bytes =
+            encode_png_rgba8(&verify.final_framebuffer_rgba8, M4_3D_WIDTH, M4_3D_HEIGHT);
+        let png_path = dir.join("m6_async_endurance_rtx4060ti.png");
+        if let Err(err) = fs::write(&png_path, &png_bytes) {
+            eprintln!("Failed to write {}: {err}", png_path.display());
+            return ExitCode::FAILURE;
+        }
+        println!(
+            "[capture] wrote 1280x720 M6 Async Endurance PNG: {} ({} B)",
+            png_path.display(),
+            png_bytes.len()
+        );
+    }
+
+    let mut fields = BTreeMap::new();
+    fields.insert(
+        "frames_rendered".to_owned(),
+        TelemetryValue::U64(verify.frames_rendered),
+    );
+    fields.insert(
+        "async_compute_queue_family".to_owned(),
+        TelemetryValue::U64(u64::from(vk_dev.async_compute_queue_family())),
+    );
+    fields.insert(
+        "mip_recoveries".to_owned(),
+        TelemetryValue::U64(mip_stats.full_recovery_cycles_completed),
+    );
+    fields.insert("ssim".to_owned(), TelemetryValue::F64(verify.ssim));
+    recorder.emit_event(
+        SubsystemDomain::Rhi,
+        "rhi.m6_async_endurance",
+        None,
+        format!(
+            "M6 Async Endurance ({}s, {} frames): compute_qf={} ({}) mip_recoveries={}/2 SSIM={:.6} p50={}us p95={}us p99={}us steady_ols={:+.4} MiB/min",
+            duration_secs,
+            verify.frames_rendered,
+            vk_dev.async_compute_queue_family(),
+            vk_dev.async_compute_topology().as_str(),
+            mip_stats.full_recovery_cycles_completed,
+            verify.ssim,
+            frame_p50_us,
+            frame_p95_us,
+            frame_p99_us,
+            last_steady_wd.slope_mib_per_min,
+        ),
+        fields,
+    );
+
+    let snap = recorder.snapshot(64);
+    assert!(
+        snap.is_lossless(),
+        "FlightRecorder must have rows_lost == 0"
+    );
+
+    let base_json = snap.to_summary_json();
+    let without_brace = base_json
+        .trim_end()
+        .strip_suffix('}')
+        .expect("TelemetrySnapshot ends with brace")
+        .trim_end();
+
+    let vk_info = vk_dev.adapter_info();
+    let mut full_json = String::with_capacity(base_json.len() + 32768);
+    full_json.push_str(without_brace);
+    full_json.push_str(",\n");
+    full_json.push_str("  \"m6_async_endurance\": {\n");
+    let _ = writeln!(full_json, "    \"width\": {},", M4_3D_WIDTH);
+    let _ = writeln!(full_json, "    \"height\": {},", M4_3D_HEIGHT);
+    let _ = writeln!(full_json, "    \"duration_secs\": {},", duration_secs);
+    let _ = writeln!(
+        full_json,
+        "    \"frames_rendered\": {},",
+        verify.frames_rendered
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"graphics_queue_family\": {},",
+        vk_dev.graphics_queue_family()
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"async_compute_queue_family\": {},",
+        vk_dev.async_compute_queue_family()
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"async_compute_topology\": \"{}\",",
+        vk_dev.async_compute_topology().as_str()
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"has_dedicated_async_compute_queue\": {},",
+        vk_dev.has_dedicated_async_compute_queue()
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"compute_to_graphics_waits\": {},",
+        verify.timeline_stats.compute_to_graphics_waits
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"graphics_to_compute_waits\": {},",
+        verify.timeline_stats.graphics_to_compute_waits
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"max_in_flight_depth\": {},",
+        verify.timeline_stats.max_in_flight_depth
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"mip_texture_count\": {},",
+        mip_stats.texture_count
+    );
+    let _ = writeln!(full_json, "    \"mip_levels\": {},", mip_stats.mip_levels);
+    let _ = writeln!(
+        full_json,
+        "    \"mip_full_res_bytes\": {},",
+        mip_stats.full_res_bytes
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"mip_peak_evicted_bytes\": {},",
+        mip_stats.peak_evicted_bytes
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"mip_demotions_total\": {},",
+        mip_stats.demotions_total
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"mip_promotions_total\": {},",
+        mip_stats.promotions_total
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"mip_demotion_cycles_entered\": {},",
+        mip_stats.demotion_cycles_entered
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"mip_full_recovery_cycles_completed\": {},",
+        mip_stats.full_recovery_cycles_completed
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"mip_final_mip0_resident_count\": {},",
+        mip_stats.mip0_resident_count
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"external_surge_target_bytes\": {},",
+        surge_target_bytes
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"external_surge_peak_bytes\": {},",
+        peak_external_bytes
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"peak_vram_used_mib\": {:.2},",
+        peak_used_mib
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"min_vram_headroom_mib\": {:.2},",
+        min_headroom_mib
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"atomic_counter_actual\": {},",
+        verify.atomic_counter_actual
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"atomic_tickets_unique\": {},",
+        verify.atomic_tickets_unique
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"med3_max_abs_diff\": {:.6},",
+        verify.med3_max_abs_diff
+    );
+    let _ = writeln!(full_json, "    \"ssim\": {:.6},", verify.ssim);
+    let _ = writeln!(full_json, "    \"diff_pixels\": {},", verify.diff_pixels);
+    let _ = writeln!(
+        full_json,
+        "    \"max_channel_diff\": {},",
+        verify.max_channel_diff
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"depth_occlusion_inversions\": {},",
+        verify.depth_occlusion_inversions
+    );
+    let _ = writeln!(full_json, "    \"frame_p50_us\": {},", frame_p50_us);
+    let _ = writeln!(full_json, "    \"frame_p95_us\": {},", frame_p95_us);
+    let _ = writeln!(full_json, "    \"frame_p99_us\": {},", frame_p99_us);
+    let _ = writeln!(
+        full_json,
+        "    \"steady_watchdog_verdict\": \"{}\",",
+        last_steady_wd.verdict.as_str()
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"steady_watchdog_slope_mib_per_min\": {:.4},",
+        last_steady_wd.slope_mib_per_min
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"full_watchdog_verdict\": \"{}\",",
+        last_full_wd.verdict.as_str()
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"full_watchdog_alerts\": {},",
+        last_full_wd.alerts_emitted
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"fb_fnv1a_64\": \"{}\",",
+        verify.fb_fnv1a_64
+    );
+    let _ = writeln!(full_json, "    \"fb_sha256\": \"{}\"", verify.fb_sha256);
+    full_json.push_str("  },\n");
+
+    full_json.push_str("  \"samples\": [\n");
+    for (idx, s) in samples.iter().enumerate() {
+        let comma = if idx + 1 == samples.len() { "" } else { "," };
+        let _ = writeln!(
+            full_json,
+            "    {{\"tick\":{},\"elapsed_secs\":{:.2},\"phase\":\"{}\",\"budget_mib\":{:.2},\"used_mib\":{:.2},\"external_load_mib\":{:.2},\"headroom_mib\":{:.2},\"pressure_0_1\":{:.4},\"tier\":\"{}\",\"mip_resident_mib\":{:.2},\"mip0_count\":{},\"frames_total\":{},\"watchdog_slope_mib_per_min\":{:.4},\"watchdog_verdict\":\"{}\"}}{}",
+            s.tick,
+            s.elapsed_secs,
+            s.phase,
+            s.budget_mib,
+            s.used_mib,
+            s.external_mib,
+            s.headroom_mib,
+            s.pressure_0_1,
+            s.tier,
+            s.mip_resident_mib,
+            s.mip0_count,
+            s.frames_total,
+            s.watchdog_slope_mib_per_min,
+            s.watchdog_verdict,
+            comma
+        );
+    }
+    full_json.push_str("  ],\n");
+
+    full_json.push_str("  \"hardware_probe\": {\n");
+    full_json.push_str("    \"vulkan\": {\n");
+    let _ = writeln!(
+        full_json,
+        "      \"device_name\": \"{}\",",
+        escape_json(&vk_info.device_name)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"vendor_id\": \"0x{:04x}\",",
+        vk_info.vendor_id
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"device_id\": \"0x{:04x}\",",
+        vk_info.device_id
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"api_version\": \"{}\",",
+        vk_info.api_version_string()
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"luid_hex\": \"{}\",",
+        format_luid_hex(&vk_info.adapter_luid)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"async_compute_queue_family\": {},",
+        vk_dev.async_compute_queue_family()
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"memory_budget_bytes\": {}",
+        base_budget.budget_bytes
+    );
+    full_json.push_str("    },\n");
+    if let Some(d3d_dev) = d3d_dev.as_ref() {
+        let d3d_info = d3d_dev.adapter_info();
+        let d3d_caps = d3d_dev.capabilities().d3d12.expect("d3d12 caps");
+        let (d3d_budget_b, d3d_usage_b, _, _) =
+            d3d_dev.query_video_memory_details().unwrap_or((0, 0, 0, 0));
+        full_json.push_str("    \"d3d12\": {\n");
+        let _ = writeln!(
+            full_json,
+            "      \"device_name\": \"{}\",",
+            escape_json(&d3d_info.description)
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"luid_hex\": \"{}\",",
+            format_luid_hex(&d3d_dev.capabilities().adapter_luid)
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"shader_model\": \"{}.{}\",",
+            d3d_caps.shader_model_major, d3d_caps.shader_model_minor
+        );
+        let _ = writeln!(full_json, "      \"dxr_tier\": {},", d3d_caps.dxr_tier);
+        let _ = writeln!(
+            full_json,
+            "      \"memory_budget_bytes\": {},",
+            d3d_budget_b
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"memory_used_bytes\": {},",
+            d3d_usage_b.max(peak_d3d_used_bytes)
+        );
+        full_json.push_str("    }\n");
+    } else {
+        full_json.push_str("    \"d3d12\": {\"status\": \"skipped_vulkan_only\"}\n");
+    }
+    full_json.push_str("  }\n");
+    full_json.push_str("}\n");
+
+    if let Some(parent) = out_path.parent() {
+        if let Err(err) = fs::create_dir_all(parent) {
+            eprintln!("Failed to create trace directory: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Err(err) = fs::write(&out_path, &full_json) {
+        eprintln!("Failed to write {}: {err}", out_path.display());
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "[trace] wrote M6 Async Endurance hardware telemetry to {} ({} B, rows_lost={})",
         out_path.display(),
         full_json.len(),
         snap.rows_lost

@@ -10,6 +10,9 @@
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html
 
 use crate::allocator::GpuResourceAllocator;
+use crate::async_compute::{
+    select_async_compute_queue, AsyncComputeTopology, QueueFamilyProps, QueueSelection,
+};
 use crate::oracle::{fnv1a_64, sha256_hex, OracleFrameOutput, ORACLE_TARGET_SIZE};
 use crate::{
     BackendKind, CommandQueueDesc, CommandQueueHandle, CommandQueueKind, FenceHandle,
@@ -133,8 +136,8 @@ const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR: u32 = 1_000_348_
 
 const VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: u32 = 2;
 
-const VK_QUEUE_GRAPHICS_BIT: VkFlags = 0x1;
-const VK_QUEUE_COMPUTE_BIT: VkFlags = 0x2;
+pub(crate) const VK_QUEUE_GRAPHICS_BIT: VkFlags = 0x1;
+pub(crate) const VK_QUEUE_COMPUTE_BIT: VkFlags = 0x2;
 const VK_QUEUE_TRANSFER_BIT: VkFlags = 0x4;
 
 pub(crate) const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: VkFlags = 0x1;
@@ -185,6 +188,7 @@ pub(crate) const VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT: VkFlags = 0x0000_0080;
 pub(crate) const VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT: VkFlags = 0x0000_0100;
 pub(crate) const VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT: VkFlags = 0x0000_0200;
 pub(crate) const VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT: VkFlags = 0x0000_0400;
+pub(crate) const VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT: VkFlags = 0x0000_0800;
 pub(crate) const VK_PIPELINE_STAGE_TRANSFER_BIT: VkFlags = 0x0000_1000;
 pub(crate) const VK_PIPELINE_STAGE_HOST_BIT: VkFlags = 0x0000_4000;
 
@@ -199,6 +203,7 @@ pub(crate) const VK_ACCESS_HOST_READ_BIT: VkFlags = 0x0000_2000;
 
 pub(crate) const VK_SHADER_STAGE_VERTEX_BIT: VkFlags = 0x1;
 pub(crate) const VK_SHADER_STAGE_FRAGMENT_BIT: VkFlags = 0x10;
+pub(crate) const VK_SHADER_STAGE_COMPUTE_BIT: VkFlags = 0x20;
 pub(crate) const VK_VERTEX_INPUT_RATE_VERTEX: u32 = 0;
 pub(crate) const VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: u32 = 3;
 pub(crate) const VK_POLYGON_MODE_FILL: u32 = 0;
@@ -1354,6 +1359,9 @@ pub struct VulkanAdapterInfo {
     pub luid_valid: bool,
     pub graphics_queue_family: u32,
     pub async_transfer_queue_family: Option<u32>,
+    pub async_compute_queue_family: Option<u32>,
+    pub async_compute_topology: AsyncComputeTopology,
+    pub async_compute_selection: QueueSelection,
     pub device_local_heap_bytes: u64,
     pub max_image_dimension_2d: u32,
     pub ray_tracing_supported: bool,
@@ -1688,6 +1696,20 @@ pub(crate) fn inspect_physical_device(
         })
         .map(|idx| idx as u32);
 
+    let qf_props: Vec<QueueFamilyProps> = qfs
+        .iter()
+        .enumerate()
+        .map(|(idx, q)| QueueFamilyProps {
+            index: idx as u32,
+            queue_flags: q.queue_flags,
+            queue_count: q.queue_count,
+        })
+        .collect();
+    let async_compute_selection = select_async_compute_queue(&qf_props, graphics_queue_family);
+    let async_compute_queue_family = (async_compute_selection.topology
+        == AsyncComputeTopology::DedicatedFamily)
+        .then_some(async_compute_selection.compute_family);
+
     let mut mem_props2: VkPhysicalDeviceMemoryProperties2 = unsafe { zeroed() };
     mem_props2.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
     unsafe { (fns.get_physical_device_memory_properties2)(phys, &mut mem_props2) };
@@ -1715,6 +1737,9 @@ pub(crate) fn inspect_physical_device(
         luid_valid: id_props.device_luid_valid == VK_TRUE,
         graphics_queue_family,
         async_transfer_queue_family,
+        async_compute_queue_family,
+        async_compute_topology: async_compute_selection.topology,
+        async_compute_selection,
         device_local_heap_bytes,
         max_image_dimension_2d: props2.properties.max_image_dimension_2d,
         ray_tracing_supported,
@@ -1887,7 +1912,9 @@ pub struct VulkanDevice {
     device: VkDevice,
     graphics_queue: VkQueue,
     async_transfer_queue: VkQueue,
+    async_compute_queue: VkQueue,
     command_pool: VkCommandPool,
+    compute_command_pool: VkCommandPool,
     adapter_info: VulkanAdapterInfo,
     caps: RhiCapabilities,
     dynamic_rendering_enabled: bool,
@@ -1965,14 +1992,21 @@ impl VulkanDevice {
         let (physical_device, adapter_info, dynamic_rendering, has_push_desc_ext) =
             candidates.swap_remove(best_idx);
 
-        let priority = 1.0f32;
+        let priorities_two = [1.0f32, 1.0f32];
+        let gfx_queue_count = if adapter_info.async_compute_topology
+            == AsyncComputeTopology::SecondaryInGraphicsFamily
+        {
+            2
+        } else {
+            1
+        };
         let mut queue_infos = vec![VkDeviceQueueCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
             p_next: ptr::null(),
             flags: 0,
             queue_family_index: adapter_info.graphics_queue_family,
-            queue_count: 1,
-            p_queue_priorities: &priority,
+            queue_count: gfx_queue_count,
+            p_queue_priorities: priorities_two.as_ptr(),
         }];
         if let Some(xfer_qf) = adapter_info.async_transfer_queue_family {
             if xfer_qf != adapter_info.graphics_queue_family {
@@ -1982,7 +2016,19 @@ impl VulkanDevice {
                     flags: 0,
                     queue_family_index: xfer_qf,
                     queue_count: 1,
-                    p_queue_priorities: &priority,
+                    p_queue_priorities: priorities_two.as_ptr(),
+                });
+            }
+        }
+        if let Some(cmp_qf) = adapter_info.async_compute_queue_family {
+            if queue_infos.iter().all(|q| q.queue_family_index != cmp_qf) {
+                queue_infos.push(VkDeviceQueueCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                    p_next: ptr::null(),
+                    flags: 0,
+                    queue_family_index: cmp_qf,
+                    queue_count: 1,
+                    p_queue_priorities: priorities_two.as_ptr(),
                 });
             }
         }
@@ -2124,6 +2170,20 @@ impl VulkanDevice {
                 }
             }
         }
+        let cmp_sel = adapter_info.async_compute_selection;
+        let mut async_compute_queue = graphics_queue;
+        if cmp_sel.compute_family != adapter_info.graphics_queue_family
+            || cmp_sel.compute_queue_index != 0
+        {
+            unsafe {
+                (device_fns.get_device_queue)(
+                    device,
+                    cmp_sel.compute_family,
+                    cmp_sel.compute_queue_index,
+                    &mut async_compute_queue,
+                );
+            }
+        }
 
         let pool_info = VkCommandPoolCreateInfo {
             s_type: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -2144,6 +2204,32 @@ impl VulkanDevice {
                 ErrorKind::BackendFailure,
                 "rhi::vulkan",
                 format!("vkCreateCommandPool failed: {res}"),
+            ));
+        }
+
+        let compute_pool_info = VkCommandPoolCreateInfo {
+            queue_family_index: cmp_sel.compute_family,
+            ..pool_info
+        };
+        let mut compute_command_pool: VkCommandPool = VK_NULL_HANDLE;
+        let cmp_pool_res = unsafe {
+            (device_fns.create_command_pool)(
+                device,
+                &compute_pool_info,
+                ptr::null(),
+                &mut compute_command_pool,
+            )
+        };
+        if cmp_pool_res != VK_SUCCESS {
+            unsafe {
+                (device_fns.destroy_command_pool)(device, command_pool, ptr::null());
+                (device_fns.destroy_device)(device, ptr::null());
+                (instance_fns.destroy_instance)(instance, ptr::null());
+            }
+            return Err(RexsError::new(
+                ErrorKind::BackendFailure,
+                "rhi::vulkan",
+                format!("vkCreateCommandPool(compute) failed: {cmp_pool_res}"),
             ));
         }
 
@@ -2211,7 +2297,9 @@ impl VulkanDevice {
             device,
             graphics_queue,
             async_transfer_queue,
+            async_compute_queue,
             command_pool,
+            compute_command_pool,
             adapter_info,
             caps,
             dynamic_rendering_enabled: dynamic_rendering,
@@ -2233,6 +2321,26 @@ impl VulkanDevice {
     #[must_use]
     pub const fn has_distinct_async_transfer_queue(&self) -> bool {
         self.adapter_info.async_transfer_queue_family.is_some()
+    }
+
+    #[must_use]
+    pub const fn has_dedicated_async_compute_queue(&self) -> bool {
+        self.adapter_info.async_compute_queue_family.is_some()
+    }
+
+    #[must_use]
+    pub const fn async_compute_topology(&self) -> AsyncComputeTopology {
+        self.adapter_info.async_compute_topology
+    }
+
+    #[must_use]
+    pub const fn async_compute_queue_family(&self) -> u32 {
+        self.adapter_info.async_compute_selection.compute_family
+    }
+
+    #[must_use]
+    pub const fn graphics_queue_family(&self) -> u32 {
+        self.adapter_info.graphics_queue_family
     }
 
     #[must_use]
@@ -2273,6 +2381,21 @@ impl VulkanDevice {
     #[must_use]
     pub(crate) const fn command_pool(&self) -> VkCommandPool {
         self.command_pool
+    }
+
+    #[must_use]
+    pub(crate) const fn compute_command_pool(&self) -> VkCommandPool {
+        self.compute_command_pool
+    }
+
+    #[must_use]
+    pub(crate) const fn graphics_queue(&self) -> VkQueue {
+        self.graphics_queue
+    }
+
+    #[must_use]
+    pub(crate) const fn async_compute_queue(&self) -> VkQueue {
+        self.async_compute_queue
     }
 
     #[must_use]
@@ -2339,15 +2462,39 @@ impl VulkanDevice {
         preferred_mem: VkFlags,
         required_mem: VkFlags,
     ) -> Result<(VkBuffer, VkDeviceMemory), RexsError> {
+        self.create_buffer_with_sharing(size, usage, preferred_mem, required_mem, &[])
+    }
+
+    pub(crate) fn create_buffer_with_sharing(
+        &self,
+        size: u64,
+        usage: VkFlags,
+        preferred_mem: VkFlags,
+        required_mem: VkFlags,
+        queue_families: &[u32],
+    ) -> Result<(VkBuffer, VkDeviceMemory), RexsError> {
+        let concurrent = queue_families.len() > 1;
         let buf_info = VkBufferCreateInfo {
             s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
             p_next: ptr::null(),
             flags: 0,
             size,
             usage,
-            sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
-            queue_family_index_count: 0,
-            p_queue_family_indices: ptr::null(),
+            sharing_mode: if concurrent {
+                VK_SHARING_MODE_CONCURRENT
+            } else {
+                VK_SHARING_MODE_EXCLUSIVE
+            },
+            queue_family_index_count: if concurrent {
+                queue_families.len() as u32
+            } else {
+                0
+            },
+            p_queue_family_indices: if concurrent {
+                queue_families.as_ptr()
+            } else {
+                ptr::null()
+            },
         };
         let mut buffer: VkBuffer = VK_NULL_HANDLE;
         let res = unsafe {
@@ -2514,10 +2661,17 @@ impl VulkanDevice {
     }
 
     pub(crate) fn alloc_and_begin_cmd(&self) -> Result<VkCommandBuffer, RexsError> {
+        self.alloc_and_begin_cmd_in_pool(self.command_pool)
+    }
+
+    pub(crate) fn alloc_and_begin_cmd_in_pool(
+        &self,
+        pool: VkCommandPool,
+    ) -> Result<VkCommandBuffer, RexsError> {
         let alloc_info = VkCommandBufferAllocateInfo {
             s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
             p_next: ptr::null(),
-            command_pool: self.command_pool,
+            command_pool: pool,
             level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
             command_buffer_count: 1,
         };
@@ -2541,7 +2695,7 @@ impl VulkanDevice {
         let res = unsafe { (self.device_fns.begin_command_buffer)(cmd, &begin_info) };
         if res != VK_SUCCESS {
             unsafe {
-                (self.device_fns.free_command_buffers)(self.device, self.command_pool, 1, &cmd);
+                (self.device_fns.free_command_buffers)(self.device, pool, 1, &cmd);
             }
             return Err(RexsError::new(
                 ErrorKind::BackendFailure,
@@ -2550,6 +2704,143 @@ impl VulkanDevice {
             ));
         }
         Ok(cmd)
+    }
+
+    pub(crate) fn free_cmd_in_pool(&self, pool: VkCommandPool, cmd: VkCommandBuffer) {
+        unsafe {
+            (self.device_fns.free_command_buffers)(self.device, pool, 1, &cmd);
+        }
+    }
+
+    pub(crate) fn create_timeline_semaphore(
+        &self,
+        initial_value: u64,
+    ) -> Result<VkSemaphore, RexsError> {
+        if !self.adapter_info.capabilities.timeline_semaphore {
+            return Err(RexsError::new(
+                ErrorKind::Unsupported,
+                "rhi::vulkan",
+                "timeline_semaphore is not supported on this device",
+            ));
+        }
+        let type_info = VkSemaphoreTypeCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+            p_next: ptr::null(),
+            semaphore_type: VK_SEMAPHORE_TYPE_TIMELINE,
+            initial_value,
+        };
+        let sem_info = VkSemaphoreCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+            p_next: (&raw const type_info).cast(),
+            flags: 0,
+        };
+        let mut sem: VkSemaphore = VK_NULL_HANDLE;
+        let res = unsafe {
+            (self.device_fns.create_semaphore)(self.device, &sem_info, ptr::null(), &mut sem)
+        };
+        if res != VK_SUCCESS {
+            return Err(RexsError::new(
+                ErrorKind::BackendFailure,
+                "rhi::vulkan",
+                format!("vkCreateSemaphore(timeline) failed: {res}"),
+            ));
+        }
+        Ok(sem)
+    }
+
+    pub(crate) fn destroy_semaphore_raw(&self, sem: VkSemaphore) {
+        if sem != VK_NULL_HANDLE {
+            unsafe {
+                (self.device_fns.destroy_semaphore)(self.device, sem, ptr::null());
+            }
+        }
+    }
+
+    pub(crate) fn wait_timeline_semaphore(
+        &self,
+        sem: VkSemaphore,
+        value: u64,
+    ) -> Result<(), RexsError> {
+        let wait_info = VkSemaphoreWaitInfo {
+            s_type: VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            semaphore_count: 1,
+            p_semaphores: &sem,
+            p_values: &value,
+        };
+        let res = unsafe { (self.device_fns.wait_semaphores)(self.device, &wait_info, u64::MAX) };
+        if res != VK_SUCCESS {
+            return Err(RexsError::new(
+                ErrorKind::BackendFailure,
+                "rhi::vulkan",
+                format!("vkWaitSemaphores({value}) failed: {res}"),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn submit_queue_timeline(
+        &self,
+        queue: VkQueue,
+        cmd: VkCommandBuffer,
+        wait_sems: &[(VkSemaphore, u64, VkFlags)],
+        signal_sems: &[(VkSemaphore, u64)],
+    ) -> Result<(), RexsError> {
+        let wait_handles: Vec<VkSemaphore> = wait_sems.iter().map(|&(s, _, _)| s).collect();
+        let wait_vals: Vec<u64> = wait_sems.iter().map(|&(_, v, _)| v).collect();
+        let wait_stages: Vec<VkFlags> = wait_sems.iter().map(|&(_, _, st)| st).collect();
+        let sig_handles: Vec<VkSemaphore> = signal_sems.iter().map(|&(s, _)| s).collect();
+        let sig_vals: Vec<u64> = signal_sems.iter().map(|&(_, v)| v).collect();
+
+        let tl_info = VkTimelineSemaphoreSubmitInfo {
+            s_type: VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+            p_next: ptr::null(),
+            wait_semaphore_value_count: wait_vals.len() as u32,
+            p_wait_semaphore_values: if wait_vals.is_empty() {
+                ptr::null()
+            } else {
+                wait_vals.as_ptr()
+            },
+            signal_semaphore_value_count: sig_vals.len() as u32,
+            p_signal_semaphore_values: if sig_vals.is_empty() {
+                ptr::null()
+            } else {
+                sig_vals.as_ptr()
+            },
+        };
+        let submit = VkSubmitInfo {
+            s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            p_next: (&raw const tl_info).cast(),
+            wait_semaphore_count: wait_handles.len() as u32,
+            p_wait_semaphores: if wait_handles.is_empty() {
+                ptr::null()
+            } else {
+                wait_handles.as_ptr()
+            },
+            p_wait_dst_stage_mask: if wait_stages.is_empty() {
+                ptr::null()
+            } else {
+                wait_stages.as_ptr()
+            },
+            command_buffer_count: 1,
+            p_command_buffers: &cmd,
+            signal_semaphore_count: sig_handles.len() as u32,
+            p_signal_semaphores: if sig_handles.is_empty() {
+                ptr::null()
+            } else {
+                sig_handles.as_ptr()
+            },
+        };
+        let res = unsafe { (self.device_fns.queue_submit)(queue, 1, &submit, VK_NULL_HANDLE) };
+        if res != VK_SUCCESS {
+            return Err(RexsError::new(
+                ErrorKind::BackendFailure,
+                "rhi::vulkan",
+                format!("vkQueueSubmit(timeline) failed: {res}"),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn submit_and_wait(&self, cmd: VkCommandBuffer) -> Result<(), RexsError> {
@@ -3743,8 +4034,16 @@ impl Drop for VulkanDevice {
         unsafe {
             let _ = (self.device_fns.device_wait_idle)(self.device);
             let _ = (self.device_fns.queue_wait_idle)(self.graphics_queue);
+            let _ = (self.device_fns.queue_wait_idle)(self.async_compute_queue);
             for &sem in self.fences.values() {
                 (self.device_fns.destroy_semaphore)(self.device, sem, ptr::null());
+            }
+            if self.compute_command_pool != VK_NULL_HANDLE {
+                (self.device_fns.destroy_command_pool)(
+                    self.device,
+                    self.compute_command_pool,
+                    ptr::null(),
+                );
             }
             if self.command_pool != VK_NULL_HANDLE {
                 (self.device_fns.destroy_command_pool)(self.device, self.command_pool, ptr::null());
