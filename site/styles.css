@@ -480,57 +480,61 @@ html[data-theme="dark"] .icon-moon {
   padding: 28px 32px 30px;
 }
 
-/* 7-Stage Chunky Progress Stepper */
+/* 10-Stage Clean 2x5 Card Grid */
 .progress-rail {
   display: grid;
-  grid-template-columns: repeat(7, minmax(0, 1fr));
-  gap: 8px;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 12px;
   margin: 4px 0 24px;
-  position: relative;
 }
 
 .rail-node {
   position: relative;
+  min-width: 0;
   display: flex;
   flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
+  gap: 10px;
+  padding: 14px 14px 13px;
+  border-radius: 13px;
+  background: var(--bg-subtle);
+  border: 1.5px solid var(--border);
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.rail-node.is-done {
+  background: var(--accent-emerald-bg);
+  border-color: var(--accent-emerald-border);
+}
+
+.rail-node.is-active {
+  background: var(--accent-blue-bg);
+  border-color: var(--accent-blue-border);
+  box-shadow: 0 0 0 3px var(--accent-blue-bg);
+}
+
+.rail-card-top {
+  width: 100%;
+  display: flex;
   align-items: center;
-  text-align: center;
-  gap: 9px;
-}
-
-.rail-node::before {
-  content: "";
-  position: absolute;
-  top: 21px;
-  left: -50%;
-  right: 50%;
-  height: 4px;
-  background: var(--border);
-  z-index: 0;
-}
-
-.rail-node:first-child::before {
-  display: none;
-}
-
-.rail-node.is-done::before,
-.rail-node.is-active::before {
-  background: #10b981;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
 }
 
 .rail-dot {
-  position: relative;
-  z-index: 1;
-  width: 46px;
-  height: 46px;
+  flex-shrink: 0;
+  width: 32px;
+  height: 32px;
   border-radius: 50%;
   display: flex;
   align-items: center;
   justify-content: center;
-  background: var(--bg-subtle);
-  border: 2.5px solid var(--border-strong);
+  background: var(--bg-surface);
+  border: 2px solid var(--border-strong);
   color: var(--text-secondary);
-  font-size: 15px;
+  font-size: 13.5px;
   font-weight: 800;
 }
 
@@ -544,14 +548,15 @@ html[data-theme="dark"] .icon-moon {
   background: #2563eb;
   border-color: #2563eb;
   color: #ffffff;
-  box-shadow: 0 0 0 5px var(--accent-blue-bg);
 }
 
 .rail-label {
-  font-size: 14.5px;
+  font-size: 14px;
   font-weight: 700;
   color: var(--text-secondary);
-  line-height: 1.25;
+  line-height: 1.32;
+  overflow-wrap: break-word;
+  width: 100%;
 }
 
 .rail-node.is-done .rail-label {
@@ -563,10 +568,10 @@ html[data-theme="dark"] .icon-moon {
 }
 
 .rail-sub {
-  font-size: 12.5px;
+  font-size: 11.5px;
   font-weight: 700;
   color: var(--text-muted);
-  margin-top: -5px;
+  white-space: nowrap;
 }
 
 .rail-node.is-done .rail-sub {
@@ -1747,6 +1752,13 @@ body.modal-open {
   overflow-wrap: anywhere;
 }
 
+/* Tablet (<= 920px): 2-column x 5-row card grid before mobile compact sizing */
+@media (max-width: 920px) {
+  .progress-rail {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 /* Responsive Mobile (<= 760px, verified at 390px) */
 @media (max-width: 760px) {
   .container {
@@ -1850,58 +1862,33 @@ body.modal-open {
 
   .progress-rail {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 14px 12px;
+    gap: 10px;
     margin: 0 0 20px;
   }
 
   .rail-node {
-    min-width: 0;
-    flex-direction: row;
-    text-align: left;
-    align-items: center;
-    gap: 10px;
-    padding: 8px 10px;
+    padding: 11px 11px 12px;
+    gap: 8px;
     border-radius: 12px;
-    background: var(--bg-subtle);
-    border: 1.5px solid var(--border);
-  }
-
-  .rail-node.is-done {
-    background: var(--accent-emerald-bg);
-    border-color: var(--accent-emerald-border);
   }
 
   .rail-node.is-active {
-    background: var(--accent-blue-bg);
-    border-color: var(--accent-blue-border);
-  }
-
-  .rail-node::before {
-    display: none;
-  }
-
-  .rail-dot {
-    width: 34px;
-    height: 34px;
-    flex-shrink: 0;
-    font-size: 13px;
-  }
-
-  .rail-node.is-active .rail-dot {
     box-shadow: none;
   }
 
-  .rail-text {
-    min-width: 0;
+  .rail-dot {
+    width: 28px;
+    height: 28px;
+    font-size: 12.5px;
   }
 
   .rail-label {
-    font-size: 13.5px;
+    font-size: 13px;
+    line-height: 1.3;
   }
 
   .rail-sub {
-    margin-top: 1px;
-    font-size: 12px;
+    font-size: 11px;
   }
 
   .day-title {

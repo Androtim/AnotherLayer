@@ -5,38 +5,61 @@
   "release_name": "XBuild",
   "beta_series": "Build 1, Build 2, ...",
   "first_beta_release": "XBuild Build 1",
-  "beta_milestone": "M6",
-  "current_stage": "M5 (In Progress)",
-  "status_note": "Stage M5 in progress (Entry #7 complete): passed the real 30-minute unattended RTX 4060 Ti endurance soak (rexs-gpu-probe --m5-30min-soak: 1,800.00s, 31 samples, 6/6 bidirectional recoveries under +1,920 MiB external surge, +0.0000 MiB/min steady-state OLS watchdog slope Healthy, 0 OOM, 0 device-lost, rows_lost == 0), following Entry #6's live W^X PE64 execution pipeline (0 #UD traps), SPIR-V 1.5 OpLoopMerge + Vertex/Fragment emitters (64/64 bit-exact), and N=3 ABBA (-93.75% VRAM, -91.06% upload time). Multi-hour soak & real Linux AMD RX 7900 XTX testing remain pending before XBuild Build 1.",
-  "plain_status_note": "Stages 0–4 are complete, and Stage 5 stability & Linux support are moving fast! In Entry #7, our RTX 4060 Ti completed a real 30-minute unattended endurance test across 6 back-to-back 1.9 GB memory-pressure cycles: it recovered 6 out of 6 times with zero crashes and a flat +0.0000 MiB/min leak-watchdog slope. Earlier, we ran live x86-64 machine code in W^X protected memory with zero crashes, verified GPU shader loops bit-exact, and cut small-texture allocation memory by 93.8%. Multi-hour testing and real Linux AMD hardware verification are up next before launching XBuild Build 1.",
+  "beta_milestone": "M9",
+  "current_stage": "M4 (In Progress)",
+  "status_note": "4 of 10 stages done (M0–M3 complete, Stage 5 / M4 System APIs, Files, Audio & Input in progress): Entry #11 united all 8 workspace crates in a live 3-frame 1280x720 D32_SFLOAT RTX 4060 Ti E2E run (4 W^X PE64 threads, 5/5 XAsync VFS assets, RXSC disk shader cache, SSIM 0.999908–0.999910, Watchdog Healthy, rows_lost == 0), AND @arthurvanl completed the first full Linux Wayland + AMD Radeon RX 6600 (Mesa RADV, Vulkan 1.4.363) hardware verification (4K RT ON SSIM 1.000000, 30-min soak 6/6 recoveries +0.0285 MiB/min Healthy, vendor_align=4096 B).",
+  "plain_status_note": "4 of 10 stages done · Stage 5 (System APIs, Files, Audio & Input) active! Today we united all 8 parts of the codebase in a single live 3-frame 3D run on our Windows RTX 4060 Ti, and contributor @arthurvanl completed our first full Linux AMD RX 6600 (Mesa RADV) hardware verification — passing both 4K ray tracing (SSIM 1.000000) and the full 30-minute zero-leak soak (6/6 recoveries). Next up: finishing controller input, live audio mixing, video decode, and remaining Win64/GDK shims before translating real console GPU command lists.",
   "repo_visibility": "private-preview",
   "contact_email": "contact@minixs.dev",
   "planned_public_domain": "progress.minixs.dev",
   "hosting_provider": "Cloudflare Pages (Cloudflare, Inc., 101 Townsend St, San Francisco, CA 94107, USA)",
-  "brand_transition_rule": "Keep working codename ReXS during M0-M5; transition display_name to XBuild at M6 working beta (starting with XBuild Build 1, followed by Build 2, Build 3, etc.).",
+  "brand_transition_rule": "Keep working codename ReXS during M0-M8; transition display_name to XBuild at M9 working beta (starting with XBuild Build 1, followed by Build 2, Build 3, etc.).",
   "verification_rigs": [
     {
       "id": "rig1-nvidia",
       "label": "NVIDIA RTX 4060 Ti 8 GB / i7-13700F",
       "os": "Windows (64-bit)",
-      "backends": ["Vulkan", "DirectX 12"],
+      "backends": ["Vulkan 1.4.357", "DirectX 12"],
       "m2_bringup_status": "pass",
-      "m2_bringup_label": "Graphics & Smart Memory: Passed",
+      "m2_bringup_label": "VERIFIED: M0–M3 + 30-Min Soak + 3-Frame E2E",
       "m4_4k_parity_status": "pass",
-      "m4_4k_parity_label": "4K Ray Tracing & Display: Passed (100% Match)",
-      "m4_rayquery_note": "4K test scenes (RT OFF & ON, 8.29M rays), branching/textures & shader loops matched 100% · W^X PE64 runtime passed (0 #UD) · 30-min 6-cycle soak passed (+0.0000 MiB/min OLS, 6/6 recoveries) · N=3 ABBA -93.8% VRAM",
-      "runtime_fps_status": "in_progress",
-      "runtime_fps_label": "M5 Soak & ABBA Harness: 30-Min 6-Cycle Soak Passed (Multi-Hour Pending)"
+      "m4_4k_parity_label": "4K RT OFF/ON: Passed (SSIM 1.000000)",
+      "m4_rayquery_note": "Verified across M0–M4: 4K RT OFF/ON (8.29M rays, SSIM 1.000000), all-8-crates 3-frame 1280x720 E2E (SSIM 0.999908–0.999910), 30-min 6-cycle soak (6/6 recoveries, +0.0000 MiB/min OLS Healthy), N=3 ABBA -93.8% VRAM",
+      "runtime_fps_status": "pending",
+      "runtime_fps_label": "Full FPS Benchmarks: Planned in Stage 9 (M8)"
     },
     {
-      "id": "rig2-amd",
+      "id": "rig2-amd-rx6600",
+      "label": "AMD Radeon RX 6600 8 GB (@arthurvanl)",
+      "os": "Linux Wayland (Mesa RADV, Vulkan 1.4.363)",
+      "backends": ["Vulkan 1.4.363 (Mesa RADV)"],
+      "m2_bringup_status": "pass",
+      "m2_bringup_label": "VERIFIED: 30-Min Soak (6/6 Recoveries, Healthy)",
+      "m4_4k_parity_status": "pass",
+      "m4_4k_parity_label": "4K RT ON: Passed (SSIM 1.000000)",
+      "m4_rayquery_note": "Contributed by @arthurvanl on Linux Wayland Mesa RADV (Vulkan 1.4.363): 4K RT ON SSIM 1.000000, 30-min soak 6/6 recoveries (+0.0285 MiB/min OLS Healthy), vendor_align=4096 B, PRs #8/#9/#10/#11",
+      "runtime_fps_status": "pending",
+      "runtime_fps_label": "Full FPS Benchmarks: Planned in Stage 9 (M8)"
+    },
+    {
+      "id": "rig3-amd-rx7900xtx",
       "label": "AMD RX 7900 XTX 24 GB / i7-10700K",
       "os": "Windows + Linux (64-bit)",
       "backends": ["Vulkan", "DirectX 12"],
       "m2_bringup_status": "pending",
-      "m2_bringup_label": "Graphics Setup: Upcoming",
+      "m2_bringup_label": "Target Hardware: Upcoming",
       "runtime_fps_status": "pending",
-      "runtime_fps_label": "Full Runtime Benchmarks: Coming in Stage M5"
+      "runtime_fps_label": "Full FPS Benchmarks: Planned in Stage 9 (M8)"
+    },
+    {
+      "id": "rig4-intel-arc",
+      "label": "Intel Arc Graphics (Target)",
+      "os": "Windows + Linux (64-bit)",
+      "backends": ["Vulkan", "DirectX 12"],
+      "m2_bringup_status": "pending",
+      "m2_bringup_label": "Planned Multi-Vendor Target",
+      "runtime_fps_status": "pending",
+      "runtime_fps_label": "Full FPS Benchmarks: Planned in Stage 9 (M8)"
     }
   ]
 }

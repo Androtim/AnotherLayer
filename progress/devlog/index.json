@@ -4,8 +4,8 @@
     {
       "date": "2026-12-15",
       "file": "2026-12-15.json",
-      "title": "Day 1: M0–M4 Complete + Entry #6 Live W^X PE64 Execution & Shader Loops Verified",
-      "stage": "M5 In Progress",
+      "title": "Day 1: 10-Stage Roadmap (4/10 Done) — All-Crates 3-Frame E2E Slice (Entry #11) & Linux AMD RX 6600 Mesa RADV Verified",
+      "stage": "M4 In Progress",
       "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"]
     }
   ]

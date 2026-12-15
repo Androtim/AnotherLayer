@@ -1,6 +1,6 @@
 # ReXS (→ XBuild) Architecture Charter
 
-> **Scope & Design Basis:** Standalone architecture and engineering charter for **ReXS** (working engineering codename during `M0`–`M5`; public product name **XBuild**, starting with beta **`XBuild Build 1`**, followed by `Build 2`, etc.), a Windows + Linux compatibility layer built from scratch. Grounded strictly in public hardware/API specifications and empirical hardware verification.
+> **Scope & Design Basis:** Standalone architecture and engineering charter for **ReXS** (working engineering codename during `M0`–`M8`; public product name **XBuild**, starting with beta **`XBuild Build 1`**, followed by `Build 2`, etc. at `M9`), a Windows + Linux compatibility layer built from scratch. Grounded strictly in public hardware/API specifications and empirical hardware verification.
 
 ---
 
@@ -109,16 +109,19 @@ Do not re-introduce any of the following empirically falsified approaches withou
 
 ---
 
-## 7. Milestone Gates (`M0` – `M6`)
+## 7. Milestone Gates (`M0` – `M9`)
 
 Every milestone enforces a **"Delete Before Advancing"** declutter audit (purge dead toggles/speculative code, verify zero orphan crates, verify `rows_lost == 0` telemetry):
 
 | Gate | Scope | Exit Criteria |
 | :--- | :--- | :--- |
-| **M0** | **Foundation & Governance** | Git repo initialized with `LICENSE` (Version 1.0), `CHARTER.md`, `CONTRIBUTING.md`, `CREDITS.md`, `deny.toml`; `xtask policy`, `cargo fmt`, `cargo clippy`, `cargo test`, and CI workflow green across Windows + Linux. |
-| **M1** | **PE64 Mapping & `.pdata` ISA Rewriter** | From-scratch PE64 mapper, static TLS, eager `.pdata` AMD-ISA rewriter (`clzero`/`insertq`/`extrq`/`wait`), minimal HLE reaching first GPU device/queue init with `0` unhandled `#UD` traps and lossless event trace. |
-| **M2** | **Thin `rexs-rhi` Bring-Up & First Draw Oracles** | `D3D12` oracle + `Vulkan 1.3/1.4` backend, 2-level `64 KiB` VA page table, 5-class ownership, shader pipeline with `>= 98%` `spirv-val` pass rate, 100% GPU differential ISA oracle parity, and first deterministic frame `SSIM >= 0.995` vs `D3D12` oracle. |
-| **M3** | **Streaming, Memory Reuse & Closed-Loop VRAM Stability** | Async transfer streaming, `32 MiB` bounded placed reuse, `4 KiB` small-texture pool (with vendor alignment guard), `4 MiB` readback cap, and live closed-loop VRAM pressure recovery passing synthetic thrash/pressure tests with `0` OOM/DRED. |
-| **M4** | **Full Fidelity & Hardware Ray Tracing** | Full command-list/shader coverage, hardware `RayQuery` lowering + serialized AS storage, HDR/VRR swapchain bridge, and deterministic 4K visual parity (`SSIM >= 0.990`) with RT OFF & RT ON. |
-| **M5** | **Cross-Platform Linux Parity & Endurance Soaks** | Full Linux `winevulkan`/WSI feature parity with Windows, multi-hour VRAM pressure soak tests proving bidirectional quality recovery, `0` validation/TDR errors, and `N >= 3` paired `ABBA` median+IQR gates. |
-| **M6** | **Release Hardening & `XBuild Build 1` Packaging** | Automated reproducible build & license manifest, final `LICENSE` v1.0 manifest verification, full regression matrix green on multi-vendor GPU rigs, and maintainer tag for first official public beta **`XBuild Build 1`** (followed by `Build 2`, `Build 3`, ...). |
+| **M0** | **Project Setup & Safety** | Repo initialized with `LICENSE` (Version 1.0), `CHARTER.md`, `CONTRIBUTING.md`, `CREDITS.md`, `deny.toml`; `xtask policy`, `xtask devlog-check`, `cargo fmt`, `cargo clippy`, `cargo test`, dual-OS CI (Windows + Linux), and public tracker green. |
+| **M1** | **Binary Loader & CPU Runtime** | From-scratch PE64 `W^X` loader, `.reloc` rebasing, eager `.pdata` AMD-ISA rewriter (`clzero`/`insertq`/`extrq`/`wait`), multi-threading, isolated per-thread TLS, and Windows SEH unwind (`RtlAddFunctionTable`) with `0` unhandled `#UD` traps. |
+| **M2** | **Graphics Core & Smart Memory** | Live `Vulkan 1.4` & `D3D12` bring-up, 2-level `64 KiB` VA page table, `4 KiB` small-texture pool, closed-loop adaptive VRAM control, `N >= 3` paired `ABBA` checks, and 30-min zero-leak soaks verified on Windows RTX 4060 Ti and Linux AMD RX 6600 (Mesa RADV). |
+| **M3** | **Shader Compiler & 3D Pipeline** | RDNA2 -> SPIR-V 1.5 compiler (branches, loops, `RayQuery`, UBOs, bindless descriptors, official Khronos opcode self-audit, local on-disk shader cache), HDR/VRR swapchain bridge, 4K RT parity, live 3D depth render, and all-crates 3-frame E2E run. |
+| **M4** | **System APIs, Files, Audio & Input** | Sandboxed async VFS streaming, controller/input polling, live OS audio mixing, video frame decode, and Win64/GDK shims backed by real subsystem implementations. |
+| **M5** | **GPU Command Buffer & Draw Translation** | Translating real console GPU command lists, dynamic render passes, resource barriers, indirect draws, and compute dispatches into Vulkan 1.4 / D3D12. |
+| **M6** | **First Boot & Early Rendering** | Booting complex real-world 64-bit workloads through init, asset streaming, loading screens, and first live 3D frames without crashing. |
+| **M7** | **Full Graphics, Audio & Stability Fixes** | Fixing missing shader ops, lighting/shadow/RT artifacts, audio/video sync, controller input responsiveness, and long-session memory stability. |
+| **M8** | **Multi-Vendor Parity & Performance Tuning** | Verifying NVIDIA, AMD (Windows + Linux Mesa RADV), and Intel Arc with repeatable `N >= 3` paired `ABBA` FPS, 1% low frame-pacing, and 4K visual parity (`SSIM >= 0.990`) checks. |
+| **M9** | **First Public Beta (`XBuild Build 1`)** | Final build hardening, launcher support, automated reproducible build & `LICENSE` v1.0 manifest check, release notes, and public beta rollout as **`XBuild Build 1`** (followed by `Build 2`, `Build 3`, ...). |

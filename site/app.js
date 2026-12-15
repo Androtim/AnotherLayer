@@ -156,9 +156,12 @@
     const brand = getActiveBrand();
     const release = cfg.release_name || "XBuild";
     const firstBeta = cfg.first_beta_release || `${release} Build 1`;
-    const stageShort = (cfg.current_stage || "M5").split(" ")[0];
-    const doneStages = (STATE.milestones?.milestones || []).filter((m) => m.status === "pass").length;
-    const totalStages = (STATE.milestones?.milestones || []).length || 7;
+    const stageShort = (cfg.current_stage || "M4").split(" ")[0];
+    const milestonesList = STATE.milestones?.milestones || [];
+    const doneStages = milestonesList.filter((m) => m.status === "pass").length;
+    const totalStages = milestonesList.length || 10;
+    const activeIdx = milestonesList.findIndex((m) => m.status === "in_progress");
+    const activeStageNum = activeIdx >= 0 ? activeIdx + 1 : Math.min(totalStages, doneStages + 1);
     const isLocal = isLocalPreviewHost();
 
     document.title = `${brand} — ${release} Tracker`;
@@ -179,10 +182,10 @@
     const eyebrow = document.getElementById("hero-eyebrow");
     const heroTitle = document.getElementById("hero-title");
     if (brand === release) {
-      eyebrow.textContent = `${firstBeta} · Stage ${stageShort} · ${doneStages} of ${totalStages} stages done`;
+      eyebrow.textContent = `${firstBeta} · ${doneStages} of ${totalStages} stages done · Stage ${activeStageNum} active (${stageShort})`;
       heroTitle.textContent = `${firstBeta} — Working Beta`;
     } else {
-      eyebrow.textContent = `Working codename: ${cfg.working_name || brand} → ${release} (first beta: ${firstBeta}) · Stage ${stageShort} active · ${doneStages} of ${totalStages} stages done`;
+      eyebrow.textContent = `Working codename: ${cfg.working_name || brand} → ${release} (${firstBeta}) · ${doneStages} of ${totalStages} stages done · Stage ${activeStageNum} active (${stageShort})`;
       heroTitle.textContent = `Building ${release} from scratch`;
     }
 
@@ -264,69 +267,42 @@
   }
 
   function computeRailStages() {
-    const map = new Map();
-    for (const m of STATE.milestones?.milestones || []) {
-      map.set(m.id, m);
+    const milestones = STATE.milestones?.milestones || [];
+    if (milestones.length > 0) {
+      return milestones.map((m) => {
+        const state =
+          m.status === "pass"
+            ? "done"
+            : m.status === "in_progress"
+            ? "active"
+            : "pending";
+        const sub =
+          m.status === "pass"
+            ? `${m.id} · Done`
+            : m.status === "in_progress"
+            ? `${m.id} · Active`
+            : `${m.id} · Upcoming`;
+        return {
+          id: m.id,
+          label: m.title,
+          state,
+          sub,
+        };
+      });
     }
-    const gateCount = (m) => {
-      if (!m || !Array.isArray(m.gates)) return { pass: 0, total: 0 };
-      return {
-        pass: m.gates.filter((g) => g.status === "pass").length,
-        total: m.gates.length,
-      };
-    };
 
-    const m0 = map.get("M0");
-    const m1 = map.get("M1");
-    const m2 = map.get("M2");
-    const m3 = map.get("M3");
-    const m4 = map.get("M4");
-    const m5 = map.get("M5");
-    const m6 = map.get("M6");
-
-    const subText = (m, fallback) => {
-      if (!m) return fallback;
-      if (m.status === "pass") return "Done";
-      if (m.status === "in_progress") return "In Progress";
-      return fallback;
-    };
-
+    const firstBeta = STATE.config?.first_beta_release || "XBuild Build 1";
     return [
-      {
-        label: m0?.title || "Project Setup & Safety",
-        state: m0?.status === "pass" ? "done" : m0?.status === "in_progress" ? "active" : "pending",
-        sub: subText(m0, `${gateCount(m0).pass}/${gateCount(m0).total}`),
-      },
-      {
-        label: m1?.title || "Reading Programs & CPU Translation",
-        state: m1?.status === "pass" ? "done" : m1?.status === "in_progress" ? "active" : "pending",
-        sub: subText(m1, `${gateCount(m1).pass}/${gateCount(m1).total}`),
-      },
-      {
-        label: m2?.title || "Connecting to Your Graphics Card",
-        state: m2?.status === "pass" ? "done" : m2?.status === "in_progress" ? "active" : "pending",
-        sub: subText(m2, `${gateCount(m2).pass}/${gateCount(m2).total}`),
-      },
-      {
-        label: m3?.title || "Background Loading & Smart Memory",
-        state: m3?.status === "pass" ? "done" : m3?.status === "in_progress" ? "active" : "pending",
-        sub: subText(m3, `${gateCount(m3).pass}/${gateCount(m3).total}`),
-      },
-      {
-        label: m4?.title || "Shaders, Ray Tracing & 4K Display",
-        state: m4?.status === "pass" ? "done" : m4?.status === "in_progress" ? "active" : "pending",
-        sub: subText(m4, "M4"),
-      },
-      {
-        label: m5?.title || "Linux Support & Long Stability Tests",
-        state: m5?.status === "pass" ? "done" : m5?.status === "in_progress" ? "active" : "pending",
-        sub: subText(m5, "M5"),
-      },
-      {
-        label: m6?.title || `First Public Beta (${STATE.config?.first_beta_release || "XBuild Build 1"})`,
-        state: m6?.status === "pass" ? "done" : m6?.status === "in_progress" ? "active" : "pending",
-        sub: subText(m6, "M6"),
-      },
+      { id: "M0", label: "Project Setup & Safety", state: "done", sub: "M0 · Done" },
+      { id: "M1", label: "Binary Loader & CPU Runtime", state: "done", sub: "M1 · Done" },
+      { id: "M2", label: "Graphics Core & Smart Memory", state: "done", sub: "M2 · Done" },
+      { id: "M3", label: "Shader Compiler & 3D Pipeline", state: "done", sub: "M3 · Done" },
+      { id: "M4", label: "System APIs, Files, Audio & Input", state: "active", sub: "M4 · Active" },
+      { id: "M5", label: "GPU Command Buffer & Draw Translation", state: "pending", sub: "M5 · Upcoming" },
+      { id: "M6", label: "First Boot & Early Rendering", state: "pending", sub: "M6 · Upcoming" },
+      { id: "M7", label: "Full Graphics, Audio & Stability Fixes", state: "pending", sub: "M7 · Upcoming" },
+      { id: "M8", label: "Multi-Vendor Parity & Performance Tuning", state: "pending", sub: "M8 · Upcoming" },
+      { id: "M9", label: `First Public Beta (${firstBeta})`, state: "pending", sub: "M9 · Upcoming" },
     ];
   }
 
@@ -338,17 +314,17 @@
     const stages = computeRailStages();
     stages.forEach((step, idx) => {
       const node = el("div", `rail-node is-${step.state}`);
+      const top = el("div", "rail-card-top");
       const dot = el("div", "rail-dot");
       if (step.state === "done") {
-        dot.appendChild(svgCheckIcon(20, 2.8));
+        dot.appendChild(svgCheckIcon(18, 2.8));
       } else {
         dot.textContent = String(idx + 1);
       }
-      node.appendChild(dot);
-      const textWrap = el("div", "rail-text");
-      textWrap.appendChild(el("div", "rail-label", step.label));
-      textWrap.appendChild(el("div", "rail-sub", step.sub));
-      node.appendChild(textWrap);
+      top.appendChild(dot);
+      top.appendChild(el("div", "rail-sub mono", step.sub));
+      node.appendChild(top);
+      node.appendChild(el("div", "rail-label", step.label));
       rail.appendChild(node);
     });
   }
@@ -1221,16 +1197,16 @@
             m2_bringup_status: "pass",
             m2_bringup_label: "Graphics & Smart Memory: Passed",
             runtime_fps_status: "pending",
-            runtime_fps_label: "Full Runtime Benchmarks: Coming in Stage M5",
+            runtime_fps_label: "Full FPS Benchmarks: Planned in Stage 9 (M8)",
           },
           {
             label: "AMD RX 7900 XTX 24 GB / i7-10700K",
             os: "Windows + Linux (64-bit)",
             backends: ["Vulkan", "DirectX 12"],
             m2_bringup_status: "pending",
-            m2_bringup_label: "Graphics Setup: Upcoming",
+            m2_bringup_label: "Target Hardware: Upcoming",
             runtime_fps_status: "pending",
-            runtime_fps_label: "Full Runtime Benchmarks: Coming in Stage M5",
+            runtime_fps_label: "Full FPS Benchmarks: Planned in Stage 9 (M8)",
           },
         ];
 
@@ -1267,7 +1243,7 @@
         el(
           "span",
           `pill ${statusClass(rig.runtime_fps_status || "pending")}`,
-          rig.runtime_fps_label || "Full Runtime Benchmarks (M5): Coming in M5"
+          rig.runtime_fps_label || "Full FPS Benchmarks: Planned in Stage 9 (M8)"
         )
       );
       row.appendChild(right);

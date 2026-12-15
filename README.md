@@ -2,7 +2,7 @@
 
 **ReXS** is the working engineering codename for **XBuild**, an independent Windows and Linux compatibility layer built from scratch against public hardware and API specifications.
 
-> **Naming (`ReXS` -> `XBuild`):** `ReXS` is the working/engineering codename during bring-up (`M0`–`M5`) — Rust crate names (`rexs-*`), CLI binaries (`rexs-*`), and repository slug (`Androtim/ReXS`) stay unchanged so nothing breaks. At working beta (`M6`), the public product launches as **XBuild** (with beta releases named **`Build 1`**, **`Build 2`**, etc., starting with **`XBuild Build 1`**) via [`progress/config.json`](./progress/config.json).
+> **Naming (`ReXS` -> `XBuild`):** `ReXS` is the working/engineering codename during bring-up (`M0`–`M8`) — Rust crate names (`rexs-*`), CLI binaries (`rexs-*`), and repository slug (`Androtim/ReXS`) stay unchanged so nothing breaks. At working beta (`M9`), the public product launches as **XBuild** (with beta releases named **`Build 1`**, **`Build 2`**, etc., starting with **`XBuild Build 1`**) via [`progress/config.json`](./progress/config.json).
 
 ## Workspace Layout
 
@@ -20,7 +20,7 @@
 ## Progress Tracking & Live Dashboard (`progress/` & `site/`)
 
 - [`progress/config.json`](./progress/config.json) — Display branding (`display_name`, `release_name: "XBuild"`, `first_beta_release: "XBuild Build 1"`), current milestone stage, and hardware rig definitions.
-- [`progress/milestones.json`](./progress/milestones.json) — Gate ledger from `M0` through `M6` (**`XBuild Build 1`** beta, followed by `Build 2`, `Build 3`, ...).
+- [`progress/milestones.json`](./progress/milestones.json) — 10-stage gate ledger from `M0` through `M9` (**`XBuild Build 1`** beta, followed by `Build 2`, `Build 3`, ...).
 - [`progress/devlog/`](./progress/devlog/README.md) — Structured daily engineering logs (`YYYY-MM-DD.json`) + `index.json`.
 - [`progress/traces/`](./progress/traces/m0-adaptive-vram-trace.json) — Synthetic unit-harness telemetry traces emitted by `rexs-rhi` + `rexs-bench`.
 - Live Progress Tracker: **[`https://progress.minixs.dev/`](https://progress.minixs.dev/)** — published from [`site/`](./site/index.html) (static source reading from `progress/`, also previewable locally).
@@ -57,13 +57,13 @@ cargo deny check licenses
 
 ## Engineering Notebook & Collaborator Starter Issues
 
-- [`docs/ENGINEERING_NOTEBOOK.md`](./docs/ENGINEERING_NOTEBOOK.md) — Chronological, append-only low-level developer lab notebook covering every milestone (`M0`–`M5`) with verified RTX 4060 Ti telemetry, citations, and credits.
+- [`docs/ENGINEERING_NOTEBOOK.md`](./docs/ENGINEERING_NOTEBOOK.md) — Chronological, append-only low-level developer lab notebook covering early bring-up (`M0`–`M4`) with verified RTX 4060 Ti telemetry, citations, and credits.
 - [`docs/ENGINEERING_NOTEBOOK.pdf`](./docs/ENGINEERING_NOTEBOOK.pdf) — Print-ready PDF edition with crisp inline vector SVG diagrams (`< 800 KB`).
 - [`docs/STARTER_ISSUES.md`](./docs/STARTER_ISSUES.md) — Scoped collaborator starter issues ready for public opening (Linux AMD RX 7900 XTX, RDNA2 loops, D3D12 parity, endurance soak, XG BC5/BC7 tests, Wayland/X11 WSI).
 
 ## Documentation & Governance
 
-- [CHARTER.md](./CHARTER.md) — Architecture charter, banned dead ends, and milestone gates (`M0`–`M6`).
+- [CHARTER.md](./CHARTER.md) — Architecture charter, banned dead ends, and 10-stage milestone gates (`M0`–`M9`).
 - [LICENSE](./LICENSE) — Version 1.0 Custom Personal-Use & Inbound-PR-Only Source-Available License.
 - [CONTRIBUTING.md](./CONTRIBUTING.md) — Original-work contribution rules, Lightweight Inbound CLA, PR verification, and credit policy.
 - [SECURITY.md](./SECURITY.md) — Private vulnerability reporting and zero-tolerance prohibited-content policy.

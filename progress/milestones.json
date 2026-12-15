@@ -6,229 +6,311 @@
       "title": "Project Setup & Safety",
       "target_brand": "ReXS",
       "status": "pass",
-      "plain_description": "Created a fresh codebase from zero with automatic testing on Windows and Linux plus private backups.",
-      "summary": "Fresh repo setup, license and safety policy checks, workspace crate skeleton, and dual-OS CI.",
-      "exit_criteria": "Git repo initialized with LICENSE (Version 1.0), CHARTER.md, CONTRIBUTING.md, CREDITS.md, deny.toml; xtask policy, cargo fmt, cargo clippy, cargo test, and CI workflow green across Windows + Linux.",
+      "plain_description": "Repo, LICENSE v1.0, automated policy checks, dual-OS CI, and public tracker.",
+      "summary": "Fresh repo setup, LICENSE v1.0, automated policy checks, dual-OS Windows + Linux CI, offsite private backup, and public progress tracker.",
+      "exit_criteria": "Git repo initialized with LICENSE (Version 1.0), CHARTER.md, CONTRIBUTING.md, CREDITS.md, deny.toml; xtask policy, xtask devlog-check, cargo fmt, cargo clippy, cargo test, dual-OS CI, and public tracker green.",
       "gates": [
         {
           "id": "M0-G1",
-          "label": "Project Charter & Open-Source Rules",
+          "label": "Project Charter & LICENSE v1.0 Rules",
           "status": "pass",
           "acceptance_criteria": "LICENSE (Version 1.0), CHARTER.md, CONTRIBUTING.md, CREDITS.md, and deny.toml committed with zero banned origins or proprietary references.",
           "evidence": "Committed in 206de9a; verified by xtask policy."
         },
         {
           "id": "M0-G2",
-          "label": "Automatic Safety & License Checks",
+          "label": "Automated Safety & License Checks",
           "status": "pass",
           "acceptance_criteria": "xtask policy rejects banned tokens, secret patterns, >1 MB blobs, and GPL markers; cargo-deny enforces permissive license allowlist.",
-          "evidence": "xtask policy + xtask devlog-check + deny.toml configured."
+          "evidence": "xtask policy + xtask devlog-check + deny.toml active and enforced on every push."
         },
         {
           "id": "M0-G3",
-          "label": "4-Crate M1 Skeleton & Unit Test Baseline",
+          "label": "8-Crate Workspace & Dual-OS CI (Windows + Linux)",
           "status": "pass",
-          "acceptance_criteria": "rexs-core, rexs-loader, rexs-rhi, and rexs-bench compile with zero warnings under clippy -D warnings and pass unit tests.",
-          "evidence": "All workspace crates build and pass unit/integration tests locally on Windows GNU."
+          "acceptance_criteria": "All workspace crates compile with zero clippy warnings and pass unit/integration tests on Windows + Linux CI plus cargo-deny.",
+          "evidence": "GitHub Actions verify matrix (windows-latest + ubuntu-latest), cargo-deny license-audit, and offsite private backup (.github/workflows/backup-mirror.yml) green."
         },
         {
           "id": "M0-G4",
-          "label": "Private Repository & Backup Mirror Automation",
+          "label": "Public Progress Tracker & Legal Disclosures",
           "status": "pass",
-          "acceptance_criteria": "Private primary repository auto-mirrors to an encrypted offsite private backup on main branch pushes.",
-          "evidence": "Configured in .github/workflows/backup-mirror.yml (hardened from dd045b3)."
-        },
-        {
-          "id": "M0-G5",
-          "label": "Cross-OS CI Verification (Windows + Linux)",
-          "status": "pass",
-          "acceptance_criteria": "GitHub Actions verify matrix (windows-latest + ubuntu-latest) and cargo-deny license-audit job observed green after latest push.",
-          "evidence": "GitHub Actions CI run 49517730225 on a4e659b passed windows-latest (46s), ubuntu-latest (21s), and cargo-deny (20s); offsite private backup run 49517730302 succeeded."
+          "acceptance_criteria": "Static progress tracker (site/ -> dist-site via xtask build-site) with EU/French legal, zero-cookie GDPR privacy, and contact@minixs.dev modal.",
+          "evidence": "Published at progress.minixs.dev with Light/Dark theme toggle, interactive VRAM charts, and full roadmap."
         }
       ]
     },
     {
       "id": "M1",
-      "title": "Reading Programs & CPU Translation",
+      "title": "Binary Loader & CPU Runtime",
       "target_brand": "ReXS",
       "status": "pass",
-      "plain_description": "Reads 64-bit console programs into memory and translates console-only CPU instructions so standard Intel and AMD PCs can run them smoothly.",
-      "summary": "Built-from-scratch PE32+ mapping, static TLS, eager .pdata AMD-ISA rewriter, and minimal Win64/GDK HLE reaching device/queue init.",
-      "exit_criteria": "Built-from-scratch PE64 mapper, static TLS, eager .pdata AMD-ISA rewriter (clzero/insertq/extrq/wait), minimal HLE reaching first GPU device/queue init with 0 unhandled #UD traps and lossless event trace.",
+      "plain_description": "PE64 W^X loader, AMD-ISA rewriter, multi-threading, per-thread TLS, and Windows SEH unwind (RtlAddFunctionTable).",
+      "summary": "From-scratch PE32+ (PE64) mapper with strict W^X permissions, .reloc rebasing, eager .pdata AMD-ISA rewriter, multi-threaded execution, isolated per-thread TLS, and OS SEH unwind registration.",
+      "exit_criteria": "From-scratch PE64 W^X loader, .reloc DIR64/HIGHLOW rebasing, eager .pdata AMD-ISA rewriter (0 unhandled #UD traps), multi-threaded Win64 execution with isolated per-thread TLS, and Windows SEH unwind registration (RtlAddFunctionTable).",
       "gates": [
         {
           "id": "M1-G1",
-          "label": "PE32+ Header, Section & Import Parser",
+          "label": "PE32+ Header, Section & Relocation Parser",
           "status": "pass",
-          "acceptance_criteria": "Parses DOS/COFF/Optional64 headers, section tables, RVA-to-offset mapping, and import lookup tables with bounds validation.",
-          "evidence": "Implemented in crates/rexs-loader/src/lib.rs with synthetic PE64 parser tests."
+          "acceptance_criteria": "Parses DOS/COFF/Optional64 headers, section tables, RVA-to-offset mapping, Import Lookup Tables, and DataDirectory[5] (.reloc DIR64/HIGHLOW/ABSOLUTE).",
+          "evidence": "Implemented in crates/rexs-loader/src/{lib,reloc}.rs with bounds validation and synthetic PE64 parser tests."
         },
         {
           "id": "M1-G2",
-          "label": "Static TLS Directory Mapping & Relocations",
+          "label": "Eager .pdata AMD-ISA Rewriter",
           "status": "pass",
-          "acceptance_criteria": "Maps PE32+ base relocations and initializes static TLS slots cleanly across worker threads.",
-          "evidence": "Implemented DataDirectory[5] (.reloc DIR64/HIGHLOW/ABSOLUTE) applier and DataDirectory[9] (IMAGE_TLS_DIRECTORY64) template extractor + TlsSlotManager in crates/rexs-loader/src/{reloc,tls}.rs with overflow and multi-slot tests."
+          "acceptance_criteria": "Walks .pdata runtime functions and lowers clzero, extrq, insertq, monitorx, and mwaitx to native x86-64/SSE2 thunks with 0 unhandled #UD traps.",
+          "evidence": "Implemented in crates/rexs-loader/src/pdata_isa.rs with section-bounds + 4M OOM guard; verified on 100+ MB 64-bit executables rewriting INSERTQ, MONITORX, and MWAITX upfront in microseconds with 0 unhandled #UD traps."
         },
         {
           "id": "M1-G3",
-          "label": "Eager .pdata AMD-ISA Rewriter",
+          "label": "Live W^X PE64 Execution & Win64 IAT Trampolines",
           "status": "pass",
-          "acceptance_criteria": "Walks .pdata runtime functions and lowers clzero, insertq, extrq, and wait to native x86-64/SSE2 thunks with 0 unhandled #UD traps.",
-          "evidence": "Implemented .pdata walker with section-bounds + 4M OOM guard (verified >300k synthetic entries), x86-64 length/opcode decoder, eager clzero/extrq/insertq/monitorx/mwaitx rewriter, and read-only rexs-inspect CLI; verified on large 100+ MB 64-bit executables containing hundreds of thousands of functions and tens of millions of instructions, rewriting a small handful of AMD-only instructions (INSERTQ, MONITORX, MWAITX) upfront in microseconds with 0 unhandled #UD traps."
+          "acceptance_criteria": "Maps PE64 sections into memory, applies relocations/rewrites before locking strict W^X permissions (never RWX), and routes IAT calls through 36-byte Win64 ABI trampolines.",
+          "evidence": "Implemented in crates/rexs-runtime/src/{mapper,binder}.rs; verified native Win64 entry execution returning 0x0000_0100_0000_0006 with 0 #UD traps and rows_lost == 0."
         },
         {
           "id": "M1-G4",
-          "label": "Minimal Win64 HLE & Lossless Event Trace",
+          "label": "Multi-Threading, Per-Thread TLS & Windows SEH Unwind",
           "status": "pass",
-          "acceptance_criteria": "Minimal Win64 API shims reach first GPU device/queue creation while maintaining rows_lost == 0.",
-          "evidence": "Implemented crates/rexs-hle (API-Set & GDK import classifier, stateful XMem/XSystem/XAsync/DStorage/DXGI/D3D12 shims bridged to rexs-rhi::GraphicsDevice, and FlightRecorder audit_imports) with end-to-end m1_boot_tracer integration test and high initial import coverage across hundreds of public Win64 API-Set and GDK symbols across dozens of system libraries (rows_lost == 0)."
+          "acceptance_criteria": "Supports concurrent Win64 worker threads with isolated per-thread static TLS slots, SRWLOCK/Event sync, and RtlAddFunctionTable SEH stack-unwind registration.",
+          "evidence": "Verified in crates/rexs-runtime/tests/live_mt_vfs_exec.rs: 4 barrier-synced Win64 W^X threads, 5 isolated static TLS slots, SRWLOCK=4, 1 OS-registered RtlAddFunctionTable SEH entry (verified via RtlLookupFunctionEntry), 0 data races, rows_lost == 0."
         }
       ]
     },
     {
       "id": "M2",
-      "title": "Connecting to Your Graphics Card",
+      "title": "Graphics Core & Smart Memory",
       "target_brand": "ReXS",
       "status": "pass",
-      "plain_description": "Connects directly to Vulkan and DirectX 12 on your GPU, packs small textures tightly to save memory, and verifies pixel-accurate test frames.",
-      "summary": "Live Vulkan 1.3/1.4 and D3D12 backends, 2-level 64 KiB VA page table, shader IR pipeline, and first deterministic draw parity.",
-      "exit_criteria": "D3D12 oracle + Vulkan 1.3/1.4 backend, 2-level 64 KiB VA page table, 5-class ownership, shader pipeline with >= 98% spirv-val pass rate, 100% GPU differential ISA oracle parity, and first deterministic frame SSIM >= 0.995 vs D3D12 oracle.",
+      "plain_description": "Vulkan 1.4 / D3D12 bring-up, 4 KiB small-texture pool, adaptive VRAM control, and 30-min zero-leak soaks (verified on Windows RTX 4060 Ti AND Linux AMD RX 6600 Mesa RADV!).",
+      "summary": "Live Vulkan 1.4 and D3D12 hardware bring-up, 2-level 64 KiB GPU VA page table, 4 KiB small-texture pool with vendor alignment guard, closed-loop AdaptiveVramController, and 30-min zero-leak endurance soaks across Windows NVIDIA and Linux AMD Mesa RADV.",
+      "exit_criteria": "Live Vulkan 1.4 & D3D12 bring-up, 5-class memory ownership, 4 KiB small-texture pool, closed-loop AdaptiveVramController + MemoryGrowthWatchdog, N >= 3 paired ABBA validation, and 30-min zero-leak endurance soaks verified on Windows RTX 4060 Ti and Linux AMD RX 6600 (Mesa RADV).",
       "gates": [
         {
           "id": "M2-G1",
-          "label": "Thin RHI Seam & 5-Class Memory Ownership Types",
+          "label": "Thin RHI Seam, 64 KiB VA Page Table & Draw Oracles",
           "status": "pass",
-          "acceptance_criteria": "GraphicsDevice trait, Vulkan/D3D12 baseline capability checks, 5-class MemoryClass enum, and normalized AdaptiveVramController unit-tested.",
-          "evidence": "Implemented in crates/rexs-rhi/src/lib.rs (4 unit tests passing)."
+          "acceptance_criteria": "GraphicsDevice trait, 5-class MemoryClass ownership, sparse 48-bit 2-level 64 KiB GPU VA page table, and deterministic ReferenceRhiDevice hash gates.",
+          "evidence": "Implemented in crates/rexs-rhi/src/{lib,gpu_va,allocator,oracle}.rs; 3 canonical 64x64 RGBA8 FNV-1a & SHA-256 hash gates verified with rows_lost == 0."
         },
         {
           "id": "M2-G2",
-          "label": "2-Level 64 KiB GPU VA Page Table, 4 KiB Pool & Bounded Placed Reuse",
+          "label": "Live Vulkan 1.4 / D3D12 Bring-Up & 4 KiB Small-Texture Pool",
           "status": "pass",
-          "acceptance_criteria": "Sparse 48-bit 2-level 64 KiB GPU VA page table (host-shared dirty tracking only), 4 KiB small-texture pool (>75% alignment savings), fence-gated LRU reuse driven smoothly by AdaptiveVramController, and directional DMA + readback cap.",
-          "evidence": "Implemented in crates/rexs-rhi/src/{gpu_va,allocator}.rs (10 unit tests passing; 84.38% alignment savings across 100 small 4-16 KiB textures, rows_lost == 0)."
+          "acceptance_criteria": "Live Vulkan 1.4 & D3D12 hardware bring-up, async transfer timeline queue, 32 MiB bounded placed reuse, and 4 KiB small-texture pool with vkGetImageMemoryRequirements vendor alignment guard.",
+          "evidence": "Verified on Windows RTX 4060 Ti (Vulkan 1.4.357 + D3D12 SM 6.7, clear oracle 0x0ad3189f66eda325, triangle SSIM=0.999965, 93.75% small-texture alignment savings) AND Linux Wayland AMD Radeon RX 6600 Mesa RADV Vulkan 1.4.363 via @arthurvanl (vendor_align=4096 B, PRs #8/#10)."
         },
         {
           "id": "M2-G3",
-          "label": "Deterministic Reference Draw Oracles & Hash Gates",
+          "label": "Closed-Loop Adaptive VRAM Control & N >= 3 Paired ABBA",
           "status": "pass",
-          "acceptance_criteria": "Original RHI command list IR (ClearColor, SetPipeline, DrawIndexedTriangle, DrawTexturedQuad, Barrier) executed on ReferenceRhiDevice across 3 canonical 64x64 RGBA8 scenes with cross-platform FNV-1a & SHA-256 hash gates.",
-          "evidence": "Implemented in crates/rexs-rhi/src/oracle.rs + m2_rhi_oracle_telemetry harness (FNV-1a: 0x0ad3189f66eda325, 0x5159e169e239cf55, 0x2c754b824efe2b25; rows_lost == 0)."
+          "acceptance_criteria": "Live VK_EXT_memory_budget / IDXGIAdapter3 feedback recovers bidirectionally under external surge with 0 OOM/device-lost, backed by N >= 3 paired ABBA median+IQR stats.",
+          "evidence": "Verified on RTX 4060 Ti (--m3-pressure 60-tick surge recovery T47, --m5-soak 3/3 recoveries) and N=3 paired ABBA (4 KiB pool vs 64 KiB unpooled: -93.75% VRAM & 12.993 -> 1.162 ms -91.06% SignificantGain)."
         },
         {
           "id": "M2-G4",
-          "label": "Live Hardware Vulkan 1.3/1.4 & D3D12 Device Bring-Up",
+          "label": "30-Minute Zero-Leak Endurance Soaks (Windows + Linux AMD)",
           "status": "pass",
-          "acceptance_criteria": "Live Vulkan 1.3/1.4 & D3D12 hardware device/queue bring-up, live VK_EXT_memory_budget & IDXGIAdapter3 budget probes, and real GPU execution + HOST_CACHED readback matching ReferenceRhiDevice oracles.",
-          "evidence": "Verified on NVIDIA GeForce RTX 4060 Ti (Vulkan 1.4.357 + D3D12 SM 6.7 Tier 3 DXR 1.2, matching LUID f716010000000000, live 7181 MiB budget): oracle_clear_color pixel-exact match (FNV-1a 0x0ad3189f66eda325) on both APIs, and Vulkan dynamic-rendering custom SPIR-V 1.3 oracle_gradient_triangle SSIM=0.999965 (rows_lost == 0)."
+          "acceptance_criteria": "Real 30-minute unattended endurance soaks across 6 external VRAM surges pass with 6/6 recoveries, Healthy OLS watchdog verdict, 0 OOM, and rows_lost == 0 on both Windows NVIDIA and Linux AMD.",
+          "evidence": "Passed on Windows RTX 4060 Ti (1,800.00s, 31 samples, 6/6 recoveries, +0.0000 MiB/min OLS Healthy, 0 OOM) AND Linux Wayland AMD Radeon RX 6600 Mesa RADV Vulkan 1.4.363 contributed by @arthurvanl (6/6 recoveries, +0.0285 MiB/min OLS Healthy, rows_lost == 0)."
         }
       ]
     },
     {
       "id": "M3",
-      "title": "Background Loading & Smart Memory",
+      "title": "Shader Compiler & 3D Pipeline",
       "target_brand": "ReXS",
       "status": "pass",
-      "plain_description": "Loads textures in the background without pausing frames, and automatically adjusts GPU memory use when you open or close other apps.",
-      "summary": "Async transfer streaming, bounded placed reuse, 4 KiB small-texture pools, and live closed-loop VRAM pressure recovery.",
-      "exit_criteria": "Async transfer streaming, 32 MiB bounded placed reuse, 4 KiB small-texture pool (with vendor alignment guard), 4 MiB readback cap, and live closed-loop VRAM pressure recovery passing synthetic thrash/pressure tests with 0 OOM/DRED.",
+      "plain_description": "RDNA2 -> SPIR-V 1.5 (loops, RayQuery, UBOs, bindless, official Khronos opcode self-audit, local on-disk shader cache, live 3D depth render & all-crates 3-frame E2E run).",
+      "summary": "From-scratch RDNA2-to-SPIR-V 1.5 compiler (branches, OpLoopMerge loops, inline RayQuery, SMEM UBOs, bindless arrays, official Khronos opcode self-audit, atomic on-disk RXSC cache), HDR10/VRR swapchain bridge, 4K RT parity, live 3D depth render, and all-8-crates 3-frame E2E run.",
+      "exit_criteria": "RDNA2 -> SPIR-V 1.5 compiler passing Khronos opcode self-audit and spirv-val, supporting loops, RayQuery, UBOs, bindless descriptors, local on-disk shader cache, 4K RT OFF/ON parity (SSIM >= 0.990) on NVIDIA & AMD RADV, live 1280x720 D32_SFLOAT 3D depth render, and all-8-crates 3-frame E2E run.",
       "gates": [
         {
           "id": "M3-G1",
-          "label": "Bounded Placed Reuse & Directional Pool Ownership",
+          "label": "RDNA2 -> SPIR-V 1.5 Compiler, Loops, UBOs, Bindless & Opcode Audit",
           "status": "pass",
-          "acceptance_criteria": "32 MiB bounded placed reuse, 4 KiB small-texture pool with vendor alignment guard, and 4 MiB readback cap strictly in HOST_CACHED RAM.",
-          "evidence": "Implemented in crates/rexs-rhi/src/vulkan_streaming.rs: distinct async transfer queue + timeline semaphore (227 completed), ReBAR Upload staging ring (221 async copies, 6,127,616 B), 32 MiB VkDeviceMemory placed reuse pool (60 hits), 4 KiB small-texture pool with vkGetImageMemoryRequirements vendor alignment guard (observed 1024 B -> effective 4096 B, saving 3,686,400 B / 93.75% across 60 textures), and 4 MiB HOST_CACHED readback cap (readback_cap_hits=1, 0 stalls)."
+          "acceptance_criteria": "Decodes RDNA2/GFX10.3 ALU, branches, loops (OpLoopMerge), SMEM uniform buffers (s_buffer_load_dword/dwordx4), texture sampling, and bindless arrays (SPV_EXT_descriptor_indexing), validated by official Khronos Unified Spec opcode self-audit.",
+          "evidence": "Implemented in crates/rexs-shader; verified bit-exact on RTX 4060 Ti (64/64 ALU, --m4-shader-expanded SSIM=1.000000 with @arthurvanl PR #9 quad-opcode fix, --m4-shader-loops 0/64 diff, --m4-shader-cache-ubo 2 UBO param sets 0 diff, rows_lost == 0)."
         },
         {
           "id": "M3-G2",
-          "label": "Live Closed-Loop VRAM Pressure Recovery",
+          "label": "Inline RayQuery & 4K RT OFF/ON Parity (Windows + Linux AMD)",
           "status": "pass",
-          "acceptance_criteria": "Live DXGI/VK_EXT_memory_budget feedback passes dynamic external-load pressure tests with bidirectional recovery and 0 OOM/DRED.",
-          "evidence": "Verified via rexs-gpu-probe --m3-pressure (60-tick live RTX 4060 Ti soak): live VK_EXT_memory_budget (7181 MiB) + secondary external Vulkan DeviceLocal pressure (1920 MiB, peak 6127 MiB, min headroom 913 MiB) drove AdaptiveVramController (pressure=0.55, clamp=0.81), evicting 14 idle 2 MiB VkDeviceMemory reuse slabs (28 MiB) and trimming streaming cache before recovering bidirectionally at T47 to Nominal (32 MiB reuse cap, 0 OOM, 0 VK_ERROR_DEVICE_LOST, rows_lost == 0)."
+          "acceptance_criteria": "Lowers IMAGE_BVH64_INTERSECT_RAY 0xE6 -> SPV_KHR_ray_query with BLAS/TLAS + serialized AS copy, achieving 4K (3840x2160) SSIM >= 0.990 on Windows RTX 4060 Ti and Linux AMD RX 6600 Mesa RADV.",
+          "evidence": "Verified at SSIM 1.000000 on Windows RTX 4060 Ti (4K RT OFF 1.546 ms & 4K RT ON 8.29M rays 0.783 ms) AND Linux Wayland AMD Radeon RX 6600 Mesa RADV Vulkan 1.4.363 contributed by @arthurvanl (4K RT ON SSIM 1.000000)."
+        },
+        {
+          "id": "M3-G3",
+          "label": "Local On-Disk Shader Cache (RXSC) & HDR/VRR Swapchain Bridge",
+          "status": "pass",
+          "acceptance_criteria": "Atomic SHA-256 disk shader cache with corrupt self-healing plus SDR/HDR10/scRGB & VRR (AllowTearing/Mailbox/Fifo) 0x0-safe swapchain bridge.",
+          "evidence": "LocalShaderCache verified on RTX 4060 Ti (--m4-shader-cache-ubo: cold 137 us vs warm 65 us = 2.11x speedup, 1 corrupt entry healed); SwapchainBridge verified with live DXGI tearing VRR=true and HDR10 10-bpc."
+        },
+        {
+          "id": "M3-G4",
+          "label": "Live 3D Depth Render & All-8-Crates 3-Frame E2E Slice (Entry #11)",
+          "status": "pass",
+          "acceptance_criteria": "Renders live 1280x720 D32_SFLOAT depth-tested 3D frames from RDNA2 VS+FS shaders and unites all 8 workspace crates in a continuous multi-frame hardware E2E run.",
+          "evidence": "Verified via --m4-3d-graphics (SSIM=0.999908, 0 depth inversions) and Entry #11 rexs-e2e (progress/traces/m5-e2e-vertical-slice-hardware.json): all 8 crates united across 4 W^X PE64 threads -> 5/5 XAsync VFS assets -> RXSC cache (2 misses / 4 hits) -> 3 distinct 1280x720 D32_SFLOAT frames at SSIM 0.999908–0.999910, 0 depth inversions, Watchdog Healthy, rows_lost == 0."
         }
       ]
     },
     {
       "id": "M4",
-      "title": "Shaders, Ray Tracing & 4K Display",
+      "title": "System APIs, Files, Audio & Input",
       "target_brand": "ReXS",
-      "status": "pass",
-      "plain_description": "Translates console graphics shaders on the fly (including hardware ray tracing) with zero third-party copyrighted binaries, assets, or shaders, plus HDR and G-Sync/FreeSync display support.",
-      "summary": "Full command-list/shader coverage, inline RayQuery lowering, HDR10/VRR swapchain bridge, and 4K visual parity.",
-      "exit_criteria": "Full command-list/shader coverage, hardware RayQuery lowering + serialized AS storage, HDR/VRR swapchain bridge, and deterministic 4K visual parity (SSIM >= 0.990) with RT OFF & RT ON.",
+      "status": "in_progress",
+      "plain_description": "Sandboxed async VFS streaming, controller/input, audio mixing, video decode, and Win64/GDK shims.",
+      "summary": "Sandboxed async VFS streaming, full Win64/GDK runtime shims backed by real subsystem logic, controller/input polling, audio mixing, and video frame decoding.",
+      "exit_criteria": "Sandboxed async VFS streaming, Win64/GDK runtime shims connected to live backends (replacing remaining stubs), live controller/input handling, real OS audio mixer output, and real video frame decoding passing unit and integration tests.",
       "gates": [
         {
           "id": "M4-G1",
-          "label": "RDNA2 Shader Compiler, Wave64->32 & Hardware RayQuery",
-          "status": "pass",
-          "acceptance_criteria": "RDNA2-to-SPIR-V compiler with Wave64->32 / WWM lowering and VK_KHR_ray_query + VK_KHR_acceleration_structure BLAS/TLAS execution.",
-          "evidence": "Implemented crates/rexs-shader (RDNA2/GFX10.3 decoder including SMEM s_buffer_load_dword/dwordx4, SSA IR with UniformLoadScalar/Vec4 and SampleTexture2dArray, stage de-merger, pre-CFG Wave64->32 & s_wqm_b64 WWM lowering, IMAGE_BVH64_INTERSECT_RAY 0xE6 -> SPV_KHR_ray_query lowering, paired 3D Vertex & Textured Fragment stages, SPV_EXT_descriptor_indexing bindless arrays, SPIR-V 1.5 emitter/validator + full Khronos opcode table audit, and atomic SHA-256 LocalShaderCache) + crates/rexs-rhi/src/vulkan_rt.rs & vulkan_3d.rs. Verified live on RTX 4060 Ti: compute ALU 64/64 f32 bit-exact (FNV-1a 0x817932814cf78f64); SMEM UBO + LocalShaderCache (--m4-shader-cache-ubo: cold 137 us vs steady warm 65 us = 2.11x, 1 corrupt eviction healed, 2 UBO param sets 0 diff_elements, bit_exact=true, sha256_match=true); PR #9 --m4-shader-expanded SSIM 1.000000 (0 diff px); hardware BLAS (2816 B) + TLAS (2048 B) + serialized AS copy (2872 B) + 64x64 RayQuery matched 1084/1084 hits (SSIM 1.000000, 445 us); live 1280x720 D32_SFLOAT 3D graphics pipeline (--m4-3d-graphics) matched software Z-buffer reference at SSIM 0.999908 (max_channel_diff=1, depth_occlusion_inversions=0, 658 us GPU, rows_lost == 0)."
+          "label": "Sandboxed Async VFS & Win64/GDK Shims",
+          "status": "in_progress",
+          "acceptance_criteria": "Sandboxed VfsRouter + AsyncWorkerPool + DirectStorage streaming and full Win64/GDK runtime shim implementations (replacing remaining stubbed behaviors).",
+          "evidence": "Sandboxed VfsRouter (8/8 SHA-256 reads, 4/4 traversal denials), 4-thread AsyncWorkerPool, and full non-security GDK symbol table coverage (plus @arthurvanl PR #11 xg_layout BC5/BC7 & 3D mip tests) pass; replacing remaining stubbed GDK functions with full runtime implementations."
         },
         {
           "id": "M4-G2",
-          "label": "HDR/VRR Swapchain Bridge & 4K Parity (SSIM >= 0.990)",
-          "status": "pass",
-          "acceptance_criteria": "Deterministic 4K visual parity >= 0.990 SSIM with RT OFF and RT ON across verification rigs.",
-          "evidence": "Implemented crates/rexs-rhi/src/swapchain.rs (SDR sRGB, HDR10 ST.2084, scRGB Linear FP16, Fifo/Mailbox/ImmediateAllowTearing VRR, fence-drained 0x0-safe resize state machine, live DXGI + Vulkan display probe) and 4K RT OFF/ON hardware parity in rexs-gpu-probe --m4-4k-parity on RTX 4060 Ti: live DXGI tearing VRR=true, HDR10 active (10 bpc, 400 nits), VK_KHR_swapchain + VK_EXT_swapchain_colorspace=true; 4K RT OFF (3840x2160) matched 2,177,280/2,177,280 hits with 0 diff pixels and SSIM 1.000000 (1.546 ms GPU); 4K RT ON shot 8,294,400 hardware rays matching 2,469,869/2,469,869 hits with SSIM 1.000000 (0.783 ms GPU), read back in 9 bounded 3.52 MiB HOST_CACHED chunks (0 cap hits, rows_lost == 0)."
+          "label": "Audio Mixing & Video Frame Decode",
+          "status": "in_progress",
+          "acceptance_criteria": "Audio coprocessor mixing feeds real OS audio output without underruns, and video decode bridge outputs synchronized RGBA/NV12 frames.",
+          "evidence": "Audio coprocessor heap/queue state machine (audio_apu.rs) and video bridge lifecycle (video_bridge.rs) implemented; real OS audio backend and frame-accurate video decoding remain in progress."
+        },
+        {
+          "id": "M4-G3",
+          "label": "Controller, Input & System Service Shims",
+          "status": "pending",
+          "acceptance_criteria": "Controller/gamepad input polling, rumble/haptics, user profile/storage stubs, and OS timer/event services verified across Windows and Linux.",
+          "evidence": "Planned next in Stage M4."
         }
       ]
     },
     {
       "id": "M5",
-      "title": "Linux Support & Long Stability Tests",
+      "title": "GPU Command Buffer & Draw Translation",
       "target_brand": "ReXS",
-      "status": "in_progress",
-      "plain_description": "Makes sure Linux runs just as smoothly as Windows, and runs long memory-stability tests to stop slowdowns or crashes over multi-hour sessions.",
-      "summary": "Full Linux winevulkan/WSI parity, rolling VRAM leak watchdog, multi-hour VRAM pressure soak tests, and N >= 3 paired ABBA performance gates.",
-      "exit_criteria": "Full Linux winevulkan/WSI feature parity with Windows, multi-hour VRAM pressure soak tests proving bidirectional quality recovery, 0 validation/TDR errors, and N >= 3 paired ABBA median+IQR gates.",
+      "status": "pending",
+      "plain_description": "Translating real console GPU command lists, render passes, barriers, and compute dispatches into Vulkan/D3D12.",
+      "summary": "Translating real console GPU command lists, dynamic render passes, automatic resource barriers, root arguments, indirect draws, and compute dispatches into Vulkan 1.4 and D3D12.",
+      "exit_criteria": "Guest GPU command-processor packet parser, state-tracked barrier/layout transitions, root-signature/BDA spilling, indirect pre-clamping, and compute/graphics dispatch translation verified against reference scenes.",
       "gates": [
         {
           "id": "M5-G1",
-          "label": "Linux winevulkan / WSI Feature Parity",
-          "status": "in_progress",
-          "acceptance_criteria": "RX 7900 XTX Linux path reaches visual and functional parity with Windows Vulkan path.",
-          "evidence": "Implemented cross-platform Vulkan WSI layer (crates/rexs-rhi/src/wsi.rs) covering Win32, Linux Wayland, and X11/XCB extension negotiation with automatic fallback, Mesa RADV & NVIDIA alignment/budget profiles, and Wayland fractional-scale/0x0 resize coalescing (unit-tested on Windows & Linux CI). Awaiting real Linux AMD RX 7900 XTX hardware run."
+          "label": "Console GPU Command List & Barrier Translator",
+          "status": "pending",
+          "acceptance_criteria": "Parses real console PM4/command-buffer packets into rexs-rhi render passes, pipeline binds, and hazard-free Vulkan/D3D12 barriers.",
+          "evidence": "Pending M4 completion."
         },
         {
           "id": "M5-G2",
-          "label": "Multi-Hour Soak, Leak Watchdog & Paired ABBA Gates",
-          "status": "in_progress",
-          "acceptance_criteria": "Multi-hour endurance soak with 0 validation/TDR errors, steady-state leak watchdog Healthy, and N >= 3 paired ABBA median+IQR benchmark verification.",
-          "evidence": "Implemented rolling OLS MemoryGrowthWatchdog (crates/rexs-rhi/src/watchdog.rs) and N>=3 paired ABBA evaluator (crates/rexs-bench/src/abba.rs). Passed the 180-tick 3-cycle soak (3/3 recoveries, -93.75% VRAM / -91.06% time N=3 ABBA), the real 30-minute unattended RTX 4060 Ti soak (rexs-gpu-probe --m5-30min-soak: 1,800.00s, 31 samples M00-M30, 6/6 recoveries, +0.0000 MiB/min OLS Healthy, 0 OOM, rows_lost == 0), multi-threaded W^X PE64 + sandboxed async VFS verification (live_mt_vfs_exec: 4 concurrent Win64 threads, isolated per-thread TLS, RtlAddFunctionTable SEH registration, 8 concurrent 16 KiB XAsync VFS reads with 8/8 SHA-256 verified and 4/4 traversal denials, rows_lost == 0), and the full all-crates end-to-end 3-frame RTX 4060 Ti vertical slice (rexs-e2e -> progress/traces/m5-e2e-vertical-slice-hardware.json: 5-sec W^X PE64 + CLZERO + OS SEH + 4 threads -> 5/5 XAsync VFS assets -> LocalShaderCache 2 misses / 4 hits -> 3 distinct 1280x720 D32_SFLOAT frames at SSIM 0.999908–0.999910, 0 inversions, Watchdog Healthy, rows_lost == 0). Multi-hour soak and full runtime frame-rate benchmarks remain pending."
+          "label": "Indirect Draws, Compute Dispatches & Descriptor Binding",
+          "status": "pending",
+          "acceptance_criteria": "Translates indirect draw/dispatch arguments, 128 B push-constant + BDA spilling, and bindless descriptor tables cleanly.",
+          "evidence": "Pending M4 completion."
         }
       ]
     },
     {
       "id": "M6",
-      "title": "First Public Beta (XBuild Build 1)",
-      "target_brand": "XBuild",
+      "title": "First Boot & Early Rendering",
+      "target_brand": "ReXS",
       "status": "pending",
-      "plain_description": "Final polish, multi-PC testing across NVIDIA and AMD graphics cards, and officially launching the first working beta as XBuild Build 1 (with later betas named Build 2, Build 3, etc.).",
-      "summary": "Reproducible release build, build & license manifest, LICENSE v1.0 verification, and transition from working codename ReXS to XBuild (starting with XBuild Build 1).",
-      "exit_criteria": "Automated reproducible build & license manifest, final LICENSE v1.0 manifest verification, full regression matrix green on multi-vendor GPU rigs, and maintainer tag for XBuild Build 1.",
+      "plain_description": "Booting complex real-world 64-bit workloads through init, loading screens, and first live 3D frames without crashing.",
+      "summary": "Booting complex unmodified 64-bit workloads past OS/runtime initialization, async streaming, loading screens, and first live 3D rendered frames without crashing.",
+      "exit_criteria": "Complex 64-bit workloads pass startup initialization, stream initial assets via sandboxed VFS, advance through loading screens, and present first live 3D frames cleanly.",
       "gates": [
         {
           "id": "M6-G1",
-          "label": "Reproducible Build & License Manifest",
+          "label": "Complex Workload Init & Loading Screen Progression",
           "status": "pending",
-          "acceptance_criteria": "Deterministic release packaging with open-source license manifest and zero banned artifacts.",
-          "evidence": "Not yet implemented."
+          "acceptance_criteria": "Target 64-bit executables initialize threads, memory heaps, VFS mounts, and loading screens with 0 unhandled #UD traps or unimplemented-import crashes.",
+          "evidence": "Pending M5 completion."
         },
         {
           "id": "M6-G2",
-          "label": "LICENSE v1.0 Manifest & Multi-Vendor Matrix",
+          "label": "First Live 3D Frames Presented",
           "status": "pending",
-          "acceptance_criteria": "LICENSE v1.0 manifest verification plus full regression matrix green on RTX 4060 Ti (8 GiB) and RX 7900 XTX (24 GiB).",
-          "evidence": "Not yet measured."
+          "acceptance_criteria": "First live 3D swapchain frames presented cleanly on Windows and Linux without device-lost or validation errors.",
+          "evidence": "Pending M5 completion."
+        }
+      ]
+    },
+    {
+      "id": "M7",
+      "title": "Full Graphics, Audio & Stability Fixes",
+      "target_brand": "ReXS",
+      "status": "pending",
+      "plain_description": "Fixing missing shader ops, lighting/shadow/RT artifacts, audio sync, input, and long-session memory stability.",
+      "summary": "Resolving missing RDNA2 shader instructions, lighting/shadow/RT rendering artifacts, audio/video sync, responsive controller input, and multi-hour session memory stability.",
+      "exit_criteria": "Zero missing shader opcode failures on target workloads, lighting/shadow/RT visual parity verified, synced audio/input, and multi-hour endurance soaks green with 0 leaks or TDRs.",
+      "gates": [
+        {
+          "id": "M7-G1",
+          "label": "Missing Shader Ops & Lighting/Shadow/RT Artifact Fixes",
+          "status": "pending",
+          "acceptance_criteria": "Completes remaining RDNA2 shader opcodes and eliminates lighting, shadow, post-process, and ray-tracing artifacts.",
+          "evidence": "Pending M6 completion."
         },
         {
-          "id": "M6-G3",
-          "label": "Working Beta Brand Cutover (ReXS -> XBuild Build 1)",
+          "id": "M7-G2",
+          "label": "Audio/Input Sync & Multi-Hour Session Stability",
           "status": "pending",
-          "acceptance_criteria": "Tag XBuild Build 1 working beta release (followed by Build 2, Build 3, ...) and flip progress/config.json display_name from ReXS to XBuild.",
-          "evidence": "Pending M1-M5 completion."
+          "acceptance_criteria": "Audio sync, input latency, and multi-hour endurance runs pass with MemoryGrowthWatchdog Healthy and 0 TDR/OOM faults.",
+          "evidence": "Pending M6 completion."
+        }
+      ]
+    },
+    {
+      "id": "M8",
+      "title": "Multi-Vendor Parity & Performance Tuning",
+      "target_brand": "ReXS",
+      "status": "pending",
+      "plain_description": "Verifying NVIDIA, AMD (Windows + Linux Mesa RADV), and Intel Arc with repeatable FPS, frame-pacing, and visual parity checks.",
+      "summary": "Cross-vendor verification and performance tuning across NVIDIA, AMD (Windows + Linux Mesa RADV), and Intel Arc with repeatable 4K/1440p/1080p FPS, 1% low frame-pacing, and SSIM >= 0.990 visual parity checks.",
+      "exit_criteria": "Full regression and N >= 3 paired ABBA FPS + 1% low frame-pacing benchmarks green across NVIDIA, AMD (Windows + Linux Mesa RADV), and Intel Arc with 4K RT OFF/ON visual parity SSIM >= 0.990.",
+      "gates": [
+        {
+          "id": "M8-G1",
+          "label": "NVIDIA, AMD (Windows + Linux Mesa RADV) & Intel Arc Parity",
+          "status": "pending",
+          "acceptance_criteria": "Visual and functional parity verified across NVIDIA, AMD (Windows + Linux Mesa RADV), and Intel Arc GPUs.",
+          "evidence": "Pending M7 completion."
+        },
+        {
+          "id": "M8-G2",
+          "label": "Repeatable FPS, Frame-Pacing & 4K Visual Parity Gates",
+          "status": "pending",
+          "acceptance_criteria": "N >= 3 paired ABBA median+IQR FPS and 1% low frame-pacing gates plus 4K visual parity SSIM >= 0.990 pass across rigs.",
+          "evidence": "Pending M7 completion."
+        }
+      ]
+    },
+    {
+      "id": "M9",
+      "title": "First Public Beta (XBuild Build 1)",
+      "target_brand": "XBuild",
+      "status": "pending",
+      "plain_description": "Final build hardening, launcher support, release notes, and public beta rollout (followed by Build 2, Build 3, ...).",
+      "summary": "Final build hardening, launcher integration, automated reproducible build & LICENSE v1.0 manifest check, release notes, and public beta rollout as XBuild Build 1 (followed by Build 2, Build 3, ...).",
+      "exit_criteria": "Automated reproducible release build, LICENSE v1.0 manifest verification, launcher support, release notes, and maintainer tag for XBuild Build 1 (followed by Build 2, Build 3, ...), flipping progress/config.json display_name from ReXS to XBuild.",
+      "gates": [
+        {
+          "id": "M9-G1",
+          "label": "Reproducible Build, Launcher Support & LICENSE v1.0 Manifest",
+          "status": "pending",
+          "acceptance_criteria": "Deterministic release packaging with launcher support, open-source license manifest, LICENSE v1.0 verification, and zero banned artifacts.",
+          "evidence": "Pending M8 completion."
+        },
+        {
+          "id": "M9-G2",
+          "label": "Public Beta Cutover (ReXS -> XBuild Build 1)",
+          "status": "pending",
+          "acceptance_criteria": "Publish release notes, tag XBuild Build 1 public beta (followed by Build 2, Build 3, ...), and flip display_name from ReXS to XBuild.",
+          "evidence": "Pending M0–M8 completion."
         }
       ]
     }

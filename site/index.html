@@ -20,7 +20,7 @@
       }
     })();
   </script>
-  <link rel="stylesheet" href="./styles.css?v=20261215-xbuild-b3" />
+  <link rel="stylesheet" href="./styles.css?v=20261215-xbuild-10stage" />
 </head>
 <body>
   <header class="topbar">
@@ -66,7 +66,7 @@
         <div class="summary-banner">
           <div class="summary-top">
             <div>
-              <div class="eyebrow" id="hero-eyebrow">Working codename: ReXS &middot; Target: XBuild (Build 1)</div>
+              <div class="eyebrow" id="hero-eyebrow">Working codename: ReXS &middot; Target: XBuild (Build 1) &middot; 4 of 10 stages done &middot; Stage 5 active</div>
               <h1 class="hero-title" id="hero-title">Building XBuild from scratch</h1>
               <p class="hero-subtitle">An independent Windows &amp; Linux compatibility layer for 64-bit console software, built from scratch with zero copyrighted files (first beta: XBuild Build 1).</p>
             </div>
@@ -96,7 +96,7 @@
     <section id="view-roadmap" class="view-panel hidden" data-view="roadmap">
       <div class="section-heading">
         <h1 class="page-title" id="roadmap-title">Project Roadmap</h1>
-        <p class="section-subtitle">Seven clear steps taking ReXS from a fresh codebase with zero copyrighted files to XBuild Build 1 (with later betas named Build 2, Build 3, and beyond).</p>
+        <p class="section-subtitle">Ten clear steps taking ReXS from a fresh codebase with zero copyrighted files to XBuild Build 1 (with later betas named Build 2, Build 3, and beyond).</p>
       </div>
 
       <div class="timeline" id="roadmap-timeline"></div>
@@ -106,7 +106,7 @@
     <section id="view-telemetry" class="view-panel hidden" data-view="telemetry">
       <div class="section-heading">
         <h1 class="page-title">Live Tests &amp; Benchmarks</h1>
-        <p class="section-subtitle">Real automated hardware tests on our test PCs today; full speed (FPS) benchmarks arrive in Stage M5.</p>
+        <p class="section-subtitle">Real automated hardware tests on our Windows NVIDIA and Linux AMD test PCs today; repeatable FPS benchmarks arrive in Stage 9 (M8).</p>
       </div>
 
       <div class="info-banner" id="trace-disclaimer">
@@ -114,7 +114,7 @@
           <circle cx="12" cy="12" r="10"></circle>
           <path d="M12 16v-4M12 8h.01"></path>
         </svg>
-        <span id="trace-disclaimer-text">Early test build — graphics setup, smart video memory recovery, 4K ray-traced frames, shader loop compilation, and W^X PE64 execution are verified on our RTX 4060 Ti. Full speed (FPS) benchmarks arrive in Stage M5.</span>
+        <span id="trace-disclaimer-text">Early test build — graphics setup, smart video memory recovery, 4K ray-traced frames, shader loop compilation, local shader cache, W^X PE64 execution, and our all-crates 3-frame E2E run are verified on Windows RTX 4060 Ti and Linux AMD RX 6600 (Mesa RADV). Repeatable FPS benchmarks arrive in Stage 9 (M8).</span>
       </div>
 
       <article class="card chart-card">
@@ -172,7 +172,7 @@
         <div class="card-head">
           <div>
             <h2 class="card-title">Tested PCs &amp; Graphics Cards</h2>
-            <p class="card-desc">Live graphics and memory test status on our target PCs; full speed (FPS) benchmarks unlock in Stage M5.</p>
+            <p class="card-desc">Live graphics, memory soak, and ray-tracing test status on our verified PCs and target hardware; repeatable FPS benchmarks unlock in Stage 9 (M8).</p>
           </div>
         </div>
         <div class="hardware-list" id="hardware-matrix-list"></div>
@@ -264,6 +264,6 @@
     </div>
   </div>
 
-  <script src="./app.js?v=20261215-xbuild-b2"></script>
+  <script src="./app.js?v=20261215-xbuild-10stage"></script>
 </body>
 </html>

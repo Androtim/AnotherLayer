@@ -1101,7 +1101,7 @@ fn validate_milestones(val: &JsonVal, violations: &mut Vec<Violation>) {
         }
     }
 
-    for expected in ["M0", "M1", "M2", "M3", "M4", "M5", "M6"] {
+    for expected in ["M0", "M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "M9"] {
         if !seen_ids.iter().any(|s| s == expected) {
             violations.push(Violation {
                 path: path.to_owned(),
