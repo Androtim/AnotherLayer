@@ -22,7 +22,7 @@ ReXS is a **100% from-scratch codebase built solely from public specifications**
 By submitting a Pull Request, patch, or commit ("Contribution") to ReXS / XBuild (`Androtim/ReXS`), you certify and agree that:
 
 1. **Original-Work Warranty:** Your Contribution is 100% original work created from scratch by you (or you hold all necessary rights to submit it), with zero contamination from external compatibility layers, copyleft repositories, or proprietary third-party binaries, assets, shaders, or SDK headers.
-2. **Inbound Grant to Maintainers:** You grant the Official Maintainers (listed in [CREDITS.md](./CREDITS.md)) a perpetual, worldwide, non-exclusive, royalty-free, irrevocable copyright and patent license to use, reproduce, modify, distribute, and relicense your Contribution as part of official ReXS and XBuild source and compiled binary releases.
+2. **Inbound Grant to Maintainers (French CPI Arts. L.121-7, L.122-7 & L.131-3):** You grant the Official Maintainers (listed in [CREDITS.md](./CREDITS.md)) a worldwide, non-exclusive, irrevocable copyright and patent license—free of charge and for the full duration of copyright—to use, reproduce, adapt, modify, distribute, and relicense your Contribution in official ReXS and XBuild source and compiled binary releases, and you agree not to exercise moral rights to block ordinary software modification, refactoring, or reformatting required for technical maintenance.
 3. **Mandatory Attribution:** In return, Maintainers commit to crediting every merged contributor in [CREDITS.md](./CREDITS.md) and applicable release notes.
 
 ---

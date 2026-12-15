@@ -229,6 +229,7 @@ impl InputRuntime {
         let mut slots = [ControllerSlotState::default(); XINPUT_MAX_SLOTS];
         slots[0].connected = true;
         slots[0].packet_number = 1;
+        slots[0].timestamp_us = 1;
         Self {
             epoch: Instant::now(),
             last_timestamp_us: AtomicU64::new(1),
@@ -262,11 +263,11 @@ impl InputRuntime {
         if idx >= XINPUT_MAX_SLOTS {
             return false;
         }
-        let ts = self.monotonic_timestamp_us();
         let mut guard = self
             .slots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ts = self.monotonic_timestamp_us().max(guard[idx].timestamp_us);
         guard[idx].connected = connected;
         guard[idx].packet_number = guard[idx].packet_number.wrapping_add(1);
         guard[idx].timestamp_us = ts;
@@ -300,7 +301,6 @@ impl InputRuntime {
             .ok()
             .filter(|&i| i < XINPUT_MAX_SLOTS)
             .ok_or(ERROR_DEVICE_NOT_CONNECTED)?;
-        let ts = self.monotonic_timestamp_us();
         let mut guard = self
             .slots
             .lock()
@@ -308,6 +308,7 @@ impl InputRuntime {
         if !guard[idx].connected {
             return Err(ERROR_DEVICE_NOT_CONNECTED);
         }
+        let ts = self.monotonic_timestamp_us().max(guard[idx].timestamp_us);
         guard[idx].gamepad = gamepad;
         guard[idx].packet_number = guard[idx].packet_number.wrapping_add(1);
         guard[idx].timestamp_us = ts;
@@ -562,7 +563,7 @@ impl InputRuntime {
         recorder: &FlightRecorder,
     ) -> Result<GameInputReading, u32> {
         let snapshot = {
-            let guard = self
+            let mut guard = self
                 .slots
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -571,6 +572,9 @@ impl InputRuntime {
                 .filter(|&i| i < XINPUT_MAX_SLOTS)
                 .and_then(|i| {
                     if guard[i].connected {
+                        if guard[i].timestamp_us == 0 {
+                            guard[i].timestamp_us = self.monotonic_timestamp_us();
+                        }
                         Some(guard[i])
                     } else {
                         None
@@ -586,11 +590,7 @@ impl InputRuntime {
         );
 
         let slot_state = snapshot?;
-        let ts = if slot_state.timestamp_us == 0 {
-            self.monotonic_timestamp_us()
-        } else {
-            slot_state.timestamp_us
-        };
+        let ts = slot_state.timestamp_us;
 
         let reading = GameInputReading {
             timestamp_us: ts,
