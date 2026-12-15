@@ -11,22 +11,23 @@ use rexs_rhi::{
     enumerate_d3d12_adapters, enumerate_vulkan_adapters, enumerate_vulkan_instance_extensions,
     execute_rdna2_3d_graphics, execute_rdna2_4k_rtoff, execute_rdna2_4k_rton,
     execute_rdna2_compute_alu, execute_rdna2_compute_loop, execute_rdna2_expanded_tex_branch,
-    execute_rdna2_rayquery_triangle, execute_rdna2_ubo_compute, negotiate_wsi_extensions,
-    probe_display_capabilities, probe_host_wsi, run_resize_smoke, AdaptiveBudgetConfig,
-    AdaptiveVramController, AllocatorConfig, CommandQueueDesc, CommandQueueKind, D3D12Device,
-    ExternalVulkanPressure, GpuResourceAllocator, GraphicsDevice, MemoryGrowthWatchdog,
-    MemorySample, Parity4kRunResult, PresentMode, PressureLevel, ReferenceRhiDevice,
-    SwapchainBridge, SwapchainColorFormat, SwapchainConfig, SwapchainState, VendorDriverProfile,
-    VulkanDevice, VulkanPlacedBlock, VulkanStreamingConfig, VulkanStreamingEngine, WatchdogConfig,
-    WatchdogVerdict, WsiPlatform, WsiSessionHint, DEFAULT_REUSE_CACHE_CEILING_BYTES, M4_3D_HEIGHT,
-    M4_3D_WIDTH, M4_4K_HEIGHT, M4_4K_WIDTH, ORACLE_TARGET_SIZE,
+    execute_rdna2_rayquery_triangle, execute_rdna2_ubo_compute, execute_rdna2_valu,
+    negotiate_wsi_extensions, probe_display_capabilities, probe_host_wsi, run_resize_smoke,
+    AdaptiveBudgetConfig, AdaptiveVramController, AllocatorConfig, CommandQueueDesc,
+    CommandQueueKind, D3D12Device, ExternalVulkanPressure, GpuResourceAllocator, GraphicsDevice,
+    MemoryGrowthWatchdog, MemorySample, Parity4kRunResult, PresentMode, PressureLevel,
+    ReferenceRhiDevice, SwapchainBridge, SwapchainColorFormat, SwapchainConfig, SwapchainState,
+    VendorDriverProfile, VulkanDevice, VulkanPlacedBlock, VulkanStreamingConfig,
+    VulkanStreamingEngine, WatchdogConfig, WatchdogVerdict, WsiPlatform, WsiSessionHint,
+    DEFAULT_REUSE_CACHE_CEILING_BYTES, M4_3D_HEIGHT, M4_3D_WIDTH, M4_4K_HEIGHT, M4_4K_WIDTH,
+    ORACLE_TARGET_SIZE, VALU_MAX_ULP,
 };
 use rexs_shader::{
     build_rdna2_ubo_compute_program, compile_m4_3d_fragment_shader, compile_m4_3d_vertex_shader,
     compile_m4_4k_rtoff_shader, compile_m4_4k_rton_shader, compile_m4_compute_alu_shader,
     compile_m4_compute_loop_shader, compile_m4_expanded_tex_branch_shader,
-    compile_m4_rayquery_shader, m4_ubo_compute_bindings, LocalShaderCache, ShaderCacheKeyInput,
-    ShaderStage, WaveTarget, DEFAULT_COMPILER_VERSION, M4_LOOP_ITERATIONS,
+    compile_m4_rayquery_shader, compile_m4_valu_shader, m4_ubo_compute_bindings, LocalShaderCache,
+    ShaderCacheKeyInput, ShaderStage, WaveTarget, DEFAULT_COMPILER_VERSION, M4_LOOP_ITERATIONS,
 };
 use std::collections::BTreeMap;
 use std::env;
@@ -50,6 +51,7 @@ enum ProbeMode {
     M5Soak,
     M5Soak30Min,
     Wsi,
+    M4ValuParity,
 }
 
 fn default_trace_path(mode: ProbeMode) -> PathBuf {
@@ -64,6 +66,7 @@ fn default_trace_path(mode: ProbeMode) -> PathBuf {
         ProbeMode::M4Parity4k => "progress/traces/m4-4k-parity-hardware.json",
         ProbeMode::M5Soak => "progress/traces/m5-soak-abba-hardware.json",
         ProbeMode::M5Soak30Min => "progress/traces/m5-30min-soak-hardware.json",
+        ProbeMode::M4ValuParity => "progress/traces/m4-valu-parity-hardware.json",
         ProbeMode::Wsi => "progress/traces/wsi-probe.json",
     };
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -143,6 +146,10 @@ fn main() -> ExitCode {
                 mode = ProbeMode::M5Soak;
                 i += 1;
             }
+            "--m4-valu-parity" => {
+                mode = ProbeMode::M4ValuParity;
+                i += 1;
+            }
             "--m5-30min-soak" => {
                 mode = ProbeMode::M5Soak30Min;
                 i += 1;
@@ -216,6 +223,7 @@ fn main() -> ExitCode {
             return run_m5_30min_soak_probe(out_path, duration_secs, sample_interval_secs, cycles);
         }
         ProbeMode::Wsi => return run_wsi_probe(out_path),
+        ProbeMode::M4ValuParity => return run_m4_valu_parity_probe(out_path),
         ProbeMode::M2Bringup => {}
     }
 
@@ -3746,6 +3754,101 @@ fn run_wsi_probe(out_path: PathBuf) -> ExitCode {
     } else {
         ExitCode::FAILURE
     }
+}
+
+/// `--m4-valu-parity`: runs the RDNA2 `v_rsq_f32` / `v_sqrt_f32` / `v_min_f32` / `v_max_f32`
+/// kernel on the GPU and compares with the pure-Rust reference within `VALU_MAX_ULP`.
+/// Vulkan-only; needs no D3D12 device.
+fn run_m4_valu_parity_probe(out_path: PathBuf) -> ExitCode {
+    let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+        "m4-valu-parity-hardware",
+        "ReXS",
+        "m4-valu-live",
+        HostCpuFeatures {
+            sse4_2: true,
+            avx: true,
+            avx2: true,
+            xsave: true,
+            sse4a_supported: false,
+            clzero_supported: false,
+        },
+        false,
+        RunKind::LiveHardware,
+    ));
+    let vk_dev = match VulkanDevice::new_best_hardware(Some(&recorder)) {
+        Ok(dev) => dev,
+        Err(err) => {
+            eprintln!("VulkanDevice bring-up failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut alloc = GpuResourceAllocator::new(AllocatorConfig::default());
+    let compiled = match compile_m4_valu_shader(WaveTarget::Wave32, Some(&recorder)) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("RDNA2 VALU shader compilation failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let inputs: Vec<f32> = (0..64).map(|i| 0.25 + (i as f32) * 0.5).collect();
+    alloc.begin_frame();
+    let run = match execute_rdna2_valu(&vk_dev, &mut alloc, &compiled, &inputs, Some(&recorder)) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("RDNA2 VALU GPU execution failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!(
+        "[m4-valu] {} `{}` {} f32s | max_ulp={} (limit {}) bit_exact={}/{} ({} us) sha256={}",
+        if run.within_tolerance { "PASS" } else { "FAIL" },
+        vk_dev.adapter_info().device_name,
+        run.element_count,
+        run.max_ulp_diff,
+        VALU_MAX_ULP,
+        run.bit_exact_elements,
+        run.element_count,
+        run.exec_time_us,
+        run.sha256_hex
+    );
+    let snap = recorder.snapshot(64);
+    if !run.within_tolerance || !snap.is_lossless() {
+        eprintln!(
+            "FAIL: VALU parity max_ulp={} rows_lost={}",
+            run.max_ulp_diff, snap.rows_lost
+        );
+        return ExitCode::FAILURE;
+    }
+    let info = vk_dev.adapter_info();
+    let json = format!(
+        "{{\n  \"trace_id\": \"m4-valu-parity-hardware\",\n  \"rows_lost\": {},\n  \"m4_valu_parity\": {{\n    \"element_count\": {},\n    \"max_ulp_diff\": {},\n    \"max_ulp_limit\": {},\n    \"bit_exact_elements\": {},\n    \"gpu_sha256\": \"{}\",\n    \"exec_time_us\": {}\n  }},\n  \"hardware_probe\": {{\n    \"vulkan\": {{\"device_name\": \"{}\", \"vendor_id\": \"0x{:04x}\", \"api_version\": \"{}\"}}\n  }}\n}}\n",
+        snap.rows_lost,
+        run.element_count,
+        run.max_ulp_diff,
+        VALU_MAX_ULP,
+        run.bit_exact_elements,
+        run.sha256_hex,
+        run.exec_time_us,
+        escape_json(&info.device_name),
+        info.vendor_id,
+        info.api_version_string()
+    );
+    if let Some(parent) = out_path.parent() {
+        if let Err(err) = fs::create_dir_all(parent) {
+            eprintln!("Failed to create trace directory: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Err(err) = fs::write(&out_path, json) {
+        eprintln!("Failed to write {}: {err}", out_path.display());
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "[trace] wrote M4 VALU parity telemetry to {} (rows_lost={})",
+        out_path.display(),
+        snap.rows_lost
+    );
+    ExitCode::SUCCESS
 }
 
 fn run_m4_shader_loops_probe(out_path: PathBuf) -> ExitCode {
