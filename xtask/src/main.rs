@@ -1087,6 +1087,24 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
         );
     }
 
+    if let Some(val) = load_json(
+        root,
+        "progress/traces/m6-hdr-drs-hardware.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_live_hardware_trace(
+            &val,
+            "progress/traces/m6-hdr-drs-hardware.json",
+            &mut violations,
+        );
+        validate_m6_hdr_drs_trace(
+            &val,
+            "progress/traces/m6-hdr-drs-hardware.json",
+            &mut violations,
+        );
+    }
+
     if violations.is_empty() {
         Ok(checked)
     } else {
@@ -2227,6 +2245,47 @@ fn validate_m6_async_shader_pool_trace(val: &JsonVal, path: &str, violations: &m
             detail: "M6 async shader pool trace requires boolean `crash_bundle_sanitized`"
                 .to_owned(),
         }),
+    }
+}
+
+fn validate_m6_hdr_drs_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
+    let Some(obj) = val.as_obj() else {
+        return;
+    };
+    let Some(m6) = obj.get("m6_hdr_drs").and_then(JsonVal::as_obj) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M6 HDR+DRS trace missing `m6_hdr_drs` object".to_owned(),
+        });
+        return;
+    };
+    for (key, min_val) in [
+        ("frames_rendered", 60.0),
+        ("peak_hdr_luminance", 2.5),
+        ("hdr_pixels_above_250", 1.0),
+        ("bloom_halo_contrast_ratio", 5.0),
+        ("ssim_final_100", 0.998),
+        ("final_scale", 0.99),
+    ] {
+        match m6.get(key) {
+            Some(JsonVal::Num(n)) if *n >= min_val => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M6 HDR+DRS trace requires `{key} >= {min_val}`"),
+            }),
+        }
+    }
+    for zero_key in ["image_reallocations", "depth_occlusion_inversions"] {
+        match m6.get(zero_key) {
+            Some(JsonVal::Num(n)) if *n == 0.0 => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M6 HDR+DRS trace requires `{zero_key} == 0`"),
+            }),
+        }
     }
 }
 

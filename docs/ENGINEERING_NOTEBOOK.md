@@ -1360,6 +1360,70 @@ Whenever a compatibility layer sees a new console shader for the first time, com
 
 ---
 
+## Entry #21 — 2026-12-16: Stage 7 (`M6`) HDR Post-Processing & Closed-Loop Dynamic Resolution Scaling — `RGBA16F` Scene, 2-Pass Bloom, ACES Filmic & Zero-Realloc DRS (`--m6-hdr-drs`, Block N)
+
+### Why `RGBA16F` HDR Post-Processing & Zero-Reallocation DRS Matter (In Plain English)
+Standard 8-bit color targets (`RGBA8`) cap every pixel channel at `1.0`, meaning bright sunlight, sparks, or neon crystals immediately clip into flat white blobs with no room for realistic glow. Entry #21 upgrades our Stage 7 (`M6`) graphics chain to true floating-point High Dynamic Range (`RGBA16F`) combined with automatic Dynamic Resolution Scaling (DRS):
+
+1. **Unclamped `RGBA16F` HDR Rendering + 2-Pass Bloom Halo:** Bright emissive 3D crystals render at linear radiance well above `2.5` (peaking at `6.506` on RTX 4060 Ti). A bright-pass filter extracts highlights above `1.0` and spreads them across a smooth 2-pass separable Gaussian blur (`Horizontal` then `Vertical`), producing natural glowing halos against dark surroundings.
+2. **ACES Filmic Tone Mapping:** Before writing to the final `1280×720 RGBA8` display buffer, the ACES Filmic curve smoothly compresses bright highlights (`> 1.0`) toward `1.0` while preserving rich color saturation and midtone contrast, followed by `1/2.2` sRGB gamma encoding.
+3. **Closed-Loop Zero-Reallocation Dynamic Resolution Scaling:** Instead of destroying and recreating Vulkan images or swapchains whenever GPU frame time spikes, our `DynamicResolutionController` allocates a single `1280×720 RGBA16F` backing set once and smoothly adjusts the active `VkViewport`, `VkRect2D` scissor, and half-texel-clamped sampling UVs across `[0.50 ..= 1.00]` (`640×360` ↔ `932×524` ↔ `1280×720`) with `0` reallocations.
+
+### 21.1 Closed-Loop `DynamicResolutionController` (`crates/rexs-rhi/src/drs.rs`)
+- **Headroom-Driven EMA + Hysteresis + Dwell:** Smooths live GPU frame times via exponential moving average (`ema_alpha = 0.35`) against the frame-time budget (`16.667 ms` @ `60 Hz`). When utilization exceeds `0.90` (`< 10%` headroom), scale steps smoothly down by `<= 0.05` per adjustment toward `0.50`; inside the `[0.72, 0.90]` hysteresis deadband, resolution holds rock-steady without chatter; once utilization stays below `0.72` for `upscale_dwell_frames = 3`, scale smoothly recovers back to `1.00`.
+- **Half-Texel UV Clamp Safety (`DrsViewport`):** Computes even-aligned `(active_width, active_height)`, `uv_scale = [aw/bw, ah/bh]`, and `uv_max = [(aw - 0.5)/bw, (ah - 0.5)/bh]` so `VK_FILTER_LINEAR` bilinear sampling in Passes 2–4 never bleeds into unused texels of the fixed `1280×720` backing image.
+
+### 21.2 Live 4-Pass Vulkan 1.4 HDR + Bloom + ACES Chain (`crates/rexs-rhi/src/hdr_post.rs`)
+- **Pass 1 (`RGBA16F` HDR 3D Scene + `D32_SFLOAT`):** Streams animated 3D geometry (metallic geodesic core, tilted slate pedestal, and 3 emissive solar/neon/ruby crystals with linear luminance `> 2.5`) via a 3-slot persistent `HdrVertexRing` inside the active DRS sub-viewport.
+- **Pass 2 (Bright-Pass `> 1.0` + Horizontal 9-Tap Gaussian Blur, `RGBA16F`):** Isolates highlights above `1.0` (`luma = 0.2126 R + 0.7152 G + 0.0722 B`) and runs a `9`-tap (`±8` texel span) separable horizontal Gaussian filter.
+- **Pass 3 (Vertical 9-Tap Gaussian Blur, `RGBA16F`):** Completes the separable 2D bloom halo cleanly inside `[uv_min, uv_max]`.
+- **Pass 4 (ACES Filmic Tone Mapping + Bilinear DRS Upscale → `1280×720 RGBA8`):** Samples `hdr_scene` + `bloom_b * 0.65` with `VK_FILTER_LINEAR`, applies `(x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14)` and `pow(1/2.2)`, and outputs crisp sRGB frames.
+
+<svg viewBox="0 0 820 232" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Stage 7 M6 RGBA16F HDR Post-Processing and Closed-Loop DRS Architecture">
+  <rect x="0" y="0" width="820" height="232" rx="8" fill="#fff" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="18" y="22" font-family="sans-serif" font-size="12" font-weight="700" fill="#0f172a">Stage 7 (M6): 4-Pass RGBA16F HDR + Separable Bloom + ACES Filmic &amp; Zero-Realloc DRS</text>
+  <rect x="18" y="38" width="186" height="106" rx="5" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.3"/>
+  <text x="111" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#1e3a8a">Pass 1: HDR 3D Scene</text>
+  <text x="111" y="72" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#1e40af">RGBA16F + D32_SFLOAT</text>
+  <text x="111" y="87" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#1e40af">Crystals luma &gt; 2.5</text>
+  <text x="111" y="102" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#1e40af">Peak observed: 6.506</text>
+  <text x="111" y="118" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#2563eb">DRS viewport: 50%..100%</text>
+  <rect x="218" y="38" width="186" height="106" rx="5" fill="#fff7ed" stroke="#ea580c" stroke-width="1.3"/>
+  <text x="311" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#7c2d12">Pass 2: Bright + Blur H</text>
+  <text x="311" y="72" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#9a3412">Threshold: luma &gt; 1.0</text>
+  <text x="311" y="87" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#9a3412">9-tap Gaussian Horiz</text>
+  <text x="311" y="102" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#9a3412">UV clamp [uv_min, uv_max]</text>
+  <text x="311" y="118" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#c2410c">Target: bloom_a RGBA16F</text>
+  <rect x="418" y="38" width="186" height="106" rx="5" fill="#fefce8" stroke="#ca8a04" stroke-width="1.3"/>
+  <text x="511" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#713f12">Pass 3: Bloom Blur V</text>
+  <text x="511" y="72" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#854d0e">9-tap Gaussian Vert</text>
+  <text x="511" y="87" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#854d0e">Halo luma: 0.6874</text>
+  <text x="511" y="102" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#854d0e">Far dark bg: 0.00009</text>
+  <text x="511" y="118" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#a16207">7,334.20x halo contrast</text>
+  <rect x="618" y="38" width="184" height="106" rx="5" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.3"/>
+  <text x="710" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#14532d">Pass 4: ACES + Upscale</text>
+  <text x="710" y="72" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#166534">Bilinear DRS -&gt; 1280x720</text>
+  <text x="710" y="87" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#166534">scene + bloom * 0.65</text>
+  <text x="710" y="102" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#166534">ACES Filmic + pow(1/2.2)</text>
+  <text x="710" y="118" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#15803d">SSIM@100% = 0.999990</text>
+  <rect x="18" y="156" width="784" height="62" rx="5" fill="#fef2f2" stroke="#dc2626" stroke-width="1.2"/>
+  <text x="410" y="175" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#7f1d1d">Live 60-Frame RTX 4060 Ti Proof (--m6-hdr-drs -&gt; progress/traces/m6-hdr-drs-hardware.json)</text>
+  <text x="410" y="192" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#991b1b">DRS: 1280x720 (100%) -&gt; 932x524 (~73%) -&gt; 640x360 (50%) -&gt; 1280x720 (100%) | 0 reallocations</text>
+  <text x="410" y="206" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#991b1b">p50 = 122 us | p95 = 207 us | p99 = 572 us | SSIM@50% = 0.973150 | 0 depth inversions | rows_lost = 0</text>
+</svg>
+
+### 21.3 Live RTX 4060 Ti Verification (`--m6-hdr-drs`, Windows + Linux Vulkan)
+
+| Verification Check / Metric | Observed Live Hardware Result (`RTX 4060 Ti`, Vulkan `1.4.357`) |
+| :--- | :--- |
+| **Zero-Realloc DRS Sweep** | **`60` continuous frames**: `100%` (`1280×720`) → `~72.9%` (`932×524`) → `50%` (`640×360`) → `100%` (`1280×720`) · **`0` image/swapchain reallocations** |
+| **`RGBA16F` HDR Radiance** | Live GPU `RGBA16F` readback peak luminance **`6.506`** (`25,901` pixels `&gt; 2.5` across 3 emissive crystals, `0` clipping in HDR target) |
+| **2-Pass Separable Bloom** | Halo background mean luma **`0.6874`** vs. far dark sky **`0.00009`** (**`7,334.20×` verified bloom halo contrast**) |
+| **ACES Filmic &amp; Parity** | **`SSIM@100% = 0.999990`** vs. pure-Rust CPU ACES+Bloom reference (`0` depth inversions, `ldr_peak = 255`, `fb_fnv1a_64 = 0x0ed159385225ab44`) · **`SSIM@50% = 0.973150`** |
+| **GPU Frame Pacing** | **`p50 = 122 µs`**, **`p95 = 207 µs`**, **`p99 = 572 µs`** across all 4 HDR passes (`rows_lost = 0`, `progress/traces/m6-hdr-drs-hardware.json`) [10] |
+
+---
+
 ## Specifications, Citations & Credits
 
 ### Technical Specifications & Legal References
@@ -1373,7 +1437,7 @@ Whenever a compatibility layer sees a new console shader for the first time, com
 - **[7] Microsoft Corporation.** *Microsoft GDK & Win32 Public Developer Documentation* — Xbox Graphics Texture Layout (`XG` / `XGCreateTextureComputer`), Audio Hardware Acceleration (`AcpHal` / `xapu` / `chad`), `XAudio2`, `XInput` (`XInputGetState`, `XInputSetState`, `XInputGetCapabilities`), `GameInput`, and console media lifecycle interfaces.
 - **[8] Advanced Micro Devices (AMD).** *AMD FidelityFX SDK Open-Source Loader Contract* — `ffxCreateContext`, `ffxDestroyContext`, `ffxQuery`, `ffxDispatch`, quality modes, and Halton jitter guidance. `gpuopen.com/manuals/fidelityfx_sdk/`
 - **[9] European Union & French Republic.** *EU Directive 2009/24/EC (Article 6 — Software Interoperability)*; *French Law No. 2004-575 (LCEN Art. 6-III-2)*; and *General Data Protection Regulation (GDPR)*.
-- **[10] ReXS Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #18, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, `m6-async-endurance-hardware.json`, and `m6-async-shader-pool-hardware.json`).
+- **[10] ReXS Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #18, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, `m6-async-endurance-hardware.json`, `m6-async-shader-pool-hardware.json`, and `m6-hdr-drs-hardware.json`).
 
 ### Credits & Acknowledgments
 

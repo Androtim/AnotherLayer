@@ -10,20 +10,21 @@ use rexs_rhi::{
     detect_host_session_hint, diff_rgba8, downscale_rgba8_box_4x, encode_png_rgba8,
     enumerate_d3d12_adapters, enumerate_vulkan_adapters, enumerate_vulkan_instance_extensions,
     execute_m5_pm4_live, execute_m5_pso_blend_matrix, execute_m5_render_graph,
-    execute_m6_async_shader_pool, execute_m6_mrt_deferred, execute_rdna2_3d_graphics,
-    execute_rdna2_4k_rtoff, execute_rdna2_4k_rton, execute_rdna2_compute_alu,
-    execute_rdna2_compute_loop, execute_rdna2_expanded_tex_branch, execute_rdna2_pkrtz,
-    execute_rdna2_rayquery_triangle, execute_rdna2_ubo_compute, execute_rdna2_valu,
-    negotiate_wsi_extensions, probe_display_capabilities, probe_host_wsi, run_resize_smoke,
-    AdaptiveBudgetConfig, AdaptiveVramController, AllocatorConfig, AsyncComputeEnduranceEngine,
-    AsyncComputeShaders, CommandQueueDesc, CommandQueueKind, D3D12Device, ExternalVulkanPressure,
-    GpuResourceAllocator, GraphicsDevice, M5RenderGraphShaders, M6MrtDeferredShaders,
-    MemoryGrowthWatchdog, MemorySample, MipStreamConfig, Parity4kRunResult, PresentMode,
-    PressureLevel, ReferenceRhiDevice, SwapchainBridge, SwapchainColorFormat, SwapchainConfig,
-    SwapchainState, VendorDriverProfile, VulkanDevice, VulkanMipStreamPool, VulkanPlacedBlock,
-    VulkanStreamingConfig, VulkanStreamingEngine, WatchdogConfig, WatchdogVerdict, WsiPlatform,
-    WsiSessionHint, DEFAULT_REUSE_CACHE_CEILING_BYTES, M4_3D_HEIGHT, M4_3D_WIDTH, M4_4K_HEIGHT,
-    M4_4K_WIDTH, M5_PSO_MATRIX_FRAMES, ORACLE_TARGET_SIZE, VALU_MAX_ULP,
+    execute_m6_async_shader_pool, execute_m6_hdr_drs, execute_m6_mrt_deferred,
+    execute_rdna2_3d_graphics, execute_rdna2_4k_rtoff, execute_rdna2_4k_rton,
+    execute_rdna2_compute_alu, execute_rdna2_compute_loop, execute_rdna2_expanded_tex_branch,
+    execute_rdna2_pkrtz, execute_rdna2_rayquery_triangle, execute_rdna2_ubo_compute,
+    execute_rdna2_valu, negotiate_wsi_extensions, probe_display_capabilities, probe_host_wsi,
+    run_resize_smoke, AdaptiveBudgetConfig, AdaptiveVramController, AllocatorConfig,
+    AsyncComputeEnduranceEngine, AsyncComputeShaders, CommandQueueDesc, CommandQueueKind,
+    D3D12Device, ExternalVulkanPressure, GpuResourceAllocator, GraphicsDevice,
+    M5RenderGraphShaders, M6MrtDeferredShaders, MemoryGrowthWatchdog, MemorySample,
+    MipStreamConfig, Parity4kRunResult, PresentMode, PressureLevel, ReferenceRhiDevice,
+    SwapchainBridge, SwapchainColorFormat, SwapchainConfig, SwapchainState, VendorDriverProfile,
+    VulkanDevice, VulkanMipStreamPool, VulkanPlacedBlock, VulkanStreamingConfig,
+    VulkanStreamingEngine, WatchdogConfig, WatchdogVerdict, WsiPlatform, WsiSessionHint,
+    DEFAULT_REUSE_CACHE_CEILING_BYTES, M4_3D_HEIGHT, M4_3D_WIDTH, M4_4K_HEIGHT, M4_4K_WIDTH,
+    M5_PSO_MATRIX_FRAMES, ORACLE_TARGET_SIZE, VALU_MAX_ULP,
 };
 use rexs_shader::{
     build_rdna2_ubo_compute_program, compile_m4_3d_fragment_shader, compile_m4_3d_vertex_shader,
@@ -64,6 +65,7 @@ enum ProbeMode {
     M6MrtDeferred,
     M6AsyncEndurance,
     M6AsyncShaderPool,
+    M6HdrDrs,
     Wsi,
     M4ValuParity,
     M4PkrtzParity,
@@ -87,6 +89,7 @@ fn default_trace_path(mode: ProbeMode) -> PathBuf {
         ProbeMode::M6MrtDeferred => "progress/traces/m6-mrt-deferred-hardware.json",
         ProbeMode::M6AsyncEndurance => "progress/traces/m6-async-endurance-hardware.json",
         ProbeMode::M6AsyncShaderPool => "progress/traces/m6-async-shader-pool-hardware.json",
+        ProbeMode::M6HdrDrs => "progress/traces/m6-hdr-drs-hardware.json",
         ProbeMode::M4ValuParity => "progress/traces/m4-valu-parity-hardware.json",
         ProbeMode::M4PkrtzParity => "progress/traces/m4-pkrtz-parity-hardware.json",
         ProbeMode::Wsi => "progress/traces/wsi-probe.json",
@@ -204,6 +207,10 @@ fn main() -> ExitCode {
                 mode = ProbeMode::M6AsyncShaderPool;
                 i += 1;
             }
+            "--m6-hdr-drs" => {
+                mode = ProbeMode::M6HdrDrs;
+                i += 1;
+            }
             "--wsi-probe" => {
                 mode = ProbeMode::Wsi;
                 i += 1;
@@ -248,7 +255,7 @@ fn main() -> ExitCode {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: rexs-gpu-probe [--m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m4-valu-parity | --m5-soak | --m5-30min-soak | --m5-render-graph | --m5-pso-matrix | --m5-pm4-live | --m6-mrt-deferred | --m6-async-endurance | --m6-async-shader-pool | --wsi-probe] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]"
+                    "Usage: rexs-gpu-probe [--m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m4-valu-parity | --m5-soak | --m5-30min-soak | --m5-render-graph | --m5-pso-matrix | --m5-pm4-live | --m6-mrt-deferred | --m6-async-endurance | --m6-async-shader-pool | --m6-hdr-drs | --wsi-probe] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -298,6 +305,9 @@ fn main() -> ExitCode {
         }
         ProbeMode::M6AsyncShaderPool => {
             return run_m6_async_shader_pool_probe(out_path, capture_dir);
+        }
+        ProbeMode::M6HdrDrs => {
+            return run_m6_hdr_drs_probe(out_path, capture_dir);
         }
         ProbeMode::Wsi => return run_wsi_probe(out_path),
         ProbeMode::M4ValuParity => return run_m4_valu_parity_probe(out_path),
@@ -7604,6 +7614,434 @@ fn run_m6_async_shader_pool_probe(out_path: PathBuf, capture_dir: Option<PathBuf
     }
     println!(
         "[trace] wrote M6 Async Shader Pool hardware telemetry to {} ({} B, rows_lost={})",
+        out_path.display(),
+        full_json.len(),
+        snap.rows_lost
+    );
+    ExitCode::SUCCESS
+}
+
+fn run_m6_hdr_drs_probe(out_path: PathBuf, capture_dir: Option<PathBuf>) -> ExitCode {
+    let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+        "m6-hdr-drs-hardware",
+        "ReXS",
+        "m6-hdr-drs",
+        HostCpuFeatures {
+            sse4_2: true,
+            avx: true,
+            avx2: true,
+            xsave: true,
+            sse4a_supported: false,
+            clzero_supported: false,
+        },
+        false,
+        RunKind::LiveHardware,
+    ));
+
+    let mut vk_dev = match VulkanDevice::new_best_hardware(Some(&recorder)) {
+        Ok(dev) => dev,
+        Err(err) => {
+            eprintln!("VulkanDevice bring-up failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if !vk_dev.capabilities().supports_baseline_bindless() {
+        eprintln!("Vulkan device does not meet ReXS baseline bindless/sync capabilities");
+        return ExitCode::FAILURE;
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    let d3d_dev = D3D12Device::new_best_hardware(Some(&recorder)).ok();
+    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+    let d3d_dev: Option<D3D12Device> = None;
+
+    let vk_budget = match vk_dev.query_memory_budget() {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("VK_EXT_memory_budget query failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut alloc = GpuResourceAllocator::new(AllocatorConfig::default());
+    let mut ctrl = AdaptiveVramController::new(AdaptiveBudgetConfig::default())
+        .expect("default adaptive config valid");
+    let _ = alloc.update_adaptive_budget(&mut ctrl, &vk_budget, Some(&recorder));
+
+    let report = match execute_m6_hdr_drs(&mut vk_dev, &mut alloc, Some(&recorder)) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("M6 HDR+DRS execution failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    println!(
+        "[m6-hdr-drs] `{}` frames={} ({}x{}) | DRS scale={:.2}->{:.2} ({}x{})->({}x{})->({}x{}) reallocs={} | peak_hdr_luma={:.3} (px>2.5={}) | bloom_halo={:.4} vs far_bg={:.5} ({:.2}x) | ldr_peak={} | SSIM@100%={:.6} (diff_px={}, max_ch={}) SSIM@50%={:.6} inv={} | p50={}us p95={}us p99={}us",
+        vk_dev.adapter_info().device_name,
+        report.frames_rendered,
+        report.width,
+        report.height,
+        report.max_scale_seen,
+        report.min_scale_seen,
+        report.mid_active_extent.0,
+        report.mid_active_extent.1,
+        report.min_active_extent.0,
+        report.min_active_extent.1,
+        report.final_active_extent.0,
+        report.final_active_extent.1,
+        report.image_reallocations,
+        report.peak_hdr_luminance,
+        report.hdr_pixels_above_250,
+        report.bloom_halo_mean_luma,
+        report.bloom_far_bg_mean_luma,
+        report.bloom_halo_contrast_ratio,
+        report.ldr_peak_channel,
+        report.ssim_final_100,
+        report.diff_pixels_final_100,
+        report.max_channel_diff_final_100,
+        report.ssim_50pct_vs_100,
+        report.depth_occlusion_inversions,
+        report.frame_p50_us,
+        report.frame_p95_us,
+        report.frame_p99_us,
+    );
+
+    if report.frames_rendered != 60
+        || report.image_reallocations != 0
+        || (report.min_scale_seen - 0.50).abs() > 1e-3
+        || (report.final_scale - 1.00).abs() > 1e-3
+        || report.peak_hdr_luminance <= 2.5
+        || report.hdr_pixels_above_250 == 0
+        || report.bloom_halo_contrast_ratio < 5.0
+        || report.ssim_final_100 < 0.998
+        || report.depth_occlusion_inversions != 0
+    {
+        eprintln!(
+            "FAIL: M6 HDR+DRS gates failed (frames={}, reallocs={}, min_scale={:.3}, final_scale={:.3}, peak_luma={:.3}, px>2.5={}, bloom_contrast={:.2}x, SSIM={:.6}, inv={})",
+            report.frames_rendered,
+            report.image_reallocations,
+            report.min_scale_seen,
+            report.final_scale,
+            report.peak_hdr_luminance,
+            report.hdr_pixels_above_250,
+            report.bloom_halo_contrast_ratio,
+            report.ssim_final_100,
+            report.depth_occlusion_inversions,
+        );
+        return ExitCode::FAILURE;
+    }
+
+    if let Some(dir) = &capture_dir {
+        if let Err(err) = fs::create_dir_all(dir) {
+            eprintln!("Failed to create capture dir {}: {err}", dir.display());
+            return ExitCode::FAILURE;
+        }
+        let png_bytes = encode_png_rgba8(&report.final_fb_rgba8, report.width, report.height);
+        let png_path = dir.join("m6_hdr_aces_bloom_rtx4060ti.png");
+        if let Err(err) = fs::write(&png_path, &png_bytes) {
+            eprintln!("Failed to write {}: {err}", png_path.display());
+            return ExitCode::FAILURE;
+        }
+        println!(
+            "[capture] wrote 1280x720 M6 HDR ACES+Bloom PNG: {} ({} B)",
+            png_path.display(),
+            png_bytes.len()
+        );
+    }
+
+    let mut fields = BTreeMap::new();
+    fields.insert(
+        "frames_rendered".to_owned(),
+        TelemetryValue::U64(report.frames_rendered as u64),
+    );
+    fields.insert(
+        "image_reallocations".to_owned(),
+        TelemetryValue::U64(report.image_reallocations),
+    );
+    fields.insert(
+        "peak_hdr_luminance".to_owned(),
+        TelemetryValue::F64(f64::from(report.peak_hdr_luminance)),
+    );
+    fields.insert(
+        "bloom_halo_contrast_ratio".to_owned(),
+        TelemetryValue::F64(f64::from(report.bloom_halo_contrast_ratio)),
+    );
+    fields.insert(
+        "ssim_final_100".to_owned(),
+        TelemetryValue::F64(report.ssim_final_100),
+    );
+    recorder.emit_event(
+        SubsystemDomain::Rhi,
+        "rhi.m6_hdr_drs",
+        Some(report.gpu_exec_time_us as u64),
+        format!(
+            "M6 HDR+DRS ({} frames, reallocs={}, peak_luma={:.3}, bloom={:.2}x, SSIM={:.6}, p50={}us)",
+            report.frames_rendered,
+            report.image_reallocations,
+            report.peak_hdr_luminance,
+            report.bloom_halo_contrast_ratio,
+            report.ssim_final_100,
+            report.frame_p50_us,
+        ),
+        fields,
+    );
+
+    let snap = recorder.snapshot(48);
+    assert!(
+        snap.is_lossless(),
+        "FlightRecorder must have rows_lost == 0"
+    );
+
+    let base_json = snap.to_summary_json();
+    let without_brace = base_json
+        .trim_end()
+        .strip_suffix('}')
+        .expect("TelemetrySnapshot ends with brace")
+        .trim_end();
+
+    let vk_info = vk_dev.adapter_info();
+    let vk_budget_bytes = vk_dev
+        .query_memory_budget()
+        .map(|b| b.budget_bytes)
+        .unwrap_or(0);
+    let mut full_json = String::with_capacity(base_json.len() + 6144);
+    full_json.push_str(without_brace);
+    full_json.push_str(",\n");
+    full_json.push_str("  \"m6_hdr_drs\": {\n");
+    let _ = writeln!(full_json, "    \"width\": {},", report.width);
+    let _ = writeln!(full_json, "    \"height\": {},", report.height);
+    let _ = writeln!(
+        full_json,
+        "    \"frames_rendered\": {},",
+        report.frames_rendered
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"image_reallocations\": {},",
+        report.image_reallocations
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"min_scale_seen\": {:.4},",
+        report.min_scale_seen
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"max_scale_seen\": {:.4},",
+        report.max_scale_seen
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"min_active_width\": {},",
+        report.min_active_extent.0
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"min_active_height\": {},",
+        report.min_active_extent.1
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"mid_scale_frame\": {},",
+        report.mid_scale_frame
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"mid_scale_value\": {:.4},",
+        report.mid_scale_value
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"mid_active_width\": {},",
+        report.mid_active_extent.0
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"mid_active_height\": {},",
+        report.mid_active_extent.1
+    );
+    let _ = writeln!(full_json, "    \"final_scale\": {:.4},", report.final_scale);
+    let _ = writeln!(
+        full_json,
+        "    \"final_active_width\": {},",
+        report.final_active_extent.0
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"final_active_height\": {},",
+        report.final_active_extent.1
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"peak_hdr_luminance\": {:.4},",
+        report.peak_hdr_luminance
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"hdr_pixels_above_250\": {},",
+        report.hdr_pixels_above_250
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"bloom_halo_mean_luma\": {:.6},",
+        report.bloom_halo_mean_luma
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"bloom_far_bg_mean_luma\": {:.6},",
+        report.bloom_far_bg_mean_luma
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"bloom_halo_contrast_ratio\": {:.4},",
+        report.bloom_halo_contrast_ratio
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"ldr_peak_channel\": {},",
+        report.ldr_peak_channel
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"ssim_final_100\": {:.6},",
+        report.ssim_final_100
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"diff_pixels_final_100\": {},",
+        report.diff_pixels_final_100
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"max_channel_diff_final_100\": {},",
+        report.max_channel_diff_final_100
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"ssim_50pct_vs_100\": {:.6},",
+        report.ssim_50pct_vs_100
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"depth_occlusion_inversions\": {},",
+        report.depth_occlusion_inversions
+    );
+    let _ = writeln!(full_json, "    \"frame_p50_us\": {},", report.frame_p50_us);
+    let _ = writeln!(full_json, "    \"frame_p95_us\": {},", report.frame_p95_us);
+    let _ = writeln!(full_json, "    \"frame_p99_us\": {},", report.frame_p99_us);
+    let _ = writeln!(
+        full_json,
+        "    \"fb_fnv1a_64\": \"0x{:016x}\",",
+        report.final_fb_fnv1a_64
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"fb_sha256\": \"{}\",",
+        report.final_fb_sha256
+    );
+    full_json.push_str("    \"drs_steps\": [\n");
+    for (idx, step) in report.frame_trace.iter().enumerate() {
+        let comma = if idx + 1 < report.frame_trace.len() {
+            ","
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            full_json,
+            "      {{\"frame\": {}, \"scale\": {:.4}, \"w\": {}, \"h\": {}, \"load_ms\": {:.2}, \"gpu_us\": {}, \"reallocs\": {}}}{}",
+            step.frame_index,
+            step.scale,
+            step.active_width,
+            step.active_height,
+            step.raw_load_ms,
+            step.gpu_exec_us,
+            step.image_reallocations,
+            comma,
+        );
+    }
+    full_json.push_str("    ]\n");
+    full_json.push_str("  },\n");
+
+    full_json.push_str("  \"hardware_probe\": {\n");
+    full_json.push_str("    \"vulkan\": {\n");
+    let _ = writeln!(
+        full_json,
+        "      \"device_name\": \"{}\",",
+        escape_json(&vk_info.device_name)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"vendor_id\": \"0x{:04x}\",",
+        vk_info.vendor_id
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"device_id\": \"0x{:04x}\",",
+        vk_info.device_id
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"api_version\": \"{}\",",
+        vk_info.api_version_string()
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"luid_hex\": \"{}\",",
+        format_luid_hex(&vk_info.adapter_luid)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"memory_budget_bytes\": {}",
+        vk_budget_bytes
+    );
+    full_json.push_str("    },\n");
+    if let Some(d3d_dev) = d3d_dev.as_ref() {
+        let d3d_info = d3d_dev.adapter_info();
+        let d3d_caps = d3d_dev.capabilities().d3d12.expect("d3d12 caps");
+        let (d3d_budget_b, d3d_usage_b, _, _) =
+            d3d_dev.query_video_memory_details().unwrap_or((0, 0, 0, 0));
+        full_json.push_str("    \"d3d12\": {\n");
+        let _ = writeln!(
+            full_json,
+            "      \"device_name\": \"{}\",",
+            escape_json(&d3d_info.description)
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"luid_hex\": \"{}\",",
+            format_luid_hex(&d3d_dev.capabilities().adapter_luid)
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"shader_model\": \"{}.{}\",",
+            d3d_caps.shader_model_major, d3d_caps.shader_model_minor
+        );
+        let _ = writeln!(full_json, "      \"dxr_tier\": {},", d3d_caps.dxr_tier);
+        let _ = writeln!(
+            full_json,
+            "      \"memory_budget_bytes\": {},",
+            d3d_budget_b
+        );
+        let _ = writeln!(full_json, "      \"memory_used_bytes\": {}", d3d_usage_b);
+        full_json.push_str("    }\n");
+    } else {
+        full_json.push_str("    \"d3d12\": {\"status\": \"skipped_vulkan_only\"}\n");
+    }
+    full_json.push_str("  }\n");
+    full_json.push_str("}\n");
+
+    if let Some(parent) = out_path.parent() {
+        if let Err(err) = fs::create_dir_all(parent) {
+            eprintln!("Failed to create trace directory: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Err(err) = fs::write(&out_path, &full_json) {
+        eprintln!("Failed to write {}: {err}", out_path.display());
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "[trace] wrote M6 HDR+DRS hardware telemetry to {} ({} B, rows_lost={})",
         out_path.display(),
         full_json.len(),
         snap.rows_lost

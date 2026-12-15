@@ -7,8 +7,8 @@
   "first_beta_release": "XBuild Build 1",
   "beta_milestone": "M9",
   "current_stage": "Stage 7 (M6) First-Boot & Graphics Readiness Active (6 of 10 Stages Complete — M0–M5 Done!)",
-  "status_note": "6 of 10 stages complete (M0–M5 100% done after @arthurvanl's pure-std Linux evdev stack in PRs #20–#22 completed Stage 5 / M4!) and Stage 7 (M6) active: Entry #20 verified our multi-threaded AsyncShaderCompilerPool (4 OS threads, concurrent deduplication, High/Background priority queue, atomic RXSC disk cache) + background Vulkan PSO pre-warming (zero draw-thread stalls) + sanitized CrashDiagnosticBundle across 180 continuous 1280x720 frames on RTX 4060 Ti (32 distinct RDNA2 shaders, 16 dedup hits, cold=21,764 us vs warm RXSC=2,063 us = 10.55x speedup with 32/32 hits, 32 VkShaderModules, 12 graphics + 10 compute PSOs, p50=92 us / p95=197 us / p99=264 us, SSIM=0.999871, 0 inversions, rows_lost == 0).",
-  "plain_status_note": "6 of 10 stages complete (Stages 1–6 all done!) and Stage 7 (First Boot & Early Rendering) is advancing smoothly! Entry #20 built a 4-thread background shader compiler and pipeline pre-warmer so rendering 180 frames at 1280x720 never stutters waiting on shader compiles, reloads all 32 cached shaders 10.55x faster from disk, and exports privacy-safe crash diagnostic bundles with zero private computer paths.",
+  "status_note": "6 of 10 stages complete (M0–M5 100% done after @arthurvanl's pure-std Linux evdev stack in PRs #20–#22 completed Stage 5 / M4!) and Stage 7 (M6) active: Entry #21 verified our 4-pass RGBA16F HDR Post-Processing chain (HDR 3D + D32_SFLOAT -> Bright-Pass + Horiz Bloom -> Vert Bloom -> ACES Filmic + Bilinear DRS Upscale) + closed-loop DynamicResolutionController across 60 continuous frames (100% -> ~73% -> 50% -> 100%) on RTX 4060 Ti with 0 image reallocations, peak HDR luma=6.506 (25,901 px > 2.5), 7,334.20x bloom halo contrast, SSIM=0.999990 at 100% (SSIM@50%=0.973150), 0 depth inversions, p50=122 us / p99=572 us, rows_lost == 0.",
+  "plain_status_note": "6 of 10 stages complete (Stages 1–6 all done!) and Stage 7 (First Boot & Early Rendering) is advancing smoothly! Entry #21 added full HDR rendering, a 2-pass glowing bloom halo, smooth ACES filmic tone mapping so bright lights never blow out into flat white, and automatic dynamic resolution scaling (100% -> 50% -> 100%) across 60 live frames on our RTX 4060 Ti with zero texture reallocations and 99.999% visual accuracy.",
   "repo_visibility": "public",
   "contact_email": "contact@minixs.dev",
   "planned_public_domain": "progress.minixs.dev",
@@ -21,11 +21,20 @@
       "os": "Windows (64-bit)",
       "backends": ["Vulkan 1.4.357", "DirectX 12"],
       "m2_bringup_status": "pass",
-      "m2_bringup_label": "VERIFIED: M0–M3, M5 + M6 Shader Pool & 120s Async",
+      "m2_bringup_label": "VERIFIED: M0–M3, M5 + M6 HDR/DRS, Shader Pool & 120s Async",
       "m4_4k_parity_status": "pass",
       "m4_4k_parity_label": "4K RT OFF/ON: Passed (SSIM 1.000000)",
-      "m4_rayquery_note": "Verified across M0–M6: 4K RT OFF/ON (8.29M rays, SSIM 1.000000), M5 3-pass RenderGraph + PSO matrix (99.17%) + PM4/BDA/PreClamp (SSIM 0.999907), Entry #17 rexs-m6-boot 60-frame 8-crate boot (SSIM 0.999971), Entry #18 --m6-mrt-deferred 30-frame MRT G-Buffer + 2-Light PBR (SSIM 0.999873), Entry #19 --m6-async-endurance 120s 7,241-frame Async Compute QF=2 + MipStreamManager 2/2 recoveries (SSIM 0.999869, p50=184 us, +0.0000 MiB/min Healthy), Entry #20 --m6-async-shader-pool 180-frame 4-thread async shader pool + RXSC 10.55x warm speedup + crash bundle (p50=92 us, p99=264 us, SSIM 0.999871), 30-min 6-cycle soak (6/6 recoveries, +0.0000 MiB/min)",
+      "m4_rayquery_note": "Verified across M0–M6: 4K RT OFF/ON (8.29M rays, SSIM 1.000000), M5 3-pass RenderGraph + PSO matrix (99.17%) + PM4/BDA/PreClamp (SSIM 0.999907), Entry #17 rexs-m6-boot 60-frame 8-crate boot (SSIM 0.999971), Entry #18 --m6-mrt-deferred 30-frame MRT G-Buffer + 2-Light PBR (SSIM 0.999873), Entry #19 --m6-async-endurance 120s 7,241-frame Async Compute QF=2 + MipStreamManager 2/2 recoveries (SSIM 0.999869, p50=184 us, +0.0000 MiB/min Healthy), Entry #20 --m6-async-shader-pool 180-frame 4-thread async shader pool + RXSC 10.55x warm speedup + crash bundle (p50=92 us, p99=264 us, SSIM 0.999871), Entry #21 --m6-hdr-drs 60-frame RGBA16F HDR + 2-pass Bloom + ACES Filmic + zero-realloc DRS 100%->50%->100% (peak_luma=6.506, 7,334x halo, SSIM=0.999990, p50=122 us), 30-min 6-cycle soak (6/6 recoveries, +0.0000 MiB/min)",
       "test_runs": [
+        {
+          "id": "m6_hdr_drs",
+          "label": "M6 60-Frame RGBA16F HDR Bloom, ACES & Zero-Realloc DRS",
+          "quickLabel": "M6 HDR + DRS",
+          "quick": true,
+          "stage": "Stage 7 (M6)",
+          "path": "traces/m6-hdr-drs-hardware.json",
+          "desc": "60 continuous Vulkan 1.4 frames through 4 live passes (RGBA16F HDR 3D -> Bright-Pass + Horiz Bloom -> Vert Bloom -> ACES Filmic + Bilinear DRS Upscale) stepping 100% -> ~73% -> 50% -> 100% with 0 image reallocations, peak luma 6.506, 7,334.20x bloom halo contrast, SSIM 0.999990, and p50=122 us."
+        },
         {
           "id": "m6_shader_pool",
           "label": "M6 180-Frame Async Shader Pool & Crash Bundle",

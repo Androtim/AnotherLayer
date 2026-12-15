@@ -8,7 +8,9 @@ pub mod async_compute;
 pub mod cmd_translate;
 pub mod d3d12;
 pub mod deferred_mrt;
+pub mod drs;
 pub mod gpu_va;
+pub mod hdr_post;
 pub mod m6_boot;
 pub mod m6_shader_pool;
 pub mod mip_streamer;
@@ -56,10 +58,21 @@ pub use deferred_mrt::{
     M6MrtDeferredShaders, VertexMrt3d, VertexStreamRing, VertexStreamRingStats, M6_MRT_FRAME_COUNT,
     M6_VERTEX_RING_SLOTS,
 };
+pub use drs::{
+    DrsConfig, DrsDirection, DrsStepReport, DrsViewport, DynamicResolutionController,
+    DRS_DEFAULT_HEIGHT, DRS_DEFAULT_WIDTH, DRS_MAX_SCALE, DRS_MIN_SCALE,
+};
 pub use gpu_va::{
     DirtyPageSpan, GpuVaPageTable, PageFlags, PageMapping, VaTranslation, GPU_PAGE_MASK,
     GPU_PAGE_SHIFT, GPU_PAGE_SIZE, GPU_VA_BITS, GPU_VA_LIMIT, L1_BITS, L1_ENTRY_COUNT, L2_BITS,
     L2_ENTRY_COUNT,
+};
+pub use hdr_post::{
+    aces_filmic_scalar, build_m6_hdr_bloom_blur_frag_spv, build_m6_hdr_fullscreen_vert_spv,
+    build_m6_hdr_scene_frag_spv, build_m6_hdr_scene_frame, build_m6_hdr_scene_vert_spv,
+    build_m6_hdr_tonemap_frag_spv, execute_m6_hdr_drs, reference_m6_hdr_drs_rgba8,
+    HdrCpuReferenceOutput, HdrDrsFrameTrace, M6HdrDrsRunResult, VertexHdr3d,
+    M6_HDR_BLOOM_INTENSITY, M6_HDR_BRIGHT_THRESHOLD, M6_HDR_DRS_FRAME_COUNT,
 };
 pub use m6_boot::{
     build_m6_frame_pm4_stream, build_m6_pm4_resource_table, M6BootFrameResult, M6BootPipeline,

@@ -25,6 +25,15 @@
 
   const RTX4060TI_RUNS = [
     {
+      id: "m6_hdr_drs",
+      label: "M6 60-Frame RGBA16F HDR Bloom, ACES & Zero-Realloc DRS",
+      quickLabel: "M6 HDR + DRS",
+      quick: true,
+      stage: "Stage 7 (M6)",
+      path: "traces/m6-hdr-drs-hardware.json",
+      desc: "60 continuous Vulkan 1.4 frames through 4 live passes (RGBA16F HDR 3D -> Bright-Pass + Horiz Bloom -> Vert Bloom -> ACES Filmic + Bilinear DRS Upscale) stepping 100% -> ~73% -> 50% -> 100% with 0 image reallocations, peak luma 6.506, 7,334.20x bloom halo contrast, SSIM 0.999990, and p50=122 us.",
+    },
+    {
       id: "m6_shader_pool",
       label: "M6 180-Frame Async Shader Pool & Crash Bundle",
       quickLabel: "M6 Shader Pool",
@@ -678,7 +687,15 @@
     statsWrap.innerHTML = "";
 
     let stats = [];
-    if (run.id === "m6_shader_pool" && data.m6_async_shader_pool) {
+    if (run.id === "m6_hdr_drs" && data.m6_hdr_drs) {
+      const hdr = data.m6_hdr_drs;
+      stats = [
+        ["DRS Range & Reallocs", `100% -> 50% -> 100% · ${hdr.image_reallocations} reallocs`, "is-emerald"],
+        ["HDR Peak & Bloom Halo", `Luma ${hdr.peak_hdr_luminance.toFixed(2)} · ${hdr.bloom_halo_contrast_ratio.toFixed(0)}x halo`, "is-amber"],
+        ["ACES Parity (100% / 50%)", `SSIM ${hdr.ssim_final_100.toFixed(6)} / ${hdr.ssim_50pct_vs_100.toFixed(4)}`, "is-blue"],
+        ["GPU Latency (p50 / p99)", `${hdr.frame_p50_us} µs / ${hdr.frame_p99_us} µs`, "is-violet"],
+      ];
+    } else if (run.id === "m6_shader_pool" && data.m6_async_shader_pool) {
       const sp = data.m6_async_shader_pool;
       stats = [
         ["Frames & Shader Pool", `${sp.frames_rendered} frames · ${sp.distinct_shaders} shaders (${sp.worker_threads}T)`, "is-blue"],
@@ -781,6 +798,28 @@
   }
 
   function buildRtx4060TiBreakdown(run, data) {
+    if (run.id === "m6_hdr_drs" && data.m6_hdr_drs) {
+      const h = data.m6_hdr_drs;
+      return {
+        title: "M6 60-Frame RGBA16F HDR Bloom, ACES Filmic & Zero-Realloc DRS",
+        subtitle: `${h.frames_rendered} frames (${h.width}x${h.height} backing) · 4 GPU passes · ${h.image_reallocations} image reallocations`,
+        bars: [
+          { label: "ACES Filmic Parity @ 100%", pct: h.ssim_final_100 * 100, valueText: `SSIM ${h.ssim_final_100.toFixed(6)} · ${h.depth_occlusion_inversions} inversions`, tone: "var(--chart-workload)" },
+          { label: "Bilinear DRS Upscale @ 50% (640x360)", pct: h.ssim_50pct_vs_100 * 100, valueText: `SSIM ${h.ssim_50pct_vs_100.toFixed(4)} vs 100% ref`, tone: "var(--chart-used)" },
+          { label: "Frame Pacing (p50 vs p99)", pct: (h.frame_p50_us / Math.max(1, h.frame_p99_us)) * 100, valueText: `p50=${h.frame_p50_us} µs · p95=${h.frame_p95_us} µs · p99=${h.frame_p99_us} µs`, tone: "var(--chart-clamp)" },
+          { label: "RGBA16F Peak & Bloom Halo", pct: 100, valueText: `Peak ${h.peak_hdr_luminance.toFixed(3)} (${h.hdr_pixels_above_250.toLocaleString()} px > 2.5) · ${h.bloom_halo_contrast_ratio.toFixed(1)}x halo`, tone: "var(--chart-ext)" },
+        ],
+        footer: `DRS transitions: 1280x720 -> ${h.mid_active_width}x${h.mid_active_height} -> ${h.min_active_width}x${h.min_active_height} -> ${h.final_active_width}x${h.final_active_height} · Reallocs: ${h.image_reallocations}`,
+        readout: [
+          ["Frames Rendered", `${h.frames_rendered} (${h.width}x${h.height})`, null],
+          ["Image Reallocations", `${h.image_reallocations}`, "pill-pass"],
+          ["Peak RGBA16F Luma", `${h.peak_hdr_luminance.toFixed(3)} (> 2.5)`, "pill-pass"],
+          ["Bloom Halo Contrast", `${h.bloom_halo_contrast_ratio.toFixed(2)}x`, "pill-pass"],
+          ["ACES Parity (100%)", `SSIM ${h.ssim_final_100.toFixed(6)}`, "pill-pass"],
+          ["Depth Inversions", `${h.depth_occlusion_inversions}`, "pill-pass"],
+        ],
+      };
+    }
     if (run.id === "m6_shader_pool" && data.m6_async_shader_pool) {
       const sp = data.m6_async_shader_pool;
       return {
@@ -2222,6 +2261,7 @@
       : (STATE.flightM1?.hle || flight.hle || {});
     const checksums = flight.hle?.visual_hash_checksums || [];
 
+    const m6HdrDrs = flight.m6_hdr_drs || null;
     const m6ShaderPool = flight.m6_async_shader_pool || null;
     const m6Async = flight.m6_async_endurance || null;
     const m6Boot = flight.m6_first_boot || null;
@@ -2262,7 +2302,9 @@
       ? `Tested live with ${formatPlainBytesGbMb(mem.vram_budget_bytes)} video memory, ${m3s.async_upload_ops} async uploads, and ${m3s.reuse_pool_evictions} automatic pool evictions.`
       : `Using ${formatPlainBytesGbMb(mem.vram_usage_bytes)} of ${formatPlainBytesGbMb(mem.vram_budget_bytes || 7529824256)} video memory with ${formatPlainBytesGbMb(mem.vram_headroom_bytes || 0)} free headroom.`;
 
-    const gfxBadge = m6ShaderPool
+    const gfxBadge = m6HdrDrs
+      ? `DRS 0 Reallocs · SSIM ${m6HdrDrs.ssim_final_100.toFixed(6)}`
+      : m6ShaderPool
       ? `${m6ShaderPool.warm_speedup_x.toFixed(2)}x RXSC · SSIM ${m6ShaderPool.ssim.toFixed(6)}`
       : m6Async
       ? `SSIM ${m6Async.ssim.toFixed(6)}`
@@ -2284,7 +2326,9 @@
       ? "Pixel-Verified"
       : "Verified";
 
-    const gfxSummary = m6ShaderPool
+    const gfxSummary = m6HdrDrs
+      ? `4-pass RGBA16F HDR + 2-pass Bloom + ACES Filmic chain rendered ${m6HdrDrs.frames_rendered} frames stepping 100% -> 50% -> 100% with 0 image reallocations (peak luma ${m6HdrDrs.peak_hdr_luminance.toFixed(3)}, ${m6HdrDrs.bloom_halo_contrast_ratio.toFixed(1)}x bloom halo, p50=${m6HdrDrs.frame_p50_us} µs).`
+      : m6ShaderPool
       ? `4-thread AsyncShaderCompilerPool compiled ${m6ShaderPool.distinct_shaders} RDNA2 shaders (${m6ShaderPool.dedup_hits} dedup hits) + pre-warmed ${m6ShaderPool.graphics_psos_promoted + m6ShaderPool.compute_psos_promoted} Vulkan PSOs off the draw thread across ${m6ShaderPool.frames_rendered} frames (p50=${m6ShaderPool.frame_p50_us} µs, p99=${m6ShaderPool.frame_p99_us} µs, 0 stalls).`
       : m6Async
       ? `Dedicated Async Compute QF=${m6Async.async_compute_queue_family} overlapped ${m6Async.frames_rendered.toLocaleString()} graphics frames (3-deep timeline waits, p50=${m6Async.frame_p50_us} µs, 0 depth inversions).`
