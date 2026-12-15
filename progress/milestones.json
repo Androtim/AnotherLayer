@@ -218,24 +218,24 @@
       "id": "M6",
       "title": "First Boot & Early Rendering",
       "target_brand": "ReXS",
-      "status": "pending",
-      "plain_description": "Booting complex real-world 64-bit workloads through init, loading screens, and first live 3D frames without crashing.",
-      "summary": "Booting complex unmodified 64-bit workloads past OS/runtime initialization, async streaming, loading screens, and first live 3D rendered frames without crashing.",
+      "status": "in_progress",
+      "plain_description": "Booting complex 64-bit workloads through init, loading screens, and first live 3D frames without crashing.",
+      "summary": "Booting complex 64-bit workloads past OS/runtime initialization, async streaming, loading screens, and first live 3D rendered frames without crashing (rexs-m6-boot 60-frame full-stack showcase verified on RTX 4060 Ti; M6 remains in_progress until real external unmodified workloads boot).",
       "exit_criteria": "Complex 64-bit workloads pass startup initialization, stream initial assets via sandboxed VFS, advance through loading screens, and present first live 3D frames cleanly.",
       "gates": [
         {
           "id": "M6-G1",
           "label": "Complex Workload Init & Loading Screen Progression",
-          "status": "pending",
+          "status": "in_progress",
           "acceptance_criteria": "Target 64-bit executables initialize threads, memory heaps, VFS mounts, and loading screens with 0 unhandled #UD traps or unimplemented-import crashes.",
-          "evidence": "Pending M5 completion."
+          "evidence": "Entry #17 rexs-m6-boot verified end-to-end synthetic 64-bit boot init on RTX 4060 Ti: 5-section W^X PE64 + DIR64 reloc + CLZERO rewrite + RtlAddFunctionTable OS SEH + 4 static TLS threads + 4 OS CreateEventW/WaitForSingleObject + 10 MHz QPC workers + CreateWindowExA->SwapchainBridge (1280x720) + GameInput.dll#1 + jailed storage (3 traversal attacks blocked) + 6/6 XAsync VFS assets (54,208 B, 2 traversal denials) + 3x 128x72 NV12->RGBA8 BT.709 splash frames decoded at PTS [0, 16667, 33333] us (rows_lost == 0 -> progress/traces/m6-first-boot-hardware.json). Remains in_progress until real external unmodified workloads boot."
         },
         {
           "id": "M6-G2",
           "label": "First Live 3D Frames Presented",
-          "status": "pending",
+          "status": "in_progress",
           "acceptance_criteria": "First live 3D swapchain frames presented cleanly on Windows and Linux without device-lost or validation errors.",
-          "evidence": "Pending M5 completion."
+          "evidence": "Entry #17 rexs-m6-boot presented 60 continuous paced 1280x720 RGBA8 + D32_SFLOAT frames on RTX 4060 Ti driven by live binary PM4 streams (2,460 packets, 3-pass RenderGraph with 8->7 Sync2 barriers, 256 B root args -> 112 B inline + 144 B BDA@0x000000000eeb2130 diff_dwords=0, hostile 0xFFFF_FFFF indirect draws clamped=60/passed=120, PsoCache 98.33% hit rate 118/120, 3-slot DescriptorPoolRing 57 resets / 0 exhaustions, GPU p50=69 us / p95=232 us / p99=401 us, Keyframes 0/30/59 SSIM=0.999971/0.999960/0.999971 with 0 inversions & 4.47-4.60x shadow contrast, motion delta=(44773,46779), 48,000 synced 48 kHz stereo audio frames with 0 underruns, Watchdog Healthy +0.0000 MiB/min, rows_lost == 0). Remains in_progress until real external unmodified workloads present live frames on Windows and Linux."
         }
       ]
     },

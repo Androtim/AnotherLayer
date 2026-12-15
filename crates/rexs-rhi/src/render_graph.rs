@@ -82,8 +82,8 @@ const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO: u32 = 34;
 const VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET: u32 = 35;
 
 // Vulkan 1.3/1.4 Synchronization2 structure types
-const VK_STRUCTURE_TYPE_DEPENDENCY_INFO: u32 = 1_000_314_003;
-const VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2: u32 = 1_000_314_001;
+pub(crate) const VK_STRUCTURE_TYPE_DEPENDENCY_INFO: u32 = 1_000_314_003;
+pub(crate) const VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2: u32 = 1_000_314_001;
 const VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2: u32 = 1_000_314_002;
 
 const VK_DESCRIPTOR_TYPE_SAMPLER: u32 = 0;
@@ -95,12 +95,12 @@ const VK_SAMPLER_MIPMAP_MODE_NEAREST: u32 = 0;
 const VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE: u32 = 2;
 
 const VK_IMAGE_LAYOUT_GENERAL: u32 = 1;
-const VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: u32 = 5;
-const VK_IMAGE_USAGE_SAMPLED_BIT: VkFlags = 0x0000_0004;
-const VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT: VkFlags = 0x0000_0100;
+pub(crate) const VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: u32 = 5;
+pub(crate) const VK_IMAGE_USAGE_SAMPLED_BIT: VkFlags = 0x0000_0004;
+pub(crate) const VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT: VkFlags = 0x0000_0100;
 
-const VK_PIPELINE_BIND_POINT_COMPUTE: u32 = 1;
-const VK_SHADER_STAGE_COMPUTE_BIT: VkFlags = 0x0000_0020;
+pub(crate) const VK_PIPELINE_BIND_POINT_COMPUTE: u32 = 1;
+pub(crate) const VK_SHADER_STAGE_COMPUTE_BIT: VkFlags = 0x0000_0020;
 
 // VkPipelineStageFlags2 bits
 pub const VK_PIPELINE_STAGE_2_NONE: u64 = 0;
@@ -128,108 +128,108 @@ pub const VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT: u64 = 0x0000_0004_0000_0000;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct VkDescriptorSetLayoutBinding {
-    binding: u32,
-    descriptor_type: u32,
-    descriptor_count: u32,
-    stage_flags: VkFlags,
-    p_immutable_samplers: *const u64,
+pub(crate) struct VkDescriptorSetLayoutBinding {
+    pub binding: u32,
+    pub descriptor_type: u32,
+    pub descriptor_count: u32,
+    pub stage_flags: VkFlags,
+    pub p_immutable_samplers: *const u64,
 }
 
 #[repr(C)]
-struct VkDescriptorSetLayoutCreateInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    flags: VkFlags,
-    binding_count: u32,
-    p_bindings: *const VkDescriptorSetLayoutBinding,
+pub(crate) struct VkDescriptorSetLayoutCreateInfo {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub flags: VkFlags,
+    pub binding_count: u32,
+    pub p_bindings: *const VkDescriptorSetLayoutBinding,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct VkDescriptorPoolSize {
-    ty: u32,
-    descriptor_count: u32,
+pub(crate) struct VkDescriptorPoolSize {
+    pub ty: u32,
+    pub descriptor_count: u32,
 }
 
 #[repr(C)]
-struct VkDescriptorPoolCreateInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    flags: VkFlags,
-    max_sets: u32,
-    pool_size_count: u32,
-    p_pool_sizes: *const VkDescriptorPoolSize,
+pub(crate) struct VkDescriptorPoolCreateInfo {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub flags: VkFlags,
+    pub max_sets: u32,
+    pub pool_size_count: u32,
+    pub p_pool_sizes: *const VkDescriptorPoolSize,
 }
 
 #[repr(C)]
-struct VkDescriptorSetAllocateInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    descriptor_pool: VkDescriptorPool,
-    descriptor_set_count: u32,
-    p_set_layouts: *const VkDescriptorSetLayout,
+pub(crate) struct VkDescriptorSetAllocateInfo {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub descriptor_pool: VkDescriptorPool,
+    pub descriptor_set_count: u32,
+    pub p_set_layouts: *const VkDescriptorSetLayout,
 }
 
 #[repr(C)]
-struct VkDescriptorImageInfo {
-    sampler: VkSampler,
-    image_view: VkImageView,
-    image_layout: u32,
+pub(crate) struct VkDescriptorImageInfo {
+    pub sampler: VkSampler,
+    pub image_view: VkImageView,
+    pub image_layout: u32,
 }
 
 #[repr(C)]
-struct VkDescriptorBufferInfo {
-    buffer: VkBuffer,
-    offset: VkDeviceSize,
-    range: VkDeviceSize,
+pub(crate) struct VkDescriptorBufferInfo {
+    pub buffer: VkBuffer,
+    pub offset: VkDeviceSize,
+    pub range: VkDeviceSize,
 }
 
 #[repr(C)]
-struct VkWriteDescriptorSet {
-    s_type: u32,
-    p_next: *const c_void,
-    dst_set: VkDescriptorSet,
-    dst_binding: u32,
-    dst_array_element: u32,
-    descriptor_count: u32,
-    descriptor_type: u32,
-    p_image_info: *const VkDescriptorImageInfo,
-    p_buffer_info: *const VkDescriptorBufferInfo,
-    p_texel_buffer_view: *const u64,
+pub(crate) struct VkWriteDescriptorSet {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub dst_set: VkDescriptorSet,
+    pub dst_binding: u32,
+    pub dst_array_element: u32,
+    pub descriptor_count: u32,
+    pub descriptor_type: u32,
+    pub p_image_info: *const VkDescriptorImageInfo,
+    pub p_buffer_info: *const VkDescriptorBufferInfo,
+    pub p_texel_buffer_view: *const u64,
 }
 
 #[repr(C)]
-struct VkSamplerCreateInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    flags: VkFlags,
-    mag_filter: u32,
-    min_filter: u32,
-    mipmap_mode: u32,
-    address_mode_u: u32,
-    address_mode_v: u32,
-    address_mode_w: u32,
-    mip_lod_bias: f32,
-    anisotropy_enable: u32,
-    max_anisotropy: f32,
-    compare_enable: u32,
-    compare_op: u32,
-    min_lod: f32,
-    max_lod: f32,
-    border_color: u32,
-    unnormalized_coordinates: u32,
+pub(crate) struct VkSamplerCreateInfo {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub flags: VkFlags,
+    pub mag_filter: u32,
+    pub min_filter: u32,
+    pub mipmap_mode: u32,
+    pub address_mode_u: u32,
+    pub address_mode_v: u32,
+    pub address_mode_w: u32,
+    pub mip_lod_bias: f32,
+    pub anisotropy_enable: u32,
+    pub max_anisotropy: f32,
+    pub compare_enable: u32,
+    pub compare_op: u32,
+    pub min_lod: f32,
+    pub max_lod: f32,
+    pub border_color: u32,
+    pub unnormalized_coordinates: u32,
 }
 
 #[repr(C)]
-struct VkComputePipelineCreateInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    flags: VkFlags,
-    stage: VkPipelineShaderStageCreateInfo,
-    layout: VkPipelineLayout,
-    base_pipeline_handle: VkPipeline,
-    base_pipeline_index: i32,
+pub(crate) struct VkComputePipelineCreateInfo {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub flags: VkFlags,
+    pub stage: VkPipelineShaderStageCreateInfo,
+    pub layout: VkPipelineLayout,
+    pub base_pipeline_handle: VkPipeline,
+    pub base_pipeline_index: i32,
 }
 
 #[repr(C)]
@@ -266,16 +266,16 @@ pub(crate) struct VkImageMemoryBarrier2 {
 }
 
 #[repr(C)]
-struct VkDependencyInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    dependency_flags: VkFlags,
-    memory_barrier_count: u32,
-    p_memory_barriers: *const c_void,
-    buffer_memory_barrier_count: u32,
-    p_buffer_memory_barriers: *const VkBufferMemoryBarrier2,
-    image_memory_barrier_count: u32,
-    p_image_memory_barriers: *const VkImageMemoryBarrier2,
+pub(crate) struct VkDependencyInfo {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub dependency_flags: VkFlags,
+    pub memory_barrier_count: u32,
+    pub p_memory_barriers: *const c_void,
+    pub buffer_memory_barrier_count: u32,
+    pub p_buffer_memory_barriers: *const VkBufferMemoryBarrier2,
+    pub image_memory_barrier_count: u32,
+    pub p_image_memory_barriers: *const VkImageMemoryBarrier2,
 }
 
 /// GPU indirect draw argument matching `VkDrawIndexedIndirectCommand` (20 bytes).
@@ -313,6 +313,8 @@ type FnCreateDescriptorPool = unsafe extern "system" fn(
     *mut VkDescriptorPool,
 ) -> VkResult;
 type FnDestroyDescriptorPool = unsafe extern "system" fn(VkDevice, VkDescriptorPool, *const c_void);
+type FnResetDescriptorPool =
+    unsafe extern "system" fn(VkDevice, VkDescriptorPool, VkFlags) -> VkResult;
 type FnAllocateDescriptorSets = unsafe extern "system" fn(
     VkDevice,
     *const VkDescriptorSetAllocateInfo,
@@ -341,26 +343,28 @@ type FnCreateComputePipelines = unsafe extern "system" fn(
 type FnCmdDispatch = unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32);
 type FnCmdDrawIndexedIndirect =
     unsafe extern "system" fn(VkCommandBuffer, VkBuffer, VkDeviceSize, u32, u32);
-type FnCmdPipelineBarrier2 = unsafe extern "system" fn(VkCommandBuffer, *const VkDependencyInfo);
+pub(crate) type FnCmdPipelineBarrier2 =
+    unsafe extern "system" fn(VkCommandBuffer, *const VkDependencyInfo);
 
-struct GraphVkFns {
-    create_sampler: FnCreateSampler,
-    destroy_sampler: FnDestroySampler,
-    create_descriptor_set_layout: FnCreateDescriptorSetLayout,
-    destroy_descriptor_set_layout: FnDestroyDescriptorSetLayout,
-    create_descriptor_pool: FnCreateDescriptorPool,
-    destroy_descriptor_pool: FnDestroyDescriptorPool,
-    allocate_descriptor_sets: FnAllocateDescriptorSets,
-    update_descriptor_sets: FnUpdateDescriptorSets,
-    cmd_bind_descriptor_sets: FnCmdBindDescriptorSets,
-    create_compute_pipelines: FnCreateComputePipelines,
-    cmd_dispatch: FnCmdDispatch,
-    cmd_draw_indexed_indirect: FnCmdDrawIndexedIndirect,
-    cmd_pipeline_barrier2: FnCmdPipelineBarrier2,
+pub(crate) struct GraphVkFns {
+    pub create_sampler: FnCreateSampler,
+    pub destroy_sampler: FnDestroySampler,
+    pub create_descriptor_set_layout: FnCreateDescriptorSetLayout,
+    pub destroy_descriptor_set_layout: FnDestroyDescriptorSetLayout,
+    pub create_descriptor_pool: FnCreateDescriptorPool,
+    pub destroy_descriptor_pool: FnDestroyDescriptorPool,
+    pub reset_descriptor_pool: FnResetDescriptorPool,
+    pub allocate_descriptor_sets: FnAllocateDescriptorSets,
+    pub update_descriptor_sets: FnUpdateDescriptorSets,
+    pub cmd_bind_descriptor_sets: FnCmdBindDescriptorSets,
+    pub create_compute_pipelines: FnCreateComputePipelines,
+    pub cmd_dispatch: FnCmdDispatch,
+    pub cmd_draw_indexed_indirect: FnCmdDrawIndexedIndirect,
+    pub cmd_pipeline_barrier2: FnCmdPipelineBarrier2,
 }
 
 impl GraphVkFns {
-    unsafe fn load(vk_dev: &VulkanDevice) -> Result<Self, RexsError> {
+    pub(crate) unsafe fn load(vk_dev: &VulkanDevice) -> Result<Self, RexsError> {
         let gdpa = vk_dev.instance_fns().get_device_proc_addr;
         let dev = vk_dev.vk_device();
         Ok(Self {
@@ -374,6 +378,7 @@ impl GraphVkFns {
             )?,
             create_descriptor_pool: device_proc(gdpa, dev, b"vkCreateDescriptorPool\0")?,
             destroy_descriptor_pool: device_proc(gdpa, dev, b"vkDestroyDescriptorPool\0")?,
+            reset_descriptor_pool: device_proc(gdpa, dev, b"vkResetDescriptorPool\0")?,
             allocate_descriptor_sets: device_proc(gdpa, dev, b"vkAllocateDescriptorSets\0")?,
             update_descriptor_sets: device_proc(gdpa, dev, b"vkUpdateDescriptorSets\0")?,
             cmd_bind_descriptor_sets: device_proc(gdpa, dev, b"vkCmdBindDescriptorSets\0")?,
@@ -1118,6 +1123,20 @@ pub fn build_m5_render_graph_scene_mesh(
     width: u32,
     height: u32,
 ) -> (Vec<Vertex3d>, Vec<u16>, Vec<Vertex3d>, Vec<u16>, u32, u32) {
+    build_m6_animated_scene_mesh(width, height, 0.0, 0.0, 0.0)
+}
+
+/// Builds an interactively animated 3D shadow-mapped scene for `M6` boot presentation,
+/// rotating and orbiting the floating 3D octahedron occluder around its resting pose
+/// by `(yaw_rad, orbit_x, orbit_z)` so both geometry and cast ground shadow animate smoothly.
+#[allow(clippy::type_complexity)]
+pub fn build_m6_animated_scene_mesh(
+    width: u32,
+    height: u32,
+    yaw_rad: f32,
+    orbit_x: f32,
+    orbit_z: f32,
+) -> (Vec<Vertex3d>, Vec<u16>, Vec<Vertex3d>, Vec<u16>, u32, u32) {
     let aspect = (width as f32) / (height as f32);
     let cam_vp = build_camera_view_proj(aspect);
 
@@ -1176,16 +1195,24 @@ pub fn build_m5_render_graph_scene_mesh(
     let ground_index_count = main_indices.len() as u32;
 
     // 2. Floating 3D octahedron occluder hovering above the ground plane
-    let c = [-0.28f32, 0.36, 2.35];
+    let c = [-0.28f32 + orbit_x, 0.36, 2.35 + orbit_z];
     let rx = 0.46f32;
     let ry = 0.44f32;
     let rz = 0.46f32;
-    let top = [c[0], c[1] + ry, c[2]];
-    let bot = [c[0], c[1] - ry, c[2]];
-    let front = [c[0], c[1], c[2] - rz];
-    let right = [c[0] + rx, c[1], c[2]];
-    let back = [c[0], c[1], c[2] + rz];
-    let left = [c[0] - rx, c[1], c[2]];
+    let (sin_y, cos_y) = yaw_rad.sin_cos();
+    let rot_y = |dx: f32, dy: f32, dz: f32| -> [f32; 3] {
+        [
+            c[0] + dx * cos_y + dz * sin_y,
+            c[1] + dy,
+            c[2] - dx * sin_y + dz * cos_y,
+        ]
+    };
+    let top = rot_y(0.0, ry, 0.0);
+    let bot = rot_y(0.0, -ry, 0.0);
+    let front = rot_y(0.0, 0.0, -rz);
+    let right = rot_y(rx, 0.0, 0.0);
+    let back = rot_y(0.0, 0.0, rz);
+    let left = rot_y(-rx, 0.0, 0.0);
 
     // Outward CCW faces when viewed from outside
     let oct_faces: [([f32; 3], [f32; 3], [f32; 3], [f32; 3]); 8] = [
@@ -1455,7 +1482,12 @@ impl MinHelper for i64 {
     }
 }
 
-fn check_m5_depth_inversions(gpu_fb: &[u8], ref_fb: &[u8], width: u32, height: u32) -> usize {
+pub(crate) fn check_m5_depth_inversions(
+    gpu_fb: &[u8],
+    ref_fb: &[u8],
+    width: u32,
+    height: u32,
+) -> usize {
     let mut inversions = 0usize;
     let w = width as usize;
     let h = height as usize;
@@ -1495,18 +1527,18 @@ fn check_m5_depth_inversions(gpu_fb: &[u8], ref_fb: &[u8], width: u32, height: u
     inversions
 }
 
-struct GraphLiveTargets {
-    indirect_buf: VkBuffer,
-    shadow_img: VkImage,
-    color_img: VkImage,
-    main_depth_img: VkImage,
-    indirect_rid: GraphResourceId,
-    shadow_rid: GraphResourceId,
-    color_rid: GraphResourceId,
-    main_depth_rid: GraphResourceId,
+pub(crate) struct GraphLiveTargets {
+    pub indirect_buf: VkBuffer,
+    pub shadow_img: VkImage,
+    pub color_img: VkImage,
+    pub main_depth_img: VkImage,
+    pub indirect_rid: GraphResourceId,
+    pub shadow_rid: GraphResourceId,
+    pub color_rid: GraphResourceId,
+    pub main_depth_rid: GraphResourceId,
 }
 
-fn emit_compiled_graph_barriers(
+pub(crate) fn emit_compiled_graph_barriers(
     vk_fns: &GraphVkFns,
     cmd: VkCommandBuffer,
     barriers: &[GraphBarrierOp],

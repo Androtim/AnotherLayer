@@ -7,6 +7,7 @@ pub mod allocator;
 pub mod cmd_translate;
 pub mod d3d12;
 pub mod gpu_va;
+pub mod m6_boot;
 pub mod oracle;
 pub mod pm4;
 pub mod pso_cache;
@@ -45,6 +46,9 @@ pub use gpu_va::{
     GPU_PAGE_SHIFT, GPU_PAGE_SIZE, GPU_VA_BITS, GPU_VA_LIMIT, L1_BITS, L1_ENTRY_COUNT, L2_BITS,
     L2_ENTRY_COUNT,
 };
+pub use m6_boot::{
+    build_m6_frame_pm4_stream, build_m6_pm4_resource_table, M6BootFrameResult, M6BootPipeline,
+};
 pub use oracle::{
     build_oracle_clear_color, build_oracle_gradient_triangle, compute_ssim_rgba8, diff_rgba8,
     downscale_rgba8_box_4x, encode_png_rgba8, fnv1a_64, init_reference_queue_and_fence,
@@ -74,7 +78,7 @@ pub use pso_cache::{
     M5_PSO_MATRIX_FRAMES,
 };
 pub use render_graph::{
-    build_m5_render_graph_scene_mesh, execute_m5_render_graph,
+    build_m5_render_graph_scene_mesh, build_m6_animated_scene_mesh, execute_m5_render_graph,
     reference_m5_render_graph_scene_rgba8, CompiledRenderGraph, DrawIndexedIndirectArgs,
     GraphAccessState, GraphBarrierOp, GraphPassId, GraphResourceDesc, GraphResourceId,
     GraphResourceKind, M5RenderGraphRunResult, M5RenderGraphShaders, PassKind, PassResourceAccess,

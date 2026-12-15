@@ -31,6 +31,7 @@
 - [Entry #14 — 2026-12-15: Stage 5/6 Dynamic PSO Cache, Descriptor Pool Ring, 120-Frame Blend/Depth Matrix, `GameInput#1` / Window Shims & Parallel Test Race Fix (`M4`/`M5`, Block G)](#entry-14--2026-12-15-stage-56-dynamic-pso-cache-descriptor-pool-ring-120-frame-blenddepth-matrix-gameinput1--window-shims--parallel-test-race-fix-m4m5-block-g)
 - [Entry #15 — 2026-12-15: Stage 6 (`M5`) Complete — Binary PM4 Command-Packet Decoder, 128 B + BDA Root-Argument Spilling & GPU Indirect-Draw Safety Pre-Clamping (`M5`, Block H)](#entry-15--2026-12-15-stage-6-m5-complete--binary-pm4-command-packet-decoder-128-b--bda-root-argument-spilling--gpu-indirect-draw-safety-pre-clamping-m5-block-h)
 - [Entry #16 — 2026-12-15: Stage 5 (`M4`) Core Backends — `WASAPI` Live Audio Sink, Win32 `XInput` Poller, Studio BT.709 `NV12`/`YUV420p` Decoder, Kernel Sync/Timers, Sandboxed Storage & `32 GB` Soak Warmup Fix (`M4-G1`/`M4-G2`, Block I)](#entry-16--2026-12-15-stage-5-m4-core-backends--wasapi-live-audio-sink-win32-xinput-poller-studio-bt709-nv12yuv420p-decoder-kernel-synctimers-sandboxed-storage--32-gb-soak-warmup-fix-m4-g1m4-g2-block-i)
+- [Entry #17 — 2026-12-15: Stage 7 (`M6`) First-Boot Bring-Up — Full Multi-Threaded 60-Frame All-8-Crates Boot Harness (`rexs-m6-boot`, Block J)](#entry-17--2026-12-15-stage-7-m6-first-boot-bring-up--full-multi-threaded-60-frame-all-8-crates-boot-harness-rexs-m6-boot-block-j)
 - [Specifications, Citations & Credits](#specifications-citations--credits)
 
 ---
@@ -1100,6 +1101,75 @@ With Stage 6 (`M5`) GPU command translation complete, Stage 5 (`M4`) needed its 
 
 ---
 
+## Entry #17 — 2026-12-15: Stage 7 (`M6`) First-Boot Bring-Up — Full Multi-Threaded 60-Frame All-8-Crates Boot Harness (`rexs-m6-boot`, Block J)
+
+### Why We Built This
+With CPU binary loading (`M1`), smart VRAM management (`M2`), RDNA2-to-SPIR-V shader compilation (`M3`), core OS audio/video/timers/storage (`M4-G1`/`M4-G2`), and binary PM4 GPU command translation (`M5`) all verified individually, **Stage 7 (`M6`)** requires proving that **every single layer works together continuously** across a real boot → asset streaming → interactive 3D presentation + synchronized `48 kHz` audio lifecycle. We built **`rexs-m6-boot`** (`crates/rexs-runtime/src/bin/rexs-m6-boot.rs` backed by `crates/rexs-rhi/src/m6_boot.rs`) as a Vulkan-only cross-platform harness (D3D12 probe optional on Windows) so both Windows and Linux contributors (`@arthurvanl`, `@Duty188`) can run the identical 60-frame boot sequence natively.
+
+### 17.1 Four-Phase Full-Stack Boot Architecture
+
+1. **Phase 1 — PE64 `W^X` Loader, Kernel Event/QPC Sync & System Services (`rexs-loader` + `rexs-runtime` + `rexs-hle`):**
+   - Maps a 5-section `W^X` PE64 binary (`.reloc` `DIR64`, eager `.pdata` `CLZERO` rewrite, `12` Win64 IAT trampolines, OS `RtlAddFunctionTable` SEH registration on Windows, isolated per-thread static TLS across `4` barrier-synced threads).
+   - Launches **`4` concurrent OS worker threads** synchronized by real `CreateEventW` / `SetEvent` / `WaitForSingleObject` waitables and monotonic `10 MHz` `QueryPerformanceCounter` timestamps (`sys_services.rs`).
+   - Creates a `CreateWindowExA` (`1280×720`) window bridged directly into `SwapchainBridge`, resolves `GameInput.dll` ordinal `#1` (`GameInputCreate` → `0x47490001`), and writes/reads a SHA-256-verified persistent storage blob inside a jailed container while blocking all `3` traversal attacks (`../`, `..\`, `C:\`).
+2. **Phase 2 — Async VFS 6-Asset Streaming & `NV12` BT.709 Splash Decode (`vfs.rs` + `video_bridge.rs`):**
+   - Streams **`6` synthetic workload assets** (`54,208 B` total: `32×32` texture, 3D vertices/indices, binary PM4 Frame 0 stream, RDNA2 shadow VS, and a packed `128×72` `NV12` splash sequence) concurrently via the `4`-thread `AsyncWorkerPool` (`XTaskQueueCreate` / `XAsyncBegin` / `XAsyncWait`), verifying `6/6` SHA-256 digests and blocking `2` VFS path-traversal probes.
+   - Submits the `3` streamed `128×72` `NV12` splash frames out-of-order (`[2, 0, 1]`) into `VideoBridgeRuntime` and decodes them in exact PTS order (`[0, 16667, 33333] µs`) through the studio-range BT.709 `NV12 → RGBA8` decoder with deterministic SHA-256 verification.
+3. **Phase 3 — Live 60-Frame Interactive 3D Presentation (`rexs-shader` + `rexs-rhi` on RTX 4060 Ti):**
+   - Drives **`60` continuous paced `1280×720` `RGBA8` + `D32_SFLOAT` frames** on the RTX 4060 Ti from **live per-frame binary PM4 Type-3 streams** (`2,460` packets / `19,920` dwords total):
+     - Smooth interactive steering via `Win32XInputPoller` + `InputRuntime` (`GameInputGetCurrentReading`) animating the 3D octahedron occluder and its cast shadow across all `60` frames.
+     - `256 B` (`64` dwords) guest root arguments staged through `VulkanRootSpillRing` (`112 B` inline push constants + `144 B` at `VK_KHR_buffer_device_address` `0x000000000eeb2130`, verified bit-exact `root_diff_dwords == 0` across all `60` frames).
+     - Pass 0 GPU compute **indirect-draw safety pre-clamping** catching `1` hostile `0xFFFF_FFFF / 500,000` draw slot per frame (`60` clamped, `120` valid scene draws passed, `0` TDRs).
+     - Pass 1 (`512×512` `D32_SFLOAT` directional shadow map) and Pass 2 (`1280×720` lit 3D via `vkCmdDrawIndexedIndirect`) scheduled through declarative `RenderGraph` (`8 → 7` coalesced Sync2 barriers), bounded **`PsoCache`** (`2` cold compiles → `118` warm hits = **`98.33%`** hit rate), and 3-slot **`DescriptorPoolRing`** (`120` sets allocated, `57` resets, `0` exhaustions).
+4. **Phase 4 — Synchronized `48 kHz` Audio Mixing, Visual Motion & VRAM Watchdog (`audio_apu.rs` + `audio_wasapi.rs` + `rexs-bench`):**
+   - Mixes `2` harmonic voices (`800` stereo frames/video frame × `60` = **`48,000` stereo frames** = `1.000 s` at `48 kHz`) through `AudioMixerEngine` → `AudioSink` with **`0` underruns** and **`0` overruns**, plus exercises `open_default_audio_sink()` (`800` frames, `0` underruns).
+   - Monitors live `VK_EXT_memory_budget` + `MemoryGrowthWatchdog` across all `60` frames (**`Healthy`**, `+0.0000 MiB/min` slope, `0` OOM, `rows_lost == 0`).
+
+<svg viewBox="0 0 820 226" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Stage 7 M6 First-Boot 4-Phase All-8-Crates Pipeline">
+  <rect x="0" y="0" width="820" height="226" rx="8" fill="#fff" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="18" y="22" font-family="sans-serif" font-size="12" font-weight="700" fill="#0f172a">Stage 7 (M6 Bring-Up): 60-Frame Interactive All-8-Crates Boot Pipeline (rexs-m6-boot)</text>
+  <rect x="18" y="38" width="186" height="98" rx="5" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.3"/>
+  <text x="111" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#1e3a8a">Phase 1: PE64 + HLE Init</text>
+  <text x="111" y="72" text-anchor="middle" font-family="monospace" font-size="9" fill="#1e40af">5-sec W^X + CLZERO + SEH</text>
+  <text x="111" y="86" text-anchor="middle" font-family="monospace" font-size="9" fill="#1e40af">4 Event/QPC 10MHz workers</text>
+  <text x="111" y="100" text-anchor="middle" font-family="monospace" font-size="9" fill="#1e40af">HWND-&gt;Swapchain 1280x720</text>
+  <text x="111" y="114" text-anchor="middle" font-family="monospace" font-size="9" fill="#2563eb">GameInput#1 + Jailed Save</text>
+  <rect x="218" y="38" width="186" height="98" rx="5" fill="#fff7ed" stroke="#ea580c" stroke-width="1.3"/>
+  <text x="311" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#7c2d12">Phase 2: Async VFS+Video</text>
+  <text x="311" y="72" text-anchor="middle" font-family="monospace" font-size="9" fill="#9a3412">6/6 XAsync VFS (54,208 B)</text>
+  <text x="311" y="86" text-anchor="middle" font-family="monospace" font-size="9" fill="#9a3412">2 traversal probes denied</text>
+  <text x="311" y="100" text-anchor="middle" font-family="monospace" font-size="9" fill="#9a3412">3x 128x72 NV12 -&gt; RGBA8</text>
+  <text x="311" y="114" text-anchor="middle" font-family="monospace" font-size="9" fill="#c2410c">BT.709 PTS [0,16667,33333]</text>
+  <rect x="418" y="38" width="186" height="98" rx="5" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.3"/>
+  <text x="511" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#14532d">Phase 3: 60-Frame 3D GPU</text>
+  <text x="511" y="72" text-anchor="middle" font-family="monospace" font-size="9" fill="#166534">2,460 PM4 pkts + BDA diff=0</text>
+  <text x="511" y="86" text-anchor="middle" font-family="monospace" font-size="9" fill="#166534">PreClamp 60 hostile / 120 ok</text>
+  <text x="511" y="100" text-anchor="middle" font-family="monospace" font-size="9" fill="#166534">PsoCache 98.33% | 57 resets</text>
+  <text x="511" y="114" text-anchor="middle" font-family="monospace" font-size="9" fill="#15803d">Shadow+Lit 1280x720 D32</text>
+  <rect x="618" y="38" width="184" height="98" rx="5" fill="#faf5ff" stroke="#9333ea" stroke-width="1.3"/>
+  <text x="710" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#581c87">Phase 4: Audio + Health</text>
+  <text x="710" y="72" text-anchor="middle" font-family="monospace" font-size="9" fill="#6b21a8">48,000 stereo 48kHz frames</text>
+  <text x="710" y="86" text-anchor="middle" font-family="monospace" font-size="9" fill="#6b21a8">0 underruns | 0 overruns</text>
+  <text x="710" y="100" text-anchor="middle" font-family="monospace" font-size="9" fill="#6b21a8">Motion delta: 44773 / 46779</text>
+  <text x="710" y="114" text-anchor="middle" font-family="monospace" font-size="9" fill="#7e22ce">Watchdog: Healthy +0.0000</text>
+  <rect x="18" y="150" width="784" height="62" rx="5" fill="#fef2f2" stroke="#dc2626" stroke-width="1.2"/>
+  <text x="410" y="169" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#7f1d1d">Live RTX 4060 Ti Verification (rexs-m6-boot -&gt; progress/traces/m6-first-boot-hardware.json)</text>
+  <text x="410" y="187" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#991b1b">Keyframes 0/30/59: SSIM = 0.999971 / 0.999960 / 0.999971 | 0 depth inversions | 4.47x-4.60x shadow contrast</text>
+  <text x="410" y="201" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#991b1b">GPU p50 = 69 us, p95 = 232 us, p99 = 401 us (max 996 us) | 61,440 B saved | rows_lost = 0</text>
+</svg>
+
+### 17.2 Live RTX 4060 Ti 60-Frame Results (`rexs-m6-boot`)
+
+| Boot Phase / Metric | Observed Live Hardware Result (`RTX 4060 Ti`, Vulkan `1.4.357`) |
+| :--- | :--- |
+| **Phase 1 — PE64 `W^X` & System Services** | `5` sections `W^X`, `12` IAT slots, `CLZERO=true`, `1` SEH entry, `4` static TLS threads, `4` `CreateEventW`/`WaitForSingleObject` + `10 MHz` QPC workers, `HWND 0x10001` → `1280×720` `SwapchainBridge`, `GameInput#1` (`0x47490001`), jailed storage SHA-256 exact (`3` traversal blocks) |
+| **Phase 2 — Async VFS & BT.709 Splash** | `6/6` assets streamed (`54,208 B`, `4` async threads, `2` VFS traversal denials) · `3` `128×72` `NV12 → RGBA8` BT.709 frames decoded at PTS `[0, 16667, 33333] µs` (Frame 0 SHA-256 `55dae589d559a32c...`) |
+| **Phase 3 — PM4, BDA, Pre-Clamp & PSO Ring** | **`2,460` PM4 packets** (`19,920` dwords) · `256 B` root → `112 B` inline + `144 B` BDA (`diff_dwords = 0`) · hostile indirect draws **`60` clamped / `120` passed** (`0` TDRs) · `RenderGraph` `8 → 7` Sync2 barriers · **`PsoCache` `98.33%`** (`118/120` hits) · `DescriptorPoolRing` `57` resets / `0` exhaustions |
+| **Phase 3 — 60-Frame Pacing & Visual Parity** | GPU **`p50 = 69 µs`**, `p95 = 232 µs`, `p99 = 401 µs` (`max = 996 µs`) · Keyframes `0 / 30 / 59`: **`SSIM = 0.999971 / 0.999960 / 0.999971`**, `max_ch = 1`, **`0` inversions**, shadow contrast `4.48× / 4.60× / 4.47×` · motion delta `44,773` (`0→30`) &amp; `46,779` (`30→59`) px |
+| **Phase 4 — `48 kHz` Audio & Leak Watchdog** | **`48,000` stereo frames** (`60 × 800`) mixed with **`0` underruns / `0` overruns** (`peak_abs = 0.2379`, live OS sink `800` frames / `0` underruns) · `MemoryGrowthWatchdog` **`Healthy`** (`+0.0000 MiB/min`), `0` readback cap hits, **`rows_lost = 0`** (`progress/traces/m6-first-boot-hardware.json`) [10] |
+
+---
+
 ## Specifications, Citations & Credits
 
 ### Technical Specifications & Legal References
@@ -1113,7 +1183,7 @@ With Stage 6 (`M5`) GPU command translation complete, Stage 5 (`M4`) needed its 
 - **[7] Microsoft Corporation.** *Microsoft GDK & Win32 Public Developer Documentation* — Xbox Graphics Texture Layout (`XG` / `XGCreateTextureComputer`), Audio Hardware Acceleration (`AcpHal` / `xapu` / `chad`), `XAudio2`, `XInput` (`XInputGetState`, `XInputSetState`, `XInputGetCapabilities`), `GameInput`, and console media lifecycle interfaces.
 - **[8] Advanced Micro Devices (AMD).** *AMD FidelityFX SDK Open-Source Loader Contract* — `ffxCreateContext`, `ffxDestroyContext`, `ffxQuery`, `ffxDispatch`, quality modes, and Halton jitter guidance. `gpuopen.com/manuals/fidelityfx_sdk/`
 - **[9] European Union & French Republic.** *EU Directive 2009/24/EC (Article 6 — Software Interoperability)*; *French Law No. 2004-575 (LCEN Art. 6-III-2)*; and *General Data Protection Regulation (GDPR)*.
-- **[10] ReXS Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #15, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, and `m5-pm4-live-hardware.json`).
+- **[10] ReXS Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #17, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, and `m6-first-boot-hardware.json`).
 
 ### Credits & Acknowledgments
 

@@ -1051,6 +1051,24 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
         );
     }
 
+    if let Some(val) = load_json(
+        root,
+        "progress/traces/m6-first-boot-hardware.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_live_hardware_trace(
+            &val,
+            "progress/traces/m6-first-boot-hardware.json",
+            &mut violations,
+        );
+        validate_m6_first_boot_trace(
+            &val,
+            "progress/traces/m6-first-boot-hardware.json",
+            &mut violations,
+        );
+    }
+
     if violations.is_empty() {
         Ok(checked)
     } else {
@@ -2059,6 +2077,80 @@ fn validate_m5_pm4_live_trace(val: &JsonVal, path: &str, violations: &mut Vec<Vi
                 path: path.to_owned(),
                 rule: "devlog-schema",
                 detail: format!("M5 PM4 live trace requires `{zero_key} == 0`"),
+            }),
+        }
+    }
+}
+
+fn validate_m6_first_boot_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
+    let Some(obj) = val.as_obj() else {
+        return;
+    };
+    let Some(m6) = obj.get("m6_first_boot").and_then(JsonVal::as_obj) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M6 first-boot trace missing `m6_first_boot` object".to_owned(),
+        });
+        return;
+    };
+    for (key, min_val) in [
+        ("crates_united", 8.0),
+        ("frames_presented", 60.0),
+        ("phase2_vfs_assets_streamed", 6.0),
+        ("phase2_splash_nv12_frames", 3.0),
+        ("phase3_pso_hit_rate_pct", 95.0),
+        ("phase4_audio_frames_written", 48_000.0),
+    ] {
+        match m6.get(key) {
+            Some(JsonVal::Num(n)) if *n >= min_val => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M6 first-boot trace requires `{key} >= {min_val}`"),
+            }),
+        }
+    }
+    for zero_key in [
+        "phase3_root_diff_dwords",
+        "phase3_pool_ring_exhaustions",
+        "phase4_audio_underruns",
+        "phase4_readback_cap_hits",
+    ] {
+        match m6.get(zero_key) {
+            Some(JsonVal::Num(n)) if *n == 0.0 => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M6 first-boot trace requires `{zero_key} == 0`"),
+            }),
+        }
+    }
+    let Some(kfs) = m6.get("keyframes").and_then(JsonVal::as_arr) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M6 first-boot trace missing `keyframes` array".to_owned(),
+        });
+        return;
+    };
+    if kfs.len() < 3 {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M6 first-boot trace requires at least 3 verified keyframes".to_owned(),
+        });
+    }
+    for (idx, kf) in kfs.iter().enumerate() {
+        let Some(kobj) = kf.as_obj() else {
+            continue;
+        };
+        match kobj.get("ssim") {
+            Some(JsonVal::Num(s)) if *s >= 0.999 => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M6 keyframe[{idx}] requires `ssim >= 0.999`"),
             }),
         }
     }
