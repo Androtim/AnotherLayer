@@ -206,14 +206,14 @@ impl Win32XInputPoller {
     pub fn poll_into(&self, runtime: &InputRuntime) -> XInputPollSummary {
         self.poll_with_ops(
             runtime,
-            |slot| match &self.backend {
+            |_slot| match &self.backend {
                 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-                XInputBackend::Win32(dll) => dll.read_slot(slot),
+                XInputBackend::Win32(dll) => dll.read_slot(_slot),
                 XInputBackend::Stub => Err(ERROR_DEVICE_NOT_CONNECTED),
             },
-            |slot, vib| match &self.backend {
+            |_slot, _vib| match &self.backend {
                 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-                XInputBackend::Win32(dll) => dll.write_rumble(slot, vib),
+                XInputBackend::Win32(dll) => dll.write_rumble(_slot, _vib),
                 XInputBackend::Stub => ERROR_DEVICE_NOT_CONNECTED,
             },
         )
