@@ -502,17 +502,47 @@ pub fn structurize_cfg(module: &mut ShaderModule) -> Result<(), RexsError> {
         ));
     }
 
-    let mut merges = 0u64;
-    let fallback_merge = module.blocks.last().map(|b| b.id);
-    for blk in &mut module.blocks {
-        match &mut blk.terminator {
+    let mut succs: BTreeMap<crate::ir::BlockId, Vec<crate::ir::BlockId>> = BTreeMap::new();
+    for blk in &module.blocks {
+        let mut s = Vec::new();
+        match &blk.terminator {
+            IrTerminator::Branch(t) => s.push(*t),
             IrTerminator::CondBranch {
-                merge_block,
+                true_target,
                 false_target,
                 ..
             } => {
+                s.push(*true_target);
+                s.push(*false_target);
+            }
+            IrTerminator::LoopBranch {
+                body_target,
+                exit_target,
+                ..
+            } => {
+                s.push(*body_target);
+                s.push(*exit_target);
+            }
+            IrTerminator::Return => {}
+        }
+        succs.insert(blk.id, s);
+    }
+
+    let mut merges = 0u64;
+    let fallback_merge = module.blocks.last().map(|b| b.id);
+    for blk in &mut module.blocks {
+        let blk_id = blk.id;
+        match &mut blk.terminator {
+            IrTerminator::CondBranch {
+                true_target,
+                false_target,
+                merge_block,
+                ..
+            } => {
                 if merge_block.is_none() {
-                    *merge_block = Some(fallback_merge.unwrap_or(*false_target));
+                    let ipdom =
+                        find_nearest_common_reachable(&succs, blk_id, *true_target, *false_target);
+                    *merge_block = Some(ipdom.or(fallback_merge).unwrap_or(*false_target));
                 }
                 merges += 1;
             }
@@ -525,6 +555,45 @@ pub fn structurize_cfg(module: &mut ShaderModule) -> Result<(), RexsError> {
     module.cfg_structurized = true;
     module.telemetry.cfg_merges_inserted += merges;
     Ok(())
+}
+
+fn bfs_distances(
+    succs: &BTreeMap<crate::ir::BlockId, Vec<crate::ir::BlockId>>,
+    start: crate::ir::BlockId,
+    exclude: crate::ir::BlockId,
+) -> BTreeMap<crate::ir::BlockId, usize> {
+    let mut dist = BTreeMap::new();
+    let mut queue = std::collections::VecDeque::new();
+    if start != exclude {
+        dist.insert(start, 0usize);
+        queue.push_back(start);
+    }
+    while let Some(cur) = queue.pop_front() {
+        let d = dist[&cur];
+        if let Some(nexts) = succs.get(&cur) {
+            for &nxt in nexts {
+                if nxt != exclude && !dist.contains_key(&nxt) {
+                    dist.insert(nxt, d + 1);
+                    queue.push_back(nxt);
+                }
+            }
+        }
+    }
+    dist
+}
+
+fn find_nearest_common_reachable(
+    succs: &BTreeMap<crate::ir::BlockId, Vec<crate::ir::BlockId>>,
+    header: crate::ir::BlockId,
+    t: crate::ir::BlockId,
+    f: crate::ir::BlockId,
+) -> Option<crate::ir::BlockId> {
+    let dt = bfs_distances(succs, t, header);
+    let df = bfs_distances(succs, f, header);
+    dt.iter()
+        .filter_map(|(id, &d1)| df.get(id).map(|&d2| (*id, d1 + d2)))
+        .min_by_key(|&(id, sum)| (sum, id))
+        .map(|(id, _)| id)
 }
 
 /// Helper used by tests to verify a lowered `IrBlock` preserves identical 64-lane vs 2x32-lane

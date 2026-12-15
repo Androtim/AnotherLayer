@@ -1,9 +1,26 @@
 //! Clean-room Win64 API-Set & Xbox GDK High-Level Emulation (HLE) resolver,
 //! stateful runtime dispatch shims, RHI bootstrap bridge, and import coverage auditor.
 
+pub mod audio_apu;
+pub mod bvh_builder;
+pub mod fidelityfx;
 pub mod resolver;
 pub mod runtime;
+pub mod video_bridge;
+pub mod xg_layout;
 
+pub use audio_apu::{
+    AcpHalHandle, AcpShapeContextPool, ApuAllocation, AudioApuRuntime, XApuCommand,
+    XApuConnectionHandle, XApuResult, XDspConnectionHandle,
+};
+pub use bvh_builder::{
+    compute_prebuild_sizes, BvhAccelKind, BvhBatchedBuildDesc, BvhBuildFlags, BvhBuilderHandle,
+    BvhBuilderRuntime, BvhCopyMode, BvhPrebuildInfo, BvhPrebuildInputs,
+};
+pub use fidelityfx::{
+    FfxContextHandle, FfxCreateContextDesc, FfxDispatchDesc, FfxEffectKind, FfxQueryRequest,
+    FfxQueryResult, FfxRuntime, FfxUpscaleQualityMode,
+};
 pub use resolver::{
     audit_imports, classify_import, DllImportAudit, ImportAuditReport, ImportResolution,
 };
@@ -13,6 +30,15 @@ pub use runtime::{
     HleCallValue, HleDispatchTable, HleRuntimeConfig, HleRuntimeContext, SimulatedRhiDevice,
     XAsyncBlockId, XAsyncStatus, XMemAllocation, XMemTitleMemoryStatus, XSystemDeviceType,
     XSystemRuntimeInfo, XTaskQueueHandle,
+};
+pub use video_bridge::{
+    BinkFrameBuffersInfo, BinkHandle, BinkOpenOptions, BinkPlatformInfo, BinkSessionSnapshot,
+    VideoBridgeRuntime,
+};
+pub use xg_layout::{
+    compute_texture_layout, XgComputerHandle, XgFormat, XgLayoutRuntime, XgMipLevelLayout,
+    XgSwizzleMode, XgTextureDesc, XgTextureDimension, XgTextureLayout, XG_ROW_PITCH_ALIGNMENT,
+    XG_STANDARD_TILE_BYTES,
 };
 
 #[cfg(test)]
@@ -457,5 +483,99 @@ mod tests {
         assert_eq!(snap.hle.error_count, 0);
         assert!(snap.hle.import_calls_handled >= 10);
         assert_eq!(snap.hle.import_calls_stubbed, 1);
+    }
+
+    #[test]
+    fn classifies_and_dispatches_block4_gdk_middleware_modules() {
+        for (dll, sym) in [
+            (
+                "XboxBvhBuilder.dll",
+                "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@QEAAXXZ",
+            ),
+            ("xg_xs.dll", "XGCreateTextureComputer"),
+            ("xg_xs.dll", "XGSuggestSwizzleMode"),
+            ("amd_fidelityfx_loader_xbox.dll", "ffxCreateContext"),
+            ("amd_fidelityfx_loader_xbox.dll", "ffxDispatch"),
+            ("AcpHal.dll", "ApuCreateHeap"),
+            ("xapu.dll", "XApuConnect"),
+            ("chad.dll", "XDspConnectWithMaximumStreamLimit"),
+            ("Bink2Scarlett.dll", "BinkOpenWithOptions"),
+        ] {
+            assert_eq!(
+                classify_import(
+                    dll,
+                    &ImportSymbol::ByName {
+                        hint: 0,
+                        name: sym.to_owned(),
+                    }
+                ),
+                ImportResolution::HleImplemented,
+                "expected HleImplemented for {dll}!{sym}"
+            );
+        }
+
+        let rec = test_recorder();
+        let mut ctx = HleRuntimeContext::new(HleRuntimeConfig::default()).unwrap();
+        let mut rhi =
+            SimulatedRhiDevice::vulkan_baseline("Mock Vulkan GPU", 8 * 1024 * 1024 * 1024);
+
+        let HleCallValue::XgSwizzle(swizzle) = HleDispatchTable::dispatch(
+            &mut ctx,
+            Some(&mut rhi),
+            "xg_xs.dll",
+            "XGSuggestSwizzleMode",
+            HleCallArgs::XgTexture(XgTextureDesc {
+                dimension: XgTextureDimension::Tex2D,
+                width: 32,
+                height: 32,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format: XgFormat::R8G8B8A8Unorm,
+                allow_display: false,
+                allow_render_target: false,
+                allow_unordered_access: false,
+            }),
+            &rec,
+        )
+        .unwrap()
+        .value
+        else {
+            panic!("expected XgSwizzle");
+        };
+        assert_eq!(swizzle, XgSwizzleMode::Standard4KB);
+
+        let HleCallValue::FfxContext(ffx_ctx) = HleDispatchTable::dispatch(
+            &mut ctx,
+            None,
+            "amd_fidelityfx_loader_xbox.dll",
+            "ffxCreateContext",
+            HleCallArgs::FfxCreate(FfxCreateContextDesc {
+                effect: FfxEffectKind::Upscaler,
+                max_render_width: 1920,
+                max_render_height: 1080,
+                max_upscale_width: 3840,
+                max_upscale_height: 2160,
+                hdr_input: true,
+                inverted_depth: true,
+            }),
+            &rec,
+        )
+        .unwrap()
+        .value
+        else {
+            panic!("expected FfxContext");
+        };
+
+        HleDispatchTable::dispatch(
+            &mut ctx,
+            None,
+            "amd_fidelityfx_loader_xbox.dll",
+            "ffxDestroyContext",
+            HleCallArgs::FfxDestroy(ffx_ctx),
+            &rec,
+        )
+        .unwrap();
+
+        assert_eq!(rec.snapshot(32).rows_lost, 0);
     }
 }

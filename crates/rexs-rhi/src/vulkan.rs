@@ -87,7 +87,7 @@ const VK_STRUCTURE_TYPE_FENCE_CREATE_INFO: u32 = 8;
 pub(crate) const VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO: u32 = 9;
 pub(crate) const VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO: u32 = 12;
 pub(crate) const VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO: u32 = 14;
-const VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO: u32 = 15;
+pub(crate) const VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO: u32 = 15;
 const VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO: u32 = 16;
 const VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO: u32 = 18;
 const VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO: u32 = 19;
@@ -151,7 +151,7 @@ pub(crate) const VK_IMAGE_LAYOUT_UNDEFINED: u32 = 0;
 const VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL: u32 = 2;
 pub(crate) const VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL: u32 = 6;
 pub(crate) const VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL: u32 = 7;
-const VK_IMAGE_VIEW_TYPE_2D: u32 = 1;
+pub(crate) const VK_IMAGE_VIEW_TYPE_2D: u32 = 1;
 pub(crate) const VK_IMAGE_ASPECT_COLOR_BIT: VkFlags = 0x1;
 
 pub(crate) const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: VkFlags = 0x0000_0001;
@@ -161,6 +161,7 @@ const VK_BUFFER_USAGE_INDEX_BUFFER_BIT: VkFlags = 0x0000_0040;
 const VK_BUFFER_USAGE_VERTEX_BUFFER_BIT: VkFlags = 0x0000_0080;
 
 pub(crate) const VK_SHARING_MODE_EXCLUSIVE: u32 = 0;
+pub(crate) const VK_SHARING_MODE_CONCURRENT: u32 = 1;
 pub(crate) const VK_SAMPLE_COUNT_1_BIT: VkFlags = 0x1;
 pub(crate) const VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT: VkFlags = 0x2;
 pub(crate) const VK_COMMAND_BUFFER_LEVEL_PRIMARY: u32 = 0;
@@ -600,14 +601,14 @@ pub(crate) struct VkImageSubresourceRange {
 
 #[repr(C)]
 pub(crate) struct VkImageViewCreateInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    flags: VkFlags,
-    image: VkImage,
-    view_type: u32,
-    format: u32,
-    components: [u32; 4],
-    subresource_range: VkImageSubresourceRange,
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *const c_void,
+    pub(crate) flags: VkFlags,
+    pub(crate) image: VkImage,
+    pub(crate) view_type: u32,
+    pub(crate) format: u32,
+    pub(crate) components: [u32; 4],
+    pub(crate) subresource_range: VkImageSubresourceRange,
 }
 
 #[repr(C)]

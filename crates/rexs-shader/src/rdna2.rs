@@ -206,8 +206,10 @@ pub enum VectorAluOp {
     VSqrtF32,
     VAddNcU32,
     VLshlrevB32,
+    VLshrrevB32,
     VAndB32,
     VOrB32,
+    VXorB32,
     VMinF32,
     VMaxF32,
     Unknown(u16),
@@ -227,6 +229,9 @@ pub enum VectorCmpOp {
     VCmpEqI32,
     VCmpLtU32,
     VCmpEqU32,
+    VCmpGtU32,
+    VCmpLgU32,
+    VCmpGeU32,
     Unknown(u8),
 }
 
@@ -277,6 +282,23 @@ pub struct Rdna2Instruction {
     pub kind: Rdna2InsnKind,
 }
 
+/// Hardware texture sampling MIMG instruction (`IMAGE_SAMPLE` `0x20`, `IMAGE_SAMPLE_L` `0x24`, `IMAGE_SAMPLE_LZ` `0x27`).
+// Spec: https://gpuopen.com/documentation/amd-isa-documentation/
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageSampleDesc {
+    pub opcode: u8,
+    pub vdst_vgpr: u8,
+    pub vaddr_base_vgpr: u8,
+    pub extra_vaddr_vgprs: [Option<u8>; 3],
+    pub srsrc_sgpr: u8,
+    pub ssamp_sgpr: u8,
+    pub dim: u8,
+    pub dmask: u8,
+    pub unorm: bool,
+    pub explicit_lod: bool,
+    pub lod_zero: bool,
+}
+
 /// Detailed payload of a decoded RDNA2 instruction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rdna2InsnKind {
@@ -317,6 +339,7 @@ pub enum Rdna2InsnKind {
         is_scalar: bool,
     },
     Bvh64IntersectRay(BvhIntersectRayDesc),
+    ImageSample(ImageSampleDesc),
     MimgOther {
         opcode: u8,
         vdst: u8,
@@ -579,8 +602,10 @@ impl Rdna2Decoder {
             4 => VectorAluOp::VSubF32,
             8 => VectorAluOp::VMulF32,
             20 => VectorAluOp::VLshlrevB32,
+            22 => VectorAluOp::VLshrrevB32,
             27 => VectorAluOp::VAndB32,
             28 => VectorAluOp::VOrB32,
+            29 => VectorAluOp::VXorB32,
             37 => VectorAluOp::VAddNcU32,
             43 => VectorAluOp::VFmacF32,
             other => VectorAluOp::Unknown(u16::from(other)),
@@ -700,8 +725,10 @@ impl Rdna2Decoder {
             0x10F => VectorAluOp::VMinF32,
             0x110 => VectorAluOp::VMaxF32,
             0x114 => VectorAluOp::VLshlrevB32,
+            0x116 => VectorAluOp::VLshrrevB32,
             0x11B => VectorAluOp::VAndB32,
             0x11C => VectorAluOp::VOrB32,
+            0x11D => VectorAluOp::VXorB32,
             0x12B => VectorAluOp::VFmacF32,
             0x14B => VectorAluOp::VFmaF32,
             0x181 => VectorAluOp::VMovB32,
@@ -848,7 +875,9 @@ impl Rdna2Decoder {
         // [17]=A16, [11:8]=DMASK, [2:1]=NSAMP (extra VADDR words in NSA mode).
         let opcode = ((w0 >> 18) & 0xFF) as u8;
         let a16 = ((w0 >> 17) & 0x1) != 0;
+        let unorm = ((w0 >> 12) & 0x1) != 0;
         let dmask = ((w0 >> 8) & 0xF) as u8;
+        let dim = ((w0 >> 3) & 0x1F) as u8;
         let nsamp = ((w0 >> 1) & 0x3) as usize;
         let word_len = 2 + nsamp;
         if pc + word_len > words.len() {
@@ -861,12 +890,34 @@ impl Rdna2Decoder {
         let vaddr0 = (w1 & 0xFF) as u8;
         let vdst = ((w1 >> 8) & 0xFF) as u8;
         let srsrc = (((w1 >> 16) & 0x1F) as u8).saturating_mul(4);
+        let ssamp = (((w1 >> 21) & 0x1F) as u8).saturating_mul(4);
 
         let mut extra_vaddr_vgprs = [None; 3];
         for (slot, word_idx) in (0..nsamp).enumerate() {
             if slot < 3 {
                 extra_vaddr_vgprs[slot] = Some((words[pc + 2 + word_idx] & 0xFF) as u8);
             }
+        }
+
+        if matches!(opcode, 0x20 | 0x24 | 0x27) {
+            return Ok(Rdna2Instruction {
+                word_offset: pc,
+                word_len,
+                format: Rdna2Format::Mimg,
+                kind: Rdna2InsnKind::ImageSample(ImageSampleDesc {
+                    opcode,
+                    vdst_vgpr: vdst,
+                    vaddr_base_vgpr: vaddr0,
+                    extra_vaddr_vgprs,
+                    srsrc_sgpr: srsrc,
+                    ssamp_sgpr: ssamp,
+                    dim,
+                    dmask,
+                    unorm,
+                    explicit_lod: opcode == 0x24,
+                    lod_zero: opcode == 0x27,
+                }),
+            });
         }
 
         if opcode == 0xE6 {
@@ -933,6 +984,9 @@ fn decode_vopc_opcode(op_raw: u8) -> VectorCmpOp {
         0x82 => VectorCmpOp::VCmpEqI32,
         0xC1 => VectorCmpOp::VCmpLtU32,
         0xC2 => VectorCmpOp::VCmpEqU32,
+        0xC4 => VectorCmpOp::VCmpGtU32,
+        0xC5 => VectorCmpOp::VCmpLgU32,
+        0xC6 => VectorCmpOp::VCmpGeU32,
         other => VectorCmpOp::Unknown(other),
     }
 }
@@ -998,19 +1052,52 @@ impl Rdna2Encoder {
         }
     }
 
-    pub fn s_branch(&mut self, simm16: i16) {
+    #[must_use]
+    pub fn current_word_offset(&self) -> usize {
+        self.words.len()
+    }
+
+    pub fn patch_sopp_branch(&mut self, insn_word_idx: usize, target_word_idx: usize) {
+        let rel = (target_word_idx as isize) - ((insn_word_idx + 1) as isize);
+        let simm16 = rel as i16 as u16;
+        if let Some(w) = self.words.get_mut(insn_word_idx) {
+            *w = (*w & 0xFFFF_0000) | u32::from(simm16);
+        }
+    }
+
+    pub fn s_branch(&mut self, simm16: i16) -> usize {
+        let idx = self.words.len();
         self.words
             .push((0b1_0111_1111 << 23) | (2u32 << 16) | u32::from(simm16 as u16));
+        idx
     }
 
-    pub fn s_cbranch_scc0(&mut self, simm16: i16) {
+    pub fn s_cbranch_scc0(&mut self, simm16: i16) -> usize {
+        let idx = self.words.len();
         self.words
             .push((0b1_0111_1111 << 23) | (4u32 << 16) | u32::from(simm16 as u16));
+        idx
     }
 
-    pub fn s_cbranch_scc1(&mut self, simm16: i16) {
+    pub fn s_cbranch_scc1(&mut self, simm16: i16) -> usize {
+        let idx = self.words.len();
         self.words
             .push((0b1_0111_1111 << 23) | (5u32 << 16) | u32::from(simm16 as u16));
+        idx
+    }
+
+    pub fn s_cbranch_vccz(&mut self, simm16: i16) -> usize {
+        let idx = self.words.len();
+        self.words
+            .push((0b1_0111_1111 << 23) | (6u32 << 16) | u32::from(simm16 as u16));
+        idx
+    }
+
+    pub fn s_cbranch_vccnz(&mut self, simm16: i16) -> usize {
+        let idx = self.words.len();
+        self.words
+            .push((0b1_0111_1111 << 23) | (7u32 << 16) | u32::from(simm16 as u16));
+        idx
     }
 
     pub fn s_endpgm(&mut self) {
@@ -1099,10 +1186,40 @@ impl Rdna2Encoder {
         }
     }
 
+    pub fn v_lshrrev_b32(&mut self, vdst: u8, shift: Rdna2Operand, vsrc1: u8) {
+        let (s0, lit) = shift.to_src9();
+        self.words.push(
+            (22u32 << 25) | (u32::from(vdst) << 17) | (u32::from(vsrc1) << 9) | u32::from(s0),
+        );
+        if let Some(l) = lit {
+            self.words.push(l);
+        }
+    }
+
+    pub fn v_and_b32(&mut self, vdst: u8, src0: Rdna2Operand, vsrc1: u8) {
+        let (s0, lit) = src0.to_src9();
+        self.words.push(
+            (27u32 << 25) | (u32::from(vdst) << 17) | (u32::from(vsrc1) << 9) | u32::from(s0),
+        );
+        if let Some(l) = lit {
+            self.words.push(l);
+        }
+    }
+
     pub fn v_or_b32(&mut self, vdst: u8, src0: Rdna2Operand, vsrc1: u8) {
         let (s0, lit) = src0.to_src9();
         self.words.push(
             (28u32 << 25) | (u32::from(vdst) << 17) | (u32::from(vsrc1) << 9) | u32::from(s0),
+        );
+        if let Some(l) = lit {
+            self.words.push(l);
+        }
+    }
+
+    pub fn v_xor_b32(&mut self, vdst: u8, src0: Rdna2Operand, vsrc1: u8) {
+        let (s0, lit) = src0.to_src9();
+        self.words.push(
+            (29u32 << 25) | (u32::from(vdst) << 17) | (u32::from(vsrc1) << 9) | u32::from(s0),
         );
         if let Some(l) = lit {
             self.words.push(l);
@@ -1169,6 +1286,33 @@ impl Rdna2Encoder {
         }
     }
 
+    pub fn v_cmp_gt_f32(&mut self, src0: Rdna2Operand, vsrc1: u8) {
+        let (s0, lit) = src0.to_src9();
+        self.words
+            .push((0b011_1110 << 25) | (4u32 << 17) | (u32::from(vsrc1) << 9) | u32::from(s0));
+        if let Some(l) = lit {
+            self.words.push(l);
+        }
+    }
+
+    pub fn v_cmp_lt_u32(&mut self, src0: Rdna2Operand, vsrc1: u8) {
+        let (s0, lit) = src0.to_src9();
+        self.words
+            .push((0b011_1110 << 25) | (0xC1u32 << 17) | (u32::from(vsrc1) << 9) | u32::from(s0));
+        if let Some(l) = lit {
+            self.words.push(l);
+        }
+    }
+
+    pub fn v_cmp_eq_u32(&mut self, src0: Rdna2Operand, vsrc1: u8) {
+        let (s0, lit) = src0.to_src9();
+        self.words
+            .push((0b011_1110 << 25) | (0xC2u32 << 17) | (u32::from(vsrc1) << 9) | u32::from(s0));
+        if let Some(l) = lit {
+            self.words.push(l);
+        }
+    }
+
     pub fn buffer_load_dword(&mut self, vdata: u8, vaddr: u8, srsrc_sgpr: u8, offset: u16) {
         self.words
             .push((0b111000 << 26) | (0x14u32 << 18) | u32::from(offset & 0xFFF));
@@ -1211,6 +1355,64 @@ impl Rdna2Encoder {
             .push((0b111100 << 26) | (0xE6u32 << 18) | (0xFu32 << 8));
         self.words.push(
             (u32::from((srsrc_sgpr / 4) & 0x1F) << 16)
+                | (u32::from(vdst) << 8)
+                | u32::from(vaddr_base),
+        );
+    }
+
+    pub fn image_sample(
+        &mut self,
+        vdst: u8,
+        vaddr_base: u8,
+        srsrc_sgpr: u8,
+        ssamp_sgpr: u8,
+        dmask: u8,
+    ) {
+        self.encode_mimg_sample(0x20, vdst, vaddr_base, srsrc_sgpr, ssamp_sgpr, dmask);
+    }
+
+    pub fn image_sample_l(
+        &mut self,
+        vdst: u8,
+        vaddr_base: u8,
+        srsrc_sgpr: u8,
+        ssamp_sgpr: u8,
+        dmask: u8,
+    ) {
+        self.encode_mimg_sample(0x24, vdst, vaddr_base, srsrc_sgpr, ssamp_sgpr, dmask);
+    }
+
+    pub fn image_sample_lz(
+        &mut self,
+        vdst: u8,
+        vaddr_base: u8,
+        srsrc_sgpr: u8,
+        ssamp_sgpr: u8,
+        dmask: u8,
+    ) {
+        self.encode_mimg_sample(0x27, vdst, vaddr_base, srsrc_sgpr, ssamp_sgpr, dmask);
+    }
+
+    fn encode_mimg_sample(
+        &mut self,
+        opcode: u8,
+        vdst: u8,
+        vaddr_base: u8,
+        srsrc_sgpr: u8,
+        ssamp_sgpr: u8,
+        dmask: u8,
+    ) {
+        // Spec: https://gpuopen.com/documentation/amd-isa-documentation/
+        // MIMG: [31:26]=0b111100, [25:18]=OP, [11:8]=DMASK, [7:3]=DIM (1 = 2D)
+        self.words.push(
+            (0b111100 << 26)
+                | (u32::from(opcode) << 18)
+                | (u32::from(dmask & 0xF) << 8)
+                | (1u32 << 3),
+        );
+        self.words.push(
+            (u32::from((ssamp_sgpr / 4) & 0x1F) << 21)
+                | (u32::from((srsrc_sgpr / 4) & 0x1F) << 16)
                 | (u32::from(vdst) << 8)
                 | u32::from(vaddr_base),
         );

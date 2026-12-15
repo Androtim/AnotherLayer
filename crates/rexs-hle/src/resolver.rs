@@ -177,6 +177,122 @@ fn classify_known_symbol(module_stem: &str, name: &str) -> Option<ImportResoluti
         });
     }
 
+    // XboxBvhBuilder (supports both unmangled and MSVC C++ mangled exports)
+    if module_stem == "xboxbvhbuilder" {
+        let is_bvh = name.contains("XboxBvhBuilder")
+            || matches!(
+                name,
+                "GetRaytracingAccelerationStructurePrebuildInfo"
+                    | "BuildRaytracingAccelerationStructureBatched2X"
+                    | "RehydrateRaytracingAccelerationStructureBatched2X"
+                    | "CopyRaytracingAccelerationStructure"
+                    | "Set64BitMortonCodes"
+            );
+        return Some(if is_bvh {
+            ImportResolution::HleImplemented
+        } else {
+            ImportResolution::Unsupported
+        });
+    }
+
+    // XG texture layout & swizzle computer (`xg_xs.dll`)
+    if matches!(module_stem, "xg_xs" | "xg_x" | "xg") {
+        return Some(
+            if matches!(name, "XGCreateTextureComputer" | "XGSuggestSwizzleMode")
+                || name.starts_with("XG")
+            {
+                ImportResolution::HleImplemented
+            } else {
+                ImportResolution::Unsupported
+            },
+        );
+    }
+
+    // AMD FidelityFX Loader (`amd_fidelityfx_loader_xbox.dll`)
+    if module_stem.starts_with("amd_fidelityfx") {
+        return Some(
+            if matches!(
+                name,
+                "ffxCreateContext" | "ffxDestroyContext" | "ffxDispatch" | "ffxQuery"
+            ) || name.starts_with("ffx")
+            {
+                ImportResolution::HleImplemented
+            } else {
+                ImportResolution::Unsupported
+            },
+        );
+    }
+
+    // Xbox Audio Coprocessor / ACP HAL / DSP (`AcpHal.dll`, `xapu.dll`, `chad.dll`)
+    if matches!(module_stem, "acphal" | "xapu" | "chad") {
+        let implemented = matches!(
+            name,
+            "AcpHalCreate"
+                | "AcpHalAllocateShapeContexts"
+                | "AcpHalReleaseShapeContexts"
+                | "ApuCreateHeap"
+                | "ApuAlloc"
+                | "ApuFree"
+                | "ApuIsVirtualAddressValid"
+                | "ApuMapVirtualAddress"
+                | "ApuMapApuAddress"
+                | "XApuConnect"
+                | "XApuEnqueueCommand"
+                | "XApuGetResultCount"
+                | "XApuDequeueResult"
+                | "XApuDisconnect"
+                | "XDspConnectWithMaximumStreamLimit"
+                | "XDspActivate"
+                | "XDspSubmitCommand"
+                | "XDspDeactivate"
+                | "XDspDisconnect"
+        ) || name.starts_with("AcpHal")
+            || name.starts_with("Apu")
+            || name.starts_with("XApu")
+            || name.starts_with("XDsp");
+        return Some(if implemented {
+            ImportResolution::HleImplemented
+        } else {
+            ImportResolution::Unsupported
+        });
+    }
+
+    // Bink2 Scarlett video bridge (`Bink2Scarlett.dll`)
+    if module_stem.starts_with("bink2") {
+        let implemented = matches!(
+            name,
+            "BinkOpen"
+                | "BinkOpenWithOptions"
+                | "BinkClose"
+                | "BinkDoFrame"
+                | "BinkDoFrameAsyncMulti"
+                | "BinkDoFrameAsyncWait"
+                | "BinkGetFrameBuffersInfo"
+                | "BinkRegisterFrameBuffers"
+                | "BinkGetKeyFrame"
+                | "BinkGetPlatformInfo"
+                | "BinkGoto"
+                | "BinkNextFrame"
+                | "BinkPause"
+                | "BinkSetMemory"
+                | "BinkSetOSFileCallbacks"
+                | "BinkSetSoundSystem"
+                | "BinkSetVolume"
+                | "BinkSetWillLoop"
+                | "BinkShouldSkip"
+                | "BinkStartAsyncThread"
+                | "BinkRequestStopAsyncThreadsMulti"
+                | "BinkWaitStopAsyncThreadsMulti"
+                | "BinkWait"
+                | "BinkFreeGlobals"
+        ) || name.starts_with("Bink");
+        return Some(if implemented {
+            ImportResolution::HleImplemented
+        } else {
+            ImportResolution::Unsupported
+        });
+    }
+
     // GDK core implemented bootstrap symbols
     match name {
         "XGameRuntimeInitialize"
@@ -333,6 +449,11 @@ fn is_gdk_or_dx_dll(module_stem: &str) -> bool {
         || module_stem.starts_with("pix")
         || module_stem.starts_with("winpix")
         || module_stem == "kernelx"
+        || module_stem == "xboxbvhbuilder"
+        || matches!(module_stem, "xg_xs" | "xg_x" | "xg")
+        || module_stem.starts_with("amd_fidelityfx")
+        || matches!(module_stem, "acphal" | "xapu" | "chad")
+        || module_stem.starts_with("bink2")
 }
 
 /// Audits every import in `pe`, categorizing each symbol, recording per-symbol and per-DLL

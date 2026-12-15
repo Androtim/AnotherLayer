@@ -35,6 +35,9 @@ const OP_TYPE_BOOL: u16 = 20;
 const OP_TYPE_INT: u16 = 21;
 const OP_TYPE_FLOAT: u16 = 22;
 const OP_TYPE_VECTOR: u16 = 23;
+const OP_TYPE_IMAGE: u16 = 25;
+const OP_TYPE_SAMPLER: u16 = 26;
+const OP_TYPE_SAMPLED_IMAGE: u16 = 27;
 const OP_TYPE_RUNTIME_ARRAY: u16 = 29;
 const OP_TYPE_STRUCT: u16 = 30;
 const OP_TYPE_POINTER: u16 = 32;
@@ -52,6 +55,8 @@ const OP_DECORATE: u16 = 71;
 const OP_MEMBER_DECORATE: u16 = 72;
 const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 const OP_COMPOSITE_EXTRACT: u16 = 81;
+const OP_SAMPLED_IMAGE: u16 = 86;
+const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
 const OP_CONVERT_F_TO_U: u16 = 109;
 const OP_CONVERT_U_TO_F: u16 = 112;
 const OP_U_CONVERT: u16 = 113;
@@ -65,6 +70,8 @@ const OP_F_MUL: u16 = 133;
 const OP_F_DIV: u16 = 136;
 const OP_SELECT: u16 = 169;
 const OP_I_EQUAL: u16 = 170;
+const OP_U_GREATER_THAN: u16 = 174;
+const OP_U_GREATER_THAN_EQUAL: u16 = 175;
 const OP_U_LESS_THAN: u16 = 176;
 const OP_F_ORD_EQUAL: u16 = 180;
 const OP_F_ORD_LESS_THAN: u16 = 184;
@@ -74,7 +81,9 @@ const OP_F_ORD_GREATER_THAN_EQUAL: u16 = 190;
 const OP_SHIFT_LEFT_LOGICAL: u16 = 196;
 const OP_SHIFT_RIGHT_LOGICAL: u16 = 194;
 const OP_BITWISE_OR: u16 = 197;
+const OP_BITWISE_XOR: u16 = 198;
 const OP_BITWISE_AND: u16 = 199;
+const OP_PHI: u16 = 245;
 const OP_LOOP_MERGE: u16 = 246;
 const OP_SELECTION_MERGE: u16 = 247;
 const OP_LABEL: u16 = 248;
@@ -137,6 +146,8 @@ pub struct SpirvValidationReport {
     pub instruction_count: usize,
     pub uses_ray_query: bool,
     pub uses_subgroup_ops: bool,
+    pub uses_image_sampling: bool,
+    pub selection_merge_count: usize,
 }
 
 /// Output of SPIR-V 1.5 codegen.
@@ -225,6 +236,7 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, RexsError
     }
 
     let mut uses_ray_query = false;
+    let mut uses_image_sampling = false;
     let mut uses_subgroup = false;
     let mut uses_quad = false;
     let mut uses_u64 = false;
@@ -248,6 +260,7 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, RexsError
                 | IrOp::RayQueryCommittedT { .. }
                 | IrOp::RayQueryCommittedBarycentrics { .. }
                 | IrOp::RayQueryCommittedFrontFace { .. } => uses_ray_query = true,
+                IrOp::SampleTexture2d { .. } => uses_image_sampling = true,
                 IrOp::SubgroupBallot { .. }
                 | IrOp::SubgroupBallotLo { .. }
                 | IrOp::SubgroupBallotHi { .. }
@@ -285,6 +298,14 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, RexsError
                 uses_u64 = true;
             }
         }
+    }
+
+    if module
+        .bindings
+        .iter()
+        .any(|b| matches!(b.kind, BindingKind::SampledImage2d | BindingKind::Sampler))
+    {
+        uses_image_sampling = true;
     }
 
     if uses_ray_query {
@@ -352,6 +373,33 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, RexsError
         None
     };
 
+    // Sampled 2D image + sampler types
+    let t_img_2d = if uses_image_sampling {
+        Some(w.alloc_id())
+    } else {
+        None
+    };
+    let t_ptr_img_2d = if uses_image_sampling {
+        Some(w.alloc_id())
+    } else {
+        None
+    };
+    let t_sampler = if uses_image_sampling {
+        Some(w.alloc_id())
+    } else {
+        None
+    };
+    let t_ptr_sampler = if uses_image_sampling {
+        Some(w.alloc_id())
+    } else {
+        None
+    };
+    let t_sampled_img_2d = if uses_image_sampling {
+        Some(w.alloc_id())
+    } else {
+        None
+    };
+
     struct BindingTypes {
         binding: u32,
         kind: BindingKind,
@@ -382,6 +430,28 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, RexsError
                     arr_ty: 0,
                     struct_ty: 0,
                     ptr_struct_ty: t_ptr_accel.unwrap_or_else(|| w.alloc_id()),
+                    ptr_elem_ty: 0,
+                    var_id: w.alloc_id(),
+                });
+            }
+            BindingKind::SampledImage2d => {
+                binding_infos.push(BindingTypes {
+                    binding: b.binding,
+                    kind: b.kind,
+                    arr_ty: 0,
+                    struct_ty: 0,
+                    ptr_struct_ty: t_ptr_img_2d.unwrap_or_else(|| w.alloc_id()),
+                    ptr_elem_ty: 0,
+                    var_id: w.alloc_id(),
+                });
+            }
+            BindingKind::Sampler => {
+                binding_infos.push(BindingTypes {
+                    binding: b.binding,
+                    kind: b.kind,
+                    arr_ty: 0,
+                    struct_ty: 0,
+                    ptr_struct_ty: t_ptr_sampler.unwrap_or_else(|| w.alloc_id()),
                     ptr_elem_ty: 0,
                     var_id: w.alloc_id(),
                 });
@@ -471,7 +541,9 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, RexsError
                     w.emit(OP_DECORATE, &[bi.var_id, DEC_NON_WRITABLE]);
                 }
             }
-            BindingKind::AccelerationStructure => {
+            BindingKind::AccelerationStructure
+            | BindingKind::SampledImage2d
+            | BindingKind::Sampler => {
                 w.emit(OP_DECORATE, &[bi.var_id, DEC_DESCRIPTOR_SET, 0]);
                 w.emit(OP_DECORATE, &[bi.var_id, DEC_BINDING, bi.binding]);
             }
@@ -506,6 +578,20 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, RexsError
         w.emit(OP_TYPE_RAY_QUERY_KHR, &[rq]);
         w.emit(OP_TYPE_POINTER, &[ptr_rq, SC_FUNCTION, rq]);
     }
+    if let (Some(img), Some(ptr_img), Some(samp), Some(ptr_samp), Some(simg)) = (
+        t_img_2d,
+        t_ptr_img_2d,
+        t_sampler,
+        t_ptr_sampler,
+        t_sampled_img_2d,
+    ) {
+        // OpTypeImage %f32 2D(1) Depth=0 Arrayed=0 MS=0 Sampled=1 Unknown(0)
+        w.emit(OP_TYPE_IMAGE, &[img, t_f32, 1, 0, 0, 0, 1, 0]);
+        w.emit(OP_TYPE_POINTER, &[ptr_img, SC_UNIFORM_CONSTANT, img]);
+        w.emit(OP_TYPE_SAMPLER, &[samp]);
+        w.emit(OP_TYPE_POINTER, &[ptr_samp, SC_UNIFORM_CONSTANT, samp]);
+        w.emit(OP_TYPE_SAMPLED_IMAGE, &[simg, img]);
+    }
 
     for bi in &binding_infos {
         match bi.kind {
@@ -527,7 +613,9 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, RexsError
                 );
                 w.emit(OP_TYPE_POINTER, &[bi.ptr_elem_ty, SC_STORAGE_BUFFER, t_u32]);
             }
-            BindingKind::AccelerationStructure => {}
+            BindingKind::AccelerationStructure
+            | BindingKind::SampledImage2d
+            | BindingKind::Sampler => {}
         }
     }
 
@@ -578,7 +666,9 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, RexsError
     }
     for bi in &binding_infos {
         let sc = match bi.kind {
-            BindingKind::AccelerationStructure => SC_UNIFORM_CONSTANT,
+            BindingKind::AccelerationStructure
+            | BindingKind::SampledImage2d
+            | BindingKind::Sampler => SC_UNIFORM_CONSTANT,
             _ => SC_STORAGE_BUFFER,
         };
         w.emit(OP_VARIABLE, &[bi.ptr_struct_ty, bi.var_id, sc]);
@@ -801,6 +891,11 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, RexsError
                     w.emit(OP_BITWISE_OR, &[res_ty, id, lookup(*a)?, lookup(*b)?]);
                     val_map.insert(inst.result.unwrap(), id);
                 }
+                IrOp::XorU32(a, b) => {
+                    let id = w.alloc_id();
+                    w.emit(OP_BITWISE_XOR, &[res_ty, id, lookup(*a)?, lookup(*b)?]);
+                    val_map.insert(inst.result.unwrap(), id);
+                }
                 IrOp::ShlU32(a, b) => {
                     let id = w.alloc_id();
                     w.emit(
@@ -871,6 +966,19 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, RexsError
                     w.emit(OP_U_LESS_THAN, &[t_bool, id, lookup(*a)?, lookup(*b)?]);
                     val_map.insert(inst.result.unwrap(), id);
                 }
+                IrOp::CmpGtU32(a, b) => {
+                    let id = w.alloc_id();
+                    w.emit(OP_U_GREATER_THAN, &[t_bool, id, lookup(*a)?, lookup(*b)?]);
+                    val_map.insert(inst.result.unwrap(), id);
+                }
+                IrOp::CmpGeU32(a, b) => {
+                    let id = w.alloc_id();
+                    w.emit(
+                        OP_U_GREATER_THAN_EQUAL,
+                        &[t_bool, id, lookup(*a)?, lookup(*b)?],
+                    );
+                    val_map.insert(inst.result.unwrap(), id);
+                }
                 IrOp::CmpEqU32(a, b) => {
                     let id = w.alloc_id();
                     w.emit(OP_I_EQUAL, &[t_bool, id, lookup(*a)?, lookup(*b)?]);
@@ -891,6 +999,26 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, RexsError
                             lookup(*if_true)?,
                             lookup(*if_false)?,
                         ],
+                    );
+                    val_map.insert(inst.result.unwrap(), id);
+                }
+                IrOp::Phi { incoming } => {
+                    let id = w.alloc_id();
+                    let mut ops = Vec::with_capacity(2 + incoming.len() * 2);
+                    ops.push(res_ty);
+                    ops.push(id);
+                    for (pred_blk, val) in incoming {
+                        ops.push(lookup(*val)?);
+                        ops.push(block_labels[pred_blk]);
+                    }
+                    w.emit(OP_PHI, &ops);
+                    val_map.insert(inst.result.unwrap(), id);
+                }
+                IrOp::MakeVec2F32(x, y) => {
+                    let id = w.alloc_id();
+                    w.emit(
+                        OP_COMPOSITE_CONSTRUCT,
+                        &[t_v2f32, id, lookup(*x)?, lookup(*y)?],
                     );
                     val_map.insert(inst.result.unwrap(), id);
                 }
@@ -967,6 +1095,52 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, RexsError
                         &[bi.ptr_elem_ty, ptr_id, bi.var_id, c_i32_0, lookup(*index)?],
                     );
                     w.emit(OP_STORE, &[ptr_id, lookup(*value)?]);
+                }
+                IrOp::SampleTexture2d {
+                    image_binding,
+                    sampler_binding,
+                    uv,
+                    lod,
+                } => {
+                    let img_bi = binding_infos
+                        .iter()
+                        .find(|b| {
+                            b.binding == *image_binding
+                                && matches!(b.kind, BindingKind::SampledImage2d)
+                        })
+                        .ok_or_else(|| {
+                            RexsError::invalid_input(
+                                "shader::spirv",
+                                format!("missing SampledImage2d binding {image_binding}"),
+                            )
+                        })?;
+                    let samp_bi = binding_infos
+                        .iter()
+                        .find(|b| {
+                            b.binding == *sampler_binding && matches!(b.kind, BindingKind::Sampler)
+                        })
+                        .ok_or_else(|| {
+                            RexsError::invalid_input(
+                                "shader::spirv",
+                                format!("missing Sampler binding {sampler_binding}"),
+                            )
+                        })?;
+                    let img_ty = t_img_2d.unwrap();
+                    let samp_ty = t_sampler.unwrap();
+                    let si_ty = t_sampled_img_2d.unwrap();
+                    let img_val = w.alloc_id();
+                    let samp_val = w.alloc_id();
+                    let si_val = w.alloc_id();
+                    let texel_id = w.alloc_id();
+                    w.emit(OP_LOAD, &[img_ty, img_val, img_bi.var_id]);
+                    w.emit(OP_LOAD, &[samp_ty, samp_val, samp_bi.var_id]);
+                    w.emit(OP_SAMPLED_IMAGE, &[si_ty, si_val, img_val, samp_val]);
+                    // ImageOperands: Lod = 0x2
+                    w.emit(
+                        OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+                        &[t_v4f32, texel_id, si_val, lookup(*uv)?, 0x2, lookup(*lod)?],
+                    );
+                    val_map.insert(inst.result.unwrap(), texel_id);
                 }
                 IrOp::SubgroupBallot { pred } => {
                     let scope = u32_map[&SCOPE_SUBGROUP];
@@ -1272,6 +1446,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, RexsError>
     let mut has_ray_query_ext = false;
     let mut uses_ray_query = false;
     let mut uses_subgroup_ops = false;
+    let mut uses_image_sampling = false;
+    let mut selection_merge_count = 0usize;
     let mut in_function = false;
     let mut in_block = false;
 
@@ -1320,6 +1496,16 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, RexsError>
             | OP_GROUP_NON_UNIFORM_QUAD_SWAP => {
                 uses_subgroup_ops = true;
             }
+            OP_TYPE_IMAGE
+            | OP_TYPE_SAMPLER
+            | OP_TYPE_SAMPLED_IMAGE
+            | OP_SAMPLED_IMAGE
+            | OP_IMAGE_SAMPLE_EXPLICIT_LOD => {
+                uses_image_sampling = true;
+            }
+            OP_SELECTION_MERGE => {
+                selection_merge_count += 1;
+            }
             _ => {}
         }
 
@@ -1331,6 +1517,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, RexsError>
             | OP_TYPE_INT
             | OP_TYPE_FLOAT
             | OP_TYPE_VECTOR
+            | OP_TYPE_IMAGE
+            | OP_TYPE_SAMPLER
+            | OP_TYPE_SAMPLED_IMAGE
             | OP_TYPE_RUNTIME_ARRAY
             | OP_TYPE_STRUCT
             | OP_TYPE_POINTER
@@ -1347,6 +1536,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, RexsError>
             | OP_ACCESS_CHAIN
             | OP_COMPOSITE_CONSTRUCT
             | OP_COMPOSITE_EXTRACT
+            | OP_SAMPLED_IMAGE
+            | OP_IMAGE_SAMPLE_EXPLICIT_LOD
             | OP_CONVERT_F_TO_U
             | OP_CONVERT_U_TO_F
             | OP_U_CONVERT
@@ -1360,6 +1551,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, RexsError>
             | OP_F_DIV
             | OP_SELECT
             | OP_I_EQUAL
+            | OP_U_GREATER_THAN
+            | OP_U_GREATER_THAN_EQUAL
             | OP_U_LESS_THAN
             | OP_F_ORD_EQUAL
             | OP_F_ORD_LESS_THAN
@@ -1369,7 +1562,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, RexsError>
             | OP_SHIFT_LEFT_LOGICAL
             | OP_SHIFT_RIGHT_LOGICAL
             | OP_BITWISE_OR
+            | OP_BITWISE_XOR
             | OP_BITWISE_AND
+            | OP_PHI
             | OP_EXT_INST
             | OP_GROUP_NON_UNIFORM_BALLOT
             | OP_GROUP_NON_UNIFORM_QUAD_BROADCAST
@@ -1458,6 +1653,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, RexsError>
         instruction_count,
         uses_ray_query,
         uses_subgroup_ops,
+        uses_image_sampling,
+        selection_merge_count,
     })
 }
 
@@ -2354,4 +2551,207 @@ fn moller_trumbore(
     } else {
         None
     }
+}
+
+/// Generates a deterministic 32x32 RGBA8 test texture (`4,096` bytes, fits the 4 KiB pool)
+/// with smooth color gradients, a crisp border, and a diagonal accent stripe.
+#[must_use]
+pub fn build_expanded_test_texture_rgba8(width: u32, height: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    for y in 0..height {
+        for x in 0..width {
+            let border = x == 0 || y == 0 || x + 1 == width || y + 1 == height;
+            let diag = x == y || x + y + 1 == width;
+            let (r, g, b) = if border {
+                (245u8, 185u8, 45u8)
+            } else if diag {
+                (40u8, 225u8, 240u8)
+            } else {
+                let ru = ((x * 255) / width.max(1)) as u8;
+                let gu = ((y * 255) / height.max(1)) as u8;
+                let bu = (((x ^ y) * 8) & 0xFF) as u8;
+                (ru, gu, bu)
+            };
+            out.extend_from_slice(&[r, g, b, 255]);
+        }
+    }
+    out
+}
+
+/// Builds a genuine AMD RDNA2 machine-word compute shader combining:
+/// 1. Whole-Wave Mode (`s_wqm_b64`)
+/// 2. Live 2D texture sampling (`MIMG` `IMAGE_SAMPLE_LZ` -> `OpImageSampleExplicitLod`)
+/// 3. Structured `if/else` control flow (`v_cmp_eq_u32` + `s_cbranch_vccz` + `s_branch` -> `OpSelectionMerge` + `OpPhi`)
+///
+/// Operates over a 64x64 quadrant+checkerboard split.
+#[must_use]
+pub fn build_rdna2_expanded_tex_branch_program() -> Vec<u32> {
+    let mut enc = Rdna2Encoder::new();
+    // s[0..3] = Texture2D (binding 0), s[4..7] = Sampler (binding 1), s[8..11] = out_rgba8 (binding 2)
+    // v0 = gid.x (0..63), v1 = gid.y (0..63)
+    enc.s_wqm_b64(Rdna2Operand::Sgpr(12), Rdna2Operand::ExecLo);
+
+    // Tile 32x32 texture 2x2 across 64x64 output with exact texel-center UVs:
+    // u = (f32(gid.x & 31) + 0.5) * (1/32), v = (f32(gid.y & 31) + 0.5) * (1/32)
+    enc.v_and_b32(2, Rdna2Operand::InlineInt(31), 0);
+    enc.v_and_b32(3, Rdna2Operand::InlineInt(31), 1);
+    enc.v_cvt_f32_u32(4, Rdna2Operand::Vgpr(2));
+    enc.v_cvt_f32_u32(5, Rdna2Operand::Vgpr(3));
+    enc.v_add_f32(4, Rdna2Operand::InlineFloatBits(0.5f32.to_bits()), 4);
+    enc.v_add_f32(5, Rdna2Operand::InlineFloatBits(0.5f32.to_bits()), 5);
+    enc.v_mov_b32(6, Rdna2Operand::Literal32((1.0f32 / 32.0f32).to_bits()));
+    enc.v_mul_f32(4, Rdna2Operand::Vgpr(6), 4);
+    enc.v_mul_f32(5, Rdna2Operand::Vgpr(6), 5);
+
+    // Sample Texture2D (s[0..3]) with Sampler (s[4..7]) at UV=(v4, v5) -> v20..v23
+    enc.image_sample_lz(20, 4, 0, 4, 0xF);
+
+    // Quadrant + 8x8 checkerboard condition:
+    // parity = (((gid.x >> 3) ^ (gid.y >> 3)) ^ ((gid.x >> 5) ^ (gid.y >> 5))) & 1
+    enc.v_lshrrev_b32(8, Rdna2Operand::InlineInt(3), 0);
+    enc.v_lshrrev_b32(9, Rdna2Operand::InlineInt(3), 1);
+    enc.v_xor_b32(10, Rdna2Operand::Vgpr(8), 9);
+    enc.v_lshrrev_b32(11, Rdna2Operand::InlineInt(5), 0);
+    enc.v_lshrrev_b32(12, Rdna2Operand::InlineInt(5), 1);
+    enc.v_xor_b32(13, Rdna2Operand::Vgpr(11), 12);
+    enc.v_xor_b32(10, Rdna2Operand::Vgpr(10), 13);
+    enc.v_and_b32(10, Rdna2Operand::InlineInt(1), 10);
+    enc.v_cmp_eq_u32(Rdna2Operand::InlineInt(1), 10);
+
+    // Structured if (VCC != 0) { then } else { else }
+    let br_else = enc.s_cbranch_vccz(0);
+
+    // Then branch: direct sampled RGB -> v24, v25, v26
+    enc.v_mov_b32(24, Rdna2Operand::Vgpr(20));
+    enc.v_mov_b32(25, Rdna2Operand::Vgpr(21));
+    enc.v_mov_b32(26, Rdna2Operand::Vgpr(22));
+    let br_merge = enc.s_branch(0);
+
+    // Else branch: inverted red + swizzled G/B -> v24, v25, v26
+    let else_target = enc.current_word_offset();
+    enc.patch_sopp_branch(br_else, else_target);
+    enc.v_mov_b32(27, Rdna2Operand::InlineFloatBits(1.0f32.to_bits()));
+    enc.v_sub_f32(24, Rdna2Operand::Vgpr(27), 20);
+    enc.v_mov_b32(25, Rdna2Operand::Vgpr(22));
+    enc.v_mov_b32(26, Rdna2Operand::Vgpr(21));
+
+    // Merge block: clamp [0..1], convert to RGBA8, store to binding 2 (s[8..11])
+    let merge_target = enc.current_word_offset();
+    enc.patch_sopp_branch(br_merge, merge_target);
+    for vc in [24u8, 25, 26] {
+        enc.v_max_f32(
+            vc,
+            Rdna2Operand::Vgpr(vc),
+            Rdna2Operand::InlineFloatBits(0.0f32.to_bits()),
+        );
+        enc.v_min_f32(
+            vc,
+            Rdna2Operand::Vgpr(vc),
+            Rdna2Operand::InlineFloatBits(1.0f32.to_bits()),
+        );
+    }
+    enc.v_mov_b32(28, Rdna2Operand::Literal32(255.0f32.to_bits()));
+    for vc in [24u8, 25, 26] {
+        enc.v_fma_f32(
+            vc,
+            Rdna2Operand::Vgpr(vc),
+            Rdna2Operand::Vgpr(28),
+            Rdna2Operand::InlineFloatBits(0.5f32.to_bits()),
+        );
+    }
+    enc.v_cvt_u32_f32(29, Rdna2Operand::Vgpr(24));
+    enc.v_cvt_u32_f32(30, Rdna2Operand::Vgpr(25));
+    enc.v_cvt_u32_f32(31, Rdna2Operand::Vgpr(26));
+
+    enc.v_mov_b32(32, Rdna2Operand::Literal32(0xFF00_0000));
+    enc.v_lshlrev_b32(30, Rdna2Operand::InlineInt(8), 30);
+    enc.v_lshlrev_b32(31, Rdna2Operand::InlineInt(16), 31);
+    enc.v_or_b32(29, Rdna2Operand::Vgpr(29), 30);
+    enc.v_or_b32(29, Rdna2Operand::Vgpr(29), 31);
+    enc.v_or_b32(29, Rdna2Operand::Vgpr(29), 32);
+
+    enc.v_lshlrev_b32(33, Rdna2Operand::InlineInt(6), 1);
+    enc.v_add_nc_u32(33, Rdna2Operand::Vgpr(33), 0);
+    enc.buffer_store_dword(29, 33, 8, 0);
+    enc.s_endpgm();
+    enc.finish()
+}
+
+/// Compiles the expanded M4 RDNA2 shader (structured `if/else` branching + `IMAGE_SAMPLE_LZ`
+/// 2D texture sampling) to SPIR-V 1.5.
+pub fn compile_m4_expanded_tex_branch_shader(
+    wave_target: WaveTarget,
+    recorder: Option<&FlightRecorder>,
+) -> Result<CompiledRdna2Shader, RexsError> {
+    let words = build_rdna2_expanded_tex_branch_program();
+    let bindings = vec![
+        BindingDesc {
+            set: 0,
+            binding: 0,
+            kind: BindingKind::SampledImage2d,
+            name: "pooled_tex2d".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 1,
+            kind: BindingKind::Sampler,
+            name: "nearest_sampler".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 2,
+            kind: BindingKind::StorageBufferU32 { readonly: false },
+            name: "out_rgba8".to_owned(),
+        },
+    ];
+    compile_rdna2_to_spirv(
+        "m4_rdna2_tex_sample_branch",
+        ShaderStage::Compute,
+        [8, 8, 1],
+        bindings,
+        &words,
+        wave_target,
+        recorder,
+    )
+}
+
+/// Pure-Rust CPU reference evaluator for `m4_rdna2_tex_sample_branch`, returning
+/// `(rgba8_bytes, then_branch_pixels, else_branch_pixels)`.
+#[must_use]
+pub fn reference_expanded_tex_branch_rgba8(
+    width: u32,
+    height: u32,
+    tex_w: u32,
+    tex_h: u32,
+    tex_rgba: &[u8],
+) -> (Vec<u8>, usize, usize) {
+    let mut out = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    let mut then_pixels = 0usize;
+    let mut else_pixels = 0usize;
+
+    for y in 0..height {
+        for x in 0..width {
+            let tx = (x & 31).min(tex_w.saturating_sub(1));
+            let ty = (y & 31).min(tex_h.saturating_sub(1));
+            let off = ((ty * tex_w + tx) as usize) * 4;
+            let tex_r = f32::from(tex_rgba[off]) / 255.0;
+            let tex_g = f32::from(tex_rgba[off + 1]) / 255.0;
+            let tex_b = f32::from(tex_rgba[off + 2]) / 255.0;
+
+            let parity = (((x >> 3) ^ (y >> 3)) ^ ((x >> 5) ^ (y >> 5))) & 1;
+            let rgb = if parity == 1 {
+                then_pixels += 1;
+                [tex_r, tex_g, tex_b]
+            } else {
+                else_pixels += 1;
+                [1.0 - tex_r, tex_b, tex_g]
+            };
+
+            let r = (rgb[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            let g = (rgb[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            let b = (rgb[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            out.extend_from_slice(&[r, g, b, 255]);
+        }
+    }
+    (out, then_pixels, else_pixels)
 }

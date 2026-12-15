@@ -34,13 +34,13 @@ use crate::vulkan::{
     VK_MEMORY_PROPERTY_HOST_CACHED_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_NULL_HANDLE, VK_PIPELINE_STAGE_HOST_BIT,
     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_QUEUE_FAMILY_IGNORED,
-    VK_SAMPLE_COUNT_1_BIT, VK_SEMAPHORE_TYPE_TIMELINE, VK_SHARING_MODE_EXCLUSIVE,
-    VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-    VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-    VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-    VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-    VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+    VK_SAMPLE_COUNT_1_BIT, VK_SEMAPHORE_TYPE_TIMELINE, VK_SHARING_MODE_CONCURRENT,
+    VK_SHARING_MODE_EXCLUSIVE, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+    VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+    VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+    VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+    VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+    VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
     VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
     VK_STRUCTURE_TYPE_SUBMIT_INFO, VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, VK_SUCCESS,
@@ -825,6 +825,10 @@ impl<'dev> VulkanStreamingEngine<'dev> {
 
         let vk_dev = self.device.vk_device();
         let fns = self.device.device_fns();
+        let graphics_qf = self.device.adapter_info().graphics_queue_family;
+        let transfer_qf = self.device.transfer_queue_family();
+        let concurrent_qfs = [graphics_qf, transfer_qf];
+        let use_concurrent = graphics_qf != transfer_qf;
         let img_info = VkImageCreateInfo {
             s_type: VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
             p_next: ptr::null(),
@@ -839,9 +843,17 @@ impl<'dev> VulkanStreamingEngine<'dev> {
             usage: VK_IMAGE_USAGE_TRANSFER_DST_BIT
                 | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
                 | VK_IMAGE_USAGE_SAMPLED_BIT,
-            sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
-            queue_family_index_count: 0,
-            p_queue_family_indices: ptr::null(),
+            sharing_mode: if use_concurrent {
+                VK_SHARING_MODE_CONCURRENT
+            } else {
+                VK_SHARING_MODE_EXCLUSIVE
+            },
+            queue_family_index_count: if use_concurrent { 2 } else { 0 },
+            p_queue_family_indices: if use_concurrent {
+                concurrent_qfs.as_ptr()
+            } else {
+                ptr::null()
+            },
             initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
         };
         let mut image: VkImage = VK_NULL_HANDLE;
@@ -1127,6 +1139,10 @@ impl<'dev> VulkanStreamingEngine<'dev> {
 
         let vk_dev = self.device.vk_device();
         let fns = self.device.device_fns();
+        let graphics_qf = self.device.adapter_info().graphics_queue_family;
+        let transfer_qf = self.device.transfer_queue_family();
+        let concurrent_qfs = [graphics_qf, transfer_qf];
+        let use_concurrent = graphics_qf != transfer_qf;
         let img_info = VkImageCreateInfo {
             s_type: VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
             p_next: ptr::null(),
@@ -1141,9 +1157,17 @@ impl<'dev> VulkanStreamingEngine<'dev> {
             usage: VK_IMAGE_USAGE_TRANSFER_DST_BIT
                 | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
                 | VK_IMAGE_USAGE_SAMPLED_BIT,
-            sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
-            queue_family_index_count: 0,
-            p_queue_family_indices: ptr::null(),
+            sharing_mode: if use_concurrent {
+                VK_SHARING_MODE_CONCURRENT
+            } else {
+                VK_SHARING_MODE_EXCLUSIVE
+            },
+            queue_family_index_count: if use_concurrent { 2 } else { 0 },
+            p_queue_family_indices: if use_concurrent {
+                concurrent_qfs.as_ptr()
+            } else {
+                ptr::null()
+            },
             initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
         };
         let mut image: VkImage = VK_NULL_HANDLE;

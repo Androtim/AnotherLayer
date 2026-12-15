@@ -669,6 +669,24 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
 
     if let Some(val) = load_json(
         root,
+        "progress/traces/m4-shader-expanded-hardware.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_live_hardware_trace(
+            &val,
+            "progress/traces/m4-shader-expanded-hardware.json",
+            &mut violations,
+        );
+        validate_m4_expanded_trace(
+            &val,
+            "progress/traces/m4-shader-expanded-hardware.json",
+            &mut violations,
+        );
+    }
+
+    if let Some(val) = load_json(
+        root,
         "progress/traces/m4-4k-parity-hardware.json",
         &mut violations,
     ) {
@@ -1146,6 +1164,52 @@ fn validate_m4_rayquery_trace(val: &JsonVal, path: &str, violations: &mut Vec<Vi
             path: path.to_owned(),
             rule: "devlog-schema",
             detail: "M4 live RayQuery trace requires `ssim >= 0.990`".to_owned(),
+        }),
+    }
+}
+
+fn validate_m4_expanded_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
+    let Some(obj) = val.as_obj() else {
+        return;
+    };
+    let Some(m4) = obj.get("m4_shader_expanded").and_then(JsonVal::as_obj) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M4 expanded shader trace missing `m4_shader_expanded` object".to_owned(),
+        });
+        return;
+    };
+    match m4.get("ssim") {
+        Some(JsonVal::Num(s)) if *s >= 0.999 => {}
+        _ => violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M4 expanded shader trace requires `ssim >= 0.999`".to_owned(),
+        }),
+    }
+    match m4.get("diff_pixels") {
+        Some(JsonVal::Num(d)) if *d == 0.0 => {}
+        _ => violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M4 expanded shader trace requires `diff_pixels == 0`".to_owned(),
+        }),
+    }
+    match m4.get("image_sample_ops") {
+        Some(JsonVal::Num(n)) if *n >= 1.0 => {}
+        _ => violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M4 expanded shader trace requires `image_sample_ops >= 1`".to_owned(),
+        }),
+    }
+    match m4.get("cfg_merges_inserted") {
+        Some(JsonVal::Num(n)) if *n >= 1.0 => {}
+        _ => violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M4 expanded shader trace requires `cfg_merges_inserted >= 1`".to_owned(),
         }),
     }
 }

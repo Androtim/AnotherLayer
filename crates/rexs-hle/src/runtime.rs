@@ -6,7 +6,25 @@
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-d3d12createdevice
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/dstorage/nf-dstorage-dstoragegetfactory
 
+use crate::audio_apu::{
+    AcpHalHandle, AcpShapeContextPool, ApuAllocation, AudioApuRuntime, XApuCommand,
+    XApuConnectionHandle, XApuResult, XDspConnectionHandle,
+};
+use crate::bvh_builder::{
+    BvhBatchedBuildDesc, BvhBuilderHandle, BvhBuilderRuntime, BvhCopyMode, BvhPrebuildInfo,
+    BvhPrebuildInputs,
+};
+use crate::fidelityfx::{
+    FfxContextHandle, FfxCreateContextDesc, FfxDispatchDesc, FfxQueryRequest, FfxQueryResult,
+    FfxRuntime,
+};
 use crate::resolver::{classify_import, ImportResolution};
+use crate::video_bridge::{
+    BinkFrameBuffersInfo, BinkHandle, BinkOpenOptions, BinkPlatformInfo, VideoBridgeRuntime,
+};
+use crate::xg_layout::{
+    XgComputerHandle, XgLayoutRuntime, XgSwizzleMode, XgTextureDesc, XgTextureLayout,
+};
 use rexs_core::{
     ErrorKind, FlightRecorder, HleCallDisposition, HostCpuFeatures, RexsError, SubsystemDomain,
     TelemetryMemoryClass, TelemetryValue,
@@ -196,6 +214,11 @@ pub struct HleRuntimeContext {
     d3d12_queues: BTreeMap<D3D12CommandQueueHandle, CommandQueueHandle>,
     dstorage_factories: BTreeMap<DStorageFactoryHandle, bool>,
     dstorage_queues: BTreeMap<DStorageQueueHandle, DStorageQueueStatus>,
+    pub bvh_builder: BvhBuilderRuntime,
+    pub xg_layout: XgLayoutRuntime,
+    pub fidelityfx: FfxRuntime,
+    pub audio_apu: AudioApuRuntime,
+    pub video_bridge: VideoBridgeRuntime,
 }
 
 impl HleRuntimeContext {
@@ -218,6 +241,11 @@ impl HleRuntimeContext {
             d3d12_queues: BTreeMap::new(),
             dstorage_factories: BTreeMap::new(),
             dstorage_queues: BTreeMap::new(),
+            bvh_builder: BvhBuilderRuntime::new(),
+            xg_layout: XgLayoutRuntime::new(),
+            fidelityfx: FfxRuntime::new(),
+            audio_apu: AudioApuRuntime::new(),
+            video_bridge: VideoBridgeRuntime::new(),
         })
     }
 
@@ -1009,7 +1037,7 @@ impl HleRuntimeContext {
 }
 
 /// Typed argument payload for `HleDispatchTable::dispatch`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum HleCallArgs {
     None,
     Alloc {
@@ -1055,12 +1083,62 @@ pub enum HleCallArgs {
     DStorageQueryQueue {
         queue: DStorageQueueHandle,
     },
+    BvhCreate {
+        initial_64bit_morton: bool,
+    },
+    BvhPrebuild {
+        handle: BvhBuilderHandle,
+        inputs: BvhPrebuildInputs,
+    },
+    BvhBuildBatched {
+        handle: BvhBuilderHandle,
+        batches: Vec<BvhBatchedBuildDesc>,
+    },
+    BvhCopy {
+        handle: BvhBuilderHandle,
+        dst_gpu_va: u64,
+        src_gpu_va: u64,
+        mode: BvhCopyMode,
+    },
+    XgTexture(XgTextureDesc),
+    FfxCreate(FfxCreateContextDesc),
+    FfxQuery {
+        context: Option<FfxContextHandle>,
+        request: FfxQueryRequest,
+    },
+    FfxDispatch {
+        context: FfxContextHandle,
+        desc: FfxDispatchDesc,
+    },
+    FfxDestroy(FfxContextHandle),
+    ApuCreateHeap {
+        initial_size: u32,
+        maximum_size: u32,
+    },
+    ApuAlloc {
+        size: u32,
+        alignment: u32,
+        flags: u32,
+    },
+    ApuFree {
+        virtual_addr: u64,
+    },
+    XApuEnqueue {
+        handle: XApuConnectionHandle,
+        command: XApuCommand,
+    },
+    XDspConnect {
+        max_streams: u32,
+    },
+    BinkOpen(BinkOpenOptions),
+    BinkHandle(BinkHandle),
 }
 
 /// Typed return value emitted by `HleDispatchTable::dispatch`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HleCallValue {
     Unit,
+    Bool(bool),
     U64(u64),
     U32(u32),
     DeviceType(XSystemDeviceType),
@@ -1077,6 +1155,22 @@ pub enum HleCallValue {
     DStorageFactory(DStorageFactoryHandle),
     DStorageQueue(DStorageQueueHandle),
     DStorageStatus(DStorageQueueStatus),
+    BvhBuilder(BvhBuilderHandle),
+    BvhPrebuild(BvhPrebuildInfo),
+    OptionalFence(Option<FenceHandle>),
+    XgSwizzle(XgSwizzleMode),
+    XgLayout(XgComputerHandle, XgTextureLayout),
+    FfxContext(FfxContextHandle),
+    FfxQuery(FfxQueryResult),
+    ApuAlloc(ApuAllocation),
+    AcpHal(AcpHalHandle),
+    AcpShapePool(AcpShapeContextPool),
+    XApuConnection(XApuConnectionHandle),
+    XApuResult(Option<XApuResult>),
+    XDspConnection(XDspConnectionHandle),
+    Bink(BinkHandle),
+    BinkFrameBuffers(BinkFrameBuffersInfo),
+    BinkPlatform(BinkPlatformInfo),
 }
 
 /// Outcome returned by `HleDispatchTable::dispatch`.
@@ -1365,6 +1459,259 @@ impl HleDispatchTable {
             "QueryPerformanceCounter" => Ok(HleCallOutcome {
                 disposition: HleCallDisposition::Handled,
                 value: HleCallValue::U64(ctx.win32_query_performance_counter(recorder)),
+            }),
+            "GetRaytracingAccelerationStructurePrebuildInfo" => {
+                let HleCallArgs::BvhPrebuild { handle, inputs } = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "GetRaytracingAccelerationStructurePrebuildInfo requires HleCallArgs::BvhPrebuild",
+                    ));
+                };
+                let info = ctx
+                    .bvh_builder
+                    .get_prebuild_info(handle, inputs, recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::BvhPrebuild(info),
+                })
+            }
+            "BuildRaytracingAccelerationStructureBatched2X" => {
+                let HleCallArgs::BvhBuildBatched { handle, batches } = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "BuildRaytracingAccelerationStructureBatched2X requires HleCallArgs::BvhBuildBatched",
+                    ));
+                };
+                let fence = ctx
+                    .bvh_builder
+                    .build_batched_2x(handle, &batches, rhi_device, recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::OptionalFence(fence),
+                })
+            }
+            "CopyRaytracingAccelerationStructure" => {
+                let HleCallArgs::BvhCopy {
+                    handle,
+                    dst_gpu_va,
+                    src_gpu_va,
+                    mode,
+                } = args
+                else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "CopyRaytracingAccelerationStructure requires HleCallArgs::BvhCopy",
+                    ));
+                };
+                let bytes = ctx
+                    .bvh_builder
+                    .copy_acceleration_structure(handle, dst_gpu_va, src_gpu_va, mode, recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::U64(bytes),
+                })
+            }
+            "XGSuggestSwizzleMode" => {
+                let HleCallArgs::XgTexture(desc) = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "XGSuggestSwizzleMode requires HleCallArgs::XgTexture",
+                    ));
+                };
+                let mode = ctx.xg_layout.suggest_swizzle_mode(&desc, recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::XgSwizzle(mode),
+                })
+            }
+            "XGCreateTextureComputer" => {
+                let HleCallArgs::XgTexture(desc) = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "XGCreateTextureComputer requires HleCallArgs::XgTexture",
+                    ));
+                };
+                let (h, layout) = ctx.xg_layout.create_texture_computer(&desc, recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::XgLayout(h, layout),
+                })
+            }
+            "ffxCreateContext" => {
+                let HleCallArgs::FfxCreate(desc) = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "ffxCreateContext requires HleCallArgs::FfxCreate",
+                    ));
+                };
+                let h = ctx.fidelityfx.create_context(desc, recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::FfxContext(h),
+                })
+            }
+            "ffxQuery" => {
+                let HleCallArgs::FfxQuery { context, request } = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "ffxQuery requires HleCallArgs::FfxQuery",
+                    ));
+                };
+                let res = ctx.fidelityfx.query(context, request, recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::FfxQuery(res),
+                })
+            }
+            "ffxDispatch" => {
+                let HleCallArgs::FfxDispatch { context, desc } = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "ffxDispatch requires HleCallArgs::FfxDispatch",
+                    ));
+                };
+                let n = ctx.fidelityfx.dispatch(context, &desc, recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::U64(n),
+                })
+            }
+            "ffxDestroyContext" => {
+                let HleCallArgs::FfxDestroy(context) = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "ffxDestroyContext requires HleCallArgs::FfxDestroy",
+                    ));
+                };
+                ctx.fidelityfx.destroy_context(context, recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Unit,
+                })
+            }
+            "ApuCreateHeap" => {
+                let HleCallArgs::ApuCreateHeap {
+                    initial_size,
+                    maximum_size,
+                } = args
+                else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "ApuCreateHeap requires HleCallArgs::ApuCreateHeap",
+                    ));
+                };
+                ctx.audio_apu
+                    .apu_create_heap(initial_size, maximum_size, recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Unit,
+                })
+            }
+            "ApuAlloc" => {
+                let HleCallArgs::ApuAlloc {
+                    size,
+                    alignment,
+                    flags,
+                } = args
+                else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "ApuAlloc requires HleCallArgs::ApuAlloc",
+                    ));
+                };
+                let alloc = ctx.audio_apu.apu_alloc(size, alignment, flags, recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::ApuAlloc(alloc),
+                })
+            }
+            "ApuFree" => {
+                let HleCallArgs::ApuFree { virtual_addr } = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "ApuFree requires HleCallArgs::ApuFree",
+                    ));
+                };
+                ctx.audio_apu.apu_free(virtual_addr, recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Unit,
+                })
+            }
+            "AcpHalCreate" => Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::AcpHal(ctx.audio_apu.acp_hal_create(recorder)),
+            }),
+            "XApuConnect" => Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::XApuConnection(ctx.audio_apu.xapu_connect(recorder)),
+            }),
+            "XDspConnectWithMaximumStreamLimit" => {
+                let HleCallArgs::XDspConnect { max_streams } = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "XDspConnectWithMaximumStreamLimit requires HleCallArgs::XDspConnect",
+                    ));
+                };
+                let h = ctx.audio_apu.xdsp_connect(max_streams, recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::XDspConnection(h),
+                })
+            }
+            "BinkOpen" | "BinkOpenWithOptions" => {
+                let opts = match args {
+                    HleCallArgs::BinkOpen(o) => o,
+                    _ => BinkOpenOptions::default(),
+                };
+                let h = ctx.video_bridge.open_with_options(opts, recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Bink(h),
+                })
+            }
+            "BinkDoFrame" => {
+                let HleCallArgs::BinkHandle(h) = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "BinkDoFrame requires HleCallArgs::BinkHandle",
+                    ));
+                };
+                ctx.video_bridge.do_frame(h, recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Unit,
+                })
+            }
+            "BinkNextFrame" => {
+                let HleCallArgs::BinkHandle(h) = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "BinkNextFrame requires HleCallArgs::BinkHandle",
+                    ));
+                };
+                let frame = ctx.video_bridge.next_frame(h, recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::U32(frame),
+                })
+            }
+            "BinkClose" => {
+                let HleCallArgs::BinkHandle(h) = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "BinkClose requires HleCallArgs::BinkHandle",
+                    ));
+                };
+                ctx.video_bridge.close(h, recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Unit,
+                })
+            }
+            "BinkGetPlatformInfo" => Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::BinkPlatform(ctx.video_bridge.get_platform_info(recorder)),
             }),
             _ => {
                 let sym = ImportSymbol::ByName {

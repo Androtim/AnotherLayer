@@ -9,18 +9,18 @@ use rexs_rhi::{
     build_oracle_clear_color, build_oracle_gradient_triangle, compute_ssim_rgba8, diff_rgba8,
     downscale_rgba8_box_4x, encode_png_rgba8, enumerate_d3d12_adapters, enumerate_vulkan_adapters,
     execute_rdna2_4k_rtoff, execute_rdna2_4k_rton, execute_rdna2_compute_alu,
-    execute_rdna2_rayquery_triangle, probe_display_capabilities, probe_host_wsi,
-    AdaptiveBudgetConfig, AdaptiveVramController, AllocatorConfig, CommandQueueDesc,
-    CommandQueueKind, D3D12Device, ExternalVulkanPressure, GpuResourceAllocator, GraphicsDevice,
-    MemoryGrowthWatchdog, MemorySample, Parity4kRunResult, PresentMode, PressureLevel,
-    ReferenceRhiDevice, SwapchainBridge, SwapchainColorFormat, SwapchainConfig, SwapchainState,
-    VendorDriverProfile, VulkanDevice, VulkanPlacedBlock, VulkanStreamingConfig,
+    execute_rdna2_expanded_tex_branch, execute_rdna2_rayquery_triangle, probe_display_capabilities,
+    probe_host_wsi, AdaptiveBudgetConfig, AdaptiveVramController, AllocatorConfig,
+    CommandQueueDesc, CommandQueueKind, D3D12Device, ExternalVulkanPressure, GpuResourceAllocator,
+    GraphicsDevice, MemoryGrowthWatchdog, MemorySample, Parity4kRunResult, PresentMode,
+    PressureLevel, ReferenceRhiDevice, SwapchainBridge, SwapchainColorFormat, SwapchainConfig,
+    SwapchainState, VendorDriverProfile, VulkanDevice, VulkanPlacedBlock, VulkanStreamingConfig,
     VulkanStreamingEngine, WatchdogConfig, WatchdogVerdict, DEFAULT_REUSE_CACHE_CEILING_BYTES,
     M4_4K_HEIGHT, M4_4K_WIDTH, ORACLE_TARGET_SIZE,
 };
 use rexs_shader::{
     compile_m4_4k_rtoff_shader, compile_m4_4k_rton_shader, compile_m4_compute_alu_shader,
-    compile_m4_rayquery_shader, WaveTarget,
+    compile_m4_expanded_tex_branch_shader, compile_m4_rayquery_shader, WaveTarget,
 };
 use std::collections::BTreeMap;
 use std::env;
@@ -35,6 +35,7 @@ enum ProbeMode {
     M2Bringup,
     M3Pressure,
     M4RayQuery,
+    M4ShaderExpanded,
     M4Parity4k,
     M5Soak,
 }
@@ -44,6 +45,7 @@ fn default_trace_path(mode: ProbeMode) -> PathBuf {
         ProbeMode::M2Bringup => "progress/traces/m2-live-gpu-bringup.json",
         ProbeMode::M3Pressure => "progress/traces/m3-live-vram-pressure.json",
         ProbeMode::M4RayQuery => "progress/traces/m4-shader-rayquery-hardware.json",
+        ProbeMode::M4ShaderExpanded => "progress/traces/m4-shader-expanded-hardware.json",
         ProbeMode::M4Parity4k => "progress/traces/m4-4k-parity-hardware.json",
         ProbeMode::M5Soak => "progress/traces/m5-soak-abba-hardware.json",
     };
@@ -97,6 +99,10 @@ fn main() -> ExitCode {
                 mode = ProbeMode::M4RayQuery;
                 i += 1;
             }
+            "--m4-shader-expanded" => {
+                mode = ProbeMode::M4ShaderExpanded;
+                i += 1;
+            }
             "--m4-4k-parity" => {
                 mode = ProbeMode::M4Parity4k;
                 i += 1;
@@ -115,7 +121,7 @@ fn main() -> ExitCode {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: rexs-gpu-probe [--m3-pressure | --m4-rayquery | --m4-4k-parity | --m5-soak] [--capture-dir <dir>] [--out <path>]"
+                    "Usage: rexs-gpu-probe [--m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-4k-parity | --m5-soak] [--capture-dir <dir>] [--out <path>]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -130,6 +136,7 @@ fn main() -> ExitCode {
     match mode {
         ProbeMode::M3Pressure => return run_m3_pressure_soak(out_path),
         ProbeMode::M4RayQuery => return run_m4_rayquery_probe(out_path),
+        ProbeMode::M4ShaderExpanded => return run_m4_shader_expanded_probe(out_path),
         ProbeMode::M4Parity4k => return run_m4_4k_parity_probe(out_path, capture_dir),
         ProbeMode::M5Soak => return run_m5_soak_and_abba_probe(out_path),
         ProbeMode::M2Bringup => {}
@@ -3123,6 +3130,325 @@ fn run_m5_soak_and_abba_probe(out_path: PathBuf) -> ExitCode {
         snap.rows_lost,
         watchdog_status.verdict,
         steady_baseline_slope_mib_per_min
+    );
+    ExitCode::SUCCESS
+}
+
+fn run_m4_shader_expanded_probe(out_path: PathBuf) -> ExitCode {
+    let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+        "m4-shader-expanded-hardware",
+        "ReXS",
+        "m4-expanded-live",
+        HostCpuFeatures {
+            sse4_2: true,
+            avx: true,
+            avx2: true,
+            xsave: true,
+            sse4a_supported: false,
+            clzero_supported: false,
+        },
+        false,
+        RunKind::LiveHardware,
+    ));
+
+    let vk_dev = match VulkanDevice::new_best_hardware(Some(&recorder)) {
+        Ok(dev) => dev,
+        Err(err) => {
+            eprintln!("VulkanDevice bring-up failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let d3d_dev = match D3D12Device::new_best_hardware(Some(&recorder)) {
+        Ok(dev) => dev,
+        Err(err) => {
+            eprintln!("D3D12Device bring-up failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let vk_budget = match vk_dev.query_memory_budget() {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("VK_EXT_memory_budget query failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let (d3d_budget_b, d3d_usage_b, _, _) =
+        d3d_dev.query_video_memory_details().unwrap_or((0, 0, 0, 0));
+
+    let mut alloc = GpuResourceAllocator::new(AllocatorConfig::default());
+    let mut ctrl = AdaptiveVramController::new(AdaptiveBudgetConfig::default())
+        .expect("default adaptive config valid");
+    let _ = alloc.update_adaptive_budget(&mut ctrl, &vk_budget, Some(&recorder));
+
+    let mut streaming = match VulkanStreamingEngine::new(
+        &vk_dev,
+        VulkanStreamingConfig::default(),
+        Some(&recorder),
+    ) {
+        Ok(eng) => eng,
+        Err(err) => {
+            eprintln!("VulkanStreamingEngine init failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let compiled = match compile_m4_expanded_tex_branch_shader(WaveTarget::Wave32, Some(&recorder))
+    {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("Expanded RDNA2 shader compilation failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    println!(
+        "[m4-expanded] compiled `{}` ({} RDNA2 insns -> {} SPIR-V 1.5 words, blocks={}, cfg_merges={}, image_samples={})",
+        compiled.name,
+        compiled.rdna2_instruction_count,
+        compiled.spirv.words.len(),
+        compiled.ir_module.blocks.len(),
+        compiled.ir_module.telemetry.cfg_merges_inserted,
+        compiled.ir_module.telemetry.image_sample_ops,
+    );
+
+    alloc.begin_frame();
+    let run_res = match execute_rdna2_expanded_tex_branch(
+        &vk_dev,
+        &mut streaming,
+        &mut alloc,
+        &compiled,
+        Some(&recorder),
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("Expanded RDNA2 shader GPU execution failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    println!(
+        "[m4-expanded] PASS `{}` 64x64 (32x32 4KiB-pooled tex, saved={} B) then={} else={} SSIM={:.6} diff_px={}/4096 max_ch_diff={} ({} us) fnv1a={}",
+        vk_dev.adapter_info().device_name,
+        run_res.small_tex_saved_alignment_bytes,
+        run_res.then_branch_pixels,
+        run_res.else_branch_pixels,
+        run_res.ssim,
+        run_res.diff_pixels,
+        run_res.max_channel_diff,
+        run_res.exec_time_us,
+        run_res.fnv1a_64_hex
+    );
+
+    if run_res.diff_pixels != 0 || (run_res.ssim - 1.0).abs() > 1e-6 {
+        eprintln!(
+            "FAIL: expanded shader pixel mismatch: diff_pixels={} ssim={:.6}",
+            run_res.diff_pixels, run_res.ssim
+        );
+        return ExitCode::FAILURE;
+    }
+
+    drop(streaming);
+
+    let snap = recorder.snapshot(64);
+    assert!(
+        snap.is_lossless(),
+        "FlightRecorder must have rows_lost == 0"
+    );
+
+    let base_json = snap.to_summary_json();
+    let without_brace = base_json
+        .trim_end()
+        .strip_suffix('}')
+        .expect("TelemetrySnapshot ends with brace")
+        .trim_end();
+
+    let vk_info = vk_dev.adapter_info();
+    let d3d_info = d3d_dev.adapter_info();
+    let d3d_caps = d3d_dev.capabilities().d3d12.expect("d3d12 caps");
+
+    let mut full_json = String::with_capacity(base_json.len() + 3072);
+    full_json.push_str(without_brace);
+    full_json.push_str(",\n");
+    full_json.push_str("  \"m4_shader_expanded\": {\n");
+    let _ = writeln!(full_json, "    \"wave_target\": \"wave32\",");
+    let _ = writeln!(
+        full_json,
+        "    \"rdna2_instructions\": {},",
+        compiled.rdna2_instruction_count
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"spirv_words\": {},",
+        compiled.spirv.words.len()
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"ir_blocks\": {},",
+        compiled.ir_module.blocks.len()
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"cfg_merges_inserted\": {},",
+        compiled.ir_module.telemetry.cfg_merges_inserted
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"selection_merge_count\": {},",
+        compiled.spirv.validation.selection_merge_count
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"image_sample_ops\": {},",
+        compiled.ir_module.telemetry.image_sample_ops
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"wqm_ops_lowered\": {},",
+        compiled.ir_module.telemetry.wqm_ops_lowered
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"resolution\": \"{}x{}\",",
+        run_res.width, run_res.height
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"texture_resolution\": \"{}x{}\",",
+        run_res.texture_width, run_res.texture_height
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"then_branch_pixels\": {},",
+        run_res.then_branch_pixels
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"else_branch_pixels\": {},",
+        run_res.else_branch_pixels
+    );
+    let _ = writeln!(full_json, "    \"ssim\": {:.6},", run_res.ssim);
+    let _ = writeln!(full_json, "    \"diff_pixels\": {},", run_res.diff_pixels);
+    let _ = writeln!(
+        full_json,
+        "    \"max_channel_diff\": {},",
+        run_res.max_channel_diff
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"gpu_fnv1a_64\": \"{}\",",
+        run_res.fnv1a_64_hex
+    );
+    let _ = writeln!(full_json, "    \"gpu_sha256\": \"{}\",", run_res.sha256_hex);
+    let _ = writeln!(
+        full_json,
+        "    \"ref_fnv1a_64\": \"{}\",",
+        run_res.ref_fnv1a_64_hex
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"ref_sha256\": \"{}\",",
+        run_res.ref_sha256_hex
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"small_tex_aligned_bytes\": {},",
+        run_res.small_tex_aligned_bytes
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"small_tex_saved_alignment_bytes\": {},",
+        run_res.small_tex_saved_alignment_bytes
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"observed_vendor_alignment_bytes\": {},",
+        run_res.observed_vendor_alignment_bytes
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"effective_small_tex_alignment_bytes\": {},",
+        run_res.effective_small_tex_alignment_bytes
+    );
+    let _ = writeln!(full_json, "    \"exec_time_us\": {}", run_res.exec_time_us);
+    full_json.push_str("  },\n");
+
+    full_json.push_str("  \"hardware_probe\": {\n");
+    full_json.push_str("    \"vulkan\": {\n");
+    let _ = writeln!(
+        full_json,
+        "      \"device_name\": \"{}\",",
+        escape_json(&vk_info.device_name)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"vendor_id\": \"0x{:04x}\",",
+        vk_info.vendor_id
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"device_id\": \"0x{:04x}\",",
+        vk_info.device_id
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"api_version\": \"{}\",",
+        vk_info.api_version_string()
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"luid_hex\": \"{}\",",
+        format_luid_hex(&vk_info.adapter_luid)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"memory_budget_bytes\": {}",
+        vk_budget.budget_bytes
+    );
+    full_json.push_str("    },\n");
+    full_json.push_str("    \"d3d12\": {\n");
+    let _ = writeln!(
+        full_json,
+        "      \"device_name\": \"{}\",",
+        escape_json(&d3d_info.description)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"luid_hex\": \"{}\",",
+        format_luid_hex(&d3d_dev.capabilities().adapter_luid)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"shader_model\": \"{}.{}\",",
+        d3d_caps.shader_model_major, d3d_caps.shader_model_minor
+    );
+    let _ = writeln!(full_json, "      \"dxr_tier\": {},", d3d_caps.dxr_tier);
+    let _ = writeln!(
+        full_json,
+        "      \"memory_budget_bytes\": {},",
+        d3d_budget_b
+    );
+    let _ = writeln!(full_json, "      \"memory_used_bytes\": {}", d3d_usage_b);
+    full_json.push_str("    }\n");
+    full_json.push_str("  }\n");
+    full_json.push_str("}\n");
+
+    if let Some(parent) = out_path.parent() {
+        if let Err(err) = fs::create_dir_all(parent) {
+            eprintln!("Failed to create trace directory: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Err(err) = fs::write(&out_path, &full_json) {
+        eprintln!("Failed to write {}: {err}", out_path.display());
+        return ExitCode::FAILURE;
+    }
+
+    println!(
+        "[trace] wrote M4 expanded shader hardware telemetry to {} (rows_lost={}, events={})",
+        out_path.display(),
+        snap.rows_lost,
+        snap.event_count
     );
     ExitCode::SUCCESS
 }

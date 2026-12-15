@@ -11,26 +11,31 @@ use crate::allocator::{GpuResourceAllocator, PlacedResourceHandle};
 use crate::oracle::{compute_ssim_rgba8, diff_rgba8, fnv1a_64, sha256_hex};
 use crate::vulkan::{
     device_proc, VkBuffer, VkBufferCreateInfo, VkBufferMemoryBarrier, VkCommandBuffer, VkDevice,
-    VkDeviceMemory, VkDeviceSize, VkFlags, VkMemoryAllocateInfo, VkMemoryRequirements, VkPipeline,
+    VkDeviceMemory, VkDeviceSize, VkFlags, VkImageMemoryBarrier, VkImageSubresourceRange,
+    VkImageView, VkImageViewCreateInfo, VkMemoryAllocateInfo, VkMemoryRequirements, VkPipeline,
     VkPipelineLayout, VkPipelineLayoutCreateInfo, VkPipelineShaderStageCreateInfo, VkResult,
     VkShaderModule, VkShaderModuleCreateInfo, VulkanDevice, VK_ACCESS_HOST_READ_BIT,
     VK_ACCESS_TRANSFER_WRITE_BIT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-    VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+    VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_FORMAT_R8G8B8A8_UNORM,
+    VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_VIEW_TYPE_2D,
     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
     VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_NULL_HANDLE,
-    VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_QUEUE_FAMILY_IGNORED,
-    VK_SHARING_MODE_EXCLUSIVE, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-    VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+    VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+    VK_QUEUE_FAMILY_IGNORED, VK_SHARING_MODE_EXCLUSIVE, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+    VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+    VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
     VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO_VAL,
     VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL,
     VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO_VAL, VK_SUCCESS, VK_WHOLE_SIZE,
 };
+use crate::vulkan_streaming::VulkanStreamingEngine;
 use crate::GraphicsDevice;
 use rexs_core::{
     ErrorKind, FlightRecorder, RexsError, SubsystemDomain, TelemetryMemoryClass, TelemetryValue,
 };
 use rexs_shader::{
-    reference_4k_rtoff_rgba8, reference_4k_rton_rgba8, reference_compute_alu_f32,
+    build_expanded_test_texture_rgba8, reference_4k_rtoff_rgba8, reference_4k_rton_rgba8,
+    reference_compute_alu_f32, reference_expanded_tex_branch_rgba8,
     reference_rayquery_triangle_rgba8, CompiledRdna2Shader, M4_4K_RT_TRIANGLE_VERTICES,
     M4_TRIANGLE_VERTICES,
 };
@@ -45,8 +50,10 @@ type VkDescriptorSetLayout = u64;
 type VkDescriptorPool = u64;
 type VkDescriptorSet = u64;
 type VkQueryPool = u64;
+type VkSampler = u64;
 
 const VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO: u32 = 11;
+const VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO: u32 = 31;
 const VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO: u32 = 29;
 const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO: u32 = 32;
 const VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO: u32 = 33;
@@ -69,8 +76,14 @@ const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR: u32 = 1_000
 
 const VK_FORMAT_R32G32B32_SFLOAT: u32 = 106;
 const VK_INDEX_TYPE_NONE_KHR: u32 = 1_000_165_000;
+const VK_DESCRIPTOR_TYPE_SAMPLER: u32 = 0;
+const VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: u32 = 2;
 const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: u32 = 7;
 const VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: u32 = 1_000_150_000;
+const VK_FILTER_NEAREST: u32 = 0;
+const VK_SAMPLER_MIPMAP_MODE_NEAREST: u32 = 0;
+const VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE: u32 = 2;
+const VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: u32 = 5;
 const VK_SHADER_STAGE_COMPUTE_BIT: VkFlags = 0x0000_0020;
 const VK_PIPELINE_BIND_POINT_COMPUTE: u32 = 1;
 
@@ -178,6 +191,35 @@ struct VkDescriptorBufferInfo {
 }
 
 #[repr(C)]
+struct VkDescriptorImageInfo {
+    sampler: VkSampler,
+    image_view: VkImageView,
+    image_layout: u32,
+}
+
+#[repr(C)]
+struct VkSamplerCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: VkFlags,
+    mag_filter: u32,
+    min_filter: u32,
+    mipmap_mode: u32,
+    address_mode_u: u32,
+    address_mode_v: u32,
+    address_mode_w: u32,
+    mip_lod_bias: f32,
+    anisotropy_enable: u32,
+    max_anisotropy: f32,
+    compare_enable: u32,
+    compare_op: u32,
+    min_lod: f32,
+    max_lod: f32,
+    border_color: u32,
+    unnormalized_coordinates: u32,
+}
+
+#[repr(C)]
 struct VkWriteDescriptorSet {
     s_type: u32,
     p_next: *const c_void,
@@ -186,7 +228,7 @@ struct VkWriteDescriptorSet {
     dst_array_element: u32,
     descriptor_count: u32,
     descriptor_type: u32,
-    p_image_info: *const c_void,
+    p_image_info: *const VkDescriptorImageInfo,
     p_buffer_info: *const VkDescriptorBufferInfo,
     p_texel_buffer_view: *const u64,
 }
@@ -209,6 +251,14 @@ struct VkComputePipelineCreateInfo {
     base_pipeline_handle: VkPipeline,
     base_pipeline_index: i32,
 }
+
+type FnCreateSampler = unsafe extern "system" fn(
+    VkDevice,
+    *const VkSamplerCreateInfo,
+    *const c_void,
+    *mut VkSampler,
+) -> VkResult;
+type FnDestroySampler = unsafe extern "system" fn(VkDevice, VkSampler, *const c_void);
 
 #[repr(C)]
 struct VkQueryPoolCreateInfo {
@@ -3374,5 +3424,564 @@ pub fn execute_rdna2_4k_rton(
         vram_used_before_bytes: before_budget.used_bytes,
         vram_used_peak_bytes,
         vram_budget_bytes: before_budget.budget_bytes,
+    })
+}
+
+/// Result of executing the expanded RDNA2 shader (structured `if/else` branching +
+/// `IMAGE_SAMPLE_LZ` sampling a `DeviceLocal` 4 KiB-pooled RGBA8 texture) on live hardware.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExpandedTexBranchRunResult {
+    pub width: u32,
+    pub height: u32,
+    pub texture_width: u32,
+    pub texture_height: u32,
+    pub then_branch_pixels: usize,
+    pub else_branch_pixels: usize,
+    pub ssim: f64,
+    pub diff_pixels: usize,
+    pub max_channel_diff: u8,
+    pub fnv1a_64_hex: String,
+    pub sha256_hex: String,
+    pub ref_fnv1a_64_hex: String,
+    pub ref_sha256_hex: String,
+    pub small_tex_aligned_bytes: u64,
+    pub small_tex_saved_alignment_bytes: u64,
+    pub observed_vendor_alignment_bytes: u64,
+    pub effective_small_tex_alignment_bytes: u64,
+    pub exec_time_us: u64,
+}
+
+/// Executes the expanded RDNA2 shader (`IMAGE_SAMPLE_LZ` -> `OpImageSampleExplicitLod` +
+/// structured `if/else` with `OpSelectionMerge` & `OpPhi`) sampling a real `DeviceLocal`
+/// 4 KiB-pooled RGBA8 texture on physical Vulkan hardware and verifies 100% pixel-exact parity.
+pub fn execute_rdna2_expanded_tex_branch(
+    vk_dev: &VulkanDevice,
+    streaming: &mut VulkanStreamingEngine<'_>,
+    allocator: &mut GpuResourceAllocator,
+    compiled: &CompiledRdna2Shader,
+    recorder: Option<&FlightRecorder>,
+) -> Result<ExpandedTexBranchRunResult, RexsError> {
+    let start = Instant::now();
+    let rt_fns = unsafe { RtDeviceFns::load(vk_dev)? };
+    let gdpa = vk_dev.instance_fns().get_device_proc_addr;
+    let dfns = vk_dev.device_fns();
+    let dev = vk_dev.vk_device();
+    let create_sampler: FnCreateSampler = unsafe { device_proc(gdpa, dev, b"vkCreateSampler\0")? };
+    let destroy_sampler: FnDestroySampler =
+        unsafe { device_proc(gdpa, dev, b"vkDestroySampler\0")? };
+
+    let tex_w = 32u32;
+    let tex_h = 32u32;
+    let tex_rgba = build_expanded_test_texture_rgba8(tex_w, tex_h);
+    let (small_tex, upload_fence) =
+        streaming.alloc_and_upload_small_texture(tex_w, tex_h, &tex_rgba, recorder)?;
+    streaming.wait_fence(upload_fence)?;
+    let stream_stats = streaming.stats();
+
+    let width = 64u32;
+    let height = 64u32;
+    let fb_bytes = u64::from(width) * u64::from(height) * 4;
+
+    let gpu_placed =
+        allocator.alloc_placed(TelemetryMemoryClass::DeviceLocal, fb_bytes, 4096, recorder)?;
+    let rb_handle = allocator.alloc_readback_buffer(fb_bytes, recorder)?;
+
+    let (out_buf, out_mem) = vk_dev.create_buffer_with_memory(
+        fb_bytes,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+    )?;
+    let (rb_buf, rb_mem) = vk_dev.create_buffer_with_memory(
+        fb_bytes,
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+            | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+            | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+    )?;
+
+    let mut image_view: VkImageView = VK_NULL_HANDLE;
+    let mut sampler: VkSampler = VK_NULL_HANDLE;
+    let mut shader_mod: VkShaderModule = VK_NULL_HANDLE;
+    let mut set_layout: VkDescriptorSetLayout = VK_NULL_HANDLE;
+    let mut pipe_layout: VkPipelineLayout = VK_NULL_HANDLE;
+    let mut desc_pool: VkDescriptorPool = VK_NULL_HANDLE;
+    let mut pipeline: VkPipeline = VK_NULL_HANDLE;
+
+    let exec_res = (|| -> Result<Vec<u8>, RexsError> {
+        let iv_info = VkImageViewCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            image: small_tex.image,
+            view_type: VK_IMAGE_VIEW_TYPE_2D,
+            format: VK_FORMAT_R8G8B8A8_UNORM,
+            components: [0, 0, 0, 0],
+            subresource_range: VkImageSubresourceRange {
+                aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+        };
+        let res = unsafe { (dfns.create_image_view)(dev, &iv_info, ptr::null(), &mut image_view) };
+        if res != VK_SUCCESS {
+            return Err(RexsError::new(
+                ErrorKind::BackendFailure,
+                "rhi::vulkan_rt",
+                format!("vkCreateImageView(expanded) failed: {res}"),
+            ));
+        }
+
+        let samp_info = VkSamplerCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            mag_filter: VK_FILTER_NEAREST,
+            min_filter: VK_FILTER_NEAREST,
+            mipmap_mode: VK_SAMPLER_MIPMAP_MODE_NEAREST,
+            address_mode_u: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            address_mode_v: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            address_mode_w: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            mip_lod_bias: 0.0,
+            anisotropy_enable: 0,
+            max_anisotropy: 1.0,
+            compare_enable: 0,
+            compare_op: 0,
+            min_lod: 0.0,
+            max_lod: 0.0,
+            border_color: 0,
+            unnormalized_coordinates: 0,
+        };
+        let res = unsafe { create_sampler(dev, &samp_info, ptr::null(), &mut sampler) };
+        if res != VK_SUCCESS {
+            return Err(RexsError::new(
+                ErrorKind::BackendFailure,
+                "rhi::vulkan_rt",
+                format!("vkCreateSampler(expanded) failed: {res}"),
+            ));
+        }
+
+        let mod_info = VkShaderModuleCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO_VAL,
+            p_next: ptr::null(),
+            flags: 0,
+            code_size: compiled.spirv.words.len() * 4,
+            p_code: compiled.spirv.words.as_ptr(),
+        };
+        let res =
+            unsafe { (dfns.create_shader_module)(dev, &mod_info, ptr::null(), &mut shader_mod) };
+        if res != VK_SUCCESS {
+            return Err(RexsError::new(
+                ErrorKind::BackendFailure,
+                "rhi::vulkan_rt",
+                format!("vkCreateShaderModule(expanded) failed: {res}"),
+            ));
+        }
+
+        let bindings = [
+            VkDescriptorSetLayoutBinding {
+                binding: 0,
+                descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                p_immutable_samplers: ptr::null(),
+            },
+            VkDescriptorSetLayoutBinding {
+                binding: 1,
+                descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLER,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                p_immutable_samplers: ptr::null(),
+            },
+            VkDescriptorSetLayoutBinding {
+                binding: 2,
+                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                p_immutable_samplers: ptr::null(),
+            },
+        ];
+        let dsl_info = VkDescriptorSetLayoutCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            binding_count: 3,
+            p_bindings: bindings.as_ptr(),
+        };
+        let res = unsafe {
+            (rt_fns.create_descriptor_set_layout)(dev, &dsl_info, ptr::null(), &mut set_layout)
+        };
+        if res != VK_SUCCESS {
+            return Err(RexsError::new(
+                ErrorKind::BackendFailure,
+                "rhi::vulkan_rt",
+                format!("vkCreateDescriptorSetLayout(expanded) failed: {res}"),
+            ));
+        }
+
+        let pl_info = VkPipelineLayoutCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO_VAL,
+            p_next: ptr::null(),
+            flags: 0,
+            set_layout_count: 1,
+            p_set_layouts: &set_layout,
+            push_constant_range_count: 0,
+            p_push_constant_ranges: ptr::null(),
+        };
+        let res =
+            unsafe { (dfns.create_pipeline_layout)(dev, &pl_info, ptr::null(), &mut pipe_layout) };
+        if res != VK_SUCCESS {
+            return Err(RexsError::new(
+                ErrorKind::BackendFailure,
+                "rhi::vulkan_rt",
+                format!("vkCreatePipelineLayout(expanded) failed: {res}"),
+            ));
+        }
+
+        let pool_sizes = [
+            VkDescriptorPoolSize {
+                ty: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                descriptor_count: 1,
+            },
+            VkDescriptorPoolSize {
+                ty: VK_DESCRIPTOR_TYPE_SAMPLER,
+                descriptor_count: 1,
+            },
+            VkDescriptorPoolSize {
+                ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptor_count: 1,
+            },
+        ];
+        let dp_info = VkDescriptorPoolCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            max_sets: 1,
+            pool_size_count: 3,
+            p_pool_sizes: pool_sizes.as_ptr(),
+        };
+        let res =
+            unsafe { (rt_fns.create_descriptor_pool)(dev, &dp_info, ptr::null(), &mut desc_pool) };
+        if res != VK_SUCCESS {
+            return Err(RexsError::new(
+                ErrorKind::BackendFailure,
+                "rhi::vulkan_rt",
+                format!("vkCreateDescriptorPool(expanded) failed: {res}"),
+            ));
+        }
+
+        let alloc_ds = VkDescriptorSetAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            p_next: ptr::null(),
+            descriptor_pool: desc_pool,
+            descriptor_set_count: 1,
+            p_set_layouts: &set_layout,
+        };
+        let mut desc_set: VkDescriptorSet = VK_NULL_HANDLE;
+        let res = unsafe { (rt_fns.allocate_descriptor_sets)(dev, &alloc_ds, &mut desc_set) };
+        if res != VK_SUCCESS {
+            return Err(RexsError::new(
+                ErrorKind::BackendFailure,
+                "rhi::vulkan_rt",
+                format!("vkAllocateDescriptorSets(expanded) failed: {res}"),
+            ));
+        }
+
+        let img_info = VkDescriptorImageInfo {
+            sampler: 0,
+            image_view,
+            image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        };
+        let samp_desc_info = VkDescriptorImageInfo {
+            sampler,
+            image_view: 0,
+            image_layout: 0,
+        };
+        let buf_out_info = VkDescriptorBufferInfo {
+            buffer: out_buf,
+            offset: 0,
+            range: VK_WHOLE_SIZE,
+        };
+        let writes = [
+            VkWriteDescriptorSet {
+                s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                p_next: ptr::null(),
+                dst_set: desc_set,
+                dst_binding: 0,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                p_image_info: &img_info,
+                p_buffer_info: ptr::null(),
+                p_texel_buffer_view: ptr::null(),
+            },
+            VkWriteDescriptorSet {
+                s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                p_next: ptr::null(),
+                dst_set: desc_set,
+                dst_binding: 1,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLER,
+                p_image_info: &samp_desc_info,
+                p_buffer_info: ptr::null(),
+                p_texel_buffer_view: ptr::null(),
+            },
+            VkWriteDescriptorSet {
+                s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                p_next: ptr::null(),
+                dst_set: desc_set,
+                dst_binding: 2,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                p_image_info: ptr::null(),
+                p_buffer_info: &buf_out_info,
+                p_texel_buffer_view: ptr::null(),
+            },
+        ];
+        unsafe { (rt_fns.update_descriptor_sets)(dev, 3, writes.as_ptr(), 0, ptr::null()) };
+
+        let entry = b"main\0";
+        let cp_info = VkComputePipelineCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            stage: VkPipelineShaderStageCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL,
+                p_next: ptr::null(),
+                flags: 0,
+                stage: VK_SHADER_STAGE_COMPUTE_BIT,
+                module: shader_mod,
+                p_name: entry.as_ptr(),
+                p_specialization_info: ptr::null(),
+            },
+            layout: pipe_layout,
+            base_pipeline_handle: VK_NULL_HANDLE,
+            base_pipeline_index: -1,
+        };
+        let res = unsafe {
+            (rt_fns.create_compute_pipelines)(
+                dev,
+                VK_NULL_HANDLE,
+                1,
+                &cp_info,
+                ptr::null(),
+                &mut pipeline,
+            )
+        };
+        if res != VK_SUCCESS {
+            return Err(RexsError::new(
+                ErrorKind::BackendFailure,
+                "rhi::vulkan_rt",
+                format!("vkCreateComputePipelines(expanded) failed: {res}"),
+            ));
+        }
+
+        let cmd = vk_dev.alloc_and_begin_cmd()?;
+        let tex_barrier = VkImageMemoryBarrier {
+            s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            p_next: ptr::null(),
+            src_access_mask: 0,
+            dst_access_mask: VK_ACCESS_SHADER_READ_BIT,
+            old_layout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            new_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+            dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+            image: small_tex.image,
+            subresource_range: VkImageSubresourceRange {
+                aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+        };
+        unsafe {
+            (dfns.cmd_pipeline_barrier)(
+                cmd,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                1,
+                &tex_barrier,
+            );
+            (dfns.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+            (rt_fns.cmd_bind_descriptor_sets)(
+                cmd,
+                VK_PIPELINE_BIND_POINT_COMPUTE,
+                pipe_layout,
+                0,
+                1,
+                &desc_set,
+                0,
+                ptr::null(),
+            );
+            (rt_fns.cmd_dispatch)(cmd, width / 8, height / 8, 1);
+
+            let b_out = VkBufferMemoryBarrier {
+                s_type: VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                p_next: ptr::null(),
+                src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
+                dst_access_mask: VK_ACCESS_TRANSFER_READ_BIT,
+                src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                buffer: out_buf,
+                offset: 0,
+                size: VK_WHOLE_SIZE,
+            };
+            (dfns.cmd_pipeline_barrier)(
+                cmd,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0,
+                0,
+                ptr::null(),
+                1,
+                &b_out,
+                0,
+                ptr::null(),
+            );
+            (dfns.cmd_copy_buffer)(cmd, out_buf, rb_buf, 1, &[0, 0, fb_bytes]);
+            let b_rb = VkBufferMemoryBarrier {
+                s_type: VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                p_next: ptr::null(),
+                src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                dst_access_mask: VK_ACCESS_HOST_READ_BIT,
+                src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                buffer: rb_buf,
+                offset: 0,
+                size: VK_WHOLE_SIZE,
+            };
+            (dfns.cmd_pipeline_barrier)(
+                cmd,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_HOST_BIT,
+                0,
+                0,
+                ptr::null(),
+                1,
+                &b_rb,
+                0,
+                ptr::null(),
+            );
+        }
+
+        allocator.submit_readback(&gpu_placed, &rb_handle, fb_bytes, recorder)?;
+        let sub_res = vk_dev.submit_and_wait(cmd);
+        unsafe { (dfns.free_command_buffers)(dev, vk_dev.command_pool(), 1, &cmd) };
+        sub_res?;
+
+        unsafe { readback_host_buffer(vk_dev, rb_mem, fb_bytes as usize) }
+    })();
+
+    unsafe {
+        if pipeline != VK_NULL_HANDLE {
+            (dfns.destroy_pipeline)(dev, pipeline, ptr::null());
+        }
+        if desc_pool != VK_NULL_HANDLE {
+            (rt_fns.destroy_descriptor_pool)(dev, desc_pool, ptr::null());
+        }
+        if pipe_layout != VK_NULL_HANDLE {
+            (dfns.destroy_pipeline_layout)(dev, pipe_layout, ptr::null());
+        }
+        if set_layout != VK_NULL_HANDLE {
+            (rt_fns.destroy_descriptor_set_layout)(dev, set_layout, ptr::null());
+        }
+        if shader_mod != VK_NULL_HANDLE {
+            (dfns.destroy_shader_module)(dev, shader_mod, ptr::null());
+        }
+        if sampler != VK_NULL_HANDLE {
+            destroy_sampler(dev, sampler, ptr::null());
+        }
+        if image_view != VK_NULL_HANDLE {
+            (dfns.destroy_image_view)(dev, image_view, ptr::null());
+        }
+        (dfns.destroy_buffer)(dev, rb_buf, ptr::null());
+        (dfns.free_memory)(dev, rb_mem, ptr::null());
+        (dfns.destroy_buffer)(dev, out_buf, ptr::null());
+        (dfns.free_memory)(dev, out_mem, ptr::null());
+    }
+    let _ = streaming.free_small_texture(small_tex.id, recorder);
+    let _ = allocator.free_dma_buffer(rb_handle.id, recorder);
+    let _ = allocator.release_placed(gpu_placed.id, 1, recorder);
+
+    let fb = exec_res?;
+    let (ref_fb, then_branch_pixels, else_branch_pixels) =
+        reference_expanded_tex_branch_rgba8(width, height, tex_w, tex_h, &tex_rgba);
+    let ssim = compute_ssim_rgba8(&fb, &ref_fb, width, height);
+    let (diff_pixels, max_channel_diff) = diff_rgba8(&fb, &ref_fb);
+    let fnv1a_64_hex = format!("0x{:016x}", fnv1a_64(&fb));
+    let sha256_hex_val = sha256_hex(&fb);
+    let ref_fnv1a_64_hex = format!("0x{:016x}", fnv1a_64(&ref_fb));
+    let ref_sha256_hex = sha256_hex(&ref_fb);
+    let exec_time_us = start.elapsed().as_micros().max(1) as u64;
+
+    if let Some(rec) = recorder {
+        rec.record_frame_sample(
+            (exec_time_us as f64 / 1000.0).max(0.05),
+            exec_time_us,
+            exec_time_us,
+            1,
+            0,
+        );
+        rec.record_visual_hash("vulkan_rdna2_expanded_tex_branch", 0, &fnv1a_64_hex);
+        let mut fields = BTreeMap::new();
+        fields.insert("ssim".to_owned(), TelemetryValue::F64(ssim));
+        fields.insert(
+            "diff_pixels".to_owned(),
+            TelemetryValue::U64(diff_pixels as u64),
+        );
+        fields.insert(
+            "small_tex_aligned_bytes".to_owned(),
+            TelemetryValue::U64(small_tex.aligned_bytes),
+        );
+        fields.insert(
+            "small_tex_saved_bytes".to_owned(),
+            TelemetryValue::U64(small_tex.saved_alignment_bytes),
+        );
+        fields.insert(
+            "fnv1a_64_hex".to_owned(),
+            TelemetryValue::Str(fnv1a_64_hex.clone()),
+        );
+        rec.emit_event(
+            SubsystemDomain::Rhi,
+            "vulkan.rdna2_expanded_tex_branch",
+            Some(exec_time_us),
+            format!(
+                "Live Vulkan RDNA2 IMAGE_SAMPLE + if/else (64x64): SSIM={ssim:.6} diff_px={diff_pixels} pooled_align={} B saved={} B fnv1a={fnv1a_64_hex}",
+                small_tex.aligned_bytes, small_tex.saved_alignment_bytes
+            ),
+            fields,
+        );
+    }
+
+    Ok(ExpandedTexBranchRunResult {
+        width,
+        height,
+        texture_width: tex_w,
+        texture_height: tex_h,
+        then_branch_pixels,
+        else_branch_pixels,
+        ssim,
+        diff_pixels,
+        max_channel_diff,
+        fnv1a_64_hex,
+        sha256_hex: sha256_hex_val,
+        ref_fnv1a_64_hex,
+        ref_sha256_hex,
+        small_tex_aligned_bytes: small_tex.aligned_bytes,
+        small_tex_saved_alignment_bytes: small_tex.saved_alignment_bytes,
+        observed_vendor_alignment_bytes: stream_stats.observed_vendor_alignment_bytes,
+        effective_small_tex_alignment_bytes: stream_stats.effective_small_tex_alignment_bytes,
+        exec_time_us,
     })
 }
