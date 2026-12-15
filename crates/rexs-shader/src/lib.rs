@@ -6,12 +6,17 @@
 //! - Stage de-merger, pre-CFG Wave64->Wave32/WWM lowering, inline RayQuery lowering, and CFG structurization (`passes`)
 //! - Spec-compliant SPIR-V 1.5 binary emitter & structural validator (`spirv`)
 
+pub mod async_pool;
 pub mod cache;
 pub mod ir;
 pub mod passes;
 pub mod rdna2;
 pub mod spirv;
 
+pub use async_pool::{
+    build_m6_shader_pool_corpus, AsyncShaderCompilerPool, AsyncShaderPoolStats, CompilePriority,
+    ShaderCompileRequest, ShaderSubmitOutcome,
+};
 pub use cache::{
     CachedShaderArtifact, LocalShaderCache, ShaderCacheKeyInput, ShaderCacheStats,
     DEFAULT_COMPILER_VERSION, SHADER_CACHE_MAGIC, SHADER_CACHE_VERSION,

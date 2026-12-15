@@ -25,6 +25,15 @@
 
   const RTX4060TI_RUNS = [
     {
+      id: "m6_shader_pool",
+      label: "M6 180-Frame Async Shader Pool & Crash Bundle",
+      quickLabel: "M6 Shader Pool",
+      quick: true,
+      stage: "Stage 7 (M6)",
+      path: "traces/m6-async-shader-pool-hardware.json",
+      desc: "180 continuous 1280x720 frames while 32 distinct RDNA2 shaders compile across 4 background worker threads (16 dedup hits, 10.55x RXSC warm reload, 22 live PSOs, p99=264 us, SSIM 0.999871, sanitized crash bundle).",
+    },
+    {
       id: "m6_async",
       label: "M6 120s Async Compute + Mip Streamer Endurance",
       quickLabel: "M6 120s Async",
@@ -484,6 +493,27 @@
     return rigs.find((r) => r.id === rigId) || rigs[0] || { id: rigId, label: rigId, os: "" };
   }
 
+  function getRtx4060TiRuns() {
+    const cfgRuns = getRigMeta("rig1-nvidia")?.test_runs;
+    if (!Array.isArray(cfgRuns) || cfgRuns.length === 0) return RTX4060TI_RUNS;
+    const byId = new Map(RTX4060TI_RUNS.map((r) => [r.id, r]));
+    const merged = [];
+    const seen = new Set();
+    for (const r of cfgRuns) {
+      if (r && r.id && !seen.has(r.id)) {
+        seen.add(r.id);
+        merged.push(Object.assign({}, byId.get(r.id) || {}, r));
+      }
+    }
+    for (const r of RTX4060TI_RUNS) {
+      if (!seen.has(r.id)) {
+        seen.add(r.id);
+        merged.push(r);
+      }
+    }
+    return merged;
+  }
+
   function formatDurationLabel(us) {
     const val = Number(us || 0);
     if (val >= 1000) return `${(val / 1000).toFixed(2)} ms`;
@@ -495,7 +525,8 @@
     const token = ++STATE.loadToken;
 
     if (rigId === "rig1-nvidia") {
-      const targetRunId = preferredRunId || (RTX4060TI_RUNS.some((r) => r.id === STATE.selectedRunId) ? STATE.selectedRunId : "m6_async");
+      const runs = getRtx4060TiRuns();
+      const targetRunId = preferredRunId || (runs.some((r) => r.id === STATE.selectedRunId) ? STATE.selectedRunId : "m6_async");
       STATE.selectedRunId = targetRunId;
       renderHardwareMatrix();
       await loadAndRenderRtx4060TiRun(targetRunId, token);
@@ -518,7 +549,8 @@
   }
 
   async function loadAndRenderRtx4060TiRun(runId, token) {
-    const run = RTX4060TI_RUNS.find((r) => r.id === runId) || RTX4060TI_RUNS[0];
+    const runs = getRtx4060TiRuns();
+    const run = runs.find((r) => r.id === runId) || runs[0];
     STATE.selectedRunId = run.id;
 
     let data = null;
@@ -614,7 +646,7 @@
     if (osPill) osPill.textContent = "Windows · Vulkan 1.4.357 & DX12";
     if (descEl) descEl.textContent = run.desc;
 
-    renderTracePicker(RTX4060TI_RUNS, run.id, (nextRunId) => {
+    renderTracePicker(getRtx4060TiRuns(), run.id, (nextRunId) => {
       const token = ++STATE.loadToken;
       loadAndRenderRtx4060TiRun(nextRunId, token);
     });
@@ -646,7 +678,15 @@
     statsWrap.innerHTML = "";
 
     let stats = [];
-    if (run.id === "m6_async" && data.m6_async_endurance) {
+    if (run.id === "m6_shader_pool" && data.m6_async_shader_pool) {
+      const sp = data.m6_async_shader_pool;
+      stats = [
+        ["Frames & Shader Pool", `${sp.frames_rendered} frames · ${sp.distinct_shaders} shaders (${sp.worker_threads}T)`, "is-blue"],
+        ["Warm RXSC Speedup", `${sp.warm_speedup_x.toFixed(2)}x (${sp.warm_cache_hits}/${sp.distinct_shaders} hits)`, "is-emerald"],
+        ["Frame Latency (p50 / p99)", `${sp.frame_p50_us} µs / ${sp.frame_p99_us} µs`, "is-amber"],
+        ["Parity & Stalls", `SSIM ${sp.ssim.toFixed(6)} · ${sp.draw_thread_compile_stalls} stalls`, "is-violet"],
+      ];
+    } else if (run.id === "m6_async" && data.m6_async_endurance) {
       const m6 = data.m6_async_endurance;
       const budgetMib = (data.memory?.vram_budget_bytes || 7529824256) / (1024 * 1024);
       stats = [
@@ -741,6 +781,28 @@
   }
 
   function buildRtx4060TiBreakdown(run, data) {
+    if (run.id === "m6_shader_pool" && data.m6_async_shader_pool) {
+      const sp = data.m6_async_shader_pool;
+      return {
+        title: "M6 180-Frame Async Shader Pool, RXSC Pre-Warm & Crash Bundle",
+        subtitle: `${sp.frames_rendered} frames (${sp.width}x${sp.height}) · ${sp.worker_threads} background threads · ${sp.distinct_shaders} distinct RDNA2 shaders (${sp.dedup_hits} dedup hits)`,
+        bars: [
+          { label: "Render Visual Parity", pct: sp.ssim * 100, valueText: `SSIM ${sp.ssim.toFixed(6)} · ${sp.depth_occlusion_inversions} inversions`, tone: "var(--chart-workload)" },
+          { label: "Warm RXSC Disk Cache Hits", pct: (sp.warm_cache_hits / Math.max(1, sp.distinct_shaders)) * 100, valueText: `${sp.warm_cache_hits}/${sp.distinct_shaders} hits · ${sp.warm_speedup_x.toFixed(2)}x (${sp.cold_pool_wall_us} -> ${sp.warm_pool_wall_us} µs)`, tone: "var(--chart-used)" },
+          { label: "Frame Pacing (p50 vs p99)", pct: (sp.frame_p50_us / Math.max(1, sp.frame_p99_us)) * 100, valueText: `p50=${sp.frame_p50_us} µs · p95=${sp.frame_p95_us} µs · p99=${sp.frame_p99_us} µs`, tone: "var(--chart-clamp)" },
+          { label: "Live Vulkan Modules & PSOs", pct: 100, valueText: `${sp.vk_shader_modules_created} modules · ${sp.graphics_psos_promoted} gfx + ${sp.compute_psos_promoted} compute PSOs`, tone: "var(--chart-ext)" },
+        ],
+        footer: `Poll max: ${sp.non_blocking_poll_max_us} µs · Draw stalls: ${sp.draw_thread_compile_stalls} · Crash bundle: ${sp.crash_bundle_bytes.toLocaleString()} B (sanitized=${sp.crash_bundle_sanitized})`,
+        readout: [
+          ["Frames Rendered", `${sp.frames_rendered} (${sp.width}x${sp.height})`, null],
+          ["Dedup Hits", `${sp.dedup_hits} / ${sp.total_submissions} submits`, "pill-pass"],
+          ["Warm Speedup", `${sp.warm_speedup_x.toFixed(2)}x (${sp.warm_pool_wall_us} µs)`, "pill-pass"],
+          ["Draw Stalls", `${sp.draw_thread_compile_stalls}`, "pill-pass"],
+          ["SSIM", `${sp.ssim.toFixed(6)}`, "pill-pass"],
+          ["Crash Bundle", `${sp.crash_bundle_shader_count} shaders · Sanitized`, "pill-pass"],
+        ],
+      };
+    }
     if (run.id === "m6_boot" && data.m6_first_boot) {
       const b = data.m6_first_boot;
       const k0 = b.keyframes?.[0]?.ssim || 0.999971;
@@ -2160,6 +2222,7 @@
       : (STATE.flightM1?.hle || flight.hle || {});
     const checksums = flight.hle?.visual_hash_checksums || [];
 
+    const m6ShaderPool = flight.m6_async_shader_pool || null;
     const m6Async = flight.m6_async_endurance || null;
     const m6Boot = flight.m6_first_boot || null;
     const m6Mrt = flight.m6_mrt_deferred || null;
@@ -2199,7 +2262,9 @@
       ? `Tested live with ${formatPlainBytesGbMb(mem.vram_budget_bytes)} video memory, ${m3s.async_upload_ops} async uploads, and ${m3s.reuse_pool_evictions} automatic pool evictions.`
       : `Using ${formatPlainBytesGbMb(mem.vram_usage_bytes)} of ${formatPlainBytesGbMb(mem.vram_budget_bytes || 7529824256)} video memory with ${formatPlainBytesGbMb(mem.vram_headroom_bytes || 0)} free headroom.`;
 
-    const gfxBadge = m6Async
+    const gfxBadge = m6ShaderPool
+      ? `${m6ShaderPool.warm_speedup_x.toFixed(2)}x RXSC · SSIM ${m6ShaderPool.ssim.toFixed(6)}`
+      : m6Async
       ? `SSIM ${m6Async.ssim.toFixed(6)}`
       : m44k
       ? `4K SSIM ${m44k.rt_on.ssim.toFixed(6)}`
@@ -2219,7 +2284,9 @@
       ? "Pixel-Verified"
       : "Verified";
 
-    const gfxSummary = m6Async
+    const gfxSummary = m6ShaderPool
+      ? `4-thread AsyncShaderCompilerPool compiled ${m6ShaderPool.distinct_shaders} RDNA2 shaders (${m6ShaderPool.dedup_hits} dedup hits) + pre-warmed ${m6ShaderPool.graphics_psos_promoted + m6ShaderPool.compute_psos_promoted} Vulkan PSOs off the draw thread across ${m6ShaderPool.frames_rendered} frames (p50=${m6ShaderPool.frame_p50_us} µs, p99=${m6ShaderPool.frame_p99_us} µs, 0 stalls).`
+      : m6Async
       ? `Dedicated Async Compute QF=${m6Async.async_compute_queue_family} overlapped ${m6Async.frames_rendered.toLocaleString()} graphics frames (3-deep timeline waits, p50=${m6Async.frame_p50_us} µs, 0 depth inversions).`
       : m44k
       ? `3840x2160 RT OFF (${m44k.rt_off.gpu_exec_time_ms.toFixed(3)} ms) and RT ON (${m44k.rt_on.gpu_exec_time_ms.toFixed(3)} ms) both passed at SSIM 1.000000 on RTX 4060 Ti.`
@@ -2263,7 +2330,7 @@
         summary: gfxSummary,
         metrics: [
           ["PSO Compiles", `${rhi.pso_shader_compiles || 0} · Hits: ${rhi.pso_cache_hits || 0}`],
-          ["GPU Timing", m6Async ? `p50 ${m6Async.frame_p50_us} µs` : formatDurationLabel((rhi.p50_ms || 0) * 1000)],
+          ["GPU Timing", m6ShaderPool ? `p50 ${m6ShaderPool.frame_p50_us} µs` : m6Async ? `p50 ${m6Async.frame_p50_us} µs` : formatDurationLabel((rhi.p50_ms || 0) * 1000)],
         ],
       },
       {

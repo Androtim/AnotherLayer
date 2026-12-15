@@ -1069,6 +1069,24 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
         );
     }
 
+    if let Some(val) = load_json(
+        root,
+        "progress/traces/m6-async-shader-pool-hardware.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_live_hardware_trace(
+            &val,
+            "progress/traces/m6-async-shader-pool-hardware.json",
+            &mut violations,
+        );
+        validate_m6_async_shader_pool_trace(
+            &val,
+            "progress/traces/m6-async-shader-pool-hardware.json",
+            &mut violations,
+        );
+    }
+
     if violations.is_empty() {
         Ok(checked)
     } else {
@@ -2153,6 +2171,62 @@ fn validate_m6_first_boot_trace(val: &JsonVal, path: &str, violations: &mut Vec<
                 detail: format!("M6 keyframe[{idx}] requires `ssim >= 0.999`"),
             }),
         }
+    }
+}
+
+fn validate_m6_async_shader_pool_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
+    let Some(obj) = val.as_obj() else {
+        return;
+    };
+    let Some(m6) = obj.get("m6_async_shader_pool").and_then(JsonVal::as_obj) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M6 async shader pool trace missing `m6_async_shader_pool` object".to_owned(),
+        });
+        return;
+    };
+    for (key, min_val) in [
+        ("frames_rendered", 180.0),
+        ("worker_threads", 4.0),
+        ("distinct_shaders", 32.0),
+        ("dedup_hits", 16.0),
+        ("warm_cache_hits", 32.0),
+        ("vk_shader_modules_created", 32.0),
+        ("ssim", 0.999),
+        ("warm_speedup_x", 1.01),
+    ] {
+        match m6.get(key) {
+            Some(JsonVal::Num(n)) if *n >= min_val => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M6 async shader pool trace requires `{key} >= {min_val}`"),
+            }),
+        }
+    }
+    for zero_key in [
+        "warm_cache_misses",
+        "draw_thread_compile_stalls",
+        "depth_occlusion_inversions",
+    ] {
+        match m6.get(zero_key) {
+            Some(JsonVal::Num(n)) if *n == 0.0 => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M6 async shader pool trace requires `{zero_key} == 0`"),
+            }),
+        }
+    }
+    match m6.get("crash_bundle_sanitized") {
+        Some(JsonVal::Bool) => {}
+        _ => violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M6 async shader pool trace requires boolean `crash_bundle_sanitized`"
+                .to_owned(),
+        }),
     }
 }
 

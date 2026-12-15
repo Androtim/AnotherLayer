@@ -10,20 +10,20 @@ use rexs_rhi::{
     detect_host_session_hint, diff_rgba8, downscale_rgba8_box_4x, encode_png_rgba8,
     enumerate_d3d12_adapters, enumerate_vulkan_adapters, enumerate_vulkan_instance_extensions,
     execute_m5_pm4_live, execute_m5_pso_blend_matrix, execute_m5_render_graph,
-    execute_m6_mrt_deferred, execute_rdna2_3d_graphics, execute_rdna2_4k_rtoff,
-    execute_rdna2_4k_rton, execute_rdna2_compute_alu, execute_rdna2_compute_loop,
-    execute_rdna2_expanded_tex_branch, execute_rdna2_pkrtz, execute_rdna2_rayquery_triangle,
-    execute_rdna2_ubo_compute, execute_rdna2_valu, negotiate_wsi_extensions,
-    probe_display_capabilities, probe_host_wsi, run_resize_smoke, AdaptiveBudgetConfig,
-    AdaptiveVramController, AllocatorConfig, AsyncComputeEnduranceEngine, AsyncComputeShaders,
-    CommandQueueDesc, CommandQueueKind, D3D12Device, ExternalVulkanPressure, GpuResourceAllocator,
-    GraphicsDevice, M5RenderGraphShaders, M6MrtDeferredShaders, MemoryGrowthWatchdog, MemorySample,
-    MipStreamConfig, Parity4kRunResult, PresentMode, PressureLevel, ReferenceRhiDevice,
-    SwapchainBridge, SwapchainColorFormat, SwapchainConfig, SwapchainState, VendorDriverProfile,
-    VulkanDevice, VulkanMipStreamPool, VulkanPlacedBlock, VulkanStreamingConfig,
-    VulkanStreamingEngine, WatchdogConfig, WatchdogVerdict, WsiPlatform, WsiSessionHint,
-    DEFAULT_REUSE_CACHE_CEILING_BYTES, M4_3D_HEIGHT, M4_3D_WIDTH, M4_4K_HEIGHT, M4_4K_WIDTH,
-    M5_PSO_MATRIX_FRAMES, ORACLE_TARGET_SIZE, VALU_MAX_ULP,
+    execute_m6_async_shader_pool, execute_m6_mrt_deferred, execute_rdna2_3d_graphics,
+    execute_rdna2_4k_rtoff, execute_rdna2_4k_rton, execute_rdna2_compute_alu,
+    execute_rdna2_compute_loop, execute_rdna2_expanded_tex_branch, execute_rdna2_pkrtz,
+    execute_rdna2_rayquery_triangle, execute_rdna2_ubo_compute, execute_rdna2_valu,
+    negotiate_wsi_extensions, probe_display_capabilities, probe_host_wsi, run_resize_smoke,
+    AdaptiveBudgetConfig, AdaptiveVramController, AllocatorConfig, AsyncComputeEnduranceEngine,
+    AsyncComputeShaders, CommandQueueDesc, CommandQueueKind, D3D12Device, ExternalVulkanPressure,
+    GpuResourceAllocator, GraphicsDevice, M5RenderGraphShaders, M6MrtDeferredShaders,
+    MemoryGrowthWatchdog, MemorySample, MipStreamConfig, Parity4kRunResult, PresentMode,
+    PressureLevel, ReferenceRhiDevice, SwapchainBridge, SwapchainColorFormat, SwapchainConfig,
+    SwapchainState, VendorDriverProfile, VulkanDevice, VulkanMipStreamPool, VulkanPlacedBlock,
+    VulkanStreamingConfig, VulkanStreamingEngine, WatchdogConfig, WatchdogVerdict, WsiPlatform,
+    WsiSessionHint, DEFAULT_REUSE_CACHE_CEILING_BYTES, M4_3D_HEIGHT, M4_3D_WIDTH, M4_4K_HEIGHT,
+    M4_4K_WIDTH, M5_PSO_MATRIX_FRAMES, ORACLE_TARGET_SIZE, VALU_MAX_ULP,
 };
 use rexs_shader::{
     build_rdna2_ubo_compute_program, compile_m4_3d_fragment_shader, compile_m4_3d_vertex_shader,
@@ -63,6 +63,7 @@ enum ProbeMode {
     M5Pm4Live,
     M6MrtDeferred,
     M6AsyncEndurance,
+    M6AsyncShaderPool,
     Wsi,
     M4ValuParity,
     M4PkrtzParity,
@@ -85,6 +86,7 @@ fn default_trace_path(mode: ProbeMode) -> PathBuf {
         ProbeMode::M5Pm4Live => "progress/traces/m5-pm4-live-hardware.json",
         ProbeMode::M6MrtDeferred => "progress/traces/m6-mrt-deferred-hardware.json",
         ProbeMode::M6AsyncEndurance => "progress/traces/m6-async-endurance-hardware.json",
+        ProbeMode::M6AsyncShaderPool => "progress/traces/m6-async-shader-pool-hardware.json",
         ProbeMode::M4ValuParity => "progress/traces/m4-valu-parity-hardware.json",
         ProbeMode::M4PkrtzParity => "progress/traces/m4-pkrtz-parity-hardware.json",
         ProbeMode::Wsi => "progress/traces/wsi-probe.json",
@@ -198,6 +200,10 @@ fn main() -> ExitCode {
                 mode = ProbeMode::M6AsyncEndurance;
                 i += 1;
             }
+            "--m6-async-shader-pool" => {
+                mode = ProbeMode::M6AsyncShaderPool;
+                i += 1;
+            }
             "--wsi-probe" => {
                 mode = ProbeMode::Wsi;
                 i += 1;
@@ -242,7 +248,7 @@ fn main() -> ExitCode {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: rexs-gpu-probe [--m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m4-valu-parity | --m5-soak | --m5-30min-soak | --m5-render-graph | --m5-pso-matrix | --m5-pm4-live | --m6-mrt-deferred | --m6-async-endurance | --wsi-probe] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]"
+                    "Usage: rexs-gpu-probe [--m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m4-valu-parity | --m5-soak | --m5-30min-soak | --m5-render-graph | --m5-pso-matrix | --m5-pm4-live | --m6-mrt-deferred | --m6-async-endurance | --m6-async-shader-pool | --wsi-probe] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -289,6 +295,9 @@ fn main() -> ExitCode {
                 duration_secs.unwrap_or(120),
                 capture_dir,
             );
+        }
+        ProbeMode::M6AsyncShaderPool => {
+            return run_m6_async_shader_pool_probe(out_path, capture_dir);
         }
         ProbeMode::Wsi => return run_wsi_probe(out_path),
         ProbeMode::M4ValuParity => return run_m4_valu_parity_probe(out_path),
@@ -7186,6 +7195,415 @@ fn run_m6_async_endurance_probe(
     }
     println!(
         "[trace] wrote M6 Async Endurance hardware telemetry to {} ({} B, rows_lost={})",
+        out_path.display(),
+        full_json.len(),
+        snap.rows_lost
+    );
+    ExitCode::SUCCESS
+}
+
+fn run_m6_async_shader_pool_probe(out_path: PathBuf, capture_dir: Option<PathBuf>) -> ExitCode {
+    let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+        "m6-async-shader-pool-hardware",
+        "ReXS",
+        "m6-async-shader-pool",
+        HostCpuFeatures {
+            sse4_2: true,
+            avx: true,
+            avx2: true,
+            xsave: true,
+            sse4a_supported: false,
+            clzero_supported: false,
+        },
+        false,
+        RunKind::LiveHardware,
+    ));
+
+    let vk_dev = match VulkanDevice::new_best_hardware(Some(&recorder)) {
+        Ok(dev) => dev,
+        Err(err) => {
+            eprintln!("VulkanDevice bring-up failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if !vk_dev.capabilities().supports_baseline_bindless() {
+        eprintln!("Vulkan device does not meet ReXS baseline bindless/sync capabilities");
+        return ExitCode::FAILURE;
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    let d3d_dev = D3D12Device::new_best_hardware(Some(&recorder)).ok();
+    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+    let d3d_dev: Option<D3D12Device> = None;
+
+    let cache_dir = env::temp_dir().join(format!(
+        "rexs_m6_async_shader_pool_cache_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&cache_dir);
+
+    let report = match execute_m6_async_shader_pool(&vk_dev, &recorder, &cache_dir) {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&cache_dir);
+            eprintln!("M6 Async Shader Pool probe failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let _ = fs::remove_dir_all(&cache_dir);
+
+    println!(
+        "[m6-async-shader-pool] `{}` frames={} ({}x{}) | workers={} shaders={} submissions={} dedup_hits={} | cold={}us warm={}us ({:.2}x, hits={}/32) | VkShaderModules={} gfx_psos={} cmp_psos={} poll_max={}us stalls={} | SSIM={:.6} inversions={} | p50={}us p95={}us p99={}us | crash_bundle={}B sanitized={}",
+        vk_dev.adapter_info().device_name,
+        report.frames_rendered,
+        report.width,
+        report.height,
+        report.worker_threads,
+        report.distinct_shaders,
+        report.total_submissions,
+        report.dedup_hits,
+        report.cold_pool_wall_us,
+        report.warm_pool_wall_us,
+        report.warm_speedup_x,
+        report.warm_cache_hits,
+        report.vk_shader_modules_created,
+        report.graphics_psos_promoted,
+        report.compute_psos_promoted,
+        report.non_blocking_poll_max_us,
+        report.draw_thread_compile_stalls,
+        report.ssim,
+        report.depth_occlusion_inversions,
+        report.frame_p50_us,
+        report.frame_p95_us,
+        report.frame_p99_us,
+        report.crash_bundle_bytes,
+        report.crash_bundle_sanitized,
+    );
+
+    if report.distinct_shaders != 32
+        || report.dedup_hits < 16
+        || report.warm_cache_hits != 32
+        || report.warm_cache_misses != 0
+        || report.warm_speedup_x <= 1.0
+        || report.vk_shader_modules_created != 32
+        || report.draw_thread_compile_stalls != 0
+        || report.atomic_counter_actual != 64
+        || report.atomic_tickets_unique != 64
+        || report.med3_max_abs_diff > 1e-5
+        || report.ssim < 0.999
+        || report.depth_occlusion_inversions != 0
+        || !report.crash_bundle_sanitized
+    {
+        eprintln!(
+            "FAIL: M6 Async Shader Pool gates failed (shaders={}, dedup={}, warm_hits={}/32, speedup={:.2}x, mods={}, SSIM={:.6}, inv={}, crash_sanitized={})",
+            report.distinct_shaders,
+            report.dedup_hits,
+            report.warm_cache_hits,
+            report.warm_speedup_x,
+            report.vk_shader_modules_created,
+            report.ssim,
+            report.depth_occlusion_inversions,
+            report.crash_bundle_sanitized,
+        );
+        return ExitCode::FAILURE;
+    }
+
+    if let Some(dir) = &capture_dir {
+        if let Err(err) = fs::create_dir_all(dir) {
+            eprintln!("Failed to create capture dir {}: {err}", dir.display());
+            return ExitCode::FAILURE;
+        }
+        let png_bytes =
+            encode_png_rgba8(&report.final_framebuffer_rgba8, M4_3D_WIDTH, M4_3D_HEIGHT);
+        let png_path = dir.join("m6_async_shader_pool_rtx4060ti.png");
+        if let Err(err) = fs::write(&png_path, &png_bytes) {
+            eprintln!("Failed to write {}: {err}", png_path.display());
+            return ExitCode::FAILURE;
+        }
+        println!(
+            "[capture] wrote 1280x720 M6 Async Shader Pool PNG: {} ({} B)",
+            png_path.display(),
+            png_bytes.len()
+        );
+    }
+
+    let mut fields = BTreeMap::new();
+    fields.insert(
+        "frames_rendered".to_owned(),
+        TelemetryValue::U64(report.frames_rendered),
+    );
+    fields.insert(
+        "distinct_shaders".to_owned(),
+        TelemetryValue::U64(report.distinct_shaders as u64),
+    );
+    fields.insert(
+        "dedup_hits".to_owned(),
+        TelemetryValue::U64(report.dedup_hits),
+    );
+    fields.insert(
+        "warm_speedup_x".to_owned(),
+        TelemetryValue::F64(report.warm_speedup_x),
+    );
+    fields.insert("ssim".to_owned(), TelemetryValue::F64(report.ssim));
+    recorder.emit_event(
+        SubsystemDomain::Rhi,
+        "rhi.m6_async_shader_pool",
+        None,
+        format!(
+            "M6 Async Shader Pool ({} frames, {} shaders, {} workers): dedup={} cold={}us warm={}us ({:.2}x) SSIM={:.6} p50={}us p95={}us p99={}us",
+            report.frames_rendered,
+            report.distinct_shaders,
+            report.worker_threads,
+            report.dedup_hits,
+            report.cold_pool_wall_us,
+            report.warm_pool_wall_us,
+            report.warm_speedup_x,
+            report.ssim,
+            report.frame_p50_us,
+            report.frame_p95_us,
+            report.frame_p99_us,
+        ),
+        fields,
+    );
+
+    let snap = recorder.snapshot(48);
+    assert!(
+        snap.is_lossless(),
+        "FlightRecorder must have rows_lost == 0"
+    );
+
+    let base_json = snap.to_summary_json();
+    let without_brace = base_json
+        .trim_end()
+        .strip_suffix('}')
+        .expect("TelemetrySnapshot ends with brace")
+        .trim_end();
+
+    let vk_info = vk_dev.adapter_info();
+    let vk_budget_bytes = vk_dev
+        .query_memory_budget()
+        .map(|b| b.budget_bytes)
+        .unwrap_or(0);
+    let mut full_json = String::with_capacity(base_json.len() + 4096);
+    full_json.push_str(without_brace);
+    full_json.push_str(",\n");
+    full_json.push_str("  \"m6_async_shader_pool\": {\n");
+    let _ = writeln!(full_json, "    \"width\": {},", report.width);
+    let _ = writeln!(full_json, "    \"height\": {},", report.height);
+    let _ = writeln!(
+        full_json,
+        "    \"frames_rendered\": {},",
+        report.frames_rendered
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"worker_threads\": {},",
+        report.worker_threads
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"distinct_shaders\": {},",
+        report.distinct_shaders
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"total_submissions\": {},",
+        report.total_submissions
+    );
+    let _ = writeln!(full_json, "    \"dedup_hits\": {},", report.dedup_hits);
+    let _ = writeln!(
+        full_json,
+        "    \"cold_cache_misses\": {},",
+        report.cold_cache_misses
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"cold_pool_wall_us\": {},",
+        report.cold_pool_wall_us
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"warm_cache_hits\": {},",
+        report.warm_cache_hits
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"warm_cache_misses\": {},",
+        report.warm_cache_misses
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"warm_pool_wall_us\": {},",
+        report.warm_pool_wall_us
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"warm_speedup_x\": {:.4},",
+        report.warm_speedup_x
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"vk_shader_modules_created\": {},",
+        report.vk_shader_modules_created
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"graphics_psos_promoted\": {},",
+        report.graphics_psos_promoted
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"compute_psos_promoted\": {},",
+        report.compute_psos_promoted
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"non_blocking_poll_max_us\": {},",
+        report.non_blocking_poll_max_us
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"draw_thread_compile_stalls\": {},",
+        report.draw_thread_compile_stalls
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"atomic_counter_actual\": {},",
+        report.atomic_counter_actual
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"atomic_tickets_unique\": {},",
+        report.atomic_tickets_unique
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"med3_max_abs_diff\": {:.6},",
+        report.med3_max_abs_diff
+    );
+    let _ = writeln!(full_json, "    \"ssim\": {:.6},", report.ssim);
+    let _ = writeln!(full_json, "    \"diff_pixels\": {},", report.diff_pixels);
+    let _ = writeln!(
+        full_json,
+        "    \"max_channel_diff\": {},",
+        report.max_channel_diff
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"depth_occlusion_inversions\": {},",
+        report.depth_occlusion_inversions
+    );
+    let _ = writeln!(full_json, "    \"frame_p50_us\": {},", report.frame_p50_us);
+    let _ = writeln!(full_json, "    \"frame_p95_us\": {},", report.frame_p95_us);
+    let _ = writeln!(full_json, "    \"frame_p99_us\": {},", report.frame_p99_us);
+    let _ = writeln!(
+        full_json,
+        "    \"crash_bundle_bytes\": {},",
+        report.crash_bundle_bytes
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"crash_bundle_sanitized\": {},",
+        report.crash_bundle_sanitized
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"crash_bundle_shader_count\": {},",
+        report.crash_bundle_shader_count
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"fb_fnv1a_64\": \"{}\",",
+        report.fb_fnv1a_64
+    );
+    let _ = writeln!(full_json, "    \"fb_sha256\": \"{}\"", report.fb_sha256);
+    full_json.push_str("  },\n");
+
+    full_json.push_str("  \"hardware_probe\": {\n");
+    full_json.push_str("    \"vulkan\": {\n");
+    let _ = writeln!(
+        full_json,
+        "      \"device_name\": \"{}\",",
+        escape_json(&vk_info.device_name)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"vendor_id\": \"0x{:04x}\",",
+        vk_info.vendor_id
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"device_id\": \"0x{:04x}\",",
+        vk_info.device_id
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"api_version\": \"{}\",",
+        vk_info.api_version_string()
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"luid_hex\": \"{}\",",
+        format_luid_hex(&vk_info.adapter_luid)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"async_compute_queue_family\": {},",
+        vk_dev.async_compute_queue_family()
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"memory_budget_bytes\": {}",
+        vk_budget_bytes
+    );
+    full_json.push_str("    },\n");
+    if let Some(d3d_dev) = d3d_dev.as_ref() {
+        let d3d_info = d3d_dev.adapter_info();
+        let d3d_caps = d3d_dev.capabilities().d3d12.expect("d3d12 caps");
+        let (d3d_budget_b, d3d_usage_b, _, _) =
+            d3d_dev.query_video_memory_details().unwrap_or((0, 0, 0, 0));
+        full_json.push_str("    \"d3d12\": {\n");
+        let _ = writeln!(
+            full_json,
+            "      \"device_name\": \"{}\",",
+            escape_json(&d3d_info.description)
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"luid_hex\": \"{}\",",
+            format_luid_hex(&d3d_dev.capabilities().adapter_luid)
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"shader_model\": \"{}.{}\",",
+            d3d_caps.shader_model_major, d3d_caps.shader_model_minor
+        );
+        let _ = writeln!(full_json, "      \"dxr_tier\": {},", d3d_caps.dxr_tier);
+        let _ = writeln!(
+            full_json,
+            "      \"memory_budget_bytes\": {},",
+            d3d_budget_b
+        );
+        let _ = writeln!(full_json, "      \"memory_used_bytes\": {}", d3d_usage_b);
+        full_json.push_str("    }\n");
+    } else {
+        full_json.push_str("    \"d3d12\": {\"status\": \"skipped_vulkan_only\"}\n");
+    }
+    full_json.push_str("  }\n");
+    full_json.push_str("}\n");
+
+    if let Some(parent) = out_path.parent() {
+        if let Err(err) = fs::create_dir_all(parent) {
+            eprintln!("Failed to create trace directory: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Err(err) = fs::write(&out_path, &full_json) {
+        eprintln!("Failed to write {}: {err}", out_path.display());
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "[trace] wrote M6 Async Shader Pool hardware telemetry to {} ({} B, rows_lost={})",
         out_path.display(),
         full_json.len(),
         snap.rows_lost

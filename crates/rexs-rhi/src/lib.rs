@@ -10,6 +10,7 @@ pub mod d3d12;
 pub mod deferred_mrt;
 pub mod gpu_va;
 pub mod m6_boot;
+pub mod m6_shader_pool;
 pub mod mip_streamer;
 pub mod oracle;
 pub mod pm4;
@@ -62,6 +63,10 @@ pub use gpu_va::{
 };
 pub use m6_boot::{
     build_m6_frame_pm4_stream, build_m6_pm4_resource_table, M6BootFrameResult, M6BootPipeline,
+};
+pub use m6_shader_pool::{
+    compute_frame_percentiles_us, compute_warm_speedup, execute_m6_async_shader_pool,
+    LiveShaderPsoPromoter, M6AsyncShaderPoolReport, M6_SHADER_POOL_FRAMES, M6_SHADER_POOL_WORKERS,
 };
 pub use mip_streamer::{
     mip_chain_resident_bytes, mip_level_bytes, MipStreamConfig, MipStreamManager, MipStreamStats,

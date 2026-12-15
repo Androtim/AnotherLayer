@@ -1,8 +1,14 @@
 //! Core shared types, build metadata, structured errors, and telemetry primitives for ReXS.
 
+pub mod crash_report;
 pub mod hash;
 pub mod telemetry;
 
+pub use crash_report::{
+    sanitize_crash_text, sanitize_path_or_label, CompiledShaderHashEntry, CrashDiagnosticBundle,
+    CrashDiagnosticBundleBuilder, FaultContext, HardwareProbeSummary, MemoryClassPeakSummary,
+    SanitizedCrashEvent, CRASH_BUNDLE_SCHEMA_VERSION, DEFAULT_CRASH_BUNDLE_MAX_EVENTS,
+};
 pub use hash::{sha256, sha256_hex};
 pub use telemetry::{
     sanitize_label, AmdIsaInstruction, ClassByteCounters, FlightRecorder, HleCallDisposition,

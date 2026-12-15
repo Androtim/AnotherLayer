@@ -34,6 +34,7 @@
 - [Entry #17 — 2026-12-15: Stage 7 (`M6`) First-Boot Bring-Up — Full Multi-Threaded 60-Frame All-8-Crates Boot Harness (`rexs-m6-boot`, Block J)](#entry-17--2026-12-15-stage-7-m6-first-boot-bring-up--full-multi-threaded-60-frame-all-8-crates-boot-harness-rexs-m6-boot-block-j)
 - [Entry #18 — 2026-12-15: Stage 7 (`M6`) Graphics & Shader Readiness — Deferred MRT G-Buffer, Extended RDNA2 Ops & Dynamic Vertex Ring (`--m6-mrt-deferred`, Block K)](#entry-18--2026-12-15-stage-7-m6-graphics--shader-readiness--deferred-mrt-g-buffer-extended-rdna2-ops--dynamic-vertex-ring---m6-mrt-deferred-block-k)
 - [Entry #19 — 2026-12-15: Stage 7 (`M6`) Multi-Queue Async Compute Overlap, Dynamic Mip-Chain VRAM Streaming & 120-Second Continuous Endurance Run (`--m6-async-endurance`, Block L)](#entry-19--2026-12-15-stage-7-m6-multi-queue-async-compute-overlap-dynamic-mip-chain-vram-streaming--120-second-continuous-endurance-run---m6-async-endurance-block-l)
+- [Entry #20 — 2026-12-16: Stage 7 (`M6`) Stutter-Free Shader Pipeline — Multi-Threaded Compiler Pool, Async PSO Pre-Warming & Sanitized Crash Diagnostics (`--m6-async-shader-pool`, Block M)](#entry-20--2026-12-16-stage-7-m6-stutter-free-shader-pipeline--multi-threaded-compiler-pool-async-pso-pre-warming--sanitized-crash-diagnostics---m6-async-shader-pool-block-m)
 - [Specifications, Citations & Credits](#specifications-citations--credits)
 
 ---
@@ -1301,6 +1302,64 @@ Entry #19 implements both subsystems from scratch in pure Rust + Vulkan 1.4 (`cr
 
 ---
 
+## Entry #20 — 2026-12-16: Stage 7 (`M6`) Stutter-Free Shader Pipeline — Multi-Threaded Compiler Pool, Async PSO Pre-Warming & Sanitized Crash Diagnostics (`--m6-async-shader-pool`, Block M)
+
+### Why Shader Compilation Stutter &amp; Crash Diagnostics Matter (In Plain English)
+Whenever a compatibility layer sees a new console shader for the first time, compiling that shader into GPU-ready SPIR-V and building a driver Pipeline State Object (PSO) directly on the draw thread freezes the screen for milliseconds—producing classic "shader compilation stutter." Entry #20 eliminates draw-thread shader stalls in two coordinated layers, and adds safe crash reporting:
+
+1. **Background Shader Compiler Pool (`AsyncShaderCompilerPool`):** Four background CPU worker threads translate RDNA2 shaders into SPIR-V 1.5 and save them atomically into our machine-local `RXSC` disk cache (`LocalShaderCache`). Duplicate requests arriving concurrently share a single compile, urgent visible shaders jump ahead of speculative pre-warms, and the render loop checks readiness with a microsecond-fast non-blocking `poll_ready` call.
+2. **Async Vulkan PSO Pre-Warming (Zero Draw-Thread Hitching):** A dedicated background PSO pre-warmer thread creates `VkShaderModule` and `VkPipeline` (`vkCreateGraphicsPipelines` / `vkCreateComputePipelines`) off the render thread and hands finished pipelines into `PsoCache` without stalling frame pacing.
+3. **Privacy-Safe Crash Diagnostic Bundles (`CrashDiagnosticBundle`):** When a fault or trap occurs, `rexs-core` builds a structured JSON diagnostic report containing build metadata, live GPU probe info, 5-class VRAM peaks, recent shader SHA-256 hashes, lossless `FlightRecorder` events (`rows_lost == 0`), and fault addresses—automatically scrubbing all local usernames and host folder paths (`C:\Users\...`, `/home/...`, `/Users/...`) so users can safely attach reports to GitHub issues.
+
+### 20.1 Multi-Threaded `AsyncShaderCompilerPool` (`crates/rexs-shader/src/async_pool.rs`)
+- **Zero-Dependency Priority Pool (`std::thread` + `Mutex`/`Condvar`):**
+  - Spawns `N` OS worker threads (`4` in `--m6-async-shader-pool`) draining two FIFO queues: `High` (blocking/visible draw demands) before `Background` (speculative loading-screen or `RXSC` disk pre-warming).
+  - **Concurrent Request Deduplication (`in_flight` + `completed` maps):** Computes the deterministic SHA-256 `RXSC` key before queuing. If `16` threads request the same shader concurrently, `1` worker compiles it while `15` share the result (`dedup_hits = 15`). If a `High` request matches a shader still queued as `Background`, `enqueue_locked` promotes that job directly into `High`.
+  - **Non-Blocking Render-Thread Poll:** `poll_ready(key_hex)` performs a quick map lookup and returns `None` while still compiling so the draw thread never stalls (`poll_max = 14 µs`, `draw_thread_compile_stalls = 0`).
+
+### 20.2 Sanitized `CrashDiagnosticBundle` Exporter (`crates/rexs-core/src/crash_report.rs`)
+- **Structured Fault &amp; Telemetry Retention:** Captures `BuildInfo`, `HardwareProbeSummary`, `FaultContext` (`code`, `fault_addr`, `module_rva`, `instruction_pointer`, `module_name`, `thread_id`), all `5` `TelemetryMemoryClass` live/peak counters, `last_compiled_shaders`, and the trailing `FlightRecorder` events (`rows_lost`).
+- **Automatic Host-Path Redaction (`sanitize_crash_text` &amp; `sanitize_path_or_label`):** Rewrites Windows drive paths (`X:\...`), UNC paths (`\\...`), and POSIX home/absolute paths (`/home/...`, `/Users/...`, `/opt/...`) inside fault fields, shader names, event messages, and string fields down to `<redacted>/<basename>`, verified by unit tests and live self-tests.
+
+<svg viewBox="0 0 820 226" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Stage 7 M6 Stutter-Free Shader Pipeline and Crash Diagnostics">
+  <rect x="0" y="0" width="820" height="226" rx="8" fill="#fff" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="18" y="22" font-family="sans-serif" font-size="12" font-weight="700" fill="#0f172a">Stage 7 (M6): 4-Thread Async Shader Pool, Off-Thread PSO Pre-Warm &amp; Crash Bundle</text>
+  <rect x="18" y="38" width="248" height="102" rx="5" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.3"/>
+  <text x="142" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#1e3a8a">AsyncShaderCompilerPool (4T)</text>
+  <text x="142" y="72" text-anchor="middle" font-family="monospace" font-size="9" fill="#1e40af">Dedup: 48 submits -&gt; 32 compiles (16 hits)</text>
+  <text x="142" y="86" text-anchor="middle" font-family="monospace" font-size="9" fill="#1e40af">Priority: High &gt; Background + Promote</text>
+  <text x="142" y="100" text-anchor="middle" font-family="monospace" font-size="9" fill="#1e40af">Cold: 21,764 us -&gt; Warm RXSC: 2,063 us</text>
+  <text x="142" y="116" text-anchor="middle" font-family="monospace" font-size="9" fill="#2563eb">10.55x disk speedup (32/32 hits)</text>
+  <rect x="286" y="38" width="248" height="102" rx="5" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.3"/>
+  <text x="410" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#14532d">Background PSO Pre-Warmer</text>
+  <text x="410" y="72" text-anchor="middle" font-family="monospace" font-size="9" fill="#166534">32 VkShaderModules (10 VS, 12 FS, 10 CS)</text>
+  <text x="410" y="86" text-anchor="middle" font-family="monospace" font-size="9" fill="#166534">12 Graphics + 10 Compute VkPipelines</text>
+  <text x="410" y="100" text-anchor="middle" font-family="monospace" font-size="9" fill="#166534">180 frames @ 1280x720 (0 draw stalls)</text>
+  <text x="410" y="116" text-anchor="middle" font-family="monospace" font-size="9" fill="#15803d">p50 = 92 us | p95 = 197 us | p99 = 264 us</text>
+  <rect x="554" y="38" width="248" height="102" rx="5" fill="#fff7ed" stroke="#ea580c" stroke-width="1.3"/>
+  <text x="678" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#7c2d12">CrashDiagnosticBundle (JSON)</text>
+  <text x="678" y="72" text-anchor="middle" font-family="monospace" font-size="9" fill="#9a3412">Build + HardwareProbe + Fault RVA</text>
+  <text x="678" y="86" text-anchor="middle" font-family="monospace" font-size="9" fill="#9a3412">5 Memory Classes + 32 Shader Hashes</text>
+  <text x="678" y="100" text-anchor="middle" font-family="monospace" font-size="9" fill="#9a3412">Strict Scrubbing -&gt; &lt;redacted&gt;/name</text>
+  <text x="678" y="116" text-anchor="middle" font-family="monospace" font-size="9" fill="#c2410c">27,718 B | 0 private paths leaked</text>
+  <rect x="18" y="152" width="784" height="60" rx="5" fill="#fef2f2" stroke="#dc2626" stroke-width="1.2"/>
+  <text x="410" y="171" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#7f1d1d">Live RTX 4060 Ti Verification (--m6-async-shader-pool -&gt; progress/traces/m6-async-shader-pool-hardware.json)</text>
+  <text x="410" y="188" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#991b1b">180 continuous frames | SSIM = 0.999871 | 0 depth inversions | atomic = 64/64 | med3_diff = 0.000000</text>
+  <text x="410" y="202" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#991b1b">poll_max = 14 us | 0 stalls | 10.55x RXSC speedup (32/32 hits) | rows_lost = 0</text>
+</svg>
+
+### 20.3 Live RTX 4060 Ti Verification (`--m6-async-shader-pool`, Windows + Linux Vulkan)
+
+| Verification Check / Metric | Observed Live Hardware Result (`RTX 4060 Ti`, Vulkan `1.4.357`) |
+| :--- | :--- |
+| **Multi-Threaded Shader Pool** | **`4` OS worker threads** · **`32` distinct RDNA2 shaders** (`10` VS + `12` FS + `10` CS) · **`48` submissions → `16` deduplication hits** (`0` duplicate compiles) |
+| **Cold Compile vs. Warm `RXSC`** | Cold 4-thread compile + atomic `RXSC` write: **`21,764 µs`** · Warm `RXSC` disk pre-warm reload: **`2,063 µs`** (**`10.55×` speedup**, **`32/32` cache hits**, `0` misses, bit-exact SPIR-V SHA-256) |
+| **Off-Thread PSO Pre-Warming** | **`32/32` `VkShaderModule`s** + **`12` Graphics PSOs** + **`10` Compute PSOs** pre-warmed off the draw thread · non-blocking `poll_ready` max **`14 µs`** · **`0` draw-thread stalls** |
+| **180-Frame Pacing &amp; Parity** | **`180` continuous `1280×720` frames**: **`p50 = 92 µs`**, **`p95 = 197 µs`**, **`p99 = 264 µs`** · **`SSIM = 0.999871`**, `max_channel_diff = 1`, **`0` depth inversions**, `atomic = 64/64` (`64` unique), `med3_max_abs_diff = 0.000000` (`fb_fnv1a_64 = 0x78d15a51e01a64ca`) |
+| **Sanitized Crash Bundle** | **`27,718 B`** structured JSON bundle (`32` shader hashes, `5` memory classes, fault `0xc0000005`, `rows_lost = 0`) · **`crash_bundle_sanitized = true`** (`0` host paths leaked, `progress/traces/m6-async-shader-pool-hardware.json`) [10] |
+
+---
+
 ## Specifications, Citations & Credits
 
 ### Technical Specifications & Legal References
@@ -1314,7 +1373,7 @@ Entry #19 implements both subsystems from scratch in pure Rust + Vulkan 1.4 (`cr
 - **[7] Microsoft Corporation.** *Microsoft GDK & Win32 Public Developer Documentation* — Xbox Graphics Texture Layout (`XG` / `XGCreateTextureComputer`), Audio Hardware Acceleration (`AcpHal` / `xapu` / `chad`), `XAudio2`, `XInput` (`XInputGetState`, `XInputSetState`, `XInputGetCapabilities`), `GameInput`, and console media lifecycle interfaces.
 - **[8] Advanced Micro Devices (AMD).** *AMD FidelityFX SDK Open-Source Loader Contract* — `ffxCreateContext`, `ffxDestroyContext`, `ffxQuery`, `ffxDispatch`, quality modes, and Halton jitter guidance. `gpuopen.com/manuals/fidelityfx_sdk/`
 - **[9] European Union & French Republic.** *EU Directive 2009/24/EC (Article 6 — Software Interoperability)*; *French Law No. 2004-575 (LCEN Art. 6-III-2)*; and *General Data Protection Regulation (GDPR)*.
-- **[10] ReXS Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #18, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, and `m6-async-endurance-hardware.json`).
+- **[10] ReXS Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #18, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, `m6-async-endurance-hardware.json`, and `m6-async-shader-pool-hardware.json`).
 
 ### Credits & Acknowledgments
 
