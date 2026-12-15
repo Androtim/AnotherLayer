@@ -466,4 +466,172 @@ mod tests {
         assert_eq!(vol_layout.mips[1].depth, 8);
         assert_eq!(rec.snapshot(16).rows_lost, 0);
     }
+
+    fn desc(
+        dimension: XgTextureDimension,
+        (width, height, depth): (u32, u32, u32),
+        mip_levels: u32,
+        format: XgFormat,
+    ) -> XgTextureDesc {
+        XgTextureDesc {
+            dimension,
+            width,
+            height,
+            depth_or_array_size: depth,
+            mip_levels,
+            format,
+            allow_display: false,
+            allow_render_target: false,
+            allow_unordered_access: false,
+        }
+    }
+
+    /// Independent row-size reference: `ceil(w / 4)` 4x4 blocks of 16 B, rounded up to 256 B.
+    fn bc_row_pitch_ref(width: u32) -> u64 {
+        // Spec: https://learn.microsoft.com/windows/win32/direct3d11/texture-block-compression-in-direct3d-11
+        // (BC5/BC7: 4x4 texel blocks, 128 bits = 16 bytes per block)
+        let blocks = u64::from(width.div_ceil(4));
+        (blocks * 16).div_ceil(XG_ROW_PITCH_ALIGNMENT) * XG_ROW_PITCH_ALIGNMENT
+    }
+
+    #[test]
+    fn bc5_bc7_odd_mip_chains_keep_row_pitch_aligned_down_to_1x1() {
+        for format in [XgFormat::Bc5Unorm, XgFormat::Bc7Unorm] {
+            // 257x129 has a full chain of 9 levels (257 -> 1).
+            let layout =
+                compute_texture_layout(&desc(XgTextureDimension::Tex2D, (257, 129, 1), 9, format))
+                    .expect("layout");
+            assert_eq!(layout.mips.len(), 9);
+            let last = layout.mips.last().expect("last mip");
+            assert_eq!((last.width, last.height), (1, 1));
+
+            for mip in &layout.mips {
+                assert_eq!(
+                    mip.row_pitch_bytes % XG_ROW_PITCH_ALIGNMENT,
+                    0,
+                    "{format:?} mip {} row pitch not 256 B aligned",
+                    mip.mip_level
+                );
+                assert_eq!(mip.row_pitch_bytes, bc_row_pitch_ref(mip.width));
+                // Block rounding: a partial block still occupies a whole block row.
+                let block_rows = u64::from(mip.height.div_ceil(4));
+                assert_eq!(mip.slice_pitch_bytes, mip.row_pitch_bytes * block_rows);
+                assert_eq!(mip.size_bytes, mip.slice_pitch_bytes);
+                assert_eq!(mip.offset_bytes % 512, 0);
+            }
+            // Offsets never overlap.
+            for pair in layout.mips.windows(2) {
+                assert!(pair[1].offset_bytes >= pair[0].offset_bytes + pair[0].size_bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn bc_non_power_of_two_dimensions_round_up_to_whole_blocks() {
+        for (w, h) in [(1, 1), (3, 3), (5, 7), (13, 9), (255, 255), (1023, 17)] {
+            for format in [XgFormat::Bc5Unorm, XgFormat::Bc7Unorm] {
+                let layout =
+                    compute_texture_layout(&desc(XgTextureDimension::Tex2D, (w, h, 1), 1, format))
+                        .expect("layout");
+                let mip = &layout.mips[0];
+                assert_eq!(mip.row_pitch_bytes % XG_ROW_PITCH_ALIGNMENT, 0);
+                assert_eq!(mip.row_pitch_bytes, bc_row_pitch_ref(w));
+                assert_eq!(
+                    mip.size_bytes,
+                    mip.row_pitch_bytes * u64::from(h.div_ceil(4))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tex3d_multi_mip_slice_pitch_and_total_bytes() {
+        // 64x32x16 RGBA8, 5 mips: 64x32x16, 32x16x8, 16x8x4, 8x4x2, 4x2x1.
+        let layout = compute_texture_layout(&desc(
+            XgTextureDimension::Tex3D,
+            (64, 32, 16),
+            5,
+            XgFormat::R8G8B8A8Unorm,
+        ))
+        .expect("layout");
+        assert_eq!(layout.swizzle_mode, XgSwizzleMode::Volume64KB);
+        assert!(!layout.eligible_for_4kib_pool);
+        assert_eq!(layout.saved_vs_64kib_bytes, 0);
+
+        let expected_depths = [16u32, 8, 4, 2, 1];
+        let mut running = 0u64;
+        for (mip, depth) in layout.mips.iter().zip(expected_depths) {
+            let row = (u64::from(mip.width) * 4).div_ceil(256) * 256;
+            let slice = row * u64::from(mip.height);
+            assert_eq!(mip.depth, depth);
+            assert_eq!(mip.row_pitch_bytes, row);
+            assert_eq!(mip.slice_pitch_bytes, slice);
+            assert_eq!(mip.size_bytes, slice * u64::from(depth));
+            let offset = running.div_ceil(512) * 512;
+            assert_eq!(mip.offset_bytes, offset);
+            running = offset + mip.size_bytes;
+        }
+        // A volume is one allocation (no array multiplier), rounded to the 64 KiB tile.
+        assert_eq!(
+            layout.total_size_bytes,
+            running.div_ceil(XG_STANDARD_TILE_BYTES) * XG_STANDARD_TILE_BYTES
+        );
+        assert_eq!(layout.base_alignment_bytes, XG_STANDARD_TILE_BYTES);
+    }
+
+    #[test]
+    fn small_mip_tails_pack_into_4kib_slabs_with_no_rows_lost() {
+        let rec = test_recorder();
+        let mut xg = XgLayoutRuntime::new();
+        let mut pool = SmallTexturePool::new(SmallTexSlabSize::Slab2MiB, true);
+
+        // 64x64 BC7 with 7 mips is far below 64 KiB and must take the small path.
+        let small = desc(
+            XgTextureDimension::Tex2D,
+            (64, 64, 1),
+            7,
+            XgFormat::Bc7Unorm,
+        );
+        let mut allocs = Vec::new();
+        for _ in 0..8 {
+            let (handle, layout) = xg.create_texture_computer(&small, &rec).expect("create");
+            assert!(layout.eligible_for_4kib_pool);
+            assert_eq!(layout.swizzle_mode, XgSwizzleMode::Standard4KB);
+            assert_eq!(layout.total_size_bytes % SMALL_TEX_BLOCK_BYTES, 0);
+            assert!(layout.total_size_bytes <= SMALL_TEX_MAX_BYTES);
+            let alloc = xg
+                .place_in_small_texture_pool(handle, &mut pool, Some(&rec))
+                .expect("pool place");
+            assert!(alloc.pooled_4kib);
+            assert_eq!(alloc.allocated_bytes % SMALL_TEX_BLOCK_BYTES, 0);
+            assert!(alloc.saved_alignment_bytes > 0);
+            allocs.push(alloc);
+        }
+        assert_eq!(pool.hits(), 8);
+        // Distinct, non-overlapping ranges inside the slab.
+        let mut ranges: Vec<(u64, u64, u64)> = allocs
+            .iter()
+            .map(|a| (a.slab_id, a.offset_in_slab, a.allocated_bytes))
+            .collect();
+        ranges.sort_unstable();
+        for pair in ranges.windows(2) {
+            if pair[0].0 == pair[1].0 {
+                assert!(pair[0].1 + pair[0].2 <= pair[1].1, "slab ranges overlap");
+            }
+        }
+
+        // A texture above 64 KiB must be refused by the small-texture pool.
+        let big = desc(
+            XgTextureDimension::Tex2D,
+            (512, 512, 1),
+            1,
+            XgFormat::Bc7Unorm,
+        );
+        let (big_handle, big_layout) = xg.create_texture_computer(&big, &rec).expect("big");
+        assert!(!big_layout.eligible_for_4kib_pool);
+        assert!(xg
+            .place_in_small_texture_pool(big_handle, &mut pool, Some(&rec))
+            .is_err());
+        assert_eq!(rec.snapshot(64).rows_lost, 0);
+    }
 }
