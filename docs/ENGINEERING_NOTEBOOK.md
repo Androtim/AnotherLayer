@@ -29,6 +29,7 @@
 - [Entry #12 — 2026-12-15: Stage 5 Input & Audio Mixing + GPU Command-Buffer Translation & Barrier Coalescing on RTX 4060 Ti (`M4`/`M5`, Block E)](#entry-12--2026-12-15-stage-5-input--audio-mixing--gpu-command-buffer-translation--barrier-coalescing-on-rtx-4060-ti-m4m5-block-e)
 - [Entry #13 — 2026-12-15: Stage 6 Multi-Pass Render Graph, 2-Pass Shadow Mapping & GPU Indirect Draws (`M5`, Block F)](#entry-13--2026-12-15-stage-6-multi-pass-render-graph-2-pass-shadow-mapping--gpu-indirect-draws-m5-block-f)
 - [Entry #14 — 2026-12-15: Stage 5/6 Dynamic PSO Cache, Descriptor Pool Ring, 120-Frame Blend/Depth Matrix, `GameInput#1` / Window Shims & Parallel Test Race Fix (`M4`/`M5`, Block G)](#entry-14--2026-12-15-stage-56-dynamic-pso-cache-descriptor-pool-ring-120-frame-blenddepth-matrix-gameinput1--window-shims--parallel-test-race-fix-m4m5-block-g)
+- [Entry #15 — 2026-12-15: Stage 6 (`M5`) Complete — Binary PM4 Command-Packet Decoder, 128 B + BDA Root-Argument Spilling & GPU Indirect-Draw Safety Pre-Clamping (`M5`, Block H)](#entry-15--2026-12-15-stage-6-m5-complete--binary-pm4-command-packet-decoder-128-b--bda-root-argument-spilling--gpu-indirect-draw-safety-pre-clamping-m5-block-h)
 - [Specifications, Citations & Credits](#specifications-citations--credits)
 
 ---
@@ -965,6 +966,74 @@ In plain terms, **Block G** builds the runtime's automatic pipeline wardrobe and
 
 ---
 
+## Entry #15 — 2026-12-15: Stage 6 (`M5`) Complete — Binary PM4 Command-Packet Decoder, 128 B + BDA Root-Argument Spilling & GPU Indirect-Draw Safety Pre-Clamping (`M5`, Block H)
+
+### Why We Built This
+Console GPUs do not call high-level Vulkan or Direct3D functions one by one—they stream raw binary `32`-bit command packets (AMD **PM4** Type-3 packets) straight out of memory ring buffers. Meanwhile, two real-world hardware limits make naive translation fragile:
+1. **The `128 B` Push-Constant Ceiling:** Vulkan guarantees at least `128 B` (`32` dwords) of ultra-fast inline `vkCmdPushConstants`, whereas console shader user-data root arguments routinely reach `256 B` (`64` dwords) or more. If you drop overflow parameters, shaders read garbage; if you force every small draw through slow descriptor updates, CPU overhead climbs.
+2. **Untrusted Indirect Draw Arguments:** When a GPU compute pass or guest ring writes `DrawIndexedIndirect` buffers directly, a single corrupted or hostile entry (such as `indexCount = 0xFFFF_FFFF` or `instanceCount = 500,000`) passed straight to `vkCmdDrawIndexedIndirect` can stall the GPU for seconds and trigger an OS Timeout Detection and Recovery (TDR) reset.
+
+In **Block H**, we closed out **Stage 6 (`M5`)** (`5` of `10` roadmap stages now complete: `M0`, `M1`, `M2`, `M3`, `M5`) with three tightly integrated layers:
+1. **From-Scratch Binary PM4 Command-Packet Decoder (`crates/rexs-rhi/src/pm4.rs`):** Decodes raw `&[u32]` Type-3 PM4 streams directly into `GuestCommandList` (`cmd_translate.rs`) and `RenderGraph` (`render_graph.rs`), validating every header, opcode, packet count, and buffer byte span before touching the GPU.
+2. **`128 B` Push-Constant + `VK_KHR_buffer_device_address` Root-Argument Spilling (`crates/rexs-rhi/src/root_spill.rs`):** Keeps `<= 128 B` guest root data on the zero-allocation inline fast path (`spill_bda_addr == 0`), and when root data exceeds `128 B` (such as `256 B` / `64` dwords), keeps the hot `112 B` (`28` dwords) inline, packs `(u64 spill_bda_addr, u32 spill_dword_count, u32 flags)` into bytes `112..128`, and writes overflow dwords into a bounded `16`-byte-aligned `VK_KHR_buffer_device_address` staging ring.
+3. **GPU Indirect-Draw Safety Pre-Clamping (`crates/rexs-rhi/src/cmd_translate.rs`):** Inserts a compute pre-clamp pass before `vkCmdDrawIndexedIndirect` that validates every indirect command against live index, vertex, instance, and draw-count limits—zeroing out hostile entries (`indexCount = 0xFFFF_FFFF`) cleanly without dropping valid scene geometry.
+
+### 15.1 Binary PM4 Packet Format, BDA Spilling & Compute Pre-Clamp Architecture
+
+<svg viewBox="0 0 820 235" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="M5 Binary PM4 Decoder, 128 B + BDA Root Spilling, and GPU Indirect Pre-Clamp Pipeline">
+  <rect x="0" y="0" width="820" height="235" rx="8" fill="#fff" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="18" y="22" font-family="sans-serif" font-size="12" font-weight="700" fill="#0f172a">Stage 6 (M5) Complete: Binary PM4 Stream -&gt; 128 B + BDA Root Spilling -&gt; GPU Indirect Pre-Clamp (Vulkan 1.4)</text>
+  <rect x="18" y="38" width="186" height="92" rx="5" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.3"/>
+  <text x="111" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#1e3a8a">1. Binary PM4 Decoder</text>
+  <text x="111" y="71" text-anchor="middle" font-family="monospace" font-size="9" fill="#1e40af">Type-3 u32 Packet Stream</text>
+  <text x="111" y="85" text-anchor="middle" font-family="monospace" font-size="9" fill="#1e40af">SET_SH_REG (256 B root)</text>
+  <text x="111" y="99" text-anchor="middle" font-family="monospace" font-size="9" fill="#1e40af">ACQUIRE_MEM + DRAW_IND_MULTI</text>
+  <text x="111" y="113" text-anchor="middle" font-family="monospace" font-size="9" fill="#2563eb">-&gt; GuestCommandList + Graph</text>
+  <line x1="204" y1="84" x2="224" y2="84" stroke="#475569" stroke-width="1.5"/>
+  <polygon points="224,80 231,84 224,88" fill="#475569"/>
+  <rect x="231" y="38" width="188" height="92" rx="5" fill="#fff7ed" stroke="#ea580c" stroke-width="1.3"/>
+  <text x="325" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#7c2d12">2. Root-Arg Spill Ring</text>
+  <text x="325" y="71" text-anchor="middle" font-family="monospace" font-size="9" fill="#9a3412">&lt;= 128 B: inline (BDA = 0)</text>
+  <text x="325" y="85" text-anchor="middle" font-family="monospace" font-size="9" fill="#9a3412">&gt; 128 B: 112 B inline +</text>
+  <text x="325" y="99" text-anchor="middle" font-family="monospace" font-size="9" fill="#9a3412">16 B trailer (u64 BDA+cnt+flg)</text>
+  <text x="325" y="113" text-anchor="middle" font-family="monospace" font-size="9" fill="#c2410c">16 B-aligned BDA spill: 144 B</text>
+  <line x1="419" y1="84" x2="439" y2="84" stroke="#475569" stroke-width="1.5"/>
+  <polygon points="439,80 446,84 439,88" fill="#475569"/>
+  <rect x="446" y="38" width="180" height="92" rx="5" fill="#fef2f2" stroke="#dc2626" stroke-width="1.3"/>
+  <text x="536" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#7f1d1d">3. GPU Compute Pre-Clamp</text>
+  <text x="536" y="71" text-anchor="middle" font-family="monospace" font-size="9" fill="#991b1b">Slot 0: 0xFFFFFFFF / 500k</text>
+  <text x="536" y="85" text-anchor="middle" font-family="monospace" font-size="9" fill="#991b1b">Clamped safely -&gt; 0 draws</text>
+  <text x="536" y="99" text-anchor="middle" font-family="monospace" font-size="9" fill="#991b1b">Slots 1-2: valid 3D passed</text>
+  <text x="536" y="113" text-anchor="middle" font-family="monospace" font-size="9" fill="#b91c1c">PSB64 BDA read: diff=0</text>
+  <line x1="626" y1="84" x2="646" y2="84" stroke="#475569" stroke-width="1.5"/>
+  <polygon points="646,80 653,84 646,88" fill="#475569"/>
+  <rect x="653" y="38" width="149" height="92" rx="5" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.3"/>
+  <text x="727" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#14532d">4. Live 3D Render</text>
+  <text x="727" y="71" text-anchor="middle" font-family="monospace" font-size="9" fill="#166534">vkCmdDrawIndexedIndirect</text>
+  <text x="727" y="85" text-anchor="middle" font-family="monospace" font-size="9" fill="#166534">FS reads BDA RGBA tint</text>
+  <text x="727" y="99" text-anchor="middle" font-family="monospace" font-size="9" fill="#166534">1280x720 + D32_SFLOAT</text>
+  <text x="727" y="113" text-anchor="middle" font-family="monospace" font-size="9" fill="#15803d">SSIM = 0.999907 (0 inv)</text>
+  <rect x="18" y="144" width="784" height="74" rx="5" fill="#faf5ff" stroke="#9333ea" stroke-width="1.2"/>
+  <text x="410" y="163" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#581c87">Live RTX 4060 Ti Verification (rexs-gpu-probe --m5-pm4-live -&gt; progress/traces/m5-pm4-live-hardware.json)</text>
+  <text x="410" y="181" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#6b21a8">27 PM4 packets (255 dwords, 3 barriers, 2 passes) | 256 B root -&gt; 112 B inline + 144 B BDA@0x000000000eaa0000 (diff_dwords = 0)</text>
+  <text x="410" y="199" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#6b21a8">Indirect raw=3 clamped=1 passed=2 (0 TDRs) | max_ch_diff=1 | gpu=261 us | 61,440 B saved by 4 KiB pool | rows_lost = 0</text>
+</svg>
+
+- **Supported PM4 Type-3 Opcodes (`crates/rexs-rhi/src/pm4.rs`):** `NOP` (`0x10`), `DISPATCH_DIRECT` (`0x15`), `DRAW_INDEX_INDIRECT` (`0x24`), `INDEX_BASE` (`0x26`), `DRAW_INDEX_2` (`0x27`), `INDEX_TYPE` (`0x2A`), `DRAW_INDEX_INDIRECT_MULTI` (`0x2C`), `EVENT_WRITE` (`0x46`), `ACQUIRE_MEM` (`0x58`), `SET_CONTEXT_REG` (`0x69`), and `SET_SH_REG` (`0x76`). Every packet enforces `type == 3`, reserved-bit masking, stream bounds, and buffer offset/stride validation with zero panics or UB.
+- **Cross-Platform Vulkan-Only Probe (`--m5-pm4-live`):** Uses `PhysicalStorageBuffer64` (`VK_KHR_buffer_device_address`) and `vkCmdDrawIndexedIndirect` purely on Vulkan 1.4 (D3D12 adapter probing optional on Windows) so Linux contributors (`@arthurvanl` and `@Duty188`) can run the exact same verification natively.
+
+### 15.2 Live RTX 4060 Ti Results (`rexs-gpu-probe --m5-pm4-live`)
+
+| Check / Subsystem | Observed Live Hardware Result (`RTX 4060 Ti`, Vulkan `1.4.357`) |
+| :--- | :--- |
+| **Binary PM4 Stream Decode** | **`27` packets** (`255` `u32` words) → `GuestCommandList` + **`2`-pass `RenderGraph`**, `3` barriers decoded |
+| **`128 B` + BDA Root Spilling** | **`256 B` (`64` dwords)** → `112 B` inline + `144 B` at **`BDA 0x000000000eaa0000`** (`diff_dwords = 0` bit-exact shader readback) |
+| **GPU Indirect-Draw Safety Pre-Clamp** | `3` raw draws → **`1` hostile draw clamped** (`0xFFFF_FFFF` / `500,000` → `0`) + **`2` valid draws passed** · **`0` GPU hangs / TDRs** |
+| **Live 3D Frame (`1280×720` `D32_SFLOAT`)** | **`SSIM = 0.999907`** · `max_channel_diff = 1` · **`0` depth inversions** · fragment shader read BDA-spilled RGBA tint `[1.0, 0.92, 0.98, 1.0]` |
+| **Execution & Lossless Telemetry** | **`261 µs` GPU** · `2 × 1,843,200 B` `HOST_CACHED` chunks (`0` cap hits) · `61,440 B` saved (`4 KiB` pool) · **`rows_lost = 0`** (`progress/traces/m5-pm4-live-hardware.json`) [10] |
+
+---
+
 ## Specifications, Citations & Credits
 
 ### Technical Specifications & Legal References
@@ -978,7 +1047,7 @@ In plain terms, **Block G** builds the runtime's automatic pipeline wardrobe and
 - **[7] Microsoft Corporation.** *Microsoft GDK & Win32 Public Developer Documentation* — Xbox Graphics Texture Layout (`XG` / `XGCreateTextureComputer`), Audio Hardware Acceleration (`AcpHal` / `xapu` / `chad`), `XAudio2`, `XInput` (`XInputGetState`, `XInputSetState`, `XInputGetCapabilities`), `GameInput`, and console media lifecycle interfaces.
 - **[8] Advanced Micro Devices (AMD).** *AMD FidelityFX SDK Open-Source Loader Contract* — `ffxCreateContext`, `ffxDestroyContext`, `ffxQuery`, `ffxDispatch`, quality modes, and Halton jitter guidance. `gpuopen.com/manuals/fidelityfx_sdk/`
 - **[9] European Union & French Republic.** *EU Directive 2009/24/EC (Article 6 — Software Interoperability)*; *French Law No. 2004-575 (LCEN Art. 6-III-2)*; and *General Data Protection Regulation (GDPR)*.
-- **[10] ReXS Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #14, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, and `m5-pso-matrix-hardware.json`).
+- **[10] ReXS Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #15, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, and `m5-pm4-live-hardware.json`).
 
 ### Credits & Acknowledgments
 

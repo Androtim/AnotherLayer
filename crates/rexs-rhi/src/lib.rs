@@ -8,8 +8,10 @@ pub mod cmd_translate;
 pub mod d3d12;
 pub mod gpu_va;
 pub mod oracle;
+pub mod pm4;
 pub mod pso_cache;
 pub mod render_graph;
+pub mod root_spill;
 pub mod swapchain;
 pub mod vulkan;
 pub mod vulkan_3d;
@@ -25,10 +27,13 @@ pub use allocator::{
     SMALL_TEX_MAX_BYTES, STANDARD_TEXTURE_PLACEMENT_BYTES,
 };
 pub use cmd_translate::{
-    execute_translated_guest_command_list, validate_and_lower_command_list, CmdTranslateRunResult,
+    build_m5_pm4_bda_frag_spv, build_m5_pm4_preclamp_and_bda_comp_spv, execute_m5_pm4_live,
+    execute_translated_guest_command_list, preclamp_indirect_draw_args_cpu,
+    reference_m5_pm4_scene_rgba8, validate_and_lower_command_list, CmdTranslateRunResult,
     GuestBarrier, GuestBufferDesc, GuestBufferId, GuestBufferRole, GuestCommand, GuestCommandList,
     GuestExecutionAssets, GuestImageDesc, GuestImageId, GuestImageRole, GuestPipelineDesc,
-    GuestPipelineId, GuestPipelineKind, GuestResourceState, GuestResourceTarget, LoweredCommand,
+    GuestPipelineId, GuestPipelineKind, GuestResourceState, GuestResourceTarget,
+    IndirectDrawBounds, IndirectPreClampReport, LoweredCommand, M5Pm4LiveResult,
     ValidatedCommandSchedule,
 };
 pub use d3d12::{
@@ -47,6 +52,21 @@ pub use oracle::{
     OraclePipelineDesc, OracleTextureHandle, OracleVertex, ReferenceRhiDevice, ResourceState,
     ScissorRect, ViewportRect, WindingOrder, ORACLE_TARGET_SIZE,
 };
+pub use pm4::{
+    decode_pm4_stream, decode_resource_state_tag, decode_type3_header, encode_resource_state_tag,
+    encode_type3_header, Pm4DecodeOutput, Pm4EventKind, Pm4IndexType, Pm4IndirectDrawRecord,
+    Pm4Opcode, Pm4PacketHeader, Pm4ResourceTable, Pm4StreamEncoder, CTX_REG_BLEND_STATE,
+    CTX_REG_CLEAR_COLOR_A, CTX_REG_CLEAR_COLOR_B, CTX_REG_CLEAR_COLOR_G, CTX_REG_CLEAR_COLOR_R,
+    CTX_REG_CLEAR_DEPTH, CTX_REG_COLOR_TARGET_ID, CTX_REG_DEPTH_STATE, CTX_REG_DEPTH_TARGET_ID,
+    CTX_REG_PASS_CONTROL, CTX_REG_TARGET_HEIGHT, CTX_REG_TARGET_WIDTH,
+    CTX_REG_VIEWPORT_SCISSOR_BASE, INDIRECT_COMMAND_MIN_STRIDE_BYTES, PM4_IT_ACQUIRE_MEM,
+    PM4_IT_DISPATCH_DIRECT, PM4_IT_DRAW_INDEX_2, PM4_IT_DRAW_INDEX_INDIRECT,
+    PM4_IT_DRAW_INDEX_INDIRECT_MULTI, PM4_IT_EVENT_WRITE, PM4_IT_INDEX_BASE, PM4_IT_INDEX_TYPE,
+    PM4_IT_NOP, PM4_IT_SET_CONTEXT_REG, PM4_IT_SET_SH_REG, PM4_MAX_USER_DATA_DWORDS,
+    PM4_PACKET_TYPE_3, PM4_SHADER_TYPE_COMPUTE, PM4_SHADER_TYPE_GRAPHICS, SH_REG_PIPELINE_ID,
+    SH_REG_STORAGE_BASE, SH_REG_TEXTURE_BASE, SH_REG_UBO_BASE, SH_REG_USER_DATA_BASE,
+    SH_REG_VERTEX_BUFFER_BASE,
+};
 pub use pso_cache::{
     build_m5_pso_matrix_scene, execute_m5_pso_blend_matrix, reference_m5_pso_matrix_rgba8,
     BlendMode, DescriptorPoolRing, DescriptorPoolRingStats, DescriptorPoolSlot,
@@ -59,6 +79,12 @@ pub use render_graph::{
     GraphAccessState, GraphBarrierOp, GraphPassId, GraphResourceDesc, GraphResourceId,
     GraphResourceKind, M5RenderGraphRunResult, M5RenderGraphShaders, PassKind, PassResourceAccess,
     RenderGraph, RenderPassNode, ScheduledPass, M5_SHADOW_MAP_SIZE,
+};
+pub use root_spill::{
+    RootArgumentAllocation, RootSpillRing, VulkanRootSpillRing, DEFAULT_ROOT_SPILL_RING_BYTES,
+    INLINE_SPILL_PREFIX_BYTES, INLINE_SPILL_PREFIX_DWORDS, PUSH_CONSTANT_BUDGET_BYTES,
+    PUSH_CONSTANT_BUDGET_DWORDS, ROOT_SPILL_ALIGN_BYTES, ROOT_SPILL_FLAG_ACTIVE,
+    SPILL_TRAILER_BYTES,
 };
 pub use swapchain::{
     probe_display_capabilities, DisplayProbeReport, PresentMode, SwapchainBackbufferView,

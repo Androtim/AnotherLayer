@@ -902,6 +902,14 @@ pub(crate) struct VkPipelineRenderingCreateInfo {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct VkPushConstantRange {
+    pub(crate) stage_flags: VkFlags,
+    pub(crate) offset: u32,
+    pub(crate) size: u32,
+}
+
+#[repr(C)]
 pub(crate) struct VkPipelineLayoutCreateInfo {
     pub(crate) s_type: u32,
     pub(crate) p_next: *const c_void,
@@ -1173,6 +1181,8 @@ type FnCmdBindVertexBuffers =
     unsafe extern "system" fn(VkCommandBuffer, u32, u32, *const VkBuffer, *const VkDeviceSize);
 type FnCmdBindIndexBuffer = unsafe extern "system" fn(VkCommandBuffer, VkBuffer, VkDeviceSize, u32);
 type FnCmdDrawIndexed = unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32, i32, u32);
+pub(crate) type FnCmdPushConstants =
+    unsafe extern "system" fn(VkCommandBuffer, VkPipelineLayout, VkFlags, u32, u32, *const c_void);
 
 #[cfg(windows)]
 mod dynlib {
@@ -1426,6 +1436,7 @@ pub(crate) struct DeviceFns {
     pub(crate) cmd_bind_vertex_buffers: FnCmdBindVertexBuffers,
     pub(crate) cmd_bind_index_buffer: FnCmdBindIndexBuffer,
     pub(crate) cmd_draw_indexed: FnCmdDrawIndexed,
+    pub(crate) cmd_push_constants: FnCmdPushConstants,
 }
 
 pub(crate) unsafe fn device_proc<T: Copy>(
@@ -1862,6 +1873,7 @@ impl DeviceFns {
             cmd_bind_vertex_buffers: device_proc(gdpa, device, b"vkCmdBindVertexBuffers\0")?,
             cmd_bind_index_buffer: device_proc(gdpa, device, b"vkCmdBindIndexBuffer\0")?,
             cmd_draw_indexed: device_proc(gdpa, device, b"vkCmdDrawIndexed\0")?,
+            cmd_push_constants: device_proc(gdpa, device, b"vkCmdPushConstants\0")?,
         })
     }
 }

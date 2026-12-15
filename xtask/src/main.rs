@@ -1033,6 +1033,24 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
         );
     }
 
+    if let Some(val) = load_json(
+        root,
+        "progress/traces/m5-pm4-live-hardware.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_live_hardware_trace(
+            &val,
+            "progress/traces/m5-pm4-live-hardware.json",
+            &mut violations,
+        );
+        validate_m5_pm4_live_trace(
+            &val,
+            "progress/traces/m5-pm4-live-hardware.json",
+            &mut violations,
+        );
+    }
+
     if violations.is_empty() {
         Ok(checked)
     } else {
@@ -1988,6 +2006,59 @@ fn validate_m5_render_graph_trace(val: &JsonVal, path: &str, violations: &mut Ve
                 path: path.to_owned(),
                 rule: "devlog-schema",
                 detail: format!("M5 render-graph trace requires `{zero_key} == 0`"),
+            }),
+        }
+    }
+}
+
+fn validate_m5_pm4_live_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
+    let Some(obj) = val.as_obj() else {
+        return;
+    };
+    let Some(pm4) = obj.get("m5_pm4_live").and_then(JsonVal::as_obj) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M5 PM4 live trace missing `m5_pm4_live` object".to_owned(),
+        });
+        return;
+    };
+    for (key, min_val) in [
+        ("pm4_packet_count", 10.0),
+        ("root_total_dwords", 64.0),
+        ("root_inline_bytes", 112.0),
+        ("root_spill_bytes", 144.0),
+        ("indirect_clamped_draws", 1.0),
+        ("indirect_passed_draws", 2.0),
+    ] {
+        match pm4.get(key) {
+            Some(JsonVal::Num(n)) if *n >= min_val => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M5 PM4 live trace requires `{key} >= {min_val}`"),
+            }),
+        }
+    }
+    match pm4.get("ssim") {
+        Some(JsonVal::Num(s)) if *s >= 0.999 => {}
+        _ => violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M5 PM4 live trace requires `ssim >= 0.999`".to_owned(),
+        }),
+    }
+    for zero_key in [
+        "root_diff_dwords",
+        "depth_occlusion_inversions",
+        "readback_cap_hits",
+    ] {
+        match pm4.get(zero_key) {
+            Some(JsonVal::Num(n)) if *n == 0.0 => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M5 PM4 live trace requires `{zero_key} == 0`"),
             }),
         }
     }
