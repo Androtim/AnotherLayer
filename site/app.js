@@ -1106,6 +1106,11 @@
           el("span", `pill ${statusClass(rig.m2_bringup_status || "pending")}`, rig.m2_bringup_label)
         );
       }
+      if (rig.m4_4k_parity_label) {
+        right.appendChild(
+          el("span", `pill ${statusClass(rig.m4_4k_parity_status || "pending")}`, rig.m4_4k_parity_label)
+        );
+      }
       right.appendChild(
         el(
           "span",

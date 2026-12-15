@@ -34,6 +34,25 @@ mod imp {
     /// Unavailable stub on non-Windows platforms.
     pub struct D3D12Device;
 
+    /// Stub DXGI display/VRR capability report on non-Windows hosts.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct DxgiDisplayProbe {
+        pub allow_tearing_supported: bool,
+        pub hdr_output_active: bool,
+        pub bits_per_color: u32,
+        pub color_space: u32,
+        pub max_luminance_nits: f32,
+        pub min_luminance_nits: f32,
+    }
+
+    pub fn probe_dxgi_display_capabilities() -> Result<DxgiDisplayProbe, RexsError> {
+        Err(RexsError::new(
+            ErrorKind::Unsupported,
+            "rhi::d3d12",
+            "DXGI display probe unavailable on non-Windows host",
+        ))
+    }
+
     pub fn enumerate_d3d12_adapters() -> Result<Vec<D3D12AdapterInfo>, RexsError> {
         Err(RexsError::new(
             ErrorKind::Unsupported,
@@ -173,12 +192,24 @@ mod imp {
         }
     }
 
-    // Spec: Windows SDK 10.0.22000.0 shared/dxgi1_4.h & um/d3d12.h
+    // Spec: Windows SDK 10.0.22000.0 shared/dxgi1_4.h, dxgi1_5.h, dxgi1_6.h & um/d3d12.h
     const IID_IDXGIFACTORY4: Guid = guid(
         0x1bc6_ea02,
         0xef36,
         0x464f,
         [0xbf, 0x0c, 0x21, 0xca, 0x39, 0xe5, 0x16, 0x8a],
+    );
+    const IID_IDXGIFACTORY5: Guid = guid(
+        0x7632_e1f5,
+        0xee65,
+        0x4dca,
+        [0x87, 0xfd, 0x84, 0xcd, 0x75, 0xf8, 0x83, 0x8d],
+    );
+    const IID_IDXGIOUTPUT6: Guid = guid(
+        0x0683_46e8,
+        0xaaec,
+        0x4b84,
+        [0xad, 0xd7, 0x13, 0x7f, 0x51, 0x3f, 0x77, 0xa1],
     );
     const IID_IDXGIADAPTER3: Guid = guid(
         0x6459_67a4,
@@ -562,6 +593,136 @@ mod imp {
     fn utf16_fixed_to_string(buf: &[u16]) -> String {
         let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         String::from_utf16_lossy(&buf[..len])
+    }
+
+    /// Live Windows DXGI 1.5/1.6 display VRR (`DXGI_FEATURE_PRESENT_ALLOW_TEARING`) & HDR output probe.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct DxgiDisplayProbe {
+        pub allow_tearing_supported: bool,
+        pub hdr_output_active: bool,
+        pub bits_per_color: u32,
+        pub color_space: u32,
+        pub max_luminance_nits: f32,
+        pub min_luminance_nits: f32,
+    }
+
+    #[repr(C)]
+    struct DxgiOutputDesc1 {
+        device_name: [u16; 32],
+        desktop_coordinates: [i32; 4],
+        attached_to_desktop: i32,
+        rotation: u32,
+        monitor: *mut c_void,
+        bits_per_color: u32,
+        color_space: u32,
+        red_primary: [f32; 2],
+        green_primary: [f32; 2],
+        blue_primary: [f32; 2],
+        white_point: [f32; 2],
+        min_luminance: f32,
+        max_luminance: f32,
+        max_full_frame_luminance: f32,
+    }
+
+    /// Queries `IDXGIFactory5::CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING)` and
+    /// `IDXGIOutput6::GetDesc1` on the primary output.
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_5/nf-dxgi1_5-idxgifactory5-checkfeaturesupport
+    pub fn probe_dxgi_display_capabilities() -> Result<DxgiDisplayProbe, RexsError> {
+        const DXGI_FEATURE_PRESENT_ALLOW_TEARING: u32 = 0;
+        const DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020: u32 = 12;
+
+        let libs = DxLibraries::open()?;
+        let mut factory4: *mut ComObj = ptr::null_mut();
+        let hr = unsafe { (libs.create_dxgi_factory2)(0, &IID_IDXGIFACTORY4, &mut factory4) };
+        if hr != S_OK || factory4.is_null() {
+            return Err(RexsError::new(
+                ErrorKind::BackendFailure,
+                "rhi::d3d12",
+                format!("CreateDXGIFactory2 failed: 0x{hr:08x}"),
+            ));
+        }
+
+        let mut allow_tearing_supported = false;
+        let mut factory5: *mut ComObj = ptr::null_mut();
+        if unsafe { com_query_interface(factory4, &IID_IDXGIFACTORY5, &mut factory5) } == S_OK
+            && !factory5.is_null()
+        {
+            type FnCheckFeatureSupport =
+                unsafe extern "system" fn(*mut ComObj, u32, *mut c_void, u32) -> Hresult;
+            let check_feature: FnCheckFeatureSupport = unsafe { vtbl_slot(factory5, 28) };
+            let mut allow_tearing: i32 = 0;
+            if unsafe {
+                check_feature(
+                    factory5,
+                    DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                    (&raw mut allow_tearing).cast(),
+                    std::mem::size_of::<i32>() as u32,
+                )
+            } == S_OK
+            {
+                allow_tearing_supported = allow_tearing != 0;
+            }
+            unsafe { com_release(factory5) };
+        }
+
+        let mut hdr_output_active = false;
+        let mut bits_per_color = 8u32;
+        let mut color_space = 0u32;
+        let mut max_luminance_nits = 80.0f32;
+        let mut min_luminance_nits = 0.0f32;
+
+        type FnEnumAdapters1 =
+            unsafe extern "system" fn(*mut ComObj, u32, *mut *mut ComObj) -> Hresult;
+        type FnEnumOutputs =
+            unsafe extern "system" fn(*mut ComObj, u32, *mut *mut ComObj) -> Hresult;
+        type FnGetDesc1Output6 =
+            unsafe extern "system" fn(*mut ComObj, *mut DxgiOutputDesc1) -> Hresult;
+
+        let enum_adapters1: FnEnumAdapters1 = unsafe { vtbl_slot(factory4, 12) };
+        for a_idx in 0..8u32 {
+            let mut adapter1: *mut ComObj = ptr::null_mut();
+            if unsafe { enum_adapters1(factory4, a_idx, &mut adapter1) } != S_OK
+                || adapter1.is_null()
+            {
+                break;
+            }
+            let enum_outputs: FnEnumOutputs = unsafe { vtbl_slot(adapter1, 7) };
+            let mut output: *mut ComObj = ptr::null_mut();
+            let got_out =
+                unsafe { enum_outputs(adapter1, 0, &mut output) } == S_OK && !output.is_null();
+            if got_out {
+                let mut output6: *mut ComObj = ptr::null_mut();
+                if unsafe { com_query_interface(output, &IID_IDXGIOUTPUT6, &mut output6) } == S_OK
+                    && !output6.is_null()
+                {
+                    let get_desc1: FnGetDesc1Output6 = unsafe { vtbl_slot(output6, 27) };
+                    let mut out_desc: DxgiOutputDesc1 = unsafe { zeroed() };
+                    if unsafe { get_desc1(output6, &mut out_desc) } == S_OK {
+                        bits_per_color = out_desc.bits_per_color;
+                        color_space = out_desc.color_space;
+                        max_luminance_nits = out_desc.max_luminance;
+                        min_luminance_nits = out_desc.min_luminance;
+                        hdr_output_active =
+                            out_desc.color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+                    }
+                    unsafe { com_release(output6) };
+                }
+                unsafe { com_release(output) };
+                unsafe { com_release(adapter1) };
+                break;
+            }
+            unsafe { com_release(adapter1) };
+        }
+
+        unsafe { com_release(factory4) };
+        Ok(DxgiDisplayProbe {
+            allow_tearing_supported,
+            hdr_output_active,
+            bits_per_color,
+            color_space,
+            max_luminance_nits,
+            min_luminance_nits,
+        })
     }
 
     /// Enumerates DXGI hardware/software adapters available on Windows.
@@ -1583,7 +1744,10 @@ mod imp {
     }
 }
 
-pub use imp::{enumerate_d3d12_adapters, D3D12AdapterInfo, D3D12Device};
+pub use imp::{
+    enumerate_d3d12_adapters, probe_dxgi_display_capabilities, D3D12AdapterInfo, D3D12Device,
+    DxgiDisplayProbe,
+};
 
 #[cfg(test)]
 mod tests {

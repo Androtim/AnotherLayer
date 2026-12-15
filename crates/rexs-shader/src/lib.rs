@@ -25,10 +25,13 @@ pub use rdna2::{
     VectorCmpOp,
 };
 pub use spirv::{
-    build_rdna2_compute_alu_program, build_rdna2_rayquery_program, compile_m4_compute_alu_shader,
-    compile_m4_rayquery_shader, compile_rdna2_to_spirv, emit_spirv, reference_compute_alu_f32,
+    build_rdna2_4k_rtoff_program, build_rdna2_4k_rton_program, build_rdna2_compute_alu_program,
+    build_rdna2_rayquery_program, compile_m4_4k_rtoff_shader, compile_m4_4k_rton_shader,
+    compile_m4_compute_alu_shader, compile_m4_rayquery_shader, compile_rdna2_to_spirv, emit_spirv,
+    reference_4k_rtoff_rgba8, reference_4k_rton_rgba8, reference_compute_alu_f32,
     reference_rayquery_triangle_rgba8, validate_spirv, CompiledRdna2Shader, SpirvCompileResult,
-    SpirvValidationReport, M4_TRIANGLE_VERTICES, SPIRV_MAGIC, SPIRV_VERSION_1_5,
+    SpirvValidationReport, M4_4K_RT_TRIANGLE_VERTICES, M4_TRIANGLE_VERTICES, SPIRV_MAGIC,
+    SPIRV_VERSION_1_5,
 };
 
 #[cfg(test)]
@@ -102,5 +105,27 @@ mod tests {
         let mut compiled = compile_m4_compute_alu_shader(WaveTarget::Wave32, None).unwrap();
         compiled.spirv.words[0] = 0xDEAD_BEEF;
         assert!(validate_spirv(&compiled.spirv.words).is_err());
+    }
+
+    #[test]
+    fn compiles_4k_rtoff_and_rton_rdna2_shaders_to_valid_spirv_1_5() {
+        let rtoff = compile_m4_4k_rtoff_shader(WaveTarget::Wave32, None)
+            .expect("4K RT OFF shader compiles cleanly");
+        assert!(!rtoff.spirv.validation.uses_ray_query);
+        assert!(rtoff.spirv.validation.uses_subgroup_ops);
+        assert_eq!(rtoff.ir_module.telemetry.bvh64_ops_lowered, 0);
+
+        let rton = compile_m4_4k_rton_shader(WaveTarget::Wave32, None)
+            .expect("4K RT ON shader compiles cleanly");
+        assert!(rton.spirv.validation.uses_ray_query);
+        assert!(rton.spirv.validation.uses_subgroup_ops);
+        assert_eq!(rton.ir_module.telemetry.bvh64_ops_lowered, 1);
+
+        let (off_rgba, off_hits) = reference_4k_rtoff_rgba8(64, 64);
+        let (on_rgba, on_hits) = reference_4k_rton_rgba8(64, 64);
+        assert_eq!(off_rgba.len(), 64 * 64 * 4);
+        assert_eq!(on_rgba.len(), 64 * 64 * 4);
+        assert!(off_hits > 900 && on_hits > 900);
+        assert_ne!(off_rgba, on_rgba);
     }
 }

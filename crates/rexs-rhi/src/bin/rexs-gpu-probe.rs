@@ -6,14 +6,19 @@ use rexs_core::{
 };
 use rexs_rhi::{
     build_oracle_clear_color, build_oracle_gradient_triangle, compute_ssim_rgba8, diff_rgba8,
-    enumerate_d3d12_adapters, enumerate_vulkan_adapters, execute_rdna2_compute_alu,
-    execute_rdna2_rayquery_triangle, AdaptiveBudgetConfig, AdaptiveVramController, AllocatorConfig,
-    CommandQueueDesc, CommandQueueKind, D3D12Device, ExternalVulkanPressure, GpuResourceAllocator,
-    GraphicsDevice, PressureLevel, ReferenceRhiDevice, VulkanDevice, VulkanPlacedBlock,
-    VulkanStreamingConfig, VulkanStreamingEngine, DEFAULT_REUSE_CACHE_CEILING_BYTES,
-    ORACLE_TARGET_SIZE,
+    downscale_rgba8_box_4x, encode_png_rgba8, enumerate_d3d12_adapters, enumerate_vulkan_adapters,
+    execute_rdna2_4k_rtoff, execute_rdna2_4k_rton, execute_rdna2_compute_alu,
+    execute_rdna2_rayquery_triangle, probe_display_capabilities, AdaptiveBudgetConfig,
+    AdaptiveVramController, AllocatorConfig, CommandQueueDesc, CommandQueueKind, D3D12Device,
+    ExternalVulkanPressure, GpuResourceAllocator, GraphicsDevice, Parity4kRunResult, PresentMode,
+    PressureLevel, ReferenceRhiDevice, SwapchainBridge, SwapchainColorFormat, SwapchainConfig,
+    SwapchainState, VulkanDevice, VulkanPlacedBlock, VulkanStreamingConfig, VulkanStreamingEngine,
+    DEFAULT_REUSE_CACHE_CEILING_BYTES, M4_4K_HEIGHT, M4_4K_WIDTH, ORACLE_TARGET_SIZE,
 };
-use rexs_shader::{compile_m4_compute_alu_shader, compile_m4_rayquery_shader, WaveTarget};
+use rexs_shader::{
+    compile_m4_4k_rtoff_shader, compile_m4_4k_rton_shader, compile_m4_compute_alu_shader,
+    compile_m4_rayquery_shader, WaveTarget,
+};
 use std::collections::BTreeMap;
 use std::env;
 use std::fmt::Write as _;
@@ -27,6 +32,7 @@ enum ProbeMode {
     M2Bringup,
     M3Pressure,
     M4RayQuery,
+    M4Parity4k,
 }
 
 fn default_trace_path(mode: ProbeMode) -> PathBuf {
@@ -34,6 +40,7 @@ fn default_trace_path(mode: ProbeMode) -> PathBuf {
         ProbeMode::M2Bringup => "progress/traces/m2-live-gpu-bringup.json",
         ProbeMode::M3Pressure => "progress/traces/m3-live-vram-pressure.json",
         ProbeMode::M4RayQuery => "progress/traces/m4-shader-rayquery-hardware.json",
+        ProbeMode::M4Parity4k => "progress/traces/m4-4k-parity-hardware.json",
     };
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     manifest_dir
@@ -71,6 +78,7 @@ fn escape_json(s: &str) -> String {
 
 fn main() -> ExitCode {
     let mut custom_out: Option<PathBuf> = None;
+    let mut capture_dir: Option<PathBuf> = None;
     let mut mode = ProbeMode::M2Bringup;
     let args: Vec<String> = env::args().skip(1).collect();
     let mut i = 0usize;
@@ -84,12 +92,22 @@ fn main() -> ExitCode {
                 mode = ProbeMode::M4RayQuery;
                 i += 1;
             }
+            "--m4-4k-parity" => {
+                mode = ProbeMode::M4Parity4k;
+                i += 1;
+            }
+            "--capture-dir" if i + 1 < args.len() => {
+                capture_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
             "--out" if i + 1 < args.len() => {
                 custom_out = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--help" | "-h" => {
-                println!("Usage: rexs-gpu-probe [--m3-pressure | --m4-rayquery] [--out <path>]");
+                println!(
+                    "Usage: rexs-gpu-probe [--m3-pressure | --m4-rayquery | --m4-4k-parity] [--capture-dir <dir>] [--out <path>]"
+                );
                 return ExitCode::SUCCESS;
             }
             other => {
@@ -103,6 +121,7 @@ fn main() -> ExitCode {
     match mode {
         ProbeMode::M3Pressure => return run_m3_pressure_soak(out_path),
         ProbeMode::M4RayQuery => return run_m4_rayquery_probe(out_path),
+        ProbeMode::M4Parity4k => return run_m4_4k_parity_probe(out_path, capture_dir),
         ProbeMode::M2Bringup => {}
     }
 
@@ -1742,6 +1761,462 @@ fn run_m4_rayquery_probe(out_path: PathBuf) -> ExitCode {
 
     println!(
         "[trace] wrote M4 hardware RayQuery telemetry to {} (rows_lost={}, events={})",
+        out_path.display(),
+        snap.rows_lost,
+        snap.event_count
+    );
+    ExitCode::SUCCESS
+}
+
+fn write_4k_run_json(out: &mut String, name: &str, r: &Parity4kRunResult, comma: &str) {
+    let _ = writeln!(out, "    \"{name}\": {{");
+    let _ = writeln!(out, "      \"rt_enabled\": {},", r.rt_enabled);
+    let _ = writeln!(out, "      \"resolution\": \"{}x{}\",", r.width, r.height);
+    let _ = writeln!(out, "      \"pixel_count\": {},", r.pixel_count);
+    let _ = writeln!(out, "      \"gpu_hit_pixels\": {},", r.gpu_hit_pixels);
+    let _ = writeln!(out, "      \"ref_hit_pixels\": {},", r.ref_hit_pixels);
+    let _ = writeln!(out, "      \"ssim\": {:.6},", r.ssim);
+    let _ = writeln!(out, "      \"diff_pixels\": {},", r.diff_pixels);
+    let _ = writeln!(out, "      \"max_channel_diff\": {},", r.max_channel_diff);
+    let _ = writeln!(out, "      \"gpu_fnv1a_64\": \"{}\",", r.fnv1a_64_hex);
+    let _ = writeln!(out, "      \"gpu_sha256\": \"{}\",", r.sha256_hex);
+    let _ = writeln!(out, "      \"ref_fnv1a_64\": \"{}\",", r.ref_fnv1a_64_hex);
+    let _ = writeln!(out, "      \"ref_sha256\": \"{}\",", r.ref_sha256_hex);
+    let _ = writeln!(out, "      \"gpu_exec_time_us\": {},", r.gpu_exec_time_us);
+    let _ = writeln!(
+        out,
+        "      \"gpu_exec_time_ms\": {:.3},",
+        r.gpu_exec_time_us as f64 / 1000.0
+    );
+    let _ = writeln!(
+        out,
+        "      \"total_wall_time_us\": {},",
+        r.total_wall_time_us
+    );
+    let _ = writeln!(out, "      \"readback_chunks\": {},", r.readback_chunks);
+    let _ = writeln!(
+        out,
+        "      \"readback_chunk_bytes\": {},",
+        r.readback_chunk_bytes
+    );
+    let _ = writeln!(out, "      \"blas_size_bytes\": {},", r.blas_size_bytes);
+    let _ = writeln!(out, "      \"tlas_size_bytes\": {},", r.tlas_size_bytes);
+    let _ = writeln!(
+        out,
+        "      \"vram_used_before_bytes\": {},",
+        r.vram_used_before_bytes
+    );
+    let _ = writeln!(
+        out,
+        "      \"vram_used_peak_bytes\": {},",
+        r.vram_used_peak_bytes
+    );
+    let _ = writeln!(out, "      \"vram_budget_bytes\": {}", r.vram_budget_bytes);
+    let _ = writeln!(out, "    }}{comma}");
+}
+
+fn run_m4_4k_parity_probe(out_path: PathBuf, capture_dir: Option<PathBuf>) -> ExitCode {
+    let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+        "m4-4k-parity-hardware",
+        "ReXS",
+        "m4-g2-live",
+        HostCpuFeatures {
+            sse4_2: true,
+            avx: true,
+            avx2: true,
+            xsave: true,
+            sse4a_supported: false,
+            clzero_supported: false,
+        },
+        false,
+        RunKind::LiveHardware,
+    ));
+
+    let vk_dev = match VulkanDevice::new_best_hardware(Some(&recorder)) {
+        Ok(dev) => dev,
+        Err(err) => {
+            eprintln!("VulkanDevice bring-up failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if !vk_dev.supports_hardware_ray_query() {
+        eprintln!(
+            "Active Vulkan GPU does not support VK_KHR_ray_query + VK_KHR_acceleration_structure"
+        );
+        return ExitCode::FAILURE;
+    }
+    let d3d_dev = match D3D12Device::new_best_hardware(Some(&recorder)) {
+        Ok(dev) => dev,
+        Err(err) => {
+            eprintln!("D3D12Device bring-up failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let vk_budget = match vk_dev.query_memory_budget() {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("VK_EXT_memory_budget query failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let (d3d_budget_b, d3d_usage_b, _, _) =
+        d3d_dev.query_video_memory_details().unwrap_or((0, 0, 0, 0));
+
+    let mut alloc = GpuResourceAllocator::new(AllocatorConfig::default());
+    let mut ctrl = AdaptiveVramController::new(AdaptiveBudgetConfig::default())
+        .expect("default adaptive config valid");
+    let _ = alloc.update_adaptive_budget(&mut ctrl, &vk_budget, Some(&recorder));
+
+    // 1. Live Display / HDR10 / VRR Swapchain Bridge Probe + Resize Lifecycle Verification
+    let disp = probe_display_capabilities(Some(&vk_dev));
+    let dxgi_allow_tearing = disp
+        .dxgi_probe
+        .as_ref()
+        .is_some_and(|p| p.allow_tearing_supported);
+    let dxgi_hdr_active = disp
+        .dxgi_probe
+        .as_ref()
+        .is_some_and(|p| p.hdr_output_active);
+    let dxgi_bpc = disp.dxgi_probe.as_ref().map_or(8, |p| p.bits_per_color);
+    let dxgi_max_nits = disp
+        .dxgi_probe
+        .as_ref()
+        .map_or(80.0, |p| p.max_luminance_nits);
+
+    let mut swapchain = SwapchainBridge::new(
+        SwapchainConfig {
+            width: 1920,
+            height: 1080,
+            image_count: 3,
+            preferred_format: SwapchainColorFormat::Hdr10St2084,
+            preferred_present_mode: PresentMode::ImmediateAllowTearing,
+            hdr_max_luminance_nits: dxgi_max_nits.max(1000.0),
+        },
+        disp.capabilities.clone(),
+        Some(&recorder),
+    )
+    .expect("swapchain bridge initializes cleanly");
+
+    let img_idx = swapchain.acquire_next_image(0).unwrap().unwrap();
+    swapchain.present(img_idx, 1).unwrap();
+    swapchain
+        .resize(0, 0, Ok, Some(&recorder))
+        .expect("0x0 minimized resize succeeds");
+    assert_eq!(swapchain.state(), SwapchainState::Minimized);
+    assert_eq!(swapchain.live_handle_count(), 0);
+    swapchain
+        .resize(M4_4K_WIDTH, M4_4K_HEIGHT, Ok, Some(&recorder))
+        .expect("3840x2160 restore resize succeeds");
+    assert_eq!(swapchain.state(), SwapchainState::Active);
+    assert_eq!(swapchain.live_handle_count(), 3);
+
+    println!(
+        "[swapchain] dxgi_allow_tearing={} dxgi_hdr_active={} bpc={} max_nits={:.1} vk_khr_swapchain={} vk_ext_swapchain_colorspace={} vk_khr_surface={} active_fmt={} active_present={} resizes={}",
+        dxgi_allow_tearing,
+        dxgi_hdr_active,
+        dxgi_bpc,
+        dxgi_max_nits,
+        disp.vk_khr_swapchain,
+        disp.vk_ext_swapchain_colorspace,
+        disp.vk_khr_surface,
+        swapchain.active_format().as_str(),
+        swapchain.active_present_mode().as_str(),
+        swapchain.resize_count()
+    );
+
+    // 2. Dynamically compile 4K RT OFF & 4K RT ON shaders from RDNA2 bytecode via rexs-shader
+    let rtoff_shader = match compile_m4_4k_rtoff_shader(WaveTarget::Wave32, Some(&recorder)) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("RDNA2 4K RT OFF compilation failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let rton_shader = match compile_m4_4k_rton_shader(WaveTarget::Wave32, Some(&recorder)) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("RDNA2 4K RT ON compilation failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    println!(
+        "[m4-4k-shader] compiled `{}` ({} RDNA2 insns -> {} SPIR-V words) & `{}` ({} RDNA2 insns -> {} SPIR-V words, bvh64_lowered={})",
+        rtoff_shader.name,
+        rtoff_shader.rdna2_instruction_count,
+        rtoff_shader.spirv.words.len(),
+        rton_shader.name,
+        rton_shader.rdna2_instruction_count,
+        rton_shader.spirv.words.len(),
+        rton_shader.ir_module.telemetry.bvh64_ops_lowered
+    );
+
+    // 3. Execute 4K RT OFF (3840x2160) on RTX 4060 Ti
+    let rtoff_res =
+        match execute_rdna2_4k_rtoff(&vk_dev, &mut alloc, &rtoff_shader, Some(&recorder)) {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!("4K RT OFF execution failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+    println!(
+        "[m4-4k-rtoff] PASS {}x{} ({} px) hits={}/{} SSIM={:.6} diff_px={} max_ch={} gpu_ms={:.3} wall_ms={:.3} chunks={} ({} B/chunk) vram={}/{} MiB fnv1a={}",
+        rtoff_res.width,
+        rtoff_res.height,
+        rtoff_res.pixel_count,
+        rtoff_res.gpu_hit_pixels,
+        rtoff_res.ref_hit_pixels,
+        rtoff_res.ssim,
+        rtoff_res.diff_pixels,
+        rtoff_res.max_channel_diff,
+        rtoff_res.gpu_exec_time_us as f64 / 1000.0,
+        rtoff_res.total_wall_time_us as f64 / 1000.0,
+        rtoff_res.readback_chunks,
+        rtoff_res.readback_chunk_bytes,
+        rtoff_res.vram_used_peak_bytes / (1024 * 1024),
+        rtoff_res.vram_budget_bytes / (1024 * 1024),
+        rtoff_res.fnv1a_64_hex
+    );
+    if rtoff_res.ssim < 0.990 {
+        eprintln!("FAIL: 4K RT OFF SSIM {:.6} < 0.990", rtoff_res.ssim);
+        return ExitCode::FAILURE;
+    }
+
+    // 4. Execute 4K RT ON (3840x2160, 8,294,400 hardware rays) on RTX 4060 Ti
+    let rton_res = match execute_rdna2_4k_rton(&vk_dev, &mut alloc, &rton_shader, Some(&recorder)) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("4K RT ON execution failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!(
+        "[m4-4k-rton]  PASS {}x{} ({} rays) hits={}/{} SSIM={:.6} diff_px={} max_ch={} gpu_ms={:.3} wall_ms={:.3} chunks={} ({} B/chunk) blas={} B tlas={} B vram={}/{} MiB fnv1a={}",
+        rton_res.width,
+        rton_res.height,
+        rton_res.pixel_count,
+        rton_res.gpu_hit_pixels,
+        rton_res.ref_hit_pixels,
+        rton_res.ssim,
+        rton_res.diff_pixels,
+        rton_res.max_channel_diff,
+        rton_res.gpu_exec_time_us as f64 / 1000.0,
+        rton_res.total_wall_time_us as f64 / 1000.0,
+        rton_res.readback_chunks,
+        rton_res.readback_chunk_bytes,
+        rton_res.blas_size_bytes,
+        rton_res.tlas_size_bytes,
+        rton_res.vram_used_peak_bytes / (1024 * 1024),
+        rton_res.vram_budget_bytes / (1024 * 1024),
+        rton_res.fnv1a_64_hex
+    );
+    if rton_res.ssim < 0.990 {
+        eprintln!("FAIL: 4K RT ON SSIM {:.6} < 0.990", rton_res.ssim);
+        return ExitCode::FAILURE;
+    }
+    if alloc.readback_cap_hits() != 0 {
+        eprintln!(
+            "FAIL: chunked 4K readback triggered {} cap hit(s)",
+            alloc.readback_cap_hits()
+        );
+        return ExitCode::FAILURE;
+    }
+
+    // 5. Optional 960x540 downscaled PNG visual verification captures into scratch dir only.
+    if let Some(dir) = &capture_dir {
+        if let Err(err) = fs::create_dir_all(dir) {
+            eprintln!("Failed to create capture dir {}: {err}", dir.display());
+            return ExitCode::FAILURE;
+        }
+        let off_960 =
+            downscale_rgba8_box_4x(&rtoff_res.framebuffer_rgba8, M4_4K_WIDTH, M4_4K_HEIGHT);
+        let on_960 = downscale_rgba8_box_4x(&rton_res.framebuffer_rgba8, M4_4K_WIDTH, M4_4K_HEIGHT);
+        let off_png = encode_png_rgba8(&off_960, M4_4K_WIDTH / 4, M4_4K_HEIGHT / 4);
+        let on_png = encode_png_rgba8(&on_960, M4_4K_WIDTH / 4, M4_4K_HEIGHT / 4);
+
+        let off_path = dir.join("rexs_m4_4k_rtoff.png");
+        let on_path = dir.join("rexs_m4_4k_rton.png");
+        if let Err(err) = fs::write(&off_path, &off_png) {
+            eprintln!("Failed to write {}: {err}", off_path.display());
+            return ExitCode::FAILURE;
+        }
+        if let Err(err) = fs::write(&on_path, &on_png) {
+            eprintln!("Failed to write {}: {err}", on_path.display());
+            return ExitCode::FAILURE;
+        }
+        println!(
+            "[capture] wrote 960x540 visual captures: {} ({} B) and {} ({} B)",
+            off_path.display(),
+            off_png.len(),
+            on_path.display(),
+            on_png.len()
+        );
+    }
+
+    swapchain.destroy(Ok).expect("swapchain teardown succeeds");
+
+    let snap = recorder.snapshot(64);
+    assert!(
+        snap.is_lossless(),
+        "FlightRecorder must have rows_lost == 0"
+    );
+
+    let base_json = snap.to_summary_json();
+    let without_brace = base_json
+        .trim_end()
+        .strip_suffix('}')
+        .expect("TelemetrySnapshot ends with brace")
+        .trim_end();
+
+    let vk_info = vk_dev.adapter_info();
+    let d3d_info = d3d_dev.adapter_info();
+    let d3d_caps = d3d_dev.capabilities().d3d12.expect("d3d12 caps");
+
+    let mut full_json = String::with_capacity(base_json.len() + 4096);
+    full_json.push_str(without_brace);
+    full_json.push_str(",\n");
+    full_json.push_str("  \"swapchain_display_probe\": {\n");
+    let _ = writeln!(
+        full_json,
+        "    \"dxgi_allow_tearing\": {dxgi_allow_tearing},"
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"dxgi_hdr_output_active\": {dxgi_hdr_active},"
+    );
+    let _ = writeln!(full_json, "    \"dxgi_bits_per_color\": {dxgi_bpc},");
+    let _ = writeln!(
+        full_json,
+        "    \"dxgi_max_luminance_nits\": {dxgi_max_nits:.2},"
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"vk_khr_surface\": {},",
+        disp.vk_khr_surface
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"vk_khr_swapchain\": {},",
+        disp.vk_khr_swapchain
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"vk_ext_swapchain_colorspace\": {},",
+        disp.vk_ext_swapchain_colorspace
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"vk_ext_hdr_metadata\": {},",
+        disp.vk_ext_hdr_metadata
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"negotiated_format\": \"{}\",",
+        swapchain.active_format().as_str()
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"negotiated_present_mode\": \"{}\",",
+        swapchain.active_present_mode().as_str()
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"resize_transitions_tested\": {}",
+        swapchain.resize_count()
+    );
+    full_json.push_str("  },\n");
+
+    full_json.push_str("  \"m4_4k_parity\": {\n");
+    let _ = writeln!(full_json, "    \"wave_target\": \"wave32\",");
+    let _ = writeln!(
+        full_json,
+        "    \"readback_cap_hits\": {},",
+        alloc.readback_cap_hits()
+    );
+    write_4k_run_json(&mut full_json, "rt_off", &rtoff_res, ",");
+    write_4k_run_json(&mut full_json, "rt_on", &rton_res, "");
+    full_json.push_str("  },\n");
+
+    full_json.push_str("  \"hardware_probe\": {\n");
+    full_json.push_str("    \"vulkan\": {\n");
+    let _ = writeln!(
+        full_json,
+        "      \"device_name\": \"{}\",",
+        escape_json(&vk_info.device_name)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"vendor_id\": \"0x{:04x}\",",
+        vk_info.vendor_id
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"device_id\": \"0x{:04x}\",",
+        vk_info.device_id
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"api_version\": \"{}\",",
+        vk_info.api_version_string()
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"luid_hex\": \"{}\",",
+        format_luid_hex(&vk_info.adapter_luid)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"ray_query_supported\": {},",
+        vk_dev.supports_hardware_ray_query()
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"memory_budget_bytes\": {}",
+        vk_budget.budget_bytes
+    );
+    full_json.push_str("    },\n");
+    full_json.push_str("    \"d3d12\": {\n");
+    let _ = writeln!(
+        full_json,
+        "      \"device_name\": \"{}\",",
+        escape_json(&d3d_info.description)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"luid_hex\": \"{}\",",
+        format_luid_hex(&d3d_dev.capabilities().adapter_luid)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"shader_model\": \"{}.{}\",",
+        d3d_caps.shader_model_major, d3d_caps.shader_model_minor
+    );
+    let _ = writeln!(full_json, "      \"dxr_tier\": {},", d3d_caps.dxr_tier);
+    let _ = writeln!(
+        full_json,
+        "      \"memory_budget_bytes\": {},",
+        d3d_budget_b
+    );
+    let _ = writeln!(full_json, "      \"memory_used_bytes\": {}", d3d_usage_b);
+    full_json.push_str("    }\n");
+    full_json.push_str("  }\n");
+    full_json.push_str("}\n");
+
+    if let Some(parent) = out_path.parent() {
+        if let Err(err) = fs::create_dir_all(parent) {
+            eprintln!("Failed to create trace directory: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Err(err) = fs::write(&out_path, &full_json) {
+        eprintln!("Failed to write {}: {err}", out_path.display());
+        return ExitCode::FAILURE;
+    }
+
+    println!(
+        "[trace] wrote M4 4K RT OFF & RT ON hardware parity trace to {} (rows_lost={}, events={})",
         out_path.display(),
         snap.rows_lost,
         snap.event_count

@@ -1137,6 +1137,9 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
 /// Computes structural similarity (SSIM, `0.0..=1.0`) on BT.601 luminance
 /// across `8x8` windows between two `width x height` RGBA8 framebuffers.
+///
+/// Uses an exact O(W*H) two-pass 8x8 rolling window sum (bounded memory, zero precision drift)
+/// so both 64x64 and 4K (`3840x2160`) frames evaluate in milliseconds.
 // Spec: https://ece.uwaterloo.ca/~z70wang/publications/ssim.html (Wang et al. 2004, C1=(0.01*255)^2, C2=(0.03*255)^2)
 #[must_use]
 pub fn compute_ssim_rgba8(a: &[u8], b: &[u8], width: u32, height: u32) -> f64 {
@@ -1147,51 +1150,106 @@ pub fn compute_ssim_rgba8(a: &[u8], b: &[u8], width: u32, height: u32) -> f64 {
 
     let w = width as usize;
     let h = height as usize;
-    let luma = |buf: &[u8], x: usize, y: usize| -> f64 {
-        let idx = (y * w + x) * 4;
-        0.299 * f64::from(buf[idx])
-            + 0.587 * f64::from(buf[idx + 1])
-            + 0.114 * f64::from(buf[idx + 2])
-    };
+    let win_w = w - 7;
+    let row_stride = win_w * 5;
+
+    // Rolling ring buffer of 8 rows of horizontal 8-tap window sums: [sx, sy, sxx, syy, sxy]
+    let mut ring = vec![0.0f64; 8 * row_stride];
+    let mut col_sum = vec![0.0f64; row_stride];
+    let mut row_luma_a = vec![0.0f64; w];
+    let mut row_luma_b = vec![0.0f64; w];
 
     const C1: f64 = 6.5025; // (0.01 * 255)^2
     const C2: f64 = 58.5225; // (0.03 * 255)^2
-    let mut sum_ssim = 0.0;
+    let mut sum_ssim = 0.0f64;
     let mut windows = 0u64;
 
-    for wy in 0..=(h - 8) {
-        for wx in 0..=(w - 8) {
-            let mut mean_x = 0.0;
-            let mut mean_y = 0.0;
-            for dy in 0..8 {
-                for dx in 0..8 {
-                    mean_x += luma(a, wx + dx, wy + dy);
-                    mean_y += luma(b, wx + dx, wy + dy);
-                }
-            }
-            mean_x /= 64.0;
-            mean_y /= 64.0;
+    for y in 0..h {
+        let row_a = &a[y * w * 4..(y + 1) * w * 4];
+        let row_b = &b[y * w * 4..(y + 1) * w * 4];
+        for x in 0..w {
+            let off = x * 4;
+            row_luma_a[x] = 0.299 * f64::from(row_a[off])
+                + 0.587 * f64::from(row_a[off + 1])
+                + 0.114 * f64::from(row_a[off + 2]);
+            row_luma_b[x] = 0.299 * f64::from(row_b[off])
+                + 0.587 * f64::from(row_b[off + 1])
+                + 0.114 * f64::from(row_b[off + 2]);
+        }
 
-            let mut var_x = 0.0;
-            let mut var_y = 0.0;
-            let mut cov_xy = 0.0;
-            for dy in 0..8 {
-                for dx in 0..8 {
-                    let dx_val = luma(a, wx + dx, wy + dy) - mean_x;
-                    let dy_val = luma(b, wx + dx, wy + dy) - mean_y;
-                    var_x += dx_val * dx_val;
-                    var_y += dy_val * dy_val;
-                    cov_xy += dx_val * dy_val;
-                }
-            }
-            var_x /= 63.0;
-            var_y /= 63.0;
-            cov_xy /= 63.0;
+        let slot = y % 8;
+        let slot_off = slot * row_stride;
 
-            let num = (2.0 * mean_x * mean_y + C1) * (2.0 * cov_xy + C2);
-            let den = (mean_x * mean_x + mean_y * mean_y + C1) * (var_x + var_y + C2);
-            sum_ssim += num / den;
-            windows += 1;
+        // Subtract outgoing row from col_sum once ring is full.
+        if y >= 8 {
+            for i in 0..row_stride {
+                col_sum[i] -= ring[slot_off + i];
+            }
+        }
+
+        // Compute horizontal 8-tap rolling sums for row `y` into `ring[slot]`.
+        let mut hx = 0.0f64;
+        let mut hy = 0.0f64;
+        let mut hxx = 0.0f64;
+        let mut hyy = 0.0f64;
+        let mut hxy = 0.0f64;
+        for dx in 0..8 {
+            let vx = row_luma_a[dx];
+            let vy = row_luma_b[dx];
+            hx += vx;
+            hy += vy;
+            hxx += vx * vx;
+            hyy += vy * vy;
+            hxy += vx * vy;
+        }
+        for wx in 0..win_w {
+            if wx > 0 {
+                let out_x = wx - 1;
+                let in_x = wx + 7;
+                let ox = row_luma_a[out_x];
+                let oy = row_luma_b[out_x];
+                let ix = row_luma_a[in_x];
+                let iy = row_luma_b[in_x];
+                hx += ix - ox;
+                hy += iy - oy;
+                hxx += ix * ix - ox * ox;
+                hyy += iy * iy - oy * oy;
+                hxy += ix * iy - ox * oy;
+            }
+            let base = wx * 5;
+            ring[slot_off + base] = hx;
+            ring[slot_off + base + 1] = hy;
+            ring[slot_off + base + 2] = hxx;
+            ring[slot_off + base + 3] = hyy;
+            ring[slot_off + base + 4] = hxy;
+
+            col_sum[base] += hx;
+            col_sum[base + 1] += hy;
+            col_sum[base + 2] += hxx;
+            col_sum[base + 3] += hyy;
+            col_sum[base + 4] += hxy;
+        }
+
+        if y >= 7 {
+            for wx in 0..win_w {
+                let base = wx * 5;
+                let sx = col_sum[base];
+                let sy = col_sum[base + 1];
+                let sxx = col_sum[base + 2];
+                let syy = col_sum[base + 3];
+                let sxy = col_sum[base + 4];
+
+                let mean_x = sx / 64.0;
+                let mean_y = sy / 64.0;
+                let var_x = ((sxx - 64.0 * mean_x * mean_x).max(0.0)) / 63.0;
+                let var_y = ((syy - 64.0 * mean_y * mean_y).max(0.0)) / 63.0;
+                let cov_xy = (sxy - 64.0 * mean_x * mean_y) / 63.0;
+
+                let num = (2.0 * mean_x * mean_y + C1) * (2.0 * cov_xy + C2);
+                let den = (mean_x * mean_x + mean_y * mean_y + C1) * (var_x + var_y + C2);
+                sum_ssim += num / den;
+                windows += 1;
+            }
         }
     }
 
@@ -1200,6 +1258,113 @@ pub fn compute_ssim_rgba8(a: &[u8], b: &[u8], width: u32, height: u32) -> f64 {
     } else {
         (sum_ssim / (windows as f64)).clamp(0.0, 1.0)
     }
+}
+
+/// Downscales an RGBA8 image by an exact 4x4 box filter (e.g. `3840x2160` -> `960x540`).
+#[must_use]
+pub fn downscale_rgba8_box_4x(src: &[u8], src_w: u32, src_h: u32) -> Vec<u8> {
+    let dst_w = src_w / 4;
+    let dst_h = src_h / 4;
+    let mut out = Vec::with_capacity((dst_w as usize) * (dst_h as usize) * 4);
+    for dy in 0..dst_h {
+        for dx in 0..dst_w {
+            let mut acc = [0u32; 4];
+            for sy in 0..4 {
+                let y = (dy * 4 + sy) as usize;
+                for sx in 0..4 {
+                    let x = (dx * 4 + sx) as usize;
+                    let off = (y * (src_w as usize) + x) * 4;
+                    for c in 0..4 {
+                        acc[c] += u32::from(src[off + c]);
+                    }
+                }
+            }
+            for c in acc {
+                out.push(((c + 8) / 16) as u8);
+            }
+        }
+    }
+    out
+}
+
+/// Encodes an RGBA8 buffer into a valid PNG byte stream using pure-Rust uncompressed
+/// stored-deflate blocks (zero external crate dependencies).
+// Spec: https://www.w3.org/TR/png/ & RFC 1950 / RFC 1951 (stored deflate block BTYPE=00)
+#[must_use]
+pub fn encode_png_rgba8(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let row_bytes = (width as usize) * 4;
+    assert_eq!(rgba.len(), row_bytes * (height as usize));
+
+    let mut raw_scanlines = Vec::with_capacity((row_bytes + 1) * (height as usize));
+    for y in 0..(height as usize) {
+        raw_scanlines.push(0u8); // filter type 0 (None)
+        raw_scanlines.extend_from_slice(&rgba[y * row_bytes..(y + 1) * row_bytes]);
+    }
+
+    let mut zlib = Vec::with_capacity(raw_scanlines.len() + 64);
+    zlib.push(0x78); // CMF: deflate, 32K window
+    zlib.push(0x01); // FLG: FCHECK for 0x7801 (0x7801 % 31 == 0)
+
+    let chunks: Vec<&[u8]> = if raw_scanlines.is_empty() {
+        vec![&[]]
+    } else {
+        raw_scanlines.chunks(65_535).collect()
+    };
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == chunks.len();
+        zlib.push(u8::from(is_last)); // BFINAL | BTYPE=00
+        let len = chunk.len() as u16;
+        let nlen = !len;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&nlen.to_le_bytes());
+        zlib.extend_from_slice(chunk);
+    }
+    let adler = adler32(&raw_scanlines);
+    zlib.extend_from_slice(&adler.to_be_bytes());
+
+    let mut png = Vec::with_capacity(64 + zlib.len());
+    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA, deflate, adaptive filter 0, no interlace
+    push_png_chunk(&mut png, *b"IHDR", &ihdr);
+    push_png_chunk(&mut png, *b"IDAT", &zlib);
+    push_png_chunk(&mut png, *b"IEND", &[]);
+    png
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, tag: [u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(&tag);
+    out.extend_from_slice(data);
+    let mut crc = !0u32;
+    crc = crc32_update(crc, &tag);
+    crc = crc32_update(crc, data);
+    out.extend_from_slice(&(!crc).to_be_bytes());
+}
+
+fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    const MOD_ADLER: u32 = 65_521;
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &b in data {
+        s1 = (s1 + u32::from(b)) % MOD_ADLER;
+        s2 = (s2 + s1) % MOD_ADLER;
+    }
+    (s2 << 16) | s1
 }
 
 /// Returns `(differing_pixel_count, max_channel_abs_diff)` between two RGBA8 buffers.
@@ -1333,5 +1498,76 @@ mod tests {
         assert!(dev
             .execute_command_list("missing_barrier", 0, 16, 16, &cmd, None)
             .is_err());
+    }
+
+    #[test]
+    fn fast_sliding_ssim_matches_bruteforce_and_png_encodes_validly() {
+        let mut dev = ReferenceRhiDevice::new_reference_oracle("Oracle", 1024 * 1024 * 1024);
+        let outs = run_all_m2_oracles(&mut dev, None).unwrap();
+        let a = &outs[1].framebuffer_rgba8;
+        let b = &outs[2].framebuffer_rgba8;
+
+        assert!((compute_ssim_rgba8(a, a, 64, 64) - 1.0).abs() < 1e-12);
+        let fast = compute_ssim_rgba8(a, b, 64, 64);
+        assert!(fast > 0.0 && fast < 0.99);
+
+        // Brute-force check on 16x16 slice
+        let w = 16usize;
+        let h = 16usize;
+        let sa = &a[..w * h * 4];
+        let mut sb = sa.to_vec();
+        for p in sb.chunks_exact_mut(4) {
+            p[0] = p[0].saturating_add(7);
+            p[2] = p[2].saturating_sub(5);
+        }
+        let fast_small = compute_ssim_rgba8(sa, &sb, 16, 16);
+        let luma = |buf: &[u8], x: usize, y: usize| -> f64 {
+            let i = (y * w + x) * 4;
+            0.299 * f64::from(buf[i])
+                + 0.587 * f64::from(buf[i + 1])
+                + 0.114 * f64::from(buf[i + 2])
+        };
+        let mut ref_sum = 0.0;
+        let mut wins = 0u64;
+        for wy in 0..=(h - 8) {
+            for wx in 0..=(w - 8) {
+                let mut mx = 0.0;
+                let mut my = 0.0;
+                for dy in 0..8 {
+                    for dx in 0..8 {
+                        mx += luma(sa, wx + dx, wy + dy);
+                        my += luma(&sb, wx + dx, wy + dy);
+                    }
+                }
+                mx /= 64.0;
+                my /= 64.0;
+                let (mut vx, mut vy, mut cxy) = (0.0, 0.0, 0.0);
+                for dy in 0..8 {
+                    for dx in 0..8 {
+                        let dxa = luma(sa, wx + dx, wy + dy) - mx;
+                        let dyb = luma(&sb, wx + dx, wy + dy) - my;
+                        vx += dxa * dxa;
+                        vy += dyb * dyb;
+                        cxy += dxa * dyb;
+                    }
+                }
+                vx /= 63.0;
+                vy /= 63.0;
+                cxy /= 63.0;
+                ref_sum += (2.0 * mx * my + 6.5025) * (2.0 * cxy + 58.5225)
+                    / ((mx * mx + my * my + 6.5025) * (vx + vy + 58.5225));
+                wins += 1;
+            }
+        }
+        let brute = ref_sum / wins as f64;
+        assert!((fast_small - brute).abs() < 1e-10);
+
+        let down = downscale_rgba8_box_4x(a, 64, 64);
+        assert_eq!(down.len(), 16 * 16 * 4);
+        let png = encode_png_rgba8(&down, 16, 16);
+        assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert_eq!(&png[12..16], b"IHDR");
+        assert!(png.windows(4).any(|w| w == b"IDAT"));
+        assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
     }
 }

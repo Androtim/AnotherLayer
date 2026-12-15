@@ -154,9 +154,9 @@
       "id": "M4",
       "title": "Full Fidelity & Hardware Ray Tracing",
       "target_brand": "ReXS",
-      "status": "in_progress",
+      "status": "pass",
       "plain_description": "Turn on full shader coverage, hardware ray tracing, HDR/VRR display support, and verify crisp 4K visual fidelity.",
-      "summary": "Full command-list/shader coverage, inline RayQuery lowering, HDR/VRR swapchain bridge, and 4K visual parity.",
+      "summary": "Full command-list/shader coverage, inline RayQuery lowering, HDR10/VRR swapchain bridge, and 4K visual parity.",
       "exit_criteria": "Full command-list/shader coverage, hardware RayQuery lowering + serialized AS storage, HDR/VRR swapchain bridge, and deterministic 4K visual parity (SSIM >= 0.990) with RT OFF & RT ON.",
       "gates": [
         {
@@ -169,9 +169,9 @@
         {
           "id": "M4-G2",
           "label": "HDR/VRR Swapchain Bridge & 4K Parity (SSIM >= 0.990)",
-          "status": "in_progress",
+          "status": "pass",
           "acceptance_criteria": "Deterministic 4K visual parity >= 0.990 SSIM with RT OFF and RT ON across verification rigs.",
-          "evidence": "In progress: swapchain bridge and 4K RT OFF/ON visual parity checks next."
+          "evidence": "Implemented crates/rexs-rhi/src/swapchain.rs (SDR sRGB, HDR10 ST.2084, scRGB Linear FP16, Fifo/Mailbox/ImmediateAllowTearing VRR, fence-drained 0x0-safe resize state machine, live DXGI + Vulkan display probe) and 4K RT OFF/ON hardware parity in rexs-gpu-probe --m4-4k-parity on RTX 4060 Ti: live DXGI tearing VRR=true, HDR10 active (10 bpc, 400 nits), VK_KHR_swapchain + VK_EXT_swapchain_colorspace=true; 4K RT OFF (3840x2160) matched 2,177,280/2,177,280 hits with 0 diff pixels and SSIM 1.000000 (1.546 ms GPU); 4K RT ON shot 8,294,400 hardware rays matching 2,469,869/2,469,869 hits with SSIM 1.000000 (0.783 ms GPU), read back in 9 bounded 3.52 MiB HOST_CACHED chunks (0 cap hits, rows_lost == 0)."
         }
       ]
     },

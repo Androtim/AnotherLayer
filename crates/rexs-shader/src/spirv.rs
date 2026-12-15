@@ -1804,6 +1804,461 @@ pub fn compile_m4_rayquery_shader(
 pub const M4_TRIANGLE_VERTICES: [[f32; 3]; 3] =
     [[0.0, 0.75, 0.0], [-0.75, -0.65, 0.0], [0.75, -0.65, 0.0]];
 
+/// Canonical 3D tilted triangle vertices used by the M4 4K RT ON (`3840x2160`) RayQuery gate.
+pub const M4_4K_RT_TRIANGLE_VERTICES: [[f32; 3]; 3] = [
+    [0.0, 0.78, 0.35],
+    [-0.78, -0.62, -0.25],
+    [0.78, -0.62, 0.15],
+];
+
+fn encode_4k_pixel_index(enc: &mut Rdna2Encoder, v_dst: u8, v_tmp: u8) {
+    // 3840 = 2048 + 1024 + 512 + 256
+    enc.v_lshlrev_b32(v_dst, Rdna2Operand::InlineInt(11), 1);
+    enc.v_lshlrev_b32(v_tmp, Rdna2Operand::InlineInt(10), 1);
+    enc.v_add_nc_u32(v_dst, Rdna2Operand::Vgpr(v_dst), v_tmp);
+    enc.v_lshlrev_b32(v_tmp, Rdna2Operand::InlineInt(9), 1);
+    enc.v_add_nc_u32(v_dst, Rdna2Operand::Vgpr(v_dst), v_tmp);
+    enc.v_lshlrev_b32(v_tmp, Rdna2Operand::InlineInt(8), 1);
+    enc.v_add_nc_u32(v_dst, Rdna2Operand::Vgpr(v_dst), v_tmp);
+    enc.v_add_nc_u32(v_dst, Rdna2Operand::Vgpr(v_dst), 0);
+}
+
+fn encode_clamp_pack_store_4k(
+    enc: &mut Rdna2Encoder,
+    v_r: u8,
+    v_g: u8,
+    v_b: u8,
+    v_scratch: u8,
+    srsrc_sgpr: u8,
+) {
+    for vc in [v_r, v_g, v_b] {
+        enc.v_max_f32(
+            vc,
+            Rdna2Operand::Vgpr(vc),
+            Rdna2Operand::InlineFloatBits(0.0f32.to_bits()),
+        );
+        enc.v_min_f32(
+            vc,
+            Rdna2Operand::Vgpr(vc),
+            Rdna2Operand::InlineFloatBits(1.0f32.to_bits()),
+        );
+    }
+    let v_255 = v_scratch;
+    enc.v_mov_b32(v_255, Rdna2Operand::Literal32(255.0f32.to_bits()));
+    for vc in [v_r, v_g, v_b] {
+        enc.v_fma_f32(
+            vc,
+            Rdna2Operand::Vgpr(vc),
+            Rdna2Operand::Vgpr(v_255),
+            Rdna2Operand::InlineFloatBits(0.5f32.to_bits()),
+        );
+    }
+    let v_ur = v_scratch + 1;
+    let v_ug = v_scratch + 2;
+    let v_ub = v_scratch + 3;
+    enc.v_cvt_u32_f32(v_ur, Rdna2Operand::Vgpr(v_r));
+    enc.v_cvt_u32_f32(v_ug, Rdna2Operand::Vgpr(v_g));
+    enc.v_cvt_u32_f32(v_ub, Rdna2Operand::Vgpr(v_b));
+
+    let v_alpha = v_scratch + 4;
+    let v_idx = v_scratch + 5;
+    let v_idx_tmp = v_scratch + 6;
+    enc.v_mov_b32(v_alpha, Rdna2Operand::Literal32(0xFF00_0000));
+    enc.v_lshlrev_b32(v_ug, Rdna2Operand::InlineInt(8), v_ug);
+    enc.v_lshlrev_b32(v_ub, Rdna2Operand::InlineInt(16), v_ub);
+    enc.v_or_b32(v_ur, Rdna2Operand::Vgpr(v_ur), v_ug);
+    enc.v_or_b32(v_ur, Rdna2Operand::Vgpr(v_ur), v_ub);
+    enc.v_or_b32(v_ur, Rdna2Operand::Vgpr(v_ur), v_alpha);
+
+    encode_4k_pixel_index(enc, v_idx, v_idx_tmp);
+    enc.buffer_store_dword(v_ur, v_idx, srsrc_sgpr, 0);
+}
+
+/// Builds a genuine AMD RDNA2 4K (`3840x2160`) RT OFF shader (no RayQuery ops) that
+/// evaluates analytical barycentric triangle shading over a deep slate sky gradient.
+#[must_use]
+pub fn build_rdna2_4k_rtoff_program() -> Vec<u32> {
+    let mut enc = Rdna2Encoder::new();
+    // s[0..3] = RGBA8 u32 output buffer (binding 0), v0 = gid.x, v1 = gid.y
+    enc.s_wqm_b64(Rdna2Operand::Sgpr(12), Rdna2Operand::ExecLo);
+
+    enc.v_cvt_f32_u32(2, Rdna2Operand::Vgpr(0));
+    enc.v_cvt_f32_u32(3, Rdna2Operand::Vgpr(1));
+    enc.v_add_f32(2, Rdna2Operand::InlineFloatBits(0.5f32.to_bits()), 2);
+    enc.v_add_f32(3, Rdna2Operand::InlineFloatBits(0.5f32.to_bits()), 3);
+
+    enc.v_mov_b32(4, Rdna2Operand::Literal32((1.0f32 / 3840.0f32).to_bits()));
+    enc.v_mul_f32(2, Rdna2Operand::Vgpr(4), 2); // v2 = u
+    enc.v_mov_b32(4, Rdna2Operand::Literal32((1.0f32 / 2160.0f32).to_bits()));
+    enc.v_mul_f32(3, Rdna2Operand::Vgpr(4), 3); // v3 = v
+
+    enc.v_mov_b32(5, Rdna2Operand::InlineFloatBits((-1.0f32).to_bits()));
+    enc.v_fma_f32(
+        6,
+        Rdna2Operand::Vgpr(2),
+        Rdna2Operand::InlineFloatBits(2.0f32.to_bits()),
+        Rdna2Operand::Vgpr(5),
+    ); // v6 = px = u*2 - 1
+
+    enc.v_mov_b32(7, Rdna2Operand::InlineFloatBits((-2.0f32).to_bits()));
+    enc.v_fma_f32(
+        7,
+        Rdna2Operand::Vgpr(3),
+        Rdna2Operand::Vgpr(7),
+        Rdna2Operand::InlineFloatBits(1.0f32.to_bits()),
+    ); // v7 = py = 1 - v*2
+
+    // Analytical barycentrics for V0=(0, 0.75), V1=(-0.75, -0.65), V2=(0.75, -0.65):
+    enc.v_mov_b32(8, Rdna2Operand::Literal32((1.0f32 / 2.1f32).to_bits()));
+    enc.v_mov_b32(28, Rdna2Operand::Literal32(1.5f32.to_bits()));
+    enc.v_mov_b32(29, Rdna2Operand::Literal32(0.975f32.to_bits()));
+    enc.v_fma_f32(
+        9,
+        Rdna2Operand::Vgpr(7),
+        Rdna2Operand::Vgpr(28),
+        Rdna2Operand::Vgpr(29),
+    );
+    enc.v_mul_f32(9, Rdna2Operand::Vgpr(8), 9); // v9 = b0
+
+    enc.v_mov_b32(28, Rdna2Operand::Literal32((-0.75f32).to_bits()));
+    enc.v_mov_b32(29, Rdna2Operand::Literal32(0.5625f32.to_bits()));
+    enc.v_fma_f32(
+        10,
+        Rdna2Operand::Vgpr(7),
+        Rdna2Operand::Vgpr(28),
+        Rdna2Operand::Vgpr(29),
+    );
+    enc.v_mov_b32(30, Rdna2Operand::Literal32((-1.40f32).to_bits()));
+    enc.v_mul_f32(11, Rdna2Operand::Vgpr(30), 6);
+    enc.v_add_f32(10, Rdna2Operand::Vgpr(11), 10);
+    enc.v_mul_f32(10, Rdna2Operand::Vgpr(8), 10); // v10 = b1
+
+    enc.v_fma_f32(
+        12,
+        Rdna2Operand::Vgpr(7),
+        Rdna2Operand::Vgpr(28),
+        Rdna2Operand::Vgpr(29),
+    );
+    enc.v_mov_b32(30, Rdna2Operand::Literal32(1.40f32.to_bits()));
+    enc.v_mul_f32(13, Rdna2Operand::Vgpr(30), 6);
+    enc.v_add_f32(12, Rdna2Operand::Vgpr(13), 12);
+    enc.v_mul_f32(12, Rdna2Operand::Vgpr(8), 12); // v12 = b2
+
+    enc.v_min_f32(14, Rdna2Operand::Vgpr(9), Rdna2Operand::Vgpr(10));
+    enc.v_min_f32(14, Rdna2Operand::Vgpr(14), Rdna2Operand::Vgpr(12)); // v14 = min_b
+
+    // Cool slate-blue sky gradient for RT OFF
+    enc.v_mov_b32(15, Rdna2Operand::InlineFloatBits(1.0f32.to_bits()));
+    enc.v_sub_f32(15, Rdna2Operand::Vgpr(15), 3); // one_minus_v
+    enc.v_mov_b32(16, Rdna2Operand::Literal32(0.07f32.to_bits())); // sky_r
+    enc.v_mov_b32(28, Rdna2Operand::Literal32(0.24f32.to_bits()));
+    enc.v_mov_b32(29, Rdna2Operand::Literal32(0.14f32.to_bits()));
+    enc.v_fma_f32(
+        17,
+        Rdna2Operand::Vgpr(15),
+        Rdna2Operand::Vgpr(28),
+        Rdna2Operand::Vgpr(29),
+    ); // sky_g
+    enc.v_mov_b32(28, Rdna2Operand::Literal32(0.42f32.to_bits()));
+    enc.v_mov_b32(29, Rdna2Operand::Literal32(0.26f32.to_bits()));
+    enc.v_fma_f32(
+        18,
+        Rdna2Operand::Vgpr(15),
+        Rdna2Operand::Vgpr(28),
+        Rdna2Operand::Vgpr(29),
+    ); // sky_b
+
+    // VCC = (0.0 < min_b)
+    enc.v_mov_b32(19, Rdna2Operand::InlineFloatBits(0.0f32.to_bits()));
+    enc.v_cmp_lt_f32(Rdna2Operand::Vgpr(19), 14);
+
+    enc.v_cndmask_b32(20, Rdna2Operand::Vgpr(16), 9);
+    enc.v_cndmask_b32(21, Rdna2Operand::Vgpr(17), 10);
+    enc.v_cndmask_b32(22, Rdna2Operand::Vgpr(18), 12);
+
+    encode_clamp_pack_store_4k(&mut enc, 20, 21, 22, 32, 0);
+    enc.s_endpgm();
+    enc.finish()
+}
+
+/// Builds a genuine AMD RDNA2 4K (`3840x2160`) RT ON shader (`IMAGE_BVH64_INTERSECT_RAY 0xE6`)
+/// shooting 8,294,400 primary camera rays and shading hits with barycentrics + 3D ray-depth lighting.
+#[must_use]
+pub fn build_rdna2_4k_rton_program() -> Vec<u32> {
+    let mut enc = Rdna2Encoder::new();
+    // s[0..3] = TLAS (binding 0), s[4..7] = RGBA8 u32 output buffer (binding 1)
+    enc.s_wqm_b64(Rdna2Operand::Sgpr(12), Rdna2Operand::ExecLo);
+
+    enc.v_cvt_f32_u32(2, Rdna2Operand::Vgpr(0));
+    enc.v_cvt_f32_u32(3, Rdna2Operand::Vgpr(1));
+    enc.v_add_f32(2, Rdna2Operand::InlineFloatBits(0.5f32.to_bits()), 2);
+    enc.v_add_f32(3, Rdna2Operand::InlineFloatBits(0.5f32.to_bits()), 3);
+
+    enc.v_mov_b32(4, Rdna2Operand::Literal32((1.0f32 / 3840.0f32).to_bits()));
+    enc.v_mul_f32(2, Rdna2Operand::Vgpr(4), 2);
+    enc.v_mov_b32(4, Rdna2Operand::Literal32((1.0f32 / 2160.0f32).to_bits()));
+    enc.v_mul_f32(3, Rdna2Operand::Vgpr(4), 3);
+
+    enc.v_mov_b32(5, Rdna2Operand::InlineFloatBits((-1.0f32).to_bits()));
+    enc.v_fma_f32(
+        6,
+        Rdna2Operand::Vgpr(2),
+        Rdna2Operand::InlineFloatBits(2.0f32.to_bits()),
+        Rdna2Operand::Vgpr(5),
+    );
+    enc.v_mov_b32(7, Rdna2Operand::InlineFloatBits((-2.0f32).to_bits()));
+    enc.v_fma_f32(
+        7,
+        Rdna2Operand::Vgpr(3),
+        Rdna2Operand::Vgpr(7),
+        Rdna2Operand::InlineFloatBits(1.0f32.to_bits()),
+    );
+
+    // Ray packet v8..v19
+    enc.v_mov_b32(8, Rdna2Operand::InlineInt(0));
+    enc.v_mov_b32(9, Rdna2Operand::InlineInt(0));
+    enc.v_mov_b32(10, Rdna2Operand::Literal32(100.0f32.to_bits()));
+    enc.v_mov_b32(11, Rdna2Operand::InlineFloatBits(0.0f32.to_bits()));
+    enc.v_mov_b32(12, Rdna2Operand::InlineFloatBits(0.0f32.to_bits()));
+    enc.v_mov_b32(13, Rdna2Operand::InlineFloatBits(2.0f32.to_bits()));
+    enc.v_mov_b32(14, Rdna2Operand::Vgpr(6));
+    enc.v_mov_b32(15, Rdna2Operand::Vgpr(7));
+    enc.v_mov_b32(16, Rdna2Operand::InlineFloatBits((-2.0f32).to_bits()));
+    enc.v_rcp_f32(17, Rdna2Operand::Vgpr(14));
+    enc.v_rcp_f32(18, Rdna2Operand::Vgpr(15));
+    enc.v_rcp_f32(19, Rdna2Operand::Vgpr(16));
+
+    // Hardware ray query -> v20=t_hit, v21=bary_u, v22=bary_v, v23=hit_flag
+    enc.image_bvh64_intersect_ray(20, 8, 0);
+
+    // b0 = 1.0 - bary_u - bary_v
+    enc.v_mov_b32(24, Rdna2Operand::InlineFloatBits(1.0f32.to_bits()));
+    enc.v_sub_f32(24, Rdna2Operand::Vgpr(24), 21);
+    enc.v_sub_f32(24, Rdna2Operand::Vgpr(24), 22);
+
+    // depth_shade = clamp(2.45 - t_hit, 0.35, 1.0)
+    enc.v_mov_b32(25, Rdna2Operand::Literal32(2.45f32.to_bits()));
+    enc.v_sub_f32(25, Rdna2Operand::Vgpr(25), 20);
+    enc.v_max_f32(
+        25,
+        Rdna2Operand::Vgpr(25),
+        Rdna2Operand::Literal32(0.35f32.to_bits()),
+    );
+    enc.v_min_f32(
+        25,
+        Rdna2Operand::Vgpr(25),
+        Rdna2Operand::InlineFloatBits(1.0f32.to_bits()),
+    );
+
+    // Hit shaded RGB with warm specular depth rim
+    enc.v_mov_b32(40, Rdna2Operand::Literal32(0.12f32.to_bits()));
+    enc.v_fma_f32(
+        26,
+        Rdna2Operand::Vgpr(24),
+        Rdna2Operand::Vgpr(25),
+        Rdna2Operand::Vgpr(40),
+    );
+    enc.v_mov_b32(40, Rdna2Operand::Literal32(0.08f32.to_bits()));
+    enc.v_fma_f32(
+        27,
+        Rdna2Operand::Vgpr(21),
+        Rdna2Operand::Vgpr(25),
+        Rdna2Operand::Vgpr(40),
+    );
+    enc.v_mov_b32(40, Rdna2Operand::Literal32(0.04f32.to_bits()));
+    enc.v_fma_f32(
+        28,
+        Rdna2Operand::Vgpr(22),
+        Rdna2Operand::Vgpr(25),
+        Rdna2Operand::Vgpr(40),
+    );
+
+    // Sky miss gradient (rich sunlit twilight gradient for RT ON)
+    enc.v_mov_b32(29, Rdna2Operand::InlineFloatBits(1.0f32.to_bits()));
+    enc.v_sub_f32(29, Rdna2Operand::Vgpr(29), 3); // one_minus_v
+    enc.v_mov_b32(40, Rdna2Operand::Literal32(0.18f32.to_bits()));
+    enc.v_mov_b32(41, Rdna2Operand::Literal32(0.05f32.to_bits()));
+    enc.v_fma_f32(
+        30,
+        Rdna2Operand::Vgpr(29),
+        Rdna2Operand::Vgpr(40),
+        Rdna2Operand::Vgpr(41),
+    );
+    enc.v_mov_b32(40, Rdna2Operand::Literal32(0.28f32.to_bits()));
+    enc.v_mov_b32(41, Rdna2Operand::Literal32(0.10f32.to_bits()));
+    enc.v_fma_f32(
+        31,
+        Rdna2Operand::Vgpr(29),
+        Rdna2Operand::Vgpr(40),
+        Rdna2Operand::Vgpr(41),
+    );
+    enc.v_mov_b32(40, Rdna2Operand::Literal32(0.52f32.to_bits()));
+    enc.v_mov_b32(41, Rdna2Operand::Literal32(0.22f32.to_bits()));
+    enc.v_fma_f32(
+        32,
+        Rdna2Operand::Vgpr(29),
+        Rdna2Operand::Vgpr(40),
+        Rdna2Operand::Vgpr(41),
+    );
+
+    enc.v_mov_b32(42, Rdna2Operand::InlineFloatBits(0.5f32.to_bits()));
+    enc.v_cmp_lt_f32(Rdna2Operand::Vgpr(42), 23);
+
+    enc.v_cndmask_b32(33, Rdna2Operand::Vgpr(30), 26);
+    enc.v_cndmask_b32(34, Rdna2Operand::Vgpr(31), 27);
+    enc.v_cndmask_b32(35, Rdna2Operand::Vgpr(32), 28);
+
+    encode_clamp_pack_store_4k(&mut enc, 33, 34, 35, 43, 4);
+    enc.s_endpgm();
+    enc.finish()
+}
+
+/// Compiles the M4 4K (`3840x2160`) RT OFF RDNA2 program to SPIR-V 1.5 (no RayQuery ops).
+pub fn compile_m4_4k_rtoff_shader(
+    wave_target: WaveTarget,
+    recorder: Option<&FlightRecorder>,
+) -> Result<CompiledRdna2Shader, RexsError> {
+    let words = build_rdna2_4k_rtoff_program();
+    let bindings = vec![BindingDesc {
+        set: 0,
+        binding: 0,
+        kind: BindingKind::StorageBufferU32 { readonly: false },
+        name: "out_rgba8".to_owned(),
+    }];
+    compile_rdna2_to_spirv(
+        "m4_rdna2_4k_rtoff",
+        ShaderStage::Compute,
+        [8, 8, 1],
+        bindings,
+        &words,
+        wave_target,
+        recorder,
+    )
+}
+
+/// Compiles the M4 4K (`3840x2160`) RT ON RDNA2 program (`IMAGE_BVH64_INTERSECT_RAY`) to
+/// SPIR-V 1.5 `SPV_KHR_ray_query`.
+pub fn compile_m4_4k_rton_shader(
+    wave_target: WaveTarget,
+    recorder: Option<&FlightRecorder>,
+) -> Result<CompiledRdna2Shader, RexsError> {
+    let words = build_rdna2_4k_rton_program();
+    let bindings = vec![
+        BindingDesc {
+            set: 0,
+            binding: 0,
+            kind: BindingKind::AccelerationStructure,
+            name: "tlas".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 1,
+            kind: BindingKind::StorageBufferU32 { readonly: false },
+            name: "out_rgba8".to_owned(),
+        },
+    ];
+    compile_rdna2_to_spirv(
+        "m4_rdna2_4k_rton",
+        ShaderStage::Compute,
+        [8, 8, 1],
+        bindings,
+        &words,
+        wave_target,
+        recorder,
+    )
+}
+
+/// Pure-Rust CPU reference evaluator for the 4K RT OFF scene (`width * height * 4` RGBA8 + foreground hits).
+#[must_use]
+pub fn reference_4k_rtoff_rgba8(width: u32, height: u32) -> (Vec<u8>, usize) {
+    let mut out = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    let mut hits = 0usize;
+    let inv_w = 1.0f32 / width as f32;
+    let inv_h = 1.0f32 / height as f32;
+    let inv_area = 1.0f32 / 2.1f32;
+
+    for y in 0..height {
+        let v = (y as f32 + 0.5) * inv_h;
+        let py = 1.0f32 - v * 2.0f32;
+        let one_minus_v = 1.0f32 - v;
+        let sky_g = one_minus_v.mul_add(0.24, 0.14);
+        let sky_b = one_minus_v.mul_add(0.42, 0.26);
+        for x in 0..width {
+            let u = (x as f32 + 0.5) * inv_w;
+            let px = u * 2.0f32 - 1.0f32;
+
+            let b0 = py.mul_add(1.5, 0.975) * inv_area;
+            let b1 = (py.mul_add(-0.75, 0.5625) + (-1.40f32) * px) * inv_area;
+            let b2 = (py.mul_add(-0.75, 0.5625) + 1.40f32 * px) * inv_area;
+            let min_b = b0.min(b1).min(b2);
+
+            let rgb = if 0.0f32 < min_b {
+                hits += 1;
+                [b0, b1, b2]
+            } else {
+                [0.07f32, sky_g, sky_b]
+            };
+
+            let r = (rgb[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            let g = (rgb[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            let b = (rgb[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            out.extend_from_slice(&[r, g, b, 255]);
+        }
+    }
+    (out, hits)
+}
+
+/// Pure-Rust CPU Möller–Trumbore ray-triangle reference for the 4K RT ON scene
+/// (`M4_4K_RT_TRIANGLE_VERTICES`, `width * height * 4` RGBA8 + ray-hit count).
+#[must_use]
+pub fn reference_4k_rton_rgba8(width: u32, height: u32) -> (Vec<u8>, usize) {
+    let v0 = M4_4K_RT_TRIANGLE_VERTICES[0];
+    let v1 = M4_4K_RT_TRIANGLE_VERTICES[1];
+    let v2 = M4_4K_RT_TRIANGLE_VERTICES[2];
+    let e1 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
+    let e2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]];
+
+    let mut out = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    let mut hits = 0usize;
+    let origin = [0.0f32, 0.0f32, 2.0f32];
+    let inv_w = 1.0f32 / width as f32;
+    let inv_h = 1.0f32 / height as f32;
+
+    for y in 0..height {
+        let v = (y as f32 + 0.5) * inv_h;
+        let py = 1.0f32 - v * 2.0f32;
+        let one_minus_v = 1.0f32 - v;
+        let sky_r = one_minus_v.mul_add(0.18, 0.05);
+        let sky_g = one_minus_v.mul_add(0.28, 0.10);
+        let sky_b = one_minus_v.mul_add(0.52, 0.22);
+        for x in 0..width {
+            let u = (x as f32 + 0.5) * inv_w;
+            let px = u * 2.0f32 - 1.0f32;
+            let dir = [px, py, -2.0f32];
+
+            let rgb = match moller_trumbore(origin, dir, v0, e1, e2) {
+                Some((t_hit, b1, b2)) => {
+                    hits += 1;
+                    let b0 = 1.0f32 - b1 - b2;
+                    let depth_shade = (2.45f32 - t_hit).clamp(0.35, 1.0);
+                    [
+                        b0.mul_add(depth_shade, 0.12),
+                        b1.mul_add(depth_shade, 0.08),
+                        b2.mul_add(depth_shade, 0.04),
+                    ]
+                }
+                None => [sky_r, sky_g, sky_b],
+            };
+
+            let r = (rgb[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            let g = (rgb[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            let b = (rgb[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            out.extend_from_slice(&[r, g, b, 255]);
+        }
+    }
+    (out, hits)
+}
+
 /// Pure-Rust CPU reference evaluator for `m4_rdna2_compute_alu`.
 #[must_use]
 pub fn reference_compute_alu_f32(input: &[f32]) -> Vec<f32> {

@@ -496,6 +496,24 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
         );
     }
 
+    if let Some(val) = load_json(
+        root,
+        "progress/traces/m4-4k-parity-hardware.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_live_hardware_trace(
+            &val,
+            "progress/traces/m4-4k-parity-hardware.json",
+            &mut violations,
+        );
+        validate_m4_4k_parity_trace(
+            &val,
+            "progress/traces/m4-4k-parity-hardware.json",
+            &mut violations,
+        );
+    }
+
     if violations.is_empty() {
         Ok(checked)
     } else {
@@ -940,6 +958,56 @@ fn validate_m4_rayquery_trace(val: &JsonVal, path: &str, violations: &mut Vec<Vi
             rule: "devlog-schema",
             detail: "M4 live RayQuery trace requires `ssim >= 0.990`".to_owned(),
         }),
+    }
+}
+
+fn validate_m4_4k_parity_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
+    let Some(obj) = val.as_obj() else {
+        return;
+    };
+    if obj
+        .get("swapchain_display_probe")
+        .and_then(JsonVal::as_obj)
+        .is_none()
+    {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M4 4K parity trace missing `swapchain_display_probe` object".to_owned(),
+        });
+    }
+    let Some(m4) = obj.get("m4_4k_parity").and_then(JsonVal::as_obj) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M4 4K parity trace missing `m4_4k_parity` object".to_owned(),
+        });
+        return;
+    };
+    for mode in ["rt_off", "rt_on"] {
+        let Some(run) = m4.get(mode).and_then(JsonVal::as_obj) else {
+            violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M4 4K parity trace missing `m4_4k_parity.{mode}`"),
+            });
+            continue;
+        };
+        if get_str(run, "resolution") != Some("3840x2160") {
+            violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M4 4K parity `{mode}` must report `resolution: \"3840x2160\"`"),
+            });
+        }
+        match run.get("ssim") {
+            Some(JsonVal::Num(s)) if *s >= 0.990 => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M4 4K parity `{mode}` requires `ssim >= 0.990`"),
+            }),
+        }
     }
 }
 

@@ -7,6 +7,7 @@ pub mod allocator;
 pub mod d3d12;
 pub mod gpu_va;
 pub mod oracle;
+pub mod swapchain;
 pub mod vulkan;
 pub mod vulkan_rt;
 pub mod vulkan_streaming;
@@ -17,7 +18,10 @@ pub use allocator::{
     DEFAULT_PER_FRAME_READBACK_CAP_BYTES, DEFAULT_REUSE_CACHE_CEILING_BYTES, SMALL_TEX_BLOCK_BYTES,
     SMALL_TEX_MAX_BYTES, STANDARD_TEXTURE_PLACEMENT_BYTES,
 };
-pub use d3d12::{enumerate_d3d12_adapters, D3D12AdapterInfo, D3D12Device};
+pub use d3d12::{
+    enumerate_d3d12_adapters, probe_dxgi_display_capabilities, D3D12AdapterInfo, D3D12Device,
+    DxgiDisplayProbe,
+};
 pub use gpu_va::{
     DirtyPageSpan, GpuVaPageTable, PageFlags, PageMapping, VaTranslation, GPU_PAGE_MASK,
     GPU_PAGE_SHIFT, GPU_PAGE_SIZE, GPU_VA_BITS, GPU_VA_LIMIT, L1_BITS, L1_ENTRY_COUNT, L2_BITS,
@@ -25,14 +29,23 @@ pub use gpu_va::{
 };
 pub use oracle::{
     build_oracle_clear_color, build_oracle_gradient_triangle, compute_ssim_rgba8, diff_rgba8,
-    fnv1a_64, init_reference_queue_and_fence, run_all_m2_oracles, sha256, sha256_hex, CommandList,
-    CommandOp, CullMode, OracleFrameOutput, OraclePipelineDesc, OracleTextureHandle, OracleVertex,
-    ReferenceRhiDevice, ResourceState, ScissorRect, ViewportRect, WindingOrder, ORACLE_TARGET_SIZE,
+    downscale_rgba8_box_4x, encode_png_rgba8, fnv1a_64, init_reference_queue_and_fence,
+    run_all_m2_oracles, sha256, sha256_hex, CommandList, CommandOp, CullMode, OracleFrameOutput,
+    OraclePipelineDesc, OracleTextureHandle, OracleVertex, ReferenceRhiDevice, ResourceState,
+    ScissorRect, ViewportRect, WindingOrder, ORACLE_TARGET_SIZE,
 };
-pub use vulkan::{enumerate_vulkan_adapters, VulkanAdapterInfo, VulkanDevice};
+pub use swapchain::{
+    probe_display_capabilities, DisplayProbeReport, PresentMode, SwapchainBackbufferView,
+    SwapchainBridge, SwapchainCapabilities, SwapchainColorFormat, SwapchainConfig, SwapchainState,
+};
+pub use vulkan::{
+    enumerate_vulkan_adapters, enumerate_vulkan_instance_extensions, VulkanAdapterInfo,
+    VulkanDevice,
+};
 pub use vulkan_rt::{
-    execute_rdna2_compute_alu, execute_rdna2_rayquery_triangle, ComputeAluRunResult,
-    RayQueryRunResult,
+    execute_rdna2_4k_rtoff, execute_rdna2_4k_rton, execute_rdna2_compute_alu,
+    execute_rdna2_rayquery_triangle, ComputeAluRunResult, Parity4kRunResult, RayQueryRunResult,
+    M4_4K_HEIGHT, M4_4K_READBACK_CHUNK_BYTES, M4_4K_WIDTH,
 };
 pub use vulkan_streaming::{
     ExternalVulkanPressure, VendorImageAlignmentInfo, VulkanPlacedBlock, VulkanSmallTextureHandle,

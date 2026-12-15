@@ -891,6 +891,8 @@ pub(crate) struct VkRenderingInfo {
 pub(crate) type FnGetInstanceProcAddr =
     unsafe extern "system" fn(VkInstance, *const u8) -> *const c_void;
 type FnEnumerateInstanceVersion = unsafe extern "system" fn(*mut u32) -> VkResult;
+type FnEnumerateInstanceExtensionProperties =
+    unsafe extern "system" fn(*const u8, *mut u32, *mut VkExtensionProperties) -> VkResult;
 type FnCreateInstance = unsafe extern "system" fn(
     *const VkInstanceCreateInfo,
     *const c_void,
@@ -1246,6 +1248,8 @@ pub struct VulkanAdapterInfo {
     pub device_local_heap_bytes: u64,
     pub max_image_dimension_2d: u32,
     pub ray_tracing_supported: bool,
+    pub vk_khr_swapchain: bool,
+    pub vk_ext_hdr_metadata: bool,
     pub capabilities: VulkanCapabilities,
 }
 
@@ -1493,6 +1497,8 @@ pub(crate) fn inspect_physical_device(
     let memory_priority = has_ext("VK_EXT_memory_priority");
     let pageable_device_local_memory = has_ext("VK_EXT_pageable_device_local_memory");
     let ray_query = has_ext("VK_KHR_ray_query");
+    let vk_khr_swapchain = has_ext("VK_KHR_swapchain");
+    let vk_ext_hdr_metadata = has_ext("VK_EXT_hdr_metadata");
     let ray_tracing_supported = has_ext("VK_KHR_acceleration_structure")
         && ray_query
         && has_ext("VK_KHR_deferred_host_operations")
@@ -1590,11 +1596,44 @@ pub(crate) fn inspect_physical_device(
         device_local_heap_bytes,
         max_image_dimension_2d: props2.properties.max_image_dimension_2d,
         ray_tracing_supported,
+        vk_khr_swapchain,
+        vk_ext_hdr_metadata,
         capabilities: caps,
     };
     let dynamic_rendering = vk13.dynamic_rendering == VK_TRUE;
     let has_push_desc_ext = has_ext("VK_KHR_push_descriptor");
     Ok((info, dynamic_rendering, has_push_desc_ext))
+}
+
+/// Enumerates all Vulkan instance extensions advertised by the local ICD loader.
+pub fn enumerate_vulkan_instance_extensions() -> Result<Vec<String>, RexsError> {
+    let loader = VulkanLoader::open()?;
+    let enum_exts: FnEnumerateInstanceExtensionProperties =
+        unsafe { loader.global_proc(b"vkEnumerateInstanceExtensionProperties\0") }?;
+    let mut count = 0u32;
+    let res = unsafe { enum_exts(ptr::null(), &mut count, ptr::null_mut()) };
+    if res != VK_SUCCESS {
+        return Err(RexsError::new(
+            ErrorKind::BackendFailure,
+            "rhi::vulkan",
+            format!("vkEnumerateInstanceExtensionProperties failed: {res}"),
+        ));
+    }
+    let mut exts = vec![unsafe { zeroed::<VkExtensionProperties>() }; count as usize];
+    if count > 0 {
+        let res = unsafe { enum_exts(ptr::null(), &mut count, exts.as_mut_ptr()) };
+        if res != VK_SUCCESS {
+            return Err(RexsError::new(
+                ErrorKind::BackendFailure,
+                "rhi::vulkan",
+                format!("vkEnumerateInstanceExtensionProperties failed: {res}"),
+            ));
+        }
+    }
+    Ok(exts[..count as usize]
+        .iter()
+        .map(|e| cstr_from_fixed(&e.extension_name))
+        .collect())
 }
 
 /// Enumerates all Vulkan physical devices visible on the host.
@@ -2076,6 +2115,16 @@ impl VulkanDevice {
     #[must_use]
     pub const fn supports_hardware_ray_query(&self) -> bool {
         self.adapter_info.ray_tracing_supported
+    }
+
+    #[must_use]
+    pub const fn supports_swapchain(&self) -> bool {
+        self.adapter_info.vk_khr_swapchain
+    }
+
+    #[must_use]
+    pub const fn supports_hdr_metadata(&self) -> bool {
+        self.adapter_info.vk_ext_hdr_metadata
     }
 
     #[must_use]
