@@ -46,8 +46,9 @@ pub use vulkan::{
     VulkanDevice,
 };
 pub use vulkan_3d::{
-    build_m4_3d_scene_mesh, build_m4_3d_texture_rgba8, execute_rdna2_3d_graphics,
-    reference_3d_scene_rgba8, Graphics3dRunResult, Vertex3d, M4_3D_HEIGHT,
+    apply_e2e_frame_scene_shift, build_m4_3d_scene_mesh, build_m4_3d_texture_rgba8,
+    execute_rdna2_3d_graphics, execute_rdna2_3d_graphics_with_assets, reference_3d_scene_rgba8,
+    reference_3d_scene_with_mesh_rgba8, Graphics3dRunResult, Vertex3d, M4_3D_HEIGHT,
     M4_3D_READBACK_CHUNK_ROWS, M4_3D_WIDTH,
 };
 pub use vulkan_rt::{

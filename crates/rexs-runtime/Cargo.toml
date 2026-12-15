@@ -7,7 +7,9 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+rexs-bench = { path = "../rexs-bench" }
 rexs-core = { path = "../rexs-core" }
 rexs-hle = { path = "../rexs-hle" }
 rexs-loader = { path = "../rexs-loader" }
 rexs-rhi = { path = "../rexs-rhi" }
+rexs-shader = { path = "../rexs-shader" }

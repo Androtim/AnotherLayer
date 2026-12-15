@@ -25,6 +25,7 @@
 - [Entry #8 — 2026-12-15: Live RDNA2 Vertex + Fragment 3D Graphics Pipeline & Depth-Tested Rendering on RTX 4060 Ti (`M4`, `--m4-3d-graphics`)](#entry-8--2026-12-15-live-rdna2-vertex--fragment-3d-graphics-pipeline--depth-tested-rendering-on-rtx-4060-ti-m4---m4-3d-graphics)
 - [Entry #9 — 2026-12-15: Multi-Threaded PE64 Execution, Per-Thread TLS, SEH Unwind Registration & Async VFS Streaming (`M5`, Block B)](#entry-9--2026-12-15-multi-threaded-pe64-execution-per-thread-tls-seh-unwind-registration--async-vfs-streaming-m5-block-b)
 - [Entry #10 — 2026-12-15: RDNA2 Uniform Constant Buffers, Bindless Descriptors, SPIR-V Opcode Audit & Local On-Disk Shader Cache (`M4`/`M5`, Block C)](#entry-10--2026-12-15-rdna2-uniform-constant-buffers-bindless-descriptors-spir-v-opcode-audit--local-on-disk-shader-cache-m4m5-block-c)
+- [Entry #11 — 2026-12-15: Full All-Crates End-to-End Integration Slice (PE64 `W^X` Guest → Async VFS → Cached RDNA2 Shaders → Live Multi-Frame 3D Render on RTX 4060 Ti) (`M5`, Block D)](#entry-11--2026-12-15-full-all-crates-end-to-end-integration-slice-pe64-wx-guest--async-vfs--cached-rdna2-shaders--live-multi-frame-3d-render-on-rtx-4060-ti-m5-block-d)
 - [Specifications, Citations & Credits](#specifications-citations--credits)
 
 ---
@@ -683,6 +684,74 @@ Earlier shaders baked numbers directly into instructions or read every input fro
 
 ---
 
+## Entry #11 — 2026-12-15: Full All-Crates End-to-End Integration Slice (PE64 `W^X` Guest → Async VFS → Cached RDNA2 Shaders → Live Multi-Frame 3D Render on RTX 4060 Ti) (`M5`, Block D)
+
+### Why We Built This
+Up through Entry #10, each piece of the workspace had been proven individually on real hardware—our PE64 `W^X` loader and multi-threaded HLE shims (`rexs-loader`, `rexs-runtime`, `rexs-hle`), our RDNA2-to-SPIR-V compiler and `RXSC` on-disk cache (`rexs-shader`), our Vulkan 1.4 3D renderer and adaptive VRAM watchdog (`rexs-rhi`), our benchmark reporter (`rexs-bench`), our lossless flight recorder (`rexs-core`), and our repository validator (`xtask`). Before moving toward our `XBuild Build 1` beta cutover, we needed proof that **all 8 crates work together seamlessly as one continuous multi-frame pipeline**—starting from raw PE64 machine code on CPU worker threads, streaming assets asynchronously off a sandboxed disk mount, compiling and caching shaders locally, and rendering 3 distinct `1280x720` depth-tested 3D frames on the RTX 4060 Ti with zero lost telemetry rows (`rows_lost == 0`).
+
+### 11.1 Four-Stage All-Crates Pipeline (`crates/rexs-runtime/src/bin/rexs-e2e.rs`)
+To avoid any merge conflicts with open community PRs (`#1`–`#7`), the integration logic lives cleanly in [`crates/rexs-runtime/src/e2e_pipeline.rs`](../crates/rexs-runtime/src/e2e_pipeline.rs) (plus its binary [`rexs-e2e.rs`](../crates/rexs-runtime/src/bin/rexs-e2e.rs)) and executes four real stages back-to-back:
+
+1. **Stage 1 — 5-Section PE64 Load, `W^X` Bind, SEH & Multi-Threaded Guest Execution (`rexs-loader` + `rexs-runtime`):**
+   - Synthesizes a valid 5-section PE64 image (`.text`, `.rdata`, `.pdata`, `.reloc`, `.data`) containing a `.reloc` `DIR64` pointer fixup, an `IMAGE_TLS_DIRECTORY64` block (`16 B` template + `32 B` zero-fill + `2` callbacks), an AMD-only `CLZERO` (`0F 01 FC`) instruction inside `.pdata`, and `12` Win64 IAT imports across `KERNEL32.dll` and `xgameruntime.dll` (`XSystemGetDeviceType`, `XMemAlloc`, `TlsAlloc`/`TlsSetValue`/`TlsGetValue`, `AcquireSRWLockExclusive`/`ReleaseSRWLockExclusive`, `GetCurrentThreadId`, `CreateFileA`/`ReadFile`/`CloseHandle`, `XAsyncBegin`) [1, 2].
+   - Maps sections into OS virtual memory, rewrites `CLZERO` via a short-jump relay trampoline before locking strict `W^X` (`PAGE_EXECUTE_READ` / `PAGE_READONLY` / `PAGE_READWRITE`), registers `.pdata` SEH unwind (`RtlAddFunctionTable` on Windows / `SehUnwindTable` cross-platform), and executes `4` barrier-synced worker threads with isolated `PerThreadStaticTls` blocks.
+2. **Stage 2 — Sandboxed Async VFS Asset Streaming (`rexs-hle`):**
+   - Mounts a temporary sandbox directory at `T:\` on `VfsRouter`, confirms path-traversal escapes (`..`, UNC `\\server\...`) are rejected, packs `5` synthetic 3D assets (`32x32` RGBA8 checkerboard texture, `15`-vertex `Vertex3d` buffer, `21`-index `u16` buffer, and RDNA2 Vertex + Fragment binary blobs = `4,802 B`), and streams all `5` concurrently via `XTaskQueueCreate` + `CreateFileA` + `XAsyncBegin` (`4`-thread `AsyncWorkerPool`) with `5/5` SHA-256 verification.
+3. **Stage 3 — RDNA2 Shader Compilation & Local `RXSC` Disk Cache (`rexs-shader`):**
+   - Feeds the streamed RDNA2 Vertex (`4` insns → `268` SPIR-V 1.5 words) and Fragment (`7` insns → `295` SPIR-V 1.5 words) programs through `LocalShaderCache` across `3` frames: Frame 0 records `2` cold compile misses + atomic `.rxsc` writes, and Frames 1–2 reload verified SPIR-V straight from disk (`4` warm cache hits, `0` corrupt evictions) [3, 5].
+4. **Stage 4 — Live Multi-Frame Vulkan 3D Rendering & Watchdog (`rexs-rhi` + `rexs-bench` + `rexs-core` + `xtask`):**
+   - Boots live Vulkan (`1.4.357`, plus optional Windows D3D12 `SM 6.7` / `DXR Tier 3`), uploads the streamed `32x32` texture into the `4 KiB` small-texture pool (`61,440 B` saved per frame), queries `VK_EXT_memory_budget` + `AdaptiveVramController` + `MemoryGrowthWatchdog` on every frame, and renders `3` distinct `1280x720` `VK_FORMAT_D32_SFLOAT` frames (shifting the foreground emerald diamond and lighting smoothly per frame) with bounded `<= 4 MiB` `HOST_CACHED` chunked readback and `SwapchainBridge` `HDR10` + `ImmediateAllowTearing` VRR pacing [4, 6].
+   - Summarizes frame durations via `rexs_bench::BenchmarkReport` + `OrviaKnowledge` export (`2,301 B`), exports `progress/traces/m5-e2e-vertical-slice-hardware.json` (`rows_lost == 0`), and validates schema + policy via `xtask`.
+
+<svg viewBox="0 0 820 198" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="All 8 crates united in the rexs-e2e multi-frame hardware pipeline">
+  <rect x="0" y="0" width="820" height="198" rx="8" fill="#fff" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="18" y="22" font-family="sans-serif" font-size="12" font-weight="700" fill="#0f172a">All-Crates End-to-End Dataflow (rexs-e2e on NVIDIA GeForce RTX 4060 Ti)</text>
+  <rect x="18" y="36" width="182" height="70" rx="5" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.3"/>
+  <text x="109" y="53" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#1e3a8a">1. Loader &amp; W^X Guest</text>
+  <text x="109" y="69" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#1e40af">rexs-loader + rexs-runtime</text>
+  <text x="109" y="83" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#1e40af">5 sec | SEH | CLZERO=1</text>
+  <text x="109" y="97" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#1e40af">4 threads | 12 IAT | W^X</text>
+  <line x1="200" y1="71" x2="220" y2="71" stroke="#475569" stroke-width="1.5"/>
+  <polygon points="220,67 227,71 220,75" fill="#475569"/>
+  <rect x="227" y="36" width="182" height="70" rx="5" fill="#fff7ed" stroke="#ea580c" stroke-width="1.3"/>
+  <text x="318" y="53" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#7c2d12">2. Sandboxed Async VFS</text>
+  <text x="318" y="69" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#9a3412">rexs-hle (VfsRouter)</text>
+  <text x="318" y="83" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#9a3412">5/5 assets (4,802 B)</text>
+  <text x="318" y="97" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#9a3412">SHA-256 | 2 denied</text>
+  <line x1="409" y1="71" x2="429" y2="71" stroke="#475569" stroke-width="1.5"/>
+  <polygon points="429,67 436,71 429,75" fill="#475569"/>
+  <rect x="436" y="36" width="182" height="70" rx="5" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.3"/>
+  <text x="527" y="53" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#14532d">3. Shader Cache (RXSC)</text>
+  <text x="527" y="69" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#166534">rexs-shader</text>
+  <text x="527" y="83" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#166534">VS 268w | FS 295w</text>
+  <text x="527" y="97" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#166534">2 misses -&gt; 4 warm hits</text>
+  <line x1="618" y1="71" x2="638" y2="71" stroke="#475569" stroke-width="1.5"/>
+  <polygon points="638,67 645,71 638,75" fill="#475569"/>
+  <rect x="645" y="36" width="157" height="70" rx="5" fill="#ecfeff" stroke="#0891b2" stroke-width="1.3"/>
+  <text x="723" y="53" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#164e63">4. Vulkan 3D (3 Frames)</text>
+  <text x="723" y="69" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#155e75">rexs-rhi (1280x720)</text>
+  <text x="723" y="83" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#155e75">D32_SFLOAT | 4 KiB tex</text>
+  <text x="723" y="97" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#155e75">SSIM &gt;= 0.999908</text>
+  <rect x="18" y="120" width="784" height="62" rx="5" fill="#faf5ff" stroke="#9333ea" stroke-width="1.2"/>
+  <text x="410" y="139" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#581c87">Telemetry, Watchdog, Benchmark &amp; Policy Verification (rexs-core + rexs-bench + xtask)</text>
+  <text x="410" y="156" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#6b21a8">FlightRecorder: 64 events, 67 HLE calls, rows_lost=0 | Watchdog: Healthy (+0.0000 MiB/min) | 45.99 / 7,181 MiB VRAM</text>
+  <text x="410" y="171" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#6b21a8">3 distinct SHA-256 frames (228/200/198 us GPU) | 0 depth inversions | 0 readback cap hits | xtask policy &amp; devlog PASS</text>
+</svg>
+
+### 11.2 Live 3-Frame RTX 4060 Ti Results (`progress/traces/m5-e2e-vertical-slice-hardware.json`)
+
+| End-to-End Stage / Frame | Observed Live Hardware Result (`RTX 4060 Ti`, Vulkan `1.4.357`) |
+| :--- | :--- |
+| **Stage 1: PE64 `W^X` + SEH + `CLZERO` + 4 Threads** | **`5` sections** · **`12` IAT slots** · **`1` `DIR64` reloc** · **`1` `CLZERO` rewritten & verified zeroed** · **`1` OS-registered `.pdata` SEH entry** · **`4` threads / `5` TLS slots / `16,384 B` `XMemAlloc`** |
+| **Stage 2: Sandboxed `XAsync` VFS Streaming** | **`5 / 5` scene assets (`4,802 B`)** across **`4` async worker threads** · **`5 / 5` SHA-256 exact** · **`2` traversal probes denied** |
+| **Stage 3: `LocalShaderCache` (`RXSC` v1)** | **`2` cold misses** (Frame 0: VS `268` words, FS `295` words) → **`4` warm disk hits** (Frames 1 & 2) · **`0` corrupt evictions** |
+| **Stage 4 — Frame 0 (`Cold Compile`)** | **`1280x720` `D32_SFLOAT`**: **`SSIM = 0.999908`** · `0` inversions · **`228 µs` GPU** · SHA-256 `3a608f6a...1c89` |
+| **Stage 4 — Frame 1 (`Warm Disk Hit`)** | **`1280x720` `D32_SFLOAT`**: **`SSIM = 0.999908`** · `0` inversions · **`200 µs` GPU** · SHA-256 `1f8b8bfc...96163` |
+| **Stage 4 — Frame 2 (`Warm Disk Hit` + PNG)** | **`1280x720` `D32_SFLOAT`**: **`SSIM = 0.999910`** · `0` inversions · **`198 µs` GPU** · SHA-256 `d589cfa8...6dd6` |
+| **VRAM, Watchdog & Lossless Telemetry** | **`45.99 / 7,181.00 MiB` VRAM** · **`184,320 B` saved by `4 KiB` pool (`3` hits)** · **`0` readback cap hits** · **`Watchdog = Healthy` (`+0.0000 MiB/min`)** · **`64` events, `67` HLE calls, `rows_lost = 0`** [10] |
+
+---
+
 ## Specifications, Citations & Credits
 
 ### Technical Specifications & Legal References
@@ -696,7 +765,7 @@ Earlier shaders baked numbers directly into instructions or read every input fro
 - **[7] Microsoft Corporation.** *Microsoft GDK Public Developer Documentation* — Xbox Graphics Texture Layout (`XG` / `XGCreateTextureComputer`), Audio Hardware Acceleration (`AcpHal` / `xapu` / `chad`), and console media lifecycle interfaces.
 - **[8] Advanced Micro Devices (AMD).** *AMD FidelityFX SDK Open-Source Loader Contract* — `ffxCreateContext`, `ffxDestroyContext`, `ffxQuery`, `ffxDispatch`, quality modes, and Halton jitter guidance. `gpuopen.com/manuals/fidelityfx_sdk/`
 - **[9] European Union & French Republic.** *EU Directive 2009/24/EC (Article 6 — Software Interoperability)*; *French Law No. 2004-575 (LCEN Art. 6-III-2)*; and *General Data Protection Regulation (GDPR)*.
-- **[10] ReXS Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #10, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, and `m4-shader-cache-ubo-hardware.json`).
+- **[10] ReXS Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #11, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, and `m5-e2e-vertical-slice-hardware.json`).
 
 ### Credits & Acknowledgments
 

@@ -6,6 +6,7 @@
 // Spec: https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention
 
 pub mod binder;
+pub mod e2e_pipeline;
 pub mod mapper;
 pub mod seh;
 

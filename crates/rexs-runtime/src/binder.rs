@@ -9,12 +9,10 @@ use crate::seh::SehUnwindTable;
 use rexs_core::{
     ErrorKind, FlightRecorder, HleCallDisposition, RexsError, SubsystemDomain, TelemetryValue,
 };
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-use rexs_hle::VfsHandle;
 use rexs_hle::{
     classify_import, HleCallArgs, HleCallValue, HleDispatchTable, HleRuntimeConfig,
     HleRuntimeContext, ImportResolution, SeekOrigin, SimulatedRhiDevice, ThreadingRuntime,
-    VfsRouter, XAsyncStatus, XSystemDeviceType, WAIT_FAILED,
+    VfsHandle, VfsRouter, XAsyncStatus, XSystemDeviceType, XTaskQueueHandle, WAIT_FAILED,
 };
 use rexs_loader::{
     apply_base_relocations, parse_base_relocations, parse_static_tls,
@@ -639,7 +637,8 @@ fn find_exec_trampoline_cursor(pe: &Pe64Image, mapped: &[u8]) -> Option<u32> {
             run += 1;
             if run >= 128 {
                 let raw_rva = start + idx + 1 - run;
-                let aligned = (raw_rva + 15) & !15;
+                // Reserve at least 16 bytes ahead of the stub cursor for short-jump relays.
+                let aligned = (raw_rva + 16 + 15) & !15;
                 if aligned + 96 <= end {
                     return Some(aligned as u32);
                 }
@@ -1014,6 +1013,22 @@ fn dispatch_iat_call(
             handle: arg0,
             timeout_ms: arg1 as u32,
         },
+        "XAsyncBegin" => {
+            if arg1 != 0 {
+                HleCallArgs::AsyncReadFile {
+                    queue: XTaskQueueHandle(arg0),
+                    handle: VfsHandle(arg1),
+                    offset: arg2,
+                    len: arg3 as usize,
+                }
+            } else {
+                HleCallArgs::AsyncBegin {
+                    queue: XTaskQueueHandle(arg0),
+                    label: "guest_xasync".to_owned(),
+                    payload: Vec::new(),
+                }
+            }
+        }
         "XAsyncGetStatus" => HleCallArgs::AsyncQuery {
             async_id: rexs_hle::XAsyncBlockId(arg0),
         },

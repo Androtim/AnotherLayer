@@ -447,6 +447,50 @@ pub fn build_m4_3d_scene_mesh(width: u32, height: u32) -> (Vec<Vertex3d>, Vec<u1
     (vertices, indices)
 }
 
+/// Applies a deterministic per-frame 3D transform and lighting tint shift to a streamed
+/// `build_m4_3d_scene_mesh` vertex buffer so multi-frame E2E runs produce distinct scenes
+/// while preserving depth ordering and CCW winding.
+#[must_use]
+pub fn apply_e2e_frame_scene_shift(
+    base_vertices: &[Vertex3d],
+    width: u32,
+    height: u32,
+    frame_index: u32,
+) -> Vec<Vertex3d> {
+    if frame_index == 0 {
+        return base_vertices.to_vec();
+    }
+    let aspect = (width as f32) / (height as f32);
+    let f = 1.732_050_8_f32;
+    let near = 0.5_f32;
+    let far = 20.0_f32;
+
+    let (dx, dy, dz, tint): (f32, f32, f32, [f32; 3]) = match frame_index % 3 {
+        1 => (0.20, 0.06, -0.04, [0.06, 0.02, -0.04]),
+        2 => (-0.20, -0.06, -0.08, [-0.04, 0.06, 0.05]),
+        _ => (0.0, 0.0, 0.0, [0.0, 0.0, 0.0]),
+    };
+
+    base_vertices
+        .iter()
+        .enumerate()
+        .map(|(idx, &v)| {
+            let mut out = v;
+            if (8..12).contains(&idx) {
+                let z = (v.clip_pos[3] + dz).max(near + 0.1);
+                out.clip_pos[0] += dx * (f / aspect);
+                out.clip_pos[1] -= dy * f;
+                out.clip_pos[2] = z * (far / (far - near)) - (far * near / (far - near));
+                out.clip_pos[3] = z;
+            }
+            for (ch, &delta) in tint.iter().enumerate() {
+                out.color[ch] = (out.color[ch] + delta).clamp(0.0, 1.0);
+            }
+            out
+        })
+        .collect()
+}
+
 #[inline]
 fn float_to_unorm8(v: f32) -> u8 {
     let clamped = v.clamp(0.0, 1.0);
@@ -490,16 +534,19 @@ fn sample_texture_bilinear_repeat(tex: &[u8], tex_w: u32, tex_h: u32, u: f32, v:
     out
 }
 
-/// Pure-Rust 3D software reference rasterizer with perspective-correct UV & color
-/// interpolation, bilinear repeat texture sampling, CCW backface culling, and `f32` Z-buffer
-/// (`depth < z_buf[px]` matching `VK_COMPARE_OP_LESS`). Returns `(rgba8, z_buffer, covered_pixels)`.
+/// Pure-Rust 3D software reference rasterizer for an explicit `(vertices, indices)` mesh
+/// with perspective-correct UV & color interpolation, bilinear repeat texture sampling,
+/// CCW backface culling, and `f32` Z-buffer (`depth < z_buf[px]` matching `VK_COMPARE_OP_LESS`).
+/// Returns `(rgba8, z_buffer, covered_pixels)`.
 #[must_use]
-pub fn reference_3d_scene_rgba8(
+pub fn reference_3d_scene_with_mesh_rgba8(
     width: u32,
     height: u32,
     tex_w: u32,
     tex_h: u32,
     tex_rgba8: &[u8],
+    vertices: &[Vertex3d],
+    indices: &[u16],
 ) -> (Vec<u8>, Vec<f32>, usize) {
     let pixel_count = (width as usize) * (height as usize);
     let clear = [
@@ -515,7 +562,6 @@ pub fn reference_3d_scene_rgba8(
     let mut zbuf = vec![1.0f32; pixel_count];
     let mut covered = vec![false; pixel_count];
 
-    let (vertices, indices) = build_m4_3d_scene_mesh(width, height);
     let wf = width as f32;
     let hf = height as f32;
 
@@ -610,6 +656,19 @@ pub fn reference_3d_scene_rgba8(
     (fb, zbuf, covered_pixels)
 }
 
+/// Pure-Rust 3D software reference rasterizer for the canonical `build_m4_3d_scene_mesh` scene.
+#[must_use]
+pub fn reference_3d_scene_rgba8(
+    width: u32,
+    height: u32,
+    tex_w: u32,
+    tex_h: u32,
+    tex_rgba8: &[u8],
+) -> (Vec<u8>, Vec<f32>, usize) {
+    let (vertices, indices) = build_m4_3d_scene_mesh(width, height);
+    reference_3d_scene_with_mesh_rgba8(width, height, tex_w, tex_h, tex_rgba8, &vertices, &indices)
+}
+
 fn check_depth_occlusion_inversions(
     gpu_fb: &[u8],
     ref_fb: &[u8],
@@ -661,6 +720,43 @@ pub fn execute_rdna2_3d_graphics(
     frag_shader: &CompiledRdna2Shader,
     recorder: Option<&FlightRecorder>,
 ) -> Result<Graphics3dRunResult, RexsError> {
+    let tex_w = 32u32;
+    let tex_h = 32u32;
+    let tex_rgba = build_m4_3d_texture_rgba8(tex_w, tex_h);
+    let (vertices, indices) = build_m4_3d_scene_mesh(M4_3D_WIDTH, M4_3D_HEIGHT);
+    execute_rdna2_3d_graphics_with_assets(
+        vk_dev,
+        streaming,
+        allocator,
+        &vert_shader.spirv.words,
+        &frag_shader.spirv.words,
+        tex_w,
+        tex_h,
+        &tex_rgba,
+        &vertices,
+        &indices,
+        0,
+        recorder,
+    )
+}
+
+/// Executes a live `1280x720` Vulkan 3D render frame from explicit SPIR-V words, streamed
+/// RGBA8 texture bytes, and 3D mesh buffers, verifying `VK_FORMAT_D32_SFLOAT` depth parity.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_rdna2_3d_graphics_with_assets(
+    vk_dev: &VulkanDevice,
+    streaming: &mut VulkanStreamingEngine<'_>,
+    allocator: &mut GpuResourceAllocator,
+    vert_spirv_words: &[u32],
+    frag_spirv_words: &[u32],
+    tex_w: u32,
+    tex_h: u32,
+    tex_rgba: &[u8],
+    vertices: &[Vertex3d],
+    indices: &[u16],
+    frame_index: u32,
+    recorder: Option<&FlightRecorder>,
+) -> Result<Graphics3dRunResult, RexsError> {
     if !vk_dev.dynamic_rendering_enabled() {
         return Err(RexsError::new(
             ErrorKind::Unsupported,
@@ -693,17 +789,13 @@ pub fn execute_rdna2_3d_graphics(
     let swapchain_vrr_supported = display_probe.capabilities.dxgi_allow_tearing;
     let swapchain_hdr_supported = swapchain_format.is_hdr();
 
-    let tex_w = 32u32;
-    let tex_h = 32u32;
-    let tex_rgba = build_m4_3d_texture_rgba8(tex_w, tex_h);
     let (small_tex, upload_fence) =
-        streaming.alloc_and_upload_small_texture(tex_w, tex_h, &tex_rgba, recorder)?;
+        streaming.alloc_and_upload_small_texture(tex_w, tex_h, tex_rgba, recorder)?;
     streaming.wait_fence(upload_fence)?;
     let stream_stats = streaming.stats();
 
-    let (vertices, indices) = build_m4_3d_scene_mesh(width, height);
-    let vb_bytes = (vertices.len() * size_of::<Vertex3d>()) as u64;
-    let ib_bytes = (indices.len() * size_of::<u16>()) as u64;
+    let vb_bytes = std::mem::size_of_val(vertices) as u64;
+    let ib_bytes = std::mem::size_of_val(indices) as u64;
 
     let desc_fns = unsafe { GraphicsDescFns::load(vk_dev)? };
     let dfns = vk_dev.device_fns();
@@ -879,15 +971,15 @@ pub fn execute_rdna2_3d_graphics(
             s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO_VAL,
             p_next: ptr::null(),
             flags: 0,
-            code_size: vert_shader.spirv.words.len() * 4,
-            p_code: vert_shader.spirv.words.as_ptr(),
+            code_size: vert_spirv_words.len() * 4,
+            p_code: vert_spirv_words.as_ptr(),
         };
         let fs_info = VkShaderModuleCreateInfo {
             s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO_VAL,
             p_next: ptr::null(),
             flags: 0,
-            code_size: frag_shader.spirv.words.len() * 4,
-            p_code: frag_shader.spirv.words.as_ptr(),
+            code_size: frag_spirv_words.len() * 4,
+            p_code: frag_spirv_words.as_ptr(),
         };
         if unsafe { (dfns.create_shader_module)(dev, &vs_info, ptr::null(), &mut vert_mod) }
             != VK_SUCCESS
@@ -1592,8 +1684,9 @@ pub fn execute_rdna2_3d_graphics(
 
     let (fb, readback_chunks) = exec_res?;
     let total_wall_time_us = wall_start.elapsed().as_micros().max(1) as u64;
-    let (ref_fb, _ref_z, covered_pixels) =
-        reference_3d_scene_rgba8(width, height, tex_w, tex_h, &tex_rgba);
+    let (ref_fb, _ref_z, covered_pixels) = reference_3d_scene_with_mesh_rgba8(
+        width, height, tex_w, tex_h, tex_rgba, vertices, indices,
+    );
     let ssim = compute_ssim_rgba8(&fb, &ref_fb, width, height);
     let (diff_pixels, max_channel_diff) = diff_rgba8(&fb, &ref_fb);
     let depth_occlusion_inversions = check_depth_occlusion_inversions(&fb, &ref_fb, width, height);
@@ -1606,7 +1699,11 @@ pub fn execute_rdna2_3d_graphics(
     if let Some(rec) = recorder {
         let gpu_ms = (gpu_exec_time_us as f64 / 1000.0).max(0.05);
         rec.record_frame_sample(gpu_ms, total_wall_time_us, gpu_exec_time_us, 1, 0);
-        rec.record_visual_hash("vulkan_rdna2_3d_graphics", 0, &fnv1a_64_hex);
+        rec.record_visual_hash(
+            "vulkan_rdna2_3d_graphics",
+            u64::from(frame_index),
+            &fnv1a_64_hex,
+        );
         let mut fields = BTreeMap::new();
         fields.insert("ssim".to_owned(), TelemetryValue::F64(ssim));
         fields.insert(

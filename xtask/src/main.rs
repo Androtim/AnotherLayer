@@ -958,6 +958,24 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
         );
     }
 
+    if let Some(val) = load_json(
+        root,
+        "progress/traces/m5-e2e-vertical-slice-hardware.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_live_hardware_trace(
+            &val,
+            "progress/traces/m5-e2e-vertical-slice-hardware.json",
+            &mut violations,
+        );
+        validate_m5_e2e_vertical_slice_trace(
+            &val,
+            "progress/traces/m5-e2e-vertical-slice-hardware.json",
+            &mut violations,
+        );
+    }
+
     if violations.is_empty() {
         Ok(checked)
     } else {
@@ -1730,6 +1748,88 @@ fn validate_m5_mt_vfs_trace(val: &JsonVal, path: &str, violations: &mut Vec<Viol
                 detail: format!("M5 multi-thread/VFS trace requires `{key} >= {min_val}`"),
             }),
         }
+    }
+}
+
+fn validate_m5_e2e_vertical_slice_trace(
+    val: &JsonVal,
+    path: &str,
+    violations: &mut Vec<Violation>,
+) {
+    let Some(obj) = val.as_obj() else {
+        return;
+    };
+    let Some(e2e) = obj.get("m5_e2e_vertical_slice").and_then(JsonVal::as_obj) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M5 E2E trace missing `m5_e2e_vertical_slice` object".to_owned(),
+        });
+        return;
+    };
+    for (key, min_val) in [
+        ("crates_united", 8.0),
+        ("frame_count", 3.0),
+        ("distinct_frame_sha256_count", 3.0),
+        ("stage1_worker_threads", 4.0),
+        ("stage2_sha256_verified", 5.0),
+        ("stage3_cache_hits", 2.0),
+    ] {
+        match e2e.get(key) {
+            Some(JsonVal::Num(n)) if *n >= min_val => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M5 E2E trace requires `{key} >= {min_val}`"),
+            }),
+        }
+    }
+    if get_str(e2e, "watchdog_verdict") != Some("Healthy") {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M5 E2E trace requires `watchdog_verdict: \"Healthy\"`".to_owned(),
+        });
+    }
+    match e2e.get("readback_cap_hits") {
+        Some(JsonVal::Num(c)) if *c == 0.0 => {}
+        _ => violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M5 E2E trace requires `readback_cap_hits == 0`".to_owned(),
+        }),
+    }
+    match e2e.get("frames").and_then(JsonVal::as_arr) {
+        Some(frames) if frames.len() >= 3 => {
+            for (idx, item) in frames.iter().enumerate() {
+                let Some(fr) = item.as_obj() else {
+                    continue;
+                };
+                match fr.get("ssim") {
+                    Some(JsonVal::Num(s)) if *s >= 0.995 => {}
+                    _ => violations.push(Violation {
+                        path: path.to_owned(),
+                        rule: "devlog-schema",
+                        detail: format!("M5 E2E frame[{idx}] requires `ssim >= 0.995`"),
+                    }),
+                }
+                match fr.get("depth_occlusion_inversions") {
+                    Some(JsonVal::Num(d)) if *d == 0.0 => {}
+                    _ => violations.push(Violation {
+                        path: path.to_owned(),
+                        rule: "devlog-schema",
+                        detail: format!(
+                            "M5 E2E frame[{idx}] requires `depth_occlusion_inversions == 0`"
+                        ),
+                    }),
+                }
+            }
+        }
+        _ => violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M5 E2E trace requires `frames` array with at least 3 frames".to_owned(),
+        }),
     }
 }
 

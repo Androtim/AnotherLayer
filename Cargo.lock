@@ -45,10 +45,12 @@ dependencies = [
 name = "rexs-runtime"
 version = "0.1.0"
 dependencies = [
+ "rexs-bench",
  "rexs-core",
  "rexs-hle",
  "rexs-loader",
  "rexs-rhi",
+ "rexs-shader",
 ]
 
 [[package]]
