@@ -6,6 +6,7 @@
 pub mod allocator;
 pub mod cmd_translate;
 pub mod d3d12;
+pub mod deferred_mrt;
 pub mod gpu_va;
 pub mod m6_boot;
 pub mod oracle;
@@ -40,6 +41,12 @@ pub use cmd_translate::{
 pub use d3d12::{
     enumerate_d3d12_adapters, probe_dxgi_display_capabilities, D3D12AdapterInfo, D3D12Device,
     DxgiDisplayProbe,
+};
+pub use deferred_mrt::{
+    build_m6_deferred_scene_frame, build_m6_mipmapped_albedo_rgba8, deferred_lighting_ubo_vec4s,
+    execute_m6_mrt_deferred, reference_m6_deferred_scene_rgba8, M6MrtDeferredRunResult,
+    M6MrtDeferredShaders, VertexMrt3d, VertexStreamRing, VertexStreamRingStats, M6_MRT_FRAME_COUNT,
+    M6_VERTEX_RING_SLOTS,
 };
 pub use gpu_va::{
     DirtyPageSpan, GpuVaPageTable, PageFlags, PageMapping, VaTranslation, GPU_PAGE_MASK,

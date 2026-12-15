@@ -160,8 +160,19 @@
     const milestonesList = STATE.milestones?.milestones || [];
     const doneStages = milestonesList.filter((m) => m.status === "pass").length;
     const totalStages = milestonesList.length || 10;
-    const activeIdx = milestonesList.findIndex((m) => m.status === "in_progress");
-    const activeStageNum = activeIdx >= 0 ? activeIdx + 1 : Math.min(totalStages, doneStages + 1);
+    const activeStages = milestonesList
+      .map((m, idx) => ({ id: m.id, num: idx + 1, status: m.status }))
+      .filter((entry) => entry.status === "in_progress");
+    const activeLabel =
+      activeStages.length > 1
+        ? `Stages ${activeStages.map((s) => s.num).join(" & ")} active (${activeStages.map((s) => s.id).join(", ")})`
+        : activeStages.length === 1
+        ? `Stage ${activeStages[0].num} active (${activeStages[0].id})`
+        : (() => {
+            const matchIdx = milestonesList.findIndex((m) => m.id === stageShort);
+            const num = matchIdx >= 0 ? matchIdx + 1 : Math.min(totalStages, doneStages + 1);
+            return `Stage ${num} active (${stageShort})`;
+          })();
     const isLocal = isLocalPreviewHost();
 
     document.title = `${brand} — ${release} Tracker`;
@@ -182,10 +193,10 @@
     const eyebrow = document.getElementById("hero-eyebrow");
     const heroTitle = document.getElementById("hero-title");
     if (brand === release) {
-      eyebrow.textContent = `${firstBeta} · ${doneStages} of ${totalStages} stages done · Stage ${activeStageNum} active (${stageShort})`;
+      eyebrow.textContent = `${firstBeta} · ${doneStages} of ${totalStages} stages done · ${activeLabel}`;
       heroTitle.textContent = `${firstBeta} — Working Beta`;
     } else {
-      eyebrow.textContent = `Working codename: ${cfg.working_name || brand} → ${release} (${firstBeta}) · ${doneStages} of ${totalStages} stages done · Stage ${activeStageNum} active (${stageShort})`;
+      eyebrow.textContent = `Working codename: ${cfg.working_name || brand} → ${release} (${firstBeta}) · ${doneStages} of ${totalStages} stages done · ${activeLabel}`;
       heroTitle.textContent = `Building ${release} from scratch`;
     }
 

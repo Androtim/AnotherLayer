@@ -139,6 +139,7 @@ pub enum IrOp {
     SqrtF32(ValueId),
     MinF32(ValueId, ValueId),
     MaxF32(ValueId, ValueId),
+    Med3F32(ValueId, ValueId, ValueId),
 
     AddU32(ValueId, ValueId),
     SubU32(ValueId, ValueId),
@@ -217,6 +218,11 @@ pub enum IrOp {
         value: ValueId,
     },
     StoreStorageU32 {
+        binding: u32,
+        index: ValueId,
+        value: ValueId,
+    },
+    AtomicAddStorageU32 {
         binding: u32,
         index: ValueId,
         value: ValueId,
@@ -968,7 +974,7 @@ pub fn lift_rdna2_to_ir_with_inputs(
                 } => {
                     let binding = module.binding_for_srsrc(*sbase_or_srsrc);
                     match op {
-                        MemOp::SBufferLoadDword => {
+                        MemOp::SLoadDword | MemOp::SBufferLoadDword => {
                             let dword_index = (*offset).max(0) as u32 / 4;
                             let loaded = module.push_op(
                                 cur_blk,
@@ -982,7 +988,26 @@ pub fn lift_rdna2_to_ir_with_inputs(
                             module.telemetry.uniform_loads += 1;
                             state.sgpr_val.insert(*data_reg, (loaded, IrType::F32));
                         }
-                        MemOp::SBufferLoadDwordx4 => {
+                        MemOp::SLoadDwordx2 => {
+                            let base_dword = (*offset).max(0) as u32 / 4;
+                            for lane in 0..2u32 {
+                                let loaded = module.push_op(
+                                    cur_blk,
+                                    IrType::F32,
+                                    IrOp::UniformLoadScalar {
+                                        binding,
+                                        dword_index: base_dword + lane,
+                                    },
+                                    StageTag::Shared,
+                                );
+                                state.sgpr_val.insert(
+                                    data_reg.saturating_add(lane as u8),
+                                    (loaded, IrType::F32),
+                                );
+                            }
+                            module.telemetry.uniform_loads += 1;
+                        }
+                        MemOp::SLoadDwordx4 | MemOp::SBufferLoadDwordx4 => {
                             let vec4_index = (*offset).max(0) as u32 / 16;
                             let loaded_vec4 = module.push_op(
                                 cur_blk,
@@ -1009,6 +1034,68 @@ pub fn lift_rdna2_to_ir_with_inputs(
                                     (comp, IrType::F32),
                                 );
                             }
+                        }
+                        MemOp::SLoadDwordx8 => {
+                            let base_vec4 = (*offset).max(0) as u32 / 16;
+                            for block in 0..2u32 {
+                                let loaded_vec4 = module.push_op(
+                                    cur_blk,
+                                    IrType::Vec4F32,
+                                    IrOp::UniformLoadVec4 {
+                                        binding,
+                                        vec4_index: base_vec4 + block,
+                                    },
+                                    StageTag::Shared,
+                                );
+                                module.telemetry.uniform_loads += 1;
+                                for lane in 0..4u32 {
+                                    let comp = module.push_op(
+                                        cur_blk,
+                                        IrType::F32,
+                                        IrOp::ExtractVecF32 {
+                                            vec: loaded_vec4,
+                                            index: lane,
+                                        },
+                                        StageTag::Shared,
+                                    );
+                                    state.sgpr_val.insert(
+                                        data_reg.saturating_add((block * 4 + lane) as u8),
+                                        (comp, IrType::F32),
+                                    );
+                                }
+                            }
+                        }
+                        MemOp::BufferAtomicAdd => {
+                            let idx_val = state
+                                .vgpr_val
+                                .get(addr_reg)
+                                .map(|(v, _)| *v)
+                                .unwrap_or_else(|| {
+                                    module.push_op(
+                                        cur_blk,
+                                        IrType::U32,
+                                        IrOp::ConstU32(0),
+                                        StageTag::Shared,
+                                    )
+                                });
+                            let val = resolve_operand_u32(
+                                &mut module,
+                                cur_blk,
+                                Rdna2Operand::Vgpr(*data_reg),
+                                &state.vgpr_val,
+                                &state.sgpr_val,
+                            );
+                            let old_val = module.push_op(
+                                cur_blk,
+                                IrType::U32,
+                                IrOp::AtomicAddStorageU32 {
+                                    binding,
+                                    index: idx_val,
+                                    value: val,
+                                },
+                                StageTag::Shared,
+                            );
+                            state.vgpr_val.insert(*data_reg, (old_val, IrType::U32));
                         }
                         MemOp::BufferLoadDword
                         | MemOp::GlobalLoadDword
@@ -1895,6 +1982,25 @@ fn lift_vector_alu(
                 sgpr_val,
             );
             let r = module.push_op(entry, IrType::F32, IrOp::MaxF32(a, b), StageTag::Shared);
+            vgpr_val.insert(vdst, (r, IrType::F32));
+        }
+        VectorAluOp::VMed3F32 => {
+            let a = resolve_operand_f32(module, entry, src0, vgpr_val, sgpr_val);
+            let b = resolve_operand_f32(
+                module,
+                entry,
+                src1.unwrap_or(Rdna2Operand::InlineFloatBits(0)),
+                vgpr_val,
+                sgpr_val,
+            );
+            let c = resolve_operand_f32(
+                module,
+                entry,
+                src2.unwrap_or(Rdna2Operand::InlineFloatBits(0)),
+                vgpr_val,
+                sgpr_val,
+            );
+            let r = module.push_op(entry, IrType::F32, IrOp::Med3F32(a, b, c), StageTag::Shared);
             vgpr_val.insert(vdst, (r, IrType::F32));
         }
         VectorAluOp::VAddNcU32 => {

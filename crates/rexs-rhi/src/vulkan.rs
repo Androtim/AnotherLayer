@@ -144,6 +144,7 @@ pub(crate) const VK_MEMORY_PROPERTY_HOST_CACHED_BIT: VkFlags = 0x8;
 const VK_MEMORY_HEAP_DEVICE_LOCAL_BIT: VkFlags = 0x1;
 
 pub(crate) const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37;
+pub(crate) const VK_FORMAT_R16G16B16A16_SFLOAT: u32 = 97;
 pub(crate) const VK_FORMAT_R32G32_SFLOAT: u32 = 103;
 pub(crate) const VK_FORMAT_R32G32B32A32_SFLOAT: u32 = 109;
 pub(crate) const VK_FORMAT_D32_SFLOAT: u32 = 126;
@@ -166,6 +167,7 @@ pub(crate) const VK_IMAGE_ASPECT_DEPTH_BIT: VkFlags = 0x2;
 
 pub(crate) const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: VkFlags = 0x0000_0001;
 pub(crate) const VK_BUFFER_USAGE_TRANSFER_DST_BIT: VkFlags = 0x0000_0002;
+pub(crate) const VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT: VkFlags = 0x0000_0010;
 pub(crate) const VK_BUFFER_USAGE_STORAGE_BUFFER_BIT: VkFlags = 0x0000_0020;
 pub(crate) const VK_BUFFER_USAGE_INDEX_BUFFER_BIT: VkFlags = 0x0000_0040;
 pub(crate) const VK_BUFFER_USAGE_VERTEX_BUFFER_BIT: VkFlags = 0x0000_0080;
@@ -2422,6 +2424,17 @@ impl VulkanDevice {
         format: u32,
         usage: VkFlags,
     ) -> Result<(VkImage, VkDeviceMemory), RexsError> {
+        self.create_image_2d_with_mips_and_format(width, height, 1, format, usage)
+    }
+
+    pub(crate) fn create_image_2d_with_mips_and_format(
+        &self,
+        width: u32,
+        height: u32,
+        mip_levels: u32,
+        format: u32,
+        usage: VkFlags,
+    ) -> Result<(VkImage, VkDeviceMemory), RexsError> {
         let img_info = VkImageCreateInfo {
             s_type: VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
             p_next: ptr::null(),
@@ -2429,7 +2442,7 @@ impl VulkanDevice {
             image_type: VK_IMAGE_TYPE_2D,
             format,
             extent: [width, height, 1],
-            mip_levels: 1,
+            mip_levels: mip_levels.max(1),
             array_layers: 1,
             samples: VK_SAMPLE_COUNT_1_BIT,
             tiling: VK_IMAGE_TILING_OPTIMAL,

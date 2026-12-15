@@ -36,6 +36,9 @@ pub use spirv::{
     build_rdna2_3d_vertex_program, build_rdna2_4k_rtoff_program, build_rdna2_4k_rton_program,
     build_rdna2_compute_alu_program, build_rdna2_compute_loop_program,
     build_rdna2_expanded_tex_branch_program, build_rdna2_indirect_args_compute_program,
+    build_rdna2_m6_gbuffer_fragment_program, build_rdna2_m6_gbuffer_vertex_program,
+    build_rdna2_m6_lighting_fragment_program, build_rdna2_m6_lighting_vertex_program,
+    build_rdna2_m6_lod_probe_program, build_rdna2_m6_visibility_compute_program,
     build_rdna2_pkrtz_program, build_rdna2_rayquery_program,
     build_rdna2_shadow_depth_vertex_program, build_rdna2_shadow_lit_fragment_program,
     build_rdna2_ubo_compute_program, build_rdna2_valu_program, compile_m4_3d_fragment_shader,
@@ -45,14 +48,17 @@ pub use spirv::{
     compile_m4_rayquery_shader, compile_m4_ubo_compute_shader, compile_m4_valu_shader,
     compile_m4_vertex_shader, compile_m5_indirect_args_compute_shader,
     compile_m5_shadow_depth_vertex_shader, compile_m5_shadow_lit_fragment_shader,
+    compile_m6_deferred_lighting_fragment_shader, compile_m6_deferred_lighting_vertex_shader,
+    compile_m6_gbuffer_fragment_shader, compile_m6_gbuffer_vertex_shader,
+    compile_m6_lod_probe_compute_shader, compile_m6_visibility_compute_shader,
     compile_rdna2_to_spirv, compile_rdna2_to_spirv_with_inputs, emit_spirv,
     m4_ubo_compute_bindings, pkrtz_words_match, reference_4k_rtoff_rgba8, reference_4k_rton_rgba8,
     reference_compute_alu_f32, reference_compute_loop_f32, reference_expanded_tex_branch_rgba8,
-    reference_f32_to_f16_rtz, reference_pkrtz_f16x2, reference_rayquery_triangle_rgba8,
-    reference_ubo_compute_f32, reference_valu_f32, validate_spirv, CompiledRdna2Shader,
-    SpirvCompileResult, SpirvValidationReport, EXEC_MODEL_FRAGMENT, EXEC_MODEL_GL_COMPUTE,
-    EXEC_MODEL_VERTEX, M4_4K_RT_TRIANGLE_VERTICES, M4_LOOP_ITERATIONS, M4_TRIANGLE_VERTICES,
-    SPIRV_MAGIC, SPIRV_VERSION_1_5,
+    reference_f32_to_f16_rtz, reference_m6_visibility_med3, reference_pkrtz_f16x2,
+    reference_rayquery_triangle_rgba8, reference_ubo_compute_f32, reference_valu_f32,
+    validate_spirv, CompiledRdna2Shader, SpirvCompileResult, SpirvValidationReport,
+    EXEC_MODEL_FRAGMENT, EXEC_MODEL_GL_COMPUTE, EXEC_MODEL_VERTEX, M4_4K_RT_TRIANGLE_VERTICES,
+    M4_LOOP_ITERATIONS, M4_TRIANGLE_VERTICES, SPIRV_MAGIC, SPIRV_VERSION_1_5,
 };
 
 #[cfg(test)]
@@ -427,5 +433,38 @@ mod tests {
         assert_eq!(fs3d.spirv.validation.execution_model, EXEC_MODEL_FRAGMENT);
         assert!(fs3d.spirv.validation.uses_image_sampling);
         assert_eq!(fs3d.ir_module.telemetry.image_sample_ops, 1);
+    }
+
+    #[test]
+    fn compiles_m6_extended_ops_with_explicit_lod_and_atomics() {
+        let lod = compile_m6_lod_probe_compute_shader(WaveTarget::Wave32, None)
+            .expect("lod probe compiles");
+        assert!(lod.ir_module.blocks[0]
+            .ops
+            .iter()
+            .any(|i| matches!(i.op, IrOp::SampleTexture2d { .. })));
+
+        let gbuf_fs = compile_m6_gbuffer_fragment_shader(WaveTarget::Wave32, None)
+            .expect("gbuffer fs compiles");
+        let outs: Vec<u32> = gbuf_fs.ir_module.blocks[0]
+            .ops
+            .iter()
+            .filter_map(|i| match i.op {
+                IrOp::StoreOutput { location, .. } => Some(location),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(outs, vec![0, 1]);
+
+        let vis = compile_m6_visibility_compute_shader(WaveTarget::Wave32, None)
+            .expect("visibility compute compiles");
+        assert!(vis.ir_module.blocks[0]
+            .ops
+            .iter()
+            .any(|i| matches!(i.op, IrOp::Med3F32(..))));
+        assert!(vis.ir_module.blocks[0]
+            .ops
+            .iter()
+            .any(|i| matches!(i.op, IrOp::AtomicAddStorageU32 { .. })));
     }
 }

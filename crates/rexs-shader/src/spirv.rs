@@ -84,6 +84,8 @@ const OP_SHIFT_RIGHT_LOGICAL: u16 = 194;
 const OP_BITWISE_OR: u16 = 197;
 const OP_BITWISE_XOR: u16 = 198;
 const OP_BITWISE_AND: u16 = 199;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpAtomicIAdd
+const OP_ATOMIC_I_ADD: u16 = 234;
 const OP_PHI: u16 = 245;
 const OP_LOOP_MERGE: u16 = 246;
 const OP_SELECTION_MERGE: u16 = 247;
@@ -154,7 +156,9 @@ const GLSL_STD_450_FMIN: u32 = 37;
 const GLSL_STD_450_FMAX: u32 = 40;
 const GLSL_STD_450_FMA: u32 = 50;
 
+const SCOPE_DEVICE: u32 = 1;
 const SCOPE_SUBGROUP: u32 = 3;
+const SEMANTICS_NONE: u32 = 0;
 
 /// Structural validation report for emitted SPIR-V binaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -316,6 +320,10 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, RexsError
                 }
                 IrOp::UniformLoadVec4 { vec4_index, .. } => {
                     const_u32s.insert(*vec4_index);
+                }
+                IrOp::AtomicAddStorageU32 { .. } => {
+                    const_u32s.insert(SCOPE_DEVICE);
+                    const_u32s.insert(SEMANTICS_NONE);
                 }
                 IrOp::SubgroupBallot { .. }
                 | IrOp::SubgroupBallotLo { .. }
@@ -1111,6 +1119,32 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, RexsError
                     );
                     val_map.insert(inst.result.unwrap(), id);
                 }
+                IrOp::Med3F32(a, b, c) => {
+                    let va = lookup(*a)?;
+                    let vb = lookup(*b)?;
+                    let vc = lookup(*c)?;
+                    let min_ab = w.alloc_id();
+                    w.emit(
+                        OP_EXT_INST,
+                        &[res_ty, min_ab, glsl_ext, GLSL_STD_450_FMIN, va, vb],
+                    );
+                    let max_ab = w.alloc_id();
+                    w.emit(
+                        OP_EXT_INST,
+                        &[res_ty, max_ab, glsl_ext, GLSL_STD_450_FMAX, va, vb],
+                    );
+                    let min_hi = w.alloc_id();
+                    w.emit(
+                        OP_EXT_INST,
+                        &[res_ty, min_hi, glsl_ext, GLSL_STD_450_FMIN, max_ab, vc],
+                    );
+                    let med = w.alloc_id();
+                    w.emit(
+                        OP_EXT_INST,
+                        &[res_ty, med, glsl_ext, GLSL_STD_450_FMAX, min_ab, min_hi],
+                    );
+                    val_map.insert(inst.result.unwrap(), med);
+                }
                 IrOp::AddU32(a, b) => {
                     let id = w.alloc_id();
                     w.emit(OP_I_ADD, &[res_ty, id, lookup(*a)?, lookup(*b)?]);
@@ -1378,6 +1412,39 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, RexsError
                         &[bi.ptr_elem_ty, ptr_id, bi.var_id, c_i32_0, lookup(*index)?],
                     );
                     w.emit(OP_STORE, &[ptr_id, lookup(*value)?]);
+                }
+                IrOp::AtomicAddStorageU32 {
+                    binding,
+                    index,
+                    value,
+                } => {
+                    let bi = binding_infos
+                        .iter()
+                        .find(|b| b.binding == *binding)
+                        .ok_or_else(|| {
+                            RexsError::invalid_input(
+                                "shader::spirv",
+                                format!("unknown storage binding {binding}"),
+                            )
+                        })?;
+                    let ptr_id = w.alloc_id();
+                    let old_id = w.alloc_id();
+                    w.emit(
+                        OP_ACCESS_CHAIN,
+                        &[bi.ptr_elem_ty, ptr_id, bi.var_id, c_i32_0, lookup(*index)?],
+                    );
+                    w.emit(
+                        OP_ATOMIC_I_ADD,
+                        &[
+                            t_u32,
+                            old_id,
+                            ptr_id,
+                            u32_map[&SCOPE_DEVICE],
+                            u32_map[&SEMANTICS_NONE],
+                            lookup(*value)?,
+                        ],
+                    );
+                    val_map.insert(inst.result.unwrap(), old_id);
                 }
                 IrOp::SampleTexture2d {
                     image_binding,
@@ -2064,6 +2131,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, RexsError>
             | OP_BITWISE_OR
             | OP_BITWISE_XOR
             | OP_BITWISE_AND
+            | OP_ATOMIC_I_ADD
             | OP_PHI
             | OP_EXT_INST
             | OP_GROUP_NON_UNIFORM_BALLOT
@@ -4050,6 +4118,612 @@ pub fn compile_m5_shadow_lit_fragment_shader(
     )
 }
 
+/// Builds the M6 RDNA2 compute visibility & extended-op verification shader:
+/// - `s_load_dwordx8` (`0x03`): loads 8 dwords (`[clamp_lo, clamp_hi, scale, bias, w0..w3]`) from binding 0
+/// - `v_med3_f32` (`0x157`): median-of-three clamp `med3(gid.x * scale + bias, clamp_lo, clamp_hi)`
+/// - `buffer_atomic_add` (`0x32`): increments atomic counter `counter[0]` (binding 2) and writes unique
+///   pre-atomic tickets to `out_tickets[gid.x]` (binding 3) and `med3` output to `out_med3[gid.x]` (binding 1).
+#[must_use]
+pub fn build_rdna2_m6_visibility_compute_program() -> Vec<u32> {
+    let mut enc = Rdna2Encoder::new();
+    // Load 8 dwords from binding 0 (s[0..3]) into s[16..23]:
+    // s16=clamp_lo, s17=clamp_hi, s18=scale, s19=bias, s20=w0, s21=w1, s22=w2, s23=w3
+    enc.s_load_dwordx8(16, 0, 0);
+    enc.v_cvt_f32_u32(1, Rdna2Operand::Vgpr(0));
+    enc.v_fma_f32(
+        2,
+        Rdna2Operand::Vgpr(1),
+        Rdna2Operand::Sgpr(18),
+        Rdna2Operand::Sgpr(19),
+    );
+    enc.v_med3_f32(
+        3,
+        Rdna2Operand::Vgpr(2),
+        Rdna2Operand::Sgpr(16),
+        Rdna2Operand::Sgpr(17),
+    );
+    enc.v_fma_f32(
+        4,
+        Rdna2Operand::Vgpr(3),
+        Rdna2Operand::Sgpr(20),
+        Rdna2Operand::Sgpr(21),
+    );
+    enc.v_fma_f32(
+        5,
+        Rdna2Operand::Vgpr(4),
+        Rdna2Operand::Sgpr(22),
+        Rdna2Operand::Sgpr(23),
+    );
+    enc.buffer_store_dword(5, 0, 4, 0);
+    // Atomic increment counter[0] by 1 (binding 2, srsrc=8) and store returned old value to binding 3 (srsrc=12).
+    enc.v_mov_b32(6, Rdna2Operand::InlineInt(1));
+    enc.v_mov_b32(7, Rdna2Operand::InlineInt(0));
+    enc.buffer_atomic_add(6, 7, 8, 0, true);
+    enc.buffer_store_dword(6, 0, 12, 0);
+    enc.s_endpgm();
+    enc.finish()
+}
+
+/// Pure-Rust CPU reference for `m6_rdna2_visibility_compute` (`s_load_dwordx8` + `v_med3_f32`).
+#[must_use]
+pub fn reference_m6_visibility_med3(count: usize, ubo: &[f32; 8]) -> Vec<f32> {
+    let [clamp_lo, clamp_hi, scale, bias, w0, w1, w2, w3] = *ubo;
+    (0..count)
+        .map(|i| {
+            let x = (i as f32).mul_add(scale, bias);
+            let mut vals = [x, clamp_lo, clamp_hi];
+            vals.sort_by(f32::total_cmp);
+            let med = vals[1];
+            let step1 = med.mul_add(w0, w1);
+            step1.mul_add(w2, w3)
+        })
+        .collect()
+}
+
+/// Compiles the M6 RDNA2 compute visibility shader (`64` threads/workgroup, `s_load_dwordx8` +
+/// `v_med3_f32` + `buffer_atomic_add`) to SPIR-V 1.5.
+pub fn compile_m6_visibility_compute_shader(
+    wave_target: WaveTarget,
+    recorder: Option<&FlightRecorder>,
+) -> Result<CompiledRdna2Shader, RexsError> {
+    let words = build_rdna2_m6_visibility_compute_program();
+    let bindings = vec![
+        BindingDesc {
+            set: 0,
+            binding: 0,
+            kind: BindingKind::UniformBuffer { vec4_count: 2 },
+            name: "m6_vis_ubo".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 1,
+            kind: BindingKind::StorageBufferF32 { readonly: false },
+            name: "out_med3".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 2,
+            kind: BindingKind::StorageBufferU32 { readonly: false },
+            name: "atomic_counter".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 3,
+            kind: BindingKind::StorageBufferU32 { readonly: false },
+            name: "out_tickets".to_owned(),
+        },
+    ];
+    compile_rdna2_to_spirv(
+        "m6_rdna2_visibility_compute",
+        ShaderStage::Compute,
+        [64, 1, 1],
+        bindings,
+        &words,
+        wave_target,
+        recorder,
+    )
+}
+
+/// Builds a compute shader that samples a 2-mip 2D texture at `(0.25, 0.25)` using `IMAGE_SAMPLE_L`
+/// (`0x24`) at explicit `lod = 0.0` (thread 0) and `lod = 1.0` (thread 1), storing packed RGBA8
+/// words into `out_samples[0..2]` to prove hardware explicit mip-LOD selection (`mip0 != mip1`).
+#[must_use]
+pub fn build_rdna2_m6_lod_probe_program() -> Vec<u32> {
+    let mut enc = Rdna2Encoder::new();
+    enc.v_mov_b32(4, Rdna2Operand::Literal32(0.25f32.to_bits()));
+    enc.v_mov_b32(5, Rdna2Operand::Literal32(0.25f32.to_bits()));
+    enc.v_cvt_f32_u32(6, Rdna2Operand::Vgpr(0));
+    enc.image_sample_l(12, 4, 0, 4, 0xF);
+    enc.v_mov_b32(20, Rdna2Operand::Literal32(255.0f32.to_bits()));
+    for c in 0..4u8 {
+        enc.v_fma_f32(
+            12 + c,
+            Rdna2Operand::Vgpr(12 + c),
+            Rdna2Operand::Vgpr(20),
+            Rdna2Operand::InlineFloatBits(0.5f32.to_bits()),
+        );
+        enc.v_cvt_u32_f32(16 + c, Rdna2Operand::Vgpr(12 + c));
+    }
+    enc.v_lshlrev_b32(17, Rdna2Operand::InlineInt(8), 17);
+    enc.v_lshlrev_b32(18, Rdna2Operand::InlineInt(16), 18);
+    enc.v_lshlrev_b32(19, Rdna2Operand::InlineInt(24), 19);
+    enc.v_or_b32(16, Rdna2Operand::Vgpr(16), 17);
+    enc.v_or_b32(16, Rdna2Operand::Vgpr(16), 18);
+    enc.v_or_b32(16, Rdna2Operand::Vgpr(16), 19);
+    enc.buffer_store_dword(16, 0, 8, 0);
+    enc.s_endpgm();
+    enc.finish()
+}
+
+/// Compiles the M6 explicit-LOD (`image_sample_l`) hardware verification compute shader.
+pub fn compile_m6_lod_probe_compute_shader(
+    wave_target: WaveTarget,
+    recorder: Option<&FlightRecorder>,
+) -> Result<CompiledRdna2Shader, RexsError> {
+    let words = build_rdna2_m6_lod_probe_program();
+    let bindings = vec![
+        BindingDesc {
+            set: 0,
+            binding: 0,
+            kind: BindingKind::SampledImage2d,
+            name: "mipmapped_albedo".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 1,
+            kind: BindingKind::Sampler,
+            name: "mip_sampler".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 2,
+            kind: BindingKind::StorageBufferU32 { readonly: false },
+            name: "out_lod_rgba8".to_owned(),
+        },
+    ];
+    compile_rdna2_to_spirv(
+        "m6_rdna2_lod_probe",
+        ShaderStage::Compute,
+        [2, 1, 1],
+        bindings,
+        &words,
+        wave_target,
+        recorder,
+    )
+}
+
+/// Builds the M6 G-Buffer Vertex Shader (`Location 0`: clip pos `vec4`, `Location 1`: world normal+lod `vec4`,
+/// `Location 2`: UV `vec2`). Exports `gl_Position`, `Param0` (UV `vec2`), `Param1` (`normal.xyz + lod`).
+#[must_use]
+pub fn build_rdna2_m6_gbuffer_vertex_program() -> Vec<u32> {
+    let mut enc = Rdna2Encoder::new();
+    enc.exp(12, 0xF, false, false, [0, 1, 2, 3]);
+    enc.exp(32, 0x3, false, false, [8, 9, 8, 9]);
+    enc.exp(33, 0xF, false, true, [4, 5, 6, 7]);
+    enc.s_endpgm();
+    enc.finish()
+}
+
+/// Compiles the M6 G-Buffer Vertex Shader (`OpExecutionModel Vertex`) to SPIR-V 1.5.
+pub fn compile_m6_gbuffer_vertex_shader(
+    wave_target: WaveTarget,
+    recorder: Option<&FlightRecorder>,
+) -> Result<CompiledRdna2Shader, RexsError> {
+    let words = build_rdna2_m6_gbuffer_vertex_program();
+    let stage_inputs = [
+        StageInputAttr {
+            location: 0,
+            ty: IrType::Vec4F32,
+            base_vgpr: 0,
+        },
+        StageInputAttr {
+            location: 1,
+            ty: IrType::Vec4F32,
+            base_vgpr: 4,
+        },
+        StageInputAttr {
+            location: 2,
+            ty: IrType::Vec2F32,
+            base_vgpr: 8,
+        },
+    ];
+    compile_rdna2_to_spirv_with_inputs(
+        "m6_rdna2_gbuffer_vertex",
+        ShaderStage::Vertex,
+        [1, 1, 1],
+        Vec::new(),
+        &stage_inputs,
+        &words,
+        wave_target,
+        recorder,
+    )
+}
+
+/// Builds the M6 MRT G-Buffer Fragment Shader:
+/// - Samples albedo+roughness via `IMAGE_SAMPLE_L` (`0x24`) using explicit LOD in `v7`
+/// - Exports `MRT0` (`Location 0`): `(albedo.rgb, roughness)`
+/// - Exports `MRT1` (`Location 1`): `(normal.xyz * 0.5 + 0.5, 1.0)`
+#[must_use]
+pub fn build_rdna2_m6_gbuffer_fragment_program() -> Vec<u32> {
+    let mut enc = Rdna2Encoder::new();
+    // Place explicit LOD from normal_lod.w (v7) into v2 so v[0..2] = (u, v, lod)
+    enc.v_mov_b32(2, Rdna2Operand::Vgpr(7));
+    enc.image_sample_l(12, 0, 0, 4, 0xF);
+    // Encode world-space normal [-1, 1] -> [0, 1] for RT1 (RGBA16F)
+    enc.v_fma_f32(
+        16,
+        Rdna2Operand::Vgpr(4),
+        Rdna2Operand::InlineFloatBits(0.5f32.to_bits()),
+        Rdna2Operand::InlineFloatBits(0.5f32.to_bits()),
+    );
+    enc.v_fma_f32(
+        17,
+        Rdna2Operand::Vgpr(5),
+        Rdna2Operand::InlineFloatBits(0.5f32.to_bits()),
+        Rdna2Operand::InlineFloatBits(0.5f32.to_bits()),
+    );
+    enc.v_fma_f32(
+        18,
+        Rdna2Operand::Vgpr(6),
+        Rdna2Operand::InlineFloatBits(0.5f32.to_bits()),
+        Rdna2Operand::InlineFloatBits(0.5f32.to_bits()),
+    );
+    enc.v_mov_b32(19, Rdna2Operand::InlineFloatBits(1.0f32.to_bits()));
+    enc.exp(0, 0xF, false, false, [12, 13, 14, 15]);
+    enc.exp(1, 0xF, false, true, [16, 17, 18, 19]);
+    enc.s_endpgm();
+    enc.finish()
+}
+
+/// Compiles the M6 MRT G-Buffer Fragment Shader (`2` simultaneous MRT outputs) to SPIR-V 1.5.
+pub fn compile_m6_gbuffer_fragment_shader(
+    wave_target: WaveTarget,
+    recorder: Option<&FlightRecorder>,
+) -> Result<CompiledRdna2Shader, RexsError> {
+    let words = build_rdna2_m6_gbuffer_fragment_program();
+    let stage_inputs = [
+        StageInputAttr {
+            location: 0,
+            ty: IrType::Vec2F32,
+            base_vgpr: 0,
+        },
+        StageInputAttr {
+            location: 1,
+            ty: IrType::Vec4F32,
+            base_vgpr: 4,
+        },
+    ];
+    let bindings = vec![
+        BindingDesc {
+            set: 0,
+            binding: 0,
+            kind: BindingKind::SampledImage2d,
+            name: "gbuf_albedo_tex".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 1,
+            kind: BindingKind::Sampler,
+            name: "gbuf_sampler".to_owned(),
+        },
+    ];
+    compile_rdna2_to_spirv_with_inputs(
+        "m6_rdna2_gbuffer_fragment",
+        ShaderStage::Fragment,
+        [1, 1, 1],
+        bindings,
+        &stage_inputs,
+        &words,
+        wave_target,
+        recorder,
+    )
+}
+
+/// Builds the M6 Fullscreen Deferred Lighting Vertex Shader (`Location 0`: `clip_pos`, `Location 1`: `uv`).
+#[must_use]
+pub fn build_rdna2_m6_lighting_vertex_program() -> Vec<u32> {
+    let mut enc = Rdna2Encoder::new();
+    enc.exp(12, 0xF, false, false, [0, 1, 2, 3]);
+    enc.exp(32, 0x3, false, true, [4, 5, 4, 5]);
+    enc.s_endpgm();
+    enc.finish()
+}
+
+/// Compiles the M6 Fullscreen Deferred Lighting Vertex Shader to SPIR-V 1.5.
+pub fn compile_m6_deferred_lighting_vertex_shader(
+    wave_target: WaveTarget,
+    recorder: Option<&FlightRecorder>,
+) -> Result<CompiledRdna2Shader, RexsError> {
+    let words = build_rdna2_m6_lighting_vertex_program();
+    let stage_inputs = [
+        StageInputAttr {
+            location: 0,
+            ty: IrType::Vec4F32,
+            base_vgpr: 0,
+        },
+        StageInputAttr {
+            location: 1,
+            ty: IrType::Vec2F32,
+            base_vgpr: 4,
+        },
+    ];
+    compile_rdna2_to_spirv_with_inputs(
+        "m6_rdna2_lighting_vertex",
+        ShaderStage::Vertex,
+        [1, 1, 1],
+        Vec::new(),
+        &stage_inputs,
+        &words,
+        wave_target,
+        recorder,
+    )
+}
+
+/// Builds the M6 Deferred PBR-Style Lighting Fragment Shader:
+/// - Samples `RT0` (`binding 0`, Albedo+Roughness), `RT1` (`binding 1`, Normals), `Depth` (`binding 2`, `D32_SFLOAT`)
+/// - Loads 2-light PBR rig via `s_load_dwordx8` (`binding 4`, `sbase = 16`)
+/// - Shades with warm key light + specular highlight + cool rim/fill light, clamping output via `v_med3_f32`
+#[must_use]
+pub fn build_rdna2_m6_lighting_fragment_program() -> Vec<u32> {
+    let mut enc = Rdna2Encoder::new();
+    // Sample RT0 (binding 0, srsrc=0), RT1 (binding 1, srsrc=4), Depth (binding 2, srsrc=8) with sampler (binding 3, ssamp=12)
+    enc.image_sample_lz(12, 0, 0, 12, 0xF);
+    enc.image_sample_lz(16, 0, 4, 12, 0xF);
+    enc.image_sample_lz(20, 0, 8, 12, 0xF);
+    // Load 4x vec4 light parameters from binding 4 (sbase=16) using two s_load_dwordx8 instructions
+    enc.s_load_dwordx8(24, 16, 0);
+    enc.s_load_dwordx8(32, 16, 32);
+
+    // Geometry vs sky branch: depth < 0.9999
+    enc.v_mov_b32(40, Rdna2Operand::Literal32(0.9999f32.to_bits()));
+    enc.v_cmp_lt_f32(Rdna2Operand::Vgpr(20), 40);
+    let br_sky = enc.s_cbranch_vccz(0);
+
+    // --- Geometry lighting branch ---
+    // N = normalize(rt1.xyz * 2.0 - 1.0) -> v[24..26]
+    let neg_one = (-1.0f32).to_bits();
+    for c in 0..3u8 {
+        enc.v_fma_f32(
+            24 + c,
+            Rdna2Operand::Vgpr(16 + c),
+            Rdna2Operand::InlineFloatBits(2.0f32.to_bits()),
+            Rdna2Operand::Literal32(neg_one),
+        );
+    }
+    enc.v_mul_f32(27, Rdna2Operand::Vgpr(24), 24);
+    enc.v_fma_f32(
+        27,
+        Rdna2Operand::Vgpr(25),
+        Rdna2Operand::Vgpr(25),
+        Rdna2Operand::Vgpr(27),
+    );
+    enc.v_fma_f32(
+        27,
+        Rdna2Operand::Vgpr(26),
+        Rdna2Operand::Vgpr(26),
+        Rdna2Operand::Vgpr(27),
+    );
+    enc.v_max_f32(
+        27,
+        Rdna2Operand::Vgpr(27),
+        Rdna2Operand::Literal32(1e-6f32.to_bits()),
+    );
+    enc.v_rsq_f32(27, Rdna2Operand::Vgpr(27));
+    for c in 0..3u8 {
+        enc.v_mul_f32(24 + c, Rdna2Operand::Vgpr(24 + c), 27);
+    }
+
+    // NdotL1 = max(dot(N, L1), 0) -> v28
+    enc.v_mul_f32(28, Rdna2Operand::Sgpr(24), 24);
+    enc.v_fma_f32(
+        28,
+        Rdna2Operand::Sgpr(25),
+        Rdna2Operand::Vgpr(25),
+        Rdna2Operand::Vgpr(28),
+    );
+    enc.v_fma_f32(
+        28,
+        Rdna2Operand::Sgpr(26),
+        Rdna2Operand::Vgpr(26),
+        Rdna2Operand::Vgpr(28),
+    );
+    enc.v_max_f32(28, Rdna2Operand::Vgpr(28), Rdna2Operand::InlineFloatBits(0));
+
+    // NdotL2 = max(dot(N, L2), 0) -> v29
+    enc.v_mul_f32(29, Rdna2Operand::Sgpr(32), 24);
+    enc.v_fma_f32(
+        29,
+        Rdna2Operand::Sgpr(33),
+        Rdna2Operand::Vgpr(25),
+        Rdna2Operand::Vgpr(29),
+    );
+    enc.v_fma_f32(
+        29,
+        Rdna2Operand::Sgpr(34),
+        Rdna2Operand::Vgpr(26),
+        Rdna2Operand::Vgpr(29),
+    );
+    enc.v_max_f32(29, Rdna2Operand::Vgpr(29), Rdna2Operand::InlineFloatBits(0));
+
+    // H1 = normalize(L1 + (0, 0, 1)) -> v[30..32]
+    enc.v_mov_b32(30, Rdna2Operand::Sgpr(24));
+    enc.v_mov_b32(31, Rdna2Operand::Sgpr(25));
+    enc.v_mov_b32(32, Rdna2Operand::Sgpr(26));
+    enc.v_add_f32(32, Rdna2Operand::InlineFloatBits(1.0f32.to_bits()), 32);
+    enc.v_mul_f32(33, Rdna2Operand::Vgpr(30), 30);
+    enc.v_fma_f32(
+        33,
+        Rdna2Operand::Vgpr(31),
+        Rdna2Operand::Vgpr(31),
+        Rdna2Operand::Vgpr(33),
+    );
+    enc.v_fma_f32(
+        33,
+        Rdna2Operand::Vgpr(32),
+        Rdna2Operand::Vgpr(32),
+        Rdna2Operand::Vgpr(33),
+    );
+    enc.v_max_f32(
+        33,
+        Rdna2Operand::Vgpr(33),
+        Rdna2Operand::Literal32(1e-6f32.to_bits()),
+    );
+    enc.v_rsq_f32(33, Rdna2Operand::Vgpr(33));
+    for c in 0..3u8 {
+        enc.v_mul_f32(30 + c, Rdna2Operand::Vgpr(30 + c), 33);
+    }
+
+    // spec = pow(max(dot(N, H1), 0), 16) * (1.0 - roughness) * spec_strength -> v35
+    enc.v_mul_f32(34, Rdna2Operand::Vgpr(24), 30);
+    enc.v_fma_f32(
+        34,
+        Rdna2Operand::Vgpr(25),
+        Rdna2Operand::Vgpr(31),
+        Rdna2Operand::Vgpr(34),
+    );
+    enc.v_fma_f32(
+        34,
+        Rdna2Operand::Vgpr(26),
+        Rdna2Operand::Vgpr(32),
+        Rdna2Operand::Vgpr(34),
+    );
+    enc.v_max_f32(34, Rdna2Operand::Vgpr(34), Rdna2Operand::InlineFloatBits(0));
+    enc.v_mul_f32(35, Rdna2Operand::Vgpr(34), 34);
+    enc.v_mul_f32(35, Rdna2Operand::Vgpr(35), 35);
+    enc.v_mul_f32(35, Rdna2Operand::Vgpr(35), 35);
+    enc.v_mul_f32(35, Rdna2Operand::Vgpr(35), 35);
+    enc.v_mov_b32(36, Rdna2Operand::InlineFloatBits(1.0f32.to_bits()));
+    enc.v_sub_f32(36, Rdna2Operand::Vgpr(36), 15);
+    enc.v_mul_f32(35, Rdna2Operand::Vgpr(35), 36);
+    enc.v_mul_f32(35, Rdna2Operand::Sgpr(27), 35);
+
+    // rim = (1.0 - max(N.z, 0))^2 * rim_strength -> v37; l2_tot = NdotL2 + rim -> v38
+    enc.v_max_f32(37, Rdna2Operand::Vgpr(26), Rdna2Operand::InlineFloatBits(0));
+    enc.v_mov_b32(38, Rdna2Operand::InlineFloatBits(1.0f32.to_bits()));
+    enc.v_sub_f32(37, Rdna2Operand::Vgpr(38), 37);
+    enc.v_mul_f32(37, Rdna2Operand::Vgpr(37), 37);
+    enc.v_mul_f32(37, Rdna2Operand::Sgpr(35), 37);
+    enc.v_add_f32(38, Rdna2Operand::Vgpr(29), 37);
+
+    // Final lit RGB into v[48..50], clamped to [0, 1] with v_med3_f32
+    for c in 0..3u8 {
+        enc.v_fma_f32(
+            39,
+            Rdna2Operand::Sgpr(28 + c),
+            Rdna2Operand::Vgpr(28),
+            Rdna2Operand::Sgpr(31),
+        );
+        enc.v_fma_f32(
+            39,
+            Rdna2Operand::Sgpr(36 + c),
+            Rdna2Operand::Vgpr(38),
+            Rdna2Operand::Vgpr(39),
+        );
+        enc.v_mul_f32(48 + c, Rdna2Operand::Vgpr(12 + c), 39);
+        enc.v_fma_f32(
+            48 + c,
+            Rdna2Operand::Sgpr(28 + c),
+            Rdna2Operand::Vgpr(35),
+            Rdna2Operand::Vgpr(48 + c),
+        );
+        enc.v_med3_f32(
+            48 + c,
+            Rdna2Operand::Vgpr(48 + c),
+            Rdna2Operand::InlineFloatBits(0),
+            Rdna2Operand::InlineFloatBits(1.0f32.to_bits()),
+        );
+    }
+    let br_merge = enc.s_branch(0);
+
+    // --- Sky backdrop gradient branch ---
+    let sky_target = enc.current_word_offset();
+    enc.patch_sopp_branch(br_sky, sky_target);
+    enc.v_mov_b32(41, Rdna2Operand::Literal32(0.071f32.to_bits()));
+    enc.v_fma_f32(
+        48,
+        Rdna2Operand::Vgpr(1),
+        Rdna2Operand::Literal32(0.062f32.to_bits()),
+        Rdna2Operand::Vgpr(41),
+    );
+    enc.v_mov_b32(42, Rdna2Operand::Literal32(0.098f32.to_bits()));
+    enc.v_fma_f32(
+        49,
+        Rdna2Operand::Vgpr(1),
+        Rdna2Operand::Literal32(0.094f32.to_bits()),
+        Rdna2Operand::Vgpr(42),
+    );
+    enc.v_mov_b32(43, Rdna2Operand::Literal32(0.157f32.to_bits()));
+    enc.v_fma_f32(
+        50,
+        Rdna2Operand::Vgpr(1),
+        Rdna2Operand::Literal32(0.133f32.to_bits()),
+        Rdna2Operand::Vgpr(43),
+    );
+
+    // --- Merge ---
+    let merge_target = enc.current_word_offset();
+    enc.patch_sopp_branch(br_merge, merge_target);
+    enc.v_mov_b32(63, Rdna2Operand::InlineFloatBits(1.0f32.to_bits()));
+    enc.exp(0, 0xF, false, true, [48, 49, 50, 63]);
+    enc.s_endpgm();
+    enc.finish()
+}
+
+/// Compiles the M6 Deferred PBR-Style Lighting Fragment Shader to SPIR-V 1.5.
+pub fn compile_m6_deferred_lighting_fragment_shader(
+    wave_target: WaveTarget,
+    recorder: Option<&FlightRecorder>,
+) -> Result<CompiledRdna2Shader, RexsError> {
+    let words = build_rdna2_m6_lighting_fragment_program();
+    let stage_inputs = [StageInputAttr {
+        location: 0,
+        ty: IrType::Vec2F32,
+        base_vgpr: 0,
+    }];
+    let bindings = vec![
+        BindingDesc {
+            set: 0,
+            binding: 0,
+            kind: BindingKind::SampledImage2d,
+            name: "gbuf_rt0_albedo_roughness".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 1,
+            kind: BindingKind::SampledImage2d,
+            name: "gbuf_rt1_world_normal".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 2,
+            kind: BindingKind::SampledImage2d,
+            name: "gbuf_depth_d32".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 3,
+            kind: BindingKind::Sampler,
+            name: "gbuf_point_sampler".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 4,
+            kind: BindingKind::UniformBuffer { vec4_count: 4 },
+            name: "deferred_light_ubo".to_owned(),
+        },
+    ];
+    compile_rdna2_to_spirv_with_inputs(
+        "m6_rdna2_lighting_fragment",
+        ShaderStage::Fragment,
+        [1, 1, 1],
+        bindings,
+        &stage_inputs,
+        &words,
+        wave_target,
+        recorder,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4121,6 +4795,7 @@ mod tests {
             ("OpBitwiseOr", OP_BITWISE_OR, 197),
             ("OpBitwiseXor", OP_BITWISE_XOR, 198),
             ("OpBitwiseAnd", OP_BITWISE_AND, 199),
+            ("OpAtomicIAdd", OP_ATOMIC_I_ADD, 234),
             ("OpPhi", OP_PHI, 245),
             ("OpLoopMerge", OP_LOOP_MERGE, 246),
             ("OpSelectionMerge", OP_SELECTION_MERGE, 247),
@@ -4255,5 +4930,53 @@ mod tests {
         assert_eq!(shadow_fs.spirv.words[0], SPIRV_MAGIC);
         assert_eq!(shadow_fs.spirv.words[1], SPIRV_VERSION_1_5);
         assert!(shadow_fs.spirv.validation.uses_image_sampling);
+    }
+
+    #[test]
+    fn compiles_m6_deferred_and_extended_rdna2_shaders_to_valid_spirv_1_5() {
+        let vis = compile_m6_visibility_compute_shader(WaveTarget::Wave32, None)
+            .expect("M6 visibility compute shader compiles cleanly");
+        assert_eq!(vis.spirv.words[0], SPIRV_MAGIC);
+        assert_eq!(vis.spirv.words[1], SPIRV_VERSION_1_5);
+        assert!(vis.spirv.validation.uses_uniform_buffers);
+        assert!(vis
+            .spirv
+            .words
+            .iter()
+            .any(|&w| (w & 0xFFFF) as u16 == OP_ATOMIC_I_ADD));
+
+        let lod_probe = compile_m6_lod_probe_compute_shader(WaveTarget::Wave32, None)
+            .expect("M6 LOD probe compute shader compiles cleanly");
+        assert!(lod_probe.spirv.validation.uses_image_sampling);
+
+        let gbuf_vs = compile_m6_gbuffer_vertex_shader(WaveTarget::Wave32, None)
+            .expect("M6 G-Buffer VS compiles cleanly");
+        assert_eq!(gbuf_vs.spirv.validation.execution_model, EXEC_MODEL_VERTEX);
+
+        let gbuf_fs = compile_m6_gbuffer_fragment_shader(WaveTarget::Wave32, None)
+            .expect("M6 G-Buffer MRT FS compiles cleanly");
+        assert_eq!(
+            gbuf_fs.spirv.validation.execution_model,
+            EXEC_MODEL_FRAGMENT
+        );
+        assert!(gbuf_fs.spirv.validation.uses_image_sampling);
+
+        let lit_vs = compile_m6_deferred_lighting_vertex_shader(WaveTarget::Wave32, None)
+            .expect("M6 deferred lighting VS compiles cleanly");
+        assert_eq!(lit_vs.spirv.validation.execution_model, EXEC_MODEL_VERTEX);
+
+        let lit_fs = compile_m6_deferred_lighting_fragment_shader(WaveTarget::Wave32, None)
+            .expect("M6 deferred lighting FS compiles cleanly");
+        assert_eq!(lit_fs.spirv.validation.execution_model, EXEC_MODEL_FRAGMENT);
+        assert!(lit_fs.spirv.validation.uses_uniform_buffers);
+        assert!(lit_fs.spirv.validation.uses_image_sampling);
+        assert!(lit_fs.spirv.validation.selection_merge_count >= 1);
+
+        let ref_vals =
+            reference_m6_visibility_med3(4, &[1.0, 10.0, 2.5, -1.0, 2.0, 0.5, 1.0, 0.25]);
+        // i=0: x=-1 -> med3=1.0 -> (1*2+0.5)*1+0.25 = 2.75
+        // i=1: x=1.5 -> med3=1.5 -> 3.75
+        assert_eq!(ref_vals[0], 2.75);
+        assert_eq!(ref_vals[1], 3.75);
     }
 }

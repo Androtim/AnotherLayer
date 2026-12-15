@@ -10,18 +10,19 @@ use rexs_rhi::{
     detect_host_session_hint, diff_rgba8, downscale_rgba8_box_4x, encode_png_rgba8,
     enumerate_d3d12_adapters, enumerate_vulkan_adapters, enumerate_vulkan_instance_extensions,
     execute_m5_pm4_live, execute_m5_pso_blend_matrix, execute_m5_render_graph,
-    execute_rdna2_3d_graphics, execute_rdna2_4k_rtoff, execute_rdna2_4k_rton,
-    execute_rdna2_compute_alu, execute_rdna2_compute_loop, execute_rdna2_expanded_tex_branch,
-    execute_rdna2_pkrtz, execute_rdna2_rayquery_triangle, execute_rdna2_ubo_compute,
-    execute_rdna2_valu, negotiate_wsi_extensions, probe_display_capabilities, probe_host_wsi,
-    run_resize_smoke, AdaptiveBudgetConfig, AdaptiveVramController, AllocatorConfig,
-    CommandQueueDesc, CommandQueueKind, D3D12Device, ExternalVulkanPressure, GpuResourceAllocator,
-    GraphicsDevice, M5RenderGraphShaders, MemoryGrowthWatchdog, MemorySample, Parity4kRunResult,
-    PresentMode, PressureLevel, ReferenceRhiDevice, SwapchainBridge, SwapchainColorFormat,
-    SwapchainConfig, SwapchainState, VendorDriverProfile, VulkanDevice, VulkanPlacedBlock,
-    VulkanStreamingConfig, VulkanStreamingEngine, WatchdogConfig, WatchdogVerdict, WsiPlatform,
-    WsiSessionHint, DEFAULT_REUSE_CACHE_CEILING_BYTES, M4_3D_HEIGHT, M4_3D_WIDTH, M4_4K_HEIGHT,
-    M4_4K_WIDTH, M5_PSO_MATRIX_FRAMES, ORACLE_TARGET_SIZE, VALU_MAX_ULP,
+    execute_m6_mrt_deferred, execute_rdna2_3d_graphics, execute_rdna2_4k_rtoff,
+    execute_rdna2_4k_rton, execute_rdna2_compute_alu, execute_rdna2_compute_loop,
+    execute_rdna2_expanded_tex_branch, execute_rdna2_pkrtz, execute_rdna2_rayquery_triangle,
+    execute_rdna2_ubo_compute, execute_rdna2_valu, negotiate_wsi_extensions,
+    probe_display_capabilities, probe_host_wsi, run_resize_smoke, AdaptiveBudgetConfig,
+    AdaptiveVramController, AllocatorConfig, CommandQueueDesc, CommandQueueKind, D3D12Device,
+    ExternalVulkanPressure, GpuResourceAllocator, GraphicsDevice, M5RenderGraphShaders,
+    M6MrtDeferredShaders, MemoryGrowthWatchdog, MemorySample, Parity4kRunResult, PresentMode,
+    PressureLevel, ReferenceRhiDevice, SwapchainBridge, SwapchainColorFormat, SwapchainConfig,
+    SwapchainState, VendorDriverProfile, VulkanDevice, VulkanPlacedBlock, VulkanStreamingConfig,
+    VulkanStreamingEngine, WatchdogConfig, WatchdogVerdict, WsiPlatform, WsiSessionHint,
+    DEFAULT_REUSE_CACHE_CEILING_BYTES, M4_3D_HEIGHT, M4_3D_WIDTH, M4_4K_HEIGHT, M4_4K_WIDTH,
+    M5_PSO_MATRIX_FRAMES, ORACLE_TARGET_SIZE, VALU_MAX_ULP,
 };
 use rexs_shader::{
     build_rdna2_ubo_compute_program, compile_m4_3d_fragment_shader, compile_m4_3d_vertex_shader,
@@ -29,6 +30,9 @@ use rexs_shader::{
     compile_m4_compute_loop_shader, compile_m4_expanded_tex_branch_shader, compile_m4_pkrtz_shader,
     compile_m4_rayquery_shader, compile_m4_valu_shader, compile_m5_indirect_args_compute_shader,
     compile_m5_shadow_depth_vertex_shader, compile_m5_shadow_lit_fragment_shader,
+    compile_m6_deferred_lighting_fragment_shader, compile_m6_deferred_lighting_vertex_shader,
+    compile_m6_gbuffer_fragment_shader, compile_m6_gbuffer_vertex_shader,
+    compile_m6_lod_probe_compute_shader, compile_m6_visibility_compute_shader,
     m4_ubo_compute_bindings, pkrtz_words_match, LocalShaderCache, ShaderCacheKeyInput, ShaderStage,
     WaveTarget, DEFAULT_COMPILER_VERSION, M4_LOOP_ITERATIONS,
 };
@@ -56,6 +60,7 @@ enum ProbeMode {
     M5RenderGraph,
     M5PsoMatrix,
     M5Pm4Live,
+    M6MrtDeferred,
     Wsi,
     M4ValuParity,
     M4PkrtzParity,
@@ -76,6 +81,7 @@ fn default_trace_path(mode: ProbeMode) -> PathBuf {
         ProbeMode::M5RenderGraph => "progress/traces/m5-render-graph-hardware.json",
         ProbeMode::M5PsoMatrix => "progress/traces/m5-pso-matrix-hardware.json",
         ProbeMode::M5Pm4Live => "progress/traces/m5-pm4-live-hardware.json",
+        ProbeMode::M6MrtDeferred => "progress/traces/m6-mrt-deferred-hardware.json",
         ProbeMode::M4ValuParity => "progress/traces/m4-valu-parity-hardware.json",
         ProbeMode::M4PkrtzParity => "progress/traces/m4-pkrtz-parity-hardware.json",
         ProbeMode::Wsi => "progress/traces/wsi-probe.json",
@@ -181,6 +187,10 @@ fn main() -> ExitCode {
                 mode = ProbeMode::M5Pm4Live;
                 i += 1;
             }
+            "--m6-mrt-deferred" => {
+                mode = ProbeMode::M6MrtDeferred;
+                i += 1;
+            }
             "--wsi-probe" => {
                 mode = ProbeMode::Wsi;
                 i += 1;
@@ -257,6 +267,9 @@ fn main() -> ExitCode {
         }
         ProbeMode::M5Pm4Live => {
             return run_m5_pm4_live_probe(out_path, capture_dir);
+        }
+        ProbeMode::M6MrtDeferred => {
+            return run_m6_mrt_deferred_probe(out_path, capture_dir);
         }
         ProbeMode::Wsi => return run_wsi_probe(out_path),
         ProbeMode::M4ValuParity => return run_m4_valu_parity_probe(out_path),
@@ -5894,6 +5907,364 @@ fn run_m5_pm4_live_probe(out_path: PathBuf, capture_dir: Option<PathBuf>) -> Exi
     }
     println!(
         "[trace] wrote M5 PM4+BDA+PreClamp hardware telemetry to {} ({} B, rows_lost={})",
+        out_path.display(),
+        full_json.len(),
+        snap.rows_lost
+    );
+    ExitCode::SUCCESS
+}
+
+fn run_m6_mrt_deferred_probe(out_path: PathBuf, capture_dir: Option<PathBuf>) -> ExitCode {
+    let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+        "m6-mrt-deferred-hardware",
+        "ReXS",
+        "m6-mrt-deferred",
+        HostCpuFeatures {
+            sse4_2: true,
+            avx: true,
+            avx2: true,
+            xsave: true,
+            sse4a_supported: false,
+            clzero_supported: false,
+        },
+        false,
+        RunKind::LiveHardware,
+    ));
+
+    let mut vk_dev = match VulkanDevice::new_best_hardware(Some(&recorder)) {
+        Ok(dev) => dev,
+        Err(err) => {
+            eprintln!("VulkanDevice bring-up failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    let d3d_dev = D3D12Device::new_best_hardware(Some(&recorder)).ok();
+    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+    let d3d_dev: Option<D3D12Device> = None;
+
+    let vk_budget = match vk_dev.query_memory_budget() {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("VK_EXT_memory_budget query failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let (d3d_budget_b, d3d_usage_b, _, _) = d3d_dev
+        .as_ref()
+        .and_then(|d| d.query_video_memory_details().ok())
+        .unwrap_or((0, 0, 0, 0));
+
+    let mut alloc = GpuResourceAllocator::new(AllocatorConfig::default());
+    let mut ctrl = AdaptiveVramController::new(AdaptiveBudgetConfig::default())
+        .expect("default adaptive config valid");
+    let _ = alloc.update_adaptive_budget(&mut ctrl, &vk_budget, Some(&recorder));
+
+    let wave_target = if vk_dev.adapter_info().vendor_id == 0x1002 {
+        WaveTarget::Wave64
+    } else {
+        WaveTarget::Wave32
+    };
+
+    let visibility_cs = compile_m6_visibility_compute_shader(wave_target, Some(&recorder))
+        .expect("M6 visibility compute shader compiles");
+    let lod_probe_cs = compile_m6_lod_probe_compute_shader(wave_target, Some(&recorder))
+        .expect("M6 LOD probe compute shader compiles");
+    let gbuffer_vs = compile_m6_gbuffer_vertex_shader(wave_target, Some(&recorder))
+        .expect("M6 G-Buffer VS compiles");
+    let gbuffer_fs = compile_m6_gbuffer_fragment_shader(wave_target, Some(&recorder))
+        .expect("M6 G-Buffer MRT FS compiles");
+    let lighting_vs = compile_m6_deferred_lighting_vertex_shader(wave_target, Some(&recorder))
+        .expect("M6 deferred lighting VS compiles");
+    let lighting_fs = compile_m6_deferred_lighting_fragment_shader(wave_target, Some(&recorder))
+        .expect("M6 deferred lighting FS compiles");
+
+    let shaders = M6MrtDeferredShaders {
+        visibility_cs: &visibility_cs,
+        lod_probe_cs: &lod_probe_cs,
+        gbuffer_vs: &gbuffer_vs,
+        gbuffer_fs: &gbuffer_fs,
+        lighting_vs: &lighting_vs,
+        lighting_fs: &lighting_fs,
+    };
+
+    let run_res = match execute_m6_mrt_deferred(&mut vk_dev, &mut alloc, shaders, Some(&recorder)) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("M6 MRT Deferred execution failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    println!(
+        "[m6-mrt-deferred] PASS `{}` {}x{} x {} frames | ring={}/{}B (wraps={}, allocs={}) | atomic={}/{} (unique={}) | med3_max_diff={:.6} | mip0={:?} mip1={:?} distinct={} | SSIM={:.6} diff_px={} max_ch={} inversions={} motion_px={} | p50={}us p95={}us total={}us",
+        vk_dev.adapter_info().device_name,
+        run_res.width,
+        run_res.height,
+        run_res.frames_streamed,
+        run_res.ring_stats.bytes_streamed_total,
+        run_res.ring_stats.total_buffer_bytes,
+        run_res.ring_stats.ring_wraps,
+        run_res.ring_stats.allocation_count,
+        run_res.atomic_counter_actual,
+        run_res.atomic_counter_expected,
+        run_res.atomic_tickets_unique,
+        run_res.med3_max_abs_diff,
+        run_res.mip0_rgba8,
+        run_res.mip1_rgba8,
+        run_res.mip_lods_distinct,
+        run_res.ssim,
+        run_res.diff_pixels,
+        run_res.max_channel_diff,
+        run_res.depth_occlusion_inversions,
+        run_res.motion_diff_pixels,
+        run_res.frame_p50_us,
+        run_res.frame_p95_us,
+        run_res.gpu_exec_time_us,
+    );
+
+    if run_res.atomic_counter_actual != run_res.atomic_counter_expected
+        || run_res.atomic_tickets_unique != 64
+        || run_res.med3_max_abs_diff > 1e-5
+        || !run_res.mip_lods_distinct
+        || run_res.ssim < 0.999
+        || run_res.depth_occlusion_inversions != 0
+        || run_res.ring_stats.allocation_count != 1
+        || alloc.readback_cap_hits() != 0
+    {
+        eprintln!(
+            "FAIL: M6 MRT Deferred verification failed (atomic={}/{}, unique={}, med3_diff={}, mip_distinct={}, SSIM={:.6}, inversions={})",
+            run_res.atomic_counter_actual,
+            run_res.atomic_counter_expected,
+            run_res.atomic_tickets_unique,
+            run_res.med3_max_abs_diff,
+            run_res.mip_lods_distinct,
+            run_res.ssim,
+            run_res.depth_occlusion_inversions,
+        );
+        return ExitCode::FAILURE;
+    }
+
+    if let Some(dir) = &capture_dir {
+        if let Err(err) = fs::create_dir_all(dir) {
+            eprintln!("Failed to create capture dir {}: {err}", dir.display());
+            return ExitCode::FAILURE;
+        }
+        let png_bytes = encode_png_rgba8(&run_res.framebuffer_rgba8, run_res.width, run_res.height);
+        let png_path = dir.join("m6_mrt_deferred_rtx4060ti.png");
+        if let Err(err) = fs::write(&png_path, &png_bytes) {
+            eprintln!("Failed to write {}: {err}", png_path.display());
+            return ExitCode::FAILURE;
+        }
+        println!(
+            "[capture] wrote 1280x720 M6 MRT Deferred PNG: {} ({} B)",
+            png_path.display(),
+            png_bytes.len()
+        );
+    }
+
+    let snap = recorder.snapshot(64);
+    assert!(
+        snap.is_lossless(),
+        "FlightRecorder must have rows_lost == 0"
+    );
+
+    let base_json = snap.to_summary_json();
+    let without_brace = base_json
+        .trim_end()
+        .strip_suffix('}')
+        .expect("TelemetrySnapshot ends with brace")
+        .trim_end();
+
+    let vk_info = vk_dev.adapter_info();
+    let mut full_json = String::with_capacity(base_json.len() + 3072);
+    full_json.push_str(without_brace);
+    full_json.push_str(",\n");
+    full_json.push_str("  \"m6_mrt_deferred\": {\n");
+    let _ = writeln!(full_json, "    \"width\": {},", run_res.width);
+    let _ = writeln!(full_json, "    \"height\": {},", run_res.height);
+    let _ = writeln!(
+        full_json,
+        "    \"frames_streamed\": {},",
+        run_res.frames_streamed
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"vertex_count_per_frame\": {},",
+        run_res.vertex_count_per_frame
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"vertex_ring_slots\": {},",
+        run_res.ring_stats.slot_count
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"vertex_ring_wraps\": {},",
+        run_res.ring_stats.ring_wraps
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"vertex_ring_bytes_streamed\": {},",
+        run_res.ring_stats.bytes_streamed_total
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"vertex_ring_allocations\": {},",
+        run_res.ring_stats.allocation_count
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"atomic_counter_actual\": {},",
+        run_res.atomic_counter_actual
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"atomic_counter_expected\": {},",
+        run_res.atomic_counter_expected
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"atomic_tickets_unique\": {},",
+        run_res.atomic_tickets_unique
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"med3_max_abs_diff\": {:.6},",
+        run_res.med3_max_abs_diff
+    );
+    let _ = writeln!(full_json, "    \"mip0_rgba8\": {:?},", run_res.mip0_rgba8);
+    let _ = writeln!(full_json, "    \"mip1_rgba8\": {:?},", run_res.mip1_rgba8);
+    let _ = writeln!(
+        full_json,
+        "    \"mip_lods_distinct\": {},",
+        run_res.mip_lods_distinct
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"render_graph_passes\": {},",
+        run_res.render_graph_passes
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"render_graph_barriers_raw\": {},",
+        run_res.render_graph_barriers_raw
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"render_graph_barriers_coalesced\": {},",
+        run_res.render_graph_barriers_coalesced
+    );
+    let _ = writeln!(full_json, "    \"ssim\": {:.6},", run_res.ssim);
+    let _ = writeln!(full_json, "    \"diff_pixels\": {},", run_res.diff_pixels);
+    let _ = writeln!(
+        full_json,
+        "    \"max_channel_diff\": {},",
+        run_res.max_channel_diff
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"depth_occlusion_inversions\": {},",
+        run_res.depth_occlusion_inversions
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"motion_diff_pixels\": {},",
+        run_res.motion_diff_pixels
+    );
+    let _ = writeln!(full_json, "    \"frame_p50_us\": {},", run_res.frame_p50_us);
+    let _ = writeln!(full_json, "    \"frame_p95_us\": {},", run_res.frame_p95_us);
+    let _ = writeln!(
+        full_json,
+        "    \"gpu_exec_time_us\": {},",
+        run_res.gpu_exec_time_us
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"fb_fnv1a_64\": \"0x{:016x}\",",
+        run_res.fb_fnv1a_64
+    );
+    let _ = writeln!(full_json, "    \"fb_sha256\": \"{}\"", run_res.fb_sha256);
+    full_json.push_str("  },\n");
+
+    full_json.push_str("  \"hardware_probe\": {\n");
+    full_json.push_str("    \"vulkan\": {\n");
+    let _ = writeln!(
+        full_json,
+        "      \"device_name\": \"{}\",",
+        escape_json(&vk_info.device_name)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"vendor_id\": \"0x{:04x}\",",
+        vk_info.vendor_id
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"device_id\": \"0x{:04x}\",",
+        vk_info.device_id
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"api_version\": \"{}\",",
+        vk_info.api_version_string()
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"luid_hex\": \"{}\",",
+        format_luid_hex(&vk_info.adapter_luid)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"memory_budget_bytes\": {}",
+        vk_budget.budget_bytes
+    );
+    full_json.push_str("    },\n");
+    if let Some(d3d_dev) = d3d_dev.as_ref() {
+        let d3d_info = d3d_dev.adapter_info();
+        let d3d_caps = d3d_dev.capabilities().d3d12.expect("d3d12 caps");
+        full_json.push_str("    \"d3d12\": {\n");
+        let _ = writeln!(
+            full_json,
+            "      \"device_name\": \"{}\",",
+            escape_json(&d3d_info.description)
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"luid_hex\": \"{}\",",
+            format_luid_hex(&d3d_dev.capabilities().adapter_luid)
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"shader_model\": \"{}.{}\",",
+            d3d_caps.shader_model_major, d3d_caps.shader_model_minor
+        );
+        let _ = writeln!(full_json, "      \"dxr_tier\": {},", d3d_caps.dxr_tier);
+        let _ = writeln!(
+            full_json,
+            "      \"memory_budget_bytes\": {},",
+            d3d_budget_b
+        );
+        let _ = writeln!(full_json, "      \"memory_used_bytes\": {}", d3d_usage_b);
+        full_json.push_str("    }\n");
+    } else {
+        full_json.push_str("    \"d3d12\": null\n");
+    }
+    full_json.push_str("  }\n");
+    full_json.push_str("}\n");
+
+    if let Some(parent) = out_path.parent() {
+        if let Err(err) = fs::create_dir_all(parent) {
+            eprintln!("Failed to create trace directory: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Err(err) = fs::write(&out_path, &full_json) {
+        eprintln!("Failed to write {}: {err}", out_path.display());
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "[trace] wrote M6 MRT Deferred hardware telemetry to {} ({} B, rows_lost={})",
         out_path.display(),
         full_json.len(),
         snap.rows_lost

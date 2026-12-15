@@ -32,6 +32,7 @@
 - [Entry #15 — 2026-12-15: Stage 6 (`M5`) Complete — Binary PM4 Command-Packet Decoder, 128 B + BDA Root-Argument Spilling & GPU Indirect-Draw Safety Pre-Clamping (`M5`, Block H)](#entry-15--2026-12-15-stage-6-m5-complete--binary-pm4-command-packet-decoder-128-b--bda-root-argument-spilling--gpu-indirect-draw-safety-pre-clamping-m5-block-h)
 - [Entry #16 — 2026-12-15: Stage 5 (`M4`) Core Backends — `WASAPI` Live Audio Sink, Win32 `XInput` Poller, Studio BT.709 `NV12`/`YUV420p` Decoder, Kernel Sync/Timers, Sandboxed Storage & `32 GB` Soak Warmup Fix (`M4-G1`/`M4-G2`, Block I)](#entry-16--2026-12-15-stage-5-m4-core-backends--wasapi-live-audio-sink-win32-xinput-poller-studio-bt709-nv12yuv420p-decoder-kernel-synctimers-sandboxed-storage--32-gb-soak-warmup-fix-m4-g1m4-g2-block-i)
 - [Entry #17 — 2026-12-15: Stage 7 (`M6`) First-Boot Bring-Up — Full Multi-Threaded 60-Frame All-8-Crates Boot Harness (`rexs-m6-boot`, Block J)](#entry-17--2026-12-15-stage-7-m6-first-boot-bring-up--full-multi-threaded-60-frame-all-8-crates-boot-harness-rexs-m6-boot-block-j)
+- [Entry #18 — 2026-12-15: Stage 7 (`M6`) Graphics & Shader Readiness — Deferred MRT G-Buffer, Extended RDNA2 Ops & Dynamic Vertex Ring (`--m6-mrt-deferred`, Block K)](#entry-18--2026-12-15-stage-7-m6-graphics--shader-readiness--deferred-mrt-g-buffer-extended-rdna2-ops--dynamic-vertex-ring---m6-mrt-deferred-block-k)
 - [Specifications, Citations & Credits](#specifications-citations--credits)
 
 ---
@@ -1170,6 +1171,71 @@ With CPU binary loading (`M1`), smart VRAM management (`M2`), RDNA2-to-SPIR-V sh
 
 ---
 
+## Entry #18 — 2026-12-15: Stage 7 (`M6`) Graphics & Shader Readiness — Deferred MRT G-Buffer, Extended RDNA2 Ops & Dynamic Vertex Ring (`--m6-mrt-deferred`, Block K)
+
+### Plain-English Overview: Why Deferred Multi-Target Rendering, Atomic Counters & Dynamic Vertex Streaming Matter
+Modern 3D engines almost never draw every object directly with full lighting in a single pass. Instead, they split rendering into two distinct phases called **Deferred Shading**:
+1. **G-Buffer Pass (Multiple Render Targets):** Every 3D mesh draws its raw surface properties into multiple texture buffers simultaneously — surface color &amp; shininess/roughness in `RT0`, outward surface directions (normals) in `RT1`, and exact pixel depth in `Depth`.
+2. **Deferred Lighting Pass:** A single fullscreen pass reads `RT0`, `RT1`, and `Depth` together and computes realistic multi-light shading (warm key light + specular highlight + cool rim/fill light) once per visible screen pixel, regardless of how many overlapping triangles were drawn.
+
+Alongside MRT deferred shading, real workloads also stream freshly deformed 3D vertices every frame without triggering GPU stalls or memory leaks, sample explicit mipmap levels (`image_sample_l`), load larger 256-bit uniform blocks (`s_load_dwordx8`), clamp values without branches (`v_med3_f32`), and tally GPU-side visibility counters using hardware atomic adds (`buffer_atomic_add`). Entry #18 implements and verifies all of these live on our RTX 4060 Ti via Vulkan 1.4 (`--m6-mrt-deferred`, Windows + Linux compatible), and fixes the `site/app.js` hero eyebrow so active stages display accurately (`Stages 5 & 7 active (M4, M6)`).
+
+### 18.1 Extended RDNA2 Shader Instructions (`crates/rexs-shader`)
+Authored from scratch against the public AMD RDNA 2 (`GFX10.3`) ISA specification and Khronos SPIR-V 1.5 Unified Specification [3][5]:
+- **`v_med3_f32` (`VOP3` opcode `0x157` / `343`):** Computes the branchless median of three `f32` values (`clamp(x, lo, hi)` when `lo <= hi`), lifted to `IrOp::Med3F32(a, b, c)` and lowered to 4 `GLSL.std.450` `FMin`/`FMax` (`37`/`40`) instructions (`max(min(a, b), min(max(a, b), c))`).
+- **`s_load_dwordx8` (`SMEM` opcode `0x03`):** Loads a `256`-bit (`8`-dword / `32`-byte) aligned scalar block into `8` consecutive SGPRs (`s[sdata..sdata+7]`), lowered to two `UniformLoadVec4` operations (`vec4_index` and `vec4_index + 1`).
+- **`buffer_atomic_add` (`MUBUF` opcode `0x32` / `50`):** Performs a 32-bit atomic integer addition on a storage buffer counter (`OpAtomicIAdd` opcode `234`, `Device` scope = `1`, `Relaxed` semantics = `0`), returning the pre-atomic ticket into `vdata` when `GLC = 1`. Audited in `audit_all_spirv_opcodes_against_khronos_unified_spec()`.
+- **`image_sample_l` (`MIMG` opcode `0x24`):** Samples a 2D texture at explicit mip-level LOD `vaddr+2` via `OpImageSampleExplicitLod` (`88`, `Lod = 0x2`), verified on a 2-mip `64×64` + `32×32` texture (`mip0 != mip1`).
+
+### 18.2 Dynamic Per-Frame `VertexStreamRing` &amp; 3-Pass Deferred MRT Pipeline (`crates/rexs-rhi/src/deferred_mrt.rs`)
+1. **`VertexStreamRing` (`3` slots, `256`-byte aligned):** Allocates a single persistently mapped host-visible coherent Vulkan vertex buffer (`49,920 B` total, `allocation_count = 1`) and streams `414` animated `VertexMrt3d` vertices (`40 B/vertex`) per frame across `30` frames (`496,800 B` streamed total, `9` ring wraps, `0` per-frame allocations).
+2. **Pass 0 — Compute Visibility &amp; Explicit-LOD Probe (`buffer_atomic_add` + `v_med3_f32` + `s_load_dwordx8` + `image_sample_l`):** `64` threads increment a shared GPU counter (`64/64`, `64` unique pre-atomic tickets `0..63`) and evaluate `v_med3_f32` against `s_load_dwordx8` constants (`max_abs_diff = 0.000000`); a 2-thread probe samples `mip0` vs `mip1` via `image_sample_l` (`[76, 66, 60, 165]` vs `[92, 112, 148, 110]`, `distinct = true`).
+3. **Pass 1 — MRT G-Buffer (`1280×720`, 2 Color Attachments + `D32_SFLOAT`):** Renders the animated faceted geodesic sphere &amp; prism (`lod = 0.0`) and tilted architectural pedestal (`lod = 1.0`) simultaneously into **`RT0` (`VK_FORMAT_R8G8B8A8_UNORM` Albedo + Roughness)**, **`RT1` (`VK_FORMAT_R16G16B16A16_SFLOAT` World Normals)**, and **`Depth` (`VK_FORMAT_D32_SFLOAT`)**.
+4. **Pass 2 — Deferred PBR-Style 2-Light Lighting Pass (`1280×720 RGBA8`):** Reads `RT0`, `RT1`, and `Depth` via `RenderGraph` Synchronization2 transitions, computing warm amber key light + Blinn-Phong `NdotH^16` specular highlight + cool cyan-blue rim/fill light, clamped with `v_med3_f32`.
+
+<svg viewBox="0 0 820 218" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Stage 7 M6 Deferred MRT Pipeline and Dynamic Vertex Ring">
+  <rect x="0" y="0" width="820" height="218" rx="8" fill="#fff" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="18" y="22" font-family="sans-serif" font-size="12" font-weight="700" fill="#0f172a">Stage 7 (M6): 3-Pass Deferred MRT G-Buffer + Dynamic Vertex Ring &amp; Extended RDNA2 Ops</text>
+  <rect x="18" y="38" width="186" height="96" rx="5" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.3"/>
+  <text x="111" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#1e3a8a">Pass 0: Compute + LOD</text>
+  <text x="111" y="72" text-anchor="middle" font-family="monospace" font-size="9" fill="#1e40af">s_load_dwordx8 (0x03)</text>
+  <text x="111" y="86" text-anchor="middle" font-family="monospace" font-size="9" fill="#1e40af">v_med3_f32 (0x157) diff=0</text>
+  <text x="111" y="100" text-anchor="middle" font-family="monospace" font-size="9" fill="#1e40af">buffer_atomic_add 64/64</text>
+  <text x="111" y="114" text-anchor="middle" font-family="monospace" font-size="9" fill="#2563eb">image_sample_l mip0!=mip1</text>
+  <rect x="218" y="38" width="186" height="96" rx="5" fill="#fff7ed" stroke="#ea580c" stroke-width="1.3"/>
+  <text x="311" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#7c2d12">VertexStreamRing (3x)</text>
+  <text x="311" y="72" text-anchor="middle" font-family="monospace" font-size="9" fill="#9a3412">30 animated 3D frames</text>
+  <text x="311" y="86" text-anchor="middle" font-family="monospace" font-size="9" fill="#9a3412">414 verts/frame (40B/v)</text>
+  <text x="311" y="100" text-anchor="middle" font-family="monospace" font-size="9" fill="#9a3412">496,800 B | 9 wraps</text>
+  <text x="311" y="114" text-anchor="middle" font-family="monospace" font-size="9" fill="#c2410c">1 allocation | 0 leaks</text>
+  <rect x="418" y="38" width="186" height="96" rx="5" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.3"/>
+  <text x="511" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#14532d">Pass 1: MRT G-Buffer</text>
+  <text x="511" y="72" text-anchor="middle" font-family="monospace" font-size="9" fill="#166534">RT0: RGBA8 Albedo+Rough</text>
+  <text x="511" y="86" text-anchor="middle" font-family="monospace" font-size="9" fill="#166534">RT1: RGBA16F World Norm</text>
+  <text x="511" y="100" text-anchor="middle" font-family="monospace" font-size="9" fill="#166534">Depth: D32_SFLOAT 1280x720</text>
+  <text x="511" y="114" text-anchor="middle" font-family="monospace" font-size="9" fill="#15803d">image_sample_l lod=0/1</text>
+  <rect x="618" y="38" width="184" height="96" rx="5" fill="#faf5ff" stroke="#9333ea" stroke-width="1.3"/>
+  <text x="710" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#581c87">Pass 2: PBR Lighting</text>
+  <text x="710" y="72" text-anchor="middle" font-family="monospace" font-size="9" fill="#6b21a8">Reads RT0 + RT1 + Depth</text>
+  <text x="710" y="86" text-anchor="middle" font-family="monospace" font-size="9" fill="#6b21a8">Warm Key + Specular ^16</text>
+  <text x="710" y="100" text-anchor="middle" font-family="monospace" font-size="9" fill="#6b21a8">Cool Rim/Fill + Sky</text>
+  <text x="710" y="114" text-anchor="middle" font-family="monospace" font-size="9" fill="#7e22ce">v_med3_f32 [0,1] clamp</text>
+  <rect x="18" y="148" width="784" height="56" rx="5" fill="#fef2f2" stroke="#dc2626" stroke-width="1.2"/>
+  <text x="410" y="167" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#7f1d1d">Live RTX 4060 Ti Verification (--m6-mrt-deferred -&gt; progress/traces/m6-mrt-deferred-hardware.json)</text>
+  <text x="410" y="185" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#991b1b">SSIM = 0.999873 | max_ch = 1 | 0 depth inversions | motion_px = 144,964 | p50 = 93 us, p95 = 135 us | rows_lost = 0</text>
+</svg>
+
+### 18.3 Live RTX 4060 Ti Results (`--m6-mrt-deferred`)
+
+| Check / Subsystem | Observed Live Hardware Result (`RTX 4060 Ti`, Vulkan `1.4.357`) |
+| :--- | :--- |
+| **Compute Visibility &amp; Atomics** | `atomic_counter = 64/64` (`64` unique pre-atomic tickets `0..63`) · `s_load_dwordx8` + `v_med3_f32` `max_abs_diff = 0.000000` |
+| **Explicit Mip-LOD (`image_sample_l`)** | `mip0 = [76, 66, 60, 165]` vs `mip1 = [92, 112, 148, 110]` (`mip_lods_distinct = true`) |
+| **Dynamic `VertexStreamRing`** | `30` animated `1280×720` frames (`414` verts/frame) · `496,800 B` streamed across `49,920 B` (`3` slots, `9` wraps, `1` allocation) |
+| **MRT G-Buffer + Deferred Lighting** | `RT0` (`RGBA8`) + `RT1` (`R16G16B16A16_SFLOAT`) + `D32_SFLOAT` → 2-Light PBR Lighting: **`SSIM = 0.999873`**, `max_ch = 1`, **`0` depth inversions**, `motion_px = 144,964`, `p50 = 93 µs`, `p95 = 135 µs`, **`rows_lost = 0`** (`progress/traces/m6-mrt-deferred-hardware.json`) [10] |
+
+---
+
 ## Specifications, Citations & Credits
 
 ### Technical Specifications & Legal References
@@ -1183,7 +1249,7 @@ With CPU binary loading (`M1`), smart VRAM management (`M2`), RDNA2-to-SPIR-V sh
 - **[7] Microsoft Corporation.** *Microsoft GDK & Win32 Public Developer Documentation* — Xbox Graphics Texture Layout (`XG` / `XGCreateTextureComputer`), Audio Hardware Acceleration (`AcpHal` / `xapu` / `chad`), `XAudio2`, `XInput` (`XInputGetState`, `XInputSetState`, `XInputGetCapabilities`), `GameInput`, and console media lifecycle interfaces.
 - **[8] Advanced Micro Devices (AMD).** *AMD FidelityFX SDK Open-Source Loader Contract* — `ffxCreateContext`, `ffxDestroyContext`, `ffxQuery`, `ffxDispatch`, quality modes, and Halton jitter guidance. `gpuopen.com/manuals/fidelityfx_sdk/`
 - **[9] European Union & French Republic.** *EU Directive 2009/24/EC (Article 6 — Software Interoperability)*; *French Law No. 2004-575 (LCEN Art. 6-III-2)*; and *General Data Protection Regulation (GDPR)*.
-- **[10] ReXS Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #17, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, and `m6-first-boot-hardware.json`).
+- **[10] ReXS Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #18, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, and `m6-mrt-deferred-hardware.json`).
 
 ### Credits & Acknowledgments
 

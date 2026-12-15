@@ -69,30 +69,31 @@ use std::time::Instant;
 /// Shadow map width/height in pixels for Pass 1 (`512x512 VK_FORMAT_D32_SFLOAT`).
 pub const M5_SHADOW_MAP_SIZE: u32 = 512;
 
-type VkDescriptorSetLayout = u64;
-type VkDescriptorPool = u64;
-type VkDescriptorSet = u64;
-type VkSampler = u64;
+pub(crate) type VkDescriptorSetLayout = u64;
+pub(crate) type VkDescriptorPool = u64;
+pub(crate) type VkDescriptorSet = u64;
+pub(crate) type VkSampler = u64;
 
-const VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO: u32 = 29;
-const VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO: u32 = 31;
-const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO: u32 = 32;
-const VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO: u32 = 33;
-const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO: u32 = 34;
-const VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET: u32 = 35;
+pub(crate) const VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO: u32 = 29;
+pub(crate) const VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO: u32 = 31;
+pub(crate) const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO: u32 = 32;
+pub(crate) const VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO: u32 = 33;
+pub(crate) const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO: u32 = 34;
+pub(crate) const VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET: u32 = 35;
 
 // Vulkan 1.3/1.4 Synchronization2 structure types
 pub(crate) const VK_STRUCTURE_TYPE_DEPENDENCY_INFO: u32 = 1_000_314_003;
 pub(crate) const VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2: u32 = 1_000_314_001;
-const VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2: u32 = 1_000_314_002;
+pub(crate) const VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2: u32 = 1_000_314_002;
 
-const VK_DESCRIPTOR_TYPE_SAMPLER: u32 = 0;
-const VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: u32 = 2;
-const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: u32 = 7;
+pub(crate) const VK_DESCRIPTOR_TYPE_SAMPLER: u32 = 0;
+pub(crate) const VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: u32 = 2;
+pub(crate) const VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: u32 = 6;
+pub(crate) const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: u32 = 7;
 
-const VK_FILTER_NEAREST: u32 = 0;
-const VK_SAMPLER_MIPMAP_MODE_NEAREST: u32 = 0;
-const VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE: u32 = 2;
+pub(crate) const VK_FILTER_NEAREST: u32 = 0;
+pub(crate) const VK_SAMPLER_MIPMAP_MODE_NEAREST: u32 = 0;
+pub(crate) const VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE: u32 = 2;
 
 const VK_IMAGE_LAYOUT_GENERAL: u32 = 1;
 pub(crate) const VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: u32 = 5;
