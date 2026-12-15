@@ -1135,6 +1135,94 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex
 }
 
+/// Computes structural similarity (SSIM, `0.0..=1.0`) on BT.601 luminance
+/// across `8x8` windows between two `width x height` RGBA8 framebuffers.
+// Spec: https://ece.uwaterloo.ca/~z70wang/publications/ssim.html (Wang et al. 2004, C1=(0.01*255)^2, C2=(0.03*255)^2)
+#[must_use]
+pub fn compute_ssim_rgba8(a: &[u8], b: &[u8], width: u32, height: u32) -> f64 {
+    let expected = (width as usize) * (height as usize) * 4;
+    if width < 8 || height < 8 || a.len() != expected || b.len() != expected {
+        return 0.0;
+    }
+
+    let w = width as usize;
+    let h = height as usize;
+    let luma = |buf: &[u8], x: usize, y: usize| -> f64 {
+        let idx = (y * w + x) * 4;
+        0.299 * f64::from(buf[idx])
+            + 0.587 * f64::from(buf[idx + 1])
+            + 0.114 * f64::from(buf[idx + 2])
+    };
+
+    const C1: f64 = 6.5025; // (0.01 * 255)^2
+    const C2: f64 = 58.5225; // (0.03 * 255)^2
+    let mut sum_ssim = 0.0;
+    let mut windows = 0u64;
+
+    for wy in 0..=(h - 8) {
+        for wx in 0..=(w - 8) {
+            let mut mean_x = 0.0;
+            let mut mean_y = 0.0;
+            for dy in 0..8 {
+                for dx in 0..8 {
+                    mean_x += luma(a, wx + dx, wy + dy);
+                    mean_y += luma(b, wx + dx, wy + dy);
+                }
+            }
+            mean_x /= 64.0;
+            mean_y /= 64.0;
+
+            let mut var_x = 0.0;
+            let mut var_y = 0.0;
+            let mut cov_xy = 0.0;
+            for dy in 0..8 {
+                for dx in 0..8 {
+                    let dx_val = luma(a, wx + dx, wy + dy) - mean_x;
+                    let dy_val = luma(b, wx + dx, wy + dy) - mean_y;
+                    var_x += dx_val * dx_val;
+                    var_y += dy_val * dy_val;
+                    cov_xy += dx_val * dy_val;
+                }
+            }
+            var_x /= 63.0;
+            var_y /= 63.0;
+            cov_xy /= 63.0;
+
+            let num = (2.0 * mean_x * mean_y + C1) * (2.0 * cov_xy + C2);
+            let den = (mean_x * mean_x + mean_y * mean_y + C1) * (var_x + var_y + C2);
+            sum_ssim += num / den;
+            windows += 1;
+        }
+    }
+
+    if windows == 0 {
+        0.0
+    } else {
+        (sum_ssim / (windows as f64)).clamp(0.0, 1.0)
+    }
+}
+
+/// Returns `(differing_pixel_count, max_channel_abs_diff)` between two RGBA8 buffers.
+#[must_use]
+pub fn diff_rgba8(a: &[u8], b: &[u8]) -> (usize, u8) {
+    let mut diff_pixels = 0usize;
+    let mut max_diff = 0u8;
+    for (ca, cb) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+        let mut px_diff = false;
+        for i in 0..4 {
+            let d = ca[i].abs_diff(cb[i]);
+            if d > 0 {
+                px_diff = true;
+                max_diff = max_diff.max(d);
+            }
+        }
+        if px_diff {
+            diff_pixels += 1;
+        }
+    }
+    (diff_pixels, max_diff)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

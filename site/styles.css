@@ -1185,7 +1185,8 @@ html[data-theme="dark"] .icon-moon {
 .hardware-right {
   display: flex;
   align-items: center;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 8px 12px;
 }
 
 .hardware-api {
@@ -1334,5 +1335,9 @@ html[data-theme="dark"] .icon-moon {
   .gate-row {
     grid-template-columns: 1fr;
     gap: 6px;
+  }
+
+  .hardware-right .pill {
+    white-space: normal;
   }
 }

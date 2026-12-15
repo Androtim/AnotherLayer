@@ -447,6 +447,19 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
         );
     }
 
+    if let Some(val) = load_json(
+        root,
+        "progress/traces/m2-live-gpu-bringup.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_live_hardware_trace(
+            &val,
+            "progress/traces/m2-live-gpu-bringup.json",
+            &mut violations,
+        );
+    }
+
     if violations.is_empty() {
         Ok(checked)
     } else {
@@ -779,20 +792,52 @@ fn validate_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
 }
 
 fn validate_m1_flight_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
+    validate_flight_trace_with_source(val, path, "synthetic_unit_harness", violations);
+}
+
+fn validate_live_hardware_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
+    validate_flight_trace_with_source(val, path, "live_hardware", violations);
+    if let Some(obj) = val.as_obj() {
+        match obj.get("hardware_probe").and_then(JsonVal::as_obj) {
+            Some(hp) => {
+                for backend in ["vulkan", "d3d12"] {
+                    if hp.get(backend).and_then(JsonVal::as_obj).is_none() {
+                        violations.push(Violation {
+                            path: path.to_owned(),
+                            rule: "devlog-schema",
+                            detail: format!("live hardware_probe missing `{backend}` object"),
+                        });
+                    }
+                }
+            }
+            None => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: "live hardware trace missing `hardware_probe` object".to_owned(),
+            }),
+        }
+    }
+}
+
+fn validate_flight_trace_with_source(
+    val: &JsonVal,
+    path: &str,
+    expected_source: &str,
+    violations: &mut Vec<Violation>,
+) {
     let Some(obj) = val.as_obj() else {
         violations.push(Violation {
             path: path.to_owned(),
             rule: "devlog-schema",
-            detail: "M1 telemetry root must be an object".to_owned(),
+            detail: "flight telemetry root must be an object".to_owned(),
         });
         return;
     };
-    if get_str(obj, "source") != Some("synthetic_unit_harness") {
+    if get_str(obj, "source") != Some(expected_source) {
         violations.push(Violation {
             path: path.to_owned(),
             rule: "devlog-schema",
-            detail: "M1 synthetic trace must declare `source: \"synthetic_unit_harness\"`"
-                .to_owned(),
+            detail: format!("flight trace must declare `source: \"{expected_source}\"`"),
         });
     }
     match obj.get("rows_lost") {
@@ -800,7 +845,7 @@ fn validate_m1_flight_trace(val: &JsonVal, path: &str, violations: &mut Vec<Viol
         _ => violations.push(Violation {
             path: path.to_owned(),
             rule: "devlog-schema",
-            detail: "M1 trace must declare `rows_lost: 0`".to_owned(),
+            detail: "flight trace must declare `rows_lost: 0`".to_owned(),
         }),
     }
     for domain in ["provenance", "loader", "memory", "rhi", "hle"] {
@@ -808,7 +853,7 @@ fn validate_m1_flight_trace(val: &JsonVal, path: &str, violations: &mut Vec<Viol
             violations.push(Violation {
                 path: path.to_owned(),
                 rule: "devlog-schema",
-                detail: format!("M1 trace missing `{domain}` object"),
+                detail: format!("flight trace missing `{domain}` object"),
             });
         }
     }

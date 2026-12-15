@@ -4,8 +4,10 @@
 //! reference draw oracles, and closed-loop adaptive VRAM control.
 
 pub mod allocator;
+pub mod d3d12;
 pub mod gpu_va;
 pub mod oracle;
+pub mod vulkan;
 
 pub use allocator::{
     AllocatorConfig, DmaBufferHandle, DmaTransferReceipt, GpuResourceAllocator,
@@ -13,17 +15,19 @@ pub use allocator::{
     DEFAULT_PER_FRAME_READBACK_CAP_BYTES, DEFAULT_REUSE_CACHE_CEILING_BYTES, SMALL_TEX_BLOCK_BYTES,
     SMALL_TEX_MAX_BYTES, STANDARD_TEXTURE_PLACEMENT_BYTES,
 };
+pub use d3d12::{enumerate_d3d12_adapters, D3D12AdapterInfo, D3D12Device};
 pub use gpu_va::{
     DirtyPageSpan, GpuVaPageTable, PageFlags, PageMapping, VaTranslation, GPU_PAGE_MASK,
     GPU_PAGE_SHIFT, GPU_PAGE_SIZE, GPU_VA_BITS, GPU_VA_LIMIT, L1_BITS, L1_ENTRY_COUNT, L2_BITS,
     L2_ENTRY_COUNT,
 };
 pub use oracle::{
-    build_oracle_clear_color, build_oracle_gradient_triangle, fnv1a_64,
-    init_reference_queue_and_fence, run_all_m2_oracles, sha256, sha256_hex, CommandList, CommandOp,
-    CullMode, OracleFrameOutput, OraclePipelineDesc, OracleTextureHandle, OracleVertex,
+    build_oracle_clear_color, build_oracle_gradient_triangle, compute_ssim_rgba8, diff_rgba8,
+    fnv1a_64, init_reference_queue_and_fence, run_all_m2_oracles, sha256, sha256_hex, CommandList,
+    CommandOp, CullMode, OracleFrameOutput, OraclePipelineDesc, OracleTextureHandle, OracleVertex,
     ReferenceRhiDevice, ResourceState, ScissorRect, ViewportRect, WindingOrder, ORACLE_TARGET_SIZE,
 };
+pub use vulkan::{enumerate_vulkan_adapters, VulkanAdapterInfo, VulkanDevice};
 
 use rexs_core::{ErrorKind, RexsError};
 

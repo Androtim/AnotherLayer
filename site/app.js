@@ -976,12 +976,20 @@
           {
             label: "NVIDIA RTX 4060 Ti 8 GB / i7-13700F",
             os: "Windows x86-64",
-            backends: ["Vulkan 1.3", "D3D12 Oracle"],
+            backends: ["Vulkan 1.3/1.4", "D3D12 Oracle"],
+            m2_bringup_status: "pass",
+            m2_bringup_label: "M2 GPU Bring-Up: Vulkan 1.3/1.4 + D3D12 PASS (Hash-Verified)",
+            gameplay_fps_status: "pending",
+            gameplay_fps_label: "Gameplay FPS (M5): Coming in M5",
           },
           {
             label: "AMD RX 7900 XTX 24 GB / i7-10700K",
             os: "Windows + Linux x86-64",
             backends: ["Vulkan 1.3/1.4", "D3D12 Oracle"],
+            m2_bringup_status: "pending",
+            m2_bringup_label: "M2 GPU Bring-Up: Pending",
+            gameplay_fps_status: "pending",
+            gameplay_fps_label: "Gameplay FPS (M5): Coming in M5",
           },
         ];
 
@@ -1001,7 +1009,18 @@
       if (Array.isArray(rig.backends) && rig.backends.length > 0) {
         right.appendChild(el("span", "hardware-api mono", rig.backends.join(" · ")));
       }
-      right.appendChild(el("span", "pill pill-pending", "Coming in M5"));
+      if (rig.m2_bringup_label) {
+        right.appendChild(
+          el("span", `pill ${statusClass(rig.m2_bringup_status || "pending")}`, rig.m2_bringup_label)
+        );
+      }
+      right.appendChild(
+        el(
+          "span",
+          `pill ${statusClass(rig.gameplay_fps_status || "pending")}`,
+          rig.gameplay_fps_label || "Gameplay FPS (M5): Coming in M5"
+        )
+      );
       row.appendChild(right);
 
       list.appendChild(row);
