@@ -7,7 +7,7 @@
   "first_beta_release": "XBuild Build 1",
   "beta_milestone": "M9",
   "current_stage": "M4 & M5 (In Progress)",
-  "status_note": "4 of 10 stages done (M0–M3 complete; Stage 5 / M4 Input & Audio Mixer + Stage 6 / M5 GPU Command-Buffer Translator active): Entry #12 shipped 4-slot XInput/GameInput InputRuntime, lock-free 48 kHz stereo PCM AudioMixerEngine with C1 soft-clipping limiter, and GuestCommandList -> Vulkan 1.4 translator + barrier coalescer verified live on RTX 4060 Ti (3 DrawIndexed + 1 DispatchCompute, 10->8 coalesced barriers, SSIM=0.999908, 0 depth inversions, 64/64 compute exact, rows_lost == 0), alongside @arthurvanl's Linux AMD RX 6600 Mesa RADV verification (PRs #8–#14).",
+  "status_note": "4 of 10 stages done (M0–M3 complete; Stage 5 / M4 Input & Audio Mixer + Stage 6 / M5 GPU Command-Buffer Translator active): Entry #12 shipped 4-slot XInput/GameInput InputRuntime, lock-free 48 kHz stereo PCM AudioMixerEngine with C1 soft-clipping limiter, and GuestCommandList -> Vulkan 1.4 translator + barrier coalescer verified live on RTX 4060 Ti (3 DrawIndexed + 1 DispatchCompute, 10->8 coalesced barriers, SSIM=0.999908, 0 depth inversions, 64/64 compute exact, rows_lost == 0), alongside @arthurvanl's Linux AMD RX 6600 Mesa RADV verification (PRs #8–#14, #16–#17, Wave64 & full rexs-e2e).",
   "plain_status_note": "4 of 10 stages done · Stage 5 (Input & Audio Mixer) and Stage 6 (GPU Command-Buffer Translation) active! Entry #12 added our 4-slot controller input layer, 48 kHz stereo PCM audio mixer with soft-clipping protection, and our first live GPU command-buffer translator + barrier optimizer — verified on our Windows RTX 4060 Ti at 99.99% visual accuracy with zero lost telemetry rows, alongside @arthurvanl's Linux AMD RX 6600 Mesa RADV verification.",
   "repo_visibility": "public",
   "contact_email": "contact@minixs.dev",
@@ -37,7 +37,7 @@
       "m2_bringup_label": "VERIFIED: 30-Min Soak (6/6 Recoveries, Healthy)",
       "m4_4k_parity_status": "pass",
       "m4_4k_parity_label": "4K RT ON: Passed (SSIM 1.000000)",
-      "m4_rayquery_note": "Contributed by @arthurvanl on Linux Wayland Mesa RADV (Vulkan 1.4.363): 4K RT ON SSIM 1.000000, 3D depth pipeline SSIM 0.999866, 30-min soak 6/6 recoveries (+0.0285 MiB/min OLS Healthy), vendor_align=4096 B, PRs #8–#14",
+      "m4_rayquery_note": "Contributed by @arthurvanl on Linux Wayland Mesa RADV (Vulkan 1.4.363): 4K RT ON SSIM 1.000000, 3D depth pipeline SSIM 0.999866, all-crates rexs-e2e 3-frame pass, Wave64 subgroup_size_control=true, VALU ULP<=1, 30-min soak 6/6 recoveries (+0.0285 MiB/min OLS Healthy), vendor_align=4096 B, PRs #8–#14 & #16–#17",
       "runtime_fps_status": "pending",
       "runtime_fps_label": "Full FPS Benchmarks: Planned in Stage 9 (M8)"
     },
