@@ -5592,6 +5592,23 @@ fn run_soak_gpu_subtick(
     Ok((uploads_done, readbacks_done))
 }
 
+const SOAK_SLAB_BYTES: u64 = 64 * 1024 * 1024;
+const SOAK_MIN_HEADROOM: u64 = 800 * 1024 * 1024;
+const SOAK_MAX_UTIL: f64 = 0.885;
+
+/// Return the external target and next allocation size in bytes. Both standard
+/// schedules have six sub-ticks per interval. Ramp in the first surge interval
+/// so the controller has a second interval to observe sustained pressure.
+fn soak_surge_plan(budget: u64, used: u64) -> (u64, u64) {
+    let target_slabs = (budget as f64 * 0.27) as u64 / SOAK_SLAB_BYTES;
+    let limit =
+        ((budget as f64 * SOAK_MAX_UTIL) as u64).min(budget.saturating_sub(SOAK_MIN_HEADROOM));
+    let safe_slabs = limit.saturating_sub(used) / SOAK_SLAB_BYTES;
+    // Keep the original 320 MiB step on smaller devices when it fits.
+    let step_slabs = target_slabs.div_ceil(6).max(5).min(safe_slabs);
+    (target_slabs * SOAK_SLAB_BYTES, step_slabs * SOAK_SLAB_BYTES)
+}
+
 fn run_m5_30min_soak_probe(
     out_path: PathBuf,
     duration_secs: u64,
@@ -5716,16 +5733,11 @@ fn run_m5_30min_soak_probe(
         }
     };
 
-    let slab_bytes: u64 = 64 * 1024 * 1024;
+    let slab_bytes = SOAK_SLAB_BYTES;
     let base_streaming_target =
         (((base_budget.budget_bytes as f64) * 0.60) as u64 / slab_bytes).max(4) * slab_bytes;
     let base_slab_count = (base_streaming_target / slab_bytes) as usize;
-    let external_target_bytes =
-        ((((base_budget.budget_bytes as f64) * 0.27) as u64 / slab_bytes).max(24) * slab_bytes)
-            .clamp(1536 * 1024 * 1024, 1920 * 1024 * 1024);
-    let external_step_bytes: u64 = 320 * 1024 * 1024;
-    let min_safe_headroom_bytes: u64 = 800 * 1024 * 1024;
-    let max_safe_total_util = 0.885f64;
+    let (initial_target, _) = soak_surge_plan(base_budget.budget_bytes, base_budget.used_bytes);
 
     let upload_chunk = vec![0x5Au8; 64 * 1024];
     let small_tex_pixels = vec![0x7Fu8; 32 * 32 * 4];
@@ -5772,7 +5784,7 @@ fn run_m5_30min_soak_probe(
     let mut total_sub_ticks = 0u64;
 
     println!(
-        "[m5-30min-soak] `{}` duration={}s interval={}s cycles={} ({} samples) | wsi={} | budget={} MiB | base_streaming={} MiB | ext_target={} MiB",
+        "[m5-30min-soak] `{}` duration={}s interval={}s cycles={} ({} samples) | wsi={} | budget={} MiB | base_streaming={} MiB | initial_ext_target={} MiB",
         vk_dev.adapter_info().device_name,
         schedule.duration_secs,
         schedule.sample_interval_secs,
@@ -5781,7 +5793,7 @@ fn run_m5_30min_soak_probe(
         wsi_caps.platform.as_str(),
         base_budget.budget_bytes / (1024 * 1024),
         base_streaming_target / (1024 * 1024),
-        external_target_bytes / (1024 * 1024),
+        initial_target / (1024 * 1024),
     );
     let _ = std::io::stdout().flush();
 
@@ -5922,17 +5934,29 @@ fn run_m5_30min_soak_probe(
 
             if phase == SoakPhase::ExternalSurge {
                 if let Some(ext) = external_pressure.as_mut() {
-                    if let Err(err) = ext.step_toward_safe(
-                        external_target_bytes,
-                        external_step_bytes,
-                        max_safe_total_util,
-                        min_safe_headroom_bytes,
-                        &|| vk_dev.query_memory_budget(),
-                    ) {
-                        eprintln!(
-                            "Sub-tick {total_sub_ticks} external pressure step failed: {err}"
-                        );
-                        return ExitCode::FAILURE;
+                    let live = match vk_dev.query_memory_budget() {
+                        Ok(b) => b,
+                        Err(err) => {
+                            eprintln!(
+                                "Sub-tick {total_sub_ticks} external budget query failed: {err}"
+                            );
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    let (target, step) = soak_surge_plan(live.budget_bytes, live.used_bytes);
+                    if step > 0 {
+                        if let Err(err) = ext.step_toward_safe(
+                            target,
+                            step,
+                            SOAK_MAX_UTIL,
+                            SOAK_MIN_HEADROOM,
+                            &|| Ok(live),
+                        ) {
+                            eprintln!(
+                                "Sub-tick {total_sub_ticks} external pressure step failed: {err}"
+                            );
+                            return ExitCode::FAILURE;
+                        }
                     }
                 }
             }
@@ -6545,6 +6569,41 @@ fn run_m5_30min_soak_probe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MIB: u64 = 1024 * 1024;
+
+    #[test]
+    fn surge_scales_to_large_live_budgets_in_six_steps() {
+        for budget_mib in [6747, 8192, 10452, 12288, 16384, 24576, 31419, 32768] {
+            let budget = budget_mib * MIB;
+            let base = (budget * 60 / 100 / SOAK_SLAB_BYTES) * SOAK_SLAB_BYTES + 64 * MIB;
+            let mut external = 0;
+            for _ in 0..6 {
+                let (target, step) = soak_surge_plan(budget, base + external);
+                assert_eq!(
+                    target,
+                    budget * 27 / 100 / SOAK_SLAB_BYTES * SOAK_SLAB_BYTES
+                );
+                external += step.min(target - external);
+                assert!((base + external) * 1000 <= budget * 885);
+                assert!(budget - base - external >= 800 * MIB);
+            }
+            assert!((base + external) * 100 >= budget * 82, "{budget_mib} MiB");
+        }
+    }
+
+    #[test]
+    fn surge_respects_tight_or_shrinking_budgets() {
+        assert_eq!(soak_surge_plan(0, 0), (0, 0));
+        assert_eq!(soak_surge_plan(4096 * MIB, 3296 * MIB).1, 0);
+        assert_eq!(soak_surge_plan(4096 * MIB, 3200 * MIB).1, 64 * MIB);
+        assert_eq!(soak_surge_plan(8192 * MIB, 7300 * MIB).1, 0);
+        assert_eq!(soak_surge_plan(8192 * MIB, 9000 * MIB).1, 0);
+        let (large, _) = soak_surge_plan(16384 * MIB, 9600 * MIB);
+        let (small, step) = soak_surge_plan(8192 * MIB, 9600 * MIB);
+        assert!(small < large);
+        assert_eq!(step, 0);
+    }
 
     #[test]
     fn soak_30min_schedule_and_watchdog_slope_stay_healthy() {
