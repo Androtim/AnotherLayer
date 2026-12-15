@@ -11,6 +11,7 @@
 //!   `XDspActivate`, `XDspSubmitCommand`, `XDspDeactivate`, `XDspDisconnect`).
 // Spec: https://learn.microsoft.com/en-us/gaming/gdk/_content/gc/audio/overviews/audio-hardware-acceleration
 
+use crate::audio_wasapi::AudioSink;
 use rexs_core::{
     ErrorKind, FlightRecorder, HleCallDisposition, RexsError, SubsystemDomain,
     TelemetryMemoryClass, TelemetryValue,
@@ -288,6 +289,7 @@ pub struct AudioMixerEngine {
     next_voice_id: u64,
     voices: BTreeMap<MixerVoiceHandle, ActiveMixerVoice>,
     ring: StereoPcmRingBuffer,
+    pending_sink_samples: VecDeque<f32>,
     total_frames_mixed: u64,
     total_frames_consumed: AtomicU64,
     clipped_samples: u64,
@@ -308,6 +310,7 @@ impl AudioMixerEngine {
             next_voice_id: 1,
             voices: BTreeMap::new(),
             ring: StereoPcmRingBuffer::new(ring_capacity_frames),
+            pending_sink_samples: VecDeque::new(),
             total_frames_mixed: 0,
             total_frames_consumed: AtomicU64::new(0),
             clipped_samples: 0,
@@ -541,6 +544,56 @@ impl AudioMixerEngine {
         self.total_frames_consumed
             .fetch_add(read as u64, Ordering::Relaxed);
         read
+    }
+
+    /// Mixes `frame_count` stereo 48 kHz frames and pumps all available buffered frames
+    /// directly into `sink` without dropping samples or triggering ring underruns.
+    pub fn pump_to_sink(
+        &mut self,
+        frame_count: usize,
+        sink: &mut dyn AudioSink,
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<MixerRenderStats, RexsError> {
+        if sink.sample_rate_hz() != self.sample_rate_hz || sink.channels() != AUDIO_MIXER_CHANNELS {
+            return Err(RexsError::invalid_input(
+                "hle::audio_mixer",
+                format!(
+                    "AudioSink format mismatch: expected {} Hz / {} ch, got {} Hz / {} ch",
+                    self.sample_rate_hz,
+                    AUDIO_MIXER_CHANNELS,
+                    sink.sample_rate_hz(),
+                    sink.channels()
+                ),
+            ));
+        }
+        let stats = self.mix_frames(frame_count, recorder);
+        let _ = self.flush_ring_to_sink(sink)?;
+        Ok(stats)
+    }
+
+    /// Flushes any pending and ring-buffered stereo frames into `sink`.
+    pub fn flush_ring_to_sink(&mut self, sink: &mut dyn AudioSink) -> Result<usize, RexsError> {
+        let avail = self.ring.available_frames();
+        if avail > 0 {
+            let mut scratch = vec![0.0f32; avail * AUDIO_MIXER_CHANNELS];
+            let popped = self.read_output_frames(&mut scratch);
+            self.pending_sink_samples
+                .extend(&scratch[..popped * AUDIO_MIXER_CHANNELS]);
+        }
+        if self.pending_sink_samples.is_empty() {
+            return Ok(0);
+        }
+        let slice = self.pending_sink_samples.make_contiguous();
+        let accepted_frames = sink.write_stereo_f32(slice).map_err(|err| {
+            RexsError::new(
+                ErrorKind::BackendFailure,
+                "hle::audio_mixer",
+                format!("AudioSink write failed: {err}"),
+            )
+        })?;
+        let accepted_samples = accepted_frames * AUDIO_MIXER_CHANNELS;
+        self.pending_sink_samples.drain(..accepted_samples);
+        Ok(accepted_frames)
     }
 
     /// Returns a reference to the underlying lock-free `StereoPcmRingBuffer`.
@@ -1342,6 +1395,48 @@ mod tests {
         assert_eq!(final_stats.sample_rate_hz, AUDIO_MIXER_SAMPLE_RATE_HZ);
         assert_eq!(final_stats.overrun_count, 1);
         assert_eq!(final_stats.underrun_count, 1);
+        assert_eq!(rec.snapshot(32).rows_lost, 0);
+    }
+
+    #[test]
+    fn mixer_pumps_48khz_stereo_into_audio_sink_with_zero_underruns() {
+        use crate::audio_wasapi::CaptureAudioSink;
+
+        let rec = test_recorder();
+        let mut mixer = AudioMixerEngine::new(4096);
+        let mut sink = CaptureAudioSink::new(4096);
+
+        let frames = 960usize; // 20 ms at 48 kHz
+        let sr = AUDIO_MIXER_SAMPLE_RATE_HZ as f32;
+        let tone: Vec<f32> = (0..frames)
+            .map(|i| 0.35 * (2.0 * std::f32::consts::PI * 1000.0 * (i as f32) / sr).sin())
+            .collect();
+        mixer
+            .submit_voice(MixerVoiceDesc {
+                pcm: MixerVoicePcm::Mono(tone),
+                gain: 1.0,
+                pan: 0.0,
+                looping: true,
+            })
+            .expect("submit 1kHz tone");
+
+        for _ in 0..4 {
+            let st = mixer
+                .pump_to_sink(480, &mut sink, Some(&rec))
+                .expect("pump 10ms quantum");
+            assert_eq!(st.frames_written, 480);
+            assert_eq!(st.overrun_events, 0);
+        }
+
+        assert_eq!(sink.frames_written(), 1920);
+        assert_eq!(sink.underrun_count(), 0);
+        assert_eq!(mixer.stats().underrun_count, 0);
+        assert_eq!(mixer.stats().overrun_count, 0);
+
+        let (rms_l, rms_r) = sink.buffered_rms();
+        let expected_rms = 0.35 / std::f32::consts::SQRT_2;
+        assert!((rms_l - expected_rms).abs() < 1e-3);
+        assert!((rms_r - expected_rms).abs() < 1e-3);
         assert_eq!(rec.snapshot(32).rows_lost, 0);
     }
 }

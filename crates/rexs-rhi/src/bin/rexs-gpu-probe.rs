@@ -6496,6 +6496,33 @@ fn soak_surge_plan(budget: u64, used: u64) -> (u64, u64) {
     (target_slabs * SOAK_SLAB_BYTES, step_slabs * SOAK_SLAB_BYTES)
 }
 
+/// Computes the dynamic baseline streaming cache target (60% of live VRAM budget,
+/// floored at 4 slabs) and corresponding slab count (`>= 1`) with no arbitrary cap.
+fn compute_soak_warmup_slabs(budget_bytes: u64, slab_bytes: u64) -> (u64, usize) {
+    let safe_slab = slab_bytes.max(1);
+    let base_streaming_target =
+        (((budget_bytes as f64) * 0.60) as u64 / safe_slab).max(4) * safe_slab;
+    let base_slab_count = ((base_streaming_target / safe_slab) as usize).max(1);
+    (base_streaming_target, base_slab_count)
+}
+
+/// Always persists the JSON trace to `out_path` BEFORE surfacing any gate error.
+fn finalize_soak_30min_trace(
+    out_path: &std::path::Path,
+    full_json: &str,
+    gate_result: Result<(), String>,
+) -> Result<(), String> {
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("Failed to create trace directory: {err}"))?;
+        }
+    }
+    fs::write(out_path, full_json)
+        .map_err(|err| format!("Failed to write {}: {err}", out_path.display()))?;
+    gate_result
+}
+
 fn run_m5_30min_soak_probe(
     out_path: PathBuf,
     duration_secs: u64,
@@ -6621,9 +6648,8 @@ fn run_m5_30min_soak_probe(
     };
 
     let slab_bytes = SOAK_SLAB_BYTES;
-    let base_streaming_target =
-        (((base_budget.budget_bytes as f64) * 0.60) as u64 / slab_bytes).max(4) * slab_bytes;
-    let base_slab_count = (base_streaming_target / slab_bytes) as usize;
+    let (base_streaming_target, base_slab_count) =
+        compute_soak_warmup_slabs(base_budget.budget_bytes, slab_bytes);
     let (initial_target, _) = soak_surge_plan(base_budget.budget_bytes, base_budget.used_bytes);
 
     let upload_chunk = vec![0x5Au8; 64 * 1024];
@@ -6650,7 +6676,7 @@ fn run_m5_30min_soak_probe(
         &mut streaming_slabs,
         base_streaming_target,
         slab_bytes,
-        128,
+        base_slab_count,
         &upload_chunk,
         &recorder,
     ) {
@@ -6778,8 +6804,9 @@ fn run_m5_30min_soak_probe(
         tier: pressure_label(t0_actuators.pressure_level),
     });
 
+    let mut early_failure: Option<String> = None;
     let sub_ticks_per_interval = schedule.sub_ticks_per_interval();
-    for interval_idx in 1..=schedule.interval_count() {
+    'soak_loop: for interval_idx in 1..=schedule.interval_count() {
         let interval_start_sec = ((interval_idx - 1) as u64) * schedule.sample_interval_secs;
         let interval_end_sec = (interval_idx as u64) * schedule.sample_interval_secs;
         let (cycle_idx, phase) = schedule.phase_at_second(interval_start_sec);
@@ -6790,11 +6817,11 @@ fn run_m5_30min_soak_probe(
                     match ExternalVulkanPressure::open_best_hardware() {
                         Ok(ext) => external_pressure = Some(ext),
                         Err(err) => {
-                            eprintln!(
+                            early_failure = Some(format!(
                                 "Cycle {} ExternalVulkanPressure open failed: {err}",
                                 cycle_idx + 1
-                            );
-                            return ExitCode::FAILURE;
+                            ));
+                            break 'soak_loop;
                         }
                     }
                 }
@@ -6911,7 +6938,11 @@ fn run_m5_30min_soak_probe(
                 / slab_bytes)
                 .max(4)
                 * slab_bytes;
-            let max_step = if phase == SoakPhase::Recovery { 10 } else { 4 };
+            let max_step = if phase == SoakPhase::Recovery {
+                base_slab_count.div_ceil(4).max(10)
+            } else {
+                4
+            };
             if let Err(err) = sync_streaming_cache(
                 &mut engine,
                 &mut streaming_slabs,
@@ -6978,8 +7009,10 @@ fn run_m5_30min_soak_probe(
             reuse_cache_bytes: stats.reuse_pool_cached_bytes,
         };
         if let Err(err) = full_watchdog.record_sample(sample_rec, Some(&recorder)) {
-            eprintln!("Interval {interval_idx} full_watchdog failed: {err}");
-            return ExitCode::FAILURE;
+            early_failure = Some(format!(
+                "Interval {interval_idx} full_watchdog failed: {err}"
+            ));
+            break 'soak_loop;
         }
 
         let is_steady_recovered = ext_bytes == 0
@@ -6988,8 +7021,10 @@ fn run_m5_30min_soak_probe(
             && streaming_slabs.len() == base_slab_count;
         if is_steady_recovered {
             if let Err(err) = steady_watchdog.record_sample(sample_rec, Some(&recorder)) {
-                eprintln!("Interval {interval_idx} steady_watchdog failed: {err}");
-                return ExitCode::FAILURE;
+                early_failure = Some(format!(
+                    "Interval {interval_idx} steady_watchdog failed: {err}"
+                ));
+                break 'soak_loop;
             }
             if cycle_entered[cycle_idx]
                 && phase == SoakPhase::Recovery
@@ -7070,34 +7105,33 @@ fn run_m5_30min_soak_probe(
     drop(external_pressure);
 
     let recovery_cycles_completed = cycle_recovery_minute.iter().filter(|r| r.is_some()).count();
-    if recovery_cycles_completed != schedule.cycles as usize {
-        eprintln!(
-            "FAIL: 30-min soak completed {recovery_cycles_completed}/{} recovery cycles ({cycle_recovery_minute:?})",
+    let gate_result: Result<(), String> = if let Some(err) = early_failure {
+        Err(err)
+    } else if recovery_cycles_completed != schedule.cycles as usize {
+        Err(format!(
+            "30-min soak completed {recovery_cycles_completed}/{} recovery cycles ({cycle_recovery_minute:?})",
             schedule.cycles
-        );
-        return ExitCode::FAILURE;
-    }
-    if full_watchdog.alerts_emitted() != 0
+        ))
+    } else if full_watchdog.alerts_emitted() != 0
         || steady_watchdog.alerts_emitted() != 0
         || full_wd_status.verdict != WatchdogVerdict::Healthy
         || steady_wd_status.verdict != WatchdogVerdict::Healthy
     {
-        eprintln!(
-            "FAIL: 30-min soak triggered MemoryGrowthWatchdog (full={:?}/{}, steady={:?}/{})",
+        Err(format!(
+            "30-min soak triggered MemoryGrowthWatchdog (full={:?}/{}, steady={:?}/{})",
             full_wd_status.verdict,
             full_watchdog.alerts_emitted(),
             steady_wd_status.verdict,
             steady_watchdog.alerts_emitted(),
-        );
-        return ExitCode::FAILURE;
-    }
-    if steady_wd_status.slope_mib_per_min.abs() > 0.50 {
-        eprintln!(
-            "FAIL: steady-state OLS slope {:.4} MiB/min exceeds 0.50 MiB/min limit",
+        ))
+    } else if steady_wd_status.slope_mib_per_min.abs() > 0.50 {
+        Err(format!(
+            "steady-state OLS slope {:.4} MiB/min exceeds 0.50 MiB/min limit",
             steady_wd_status.slope_mib_per_min
-        );
-        return ExitCode::FAILURE;
-    }
+        ))
+    } else {
+        Ok(())
+    };
 
     let vk_info = vk_dev.adapter_info();
     let (d3d_budget_b, d3d_usage_b, _, _) = d3d_dev
@@ -7427,14 +7461,8 @@ fn run_m5_30min_soak_probe(
     full_json.push_str("  ]\n");
     full_json.push_str("}\n");
 
-    if let Some(parent) = out_path.parent() {
-        if let Err(err) = fs::create_dir_all(parent) {
-            eprintln!("Failed to create trace directory: {err}");
-            return ExitCode::FAILURE;
-        }
-    }
-    if let Err(err) = fs::write(&out_path, &full_json) {
-        eprintln!("Failed to write {}: {err}", out_path.display());
+    if let Err(err) = finalize_soak_30min_trace(&out_path, &full_json, gate_result) {
+        eprintln!("FAIL: {err} (trace saved to {})", out_path.display());
         return ExitCode::FAILURE;
     }
 
@@ -7557,5 +7585,46 @@ mod tests {
         }
         assert!(wd.status().slope_mib_per_min.abs() < 0.05);
         assert_eq!(wd.alerts_emitted(), 0);
+    }
+
+    #[test]
+    fn soak_warmup_slabs_scale_for_8gb_12gb_32gb_budgets() {
+        let (t8, s8) = compute_soak_warmup_slabs(8192 * MIB, SOAK_SLAB_BYTES);
+        assert_eq!(s8, 76);
+        assert_eq!(t8, 76 * SOAK_SLAB_BYTES);
+
+        let (t12, s12) = compute_soak_warmup_slabs(12288 * MIB, SOAK_SLAB_BYTES);
+        assert_eq!(s12, 115);
+        assert_eq!(t12, 115 * SOAK_SLAB_BYTES);
+
+        // 32 GB GPU must exceed the old 128-slab cap (307 * 64 MiB = 19,648 MiB).
+        let (t32, s32) = compute_soak_warmup_slabs(32768 * MIB, SOAK_SLAB_BYTES);
+        assert_eq!(s32, 307);
+        assert!(s32 > 128);
+        assert_eq!(t32, 307 * SOAK_SLAB_BYTES);
+
+        // Tiny budget still clamps cleanly to minimum 4 slabs (>= 1).
+        let (t0, s0) = compute_soak_warmup_slabs(0, SOAK_SLAB_BYTES);
+        assert_eq!(s0, 4);
+        assert_eq!(t0, 4 * SOAK_SLAB_BYTES);
+    }
+
+    #[test]
+    fn soak_trace_always_written_before_gate_error() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("rexs_soak_trace_fail_test_{}", std::process::id()));
+        let trace_path = temp_dir.join("failed-soak.json");
+        let payload = "{\"trace_id\":\"m5-30min-soak-hardware\",\"ok\":false}\n";
+
+        let res = finalize_soak_30min_trace(
+            &trace_path,
+            payload,
+            Err("simulated recovery gate failure".to_owned()),
+        );
+        assert!(res.is_err());
+        let written = fs::read_to_string(&trace_path).expect("trace must exist on disk");
+        assert_eq!(written, payload);
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

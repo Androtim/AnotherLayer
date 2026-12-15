@@ -2,12 +2,15 @@
 //! stateful runtime dispatch shims, RHI bootstrap bridge, and import coverage auditor.
 
 pub mod audio_apu;
+pub mod audio_wasapi;
 pub mod bvh_builder;
 pub mod evdev;
 pub mod fidelityfx;
 pub mod input;
+pub mod input_win32;
 pub mod resolver;
 pub mod runtime;
+pub mod sys_services;
 pub mod threading;
 pub mod vfs;
 pub mod video_bridge;
@@ -20,6 +23,11 @@ pub use audio_apu::{
     MixerVoicePcm, StereoPcmRingBuffer, XApuCommand, XApuConnectionHandle, XApuResult,
     XDspConnectionHandle, AUDIO_MIXER_CHANNELS, AUDIO_MIXER_SAMPLE_RATE_HZ,
     DEFAULT_MIXER_RING_FRAMES, SOFT_LIMITER_KNEE,
+};
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub use audio_wasapi::WasapiAudioSink;
+pub use audio_wasapi::{
+    open_default_audio_sink, AudioSink, CaptureAudioSink, WASAPI_CHANNELS, WASAPI_SAMPLE_RATE_HZ,
 };
 pub use bvh_builder::{
     compute_prebuild_sizes, BvhAccelKind, BvhBatchedBuildDesc, BvhBuildFlags, BvhBuilderHandle,
@@ -44,6 +52,7 @@ pub use input::{
     XINPUT_GAMEPAD_START, XINPUT_GAMEPAD_TRIGGER_THRESHOLD, XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y,
     XINPUT_MAX_SLOTS,
 };
+pub use input_win32::{Win32XInputPoller, XInputPollSummary};
 pub use resolver::{
     audit_imports, classify_import, resolve_import_symbol_name, resolve_ordinal_symbol,
     DllImportAudit, ImportAuditReport, ImportResolution,
@@ -55,14 +64,20 @@ pub use runtime::{
     XAsyncBlockId, XAsyncStatus, XMemAllocation, XMemTitleMemoryStatus, XSystemDeviceType,
     XSystemRuntimeInfo, XTaskQueueHandle,
 };
+pub use sys_services::{
+    MonotonicClock, StorageContainerHandle, StorageProviderHandle, SysServicesRuntime,
+    DEFAULT_LOCAL_USER_ID, WIN32_QPC_FREQUENCY_HZ,
+};
 pub use threading::{
     AsyncWorkerPool, ThreadingRuntime, INFINITE, TLS_OUT_OF_INDEXES, WAIT_FAILED, WAIT_OBJECT_0,
     WAIT_TIMEOUT,
 };
 pub use vfs::{SeekOrigin, VfsHandle, VfsMount, VfsRouter};
 pub use video_bridge::{
-    BinkFrameBuffersInfo, BinkHandle, BinkOpenOptions, BinkPlatformInfo, BinkSessionSnapshot,
-    VideoBridgeRuntime,
+    bt709_studio_yuv_to_rgba8, decode_nv12_bt709_to_rgba8, decode_yuv420p_bt709_to_rgba8,
+    encode_rgba8_to_nv12_bt709, BinkFrameBuffersInfo, BinkHandle, BinkOpenOptions,
+    BinkPlatformInfo, BinkSessionSnapshot, DecodedRgba8Frame, Nv12Frame, VideoBridgeRuntime,
+    Yuv420pFrame,
 };
 pub use window::{
     CreateWindowDesc, WindowMessage, WindowRuntime, WindowState, CW_USEDEFAULT, PM_NOREMOVE,
@@ -879,5 +894,267 @@ mod tests {
         assert_eq!(destroy_out.value, HleCallValue::Bool(true));
         assert_eq!(ctx.lock().unwrap().window.active_window_count(), 0);
         assert_eq!(rec.snapshot(32).rows_lost, 0);
+    }
+
+    #[test]
+    fn hle_dispatch_shared_timers_semaphores_and_sandboxed_storage() {
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+        use std::time::Duration;
+
+        let rec = test_recorder();
+        let ctx = Arc::new(Mutex::new(
+            HleRuntimeContext::new(HleRuntimeConfig::default()).expect("ctx"),
+        ));
+
+        let sandbox =
+            std::env::temp_dir().join(format!("rexs_hle_dispatch_storage_{}", std::process::id()));
+        std::fs::create_dir_all(&sandbox).expect("create sandbox dir");
+        ctx.lock()
+            .unwrap()
+            .sys_services
+            .set_storage_root(&sandbox)
+            .expect("set storage root");
+
+        // 1) Timers via HleDispatchTable::dispatch_shared
+        let freq = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "KERNEL32.dll",
+            "QueryPerformanceFrequency",
+            HleCallArgs::None,
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(freq.value, HleCallValue::U64(WIN32_QPC_FREQUENCY_HZ));
+
+        let q0 = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "KERNEL32.dll",
+            "QueryPerformanceCounter",
+            HleCallArgs::None,
+            &rec,
+        )
+        .unwrap();
+        let t0 = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "KERNEL32.dll",
+            "GetTickCount64",
+            HleCallArgs::None,
+            &rec,
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(12));
+        let q1 = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "KERNEL32.dll",
+            "QueryPerformanceCounter",
+            HleCallArgs::None,
+            &rec,
+        )
+        .unwrap();
+        let t1 = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "KERNEL32.dll",
+            "GetTickCount64",
+            HleCallArgs::None,
+            &rec,
+        )
+        .unwrap();
+        if let (
+            HleCallValue::U64(v0),
+            HleCallValue::U64(v1),
+            HleCallValue::U64(ms0),
+            HleCallValue::U64(ms1),
+        ) = (q0.value, q1.value, t0.value, t1.value)
+        {
+            assert!(v1 > v0);
+            assert!(ms1 >= ms0 + 5);
+        } else {
+            panic!("expected U64 timer outputs");
+        }
+
+        // 2) Multi-thread CreateSemaphoreW / WaitForSingleObject / ReleaseSemaphore / CloseHandle
+        let HleCallValue::U64(sem) = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "KERNEL32.dll",
+            "CreateSemaphoreW",
+            HleCallArgs::CreateSemaphore {
+                initial_count: 0,
+                maximum_count: 2,
+            },
+            &rec,
+        )
+        .unwrap()
+        .value
+        else {
+            panic!("expected semaphore handle");
+        };
+
+        let ctx_worker = Arc::clone(&ctx);
+        let rec_worker = rec.clone();
+        let waiter = thread::spawn(move || {
+            let out = HleDispatchTable::dispatch_shared(
+                &ctx_worker,
+                None,
+                "KERNEL32.dll",
+                "WaitForSingleObject",
+                HleCallArgs::WaitSingle {
+                    handle: sem,
+                    timeout_ms: 2_000,
+                },
+                &rec_worker,
+            )
+            .unwrap();
+            assert_eq!(out.value, HleCallValue::U32(WAIT_OBJECT_0));
+        });
+
+        thread::sleep(Duration::from_millis(10));
+        let rel = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "KERNEL32.dll",
+            "ReleaseSemaphore",
+            HleCallArgs::ReleaseSemaphore {
+                handle: sem,
+                release_count: 1,
+            },
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(rel.value, HleCallValue::I32(0));
+        waiter.join().expect("waiter join");
+
+        let closed = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "KERNEL32.dll",
+            "CloseHandle",
+            HleCallArgs::Handle(sem),
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(closed.value, HleCallValue::Bool(true));
+
+        // 3) User ID + sandboxed persistent storage via dispatch_shared
+        let HleCallValue::U64(uid) = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "xgameruntime.dll",
+            "XUserGetId",
+            HleCallArgs::None,
+            &rec,
+        )
+        .unwrap()
+        .value
+        else {
+            panic!("expected user id");
+        };
+        assert_eq!(uid, DEFAULT_LOCAL_USER_ID);
+
+        let HleCallValue::StorageProvider(prov) = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "xgameruntime.dll",
+            "XGameSaveInitializeProvider",
+            HleCallArgs::StorageInitProvider {
+                user_id: uid,
+                scid: "scid-demo-01".to_owned(),
+            },
+            &rec,
+        )
+        .unwrap()
+        .value
+        else {
+            panic!("expected provider handle");
+        };
+        let HleCallValue::StorageContainer(cont) = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "xgameruntime.dll",
+            "XGameSaveCreateContainer",
+            HleCallArgs::StorageCreateContainer {
+                provider: prov,
+                name: "slot-a".to_owned(),
+            },
+            &rec,
+        )
+        .unwrap()
+        .value
+        else {
+            panic!("expected container handle");
+        };
+
+        let bytes = b"rexs-storage-check".to_vec();
+        let wr = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "xgameruntime.dll",
+            "XGameSaveWriteBlobData",
+            HleCallArgs::StorageWriteBlob {
+                container: cont,
+                blob_name: "state.dat".to_owned(),
+                data: bytes.clone(),
+            },
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(wr.value, HleCallValue::U64(bytes.len() as u64));
+
+        let rd = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "xgameruntime.dll",
+            "XGameSaveReadBlobData",
+            HleCallArgs::StorageReadBlob {
+                container: cont,
+                blob_name: "state.dat".to_owned(),
+            },
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(rd.value, HleCallValue::Bytes(bytes));
+
+        // Traversal escape must error cleanly
+        assert!(HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "xgameruntime.dll",
+            "XGameSaveWriteBlobData",
+            HleCallArgs::StorageWriteBlob {
+                container: cont,
+                blob_name: "../escape.dat".to_owned(),
+                data: vec![1, 2, 3],
+            },
+            &rec,
+        )
+        .is_err());
+
+        HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "xgameruntime.dll",
+            "XGameSaveCloseContainer",
+            HleCallArgs::StorageContainerHandle(cont),
+            &rec,
+        )
+        .unwrap();
+        HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "xgameruntime.dll",
+            "XGameSaveCloseProvider",
+            HleCallArgs::StorageProviderHandle(prov),
+            &rec,
+        )
+        .unwrap();
+
+        assert_eq!(rec.snapshot(32).rows_lost, 0);
+        let _ = std::fs::remove_dir_all(&sandbox);
     }
 }

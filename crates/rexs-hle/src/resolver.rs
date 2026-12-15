@@ -159,6 +159,7 @@ fn classify_known_symbol(module_stem: &str, name: &str) -> Option<ImportResoluti
             | "TlsSetValue"
             | "QueryPerformanceCounter"
             | "QueryPerformanceFrequency"
+            | "GetTickCount64"
             | "CreateFileW"
             | "CreateFileA"
             | "ReadFile"
@@ -173,7 +174,9 @@ fn classify_known_symbol(module_stem: &str, name: &str) -> Option<ImportResoluti
             | "ReleaseSRWLockExclusive"
             | "CreateEventW"
             | "SetEvent"
-            | "ResetEvent" => return Some(ImportResolution::HleImplemented),
+            | "ResetEvent"
+            | "CreateSemaphoreW"
+            | "ReleaseSemaphore" => return Some(ImportResolution::HleImplemented),
             "SetProcessDPIAware" | "SetProcessDpiAwarenessContext" => {
                 return Some(ImportResolution::HleStubbed)
             }
@@ -391,7 +394,15 @@ fn classify_known_symbol(module_stem: &str, name: &str) -> Option<ImportResoluti
         | "XTaskQueueSubmitDelayedCallback"
         | "XTaskQueueTerminate"
         | "XTaskQueueGetCurrentProcessTaskQueue"
-        | "XTaskQueueSetCurrentProcessTaskQueue" => Some(ImportResolution::HleImplemented),
+        | "XTaskQueueSetCurrentProcessTaskQueue"
+        | "XUserGetId"
+        | "XGameSaveInitializeProvider"
+        | "XGameSaveCreateContainer"
+        | "XGameSaveWriteBlobData"
+        | "XGameSaveReadBlobData"
+        | "XGameSaveDeleteBlob"
+        | "XGameSaveCloseContainer"
+        | "XGameSaveCloseProvider" => Some(ImportResolution::HleImplemented),
         _ => None,
     }
 }

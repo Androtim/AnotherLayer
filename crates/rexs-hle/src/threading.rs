@@ -73,9 +73,22 @@ struct ThreadState {
     cv: Condvar,
 }
 
+#[derive(Debug)]
+struct SemaphoreInner {
+    count: i32,
+    max_count: i32,
+}
+
+#[derive(Debug)]
+struct SemaphoreState {
+    inner: Mutex<SemaphoreInner>,
+    cv: Condvar,
+}
+
 #[derive(Debug, Clone)]
 enum SyncObject {
     Event(Arc<EventState>),
+    Semaphore(Arc<SemaphoreState>),
     Thread(Arc<ThreadState>),
 }
 
@@ -353,6 +366,103 @@ impl ThreadingRuntime {
         ok
     }
 
+    /// `CreateSemaphoreW` shim returning an opaque handle.
+    pub fn create_semaphore(
+        &self,
+        initial_count: i32,
+        maximum_count: i32,
+        recorder: &FlightRecorder,
+    ) -> Result<u64, RexsError> {
+        if maximum_count <= 0 || initial_count < 0 || initial_count > maximum_count {
+            return Err(RexsError::invalid_input(
+                "hle::threading",
+                format!(
+                    "CreateSemaphoreW invalid counts initial={initial_count} max={maximum_count}"
+                ),
+            ));
+        }
+        let id = self.next_handle.fetch_add(1, Ordering::Relaxed);
+        let sem = Arc::new(SemaphoreState {
+            inner: Mutex::new(SemaphoreInner {
+                count: initial_count,
+                max_count: maximum_count,
+            }),
+            cv: Condvar::new(),
+        });
+        self.sync_objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, SyncObject::Semaphore(sem));
+        recorder.record_hle_call(
+            "KERNEL32.dll",
+            "CreateSemaphoreW",
+            HleCallDisposition::Handled,
+        );
+        Ok(id)
+    }
+
+    /// `ReleaseSemaphore` shim incrementing count up to `maximum_count` and returning
+    /// the previous count.
+    pub fn release_semaphore(
+        &self,
+        handle: u64,
+        release_count: i32,
+        recorder: &FlightRecorder,
+    ) -> Result<i32, RexsError> {
+        if release_count <= 0 {
+            return Err(RexsError::invalid_input(
+                "hle::threading",
+                format!("ReleaseSemaphore requires release_count > 0, got {release_count}"),
+            ));
+        }
+        let obj = self
+            .sync_objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&handle)
+            .cloned();
+        let Some(SyncObject::Semaphore(sem)) = obj else {
+            return Err(RexsError::invalid_input(
+                "hle::threading",
+                format!("ReleaseSemaphore: invalid semaphore handle 0x{handle:x}"),
+            ));
+        };
+        let prev = {
+            let mut g = sem
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(next) = g.count.checked_add(release_count) else {
+                return Err(RexsError::invalid_input(
+                    "hle::threading",
+                    "ReleaseSemaphore count overflow",
+                ));
+            };
+            if next > g.max_count {
+                return Err(RexsError::invalid_input(
+                    "hle::threading",
+                    format!(
+                        "ReleaseSemaphore count {next} exceeds max_count {}",
+                        g.max_count
+                    ),
+                ));
+            }
+            let prev = g.count;
+            g.count = next;
+            for _ in 0..release_count {
+                sem.cv.notify_one();
+            }
+            prev
+        };
+        self.notify_any_signal();
+        recorder.record_hle_call(
+            "KERNEL32.dll",
+            "ReleaseSemaphore",
+            HleCallDisposition::Handled,
+        );
+        Ok(prev)
+    }
+
     /// Spawns a real OS thread (`CreateThread` shim), returning `(thread_handle, win_tid)`.
     pub fn spawn_thread(
         self: &Arc<Self>,
@@ -444,6 +554,18 @@ impl ThreadingRuntime {
                     if !g.manual_reset {
                         g.signaled = false;
                     }
+                    true
+                } else {
+                    false
+                }
+            }
+            SyncObject::Semaphore(sem) => {
+                let mut g = sem
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if g.count > 0 {
+                    g.count -= 1;
                     true
                 } else {
                     false
@@ -731,6 +853,41 @@ fn wait_single_obj(obj: &SyncObject, timeout_ms: u32) -> u32 {
             if !g.manual_reset {
                 g.signaled = false;
             }
+            WAIT_OBJECT_0
+        }
+        SyncObject::Semaphore(sem) => {
+            let mut g = sem
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while g.count <= 0 {
+                if timeout_ms == 0 {
+                    return WAIT_TIMEOUT;
+                }
+                match deadline {
+                    None => {
+                        g = sem
+                            .cv
+                            .wait(g)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    Some(dl) => {
+                        let rem = dl.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            return WAIT_TIMEOUT;
+                        }
+                        let (next_g, tr) = sem
+                            .cv
+                            .wait_timeout(g, rem)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        g = next_g;
+                        if tr.timed_out() && g.count <= 0 {
+                            return WAIT_TIMEOUT;
+                        }
+                    }
+                }
+            }
+            g.count -= 1;
             WAIT_OBJECT_0
         }
         SyncObject::Thread(th) => {

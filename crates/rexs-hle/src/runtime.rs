@@ -22,6 +22,7 @@ use crate::input::{
     GameInputReading, InputRuntime, XInputCapabilities, XInputState, XInputVibration,
 };
 use crate::resolver::{classify_import, resolve_import_symbol_name, ImportResolution};
+use crate::sys_services::{StorageContainerHandle, StorageProviderHandle, SysServicesRuntime};
 use crate::threading::{AsyncWorkerPool, ThreadingRuntime, INFINITE};
 use crate::vfs::{SeekOrigin, VfsHandle, VfsRouter};
 use crate::video_bridge::{
@@ -214,7 +215,6 @@ pub struct HleRuntimeContext {
     next_va: u64,
     allocations: BTreeMap<u64, XMemAllocation>,
     allocated_bytes: u64,
-    qpc_ticks: u64,
     next_handle_id: Arc<AtomicU64>,
     task_queues: BTreeMap<XTaskQueueHandle, XTaskQueueState>,
     async_blocks: Arc<Mutex<BTreeMap<XAsyncBlockId, SharedAsyncBlock>>>,
@@ -233,6 +233,7 @@ pub struct HleRuntimeContext {
     pub video_bridge: VideoBridgeRuntime,
     pub input: Arc<InputRuntime>,
     pub window: Arc<WindowRuntime>,
+    pub sys_services: Arc<SysServicesRuntime>,
 }
 
 impl HleRuntimeContext {
@@ -245,13 +246,16 @@ impl HleRuntimeContext {
         let async_pool = Arc::new(AsyncWorkerPool::new(4));
         let input = Arc::new(InputRuntime::new());
         let window = Arc::new(WindowRuntime::new());
+        let sys_services = Arc::new(SysServicesRuntime::new(
+            Arc::clone(&next_handle_id),
+            Arc::clone(&threading),
+        ));
         Ok(Self {
             config,
             vram_ctrl,
             next_va: 0x0000_0100_0000_0000,
             allocations: BTreeMap::new(),
             allocated_bytes: 0,
-            qpc_ticks: 10_000_000,
             next_handle_id,
             task_queues: BTreeMap::new(),
             async_blocks: Arc::new(Mutex::new(BTreeMap::new())),
@@ -270,6 +274,7 @@ impl HleRuntimeContext {
             video_bridge: VideoBridgeRuntime::new(),
             input,
             window,
+            sys_services,
         })
     }
 
@@ -305,6 +310,12 @@ impl HleRuntimeContext {
     #[must_use]
     pub fn window_handle(&self) -> Arc<WindowRuntime> {
         Arc::clone(&self.window)
+    }
+
+    /// Returns a cloned `Arc` to the `SysServicesRuntime`.
+    #[must_use]
+    pub fn sys_services_handle(&self) -> Arc<SysServicesRuntime> {
+        Arc::clone(&self.sys_services)
     }
 
     // ---- XMem Shims ----
@@ -400,7 +411,7 @@ impl HleRuntimeContext {
                 used_bytes: self.allocated_bytes,
                 budget_bytes: self.config.fallback_host_budget_bytes,
                 external_process_bytes: 0,
-                timestamp_ns: self.qpc_ticks,
+                timestamp_ns: self.sys_services.query_performance_counter(recorder) * 100,
             },
         };
         let total_used = budget_snap.used_bytes.saturating_add(self.allocated_bytes);
@@ -1282,14 +1293,16 @@ impl HleRuntimeContext {
         self.threading.close_handle(handle, recorder)
     }
 
-    pub fn win32_query_performance_counter(&mut self, recorder: &FlightRecorder) -> u64 {
-        self.qpc_ticks = self.qpc_ticks.saturating_add(1_000);
-        recorder.record_hle_call(
-            "KERNEL32.dll",
-            "QueryPerformanceCounter",
-            HleCallDisposition::Handled,
-        );
-        self.qpc_ticks
+    pub fn win32_query_performance_counter(&self, recorder: &FlightRecorder) -> u64 {
+        self.sys_services.query_performance_counter(recorder)
+    }
+
+    pub fn win32_query_performance_frequency(&self, recorder: &FlightRecorder) -> u64 {
+        self.sys_services.query_performance_frequency(recorder)
+    }
+
+    pub fn win32_get_tick_count64(&self, recorder: &FlightRecorder) -> u64 {
+        self.sys_services.get_tick_count64(recorder)
     }
 
     #[must_use]
@@ -1477,6 +1490,33 @@ pub enum HleCallArgs {
         width: u32,
         height: u32,
     },
+    CreateSemaphore {
+        initial_count: i32,
+        maximum_count: i32,
+    },
+    ReleaseSemaphore {
+        handle: u64,
+        release_count: i32,
+    },
+    StorageInitProvider {
+        user_id: u64,
+        scid: String,
+    },
+    StorageCreateContainer {
+        provider: StorageProviderHandle,
+        name: String,
+    },
+    StorageWriteBlob {
+        container: StorageContainerHandle,
+        blob_name: String,
+        data: Vec<u8>,
+    },
+    StorageReadBlob {
+        container: StorageContainerHandle,
+        blob_name: String,
+    },
+    StorageContainerHandle(StorageContainerHandle),
+    StorageProviderHandle(StorageProviderHandle),
 }
 
 /// Typed return value emitted by `HleDispatchTable::dispatch`.
@@ -1522,6 +1562,9 @@ pub enum HleCallValue {
     XInputCapabilitiesResult(Result<XInputCapabilities, u32>),
     GameInputReadingResult(Result<GameInputReading, u32>),
     WindowMessage(Option<WindowMessage>),
+    I32(i32),
+    StorageProvider(StorageProviderHandle),
+    StorageContainer(StorageContainerHandle),
 }
 
 /// Outcome returned by `HleDispatchTable::dispatch`.
@@ -2091,10 +2134,21 @@ impl HleDispatchTable {
                     value: HleCallValue::Bool(ok),
                 })
             }
-            "QueryPerformanceCounter" => Ok(HleCallOutcome {
-                disposition: HleCallDisposition::Handled,
-                value: HleCallValue::U64(ctx.win32_query_performance_counter(recorder)),
-            }),
+            "QueryPerformanceCounter"
+            | "QueryPerformanceFrequency"
+            | "GetTickCount64"
+            | "CreateSemaphoreW"
+            | "ReleaseSemaphore"
+            | "XUserGetId"
+            | "XGameSaveInitializeProvider"
+            | "XGameSaveCreateContainer"
+            | "XGameSaveWriteBlobData"
+            | "XGameSaveReadBlobData"
+            | "XGameSaveDeleteBlob"
+            | "XGameSaveCloseContainer"
+            | "XGameSaveCloseProvider" => {
+                dispatch_sys_services_symbol(&ctx.sys_services, symbol, args, recorder)
+            }
             "GetRaytracingAccelerationStructurePrebuildInfo" => {
                 let HleCallArgs::BvhPrebuild { handle, inputs } = args else {
                     return Err(RexsError::invalid_input(
@@ -2708,6 +2762,26 @@ impl HleDispatchTable {
                 };
                 dispatch_window_symbol(&window, symbol, args, recorder)
             }
+            "QueryPerformanceCounter"
+            | "QueryPerformanceFrequency"
+            | "GetTickCount64"
+            | "CreateSemaphoreW"
+            | "ReleaseSemaphore"
+            | "XUserGetId"
+            | "XGameSaveInitializeProvider"
+            | "XGameSaveCreateContainer"
+            | "XGameSaveWriteBlobData"
+            | "XGameSaveReadBlobData"
+            | "XGameSaveDeleteBlob"
+            | "XGameSaveCloseContainer"
+            | "XGameSaveCloseProvider" => {
+                let sys = {
+                    ctx.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .sys_services_handle()
+                };
+                dispatch_sys_services_symbol(&sys, symbol, args, recorder)
+            }
             "XAsyncWait" => {
                 let HleCallArgs::AsyncWait {
                     async_id,
@@ -2877,6 +2951,170 @@ fn dispatch_input_symbol(
                 value: HleCallValue::GameInputReadingResult(
                     input.game_input_get_current_reading(user_index, recorder),
                 ),
+            })
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn dispatch_sys_services_symbol(
+    sys: &SysServicesRuntime,
+    symbol: &str,
+    args: HleCallArgs,
+    recorder: &FlightRecorder,
+) -> Result<HleCallOutcome, RexsError> {
+    match symbol {
+        "QueryPerformanceCounter" => Ok(HleCallOutcome {
+            disposition: HleCallDisposition::Handled,
+            value: HleCallValue::U64(sys.query_performance_counter(recorder)),
+        }),
+        "QueryPerformanceFrequency" => Ok(HleCallOutcome {
+            disposition: HleCallDisposition::Handled,
+            value: HleCallValue::U64(sys.query_performance_frequency(recorder)),
+        }),
+        "GetTickCount64" => Ok(HleCallOutcome {
+            disposition: HleCallDisposition::Handled,
+            value: HleCallValue::U64(sys.get_tick_count64(recorder)),
+        }),
+        "CreateSemaphoreW" => {
+            let (initial_count, maximum_count) = match args {
+                HleCallArgs::CreateSemaphore {
+                    initial_count,
+                    maximum_count,
+                } => (initial_count, maximum_count),
+                _ => (0, 1),
+            };
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::U64(sys.create_semaphore(
+                    initial_count,
+                    maximum_count,
+                    recorder,
+                )?),
+            })
+        }
+        "ReleaseSemaphore" => {
+            let HleCallArgs::ReleaseSemaphore {
+                handle,
+                release_count,
+            } = args
+            else {
+                return Err(RexsError::invalid_input(
+                    "hle::dispatch",
+                    "ReleaseSemaphore requires HleCallArgs::ReleaseSemaphore",
+                ));
+            };
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::I32(sys.release_semaphore(handle, release_count, recorder)?),
+            })
+        }
+        "XUserGetId" => Ok(HleCallOutcome {
+            disposition: HleCallDisposition::Handled,
+            value: HleCallValue::U64(sys.xuser_get_id(recorder)),
+        }),
+        "XGameSaveInitializeProvider" => {
+            let HleCallArgs::StorageInitProvider { user_id, scid } = args else {
+                return Err(RexsError::invalid_input(
+                    "hle::dispatch",
+                    "XGameSaveInitializeProvider requires HleCallArgs::StorageInitProvider",
+                ));
+            };
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::StorageProvider(
+                    sys.initialize_storage_provider(user_id, &scid, recorder)?,
+                ),
+            })
+        }
+        "XGameSaveCreateContainer" => {
+            let HleCallArgs::StorageCreateContainer { provider, name } = args else {
+                return Err(RexsError::invalid_input(
+                    "hle::dispatch",
+                    "XGameSaveCreateContainer requires HleCallArgs::StorageCreateContainer",
+                ));
+            };
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::StorageContainer(
+                    sys.create_container(provider, &name, recorder)?,
+                ),
+            })
+        }
+        "XGameSaveWriteBlobData" => {
+            let HleCallArgs::StorageWriteBlob {
+                container,
+                blob_name,
+                data,
+            } = args
+            else {
+                return Err(RexsError::invalid_input(
+                    "hle::dispatch",
+                    "XGameSaveWriteBlobData requires HleCallArgs::StorageWriteBlob",
+                ));
+            };
+            let written = sys.write_blob(container, &blob_name, &data, recorder)?;
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::U64(written as u64),
+            })
+        }
+        "XGameSaveReadBlobData" => {
+            let HleCallArgs::StorageReadBlob {
+                container,
+                blob_name,
+            } = args
+            else {
+                return Err(RexsError::invalid_input(
+                    "hle::dispatch",
+                    "XGameSaveReadBlobData requires HleCallArgs::StorageReadBlob",
+                ));
+            };
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::Bytes(sys.read_blob(container, &blob_name, recorder)?),
+            })
+        }
+        "XGameSaveDeleteBlob" => {
+            let HleCallArgs::StorageReadBlob {
+                container,
+                blob_name,
+            } = args
+            else {
+                return Err(RexsError::invalid_input(
+                    "hle::dispatch",
+                    "XGameSaveDeleteBlob requires HleCallArgs::StorageReadBlob",
+                ));
+            };
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::Bool(sys.delete_blob(container, &blob_name, recorder)?),
+            })
+        }
+        "XGameSaveCloseContainer" => {
+            let HleCallArgs::StorageContainerHandle(container) = args else {
+                return Err(RexsError::invalid_input(
+                    "hle::dispatch",
+                    "XGameSaveCloseContainer requires HleCallArgs::StorageContainerHandle",
+                ));
+            };
+            sys.close_container(container, recorder)?;
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::Unit,
+            })
+        }
+        "XGameSaveCloseProvider" => {
+            let HleCallArgs::StorageProviderHandle(provider) = args else {
+                return Err(RexsError::invalid_input(
+                    "hle::dispatch",
+                    "XGameSaveCloseProvider requires HleCallArgs::StorageProviderHandle",
+                ));
+            };
+            sys.close_provider(provider, recorder)?;
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::Unit,
             })
         }
         _ => unreachable!(),

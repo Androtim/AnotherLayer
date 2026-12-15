@@ -30,6 +30,7 @@
 - [Entry #13 — 2026-12-15: Stage 6 Multi-Pass Render Graph, 2-Pass Shadow Mapping & GPU Indirect Draws (`M5`, Block F)](#entry-13--2026-12-15-stage-6-multi-pass-render-graph-2-pass-shadow-mapping--gpu-indirect-draws-m5-block-f)
 - [Entry #14 — 2026-12-15: Stage 5/6 Dynamic PSO Cache, Descriptor Pool Ring, 120-Frame Blend/Depth Matrix, `GameInput#1` / Window Shims & Parallel Test Race Fix (`M4`/`M5`, Block G)](#entry-14--2026-12-15-stage-56-dynamic-pso-cache-descriptor-pool-ring-120-frame-blenddepth-matrix-gameinput1--window-shims--parallel-test-race-fix-m4m5-block-g)
 - [Entry #15 — 2026-12-15: Stage 6 (`M5`) Complete — Binary PM4 Command-Packet Decoder, 128 B + BDA Root-Argument Spilling & GPU Indirect-Draw Safety Pre-Clamping (`M5`, Block H)](#entry-15--2026-12-15-stage-6-m5-complete--binary-pm4-command-packet-decoder-128-b--bda-root-argument-spilling--gpu-indirect-draw-safety-pre-clamping-m5-block-h)
+- [Entry #16 — 2026-12-15: Stage 5 (`M4`) Core Backends — `WASAPI` Live Audio Sink, Win32 `XInput` Poller, Studio BT.709 `NV12`/`YUV420p` Decoder, Kernel Sync/Timers, Sandboxed Storage & `32 GB` Soak Warmup Fix (`M4-G1`/`M4-G2`, Block I)](#entry-16--2026-12-15-stage-5-m4-core-backends--wasapi-live-audio-sink-win32-xinput-poller-studio-bt709-nv12yuv420p-decoder-kernel-synctimers-sandboxed-storage--32-gb-soak-warmup-fix-m4-g1m4-g2-block-i)
 - [Specifications, Citations & Credits](#specifications-citations--credits)
 
 ---
@@ -1031,6 +1032,71 @@ In **Block H**, we closed out **Stage 6 (`M5`)** (`5` of `10` roadmap stages now
 | **GPU Indirect-Draw Safety Pre-Clamp** | `3` raw draws → **`1` hostile draw clamped** (`0xFFFF_FFFF` / `500,000` → `0`) + **`2` valid draws passed** · **`0` GPU hangs / TDRs** |
 | **Live 3D Frame (`1280×720` `D32_SFLOAT`)** | **`SSIM = 0.999907`** · `max_channel_diff = 1` · **`0` depth inversions** · fragment shader read BDA-spilled RGBA tint `[1.0, 0.92, 0.98, 1.0]` |
 | **Execution & Lossless Telemetry** | **`261 µs` GPU** · `2 × 1,843,200 B` `HOST_CACHED` chunks (`0` cap hits) · `61,440 B` saved (`4 KiB` pool) · **`rows_lost = 0`** (`progress/traces/m5-pm4-live-hardware.json`) [10] |
+
+---
+
+## Entry #16 — 2026-12-15: Stage 5 (`M4`) Core Backends — `WASAPI` Live Audio Sink, Win32 `XInput` Poller, Studio BT.709 `NV12`/`YUV420p` Decoder, Kernel Sync/Timers, Sandboxed Storage & `32 GB` Soak Warmup Fix (`M4-G1`/`M4-G2`, Block I)
+
+### Why We Built This
+With Stage 6 (`M5`) GPU command translation complete, Stage 5 (`M4`) needed its live OS-facing backends connected with **zero external crate dependencies**: real Windows audio output from our `48 kHz` mixer, physical Windows `XInput` controller polling, pixel-accurate `NV12`/`YUV420p` → `RGBA8` video decoding, real multi-thread kernel waitables and monotonic wall-clock timers, and strictly jailed persistent user storage. At the same time, testers running `32 GB` GPUs uncovered a subtle `128`-slab (`8 GiB`) warmup cap in `--m5-30min-soak` plus missing JSON diagnostics on failed gate exits—so we fixed both in `rexs-gpu-probe`.
+
+### 16.1 Stage 5 (`M4`) Core Backends & `32 GB` Soak Fix
+
+1. **Cross-Platform `AudioSink` & Windows `WASAPI` Shared-Mode `48 kHz` Output (`crates/rexs-hle/src/audio_wasapi.rs` + `audio_apu.rs`):**
+   - Defined `AudioSink` (`sample_rate_hz`, `channels`, `write_stereo_f32`, `underrun_count`, `frames_written`) backed by deterministic `CaptureAudioSink` on Linux/CI and `WasapiAudioSink` on `x86_64` Windows via pure-Rust COM vtable FFI against dynamically loaded `ole32.dll` (`CoInitializeEx` → `CoCreateInstance(CLSID_MMDeviceEnumerator)` → `GetDefaultAudioEndpoint` → `IAudioClient::Initialize` shared-mode `48 kHz` stereo IEEE `f32` with `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM` → `IAudioRenderClient::GetBuffer`/`ReleaseBuffer`), falling back gracefully via `open_default_audio_sink()` when headless CI has no audio endpoint.
+   - Connected `AudioMixerEngine::pump_to_sink` directly to `AudioSink`, verified pumping `1,920` `48 kHz` stereo frames (`1 kHz` tone) with **`0` underruns**, exact Parseval RMS, and `rows_lost == 0`.
+2. **Physical Windows `XInput` Controller Poller (`crates/rexs-hle/src/input_win32.rs`):**
+   - Implemented `Win32XInputPoller` with dynamic `LoadLibraryW("xinput1_4.dll")` → `"xinput9_1_0.dll"` fallback (zero link-time imports, safe no-op stub on Linux) polling slots `0..4` into `InputRuntime` (`set_connected` + `push_input`) and forwarding changed `XInputSetState` rumble motor speeds.
+3. **Studio-Range BT.709 `NV12` / `YUV420p` → `RGBA8` Video Decoder (`crates/rexs-hle/src/video_bridge.rs`):**
+   - Upgraded `VideoBridgeRuntime` with exact 16-bit fixed-point studio-range BT.709 (`Y ∈ [16, 235]`, `Cb/Cr ∈ [16, 240]`) `NV12` and `YUV420p` decoding with strict `[0, 255]` clamping, arbitrary row-stride support, a PTS-ordered presentation queue (`submit_nv12_frame`, `submit_yuv420p_frame`, `pop_ready_frame`), and `rexs_core::sha256_hex` verification across synthetic 8-bar SMPTE color bars and gradients (`max_channel_diff <= 2` across `4:2:0` subsampling, `rows_lost == 0`).
+4. **Monotonic Timers, Kernel Waitables & Sandboxed Storage (`crates/rexs-hle/src/sys_services.rs` + `threading.rs`):**
+   - Replaced synthetic tick stepping with `MonotonicClock` (`10 MHz` `QueryPerformanceFrequency`/`QueryPerformanceCounter` + `GetTickCount64` anchored to `std::time::Instant`), added `CreateSemaphoreW`/`ReleaseSemaphore` to `ThreadingRuntime` alongside `CreateEventW`/`SetEvent`/`ResetEvent`/`WaitForSingleObject`/`CloseHandle` (`Mutex` + `Condvar`, `WAIT_OBJECT_0` / `WAIT_TIMEOUT` / `WAIT_FAILED`), and implemented `XUserGetId` plus strictly jailed `XGameSave*` container storage blocking all `..`, separator, drive-letter, UNC, and symlink escapes—all wired into `HleDispatchTable::dispatch` & `dispatch_shared`.
+5. **32 GB+ GPU Soak Warmup Cap & Always-Write-Trace Fix (`crates/rexs-rhi/src/bin/rexs-gpu-probe.rs`):**
+   - Replaced the hardcoded `128`-slab warmup cap in `run_m5_30min_soak_probe` with dynamic `compute_soak_warmup_slabs(budget_bytes, 64 MiB)` (`8 GiB → 76 slabs`, `12 GiB → 115 slabs`, `32 GiB → 307 slabs = 19,648 MiB`), scaled `Recovery` step speed (`base_slab_count.div_ceil(4).max(10)`), and routed `--out` trace writing through `finalize_soak_30min_trace` so diagnostic JSON is **always** written to disk before returning any gate error.
+
+<svg viewBox="0 0 820 220" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Stage 5 M4 Core Backends and 32 GB Soak Warmup Architecture">
+  <rect x="0" y="0" width="820" height="220" rx="8" fill="#fff" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="18" y="22" font-family="sans-serif" font-size="12" font-weight="700" fill="#0f172a">Stage 5 (M4-G1 &amp; M4-G2 Pass): Live OS Audio, Win32 XInput, BT.709 Video, Kernel Sync/Storage &amp; 32 GB Soak Fix</text>
+  <rect x="18" y="38" width="186" height="96" rx="5" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.3"/>
+  <text x="111" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#1e3a8a">1. AudioSink + WASAPI</text>
+  <text x="111" y="72" text-anchor="middle" font-family="monospace" font-size="9" fill="#1e40af">AudioMixerEngine 48 kHz</text>
+  <text x="111" y="86" text-anchor="middle" font-family="monospace" font-size="9" fill="#1e40af">ole32 COM vtable FFI</text>
+  <text x="111" y="100" text-anchor="middle" font-family="monospace" font-size="9" fill="#1e40af">CaptureAudioSink fallback</text>
+  <text x="111" y="114" text-anchor="middle" font-family="monospace" font-size="9" fill="#2563eb">1,920 frames, 0 underruns</text>
+  <rect x="218" y="38" width="186" height="96" rx="5" fill="#fff7ed" stroke="#ea580c" stroke-width="1.3"/>
+  <text x="311" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#7c2d12">2. Win32 XInput Poller</text>
+  <text x="311" y="72" text-anchor="middle" font-family="monospace" font-size="9" fill="#9a3412">LoadLibraryW xinput1_4</text>
+  <text x="311" y="86" text-anchor="middle" font-family="monospace" font-size="9" fill="#9a3412">-&gt; xinput9_1_0 fallback</text>
+  <text x="311" y="100" text-anchor="middle" font-family="monospace" font-size="9" fill="#9a3412">Slots 0..4 + SetState</text>
+  <text x="311" y="114" text-anchor="middle" font-family="monospace" font-size="9" fill="#c2410c">Linux evdev: @arthurvanl #15</text>
+  <rect x="418" y="38" width="186" height="96" rx="5" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.3"/>
+  <text x="511" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#14532d">3. BT.709 Video Decode</text>
+  <text x="511" y="72" text-anchor="middle" font-family="monospace" font-size="9" fill="#166534">NV12 + YUV420p -&gt; RGBA8</text>
+  <text x="511" y="86" text-anchor="middle" font-family="monospace" font-size="9" fill="#166534">16-bit fixed-point clamp</text>
+  <text x="511" y="100" text-anchor="middle" font-family="monospace" font-size="9" fill="#166534">PTS-ordered pacing queue</text>
+  <text x="511" y="114" text-anchor="middle" font-family="monospace" font-size="9" fill="#15803d">SHA-256 8-bar verified</text>
+  <rect x="618" y="38" width="184" height="96" rx="5" fill="#faf5ff" stroke="#9333ea" stroke-width="1.3"/>
+  <text x="710" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#581c87">4. Kernel Sync + Storage</text>
+  <text x="710" y="72" text-anchor="middle" font-family="monospace" font-size="9" fill="#6b21a8">10 MHz QPC + GetTickCount64</text>
+  <text x="710" y="86" text-anchor="middle" font-family="monospace" font-size="9" fill="#6b21a8">Event + Semaphore Condvar</text>
+  <text x="710" y="100" text-anchor="middle" font-family="monospace" font-size="9" fill="#6b21a8">XUserGetId + Jailed Save</text>
+  <text x="710" y="114" text-anchor="middle" font-family="monospace" font-size="9" fill="#7e22ce">All .. / UNC escapes denied</text>
+  <rect x="18" y="148" width="784" height="58" rx="5" fill="#fef2f2" stroke="#dc2626" stroke-width="1.2"/>
+  <text x="410" y="167" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#7f1d1d">32 GB+ Soak Warmup Fix &amp; Workspace Verification (0 External Crates)</text>
+  <text x="410" y="185" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#991b1b">--m5-30min-soak warmup: 8 GB=76 slabs | 12 GB=115 slabs | 32 GB=307 slabs (19,648 MiB) + Always-Write-Trace</text>
+  <text x="410" y="199" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#991b1b">40/40 rexs-hle + 63/63 rexs-rhi + 178/178 total workspace tests PASS | 0 clippy warnings | rows_lost = 0</text>
+</svg>
+
+### 16.2 Verification Summary (Zero External Crates)
+
+| Subsystem / Check | Verified Metric / Outcome |
+| :--- | :--- |
+| **`WASAPI` + `AudioMixerEngine`** | `1,920` `48 kHz` stereo frames pumped through `AudioSink` with **`0` underruns**, Parseval RMS match, live `WasapiAudioSink` / headless fallback safe (`rows_lost == 0`) |
+| **Win32 `XInput` Poller** | Dynamic `xinput1_4.dll` → `xinput9_1_0.dll` load + `0..4` slot poll + `XInputSetState` rumble forwarding verified on Windows (`live_win32_xinput_dll_loads_and_polls_safely`) |
+| **Studio BT.709 `NV12` / `YUV420p` Decoder** | Exact `[0, 255]` clamping, padded-stride `NV12` ↔ `YUV420p` bit-exact SHA-256 parity, SMPTE 8-bar roundtrip, out-of-order PTS queue pacing (`rows_lost == 0`) |
+| **Kernel Sync, Timers & Storage** | `10 MHz` `QueryPerformanceCounter`/`Frequency`, `GetTickCount64`, 4-thread `CreateSemaphoreW`/`ReleaseSemaphore` + `CreateEventW`/`WaitForSingleObject`, `XUserGetId`, and `11` traversal-escape payloads blocked |
+| **`32 GB` Soak Warmup & Trace Writer** | Dynamic `base_slab_count` verified for `8 GiB` (`76`), `12 GiB` (`115`), and `32 GiB` (`307`), plus `finalize_soak_30min_trace` writing JSON on disk before gate errors |
+| **Full Workspace Suite** | **`178/178` tests PASS** (`rexs-hle` 40, `rexs-rhi` 63, `rexs-shader` 31, `rexs-loader` 12, `rexs-bench` 12, `rexs-core` 7, `rexs-runtime` 7, `xtask` 6) · `clippy -D warnings` = **0** · `Cargo.lock` = **0 external crates** |
 
 ---
 

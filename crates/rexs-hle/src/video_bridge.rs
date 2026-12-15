@@ -5,8 +5,10 @@
 //! requiring external codec binaries.
 // Spec: https://learn.microsoft.com/en-us/gaming/gdk/
 
-use rexs_core::{FlightRecorder, HleCallDisposition, RexsError, SubsystemDomain, TelemetryValue};
-use std::collections::BTreeMap;
+use rexs_core::{
+    sha256_hex, FlightRecorder, HleCallDisposition, RexsError, SubsystemDomain, TelemetryValue,
+};
+use std::collections::{BTreeMap, VecDeque};
 
 const BINK_DLL: &str = "Bink2Scarlett.dll";
 
@@ -80,6 +82,231 @@ pub struct BinkSessionSnapshot {
     pub registered_frame_buffers: bool,
 }
 
+/// Semi-planar 4:2:0 `NV12` frame (full-resolution Y plane + interleaved 2x2 UV plane).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Nv12Frame {
+    pub width: u32,
+    pub height: u32,
+    pub y_stride: usize,
+    pub uv_stride: usize,
+    pub pts_us: u64,
+    pub y_plane: Vec<u8>,
+    pub uv_plane: Vec<u8>,
+}
+
+/// Planar 4:2:0 `YUV420p` frame (separate Y, U/Cb, and V/Cr planes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Yuv420pFrame {
+    pub width: u32,
+    pub height: u32,
+    pub y_stride: usize,
+    pub u_stride: usize,
+    pub v_stride: usize,
+    pub pts_us: u64,
+    pub y_plane: Vec<u8>,
+    pub u_plane: Vec<u8>,
+    pub v_plane: Vec<u8>,
+}
+
+/// Decoded `RGBA8` video frame with presentation timestamp and deterministic SHA-256 digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedRgba8Frame {
+    pub width: u32,
+    pub height: u32,
+    pub pts_us: u64,
+    pub rgba8: Vec<u8>,
+    pub sha256_hex: String,
+}
+
+/// Converts a single studio-range BT.709 `(Y, Cb/U, Cr/V)` sample into `[R, G, B, 255]`
+/// using exact 16-bit fixed-point arithmetic and strict `[0, 255]` clamping.
+#[must_use]
+#[inline]
+pub fn bt709_studio_yuv_to_rgba8(y: u8, u: u8, v: u8) -> [u8; 4] {
+    let c = i32::from(y) - 16;
+    let d = i32::from(u) - 128;
+    let e = i32::from(v) - 128;
+
+    // 16-bit fixed-point studio BT.709 coefficients:
+    // 255/219 * 65536 = 76309, 1.792741 * 65536 = 117489,
+    // 0.213249 * 65536 = 13975, 0.532909 * 65536 = 34925, 2.112402 * 65536 = 138438
+    let y_term = 76_309 * c + 32_768;
+    let r = ((y_term + 117_489 * e) >> 16).clamp(0, 255) as u8;
+    let g = ((y_term - 13_975 * d - 34_925 * e) >> 16).clamp(0, 255) as u8;
+    let b = ((y_term + 138_438 * d) >> 16).clamp(0, 255) as u8;
+    [r, g, b, 255]
+}
+
+fn validate_420_dimensions(width: u32, height: u32) -> Result<(usize, usize), RexsError> {
+    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+        return Err(RexsError::invalid_input(
+            "hle::video_bridge",
+            format!("4:2:0 frame dimensions {width}x{height} must be non-zero and even"),
+        ));
+    }
+    Ok((width as usize, height as usize))
+}
+
+/// Decodes a studio-range BT.709 `NV12` frame into tightly packed `RGBA8` (`width * height * 4`).
+pub fn decode_nv12_bt709_to_rgba8(frame: &Nv12Frame) -> Result<DecodedRgba8Frame, RexsError> {
+    let (w, h) = validate_420_dimensions(frame.width, frame.height)?;
+    if frame.y_stride < w || frame.uv_stride < w {
+        return Err(RexsError::invalid_input(
+            "hle::video_bridge",
+            format!(
+                "NV12 stride too small for width {w}: y_stride={}, uv_stride={}",
+                frame.y_stride, frame.uv_stride
+            ),
+        ));
+    }
+    let min_y_len = frame.y_stride.saturating_mul(h);
+    let min_uv_len = frame.uv_stride.saturating_mul(h / 2);
+    if frame.y_plane.len() < min_y_len || frame.uv_plane.len() < min_uv_len {
+        return Err(RexsError::invalid_input(
+            "hle::video_bridge",
+            "NV12 plane buffer shorter than required stride * height",
+        ));
+    }
+
+    let mut rgba8 = vec![0u8; w * h * 4];
+    for row in 0..h {
+        let y_row = &frame.y_plane[row * frame.y_stride..row * frame.y_stride + w];
+        let uv_row_off = (row / 2) * frame.uv_stride;
+        let uv_row = &frame.uv_plane[uv_row_off..uv_row_off + w];
+        let dst_row = &mut rgba8[row * w * 4..(row + 1) * w * 4];
+        for (col, &y_val) in y_row.iter().enumerate().take(w) {
+            let uv_idx = col & !1;
+            let px = bt709_studio_yuv_to_rgba8(y_val, uv_row[uv_idx], uv_row[uv_idx + 1]);
+            let out_off = col * 4;
+            dst_row[out_off..out_off + 4].copy_from_slice(&px);
+        }
+    }
+
+    let digest = sha256_hex(&rgba8);
+    Ok(DecodedRgba8Frame {
+        width: frame.width,
+        height: frame.height,
+        pts_us: frame.pts_us,
+        rgba8,
+        sha256_hex: digest,
+    })
+}
+
+/// Decodes a studio-range BT.709 `YUV420p` frame into tightly packed `RGBA8`.
+pub fn decode_yuv420p_bt709_to_rgba8(frame: &Yuv420pFrame) -> Result<DecodedRgba8Frame, RexsError> {
+    let (w, h) = validate_420_dimensions(frame.width, frame.height)?;
+    let cw = w / 2;
+    let ch = h / 2;
+    if frame.y_stride < w || frame.u_stride < cw || frame.v_stride < cw {
+        return Err(RexsError::invalid_input(
+            "hle::video_bridge",
+            "YUV420p stride smaller than active plane width",
+        ));
+    }
+    if frame.y_plane.len() < frame.y_stride.saturating_mul(h)
+        || frame.u_plane.len() < frame.u_stride.saturating_mul(ch)
+        || frame.v_plane.len() < frame.v_stride.saturating_mul(ch)
+    {
+        return Err(RexsError::invalid_input(
+            "hle::video_bridge",
+            "YUV420p plane buffer shorter than required stride * height",
+        ));
+    }
+
+    let mut rgba8 = vec![0u8; w * h * 4];
+    for row in 0..h {
+        let y_row = &frame.y_plane[row * frame.y_stride..row * frame.y_stride + w];
+        let u_row = &frame.u_plane[(row / 2) * frame.u_stride..(row / 2) * frame.u_stride + cw];
+        let v_row = &frame.v_plane[(row / 2) * frame.v_stride..(row / 2) * frame.v_stride + cw];
+        let dst_row = &mut rgba8[row * w * 4..(row + 1) * w * 4];
+        for (col, &y_val) in y_row.iter().enumerate().take(w) {
+            let chroma_col = col / 2;
+            let px = bt709_studio_yuv_to_rgba8(y_val, u_row[chroma_col], v_row[chroma_col]);
+            let out_off = col * 4;
+            dst_row[out_off..out_off + 4].copy_from_slice(&px);
+        }
+    }
+
+    let digest = sha256_hex(&rgba8);
+    Ok(DecodedRgba8Frame {
+        width: frame.width,
+        height: frame.height,
+        pts_us: frame.pts_us,
+        rgba8,
+        sha256_hex: digest,
+    })
+}
+
+/// Encodes tightly packed `RGBA8` pixels into studio-range BT.709 `NV12` (2x2 box-averaged chroma).
+pub fn encode_rgba8_to_nv12_bt709(
+    rgba8: &[u8],
+    width: u32,
+    height: u32,
+    pts_us: u64,
+) -> Result<Nv12Frame, RexsError> {
+    let (w, h) = validate_420_dimensions(width, height)?;
+    if rgba8.len() != w * h * 4 {
+        return Err(RexsError::invalid_input(
+            "hle::video_bridge",
+            format!(
+                "RGBA8 buffer length {} does not match {}x{}x4",
+                rgba8.len(),
+                w,
+                h
+            ),
+        ));
+    }
+
+    let mut y_plane = vec![16u8; w * h];
+    let mut uv_plane = vec![128u8; w * (h / 2)];
+
+    for row in 0..h {
+        for col in 0..w {
+            let off = (row * w + col) * 4;
+            let r = f64::from(rgba8[off]);
+            let g = f64::from(rgba8[off + 1]);
+            let b = f64::from(rgba8[off + 2]);
+            let y_f = 16.0 + (0.2126 * r + 0.7152 * g + 0.0722 * b) * (219.0 / 255.0);
+            y_plane[row * w + col] = y_f.round().clamp(16.0, 235.0) as u8;
+        }
+    }
+
+    for by in 0..(h / 2) {
+        for bx in 0..(w / 2) {
+            let mut sum_r = 0.0f64;
+            let mut sum_g = 0.0f64;
+            let mut sum_b = 0.0f64;
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let off = ((by * 2 + dy) * w + (bx * 2 + dx)) * 4;
+                    sum_r += f64::from(rgba8[off]);
+                    sum_g += f64::from(rgba8[off + 1]);
+                    sum_b += f64::from(rgba8[off + 2]);
+                }
+            }
+            let r = sum_r * 0.25;
+            let g = sum_g * 0.25;
+            let b = sum_b * 0.25;
+            let y_norm = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            let cb = 128.0 + ((b - y_norm) / 1.8556) * (224.0 / 255.0);
+            let cr = 128.0 + ((r - y_norm) / 1.5748) * (224.0 / 255.0);
+            let uv_off = by * w + bx * 2;
+            uv_plane[uv_off] = cb.round().clamp(16.0, 240.0) as u8;
+            uv_plane[uv_off + 1] = cr.round().clamp(16.0, 240.0) as u8;
+        }
+    }
+
+    Ok(Nv12Frame {
+        width,
+        height,
+        y_stride: w,
+        uv_stride: w,
+        pts_us,
+        y_plane,
+        uv_plane,
+    })
+}
+
 #[derive(Debug, Clone)]
 struct BinkSessionState {
     label: String,
@@ -93,6 +320,7 @@ struct BinkSessionState {
     volume: i32,
     async_in_flight: bool,
     registered_frame_buffers: bool,
+    pts_queue: VecDeque<DecodedRgba8Frame>,
 }
 
 /// Stateful `Bink2Scarlett.dll` video playback bridge.
@@ -206,6 +434,7 @@ impl VideoBridgeRuntime {
                 volume: 32768,
                 async_in_flight: false,
                 registered_frame_buffers: false,
+                pts_queue: VecDeque::new(),
             },
         );
         recorder.record_hle_call(BINK_DLL, "BinkOpenWithOptions", HleCallDisposition::Handled);
@@ -492,6 +721,128 @@ impl VideoBridgeRuntime {
         recorder.record_hle_call(BINK_DLL, "BinkFreeGlobals", HleCallDisposition::Handled);
     }
 
+    /// Decodes an `NV12` frame using studio-range BT.709 and inserts it into the
+    /// session's PTS-ordered presentation queue, returning its `RGBA8` SHA-256 hex digest.
+    pub fn submit_nv12_frame(
+        &mut self,
+        handle: BinkHandle,
+        frame: &Nv12Frame,
+        recorder: &FlightRecorder,
+    ) -> Result<String, RexsError> {
+        let decoded = decode_nv12_bt709_to_rgba8(frame)?;
+        self.enqueue_decoded_frame(handle, decoded, recorder)
+    }
+
+    /// Decodes a `YUV420p` frame using studio-range BT.709 and inserts it into the
+    /// session's PTS-ordered presentation queue, returning its `RGBA8` SHA-256 hex digest.
+    pub fn submit_yuv420p_frame(
+        &mut self,
+        handle: BinkHandle,
+        frame: &Yuv420pFrame,
+        recorder: &FlightRecorder,
+    ) -> Result<String, RexsError> {
+        let decoded = decode_yuv420p_bt709_to_rgba8(frame)?;
+        self.enqueue_decoded_frame(handle, decoded, recorder)
+    }
+
+    fn enqueue_decoded_frame(
+        &mut self,
+        handle: BinkHandle,
+        decoded: DecodedRgba8Frame,
+        recorder: &FlightRecorder,
+    ) -> Result<String, RexsError> {
+        let s = self.sessions.get_mut(&handle).ok_or_else(|| {
+            RexsError::invalid_input(
+                "hle::video_bridge",
+                format!("unknown BinkHandle {}", handle.0),
+            )
+        })?;
+        if decoded.width != s.width || decoded.height != s.height {
+            return Err(RexsError::invalid_input(
+                "hle::video_bridge",
+                format!(
+                    "decoded frame {}x{} does not match session {}x{}",
+                    decoded.width, decoded.height, s.width, s.height
+                ),
+            ));
+        }
+
+        let sha = decoded.sha256_hex.clone();
+        let pts_us = decoded.pts_us;
+        let insert_idx = s
+            .pts_queue
+            .iter()
+            .position(|existing| existing.pts_us > pts_us)
+            .unwrap_or(s.pts_queue.len());
+        s.pts_queue.insert(insert_idx, decoded);
+
+        recorder.record_hle_call(BINK_DLL, "BinkDoFrame", HleCallDisposition::Handled);
+        let mut fields = BTreeMap::new();
+        fields.insert("bink_handle".to_owned(), TelemetryValue::U64(handle.0));
+        fields.insert("pts_us".to_owned(), TelemetryValue::U64(pts_us));
+        fields.insert("sha256_hex".to_owned(), TelemetryValue::Str(sha.clone()));
+        recorder.emit_event(
+            SubsystemDomain::Hle,
+            "hle.video_frame_decoded",
+            None,
+            format!(
+                "BT.709 decoded {}x{} pts={}us sha256={}",
+                s.width,
+                s.height,
+                pts_us,
+                &sha[..16]
+            ),
+            fields,
+        );
+        Ok(sha)
+    }
+
+    /// Pops the earliest queued decoded `RGBA8` frame whose `pts_us <= playback_pts_us`.
+    pub fn pop_ready_frame(
+        &mut self,
+        handle: BinkHandle,
+        playback_pts_us: u64,
+        recorder: &FlightRecorder,
+    ) -> Result<Option<DecodedRgba8Frame>, RexsError> {
+        let s = self.sessions.get_mut(&handle).ok_or_else(|| {
+            RexsError::invalid_input(
+                "hle::video_bridge",
+                format!("unknown BinkHandle {}", handle.0),
+            )
+        })?;
+        if s.paused {
+            return Ok(None);
+        }
+        let ready = s
+            .pts_queue
+            .front()
+            .is_some_and(|front| front.pts_us <= playback_pts_us);
+        if !ready {
+            return Ok(None);
+        }
+        let frame = s.pts_queue.pop_front();
+        if s.current_frame < s.total_frames {
+            s.current_frame += 1;
+        } else if s.will_loop {
+            s.current_frame = 1;
+        }
+        recorder.record_hle_call(BINK_DLL, "BinkCopyToBuffer", HleCallDisposition::Handled);
+        Ok(frame)
+    }
+
+    /// Number of decoded `RGBA8` frames buffered in the PTS queue for `handle`.
+    pub fn queued_frame_count(&self, handle: BinkHandle) -> Result<usize, RexsError> {
+        self.sessions
+            .get(&handle)
+            .map(|s| s.pts_queue.len())
+            .ok_or_else(|| {
+                RexsError::invalid_input(
+                    "hle::video_bridge",
+                    format!("unknown BinkHandle {}", handle.0),
+                )
+            })
+    }
+
     #[must_use]
     pub fn session_snapshot(&self, handle: BinkHandle) -> Option<BinkSessionSnapshot> {
         self.sessions.get(&handle).map(|s| BinkSessionSnapshot {
@@ -574,6 +925,165 @@ mod tests {
         vb.request_stop_async_threads_multi(&rec);
         vb.wait_stop_async_threads_multi(&rec);
         vb.free_globals(&rec);
+        assert_eq!(rec.snapshot(32).rows_lost, 0);
+    }
+
+    #[test]
+    fn bt709_studio_yuv_to_rgba8_clamping_and_primaries() {
+        // Studio black (16, 128, 128) -> (0, 0, 0, 255)
+        assert_eq!(bt709_studio_yuv_to_rgba8(16, 128, 128), [0, 0, 0, 255]);
+        // Studio white (235, 128, 128) -> (255, 255, 255, 255)
+        assert_eq!(
+            bt709_studio_yuv_to_rgba8(235, 128, 128),
+            [255, 255, 255, 255]
+        );
+        // Out-of-range footroom/headroom clamp strictly to [0, 255]
+        assert_eq!(bt709_studio_yuv_to_rgba8(0, 0, 0), [0, 77, 0, 255]);
+        assert_eq!(bt709_studio_yuv_to_rgba8(0, 128, 128), [0, 0, 0, 255]);
+        assert_eq!(
+            bt709_studio_yuv_to_rgba8(255, 128, 128),
+            [255, 255, 255, 255]
+        );
+        assert_eq!(
+            bt709_studio_yuv_to_rgba8(255, 255, 255),
+            [255, 184, 255, 255]
+        );
+    }
+
+    #[test]
+    fn nv12_and_yuv420p_bt709_decode_color_bars_with_pts_pacing_and_sha256() {
+        let rec = test_recorder();
+        let mut vb = VideoBridgeRuntime::new();
+        let w = 16u32;
+        let h = 8u32;
+        let handle = vb
+            .open_with_options(
+                BinkOpenOptions {
+                    label: "colorbar_seq".to_owned(),
+                    width: w,
+                    height: h,
+                    total_frames: 3,
+                    ..BinkOpenOptions::default()
+                },
+                &rec,
+            )
+            .expect("open colorbar video");
+
+        // Build 8 vertical SMPTE-style color bars (each 2px wide -> exact 4:2:0 alignment!)
+        let bars: [[u8; 4]; 8] = [
+            [255, 255, 255, 255], // White
+            [255, 255, 0, 255],   // Yellow
+            [0, 255, 255, 255],   // Cyan
+            [0, 255, 0, 255],     // Green
+            [255, 0, 255, 255],   // Magenta
+            [255, 0, 0, 255],     // Red
+            [0, 0, 255, 255],     // Blue
+            [0, 0, 0, 255],       // Black
+        ];
+        let mut ref_bars_rgba = vec![0u8; (w * h * 4) as usize];
+        for row in 0..h as usize {
+            for col in 0..w as usize {
+                let bar = bars[col / 2];
+                let off = (row * w as usize + col) * 4;
+                ref_bars_rgba[off..off + 4].copy_from_slice(&bar);
+            }
+        }
+
+        let nv12_bars = encode_rgba8_to_nv12_bt709(&ref_bars_rgba, w, h, 33_333).expect("encode");
+        // Verify padded strides (y_stride=24, uv_stride=20) decode identically to tight strides.
+        let mut padded_y = vec![0xAAu8; 24 * h as usize];
+        let mut padded_uv = vec![0x55u8; 20 * (h as usize / 2)];
+        for r in 0..h as usize {
+            padded_y[r * 24..r * 24 + w as usize]
+                .copy_from_slice(&nv12_bars.y_plane[r * w as usize..(r + 1) * w as usize]);
+        }
+        for r in 0..(h as usize / 2) {
+            padded_uv[r * 20..r * 20 + w as usize]
+                .copy_from_slice(&nv12_bars.uv_plane[r * w as usize..(r + 1) * w as usize]);
+        }
+        let padded_nv12 = Nv12Frame {
+            width: w,
+            height: h,
+            y_stride: 24,
+            uv_stride: 20,
+            pts_us: 33_333,
+            y_plane: padded_y,
+            uv_plane: padded_uv,
+        };
+
+        let decoded_tight = decode_nv12_bt709_to_rgba8(&nv12_bars).expect("decode tight");
+        let decoded_padded = decode_nv12_bt709_to_rgba8(&padded_nv12).expect("decode padded");
+        assert_eq!(decoded_tight.sha256_hex, decoded_padded.sha256_hex);
+        assert_eq!(decoded_tight.rgba8, decoded_padded.rgba8);
+
+        for (got, expected) in decoded_tight.rgba8.iter().zip(&ref_bars_rgba) {
+            assert!(
+                got.abs_diff(*expected) <= 2,
+                "BT.709 color bar roundtrip drift: got={got}, expected={expected}"
+            );
+        }
+
+        // Convert NV12 frame into planar YUV420p and confirm bit-exact SHA-256 parity.
+        let mut u_plane = Vec::with_capacity((w as usize / 2) * (h as usize / 2));
+        let mut v_plane = Vec::with_capacity((w as usize / 2) * (h as usize / 2));
+        for pair in nv12_bars.uv_plane.chunks_exact(2) {
+            u_plane.push(pair[0]);
+            v_plane.push(pair[1]);
+        }
+        let yuv420 = Yuv420pFrame {
+            width: w,
+            height: h,
+            y_stride: w as usize,
+            u_stride: (w / 2) as usize,
+            v_stride: (w / 2) as usize,
+            pts_us: 66_666,
+            y_plane: nv12_bars.y_plane.clone(),
+            u_plane,
+            v_plane,
+        };
+        let decoded_yuv420 = decode_yuv420p_bt709_to_rgba8(&yuv420).expect("decode yuv420p");
+        assert_eq!(decoded_yuv420.sha256_hex, decoded_tight.sha256_hex);
+
+        // Build frame 0 gradient and submit frames out-of-order (PTS 66_666, 0, 33_333)
+        let mut grad_rgba = vec![0u8; (w * h * 4) as usize];
+        for row in 0..h as usize {
+            for col in 0..w as usize {
+                let off = (row * w as usize + col) * 4;
+                grad_rgba[off] = (col * 16) as u8;
+                grad_rgba[off + 1] = (row * 32) as u8;
+                grad_rgba[off + 2] = 128;
+                grad_rgba[off + 3] = 255;
+            }
+        }
+        let nv12_f0 = encode_rgba8_to_nv12_bt709(&grad_rgba, w, h, 0).expect("encode f0");
+
+        let sha_f2 = vb
+            .submit_yuv420p_frame(handle, &yuv420, &rec)
+            .expect("submit f2");
+        let sha_f0 = vb
+            .submit_nv12_frame(handle, &nv12_f0, &rec)
+            .expect("submit f0");
+        let sha_f1 = vb
+            .submit_nv12_frame(handle, &padded_nv12, &rec)
+            .expect("submit f1");
+        assert_eq!(sha_f1, sha_f2);
+        assert_ne!(sha_f0, sha_f1);
+        assert_eq!(vb.queued_frame_count(handle).unwrap(), 3);
+
+        // PTS pacing queue pops strictly in presentation-timestamp order: 0 -> 33_333 -> 66_666.
+        let p0 = vb.pop_ready_frame(handle, 10_000, &rec).unwrap().unwrap();
+        assert_eq!(p0.pts_us, 0);
+        assert_eq!(p0.sha256_hex, sha_f0);
+        assert!(vb.pop_ready_frame(handle, 10_000, &rec).unwrap().is_none());
+
+        let p1 = vb.pop_ready_frame(handle, 40_000, &rec).unwrap().unwrap();
+        assert_eq!(p1.pts_us, 33_333);
+        assert_eq!(p1.sha256_hex, sha_f1);
+
+        let p2 = vb.pop_ready_frame(handle, 70_000, &rec).unwrap().unwrap();
+        assert_eq!(p2.pts_us, 66_666);
+        assert_eq!(p2.sha256_hex, sha_f2);
+        assert_eq!(vb.queued_frame_count(handle).unwrap(), 0);
         assert_eq!(rec.snapshot(32).rows_lost, 0);
     }
 }

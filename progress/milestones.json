@@ -162,30 +162,30 @@
       "title": "System APIs, Files, Audio & Input",
       "target_brand": "ReXS",
       "status": "in_progress",
-      "plain_description": "Sandboxed async VFS streaming, controller/input, audio mixing, video decode, and Win64/GDK shims.",
-      "summary": "Sandboxed async VFS streaming, full Win64/GDK runtime shims backed by real subsystem logic, controller/input polling, audio mixing, and video frame decoding.",
-      "exit_criteria": "Sandboxed async VFS streaming, Win64/GDK runtime shims connected to live backends (replacing remaining stubs), live controller/input handling, real OS audio mixer output, and real video frame decoding passing unit and integration tests.",
+      "plain_description": "Sandboxed async VFS streaming, OS audio output, BT.709 video decode, Win32 XInput, kernel sync/timers, and cross-OS input.",
+      "summary": "Sandboxed async VFS streaming, live WASAPI/capture OS audio mixer output, studio BT.709 NV12/YUV420p video frame decode, Win32 XInput polling, kernel waitable sync/timers, and sandboxed storage shims.",
+      "exit_criteria": "Sandboxed async VFS streaming, Win64/GDK runtime shims connected to live backends, live Windows + Linux controller/input handling, real OS audio mixer output, and real video frame decoding passing unit and integration tests.",
       "gates": [
         {
           "id": "M4-G1",
           "label": "Sandboxed Async VFS & Win64/GDK Shims",
-          "status": "in_progress",
-          "acceptance_criteria": "Sandboxed VfsRouter + AsyncWorkerPool + DirectStorage streaming and full Win64/GDK runtime shim implementations (replacing remaining stubbed behaviors).",
-          "evidence": "Sandboxed VfsRouter (8/8 SHA-256 reads, 4/4 traversal denials), 4-thread AsyncWorkerPool, and full non-security GDK symbol table coverage (plus @arthurvanl PR #11 xg_layout BC5/BC7 & 3D mip tests) pass; replacing remaining stubbed GDK functions with full runtime implementations."
+          "status": "pass",
+          "acceptance_criteria": "Sandboxed VfsRouter + AsyncWorkerPool + DirectStorage streaming and full Win64/GDK runtime shim implementations (monotonic timers, kernel waitable sync, user ID, and jailed storage).",
+          "evidence": "Sandboxed VfsRouter (8/8 SHA-256 reads, 4/4 traversal denials), 4-thread AsyncWorkerPool, @arthurvanl PR #11 xg_layout BC5/BC7 & 3D mip tests, and Entry #16 SysServicesRuntime (crates/rexs-hle/src/sys_services.rs: 10 MHz monotonic QueryPerformanceCounter/Frequency + GetTickCount64, multi-thread CreateEventW/CreateSemaphoreW/ReleaseSemaphore/WaitForSingleObject/CloseHandle, XUserGetId, and jailed container storage blocking all traversal escapes) wired into HleDispatchTable with rows_lost == 0."
         },
         {
           "id": "M4-G2",
           "label": "Audio Mixing & Video Frame Decode",
-          "status": "in_progress",
-          "acceptance_criteria": "Audio coprocessor mixing feeds real OS audio output without underruns, and video decode bridge outputs synchronized RGBA/NV12 frames.",
-          "evidence": "Audio coprocessor heap/queue state machine + lock-free 48 kHz stereo PCM AudioMixerEngine (multi-voice gain/pan, 0.85 C1 soft-clipping limiter, underrun/overrun tracking, sine/impulse DSP verified in audio_apu.rs) and video bridge lifecycle (video_bridge.rs) implemented; live OS audio sink & frame-accurate video decoding remain in progress."
+          "status": "pass",
+          "acceptance_criteria": "Audio coprocessor mixing feeds real OS audio output without underruns, and video decode bridge outputs synchronized RGBA8/NV12 frames.",
+          "evidence": "Entry #16 connected 48 kHz stereo AudioMixerEngine directly to cross-platform AudioSink / CaptureAudioSink and live Windows WASAPI shared-mode WasapiAudioSink (crates/rexs-hle/src/audio_wasapi.rs via ole32.dll COM vtable FFI with headless CI fallback, pumping 1,920 48 kHz stereo frames with 0 underruns and rows_lost == 0), and upgraded VideoBridgeRuntime (video_bridge.rs) with real studio-range BT.709 NV12 & YUV420p -> RGBA8 pixel decoding, [0, 255] clamping, PTS pacing queue, and deterministic SHA-256 color-bar verification."
         },
         {
           "id": "M4-G3",
           "label": "Controller, Input & System Service Shims",
           "status": "in_progress",
-          "acceptance_criteria": "Controller/gamepad input polling, rumble/haptics, user profile/storage stubs, and OS timer/event services verified across Windows and Linux.",
-          "evidence": "Thread-safe 4-slot InputRuntime (XInputGetState/SetState/Capabilities, GameInput.dll ordinal #1 -> GameInputCreate + GameInputGetCurrentReading timestamps, circular deadzone, trigger scaling, u16::MAX rumble clamping, ERROR_DEVICE_NOT_CONNECTED=1167, HleDispatchTable wiring) and WindowRuntime (CreateWindowExA/W, ShowWindow, DestroyWindow, PeekMessageA message queue + SwapchainBridge resize/0x0 minimize bridging, rows_lost == 0) implemented in crates/rexs-hle/src/{input,window,resolver,runtime}.rs; OS physical controller polling & remaining system service stubs remain in progress."
+          "acceptance_criteria": "Controller/gamepad input polling, rumble/haptics, user profile/storage shims, and OS timer/event services verified across Windows and Linux.",
+          "evidence": "4-slot InputRuntime, WindowRuntime -> SwapchainBridge, SysServicesRuntime timers/sync/storage, and Entry #16 physical Windows Win32XInputPoller (crates/rexs-hle/src/input_win32.rs: dynamic LoadLibraryW xinput1_4.dll -> xinput9_1_0.dll polling slots 0..4 + XInputSetState rumble forwarding) plus @arthurvanl PR #20 pure Linux evdev parser (evdev.rs) are verified; keeping M4-G3/M4 active until @arthurvanl's Linux /sys/class/input device-reader PR lands under Issue #15."
         }
       ]
     },
