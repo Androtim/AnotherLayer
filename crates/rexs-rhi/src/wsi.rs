@@ -10,7 +10,7 @@
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VK_KHR_xcb_surface.html
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VK_KHR_win32_surface.html
 
-use crate::swapchain::{SwapchainBridge, SwapchainState};
+use crate::swapchain::{SwapchainBridge, SwapchainCapabilities, SwapchainConfig, SwapchainState};
 use crate::vulkan::{enumerate_vulkan_instance_extensions, VulkanDevice};
 use rexs_core::{ErrorKind, FlightRecorder, RexsError, SubsystemDomain, TelemetryValue};
 use std::collections::BTreeMap;
@@ -476,10 +476,133 @@ pub fn probe_host_wsi(vk_dev: Option<&VulkanDevice>) -> WsiExtensionSet {
     )
 }
 
+/// Outcome of one scripted resize sequence run by [`run_resize_smoke`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WsiResizeSmokeReport {
+    pub platform: WsiPlatform,
+    pub scale_milli: u32,
+    /// Final physical extent after the last step.
+    pub final_physical_extent: (u32, u32),
+    pub recreate_count: u64,
+    pub swapchain_resizes: u64,
+    /// Each check as `(description, passed)`.
+    pub checks: Vec<(String, bool)>,
+}
+
+impl WsiResizeSmokeReport {
+    #[must_use]
+    pub fn passed(&self) -> bool {
+        self.checks.iter().all(|(_, ok)| *ok)
+    }
+}
+
+/// Runs the scripted rapid-resize sequence `3840x2160 -> 0x0 -> 1920x1080 -> 2560x1440`
+/// (plus a coalesced drag burst and a no-op resize) against a [`WsiSurfaceController`] and
+/// [`SwapchainBridge`] state machine. Needs no display server or GPU, so it also runs on
+/// headless CI with [`WsiPlatform::Headless`].
+pub fn run_resize_smoke(
+    platform: WsiPlatform,
+    profile: VendorDriverProfile,
+    scale_milli: u32,
+    recorder: Option<&FlightRecorder>,
+) -> Result<WsiResizeSmokeReport, RexsError> {
+    let mut wsi = WsiSurfaceController::new(platform, profile, 3840, 2160, scale_milli)?;
+    let mut bridge = SwapchainBridge::new(
+        SwapchainConfig::default(),
+        SwapchainCapabilities::default(),
+        recorder,
+    )?;
+    let image_count = bridge.backbuffers().len();
+    let mut checks: Vec<(String, bool)> = Vec::new();
+    let mut check = |name: &str, ok: bool| checks.push((name.to_owned(), ok));
+
+    // Wayland reports logical sizes; the swapchain is created at physical (scaled) pixels.
+    let expected_physical = |w: u32, h: u32| -> (u32, u32) {
+        if platform == WsiPlatform::LinuxWayland {
+            let scale = |v: u32| ((u64::from(v) * u64::from(scale_milli) + 500) / 1000) as u32;
+            (scale(w), scale(h))
+        } else {
+            (w, h)
+        }
+    };
+
+    check(
+        "same-size resize is a no-op",
+        wsi.queue_resize(3840, 2160, scale_milli) == WsiResizeAction::NoChange,
+    );
+
+    // A burst of drag events coalesces into one swapchain recreate at the final size.
+    for (w, h) in [(3000, 1700), (2000, 1200)] {
+        let _ = wsi.queue_resize(w, h, scale_milli);
+    }
+    let burst =
+        wsi.flush_resize_and_present_status(SurfacePresentStatus::Ok, &mut bridge, Ok, recorder)?;
+    check(
+        "drag burst coalesces to one recreate",
+        burst == WsiResizeAction::Recreated,
+    );
+    check(
+        "drag burst commits the final extent",
+        bridge.dimensions() == expected_physical(2000, 1200) && wsi.recreate_count() == 1,
+    );
+
+    // 3840x2160 -> 0x0 -> 1920x1080 -> 2560x1440
+    let _ = wsi.queue_resize(3840, 2160, scale_milli);
+    let _ =
+        wsi.flush_resize_and_present_status(SurfacePresentStatus::Ok, &mut bridge, Ok, recorder)?;
+    check(
+        "back at 3840x2160",
+        bridge.dimensions() == expected_physical(3840, 2160),
+    );
+
+    let _ = wsi.queue_resize(0, 0, scale_milli);
+    let minimized =
+        wsi.flush_resize_and_present_status(SurfacePresentStatus::Ok, &mut bridge, Ok, recorder)?;
+    check(
+        "0x0 parks the swapchain as minimized",
+        minimized == WsiResizeAction::MinimizedZeroExtent
+            && bridge.state() == SwapchainState::Minimized
+            && bridge.backbuffers().is_empty(),
+    );
+
+    for (w, h) in [(1920, 1080), (2560, 1440)] {
+        let _ = wsi.queue_resize(w, h, scale_milli);
+        let action = wsi.flush_resize_and_present_status(
+            SurfacePresentStatus::Ok,
+            &mut bridge,
+            Ok,
+            recorder,
+        )?;
+        check(
+            &format!("resize to {w}x{h} recreates the swapchain"),
+            action == WsiResizeAction::Recreated
+                && bridge.state() == SwapchainState::Active
+                && bridge.dimensions() == expected_physical(w, h)
+                && bridge.backbuffers().len() == image_count,
+        );
+    }
+
+    let final_physical_extent = wsi.physical_pixel_extent();
+    let recreate_count = wsi.recreate_count();
+    bridge.destroy(Ok)?;
+    check(
+        "destroy releases every backbuffer",
+        bridge.state() == SwapchainState::Destroyed && bridge.backbuffers().is_empty(),
+    );
+
+    Ok(WsiResizeSmokeReport {
+        platform,
+        scale_milli,
+        final_physical_extent,
+        recreate_count,
+        swapchain_resizes: bridge.resize_count(),
+        checks,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::swapchain::{SwapchainCapabilities, SwapchainConfig};
 
     fn exts(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_owned()).collect()
@@ -616,5 +739,34 @@ mod tests {
     #[test]
     fn host_wsi_probe_is_headless_ci_safe() {
         let _ = probe_host_wsi(None);
+    }
+
+    #[test]
+    fn resize_smoke_passes_on_every_platform_and_fractional_scale() {
+        let profile = VendorDriverProfile::from_adapter(0x1002, "AMD Radeon (RADV)");
+        for platform in [
+            WsiPlatform::LinuxWayland,
+            WsiPlatform::LinuxXcb,
+            WsiPlatform::WindowsWin32,
+            WsiPlatform::Headless,
+        ] {
+            for scale in [1000, 1250, 1500] {
+                let report = run_resize_smoke(platform, profile, scale, None).expect("smoke");
+                assert!(
+                    report.passed(),
+                    "{platform:?} @{scale}: {:?}",
+                    report.checks
+                );
+            }
+        }
+        let wayland = run_resize_smoke(WsiPlatform::LinuxWayland, profile, 1500, None).unwrap();
+        assert_eq!(wayland.final_physical_extent, (3840, 2160));
+    }
+
+    #[test]
+    fn no_display_server_negotiates_headless() {
+        let set = negotiate_wsi_extensions(&[], false, false, WsiSessionHint::Headless);
+        assert_eq!(set.platform, WsiPlatform::Headless);
+        assert!(set.instance_extensions.is_empty());
     }
 }

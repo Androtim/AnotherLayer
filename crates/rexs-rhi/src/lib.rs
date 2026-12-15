@@ -67,9 +67,9 @@ pub use watchdog::{
     MemoryGrowthWatchdog, MemorySample, WatchdogConfig, WatchdogStatus, WatchdogVerdict,
 };
 pub use wsi::{
-    detect_host_session_hint, negotiate_wsi_extensions, probe_host_wsi, SurfacePresentStatus,
-    VendorDriverKind, VendorDriverProfile, WsiExtensionSet, WsiPlatform, WsiResizeAction,
-    WsiSessionHint, WsiSurfaceController,
+    detect_host_session_hint, negotiate_wsi_extensions, probe_host_wsi, run_resize_smoke,
+    SurfacePresentStatus, VendorDriverKind, VendorDriverProfile, WsiExtensionSet, WsiPlatform,
+    WsiResizeAction, WsiResizeSmokeReport, WsiSessionHint, WsiSurfaceController,
 };
 
 use rexs_core::{ErrorKind, RexsError};
