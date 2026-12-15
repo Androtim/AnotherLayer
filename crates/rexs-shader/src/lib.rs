@@ -36,18 +36,18 @@ pub use spirv::{
     build_rdna2_3d_vertex_program, build_rdna2_4k_rtoff_program, build_rdna2_4k_rton_program,
     build_rdna2_compute_alu_program, build_rdna2_compute_loop_program,
     build_rdna2_expanded_tex_branch_program, build_rdna2_rayquery_program,
-    build_rdna2_ubo_compute_program, compile_m4_3d_fragment_shader, compile_m4_3d_vertex_shader,
-    compile_m4_4k_rtoff_shader, compile_m4_4k_rton_shader, compile_m4_bindless_tex_shader,
-    compile_m4_compute_alu_shader, compile_m4_compute_loop_shader,
+    build_rdna2_ubo_compute_program, build_rdna2_valu_program, compile_m4_3d_fragment_shader,
+    compile_m4_3d_vertex_shader, compile_m4_4k_rtoff_shader, compile_m4_4k_rton_shader,
+    compile_m4_bindless_tex_shader, compile_m4_compute_alu_shader, compile_m4_compute_loop_shader,
     compile_m4_expanded_tex_branch_shader, compile_m4_fragment_shader, compile_m4_rayquery_shader,
-    compile_m4_ubo_compute_shader, compile_m4_vertex_shader, compile_rdna2_to_spirv,
-    compile_rdna2_to_spirv_with_inputs, emit_spirv, m4_ubo_compute_bindings,
-    reference_4k_rtoff_rgba8, reference_4k_rton_rgba8, reference_compute_alu_f32,
-    reference_compute_loop_f32, reference_expanded_tex_branch_rgba8,
-    reference_rayquery_triangle_rgba8, reference_ubo_compute_f32, validate_spirv,
-    CompiledRdna2Shader, SpirvCompileResult, SpirvValidationReport, EXEC_MODEL_FRAGMENT,
-    EXEC_MODEL_GL_COMPUTE, EXEC_MODEL_VERTEX, M4_4K_RT_TRIANGLE_VERTICES, M4_LOOP_ITERATIONS,
-    M4_TRIANGLE_VERTICES, SPIRV_MAGIC, SPIRV_VERSION_1_5,
+    compile_m4_ubo_compute_shader, compile_m4_valu_shader, compile_m4_vertex_shader,
+    compile_rdna2_to_spirv, compile_rdna2_to_spirv_with_inputs, emit_spirv,
+    m4_ubo_compute_bindings, reference_4k_rtoff_rgba8, reference_4k_rton_rgba8,
+    reference_compute_alu_f32, reference_compute_loop_f32, reference_expanded_tex_branch_rgba8,
+    reference_rayquery_triangle_rgba8, reference_ubo_compute_f32, reference_valu_f32,
+    validate_spirv, CompiledRdna2Shader, SpirvCompileResult, SpirvValidationReport,
+    EXEC_MODEL_FRAGMENT, EXEC_MODEL_GL_COMPUTE, EXEC_MODEL_VERTEX, M4_4K_RT_TRIANGLE_VERTICES,
+    M4_LOOP_ITERATIONS, M4_TRIANGLE_VERTICES, SPIRV_MAGIC, SPIRV_VERSION_1_5,
 };
 
 #[cfg(test)]
@@ -205,6 +205,28 @@ mod tests {
         assert!(ops.iter().any(|o| matches!(o, IrOp::MinF32(..))));
         assert!(ops.iter().any(|o| matches!(o, IrOp::MaxF32(..))));
         assert_eq!(compiled.spirv.words[0], SPIRV_MAGIC);
+    }
+
+    #[test]
+    fn valu_parity_program_compiles_and_reference_is_consistent() {
+        let compiled = compile_m4_valu_shader(WaveTarget::Wave32, None).expect("valu compiles");
+        assert_eq!(compiled.spirv.words[0], SPIRV_MAGIC);
+        let ops: Vec<&IrOp> = compiled
+            .ir_module
+            .blocks
+            .iter()
+            .flat_map(|b| b.ops.iter())
+            .map(|i| &i.op)
+            .collect();
+        assert!(ops.iter().any(|o| matches!(o, IrOp::RsqF32(_))));
+        assert!(ops.iter().any(|o| matches!(o, IrOp::SqrtF32(_))));
+        assert!(ops.iter().any(|o| matches!(o, IrOp::MinF32(..))));
+        assert!(ops.iter().any(|o| matches!(o, IrOp::MaxF32(..))));
+
+        // x = 4: rsq = 0.5, sqrt = 2.0 -> min*2 + max = 1.0 + 2.0.
+        assert_eq!(reference_valu_f32(&[4.0]), vec![3.0]);
+        // x = 1: rsq = sqrt = 1 -> 1*2 + 1.
+        assert_eq!(reference_valu_f32(&[1.0]), vec![3.0]);
     }
 
     #[test]

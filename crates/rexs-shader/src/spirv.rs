@@ -2198,6 +2198,29 @@ pub fn build_rdna2_compute_alu_program() -> Vec<u32> {
     enc.finish()
 }
 
+/// Builds an RDNA2 compute kernel exercising `v_rsq_f32`, `v_sqrt_f32`, `v_min_f32`,
+/// `v_max_f32` and `v_fma_f32`:
+/// `out[i] = min(rsq(x), sqrt(x)) * 2.0 + max(rsq(x), sqrt(x))` with `x = in[i]`.
+#[must_use]
+pub fn build_rdna2_valu_program() -> Vec<u32> {
+    let mut enc = Rdna2Encoder::new();
+    // s[0..3] = input storage buffer, s[4..7] = output storage buffer
+    enc.buffer_load_dword(1, 0, 0, 0);
+    enc.v_rsq_f32(2, Rdna2Operand::Vgpr(1));
+    enc.v_sqrt_f32(3, Rdna2Operand::Vgpr(1));
+    enc.v_min_f32(4, Rdna2Operand::Vgpr(2), Rdna2Operand::Vgpr(3));
+    enc.v_max_f32(5, Rdna2Operand::Vgpr(2), Rdna2Operand::Vgpr(3));
+    enc.v_fma_f32(
+        6,
+        Rdna2Operand::Vgpr(4),
+        Rdna2Operand::InlineFloatBits(2.0f32.to_bits()),
+        Rdna2Operand::Vgpr(5),
+    );
+    enc.buffer_store_dword(6, 0, 4, 0);
+    enc.s_endpgm();
+    enc.finish()
+}
+
 /// Builds a genuine AMD RDNA2 machine-word inline ray-tracing (`IMAGE_BVH64_INTERSECT_RAY` `0xE6`)
 /// shader that traces 64x64 primary camera rays, blends triangle barycentrics vs a vertical sky
 /// gradient, packs RGBA8, and stores into an output `u32` storage buffer.
@@ -2532,6 +2555,38 @@ pub fn compile_m4_compute_alu_shader(
     ];
     compile_rdna2_to_spirv(
         "m4_rdna2_compute_alu",
+        ShaderStage::Compute,
+        [64, 1, 1],
+        bindings,
+        &words,
+        wave_target,
+        recorder,
+    )
+}
+
+/// Compiles the RDNA2 VALU parity program (`v_rsq_f32` / `v_sqrt_f32` / `v_min_f32` /
+/// `v_max_f32` / `v_fma_f32`) to SPIR-V 1.5.
+pub fn compile_m4_valu_shader(
+    wave_target: WaveTarget,
+    recorder: Option<&FlightRecorder>,
+) -> Result<CompiledRdna2Shader, RexsError> {
+    let words = build_rdna2_valu_program();
+    let bindings = vec![
+        BindingDesc {
+            set: 0,
+            binding: 0,
+            kind: BindingKind::StorageBufferF32 { readonly: true },
+            name: "in_buf".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 1,
+            kind: BindingKind::StorageBufferF32 { readonly: false },
+            name: "out_buf".to_owned(),
+        },
+    ];
+    compile_rdna2_to_spirv(
+        "m4_rdna2_valu",
         ShaderStage::Compute,
         [64, 1, 1],
         bindings,
@@ -3036,6 +3091,20 @@ pub fn reference_4k_rton_rgba8(width: u32, height: u32) -> (Vec<u8>, usize) {
 #[must_use]
 pub fn reference_compute_alu_f32(input: &[f32]) -> Vec<f32> {
     input.iter().map(|&x| x.mul_add(1.5, 0.25) + 2.0).collect()
+}
+
+/// Pure-Rust CPU reference evaluator for `m4_rdna2_valu`. `rsq`/`sqrt` are inexact on GPUs
+/// (the Vulkan spec allows a few ULP), so compare with a ULP tolerance rather than bit-for-bit.
+#[must_use]
+pub fn reference_valu_f32(input: &[f32]) -> Vec<f32> {
+    input
+        .iter()
+        .map(|&x| {
+            let r = 1.0f32 / x.sqrt();
+            let s = x.sqrt();
+            r.min(s).mul_add(2.0, r.max(s))
+        })
+        .collect()
 }
 
 /// Pure-Rust CPU Möller–Trumbore ray-triangle intersection reference for the 64x64

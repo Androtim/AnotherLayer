@@ -36,8 +36,8 @@ use rexs_core::{
 use rexs_shader::{
     build_expanded_test_texture_rgba8, reference_4k_rtoff_rgba8, reference_4k_rton_rgba8,
     reference_compute_alu_f32, reference_compute_loop_f32, reference_expanded_tex_branch_rgba8,
-    reference_rayquery_triangle_rgba8, reference_ubo_compute_f32, CompiledRdna2Shader,
-    M4_4K_RT_TRIANGLE_VERTICES, M4_TRIANGLE_VERTICES,
+    reference_rayquery_triangle_rgba8, reference_ubo_compute_f32, reference_valu_f32,
+    CompiledRdna2Shader, M4_4K_RT_TRIANGLE_VERTICES, M4_TRIANGLE_VERTICES,
 };
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -565,6 +565,84 @@ pub struct ComputeAluRunResult {
     pub fnv1a_64_hex: String,
     pub sha256_hex: String,
     pub exec_time_us: u64,
+}
+
+/// Maximum allowed ULP distance between GPU and CPU for the inexact `rsq`/`sqrt` kernel.
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/html/chap41.html#spirvenv-precision-operation
+// (Sqrt / InverseSqrt are not correctly rounded; the spec bounds them to a few ULP.)
+pub const VALU_MAX_ULP: u32 = 4;
+
+/// Result of running the RDNA2 VALU kernel (`v_rsq_f32`, `v_sqrt_f32`, `v_min_f32`,
+/// `v_max_f32`, `v_fma_f32`) on physical Vulkan hardware.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValuRunResult {
+    pub element_count: usize,
+    pub gpu_output: Vec<f32>,
+    pub cpu_reference: Vec<f32>,
+    /// Largest ULP distance between any GPU and CPU element.
+    pub max_ulp_diff: u32,
+    /// Number of elements that are bit-identical.
+    pub bit_exact_elements: usize,
+    pub within_tolerance: bool,
+    pub fnv1a_64_hex: String,
+    pub sha256_hex: String,
+    pub exec_time_us: u64,
+}
+
+/// ULP distance between two finite `f32` values of the same sign class.
+fn ulp_distance(a: f32, b: f32) -> u32 {
+    // Map the sign-magnitude float bit pattern onto a monotonic integer line.
+    let key = |f: f32| -> i64 {
+        let bits = f.to_bits() as i64;
+        if bits & 0x8000_0000 != 0 {
+            -(bits & 0x7FFF_FFFF)
+        } else {
+            bits
+        }
+    };
+    (key(a) - key(b)).unsigned_abs().min(u64::from(u32::MAX)) as u32
+}
+
+/// Runs the compiled VALU kernel on `input` and compares it with
+/// [`rexs_shader::reference_valu_f32`] within [`VALU_MAX_ULP`].
+pub fn execute_rdna2_valu(
+    vk_dev: &VulkanDevice,
+    allocator: &mut GpuResourceAllocator,
+    compiled: &CompiledRdna2Shader,
+    input: &[f32],
+    recorder: Option<&FlightRecorder>,
+) -> Result<ValuRunResult, RexsError> {
+    let start = Instant::now();
+    let out_bytes = run_rdna2_compute_f32_pipeline(vk_dev, allocator, compiled, input, recorder)?;
+    let gpu_output: Vec<f32> = out_bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let cpu_reference = reference_valu_f32(input);
+    let bit_exact_elements = gpu_output
+        .iter()
+        .zip(cpu_reference.iter())
+        .filter(|(g, r)| g.to_bits() == r.to_bits())
+        .count();
+    let max_ulp_diff = gpu_output
+        .iter()
+        .zip(cpu_reference.iter())
+        .map(|(g, r)| ulp_distance(*g, *r))
+        .max()
+        .unwrap_or(0);
+    let within_tolerance = gpu_output.len() == cpu_reference.len() && max_ulp_diff <= VALU_MAX_ULP;
+    let exec_time_us = start.elapsed().as_micros().max(1) as u64;
+    Ok(ValuRunResult {
+        element_count: gpu_output.len(),
+        gpu_output,
+        cpu_reference,
+        max_ulp_diff,
+        bit_exact_elements,
+        within_tolerance,
+        fnv1a_64_hex: format!("0x{:016x}", fnv1a_64(&out_bytes)),
+        sha256_hex: sha256_hex(&out_bytes),
+        exec_time_us,
+    })
 }
 
 /// Result of executing the RDNA2-compiled counted loop (`OpLoopMerge`) compute shader on
@@ -4653,4 +4731,20 @@ pub fn execute_rdna2_expanded_tex_branch(
         effective_small_tex_alignment_bytes: stream_stats.effective_small_tex_alignment_bytes,
         exec_time_us,
     })
+}
+
+#[cfg(test)]
+mod valu_tests {
+    use super::ulp_distance;
+
+    #[test]
+    fn ulp_distance_handles_neighbours_zero_and_sign() {
+        assert_eq!(ulp_distance(1.0, 1.0), 0);
+        assert_eq!(ulp_distance(1.0, f32::from_bits(1.0f32.to_bits() + 1)), 1);
+        assert_eq!(ulp_distance(1.0, f32::from_bits(1.0f32.to_bits() + 3)), 3);
+        // +0.0 and -0.0 are the same point on the line.
+        assert_eq!(ulp_distance(0.0, -0.0), 0);
+        // Smallest denormals on either side of zero are 2 apart.
+        assert_eq!(ulp_distance(f32::from_bits(1), -f32::from_bits(1)), 2);
+    }
 }
