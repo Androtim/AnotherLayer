@@ -3858,9 +3858,9 @@ impl<'a> DxilSpirvCtx<'a> {
         );
         SpvEmitter::inst(&mut self.spv.body, OP_SELECTION_MERGE, &[switch_merge, 0]);
         let mut sw_ops = vec![cur_state, default_lbl];
-        for i in 0..blocks.len() {
+        for (i, &bb_lbl) in self.bb_labels.iter().take(blocks.len()).enumerate() {
             sw_ops.push(i as u32);
-            sw_ops.push(self.bb_labels[i]);
+            sw_ops.push(bb_lbl);
         }
         SpvEmitter::inst(&mut self.spv.body, OP_SWITCH, &sw_ops);
 
