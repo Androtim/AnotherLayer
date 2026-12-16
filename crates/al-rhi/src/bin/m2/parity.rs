@@ -38,6 +38,14 @@ pub(super) fn check_device(
     Ok(())
 }
 
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VK_EXT_memory_budget.html
+pub(super) fn require_budget(supported: bool) -> Result<(), &'static str> {
+    if !supported {
+        return Err("M2 requires VK_EXT_memory_budget");
+    }
+    Ok(())
+}
+
 // Retry only adapter initialization. Never hide a failed draw or score by trying another GPU.
 pub(super) fn open_pair<T>(
     candidates: impl Iterator<Item = [u8; 8]>,
@@ -60,12 +68,13 @@ pub(super) struct Comparison {
     pub scene: &'static str,
     pub ssim: f64,
     pub diff: usize,
+    pub alpha_diff_pixels: usize,
     pub max: u8,
 }
 
 impl Comparison {
     pub fn passed(&self) -> bool {
-        self.ssim.is_finite() && self.ssim >= 0.995
+        self.ssim.is_finite() && self.ssim >= 0.995 && self.alpha_diff_pixels == 0
     }
 }
 
@@ -109,11 +118,18 @@ pub(super) fn compare(
                 return Err(format!("{scene} {name}: non-finite SSIM"));
             }
             let (diff, max) = diff_rgba8(a, b);
+            // SSIM measures luminance. Both scenes require exact opacity.
+            let alpha_diff_pixels = a
+                .chunks_exact(4)
+                .zip(b.chunks_exact(4))
+                .filter(|(l, r)| l[3] != r[3])
+                .count();
             scores.push(Comparison {
                 pair: name,
                 scene,
                 ssim,
                 diff,
+                alpha_diff_pixels,
                 max,
             });
         }
@@ -183,11 +199,12 @@ pub(super) fn report(
         }
         let _ = write!(
             json,
-            r#"{{"scene":"{}","pair":"{}","ssim":{},"diff_pixels":{},"max_channel_diff":{},"passed":{}}}"#,
+            r#"{{"scene":"{}","pair":"{}","ssim":{},"diff_pixels":{},"alpha_diff_pixels":{},"max_channel_diff":{},"passed":{}}}"#,
             c.scene,
             c.pair,
             c.ssim,
             c.diff,
+            c.alpha_diff_pixels,
             c.max,
             c.passed()
         );
@@ -223,6 +240,37 @@ mod tests {
         assert_eq!(chosen, [2; 8]);
         assert_eq!(tried, [[1; 8], [2; 8]]);
         assert!(open_pair(std::iter::empty(), Ok).is_err());
+    }
+
+    #[test]
+    fn skips_adapter_without_memory_budget() {
+        let chosen = open_pair([[1; 8], [2; 8]].into_iter(), |id| {
+            require_budget(id == [2; 8])?;
+            Ok(id)
+        })
+        .unwrap();
+        assert_eq!(chosen, [2; 8]);
+    }
+
+    #[test]
+    fn rejects_alpha_only_difference_despite_unchanged_ssim() {
+        let f = fixture();
+        let baseline = compare(&f, &f, Some(&f), true).unwrap();
+        assert!(accepted(&baseline, true));
+        let mut vk = f.clone();
+        vk[0].framebuffer_rgba8[3] ^= 1;
+        let scores = compare(&f, &vk, Some(&f), true).unwrap();
+        assert!(!accepted(&scores, true));
+        assert!(!accepted(&scores[..2], false));
+        for (c, original) in scores.iter().zip(&baseline) {
+            let changed = c.scene == SCENES[0] && c.pair != "d3d12_reference";
+            assert_eq!(c.ssim, original.ssim);
+            assert_eq!(c.alpha_diff_pixels, usize::from(changed));
+            assert_eq!(c.passed(), !changed);
+        }
+        let json = report(&scores, true, &f, &vk, Some(&f));
+        assert_eq!(json.matches(r#""alpha_diff_pixels":1,"#).count(), 2);
+        assert!(json.contains(r#""full_parity_passed":false"#));
     }
 
     #[test]

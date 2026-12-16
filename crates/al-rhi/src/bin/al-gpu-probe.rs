@@ -578,6 +578,7 @@ fn run_m2(out_path: PathBuf) -> ProbeResult<()> {
             });
         let (vk, dx) = parity::open_pair(candidates, |luid| {
             let vk = VulkanDevice::new_for_luid(luid, Some(&recorder))?;
+            parity::require_budget(vk.adapter_info().capabilities.memory_budget)?;
             let dx = D3D12Device::new_for_luid(luid, Some(&recorder))?;
             parity::check_device(
                 vk.adapter_info().adapter_luid,
@@ -667,13 +668,17 @@ fn run_m2(out_path: PathBuf) -> ProbeResult<()> {
     for c in &scores {
         let status = if c.passed() { "PASS" } else { "FAIL" };
         let message = format!(
-            "{status} {} {} SSIM={:.9} diff_px={} max_ch_diff={}",
-            c.scene, c.pair, c.ssim, c.diff, c.max
+            "{status} {} {} SSIM={:.9} diff_px={} alpha_diff_pixels={} max_ch_diff={}",
+            c.scene, c.pair, c.ssim, c.diff, c.alpha_diff_pixels, c.max
         );
         println!("[m2] {message}");
         let mut fields = BTreeMap::new();
         fields.insert("ssim".to_owned(), TelemetryValue::F64(c.ssim));
         fields.insert("diff_pixels".to_owned(), TelemetryValue::U64(c.diff as u64));
+        fields.insert(
+            "alpha_diff_pixels".to_owned(),
+            TelemetryValue::U64(c.alpha_diff_pixels as u64),
+        );
         fields.insert(
             "max_channel_diff".to_owned(),
             TelemetryValue::U64(u64::from(c.max)),
@@ -821,9 +826,15 @@ fn run_m2(out_path: PathBuf) -> ProbeResult<()> {
     full_json.push_str("}\n");
 
     if let Some(parent) = out_path.parent() {
-        fs::create_dir_all(parent)?;
+        fs::create_dir_all(parent).map_err(|err| {
+            format!(
+                "Failed to create M2 trace directory {}: {err}",
+                parent.display()
+            )
+        })?;
     }
-    fs::write(&out_path, &full_json)?;
+    fs::write(&out_path, &full_json)
+        .map_err(|err| format!("Failed to write M2 trace {}: {err}", out_path.display()))?;
     println!(
         "[trace] wrote live hardware telemetry to {} (rows_lost={}, events={})",
         out_path.display(),
@@ -831,7 +842,7 @@ fn run_m2(out_path: PathBuf) -> ProbeResult<()> {
         snap.event_count
     );
     if !parity::accepted(&scores, cfg!(windows)) {
-        return Err("one or more M2 comparisons failed the SSIM >= 0.995 gate".into());
+        return Err("M2 comparisons require SSIM >= 0.995 and exact alpha".into());
     }
     if dx.is_some() {
         println!("[m2] PASS full parity: six comparisons on the same GPU");
