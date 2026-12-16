@@ -12,6 +12,8 @@ pub mod e2e_pipeline;
 pub mod external_exec;
 pub mod frame_pacer;
 pub mod full_com_boot;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod linux_abi;
 pub mod m7_full_stack;
 pub mod mapper;
 pub mod pe64_boot;
