@@ -883,6 +883,42 @@ fn run_m2(require_full: bool) -> ProbeResult<M2Report> {
     })
 }
 
+// Keep the previous trace intact on short writes, sync errors or failed replacement.
+// The temporary file must be on the destination filesystem for rename.
+fn replace_m2_file(
+    path: &std::path::Path,
+    write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let previous = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Some(meta.permissions()),
+        Ok(_) => return Err(std::io::Error::other("expected a regular M2 report file")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = path.with_file_name(format!(".al-m2-{}-{suffix}.tmp", std::process::id()));
+    let mut file = fs::File::create_new(&tmp)?;
+    let result = (|| {
+        if let Some(permissions) = previous {
+            if permissions.readonly() {
+                return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+            }
+            file.set_permissions(permissions)?;
+        }
+        write(&mut file)?;
+        file.sync_all()
+    })();
+    drop(file);
+    let result = result.and_then(|_| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
 fn write_m2_trace(path: &std::path::Path, json: &str) -> ProbeResult<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| {
@@ -892,8 +928,13 @@ fn write_m2_trace(path: &std::path::Path, json: &str) -> ProbeResult<()> {
             )
         })?;
     }
-    fs::write(path, json)
-        .map_err(|err| format!("Failed to write M2 trace {}: {err}", path.display()))?;
+    // Pipes such as /dev/stdout cannot be replaced. Never rename over special files.
+    let result = if fs::metadata(path).is_ok_and(|meta| !meta.is_file()) {
+        fs::write(path, json)
+    } else {
+        replace_m2_file(path, |file| file.write_all(json.as_bytes()))
+    };
+    result.map_err(|err| format!("Failed to write M2 trace {}: {err}", path.display()))?;
     Ok(())
 }
 
@@ -14301,7 +14342,14 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        fs::write(&path, r#"{"full_parity_passed":true}"#).unwrap();
+        let previous = r#"{"full_parity_passed":true}"#;
+        fs::write(&path, previous).unwrap();
+        let short = replace_m2_file(&path, |file| {
+            file.write_all(b"partial")?;
+            Err(std::io::Error::other("injected write failure"))
+        });
+        assert!(short.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), previous);
         let err = save_m2_report(Some(path.clone()), Err("shader \"error\"\n".into())).unwrap_err();
         let diagnostic = fs::read_to_string(&path).unwrap();
         let failed = M2Report {
