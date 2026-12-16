@@ -127,33 +127,34 @@ const FUNC_CODE_INST_GEP: u32 = 43;
 const FUNC_CODE_INST_STORE: u32 = 44;
 
 // ---- DXIL `dx.op.*` Opcode Numbers (`DxilConstants.h`) ----
+// Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/include/dxc/DXIL/DxilConstants.h
 
 const DXOP_LOAD_INPUT: u32 = 4;
 const DXOP_STORE_OUTPUT: u32 = 5;
-const DXOP_COS: u32 = 6;
-const DXOP_SIN: u32 = 7;
-const DXOP_TAN: u32 = 8;
-const DXOP_ACOS: u32 = 9;
-const DXOP_ASIN: u32 = 10;
-const DXOP_ATAN: u32 = 11;
-const DXOP_EXP: u32 = 15;
-const DXOP_FRC: u32 = 16;
-const DXOP_LOG: u32 = 17;
-const DXOP_SQRT: u32 = 18;
-const DXOP_RSQRT: u32 = 19;
-const DXOP_ROUND_NE: u32 = 20;
-const DXOP_ROUND_NI: u32 = 21;
-const DXOP_ROUND_PI: u32 = 22;
-const DXOP_ROUND_Z: u32 = 23;
-const DXOP_BFREV: u32 = 24;
-const DXOP_COUNTBITS: u32 = 25;
-const DXOP_FIRSTBIT_LO: u32 = 26;
-const DXOP_FIRSTBIT_HI: u32 = 27;
-const DXOP_FIRSTBIT_SHI: u32 = 28;
-const DXOP_FABS: u32 = 29;
-const DXOP_SATURATE: u32 = 30;
-const DXOP_ISNAN: u32 = 31;
-const DXOP_ISINF: u32 = 32;
+const DXOP_FABS: u32 = 6;
+const DXOP_SATURATE: u32 = 7;
+const DXOP_ISNAN: u32 = 8;
+const DXOP_ISINF: u32 = 9;
+const DXOP_COS: u32 = 12;
+const DXOP_SIN: u32 = 13;
+const DXOP_TAN: u32 = 14;
+const DXOP_ACOS: u32 = 15;
+const DXOP_ASIN: u32 = 16;
+const DXOP_ATAN: u32 = 17;
+const DXOP_EXP: u32 = 21;
+const DXOP_FRC: u32 = 22;
+const DXOP_LOG: u32 = 23;
+const DXOP_SQRT: u32 = 24;
+const DXOP_RSQRT: u32 = 25;
+const DXOP_ROUND_NE: u32 = 26;
+const DXOP_ROUND_NI: u32 = 27;
+const DXOP_ROUND_PI: u32 = 28;
+const DXOP_ROUND_Z: u32 = 29;
+const DXOP_BFREV: u32 = 30;
+const DXOP_COUNTBITS: u32 = 31;
+const DXOP_FIRSTBIT_LO: u32 = 32;
+const DXOP_FIRSTBIT_HI: u32 = 33;
+const DXOP_FIRSTBIT_SHI: u32 = 34;
 const DXOP_FMAX: u32 = 35;
 const DXOP_FMIN: u32 = 36;
 const DXOP_IMAX: u32 = 37;
@@ -1138,7 +1139,11 @@ struct ParsedDxilModule {
     entry_function: Option<ParsedFunction>,
 }
 
+// Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/lib/Bitcode/Reader/BitcodeReader.cpp
 fn decode_sign_rotated_vbr(v: u64) -> i64 {
+    if v == 1 {
+        return i64::MIN;
+    }
     let mag = (v >> 1) as i64;
     if (v & 1) != 0 {
         mag.wrapping_neg()
@@ -1668,6 +1673,28 @@ fn extract_dxil_metadata(
     }
 }
 
+// Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/DXIL.rst#signature-element
+fn normalize_dxil_semantic_kind_to_d3d_name(semantic_kind: u32) -> u32 {
+    match semantic_kind {
+        1 => 6,   // VertexID -> D3D_NAME_VERTEX_ID
+        2 => 8,   // InstanceID -> D3D_NAME_INSTANCE_ID
+        3 => 1,   // Position -> D3D_NAME_POSITION
+        16 => 64, // Target -> D3D_NAME_TARGET
+        17 => 65, // Depth -> D3D_NAME_DEPTH
+        _ => 0,
+    }
+}
+
+// Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/include/dxc/DXIL/DxilConstants.h
+fn normalize_dxil_comp_type_to_dxbc(comp_type: u32) -> u32 {
+    match comp_type {
+        4 => 2, // DXIL I32 -> DXBC SINT32 (2)
+        5 => 1, // DXIL U32 -> DXBC UINT32 (1)
+        9 => 3, // DXIL F32 -> DXBC FLOAT32 (3)
+        other => other,
+    }
+}
+
 fn parse_dxil_sig_elem(
     metadata: &[MetadataItem],
     values: &[LlvmValue],
@@ -1678,13 +1705,16 @@ fn parse_dxil_sig_elem(
     let semantic_name = md_as_str(metadata, fields.get(1).copied().flatten())
         .unwrap_or("TEXCOORD")
         .to_owned();
-    let comp_type =
+    let raw_comp_type =
         md_as_int(metadata, values, fields.get(2).copied().flatten()).unwrap_or(9) as u32;
+    let comp_type = normalize_dxil_comp_type_to_dxbc(raw_comp_type);
+    // Field 3 is DXIL SemanticKind (field 5 is InterpolationMode).
+    let raw_sem_kind =
+        md_as_int(metadata, values, fields.get(3).copied().flatten()).unwrap_or(0) as u32;
+    let sys_val_kind = normalize_dxil_semantic_kind_to_d3d_name(raw_sem_kind);
     let semantic_index = md_as_node(metadata, fields.get(4).copied().flatten())
         .and_then(|n| md_as_int(metadata, values, n.first().copied().flatten()))
         .unwrap_or(0) as u32;
-    let sys_val_kind =
-        md_as_int(metadata, values, fields.get(5).copied().flatten()).unwrap_or(0) as u32;
     let rows = md_as_int(metadata, values, fields.get(6).copied().flatten()).unwrap_or(1) as u32;
     let cols = md_as_int(metadata, values, fields.get(7).copied().flatten()).unwrap_or(4) as u32;
     let start_row = md_as_int(metadata, values, fields.get(8).copied().flatten())
@@ -2312,6 +2342,10 @@ fn parse_function_block(
                     FUNC_CODE_INST_CALL => {
                         let cc_info = rec.ops.get(1).copied().unwrap_or(0);
                         let mut c = 2usize;
+                        // Spec: LLVM 3.7 BitcodeReader.cpp — CALL_FMF (bit 17) precedes explicit fn type & callee.
+                        if (cc_info & (1 << 17)) != 0 {
+                            c += 1;
+                        }
                         let explicit_fn_ty = if (cc_info & (1 << 15)) != 0 {
                             let fty = *rec.ops.get(c).unwrap_or(&0) as usize;
                             c += 1;
@@ -2530,10 +2564,10 @@ fn parse_dxil_module(
                     }
                     let raw_ty = rec.ops.first().copied().unwrap_or(0) as usize;
                     let flags = rec.ops.get(1).copied().unwrap_or(0);
+                    // Spec: LLVM 3.7 BitcodeReader.cpp — `(flags & 2) != 0` means `raw_ty` is the explicit
+                    // value/pointee type and must be wrapped in a Pointer; `(flags & 2) == 0` is already Pointer.
                     let explicit_ty = (flags & 2) != 0;
                     let ptr_ty = if explicit_ty {
-                        raw_ty
-                    } else {
                         let aspace = (flags >> 2) as u32;
                         let new_idx = types.len();
                         types.push(LlvmType::Pointer {
@@ -2541,6 +2575,8 @@ fn parse_dxil_module(
                             addr_space: aspace,
                         });
                         new_idx
+                    } else {
+                        raw_ty
                     };
                     let init = rec.ops.get(2).copied().and_then(|v| {
                         if v == 0 {
@@ -3421,7 +3457,7 @@ impl<'a> DxilSpirvCtx<'a> {
             let is_vid =
                 inp.sys_val_kind == 6 || inp.semantic_name.eq_ignore_ascii_case("SV_VERTEXID");
             let is_iid =
-                inp.sys_val_kind == 7 || inp.semantic_name.eq_ignore_ascii_case("SV_INSTANCEID");
+                inp.sys_val_kind == 8 || inp.semantic_name.eq_ignore_ascii_case("SV_INSTANCEID");
             if self.module.stage == ShaderStage::Vertex && is_vid {
                 if self.in_vertex_id.is_none() {
                     let v = self.spv.alloc();
@@ -3479,8 +3515,9 @@ impl<'a> DxilSpirvCtx<'a> {
         for outp in &self.module.outputs {
             let is_pos =
                 outp.sys_val_kind == 1 || outp.semantic_name.eq_ignore_ascii_case("SV_POSITION");
-            let is_depth =
-                outp.sys_val_kind == 17 || outp.semantic_name.eq_ignore_ascii_case("SV_DEPTH");
+            let is_depth = outp.sys_val_kind == 65
+                || outp.sys_val_kind == 17
+                || outp.semantic_name.eq_ignore_ascii_case("SV_DEPTH");
             if self.module.stage == ShaderStage::Vertex && is_pos {
                 if self.out_pos_var.is_none() {
                     let v = self.spv.alloc();
@@ -4067,30 +4104,67 @@ impl<'a> DxilSpirvCtx<'a> {
                 let is_float = want_spv == self.t_f32;
                 let (l, _) = self.resolve_val_scalar(*lhs, func_values, Some(want_spv));
                 let (r, _) = self.resolve_val_scalar(*rhs, func_values, Some(want_spv));
+                // Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/include/llvm/Bitcode/LLVMBitCodes.h
+                // LLVM 3.7 `llvm::bitc::BinaryOpcodes` overloads integer and float ops by operand type.
                 let spv_op = match op {
-                    0 => OP_I_ADD,
-                    1 => OP_F_ADD,
-                    2 => OP_I_SUB,
-                    3 => OP_F_SUB,
-                    4 => OP_I_MUL,
-                    5 => OP_F_MUL,
-                    6 => OP_U_DIV,
-                    7 => OP_S_DIV,
-                    8 => OP_F_DIV,
-                    9 => OP_U_MOD,
-                    10 => OP_S_REM,
-                    11 => OP_F_REM,
-                    12 => OP_SHIFT_LEFT_LOGICAL,
-                    13 => OP_SHIFT_RIGHT_LOGICAL,
-                    14 => OP_SHIFT_RIGHT_ARITHMETIC,
-                    15 => OP_BITWISE_AND,
-                    16 => OP_BITWISE_OR,
-                    17 => OP_BITWISE_XOR,
+                    0 => {
+                        if is_float {
+                            OP_F_ADD
+                        } else {
+                            OP_I_ADD
+                        }
+                    }
+                    1 => {
+                        if is_float {
+                            OP_F_SUB
+                        } else {
+                            OP_I_SUB
+                        }
+                    }
+                    2 => {
+                        if is_float {
+                            OP_F_MUL
+                        } else {
+                            OP_I_MUL
+                        }
+                    }
+                    3 => OP_U_DIV,
+                    4 => {
+                        if is_float {
+                            OP_F_DIV
+                        } else {
+                            OP_S_DIV
+                        }
+                    }
+                    5 => OP_U_MOD,
+                    6 => {
+                        if is_float {
+                            OP_F_REM
+                        } else {
+                            OP_S_REM
+                        }
+                    }
+                    7 => OP_SHIFT_LEFT_LOGICAL,
+                    8 => OP_SHIFT_RIGHT_LOGICAL,
+                    9 => OP_SHIFT_RIGHT_ARITHMETIC,
+                    10 => OP_BITWISE_AND,
+                    11 => OP_BITWISE_OR,
+                    12 => OP_BITWISE_XOR,
                     _ if is_float => OP_F_ADD,
                     _ => OP_I_ADD,
                 };
-                let out = self.spv.alloc();
-                SpvEmitter::inst(&mut self.spv.body, spv_op, &[want_spv, out, l, r]);
+                // SPIR-V 1.5 requires unsigned integer Result Type (`Signedness = 0`) for OpUDiv/OpUMod.
+                let out = if matches!(spv_op, OP_U_DIV | OP_U_MOD) && want_spv != self.t_u32 {
+                    let lu = self.bitcast_to(self.t_u32, l, want_spv);
+                    let ru = self.bitcast_to(self.t_u32, r, want_spv);
+                    let u_out = self.spv.alloc();
+                    SpvEmitter::inst(&mut self.spv.body, spv_op, &[self.t_u32, u_out, lu, ru]);
+                    self.bitcast_to(want_spv, u_out, self.t_u32)
+                } else {
+                    let res = self.spv.alloc();
+                    SpvEmitter::inst(&mut self.spv.body, spv_op, &[want_spv, res, l, r]);
+                    res
+                };
                 self.body_ops += 1;
                 self.val_map.insert(
                     *res_id,
@@ -4379,7 +4453,7 @@ impl<'a> DxilSpirvCtx<'a> {
                         s.sys_val_kind == 6 || s.semantic_name.eq_ignore_ascii_case("SV_VERTEXID")
                     });
                     let is_iid = sig.is_some_and(|s| {
-                        s.sys_val_kind == 7 || s.semantic_name.eq_ignore_ascii_case("SV_INSTANCEID")
+                        s.sys_val_kind == 8 || s.semantic_name.eq_ignore_ascii_case("SV_INSTANCEID")
                     });
                     let loc = sig.map_or(sig_id, |s| s.start_row);
                     let col_eff = sig.map_or(col, |s| (s.start_col + col).min(3));
@@ -4458,7 +4532,9 @@ impl<'a> DxilSpirvCtx<'a> {
                     s.sys_val_kind == 1 || s.semantic_name.eq_ignore_ascii_case("SV_POSITION")
                 });
                 let is_depth = sig.is_some_and(|s| {
-                    s.sys_val_kind == 17 || s.semantic_name.eq_ignore_ascii_case("SV_DEPTH")
+                    s.sys_val_kind == 65
+                        || s.sys_val_kind == 17
+                        || s.semantic_name.eq_ignore_ascii_case("SV_DEPTH")
                 });
                 let loc = sig.map_or(sig_id, |s| s.start_row);
                 let col_eff = sig.map_or(col, |s| (s.start_col + col).min(3));
@@ -5998,11 +6074,11 @@ pub fn build_m8_dxil_pixel_dxbc() -> Vec<u8> {
     w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[15, 0, 1, 0]);
 
     // Constants starting at 8:
-    // 8:0, 9:1, 10:4, 11:5, 12:6, 13:7(Sin), 14:30(Sat), 15:35(FMax), 16:57(CH), 17:60(Sample), 18:82(Discard)
+    // 8:0, 9:1, 10:4, 11:5, 12:12(Cos), 13:13(Sin), 14:7(Sat), 15:35(FMax), 16:57(CH), 17:60(Sample), 18:82(Discard)
     // 19: i8 0, 20: i8 1, 21: i8 2, 22: i8 3, 23: i1 0, 24: f32 0.0, 25: f32 1.0, 26: f32 -1.0
     let cb = w.enter_subblock(4, CONSTANTS_BLOCK_ID, 4);
     w.write_unabbrev(4, CST_CODE_SETTYPE, &[2]);
-    for iv in [0, 1, 4, 5, 6, 7, 30, 35, 57, 60, 82] {
+    for iv in [0, 1, 4, 5, 12, 13, 7, 35, 57, 60, 82] {
         w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(iv)]);
     }
     w.write_unabbrev(4, CST_CODE_SETTYPE, &[3]);
@@ -6460,11 +6536,11 @@ pub fn build_m8_dxil_compute_dxbc() -> Vec<u8> {
     w.write_unabbrev(
         4,
         FUNC_CODE_INST_BINOP,
-        &[rel(cur, in_val), rel(cur, mul_k), 5],
-    ); // FMul
+        &[rel(cur, in_val), rel(cur, mul_k), 2],
+    ); // BINOP_MUL (FMul)
     let m1 = cur;
     cur += 1;
-    w.write_unabbrev(4, FUNC_CODE_INST_BINOP, &[rel(cur, m1), rel(cur, 26), 1]); // FAdd + 1.0
+    w.write_unabbrev(4, FUNC_CODE_INST_BINOP, &[rel(cur, m1), rel(cur, 26), 0]); // BINOP_ADD (FAdd + 1.0)
     let t_res = cur;
     cur += 1;
     w.write_unabbrev(4, FUNC_CODE_INST_BR, &[3]);
@@ -6473,8 +6549,8 @@ pub fn build_m8_dxil_compute_dxbc() -> Vec<u8> {
     w.write_unabbrev(
         4,
         FUNC_CODE_INST_BINOP,
-        &[rel(cur, in_val), rel(cur, 27), 1],
-    ); // FAdd + 2.0
+        &[rel(cur, in_val), rel(cur, 27), 0],
+    ); // BINOP_ADD (FAdd + 2.0)
     let f_res = cur;
     cur += 1;
     w.write_unabbrev(4, FUNC_CODE_INST_BR, &[3]);
@@ -6686,5 +6762,229 @@ mod tests {
         bad_abbrev.write_bits(12, 4); // undefined abbrev ID 12
         bad_abbrev.end_subblock(2, mb2);
         assert!(parse_bitcode_stream(&bad_abbrev.finish()).is_err());
+    }
+
+    #[test]
+    fn dxil_official_llvm37_encodings_binop_fmf_globalvar_sig_and_udiv_spirv() {
+        // 1. decode_sign_rotated_vbr(1) must return i64::MIN per LLVM 3.7 bitcode spec.
+        assert_eq!(decode_sign_rotated_vbr(0), 0);
+        assert_eq!(decode_sign_rotated_vbr(1), i64::MIN);
+        assert_eq!(decode_sign_rotated_vbr(2), 1);
+        assert_eq!(decode_sign_rotated_vbr(3), -1);
+
+        // 2. parse_dxil_sig_elem reads SemanticKind from field 3 (not InterpMode at field 5)
+        //    and normalizes DXIL SemanticKind / CompType to DXBC D3D_NAME / component type.
+        let values = vec![
+            LlvmValue {
+                ty: 0,
+                name: None,
+                kind: LlvmValueKind::Constant {
+                    ty: 0,
+                    val: LlvmConstant::Int(0),
+                },
+            }, // 0: sig_id = 0
+            LlvmValue {
+                ty: 0,
+                name: None,
+                kind: LlvmValueKind::Constant {
+                    ty: 0,
+                    val: LlvmConstant::Int(4),
+                },
+            }, // 1: DXIL CompType::I32 (4)
+            LlvmValue {
+                ty: 0,
+                name: None,
+                kind: LlvmValueKind::Constant {
+                    ty: 0,
+                    val: LlvmConstant::Int(2),
+                },
+            }, // 2: DXIL SemanticKind::InstanceID (2)
+            LlvmValue {
+                ty: 0,
+                name: None,
+                kind: LlvmValueKind::Constant {
+                    ty: 0,
+                    val: LlvmConstant::Int(1),
+                },
+            }, // 3: InterpMode::Constant (1) — must NOT be mistaken for SV_Position!
+        ];
+        let metadata = vec![
+            MetadataItem::Value { ty: 0, val_id: 0 }, // 0: sig_id = 0
+            MetadataItem::String("SV_InstanceID".to_owned()), // 1
+            MetadataItem::Value { ty: 0, val_id: 1 }, // 2: comp_type = 4 (I32)
+            MetadataItem::Value { ty: 0, val_id: 2 }, // 3: SemanticKind = 2 (InstanceID)
+            MetadataItem::Node(vec![Some(0)]),        // 4: semantic_index = [0]
+            MetadataItem::Value { ty: 0, val_id: 3 }, // 5: InterpMode = 1 (Constant)
+            MetadataItem::Value { ty: 0, val_id: 3 }, // 6: rows = 1
+            MetadataItem::Value { ty: 0, val_id: 3 }, // 7: cols = 1
+            MetadataItem::Value { ty: 0, val_id: 0 }, // 8: start_row = 0
+            MetadataItem::Value { ty: 0, val_id: 0 }, // 9: start_col = 0
+            MetadataItem::Node(vec![
+                Some(0),
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(4),
+                Some(5),
+                Some(6),
+                Some(7),
+                Some(8),
+                Some(9),
+            ]), // 10: sig elem node
+        ];
+        let sig = parse_dxil_sig_elem(&metadata, &values, Some(10)).expect("sig elem");
+        assert_eq!(sig.sys_val_kind, 8); // D3D_NAME_INSTANCE_ID
+        assert_eq!(sig.comp_type, 2); // DXBC SINT32 (triggers Flat decoration)
+
+        // 3. Hand-assembled LLVM 3.7 bitcode exercising:
+        //    - MODULE_CODE_GLOBALVAR with explicitType=1 (`flags = 2 | (3 << 2)`) -> Pointer(f32, addrspace=3)
+        //    - FUNC_CODE_INST_CALL with CALL_FMF (`cc_info = 1 << 17`) + extra FMF word before callee
+        //    - Official DXIL opcodes: FAbs=6, Saturate=7, Sin=13, Sqrt=24
+        //    - Official LLVM 3.7 BinaryOpcodes: 0=FAdd, 2=FMul, 3=UDiv (emits OpUDiv on unsigned t_u32)
+        let mut w = BitcodeWriter::new();
+        let mb = w.enter_subblock(2, MODULE_BLOCK_ID, 4);
+        w.write_unabbrev(4, MODULE_CODE_VERSION, &[1]); // relative value IDs
+
+        let tb = w.enter_subblock(4, TYPE_BLOCK_ID_NEW, 4);
+        w.write_unabbrev(4, TYPE_CODE_NUMENTRY, &[8]);
+        w.write_unabbrev(4, TYPE_CODE_VOID, &[]); // 0: void
+        w.write_unabbrev(4, TYPE_CODE_FLOAT, &[]); // 1: f32
+        w.write_unabbrev(4, TYPE_CODE_INTEGER, &[32]); // 2: i32
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0]); // 3: void()
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 1, 2, 1]); // 4: f32(i32, f32) [dx.op.unary.f32]
+        w.write_unabbrev(4, TYPE_CODE_STRUCT_NAMED, &[0, 2]); // 5: %dx.types.Handle
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 5, 2, 2, 2, 2]); // 6: dummy
+        w.write_unabbrev(4, TYPE_CODE_POINTER, &[1, 3]); // 7: float addrspace(3)*
+        w.end_subblock(4, tb);
+
+        // GlobalVar #0: explicitType = 1 (flags = 2 | (3 << 2) = 14) with pointee type 1 (f32)
+        w.write_unabbrev(4, MODULE_CODE_GLOBALVAR, &[1, 14, 0, 0, 0, 0]);
+        // Function #1: main, Function #2: dx.op.unary.f32
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[3, 0, 0, 0]);
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[4, 0, 1, 0]);
+
+        // Constants starting at val_id = 3:
+        // 3: i32 6 (FAbs), 4: i32 13 (Sin), 5: i32 24 (Sqrt), 6: i32 10, 7: i32 3, 8: f32 2.0, 9: f32 4.0
+        let cb = w.enter_subblock(4, CONSTANTS_BLOCK_ID, 4);
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[2]);
+        for iv in [6i64, 13, 24, 10, 3] {
+            w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(iv)]);
+        }
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[1]);
+        w.write_unabbrev(4, CST_CODE_FLOAT, &[u64::from(2.0f32.to_bits())]); // 8
+        w.write_unabbrev(4, CST_CODE_FLOAT, &[u64::from(4.0f32.to_bits())]); // 9
+        w.end_subblock(4, cb);
+
+        let vst = w.enter_subblock(4, VALUE_SYMTAB_BLOCK_ID, 4);
+        for (vid, sname) in [(1u64, "main"), (2, "dx.op.unary.f32")] {
+            let mut ops = vec![vid];
+            ops.extend(sname.bytes().map(u64::from));
+            w.write_unabbrev(4, VST_CODE_ENTRY, &ops);
+        }
+        w.end_subblock(4, vst);
+
+        let fb = w.enter_subblock(4, FUNCTION_BLOCK_ID, 4);
+        w.write_unabbrev(4, FUNC_CODE_DECLAREBLOCKS, &[1]);
+        let mut cur = 10usize;
+        let rel = |c: usize, id: usize| (c - id) as u64;
+        // 10: fmul 2.0 * 4.0 (LLVM 3.7 BINOP_MUL = 2)
+        w.write_unabbrev(4, FUNC_CODE_INST_BINOP, &[rel(cur, 8), rel(cur, 9), 2]);
+        let prod = cur;
+        cur += 1;
+        // 11: fadd prod + 2.0 (LLVM 3.7 BINOP_ADD = 0)
+        w.write_unabbrev(4, FUNC_CODE_INST_BINOP, &[rel(cur, prod), rel(cur, 8), 0]);
+        let sum = cur;
+        cur += 1;
+        // 12: udiv 10 / 3 (LLVM 3.7 BINOP_UDIV = 3)
+        w.write_unabbrev(4, FUNC_CODE_INST_BINOP, &[rel(cur, 6), rel(cur, 7), 3]);
+        cur += 1;
+        // 13: call dx.op.unary.f32(6=FAbs, sum) with CALL_FMF (cc_info = 1 << 17, fmf = 0x1F)
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[0, 1u64 << 17, 0x1F, rel(cur, 2), rel(cur, 3), rel(cur, sum)],
+        );
+        let abs_v = cur;
+        cur += 1;
+        // 14: call dx.op.unary.f32(13=Sin, abs_v) with CALL_FMF
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[
+                0,
+                1u64 << 17,
+                0x1F,
+                rel(cur, 2),
+                rel(cur, 4),
+                rel(cur, abs_v),
+            ],
+        );
+        let sin_v = cur;
+        cur += 1;
+        // 15: call dx.op.unary.f32(24=Sqrt, sin_v)
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[0, 0, rel(cur, 2), rel(cur, 5), rel(cur, sin_v)],
+        );
+        w.write_unabbrev(4, FUNC_CODE_INST_RET, &[]);
+        w.end_subblock(4, fb);
+        w.end_subblock(2, mb);
+
+        let bc = w.finish();
+        let dxil_chunk = wrap_bitcode_as_dxil_chunk(DxbcProgramStage::Compute, 6, 0, &bc);
+        let container_bytes = crate::dxbc::build_dxbc_container(&[(b"DXIL", &dxil_chunk)]);
+        let container = parse_dxbc_container(&container_bytes).expect("parse container");
+        let parsed = parse_dxil_module(
+            &bc,
+            Some((ShaderStage::Compute, 6, 0)),
+            &container.input_signature,
+            &container.output_signature,
+        )
+        .expect("parse dxil module");
+
+        // Verify GlobalVar #0 was wrapped in Pointer { pointee: 1 (Float), addr_space: 3 }.
+        assert!(matches!(
+            parsed.types.get(parsed.module_values[0].ty),
+            Some(LlvmType::Pointer {
+                pointee: 1,
+                addr_space: 3
+            })
+        ));
+
+        // Lower to SPIR-V and verify valid SPIR-V with OpFMul, OpFAdd, OpUDiv, FAbs, Sin, Sqrt.
+        let lowered =
+            lower_dxil_container_to_spirv(&container, "dxil_spec_audit", WaveTarget::Wave32, None)
+                .expect("lower dxil to spirv");
+        validate_spirv(&lowered.spirv.words).expect("valid SPIR-V 1.5");
+
+        let mut saw_fmul = false;
+        let mut saw_fadd = false;
+        let mut saw_udiv = false;
+        let mut saw_fabs = false;
+        let mut saw_sin = false;
+        let mut saw_sqrt = false;
+        let mut idx = 5usize;
+        while idx < lowered.spirv.words.len() {
+            let hdr = lowered.spirv.words[idx];
+            let wc = (hdr >> 16) as usize;
+            let op = (hdr & 0xFFFF) as u16;
+            if op == OP_F_MUL {
+                saw_fmul = true;
+            } else if op == OP_F_ADD {
+                saw_fadd = true;
+            } else if op == OP_U_DIV {
+                saw_udiv = true;
+            } else if op == OP_EXT_INST && wc >= 5 {
+                match lowered.spirv.words[idx + 4] {
+                    GLSL_F_ABS => saw_fabs = true,
+                    GLSL_SIN => saw_sin = true,
+                    GLSL_SQRT => saw_sqrt = true,
+                    _ => {}
+                }
+            }
+            idx += wc.max(1);
+        }
+        assert!(saw_fmul && saw_fadd && saw_udiv && saw_fabs && saw_sin && saw_sqrt);
     }
 }
