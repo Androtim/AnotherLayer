@@ -31,6 +31,25 @@ use al_core::{AlError, ErrorKind};
 use std::collections::BTreeMap;
 use std::ptr;
 
+fn bindless_binding_flags(
+    counts: impl Iterator<Item = u32>,
+    any_bindless: bool,
+    descriptor_indexing: bool,
+    partially_bound: bool,
+    update_after_bind: bool,
+) -> Vec<crate::vulkan::VkFlags> {
+    if !any_bindless || !descriptor_indexing || !partially_bound {
+        return Vec::new();
+    }
+    let mut array_flags = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
+    if update_after_bind {
+        array_flags |= VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+    }
+    counts
+        .map(|count| if count > 1 { array_flags } else { 0 })
+        .collect()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct SamplerKey {
     pub filter: u32,
@@ -330,24 +349,15 @@ impl D3d12VkExecutor {
                 },
             )
             .collect();
-        let bind_flags: Vec<crate::vulkan::VkFlags> = seen
-            .values()
-            .map(|&(_, _, count)| {
-                if count > 1 && allow_bindless {
-                    let mut f = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
-                    if self.vk_dev.adapter_info().capabilities.update_after_bind {
-                        f |= VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
-                    }
-                    f
-                } else {
-                    0
-                }
-            })
-            .collect();
-        let use_update_after_bind_flags = any_bindless
-            && allow_bindless
-            && !bind_flags.is_empty()
-            && self.vk_dev.adapter_info().capabilities.partially_bound;
+        let caps = &self.vk_dev.adapter_info().capabilities;
+        let bind_flags = bindless_binding_flags(
+            dsl_bindings.iter().map(|b| b.descriptor_count),
+            any_bindless,
+            allow_bindless,
+            caps.partially_bound,
+            caps.update_after_bind,
+        );
+        let has_binding_flags = !bind_flags.is_empty();
         let flags_ci = VkDescriptorSetLayoutBindingFlagsCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
             p_next: ptr::null(),
@@ -356,13 +366,12 @@ impl D3d12VkExecutor {
         };
         let dsl_ci = VkDescriptorSetLayoutCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-            p_next: if use_update_after_bind_flags {
+            p_next: if has_binding_flags {
                 (&raw const flags_ci).cast()
             } else {
                 ptr::null()
             },
-            flags: if use_update_after_bind_flags
-                && self.vk_dev.adapter_info().capabilities.update_after_bind
+            flags: if has_binding_flags && self.vk_dev.adapter_info().capabilities.update_after_bind
             {
                 VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT
             } else {
@@ -423,8 +432,8 @@ impl D3d12VkExecutor {
                 "vkCreatePipelineLayout failed",
             ));
         }
-        let uses_update_after_bind = use_update_after_bind_flags
-            && self.vk_dev.adapter_info().capabilities.update_after_bind;
+        let uses_update_after_bind =
+            has_binding_flags && self.vk_dev.adapter_info().capabilities.update_after_bind;
         let mut descriptor_counts = [0u32; 4];
         for &(_, ty, _, count) in &seen
             .iter()
@@ -798,5 +807,32 @@ impl D3d12VkExecutor {
             );
         }
         Ok(dset)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bindless_binding_flags, BINDLESS_DESCRIPTOR_ARRAY_CAPACITY};
+
+    #[test]
+    fn bindless_binding_flags_fixed_arrays() {
+        // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkDescriptorBindingFlagBits.html
+        let n = BINDLESS_DESCRIPTOR_ARRAY_CAPACITY;
+        let flags = |counts: &[u32], update| {
+            bindless_binding_flags(counts.iter().copied(), true, true, true, update)
+        };
+        assert_eq!(flags(&[1], false), [0x00]);
+        assert_eq!(flags(&[n], false), [0x04]);
+        assert_eq!(flags(&[n], true), [0x05]);
+        assert_eq!(flags(&[n, 1, n], true), [0x05, 0x00, 0x05]);
+        assert_eq!(flags(&[1, n], false), [0x00, 0x04]);
+    }
+
+    #[test]
+    fn bindless_binding_flags_omit_chain_without_required_features() {
+        let counts = [BINDLESS_DESCRIPTOR_ARRAY_CAPACITY];
+        assert!(bindless_binding_flags(counts.into_iter(), true, false, true, true).is_empty());
+        assert!(bindless_binding_flags(counts.into_iter(), true, true, false, true).is_empty());
+        assert!(bindless_binding_flags([1].into_iter(), false, true, true, true).is_empty());
     }
 }
