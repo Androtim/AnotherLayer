@@ -4,8 +4,8 @@
     {
       "date": "2026-12-16",
       "file": "2026-12-16.json",
-      "title": "Day 2: AnotherLayer Rebrand, RTX 5090 & RTX 3060 30-Min Soaks PASS, Stage 7 (M6) COMPLETE & Stage 8 (M7) Meshlet Culling + Auto-LOD, FramePacer & Winsock Sandbox (Entries #20–#30)",
-      "stage": "Stage 8 (M7) Active — 7 of 10 Stages Complete (M0–M6 Done!)",
+      "title": "Day 2: AnotherLayer Rebrand, RTX 5090 & RTX 3060 30-Min Soaks PASS, Stage 7 & Stage 8 (M7) COMPLETE -> Stage 9 (M8) Active (Entries #20–#31)",
+      "stage": "Stage 9 (M8) Active — 8 of 10 Stages Complete (M0–M7 Done!)",
       "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"]
     },
     {

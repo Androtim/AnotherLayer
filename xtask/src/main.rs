@@ -1289,6 +1289,24 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
         );
     }
 
+    if let Some(val) = load_json(
+        root,
+        "progress/traces/m7-full-stack-hardware.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_live_hardware_trace(
+            &val,
+            "progress/traces/m7-full-stack-hardware.json",
+            &mut violations,
+        );
+        validate_m7_full_stack_trace(
+            &val,
+            "progress/traces/m7-full-stack-hardware.json",
+            &mut violations,
+        );
+    }
+
     if violations.is_empty() {
         Ok(checked)
     } else {
@@ -2910,6 +2928,73 @@ fn validate_m7_meshlet_lod_trace(val: &JsonVal, path: &str, violations: &mut Vec
                 detail: format!("M7 Meshlet LOD trace requires `{zero_key} == 0`"),
             }),
         }
+    }
+}
+
+fn validate_m7_full_stack_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
+    let Some(obj) = val.as_obj() else {
+        return;
+    };
+    let Some(m7) = obj.get("m7_full_stack").and_then(JsonVal::as_obj) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M7 Full-Stack trace missing `m7_full_stack` object".to_owned(),
+        });
+        return;
+    };
+    for (key, min_val) in [
+        ("width", 1280.0),
+        ("height", 720.0),
+        ("frames_rendered", 120.0),
+        ("blas_count", 4.0),
+        ("tlas_instance_count", 10.0),
+        ("shadowed_pixels_last_frame", 20_000.0),
+        ("rt_reflection_hits_last_frame", 50_000.0),
+        ("offscreen_arch_rt_hits_last_frame", 1_000.0),
+        ("volumetric_shaft_pixels_last_frame", 50_000.0),
+        ("shader_pool_shaders_compiled", 32.0),
+        ("audio_sample_rate_hz", 48_000.0),
+        ("audio_voices", 4.0),
+        ("audio_frames_mixed", 96_000.0),
+        ("audio_frames_drained", 96_000.0),
+        ("pacing_avg_fps", 55.0),
+        ("non_zero_pixels", 800_000.0),
+    ] {
+        match m7.get(key) {
+            Some(JsonVal::Num(n)) if *n >= min_val => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M7 Full-Stack trace requires `{key} >= {min_val}`"),
+            }),
+        }
+    }
+    for zero_key in [
+        "drs_image_reallocations",
+        "shader_pool_draw_stalls",
+        "audio_underruns",
+        "audio_overruns",
+        "audio_clipped_samples",
+        "audio_nan_inf_samples",
+        "nan_inf_pixels",
+        "depth_occlusion_inversions",
+    ] {
+        match m7.get(zero_key) {
+            Some(JsonVal::Num(n)) if *n == 0.0 => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M7 Full-Stack trace requires `{zero_key} == 0`"),
+            }),
+        }
+    }
+    if get_str(m7, "watchdog_verdict") != Some("Healthy") {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M7 Full-Stack trace requires `watchdog_verdict == \"Healthy\"`".to_owned(),
+        });
     }
 }
 

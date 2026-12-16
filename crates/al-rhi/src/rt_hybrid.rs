@@ -93,7 +93,7 @@ use std::mem::{size_of, zeroed};
 use std::ptr;
 use std::time::Instant;
 
-type VkAccelerationStructureKHR = u64;
+pub(crate) type VkAccelerationStructureKHR = u64;
 
 const VK_SAMPLER_MIPMAP_MODE_NEAREST: u32 = 0;
 const VK_FILTER_NEAREST: u32 = 0;
@@ -101,35 +101,41 @@ const VK_FILTER_NEAREST: u32 = 0;
 const VK_STRUCTURE_TYPE_MEMORY_BARRIER: u32 = 46;
 const VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO: u32 = 1_000_060_000;
 const VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO: u32 = 1_000_244_001;
-const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR: u32 = 1_000_150_000;
-const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR: u32 = 1_000_150_002;
-const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR: u32 = 1_000_150_004;
-const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR: u32 = 1_000_150_005;
-const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR: u32 = 1_000_150_006;
-const VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR: u32 = 1_000_150_007;
-const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR: u32 = 1_000_150_017;
-const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR: u32 = 1_000_150_020;
+pub(crate) const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR: u32 =
+    1_000_150_000;
+pub(crate) const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR: u32 =
+    1_000_150_002;
+pub(crate) const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR: u32 =
+    1_000_150_004;
+pub(crate) const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR: u32 =
+    1_000_150_005;
+pub(crate) const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR: u32 = 1_000_150_006;
+pub(crate) const VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR: u32 =
+    1_000_150_007;
+pub(crate) const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR: u32 = 1_000_150_017;
+pub(crate) const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR: u32 = 1_000_150_020;
 
-const VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: u32 = 1_000_150_000;
-const VK_FORMAT_R32G32B32_SFLOAT: u32 = 106;
-const VK_INDEX_TYPE_NONE_KHR: u32 = 1_000_165_000;
+pub(crate) const VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: u32 = 1_000_150_000;
+pub(crate) const VK_FORMAT_R32G32B32_SFLOAT: u32 = 106;
+pub(crate) const VK_INDEX_TYPE_NONE_KHR: u32 = 1_000_165_000;
 const VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT: VkFlags = 0x0002_0000;
-const VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR: VkFlags = 0x0008_0000;
-const VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR: VkFlags = 0x0010_0000;
+pub(crate) const VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR: VkFlags =
+    0x0008_0000;
+pub(crate) const VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR: VkFlags = 0x0010_0000;
 const VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT: VkFlags = 0x0000_0002;
-const VK_GEOMETRY_TYPE_TRIANGLES_KHR: u32 = 0;
-const VK_GEOMETRY_TYPE_INSTANCES_KHR: u32 = 2;
-const VK_GEOMETRY_OPAQUE_BIT_KHR: VkFlags = 0x0000_0001;
-const VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR: u32 = 0;
-const VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR: u32 = 1;
-const VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR: VkFlags = 0x0000_0004;
-const VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR: u32 = 1;
-const VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR: u32 = 0;
-const VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR: VkFlags = 0x0200_0000;
-const VK_ACCESS_SHADER_READ_BIT: VkFlags = 0x0000_0020;
-const VK_ACCESS_SHADER_WRITE_BIT: VkFlags = 0x0000_0040;
-const VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR: VkFlags = 0x0020_0000;
-const VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR: VkFlags = 0x0040_0000;
+pub(crate) const VK_GEOMETRY_TYPE_TRIANGLES_KHR: u32 = 0;
+pub(crate) const VK_GEOMETRY_TYPE_INSTANCES_KHR: u32 = 2;
+pub(crate) const VK_GEOMETRY_OPAQUE_BIT_KHR: VkFlags = 0x0000_0001;
+pub(crate) const VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR: u32 = 0;
+pub(crate) const VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR: u32 = 1;
+pub(crate) const VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR: VkFlags = 0x0000_0004;
+pub(crate) const VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR: u32 = 1;
+pub(crate) const VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR: u32 = 0;
+pub(crate) const VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR: VkFlags = 0x0200_0000;
+pub(crate) const VK_ACCESS_SHADER_READ_BIT: VkFlags = 0x0000_0020;
+pub(crate) const VK_ACCESS_SHADER_WRITE_BIT: VkFlags = 0x0000_0040;
+pub(crate) const VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR: VkFlags = 0x0020_0000;
+pub(crate) const VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR: VkFlags = 0x0040_0000;
 
 const GLSL_ROUND: u32 = 1;
 const GLSL_FLOOR: u32 = 8;
@@ -165,118 +171,118 @@ struct VkMemoryAllocateFlagsInfo {
 }
 
 #[repr(C)]
-struct VkBufferDeviceAddressInfo {
+pub(crate) struct VkBufferDeviceAddressInfo {
     s_type: u32,
     p_next: *const c_void,
     buffer: VkBuffer,
 }
 
 #[repr(C)]
-struct VkWriteDescriptorSetAccelerationStructureKHR {
-    s_type: u32,
-    p_next: *const c_void,
-    acceleration_structure_count: u32,
-    p_acceleration_structures: *const VkAccelerationStructureKHR,
+pub(crate) struct VkWriteDescriptorSetAccelerationStructureKHR {
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *const c_void,
+    pub(crate) acceleration_structure_count: u32,
+    pub(crate) p_acceleration_structures: *const VkAccelerationStructureKHR,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct VkAccelerationStructureGeometryTrianglesDataKHR {
-    s_type: u32,
-    p_next: *const c_void,
-    vertex_format: u32,
-    vertex_data: u64,
-    vertex_stride: VkDeviceSize,
-    max_vertex: u32,
-    index_type: u32,
-    index_data: u64,
-    transform_data: u64,
+pub(crate) struct VkAccelerationStructureGeometryTrianglesDataKHR {
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *const c_void,
+    pub(crate) vertex_format: u32,
+    pub(crate) vertex_data: u64,
+    pub(crate) vertex_stride: VkDeviceSize,
+    pub(crate) max_vertex: u32,
+    pub(crate) index_type: u32,
+    pub(crate) index_data: u64,
+    pub(crate) transform_data: u64,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct VkAccelerationStructureGeometryInstancesDataKHR {
-    s_type: u32,
-    p_next: *const c_void,
-    array_of_pointers: u32,
-    data: u64,
+pub(crate) struct VkAccelerationStructureGeometryInstancesDataKHR {
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *const c_void,
+    pub(crate) array_of_pointers: u32,
+    pub(crate) data: u64,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-union VkAccelerationStructureGeometryDataKHR {
-    triangles: VkAccelerationStructureGeometryTrianglesDataKHR,
-    instances: VkAccelerationStructureGeometryInstancesDataKHR,
-    _pad: [u64; 8],
+pub(crate) union VkAccelerationStructureGeometryDataKHR {
+    pub(crate) triangles: VkAccelerationStructureGeometryTrianglesDataKHR,
+    pub(crate) instances: VkAccelerationStructureGeometryInstancesDataKHR,
+    pub(crate) _pad: [u64; 8],
 }
 
 #[repr(C)]
-struct VkAccelerationStructureGeometryKHR {
-    s_type: u32,
-    p_next: *const c_void,
-    geometry_type: u32,
-    geometry: VkAccelerationStructureGeometryDataKHR,
-    flags: VkFlags,
+pub(crate) struct VkAccelerationStructureGeometryKHR {
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *const c_void,
+    pub(crate) geometry_type: u32,
+    pub(crate) geometry: VkAccelerationStructureGeometryDataKHR,
+    pub(crate) flags: VkFlags,
 }
 
 #[repr(C)]
-struct VkAccelerationStructureBuildGeometryInfoKHR {
-    s_type: u32,
-    p_next: *const c_void,
-    ty: u32,
-    flags: VkFlags,
-    mode: u32,
-    src_acceleration_structure: VkAccelerationStructureKHR,
-    dst_acceleration_structure: VkAccelerationStructureKHR,
-    geometry_count: u32,
-    p_geometries: *const VkAccelerationStructureGeometryKHR,
-    pp_geometries: *const *const VkAccelerationStructureGeometryKHR,
-    scratch_data: u64,
+pub(crate) struct VkAccelerationStructureBuildGeometryInfoKHR {
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *const c_void,
+    pub(crate) ty: u32,
+    pub(crate) flags: VkFlags,
+    pub(crate) mode: u32,
+    pub(crate) src_acceleration_structure: VkAccelerationStructureKHR,
+    pub(crate) dst_acceleration_structure: VkAccelerationStructureKHR,
+    pub(crate) geometry_count: u32,
+    pub(crate) p_geometries: *const VkAccelerationStructureGeometryKHR,
+    pub(crate) pp_geometries: *const *const VkAccelerationStructureGeometryKHR,
+    pub(crate) scratch_data: u64,
 }
 
 #[repr(C)]
-struct VkAccelerationStructureBuildRangeInfoKHR {
-    primitive_count: u32,
-    primitive_offset: u32,
-    first_vertex: u32,
-    transform_offset: u32,
+pub(crate) struct VkAccelerationStructureBuildRangeInfoKHR {
+    pub(crate) primitive_count: u32,
+    pub(crate) primitive_offset: u32,
+    pub(crate) first_vertex: u32,
+    pub(crate) transform_offset: u32,
 }
 
 #[repr(C)]
-struct VkAccelerationStructureBuildSizesInfoKHR {
-    s_type: u32,
-    p_next: *mut c_void,
-    acceleration_structure_size: VkDeviceSize,
-    update_scratch_size: VkDeviceSize,
-    build_scratch_size: VkDeviceSize,
+pub(crate) struct VkAccelerationStructureBuildSizesInfoKHR {
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *mut c_void,
+    pub(crate) acceleration_structure_size: VkDeviceSize,
+    pub(crate) update_scratch_size: VkDeviceSize,
+    pub(crate) build_scratch_size: VkDeviceSize,
 }
 
 #[repr(C)]
-struct VkAccelerationStructureCreateInfoKHR {
-    s_type: u32,
-    p_next: *const c_void,
-    create_flags: VkFlags,
-    buffer: VkBuffer,
-    offset: VkDeviceSize,
-    size: VkDeviceSize,
-    ty: u32,
-    device_address: u64,
+pub(crate) struct VkAccelerationStructureCreateInfoKHR {
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *const c_void,
+    pub(crate) create_flags: VkFlags,
+    pub(crate) buffer: VkBuffer,
+    pub(crate) offset: VkDeviceSize,
+    pub(crate) size: VkDeviceSize,
+    pub(crate) ty: u32,
+    pub(crate) device_address: u64,
 }
 
 #[repr(C)]
-struct VkAccelerationStructureDeviceAddressInfoKHR {
-    s_type: u32,
-    p_next: *const c_void,
-    acceleration_structure: VkAccelerationStructureKHR,
+pub(crate) struct VkAccelerationStructureDeviceAddressInfoKHR {
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *const c_void,
+    pub(crate) acceleration_structure: VkAccelerationStructureKHR,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct VkAccelerationStructureInstanceKHR {
-    transform: [[f32; 4]; 3],
-    instance_custom_index_and_mask: u32,
-    sbt_offset_and_flags: u32,
-    acceleration_structure_reference: u64,
+pub(crate) struct VkAccelerationStructureInstanceKHR {
+    pub(crate) transform: [[f32; 4]; 3],
+    pub(crate) instance_custom_index_and_mask: u32,
+    pub(crate) sbt_offset_and_flags: u32,
+    pub(crate) acceleration_structure_reference: u64,
 }
 
 const _: () = assert!(size_of::<VkAccelerationStructureInstanceKHR>() == 64);
@@ -307,17 +313,17 @@ type FnCmdBuildAccelerationStructuresKHR = unsafe extern "system" fn(
     *const *const VkAccelerationStructureBuildRangeInfoKHR,
 );
 
-struct RtHybridFns {
-    get_buffer_device_address: FnGetBufferDeviceAddress,
-    get_as_build_sizes: FnGetAccelerationStructureBuildSizesKHR,
-    create_as: FnCreateAccelerationStructureKHR,
-    destroy_as: FnDestroyAccelerationStructureKHR,
-    get_as_device_address: FnGetAccelerationStructureDeviceAddressKHR,
-    cmd_build_as: FnCmdBuildAccelerationStructuresKHR,
+pub(crate) struct RtHybridFns {
+    pub(crate) get_buffer_device_address: FnGetBufferDeviceAddress,
+    pub(crate) get_as_build_sizes: FnGetAccelerationStructureBuildSizesKHR,
+    pub(crate) create_as: FnCreateAccelerationStructureKHR,
+    pub(crate) destroy_as: FnDestroyAccelerationStructureKHR,
+    pub(crate) get_as_device_address: FnGetAccelerationStructureDeviceAddressKHR,
+    pub(crate) cmd_build_as: FnCmdBuildAccelerationStructuresKHR,
 }
 
 impl RtHybridFns {
-    unsafe fn load(vk_dev: &VulkanDevice) -> Result<Self, AlError> {
+    pub(crate) unsafe fn load(vk_dev: &VulkanDevice) -> Result<Self, AlError> {
         let gdpa = vk_dev.instance_fns().get_device_proc_addr;
         let dev = vk_dev.vk_device();
         let bda = device_proc(gdpa, dev, b"vkGetBufferDeviceAddress\0")
@@ -455,7 +461,7 @@ fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
 }
 
 #[inline]
-fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+pub(crate) fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
@@ -470,7 +476,7 @@ fn mul3_s(a: [f32; 3], s: f32) -> [f32; 3] {
 }
 
 #[inline]
-fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+pub(crate) fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],
@@ -479,14 +485,14 @@ fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 }
 
 #[inline]
-fn normalize3(v: [f32; 3]) -> [f32; 3] {
+pub(crate) fn normalize3(v: [f32; 3]) -> [f32; 3] {
     let l2 = dot3(v, v).max(1e-12);
     let inv = 1.0 / l2.sqrt();
     [v[0] * inv, v[1] * inv, v[2] * inv]
 }
 
 #[inline]
-fn mat4_mul(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
+pub(crate) fn mat4_mul(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
     let mut out = [[0.0f32; 4]; 4];
     for c in 0..4 {
         for r in 0..4 {
@@ -507,7 +513,7 @@ fn mat4_mul_vec4(m: &[[f32; 4]; 4], v: [f32; 4]) -> [f32; 4] {
     ]
 }
 
-fn mat4_inverse(m: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
+pub(crate) fn mat4_inverse(m: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
     let mut a = [0.0f64; 16];
     for c in 0..4 {
         for r in 0..4 {
@@ -591,7 +597,7 @@ fn mat4_inverse(m: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
     out
 }
 
-fn build_camera_vp(
+pub(crate) fn build_camera_vp(
     eye: [f32; 3],
     target: [f32; 3],
     fov_y_deg: f32,
@@ -622,7 +628,7 @@ fn build_camera_vp(
     (vp, inv_vp)
 }
 
-fn build_trs_matrix(
+pub(crate) fn build_trs_matrix(
     pos: [f32; 3],
     rot_xyz_deg: [f32; 3],
     scale: [f32; 3],
@@ -679,7 +685,7 @@ fn build_trs_matrix(
 }
 
 #[inline]
-fn xform_point(m: &[[f32; 4]; 3], p: [f32; 3]) -> [f32; 3] {
+pub(crate) fn xform_point(m: &[[f32; 4]; 3], p: [f32; 3]) -> [f32; 3] {
     [
         m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2] + m[0][3],
         m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2] + m[1][3],
@@ -688,7 +694,7 @@ fn xform_point(m: &[[f32; 4]; 3], p: [f32; 3]) -> [f32; 3] {
 }
 
 #[inline]
-fn xform_normal(m: &[[f32; 3]; 3], n: [f32; 3]) -> [f32; 3] {
+pub(crate) fn xform_normal(m: &[[f32; 3]; 3], n: [f32; 3]) -> [f32; 3] {
     normalize3([
         m[0][0] * n[0] + m[0][1] * n[1] + m[0][2] * n[2],
         m[1][0] * n[0] + m[1][1] * n[1] + m[1][2] * n[2],
@@ -2877,13 +2883,13 @@ pub fn build_m7_rt_hybrid_comp_spv() -> Vec<u32> {
 // Vulkan Resource Helpers & Live Hardware Execution
 // ============================================================================
 
-struct GpuImg {
-    image: VkImage,
-    memory: VkDeviceMemory,
-    view: VkImageView,
+pub(crate) struct GpuImg {
+    pub(crate) image: VkImage,
+    pub(crate) memory: VkDeviceMemory,
+    pub(crate) view: VkImageView,
 }
 
-unsafe fn create_rt_img(
+pub(crate) unsafe fn create_rt_img(
     vk_dev: &VulkanDevice,
     width: u32,
     height: u32,
@@ -2964,7 +2970,7 @@ unsafe fn create_rt_img(
     })
 }
 
-unsafe fn create_bda_buf(
+pub(crate) unsafe fn create_bda_buf(
     vk_dev: &VulkanDevice,
     rt_fns: &RtHybridFns,
     size: u64,
@@ -3045,7 +3051,7 @@ unsafe fn create_bda_buf(
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe fn emit_img_barrier(
+pub(crate) unsafe fn emit_img_barrier(
     vk_dev: &VulkanDevice,
     gfns: &GraphVkFns,
     cmd: VkCommandBuffer,
@@ -3093,17 +3099,17 @@ unsafe fn emit_img_barrier(
     (gfns.cmd_pipeline_barrier2)(cmd, &dep);
 }
 
-struct BlasGpuHolder {
-    as_handle: VkAccelerationStructureKHR,
-    as_buf: VkBuffer,
-    as_mem: VkDeviceMemory,
-    vb_up: VkBuffer,
-    vb_up_mem: VkDeviceMemory,
-    vb_gpu: VkBuffer,
-    vb_gpu_mem: VkDeviceMemory,
-    scratch_buf: VkBuffer,
-    scratch_mem: VkDeviceMemory,
-    device_addr: u64,
+pub(crate) struct BlasGpuHolder {
+    pub(crate) as_handle: VkAccelerationStructureKHR,
+    pub(crate) as_buf: VkBuffer,
+    pub(crate) as_mem: VkDeviceMemory,
+    pub(crate) vb_up: VkBuffer,
+    pub(crate) vb_up_mem: VkDeviceMemory,
+    pub(crate) vb_gpu: VkBuffer,
+    pub(crate) vb_gpu_mem: VkDeviceMemory,
+    pub(crate) scratch_buf: VkBuffer,
+    pub(crate) scratch_mem: VkDeviceMemory,
+    pub(crate) device_addr: u64,
 }
 
 /// Executes the live `1280x720` Vulkan 1.4 Hybrid RT Shadows + 1-Bounce Reflections pipeline

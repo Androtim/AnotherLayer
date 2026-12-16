@@ -8,6 +8,7 @@
 pub mod binder;
 pub mod e2e_pipeline;
 pub mod frame_pacer;
+pub mod m7_full_stack;
 pub mod mapper;
 pub mod seh;
 
@@ -16,5 +17,9 @@ pub use binder::{
     PerThreadStaticTls, RuntimeBindConfig, RuntimeExecutionReport,
 };
 pub use frame_pacer::{FramePaceStats, FramePaceTarget, FramePacer, PacedFrameSample};
+pub use m7_full_stack::{
+    run_m7_full_stack_torture, M7FullStackReport, M7_FS_AUDIO_FRAMES_PER_VIDEO_FRAME,
+    M7_FS_TOTAL_AUDIO_FRAMES,
+};
 pub use mapper::{ExecutableThunkArena, MappedPe64Image, MappedSectionProtection, PageProtection};
 pub use seh::{RuntimeFunctionEntry, SehUnwindTable};

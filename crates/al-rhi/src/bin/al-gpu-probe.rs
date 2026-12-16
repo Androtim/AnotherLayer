@@ -78,6 +78,7 @@ enum ProbeMode {
     M7RtHybrid,
     M7ShaderIsa,
     M7MeshletLod,
+    M7FullStack,
     Wsi,
     M4ValuParity,
     M4PkrtzParity,
@@ -112,6 +113,7 @@ fn default_trace_path(mode: ProbeMode) -> PathBuf {
         ProbeMode::M7RtHybrid => "progress/traces/m7-rt-hybrid-hardware.json",
         ProbeMode::M7ShaderIsa => "progress/traces/m7-shader-isa-hardware.json",
         ProbeMode::M7MeshletLod => "progress/traces/m7-meshlet-lod-hardware.json",
+        ProbeMode::M7FullStack => "progress/traces/m7-full-stack-hardware.json",
         ProbeMode::M4ValuParity => "progress/traces/m4-valu-parity-hardware.json",
         ProbeMode::M4PkrtzParity => "progress/traces/m4-pkrtz-parity-hardware.json",
         ProbeMode::Wsi => "progress/traces/wsi-probe.json",
@@ -273,6 +275,10 @@ fn main() -> ExitCode {
                 mode = ProbeMode::M7MeshletLod;
                 i += 1;
             }
+            "--m7-full-stack" => {
+                mode = ProbeMode::M7FullStack;
+                i += 1;
+            }
             "--wsi-probe" => {
                 mode = ProbeMode::Wsi;
                 i += 1;
@@ -317,7 +323,7 @@ fn main() -> ExitCode {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: al-gpu-probe [--m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m4-valu-parity | --m5-soak | --m5-30min-soak | --m5-render-graph | --m5-pso-matrix | --m5-pm4-live | --m6-mrt-deferred | --m6-async-endurance | --m6-async-shader-pool | --m6-hdr-drs | --m6-wave-ballot | --m6-csm-indirect | --m6-gpu-cull-hiz | --m6-tiled-ssao | --m6-skinning-particles | --m6-taa-ibl | --m7-volumetric-ssr | --m7-rt-hybrid | --m7-shader-isa | --m7-meshlet-lod | --wsi-probe] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]"
+                    "Usage: al-gpu-probe [--m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m4-valu-parity | --m5-soak | --m5-30min-soak | --m5-render-graph | --m5-pso-matrix | --m5-pm4-live | --m6-mrt-deferred | --m6-async-endurance | --m6-async-shader-pool | --m6-hdr-drs | --m6-wave-ballot | --m6-csm-indirect | --m6-gpu-cull-hiz | --m6-tiled-ssao | --m6-skinning-particles | --m6-taa-ibl | --m7-volumetric-ssr | --m7-rt-hybrid | --m7-shader-isa | --m7-meshlet-lod | --m7-full-stack | --wsi-probe] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -400,6 +406,9 @@ fn main() -> ExitCode {
         }
         ProbeMode::M7MeshletLod => {
             return run_m7_meshlet_lod_probe(out_path, capture_dir);
+        }
+        ProbeMode::M7FullStack => {
+            return run_m7_full_stack_probe(out_path, capture_dir);
         }
         ProbeMode::Wsi => return run_wsi_probe(out_path),
         ProbeMode::M4ValuParity => return run_m4_valu_parity_probe(out_path),
@@ -12897,6 +12906,61 @@ fn run_m5_30min_soak_probe(
         steady_wd_status.verdict,
     );
     ExitCode::SUCCESS
+}
+
+fn run_m7_full_stack_probe(out_path: PathBuf, capture_dir: Option<PathBuf>) -> ExitCode {
+    let mut forwarded_args = vec!["--out".to_owned(), out_path.to_string_lossy().into_owned()];
+    if let Some(dir) = &capture_dir {
+        forwarded_args.push("--capture-dir".to_owned());
+        forwarded_args.push(dir.to_string_lossy().into_owned());
+    }
+
+    let sibling_name = if cfg!(windows) {
+        "al-m7-full-stack.exe"
+    } else {
+        "al-m7-full-stack"
+    };
+    if let Ok(exe) = env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            let sibling = parent.join(sibling_name);
+            if sibling.is_file() {
+                return match std::process::Command::new(&sibling)
+                    .args(&forwarded_args)
+                    .status()
+                {
+                    Ok(st) if st.success() => ExitCode::SUCCESS,
+                    Ok(_) => ExitCode::FAILURE,
+                    Err(err) => {
+                        eprintln!("Failed to execute {}: {err}", sibling.display());
+                        ExitCode::FAILURE
+                    }
+                };
+            }
+        }
+    }
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let ws_root = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .unwrap_or(&manifest_dir);
+    let cargo_bin = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut cmd = std::process::Command::new(cargo_bin);
+    cmd.current_dir(ws_root).arg("run");
+    if !cfg!(debug_assertions) {
+        cmd.arg("--release");
+    }
+    cmd.args(["-p", "al-runtime", "--bin", "al-m7-full-stack", "--"])
+        .args(&forwarded_args);
+
+    match cmd.status() {
+        Ok(st) if st.success() => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::FAILURE,
+        Err(err) => {
+            eprintln!("Failed to invoke al-m7-full-stack via cargo: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(test)]

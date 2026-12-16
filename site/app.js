@@ -25,6 +25,14 @@
 
   const RTX4060TI_RUNS = [
     {
+      id: "m7_full_stack",
+      label: "M7 Capstone Full-Stack 120-Frame GPU + Audio + Pacing + HLE",
+      quickLabel: "M7 Full-Stack",
+      quick: true,
+      stage: "Stage 8 (M7)",
+      path: "traces/m7-full-stack-hardware.json",
+    },
+    {
       id: "m7_meshlet_lod",
       label: "M7 GPU Meshlet Cluster Culling + Auto-LOD & Indirect Compaction",
       quickLabel: "M7 Meshlet + LOD",
@@ -854,7 +862,15 @@
     statsWrap.innerHTML = "";
 
     let stats = [];
-    if (run.id === "m7_meshlet_lod" && data.m7_meshlet_lod) {
+    if (run.id === "m7_full_stack" && data.m7_full_stack) {
+      const fs = data.m7_full_stack;
+      stats = [
+        ["Frame Pacing (120f)", `${fs.pacing_avg_fps.toFixed(2)} FPS (1% ${fs.pacing_p1_low_fps.toFixed(2)}, jitter ${fs.pacing_jitter_pct.toFixed(2)}%)`, "is-emerald"],
+        ["Spatial Audio (48 kHz)", `${fs.audio_frames_drained.toLocaleString()}/${fs.audio_frames_mixed.toLocaleString()} f · ${fs.audio_underruns} underrun · ${fs.audio_clipped_samples} clip`, "is-blue"],
+        ["GPU RT + DRS + TAA", `p50 ${fs.gpu_frame_p50_us} µs (p99 ${fs.gpu_frame_p99_us} µs) · ${fs.drs_image_reallocations} DRS realloc`, "is-amber"],
+        ["Shader & Memory Health", `Pool ${fs.shader_pool_shaders_compiled}/${fs.shader_pool_draw_stalls} stalls · ${fs.watchdog_verdict} (${fs.watchdog_steady_ols_mib_per_min >= 0 ? "+" : ""}${fs.watchdog_steady_ols_mib_per_min.toFixed(4)} MiB/m)`, "is-violet"],
+      ];
+    } else if (run.id === "m7_meshlet_lod" && data.m7_meshlet_lod) {
       const ml = data.m7_meshlet_lod;
       stats = [
         ["Same-LOD Oracle Parity", `SSIM ${ml.ssim_vs_unculled.toFixed(6)} (${ml.diff_pixels_vs_unculled} diff px)`, "is-emerald"],
@@ -1021,6 +1037,32 @@
   }
 
   function buildRtx4060TiBreakdown(run, data) {
+    if (run.id === "m7_full_stack" && data.m7_full_stack) {
+      const fs = data.m7_full_stack;
+      const audioIntegrityPct = fs.audio_underruns === 0 && fs.audio_clipped_samples === 0 && fs.audio_nan_inf_samples === 0 && fs.audio_frames_drained === fs.audio_frames_mixed ? 100 : 0;
+      const drsZeroReallocPct = fs.drs_image_reallocations === 0 ? 100 : 0;
+      const pacingSmoothPct = Math.max(0, 100 - fs.pacing_jitter_pct);
+      const reflPct = Math.min(100, (fs.rt_reflection_hits_last_frame / Math.max(1, fs.width * fs.height)) * 400);
+      return {
+        title: "Stage 8 (M7) Capstone: 120-Frame Combined GPU + Spatial Audio + Pacing + HLE",
+        subtitle: `${fs.width}x${fs.height} x ${fs.frames_rendered} frames · ${fs.blas_count} BLAS / ${fs.tlas_instance_count} TLAS (VK_KHR_ray_query) + ${fs.shadow_map_size}x${fs.shadow_map_size} PCF + Volumetric Fog + TAA + DRS + 48 kHz 4-voice Audio`,
+        bars: [
+          { label: "Frame Pacing Stability (60 FPS Target)", pct: pacingSmoothPct, valueText: `${fs.pacing_avg_fps.toFixed(2)} AVG FPS · 1% Low ${fs.pacing_p1_low_fps.toFixed(2)} · 0.1% Low ${fs.pacing_p01_low_fps.toFixed(2)} · ${fs.pacing_jitter_pct.toFixed(2)}% jitter`, tone: "var(--chart-workload)" },
+          { label: "Spatial Audio Sync (48 kHz 4-Voice)", pct: audioIntegrityPct, valueText: `${fs.audio_frames_drained.toLocaleString()}/${fs.audio_frames_mixed.toLocaleString()} frames · ${fs.audio_underruns} underruns · ${fs.audio_clipped_samples} clipped · peak ${fs.audio_peak_abs.toFixed(3)}`, tone: "var(--chart-used)" },
+          { label: "Live DRS Pool & Memory Stability", pct: drsZeroReallocPct, valueText: `DRS [${fs.drs_min_scale.toFixed(2)}..${fs.drs_max_scale.toFixed(2)}]->${fs.drs_final_scale.toFixed(2)} (${fs.drs_image_reallocations} reallocs) · Watchdog ${fs.watchdog_verdict} (${fs.watchdog_steady_ols_mib_per_min >= 0 ? "+" : ""}${fs.watchdog_steady_ols_mib_per_min.toFixed(4)} MiB/min)`, tone: "var(--chart-clamp)" },
+          { label: "Hardware RT Shadows, Arch Refl & Fog", pct: reflPct, valueText: `${fs.rt_reflection_hits_last_frame.toLocaleString()} refl (${fs.offscreen_arch_rt_hits_last_frame.toLocaleString()} arch) · ${fs.shadowed_pixels_last_frame.toLocaleString()} shadow px · gpu p50=${fs.gpu_frame_p50_us} µs`, tone: "var(--chart-ext)" },
+        ],
+        footer: `AsyncShaderPool: ${fs.shader_pool_shaders_compiled} compiled (${fs.shader_pool_draw_stalls} stalls) · HLE: ws_lo=${fs.winsock_loopback_ok} ws_ext_blk=${fs.winsock_external_blocked}(${fs.winsock_external_error}) veh_guard=${fs.veh_guard_faults_recovered} tls=${fs.tls_roundtrip_ok} fls_dtor=${fs.fls_destructors_invoked} · FNV-1a: ${fs.fb_fnv1a_64}`,
+        readout: [
+          ["Frame Pacing", `${fs.pacing_avg_fps.toFixed(2)} AVG (1% ${fs.pacing_p1_low_fps.toFixed(2)}, 0.1% ${fs.pacing_p01_low_fps.toFixed(2)})`, "pill-pass"],
+          ["GPU Frame Time", `p50=${fs.gpu_frame_p50_us} µs · p95=${fs.gpu_frame_p95_us} µs · p99=${fs.gpu_frame_p99_us} µs`, "pill-pass"],
+          ["Spatial Audio", `48 kHz 4v · ${fs.audio_frames_drained.toLocaleString()} f · ${fs.audio_underruns} underrun · rms ${fs.audio_rms.toFixed(3)}`, "pill-pass"],
+          ["RT + Volumetric", `${fs.rt_reflection_hits_last_frame.toLocaleString()} refl (${fs.offscreen_arch_rt_hits_last_frame.toLocaleString()} arch) · ${(fs.volumetric_shaft_pixels_last_frame / 1e6).toFixed(2)}M vol px`, null],
+          ["HLE Sandbox & VEH", `ws_ext_blk=${fs.winsock_external_blocked} · veh=${fs.veh_guard_faults_recovered} · fls=${fs.fls_destructors_invoked}`, "pill-pass"],
+          ["Pixel & Watchdog", `${fs.nan_inf_pixels} NaN · ${fs.depth_occlusion_inversions} inv · ${fs.watchdog_verdict} (${fs.watchdog_samples} samples)`, "pill-pass"],
+        ],
+      };
+    }
     if (run.id === "m7_meshlet_lod" && data.m7_meshlet_lod) {
       const ml = data.m7_meshlet_lod;
       return {
@@ -2652,6 +2694,7 @@
       : (STATE.flightM1?.hle || flight.hle || {});
     const checksums = flight.hle?.visual_hash_checksums || [];
 
+    const m7FullStack = flight.m7_full_stack || null;
     const m6TaaIbl = flight.m6_taa_ibl || null;
     const m6HdrDrs = flight.m6_hdr_drs || null;
     const m6ShaderPool = flight.m6_async_shader_pool || null;
@@ -2694,7 +2737,9 @@
       ? `Tested live with ${formatPlainBytesGbMb(mem.vram_budget_bytes)} video memory, ${m3s.async_upload_ops} async uploads, and ${m3s.reuse_pool_evictions} automatic pool evictions.`
       : `Using ${formatPlainBytesGbMb(mem.vram_usage_bytes)} of ${formatPlainBytesGbMb(mem.vram_budget_bytes || 7529824256)} video memory with ${formatPlainBytesGbMb(mem.vram_headroom_bytes || 0)} free headroom.`;
 
-    const gfxBadge = m6TaaIbl
+    const gfxBadge = m7FullStack
+      ? `M7 Full-Stack · ${m7FullStack.pacing_avg_fps.toFixed(2)} FPS`
+      : m6TaaIbl
       ? `TAA+IBL · SSIM ${m6TaaIbl.ssim_vs_4xssaa.toFixed(6)}`
       : m6HdrDrs
       ? `DRS 0 Reallocs · SSIM ${m6HdrDrs.ssim_final_100.toFixed(6)}`
@@ -2720,7 +2765,9 @@
       ? "Pixel-Verified"
       : "Verified";
 
-    const gfxSummary = m6TaaIbl
+    const gfxSummary = m7FullStack
+      ? `${m7FullStack.frames_rendered}-frame Vulkan 1.4 RT+Shadows+Volumetric+TAA+DRS capstone ran at ${m7FullStack.pacing_avg_fps.toFixed(2)} AVG FPS (${m7FullStack.pacing_jitter_pct.toFixed(2)}% jitter, gpu p50=${m7FullStack.gpu_frame_p50_us} µs) synced with ${m7FullStack.audio_frames_drained.toLocaleString()} 48 kHz audio frames (0 underruns).`
+      : m6TaaIbl
       ? `16-frame Halton TAA + 5-mip 64x64 RGBA16F Cubemap IBL rendered ${m6TaaIbl.width}x${m6TaaIbl.height} with -${m6TaaIbl.edge_aliasing_reduction_pct.toFixed(2)}% edge aliasing variance, SSIM ${m6TaaIbl.ssim_vs_4xssaa.toFixed(6)} vs 4xSSAA, ${m6TaaIbl.wake_ghost_pixels} wake ghosts, and ${m6TaaIbl.gpu_us} µs GPU time.`
       : m6HdrDrs
       ? `4-pass RGBA16F HDR + 2-pass Bloom + ACES Filmic chain rendered ${m6HdrDrs.frames_rendered} frames stepping 100% -> 50% -> 100% with 0 image reallocations (peak luma ${m6HdrDrs.peak_hdr_luminance.toFixed(3)}, ${m6HdrDrs.bloom_halo_contrast_ratio.toFixed(1)}x bloom halo, p50=${m6HdrDrs.frame_p50_us} µs).`
@@ -2968,7 +3015,7 @@
       card.appendChild(top);
 
       const summaryText = rig.id === "rig1-nvidia"
-        ? "Live RTX 4060 Ti telemetry across Stages M0-M6 (TAA+IBL, HDR+DRS, Async, Boot, 4K RT)"
+        ? "Live RTX 4060 Ti telemetry across Stages M0-M7 (Full-Stack, Meshlet+LOD, RT Hybrid, TAA+IBL, HDR+DRS, 4K RT)"
         : comm
         ? comm.summaryLine
         : "Upcoming multi-vendor target — submit hardware results on GitHub";
