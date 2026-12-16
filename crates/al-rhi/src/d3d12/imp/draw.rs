@@ -548,7 +548,8 @@ impl D3D12Device {
             }
             let wall_us = start.elapsed().as_micros().max(1) as u64;
             let frame_ms = (wall_us as f64 / 1000.0).max(0.05);
-            rec.record_frame_sample(frame_ms, wall_us, wall_us, 1, 0);
+            // M2 measures host latency including the fence wait. Zero means no GPU timestamp.
+            rec.record_frame_sample(frame_ms, wall_us, 0, 1, 0);
             rec.record_visual_hash(&format!("d3d12_{scene}"), frame_index, &hash_hex);
             let mut fields = BTreeMap::new();
             fields.insert(

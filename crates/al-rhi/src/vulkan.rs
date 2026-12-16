@@ -3367,7 +3367,7 @@ impl VulkanDevice {
 
             draw.readback(self, image, allocator, recorder)
         })();
-        draw.finish(self);
+        let stats = draw.finish(self);
         let fb = exec_res?;
         let hash = fnv1a_64(&fb);
         let hash_hex = format!("0x{hash:016x}");
@@ -3375,8 +3375,7 @@ impl VulkanDevice {
 
         if let Some(rec) = recorder {
             let wall_us = start.elapsed().as_micros().max(1) as u64;
-            let frame_ms = (wall_us as f64 / 1000.0).max(0.05);
-            rec.record_frame_sample(frame_ms, wall_us, wall_us, 1, 0);
+            stats.record(rec, wall_us);
             rec.record_visual_hash("vulkan_oracle_clear_color", 0, &hash_hex);
             let mut fields = BTreeMap::new();
             fields.insert(
@@ -3887,7 +3886,7 @@ impl VulkanDevice {
 
             draw.readback(self, image, allocator, recorder)
         })();
-        draw.finish(self);
+        let stats = draw.finish(self);
         let fb = exec_res?;
         let hash = fnv1a_64(&fb);
         let hash_hex = format!("0x{hash:016x}");
@@ -3895,8 +3894,7 @@ impl VulkanDevice {
 
         if let Some(rec) = recorder {
             let wall_us = start.elapsed().as_micros().max(1) as u64;
-            let frame_ms = (wall_us as f64 / 1000.0).max(0.05);
-            rec.record_frame_sample(frame_ms, wall_us, wall_us, 1, 0);
+            stats.record(rec, wall_us);
             rec.record_pso_activity(1, 0, 1);
             rec.record_visual_hash(&format!("vulkan_{label}"), frame_index, &hash_hex);
             let mut fields = BTreeMap::new();

@@ -11,8 +11,29 @@ const VK_ERROR_DEVICE_LOST: VkResult = -4;
 const FRAME_BYTES: u64 = ORACLE_TARGET_SIZE as u64 * ORACLE_TARGET_SIZE as u64 * 4;
 const DRAW_TIMEOUT_NS: u64 = 10_000_000_000;
 
+#[derive(Default, Clone, Copy)]
+pub(super) struct OracleStats {
+    upload_bytes: u64,
+}
+
+impl OracleStats {
+    fn stage(&mut self, size: u64) {
+        self.upload_bytes += size;
+    }
+
+    pub(super) fn record(self, rec: &FlightRecorder, wall_us: u64) {
+        if self.upload_bytes != 0 {
+            rec.record_dma_transfer(self.upload_bytes, 0, false);
+        }
+        let frame_ms = (wall_us as f64 / 1000.0).max(0.05);
+        // M2 measures host latency including the fence wait. Zero means no GPU timestamp.
+        rec.record_frame_sample(frame_ms, wall_us, 0, 1, 0);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct OracleDraw {
+    stats: OracleStats,
     buffers: Vec<(VkBuffer, VkDeviceMemory)>,
     images: Vec<(VkImage, VkDeviceMemory)>,
     views: Vec<VkImageView>,
@@ -117,6 +138,8 @@ impl OracleDraw {
                 "null upload mapping",
             ));
         }
+        // Each M2 staging slice is copied in full. Publish only after successful readback.
+        self.stats.stage(size);
         Ok(buffer)
     }
 
@@ -266,12 +289,14 @@ impl OracleDraw {
         self.pending = VK_NULL_HANDLE;
     }
 
-    pub(super) fn finish(self, dev: &mut VulkanDevice) {
+    pub(super) fn finish(self, dev: &mut VulkanDevice) -> OracleStats {
+        let stats = self.stats;
         if self.pending != VK_NULL_HANDLE {
             dev.pending_draw = Some(self);
         } else {
             self.destroy(dev);
         }
+        stats
     }
 
     fn destroy(self, dev: &VulkanDevice) {
@@ -530,6 +555,42 @@ pub(super) fn geometry(texture: Option<VkImage>) -> Result<Geometry, AlError> {
 mod tests {
     use super::*;
     use crate::allocator::AllocatorConfig;
+
+    #[test]
+    fn m2_records_clear_triangle_and_quad_uploads_and_host_latency() {
+        use al_core::{HostCpuFeatures, ProvenanceMetadata, RunKind};
+
+        let rec = FlightRecorder::new(ProvenanceMetadata::new(
+            "m2-oracle-unit",
+            "AnotherLayer",
+            "local",
+            HostCpuFeatures::default(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+        let mut total = 0;
+        for (frame, expected) in [(0, 0), (1, 156), (2, 1180)] {
+            let mut stats = OracleStats::default();
+            if frame != 0 {
+                let scene = geometry((frame == 2).then_some(42)).unwrap();
+                stats.stage(std::mem::size_of_val(&scene.vertices) as u64);
+                stats.stage(size_of::<[u16; 6]>() as u64);
+                if frame == 2 {
+                    stats.stage(crate::oracle::oracle_quad_texels().len() as u64);
+                }
+            }
+            stats.record(&rec, 1250);
+            total += expected;
+            let snap = rec.snapshot(0);
+            assert_eq!(snap.memory.dma_upload_bytes, total);
+            assert_eq!(snap.memory.dma_readback_bytes, 0);
+            assert_eq!(snap.rhi.frame_count, frame + 1);
+            assert_eq!(snap.rhi.command_submissions, frame + 1);
+            assert_eq!(snap.rhi.mean_ms, 1.25);
+            assert_eq!(snap.rhi.cpu_time_us, 1250 * (frame + 1));
+            assert_eq!(snap.rhi.gpu_time_us, 0);
+        }
+    }
 
     #[test]
     fn quad_maps_normalized_uv_to_the_scissored_rectangle() {
