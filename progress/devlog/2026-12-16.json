@@ -1,0 +1,148 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-16",
+  "title": "Day 2: AnotherLayer Rebrand, RTX 5090 30-Min Soak PASS & Stage 7 (M6) Async Shader Pool, HDR/DRS, W^X VMem, Wave Ballot & Soft CSM Shadows (Entries #20–#23)",
+  "plain_title": "Day 2: AnotherLayer rebrand & logo, RTX 5090 30-min soak PASS, plus Stage 7 async shaders, HDR + DRS, W^X memory, wave ops & soft CSM shadows",
+  "stage": "7 (M6) Active — 6 of 10 Stages Complete (M0–M5 Done!)",
+  "brand": "AnotherLayer",
+  "summary": "Day 2 shipped four major Stage 7 (M6) GPU & runtime milestones (Entries #20–#23), community Linux gamepad tooling (PR #23), external RTX 5090 endurance validation, and the AnotherLayer rebrand: (1) merged @arthurvanl's pure-std rexs-evdev-probe (PR #23) and built an interactive PC & hardware test selector on #telemetry; (2) shipped a 4-thread AsyncShaderCompilerPool with 10.55x warm RXSC pre-warming, background Vulkan PSO promotion (0 draw-thread stalls), and sanitized CrashDiagnosticBundle (Entry #20); (3) verified a 4-pass RGBA16F HDR Bloom + ACES Filmic + zero-reallocation DynamicResolutionController pipeline (Entry #21, SSIM=0.999990, 7,334.20x bloom contrast); (4) shipped W^X GuestVmemManager/Win64 Heap (8,808/8,808 RWX rejected), RDNA2 64-lane subgroup ballot & wave FAdd reductions (--m6-wave-ballot, 0 mismatches), and unified rexs-run CLI (Entry #22); (5) verified 2-Cascade Directional Soft Shadows (CSM + 3x3 PCF) + bounds-clamped vkCmdDispatchIndirect (--m6-csm-indirect, SSIM=0.999991, 0 inversions) alongside hardened xtask policy checks and compact ENGINEERING_NOTEBOOK.pdf (Entry #23); and (6) logged an anonymous Windows 11 + RTX 5090 32 GB 30-minute soak PASS (6/6 recoveries, +0.0000 MiB/min Healthy, Community Tester) and rebranded to AnotherLayer with a hand-coded scalable SVG logo.",
+  "plain_summary": "Day 2 brought a huge wave of visual, stability, and branding updates! We rebranded to AnotherLayer with a fresh scalable SVG logo, verified a 30-minute stress test on an NVIDIA RTX 5090 (6/6 clean recoveries, zero leaks), added an interactive PC switcher to the Telemetry tab, and landed four big Stage 7 engine upgrades: background multi-threaded shader compilation (zero stutter), HDR bloom with dynamic resolution scaling, strict W^X guest memory allocation + RDNA2 wave operations + the unified rexs-run CLI, and 2-cascade soft directional shadows with safe indirect compute.",
+  "highlights": [
+    "Community Linux input & interactive Telemetry switcher (fd1a156, b89144e): merged @arthurvanl's PR #23 (rexs-evdev-probe pure-std Linux gamepad smoke probe) and upgraded #telemetry with an interactive PC & hardware test selector.",
+    "Entry #20 (920df0f — Stutter-Free Shader Pipeline & Crash Diagnostics): added a 4-thread AsyncShaderCompilerPool with deduplication and 10.55x warm RXSC disk pre-warming, background Vulkan PSO promotion (0 draw-thread stalls, p50=92 us / p99=264 us, SSIM=0.999871), and a path-sanitized CrashDiagnosticBundle exporter.",
+    "Entry #21 (516c98c — RGBA16F HDR Bloom, ACES Filmic & Zero-Realloc DRS): shipped a 4-pass Vulkan 1.4 HDR post-processing pipeline and closed-loop DynamicResolutionController scaling 100% -> ~73% -> 50% -> 100% with zero image reallocations (peak luma=6.506, 7,334.20x bloom halo contrast, SSIM=0.999990).",
+    "Entry #22 (d87ad9d — W^X Guest VMem/Heap, RDNA2 Subgroup Ballot/Reductions & rexs-run CLI): built thread-safe VirtualAlloc/HeapAlloc W^X memory management (8,808/8,808 RWX attempts blocked), verified 64-lane RDNA2 OpGroupNonUniformBallot + OpGroupNonUniformFAdd on RTX 4060 Ti (0 mismatches), and launched the unified rexs-run CLI (--doctor, --self-test, --inspect).",
+    "Entry #23 (f1d1162 — 2-Cascade Soft CSM Shadows, vkCmdDispatchIndirect & Hardened Policy): verified 2-cascade directional soft shadow maps (512x512 Near & Far D32_SFLOAT + 3x3 PCF, 3,993 soft edges, 3.22x contrast, SSIM=0.999991) with hardware-clamped vkCmdDispatchIndirect, hardened xtask policy checks, and compacted ENGINEERING_NOTEBOOK.pdf under 3.0 MiB.",
+    "RTX 5090 30-Min Soak PASS & AnotherLayer Rebrand (4a718b0): an anonymous Community Tester passed the 30-minute endurance soak on Windows 11 x64 + NVIDIA RTX 5090 32 GB (driver 621.47, commit 516c98c: 6/6 recoveries, +0.0000 MiB/min Healthy, rows_lost = 0), and the project officially rebranded to AnotherLayer with a hand-coded scalable SVG logo."
+  ],
+  "plain_next_focus": [
+    "Advance Stage 7 (M6) from synthetic 60-frame boot + HDR/CSM post-processing toward booting unmodified external 64-bit workloads."
+  ],
+  "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"],
+  "commits": [
+    {
+      "sha": "fd1a156",
+      "message": "feat(hle): add rexs-evdev-probe Linux gamepad smoke probe (#23)"
+    },
+    {
+      "sha": "b89144e",
+      "message": "feat(site,credits): interactive PC & hardware test selector on #telemetry + credit @arthurvanl PR #23"
+    },
+    {
+      "sha": "920df0f",
+      "message": "feat(shader,core,rhi,docs): multi-threaded async shader pool, RXSC pre-warming & sanitized crash diagnostics (Entry #20)"
+    },
+    {
+      "sha": "516c98c",
+      "message": "feat(rhi,docs): RGBA16F HDR bloom + ACES filmic tone-mapping & zero-realloc dynamic resolution scaling (Entry #21)"
+    },
+    {
+      "sha": "d87ad9d",
+      "message": "feat(hle,shader,runtime,docs): W^X VirtualAlloc/HeapAlloc, RDNA2 subgroup ballot/reduction & rexs-run CLI (Entry #22)"
+    },
+    {
+      "sha": "f1d1162",
+      "message": "feat(rhi,xtask,docs): 2-cascade soft CSM shadows, vkCmdDispatchIndirect & hardened DMCA policy (Entry #23)"
+    },
+    {
+      "sha": "4a718b0",
+      "message": "chore(brand,site,docs): rebrand to AnotherLayer with scalable SVG logo & updated links"
+    }
+  ],
+  "shipped": [
+    {
+      "subsystem": "Loader",
+      "title": "PR #23 (@arthurvanl): rexs-evdev-probe Linux Gamepad Smoke Probe",
+      "detail": "Added crates/rexs-hle/src/bin/rexs-evdev-probe.rs (pure std): runs a hardware-free self-test of bytes -> framing -> tracker -> XInput -> InputRuntime, enumerates /sys/class/input gamepads, and supports --live device inspection.",
+      "artifact": "crates/rexs-hle/src/bin/rexs-evdev-probe.rs"
+    },
+    {
+      "subsystem": "Research",
+      "title": "Interactive #telemetry PC & Hardware Test Selector",
+      "detail": "Upgraded site/index.html, site/app.js, site/styles.css, and progress/config.json with a multi-PC selector (RTX 4060 Ti, AMD RX 6600, RTX 4070, RTX 5090, and upcoming rigs) plus per-test trace switching on #telemetry, and credited @arthurvanl PR #23.",
+      "artifact": "site/app.js"
+    },
+    {
+      "subsystem": "RHI",
+      "title": "Entry #20 (M6 Stutter-Free Shader Pipeline): Multi-Threaded AsyncShaderCompilerPool, Background PSO Pre-Warming & Sanitized CrashDiagnosticBundle",
+      "detail": "Implemented pure-std AsyncShaderCompilerPool (crates/rexs-shader/src/async_pool.rs: 4 OS worker threads, concurrent deduplication, High/Background priority queue, non-blocking poll_ready, wired to atomic RXSC LocalShaderCache), background Vulkan VkShaderModule + PsoCache pre-warmer (crates/rexs-rhi/src/m6_shader_pool.rs), and privacy-safe CrashDiagnosticBundle exporter (crates/rexs-core/src/crash_report.rs). Verified live across 180 continuous 1280x720 frames on RTX 4060 Ti (--m6-async-shader-pool): 32 distinct RDNA2 shaders (10 VS + 12 FS + 10 CS), 48 submissions -> 16 dedup hits, cold=21,764 us vs warm=2,063 us (10.55x speedup, 32/32 RXSC hits), 32 VkShaderModules + 12 graphics + 10 compute PSOs promoted off the draw thread (poll_max=14 us, 0 stalls), p50=92 us / p95=197 us / p99=264 us, SSIM=0.999871, 0 inversions, crash_bundle=27,718 B sanitized, rows_lost == 0.",
+      "artifact": "progress/traces/m6-async-shader-pool-hardware.json"
+    },
+    {
+      "subsystem": "RHI",
+      "title": "Entry #21 (M6 HDR Post-Processing & Closed-Loop DRS): RGBA16F Scene, 2-Pass Separable Bloom, ACES Filmic & Zero-Reallocation Scaling",
+      "detail": "Implemented DynamicResolutionController (crates/rexs-rhi/src/drs.rs: EMA-smoothed frame-time headroom controller with hysteresis deadband, dwell, and half-texel UV clamping across [0.50 ..= 1.00] inside a fixed 1280x720 backing target) and 4-pass Vulkan 1.4 HDR Post-Processing chain (crates/rexs-rhi/src/hdr_post.rs: Pass 1 RGBA16F 3D Scene + D32_SFLOAT -> Pass 2 Bright-Pass > 1.0 + 9-tap Horizontal Gaussian Bloom -> Pass 3 9-tap Vertical Bloom -> Pass 4 ACES Filmic Tone-Mapping + Bilinear DRS Upscale + sRGB gamma into 1280x720 RGBA8). Verified live across 60 continuous frames on RTX 4060 Ti (--m6-hdr-drs) stepping 100% -> ~73% -> 50% -> 100%: 0 image/swapchain reallocations, peak HDR luma=6.506 (25,901 px > 2.5), bloom halo contrast=7,334.20x, SSIM=0.999990 at 100% (SSIM@50%=0.973150), 0 depth inversions, p50=122 us / p95=207 us / p99=572 us, rows_lost == 0.",
+      "artifact": "progress/traces/m6-hdr-drs-hardware.json"
+    },
+    {
+      "subsystem": "Loader",
+      "title": "Entry #22 (M6): W^X Guest Virtual Memory + Win64 Heap, RDNA2 Subgroup Ballot & Wave Reductions, and rexs-run CLI",
+      "detail": "Added thread-safe W^X GuestVmemManager + Win64 Heap manager (crates/rexs-hle/src/vmem.rs: VirtualAlloc/Protect/Free/Query + HeapCreate/Alloc/ReAlloc/Free) wired into HleRuntimeContext & HleDispatchTable (8-thread 4,400-cycle stress: 0 leaks, 0 overlapping VA ranges, 8,808/8,808 RWX rejected), RDNA2 Subgroup Ballot (v_cmp_gt_f32 + s_bcnt1_i32_b64 -> OpGroupNonUniformBallot 339 + OpGroupNonUniformBallotBitCount 342) & Wave Float Reduction (DPP16 butterfly -> OpGroupNonUniformFAdd 350) verified live on RTX 4060 Ti (--m6-wave-ballot: 64 lanes, sg=32, 0 mismatches, max_abs_diff=0.000004, sha256 exact, rows_lost == 0), and unified rexs-run CLI (crates/rexs-runtime/src/bin/rexs-run.rs) supporting --doctor, --self-test, and read-only --inspect.",
+      "artifact": "progress/traces/m6-wave-ballot-hardware.json"
+    },
+    {
+      "subsystem": "Infra",
+      "title": "Entry #23: Hardened xtask DMCA Trigger & Banned-Origin Policy Guard + Compact Notebook PDF",
+      "detail": "Expanded xtask/src/main.rs banned_substring_tokens() using concat!-constructed rules so the policy source contains zero literal trigger strings while blocking newly observed DMCA phrases and removed third-party author/project tokens across all tracked files and contributor PRs (0 false positives across the repository), and compact-optimized docs/ENGINEERING_NOTEBOOK.pdf under 3.0 MiB.",
+      "artifact": "xtask/src/main.rs"
+    },
+    {
+      "subsystem": "RHI",
+      "title": "Entry #23 (M6 CSM Shadows & Indirect Compute): 2-Cascade 3x3 PCF Soft Shadow Maps & vkCmdDispatchIndirect",
+      "detail": "Extended GuestCommandList (cmd_translate.rs) and PM4 Type-3 decoder (pm4.rs, PM4_IT_DISPATCH_INDIRECT=0x16) with DispatchIndirect and device maxComputeWorkGroupCount safety pre-clamping, added VulkanAdapterInfo.max_compute_work_group_count in vulkan.rs, and implemented a Vulkan-only 4-pass 2-Cascade Directional Soft Shadow Map + Indirect Compute pipeline (crates/rexs-rhi/src/csm_indirect.rs: Compute Pre-Clamp -> vkCmdDispatchIndirect -> 512x512 Near D32 -> 512x512 Far D32 -> 1280x720 3x3 PCF Lit 3D). Verified live on RTX 4060 Ti (--m6-csm-indirect): indirect=2, clamped=1 [999,999,999->64], proof=256/256, canary=0x43534d32, near_sh=23,994 px, far_sh=12,285 px, soft_pcf_edges=3,993 px, contrast=3.22x, SSIM=0.999991, 0 depth inversions, 1,382 us GPU, rows_lost == 0.",
+      "artifact": "progress/traces/m6-csm-indirect-hardware.json"
+    },
+    {
+      "subsystem": "Bench",
+      "title": "Anonymous Windows 11 + NVIDIA RTX 5090 32 GB 30-Minute Endurance Soak PASS (Community Tester)",
+      "detail": "Verified anonymously on Windows 11 x64 with NVIDIA GeForce RTX 5090 32 GB (driver 621.47, commit 516c98c) by a Community Tester: 30-minute endurance soak passed with 6/6 recoveries, steady OLS slope +0.0000 MiB/min (Watchdog Healthy), and rows_lost == 0, registered in progress/config.json and site/app.js #telemetry.",
+      "artifact": "progress/config.json"
+    },
+    {
+      "subsystem": "Infra",
+      "title": "AnotherLayer Rebrand, Hand-Coded Scalable SVG Logo & Updated Repository/Community Links",
+      "detail": "Completed the project-wide rebrand to AnotherLayer (AnotherLayer Build 1 beta series) across site/, progress/, docs/, README.md, CHARTER.md, CREDITS.md, and CLI banners, added hand-coded scalable SVG branding (site/anotherlayer-logo.svg and site/favicon.svg), and updated GitHub and Fluxer community links.",
+      "artifact": "site/anotherlayer-logo.svg"
+    }
+  ],
+  "verified": [
+    {
+      "command": "cargo +1.98.1-x86_64-pc-windows-gnu run -p rexs-rhi --bin rexs-gpu-probe -- --m6-csm-indirect",
+      "result": "PASS on NVIDIA GeForce RTX 4060 Ti (Vulkan-only Windows+Linux 4-pass 1280x720: dev_max=[2147483647,65535,65535] cap=[64,64,64], indirect_dispatches=2 clamped=1 passed=1 proof=256/256 canary=0x43534d32, 2x512x512 D32_SFLOAT near_sh=23,994 px far_sh=12,285 px soft_pcf_edges=3,993 px lit_ground=382,139 px contrast=3.22x, SSIM=0.999991 max_ch=33 inv=0, gpu=1,382 us, rows_lost == 0 -> progress/traces/m6-csm-indirect-hardware.json)"
+    },
+    {
+      "command": "cargo +1.98.1-x86_64-pc-windows-gnu run -p rexs-rhi --bin rexs-gpu-probe -- --m6-wave-ballot",
+      "result": "PASS on NVIDIA GeForce RTX 4060 Ti (Vulkan-only Windows+Linux: 64 lanes, 20 RDNA2 insns -> 408 SPIR-V 1.5 words, target=wave32 sg=32, sg0_ballot=0xcf9f3e7c/0x00000000 cnt=22 sum=44.0000, sg1_ballot=0x7cf9f3e7 cnt=23 sum=47.6000, ballot_mismatches=0, bit_count_mismatches=0, max_abs_diff=0.000004, sha256 exact, rows_lost == 0 -> progress/traces/m6-wave-ballot-hardware.json)"
+    },
+    {
+      "command": "cargo +1.98.1-x86_64-pc-windows-gnu run -p rexs-runtime --bin rexs-run -- --doctor && rexs-run --self-test",
+      "result": "PASS on RTX 4060 Ti / i7-13700F (external_crates=0, Vulkan 1.4.357 + D3D12 SM 6.7 DXR Tier 3 detected; --self-test: PE64 W^X 0x0000010000000006 + 8-thread 4,400-cycle VMem/Heap 0 leaks/overlaps & 8,808/8,808 RWX blocked + VFS traversal blocked + sanitized CrashDiagnosticBundle 6,809 B, rows_lost == 0)"
+    },
+    {
+      "command": "cargo +1.98.1-x86_64-pc-windows-gnu run --release -p rexs-rhi --bin rexs-gpu-probe -- --m6-hdr-drs",
+      "result": "PASS on NVIDIA GeForce RTX 4060 Ti (60 continuous Vulkan 1.4 frames stepping 100% 1280x720 -> ~73% 932x524 -> 50% 640x360 -> 100% 1280x720 with 0 image/swapchain reallocations; peak RGBA16F luma=6.506 with 25,901 px > 2.5; 2-pass Bloom halo=0.6874 vs far_bg=0.00009 = 7,334.20x contrast; ACES Filmic + sRGB SSIM@100%=0.999990, SSIM@50%=0.973150, 0 depth inversions, p50=122 us / p95=207 us / p99=572 us, rows_lost == 0 -> progress/traces/m6-hdr-drs-hardware.json)"
+    },
+    {
+      "command": "cargo +1.98.1-x86_64-pc-windows-gnu run --release -p rexs-rhi --bin rexs-gpu-probe -- --m6-async-shader-pool",
+      "result": "PASS on NVIDIA GeForce RTX 4060 Ti (180 continuous 1280x720 Vulkan 1.4 frames, 4 worker threads, 32 distinct RDNA2 shaders, 48 submissions -> 16 dedup hits, cold=21,764 us vs warm RXSC=2,063 us = 10.55x speedup with 32/32 hits, 32 VkShaderModules, 12 graphics + 10 compute PSOs pre-warmed off draw thread, poll_max=14 us, 0 stalls, p50=92 us / p95=197 us / p99=264 us, SSIM=0.999871, 0 inversions, atomic=64/64 unique=64, med3_diff=0.000000, crash_bundle=27,718 B sanitized, rows_lost == 0 -> progress/traces/m6-async-shader-pool-hardware.json)"
+    },
+    {
+      "command": "rexs-gpu-probe --m5-30min-soak (Windows 11 x64, NVIDIA RTX 5090 32 GB, Driver 621.47, Commit 516c98c — Community Tester)",
+      "result": "PASS on NVIDIA GeForce RTX 5090 32 GB (6/6 recoveries, steady_ols=+0.0000 MiB/min, watchdog=Healthy, rows_lost == 0)"
+    },
+    {
+      "command": "cargo +1.98.1-x86_64-pc-windows-gnu run -p rexs-hle --bin rexs-evdev-probe",
+      "result": "PASS (PR #23 by @arthurvanl: pure-std bytes -> framing -> tracker -> XInput -> InputRuntime self-test & /sys/class/input enumeration)"
+    },
+    {
+      "command": "cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- policy && devlog-check && build-site",
+      "result": "PASS (0 policy violations, devlog/trace schemas validated, dist-site bundle rebuilt)"
+    }
+  ],
+  "open_blockers": [
+    "Stages 1–6 (M0–M5) are 100% COMPLETE (6 of 10 stages done). Stage 7 (M6 First Boot & Early Rendering) is active with Entries #17–#23 verified on RTX 4060 Ti and 30-min endurance verified on RTX 5090 (Community Tester), remaining in_progress until unmodified external 64-bit workloads boot cleanly."
+  ],
+  "next_day_focus": [
+    "Advance Stage 7 (M6) from synthetic 60-frame boot + HDR/DRS + CSM post-processing toward booting unmodified external 64-bit workloads."
+  ]
+}

@@ -2,10 +2,17 @@
   "schema_version": 1,
   "entries": [
     {
+      "date": "2026-12-16",
+      "file": "2026-12-16.json",
+      "title": "Day 2: AnotherLayer Rebrand, RTX 5090 30-Min Soak PASS & Stage 7 (M6) Async Shader Pool, HDR/DRS, W^X VMem, Wave Ballot & Soft CSM Shadows (Entries #20–#23)",
+      "stage": "7 (M6) Active — 6 of 10 Stages Complete (M0–M5 Done!)",
+      "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"]
+    },
+    {
       "date": "2026-12-15",
       "file": "2026-12-15.json",
-      "title": "Day 1: 10-Stage Roadmap (4/10 Done) — All-Crates 3-Frame E2E Slice (Entry #11) & Linux AMD RX 6600 Mesa RADV Verified",
-      "stage": "M4 In Progress",
+      "title": "Day 1: 6 of 10 Stages Complete (M0–M5 Done!) & Stage 7 (M6) Multi-Queue Async Compute + Dynamic Mip Streaming Endurance (Entry #19)",
+      "stage": "7 (M6) Active — 6 of 10 Stages Complete (M0–M5 Done!)",
       "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"]
     }
   ]
