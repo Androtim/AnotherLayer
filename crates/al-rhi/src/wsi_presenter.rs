@@ -560,6 +560,10 @@ trait NativeOsWindow {
     fn platform(&self) -> WsiPlatform;
     fn client_extent(&self) -> (u32, u32);
     fn poll_events(&mut self) -> WindowEventSnapshot;
+    #[cfg(target_os = "linux")]
+    fn take_key_events(&mut self) -> Vec<(u16, u16, bool)> {
+        Vec::new()
+    }
     fn request_resize(&mut self, width: u32, height: u32);
     fn create_vk_surface(&self, vk_dev: &VulkanDevice) -> Result<VkSurfaceKHR, AlError>;
 }
@@ -1120,15 +1124,19 @@ mod os_window {
 #[cfg(target_os = "linux")]
 mod os_window {
     use super::*;
+    use std::collections::VecDeque;
     use std::ffi::CString;
+    use std::sync::{Mutex, OnceLock};
 
     const RTLD_LAZY: i32 = 1;
     const VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR: u32 = 1_000_005_000;
+    const VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR: u32 = 1_000_006_000;
     const XCB_COPY_FROM_PARENT: u32 = 0;
     const XCB_WINDOW_CLASS_INPUT_OUTPUT: u16 = 1;
     const XCB_CW_EVENT_MASK: u32 = 2048;
     const XCB_EVENT_MASK_KEY_PRESS: u32 = 1;
-    const XCB_EVENT_MASK_STRUCTURE_NOTIFY: u32 = 131072;
+    const XCB_EVENT_MASK_KEY_RELEASE: u32 = 2;
+    const XCB_EVENT_MASK_STRUCTURE_NOTIFY: u32 = 131_072;
     const XCB_CONFIG_WINDOW_WIDTH: u16 = 4;
     const XCB_CONFIG_WINDOW_HEIGHT: u16 = 8;
     const XCB_PROP_MODE_REPLACE: u8 = 0;
@@ -1136,6 +1144,7 @@ mod os_window {
     const XCB_ATOM_WM_NAME: u32 = 39;
     const XCB_ATOM_ATOM: u32 = 4;
     const XCB_KEY_PRESS: u8 = 2;
+    const XCB_KEY_RELEASE: u8 = 3;
     const XCB_CONFIGURE_NOTIFY: u8 = 22;
     const XCB_CLIENT_MESSAGE: u8 = 33;
 
@@ -1151,6 +1160,22 @@ mod os_window {
     type FnCreateXcbSurfaceKHR = unsafe extern "system" fn(
         VkInstance,
         *const VkXcbSurfaceCreateInfoKHR,
+        *const c_void,
+        *mut VkSurfaceKHR,
+    ) -> VkResult;
+
+    #[repr(C)]
+    struct VkWaylandSurfaceCreateInfoKHR {
+        s_type: u32,
+        p_next: *const c_void,
+        flags: u32,
+        display: *mut c_void,
+        surface: *mut c_void,
+    }
+
+    type FnCreateWaylandSurfaceKHR = unsafe extern "system" fn(
+        VkInstance,
+        *const VkWaylandSurfaceCreateInfoKHR,
         *const c_void,
         *mut VkSurfaceKHR,
     ) -> VkResult;
@@ -1227,6 +1252,15 @@ mod os_window {
         data: [u32; 5],
     }
 
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+
+    const POLLIN: i16 = 0x0001;
+
     #[link(name = "dl")]
     extern "C" {
         fn dlopen(filename: *const u8, flags: i32) -> *mut c_void;
@@ -1236,6 +1270,206 @@ mod os_window {
 
     extern "C" {
         fn free(ptr: *mut c_void);
+        fn close(fd: i32) -> i32;
+        fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+    }
+
+    /// Translates Linux evdev hardware keycodes (`KEY_*`) to Win32 `VK_*` virtual-key codes.
+    fn evdev_scancode_to_win32_vk(scancode: u32) -> Option<u16> {
+        Some(match scancode {
+            1 => 0x1B,                                  // VK_ESCAPE
+            2 => 0x31,                                  // '1'
+            3 => 0x32,                                  // '2'
+            4 => 0x33,                                  // '3'
+            5 => 0x34,                                  // '4'
+            6 => 0x35,                                  // '5'
+            7 => 0x36,                                  // '6'
+            8 => 0x37,                                  // '7'
+            9 => 0x38,                                  // '8'
+            10 => 0x39,                                 // '9'
+            11 => 0x30,                                 // '0'
+            14 => 0x08,                                 // VK_BACK
+            15 => 0x09,                                 // VK_TAB
+            16 => 0x51,                                 // 'Q'
+            17 => 0x57,                                 // 'W'
+            18 => 0x45,                                 // 'E'
+            19 => 0x52,                                 // 'R'
+            20 => 0x54,                                 // 'T'
+            21 => 0x59,                                 // 'Y'
+            22 => 0x55,                                 // 'U'
+            23 => 0x49,                                 // 'I'
+            24 => 0x4F,                                 // 'O'
+            25 => 0x50,                                 // 'P'
+            28 => 0x0D,                                 // VK_RETURN
+            29 | 97 => 0x11,                            // VK_CONTROL
+            30 => 0x41,                                 // 'A'
+            31 => 0x53,                                 // 'S'
+            32 => 0x44,                                 // 'D'
+            33 => 0x46,                                 // 'F'
+            34 => 0x47,                                 // 'G'
+            35 => 0x48,                                 // 'H'
+            36 => 0x4A,                                 // 'J'
+            37 => 0x4B,                                 // 'K'
+            38 => 0x4C,                                 // 'L'
+            42 | 54 => 0x10,                            // VK_SHIFT
+            44 => 0x5A,                                 // 'Z'
+            45 => 0x58,                                 // 'X'
+            46 => 0x43,                                 // 'C'
+            47 => 0x56,                                 // 'V'
+            48 => 0x42,                                 // 'B'
+            49 => 0x4E,                                 // 'N'
+            50 => 0x4D,                                 // 'M'
+            56 | 100 => 0x12,                           // VK_MENU
+            57 => 0x20,                                 // VK_SPACE
+            59..=68 => (0x70 + (scancode - 59)) as u16, // F1..F10
+            87 => 0x7A,                                 // F11
+            88 => 0x7B,                                 // F12
+            102 => 0x24,                                // VK_HOME
+            103 => 0x26,                                // VK_UP
+            104 => 0x21,                                // VK_PRIOR
+            105 => 0x25,                                // VK_LEFT
+            106 => 0x27,                                // VK_RIGHT
+            107 => 0x23,                                // VK_END
+            108 => 0x28,                                // VK_DOWN
+            109 => 0x22,                                // VK_NEXT
+            110 => 0x2D,                                // VK_INSERT
+            111 => 0x2E,                                // VK_DELETE
+            _ => return None,
+        })
+    }
+
+    struct LinuxVirtualHwndEntry {
+        title: String,
+        width: u32,
+        height: u32,
+        allow_live_window: bool,
+        events: VecDeque<VirtualWindowEvent>,
+        key_down: [bool; 256],
+    }
+
+    static LINUX_VIRTUAL_HWNDS: OnceLock<Mutex<BTreeMap<u64, LinuxVirtualHwndEntry>>> =
+        OnceLock::new();
+
+    fn virtual_hwnds() -> &'static Mutex<BTreeMap<u64, LinuxVirtualHwndEntry>> {
+        LINUX_VIRTUAL_HWNDS.get_or_init(|| Mutex::new(BTreeMap::new()))
+    }
+
+    pub(super) fn register_virtual_hwnd(
+        hwnd: u64,
+        title: &str,
+        width: u32,
+        height: u32,
+        allow_live_window: bool,
+    ) {
+        let mut map = virtual_hwnds()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.insert(
+            hwnd,
+            LinuxVirtualHwndEntry {
+                title: title.to_owned(),
+                width: width.max(1),
+                height: height.max(1),
+                allow_live_window,
+                events: VecDeque::new(),
+                key_down: [false; 256],
+            },
+        );
+    }
+
+    pub(super) fn unregister_virtual_hwnd(hwnd: u64) {
+        let mut map = virtual_hwnds()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.remove(&hwnd);
+    }
+
+    pub(super) fn update_virtual_hwnd_title(hwnd: u64, title: &str) {
+        let mut map = virtual_hwnds()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = map.get_mut(&hwnd) {
+            entry.title = title.to_owned();
+        }
+    }
+
+    pub(super) fn update_virtual_hwnd_extent(hwnd: u64, width: u32, height: u32) {
+        let mut map = virtual_hwnds()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = map.get_mut(&hwnd) {
+            entry.width = width;
+            entry.height = height;
+        }
+    }
+
+    pub(super) fn post_close_to_virtual_hwnd(hwnd: u64) {
+        let mut map = virtual_hwnds()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = map.get_mut(&hwnd) {
+            entry.events.push_back(VirtualWindowEvent::CloseRequested);
+        }
+    }
+
+    pub(super) fn drain_virtual_hwnd_events(hwnd: u64) -> Vec<VirtualWindowEvent> {
+        let mut map = virtual_hwnds()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = map.get_mut(&hwnd) else {
+            return Vec::new();
+        };
+        entry.events.drain(..).collect()
+    }
+
+    pub(super) fn virtual_hwnd_key_down(hwnd: Option<u64>, vkey: u16) -> bool {
+        let idx = usize::from(vkey);
+        if idx >= 256 {
+            return false;
+        }
+        let map = virtual_hwnds()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(h) = hwnd {
+            map.get(&h).is_some_and(|e| e.key_down[idx])
+        } else {
+            map.values().any(|e| e.key_down[idx])
+        }
+    }
+
+    fn push_virtual_hwnd_events(
+        hwnd: u64,
+        keys: &[(u16, u16, bool)],
+        resized_to: Option<(u32, u32)>,
+        close_requested: bool,
+    ) {
+        let mut map = virtual_hwnds()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = map.get_mut(&hwnd) else {
+            return;
+        };
+        for &(vkey, scan_code, down) in keys {
+            if usize::from(vkey) < entry.key_down.len() {
+                entry.key_down[usize::from(vkey)] = down;
+            }
+            entry.events.push_back(VirtualWindowEvent::Key {
+                vkey,
+                scan_code,
+                down,
+            });
+        }
+        if let Some((w, h)) = resized_to {
+            entry.width = w;
+            entry.height = h;
+            entry.events.push_back(VirtualWindowEvent::Resized {
+                width: w,
+                height: h,
+            });
+        }
+        if close_requested {
+            entry.events.push_back(VirtualWindowEvent::CloseRequested);
+        }
     }
 
     type FnXcbConnect = unsafe extern "C" fn(*const u8, *mut i32) -> *mut c_void;
@@ -1289,7 +1523,7 @@ mod os_window {
         change_property: FnXcbChangeProperty,
     }
 
-    unsafe fn xcb_sym<T: Copy>(lib: *mut c_void, name: &std::ffi::CStr) -> Option<T> {
+    unsafe fn dl_sym<T: Copy>(lib: *mut c_void, name: &std::ffi::CStr) -> Option<T> {
         let p = dlsym(lib, name.as_ptr().cast());
         if p.is_null() {
             None
@@ -1308,21 +1542,21 @@ mod os_window {
                 let loaded = (|| -> Option<Self> {
                     Some(Self {
                         lib,
-                        connect: xcb_sym(lib, c"xcb_connect")?,
-                        disconnect: xcb_sym(lib, c"xcb_disconnect")?,
-                        connection_has_error: xcb_sym(lib, c"xcb_connection_has_error")?,
-                        get_setup: xcb_sym(lib, c"xcb_get_setup")?,
-                        setup_roots_iterator: xcb_sym(lib, c"xcb_setup_roots_iterator")?,
-                        generate_id: xcb_sym(lib, c"xcb_generate_id")?,
-                        create_window: xcb_sym(lib, c"xcb_create_window")?,
-                        map_window: xcb_sym(lib, c"xcb_map_window")?,
-                        configure_window: xcb_sym(lib, c"xcb_configure_window")?,
-                        destroy_window: xcb_sym(lib, c"xcb_destroy_window")?,
-                        flush: xcb_sym(lib, c"xcb_flush")?,
-                        poll_for_event: xcb_sym(lib, c"xcb_poll_for_event")?,
-                        intern_atom: xcb_sym(lib, c"xcb_intern_atom")?,
-                        intern_atom_reply: xcb_sym(lib, c"xcb_intern_atom_reply")?,
-                        change_property: xcb_sym(lib, c"xcb_change_property")?,
+                        connect: dl_sym(lib, c"xcb_connect")?,
+                        disconnect: dl_sym(lib, c"xcb_disconnect")?,
+                        connection_has_error: dl_sym(lib, c"xcb_connection_has_error")?,
+                        get_setup: dl_sym(lib, c"xcb_get_setup")?,
+                        setup_roots_iterator: dl_sym(lib, c"xcb_setup_roots_iterator")?,
+                        generate_id: dl_sym(lib, c"xcb_generate_id")?,
+                        create_window: dl_sym(lib, c"xcb_create_window")?,
+                        map_window: dl_sym(lib, c"xcb_map_window")?,
+                        configure_window: dl_sym(lib, c"xcb_configure_window")?,
+                        destroy_window: dl_sym(lib, c"xcb_destroy_window")?,
+                        flush: dl_sym(lib, c"xcb_flush")?,
+                        poll_for_event: dl_sym(lib, c"xcb_poll_for_event")?,
+                        intern_atom: dl_sym(lib, c"xcb_intern_atom")?,
+                        intern_atom_reply: dl_sym(lib, c"xcb_intern_atom_reply")?,
+                        change_property: dl_sym(lib, c"xcb_change_property")?,
                     })
                 })();
                 if loaded.is_none() {
@@ -1353,6 +1587,8 @@ mod os_window {
         height: u32,
         resized: bool,
         should_close: bool,
+        close_on_escape: bool,
+        pending_keys: Vec<(u16, u16, bool)>,
     }
 
     impl XcbWindow {
@@ -1367,7 +1603,12 @@ mod os_window {
             atom
         }
 
-        pub(super) fn try_open(title: &str, width: u32, height: u32) -> Option<Self> {
+        pub(super) fn try_open(
+            title: &str,
+            width: u32,
+            height: u32,
+            close_on_escape: bool,
+        ) -> Option<Self> {
             let display_set = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
             if !display_set {
                 return None;
@@ -1390,7 +1631,9 @@ mod os_window {
             let screen = unsafe { &*iter.data };
             let window = unsafe { (fns.generate_id)(conn) };
             let mask = XCB_CW_EVENT_MASK;
-            let values = [XCB_EVENT_MASK_KEY_PRESS | XCB_EVENT_MASK_STRUCTURE_NOTIFY];
+            let values = [XCB_EVENT_MASK_KEY_PRESS
+                | XCB_EVENT_MASK_KEY_RELEASE
+                | XCB_EVENT_MASK_STRUCTURE_NOTIFY];
             let w = width.max(64);
             let h = height.max(64);
             unsafe {
@@ -1431,6 +1674,8 @@ mod os_window {
                 height: h,
                 resized: false,
                 should_close: false,
+                close_on_escape,
+                pending_keys: Vec::new(),
             };
             unsafe {
                 let wm_protocols = win.intern_atom("WM_PROTOCOLS");
@@ -1483,8 +1728,17 @@ mod os_window {
                                 self.resized = true;
                             }
                         }
-                        XCB_KEY_PRESS if (*ev).pad0 == 9 => {
-                            self.should_close = true;
+                        XCB_KEY_PRESS | XCB_KEY_RELEASE => {
+                            let down = kind == XCB_KEY_PRESS;
+                            let x_keycode = u32::from((*ev).pad0);
+                            if self.close_on_escape && down && x_keycode == 9 {
+                                self.should_close = true;
+                            }
+                            if let Some(evdev_code) = x_keycode.checked_sub(8) {
+                                if let Some(vk) = evdev_scancode_to_win32_vk(evdev_code) {
+                                    self.pending_keys.push((vk, evdev_code as u16, down));
+                                }
+                            }
                         }
                         XCB_CLIENT_MESSAGE => {
                             let cm = &*(ev.cast::<XcbClientMessageEvent>());
@@ -1508,6 +1762,10 @@ mod os_window {
                 resized_to,
                 minimized: self.width == 0 || self.height == 0,
             }
+        }
+
+        fn take_key_events(&mut self) -> Vec<(u16, u16, bool)> {
+            std::mem::take(&mut self.pending_keys)
         }
 
         fn request_resize(&mut self, width: u32, height: u32) {
@@ -1567,15 +1825,1037 @@ mod os_window {
         }
     }
 
-    pub(super) fn attach_external_hwnd(
-        _vk_dev: &VulkanDevice,
-        _hwnd_u64: u64,
+    // ---- Wayland (`libwayland-client.so.0` + `xdg-shell` + `VK_KHR_wayland_surface`) ----
+
+    const WL_MARSHAL_FLAG_DESTROY: u32 = 1;
+    const WL_SEAT_CAPABILITY_KEYBOARD: u32 = 2;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    union WlArgument {
+        i: i32,
+        u: u32,
+        s: *const u8,
+        o: *mut c_void,
+        n: u32,
+    }
+
+    #[repr(C)]
+    struct WlMessage {
+        name: *const u8,
+        signature: *const u8,
+        types: *const *const WlInterface,
+    }
+
+    #[repr(C)]
+    struct WlInterface {
+        name: *const u8,
+        version: i32,
+        method_count: i32,
+        methods: *const WlMessage,
+        event_count: i32,
+        events: *const WlMessage,
+    }
+
+    unsafe impl Sync for WlInterface {}
+    unsafe impl Send for WlInterface {}
+
+    #[repr(C)]
+    struct WlRegistryListener {
+        global: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *const u8, u32),
+        global_remove: unsafe extern "C" fn(*mut c_void, *mut c_void, u32),
+    }
+
+    #[repr(C)]
+    struct WlSeatListener {
+        capabilities: unsafe extern "C" fn(*mut c_void, *mut c_void, u32),
+        name: unsafe extern "C" fn(*mut c_void, *mut c_void, *const u8),
+    }
+
+    #[repr(C)]
+    struct WlKeyboardListener {
+        keymap: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, i32, u32),
+        enter: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *mut c_void, *mut c_void),
+        leave: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *mut c_void),
+        key: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, u32, u32, u32),
+        modifiers: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, u32, u32, u32, u32),
+        repeat_info: unsafe extern "C" fn(*mut c_void, *mut c_void, i32, i32),
+    }
+
+    #[repr(C)]
+    struct XdgWmBaseListener {
+        ping: unsafe extern "C" fn(*mut c_void, *mut c_void, u32),
+    }
+
+    #[repr(C)]
+    struct XdgSurfaceListener {
+        configure: unsafe extern "C" fn(*mut c_void, *mut c_void, u32),
+    }
+
+    #[repr(C)]
+    struct XdgToplevelListener {
+        configure: unsafe extern "C" fn(*mut c_void, *mut c_void, i32, i32, *mut c_void),
+        close: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        configure_bounds: unsafe extern "C" fn(*mut c_void, *mut c_void, i32, i32),
+        wm_capabilities: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void),
+    }
+
+    type FnWlDisplayConnect = unsafe extern "C" fn(*const u8) -> *mut c_void;
+    type FnWlDisplayDisconnect = unsafe extern "C" fn(*mut c_void);
+    type FnWlDisplayGetFd = unsafe extern "C" fn(*mut c_void) -> i32;
+    type FnWlDisplayRoundtrip = unsafe extern "C" fn(*mut c_void) -> i32;
+    type FnWlDisplayDispatchPending = unsafe extern "C" fn(*mut c_void) -> i32;
+    type FnWlDisplayFlush = unsafe extern "C" fn(*mut c_void) -> i32;
+    type FnWlDisplayPrepareRead = unsafe extern "C" fn(*mut c_void) -> i32;
+    type FnWlDisplayReadEvents = unsafe extern "C" fn(*mut c_void) -> i32;
+    type FnWlDisplayCancelRead = unsafe extern "C" fn(*mut c_void);
+    type FnWlProxyAddListener =
+        unsafe extern "C" fn(*mut c_void, *const *const c_void, *mut c_void) -> i32;
+    type FnWlProxyMarshalArrayFlags = unsafe extern "C" fn(
+        *mut c_void,
+        u32,
+        *const WlInterface,
+        u32,
+        u32,
+        *mut WlArgument,
+    ) -> *mut c_void;
+
+    struct WaylandFns {
+        lib: *mut c_void,
+        display_connect: FnWlDisplayConnect,
+        display_disconnect: FnWlDisplayDisconnect,
+        display_get_fd: FnWlDisplayGetFd,
+        display_roundtrip: FnWlDisplayRoundtrip,
+        display_dispatch_pending: FnWlDisplayDispatchPending,
+        display_flush: FnWlDisplayFlush,
+        display_prepare_read: FnWlDisplayPrepareRead,
+        display_read_events: FnWlDisplayReadEvents,
+        display_cancel_read: FnWlDisplayCancelRead,
+        proxy_add_listener: FnWlProxyAddListener,
+        proxy_marshal_array_flags: FnWlProxyMarshalArrayFlags,
+        wl_registry_interface: *const WlInterface,
+        wl_compositor_interface: *const WlInterface,
+        wl_surface_interface: *const WlInterface,
+        wl_seat_interface: *const WlInterface,
+        wl_keyboard_interface: *const WlInterface,
+    }
+
+    impl WaylandFns {
+        fn open() -> Option<Self> {
+            let lib = unsafe { dlopen(c"libwayland-client.so.0".as_ptr().cast(), RTLD_LAZY) };
+            if lib.is_null() {
+                return None;
+            }
+            unsafe {
+                let loaded = (|| -> Option<Self> {
+                    let iface_ptr = |name: &std::ffi::CStr| -> Option<*const WlInterface> {
+                        let p = dlsym(lib, name.as_ptr().cast());
+                        (!p.is_null()).then_some(p.cast::<WlInterface>())
+                    };
+                    Some(Self {
+                        lib,
+                        display_connect: dl_sym(lib, c"wl_display_connect")?,
+                        display_disconnect: dl_sym(lib, c"wl_display_disconnect")?,
+                        display_get_fd: dl_sym(lib, c"wl_display_get_fd")?,
+                        display_roundtrip: dl_sym(lib, c"wl_display_roundtrip")?,
+                        display_dispatch_pending: dl_sym(lib, c"wl_display_dispatch_pending")?,
+                        display_flush: dl_sym(lib, c"wl_display_flush")?,
+                        display_prepare_read: dl_sym(lib, c"wl_display_prepare_read")?,
+                        display_read_events: dl_sym(lib, c"wl_display_read_events")?,
+                        display_cancel_read: dl_sym(lib, c"wl_display_cancel_read")?,
+                        proxy_add_listener: dl_sym(lib, c"wl_proxy_add_listener")?,
+                        proxy_marshal_array_flags: dl_sym(lib, c"wl_proxy_marshal_array_flags")?,
+                        wl_registry_interface: iface_ptr(c"wl_registry_interface")?,
+                        wl_compositor_interface: iface_ptr(c"wl_compositor_interface")?,
+                        wl_surface_interface: iface_ptr(c"wl_surface_interface")?,
+                        wl_seat_interface: iface_ptr(c"wl_seat_interface")?,
+                        wl_keyboard_interface: iface_ptr(c"wl_keyboard_interface")?,
+                    })
+                })();
+                if loaded.is_none() {
+                    let _ = dlclose(lib);
+                }
+                loaded
+            }
+        }
+    }
+
+    impl Drop for WaylandFns {
+        fn drop(&mut self) {
+            if !self.lib.is_null() {
+                unsafe {
+                    let _ = dlclose(self.lib);
+                }
+                self.lib = ptr::null_mut();
+            }
+        }
+    }
+
+    #[repr(transparent)]
+    struct SyncTypePtrs([*const WlInterface; 4]);
+    unsafe impl Sync for SyncTypePtrs {}
+
+    static NULL_TYPES_4: SyncTypePtrs =
+        SyncTypePtrs([ptr::null(), ptr::null(), ptr::null(), ptr::null()]);
+
+    struct XdgIfaces {
+        wm_base: WlInterface,
+        xdg_surface: WlInterface,
+        xdg_toplevel: WlInterface,
+        _wm_methods: Box<[WlMessage; 4]>,
+        _wm_events: Box<[WlMessage; 1]>,
+        _surf_methods: Box<[WlMessage; 5]>,
+        _surf_events: Box<[WlMessage; 1]>,
+        _top_methods: Box<[WlMessage; 4]>,
+        _top_events: Box<[WlMessage; 2]>,
+        _get_xdg_surf_types: Box<[*const WlInterface; 2]>,
+        _get_toplevel_types: Box<[*const WlInterface; 1]>,
+    }
+
+    impl XdgIfaces {
+        fn build(wl_surface_interface: *const WlInterface) -> Box<Self> {
+            let mut tbl = Box::new(Self {
+                wm_base: WlInterface {
+                    name: c"xdg_wm_base".as_ptr().cast(),
+                    version: 2,
+                    method_count: 4,
+                    methods: ptr::null(),
+                    event_count: 1,
+                    events: ptr::null(),
+                },
+                xdg_surface: WlInterface {
+                    name: c"xdg_surface".as_ptr().cast(),
+                    version: 2,
+                    method_count: 5,
+                    methods: ptr::null(),
+                    event_count: 1,
+                    events: ptr::null(),
+                },
+                xdg_toplevel: WlInterface {
+                    name: c"xdg_toplevel".as_ptr().cast(),
+                    version: 2,
+                    method_count: 4,
+                    methods: ptr::null(),
+                    event_count: 2,
+                    events: ptr::null(),
+                },
+                _wm_methods: Box::new([
+                    WlMessage {
+                        name: c"destroy".as_ptr().cast(),
+                        signature: c"".as_ptr().cast(),
+                        types: NULL_TYPES_4.0.as_ptr(),
+                    },
+                    WlMessage {
+                        name: c"create_positioner".as_ptr().cast(),
+                        signature: c"n".as_ptr().cast(),
+                        types: NULL_TYPES_4.0.as_ptr(),
+                    },
+                    WlMessage {
+                        name: c"get_xdg_surface".as_ptr().cast(),
+                        signature: c"no".as_ptr().cast(),
+                        types: ptr::null(),
+                    },
+                    WlMessage {
+                        name: c"pong".as_ptr().cast(),
+                        signature: c"u".as_ptr().cast(),
+                        types: NULL_TYPES_4.0.as_ptr(),
+                    },
+                ]),
+                _wm_events: Box::new([WlMessage {
+                    name: c"ping".as_ptr().cast(),
+                    signature: c"u".as_ptr().cast(),
+                    types: NULL_TYPES_4.0.as_ptr(),
+                }]),
+                _surf_methods: Box::new([
+                    WlMessage {
+                        name: c"destroy".as_ptr().cast(),
+                        signature: c"".as_ptr().cast(),
+                        types: NULL_TYPES_4.0.as_ptr(),
+                    },
+                    WlMessage {
+                        name: c"get_toplevel".as_ptr().cast(),
+                        signature: c"n".as_ptr().cast(),
+                        types: ptr::null(),
+                    },
+                    WlMessage {
+                        name: c"get_popup".as_ptr().cast(),
+                        signature: c"n?oo".as_ptr().cast(),
+                        types: NULL_TYPES_4.0.as_ptr(),
+                    },
+                    WlMessage {
+                        name: c"set_window_geometry".as_ptr().cast(),
+                        signature: c"iiii".as_ptr().cast(),
+                        types: NULL_TYPES_4.0.as_ptr(),
+                    },
+                    WlMessage {
+                        name: c"ack_configure".as_ptr().cast(),
+                        signature: c"u".as_ptr().cast(),
+                        types: NULL_TYPES_4.0.as_ptr(),
+                    },
+                ]),
+                _surf_events: Box::new([WlMessage {
+                    name: c"configure".as_ptr().cast(),
+                    signature: c"u".as_ptr().cast(),
+                    types: NULL_TYPES_4.0.as_ptr(),
+                }]),
+                _top_methods: Box::new([
+                    WlMessage {
+                        name: c"destroy".as_ptr().cast(),
+                        signature: c"".as_ptr().cast(),
+                        types: NULL_TYPES_4.0.as_ptr(),
+                    },
+                    WlMessage {
+                        name: c"set_parent".as_ptr().cast(),
+                        signature: c"?o".as_ptr().cast(),
+                        types: NULL_TYPES_4.0.as_ptr(),
+                    },
+                    WlMessage {
+                        name: c"set_title".as_ptr().cast(),
+                        signature: c"s".as_ptr().cast(),
+                        types: NULL_TYPES_4.0.as_ptr(),
+                    },
+                    WlMessage {
+                        name: c"set_app_id".as_ptr().cast(),
+                        signature: c"s".as_ptr().cast(),
+                        types: NULL_TYPES_4.0.as_ptr(),
+                    },
+                ]),
+                _top_events: Box::new([
+                    WlMessage {
+                        name: c"configure".as_ptr().cast(),
+                        signature: c"iia".as_ptr().cast(),
+                        types: NULL_TYPES_4.0.as_ptr(),
+                    },
+                    WlMessage {
+                        name: c"close".as_ptr().cast(),
+                        signature: c"".as_ptr().cast(),
+                        types: NULL_TYPES_4.0.as_ptr(),
+                    },
+                ]),
+                _get_xdg_surf_types: Box::new([ptr::null(), wl_surface_interface]),
+                _get_toplevel_types: Box::new([ptr::null()]),
+            });
+
+            tbl._get_xdg_surf_types[0] = &raw const tbl.xdg_surface;
+            tbl._get_toplevel_types[0] = &raw const tbl.xdg_toplevel;
+            tbl._wm_methods[2].types = tbl._get_xdg_surf_types.as_ptr();
+            tbl._surf_methods[1].types = tbl._get_toplevel_types.as_ptr();
+            tbl.wm_base.methods = tbl._wm_methods.as_ptr();
+            tbl.wm_base.events = tbl._wm_events.as_ptr();
+            tbl.xdg_surface.methods = tbl._surf_methods.as_ptr();
+            tbl.xdg_surface.events = tbl._surf_events.as_ptr();
+            tbl.xdg_toplevel.methods = tbl._top_methods.as_ptr();
+            tbl.xdg_toplevel.events = tbl._top_events.as_ptr();
+            tbl
+        }
+    }
+
+    struct WaylandState {
+        fns: WaylandFns,
+        ifaces: Box<XdgIfaces>,
+        registry: *mut c_void,
+        compositor: *mut c_void,
+        xdg_wm_base: *mut c_void,
+        xdg_wm_base_ver: u32,
+        seat: *mut c_void,
+        seat_ver: u32,
+        keyboard: *mut c_void,
+        width: u32,
+        height: u32,
+        resized: bool,
+        should_close: bool,
+        close_on_escape: bool,
+        configured: bool,
+        pending_keys: Vec<(u16, u16, bool)>,
+    }
+
+    static WL_REGISTRY_LISTENER: WlRegistryListener = WlRegistryListener {
+        global: wl_on_global,
+        global_remove: wl_on_global_remove,
+    };
+    static WL_SEAT_LISTENER: WlSeatListener = WlSeatListener {
+        capabilities: wl_on_seat_caps,
+        name: wl_on_seat_name,
+    };
+    static WL_KEYBOARD_LISTENER: WlKeyboardListener = WlKeyboardListener {
+        keymap: wl_on_keymap,
+        enter: wl_on_kb_enter,
+        leave: wl_on_kb_leave,
+        key: wl_on_kb_key,
+        modifiers: wl_on_kb_mods,
+        repeat_info: wl_on_kb_repeat,
+    };
+    static XDG_WM_BASE_LISTENER: XdgWmBaseListener = XdgWmBaseListener { ping: xdg_on_ping };
+    static XDG_SURFACE_LISTENER: XdgSurfaceListener = XdgSurfaceListener {
+        configure: xdg_surface_on_configure,
+    };
+    static XDG_TOPLEVEL_LISTENER: XdgToplevelListener = XdgToplevelListener {
+        configure: xdg_toplevel_on_configure,
+        close: xdg_toplevel_on_close,
+        configure_bounds: xdg_toplevel_on_configure_bounds,
+        wm_capabilities: xdg_toplevel_on_wm_caps,
+    };
+
+    unsafe extern "C" fn wl_on_global(
+        data: *mut c_void,
+        registry: *mut c_void,
+        name: u32,
+        interface: *const u8,
+        version: u32,
+    ) {
+        if data.is_null() || interface.is_null() {
+            return;
+        }
+        let st = &mut *(data.cast::<WaylandState>());
+        let iface_str = std::ffi::CStr::from_ptr(interface.cast()).to_string_lossy();
+        match iface_str.as_ref() {
+            "wl_compositor" if st.compositor.is_null() => {
+                let ver = version.clamp(1, 4);
+                let mut args = [
+                    WlArgument { u: name },
+                    WlArgument {
+                        s: c"wl_compositor".as_ptr().cast(),
+                    },
+                    WlArgument { u: ver },
+                    WlArgument { n: 0 },
+                ];
+                st.compositor = (st.fns.proxy_marshal_array_flags)(
+                    registry,
+                    0,
+                    st.fns.wl_compositor_interface,
+                    ver,
+                    0,
+                    args.as_mut_ptr(),
+                );
+            }
+            "xdg_wm_base" if st.xdg_wm_base.is_null() => {
+                let ver = version.clamp(1, 2);
+                let mut args = [
+                    WlArgument { u: name },
+                    WlArgument {
+                        s: c"xdg_wm_base".as_ptr().cast(),
+                    },
+                    WlArgument { u: ver },
+                    WlArgument { n: 0 },
+                ];
+                let wm = (st.fns.proxy_marshal_array_flags)(
+                    registry,
+                    0,
+                    &raw const st.ifaces.wm_base,
+                    ver,
+                    0,
+                    args.as_mut_ptr(),
+                );
+                if !wm.is_null() {
+                    let _ = (st.fns.proxy_add_listener)(
+                        wm,
+                        (&raw const XDG_WM_BASE_LISTENER).cast(),
+                        data,
+                    );
+                    st.xdg_wm_base = wm;
+                    st.xdg_wm_base_ver = ver;
+                }
+            }
+            "wl_seat" if st.seat.is_null() => {
+                let ver = version.clamp(1, 5);
+                let mut args = [
+                    WlArgument { u: name },
+                    WlArgument {
+                        s: c"wl_seat".as_ptr().cast(),
+                    },
+                    WlArgument { u: ver },
+                    WlArgument { n: 0 },
+                ];
+                let seat = (st.fns.proxy_marshal_array_flags)(
+                    registry,
+                    0,
+                    st.fns.wl_seat_interface,
+                    ver,
+                    0,
+                    args.as_mut_ptr(),
+                );
+                if !seat.is_null() {
+                    let _ = (st.fns.proxy_add_listener)(
+                        seat,
+                        (&raw const WL_SEAT_LISTENER).cast(),
+                        data,
+                    );
+                    st.seat = seat;
+                    st.seat_ver = ver;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    unsafe extern "C" fn wl_on_global_remove(_: *mut c_void, _: *mut c_void, _: u32) {}
+
+    unsafe extern "C" fn wl_on_seat_caps(data: *mut c_void, seat: *mut c_void, caps: u32) {
+        if data.is_null() {
+            return;
+        }
+        let st = &mut *(data.cast::<WaylandState>());
+        if (caps & WL_SEAT_CAPABILITY_KEYBOARD) != 0 && st.keyboard.is_null() {
+            let mut args = [WlArgument { n: 0 }];
+            let kb = (st.fns.proxy_marshal_array_flags)(
+                seat,
+                1,
+                st.fns.wl_keyboard_interface,
+                st.seat_ver.max(1),
+                0,
+                args.as_mut_ptr(),
+            );
+            if !kb.is_null() {
+                let _ =
+                    (st.fns.proxy_add_listener)(kb, (&raw const WL_KEYBOARD_LISTENER).cast(), data);
+                st.keyboard = kb;
+            }
+        }
+    }
+
+    unsafe extern "C" fn wl_on_seat_name(_: *mut c_void, _: *mut c_void, _: *const u8) {}
+
+    unsafe extern "C" fn wl_on_keymap(_: *mut c_void, _: *mut c_void, _: u32, fd: i32, _: u32) {
+        if fd >= 0 {
+            let _ = close(fd);
+        }
+    }
+
+    unsafe extern "C" fn wl_on_kb_enter(
+        _: *mut c_void,
+        _: *mut c_void,
+        _: u32,
+        _: *mut c_void,
+        _: *mut c_void,
+    ) {
+    }
+
+    unsafe extern "C" fn wl_on_kb_leave(_: *mut c_void, _: *mut c_void, _: u32, _: *mut c_void) {}
+
+    unsafe extern "C" fn wl_on_kb_key(
+        data: *mut c_void,
+        _: *mut c_void,
+        _: u32,
+        _: u32,
+        key: u32,
+        state: u32,
+    ) {
+        if data.is_null() {
+            return;
+        }
+        let st = &mut *(data.cast::<WaylandState>());
+        let down = state != 0;
+        if st.close_on_escape && down && key == 1 {
+            st.should_close = true;
+        }
+        if let Some(vk) = evdev_scancode_to_win32_vk(key) {
+            st.pending_keys.push((vk, key as u16, down));
+        }
+    }
+
+    unsafe extern "C" fn wl_on_kb_mods(
+        _: *mut c_void,
+        _: *mut c_void,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+    ) {
+    }
+
+    unsafe extern "C" fn wl_on_kb_repeat(_: *mut c_void, _: *mut c_void, _: i32, _: i32) {}
+
+    unsafe extern "C" fn xdg_on_ping(data: *mut c_void, wm_base: *mut c_void, serial: u32) {
+        if data.is_null() {
+            return;
+        }
+        let st = &*(data.cast::<WaylandState>());
+        let mut args = [WlArgument { u: serial }];
+        let _ = (st.fns.proxy_marshal_array_flags)(
+            wm_base,
+            3,
+            ptr::null(),
+            st.xdg_wm_base_ver.max(1),
+            0,
+            args.as_mut_ptr(),
+        );
+    }
+
+    unsafe extern "C" fn xdg_surface_on_configure(
+        data: *mut c_void,
+        xdg_surf: *mut c_void,
+        serial: u32,
+    ) {
+        if data.is_null() {
+            return;
+        }
+        let st = &mut *(data.cast::<WaylandState>());
+        let mut args = [WlArgument { u: serial }];
+        let _ = (st.fns.proxy_marshal_array_flags)(
+            xdg_surf,
+            4,
+            ptr::null(),
+            st.xdg_wm_base_ver.max(1),
+            0,
+            args.as_mut_ptr(),
+        );
+        st.configured = true;
+    }
+
+    unsafe extern "C" fn xdg_toplevel_on_configure(
+        data: *mut c_void,
+        _: *mut c_void,
+        width: i32,
+        height: i32,
+        _: *mut c_void,
+    ) {
+        if data.is_null() {
+            return;
+        }
+        let st = &mut *(data.cast::<WaylandState>());
+        if width > 0 && height > 0 {
+            let nw = width as u32;
+            let nh = height as u32;
+            if nw != st.width || nh != st.height {
+                st.width = nw;
+                st.height = nh;
+                st.resized = true;
+            }
+        }
+    }
+
+    unsafe extern "C" fn xdg_toplevel_on_close(data: *mut c_void, _: *mut c_void) {
+        if data.is_null() {
+            return;
+        }
+        let st = &mut *(data.cast::<WaylandState>());
+        st.should_close = true;
+    }
+
+    unsafe extern "C" fn xdg_toplevel_on_configure_bounds(
+        _: *mut c_void,
+        _: *mut c_void,
+        _: i32,
+        _: i32,
+    ) {
+    }
+
+    unsafe extern "C" fn xdg_toplevel_on_wm_caps(_: *mut c_void, _: *mut c_void, _: *mut c_void) {}
+
+    pub(super) struct WaylandWindow {
+        display: *mut c_void,
+        surface: *mut c_void,
+        xdg_surface: *mut c_void,
+        xdg_toplevel: *mut c_void,
+        state: Box<WaylandState>,
+    }
+
+    impl WaylandWindow {
+        pub(super) fn try_open(
+            title: &str,
+            width: u32,
+            height: u32,
+            close_on_escape: bool,
+        ) -> Option<Self> {
+            let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+            if !has_wayland {
+                return None;
+            }
+            let fns = WaylandFns::open()?;
+            let display = unsafe { (fns.display_connect)(ptr::null()) };
+            if display.is_null() {
+                return None;
+            }
+            let ifaces = XdgIfaces::build(fns.wl_surface_interface);
+            let mut state = Box::new(WaylandState {
+                fns,
+                ifaces,
+                registry: ptr::null_mut(),
+                compositor: ptr::null_mut(),
+                xdg_wm_base: ptr::null_mut(),
+                xdg_wm_base_ver: 1,
+                seat: ptr::null_mut(),
+                seat_ver: 1,
+                keyboard: ptr::null_mut(),
+                width: width.max(64),
+                height: height.max(64),
+                resized: false,
+                should_close: false,
+                close_on_escape,
+                configured: false,
+                pending_keys: Vec::new(),
+            });
+            let state_ptr = (&raw mut *state).cast::<c_void>();
+            let registry = unsafe {
+                let mut args = [WlArgument { n: 0 }];
+                (state.fns.proxy_marshal_array_flags)(
+                    display,
+                    1,
+                    state.fns.wl_registry_interface,
+                    1,
+                    0,
+                    args.as_mut_ptr(),
+                )
+            };
+            if registry.is_null() {
+                unsafe { (state.fns.display_disconnect)(display) };
+                return None;
+            }
+            state.registry = registry;
+            unsafe {
+                let _ = (state.fns.proxy_add_listener)(
+                    registry,
+                    (&raw const WL_REGISTRY_LISTENER).cast(),
+                    state_ptr,
+                );
+                let _ = (state.fns.display_roundtrip)(display);
+            }
+            if state.compositor.is_null() || state.xdg_wm_base.is_null() {
+                let mut win = Self {
+                    display,
+                    surface: ptr::null_mut(),
+                    xdg_surface: ptr::null_mut(),
+                    xdg_toplevel: ptr::null_mut(),
+                    state,
+                };
+                win.cleanup_proxies();
+                return None;
+            }
+            let surface = unsafe {
+                let mut args = [WlArgument { n: 0 }];
+                (state.fns.proxy_marshal_array_flags)(
+                    state.compositor,
+                    0,
+                    state.fns.wl_surface_interface,
+                    4,
+                    0,
+                    args.as_mut_ptr(),
+                )
+            };
+            if surface.is_null() {
+                let mut win = Self {
+                    display,
+                    surface: ptr::null_mut(),
+                    xdg_surface: ptr::null_mut(),
+                    xdg_toplevel: ptr::null_mut(),
+                    state,
+                };
+                win.cleanup_proxies();
+                return None;
+            }
+            let xdg_surface = unsafe {
+                let mut args = [WlArgument { n: 0 }, WlArgument { o: surface }];
+                (state.fns.proxy_marshal_array_flags)(
+                    state.xdg_wm_base,
+                    2,
+                    &raw const state.ifaces.xdg_surface,
+                    state.xdg_wm_base_ver,
+                    0,
+                    args.as_mut_ptr(),
+                )
+            };
+            if xdg_surface.is_null() {
+                let mut win = Self {
+                    display,
+                    surface,
+                    xdg_surface: ptr::null_mut(),
+                    xdg_toplevel: ptr::null_mut(),
+                    state,
+                };
+                win.cleanup_proxies();
+                return None;
+            }
+            unsafe {
+                let _ = (state.fns.proxy_add_listener)(
+                    xdg_surface,
+                    (&raw const XDG_SURFACE_LISTENER).cast(),
+                    state_ptr,
+                );
+            }
+            let xdg_toplevel = unsafe {
+                let mut args = [WlArgument { n: 0 }];
+                (state.fns.proxy_marshal_array_flags)(
+                    xdg_surface,
+                    1,
+                    &raw const state.ifaces.xdg_toplevel,
+                    state.xdg_wm_base_ver,
+                    0,
+                    args.as_mut_ptr(),
+                )
+            };
+            if xdg_toplevel.is_null() {
+                let mut win = Self {
+                    display,
+                    surface,
+                    xdg_surface,
+                    xdg_toplevel: ptr::null_mut(),
+                    state,
+                };
+                win.cleanup_proxies();
+                return None;
+            }
+            unsafe {
+                let _ = (state.fns.proxy_add_listener)(
+                    xdg_toplevel,
+                    (&raw const XDG_TOPLEVEL_LISTENER).cast(),
+                    state_ptr,
+                );
+                if let Ok(title_cs) = CString::new(title) {
+                    let mut t_args = [WlArgument {
+                        s: title_cs.as_ptr().cast(),
+                    }];
+                    let _ = (state.fns.proxy_marshal_array_flags)(
+                        xdg_toplevel,
+                        2,
+                        ptr::null(),
+                        state.xdg_wm_base_ver,
+                        0,
+                        t_args.as_mut_ptr(),
+                    );
+                }
+                // Initial commit triggers the compositor's first xdg_surface.configure event.
+                let _ = (state.fns.proxy_marshal_array_flags)(
+                    surface,
+                    6,
+                    ptr::null(),
+                    4,
+                    0,
+                    ptr::null_mut(),
+                );
+                let _ = (state.fns.display_roundtrip)(display);
+                let _ = (state.fns.display_flush)(display);
+            }
+            Some(Self {
+                display,
+                surface,
+                xdg_surface,
+                xdg_toplevel,
+                state,
+            })
+        }
+
+        fn cleanup_proxies(&mut self) {
+            unsafe {
+                let destroy = |proxy: &mut *mut c_void, ver: u32| {
+                    if !proxy.is_null() {
+                        let _ = (self.state.fns.proxy_marshal_array_flags)(
+                            *proxy,
+                            0,
+                            ptr::null(),
+                            ver,
+                            WL_MARSHAL_FLAG_DESTROY,
+                            ptr::null_mut(),
+                        );
+                        *proxy = ptr::null_mut();
+                    }
+                };
+                destroy(&mut self.xdg_toplevel, self.state.xdg_wm_base_ver);
+                destroy(&mut self.xdg_surface, self.state.xdg_wm_base_ver);
+                destroy(&mut self.surface, 4);
+                if !self.state.keyboard.is_null() && self.state.seat_ver >= 3 {
+                    destroy(&mut self.state.keyboard, self.state.seat_ver);
+                }
+                if !self.state.seat.is_null() && self.state.seat_ver >= 5 {
+                    destroy(&mut self.state.seat, self.state.seat_ver);
+                }
+                destroy(&mut self.state.xdg_wm_base, self.state.xdg_wm_base_ver);
+                if !self.display.is_null() {
+                    let _ = (self.state.fns.display_flush)(self.display);
+                    (self.state.fns.display_disconnect)(self.display);
+                    self.display = ptr::null_mut();
+                }
+            }
+        }
+    }
+
+    impl NativeOsWindow for WaylandWindow {
+        fn platform(&self) -> WsiPlatform {
+            WsiPlatform::LinuxWayland
+        }
+
+        fn client_extent(&self) -> (u32, u32) {
+            (self.state.width, self.state.height)
+        }
+
+        fn poll_events(&mut self) -> WindowEventSnapshot {
+            unsafe {
+                let _ = (self.state.fns.display_dispatch_pending)(self.display);
+                if (self.state.fns.display_prepare_read)(self.display) == 0 {
+                    let fd = (self.state.fns.display_get_fd)(self.display);
+                    let mut pfd = PollFd {
+                        fd,
+                        events: POLLIN,
+                        revents: 0,
+                    };
+                    if poll(&raw mut pfd, 1, 0) > 0 && (pfd.revents & POLLIN) != 0 {
+                        let _ = (self.state.fns.display_read_events)(self.display);
+                    } else {
+                        (self.state.fns.display_cancel_read)(self.display);
+                    }
+                    let _ = (self.state.fns.display_dispatch_pending)(self.display);
+                }
+                let _ = (self.state.fns.display_flush)(self.display);
+            }
+            let resized_to = if self.state.resized {
+                self.state.resized = false;
+                Some((self.state.width, self.state.height))
+            } else {
+                None
+            };
+            WindowEventSnapshot {
+                should_close: self.state.should_close,
+                resized_to,
+                minimized: self.state.width == 0 || self.state.height == 0,
+            }
+        }
+
+        fn take_key_events(&mut self) -> Vec<(u16, u16, bool)> {
+            std::mem::take(&mut self.state.pending_keys)
+        }
+
+        fn request_resize(&mut self, width: u32, height: u32) {
+            self.state.width = width.max(64);
+            self.state.height = height.max(64);
+            self.state.resized = true;
+        }
+
+        fn create_vk_surface(&self, vk_dev: &VulkanDevice) -> Result<VkSurfaceKHR, AlError> {
+            let create_surface: FnCreateWaylandSurfaceKHR = unsafe {
+                vk_dev
+                    .vk_loader()
+                    .instance_proc(vk_dev.vk_instance(), b"vkCreateWaylandSurfaceKHR\0")?
+            };
+            let info = VkWaylandSurfaceCreateInfoKHR {
+                s_type: VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR,
+                p_next: ptr::null(),
+                flags: 0,
+                display: self.display,
+                surface: self.surface,
+            };
+            let mut surface: VkSurfaceKHR = VK_NULL_HANDLE;
+            let res =
+                unsafe { create_surface(vk_dev.vk_instance(), &info, ptr::null(), &mut surface) };
+            if res != VK_SUCCESS || surface == VK_NULL_HANDLE {
+                return Err(AlError::new(
+                    ErrorKind::BackendFailure,
+                    "rhi::wsi_presenter",
+                    format!("vkCreateWaylandSurfaceKHR failed: {res}"),
+                ));
+            }
+            Ok(surface)
+        }
+    }
+
+    impl Drop for WaylandWindow {
+        fn drop(&mut self) {
+            self.cleanup_proxies();
+        }
+    }
+
+    struct VirtualHwndBridgeWindow {
+        hwnd: u64,
+        inner: Box<dyn NativeOsWindow>,
+    }
+
+    impl NativeOsWindow for VirtualHwndBridgeWindow {
+        fn platform(&self) -> WsiPlatform {
+            self.inner.platform()
+        }
+
+        fn client_extent(&self) -> (u32, u32) {
+            self.inner.client_extent()
+        }
+
+        fn poll_events(&mut self) -> WindowEventSnapshot {
+            let ev = self.inner.poll_events();
+            let keys = self.inner.take_key_events();
+            if !keys.is_empty() || ev.resized_to.is_some() || ev.should_close {
+                push_virtual_hwnd_events(self.hwnd, &keys, ev.resized_to, ev.should_close);
+            }
+            ev
+        }
+
+        fn request_resize(&mut self, width: u32, height: u32) {
+            self.inner.request_resize(width, height);
+        }
+
+        fn create_vk_surface(&self, vk_dev: &VulkanDevice) -> Result<VkSurfaceKHR, AlError> {
+            self.inner.create_vk_surface(vk_dev)
+        }
+    }
+
+    fn try_open_with_escape_policy(
+        vk_dev: &VulkanDevice,
+        title: &str,
+        width: u32,
+        height: u32,
+        close_on_escape: bool,
     ) -> Option<Box<dyn NativeOsWindow>> {
+        if !vk_dev.swapchain_extension_enabled() {
+            return None;
+        }
+        let exts = vk_dev.enabled_instance_extensions();
+        let has_wayland = exts.iter().any(|e| e == "VK_KHR_wayland_surface");
+        let has_xcb = exts.iter().any(|e| e == "VK_KHR_xcb_surface");
+        let hint = crate::wsi::detect_host_session_hint();
+        if hint == crate::wsi::WsiSessionHint::LinuxWaylandPreferred {
+            if has_wayland {
+                if let Some(w) = WaylandWindow::try_open(title, width, height, close_on_escape) {
+                    return Some(Box::new(w));
+                }
+            }
+            if has_xcb {
+                if let Some(w) = XcbWindow::try_open(title, width, height, close_on_escape) {
+                    return Some(Box::new(w));
+                }
+            }
+        } else {
+            if has_xcb {
+                if let Some(w) = XcbWindow::try_open(title, width, height, close_on_escape) {
+                    return Some(Box::new(w));
+                }
+            }
+            if has_wayland {
+                if let Some(w) = WaylandWindow::try_open(title, width, height, close_on_escape) {
+                    return Some(Box::new(w));
+                }
+            }
+        }
         None
     }
 
-    pub(super) fn query_win32_client_extent(_hwnd_u64: u64) -> Option<(u32, u32)> {
-        None
+    pub(super) fn attach_external_hwnd(
+        vk_dev: &VulkanDevice,
+        hwnd_u64: u64,
+    ) -> Option<Box<dyn NativeOsWindow>> {
+        let (title, width, height, allow_live_window) = {
+            let map = virtual_hwnds()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = map.get(&hwnd_u64)?;
+            (
+                entry.title.clone(),
+                entry.width,
+                entry.height,
+                entry.allow_live_window,
+            )
+        };
+        if !allow_live_window {
+            return None;
+        }
+        let inner = try_open_with_escape_policy(vk_dev, &title, width, height, false)?;
+        Some(Box::new(VirtualHwndBridgeWindow {
+            hwnd: hwnd_u64,
+            inner,
+        }))
+    }
+
+    pub(super) fn query_win32_client_extent(hwnd_u64: u64) -> Option<(u32, u32)> {
+        let map = virtual_hwnds()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(&hwnd_u64).map(|e| (e.width, e.height))
     }
 
     pub(super) fn try_open_native_window(
@@ -1584,15 +2864,9 @@ mod os_window {
         width: u32,
         height: u32,
     ) -> Result<Option<Box<dyn NativeOsWindow>>, AlError> {
-        let has_xcb = vk_dev
-            .enabled_instance_extensions()
-            .iter()
-            .any(|e| e == "VK_KHR_xcb_surface");
-        if !has_xcb || !vk_dev.swapchain_extension_enabled() {
-            return Ok(None);
-        }
-        Ok(XcbWindow::try_open(title, width, height)
-            .map(|w| Box::new(w) as Box<dyn NativeOsWindow>))
+        Ok(try_open_with_escape_policy(
+            vk_dev, title, width, height, true,
+        ))
     }
 }
 
@@ -3819,6 +5093,96 @@ fn finalize_capture(
         dimensions: Some((w, h)),
         non_black_pixels: non_black,
     })
+}
+
+/// Events forwarded from a Linux Wayland/XCB surface or swapchain auto-close into guest `PeekMessageW`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VirtualWindowEvent {
+    CloseRequested,
+    Resized {
+        width: u32,
+        height: u32,
+    },
+    Key {
+        vkey: u16,
+        scan_code: u16,
+        down: bool,
+    },
+}
+
+/// Registers a guest virtual `HWND` on Linux so `CreateSwapChainForHwnd` can back it with a live
+/// Wayland/X11 window (or Vulkan headless fallback) and pump keyboard/close/resize events.
+pub fn register_linux_virtual_hwnd(
+    hwnd: u64,
+    title: &str,
+    width: u32,
+    height: u32,
+    allow_live_window: bool,
+) {
+    #[cfg(target_os = "linux")]
+    os_window::register_virtual_hwnd(hwnd, title, width, height, allow_live_window);
+    #[cfg(not(target_os = "linux"))]
+    let _ = (hwnd, title, width, height, allow_live_window);
+}
+
+/// Removes a Linux virtual `HWND` registration when destroyed or when the guest terminates.
+pub fn unregister_linux_virtual_hwnd(hwnd: u64) {
+    #[cfg(target_os = "linux")]
+    os_window::unregister_virtual_hwnd(hwnd);
+    #[cfg(not(target_os = "linux"))]
+    let _ = hwnd;
+}
+
+/// Updates the title associated with a Linux virtual `HWND`.
+pub fn update_linux_virtual_hwnd_title(hwnd: u64, title: &str) {
+    #[cfg(target_os = "linux")]
+    os_window::update_virtual_hwnd_title(hwnd, title);
+    #[cfg(not(target_os = "linux"))]
+    let _ = (hwnd, title);
+}
+
+/// Updates the client dimensions associated with a Linux virtual `HWND`.
+pub fn update_linux_virtual_hwnd_extent(hwnd: u64, width: u32, height: u32) {
+    #[cfg(target_os = "linux")]
+    os_window::update_virtual_hwnd_extent(hwnd, width, height);
+    #[cfg(not(target_os = "linux"))]
+    let _ = (hwnd, width, height);
+}
+
+/// Enqueues a synthetic `WM_CLOSE` request onto a Linux virtual `HWND`.
+pub fn post_close_to_linux_virtual_hwnd(hwnd: u64) {
+    #[cfg(target_os = "linux")]
+    os_window::post_close_to_virtual_hwnd(hwnd);
+    #[cfg(not(target_os = "linux"))]
+    let _ = hwnd;
+}
+
+/// Drains pending OS surface events (close, resize, key transitions) for a Linux virtual `HWND`.
+#[must_use]
+pub fn drain_linux_virtual_hwnd_events(hwnd: u64) -> Vec<VirtualWindowEvent> {
+    #[cfg(target_os = "linux")]
+    {
+        os_window::drain_virtual_hwnd_events(hwnd)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = hwnd;
+        Vec::new()
+    }
+}
+
+/// Returns `true` if `vkey` is currently pressed on the given (or any active) Linux virtual `HWND`.
+#[must_use]
+pub fn linux_virtual_hwnd_key_down(hwnd: Option<u64>, vkey: u16) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        os_window::virtual_hwnd_key_down(hwnd, vkey)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (hwnd, vkey);
+        false
+    }
 }
 
 /// Queries the client area `(width, height)` of a real Win32 `HWND` (`None` on non-Windows

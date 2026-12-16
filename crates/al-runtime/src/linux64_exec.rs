@@ -1,0 +1,7559 @@
+//! Native Linux `x86_64` PE64 execution engine wired into [`super::execute_external_pe64_bytes`].
+//!
+//! Uses Rust's native `extern "win64"` calling convention on Linux `x86_64`, `linux_abi::GuestTeb`
+//! (`gs:` TEB + minimal 64-bit PEB at `gs:[0x60]` + per-thread static TLS at `gs:[0x58]`),
+//! strict `W^X` `mmap`/`mprotect`/`munmap` virtual memory, `SIGSEGV`/`SIGBUS` `PAGE_GUARD` + VEH
+//! signal handling, and cross-platform `al-hle` / `al-rhi` bridges (`D3D12`, `DXGI`, `XAudio2`,
+//! `GameInput`, `DirectStorage`, `USER32`/`wsi_presenter`, `KERNEL32`, `CRT`).
+
+use super::x64_shared::{
+    capture_present_png, collect_counter_stats, emit_counter_tail_jump, find_exec_slack_rva,
+    format_guest_cmdline, is_direct_unwind_intrinsic, parse_ordinal_hint, read_cstr, read_wstr,
+    run_tls_callbacks, sanitize_vmem_protect, to_wide_z, write_cstr_buf, write_wstr_buf,
+    CounterSlot, RawXInputGamepad, RawXInputState, RawXInputVibration,
+};
+use super::{
+    detect_host_cpu_features, is_known_crt_data_export, ExternalExecConfig, ExternalExecReport,
+    ExternalPe64Inspection, ExternalSymbolBindingKind,
+};
+use crate::linux_abi::{
+    call_win64_with_exit_guard, chkstk_stub_addr, clear_guest_veh_handlers,
+    count_rwx_mappings_in_proc_maps, exit_current_guest_thread, linux_mprotect_range,
+    register_guard_pages, register_guest_veh, unregister_guard_pages, unregister_guest_veh,
+    GuestCallOutcome, GuestPeb, GuestSignalBridge, GuestStaticTlsTemplate, GuestTeb,
+    LinuxVmMapping, LinuxVmProt,
+};
+use crate::mapper::{ExecutableThunkArena, MappedPe64Image, PageProtection};
+use crate::seh::{RuntimeFunctionEntry, SehUnwindTable};
+use al_core::{
+    build_info, AlError, ErrorKind, FlightRecorder, HleCallDisposition, ProvenanceMetadata,
+    RunKind, SubsystemDomain, TelemetryValue,
+};
+use al_hle::{
+    dstorage_get_factory_com, resolve_ordinal_symbol, AudioInputComBridge, CreateWindowDesc,
+    D3D12ComBridge, DStorageComBridge, InputRuntime, LogicalProcessorRelation, SandboxSockAddr,
+    SeekOrigin, SimulatedRhiDevice, SysServicesRuntime, ThreadingRuntime, VfsRouter, WindowRuntime,
+    WinsockSandbox, AF_INET, AF_INET6, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY,
+    FLS_OUT_OF_INDEXES, INVALID_SOCKET, SOCKET_ERROR, TLS_OUT_OF_INDEXES, WAIT_FAILED, WSAEINVAL,
+};
+use al_loader::{
+    apply_base_relocations, canonical_module_name, parse_base_relocations, parse_static_tls,
+    rewrite_amd_isa_in_mapped_image, scan_pdata_amd_isa, ImportSymbol, Pe64Image, TlsSlotManager,
+};
+use al_rhi::{
+    drain_linux_virtual_hwnd_events, linux_virtual_hwnd_key_down, register_linux_virtual_hwnd,
+    unregister_linux_virtual_hwnd, update_linux_virtual_hwnd_extent,
+    update_linux_virtual_hwnd_title, GraphicsDevice, VirtualWindowEvent, VulkanDevice,
+};
+use al_shader::LocalShaderCache;
+use std::alloc::{alloc, alloc_zeroed, dealloc, Layout};
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::c_void;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const PAGE_SIZE: usize = 4096;
+const PROCESS_HEAP_HANDLE: u64 = 0x0000_0000_BEEF_0001;
+const HLE_SYNTHETIC_HMOD_BASE: u64 = 0x0000_7FFE_4000_0000;
+const STD_INPUT_SENTINEL: u64 = 0x0000_0000_0000_0010;
+const STD_OUTPUT_SENTINEL: u64 = 0x0000_0000_0000_0011;
+const STD_ERROR_SENTINEL: u64 = 0x0000_0000_0000_0012;
+const INVALID_HANDLE_VAL: *mut c_void = (!0usize) as *mut c_void;
+
+const MEM_COMMIT: u32 = 0x1000;
+const MEM_RESERVE: u32 = 0x2000;
+const MEM_DECOMMIT: u32 = 0x4000;
+const MEM_RELEASE: u32 = 0x8000;
+const MEM_FREE: u32 = 0x1_0000;
+const MEM_PRIVATE: u32 = 0x2_0000;
+const MEM_IMAGE: u32 = 0x100_0000;
+const PAGE_NOACCESS: u32 = 0x01;
+const PAGE_READWRITE: u32 = 0x04;
+const PAGE_GUARD: u32 = 0x100;
+
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_INVALID_HANDLE: u32 = 6;
+const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+const ERROR_NO_MORE_FILES: u32 = 18;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const ERROR_MOD_NOT_FOUND: u32 = 126;
+const ERROR_PROC_NOT_FOUND: u32 = 127;
+const ERROR_ALREADY_EXISTS: u32 = 183;
+const ERROR_ENVVAR_NOT_FOUND: u32 = 203;
+const STILL_ACTIVE: u32 = 259;
+
+const WM_DESTROY: u32 = 0x0002;
+const WM_CLOSE: u32 = 0x0010;
+const WM_QUIT: u32 = 0x0012;
+const WM_NCCREATE: u32 = 0x0081;
+const WM_CREATE: u32 = 0x0001;
+const WM_KEYDOWN: u32 = 0x0100;
+const WM_KEYUP: u32 = 0x0101;
+const PM_REMOVE: u32 = 0x0001;
+const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
+
+static EXEC_SERIAL_LOCK: Mutex<()> = Mutex::new(());
+static ACTIVE_ENV: Mutex<Option<Arc<LinuxExecEnv>>> = Mutex::new(None);
+
+thread_local! {
+    static POSTED_QUIT: Cell<Option<u64>> = const { Cell::new(None) };
+    static FLS_CALLBACKS_ACTIVE: Cell<bool> = const { Cell::new(false) };
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct MemoryBasicInformation {
+    base_address: u64,
+    allocation_base: u64,
+    allocation_protect: u32,
+    partition_id: u16,
+    region_size: usize,
+    state: u32,
+    protect: u32,
+    type_: u32,
+}
+
+#[repr(C)]
+struct Win64Msg {
+    hwnd: u64,
+    message: u32,
+    _pad0: u32,
+    w_param: u64,
+    l_param: i64,
+    time: u32,
+    pt_x: i32,
+    pt_y: i32,
+    _pad1: u32,
+}
+
+#[repr(C)]
+struct Win64CreateStruct {
+    lp_create_params: u64,
+    h_instance: u64,
+    h_menu: u64,
+    hwnd_parent: u64,
+    cy: i32,
+    cx: i32,
+    y: i32,
+    x: i32,
+    style: i32,
+    _pad0: u32,
+    lpsz_name: u64,
+    lpsz_class: u64,
+    dw_ex_style: u32,
+    _pad1: u32,
+}
+
+struct LinuxVmemRegion {
+    mapping: LinuxVmMapping,
+    alloc_protect: u32,
+    per_page_committed: Vec<bool>,
+    per_page_prot: Vec<LinuxVmProt>,
+    per_page_guard: Vec<bool>,
+}
+
+struct LinuxFileMapping {
+    max_size: usize,
+    protect: LinuxVmProt,
+}
+
+struct HeapAllocEntry {
+    ptr: NonNull<u8>,
+    layout: Layout,
+    requested_size: usize,
+}
+
+unsafe impl Send for HeapAllocEntry {}
+unsafe impl Sync for HeapAllocEntry {}
+
+struct LinuxOpenFile {
+    file: File,
+    cursor: u64,
+}
+
+struct LinuxFindState {
+    entries: Vec<al_hle::VfsFindData>,
+    cursor: usize,
+}
+
+struct ReentrantCritSecInner {
+    owner_tid: u32,
+    recursion: u32,
+}
+
+struct ReentrantCritSec {
+    inner: Mutex<ReentrantCritSecInner>,
+    cv: Condvar,
+}
+
+impl ReentrantCritSec {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(ReentrantCritSecInner {
+                owner_tid: 0,
+                recursion: 0,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn enter(&self) {
+        let tid = GuestTeb::current_thread_id().max(1);
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while g.owner_tid != 0 && g.owner_tid != tid {
+            g = self
+                .cv
+                .wait(g)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        g.owner_tid = tid;
+        g.recursion = g.recursion.saturating_add(1);
+    }
+
+    fn try_enter(&self) -> bool {
+        let tid = GuestTeb::current_thread_id().max(1);
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.owner_tid == 0 || g.owner_tid == tid {
+            g.owner_tid = tid;
+            g.recursion = g.recursion.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn leave(&self) {
+        let tid = GuestTeb::current_thread_id().max(1);
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.owner_tid == tid && g.recursion > 0 {
+            g.recursion -= 1;
+            if g.recursion == 0 {
+                g.owner_tid = 0;
+                self.cv.notify_one();
+            }
+        }
+    }
+}
+
+struct CrtDataExports {
+    commode: Box<i32>,
+    fmode: Box<i32>,
+    acmdln: Box<*const u8>,
+    wcmdln: Box<*const u16>,
+    argc: Box<i32>,
+    argv: Box<*const *const u8>,
+    wargv: Box<*const *const u16>,
+    pgmptr: Box<*const u8>,
+    wpgmptr: Box<*const u16>,
+    environ: Box<*const *const u8>,
+    wenviron: Box<*const *const u16>,
+    iob: Box<[u8; 512]>,
+    daylight: Box<i32>,
+    dstbias: Box<i32>,
+    timezone: Box<i32>,
+    _tz_std: Pin<Box<[u8]>>,
+    _tz_dst: Pin<Box<[u8]>>,
+    tzname: Box<[*const u8; 2]>,
+    errno_val: Box<i32>,
+    doserrno_val: Box<u32>,
+}
+
+type SuspendedResumeSignal = Arc<(Mutex<bool>, Condvar)>;
+
+unsafe impl Send for CrtDataExports {}
+unsafe impl Sync for CrtDataExports {}
+
+struct LinuxExecEnv {
+    recorder: FlightRecorder,
+    live_gpu: bool,
+    guest_base: u64,
+    guest_size: u64,
+    guest_sections: Vec<(u32, u32, PageProtection)>,
+    guest_exe_path: String,
+    peb: Arc<GuestPeb>,
+    tls_template: Option<GuestStaticTlsTemplate>,
+    tls_callback_vas: Vec<u64>,
+    cmdline_a: Pin<Box<[u8]>>,
+    cmdline_w: Pin<Box<[u16]>>,
+    _exe_w: Pin<Box<[u16]>>,
+    argv_cstrs: Vec<Pin<Box<[u8]>>>,
+    _argv_wstrs: Vec<Pin<Box<[u16]>>>,
+    argv_ptrs: Mutex<Pin<Box<[usize]>>>,
+    argv_w_ptrs: Mutex<Pin<Box<[usize]>>>,
+    _env_cstrs: Vec<Pin<Box<[u8]>>>,
+    _env_wstrs: Vec<Pin<Box<[u16]>>>,
+    _env_ptrs_a: Pin<Box<[usize]>>,
+    _env_ptrs_w: Pin<Box<[usize]>>,
+    env_block_a: Pin<Box<[u8]>>,
+    env_block_w: Pin<Box<[u16]>>,
+    crt_data: CrtDataExports,
+    next_handle: Arc<AtomicU64>,
+    sys_services: Arc<SysServicesRuntime>,
+    threading: Arc<ThreadingRuntime>,
+    vfs: Arc<VfsRouter>,
+    windows: Arc<WindowRuntime>,
+    winsock: Arc<WinsockSandbox>,
+    d3d12_com: Arc<D3D12ComBridge>,
+    dstorage_com: Arc<DStorageComBridge>,
+    audio_input_com: Arc<AudioInputComBridge>,
+    input_runtime: Arc<InputRuntime>,
+    vmem_regions: Mutex<BTreeMap<u64, LinuxVmemRegion>>,
+    file_mappings: Mutex<BTreeMap<u64, LinuxFileMapping>>,
+    mapped_views: Mutex<BTreeMap<u64, LinuxVmMapping>>,
+    heap_allocs: Mutex<BTreeMap<usize, HeapAllocEntry>>,
+    custom_heaps: Mutex<BTreeSet<u64>>,
+    files: Mutex<BTreeMap<u64, Arc<Mutex<LinuxOpenFile>>>>,
+    find_handles: Mutex<BTreeMap<u64, LinuxFindState>>,
+    crit_secs: Mutex<BTreeMap<u64, Arc<ReentrantCritSec>>>,
+    window_classes: Mutex<BTreeMap<String, (u16, usize)>>,
+    atom_to_wndproc: Mutex<BTreeMap<u16, usize>>,
+    hwnd_procs: Mutex<BTreeMap<u64, usize>>,
+    tracked_hwnds: Mutex<Vec<u64>>,
+    next_class_atom: AtomicU32,
+    suspended_threads: Mutex<BTreeMap<u64, SuspendedResumeSignal>>,
+    thread_os_tids: Mutex<BTreeMap<u64, u32>>,
+    pinned_pdata: Mutex<BTreeMap<u64, Pin<Box<RuntimeFunctionEntry>>>>,
+    hle_thunks: Mutex<BTreeMap<(String, String), u64>>,
+    synthetic_hmods: Mutex<BTreeMap<String, u64>>,
+    hmod_to_canonical: Mutex<BTreeMap<u64, String>>,
+    guest_veh_handles: Mutex<Vec<usize>>,
+    guest_onexit_callbacks: Mutex<Vec<usize>>,
+    guest_signal_handlers: Mutex<BTreeMap<i32, usize>>,
+    counters: Mutex<Vec<CounterSlot>>,
+    rand_seed: AtomicU32,
+    dynamic_load_library_calls: AtomicU64,
+    dynamic_get_proc_address_calls: AtomicU64,
+    guest_exited: AtomicBool,
+    guest_exit_code: AtomicU32,
+    exit_via: Mutex<String>,
+}
+
+impl Drop for LinuxExecEnv {
+    fn drop(&mut self) {
+        let tracked = std::mem::take(
+            &mut *self
+                .tracked_hwnds
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for hwnd in tracked {
+            unregister_linux_virtual_hwnd(hwnd);
+        }
+        let regions = std::mem::take(
+            &mut *self
+                .vmem_regions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for (base, reg) in regions {
+            unregister_guard_pages(base, reg.mapping.size());
+        }
+        let allocs = std::mem::take(
+            &mut *self
+                .heap_allocs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for (_, entry) in allocs {
+            // SAFETY: each entry was allocated with `std::alloc` using `entry.layout`.
+            unsafe {
+                dealloc(entry.ptr.as_ptr(), entry.layout);
+            }
+        }
+        clear_guest_veh_handlers();
+    }
+}
+
+impl LinuxExecEnv {
+    fn get_env() -> Option<Arc<Self>> {
+        ACTIVE_ENV
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(Arc::clone)
+    }
+
+    fn alloc_counter(
+        &self,
+        dll_name: &str,
+        symbol_name: &str,
+        kind: ExternalSymbolBindingKind,
+    ) -> *const AtomicU64 {
+        let mut list = self
+            .counters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let counter = Box::pin(AtomicU64::new(0));
+        let ptr: *const AtomicU64 = &*counter;
+        list.push(CounterSlot {
+            dll_name: dll_name.to_owned(),
+            symbol_name: symbol_name.to_owned(),
+            kind,
+            counter,
+        });
+        ptr
+    }
+
+    fn run_guest_onexit_callbacks(&self) {
+        loop {
+            let next_cb = self
+                .guest_onexit_callbacks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop();
+            let Some(cb_addr) = next_cb else {
+                break;
+            };
+            if cb_addr != 0 {
+                // SAFETY: guest registered an `extern "win64" fn() -> i32` callback via `_onexit`/`atexit`.
+                unsafe {
+                    let f: unsafe extern "win64" fn() -> i32 = std::mem::transmute(cb_addr);
+                    let _ = f();
+                }
+            }
+        }
+    }
+
+    fn record_exit_and_clean_env(env: Arc<Self>, code: u32, via: &str) {
+        if !env.guest_exited.swap(true, Ordering::AcqRel) {
+            env.guest_exit_code.store(code, Ordering::Release);
+            *env.exit_via
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = via.to_owned();
+        }
+        env.run_guest_onexit_callbacks();
+        let cbs = env.tls_callback_vas.clone();
+        let base = env.guest_base;
+        drop(env);
+        // SAFETY: `cbs` are valid `PIMAGE_TLS_CALLBACK` addresses in the mapped PE64 image.
+        unsafe {
+            run_tls_callbacks(&cbs, base, 0);
+        }
+    }
+
+    fn hle_thunk_for(&self, canonical_dll: &str, symbol_name: &str) -> Option<u64> {
+        let resolved_sym = resolve_ordinal_symbol(canonical_dll, parse_ordinal_hint(symbol_name))
+            .unwrap_or(symbol_name);
+        let map = self
+            .hle_thunks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(&addr) = map.get(&(canonical_dll.to_owned(), resolved_sym.to_owned())) {
+            return Some(addr);
+        }
+        if canonical_dll == "kernelbase.dll" {
+            return map
+                .get(&("kernel32.dll".to_owned(), resolved_sym.to_owned()))
+                .copied();
+        }
+        None
+    }
+}
+
+fn set_last_error(code: u32) {
+    GuestTeb::set_current_last_error(code);
+}
+
+fn get_last_error() -> u32 {
+    GuestTeb::current_last_error()
+}
+
+fn io_err_to_win32(err: &std::io::Error) -> u32 {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => ERROR_FILE_NOT_FOUND,
+        std::io::ErrorKind::PermissionDenied => ERROR_ACCESS_DENIED,
+        std::io::ErrorKind::AlreadyExists => ERROR_ALREADY_EXISTS,
+        _ => ERROR_INVALID_PARAMETER,
+    }
+}
+
+fn resolve_linux_path(env: &LinuxExecEnv, raw: &str) -> PathBuf {
+    let trimmed = raw.trim_start_matches(r"\\?\").trim_start_matches(r"\??\");
+    if trimmed.eq_ignore_ascii_case("NUL") || trimmed.eq_ignore_ascii_case("nul:") {
+        return PathBuf::from("/dev/null");
+    }
+    if let Ok((_root, host_path)) = env.vfs.resolve_guest_path(trimmed) {
+        return host_path;
+    }
+    PathBuf::from(trimmed.replace('\\', "/"))
+}
+
+fn metadata_to_win32_attrs(meta: &fs::Metadata) -> u32 {
+    if meta.is_dir() {
+        FILE_ATTRIBUTE_DIRECTORY
+    } else {
+        FILE_ATTRIBUTE_ARCHIVE
+    }
+}
+
+fn system_time_to_filetime_100ns(ts: Option<SystemTime>) -> u64 {
+    let dur = ts
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .unwrap_or_default();
+    let ticks = (dur.as_secs().saturating_mul(10_000_000))
+        .saturating_add(u64::from(dur.subsec_nanos() / 100));
+    WINDOWS_TO_UNIX_EPOCH_100NS.saturating_add(ticks)
+}
+
+fn wildcard_match(pattern: &str, name: &str) -> bool {
+    if pattern == "*" || pattern == "*.*" {
+        return true;
+    }
+    let pat: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
+    let txt: Vec<char> = name.to_ascii_lowercase().chars().collect();
+    let (mut pi, mut ti, mut star, mut match_ti) = (0usize, 0usize, None, 0usize);
+    while ti < txt.len() {
+        if pi < pat.len() && (pat[pi] == '?' || pat[pi] == txt[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == '*' {
+            star = Some(pi);
+            pi += 1;
+            match_ti = ti;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            match_ti += 1;
+            ti = match_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == '*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
+// ---- Module / Loader / Process / Environment HLE Hooks ----
+
+unsafe extern "win64" fn hle_get_module_handle_a(name: *const u8) -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null_mut();
+    };
+    if name.is_null() {
+        set_last_error(0);
+        return env.guest_base as usize as *mut c_void;
+    }
+    if let Some(s) = read_cstr(name) {
+        let canonical = canonical_module_name(&s);
+        if let Some(h) = env
+            .synthetic_hmods
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&canonical)
+            .copied()
+        {
+            set_last_error(0);
+            return h as usize as *mut c_void;
+        }
+    }
+    set_last_error(ERROR_MOD_NOT_FOUND);
+    ptr::null_mut()
+}
+
+unsafe extern "win64" fn hle_get_module_handle_w(name: *const u16) -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null_mut();
+    };
+    if name.is_null() {
+        set_last_error(0);
+        return env.guest_base as usize as *mut c_void;
+    }
+    if let Some(s) = read_wstr(name) {
+        let canonical = canonical_module_name(&s);
+        if let Some(h) = env
+            .synthetic_hmods
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&canonical)
+            .copied()
+        {
+            set_last_error(0);
+            return h as usize as *mut c_void;
+        }
+    }
+    set_last_error(ERROR_MOD_NOT_FOUND);
+    ptr::null_mut()
+}
+
+unsafe extern "win64" fn hle_get_module_handle_ex_a(
+    flags: u32,
+    name: *const u8,
+    out_mod: *mut *mut c_void,
+) -> i32 {
+    if out_mod.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        *out_mod = ptr::null_mut();
+        return 0;
+    };
+    if (flags & 0x4) != 0 {
+        let addr = name as usize as u64;
+        if addr >= env.guest_base && addr < env.guest_base.saturating_add(env.guest_size) {
+            *out_mod = env.guest_base as usize as *mut c_void;
+            set_last_error(0);
+            return 1;
+        }
+        *out_mod = ptr::null_mut();
+        set_last_error(ERROR_MOD_NOT_FOUND);
+        return 0;
+    }
+    let h = hle_get_module_handle_a(name);
+    *out_mod = h;
+    i32::from(!h.is_null())
+}
+
+unsafe extern "win64" fn hle_get_module_handle_ex_w(
+    flags: u32,
+    name: *const u16,
+    out_mod: *mut *mut c_void,
+) -> i32 {
+    if out_mod.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        *out_mod = ptr::null_mut();
+        return 0;
+    };
+    if (flags & 0x4) != 0 {
+        let addr = name as usize as u64;
+        if addr >= env.guest_base && addr < env.guest_base.saturating_add(env.guest_size) {
+            *out_mod = env.guest_base as usize as *mut c_void;
+            set_last_error(0);
+            return 1;
+        }
+        *out_mod = ptr::null_mut();
+        set_last_error(ERROR_MOD_NOT_FOUND);
+        return 0;
+    }
+    let h = hle_get_module_handle_w(name);
+    *out_mod = h;
+    i32::from(!h.is_null())
+}
+
+unsafe extern "win64" fn hle_get_module_file_name_a(
+    h_module: *mut c_void,
+    buf: *mut u8,
+    size: u32,
+) -> u32 {
+    if size == 0 || buf.is_null() {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let text = if h_module.is_null() || (h_module as usize as u64) == env.guest_base {
+        env.guest_exe_path.clone()
+    } else if let Some(canon) = env
+        .hmod_to_canonical
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(h_module as usize as u64))
+        .cloned()
+    {
+        format!("C:\\Windows\\System32\\{canon}")
+    } else {
+        set_last_error(ERROR_MOD_NOT_FOUND);
+        return 0;
+    };
+    let written = write_cstr_buf(buf, size as usize, &text);
+    if text.len() >= size as usize {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return size;
+    }
+    set_last_error(0);
+    written
+}
+
+unsafe extern "win64" fn hle_get_module_file_name_w(
+    h_module: *mut c_void,
+    buf: *mut u16,
+    size: u32,
+) -> u32 {
+    if size == 0 || buf.is_null() {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let text = if h_module.is_null() || (h_module as usize as u64) == env.guest_base {
+        env.guest_exe_path.clone()
+    } else if let Some(canon) = env
+        .hmod_to_canonical
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(h_module as usize as u64))
+        .cloned()
+    {
+        format!("C:\\Windows\\System32\\{canon}")
+    } else {
+        set_last_error(ERROR_MOD_NOT_FOUND);
+        return 0;
+    };
+    let needed = text.encode_utf16().count();
+    let written = write_wstr_buf(buf, size as usize, &text);
+    if needed >= size as usize {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return size;
+    }
+    set_last_error(0);
+    written
+}
+
+fn load_library_common(env: &LinuxExecEnv, raw_name: &str, wide: bool) -> *mut c_void {
+    env.dynamic_load_library_calls
+        .fetch_add(1, Ordering::Relaxed);
+    let canonical = canonical_module_name(raw_name);
+    if let Some(&syn) = env
+        .synthetic_hmods
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&canonical)
+    {
+        env.recorder.record_hle_call(
+            "KERNEL32.dll",
+            if wide { "LoadLibraryW" } else { "LoadLibraryA" },
+            HleCallDisposition::Handled,
+        );
+        set_last_error(0);
+        return syn as usize as *mut c_void;
+    }
+    set_last_error(ERROR_MOD_NOT_FOUND);
+    ptr::null_mut()
+}
+
+unsafe extern "win64" fn hle_load_library_a(name: *const u8) -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null_mut();
+    };
+    let Some(s) = read_cstr(name) else {
+        set_last_error(ERROR_MOD_NOT_FOUND);
+        return ptr::null_mut();
+    };
+    load_library_common(&env, &s, false)
+}
+
+unsafe extern "win64" fn hle_load_library_w(name: *const u16) -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null_mut();
+    };
+    let Some(s) = read_wstr(name) else {
+        set_last_error(ERROR_MOD_NOT_FOUND);
+        return ptr::null_mut();
+    };
+    load_library_common(&env, &s, true)
+}
+
+unsafe extern "win64" fn hle_load_library_ex_a(
+    name: *const u8,
+    _h_file: *mut c_void,
+    _flags: u32,
+) -> *mut c_void {
+    hle_load_library_a(name)
+}
+
+unsafe extern "win64" fn hle_load_library_ex_w(
+    name: *const u16,
+    _h_file: *mut c_void,
+    _flags: u32,
+) -> *mut c_void {
+    hle_load_library_w(name)
+}
+
+unsafe extern "win64" fn hle_free_library(h_module: *mut c_void) -> i32 {
+    if h_module.is_null() {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    set_last_error(0);
+    1
+}
+
+unsafe extern "win64" fn hle_get_proc_address(
+    h_module: *mut c_void,
+    proc_name: *const u8,
+) -> *const c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null();
+    };
+    env.dynamic_get_proc_address_calls
+        .fetch_add(1, Ordering::Relaxed);
+    if h_module.is_null() || proc_name.is_null() {
+        set_last_error(ERROR_PROC_NOT_FOUND);
+        return ptr::null();
+    }
+    let sym_label = if (proc_name as usize) <= 0xFFFF {
+        format!("#{}", proc_name as usize)
+    } else if let Some(s) = read_cstr(proc_name) {
+        s
+    } else {
+        set_last_error(ERROR_PROC_NOT_FOUND);
+        return ptr::null();
+    };
+
+    let canon = env
+        .hmod_to_canonical
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(h_module as usize as u64))
+        .cloned();
+    if let Some(canon) = canon {
+        if let Some(addr) = env.hle_thunk_for(&canon, &sym_label) {
+            env.recorder
+                .record_hle_call(&canon, &sym_label, HleCallDisposition::Handled);
+            set_last_error(0);
+            return addr as usize as *const c_void;
+        }
+        if let Some(addr) = hle_target_addr_for(&env, &canon, &sym_label) {
+            set_last_error(0);
+            return addr as usize as *const c_void;
+        }
+    }
+    set_last_error(ERROR_PROC_NOT_FOUND);
+    ptr::null()
+}
+
+unsafe extern "win64" fn hle_get_command_line_a() -> *const u8 {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        return env.cmdline_a.as_ptr();
+    }
+    c"guest.exe".as_ptr().cast::<u8>()
+}
+
+unsafe extern "win64" fn hle_get_command_line_w() -> *const u16 {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        return env.cmdline_w.as_ptr();
+    }
+    ptr::null()
+}
+
+unsafe extern "win64" fn hle_get_last_error() -> u32 {
+    get_last_error()
+}
+
+unsafe extern "win64" fn hle_set_last_error(err: u32) {
+    set_last_error(err);
+}
+
+unsafe extern "win64" fn hle_get_current_process() -> *mut c_void {
+    INVALID_HANDLE_VAL
+}
+
+unsafe extern "win64" fn hle_get_current_process_id() -> u32 {
+    std::process::id()
+}
+
+unsafe extern "win64" fn hle_get_current_thread() -> *mut c_void {
+    (!1usize) as *mut c_void
+}
+
+unsafe extern "win64" fn hle_get_current_thread_id() -> u32 {
+    let tid = GuestTeb::current_thread_id();
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.recorder.record_hle_call(
+            "KERNEL32.dll",
+            "GetCurrentThreadId",
+            HleCallDisposition::Handled,
+        );
+    }
+    tid
+}
+
+unsafe extern "win64" fn hle_exit_process(exit_code: u32) -> ! {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.recorder
+            .record_hle_call("KERNEL32.dll", "ExitProcess", HleCallDisposition::Handled);
+        LinuxExecEnv::record_exit_and_clean_env(env, exit_code, "ExitProcess");
+    }
+    exit_current_guest_thread(exit_code)
+}
+
+unsafe extern "win64" fn hle_terminate_process(h_process: *mut c_void, exit_code: u32) -> i32 {
+    if h_process == INVALID_HANDLE_VAL {
+        if let Some(env) = LinuxExecEnv::get_env() {
+            env.recorder.record_hle_call(
+                "KERNEL32.dll",
+                "TerminateProcess",
+                HleCallDisposition::Handled,
+            );
+            LinuxExecEnv::record_exit_and_clean_env(env, exit_code, "TerminateProcess");
+        }
+        exit_current_guest_thread(exit_code);
+    }
+    0
+}
+
+unsafe extern "win64" fn hle_exit_thread(exit_code: u32) -> ! {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.recorder
+            .record_hle_call("KERNEL32.dll", "ExitThread", HleCallDisposition::Handled);
+        let cbs = env.tls_callback_vas.clone();
+        let base = env.guest_base;
+        drop(env);
+        run_tls_callbacks(&cbs, base, 3);
+    }
+    exit_current_guest_thread(exit_code)
+}
+
+unsafe extern "win64" fn hle_get_environment_variable_a(
+    name: *const u8,
+    buf: *mut u8,
+    size: u32,
+) -> u32 {
+    let Some(name_str) = read_cstr(name) else {
+        set_last_error(ERROR_ENVVAR_NOT_FOUND);
+        return 0;
+    };
+    let Some(env) = LinuxExecEnv::get_env() else {
+        set_last_error(ERROR_ENVVAR_NOT_FOUND);
+        return 0;
+    };
+    let Some(val) = env
+        .sys_services
+        .get_environment_variable(&name_str, false, &env.recorder)
+        .or_else(|| std::env::var(&name_str).ok())
+    else {
+        set_last_error(ERROR_ENVVAR_NOT_FOUND);
+        return 0;
+    };
+    let needed = val.len() + 1;
+    if size == 0 || buf.is_null() || (size as usize) < needed {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return needed as u32;
+    }
+    let written = write_cstr_buf(buf, size as usize, &val);
+    set_last_error(0);
+    written
+}
+
+unsafe extern "win64" fn hle_get_environment_variable_w(
+    name: *const u16,
+    buf: *mut u16,
+    size: u32,
+) -> u32 {
+    let Some(name_str) = read_wstr(name) else {
+        set_last_error(ERROR_ENVVAR_NOT_FOUND);
+        return 0;
+    };
+    let Some(env) = LinuxExecEnv::get_env() else {
+        set_last_error(ERROR_ENVVAR_NOT_FOUND);
+        return 0;
+    };
+    let Some(val) = env
+        .sys_services
+        .get_environment_variable(&name_str, true, &env.recorder)
+        .or_else(|| std::env::var(&name_str).ok())
+    else {
+        set_last_error(ERROR_ENVVAR_NOT_FOUND);
+        return 0;
+    };
+    let needed = val.encode_utf16().count() + 1;
+    if size == 0 || buf.is_null() || (size as usize) < needed {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return needed as u32;
+    }
+    let written = write_wstr_buf(buf, size as usize, &val);
+    set_last_error(0);
+    written
+}
+
+unsafe extern "win64" fn hle_set_environment_variable_a(name: *const u8, val: *const u8) -> i32 {
+    let Some(k) = read_cstr(name) else {
+        return 0;
+    };
+    if let Some(env) = LinuxExecEnv::get_env() {
+        let v = read_cstr(val).unwrap_or_default();
+        env.sys_services.set_sandbox_env_var(k, v);
+        return 1;
+    }
+    0
+}
+
+unsafe extern "win64" fn hle_set_environment_variable_w(name: *const u16, val: *const u16) -> i32 {
+    let Some(k) = read_wstr(name) else {
+        return 0;
+    };
+    if let Some(env) = LinuxExecEnv::get_env() {
+        let v = read_wstr(val).unwrap_or_default();
+        env.sys_services.set_sandbox_env_var(k, v);
+        return 1;
+    }
+    0
+}
+
+unsafe extern "win64" fn hle_get_environment_strings_w() -> *const u16 {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        return env.env_block_w.as_ptr();
+    }
+    ptr::null()
+}
+
+unsafe extern "win64" fn hle_free_environment_strings_w(_block: *const u16) -> i32 {
+    1
+}
+
+unsafe extern "win64" fn hle_get_environment_strings_a() -> *const u8 {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        return env.env_block_a.as_ptr();
+    }
+    ptr::null()
+}
+
+unsafe extern "win64" fn hle_free_environment_strings_a(_block: *const u8) -> i32 {
+    1
+}
+
+// ---- Virtual Memory (`VirtualAlloc`, `VirtualAlloc2`, `VirtualFree`, `VirtualProtect`, `VirtualQuery`) ----
+
+fn vmem_alloc_impl(
+    env: &LinuxExecEnv,
+    lp_address: *mut c_void,
+    dw_size: usize,
+    fl_allocation_type: u32,
+    fl_protect: u32,
+) -> *mut c_void {
+    if dw_size == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return ptr::null_mut();
+    }
+    let (wx_prot, has_guard) = LinuxVmProt::from_win32_wx(fl_protect);
+    let addr_u64 = lp_address as usize as u64;
+
+    let mut regions = env
+        .vmem_regions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    // Committing pages inside an existing reservation.
+    if addr_u64 != 0
+        && (fl_allocation_type & MEM_RESERVE) == 0
+        && (fl_allocation_type & MEM_COMMIT) != 0
+    {
+        if let Some((&base, reg)) = regions.range_mut(..=addr_u64).next_back() {
+            let end_base = base.saturating_add(reg.mapping.size() as u64);
+            let req_start = addr_u64 & !((PAGE_SIZE - 1) as u64);
+            let req_end = addr_u64
+                .saturating_add(dw_size as u64)
+                .next_multiple_of(PAGE_SIZE as u64);
+            if req_end <= end_base {
+                let eff_prot = if has_guard {
+                    LinuxVmProt::NoAccess
+                } else {
+                    wx_prot
+                };
+                if linux_mprotect_range(req_start, (req_end - req_start) as usize, eff_prot)
+                    .is_err()
+                {
+                    set_last_error(ERROR_INVALID_PARAMETER);
+                    return ptr::null_mut();
+                }
+                if has_guard
+                    && register_guard_pages(req_start, (req_end - req_start) as usize, wx_prot)
+                        .is_err()
+                {
+                    set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return ptr::null_mut();
+                }
+                let start_idx = ((req_start - base) as usize) / PAGE_SIZE;
+                let end_idx = ((req_end - base) as usize) / PAGE_SIZE;
+                for idx in start_idx..end_idx {
+                    reg.per_page_committed[idx] = true;
+                    reg.per_page_prot[idx] = wx_prot;
+                    reg.per_page_guard[idx] = has_guard;
+                }
+                set_last_error(0);
+                return req_start as usize as *mut c_void;
+            }
+        }
+    }
+
+    let aligned_size = dw_size.next_multiple_of(PAGE_SIZE);
+    let is_commit = (fl_allocation_type & MEM_COMMIT) != 0;
+    let initial_prot = if !is_commit || has_guard {
+        LinuxVmProt::NoAccess
+    } else {
+        wx_prot
+    };
+    let pref = (addr_u64 != 0).then_some(addr_u64);
+    let Ok(mapping) = LinuxVmMapping::map_with_prot(pref, aligned_size, initial_prot) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return ptr::null_mut();
+    };
+    let base = mapping.base_addr();
+    let page_count = mapping.size() / PAGE_SIZE;
+    if is_commit && has_guard && register_guard_pages(base, mapping.size(), wx_prot).is_err() {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return ptr::null_mut();
+    }
+    regions.insert(
+        base,
+        LinuxVmemRegion {
+            mapping,
+            alloc_protect: sanitize_vmem_protect(fl_protect),
+            per_page_committed: vec![is_commit; page_count],
+            per_page_prot: vec![
+                if is_commit {
+                    wx_prot
+                } else {
+                    LinuxVmProt::NoAccess
+                };
+                page_count
+            ],
+            per_page_guard: vec![is_commit && has_guard; page_count],
+        },
+    );
+    set_last_error(0);
+    base as usize as *mut c_void
+}
+
+unsafe extern "win64" fn hle_virtual_alloc(
+    lp_address: *mut c_void,
+    dw_size: usize,
+    fl_allocation_type: u32,
+    fl_protect: u32,
+) -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null_mut();
+    };
+    env.recorder
+        .record_hle_call("KERNEL32.dll", "VirtualAlloc", HleCallDisposition::Handled);
+    vmem_alloc_impl(&env, lp_address, dw_size, fl_allocation_type, fl_protect)
+}
+
+unsafe extern "win64" fn hle_virtual_alloc2(
+    _process: *mut c_void,
+    base_addr: *mut c_void,
+    size: usize,
+    alloc_type: u32,
+    protect: u32,
+    _ext_params: *mut c_void,
+    _param_count: u32,
+) -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null_mut();
+    };
+    env.recorder.record_hle_call(
+        "kernelbase.dll",
+        "VirtualAlloc2",
+        HleCallDisposition::Handled,
+    );
+    vmem_alloc_impl(&env, base_addr, size, alloc_type, protect)
+}
+
+unsafe extern "win64" fn hle_virtual_protect(
+    lp_address: *mut c_void,
+    dw_size: usize,
+    fl_new_protect: u32,
+    lpfl_old_protect: *mut u32,
+) -> i32 {
+    if lp_address.is_null() || dw_size == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    env.recorder.record_hle_call(
+        "KERNEL32.dll",
+        "VirtualProtect",
+        HleCallDisposition::Handled,
+    );
+    let addr = lp_address as usize as u64;
+    let (wx_prot, has_guard) = LinuxVmProt::from_win32_wx(fl_new_protect);
+    let page_start = addr & !((PAGE_SIZE - 1) as u64);
+    let page_end = addr
+        .saturating_add(dw_size as u64)
+        .next_multiple_of(PAGE_SIZE as u64);
+    let span = (page_end - page_start) as usize;
+
+    let mut old_prot = PAGE_READWRITE;
+    let mut regions = env
+        .vmem_regions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((&base, reg)) = regions.range_mut(..=page_start).next_back() {
+        let reg_end = base.saturating_add(reg.mapping.size() as u64);
+        if page_end <= reg_end {
+            let start_idx = ((page_start - base) as usize) / PAGE_SIZE;
+            let end_idx = ((page_end - base) as usize) / PAGE_SIZE;
+            old_prot = reg.per_page_prot[start_idx].to_win32()
+                | if reg.per_page_guard[start_idx] {
+                    PAGE_GUARD
+                } else {
+                    0
+                };
+            for idx in start_idx..end_idx {
+                reg.per_page_prot[idx] = wx_prot;
+                reg.per_page_guard[idx] = has_guard;
+            }
+        }
+    }
+    drop(regions);
+
+    unregister_guard_pages(page_start, span);
+    let rc = if has_guard {
+        register_guard_pages(page_start, span, wx_prot)
+    } else {
+        linux_mprotect_range(page_start, span, wx_prot)
+    };
+    if rc.is_err() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if !lpfl_old_protect.is_null() {
+        *lpfl_old_protect = old_prot;
+    }
+    set_last_error(0);
+    1
+}
+
+unsafe extern "win64" fn hle_virtual_free(
+    lp_address: *mut c_void,
+    dw_size: usize,
+    dw_free_type: u32,
+) -> i32 {
+    if lp_address.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    env.recorder
+        .record_hle_call("KERNEL32.dll", "VirtualFree", HleCallDisposition::Handled);
+    let addr = lp_address as usize as u64;
+    let mut regions = env
+        .vmem_regions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if (dw_free_type & MEM_RELEASE) != 0 {
+        if let Some(reg) = regions.remove(&addr) {
+            unregister_guard_pages(addr, reg.mapping.size());
+            set_last_error(0);
+            return 1;
+        }
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if (dw_free_type & MEM_DECOMMIT) != 0 && dw_size > 0 {
+        let page_start = addr & !((PAGE_SIZE - 1) as u64);
+        let page_end = addr
+            .saturating_add(dw_size as u64)
+            .next_multiple_of(PAGE_SIZE as u64);
+        if let Some((&base, reg)) = regions.range_mut(..=page_start).next_back() {
+            let reg_end = base.saturating_add(reg.mapping.size() as u64);
+            if page_end <= reg_end {
+                let span = (page_end - page_start) as usize;
+                unregister_guard_pages(page_start, span);
+                let _ = linux_mprotect_range(page_start, span, LinuxVmProt::NoAccess);
+                let start_idx = ((page_start - base) as usize) / PAGE_SIZE;
+                let end_idx = ((page_end - base) as usize) / PAGE_SIZE;
+                for idx in start_idx..end_idx {
+                    reg.per_page_committed[idx] = false;
+                    reg.per_page_prot[idx] = LinuxVmProt::NoAccess;
+                    reg.per_page_guard[idx] = false;
+                }
+                set_last_error(0);
+                return 1;
+            }
+        }
+    }
+    set_last_error(ERROR_INVALID_PARAMETER);
+    0
+}
+
+unsafe extern "win64" fn hle_virtual_query(
+    lp_address: *const c_void,
+    lp_buffer: *mut MemoryBasicInformation,
+    dw_length: usize,
+) -> usize {
+    let mbi_sz = std::mem::size_of::<MemoryBasicInformation>();
+    if lp_buffer.is_null() || dw_length < mbi_sz {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let page_addr = (lp_address as usize as u64) & !((PAGE_SIZE - 1) as u64);
+    {
+        let regions = env
+            .vmem_regions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((&base, reg)) = regions.range(..=page_addr).next_back() {
+            let reg_end = base.saturating_add(reg.mapping.size() as u64);
+            if page_addr < reg_end {
+                let idx = ((page_addr - base) as usize) / PAGE_SIZE;
+                let committed = reg.per_page_committed[idx];
+                let prot = reg.per_page_prot[idx];
+                let guard = reg.per_page_guard[idx];
+                let mut run = 1usize;
+                while idx + run < reg.per_page_committed.len()
+                    && reg.per_page_committed[idx + run] == committed
+                    && reg.per_page_prot[idx + run] == prot
+                    && reg.per_page_guard[idx + run] == guard
+                {
+                    run += 1;
+                }
+                *lp_buffer = MemoryBasicInformation {
+                    base_address: page_addr,
+                    allocation_base: base,
+                    allocation_protect: reg.alloc_protect,
+                    partition_id: 0,
+                    region_size: run * PAGE_SIZE,
+                    state: if committed { MEM_COMMIT } else { MEM_RESERVE },
+                    protect: if committed {
+                        prot.to_win32() | if guard { PAGE_GUARD } else { 0 }
+                    } else {
+                        0
+                    },
+                    type_: MEM_PRIVATE,
+                };
+                set_last_error(0);
+                return mbi_sz;
+            }
+        }
+    }
+
+    if page_addr >= env.guest_base && page_addr < env.guest_base.saturating_add(env.guest_size) {
+        let rva = (page_addr - env.guest_base) as u32;
+        let mut prot = 0x02u32;
+        let mut span = PAGE_SIZE;
+        for &(sec_rva, sec_span, sec_prot) in &env.guest_sections {
+            if rva >= sec_rva && rva < sec_rva.saturating_add(sec_span) {
+                prot = match sec_prot {
+                    PageProtection::ReadOnly => 0x02,
+                    PageProtection::ReadWrite => 0x04,
+                    PageProtection::ExecuteRead => 0x20,
+                };
+                span = (sec_rva + sec_span - rva) as usize;
+                break;
+            }
+        }
+        *lp_buffer = MemoryBasicInformation {
+            base_address: page_addr,
+            allocation_base: env.guest_base,
+            allocation_protect: 0x02,
+            partition_id: 0,
+            region_size: span.max(PAGE_SIZE),
+            state: MEM_COMMIT,
+            protect: prot,
+            type_: MEM_IMAGE,
+        };
+        set_last_error(0);
+        return mbi_sz;
+    }
+
+    *lp_buffer = MemoryBasicInformation {
+        base_address: page_addr,
+        allocation_base: 0,
+        allocation_protect: 0,
+        partition_id: 0,
+        region_size: PAGE_SIZE,
+        state: MEM_FREE,
+        protect: PAGE_NOACCESS,
+        type_: 0,
+    };
+    set_last_error(0);
+    mbi_sz
+}
+
+unsafe extern "win64" fn hle_create_file_mapping2(
+    _file: *mut c_void,
+    _sec_attrs: *mut c_void,
+    _desired_access: u32,
+    protect: u32,
+    _alloc_attrs: u32,
+    max_size: u64,
+    _name: *const u16,
+    _ext_params: *mut c_void,
+    _param_count: u32,
+) -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null_mut();
+    };
+    env.recorder.record_hle_call(
+        "kernelbase.dll",
+        "CreateFileMapping2",
+        HleCallDisposition::Handled,
+    );
+    if max_size == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return ptr::null_mut();
+    }
+    let (prot, _) = LinuxVmProt::from_win32_wx(protect);
+    let h = env.next_handle.fetch_add(1, Ordering::Relaxed);
+    env.file_mappings
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            h,
+            LinuxFileMapping {
+                max_size: (max_size as usize).next_multiple_of(PAGE_SIZE),
+                protect: prot,
+            },
+        );
+    set_last_error(0);
+    h as usize as *mut c_void
+}
+
+unsafe extern "win64" fn hle_create_file_mapping_w(
+    file: *mut c_void,
+    sec_attrs: *mut c_void,
+    protect: u32,
+    max_high: u32,
+    max_low: u32,
+    name: *const u16,
+) -> *mut c_void {
+    let max_size = (u64::from(max_high) << 32) | u64::from(max_low);
+    hle_create_file_mapping2(
+        file,
+        sec_attrs,
+        0,
+        protect,
+        0,
+        max_size.max(PAGE_SIZE as u64),
+        name,
+        ptr::null_mut(),
+        0,
+    )
+}
+
+unsafe extern "win64" fn hle_create_file_mapping_a(
+    file: *mut c_void,
+    sec_attrs: *mut c_void,
+    protect: u32,
+    max_high: u32,
+    max_low: u32,
+    _name: *const u8,
+) -> *mut c_void {
+    hle_create_file_mapping_w(file, sec_attrs, protect, max_high, max_low, ptr::null())
+}
+
+unsafe extern "win64" fn hle_map_view_of_file3(
+    mapping: *mut c_void,
+    _process: *mut c_void,
+    base_addr: *mut c_void,
+    _offset: u64,
+    view_size: usize,
+    _alloc_type: u32,
+    protect: u32,
+    _ext_params: *mut c_void,
+    _param_count: u32,
+) -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null_mut();
+    };
+    env.recorder.record_hle_call(
+        "kernelbase.dll",
+        "MapViewOfFile3",
+        HleCallDisposition::Handled,
+    );
+    let max_size = env
+        .file_mappings
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(mapping as usize as u64))
+        .map(|m| (m.max_size, m.protect));
+    let Some((max_sz, map_prot)) = max_size else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return ptr::null_mut();
+    };
+    let req_sz = if view_size == 0 { max_sz } else { view_size };
+    let (wx_prot, _) = LinuxVmProt::from_win32_wx(if protect == 0 {
+        map_prot.to_win32()
+    } else {
+        protect
+    });
+    let pref = (!base_addr.is_null()).then_some(base_addr as usize as u64);
+    let Ok(vm) = LinuxVmMapping::map_with_prot(pref, req_sz, wx_prot) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return ptr::null_mut();
+    };
+    let addr = vm.base_addr();
+    env.mapped_views
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(addr, vm);
+    set_last_error(0);
+    addr as usize as *mut c_void
+}
+
+unsafe extern "win64" fn hle_map_view_of_file(
+    mapping: *mut c_void,
+    desired_access: u32,
+    off_high: u32,
+    off_low: u32,
+    bytes_to_map: usize,
+) -> *mut c_void {
+    let offset = (u64::from(off_high) << 32) | u64::from(off_low);
+    let prot = if (desired_access & 0x0002) != 0 {
+        PAGE_READWRITE
+    } else {
+        0x02
+    };
+    hle_map_view_of_file3(
+        mapping,
+        INVALID_HANDLE_VAL,
+        ptr::null_mut(),
+        offset,
+        bytes_to_map,
+        0,
+        prot,
+        ptr::null_mut(),
+        0,
+    )
+}
+
+unsafe extern "win64" fn hle_unmap_view_of_file(base_addr: *const c_void) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    env.recorder.record_hle_call(
+        "kernel32.dll",
+        "UnmapViewOfFile",
+        HleCallDisposition::Handled,
+    );
+    let removed = env
+        .mapped_views
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&(base_addr as usize as u64))
+        .is_some();
+    if removed {
+        set_last_error(0);
+        1
+    } else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        0
+    }
+}
+
+unsafe extern "win64" fn hle_unmap_view_of_file2(
+    _process: *mut c_void,
+    base_addr: *const c_void,
+    _unmap_flags: u32,
+) -> i32 {
+    hle_unmap_view_of_file(base_addr)
+}
+
+// ---- Heap (`GetProcessHeap`, `HeapAlloc`, `HeapReAlloc`, `HeapFree`, `HeapSize`) ----
+
+unsafe extern "win64" fn hle_get_process_heap() -> *mut c_void {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.recorder.record_hle_call(
+            "KERNEL32.dll",
+            "GetProcessHeap",
+            HleCallDisposition::Handled,
+        );
+    }
+    PROCESS_HEAP_HANDLE as usize as *mut c_void
+}
+
+unsafe extern "win64" fn hle_heap_create(
+    options: u32,
+    _initial_size: usize,
+    _maximum_size: usize,
+) -> *mut c_void {
+    // Reject HEAP_CREATE_ENABLE_EXECUTE (W^X).
+    if (options & 0x0004_0000) != 0 {
+        set_last_error(ERROR_ACCESS_DENIED);
+        return ptr::null_mut();
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null_mut();
+    };
+    let h = env.next_handle.fetch_add(1, Ordering::Relaxed);
+    env.custom_heaps
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(h);
+    set_last_error(0);
+    h as usize as *mut c_void
+}
+
+unsafe extern "win64" fn hle_heap_destroy(h_heap: *mut c_void) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let key = h_heap as usize as u64;
+    if key == PROCESS_HEAP_HANDLE {
+        return 0;
+    }
+    let removed = env
+        .custom_heaps
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&key);
+    i32::from(removed)
+}
+
+fn heap_alloc_impl(env: &LinuxExecEnv, flags: u32, bytes: usize) -> *mut c_void {
+    let alloc_len = bytes.max(1);
+    let Ok(layout) = Layout::from_size_align(alloc_len, 16) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return ptr::null_mut();
+    };
+    let raw = if (flags & 0x08) != 0 {
+        // SAFETY: `alloc_len >= 1`, 16-byte aligned.
+        unsafe { alloc_zeroed(layout) }
+    } else {
+        // SAFETY: `alloc_len >= 1`, 16-byte aligned.
+        unsafe { alloc(layout) }
+    };
+    let Some(ptr) = NonNull::new(raw) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return ptr::null_mut();
+    };
+    env.heap_allocs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            raw as usize,
+            HeapAllocEntry {
+                ptr,
+                layout,
+                requested_size: bytes,
+            },
+        );
+    set_last_error(0);
+    raw.cast::<c_void>()
+}
+
+unsafe extern "win64" fn hle_heap_alloc(
+    _h_heap: *mut c_void,
+    flags: u32,
+    bytes: usize,
+) -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null_mut();
+    };
+    env.recorder
+        .record_hle_call("KERNEL32.dll", "HeapAlloc", HleCallDisposition::Handled);
+    heap_alloc_impl(&env, flags, bytes)
+}
+
+unsafe extern "win64" fn hle_heap_realloc(
+    _h_heap: *mut c_void,
+    flags: u32,
+    lp_mem: *mut c_void,
+    bytes: usize,
+) -> *mut c_void {
+    if lp_mem.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return ptr::null_mut();
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null_mut();
+    };
+    env.recorder
+        .record_hle_call("KERNEL32.dll", "HeapReAlloc", HleCallDisposition::Handled);
+    let old_entry = env
+        .heap_allocs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&(lp_mem as usize));
+    let Some(old) = old_entry else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return ptr::null_mut();
+    };
+    let new_ptr = heap_alloc_impl(&env, flags, bytes);
+    if new_ptr.is_null() {
+        // Put the old entry back if allocation failed.
+        env.heap_allocs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(old.ptr.as_ptr() as usize, old);
+        return ptr::null_mut();
+    }
+    let copy_len = old.requested_size.min(bytes);
+    if copy_len > 0 {
+        ptr::copy_nonoverlapping(old.ptr.as_ptr(), new_ptr.cast::<u8>(), copy_len);
+    }
+    dealloc(old.ptr.as_ptr(), old.layout);
+    set_last_error(0);
+    new_ptr
+}
+
+unsafe extern "win64" fn hle_heap_free(
+    _h_heap: *mut c_void,
+    _flags: u32,
+    lp_mem: *mut c_void,
+) -> i32 {
+    if lp_mem.is_null() {
+        return 1;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    env.recorder
+        .record_hle_call("KERNEL32.dll", "HeapFree", HleCallDisposition::Handled);
+    let removed = env
+        .heap_allocs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&(lp_mem as usize));
+    let Some(entry) = removed else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    dealloc(entry.ptr.as_ptr(), entry.layout);
+    set_last_error(0);
+    1
+}
+
+unsafe extern "win64" fn hle_heap_size(
+    _h_heap: *mut c_void,
+    _flags: u32,
+    lp_mem: *const c_void,
+) -> usize {
+    if lp_mem.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return usize::MAX;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return usize::MAX;
+    };
+    env.recorder
+        .record_hle_call("KERNEL32.dll", "HeapSize", HleCallDisposition::Handled);
+    let map = env
+        .heap_allocs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(entry) = map.get(&(lp_mem as usize)) {
+        set_last_error(0);
+        entry.requested_size
+    } else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        usize::MAX
+    }
+}
+
+unsafe extern "win64" fn hle_heap_validate(
+    _h_heap: *mut c_void,
+    _flags: u32,
+    lp_mem: *const c_void,
+) -> i32 {
+    if lp_mem.is_null() {
+        return 1;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let valid = env
+        .heap_allocs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&(lp_mem as usize));
+    i32::from(valid)
+}
+
+unsafe extern "win64" fn hle_local_alloc(flags: u32, bytes: usize) -> *mut c_void {
+    let zero_flag = if (flags & 0x0040) != 0 { 0x08 } else { 0 };
+    hle_heap_alloc(ptr::null_mut(), zero_flag, bytes)
+}
+
+unsafe extern "win64" fn hle_local_free(h_mem: *mut c_void) -> *mut c_void {
+    if hle_heap_free(ptr::null_mut(), 0, h_mem) != 0 {
+        ptr::null_mut()
+    } else {
+        h_mem
+    }
+}
+
+unsafe extern "win64" fn hle_local_realloc(
+    h_mem: *mut c_void,
+    bytes: usize,
+    flags: u32,
+) -> *mut c_void {
+    let zero_flag = if (flags & 0x0040) != 0 { 0x08 } else { 0 };
+    if h_mem.is_null() {
+        hle_heap_alloc(ptr::null_mut(), zero_flag, bytes)
+    } else {
+        hle_heap_realloc(ptr::null_mut(), zero_flag, h_mem, bytes)
+    }
+}
+
+unsafe extern "win64" fn hle_global_lock(h_mem: *mut c_void) -> *mut c_void {
+    h_mem
+}
+
+unsafe extern "win64" fn hle_global_unlock(_h_mem: *mut c_void) -> i32 {
+    1
+}
+
+// ---- Threading, Sync, TLS/FLS, Fibers, CriticalSection ----
+
+struct LinuxWorkerThreadArgs {
+    env: Arc<LinuxExecEnv>,
+    start_addr: u64,
+    param: u64,
+    suspended_gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+    tid_tx: Arc<(Mutex<Option<u32>>, Condvar)>,
+}
+
+unsafe extern "win64" fn hle_create_thread(
+    _attrs: *mut c_void,
+    _stack_size: usize,
+    start_address: *const c_void,
+    param: *mut c_void,
+    creation_flags: u32,
+    out_tid: *mut u32,
+) -> *mut c_void {
+    if start_address.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return ptr::null_mut();
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null_mut();
+    };
+    let suspended = (creation_flags & 0x0000_0004) != 0;
+    let gate = suspended.then(|| Arc::new((Mutex::new(true), Condvar::new())));
+    let tid_tx = Arc::new((Mutex::new(None), Condvar::new()));
+
+    let worker_args = LinuxWorkerThreadArgs {
+        env: Arc::clone(&env),
+        start_addr: start_address as usize as u64,
+        param: param as usize as u64,
+        suspended_gate: gate.clone(),
+        tid_tx: Arc::clone(&tid_tx),
+    };
+
+    let Ok((handle, fallback_tid)) = env.threading.spawn_thread(
+        "al-guest-worker",
+        Box::new(move || {
+            let teb = GuestTeb::install_with_context(
+                Some(Arc::clone(&worker_args.env.peb)),
+                worker_args.env.tls_template.as_ref(),
+            );
+            let os_tid = GuestTeb::current_thread_id();
+            {
+                let mut g = worker_args
+                    .tid_tx
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *g = Some(os_tid);
+                worker_args.tid_tx.1.notify_all();
+            }
+            if let Some(ref gate) = worker_args.suspended_gate {
+                let mut paused = gate
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while *paused {
+                    paused = gate
+                        .1
+                        .wait(paused)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            }
+            let Ok(_teb) = teb else {
+                return 1;
+            };
+            let tls_cbs = worker_args.env.tls_callback_vas.clone();
+            let base = worker_args.env.guest_base;
+            unsafe {
+                run_tls_callbacks(&tls_cbs, base, 2);
+            }
+            let outcome =
+                unsafe { call_win64_with_exit_guard(worker_args.start_addr, worker_args.param) };
+            unsafe {
+                run_tls_callbacks(&tls_cbs, base, 3);
+            }
+            match outcome {
+                GuestCallOutcome::Returned(c) | GuestCallOutcome::ExitedViaJump(c) => c,
+            }
+        }),
+        &env.recorder,
+    ) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return ptr::null_mut();
+    };
+
+    if let Some(g) = gate {
+        env.suspended_threads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(handle, g);
+    }
+
+    let real_tid = {
+        let mut g = tid_tx
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while g.is_none() {
+            g = tid_tx
+                .1
+                .wait(g)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        g.unwrap_or(fallback_tid)
+    };
+    env.thread_os_tids
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(handle, real_tid);
+    if !out_tid.is_null() {
+        *out_tid = real_tid;
+    }
+    set_last_error(0);
+    handle as usize as *mut c_void
+}
+
+unsafe extern "win64" fn hle_resume_thread(h_thread: *mut c_void) -> u32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return u32::MAX;
+    };
+    let key = h_thread as usize as u64;
+    if let Some(gate) = env
+        .suspended_threads
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&key)
+    {
+        let mut paused = gate
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = u32::from(*paused);
+        *paused = false;
+        gate.1.notify_all();
+        return prev;
+    }
+    0
+}
+
+unsafe extern "win64" fn hle_get_thread_id(h_thread: *mut c_void) -> u32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let h = h_thread as usize as u64;
+    let tid = env
+        .thread_os_tids
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&h)
+        .copied()
+        .or_else(|| env.threading.thread_win_tid(h))
+        .unwrap_or(0);
+    tid
+}
+
+unsafe extern "win64" fn hle_get_exit_code_thread(
+    h_thread: *mut c_void,
+    lp_exit_code: *mut u32,
+) -> i32 {
+    if lp_exit_code.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let h = h_thread as usize as u64;
+    if let Some(code) = env.threading.thread_exit_code(h) {
+        *lp_exit_code = code;
+        set_last_error(0);
+        1
+    } else if env.threading.thread_win_tid(h).is_some() {
+        *lp_exit_code = STILL_ACTIVE;
+        set_last_error(0);
+        1
+    } else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        0
+    }
+}
+
+unsafe extern "win64" fn hle_create_event_w(
+    _attrs: *mut c_void,
+    manual_reset: i32,
+    initial_state: i32,
+    _name: *const u16,
+) -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null_mut();
+    };
+    let h = env
+        .threading
+        .create_event(manual_reset != 0, initial_state != 0, &env.recorder);
+    set_last_error(0);
+    h as usize as *mut c_void
+}
+
+unsafe extern "win64" fn hle_create_event_a(
+    attrs: *mut c_void,
+    manual_reset: i32,
+    initial_state: i32,
+    _name: *const u8,
+) -> *mut c_void {
+    hle_create_event_w(attrs, manual_reset, initial_state, ptr::null())
+}
+
+unsafe extern "win64" fn hle_set_event(h_event: *mut c_void) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    i32::from(
+        env.threading
+            .set_event(h_event as usize as u64, &env.recorder),
+    )
+}
+
+unsafe extern "win64" fn hle_reset_event(h_event: *mut c_void) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    i32::from(
+        env.threading
+            .reset_event(h_event as usize as u64, &env.recorder),
+    )
+}
+
+unsafe extern "win64" fn hle_create_semaphore_w(
+    _attrs: *mut c_void,
+    initial_count: i32,
+    maximum_count: i32,
+    _name: *const u16,
+) -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null_mut();
+    };
+    match env
+        .threading
+        .create_semaphore(initial_count, maximum_count, &env.recorder)
+    {
+        Ok(h) => {
+            set_last_error(0);
+            h as usize as *mut c_void
+        }
+        Err(_) => {
+            set_last_error(87);
+            ptr::null_mut()
+        }
+    }
+}
+
+unsafe extern "win64" fn hle_create_semaphore_ex_w(
+    attrs: *mut c_void,
+    initial_count: i32,
+    maximum_count: i32,
+    name: *const u16,
+    _flags: u32,
+    _access: u32,
+) -> *mut c_void {
+    hle_create_semaphore_w(attrs, initial_count, maximum_count, name)
+}
+
+unsafe extern "win64" fn hle_release_semaphore(
+    h_sem: *mut c_void,
+    release_count: i32,
+    prev_count: *mut i32,
+) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    match env
+        .threading
+        .release_semaphore(h_sem as usize as u64, release_count, &env.recorder)
+    {
+        Ok(prev) => {
+            if !prev_count.is_null() {
+                *prev_count = prev;
+            }
+            set_last_error(0);
+            1
+        }
+        Err(_) => {
+            set_last_error(87);
+            0
+        }
+    }
+}
+
+unsafe extern "win64" fn hle_create_waitable_timer_ex_w(
+    _attrs: *mut c_void,
+    _name: *const u16,
+    flags: u32,
+    _access: u32,
+) -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null_mut();
+    };
+    let h = env.threading.create_waitable_timer_ex(flags, &env.recorder);
+    h as usize as *mut c_void
+}
+
+unsafe extern "win64" fn hle_create_waitable_timer_w(
+    attrs: *mut c_void,
+    manual_reset: i32,
+    name: *const u16,
+) -> *mut c_void {
+    hle_create_waitable_timer_ex_w(attrs, name, u32::from(manual_reset != 0), 0)
+}
+
+unsafe extern "win64" fn hle_set_waitable_timer_ex(
+    timer: *mut c_void,
+    due_time: *const i64,
+    period: i32,
+    _completion_routine: *const c_void,
+    _arg: *mut c_void,
+    _wake_ctx: *mut c_void,
+    tolerable_delay: u32,
+) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let due = if due_time.is_null() { 0 } else { *due_time };
+    match env.threading.set_waitable_timer_ex(
+        timer as usize as u64,
+        due,
+        period,
+        None,
+        tolerable_delay,
+        &env.recorder,
+    ) {
+        Ok(ok) => i32::from(ok),
+        Err(_) => {
+            set_last_error(6);
+            0
+        }
+    }
+}
+
+unsafe extern "win64" fn hle_set_waitable_timer(
+    timer: *mut c_void,
+    due_time: *const i64,
+    period: i32,
+    _completion_routine: *const c_void,
+    _arg: *mut c_void,
+    _resume: i32,
+) -> i32 {
+    hle_set_waitable_timer_ex(
+        timer,
+        due_time,
+        period,
+        ptr::null(),
+        ptr::null_mut(),
+        ptr::null_mut(),
+        0,
+    )
+}
+
+unsafe extern "win64" fn hle_cancel_waitable_timer(timer: *mut c_void) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    i32::from(
+        env.threading
+            .cancel_waitable_timer(timer as usize as u64, &env.recorder),
+    )
+}
+
+unsafe extern "win64" fn hle_wait_for_single_object(handle: *mut c_void, timeout_ms: u32) -> u32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return WAIT_FAILED;
+    };
+    env.threading
+        .wait_for_single_object(handle as usize as u64, timeout_ms, &env.recorder)
+}
+
+unsafe extern "win64" fn hle_wait_for_multiple_objects(
+    count: u32,
+    handles: *const *mut c_void,
+    wait_all: i32,
+    timeout_ms: u32,
+) -> u32 {
+    if count == 0 || handles.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return WAIT_FAILED;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return WAIT_FAILED;
+    };
+    let hs: Vec<u64> = std::slice::from_raw_parts(handles, count as usize)
+        .iter()
+        .map(|&p| p as usize as u64)
+        .collect();
+    env.threading
+        .wait_for_multiple_objects(&hs, wait_all != 0, timeout_ms, &env.recorder)
+}
+
+unsafe extern "win64" fn hle_initialize_srw_lock(lock: *mut c_void) {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.threading
+            .initialize_srw_lock(lock as usize as u64, &env.recorder);
+    }
+}
+
+unsafe extern "win64" fn hle_acquire_srw_lock_exclusive(lock: *mut c_void) {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.threading
+            .acquire_srw_lock_exclusive(lock as usize as u64, &env.recorder);
+    }
+}
+
+unsafe extern "win64" fn hle_try_acquire_srw_lock_exclusive(lock: *mut c_void) -> u8 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    u8::from(
+        env.threading
+            .try_acquire_srw_lock_exclusive(lock as usize as u64, &env.recorder),
+    )
+}
+
+unsafe extern "win64" fn hle_release_srw_lock_exclusive(lock: *mut c_void) {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.threading
+            .release_srw_lock_exclusive(lock as usize as u64, &env.recorder);
+    }
+}
+
+unsafe extern "win64" fn hle_acquire_srw_lock_shared(lock: *mut c_void) {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.threading
+            .acquire_srw_lock_shared(lock as usize as u64, &env.recorder);
+    }
+}
+
+unsafe extern "win64" fn hle_try_acquire_srw_lock_shared(lock: *mut c_void) -> u8 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    u8::from(
+        env.threading
+            .try_acquire_srw_lock_shared(lock as usize as u64, &env.recorder),
+    )
+}
+
+unsafe extern "win64" fn hle_release_srw_lock_shared(lock: *mut c_void) {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.threading
+            .release_srw_lock_shared(lock as usize as u64, &env.recorder);
+    }
+}
+
+unsafe extern "win64" fn hle_initialize_condition_variable(cv: *mut c_void) {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.threading
+            .initialize_condition_variable(cv as usize as u64, &env.recorder);
+    }
+}
+
+unsafe extern "win64" fn hle_sleep_condition_variable_srw(
+    cv: *mut c_void,
+    lock: *mut c_void,
+    timeout_ms: u32,
+    flags: u32,
+) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    i32::from(env.threading.sleep_condition_variable_srw(
+        cv as usize as u64,
+        lock as usize as u64,
+        timeout_ms,
+        flags,
+        &env.recorder,
+    ))
+}
+
+unsafe extern "win64" fn hle_wake_condition_variable(cv: *mut c_void) {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.threading
+            .wake_condition_variable(cv as usize as u64, &env.recorder);
+    }
+}
+
+unsafe extern "win64" fn hle_wake_all_condition_variable(cv: *mut c_void) {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.threading
+            .wake_all_condition_variable(cv as usize as u64, &env.recorder);
+    }
+}
+
+unsafe extern "win64" fn hle_wait_on_address(
+    address: *const c_void,
+    compare_address: *const c_void,
+    address_size: usize,
+    timeout_ms: u32,
+) -> i32 {
+    if address.is_null() || compare_address.is_null() || !matches!(address_size, 1 | 2 | 4 | 8) {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let cmp_bytes = std::slice::from_raw_parts(compare_address.cast::<u8>(), address_size);
+    let ok = env.threading.wait_on_address_with_reader(
+        address as usize as u64,
+        cmp_bytes,
+        timeout_ms,
+        |addr, dst| {
+            ptr::copy_nonoverlapping(addr as usize as *const u8, dst.as_mut_ptr(), dst.len());
+            true
+        },
+        &env.recorder,
+    );
+    i32::from(ok)
+}
+
+unsafe extern "win64" fn hle_wake_by_address_single(address: *const c_void) {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.threading
+            .wake_by_address_single(address as usize as u64, &env.recorder);
+    }
+}
+
+unsafe extern "win64" fn hle_wake_by_address_all(address: *const c_void) {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.threading
+            .wake_by_address_all(address as usize as u64, &env.recorder);
+    }
+}
+
+fn get_or_init_crit_sec(env: &LinuxExecEnv, addr: u64) -> Arc<ReentrantCritSec> {
+    let mut map = env
+        .crit_secs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(map.entry(addr).or_insert_with(ReentrantCritSec::new))
+}
+
+unsafe extern "win64" fn hle_init_crit_sec(cs: *mut c_void) {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        let _ = get_or_init_crit_sec(&env, cs as usize as u64);
+    }
+}
+
+unsafe extern "win64" fn hle_init_crit_sec_spin(cs: *mut c_void, _spin: u32) -> i32 {
+    hle_init_crit_sec(cs);
+    1
+}
+
+unsafe extern "win64" fn hle_init_crit_sec_ex(cs: *mut c_void, _spin: u32, _flags: u32) -> i32 {
+    hle_init_crit_sec(cs);
+    1
+}
+
+unsafe extern "win64" fn hle_enter_crit_sec(cs: *mut c_void) {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        get_or_init_crit_sec(&env, cs as usize as u64).enter();
+    }
+}
+
+unsafe extern "win64" fn hle_try_enter_crit_sec(cs: *mut c_void) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    i32::from(get_or_init_crit_sec(&env, cs as usize as u64).try_enter())
+}
+
+unsafe extern "win64" fn hle_leave_crit_sec(cs: *mut c_void) {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        get_or_init_crit_sec(&env, cs as usize as u64).leave();
+    }
+}
+
+unsafe extern "win64" fn hle_delete_crit_sec(cs: *mut c_void) {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.crit_secs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&(cs as usize as u64));
+    }
+}
+
+unsafe extern "win64" fn hle_sleep_condition_variable_cs(
+    cv: *mut c_void,
+    cs: *mut c_void,
+    timeout_ms: u32,
+) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let cs_arc = get_or_init_crit_sec(&env, cs as usize as u64);
+    cs_arc.leave();
+    let ok = env.threading.sleep_condition_variable_srw(
+        cv as usize as u64,
+        cv as usize as u64,
+        timeout_ms,
+        0,
+        &env.recorder,
+    );
+    cs_arc.enter();
+    i32::from(ok)
+}
+
+unsafe extern "win64" fn hle_init_once_initialize(once: *mut usize) {
+    if !once.is_null() {
+        *once = 0;
+    }
+}
+
+unsafe extern "win64" fn hle_init_once_begin_initialize(
+    once: *mut usize,
+    flags: u32,
+    pending: *mut i32,
+    context: *mut *mut c_void,
+) -> i32 {
+    if once.is_null() || pending.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let atomic = &*(once.cast::<std::sync::atomic::AtomicUsize>());
+    let cur = atomic.load(Ordering::Acquire);
+    if (cur & 3) == 2 {
+        *pending = 0;
+        if !context.is_null() {
+            *context = (cur & !3) as *mut c_void;
+        }
+        return 1;
+    }
+    if (flags & 1) != 0 {
+        *pending = 0;
+        return 0;
+    }
+    loop {
+        match atomic.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                *pending = 1;
+                return 1;
+            }
+            Err(v) if (v & 3) == 2 => {
+                *pending = 0;
+                if !context.is_null() {
+                    *context = (v & !3) as *mut c_void;
+                }
+                return 1;
+            }
+            Err(_) => std::thread::yield_now(),
+        }
+    }
+}
+
+unsafe extern "win64" fn hle_init_once_complete(
+    once: *mut usize,
+    _flags: u32,
+    context: *mut c_void,
+) -> i32 {
+    if once.is_null() {
+        return 0;
+    }
+    let atomic = &*(once.cast::<std::sync::atomic::AtomicUsize>());
+    atomic.store((context as usize & !3) | 2, Ordering::Release);
+    1
+}
+
+unsafe extern "win64" fn hle_init_once_execute_once(
+    once: *mut usize,
+    init_fn: *const c_void,
+    param: *mut c_void,
+    context: *mut *mut c_void,
+) -> i32 {
+    let mut pending = 0i32;
+    if hle_init_once_begin_initialize(once, 0, &mut pending, context) == 0 {
+        return 0;
+    }
+    if pending != 0 && !init_fn.is_null() {
+        let f: unsafe extern "win64" fn(*mut usize, *mut c_void, *mut *mut c_void) -> i32 =
+            std::mem::transmute(init_fn);
+        let mut ctx_val = ptr::null_mut();
+        let ok = f(once, param, &mut ctx_val);
+        if ok != 0 {
+            let _ = hle_init_once_complete(once, 0, ctx_val);
+            if !context.is_null() {
+                *context = ctx_val;
+            }
+        } else {
+            let atomic = &*(once.cast::<std::sync::atomic::AtomicUsize>());
+            atomic.store(0, Ordering::Release);
+        }
+        return ok;
+    }
+    1
+}
+
+unsafe extern "win64" fn hle_tls_alloc() -> u32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return TLS_OUT_OF_INDEXES;
+    };
+    env.threading.tls_alloc(&env.recorder)
+}
+
+unsafe extern "win64" fn hle_tls_free(slot: u32) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    i32::from(env.threading.tls_free(slot, &env.recorder))
+}
+
+unsafe extern "win64" fn hle_tls_get_value(slot: u32) -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null_mut();
+    };
+    set_last_error(0);
+    env.threading.tls_get_value(slot, &env.recorder) as usize as *mut c_void
+}
+
+unsafe extern "win64" fn hle_tls_set_value(slot: u32, val: *mut c_void) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    i32::from(
+        env.threading
+            .tls_set_value(slot, val as usize as u64, &env.recorder),
+    )
+}
+
+unsafe extern "win64" fn hle_fls_alloc(callback: *const c_void) -> u32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return FLS_OUT_OF_INDEXES;
+    };
+    let cb: Option<al_hle::FlsCallback> = (!callback.is_null()).then(|| {
+        let addr = callback as usize;
+        FLS_CALLBACKS_ACTIVE.with(|c| c.set(true));
+        Arc::new(move |val: u64| {
+            let f: unsafe extern "win64" fn(*mut c_void) = std::mem::transmute(addr);
+            f(val as usize as *mut c_void);
+        }) as al_hle::FlsCallback
+    });
+    env.threading.fls_alloc(cb, &env.recorder)
+}
+
+unsafe extern "win64" fn hle_fls_free(slot: u32) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    i32::from(env.threading.fls_free(slot, &env.recorder))
+}
+
+unsafe extern "win64" fn hle_fls_get_value(slot: u32) -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null_mut();
+    };
+    set_last_error(0);
+    env.threading.fls_get_value(slot, &env.recorder) as usize as *mut c_void
+}
+
+unsafe extern "win64" fn hle_fls_set_value(slot: u32, val: *mut c_void) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    i32::from(
+        env.threading
+            .fls_set_value(slot, val as usize as u64, &env.recorder),
+    )
+}
+
+unsafe extern "win64" fn hle_set_thread_description(
+    h_thread: *mut c_void,
+    desc_w: *const u16,
+) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return al_hle::E_FAIL;
+    };
+    if let Some(desc) = read_wstr(desc_w) {
+        let tid_key = if h_thread.is_null() || h_thread == (!1usize) as *mut c_void {
+            u64::from(GuestTeb::current_thread_id())
+        } else {
+            h_thread as usize as u64
+        };
+        let _ = env
+            .threading
+            .set_thread_description(tid_key, desc, &env.recorder);
+        return al_hle::S_OK;
+    }
+    al_hle::E_FAIL
+}
+
+unsafe extern "win64" fn hle_get_thread_description(
+    h_thread: *mut c_void,
+    p_desc_w: *mut *mut u16,
+) -> i32 {
+    if p_desc_w.is_null() {
+        return al_hle::E_POINTER;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return al_hle::E_FAIL;
+    };
+    let tid_key = if h_thread.is_null() || h_thread == (!1usize) as *mut c_void {
+        u64::from(GuestTeb::current_thread_id())
+    } else {
+        h_thread as usize as u64
+    };
+    let desc = env
+        .threading
+        .get_thread_description(tid_key, &env.recorder)
+        .unwrap_or_default();
+    let units = to_wide_z(&desc);
+    let buf = hle_local_alloc(0x40, units.len() * 2).cast::<u16>();
+    if buf.is_null() {
+        return al_hle::E_FAIL;
+    }
+    ptr::copy_nonoverlapping(units.as_ptr(), buf, units.len());
+    *p_desc_w = buf;
+    al_hle::S_OK
+}
+
+unsafe extern "win64" fn hle_convert_thread_to_fiber(param: *mut c_void) -> *mut c_void {
+    hle_convert_thread_to_fiber_ex(param, 0)
+}
+
+unsafe extern "win64" fn hle_convert_thread_to_fiber_ex(
+    param: *mut c_void,
+    flags: u32,
+) -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null_mut();
+    };
+    match env
+        .threading
+        .convert_thread_to_fiber_ex(param as usize as u64, flags, &env.recorder)
+    {
+        Ok(id) => {
+            GuestTeb::set_current_fiber_data(param as usize as u64);
+            id as usize as *mut c_void
+        }
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+unsafe extern "win64" fn hle_convert_fiber_to_thread() -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let cur = env.threading.get_current_fiber(&env.recorder);
+    if cur != 0 {
+        let _ = env.threading.delete_fiber(cur, &env.recorder);
+    }
+    GuestTeb::set_current_fiber_data(0);
+    1
+}
+
+unsafe extern "win64" fn hle_create_fiber(
+    stack_size: usize,
+    start_addr: *const c_void,
+    param: *mut c_void,
+) -> *mut c_void {
+    hle_create_fiber_ex(stack_size, stack_size, 0, start_addr, param)
+}
+
+unsafe extern "win64" fn hle_create_fiber_ex(
+    stack_commit: usize,
+    stack_reserve: usize,
+    flags: u32,
+    start_addr: *const c_void,
+    param: *mut c_void,
+) -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null_mut();
+    };
+    let id = env.threading.create_fiber_ex(
+        stack_commit,
+        stack_reserve,
+        flags,
+        start_addr as usize as u64,
+        param as usize as u64,
+        &env.recorder,
+    );
+    id as usize as *mut c_void
+}
+
+unsafe extern "win64" fn hle_switch_to_fiber(fiber: *mut c_void) {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        let _ = env
+            .threading
+            .switch_to_fiber(fiber as usize as u64, &env.recorder);
+        let data = env.threading.get_fiber_data(&env.recorder);
+        GuestTeb::set_current_fiber_data(data);
+    }
+}
+
+unsafe extern "win64" fn hle_delete_fiber(fiber: *mut c_void) {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        let _ = env
+            .threading
+            .delete_fiber(fiber as usize as u64, &env.recorder);
+    }
+}
+
+unsafe extern "win64" fn hle_get_current_fiber() -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null_mut();
+    };
+    env.threading.get_current_fiber(&env.recorder) as usize as *mut c_void
+}
+
+unsafe extern "win64" fn hle_get_fiber_data() -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null_mut();
+    };
+    env.threading.get_fiber_data(&env.recorder) as usize as *mut c_void
+}
+
+// ---- File I/O (`CreateFileW`, `ReadFile`, `WriteFile`, `GetFileSizeEx`, `SetFilePointerEx`, `FindFirstFile*`) ----
+
+unsafe extern "win64" fn hle_get_std_handle(std_id: i32) -> *mut c_void {
+    match std_id {
+        -10 => STD_INPUT_SENTINEL as usize as *mut c_void,
+        -11 => STD_OUTPUT_SENTINEL as usize as *mut c_void,
+        -12 => STD_ERROR_SENTINEL as usize as *mut c_void,
+        _ => INVALID_HANDLE_VAL,
+    }
+}
+
+unsafe extern "win64" fn hle_get_file_type(h_file: *mut c_void) -> u32 {
+    let h = h_file as usize as u64;
+    if matches!(
+        h,
+        STD_INPUT_SENTINEL | STD_OUTPUT_SENTINEL | STD_ERROR_SENTINEL
+    ) {
+        2 // FILE_TYPE_CHAR
+    } else if h != 0 && h != u64::MAX {
+        1 // FILE_TYPE_DISK
+    } else {
+        0 // FILE_TYPE_UNKNOWN
+    }
+}
+
+unsafe extern "win64" fn hle_get_console_mode(_h: *mut c_void, mode: *mut u32) -> i32 {
+    if !mode.is_null() {
+        *mode = 0x0007;
+    }
+    1
+}
+
+unsafe extern "win64" fn hle_set_console_mode(_h: *mut c_void, _mode: u32) -> i32 {
+    1
+}
+
+unsafe extern "win64" fn hle_write_console_a(
+    h_out: *mut c_void,
+    buf: *const u8,
+    chars: u32,
+    written: *mut u32,
+    _reserved: *mut c_void,
+) -> i32 {
+    if buf.is_null() {
+        return 0;
+    }
+    let slice = std::slice::from_raw_parts(buf, chars as usize);
+    let h = h_out as usize as u64;
+    let res = if h == STD_ERROR_SENTINEL {
+        std::io::stderr().write_all(slice)
+    } else {
+        std::io::stdout().write_all(slice)
+    };
+    if res.is_ok() {
+        if !written.is_null() {
+            *written = chars;
+        }
+        1
+    } else {
+        0
+    }
+}
+
+unsafe extern "win64" fn hle_write_console_w(
+    h_out: *mut c_void,
+    buf: *const u16,
+    chars: u32,
+    written: *mut u32,
+    _reserved: *mut c_void,
+) -> i32 {
+    if buf.is_null() {
+        return 0;
+    }
+    let units = std::slice::from_raw_parts(buf, chars as usize);
+    let text = String::from_utf16_lossy(units);
+    let h = h_out as usize as u64;
+    let res = if h == STD_ERROR_SENTINEL {
+        std::io::stderr().write_all(text.as_bytes())
+    } else {
+        std::io::stdout().write_all(text.as_bytes())
+    };
+    if res.is_ok() {
+        if !written.is_null() {
+            *written = chars;
+        }
+        1
+    } else {
+        0
+    }
+}
+
+fn create_file_common(
+    env: &LinuxExecEnv,
+    raw_path: &str,
+    desired_access: u32,
+    creation_disposition: u32,
+    wide: bool,
+) -> *mut c_void {
+    let sym = if wide { "CreateFileW" } else { "CreateFileA" };
+    env.recorder
+        .record_hle_call("KERNEL32.dll", sym, HleCallDisposition::Handled);
+    let host_path = resolve_linux_path(env, raw_path);
+    let want_read = (desired_access & 0x8000_0000) != 0
+        || (desired_access & 0x1000_0000) != 0
+        || (desired_access & 0x0001) != 0
+        || desired_access == 0;
+    let want_write = (desired_access & 0x4000_0000) != 0
+        || (desired_access & 0x1000_0000) != 0
+        || (desired_access & 0x0002) != 0;
+    let want_append = (desired_access & 0x0004) != 0 && !want_write;
+
+    let mut opts = OpenOptions::new();
+    opts.read(want_read || want_write)
+        .write(want_write || want_append)
+        .append(want_append);
+
+    match creation_disposition {
+        1 => {
+            // CREATE_NEW
+            opts.write(true).create_new(true);
+        }
+        2 => {
+            // CREATE_ALWAYS
+            opts.write(true).create(true).truncate(true);
+        }
+        3 => {
+            // OPEN_EXISTING
+        }
+        4 => {
+            // OPEN_ALWAYS
+            opts.write(true).create(true);
+        }
+        5 => {
+            // TRUNCATE_EXISTING
+            opts.write(true).truncate(true);
+        }
+        _ => {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return INVALID_HANDLE_VAL;
+        }
+    }
+
+    match opts.open(&host_path) {
+        Ok(file) => {
+            let h = env.next_handle.fetch_add(1, Ordering::Relaxed);
+            env.files
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(h, Arc::new(Mutex::new(LinuxOpenFile { file, cursor: 0 })));
+            set_last_error(0);
+            h as usize as *mut c_void
+        }
+        Err(err) => {
+            set_last_error(io_err_to_win32(&err));
+            INVALID_HANDLE_VAL
+        }
+    }
+}
+
+unsafe extern "win64" fn hle_create_file_w(
+    file_name: *const u16,
+    desired_access: u32,
+    _share_mode: u32,
+    _sec_attrs: *mut c_void,
+    creation_disposition: u32,
+    _flags: u32,
+    _template: *mut c_void,
+) -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return INVALID_HANDLE_VAL;
+    };
+    let Some(path) = read_wstr(file_name) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return INVALID_HANDLE_VAL;
+    };
+    create_file_common(&env, &path, desired_access, creation_disposition, true)
+}
+
+unsafe extern "win64" fn hle_create_file_a(
+    file_name: *const u8,
+    desired_access: u32,
+    _share_mode: u32,
+    _sec_attrs: *mut c_void,
+    creation_disposition: u32,
+    _flags: u32,
+    _template: *mut c_void,
+) -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return INVALID_HANDLE_VAL;
+    };
+    let Some(path) = read_cstr(file_name) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return INVALID_HANDLE_VAL;
+    };
+    create_file_common(&env, &path, desired_access, creation_disposition, false)
+}
+
+unsafe extern "win64" fn hle_read_file(
+    h_file: *mut c_void,
+    buf: *mut u8,
+    bytes_to_read: u32,
+    bytes_read: *mut u32,
+    overlapped: *mut c_void,
+) -> i32 {
+    if !bytes_read.is_null() {
+        *bytes_read = 0;
+    }
+    if buf.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    env.recorder
+        .record_hle_call("KERNEL32.dll", "ReadFile", HleCallDisposition::Handled);
+    let h = h_file as usize as u64;
+    if h == STD_INPUT_SENTINEL {
+        let slice = std::slice::from_raw_parts_mut(buf, bytes_to_read as usize);
+        return match std::io::stdin().read(slice) {
+            Ok(n) => {
+                if !bytes_read.is_null() {
+                    *bytes_read = n as u32;
+                }
+                set_last_error(0);
+                1
+            }
+            Err(err) => {
+                set_last_error(io_err_to_win32(&err));
+                0
+            }
+        };
+    }
+    let entry = env
+        .files
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&h)
+        .cloned();
+    let Some(entry) = entry else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let mut guard = entry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let pos = if !overlapped.is_null() {
+        let ov_u32 = overlapped.cast::<u32>();
+        let low = u64::from(*ov_u32.add(4));
+        let high = u64::from(*ov_u32.add(5));
+        (high << 32) | low
+    } else {
+        guard.cursor
+    };
+    if let Err(err) = guard.file.seek(SeekFrom::Start(pos)) {
+        set_last_error(io_err_to_win32(&err));
+        return 0;
+    }
+    let slice = std::slice::from_raw_parts_mut(buf, bytes_to_read as usize);
+    let mut total = 0usize;
+    while total < slice.len() {
+        match guard.file.read(&mut slice[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                set_last_error(io_err_to_win32(&err));
+                return 0;
+            }
+        }
+    }
+    if overlapped.is_null() {
+        guard.cursor = guard.cursor.saturating_add(total as u64);
+    } else {
+        let ov_u64 = overlapped.cast::<u64>();
+        *ov_u64.add(1) = total as u64;
+    }
+    if !bytes_read.is_null() {
+        *bytes_read = total as u32;
+    }
+    set_last_error(0);
+    1
+}
+
+unsafe extern "win64" fn hle_write_file(
+    h_file: *mut c_void,
+    buf: *const u8,
+    bytes_to_write: u32,
+    bytes_written: *mut u32,
+    overlapped: *mut c_void,
+) -> i32 {
+    if !bytes_written.is_null() {
+        *bytes_written = 0;
+    }
+    if buf.is_null() && bytes_to_write > 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    env.recorder
+        .record_hle_call("KERNEL32.dll", "WriteFile", HleCallDisposition::Handled);
+    let slice = if bytes_to_write == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(buf, bytes_to_write as usize)
+    };
+    let h = h_file as usize as u64;
+    if h == STD_OUTPUT_SENTINEL || h == STD_ERROR_SENTINEL {
+        let res = if h == STD_ERROR_SENTINEL {
+            std::io::stderr().write_all(slice)
+        } else {
+            std::io::stdout().write_all(slice)
+        };
+        return match res {
+            Ok(()) => {
+                if !bytes_written.is_null() {
+                    *bytes_written = bytes_to_write;
+                }
+                set_last_error(0);
+                1
+            }
+            Err(err) => {
+                set_last_error(io_err_to_win32(&err));
+                0
+            }
+        };
+    }
+    let entry = env
+        .files
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&h)
+        .cloned();
+    let Some(entry) = entry else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let mut guard = entry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !overlapped.is_null() {
+        let ov_u32 = overlapped.cast::<u32>();
+        let low = u64::from(*ov_u32.add(4));
+        let high = u64::from(*ov_u32.add(5));
+        let pos = (high << 32) | low;
+        if let Err(err) = guard.file.seek(SeekFrom::Start(pos)) {
+            set_last_error(io_err_to_win32(&err));
+            return 0;
+        }
+    } else {
+        let cur = guard.cursor;
+        if let Err(err) = guard.file.seek(SeekFrom::Start(cur)) {
+            set_last_error(io_err_to_win32(&err));
+            return 0;
+        }
+    }
+    if let Err(err) = guard.file.write_all(slice) {
+        set_last_error(io_err_to_win32(&err));
+        return 0;
+    }
+    if overlapped.is_null() {
+        guard.cursor = guard.cursor.saturating_add(slice.len() as u64);
+    }
+    if !bytes_written.is_null() {
+        *bytes_written = slice.len() as u32;
+    }
+    set_last_error(0);
+    1
+}
+
+unsafe extern "win64" fn hle_flush_file_buffers(h_file: *mut c_void) -> i32 {
+    let h = h_file as usize as u64;
+    if h == STD_OUTPUT_SENTINEL {
+        let _ = std::io::stdout().flush();
+        return 1;
+    }
+    if h == STD_ERROR_SENTINEL {
+        let _ = std::io::stderr().flush();
+        return 1;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let entry = env
+        .files
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&h)
+        .cloned();
+    let Some(entry) = entry else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let mut guard = entry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    i32::from(guard.file.flush().is_ok())
+}
+
+unsafe extern "win64" fn hle_get_file_size_ex(h_file: *mut c_void, file_size: *mut i64) -> i32 {
+    if file_size.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    env.recorder
+        .record_hle_call("KERNEL32.dll", "GetFileSizeEx", HleCallDisposition::Handled);
+    let entry = env
+        .files
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(h_file as usize as u64))
+        .cloned();
+    let Some(entry) = entry else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let guard = entry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match guard.file.metadata() {
+        Ok(meta) => {
+            *file_size = meta.len() as i64;
+            set_last_error(0);
+            1
+        }
+        Err(err) => {
+            set_last_error(io_err_to_win32(&err));
+            0
+        }
+    }
+}
+
+unsafe extern "win64" fn hle_get_file_size(h_file: *mut c_void, high: *mut u32) -> u32 {
+    let mut total = 0i64;
+    if hle_get_file_size_ex(h_file, &mut total) == 0 {
+        return u32::MAX;
+    }
+    if !high.is_null() {
+        *high = (total as u64 >> 32) as u32;
+    }
+    total as u32
+}
+
+unsafe extern "win64" fn hle_set_file_pointer_ex(
+    h_file: *mut c_void,
+    distance: i64,
+    new_pos: *mut i64,
+    move_method: u32,
+) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    env.recorder.record_hle_call(
+        "KERNEL32.dll",
+        "SetFilePointerEx",
+        HleCallDisposition::Handled,
+    );
+    let Ok(origin) = SeekOrigin::try_from_u32(move_method) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let entry = env
+        .files
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(h_file as usize as u64))
+        .cloned();
+    let Some(entry) = entry else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let mut guard = entry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let seek = match origin {
+        SeekOrigin::Begin => SeekFrom::Start(distance.max(0) as u64),
+        SeekOrigin::Current => SeekFrom::Start(guard.cursor.saturating_add_signed(distance)),
+        SeekOrigin::End => SeekFrom::End(distance),
+    };
+    match guard.file.seek(seek) {
+        Ok(pos) => {
+            guard.cursor = pos;
+            if !new_pos.is_null() {
+                *new_pos = pos as i64;
+            }
+            set_last_error(0);
+            1
+        }
+        Err(err) => {
+            set_last_error(io_err_to_win32(&err));
+            0
+        }
+    }
+}
+
+unsafe extern "win64" fn hle_set_file_pointer(
+    h_file: *mut c_void,
+    dist_low: i32,
+    dist_high: *mut i32,
+    move_method: u32,
+) -> u32 {
+    let hi = if dist_high.is_null() {
+        i64::from(dist_low >> 31)
+    } else {
+        i64::from(*dist_high)
+    };
+    let dist = (hi << 32) | i64::from(dist_low as u32);
+    let mut new_pos = 0i64;
+    if hle_set_file_pointer_ex(h_file, dist, &mut new_pos, move_method) == 0 {
+        return u32::MAX;
+    }
+    if !dist_high.is_null() {
+        *dist_high = ((new_pos as u64) >> 32) as i32;
+    }
+    new_pos as u32
+}
+
+unsafe extern "win64" fn hle_close_handle(h_obj: *mut c_void) -> i32 {
+    let h = h_obj as usize as u64;
+    if h == 0 || h == u64::MAX {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    if env
+        .files
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&h)
+        .is_some()
+    {
+        set_last_error(0);
+        return 1;
+    }
+    if env
+        .file_mappings
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&h)
+        .is_some()
+    {
+        set_last_error(0);
+        return 1;
+    }
+    env.suspended_threads
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&h);
+    env.thread_os_tids
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&h);
+    let ok = env.threading.close_handle(h, &env.recorder);
+    set_last_error(if ok { 0 } else { ERROR_INVALID_HANDLE });
+    i32::from(ok)
+}
+
+unsafe extern "win64" fn hle_get_file_attributes_w(path: *const u16) -> u32 {
+    let Some(raw) = read_wstr(path) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return u32::MAX;
+    };
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return u32::MAX;
+    };
+    let p = resolve_linux_path(&env, &raw);
+    match fs::metadata(&p) {
+        Ok(m) => {
+            set_last_error(0);
+            metadata_to_win32_attrs(&m)
+        }
+        Err(err) => {
+            set_last_error(io_err_to_win32(&err));
+            u32::MAX
+        }
+    }
+}
+
+unsafe extern "win64" fn hle_get_file_attributes_a(path: *const u8) -> u32 {
+    let Some(raw) = read_cstr(path) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return u32::MAX;
+    };
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return u32::MAX;
+    };
+    let p = resolve_linux_path(&env, &raw);
+    match fs::metadata(&p) {
+        Ok(m) => {
+            set_last_error(0);
+            metadata_to_win32_attrs(&m)
+        }
+        Err(err) => {
+            set_last_error(io_err_to_win32(&err));
+            u32::MAX
+        }
+    }
+}
+
+unsafe extern "win64" fn hle_get_file_attributes_ex_w(
+    path: *const u16,
+    info_level: u32,
+    out_info: *mut u8,
+) -> i32 {
+    if info_level != 0 || out_info.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(raw) = read_wstr(path) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let p = resolve_linux_path(&env, &raw);
+    match fs::metadata(&p) {
+        Ok(m) => {
+            let buf = std::slice::from_raw_parts_mut(out_info, 36);
+            buf.fill(0);
+            buf[0..4].copy_from_slice(&metadata_to_win32_attrs(&m).to_le_bytes());
+            let ct = system_time_to_filetime_100ns(m.created().ok());
+            let wt = system_time_to_filetime_100ns(m.modified().ok());
+            buf[4..12].copy_from_slice(&ct.to_le_bytes());
+            buf[12..20].copy_from_slice(&wt.to_le_bytes());
+            buf[20..28].copy_from_slice(&wt.to_le_bytes());
+            buf[28..32].copy_from_slice(&((m.len() >> 32) as u32).to_le_bytes());
+            buf[32..36].copy_from_slice(&(m.len() as u32).to_le_bytes());
+            set_last_error(0);
+            1
+        }
+        Err(err) => {
+            set_last_error(io_err_to_win32(&err));
+            0
+        }
+    }
+}
+
+unsafe extern "win64" fn hle_get_file_attributes_ex_a(
+    path: *const u8,
+    info_level: u32,
+    out_info: *mut u8,
+) -> i32 {
+    let Some(raw) = read_cstr(path) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let w = to_wide_z(&raw);
+    hle_get_file_attributes_ex_w(w.as_ptr(), info_level, out_info)
+}
+
+unsafe fn write_find_data_a(dst: *mut u8, entry: &al_hle::VfsFindData) {
+    let buf = std::slice::from_raw_parts_mut(dst, 320);
+    buf.fill(0);
+    buf[0..4].copy_from_slice(&entry.file_attributes.to_le_bytes());
+    buf[4..12].copy_from_slice(&entry.creation_time_100ns.to_le_bytes());
+    buf[12..20].copy_from_slice(&entry.last_write_time_100ns.to_le_bytes());
+    buf[20..28].copy_from_slice(&entry.last_write_time_100ns.to_le_bytes());
+    buf[28..32].copy_from_slice(&((entry.file_size >> 32) as u32).to_le_bytes());
+    buf[32..36].copy_from_slice(&(entry.file_size as u32).to_le_bytes());
+    let name_bytes = entry.file_name.as_bytes();
+    let n = name_bytes.len().min(259);
+    buf[0x2C..0x2C + n].copy_from_slice(&name_bytes[..n]);
+}
+
+unsafe fn write_find_data_w(dst: *mut u8, entry: &al_hle::VfsFindData) {
+    let buf = std::slice::from_raw_parts_mut(dst, 592);
+    buf.fill(0);
+    buf[0..4].copy_from_slice(&entry.file_attributes.to_le_bytes());
+    buf[4..12].copy_from_slice(&entry.creation_time_100ns.to_le_bytes());
+    buf[12..20].copy_from_slice(&entry.last_write_time_100ns.to_le_bytes());
+    buf[20..28].copy_from_slice(&entry.last_write_time_100ns.to_le_bytes());
+    buf[28..32].copy_from_slice(&((entry.file_size >> 32) as u32).to_le_bytes());
+    buf[32..36].copy_from_slice(&(entry.file_size as u32).to_le_bytes());
+    let wide: Vec<u16> = entry.file_name.encode_utf16().collect();
+    let n = wide.len().min(259);
+    for (i, unit) in wide[..n].iter().enumerate() {
+        let off = 0x2C + i * 2;
+        buf[off..off + 2].copy_from_slice(&unit.to_le_bytes());
+    }
+}
+
+fn enumerate_pattern_entries(
+    env: &LinuxExecEnv,
+    raw_pattern: &str,
+) -> Result<Vec<al_hle::VfsFindData>, u32> {
+    let norm = raw_pattern.replace('\\', "/");
+    let (dir_str, file_pat) = match norm.rsplit_once('/') {
+        Some((d, f)) => (if d.is_empty() { "/" } else { d }, f),
+        None => (".", norm.as_str()),
+    };
+    let host_dir = resolve_linux_path(env, dir_str);
+    let rd = fs::read_dir(&host_dir).map_err(|e| io_err_to_win32(&e))?;
+    let mut matches = Vec::new();
+    for entry in rd.flatten() {
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        if !wildcard_match(file_pat, &file_name) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        matches.push(al_hle::VfsFindData {
+            file_name,
+            file_size: meta.len(),
+            file_attributes: metadata_to_win32_attrs(&meta),
+            creation_time_100ns: system_time_to_filetime_100ns(meta.created().ok()),
+            last_write_time_100ns: system_time_to_filetime_100ns(meta.modified().ok()),
+        });
+    }
+    matches.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+    Ok(matches)
+}
+
+unsafe extern "win64" fn hle_find_first_file_w(
+    pattern_w: *const u16,
+    find_data_w: *mut u8,
+) -> *mut c_void {
+    if find_data_w.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return INVALID_HANDLE_VAL;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return INVALID_HANDLE_VAL;
+    };
+    let Some(pat) = read_wstr(pattern_w) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return INVALID_HANDLE_VAL;
+    };
+    env.recorder.record_hle_call(
+        "KERNEL32.dll",
+        "FindFirstFileW",
+        HleCallDisposition::Handled,
+    );
+    let entries = match enumerate_pattern_entries(&env, &pat) {
+        Ok(list) => list,
+        Err(err) => {
+            set_last_error(err);
+            return INVALID_HANDLE_VAL;
+        }
+    };
+    let Some(first) = entries.first() else {
+        set_last_error(ERROR_FILE_NOT_FOUND);
+        return INVALID_HANDLE_VAL;
+    };
+    write_find_data_w(find_data_w, first);
+    let h = env.next_handle.fetch_add(1, Ordering::Relaxed);
+    env.find_handles
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(h, LinuxFindState { entries, cursor: 1 });
+    set_last_error(0);
+    h as usize as *mut c_void
+}
+
+unsafe extern "win64" fn hle_find_first_file_a(
+    pattern_a: *const u8,
+    find_data_a: *mut u8,
+) -> *mut c_void {
+    if find_data_a.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return INVALID_HANDLE_VAL;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return INVALID_HANDLE_VAL;
+    };
+    let Some(pat) = read_cstr(pattern_a) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return INVALID_HANDLE_VAL;
+    };
+    env.recorder.record_hle_call(
+        "KERNEL32.dll",
+        "FindFirstFileA",
+        HleCallDisposition::Handled,
+    );
+    let entries = match enumerate_pattern_entries(&env, &pat) {
+        Ok(list) => list,
+        Err(err) => {
+            set_last_error(err);
+            return INVALID_HANDLE_VAL;
+        }
+    };
+    let Some(first) = entries.first() else {
+        set_last_error(ERROR_FILE_NOT_FOUND);
+        return INVALID_HANDLE_VAL;
+    };
+    write_find_data_a(find_data_a, first);
+    let h = env.next_handle.fetch_add(1, Ordering::Relaxed);
+    env.find_handles
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(h, LinuxFindState { entries, cursor: 1 });
+    set_last_error(0);
+    h as usize as *mut c_void
+}
+
+unsafe extern "win64" fn hle_find_first_file_ex_w(
+    pattern_w: *const u16,
+    _info_level: u32,
+    find_data_w: *mut u8,
+    _search_op: u32,
+    _filter: *mut c_void,
+    _flags: u32,
+) -> *mut c_void {
+    hle_find_first_file_w(pattern_w, find_data_w)
+}
+
+unsafe extern "win64" fn hle_find_next_file_w(h_find: *mut c_void, find_data_w: *mut u8) -> i32 {
+    if find_data_w.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let mut map = env
+        .find_handles
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(st) = map.get_mut(&(h_find as usize as u64)) else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    if st.cursor >= st.entries.len() {
+        set_last_error(ERROR_NO_MORE_FILES);
+        return 0;
+    }
+    let entry = &st.entries[st.cursor];
+    st.cursor += 1;
+    write_find_data_w(find_data_w, entry);
+    set_last_error(0);
+    1
+}
+
+unsafe extern "win64" fn hle_find_next_file_a(h_find: *mut c_void, find_data_a: *mut u8) -> i32 {
+    if find_data_a.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let mut map = env
+        .find_handles
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(st) = map.get_mut(&(h_find as usize as u64)) else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    if st.cursor >= st.entries.len() {
+        set_last_error(ERROR_NO_MORE_FILES);
+        return 0;
+    }
+    let entry = &st.entries[st.cursor];
+    st.cursor += 1;
+    write_find_data_a(find_data_a, entry);
+    set_last_error(0);
+    1
+}
+
+unsafe extern "win64" fn hle_find_close(h_find: *mut c_void) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let removed = env
+        .find_handles
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&(h_find as usize as u64))
+        .is_some();
+    i32::from(removed)
+}
+
+unsafe extern "win64" fn hle_get_current_directory_w(len: u32, buf: *mut u16) -> u32 {
+    let cwd = std::env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "/".to_owned());
+    let needed = cwd.encode_utf16().count();
+    if len == 0 || buf.is_null() || (len as usize) <= needed {
+        return (needed + 1) as u32;
+    }
+    write_wstr_buf(buf, len as usize, &cwd)
+}
+
+unsafe extern "win64" fn hle_get_current_directory_a(len: u32, buf: *mut u8) -> u32 {
+    let cwd = std::env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "/".to_owned());
+    if len == 0 || buf.is_null() || (len as usize) <= cwd.len() {
+        return (cwd.len() + 1) as u32;
+    }
+    write_cstr_buf(buf, len as usize, &cwd)
+}
+
+unsafe extern "win64" fn hle_set_current_directory_w(path: *const u16) -> i32 {
+    let Some(raw) = read_wstr(path) else {
+        return 0;
+    };
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    i32::from(std::env::set_current_dir(resolve_linux_path(&env, &raw)).is_ok())
+}
+
+unsafe extern "win64" fn hle_set_current_directory_a(path: *const u8) -> i32 {
+    let Some(raw) = read_cstr(path) else {
+        return 0;
+    };
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    i32::from(std::env::set_current_dir(resolve_linux_path(&env, &raw)).is_ok())
+}
+
+unsafe extern "win64" fn hle_get_full_path_name_w(
+    file_name: *const u16,
+    buf_len: u32,
+    buf: *mut u16,
+    file_part: *mut *mut u16,
+) -> u32 {
+    let Some(raw) = read_wstr(file_name) else {
+        return 0;
+    };
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let p = resolve_linux_path(&env, &raw);
+    let abs = std::path::absolute(&p).unwrap_or(p);
+    let s = abs.to_string_lossy().into_owned();
+    let needed = s.encode_utf16().count();
+    if buf_len == 0 || buf.is_null() || (buf_len as usize) <= needed {
+        return (needed + 1) as u32;
+    }
+    let written = write_wstr_buf(buf, buf_len as usize, &s);
+    if !file_part.is_null() {
+        *file_part = ptr::null_mut();
+        for i in (0..written as usize).rev() {
+            let ch = *buf.add(i);
+            if ch == b'/' as u16 || ch == b'\\' as u16 {
+                *file_part = buf.add(i + 1);
+                break;
+            }
+        }
+    }
+    written
+}
+
+unsafe extern "win64" fn hle_get_full_path_name_a(
+    file_name: *const u8,
+    buf_len: u32,
+    buf: *mut u8,
+    file_part: *mut *mut u8,
+) -> u32 {
+    let Some(raw) = read_cstr(file_name) else {
+        return 0;
+    };
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let p = resolve_linux_path(&env, &raw);
+    let abs = std::path::absolute(&p).unwrap_or(p);
+    let s = abs.to_string_lossy().into_owned();
+    if buf_len == 0 || buf.is_null() || (buf_len as usize) <= s.len() {
+        return (s.len() + 1) as u32;
+    }
+    let written = write_cstr_buf(buf, buf_len as usize, &s);
+    if !file_part.is_null() {
+        *file_part = ptr::null_mut();
+        for i in (0..written as usize).rev() {
+            let ch = *buf.add(i);
+            if ch == b'/' || ch == b'\\' {
+                *file_part = buf.add(i + 1);
+                break;
+            }
+        }
+    }
+    written
+}
+
+unsafe extern "win64" fn hle_get_temp_path_w(len: u32, buf: *mut u16) -> u32 {
+    let mut tmp = std::env::temp_dir().to_string_lossy().into_owned();
+    if !tmp.ends_with('/') {
+        tmp.push('/');
+    }
+    let needed = tmp.encode_utf16().count();
+    if len == 0 || buf.is_null() || (len as usize) <= needed {
+        return (needed + 1) as u32;
+    }
+    write_wstr_buf(buf, len as usize, &tmp)
+}
+
+unsafe extern "win64" fn hle_get_temp_path_a(len: u32, buf: *mut u8) -> u32 {
+    let mut tmp = std::env::temp_dir().to_string_lossy().into_owned();
+    if !tmp.ends_with('/') {
+        tmp.push('/');
+    }
+    if len == 0 || buf.is_null() || (len as usize) <= tmp.len() {
+        return (tmp.len() + 1) as u32;
+    }
+    write_cstr_buf(buf, len as usize, &tmp)
+}
+
+unsafe extern "win64" fn hle_delete_file_w(path: *const u16) -> i32 {
+    let Some(raw) = read_wstr(path) else {
+        return 0;
+    };
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    i32::from(fs::remove_file(resolve_linux_path(&env, &raw)).is_ok())
+}
+
+unsafe extern "win64" fn hle_delete_file_a(path: *const u8) -> i32 {
+    let Some(raw) = read_cstr(path) else {
+        return 0;
+    };
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    i32::from(fs::remove_file(resolve_linux_path(&env, &raw)).is_ok())
+}
+
+unsafe extern "win64" fn hle_create_directory_w(path: *const u16, _sec: *mut c_void) -> i32 {
+    let Some(raw) = read_wstr(path) else {
+        return 0;
+    };
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    i32::from(fs::create_dir(resolve_linux_path(&env, &raw)).is_ok())
+}
+
+unsafe extern "win64" fn hle_create_directory_a(path: *const u8, _sec: *mut c_void) -> i32 {
+    let Some(raw) = read_cstr(path) else {
+        return 0;
+    };
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    i32::from(fs::create_dir(resolve_linux_path(&env, &raw)).is_ok())
+}
+
+// ---- Timing, System Info, Codepage, RNG, VEH ----
+
+unsafe extern "win64" fn hle_query_performance_counter(out: *mut i64) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    *out = env.sys_services.query_performance_counter(&env.recorder) as i64;
+    1
+}
+
+unsafe extern "win64" fn hle_query_performance_frequency(out: *mut i64) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        *out = 10_000_000;
+        return 1;
+    };
+    *out = env.sys_services.query_performance_frequency(&env.recorder) as i64;
+    1
+}
+
+unsafe extern "win64" fn hle_get_tick_count64() -> u64 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 1;
+    };
+    env.sys_services.get_tick_count64(&env.recorder)
+}
+
+unsafe extern "win64" fn hle_get_tick_count() -> u32 {
+    hle_get_tick_count64() as u32
+}
+
+unsafe extern "win64" fn hle_sleep(ms: u32) {
+    if ms == 0 {
+        std::thread::yield_now();
+    } else {
+        std::thread::sleep(Duration::from_millis(u64::from(ms)));
+    }
+}
+
+unsafe extern "win64" fn hle_sleep_ex(ms: u32, _alertable: i32) -> u32 {
+    hle_sleep(ms);
+    0
+}
+
+unsafe extern "win64" fn hle_switch_to_thread() -> i32 {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        let _ = env.threading.switch_to_thread(&env.recorder);
+    } else {
+        std::thread::yield_now();
+    }
+    1
+}
+
+unsafe extern "win64" fn hle_get_system_time_as_file_time(out: *mut [u32; 2]) {
+    if out.is_null() {
+        return;
+    }
+    let ft = if let Some(env) = LinuxExecEnv::get_env() {
+        env.sys_services.get_system_time_as_file_time(&env.recorder)
+    } else {
+        system_time_to_filetime_100ns(Some(SystemTime::now()))
+    };
+    *out = [ft as u32, (ft >> 32) as u32];
+}
+
+unsafe extern "win64" fn hle_get_system_info(out: *mut [u8; 48]) {
+    if out.is_null() {
+        return;
+    }
+    let info = if let Some(env) = LinuxExecEnv::get_env() {
+        env.sys_services.get_system_info(&env.recorder)
+    } else {
+        al_hle::GuestSystemInfo::host_default()
+    };
+    *out = info.to_win64_bytes();
+}
+
+unsafe extern "win64" fn hle_get_logical_processor_info_ex(
+    relationship: u32,
+    buf: *mut u8,
+    returned_len: *mut u32,
+) -> i32 {
+    if returned_len.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let rel = match relationship {
+        0 => LogicalProcessorRelation::ProcessorCore,
+        1 => LogicalProcessorRelation::NumaNode,
+        2 => LogicalProcessorRelation::Cache,
+        3 => LogicalProcessorRelation::ProcessorPackage,
+        4 => LogicalProcessorRelation::Group,
+        _ => LogicalProcessorRelation::All,
+    };
+    let bytes = env
+        .sys_services
+        .get_logical_processor_information_ex(rel, &env.recorder)
+        .to_win64_bytes();
+    let cap = *returned_len as usize;
+    *returned_len = bytes.len() as u32;
+    if buf.is_null() || cap < bytes.len() {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
+    set_last_error(0);
+    1
+}
+
+unsafe extern "win64" fn hle_get_current_processor_number_ex(proc_num: *mut [u8; 4]) {
+    if proc_num.is_null() {
+        return;
+    }
+    if let Some(env) = LinuxExecEnv::get_env() {
+        *proc_num = env
+            .sys_services
+            .get_current_processor_number_ex(&env.recorder)
+            .to_win64_bytes();
+    } else {
+        *proc_num = [0; 4];
+    }
+}
+
+unsafe extern "win64" fn hle_is_processor_feature_present(feature: u32) -> i32 {
+    let ok = match feature {
+        6 => std::is_x86_feature_detected!("sse2"),
+        10 => std::is_x86_feature_detected!("sse3"),
+        12 => std::is_x86_feature_detected!("cmpxchg16b"),
+        17 => std::is_x86_feature_detected!("xsave"),
+        23 => std::is_x86_feature_detected!("avx"),
+        _ => false,
+    };
+    i32::from(ok)
+}
+
+unsafe extern "win64" fn hle_rtl_get_version(ver: *mut u8) -> i32 {
+    if ver.is_null() {
+        return al_hle::NTSTATUS_INVALID_PARAMETER as i32;
+    }
+    let size = u32::from_le_bytes(std::slice::from_raw_parts(ver, 4).try_into().unwrap());
+    if size >= 20 {
+        let out = std::slice::from_raw_parts_mut(ver, size.min(284) as usize);
+        out[4..8].copy_from_slice(&10u32.to_le_bytes());
+        out[8..12].copy_from_slice(&0u32.to_le_bytes());
+        out[12..16].copy_from_slice(&19045u32.to_le_bytes());
+        out[16..20].copy_from_slice(&2u32.to_le_bytes());
+    }
+    0
+}
+
+unsafe extern "win64" fn hle_get_version_ex_w(ver: *mut u8) -> i32 {
+    i32::from(hle_rtl_get_version(ver) == 0)
+}
+
+unsafe extern "win64" fn hle_get_version_ex_a(ver: *mut u8) -> i32 {
+    i32::from(hle_rtl_get_version(ver) == 0)
+}
+
+unsafe extern "win64" fn hle_flush_instruction_cache(
+    _proc: *mut c_void,
+    _base: *const c_void,
+    _size: usize,
+) -> i32 {
+    1
+}
+
+unsafe extern "win64" fn hle_is_debugger_present() -> i32 {
+    0
+}
+
+unsafe extern "win64" fn hle_check_remote_debugger_present(
+    _proc: *mut c_void,
+    present: *mut i32,
+) -> i32 {
+    if !present.is_null() {
+        *present = 0;
+    }
+    1
+}
+
+unsafe extern "win64" fn hle_output_debug_string_a(_s: *const u8) {}
+unsafe extern "win64" fn hle_output_debug_string_w(_s: *const u16) {}
+
+unsafe extern "win64" fn hle_encode_pointer(ptr_val: *mut c_void) -> *mut c_void {
+    ((ptr_val as usize) ^ 0x5A5A_5A5A_5A5A_5A5A) as *mut c_void
+}
+
+unsafe extern "win64" fn hle_decode_pointer(ptr_val: *mut c_void) -> *mut c_void {
+    ((ptr_val as usize) ^ 0x5A5A_5A5A_5A5A_5A5A) as *mut c_void
+}
+
+unsafe extern "win64" fn hle_multi_byte_to_wide_char(
+    _code_page: u32,
+    _flags: u32,
+    mb_str: *const u8,
+    mb_len: i32,
+    wc_str: *mut u16,
+    wc_len: i32,
+) -> i32 {
+    if mb_str.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let bytes: Vec<u8> = if mb_len < 0 {
+        let mut v = Vec::new();
+        for i in 0..65_536 {
+            let b = *mb_str.add(i);
+            v.push(b);
+            if b == 0 {
+                break;
+            }
+        }
+        v
+    } else {
+        std::slice::from_raw_parts(mb_str, mb_len as usize).to_vec()
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let units: Vec<u16> = text.encode_utf16().collect();
+    if wc_len == 0 || wc_str.is_null() {
+        return units.len() as i32;
+    }
+    if (wc_len as usize) < units.len() {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    ptr::copy_nonoverlapping(units.as_ptr(), wc_str, units.len());
+    units.len() as i32
+}
+
+unsafe extern "win64" fn hle_wide_char_to_multi_byte(
+    _code_page: u32,
+    _flags: u32,
+    wc_str: *const u16,
+    wc_len: i32,
+    mb_str: *mut u8,
+    mb_len: i32,
+    _default_char: *const u8,
+    _used_default: *mut i32,
+) -> i32 {
+    if wc_str.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let units: Vec<u16> = if wc_len < 0 {
+        let mut v = Vec::new();
+        for i in 0..65_536 {
+            let u = *wc_str.add(i);
+            v.push(u);
+            if u == 0 {
+                break;
+            }
+        }
+        v
+    } else {
+        std::slice::from_raw_parts(wc_str, wc_len as usize).to_vec()
+    };
+    let text = String::from_utf16_lossy(&units);
+    let bytes = text.as_bytes();
+    if mb_len == 0 || mb_str.is_null() {
+        return bytes.len() as i32;
+    }
+    if (mb_len as usize) < bytes.len() {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    ptr::copy_nonoverlapping(bytes.as_ptr(), mb_str, bytes.len());
+    bytes.len() as i32
+}
+
+unsafe extern "win64" fn hle_get_acp() -> u32 {
+    65001
+}
+
+unsafe extern "win64" fn hle_get_oemcp() -> u32 {
+    65001
+}
+
+unsafe extern "win64" fn hle_is_valid_code_page(_cp: u32) -> i32 {
+    1
+}
+
+unsafe extern "win64" fn hle_get_cp_info(_cp: u32, cp_info: *mut u8) -> i32 {
+    if cp_info.is_null() {
+        return 0;
+    }
+    let slice = std::slice::from_raw_parts_mut(cp_info, 20);
+    slice.fill(0);
+    slice[0..4].copy_from_slice(&4u32.to_le_bytes()); // MaxCharSize
+    slice[4] = b'?';
+    1
+}
+
+unsafe extern "win64" fn hle_is_valid_locale_name(_name: *const u16) -> i32 {
+    1
+}
+
+unsafe extern "win64" fn hle_rtl_lookup_function_entry(
+    control_pc: u64,
+    image_base: *mut u64,
+    _history_table: *mut c_void,
+) -> *const RuntimeFunctionEntry {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        if control_pc >= env.guest_base
+            && control_pc < env.guest_base.saturating_add(env.guest_size)
+        {
+            if let Some((base, rf)) = env
+                .sys_services
+                .rtl_lookup_function_entry(control_pc, &env.recorder)
+            {
+                if !image_base.is_null() {
+                    *image_base = base;
+                }
+                let key = base ^ u64::from(rf.begin_rva);
+                let mut map = env
+                    .pinned_pdata
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let pinned = map.entry(key).or_insert_with(|| {
+                    Box::pin(RuntimeFunctionEntry {
+                        begin_address: rf.begin_rva,
+                        end_address: rf.end_rva,
+                        unwind_info_address: rf.unwind_info_rva,
+                    })
+                });
+                return (&**pinned) as *const RuntimeFunctionEntry;
+            }
+        }
+    }
+    ptr::null()
+}
+
+unsafe extern "win64" fn hle_add_vectored_exception_handler(
+    first: u32,
+    handler: *const c_void,
+) -> *mut c_void {
+    let h = register_guest_veh(first, handler as usize);
+    if h != 0 {
+        if let Some(env) = LinuxExecEnv::get_env() {
+            env.guest_veh_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(h);
+        }
+    }
+    h as *mut c_void
+}
+
+unsafe extern "win64" fn hle_remove_vectored_exception_handler(handle: *mut c_void) -> u32 {
+    let h = handle as usize;
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.guest_veh_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|&x| x != h);
+    }
+    unregister_guest_veh(h)
+}
+
+unsafe extern "win64" fn hle_set_unhandled_exception_filter(
+    _filter: *const c_void,
+) -> *const c_void {
+    ptr::null()
+}
+
+unsafe extern "win64" fn hle_raise_exception(
+    code: u32,
+    _flags: u32,
+    _num_args: u32,
+    _args: *const usize,
+) -> ! {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        LinuxExecEnv::record_exit_and_clean_env(env, code, "RaiseException");
+    }
+    exit_current_guest_thread(code)
+}
+
+unsafe extern "win64" fn hle_bcrypt_gen_random(
+    _h_algorithm: *mut c_void,
+    pb_buffer: *mut u8,
+    cb_buffer: u32,
+    _dw_flags: u32,
+) -> i32 {
+    if pb_buffer.is_null() {
+        return 0xC000_000Du32 as i32;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0xC000_0001u32 as i32;
+    };
+    let slice = std::slice::from_raw_parts_mut(pb_buffer, cb_buffer as usize);
+    match al_hle::bcrypt_gen_random(slice, &env.recorder) {
+        Ok(status) => status as i32,
+        Err(_) => 0xC000_000Du32 as i32,
+    }
+}
+
+unsafe extern "win64" fn hle_process_prng(pb_data: *mut u8, cb_data: usize) -> i32 {
+    if pb_data.is_null() {
+        return 0;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let slice = std::slice::from_raw_parts_mut(pb_data, cb_data);
+    i32::from(al_hle::bcrypt_gen_random(slice, &env.recorder).is_ok())
+}
+
+// ---- USER32 / GDI32 Window & Input Bridge (`wsi_presenter` + `WindowRuntime`) ----
+
+fn pump_virtual_hwnd_events(env: &LinuxExecEnv) {
+    env.d3d12_com.poll_swapchain_events();
+    let hwnds: Vec<u64> = env
+        .tracked_hwnds
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    for hwnd in hwnds {
+        for ev in drain_linux_virtual_hwnd_events(hwnd) {
+            match ev {
+                VirtualWindowEvent::CloseRequested => {
+                    let _ = env.windows.post_message(hwnd, WM_CLOSE, 0, 0);
+                }
+                VirtualWindowEvent::Resized { width, height } => {
+                    let _ = env
+                        .windows
+                        .resize_window(hwnd, width, height, &env.recorder);
+                }
+                VirtualWindowEvent::Key {
+                    vkey,
+                    scan_code,
+                    down,
+                } => {
+                    let msg_id = if down { WM_KEYDOWN } else { WM_KEYUP };
+                    let lparam = 1u64
+                        | (u64::from(scan_code) << 16)
+                        | if down { 0 } else { (1u64 << 30) | (1u64 << 31) };
+                    let _ = env
+                        .windows
+                        .post_message(hwnd, msg_id, u64::from(vkey), lparam);
+                }
+            }
+        }
+    }
+}
+
+unsafe fn register_class_common(env: &LinuxExecEnv, class_name: String, wndproc: usize) -> u16 {
+    let key = class_name.to_ascii_lowercase();
+    let atom = env.next_class_atom.fetch_add(1, Ordering::Relaxed) as u16;
+    env.window_classes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key, (atom, wndproc));
+    env.atom_to_wndproc
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(atom, wndproc);
+    atom
+}
+
+unsafe extern "win64" fn hle_register_class_ex_w(lpwcx: *const u8) -> u16 {
+    if lpwcx.is_null() {
+        return 0;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let wndproc = ptr::read_unaligned(lpwcx.add(0x08).cast::<usize>());
+    let cls_ptr = ptr::read_unaligned(lpwcx.add(0x40).cast::<*const u16>());
+    let Some(name) = read_wstr(cls_ptr) else {
+        return 0;
+    };
+    env.recorder.record_hle_call(
+        "user32.dll",
+        "RegisterClassExW",
+        HleCallDisposition::Handled,
+    );
+    register_class_common(&env, name, wndproc)
+}
+
+unsafe extern "win64" fn hle_register_class_ex_a(lpwcx: *const u8) -> u16 {
+    if lpwcx.is_null() {
+        return 0;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let wndproc = ptr::read_unaligned(lpwcx.add(0x08).cast::<usize>());
+    let cls_ptr = ptr::read_unaligned(lpwcx.add(0x40).cast::<*const u8>());
+    let Some(name) = read_cstr(cls_ptr) else {
+        return 0;
+    };
+    env.recorder.record_hle_call(
+        "user32.dll",
+        "RegisterClassExA",
+        HleCallDisposition::Handled,
+    );
+    register_class_common(&env, name, wndproc)
+}
+
+unsafe extern "win64" fn hle_unregister_class_w(_name: *const u16, _h_inst: *mut c_void) -> i32 {
+    1
+}
+
+unsafe extern "win64" fn hle_unregister_class_a(_name: *const u8, _h_inst: *mut c_void) -> i32 {
+    1
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn create_window_common(
+    env: &LinuxExecEnv,
+    is_wide: bool,
+    ex_style: u32,
+    class_key_or_atom: Result<String, u16>,
+    title: String,
+    style: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    h_parent: *mut c_void,
+    h_menu: *mut c_void,
+    h_instance: *mut c_void,
+    lp_param: *mut c_void,
+    raw_name_ptr: u64,
+    raw_class_ptr: u64,
+) -> *mut c_void {
+    let (class_name, wndproc) = match class_key_or_atom {
+        Ok(name) => {
+            let wp = env
+                .window_classes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&name.to_ascii_lowercase())
+                .map_or(0, |&(_, p)| p);
+            (name, wp)
+        }
+        Err(atom) => {
+            let wp = env
+                .atom_to_wndproc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&atom)
+                .copied()
+                .unwrap_or(0);
+            (format!("atom#{atom}"), wp)
+        }
+    };
+    let desc = CreateWindowDesc {
+        ex_style,
+        class_name,
+        title: title.clone(),
+        style,
+        x,
+        y,
+        width,
+        height,
+    };
+    let Ok(hwnd) = env.windows.create_window_ex(is_wide, desc, &env.recorder) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return ptr::null_mut();
+    };
+    let state = env.windows.window_state(hwnd);
+    let eff_w = state.as_ref().map_or(1280, |s| s.width);
+    let eff_h = state.as_ref().map_or(720, |s| s.height);
+    env.hwnd_procs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(hwnd, wndproc);
+    env.tracked_hwnds
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(hwnd);
+    register_linux_virtual_hwnd(hwnd, &title, eff_w, eff_h, env.live_gpu);
+
+    if wndproc != 0 {
+        let mut cs = Win64CreateStruct {
+            lp_create_params: lp_param as usize as u64,
+            h_instance: h_instance as usize as u64,
+            h_menu: h_menu as usize as u64,
+            hwnd_parent: h_parent as usize as u64,
+            cy: eff_h as i32,
+            cx: eff_w as i32,
+            y,
+            x,
+            style: style as i32,
+            _pad0: 0,
+            lpsz_name: raw_name_ptr,
+            lpsz_class: raw_class_ptr,
+            dw_ex_style: ex_style,
+            _pad1: 0,
+        };
+        let proc_fn: unsafe extern "win64" fn(u64, u32, u64, i64) -> isize =
+            std::mem::transmute(wndproc);
+        let _ = proc_fn(hwnd, WM_NCCREATE, 0, (&raw mut cs) as usize as i64);
+        let _ = proc_fn(hwnd, WM_CREATE, 0, (&raw mut cs) as usize as i64);
+    }
+    set_last_error(0);
+    hwnd as usize as *mut c_void
+}
+
+unsafe extern "win64" fn hle_create_window_ex_w(
+    ex_style: u32,
+    class_name: *const u16,
+    window_name: *const u16,
+    style: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    h_parent: *mut c_void,
+    h_menu: *mut c_void,
+    h_instance: *mut c_void,
+    lp_param: *mut c_void,
+) -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null_mut();
+    };
+    let cls = if (class_name as usize) <= 0xFFFF {
+        Err(class_name as usize as u16)
+    } else {
+        Ok(read_wstr(class_name).unwrap_or_default())
+    };
+    let title = read_wstr(window_name).unwrap_or_else(|| "AnotherLayer".to_owned());
+    create_window_common(
+        &env,
+        true,
+        ex_style,
+        cls,
+        title,
+        style,
+        x,
+        y,
+        width,
+        height,
+        h_parent,
+        h_menu,
+        h_instance,
+        lp_param,
+        window_name as usize as u64,
+        class_name as usize as u64,
+    )
+}
+
+unsafe extern "win64" fn hle_create_window_ex_a(
+    ex_style: u32,
+    class_name: *const u8,
+    window_name: *const u8,
+    style: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    h_parent: *mut c_void,
+    h_menu: *mut c_void,
+    h_instance: *mut c_void,
+    lp_param: *mut c_void,
+) -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null_mut();
+    };
+    let cls = if (class_name as usize) <= 0xFFFF {
+        Err(class_name as usize as u16)
+    } else {
+        Ok(read_cstr(class_name).unwrap_or_default())
+    };
+    let title = read_cstr(window_name).unwrap_or_else(|| "AnotherLayer".to_owned());
+    create_window_common(
+        &env,
+        false,
+        ex_style,
+        cls,
+        title,
+        style,
+        x,
+        y,
+        width,
+        height,
+        h_parent,
+        h_menu,
+        h_instance,
+        lp_param,
+        window_name as usize as u64,
+        class_name as usize as u64,
+    )
+}
+
+unsafe extern "win64" fn hle_destroy_window(hwnd: *mut c_void) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let h = hwnd as usize as u64;
+    let wndproc = env
+        .hwnd_procs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&h)
+        .unwrap_or(0);
+    if wndproc != 0 {
+        let proc_fn: unsafe extern "win64" fn(u64, u32, u64, i64) -> isize =
+            std::mem::transmute(wndproc);
+        let _ = proc_fn(h, WM_DESTROY, 0, 0);
+    }
+    env.tracked_hwnds
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|&x| x != h);
+    unregister_linux_virtual_hwnd(h);
+    i32::from(env.windows.destroy_window(h, &env.recorder))
+}
+
+unsafe extern "win64" fn hle_is_window(hwnd: *mut c_void) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    i32::from(
+        env.windows
+            .window_state(hwnd as usize as u64)
+            .is_some_and(|w| !w.destroyed),
+    )
+}
+
+unsafe extern "win64" fn hle_show_window(hwnd: *mut c_void, cmd_show: i32) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    i32::from(
+        env.windows
+            .show_window(hwnd as usize as u64, cmd_show, &env.recorder),
+    )
+}
+
+unsafe extern "win64" fn hle_update_window(_hwnd: *mut c_void) -> i32 {
+    1
+}
+
+unsafe extern "win64" fn hle_set_window_text_w(hwnd: *mut c_void, text: *const u16) -> i32 {
+    if let Some(title) = read_wstr(text) {
+        update_linux_virtual_hwnd_title(hwnd as usize as u64, &title);
+    }
+    1
+}
+
+unsafe extern "win64" fn hle_set_window_text_a(hwnd: *mut c_void, text: *const u8) -> i32 {
+    if let Some(title) = read_cstr(text) {
+        update_linux_virtual_hwnd_title(hwnd as usize as u64, &title);
+    }
+    1
+}
+
+unsafe extern "win64" fn hle_peek_message_w(
+    lp_msg: *mut Win64Msg,
+    hwnd: *mut c_void,
+    msg_filter_min: u32,
+    msg_filter_max: u32,
+    remove_msg: u32,
+) -> i32 {
+    if lp_msg.is_null() {
+        return 0;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    pump_virtual_hwnd_events(&env);
+
+    if let Some(msg) = env.windows.peek_message_a(
+        hwnd as usize as u64,
+        msg_filter_min,
+        msg_filter_max,
+        remove_msg,
+        &env.recorder,
+    ) {
+        *lp_msg = Win64Msg {
+            hwnd: msg.hwnd,
+            message: msg.message,
+            _pad0: 0,
+            w_param: msg.wparam,
+            l_param: msg.lparam as i64,
+            time: msg.time_ms,
+            pt_x: 0,
+            pt_y: 0,
+            _pad1: 0,
+        };
+        return 1;
+    }
+
+    let quit_code = POSTED_QUIT.with(Cell::get);
+    if let Some(code) = quit_code {
+        let range_max = if msg_filter_max == 0 {
+            u32::MAX
+        } else {
+            msg_filter_max
+        };
+        let in_range = (msg_filter_min == 0 && msg_filter_max == 0)
+            || (WM_QUIT >= msg_filter_min && WM_QUIT <= range_max);
+        if in_range {
+            if (remove_msg & PM_REMOVE) != 0 {
+                POSTED_QUIT.with(|c| c.set(None));
+            }
+            *lp_msg = Win64Msg {
+                hwnd: 0,
+                message: WM_QUIT,
+                _pad0: 0,
+                w_param: code,
+                l_param: 0,
+                time: 0,
+                pt_x: 0,
+                pt_y: 0,
+                _pad1: 0,
+            };
+            return 1;
+        }
+    }
+    0
+}
+
+unsafe extern "win64" fn hle_peek_message_a(
+    lp_msg: *mut Win64Msg,
+    hwnd: *mut c_void,
+    msg_filter_min: u32,
+    msg_filter_max: u32,
+    remove_msg: u32,
+) -> i32 {
+    hle_peek_message_w(lp_msg, hwnd, msg_filter_min, msg_filter_max, remove_msg)
+}
+
+unsafe extern "win64" fn hle_get_message_w(
+    lp_msg: *mut Win64Msg,
+    hwnd: *mut c_void,
+    msg_filter_min: u32,
+    msg_filter_max: u32,
+) -> i32 {
+    loop {
+        if hle_peek_message_w(lp_msg, hwnd, msg_filter_min, msg_filter_max, PM_REMOVE) != 0 {
+            return i32::from((*lp_msg).message != WM_QUIT);
+        }
+        if LinuxExecEnv::get_env().is_some_and(|e| e.guest_exited.load(Ordering::Acquire)) {
+            return 0;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+unsafe extern "win64" fn hle_get_message_a(
+    lp_msg: *mut Win64Msg,
+    hwnd: *mut c_void,
+    msg_filter_min: u32,
+    msg_filter_max: u32,
+) -> i32 {
+    hle_get_message_w(lp_msg, hwnd, msg_filter_min, msg_filter_max)
+}
+
+unsafe extern "win64" fn hle_translate_message(_lp_msg: *const Win64Msg) -> i32 {
+    0
+}
+
+unsafe extern "win64" fn hle_def_window_proc_w(
+    hwnd: *mut c_void,
+    msg: u32,
+    _wparam: u64,
+    _lparam: i64,
+) -> isize {
+    if msg == WM_CLOSE {
+        let _ = hle_destroy_window(hwnd);
+        return 0;
+    }
+    0
+}
+
+unsafe extern "win64" fn hle_def_window_proc_a(
+    hwnd: *mut c_void,
+    msg: u32,
+    wparam: u64,
+    lparam: i64,
+) -> isize {
+    hle_def_window_proc_w(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "win64" fn hle_dispatch_message_w(lp_msg: *const Win64Msg) -> isize {
+    if lp_msg.is_null() {
+        return 0;
+    }
+    let msg = ptr::read_unaligned(lp_msg);
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    env.recorder.record_hle_call(
+        "user32.dll",
+        "DispatchMessageW",
+        HleCallDisposition::Handled,
+    );
+    let wndproc = env
+        .hwnd_procs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&msg.hwnd)
+        .copied()
+        .unwrap_or(0);
+    if wndproc != 0 {
+        let proc_fn: unsafe extern "win64" fn(u64, u32, u64, i64) -> isize =
+            std::mem::transmute(wndproc);
+        proc_fn(msg.hwnd, msg.message, msg.w_param, msg.l_param)
+    } else {
+        hle_def_window_proc_w(
+            msg.hwnd as usize as *mut c_void,
+            msg.message,
+            msg.w_param,
+            msg.l_param,
+        )
+    }
+}
+
+unsafe extern "win64" fn hle_dispatch_message_a(lp_msg: *const Win64Msg) -> isize {
+    hle_dispatch_message_w(lp_msg)
+}
+
+unsafe extern "win64" fn hle_post_quit_message(exit_code: i32) {
+    POSTED_QUIT.with(|c| c.set(Some(exit_code as u64)));
+}
+
+unsafe extern "win64" fn hle_post_message_w(
+    hwnd: *mut c_void,
+    msg: u32,
+    wparam: u64,
+    lparam: i64,
+) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    i32::from(
+        env.windows
+            .post_message(hwnd as usize as u64, msg, wparam, lparam as u64),
+    )
+}
+
+unsafe extern "win64" fn hle_send_message_w(
+    hwnd: *mut c_void,
+    msg: u32,
+    wparam: u64,
+    lparam: i64,
+) -> isize {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let h = hwnd as usize as u64;
+    let wndproc = env
+        .hwnd_procs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&h)
+        .copied()
+        .unwrap_or(0);
+    if wndproc != 0 {
+        let proc_fn: unsafe extern "win64" fn(u64, u32, u64, i64) -> isize =
+            std::mem::transmute(wndproc);
+        proc_fn(h, msg, wparam, lparam)
+    } else {
+        hle_def_window_proc_w(hwnd, msg, wparam, lparam)
+    }
+}
+
+unsafe extern "win64" fn hle_get_client_rect(hwnd: *mut c_void, rect: *mut [i32; 4]) -> i32 {
+    if rect.is_null() {
+        return 0;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let h = hwnd as usize as u64;
+    if let Some((w, h_px)) = al_rhi::query_external_hwnd_client_extent(h) {
+        *rect = [0, 0, w as i32, h_px as i32];
+        return 1;
+    }
+    if let Some(st) = env.windows.window_state(h) {
+        *rect = [0, 0, st.width as i32, st.height as i32];
+        return 1;
+    }
+    0
+}
+
+unsafe extern "win64" fn hle_get_window_rect(hwnd: *mut c_void, rect: *mut [i32; 4]) -> i32 {
+    hle_get_client_rect(hwnd, rect)
+}
+
+unsafe extern "win64" fn hle_adjust_window_rect(
+    _rect: *mut [i32; 4],
+    _style: u32,
+    _menu: i32,
+) -> i32 {
+    1
+}
+
+unsafe extern "win64" fn hle_adjust_window_rect_ex(
+    _rect: *mut [i32; 4],
+    _style: u32,
+    _menu: i32,
+    _ex_style: u32,
+) -> i32 {
+    1
+}
+
+unsafe extern "win64" fn hle_set_window_pos(
+    hwnd: *mut c_void,
+    _after: *mut c_void,
+    _x: i32,
+    _y: i32,
+    cx: i32,
+    cy: i32,
+    flags: u32,
+) -> i32 {
+    if (flags & 0x0001) == 0 && cx > 0 && cy > 0 {
+        let h = hwnd as usize as u64;
+        update_linux_virtual_hwnd_extent(h, cx as u32, cy as u32);
+        if let Some(env) = LinuxExecEnv::get_env() {
+            let _ = env
+                .windows
+                .resize_window(h, cx as u32, cy as u32, &env.recorder);
+        }
+    }
+    1
+}
+
+unsafe extern "win64" fn hle_move_window(
+    hwnd: *mut c_void,
+    _x: i32,
+    _y: i32,
+    w: i32,
+    h: i32,
+    _repaint: i32,
+) -> i32 {
+    hle_set_window_pos(hwnd, ptr::null_mut(), 0, 0, w, h, 0)
+}
+
+unsafe extern "win64" fn hle_get_async_key_state(vkey: i32) -> i16 {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        pump_virtual_hwnd_events(&env);
+    }
+    let vk = u16::try_from(vkey).unwrap_or(0);
+    if linux_virtual_hwnd_key_down(None, vk) {
+        0x8001u16 as i16
+    } else {
+        0
+    }
+}
+
+unsafe extern "win64" fn hle_get_key_state(vkey: i32) -> i16 {
+    hle_get_async_key_state(vkey)
+}
+
+unsafe extern "win64" fn hle_get_cursor_pos(pt: *mut [i32; 2]) -> i32 {
+    if !pt.is_null() {
+        *pt = [0, 0];
+    }
+    1
+}
+
+unsafe extern "win64" fn hle_screen_to_client(_hwnd: *mut c_void, _pt: *mut [i32; 2]) -> i32 {
+    1
+}
+
+unsafe extern "win64" fn hle_set_cursor(h_cur: *mut c_void) -> *mut c_void {
+    h_cur
+}
+
+unsafe extern "win64" fn hle_load_cursor_w(_inst: *mut c_void, _name: *const u16) -> *mut c_void {
+    0x0001_0001usize as *mut c_void
+}
+
+unsafe extern "win64" fn hle_load_icon_w(_inst: *mut c_void, _name: *const u16) -> *mut c_void {
+    0x0001_0002usize as *mut c_void
+}
+
+unsafe extern "win64" fn hle_show_cursor(_show: i32) -> i32 {
+    1
+}
+
+unsafe extern "win64" fn hle_set_process_dpi_aware() -> i32 {
+    1
+}
+
+unsafe extern "win64" fn hle_set_process_dpi_awareness_context(_ctx: isize) -> i32 {
+    1
+}
+
+unsafe extern "win64" fn hle_get_dpi_for_window(_hwnd: *mut c_void) -> u32 {
+    96
+}
+
+unsafe extern "win64" fn hle_get_system_metrics(index: i32) -> i32 {
+    match index {
+        0 => 1920,
+        1 => 1080,
+        _ => 0,
+    }
+}
+
+unsafe extern "win64" fn hle_get_dc(_hwnd: *mut c_void) -> *mut c_void {
+    0x0002_0001usize as *mut c_void
+}
+
+unsafe extern "win64" fn hle_release_dc(_hwnd: *mut c_void, _hdc: *mut c_void) -> i32 {
+    1
+}
+
+unsafe extern "win64" fn hle_begin_paint(_hwnd: *mut c_void, ps: *mut u8) -> *mut c_void {
+    if !ps.is_null() {
+        std::slice::from_raw_parts_mut(ps, 72).fill(0);
+    }
+    0x0002_0001usize as *mut c_void
+}
+
+unsafe extern "win64" fn hle_end_paint(_hwnd: *mut c_void, _ps: *const u8) -> i32 {
+    1
+}
+
+unsafe extern "win64" fn hle_get_stock_object(_i: i32) -> *mut c_void {
+    0x0003_0001usize as *mut c_void
+}
+
+unsafe extern "win64" fn hle_create_solid_brush(_color: u32) -> *mut c_void {
+    0x0003_0002usize as *mut c_void
+}
+
+unsafe extern "win64" fn hle_delete_object(_obj: *mut c_void) -> i32 {
+    1
+}
+
+unsafe extern "win64" fn hle_select_object(_hdc: *mut c_void, obj: *mut c_void) -> *mut c_void {
+    obj
+}
+
+unsafe extern "win64" fn hle_get_device_caps(_hdc: *mut c_void, index: i32) -> i32 {
+    match index {
+        8 => 1920,
+        10 => 1080,
+        12 => 32,
+        88 | 90 => 96,
+        _ => 1,
+    }
+}
+
+// ---- XInput / D3D12 / DXGI / XAudio2 / GameInput / DirectStorage / Winsock ----
+
+unsafe extern "win64" fn hle_xinput_get_state(
+    user_index: u32,
+    p_state: *mut RawXInputState,
+) -> u32 {
+    if p_state.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return al_hle::ERROR_DEVICE_NOT_CONNECTED;
+    };
+    env.audio_input_com.sync_live_hardware_non_clobbering();
+    match env
+        .input_runtime
+        .xinput_get_state(user_index, &env.recorder)
+    {
+        Ok(st) => {
+            ptr::write_unaligned(
+                p_state,
+                RawXInputState {
+                    dw_packet_number: st.packet_number,
+                    gamepad: RawXInputGamepad {
+                        w_buttons: st.gamepad.buttons,
+                        b_left_trigger: st.gamepad.left_trigger,
+                        b_right_trigger: st.gamepad.right_trigger,
+                        s_thumb_lx: st.gamepad.thumb_lx,
+                        s_thumb_ly: st.gamepad.thumb_ly,
+                        s_thumb_rx: st.gamepad.thumb_rx,
+                        s_thumb_ry: st.gamepad.thumb_ry,
+                    },
+                },
+            );
+            0
+        }
+        Err(code) => code,
+    }
+}
+
+unsafe extern "win64" fn hle_xinput_set_state(
+    user_index: u32,
+    p_vibration: *const RawXInputVibration,
+) -> u32 {
+    if p_vibration.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let vib = ptr::read_unaligned(p_vibration);
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return al_hle::ERROR_DEVICE_NOT_CONNECTED;
+    };
+    match env.input_runtime.xinput_set_state(
+        user_index,
+        u32::from(vib.w_left_motor_speed),
+        u32::from(vib.w_right_motor_speed),
+        &env.recorder,
+    ) {
+        Ok(_) => 0,
+        Err(code) => code,
+    }
+}
+
+unsafe extern "win64" fn hle_xinput_get_capabilities(
+    user_index: u32,
+    flags: u32,
+    p_caps: *mut [u8; 20],
+) -> u32 {
+    if p_caps.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return al_hle::ERROR_DEVICE_NOT_CONNECTED;
+    };
+    match env
+        .input_runtime
+        .xinput_get_capabilities(user_index, flags, &env.recorder)
+    {
+        Ok(caps) => {
+            let mut raw = [0u8; 20];
+            raw[0] = caps.dev_type;
+            raw[1] = caps.sub_type;
+            raw[2..4].copy_from_slice(&caps.flags.to_le_bytes());
+            ptr::write_unaligned(p_caps, raw);
+            0
+        }
+        Err(code) => code,
+    }
+}
+
+unsafe extern "win64" fn hle_create_dxgi_factory(
+    _riid: *const c_void,
+    pp_factory: *mut *mut c_void,
+) -> i32 {
+    if pp_factory.is_null() {
+        return al_hle::d3d12_com::E_POINTER;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return al_hle::d3d12_com::E_FAIL;
+    };
+    *pp_factory = env.d3d12_com.create_dxgi_factory4().cast::<c_void>();
+    0
+}
+
+unsafe extern "win64" fn hle_create_dxgi_factory2(
+    _flags: u32,
+    riid: *const c_void,
+    pp_factory: *mut *mut c_void,
+) -> i32 {
+    hle_create_dxgi_factory(riid, pp_factory)
+}
+
+unsafe extern "win64" fn hle_d3d12_create_device(
+    _p_adapter: *mut c_void,
+    _min_fl: u32,
+    _riid: *const c_void,
+    pp_device: *mut *mut c_void,
+) -> i32 {
+    if pp_device.is_null() {
+        return al_hle::d3d12_com::E_POINTER;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return al_hle::d3d12_com::E_FAIL;
+    };
+    *pp_device = env.d3d12_com.create_d3d12_device().cast::<c_void>();
+    0
+}
+
+unsafe extern "win64" fn hle_d3d12_xbox_create_device(
+    _p_adapter: *mut c_void,
+    _p_params: *const c_void,
+    _riid: *const c_void,
+    pp_device: *mut *mut c_void,
+) -> i32 {
+    if pp_device.is_null() {
+        return al_hle::d3d12_com::E_POINTER;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return al_hle::d3d12_com::E_FAIL;
+    };
+    env.recorder.record_hle_call(
+        "d3d12_x.dll",
+        "D3D12XboxCreateDevice",
+        HleCallDisposition::Handled,
+    );
+    *pp_device = env.d3d12_com.xbox_create_device().cast::<c_void>();
+    0
+}
+
+unsafe extern "win64" fn hle_d3d12_serialize_root_signature(
+    p_desc: *const c_void,
+    version: u32,
+    pp_blob: *mut *mut c_void,
+    pp_error_blob: *mut *mut c_void,
+) -> i32 {
+    if pp_blob.is_null() {
+        return al_hle::d3d12_com::E_POINTER;
+    }
+    if !pp_error_blob.is_null() {
+        *pp_error_blob = ptr::null_mut();
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return al_hle::d3d12_com::E_FAIL;
+    };
+    *pp_blob = env
+        .d3d12_com
+        .serialize_root_signature_from_desc(p_desc, version)
+        .cast::<c_void>();
+    0
+}
+
+unsafe extern "win64" fn hle_d3d12_serialize_versioned_root_signature(
+    p_desc: *const c_void,
+    pp_blob: *mut *mut c_void,
+    pp_error_blob: *mut *mut c_void,
+) -> i32 {
+    if pp_blob.is_null() {
+        return al_hle::d3d12_com::E_POINTER;
+    }
+    if !pp_error_blob.is_null() {
+        *pp_error_blob = ptr::null_mut();
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return al_hle::d3d12_com::E_FAIL;
+    };
+    *pp_blob = env
+        .d3d12_com
+        .serialize_versioned_root_signature_from_desc(p_desc)
+        .cast::<c_void>();
+    0
+}
+
+unsafe extern "win64" fn hle_xaudio2_create(
+    pp_xa2: *mut *mut c_void,
+    _flags: u32,
+    _processor: u32,
+) -> i32 {
+    if pp_xa2.is_null() {
+        return al_hle::d3d12_com::E_POINTER;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return al_hle::d3d12_com::E_FAIL;
+    };
+    *pp_xa2 = env.audio_input_com.alloc_xaudio2_com().cast::<c_void>();
+    0
+}
+
+unsafe extern "win64" fn hle_gameinput_create(pp_gi: *mut *mut c_void) -> i32 {
+    if pp_gi.is_null() {
+        return al_hle::d3d12_com::E_POINTER;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return al_hle::d3d12_com::E_FAIL;
+    };
+    *pp_gi = env.audio_input_com.alloc_game_input_com().cast::<c_void>();
+    0
+}
+
+unsafe extern "win64" fn hle_dstorage_get_factory(
+    riid: *const al_hle::Guid,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return al_hle::d3d12_com::E_FAIL;
+    };
+    dstorage_get_factory_com(&env.dstorage_com, riid, ppv)
+}
+
+unsafe extern "win64" fn hle_dstorage_set_configuration(_cfg: *const c_void) -> i32 {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.recorder.record_hle_call(
+            "dstorage.dll",
+            "DStorageSetConfiguration",
+            HleCallDisposition::Handled,
+        );
+    }
+    al_hle::S_OK
+}
+
+unsafe extern "win64" fn hle_dstorage_create_compression_codec(
+    _format: u32,
+    _num_threads: u32,
+    _riid: *const al_hle::Guid,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if !ppv.is_null() {
+        *ppv = ptr::null_mut();
+    }
+    0x8000_4001u32 as i32
+}
+
+unsafe fn parse_raw_sockaddr(addr: *const u8, addrlen: i32) -> Option<SandboxSockAddr> {
+    if addr.is_null() || addrlen < 8 {
+        return None;
+    }
+    let family = u16::from_le_bytes([*addr, *addr.add(1)]);
+    let port = u16::from_be_bytes([*addr.add(2), *addr.add(3)]);
+    if i32::from(family) == AF_INET && addrlen >= 8 {
+        Some(SandboxSockAddr::ipv4(
+            [*addr.add(4), *addr.add(5), *addr.add(6), *addr.add(7)],
+            port,
+        ))
+    } else if i32::from(family) == AF_INET6 && addrlen >= 24 {
+        let mut ip = [0u8; 16];
+        ip.copy_from_slice(std::slice::from_raw_parts(addr.add(8), 16));
+        Some(SandboxSockAddr::ipv6(ip, port))
+    } else {
+        None
+    }
+}
+
+unsafe fn write_raw_sockaddr(addr: *mut u8, addrlen: *mut i32, sa: SandboxSockAddr) {
+    if addr.is_null() || addrlen.is_null() {
+        return;
+    }
+    match sa {
+        SandboxSockAddr::V4 { ip, port } if *addrlen >= 16 => {
+            std::slice::from_raw_parts_mut(addr, 16).fill(0);
+            *addr = AF_INET as u8;
+            *addr.add(2) = (port >> 8) as u8;
+            *addr.add(3) = port as u8;
+            std::slice::from_raw_parts_mut(addr.add(4), 4).copy_from_slice(&ip);
+            *addrlen = 16;
+        }
+        SandboxSockAddr::V6 { ip, port } if *addrlen >= 28 => {
+            std::slice::from_raw_parts_mut(addr, 28).fill(0);
+            *addr = AF_INET6 as u8;
+            *addr.add(2) = (port >> 8) as u8;
+            *addr.add(3) = port as u8;
+            std::slice::from_raw_parts_mut(addr.add(8), 16).copy_from_slice(&ip);
+            *addrlen = 28;
+        }
+        _ => {}
+    }
+}
+
+unsafe extern "win64" fn hle_ws2_startup(ver: u16, data: *mut u8) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return SOCKET_ERROR;
+    };
+    match env.winsock.wsa_startup(ver, &env.recorder) {
+        Ok(info) => {
+            if !data.is_null() {
+                let slice = std::slice::from_raw_parts_mut(data, 408);
+                slice.fill(0);
+                slice[0..2].copy_from_slice(&info.version.to_le_bytes());
+                slice[2..4].copy_from_slice(&info.high_version.to_le_bytes());
+            }
+            0
+        }
+        Err(err) => err,
+    }
+}
+
+unsafe extern "win64" fn hle_ws2_cleanup() -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return SOCKET_ERROR;
+    };
+    env.winsock.wsa_cleanup(&env.recorder)
+}
+
+unsafe extern "win64" fn hle_ws2_get_last_error() -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    env.winsock.get_last_error()
+}
+
+unsafe extern "win64" fn hle_ws2_set_last_error(err: i32) {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.winsock.set_last_error(err);
+    }
+}
+
+unsafe extern "win64" fn hle_ws2_socket(af: i32, ty: i32, proto: i32) -> usize {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return INVALID_SOCKET as usize;
+    };
+    env.winsock.socket(af, ty, proto, &env.recorder) as usize
+}
+
+unsafe extern "win64" fn hle_ws2_closesocket(s: usize) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return SOCKET_ERROR;
+    };
+    env.winsock.closesocket(s as u64, &env.recorder)
+}
+
+unsafe extern "win64" fn hle_ws2_bind(s: usize, name: *const u8, namelen: i32) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return SOCKET_ERROR;
+    };
+    let Some(sa) = parse_raw_sockaddr(name, namelen) else {
+        env.winsock.set_last_error(WSAEINVAL);
+        return SOCKET_ERROR;
+    };
+    env.winsock.bind(s as u64, sa, &env.recorder)
+}
+
+unsafe extern "win64" fn hle_ws2_connect(s: usize, name: *const u8, namelen: i32) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return SOCKET_ERROR;
+    };
+    let Some(sa) = parse_raw_sockaddr(name, namelen) else {
+        env.winsock.set_last_error(WSAEINVAL);
+        return SOCKET_ERROR;
+    };
+    env.winsock.connect(s as u64, sa, &env.recorder)
+}
+
+unsafe extern "win64" fn hle_ws2_listen(_s: usize, _backlog: i32) -> i32 {
+    0
+}
+
+unsafe extern "win64" fn hle_ws2_accept(_s: usize, _addr: *mut u8, _len: *mut i32) -> usize {
+    INVALID_SOCKET as usize
+}
+
+unsafe extern "win64" fn hle_ws2_getsockname(s: usize, addr: *mut u8, addrlen: *mut i32) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return SOCKET_ERROR;
+    };
+    let Some(sa) = env.winsock.bound_addr(s as u64) else {
+        return SOCKET_ERROR;
+    };
+    write_raw_sockaddr(addr, addrlen, sa);
+    0
+}
+
+unsafe extern "win64" fn hle_ws2_ioctlsocket(_s: usize, _cmd: i32, _argp: *mut u32) -> i32 {
+    0
+}
+
+unsafe extern "win64" fn hle_ws2_select(
+    _nfds: i32,
+    _rfds: *mut c_void,
+    _wfds: *mut c_void,
+    _efds: *mut c_void,
+    _timeout: *const c_void,
+) -> i32 {
+    0
+}
+
+unsafe extern "win64" fn hle_ws2_send(_s: usize, _buf: *const u8, _len: i32, _flags: i32) -> i32 {
+    SOCKET_ERROR
+}
+
+unsafe extern "win64" fn hle_ws2_recv(_s: usize, _buf: *mut u8, _len: i32, _flags: i32) -> i32 {
+    SOCKET_ERROR
+}
+
+unsafe extern "win64" fn hle_ws2_sendto(
+    _s: usize,
+    _buf: *const u8,
+    _len: i32,
+    _flags: i32,
+    _to: *const u8,
+    _tolen: i32,
+) -> i32 {
+    SOCKET_ERROR
+}
+
+unsafe extern "win64" fn hle_ws2_recvfrom(
+    _s: usize,
+    _buf: *mut u8,
+    _len: i32,
+    _flags: i32,
+    _from: *mut u8,
+    _fromlen: *mut i32,
+) -> i32 {
+    SOCKET_ERROR
+}
+
+// ---- CRT / Advapi32 / Ole32 / Shell32 HLE Hooks ----
+
+unsafe extern "win64" fn hle_crt_exit(code: i32) -> ! {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.recorder
+            .record_hle_call("ucrtbase.dll", "exit", HleCallDisposition::Handled);
+        LinuxExecEnv::record_exit_and_clean_env(env, code as u32, "crt_exit");
+    }
+    exit_current_guest_thread(code as u32)
+}
+
+unsafe extern "win64" fn hle_crt_underscore_exit(code: i32) -> ! {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.recorder
+            .record_hle_call("ucrtbase.dll", "_exit", HleCallDisposition::Handled);
+        LinuxExecEnv::record_exit_and_clean_env(env, code as u32, "crt_exit");
+    }
+    exit_current_guest_thread(code as u32)
+}
+
+unsafe extern "win64" fn hle_crt_abort() -> ! {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.recorder
+            .record_hle_call("ucrtbase.dll", "abort", HleCallDisposition::Handled);
+        LinuxExecEnv::record_exit_and_clean_env(env, 3, "crt_abort");
+    }
+    exit_current_guest_thread(3)
+}
+
+unsafe extern "win64" fn hle_crt_amsg_exit(rterrnum: i32) -> ! {
+    let code = rterrnum.max(1) as u32;
+    if let Some(env) = LinuxExecEnv::get_env() {
+        LinuxExecEnv::record_exit_and_clean_env(env, code, "crt_amsg_exit");
+    }
+    exit_current_guest_thread(code)
+}
+
+unsafe extern "win64" fn hle_crt_onexit(func: *const c_void) -> *const c_void {
+    if func.is_null() {
+        return ptr::null();
+    }
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.guest_onexit_callbacks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(func as usize);
+        return func;
+    }
+    ptr::null()
+}
+
+unsafe extern "win64" fn hle_crt_atexit(func: *const c_void) -> i32 {
+    if hle_crt_onexit(func).is_null() {
+        -1
+    } else {
+        0
+    }
+}
+
+unsafe extern "win64" fn hle_crt_cexit() {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.run_guest_onexit_callbacks();
+    }
+}
+
+unsafe extern "win64" fn hle_crt_register_onexit(_table: *mut c_void, func: *const c_void) -> i32 {
+    hle_crt_atexit(func)
+}
+
+unsafe extern "win64" fn hle_crt_init_onexit_table(_table: *mut c_void) -> i32 {
+    0
+}
+
+unsafe extern "win64" fn hle_crt_execute_onexit_table(_table: *mut c_void) -> i32 {
+    hle_crt_cexit();
+    0
+}
+
+unsafe extern "win64" fn hle_crt_noop_void(_arg: *const c_void) {}
+unsafe extern "win64" fn hle_crt_ret_zero() -> i32 {
+    0
+}
+
+unsafe extern "win64" fn hle_crt_initterm(start: *const usize, end: *const usize) {
+    if start.is_null() || end.is_null() {
+        return;
+    }
+    let mut cur = start;
+    while cur < end {
+        let addr = *cur;
+        if addr != 0 {
+            let f: unsafe extern "win64" fn() = std::mem::transmute(addr);
+            f();
+        }
+        cur = cur.add(1);
+    }
+}
+
+unsafe extern "win64" fn hle_crt_initterm_e(start: *const usize, end: *const usize) -> i32 {
+    if start.is_null() || end.is_null() {
+        return 0;
+    }
+    let mut cur = start;
+    while cur < end {
+        let addr = *cur;
+        if addr != 0 {
+            let f: unsafe extern "win64" fn() -> i32 = std::mem::transmute(addr);
+            let rc = f();
+            if rc != 0 {
+                return rc;
+            }
+        }
+        cur = cur.add(1);
+    }
+    0
+}
+
+unsafe extern "win64" fn hle_crt_getmainargs(
+    argc: *mut i32,
+    argv: *mut *mut *const u8,
+    envp: *mut *mut *const u8,
+    _do_wildcard: i32,
+    _start_info: *mut c_void,
+) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    if !argc.is_null() {
+        *argc = env.argv_cstrs.len() as i32;
+    }
+    if !argv.is_null() {
+        let mut guard = env
+            .argv_ptrs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *argv = guard.as_mut_ptr().cast::<*const u8>();
+    }
+    if !envp.is_null() {
+        *envp = *env.crt_data.environ as *mut *const u8;
+    }
+    0
+}
+
+unsafe extern "win64" fn hle_crt_wgetmainargs(
+    argc: *mut i32,
+    wargv: *mut *mut *const u16,
+    wenvp: *mut *mut *const u16,
+    _do_wildcard: i32,
+    _start_info: *mut c_void,
+) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    if !argc.is_null() {
+        *argc = env.argv_cstrs.len() as i32;
+    }
+    if !wargv.is_null() {
+        let mut guard = env
+            .argv_w_ptrs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *wargv = guard.as_mut_ptr().cast::<*const u16>();
+    }
+    if !wenvp.is_null() {
+        *wenvp = *env.crt_data.wenviron as *mut *const u16;
+    }
+    0
+}
+
+unsafe extern "win64" fn hle_crt_p_argc() -> *mut i32 {
+    LinuxExecEnv::get_env().map_or(ptr::null_mut(), |e| {
+        (&raw const *e.crt_data.argc).cast_mut()
+    })
+}
+unsafe extern "win64" fn hle_crt_p_argv() -> *mut *const *const u8 {
+    LinuxExecEnv::get_env().map_or(ptr::null_mut(), |e| {
+        (&raw const *e.crt_data.argv).cast_mut()
+    })
+}
+unsafe extern "win64" fn hle_crt_p_wargv() -> *mut *const *const u16 {
+    LinuxExecEnv::get_env().map_or(ptr::null_mut(), |e| {
+        (&raw const *e.crt_data.wargv).cast_mut()
+    })
+}
+unsafe extern "win64" fn hle_crt_p_commode() -> *mut i32 {
+    LinuxExecEnv::get_env().map_or(ptr::null_mut(), |e| {
+        (&raw const *e.crt_data.commode).cast_mut()
+    })
+}
+unsafe extern "win64" fn hle_crt_p_fmode() -> *mut i32 {
+    LinuxExecEnv::get_env().map_or(ptr::null_mut(), |e| {
+        (&raw const *e.crt_data.fmode).cast_mut()
+    })
+}
+unsafe extern "win64" fn hle_crt_p_acmdln() -> *mut *const u8 {
+    LinuxExecEnv::get_env().map_or(ptr::null_mut(), |e| {
+        (&raw const *e.crt_data.acmdln).cast_mut()
+    })
+}
+unsafe extern "win64" fn hle_crt_p_wcmdln() -> *mut *const u16 {
+    LinuxExecEnv::get_env().map_or(ptr::null_mut(), |e| {
+        (&raw const *e.crt_data.wcmdln).cast_mut()
+    })
+}
+unsafe extern "win64" fn hle_crt_initial_narrow_env() -> *const *const u8 {
+    LinuxExecEnv::get_env().map_or(ptr::null(), |e| *e.crt_data.environ)
+}
+unsafe extern "win64" fn hle_crt_initial_wide_env() -> *const *const u16 {
+    LinuxExecEnv::get_env().map_or(ptr::null(), |e| *e.crt_data.wenviron)
+}
+unsafe extern "win64" fn hle_crt_acrt_iob_func(idx: u32) -> *mut c_void {
+    LinuxExecEnv::get_env().map_or(ptr::null_mut(), |e| {
+        e.crt_data
+            .iob
+            .as_ptr()
+            .add((idx as usize).min(7) * 64)
+            .cast_mut()
+            .cast::<c_void>()
+    })
+}
+unsafe extern "win64" fn hle_crt_errno() -> *mut i32 {
+    LinuxExecEnv::get_env().map_or(ptr::null_mut(), |e| {
+        (&raw const *e.crt_data.errno_val).cast_mut()
+    })
+}
+unsafe extern "win64" fn hle_crt_doserrno() -> *mut u32 {
+    LinuxExecEnv::get_env().map_or(ptr::null_mut(), |e| {
+        (&raw const *e.crt_data.doserrno_val).cast_mut()
+    })
+}
+
+unsafe extern "win64" fn hle_crt_signal(sig: i32, func: *const c_void) -> *const c_void {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        let prev = env
+            .guest_signal_handlers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(sig, func as usize)
+            .unwrap_or(0);
+        return prev as *const c_void;
+    }
+    ptr::null()
+}
+
+unsafe extern "win64" fn hle_crt_malloc(size: usize) -> *mut c_void {
+    hle_heap_alloc(ptr::null_mut(), 0, size)
+}
+unsafe extern "win64" fn hle_crt_calloc(count: usize, size: usize) -> *mut c_void {
+    let Some(total) = count.checked_mul(size) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return ptr::null_mut();
+    };
+    hle_heap_alloc(ptr::null_mut(), 0x08, total)
+}
+unsafe extern "win64" fn hle_crt_realloc(ptr_val: *mut c_void, size: usize) -> *mut c_void {
+    if ptr_val.is_null() {
+        hle_crt_malloc(size)
+    } else {
+        hle_heap_realloc(ptr::null_mut(), 0, ptr_val, size)
+    }
+}
+unsafe extern "win64" fn hle_crt_free(ptr_val: *mut c_void) {
+    let _ = hle_heap_free(ptr::null_mut(), 0, ptr_val);
+}
+
+unsafe extern "win64" fn hle_crt_aligned_malloc(size: usize, align: usize) -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null_mut();
+    };
+    let eff_align = align.max(16).next_power_of_two();
+    let Ok(layout) = Layout::from_size_align(size.max(1), eff_align) else {
+        return ptr::null_mut();
+    };
+    let raw = alloc(layout);
+    let Some(ptr) = NonNull::new(raw) else {
+        return ptr::null_mut();
+    };
+    env.heap_allocs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            raw as usize,
+            HeapAllocEntry {
+                ptr,
+                layout,
+                requested_size: size,
+            },
+        );
+    raw.cast::<c_void>()
+}
+
+unsafe extern "win64" fn hle_crt_memcpy(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
+    if len > 0 && !dst.is_null() && !src.is_null() {
+        ptr::copy(src, dst, len);
+    }
+    dst
+}
+unsafe extern "win64" fn hle_crt_memset(dst: *mut u8, val: i32, len: usize) -> *mut u8 {
+    if len > 0 && !dst.is_null() {
+        ptr::write_bytes(dst, val as u8, len);
+    }
+    dst
+}
+unsafe extern "win64" fn hle_crt_memcmp(a: *const u8, b: *const u8, len: usize) -> i32 {
+    if len == 0 {
+        return 0;
+    }
+    let sa = std::slice::from_raw_parts(a, len);
+    let sb = std::slice::from_raw_parts(b, len);
+    match sa.cmp(sb) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+unsafe extern "win64" fn hle_crt_strlen(s: *const u8) -> usize {
+    if s.is_null() {
+        return 0;
+    }
+    let mut n = 0usize;
+    while *s.add(n) != 0 {
+        n += 1;
+    }
+    n
+}
+unsafe extern "win64" fn hle_crt_strnlen(s: *const u8, max_len: usize) -> usize {
+    if s.is_null() {
+        return 0;
+    }
+    let mut n = 0usize;
+    while n < max_len && *s.add(n) != 0 {
+        n += 1;
+    }
+    n
+}
+unsafe extern "win64" fn hle_crt_strcmp(a: *const u8, b: *const u8) -> i32 {
+    let mut i = 0usize;
+    loop {
+        let ca = *a.add(i);
+        let cb = *b.add(i);
+        if ca != cb || ca == 0 {
+            return i32::from(ca) - i32::from(cb);
+        }
+        i += 1;
+    }
+}
+unsafe extern "win64" fn hle_crt_strncmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+    for i in 0..n {
+        let ca = *a.add(i);
+        let cb = *b.add(i);
+        if ca != cb || ca == 0 {
+            return i32::from(ca) - i32::from(cb);
+        }
+    }
+    0
+}
+unsafe extern "win64" fn hle_crt_stricmp(a: *const u8, b: *const u8) -> i32 {
+    let mut i = 0usize;
+    loop {
+        let ca = (*a.add(i)).to_ascii_lowercase();
+        let cb = (*b.add(i)).to_ascii_lowercase();
+        if ca != cb || ca == 0 {
+            return i32::from(ca) - i32::from(cb);
+        }
+        i += 1;
+    }
+}
+unsafe extern "win64" fn hle_crt_wcslen(s: *const u16) -> usize {
+    if s.is_null() {
+        return 0;
+    }
+    let mut n = 0usize;
+    while *s.add(n) != 0 {
+        n += 1;
+    }
+    n
+}
+unsafe extern "win64" fn hle_crt_wcscmp(a: *const u16, b: *const u16) -> i32 {
+    let mut i = 0usize;
+    loop {
+        let ca = *a.add(i);
+        let cb = *b.add(i);
+        if ca != cb || ca == 0 {
+            return i32::from(ca != 0 && ca > cb) - i32::from(ca < cb);
+        }
+        i += 1;
+    }
+}
+unsafe extern "win64" fn hle_crt_rand() -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 1;
+    };
+    let prev = env.rand_seed.load(Ordering::Relaxed);
+    let next = prev.wrapping_mul(214_013).wrapping_add(2_531_011);
+    env.rand_seed.store(next, Ordering::Relaxed);
+    ((next >> 16) & 0x7FFF) as i32
+}
+unsafe extern "win64" fn hle_crt_srand(seed: u32) {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.rand_seed.store(seed, Ordering::Relaxed);
+    }
+}
+unsafe extern "win64" fn hle_crt_puts(s: *const u8) -> i32 {
+    if let Some(txt) = read_cstr(s) {
+        let _ = writeln!(std::io::stdout(), "{txt}");
+    }
+    0
+}
+unsafe extern "win64" fn hle_crt_putchar(ch: i32) -> i32 {
+    let _ = std::io::stdout().write_all(&[ch as u8]);
+    ch
+}
+unsafe extern "win64" fn hle_crt_fflush(_f: *mut c_void) -> i32 {
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    0
+}
+unsafe extern "win64" fn hle_crt_ceil(x: f64) -> f64 {
+    x.ceil()
+}
+unsafe extern "win64" fn hle_crt_ceilf(x: f32) -> f32 {
+    x.ceil()
+}
+unsafe extern "win64" fn hle_crt_floor(x: f64) -> f64 {
+    x.floor()
+}
+unsafe extern "win64" fn hle_crt_floorf(x: f32) -> f32 {
+    x.floor()
+}
+unsafe extern "win64" fn hle_crt_sqrt(x: f64) -> f64 {
+    x.sqrt()
+}
+unsafe extern "win64" fn hle_crt_sqrtf(x: f32) -> f32 {
+    x.sqrt()
+}
+unsafe extern "win64" fn hle_crt_sin(x: f64) -> f64 {
+    x.sin()
+}
+unsafe extern "win64" fn hle_crt_sinf(x: f32) -> f32 {
+    x.sin()
+}
+unsafe extern "win64" fn hle_crt_cos(x: f64) -> f64 {
+    x.cos()
+}
+unsafe extern "win64" fn hle_crt_cosf(x: f32) -> f32 {
+    x.cos()
+}
+unsafe extern "win64" fn hle_crt_tan(x: f64) -> f64 {
+    x.tan()
+}
+unsafe extern "win64" fn hle_crt_tanf(x: f32) -> f32 {
+    x.tan()
+}
+unsafe extern "win64" fn hle_crt_atan2(y: f64, x: f64) -> f64 {
+    y.atan2(x)
+}
+unsafe extern "win64" fn hle_crt_atan2f(y: f32, x: f32) -> f32 {
+    y.atan2(x)
+}
+unsafe extern "win64" fn hle_crt_pow(x: f64, y: f64) -> f64 {
+    x.powf(y)
+}
+unsafe extern "win64" fn hle_crt_powf(x: f32, y: f32) -> f32 {
+    x.powf(y)
+}
+unsafe extern "win64" fn hle_crt_exp(x: f64) -> f64 {
+    x.exp()
+}
+unsafe extern "win64" fn hle_crt_expf(x: f32) -> f32 {
+    x.exp()
+}
+unsafe extern "win64" fn hle_crt_log(x: f64) -> f64 {
+    x.ln()
+}
+unsafe extern "win64" fn hle_crt_logf(x: f32) -> f32 {
+    x.ln()
+}
+unsafe extern "win64" fn hle_crt_fabs(x: f64) -> f64 {
+    x.abs()
+}
+unsafe extern "win64" fn hle_crt_fabsf(x: f32) -> f32 {
+    x.abs()
+}
+
+unsafe extern "win64" fn hle_advapi_reg_open_not_found(
+    _hkey: *mut c_void,
+    _sub: *const c_void,
+    _opts: u32,
+    _sam: u32,
+    out_hkey: *mut *mut c_void,
+) -> i32 {
+    if !out_hkey.is_null() {
+        *out_hkey = ptr::null_mut();
+    }
+    ERROR_FILE_NOT_FOUND as i32
+}
+
+unsafe extern "win64" fn hle_advapi_reg_query_not_found(
+    _hkey: *mut c_void,
+    _val: *const c_void,
+    _res: *mut u32,
+    _ty: *mut u32,
+    _data: *mut u8,
+    _cb: *mut u32,
+) -> i32 {
+    ERROR_FILE_NOT_FOUND as i32
+}
+
+unsafe extern "win64" fn hle_advapi_reg_close(_hkey: *mut c_void) -> i32 {
+    0
+}
+
+unsafe extern "win64" fn hle_ole_co_init_ex(_pv: *mut c_void, _coinit: u32) -> i32 {
+    al_hle::S_OK
+}
+
+unsafe extern "win64" fn hle_ole_co_init(_pv: *mut c_void) -> i32 {
+    al_hle::S_OK
+}
+
+unsafe extern "win64" fn hle_ole_co_uninit() {}
+
+unsafe extern "win64" fn hle_ole_co_task_mem_alloc(cb: usize) -> *mut c_void {
+    hle_crt_malloc(cb)
+}
+
+unsafe extern "win64" fn hle_ole_co_task_mem_free(pv: *mut c_void) {
+    hle_crt_free(pv);
+}
+
+unsafe extern "win64" fn hle_shell_command_line_to_argv_w(
+    cmd_w: *const u16,
+    p_num_args: *mut i32,
+) -> *mut *mut u16 {
+    let raw = read_wstr(cmd_w).unwrap_or_default();
+    let args = super::parse_guest_args_string(&raw);
+    let count = args.len().max(1);
+    let wide_args: Vec<Vec<u16>> = if args.is_empty() {
+        vec![to_wide_z("guest.exe")]
+    } else {
+        args.into_iter().map(|s| to_wide_z(&s)).collect()
+    };
+    let ptr_bytes = (count + 1) * std::mem::size_of::<usize>();
+    let str_units: usize = wide_args.iter().map(Vec::len).sum();
+    let total_bytes = ptr_bytes + str_units * 2;
+    let buf = hle_local_alloc(0x40, total_bytes).cast::<u8>();
+    if buf.is_null() {
+        if !p_num_args.is_null() {
+            *p_num_args = 0;
+        }
+        return ptr::null_mut();
+    }
+    let ptr_table = buf.cast::<*mut u16>();
+    let mut str_cur = buf.add(ptr_bytes).cast::<u16>();
+    for (idx, w) in wide_args.iter().enumerate() {
+        ptr::copy_nonoverlapping(w.as_ptr(), str_cur, w.len());
+        *ptr_table.add(idx) = str_cur;
+        str_cur = str_cur.add(w.len());
+    }
+    *ptr_table.add(count) = ptr::null_mut();
+    if !p_num_args.is_null() {
+        *p_num_args = count as i32;
+    }
+    ptr_table
+}
+
+// ---- Symbol Table Dispatch ----
+
+fn hle_crt_data_addr_for(env: &LinuxExecEnv, sym_name: &str) -> Option<u64> {
+    let ptr: usize = match sym_name {
+        "_commode" => (&raw const *env.crt_data.commode) as usize,
+        "_fmode" => (&raw const *env.crt_data.fmode) as usize,
+        "_acmdln" => (&raw const *env.crt_data.acmdln) as usize,
+        "_wcmdln" => (&raw const *env.crt_data.wcmdln) as usize,
+        "__argc" => (&raw const *env.crt_data.argc) as usize,
+        "__argv" => (&raw const *env.crt_data.argv) as usize,
+        "__wargv" => (&raw const *env.crt_data.wargv) as usize,
+        "_pgmptr" => (&raw const *env.crt_data.pgmptr) as usize,
+        "_wpgmptr" => (&raw const *env.crt_data.wpgmptr) as usize,
+        "_environ" | "__initenv" => (&raw const *env.crt_data.environ) as usize,
+        "_wenviron" => (&raw const *env.crt_data.wenviron) as usize,
+        "_iob" => env.crt_data.iob.as_ptr() as usize,
+        "_daylight" => (&raw const *env.crt_data.daylight) as usize,
+        "_dstbias" => (&raw const *env.crt_data.dstbias) as usize,
+        "_timezone" => (&raw const *env.crt_data.timezone) as usize,
+        "_tzname" => env.crt_data.tzname.as_ptr() as usize,
+        _ => return None,
+    };
+    Some(ptr as u64)
+}
+
+fn hle_target_addr_for(_env: &LinuxExecEnv, canonical_dll: &str, sym_name: &str) -> Option<u64> {
+    let addr: usize = match (canonical_dll, sym_name) {
+        ("kernel32.dll" | "kernelbase.dll", "GetModuleHandleA") => {
+            hle_get_module_handle_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetModuleHandleW") => {
+            hle_get_module_handle_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetModuleHandleExA") => {
+            hle_get_module_handle_ex_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetModuleHandleExW") => {
+            hle_get_module_handle_ex_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetModuleFileNameA") => {
+            hle_get_module_file_name_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetModuleFileNameW") => {
+            hle_get_module_file_name_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "LoadLibraryA") => {
+            hle_load_library_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "LoadLibraryW") => {
+            hle_load_library_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "LoadLibraryExA") => {
+            hle_load_library_ex_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "LoadLibraryExW") => {
+            hle_load_library_ex_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "FreeLibrary") => {
+            hle_free_library as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetProcAddress") => {
+            hle_get_proc_address as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetCommandLineA") => {
+            hle_get_command_line_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetCommandLineW") => {
+            hle_get_command_line_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetEnvironmentVariableA") => {
+            hle_get_environment_variable_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetEnvironmentVariableW") => {
+            hle_get_environment_variable_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetEnvironmentVariableA") => {
+            hle_set_environment_variable_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetEnvironmentVariableW") => {
+            hle_set_environment_variable_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetEnvironmentStringsW") => {
+            hle_get_environment_strings_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "FreeEnvironmentStringsW") => {
+            hle_free_environment_strings_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetEnvironmentStrings" | "GetEnvironmentStringsA") => {
+            hle_get_environment_strings_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "FreeEnvironmentStringsA") => {
+            hle_free_environment_strings_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetLastError")
+        | ("ntdll.dll", "RtlGetLastWin32Error") => hle_get_last_error as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "SetLastError")
+        | ("ntdll.dll", "RtlSetLastWin32Error") => hle_set_last_error as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "GetCurrentProcess") => {
+            hle_get_current_process as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetCurrentProcessId") => {
+            hle_get_current_process_id as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetCurrentThread") => {
+            hle_get_current_thread as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetCurrentThreadId") => {
+            hle_get_current_thread_id as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "ExitProcess") => {
+            hle_exit_process as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "TerminateProcess") => {
+            hle_terminate_process as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "ExitThread") => hle_exit_thread as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "CreateThread") => {
+            hle_create_thread as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "ResumeThread") => {
+            hle_resume_thread as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetThreadId") => {
+            hle_get_thread_id as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetExitCodeThread") => {
+            hle_get_exit_code_thread as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateEventW") => {
+            hle_create_event_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateEventA") => {
+            hle_create_event_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetEvent") => hle_set_event as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "ResetEvent") => hle_reset_event as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "CreateSemaphoreW") => {
+            hle_create_semaphore_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateSemaphoreExW") => {
+            hle_create_semaphore_ex_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "ReleaseSemaphore") => {
+            hle_release_semaphore as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateWaitableTimerExW") => {
+            hle_create_waitable_timer_ex_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateWaitableTimerW") => {
+            hle_create_waitable_timer_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetWaitableTimerEx") => {
+            hle_set_waitable_timer_ex as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetWaitableTimer") => {
+            hle_set_waitable_timer as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CancelWaitableTimer") => {
+            hle_cancel_waitable_timer as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "WaitForSingleObject" | "WaitForSingleObjectEx") => {
+            hle_wait_for_single_object as *const () as usize
+        }
+        (
+            "kernel32.dll" | "kernelbase.dll",
+            "WaitForMultipleObjects" | "WaitForMultipleObjectsEx",
+        ) => hle_wait_for_multiple_objects as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "InitializeSRWLock")
+        | ("ntdll.dll", "RtlInitializeSRWLock") => hle_initialize_srw_lock as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "AcquireSRWLockExclusive")
+        | ("ntdll.dll", "RtlAcquireSRWLockExclusive") => {
+            hle_acquire_srw_lock_exclusive as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "TryAcquireSRWLockExclusive")
+        | ("ntdll.dll", "RtlTryAcquireSRWLockExclusive") => {
+            hle_try_acquire_srw_lock_exclusive as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "ReleaseSRWLockExclusive")
+        | ("ntdll.dll", "RtlReleaseSRWLockExclusive") => {
+            hle_release_srw_lock_exclusive as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "AcquireSRWLockShared")
+        | ("ntdll.dll", "RtlAcquireSRWLockShared") => {
+            hle_acquire_srw_lock_shared as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "TryAcquireSRWLockShared")
+        | ("ntdll.dll", "RtlTryAcquireSRWLockShared") => {
+            hle_try_acquire_srw_lock_shared as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "ReleaseSRWLockShared")
+        | ("ntdll.dll", "RtlReleaseSRWLockShared") => {
+            hle_release_srw_lock_shared as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "InitializeConditionVariable")
+        | ("ntdll.dll", "RtlInitializeConditionVariable") => {
+            hle_initialize_condition_variable as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SleepConditionVariableSRW")
+        | ("ntdll.dll", "RtlSleepConditionVariableSRW") => {
+            hle_sleep_condition_variable_srw as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SleepConditionVariableCS") => {
+            hle_sleep_condition_variable_cs as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "WakeConditionVariable")
+        | ("ntdll.dll", "RtlWakeConditionVariable") => {
+            hle_wake_condition_variable as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "WakeAllConditionVariable")
+        | ("ntdll.dll", "RtlWakeAllConditionVariable") => {
+            hle_wake_all_condition_variable as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "WaitOnAddress") => {
+            hle_wait_on_address as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "WakeByAddressSingle") => {
+            hle_wake_by_address_single as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "WakeByAddressAll") => {
+            hle_wake_by_address_all as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "InitializeCriticalSection")
+        | ("ntdll.dll", "RtlInitializeCriticalSection") => hle_init_crit_sec as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "InitializeCriticalSectionAndSpinCount")
+        | ("ntdll.dll", "RtlInitializeCriticalSectionAndSpinCount") => {
+            hle_init_crit_sec_spin as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "InitializeCriticalSectionEx")
+        | ("ntdll.dll", "RtlInitializeCriticalSectionEx") => {
+            hle_init_crit_sec_ex as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "EnterCriticalSection")
+        | ("ntdll.dll", "RtlEnterCriticalSection") => hle_enter_crit_sec as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "TryEnterCriticalSection")
+        | ("ntdll.dll", "RtlTryEnterCriticalSection") => {
+            hle_try_enter_crit_sec as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "LeaveCriticalSection")
+        | ("ntdll.dll", "RtlLeaveCriticalSection") => hle_leave_crit_sec as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "DeleteCriticalSection")
+        | ("ntdll.dll", "RtlDeleteCriticalSection") => hle_delete_crit_sec as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "InitOnceInitialize") => {
+            hle_init_once_initialize as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "InitOnceBeginInitialize") => {
+            hle_init_once_begin_initialize as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "InitOnceComplete") => {
+            hle_init_once_complete as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "InitOnceExecuteOnce") => {
+            hle_init_once_execute_once as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "TlsAlloc") => hle_tls_alloc as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "TlsFree") => hle_tls_free as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "TlsGetValue") => {
+            hle_tls_get_value as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "TlsSetValue") => {
+            hle_tls_set_value as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "FlsAlloc") => hle_fls_alloc as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "FlsFree") => hle_fls_free as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "FlsGetValue") => {
+            hle_fls_get_value as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "FlsSetValue") => {
+            hle_fls_set_value as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetThreadDescription") => {
+            hle_set_thread_description as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetThreadDescription") => {
+            hle_get_thread_description as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "ConvertThreadToFiber") => {
+            hle_convert_thread_to_fiber as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "ConvertThreadToFiberEx") => {
+            hle_convert_thread_to_fiber_ex as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "ConvertFiberToThread") => {
+            hle_convert_fiber_to_thread as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateFiber") => {
+            hle_create_fiber as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateFiberEx") => {
+            hle_create_fiber_ex as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SwitchToFiber") => {
+            hle_switch_to_fiber as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "DeleteFiber") => {
+            hle_delete_fiber as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetCurrentFiber") => {
+            hle_get_current_fiber as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetFiberData") => {
+            hle_get_fiber_data as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "VirtualAlloc") => {
+            hle_virtual_alloc as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "VirtualAlloc2") => {
+            hle_virtual_alloc2 as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "VirtualProtect") => {
+            hle_virtual_protect as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "VirtualFree") => {
+            hle_virtual_free as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "VirtualQuery") => {
+            hle_virtual_query as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateFileMapping2") => {
+            hle_create_file_mapping2 as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateFileMappingW") => {
+            hle_create_file_mapping_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateFileMappingA") => {
+            hle_create_file_mapping_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "MapViewOfFile3") => {
+            hle_map_view_of_file3 as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "MapViewOfFile") => {
+            hle_map_view_of_file as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "UnmapViewOfFile") => {
+            hle_unmap_view_of_file as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "UnmapViewOfFile2") => {
+            hle_unmap_view_of_file2 as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetProcessHeap") => {
+            hle_get_process_heap as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "HeapCreate") => hle_heap_create as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "HeapDestroy") => {
+            hle_heap_destroy as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "HeapAlloc") | ("ntdll.dll", "RtlAllocateHeap") => {
+            hle_heap_alloc as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "HeapReAlloc") | ("ntdll.dll", "RtlReAllocateHeap") => {
+            hle_heap_realloc as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "HeapFree") | ("ntdll.dll", "RtlFreeHeap") => {
+            hle_heap_free as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "HeapSize") | ("ntdll.dll", "RtlSizeHeap") => {
+            hle_heap_size as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "HeapValidate") => {
+            hle_heap_validate as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "LocalAlloc" | "GlobalAlloc") => {
+            hle_local_alloc as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "LocalFree" | "GlobalFree") => {
+            hle_local_free as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "LocalReAlloc" | "GlobalReAlloc") => {
+            hle_local_realloc as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GlobalLock") => hle_global_lock as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "GlobalUnlock") => {
+            hle_global_unlock as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetStdHandle") => {
+            hle_get_std_handle as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetFileType") => {
+            hle_get_file_type as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetConsoleMode") => {
+            hle_get_console_mode as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetConsoleMode") => {
+            hle_set_console_mode as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "WriteConsoleA") => {
+            hle_write_console_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "WriteConsoleW") => {
+            hle_write_console_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateFileW") => {
+            hle_create_file_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateFileA") => {
+            hle_create_file_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "ReadFile") => hle_read_file as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "WriteFile") => hle_write_file as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "FlushFileBuffers") => {
+            hle_flush_file_buffers as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetFileSizeEx") => {
+            hle_get_file_size_ex as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetFileSize") => {
+            hle_get_file_size as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetFilePointerEx") => {
+            hle_set_file_pointer_ex as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetFilePointer") => {
+            hle_set_file_pointer as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CloseHandle") => {
+            hle_close_handle as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetFileAttributesW") => {
+            hle_get_file_attributes_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetFileAttributesA") => {
+            hle_get_file_attributes_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetFileAttributesExW") => {
+            hle_get_file_attributes_ex_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetFileAttributesExA") => {
+            hle_get_file_attributes_ex_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "FindFirstFileW") => {
+            hle_find_first_file_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "FindFirstFileA") => {
+            hle_find_first_file_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "FindFirstFileExW") => {
+            hle_find_first_file_ex_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "FindNextFileW") => {
+            hle_find_next_file_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "FindNextFileA") => {
+            hle_find_next_file_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "FindClose") => hle_find_close as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "GetCurrentDirectoryW") => {
+            hle_get_current_directory_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetCurrentDirectoryA") => {
+            hle_get_current_directory_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetCurrentDirectoryW") => {
+            hle_set_current_directory_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetCurrentDirectoryA") => {
+            hle_set_current_directory_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetFullPathNameW") => {
+            hle_get_full_path_name_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetFullPathNameA") => {
+            hle_get_full_path_name_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetTempPathW") => {
+            hle_get_temp_path_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetTempPathA") => {
+            hle_get_temp_path_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "DeleteFileW") => {
+            hle_delete_file_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "DeleteFileA") => {
+            hle_delete_file_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateDirectoryW") => {
+            hle_create_directory_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateDirectoryA") => {
+            hle_create_directory_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "QueryPerformanceCounter") => {
+            hle_query_performance_counter as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "QueryPerformanceFrequency") => {
+            hle_query_performance_frequency as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetTickCount64") => {
+            hle_get_tick_count64 as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetTickCount") => {
+            hle_get_tick_count as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "Sleep") => hle_sleep as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "SleepEx") => hle_sleep_ex as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "SwitchToThread") => {
+            hle_switch_to_thread as *const () as usize
+        }
+        (
+            "kernel32.dll" | "kernelbase.dll",
+            "GetSystemTimeAsFileTime" | "GetSystemTimePreciseAsFileTime",
+        ) => hle_get_system_time_as_file_time as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "GetSystemInfo" | "GetNativeSystemInfo") => {
+            hle_get_system_info as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetLogicalProcessorInformationEx") => {
+            hle_get_logical_processor_info_ex as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetCurrentProcessorNumberEx") => {
+            hle_get_current_processor_number_ex as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "IsProcessorFeaturePresent") => {
+            hle_is_processor_feature_present as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetVersionExW") => {
+            hle_get_version_ex_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetVersionExA") => {
+            hle_get_version_ex_a as *const () as usize
+        }
+        ("ntdll.dll", "RtlGetVersion") => hle_rtl_get_version as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "FlushInstructionCache") => {
+            hle_flush_instruction_cache as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "IsDebuggerPresent") => {
+            hle_is_debugger_present as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CheckRemoteDebuggerPresent") => {
+            hle_check_remote_debugger_present as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "OutputDebugStringA") => {
+            hle_output_debug_string_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "OutputDebugStringW") => {
+            hle_output_debug_string_w as *const () as usize
+        }
+        (
+            "kernel32.dll" | "kernelbase.dll" | "ntdll.dll",
+            "EncodePointer" | "EncodeSystemPointer" | "RtlEncodePointer",
+        ) => hle_encode_pointer as *const () as usize,
+        (
+            "kernel32.dll" | "kernelbase.dll" | "ntdll.dll",
+            "DecodePointer" | "DecodeSystemPointer" | "RtlDecodePointer",
+        ) => hle_decode_pointer as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "MultiByteToWideChar") => {
+            hle_multi_byte_to_wide_char as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "WideCharToMultiByte") => {
+            hle_wide_char_to_multi_byte as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetACP") => hle_get_acp as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "GetOEMCP") => hle_get_oemcp as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "IsValidCodePage") => {
+            hle_is_valid_code_page as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetCPInfo") => hle_get_cp_info as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "IsValidLocaleName") => {
+            hle_is_valid_locale_name as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll" | "ntdll.dll", "RtlLookupFunctionEntry") => {
+            hle_rtl_lookup_function_entry as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "AddVectoredExceptionHandler")
+        | ("ntdll.dll", "RtlAddVectoredExceptionHandler") => {
+            hle_add_vectored_exception_handler as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "RemoveVectoredExceptionHandler")
+        | ("ntdll.dll", "RtlRemoveVectoredExceptionHandler") => {
+            hle_remove_vectored_exception_handler as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetUnhandledExceptionFilter") => {
+            hle_set_unhandled_exception_filter as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "RaiseException") => {
+            hle_raise_exception as *const () as usize
+        }
+        (
+            "kernel32.dll" | "kernelbase.dll" | "ntdll.dll",
+            "__chkstk" | "_chkstk" | "___chkstk_ms",
+        ) => chkstk_stub_addr() as usize,
+        (
+            "kernel32.dll" | "kernelbase.dll" | "ntdll.dll",
+            "__C_specific_handler"
+            | "RtlUnwindEx"
+            | "RtlCaptureContext"
+            | "RtlRestoreContext"
+            | "RtlVirtualUnwind",
+        ) => hle_crt_ret_zero as *const () as usize,
+        // USER32 & GDI32
+        ("user32.dll", "RegisterClassExW" | "RegisterClassW") => {
+            hle_register_class_ex_w as *const () as usize
+        }
+        ("user32.dll", "RegisterClassExA" | "RegisterClassA") => {
+            hle_register_class_ex_a as *const () as usize
+        }
+        ("user32.dll", "UnregisterClassW") => hle_unregister_class_w as *const () as usize,
+        ("user32.dll", "UnregisterClassA") => hle_unregister_class_a as *const () as usize,
+        ("user32.dll", "CreateWindowExW") => hle_create_window_ex_w as *const () as usize,
+        ("user32.dll", "CreateWindowExA") => hle_create_window_ex_a as *const () as usize,
+        ("user32.dll", "DestroyWindow") => hle_destroy_window as *const () as usize,
+        ("user32.dll", "IsWindow") => hle_is_window as *const () as usize,
+        ("user32.dll", "ShowWindow") => hle_show_window as *const () as usize,
+        ("user32.dll", "UpdateWindow") => hle_update_window as *const () as usize,
+        ("user32.dll", "SetWindowTextW") => hle_set_window_text_w as *const () as usize,
+        ("user32.dll", "SetWindowTextA") => hle_set_window_text_a as *const () as usize,
+        ("user32.dll", "PeekMessageW") => hle_peek_message_w as *const () as usize,
+        ("user32.dll", "PeekMessageA") => hle_peek_message_a as *const () as usize,
+        ("user32.dll", "GetMessageW") => hle_get_message_w as *const () as usize,
+        ("user32.dll", "GetMessageA") => hle_get_message_a as *const () as usize,
+        ("user32.dll", "TranslateMessage") => hle_translate_message as *const () as usize,
+        ("user32.dll", "DispatchMessageW") => hle_dispatch_message_w as *const () as usize,
+        ("user32.dll", "DispatchMessageA") => hle_dispatch_message_a as *const () as usize,
+        ("user32.dll", "DefWindowProcW") => hle_def_window_proc_w as *const () as usize,
+        ("user32.dll", "DefWindowProcA") => hle_def_window_proc_a as *const () as usize,
+        ("user32.dll", "PostQuitMessage") => hle_post_quit_message as *const () as usize,
+        ("user32.dll", "PostMessageW" | "PostMessageA") => hle_post_message_w as *const () as usize,
+        ("user32.dll", "SendMessageW" | "SendMessageA") => hle_send_message_w as *const () as usize,
+        ("user32.dll", "GetClientRect") => hle_get_client_rect as *const () as usize,
+        ("user32.dll", "GetWindowRect") => hle_get_window_rect as *const () as usize,
+        ("user32.dll", "AdjustWindowRect") => hle_adjust_window_rect as *const () as usize,
+        ("user32.dll", "AdjustWindowRectEx") => hle_adjust_window_rect_ex as *const () as usize,
+        ("user32.dll", "SetWindowPos") => hle_set_window_pos as *const () as usize,
+        ("user32.dll", "MoveWindow") => hle_move_window as *const () as usize,
+        ("user32.dll", "GetAsyncKeyState") => hle_get_async_key_state as *const () as usize,
+        ("user32.dll", "GetKeyState") => hle_get_key_state as *const () as usize,
+        ("user32.dll", "GetCursorPos") => hle_get_cursor_pos as *const () as usize,
+        ("user32.dll", "ScreenToClient") => hle_screen_to_client as *const () as usize,
+        ("user32.dll", "SetCursor") => hle_set_cursor as *const () as usize,
+        ("user32.dll", "LoadCursorW" | "LoadCursorA") => hle_load_cursor_w as *const () as usize,
+        ("user32.dll", "LoadIconW" | "LoadIconA") => hle_load_icon_w as *const () as usize,
+        ("user32.dll", "ShowCursor") => hle_show_cursor as *const () as usize,
+        ("user32.dll", "SetProcessDPIAware") => hle_set_process_dpi_aware as *const () as usize,
+        ("user32.dll", "SetProcessDpiAwarenessContext") => {
+            hle_set_process_dpi_awareness_context as *const () as usize
+        }
+        ("user32.dll", "GetDpiForWindow") => hle_get_dpi_for_window as *const () as usize,
+        ("user32.dll", "GetSystemMetrics") => hle_get_system_metrics as *const () as usize,
+        ("user32.dll", "GetDC") => hle_get_dc as *const () as usize,
+        ("user32.dll", "ReleaseDC") => hle_release_dc as *const () as usize,
+        ("user32.dll", "BeginPaint") => hle_begin_paint as *const () as usize,
+        ("user32.dll", "EndPaint") => hle_end_paint as *const () as usize,
+        ("gdi32.dll", "GetStockObject") => hle_get_stock_object as *const () as usize,
+        ("gdi32.dll", "CreateSolidBrush") => hle_create_solid_brush as *const () as usize,
+        ("gdi32.dll", "DeleteObject") => hle_delete_object as *const () as usize,
+        ("gdi32.dll", "SelectObject") => hle_select_object as *const () as usize,
+        ("gdi32.dll", "GetDeviceCaps") => hle_get_device_caps as *const () as usize,
+        // BCrypt / Input / DX / Audio / DirectStorage
+        ("bcrypt.dll", "BCryptGenRandom") => hle_bcrypt_gen_random as *const () as usize,
+        ("bcryptprimitives.dll", "ProcessPrng") => hle_process_prng as *const () as usize,
+        ("xinput1_4.dll" | "xinput1_3.dll" | "xinput9_1_0.dll", "XInputGetState") => {
+            hle_xinput_get_state as *const () as usize
+        }
+        ("xinput1_4.dll" | "xinput1_3.dll" | "xinput9_1_0.dll", "XInputSetState") => {
+            hle_xinput_set_state as *const () as usize
+        }
+        ("xinput1_4.dll" | "xinput1_3.dll" | "xinput9_1_0.dll", "XInputGetCapabilities") => {
+            hle_xinput_get_capabilities as *const () as usize
+        }
+        ("dxgi.dll", "CreateDXGIFactory" | "CreateDXGIFactory1") => {
+            hle_create_dxgi_factory as *const () as usize
+        }
+        ("dxgi.dll", "CreateDXGIFactory2") => hle_create_dxgi_factory2 as *const () as usize,
+        (
+            "d3d12.dll" | "d3d12_x.dll" | "d3d12_xs.dll",
+            "D3D12CreateDevice" | "D3D12CreateDeviceX",
+        ) => hle_d3d12_create_device as *const () as usize,
+        ("d3d12.dll" | "d3d12_x.dll" | "d3d12_xs.dll", "D3D12XboxCreateDevice") => {
+            hle_d3d12_xbox_create_device as *const () as usize
+        }
+        ("d3d12.dll" | "d3d12_x.dll" | "d3d12_xs.dll", "D3D12SerializeRootSignature") => {
+            hle_d3d12_serialize_root_signature as *const () as usize
+        }
+        ("d3d12.dll" | "d3d12_x.dll" | "d3d12_xs.dll", "D3D12SerializeVersionedRootSignature") => {
+            hle_d3d12_serialize_versioned_root_signature as *const () as usize
+        }
+        (
+            "d3d12.dll" | "d3d12_x.dll" | "d3d12_xs.dll",
+            "D3D12GetDebugInterface" | "D3D12EnableExperimentalFeatures",
+        ) => hle_crt_ret_zero as *const () as usize,
+        ("xaudio2_9.dll" | "xaudio2_9redist.dll", "XAudio2Create") => {
+            hle_xaudio2_create as *const () as usize
+        }
+        ("gameinput.dll", "GameInputCreate") => hle_gameinput_create as *const () as usize,
+        (
+            "dstorage.dll" | "dstoragecore.dll" | "dstorage_x.dll" | "dstorage_xs.dll",
+            "DStorageGetFactory",
+        ) => hle_dstorage_get_factory as *const () as usize,
+        (
+            "dstorage.dll" | "dstoragecore.dll" | "dstorage_x.dll" | "dstorage_xs.dll",
+            "DStorageSetConfiguration" | "DStorageSetConfiguration1",
+        ) => hle_dstorage_set_configuration as *const () as usize,
+        (
+            "dstorage.dll" | "dstoragecore.dll" | "dstorage_x.dll" | "dstorage_xs.dll",
+            "DStorageCreateCompressionCodec",
+        ) => hle_dstorage_create_compression_codec as *const () as usize,
+        // Winsock2
+        ("ws2_32.dll" | "wsock32.dll", "WSAStartup") => hle_ws2_startup as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "WSACleanup") => hle_ws2_cleanup as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "WSAGetLastError") => {
+            hle_ws2_get_last_error as *const () as usize
+        }
+        ("ws2_32.dll" | "wsock32.dll", "WSASetLastError") => {
+            hle_ws2_set_last_error as *const () as usize
+        }
+        ("ws2_32.dll" | "wsock32.dll", "socket") => hle_ws2_socket as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "closesocket") => hle_ws2_closesocket as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "bind") => hle_ws2_bind as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "connect") => hle_ws2_connect as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "listen") => hle_ws2_listen as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "accept") => hle_ws2_accept as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "getsockname") => hle_ws2_getsockname as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "ioctlsocket") => hle_ws2_ioctlsocket as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "select") => hle_ws2_select as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "send") => hle_ws2_send as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "recv") => hle_ws2_recv as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "sendto") => hle_ws2_sendto as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "recvfrom") => hle_ws2_recvfrom as *const () as usize,
+        // CRT
+        ("msvcrt.dll" | "ucrtbase.dll", "exit") => hle_crt_exit as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_exit" | "_Exit") => {
+            hle_crt_underscore_exit as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "abort" | "terminate") => {
+            hle_crt_abort as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "_amsg_exit") => hle_crt_amsg_exit as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_onexit") => hle_crt_onexit as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "atexit" | "_crt_atexit" | "_crt_at_quick_exit") => {
+            hle_crt_atexit as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "_cexit" | "_c_exit") => {
+            hle_crt_cexit as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "_register_onexit_function") => {
+            hle_crt_register_onexit as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "_initialize_onexit_table") => {
+            hle_crt_init_onexit_table as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "_execute_onexit_table") => {
+            hle_crt_execute_onexit_table as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "__getmainargs") => {
+            hle_crt_getmainargs as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "__wgetmainargs") => {
+            hle_crt_wgetmainargs as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "_initterm") => hle_crt_initterm as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_initterm_e") => hle_crt_initterm_e as *const () as usize,
+        (
+            "msvcrt.dll" | "ucrtbase.dll",
+            "__setusermatherr"
+            | "_set_app_type"
+            | "__set_app_type"
+            | "_set_invalid_parameter_handler"
+            | "_set_new_mode",
+        ) => hle_crt_noop_void as *const () as usize,
+        (
+            "msvcrt.dll" | "ucrtbase.dll",
+            "_configure_narrow_argv"
+            | "_configure_wide_argv"
+            | "_initialize_narrow_environment"
+            | "_initialize_wide_environment"
+            | "_seh_filter_exe",
+        ) => hle_crt_ret_zero as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "__p___argc") => hle_crt_p_argc as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "__p___argv") => hle_crt_p_argv as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "__p___wargv") => hle_crt_p_wargv as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "__p__commode") => hle_crt_p_commode as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "__p__fmode") => hle_crt_p_fmode as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "__p__acmdln") => hle_crt_p_acmdln as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "__p__wcmdln") => hle_crt_p_wcmdln as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_get_initial_narrow_environment") => {
+            hle_crt_initial_narrow_env as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "_get_initial_wide_environment") => {
+            hle_crt_initial_wide_env as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "__acrt_iob_func") => {
+            hle_crt_acrt_iob_func as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "_errno") => hle_crt_errno as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "__doserrno") => hle_crt_doserrno as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "signal") => hle_crt_signal as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "malloc") => hle_crt_malloc as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "calloc") => hle_crt_calloc as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "realloc") => hle_crt_realloc as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "free" | "_aligned_free") => {
+            hle_crt_free as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "_aligned_malloc") => {
+            hle_crt_aligned_malloc as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll" | "vcruntime140.dll", "memcpy" | "memmove") => {
+            hle_crt_memcpy as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll" | "vcruntime140.dll", "memset") => {
+            hle_crt_memset as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll" | "vcruntime140.dll", "memcmp") => {
+            hle_crt_memcmp as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "strlen") => hle_crt_strlen as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "strnlen") => hle_crt_strnlen as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "strcmp") => hle_crt_strcmp as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "strncmp") => hle_crt_strncmp as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_stricmp" | "stricmp") => {
+            hle_crt_stricmp as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "wcslen") => hle_crt_wcslen as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "wcscmp") => hle_crt_wcscmp as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "rand") => hle_crt_rand as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "srand") => hle_crt_srand as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "puts") => hle_crt_puts as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "putchar") => hle_crt_putchar as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "fflush" | "_flushall") => {
+            hle_crt_fflush as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "ceil") => hle_crt_ceil as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "ceilf") => hle_crt_ceilf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "floor") => hle_crt_floor as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "floorf") => hle_crt_floorf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "sqrt") => hle_crt_sqrt as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "sqrtf") => hle_crt_sqrtf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "sin") => hle_crt_sin as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "sinf") => hle_crt_sinf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "cos") => hle_crt_cos as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "cosf") => hle_crt_cosf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "tan") => hle_crt_tan as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "tanf") => hle_crt_tanf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "atan2") => hle_crt_atan2 as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "atan2f") => hle_crt_atan2f as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "pow") => hle_crt_pow as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "powf") => hle_crt_powf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "exp") => hle_crt_exp as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "expf") => hle_crt_expf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "log") => hle_crt_log as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "logf") => hle_crt_logf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "fabs") => hle_crt_fabs as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "fabsf") => hle_crt_fabsf as *const () as usize,
+        (
+            "msvcrt.dll" | "ucrtbase.dll" | "vcruntime140.dll",
+            "__C_specific_handler" | "_purecall",
+        ) => hle_crt_ret_zero as *const () as usize,
+        (
+            "msvcrt.dll" | "ucrtbase.dll" | "vcruntime140.dll",
+            "__chkstk" | "_chkstk" | "___chkstk_ms",
+        ) => chkstk_stub_addr() as usize,
+        // Advapi32 / Ole32 / Combase / Shell32
+        ("advapi32.dll", "RegOpenKeyExW" | "RegOpenKeyExA") => {
+            hle_advapi_reg_open_not_found as *const () as usize
+        }
+        ("advapi32.dll", "RegQueryValueExW" | "RegQueryValueExA") => {
+            hle_advapi_reg_query_not_found as *const () as usize
+        }
+        ("advapi32.dll", "RegCloseKey") => hle_advapi_reg_close as *const () as usize,
+        ("ole32.dll" | "combase.dll", "CoInitializeEx") => hle_ole_co_init_ex as *const () as usize,
+        ("ole32.dll" | "combase.dll", "CoInitialize") => hle_ole_co_init as *const () as usize,
+        ("ole32.dll" | "combase.dll", "CoUninitialize") => hle_ole_co_uninit as *const () as usize,
+        ("ole32.dll" | "combase.dll", "CoTaskMemAlloc") => {
+            hle_ole_co_task_mem_alloc as *const () as usize
+        }
+        ("ole32.dll" | "combase.dll", "CoTaskMemFree") => {
+            hle_ole_co_task_mem_free as *const () as usize
+        }
+        ("shell32.dll", "CommandLineToArgvW") => {
+            hle_shell_command_line_to_argv_w as *const () as usize
+        }
+        _ => return None,
+    };
+    Some(addr as u64)
+}
+
+const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
+    ("kernel32.dll", "GetModuleHandleA"),
+    ("kernel32.dll", "GetModuleHandleW"),
+    ("kernel32.dll", "GetModuleHandleExA"),
+    ("kernel32.dll", "GetModuleHandleExW"),
+    ("kernel32.dll", "GetModuleFileNameA"),
+    ("kernel32.dll", "GetModuleFileNameW"),
+    ("kernel32.dll", "LoadLibraryA"),
+    ("kernel32.dll", "LoadLibraryW"),
+    ("kernel32.dll", "LoadLibraryExA"),
+    ("kernel32.dll", "LoadLibraryExW"),
+    ("kernel32.dll", "FreeLibrary"),
+    ("kernel32.dll", "GetProcAddress"),
+    ("kernel32.dll", "GetCommandLineA"),
+    ("kernel32.dll", "GetCommandLineW"),
+    ("kernel32.dll", "GetCurrentThreadId"),
+    ("kernel32.dll", "CreateThread"),
+    ("kernel32.dll", "ExitThread"),
+    ("kernel32.dll", "ExitProcess"),
+    ("kernel32.dll", "TerminateProcess"),
+    ("kernel32.dll", "GetProcessHeap"),
+    ("kernel32.dll", "HeapAlloc"),
+    ("kernel32.dll", "HeapReAlloc"),
+    ("kernel32.dll", "HeapFree"),
+    ("kernel32.dll", "HeapSize"),
+    ("kernel32.dll", "VirtualAlloc"),
+    ("kernel32.dll", "VirtualAlloc2"),
+    ("kernel32.dll", "VirtualFree"),
+    ("kernel32.dll", "VirtualProtect"),
+    ("kernel32.dll", "VirtualQuery"),
+    ("kernel32.dll", "QueryPerformanceCounter"),
+    ("kernel32.dll", "QueryPerformanceFrequency"),
+    ("kernel32.dll", "GetTickCount64"),
+    ("kernel32.dll", "Sleep"),
+    ("kernel32.dll", "RtlLookupFunctionEntry"),
+    ("user32.dll", "RegisterClassExW"),
+    ("user32.dll", "CreateWindowExW"),
+    ("user32.dll", "ShowWindow"),
+    ("user32.dll", "PeekMessageW"),
+    ("user32.dll", "DispatchMessageW"),
+    ("user32.dll", "GetClientRect"),
+    ("user32.dll", "GetAsyncKeyState"),
+    ("ntdll.dll", "RtlLookupFunctionEntry"),
+    ("bcrypt.dll", "BCryptGenRandom"),
+    ("xinput1_4.dll", "XInputGetState"),
+    ("dxgi.dll", "CreateDXGIFactory"),
+    ("dxgi.dll", "CreateDXGIFactory1"),
+    ("dxgi.dll", "CreateDXGIFactory2"),
+    ("d3d12.dll", "D3D12CreateDevice"),
+    ("d3d12_x.dll", "D3D12XboxCreateDevice"),
+    ("dstorage.dll", "DStorageGetFactory"),
+    ("xaudio2_9.dll", "XAudio2Create"),
+    ("gameinput.dll", "GameInputCreate"),
+];
+
+fn count_linux_wx_violations(mapped: &MappedPe64Image, arena: &ExecutableThunkArena) -> u64 {
+    let mut violations = 0u64;
+    if !mapped.is_wx_finalized() || !arena.is_finalized() {
+        violations += 1;
+    }
+    let ranges = [
+        (mapped.base_addr(), mapped.aligned_size()),
+        (arena.base_addr(), PAGE_SIZE),
+    ];
+    if let Ok(rwx) = count_rwx_mappings_in_proc_maps(&ranges) {
+        violations += rwx;
+    } else {
+        violations += 1;
+    }
+    for sec in mapped.section_protections() {
+        if sec.protection == PageProtection::ExecuteRead && sec.mapped_bytes == 0 {
+            violations += 1;
+        }
+    }
+    violations
+}
+
+struct CrtDataInit<'a> {
+    cmdline_a: &'a [u8],
+    cmdline_w: &'a [u16],
+    exe_cstr: &'a [u8],
+    exe_wstr: &'a [u16],
+    argc: i32,
+    argv_ptrs: &'a [usize],
+    argv_w_ptrs: &'a [usize],
+    env_ptrs_a: &'a [usize],
+    env_ptrs_w: &'a [usize],
+}
+
+fn build_crt_data(init: &CrtDataInit<'_>) -> CrtDataExports {
+    let tz_std = Pin::new(b"UTC\0".to_vec().into_boxed_slice());
+    let tz_dst = Pin::new(b"UTC\0".to_vec().into_boxed_slice());
+    let tzname = Box::new([tz_std.as_ptr(), tz_dst.as_ptr()]);
+    CrtDataExports {
+        commode: Box::new(0),
+        fmode: Box::new(0),
+        acmdln: Box::new(init.cmdline_a.as_ptr()),
+        wcmdln: Box::new(init.cmdline_w.as_ptr()),
+        argc: Box::new(init.argc),
+        argv: Box::new(init.argv_ptrs.as_ptr().cast::<*const u8>()),
+        wargv: Box::new(init.argv_w_ptrs.as_ptr().cast::<*const u16>()),
+        pgmptr: Box::new(init.exe_cstr.as_ptr()),
+        wpgmptr: Box::new(init.exe_wstr.as_ptr()),
+        environ: Box::new(init.env_ptrs_a.as_ptr().cast::<*const u8>()),
+        wenviron: Box::new(init.env_ptrs_w.as_ptr().cast::<*const u16>()),
+        iob: Box::new([0u8; 512]),
+        daylight: Box::new(0),
+        dstbias: Box::new(0),
+        timezone: Box::new(0),
+        _tz_std: tz_std,
+        _tz_dst: tz_dst,
+        tzname,
+        errno_val: Box::new(0),
+        doserrno_val: Box::new(0),
+    }
+}
+
+pub(super) fn run_native_linux64(
+    pe_bytes: &[u8],
+    mut inspection: ExternalPe64Inspection,
+    guest_exe_path: &str,
+    config: &ExternalExecConfig,
+) -> Result<ExternalExecReport, AlError> {
+    if config.host_dx_passthrough {
+        return Err(AlError::new(
+            ErrorKind::Unsupported,
+            "runtime::external_exec",
+            "--host-dx passthrough requires Windows x86_64 host (use AnotherLayer Vulkan 1.4 translation on Linux)",
+        ));
+    }
+
+    let _serial = EXEC_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let wall_start = Instant::now();
+
+    let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+        format!("al-run-exec-{}", inspection.binary_name),
+        "AnotherLayer",
+        build_info().crate_version,
+        detect_host_cpu_features(),
+        false,
+        if config.live_gpu {
+            RunKind::LiveHardware
+        } else {
+            RunKind::SyntheticUnitHarness
+        },
+    ));
+
+    let (caps, budget, vk_dev, vk_api_version, vk_vendor_id, vk_device_id) = if config.live_gpu {
+        let dev = VulkanDevice::new_best_hardware_wsi(Some(&recorder))?;
+        let info = dev.adapter_info();
+        let ver = info.api_version_string();
+        let (vid, did) = (info.vendor_id, info.device_id);
+        let caps = dev.capabilities().clone();
+        let budget = dev.query_memory_budget()?;
+        (caps, budget, Some(dev), ver, vid, did)
+    } else {
+        let sim = SimulatedRhiDevice::vulkan_baseline(
+            "AnotherLayer Simulated Vulkan 1.4",
+            8 * 1024 * 1024 * 1024,
+        );
+        (
+            sim.capabilities().clone(),
+            sim.query_memory_budget()?,
+            None,
+            "1.4.0".to_owned(),
+            0x10DE,
+            0x0000,
+        )
+    };
+
+    let gpu_device_name = caps.device_name.clone();
+    let vk_luid_hex: String = caps
+        .adapter_luid
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let vk_budget_bytes = budget.budget_bytes;
+
+    let uniq = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let next_handle = Arc::new(AtomicU64::new(0x5000_0000));
+    let threading = Arc::new(ThreadingRuntime::new(Arc::clone(&next_handle)));
+    let vfs = Arc::new(VfsRouter::new(Arc::new(AtomicU64::new(0x6000_0000))));
+    if let Some(exe_dir) = Path::new(guest_exe_path).parent() {
+        if exe_dir.is_dir() {
+            let _ = vfs.mount_root("T:\\", exe_dir);
+        }
+    }
+    let cache_dir = std::env::temp_dir().join(format!("al_ext_exec_linux_alsc_{uniq}"));
+    let shader_cache = Arc::new(LocalShaderCache::new(&cache_dir)?);
+    let d3d12_com = D3D12ComBridge::new(
+        caps,
+        budget,
+        vk_dev,
+        Some(Arc::clone(&threading)),
+        recorder.clone(),
+    )?;
+    d3d12_com.attach_shader_cache(shader_cache);
+    let dstorage_com = DStorageComBridge::new(
+        Arc::clone(&vfs),
+        Some(Arc::clone(&threading)),
+        Some(Arc::clone(&d3d12_com)),
+        recorder.clone(),
+    );
+    if config.capture_present_png.is_some() {
+        let min_p = config.max_present_frames.unwrap_or(1).max(1);
+        d3d12_com.set_capture_presents_from(Some(min_p));
+    }
+    if let Some(max_f) = config.max_present_frames {
+        d3d12_com.set_auto_close_after_presents(Some(max_f.max(1)));
+    }
+
+    let input_runtime = Arc::new(InputRuntime::new());
+    let audio_input_com = AudioInputComBridge::new(recorder.clone(), Arc::clone(&input_runtime));
+
+    // 1. Parse + map PE64 via `mmap` with strict W^X, `.reloc`, `.tls`, and AMD-ISA rewrite
+    let pe = Pe64Image::parse(pe_bytes)?;
+    let mut mapped = MappedPe64Image::map_from_pe(pe_bytes, &pe, Some(&recorder))?;
+    let actual_base = mapped.base_addr();
+    let reloc_table = parse_base_relocations(pe_bytes, &pe)?;
+    let reloc_report = {
+        let slice = mapped.as_mut_slice()?;
+        apply_base_relocations(
+            slice,
+            &reloc_table,
+            pe.optional.image_base,
+            actual_base,
+            Some(&recorder),
+        )?
+    };
+
+    let tls_plan = parse_static_tls(pe_bytes, &pe, Some(&recorder))?;
+    let (tls_template, tls_callback_vas) = if let Some(plan) = tls_plan {
+        let cb_vas: Vec<u64> = plan
+            .callback_rvas
+            .iter()
+            .map(|&rva| actual_base.wrapping_add(u64::from(rva)))
+            .collect();
+        let tmpl = GuestStaticTlsTemplate::from_plan(&plan, 0);
+        TlsSlotManager::new(plan, 0).install_index_in_image(mapped.as_mut_slice()?)?;
+        (Some(tmpl), cb_vas)
+    } else {
+        (None, Vec::new())
+    };
+
+    let pdata_scan = scan_pdata_amd_isa(pe_bytes, &pe, Some(&recorder))?;
+    let trampoline_cursor = find_exec_slack_rva(&pe, mapped.as_slice());
+    let isa_rewrite_plan = {
+        let slice = mapped.as_mut_slice()?;
+        rewrite_amd_isa_in_mapped_image(slice, &pdata_scan, trampoline_cursor, Some(&recorder))?
+    };
+
+    // 2. Register .pdata SEH entries + create PEB (`gs:[0x60]`)
+    let sys_services = Arc::new(SysServicesRuntime::new(
+        Arc::clone(&next_handle),
+        Arc::clone(&threading),
+    ));
+    sys_services.register_unwind_table(
+        actual_base,
+        u64::from(pe.optional.size_of_image),
+        pdata_scan.runtime_functions.clone(),
+    );
+    let seh_table =
+        SehUnwindTable::register(actual_base, &pdata_scan.runtime_functions, Some(&recorder))?;
+
+    let cmdline_str = format_guest_cmdline(guest_exe_path, &config.guest_args);
+    let peb = GuestPeb::new(
+        actual_base,
+        guest_exe_path,
+        &cmdline_str,
+        PROCESS_HEAP_HANDLE,
+    );
+
+    let mut cmdline_a_vec = cmdline_str.as_bytes().to_vec();
+    cmdline_a_vec.push(0);
+    let cmdline_a = Pin::new(cmdline_a_vec.into_boxed_slice());
+    let cmdline_w = Pin::new(to_wide_z(&cmdline_str).into_boxed_slice());
+
+    let mut exe_c = guest_exe_path.as_bytes().to_vec();
+    exe_c.push(0);
+    let exe_w = Pin::new(to_wide_z(guest_exe_path).into_boxed_slice());
+
+    let mut argv_cstrs = Vec::with_capacity(1 + config.guest_args.len());
+    let mut argv_wstrs = Vec::with_capacity(1 + config.guest_args.len());
+    argv_cstrs.push(Pin::new(exe_c.into_boxed_slice()));
+    argv_wstrs.push(Pin::new(to_wide_z(guest_exe_path).into_boxed_slice()));
+    for a in &config.guest_args {
+        let mut v = a.as_bytes().to_vec();
+        v.push(0);
+        argv_cstrs.push(Pin::new(v.into_boxed_slice()));
+        argv_wstrs.push(Pin::new(to_wide_z(a).into_boxed_slice()));
+    }
+    let mut ptrs_a: Vec<usize> = argv_cstrs.iter().map(|s| s.as_ptr() as usize).collect();
+    ptrs_a.push(0);
+    let argv_ptrs = Pin::new(ptrs_a.into_boxed_slice());
+    let mut ptrs_w: Vec<usize> = argv_wstrs.iter().map(|s| s.as_ptr() as usize).collect();
+    ptrs_w.push(0);
+    let argv_w_ptrs = Pin::new(ptrs_w.into_boxed_slice());
+
+    let env_entries = ["PATH=C:\\Windows\\System32".to_owned()];
+    let mut env_cstrs = Vec::with_capacity(env_entries.len());
+    let mut env_wstrs = Vec::with_capacity(env_entries.len());
+    let mut block_a = Vec::new();
+    let mut block_w = Vec::new();
+    for entry in &env_entries {
+        let mut ea = entry.as_bytes().to_vec();
+        ea.push(0);
+        block_a.extend_from_slice(&ea);
+        env_cstrs.push(Pin::new(ea.into_boxed_slice()));
+        let ew = to_wide_z(entry);
+        block_w.extend_from_slice(&ew);
+        env_wstrs.push(Pin::new(ew.into_boxed_slice()));
+    }
+    block_a.push(0);
+    block_w.push(0);
+    let mut e_ptrs_a: Vec<usize> = env_cstrs.iter().map(|s| s.as_ptr() as usize).collect();
+    e_ptrs_a.push(0);
+    let env_ptrs_a = Pin::new(e_ptrs_a.into_boxed_slice());
+    let mut e_ptrs_w: Vec<usize> = env_wstrs.iter().map(|s| s.as_ptr() as usize).collect();
+    e_ptrs_w.push(0);
+    let env_ptrs_w = Pin::new(e_ptrs_w.into_boxed_slice());
+
+    let crt_data = build_crt_data(&CrtDataInit {
+        cmdline_a: &cmdline_a,
+        cmdline_w: &cmdline_w,
+        exe_cstr: &argv_cstrs[0],
+        exe_wstr: &exe_w,
+        argc: argv_cstrs.len() as i32,
+        argv_ptrs: &argv_ptrs,
+        argv_w_ptrs: &argv_w_ptrs,
+        env_ptrs_a: &env_ptrs_a,
+        env_ptrs_w: &env_ptrs_w,
+    });
+
+    let mut synthetic_hmods = BTreeMap::new();
+    let mut hmod_to_canonical = BTreeMap::new();
+    let mut next_syn = HLE_SYNTHETIC_HMOD_BASE;
+    for dll in [
+        "kernel32.dll",
+        "kernelbase.dll",
+        "ntdll.dll",
+        "user32.dll",
+        "gdi32.dll",
+        "msvcrt.dll",
+        "ucrtbase.dll",
+        "vcruntime140.dll",
+        "bcrypt.dll",
+        "bcryptprimitives.dll",
+        "ws2_32.dll",
+        "wsock32.dll",
+        "advapi32.dll",
+        "ole32.dll",
+        "combase.dll",
+        "shell32.dll",
+        "d3d12.dll",
+        "d3d12_x.dll",
+        "d3d12_xs.dll",
+        "dxgi.dll",
+        "dstorage.dll",
+        "dstoragecore.dll",
+        "dstorage_x.dll",
+        "dstorage_xs.dll",
+        "xinput1_4.dll",
+        "xinput1_3.dll",
+        "xinput9_1_0.dll",
+        "xaudio2_9.dll",
+        "xaudio2_9redist.dll",
+        "gameinput.dll",
+    ] {
+        let h = next_syn;
+        next_syn += 0x10000;
+        synthetic_hmods.insert(dll.to_owned(), h);
+        hmod_to_canonical.insert(h, dll.to_owned());
+    }
+
+    let guest_sections = mapped
+        .section_protections()
+        .iter()
+        .map(|s| (s.rva, s.mapped_bytes as u32, s.protection))
+        .collect();
+
+    let env = Arc::new(LinuxExecEnv {
+        recorder: recorder.clone(),
+        live_gpu: config.live_gpu,
+        guest_base: actual_base,
+        guest_size: u64::from(pe.optional.size_of_image),
+        guest_sections,
+        guest_exe_path: guest_exe_path.to_owned(),
+        peb: Arc::clone(&peb),
+        tls_template: tls_template.clone(),
+        tls_callback_vas: tls_callback_vas.clone(),
+        cmdline_a,
+        cmdline_w,
+        _exe_w: exe_w,
+        argv_cstrs,
+        _argv_wstrs: argv_wstrs,
+        argv_ptrs: Mutex::new(argv_ptrs),
+        argv_w_ptrs: Mutex::new(argv_w_ptrs),
+        _env_cstrs: env_cstrs,
+        _env_wstrs: env_wstrs,
+        _env_ptrs_a: env_ptrs_a,
+        _env_ptrs_w: env_ptrs_w,
+        env_block_a: Pin::new(block_a.into_boxed_slice()),
+        env_block_w: Pin::new(block_w.into_boxed_slice()),
+        crt_data,
+        next_handle,
+        sys_services,
+        threading,
+        vfs,
+        windows: Arc::new(WindowRuntime::new()),
+        winsock: Arc::new(WinsockSandbox::new()),
+        d3d12_com,
+        dstorage_com,
+        audio_input_com,
+        input_runtime,
+        vmem_regions: Mutex::new(BTreeMap::new()),
+        file_mappings: Mutex::new(BTreeMap::new()),
+        mapped_views: Mutex::new(BTreeMap::new()),
+        heap_allocs: Mutex::new(BTreeMap::new()),
+        custom_heaps: Mutex::new(BTreeSet::new()),
+        files: Mutex::new(BTreeMap::new()),
+        find_handles: Mutex::new(BTreeMap::new()),
+        crit_secs: Mutex::new(BTreeMap::new()),
+        window_classes: Mutex::new(BTreeMap::new()),
+        atom_to_wndproc: Mutex::new(BTreeMap::new()),
+        hwnd_procs: Mutex::new(BTreeMap::new()),
+        tracked_hwnds: Mutex::new(Vec::new()),
+        next_class_atom: AtomicU32::new(0xC001),
+        suspended_threads: Mutex::new(BTreeMap::new()),
+        thread_os_tids: Mutex::new(BTreeMap::new()),
+        pinned_pdata: Mutex::new(BTreeMap::new()),
+        hle_thunks: Mutex::new(BTreeMap::new()),
+        synthetic_hmods: Mutex::new(synthetic_hmods),
+        hmod_to_canonical: Mutex::new(hmod_to_canonical),
+        guest_veh_handles: Mutex::new(Vec::new()),
+        guest_onexit_callbacks: Mutex::new(Vec::new()),
+        guest_signal_handlers: Mutex::new(BTreeMap::new()),
+        counters: Mutex::new(Vec::new()),
+        rand_seed: AtomicU32::new(1),
+        dynamic_load_library_calls: AtomicU64::new(0),
+        dynamic_get_proc_address_calls: AtomicU64::new(0),
+        guest_exited: AtomicBool::new(false),
+        guest_exit_code: AtomicU32::new(0),
+        exit_via: Mutex::new("EntryReturn".to_owned()),
+    });
+
+    // 3. Emit RX counter thunks and bind EVERY PE64 IAT slot directly to `extern "win64"` HLE
+    let total_iat: usize = pe.imports.iter().map(|d| d.symbols.len()).sum();
+    let mut thunk_arena =
+        ExecutableThunkArena::new(((total_iat + PRE_EMIT_HLE_CATALOG.len() + 16) * 48).max(8192))?;
+    {
+        let mut thunks = env
+            .hle_thunks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for &(dll, sym) in PRE_EMIT_HLE_CATALOG {
+            if let Some(target) = hle_target_addr_for(&env, dll, sym) {
+                let ctr = env.alloc_counter(dll, sym, ExternalSymbolBindingKind::HleIntercepted);
+                let addr = emit_counter_tail_jump(&mut thunk_arena, ctr, target)?;
+                thunks.insert((dll.to_owned(), sym.to_owned()), addr);
+            }
+        }
+    }
+
+    let mut resolved_total = 0usize;
+    let mut unresolved_list = Vec::new();
+    {
+        let mapped_slice = mapped.as_mut_slice()?;
+        for (desc_idx, desc) in pe.imports.iter().enumerate() {
+            if desc.first_thunk_rva == 0 && !desc.symbols.is_empty() {
+                return Err(AlError::parse(
+                    "runtime::external_exec",
+                    format!("import `{}` missing FirstThunk (IAT) RVA", desc.dll_name),
+                ));
+            }
+            let canonical = canonical_module_name(&desc.dll_name);
+            for (sym_idx, sym) in desc.symbols.iter().enumerate() {
+                let sym_name = match sym {
+                    ImportSymbol::ByName { name, .. } => name.clone(),
+                    ImportSymbol::ByOrdinal(ord) => resolve_ordinal_symbol(&desc.dll_name, *ord)
+                        .map_or_else(|| format!("#{ord}"), str::to_owned),
+                };
+                let slot_rva = desc.first_thunk_rva.saturating_add((sym_idx as u32) * 8);
+                let slot_off = slot_rva as usize;
+                let slot_dst = mapped_slice
+                    .get_mut(slot_off..slot_off + 8)
+                    .ok_or_else(|| {
+                        AlError::parse(
+                            "runtime::external_exec",
+                            format!("IAT slot 0x{slot_rva:08x} out of bounds"),
+                        )
+                    })?;
+
+                if is_known_crt_data_export(&canonical, &sym_name) {
+                    if let Some(data_addr) = hle_crt_data_addr_for(&env, &sym_name) {
+                        if let Some(dll_audit) = inspection.per_dll.get_mut(desc_idx) {
+                            if let Some(sb) = dll_audit.symbols.get_mut(sym_idx) {
+                                sb.kind = ExternalSymbolBindingKind::HostForwardedData;
+                            }
+                        }
+                        slot_dst.copy_from_slice(&data_addr.to_le_bytes());
+                        resolved_total += 1;
+                        continue;
+                    }
+                }
+
+                if let Some(hle_addr) = env.hle_thunk_for(&canonical, &sym_name) {
+                    slot_dst.copy_from_slice(&hle_addr.to_le_bytes());
+                    resolved_total += 1;
+                    continue;
+                }
+
+                if let Some(target) = hle_target_addr_for(&env, &canonical, &sym_name) {
+                    if is_direct_unwind_intrinsic(&sym_name) {
+                        slot_dst.copy_from_slice(&target.to_le_bytes());
+                    } else {
+                        let ctr = env.alloc_counter(
+                            &desc.dll_name,
+                            &sym_name,
+                            ExternalSymbolBindingKind::HleIntercepted,
+                        );
+                        let addr = emit_counter_tail_jump(&mut thunk_arena, ctr, target)?;
+                        env.hle_thunks
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert((canonical.clone(), sym_name.clone()), addr);
+                        slot_dst.copy_from_slice(&addr.to_le_bytes());
+                    }
+                    resolved_total += 1;
+                    continue;
+                }
+
+                unresolved_list.push(format!("{}!{}", desc.dll_name, sym_name));
+            }
+        }
+    }
+
+    if !unresolved_list.is_empty() {
+        return Err(AlError::new(
+            ErrorKind::Unsupported,
+            "runtime::external_exec",
+            format!(
+                "{} unresolved Linux PE64 imports: {}",
+                unresolved_list.len(),
+                unresolved_list.join(", ")
+            ),
+        ));
+    }
+
+    // 4. Enforce strict W^X across both thunk arena and PE64 image (`PROT_READ | PROT_EXEC` / `RO` / `RW`)
+    thunk_arena.finalize_rx()?;
+    mapped.finalize_wx_protections(Some(&recorder))?;
+    let wx_violations = count_linux_wx_violations(&mapped, &thunk_arena);
+    if wx_violations > 0 {
+        return Err(AlError::new(
+            ErrorKind::PolicyViolation,
+            "runtime::external_exec",
+            format!("Linux W^X verification failed with {wx_violations} violations"),
+        ));
+    }
+
+    let entry_addr = mapped.entry_point_addr().ok_or_else(|| {
+        AlError::invalid_input(
+            "runtime::external_exec",
+            "PE64 image has no AddressOfEntryPoint",
+        )
+    })?;
+
+    // 5. Install ACTIVE_ENV + SIGSEGV/SIGBUS bridge + execute guest main thread with GuestTeb
+    {
+        let mut active = ACTIVE_ENV
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *active = Some(Arc::clone(&env));
+    }
+    let _signal_bridge = GuestSignalBridge::install()?;
+
+    let run_env = Arc::clone(&env);
+    let run_peb = Arc::clone(&peb);
+    let run_tls = tls_template;
+    let join_res = std::thread::Builder::new()
+        .name("al-linux-pe64-main".to_owned())
+        .spawn(move || -> Result<u32, AlError> {
+            let _teb = GuestTeb::install_with_context(Some(run_peb), run_tls.as_ref())?;
+            unsafe {
+                run_tls_callbacks(&run_env.tls_callback_vas, run_env.guest_base, 1);
+            }
+            let outcome = unsafe { call_win64_with_exit_guard(entry_addr, 0) };
+            match outcome {
+                GuestCallOutcome::Returned(ret) => {
+                    if !run_env.guest_exited.swap(true, Ordering::AcqRel) {
+                        run_env.guest_exit_code.store(ret, Ordering::Release);
+                        *run_env
+                            .exit_via
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            "EntryReturn".to_owned();
+                    }
+                    run_env.run_guest_onexit_callbacks();
+                    unsafe {
+                        run_tls_callbacks(&run_env.tls_callback_vas, run_env.guest_base, 0);
+                    }
+                    Ok(ret)
+                }
+                GuestCallOutcome::ExitedViaJump(code) => {
+                    if !run_env.guest_exited.swap(true, Ordering::AcqRel) {
+                        run_env.guest_exit_code.store(code, Ordering::Release);
+                        *run_env
+                            .exit_via
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            "SignalFault".to_owned();
+                    }
+                    Ok(code)
+                }
+            }
+        });
+
+    let thread_ret = match join_res {
+        Ok(jh) => match jh.join() {
+            Ok(inner) => inner,
+            Err(_) => Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "runtime::external_exec",
+                "Linux guest main thread panicked",
+            )),
+        },
+        Err(err) => Err(AlError::new(
+            ErrorKind::BackendFailure,
+            "runtime::external_exec",
+            format!("failed spawning Linux guest main thread: {err}"),
+        )),
+    };
+
+    {
+        let mut active = ACTIVE_ENV
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *active = None;
+    }
+
+    let thread_exit_code = thread_ret?;
+    let guest_exit_code = if env.guest_exited.load(Ordering::Acquire) {
+        env.guest_exit_code.load(Ordering::Acquire)
+    } else {
+        thread_exit_code
+    };
+    let exit_intercepted_via = env
+        .exit_via
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+
+    let (per_dll_call_counts, symbol_call_stats, host_forwarded_calls_recorded) = {
+        let ctrs = env
+            .counters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        collect_counter_stats(&ctrs)
+    };
+
+    let mut summary_fields = BTreeMap::new();
+    summary_fields.insert(
+        "exit_code".to_owned(),
+        TelemetryValue::U64(u64::from(guest_exit_code)),
+    );
+    summary_fields.insert(
+        "resolved_imports".to_owned(),
+        TelemetryValue::U64(resolved_total as u64),
+    );
+    summary_fields.insert(
+        "host_forwarded_calls".to_owned(),
+        TelemetryValue::U64(host_forwarded_calls_recorded),
+    );
+    recorder.emit_event(
+        SubsystemDomain::Loader,
+        "runtime.external_exec_complete",
+        Some(wall_start.elapsed().as_micros() as u64),
+        format!(
+            "Executed `{}` on Linux x86_64 (exit_code={} via {}, resolved={}, wx_violations={})",
+            inspection.binary_name,
+            guest_exit_code,
+            exit_intercepted_via,
+            resolved_total,
+            wx_violations
+        ),
+        summary_fields,
+    );
+
+    let swapchain_metrics = env.d3d12_com.last_swapchain_metrics();
+    let total_com_presents = env.d3d12_com.total_present_count();
+    let live_com_objects_leaked = env.d3d12_com.leaked_com_object_count();
+    let cap_res = if let Some(ref png_path) = config.capture_present_png {
+        capture_present_png(&env.d3d12_com, png_path)
+    } else {
+        Ok((None, 0, None))
+    };
+    let (captured_png_dimensions, captured_non_black_pixels, captured_png_sha256) = match cap_res {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&cache_dir);
+            drop(env);
+            drop(seh_table);
+            drop(mapped);
+            drop(thunk_arena);
+            return Err(err);
+        }
+    };
+
+    let snap = recorder.snapshot(128);
+    let hle_calls_recorded = snap.hle.import_calls_handled + snap.hle.import_calls_stubbed;
+    let rows_lost = snap.rows_lost;
+    let dyn_ll = env.dynamic_load_library_calls.load(Ordering::Relaxed);
+    let dyn_gpa = env.dynamic_get_proc_address_calls.load(Ordering::Relaxed);
+    let tls_callbacks_executed = env.tls_callback_vas.len();
+    let seh_unwind_entries = seh_table.unwind_entry_count();
+
+    let _ = fs::remove_dir_all(&cache_dir);
+    drop(env);
+    drop(seh_table);
+    drop(mapped);
+    drop(thunk_arena);
+
+    Ok(ExternalExecReport {
+        inspection,
+        native_executed: true,
+        host_dx_passthrough: false,
+        guest_exit_code,
+        exit_intercepted_via,
+        actual_base,
+        preferred_base: pe.optional.image_base,
+        reloc_delta: reloc_report.delta,
+        relocs_applied: reloc_report.applied_total,
+        wx_violations,
+        tls_callbacks_executed,
+        seh_unwind_entries,
+        amd_isa_rewritten: isa_rewrite_plan.rewritten_inline_or_trampoline,
+        hle_calls_recorded,
+        host_forwarded_calls_recorded,
+        dynamic_load_library_calls: dyn_ll,
+        dynamic_get_proc_address_calls: dyn_gpa,
+        per_dll_call_counts,
+        symbol_call_stats,
+        gpu_device_name,
+        vk_api_version,
+        vk_vendor_id,
+        vk_device_id,
+        vk_luid_hex,
+        vk_budget_bytes,
+        d3d12_device_name: None,
+        d3d12_luid_hex: None,
+        d3d12_shader_model: None,
+        d3d12_dxr_tier: None,
+        d3d12_budget_bytes: 0,
+        d3d12_usage_bytes: 0,
+        swapchain_metrics,
+        total_com_presents,
+        live_com_objects_leaked,
+        captured_png_dimensions,
+        captured_non_black_pixels,
+        captured_png_sha256,
+        rows_lost,
+        wall_time_us: wall_start.elapsed().as_micros() as u64,
+        snapshot: snap,
+    })
+}
