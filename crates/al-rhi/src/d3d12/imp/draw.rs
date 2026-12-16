@@ -5,6 +5,10 @@
 
 use super::*;
 use std::time::Duration;
+#[cfg(test)]
+mod pso;
+#[cfg(test)]
+mod shader;
 
 fn failure(message: impl Into<String>) -> AlError {
     AlError::new(ErrorKind::BackendFailure, "rhi::d3d12", message)
