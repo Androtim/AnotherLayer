@@ -1,4 +1,4 @@
-# cargo-deny policy for ReXS (from-scratch permissive dependency allowlist)
+# cargo-deny policy for AnotherLayer (from-scratch permissive dependency allowlist)
 # Blocks GPL, LGPL, AGPL, SSPL, and unlicensed crates.
 
 [graph]

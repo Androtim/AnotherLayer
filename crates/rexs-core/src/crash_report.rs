@@ -144,7 +144,7 @@ pub struct CrashDiagnosticBundleBuilder<'a> {
 }
 
 impl<'a> CrashDiagnosticBundleBuilder<'a> {
-    /// Sets a human-readable build tag (e.g. `XBuild Build 1` or git short SHA).
+    /// Sets a human-readable build tag (e.g. `AnotherLayer Build 1` or git short SHA).
     #[must_use]
     pub fn with_build_label(mut self, label: impl Into<String>) -> Self {
         self.build_label = label.into();
@@ -729,7 +729,7 @@ mod tests {
         );
 
         let bundle = CrashDiagnosticBundle::builder(&snap, fault)
-            .with_build_label("XBuild Build 1")
+            .with_build_label("AnotherLayer Build 1")
             .with_shader_hashes(vec![CompiledShaderHashEntry {
                 shader_name: "/Users/carol/shaders/gbuffer_fs.rxsc".to_owned(),
                 stage: "Fragment".to_owned(),

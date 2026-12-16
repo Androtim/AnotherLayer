@@ -1,6 +1,6 @@
 ---
 name: Bug report
-about: Report a crash, incorrect behavior, or build failure in ReXS
+about: Report a crash, incorrect behavior, or build failure in AnotherLayer
 title: "[Bug]: "
 labels: ["bug"]
 ---
@@ -30,5 +30,5 @@ labels: ["bug"]
 ## Logs / Command Output
 
 ```text
-Paste terminal output or ReXS telemetry logs here (remove any personal paths if needed).
+Paste terminal output or AnotherLayer telemetry logs here (remove any personal paths if needed).
 ```

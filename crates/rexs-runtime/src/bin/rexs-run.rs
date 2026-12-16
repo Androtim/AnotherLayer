@@ -1,4 +1,4 @@
-//! Unified user-facing ReXS / XBuild CLI diagnostics, self-test, and read-only PE64
+//! Unified user-facing AnotherLayer CLI diagnostics, self-test, and read-only PE64
 //! inspection entrypoint (`rexs-run`).
 //!
 //! Commands:
@@ -31,7 +31,7 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const HELP_TEXT: &str = "\
-ReXS / XBuild Unified Runtime CLI (rexs-run)
+AnotherLayer Unified Runtime CLI (rexs-run)
 
 Usage:
   rexs-run --doctor              Inspect host CPU, Vulkan/D3D12, Wave32/Wave64 & VRAM budget
@@ -159,14 +159,14 @@ fn run_doctor() -> ExitCode {
     let cpu = detect_host_cpu_features();
     let recorder = FlightRecorder::new(ProvenanceMetadata::new(
         "rexs-run-doctor",
-        "ReXS",
+        "AnotherLayer",
         "doctor",
         cpu,
         false,
         RunKind::SyntheticUnitHarness,
     ));
 
-    println!("ReXS / XBuild Runtime Doctor");
+    println!("AnotherLayer Runtime Doctor");
     println!(
         "  Build: {} v{} ({}/{}, {})",
         info.crate_name, info.crate_version, info.target_os, info.target_arch, info.profile
@@ -517,7 +517,7 @@ fn execute_self_test_suite() -> Result<SelfTestSummary, String> {
         nonce
     ));
     fs::create_dir_all(&tmp_root).map_err(|e| format!("temp VFS mkdir failed: {e}"))?;
-    let payload = b"XBUILD_VFS_OK_0123456789";
+    let payload = b"LAYER__VFS_OK_0123456789";
     fs::write(tmp_root.join("probe.bin"), payload)
         .map_err(|e| format!("temp VFS write failed: {e}"))?;
 
@@ -588,7 +588,7 @@ fn execute_self_test_suite() -> Result<SelfTestSummary, String> {
 fn run_self_test() -> ExitCode {
     match execute_self_test_suite() {
         Ok(s) => {
-            println!("ReXS / XBuild Self-Test: PASS");
+            println!("AnotherLayer Self-Test: PASS");
             println!(
                 "  [1/4] PE64 W^X + .reloc + CLZERO + IAT: OK (ret=0x{:016x}, wx_finalized={})",
                 s.pe64_entry_ret, s.pe64_wx_verified
@@ -612,7 +612,7 @@ fn run_self_test() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("ReXS / XBuild Self-Test FAILED: {err}");
+            eprintln!("AnotherLayer Self-Test FAILED: {err}");
             ExitCode::FAILURE
         }
     }
@@ -700,7 +700,7 @@ fn run_inspect(path: &Path) -> ExitCode {
     let hle_audit = audit_imports(&pe, &mut recorder);
     let snap = recorder.snapshot(64);
 
-    println!("ReXS / XBuild Read-Only PE64 Inspection: {safe_name}");
+    println!("AnotherLayer Read-Only PE64 Inspection: {safe_name}");
     println!(
         "  Headers: ImageBase=0x{:016x} EntryPoint=0x{:08x} SizeOfImage=0x{:x} Sections={}",
         pe.optional.image_base,

@@ -6,7 +6,7 @@
   "rows_lost": 0,
   "event_count": 49,
   "provenance": {
-    "brand": "ReXS",
+    "brand": "AnotherLayer",
     "build_commit": "m5-30min-soak-live",
     "crate_version": "0.1.0",
     "target_os": "windows",

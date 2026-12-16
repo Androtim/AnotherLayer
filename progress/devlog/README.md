@@ -1,12 +1,11 @@
-# ReXS Daily Devlog & Progress Schema
+# AnotherLayer Daily Devlog & Progress Schema
 
 This directory stores structured daily engineering logs (`YYYY-MM-DD.json`) rendered by the local Progress Tracker preview (`site/`) and validated by CI (`cargo run -p xtask -- devlog-check`).
 
-## Branding Rule (`ReXS` -> `XBuild`)
+## Branding Rule (`AnotherLayer` & Beta Series)
 
-- **ReXS** is the working/engineering codename during early milestones (`M0`–`M5`).
-- At working beta (`M6`), the project transitions to **XBuild**, with beta releases named **Build 1**, **Build 2**, etc. (so the first public beta is **XBuild Build 1**).
-- All UI titles, headings, and status labels read from [`../config.json`](../config.json) (`display_name`, `release_name`, `first_beta_release`), making the cutover a single-field config change.
+- The official project name is **AnotherLayer**, with public beta releases named **AnotherLayer Build 1**, **Build 2**, etc.
+- All UI titles, headings, and status labels read from [`../config.json`](../config.json) (`display_name`, `release_name`, `first_beta_release`).
 
 ## Adding a New Day Entry
 
@@ -15,7 +14,7 @@ This directory stores structured daily engineering logs (`YYYY-MM-DD.json`) rend
 3. Update `progress/milestones.json` and `progress/config.json` if milestone gates or current stage changed.
 4. Validate locally before committing:
    ```powershell
-   $env:CARGO_TARGET_DIR = "D:\ReXS\target"
+   $env:CARGO_TARGET_DIR = "$PWD\target"
    cargo run -p xtask -- policy
    cargo run -p xtask -- devlog-check
    ```
@@ -34,7 +33,7 @@ This directory stores structured daily engineering logs (`YYYY-MM-DD.json`) rend
   "date": "YYYY-MM-DD",
   "title": "Day N: Concise summary of today's focus",
   "stage": "M1",
-  "brand": "ReXS",
+  "brand": "AnotherLayer",
   "summary": "Factual 1-2 sentence summary of shipped work and verified results.",
   "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"],
   "commits": [

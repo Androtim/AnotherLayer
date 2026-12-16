@@ -504,6 +504,66 @@
         },
       ],
     },
+    "rig4-nvidia-rtx5090": {
+      shortTitle: "NVIDIA RTX 5090 32 GB (Community Tester)",
+      osBadge: "Windows 11 x64 · Driver 621.47",
+      summaryLine: "30-Min Endurance Soak PASS (6/6 Recoveries) · +0.0000 MiB/min Healthy · Commit 516c98c",
+      runs: [
+        {
+          id: "rtx5090_30min",
+          label: "30-Min Endurance Soak PASS (6/6 Recoveries, Commit 516c98c)",
+          quickLabel: "30-Min Soak (6/6)",
+          desc: "Verified anonymously by a Community Tester on Windows 11 x64 (NVIDIA RTX 5090 32 GB, driver 621.47, commit 516c98c): 30-minute endurance soak passed with 6/6 recoveries, steady_ols=+0.0000 MiB/min, watchdog=Healthy, and rows_lost=0.",
+          stats: [
+            ["Recoveries", "6 / 6", "is-emerald"],
+            ["Steady OLS Slope", "+0.0000 MiB/min", "is-blue"],
+            ["Watchdog Verdict", "Healthy", "is-violet"],
+            ["Telemetry Loss", "rows_lost = 0", "is-amber"],
+          ],
+          chartTitle: "NVIDIA RTX 5090 32 GB — 30-Min Endurance Soak (Windows 11 x64)",
+          chartSubtitle: "Verified by Community Tester · Driver 621.47 · Commit 516c98c",
+          bars: [
+            { label: "Recovery Cycles Completed", pct: 100, valueText: "6 / 6 recoveries · PASS", tone: "var(--chart-workload)" },
+            { label: "Memory Leak Watchdog Health", pct: 100, valueText: "Healthy · +0.0000 MiB/min steady OLS", tone: "var(--chart-used)" },
+            { label: "Telemetry Integrity (FlightRecorder)", pct: 100, valueText: "rows_lost = 0 (lossless)", tone: "var(--chart-clamp)" },
+          ],
+          chartFooter: "Commit 516c98c · Driver 621.47 · Windows 11 x64 · Steady OLS +0.0000 MiB/min (Healthy)",
+          readout: [
+            ["GPU", "NVIDIA RTX 5090 (32 GB)", null],
+            ["OS / Driver", "Windows 11 x64 · 621.47", null],
+            ["Commit", "516c98c", null],
+            ["Recoveries", "6 / 6", "pill-pass"],
+            ["Steady OLS", "+0.0000 MiB/min", "pill-pass"],
+            ["Watchdog", "Healthy", "pill-pass"],
+            ["Rows Lost", "0", "pill-pass"],
+            ["Verification", "Community Tester", null],
+          ],
+          health: [
+            {
+              title: "30-Min Endurance Soak",
+              badge: "6 / 6 PASS",
+              badgeClass: "pill-pass",
+              summary: "Completed all 6 pressure-and-recovery cycles on Windows 11 x64 with NVIDIA RTX 5090 (32 GB, driver 621.47) at commit 516c98c.",
+              metrics: [["Recoveries", "6 / 6"], ["Commit", "516c98c"]],
+            },
+            {
+              title: "Leak Watchdog & Telemetry",
+              badge: "Healthy",
+              badgeClass: "pill-pass",
+              summary: "Watchdog reported Healthy with steady_ols = +0.0000 MiB/min and lossless FlightRecorder telemetry (rows_lost = 0).",
+              metrics: [["steady_ols", "+0.0000 MiB/min"], ["rows_lost", "0"]],
+            },
+          ],
+          rawRows: [
+            ["GPU & VRAM", "NVIDIA RTX 5090 (32 GB)", "Windows 11 x64"],
+            ["Driver & Commit", "621.47 · 516c98c", "Community Tester"],
+            ["30-Min Soak Cycles", "6 / 6 recoveries", "PASS"],
+            ["Steady-State OLS", "+0.0000 MiB/min", "watchdog = Healthy"],
+            ["Telemetry Rows Lost", "0", "Lossless FlightRecorder"],
+          ],
+        },
+      ],
+    },
   };
 
   function getRigMeta(rigId) {
@@ -1122,11 +1182,11 @@
 
       const actions = el("div", "upcoming-rig-actions");
       const issue1 = el("a", "upcoming-btn", "Submit Hardware Results (Issue #1)");
-      issue1.href = "https://github.com/Androtim/ReXS/issues/1";
+      issue1.href = "https://github.com/Androtim/AnotherLayer/issues/1";
       issue1.target = "_blank";
       issue1.rel = "noopener noreferrer";
       const issue4 = el("a", "upcoming-btn upcoming-btn-secondary", "Linux / Multi-Vendor Soak Thread (Issue #4)");
-      issue4.href = "https://github.com/Androtim/ReXS/issues/4";
+      issue4.href = "https://github.com/Androtim/AnotherLayer/issues/4";
       issue4.target = "_blank";
       issue4.rel = "noopener noreferrer";
       actions.appendChild(issue1);
@@ -1304,8 +1364,8 @@
   }
 
   function getActiveBrand() {
-    if (!STATE.config) return "ReXS";
-    return STATE.config.display_name || STATE.config.working_name || "ReXS";
+    if (!STATE.config) return "AnotherLayer";
+    return STATE.config.display_name || STATE.config.working_name || "AnotherLayer";
   }
 
   function formatFriendlyDate(isoDate) {
@@ -1393,7 +1453,7 @@
   function applyBranding() {
     const cfg = STATE.config;
     const brand = getActiveBrand();
-    const release = cfg.release_name || "XBuild";
+    const release = cfg.release_name || "AnotherLayer";
     const firstBeta = cfg.first_beta_release || `${release} Build 1`;
     const stageShort = (cfg.current_stage || "M4").split(" ")[0];
     const milestonesList = STATE.milestones?.milestones || [];
@@ -1413,14 +1473,20 @@
             return `Stage ${num} active (${stageShort})`;
           })();
     const isLocal = isLocalPreviewHost();
+    const betaMilestoneId = cfg.beta_milestone || "M9";
+    const betaMilestone = milestonesList.find((m) => m.id === betaMilestoneId);
+    const isBetaActive = Boolean(
+      betaMilestone && (betaMilestone.status === "pass" || betaMilestone.status === "in_progress")
+    );
 
-    document.title = `${brand} — ${release} Tracker`;
+    document.title = `${brand} Progress Tracker`;
     document.getElementById("brand-name").textContent = brand;
-    document.getElementById("brand-sub").textContent =
-      brand === release ? "Build 1 Tracker" : `${release} Tracker`;
+    document.getElementById("brand-sub").textContent = isBetaActive
+      ? "Build 1 Tracker"
+      : "Progress Tracker";
     document.getElementById("footer-brand").textContent = isLocal
       ? `${brand} Local Preview`
-      : `${brand} · ${release} Progress Tracker`;
+      : `${brand} Progress Tracker`;
 
     const footerTagline = document.getElementById("footer-tagline");
     if (footerTagline) {
@@ -1431,12 +1497,12 @@
 
     const eyebrow = document.getElementById("hero-eyebrow");
     const heroTitle = document.getElementById("hero-title");
-    if (brand === release) {
+    if (isBetaActive) {
       eyebrow.textContent = `${firstBeta} · ${doneStages} of ${totalStages} stages done · ${activeLabel}`;
       heroTitle.textContent = `${firstBeta} — Working Beta`;
     } else {
-      eyebrow.textContent = `Working codename: ${cfg.working_name || brand} → ${release} (${firstBeta}) · ${doneStages} of ${totalStages} stages done · ${activeLabel}`;
-      heroTitle.textContent = `Building ${release} from scratch`;
+      eyebrow.textContent = `${brand} · Next beta: ${firstBeta} · ${doneStages} of ${totalStages} stages done · ${activeLabel}`;
+      heroTitle.textContent = `Building ${brand} from scratch`;
     }
 
     document.getElementById("hero-week-note").textContent =
@@ -1541,7 +1607,7 @@
       });
     }
 
-    const firstBeta = STATE.config?.first_beta_release || "XBuild Build 1";
+    const firstBeta = STATE.config?.first_beta_release || "AnotherLayer Build 1";
     return [
       { id: "M0", label: "Project Setup & Safety", state: "done", sub: "M0 · Done" },
       { id: "M1", label: "Binary Loader & CPU Runtime", state: "done", sub: "M1 · Done" },
@@ -1744,8 +1810,8 @@
       const titleRow = el("div", "roadmap-title-row");
       titleRow.appendChild(el("span", `stage-code mono is-${m.status}`, m.id));
       titleRow.appendChild(el("h2", "roadmap-title", m.title));
-      if (m.target_brand === STATE.config?.release_name) {
-        titleRow.appendChild(el("span", "pill pill-blue", `${STATE.config.release_name} Target`));
+      if (m.id === (STATE.config?.beta_milestone || "M9")) {
+        titleRow.appendChild(el("span", "pill pill-blue", "Build 1 Beta Target"));
       }
       head.appendChild(titleRow);
 

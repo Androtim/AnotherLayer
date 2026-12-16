@@ -4,7 +4,7 @@
     {
       "id": "M0",
       "title": "Project Setup & Safety",
-      "target_brand": "ReXS",
+      "target_brand": "AnotherLayer",
       "status": "pass",
       "plain_description": "Repo, LICENSE v1.0, automated policy checks, dual-OS CI, and public tracker.",
       "summary": "Fresh repo setup, LICENSE v1.0, automated policy checks, dual-OS Windows + Linux CI, offsite private backup, and public progress tracker.",
@@ -43,7 +43,7 @@
     {
       "id": "M1",
       "title": "Binary Loader & CPU Runtime",
-      "target_brand": "ReXS",
+      "target_brand": "AnotherLayer",
       "status": "pass",
       "plain_description": "PE64 W^X loader, AMD-ISA rewriter, multi-threading, per-thread TLS, and Windows SEH unwind (RtlAddFunctionTable).",
       "summary": "From-scratch PE32+ (PE64) mapper with strict W^X permissions, .reloc rebasing, eager .pdata AMD-ISA rewriter, multi-threaded execution, isolated per-thread TLS, and OS SEH unwind registration.",
@@ -82,7 +82,7 @@
     {
       "id": "M2",
       "title": "Graphics Core & Smart Memory",
-      "target_brand": "ReXS",
+      "target_brand": "AnotherLayer",
       "status": "pass",
       "plain_description": "Vulkan 1.4 / D3D12 bring-up, 4 KiB small-texture pool, adaptive VRAM control, and 30-min zero-leak soaks (verified on Windows RTX 4060 Ti AND Linux AMD RX 6600 Mesa RADV!).",
       "summary": "Live Vulkan 1.4 and D3D12 hardware bring-up, 2-level 64 KiB GPU VA page table, 4 KiB small-texture pool with vendor alignment guard, closed-loop AdaptiveVramController, and 30-min zero-leak endurance soaks across Windows NVIDIA and Linux AMD Mesa RADV.",
@@ -121,7 +121,7 @@
     {
       "id": "M3",
       "title": "Shader Compiler & 3D Pipeline",
-      "target_brand": "ReXS",
+      "target_brand": "AnotherLayer",
       "status": "pass",
       "plain_description": "RDNA2 -> SPIR-V 1.5 (loops, RayQuery, UBOs, bindless, official Khronos opcode self-audit, local on-disk shader cache, live 3D depth render & all-crates 3-frame E2E run).",
       "summary": "From-scratch RDNA2-to-SPIR-V 1.5 compiler (branches, OpLoopMerge loops, inline RayQuery, SMEM UBOs, bindless arrays, official Khronos opcode self-audit, atomic on-disk RXSC cache), HDR10/VRR swapchain bridge, 4K RT parity, live 3D depth render, and all-8-crates 3-frame E2E run.",
@@ -160,7 +160,7 @@
     {
       "id": "M4",
       "title": "System APIs, Files, Audio & Input",
-      "target_brand": "ReXS",
+      "target_brand": "AnotherLayer",
       "status": "pass",
       "plain_description": "Sandboxed async VFS streaming, OS audio output, BT.709 video decode, Win32 XInput, kernel sync/timers, and cross-OS input.",
       "summary": "Sandboxed async VFS streaming, live WASAPI/capture OS audio mixer output, studio BT.709 NV12/YUV420p video frame decode, Win32 XInput polling, kernel waitable sync/timers, and sandboxed storage shims.",
@@ -192,7 +192,7 @@
     {
       "id": "M5",
       "title": "GPU Command Buffer & Draw Translation",
-      "target_brand": "ReXS",
+      "target_brand": "AnotherLayer",
       "status": "pass",
       "plain_description": "Translating real console PM4 GPU command packets, multi-pass render graphs, BDA root spilling, indirect pre-clamping, and compute dispatches into Vulkan 1.4 / D3D12.",
       "summary": "Translating real console binary PM4 command streams, dynamic render passes, automatic resource barriers, 128 B push-constant + BDA root spilling, GPU indirect-draw pre-clamping, dynamic PSO cache, and compute/graphics dispatches into Vulkan 1.4 and D3D12.",
@@ -217,7 +217,7 @@
     {
       "id": "M6",
       "title": "First Boot & Early Rendering",
-      "target_brand": "ReXS",
+      "target_brand": "AnotherLayer",
       "status": "in_progress",
       "plain_description": "Booting complex 64-bit workloads through init, loading screens, and first live 3D frames without crashing.",
       "summary": "Booting complex 64-bit workloads past OS/runtime initialization, async streaming, loading screens, and first live 3D rendered frames without crashing (rexs-m6-boot 60-frame full-stack showcase verified on RTX 4060 Ti; M6 remains in_progress until real external unmodified workloads boot).",
@@ -242,7 +242,7 @@
     {
       "id": "M7",
       "title": "Full Graphics, Audio & Stability Fixes",
-      "target_brand": "ReXS",
+      "target_brand": "AnotherLayer",
       "status": "pending",
       "plain_description": "Fixing missing shader ops, lighting/shadow/RT artifacts, audio sync, input, and long-session memory stability.",
       "summary": "Resolving missing RDNA2 shader instructions, lighting/shadow/RT rendering artifacts, audio/video sync, responsive controller input, and multi-hour session memory stability.",
@@ -267,7 +267,7 @@
     {
       "id": "M8",
       "title": "Multi-Vendor Parity & Performance Tuning",
-      "target_brand": "ReXS",
+      "target_brand": "AnotherLayer",
       "status": "pending",
       "plain_description": "Verifying NVIDIA, AMD (Windows + Linux Mesa RADV), and Intel Arc with repeatable FPS, frame-pacing, and visual parity checks.",
       "summary": "Cross-vendor verification and performance tuning across NVIDIA, AMD (Windows + Linux Mesa RADV), and Intel Arc with repeatable 4K/1440p/1080p FPS, 1% low frame-pacing, and SSIM >= 0.990 visual parity checks.",
@@ -291,12 +291,12 @@
     },
     {
       "id": "M9",
-      "title": "First Public Beta (XBuild Build 1)",
-      "target_brand": "XBuild",
+      "title": "First Public Beta (AnotherLayer Build 1)",
+      "target_brand": "AnotherLayer",
       "status": "pending",
       "plain_description": "Final build hardening, launcher support, release notes, and public beta rollout (followed by Build 2, Build 3, ...).",
-      "summary": "Final build hardening, launcher integration, automated reproducible build & LICENSE v1.0 manifest check, release notes, and public beta rollout as XBuild Build 1 (followed by Build 2, Build 3, ...).",
-      "exit_criteria": "Automated reproducible release build, LICENSE v1.0 manifest verification, launcher support, release notes, and maintainer tag for XBuild Build 1 (followed by Build 2, Build 3, ...), flipping progress/config.json display_name from ReXS to XBuild.",
+      "summary": "Final build hardening, launcher integration, automated reproducible build & LICENSE v1.0 manifest check, release notes, and public beta rollout as AnotherLayer Build 1 (followed by Build 2, Build 3, ...).",
+      "exit_criteria": "Automated reproducible release build, LICENSE v1.0 manifest verification, launcher support, release notes, and maintainer tag for AnotherLayer Build 1 (followed by Build 2, Build 3, ...).",
       "gates": [
         {
           "id": "M9-G1",
@@ -307,9 +307,9 @@
         },
         {
           "id": "M9-G2",
-          "label": "Public Beta Cutover (ReXS -> XBuild Build 1)",
+          "label": "Public Beta Cutover (AnotherLayer Build 1)",
           "status": "pending",
-          "acceptance_criteria": "Publish release notes, tag XBuild Build 1 public beta (followed by Build 2, Build 3, ...), and flip display_name from ReXS to XBuild.",
+          "acceptance_criteria": "Publish release notes and tag the AnotherLayer Build 1 public beta (followed by Build 2, Build 3, ...).",
           "evidence": "Pending M0–M8 completion."
         }
       ]

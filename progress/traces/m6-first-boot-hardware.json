@@ -6,7 +6,7 @@
   "rows_lost": 0,
   "event_count": 186,
   "provenance": {
-    "brand": "XBuild",
+    "brand": "AnotherLayer",
     "build_commit": "rexs-m6-boot",
     "crate_version": "0.1.0",
     "target_os": "windows",

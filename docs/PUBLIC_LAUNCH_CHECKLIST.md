@@ -1,10 +1,10 @@
 # Public Launch Security Checklist
 
-This checklist tracks what is already locked down on `Androtim/ReXS` (working codename for **XBuild**; first public beta **`XBuild Build 1`**, followed by `Build 2`, `Build 3`, ...) while **PRIVATE**, and the final switches to flip the moment the repository is ready to become **PUBLIC**.
+This checklist tracks what is already locked down on `Androtim/AnotherLayer` (**AnotherLayer**; first public beta **`AnotherLayer Build 1`**, followed by `Build 2`, `Build 3`, ...) while **PRIVATE**, and the final switches to flip the moment the repository is ready to become **PUBLIC**.
 
 ---
 
-## 1. Already Active (Verified on Private `Androtim/ReXS`)
+## 1. Already Active (Verified on Private `Androtim/AnotherLayer`)
 
 - **Repository Ownership (`.github/CODEOWNERS`):**
   - Default owner `* @Androtim`, with explicit protection on `/LICENSE`, `/CONTRIBUTING.md`, `/CREDITS.md`, `/SECURITY.md`, `/CHARTER.md`, `/deny.toml`, `/xtask/`, and `/.github/`.
@@ -18,7 +18,7 @@ This checklist tracks what is already locked down on `Androtim/ReXS` (working co
   - `xtask devlog-check` validates progress and telemetry schemas.
   - `cargo-deny` (`deny.toml`) enforces permissive crate licenses and crates.io-only sources.
 - **Least-Privilege GitHub Actions:**
-  - Default workflow `GITHUB_TOKEN` permissions on `Androtim/ReXS` are set to `read` (`can_approve_pull_request_reviews: false`) via `PUT /repos/Androtim/ReXS/actions/permissions/workflow`.
+  - Default workflow `GITHUB_TOKEN` permissions on `Androtim/AnotherLayer` are set to `read` (`can_approve_pull_request_reviews: false`) via `PUT /repos/Androtim/AnotherLayer/actions/permissions/workflow`.
   - `.github/workflows/ci.yml` pins top-level `permissions: contents: read` and `concurrency` (`ci-${{ github.ref }}`, `cancel-in-progress: true`).
   - `.github/workflows/backup-mirror.yml` triggers only on `push` (`main` / tags) and `workflow_dispatch` (never `pull_request`), pins `permissions: contents: read`, masks remote URLs in logs, and reads the offsite private backup target from encrypted secrets (`BACKUP_MIRROR_URL` or `GITLAB_MIRROR_TOKEN` + `GITLAB_MIRROR_REPO`) so external PRs can never access backup credentials.
 
@@ -26,7 +26,7 @@ This checklist tracks what is already locked down on `Androtim/ReXS` (working co
 
 ## 2. Final Launch Toggles (Run Immediately When Going Public)
 
-Several GitHub security controls return HTTP `403`, `422`, or `404` on a free-tier private repository and unlock as soon as `Androtim/ReXS` is switched to public:
+Several GitHub security controls return HTTP `403`, `422`, or `404` on a free-tier private repository and unlock as soon as `Androtim/AnotherLayer` is switched to public:
 
 ### Step 1: Finalize `LICENSE` (Done — Version 1.0)
 - `LICENSE` has been finalized to **Version 1.0** (draft review notice removed).
@@ -34,7 +34,7 @@ Several GitHub security controls return HTTP `403`, `422`, or `404` on a free-ti
 ### Step 2: Flip Repository Visibility to Public (When Ready)
 - Change visibility in GitHub **Settings -> General -> Danger Zone**, or run:
   ```bash
-  gh repo edit Androtim/ReXS --visibility public
+  gh repo edit Androtim/AnotherLayer --visibility public
   ```
 
 ### Step 3: Enable Branch Protection on `main`
@@ -42,7 +42,7 @@ Branch protection returned `HTTP 403` while private on the free plan. Run this i
 
 **Bash / Git Bash:**
 ```bash
-gh api -X PUT repos/Androtim/ReXS/branches/main/protection \
+gh api -X PUT repos/Androtim/AnotherLayer/branches/main/protection \
   -H "Accept: application/vnd.github+json" \
   --input - <<'EOF'
 {
@@ -69,7 +69,7 @@ EOF
 ```powershell
 @'
 {"required_status_checks":{"strict":true,"contexts":["windows-latest","ubuntu-latest","cargo-deny"]},"enforce_admins":true,"required_pull_request_reviews":{"dismiss_stale_reviews":true,"require_code_owner_reviews":true,"required_approving_review_count":1,"require_last_push_approval":true},"restrictions":null,"required_conversation_resolution":true,"allow_force_pushes":false,"allow_deletions":false}
-'@ | gh api -X PUT repos/Androtim/ReXS/branches/main/protection -H "Accept: application/vnd.github+json" --input -
+'@ | gh api -X PUT repos/Androtim/AnotherLayer/branches/main/protection -H "Accept: application/vnd.github+json" --input -
 ```
 
 ### Step 4: Require Approval for All Outside Collaborators in GitHub Actions
@@ -77,13 +77,13 @@ Fork PR workflow approval returned `HTTP 422 ("Fork PR approval is not allowed f
 
 - **API:**
   ```bash
-  gh api -X PUT repos/Androtim/ReXS/actions/permissions/fork-pr-contributor-approval -f approval_policy=all_external_contributors
+  gh api -X PUT repos/Androtim/AnotherLayer/actions/permissions/fork-pr-contributor-approval -f approval_policy=all_external_contributors
   ```
 - **Or GitHub UI:** **Settings -> Actions -> General -> Fork pull request workflows from outside collaborators -> Require approval for all outside collaborators**.
 
 ### Step 5: Enable Private Vulnerability Reporting & Dependabot Alerts
 ```bash
-gh api -X PUT repos/Androtim/ReXS/private-vulnerability-reporting
-gh api -X PUT repos/Androtim/ReXS/vulnerability-alerts
-gh api -X PUT repos/Androtim/ReXS/automated-security-fixes
+gh api -X PUT repos/Androtim/AnotherLayer/private-vulnerability-reporting
+gh api -X PUT repos/Androtim/AnotherLayer/vulnerability-alerts
+gh api -X PUT repos/Androtim/AnotherLayer/automated-security-fixes
 ```

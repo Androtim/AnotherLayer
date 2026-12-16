@@ -1,6 +1,6 @@
 # Credits & Attribution Ledger
 
-ReXS (working engineering codename for **XBuild**, starting with beta **`XBuild Build 1`**) maintains a permanent attribution ledger for maintainers, code contributors, reviewers, hardware testers, and public technical specifications.
+**AnotherLayer** (public beta series starting with **`AnotherLayer Build 1`**) maintains a permanent attribution ledger for maintainers, code contributors, reviewers, hardware testers, and public technical specifications.
 
 ---
 
@@ -12,22 +12,22 @@ ReXS (working engineering codename for **XBuild**, starting with beta **`XBuild 
 
 ## Contributors
 
-- **[@arthurvanl](https://github.com/arthurvanl) (Arthur)** — Linux Mesa RADV (`AMD Radeon RX 6600`) hardware verification across all probe suites, `rexs-e2e`, and `--m5-render-graph`, non-Windows Vulkan-only probe fixes ([#8](https://github.com/Androtim/ReXS/pull/8), [#10](https://github.com/Androtim/ReXS/pull/10), [#14](https://github.com/Androtim/ReXS/pull/14)), SPIR-V `OpGroupNonUniformQuadBroadcast` / `OpGroupNonUniformQuadSwap` opcode fix ([#9](https://github.com/Androtim/ReXS/pull/9)), `xg_layout` BC5/BC7 & 3D mip-chain unit tests ([#11](https://github.com/Androtim/ReXS/pull/11)), `--wsi-probe` Wayland/X11 rapid-resize smoke harness ([#12](https://github.com/Androtim/ReXS/pull/12)), RDNA2 `v_lshlrev_b32` / `v_sqrt_f32` opcode fixes + `v_rsq_f32` & VOP2 `min`/`max` ([#13](https://github.com/Androtim/ReXS/pull/13)), Vulkan `VK_EXT_subgroup_size_control` / Wave64 adapter probe ([#16](https://github.com/Androtim/ReXS/pull/16)), `--m4-valu-parity` GPU vs Rust ULP verification ([#17](https://github.com/Androtim/ReXS/pull/17)), pure-integer RDNA2 `v_cvt_pkrtz_f16_f32` lowering + `--m4-pkrtz-parity` ([#18](https://github.com/Androtim/ReXS/pull/18), closing [#2](https://github.com/Androtim/ReXS/issues/2)), and pure-`std` Linux `evdev` parser, sysfs gamepad discovery, non-blocking reader, `evdev_to_xinput` mapping & `rexs-evdev-probe` gamepad smoke probe completing Stage 5 (`M4`) ([#20](https://github.com/Androtim/ReXS/pull/20), [#21](https://github.com/Androtim/ReXS/pull/21), [#22](https://github.com/Androtim/ReXS/pull/22), [#23](https://github.com/Androtim/ReXS/pull/23))
-- **[@Duty188](https://github.com/Duty188)** — Adaptive live-budget external surge scaling for `--m5-30min-soak` ([#19](https://github.com/Androtim/ReXS/pull/19)), 5-minute and 30-minute NVIDIA RTX 4070 Nobara Linux 44 soak verification (`6/6` recoveries, `+0.0000 MiB/min` Healthy), and parallel `rexs-rhi` Vulkan test diagnosis
+- **[@arthurvanl](https://github.com/arthurvanl) (Arthur)** — Linux Mesa RADV (`AMD Radeon RX 6600`) hardware verification across all probe suites, `rexs-e2e`, and `--m5-render-graph`, non-Windows Vulkan-only probe fixes ([#8](https://github.com/Androtim/AnotherLayer/pull/8), [#10](https://github.com/Androtim/AnotherLayer/pull/10), [#14](https://github.com/Androtim/AnotherLayer/pull/14)), SPIR-V `OpGroupNonUniformQuadBroadcast` / `OpGroupNonUniformQuadSwap` opcode fix ([#9](https://github.com/Androtim/AnotherLayer/pull/9)), `xg_layout` BC5/BC7 & 3D mip-chain unit tests ([#11](https://github.com/Androtim/AnotherLayer/pull/11)), `--wsi-probe` Wayland/X11 rapid-resize smoke harness ([#12](https://github.com/Androtim/AnotherLayer/pull/12)), RDNA2 `v_lshlrev_b32` / `v_sqrt_f32` opcode fixes + `v_rsq_f32` & VOP2 `min`/`max` ([#13](https://github.com/Androtim/AnotherLayer/pull/13)), Vulkan `VK_EXT_subgroup_size_control` / Wave64 adapter probe ([#16](https://github.com/Androtim/AnotherLayer/pull/16)), `--m4-valu-parity` GPU vs Rust ULP verification ([#17](https://github.com/Androtim/AnotherLayer/pull/17)), pure-integer RDNA2 `v_cvt_pkrtz_f16_f32` lowering + `--m4-pkrtz-parity` ([#18](https://github.com/Androtim/AnotherLayer/pull/18), closing [#2](https://github.com/Androtim/AnotherLayer/issues/2)), and pure-`std` Linux `evdev` parser, sysfs gamepad discovery, non-blocking reader, `evdev_to_xinput` mapping & `rexs-evdev-probe` gamepad smoke probe completing Stage 5 (`M4`) ([#20](https://github.com/Androtim/AnotherLayer/pull/20), [#21](https://github.com/Androtim/AnotherLayer/pull/21), [#22](https://github.com/Androtim/AnotherLayer/pull/22), [#23](https://github.com/Androtim/AnotherLayer/pull/23))
+- **[@Duty188](https://github.com/Duty188)** — Adaptive live-budget external surge scaling for `--m5-30min-soak` ([#19](https://github.com/Androtim/AnotherLayer/pull/19)), 5-minute and 30-minute NVIDIA RTX 4070 Nobara Linux 44 soak verification (`6/6` recoveries, `+0.0000 MiB/min` Healthy), and parallel `rexs-rhi` Vulkan test diagnosis
 
 ---
 
 ## Reviewers & Hardware Testers
 
-- **[@arthurvanl](https://github.com/arthurvanl) (Arthur)** — Full live Linux + AMD Mesa RADV (`RX 6600`, Vulkan `1.4.363`) hardware test suite including 4K RT ON (`SSIM 1.000000`), 30-minute endurance soak (`6/6` recoveries), and `spirv-val` verification ([#1](https://github.com/Androtim/ReXS/issues/1), [#4](https://github.com/Androtim/ReXS/issues/4), [#7](https://github.com/Androtim/ReXS/issues/7))
-- **[@Duty188](https://github.com/Duty188)** — Nobara Linux 44 + NVIDIA RTX 4070 (12 GB) hardware soak testing and multi-GPU adaptive surge scaling diagnosis ([#4](https://github.com/Androtim/ReXS/issues/4), [#7](https://github.com/Androtim/ReXS/issues/7))
+- **[@arthurvanl](https://github.com/arthurvanl) (Arthur)** — Full live Linux + AMD Mesa RADV (`RX 6600`, Vulkan `1.4.363`) hardware test suite including 4K RT ON (`SSIM 1.000000`), 30-minute endurance soak (`6/6` recoveries), and `spirv-val` verification ([#1](https://github.com/Androtim/AnotherLayer/issues/1), [#4](https://github.com/Androtim/AnotherLayer/issues/4), [#7](https://github.com/Androtim/AnotherLayer/issues/7))
+- **[@Duty188](https://github.com/Duty188)** — Nobara Linux 44 + NVIDIA RTX 4070 (12 GB) hardware soak testing and multi-GPU adaptive surge scaling diagnosis ([#4](https://github.com/Androtim/AnotherLayer/issues/4), [#7](https://github.com/Androtim/AnotherLayer/issues/7))
 - **Traktool** — Independent architecture discussions and shared non-code hardware telemetry research (`OrviaKnowledge`)
 
 ---
 
 ## From-Scratch Specification & Public Documentation References
 
-ReXS / XBuild is authored from scratch against public, vendor-published technical documentation:
+AnotherLayer is authored from scratch against public, vendor-published technical documentation:
 
 - **Microsoft PE/COFF & Win64 ABI Specifications** — PE32+ headers, section tables, import directories, `.pdata` unwind metadata, and x86-64 calling conventions (`learn.microsoft.com/windows/win32/debug/pe-format`).
 - **Microsoft DirectX-Specs** — Direct3D 12 resource binding tiers, root signatures, fences, DXR 1.1 inline RayQuery, and DXGI memory budget/swapchain specifications (`microsoft.github.io/DirectX-Specs`).

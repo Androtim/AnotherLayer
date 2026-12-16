@@ -6,7 +6,7 @@
   "rows_lost": 0,
   "event_count": 10,
   "provenance": {
-    "brand": "ReXS",
+    "brand": "AnotherLayer",
     "build_commit": "m5-soak-live",
     "crate_version": "0.1.0",
     "target_os": "windows",
@@ -150,7 +150,7 @@
   "id": "rexs-abba-m5-soak-abba-hardware-small-tex-pool-vram",
   "project": "shared",
   "kind": "benchmark",
-  "title": "ReXS Paired ABBA: small-tex-pool-vram (unpooled_64kib_alignment vs pooled_4kib_suballoc)",
+  "title": "AnotherLayer Paired ABBA: small-tex-pool-vram (unpooled_64kib_alignment vs pooled_4kib_suballoc)",
   "status": "reproduced",
   "summary": "Paired ABBA (N=3) `unpooled_64kib_alignment` vs `pooled_4kib_suballoc` on aligned_vram_bytes (NVIDIA GeForce RTX 4060 Ti): median 4194304.0000 -> 262144.0000 bytes (-93.75%), IQR 0.0000 vs 0.0000, verdict=SignificantGain.",
   "provenance": [

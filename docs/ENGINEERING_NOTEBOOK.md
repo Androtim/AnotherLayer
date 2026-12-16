@@ -1,6 +1,7 @@
-# ReXS / XBuild — Append-Only Engineering Lab Notebook
+# AnotherLayer — Append-Only Engineering Lab Notebook
 
-**Project:** `ReXS` (working/engineering codename during `M0`–`M5`; final product name **`XBuild`** at `M6`, with beta releases named **`Build 1`**, **`Build 2`**, etc. — first public beta: **`XBuild Build 1`**)  
+**Project:** **AnotherLayer** (public beta series starting with **`AnotherLayer Build 1`**, followed by `Build 2`, `Build 3`, etc.)  
+**Repository & Community:** [`https://github.com/Androtim/AnotherLayer`](https://github.com/Androtim/AnotherLayer) · [Fluxer Community](https://fluxer.gg/ZHNO0Lmx)  
 **Maintainer:** Androtim  
 **Target Platforms:** Windows (x86-64) & Linux (x86-64)  
 **Verified Reference Hardware:** Intel Core i7-13700F · NVIDIA GeForce RTX 4060 Ti (8 GB, `7,181 MiB` live budget) · Vulkan `1.4.357` & DirectX 12 (`SM 6.7`, Tier 3, `DXR 1.2`)
@@ -242,7 +243,7 @@ Running native Vulkan directly (removing `vkd3d-proton`), bounding reuse slabs a
 ## Entry #5 — 2026-12-15: Inside the RDNA2-to-SPIR-V Shader Compiler, Wave64→32 / WWM Lowering, Hardware RayQuery, 4K HDR/VRR & General Runtime Shims (`M4` + Block 4, `d660d12`, `70b044f`, `ddad2ef`)
 
 ### 5.1 RDNA2 (`GFX10.3`) Decoding, SSA IR & Mandatory Pass Ordering (`crates/rexs-shader`)
-Console GPU shaders arrive as **AMD RDNA2 (`GFX10.3`)** machine words [3]. Earlier compatibility forks shipped `174` modified HLSL/DXIL shader files (`~638k` lines) to work around tricky console idioms—creating copyright exposure and brittle per-title hacks. ReXS ships **zero** modified shaders and compiles RDNA2 bytecode on the fly:
+Console GPU shaders arrive as **AMD RDNA2 (`GFX10.3`)** machine words [3]. Earlier compatibility forks shipped `174` modified HLSL/DXIL shader files (`~638k` lines) to work around tricky console idioms—creating copyright exposure and brittle per-title hacks. AnotherLayer ships **zero** modified shaders and compiles RDNA2 bytecode on the fly:
 
 ```mermaid
 flowchart LR
@@ -361,7 +362,7 @@ To prove long-run stability on live hardware, we added `--m5-30min-soak` to `rex
 ### 7.1 Real-Time 30-Minute Schedule, External Pressure Cycles & Live `VK_EXT_memory_budget` Loop
 The soak loop runs **`180` sub-ticks** paced strictly by `Instant::now()` wall-clock targets every **`10` seconds**, aggregated into **`31` minute-level telemetry samples (`M00` baseline + `M01`–`M30`)** spanning **`6` consecutive 5-minute stress/recovery cycles**:
 
-1. **Minutes `0–1` (`Baseline`):** `ReXS` holds `67` `64 MiB` `DEVICE_LOCAL` streaming slabs (`4,288 MiB`), a `32.00 MiB` bounded `2 MiB` placed-block reuse pool (`16` slabs), a `16 MiB` ReBAR `Upload` ring, and a `4 MiB` `HOST_CACHED` `Readback` staging buffer (`4,365.99 MiB` total live usage, `2,815.01 MiB` headroom, `60.80%` raw utilization).
+1. **Minutes `0–1` (`Baseline`):** AnotherLayer holds `67` `64 MiB` `DEVICE_LOCAL` streaming slabs (`4,288 MiB`), a `32.00 MiB` bounded `2 MiB` placed-block reuse pool (`16` slabs), a `16 MiB` ReBAR `Upload` ring, and a `4 MiB` `HOST_CACHED` `Readback` staging buffer (`4,365.99 MiB` total live usage, `2,815.01 MiB` headroom, `60.80%` raw utilization).
 2. **Minutes `2–3` (`ExternalSurge`):** An independent `ExternalVulkanPressure` `VkInstance`/`VkDevice` opens and steps real `DEVICE_LOCAL` `vkAllocateMemory` chunks (`320 MiB/sub-tick`) up to **`+1,920.00 MiB` (`+1.875 GiB`)** while honoring a safety guard (`max_safe_total_util = 0.885`, `min_safe_headroom = 800 MiB`) [4]. Simultaneously, Windows/NVIDIA `VK_EXT_memory_budget` tightens our process `heapBudget` from **`7,181.00 MiB` down to `6,920.10 MiB` (`6,919.48 MiB` min)**—pushing raw utilization past `85.98%` and dropping headroom to **`969.82 MiB`**.
 3. **Smooth Closed-Loop Slab Shedding (Zero Hardcoded `if/else` Cliffs):** `AdaptiveVramController` filters live `VK_EXT_memory_budget` utilization through an exponential moving average (`ema_alpha = 0.40`) and enters `Elevated` above `0.82`. Smoothstep actuators (`throttle_factor` peaking at **`0.4000`**, `reported_budget_clamp_ratio` dropping to **`0.8600`**) drive two automatic responses without any VRAM-tier special cases:
    - `VulkanStreamingEngine::apply_adaptive_actuators` multiplies headroom smoothstep (`0.05..0.25`), throttle scaling, and clamp ratio to lower `effective_reuse_cap_bytes` from **`32.00 MiB` down to `12.77 MiB`** and immediately frees only fence-retired (`completed_fence >= retired_fence`) LRU `2 MiB` `VkDeviceMemory` slabs (**`105` slabs evicted** across the 6 cycles, **`0` fence stalls**).
@@ -426,7 +427,7 @@ To avoid false alarms when an external app suddenly opens (`+128 MiB` step jump)
     <line x1="64" y1="305" x2="82" y2="305" stroke="#0f172a" stroke-width="2.6"/>
     <text x="87" y="309">Total Used VRAM</text>
     <line x1="199" y1="305" x2="217" y2="305" stroke="#2563eb" stroke-width="2.5"/>
-    <text x="222" y="309">ReXS Workload</text>
+    <text x="222" y="309">AnotherLayer Workload</text>
     <line x1="329" y1="305" x2="347" y2="305" stroke="#f97316" stroke-width="2.2"/>
     <text x="352" y="309">External Surge (+1.88 GiB)</text>
     <line x1="519" y1="305" x2="537" y2="305" stroke="#64748b" stroke-width="1.8" stroke-dasharray="5 4"/>
@@ -468,7 +469,7 @@ In `crates/rexs-shader`, we added explicit `StageInputAttr` VGPR bindings (`lift
 ### 8.2 Live Vulkan 1.4 Dynamic Rendering, `D32_SFLOAT` Depth Buffer & Bounded Chunked Readback
 In `crates/rexs-rhi/src/vulkan_3d.rs`, `execute_rdna2_3d_graphics` builds a full `1280x720` (`HD 720p`) Vulkan graphics pipeline (`VK_KHR_dynamic_rendering`, zero external crates) [4]:
 
-<svg viewBox="0 0 820 220" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="ReXS Live 3D Vulkan Graphics Pipeline Architecture">
+<svg viewBox="0 0 820 220" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="AnotherLayer Live 3D Vulkan Graphics Pipeline Architecture">
   <rect x="0" y="0" width="820" height="220" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
   <text x="20" y="24" font-family="sans-serif" font-size="13" font-weight="700" fill="#0f172a">Live 3D Graphics Pipeline (RDNA2 -&gt; SPIR-V 1.5 -&gt; RTX 4060 Ti Vulkan 1.4 · 1280x720)</text>
   <rect x="20" y="48" width="138" height="72" rx="6" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.5"/>
@@ -537,7 +538,7 @@ To let 4 or more OS threads execute mapped `W^X` PE64 machine code at the exact 
 - **Per-Thread Static TLS Isolation (`PerThreadStaticTls`):** Each worker thread entering `Pe64Runtime` materializes its own pinned `Box<[u8]>` block initialized with `[template_data | zero_fill]` (`16 B` `"REXS_TLS_INIT\0\0\0"` + `32 B` zero-fill) keyed by OS `ThreadId`. Writing to one thread's static TLS block leaves every sibling thread's block untouched, while `ThreadingRuntime` (`crates/rexs-hle/src/threading.rs`) isolates dynamic Win32 `TlsAlloc`/`TlsSetValue`/`TlsGetValue` slots per `(ThreadId, slot)`.
 - **`.pdata` SEH Unwind Registration (`crates/rexs-runtime/src/seh.rs`):** `SehUnwindTable::register` converts PE32+ `.pdata` entries into sorted `#[repr(C)]` `RuntimeFunctionEntry` (`begin_address`, `end_address`, `unwind_info_address`) structs. On Windows `x86_64`, it calls `RtlAddFunctionTable` against the mapped image base (`actual_base`) and unregisters via `RtlDeleteFunctionTable` in `Drop` (declared *before* `MappedPe64Image` so `RtlDeleteFunctionTable` always executes before `VirtualFree`). On Linux, the same sorted table backs deterministic cross-platform binary-search lookup (`lookup_function_entry`).
 
-<svg viewBox="0 0 820 250" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="ReXS Multi-Threaded PE64, Per-Thread TLS, SEH and Async VFS Architecture">
+<svg viewBox="0 0 820 250" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="AnotherLayer Multi-Threaded PE64, Per-Thread TLS, SEH and Async VFS Architecture">
   <rect x="0" y="0" width="820" height="250" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
   <text x="20" y="24" font-family="sans-serif" font-size="13" font-weight="700" fill="#0f172a">Multi-Threaded PE64 Execution, Per-Thread TLS, .pdata SEH &amp; Async VFS Streaming</text>
   <rect x="20" y="44" width="170" height="86" rx="6" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.5"/>
@@ -626,7 +627,7 @@ Earlier shaders baked numbers directly into instructions or read every input fro
    - `@arthurvanl` tested `--m4-shader-loops` and `--m4-shader-expanded` on Linux + `AMD Radeon RX 6600` (Mesa RADV `Vulkan 1.4.363`), contributing PR `#8` (making `D3D12` optional off Windows) and PR `#9` (fixing `OpGroupNonUniformQuadBroadcast = 365` and `OpGroupNonUniformQuadSwap = 366`, which had been off by one at `364`/`365` and failed `spirv-val`) [5, 10].
    - To make sure an off-by-one SPIR-V opcode can never slip through again, `audit_all_spirv_opcodes_against_khronos_unified_spec` now verifies every single `OP_*`, `CAP_*`, `SC_*`, `DEC_*`, and `EXEC_MODEL_*` constant in `spirv.rs` against the Khronos SPIR-V Unified Spec numeric IDs and asserts zero duplicate opcodes.
 
-<svg viewBox="0 0 820 245" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="ReXS SMEM Uniform Buffers, Bindless Descriptor Indexing, and Atomic RXSC Shader Cache">
+<svg viewBox="0 0 820 245" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="AnotherLayer SMEM Uniform Buffers, Bindless Descriptor Indexing, and Atomic RXSC Shader Cache">
   <rect x="0" y="0" width="820" height="245" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
   <text x="20" y="24" font-family="sans-serif" font-size="13" font-weight="700" fill="#0f172a">RDNA2 SMEM UBOs, Bindless Descriptor Indexing &amp; Atomic Local SPIR-V Cache (`RXSC`)</text>
   <rect x="20" y="42" width="184" height="84" rx="6" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.5"/>
@@ -699,7 +700,7 @@ Earlier shaders baked numbers directly into instructions or read every input fro
 ## Entry #11 — 2026-12-15: Full All-Crates End-to-End Integration Slice (PE64 `W^X` Guest → Async VFS → Cached RDNA2 Shaders → Live Multi-Frame 3D Render on RTX 4060 Ti) (`M5`, Block D)
 
 ### Why We Built This
-Up through Entry #10, each piece of the workspace had been proven individually on real hardware—our PE64 `W^X` loader and multi-threaded HLE shims (`rexs-loader`, `rexs-runtime`, `rexs-hle`), our RDNA2-to-SPIR-V compiler and `RXSC` on-disk cache (`rexs-shader`), our Vulkan 1.4 3D renderer and adaptive VRAM watchdog (`rexs-rhi`), our benchmark reporter (`rexs-bench`), our lossless flight recorder (`rexs-core`), and our repository validator (`xtask`). Before moving toward our `XBuild Build 1` beta cutover, we needed proof that **all 8 crates work together seamlessly as one continuous multi-frame pipeline**—starting from raw PE64 machine code on CPU worker threads, streaming assets asynchronously off a sandboxed disk mount, compiling and caching shaders locally, and rendering 3 distinct `1280x720` depth-tested 3D frames on the RTX 4060 Ti with zero lost telemetry rows (`rows_lost == 0`).
+Up through Entry #10, each piece of the workspace had been proven individually on real hardware—our PE64 `W^X` loader and multi-threaded HLE shims (`rexs-loader`, `rexs-runtime`, `rexs-hle`), our RDNA2-to-SPIR-V compiler and `RXSC` on-disk cache (`rexs-shader`), our Vulkan 1.4 3D renderer and adaptive VRAM watchdog (`rexs-rhi`), our benchmark reporter (`rexs-bench`), our lossless flight recorder (`rexs-core`), and our repository validator (`xtask`). Before moving toward our `AnotherLayer Build 1` beta cutover, we needed proof that **all 8 crates work together seamlessly as one continuous multi-frame pipeline**—starting from raw PE64 machine code on CPU worker threads, streaming assets asynchronously off a sandboxed disk mount, compiling and caching shaders locally, and rendering 3 distinct `1280x720` depth-tested 3D frames on the RTX 4060 Ti with zero lost telemetry rows (`rows_lost == 0`).
 
 ### 11.1 Four-Stage All-Crates Pipeline (`crates/rexs-runtime/src/bin/rexs-e2e.rs`)
 To avoid any merge conflicts with open community PRs (`#1`–`#7`), the integration logic lives cleanly in [`crates/rexs-runtime/src/e2e_pipeline.rs`](../crates/rexs-runtime/src/e2e_pipeline.rs) (plus its binary [`rexs-e2e.rs`](../crates/rexs-runtime/src/bin/rexs-e2e.rs)) and executes four real stages back-to-back:
@@ -1560,12 +1561,12 @@ A single shadow map stretched across an entire outdoor courtyard looks blocky up
 - **[7] Microsoft Corporation.** *Microsoft GDK & Win32 Public Developer Documentation* — Xbox Graphics Texture Layout (`XG` / `XGCreateTextureComputer`), Audio Hardware Acceleration (`AcpHal` / `xapu` / `chad`), `XAudio2`, `XInput` (`XInputGetState`, `XInputSetState`, `XInputGetCapabilities`), `GameInput`, and console media lifecycle interfaces.
 - **[8] Advanced Micro Devices (AMD).** *AMD FidelityFX SDK Open-Source Loader Contract* — `ffxCreateContext`, `ffxDestroyContext`, `ffxQuery`, `ffxDispatch`, quality modes, and Halton jitter guidance. `gpuopen.com/manuals/fidelityfx_sdk/`
 - **[9] European Union & French Republic.** *EU Directive 2009/24/EC (Article 6 — Software Interoperability)*; *French Law No. 2004-575 (LCEN Art. 6-III-2)*; and *General Data Protection Regulation (GDPR)*.
-- **[10] ReXS Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #18, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, `m6-async-endurance-hardware.json`, `m6-async-shader-pool-hardware.json`, `m6-hdr-drs-hardware.json`, `m6-wave-ballot-hardware.json`, and `m6-csm-indirect-hardware.json`).
+- **[10] AnotherLayer Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #23, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, `m6-async-endurance-hardware.json`, `m6-async-shader-pool-hardware.json`, `m6-hdr-drs-hardware.json`, `m6-wave-ballot-hardware.json`, and `m6-csm-indirect-hardware.json`).
 
 ### Credits & Acknowledgments
 
-- **Androtim** — Project Founder, Lead Architect & Maintainer (`ReXS` → `XBuild`; beta series `Build 1`, `Build 2`, ...).
-- **[@arthurvanl](https://github.com/arthurvanl) (Arthur)** — Linux Wayland + Mesa RADV (`AMD Radeon RX 6600`, Vulkan `1.4.363`) hardware verification (`4K RT ON SSIM = 1.000000`, `30`-min soak `6/6` recoveries), `spirv-val` audit ([#7](https://github.com/Androtim/ReXS/issues/7)), and PRs `#8–#14` &amp; `#16–#18` (optional non-Windows D3D12 probes, `OpGroupNonUniformQuadBroadcast`/`QuadSwap` fix, `xg_layout` `BC5`/`BC7`/`3D` mip tests, `--wsi-probe` rapid-resize test, RDNA2 math opcode fixes, Wave64 subgroup size range reporting, `--m4-valu-parity`, and `v_cvt_pkrtz_f16_f32` / `--m4-pkrtz-parity`).
+- **Androtim** — Project Founder, Lead Architect & Maintainer (**AnotherLayer**; beta series `Build 1`, `Build 2`, ...).
+- **[@arthurvanl](https://github.com/arthurvanl) (Arthur)** — Linux Wayland + Mesa RADV (`AMD Radeon RX 6600`, Vulkan `1.4.363`) hardware verification (`4K RT ON SSIM = 1.000000`, `30`-min soak `6/6` recoveries), `spirv-val` audit ([#7](https://github.com/Androtim/AnotherLayer/issues/7)), and PRs `#8–#14` &amp; `#16–#18` (optional non-Windows D3D12 probes, `OpGroupNonUniformQuadBroadcast`/`QuadSwap` fix, `xg_layout` `BC5`/`BC7`/`3D` mip tests, `--wsi-probe` rapid-resize test, RDNA2 math opcode fixes, Wave64 subgroup size range reporting, `--m4-valu-parity`, and `v_cvt_pkrtz_f16_f32` / `--m4-pkrtz-parity`).
 - **[@Duty188](https://github.com/Duty188)** — Nobara Linux 44 (`NVIDIA RTX 4070`, Vulkan) hardware verification (`30`-min soak `6/6` recoveries, `+0.0000 MiB/min` Healthy), PR `#19` (adaptive live-budget external surge scaling), and diagnosing the parallel `rexs-rhi --lib` Vulkan test race.
 - **Traktool** — Independent Compatibility Researcher (hardware/memory forensics on PCIe WC readback cliffs & descriptor pinning, plus `OrviaKnowledge` benchmark schema discussions).
 - **Contributors & Hardware Testers** — Permanently recorded in [`CREDITS.md`](../CREDITS.md).

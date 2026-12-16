@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
-  "display_name": "ReXS",
-  "working_name": "ReXS",
-  "release_name": "XBuild",
+  "display_name": "AnotherLayer",
+  "working_name": "AnotherLayer",
+  "release_name": "AnotherLayer",
   "beta_series": "Build 1, Build 2, ...",
-  "first_beta_release": "XBuild Build 1",
+  "first_beta_release": "AnotherLayer Build 1",
   "beta_milestone": "M9",
   "current_stage": "Stage 7 (M6) First-Boot & Graphics Readiness Active (6 of 10 Stages Complete — M0–M5 Done!)",
   "status_note": "6 of 10 stages complete (M0–M5 100% done after @arthurvanl's pure-std Linux evdev stack in PRs #20–#22 completed Stage 5 / M4!) and Stage 7 (M6) active: Entry #23 hardened xtask policy against newly observed 2026-12-15 DMCA triggers, added DispatchIndirect + maxComputeWorkGroupCount safety pre-clamping to GuestCommandList & PM4, and verified a live 4-pass Vulkan 1.4 2-Cascade Directional Soft Shadow Map (CSM + 3x3 PCF) + vkCmdDispatchIndirect pipeline on RTX 4060 Ti (--m6-csm-indirect, Vulkan-only Windows+Linux: indirect=2, clamped=1 [999,999,999->64], proof=256/256, near_sh=23,994 px, far_sh=12,285 px, soft_pcf_edges=3,993 px, contrast=3.22x, SSIM=0.999991, 0 inversions, 1,382 us GPU, rows_lost == 0).",
@@ -13,7 +13,7 @@
   "contact_email": "contact@minixs.dev",
   "planned_public_domain": "progress.minixs.dev",
   "hosting_provider": "Cloudflare Pages (Cloudflare, Inc., 101 Townsend St, San Francisco, CA 94107, USA)",
-  "brand_transition_rule": "Keep working codename ReXS during M0-M8; transition display_name to XBuild at M9 working beta (starting with XBuild Build 1, followed by Build 2, Build 3, etc.).",
+  "brand_transition_rule": "Official project name is AnotherLayer; public beta releases are named AnotherLayer Build 1, Build 2, Build 3, etc. starting at M9.",
   "verification_rigs": [
     {
       "id": "rig1-nvidia",
@@ -97,6 +97,17 @@
       "m2_bringup_status": "pass",
       "m2_bringup_label": "VERIFIED: 30-Min Soak (6/6 Recoveries, +0.0000 MiB/min Healthy, PR #19)",
       "m4_rayquery_note": "Contributed by @Duty188 on Nobara Linux 44 (NVIDIA RTX 4070 12 GB, Vulkan): adaptive live-budget external surge scaling for --m5-30min-soak (PR #19), verified across 5-min & 30-min endurance soaks (6/6 recoveries, +0.0000 MiB/min OLS Healthy) and parallel rexs-rhi Vulkan test diagnosis",
+      "runtime_fps_status": "pending",
+      "runtime_fps_label": "Full FPS Benchmarks: Planned in Stage 9 (M8)"
+    },
+    {
+      "id": "rig4-nvidia-rtx5090",
+      "label": "NVIDIA RTX 5090 32 GB (Community Tester)",
+      "os": "Windows 11 x64 (Driver 621.47)",
+      "backends": ["Vulkan"],
+      "m2_bringup_status": "pass",
+      "m2_bringup_label": "VERIFIED: 30-Min Soak (6/6 Recoveries, +0.0000 MiB/min Healthy)",
+      "m4_rayquery_note": "Verified on Windows 11 x64 (NVIDIA RTX 5090 32 GB, driver 621.47, commit 516c98c, Community Tester): 30-min soak PASS (6/6 recoveries, steady_ols=+0.0000 MiB/min, watchdog=Healthy, rows_lost=0)",
       "runtime_fps_status": "pending",
       "runtime_fps_label": "Full FPS Benchmarks: Planned in Stage 9 (M8)"
     },

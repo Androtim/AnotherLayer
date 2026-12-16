@@ -6,7 +6,7 @@ Please **do not** open a public GitHub issue for security vulnerabilities, crede
 
 Instead, report them privately using one of these channels:
 
-1. **GitHub Security Advisories (recommended once public):** Open a private advisory at `https://github.com/Androtim/ReXS/security/advisories/new`.
+1. **GitHub Security Advisories (recommended once public):** Open a private advisory at `https://github.com/Androtim/AnotherLayer/security/advisories/new`.
 2. **Direct Security & Copyright-Takedown Contact:** Email `contact@minixs.dev` directly for security disclosures, copyright/DMCA takedown requests, or urgent attribution/privacy requests.
 3. **Direct Maintainer Contact:** Contact `@Androtim` directly via private maintainer channels if advisories are not yet enabled.
 
@@ -21,7 +21,7 @@ We aim to acknowledge private reports promptly and remove or patch confirmed iss
 
 ## Zero-Tolerance Policy for Prohibited Content
 
-ReXS is built strictly from scratch using public hardware and API specifications. Contributions, issues, or attachments containing any of the following will be rejected and removed immediately:
+AnotherLayer is built strictly from scratch using public hardware and API specifications. Contributions, issues, or attachments containing any of the following will be rejected and removed immediately:
 
 - **Third-party copyrighted binaries or assets:** Proprietary executables, archives, textures, audio, or raw data dumps.
 - **Modified or extracted shaders:** Proprietary shader binaries, patched shaders, or decompiled shader dumps.

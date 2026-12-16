@@ -1,6 +1,6 @@
 # Accessibility Statement
 
-ReXS / **XBuild** and the public progress tracker at `https://progress.minixs.dev/` are designed to be readable and usable across desktop, mobile, and assistive technologies.
+**AnotherLayer** and the public progress tracker at `https://progress.minixs.dev/` are designed to be readable and usable across desktop, mobile, and assistive technologies.
 
 ## Current Accessibility Practices
 - **Color Contrast & Theme Choice:** The progress tracker defaults to a high-contrast light theme with an optional dark mode toggle saved locally in the browser (`rexs-theme`).

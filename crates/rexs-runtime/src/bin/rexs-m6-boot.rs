@@ -274,7 +274,7 @@ fn main() -> ExitCode {
     let run_start = Instant::now();
     let recorder = FlightRecorder::new(ProvenanceMetadata::new(
         "m6-first-boot-hardware",
-        "XBuild",
+        "AnotherLayer",
         "rexs-m6-boot",
         HostCpuFeatures {
             sse4_2: true,
@@ -516,7 +516,7 @@ fn main() -> ExitCode {
         "user32.dll",
         "CreateWindowExA",
         HleCallArgs::CreateWindowEx(CreateWindowDesc {
-            title: "XBuild M6 First-Boot Presentation".to_owned(),
+            title: "AnotherLayer M6 First-Boot Presentation".to_owned(),
             width: M4_3D_WIDTH as i32,
             height: M4_3D_HEIGHT as i32,
             ..CreateWindowDesc::default()

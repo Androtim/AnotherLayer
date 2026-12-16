@@ -6,7 +6,7 @@
   "rows_lost": 0,
   "event_count": 12,
   "provenance": {
-    "brand": "ReXS",
+    "brand": "AnotherLayer",
     "build_commit": "m2-part1-synthetic",
     "crate_version": "0.1.0",
     "target_os": "windows",

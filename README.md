@@ -1,8 +1,10 @@
-# ReXS (→ XBuild)
+# AnotherLayer
 
-**ReXS** is the working engineering codename for **XBuild**, an independent Windows and Linux compatibility layer built from scratch against public hardware and API specifications.
+<img src="./site/anotherlayer-logo.svg" alt="AnotherLayer logo" width="88" align="right" />
 
-> **Naming (`ReXS` -> `XBuild`):** `ReXS` is the working/engineering codename during bring-up (`M0`–`M8`) — Rust crate names (`rexs-*`), CLI binaries (`rexs-*`), and repository slug (`Androtim/ReXS`) stay unchanged so nothing breaks. At working beta (`M9`), the public product launches as **XBuild** (with beta releases named **`Build 1`**, **`Build 2`**, etc., starting with **`XBuild Build 1`**) via [`progress/config.json`](./progress/config.json).
+**AnotherLayer** is an independent Windows and Linux compatibility layer built from scratch against public hardware and API specifications.
+
+> **Naming & Beta Releases:** The project name is **AnotherLayer**, with public beta releases named **`AnotherLayer Build 1`**, **`Build 2`**, **`Build 3`**, and so on via [`progress/config.json`](./progress/config.json). Internal Rust workspace crate names (`rexs-*`) and CLI binaries (`rexs-*`) stay unchanged so contributor forks, Cargo commands, and CI workflows keep working smoothly.
 
 ## Workspace Layout
 
@@ -19,18 +21,19 @@
 
 ## Progress Tracking & Live Dashboard (`progress/` & `site/`)
 
-- [`progress/config.json`](./progress/config.json) — Display branding (`display_name`, `release_name: "XBuild"`, `first_beta_release: "XBuild Build 1"`), current milestone stage, and hardware rig definitions.
-- [`progress/milestones.json`](./progress/milestones.json) — 10-stage gate ledger from `M0` through `M9` (**`XBuild Build 1`** beta, followed by `Build 2`, `Build 3`, ...).
+- [`progress/config.json`](./progress/config.json) — Display branding (`display_name`, `release_name: "AnotherLayer"`, `first_beta_release: "AnotherLayer Build 1"`), current milestone stage, and hardware rig definitions.
+- [`progress/milestones.json`](./progress/milestones.json) — 10-stage gate ledger from `M0` through `M9` (**`AnotherLayer Build 1`** beta, followed by `Build 2`, `Build 3`, ...).
 - [`progress/devlog/`](./progress/devlog/README.md) — Structured daily engineering logs (`YYYY-MM-DD.json`) + `index.json`.
 - [`progress/traces/`](./progress/traces/m0-adaptive-vram-trace.json) — Synthetic unit-harness telemetry traces emitted by `rexs-rhi` + `rexs-bench`.
 - Live Progress Tracker: **[`https://progress.minixs.dev/`](https://progress.minixs.dev/)** — published from [`site/`](./site/index.html) (static source reading from `progress/`, also previewable locally).
+- Community & Updates: **[Fluxer Community](https://fluxer.gg/ZHNO0Lmx)** · **[GitHub Repository](https://github.com/Androtim/AnotherLayer)**
 
 ## Build & Verification
 
-Set `CARGO_TARGET_DIR` inside the workspace to keep build artifacts off the system drive:
+Set `CARGO_TARGET_DIR` inside your local workspace clone to keep build artifacts off the system drive:
 
 ```powershell
-$env:CARGO_TARGET_DIR = "D:\ReXS\target"
+$env:CARGO_TARGET_DIR = "$PWD\target"
 ```
 
 If building on Windows with the GNU toolchain (`x86_64-pc-windows-gnu` + MSYS2 `mingw64`):
@@ -72,6 +75,6 @@ cargo deny check licenses
 
 ## Non-Affiliation & Trademark Disclaimer
 
-**XBuild** / **ReXS** is an independent interoperability and research software project built from scratch. It has **no affiliation, partnership, sponsorship, or endorsement** with Microsoft, AMD, NVIDIA, Intel, Khronos Group, or any other hardware or software vendor. All third-party product, API, architecture, and company names appear strictly as plain-text technical references for compatibility documentation and hardware verification, and remain the trademarks of their respective owners.
+**AnotherLayer** is an independent interoperability and research software project built from scratch. It has **no affiliation, partnership, sponsorship, or endorsement** with Microsoft, AMD, NVIDIA, Intel, Khronos Group, or any other hardware or software vendor. All third-party product, API, architecture, and company names appear strictly as plain-text technical references for compatibility documentation and hardware verification, and remain the trademarks of their respective owners.
 
-ReXS and XBuild enforce a strict **zero-keys, zero-decryption, and zero-proprietary-files** rule: this repository contains zero encryption or signing keys, zero decryption or copy-protection bypass routines, and zero third-party copyrighted binaries, assets, shaders, or proprietary SDK headers.
+AnotherLayer enforces a strict **zero-keys, zero-decryption, and zero-proprietary-files** rule: this repository contains zero encryption or signing keys, zero decryption or copy-protection bypass routines, and zero third-party copyrighted binaries, assets, shaders, or proprietary SDK headers.

@@ -1483,11 +1483,11 @@ mod tests {
         assert_eq!(q3.state, MEM_RESERVE);
         assert_eq!(q3.region_size, 4096);
 
-        vm.write_guest_bytes(base, b"XBuild").unwrap();
+        vm.write_guest_bytes(base, b"AnotherLayer").unwrap();
         let old = vm.virtual_protect(base, 4096, PAGE_EXECUTE_READ).unwrap();
         assert_eq!(old, PAGE_READWRITE);
         assert!(vm.write_guest_bytes(base, b"Nope").is_err());
-        assert_eq!(vm.read_guest_bytes(base, 6).unwrap(), b"XBuild");
+        assert_eq!(vm.read_guest_bytes(base, 12).unwrap(), b"AnotherLayer");
 
         // RWX protect rejected.
         assert_eq!(

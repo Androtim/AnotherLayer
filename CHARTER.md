@@ -1,6 +1,6 @@
-# ReXS (→ XBuild) Architecture Charter
+# AnotherLayer Architecture Charter
 
-> **Scope & Design Basis:** Standalone architecture and engineering charter for **ReXS** (working engineering codename during `M0`–`M8`; public product name **XBuild**, starting with beta **`XBuild Build 1`**, followed by `Build 2`, etc. at `M9`), a Windows + Linux compatibility layer built from scratch. Grounded strictly in public hardware/API specifications and empirical hardware verification.
+> **Scope & Design Basis:** Standalone architecture and engineering charter for **AnotherLayer** (starting with public beta **`AnotherLayer Build 1`**, followed by `Build 2`, `Build 3`, etc. at `M9`), a Windows + Linux compatibility layer built from scratch. Grounded strictly in public hardware/API specifications and empirical hardware verification.
 
 ---
 
@@ -20,7 +20,7 @@
 
 ## 2. Target Platforms & Workspace Architecture
 
-ReXS targets **Windows x86-64** and **Linux x86-64** with a strict acyclic workspace dependency DAG:
+AnotherLayer targets **Windows x86-64** and **Linux x86-64** with a strict acyclic workspace dependency DAG:
 
 - `crates/rexs-core` — Leaf shared crate: build metadata, structured `RexsError`, platform/ISA capability summaries, and lossless telemetry records.
 - `crates/rexs-loader` — From-scratch PE32+ parser, RVA mapper, import/exception directory inspection, and (M1+) static TLS + eager `.pdata` AMD-ISA rewriter (`clzero`, `insertq`, `extrq`, `wait` -> native x86-64/SSE2 thunks).
@@ -47,7 +47,7 @@ ReXS targets **Windows x86-64** and **Linux x86-64** with a strict acyclic works
 ## 4. GPU VA Page Table & Closed-Loop Adaptive Memory Architecture
 
 ### 4.1 2-Level `64 KiB` GPU VA Page Table
-Guest shaders embed raw 64-bit GPU virtual addresses inside constant buffers, structured buffers, and raytracing instance descriptors. ReXS maps guest `u64` GPUVAs to host `VkDeviceAddress` / D3D12 GPUVAs via a shared **2-level `64 KiB` page table** backed by pinned buffer memory, with a fast-path single-arena base rebase and explicit bounds checking returning `(0, 0, 0, 0)` on out-of-bounds reads.
+Guest shaders embed raw 64-bit GPU virtual addresses inside constant buffers, structured buffers, and raytracing instance descriptors. AnotherLayer maps guest `u64` GPUVAs to host `VkDeviceAddress` / D3D12 GPUVAs via a shared **2-level `64 KiB` page table** backed by pinned buffer memory, with a fast-path single-arena base rebase and explicit bounds checking returning `(0, 0, 0, 0)` on out-of-bounds reads.
 
 ### 4.2 Strict 5-Class Directional Ownership
 CPU->GPU uploads and GPU->CPU readbacks never share a single WC ReBAR heap:
@@ -124,12 +124,12 @@ Every milestone enforces a **"Delete Before Advancing"** declutter audit (purge 
 | **M6** | **First Boot & Early Rendering** | Booting complex real-world 64-bit workloads through init, asset streaming, loading screens, and first live 3D frames without crashing. |
 | **M7** | **Full Graphics, Audio & Stability Fixes** | Fixing missing shader ops, lighting/shadow/RT artifacts, audio/video sync, controller input responsiveness, and long-session memory stability. |
 | **M8** | **Multi-Vendor Parity & Performance Tuning** | Verifying NVIDIA, AMD (Windows + Linux Mesa RADV), and Intel Arc with repeatable `N >= 3` paired `ABBA` FPS, 1% low frame-pacing, and 4K visual parity (`SSIM >= 0.990`) checks. |
-| **M9** | **First Public Beta (`XBuild Build 1`)** | Final build hardening, launcher support, automated reproducible build & `LICENSE` v1.0 manifest check, release notes, and public beta rollout as **`XBuild Build 1`** (followed by `Build 2`, `Build 3`, ...). |
+| **M9** | **First Public Beta (`AnotherLayer Build 1`)** | Final build hardening, launcher support, automated reproducible build & `LICENSE` v1.0 manifest check, release notes, and public beta rollout as **`AnotherLayer Build 1`** (followed by `Build 2`, `Build 3`, ...). |
 
 ---
 
 ## 8. Non-Affiliation, Trademark Disclaimer & Zero-Material Rule
 
-**XBuild** / **ReXS** is an independent software project built from scratch for hardware and API interoperability. It has **no affiliation, partnership, sponsorship, or endorsement** with Microsoft, AMD, NVIDIA, Intel, Khronos Group, or any other hardware or software vendor. Any third-party company, hardware, API, or specification names appear strictly as plain-text technical references and remain the trademarks of their respective owners.
+**AnotherLayer** is an independent software project built from scratch for hardware and API interoperability. It has **no affiliation, partnership, sponsorship, or endorsement** with Microsoft, AMD, NVIDIA, Intel, Khronos Group, or any other hardware or software vendor. Any third-party company, hardware, API, or specification names appear strictly as plain-text technical references and remain the trademarks of their respective owners.
 
-ReXS and XBuild maintain an absolute **zero-keys, zero-decryption, and zero-proprietary-files** rule: zero encryption or signing keys, zero decryption or security-bypass routines, and zero third-party copyrighted binaries, assets, shaders, or proprietary SDK headers are permitted in this repository.
+AnotherLayer maintains an absolute **zero-keys, zero-decryption, and zero-proprietary-files** rule: zero encryption or signing keys, zero decryption or security-bypass routines, and zero third-party copyrighted binaries, assets, shaders, or proprietary SDK headers are permitted in this repository.
