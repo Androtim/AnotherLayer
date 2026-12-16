@@ -15,7 +15,7 @@ pub(super) const LAYOUT: &str = concat!(
 pub(super) const PIXEL: &str = r"
 Texture2D<float4> image : register(t0);
 SamplerState nearest : register(s0);
-float4 ps(float4 uv : TEXCOORD0) : SV_Target0 { return image.Sample(nearest, uv.xy); }
+float4 ps(RasterVertex v) : SV_Target0 { return image.Sample(nearest, v.attr.xy); }
 ";
 
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_gpu_descriptor_handle

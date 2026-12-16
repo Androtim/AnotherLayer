@@ -122,6 +122,17 @@ impl Compiler {
     }
 }
 
+// Share the VS output and PS input declaration: even an unused position
+// precedes the attribute so both stages agree on its register.
+// Spec: https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/dx-graphics-hlsl-signatures
+// Spec: https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/dx-graphics-hlsl-semantics
+const INTERFACE: &str = r"
+struct RasterVertex {
+    float4 position : SV_Position;
+    float4 attr : TEXCOORD0;
+};
+";
+
 // Six independent position/attribute pairs. No dynamic cbuffer array indexing.
 // Spec: https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-constants-directly-in-the-root-signature
 // Spec: https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/dx-graphics-hlsl-semantics
@@ -129,19 +140,22 @@ const VERTEX: &str = r"
 cbuffer Vertices : register(b0) {
     float4 p0, a0, p1, a1, p2, a2, p3, a3, p4, a4, p5, a5;
 };
-float4 vs(uint id : SV_VertexID, out float4 attr : TEXCOORD0) : SV_Position {
-    if (id == 0) { attr = a0; return p0; }
-    if (id == 1) { attr = a1; return p1; }
-    if (id == 2) { attr = a2; return p2; }
-    if (id == 3) { attr = a3; return p3; }
-    if (id == 4) { attr = a4; return p4; }
-    attr = a5;
-    return p5;
+RasterVertex vertex(float4 position, float4 attr) {
+    RasterVertex result = { position, attr };
+    return result;
+}
+RasterVertex vs(uint id : SV_VertexID) {
+    if (id == 0) return vertex(p0, a0);
+    if (id == 1) return vertex(p1, a1);
+    if (id == 2) return vertex(p2, a2);
+    if (id == 3) return vertex(p3, a3);
+    if (id == 4) return vertex(p4, a4);
+    return vertex(p5, a5);
 }
 ";
 
 pub(super) const GRADIENT: &str = r"
-float4 ps(float4 color : TEXCOORD0) : SV_Target0 { return color; }
+float4 ps(RasterVertex v) : SV_Target0 { return v.attr; }
 ";
 
 pub(super) struct Shaders {
@@ -158,8 +172,8 @@ impl Shaders {
         let compiler = Compiler::open()?;
         Ok(Self {
             root: compiler.compile(&definition, c"Layout", c"rootsig_1_0")?,
-            vs: compiler.compile(VERTEX, c"vs", c"vs_5_1")?,
-            ps: compiler.compile(pixel, c"ps", c"ps_5_1")?,
+            vs: compiler.compile(&format!("{INTERFACE}{VERTEX}"), c"vs", c"vs_5_1")?,
+            ps: compiler.compile(&format!("{INTERFACE}{pixel}"), c"ps", c"ps_5_1")?,
         })
     }
 }
