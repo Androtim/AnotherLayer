@@ -53,16 +53,27 @@ pub(super) fn open_pair<T>(
     candidates: impl Iterator<Item = [u8; 8]>,
     mut open: impl FnMut([u8; 8]) -> super::ProbeResult<T>,
 ) -> super::ProbeResult<T> {
+    let mut skipped = String::new();
     for id in candidates {
         match open(id) {
-            Ok(devices) => return Ok(devices),
-            Err(err) => eprintln!("[m2] skipping LUID {}: {err}", format_luid_hex(&id)),
+            Ok(devices) => {
+                if !skipped.is_empty() {
+                    eprint!("{skipped}");
+                }
+                return Ok(devices);
+            }
+            Err(err) => {
+                let _ = writeln!(
+                    skipped,
+                    "[m2] skipping LUID {}: {err}",
+                    format_luid_hex(&id)
+                );
+            }
         }
     }
-    Err(
-        "no common single-node hardware adapter with valid matching LUID and required features"
-            .into(),
-    )
+    Err(format!(
+        "{skipped}no common single-node hardware adapter with valid matching LUID and required features"
+    ).into())
 }
 
 pub(super) fn check_clear(backend: &str, got: &Frame, reference: &Frame) -> Result<(), String> {
@@ -98,7 +109,7 @@ impl Comparison {
     }
 }
 
-fn validate(frame: &Frame, scene: &str) -> Result<(), String> {
+fn validate(backend: &str, frame: &Frame, scene: &str) -> Result<(), String> {
     if frame.scene != scene
         || frame.width != SIZE
         || frame.height != SIZE
@@ -106,7 +117,7 @@ fn validate(frame: &Frame, scene: &str) -> Result<(), String> {
         || frame.draw_calls == 0
     {
         return Err(format!(
-            "invalid {scene} readback: {} {}x{}, {} bytes, {} draws",
+            "invalid {backend} {scene} readback: {} {}x{}, {} bytes, {} draws",
             frame.scene,
             frame.width,
             frame.height,
@@ -145,12 +156,17 @@ pub(super) fn compare(
     if full && d3d.is_none() {
         return Err("full parity requires D3D12 and Vulkan".into());
     }
+    for (i, scene) in SCENES.iter().copied().enumerate() {
+        validate("reference", &reference[i], scene)?;
+        validate("vulkan", &vk[i], scene)?;
+        if let Some(dx) = d3d {
+            validate("d3d12", &dx[i], scene)?;
+        }
+    }
     let mut scratch = std::array::from_fn(|_| vec![255; FRAME_BYTES]);
     let mut scores = Vec::new();
     let mut pair = |name, left: &Draws, right: &Draws| -> Result<(), String> {
         for (i, scene) in SCENES.iter().copied().enumerate() {
-            validate(&left[i], scene)?;
-            validate(&right[i], scene)?;
             let a = &left[i].framebuffer_rgba8;
             let b = &right[i].framebuffer_rgba8;
             let ssim = compute_ssim_rgba8(a, b, SIZE, SIZE);
@@ -284,6 +300,16 @@ mod tests {
         assert_eq!(chosen, [2; 8]);
         assert_eq!(tried, [[1; 8], [2; 8]]);
         assert!(open_pair(std::iter::empty(), Ok).is_err());
+        let err = open_pair([[1; 8], [2; 8]].into_iter(), |id| {
+            if id[0] == 1 {
+                require_budget(false)?;
+            }
+            Err::<(), _>("D3D12 initialization failed".into())
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("0101010101010101: M2 requires VK_EXT_memory_budget"));
+        assert!(err.contains("0202020202020202: D3D12 initialization failed"));
     }
 
     #[test]
@@ -423,7 +449,15 @@ mod tests {
                 3 => bad.swap(0, 1),
                 _ => bad[1].draw_calls = 0,
             }
-            assert!(compare(&f, &bad, Some(&f), true).is_err());
+            for (backend, reference, vk, dx) in [
+                ("reference", &bad, &f, &f),
+                ("vulkan", &f, &bad, &f),
+                ("d3d12", &f, &f, &bad),
+            ] {
+                let err = compare(reference, vk, Some(dx), true).err().unwrap();
+                assert!(err.contains(backend), "{err}");
+                assert!(err.contains("oracle_"), "{err}");
+            }
         }
         let mut bad = f.clone();
         bad[1].framebuffer_rgba8.fill(0);

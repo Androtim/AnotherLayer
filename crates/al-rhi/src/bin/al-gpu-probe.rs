@@ -400,7 +400,7 @@ fn main() -> ExitCode {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: al-gpu-probe [--full-parity | --m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m4-valu-parity | --m4-pkrtz-parity | --m5-soak | --m5-30min-soak | --m5-render-graph | --m5-pso-matrix | --m5-pm4-live | --m6-mrt-deferred | --m6-async-endurance | --m6-async-shader-pool | --m6-hdr-drs | --m6-wave-ballot | --m6-csm-indirect | --m6-gpu-cull-hiz | --m6-tiled-ssao | --m6-skinning-particles | --m6-taa-ibl | --m7-volumetric-ssr | --m7-rt-hybrid | --m7-shader-isa | --m7-meshlet-lod | --m7-full-stack | --m8-perf-matrix | --m8-upscaler | --m8-swapchain-present | --wsi-probe] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]\nM2 defaults to full parity on Windows and Vulkan-only elsewhere. --full-parity requires both backends on the same hardware.\nDefault M2 trace on success: {}\nFailed full comparisons go to target/m2-live-failed.json. With --out, an aborted M2 run writes an error report to the requested path.",
+                    "Usage: al-gpu-probe [--full-parity | --m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m4-valu-parity | --m4-pkrtz-parity | --m5-soak | --m5-30min-soak | --m5-render-graph | --m5-pso-matrix | --m5-pm4-live | --m6-mrt-deferred | --m6-async-endurance | --m6-async-shader-pool | --m6-hdr-drs | --m6-wave-ballot | --m6-csm-indirect | --m6-gpu-cull-hiz | --m6-tiled-ssao | --m6-skinning-particles | --m6-taa-ibl | --m7-volumetric-ssr | --m7-rt-hybrid | --m7-shader-isa | --m7-meshlet-lod | --m7-full-stack | --m8-perf-matrix | --m8-upscaler | --m8-swapchain-present | --wsi-probe] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]\n\nM2 uses Vulkan on this platform and also requires D3D12 on Windows.\nWindows full check on one GPU: al-gpu-probe --full-parity --out m2-result.json\nDefault M2 trace on success: {}\nCompleted Windows draw comparisons that fail SSIM, RGB or alpha write target/m2-live-failed.json.\nEarlier failures, including clear mismatch, leave the default trace untouched.\nUse --out to save the result or an error report to a specific path. Check the exit code first.",
                     default_trace_path(ProbeMode::M2Bringup).display()
                 );
                 return ExitCode::SUCCESS;
@@ -571,24 +571,29 @@ fn run_m2(require_full: bool) -> ProbeResult<M2Report> {
 
     // 2. Live Vulkan 1.3/1.4 Bring-Up + Budget + GPU Oracles
     let mut vk_adapters = enumerate_vulkan_adapters()?;
-    println!("[vulkan] enumerated {} adapter(s):", vk_adapters.len());
+    // Keep adapter details in the diagnostic even if the caller only shares the JSON.
+    let mut inventory = format!("[vulkan] enumerated {} adapter(s):\n", vk_adapters.len());
     for a in &vk_adapters {
-        println!(
-            "  #{}: `{}` (vendor=0x{:04x} device=0x{:04x} api={} discrete={} baseline={} luid={} valid={} node_mask={})",
+        let _ = writeln!(
+            inventory,
+            "  #{}: `{}` (vendor=0x{:04x} device=0x{:04x} api={} discrete={} baseline={} luid={} valid={} node_mask={} memory_budget={}){}",
             a.index,
             a.device_name,
             a.vendor_id,
             a.device_id,
             a.api_version_string(),
             a.is_discrete,
-            a.capabilities.meets_baseline(), format_luid_hex(&a.adapter_luid), a.luid_valid, a.device_node_mask
+            a.capabilities.meets_baseline(), format_luid_hex(&a.adapter_luid), a.luid_valid, a.device_node_mask,
+            a.capabilities.memory_budget,
+            if a.is_hardware_gpu { "" } else { " excluded: M2 requires a physical GPU" }
         );
     }
 
     let (mut vk_dev, d3d) = if cfg!(windows) {
-        let adapters = enumerate_d3d12_adapters()?;
+        let adapters = enumerate_d3d12_adapters().map_err(|err| format!("{inventory}{err}"))?;
         for a in &adapters {
-            println!(
+            let _ = writeln!(
+                inventory,
                 "[dxgi] #{} `{}` luid={} software={}",
                 a.index,
                 a.description,
@@ -622,11 +627,15 @@ fn run_m2(require_full: bool) -> ProbeResult<M2Report> {
                 return Err("D3D12 requires SM 6.6 and Tier 3".into());
             }
             Ok((vk, dx))
-        })?;
+        })
+        .map_err(|err| format!("{inventory}{err}"))?;
         (vk, Some(dx))
     } else {
-        (VulkanDevice::new_for_m2(Some(&recorder))?, None)
+        let vk =
+            VulkanDevice::new_for_m2(Some(&recorder)).map_err(|err| format!("{inventory}{err}"))?;
+        (vk, None)
     };
+    print!("{inventory}");
     if !vk_dev.adapter_info().is_hardware_gpu || !vk_dev.capabilities().supports_baseline_bindless()
     {
         return Err(
@@ -752,6 +761,10 @@ fn run_m2(require_full: bool) -> ProbeResult<M2Report> {
     full_json.push_str(",\n");
     full_json.push_str("  \"hardware_probe\": {\n");
     full_json.push_str("    \"memory_accounting\": \"DeviceLocal and placed_reuse counters track logical allocator records only\",\n");
+    full_json.push_str(
+        r#"    "timing": {"source":"host wall time including fence waits","gpu_timestamps":false,"fps_mean":"1000 / mean host sample in ms (0.05 ms floor per sample)"},"#,
+    );
+    full_json.push('\n');
     full_json.push_str("    \"vulkan\": {\n");
     let _ = writeln!(full_json, "      \"luid_valid\": {},", vk_info.luid_valid);
     let _ = writeln!(
