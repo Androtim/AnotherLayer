@@ -21,6 +21,7 @@ pub mod vfs;
 pub mod video_bridge;
 pub mod vmem;
 pub mod window;
+pub mod winsock_sandbox;
 pub mod xg_layout;
 
 pub use async_io::{
@@ -123,6 +124,12 @@ pub use window::{
     PM_REMOVE, SIZE_MINIMIZED, SIZE_RESTORED, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
     SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWNORMAL, WM_CREATE, WM_DESTROY, WM_QUIT,
     WM_SHOWWINDOW, WM_SIZE,
+};
+pub use winsock_sandbox::{
+    SandboxAddrInfo, SandboxSockAddr, WinsockSandbox, WinsockSandboxStats, WsaDataInfo, AF_INET,
+    AF_INET6, AF_UNSPEC, INVALID_SOCKET, IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP, SOCKET_ERROR,
+    SOCK_DGRAM, SOCK_STREAM, WINSOCK_VERSION_2_2, WSAEADDRINUSE, WSAEAFNOSUPPORT, WSAEHOSTUNREACH,
+    WSAEINVAL, WSAENOTSOCK, WSANOTINITIALISED, WSAVERNOTSUPPORTED, WSA_SUCCESS,
 };
 pub use xg_layout::{
     compute_texture_layout, XgComputerHandle, XgFormat, XgLayoutRuntime, XgMipLevelLayout,
@@ -1874,6 +1881,167 @@ mod tests {
             raised_after.value,
             HleCallValue::I32(EXCEPTION_CONTINUE_SEARCH)
         );
+        assert_eq!(rec.snapshot(64).rows_lost, 0);
+    }
+
+    #[test]
+    fn hle_dispatch_shared_offline_winsock_sandbox_loopback_and_host_unreach() {
+        for sym in [
+            "WSAStartup",
+            "WSACleanup",
+            "socket",
+            "closesocket",
+            "bind",
+            "connect",
+            "getaddrinfo",
+        ] {
+            assert_eq!(
+                classify_import(
+                    "ws2_32.dll",
+                    &ImportSymbol::ByName {
+                        hint: 0,
+                        name: sym.to_owned()
+                    }
+                ),
+                ImportResolution::HleImplemented
+            );
+        }
+
+        let rec = test_recorder();
+        let ctx = std::sync::Arc::new(std::sync::Mutex::new(
+            HleRuntimeContext::new(HleRuntimeConfig::default()).unwrap(),
+        ));
+
+        let startup = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "ws2_32.dll",
+            "WSAStartup",
+            HleCallArgs::WsaStartup {
+                requested_version: WINSOCK_VERSION_2_2,
+            },
+            &rec,
+        )
+        .unwrap();
+        assert!(matches!(startup.value, HleCallValue::WsaData(Ok(_))));
+
+        let HleCallValue::U64(sock) = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "ws2_32.dll",
+            "socket",
+            HleCallArgs::SocketCreate {
+                af: AF_INET,
+                sock_type: SOCK_STREAM,
+                protocol: IPPROTO_TCP,
+            },
+            &rec,
+        )
+        .unwrap()
+        .value
+        else {
+            panic!("expected synthetic socket handle");
+        };
+        assert_ne!(sock, INVALID_SOCKET);
+
+        let bind_loopback = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "ws2_32.dll",
+            "bind",
+            HleCallArgs::SocketAddr {
+                sock,
+                addr: SandboxSockAddr::ipv4([127, 0, 0, 1], 27015),
+            },
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(bind_loopback.value, HleCallValue::I32(WSA_SUCCESS));
+
+        let connect_ext = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "ws2_32.dll",
+            "connect",
+            HleCallArgs::SocketAddr {
+                sock,
+                addr: SandboxSockAddr::ipv4([8, 8, 8, 8], 443),
+            },
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(connect_ext.value, HleCallValue::I32(SOCKET_ERROR));
+
+        let last_err = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "ws2_32.dll",
+            "WSAGetLastError",
+            HleCallArgs::None,
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(last_err.value, HleCallValue::I32(WSAEHOSTUNREACH));
+
+        let gai_ext = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "ws2_32.dll",
+            "getaddrinfo",
+            HleCallArgs::GetAddrInfo {
+                node: Some("example.com".to_owned()),
+                service: Some("443".to_owned()),
+                af_hint: AF_UNSPEC,
+                sock_type_hint: SOCK_STREAM,
+            },
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(
+            gai_ext.value,
+            HleCallValue::AddrInfoList(Err(WSAEHOSTUNREACH))
+        );
+
+        let gai_local = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "ws2_32.dll",
+            "getaddrinfo",
+            HleCallArgs::GetAddrInfo {
+                node: Some("localhost".to_owned()),
+                service: Some("27015".to_owned()),
+                af_hint: AF_INET,
+                sock_type_hint: SOCK_STREAM,
+            },
+            &rec,
+        )
+        .unwrap();
+        assert!(matches!(
+            gai_local.value,
+            HleCallValue::AddrInfoList(Ok(ref list)) if list.len() == 1
+        ));
+
+        let closed = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "ws2_32.dll",
+            "closesocket",
+            HleCallArgs::Handle(sock),
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(closed.value, HleCallValue::I32(WSA_SUCCESS));
+
+        let cleanup = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "ws2_32.dll",
+            "WSACleanup",
+            HleCallArgs::None,
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(cleanup.value, HleCallValue::I32(WSA_SUCCESS));
         assert_eq!(rec.snapshot(64).rows_lost, 0);
     }
 }

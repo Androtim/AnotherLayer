@@ -15,6 +15,7 @@ pub mod gpu_va;
 pub mod hdr_post;
 pub mod m6_boot;
 pub mod m6_shader_pool;
+pub mod meshlet_lod;
 pub mod mip_streamer;
 pub mod oracle;
 pub mod pm4;
@@ -103,6 +104,12 @@ pub use m6_boot::{
 pub use m6_shader_pool::{
     compute_frame_percentiles_us, compute_warm_speedup, execute_m6_async_shader_pool,
     LiveShaderPsoPromoter, M6AsyncShaderPoolReport, M6_SHADER_POOL_FRAMES, M6_SHADER_POOL_WORKERS,
+};
+pub use meshlet_lod::{
+    build_m7_meshlet_cull_comp_spv, build_m7_meshlet_frag_spv, build_m7_meshlet_scene,
+    build_m7_meshlet_vert_spv, execute_m7_meshlet_lod, M7MeshletLodRunResult, MeshletDescGpu,
+    MeshletSceneData, ObjectDescGpu, VertexMeshlet3d, M7_LOD0_MAX_DIST, M7_LOD1_MAX_DIST,
+    M7_MESHLET_HEIGHT, M7_MESHLET_OBJECT_COUNT, M7_MESHLET_WIDTH,
 };
 pub use mip_streamer::{
     mip_chain_resident_bytes, mip_level_bytes, MipStreamConfig, MipStreamManager, MipStreamStats,

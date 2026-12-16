@@ -41,6 +41,9 @@ use crate::vmem::{
     PAGE_READWRITE,
 };
 use crate::window::{CreateWindowDesc, WindowMessage, WindowRuntime, PM_REMOVE, SW_SHOW};
+use crate::winsock_sandbox::{
+    SandboxAddrInfo, SandboxSockAddr, WinsockSandbox, WsaDataInfo, WSA_SUCCESS,
+};
 use crate::xg_layout::{
     XgComputerHandle, XgLayoutRuntime, XgSwizzleMode, XgTextureDesc, XgTextureLayout,
 };
@@ -252,6 +255,7 @@ pub struct HleRuntimeContext {
     pub vmem: Arc<GuestVmemManager>,
     pub async_io: Arc<AsyncIoManager>,
     pub veh: Arc<VehManager>,
+    pub winsock: Arc<WinsockSandbox>,
 }
 
 impl HleRuntimeContext {
@@ -274,6 +278,7 @@ impl HleRuntimeContext {
             Arc::clone(&threading),
         ));
         let veh = Arc::new(VehManager::new(Arc::clone(&next_handle_id)));
+        let winsock = Arc::new(WinsockSandbox::new());
         Ok(Self {
             config,
             vram_ctrl,
@@ -302,6 +307,7 @@ impl HleRuntimeContext {
             vmem,
             async_io,
             veh,
+            winsock,
         })
     }
 
@@ -337,6 +343,12 @@ impl HleRuntimeContext {
     #[must_use]
     pub fn veh_handle(&self) -> Arc<VehManager> {
         Arc::clone(&self.veh)
+    }
+
+    /// Returns a cloned `Arc` to the offline-jailed [`WinsockSandbox`].
+    #[must_use]
+    pub fn winsock_handle(&self) -> Arc<WinsockSandbox> {
+        Arc::clone(&self.winsock)
     }
 
     /// Returns a cloned `Arc` to the background `AsyncWorkerPool`.
@@ -1684,6 +1696,27 @@ pub enum HleCallArgs {
         flags: u32,
         args: Vec<u64>,
     },
+    WsaStartup {
+        requested_version: u16,
+    },
+    WsaSetLastError {
+        error: i32,
+    },
+    SocketCreate {
+        af: i32,
+        sock_type: i32,
+        protocol: i32,
+    },
+    SocketAddr {
+        sock: u64,
+        addr: SandboxSockAddr,
+    },
+    GetAddrInfo {
+        node: Option<String>,
+        service: Option<String>,
+        af_hint: i32,
+        sock_type_hint: i32,
+    },
 }
 
 /// Typed return value emitted by `HleDispatchTable::dispatch`.
@@ -1737,6 +1770,8 @@ pub enum HleCallValue {
     QueuedCompletion(Option<QueuedCompletionStatus>),
     OverlappedRequest(OverlappedRequestId),
     OverlappedResult(OverlappedResult),
+    WsaData(Result<WsaDataInfo, i32>),
+    AddrInfoList(Result<Vec<SandboxAddrInfo>, i32>),
 }
 
 /// Outcome returned by `HleDispatchTable::dispatch`.
@@ -2844,6 +2879,10 @@ impl HleDispatchTable {
             | "PeekMessageA" | "ResizeWindow" => {
                 dispatch_window_symbol(&ctx.window, symbol, args, recorder)
             }
+            "WSAStartup" | "WSACleanup" | "WSAGetLastError" | "WSASetLastError" | "socket"
+            | "closesocket" | "bind" | "connect" | "getaddrinfo" | "freeaddrinfo" => {
+                dispatch_winsock_symbol(&ctx.winsock, symbol, args, recorder)
+            }
             _ => {
                 let sym = ImportSymbol::ByName {
                     hint: 0,
@@ -3457,6 +3496,15 @@ impl HleDispatchTable {
                 };
                 dispatch_veh_symbol(&veh, dll, symbol, args, recorder)
             }
+            "WSAStartup" | "WSACleanup" | "WSAGetLastError" | "WSASetLastError" | "socket"
+            | "closesocket" | "bind" | "connect" | "getaddrinfo" | "freeaddrinfo" => {
+                let winsock = {
+                    ctx.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .winsock_handle()
+                };
+                dispatch_winsock_symbol(&winsock, symbol, args, recorder)
+            }
             "CloseHandle" => {
                 let h = match args {
                     HleCallArgs::Handle(h) => h,
@@ -3609,6 +3657,138 @@ impl HleDispatchTable {
                 }
             }
         }
+    }
+}
+
+fn dispatch_winsock_symbol(
+    winsock: &WinsockSandbox,
+    symbol: &str,
+    args: HleCallArgs,
+    recorder: &FlightRecorder,
+) -> Result<HleCallOutcome, AlError> {
+    match symbol {
+        "WSAStartup" => {
+            let HleCallArgs::WsaStartup { requested_version } = args else {
+                return Err(AlError::invalid_input(
+                    "hle::dispatch_winsock",
+                    "WSAStartup requires HleCallArgs::WsaStartup",
+                ));
+            };
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::WsaData(winsock.wsa_startup(requested_version, recorder)),
+            })
+        }
+        "WSACleanup" => Ok(HleCallOutcome {
+            disposition: HleCallDisposition::Handled,
+            value: HleCallValue::I32(winsock.wsa_cleanup(recorder)),
+        }),
+        "WSAGetLastError" => {
+            recorder.record_hle_call("ws2_32.dll", "WSAGetLastError", HleCallDisposition::Handled);
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::I32(winsock.get_last_error()),
+            })
+        }
+        "WSASetLastError" => {
+            let HleCallArgs::WsaSetLastError { error } = args else {
+                return Err(AlError::invalid_input(
+                    "hle::dispatch_winsock",
+                    "WSASetLastError requires HleCallArgs::WsaSetLastError",
+                ));
+            };
+            recorder.record_hle_call("ws2_32.dll", "WSASetLastError", HleCallDisposition::Handled);
+            winsock.set_last_error(error);
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::Unit,
+            })
+        }
+        "socket" => {
+            let HleCallArgs::SocketCreate {
+                af,
+                sock_type,
+                protocol,
+            } = args
+            else {
+                return Err(AlError::invalid_input(
+                    "hle::dispatch_winsock",
+                    "socket requires HleCallArgs::SocketCreate",
+                ));
+            };
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::U64(winsock.socket(af, sock_type, protocol, recorder)),
+            })
+        }
+        "closesocket" => {
+            let HleCallArgs::Handle(sock) = args else {
+                return Err(AlError::invalid_input(
+                    "hle::dispatch_winsock",
+                    "closesocket requires HleCallArgs::Handle",
+                ));
+            };
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::I32(winsock.closesocket(sock, recorder)),
+            })
+        }
+        "bind" => {
+            let HleCallArgs::SocketAddr { sock, addr } = args else {
+                return Err(AlError::invalid_input(
+                    "hle::dispatch_winsock",
+                    "bind requires HleCallArgs::SocketAddr",
+                ));
+            };
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::I32(winsock.bind(sock, addr, recorder)),
+            })
+        }
+        "connect" => {
+            let HleCallArgs::SocketAddr { sock, addr } = args else {
+                return Err(AlError::invalid_input(
+                    "hle::dispatch_winsock",
+                    "connect requires HleCallArgs::SocketAddr",
+                ));
+            };
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::I32(winsock.connect(sock, addr, recorder)),
+            })
+        }
+        "getaddrinfo" => {
+            let HleCallArgs::GetAddrInfo {
+                node,
+                service,
+                af_hint,
+                sock_type_hint,
+            } = args
+            else {
+                return Err(AlError::invalid_input(
+                    "hle::dispatch_winsock",
+                    "getaddrinfo requires HleCallArgs::GetAddrInfo",
+                ));
+            };
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::AddrInfoList(winsock.getaddrinfo(
+                    node.as_deref(),
+                    service.as_deref(),
+                    af_hint,
+                    sock_type_hint,
+                    recorder,
+                )),
+            })
+        }
+        "freeaddrinfo" => {
+            recorder.record_hle_call("ws2_32.dll", "freeaddrinfo", HleCallDisposition::Handled);
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::I32(WSA_SUCCESS),
+            })
+        }
+        _ => unreachable!(),
     }
 }
 

@@ -43,6 +43,7 @@
 - [Entry #25 — 2026-12-16: Stage 7 (`M6`) Compute 16×16 Tiled 64-Light Culling, Bilateral SSAO & HLE Async Overlapped I/O (`--m6-tiled-ssao`, Block R)](#entry-25--2026-12-16-stage-7-m6-compute-1616-tiled-64-light-culling-bilateral-ssao--hle-async-overlapped-io---m6-tiled-ssao-block-r)
 - [Entry #26 — 2026-12-16: Stage 7 (`M6`) Compute Skeletal Skinning, GPU Particle Physics & Indirect Draw + HLE TLS/FLS & Waitable Timers (Block S)](#entry-26--2026-12-16-stage-7-m6-compute-skeletal-skinning-gpu-particle-physics--indirect-draw--hle-tlsfls--waitable-timers-block-s)
 - [Entry #27 — 2026-12-16: Stage 7 (`M6`) Capstone — 16-Frame Halton TAA + Cubemap IBL Reflections (`--m6-taa-ibl`), HLE Vectored Exception Handling & Completing Stage 7 -> Activating Stage 8 (`M7`) (Block T)](#entry-27--2026-12-16-stage-7-m6-capstone--16-frame-halton-taa--cubemap-ibl-reflections---m6-taa-ibl-hle-vectored-exception-handling--completing-stage-7---activating-stage-8-m7-block-t)
+- [Entry #30 — 2026-12-16: Stage 8 (`M7`) GPU Meshlet Cluster Culling + Distance Auto-LOD, Closed-Loop Frame-Pacing Governor & Offline Winsock2 Sandbox (`--m7-meshlet-lod`)](#entry-30--2026-12-16-stage-8-m7-gpu-meshlet-cluster-culling--distance-auto-lod-closed-loop-frame-pacing-governor--offline-winsock2-sandbox---m7-meshlet-lod)
 - [Specifications, Citations & Credits](#specifications-citations--credits)
 
 ---
@@ -1967,6 +1968,85 @@ Opening **Stage 8 (`M7`: Full Graphics, Audio &amp; Stability Fixes)** means pus
 | **1-Bounce Reflections &amp; Off-Screen Arch (`#9`)** | **`167,811` total reflection hits** (`oracle = 167,812`) · **`15,143` off-screen arch reflection pixels** (`== 15,143` oracle) with **`0` primary screen pixels** |
 | **CPU Oracle Parity &amp; Numerical Safety** | **`SSIM = 0.999950`** (`diff_px = 58`) · **`0` NaN/Inf**, **`0` depth inversions** · **`759 µs` GPU** (`progress/traces/m7-rt-hybrid-hardware.json`) [10] |
 | **Extended RDNA2 Graphics ISA (`--m7-shader-isa`)** | **`64` lanes** (`image_sample_c/lz` `32/64` Dref pass + fragment `OpImageSampleDrefImplicitLod` module verified, `image_gather4`, `v_bfe_u32/i32`, `v_bfi_b32`, `v_frexp_mant_f32`, `v_ldexp_f32`): **`0` mismatches**, `max_diff = 0.000000` (**`42/42` `al-shader` tests PASS**) |
+
+---
+
+## Entry #30 — 2026-12-16: Stage 8 (`M7`) GPU Meshlet Cluster Culling + Distance Auto-LOD, Closed-Loop Frame-Pacing Governor & Offline Winsock2 Sandbox (`--m7-meshlet-lod`)
+
+> **What We Built in Plain English:** Drawing every triangle of every distant 3D object at full close-up detail—especially triangles pointing away from the camera on the far side of spheres, pillars, and rings—wastes huge amounts of GPU vertex work. In Entry #30, we built a GPU **Meshlet Cluster Culling &amp; Distance Auto-LOD** pipeline (`--m7-meshlet-lod`) that breaks 42 placed 3D objects into 2,772 small surface patches ("meshlets"), automatically selects high/medium/low detail (`LOD0` -> `LOD1` -> `LOD2`) based on distance from the camera, skips patches outside the camera view or facing away from the viewer using tight normal cones, and compacts only the surviving patches into a single indirect GPU draw batch. On our RTX 4060 Ti, this cuts **75.58% of triangles** vs full `LOD0` (`48.68%` even within active LODs) with **zero lost front-facing triangles (`SSIM = 1.000000`, `0` differing pixels)** in `1,111 µs`. Alongside that, we shipped a closed-loop **Frame-Pacing Governor** (`30 / 60 / 120 FPS` with `< 4%` jitter) to prevent micro-stutter, and an **Offline-Jailed Winsock2 Sandbox** so executables that initialize Windows networking run loopback simulation cleanly without ever touching the internet.
+
+### 30.1 GPU Meshlet Cluster Culling, Auto-LOD &amp; `vkCmdDrawIndexedIndirectCount` (`crates/al-rhi/src/meshlet_lod.rs`)
+
+- **3-Tier Procedural Meshlet Authoring (`42` Objects, `2,772` Authored / `920` Active-LOD Clusters):** Generates `3` smooth 3D archetypes (Sphere, Torus, and Fluted Tapered Pillar) across `LOD0`, `LOD1`, and `LOD2`, partitioned into spatial surface patches (`60` tight clusters on `LOD0` spheres/tori, `18` on `LOD0` pillars, down to `8`/`6` on `LOD2`), each storing a world-space bounding sphere `(center, radius)` and a perspective normal cone `(cone_axis, cone_cutoff = sin(alpha) + 0.002)`. Placed across near (`LOD0`: `630` clusters), mid (`LOD1`: `202` clusters), far (`LOD2`: `88` clusters), and `10` off-frustum placements (`42` objects total).
+- **2-Pass Compute-to-Indirect Vulkan 1.4 Pipeline (`1280×720`):**
+  1. **Pass 1 (Compute LOD + 6-Plane Frustum + Perspective Normal-Cone Culling):** Evaluates camera distance per object (`< 14.5` -> `LOD0`, `< 24.5` -> `LOD1`, else `LOD2`), rejects `158` off-frustum clusters against all `6` normalized clip planes, and rejects `277` back-facing clusters via `(d > R) && (dot(P - cam, cone_axis) > cone_cutoff * d + R)`, atomically compacting only the **`485` surviving clusters** into `VkDrawIndexedIndirectCommand[]` (`DrawCountBuf[0]`) alongside the unculled same-LOD reference batch (`DrawCountBuf[1] = 920`).
+  2. **Pass 2 (`vkCmdDrawIndexedIndirectCount` + Parity Audit):** Enabled `VkPhysicalDeviceVulkan12Features.draw_indirect_count` in `vulkan.rs` and rendered `485` surviving meshlets (`5,374` tris vs `22,008` all-`LOD0` / `10,472` active-LOD tris) into `1280×720 RGBA8` + `D32_SFLOAT` with smooth key/hemisphere/specular lighting and subtle atmospheric depth tinting, matching the `920`-cluster unculled same-LOD reference pixel-for-pixel (**`SSIM = 1.000000`**, **`0` diff pixels**, `0` NaN/Inf, `0` depth inversions).
+
+<svg viewBox="0 0 820 220" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Entry 30 M7 GPU Meshlet Cluster Culling and Auto-LOD Pipeline">
+  <rect x="0" y="0" width="820" height="220" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="410" y="24" text-anchor="middle" font-family="sans-serif" font-size="13" font-weight="bold" fill="#0f172a">Entry #30 — M7 GPU Meshlet Cluster Pipeline: Distance Auto-LOD + Normal-Cone Culling &amp; Indirect Compaction</text>
+
+  <rect x="18" y="44" width="180" height="96" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+  <text x="108" y="64" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="bold" fill="#1e3a8a">Scene Meshlets (SSBO)</text>
+  <text x="108" y="82" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#1d4ed8">42 objs · 2,772 authored</text>
+  <text x="108" y="98" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#475569">Sphere, Torus, Fluted Pillar</text>
+  <text x="108" y="114" text-anchor="middle" font-family="monospace" font-size="9" fill="#1e40af">Sphere(C,R) + Normal Cone</text>
+  <text x="108" y="128" text-anchor="middle" font-family="monospace" font-size="9" fill="#1e40af">All-LOD0 ref: 22,008 tris</text>
+
+  <line x1="198" y1="92" x2="226" y2="92" stroke="#475569" stroke-width="1.8"/>
+  <polygon points="226,92 219,88 219,96" fill="#475569"/>
+
+  <rect x="226" y="44" width="205" height="96" rx="6" fill="#ecfeff" stroke="#0891b2" stroke-width="1.5"/>
+  <text x="328" y="64" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="bold" fill="#155e75">Pass 1: Compute Cull + LOD</text>
+  <text x="328" y="82" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#0e7490">Auto-LOD: 630 L0 / 202 L1 / 88 L2</text>
+  <text x="328" y="98" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#0e7490">6-Plane Frustum: -158 clusters</text>
+  <text x="328" y="114" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#0e7490">Normal Cone Backface: -277</text>
+  <text x="328" y="128" text-anchor="middle" font-family="monospace" font-size="9" fill="#155e75">Atomic compact -&gt; 485 cmds</text>
+
+  <line x1="431" y1="92" x2="459" y2="92" stroke="#475569" stroke-width="1.8"/>
+  <polygon points="459,92 452,88 452,96" fill="#475569"/>
+
+  <rect x="459" y="44" width="180" height="96" rx="6" fill="#fffbeb" stroke="#d97706" stroke-width="1.5"/>
+  <text x="549" y="64" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="bold" fill="#92400e">Pass 2: Indirect Draw</text>
+  <text x="549" y="82" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#b45309">vkCmdDrawIndexedIndirectCount</text>
+  <text x="549" y="98" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#475569">485 / 920 clusters drawn</text>
+  <text x="549" y="114" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#92400e">5,374 tris (-75.58% vs LOD0)</text>
+  <text x="549" y="128" text-anchor="middle" font-family="monospace" font-size="9" fill="#92400e">-48.68% vs active-LOD ref</text>
+
+  <line x1="639" y1="92" x2="665" y2="92" stroke="#475569" stroke-width="1.8"/>
+  <polygon points="665,92 658,88 658,96" fill="#475569"/>
+
+  <rect x="665" y="44" width="137" height="96" rx="6" fill="#ecfdf5" stroke="#059669" stroke-width="1.5"/>
+  <text x="733" y="64" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="bold" fill="#065f46">Same-LOD Parity</text>
+  <text x="733" y="84" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#047857">SSIM = 1.000000</text>
+  <text x="733" y="100" text-anchor="middle" font-family="monospace" font-size="9" fill="#475569">0 diff px | 0 NaN</text>
+  <text x="733" y="116" text-anchor="middle" font-family="monospace" font-size="9" fill="#065f46">0 depth inversions</text>
+  <text x="733" y="130" text-anchor="middle" font-family="monospace" font-size="9" fill="#065f46">1,111 us GPU</text>
+
+  <rect x="18" y="156" width="385" height="48" rx="6" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.2"/>
+  <text x="210" y="175" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="bold" fill="#5b21b6">FramePacer Governor (crates/al-runtime/src/frame_pacer.rs)</text>
+  <text x="210" y="192" text-anchor="middle" font-family="monospace" font-size="9" fill="#6d28d9">30 / 60 / 120 FPS | High-Res Sleep + Adaptive Spin-Tail | &lt; 4% Jitter (120 frames)</text>
+
+  <rect x="417" y="156" width="385" height="48" rx="6" fill="#fef2f2" stroke="#dc2626" stroke-width="1.2"/>
+  <text x="609" y="175" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="bold" fill="#991b1b">Offline Winsock2 Sandbox (crates/al-hle/src/winsock_sandbox.rs)</text>
+  <text x="609" y="192" text-anchor="middle" font-family="monospace" font-size="9" fill="#b91c1c">Loopback 127.0.0.1 / ::1 ONLY | External IP/DNS -&gt; WSAEHOSTUNREACH (10065)</text>
+</svg>
+
+### 30.2 Anti-Stutter Frame-Pacing Governor &amp; Offline-Jailed Winsock2 Sandbox
+
+- **Closed-Loop Frame-Pacing Governor (`crates/al-runtime/src/frame_pacer.rs`):** Implements `FramePacer` supporting `30 / 60 / 120 FPS` targets (`FramePaceTarget::Fps30`, `Fps60`, `Fps120`, and `CustomFps`). Combines Windows `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` (`kernel32` waitable timers) / POSIX `nanosleep` coarse sleeps with an adaptive spin-tail margin (`400 µs`–`4,000 µs`) tuned dynamically from live sleep-overshoot telemetry, reporting `avg_fps`, `p1_low_fps`, `p01_low_fps`, and frametime jitter `%` (`sigma / mean`) via `al_bench::compute_frame_stats`. Verified live across `120` paced `120 FPS` frames and live `60`/`30 FPS` switches with **`< 4%` frametime jitter**.
+- **Offline-Jailed Winsock2 Sandbox (`crates/al-hle/src/winsock_sandbox.rs`):** Implements `WSAStartup`, `WSACleanup`, `WSAGetLastError`, `WSASetLastError`, `socket`, `closesocket`, `bind`, `connect`, `getaddrinfo`, and `freeaddrinfo` wired into `resolver.rs` and `HleDispatchTable`. Zero host OS sockets or DNS queries are ever opened: local loopback (`127.0.0.0/8`, `::1`, `localhost`) simulation succeeds cleanly, while any external IPv4/IPv6 address or external hostname deterministically returns `WSAEHOSTUNREACH` (`10065`).
+
+### 30.3 Live Verification Results (`RTX 4060 Ti`, `al-runtime` &amp; `al-hle`)
+
+| Verification Check / Metric | Observed Result (`RTX 4060 Ti` / `i7-13700F`) |
+| :--- | :--- |
+| **Meshlet Scene &amp; Auto-LOD (`--m7-meshlet-lod`)** | `1280×720` · **`42`** objects · **`2,772`** authored / **`920`** active-LOD clusters (`LOD0=630`, `LOD1=202`, `LOD2=88`) |
+| **Compute Culling &amp; Indirect Compaction** | `158` frustum culled + `277` normal-cone backface culled -&gt; **`485` surviving meshlets** via `vkCmdDrawIndexedIndirectCount` |
+| **Triangle Reduction &amp; Same-LOD Parity** | `22,008` (`LOD0`) / `10,472` (active-LOD) -&gt; **`5,374` drawn tris** (**`-75.58%`** vs `LOD0`, **`-48.68%`** vs active LOD) · **`SSIM = 1.000000`** (`0` diff px) · `0` NaN/Inf · `0` inversions · **`1,111 µs` GPU** (`progress/traces/m7-meshlet-lod-hardware.json`) [10] |
+| **Closed-Loop `FramePacer` (`al-runtime`)** | `3/3` frame-pacer tests PASS (`120` paced `120 FPS` frames + `60`/`30 FPS` live switching, **`< 4%` jitter**, `avg`/`1%`/`0.1%` low FPS telemetry) |
+| **Offline Winsock2 Sandbox (`al-hle`)** | `4/4` Winsock sandbox + `HleDispatchTable` tests PASS (`127.0.0.1`/`::1`/`localhost` loopback OK, external IP/DNS blocked with `WSAEHOSTUNREACH = 10065`, zero host OS network access) |
+| **Full Workspace Test &amp; Lint Suite** | `cargo clippy --workspace --all-targets -- -D warnings` (`0` warnings) · `cargo test --workspace` (`al-rhi` `98/98` + `5`, `al-hle` `78/78` + `3`, `al-runtime` `7/7` + `5`, `al-shader` `42/42`, `al-loader` `12/12`, `al-core` `9/9`, `al-bench` `9/9` + `3`, `xtask` `6/6`) |
 
 ---
 

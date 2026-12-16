@@ -12,7 +12,7 @@ use al_rhi::{
     execute_m5_pm4_live, execute_m5_pso_blend_matrix, execute_m5_render_graph,
     execute_m6_async_shader_pool, execute_m6_csm_indirect, execute_m6_gpu_cull_hiz,
     execute_m6_hdr_drs, execute_m6_mrt_deferred, execute_m6_skinning_particles, execute_m6_taa_ibl,
-    execute_m6_tiled_ssao, execute_m6_wave_ballot, execute_m7_rt_hybrid,
+    execute_m6_tiled_ssao, execute_m6_wave_ballot, execute_m7_meshlet_lod, execute_m7_rt_hybrid,
     execute_m7_shader_isa_parity, execute_m7_volumetric_ssr, execute_rdna2_3d_graphics,
     execute_rdna2_4k_rtoff, execute_rdna2_4k_rton, execute_rdna2_compute_alu,
     execute_rdna2_compute_loop, execute_rdna2_expanded_tex_branch, execute_rdna2_pkrtz,
@@ -77,6 +77,7 @@ enum ProbeMode {
     M7VolumetricSsr,
     M7RtHybrid,
     M7ShaderIsa,
+    M7MeshletLod,
     Wsi,
     M4ValuParity,
     M4PkrtzParity,
@@ -110,6 +111,7 @@ fn default_trace_path(mode: ProbeMode) -> PathBuf {
         ProbeMode::M7VolumetricSsr => "progress/traces/m7-volumetric-ssr-hardware.json",
         ProbeMode::M7RtHybrid => "progress/traces/m7-rt-hybrid-hardware.json",
         ProbeMode::M7ShaderIsa => "progress/traces/m7-shader-isa-hardware.json",
+        ProbeMode::M7MeshletLod => "progress/traces/m7-meshlet-lod-hardware.json",
         ProbeMode::M4ValuParity => "progress/traces/m4-valu-parity-hardware.json",
         ProbeMode::M4PkrtzParity => "progress/traces/m4-pkrtz-parity-hardware.json",
         ProbeMode::Wsi => "progress/traces/wsi-probe.json",
@@ -267,6 +269,10 @@ fn main() -> ExitCode {
                 mode = ProbeMode::M7ShaderIsa;
                 i += 1;
             }
+            "--m7-meshlet-lod" => {
+                mode = ProbeMode::M7MeshletLod;
+                i += 1;
+            }
             "--wsi-probe" => {
                 mode = ProbeMode::Wsi;
                 i += 1;
@@ -311,7 +317,7 @@ fn main() -> ExitCode {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: al-gpu-probe [--m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m4-valu-parity | --m5-soak | --m5-30min-soak | --m5-render-graph | --m5-pso-matrix | --m5-pm4-live | --m6-mrt-deferred | --m6-async-endurance | --m6-async-shader-pool | --m6-hdr-drs | --m6-wave-ballot | --m6-csm-indirect | --m6-gpu-cull-hiz | --m6-tiled-ssao | --m6-skinning-particles | --m6-taa-ibl | --m7-volumetric-ssr | --m7-rt-hybrid | --m7-shader-isa | --wsi-probe] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]"
+                    "Usage: al-gpu-probe [--m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m4-valu-parity | --m5-soak | --m5-30min-soak | --m5-render-graph | --m5-pso-matrix | --m5-pm4-live | --m6-mrt-deferred | --m6-async-endurance | --m6-async-shader-pool | --m6-hdr-drs | --m6-wave-ballot | --m6-csm-indirect | --m6-gpu-cull-hiz | --m6-tiled-ssao | --m6-skinning-particles | --m6-taa-ibl | --m7-volumetric-ssr | --m7-rt-hybrid | --m7-shader-isa | --m7-meshlet-lod | --wsi-probe] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -391,6 +397,9 @@ fn main() -> ExitCode {
         }
         ProbeMode::M7ShaderIsa => {
             return run_m7_shader_isa_probe(out_path);
+        }
+        ProbeMode::M7MeshletLod => {
+            return run_m7_meshlet_lod_probe(out_path, capture_dir);
         }
         ProbeMode::Wsi => return run_wsi_probe(out_path),
         ProbeMode::M4ValuParity => return run_m4_valu_parity_probe(out_path),
@@ -10868,6 +10877,388 @@ fn run_m7_rt_hybrid_probe(out_path: PathBuf, capture_dir: Option<PathBuf>) -> Ex
     }
     println!(
         "[trace] wrote M7 RT Hybrid hardware telemetry to {} ({} B, rows_lost={})",
+        out_path.display(),
+        full_json.len(),
+        snap.rows_lost
+    );
+    ExitCode::SUCCESS
+}
+
+fn run_m7_meshlet_lod_probe(out_path: PathBuf, capture_dir: Option<PathBuf>) -> ExitCode {
+    let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+        "m7-meshlet-lod-hardware",
+        "AnotherLayer",
+        "m7-meshlet-lod",
+        HostCpuFeatures {
+            sse4_2: true,
+            avx: true,
+            avx2: true,
+            xsave: true,
+            sse4a_supported: false,
+            clzero_supported: false,
+        },
+        false,
+        RunKind::LiveHardware,
+    ));
+
+    let mut vk_dev = match VulkanDevice::new_best_hardware(Some(&recorder)) {
+        Ok(dev) => dev,
+        Err(err) => {
+            eprintln!("VulkanDevice bring-up failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    let d3d_dev = D3D12Device::new_best_hardware(Some(&recorder)).ok();
+    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+    let d3d_dev: Option<D3D12Device> = None;
+
+    let vk_budget = match vk_dev.query_memory_budget() {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("VK_EXT_memory_budget query failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut alloc = GpuResourceAllocator::new(AllocatorConfig::default());
+    let mut ctrl = AdaptiveVramController::new(AdaptiveBudgetConfig::default())
+        .expect("default adaptive config valid");
+    let _ = alloc.update_adaptive_budget(&mut ctrl, &vk_budget, Some(&recorder));
+
+    let report = match execute_m7_meshlet_lod(&mut vk_dev, &mut alloc, Some(&recorder)) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("M7 Meshlet LOD execution failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    println!(
+        "[m7-meshlet-lod] `{}` {}x{} | objs={} meshlets={} active_lod={} (LOD0={} LOD1={} LOD2={}) | frustum_culled={} backface_culled={} surviving={} (ind_cnt={} ref_cnt={} indirect_count_api={}) | tris: lod0_base={} active_lod={} drawn={} (savings_vs_lod0={:.2}%, savings_vs_active={:.2}%) | ssim_vs_unculled={:.6} (diff_px={} max_ch={}) | nan_inf={} inv={} | gpu_us={} wall_us={}",
+        vk_dev.adapter_info().device_name,
+        report.width,
+        report.height,
+        report.object_count,
+        report.total_meshlets_authored,
+        report.active_lod_meshlets,
+        report.lod0_clusters_active,
+        report.lod1_clusters_active,
+        report.lod2_clusters_active,
+        report.frustum_culled_clusters,
+        report.backface_culled_clusters,
+        report.surviving_meshlets_drawn,
+        report.indirect_draw_count,
+        report.ref_indirect_draw_count,
+        report.used_draw_indirect_count,
+        report.all_lod0_baseline_tris,
+        report.active_lod_tris,
+        report.surviving_drawn_tris,
+        report.triangle_savings_vs_lod0_pct,
+        report.triangle_savings_vs_active_lod_pct,
+        report.ssim_vs_unculled,
+        report.diff_pixels_vs_unculled,
+        report.max_channel_diff_vs_unculled,
+        report.nan_inf_pixels,
+        report.depth_occlusion_inversions,
+        report.gpu_us,
+        report.total_wall_time_us,
+    );
+
+    if report.object_count < 32
+        || report.active_lod_meshlets < 256
+        || report.lod0_clusters_active == 0
+        || report.lod1_clusters_active == 0
+        || report.lod2_clusters_active == 0
+        || report.frustum_culled_clusters == 0
+        || report.backface_culled_clusters == 0
+        || report.surviving_meshlets_drawn != report.indirect_draw_count
+        || report.triangle_savings_vs_lod0_pct < 40.0
+        || report.triangle_savings_vs_active_lod_pct < 40.0
+        || report.ssim_vs_unculled < 0.999
+        || report.diff_pixels_vs_unculled != 0
+        || report.nan_inf_pixels != 0
+        || report.depth_occlusion_inversions != 0
+    {
+        eprintln!(
+            "FAIL: M7 Meshlet LOD gates failed (objs={}, active={}, savings_lod0={:.2}%, savings_active={:.2}%, ssim={:.6}, diff_px={}, nan_inf={}, inv={})",
+            report.object_count,
+            report.active_lod_meshlets,
+            report.triangle_savings_vs_lod0_pct,
+            report.triangle_savings_vs_active_lod_pct,
+            report.ssim_vs_unculled,
+            report.diff_pixels_vs_unculled,
+            report.nan_inf_pixels,
+            report.depth_occlusion_inversions,
+        );
+        return ExitCode::FAILURE;
+    }
+
+    if let Some(dir) = &capture_dir {
+        if let Err(err) = fs::create_dir_all(dir) {
+            eprintln!("Failed to create capture dir {}: {err}", dir.display());
+            return ExitCode::FAILURE;
+        }
+        let png_bytes = encode_png_rgba8(&report.framebuffer_rgba8, report.width, report.height);
+        let png_path = dir.join("m7_meshlet_lod_rtx4060ti.png");
+        if let Err(err) = fs::write(&png_path, &png_bytes) {
+            eprintln!("Failed to write {}: {err}", png_path.display());
+            return ExitCode::FAILURE;
+        }
+        println!(
+            "[capture] wrote 1280x720 M7 Meshlet LOD PNG: {} ({} B)",
+            png_path.display(),
+            png_bytes.len()
+        );
+    }
+
+    let snap = recorder.snapshot(48);
+    assert!(
+        snap.is_lossless(),
+        "FlightRecorder must have rows_lost == 0"
+    );
+
+    let base_json = snap.to_summary_json();
+    let without_brace = base_json
+        .trim_end()
+        .strip_suffix('}')
+        .expect("TelemetrySnapshot ends with brace")
+        .trim_end();
+
+    let vk_info = vk_dev.adapter_info();
+    let vk_budget_bytes = vk_dev
+        .query_memory_budget()
+        .map(|b| b.budget_bytes)
+        .unwrap_or(0);
+
+    let mut full_json = String::with_capacity(base_json.len() + 6144);
+    full_json.push_str(without_brace);
+    full_json.push_str(",\n");
+    full_json.push_str("  \"m7_meshlet_lod\": {\n");
+    let _ = writeln!(full_json, "    \"width\": {},", report.width);
+    let _ = writeln!(full_json, "    \"height\": {},", report.height);
+    let _ = writeln!(full_json, "    \"object_count\": {},", report.object_count);
+    let _ = writeln!(
+        full_json,
+        "    \"total_meshlets_authored\": {},",
+        report.total_meshlets_authored
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"active_lod_meshlets\": {},",
+        report.active_lod_meshlets
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"lod_rejected_meshlets\": {},",
+        report.lod_rejected_meshlets
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"lod0_clusters_active\": {},",
+        report.lod0_clusters_active
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"lod1_clusters_active\": {},",
+        report.lod1_clusters_active
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"lod2_clusters_active\": {},",
+        report.lod2_clusters_active
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"frustum_culled_clusters\": {},",
+        report.frustum_culled_clusters
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"backface_culled_clusters\": {},",
+        report.backface_culled_clusters
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"surviving_meshlets_drawn\": {},",
+        report.surviving_meshlets_drawn
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"indirect_draw_count\": {},",
+        report.indirect_draw_count
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"ref_indirect_draw_count\": {},",
+        report.ref_indirect_draw_count
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"all_lod0_baseline_tris\": {},",
+        report.all_lod0_baseline_tris
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"active_lod_tris\": {},",
+        report.active_lod_tris
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"frustum_culled_tris\": {},",
+        report.frustum_culled_tris
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"backface_culled_tris\": {},",
+        report.backface_culled_tris
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"surviving_drawn_tris\": {},",
+        report.surviving_drawn_tris
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"triangle_savings_vs_lod0_pct\": {:.4},",
+        report.triangle_savings_vs_lod0_pct
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"triangle_savings_vs_active_lod_pct\": {:.4},",
+        report.triangle_savings_vs_active_lod_pct
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"used_draw_indirect_count\": {},",
+        report.used_draw_indirect_count
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"ssim_vs_unculled\": {:.6},",
+        report.ssim_vs_unculled
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"diff_pixels_vs_unculled\": {},",
+        report.diff_pixels_vs_unculled
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"max_channel_diff_vs_unculled\": {},",
+        report.max_channel_diff_vs_unculled
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"nan_inf_pixels\": {},",
+        report.nan_inf_pixels
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"depth_occlusion_inversions\": {},",
+        report.depth_occlusion_inversions
+    );
+    let _ = writeln!(full_json, "    \"pass_count\": {},", report.pass_count);
+    let _ = writeln!(full_json, "    \"raw_barriers\": {},", report.raw_barriers);
+    let _ = writeln!(
+        full_json,
+        "    \"emitted_barriers\": {},",
+        report.emitted_barriers
+    );
+    let _ = writeln!(full_json, "    \"gpu_us\": {},", report.gpu_us);
+    let _ = writeln!(
+        full_json,
+        "    \"total_wall_time_us\": {},",
+        report.total_wall_time_us
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"fb_fnv1a_64\": \"0x{:016x}\",",
+        report.fb_fnv1a_64
+    );
+    let _ = writeln!(full_json, "    \"fb_sha256\": \"{}\",", report.fb_sha256);
+    let _ = writeln!(full_json, "    \"ref_sha256\": \"{}\"", report.ref_sha256);
+    full_json.push_str("  },\n");
+    full_json.push_str("  \"hardware_probe\": {\n");
+    full_json.push_str("    \"vulkan\": {\n");
+    let _ = writeln!(
+        full_json,
+        "      \"device_name\": \"{}\",",
+        escape_json(&vk_info.device_name)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"vendor_id\": \"0x{:04x}\",",
+        vk_info.vendor_id
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"device_id\": \"0x{:04x}\",",
+        vk_info.device_id
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"api_version\": \"{}\",",
+        vk_info.api_version_string()
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"luid_hex\": \"{}\",",
+        format_luid_hex(&vk_info.adapter_luid)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"memory_budget_bytes\": {}",
+        vk_budget_bytes
+    );
+    full_json.push_str("    },\n");
+    if let Some(d3d_dev) = d3d_dev.as_ref() {
+        let d3d_info = d3d_dev.adapter_info();
+        let d3d_caps = d3d_dev.capabilities().d3d12.expect("d3d12 caps");
+        let (d3d_budget_b, d3d_usage_b, _, _) =
+            d3d_dev.query_video_memory_details().unwrap_or((0, 0, 0, 0));
+        full_json.push_str("    \"d3d12\": {\n");
+        let _ = writeln!(
+            full_json,
+            "      \"device_name\": \"{}\",",
+            escape_json(&d3d_info.description)
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"luid_hex\": \"{}\",",
+            format_luid_hex(&d3d_dev.capabilities().adapter_luid)
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"shader_model\": \"{}.{}\",",
+            d3d_caps.shader_model_major, d3d_caps.shader_model_minor
+        );
+        let _ = writeln!(full_json, "      \"dxr_tier\": {},", d3d_caps.dxr_tier);
+        let _ = writeln!(
+            full_json,
+            "      \"memory_budget_bytes\": {},",
+            d3d_budget_b
+        );
+        let _ = writeln!(full_json, "      \"memory_used_bytes\": {}", d3d_usage_b);
+        full_json.push_str("    }\n");
+    } else {
+        full_json.push_str("    \"d3d12\": null\n");
+    }
+    full_json.push_str("  }\n");
+    full_json.push_str("}\n");
+
+    if let Some(parent) = out_path.parent() {
+        if let Err(err) = fs::create_dir_all(parent) {
+            eprintln!("Failed to create trace directory: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Err(err) = fs::write(&out_path, &full_json) {
+        eprintln!("Failed to write {}: {err}", out_path.display());
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "[trace] wrote M7 Meshlet LOD hardware telemetry to {} ({} B, rows_lost={})",
         out_path.display(),
         full_json.len(),
         snap.rows_lost

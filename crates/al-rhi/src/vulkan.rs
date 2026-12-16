@@ -1372,6 +1372,7 @@ pub struct VulkanAdapterInfo {
     pub ray_tracing_supported: bool,
     pub vk_khr_swapchain: bool,
     pub vk_ext_hdr_metadata: bool,
+    pub draw_indirect_count: bool,
     pub capabilities: VulkanCapabilities,
 }
 
@@ -1751,6 +1752,7 @@ pub(crate) fn inspect_physical_device(
         ray_tracing_supported,
         vk_khr_swapchain,
         vk_ext_hdr_metadata,
+        draw_indirect_count: vk12.draw_indirect_count == VK_TRUE,
         capabilities: caps,
     };
     let dynamic_rendering = vk13.dynamic_rendering == VK_TRUE;
@@ -2125,6 +2127,7 @@ impl VulkanDevice {
             VkBool32::from(adapter_info.capabilities.timeline_semaphore);
         vk12_enable.buffer_device_address =
             VkBool32::from(adapter_info.capabilities.buffer_device_address);
+        vk12_enable.draw_indirect_count = VkBool32::from(adapter_info.draw_indirect_count);
 
         let dev_info = VkDeviceCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,

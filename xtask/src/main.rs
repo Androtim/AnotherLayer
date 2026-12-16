@@ -1271,6 +1271,24 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
         );
     }
 
+    if let Some(val) = load_json(
+        root,
+        "progress/traces/m7-meshlet-lod-hardware.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_live_hardware_trace(
+            &val,
+            "progress/traces/m7-meshlet-lod-hardware.json",
+            &mut violations,
+        );
+        validate_m7_meshlet_lod_trace(
+            &val,
+            "progress/traces/m7-meshlet-lod-hardware.json",
+            &mut violations,
+        );
+    }
+
     if violations.is_empty() {
         Ok(checked)
     } else {
@@ -2838,6 +2856,58 @@ fn validate_m7_rt_hybrid_trace(val: &JsonVal, path: &str, violations: &mut Vec<V
                 path: path.to_owned(),
                 rule: "devlog-schema",
                 detail: format!("M7 RT Hybrid trace requires `{zero_key} == 0`"),
+            }),
+        }
+    }
+}
+
+fn validate_m7_meshlet_lod_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
+    let Some(obj) = val.as_obj() else {
+        return;
+    };
+    let Some(m7) = obj.get("m7_meshlet_lod").and_then(JsonVal::as_obj) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M7 Meshlet LOD trace missing `m7_meshlet_lod` object".to_owned(),
+        });
+        return;
+    };
+    for (key, min_val) in [
+        ("width", 1280.0),
+        ("height", 720.0),
+        ("object_count", 32.0),
+        ("active_lod_meshlets", 256.0),
+        ("lod0_clusters_active", 1.0),
+        ("lod1_clusters_active", 1.0),
+        ("lod2_clusters_active", 1.0),
+        ("frustum_culled_clusters", 1.0),
+        ("backface_culled_clusters", 1.0),
+        ("surviving_meshlets_drawn", 1.0),
+        ("triangle_savings_vs_lod0_pct", 40.0),
+        ("triangle_savings_vs_active_lod_pct", 40.0),
+        ("ssim_vs_unculled", 0.999),
+    ] {
+        match m7.get(key) {
+            Some(JsonVal::Num(n)) if *n >= min_val => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M7 Meshlet LOD trace requires `{key} >= {min_val}`"),
+            }),
+        }
+    }
+    for zero_key in [
+        "diff_pixels_vs_unculled",
+        "nan_inf_pixels",
+        "depth_occlusion_inversions",
+    ] {
+        match m7.get(zero_key) {
+            Some(JsonVal::Num(n)) if *n == 0.0 => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M7 Meshlet LOD trace requires `{zero_key} == 0`"),
             }),
         }
     }

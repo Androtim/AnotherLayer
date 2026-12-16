@@ -230,7 +230,17 @@ fn classify_known_symbol(module_stem: &str, name: &str) -> Option<ImportResoluti
             | "TranslateMessage"
             | "DispatchMessageA"
             | "PostQuitMessage"
-            | "XAudio2Create" => return Some(ImportResolution::HleImplemented),
+            | "XAudio2Create"
+            | "WSAStartup"
+            | "WSACleanup"
+            | "WSAGetLastError"
+            | "WSASetLastError"
+            | "socket"
+            | "closesocket"
+            | "bind"
+            | "connect"
+            | "getaddrinfo"
+            | "freeaddrinfo" => return Some(ImportResolution::HleImplemented),
             _ => return None,
         }
     }
@@ -507,6 +517,7 @@ fn is_native_win32_dll(module_stem: &str) -> bool {
             | "shell32"
             | "shlwapi"
             | "ws2_32"
+            | "wsock32"
             | "iphlpapi"
             | "winhttp"
             | "bcrypt"

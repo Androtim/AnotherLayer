@@ -7,8 +7,8 @@
   "first_beta_release": "AnotherLayer Build 1",
   "beta_milestone": "M9",
   "current_stage": "Stage 8 (M7) Full Graphics, Audio & Stability Fixes Active (7 of 10 Stages Complete — M0–M6 Done!)",
-  "status_note": "7 of 10 stages complete (M0–M6 100% done!) and Stage 8 (M7: Full Graphics, Audio & Stability Fixes) accelerated with Entry #29: Vulkan 1.4 VK_KHR_acceleration_structure + VK_KHR_ray_query 1280x720 Hardware RT Shadows + 1-Bounce Reflections Hybrid PBR (--m7-rt-hybrid on RTX 4060 Ti: 4 BLAS meshes, 10 TLAS instances, SSIM=0.999950 vs CPU oracle, 67,279 shadowed px at 1.41x contrast, 167,811 reflection hits including 15,143 off-screen overhead arch hits invisible to primary/SSR with 0 primary px, 0 NaN/Inf, 759 us GPU -> progress/traces/m7-rt-hybrid-hardware.json) plus Extended RDNA2 Graphics Shader ISA coverage (image_sample_c, image_sample_c_lz, image_gather4, v_bfe_u32/i32, v_bfi_b32, v_frexp_mant_f32, v_ldexp_f32 -- 64-lane compute + fragment Dref parity on RTX 4060 Ti with 0 mismatches, max_diff=0.000000), building on Entry #28 Volumetric Light-Shaft Fog + SSR and 3D Spatial Audio.",
-  "plain_status_note": "7 of 10 stages complete (Stages 1–7 all done!) and Stage 8 (Full Graphics, Audio & Stability Fixes) reached Entry #29! On RTX 4060 Ti, a new hardware ray-tracing hybrid pipeline casts true GPU shadows and crisp mirror reflections (reflecting an overhead arch located behind the camera that screen-space reflections cannot see, with 0.999950 visual accuracy vs our CPU oracle), alongside extended RDNA2 shader support for shadow-map compares, 4-tap gathers, bitfield ops, and IEEE-754 mantissa/exponent math.",
+  "status_note": "7 of 10 stages complete (M0–M6 100% done!) and Stage 8 (M7: Full Graphics, Audio & Stability Fixes) accelerated with Entry #30: Vulkan 1.4 Meshlet Cluster Pipeline with Normal-Cone Backface Culling + Distance Auto-LOD + Indirect Draw Compaction (--m7-meshlet-lod on RTX 4060 Ti: 42 objects, 2,772 authored / 920 active-LOD meshlets, 158 frustum-culled + 277 normal-cone backface-culled -> 485 surviving meshlets drawn via vkCmdDrawIndexedIndirectCount, 75.58% triangle savings vs all-LOD0 & 48.68% vs active-LOD, SSIM=1.000000 with 0 diff px vs unculled same-LOD reference, 0 NaN/Inf, 1,111 us GPU -> progress/traces/m7-meshlet-lod-hardware.json), plus closed-loop Anti-Stutter Frame-Pacing Governor (30/60/120 FPS < 4% jitter across 120 frames) and Offline-Jailed Winsock2 Sandbox (loopback-only simulation, WSAEHOSTUNREACH for all external addresses).",
+  "plain_status_note": "7 of 10 stages complete (Stages 1–7 all done!) and Stage 8 (Full Graphics, Audio & Stability Fixes) reached Entry #30! On RTX 4060 Ti, a new GPU meshlet cluster pipeline automatically switches detail levels with distance and skips hidden backfacing or off-screen mesh clusters—cutting 75.58% of triangles (48.68% within active LODs) with 1.000000 pixel-identical quality in 1,111 microseconds—paired with a closed-loop 30/60/120 FPS frame-pacing governor (< 4% jitter) and an offline-jailed Winsock networking sandbox.",
   "repo_visibility": "public",
   "contact_email": "contact@anotherlayer.dev",
   "planned_public_domain": "anotherlayer.dev",
@@ -21,11 +21,20 @@
       "os": "Windows (64-bit)",
       "backends": ["Vulkan 1.4.357", "DirectX 12"],
       "m2_bringup_status": "pass",
-      "m2_bringup_label": "VERIFIED: M0–M6 Complete + M7 Active (RT Hybrid Shadows+Reflections, RDNA2 Depth/Gather/BFE ISA, Fog+SSR)",
+      "m2_bringup_label": "VERIFIED: M0–M6 Complete + M7 Active (Meshlet+Auto-LOD, RT Hybrid, RDNA2 Depth/Gather/BFE ISA, Fog+SSR)",
       "m4_4k_parity_status": "pass",
       "m4_4k_parity_label": "4K RT OFF/ON: Passed (SSIM 1.000000)",
-      "m4_rayquery_note": "Verified across M0–M6 + M7 Active: 4K RT OFF/ON (8.29M rays, SSIM 1.000000), M5 RenderGraph + PSO matrix (99.17%), all M6 gates (#17–#27), Entry #28 --m7-volumetric-ssr (SSIM=0.999825, 105,947 SSR hits, 2.00x shafts, 4,574 us GPU), Entry #29 --m7-rt-hybrid Hardware RT Shadows + 1-Bounce Off-Screen Reflections (4 BLAS, 10 TLAS inst, SSIM=0.999950, 67,279 shadowed px, 15,143 off-screen arch refl hits with 0 primary px, 759 us GPU) + --m7-shader-isa 64-lane Dref/Gather4/BFE/BFI/Frexp/Ldexp parity (0 mismatches), and 30-min 6-cycle soak (+0.0000 MiB/min)",
+      "m4_rayquery_note": "Verified across M0–M6 + M7 Active: 4K RT OFF/ON (8.29M rays, SSIM 1.000000), M5 RenderGraph + PSO matrix (99.17%), all M6 gates (#17–#27), Entry #28 --m7-volumetric-ssr (SSIM=0.999825, 105,947 SSR hits, 2.00x shafts, 4,574 us GPU), Entry #29 --m7-rt-hybrid Hardware RT Shadows + 1-Bounce Off-Screen Reflections (SSIM=0.999950, 67,279 shadowed px, 15,143 off-screen arch refl hits, 759 us GPU) + --m7-shader-isa 64-lane parity (0 mismatches), Entry #30 --m7-meshlet-lod GPU Meshlet Cluster Culling + Auto-LOD (42 objs, 920 active / 485 drawn meshlets, -75.58% tris vs LOD0 / -48.68% vs active LOD, SSIM=1.000000, 0 diff px, 1,111 us GPU), and 30-min 6-cycle soak (+0.0000 MiB/min)",
       "test_runs": [
+        {
+          "id": "m7_meshlet_lod",
+          "label": "M7 GPU Meshlet Cluster Culling + Auto-LOD & Indirect Compaction",
+          "quickLabel": "M7 Meshlet + LOD",
+          "quick": true,
+          "stage": "Stage 8 (M7)",
+          "path": "traces/m7-meshlet-lod-hardware.json",
+          "desc": "Vulkan 1.4 1280x720 compute-to-graphics meshlet pipeline on RTX 4060 Ti: 42 placed 3D spheres/tori/pillars across near/mid/far/off-frustum planes (2,772 authored / 920 active-LOD meshlets) -> compute distance LOD selection + 6-plane frustum + normal-cone backface culling & vkCmdDrawIndexedIndirectCount compaction (158 frustum + 277 backface culled -> 485 drawn, 22,008 -> 5,374 tris = 75.58% savings vs LOD0 / 48.68% vs active LOD, SSIM 1.000000 with 0 diff px, 0 NaN/Inf, 1,111 us GPU)."
+        },
         {
           "id": "m7_rt_hybrid",
           "label": "M7 Hardware RT Shadows + 1-Bounce Off-Screen Reflections Hybrid PBR",

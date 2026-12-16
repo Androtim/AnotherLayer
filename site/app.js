@@ -25,6 +25,15 @@
 
   const RTX4060TI_RUNS = [
     {
+      id: "m7_meshlet_lod",
+      label: "M7 GPU Meshlet Cluster Culling + Auto-LOD & Indirect Compaction",
+      quickLabel: "M7 Meshlet + LOD",
+      quick: true,
+      stage: "Stage 8 (M7)",
+      path: "traces/m7-meshlet-lod-hardware.json",
+      desc: "Vulkan 1.4 1280x720 compute-to-graphics meshlet cluster pipeline (42 objects, 2,772 authored / 920 active-LOD meshlets): evaluates distance LOD0/LOD1/LOD2 switching, 6-plane frustum bounds, and normal-cone backface culling, compacting 485 surviving clusters into vkCmdDrawIndexedIndirectCount (75.58% triangle savings vs LOD0 / 48.68% vs active LOD, SSIM 1.000000 with 0 diff px, 0 NaN/Inf, 1,111 us GPU).",
+    },
+    {
       id: "m7_rt_hybrid",
       label: "M7 Hardware RT Shadows + 1-Bounce Off-Screen Reflections Hybrid PBR",
       quickLabel: "M7 RT Hybrid",
@@ -845,7 +854,15 @@
     statsWrap.innerHTML = "";
 
     let stats = [];
-    if (run.id === "m7_rt_hybrid" && data.m7_rt_hybrid) {
+    if (run.id === "m7_meshlet_lod" && data.m7_meshlet_lod) {
+      const ml = data.m7_meshlet_lod;
+      stats = [
+        ["Same-LOD Oracle Parity", `SSIM ${ml.ssim_vs_unculled.toFixed(6)} (${ml.diff_pixels_vs_unculled} diff px)`, "is-emerald"],
+        ["Triangle Savings (LOD0 / Active)", `-${ml.triangle_savings_vs_lod0_pct.toFixed(2)}% / -${ml.triangle_savings_vs_active_lod_pct.toFixed(2)}%`, "is-blue"],
+        ["Cluster Culling & Compaction", `${ml.surviving_meshlets_drawn}/${ml.active_lod_meshlets} drawn (${ml.frustum_culled_clusters} fr + ${ml.backface_culled_clusters} cone)`, "is-amber"],
+        ["GPU Time & Integrity", `${ml.gpu_us} µs · ${ml.nan_inf_pixels} NaN · ${ml.depth_occlusion_inversions} inv`, "is-violet"],
+      ];
+    } else if (run.id === "m7_rt_hybrid" && data.m7_rt_hybrid) {
       const rt = data.m7_rt_hybrid;
       stats = [
         ["CPU Oracle Parity", `SSIM ${rt.ssim_vs_oracle.toFixed(6)} (${rt.diff_pixels_vs_oracle} diff px)`, "is-emerald"],
@@ -1004,6 +1021,28 @@
   }
 
   function buildRtx4060TiBreakdown(run, data) {
+    if (run.id === "m7_meshlet_lod" && data.m7_meshlet_lod) {
+      const ml = data.m7_meshlet_lod;
+      return {
+        title: "M7 GPU Meshlet Cluster Culling, Distance Auto-LOD & Indirect Draw Compaction",
+        subtitle: `${ml.width}x${ml.height} · ${ml.object_count} objects · ${ml.total_meshlets_authored.toLocaleString()} authored / ${ml.active_lod_meshlets} active-LOD meshlets -> vkCmdDrawIndexedIndirectCount`,
+        bars: [
+          { label: "Same-LOD Unculled Reference Parity", pct: ml.ssim_vs_unculled * 100, valueText: `SSIM ${ml.ssim_vs_unculled.toFixed(6)} (${ml.diff_pixels_vs_unculled} diff px, 0 missing front tris)`, tone: "var(--chart-workload)" },
+          { label: "Total Triangle Savings vs All-LOD0", pct: ml.triangle_savings_vs_lod0_pct, valueText: `${ml.all_lod0_baseline_tris.toLocaleString()} -> ${ml.surviving_drawn_tris.toLocaleString()} tris (-${ml.triangle_savings_vs_lod0_pct.toFixed(2)}%)`, tone: "var(--chart-used)" },
+          { label: "Active-LOD Frustum + Backface Savings", pct: ml.triangle_savings_vs_active_lod_pct, valueText: `${ml.active_lod_tris.toLocaleString()} -> ${ml.surviving_drawn_tris.toLocaleString()} tris (-${ml.triangle_savings_vs_active_lod_pct.toFixed(2)}%)`, tone: "var(--chart-clamp)" },
+          { label: "Cluster Survival Ratio", pct: (ml.surviving_meshlets_drawn / Math.max(1, ml.active_lod_meshlets)) * 100, valueText: `${ml.surviving_meshlets_drawn}/${ml.active_lod_meshlets} drawn (${ml.frustum_culled_clusters} frustum + ${ml.backface_culled_clusters} normal-cone culled)`, tone: "var(--chart-ext)" },
+        ],
+        footer: `Barriers: ${ml.emitted_barriers}/${ml.raw_barriers} across ${ml.pass_count} Vulkan 1.4 passes · Depth inversions: ${ml.depth_occlusion_inversions} · FNV-1a: ${ml.fb_fnv1a_64}`,
+        readout: [
+          ["Objects & Meshlets", `${ml.object_count} objs · ${ml.total_meshlets_authored} authored (${ml.active_lod_meshlets} active)`, null],
+          ["Active LOD Tiers", `LOD0=${ml.lod0_clusters_active} · LOD1=${ml.lod1_clusters_active} · LOD2=${ml.lod2_clusters_active}`, null],
+          ["Same-LOD Parity", `SSIM ${ml.ssim_vs_unculled.toFixed(6)} (${ml.diff_pixels_vs_unculled} diff px)`, "pill-pass"],
+          ["Triangle Reduction", `${ml.all_lod0_baseline_tris.toLocaleString()} -> ${ml.surviving_drawn_tris.toLocaleString()} (-${ml.triangle_savings_vs_lod0_pct.toFixed(2)}%)`, "pill-pass"],
+          ["Indirect Count Batch", `${ml.indirect_draw_count} / ${ml.ref_indirect_draw_count} (API=${ml.used_draw_indirect_count})`, "pill-pass"],
+          ["GPU Execution", `${ml.gpu_us} µs · ${ml.nan_inf_pixels} NaN/Inf`, "pill-pass"],
+        ],
+      };
+    }
     if (run.id === "m7_rt_hybrid" && data.m7_rt_hybrid) {
       const rt = data.m7_rt_hybrid;
       const totalPx = rt.width * rt.height;

@@ -253,14 +253,14 @@
           "label": "Missing Shader Ops & Lighting/Shadow/RT Artifact Fixes",
           "status": "in_progress",
           "acceptance_criteria": "Completes remaining RDNA2 shader opcodes and eliminates lighting, shadow, post-process, and ray-tracing artifacts.",
-          "evidence": "Stage 8 (M7) active with Entry #28 --m7-volumetric-ssr (1280x720 Volumetric Fog + View-Space SSR, 105,947 SSR hits, 2.00x shaft contrast, SSIM=0.999825, 4,574 us GPU -> progress/traces/m7-volumetric-ssr-hardware.json) and Entry #29 --m7-rt-hybrid + --m7-shader-isa on live RTX 4060 Ti: Vulkan 1.4 VK_KHR_acceleration_structure + VK_KHR_ray_query hybrid pipeline (4 BLAS, 10 TLAS inst, SSIM=0.999950 vs CPU oracle, 67,279 shadowed px at 1.41x contrast, 167,811 reflection hits including 15,143 off-screen overhead arch hits with 0 primary px, 0 NaN/Inf, 759 us GPU -> progress/traces/m7-rt-hybrid-hardware.json) plus 64-lane RDNA2 depth-compare (image_sample_c/lz), image_gather4, v_bfe_u32/i32, v_bfi_b32, v_frexp_mant_f32 & v_ldexp_f32 SPIR-V lowering & hardware execution parity (0 mismatches, max_diff=0.000000)."
+          "evidence": "Stage 8 (M7) active with Entry #28 --m7-volumetric-ssr (1280x720 Volumetric Fog + View-Space SSR, 105,947 SSR hits, 2.00x shaft contrast, SSIM=0.999825, 4,574 us GPU -> progress/traces/m7-volumetric-ssr-hardware.json), Entry #29 --m7-rt-hybrid + --m7-shader-isa on live RTX 4060 Ti (4 BLAS, 10 TLAS inst, SSIM=0.999950 vs CPU oracle, 67,279 shadowed px, 15,143 off-screen arch refl hits, 759 us GPU -> progress/traces/m7-rt-hybrid-hardware.json; 64-lane Dref/Gather4/BFE/BFI/Frexp/Ldexp 0 mismatches), and Entry #30 --m7-meshlet-lod GPU Meshlet Cluster Culling + Distance Auto-LOD + vkCmdDrawIndexedIndirectCount (42 objects, 2,772 authored / 920 active-LOD meshlets, 158 frustum + 277 normal-cone backface culled -> 485 drawn, 22,008 -> 5,374 tris = 75.58% savings vs LOD0 / 48.68% vs active LOD, SSIM=1.000000 with 0 diff px, 0 NaN/Inf, 1,111 us GPU -> progress/traces/m7-meshlet-lod-hardware.json)."
         },
         {
           "id": "M7-G2",
           "label": "Audio/Input Sync & Multi-Hour Session Stability",
-          "status": "pending",
+          "status": "in_progress",
           "acceptance_criteria": "Audio sync, input latency, and multi-hour endurance runs pass with MemoryGrowthWatchdog Healthy and 0 TDR/OOM faults.",
-          "evidence": "Entry #28 shipped 3D Spatialized Positional Audio Engine (crates/al-hle/src/spatial_audio.rs: SpatialAudioEngine with listener pose/velocity, inverse-distance attenuation, >12 dB azimuth/ITD stereo panning, <1% Doppler pitch shifting, 4-comb + 2-allpass Schroeder reverb send bus, and 48,000-frame 8-emitter stress pass with 0 underruns and peak <= 1.0); multi-hour endurance verification queued."
+          "evidence": "Entry #28 shipped 3D Spatialized Positional Audio Engine (crates/al-hle/src/spatial_audio.rs: SpatialAudioEngine with listener pose/velocity, inverse-distance attenuation, >12 dB azimuth/ITD stereo panning, <1% Doppler pitch shifting, 4-comb + 2-allpass Schroeder reverb send bus, and 48,000-frame 8-emitter stress pass with 0 underruns and peak <= 1.0); Entry #30 added closed-loop FramePacer governor (crates/al-runtime/src/frame_pacer.rs: 30/60/120 FPS < 4% jitter across 120 frames with avg/1%/0.1% low FPS telemetry) and offline-jailed Winsock2 sandbox (crates/al-hle/src/winsock_sandbox.rs: loopback-only simulation, WSAEHOSTUNREACH for external targets); multi-hour endurance soak queued."
         }
       ]
     },
