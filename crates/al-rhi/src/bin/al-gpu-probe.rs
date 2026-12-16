@@ -120,9 +120,7 @@ fn default_trace_path(mode: ProbeMode) -> PathBuf {
         return resolve_soak_30min_out_path(None);
     }
     let rel = match mode {
-        // devlog-check reserves the tracked trace for runs with both backends.
-        ProbeMode::M2Bringup if !cfg!(windows) => "target/m2-live-vulkan-only.json",
-        ProbeMode::M2Bringup => "progress/traces/m2-live-gpu-bringup.json",
+        ProbeMode::M2Bringup => return m2_trace_path(cfg!(windows), true),
         ProbeMode::M3Pressure => "progress/traces/m3-live-vram-pressure.json",
         ProbeMode::M4RayQuery => "progress/traces/m4-shader-rayquery-hardware.json",
         ProbeMode::M4ShaderExpanded => "progress/traces/m4-shader-expanded-hardware.json",
@@ -157,6 +155,19 @@ fn default_trace_path(mode: ProbeMode) -> PathBuf {
         ProbeMode::M4PkrtzParity => "progress/traces/m4-pkrtz-parity-hardware.json",
         ProbeMode::Wsi => "progress/traces/wsi-probe.json",
     };
+    workspace_path(rel)
+}
+
+// Only a successful dual-backend run may replace the tracked default trace.
+fn m2_trace_path(full: bool, passed: bool) -> PathBuf {
+    workspace_path(match (full, passed) {
+        (true, true) => "progress/traces/m2-live-gpu-bringup.json",
+        (true, false) => "target/m2-live-failed.json",
+        (false, _) => "target/m2-live-vulkan-only.json",
+    })
+}
+
+fn workspace_path(rel: &str) -> PathBuf {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     manifest_dir
         .parent()
@@ -389,7 +400,7 @@ fn main() -> ExitCode {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: al-gpu-probe [--full-parity | --m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m4-valu-parity | --m4-pkrtz-parity | --m5-soak | --m5-30min-soak | --m5-render-graph | --m5-pso-matrix | --m5-pm4-live | --m6-mrt-deferred | --m6-async-endurance | --m6-async-shader-pool | --m6-hdr-drs | --m6-wave-ballot | --m6-csm-indirect | --m6-gpu-cull-hiz | --m6-tiled-ssao | --m6-skinning-particles | --m6-taa-ibl | --m7-volumetric-ssr | --m7-rt-hybrid | --m7-shader-isa | --m7-meshlet-lod | --m7-full-stack | --m8-perf-matrix | --m8-upscaler | --m8-swapchain-present | --wsi-probe] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]\nM2 defaults to full parity on Windows and Vulkan-only elsewhere. --full-parity requires both backends on the same hardware.\nDefault M2 trace: {}",
+                    "Usage: al-gpu-probe [--full-parity | --m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m4-valu-parity | --m4-pkrtz-parity | --m5-soak | --m5-30min-soak | --m5-render-graph | --m5-pso-matrix | --m5-pm4-live | --m6-mrt-deferred | --m6-async-endurance | --m6-async-shader-pool | --m6-hdr-drs | --m6-wave-ballot | --m6-csm-indirect | --m6-gpu-cull-hiz | --m6-tiled-ssao | --m6-skinning-particles | --m6-taa-ibl | --m7-volumetric-ssr | --m7-rt-hybrid | --m7-shader-isa | --m7-meshlet-lod | --m7-full-stack | --m8-perf-matrix | --m8-upscaler | --m8-swapchain-present | --wsi-probe] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]\nM2 defaults to full parity on Windows and Vulkan-only elsewhere. --full-parity requires both backends on the same hardware.\nDefault M2 trace on success: {}\nFailed full comparisons go to target/m2-live-failed.json. With --out, an aborted M2 run writes an error report to the requested path.",
                     default_trace_path(ProbeMode::M2Bringup).display()
                 );
                 return ExitCode::SUCCESS;
@@ -401,10 +412,11 @@ fn main() -> ExitCode {
         }
     }
 
-    if require_full && (mode != ProbeMode::M2Bringup || !cfg!(windows)) {
+    if require_full && mode != ProbeMode::M2Bringup {
         eprintln!("FAIL: --full-parity requires Windows M2 with live D3D12 and Vulkan");
         return ExitCode::FAILURE;
     }
+    let explicit_out = custom_out.is_some();
     let out_path = custom_out.unwrap_or_else(|| default_trace_path(mode));
     match mode {
         ProbeMode::M3Pressure => return run_m3_pressure_soak(out_path),
@@ -496,7 +508,7 @@ fn main() -> ExitCode {
         ProbeMode::M2Bringup => {}
     }
 
-    match run_m2(out_path) {
+    match save_m2_report(explicit_out.then_some(out_path), run_m2(require_full)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("FAIL: M2 probe: {err}");
@@ -511,7 +523,16 @@ fn scene_error(label: &'static str) -> impl FnOnce(al_core::AlError) -> String {
     move |err| format!("{label}: {err}")
 }
 
-fn run_m2(out_path: PathBuf) -> ProbeResult<()> {
+struct M2Report {
+    json: String,
+    passed: bool,
+    events: u64,
+}
+
+fn run_m2(require_full: bool) -> ProbeResult<M2Report> {
+    if require_full && !cfg!(windows) {
+        return Err("--full-parity requires Windows M2 with live D3D12 and Vulkan".into());
+    }
     let recorder = FlightRecorder::new(ProvenanceMetadata::new(
         "m2-live-gpu-bringup",
         "AnotherLayer",
@@ -730,6 +751,7 @@ fn run_m2(out_path: PathBuf) -> ProbeResult<()> {
     full_json.push_str(without_brace);
     full_json.push_str(",\n");
     full_json.push_str("  \"hardware_probe\": {\n");
+    full_json.push_str("    \"memory_accounting\": \"DeviceLocal and placed_reuse counters track logical allocator records only\",\n");
     full_json.push_str("    \"vulkan\": {\n");
     let _ = writeln!(full_json, "      \"luid_valid\": {},", vk_info.luid_valid);
     let _ = writeln!(
@@ -841,7 +863,15 @@ fn run_m2(out_path: PathBuf) -> ProbeResult<()> {
     full_json.push_str("  }\n");
     full_json.push_str("}\n");
 
-    if let Some(parent) = out_path.parent() {
+    Ok(M2Report {
+        json: full_json,
+        passed: parity::accepted(&scores, cfg!(windows)),
+        events: snap.event_count,
+    })
+}
+
+fn write_m2_trace(path: &std::path::Path, json: &str) -> ProbeResult<()> {
+    if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| {
             format!(
                 "Failed to create M2 trace directory {}: {err}",
@@ -849,22 +879,49 @@ fn run_m2(out_path: PathBuf) -> ProbeResult<()> {
             )
         })?;
     }
-    fs::write(&out_path, &full_json)
-        .map_err(|err| format!("Failed to write M2 trace {}: {err}", out_path.display()))?;
+    fs::write(path, json)
+        .map_err(|err| format!("Failed to write M2 trace {}: {err}", path.display()))?;
+    Ok(())
+}
+
+fn save_m2_report(requested: Option<PathBuf>, result: ProbeResult<M2Report>) -> ProbeResult<()> {
+    let report = match result {
+        Ok(report) => report,
+        Err(err) => {
+            let Some(path) = requested else {
+                let path = default_trace_path(ProbeMode::M2Bringup);
+                return Err(format!(
+                    "{err}. No new M2 trace at {}. Ignore any previous file.",
+                    path.display()
+                )
+                .into());
+            };
+            // Distinguish an aborted attempt from both live telemetry and a failed comparison.
+            let diagnostic = format!(
+                r#"{{"error":"{}","hardware_probe":{{"parity":{{"scope":"incomplete","full_parity_passed":false}}}}}}"#,
+                escape_json(&err.to_string())
+            );
+            if let Err(write_err) = write_m2_trace(&path, &diagnostic) {
+                return Err(format!("{err}. {write_err}. Ignore any previous file.").into());
+            }
+            return Err(format!("{err}. Wrote error report to {}", path.display()).into());
+        }
+    };
+    let path = requested.unwrap_or_else(|| m2_trace_path(cfg!(windows), report.passed));
+    write_m2_trace(&path, &report.json)?;
     println!(
-        "[trace] wrote live hardware telemetry to {} (rows_lost={}, events={})",
-        out_path.display(),
-        snap.rows_lost,
-        snap.event_count
+        "[trace] wrote live hardware telemetry to {} (rows_lost=0, events={})",
+        path.display(),
+        report.events
     );
-    if !parity::accepted(&scores, cfg!(windows)) {
+    if !report.passed {
         return Err(format!(
             "M2 comparisons require SSIM and min_rgb_ssim >= {} and exact alpha",
             parity::MIN_SSIM
         )
         .into());
     }
-    if dx.is_some() {
+    if cfg!(windows) {
         println!("[m2] PASS full parity: six comparisons on the same GPU");
     }
     Ok(())
@@ -14197,16 +14254,59 @@ mod tests {
     fn only_full_m2_runs_default_to_the_tracked_trace() {
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let root = manifest.parent().unwrap().parent().unwrap();
-        let m2 = if cfg!(windows) {
-            "progress/traces/m2-live-gpu-bringup.json"
-        } else {
-            "target/m2-live-vulkan-only.json"
-        };
-        assert_eq!(default_trace_path(ProbeMode::M2Bringup), root.join(m2));
+        assert_eq!(
+            m2_trace_path(true, true),
+            root.join("progress/traces/m2-live-gpu-bringup.json")
+        );
+        assert_eq!(
+            m2_trace_path(true, false),
+            root.join("target/m2-live-failed.json")
+        );
+        for passed in [true, false] {
+            assert_eq!(
+                m2_trace_path(false, passed),
+                root.join("target/m2-live-vulkan-only.json")
+            );
+        }
+        assert_eq!(
+            default_trace_path(ProbeMode::M2Bringup),
+            m2_trace_path(cfg!(windows), true)
+        );
         assert_eq!(
             default_trace_path(ProbeMode::M6HdrDrs),
             root.join("progress/traces/m6-hdr-drs-hardware.json")
         );
+    }
+
+    #[test]
+    fn aborted_m2_marks_an_explicit_report_as_incomplete() {
+        let path = env::temp_dir().join(format!(
+            "al-m2-report-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::write(&path, r#"{"full_parity_passed":true}"#).unwrap();
+        let err = save_m2_report(Some(path.clone()), Err("shader \"error\"\n".into())).unwrap_err();
+        let diagnostic = fs::read_to_string(&path).unwrap();
+        let failed = M2Report {
+            json: "{\"measured\":true}".into(),
+            passed: false,
+            events: 3,
+        };
+        let rejected = save_m2_report(Some(path.clone()), Ok(failed));
+        let measured = fs::read_to_string(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(rejected.is_err());
+        assert_eq!(measured, r#"{"measured":true}"#);
+        assert!(err.to_string().contains(&path.display().to_string()));
+        assert!(diagnostic.contains(r#""scope":"incomplete""#));
+        assert!(diagnostic.contains(r#""full_parity_passed":false"#));
+        assert!(diagnostic.contains(r#""error":"shader \"error\"\n""#));
+        let err = save_m2_report(None, Err("no suitable GPU".into())).unwrap_err();
+        assert!(err.to_string().contains("No new M2 trace"));
     }
 
     #[test]
