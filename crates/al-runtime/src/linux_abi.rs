@@ -41,6 +41,7 @@ const MAP_ANONYMOUS: i32 = 0x20;
 const MAP_FIXED_NOREPLACE: i32 = 0x10_0000;
 const MAP_FAILED: *mut c_void = (!0usize) as *mut c_void;
 
+const SIGILL: i32 = 4;
 const SIGBUS: i32 = 7;
 const SIGSEGV: i32 = 11;
 const SA_SIGINFO: i32 = 0x4;
@@ -48,6 +49,7 @@ const SA_NODEFER: i32 = 0x4000_0000;
 
 const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
 const EXCEPTION_ACCESS_VIOLATION: u32 = 0xC000_0005;
+const EXCEPTION_ILLEGAL_INSTRUCTION: u32 = 0xC000_001D;
 const EXCEPTION_GUARD_PAGE: u32 = 0x8000_0001;
 
 const REG_R8: usize = 0;
@@ -714,9 +716,21 @@ impl LinuxVmMapping {
         min_bytes: usize,
         prot: LinuxVmProt,
     ) -> Result<Self, AlError> {
+        Self::map_with_prot_aligned(preferred_addr, min_bytes, PAGE_SIZE, prot)
+    }
+
+    /// Allocates an anonymous mapping aligned to `align` (at least `PAGE_SIZE`, power of two)
+    /// with `prot`, honoring `preferred_addr` if aligned and free.
+    pub fn map_with_prot_aligned(
+        preferred_addr: Option<u64>,
+        min_bytes: usize,
+        align: usize,
+        prot: LinuxVmProt,
+    ) -> Result<Self, AlError> {
+        let align = align.max(PAGE_SIZE).next_power_of_two();
         let size = min_bytes.max(1).next_multiple_of(PAGE_SIZE);
         let posix_prot = prot.to_posix();
-        if let Some(pref) = preferred_addr.filter(|&a| a != 0 && (a as usize) % PAGE_SIZE == 0) {
+        if let Some(pref) = preferred_addr.filter(|&a| a != 0 && (a as usize) % align == 0) {
             // SAFETY: anonymous mapping at non-clobbering fixed hint; MAP_FIXED_NOREPLACE never
             // overwrites existing host mappings.
             let fixed = unsafe {
@@ -736,11 +750,15 @@ impl LinuxVmMapping {
                 });
             }
         }
+        let extra = align.saturating_sub(PAGE_SIZE);
+        let over_size = size
+            .checked_add(extra)
+            .ok_or_else(|| backend_error("mmap aligned size overflow"))?;
         // SAFETY: anonymous private mapping with `fd = -1`.
         let raw = unsafe {
             mmap(
                 ptr::null_mut(),
-                size,
+                over_size,
                 posix_prot,
                 MAP_PRIVATE | MAP_ANONYMOUS,
                 -1,
@@ -749,11 +767,28 @@ impl LinuxVmMapping {
         };
         if raw == MAP_FAILED || raw.is_null() {
             return Err(backend_error(format!(
-                "mmap({size} bytes, prot=0x{posix_prot:x}) failed"
+                "mmap({size} bytes, align=0x{align:x}, prot=0x{posix_prot:x}) failed"
             )));
         }
+        let raw_addr = raw as usize;
+        let aligned_addr = (raw_addr + (align - 1)) & !(align - 1);
+        let prefix = aligned_addr - raw_addr;
+        if prefix > 0 {
+            // SAFETY: unmapping unused unaligned head slice outside the retained span.
+            unsafe {
+                let _ = munmap(raw, prefix);
+            }
+        }
+        let suffix_start = aligned_addr + size;
+        let raw_end = raw_addr + over_size;
+        if raw_end > suffix_start {
+            // SAFETY: unmapping unused unaligned tail slice outside the retained span.
+            unsafe {
+                let _ = munmap(suffix_start as *mut c_void, raw_end - suffix_start);
+            }
+        }
         Ok(Self {
-            base: NonNull::new(raw.cast::<u8>()).expect("non-null mmap"),
+            base: NonNull::new(aligned_addr as *mut u8).expect("non-null aligned mmap"),
             size,
         })
     }
@@ -1104,6 +1139,10 @@ impl Win64Context {
         Self { raw: [0; 1232] }
     }
 
+    fn write_u16(&mut self, off: usize, v: u16) {
+        self.raw[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+
     fn write_u32(&mut self, off: usize, v: u32) {
         self.raw[off..off + 4].copy_from_slice(&v.to_le_bytes());
     }
@@ -1128,8 +1167,10 @@ pub struct Win64ExceptionPointers {
     pub context_record: *mut Win64Context,
 }
 
-const MAX_GUARD_PAGES: usize = 256;
-const MAX_GUEST_VEH_HANDLERS: usize = 32;
+const MAX_GUARD_PAGES: usize = 4096;
+const GUARD_SLOT_CLAIMED: u64 = 1;
+const MAX_GUEST_VEH_HANDLERS: usize = 64;
+const VEH_BANKS: usize = 4;
 
 struct GuardPageSlot {
     page_base: AtomicU64,
@@ -1150,20 +1191,35 @@ const EMPTY_GUARD_SLOT: GuardPageSlot = GuardPageSlot::new();
 static GUARD_PAGES: [GuardPageSlot; MAX_GUARD_PAGES] = [EMPTY_GUARD_SLOT; MAX_GUARD_PAGES];
 static GUARD_FAULTS_HANDLED: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone, Copy)]
+struct VehEntry {
+    handle: usize,
+    func: usize,
+}
+
 #[allow(clippy::declare_interior_mutable_const)]
 const ZERO_VEH_PTR: AtomicUsize = AtomicUsize::new(0);
-static GUEST_VEH_HANDLERS: [AtomicUsize; MAX_GUEST_VEH_HANDLERS] =
+#[allow(clippy::declare_interior_mutable_const)]
+const EMPTY_VEH_BANK: [AtomicUsize; MAX_GUEST_VEH_HANDLERS] =
     [ZERO_VEH_PTR; MAX_GUEST_VEH_HANDLERS];
+static GUEST_VEH_BANKS: [[AtomicUsize; MAX_GUEST_VEH_HANDLERS]; VEH_BANKS] =
+    [EMPTY_VEH_BANK; VEH_BANKS];
+static GUEST_VEH_ACTIVE_BANK: AtomicUsize = AtomicUsize::new(0);
+static GUEST_VEH_NEXT_HANDLE: AtomicUsize = AtomicUsize::new(1);
+static GUEST_VEH_WRITER: OnceLock<Mutex<Vec<VehEntry>>> = OnceLock::new();
+static GUEST_UEF_FILTER: AtomicUsize = AtomicUsize::new(0);
 
 struct SignalState {
     ref_count: usize,
     old_segv: SigAction,
     old_bus: SigAction,
+    old_ill: SigAction,
 }
 
 static SIGNAL_INSTALL_LOCK: OnceLock<Mutex<SignalState>> = OnceLock::new();
 static OLD_SIGSEGV_PTR: AtomicUsize = AtomicUsize::new(0);
 static OLD_SIGBUS_PTR: AtomicUsize = AtomicUsize::new(0);
+static OLD_SIGILL_PTR: AtomicUsize = AtomicUsize::new(0);
 
 /// Registers `[addr, addr + size)` page-aligned `PAGE_GUARD` emulation entries and marks their
 /// OS pages `PROT_NONE` so the next access fires `SIGSEGV` -> `EXCEPTION_GUARD_PAGE` once.
@@ -1184,19 +1240,45 @@ pub fn register_guard_pages(
     while page < end {
         let page_u64 = page as u64;
         let mut inserted = false;
+        // First check if this page already has an armed slot we can update in place.
         for slot in &GUARD_PAGES {
-            let cur = slot.page_base.load(Ordering::Acquire);
-            if cur == page_u64
-                || (cur == 0
-                    && slot
-                        .page_base
-                        .compare_exchange(0, page_u64, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok())
+            if slot.page_base.load(Ordering::Acquire) == page_u64
+                && slot
+                    .page_base
+                    .compare_exchange(
+                        page_u64,
+                        GUARD_SLOT_CLAIMED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
             {
                 slot.underlying_prot
                     .store(underlying as u8, Ordering::Release);
+                slot.page_base.store(page_u64, Ordering::Release);
                 inserted = true;
                 break;
+            }
+        }
+        if !inserted {
+            for slot in &GUARD_PAGES {
+                if slot.page_base.load(Ordering::Acquire) == 0
+                    && slot
+                        .page_base
+                        .compare_exchange(
+                            0,
+                            GUARD_SLOT_CLAIMED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                {
+                    slot.underlying_prot
+                        .store(underlying as u8, Ordering::Release);
+                    slot.page_base.store(page_u64, Ordering::Release);
+                    inserted = true;
+                    break;
+                }
             }
         }
         if !inserted {
@@ -1226,9 +1308,32 @@ pub fn unregister_guard_pages(addr: u64, size: usize) {
     for slot in &GUARD_PAGES {
         let p = slot.page_base.load(Ordering::Acquire);
         if p >= start && p < end {
-            slot.page_base.store(0, Ordering::Release);
+            let _ = slot
+                .page_base
+                .compare_exchange(p, 0, Ordering::AcqRel, Ordering::Acquire);
         }
     }
+}
+
+/// Returns `true` if the page containing `addr` currently has an armed `PAGE_GUARD` entry.
+#[must_use]
+pub fn is_guard_page_armed(addr: u64) -> bool {
+    if addr == 0 {
+        return false;
+    }
+    let page = addr & !((PAGE_SIZE - 1) as u64);
+    GUARD_PAGES
+        .iter()
+        .any(|slot| slot.page_base.load(Ordering::Acquire) == page)
+}
+
+fn publish_veh_list(list: &[VehEntry]) {
+    let next_bank = (GUEST_VEH_ACTIVE_BANK.load(Ordering::Acquire) + 1) % VEH_BANKS;
+    for (i, slot) in GUEST_VEH_BANKS[next_bank].iter().enumerate() {
+        let fn_ptr = list.get(i).map_or(0, |e| e.func);
+        slot.store(fn_ptr, Ordering::Release);
+    }
+    GUEST_VEH_ACTIVE_BANK.store(next_bank, Ordering::Release);
 }
 
 /// Registers a guest Win64 VEH callback (`AddVectoredExceptionHandler`) in the signal bridge.
@@ -1236,49 +1341,60 @@ pub fn register_guest_veh(first: u32, handler: usize) -> usize {
     if handler == 0 {
         return 0;
     }
+    let lock = GUEST_VEH_WRITER.get_or_init(|| Mutex::new(Vec::new()));
+    let mut list = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if list.len() >= MAX_GUEST_VEH_HANDLERS {
+        return 0;
+    }
+    let seq = GUEST_VEH_NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+    let handle = 0x7E00_0000usize.wrapping_add(seq);
+    let entry = VehEntry {
+        handle,
+        func: handler,
+    };
     if first != 0 {
-        // Shift active handlers right by one so `first != 0` runs first.
-        let mut prev = handler;
-        for slot in &GUEST_VEH_HANDLERS {
-            prev = slot.swap(prev, Ordering::AcqRel);
-            if prev == 0 {
-                return handler;
-            }
-        }
-        return handler;
+        list.insert(0, entry);
+    } else {
+        list.push(entry);
     }
-    for slot in &GUEST_VEH_HANDLERS {
-        if slot
-            .compare_exchange(0, handler, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            return handler;
-        }
-    }
-    0
+    publish_veh_list(&list);
+    handle
 }
 
 /// Removes a guest Win64 VEH callback (`RemoveVectoredExceptionHandler`) from the signal bridge.
-pub fn unregister_guest_veh(handler: usize) -> u32 {
-    if handler == 0 {
+pub fn unregister_guest_veh(handle: usize) -> u32 {
+    if handle == 0 {
         return 0;
     }
-    for slot in &GUEST_VEH_HANDLERS {
-        if slot
-            .compare_exchange(handler, 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            return 1;
-        }
+    let lock = GUEST_VEH_WRITER.get_or_init(|| Mutex::new(Vec::new()));
+    let mut list = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let before = list.len();
+    list.retain(|e| e.handle != handle && e.func != handle);
+    if list.len() == before {
+        return 0;
     }
-    0
+    publish_veh_list(&list);
+    1
 }
 
 /// Clears all guest VEH handlers (called on guest teardown).
 pub fn clear_guest_veh_handlers() {
-    for slot in &GUEST_VEH_HANDLERS {
-        slot.store(0, Ordering::Release);
-    }
+    let lock = GUEST_VEH_WRITER.get_or_init(|| Mutex::new(Vec::new()));
+    let mut list = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    list.clear();
+    publish_veh_list(&list);
+    GUEST_UEF_FILTER.store(0, Ordering::Release);
+}
+
+/// Registers a guest Win64 top-level `SetUnhandledExceptionFilter` callback, returning the prior one.
+pub fn register_guest_unhandled_filter(filter: usize) -> usize {
+    GUEST_UEF_FILTER.swap(filter, Ordering::AcqRel)
 }
 
 /// Number of `PAGE_GUARD` faults emulated by [`GuestSignalBridge`] so far.
@@ -1288,6 +1404,9 @@ pub fn guard_faults_emulated() -> u64 {
 }
 
 fn take_guard_page_prot(fault_page: u64) -> Option<LinuxVmProt> {
+    if fault_page < PAGE_SIZE as u64 {
+        return None;
+    }
     for slot in &GUARD_PAGES {
         if slot.page_base.load(Ordering::Acquire) == fault_page
             && slot
@@ -1304,6 +1423,9 @@ fn take_guard_page_prot(fault_page: u64) -> Option<LinuxVmProt> {
 
 unsafe fn populate_win64_context_from_ucontext(ctx: &mut Win64Context, uc: &UContext) {
     ctx.write_u32(0x30, 0x0010_000B); // CONTEXT_AMD64 | CONTEXT_CONTROL | CONTEXT_INTEGER
+    ctx.write_u32(0x34, 0x1F80); // default x64 MXCSR
+    ctx.write_u16(0x38, 0x0033); // x64 64-bit CS
+    ctx.write_u16(0x42, 0x002B); // x64 64-bit SS
     ctx.write_u32(0x44, uc.gregs[REG_EFL] as u32);
     ctx.write_u64(0x78, uc.gregs[REG_RAX] as u64);
     ctx.write_u64(0x80, uc.gregs[REG_RCX] as u64);
@@ -1351,10 +1473,10 @@ unsafe fn dispatch_guest_veh(
     is_write: bool,
     uc: &mut UContext,
 ) -> bool {
-    let has_any = GUEST_VEH_HANDLERS
-        .iter()
-        .any(|s| s.load(Ordering::Acquire) != 0);
-    if !has_any {
+    let bank = GUEST_VEH_ACTIVE_BANK.load(Ordering::Acquire) % VEH_BANKS;
+    let first_veh = GUEST_VEH_BANKS[bank][0].load(Ordering::Acquire);
+    let uef = GUEST_UEF_FILTER.load(Ordering::Acquire);
+    if first_veh == 0 && uef == 0 {
         return false;
     }
     let mut rec = Win64ExceptionRecord {
@@ -1362,12 +1484,18 @@ unsafe fn dispatch_guest_veh(
         exception_flags: 0,
         exception_record: 0,
         exception_address: uc.gregs[REG_RIP] as u64,
-        number_parameters: 2,
+        number_parameters: if code == EXCEPTION_ILLEGAL_INSTRUCTION {
+            0
+        } else {
+            2
+        },
         _pad: 0,
         exception_information: [0; 15],
     };
-    rec.exception_information[0] = u64::from(is_write);
-    rec.exception_information[1] = fault_addr;
+    if code != EXCEPTION_ILLEGAL_INSTRUCTION {
+        rec.exception_information[0] = u64::from(is_write);
+        rec.exception_information[1] = fault_addr;
+    }
 
     let mut ctx = Win64Context::new_zeroed();
     populate_win64_context_from_ucontext(&mut ctx, uc);
@@ -1376,15 +1504,23 @@ unsafe fn dispatch_guest_veh(
         context_record: &raw mut ctx,
     };
 
-    for slot in &GUEST_VEH_HANDLERS {
+    for slot in &GUEST_VEH_BANKS[bank] {
         let addr = slot.load(Ordering::Acquire);
         if addr == 0 {
-            continue;
+            break;
         }
         let handler: unsafe extern "win64" fn(*mut Win64ExceptionPointers) -> i32 =
             std::mem::transmute(addr);
         let disposition = handler(&raw mut ptrs);
         if disposition == EXCEPTION_CONTINUE_EXECUTION {
+            apply_win64_context_to_ucontext(uc, &ctx);
+            return true;
+        }
+    }
+    if uef != 0 && code != EXCEPTION_GUARD_PAGE {
+        let filter: unsafe extern "win64" fn(*mut Win64ExceptionPointers) -> i32 =
+            std::mem::transmute(uef);
+        if filter(&raw mut ptrs) == EXCEPTION_CONTINUE_EXECUTION {
             apply_win64_context_to_ucontext(uc, &ctx);
             return true;
         }
@@ -1397,22 +1533,34 @@ unsafe extern "C" fn guest_signal_handler(sig: i32, info: *mut SigInfo, raw_uctx
         return;
     }
     let uc = &mut *(raw_uctx.cast::<UContext>());
-    let fault_addr = (*info).si_addr;
+    let fault_addr = if sig == SIGILL && (*info).si_addr == 0 {
+        uc.gregs[REG_RIP] as u64
+    } else {
+        (*info).si_addr
+    };
     let fault_page = fault_addr & !((PAGE_SIZE - 1) as u64);
     let is_write = (uc.gregs[REG_ERR] & 0x2) != 0;
 
-    if let Some(underlying) = take_guard_page_prot(fault_page) {
-        let _ = mprotect(
-            fault_page as usize as *mut c_void,
-            PAGE_SIZE,
-            underlying.to_posix(),
-        );
-        GUARD_FAULTS_HANDLED.fetch_add(1, Ordering::Relaxed);
-        let _ = dispatch_guest_veh(EXCEPTION_GUARD_PAGE, fault_addr, is_write, uc);
-        return;
+    if sig != SIGILL {
+        if let Some(underlying) = take_guard_page_prot(fault_page) {
+            let _ = mprotect(
+                fault_page as usize as *mut c_void,
+                PAGE_SIZE,
+                underlying.to_posix(),
+            );
+            GUARD_FAULTS_HANDLED.fetch_add(1, Ordering::Relaxed);
+            let _ = dispatch_guest_veh(EXCEPTION_GUARD_PAGE, fault_addr, is_write, uc);
+            return;
+        }
     }
 
-    if dispatch_guest_veh(EXCEPTION_ACCESS_VIOLATION, fault_addr, is_write, uc) {
+    let win_code = if sig == SIGILL {
+        EXCEPTION_ILLEGAL_INSTRUCTION
+    } else {
+        EXCEPTION_ACCESS_VIOLATION
+    };
+
+    if dispatch_guest_veh(win_code, fault_addr, is_write, uc) {
         return;
     }
 
@@ -1422,15 +1570,15 @@ unsafe extern "C" fn guest_signal_handler(sig: i32, info: *mut SigInfo, raw_uctx
     let jump_buf = lookup_thread_jump_buf(tid);
     if jump_buf != 0 {
         uc.gregs[REG_RDI] = jump_buf as i64;
-        uc.gregs[REG_RSI] = i64::from(EXCEPTION_ACCESS_VIOLATION);
+        uc.gregs[REG_RSI] = i64::from(win_code);
         uc.gregs[REG_RIP] = (al_guest_longjmp as *const () as usize) as i64;
         return;
     }
 
-    let prev_fn = if sig == SIGBUS {
-        OLD_SIGBUS_PTR.load(Ordering::Acquire)
-    } else {
-        OLD_SIGSEGV_PTR.load(Ordering::Acquire)
+    let prev_fn = match sig {
+        SIGBUS => OLD_SIGBUS_PTR.load(Ordering::Acquire),
+        SIGILL => OLD_SIGILL_PTR.load(Ordering::Acquire),
+        _ => OLD_SIGSEGV_PTR.load(Ordering::Acquire),
     };
     if prev_fn > 1 {
         let f: unsafe extern "C" fn(i32, *mut SigInfo, *mut c_void) = std::mem::transmute(prev_fn);
@@ -1441,20 +1589,21 @@ unsafe extern "C" fn guest_signal_handler(sig: i32, info: *mut SigInfo, raw_uctx
     let _ = sigaction(sig, &raw const dfl, ptr::null_mut());
 }
 
-/// Scoped RAII `SIGSEGV` / `SIGBUS` handler bridge for guest `PAGE_GUARD` & VEH emulation.
+/// Scoped RAII `SIGSEGV` / `SIGBUS` / `SIGILL` handler bridge for guest `PAGE_GUARD` & VEH emulation.
 /// Restores prior signal handlers when dropped.
 pub struct GuestSignalBridge {
     _private: (),
 }
 
 impl GuestSignalBridge {
-    /// Installs the refcounted `SIGSEGV` / `SIGBUS` bridge on Linux `x86_64`.
+    /// Installs the refcounted `SIGSEGV` / `SIGBUS` / `SIGILL` bridge on Linux `x86_64`.
     pub fn install() -> Result<Self, AlError> {
         let lock = SIGNAL_INSTALL_LOCK.get_or_init(|| {
             Mutex::new(SignalState {
                 ref_count: 0,
                 old_segv: SigAction::default(),
                 old_bus: SigAction::default(),
+                old_ill: SigAction::default(),
             })
         });
         let mut guard = lock
@@ -1469,21 +1618,37 @@ impl GuestSignalBridge {
             };
             let mut old_segv = SigAction::default();
             let mut old_bus = SigAction::default();
-            // SAFETY: valid `SigAction` pointers for `SIGSEGV` and `SIGBUS`.
+            let mut old_ill = SigAction::default();
+            // SAFETY: valid `SigAction` pointers for `SIGSEGV`, `SIGBUS`, and `SIGILL`.
             let rc1 = unsafe { sigaction(SIGSEGV, &raw const act, &raw mut old_segv) };
             let rc2 = unsafe { sigaction(SIGBUS, &raw const act, &raw mut old_bus) };
-            if rc1 != 0 || rc2 != 0 {
+            let rc3 = unsafe { sigaction(SIGILL, &raw const act, &raw mut old_ill) };
+            if rc1 != 0 || rc2 != 0 || rc3 != 0 {
                 if rc1 == 0 {
                     unsafe {
                         let _ = sigaction(SIGSEGV, &raw const old_segv, ptr::null_mut());
                     }
                 }
-                return Err(backend_error("sigaction(SIGSEGV/SIGBUS) install failed"));
+                if rc2 == 0 {
+                    unsafe {
+                        let _ = sigaction(SIGBUS, &raw const old_bus, ptr::null_mut());
+                    }
+                }
+                if rc3 == 0 {
+                    unsafe {
+                        let _ = sigaction(SIGILL, &raw const old_ill, ptr::null_mut());
+                    }
+                }
+                return Err(backend_error(
+                    "sigaction(SIGSEGV/SIGBUS/SIGILL) install failed",
+                ));
             }
             OLD_SIGSEGV_PTR.store(old_segv.sa_sigaction, Ordering::Release);
             OLD_SIGBUS_PTR.store(old_bus.sa_sigaction, Ordering::Release);
+            OLD_SIGILL_PTR.store(old_ill.sa_sigaction, Ordering::Release);
             guard.old_segv = old_segv;
             guard.old_bus = old_bus;
+            guard.old_ill = old_ill;
         }
         guard.ref_count += 1;
         Ok(Self { _private: () })
@@ -1500,17 +1665,23 @@ impl Drop for GuestSignalBridge {
             if guard.ref_count == 0 {
                 let old_segv = guard.old_segv;
                 let old_bus = guard.old_bus;
+                let old_ill = guard.old_ill;
                 // SAFETY: restore original handlers before clearing fallback pointers.
                 unsafe {
                     let _ = sigaction(SIGSEGV, &raw const old_segv, ptr::null_mut());
                     let _ = sigaction(SIGBUS, &raw const old_bus, ptr::null_mut());
+                    let _ = sigaction(SIGILL, &raw const old_ill, ptr::null_mut());
                 }
                 OLD_SIGSEGV_PTR.store(0, Ordering::Release);
                 OLD_SIGBUS_PTR.store(0, Ordering::Release);
+                OLD_SIGILL_PTR.store(0, Ordering::Release);
             }
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) static LINUX_SIGNAL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -1737,6 +1908,9 @@ mod tests {
 
     #[test]
     fn exit_guard_and_page_guard_signal_bridge_work_cleanly() {
+        let _lock = LINUX_SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         extern "win64" fn helper_exit() -> u32 {
             unsafe { exit_current_guest_thread(42) }
         }

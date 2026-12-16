@@ -18,10 +18,10 @@ use super::{
 };
 use crate::linux_abi::{
     call_win64_with_exit_guard, chkstk_stub_addr, clear_guest_veh_handlers,
-    count_rwx_mappings_in_proc_maps, exit_current_guest_thread, linux_mprotect_range,
-    register_guard_pages, register_guest_veh, unregister_guard_pages, unregister_guest_veh,
-    GuestCallOutcome, GuestPeb, GuestSignalBridge, GuestStaticTlsTemplate, GuestTeb,
-    LinuxVmMapping, LinuxVmProt,
+    count_rwx_mappings_in_proc_maps, exit_current_guest_thread, is_guard_page_armed,
+    linux_mprotect_range, register_guard_pages, register_guest_unhandled_filter,
+    register_guest_veh, unregister_guard_pages, unregister_guest_veh, GuestCallOutcome, GuestPeb,
+    GuestSignalBridge, GuestStaticTlsTemplate, GuestTeb, LinuxVmMapping, LinuxVmProt,
 };
 use crate::mapper::{ExecutableThunkArena, MappedPe64Image, PageProtection};
 use crate::seh::{RuntimeFunctionEntry, SehUnwindTable};
@@ -524,15 +524,75 @@ fn io_err_to_win32(err: &std::io::Error) -> u32 {
     }
 }
 
+/// Resolves case-mismatched Win32 paths on case-sensitive Linux filesystems (ext4/tmpfs)
+/// while strictly refusing `..` parent traversal so security boundary checks stay intact.
+fn resolve_case_insensitive_linux_path(candidate: PathBuf) -> PathBuf {
+    use std::path::{Component, Path};
+    if fs::symlink_metadata(&candidate).is_ok()
+        || candidate
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return candidate;
+    }
+    let mut cur = PathBuf::new();
+    let mut resolved_all = true;
+    for comp in candidate.components() {
+        match comp {
+            Component::RootDir => cur.push(Component::RootDir),
+            Component::CurDir => {}
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::ParentDir => return candidate,
+            Component::Normal(seg) => {
+                if !resolved_all {
+                    cur.push(seg);
+                    continue;
+                }
+                let exact = cur.join(seg);
+                if fs::symlink_metadata(&exact).is_ok() {
+                    cur = exact;
+                    continue;
+                }
+                let search_dir = if cur.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    cur.as_path()
+                };
+                let target = seg.to_string_lossy();
+                let mut matched = None;
+                if let Ok(entries) = fs::read_dir(search_dir) {
+                    for entry in entries.flatten() {
+                        if entry
+                            .file_name()
+                            .to_string_lossy()
+                            .eq_ignore_ascii_case(&target)
+                        {
+                            matched = Some(entry.path());
+                            break;
+                        }
+                    }
+                }
+                if let Some(m) = matched {
+                    cur = m;
+                } else {
+                    cur.push(seg);
+                    resolved_all = false;
+                }
+            }
+        }
+    }
+    cur
+}
+
 fn resolve_linux_path(env: &LinuxExecEnv, raw: &str) -> PathBuf {
     let trimmed = raw.trim_start_matches(r"\\?\").trim_start_matches(r"\??\");
     if trimmed.eq_ignore_ascii_case("NUL") || trimmed.eq_ignore_ascii_case("nul:") {
         return PathBuf::from("/dev/null");
     }
     if let Ok((_root, host_path)) = env.vfs.resolve_guest_path(trimmed) {
-        return host_path;
+        return resolve_case_insensitive_linux_path(host_path);
     }
-    PathBuf::from(trimmed.replace('\\', "/"))
+    resolve_case_insensitive_linux_path(PathBuf::from(trimmed.replace('\\', "/")))
 }
 
 fn metadata_to_win32_attrs(meta: &fs::Metadata) -> u32 {
@@ -1146,7 +1206,9 @@ fn vmem_alloc_impl(
         wx_prot
     };
     let pref = (addr_u64 != 0).then_some(addr_u64);
-    let Ok(mapping) = LinuxVmMapping::map_with_prot(pref, aligned_size, initial_prot) else {
+    let Ok(mapping) =
+        LinuxVmMapping::map_with_prot_aligned(pref, aligned_size, 65_536, initial_prot)
+    else {
         set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return ptr::null_mut();
     };
@@ -1248,7 +1310,7 @@ unsafe extern "win64" fn hle_virtual_protect(
             let start_idx = ((page_start - base) as usize) / PAGE_SIZE;
             let end_idx = ((page_end - base) as usize) / PAGE_SIZE;
             old_prot = reg.per_page_prot[start_idx].to_win32()
-                | if reg.per_page_guard[start_idx] {
+                | if reg.per_page_guard[start_idx] && is_guard_page_armed(page_start) {
                     PAGE_GUARD
                 } else {
                     0
@@ -1348,23 +1410,34 @@ unsafe extern "win64" fn hle_virtual_query(
     };
     let page_addr = (lp_address as usize as u64) & !((PAGE_SIZE - 1) as u64);
     {
-        let regions = env
+        let mut regions = env
             .vmem_regions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((&base, reg)) = regions.range(..=page_addr).next_back() {
+        if let Some((&base, reg)) = regions.range_mut(..=page_addr).next_back() {
             let reg_end = base.saturating_add(reg.mapping.size() as u64);
             if page_addr < reg_end {
                 let idx = ((page_addr - base) as usize) / PAGE_SIZE;
                 let committed = reg.per_page_committed[idx];
                 let prot = reg.per_page_prot[idx];
-                let guard = reg.per_page_guard[idx];
+                let armed_0 = reg.per_page_guard[idx] && is_guard_page_armed(page_addr);
+                if reg.per_page_guard[idx] && !armed_0 {
+                    reg.per_page_guard[idx] = false;
+                }
+                let guard = armed_0;
                 let mut run = 1usize;
                 while idx + run < reg.per_page_committed.len()
                     && reg.per_page_committed[idx + run] == committed
                     && reg.per_page_prot[idx + run] == prot
-                    && reg.per_page_guard[idx + run] == guard
                 {
+                    let pg_addr = base + ((idx + run) * PAGE_SIZE) as u64;
+                    let g_run = reg.per_page_guard[idx + run] && is_guard_page_armed(pg_addr);
+                    if reg.per_page_guard[idx + run] && !g_run {
+                        reg.per_page_guard[idx + run] = false;
+                    }
+                    if g_run != guard {
+                        break;
+                    }
                     run += 1;
                 }
                 *lp_buffer = MemoryBasicInformation {
@@ -4732,22 +4805,42 @@ unsafe extern "win64" fn hle_get_temp_path_a(len: u32, buf: *mut u8) -> u32 {
 
 unsafe extern "win64" fn hle_delete_file_w(path: *const u16) -> i32 {
     let Some(raw) = read_wstr(path) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     };
     let Some(env) = LinuxExecEnv::get_env() else {
         return 0;
     };
-    i32::from(fs::remove_file(resolve_linux_path(&env, &raw)).is_ok())
+    match fs::remove_file(resolve_linux_path(&env, &raw)) {
+        Ok(()) => {
+            set_last_error(0);
+            1
+        }
+        Err(err) => {
+            set_last_error(io_err_to_win32(&err));
+            0
+        }
+    }
 }
 
 unsafe extern "win64" fn hle_delete_file_a(path: *const u8) -> i32 {
     let Some(raw) = read_cstr(path) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     };
     let Some(env) = LinuxExecEnv::get_env() else {
         return 0;
     };
-    i32::from(fs::remove_file(resolve_linux_path(&env, &raw)).is_ok())
+    match fs::remove_file(resolve_linux_path(&env, &raw)) {
+        Ok(()) => {
+            set_last_error(0);
+            1
+        }
+        Err(err) => {
+            set_last_error(io_err_to_win32(&err));
+            0
+        }
+    }
 }
 
 unsafe extern "win64" fn hle_remove_directory_w(path: *const u16) -> i32 {
@@ -4792,22 +4885,42 @@ unsafe extern "win64" fn hle_remove_directory_a(path: *const u8) -> i32 {
 
 unsafe extern "win64" fn hle_create_directory_w(path: *const u16, _sec: *mut c_void) -> i32 {
     let Some(raw) = read_wstr(path) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     };
     let Some(env) = LinuxExecEnv::get_env() else {
         return 0;
     };
-    i32::from(fs::create_dir(resolve_linux_path(&env, &raw)).is_ok())
+    match fs::create_dir(resolve_linux_path(&env, &raw)) {
+        Ok(()) => {
+            set_last_error(0);
+            1
+        }
+        Err(err) => {
+            set_last_error(io_err_to_win32(&err));
+            0
+        }
+    }
 }
 
 unsafe extern "win64" fn hle_create_directory_a(path: *const u8, _sec: *mut c_void) -> i32 {
     let Some(raw) = read_cstr(path) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     };
     let Some(env) = LinuxExecEnv::get_env() else {
         return 0;
     };
-    i32::from(fs::create_dir(resolve_linux_path(&env, &raw)).is_ok())
+    match fs::create_dir(resolve_linux_path(&env, &raw)) {
+        Ok(()) => {
+            set_last_error(0);
+            1
+        }
+        Err(err) => {
+            set_last_error(io_err_to_win32(&err));
+            0
+        }
+    }
 }
 
 // ---- Timing, System Info, Codepage, RNG, VEH ----
@@ -5560,9 +5673,9 @@ unsafe extern "win64" fn hle_remove_vectored_exception_handler(handle: *mut c_vo
 }
 
 unsafe extern "win64" fn hle_set_unhandled_exception_filter(
-    _filter: *const c_void,
+    filter: *const c_void,
 ) -> *const c_void {
-    ptr::null()
+    register_guest_unhandled_filter(filter as usize) as *const c_void
 }
 
 unsafe extern "win64" fn hle_raise_exception(
@@ -6801,12 +6914,55 @@ unsafe extern "win64" fn hle_ws2_connect(s: usize, name: *const u8, namelen: i32
     env.winsock.connect(s as u64, sa, &env.recorder)
 }
 
-unsafe extern "win64" fn hle_ws2_listen(_s: usize, _backlog: i32) -> i32 {
-    0
+#[repr(C)]
+struct Win64FdSet {
+    fd_count: u32,
+    fd_array: [u64; 64],
 }
 
-unsafe extern "win64" fn hle_ws2_accept(_s: usize, _addr: *mut u8, _len: *mut i32) -> usize {
-    INVALID_SOCKET as usize
+#[repr(C)]
+struct Win64Timeval {
+    tv_sec: i32,
+    tv_usec: i32,
+}
+
+unsafe fn read_fd_set(ptr_raw: *mut c_void) -> Vec<u64> {
+    if ptr_raw.is_null() {
+        return Vec::new();
+    }
+    let set = &*(ptr_raw.cast::<Win64FdSet>());
+    let cnt = (set.fd_count as usize).min(64);
+    set.fd_array[..cnt].to_vec()
+}
+
+unsafe fn write_fd_set(ptr_raw: *mut c_void, socks: &[u64]) {
+    if ptr_raw.is_null() {
+        return;
+    }
+    let set = &mut *(ptr_raw.cast::<Win64FdSet>());
+    let cnt = socks.len().min(64);
+    set.fd_count = cnt as u32;
+    set.fd_array[..cnt].copy_from_slice(&socks[..cnt]);
+}
+
+unsafe extern "win64" fn hle_ws2_listen(s: usize, backlog: i32) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return SOCKET_ERROR;
+    };
+    env.winsock.listen(s as u64, backlog, &env.recorder)
+}
+
+unsafe extern "win64" fn hle_ws2_accept(s: usize, addr: *mut u8, len: *mut i32) -> usize {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return INVALID_SOCKET as usize;
+    };
+    match env.winsock.accept(s as u64, &env.recorder) {
+        Ok((accepted, peer)) => {
+            write_raw_sockaddr(addr, len, peer);
+            accepted as usize
+        }
+        Err(_) => INVALID_SOCKET as usize,
+    }
 }
 
 unsafe extern "win64" fn hle_ws2_getsockname(s: usize, addr: *mut u8, addrlen: *mut i32) -> i32 {
@@ -6820,48 +6976,142 @@ unsafe extern "win64" fn hle_ws2_getsockname(s: usize, addr: *mut u8, addrlen: *
     0
 }
 
-unsafe extern "win64" fn hle_ws2_ioctlsocket(_s: usize, _cmd: i32, _argp: *mut u32) -> i32 {
-    0
+unsafe extern "win64" fn hle_ws2_ioctlsocket(s: usize, cmd: i32, argp: *mut u32) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return SOCKET_ERROR;
+    };
+    if argp.is_null() {
+        env.winsock.set_last_error(WSAEINVAL);
+        return SOCKET_ERROR;
+    }
+    match env.winsock.ioctlsocket(s as u64, cmd, *argp, &env.recorder) {
+        Ok(out) => {
+            *argp = out;
+            0
+        }
+        Err(_) => SOCKET_ERROR,
+    }
 }
 
 unsafe extern "win64" fn hle_ws2_select(
     _nfds: i32,
-    _rfds: *mut c_void,
-    _wfds: *mut c_void,
-    _efds: *mut c_void,
-    _timeout: *const c_void,
+    rfds: *mut c_void,
+    wfds: *mut c_void,
+    efds: *mut c_void,
+    timeout: *const c_void,
 ) -> i32 {
-    0
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return SOCKET_ERROR;
+    };
+    let r = read_fd_set(rfds);
+    let w = read_fd_set(wfds);
+    let e = read_fd_set(efds);
+    let tv = if timeout.is_null() {
+        None
+    } else {
+        let t = &*(timeout.cast::<Win64Timeval>());
+        let secs = u64::try_from(t.tv_sec.max(0)).unwrap_or(0);
+        let usecs = u64::try_from(t.tv_usec.max(0)).unwrap_or(0);
+        Some(Duration::from_secs(secs) + Duration::from_micros(usecs))
+    };
+    match env.winsock.select(&r, &w, &e, tv, &env.recorder) {
+        Ok(ready) => {
+            write_fd_set(rfds, &ready.read);
+            write_fd_set(wfds, &ready.write);
+            write_fd_set(efds, &ready.except);
+            (ready.read.len() + ready.write.len() + ready.except.len()) as i32
+        }
+        Err(_) => SOCKET_ERROR,
+    }
 }
 
-unsafe extern "win64" fn hle_ws2_send(_s: usize, _buf: *const u8, _len: i32, _flags: i32) -> i32 {
-    SOCKET_ERROR
+unsafe extern "win64" fn hle_ws2_send(s: usize, buf: *const u8, len: i32, _flags: i32) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return SOCKET_ERROR;
+    };
+    if len < 0 || (len > 0 && buf.is_null()) {
+        env.winsock.set_last_error(WSAEINVAL);
+        return SOCKET_ERROR;
+    }
+    let slice = if len == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(buf, len as usize)
+    };
+    env.winsock.send(s as u64, slice, &env.recorder)
 }
 
-unsafe extern "win64" fn hle_ws2_recv(_s: usize, _buf: *mut u8, _len: i32, _flags: i32) -> i32 {
-    SOCKET_ERROR
+unsafe extern "win64" fn hle_ws2_recv(s: usize, buf: *mut u8, len: i32, _flags: i32) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return SOCKET_ERROR;
+    };
+    if len < 0 || (len > 0 && buf.is_null()) {
+        env.winsock.set_last_error(WSAEINVAL);
+        return SOCKET_ERROR;
+    }
+    match env.winsock.recv(s as u64, len as usize, &env.recorder) {
+        Ok(data) => {
+            if !data.is_empty() {
+                ptr::copy_nonoverlapping(data.as_ptr(), buf, data.len());
+            }
+            data.len() as i32
+        }
+        Err(_) => SOCKET_ERROR,
+    }
 }
 
 unsafe extern "win64" fn hle_ws2_sendto(
-    _s: usize,
-    _buf: *const u8,
-    _len: i32,
+    s: usize,
+    buf: *const u8,
+    len: i32,
     _flags: i32,
-    _to: *const u8,
-    _tolen: i32,
+    to: *const u8,
+    tolen: i32,
 ) -> i32 {
-    SOCKET_ERROR
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return SOCKET_ERROR;
+    };
+    if len < 0 || (len > 0 && buf.is_null()) {
+        env.winsock.set_last_error(WSAEINVAL);
+        return SOCKET_ERROR;
+    }
+    let Some(sa) = parse_raw_sockaddr(to, tolen) else {
+        env.winsock.set_last_error(WSAEINVAL);
+        return SOCKET_ERROR;
+    };
+    let slice = if len == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(buf, len as usize)
+    };
+    env.winsock.sendto(s as u64, slice, sa, &env.recorder)
 }
 
 unsafe extern "win64" fn hle_ws2_recvfrom(
-    _s: usize,
-    _buf: *mut u8,
-    _len: i32,
+    s: usize,
+    buf: *mut u8,
+    len: i32,
     _flags: i32,
-    _from: *mut u8,
-    _fromlen: *mut i32,
+    from: *mut u8,
+    fromlen: *mut i32,
 ) -> i32 {
-    SOCKET_ERROR
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return SOCKET_ERROR;
+    };
+    if len < 0 || (len > 0 && buf.is_null()) {
+        env.winsock.set_last_error(WSAEINVAL);
+        return SOCKET_ERROR;
+    }
+    match env.winsock.recvfrom(s as u64, len as usize, &env.recorder) {
+        Ok((sa, data)) => {
+            if !data.is_empty() {
+                ptr::copy_nonoverlapping(data.as_ptr(), buf, data.len());
+            }
+            write_raw_sockaddr(from, fromlen, sa);
+            data.len() as i32
+        }
+        Err(_) => SOCKET_ERROR,
+    }
 }
 
 // ---- CRT / Advapi32 / Ole32 / Shell32 HLE Hooks ----
@@ -9490,4 +9740,181 @@ pub(super) fn run_native_linux64(
         wall_time_us: wall_start.elapsed().as_micros() as u64,
         snapshot: snap,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::linux_abi::{
+        clear_guest_veh_handlers, guard_faults_emulated, is_guard_page_armed, register_guard_pages,
+        register_guest_veh, unregister_guard_pages, unregister_guest_veh, GuestSignalBridge,
+        LinuxVmMapping, LinuxVmProt, Win64ExceptionPointers,
+    };
+    use crate::mapper::ExecutableThunkArena;
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+    static LAST_VEH_CODE: AtomicU32 = AtomicU32::new(0);
+    static LAST_VEH_ADDR: AtomicU64 = AtomicU64::new(0);
+    static GUARD_TEST_TARGET: AtomicU64 = AtomicU64::new(0);
+
+    unsafe extern "win64" fn test_page_guard_veh(ptrs: *mut Win64ExceptionPointers) -> i32 {
+        if ptrs.is_null() {
+            return 0;
+        }
+        let rec = &*(*ptrs).exception_record;
+        if rec.exception_code == 0x8000_0001 && rec.number_parameters >= 2 {
+            let addr = rec.exception_information[1];
+            let target = GUARD_TEST_TARGET.load(Ordering::Acquire);
+            if target != 0 && addr >= target && addr < target + PAGE_SIZE as u64 {
+                LAST_VEH_CODE.store(rec.exception_code, Ordering::Release);
+                LAST_VEH_ADDR.store(addr, Ordering::Release);
+                return -1; // EXCEPTION_CONTINUE_EXECUTION
+            }
+        }
+        0 // EXCEPTION_CONTINUE_SEARCH
+    }
+
+    unsafe extern "win64" fn test_av_patch_rip_and_rax_veh(
+        ptrs: *mut Win64ExceptionPointers,
+    ) -> i32 {
+        if ptrs.is_null() {
+            return 0;
+        }
+        let rec = &*(*ptrs).exception_record;
+        let ctx = &mut *(*ptrs).context_record;
+        if rec.exception_code == 0xC000_0005 {
+            LAST_VEH_CODE.store(rec.exception_code, Ordering::Release);
+            LAST_VEH_ADDR.store(rec.exception_information[1], Ordering::Release);
+            // Patch RAX = 0xCAFE_BEEF_1234_5678 and advance RIP past 2-byte `mov eax, [rax]` (`8B 00`).
+            let rip = u64::from_le_bytes(ctx.raw[0xF8..0x100].try_into().unwrap());
+            ctx.raw[0x78..0x80].copy_from_slice(&0xCAFE_BEEF_1234_5678u64.to_le_bytes());
+            ctx.raw[0xF8..0x100].copy_from_slice(&(rip + 2).to_le_bytes());
+            return -1; // EXCEPTION_CONTINUE_EXECUTION
+        }
+        if rec.exception_code == 0xC000_001D {
+            LAST_VEH_CODE.store(rec.exception_code, Ordering::Release);
+            // Advance RIP past 2-byte `ud2` (`0F 0B`) and patch RAX = 0x5566_7788.
+            let rip = u64::from_le_bytes(ctx.raw[0xF8..0x100].try_into().unwrap());
+            ctx.raw[0x78..0x80].copy_from_slice(&0x0000_0000_5566_7788u64.to_le_bytes());
+            ctx.raw[0xF8..0x100].copy_from_slice(&(rip + 2).to_le_bytes());
+            return -1;
+        }
+        0
+    }
+
+    #[test]
+    fn page_guard_oneshot_fault_triggers_veh_unprotects_and_resumes() {
+        let _lock = crate::linux_abi::LINUX_SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _sig = GuestSignalBridge::install().expect("install signal bridge");
+        clear_guest_veh_handlers();
+        LAST_VEH_CODE.store(0, Ordering::Release);
+        LAST_VEH_ADDR.store(0, Ordering::Release);
+
+        let mut map =
+            LinuxVmMapping::map_with_prot_aligned(None, PAGE_SIZE, 65_536, LinuxVmProt::ReadWrite)
+                .expect("64KiB aligned mapping");
+        assert_eq!(map.base_addr() % 65_536, 0);
+        map.as_mut_slice()[..8].copy_from_slice(&0xDEAD_C0DE_1122_3344u64.to_le_bytes());
+        GUARD_TEST_TARGET.store(map.base_addr(), Ordering::Release);
+
+        let vh = register_guest_veh(1, test_page_guard_veh as *const () as usize);
+        assert_ne!(vh, 0);
+
+        let before = guard_faults_emulated();
+        register_guard_pages(map.base_addr(), PAGE_SIZE, LinuxVmProt::ReadWrite)
+            .expect("arm PAGE_GUARD");
+        assert!(is_guard_page_armed(map.base_addr()));
+
+        // First read faults -> STATUS_GUARD_PAGE_VIOLATION (0x80000001) -> one-shot unprotect -> resumes!
+        let val = unsafe { (map.base_addr() as usize as *const u64).read_volatile() };
+        assert_eq!(val, 0xDEAD_C0DE_1122_3344);
+        assert_eq!(LAST_VEH_CODE.load(Ordering::Acquire), 0x8000_0001);
+        assert_eq!(LAST_VEH_ADDR.load(Ordering::Acquire), map.base_addr());
+        assert!(!is_guard_page_armed(map.base_addr()));
+        assert!(guard_faults_emulated() > before);
+
+        // Second read must NOT fault (one-shot cleared).
+        LAST_VEH_CODE.store(0, Ordering::Release);
+        let val2 = unsafe { (map.base_addr() as usize as *const u64).read_volatile() };
+        assert_eq!(val2, 0xDEAD_C0DE_1122_3344);
+        assert_eq!(LAST_VEH_CODE.load(Ordering::Acquire), 0);
+
+        assert_eq!(unregister_guest_veh(vh), 1);
+        unregister_guard_pages(map.base_addr(), PAGE_SIZE);
+        GUARD_TEST_TARGET.store(0, Ordering::Release);
+    }
+
+    #[test]
+    fn intentional_access_violation_and_sigill_patch_rip_and_resume_via_veh() {
+        let _lock = crate::linux_abi::LINUX_SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _sig = GuestSignalBridge::install().expect("install signal bridge");
+        clear_guest_veh_handlers();
+        LAST_VEH_CODE.store(0, Ordering::Release);
+        LAST_VEH_ADDR.store(0, Ordering::Release);
+
+        let vh = register_guest_veh(1, test_av_patch_rip_and_rax_veh as *const () as usize);
+        assert_ne!(vh, 0);
+
+        // Test 1: xor rax, rax; mov eax, [rax] (2 bytes: 8B 00); ret
+        // VEH sees EXCEPTION_ACCESS_VIOLATION (0xC0000005), patches RAX + RIP += 2 -> returns patched RAX!
+        let mut av_arena = ExecutableThunkArena::new(64).expect("thunk arena");
+        let av_entry = av_arena
+            .emit_stub(&[0x48, 0x31, 0xC0, 0x8B, 0x00, 0xC3])
+            .expect("emit AV stub");
+        av_arena.finalize_rx().expect("finalize RX");
+        let av_fn: extern "win64" fn() -> u64 = unsafe { std::mem::transmute(av_entry as usize) };
+        let res = av_fn();
+        assert_eq!(LAST_VEH_CODE.load(Ordering::Acquire), 0xC000_0005);
+        assert_eq!(LAST_VEH_ADDR.load(Ordering::Acquire), 0);
+        assert_eq!(res, 0xCAFE_BEEF_1234_5678);
+
+        // Test 2: ud2 (2 bytes: 0F 0B); ret -> SIGILL -> EXCEPTION_ILLEGAL_INSTRUCTION (0xC000001D)
+        LAST_VEH_CODE.store(0, Ordering::Release);
+        let mut ill_arena = ExecutableThunkArena::new(64).expect("ill arena");
+        let ill_entry = ill_arena
+            .emit_stub(&[0x0F, 0x0B, 0xC3])
+            .expect("emit ud2 stub");
+        ill_arena.finalize_rx().expect("finalize RX");
+        let ill_fn: extern "win64" fn() -> u64 = unsafe { std::mem::transmute(ill_entry as usize) };
+        let ill_res = ill_fn();
+        assert_eq!(LAST_VEH_CODE.load(Ordering::Acquire), 0xC000_001D);
+        assert_eq!(ill_res, 0x0000_0000_5566_7788);
+
+        assert_eq!(unregister_guest_veh(vh), 1);
+    }
+
+    #[test]
+    fn case_insensitive_linux_path_resolves_mixed_case_and_keeps_parent_dir_strict() {
+        let dir = std::env::temp_dir().join(format!(
+            "al_case_probe_{}_{}",
+            std::process::id(),
+            super::resolve_case_insensitive_linux_path(PathBuf::from("/"))
+                .to_string_lossy()
+                .len()
+        ));
+        let sub = dir.join("SubDir");
+        fs::create_dir_all(&sub).expect("create temp subdir");
+        let file = sub.join("LayerScene.Pak");
+        fs::write(&file, b"ok").expect("write probe file");
+
+        let upper = PathBuf::from(file.to_string_lossy().to_ascii_uppercase());
+        let resolved = super::resolve_case_insensitive_linux_path(upper);
+        assert_eq!(fs::read(&resolved).expect("read resolved"), b"ok");
+
+        let trav = dir
+            .join("NO_SUCH_DIR")
+            .join("..")
+            .join("SubDir")
+            .join("LayerScene.Pak");
+        assert_eq!(
+            super::resolve_case_insensitive_linux_path(trav.clone()),
+            trav
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

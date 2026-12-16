@@ -2785,42 +2785,192 @@ pub fn extract_dxil_spirv_bindings_and_wg(
     Ok((module.stage, module.workgroup_size, bindings))
 }
 
-fn collect_dxil_bindings(module: &ParsedDxilModule) -> Vec<DxbcSpirvBinding> {
-    let mut out = Vec::new();
-    for res in &module.resources {
-        match res.class {
-            DxilResClass::Cbv => out.push(DxbcSpirvBinding {
-                kind: DxbcBindingKind::ConstantBuffer,
-                register: res.reg,
-                spirv_binding: spirv_binding_for_cbv(res.reg),
-                vec4_count_or_stride: res.stride_bytes.div_ceil(16).max(4),
-            }),
-            DxilResClass::Srv => {
-                let is_buf = matches!(res.shape, 10..=12);
-                out.push(DxbcSpirvBinding {
-                    kind: if is_buf {
-                        DxbcBindingKind::StructuredSrv
-                    } else {
-                        DxbcBindingKind::TextureSrv
-                    },
-                    register: res.reg,
-                    spirv_binding: spirv_binding_for_srv(res.reg),
-                    vec4_count_or_stride: if is_buf { res.stride_bytes.max(4) } else { 0 },
-                });
+fn resolve_const_u32_in_values(val_id: usize, func_values: &[LlvmValue]) -> Option<u32> {
+    let v = func_values.get(val_id)?;
+    match &v.kind {
+        LlvmValueKind::Constant {
+            val: LlvmConstant::Int(n),
+            ..
+        } => Some(*n as u32),
+        LlvmValueKind::Constant {
+            val: LlvmConstant::Null,
+            ..
+        } => Some(0),
+        _ => None,
+    }
+}
+
+fn find_handle_reg_in_func(func: &ParsedFunction, val_id: usize, expected_cls: u32) -> Option<u32> {
+    for blk in &func.blocks {
+        for inst in blk {
+            if let IrInstruction::Call {
+                res_id: Some(rid),
+                callee_name,
+                args,
+                ..
+            } = inst
+            {
+                if *rid == val_id
+                    && !callee_name.starts_with("dx.op.createHandleFromHeap")
+                    && callee_name.starts_with("dx.op.createHandle")
+                {
+                    let cls = args
+                        .get(1)
+                        .and_then(|&a| resolve_const_u32_in_values(a, &func.values));
+                    let reg = args
+                        .get(3)
+                        .and_then(|&a| resolve_const_u32_in_values(a, &func.values));
+                    if cls == Some(expected_cls) {
+                        return reg;
+                    }
+                }
             }
-            DxilResClass::Sampler => out.push(DxbcSpirvBinding {
-                kind: DxbcBindingKind::Sampler,
-                register: res.reg,
-                spirv_binding: spirv_binding_for_sampler(res.reg),
-                vec4_count_or_stride: 0,
-            }),
-            DxilResClass::Uav => out.push(DxbcSpirvBinding {
-                kind: DxbcBindingKind::StructuredUav,
-                register: res.reg,
-                spirv_binding: spirv_binding_for_uav(res.reg),
-                vec4_count_or_stride: res.stride_bytes.max(4),
-            }),
         }
+    }
+    None
+}
+
+#[derive(Default)]
+struct ResolvedDxilResourceSlots {
+    cb_slots: BTreeMap<u32, u32>,
+    tex_slots: BTreeSet<u32>,
+    samp_slots: BTreeSet<u32>,
+    srv_buf_slots: BTreeMap<u32, u32>,
+    uav_buf_slots: BTreeMap<u32, u32>,
+}
+
+/// Unifies `!dx.resources` metadata and instruction-level handle scans (`createHandle`,
+/// `bufferLoad`/`rawBufferLoad`, `bufferStore`/`rawBufferStore`) so reflection bindings and
+/// SPIR-V interface variables never diverge on standalone DXIL modules.
+fn resolve_dxil_resource_slots(
+    resources: &[DxilResDesc],
+    func: Option<&ParsedFunction>,
+) -> ResolvedDxilResourceSlots {
+    let mut slots = ResolvedDxilResourceSlots::default();
+    for res in resources {
+        match res.class {
+            DxilResClass::Cbv => {
+                slots
+                    .cb_slots
+                    .insert(res.reg, res.stride_bytes.div_ceil(16).max(4));
+            }
+            DxilResClass::Srv => {
+                if matches!(res.shape, 10..=12) {
+                    slots.srv_buf_slots.insert(res.reg, res.stride_bytes);
+                } else {
+                    slots.tex_slots.insert(res.reg);
+                }
+            }
+            DxilResClass::Sampler => {
+                slots.samp_slots.insert(res.reg);
+            }
+            DxilResClass::Uav => {
+                slots.uav_buf_slots.insert(res.reg, res.stride_bytes);
+            }
+        }
+    }
+
+    if let Some(func) = func {
+        for blk in &func.blocks {
+            for inst in blk {
+                if let IrInstruction::Call {
+                    callee_name, args, ..
+                } = inst
+                {
+                    if !callee_name.starts_with("dx.op.createHandleFromHeap")
+                        && callee_name.starts_with("dx.op.createHandle")
+                    {
+                        let cls = args
+                            .get(1)
+                            .and_then(|&id| resolve_const_u32_in_values(id, &func.values));
+                        let reg = args
+                            .get(3)
+                            .and_then(|&id| resolve_const_u32_in_values(id, &func.values));
+                        if let (Some(c), Some(r)) = (cls, reg) {
+                            match c {
+                                0 if !slots.srv_buf_slots.contains_key(&r) => {
+                                    slots.tex_slots.insert(r);
+                                }
+                                1 => {
+                                    slots.uav_buf_slots.entry(r).or_insert(4);
+                                }
+                                2 => {
+                                    slots.cb_slots.entry(r).or_insert(4);
+                                }
+                                3 => {
+                                    slots.samp_slots.insert(r);
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else if callee_name.starts_with("dx.op.bufferLoad")
+                        || callee_name.starts_with("dx.op.rawBufferLoad")
+                    {
+                        if let Some(&hid) = args.get(1) {
+                            if let Some(r) = find_handle_reg_in_func(func, hid, 0) {
+                                slots.tex_slots.remove(&r);
+                                slots.srv_buf_slots.entry(r).or_insert(4);
+                            }
+                        }
+                    } else if callee_name.starts_with("dx.op.bufferStore")
+                        || callee_name.starts_with("dx.op.rawBufferStore")
+                    {
+                        if let Some(&hid) = args.get(1) {
+                            if let Some(r) = find_handle_reg_in_func(func, hid, 1) {
+                                slots.uav_buf_slots.entry(r).or_insert(4);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    slots
+}
+
+fn collect_dxil_bindings(module: &ParsedDxilModule) -> Vec<DxbcSpirvBinding> {
+    let slots = resolve_dxil_resource_slots(&module.resources, module.entry_function.as_ref());
+    let mut out = Vec::new();
+    for (reg, vec4s) in slots.cb_slots {
+        out.push(DxbcSpirvBinding {
+            kind: DxbcBindingKind::ConstantBuffer,
+            register: reg,
+            spirv_binding: spirv_binding_for_cbv(reg),
+            vec4_count_or_stride: vec4s,
+        });
+    }
+    for reg in slots.tex_slots {
+        out.push(DxbcSpirvBinding {
+            kind: DxbcBindingKind::TextureSrv,
+            register: reg,
+            spirv_binding: spirv_binding_for_srv(reg),
+            vec4_count_or_stride: 0,
+        });
+    }
+    for (reg, stride) in slots.srv_buf_slots {
+        out.push(DxbcSpirvBinding {
+            kind: DxbcBindingKind::StructuredSrv,
+            register: reg,
+            spirv_binding: spirv_binding_for_srv(reg),
+            vec4_count_or_stride: stride.max(4),
+        });
+    }
+    for reg in slots.samp_slots {
+        out.push(DxbcSpirvBinding {
+            kind: DxbcBindingKind::Sampler,
+            register: reg,
+            spirv_binding: spirv_binding_for_sampler(reg),
+            vec4_count_or_stride: 0,
+        });
+    }
+    for (reg, stride) in slots.uav_buf_slots {
+        out.push(DxbcSpirvBinding {
+            kind: DxbcBindingKind::StructuredUav,
+            register: reg,
+            spirv_binding: spirv_binding_for_uav(reg),
+            vec4_count_or_stride: stride.max(4),
+        });
     }
     let bindless = detect_module_bindless_usage(module);
     if bindless.uses_tex {
@@ -3519,50 +3669,18 @@ impl<'a> DxilSpirvCtx<'a> {
     }
 
     fn resolve_const_u32(&self, val_id: usize, func_values: &[LlvmValue]) -> Option<u32> {
-        let v = func_values.get(val_id)?;
-        match &v.kind {
-            LlvmValueKind::Constant {
-                val: LlvmConstant::Int(n),
-                ..
-            } => Some(*n as u32),
-            LlvmValueKind::Constant {
-                val: LlvmConstant::Null,
-                ..
-            } => Some(0),
-            _ => None,
-        }
+        resolve_const_u32_in_values(val_id, func_values)
     }
 
     fn setup_interface_and_resources(&mut self, func: &ParsedFunction) -> Vec<u32> {
         let mut iface_vars = Vec::new();
-        let mut cb_slots = BTreeSet::new();
-        let mut tex_slots = BTreeSet::new();
-        let mut samp_slots = BTreeSet::new();
-        let mut srv_buf_slots = BTreeMap::new();
-        let mut uav_buf_slots = BTreeMap::new();
+        let slots = resolve_dxil_resource_slots(&self.module.resources, Some(func));
+        let cb_slots: BTreeSet<u32> = slots.cb_slots.keys().copied().collect();
+        let tex_slots = slots.tex_slots;
+        let samp_slots = slots.samp_slots;
+        let srv_buf_slots = slots.srv_buf_slots;
+        let uav_buf_slots = slots.uav_buf_slots;
 
-        for res in &self.module.resources {
-            match res.class {
-                DxilResClass::Cbv => {
-                    cb_slots.insert(res.reg);
-                }
-                DxilResClass::Srv => {
-                    if matches!(res.shape, 10..=12) {
-                        srv_buf_slots.insert(res.reg, res.stride_bytes);
-                    } else {
-                        tex_slots.insert(res.reg);
-                    }
-                }
-                DxilResClass::Sampler => {
-                    samp_slots.insert(res.reg);
-                }
-                DxilResClass::Uav => {
-                    uav_buf_slots.insert(res.reg, res.stride_bytes);
-                }
-            }
-        }
-
-        // Scan calls so standalone synthetic DXIL modules without explicit !dx.resources still declare used slots.
         let mut uses_tid = false;
         let mut uses_gid = false;
         let mut uses_gtid = false;
@@ -3583,31 +3701,6 @@ impl<'a> DxilSpirvCtx<'a> {
                         uses_wave_lane_idx = true;
                     } else if op_scan == DXOP_WAVE_GET_LANE_COUNT {
                         uses_wave_lane_count = true;
-                    }
-                    if callee_name.starts_with("dx.op.createHandle") {
-                        let cls = args
-                            .get(1)
-                            .and_then(|&id| self.resolve_const_u32(id, &func.values));
-                        let reg = args
-                            .get(3)
-                            .and_then(|&id| self.resolve_const_u32(id, &func.values));
-                        if let (Some(c), Some(r)) = (cls, reg) {
-                            match c {
-                                0 if !srv_buf_slots.contains_key(&r) => {
-                                    tex_slots.insert(r);
-                                }
-                                1 => {
-                                    uav_buf_slots.entry(r).or_insert(4);
-                                }
-                                2 => {
-                                    cb_slots.insert(r);
-                                }
-                                3 => {
-                                    samp_slots.insert(r);
-                                }
-                                _ => {}
-                            }
-                        }
                     } else if callee_name.starts_with("dx.op.threadIdInGroup") {
                         uses_gtid = true;
                     } else if callee_name.starts_with("dx.op.threadId") {
@@ -3616,23 +3709,6 @@ impl<'a> DxilSpirvCtx<'a> {
                         uses_gid = true;
                     } else if callee_name.starts_with("dx.op.flattenedThreadIdInGroup") {
                         uses_flat_tid = true;
-                    } else if callee_name.starts_with("dx.op.bufferLoad")
-                        || callee_name.starts_with("dx.op.rawBufferLoad")
-                    {
-                        if let Some(&hid) = args.get(1) {
-                            if let Some(r) = self.find_handle_reg(func, hid, 0) {
-                                tex_slots.remove(&r);
-                                srv_buf_slots.entry(r).or_insert(4);
-                            }
-                        }
-                    } else if callee_name.starts_with("dx.op.bufferStore")
-                        || callee_name.starts_with("dx.op.rawBufferStore")
-                    {
-                        if let Some(&hid) = args.get(1) {
-                            if let Some(r) = self.find_handle_reg(func, hid, 1) {
-                                uav_buf_slots.entry(r).or_insert(4);
-                            }
-                        }
                     }
                 }
             }
@@ -4041,38 +4117,6 @@ impl<'a> DxilSpirvCtx<'a> {
         }
 
         iface_vars
-    }
-
-    fn find_handle_reg(
-        &self,
-        func: &ParsedFunction,
-        val_id: usize,
-        expected_cls: u32,
-    ) -> Option<u32> {
-        for blk in &func.blocks {
-            for inst in blk {
-                if let IrInstruction::Call {
-                    res_id: Some(rid),
-                    callee_name,
-                    args,
-                    ..
-                } = inst
-                {
-                    if *rid == val_id && callee_name.starts_with("dx.op.createHandle") {
-                        let cls = args
-                            .get(1)
-                            .and_then(|&a| self.resolve_const_u32(a, &func.values));
-                        let reg = args
-                            .get(3)
-                            .and_then(|&a| self.resolve_const_u32(a, &func.values));
-                        if cls == Some(expected_cls) {
-                            return reg;
-                        }
-                    }
-                }
-            }
-        }
-        None
     }
 
     fn get_or_alloc_out_shadow(&mut self, key: u32) -> u32 {

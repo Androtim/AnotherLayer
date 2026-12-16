@@ -184,22 +184,44 @@ mod os_vm {
     }
 
     pub unsafe fn alloc_rw(size: usize) -> Result<(*mut u8, bool), AlError> {
-        let p = mmap(
+        const WIN32_ALLOC_GRANULARITY: usize = 65_536;
+        let aligned_size = super::align_up_page(size);
+        let extra = WIN32_ALLOC_GRANULARITY - super::PAGE_SIZE;
+        let over_size = aligned_size.checked_add(extra).ok_or_else(|| {
+            AlError::new(
+                ErrorKind::BackendFailure,
+                "runtime::mapper",
+                "PE64 allocation size overflow",
+            )
+        })?;
+        let raw = mmap(
             ptr::null_mut(),
-            size,
+            over_size,
             PROT_READ | PROT_WRITE,
             MAP_PRIVATE | MAP_ANONYMOUS,
             -1,
             0,
         );
-        if p == MAP_FAILED || p.is_null() {
+        if raw == MAP_FAILED || raw.is_null() {
             return Err(AlError::new(
                 ErrorKind::BackendFailure,
                 "runtime::mapper",
                 format!("mmap({size} bytes, RW) failed"),
             ));
         }
-        Ok((p.cast::<u8>(), true))
+        let raw_addr = raw as usize;
+        let aligned_addr =
+            (raw_addr + (WIN32_ALLOC_GRANULARITY - 1)) & !(WIN32_ALLOC_GRANULARITY - 1);
+        let prefix = aligned_addr - raw_addr;
+        if prefix > 0 {
+            let _ = munmap(raw, prefix);
+        }
+        let suffix_start = aligned_addr + aligned_size;
+        let raw_end = raw_addr + over_size;
+        if raw_end > suffix_start {
+            let _ = munmap(suffix_start as *mut c_void, raw_end - suffix_start);
+        }
+        Ok((aligned_addr as *mut u8, true))
     }
 
     pub unsafe fn protect_range(

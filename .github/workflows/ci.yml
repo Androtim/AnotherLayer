@@ -69,7 +69,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@cargo-deny
+
       - name: Check crate licenses and sources
-        uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          command-arguments: licenses
+        run: cargo deny check licenses sources
