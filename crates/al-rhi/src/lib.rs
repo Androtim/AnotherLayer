@@ -276,10 +276,13 @@ pub use wsi::{
     WsiResizeAction, WsiResizeSmokeReport, WsiSessionHint, WsiSurfaceController,
 };
 pub use wsi_presenter::{
-    build_swapchain_demo_frag_spv, build_swapchain_demo_vert_spv,
-    query_external_hwnd_client_extent, run_swapchain_demo, CapturedSwapchainRgba8,
-    LiveSwapchainConfig, LiveSwapchainMetrics, LiveSwapchainSourceImage, LiveVkSwapchain,
-    SwapchainDemoConfig, SwapchainDemoReport, SwapchainPresentOutcome, SwapchainSurfaceTarget,
+    build_swapchain_demo_frag_spv, build_swapchain_demo_vert_spv, drain_linux_virtual_hwnd_events,
+    linux_virtual_hwnd_key_down, post_close_to_linux_virtual_hwnd,
+    query_external_hwnd_client_extent, register_linux_virtual_hwnd, run_swapchain_demo,
+    unregister_linux_virtual_hwnd, update_linux_virtual_hwnd_extent,
+    update_linux_virtual_hwnd_title, CapturedSwapchainRgba8, LiveSwapchainConfig,
+    LiveSwapchainMetrics, LiveSwapchainSourceImage, LiveVkSwapchain, SwapchainDemoConfig,
+    SwapchainDemoReport, SwapchainPresentOutcome, SwapchainSurfaceTarget, VirtualWindowEvent,
     SWAPCHAIN_FRAMES_IN_FLIGHT,
 };
 

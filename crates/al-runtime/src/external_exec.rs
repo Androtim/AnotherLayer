@@ -988,14 +988,21 @@ pub fn execute_external_pe64_bytes(
     {
         win64_exec::run_native_win64(pe_bytes, inspection, guest_exe_path, config)
     }
-    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        linux64_exec::run_native_linux64(pe_bytes, inspection, guest_exe_path, config)
+    }
+    #[cfg(not(any(
+        all(windows, target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )))]
     {
         let _ = guest_exe_path;
         Err(AlError::new(
             ErrorKind::Unsupported,
             "runtime::external_exec",
             format!(
-                "native PE64 execution of `{}` requires Windows x86_64 host (inspection: {} imports, {} unresolved)",
+                "native PE64 execution of `{}` requires Windows x86_64 or Linux x86_64 host (inspection: {} imports, {} unresolved)",
                 inspection.binary_name, inspection.total_imports, inspection.unresolved_imports
             ),
         ))
@@ -1061,20 +1068,328 @@ fn escape_json(s: &str) -> String {
     out
 }
 
+#[cfg(any(
+    all(windows, target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+mod x64_shared {
+    use super::*;
+    use crate::mapper::ExecutableThunkArena;
+    use al_core::sha256_hex;
+    use al_hle::D3D12ComBridge;
+    use al_rhi::encode_png_rgba8;
+    use std::pin::Pin;
+    use std::ptr;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub(super) struct CounterSlot {
+        pub(super) dll_name: String,
+        pub(super) symbol_name: String,
+        pub(super) kind: ExternalSymbolBindingKind,
+        pub(super) counter: Pin<Box<AtomicU64>>,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub(super) struct RawXInputGamepad {
+        pub(super) w_buttons: u16,
+        pub(super) b_left_trigger: u8,
+        pub(super) b_right_trigger: u8,
+        pub(super) s_thumb_lx: i16,
+        pub(super) s_thumb_ly: i16,
+        pub(super) s_thumb_rx: i16,
+        pub(super) s_thumb_ry: i16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub(super) struct RawXInputState {
+        pub(super) dw_packet_number: u32,
+        pub(super) gamepad: RawXInputGamepad,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub(super) struct RawXInputVibration {
+        pub(super) w_left_motor_speed: u16,
+        pub(super) w_right_motor_speed: u16,
+    }
+
+    pub(super) fn parse_ordinal_hint(s: &str) -> u16 {
+        s.strip_prefix('#')
+            .and_then(|rest| rest.trim().parse::<u16>().ok())
+            .unwrap_or(0)
+    }
+
+    // Spec: https://learn.microsoft.com/en-us/cpp/build/prolog-and-epilog#chkstk
+    // Unwind intrinsics and stack-probe helpers (`__chkstk` takes probe size in RAX and must
+    // preserve all registers and RFLAGS) must never be wrapped in `emit_counter_tail_jump`.
+    pub(super) fn is_direct_unwind_intrinsic(sym_name: &str) -> bool {
+        matches!(
+            sym_name,
+            "RtlCaptureContext"
+                | "RtlRestoreContext"
+                | "RtlUnwindEx"
+                | "RtlVirtualUnwind"
+                | "__C_specific_handler"
+                | "__chkstk"
+                | "_chkstk"
+                | "___chkstk_ms"
+        )
+    }
+
+    pub(super) fn to_wide_z(s: &str) -> Vec<u16> {
+        let mut w: Vec<u16> = s.encode_utf16().collect();
+        w.push(0);
+        w
+    }
+
+    pub(super) unsafe fn read_cstr(ptr_val: *const u8) -> Option<String> {
+        if ptr_val.is_null() || (ptr_val as usize) < 0x10000 {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        for i in 0..4096usize {
+            let b = *ptr_val.add(i);
+            if b == 0 {
+                return Some(String::from_utf8_lossy(&bytes).into_owned());
+            }
+            bytes.push(b);
+        }
+        None
+    }
+
+    pub(super) unsafe fn read_wstr(ptr_val: *const u16) -> Option<String> {
+        if ptr_val.is_null() || (ptr_val as usize) < 0x10000 {
+            return None;
+        }
+        let mut units = Vec::new();
+        for i in 0..2048usize {
+            let u = *ptr_val.add(i);
+            if u == 0 {
+                return Some(String::from_utf16_lossy(&units));
+            }
+            units.push(u);
+        }
+        None
+    }
+
+    pub(super) unsafe fn write_cstr_buf(dst: *mut u8, cap: usize, value: &str) -> u32 {
+        if dst.is_null() || cap == 0 {
+            return 0;
+        }
+        let bytes = value.as_bytes();
+        let n = bytes.len().min(cap - 1);
+        ptr::copy_nonoverlapping(bytes.as_ptr(), dst, n);
+        *dst.add(n) = 0;
+        n as u32
+    }
+
+    pub(super) unsafe fn write_wstr_buf(dst: *mut u16, cap: usize, value: &str) -> u32 {
+        if dst.is_null() || cap == 0 {
+            return 0;
+        }
+        let units: Vec<u16> = value.encode_utf16().collect();
+        let n = units.len().min(cap - 1);
+        ptr::copy_nonoverlapping(units.as_ptr(), dst, n);
+        *dst.add(n) = 0;
+        n as u32
+    }
+
+    pub(super) unsafe fn run_tls_callbacks(callbacks: &[u64], dll_handle: u64, reason: u32) {
+        for &va in callbacks {
+            if va != 0 {
+                let cb: unsafe extern "win64" fn(u64, u32, u64) = std::mem::transmute::<
+                    usize,
+                    unsafe extern "win64" fn(u64, u32, u64),
+                >(va as usize);
+                cb(dll_handle, reason, 0);
+            }
+        }
+    }
+
+    pub(super) fn emit_counter_tail_jump(
+        arena: &mut ExecutableThunkArena,
+        counter_ptr: *const AtomicU64,
+        target_addr: u64,
+    ) -> Result<u64, AlError> {
+        let mut stub = Vec::with_capacity(26);
+        // mov rax, imm64_counter
+        stub.extend_from_slice(&[0x48, 0xB8]);
+        stub.extend_from_slice(&(counter_ptr as usize as u64).to_le_bytes());
+        // lock inc qword ptr [rax]
+        stub.extend_from_slice(&[0xF0, 0x48, 0xFF, 0x00]);
+        // mov rax, imm64_target
+        stub.extend_from_slice(&[0x48, 0xB8]);
+        stub.extend_from_slice(&target_addr.to_le_bytes());
+        // jmp rax
+        stub.extend_from_slice(&[0xFF, 0xE0]);
+        arena.emit_stub(&stub)
+    }
+
+    pub(super) fn sanitize_vmem_protect(protect: u32) -> u32 {
+        // Strict W^X enforcement: convert RWX (0x40) requests to RW (0x04).
+        if protect == al_hle::PAGE_EXECUTE_READWRITE {
+            al_hle::PAGE_READWRITE
+        } else {
+            protect
+        }
+    }
+
+    pub(super) fn find_exec_slack_rva(pe: &Pe64Image, mapped: &[u8]) -> Option<u32> {
+        const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+        let exec_sec = pe
+            .sections
+            .iter()
+            .find(|s| (s.characteristics & IMAGE_SCN_MEM_EXECUTE) != 0)?;
+        let start = exec_sec.virtual_address as usize;
+        let end = start
+            .saturating_add(exec_sec.mapped_span() as usize)
+            .min(mapped.len());
+        if end <= start + 64 {
+            return None;
+        }
+        let slice = &mapped[start..end];
+        let mut run = 0usize;
+        for (idx, &b) in slice.iter().enumerate() {
+            if b == 0xCC || b == 0x00 {
+                run += 1;
+                if run >= 128 {
+                    let raw_rva = start + idx + 1 - run;
+                    let aligned = (raw_rva + 31) & !15;
+                    if aligned + 96 <= end {
+                        return Some(aligned as u32);
+                    }
+                }
+            } else {
+                run = 0;
+            }
+        }
+        None
+    }
+
+    pub(super) fn format_guest_cmdline(guest_exe_path: &str, args: &[String]) -> String {
+        let mut cmd = if guest_exe_path.contains(' ') {
+            format!("\"{guest_exe_path}\"")
+        } else {
+            guest_exe_path.to_owned()
+        };
+        for arg in args {
+            cmd.push(' ');
+            if arg.is_empty() || arg.contains(' ') || arg.contains('\t') {
+                cmd.push('"');
+                for ch in arg.chars() {
+                    if ch == '"' {
+                        cmd.push_str("\\\"");
+                    } else {
+                        cmd.push(ch);
+                    }
+                }
+                cmd.push('"');
+            } else {
+                cmd.push_str(arg);
+            }
+        }
+        cmd
+    }
+
+    pub(super) fn collect_counter_stats(
+        counters: &[CounterSlot],
+    ) -> (BTreeMap<String, u64>, Vec<SymbolCallStat>, u64) {
+        let mut per_dll_call_counts: BTreeMap<String, u64> = BTreeMap::new();
+        let mut symbol_call_stats = Vec::new();
+        let mut host_forwarded_calls_recorded = 0u64;
+        for slot in counters {
+            let count = slot.counter.load(Ordering::Relaxed);
+            if count > 0 {
+                *per_dll_call_counts
+                    .entry(slot.dll_name.clone())
+                    .or_insert(0) += count;
+                if matches!(
+                    slot.kind,
+                    ExternalSymbolBindingKind::HostForwardedFunc
+                        | ExternalSymbolBindingKind::HostForwardedData
+                ) {
+                    host_forwarded_calls_recorded += count;
+                }
+                symbol_call_stats.push(SymbolCallStat {
+                    dll_name: slot.dll_name.clone(),
+                    symbol_name: slot.symbol_name.clone(),
+                    kind: slot.kind,
+                    call_count: count,
+                });
+            }
+        }
+        symbol_call_stats.sort_by_key(|a| std::cmp::Reverse(a.call_count));
+        (
+            per_dll_call_counts,
+            symbol_call_stats,
+            host_forwarded_calls_recorded,
+        )
+    }
+
+    pub(super) type CapturedPngMeta = (Option<(u32, u32)>, usize, Option<String>);
+
+    pub(super) fn capture_present_png(
+        d3d12_com: &D3D12ComBridge,
+        png_path: &Path,
+    ) -> Result<CapturedPngMeta, AlError> {
+        let Some((rgba, cw, ch)) = d3d12_com.take_last_present_rgba8() else {
+            return Err(AlError::invalid_input(
+                "runtime::external_exec",
+                "--capture requested, but the guest never presented a DXGI swapchain frame",
+            ));
+        };
+        let non_black = rgba
+            .chunks_exact(4)
+            .filter(|px| px[0] > 0 || px[1] > 0 || px[2] > 0)
+            .count();
+        let png_bytes = encode_png_rgba8(&rgba, cw, ch);
+        let sha = sha256_hex(&png_bytes);
+        if let Some(parent) = png_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|err| {
+                    AlError::new(
+                        ErrorKind::Io,
+                        "runtime::external_exec",
+                        format!(
+                            "failed creating capture directory `{}`: {err}",
+                            parent.display()
+                        ),
+                    )
+                })?;
+            }
+        }
+        fs::write(png_path, &png_bytes).map_err(|err| {
+            AlError::new(
+                ErrorKind::Io,
+                "runtime::external_exec",
+                format!("failed writing capture PNG `{}`: {err}", png_path.display()),
+            )
+        })?;
+        Ok((Some((cw, ch)), non_black, Some(sha)))
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "linux64_exec.rs"]
+mod linux64_exec;
+
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod win64_exec {
+    use super::x64_shared::*;
     use super::*;
     use crate::guest_tls::GuestTlsModule;
     use crate::mapper::{ExecutableThunkArena, MappedPe64Image};
     use crate::seh::{RuntimeFunctionEntry, SehUnwindTable};
-    use al_core::{sha256_hex, HleCallDisposition, SubsystemDomain, TelemetryValue};
+    use al_core::{HleCallDisposition, SubsystemDomain, TelemetryValue};
     use al_hle::{
         dstorage_get_factory_com, AudioInputComBridge, D3D12ComBridge, DStorageComBridge,
         InputRuntime, SimulatedRhiDevice, SysServicesRuntime, ThreadingRuntime, VfsRouter,
         Win32XInputPoller,
     };
     use al_loader::{apply_base_relocations, rewrite_amd_isa_in_mapped_image, TlsSlotManager};
-    use al_rhi::{encode_png_rgba8, D3D12Device, GraphicsDevice, VulkanDevice};
+    use al_rhi::{D3D12Device, GraphicsDevice, VulkanDevice};
     use al_shader::LocalShaderCache;
     use std::ffi::c_void;
     use std::pin::Pin;
@@ -1423,13 +1738,6 @@ mod win64_exec {
         }
     }
 
-    struct CounterSlot {
-        dll_name: String,
-        symbol_name: String,
-        kind: ExternalSymbolBindingKind,
-        counter: Pin<Box<AtomicU64>>,
-    }
-
     struct ExternalExecEnv {
         recorder: FlightRecorder,
         guest_base: u64,
@@ -1601,122 +1909,10 @@ mod win64_exec {
         }
     }
 
-    fn parse_ordinal_hint(s: &str) -> u16 {
-        s.strip_prefix('#')
-            .and_then(|rest| rest.trim().parse::<u16>().ok())
-            .unwrap_or(0)
-    }
-
     fn is_executable_protect(prot: u32) -> bool {
         (prot
             & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
             != 0
-    }
-
-    // Spec: https://learn.microsoft.com/en-us/cpp/build/prolog-and-epilog#chkstk
-    // Unwind intrinsics and stack-probe helpers (`__chkstk` takes probe size in RAX and must
-    // preserve all registers and RFLAGS) must never be wrapped in `emit_counter_tail_jump`.
-    pub(super) fn is_direct_unwind_intrinsic(sym_name: &str) -> bool {
-        matches!(
-            sym_name,
-            "RtlCaptureContext"
-                | "RtlRestoreContext"
-                | "RtlUnwindEx"
-                | "RtlVirtualUnwind"
-                | "__C_specific_handler"
-                | "__chkstk"
-                | "_chkstk"
-                | "___chkstk_ms"
-        )
-    }
-
-    fn to_wide_z(s: &str) -> Vec<u16> {
-        let mut w: Vec<u16> = s.encode_utf16().collect();
-        w.push(0);
-        w
-    }
-
-    unsafe fn read_cstr(ptr_val: *const u8) -> Option<String> {
-        if ptr_val.is_null() || (ptr_val as usize) < 0x10000 {
-            return None;
-        }
-        let mut bytes = Vec::new();
-        for i in 0..4096usize {
-            let b = *ptr_val.add(i);
-            if b == 0 {
-                return Some(String::from_utf8_lossy(&bytes).into_owned());
-            }
-            bytes.push(b);
-        }
-        None
-    }
-
-    unsafe fn read_wstr(ptr_val: *const u16) -> Option<String> {
-        if ptr_val.is_null() || (ptr_val as usize) < 0x10000 {
-            return None;
-        }
-        let mut units = Vec::new();
-        for i in 0..2048usize {
-            let u = *ptr_val.add(i);
-            if u == 0 {
-                return Some(String::from_utf16_lossy(&units));
-            }
-            units.push(u);
-        }
-        None
-    }
-
-    unsafe fn write_cstr_buf(dst: *mut u8, cap: usize, value: &str) -> u32 {
-        if dst.is_null() || cap == 0 {
-            return 0;
-        }
-        let bytes = value.as_bytes();
-        let n = bytes.len().min(cap - 1);
-        ptr::copy_nonoverlapping(bytes.as_ptr(), dst, n);
-        *dst.add(n) = 0;
-        n as u32
-    }
-
-    unsafe fn write_wstr_buf(dst: *mut u16, cap: usize, value: &str) -> u32 {
-        if dst.is_null() || cap == 0 {
-            return 0;
-        }
-        let units: Vec<u16> = value.encode_utf16().collect();
-        let n = units.len().min(cap - 1);
-        ptr::copy_nonoverlapping(units.as_ptr(), dst, n);
-        *dst.add(n) = 0;
-        n as u32
-    }
-
-    unsafe fn run_tls_callbacks(callbacks: &[u64], dll_handle: u64, reason: u32) {
-        for &va in callbacks {
-            if va != 0 {
-                let cb: unsafe extern "win64" fn(u64, u32, u64) = std::mem::transmute::<
-                    usize,
-                    unsafe extern "win64" fn(u64, u32, u64),
-                >(va as usize);
-                cb(dll_handle, reason, 0);
-            }
-        }
-    }
-
-    fn emit_counter_tail_jump(
-        arena: &mut ExecutableThunkArena,
-        counter_ptr: *const AtomicU64,
-        target_addr: u64,
-    ) -> Result<u64, AlError> {
-        let mut stub = Vec::with_capacity(26);
-        // mov rax, imm64_counter
-        stub.extend_from_slice(&[0x48, 0xB8]);
-        stub.extend_from_slice(&(counter_ptr as usize as u64).to_le_bytes());
-        // lock inc qword ptr [rax]
-        stub.extend_from_slice(&[0xF0, 0x48, 0xFF, 0x00]);
-        // mov rax, imm64_target
-        stub.extend_from_slice(&[0x48, 0xB8]);
-        stub.extend_from_slice(&target_addr.to_le_bytes());
-        // jmp rax
-        stub.extend_from_slice(&[0xFF, 0xE0]);
-        arena.emit_stub(&stub)
     }
 
     // ---- HLE Win64 ABI Hook Implementations ----
@@ -2445,32 +2641,6 @@ mod win64_exec {
         }
     }
 
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    struct RawXInputGamepad {
-        w_buttons: u16,
-        b_left_trigger: u8,
-        b_right_trigger: u8,
-        s_thumb_lx: i16,
-        s_thumb_ly: i16,
-        s_thumb_rx: i16,
-        s_thumb_ry: i16,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    struct RawXInputState {
-        dw_packet_number: u32,
-        gamepad: RawXInputGamepad,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    struct RawXInputVibration {
-        w_left_motor_speed: u16,
-        w_right_motor_speed: u16,
-    }
-
     unsafe extern "win64" fn hle_xinput_get_state(
         user_index: u32,
         p_state: *mut RawXInputState,
@@ -2668,15 +2838,6 @@ mod win64_exec {
     }
 
     // ---- Win64 VirtualAlloc2 / Mapping / Thread / Fiber HLE Hooks ----
-
-    fn sanitize_vmem_protect(protect: u32) -> u32 {
-        // Strict W^X enforcement: convert RWX (0x40) requests to RW (0x04).
-        if protect == al_hle::PAGE_EXECUTE_READWRITE {
-            al_hle::PAGE_READWRITE
-        } else {
-            protect
-        }
-    }
 
     unsafe extern "win64" fn hle_virtual_alloc2(
         process: *mut c_void,
@@ -3774,63 +3935,6 @@ mod win64_exec {
         ret
     }
 
-    fn find_exec_slack_rva(pe: &Pe64Image, mapped: &[u8]) -> Option<u32> {
-        const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
-        let exec_sec = pe
-            .sections
-            .iter()
-            .find(|s| (s.characteristics & IMAGE_SCN_MEM_EXECUTE) != 0)?;
-        let start = exec_sec.virtual_address as usize;
-        let end = start
-            .saturating_add(exec_sec.mapped_span() as usize)
-            .min(mapped.len());
-        if end <= start + 64 {
-            return None;
-        }
-        let slice = &mapped[start..end];
-        let mut run = 0usize;
-        for (idx, &b) in slice.iter().enumerate() {
-            if b == 0xCC || b == 0x00 {
-                run += 1;
-                if run >= 128 {
-                    let raw_rva = start + idx + 1 - run;
-                    let aligned = (raw_rva + 31) & !15;
-                    if aligned + 96 <= end {
-                        return Some(aligned as u32);
-                    }
-                }
-            } else {
-                run = 0;
-            }
-        }
-        None
-    }
-
-    fn format_guest_cmdline(guest_exe_path: &str, args: &[String]) -> String {
-        let mut cmd = if guest_exe_path.contains(' ') {
-            format!("\"{guest_exe_path}\"")
-        } else {
-            guest_exe_path.to_owned()
-        };
-        for arg in args {
-            cmd.push(' ');
-            if arg.is_empty() || arg.contains(' ') || arg.contains('\t') {
-                cmd.push('"');
-                for ch in arg.chars() {
-                    if ch == '"' {
-                        cmd.push_str("\\\"");
-                    } else {
-                        cmd.push(ch);
-                    }
-                }
-                cmd.push('"');
-            } else {
-                cmd.push_str(arg);
-            }
-        }
-        cmd
-    }
-
     pub(super) fn run_native_win64(
         pe_bytes: &[u8],
         mut inspection: ExternalPe64Inspection,
@@ -4384,37 +4488,13 @@ mod win64_exec {
             .clone();
 
         // 7. Collect per-DLL and per-symbol telemetry before dropping runtime
-        let mut per_dll_call_counts: BTreeMap<String, u64> = BTreeMap::new();
-        let mut symbol_call_stats = Vec::new();
-        let mut host_forwarded_calls_recorded = 0u64;
-        {
+        let (per_dll_call_counts, symbol_call_stats, host_forwarded_calls_recorded) = {
             let ctrs = env
                 .counters
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for slot in ctrs.iter() {
-                let count = slot.counter.load(Ordering::Relaxed);
-                if count > 0 {
-                    *per_dll_call_counts
-                        .entry(slot.dll_name.clone())
-                        .or_insert(0) += count;
-                    if matches!(
-                        slot.kind,
-                        ExternalSymbolBindingKind::HostForwardedFunc
-                            | ExternalSymbolBindingKind::HostForwardedData
-                    ) {
-                        host_forwarded_calls_recorded += count;
-                    }
-                    symbol_call_stats.push(SymbolCallStat {
-                        dll_name: slot.dll_name.clone(),
-                        symbol_name: slot.symbol_name.clone(),
-                        kind: slot.kind,
-                        call_count: count,
-                    });
-                }
-            }
-        }
-        symbol_call_stats.sort_by_key(|a| std::cmp::Reverse(a.call_count));
+            collect_counter_stats(&ctrs)
+        };
 
         let mut summary_fields = BTreeMap::new();
         summary_fields.insert(
@@ -4447,51 +4527,23 @@ mod win64_exec {
         let swapchain_metrics = env.d3d12_com.last_swapchain_metrics();
         let total_com_presents = env.d3d12_com.total_present_count();
         let live_com_objects_leaked = env.d3d12_com.leaked_com_object_count();
-        let mut captured_png_dimensions = None;
-        let mut captured_non_black_pixels = 0usize;
-        let mut captured_png_sha256 = None;
-        if let Some(ref png_path) = config.capture_present_png {
-            let Some((rgba, cw, ch)) = env.d3d12_com.take_last_present_rgba8() else {
-                let _ = fs::remove_dir_all(&cache_dir);
-                env.cleanup_host_registrations();
-                drop(env);
-                drop(seh_table);
-                drop(mapped);
-                drop(thunk_arena);
-                return Err(AlError::invalid_input(
-                    "runtime::external_exec",
-                    "--capture requested, but the guest never presented a DXGI swapchain frame",
-                ));
-            };
-            captured_non_black_pixels = rgba
-                .chunks_exact(4)
-                .filter(|px| px[0] > 0 || px[1] > 0 || px[2] > 0)
-                .count();
-            let png_bytes = encode_png_rgba8(&rgba, cw, ch);
-            captured_png_sha256 = Some(sha256_hex(&png_bytes));
-            captured_png_dimensions = Some((cw, ch));
-            if let Some(parent) = png_path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent).map_err(|err| {
-                        AlError::new(
-                            ErrorKind::Io,
-                            "runtime::external_exec",
-                            format!(
-                                "failed creating capture directory `{}`: {err}",
-                                parent.display()
-                            ),
-                        )
-                    })?;
+        let (captured_png_dimensions, captured_non_black_pixels, captured_png_sha256) =
+            if let Some(ref png_path) = config.capture_present_png {
+                match capture_present_png(&env.d3d12_com, png_path) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = fs::remove_dir_all(&cache_dir);
+                        env.cleanup_host_registrations();
+                        drop(env);
+                        drop(seh_table);
+                        drop(mapped);
+                        drop(thunk_arena);
+                        return Err(err);
+                    }
                 }
-            }
-            fs::write(png_path, &png_bytes).map_err(|err| {
-                AlError::new(
-                    ErrorKind::Io,
-                    "runtime::external_exec",
-                    format!("failed writing capture PNG `{}`: {err}", png_path.display()),
-                )
-            })?;
-        }
+            } else {
+                (None, 0usize, None)
+            };
 
         let snap = recorder.snapshot(128);
         let hle_calls_recorded = snap.hle.import_calls_handled + snap.hle.import_calls_stubbed;
@@ -4826,9 +4878,12 @@ mod tests {
             r"C:\Program Files\AnotherLayer\synthetic_ext.exe",
             &cfg,
         );
-        #[cfg(all(windows, target_arch = "x86_64"))]
+        #[cfg(any(
+            all(windows, target_arch = "x86_64"),
+            all(target_os = "linux", target_arch = "x86_64")
+        ))]
         {
-            let rep = res.expect("synthetic external PE64 executes cleanly on Windows");
+            let rep = res.expect("synthetic external PE64 executes cleanly on host");
             assert!(rep.native_executed);
             assert_eq!(rep.guest_exit_code, 42);
             assert_eq!(rep.exit_intercepted_via, "ExitProcess");
@@ -4839,9 +4894,12 @@ mod tests {
             assert!(trace.contains("\"m8_external_pe64_exec\""));
             assert!(trace.contains("\"exit_code\": 42"));
         }
-        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        #[cfg(not(any(
+            all(windows, target_arch = "x86_64"),
+            all(target_os = "linux", target_arch = "x86_64")
+        )))]
         {
-            let err = res.expect_err("non-Windows returns clean Unsupported");
+            let err = res.expect_err("unsupported host returns clean Unsupported");
             assert_eq!(err.kind(), ErrorKind::Unsupported);
         }
     }
@@ -4877,16 +4935,22 @@ mod tests {
             r"C:\Program Files\AnotherLayer\synthetic_tls_gs58.exe",
             &cfg,
         );
-        #[cfg(all(windows, target_arch = "x86_64"))]
+        #[cfg(any(
+            all(windows, target_arch = "x86_64"),
+            all(target_os = "linux", target_arch = "x86_64")
+        ))]
         {
             let rep = res.expect("static TLS gs:[0x58] execution succeeds");
             assert!(rep.native_executed);
             assert_eq!(rep.guest_exit_code, 77);
             assert_eq!(rep.exit_intercepted_via, "EntryReturn");
         }
-        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        #[cfg(not(any(
+            all(windows, target_arch = "x86_64"),
+            all(target_os = "linux", target_arch = "x86_64")
+        )))]
         {
-            let err = res.expect_err("non-Windows returns clean Unsupported");
+            let err = res.expect_err("unsupported host returns clean Unsupported");
             assert_eq!(err.kind(), ErrorKind::Unsupported);
         }
     }
@@ -4963,7 +5027,10 @@ mod tests {
         }
     }
 
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(any(
+        all(windows, target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
     #[test]
     fn chkstk_and_unwind_intrinsics_bypass_counter_tail_jump() {
         for sym in [
@@ -4977,10 +5044,652 @@ mod tests {
             "__C_specific_handler",
         ] {
             assert!(
-                win64_exec::is_direct_unwind_intrinsic(sym),
+                x64_shared::is_direct_unwind_intrinsic(sym),
                 "{sym} must bypass RAX-clobbering counter tail-jump"
             );
         }
-        assert!(!win64_exec::is_direct_unwind_intrinsic("GetTickCount64"));
+        assert!(!x64_shared::is_direct_unwind_intrinsic("GetTickCount64"));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    mod linux_e2e_tests {
+        use super::*;
+
+        fn emit_prolog(asm: &mut X64Asm<'_>, stack_alloc: u8) {
+            // push rbp; mov rbp, rsp; push rbx; push rsi; push rdi; sub rsp, imm8
+            asm.emit(&[
+                0x55,
+                0x48,
+                0x89,
+                0xE5,
+                0x53,
+                0x56,
+                0x57,
+                0x48,
+                0x83,
+                0xEC,
+                stack_alloc,
+            ]);
+        }
+
+        fn emit_ret_code(asm: &mut X64Asm<'_>, stack_alloc: u8, code: u32) {
+            asm.emit(&[0xB8]);
+            asm.emit(&code.to_le_bytes());
+            asm.emit(&[0x48, 0x83, 0xC4, stack_alloc, 0x5F, 0x5E, 0x5B, 0x5D, 0xC3]);
+        }
+
+        fn emit_fail_blocks(asm: &mut X64Asm<'_>, stack_alloc: u8) {
+            let jumps = std::mem::take(&mut asm.fail_jumps);
+            for (imm_off, code) in jumps {
+                let target_rva = asm.cur_rva();
+                asm.patch_rel32(imm_off, target_rva);
+                emit_ret_code(asm, stack_alloc, code);
+            }
+        }
+
+        fn write_utf16_z(buf: &mut [u8], rva: usize, text: &str) {
+            let mut cur = rva;
+            for u in text.encode_utf16().chain(std::iter::once(0u16)) {
+                write_u16(buf, cur, u);
+                cur += 2;
+            }
+        }
+
+        fn build_custom_pe64(
+            dlls: &[(&str, &[&str])],
+            tls_callback_rva: Option<u32>,
+        ) -> (Vec<u8>, BTreeMap<(String, String), u32>) {
+            let mut img = vec![0u8; 0x8000];
+            let e_lfanew: u32 = 0x80;
+            write_u16(&mut img, 0x00, IMAGE_DOS_SIGNATURE);
+            write_u32(&mut img, 0x3C, e_lfanew);
+
+            let nt = e_lfanew as usize;
+            write_u32(&mut img, nt, IMAGE_NT_SIGNATURE);
+            write_u16(&mut img, nt + 4, IMAGE_FILE_MACHINE_AMD64);
+            write_u16(&mut img, nt + 6, 7);
+            write_u16(&mut img, nt + 20, 240);
+            write_u16(&mut img, nt + 22, 0x0022);
+
+            let opt = nt + 24;
+            write_u16(&mut img, opt, IMAGE_NT_OPTIONAL_HDR64_MAGIC);
+            write_u32(&mut img, opt + 4, 0x1000);
+            write_u32(&mut img, opt + 16, 0x1000);
+            write_u64(&mut img, opt + 24, TEST_BASE);
+            write_u32(&mut img, opt + 32, 0x1000);
+            write_u32(&mut img, opt + 36, 0x200);
+            write_u32(&mut img, opt + 56, 0x8000);
+            write_u32(&mut img, opt + 60, 0x400);
+            write_u16(&mut img, opt + 68, 3);
+            write_u16(
+                &mut img,
+                opt + 70,
+                IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE | IMAGE_DLLCHARACTERISTICS_NX_COMPAT | 0x0020,
+            );
+            write_u32(&mut img, opt + 108, 16);
+
+            let dd = opt + 112;
+            write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_IMPORT * 8, 0x4000);
+            write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_IMPORT * 8 + 4, 0x600);
+            write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_EXCEPTION * 8, 0x5000);
+            write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_EXCEPTION * 8 + 4, 12);
+            write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_BASERELOC * 8, 0x7000);
+            write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_BASERELOC * 8 + 4, 12);
+            write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_TLS * 8, 0x6000);
+            write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_TLS * 8 + 4, 40);
+
+            let sec_defs = [
+                (".text", 0x1000u32, 0x1000u32, 0x6000_0020u32),
+                (".rdata", 0x2000, 0x1000, 0x4000_0040),
+                (".data", 0x3000, 0x1000, 0xC000_0040),
+                (".idata", 0x4000, 0x1000, 0x4000_0040),
+                (".pdata", 0x5000, 0x1000, 0x4000_0040),
+                (".tls", 0x6000, 0x1000, 0xC000_0040),
+                (".reloc", 0x7000, 0x1000, 0x4000_0040),
+            ];
+            for (idx, (name, rva, sz, chars)) in sec_defs.iter().enumerate() {
+                let o = opt + 240 + idx * 40;
+                img[o..o + name.len()].copy_from_slice(name.as_bytes());
+                write_u32(&mut img, o + 8, *sz);
+                write_u32(&mut img, o + 12, *rva);
+                write_u32(&mut img, o + 16, *sz);
+                write_u32(&mut img, o + 20, *rva);
+                write_u32(&mut img, o + 36, *chars);
+            }
+
+            let mut oft_cur = 0x4100u32;
+            let mut iat_cur = 0x4200u32;
+            let mut str_cur = 0x4400u32;
+            let mut slot_rvas = BTreeMap::new();
+            for (d_idx, (dll, syms)) in dlls.iter().enumerate() {
+                let desc_off = 0x4000 + d_idx * 20;
+                let dll_rva = str_cur;
+                str_cur += write_cstr(&mut img, str_cur as usize, dll) as u32;
+                write_u32(&mut img, desc_off, oft_cur);
+                write_u32(&mut img, desc_off + 12, dll_rva);
+                write_u32(&mut img, desc_off + 16, iat_cur);
+                for &sym in *syms {
+                    let hn_rva = str_cur;
+                    write_u16(&mut img, hn_rva as usize, 0);
+                    let written = write_cstr(&mut img, (hn_rva + 2) as usize, sym);
+                    str_cur += ((2 + written + 1) & !1) as u32;
+                    write_u64(&mut img, oft_cur as usize, u64::from(hn_rva));
+                    write_u64(&mut img, iat_cur as usize, u64::from(hn_rva));
+                    slot_rvas.insert(((*dll).to_owned(), sym.to_owned()), iat_cur);
+                    oft_cur += 8;
+                    iat_cur += 8;
+                }
+                write_u64(&mut img, oft_cur as usize, 0);
+                write_u64(&mut img, iat_cur as usize, 0);
+                oft_cur += 8;
+                iat_cur += 8;
+            }
+
+            // Static TLS at 0x6000 (.data template at 0x3020, index at 0x3010)
+            write_u64(&mut img, 0x3020, 0x1122_3344_5566_7788);
+            write_u64(&mut img, 0x6000, TEST_BASE + 0x3020);
+            write_u64(&mut img, 0x6008, TEST_BASE + 0x3028);
+            write_u64(&mut img, 0x6010, TEST_BASE + 0x3010);
+            if let Some(cb_rva) = tls_callback_rva {
+                write_u64(&mut img, 0x3050, TEST_BASE + u64::from(cb_rva));
+                write_u64(&mut img, 0x3058, 0);
+                write_u64(&mut img, 0x6018, TEST_BASE + 0x3050);
+            } else {
+                write_u64(&mut img, 0x6018, 0);
+            }
+            write_u32(&mut img, 0x6020, 8);
+
+            // .reloc block at 0x7000 patching 0x3040 (points to TEST_BASE + 0x2000)
+            write_u64(&mut img, 0x3040, TEST_BASE + 0x2000);
+            write_u32(&mut img, 0x7000, 0x3000);
+            write_u32(&mut img, 0x7004, 12);
+            write_u16(&mut img, 0x7008, (10u16 << 12) | 0x0040);
+            write_u16(&mut img, 0x700A, 0);
+
+            // Minimal .pdata + UNWIND_INFO
+            img[0x2010] = 0x01;
+            img[0x2011] = 0x04;
+            img[0x2012] = 0x01;
+            img[0x2013] = 0x00;
+            img[0x2014] = 0x04;
+            img[0x2015] = 0x82;
+            write_u32(&mut img, 0x5000, 0x1000);
+            write_u32(&mut img, 0x5004, 0x1400);
+            write_u32(&mut img, 0x5008, 0x2010);
+
+            (img, slot_rvas)
+        }
+
+        #[test]
+        fn linux_x86_64_pe64_peb_tls_reloc_heap_and_exit_process_e2e() {
+            let (mut img, slots) = build_custom_pe64(
+                &[(
+                    "KERNEL32.dll",
+                    &[
+                        "GetCurrentThreadId",
+                        "GetProcessHeap",
+                        "HeapAlloc",
+                        "HeapReAlloc",
+                        "HeapSize",
+                        "HeapFree",
+                        "ExitProcess",
+                    ],
+                )],
+                Some(0x1400),
+            );
+            let iat = |sym: &str| slots[&("KERNEL32.dll".to_owned(), sym.to_owned())];
+
+            // TLS callback at RVA 0x1400: if reason == 1 (edx == 1), write cookie to 0x3080
+            {
+                let mut tls_asm = X64Asm::new(&mut img, 0x1400, 0x1400);
+                tls_asm.emit(&[0x83, 0xFA, 0x01, 0x75, 17]); // cmp edx, 1; jne +17
+                tls_asm.emit(&[0x48, 0xB8]); // mov rax, 0xCAFE_BABE_1234_5678
+                tls_asm.emit(&0xCAFE_BABE_1234_5678u64.to_le_bytes());
+                tls_asm.emit_rip_disp32(&[0x48, 0x89, 0x05], 0x3080);
+                tls_asm.emit(&[0xC3]);
+            }
+
+            // EntryPoint at RVA 0x1000
+            let code_len = {
+                let mut asm = X64Asm::new(&mut img, 0x1000, 0x1000);
+                let frame = 0x48u8; // 4 pushes (32B) + 8B retaddr + 0x48 = 112B (aligned % 16 == 0)
+                emit_prolog(&mut asm, frame);
+
+                // 1. Verify .tls callback executed during attach (0x3080 == 0xCAFE_BABE_1234_5678)
+                asm.emit_rip_disp32(&[0x48, 0x8B, 0x05], 0x3080);
+                asm.emit(&[0x48, 0xBA]);
+                asm.emit(&0xCAFE_BABE_1234_5678u64.to_le_bytes());
+                asm.emit(&[0x48, 0x39, 0xD0]);
+                asm.jcc_fail(0x85, 10);
+
+                // 2. Verify ASLR .reloc rebase ([0x3040] == actual_base + 0x2000)
+                asm.emit_rip_disp32(&[0x48, 0x8B, 0x05], 0x3040);
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x2000);
+                asm.emit(&[0x48, 0x39, 0xC8]);
+                asm.jcc_fail(0x85, 11);
+
+                // 3. Verify 64-bit PEB at gs:[0x60]: ImageBaseAddress & CommandLine
+                asm.emit(&[0x65, 0x48, 0x8B, 0x04, 0x25, 0x60, 0x00, 0x00, 0x00]); // mov rax, gs:[0x60]
+                asm.emit(&[0x48, 0x85, 0xC0]);
+                asm.jcc_fail(0x84, 12);
+                asm.emit(&[0x48, 0x8B, 0x48, 0x10]); // mov rcx, [rax+0x10] ImageBaseAddress
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x15], 0x0000); // lea rdx, [rip -> actual_base]
+                asm.emit(&[0x48, 0x39, 0xD1]);
+                asm.jcc_fail(0x85, 13);
+                asm.emit(&[0x48, 0x8B, 0x40, 0x20]); // mov rax, [rax+0x20] ProcessParameters
+                asm.emit(&[0x48, 0x85, 0xC0]);
+                asm.jcc_fail(0x84, 14);
+                asm.emit(&[0x0F, 0xB7, 0x48, 0x70, 0x85, 0xC9]); // movzx ecx, [rax+0x70]; test ecx, ecx
+                asm.jcc_fail(0x84, 15);
+                asm.emit(&[0x48, 0x8B, 0x50, 0x78, 0x0F, 0xB7, 0x02, 0x85, 0xC0]); // first UTF-16 char != 0
+                asm.jcc_fail(0x84, 15);
+
+                // 4. Verify gs:[0x58] static TLS block
+                asm.emit_rip_disp32(&[0x8B, 0x0D], 0x3010);
+                asm.emit(&[0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00]);
+                asm.emit(&[0x48, 0x8B, 0x0C, 0xC8, 0x48, 0x8B, 0x01]);
+                asm.emit(&[0x48, 0xBA]);
+                asm.emit(&0x1122_3344_5566_7788u64.to_le_bytes());
+                asm.emit(&[0x48, 0x39, 0xD0]);
+                asm.jcc_fail(0x85, 16);
+
+                // 5. KERNEL32!GetCurrentThreadId != 0
+                asm.emit_rip_disp32(&[0xFF, 0x15], iat("GetCurrentThreadId"));
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x84, 17);
+
+                // 6. KERNEL32!GetProcessHeap / HeapAlloc / HeapSize / HeapReAlloc / HeapFree
+                asm.emit_rip_disp32(&[0xFF, 0x15], iat("GetProcessHeap"));
+                asm.emit(&[0x48, 0x89, 0xC3, 0x48, 0x85, 0xDB]); // mov rbx, rax; test rbx, rbx
+                asm.jcc_fail(0x84, 18);
+
+                // HeapAlloc(rbx, 8, 64)
+                asm.emit(&[0x48, 0x89, 0xD9, 0xBA, 8, 0, 0, 0, 0x41, 0xB8, 64, 0, 0, 0]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], iat("HeapAlloc"));
+                asm.emit(&[0x48, 0x89, 0xC6, 0x48, 0x85, 0xF6]); // mov rsi, rax; test rsi, rsi
+                asm.jcc_fail(0x84, 19);
+                asm.emit(&[0x48, 0x83, 0x3E, 0x00]); // cmp qword ptr [rsi], 0
+                asm.jcc_fail(0x85, 20);
+
+                // Write cookie + check HeapSize == 64
+                asm.emit(&[0x48, 0xB8]);
+                asm.emit(&0xDEAD_BEEF_CAFE_CAFEu64.to_le_bytes());
+                asm.emit(&[0x48, 0x89, 0x06]); // mov [rsi], rax
+                asm.emit(&[0x48, 0x89, 0xD9, 0x31, 0xD2, 0x49, 0x89, 0xF0]); // rcx=rbx, edx=0, r8=rsi
+                asm.emit_rip_disp32(&[0xFF, 0x15], iat("HeapSize"));
+                asm.emit(&[0x48, 0x83, 0xF8, 64]); // cmp rax, 64
+                asm.jcc_fail(0x85, 21);
+
+                // HeapReAlloc(rbx, 8, rsi, 128)
+                asm.emit(&[
+                    0x48, 0x89, 0xD9, 0xBA, 8, 0, 0, 0, 0x49, 0x89, 0xF0, 0x41, 0xB9, 128, 0, 0, 0,
+                ]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], iat("HeapReAlloc"));
+                asm.emit(&[0x48, 0x89, 0xC6, 0x48, 0x85, 0xF6]);
+                asm.jcc_fail(0x84, 22);
+                asm.emit(&[0x48, 0x8B, 0x06, 0x48, 0xBA]); // mov rax, [rsi]; mov rdx, imm64
+                asm.emit(&0xDEAD_BEEF_CAFE_CAFEu64.to_le_bytes());
+                asm.emit(&[0x48, 0x39, 0xD0]);
+                asm.jcc_fail(0x85, 23);
+
+                // HeapFree(rbx, 0, rsi)
+                asm.emit(&[0x48, 0x89, 0xD9, 0x31, 0xD2, 0x49, 0x89, 0xF0]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], iat("HeapFree"));
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x84, 24);
+
+                // 7. ExitProcess(42)
+                asm.emit(&[0xB9, 42, 0, 0, 0]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], iat("ExitProcess"));
+                emit_ret_code(&mut asm, frame, 99);
+                emit_fail_blocks(&mut asm, frame);
+                asm.cursor as u32
+            };
+            write_u32(&mut img, 0x5004, 0x1000 + code_len);
+
+            let cfg = ExternalExecConfig {
+                guest_args: vec!["--linux-e2e".to_owned()],
+                live_gpu: false,
+                host_dx_passthrough: false,
+                ..ExternalExecConfig::default()
+            };
+            let rep = execute_external_pe64_bytes(&img, "linux_e2e.exe", "linux_e2e.exe", &cfg)
+                .expect("Linux x86_64 PE64 E2E execution succeeds");
+            assert!(rep.native_executed);
+            assert_eq!(rep.guest_exit_code, 42);
+            assert_eq!(rep.exit_intercepted_via, "ExitProcess");
+            assert_ne!(rep.reloc_delta, 0);
+            assert!(rep.relocs_applied >= 1);
+            assert!(rep.tls_callbacks_executed >= 1);
+            assert_eq!(rep.wx_violations, 0);
+            assert_eq!(rep.rows_lost, 0);
+            assert_eq!(
+                crate::linux_abi::count_rwx_mappings_in_proc_maps(&[(rep.actual_base, 0x8000)]),
+                Ok(0)
+            );
+        }
+
+        #[test]
+        fn linux_x86_64_pe64_threads_vmem_vfs_and_user32_window_e2e() {
+            let io_path = std::env::temp_dir().join(format!(
+                "anotherlayer_linux64_io_{}.bin",
+                std::process::id()
+            ));
+            let _ = fs::remove_file(&io_path);
+            let io_path_str = io_path.to_string_lossy().into_owned();
+
+            let (mut img, slots) = build_custom_pe64(
+                &[
+                    (
+                        "KERNEL32.dll",
+                        &[
+                            "GetCurrentThreadId",
+                            "CreateEventW",
+                            "SetEvent",
+                            "WaitForSingleObject",
+                            "CreateThread",
+                            "GetExitCodeThread",
+                            "CloseHandle",
+                            "ExitThread",
+                            "VirtualAlloc",
+                            "VirtualProtect",
+                            "VirtualFree",
+                            "CreateFileW",
+                            "WriteFile",
+                            "GetFileSizeEx",
+                            "SetFilePointerEx",
+                            "ReadFile",
+                        ],
+                    ),
+                    (
+                        "USER32.dll",
+                        &[
+                            "RegisterClassExW",
+                            "CreateWindowExW",
+                            "ShowWindow",
+                            "GetClientRect",
+                            "PeekMessageW",
+                            "DispatchMessageW",
+                            "DefWindowProcW",
+                        ],
+                    ),
+                ],
+                None,
+            );
+            let kiat = |sym: &str| slots[&("KERNEL32.dll".to_owned(), sym.to_owned())];
+            let uiat = |sym: &str| slots[&("USER32.dll".to_owned(), sym.to_owned())];
+
+            // .rdata UTF-16 strings
+            write_utf16_z(&mut img, 0x2200, "ALTestWindowClass");
+            write_utf16_z(&mut img, 0x2260, "AL Linux Window");
+            write_utf16_z(&mut img, 0x2300, &io_path_str);
+            img[0x2500..0x2504].copy_from_slice(b"AL64");
+
+            // WndProc at RVA 0x1600 -> tail jump to DefWindowProcW
+            {
+                let mut wp = X64Asm::new(&mut img, 0x1600, 0x1600);
+                wp.emit_rip_disp32(&[0xFF, 0x25], uiat("DefWindowProcW")); // jmp qword ptr [iat]
+            }
+
+            // Worker thread proc at RVA 0x1480(param = rcx = h_event)
+            {
+                let mut wa = X64Asm::new(&mut img, 0x1480, 0x1480);
+                wa.emit(&[0x55, 0x48, 0x89, 0xE5, 0x53, 0x48, 0x83, 0xEC, 0x28]); // 2 pushes + 8B + 0x28 = 64 (aligned!)
+                wa.emit(&[0x48, 0x89, 0xCB]); // mov rbx, rcx (h_event)
+
+                // Check worker's gs:[0x58] static TLS initialized cleanly & mutate worker slot
+                wa.emit_rip_disp32(&[0x8B, 0x0D], 0x3010);
+                wa.emit(&[0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00]);
+                wa.emit(&[0x48, 0x8B, 0x0C, 0xC8, 0x48, 0x8B, 0x01]);
+                wa.emit(&[0x48, 0xBA]);
+                wa.emit(&0x1122_3344_5566_7788u64.to_le_bytes());
+                wa.emit(&[0x48, 0x39, 0xD0, 0x74, 11]); // je ok (skips 5 + 6 = 11 bytes)
+                wa.emit(&[0xB9, 91, 0, 0, 0]);
+                wa.emit_rip_disp32(&[0xFF, 0x15], kiat("ExitThread"));
+                // ok: mutate worker's own TLS slot to 0x9999
+                wa.emit(&[0x48, 0xC7, 0x01, 0x99, 0x99, 0x00, 0x00]);
+
+                // Record worker TID into .data 0x3090
+                wa.emit_rip_disp32(&[0xFF, 0x15], kiat("GetCurrentThreadId"));
+                wa.emit_rip_disp32(&[0x89, 0x05], 0x3090);
+
+                // Signal event + ExitThread(7)
+                wa.emit(&[0x48, 0x89, 0xD9]); // mov rcx, rbx
+                wa.emit_rip_disp32(&[0xFF, 0x15], kiat("SetEvent"));
+                wa.emit(&[0xB9, 7, 0, 0, 0]);
+                wa.emit_rip_disp32(&[0xFF, 0x15], kiat("ExitThread"));
+            }
+
+            // Main EntryPoint at RVA 0x1000
+            let code_len = {
+                let mut asm = X64Asm::new(&mut img, 0x1000, 0x1000);
+                let frame = 0xC8u8; // 4 pushes + 8B + 200 = 240 (15*16)
+                emit_prolog(&mut asm, frame);
+
+                // Record main TID in [rsp+0xB4]
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("GetCurrentThreadId"));
+                asm.emit(&[0x89, 0x84, 0x24, 0xB4, 0x00, 0x00, 0x00]); // mov [rsp+0xB4], eax
+
+                // 1. VirtualAlloc(NULL, 4096, 0x3000, 4) -> VirtualProtect -> VirtualFree
+                asm.emit(&[
+                    0x31, 0xC9, 0xBA, 0x00, 0x10, 0x00, 0x00, 0x41, 0xB8, 0x00, 0x30, 0x00, 0x00,
+                    0x41, 0xB9, 0x04, 0x00, 0x00, 0x00,
+                ]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("VirtualAlloc"));
+                asm.emit(&[0x48, 0x89, 0xC3, 0x48, 0x85, 0xDB]); // rbx = ptr
+                asm.jcc_fail(0x84, 30);
+                asm.emit(&[0x48, 0xC7, 0x03, 0x41, 0x4C, 0x36, 0x34]); // mov qword ptr [rbx], "46LA"
+                asm.emit(&[
+                    0x48, 0x89, 0xD9, 0xBA, 0x00, 0x10, 0x00, 0x00, 0x41, 0xB8, 0x02, 0x00, 0x00,
+                    0x00,
+                ]);
+                asm.emit(&[0x4C, 0x8D, 0x8C, 0x24, 0xB0, 0x00, 0x00, 0x00]); // lea r9, [rsp+0xB0] old_prot
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("VirtualProtect"));
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x84, 31);
+                asm.emit(&[0x83, 0xBC, 0x24, 0xB0, 0x00, 0x00, 0x00, 0x04]); // cmp dword ptr [rsp+0xB0], 4
+                asm.jcc_fail(0x85, 32);
+                asm.emit(&[
+                    0x48, 0x89, 0xD9, 0x31, 0xD2, 0x41, 0xB8, 0x00, 0x80, 0x00, 0x00,
+                ]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("VirtualFree"));
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x84, 33);
+
+                // 2. CreateEventW(NULL, 1, 0, NULL) -> rsi = h_event
+                asm.emit(&[
+                    0x31, 0xC9, 0xBA, 1, 0, 0, 0, 0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9,
+                ]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("CreateEventW"));
+                asm.emit(&[0x48, 0x89, 0xC6, 0x48, 0x85, 0xF6]);
+                asm.jcc_fail(0x84, 34);
+
+                // 3. CreateThread(NULL, 0, 0x1480, rsi, 0, &worker_tid) -> rbx = h_thread
+                asm.emit(&[0x48, 0xC7, 0x44, 0x24, 0x20, 0, 0, 0, 0]); // arg5 = 0
+                asm.emit(&[0x48, 0x8D, 0x84, 0x24, 0xB8, 0x00, 0x00, 0x00]); // lea rax, [rsp+0xB8]
+                asm.emit(&[0x48, 0x89, 0x44, 0x24, 0x28]); // arg6 = &tid
+                asm.emit(&[0x31, 0xC9, 0x31, 0xD2]);
+                asm.emit_rip_disp32(&[0x4C, 0x8D, 0x05], 0x1480); // lea r8, [rip->worker]
+                asm.emit(&[0x49, 0x89, 0xF1]); // mov r9, rsi (param = h_event)
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("CreateThread"));
+                asm.emit(&[0x48, 0x89, 0xC3, 0x48, 0x85, 0xDB]);
+                asm.jcc_fail(0x84, 35);
+
+                // Wait for worker + verify event & exit code 7 & distinct TID & unmutated main TLS
+                asm.emit(&[0x48, 0x89, 0xF1, 0xBA, 0x88, 0x13, 0x00, 0x00]); // WaitForSingleObject(h_event, 5000)
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("WaitForSingleObject"));
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x85, 36);
+
+                asm.emit(&[0x48, 0x89, 0xD9, 0xBA, 0x88, 0x13, 0x00, 0x00]); // WaitForSingleObject(h_thread, 5000)
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("WaitForSingleObject"));
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x85, 37);
+
+                asm.emit(&[
+                    0x48, 0x89, 0xD9, 0x48, 0x8D, 0x94, 0x24, 0xB0, 0x00, 0x00, 0x00,
+                ]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("GetExitCodeThread"));
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x84, 38);
+                asm.emit(&[0x83, 0xBC, 0x24, 0xB0, 0x00, 0x00, 0x00, 0x07]);
+                asm.jcc_fail(0x85, 39);
+
+                // Verify worker TID != main TID & main static TLS still == 0x1122334455667788
+                asm.emit_rip_disp32(&[0x8B, 0x05], 0x3090);
+                asm.emit(&[0x3B, 0x84, 0x24, 0xB4, 0x00, 0x00, 0x00]);
+                asm.jcc_fail(0x84, 40); // je fail (same TID!)
+                asm.emit_rip_disp32(&[0x8B, 0x0D], 0x3010);
+                asm.emit(&[0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00]);
+                asm.emit(&[0x48, 0x8B, 0x0C, 0xC8, 0x48, 0x8B, 0x01]);
+                asm.emit(&[0x48, 0xBA]);
+                asm.emit(&0x1122_3344_5566_7788u64.to_le_bytes());
+                asm.emit(&[0x48, 0x39, 0xD0]);
+                asm.jcc_fail(0x85, 41);
+
+                asm.emit(&[0x48, 0x89, 0xD9]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("CloseHandle"));
+                asm.emit(&[0x48, 0x89, 0xF1]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("CloseHandle"));
+
+                // 4. File I/O: CreateFileW -> WriteFile "AL64" -> GetFileSizeEx == 4 -> SetFilePointerEx(0) -> ReadFile == "AL64"
+                asm.emit(&[0x48, 0xC7, 0x44, 0x24, 0x20, 2, 0, 0, 0]); // CREATE_ALWAYS
+                asm.emit(&[0x48, 0xC7, 0x44, 0x24, 0x28, 0x80u8, 0, 0, 0]); // FILE_ATTRIBUTE_NORMAL
+                asm.emit(&[0x48, 0xC7, 0x44, 0x24, 0x30, 0, 0, 0, 0]);
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x2300); // rcx = io_path_w
+                asm.emit(&[0xBA, 0x00, 0x00, 0x00, 0xC0u8]); // rdx = GENERIC_READ | GENERIC_WRITE
+                asm.emit(&[0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9]); // share=0, sec=NULL
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("CreateFileW"));
+                asm.emit(&[0x48, 0x89, 0xC3, 0x48, 0x83, 0xFB, 0xFFu8]); // cmp rbx, -1
+                asm.jcc_fail(0x84, 42);
+
+                asm.emit(&[0x48, 0xC7, 0x44, 0x24, 0x20, 0, 0, 0, 0]); // overlapped=NULL
+                asm.emit(&[0x48, 0x89, 0xD9]); // rcx = h_file
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x15], 0x2500); // rdx = "AL64"
+                asm.emit(&[0x41, 0xB8, 4, 0, 0, 0]); // r8d = 4
+                asm.emit(&[0x4C, 0x8D, 0x8C, 0x24, 0xB0, 0x00, 0x00, 0x00]); // r9 = &written
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("WriteFile"));
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x84, 43);
+
+                asm.emit(&[
+                    0x48, 0x89, 0xD9, 0x48, 0x8D, 0x94, 0x24, 0x60, 0x00, 0x00, 0x00,
+                ]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("GetFileSizeEx"));
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x84, 44);
+                asm.emit(&[0x48, 0x83, 0xBC, 0x24, 0x60, 0x00, 0x00, 0x00, 4]); // size == 4
+                asm.jcc_fail(0x85, 45);
+
+                asm.emit(&[
+                    0x48, 0x89, 0xD9, 0x31, 0xD2, 0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9,
+                ]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("SetFilePointerEx"));
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x84, 46);
+
+                asm.emit(&[0x48, 0xC7, 0x44, 0x24, 0x20, 0, 0, 0, 0]);
+                asm.emit(&[
+                    0x48, 0x89, 0xD9, 0x48, 0x8D, 0x94, 0x24, 0x68, 0x00, 0x00, 0x00,
+                ]); // buf = [rsp+0x68]
+                asm.emit(&[
+                    0x41, 0xB8, 4, 0, 0, 0, 0x4C, 0x8D, 0x8C, 0x24, 0xB0, 0x00, 0x00, 0x00,
+                ]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("ReadFile"));
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x84, 47);
+                asm.emit(&[
+                    0x81, 0xBC, 0x24, 0x68, 0x00, 0x00, 0x00, b'A', b'L', b'6', b'4',
+                ]);
+                asm.jcc_fail(0x85, 48);
+
+                asm.emit(&[0x48, 0x89, 0xD9]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("CloseHandle"));
+
+                // 5. USER32 WNDCLASSEXW ([rsp+0x60..0xB0]), CreateWindowExW (640x480), ShowWindow, GetClientRect, PeekMessageW
+                for off in (0x60usize..0xB0).step_by(8) {
+                    asm.emit(&[0x48, 0xC7, 0x84, 0x24]);
+                    asm.emit(&(off as u32).to_le_bytes());
+                    asm.emit(&0u32.to_le_bytes());
+                }
+                asm.emit(&[0xC7, 0x44, 0x24, 0x60, 80, 0, 0, 0]); // cbSize = 80
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x05], 0x1600); // WndProc
+                asm.emit(&[0x48, 0x89, 0x44, 0x24, 0x68]); // lpfnWndProc (+0x08)
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x05], 0x2200); // lpszClassName
+                asm.emit(&[0x48, 0x89, 0x84, 0x24, 0xA0, 0x00, 0x00, 0x00]); // +0x40 -> +0xA0
+
+                asm.emit(&[0x48, 0x8D, 0x4C, 0x24, 0x60]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], uiat("RegisterClassExW"));
+                asm.emit(&[0x66, 0x85, 0xC0]);
+                asm.jcc_fail(0x84, 49);
+
+                // CreateWindowExW(0, class_w, title_w, 0x00CF0000, 0, 0, 640, 480, 0, 0, 0, 0)
+                asm.emit(&[0x48, 0xC7, 0x44, 0x24, 0x20, 0, 0, 0, 0]); // x = 0
+                asm.emit(&[0x48, 0xC7, 0x44, 0x24, 0x28, 0, 0, 0, 0]); // y = 0
+                asm.emit(&[0x48, 0xC7, 0x44, 0x24, 0x30]);
+                asm.emit(&640u32.to_le_bytes());
+                asm.emit(&[0x48, 0xC7, 0x44, 0x24, 0x38]);
+                asm.emit(&480u32.to_le_bytes());
+                asm.emit(&[0x48, 0xC7, 0x44, 0x24, 0x40, 0, 0, 0, 0]); // hParent
+                asm.emit(&[0x48, 0xC7, 0x44, 0x24, 0x48, 0, 0, 0, 0]); // hMenu
+                asm.emit(&[0x48, 0xC7, 0x44, 0x24, 0x50, 0, 0, 0, 0]); // hInstance
+                asm.emit(&[0x48, 0xC7, 0x44, 0x24, 0x58, 0, 0, 0, 0]); // lpParam
+                asm.emit(&[0x31, 0xC9]); // exStyle = 0
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x15], 0x2200); // class_w
+                asm.emit_rip_disp32(&[0x4C, 0x8D, 0x05], 0x2260); // title_w
+                asm.emit(&[0x41, 0xB9, 0x00, 0x00, 0xCF, 0x00]); // style = WS_OVERLAPPEDWINDOW
+                asm.emit_rip_disp32(&[0xFF, 0x15], uiat("CreateWindowExW"));
+                asm.emit(&[0x48, 0x89, 0xC3, 0x48, 0x85, 0xDB]); // rbx = hwnd
+                asm.jcc_fail(0x84, 50);
+
+                // ShowWindow(rbx, 5)
+                asm.emit(&[0x48, 0x89, 0xD9, 0xBA, 5, 0, 0, 0]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], uiat("ShowWindow"));
+
+                // GetClientRect(rbx, [rsp+0x60]) -> rect[2]==640 && rect[3]==480
+                asm.emit(&[0x48, 0x89, 0xD9, 0x48, 0x8D, 0x54, 0x24, 0x60]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], uiat("GetClientRect"));
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x84, 51);
+                asm.emit(&[0x81, 0x7C, 0x24, 0x68]);
+                asm.emit(&640u32.to_le_bytes());
+                asm.jcc_fail(0x85, 52);
+                asm.emit(&[0x81, 0x7C, 0x24, 0x6C]);
+                asm.emit(&480u32.to_le_bytes());
+                asm.jcc_fail(0x85, 53);
+
+                // PeekMessageW([rsp+0x60], rbx, 0, 0, 1); DispatchMessageW if non-zero
+                asm.emit(&[0x48, 0xC7, 0x44, 0x24, 0x20, 1, 0, 0, 0]);
+                asm.emit(&[
+                    0x48, 0x8D, 0x4C, 0x24, 0x60, 0x48, 0x89, 0xDA, 0x45, 0x31, 0xC0, 0x45, 0x31,
+                    0xC9,
+                ]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], uiat("PeekMessageW"));
+                asm.emit(&[0x85, 0xC0, 0x74, 11]); // jz +11 (4 + 7 = 11 bytes)
+                asm.emit(&[0x48, 0x8D, 0x4C, 0x24, 0x60]); // 5B? wait: 5 + 6 = 11 bytes!
+                asm.emit_rip_disp32(&[0xFF, 0x15], uiat("DispatchMessageW"));
+
+                // Return 77 cleanly via EntryReturn
+                emit_ret_code(&mut asm, frame, 77);
+                emit_fail_blocks(&mut asm, frame);
+                asm.cursor as u32
+            };
+            write_u32(&mut img, 0x5004, 0x1000 + code_len);
+
+            let cfg = ExternalExecConfig {
+                live_gpu: false,
+                host_dx_passthrough: false,
+                ..ExternalExecConfig::default()
+            };
+            let res = execute_external_pe64_bytes(&img, "linux_win.exe", "linux_win.exe", &cfg);
+            let _ = fs::remove_file(&io_path);
+
+            let rep = res.expect("Linux x86_64 threads/vmem/vfs/USER32 PE64 E2E succeeds");
+            assert!(rep.native_executed);
+            assert_eq!(rep.guest_exit_code, 77);
+            assert_eq!(rep.exit_intercepted_via, "EntryReturn");
+            assert_eq!(rep.wx_violations, 0);
+            assert!(rep.hle_calls_recorded >= 10);
+        }
     }
 }

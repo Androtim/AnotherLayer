@@ -1853,6 +1853,27 @@ impl D3D12ComBridge {
             .clone()
     }
 
+    /// Non-blockingly polls all live swapchain OS windows so Wayland/X11 events reach guest `PeekMessageW`.
+    pub fn poll_swapchain_events(&self) {
+        let sc_ids: Vec<u64> = {
+            let st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.swapchains.keys().copied().collect()
+        };
+        if sc_ids.is_empty() {
+            return;
+        }
+        if let Ok(mut vk_guard) = self.vk_exec.try_lock() {
+            if let Some(exec) = vk_guard.as_mut() {
+                for sc_id in sc_ids {
+                    let _ = exec.0.poll_swapchain_events(sc_id);
+                }
+            }
+        }
+    }
+
     /// Placed-resource suballocation counters `(bound_count, fallback_count)` from `D3d12VkExecutor`.
     #[must_use]
     pub fn placed_heap_stats(&self) -> Option<(u64, u64)> {
@@ -6260,7 +6281,7 @@ fn post_wm_close_to_hwnd(hwnd_u64: u64) {
     }
     #[cfg(not(windows))]
     {
-        let _ = hwnd_u64;
+        al_rhi::post_close_to_linux_virtual_hwnd(hwnd_u64);
     }
 }
 
