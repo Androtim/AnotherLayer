@@ -1,13 +1,15 @@
 //! Live hardware Vulkan 1.3/1.4 + D3D12 GPU bring-up, live VRAM budget probe,
 //! and pixel-hash / SSIM oracle verification CLI (`al-gpu-probe`).
 
+#[path = "m2/parity.rs"]
+mod parity;
+
 use al_bench::{evaluate_abba_pairs, run_abba_benchmark, AbbaConfig, AbbaPairObservation};
 use al_core::{
     FlightRecorder, HostCpuFeatures, ProvenanceMetadata, RunKind, SubsystemDomain, TelemetryValue,
 };
 use al_rhi::{
-    build_oracle_clear_color, build_oracle_gradient_triangle, build_upscaler_comparison_1280x720,
-    compute_ssim_rgba8, detect_host_session_hint, diff_rgba8, downscale_rgba8_box_4x,
+    build_upscaler_comparison_1280x720, detect_host_session_hint, downscale_rgba8_box_4x,
     encode_png_rgba8, enumerate_d3d12_adapters, enumerate_vulkan_adapters,
     enumerate_vulkan_instance_extensions, execute_m5_pm4_live, execute_m5_pso_blend_matrix,
     execute_m5_render_graph, execute_m6_async_shader_pool, execute_m6_csm_indirect,
@@ -19,16 +21,17 @@ use al_rhi::{
     execute_rdna2_compute_alu, execute_rdna2_compute_loop, execute_rdna2_expanded_tex_branch,
     execute_rdna2_pkrtz, execute_rdna2_rayquery_triangle, execute_rdna2_ubo_compute,
     execute_rdna2_valu, negotiate_wsi_extensions, probe_display_capabilities, probe_host_wsi,
-    run_resize_smoke, run_swapchain_demo, AdaptiveBudgetConfig, AdaptiveVramController,
-    AllocatorConfig, AsyncComputeEnduranceEngine, AsyncComputeShaders, CommandQueueDesc,
-    CommandQueueKind, D3D12Device, ExternalVulkanPressure, GpuResourceAllocator, GraphicsDevice,
-    M5RenderGraphShaders, M6MrtDeferredShaders, M8UpscalerPathMetrics, MemoryGrowthWatchdog,
-    MemorySample, MipStreamConfig, Parity4kRunResult, PresentMode, PressureLevel,
-    ReferenceRhiDevice, SwapchainBridge, SwapchainColorFormat, SwapchainConfig,
-    SwapchainDemoConfig, SwapchainState, VendorDriverProfile, VulkanDevice, VulkanMipStreamPool,
-    VulkanPlacedBlock, VulkanStreamingConfig, VulkanStreamingEngine, WatchdogConfig,
-    WatchdogVerdict, WsiPlatform, WsiSessionHint, DEFAULT_REUSE_CACHE_CEILING_BYTES, M4_3D_HEIGHT,
-    M4_3D_WIDTH, M4_4K_HEIGHT, M4_4K_WIDTH, M5_PSO_MATRIX_FRAMES, ORACLE_TARGET_SIZE, VALU_MAX_ULP,
+    run_all_m2_oracles, run_resize_smoke, run_swapchain_demo, AdaptiveBudgetConfig,
+    AdaptiveVramController, AllocatorConfig, AsyncComputeEnduranceEngine, AsyncComputeShaders,
+    CommandQueueDesc, CommandQueueKind, D3D12Device, ExternalVulkanPressure, GpuResourceAllocator,
+    GraphicsDevice, M5RenderGraphShaders, M6MrtDeferredShaders, M8UpscalerPathMetrics,
+    MemoryGrowthWatchdog, MemorySample, MipStreamConfig, OracleFrameOutput, Parity4kRunResult,
+    PresentMode, PressureLevel, ReferenceRhiDevice, SwapchainBridge, SwapchainColorFormat,
+    SwapchainConfig, SwapchainDemoConfig, SwapchainState, VendorDriverProfile, VulkanDevice,
+    VulkanMipStreamPool, VulkanPlacedBlock, VulkanStreamingConfig, VulkanStreamingEngine,
+    WatchdogConfig, WatchdogVerdict, WsiPlatform, WsiSessionHint,
+    DEFAULT_REUSE_CACHE_CEILING_BYTES, M4_3D_HEIGHT, M4_3D_WIDTH, M4_4K_HEIGHT, M4_4K_WIDTH,
+    M5_PSO_MATRIX_FRAMES, VALU_MAX_ULP,
 };
 use al_shader::{
     build_rdna2_ubo_compute_program, compile_m4_3d_fragment_shader, compile_m4_3d_vertex_shader,
@@ -193,10 +196,15 @@ fn main() -> ExitCode {
     let mut sample_interval_secs: u64 = 60;
     let mut cycles: u32 = 6;
     let mut mode = ProbeMode::M2Bringup;
+    let mut require_full = false;
     let args: Vec<String> = env::args().skip(1).collect();
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
+            "--full-parity" => {
+                require_full = true;
+                i += 1;
+            }
             "--m3-pressure" | "--m3-vram-stress" => {
                 mode = ProbeMode::M3Pressure;
                 i += 1;
@@ -359,6 +367,12 @@ fn main() -> ExitCode {
                 }
                 i += 2;
             }
+            "--capture-dir" | "--out" | "--output"
+                if args.get(i + 1).map(String::as_str) == Some("--full-parity") =>
+            {
+                eprintln!("Missing path before --full-parity");
+                return ExitCode::FAILURE;
+            }
             "--capture-dir" if i + 1 < args.len() => {
                 capture_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
@@ -369,7 +383,7 @@ fn main() -> ExitCode {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: al-gpu-probe [--m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m4-valu-parity | --m5-soak | --m5-30min-soak | --m5-render-graph | --m5-pso-matrix | --m5-pm4-live | --m6-mrt-deferred | --m6-async-endurance | --m6-async-shader-pool | --m6-hdr-drs | --m6-wave-ballot | --m6-csm-indirect | --m6-gpu-cull-hiz | --m6-tiled-ssao | --m6-skinning-particles | --m6-taa-ibl | --m7-volumetric-ssr | --m7-rt-hybrid | --m7-shader-isa | --m7-meshlet-lod | --m7-full-stack | --m8-perf-matrix | --m8-upscaler | --m8-swapchain-present | --wsi-probe] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]"
+                    "Usage: al-gpu-probe [--full-parity | --m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m4-valu-parity | --m4-pkrtz-parity | --m5-soak | --m5-30min-soak | --m5-render-graph | --m5-pso-matrix | --m5-pm4-live | --m6-mrt-deferred | --m6-async-endurance | --m6-async-shader-pool | --m6-hdr-drs | --m6-wave-ballot | --m6-csm-indirect | --m6-gpu-cull-hiz | --m6-tiled-ssao | --m6-skinning-particles | --m6-taa-ibl | --m7-volumetric-ssr | --m7-rt-hybrid | --m7-shader-isa | --m7-meshlet-lod | --m7-full-stack | --m8-perf-matrix | --m8-upscaler | --m8-swapchain-present | --wsi-probe] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]\nM2 defaults to full parity on Windows and Vulkan-only elsewhere. --full-parity requires both backends on the same hardware."
                 );
                 return ExitCode::SUCCESS;
             }
@@ -380,6 +394,10 @@ fn main() -> ExitCode {
         }
     }
 
+    if require_full && (mode != ProbeMode::M2Bringup || !cfg!(windows)) {
+        eprintln!("FAIL: --full-parity requires Windows M2 with live D3D12 and Vulkan");
+        return ExitCode::FAILURE;
+    }
     let out_path = custom_out.unwrap_or_else(|| default_trace_path(mode));
     match mode {
         ProbeMode::M3Pressure => return run_m3_pressure_soak(out_path),
@@ -471,6 +489,18 @@ fn main() -> ExitCode {
         ProbeMode::M2Bringup => {}
     }
 
+    match run_m2(out_path) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("FAIL: M2 probe: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+type ProbeResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+fn run_m2(out_path: PathBuf) -> ProbeResult<()> {
     let recorder = FlightRecorder::new(ProvenanceMetadata::new(
         "m2-live-gpu-bringup",
         "AnotherLayer",
@@ -492,99 +522,100 @@ fn main() -> ExitCode {
         "AnotherLayer Reference Software Oracle",
         8 * 1024 * 1024 * 1024,
     );
-    let ref_clear = ref_dev
-        .execute_command_list(
-            "oracle_clear_color",
-            0,
-            ORACLE_TARGET_SIZE,
-            ORACLE_TARGET_SIZE,
-            &build_oracle_clear_color(),
-            None,
-        )
-        .expect("reference oracle_clear_color succeeds");
-    let ref_tri = ref_dev
-        .execute_command_list(
-            "oracle_gradient_triangle",
-            1,
-            ORACLE_TARGET_SIZE,
-            ORACLE_TARGET_SIZE,
-            &build_oracle_gradient_triangle(),
-            None,
-        )
-        .expect("reference oracle_gradient_triangle succeeds");
-
-    println!(
-        "[ref] oracle_clear_color       fnv1a={} sha256={}",
-        ref_clear.fnv1a_64_hex, ref_clear.sha256_hex
-    );
-    println!(
-        "[ref] oracle_gradient_triangle fnv1a={} sha256={}",
-        ref_tri.fnv1a_64_hex, ref_tri.sha256_hex
-    );
+    let [ref_clear, ref_tri, ref_quad]: [OracleFrameOutput; 3] =
+        run_all_m2_oracles(&mut ref_dev, None)?
+            .try_into()
+            .map_err(|_| "expected three reference frames")?;
+    for frame in [&ref_clear, &ref_tri, &ref_quad] {
+        println!(
+            "[ref] {} fnv1a={} sha256={}",
+            frame.scene, frame.fnv1a_64_hex, frame.sha256_hex
+        );
+    }
+    let reference = [ref_tri, ref_quad];
 
     let mut alloc = GpuResourceAllocator::new(AllocatorConfig::default());
-    let mut ctrl = AdaptiveVramController::new(AdaptiveBudgetConfig::default())
-        .expect("default adaptive config valid");
+    let mut ctrl = AdaptiveVramController::new(AdaptiveBudgetConfig::default())?;
 
     // 2. Live Vulkan 1.3/1.4 Bring-Up + Budget + GPU Oracles
-    let vk_adapters = match enumerate_vulkan_adapters() {
-        Ok(list) => list,
-        Err(err) => {
-            eprintln!("Vulkan adapter enumeration failed: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let mut vk_adapters = enumerate_vulkan_adapters()?;
     println!("[vulkan] enumerated {} adapter(s):", vk_adapters.len());
     for a in &vk_adapters {
         println!(
-            "  #{}: `{}` (vendor=0x{:04x} device=0x{:04x} api={} discrete={} baseline={})",
+            "  #{}: `{}` (vendor=0x{:04x} device=0x{:04x} api={} discrete={} baseline={} luid={} valid={} node_mask={})",
             a.index,
             a.device_name,
             a.vendor_id,
             a.device_id,
             a.api_version_string(),
             a.is_discrete,
-            a.capabilities.meets_baseline()
+            a.capabilities.meets_baseline(), format_luid_hex(&a.adapter_luid), a.luid_valid, a.device_node_mask
         );
     }
 
-    let mut vk_dev = match VulkanDevice::new_best_hardware(Some(&recorder)) {
-        Ok(dev) => dev,
-        Err(err) => {
-            eprintln!("VulkanDevice bring-up failed: {err}");
-            return ExitCode::FAILURE;
+    let (mut vk_dev, d3d) = if cfg!(windows) {
+        let adapters = enumerate_d3d12_adapters()?;
+        for a in &adapters {
+            println!(
+                "[dxgi] #{} `{}` luid={} software={}",
+                a.index,
+                a.description,
+                format_luid_hex(&a.adapter_luid),
+                a.is_software
+            );
         }
+        vk_adapters.sort_by_key(|a| std::cmp::Reverse((a.is_discrete, a.device_local_heap_bytes)));
+        let candidates = vk_adapters
+            .iter()
+            .filter(|a| a.is_hardware_gpu && a.capabilities.meets_baseline())
+            .filter_map(|a| {
+                parity::target_luid(a.luid_valid, a.adapter_luid, a.device_node_mask).ok()
+            })
+            .filter(|id| {
+                adapters
+                    .iter()
+                    .any(|d| !d.is_software && d.adapter_luid == *id)
+            });
+        let (vk, dx) = parity::open_pair(candidates, |luid| {
+            let vk = VulkanDevice::new_for_luid(luid, Some(&recorder))?;
+            let dx = D3D12Device::new_for_luid(luid, Some(&recorder))?;
+            parity::check_device(
+                vk.adapter_info().adapter_luid,
+                dx.adapter_info().adapter_luid,
+                dx.capabilities().adapter_luid,
+                dx.adapter_info().is_software,
+            )?;
+            if !dx.capabilities().supports_baseline_bindless() {
+                return Err("D3D12 requires SM 6.6 and Tier 3".into());
+            }
+            Ok((vk, dx))
+        })?;
+        (vk, Some(dx))
+    } else {
+        (VulkanDevice::new_best_hardware(Some(&recorder))?, None)
     };
-    if !vk_dev.capabilities().supports_baseline_bindless() {
-        eprintln!("Vulkan device does not meet AnotherLayer baseline bindless/sync capabilities");
-        return ExitCode::FAILURE;
+    if !vk_dev.adapter_info().is_hardware_gpu || !vk_dev.capabilities().supports_baseline_bindless()
+    {
+        return Err(
+            "Vulkan requires a physical GPU with baseline bindless/sync capabilities".into(),
+        );
     }
 
-    let _vk_q_direct = vk_dev
-        .create_command_queue(CommandQueueDesc {
-            kind: CommandQueueKind::Direct,
-            priority: 0,
-            label: "vk-direct".to_owned(),
-        })
-        .expect("vk direct queue");
-    let _vk_q_copy = vk_dev
-        .create_command_queue(CommandQueueDesc {
-            kind: CommandQueueKind::Copy,
-            priority: 0,
-            label: "vk-async-transfer".to_owned(),
-        })
-        .expect("vk transfer queue");
-    let vk_fence = vk_dev.create_fence(0).expect("vk timeline semaphore");
-    vk_dev
-        .signal_fence(vk_fence, 1)
-        .expect("vk timeline semaphore signal");
+    let _vk_q_direct = vk_dev.create_command_queue(CommandQueueDesc {
+        kind: CommandQueueKind::Direct,
+        priority: 0,
+        label: "vk-direct".to_owned(),
+    })?;
+    let _vk_q_copy = vk_dev.create_command_queue(CommandQueueDesc {
+        kind: CommandQueueKind::Copy,
+        priority: 0,
+        label: "vk-async-transfer".to_owned(),
+    })?;
+    let vk_fence = vk_dev.create_fence(0)?;
+    vk_dev.signal_fence(vk_fence, 1)?;
 
-    let vk_budget = vk_dev
-        .query_memory_budget()
-        .expect("VK_EXT_memory_budget query");
-    let vk_actuators = alloc
-        .update_adaptive_budget(&mut ctrl, &vk_budget, Some(&recorder))
-        .expect("adaptive controller accepts live Vulkan budget");
+    let vk_budget = vk_dev.query_memory_budget()?;
+    let vk_actuators = alloc.update_adaptive_budget(&mut ctrl, &vk_budget, Some(&recorder))?;
     println!(
         "[vulkan] `{}` api={} luid={} async_xfer={} budget={} MiB used={} MiB headroom={} MiB pressure={:?}",
         vk_dev.adapter_info().device_name,
@@ -608,18 +639,12 @@ fn main() -> ExitCode {
     }
 
     alloc.begin_frame();
-    let vk_clear = vk_dev
-        .execute_oracle_clear_color(&mut alloc, Some(&recorder))
-        .expect("live Vulkan oracle_clear_color succeeds");
+    let vk_clear = vk_dev.execute_oracle_clear_color(&mut alloc, Some(&recorder))?;
     if vk_clear.framebuffer_rgba8 != ref_clear.framebuffer_rgba8
         || vk_clear.fnv1a_64 != ref_clear.fnv1a_64
         || vk_clear.sha256_hex != ref_clear.sha256_hex
     {
-        eprintln!(
-            "FAIL: Vulkan oracle_clear_color mismatch! got {} vs ref {}",
-            vk_clear.fnv1a_64_hex, ref_clear.fnv1a_64_hex
-        );
-        return ExitCode::FAILURE;
+        return Err("Vulkan oracle_clear_color mismatch".into());
     }
     println!(
         "[vulkan] PASS oracle_clear_color PIXEL-EXACT match fnv1a={} sha256={}",
@@ -627,178 +652,54 @@ fn main() -> ExitCode {
     );
 
     alloc.begin_frame();
-    let vk_tri = vk_dev
-        .execute_oracle_gradient_triangle(&mut alloc, Some(&recorder))
-        .expect("live Vulkan oracle_gradient_triangle succeeds");
-    let tri_ssim = compute_ssim_rgba8(
-        &vk_tri.framebuffer_rgba8,
-        &ref_tri.framebuffer_rgba8,
-        ORACLE_TARGET_SIZE,
-        ORACLE_TARGET_SIZE,
-    );
-    let (tri_diff_px, tri_max_ch_diff) =
-        diff_rgba8(&vk_tri.framebuffer_rgba8, &ref_tri.framebuffer_rgba8);
-    println!(
-        "[vulkan] PASS oracle_gradient_triangle fnv1a={} SSIM={:.6} diff_px={}/4096 max_ch_diff={}",
-        vk_tri.fnv1a_64_hex, tri_ssim, tri_diff_px, tri_max_ch_diff
-    );
-    if tri_ssim < 0.995 {
-        eprintln!("FAIL: Vulkan oracle_gradient_triangle SSIM {tri_ssim:.6} < 0.995");
-        return ExitCode::FAILURE;
-    }
-
-    // Record triangle parity telemetry event cleanly.
-    {
-        let mut fields = BTreeMap::new();
-        fields.insert("ssim".to_owned(), TelemetryValue::F64(tri_ssim));
-        fields.insert(
-            "diff_pixels".to_owned(),
-            TelemetryValue::U64(tri_diff_px as u64),
+    let vk_tri = vk_dev.execute_oracle_gradient_triangle(&mut alloc, Some(&recorder))?;
+    alloc.begin_frame();
+    let vk_quad = vk_dev.execute_oracle_textured_quad(&mut alloc, Some(&recorder))?;
+    let vk = [vk_tri, vk_quad];
+    let (dx, dx_json) = if let Some(device) = d3d {
+        let (draws, json) = run_m2_d3d(device, &ref_clear, &recorder, &mut alloc, &mut ctrl)?;
+        (Some(draws), json)
+    } else {
+        println!("[m2] Vulkan only: D3D12 unavailable on this platform");
+        (None, "null".to_owned())
+    };
+    let scores = parity::compare(&reference, &vk, dx.as_ref(), cfg!(windows))?;
+    for c in &scores {
+        let status = if c.passed() { "PASS" } else { "FAIL" };
+        let message = format!(
+            "{status} {} {} SSIM={:.9} diff_px={} max_ch_diff={}",
+            c.scene, c.pair, c.ssim, c.diff, c.max
         );
+        println!("[m2] {message}");
+        let mut fields = BTreeMap::new();
+        fields.insert("ssim".to_owned(), TelemetryValue::F64(c.ssim));
+        fields.insert("diff_pixels".to_owned(), TelemetryValue::U64(c.diff as u64));
         fields.insert(
             "max_channel_diff".to_owned(),
-            TelemetryValue::U64(u64::from(tri_max_ch_diff)),
+            TelemetryValue::U64(u64::from(c.max)),
         );
         recorder.emit_event(
             SubsystemDomain::Rhi,
             "rhi.oracle_ssim_gate",
             None,
-            format!(
-                "Vulkan gradient triangle vs ReferenceRhiDevice: SSIM={tri_ssim:.6} (diff_px={tri_diff_px}, max_ch_diff={tri_max_ch_diff})"
-            ),
+            message,
             fields,
         );
     }
-
-    // 3. Live Windows D3D12 / DXGI Bring-Up + Budget + GPU Clear Oracle (optional off Windows)
-    let mut d3d_dev = match enumerate_d3d12_adapters() {
-        Ok(d3d_adapters) => {
-            println!("[d3d12] enumerated {} adapter(s):", d3d_adapters.len());
-            for a in &d3d_adapters {
-                println!(
-                    "  #{}: `{}` (vendor=0x{:04x} device=0x{:04x} vram={} MiB software={})",
-                    a.index,
-                    a.description,
-                    a.vendor_id,
-                    a.device_id,
-                    a.dedicated_video_memory_bytes / (1024 * 1024),
-                    a.is_software
-                );
-            }
-            match D3D12Device::new_best_hardware(Some(&recorder)) {
-                Ok(dev) => Some(dev),
-                Err(err) if !cfg!(windows) => {
-                    eprintln!("D3D12 unavailable, continuing Vulkan-only: {err}");
-                    None
-                }
-                Err(err) => {
-                    eprintln!("D3D12Device bring-up failed: {err}");
-                    return ExitCode::FAILURE;
-                }
-            }
-        }
-        Err(err) if !cfg!(windows) => {
-            eprintln!("D3D12 unavailable, continuing Vulkan-only: {err}");
-            None
-        }
-        Err(err) => {
-            eprintln!("D3D12 adapter enumeration failed: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let d3d_metrics = if let Some(d3d_dev) = d3d_dev.as_mut() {
-        if !d3d_dev.capabilities().supports_baseline_bindless() {
-            eprintln!("D3D12 device does not meet AnotherLayer SM 6.6 + Tier 3 baseline");
-            return ExitCode::FAILURE;
-        }
-
-        let _d3d_q_direct = d3d_dev
-            .create_command_queue(CommandQueueDesc {
-                kind: CommandQueueKind::Direct,
-                priority: 0,
-                label: "d3d12-direct".to_owned(),
-            })
-            .expect("d3d12 direct queue");
-        let _d3d_q_copy = d3d_dev
-            .create_command_queue(CommandQueueDesc {
-                kind: CommandQueueKind::Copy,
-                priority: 0,
-                label: "d3d12-copy".to_owned(),
-            })
-            .expect("d3d12 copy queue");
-        let d3d_fence = d3d_dev.create_fence(0).expect("d3d12 fence");
-        d3d_dev
-            .signal_fence(d3d_fence, 1)
-            .expect("d3d12 fence signal");
-
-        let (d3d_budget_b, d3d_usage_b, d3d_avail_res_b, d3d_cur_res_b) = d3d_dev
-            .query_video_memory_details()
-            .expect("DXGI QueryVideoMemoryInfo");
-        let d3d_budget = d3d_dev
-            .query_memory_budget()
-            .expect("D3D12 query_memory_budget");
-        let d3d_actuators = alloc
-            .update_adaptive_budget(&mut ctrl, &d3d_budget, Some(&recorder))
-            .expect("adaptive controller accepts live DXGI budget");
-        let d3d_caps = d3d_dev.capabilities().d3d12.expect("d3d12 caps");
-        println!(
-            "[d3d12] `{}` SM {}.{} Tier={} DXR={} luid={} budget={} MiB used={} MiB avail_res={} MiB pressure={:?}",
-            d3d_dev.adapter_info().description,
-            d3d_caps.shader_model_major,
-            d3d_caps.shader_model_minor,
-            d3d_caps.resource_binding_tier,
-            d3d_caps.dxr_tier,
-            format_luid_hex(&d3d_dev.capabilities().adapter_luid),
-            d3d_budget_b / (1024 * 1024),
-            d3d_usage_b / (1024 * 1024),
-            d3d_avail_res_b / (1024 * 1024),
-            d3d_actuators.pressure_level
-        );
-
-        alloc.begin_frame();
-        let d3d_clear = d3d_dev
-            .execute_oracle_clear_color(&mut alloc, Some(&recorder))
-            .expect("live D3D12 oracle_clear_color succeeds");
-        if d3d_clear.framebuffer_rgba8 != ref_clear.framebuffer_rgba8
-            || d3d_clear.fnv1a_64 != ref_clear.fnv1a_64
-            || d3d_clear.sha256_hex != ref_clear.sha256_hex
-        {
-            eprintln!(
-                "FAIL: D3D12 oracle_clear_color mismatch! got {} vs ref {}",
-                d3d_clear.fnv1a_64_hex, ref_clear.fnv1a_64_hex
-            );
-            return ExitCode::FAILURE;
-        }
-        println!(
-            "[d3d12] PASS oracle_clear_color PIXEL-EXACT match fnv1a={} sha256={}",
-            d3d_clear.fnv1a_64_hex, d3d_clear.sha256_hex
-        );
-
-        Some((
-            d3d_caps,
-            d3d_budget_b,
-            d3d_usage_b,
-            d3d_avail_res_b,
-            d3d_cur_res_b,
-            d3d_clear,
-        ))
-    } else {
-        None
-    };
+    let vk_tri = &vk[0];
+    let (tri_ssim, tri_diff_px, tri_max_ch_diff) = (scores[0].ssim, scores[0].diff, scores[0].max);
 
     // 4. Write sanitized live-hardware telemetry trace
     let snap = recorder.snapshot(64);
-    assert!(
-        snap.is_lossless(),
-        "FlightRecorder must have rows_lost == 0"
-    );
+    if !snap.is_lossless() {
+        return Err("M2 telemetry lost events".into());
+    }
 
     let base_json = snap.to_summary_json();
     let trimmed = base_json.trim_end();
     let without_brace = trimmed
         .strip_suffix('}')
-        .expect("TelemetrySnapshot::to_summary_json ends with brace")
+        .ok_or("invalid telemetry JSON")?
         .trim_end();
 
     let vk_info = vk_dev.adapter_info();
@@ -809,6 +710,12 @@ fn main() -> ExitCode {
     full_json.push_str(",\n");
     full_json.push_str("  \"hardware_probe\": {\n");
     full_json.push_str("    \"vulkan\": {\n");
+    let _ = writeln!(full_json, "      \"luid_valid\": {},", vk_info.luid_valid);
+    let _ = writeln!(
+        full_json,
+        "      \"device_node_mask\": {},",
+        vk_info.device_node_mask
+    );
     let _ = writeln!(
         full_json,
         "      \"device_name\": \"{}\",",
@@ -907,111 +814,167 @@ fn main() -> ExitCode {
         tri_max_ch_diff
     );
     full_json.push_str("    },\n");
-    if let (
-        Some(d3d_dev),
-        Some((d3d_caps, d3d_budget_b, d3d_usage_b, d3d_avail_res_b, d3d_cur_res_b, d3d_clear)),
-    ) = (d3d_dev.as_ref(), d3d_metrics.as_ref())
-    {
-        let d3d_info = d3d_dev.adapter_info();
-        full_json.push_str("    \"d3d12\": {\n");
-        let _ = writeln!(
-            full_json,
-            "      \"device_name\": \"{}\",",
-            escape_json(&d3d_info.description)
-        );
-        let _ = writeln!(
-            full_json,
-            "      \"vendor_id\": \"0x{:04x}\",",
-            d3d_info.vendor_id
-        );
-        let _ = writeln!(
-            full_json,
-            "      \"device_id\": \"0x{:04x}\",",
-            d3d_info.device_id
-        );
-        let _ = writeln!(
-            full_json,
-            "      \"luid_hex\": \"{}\",",
-            format_luid_hex(&d3d_dev.capabilities().adapter_luid)
-        );
-        let _ = writeln!(
-            full_json,
-            "      \"shader_model\": \"{}.{}\",",
-            d3d_caps.shader_model_major, d3d_caps.shader_model_minor
-        );
-        let _ = writeln!(
-            full_json,
-            "      \"resource_binding_tier\": {},",
-            d3d_caps.resource_binding_tier
-        );
-        let _ = writeln!(full_json, "      \"dxr_tier\": {},", d3d_caps.dxr_tier);
-        let _ = writeln!(
-            full_json,
-            "      \"enhanced_barriers\": {},",
-            d3d_caps.enhanced_barriers
-        );
-        let _ = writeln!(
-            full_json,
-            "      \"gpu_upload_heap_supported\": {},",
-            d3d_caps.gpu_upload_heap_supported
-        );
-        let _ = writeln!(
-            full_json,
-            "      \"dedicated_video_memory_bytes\": {},",
-            d3d_info.dedicated_video_memory_bytes
-        );
-        let _ = writeln!(
-            full_json,
-            "      \"memory_budget_bytes\": {},",
-            d3d_budget_b
-        );
-        let _ = writeln!(full_json, "      \"memory_used_bytes\": {},", d3d_usage_b);
-        let _ = writeln!(
-            full_json,
-            "      \"available_for_reservation_bytes\": {},",
-            d3d_avail_res_b
-        );
-        let _ = writeln!(
-            full_json,
-            "      \"current_reservation_bytes\": {},",
-            d3d_cur_res_b
-        );
-        let _ = writeln!(
-            full_json,
-            "      \"oracle_clear_color_fnv1a\": \"{}\",",
-            d3d_clear.fnv1a_64_hex
-        );
-        let _ = writeln!(
-            full_json,
-            "      \"oracle_clear_color_sha256\": \"{}\",",
-            d3d_clear.sha256_hex
-        );
-        let _ = writeln!(full_json, "      \"oracle_clear_color_pixel_exact\": true");
-        full_json.push_str("    }\n");
-    } else {
-        full_json.push_str("    \"d3d12\": null\n");
-    }
+    let _ = writeln!(full_json, "    \"d3d12\": {dx_json},");
+    let parity = parity::report(&scores, cfg!(windows), &reference, &vk, dx.as_ref());
+    let _ = writeln!(full_json, "    \"parity\": {parity}");
     full_json.push_str("  }\n");
     full_json.push_str("}\n");
 
     if let Some(parent) = out_path.parent() {
-        if let Err(err) = fs::create_dir_all(parent) {
-            eprintln!("Failed to create trace directory: {err}");
-            return ExitCode::FAILURE;
-        }
+        fs::create_dir_all(parent)?;
     }
-    if let Err(err) = fs::write(&out_path, &full_json) {
-        eprintln!("Failed to write {}: {err}", out_path.display());
-        return ExitCode::FAILURE;
-    }
-
+    fs::write(&out_path, &full_json)?;
     println!(
         "[trace] wrote live hardware telemetry to {} (rows_lost={}, events={})",
         out_path.display(),
         snap.rows_lost,
         snap.event_count
     );
-    ExitCode::SUCCESS
+    if !parity::accepted(&scores, cfg!(windows)) {
+        return Err("one or more M2 comparisons failed the SSIM >= 0.995 gate".into());
+    }
+    if dx.is_some() {
+        println!("[m2] PASS full parity: six comparisons on the same GPU");
+    }
+    Ok(())
+}
+
+fn run_m2_d3d(
+    mut d3d_dev: D3D12Device,
+    ref_clear: &OracleFrameOutput,
+    recorder: &FlightRecorder,
+    alloc: &mut GpuResourceAllocator,
+    ctrl: &mut AdaptiveVramController,
+) -> ProbeResult<(parity::Draws, String)> {
+    let _d3d_q_direct = d3d_dev.create_command_queue(CommandQueueDesc {
+        kind: CommandQueueKind::Direct,
+        priority: 0,
+        label: "d3d12-direct".to_owned(),
+    })?;
+    let _d3d_q_copy = d3d_dev.create_command_queue(CommandQueueDesc {
+        kind: CommandQueueKind::Copy,
+        priority: 0,
+        label: "d3d12-copy".to_owned(),
+    })?;
+    let d3d_fence = d3d_dev.create_fence(0)?;
+    d3d_dev.signal_fence(d3d_fence, 1)?;
+
+    let (d3d_budget_b, d3d_usage_b, d3d_avail_res_b, d3d_cur_res_b) =
+        d3d_dev.query_video_memory_details()?;
+    let d3d_budget = d3d_dev.query_memory_budget()?;
+    let d3d_actuators = alloc.update_adaptive_budget(ctrl, &d3d_budget, Some(recorder))?;
+    let d3d_caps = d3d_dev
+        .capabilities()
+        .d3d12
+        .ok_or("missing D3D12 capabilities")?;
+    println!(
+        "[d3d12] `{}` SM {}.{} Tier={} DXR={} luid={} budget={} MiB used={} MiB avail_res={} MiB pressure={:?}",
+        d3d_dev.adapter_info().description,
+        d3d_caps.shader_model_major,
+        d3d_caps.shader_model_minor,
+        d3d_caps.resource_binding_tier,
+        d3d_caps.dxr_tier,
+        format_luid_hex(&d3d_dev.capabilities().adapter_luid),
+        d3d_budget_b / (1024 * 1024),
+        d3d_usage_b / (1024 * 1024),
+        d3d_avail_res_b / (1024 * 1024),
+        d3d_actuators.pressure_level
+    );
+
+    alloc.begin_frame();
+    let d3d_clear = d3d_dev.execute_oracle_clear_color(alloc, Some(recorder))?;
+    if d3d_clear.framebuffer_rgba8 != ref_clear.framebuffer_rgba8
+        || d3d_clear.fnv1a_64 != ref_clear.fnv1a_64
+        || d3d_clear.sha256_hex != ref_clear.sha256_hex
+    {
+        return Err("D3D12 oracle_clear_color mismatch".into());
+    }
+    println!(
+        "[d3d12] PASS oracle_clear_color PIXEL-EXACT match fnv1a={} sha256={}",
+        d3d_clear.fnv1a_64_hex, d3d_clear.sha256_hex
+    );
+
+    alloc.begin_frame();
+    let tri = d3d_dev.execute_oracle_gradient_triangle(alloc, Some(recorder))?;
+    alloc.begin_frame();
+    let quad = d3d_dev.execute_oracle_textured_quad(alloc, Some(recorder))?;
+    let d3d_info = d3d_dev.adapter_info();
+    let mut full_json = String::from("{\n      \"luid_valid\": true,\n");
+    let _ = writeln!(
+        full_json,
+        "      \"device_name\": \"{}\",",
+        escape_json(&d3d_info.description)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"vendor_id\": \"0x{:04x}\",",
+        d3d_info.vendor_id
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"device_id\": \"0x{:04x}\",",
+        d3d_info.device_id
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"luid_hex\": \"{}\",",
+        format_luid_hex(&d3d_dev.capabilities().adapter_luid)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"shader_model\": \"{}.{}\",",
+        d3d_caps.shader_model_major, d3d_caps.shader_model_minor
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"resource_binding_tier\": {},",
+        d3d_caps.resource_binding_tier
+    );
+    let _ = writeln!(full_json, "      \"dxr_tier\": {},", d3d_caps.dxr_tier);
+    let _ = writeln!(
+        full_json,
+        "      \"enhanced_barriers\": {},",
+        d3d_caps.enhanced_barriers
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"gpu_upload_heap_supported\": {},",
+        d3d_caps.gpu_upload_heap_supported
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"dedicated_video_memory_bytes\": {},",
+        d3d_info.dedicated_video_memory_bytes
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"memory_budget_bytes\": {},",
+        d3d_budget_b
+    );
+    let _ = writeln!(full_json, "      \"memory_used_bytes\": {},", d3d_usage_b);
+    let _ = writeln!(
+        full_json,
+        "      \"available_for_reservation_bytes\": {},",
+        d3d_avail_res_b
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"current_reservation_bytes\": {},",
+        d3d_cur_res_b
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"oracle_clear_color_fnv1a\": \"{}\",",
+        d3d_clear.fnv1a_64_hex
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"oracle_clear_color_sha256\": \"{}\",",
+        d3d_clear.sha256_hex
+    );
+    let _ = writeln!(full_json, "      \"oracle_clear_color_pixel_exact\": true");
+    full_json.push_str("    }");
+    Ok(([tri, quad], full_json))
 }
 
 struct M3TickSample {
