@@ -11,6 +11,7 @@ pub mod dstorage_com;
 pub mod evdev;
 pub mod evdev_device;
 pub mod evdev_map;
+pub mod evdev_poll;
 pub mod fidelityfx;
 pub mod input;
 pub mod input_win32;
@@ -96,7 +97,8 @@ pub use evdev_device::{
     capability_has_bit, discover_gamepads, discover_gamepads_in, is_gamepad,
     parse_capability_bitmap, EvdevDeviceInfo, EvdevReader, EvdevStreamDecoder,
 };
-pub use evdev_map::{evdev_to_xinput, AxisRange, EvdevAxisRanges};
+pub use evdev_map::{evdev_to_xinput, AxisRange, EvdevAxisRanges, EvdevCalibration};
+pub use evdev_poll::EvdevGamepad;
 pub use fidelityfx::{
     FfxContextHandle, FfxCreateContextDesc, FfxDispatchDesc, FfxEffectKind, FfxQueryRequest,
     FfxQueryResult, FfxRuntime, FfxUpscaleQualityMode,

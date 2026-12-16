@@ -273,7 +273,7 @@ impl InputRuntime {
         self.created_instances.load(Ordering::Relaxed)
     }
 
-    fn monotonic_timestamp_us(&self) -> u64 {
+    pub(crate) fn monotonic_timestamp_us(&self) -> u64 {
         let elapsed = (self.epoch.elapsed().as_micros() as u64).max(1);
         let mut prev = self.last_timestamp_us.load(Ordering::Relaxed);
         loop {
@@ -293,6 +293,16 @@ impl InputRuntime {
     /// Connects or disconnects a virtual controller slot (`0..4`).
     /// Returns `true` if `user_index < 4`, `false` otherwise.
     pub fn set_connected(&self, user_index: u32, connected: bool) -> bool {
+        self.set_connected_if_packet(user_index, connected, None)
+    }
+
+    /// With an expected packet, leave newer input (e.g. a synthetic override) intact.
+    pub(crate) fn set_connected_if_packet(
+        &self,
+        user_index: u32,
+        connected: bool,
+        expected: Option<u32>,
+    ) -> bool {
         let Ok(idx) = usize::try_from(user_index) else {
             return false;
         };
@@ -303,6 +313,9 @@ impl InputRuntime {
             .slots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if expected.is_some_and(|packet| guard[idx].packet_number != packet) {
+            return false;
+        }
         let ts = self.monotonic_timestamp_us().max(guard[idx].timestamp_us);
         guard[idx].connected = connected;
         guard[idx].packet_number = guard[idx].packet_number.wrapping_add(1);
