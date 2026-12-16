@@ -6,6 +6,7 @@
 // Spec: https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention
 
 pub mod binder;
+pub mod d3d12_com_boot;
 pub mod e2e_pipeline;
 pub mod frame_pacer;
 pub mod m7_full_stack;
@@ -20,6 +21,9 @@ pub use al_rhi::{
 pub use binder::{
     bind_and_prepare_pe64, BoundIatEntry, BoundPe64Image, BoundTlsState, Pe64Runtime,
     PerThreadStaticTls, RuntimeBindConfig, RuntimeExecutionReport,
+};
+pub use d3d12_com_boot::{
+    build_d3d12_com_guest_pe64, run_d3d12_com_pipeline, D3d12ComReport, D3d12ComRunOutput,
 };
 pub use frame_pacer::{FramePaceStats, FramePaceTarget, FramePacer, PacedFrameSample};
 pub use m7_full_stack::{

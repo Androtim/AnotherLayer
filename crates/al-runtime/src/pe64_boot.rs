@@ -558,16 +558,16 @@ fn build_idata_imports(img: &mut [u8]) -> BTreeMap<&'static str, u32> {
     iat_slots
 }
 
-struct X64Asm<'a> {
-    buf: &'a mut [u8],
-    raw_base: usize,
-    rva_base: u32,
-    cursor: usize,
-    fail_jumps: Vec<(usize, u32)>,
+pub(crate) struct X64Asm<'a> {
+    pub(crate) buf: &'a mut [u8],
+    pub(crate) raw_base: usize,
+    pub(crate) rva_base: u32,
+    pub(crate) cursor: usize,
+    pub(crate) fail_jumps: Vec<(usize, u32)>,
 }
 
 impl<'a> X64Asm<'a> {
-    fn new(buf: &'a mut [u8], raw_base: usize, rva_base: u32) -> Self {
+    pub(crate) fn new(buf: &'a mut [u8], raw_base: usize, rva_base: u32) -> Self {
         Self {
             buf,
             raw_base,
@@ -577,30 +577,30 @@ impl<'a> X64Asm<'a> {
         }
     }
 
-    const fn cur_rva(&self) -> u32 {
+    pub(crate) const fn cur_rva(&self) -> u32 {
         self.rva_base + (self.cursor as u32)
     }
 
-    fn emit(&mut self, bytes: &[u8]) {
+    pub(crate) fn emit(&mut self, bytes: &[u8]) {
         let off = self.raw_base + self.cursor;
         self.buf[off..off + bytes.len()].copy_from_slice(bytes);
         self.cursor += bytes.len();
     }
 
-    fn emit_rip_disp32(&mut self, prefix: &[u8], target_rva: u32) {
+    pub(crate) fn emit_rip_disp32(&mut self, prefix: &[u8], target_rva: u32) {
         self.emit(prefix);
         let next_rva = self.cur_rva() + 4;
         let disp = (i64::from(target_rva) - i64::from(next_rva)) as i32;
         self.emit(&disp.to_le_bytes());
     }
 
-    fn jcc_fail(&mut self, opcode2: u8, code: u32) {
+    pub(crate) fn jcc_fail(&mut self, opcode2: u8, code: u32) {
         self.emit(&[0x0F, opcode2]);
         self.fail_jumps.push((self.cursor, code));
         self.emit(&[0, 0, 0, 0]);
     }
 
-    fn patch_rel32(&mut self, imm_offset: usize, target_rva: u32) {
+    pub(crate) fn patch_rel32(&mut self, imm_offset: usize, target_rva: u32) {
         let next_rva = self.rva_base + (imm_offset as u32) + 4;
         let disp = (i64::from(target_rva) - i64::from(next_rva)) as i32;
         let off = self.raw_base + imm_offset;
@@ -1087,7 +1087,7 @@ pub fn run_pe64_boot_pipeline(require_live_gpu: bool) -> Result<Pe64BootRunOutpu
     })
 }
 
-fn count_wx_violations(runtime: &Pe64Runtime) -> u64 {
+pub(crate) fn count_wx_violations(runtime: &Pe64Runtime) -> u64 {
     const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
     const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
     let mut violations = 0u64;
@@ -1271,19 +1271,19 @@ fn drive_spatial_audio_frame() -> Result<(u64, f32, f32, u64), AlError> {
     Ok((mix.frames_written as u64, rms, peak, underruns))
 }
 
-fn write_u16(buf: &mut [u8], off: usize, v: u16) {
+pub(crate) fn write_u16(buf: &mut [u8], off: usize, v: u16) {
     buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
 }
 
-fn write_u32(buf: &mut [u8], off: usize, v: u32) {
+pub(crate) fn write_u32(buf: &mut [u8], off: usize, v: u32) {
     buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
 }
 
-fn write_u64(buf: &mut [u8], off: usize, v: u64) {
+pub(crate) fn write_u64(buf: &mut [u8], off: usize, v: u64) {
     buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
 }
 
-fn write_cstr(buf: &mut [u8], off: usize, s: &str) -> usize {
+pub(crate) fn write_cstr(buf: &mut [u8], off: usize, s: &str) -> usize {
     let b = s.as_bytes();
     buf[off..off + b.len()].copy_from_slice(b);
     buf[off + b.len()] = 0;
@@ -1309,7 +1309,7 @@ fn read_u64(buf: &[u8], off: usize) -> u64 {
     u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
 }
 
-fn format_luid_hex(luid: &[u8; 8]) -> String {
+pub(crate) fn format_luid_hex(luid: &[u8; 8]) -> String {
     let mut s = String::with_capacity(16);
     for &b in luid {
         let _ = write!(s, "{b:02x}");
@@ -1317,7 +1317,7 @@ fn format_luid_hex(luid: &[u8; 8]) -> String {
     s
 }
 
-fn escape_json(s: &str) -> String {
+pub(crate) fn escape_json(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {

@@ -10,10 +10,10 @@ use al_core::{
     AlError, ErrorKind, FlightRecorder, HleCallDisposition, SubsystemDomain, TelemetryValue,
 };
 use al_hle::{
-    classify_import, resolve_import_symbol_name, resolve_ordinal_symbol, DynamicModuleRegistry,
-    HleCallArgs, HleCallValue, HleDispatchTable, HleRuntimeConfig, HleRuntimeContext,
-    ImportResolution, SeekOrigin, SimulatedRhiDevice, ThreadingRuntime, VfsHandle, VfsRouter,
-    XAsyncStatus, XSystemDeviceType, XTaskQueueHandle, WAIT_FAILED,
+    classify_import, resolve_import_symbol_name, resolve_ordinal_symbol, D3D12ComBridge,
+    DynamicModuleRegistry, HleCallArgs, HleCallValue, HleDispatchTable, HleRuntimeConfig,
+    HleRuntimeContext, ImportResolution, SeekOrigin, SimulatedRhiDevice, ThreadingRuntime,
+    VfsHandle, VfsRouter, XAsyncStatus, XSystemDeviceType, XTaskQueueHandle, WAIT_FAILED,
 };
 use al_loader::{
     apply_base_relocations, parse_base_relocations, parse_static_tls, resolve_delay_import,
@@ -37,6 +37,8 @@ pub struct RuntimeBindConfig {
     pub hle_config: HleRuntimeConfig,
     /// Optional simulated or live RHI device bridged to `DXGI`/`D3D12`/`XMem` shims.
     pub rhi_device: Option<SimulatedRhiDevice>,
+    /// Optional explicit Win64 `DXGI` / `D3D12` COM vtable bridge (e.g., bound to a live Vulkan 1.4 device).
+    pub d3d12_com_bridge: Option<Arc<D3D12ComBridge>>,
 }
 
 impl Default for RuntimeBindConfig {
@@ -49,6 +51,7 @@ impl Default for RuntimeBindConfig {
                 "AnotherLayer Runtime RHI Bridge",
                 8 * 1024 * 1024 * 1024,
             )),
+            d3d12_com_bridge: None,
         }
     }
 }
@@ -179,6 +182,7 @@ pub struct RuntimeExecutionReport {
 struct RuntimeEnv {
     hle: Arc<Mutex<HleRuntimeContext>>,
     rhi: Arc<Mutex<Option<SimulatedRhiDevice>>>,
+    d3d12_com: Arc<D3D12ComBridge>,
     recorder: FlightRecorder,
     static_tls: Option<Arc<PerThreadStaticTls>>,
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -256,6 +260,12 @@ impl Pe64Runtime {
     #[must_use]
     pub fn threading(&self) -> Arc<ThreadingRuntime> {
         self.hle_context().threading_handle()
+    }
+
+    /// Returns a shared handle to the Win64 `DXGI` / `D3D12` COM vtable bridge.
+    #[must_use]
+    pub fn d3d12_com_bridge(&self) -> Arc<D3D12ComBridge> {
+        Arc::clone(&self.env.d3d12_com)
     }
 
     /// Number of `.pdata` SEH `RUNTIME_FUNCTION` entries registered for this image.
@@ -632,11 +642,34 @@ pub fn bind_and_prepare_pe64(
     };
 
     // 4. Construct thread-safe shared HLE runtime environment & bind IAT + Delay-IAT thunks
+    let d3d12_com = if let Some(existing) = config.d3d12_com_bridge {
+        existing
+    } else {
+        let (caps, budget) = if let Some(ref rhi) = config.rhi_device {
+            (
+                al_rhi::GraphicsDevice::capabilities(rhi).clone(),
+                al_rhi::GraphicsDevice::query_memory_budget(rhi)?,
+            )
+        } else {
+            let sim = SimulatedRhiDevice::vulkan_baseline(
+                "AnotherLayer Runtime RHI Bridge",
+                8 * 1024 * 1024 * 1024,
+            );
+            (
+                al_rhi::GraphicsDevice::capabilities(&sim).clone(),
+                al_rhi::GraphicsDevice::query_memory_budget(&sim)?,
+            )
+        };
+        D3D12ComBridge::new(caps, budget, None, None, recorder.clone())?
+    };
+
     let hle = Arc::new(Mutex::new(HleRuntimeContext::new(config.hle_config)?));
     {
-        let hle_guard = hle
+        let mut hle_guard = hle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        d3d12_com.attach_threading(hle_guard.threading_handle());
+        hle_guard.attach_d3d12_com_bridge(Arc::clone(&d3d12_com));
         hle_guard.dynamic_loader.register_guest_image(
             "guest.exe",
             actual_base,
@@ -668,6 +701,7 @@ pub fn bind_and_prepare_pe64(
     let env = Arc::new(RuntimeEnv {
         hle,
         rhi: Arc::new(Mutex::new(config.rhi_device)),
+        d3d12_com,
         recorder,
         static_tls: per_thread_tls,
         #[cfg(all(windows, target_arch = "x86_64"))]
@@ -1543,7 +1577,105 @@ fn dispatch_iat_call(
                 return Ok(0);
             }
         }
+        "CreateDXGIFactory" | "CreateDXGIFactory1" => {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if arg1 >= 0x10000 {
+                let factory_ptr = env.d3d12_com.create_dxgi_factory4();
+                win64_abi_mem::write_u64(arg1, factory_ptr as usize as u64);
+                return Ok(0); // S_OK
+            }
+            let _ = arg0;
+            let outcome = HleDispatchTable::dispatch_shared(
+                &env.hle,
+                Some(&env.rhi),
+                dll_name,
+                symbol_name,
+                HleCallArgs::None,
+                &env.recorder,
+            )?;
+            return Ok(match outcome.value {
+                HleCallValue::DxgiFactory(f) => f.0,
+                HleCallValue::U64(v) => v,
+                _ => 0,
+            });
+        }
+        "CreateDXGIFactory2" => {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if arg2 >= 0x10000 {
+                let factory_ptr = env.d3d12_com.create_dxgi_factory4();
+                win64_abi_mem::write_u64(arg2, factory_ptr as usize as u64);
+                return Ok(0); // S_OK
+            }
+            let _ = (arg0, arg1);
+            let outcome = HleDispatchTable::dispatch_shared(
+                &env.hle,
+                Some(&env.rhi),
+                dll_name,
+                symbol_name,
+                HleCallArgs::None,
+                &env.recorder,
+            )?;
+            return Ok(match outcome.value {
+                HleCallValue::DxgiFactory(f) => f.0,
+                HleCallValue::U64(v) => v,
+                _ => 0,
+            });
+        }
+        "D3D12SerializeRootSignature" => {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if arg2 >= 0x10000 {
+                let blob_ptr = env.d3d12_com.serialize_root_signature_blob(arg1 as u32);
+                win64_abi_mem::write_u64(arg2, blob_ptr as usize as u64);
+                if arg3 >= 0x10000 {
+                    win64_abi_mem::write_u64(arg3, 0);
+                }
+                return Ok(0); // S_OK
+            }
+            let _ = (arg0, arg1, arg3);
+            let outcome = HleDispatchTable::dispatch_shared(
+                &env.hle,
+                Some(&env.rhi),
+                dll_name,
+                symbol_name,
+                HleCallArgs::None,
+                &env.recorder,
+            )?;
+            return Ok(match outcome.value {
+                HleCallValue::U64(v) => v,
+                _ => 0,
+            });
+        }
+        "D3D12SerializeVersionedRootSignature" => {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if arg1 >= 0x10000 {
+                let blob_ptr = env.d3d12_com.serialize_root_signature_blob(1);
+                win64_abi_mem::write_u64(arg1, blob_ptr as usize as u64);
+                if arg2 >= 0x10000 {
+                    win64_abi_mem::write_u64(arg2, 0);
+                }
+                return Ok(0); // S_OK
+            }
+            let _ = (arg0, arg2);
+            let outcome = HleDispatchTable::dispatch_shared(
+                &env.hle,
+                Some(&env.rhi),
+                dll_name,
+                symbol_name,
+                HleCallArgs::None,
+                &env.recorder,
+            )?;
+            return Ok(match outcome.value {
+                HleCallValue::U64(v) => v,
+                _ => 0,
+            });
+        }
         "D3D12CreateDevice" | "D3D12CreateDeviceX" | "D3D12XboxCreateDevice" => {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if arg2 >= 0x10000 && arg3 >= 0x10000 {
+                let dev_ptr = env.d3d12_com.create_d3d12_device();
+                win64_abi_mem::write_u64(arg3, dev_ptr as usize as u64);
+                return Ok(0); // S_OK
+            }
             let mut hle_guard = env
                 .hle
                 .lock()

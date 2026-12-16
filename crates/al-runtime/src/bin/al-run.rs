@@ -32,7 +32,8 @@ use al_rhi::{
     SwapchainDemoConfig, VulkanDevice,
 };
 use al_runtime::{
-    bind_and_prepare_pe64, run_pe64_boot_pipeline, PageProtection, RuntimeBindConfig,
+    bind_and_prepare_pe64, run_d3d12_com_pipeline, run_pe64_boot_pipeline, PageProtection,
+    RuntimeBindConfig,
 };
 use al_shader::{WaveTarget, SHADER_CACHE_VERSION};
 use std::env;
@@ -52,6 +53,8 @@ Usage:
   al-run --self-test                           Run PE64 W^X + 8-thread VMem stress + VFS + crash-bundle checks
   al-run --self-test-pe64 [--out <p>] [--no-gpu]
                                                Execute 8-section PE64 binary through Win64/HLE -> GPU/audio/input
+  al-run --self-test-d3d12-com [--out <p>] [--png <p>] [--no-gpu]
+                                               Execute PE64 binary calling real D3D12/DXGI COM vtables -> Vulkan 1.4
   al-run --inspect <pe64-path>                 Read-only PE64 header, section, import, .reloc & .pdata ISA audit
   al-run --help | -h                           Print this help message";
 
@@ -76,6 +79,11 @@ enum CliCommand {
         live_gpu: bool,
         out_path: Option<PathBuf>,
     },
+    SelfTestD3d12Com {
+        live_gpu: bool,
+        out_path: Option<PathBuf>,
+        png_path: Option<PathBuf>,
+    },
     Inspect(PathBuf),
 }
 
@@ -93,6 +101,7 @@ where
     let mut cmd: Option<CliCommand> = None;
     let mut json_only = false;
     let mut out_path: Option<PathBuf> = None;
+    let mut png_path: Option<PathBuf> = None;
     let mut demo_frames: Option<u64> = None;
     let mut demo_width: u32 = 1280;
     let mut demo_height: u32 = 720;
@@ -221,6 +230,16 @@ where
                 out_path = Some(PathBuf::from(p));
                 i += 2;
             }
+            "--png" => {
+                let p = collected
+                    .get(i + 1)
+                    .ok_or_else(|| "--png requires a <path> argument".to_owned())?;
+                if p.starts_with('-') {
+                    return Err(format!("--png expected a file path, got `{p}`"));
+                }
+                png_path = Some(PathBuf::from(p));
+                i += 2;
+            }
             "--no-gpu" => {
                 live_gpu = false;
                 i += 1;
@@ -239,6 +258,17 @@ where
                 cmd = Some(CliCommand::SelfTestPe64 {
                     live_gpu: true,
                     out_path: None,
+                });
+                i += 1;
+            }
+            "--self-test-d3d12-com" => {
+                if cmd.is_some() {
+                    return Err("specify only one command mode".to_owned());
+                }
+                cmd = Some(CliCommand::SelfTestD3d12Com {
+                    live_gpu: true,
+                    out_path: None,
+                    png_path: None,
                 });
                 i += 1;
             }
@@ -287,15 +317,30 @@ where
         Some(CliCommand::SelfTestPe64 { .. }) => {
             if json_only {
                 Err("--json is only supported with --compat-report".to_owned())
+            } else if png_path.is_some() {
+                Err("--png is only supported with --self-test-d3d12-com".to_owned())
             } else if has_demo_opts {
                 Err("--demo-frames/--width/--height/--present-mode/--fps/--capture require --demo-window".to_owned())
             } else {
                 Ok(CliCommand::SelfTestPe64 { live_gpu, out_path })
             }
         }
+        Some(CliCommand::SelfTestD3d12Com { .. }) => {
+            if json_only {
+                Err("--json is only supported with --compat-report".to_owned())
+            } else if has_demo_opts {
+                Err("--demo-frames/--width/--height/--present-mode/--fps/--capture require --demo-window".to_owned())
+            } else {
+                Ok(CliCommand::SelfTestD3d12Com {
+                    live_gpu,
+                    out_path,
+                    png_path,
+                })
+            }
+        }
         Some(other) => {
-            if json_only || out_path.is_some() || !live_gpu {
-                Err("--json, --out, and --no-gpu are not valid with this command".to_owned())
+            if json_only || out_path.is_some() || png_path.is_some() || !live_gpu {
+                Err("--json, --out, --png, and --no-gpu are not valid with this command".to_owned())
             } else if has_demo_opts {
                 Err("--demo-frames/--width/--height/--present-mode/--fps/--capture require --demo-window".to_owned())
             } else {
@@ -1600,6 +1645,88 @@ fn run_self_test_pe64(live_gpu: bool, out_path: Option<&Path>) -> ExitCode {
     }
 }
 
+fn run_self_test_d3d12_com(
+    live_gpu: bool,
+    out_path: Option<&Path>,
+    png_path: Option<&Path>,
+) -> ExitCode {
+    match run_d3d12_com_pipeline(live_gpu, png_path) {
+        Ok(out) => {
+            let r = &out.report;
+            println!(
+                "[self-test-d3d12-com] PASS | exit_code={} | abi={} | relocs={} (delta={}) | imports={} | wx_violations={}",
+                r.exit_code,
+                r.guest_abi,
+                r.relocs_applied,
+                r.reloc_delta,
+                r.total_bound_imports,
+                r.wx_violations
+            );
+            println!(
+                "  COM objects: created={} released={} leaked={} | adapter=\"{}\" vram_budget={} GiB",
+                r.total_com_created,
+                r.total_com_released,
+                r.live_com_objects,
+                r.adapter_name,
+                r.queried_vram_budget_bytes / (1024 * 1024 * 1024)
+            );
+            println!(
+                "  LiveGPU={} ({} Vk {} {}) {}x{} | draws={} barriers={} cmd_lists={} resizes={} presents={} fence_signals={} | SSIM={:.6} val_errs={} time={:.3}ms | rows_lost={}",
+                r.live_gpu_backed,
+                r.gpu_device_name,
+                r.vk_api_version,
+                r.shader_wave_mode,
+                r.width,
+                r.height,
+                r.draws_executed,
+                r.barriers_translated,
+                r.command_lists_executed,
+                r.resize_count,
+                r.present_count,
+                r.fence_signals,
+                r.gpu_ssim,
+                r.validation_errors,
+                r.render_time_ms,
+                r.rows_lost
+            );
+            if let Some(p) = r.png_saved_path.as_deref() {
+                println!("  Rendered PNG written: {p}");
+            }
+            if let Some(path) = out_path {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        if let Err(err) = fs::create_dir_all(parent) {
+                            eprintln!(
+                                "[self-test-d3d12-com] failed to create parent directory: {err}"
+                            );
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+                if let Err(err) = fs::write(path, out.to_trace_json()) {
+                    eprintln!("[self-test-d3d12-com] failed to write trace file: {err}");
+                    return ExitCode::FAILURE;
+                }
+                println!("  Trace JSON written: {}", path.display());
+            }
+            if r.exit_code == 0
+                && r.live_com_objects == 0
+                && r.validation_errors == 0
+                && r.rows_lost == 0
+                && r.gpu_ssim >= 0.995
+            {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(err) => {
+            eprintln!("[self-test-d3d12-com] FAIL: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     match parse_cli_args_from(env::args().skip(1)) {
         Ok(CliCommand::Help) => {
@@ -1623,6 +1750,11 @@ fn main() -> ExitCode {
         Ok(CliCommand::SelfTestPe64 { live_gpu, out_path }) => {
             run_self_test_pe64(live_gpu, out_path.as_deref())
         }
+        Ok(CliCommand::SelfTestD3d12Com {
+            live_gpu,
+            out_path,
+            png_path,
+        }) => run_self_test_d3d12_com(live_gpu, out_path.as_deref(), png_path.as_deref()),
         Ok(CliCommand::Inspect(path)) => run_inspect(&path),
         Err(msg) => {
             eprintln!("{msg}");
@@ -1698,6 +1830,23 @@ mod tests {
                 out_path: Some(PathBuf::from("boot.json")),
             }
         );
+        assert_eq!(
+            parse_cli_args_from([
+                "--self-test-d3d12-com",
+                "--no-gpu",
+                "--out",
+                "com.json",
+                "--png",
+                "com.png",
+            ])
+            .unwrap(),
+            CliCommand::SelfTestD3d12Com {
+                live_gpu: false,
+                out_path: Some(PathBuf::from("com.json")),
+                png_path: Some(PathBuf::from("com.png")),
+            }
+        );
+        assert!(parse_cli_args_from(["--self-test-pe64", "--png", "bad.png"]).is_err());
         assert_eq!(
             parse_cli_args_from(["--inspect", "sample.exe"]).unwrap(),
             CliCommand::Inspect(PathBuf::from("sample.exe"))

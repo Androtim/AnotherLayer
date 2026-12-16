@@ -1128,9 +1128,9 @@ pub fn downscale_rgba8_box_4x(src: &[u8], src_w: u32, src_h: u32) -> Vec<u8> {
     out
 }
 
-/// Encodes an RGBA8 buffer into a valid PNG byte stream using pure-Rust uncompressed
-/// stored-deflate blocks (zero external crate dependencies).
-// Spec: https://www.w3.org/TR/png/ & RFC 1950 / RFC 1951 (stored deflate block BTYPE=00)
+/// Encodes an RGBA8 buffer into a valid PNG byte stream using pure-Rust PNG Sub filtering
+/// and RFC 1951 Fixed-Huffman LZ77 deflate compression (zero external crate dependencies).
+// Spec: https://www.w3.org/TR/png/ & RFC 1950 / RFC 1951 (BTYPE=01)
 #[must_use]
 pub fn encode_png_rgba8(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
     let row_bytes = (width as usize) * 4;
@@ -1138,28 +1138,18 @@ pub fn encode_png_rgba8(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
 
     let mut raw_scanlines = Vec::with_capacity((row_bytes + 1) * (height as usize));
     for y in 0..(height as usize) {
-        raw_scanlines.push(0u8); // filter type 0 (None)
-        raw_scanlines.extend_from_slice(&rgba[y * row_bytes..(y + 1) * row_bytes]);
+        let row = &rgba[y * row_bytes..(y + 1) * row_bytes];
+        raw_scanlines.push(1u8); // filter type 1 (Sub: x - left(x))
+        for x in 0..row_bytes {
+            let left = if x >= 4 { row[x - 4] } else { 0 };
+            raw_scanlines.push(row[x].wrapping_sub(left));
+        }
     }
 
-    let mut zlib = Vec::with_capacity(raw_scanlines.len() + 64);
+    let mut zlib = Vec::with_capacity((raw_scanlines.len() / 4).max(128));
     zlib.push(0x78); // CMF: deflate, 32K window
     zlib.push(0x01); // FLG: FCHECK for 0x7801 (0x7801 % 31 == 0)
-
-    let chunks: Vec<&[u8]> = if raw_scanlines.is_empty() {
-        vec![&[]]
-    } else {
-        raw_scanlines.chunks(65_535).collect()
-    };
-    for (idx, chunk) in chunks.iter().enumerate() {
-        let is_last = idx + 1 == chunks.len();
-        zlib.push(u8::from(is_last)); // BFINAL | BTYPE=00
-        let len = chunk.len() as u16;
-        let nlen = !len;
-        zlib.extend_from_slice(&len.to_le_bytes());
-        zlib.extend_from_slice(&nlen.to_le_bytes());
-        zlib.extend_from_slice(chunk);
-    }
+    deflate_fixed_lz77(&raw_scanlines, &mut zlib);
     let adler = adler32(&raw_scanlines);
     zlib.extend_from_slice(&adler.to_be_bytes());
 
@@ -1169,11 +1159,208 @@ pub fn encode_png_rgba8(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
     let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&width.to_be_bytes());
     ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA, deflate, adaptive filter 0, no interlace
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
     push_png_chunk(&mut png, *b"IHDR", &ihdr);
     push_png_chunk(&mut png, *b"IDAT", &zlib);
     push_png_chunk(&mut png, *b"IEND", &[]);
     png
+}
+
+struct DeflateBitWriter<'a> {
+    out: &'a mut Vec<u8>,
+    bit_buf: u64,
+    bit_count: u8,
+}
+
+impl<'a> DeflateBitWriter<'a> {
+    fn new(out: &'a mut Vec<u8>) -> Self {
+        Self {
+            out,
+            bit_buf: 0,
+            bit_count: 0,
+        }
+    }
+
+    fn write_bits_lsb(&mut self, val: u32, nbits: u8) {
+        self.bit_buf |= u64::from(val) << self.bit_count;
+        self.bit_count += nbits;
+        while self.bit_count >= 8 {
+            self.out.push((self.bit_buf & 0xFF) as u8);
+            self.bit_buf >>= 8;
+            self.bit_count -= 8;
+        }
+    }
+
+    fn write_huff_msb(&mut self, code: u32, nbits: u8) {
+        let mut rev = 0u32;
+        for i in 0..nbits {
+            if ((code >> i) & 1) != 0 {
+                rev |= 1u32 << (nbits - 1 - i);
+            }
+        }
+        self.write_bits_lsb(rev, nbits);
+    }
+
+    fn write_lit_len(&mut self, sym: u16) {
+        match sym {
+            0..=143 => self.write_huff_msb(0x30 + u32::from(sym), 8),
+            144..=255 => self.write_huff_msb(0x190 + u32::from(sym - 144), 9),
+            256..=279 => self.write_huff_msb(u32::from(sym - 256), 7),
+            280..=287 => self.write_huff_msb(0xC0 + u32::from(sym - 280), 8),
+            _ => unreachable!("invalid deflate symbol"),
+        }
+    }
+
+    fn finish(self) {
+        if self.bit_count > 0 {
+            self.out.push((self.bit_buf & 0xFF) as u8);
+        }
+    }
+}
+
+fn deflate_fixed_lz77(input: &[u8], out: &mut Vec<u8>) {
+    const LEN_TABLE: [(u16, u16, u8); 29] = [
+        (3, 257, 0),
+        (4, 258, 0),
+        (5, 259, 0),
+        (6, 260, 0),
+        (7, 261, 0),
+        (8, 262, 0),
+        (9, 263, 0),
+        (10, 264, 0),
+        (11, 265, 1),
+        (13, 266, 1),
+        (15, 267, 1),
+        (17, 268, 1),
+        (19, 269, 2),
+        (23, 270, 2),
+        (27, 271, 2),
+        (31, 272, 2),
+        (35, 273, 3),
+        (43, 274, 3),
+        (51, 275, 3),
+        (59, 276, 3),
+        (67, 277, 4),
+        (83, 278, 4),
+        (99, 279, 4),
+        (115, 280, 4),
+        (131, 281, 5),
+        (163, 282, 5),
+        (195, 283, 5),
+        (227, 284, 5),
+        (258, 285, 0),
+    ];
+    const DIST_TABLE: [(u16, u8, u8); 30] = [
+        (1, 0, 0),
+        (2, 1, 0),
+        (3, 2, 0),
+        (4, 3, 0),
+        (5, 4, 1),
+        (7, 5, 1),
+        (9, 6, 2),
+        (13, 7, 2),
+        (17, 8, 3),
+        (25, 9, 3),
+        (33, 10, 4),
+        (49, 11, 4),
+        (65, 12, 5),
+        (97, 13, 5),
+        (129, 14, 6),
+        (193, 15, 6),
+        (257, 16, 7),
+        (385, 17, 7),
+        (513, 18, 8),
+        (769, 19, 8),
+        (1025, 20, 9),
+        (1537, 21, 9),
+        (2049, 22, 10),
+        (3073, 23, 10),
+        (4097, 24, 11),
+        (6145, 25, 11),
+        (8193, 26, 12),
+        (12289, 27, 12),
+        (16385, 28, 13),
+        (24577, 29, 13),
+    ];
+
+    let mut bw = DeflateBitWriter::new(out);
+    bw.write_bits_lsb(1, 1); // BFINAL = 1
+    bw.write_bits_lsb(1, 2); // BTYPE = 01 (Fixed Huffman)
+
+    let n = input.len();
+    let mut head = vec![-1i32; 65_536];
+    let mut i = 0usize;
+    while i < n {
+        let mut best_len = 0usize;
+        let mut best_dist = 0usize;
+        if i + 4 <= n {
+            let h = ((u32::from(input[i]) << 10)
+                ^ (u32::from(input[i + 1]) << 5)
+                ^ u32::from(input[i + 2])
+                ^ (u32::from(input[i + 3]) << 8)) as usize
+                & 0xFFFF;
+            let cand = head[h];
+            head[h] = i as i32;
+            if cand >= 0 {
+                let c = cand as usize;
+                let dist = i - c;
+                if dist <= 32_768 {
+                    let max_l = (n - i).min(258);
+                    let mut l = 0usize;
+                    while l < max_l && input[c + l] == input[i + l] {
+                        l += 1;
+                    }
+                    if l >= 4 {
+                        best_len = l;
+                        best_dist = dist;
+                    }
+                }
+            }
+            // Fast check distance == 1 or distance == 4 (long solid horizontal runs)
+            if best_len < 258 {
+                for probe_dist in [1usize, 4usize] {
+                    if i >= probe_dist {
+                        let c = i - probe_dist;
+                        let max_l = (n - i).min(258);
+                        let mut l = 0usize;
+                        while l < max_l && input[c + l] == input[i + l] {
+                            l += 1;
+                        }
+                        if l >= 4 && l > best_len {
+                            best_len = l;
+                            best_dist = probe_dist;
+                        }
+                    }
+                }
+            }
+        }
+
+        if best_len >= 4 {
+            let len_u16 = best_len as u16;
+            let idx = LEN_TABLE.partition_point(|&(base, _, _)| base <= len_u16) - 1;
+            let (l_base, l_sym, l_extra) = LEN_TABLE[idx];
+            bw.write_lit_len(l_sym);
+            if l_extra > 0 {
+                bw.write_bits_lsb(u32::from(len_u16 - l_base), l_extra);
+            }
+
+            let dist_u16 = best_dist as u16;
+            let didx = DIST_TABLE.partition_point(|&(base, _, _)| base <= dist_u16) - 1;
+            let (d_base, d_sym, d_extra) = DIST_TABLE[didx];
+            bw.write_huff_msb(u32::from(d_sym), 5);
+            if d_extra > 0 {
+                bw.write_bits_lsb(u32::from(dist_u16 - d_base), d_extra);
+            }
+
+            i += best_len;
+        } else {
+            bw.write_lit_len(u16::from(input[i]));
+            i += 1;
+        }
+    }
+
+    bw.write_lit_len(256); // End of block
+    bw.finish();
 }
 
 fn push_png_chunk(out: &mut Vec<u8>, tag: [u8; 4], data: &[u8]) {

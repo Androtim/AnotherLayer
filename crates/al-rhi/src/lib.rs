@@ -53,7 +53,8 @@ pub use async_compute::{
     QueueSelection, TimelineDependencyStats, TimelineDependencyTracker, ASYNC_FRAMES_IN_FLIGHT,
 };
 pub use cmd_translate::{
-    build_m5_pm4_bda_frag_spv, build_m5_pm4_preclamp_and_bda_comp_spv, execute_m5_pm4_live,
+    build_m5_pm4_bda_frag_spv, build_m5_pm4_preclamp_and_bda_comp_spv,
+    execute_d3d12_translated_command_list, execute_m5_pm4_live,
     execute_translated_guest_command_list, preclamp_indirect_compute_args_cpu,
     preclamp_indirect_draw_args_cpu, reference_m5_pm4_scene_rgba8, validate_and_lower_command_list,
     CmdTranslateRunResult, DispatchIndirectArgs, GuestBarrier, GuestBufferDesc, GuestBufferId,
@@ -240,8 +241,8 @@ pub use vulkan::{
 pub use vulkan_3d::{
     apply_e2e_frame_scene_shift, build_m4_3d_scene_mesh, build_m4_3d_texture_rgba8,
     execute_rdna2_3d_graphics, execute_rdna2_3d_graphics_with_assets, reference_3d_scene_rgba8,
-    reference_3d_scene_with_mesh_rgba8, Graphics3dRunResult, Vertex3d, M4_3D_HEIGHT,
-    M4_3D_READBACK_CHUNK_ROWS, M4_3D_WIDTH,
+    reference_3d_scene_with_clear_and_mesh_rgba8, reference_3d_scene_with_mesh_rgba8,
+    Graphics3dRunResult, Vertex3d, M4_3D_HEIGHT, M4_3D_READBACK_CHUNK_ROWS, M4_3D_WIDTH,
 };
 pub use vulkan_rt::{
     execute_m6_wave_ballot, execute_m7_shader_isa_parity, execute_rdna2_4k_rtoff,

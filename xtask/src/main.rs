@@ -1384,6 +1384,24 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
         );
     }
 
+    if let Some(val) = load_json(
+        root,
+        "progress/traces/m8-d3d12-com-hardware.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_live_hardware_trace(
+            &val,
+            "progress/traces/m8-d3d12-com-hardware.json",
+            &mut violations,
+        );
+        validate_m8_d3d12_com_trace(
+            &val,
+            "progress/traces/m8-d3d12-com-hardware.json",
+            &mut violations,
+        );
+    }
+
     if violations.is_empty() {
         Ok(checked)
     } else {
@@ -3248,6 +3266,48 @@ fn validate_m8_pe64_boot_trace(val: &JsonVal, path: &str, violations: &mut Vec<V
             path: path.to_owned(),
             rule: "devlog-schema",
             detail: "M8 PE64 Boot requires `gpu_ssim >= 0.99`".to_owned(),
+        });
+    }
+}
+
+fn validate_m8_d3d12_com_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
+    let Some(obj) = val.as_obj() else {
+        return;
+    };
+    let Some(com) = obj.get("m8_d3d12_com").and_then(JsonVal::as_obj) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M8 D3D12 COM trace missing `m8_d3d12_com` object".to_owned(),
+        });
+        return;
+    };
+    for key in [
+        "exit_code",
+        "live_com_objects",
+        "validation_errors",
+        "wx_violations",
+    ] {
+        if !matches!(com.get(key), Some(JsonVal::Num(n)) if *n == 0.0) {
+            violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M8 D3D12 COM requires `{key} == 0`"),
+            });
+        }
+    }
+    if !matches!(com.get("draws_executed"), Some(JsonVal::Num(n)) if *n >= 1.0) {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M8 D3D12 COM requires `draws_executed >= 1`".to_owned(),
+        });
+    }
+    if !matches!(com.get("gpu_ssim"), Some(JsonVal::Num(n)) if *n >= 0.995) {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M8 D3D12 COM requires `gpu_ssim >= 0.995`".to_owned(),
         });
     }
 }

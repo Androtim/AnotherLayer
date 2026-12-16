@@ -18,6 +18,7 @@ use crate::bvh_builder::{
     BvhBatchedBuildDesc, BvhBuilderHandle, BvhBuilderRuntime, BvhCopyMode, BvhPrebuildInfo,
     BvhPrebuildInputs,
 };
+use crate::d3d12_com::D3D12ComBridge;
 use crate::fidelityfx::{
     FfxContextHandle, FfxCreateContextDesc, FfxDispatchDesc, FfxQueryRequest, FfxQueryResult,
     FfxRuntime,
@@ -263,6 +264,7 @@ pub struct HleRuntimeContext {
     pub veh: Arc<VehManager>,
     pub winsock: Arc<WinsockSandbox>,
     pub dynamic_loader: Arc<DynamicModuleRegistry>,
+    d3d12_com: Option<Arc<D3D12ComBridge>>,
 }
 
 impl HleRuntimeContext {
@@ -317,7 +319,19 @@ impl HleRuntimeContext {
             veh,
             winsock,
             dynamic_loader,
+            d3d12_com: None,
         })
+    }
+
+    /// Attaches a [`D3D12ComBridge`] to this HLE runtime context.
+    pub fn attach_d3d12_com_bridge(&mut self, bridge: Arc<D3D12ComBridge>) {
+        self.d3d12_com = Some(bridge);
+    }
+
+    /// Returns the attached [`D3D12ComBridge`] if initialized.
+    #[must_use]
+    pub fn d3d12_com_bridge(&self) -> Option<Arc<D3D12ComBridge>> {
+        self.d3d12_com.as_ref().map(Arc::clone)
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -2110,6 +2124,13 @@ impl HleDispatchTable {
                 Ok(HleCallOutcome {
                     disposition: HleCallDisposition::Handled,
                     value: HleCallValue::Unit,
+                })
+            }
+            "D3D12SerializeRootSignature" | "D3D12SerializeVersionedRootSignature" => {
+                recorder.record_hle_call("d3d12.dll", symbol, HleCallDisposition::Handled);
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Bytes(vec![b'A', b'L', b'R', b'S', 1, 0, 0, 0]),
                 })
             }
             "DStorageGetFactory" => Ok(HleCallOutcome {

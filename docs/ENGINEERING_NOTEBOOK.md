@@ -49,6 +49,7 @@
 - [Entry #33 — 2026-12-16: Stage 9 (`M8`) — 2-Pass Compute `1440p -> 4K` Quality Spatial Upscaler (`EASU` + `RCAS`), Compressed `ALSC` v2 Shader Cache & `al-run --compat-report`](#entry-33--2026-12-16-stage-9-m8--2-pass-compute-1440p---4k-quality-spatial-upscaler-easu--rcas-compressed-alsc-v2-shader-cache--al-run---compat-report)
 - [Entry #34 — 2026-12-16: Stage 9 (`M8`) — Live Native OS Window & `3`-In-Flight Vulkan Swapchain Presenter (`al-run --demo-window`, `--m8-swapchain-present`) + Reproducible Beta Packager (`xtask package-beta`)](#entry-34--2026-12-16-stage-9-m8--live-native-os-window--3-in-flight-vulkan-swapchain-presenter-al-run---demo-window---m8-swapchain-present--reproducible-beta-packager-xtask-package-beta)
 - [Entry #35 — 2026-12-16: Stage 9 (`M8`) — Production PE64 Loader (`ASLR`/`API-Set`/Delay-Load/`.tls`/`.pdata`), Full Win64 Boot HLE & Live Compiled-PE64 Guest Boot-to-GPU Execution (`al-run --self-test-pe64`)](#entry-35--2026-12-16-stage-9-m8--production-pe64-loader-aslrapi-setdelay-loadtlspdata-full-win64-boot-hle--live-compiled-pe64-guest-boot-to-gpu-execution-al-run---self-test-pe64)
+- [Entry #36 — 2026-12-16: Stage 9 (`M8`) — Live Binary Win64 D3D12 & DXGI COM VTable Bridge to Vulkan 1.4 (`al-run --self-test-d3d12-com`)](#entry-36--2026-12-16-stage-9-m8--live-binary-win64-d3d12--dxgi-com-vtable-bridge-to-vulkan-14-al-run---self-test-d3d12-com)
 - [Specifications, Citations & Credits](#specifications-citations--credits)
 
 ---
@@ -2443,6 +2444,69 @@ Opening **Stage 8 (`M7`: Full Graphics, Audio &amp; Stability Fixes)** means pus
 
 ---
 
+## Entry #36 — 2026-12-16: Stage 9 (`M8`) — Live Binary Win64 D3D12 & DXGI COM VTable Bridge to Vulkan 1.4 (`al-run --self-test-d3d12-com`)
+
+> **What We Built in Plain English:** Real Windows DirectX 12 software does not talk to graphics drivers through plain flat C functions — after obtaining a factory (`CreateDXGIFactory2`), a device (`D3D12CreateDevice`), and a serialized root signature (`D3D12SerializeRootSignature`), it makes every GPU call indirectly through C++ COM virtual-method tables (`lpVtbl -> [fn_ptr; N]`). **Entry #36** implements that real binary Win64 COM object layout (`IDXGIFactory4`, `IDXGIAdapter3`, `IDXGISwapChain3`, `ID3D12Device`, `ID3D12CommandQueue`, `ID3D12CommandAllocator`, `ID3D12GraphicsCommandList`, `ID3D12DescriptorHeap`, `ID3D12Resource`, `ID3D12RootSignature`, `ID3D12PipelineState`, `ID3D12Fence`, and `ID3DBlob`) with atomic `IUnknown` reference counting, real hardware VRAM telemetry, and live `D3D12ComBridge -> Vulkan 1.4` translation. We verify it with `al-run --self-test-d3d12-com`: an ASLR-relocatable 6-section PE64 binary executes native x86-64 `mov rax, [rcx]; call [rax + offset]` COM calls to resize a swapchain, map & copy a 3D mesh, record clear + draw + resource barriers, submit and signal a fence, present, and `Release()` all 14 COM objects with **zero leaks, zero validation errors, `SSIM = 0.999908` on RTX 4060 Ti, and `rows_lost = 0`**. Stage 9 (`M8`) remains `in_progress` (`8/10` done) while multi-vendor AMD/Intel/D3D12 community hardware runs land (`#1`, `#3`, `#4`, `#15`).
+
+### 36.1 Binary Win64 DXGI 1.4 & D3D12 COM VTable Bridge (`crates/al-hle/src/d3d12_com.rs`)
+
+- **Binary-Exact `lpVtbl` Layout & Atomic `IUnknown` Dispatch:** Every guest COM pointer points to `#[repr(C)] pub struct GuestComObject { pub lp_vtbl: *const *const c_void, ... }` (`COM_MAGIC` validated on every call), dispatching `QueryInterface`, `AddRef`, and atomic `Release()` (decrementing `live_com_objects` on last ref drop) alongside ABI-accurate `extern "win64"` / `"system"` vtable slots matching public Microsoft Windows SDK `d3d12.h` and `dxgi1_4.h` specifications (including hidden-pointer struct returns on `GetCPUDescriptorHandleForHeapStart`, `GetDesc`, and `GetAdapterLuid`).
+- **Live Adapter & Swapchain Fidelity:** `IDXGIFactory4::EnumAdapters1`, `IDXGIAdapter3::GetDesc1`, and `QueryVideoMemoryInfo` pull live GPU capabilities and `VK_EXT_memory_budget` headroom directly from the active Vulkan 1.4 device (or software reference when `--no-gpu` is passed), while `IDXGISwapChain3` supports `CreateSwapChainForHwnd`, `CreateSwapChainForCoreWindow`, `ResizeBuffers` (`640x360 -> 1280x720`), `GetCurrentBackBufferIndex`, `GetBuffer`, and `Present`.
+- **`D3D12ComBridge -> Vulkan 1.4` Translation:** Records `ResourceBarrier`, `RSSetViewports`, `RSSetScissorRects`, `OMSetRenderTargets`, `ClearRenderTargetView`, `SetGraphicsRootSignature`, `SetPipelineState`, `IASetPrimitiveTopology`, `IASetVertexBuffers`, `IASetIndexBuffer`, `DrawInstanced`, `DrawIndexedInstanced`, and `Dispatch` into validated `GuestCommandList` batches executed through `execute_d3d12_translated_command_list` (`crates/al-rhi/src/cmd_translate.rs`) and `reference_3d_scene_with_clear_and_mesh_rgba8` (`crates/al-rhi/src/vulkan_3d.rs`), keeping `ID3D12Fence` completion signaled cleanly into `ThreadingRuntime` Win64 event handles.
+
+### 36.2 Compiled PE64 Machine-Code COM Self-Test (`al-run --self-test-d3d12-com`)
+
+<svg viewBox="0 0 820 190" xmlns="http://www.w3.org/2000/svg" width="100%" style="max-width:820px;margin:10px 0;">
+  <rect x="0" y="0" width="820" height="190" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="410" y="22" text-anchor="middle" font-family="sans-serif" font-size="12.5" font-weight="bold" fill="#0f172a">Entry #36 — Stage 9 (M8): Win64 PE64 Machine Code -&gt; COM lpVtbl -&gt; Vulkan 1.4 (RTX 4060 Ti)</text>
+
+  <rect x="16" y="38" width="184" height="86" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+  <text x="108" y="57" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="bold" fill="#1e3a8a">1. Guest PE64 &amp; IAT</text>
+  <text x="108" y="75" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">6-section ASLR (0 W^X)</text>
+  <text x="108" y="90" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">CreateDXGIFactory2</text>
+  <text x="108" y="105" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">D3D12CreateDevice</text>
+
+  <path d="M 200 81 L 218 81" stroke="#475569" stroke-width="1.8" fill="none"/>
+  <polygon points="218,76 228,81 218,86" fill="#475569"/>
+
+  <rect x="228" y="38" width="188" height="86" rx="6" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.5"/>
+  <text x="322" y="57" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="bold" fill="#14532d">2. x86-64 lpVtbl Calls</text>
+  <text x="322" y="75" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">mov rax, [rcx]</text>
+  <text x="322" y="90" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">call [rax + slot*8]</text>
+  <text x="322" y="105" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">14 created / 14 released</text>
+
+  <path d="M 416 81 L 434 81" stroke="#475569" stroke-width="1.8" fill="none"/>
+  <polygon points="434,76 444,81 434,86" fill="#475569"/>
+
+  <rect x="444" y="38" width="184" height="86" rx="6" fill="#fffbeb" stroke="#d97706" stroke-width="1.5"/>
+  <text x="536" y="57" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="bold" fill="#78350f">3. D3D12ComBridge</text>
+  <text x="536" y="75" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">Map+rep movsb 840B VB</text>
+  <text x="536" y="90" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">Clear + DrawInstanced</text>
+  <text x="536" y="105" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">Barriers + Fence Sync</text>
+
+  <path d="M 628 81 L 646 81" stroke="#475569" stroke-width="1.8" fill="none"/>
+  <polygon points="646,76 656,81 646,86" fill="#475569"/>
+
+  <rect x="656" y="38" width="148" height="86" rx="6" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"/>
+  <text x="730" y="57" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="bold" fill="#4c1d95">4. RTX 4060 Ti Vk 1.4</text>
+  <text x="730" y="75" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">1280x720 (Wave32)</text>
+  <text x="730" y="90" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">SSIM 0.999908</text>
+  <text x="730" y="105" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">0.989ms · 0 leaks</text>
+
+  <rect x="16" y="138" width="788" height="36" rx="5" fill="#e2e8f0" stroke="#94a3b8" stroke-width="1"/>
+  <text x="410" y="160" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="bold" fill="#0f172a">Verified Live Hardware Result: exit_code=0 · 14/14 COM Release (0 leaks) · 0 validation errors · 0 W^X · rows_lost=0</text>
+</svg>
+
+| Verification Gate | Verified Entry #36 Result (`progress/traces/m8-d3d12-com-hardware.json`) |
+| :--- | :--- |
+| **Native PE64 COM Machine Code** | `6`-section ASLR PE64 (`win64-x86_64-pe64-native-com-vtable`, `2` relocs, `8` IAT imports, `0` W^X violations, `exit_code = 0`) |
+| **COM Refcounting & Zero Leaks** | `14` COM interfaces created &amp; `14` released (`IDXGIFactory4`, `IDXGIAdapter3`, `IDXGISwapChain3`, `ID3D12Device`, Queue, Allocator, List, Heap, Resource, RootSig, PSO, Fence, Blob) -> **`0` leaked COM objects** |
+| **Adapter &amp; SwapChain Telemetry** | `IDXGIAdapter3::QueryVideoMemoryInfo`: `NVIDIA GeForce RTX 4060 Ti` (`7 GiB` budget); `ResizeBuffers(640x360 -> 1280x720)` + `Present()` (`1` resize, `1` present) |
+| **Vulkan 1.4 GPU Execution** | `NVIDIA GeForce RTX 4060 Ti` (`Vk 1.4.357`, `Wave32`, `1280x720`): `1` draw, `2` D3D12 barriers (`PRESENT -> RT -> PRESENT`) -> `5` Vk barriers, **`SSIM = 0.999908`**, **`0.989 ms`**, `0` validation errors, `rows_lost = 0`, PNG visually verified |
+| **Workspace &amp; Dual-OS Tooling** | `d3d12_com` tests (`al-hle` incl. `DrawIndexedInstanced` + `al-runtime` native PE64 COM), `clippy --all-targets -- -D warnings`, `test --workspace`, and `xtask devlog-check` / `policy` **PASS** |
+
+---
+
 ## Specifications, Citations & Credits
 
 ### Technical Specifications & Legal References
@@ -2456,7 +2520,7 @@ Opening **Stage 8 (`M7`: Full Graphics, Audio &amp; Stability Fixes)** means pus
 - **[7] Microsoft Corporation.** *Microsoft GDK & Win32 Public Developer Documentation* — Xbox Graphics Texture Layout (`XG` / `XGCreateTextureComputer`), Audio Hardware Acceleration (`AcpHal` / `xapu` / `chad`), `XAudio2`, `XInput` (`XInputGetState`, `XInputSetState`, `XInputGetCapabilities`), `GameInput`, and console media lifecycle interfaces.
 - **[8] Advanced Micro Devices (AMD).** *AMD FidelityFX SDK Open-Source Loader Contract* — `ffxCreateContext`, `ffxDestroyContext`, `ffxQuery`, `ffxDispatch`, quality modes, and Halton jitter guidance. `gpuopen.com/manuals/fidelityfx_sdk/`
 - **[9] European Union & French Republic.** *EU Directive 2009/24/EC (Article 6 — Software Interoperability)*; *French Law No. 2004-575 (LCEN Art. 6-III-2)*; and *General Data Protection Regulation (GDPR)*.
-- **[10] AnotherLayer Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #29, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, `progress/devlog/2026-12-16.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, `m6-async-endurance-hardware.json`, `m6-async-shader-pool-hardware.json`, `m6-hdr-drs-hardware.json`, `m6-wave-ballot-hardware.json`, `m6-csm-indirect-hardware.json`, `m6-gpu-cull-hiz-hardware.json`, `m6-tiled-ssao-hardware.json`, `m6-skinning-particles-hardware.json`, `m6-taa-ibl-hardware.json`, `m7-volumetric-ssr-hardware.json`, `m7-rt-hybrid-hardware.json`, `m7-meshlet-lod-hardware.json`, `m7-full-stack-hardware.json`, `m8-upscaler-hardware.json`, `m8-swapchain-present-hardware.json`, and `m8-pe64-boot-hardware.json` through Entry #35).
+- **[10] AnotherLayer Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #29, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, `progress/devlog/2026-12-16.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, `m6-async-endurance-hardware.json`, `m6-async-shader-pool-hardware.json`, `m6-hdr-drs-hardware.json`, `m6-wave-ballot-hardware.json`, `m6-csm-indirect-hardware.json`, `m6-gpu-cull-hiz-hardware.json`, `m6-tiled-ssao-hardware.json`, `m6-skinning-particles-hardware.json`, `m6-taa-ibl-hardware.json`, `m7-volumetric-ssr-hardware.json`, `m7-rt-hybrid-hardware.json`, `m7-meshlet-lod-hardware.json`, `m7-full-stack-hardware.json`, `m8-upscaler-hardware.json`, `m8-swapchain-present-hardware.json`, `m8-pe64-boot-hardware.json`, and `m8-d3d12-com-hardware.json` through Entry #36).
 
 ### Credits & Acknowledgments
 

@@ -5,6 +5,7 @@ pub mod async_io;
 pub mod audio_apu;
 pub mod audio_wasapi;
 pub mod bvh_builder;
+pub mod d3d12_com;
 pub mod evdev;
 pub mod evdev_device;
 pub mod evdev_map;
@@ -45,6 +46,26 @@ pub use audio_wasapi::{
 pub use bvh_builder::{
     compute_prebuild_sizes, BvhAccelKind, BvhBatchedBuildDesc, BvhBuildFlags, BvhBuilderHandle,
     BvhBuilderRuntime, BvhCopyMode, BvhPrebuildInfo, BvhPrebuildInputs,
+};
+pub use d3d12_com::{
+    D3D12ComBridge, D3D12ComStats, D3D12FrameExecutionResult, D3d12CommandQueueDesc,
+    D3d12CpuDescriptorHandle, D3d12DescriptorHeapDesc, D3d12GpuDescriptorHandle,
+    D3d12GraphicsPipelineStateDesc, D3d12HeapProperties, D3d12IndexBufferView, D3d12Range,
+    D3d12Rect, D3d12ResourceBarrier, D3d12ResourceDesc, D3d12ResourceTransitionBarrier,
+    D3d12ShaderBytecode, D3d12VertexBufferView, D3d12Viewport, DxgiAdapterDesc1, DxgiLuid,
+    DxgiModeDesc, DxgiQueryVideoMemoryInfo, DxgiSampleDesc, DxgiSwapChainDesc, DxgiSwapChainDesc1,
+    GuestComObject, Guid, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_STATE_COMMON,
+    D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_PRESENT,
+    D3D12_RESOURCE_STATE_RENDER_TARGET, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, DXGI_FORMAT_R16_UINT,
+    DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN,
+    DXGI_MEMORY_SEGMENT_GROUP_LOCAL, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_POINTER,
+    IID_ID3D12_COMMAND_ALLOCATOR, IID_ID3D12_COMMAND_LIST, IID_ID3D12_COMMAND_QUEUE,
+    IID_ID3D12_DESCRIPTOR_HEAP, IID_ID3D12_DEVICE, IID_ID3D12_FENCE,
+    IID_ID3D12_GRAPHICS_COMMAND_LIST, IID_ID3D12_PIPELINE_STATE, IID_ID3D12_RESOURCE,
+    IID_ID3D12_ROOT_SIGNATURE, IID_ID3DBLOB, IID_IDXGI_ADAPTER1, IID_IDXGI_ADAPTER3,
+    IID_IDXGI_FACTORY4, IID_IDXGI_SWAP_CHAIN, IID_IDXGI_SWAP_CHAIN1, IID_IDXGI_SWAP_CHAIN3,
+    IID_IUNKNOWN, S_OK,
 };
 pub use evdev::{
     parse_input_events, EvdevGamepadState, EvdevGamepadTracker, LinuxInputEvent,

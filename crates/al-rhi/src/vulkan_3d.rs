@@ -535,13 +535,15 @@ fn sample_texture_bilinear_repeat(tex: &[u8], tex_w: u32, tex_h: u32, u: f32, v:
 }
 
 /// Pure-Rust 3D software reference rasterizer for an explicit `(vertices, indices)` mesh
-/// with perspective-correct UV & color interpolation, bilinear repeat texture sampling,
-/// CCW backface culling, and `f32` Z-buffer (`depth < z_buf[px]` matching `VK_COMPARE_OP_LESS`).
+/// with configurable `clear_color`, perspective-correct UV & color interpolation, bilinear
+/// repeat texture sampling, CCW backface culling, and `f32` Z-buffer (`depth < z_buf[px]`).
 /// Returns `(rgba8, z_buffer, covered_pixels)`.
 #[must_use]
-pub fn reference_3d_scene_with_mesh_rgba8(
+#[allow(clippy::too_many_arguments)]
+pub fn reference_3d_scene_with_clear_and_mesh_rgba8(
     width: u32,
     height: u32,
+    clear_color: [f32; 4],
     tex_w: u32,
     tex_h: u32,
     tex_rgba8: &[u8],
@@ -550,10 +552,10 @@ pub fn reference_3d_scene_with_mesh_rgba8(
 ) -> (Vec<u8>, Vec<f32>, usize) {
     let pixel_count = (width as usize) * (height as usize);
     let clear = [
-        float_to_unorm8(0.06),
-        float_to_unorm8(0.08),
-        float_to_unorm8(0.14),
-        255u8,
+        float_to_unorm8(clear_color[0]),
+        float_to_unorm8(clear_color[1]),
+        float_to_unorm8(clear_color[2]),
+        float_to_unorm8(clear_color[3]),
     ];
     let mut fb = Vec::with_capacity(pixel_count * 4);
     for _ in 0..pixel_count {
@@ -654,6 +656,30 @@ pub fn reference_3d_scene_with_mesh_rgba8(
 
     let covered_pixels = covered.iter().filter(|&&c| c).count();
     (fb, zbuf, covered_pixels)
+}
+
+/// Pure-Rust 3D software reference rasterizer for an explicit `(vertices, indices)` mesh
+/// using the canonical `[0.06, 0.08, 0.14, 1.0]` background clear color.
+#[must_use]
+pub fn reference_3d_scene_with_mesh_rgba8(
+    width: u32,
+    height: u32,
+    tex_w: u32,
+    tex_h: u32,
+    tex_rgba8: &[u8],
+    vertices: &[Vertex3d],
+    indices: &[u16],
+) -> (Vec<u8>, Vec<f32>, usize) {
+    reference_3d_scene_with_clear_and_mesh_rgba8(
+        width,
+        height,
+        [0.06, 0.08, 0.14, 1.0],
+        tex_w,
+        tex_h,
+        tex_rgba8,
+        vertices,
+        indices,
+    )
 }
 
 /// Pure-Rust 3D software reference rasterizer for the canonical `build_m4_3d_scene_mesh` scene.

@@ -6,7 +6,7 @@
 //! before touching the GPU, coalesces redundant barriers, and translates the lowered
 //! schedule directly into live Vulkan 1.4 command buffers (`VkCommandBuffer`).
 
-use crate::allocator::GpuResourceAllocator;
+use crate::allocator::{AllocatorConfig, GpuResourceAllocator};
 use crate::oracle::{compute_ssim_rgba8, diff_rgba8, fnv1a_64, sha256_hex};
 use crate::pm4::{
     decode_pm4_stream, Pm4EventKind, Pm4IndexType, Pm4ResourceTable, Pm4StreamEncoder,
@@ -75,14 +75,15 @@ use crate::vulkan::{
 };
 use crate::vulkan_3d::{
     build_m4_3d_scene_mesh, build_m4_3d_texture_rgba8, check_depth_occlusion_inversions,
-    reference_3d_scene_with_mesh_rgba8, Vertex3d, M4_3D_HEIGHT, M4_3D_READBACK_CHUNK_ROWS,
-    M4_3D_WIDTH,
+    reference_3d_scene_with_clear_and_mesh_rgba8, reference_3d_scene_with_mesh_rgba8, Vertex3d,
+    M4_3D_HEIGHT, M4_3D_READBACK_CHUNK_ROWS, M4_3D_WIDTH,
 };
-use crate::vulkan_streaming::VulkanStreamingEngine;
+use crate::vulkan_streaming::{VulkanStreamingConfig, VulkanStreamingEngine};
+use crate::{AdaptiveBudgetConfig, AdaptiveVramController, GraphicsDevice};
 use al_core::{
     AlError, ErrorKind, FlightRecorder, SubsystemDomain, TelemetryMemoryClass, TelemetryValue,
 };
-use al_shader::{compile_m4_3d_vertex_shader, WaveTarget};
+use al_shader::{compile_m4_3d_fragment_shader, compile_m4_3d_vertex_shader, WaveTarget};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -3046,9 +3047,18 @@ pub fn execute_translated_guest_command_list(
     let (fb, readback_chunks, compute_out_f32) = exec_res?;
     let total_wall_time_us = wall_start.elapsed().as_micros().max(1) as u64;
 
-    let (ref_fb, _ref_z, covered_pixels) = reference_3d_scene_with_mesh_rgba8(
+    let clear_color = schedule
+        .lowered_ops
+        .iter()
+        .find_map(|op| match op {
+            LoweredCommand::BeginRenderPass { clear_color, .. } => Some(*clear_color),
+            _ => None,
+        })
+        .unwrap_or([0.06, 0.08, 0.14, 1.0]);
+    let (ref_fb, _ref_z, covered_pixels) = reference_3d_scene_with_clear_and_mesh_rgba8(
         width,
         height,
+        clear_color,
         assets.tex_width,
         assets.tex_height,
         assets.tex_rgba8,
@@ -3152,6 +3162,84 @@ pub fn execute_translated_guest_command_list(
         ref_sha256_hex,
         framebuffer_rgba8: fb,
     })
+}
+
+/// Executes a D3D12-translated [`GuestCommandList`] and guest-uploaded mesh buffers directly
+/// on the live [`VulkanDevice`] using `al-rhi`'s allocator, streaming engine, and SPIR-V 1.5
+/// graphics pipeline (`WaveTarget` auto-selected from live adapter `subgroup_size`).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_d3d12_translated_command_list(
+    vk_dev: &VulkanDevice,
+    cmd_list: &GuestCommandList,
+    vertices: &[Vertex3d],
+    indices: &[u16],
+    custom_vert_spirv: Option<&[u32]>,
+    custom_frag_spirv: Option<&[u32]>,
+    recorder: Option<&FlightRecorder>,
+) -> Result<CmdTranslateRunResult, AlError> {
+    let (width, height) = cmd_list
+        .commands()
+        .iter()
+        .find_map(|c| match c {
+            GuestCommand::BeginRenderPass { width, height, .. } => Some((*width, *height)),
+            _ => None,
+        })
+        .unwrap_or((M4_3D_WIDTH, M4_3D_HEIGHT));
+
+    let vk_budget = vk_dev.query_memory_budget()?;
+    let mut alloc = GpuResourceAllocator::new(AllocatorConfig::default());
+    let mut ctrl = AdaptiveVramController::new(AdaptiveBudgetConfig::default())?;
+    let _ = alloc.update_adaptive_budget(&mut ctrl, &vk_budget, recorder);
+
+    let mut streaming =
+        VulkanStreamingEngine::new(vk_dev, VulkanStreamingConfig::default(), recorder)?;
+    let wave = if vk_dev.adapter_info().capabilities.subgroup_size >= 64 {
+        WaveTarget::Wave64
+    } else {
+        WaveTarget::Wave32
+    };
+
+    let compiled_vs = if custom_vert_spirv.is_none() {
+        Some(compile_m4_3d_vertex_shader(wave, recorder)?)
+    } else {
+        None
+    };
+    let compiled_fs = if custom_frag_spirv.is_none() {
+        Some(compile_m4_3d_fragment_shader(wave, recorder)?)
+    } else {
+        None
+    };
+    let vert_words = custom_vert_spirv
+        .or_else(|| compiled_vs.as_ref().map(|s| s.spirv.words.as_slice()))
+        .unwrap_or(&[]);
+    let frag_words = custom_frag_spirv
+        .or_else(|| compiled_fs.as_ref().map(|s| s.spirv.words.as_slice()))
+        .unwrap_or(&[]);
+
+    let tex_rgba = build_m4_3d_texture_rgba8(32, 32);
+    let assets = GuestExecutionAssets {
+        width,
+        height,
+        vert_spirv_words: vert_words,
+        frag_spirv_words: frag_words,
+        compute_spirv_words: None,
+        tex_width: 32,
+        tex_height: 32,
+        tex_rgba8: &tex_rgba,
+        vertices,
+        indices,
+        uniform_bytes: &[],
+        compute_input_f32: &[],
+        expected_compute_output_f32: &[],
+    };
+    execute_translated_guest_command_list(
+        vk_dev,
+        &mut streaming,
+        &mut alloc,
+        cmd_list,
+        &assets,
+        recorder,
+    )
 }
 
 /// Live buffer-bounds limits enforced by the GPU indirect-draw pre-clamp pass.

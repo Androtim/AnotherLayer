@@ -25,6 +25,14 @@
 
   const RTX4060TI_RUNS = [
     {
+      id: "m8_d3d12_com",
+      label: "M8 Live Guest D3D12 & DXGI COM VTable Bridge -> Vulkan 1.4",
+      quickLabel: "M8 D3D12 COM",
+      quick: true,
+      stage: "Stage 9 (M8)",
+      path: "traces/m8-d3d12-com-hardware.json",
+    },
+    {
       id: "m8_pe64_boot",
       label: "M8 Native PE64 Boot-to-GPU + ASLR + API-Set + Delay-Load + TLS",
       quickLabel: "M8 PE64 Boot",
@@ -894,7 +902,15 @@
     statsWrap.innerHTML = "";
 
     let stats = [];
-    if (run.id === "m8_pe64_boot" && data.m8_pe64_boot) {
+    if (run.id === "m8_d3d12_com" && data.m8_d3d12_com) {
+      const c = data.m8_d3d12_com;
+      stats = [
+        ["Win64 D3D12 COM Bridge", `exit=${c.exit_code} · ${c.total_com_created} created / ${c.total_com_released} released · ${c.live_com_objects} leaked`, "is-emerald"],
+        ["DXGI VRAM + ASLR PE64", `${c.adapter_name} · ${c.relocs_applied} relocs · ${c.wx_violations} W^X`, "is-blue"],
+        ["Live Vulkan 1.4 Render", `${c.width}x${c.height} ${c.shader_wave_mode} SSIM ${c.gpu_ssim.toFixed(6)} · ${c.render_time_ms.toFixed(3)} ms`, "is-amber"],
+        ["Barriers, Draws & Sync", `${c.draws_executed} draw · ${c.barriers_translated} D3D12->Vk barriers · ${c.validation_errors} errs · 0 lost`, "is-violet"],
+      ];
+    } else if (run.id === "m8_pe64_boot" && data.m8_pe64_boot) {
       const b = data.m8_pe64_boot;
       stats = [
         ["Native Win64 PE64 Boot", `exit=${b.exit_code} · ${b.section_count} sections · W^X 0 violations`, "is-emerald"],
@@ -1105,6 +1121,28 @@
   }
 
   function buildRtx4060TiBreakdown(run, data) {
+    if (run.id === "m8_d3d12_com" && data.m8_d3d12_com) {
+      const c = data.m8_d3d12_com;
+      return {
+        title: "Stage 9 (M8): Live Guest Win64 D3D12 & DXGI COM VTable Bridge -> Vulkan 1.4",
+        subtitle: `${c.gpu_device_name} · Vulkan ${c.vk_api_version} (${c.shader_wave_mode}) · ${c.guest_abi} · ${c.total_com_created}/${c.total_com_released} COM objs (${c.live_com_objects} leaked)`,
+        bars: [
+          { label: "Win64 COM lpVtbl Dispatch & Zero-Leak Teardown", pct: 100, valueText: `exit=${c.exit_code} · ${c.total_com_created} created / ${c.total_com_released} released (${c.live_com_objects} leaked) · ${c.relocs_applied} relocs · ${c.wx_violations} W^X`, tone: "var(--chart-workload)" },
+          { label: "DXGI Adapter3 Live VRAM Budget & SwapChain3", pct: 100, valueText: `${c.adapter_name} · ${(c.queried_vram_budget_bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB budget · ${c.resize_count} resize -> ${c.width}x${c.height} · ${c.present_count} present`, tone: "var(--chart-used)" },
+          { label: "D3D12 CommandList -> Vulkan 1.4 Execution Parity", pct: c.gpu_ssim * 100, valueText: `SSIM ${c.gpu_ssim.toFixed(6)} · ${c.draws_executed} draw · ${c.barriers_translated} barriers · ${c.fence_signals} fence signal (${c.render_time_ms.toFixed(3)} ms GPU)`, tone: "var(--chart-clamp)" },
+          { label: "Validation & Telemetry Integrity", pct: 100, valueText: `${c.validation_errors} barrier/val errors · ${c.total_hle_events} events · ${data.rows_lost || 0} rows_lost`, tone: "var(--chart-ext)" },
+        ],
+        footer: `ABI: ${c.guest_abi} · IAT imports: ${c.total_bound_imports} · live_gpu_backed=${c.live_gpu_backed} · ${c.png_saved_path || ""}`,
+        readout: [
+          ["Guest Exit Code", `${c.exit_code} (0 W^X violations)`, "pill-pass"],
+          ["COM Refcount Leaks", `${c.live_com_objects} (${c.total_com_created}/${c.total_com_released})`, "pill-pass"],
+          ["SwapChain3 Resize", `${c.width}x${c.height} (${c.present_count} Present)`, "pill-pass"],
+          ["Barrier Errors", `${c.validation_errors} (${c.barriers_translated} D3D12 barriers)`, "pill-pass"],
+          ["Live GPU Parity", `SSIM ${c.gpu_ssim.toFixed(6)} (${c.render_time_ms.toFixed(3)} ms)`, "pill-pass"],
+          ["Fence & Events", `${c.fence_signals} signal · ${data.rows_lost || 0} rows_lost`, "pill-pass"],
+        ],
+      };
+    }
     if (run.id === "m8_pe64_boot" && data.m8_pe64_boot) {
       const b = data.m8_pe64_boot;
       const totalImps = (b.eager_import_count || 0) + (b.delay_import_count || 0);
@@ -2864,6 +2902,7 @@
       : (STATE.flightM1?.hle || flight.hle || {});
     const checksums = flight.hle?.visual_hash_checksums || [];
 
+    const m8D3d12Com = flight.m8_d3d12_com || null;
     const m8Pe64Boot = flight.m8_pe64_boot || null;
     const m8Swapchain = flight.m8_swapchain_present || null;
     const m8Upscaler = flight.m8_upscaler || null;
@@ -2885,7 +2924,9 @@
     const m44k = flight.m4_4k_parity || null;
     const m3s = flight.m3_streaming || null;
 
-    const loaderSummary = m8Pe64Boot
+    const loaderSummary = m8D3d12Com
+      ? `Executed ASLR-relocated Win64 PE64 machine code (${m8D3d12Com.relocs_applied} relocs, ${m8D3d12Com.total_bound_imports} IAT imports, ${m8D3d12Com.wx_violations} W^X violations) calling ${m8D3d12Com.total_com_created} DXGI/D3D12 COM objects through real lpVtbl pointers and cleanly releasing all ${m8D3d12Com.total_com_released} (${m8D3d12Com.live_com_objects} leaked, exit=${m8D3d12Com.exit_code}).`
+      : m8Pe64Boot
       ? `Mapped ${m8Pe64Boot.section_count} PE64 sections at ASLR base ${m8Pe64Boot.actual_base}, applied ${m8Pe64Boot.relocs_applied} relocs, ran ${m8Pe64Boot.tls_callbacks_executed} .tls callback + EntryPoint (exit=${m8Pe64Boot.exit_code}), and lazily patched .didat delay imports with ${m8Pe64Boot.wx_violations} W^X violations.`
       : m6Boot
       ? `Mapped ${m6Boot.phase1_pe_sections} PE sections, bound ${m6Boot.phase1_bound_iat_slots} IAT slots, rewrote CLZERO, and streamed ${m6Boot.phase2_vfs_assets_streamed} VFS assets cleanly.`
@@ -2913,7 +2954,9 @@
       ? `Tested live with ${formatPlainBytesGbMb(mem.vram_budget_bytes)} video memory, ${m3s.async_upload_ops} async uploads, and ${m3s.reuse_pool_evictions} automatic pool evictions.`
       : `Using ${formatPlainBytesGbMb(mem.vram_usage_bytes)} of ${formatPlainBytesGbMb(mem.vram_budget_bytes || 7529824256)} video memory with ${formatPlainBytesGbMb(mem.vram_headroom_bytes || 0)} free headroom.`;
 
-    const gfxBadge = m8Pe64Boot
+    const gfxBadge = m8D3d12Com
+      ? `M8 D3D12 COM · SSIM ${m8D3d12Com.gpu_ssim.toFixed(6)}`
+      : m8Pe64Boot
       ? `M8 PE64 · SSIM ${m8Pe64Boot.gpu_ssim.toFixed(6)}`
       : m8Swapchain
       ? `M8 Window · ${m8Swapchain.avg_fps.toFixed(2)} FPS (${m8Swapchain.present_mode})`
@@ -2949,7 +2992,9 @@
       ? "Pixel-Verified"
       : "Verified";
 
-    const gfxSummary = m8Pe64Boot
+    const gfxSummary = m8D3d12Com
+      ? `Live Win64 D3D12 & DXGI COM vtable bridge translated ${m8D3d12Com.command_lists_executed} guest command list (${m8D3d12Com.draws_executed} draw, ${m8D3d12Com.barriers_translated} D3D12 barriers, ${m8D3d12Com.resize_count} SwapChain resize, ${m8D3d12Com.fence_signals} fence signal) straight to ${m8D3d12Com.gpu_device_name} Vulkan ${m8D3d12Com.vk_api_version} (${m8D3d12Com.shader_wave_mode}) ${m8D3d12Com.width}x${m8D3d12Com.height} at SSIM ${m8D3d12Com.gpu_ssim.toFixed(6)} (${m8D3d12Com.render_time_ms.toFixed(3)} ms, ${m8D3d12Com.validation_errors} errors).`
+      : m8Pe64Boot
       ? `Native PE64 guest boot executed Win64 HLE + D3D12 + XAudio2 + GameInput thunks cleanly (` +
         `${m8Pe64Boot.gpu_device_name} Vulkan ${m8Pe64Boot.vk_api_version} ${m8Pe64Boot.gpu_width}x${m8Pe64Boot.gpu_height} ` +
         `SSIM ${m8Pe64Boot.gpu_ssim.toFixed(6)}, ${m8Pe64Boot.gpu_time_us} µs GPU) + ${m8Pe64Boot.audio_frames_mixed} spatial audio frames & ${m8Pe64Boot.xinput_slots_polled} input slots.`
