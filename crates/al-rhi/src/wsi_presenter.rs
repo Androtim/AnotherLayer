@@ -1,0 +1,3481 @@
+//! Live native OS window & real-time Vulkan `VK_KHR_swapchain` presenter (`crates/al-rhi/src/wsi_presenter.rs`).
+//!
+//! Pure-`std` implementation (zero external crates):
+//! - Windows (`Win32` via `user32.dll` + `kernel32.dll` + `VK_KHR_win32_surface`)
+//! - Linux (`X11/XCB` via dynamic `dlopen("libxcb.so.1")` + `VK_KHR_xcb_surface`, falling back
+//!   gracefully to offscreen headless presentation when no X display / XCB runtime is present)
+//! - `VK_KHR_swapchain` with `FIFO` + `MAILBOX` (+ `IMMEDIATE` VRR) present-mode negotiation,
+//!   `3`-in-flight frame synchronization (`image_available` + `in_flight` fence per slot,
+//!   `render_finished` semaphore per swapchain image), and live `VK_ERROR_OUT_OF_DATE_KHR` /
+//!   `VK_SUBOPTIMAL_KHR` + `WM_SIZE` / `ConfigureNotify` resize recovery.
+
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VK_KHR_swapchain.html
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VK_KHR_surface.html
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VK_KHR_win32_surface.html
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VK_KHR_xcb_surface.html
+
+use crate::deferred_mrt::{create_shader_mod, readback_host_vec};
+use crate::hdr_post::SpirvBuilder;
+use crate::oracle::{encode_png_rgba8, sha256_hex};
+use crate::swapchain::{
+    PresentMode, SwapchainBridge, SwapchainCapabilities, SwapchainColorFormat, SwapchainConfig,
+};
+use crate::vulkan::{
+    device_proc, VkBuffer, VkBufferImageCopy, VkClearColorValue, VkClearValue, VkCommandBuffer,
+    VkCommandBufferAllocateInfo, VkCommandBufferBeginInfo, VkDevice, VkFence, VkFenceCreateInfo,
+    VkFlags, VkGraphicsPipelineCreateInfo, VkImage, VkImageMemoryBarrier, VkImageSubresourceLayers,
+    VkImageSubresourceRange, VkImageView, VkImageViewCreateInfo, VkInstance, VkPhysicalDevice,
+    VkPipeline, VkPipelineColorBlendAttachmentState, VkPipelineColorBlendStateCreateInfo,
+    VkPipelineDepthStencilStateCreateInfo, VkPipelineDynamicStateCreateInfo,
+    VkPipelineInputAssemblyStateCreateInfo, VkPipelineLayout, VkPipelineLayoutCreateInfo,
+    VkPipelineMultisampleStateCreateInfo, VkPipelineRasterizationStateCreateInfo,
+    VkPipelineRenderingCreateInfo, VkPipelineShaderStageCreateInfo,
+    VkPipelineVertexInputStateCreateInfo, VkPipelineViewportStateCreateInfo, VkPushConstantRange,
+    VkQueue, VkRect2D, VkRenderingAttachmentInfo, VkRenderingInfo, VkResult, VkSemaphore,
+    VkSemaphoreCreateInfo, VkShaderModule, VkStencilOpState, VkSubmitInfo, VkViewport,
+    VulkanDevice, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
+    VK_ACCESS_TRANSFER_READ_BIT, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
+    VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_COLOR_COMPONENT_ALL, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+    VK_COMPARE_OP_LESS, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_VIEWPORT, VK_FALSE,
+    VK_FORMAT_R8G8B8A8_UNORM, VK_FRONT_FACE_COUNTER_CLOCKWISE, VK_IMAGE_ASPECT_COLOR_BIT,
+    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+    VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_VIEW_TYPE_2D, VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_NULL_HANDLE,
+    VK_PIPELINE_BIND_POINT_GRAPHICS, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+    VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+    VK_POLYGON_MODE_FILL, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_QUEUE_FAMILY_IGNORED,
+    VK_SAMPLE_COUNT_1_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_VERTEX_BIT,
+    VK_SHARING_MODE_EXCLUSIVE, VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+    VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+    VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO_VAL, VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+    VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+    VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO_VAL,
+    VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO_VAL,
+    VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO_VAL,
+    VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO_VAL,
+    VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO_VAL,
+    VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO_VAL,
+    VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO_VAL,
+    VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_VAL,
+    VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL,
+    VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO_VAL,
+    VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO_VAL,
+    VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_VAL, VK_STRUCTURE_TYPE_RENDERING_INFO_VAL,
+    VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, VK_STRUCTURE_TYPE_SUBMIT_INFO, VK_SUCCESS, VK_TRUE,
+};
+use crate::wsi::{
+    SurfacePresentStatus, VendorDriverProfile, WsiPlatform, WsiResizeAction, WsiSurfaceController,
+};
+use al_bench::{FramePaceStats, FramePaceTarget, FramePacer};
+use al_core::{AlError, ErrorKind, FlightRecorder, SubsystemDomain, TelemetryValue};
+use std::collections::BTreeMap;
+use std::ffi::c_void;
+use std::fs;
+use std::mem::{size_of, zeroed};
+use std::path::PathBuf;
+use std::ptr;
+use std::time::Instant;
+
+/// Number of frames kept in flight simultaneously by the Vulkan swapchain loop (`3`).
+pub const SWAPCHAIN_FRAMES_IN_FLIGHT: usize = 3;
+
+const VK_SUBOPTIMAL_KHR: VkResult = 1_000_001_003;
+const VK_ERROR_OUT_OF_DATE_KHR: VkResult = -1_000_001_004;
+const VK_ERROR_SURFACE_LOST_KHR: VkResult = -1_000_000_000;
+
+const VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR: u32 = 1_000_001_000;
+const VK_STRUCTURE_TYPE_PRESENT_INFO_KHR: u32 = 1_000_001_001;
+const VK_IMAGE_LAYOUT_PRESENT_SRC_KHR: u32 = 1_000_001_002;
+const VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR: u32 = 0x1;
+const VK_FENCE_CREATE_SIGNALED_BIT: u32 = 0x1;
+const VK_CULL_MODE_NONE: VkFlags = 0;
+
+const VK_FORMAT_B8G8R8A8_UNORM: u32 = 44;
+const VK_FORMAT_B8G8R8A8_SRGB: u32 = 50;
+const VK_FORMAT_R8G8B8A8_SRGB: u32 = 43;
+const VK_COLOR_SPACE_SRGB_NONLINEAR_KHR: u32 = 0;
+
+const GLSL_SIN: u32 = 13;
+const GLSL_COS: u32 = 14;
+const GLSL_POW: u32 = 26;
+const GLSL_EXP: u32 = 27;
+const GLSL_SQRT: u32 = 31;
+const GLSL_FABS: u32 = 4;
+const GLSL_FMIN: u32 = 37;
+const GLSL_FMAX: u32 = 40;
+const GLSL_FCLAMP: u32 = 43;
+const GLSL_FMIX: u32 = 46;
+const GLSL_LENGTH: u32 = 66;
+const GLSL_NORMALIZE: u32 = 69;
+
+type VkSurfaceKHR = u64;
+type VkSwapchainKHR = u64;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VkExtent2D {
+    width: u32,
+    height: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VkSurfaceCapabilitiesKHR {
+    min_image_count: u32,
+    max_image_count: u32,
+    current_extent: VkExtent2D,
+    min_image_extent: VkExtent2D,
+    max_image_extent: VkExtent2D,
+    max_image_array_layers: u32,
+    supported_transforms: u32,
+    current_transform: u32,
+    supported_composite_alpha: u32,
+    supported_usage_flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VkSurfaceFormatKHR {
+    format: u32,
+    color_space: u32,
+}
+
+#[repr(C)]
+struct VkSwapchainCreateInfoKHR {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: VkFlags,
+    surface: VkSurfaceKHR,
+    min_image_count: u32,
+    image_format: u32,
+    image_color_space: u32,
+    image_extent: VkExtent2D,
+    image_array_layers: u32,
+    image_usage: VkFlags,
+    image_sharing_mode: u32,
+    queue_family_index_count: u32,
+    p_queue_family_indices: *const u32,
+    pre_transform: u32,
+    composite_alpha: u32,
+    present_mode: u32,
+    clipped: u32,
+    old_swapchain: VkSwapchainKHR,
+}
+
+#[repr(C)]
+struct VkPresentInfoKHR {
+    s_type: u32,
+    p_next: *const c_void,
+    wait_semaphore_count: u32,
+    p_wait_semaphores: *const VkSemaphore,
+    swapchain_count: u32,
+    p_swapchains: *const VkSwapchainKHR,
+    p_image_indices: *const u32,
+    p_results: *mut VkResult,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SwapchainPushConstants {
+    time_sec: f32,
+    aspect: f32,
+    is_srgb_swapchain: f32,
+    frame_norm: f32,
+}
+
+type FnDestroySurfaceKHR = unsafe extern "system" fn(VkInstance, VkSurfaceKHR, *const c_void);
+type FnGetPhysicalDeviceSurfaceSupportKHR =
+    unsafe extern "system" fn(VkPhysicalDevice, u32, VkSurfaceKHR, *mut u32) -> VkResult;
+type FnGetPhysicalDeviceSurfaceCapabilitiesKHR = unsafe extern "system" fn(
+    VkPhysicalDevice,
+    VkSurfaceKHR,
+    *mut VkSurfaceCapabilitiesKHR,
+) -> VkResult;
+type FnGetPhysicalDeviceSurfaceFormatsKHR = unsafe extern "system" fn(
+    VkPhysicalDevice,
+    VkSurfaceKHR,
+    *mut u32,
+    *mut VkSurfaceFormatKHR,
+) -> VkResult;
+type FnGetPhysicalDeviceSurfacePresentModesKHR =
+    unsafe extern "system" fn(VkPhysicalDevice, VkSurfaceKHR, *mut u32, *mut u32) -> VkResult;
+
+type FnCreateSwapchainKHR = unsafe extern "system" fn(
+    VkDevice,
+    *const VkSwapchainCreateInfoKHR,
+    *const c_void,
+    *mut VkSwapchainKHR,
+) -> VkResult;
+type FnDestroySwapchainKHR = unsafe extern "system" fn(VkDevice, VkSwapchainKHR, *const c_void);
+type FnGetSwapchainImagesKHR =
+    unsafe extern "system" fn(VkDevice, VkSwapchainKHR, *mut u32, *mut VkImage) -> VkResult;
+type FnAcquireNextImageKHR = unsafe extern "system" fn(
+    VkDevice,
+    VkSwapchainKHR,
+    u64,
+    VkSemaphore,
+    VkFence,
+    *mut u32,
+) -> VkResult;
+type FnQueuePresentKHR = unsafe extern "system" fn(VkQueue, *const VkPresentInfoKHR) -> VkResult;
+
+struct WsiSurfaceFns {
+    destroy_surface: FnDestroySurfaceKHR,
+    get_surface_support: FnGetPhysicalDeviceSurfaceSupportKHR,
+    get_surface_caps: FnGetPhysicalDeviceSurfaceCapabilitiesKHR,
+    get_surface_formats: FnGetPhysicalDeviceSurfaceFormatsKHR,
+    get_surface_present_modes: FnGetPhysicalDeviceSurfacePresentModesKHR,
+}
+
+struct SwapchainFns {
+    create_swapchain: FnCreateSwapchainKHR,
+    destroy_swapchain: FnDestroySwapchainKHR,
+    get_swapchain_images: FnGetSwapchainImagesKHR,
+    acquire_next_image: FnAcquireNextImageKHR,
+    queue_present: FnQueuePresentKHR,
+}
+
+impl WsiSurfaceFns {
+    unsafe fn load(vk_dev: &VulkanDevice) -> Result<Self, AlError> {
+        let loader = vk_dev.vk_loader();
+        let inst = vk_dev.vk_instance();
+        Ok(Self {
+            destroy_surface: loader.instance_proc(inst, b"vkDestroySurfaceKHR\0")?,
+            get_surface_support: loader
+                .instance_proc(inst, b"vkGetPhysicalDeviceSurfaceSupportKHR\0")?,
+            get_surface_caps: loader
+                .instance_proc(inst, b"vkGetPhysicalDeviceSurfaceCapabilitiesKHR\0")?,
+            get_surface_formats: loader
+                .instance_proc(inst, b"vkGetPhysicalDeviceSurfaceFormatsKHR\0")?,
+            get_surface_present_modes: loader
+                .instance_proc(inst, b"vkGetPhysicalDeviceSurfacePresentModesKHR\0")?,
+        })
+    }
+}
+
+impl SwapchainFns {
+    unsafe fn load(vk_dev: &VulkanDevice) -> Result<Self, AlError> {
+        let gdpa = vk_dev.instance_fns().get_device_proc_addr;
+        let dev = vk_dev.vk_device();
+        Ok(Self {
+            create_swapchain: device_proc(gdpa, dev, b"vkCreateSwapchainKHR\0")?,
+            destroy_swapchain: device_proc(gdpa, dev, b"vkDestroySwapchainKHR\0")?,
+            get_swapchain_images: device_proc(gdpa, dev, b"vkGetSwapchainImagesKHR\0")?,
+            acquire_next_image: device_proc(gdpa, dev, b"vkAcquireNextImageKHR\0")?,
+            queue_present: device_proc(gdpa, dev, b"vkQueuePresentKHR\0")?,
+        })
+    }
+}
+
+/// Configuration for running the live native window & Vulkan swapchain presentation loop.
+#[derive(Debug, Clone)]
+pub struct SwapchainDemoConfig {
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+    /// `None` runs interactively until closed (`Esc` / window close); `Some(n)` self-closes after `n` presented frames.
+    pub demo_frames: Option<u64>,
+    pub preferred_present_mode: PresentMode,
+    /// Optional closed-loop `FramePacer` FPS cap (e.g. `Some(60)`).
+    pub target_fps: Option<u32>,
+    /// Number of initial warmup/resize frames before resetting `FramePacer` for steady-state stats.
+    pub pacer_warmup_frames: u64,
+    /// Optional `(at_frame_index, new_width, new_height)` scripted OS resize steps.
+    pub simulated_resize_sequence: Vec<(u64, u32, u32)>,
+    /// Optional PNG path where the final presented frame is saved.
+    pub capture_png_path: Option<PathBuf>,
+    /// Force headless offscreen mode even when a desktop display server is available.
+    pub force_headless: bool,
+}
+
+impl Default for SwapchainDemoConfig {
+    fn default() -> Self {
+        Self {
+            title: "AnotherLayer — Live Vulkan Swapchain".to_owned(),
+            width: 1280,
+            height: 720,
+            demo_frames: Some(60),
+            preferred_present_mode: PresentMode::Mailbox,
+            target_fps: Some(60),
+            pacer_warmup_frames: 0,
+            simulated_resize_sequence: Vec::new(),
+            capture_png_path: None,
+            force_headless: false,
+        }
+    }
+}
+
+/// Telemetry & validation report produced by [`run_swapchain_demo`].
+#[derive(Debug, Clone)]
+pub struct SwapchainDemoReport {
+    pub device_name: String,
+    pub api_version: String,
+    pub wsi_platform: WsiPlatform,
+    pub is_headless_fallback: bool,
+    pub swapchain_format: u32,
+    pub swapchain_color_space: u32,
+    pub present_mode_selected: PresentMode,
+    pub swapchain_image_count: usize,
+    pub frames_in_flight: usize,
+    pub frames_presented: u64,
+    pub resize_events_observed: u64,
+    pub swapchain_recreate_count: u64,
+    pub out_of_date_or_suboptimal_count: u64,
+    pub final_extent: (u32, u32),
+    pub pacer_stats: Option<FramePaceStats>,
+    pub gpu_frame_mean_us: f64,
+    pub gpu_frame_p50_us: f64,
+    pub gpu_frame_p99_us: f64,
+    pub captured_png_sha256: Option<String>,
+    pub captured_png_dimensions: Option<(u32, u32)>,
+    pub captured_non_black_pixels: usize,
+    pub clean_shutdown: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct WindowEventSnapshot {
+    should_close: bool,
+    resized_to: Option<(u32, u32)>,
+    minimized: bool,
+}
+
+trait NativeOsWindow {
+    fn platform(&self) -> WsiPlatform;
+    fn client_extent(&self) -> (u32, u32);
+    fn poll_events(&mut self) -> WindowEventSnapshot;
+    fn request_resize(&mut self, width: u32, height: u32);
+    fn create_vk_surface(&self, vk_dev: &VulkanDevice) -> Result<VkSurfaceKHR, AlError>;
+}
+
+#[cfg(target_os = "windows")]
+mod os_window {
+    use super::*;
+
+    const VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR: u32 = 1_000_009_000;
+    const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+    const WS_VISIBLE: u32 = 0x1000_0000;
+    const CW_USEDEFAULT: i32 = i32::MIN;
+    const SW_SHOW: i32 = 5;
+    const PM_REMOVE: u32 = 0x0001;
+    const WM_DESTROY: u32 = 0x0002;
+    const WM_SIZE: u32 = 0x0005;
+    const WM_CLOSE: u32 = 0x0010;
+    const WM_NCCREATE: u32 = 0x0081;
+    const WM_KEYDOWN: u32 = 0x0100;
+    const VK_ESCAPE: usize = 0x1B;
+    const SIZE_MINIMIZED: usize = 1;
+    const GWLP_USERDATA: i32 = -21;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const IDC_ARROW: usize = 32512;
+
+    #[repr(C)]
+    struct VkWin32SurfaceCreateInfoKHR {
+        s_type: u32,
+        p_next: *const c_void,
+        flags: u32,
+        hinstance: *mut c_void,
+        hwnd: *mut c_void,
+    }
+
+    type FnCreateWin32SurfaceKHR = unsafe extern "system" fn(
+        VkInstance,
+        *const VkWin32SurfaceCreateInfoKHR,
+        *const c_void,
+        *mut VkSurfaceKHR,
+    ) -> VkResult;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Win32Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    struct Win32Msg {
+        hwnd: *mut c_void,
+        message: u32,
+        _pad0: u32,
+        wparam: usize,
+        lparam: isize,
+        time: u32,
+        pt_x: i32,
+        pt_y: i32,
+        l_private: u32,
+    }
+    const _: () = assert!(size_of::<Win32Msg>() == 48);
+
+    #[repr(C)]
+    struct WndClassExW {
+        cb_size: u32,
+        style: u32,
+        lpfn_wnd_proc: unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize,
+        cb_cls_extra: i32,
+        cb_wnd_extra: i32,
+        h_instance: *mut c_void,
+        h_icon: *mut c_void,
+        h_cursor: *mut c_void,
+        hbr_background: *mut c_void,
+        lpsz_menu_name: *const u16,
+        lpsz_class_name: *const u16,
+        h_icon_sm: *mut c_void,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn RegisterClassExW(lpwcx: *const WndClassExW) -> u16;
+        fn UnregisterClassW(lp_class_name: *const u16, h_instance: *mut c_void) -> i32;
+        fn CreateWindowExW(
+            dw_ex_style: u32,
+            lp_class_name: *const u16,
+            lp_window_name: *const u16,
+            dw_style: u32,
+            x: i32,
+            y: i32,
+            n_width: i32,
+            n_height: i32,
+            h_wnd_parent: *mut c_void,
+            h_menu: *mut c_void,
+            h_instance: *mut c_void,
+            lp_param: *mut c_void,
+        ) -> *mut c_void;
+        fn DestroyWindow(hwnd: *mut c_void) -> i32;
+        fn ShowWindow(hwnd: *mut c_void, n_cmd_show: i32) -> i32;
+        fn PeekMessageW(
+            lp_msg: *mut Win32Msg,
+            hwnd: *mut c_void,
+            w_msg_filter_min: u32,
+            w_msg_filter_max: u32,
+            w_remove_msg: u32,
+        ) -> i32;
+        fn TranslateMessage(lp_msg: *const Win32Msg) -> i32;
+        fn DispatchMessageW(lp_msg: *const Win32Msg) -> isize;
+        fn DefWindowProcW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn AdjustWindowRectEx(
+            lp_rect: *mut Win32Rect,
+            dw_style: u32,
+            b_menu: i32,
+            dw_ex_style: u32,
+        ) -> i32;
+        fn SetWindowPos(
+            hwnd: *mut c_void,
+            hwnd_insert_after: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: u32,
+        ) -> i32;
+        fn GetClientRect(hwnd: *mut c_void, lp_rect: *mut Win32Rect) -> i32;
+        fn SetWindowLongPtrW(hwnd: *mut c_void, n_index: i32, dw_new_long: isize) -> isize;
+        fn GetWindowLongPtrW(hwnd: *mut c_void, n_index: i32) -> isize;
+        fn LoadCursorW(h_instance: *mut c_void, lp_cursor_name: *const u16) -> *mut c_void;
+    }
+
+    struct Win32State {
+        width: u32,
+        height: u32,
+        resized: bool,
+        minimized: bool,
+        should_close: bool,
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: *mut c_void,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        if msg == WM_NCCREATE {
+            let create_ptr = *(lparam as *const *mut c_void);
+            let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, create_ptr as isize);
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Win32State;
+        if !ptr.is_null() {
+            let state = &mut *ptr;
+            match msg {
+                WM_SIZE => {
+                    let w = (lparam as usize & 0xFFFF) as u32;
+                    let h = ((lparam as usize >> 16) & 0xFFFF) as u32;
+                    state.width = w;
+                    state.height = h;
+                    state.minimized = wparam == SIZE_MINIMIZED || w == 0 || h == 0;
+                    state.resized = true;
+                    return 0;
+                }
+                WM_CLOSE | WM_DESTROY => {
+                    state.should_close = true;
+                    return 0;
+                }
+                WM_KEYDOWN if wparam == VK_ESCAPE => {
+                    state.should_close = true;
+                    return 0;
+                }
+                _ => {}
+            }
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    fn to_utf16_nul(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub(super) struct Win32Window {
+        hinstance: *mut c_void,
+        hwnd: *mut c_void,
+        class_name: Vec<u16>,
+        state: Box<Win32State>,
+    }
+
+    impl Win32Window {
+        pub(super) fn try_open(
+            title: &str,
+            width: u32,
+            height: u32,
+        ) -> Result<Option<Self>, AlError> {
+            let hinstance = unsafe { GetModuleHandleW(ptr::null()) };
+            let unique_class = format!("AnotherLayerSwapchainClass_{}", std::process::id());
+            let class_name = to_utf16_nul(&unique_class);
+            let title_w = to_utf16_nul(title);
+            let cursor = unsafe { LoadCursorW(ptr::null_mut(), IDC_ARROW as *const u16) };
+
+            let wc = WndClassExW {
+                cb_size: size_of::<WndClassExW>() as u32,
+                style: 0x0020, // CS_OWNDC
+                lpfn_wnd_proc: wnd_proc,
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: hinstance,
+                h_icon: ptr::null_mut(),
+                h_cursor: cursor,
+                hbr_background: ptr::null_mut(),
+                lpsz_menu_name: ptr::null(),
+                lpsz_class_name: class_name.as_ptr(),
+                h_icon_sm: ptr::null_mut(),
+            };
+            let atom = unsafe { RegisterClassExW(&wc) };
+            if atom == 0 {
+                return Err(AlError::new(
+                    ErrorKind::BackendFailure,
+                    "rhi::wsi_presenter",
+                    "RegisterClassExW failed",
+                ));
+            }
+
+            let style = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+            let mut rect = Win32Rect {
+                left: 0,
+                top: 0,
+                right: width.max(64) as i32,
+                bottom: height.max(64) as i32,
+            };
+            unsafe {
+                let _ = AdjustWindowRectEx(&mut rect, style, 0, 0);
+            }
+
+            let mut state = Box::new(Win32State {
+                width: width.max(64),
+                height: height.max(64),
+                resized: false,
+                minimized: false,
+                should_close: false,
+            });
+            let state_ptr: *mut Win32State = &mut *state;
+
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    0,
+                    class_name.as_ptr(),
+                    title_w.as_ptr(),
+                    style,
+                    CW_USEDEFAULT,
+                    CW_USEDEFAULT,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    hinstance,
+                    state_ptr.cast(),
+                )
+            };
+            if hwnd.is_null() {
+                unsafe {
+                    let _ = UnregisterClassW(class_name.as_ptr(), hinstance);
+                }
+                return Ok(None);
+            }
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            let mut client = Win32Rect::default();
+            if unsafe { GetClientRect(hwnd, &mut client) } != 0 {
+                state.width = (client.right - client.left).max(0) as u32;
+                state.height = (client.bottom - client.top).max(0) as u32;
+                state.resized = false;
+            }
+            Ok(Some(Self {
+                hinstance,
+                hwnd,
+                class_name,
+                state,
+            }))
+        }
+    }
+
+    impl NativeOsWindow for Win32Window {
+        fn platform(&self) -> WsiPlatform {
+            WsiPlatform::WindowsWin32
+        }
+
+        fn client_extent(&self) -> (u32, u32) {
+            (self.state.width, self.state.height)
+        }
+
+        fn poll_events(&mut self) -> WindowEventSnapshot {
+            let mut msg: Win32Msg = unsafe { zeroed() };
+            unsafe {
+                while PeekMessageW(&mut msg, self.hwnd, 0, 0, PM_REMOVE) != 0 {
+                    let _ = TranslateMessage(&msg);
+                    let _ = DispatchMessageW(&msg);
+                }
+            }
+            let resized_to = if self.state.resized {
+                self.state.resized = false;
+                Some((self.state.width, self.state.height))
+            } else {
+                None
+            };
+            WindowEventSnapshot {
+                should_close: self.state.should_close,
+                resized_to,
+                minimized: self.state.minimized,
+            }
+        }
+
+        fn request_resize(&mut self, width: u32, height: u32) {
+            let mut rect = Win32Rect {
+                left: 0,
+                top: 0,
+                right: width.max(64) as i32,
+                bottom: height.max(64) as i32,
+            };
+            unsafe {
+                let _ = AdjustWindowRectEx(&mut rect, WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0);
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    ptr::null_mut(),
+                    0,
+                    0,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let _ = self.poll_events();
+            self.state.width = width.max(64);
+            self.state.height = height.max(64);
+            self.state.resized = true;
+        }
+
+        fn create_vk_surface(&self, vk_dev: &VulkanDevice) -> Result<VkSurfaceKHR, AlError> {
+            let create_surface: FnCreateWin32SurfaceKHR = unsafe {
+                vk_dev
+                    .vk_loader()
+                    .instance_proc(vk_dev.vk_instance(), b"vkCreateWin32SurfaceKHR\0")?
+            };
+            let info = VkWin32SurfaceCreateInfoKHR {
+                s_type: VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR,
+                p_next: ptr::null(),
+                flags: 0,
+                hinstance: self.hinstance,
+                hwnd: self.hwnd,
+            };
+            let mut surface: VkSurfaceKHR = VK_NULL_HANDLE;
+            let res =
+                unsafe { create_surface(vk_dev.vk_instance(), &info, ptr::null(), &mut surface) };
+            if res != VK_SUCCESS || surface == VK_NULL_HANDLE {
+                return Err(AlError::new(
+                    ErrorKind::BackendFailure,
+                    "rhi::wsi_presenter",
+                    format!("vkCreateWin32SurfaceKHR failed: {res}"),
+                ));
+            }
+            Ok(surface)
+        }
+    }
+
+    impl Drop for Win32Window {
+        fn drop(&mut self) {
+            if !self.hwnd.is_null() {
+                unsafe {
+                    let _ = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                    let _ = DestroyWindow(self.hwnd);
+                }
+                self.hwnd = ptr::null_mut();
+            }
+            if !self.hinstance.is_null() {
+                unsafe {
+                    let _ = UnregisterClassW(self.class_name.as_ptr(), self.hinstance);
+                }
+            }
+        }
+    }
+
+    pub(super) fn try_open_native_window(
+        vk_dev: &VulkanDevice,
+        title: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<Box<dyn NativeOsWindow>>, AlError> {
+        let has_win32 = vk_dev
+            .enabled_instance_extensions()
+            .iter()
+            .any(|e| e == "VK_KHR_win32_surface");
+        if !has_win32 || !vk_dev.swapchain_extension_enabled() {
+            return Ok(None);
+        }
+        Ok(Win32Window::try_open(title, width, height)?
+            .map(|w| Box::new(w) as Box<dyn NativeOsWindow>))
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod os_window {
+    use super::*;
+    use std::ffi::CString;
+
+    const RTLD_LAZY: i32 = 1;
+    const VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR: u32 = 1_000_005_000;
+    const XCB_COPY_FROM_PARENT: u32 = 0;
+    const XCB_WINDOW_CLASS_INPUT_OUTPUT: u16 = 1;
+    const XCB_CW_EVENT_MASK: u32 = 2048;
+    const XCB_EVENT_MASK_KEY_PRESS: u32 = 1;
+    const XCB_EVENT_MASK_STRUCTURE_NOTIFY: u32 = 131072;
+    const XCB_CONFIG_WINDOW_WIDTH: u16 = 4;
+    const XCB_CONFIG_WINDOW_HEIGHT: u16 = 8;
+    const XCB_PROP_MODE_REPLACE: u8 = 0;
+    const XCB_ATOM_STRING: u32 = 31;
+    const XCB_ATOM_WM_NAME: u32 = 39;
+    const XCB_ATOM_ATOM: u32 = 4;
+    const XCB_KEY_PRESS: u8 = 2;
+    const XCB_CONFIGURE_NOTIFY: u8 = 22;
+    const XCB_CLIENT_MESSAGE: u8 = 33;
+
+    #[repr(C)]
+    struct VkXcbSurfaceCreateInfoKHR {
+        s_type: u32,
+        p_next: *const c_void,
+        flags: u32,
+        connection: *mut c_void,
+        window: u32,
+    }
+
+    type FnCreateXcbSurfaceKHR = unsafe extern "system" fn(
+        VkInstance,
+        *const VkXcbSurfaceCreateInfoKHR,
+        *const c_void,
+        *mut VkSurfaceKHR,
+    ) -> VkResult;
+
+    #[repr(C)]
+    struct XcbScreen {
+        root: u32,
+        default_colormap: u32,
+        white_pixel: u32,
+        black_pixel: u32,
+        current_input_masks: u32,
+        width_in_pixels: u16,
+        height_in_pixels: u16,
+        width_in_millimeters: u16,
+        height_in_millimeters: u16,
+        min_installed_maps: u16,
+        max_installed_maps: u16,
+        root_visual: u32,
+        backing_stores: u8,
+        save_unders: u8,
+        root_depth: u8,
+        allowed_depths_len: u8,
+    }
+
+    #[repr(C)]
+    struct XcbScreenIterator {
+        data: *mut XcbScreen,
+        rem: i32,
+        index: i32,
+    }
+
+    #[repr(C)]
+    struct XcbInternAtomReply {
+        response_type: u8,
+        pad0: u8,
+        sequence: u16,
+        length: u32,
+        atom: u32,
+    }
+
+    #[repr(C)]
+    struct XcbGenericEvent {
+        response_type: u8,
+        pad0: u8,
+        sequence: u16,
+        pad: [u32; 7],
+        full_sequence: u32,
+    }
+
+    #[repr(C)]
+    struct XcbConfigureNotifyEvent {
+        response_type: u8,
+        pad0: u8,
+        sequence: u16,
+        event: u32,
+        window: u32,
+        above_sibling: u32,
+        x: i16,
+        y: i16,
+        width: u16,
+        height: u16,
+        border_width: u16,
+        override_redirect: u8,
+        pad1: u8,
+    }
+
+    #[repr(C)]
+    struct XcbClientMessageEvent {
+        response_type: u8,
+        format: u8,
+        sequence: u16,
+        window: u32,
+        type_: u32,
+        data: [u32; 5],
+    }
+
+    #[link(name = "dl")]
+    extern "C" {
+        fn dlopen(filename: *const u8, flags: i32) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const u8) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> i32;
+    }
+
+    extern "C" {
+        fn free(ptr: *mut c_void);
+    }
+
+    type FnXcbConnect = unsafe extern "C" fn(*const u8, *mut i32) -> *mut c_void;
+    type FnXcbDisconnect = unsafe extern "C" fn(*mut c_void);
+    type FnXcbConnectionHasError = unsafe extern "C" fn(*mut c_void) -> i32;
+    type FnXcbGetSetup = unsafe extern "C" fn(*mut c_void) -> *const c_void;
+    type FnXcbSetupRootsIterator = unsafe extern "C" fn(*const c_void) -> XcbScreenIterator;
+    type FnXcbGenerateId = unsafe extern "C" fn(*mut c_void) -> u32;
+    type FnXcbCreateWindow = unsafe extern "C" fn(
+        *mut c_void,
+        u8,
+        u32,
+        u32,
+        i16,
+        i16,
+        u16,
+        u16,
+        u16,
+        u16,
+        u32,
+        u32,
+        *const u32,
+    ) -> u32;
+    type FnXcbMapWindow = unsafe extern "C" fn(*mut c_void, u32) -> u32;
+    type FnXcbConfigureWindow = unsafe extern "C" fn(*mut c_void, u32, u16, *const u32) -> u32;
+    type FnXcbDestroyWindow = unsafe extern "C" fn(*mut c_void, u32) -> u32;
+    type FnXcbFlush = unsafe extern "C" fn(*mut c_void) -> i32;
+    type FnXcbPollForEvent = unsafe extern "C" fn(*mut c_void) -> *mut XcbGenericEvent;
+    type FnXcbInternAtom = unsafe extern "C" fn(*mut c_void, u8, u16, *const u8) -> u32;
+    type FnXcbInternAtomReply =
+        unsafe extern "C" fn(*mut c_void, u32, *mut *mut c_void) -> *mut XcbInternAtomReply;
+    type FnXcbChangeProperty =
+        unsafe extern "C" fn(*mut c_void, u8, u32, u32, u32, u8, u32, *const c_void) -> u32;
+
+    struct XcbFns {
+        lib: *mut c_void,
+        connect: FnXcbConnect,
+        disconnect: FnXcbDisconnect,
+        connection_has_error: FnXcbConnectionHasError,
+        get_setup: FnXcbGetSetup,
+        setup_roots_iterator: FnXcbSetupRootsIterator,
+        generate_id: FnXcbGenerateId,
+        create_window: FnXcbCreateWindow,
+        map_window: FnXcbMapWindow,
+        configure_window: FnXcbConfigureWindow,
+        destroy_window: FnXcbDestroyWindow,
+        flush: FnXcbFlush,
+        poll_for_event: FnXcbPollForEvent,
+        intern_atom: FnXcbInternAtom,
+        intern_atom_reply: FnXcbInternAtomReply,
+        change_property: FnXcbChangeProperty,
+    }
+
+    unsafe fn xcb_sym<T: Copy>(lib: *mut c_void, name: &std::ffi::CStr) -> Option<T> {
+        let p = dlsym(lib, name.as_ptr().cast());
+        if p.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute_copy(&p))
+        }
+    }
+
+    impl XcbFns {
+        fn open() -> Option<Self> {
+            let lib = unsafe { dlopen(c"libxcb.so.1".as_ptr().cast(), RTLD_LAZY) };
+            if lib.is_null() {
+                return None;
+            }
+            unsafe {
+                let loaded = (|| -> Option<Self> {
+                    Some(Self {
+                        lib,
+                        connect: xcb_sym(lib, c"xcb_connect")?,
+                        disconnect: xcb_sym(lib, c"xcb_disconnect")?,
+                        connection_has_error: xcb_sym(lib, c"xcb_connection_has_error")?,
+                        get_setup: xcb_sym(lib, c"xcb_get_setup")?,
+                        setup_roots_iterator: xcb_sym(lib, c"xcb_setup_roots_iterator")?,
+                        generate_id: xcb_sym(lib, c"xcb_generate_id")?,
+                        create_window: xcb_sym(lib, c"xcb_create_window")?,
+                        map_window: xcb_sym(lib, c"xcb_map_window")?,
+                        configure_window: xcb_sym(lib, c"xcb_configure_window")?,
+                        destroy_window: xcb_sym(lib, c"xcb_destroy_window")?,
+                        flush: xcb_sym(lib, c"xcb_flush")?,
+                        poll_for_event: xcb_sym(lib, c"xcb_poll_for_event")?,
+                        intern_atom: xcb_sym(lib, c"xcb_intern_atom")?,
+                        intern_atom_reply: xcb_sym(lib, c"xcb_intern_atom_reply")?,
+                        change_property: xcb_sym(lib, c"xcb_change_property")?,
+                    })
+                })();
+                if loaded.is_none() {
+                    let _ = dlclose(lib);
+                }
+                loaded
+            }
+        }
+    }
+
+    impl Drop for XcbFns {
+        fn drop(&mut self) {
+            if !self.lib.is_null() {
+                unsafe {
+                    let _ = dlclose(self.lib);
+                }
+                self.lib = ptr::null_mut();
+            }
+        }
+    }
+
+    pub(super) struct XcbWindow {
+        fns: XcbFns,
+        conn: *mut c_void,
+        window: u32,
+        wm_delete_atom: u32,
+        width: u32,
+        height: u32,
+        resized: bool,
+        should_close: bool,
+    }
+
+    impl XcbWindow {
+        unsafe fn intern_atom(&self, name: &str) -> u32 {
+            let cookie = (self.fns.intern_atom)(self.conn, 0, name.len() as u16, name.as_ptr());
+            let reply = (self.fns.intern_atom_reply)(self.conn, cookie, ptr::null_mut());
+            if reply.is_null() {
+                return 0;
+            }
+            let atom = (*reply).atom;
+            free(reply.cast());
+            atom
+        }
+
+        pub(super) fn try_open(title: &str, width: u32, height: u32) -> Option<Self> {
+            let display_set = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+            if !display_set {
+                return None;
+            }
+            let fns = XcbFns::open()?;
+            let mut screen_num = 0i32;
+            let conn = unsafe { (fns.connect)(ptr::null(), &mut screen_num) };
+            if conn.is_null() || unsafe { (fns.connection_has_error)(conn) } != 0 {
+                if !conn.is_null() {
+                    unsafe { (fns.disconnect)(conn) };
+                }
+                return None;
+            }
+            let setup = unsafe { (fns.get_setup)(conn) };
+            let iter = unsafe { (fns.setup_roots_iterator)(setup) };
+            if iter.data.is_null() {
+                unsafe { (fns.disconnect)(conn) };
+                return None;
+            }
+            let screen = unsafe { &*iter.data };
+            let window = unsafe { (fns.generate_id)(conn) };
+            let mask = XCB_CW_EVENT_MASK;
+            let values = [XCB_EVENT_MASK_KEY_PRESS | XCB_EVENT_MASK_STRUCTURE_NOTIFY];
+            let w = width.max(64);
+            let h = height.max(64);
+            unsafe {
+                let _ = (fns.create_window)(
+                    conn,
+                    XCB_COPY_FROM_PARENT as u8,
+                    window,
+                    screen.root,
+                    0,
+                    0,
+                    w as u16,
+                    h as u16,
+                    0,
+                    XCB_WINDOW_CLASS_INPUT_OUTPUT,
+                    screen.root_visual,
+                    mask,
+                    values.as_ptr(),
+                );
+                if let Ok(title_cs) = CString::new(title) {
+                    let _ = (fns.change_property)(
+                        conn,
+                        XCB_PROP_MODE_REPLACE,
+                        window,
+                        XCB_ATOM_WM_NAME,
+                        XCB_ATOM_STRING,
+                        8,
+                        title.len() as u32,
+                        title_cs.as_ptr().cast(),
+                    );
+                }
+            }
+            let mut win = Self {
+                fns,
+                conn,
+                window,
+                wm_delete_atom: 0,
+                width: w,
+                height: h,
+                resized: false,
+                should_close: false,
+            };
+            unsafe {
+                let wm_protocols = win.intern_atom("WM_PROTOCOLS");
+                let wm_delete = win.intern_atom("WM_DELETE_WINDOW");
+                if wm_protocols != 0 && wm_delete != 0 {
+                    win.wm_delete_atom = wm_delete;
+                    let _ = (win.fns.change_property)(
+                        win.conn,
+                        XCB_PROP_MODE_REPLACE,
+                        win.window,
+                        wm_protocols,
+                        XCB_ATOM_ATOM,
+                        32,
+                        1,
+                        (&raw const wm_delete).cast(),
+                    );
+                }
+                let _ = (win.fns.map_window)(win.conn, win.window);
+                let _ = (win.fns.flush)(win.conn);
+            }
+            Some(win)
+        }
+    }
+
+    impl NativeOsWindow for XcbWindow {
+        fn platform(&self) -> WsiPlatform {
+            WsiPlatform::LinuxXcb
+        }
+
+        fn client_extent(&self) -> (u32, u32) {
+            (self.width, self.height)
+        }
+
+        fn poll_events(&mut self) -> WindowEventSnapshot {
+            unsafe {
+                loop {
+                    let ev = (self.fns.poll_for_event)(self.conn);
+                    if ev.is_null() {
+                        break;
+                    }
+                    let kind = (*ev).response_type & 0x7F;
+                    match kind {
+                        XCB_CONFIGURE_NOTIFY => {
+                            let cfg = &*(ev.cast::<XcbConfigureNotifyEvent>());
+                            let nw = u32::from(cfg.width);
+                            let nh = u32::from(cfg.height);
+                            if nw != self.width || nh != self.height {
+                                self.width = nw;
+                                self.height = nh;
+                                self.resized = true;
+                            }
+                        }
+                        XCB_KEY_PRESS if (*ev).pad0 == 9 => {
+                            self.should_close = true;
+                        }
+                        XCB_CLIENT_MESSAGE => {
+                            let cm = &*(ev.cast::<XcbClientMessageEvent>());
+                            if self.wm_delete_atom != 0 && cm.data[0] == self.wm_delete_atom {
+                                self.should_close = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                    free(ev.cast());
+                }
+            }
+            let resized_to = if self.resized {
+                self.resized = false;
+                Some((self.width, self.height))
+            } else {
+                None
+            };
+            WindowEventSnapshot {
+                should_close: self.should_close,
+                resized_to,
+                minimized: self.width == 0 || self.height == 0,
+            }
+        }
+
+        fn request_resize(&mut self, width: u32, height: u32) {
+            let vals = [width.max(64), height.max(64)];
+            unsafe {
+                let _ = (self.fns.configure_window)(
+                    self.conn,
+                    self.window,
+                    XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT,
+                    vals.as_ptr(),
+                );
+                let _ = (self.fns.flush)(self.conn);
+            }
+            let _ = self.poll_events();
+            self.width = vals[0];
+            self.height = vals[1];
+            self.resized = true;
+        }
+
+        fn create_vk_surface(&self, vk_dev: &VulkanDevice) -> Result<VkSurfaceKHR, AlError> {
+            let create_surface: FnCreateXcbSurfaceKHR = unsafe {
+                vk_dev
+                    .vk_loader()
+                    .instance_proc(vk_dev.vk_instance(), b"vkCreateXcbSurfaceKHR\0")?
+            };
+            let info = VkXcbSurfaceCreateInfoKHR {
+                s_type: VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR,
+                p_next: ptr::null(),
+                flags: 0,
+                connection: self.conn,
+                window: self.window,
+            };
+            let mut surface: VkSurfaceKHR = VK_NULL_HANDLE;
+            let res =
+                unsafe { create_surface(vk_dev.vk_instance(), &info, ptr::null(), &mut surface) };
+            if res != VK_SUCCESS || surface == VK_NULL_HANDLE {
+                return Err(AlError::new(
+                    ErrorKind::BackendFailure,
+                    "rhi::wsi_presenter",
+                    format!("vkCreateXcbSurfaceKHR failed: {res}"),
+                ));
+            }
+            Ok(surface)
+        }
+    }
+
+    impl Drop for XcbWindow {
+        fn drop(&mut self) {
+            if !self.conn.is_null() {
+                unsafe {
+                    let _ = (self.fns.destroy_window)(self.conn, self.window);
+                    let _ = (self.fns.flush)(self.conn);
+                    (self.fns.disconnect)(self.conn);
+                }
+                self.conn = ptr::null_mut();
+            }
+        }
+    }
+
+    pub(super) fn try_open_native_window(
+        vk_dev: &VulkanDevice,
+        title: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<Box<dyn NativeOsWindow>>, AlError> {
+        let has_xcb = vk_dev
+            .enabled_instance_extensions()
+            .iter()
+            .any(|e| e == "VK_KHR_xcb_surface");
+        if !has_xcb || !vk_dev.swapchain_extension_enabled() {
+            return Ok(None);
+        }
+        Ok(XcbWindow::try_open(title, width, height)
+            .map(|w| Box::new(w) as Box<dyn NativeOsWindow>))
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+mod os_window {
+    use super::*;
+
+    pub(super) fn try_open_native_window(
+        _vk_dev: &VulkanDevice,
+        _title: &str,
+        _width: u32,
+        _height: u32,
+    ) -> Result<Option<Box<dyn NativeOsWindow>>, AlError> {
+        Ok(None)
+    }
+}
+
+/// Builds a fullscreen-triangle SPIR-V 1.5 vertex shader (`gl_VertexIndex` -> `gl_Position`, `location 0: vec2 uv`).
+#[must_use]
+pub fn build_swapchain_demo_vert_spv() -> Vec<u32> {
+    let mut s = SpirvBuilder::new();
+    let main_id = s.id();
+    let gl_pv_var = s.id();
+    let gl_vid_var = s.id();
+    let out_uv_var = s.id();
+
+    let t_void = s.id();
+    let t_fn = s.id();
+    let t_i32 = s.id();
+    let t_f32 = s.id();
+    let t_v2 = s.id();
+    let t_v4 = s.id();
+    let t_pv_struct = s.id();
+    let t_ptr_out_pv = s.id();
+    let t_ptr_out_v4 = s.id();
+    let t_ptr_in_i32 = s.id();
+    let t_ptr_out_v2 = s.id();
+
+    let c_i32_0 = s.id();
+    let c_i32_1 = s.id();
+    let c_i32_2 = s.id();
+    let c_f32_0 = s.id();
+    let c_f32_1 = s.id();
+    let c_f32_2 = s.id();
+
+    let lbl = s.id();
+    let vid = s.id();
+    let vid_shl = s.id();
+    let u_int = s.id();
+    let v_int = s.id();
+    let u_f = s.id();
+    let v_f = s.id();
+    let ndc_x0 = s.id();
+    let ndc_x = s.id();
+    let ndc_y0 = s.id();
+    let ndc_y = s.id();
+    let pos4 = s.id();
+    let pv_ptr = s.id();
+    let uv2 = s.id();
+
+    s.emit(17, &[1]); // OpCapability Shader
+    s.emit(14, &[0, 1]); // OpMemoryModel Logical GLSL450
+    s.entry_point(0, main_id, "main", &[gl_pv_var, gl_vid_var, out_uv_var]);
+
+    // Decorations
+    s.emit(71, &[t_pv_struct, 2]); // Block
+    s.emit(72, &[t_pv_struct, 0, 11, 0]); // Member 0 BuiltIn Position
+    s.emit(71, &[gl_vid_var, 11, 42]); // BuiltIn VertexIndex (42)
+    s.emit(71, &[out_uv_var, 30, 0]); // Location 0
+
+    // Types
+    s.emit(19, &[t_void]);
+    s.emit(33, &[t_fn, t_void]);
+    s.emit(21, &[t_i32, 32, 1]);
+    s.emit(22, &[t_f32, 32]);
+    s.emit(23, &[t_v2, t_f32, 2]);
+    s.emit(23, &[t_v4, t_f32, 4]);
+    s.emit(30, &[t_pv_struct, t_v4]);
+    s.emit(32, &[t_ptr_out_pv, 3, t_pv_struct]);
+    s.emit(32, &[t_ptr_out_v4, 3, t_v4]);
+    s.emit(32, &[t_ptr_in_i32, 1, t_i32]);
+    s.emit(32, &[t_ptr_out_v2, 3, t_v2]);
+
+    // Constants
+    s.emit(43, &[t_i32, c_i32_0, 0]);
+    s.emit(43, &[t_i32, c_i32_1, 1]);
+    s.emit(43, &[t_i32, c_i32_2, 2]);
+    s.emit(43, &[t_f32, c_f32_0, 0.0f32.to_bits()]);
+    s.emit(43, &[t_f32, c_f32_1, 1.0f32.to_bits()]);
+    s.emit(43, &[t_f32, c_f32_2, 2.0f32.to_bits()]);
+
+    // Interface variables
+    s.emit(59, &[t_ptr_out_pv, gl_pv_var, 3]);
+    s.emit(59, &[t_ptr_in_i32, gl_vid_var, 1]);
+    s.emit(59, &[t_ptr_out_v2, out_uv_var, 3]);
+
+    // Function
+    s.emit(54, &[t_void, main_id, 0, t_fn]);
+    s.emit(248, &[lbl]);
+    s.emit(61, &[t_i32, vid, gl_vid_var]);
+    s.emit(196, &[t_i32, vid_shl, vid, c_i32_1]); // OpShiftLeftLogical
+    s.emit(199, &[t_i32, u_int, vid_shl, c_i32_2]); // OpBitwiseAnd
+    s.emit(199, &[t_i32, v_int, vid, c_i32_2]); // OpBitwiseAnd
+    s.emit(111, &[t_f32, u_f, u_int]); // OpConvertSToF
+    s.emit(111, &[t_f32, v_f, v_int]); // OpConvertSToF
+    s.emit(133, &[t_f32, ndc_x0, u_f, c_f32_2]); // u * 2
+    s.emit(131, &[t_f32, ndc_x, ndc_x0, c_f32_1]); // u * 2 - 1
+    s.emit(133, &[t_f32, ndc_y0, v_f, c_f32_2]); // v * 2
+    s.emit(131, &[t_f32, ndc_y, ndc_y0, c_f32_1]); // v * 2 - 1
+    s.emit(80, &[t_v4, pos4, ndc_x, ndc_y, c_f32_0, c_f32_1]);
+    s.emit(65, &[t_ptr_out_v4, pv_ptr, gl_pv_var, c_i32_0]);
+    s.emit(62, &[pv_ptr, pos4]);
+    s.emit(80, &[t_v2, uv2, u_f, v_f]);
+    s.emit(62, &[out_uv_var, uv2]);
+    s.emit(253, &[]);
+    s.emit(56, &[]);
+    s.finish()
+}
+
+/// Builds a branchless procedural 3D horizon-grid + hovering iridescent sphere SPIR-V 1.5 fragment shader.
+#[must_use]
+pub fn build_swapchain_demo_frag_spv() -> Vec<u32> {
+    build_swapchain_demo_frag_spv_clean()
+}
+
+fn build_swapchain_demo_frag_spv_clean() -> Vec<u32> {
+    let mut s = SpirvBuilder::new();
+    let glsl = s.ext_inst_import("GLSL.std.450");
+    let main_id = s.id();
+    let in_uv_var = s.id();
+    let out_col_var = s.id();
+    let pc_var = s.id();
+
+    let t_void = s.id();
+    let t_fn = s.id();
+    let t_bool = s.id();
+    let t_i32 = s.id();
+    let t_f32 = s.id();
+    let t_v2 = s.id();
+    let t_v3 = s.id();
+    let t_v4 = s.id();
+    let t_v3bool = s.id();
+    let t_pc_struct = s.id();
+    let t_ptr_in_v2 = s.id();
+    let t_ptr_out_v4 = s.id();
+    let t_ptr_pc_struct = s.id();
+    let t_ptr_pc_v4 = s.id();
+
+    s.emit(17, &[1]); // OpCapability Shader
+    s.emit(14, &[0, 1]); // OpMemoryModel Logical GLSL450
+    s.entry_point(4, main_id, "main", &[in_uv_var, out_col_var, pc_var]);
+    s.emit(16, &[main_id, 7]); // OriginUpperLeft
+
+    s.emit(71, &[in_uv_var, 30, 0]);
+    s.emit(71, &[out_col_var, 30, 0]);
+    s.emit(71, &[t_pc_struct, 2]);
+    s.emit(72, &[t_pc_struct, 0, 35, 0]);
+
+    s.emit(19, &[t_void]);
+    s.emit(33, &[t_fn, t_void]);
+    s.emit(20, &[t_bool]);
+    s.emit(21, &[t_i32, 32, 1]);
+    s.emit(22, &[t_f32, 32]);
+    s.emit(23, &[t_v2, t_f32, 2]);
+    s.emit(23, &[t_v3, t_f32, 3]);
+    s.emit(23, &[t_v4, t_f32, 4]);
+    s.emit(23, &[t_v3bool, t_bool, 3]);
+    s.emit(30, &[t_pc_struct, t_v4]);
+    s.emit(32, &[t_ptr_in_v2, 1, t_v2]);
+    s.emit(32, &[t_ptr_out_v4, 3, t_v4]);
+    s.emit(32, &[t_ptr_pc_struct, 9, t_pc_struct]);
+    s.emit(32, &[t_ptr_pc_v4, 9, t_v4]);
+
+    let c_i32_0 = s.id();
+    s.emit(43, &[t_i32, c_i32_0, 0]);
+
+    let mut fc = |val: f32| -> u32 {
+        let id = s.id();
+        s.emit(43, &[t_f32, id, val.to_bits()]);
+        id
+    };
+    let c_0 = fc(0.0);
+    let c_1 = fc(1.0);
+    let c_2 = fc(2.0);
+    let c_half = fc(0.5);
+    let c_eps = fc(1e-5);
+    let c_006 = fc(0.06);
+    let c_neg006 = fc(-0.06);
+    let c_005 = fc(0.05);
+    let c_0015 = fc(0.015);
+    let c_094 = fc(0.94);
+    let c_pi = fc(std::f32::consts::PI);
+    let c_135 = fc(1.35);
+    let c_160 = fc(1.6);
+    let c_260 = fc(2.6);
+    let c_10 = fc(10.0);
+    let c_004 = fc(0.04);
+    let c_neg9 = fc(-9.0);
+    let c_016 = fc(0.16);
+    let c_0045 = fc(0.045);
+    let c_22 = fc(2.2);
+    let c_rad = fc(0.42);
+    let c_rad2 = fc(0.42 * 0.42);
+    let c_09 = fc(0.9);
+    let c_055 = fc(0.55);
+    let c_072 = fc(0.72);
+    let c_065 = fc(0.65);
+    let c_48 = fc(48.0);
+    let c_3 = fc(3.0);
+    let c_5 = fc(5.0);
+    let c_4 = fc(4.0);
+    let c_25 = fc(2.5);
+    let c_018 = fc(0.18);
+    let c_092 = fc(0.92);
+    let c_neg65 = fc(-6.5);
+    let c_inv22 = fc(1.0 / 2.2);
+    let c_003 = fc(0.03);
+    let c_008 = fc(0.08);
+    let c_019 = fc(0.19);
+    let c_009 = fc(0.09);
+    let c_036 = fc(0.36);
+    let c_054 = fc(0.54);
+    let c_045 = fc(0.45);
+    let c_022 = fc(0.22);
+    let c_011 = fc(0.11);
+    let c_010 = fc(0.10);
+    let c_078 = fc(0.78);
+    let c_088 = fc(0.88);
+    let c_096 = fc(0.96);
+    let c_062 = fc(0.62);
+    let c_014 = fc(0.14);
+    let c_035 = fc(0.35);
+    let c_085 = fc(0.85);
+
+    let mut vc = |a: u32, b: u32, c: u32| -> u32 {
+        let id = s.id();
+        s.emit(44, &[t_v3, id, a, b, c]);
+        id
+    };
+    let c_zenith = vc(c_003, c_008, c_019);
+    let c_horizon = vc(c_009, c_036, c_054);
+    let c_sunset = vc(c_045, c_022, c_006);
+    let c_floor_base = vc(c_003, c_006, c_011);
+    let c_grid_glow = vc(c_010, c_072, c_092);
+    let c_teal = vc(c_008, c_078, c_088);
+    let c_gold = vc(c_096, c_062, c_014);
+    let c_spec_col = vc(c_1, c_096, c_09);
+    let c_rim_col = vc(c_035, c_085, c_1);
+    let c_halo_col = vc(c_008, c_045, c_062);
+    let c_v3_zero = vc(c_0, c_0, c_0);
+    let c_v3_one = vc(c_1, c_1, c_1);
+    let c_v3_eps = vc(c_eps, c_eps, c_eps);
+    let c_v3_inv22 = vc(c_inv22, c_inv22, c_inv22);
+    let c_view_z = vc(c_0, c_0, c_1);
+
+    s.emit(59, &[t_ptr_in_v2, in_uv_var, 1]);
+    s.emit(59, &[t_ptr_out_v4, out_col_var, 3]);
+    s.emit(59, &[t_ptr_pc_struct, pc_var, 9]);
+
+    let lbl = s.id();
+    s.emit(54, &[t_void, main_id, 0, t_fn]);
+    s.emit(248, &[lbl]);
+
+    fn glsl_op(s: &mut SpirvBuilder, glsl: u32, ty: u32, inst: u32, args: &[u32]) -> u32 {
+        let id = s.id();
+        let mut ops = vec![ty, id, glsl, inst];
+        ops.extend_from_slice(args);
+        s.emit(12, &ops);
+        id
+    }
+    fn op2(s: &mut SpirvBuilder, opcode: u16, ty: u32, a: u32, b: u32) -> u32 {
+        let id = s.id();
+        s.emit(opcode, &[ty, id, a, b]);
+        id
+    }
+
+    let uv = s.id();
+    let uvx = s.id();
+    let uvy = s.id();
+    let pc_ptr = s.id();
+    let pc = s.id();
+    let time_sec = s.id();
+    let aspect = s.id();
+    let is_srgb = s.id();
+    s.emit(61, &[t_v2, uv, in_uv_var]);
+    s.emit(81, &[t_f32, uvx, uv, 0]);
+    s.emit(81, &[t_f32, uvy, uv, 1]);
+    s.emit(65, &[t_ptr_pc_v4, pc_ptr, pc_var, c_i32_0]);
+    s.emit(61, &[t_v4, pc, pc_ptr]);
+    s.emit(81, &[t_f32, time_sec, pc, 0]);
+    s.emit(81, &[t_f32, aspect, pc, 1]);
+    s.emit(81, &[t_f32, is_srgb, pc, 2]);
+
+    // nx = (uvx * 2 - 1) * aspect; ny = 1 - uvy * 2
+    let nx0 = op2(&mut s, 133, t_f32, uvx, c_2);
+    let nx1 = op2(&mut s, 131, t_f32, nx0, c_1);
+    let nx = op2(&mut s, 133, t_f32, nx1, aspect);
+    let ny0 = op2(&mut s, 133, t_f32, uvy, c_2);
+    let ny = op2(&mut s, 131, t_f32, c_1, ny0);
+
+    // Sky gradient + sunset glow
+    let sky_t0 = op2(&mut s, 129, t_f32, ny, c_006);
+    let sky_t1 = op2(&mut s, 133, t_f32, sky_t0, c_094);
+    let sky_t = glsl_op(&mut s, glsl, t_f32, GLSL_FCLAMP, &[sky_t1, c_0, c_1]);
+    let sky_t3 = s.id();
+    s.emit(80, &[t_v3, sky_t3, sky_t, sky_t, sky_t]);
+    let sky_base = glsl_op(
+        &mut s,
+        glsl,
+        t_v3,
+        GLSL_FMIX,
+        &[c_horizon, c_zenith, sky_t3],
+    );
+    let sun_dy = op2(&mut s, 129, t_f32, ny, c_004);
+    let sun_abs = glsl_op(&mut s, glsl, t_f32, GLSL_FABS, &[sun_dy]);
+    let sun_k = op2(&mut s, 133, t_f32, sun_abs, c_neg9);
+    let sun_exp = glsl_op(&mut s, glsl, t_f32, GLSL_EXP, &[sun_k]);
+    let sun_add = op2(&mut s, 142, t_v3, c_sunset, sun_exp);
+    let sky_col = op2(&mut s, 129, t_v3, sky_base, sun_add);
+
+    // Perspective grid floor (ny < -0.06)
+    let neg_ny = op2(&mut s, 131, t_f32, c_0, ny);
+    let depth_raw = op2(&mut s, 131, t_f32, neg_ny, c_005);
+    let depth_den = glsl_op(&mut s, glsl, t_f32, GLSL_FMAX, &[depth_raw, c_0015]);
+    let fx = op2(&mut s, 136, t_f32, nx, depth_den);
+    let fz0 = op2(&mut s, 136, t_f32, c_135, depth_den);
+    let fz_spd = op2(&mut s, 133, t_f32, time_sec, c_160);
+    let fz = op2(&mut s, 129, t_f32, fz0, fz_spd);
+    let gx_ang = op2(&mut s, 133, t_f32, fx, c_pi);
+    let gz_ang = op2(&mut s, 133, t_f32, fz, c_pi);
+    let gx_sin = glsl_op(&mut s, glsl, t_f32, GLSL_SIN, &[gx_ang]);
+    let gz_sin = glsl_op(&mut s, glsl, t_f32, GLSL_SIN, &[gz_ang]);
+    let gx = glsl_op(&mut s, glsl, t_f32, GLSL_FABS, &[gx_sin]);
+    let gz = glsl_op(&mut s, glsl, t_f32, GLSL_FABS, &[gz_sin]);
+    let lx_sub = op2(&mut s, 131, t_f32, c_1, gx);
+    let lz_sub = op2(&mut s, 131, t_f32, c_1, gz);
+    let lx0 = glsl_op(&mut s, glsl, t_f32, GLSL_FMAX, &[lx_sub, c_eps]);
+    let lz0 = glsl_op(&mut s, glsl, t_f32, GLSL_FMAX, &[lz_sub, c_eps]);
+    let lx = glsl_op(&mut s, glsl, t_f32, GLSL_POW, &[lx0, c_10]);
+    let lz = glsl_op(&mut s, glsl, t_f32, GLSL_POW, &[lz0, c_10]);
+    let lxz = op2(&mut s, 129, t_f32, lx, lz);
+    let grid_sum = glsl_op(&mut s, glsl, t_f32, GLSL_FMIN, &[lxz, c_1]);
+    let fog_sub = op2(&mut s, 131, t_f32, neg_ny, c_006);
+    let fog_mul = op2(&mut s, 133, t_f32, fog_sub, c_260);
+    let fog_f = glsl_op(&mut s, glsl, t_f32, GLSL_FCLAMP, &[fog_mul, c_0, c_1]);
+    let grid = op2(&mut s, 133, t_f32, grid_sum, fog_f);
+    let grid_col_scaled = op2(&mut s, 142, t_v3, c_grid_glow, grid);
+    let floor_col = op2(&mut s, 129, t_v3, c_floor_base, grid_col_scaled);
+
+    let is_floor_b = op2(&mut s, 184, t_bool, ny, c_neg006);
+    let is_floor_b3 = s.id();
+    s.emit(
+        80,
+        &[t_v3bool, is_floor_b3, is_floor_b, is_floor_b, is_floor_b],
+    );
+    let bg_col = s.id();
+    s.emit(169, &[t_v3, bg_col, is_floor_b3, floor_col, sky_col]);
+
+    // Hovering 3D iridescent sphere centered at (0.0, 0.16 + 0.045 * sin(t*2.2)), R = 0.42
+    let t_bob = op2(&mut s, 133, t_f32, time_sec, c_22);
+    let sin_bob = glsl_op(&mut s, glsl, t_f32, GLSL_SIN, &[t_bob]);
+    let bob_off = op2(&mut s, 133, t_f32, sin_bob, c_0045);
+    let cy = op2(&mut s, 129, t_f32, c_016, bob_off);
+    let dx = nx;
+    let dy = op2(&mut s, 131, t_f32, ny, cy);
+    let dx2 = op2(&mut s, 133, t_f32, dx, dx);
+    let dy2 = op2(&mut s, 133, t_f32, dy, dy);
+    let r2 = op2(&mut s, 129, t_f32, dx2, dy2);
+    let nz2_sub = op2(&mut s, 131, t_f32, c_rad2, r2);
+    let nz2 = glsl_op(&mut s, glsl, t_f32, GLSL_FMAX, &[nz2_sub, c_eps]);
+    let nz = glsl_op(&mut s, glsl, t_f32, GLSL_SQRT, &[nz2]);
+    let nx_n = op2(&mut s, 136, t_f32, dx, c_rad);
+    let ny_n = op2(&mut s, 136, t_f32, dy, c_rad);
+    let nz_n = op2(&mut s, 136, t_f32, nz, c_rad);
+    let n_vec = s.id();
+    s.emit(80, &[t_v3, n_vec, nx_n, ny_n, nz_n]);
+
+    // Light dir L = normalize(vec3(0.55 * cos(time * 0.9), 0.72, 0.65))
+    let l_ang = op2(&mut s, 133, t_f32, time_sec, c_09);
+    let l_cos = glsl_op(&mut s, glsl, t_f32, GLSL_COS, &[l_ang]);
+    let lx_l = op2(&mut s, 133, t_f32, c_055, l_cos);
+    let l_raw = s.id();
+    s.emit(80, &[t_v3, l_raw, lx_l, c_072, c_065]);
+    let l_dir = glsl_op(&mut s, glsl, t_v3, GLSL_NORMALIZE, &[l_raw]);
+    let ndotl_raw = op2(&mut s, 148, t_f32, n_vec, l_dir);
+    let ndotl = glsl_op(&mut s, glsl, t_f32, GLSL_FMAX, &[ndotl_raw, c_0]);
+    let lv_sum = op2(&mut s, 129, t_v3, l_dir, c_view_z);
+    let h_dir = glsl_op(&mut s, glsl, t_v3, GLSL_NORMALIZE, &[lv_sum]);
+    let ndoth_raw = op2(&mut s, 148, t_f32, n_vec, h_dir);
+    let ndoth = glsl_op(&mut s, glsl, t_f32, GLSL_FMAX, &[ndoth_raw, c_eps]);
+    let spec = glsl_op(&mut s, glsl, t_f32, GLSL_POW, &[ndoth, c_48]);
+    let n_z = s.id();
+    s.emit(81, &[t_f32, n_z, n_vec, 2]);
+    let fres_sub = op2(&mut s, 131, t_f32, c_1, n_z);
+    let fres_base = glsl_op(&mut s, glsl, t_f32, GLSL_FMAX, &[fres_sub, c_eps]);
+    let rim = glsl_op(&mut s, glsl, t_f32, GLSL_POW, &[fres_base, c_3]);
+
+    // Iridescent band
+    let n_x = s.id();
+    let n_y = s.id();
+    s.emit(81, &[t_f32, n_x, n_vec, 0]);
+    s.emit(81, &[t_f32, n_y, n_vec, 1]);
+    let ph_x = op2(&mut s, 133, t_f32, n_x, c_5);
+    let ph_y = op2(&mut s, 133, t_f32, n_y, c_4);
+    let ph_xy = op2(&mut s, 129, t_f32, ph_x, ph_y);
+    let ph_t = op2(&mut s, 133, t_f32, time_sec, c_25);
+    let phase = op2(&mut s, 129, t_f32, ph_xy, ph_t);
+    let sin_ph = glsl_op(&mut s, glsl, t_f32, GLSL_SIN, &[phase]);
+    let sin_half = op2(&mut s, 133, t_f32, sin_ph, c_half);
+    let irid = op2(&mut s, 129, t_f32, c_half, sin_half);
+    let irid3 = s.id();
+    s.emit(80, &[t_v3, irid3, irid, irid, irid]);
+    let base_col = glsl_op(&mut s, glsl, t_v3, GLSL_FMIX, &[c_teal, c_gold, irid3]);
+    let shade_lit = op2(&mut s, 133, t_f32, c_092, ndotl);
+    let shade_k = op2(&mut s, 129, t_f32, c_018, shade_lit);
+    let sph0 = op2(&mut s, 142, t_v3, base_col, shade_k);
+    let spec_scaled = op2(&mut s, 142, t_v3, c_spec_col, spec);
+    let sph1 = op2(&mut s, 129, t_v3, sph0, spec_scaled);
+    let rim_scaled = op2(&mut s, 142, t_v3, c_rim_col, rim);
+    let sph_col = op2(&mut s, 129, t_v3, sph1, rim_scaled);
+
+    // Outer halo when outside sphere
+    let d_xy = s.id();
+    s.emit(80, &[t_v2, d_xy, dx, dy]);
+    let dist = glsl_op(&mut s, glsl, t_f32, GLSL_LENGTH, &[d_xy]);
+    let halo_sub = op2(&mut s, 131, t_f32, dist, c_rad);
+    let halo_d = glsl_op(&mut s, glsl, t_f32, GLSL_FMAX, &[halo_sub, c_0]);
+    let halo_neg = op2(&mut s, 133, t_f32, halo_d, c_neg65);
+    let halo_k = glsl_op(&mut s, glsl, t_f32, GLSL_EXP, &[halo_neg]);
+    let halo_scaled = op2(&mut s, 142, t_v3, c_halo_col, halo_k);
+    let bg_plus_halo = op2(&mut s, 129, t_v3, bg_col, halo_scaled);
+
+    let in_sph = op2(&mut s, 184, t_bool, r2, c_rad2);
+    let in_sph3 = s.id();
+    s.emit(80, &[t_v3bool, in_sph3, in_sph, in_sph, in_sph]);
+    let linear_raw = s.id();
+    s.emit(169, &[t_v3, linear_raw, in_sph3, sph_col, bg_plus_halo]);
+
+    let linear_clamped = glsl_op(
+        &mut s,
+        glsl,
+        t_v3,
+        GLSL_FCLAMP,
+        &[linear_raw, c_v3_zero, c_v3_one],
+    );
+    let safe_lin = glsl_op(&mut s, glsl, t_v3, GLSL_FMAX, &[linear_clamped, c_v3_eps]);
+    let gamma_col = glsl_op(&mut s, glsl, t_v3, GLSL_POW, &[safe_lin, c_v3_inv22]);
+
+    let is_srgb_b = op2(&mut s, 182, t_bool, is_srgb, c_half);
+    let is_srgb_b3 = s.id();
+    s.emit(80, &[t_v3bool, is_srgb_b3, is_srgb_b, is_srgb_b, is_srgb_b]);
+    let final_rgb = s.id();
+    s.emit(
+        169,
+        &[t_v3, final_rgb, is_srgb_b3, linear_clamped, gamma_col],
+    );
+
+    let rx = s.id();
+    let ry = s.id();
+    let rz = s.id();
+    let out4 = s.id();
+    s.emit(81, &[t_f32, rx, final_rgb, 0]);
+    s.emit(81, &[t_f32, ry, final_rgb, 1]);
+    s.emit(81, &[t_f32, rz, final_rgb, 2]);
+    s.emit(80, &[t_v4, out4, rx, ry, rz, c_1]);
+    s.emit(62, &[out_col_var, out4]);
+    s.emit(253, &[]);
+    s.emit(56, &[]);
+    s.finish()
+}
+
+struct DemoPipeline {
+    layout: VkPipelineLayout,
+    pipeline: VkPipeline,
+    format: u32,
+}
+
+impl DemoPipeline {
+    fn create(vk_dev: &VulkanDevice, format: u32) -> Result<Self, AlError> {
+        let dfns = vk_dev.device_fns();
+        let dev = vk_dev.vk_device();
+        let vs_mod: VkShaderModule =
+            unsafe { create_shader_mod(vk_dev, &build_swapchain_demo_vert_spv()) }?;
+        let fs_mod: VkShaderModule =
+            unsafe { create_shader_mod(vk_dev, &build_swapchain_demo_frag_spv()) }?;
+
+        let pc_range = VkPushConstantRange {
+            stage_flags: VK_SHADER_STAGE_FRAGMENT_BIT,
+            offset: 0,
+            size: size_of::<SwapchainPushConstants>() as u32,
+        };
+        let layout_info = VkPipelineLayoutCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO_VAL,
+            p_next: ptr::null(),
+            flags: 0,
+            set_layout_count: 0,
+            p_set_layouts: ptr::null(),
+            push_constant_range_count: 1,
+            p_push_constant_ranges: (&raw const pc_range).cast(),
+        };
+        let mut layout: VkPipelineLayout = VK_NULL_HANDLE;
+        let res =
+            unsafe { (dfns.create_pipeline_layout)(dev, &layout_info, ptr::null(), &mut layout) };
+        if res != VK_SUCCESS {
+            unsafe {
+                (dfns.destroy_shader_module)(dev, vs_mod, ptr::null());
+                (dfns.destroy_shader_module)(dev, fs_mod, ptr::null());
+            }
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::wsi_presenter",
+                format!("vkCreatePipelineLayout failed: {res}"),
+            ));
+        }
+
+        let stages = [
+            VkPipelineShaderStageCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL,
+                p_next: ptr::null(),
+                flags: 0,
+                stage: VK_SHADER_STAGE_VERTEX_BIT,
+                module: vs_mod,
+                p_name: c"main".as_ptr().cast(),
+                p_specialization_info: ptr::null(),
+            },
+            VkPipelineShaderStageCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL,
+                p_next: ptr::null(),
+                flags: 0,
+                stage: VK_SHADER_STAGE_FRAGMENT_BIT,
+                module: fs_mod,
+                p_name: c"main".as_ptr().cast(),
+                p_specialization_info: ptr::null(),
+            },
+        ];
+        let vert_in = VkPipelineVertexInputStateCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO_VAL,
+            p_next: ptr::null(),
+            flags: 0,
+            vertex_binding_description_count: 0,
+            p_vertex_binding_descriptions: ptr::null(),
+            vertex_attribute_description_count: 0,
+            p_vertex_attribute_descriptions: ptr::null(),
+        };
+        let ia = VkPipelineInputAssemblyStateCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO_VAL,
+            p_next: ptr::null(),
+            flags: 0,
+            topology: VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+            primitive_restart_enable: VK_FALSE,
+        };
+        let vp_state = VkPipelineViewportStateCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO_VAL,
+            p_next: ptr::null(),
+            flags: 0,
+            viewport_count: 1,
+            p_viewports: ptr::null(),
+            scissor_count: 1,
+            p_scissors: ptr::null(),
+        };
+        let rast = VkPipelineRasterizationStateCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO_VAL,
+            p_next: ptr::null(),
+            flags: 0,
+            depth_clamp_enable: VK_FALSE,
+            rasterizer_discard_enable: VK_FALSE,
+            polygon_mode: VK_POLYGON_MODE_FILL,
+            cull_mode: VK_CULL_MODE_NONE,
+            front_face: VK_FRONT_FACE_COUNTER_CLOCKWISE,
+            depth_bias_enable: VK_FALSE,
+            depth_bias_constant_factor: 0.0,
+            depth_bias_clamp: 0.0,
+            depth_bias_slope_factor: 0.0,
+            line_width: 1.0,
+        };
+        let ms = VkPipelineMultisampleStateCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO_VAL,
+            p_next: ptr::null(),
+            flags: 0,
+            rasterization_samples: VK_SAMPLE_COUNT_1_BIT,
+            sample_shading_enable: VK_FALSE,
+            min_sample_shading: 1.0,
+            p_sample_mask: ptr::null(),
+            alpha_to_coverage_enable: VK_FALSE,
+            alpha_to_one_enable: VK_FALSE,
+        };
+        let ds = VkPipelineDepthStencilStateCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO_VAL,
+            p_next: ptr::null(),
+            flags: 0,
+            depth_test_enable: VK_FALSE,
+            depth_write_enable: VK_FALSE,
+            depth_compare_op: VK_COMPARE_OP_LESS,
+            depth_bounds_test_enable: VK_FALSE,
+            stencil_test_enable: VK_FALSE,
+            front: VkStencilOpState::default(),
+            back: VkStencilOpState::default(),
+            min_depth_bounds: 0.0,
+            max_depth_bounds: 1.0,
+        };
+        let blend_att = VkPipelineColorBlendAttachmentState {
+            blend_enable: VK_FALSE,
+            src_color_blend_factor: 1,
+            dst_color_blend_factor: 0,
+            color_blend_op: 0,
+            src_alpha_blend_factor: 1,
+            dst_alpha_blend_factor: 0,
+            alpha_blend_op: 0,
+            color_write_mask: VK_COLOR_COMPONENT_ALL,
+        };
+        let blend = VkPipelineColorBlendStateCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO_VAL,
+            p_next: ptr::null(),
+            flags: 0,
+            logic_op_enable: VK_FALSE,
+            logic_op: 0,
+            attachment_count: 1,
+            p_attachments: &blend_att,
+            blend_constants: [0.0; 4],
+        };
+        let dyn_states = [VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR];
+        let dyn_info = VkPipelineDynamicStateCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO_VAL,
+            p_next: ptr::null(),
+            flags: 0,
+            dynamic_state_count: dyn_states.len() as u32,
+            p_dynamic_states: dyn_states.as_ptr(),
+        };
+        let ren_info = VkPipelineRenderingCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_VAL,
+            p_next: ptr::null(),
+            view_mask: 0,
+            color_attachment_count: 1,
+            p_color_attachment_formats: &format,
+            depth_attachment_format: 0,
+            stencil_attachment_format: 0,
+        };
+        let gp_info = VkGraphicsPipelineCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO_VAL,
+            p_next: (&raw const ren_info).cast(),
+            flags: 0,
+            stage_count: stages.len() as u32,
+            p_stages: stages.as_ptr(),
+            p_vertex_input_state: &vert_in,
+            p_input_assembly_state: &ia,
+            p_tessellation_state: ptr::null(),
+            p_viewport_state: &vp_state,
+            p_rasterization_state: &rast,
+            p_multisample_state: &ms,
+            p_depth_stencil_state: (&raw const ds).cast(),
+            p_color_blend_state: &blend,
+            p_dynamic_state: &dyn_info,
+            layout,
+            render_pass: 0,
+            subpass: 0,
+            base_pipeline_handle: VK_NULL_HANDLE,
+            base_pipeline_index: -1,
+        };
+
+        let mut pipeline: VkPipeline = VK_NULL_HANDLE;
+        let res = unsafe {
+            (dfns.create_graphics_pipelines)(dev, 0, 1, &gp_info, ptr::null(), &mut pipeline)
+        };
+        unsafe {
+            (dfns.destroy_shader_module)(dev, vs_mod, ptr::null());
+            (dfns.destroy_shader_module)(dev, fs_mod, ptr::null());
+        }
+        if res != VK_SUCCESS {
+            unsafe { (dfns.destroy_pipeline_layout)(dev, layout, ptr::null()) };
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::wsi_presenter",
+                format!("vkCreateGraphicsPipelines failed: {res}"),
+            ));
+        }
+
+        Ok(Self {
+            layout,
+            pipeline,
+            format,
+        })
+    }
+
+    fn destroy(self, vk_dev: &VulkanDevice) {
+        let dfns = vk_dev.device_fns();
+        let dev = vk_dev.vk_device();
+        unsafe {
+            if self.pipeline != VK_NULL_HANDLE {
+                (dfns.destroy_pipeline)(dev, self.pipeline, ptr::null());
+            }
+            if self.layout != VK_NULL_HANDLE {
+                (dfns.destroy_pipeline_layout)(dev, self.layout, ptr::null());
+            }
+        }
+    }
+}
+
+struct FrameSyncSlot {
+    cmd: VkCommandBuffer,
+    image_available: VkSemaphore,
+    in_flight: VkFence,
+}
+
+struct ActiveSwapchain {
+    handle: VkSwapchainKHR,
+    format: u32,
+    color_space: u32,
+    present_mode: PresentMode,
+    extent: (u32, u32),
+    supports_transfer_src: bool,
+    images: Vec<VkImage>,
+    views: Vec<VkImageView>,
+    render_finished: Vec<VkSemaphore>,
+}
+
+fn format_is_srgb(format: u32) -> bool {
+    matches!(format, VK_FORMAT_B8G8R8A8_SRGB | VK_FORMAT_R8G8B8A8_SRGB)
+}
+
+fn format_is_bgra(format: u32) -> bool {
+    matches!(format, VK_FORMAT_B8G8R8A8_UNORM | VK_FORMAT_B8G8R8A8_SRGB)
+}
+
+fn choose_surface_format(formats: &[VkSurfaceFormatKHR]) -> VkSurfaceFormatKHR {
+    for &pref in &[
+        VK_FORMAT_B8G8R8A8_UNORM,
+        VK_FORMAT_R8G8B8A8_UNORM,
+        VK_FORMAT_B8G8R8A8_SRGB,
+        VK_FORMAT_R8G8B8A8_SRGB,
+    ] {
+        if let Some(found) = formats
+            .iter()
+            .copied()
+            .find(|f| f.format == pref && f.color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
+        {
+            return found;
+        }
+    }
+    formats.first().copied().unwrap_or(VkSurfaceFormatKHR {
+        format: VK_FORMAT_B8G8R8A8_UNORM,
+        color_space: VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+    })
+}
+
+fn choose_present_mode(available: &[u32], preferred: PresentMode) -> PresentMode {
+    let has = |pm: PresentMode| available.contains(&pm.vk_present_mode());
+    if has(preferred) {
+        return preferred;
+    }
+    if preferred == PresentMode::ImmediateAllowTearing && has(PresentMode::Mailbox) {
+        return PresentMode::Mailbox;
+    }
+    if preferred != PresentMode::Fifo && has(PresentMode::Mailbox) {
+        return PresentMode::Mailbox;
+    }
+    PresentMode::Fifo
+}
+
+fn create_swapchain_image_view(
+    vk_dev: &VulkanDevice,
+    image: VkImage,
+    format: u32,
+) -> Result<VkImageView, AlError> {
+    let info = VkImageViewCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        p_next: ptr::null(),
+        flags: 0,
+        image,
+        view_type: VK_IMAGE_VIEW_TYPE_2D,
+        format,
+        components: [0, 0, 0, 0],
+        subresource_range: VkImageSubresourceRange {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+    };
+    let mut view: VkImageView = VK_NULL_HANDLE;
+    let res = unsafe {
+        (vk_dev.device_fns().create_image_view)(vk_dev.vk_device(), &info, ptr::null(), &mut view)
+    };
+    if res != VK_SUCCESS {
+        return Err(AlError::new(
+            ErrorKind::BackendFailure,
+            "rhi::wsi_presenter",
+            format!("vkCreateImageView failed: {res}"),
+        ));
+    }
+    Ok(view)
+}
+
+fn create_semaphore(vk_dev: &VulkanDevice) -> Result<VkSemaphore, AlError> {
+    let info = VkSemaphoreCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+        p_next: ptr::null(),
+        flags: 0,
+    };
+    let mut sem: VkSemaphore = VK_NULL_HANDLE;
+    let res = unsafe {
+        (vk_dev.device_fns().create_semaphore)(vk_dev.vk_device(), &info, ptr::null(), &mut sem)
+    };
+    if res != VK_SUCCESS {
+        return Err(AlError::new(
+            ErrorKind::BackendFailure,
+            "rhi::wsi_presenter",
+            format!("vkCreateSemaphore failed: {res}"),
+        ));
+    }
+    Ok(sem)
+}
+
+fn create_fence(vk_dev: &VulkanDevice, signaled: bool) -> Result<VkFence, AlError> {
+    let info = VkFenceCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+        p_next: ptr::null(),
+        flags: if signaled {
+            VK_FENCE_CREATE_SIGNALED_BIT
+        } else {
+            0
+        },
+    };
+    let mut fence: VkFence = VK_NULL_HANDLE;
+    let res = unsafe {
+        (vk_dev.device_fns().create_fence)(vk_dev.vk_device(), &info, ptr::null(), &mut fence)
+    };
+    if res != VK_SUCCESS {
+        return Err(AlError::new(
+            ErrorKind::BackendFailure,
+            "rhi::wsi_presenter",
+            format!("vkCreateFence failed: {res}"),
+        ));
+    }
+    Ok(fence)
+}
+
+fn destroy_active_swapchain_views_and_sems(vk_dev: &VulkanDevice, sc: &mut ActiveSwapchain) {
+    let dfns = vk_dev.device_fns();
+    let dev = vk_dev.vk_device();
+    for view in sc.views.drain(..) {
+        if view != VK_NULL_HANDLE {
+            unsafe { (dfns.destroy_image_view)(dev, view, ptr::null()) };
+        }
+    }
+    for sem in sc.render_finished.drain(..) {
+        if sem != VK_NULL_HANDLE {
+            unsafe { (dfns.destroy_semaphore)(dev, sem, ptr::null()) };
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_or_recreate_swapchain(
+    vk_dev: &VulkanDevice,
+    surface_fns: &WsiSurfaceFns,
+    sc_fns: &SwapchainFns,
+    surface: VkSurfaceKHR,
+    desired_w: u32,
+    desired_h: u32,
+    preferred_mode: PresentMode,
+    mut old: Option<ActiveSwapchain>,
+) -> Result<ActiveSwapchain, AlError> {
+    unsafe {
+        let _ = (vk_dev.device_fns().device_wait_idle)(vk_dev.vk_device());
+    }
+    if let Some(ref mut prev) = old {
+        destroy_active_swapchain_views_and_sems(vk_dev, prev);
+    }
+
+    let mut caps = VkSurfaceCapabilitiesKHR::default();
+    let res =
+        unsafe { (surface_fns.get_surface_caps)(vk_dev.vk_physical_device(), surface, &mut caps) };
+    if res != VK_SUCCESS {
+        return Err(AlError::new(
+            ErrorKind::BackendFailure,
+            "rhi::wsi_presenter",
+            format!("vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed: {res}"),
+        ));
+    }
+
+    let extent_w = if caps.current_extent.width != u32::MAX {
+        caps.current_extent.width.max(1)
+    } else {
+        desired_w.clamp(
+            caps.min_image_extent.width.max(1),
+            caps.max_image_extent.width.max(1),
+        )
+    };
+    let extent_h = if caps.current_extent.height != u32::MAX {
+        caps.current_extent.height.max(1)
+    } else {
+        desired_h.clamp(
+            caps.min_image_extent.height.max(1),
+            caps.max_image_extent.height.max(1),
+        )
+    };
+
+    let mut fmt_count = 0u32;
+    let _ = unsafe {
+        (surface_fns.get_surface_formats)(
+            vk_dev.vk_physical_device(),
+            surface,
+            &mut fmt_count,
+            ptr::null_mut(),
+        )
+    };
+    let mut formats = vec![VkSurfaceFormatKHR::default(); fmt_count as usize];
+    if fmt_count > 0 {
+        let _ = unsafe {
+            (surface_fns.get_surface_formats)(
+                vk_dev.vk_physical_device(),
+                surface,
+                &mut fmt_count,
+                formats.as_mut_ptr(),
+            )
+        };
+    }
+    let chosen_fmt = choose_surface_format(&formats);
+
+    let mut pm_count = 0u32;
+    let _ = unsafe {
+        (surface_fns.get_surface_present_modes)(
+            vk_dev.vk_physical_device(),
+            surface,
+            &mut pm_count,
+            ptr::null_mut(),
+        )
+    };
+    let mut pms = vec![0u32; pm_count as usize];
+    if pm_count > 0 {
+        let _ = unsafe {
+            (surface_fns.get_surface_present_modes)(
+                vk_dev.vk_physical_device(),
+                surface,
+                &mut pm_count,
+                pms.as_mut_ptr(),
+            )
+        };
+    }
+    let present_mode = choose_present_mode(&pms, preferred_mode);
+
+    let mut min_images = caps.min_image_count.max(SWAPCHAIN_FRAMES_IN_FLIGHT as u32);
+    if caps.max_image_count > 0 {
+        min_images = min_images.min(caps.max_image_count);
+    }
+
+    let supports_transfer_src = (caps.supported_usage_flags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
+    let image_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+        | if supports_transfer_src {
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+        } else {
+            0
+        };
+    let composite_alpha =
+        if (caps.supported_composite_alpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) != 0 {
+            VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
+        } else {
+            1u32 << caps.supported_composite_alpha.trailing_zeros().min(3)
+        };
+
+    let old_handle = old.as_ref().map_or(VK_NULL_HANDLE, |o| o.handle);
+    let create_info = VkSwapchainCreateInfoKHR {
+        s_type: VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+        p_next: ptr::null(),
+        flags: 0,
+        surface,
+        min_image_count: min_images,
+        image_format: chosen_fmt.format,
+        image_color_space: chosen_fmt.color_space,
+        image_extent: VkExtent2D {
+            width: extent_w,
+            height: extent_h,
+        },
+        image_array_layers: 1,
+        image_usage,
+        image_sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+        queue_family_index_count: 0,
+        p_queue_family_indices: ptr::null(),
+        pre_transform: caps.current_transform,
+        composite_alpha,
+        present_mode: present_mode.vk_present_mode(),
+        clipped: VK_TRUE,
+        old_swapchain: old_handle,
+    };
+
+    let mut new_handle: VkSwapchainKHR = VK_NULL_HANDLE;
+    let res = unsafe {
+        (sc_fns.create_swapchain)(
+            vk_dev.vk_device(),
+            &create_info,
+            ptr::null(),
+            &mut new_handle,
+        )
+    };
+    if let Some(prev) = old {
+        if prev.handle != VK_NULL_HANDLE {
+            unsafe { (sc_fns.destroy_swapchain)(vk_dev.vk_device(), prev.handle, ptr::null()) };
+        }
+    }
+    if res != VK_SUCCESS || new_handle == VK_NULL_HANDLE {
+        return Err(AlError::new(
+            ErrorKind::BackendFailure,
+            "rhi::wsi_presenter",
+            format!("vkCreateSwapchainKHR failed: {res}"),
+        ));
+    }
+
+    let mut img_count = 0u32;
+    let res = unsafe {
+        (sc_fns.get_swapchain_images)(
+            vk_dev.vk_device(),
+            new_handle,
+            &mut img_count,
+            ptr::null_mut(),
+        )
+    };
+    if res != VK_SUCCESS || img_count == 0 {
+        unsafe { (sc_fns.destroy_swapchain)(vk_dev.vk_device(), new_handle, ptr::null()) };
+        return Err(AlError::new(
+            ErrorKind::BackendFailure,
+            "rhi::wsi_presenter",
+            format!("vkGetSwapchainImagesKHR(count) failed: {res}"),
+        ));
+    }
+    let mut images = vec![VK_NULL_HANDLE; img_count as usize];
+    let res = unsafe {
+        (sc_fns.get_swapchain_images)(
+            vk_dev.vk_device(),
+            new_handle,
+            &mut img_count,
+            images.as_mut_ptr(),
+        )
+    };
+    if res != VK_SUCCESS {
+        unsafe { (sc_fns.destroy_swapchain)(vk_dev.vk_device(), new_handle, ptr::null()) };
+        return Err(AlError::new(
+            ErrorKind::BackendFailure,
+            "rhi::wsi_presenter",
+            format!("vkGetSwapchainImagesKHR(list) failed: {res}"),
+        ));
+    }
+
+    let mut views = Vec::with_capacity(images.len());
+    let mut render_finished = Vec::with_capacity(images.len());
+    for &img in &images {
+        views.push(create_swapchain_image_view(vk_dev, img, chosen_fmt.format)?);
+        render_finished.push(create_semaphore(vk_dev)?);
+    }
+
+    Ok(ActiveSwapchain {
+        handle: new_handle,
+        format: chosen_fmt.format,
+        color_space: chosen_fmt.color_space,
+        present_mode,
+        extent: (extent_w, extent_h),
+        supports_transfer_src,
+        images,
+        views,
+        render_finished,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_swapchain_render_commands(
+    vk_dev: &VulkanDevice,
+    cmd: VkCommandBuffer,
+    image: VkImage,
+    view: VkImageView,
+    extent: (u32, u32),
+    pipeline: &DemoPipeline,
+    push: SwapchainPushConstants,
+    copy_dst_buffer: Option<VkBuffer>,
+    final_layout: u32,
+) -> Result<(), AlError> {
+    let dfns = vk_dev.device_fns();
+    unsafe {
+        let res = (dfns.reset_command_buffer)(cmd, 0);
+        if res != VK_SUCCESS {
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::wsi_presenter",
+                format!("vkResetCommandBuffer failed: {res}"),
+            ));
+        }
+    }
+    let begin_info = VkCommandBufferBeginInfo {
+        s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        p_next: ptr::null(),
+        flags: 0,
+        p_inheritance_info: ptr::null(),
+    };
+    let res = unsafe { (dfns.begin_command_buffer)(cmd, &begin_info) };
+    if res != VK_SUCCESS {
+        return Err(AlError::new(
+            ErrorKind::BackendFailure,
+            "rhi::wsi_presenter",
+            format!("vkBeginCommandBuffer failed: {res}"),
+        ));
+    }
+
+    let range = VkImageSubresourceRange {
+        aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+
+    let to_color = VkImageMemoryBarrier {
+        s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        p_next: ptr::null(),
+        src_access_mask: 0,
+        dst_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        old_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+        new_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        image,
+        subresource_range: range,
+    };
+    unsafe {
+        (dfns.cmd_pipeline_barrier)(
+            cmd,
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            0,
+            0,
+            ptr::null(),
+            0,
+            ptr::null(),
+            1,
+            &to_color,
+        );
+    }
+
+    let color_att = VkRenderingAttachmentInfo {
+        s_type: VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_VAL,
+        p_next: ptr::null(),
+        image_view: view,
+        image_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        resolve_mode: 0,
+        resolve_image_view: VK_NULL_HANDLE,
+        resolve_image_layout: 0,
+        load_op: VK_ATTACHMENT_LOAD_OP_CLEAR,
+        store_op: VK_ATTACHMENT_STORE_OP_STORE,
+        clear_value: VkClearValue {
+            color: VkClearColorValue {
+                float32: [0.02, 0.05, 0.12, 1.0],
+            },
+        },
+    };
+    let render_info = VkRenderingInfo {
+        s_type: VK_STRUCTURE_TYPE_RENDERING_INFO_VAL,
+        p_next: ptr::null(),
+        flags: 0,
+        render_area: VkRect2D {
+            offset: [0, 0],
+            extent: [extent.0, extent.1],
+        },
+        layer_count: 1,
+        view_mask: 0,
+        color_attachment_count: 1,
+        p_color_attachments: &color_att,
+        p_depth_attachment: ptr::null(),
+        p_stencil_attachment: ptr::null(),
+    };
+
+    let viewport = VkViewport {
+        x: 0.0,
+        y: 0.0,
+        width: extent.0 as f32,
+        height: extent.1 as f32,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    };
+    let scissor = VkRect2D {
+        offset: [0, 0],
+        extent: [extent.0, extent.1],
+    };
+
+    unsafe {
+        (dfns.cmd_begin_rendering)(cmd, &render_info);
+        (dfns.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.pipeline);
+        (dfns.cmd_set_viewport)(cmd, 0, 1, &viewport);
+        (dfns.cmd_set_scissor)(cmd, 0, 1, &scissor);
+        (dfns.cmd_push_constants)(
+            cmd,
+            pipeline.layout,
+            VK_SHADER_STAGE_FRAGMENT_BIT,
+            0,
+            size_of::<SwapchainPushConstants>() as u32,
+            (&raw const push).cast(),
+        );
+        (dfns.cmd_draw)(cmd, 3, 1, 0, 0);
+        (dfns.cmd_end_rendering)(cmd);
+    }
+
+    if let Some(dst_buf) = copy_dst_buffer {
+        let to_src = VkImageMemoryBarrier {
+            s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            p_next: ptr::null(),
+            src_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            dst_access_mask: VK_ACCESS_TRANSFER_READ_BIT,
+            old_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            new_layout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+            dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+            image,
+            subresource_range: range,
+        };
+        unsafe {
+            (dfns.cmd_pipeline_barrier)(
+                cmd,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                1,
+                &to_src,
+            );
+        }
+        let region = VkBufferImageCopy {
+            buffer_offset: 0,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+            image_subresource: VkImageSubresourceLayers {
+                aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            image_offset: [0, 0, 0],
+            image_extent: [extent.0, extent.1, 1],
+        };
+        unsafe {
+            (dfns.cmd_copy_image_to_buffer)(
+                cmd,
+                image,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                dst_buf,
+                1,
+                &region,
+            );
+        }
+        let to_final = VkImageMemoryBarrier {
+            s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            p_next: ptr::null(),
+            src_access_mask: VK_ACCESS_TRANSFER_READ_BIT,
+            dst_access_mask: VK_ACCESS_HOST_READ_BIT,
+            old_layout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            new_layout: final_layout,
+            src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+            dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+            image,
+            subresource_range: range,
+        };
+        let dst_stage = if final_layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR {
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+        } else {
+            VK_PIPELINE_STAGE_HOST_BIT
+        };
+        unsafe {
+            (dfns.cmd_pipeline_barrier)(
+                cmd,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                dst_stage,
+                0,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                1,
+                &to_final,
+            );
+        }
+    } else {
+        let to_present = VkImageMemoryBarrier {
+            s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            p_next: ptr::null(),
+            src_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            dst_access_mask: 0,
+            old_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            new_layout: final_layout,
+            src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+            dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+            image,
+            subresource_range: range,
+        };
+        unsafe {
+            (dfns.cmd_pipeline_barrier)(
+                cmd,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                0,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                1,
+                &to_present,
+            );
+        }
+    }
+
+    let res = unsafe { (dfns.end_command_buffer)(cmd) };
+    if res != VK_SUCCESS {
+        return Err(AlError::new(
+            ErrorKind::BackendFailure,
+            "rhi::wsi_presenter",
+            format!("vkEndCommandBuffer failed: {res}"),
+        ));
+    }
+    Ok(())
+}
+
+fn convert_captured_to_rgba8(raw: &mut [u8], format: u32) {
+    if format_is_bgra(format) {
+        for px in raw.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+    }
+    if format_is_srgb(format) {
+        for px in raw.chunks_exact_mut(4) {
+            for c in &mut px[..3] {
+                let lin = f32::from(*c) / 255.0;
+                let srgb = lin.powf(1.0 / 2.2).clamp(0.0, 1.0);
+                *c = (srgb * 255.0).round() as u8;
+            }
+        }
+    }
+}
+
+fn render_offscreen_capture(
+    vk_dev: &VulkanDevice,
+    extent: (u32, u32),
+    push: SwapchainPushConstants,
+    pipeline: &DemoPipeline,
+) -> Result<(Vec<u8>, u32), AlError> {
+    let format = pipeline.format;
+    let byte_len = u64::from(extent.0) * u64::from(extent.1) * 4;
+    let (img, img_mem) = vk_dev.create_image_2d_with_format(
+        extent.0,
+        extent.1,
+        format,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+    )?;
+    let view = create_swapchain_image_view(vk_dev, img, format)?;
+    let (rb_buf, rb_mem) = vk_dev.create_buffer_with_memory(
+        byte_len,
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+            | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+            | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+    )?;
+
+    let res = (|| -> Result<Vec<u8>, AlError> {
+        let cmd = vk_dev.alloc_and_begin_cmd()?;
+        let _ = unsafe { (vk_dev.device_fns().end_command_buffer)(cmd) };
+        record_swapchain_render_commands(
+            vk_dev,
+            cmd,
+            img,
+            view,
+            extent,
+            pipeline,
+            push,
+            Some(rb_buf),
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        )?;
+        let fence = create_fence(vk_dev, false)?;
+        let submit = VkSubmitInfo {
+            s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            p_next: ptr::null(),
+            wait_semaphore_count: 0,
+            p_wait_semaphores: ptr::null(),
+            p_wait_dst_stage_mask: ptr::null(),
+            command_buffer_count: 1,
+            p_command_buffers: &cmd,
+            signal_semaphore_count: 0,
+            p_signal_semaphores: ptr::null(),
+        };
+        let sub_res = unsafe {
+            (vk_dev.device_fns().queue_submit)(vk_dev.graphics_queue(), 1, &submit, fence)
+        };
+        let wait_res = if sub_res == VK_SUCCESS {
+            unsafe {
+                (vk_dev.device_fns().wait_for_fences)(
+                    vk_dev.vk_device(),
+                    1,
+                    &fence,
+                    VK_TRUE,
+                    u64::MAX,
+                )
+            }
+        } else {
+            sub_res
+        };
+        unsafe {
+            (vk_dev.device_fns().destroy_fence)(vk_dev.vk_device(), fence, ptr::null());
+            (vk_dev.device_fns().free_command_buffers)(
+                vk_dev.vk_device(),
+                vk_dev.command_pool(),
+                1,
+                &cmd,
+            );
+        }
+        if wait_res != VK_SUCCESS {
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::wsi_presenter",
+                format!("offscreen capture submit/wait failed: {wait_res}"),
+            ));
+        }
+        let mut raw = unsafe { readback_host_vec(vk_dev, rb_mem, byte_len as usize) }?;
+        convert_captured_to_rgba8(&mut raw, format);
+        Ok(raw)
+    })();
+
+    unsafe {
+        (vk_dev.device_fns().destroy_image_view)(vk_dev.vk_device(), view, ptr::null());
+        (vk_dev.device_fns().destroy_image)(vk_dev.vk_device(), img, ptr::null());
+        (vk_dev.device_fns().free_memory)(vk_dev.vk_device(), img_mem, ptr::null());
+        (vk_dev.device_fns().destroy_buffer)(vk_dev.vk_device(), rb_buf, ptr::null());
+        (vk_dev.device_fns().free_memory)(vk_dev.vk_device(), rb_mem, ptr::null());
+    }
+
+    res.map(|b| (b, format))
+}
+
+fn summarize_gpu_us(samples_us: &[f64]) -> (f64, f64, f64) {
+    if samples_us.is_empty() {
+        return (0.0, 0.0, 0.0);
+    }
+    let mean = samples_us.iter().sum::<f64>() / (samples_us.len() as f64);
+    let mut sorted = samples_us.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let p50 = sorted[((sorted.len() - 1) as f64 * 0.50).round() as usize];
+    let p99 = sorted[((sorted.len() - 1) as f64 * 0.99).round() as usize];
+    (mean, p50, p99)
+}
+
+/// Runs the live native OS window & Vulkan `VK_KHR_swapchain` presenter loop (or clean
+/// headless fallback when no display server / WSI surface is available).
+pub fn run_swapchain_demo(
+    vk_dev: &VulkanDevice,
+    cfg: &SwapchainDemoConfig,
+    recorder: Option<&FlightRecorder>,
+) -> Result<SwapchainDemoReport, AlError> {
+    let adapter = vk_dev.adapter_info();
+    let profile = VendorDriverProfile::from_adapter(adapter.vendor_id, &adapter.device_name);
+    let initial_w = cfg.width.max(64);
+    let initial_h = cfg.height.max(64);
+
+    let mut native_win = if cfg.force_headless {
+        None
+    } else {
+        os_window::try_open_native_window(vk_dev, &cfg.title, initial_w, initial_h)?
+    };
+
+    let mut surface: VkSurfaceKHR = VK_NULL_HANDLE;
+    let mut surface_fns: Option<WsiSurfaceFns> = None;
+    let mut sc_fns: Option<SwapchainFns> = None;
+
+    if let Some(ref win) = native_win {
+        match win.create_vk_surface(vk_dev) {
+            Ok(surf) => {
+                let sfns = unsafe { WsiSurfaceFns::load(vk_dev) }?;
+                let mut supported: u32 = VK_FALSE;
+                let sup_res = unsafe {
+                    (sfns.get_surface_support)(
+                        vk_dev.vk_physical_device(),
+                        vk_dev.graphics_queue_family(),
+                        surf,
+                        &mut supported,
+                    )
+                };
+                if sup_res == VK_SUCCESS && supported == VK_TRUE {
+                    surface = surf;
+                    surface_fns = Some(sfns);
+                    sc_fns = Some(unsafe { SwapchainFns::load(vk_dev) }?);
+                } else {
+                    unsafe { (sfns.destroy_surface)(vk_dev.vk_instance(), surf, ptr::null()) };
+                    native_win = None;
+                }
+            }
+            Err(_) => {
+                native_win = None;
+            }
+        }
+    }
+
+    let wsi_platform = native_win
+        .as_ref()
+        .map_or(WsiPlatform::Headless, |w| w.platform());
+    let is_headless_fallback = native_win.is_none();
+
+    let mut pacer = cfg
+        .target_fps
+        .filter(|&fps| fps > 0)
+        .map(|fps| FramePacer::new(FramePaceTarget::CustomFps(fps)));
+
+    if is_headless_fallback {
+        return run_headless_swapchain_fallback(vk_dev, cfg, profile, pacer.as_mut(), recorder);
+    }
+
+    let win = native_win.as_mut().expect("window present");
+    let sfns = surface_fns.as_ref().expect("surface fns present");
+    let sc_api = sc_fns.as_ref().expect("swapchain fns present");
+
+    let (init_cw, init_ch) = win.client_extent();
+    let mut wsi_ctrl =
+        WsiSurfaceController::new(wsi_platform, profile, init_cw.max(1), init_ch.max(1), 1000)?;
+    let mut bridge = SwapchainBridge::new(
+        SwapchainConfig {
+            width: init_cw.max(1),
+            height: init_ch.max(1),
+            image_count: SWAPCHAIN_FRAMES_IN_FLIGHT as u32,
+            preferred_format: SwapchainColorFormat::SdrSrgb,
+            preferred_present_mode: cfg.preferred_present_mode,
+            hdr_max_luminance_nits: 1000.0,
+        },
+        SwapchainCapabilities {
+            supported_formats: vec![SwapchainColorFormat::SdrSrgb],
+            supported_present_modes: vec![
+                PresentMode::Fifo,
+                PresentMode::Mailbox,
+                PresentMode::ImmediateAllowTearing,
+            ],
+            dxgi_allow_tearing: false,
+            vk_khr_surface: true,
+            vk_khr_swapchain: true,
+            vk_ext_swapchain_colorspace: false,
+            vk_ext_hdr_metadata: false,
+        },
+        recorder,
+    )?;
+
+    let mut active_sc_slot = Some(create_or_recreate_swapchain(
+        vk_dev,
+        sfns,
+        sc_api,
+        surface,
+        init_cw.max(1),
+        init_ch.max(1),
+        cfg.preferred_present_mode,
+        None,
+    )?);
+    let mut pipeline_slot = Some(DemoPipeline::create(
+        vk_dev,
+        active_sc_slot.as_ref().expect("active swapchain").format,
+    )?);
+
+    let mut cmd_bufs = [ptr::null_mut(); SWAPCHAIN_FRAMES_IN_FLIGHT];
+    let alloc_info = VkCommandBufferAllocateInfo {
+        s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        p_next: ptr::null(),
+        command_pool: vk_dev.command_pool(),
+        level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        command_buffer_count: SWAPCHAIN_FRAMES_IN_FLIGHT as u32,
+    };
+    let alloc_res = unsafe {
+        (vk_dev.device_fns().allocate_command_buffers)(
+            vk_dev.vk_device(),
+            &alloc_info,
+            cmd_bufs.as_mut_ptr(),
+        )
+    };
+    if alloc_res != VK_SUCCESS {
+        if let Some(p) = pipeline_slot.take() {
+            p.destroy(vk_dev);
+        }
+        if let Some(mut sc) = active_sc_slot.take() {
+            destroy_active_swapchain_views_and_sems(vk_dev, &mut sc);
+            unsafe {
+                (sc_api.destroy_swapchain)(vk_dev.vk_device(), sc.handle, ptr::null());
+            }
+        }
+        unsafe {
+            (sfns.destroy_surface)(vk_dev.vk_instance(), surface, ptr::null());
+        }
+        return Err(AlError::new(
+            ErrorKind::BackendFailure,
+            "rhi::wsi_presenter",
+            format!("vkAllocateCommandBuffers failed: {alloc_res}"),
+        ));
+    }
+
+    let mut slots: Vec<FrameSyncSlot> = Vec::with_capacity(SWAPCHAIN_FRAMES_IN_FLIGHT);
+    for cmd in cmd_bufs {
+        slots.push(FrameSyncSlot {
+            cmd,
+            image_available: create_semaphore(vk_dev)?,
+            in_flight: create_fence(vk_dev, true)?,
+        });
+    }
+
+    let mut frames_presented = 0u64;
+    let mut resize_events_observed = 0u64;
+    let mut swapchain_recreate_count = 0u64;
+    let mut out_of_date_or_suboptimal_count = 0u64;
+    let mut gpu_samples_us = Vec::new();
+    let mut slot_idx = 0usize;
+    let mut next_resize_idx = 0usize;
+    let mut captured_rgba8: Option<(Vec<u8>, u32, u32, u32)> = None;
+    let mut pending_recreate = false;
+    let start_time = Instant::now();
+    if let Some(ref mut p) = pacer {
+        p.reset();
+    }
+
+    let loop_res: Result<(), AlError> = (|| {
+        loop {
+            if let Some(limit) = cfg.demo_frames {
+                if frames_presented >= limit {
+                    break;
+                }
+            }
+
+            if next_resize_idx < cfg.simulated_resize_sequence.len() {
+                let (at_frame, rw, rh) = cfg.simulated_resize_sequence[next_resize_idx];
+                if frames_presented == at_frame {
+                    win.request_resize(rw, rh);
+                    next_resize_idx += 1;
+                }
+            }
+
+            let ev = win.poll_events();
+            if ev.should_close {
+                break;
+            }
+            if let Some((rw, rh)) = ev.resized_to {
+                resize_events_observed += 1;
+                let _ = wsi_ctrl.queue_resize(rw, rh, 1000);
+                pending_recreate = true;
+            }
+            if ev.minimized {
+                let _ = wsi_ctrl.flush_resize_and_present_status(
+                    SurfacePresentStatus::Ok,
+                    &mut bridge,
+                    Ok,
+                    recorder,
+                )?;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            }
+
+            if pending_recreate {
+                let (cw, ch) = win.client_extent();
+                if cw > 0 && ch > 0 {
+                    let act = wsi_ctrl.flush_resize_and_present_status(
+                        SurfacePresentStatus::OutOfDate,
+                        &mut bridge,
+                        Ok,
+                        recorder,
+                    )?;
+                    if act != WsiResizeAction::MinimizedZeroExtent {
+                        let prev = active_sc_slot.take();
+                        let next_sc = create_or_recreate_swapchain(
+                            vk_dev,
+                            sfns,
+                            sc_api,
+                            surface,
+                            cw,
+                            ch,
+                            cfg.preferred_present_mode,
+                            prev,
+                        )?;
+                        let next_fmt = next_sc.format;
+                        active_sc_slot = Some(next_sc);
+                        let cur_fmt = pipeline_slot.as_ref().map(|p| p.format);
+                        if cur_fmt != Some(next_fmt) {
+                            if let Some(old_p) = pipeline_slot.take() {
+                                old_p.destroy(vk_dev);
+                            }
+                            pipeline_slot = Some(DemoPipeline::create(vk_dev, next_fmt)?);
+                        }
+                        swapchain_recreate_count += 1;
+                    }
+                    pending_recreate = false;
+                } else {
+                    continue;
+                }
+            }
+
+            let active_sc = active_sc_slot.as_ref().expect("active swapchain");
+            let pipeline = pipeline_slot.as_ref().expect("active pipeline");
+            let slot = &slots[slot_idx];
+            let dfns = vk_dev.device_fns();
+            let dev = vk_dev.vk_device();
+            unsafe {
+                let wres = (dfns.wait_for_fences)(dev, 1, &slot.in_flight, VK_TRUE, u64::MAX);
+                if wres != VK_SUCCESS {
+                    return Err(AlError::new(
+                        ErrorKind::BackendFailure,
+                        "rhi::wsi_presenter",
+                        format!("vkWaitForFences failed: {wres}"),
+                    ));
+                }
+            }
+
+            let mut image_index = 0u32;
+            let acq_res = unsafe {
+                (sc_api.acquire_next_image)(
+                    dev,
+                    active_sc.handle,
+                    u64::MAX,
+                    slot.image_available,
+                    VK_NULL_HANDLE,
+                    &mut image_index,
+                )
+            };
+            if acq_res == VK_ERROR_OUT_OF_DATE_KHR {
+                out_of_date_or_suboptimal_count += 1;
+                pending_recreate = true;
+                continue;
+            }
+            if acq_res == VK_SUBOPTIMAL_KHR {
+                out_of_date_or_suboptimal_count += 1;
+                pending_recreate = true;
+            } else if acq_res == VK_ERROR_SURFACE_LOST_KHR {
+                let _ = wsi_ctrl.flush_resize_and_present_status(
+                    SurfacePresentStatus::SurfaceLost,
+                    &mut bridge,
+                    Ok,
+                    recorder,
+                )?;
+                break;
+            } else if acq_res != VK_SUCCESS {
+                return Err(AlError::new(
+                    ErrorKind::BackendFailure,
+                    "rhi::wsi_presenter",
+                    format!("vkAcquireNextImageKHR failed: {acq_res}"),
+                ));
+            }
+
+            unsafe {
+                let rres = (dfns.reset_fences)(dev, 1, &slot.in_flight);
+                if rres != VK_SUCCESS {
+                    return Err(AlError::new(
+                        ErrorKind::BackendFailure,
+                        "rhi::wsi_presenter",
+                        format!("vkResetFences failed: {rres}"),
+                    ));
+                }
+            }
+
+            let idx = image_index as usize;
+            let is_last_demo_frame = cfg
+                .demo_frames
+                .is_some_and(|limit| frames_presented + 1 == limit)
+                && cfg.capture_png_path.is_some();
+
+            let (cap_buf, cap_mem, cap_bytes) =
+                if is_last_demo_frame && active_sc.supports_transfer_src {
+                    let bytes = u64::from(active_sc.extent.0) * u64::from(active_sc.extent.1) * 4;
+                    let (b, m) = vk_dev.create_buffer_with_memory(
+                        bytes,
+                        VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                            | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+                            | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                    )?;
+                    (Some(b), Some(m), bytes as usize)
+                } else {
+                    (None, None, 0)
+                };
+
+            let push = SwapchainPushConstants {
+                time_sec: start_time.elapsed().as_secs_f32(),
+                aspect: (active_sc.extent.0 as f32) / (active_sc.extent.1.max(1) as f32),
+                is_srgb_swapchain: if format_is_srgb(active_sc.format) {
+                    1.0
+                } else {
+                    0.0
+                },
+                frame_norm: ((frames_presented % 60) as f32) / 60.0,
+            };
+
+            let submit_t0 = Instant::now();
+            record_swapchain_render_commands(
+                vk_dev,
+                slot.cmd,
+                active_sc.images[idx],
+                active_sc.views[idx],
+                active_sc.extent,
+                pipeline,
+                push,
+                cap_buf,
+                VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            )?;
+
+            let wait_stage: VkFlags = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            let render_finished_sem = active_sc.render_finished[idx];
+            let submit = VkSubmitInfo {
+                s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                p_next: ptr::null(),
+                wait_semaphore_count: 1,
+                p_wait_semaphores: &slot.image_available,
+                p_wait_dst_stage_mask: &wait_stage,
+                command_buffer_count: 1,
+                p_command_buffers: &slot.cmd,
+                signal_semaphore_count: 1,
+                p_signal_semaphores: &render_finished_sem,
+            };
+            let sub_res =
+                unsafe { (dfns.queue_submit)(vk_dev.graphics_queue(), 1, &submit, slot.in_flight) };
+            if sub_res != VK_SUCCESS {
+                if let (Some(b), Some(m)) = (cap_buf, cap_mem) {
+                    unsafe {
+                        (dfns.destroy_buffer)(dev, b, ptr::null());
+                        (dfns.free_memory)(dev, m, ptr::null());
+                    }
+                }
+                return Err(AlError::new(
+                    ErrorKind::BackendFailure,
+                    "rhi::wsi_presenter",
+                    format!("vkQueueSubmit failed: {sub_res}"),
+                ));
+            }
+
+            let present_info = VkPresentInfoKHR {
+                s_type: VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+                p_next: ptr::null(),
+                wait_semaphore_count: 1,
+                p_wait_semaphores: &render_finished_sem,
+                swapchain_count: 1,
+                p_swapchains: &active_sc.handle,
+                p_image_indices: &image_index,
+                p_results: ptr::null_mut(),
+            };
+            let pres_res =
+                unsafe { (sc_api.queue_present)(vk_dev.graphics_queue(), &present_info) };
+            gpu_samples_us.push(submit_t0.elapsed().as_secs_f64() * 1_000_000.0);
+
+            if let (Some(b), Some(m)) = (cap_buf, cap_mem) {
+                unsafe {
+                    let _ = (dfns.wait_for_fences)(dev, 1, &slot.in_flight, VK_TRUE, u64::MAX);
+                }
+                let mut raw = unsafe { readback_host_vec(vk_dev, m, cap_bytes) }?;
+                convert_captured_to_rgba8(&mut raw, active_sc.format);
+                captured_rgba8 = Some((
+                    raw,
+                    active_sc.extent.0,
+                    active_sc.extent.1,
+                    active_sc.format,
+                ));
+                unsafe {
+                    (dfns.destroy_buffer)(dev, b, ptr::null());
+                    (dfns.free_memory)(dev, m, ptr::null());
+                }
+            } else if is_last_demo_frame && cfg.capture_png_path.is_some() {
+                let (raw, fmt) =
+                    render_offscreen_capture(vk_dev, active_sc.extent, push, pipeline)?;
+                captured_rgba8 = Some((raw, active_sc.extent.0, active_sc.extent.1, fmt));
+            }
+
+            if pres_res == VK_ERROR_OUT_OF_DATE_KHR || pres_res == VK_SUBOPTIMAL_KHR {
+                out_of_date_or_suboptimal_count += 1;
+                pending_recreate = true;
+            } else if pres_res == VK_ERROR_SURFACE_LOST_KHR {
+                let _ = wsi_ctrl.flush_resize_and_present_status(
+                    SurfacePresentStatus::SurfaceLost,
+                    &mut bridge,
+                    Ok,
+                    recorder,
+                )?;
+                break;
+            } else if pres_res != VK_SUCCESS {
+                return Err(AlError::new(
+                    ErrorKind::BackendFailure,
+                    "rhi::wsi_presenter",
+                    format!("vkQueuePresentKHR failed: {pres_res}"),
+                ));
+            }
+
+            frames_presented += 1;
+            slot_idx = (slot_idx + 1) % SWAPCHAIN_FRAMES_IN_FLIGHT;
+            if let Some(ref mut p) = pacer {
+                let _ = p.pace_frame();
+                if cfg.pacer_warmup_frames > 0 && frames_presented == cfg.pacer_warmup_frames {
+                    p.reset();
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    // Clean Vulkan teardown order: device_wait_idle -> sync/views/swapchain -> pipeline -> surface -> window
+    let dfns = vk_dev.device_fns();
+    let dev = vk_dev.vk_device();
+    unsafe {
+        let _ = (dfns.device_wait_idle)(dev);
+    }
+    let (final_fmt, final_cs, final_pm, final_img_count, final_extent) =
+        if let Some(mut active_sc) = active_sc_slot.take() {
+            let meta = (
+                active_sc.format,
+                active_sc.color_space,
+                active_sc.present_mode,
+                active_sc.images.len(),
+                active_sc.extent,
+            );
+            destroy_active_swapchain_views_and_sems(vk_dev, &mut active_sc);
+            unsafe {
+                (sc_api.destroy_swapchain)(dev, active_sc.handle, ptr::null());
+            }
+            meta
+        } else {
+            (
+                VK_FORMAT_R8G8B8A8_UNORM,
+                VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+                cfg.preferred_present_mode,
+                0,
+                (0, 0),
+            )
+        };
+    if let Some(pipeline) = pipeline_slot.take() {
+        pipeline.destroy(vk_dev);
+    }
+    let cmds: Vec<VkCommandBuffer> = slots.iter().map(|s| s.cmd).collect();
+    unsafe {
+        (dfns.free_command_buffers)(dev, vk_dev.command_pool(), cmds.len() as u32, cmds.as_ptr());
+    }
+    for s in slots {
+        unsafe {
+            (dfns.destroy_semaphore)(dev, s.image_available, ptr::null());
+            (dfns.destroy_fence)(dev, s.in_flight, ptr::null());
+        }
+    }
+    unsafe {
+        (sfns.destroy_surface)(vk_dev.vk_instance(), surface, ptr::null());
+    }
+    drop(native_win);
+
+    loop_res?;
+
+    let capture = finalize_capture(cfg.capture_png_path.as_ref(), captured_rgba8)?;
+    let captured_png_sha256 = capture.sha256;
+    let captured_png_dimensions = capture.dimensions;
+    let captured_non_black_pixels = capture.non_black_pixels;
+    let pacer_stats = if let Some(ref p) = pacer {
+        if let Some(rec) = recorder {
+            Some(p.emit_telemetry(rec)?)
+        } else {
+            p.stats().ok()
+        }
+    } else {
+        None
+    };
+    let (gpu_frame_mean_us, gpu_frame_p50_us, gpu_frame_p99_us) = summarize_gpu_us(&gpu_samples_us);
+
+    if let Some(rec) = recorder {
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "wsi_platform".to_owned(),
+            TelemetryValue::Str(wsi_platform.as_str().to_owned()),
+        );
+        fields.insert(
+            "frames_presented".to_owned(),
+            TelemetryValue::U64(frames_presented),
+        );
+        fields.insert(
+            "swapchain_recreates".to_owned(),
+            TelemetryValue::U64(swapchain_recreate_count),
+        );
+        fields.insert(
+            "present_mode".to_owned(),
+            TelemetryValue::Str(final_pm.as_str().to_owned()),
+        );
+        rec.emit_event(
+            SubsystemDomain::Rhi,
+            "rhi.m8_swapchain_present",
+            None,
+            format!(
+                "SwapchainPresenter ({}) presented {} frames ({}x{}, mode={}, recreates={}, mean_gpu={:.1} us)",
+                wsi_platform.as_str(),
+                frames_presented,
+                final_extent.0,
+                final_extent.1,
+                final_pm.as_str(),
+                swapchain_recreate_count,
+                gpu_frame_mean_us
+            ),
+            fields,
+        );
+    }
+
+    Ok(SwapchainDemoReport {
+        device_name: adapter.device_name.clone(),
+        api_version: adapter.api_version_string(),
+        wsi_platform,
+        is_headless_fallback: false,
+        swapchain_format: final_fmt,
+        swapchain_color_space: final_cs,
+        present_mode_selected: final_pm,
+        swapchain_image_count: final_img_count,
+        frames_in_flight: SWAPCHAIN_FRAMES_IN_FLIGHT,
+        frames_presented,
+        resize_events_observed,
+        swapchain_recreate_count,
+        out_of_date_or_suboptimal_count,
+        final_extent,
+        pacer_stats,
+        gpu_frame_mean_us,
+        gpu_frame_p50_us,
+        gpu_frame_p99_us,
+        captured_png_sha256,
+        captured_png_dimensions,
+        captured_non_black_pixels,
+        clean_shutdown: true,
+    })
+}
+
+fn run_headless_swapchain_fallback(
+    vk_dev: &VulkanDevice,
+    cfg: &SwapchainDemoConfig,
+    profile: VendorDriverProfile,
+    mut pacer: Option<&mut FramePacer>,
+    recorder: Option<&FlightRecorder>,
+) -> Result<SwapchainDemoReport, AlError> {
+    let adapter = vk_dev.adapter_info();
+    let mut extent = (cfg.width.max(64), cfg.height.max(64));
+    let mut wsi_ctrl =
+        WsiSurfaceController::new(WsiPlatform::Headless, profile, extent.0, extent.1, 1000)?;
+    let mut bridge = SwapchainBridge::new(
+        SwapchainConfig {
+            width: extent.0,
+            height: extent.1,
+            image_count: SWAPCHAIN_FRAMES_IN_FLIGHT as u32,
+            preferred_format: SwapchainColorFormat::SdrSrgb,
+            preferred_present_mode: PresentMode::Fifo,
+            hdr_max_luminance_nits: 1000.0,
+        },
+        SwapchainCapabilities::default(),
+        recorder,
+    )?;
+
+    let pipeline = DemoPipeline::create(vk_dev, VK_FORMAT_R8G8B8A8_UNORM)?;
+    let total_frames = cfg.demo_frames.unwrap_or(60);
+    let mut next_resize_idx = 0usize;
+    let mut resize_events_observed = 0u64;
+    let mut swapchain_recreate_count = 0u64;
+    let mut gpu_samples_us = Vec::new();
+    let mut captured_rgba8: Option<(Vec<u8>, u32, u32, u32)> = None;
+    let start_time = Instant::now();
+    if let Some(ref mut p) = pacer {
+        p.reset();
+    }
+
+    for frame_idx in 0..total_frames {
+        if next_resize_idx < cfg.simulated_resize_sequence.len() {
+            let (at_frame, rw, rh) = cfg.simulated_resize_sequence[next_resize_idx];
+            if frame_idx == at_frame {
+                resize_events_observed += 1;
+                let _ = wsi_ctrl.queue_resize(rw, rh, 1000);
+                let act = wsi_ctrl.flush_resize_and_present_status(
+                    SurfacePresentStatus::OutOfDate,
+                    &mut bridge,
+                    Ok,
+                    recorder,
+                )?;
+                if act == WsiResizeAction::Recreated {
+                    extent = bridge.dimensions();
+                    swapchain_recreate_count += 1;
+                }
+                next_resize_idx += 1;
+            }
+        }
+
+        let push = SwapchainPushConstants {
+            time_sec: start_time.elapsed().as_secs_f32(),
+            aspect: (extent.0 as f32) / (extent.1.max(1) as f32),
+            is_srgb_swapchain: 0.0,
+            frame_norm: ((frame_idx % 60) as f32) / 60.0,
+        };
+        let t0 = Instant::now();
+        let (raw, fmt) = render_offscreen_capture(vk_dev, extent, push, &pipeline)?;
+        gpu_samples_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+        if frame_idx + 1 == total_frames && cfg.capture_png_path.is_some() {
+            captured_rgba8 = Some((raw, extent.0, extent.1, fmt));
+        }
+        if let Some(ref mut p) = pacer {
+            let _ = p.pace_frame();
+            if cfg.pacer_warmup_frames > 0 && frame_idx + 1 == cfg.pacer_warmup_frames {
+                p.reset();
+            }
+        }
+    }
+
+    pipeline.destroy(vk_dev);
+    let capture = finalize_capture(cfg.capture_png_path.as_ref(), captured_rgba8)?;
+    let captured_png_sha256 = capture.sha256;
+    let captured_png_dimensions = capture.dimensions;
+    let captured_non_black_pixels = capture.non_black_pixels;
+    let pacer_stats = if let Some(p) = pacer {
+        if let Some(rec) = recorder {
+            Some(p.emit_telemetry(rec)?)
+        } else {
+            p.stats().ok()
+        }
+    } else {
+        None
+    };
+    let (gpu_frame_mean_us, gpu_frame_p50_us, gpu_frame_p99_us) = summarize_gpu_us(&gpu_samples_us);
+
+    Ok(SwapchainDemoReport {
+        device_name: adapter.device_name.clone(),
+        api_version: adapter.api_version_string(),
+        wsi_platform: WsiPlatform::Headless,
+        is_headless_fallback: true,
+        swapchain_format: VK_FORMAT_R8G8B8A8_UNORM,
+        swapchain_color_space: VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+        present_mode_selected: PresentMode::Fifo,
+        swapchain_image_count: SWAPCHAIN_FRAMES_IN_FLIGHT,
+        frames_in_flight: SWAPCHAIN_FRAMES_IN_FLIGHT,
+        frames_presented: total_frames,
+        resize_events_observed,
+        swapchain_recreate_count,
+        out_of_date_or_suboptimal_count: 0,
+        final_extent: extent,
+        pacer_stats,
+        gpu_frame_mean_us,
+        gpu_frame_p50_us,
+        gpu_frame_p99_us,
+        captured_png_sha256,
+        captured_png_dimensions,
+        captured_non_black_pixels,
+        clean_shutdown: true,
+    })
+}
+
+struct CaptureOutcome {
+    sha256: Option<String>,
+    dimensions: Option<(u32, u32)>,
+    non_black_pixels: usize,
+}
+
+fn finalize_capture(
+    path: Option<&PathBuf>,
+    captured: Option<(Vec<u8>, u32, u32, u32)>,
+) -> Result<CaptureOutcome, AlError> {
+    let (Some(out_path), Some((rgba, w, h, _))) = (path, captured) else {
+        return Ok(CaptureOutcome {
+            sha256: None,
+            dimensions: None,
+            non_black_pixels: 0,
+        });
+    };
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                AlError::new(
+                    ErrorKind::Io,
+                    "rhi::wsi_presenter",
+                    format!("create capture dir {}: {e}", parent.display()),
+                )
+            })?;
+        }
+    }
+    let non_black = rgba
+        .chunks_exact(4)
+        .filter(|px| px[0] > 8 || px[1] > 8 || px[2] > 8)
+        .count();
+    let png_bytes = encode_png_rgba8(&rgba, w, h);
+    let sha = sha256_hex(&png_bytes);
+    fs::write(out_path, &png_bytes).map_err(|e| {
+        AlError::new(
+            ErrorKind::Io,
+            "rhi::wsi_presenter",
+            format!("write capture {}: {e}", out_path.display()),
+        )
+    })?;
+    Ok(CaptureOutcome {
+        sha256: Some(sha),
+        dimensions: Some((w, h)),
+        non_black_pixels: non_black,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn validate_spirv(words: &[u32]) {
+        assert!(words.len() > 5);
+        assert_eq!(words[0], 0x0723_0203);
+        let mut idx = 5usize;
+        while idx < words.len() {
+            let wc = (words[idx] >> 16) as usize;
+            assert!(wc >= 1, "zero word count at {idx}");
+            assert!(idx + wc <= words.len(), "truncated instruction at {idx}");
+            idx += wc;
+        }
+        assert_eq!(idx, words.len());
+    }
+
+    #[test]
+    fn swapchain_demo_spirv_modules_have_valid_framing() {
+        validate_spirv(&build_swapchain_demo_vert_spv());
+        validate_spirv(&build_swapchain_demo_frag_spv());
+    }
+
+    #[test]
+    fn swapchain_format_and_present_mode_negotiate_cleanly() {
+        let fmts = [
+            VkSurfaceFormatKHR {
+                format: VK_FORMAT_B8G8R8A8_SRGB,
+                color_space: 0,
+            },
+            VkSurfaceFormatKHR {
+                format: VK_FORMAT_B8G8R8A8_UNORM,
+                color_space: 0,
+            },
+        ];
+        assert_eq!(
+            choose_surface_format(&fmts).format,
+            VK_FORMAT_B8G8R8A8_UNORM
+        );
+        assert_eq!(
+            choose_present_mode(&[2, 1], PresentMode::Mailbox),
+            PresentMode::Mailbox
+        );
+        assert_eq!(
+            choose_present_mode(&[2], PresentMode::Mailbox),
+            PresentMode::Fifo
+        );
+    }
+
+    #[test]
+    fn swapchain_headless_fallback_smoke_handles_resize_and_capture() {
+        let _gpu_guard = crate::gpu_test_lock();
+        let Ok(vk_dev) = VulkanDevice::new_best_hardware_wsi(None) else {
+            return;
+        };
+        let out_png =
+            std::env::temp_dir().join(format!("al_wsi_headless_test_{}.png", std::process::id()));
+        let cfg = SwapchainDemoConfig {
+            width: 320,
+            height: 180,
+            demo_frames: Some(6),
+            target_fps: None,
+            simulated_resize_sequence: vec![(2, 240, 135), (4, 320, 180)],
+            capture_png_path: Some(out_png.clone()),
+            force_headless: true,
+            ..SwapchainDemoConfig::default()
+        };
+        let rep = run_swapchain_demo(&vk_dev, &cfg, None).expect("headless swapchain demo");
+        assert!(rep.is_headless_fallback);
+        assert_eq!(rep.frames_presented, 6);
+        assert_eq!(rep.swapchain_recreate_count, 2);
+        assert_eq!(rep.final_extent, (320, 180));
+        assert!(rep.captured_non_black_pixels > 10_000);
+        assert!(rep.clean_shutdown);
+        let _ = fs::remove_file(out_png);
+    }
+}

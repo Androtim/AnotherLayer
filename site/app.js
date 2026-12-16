@@ -25,6 +25,14 @@
 
   const RTX4060TI_RUNS = [
     {
+      id: "m8_swapchain_present",
+      label: "M8 Live OS Window & Vulkan Swapchain Presenter (Resize + 3-In-Flight)",
+      quickLabel: "M8 Live Window",
+      quick: true,
+      stage: "Stage 9 (M8)",
+      path: "traces/m8-swapchain-present-hardware.json",
+    },
+    {
       id: "m8_upscaler",
       label: "M8 2-Pass Compute 1440p->4K Quality Upscaler + RCAS Sharpening",
       quickLabel: "M8 4K Upscaler",
@@ -878,7 +886,15 @@
     statsWrap.innerHTML = "";
 
     let stats = [];
-    if (run.id === "m8_upscaler" && data.m8_upscaler) {
+    if (run.id === "m8_swapchain_present" && data.m8_swapchain_present) {
+      const sp = data.m8_swapchain_present;
+      stats = [
+        ["Live Window Present", `${sp.avg_fps.toFixed(2)} FPS (1% ${sp.p1_low_fps.toFixed(2)}, jitter ${sp.jitter_pct.toFixed(3)}%)`, "is-emerald"],
+        ["WSI / Present Mode", `${sp.wsi_platform} · ${sp.present_mode} · ${sp.frames_in_flight} in-flight`, "is-blue"],
+        ["Resize Recovery", `${sp.swapchain_recreate_count} recreates (${sp.final_width}x${sp.final_height})`, "is-amber"],
+        ["GPU Present Cost", `${sp.gpu_frame_mean_us.toFixed(1)} µs mean (p50 ${sp.gpu_frame_p50_us.toFixed(1)} µs)`, "is-violet"],
+      ];
+    } else if (run.id === "m8_upscaler" && data.m8_upscaler) {
       const u = data.m8_upscaler;
       stats = [
         ["Quality 1440p->4K FPS", `${u.quality_upscaled.avg_fps.toFixed(2)} FPS (1% ${u.quality_upscaled.p1_low_fps.toFixed(2)}, ${u.quality_upscaled.gpu_mean_ms.toFixed(3)} ms)`, "is-emerald"],
@@ -1073,6 +1089,27 @@
   }
 
   function buildRtx4060TiBreakdown(run, data) {
+    if (run.id === "m8_swapchain_present" && data.m8_swapchain_present) {
+      const sp = data.m8_swapchain_present;
+      return {
+        title: "Stage 9 (M8): Live Native OS Window & Vulkan Swapchain Presenter",
+        subtitle: `${sp.device_name} · Vulkan ${sp.api_version} · ${sp.wsi_platform} · ${sp.present_mode} · ${sp.swapchain_image_count} swapchain images · ${sp.frames_in_flight}-in-flight sync`,
+        bars: [
+          { label: "Steady-State FramePacer (60 FPS Target)", pct: Math.min(100, (sp.avg_fps / 60.0) * 100), valueText: `${sp.avg_fps.toFixed(2)} AVG FPS · 1% Low ${sp.p1_low_fps.toFixed(2)} · Jitter ${sp.jitter_pct.toFixed(3)}% (${sp.paced_steady_frames} steady frames)`, tone: "var(--chart-workload)" },
+          { label: "Real OS Resize & Swapchain Recovery", pct: 100, valueText: `${sp.resize_events_observed} OS WM_SIZE events -> ${sp.swapchain_recreate_count} recreates (1280x720 -> 960x540 -> ${sp.final_width}x${sp.final_height})`, tone: "var(--chart-used)" },
+          { label: "GPU Draw + Present Latency", pct: Math.min(100, Math.max(8, (sp.gpu_frame_mean_us / 1000.0) * 100)), valueText: `${sp.gpu_frame_mean_us.toFixed(1)} µs mean (p50 ${sp.gpu_frame_p50_us.toFixed(1)} µs · p99 ${sp.gpu_frame_p99_us.toFixed(1)} µs)`, tone: "var(--chart-clamp)" },
+        ],
+        footer: `${sp.frames_presented} live frames presented · ${sp.captured_non_black_pixels.toLocaleString()} non-black capture px · clean_shutdown=${sp.clean_shutdown}`,
+        readout: [
+          ["WSI Backend", `${sp.wsi_platform} (fmt=${sp.swapchain_vk_format})`, "pill-pass"],
+          ["Present Mode", `${sp.present_mode} (${sp.swapchain_image_count} imgs)`, "pill-pass"],
+          ["Pacing / Jitter", `${sp.avg_fps.toFixed(2)} FPS (${sp.jitter_pct.toFixed(3)}%)`, "pill-pass"],
+          ["Resize Recreates", `${sp.swapchain_recreate_count} (${sp.final_width}x${sp.final_height})`, "pill-pass"],
+          ["GPU Mean / p99", `${sp.gpu_frame_mean_us.toFixed(1)} / ${sp.gpu_frame_p99_us.toFixed(1)} µs`, "pill-pass"],
+          ["Clean Exit", `${sp.clean_shutdown} (0 leaks)`, "pill-pass"],
+        ],
+      };
+    }
     if (run.id === "m8_upscaler" && data.m8_upscaler) {
       const u = data.m8_upscaler;
       const n4k = u.native_4k;
@@ -2786,6 +2823,7 @@
       : (STATE.flightM1?.hle || flight.hle || {});
     const checksums = flight.hle?.visual_hash_checksums || [];
 
+    const m8Swapchain = flight.m8_swapchain_present || null;
     const m8Upscaler = flight.m8_upscaler || null;
     const m8PerfMatrix = flight.m8_perf_matrix || null;
     const m7FullStack = flight.m7_full_stack || null;
@@ -2831,7 +2869,9 @@
       ? `Tested live with ${formatPlainBytesGbMb(mem.vram_budget_bytes)} video memory, ${m3s.async_upload_ops} async uploads, and ${m3s.reuse_pool_evictions} automatic pool evictions.`
       : `Using ${formatPlainBytesGbMb(mem.vram_usage_bytes)} of ${formatPlainBytesGbMb(mem.vram_budget_bytes || 7529824256)} video memory with ${formatPlainBytesGbMb(mem.vram_headroom_bytes || 0)} free headroom.`;
 
-    const gfxBadge = m8Upscaler
+    const gfxBadge = m8Swapchain
+      ? `M8 Window · ${m8Swapchain.avg_fps.toFixed(2)} FPS (${m8Swapchain.present_mode})`
+      : m8Upscaler
       ? `M8 Upscaler · ${m8Upscaler.quality_upscaled.avg_fps.toFixed(1)} FPS (${m8Upscaler.speedup_vs_native_4k.toFixed(2)}x)`
       : m8PerfMatrix
       ? `M8 Matrix · ${m8PerfMatrix.cells.find((c) => c.width === 3840 && c.rt_enabled)?.avg_fps.toFixed(1) || "319.9"} FPS 4K RT`
@@ -2863,7 +2903,9 @@
       ? "Pixel-Verified"
       : "Verified";
 
-    const gfxSummary = m8Upscaler
+    const gfxSummary = m8Swapchain
+      ? `Pure-std ${m8Swapchain.wsi_platform} Vulkan swapchain presenter (${m8Swapchain.present_mode}, ${m8Swapchain.frames_in_flight}-in-flight) presented ${m8Swapchain.frames_presented} live frames across ${m8Swapchain.swapchain_recreate_count} OS resize recreations at ${m8Swapchain.avg_fps.toFixed(2)} AVG FPS (${m8Swapchain.jitter_pct.toFixed(3)}% jitter, ${m8Swapchain.gpu_frame_mean_us.toFixed(1)} µs mean GPU).`
+      : m8Upscaler
       ? `Zero-dependency 2-pass compute EASU+RCAS upscaler (1440p -> 4K) ran at ${m8Upscaler.quality_upscaled.avg_fps.toFixed(2)} AVG FPS (${m8Upscaler.quality_upscaled.gpu_mean_ms.toFixed(3)} ms) vs Native 4K ${m8Upscaler.native_4k.avg_fps.toFixed(2)} FPS (${m8Upscaler.native_4k.gpu_mean_ms.toFixed(3)} ms) = ${m8Upscaler.speedup_vs_native_4k.toFixed(2)}x faster at SSIM ${m8Upscaler.ssim_vs_native_4k.toFixed(6)}.`
       : m8PerfMatrix
       ? (() => {

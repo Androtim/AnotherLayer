@@ -3,12 +3,14 @@
 // Spec: https://www.rfc-editor.org/rfc/rfc8259
 
 pub mod abba;
+pub mod frame_pacer;
 
 pub use abba::{
     evaluate_abba_pairs, exact_median_and_quartiles, run_abba_benchmark, AbbaConfig,
     AbbaGroupStats, AbbaPairObservation, AbbaReport, AbbaVerdict, MIN_ABBA_PAIRS,
 };
 use al_core::{AlError, FlightRecorder, TelemetrySnapshot};
+pub use frame_pacer::{FramePaceStats, FramePaceTarget, FramePacer, PacedFrameSample};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 

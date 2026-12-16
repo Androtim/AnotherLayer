@@ -1,6 +1,8 @@
 # Build artifacts
 /target/
 /dist-site
+/dist-release
+dist-release/
 target/
 **/*.rs.bk
 *.pdb

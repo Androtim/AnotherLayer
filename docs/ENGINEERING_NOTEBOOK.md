@@ -2291,6 +2291,84 @@ Opening **Stage 8 (`M7`: Full Graphics, Audio &amp; Stability Fixes)** means pus
 
 ---
 
+## Entry #34 — 2026-12-16: Stage 9 (`M8`) — Live Native OS Window & Vulkan Swapchain Presenter (`al-run --demo-window`, `--m8-swapchain-present`) + Reproducible `xtask package-beta`
+
+> **What We Built in Plain English:** Up to Entry #33, every Vulkan frame rendered into offscreen GPU memory and was read back for automated checking—nothing opened a real resizable window on your desktop monitor. **Entry #34** adds a complete pure-`std` **Native OS Window & Vulkan Swapchain Loop** (`crates/al-rhi/src/wsi_presenter.rs`) that opens a real Win32 window on Windows (or dynamic X11/XCB window on Linux with clean headless CI fallback), runs 3 frames in flight with `MAILBOX`/`FIFO` present negotiation, handles live window resizing (`WM_SIZE` / `ConfigureNotify` / `VK_ERROR_OUT_OF_DATE_KHR` / `VK_SUBOPTIMAL_KHR`) without dropping frames or leaking handles, and supports **`--demo-frames N`** for automated self-closing hardware verification. We also shipped **`xtask package-beta`**, a one-command release bundler that compiles and packages clean binaries with deterministic `SHA256SUMS.txt` checksums for `AnotherLayer Build 1`. Stage 9 (`M8`) remains `in_progress` pending multi-vendor AMD/Intel/D3D12 verification on open community issues `#1`, `#3`, `#4`, and `#15`.
+
+### 34.1 Pure-`std` Native OS Window & `3`-In-Flight Vulkan `VK_KHR_swapchain` Presenter (`crates/al-rhi/src/wsi_presenter.rs`)
+
+- **Cross-OS Windowing with Zero External Crates:**
+  - **Windows (`Win32` + `VK_KHR_win32_surface`):** Registers and creates a real `WS_OVERLAPPEDWINDOW` via `user32.dll`/`kernel32.dll`, handles `WM_SIZE` (including `0x0` minimize transitions), `WM_CLOSE`/`WM_DESTROY`, and `Esc` cleanly in `WndProc`, and opens a live `VkSurfaceKHR` via `vkCreateWin32SurfaceKHR`.
+  - **Linux (`libxcb.so.1` + `VK_KHR_xcb_surface` + Headless Fallback):** Loads `libxcb.so.1` dynamically at runtime via `dlopen` (zero `-lxcb` link-time requirement on headless build machines), connects to `DISPLAY`, handles `XCB_CONFIGURE_NOTIFY` / `XCB_CLIENT_MESSAGE` / `Esc`, and falls back seamlessly to offscreen headless rendering when no display server is present.
+- **Validation-Clean `3`-In-Flight Swapchain Synchronization & Resize Recovery:**
+  - Allocates `3` primary `VkCommandBuffer`s, `3` `image_available` semaphores, and `3` signaled `in_flight` fences (`MAX_FRAMES_IN_FLIGHT = 3`), paired with per-swapchain-image `render_finished` semaphores so `vkQueuePresentKHR` never races semaphore reuse.
+  - Handles `VK_ERROR_OUT_OF_DATE_KHR`, `VK_SUBOPTIMAL_KHR`, and OS window resize events by draining `vkDeviceWaitIdle`, destroying old `VkImageView`s/`render_finished` semaphores, passing `oldSwapchain` to `vkCreateSwapchainKHR`, and rebuilding the `VK_KHR_dynamic_rendering` pipeline if the surface format changes.
+  - Shared `FramePacer` (`crates/al-bench/src/frame_pacer.rs`, re-exported via `al-runtime::frame_pacer`) drives steady `60.00 FPS` cadence with sub-millisecond jitter.
+
+<svg viewBox="0 0 820 225" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Entry 34 Live Vulkan Swapchain Presenter, Resize Recovery, and xtask package-beta">
+  <rect x="0" y="0" width="820" height="225" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="410" y="23" text-anchor="middle" font-family="sans-serif" font-size="13" font-weight="bold" fill="#0f172a">Entry #34 — Stage 9 (M8): Live Vulkan Swapchain Presenter (3-In-Flight) &amp; xtask package-beta</text>
+
+  <rect x="16" y="40" width="188" height="92" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+  <text x="110" y="59" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="bold" fill="#1e3a8a">Native OS Window</text>
+  <text x="110" y="76" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#1d4ed8">Win32 VK_KHR_win32_surface</text>
+  <text x="110" y="92" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#1d4ed8">Linux dlopen(libxcb.so.1)</text>
+  <text x="110" y="108" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#475569">Headless CI Fallback</text>
+  <text x="110" y="123" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#1e40af">WM_SIZE / ConfigureNotify</text>
+
+  <line x1="204" y1="86" x2="228" y2="86" stroke="#475569" stroke-width="1.8"/>
+  <polygon points="228,86 221,82 221,90" fill="#475569"/>
+
+  <rect x="228" y="40" width="192" height="92" rx="6" fill="#ecfeff" stroke="#0891b2" stroke-width="1.5"/>
+  <text x="324" y="59" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="bold" fill="#155e75">3-In-Flight Swapchain</text>
+  <text x="324" y="76" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#0e7490">Mailbox / Fifo Present</text>
+  <text x="324" y="92" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#0e7490">3x Fence + img_avail Sem</text>
+  <text x="324" y="108" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#0e7490">Per-Image render_fin Sem</text>
+  <text x="324" y="123" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#155e75">OUT_OF_DATE -&gt; Recreate</text>
+
+  <line x1="420" y1="86" x2="444" y2="86" stroke="#475569" stroke-width="1.8"/>
+  <polygon points="444,86 437,82 437,90" fill="#475569"/>
+
+  <rect x="444" y="40" width="176" height="92" rx="6" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.5"/>
+  <text x="532" y="59" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="bold" fill="#166534">Dynamic Render + Pace</text>
+  <text x="532" y="76" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#15803d">SPIR-V 1.5 3D Sphere+Grid</text>
+  <text x="532" y="92" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#15803d">al-bench::FramePacer 60Hz</text>
+  <text x="532" y="108" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#15803d">--demo-frames N Self-Exit</text>
+  <text x="532" y="123" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#166534">171.5 us GPU | 0.271% Jitter</text>
+
+  <line x1="620" y1="86" x2="644" y2="86" stroke="#475569" stroke-width="1.8"/>
+  <polygon points="644,86 637,82 637,90" fill="#475569"/>
+
+  <rect x="644" y="40" width="160" height="92" rx="6" fill="#ecfdf5" stroke="#059669" stroke-width="1.5"/>
+  <text x="724" y="59" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="bold" fill="#065f46">RTX 4060 Ti Live</text>
+  <text x="724" y="76" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#047857">75 Live Frames (60 Steady)</text>
+  <text x="724" y="92" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#047857">2 Resize Recreates (PASS)</text>
+  <text x="724" y="108" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#065f46">60.00 AVG | 59.25 1% Low</text>
+  <text x="724" y="123" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#065f46">921,600 px | 0 Leaks</text>
+
+  <rect x="16" y="146" width="388" height="64" rx="6" fill="#fffbeb" stroke="#d97706" stroke-width="1.2"/>
+  <text x="210" y="165" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="bold" fill="#92400e">Reproducible Release Packager (xtask package-beta)</text>
+  <text x="210" y="182" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#b45309">al-run + al-gpu-probe + al-m6-boot (+ al-evdev-probe on Linux)</text>
+  <text x="210" y="197" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#b45309">LICENSE + README.md + CREDITS.md + sorted SHA256SUMS.txt -&gt; dist-release/</text>
+
+  <rect x="416" y="146" width="388" height="64" rx="6" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.2"/>
+  <text x="610" y="165" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="bold" fill="#5b21b6">Unified CLI Window Entry (al-run --demo-window)</text>
+  <text x="610" y="182" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#6d28d9">--demo-frames 60 | --width/--height | --present-mode fifo|mailbox</text>
+  <text x="610" y="197" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#6d28d9">Stage 9 (M8) stays in_progress pending AMD/Intel/D3D12 community checks</text>
+</svg>
+
+### 34.2 Live RTX 4060 Ti Window Present & Release Packaging Results (`progress/traces/m8-swapchain-present-hardware.json`)
+
+| Verification Check / Metric | Observed Result (`RTX 4060 Ti` / `Win32` + `xtask`) |
+| :--- | :--- |
+| **Live Swapchain (`--m8-swapchain-present`)** | `Win32` (`VK_KHR_win32_surface`, `fmt = 44`, `Mailbox`, `3` swapchain images, `3` in flight) · **`75` live frames** (`60` steady-state paced) [10] |
+| **OS Resize & Swapchain Recovery** | `1280×720 → 960×540 → 1280×720` · **`2` OS `WM_SIZE` events**, **`2` swapchain recreates**, `0` leaks, `clean_shutdown = true` |
+| **Frame Pacing & GPU Latency** | **`60.00 AVG FPS`** (`1% Low 59.25`, **`0.271%` jitter**) · GPU **`171.5 µs` mean** (`p50 = 139.2 µs`, `p99 = 770.9 µs`) · `921,600` non-black capture px |
+| **CLI Window Demo (`al-run --demo-window`)** | `--demo-frames 60`: **`60` live frames**, **`60.00 AVG FPS`** (`1% Low 58.86`, **`0.354%` jitter**), `178.6 µs` GPU mean, `rows_lost = 0` |
+| **Beta Packaging (`xtask package-beta`)** | Staged `6` Windows release artifacts (`al-run.exe`, `al-gpu-probe.exe`, `al-m6-boot.exe`, `LICENSE`, `README.md`, `CREDITS.md`) + deterministic `SHA256SUMS.txt` into gitignored `dist-release/` |
+
+---
+
 ## Specifications, Citations & Credits
 
 ### Technical Specifications & Legal References
@@ -2304,7 +2382,7 @@ Opening **Stage 8 (`M7`: Full Graphics, Audio &amp; Stability Fixes)** means pus
 - **[7] Microsoft Corporation.** *Microsoft GDK & Win32 Public Developer Documentation* — Xbox Graphics Texture Layout (`XG` / `XGCreateTextureComputer`), Audio Hardware Acceleration (`AcpHal` / `xapu` / `chad`), `XAudio2`, `XInput` (`XInputGetState`, `XInputSetState`, `XInputGetCapabilities`), `GameInput`, and console media lifecycle interfaces.
 - **[8] Advanced Micro Devices (AMD).** *AMD FidelityFX SDK Open-Source Loader Contract* — `ffxCreateContext`, `ffxDestroyContext`, `ffxQuery`, `ffxDispatch`, quality modes, and Halton jitter guidance. `gpuopen.com/manuals/fidelityfx_sdk/`
 - **[9] European Union & French Republic.** *EU Directive 2009/24/EC (Article 6 — Software Interoperability)*; *French Law No. 2004-575 (LCEN Art. 6-III-2)*; and *General Data Protection Regulation (GDPR)*.
-- **[10] AnotherLayer Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #29, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, `progress/devlog/2026-12-16.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, `m6-async-endurance-hardware.json`, `m6-async-shader-pool-hardware.json`, `m6-hdr-drs-hardware.json`, `m6-wave-ballot-hardware.json`, `m6-csm-indirect-hardware.json`, `m6-gpu-cull-hiz-hardware.json`, `m6-tiled-ssao-hardware.json`, `m6-skinning-particles-hardware.json`, `m6-taa-ibl-hardware.json`, `m7-volumetric-ssr-hardware.json`, `m7-rt-hybrid-hardware.json`, `m7-meshlet-lod-hardware.json`, `m7-full-stack-hardware.json`, and `m8-upscaler-hardware.json` through Entry #33).
+- **[10] AnotherLayer Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #29, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, `progress/devlog/2026-12-16.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, `m6-async-endurance-hardware.json`, `m6-async-shader-pool-hardware.json`, `m6-hdr-drs-hardware.json`, `m6-wave-ballot-hardware.json`, `m6-csm-indirect-hardware.json`, `m6-gpu-cull-hiz-hardware.json`, `m6-tiled-ssao-hardware.json`, `m6-skinning-particles-hardware.json`, `m6-taa-ibl-hardware.json`, `m7-volumetric-ssr-hardware.json`, `m7-rt-hybrid-hardware.json`, `m7-meshlet-lod-hardware.json`, `m7-full-stack-hardware.json`, `m8-upscaler-hardware.json`, and `m8-swapchain-present-hardware.json` through Entry #34).
 
 ### Credits & Acknowledgments
 

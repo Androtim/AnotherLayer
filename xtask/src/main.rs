@@ -1,12 +1,13 @@
 //! Repository maintenance, policy enforcement, progress-log validation,
-//! and static site bundle builder CLI
-//! (`cargo run -p xtask -- policy`, `devlog-check`, `build-site`).
+//! release staging (`package-beta`), and static site bundle builder CLI
+//! (`cargo run -p xtask -- policy`, `devlog-check`, `build-site`, `package-beta`).
 
 use std::collections::BTreeMap;
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
 const MAX_BLOB_BYTES: u64 = 1_048_576;
 const ENGINEERING_NOTEBOOK_PDF_PATH: &str = "docs/ENGINEERING_NOTEBOOK.pdf";
@@ -87,9 +88,28 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("package-beta") => match parse_package_beta_opts(&args[1..]) {
+            Ok(opts) => match package_beta(&opts) {
+                Ok((out_dir, count)) => {
+                    println!(
+                        "xtask package-beta: PASS ({count} staged files + SHA256SUMS.txt written to {})",
+                        out_dir.display()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("xtask package-beta: FAILED: {err}");
+                    ExitCode::FAILURE
+                }
+            },
+            Err(err) => {
+                eprintln!("xtask package-beta: {err}");
+                ExitCode::FAILURE
+            }
+        },
         _ => {
             eprintln!(
-                "Usage: cargo run -p xtask -- <policy|devlog-check|build-site> [--root <path>]"
+                "Usage: cargo run -p xtask -- <policy|devlog-check|build-site|package-beta> [--root <path>]"
             );
             ExitCode::FAILURE
         }
@@ -281,7 +301,10 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default();
-        if matches!(name, ".git" | "target" | "dist-site") {
+        if matches!(
+            name,
+            ".git" | "target" | "dist-site" | "dist-release" | "captures" | "logs"
+        ) {
             continue;
         }
         if path.is_dir() {
@@ -3407,6 +3430,284 @@ impl<'a> JsonParser<'a> {
     }
 }
 
+struct PackageBetaOpts {
+    root: PathBuf,
+    profile: String,
+    skip_build: bool,
+    target_dir: Option<PathBuf>,
+}
+
+fn parse_package_beta_opts(rest: &[String]) -> Result<PackageBetaOpts, String> {
+    let mut root = default_workspace_root();
+    let mut profile = "release".to_owned();
+    let mut skip_build = false;
+    let mut i = 0usize;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--root" => {
+                let p = rest.get(i + 1).ok_or("--root requires <path>")?;
+                root = PathBuf::from(p);
+                i += 2;
+            }
+            "--profile" => {
+                let p = rest.get(i + 1).ok_or("--profile requires release|debug")?;
+                if p != "release" && p != "debug" {
+                    return Err(format!(
+                        "unsupported --profile `{p}` (use release or debug)"
+                    ));
+                }
+                profile = p.clone();
+                i += 2;
+            }
+            "--skip-build" => {
+                skip_build = true;
+                i += 1;
+            }
+            other => return Err(format!("unknown package-beta option `{other}`")),
+        }
+    }
+    Ok(PackageBetaOpts {
+        root,
+        profile,
+        skip_build,
+        target_dir: None,
+    })
+}
+
+fn package_beta(opts: &PackageBetaOpts) -> Result<(PathBuf, usize), String> {
+    if let Err(violations) = check_repo_policy(&opts.root) {
+        return Err(format!(
+            "repo policy check failed with {} violation(s)",
+            violations.len()
+        ));
+    }
+
+    let target_dir = opts
+        .target_dir
+        .clone()
+        .or_else(|| env::var_os("CARGO_TARGET_DIR").map(PathBuf::from))
+        .unwrap_or_else(|| opts.root.join("target"));
+
+    if !opts.skip_build {
+        let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+        let mut cmd = Command::new(cargo);
+        cmd.current_dir(&opts.root).arg("build");
+        if opts.profile == "release" {
+            cmd.arg("--release");
+        }
+        cmd.args([
+            "-p",
+            "al-runtime",
+            "--bin",
+            "al-run",
+            "--bin",
+            "al-m6-boot",
+            "-p",
+            "al-rhi",
+            "--bin",
+            "al-gpu-probe",
+        ]);
+        if cfg!(target_os = "linux") {
+            cmd.args(["-p", "al-hle", "--bin", "al-evdev-probe"]);
+        }
+        let status = cmd
+            .status()
+            .map_err(|e| format!("failed to invoke cargo build: {e}"))?;
+        if !status.success() {
+            return Err(format!("cargo build exited with status {status}"));
+        }
+    }
+
+    let bin_dir = target_dir.join(&opts.profile);
+    let out_dir = opts.root.join("dist-release");
+    if out_dir.exists() {
+        fs::remove_dir_all(&out_dir)
+            .map_err(|e| format!("failed to clean {}: {e}", out_dir.display()))?;
+    }
+    fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("failed to create {}: {e}", out_dir.display()))?;
+
+    let exe = if cfg!(windows) { ".exe" } else { "" };
+    let mut staged_files: Vec<(String, PathBuf)> = vec![
+        (format!("al-run{exe}"), bin_dir.join(format!("al-run{exe}"))),
+        (
+            format!("al-gpu-probe{exe}"),
+            bin_dir.join(format!("al-gpu-probe{exe}")),
+        ),
+        (
+            format!("al-m6-boot{exe}"),
+            bin_dir.join(format!("al-m6-boot{exe}")),
+        ),
+    ];
+    if cfg!(target_os = "linux") {
+        staged_files.push(("al-evdev-probe".to_owned(), bin_dir.join("al-evdev-probe")));
+    }
+    for doc in ["LICENSE", "README.md", "CREDITS.md"] {
+        staged_files.push((doc.to_owned(), opts.root.join(doc)));
+    }
+    staged_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut manifest = String::new();
+    for (name, src) in &staged_files {
+        if !src.is_file() {
+            return Err(format!("missing artifact to stage: {}", src.display()));
+        }
+        let dst = out_dir.join(name);
+        fs::copy(src, &dst)
+            .map_err(|e| format!("failed to copy {} -> {}: {e}", src.display(), dst.display()))?;
+        let bytes = fs::read(&dst).map_err(|e| format!("failed to read {}: {e}", dst.display()))?;
+        let digest = sha256_hex(&bytes);
+        let _ = writeln!(manifest, "{digest}  {name}");
+    }
+
+    fs::write(out_dir.join("SHA256SUMS.txt"), manifest.as_bytes())
+        .map_err(|e| format!("failed to write SHA256SUMS.txt: {e}"))?;
+
+    Ok((out_dir, staged_files.len()))
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+    let bit_len = (data.len() as u64) * 8;
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for block in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut hex = String::with_capacity(64);
+    for word in h {
+        let _ = write!(hex, "{word:08x}");
+    }
+    hex
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3652,6 +3953,64 @@ mod tests {
         assert!(err_nb
             .iter()
             .any(|v| v.rule == "max-blob-size" && v.path == "docs/ENGINEERING_NOTEBOOK.pdf"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn package_beta_stages_binaries_docs_and_deterministic_sha256sums() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp = std::env::temp_dir().join(format!(
+            "al_xtask_pkg_beta_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let bin_dir = tmp.join("target").join("release");
+        fs::create_dir_all(&bin_dir).unwrap();
+        for doc in ["LICENSE", "README.md", "CREDITS.md"] {
+            fs::write(tmp.join(doc), format!("AnotherLayer {doc}\n")).unwrap();
+        }
+        let exe = if cfg!(windows) { ".exe" } else { "" };
+        for bin in ["al-run", "al-gpu-probe", "al-m6-boot"] {
+            fs::write(bin_dir.join(format!("{bin}{exe}")), format!("bin:{bin}")).unwrap();
+        }
+        if cfg!(target_os = "linux") {
+            fs::write(bin_dir.join("al-evdev-probe"), "bin:al-evdev-probe").unwrap();
+        }
+
+        let opts = PackageBetaOpts {
+            root: tmp.clone(),
+            profile: "release".to_owned(),
+            skip_build: true,
+            target_dir: Some(tmp.join("target")),
+        };
+        let (out_dir, count) = package_beta(&opts).expect("package_beta succeeds");
+        let expected_count = if cfg!(target_os = "linux") { 7 } else { 6 };
+        assert_eq!(count, expected_count);
+        assert!(out_dir.join("SHA256SUMS.txt").is_file());
+        let sums_first = fs::read_to_string(out_dir.join("SHA256SUMS.txt")).unwrap();
+        assert!(!sums_first.contains('\r'));
+        assert!(sums_first.contains("LICENSE"));
+        assert!(sums_first.contains("README.md"));
+        assert!(sums_first.contains("CREDITS.md"));
+        assert!(sums_first.contains(&format!("al-run{exe}")));
+
+        // Second run must produce byte-identical deterministic SHA256SUMS.txt
+        let (_, _) = package_beta(&opts).expect("second package_beta succeeds");
+        let sums_second = fs::read_to_string(out_dir.join("SHA256SUMS.txt")).unwrap();
+        assert_eq!(sums_first, sums_second);
+
+        // Verify SHA-256 against known empty & "abc" NIST FIPS 180-4 vectors
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -39,6 +39,7 @@ pub mod vulkan_rt;
 pub mod vulkan_streaming;
 pub mod watchdog;
 pub mod wsi;
+pub mod wsi_presenter;
 
 pub use allocator::{
     AllocatorConfig, DmaBufferHandle, DmaTransferReceipt, GpuResourceAllocator,
@@ -263,6 +264,10 @@ pub use wsi::{
     detect_host_session_hint, negotiate_wsi_extensions, probe_host_wsi, run_resize_smoke,
     SurfacePresentStatus, VendorDriverKind, VendorDriverProfile, WsiExtensionSet, WsiPlatform,
     WsiResizeAction, WsiResizeSmokeReport, WsiSessionHint, WsiSurfaceController,
+};
+pub use wsi_presenter::{
+    build_swapchain_demo_frag_spv, build_swapchain_demo_vert_spv, run_swapchain_demo,
+    SwapchainDemoConfig, SwapchainDemoReport, SWAPCHAIN_FRAMES_IN_FLIGHT,
 };
 
 use al_core::{AlError, ErrorKind};

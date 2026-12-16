@@ -27,7 +27,10 @@ use al_loader::{
 };
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 use al_rhi::D3D12Device;
-use al_rhi::{AdaptivePipelinePlan, DeviceCapabilityProfile, GraphicsDevice, VulkanDevice};
+use al_rhi::{
+    run_swapchain_demo, AdaptivePipelinePlan, DeviceCapabilityProfile, GraphicsDevice, PresentMode,
+    SwapchainDemoConfig, VulkanDevice,
+};
 use al_runtime::{bind_and_prepare_pe64, PageProtection, RuntimeBindConfig};
 use al_shader::{WaveTarget, SHADER_CACHE_VERSION};
 use std::env;
@@ -43,6 +46,7 @@ AnotherLayer Unified Runtime CLI (al-run)
 Usage:
   al-run --doctor                              Inspect host CPU, Vulkan/D3D12, Wave32/Wave64 & VRAM budget
   al-run --compat-report [--json] [--out <p>]  Print path-sanitized JSON + plain-English readiness summary
+  al-run --demo-window [--demo-frames <N>]     Open live OS window + Vulkan swapchain loop (self-closes after N frames)
   al-run --self-test                           Run PE64 W^X + 8-thread VMem stress + VFS + crash-bundle checks
   al-run --inspect <pe64-path>                 Read-only PE64 header, section, import, .reloc & .pdata ISA audit
   al-run --help | -h                           Print this help message";
@@ -54,6 +58,14 @@ enum CliCommand {
     CompatReport {
         json_only: bool,
         out_path: Option<PathBuf>,
+    },
+    DemoWindow {
+        demo_frames: Option<u64>,
+        width: u32,
+        height: u32,
+        present_mode: PresentMode,
+        fps: Option<u32>,
+        capture_path: Option<PathBuf>,
     },
     SelfTest,
     Inspect(PathBuf),
@@ -73,6 +85,14 @@ where
     let mut cmd: Option<CliCommand> = None;
     let mut json_only = false;
     let mut out_path: Option<PathBuf> = None;
+    let mut demo_frames: Option<u64> = None;
+    let mut demo_width: u32 = 1280;
+    let mut demo_height: u32 = 720;
+    let mut demo_present_mode = PresentMode::Mailbox;
+    let mut demo_fps: Option<u32> = Some(60);
+    let mut demo_capture: Option<PathBuf> = None;
+    let mut has_demo_opts = false;
+
     while i < collected.len() {
         match collected[i].as_str() {
             "--doctor" => {
@@ -91,6 +111,92 @@ where
                     out_path: None,
                 });
                 i += 1;
+            }
+            "--demo-window" => {
+                if cmd.is_some() {
+                    return Err("specify only one command mode".to_owned());
+                }
+                cmd = Some(CliCommand::DemoWindow {
+                    demo_frames: None,
+                    width: 1280,
+                    height: 720,
+                    present_mode: PresentMode::Mailbox,
+                    fps: Some(60),
+                    capture_path: None,
+                });
+                i += 1;
+            }
+            "--demo-frames" => {
+                let v = collected
+                    .get(i + 1)
+                    .ok_or_else(|| "--demo-frames requires a <u64> argument".to_owned())?;
+                let parsed = v
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --demo-frames `{v}`: {e}"))?;
+                demo_frames = Some(parsed.max(1));
+                has_demo_opts = true;
+                i += 2;
+            }
+            "--width" => {
+                let v = collected
+                    .get(i + 1)
+                    .ok_or_else(|| "--width requires a <u32> argument".to_owned())?;
+                demo_width = v
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --width `{v}`: {e}"))?
+                    .max(64);
+                has_demo_opts = true;
+                i += 2;
+            }
+            "--height" => {
+                let v = collected
+                    .get(i + 1)
+                    .ok_or_else(|| "--height requires a <u32> argument".to_owned())?;
+                demo_height = v
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --height `{v}`: {e}"))?
+                    .max(64);
+                has_demo_opts = true;
+                i += 2;
+            }
+            "--present-mode" => {
+                let v = collected
+                    .get(i + 1)
+                    .ok_or_else(|| "--present-mode requires fifo|mailbox|immediate".to_owned())?;
+                demo_present_mode = match v.to_ascii_lowercase().as_str() {
+                    "fifo" => PresentMode::Fifo,
+                    "mailbox" => PresentMode::Mailbox,
+                    "immediate" => PresentMode::ImmediateAllowTearing,
+                    other => {
+                        return Err(format!(
+                            "unknown --present-mode `{other}` (expected fifo, mailbox, or immediate)"
+                        ));
+                    }
+                };
+                has_demo_opts = true;
+                i += 2;
+            }
+            "--fps" => {
+                let v = collected
+                    .get(i + 1)
+                    .ok_or_else(|| "--fps requires a <u32> argument (0 for uncapped)".to_owned())?;
+                let parsed = v
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --fps `{v}`: {e}"))?;
+                demo_fps = if parsed == 0 { None } else { Some(parsed) };
+                has_demo_opts = true;
+                i += 2;
+            }
+            "--capture" => {
+                let p = collected
+                    .get(i + 1)
+                    .ok_or_else(|| "--capture requires a <path> argument".to_owned())?;
+                if p.starts_with('-') {
+                    return Err(format!("--capture expected a file path, got `{p}`"));
+                }
+                demo_capture = Some(PathBuf::from(p));
+                has_demo_opts = true;
+                i += 2;
             }
             "--json" => {
                 json_only = true;
@@ -131,13 +237,35 @@ where
     }
 
     match cmd {
-        Some(CliCommand::CompatReport { .. }) => Ok(CliCommand::CompatReport {
-            json_only,
-            out_path,
-        }),
+        Some(CliCommand::CompatReport { .. }) => {
+            if has_demo_opts {
+                Err("--demo-frames/--width/--height/--present-mode/--fps/--capture require --demo-window".to_owned())
+            } else {
+                Ok(CliCommand::CompatReport {
+                    json_only,
+                    out_path,
+                })
+            }
+        }
+        Some(CliCommand::DemoWindow { .. }) => {
+            if json_only || out_path.is_some() {
+                Err("--json and --out are only supported with --compat-report".to_owned())
+            } else {
+                Ok(CliCommand::DemoWindow {
+                    demo_frames,
+                    width: demo_width,
+                    height: demo_height,
+                    present_mode: demo_present_mode,
+                    fps: demo_fps,
+                    capture_path: demo_capture,
+                })
+            }
+        }
         Some(other) => {
             if json_only || out_path.is_some() {
                 Err("--json and --out are only supported with --compat-report".to_owned())
+            } else if has_demo_opts {
+                Err("--demo-frames/--width/--height/--present-mode/--fps/--capture require --demo-window".to_owned())
             } else {
                 Ok(other)
             }
@@ -1275,6 +1403,98 @@ fn run_inspect(path: &Path) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn run_demo_window(
+    demo_frames: Option<u64>,
+    width: u32,
+    height: u32,
+    present_mode: PresentMode,
+    fps: Option<u32>,
+    capture_path: Option<PathBuf>,
+) -> ExitCode {
+    let cpu = detect_host_cpu_features();
+    let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+        "al-run-demo-window",
+        "AnotherLayer",
+        "demo-window",
+        cpu,
+        false,
+        RunKind::LiveHardware,
+    ));
+
+    let vk_dev = match VulkanDevice::new_best_hardware_wsi(Some(&recorder)) {
+        Ok(dev) => dev,
+        Err(err) => {
+            eprintln!("AnotherLayer demo-window failed to initialize Vulkan: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let cfg = SwapchainDemoConfig {
+        title: "AnotherLayer — Live Vulkan Swapchain Demo (Esc to close)".to_owned(),
+        width,
+        height,
+        demo_frames,
+        preferred_present_mode: present_mode,
+        target_fps: fps,
+        pacer_warmup_frames: 0,
+        simulated_resize_sequence: Vec::new(),
+        capture_png_path: capture_path.clone(),
+        force_headless: false,
+    };
+
+    match run_swapchain_demo(&vk_dev, &cfg, Some(&recorder)) {
+        Ok(rep) => {
+            let snap = recorder.snapshot(16);
+            println!("AnotherLayer Live Vulkan Swapchain Demo");
+            println!("  GPU: `{}` (Vulkan {})", rep.device_name, rep.api_version);
+            println!(
+                "  WSI: {} (headless_fallback={}) | Format={} | PresentMode={} | SwapchainImages={} | InFlight={}",
+                rep.wsi_platform.as_str(),
+                rep.is_headless_fallback,
+                rep.swapchain_format,
+                rep.present_mode_selected.as_str(),
+                rep.swapchain_image_count,
+                rep.frames_in_flight
+            );
+            println!(
+                "  Result: {} frames presented | final={}x{} | resizes={} | recreates={} | ood/subopt={} | GPU mean={:.1} us | rows_lost={} | clean_shutdown={}",
+                rep.frames_presented,
+                rep.final_extent.0,
+                rep.final_extent.1,
+                rep.resize_events_observed,
+                rep.swapchain_recreate_count,
+                rep.out_of_date_or_suboptimal_count,
+                rep.gpu_frame_mean_us,
+                snap.rows_lost,
+                rep.clean_shutdown
+            );
+            if let Some(st) = rep.pacer_stats {
+                println!(
+                    "  FramePacer ({} FPS target): AVG={:.2} FPS | 1% Low={:.2} | 0.1% Low={:.2} | Jitter={:.3}%",
+                    st.target_fps, st.avg_fps, st.p1_low_fps, st.p01_low_fps, st.jitter_pct
+                );
+            }
+            if let (Some(path), Some(sha)) = (capture_path, rep.captured_png_sha256) {
+                println!(
+                    "  Capture: {} (sha256={}, non_black_px={})",
+                    path.display(),
+                    sha,
+                    rep.captured_non_black_pixels
+                );
+            }
+            if snap.rows_lost == 0 && rep.clean_shutdown {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(err) => {
+            eprintln!("AnotherLayer demo-window failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     match parse_cli_args_from(env::args().skip(1)) {
         Ok(CliCommand::Help) => {
@@ -1286,6 +1506,14 @@ fn main() -> ExitCode {
             json_only,
             out_path,
         }) => run_compat_report(json_only, out_path.as_deref()),
+        Ok(CliCommand::DemoWindow {
+            demo_frames,
+            width,
+            height,
+            present_mode,
+            fps,
+            capture_path,
+        }) => run_demo_window(demo_frames, width, height, present_mode, fps, capture_path),
         Ok(CliCommand::SelfTest) => run_self_test(),
         Ok(CliCommand::Inspect(path)) => run_inspect(&path),
         Err(msg) => {
@@ -1325,6 +1553,31 @@ mod tests {
                 out_path: Some(PathBuf::from("compat.json"))
             }
         );
+        assert_eq!(
+            parse_cli_args_from([
+                "--demo-window",
+                "--demo-frames",
+                "60",
+                "--width",
+                "1600",
+                "--height",
+                "900",
+                "--present-mode",
+                "fifo",
+                "--fps",
+                "0"
+            ])
+            .unwrap(),
+            CliCommand::DemoWindow {
+                demo_frames: Some(60),
+                width: 1600,
+                height: 900,
+                present_mode: PresentMode::Fifo,
+                fps: None,
+                capture_path: None,
+            }
+        );
+        assert!(parse_cli_args_from(["--demo-frames", "60"]).is_err());
         assert!(parse_cli_args_from(["--doctor", "--json"]).is_err());
         assert_eq!(
             parse_cli_args_from(["--self-test"]).unwrap(),

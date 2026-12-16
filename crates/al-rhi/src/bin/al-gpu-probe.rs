@@ -19,16 +19,16 @@ use al_rhi::{
     execute_rdna2_compute_alu, execute_rdna2_compute_loop, execute_rdna2_expanded_tex_branch,
     execute_rdna2_pkrtz, execute_rdna2_rayquery_triangle, execute_rdna2_ubo_compute,
     execute_rdna2_valu, negotiate_wsi_extensions, probe_display_capabilities, probe_host_wsi,
-    run_resize_smoke, AdaptiveBudgetConfig, AdaptiveVramController, AllocatorConfig,
-    AsyncComputeEnduranceEngine, AsyncComputeShaders, CommandQueueDesc, CommandQueueKind,
-    D3D12Device, ExternalVulkanPressure, GpuResourceAllocator, GraphicsDevice,
+    run_resize_smoke, run_swapchain_demo, AdaptiveBudgetConfig, AdaptiveVramController,
+    AllocatorConfig, AsyncComputeEnduranceEngine, AsyncComputeShaders, CommandQueueDesc,
+    CommandQueueKind, D3D12Device, ExternalVulkanPressure, GpuResourceAllocator, GraphicsDevice,
     M5RenderGraphShaders, M6MrtDeferredShaders, M8UpscalerPathMetrics, MemoryGrowthWatchdog,
     MemorySample, MipStreamConfig, Parity4kRunResult, PresentMode, PressureLevel,
-    ReferenceRhiDevice, SwapchainBridge, SwapchainColorFormat, SwapchainConfig, SwapchainState,
-    VendorDriverProfile, VulkanDevice, VulkanMipStreamPool, VulkanPlacedBlock,
-    VulkanStreamingConfig, VulkanStreamingEngine, WatchdogConfig, WatchdogVerdict, WsiPlatform,
-    WsiSessionHint, DEFAULT_REUSE_CACHE_CEILING_BYTES, M4_3D_HEIGHT, M4_3D_WIDTH, M4_4K_HEIGHT,
-    M4_4K_WIDTH, M5_PSO_MATRIX_FRAMES, ORACLE_TARGET_SIZE, VALU_MAX_ULP,
+    ReferenceRhiDevice, SwapchainBridge, SwapchainColorFormat, SwapchainConfig,
+    SwapchainDemoConfig, SwapchainState, VendorDriverProfile, VulkanDevice, VulkanMipStreamPool,
+    VulkanPlacedBlock, VulkanStreamingConfig, VulkanStreamingEngine, WatchdogConfig,
+    WatchdogVerdict, WsiPlatform, WsiSessionHint, DEFAULT_REUSE_CACHE_CEILING_BYTES, M4_3D_HEIGHT,
+    M4_3D_WIDTH, M4_4K_HEIGHT, M4_4K_WIDTH, M5_PSO_MATRIX_FRAMES, ORACLE_TARGET_SIZE, VALU_MAX_ULP,
 };
 use al_shader::{
     build_rdna2_ubo_compute_program, compile_m4_3d_fragment_shader, compile_m4_3d_vertex_shader,
@@ -83,6 +83,7 @@ enum ProbeMode {
     M7FullStack,
     M8PerfMatrix,
     M8Upscaler,
+    M8SwapchainPresent,
     Wsi,
     M4ValuParity,
     M4PkrtzParity,
@@ -120,6 +121,7 @@ fn default_trace_path(mode: ProbeMode) -> PathBuf {
         ProbeMode::M7FullStack => "progress/traces/m7-full-stack-hardware.json",
         ProbeMode::M8PerfMatrix => "progress/traces/m8-perf-matrix-hardware.json",
         ProbeMode::M8Upscaler => "progress/traces/m8-upscaler-hardware.json",
+        ProbeMode::M8SwapchainPresent => "progress/traces/m8-swapchain-present-hardware.json",
         ProbeMode::M4ValuParity => "progress/traces/m4-valu-parity-hardware.json",
         ProbeMode::M4PkrtzParity => "progress/traces/m4-pkrtz-parity-hardware.json",
         ProbeMode::Wsi => "progress/traces/wsi-probe.json",
@@ -293,6 +295,10 @@ fn main() -> ExitCode {
                 mode = ProbeMode::M8Upscaler;
                 i += 1;
             }
+            "--m8-swapchain-present" => {
+                mode = ProbeMode::M8SwapchainPresent;
+                i += 1;
+            }
             "--wsi-probe" => {
                 mode = ProbeMode::Wsi;
                 i += 1;
@@ -337,7 +343,7 @@ fn main() -> ExitCode {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: al-gpu-probe [--m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m4-valu-parity | --m5-soak | --m5-30min-soak | --m5-render-graph | --m5-pso-matrix | --m5-pm4-live | --m6-mrt-deferred | --m6-async-endurance | --m6-async-shader-pool | --m6-hdr-drs | --m6-wave-ballot | --m6-csm-indirect | --m6-gpu-cull-hiz | --m6-tiled-ssao | --m6-skinning-particles | --m6-taa-ibl | --m7-volumetric-ssr | --m7-rt-hybrid | --m7-shader-isa | --m7-meshlet-lod | --m7-full-stack | --m8-perf-matrix | --m8-upscaler | --wsi-probe] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]"
+                    "Usage: al-gpu-probe [--m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m4-valu-parity | --m5-soak | --m5-30min-soak | --m5-render-graph | --m5-pso-matrix | --m5-pm4-live | --m6-mrt-deferred | --m6-async-endurance | --m6-async-shader-pool | --m6-hdr-drs | --m6-wave-ballot | --m6-csm-indirect | --m6-gpu-cull-hiz | --m6-tiled-ssao | --m6-skinning-particles | --m6-taa-ibl | --m7-volumetric-ssr | --m7-rt-hybrid | --m7-shader-isa | --m7-meshlet-lod | --m7-full-stack | --m8-perf-matrix | --m8-upscaler | --m8-swapchain-present | --wsi-probe] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -429,6 +435,9 @@ fn main() -> ExitCode {
         }
         ProbeMode::M8Upscaler => {
             return run_m8_upscaler_probe(out_path, capture_dir);
+        }
+        ProbeMode::M8SwapchainPresent => {
+            return run_m8_swapchain_present_probe(out_path, capture_dir);
         }
         ProbeMode::Wsi => return run_wsi_probe(out_path),
         ProbeMode::M4ValuParity => return run_m4_valu_parity_probe(out_path),
@@ -13792,6 +13801,362 @@ fn run_m8_upscaler_probe(out_path: PathBuf, capture_dir: Option<PathBuf>) -> Exi
     }
     println!(
         "[trace] wrote M8 Upscaler hardware telemetry to {} ({} B, rows_lost={})",
+        out_path.display(),
+        full_json.len(),
+        snap.rows_lost
+    );
+    ExitCode::SUCCESS
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_m8_swapchain_present_probe(out_path: PathBuf, capture_dir: Option<PathBuf>) -> ExitCode {
+    let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+        "m8-swapchain-present-hardware",
+        "AnotherLayer",
+        "m8-swapchain-present",
+        HostCpuFeatures {
+            sse4_2: true,
+            avx: true,
+            avx2: true,
+            xsave: true,
+            sse4a_supported: false,
+            clzero_supported: false,
+        },
+        false,
+        RunKind::LiveHardware,
+    ));
+
+    let vk_dev = match VulkanDevice::new_best_hardware_wsi(Some(&recorder)) {
+        Ok(dev) => dev,
+        Err(err) => {
+            eprintln!("VulkanDevice (WSI) bring-up failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    let d3d_dev = D3D12Device::new_best_hardware(Some(&recorder)).ok();
+    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+    let d3d_dev: Option<D3D12Device> = None;
+
+    let temp_png = std::env::temp_dir().join(format!(
+        "al_m8_swapchain_present_{}.png",
+        std::process::id()
+    ));
+    let (png_path, cleanup_temp) = match &capture_dir {
+        Some(dir) => {
+            if let Err(err) = fs::create_dir_all(dir) {
+                eprintln!("Failed to create capture dir {}: {err}", dir.display());
+                return ExitCode::FAILURE;
+            }
+            (dir.join("m8_swapchain_present_rtx4060ti.png"), false)
+        }
+        None => (temp_png.clone(), true),
+    };
+
+    let cfg = SwapchainDemoConfig {
+        title: "AnotherLayer — M8 Live Vulkan Swapchain Verification".to_owned(),
+        width: 1280,
+        height: 720,
+        demo_frames: Some(75),
+        preferred_present_mode: PresentMode::Mailbox,
+        target_fps: Some(60),
+        pacer_warmup_frames: 15,
+        simulated_resize_sequence: vec![(4, 960, 540), (10, 1280, 720)],
+        capture_png_path: Some(png_path.clone()),
+        force_headless: false,
+    };
+
+    let report = match run_swapchain_demo(&vk_dev, &cfg, Some(&recorder)) {
+        Ok(r) => r,
+        Err(err) => {
+            if cleanup_temp {
+                let _ = fs::remove_file(&temp_png);
+            }
+            eprintln!("M8 Swapchain Present demo failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if cleanup_temp {
+        let _ = fs::remove_file(&temp_png);
+    } else {
+        println!(
+            "[capture] wrote {}x{} swapchain capture PNG: {} (sha256={}, non_black_px={})",
+            report.final_extent.0,
+            report.final_extent.1,
+            png_path.display(),
+            report.captured_png_sha256.as_deref().unwrap_or("none"),
+            report.captured_non_black_pixels
+        );
+    }
+
+    let (pacer_avg_fps, pacer_1pct, pacer_01pct, pacer_jitter_pct, pacer_frames) =
+        match report.pacer_stats {
+            Some(st) => (
+                st.avg_fps,
+                st.p1_low_fps,
+                st.p01_low_fps,
+                st.jitter_pct,
+                st.frame_count,
+            ),
+            None => (0.0, 0.0, 0.0, 100.0, 0),
+        };
+
+    println!(
+        "[m8-swapchain-present] platform={} (headless={}) | device=`{}` | fmt={} mode={} imgs={} in_flight={} | presented={} | resizes={} recreates={} ood/subopt={} | final={}x{} | FramePacer AVG={:.2} FPS 1%={:.2} jitter={:.3}% | GPU mean={:.1}us p50={:.1}us p99={:.1}us | non_black_px={} | clean_shutdown={}",
+        report.wsi_platform.as_str(),
+        report.is_headless_fallback,
+        report.device_name,
+        report.swapchain_format,
+        report.present_mode_selected.as_str(),
+        report.swapchain_image_count,
+        report.frames_in_flight,
+        report.frames_presented,
+        report.resize_events_observed,
+        report.swapchain_recreate_count,
+        report.out_of_date_or_suboptimal_count,
+        report.final_extent.0,
+        report.final_extent.1,
+        pacer_avg_fps,
+        pacer_1pct,
+        pacer_jitter_pct,
+        report.gpu_frame_mean_us,
+        report.gpu_frame_p50_us,
+        report.gpu_frame_p99_us,
+        report.captured_non_black_pixels,
+        report.clean_shutdown
+    );
+
+    if report.frames_presented != 75
+        || pacer_frames != 60
+        || report.swapchain_recreate_count < 2
+        || report.final_extent != (1280, 720)
+        || pacer_jitter_pct >= 4.0
+        || report.captured_non_black_pixels < 50_000
+        || !report.clean_shutdown
+    {
+        eprintln!(
+            "FAIL: M8 Swapchain Present gates failed (presented={}, paced={}, recreates={}, extent={:?}, jitter={:.3}%, non_black={})",
+            report.frames_presented,
+            pacer_frames,
+            report.swapchain_recreate_count,
+            report.final_extent,
+            pacer_jitter_pct,
+            report.captured_non_black_pixels
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let snap = recorder.snapshot(64);
+    assert!(
+        snap.is_lossless(),
+        "FlightRecorder must have rows_lost == 0"
+    );
+
+    let base_json = snap.to_summary_json();
+    let without_brace = base_json
+        .trim_end()
+        .strip_suffix('}')
+        .expect("TelemetrySnapshot ends with brace")
+        .trim_end();
+
+    let vk_info = vk_dev.adapter_info();
+    let vk_budget_bytes = vk_dev
+        .query_memory_budget()
+        .map(|b| b.budget_bytes)
+        .unwrap_or(0);
+
+    let mut full_json = String::with_capacity(base_json.len() + 4096);
+    full_json.push_str(without_brace);
+    full_json.push_str(",\n");
+    full_json.push_str("  \"m8_swapchain_present\": {\n");
+    let _ = writeln!(
+        full_json,
+        "    \"device_name\": \"{}\",",
+        escape_json(&report.device_name)
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"api_version\": \"{}\",",
+        escape_json(&report.api_version)
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"wsi_platform\": \"{}\",",
+        report.wsi_platform.as_str()
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"is_headless_fallback\": {},",
+        report.is_headless_fallback
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"swapchain_vk_format\": {},",
+        report.swapchain_format
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"swapchain_color_space\": {},",
+        report.swapchain_color_space
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"present_mode\": \"{}\",",
+        report.present_mode_selected.as_str()
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"swapchain_image_count\": {},",
+        report.swapchain_image_count
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"frames_in_flight\": {},",
+        report.frames_in_flight
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"frames_presented\": {},",
+        report.frames_presented
+    );
+    let _ = writeln!(full_json, "    \"paced_steady_frames\": {},", pacer_frames);
+    let _ = writeln!(
+        full_json,
+        "    \"resize_events_observed\": {},",
+        report.resize_events_observed
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"swapchain_recreate_count\": {},",
+        report.swapchain_recreate_count
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"out_of_date_or_suboptimal_count\": {},",
+        report.out_of_date_or_suboptimal_count
+    );
+    let _ = writeln!(full_json, "    \"final_width\": {},", report.final_extent.0);
+    let _ = writeln!(
+        full_json,
+        "    \"final_height\": {},",
+        report.final_extent.1
+    );
+    let _ = writeln!(full_json, "    \"avg_fps\": {:.2},", pacer_avg_fps);
+    let _ = writeln!(full_json, "    \"p1_low_fps\": {:.2},", pacer_1pct);
+    let _ = writeln!(full_json, "    \"p01_low_fps\": {:.2},", pacer_01pct);
+    let _ = writeln!(full_json, "    \"jitter_pct\": {:.3},", pacer_jitter_pct);
+    let _ = writeln!(
+        full_json,
+        "    \"gpu_frame_mean_us\": {:.2},",
+        report.gpu_frame_mean_us
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"gpu_frame_p50_us\": {:.2},",
+        report.gpu_frame_p50_us
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"gpu_frame_p99_us\": {:.2},",
+        report.gpu_frame_p99_us
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"captured_non_black_pixels\": {},",
+        report.captured_non_black_pixels
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"captured_png_sha256\": \"{}\",",
+        report.captured_png_sha256.as_deref().unwrap_or("")
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"clean_shutdown\": {}",
+        report.clean_shutdown
+    );
+    full_json.push_str("  },\n");
+    full_json.push_str("  \"hardware\": {\n");
+    full_json.push_str("    \"vulkan\": {\n");
+    let _ = writeln!(
+        full_json,
+        "      \"device_name\": \"{}\",",
+        escape_json(&vk_info.device_name)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"vendor_id\": \"0x{:04x}\",",
+        vk_info.vendor_id
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"device_id\": \"0x{:04x}\",",
+        vk_info.device_id
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"api_version\": \"{}\",",
+        vk_info.api_version_string()
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"luid_hex\": \"{}\",",
+        format_luid_hex(&vk_info.adapter_luid)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"memory_budget_bytes\": {}",
+        vk_budget_bytes
+    );
+    full_json.push_str("    },\n");
+    if let Some(d3d_dev) = d3d_dev.as_ref() {
+        let d3d_info = d3d_dev.adapter_info();
+        let d3d_caps = d3d_dev.capabilities().d3d12.expect("d3d12 caps");
+        let (d3d_budget_b, d3d_usage_b, _, _) =
+            d3d_dev.query_video_memory_details().unwrap_or((0, 0, 0, 0));
+        full_json.push_str("    \"d3d12\": {\n");
+        let _ = writeln!(
+            full_json,
+            "      \"device_name\": \"{}\",",
+            escape_json(&d3d_info.description)
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"luid_hex\": \"{}\",",
+            format_luid_hex(&d3d_dev.capabilities().adapter_luid)
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"shader_model\": \"{}.{}\",",
+            d3d_caps.shader_model_major, d3d_caps.shader_model_minor
+        );
+        let _ = writeln!(full_json, "      \"dxr_tier\": {},", d3d_caps.dxr_tier);
+        let _ = writeln!(
+            full_json,
+            "      \"memory_budget_bytes\": {},",
+            d3d_budget_b
+        );
+        let _ = writeln!(full_json, "      \"memory_used_bytes\": {}", d3d_usage_b);
+        full_json.push_str("    }\n");
+    } else {
+        full_json.push_str("    \"d3d12\": null\n");
+    }
+    full_json.push_str("  }\n");
+    full_json.push_str("}\n");
+
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    if let Err(err) = fs::write(&out_path, &full_json) {
+        eprintln!("Failed to write {}: {err}", out_path.display());
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "[trace] wrote M8 Swapchain Present hardware telemetry to {} ({} B, rows_lost={})",
         out_path.display(),
         full_json.len(),
         snap.rows_lost

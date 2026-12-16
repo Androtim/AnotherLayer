@@ -22,7 +22,7 @@ use al_core::{
     AlError, ErrorKind, FlightRecorder, SubsystemDomain, TelemetryMemoryClass, TelemetryValue,
 };
 use std::collections::BTreeMap;
-use std::ffi::{c_void, CStr};
+use std::ffi::{c_void, CStr, CString};
 use std::mem::{size_of, zeroed};
 use std::ptr;
 use std::sync::OnceLock;
@@ -87,7 +87,7 @@ pub(crate) const VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO: u32 = 2;
 pub(crate) const VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO: u32 = 3;
 pub(crate) const VK_STRUCTURE_TYPE_SUBMIT_INFO: u32 = 4;
 pub(crate) const VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO: u32 = 5;
-const VK_STRUCTURE_TYPE_FENCE_CREATE_INFO: u32 = 8;
+pub(crate) const VK_STRUCTURE_TYPE_FENCE_CREATE_INFO: u32 = 8;
 pub(crate) const VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO: u32 = 9;
 pub(crate) const VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO: u32 = 12;
 pub(crate) const VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO: u32 = 14;
@@ -616,9 +616,9 @@ pub(crate) struct VkSemaphoreSignalInfo {
 
 #[repr(C)]
 pub(crate) struct VkFenceCreateInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    flags: VkFlags,
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *const c_void,
+    pub(crate) flags: VkFlags,
 }
 
 #[repr(C)]
@@ -1101,6 +1101,7 @@ type FnCreateFence = unsafe extern "system" fn(
 type FnDestroyFence = unsafe extern "system" fn(VkDevice, VkFence, *const c_void);
 type FnWaitForFences =
     unsafe extern "system" fn(VkDevice, u32, *const VkFence, VkBool32, u64) -> VkResult;
+type FnResetFences = unsafe extern "system" fn(VkDevice, u32, *const VkFence) -> VkResult;
 type FnCreateCommandPool = unsafe extern "system" fn(
     VkDevice,
     *const VkCommandPoolCreateInfo,
@@ -1115,6 +1116,7 @@ type FnAllocateCommandBuffers = unsafe extern "system" fn(
 ) -> VkResult;
 type FnFreeCommandBuffers =
     unsafe extern "system" fn(VkDevice, VkCommandPool, u32, *const VkCommandBuffer);
+type FnResetCommandBuffer = unsafe extern "system" fn(VkCommandBuffer, VkFlags) -> VkResult;
 type FnBeginCommandBuffer =
     unsafe extern "system" fn(VkCommandBuffer, *const VkCommandBufferBeginInfo) -> VkResult;
 type FnEndCommandBuffer = unsafe extern "system" fn(VkCommandBuffer) -> VkResult;
@@ -1235,6 +1237,7 @@ type FnCmdSetScissor = unsafe extern "system" fn(VkCommandBuffer, u32, u32, *con
 type FnCmdBindVertexBuffers =
     unsafe extern "system" fn(VkCommandBuffer, u32, u32, *const VkBuffer, *const VkDeviceSize);
 type FnCmdBindIndexBuffer = unsafe extern "system" fn(VkCommandBuffer, VkBuffer, VkDeviceSize, u32);
+type FnCmdDraw = unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32, u32);
 type FnCmdDrawIndexed = unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32, i32, u32);
 pub(crate) type FnCmdPushConstants =
     unsafe extern "system" fn(VkCommandBuffer, VkPipelineLayout, VkFlags, u32, u32, *const c_void);
@@ -1369,7 +1372,7 @@ impl VulkanLoader {
         Ok(std::mem::transmute_copy(&p))
     }
 
-    unsafe fn instance_proc<T: Copy>(
+    pub(crate) unsafe fn instance_proc<T: Copy>(
         &self,
         instance: VkInstance,
         name: &'static [u8],
@@ -1467,10 +1470,12 @@ pub(crate) struct DeviceFns {
     pub(crate) create_fence: FnCreateFence,
     pub(crate) destroy_fence: FnDestroyFence,
     pub(crate) wait_for_fences: FnWaitForFences,
+    pub(crate) reset_fences: FnResetFences,
     pub(crate) create_command_pool: FnCreateCommandPool,
     pub(crate) destroy_command_pool: FnDestroyCommandPool,
     pub(crate) allocate_command_buffers: FnAllocateCommandBuffers,
     pub(crate) free_command_buffers: FnFreeCommandBuffers,
+    pub(crate) reset_command_buffer: FnResetCommandBuffer,
     pub(crate) begin_command_buffer: FnBeginCommandBuffer,
     pub(crate) end_command_buffer: FnEndCommandBuffer,
     pub(crate) queue_submit: FnQueueSubmit,
@@ -1507,6 +1512,7 @@ pub(crate) struct DeviceFns {
     pub(crate) cmd_set_scissor: FnCmdSetScissor,
     pub(crate) cmd_bind_vertex_buffers: FnCmdBindVertexBuffers,
     pub(crate) cmd_bind_index_buffer: FnCmdBindIndexBuffer,
+    pub(crate) cmd_draw: FnCmdDraw,
     pub(crate) cmd_draw_indexed: FnCmdDrawIndexed,
     pub(crate) cmd_push_constants: FnCmdPushConstants,
 }
@@ -1534,6 +1540,13 @@ pub(crate) unsafe fn device_proc<T: Copy>(
 
 pub(crate) fn create_instance_and_fns(
 ) -> Result<(VulkanLoader, VkInstance, InstanceFns, u32), AlError> {
+    let (loader, instance, fns, api, _) = create_instance_and_fns_with_extensions(&[])?;
+    Ok((loader, instance, fns, api))
+}
+
+pub(crate) fn create_instance_and_fns_with_extensions(
+    requested_exts: &[&str],
+) -> Result<(VulkanLoader, VkInstance, InstanceFns, u32, Vec<String>), AlError> {
     let loader = VulkanLoader::open()?;
     let create_instance: FnCreateInstance = unsafe { loader.global_proc(b"vkCreateInstance\0") }?;
 
@@ -1546,6 +1559,24 @@ pub(crate) fn create_instance_and_fns(
             instance_api = reported;
         }
     }
+
+    let mut enabled_ext_names: Vec<String> = Vec::new();
+    let mut enabled_ext_cstrs: Vec<CString> = Vec::new();
+    if !requested_exts.is_empty() {
+        let available = enumerate_vulkan_instance_extensions().unwrap_or_default();
+        for &req in requested_exts {
+            if available.iter().any(|e| e == req) && !enabled_ext_names.iter().any(|e| e == req) {
+                if let Ok(cs) = CString::new(req) {
+                    enabled_ext_names.push(req.to_owned());
+                    enabled_ext_cstrs.push(cs);
+                }
+            }
+        }
+    }
+    let ext_ptrs: Vec<*const u8> = enabled_ext_cstrs
+        .iter()
+        .map(|c| c.as_ptr().cast::<u8>())
+        .collect();
 
     let app_name = b"AnotherLayer\0";
     let engine_name = b"al-rhi\0";
@@ -1565,8 +1596,12 @@ pub(crate) fn create_instance_and_fns(
         p_application_info: &app_info,
         enabled_layer_count: 0,
         pp_enabled_layer_names: ptr::null(),
-        enabled_extension_count: 0,
-        pp_enabled_extension_names: ptr::null(),
+        enabled_extension_count: ext_ptrs.len() as u32,
+        pp_enabled_extension_names: if ext_ptrs.is_empty() {
+            ptr::null()
+        } else {
+            ext_ptrs.as_ptr()
+        },
     };
 
     let mut instance: VkInstance = ptr::null_mut();
@@ -1599,7 +1634,7 @@ pub(crate) fn create_instance_and_fns(
         }
     };
 
-    Ok((loader, instance, fns, instance_api))
+    Ok((loader, instance, fns, instance_api, enabled_ext_names))
 }
 
 fn cstr_from_fixed(bytes: &[u8]) -> String {
@@ -1922,10 +1957,12 @@ impl DeviceFns {
             create_fence: device_proc(gdpa, device, b"vkCreateFence\0")?,
             destroy_fence: device_proc(gdpa, device, b"vkDestroyFence\0")?,
             wait_for_fences: device_proc(gdpa, device, b"vkWaitForFences\0")?,
+            reset_fences: device_proc(gdpa, device, b"vkResetFences\0")?,
             create_command_pool: device_proc(gdpa, device, b"vkCreateCommandPool\0")?,
             destroy_command_pool: device_proc(gdpa, device, b"vkDestroyCommandPool\0")?,
             allocate_command_buffers: device_proc(gdpa, device, b"vkAllocateCommandBuffers\0")?,
             free_command_buffers: device_proc(gdpa, device, b"vkFreeCommandBuffers\0")?,
+            reset_command_buffer: device_proc(gdpa, device, b"vkResetCommandBuffer\0")?,
             begin_command_buffer: device_proc(gdpa, device, b"vkBeginCommandBuffer\0")?,
             end_command_buffer: device_proc(gdpa, device, b"vkEndCommandBuffer\0")?,
             queue_submit: device_proc(gdpa, device, b"vkQueueSubmit\0")?,
@@ -1970,6 +2007,7 @@ impl DeviceFns {
             cmd_set_scissor: device_proc(gdpa, device, b"vkCmdSetScissor\0")?,
             cmd_bind_vertex_buffers: device_proc(gdpa, device, b"vkCmdBindVertexBuffers\0")?,
             cmd_bind_index_buffer: device_proc(gdpa, device, b"vkCmdBindIndexBuffer\0")?,
+            cmd_draw: device_proc(gdpa, device, b"vkCmdDraw\0")?,
             cmd_draw_indexed: device_proc(gdpa, device, b"vkCmdDrawIndexed\0")?,
             cmd_push_constants: device_proc(gdpa, device, b"vkCmdPushConstants\0")?,
         })
@@ -1989,6 +2027,8 @@ pub struct VulkanDevice {
     adapter_info: VulkanAdapterInfo,
     caps: RhiCapabilities,
     dynamic_rendering_enabled: bool,
+    enabled_instance_extensions: Vec<String>,
+    swapchain_extension_enabled: bool,
     queues: BTreeMap<u64, CommandQueueDesc>,
     next_queue_id: u64,
     fences: BTreeMap<u64, VkSemaphore>,
@@ -2003,7 +2043,32 @@ impl VulkanDevice {
     /// Opens the best available Vulkan 1.3/1.4 hardware adapter (preferring discrete GPU
     /// meeting `VulkanCapabilities::meets_baseline()`).
     pub fn new_best_hardware(recorder: Option<&FlightRecorder>) -> Result<Self, AlError> {
-        let (loader, instance, instance_fns, instance_api) = create_instance_and_fns()?;
+        Self::new_best_hardware_inner(false, recorder)
+    }
+
+    /// Opens the best available Vulkan 1.3/1.4 hardware adapter with WSI surface and
+    /// `VK_KHR_swapchain` extensions enabled whenever supported by the host ICD/driver.
+    pub fn new_best_hardware_wsi(recorder: Option<&FlightRecorder>) -> Result<Self, AlError> {
+        Self::new_best_hardware_inner(true, recorder)
+    }
+
+    fn new_best_hardware_inner(
+        enable_wsi: bool,
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<Self, AlError> {
+        let requested_inst_exts: &[&str] = if enable_wsi {
+            &[
+                "VK_KHR_surface",
+                "VK_KHR_win32_surface",
+                "VK_KHR_xcb_surface",
+                "VK_KHR_wayland_surface",
+                "VK_EXT_swapchain_colorspace",
+            ]
+        } else {
+            &[]
+        };
+        let (loader, instance, instance_fns, instance_api, enabled_instance_extensions) =
+            create_instance_and_fns_with_extensions(requested_inst_exts)?;
 
         let mut count = 0u32;
         let res = unsafe {
@@ -2116,6 +2181,14 @@ impl VulkanDevice {
         }
         if adapter_info.capabilities.pageable_device_local_memory {
             ext_names.push(c"VK_EXT_pageable_device_local_memory".as_ptr().cast());
+        }
+        let swapchain_extension_enabled = enable_wsi
+            && enabled_instance_extensions
+                .iter()
+                .any(|e| e == "VK_KHR_surface")
+            && adapter_info.vk_khr_swapchain;
+        if swapchain_extension_enabled {
+            ext_names.push(c"VK_KHR_swapchain".as_ptr().cast());
         }
 
         let ray_tracing_enabled = adapter_info.ray_tracing_supported;
@@ -2375,6 +2448,8 @@ impl VulkanDevice {
             adapter_info,
             caps,
             dynamic_rendering_enabled: dynamic_rendering,
+            enabled_instance_extensions,
+            swapchain_extension_enabled,
             queues: BTreeMap::new(),
             next_queue_id: 1,
             fences: BTreeMap::new(),
@@ -2438,6 +2513,31 @@ impl VulkanDevice {
     #[must_use]
     pub(crate) const fn vk_device(&self) -> VkDevice {
         self.device
+    }
+
+    #[must_use]
+    pub(crate) const fn vk_instance(&self) -> VkInstance {
+        self.instance
+    }
+
+    #[must_use]
+    pub(crate) const fn vk_physical_device(&self) -> VkPhysicalDevice {
+        self.physical_device
+    }
+
+    #[must_use]
+    pub(crate) const fn vk_loader(&self) -> &VulkanLoader {
+        &self._loader
+    }
+
+    #[must_use]
+    pub fn enabled_instance_extensions(&self) -> &[String] {
+        &self.enabled_instance_extensions
+    }
+
+    #[must_use]
+    pub const fn swapchain_extension_enabled(&self) -> bool {
+        self.swapchain_extension_enabled
     }
 
     #[must_use]
