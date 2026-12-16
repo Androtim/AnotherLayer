@@ -93,7 +93,12 @@ const OP_LABEL: u16 = 248;
 const OP_BRANCH: u16 = 249;
 const OP_BRANCH_CONDITIONAL: u16 = 250;
 const OP_RETURN: u16 = 253;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformBallot (opcode 339)
 const OP_GROUP_NON_UNIFORM_BALLOT: u16 = 339;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformBallotBitCount (opcode 342)
+const OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT: u16 = 342;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformFAdd (opcode 350)
+const OP_GROUP_NON_UNIFORM_F_ADD: u16 = 350;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformQuadBroadcast (opcode 365)
 const OP_GROUP_NON_UNIFORM_QUAD_BROADCAST: u16 = 365;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformQuadSwap (opcode 366)
@@ -114,6 +119,7 @@ const OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR: u16 = 6025;
 const CAP_SHADER: u32 = 1;
 const CAP_INT64: u32 = 11;
 const CAP_GROUP_NON_UNIFORM: u32 = 61;
+const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
 const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
 const CAP_GROUP_NON_UNIFORM_QUAD: u32 = 68;
 const CAP_RAY_QUERY_KHR: u32 = 4472;
@@ -158,6 +164,7 @@ const GLSL_STD_450_FMA: u32 = 50;
 
 const SCOPE_DEVICE: u32 = 1;
 const SCOPE_SUBGROUP: u32 = 3;
+const GROUP_OP_REDUCE: u32 = 0;
 const SEMANTICS_NONE: u32 = 0;
 
 /// Structural validation report for emitted SPIR-V binaries.
@@ -270,6 +277,7 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, RexsError
     let mut uses_image_sampling = false;
     let mut uses_bindless_descriptors = false;
     let mut uses_subgroup = false;
+    let mut uses_subgroup_arithmetic = false;
     let mut uses_quad = false;
     let mut uses_u64 = false;
     let mut uses_gid = false;
@@ -328,9 +336,14 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, RexsError
                 IrOp::SubgroupBallot { .. }
                 | IrOp::SubgroupBallotLo { .. }
                 | IrOp::SubgroupBallotHi { .. }
+                | IrOp::SubgroupBallotBitCount { .. }
                 | IrOp::WaveSplitMaskLo { .. }
                 | IrOp::WaveSplitMaskHi { .. }
                 | IrOp::SubgroupWqmNative(_) => uses_subgroup = true,
+                IrOp::SubgroupFAddReduce { .. } => {
+                    uses_subgroup = true;
+                    uses_subgroup_arithmetic = true;
+                }
                 IrOp::SubgroupQuadBroadcast { .. }
                 | IrOp::SubgroupQuadSwapHorizontal(_)
                 | IrOp::SubgroupQuadSwapVertical(_)
@@ -605,6 +618,9 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, RexsError
     if uses_subgroup {
         w.emit(OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM]);
         w.emit(OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM_BALLOT]);
+    }
+    if uses_subgroup_arithmetic {
+        w.emit(OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM_ARITHMETIC]);
     }
     if uses_quad {
         w.emit(OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM_QUAD]);
@@ -1662,6 +1678,29 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, RexsError
                     w.emit(OP_COMPOSITE_EXTRACT, &[t_u32, lane_word, ballot, comp]);
                     val_map.insert(inst.result.unwrap(), lane_word);
                 }
+                IrOp::SubgroupBallotBitCount { pred } => {
+                    let scope = u32_map[&SCOPE_SUBGROUP];
+                    let ballot = w.alloc_id();
+                    let bit_count = w.alloc_id();
+                    w.emit(
+                        OP_GROUP_NON_UNIFORM_BALLOT,
+                        &[t_v4u32, ballot, scope, lookup(*pred)?],
+                    );
+                    w.emit(
+                        OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT,
+                        &[t_u32, bit_count, scope, GROUP_OP_REDUCE, ballot],
+                    );
+                    val_map.insert(inst.result.unwrap(), bit_count);
+                }
+                IrOp::SubgroupFAddReduce { val } => {
+                    let scope = u32_map[&SCOPE_SUBGROUP];
+                    let sum_id = w.alloc_id();
+                    w.emit(
+                        OP_GROUP_NON_UNIFORM_F_ADD,
+                        &[t_f32, sum_id, scope, GROUP_OP_REDUCE, lookup(*val)?],
+                    );
+                    val_map.insert(inst.result.unwrap(), sum_id);
+                }
                 IrOp::WaveSplitMaskLo { mask64 } | IrOp::WaveSplitMaskHi { mask64 } => {
                     val_map.insert(inst.result.unwrap(), lookup(*mask64)?);
                 }
@@ -2041,6 +2080,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, RexsError>
                 uses_ray_query = true;
             }
             OP_GROUP_NON_UNIFORM_BALLOT
+            | OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT
+            | OP_GROUP_NON_UNIFORM_F_ADD
             | OP_GROUP_NON_UNIFORM_QUAD_BROADCAST
             | OP_GROUP_NON_UNIFORM_QUAD_SWAP => {
                 uses_subgroup_ops = true;
@@ -2135,6 +2176,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, RexsError>
             | OP_PHI
             | OP_EXT_INST
             | OP_GROUP_NON_UNIFORM_BALLOT
+            | OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT
+            | OP_GROUP_NON_UNIFORM_F_ADD
             | OP_GROUP_NON_UNIFORM_QUAD_BROADCAST
             | OP_GROUP_NON_UNIFORM_QUAD_SWAP
             | OP_RAY_QUERY_PROCEED_KHR
@@ -4724,6 +4767,149 @@ pub fn compile_m6_deferred_lighting_fragment_shader(
     )
 }
 
+/// Default predicate threshold used by the M6 subgroup ballot & wave reduction shader.
+pub const M6_WAVE_BALLOT_THRESHOLD: f32 = 1.0;
+
+/// CPU reference output per lane for [`reference_m6_wave_ballot`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct M6WaveBallotReference {
+    pub subgroup_size: u32,
+    pub ballot_lo: Vec<u32>,
+    pub ballot_hi: Vec<u32>,
+    pub bit_count: Vec<u32>,
+    pub wave_sum: Vec<f32>,
+}
+
+/// Pure-Rust reference simulating SPIR-V `OpGroupNonUniformBallot` +
+/// `OpGroupNonUniformBallotBitCount` + `OpGroupNonUniformFAdd` over `inputs` for `subgroup_size`.
+#[must_use]
+pub fn reference_m6_wave_ballot(
+    inputs: &[f32],
+    threshold: f32,
+    subgroup_size: u32,
+) -> M6WaveBallotReference {
+    let sg = subgroup_size.clamp(1, 64) as usize;
+    let n = inputs.len();
+    let mut ballot_lo = vec![0u32; n];
+    let mut ballot_hi = vec![0u32; n];
+    let mut bit_count = vec![0u32; n];
+    let mut wave_sum = vec![0.0f32; n];
+
+    for sg_start in (0..n).step_by(sg) {
+        let sg_end = (sg_start + sg).min(n);
+        let mut mask64 = 0u64;
+        let mut sum = 0.0f32;
+        for (local_lane, &val) in inputs[sg_start..sg_end].iter().enumerate() {
+            if val > threshold {
+                mask64 |= 1u64 << local_lane;
+            }
+            sum += val;
+        }
+        let lo = (mask64 & 0xFFFF_FFFF) as u32;
+        let hi = ((mask64 >> 32) & 0xFFFF_FFFF) as u32;
+        let cnt = mask64.count_ones();
+        for idx in sg_start..sg_end {
+            ballot_lo[idx] = lo;
+            ballot_hi[idx] = hi;
+            bit_count[idx] = cnt;
+            wave_sum[idx] = sum;
+        }
+    }
+
+    M6WaveBallotReference {
+        subgroup_size: sg as u32,
+        ballot_lo,
+        ballot_hi,
+        bit_count,
+        wave_sum,
+    }
+}
+
+/// Builds an AMD RDNA2 compute kernel that tests:
+/// - `v_cmp_gt_f32` + `s_mov_b64 s[24:25], vcc` (`OpGroupNonUniformBallot`),
+/// - `s_bcnt1_i32_b64 s26, s[24:25]` (`OpGroupNonUniformBallotBitCount`), and
+/// - `v_add_f32_dpp` butterfly reduction (`OpGroupNonUniformFAdd`).
+// Spec: https://gpuopen.com/documentation/amd-isa-documentation/
+#[must_use]
+pub fn build_rdna2_m6_wave_ballot_program() -> Vec<u32> {
+    let mut enc = Rdna2Encoder::new();
+    // Load input[gid] from binding 0 (s[0:3]) into v1.
+    enc.buffer_load_dword(1, 0, 0, 0);
+    // Compare v1 > 1.0f32 -> VCC predicate mask.
+    enc.v_mov_b32(
+        6,
+        Rdna2Operand::InlineFloatBits(M6_WAVE_BALLOT_THRESHOLD.to_bits()),
+    );
+    enc.v_cmp_gt_f32(Rdna2Operand::Vgpr(1), 6);
+    // Capture 64-lane ballot into s[24:25] and count active lanes into s26.
+    enc.s_mov_b64(24, Rdna2Operand::VccLo);
+    enc.s_bcnt1_i32_b64(26, Rdna2Operand::Sgpr(24));
+    enc.v_mov_b32(3, Rdna2Operand::Sgpr(24));
+    enc.v_mov_b32(4, Rdna2Operand::Sgpr(25));
+    enc.v_mov_b32(5, Rdna2Operand::Sgpr(26));
+    // Cross-lane RDNA2 DPP16 butterfly sum reduction into v2.
+    enc.v_mov_b32(2, Rdna2Operand::Vgpr(1));
+    for dpp_ctrl in [0x111u16, 0x112, 0x114, 0x118, 0x142, 0x143] {
+        enc.v_add_f32_dpp(2, 2, 2, dpp_ctrl, 0xF, 0xF, true);
+    }
+    // Store per-lane outputs to bindings 1..=4 (s[4:7], s[8:11], s[12:15], s[16:19]).
+    enc.buffer_store_dword(3, 0, 4, 0);
+    enc.buffer_store_dword(4, 0, 8, 0);
+    enc.buffer_store_dword(5, 0, 12, 0);
+    enc.buffer_store_dword(2, 0, 16, 0);
+    enc.s_endpgm();
+    enc.finish()
+}
+
+/// Compiles the M6 RDNA2 Subgroup Ballot & Wave Reduction compute shader to SPIR-V 1.5.
+pub fn compile_m6_wave_ballot_shader(
+    wave_target: WaveTarget,
+    recorder: Option<&FlightRecorder>,
+) -> Result<CompiledRdna2Shader, RexsError> {
+    let words = build_rdna2_m6_wave_ballot_program();
+    let bindings = vec![
+        BindingDesc {
+            set: 0,
+            binding: 0,
+            kind: BindingKind::StorageBufferF32 { readonly: true },
+            name: "in_vals".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 1,
+            kind: BindingKind::StorageBufferU32 { readonly: false },
+            name: "out_ballot_lo".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 2,
+            kind: BindingKind::StorageBufferU32 { readonly: false },
+            name: "out_ballot_hi".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 3,
+            kind: BindingKind::StorageBufferU32 { readonly: false },
+            name: "out_bit_count".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 4,
+            kind: BindingKind::StorageBufferF32 { readonly: false },
+            name: "out_wave_sum".to_owned(),
+        },
+    ];
+    compile_rdna2_to_spirv(
+        "m6_rdna2_wave_ballot_reduce",
+        ShaderStage::Compute,
+        [64, 1, 1],
+        bindings,
+        &words,
+        wave_target,
+        recorder,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4805,6 +4991,12 @@ mod tests {
             ("OpReturn", OP_RETURN, 253),
             ("OpGroupNonUniformBallot", OP_GROUP_NON_UNIFORM_BALLOT, 339),
             (
+                "OpGroupNonUniformBallotBitCount",
+                OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT,
+                342,
+            ),
+            ("OpGroupNonUniformFAdd", OP_GROUP_NON_UNIFORM_F_ADD, 350),
+            (
                 "OpGroupNonUniformQuadBroadcast",
                 OP_GROUP_NON_UNIFORM_QUAD_BROADCAST,
                 365,
@@ -4857,6 +5049,7 @@ mod tests {
         assert_eq!(CAP_SHADER, 1);
         assert_eq!(CAP_INT64, 11);
         assert_eq!(CAP_GROUP_NON_UNIFORM, 61);
+        assert_eq!(CAP_GROUP_NON_UNIFORM_ARITHMETIC, 63);
         assert_eq!(CAP_GROUP_NON_UNIFORM_BALLOT, 64);
         assert_eq!(CAP_GROUP_NON_UNIFORM_QUAD, 68);
         assert_eq!(CAP_RAY_QUERY_KHR, 4472);
@@ -4978,5 +5171,39 @@ mod tests {
         // i=1: x=1.5 -> med3=1.5 -> 3.75
         assert_eq!(ref_vals[0], 2.75);
         assert_eq!(ref_vals[1], 3.75);
+    }
+
+    #[test]
+    fn compiles_m6_wave_ballot_and_reduction_for_wave32_and_wave64() {
+        for wt in [WaveTarget::Wave32, WaveTarget::Wave64] {
+            let compiled = compile_m6_wave_ballot_shader(wt, None)
+                .expect("M6 wave ballot + reduction compiles cleanly");
+            assert_eq!(compiled.spirv.words[0], SPIRV_MAGIC);
+            assert_eq!(compiled.spirv.words[1], SPIRV_VERSION_1_5);
+            assert!(compiled.spirv.validation.uses_subgroup_ops);
+            assert_eq!(compiled.ir_module.telemetry.wave64_ops_lowered, 4);
+            assert!(compiled
+                .spirv
+                .words
+                .iter()
+                .any(|&w| (w & 0xFFFF) as u16 == OP_GROUP_NON_UNIFORM_BALLOT));
+            assert!(compiled
+                .spirv
+                .words
+                .iter()
+                .any(|&w| (w & 0xFFFF) as u16 == OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT));
+            assert!(compiled
+                .spirv
+                .words
+                .iter()
+                .any(|&w| (w & 0xFFFF) as u16 == OP_GROUP_NON_UNIFORM_F_ADD));
+        }
+
+        let inputs: Vec<f32> = (0..64).map(|i| ((i % 7) as f32) * 0.4).collect();
+        let ref32 = reference_m6_wave_ballot(&inputs, M6_WAVE_BALLOT_THRESHOLD, 32);
+        let ref64 = reference_m6_wave_ballot(&inputs, M6_WAVE_BALLOT_THRESHOLD, 64);
+        assert_eq!(ref32.ballot_hi[0], 0);
+        assert_ne!(ref64.ballot_hi[0], 0);
+        assert_eq!(ref32.bit_count[0] + ref32.bit_count[32], ref64.bit_count[0]);
     }
 }

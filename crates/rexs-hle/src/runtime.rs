@@ -28,6 +28,10 @@ use crate::vfs::{SeekOrigin, VfsHandle, VfsRouter};
 use crate::video_bridge::{
     BinkFrameBuffersInfo, BinkHandle, BinkOpenOptions, BinkPlatformInfo, VideoBridgeRuntime,
 };
+use crate::vmem::{
+    GuestVmemManager, HeapHandle, MemoryBasicInformation, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
+    PAGE_READWRITE,
+};
 use crate::window::{CreateWindowDesc, WindowMessage, WindowRuntime, PM_REMOVE, SW_SHOW};
 use crate::xg_layout::{
     XgComputerHandle, XgLayoutRuntime, XgSwizzleMode, XgTextureDesc, XgTextureLayout,
@@ -207,8 +211,11 @@ impl Default for HleRuntimeConfig {
     }
 }
 
+/// Type alias for `HleRuntimeContext`.
+pub type HleRuntime = HleRuntimeContext;
+
 /// Stateful, pure-Rust HLE runtime context managing `XMem`, `XSystem`, `XAsync`/`XTaskQueue`,
-/// `DXGI`/`D3D12` RHI bridge handles, `DStorage` queues, and Win32 boot state.
+/// `DXGI`/`D3D12` RHI bridge handles, `DStorage` queues, `W^X` VMem/Heap, and Win32 boot state.
 pub struct HleRuntimeContext {
     config: HleRuntimeConfig,
     vram_ctrl: AdaptiveVramController,
@@ -234,6 +241,7 @@ pub struct HleRuntimeContext {
     pub input: Arc<InputRuntime>,
     pub window: Arc<WindowRuntime>,
     pub sys_services: Arc<SysServicesRuntime>,
+    pub vmem: Arc<GuestVmemManager>,
 }
 
 impl HleRuntimeContext {
@@ -250,6 +258,7 @@ impl HleRuntimeContext {
             Arc::clone(&next_handle_id),
             Arc::clone(&threading),
         ));
+        let vmem = Arc::new(GuestVmemManager::new());
         Ok(Self {
             config,
             vram_ctrl,
@@ -275,6 +284,7 @@ impl HleRuntimeContext {
             input,
             window,
             sys_services,
+            vmem,
         })
     }
 
@@ -292,6 +302,12 @@ impl HleRuntimeContext {
     #[must_use]
     pub fn threading_handle(&self) -> Arc<ThreadingRuntime> {
         Arc::clone(&self.threading)
+    }
+
+    /// Returns a cloned `Arc` to the `W^X`-enforcing `GuestVmemManager`.
+    #[must_use]
+    pub fn vmem_handle(&self) -> Arc<GuestVmemManager> {
+        Arc::clone(&self.vmem)
     }
 
     /// Returns a cloned `Arc` to the background `AsyncWorkerPool`.
@@ -1517,6 +1533,49 @@ pub enum HleCallArgs {
     },
     StorageContainerHandle(StorageContainerHandle),
     StorageProviderHandle(StorageProviderHandle),
+    VirtualAlloc {
+        addr: u64,
+        size: u64,
+        alloc_type: u32,
+        protect: u32,
+    },
+    VirtualProtect {
+        addr: u64,
+        size: u64,
+        new_protect: u32,
+    },
+    VirtualFree {
+        addr: u64,
+        size: u64,
+        free_type: u32,
+    },
+    VirtualQuery {
+        addr: u64,
+    },
+    HeapCreate {
+        options: u32,
+        initial_size: u64,
+        maximum_size: u64,
+    },
+    HeapAlloc {
+        heap: u64,
+        flags: u32,
+        bytes: u64,
+    },
+    HeapReAlloc {
+        heap: u64,
+        flags: u32,
+        ptr: u64,
+        bytes: u64,
+    },
+    HeapFree {
+        heap: u64,
+        flags: u32,
+        ptr: u64,
+    },
+    HeapDestroy {
+        heap: u64,
+    },
 }
 
 /// Typed return value emitted by `HleDispatchTable::dispatch`.
@@ -1565,6 +1624,7 @@ pub enum HleCallValue {
     I32(i32),
     StorageProvider(StorageProviderHandle),
     StorageContainer(StorageContainerHandle),
+    MemoryBasicInfo(MemoryBasicInformation),
 }
 
 /// Outcome returned by `HleDispatchTable::dispatch`.
@@ -1591,7 +1651,7 @@ impl HleDispatchTable {
     ) -> Result<HleCallOutcome, RexsError> {
         let symbol = resolve_import_symbol_name(dll, symbol);
         match symbol {
-            "XMemAlloc" | "XMemAllocDefault" | "VirtualAlloc" => {
+            "XMemAlloc" | "XMemAllocDefault" => {
                 let (size, alignment, tag) = match args {
                     HleCallArgs::Alloc {
                         size,
@@ -1601,30 +1661,27 @@ impl HleDispatchTable {
                     _ => (4096, 4096, 0),
                 };
                 let addr = ctx.xmem_alloc(size, alignment, tag, recorder)?;
-                if symbol == "VirtualAlloc" {
-                    recorder.record_hle_call(dll, symbol, HleCallDisposition::Handled);
-                }
                 Ok(HleCallOutcome {
                     disposition: HleCallDisposition::Handled,
                     value: HleCallValue::U64(addr),
                 })
             }
-            "XMemFree" | "XMemFreeDefault" | "VirtualFree" => {
+            "XMemFree" | "XMemFreeDefault" => {
                 let HleCallArgs::Free { addr } = args else {
                     return Err(RexsError::invalid_input(
                         "hle::dispatch",
-                        "XMemFree/VirtualFree requires HleCallArgs::Free",
+                        "XMemFree requires HleCallArgs::Free",
                     ));
                 };
                 let freed = ctx.xmem_free(addr, recorder)?;
-                if symbol == "VirtualFree" {
-                    recorder.record_hle_call(dll, symbol, HleCallDisposition::Handled);
-                }
                 Ok(HleCallOutcome {
                     disposition: HleCallDisposition::Handled,
                     value: HleCallValue::U64(freed),
                 })
             }
+            "VirtualAlloc" | "VirtualProtect" | "VirtualFree" | "VirtualQuery"
+            | "GetProcessHeap" | "HeapCreate" | "HeapAlloc" | "HeapReAlloc" | "HeapFree"
+            | "HeapDestroy" => dispatch_vmem_symbol(&ctx.vmem, dll, symbol, args, recorder),
             "XMemQueryTitleMemory" | "XMemGetVirtualMemoryInfo" => {
                 let dev_ref = rhi_device.as_deref();
                 let status = ctx.xmem_query_title_memory(dev_ref, recorder)?;
@@ -2650,6 +2707,16 @@ impl HleDispatchTable {
                     _ => unreachable!(),
                 }
             }
+            "VirtualAlloc" | "VirtualProtect" | "VirtualFree" | "VirtualQuery"
+            | "GetProcessHeap" | "HeapCreate" | "HeapAlloc" | "HeapReAlloc" | "HeapFree"
+            | "HeapDestroy" => {
+                let vmem = {
+                    ctx.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .vmem_handle()
+                };
+                dispatch_vmem_symbol(&vmem, dll, symbol, args, recorder)
+            }
             "CreateFileW" | "CreateFileA" | "ReadFile" | "GetFileSizeEx" | "SetFilePointerEx" => {
                 let vfs = {
                     ctx.lock()
@@ -3349,4 +3416,139 @@ impl GraphicsDevice for SimulatedRhiDevice {
         self.signaled_fences.push((fence, value));
         Ok(())
     }
+}
+
+fn dispatch_vmem_symbol(
+    vmem: &GuestVmemManager,
+    dll: &str,
+    symbol: &str,
+    args: HleCallArgs,
+    recorder: &FlightRecorder,
+) -> Result<HleCallOutcome, RexsError> {
+    let val = match symbol {
+        "VirtualAlloc" => {
+            let (addr, size, alloc_type, protect) = match args {
+                HleCallArgs::VirtualAlloc {
+                    addr,
+                    size,
+                    alloc_type,
+                    protect,
+                } => (Some(addr), size, alloc_type, protect),
+                HleCallArgs::Alloc { size, .. } => {
+                    (None, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+                }
+                _ => (None, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE),
+            };
+            let out = vmem.virtual_alloc(addr, size, alloc_type, protect)?;
+            HleCallValue::U64(out)
+        }
+        "VirtualProtect" => {
+            let HleCallArgs::VirtualProtect {
+                addr,
+                size,
+                new_protect,
+            } = args
+            else {
+                return Err(RexsError::invalid_input(
+                    "hle::dispatch",
+                    "VirtualProtect requires HleCallArgs::VirtualProtect",
+                ));
+            };
+            let old = vmem.virtual_protect(addr, size, new_protect)?;
+            HleCallValue::U32(old)
+        }
+        "VirtualFree" => {
+            let (addr, size, free_type) = match args {
+                HleCallArgs::VirtualFree {
+                    addr,
+                    size,
+                    free_type,
+                } => (addr, size, free_type),
+                HleCallArgs::Free { addr } => (addr, 0, MEM_RELEASE),
+                _ => {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "VirtualFree requires HleCallArgs::VirtualFree or HleCallArgs::Free",
+                    ))
+                }
+            };
+            let freed = vmem.virtual_free(addr, size, free_type)?;
+            HleCallValue::U64(freed)
+        }
+        "VirtualQuery" => {
+            let HleCallArgs::VirtualQuery { addr } = args else {
+                return Err(RexsError::invalid_input(
+                    "hle::dispatch",
+                    "VirtualQuery requires HleCallArgs::VirtualQuery",
+                ));
+            };
+            let mbi = vmem.virtual_query(addr)?;
+            HleCallValue::MemoryBasicInfo(mbi)
+        }
+        "GetProcessHeap" => HleCallValue::U64(vmem.get_process_heap().0),
+        "HeapCreate" => {
+            let (options, initial_size, maximum_size) = match args {
+                HleCallArgs::HeapCreate {
+                    options,
+                    initial_size,
+                    maximum_size,
+                } => (options, initial_size, maximum_size),
+                _ => (0, 65_536, 0),
+            };
+            let handle = vmem.heap_create(options, initial_size, maximum_size)?;
+            HleCallValue::U64(handle.0)
+        }
+        "HeapAlloc" => {
+            let HleCallArgs::HeapAlloc { heap, flags, bytes } = args else {
+                return Err(RexsError::invalid_input(
+                    "hle::dispatch",
+                    "HeapAlloc requires HleCallArgs::HeapAlloc",
+                ));
+            };
+            let ptr = vmem.heap_alloc(HeapHandle(heap), flags, bytes)?;
+            HleCallValue::U64(ptr)
+        }
+        "HeapReAlloc" => {
+            let HleCallArgs::HeapReAlloc {
+                heap,
+                flags,
+                ptr,
+                bytes,
+            } = args
+            else {
+                return Err(RexsError::invalid_input(
+                    "hle::dispatch",
+                    "HeapReAlloc requires HleCallArgs::HeapReAlloc",
+                ));
+            };
+            let new_ptr = vmem.heap_realloc(HeapHandle(heap), flags, ptr, bytes)?;
+            HleCallValue::U64(new_ptr)
+        }
+        "HeapFree" => {
+            let HleCallArgs::HeapFree { heap, flags, ptr } = args else {
+                return Err(RexsError::invalid_input(
+                    "hle::dispatch",
+                    "HeapFree requires HleCallArgs::HeapFree",
+                ));
+            };
+            let ok = vmem.heap_free(HeapHandle(heap), flags, ptr)?;
+            HleCallValue::Bool(ok)
+        }
+        "HeapDestroy" => {
+            let HleCallArgs::HeapDestroy { heap } = args else {
+                return Err(RexsError::invalid_input(
+                    "hle::dispatch",
+                    "HeapDestroy requires HleCallArgs::HeapDestroy",
+                ));
+            };
+            let ok = vmem.heap_destroy(HeapHandle(heap))?;
+            HleCallValue::Bool(ok)
+        }
+        _ => unreachable!(),
+    };
+    recorder.record_hle_call(dll, symbol, HleCallDisposition::Handled);
+    Ok(HleCallOutcome {
+        disposition: HleCallDisposition::Handled,
+        value: val,
+    })
 }

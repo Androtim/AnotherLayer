@@ -990,12 +990,67 @@ fn dispatch_iat_call(
     }
 
     let args = match symbol_name {
-        "XMemAlloc" | "XMemAllocDefault" | "VirtualAlloc" => HleCallArgs::Alloc {
+        "XMemAlloc" | "XMemAllocDefault" => HleCallArgs::Alloc {
             size: arg0.max(4096),
             alignment: arg1.max(4096),
             tag: arg2,
         },
-        "XMemFree" | "XMemFreeDefault" | "VirtualFree" => HleCallArgs::Free { addr: arg0 },
+        "XMemFree" | "XMemFreeDefault" => HleCallArgs::Free { addr: arg0 },
+        "VirtualAlloc" => {
+            if arg2 == 0 && arg3 == 0 {
+                HleCallArgs::Alloc {
+                    size: arg0.max(4096),
+                    alignment: arg1.max(4096),
+                    tag: arg2,
+                }
+            } else {
+                HleCallArgs::VirtualAlloc {
+                    addr: arg0,
+                    size: arg1.max(4096),
+                    alloc_type: arg2 as u32,
+                    protect: arg3 as u32,
+                }
+            }
+        }
+        "VirtualProtect" => HleCallArgs::VirtualProtect {
+            addr: arg0,
+            size: arg1,
+            new_protect: arg2 as u32,
+        },
+        "VirtualFree" => {
+            if arg1 == 0 && arg2 == 0 {
+                HleCallArgs::Free { addr: arg0 }
+            } else {
+                HleCallArgs::VirtualFree {
+                    addr: arg0,
+                    size: arg1,
+                    free_type: arg2 as u32,
+                }
+            }
+        }
+        "VirtualQuery" => HleCallArgs::VirtualQuery { addr: arg0 },
+        "HeapCreate" => HleCallArgs::HeapCreate {
+            options: arg0 as u32,
+            initial_size: arg1,
+            maximum_size: arg2,
+        },
+        "HeapAlloc" => HleCallArgs::HeapAlloc {
+            heap: arg0,
+            flags: arg1 as u32,
+            bytes: arg2,
+        },
+        "HeapReAlloc" => HleCallArgs::HeapReAlloc {
+            heap: arg0,
+            flags: arg1 as u32,
+            ptr: arg2,
+            bytes: arg3,
+        },
+        "HeapFree" => HleCallArgs::HeapFree {
+            heap: arg0,
+            flags: arg1 as u32,
+            ptr: arg2,
+        },
+        "HeapDestroy" => HleCallArgs::HeapDestroy { heap: arg0 },
         "TlsSetValue" => HleCallArgs::TlsSet {
             slot: arg0 as u32,
             value: arg1,

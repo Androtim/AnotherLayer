@@ -1424,6 +1424,65 @@ Standard 8-bit color targets (`RGBA8`) cap every pixel channel at `1.0`, meaning
 
 ---
 
+## Entry #22 — 2026-12-16: Stage 7 (`M6`) Guest Virtual Memory & Win64 Heap (`W^X`), RDNA2 Subgroup Ballot / Wave Reductions & Unified `rexs-run` CLI (Block O)
+
+### Why Guest Virtual Memory (`W^X`), Subgroup Ballots & One-Command CLI Tooling Matter (In Plain English)
+Real Windows and console executables expect to allocate and reshape memory dynamically (`VirtualAlloc`, `VirtualProtect`, `HeapAlloc`), modern GPU shaders need lanes inside a wave to compare notes and combine sums without slow round-trips to main memory, and contributors need one simple command to check hardware health or inspect binaries:
+
+1. **Thread-Safe `W^X` Virtual Memory & Win64 Heap Manager (`crates/rexs-hle/src/vmem.rs`):** Instead of a flat bump allocator, guest programs now receive full `VirtualAlloc` (`MEM_RESERVE` / `MEM_COMMIT`), `VirtualProtect`, `VirtualFree` (`MEM_DECOMMIT` / `MEM_RELEASE`), `VirtualQuery`, and `HeapCreate` / `HeapAlloc` / `HeapReAlloc` / `HeapFree` support — while **strictly blocking** writable+executable (`PAGE_EXECUTE_READWRITE` / `HEAP_CREATE_ENABLE_EXECUTE`) memory at every entry point (`100%` `W^X` enforcement).
+2. **RDNA2 Subgroup Ballot & Wave Reductions (`--m6-wave-ballot`, Vulkan-only for Windows + Linux):** GPU threads ("lanes") can now pack per-lane pass/fail tests (`v_cmp_gt_f32`) into a shared wave bitmask (`OpGroupNonUniformBallot`), count matching lanes (`OpGroupNonUniformBallotBitCount`), and compute wave-wide float sums (`OpGroupNonUniformFAdd`) across both 32-lane NVIDIA waves (`RTX 4060 Ti`) and 64-lane AMD RADV waves.
+3. **Unified `rexs-run` CLI (`crates/rexs-runtime/src/bin/rexs-run.rs`):** Gives developers and testers a single command for `--doctor` (CPU, Vulkan/D3D12, Wave32/Wave64, live VRAM budget, `0` external crates check), `--self-test` (PE64 `W^X` + 8-thread VMem stress + VFS + crash bundle), and strictly read-only `--inspect <pe64-path>`.
+
+### 22.1 Thread-Safe `GuestVmemManager` (`crates/rexs-hle/src/vmem.rs`)
+- **Strict `W^X` Gate & Region Coalescing:** Reserves `64 KiB`-aligned virtual address spans (`GUEST_ALLOC_GRANULARITY = 65_536`) with `4 KiB` page-state tracking (`MEM_FREE`, `MEM_RESERVE`, `MEM_COMMIT`) and coalesces released spans in sorted `BTreeMap` free lists. Any `VirtualAlloc`, `VirtualProtect`, or `HeapCreate` requesting `PAGE_EXECUTE_READWRITE` (`0x40`), `PAGE_EXECUTE_WRITECOPY` (`0x80`), or `HEAP_CREATE_ENABLE_EXECUTE` (`0x40000`) immediately fails with `ErrorKind::PolicyViolation` [1].
+- **Win64 Heap Sub-Allocator:** Implements `GetProcessHeap`, `HeapCreate`, `HeapAlloc` (`HEAP_ZERO_MEMORY`, 16-byte aligned), `HeapReAlloc` (in-place shrink/extend or copy-reallocate), `HeapFree` (block coalescing + automatic empty secondary slab release), and `HeapDestroy`, wired directly into `HleRuntimeContext` and `HleDispatchTable` (`dispatch` + lock-free `dispatch_shared`).
+- **8-Thread Stress Proof:** `8` concurrent OS threads executed `4,400` full reserve/commit/protect/RWX-probe/heap-alloc/realloc/free cycles (`550` per thread) with **`0` memory leaks**, **`0` overlapping VA ranges**, **`8,808 / 8,808` (`100%`) RWX attempts blocked**, and **`rows_lost == 0`**.
+
+### 22.2 RDNA2 Subgroup Ballot (`339`/`342`) & Wave Sum Reduction (`350`) (`crates/rexs-shader`, `rexs-gpu-probe --m6-wave-ballot`)
+- **RDNA2 ISA Lifting (`rdna2.rs` → `ir.rs` → `passes.rs` → `spirv.rs`):** Added `SOP1` `s_mov_b64` (`4`) + `s_bcnt1_i32_b64` (`15`) and `VOP2` `DPP16` (`SRC0 = 0xFA`) decoding/encoding (`v_add_f32_dpp` butterfly `row_shr:1/2/4/8`, `row_bcast:15/31`). Lifted `v_cmp_gt_f32` + `s_mov_b64` → `OpGroupNonUniformBallot` (`339`), `s_bcnt1_i32_b64` → `OpGroupNonUniformBallotBitCount` (`342`), and DPP16 sum butterfly → `OpGroupNonUniformFAdd` (`350`, `Capability GroupNonUniformArithmetic = 63`), audited in our Khronos Unified Spec test [3][5].
+- **Portable Wave32 / Wave64 Execution:** Queries live `VulkanCapabilities::subgroup_size` (`32` on RTX 4060 Ti; `64`-ready on AMD RADV) and runs Vulkan-only (`D3D12` optional off Windows) so Linux testers (`@arthurvanl`, `@Duty188`) can run `--m6-wave-ballot` natively.
+
+<svg viewBox="0 0 820 236" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Stage 7 M6 VMem W^X, RDNA2 Subgroup Ballot/Reduction, and rexs-run CLI Architecture">
+  <rect x="0" y="0" width="820" height="236" rx="8" fill="#fff" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="18" y="22" font-family="sans-serif" font-size="12" font-weight="700" fill="#0f172a">Stage 7 (M6): Guest VMem/Heap (W^X), RDNA2 Subgroup Ballot &amp; FAdd Reduction, and rexs-run CLI</text>
+  <rect x="18" y="38" width="252" height="114" rx="5" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.3"/>
+  <text x="144" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#1e3a8a">1. GuestVmemManager (vmem.rs)</text>
+  <text x="144" y="73" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#1e40af">VirtualAlloc / Protect / Free / Query</text>
+  <text x="144" y="88" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#1e40af">HeapCreate / Alloc / ReAlloc / Free</text>
+  <text x="144" y="103" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#1e40af">8 Threads x 550 = 4,400 cycles</text>
+  <text x="144" y="118" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#1d4ed8">8,808/8,808 RWX rejected (100%)</text>
+  <text x="144" y="134" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#15803d">0 leaks · 0 overlapping ranges</text>
+  <rect x="284" y="38" width="252" height="114" rx="5" fill="#fff7ed" stroke="#ea580c" stroke-width="1.3"/>
+  <text x="410" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#7c2d12">2. RDNA2 Wave Ballot &amp; FAdd</text>
+  <text x="410" y="73" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#9a3412">v_cmp_gt_f32 -&gt; Ballot (339)</text>
+  <text x="410" y="88" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#9a3412">s_bcnt1_i32_b64 -&gt; BitCount (342)</text>
+  <text x="410" y="103" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#9a3412">DPP16 butterfly -&gt; FAdd (350)</text>
+  <text x="410" y="118" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#c2410c">sg0=0xcf9f3e7c (22) · sg1=0x7cf9f3e7 (23)</text>
+  <text x="410" y="134" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#15803d">0 mismatches · max_diff=0.000004</text>
+  <rect x="550" y="38" width="252" height="114" rx="5" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.3"/>
+  <text x="676" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#14532d">3. Unified rexs-run CLI</text>
+  <text x="676" y="73" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#166534">--doctor: CPU + Vulkan + D3D12 + VRAM</text>
+  <text x="676" y="88" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#166534">--self-test: PE64 W^X + VMem + VFS</text>
+  <text x="676" y="103" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#166534">--inspect &lt;pe64&gt;: read-only audit</text>
+  <text x="676" y="118" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#166534">CrashDiagnosticBundle: 6,809 B clean</text>
+  <text x="676" y="134" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#15803d">0 external crates · Windows + Linux</text>
+  <rect x="18" y="164" width="784" height="58" rx="5" fill="#fef2f2" stroke="#dc2626" stroke-width="1.2"/>
+  <text x="410" y="183" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#7f1d1d">Live RTX 4060 Ti Proof (--m6-wave-ballot -&gt; progress/traces/m6-wave-ballot-hardware.json)</text>
+  <text x="410" y="200" text-anchor="middle" font-family="monospace" font-size="9.4" fill="#991b1b">64 lanes | 20 RDNA2 insns -&gt; 408 SPIR-V 1.5 words | sg=32 | sum_sg0=44.0000 | sum_sg1=47.6000</text>
+  <text x="410" y="213" text-anchor="middle" font-family="monospace" font-size="9.4" fill="#991b1b">ballot_mismatches=0 | bit_count_mismatches=0 | max_abs_diff=0.000004 | sha256=fdafe8c3... exact | rows_lost=0</text>
+</svg>
+
+### 22.3 Live Verification Results (`RTX 4060 Ti`, Vulkan `1.4.357`)
+
+| Verification Check / Metric | Observed Result (`RTX 4060 Ti` / `i7-13700F`) |
+| :--- | :--- |
+| **8-Thread VMem &amp; Heap Stress** | **`4,400` concurrent cycles** across **`8` OS threads** · **`0` leaks**, **`0` overlapping VA ranges**, **`8,808 / 8,808` RWX blocked (`100%`)**, `rows_lost = 0` |
+| **RDNA2 Subgroup Ballot (`--m6-wave-ballot`)** | **`20` RDNA2 insns → `408` SPIR-V 1.5 words** (`64` lanes, `sg=32`) · `sg0=0xcf9f3e7c` (`22` active), `sg1=0x7cf9f3e7` (`23` active) · **`0` ballot &amp; bit-count mismatches** |
+| **Wave Float Reduction (`OpGroupNonUniformFAdd`)** | `sg0_sum = 44.0000`, `sg1_sum = 47.6000` · **`max_abs_diff = 0.000004`** (`<= 1e-4`), **SHA-256 exact** (`fdafe8c3...`) · `progress/traces/m6-wave-ballot-hardware.json` [10] |
+| **`rexs-run --doctor` &amp; `--self-test`** | `external_crates=0`, Vulkan `1.4.357` (`7181.00 MiB` budget) + D3D12 `SM 6.7` DXR `Tier 3`; `--self-test` 4/4 gates green (`6,809 B` sanitized crash bundle, `rows_lost = 0`) |
+
+---
+
 ## Specifications, Citations & Credits
 
 ### Technical Specifications & Legal References
@@ -1432,12 +1491,12 @@ Standard 8-bit color targets (`RGBA8`) cap every pixel channel at `1.0`, meaning
 - **[2] Advanced Micro Devices (AMD).** *AMD64 Architecture Programmer's Manual, Volume 3: General-Purpose and System Instructions* — `CLZERO`, `EXTRQ`, `INSERTQ`, `MONITORX`, and `MWAITX` encodings and semantics.
 - **[3] Advanced Micro Devices (AMD).** *AMD RDNA 2 Instruction Set Architecture Reference Guide (GFX10.3)* — `SOP*`, `VOP*`, `SMEM` (`s_buffer_load_dword` / `s_buffer_load_dwordx4`), `MIMG`, `s_wqm_b64`, `IMAGE_SAMPLE`, `IMAGE_BVH64_INTERSECT_RAY` (`0xE6`), and scalar conditional branches.
 - **[4] The Khronos Group.** *Vulkan 1.4 Specification* — `VK_EXT_memory_budget`, `VK_EXT_descriptor_indexing`, `VK_KHR_timeline_semaphore`, `VK_KHR_dynamic_rendering`, `VK_KHR_buffer_device_address`, `VK_KHR_push_descriptor`, `VK_KHR_swapchain`, `VK_EXT_swapchain_colorspace`, and WSI extensions. `registry.khronos.org/vulkan/`
-- **[5] The Khronos Group.** *Vulkan Ray Tracing (`VK_KHR_acceleration_structure`, `VK_KHR_ray_query`) & SPIR-V 1.5 Unified Specification (`SPV_KHR_ray_query`, `SPV_EXT_descriptor_indexing`)* — Inline ray query traversal, structured control flow (`OpSelectionMerge`, `OpLoopMerge`, `OpPhi`), `OpGroupNonUniformQuadBroadcast` (`365`) / `QuadSwap` (`366`), bindless descriptor arrays (`RuntimeDescriptorArray`, `ShaderNonUniform`), and `OpImageSampleExplicitLod`.
+- **[5] The Khronos Group.** *Vulkan Ray Tracing (`VK_KHR_acceleration_structure`, `VK_KHR_ray_query`) & SPIR-V 1.5 Unified Specification (`SPV_KHR_ray_query`, `SPV_EXT_descriptor_indexing`)* — Inline ray query traversal, structured control flow (`OpSelectionMerge`, `OpLoopMerge`, `OpPhi`), `OpGroupNonUniformBallot` (`339`), `OpGroupNonUniformBallotBitCount` (`342`), `OpGroupNonUniformFAdd` (`350`), `OpGroupNonUniformQuadBroadcast` (`365`) / `QuadSwap` (`366`), bindless descriptor arrays (`RuntimeDescriptorArray`, `ShaderNonUniform`), and `OpImageSampleExplicitLod`.
 - **[6] Microsoft Corporation.** *Direct3D 12 & DXGI Specifications (`DirectX-Specs`)* — `ID3D12Device`, Small Resource Placement (`D3D12SmallResources`), `IDXGIAdapter3::QueryVideoMemoryInfo`, `DXGI_FEATURE_PRESENT_ALLOW_TEARING`, and `IDXGIOutput6` HDR10 metadata. `microsoft.github.io/DirectX-Specs`
 - **[7] Microsoft Corporation.** *Microsoft GDK & Win32 Public Developer Documentation* — Xbox Graphics Texture Layout (`XG` / `XGCreateTextureComputer`), Audio Hardware Acceleration (`AcpHal` / `xapu` / `chad`), `XAudio2`, `XInput` (`XInputGetState`, `XInputSetState`, `XInputGetCapabilities`), `GameInput`, and console media lifecycle interfaces.
 - **[8] Advanced Micro Devices (AMD).** *AMD FidelityFX SDK Open-Source Loader Contract* — `ffxCreateContext`, `ffxDestroyContext`, `ffxQuery`, `ffxDispatch`, quality modes, and Halton jitter guidance. `gpuopen.com/manuals/fidelityfx_sdk/`
 - **[9] European Union & French Republic.** *EU Directive 2009/24/EC (Article 6 — Software Interoperability)*; *French Law No. 2004-575 (LCEN Art. 6-III-2)*; and *General Data Protection Regulation (GDPR)*.
-- **[10] ReXS Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #18, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, `m6-async-endurance-hardware.json`, `m6-async-shader-pool-hardware.json`, and `m6-hdr-drs-hardware.json`).
+- **[10] ReXS Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #18, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, `m6-async-endurance-hardware.json`, `m6-async-shader-pool-hardware.json`, `m6-hdr-drs-hardware.json`, and `m6-wave-ballot-hardware.json`).
 
 ### Credits & Acknowledgments
 

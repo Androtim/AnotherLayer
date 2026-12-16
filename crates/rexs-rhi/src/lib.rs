@@ -141,12 +141,13 @@ pub use vulkan_3d::{
     M4_3D_READBACK_CHUNK_ROWS, M4_3D_WIDTH,
 };
 pub use vulkan_rt::{
-    execute_rdna2_4k_rtoff, execute_rdna2_4k_rton, execute_rdna2_compute_alu,
-    execute_rdna2_compute_loop, execute_rdna2_expanded_tex_branch, execute_rdna2_pkrtz,
-    execute_rdna2_rayquery_triangle, execute_rdna2_ubo_compute, execute_rdna2_valu,
-    ComputeAluRunResult, ComputeLoopRunResult, ExpandedTexBranchRunResult, Parity4kRunResult,
-    PkrtzRunResult, RayQueryRunResult, UboComputeRunResult, UboPassDispatchResult, ValuRunResult,
-    M4_4K_HEIGHT, M4_4K_READBACK_CHUNK_BYTES, M4_4K_WIDTH, VALU_MAX_ULP,
+    execute_m6_wave_ballot, execute_rdna2_4k_rtoff, execute_rdna2_4k_rton,
+    execute_rdna2_compute_alu, execute_rdna2_compute_loop, execute_rdna2_expanded_tex_branch,
+    execute_rdna2_pkrtz, execute_rdna2_rayquery_triangle, execute_rdna2_ubo_compute,
+    execute_rdna2_valu, ComputeAluRunResult, ComputeLoopRunResult, ExpandedTexBranchRunResult,
+    M6WaveBallotRunResult, Parity4kRunResult, PkrtzRunResult, RayQueryRunResult,
+    UboComputeRunResult, UboPassDispatchResult, ValuRunResult, M4_4K_HEIGHT,
+    M4_4K_READBACK_CHUNK_BYTES, M4_4K_WIDTH, VALU_MAX_ULP,
 };
 pub use vulkan_streaming::{
     ExternalVulkanPressure, VendorImageAlignmentInfo, VulkanPlacedBlock, VulkanSmallTextureHandle,

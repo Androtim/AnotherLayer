@@ -34,11 +34,12 @@ use rexs_core::{
     ErrorKind, FlightRecorder, RexsError, SubsystemDomain, TelemetryMemoryClass, TelemetryValue,
 };
 use rexs_shader::{
-    build_expanded_test_texture_rgba8, pkrtz_words_match, reference_4k_rtoff_rgba8,
-    reference_4k_rton_rgba8, reference_compute_alu_f32, reference_compute_loop_f32,
-    reference_expanded_tex_branch_rgba8, reference_pkrtz_f16x2, reference_rayquery_triangle_rgba8,
-    reference_ubo_compute_f32, reference_valu_f32, CompiledRdna2Shader, M4_4K_RT_TRIANGLE_VERTICES,
-    M4_TRIANGLE_VERTICES,
+    build_expanded_test_texture_rgba8, compile_m6_wave_ballot_shader, pkrtz_words_match,
+    reference_4k_rtoff_rgba8, reference_4k_rton_rgba8, reference_compute_alu_f32,
+    reference_compute_loop_f32, reference_expanded_tex_branch_rgba8, reference_m6_wave_ballot,
+    reference_pkrtz_f16x2, reference_rayquery_triangle_rgba8, reference_ubo_compute_f32,
+    reference_valu_f32, CompiledRdna2Shader, WaveTarget, M4_4K_RT_TRIANGLE_VERTICES,
+    M4_TRIANGLE_VERTICES, M6_WAVE_BALLOT_THRESHOLD,
 };
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -4796,4 +4797,569 @@ mod valu_tests {
         // Smallest denormals on either side of zero are 2 apart.
         assert_eq!(ulp_distance(f32::from_bits(1), -f32::from_bits(1)), 2);
     }
+}
+
+/// Complete live hardware output and verification metrics from [`execute_m6_wave_ballot`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct M6WaveBallotRunResult {
+    pub reported_subgroup_size: u32,
+    pub min_subgroup_size: u32,
+    pub max_subgroup_size: u32,
+    pub subgroup_size_control: bool,
+    pub wave64_supported: bool,
+    pub wave_target_label: String,
+    pub lane_count: usize,
+    pub rdna2_instructions: usize,
+    pub spirv_words: usize,
+    pub wave64_ops_lowered: u64,
+    pub threshold: f32,
+    pub ballot_mismatches: usize,
+    pub bit_count_mismatches: usize,
+    pub max_abs_diff: f32,
+    pub sg0_ballot_lo_hex: String,
+    pub sg0_ballot_hi_hex: String,
+    pub sg0_bit_count: u32,
+    pub sg0_wave_sum: f32,
+    pub sg1_ballot_lo_hex: String,
+    pub sg1_bit_count: u32,
+    pub sg1_wave_sum: f32,
+    pub gpu_sha256_hex: String,
+    pub ref_sha256_hex: String,
+    pub exec_time_us: u64,
+}
+
+/// Executes the M6 RDNA2 Subgroup Ballot (`OpGroupNonUniformBallot` +
+/// `OpGroupNonUniformBallotBitCount`) and Wave-Wide Float Reduction (`OpGroupNonUniformFAdd`)
+/// compute shader on live Vulkan hardware over 64 lanes and compares every lane against
+/// [`reference_m6_wave_ballot`].
+pub fn execute_m6_wave_ballot(
+    vk_dev: &VulkanDevice,
+    allocator: &mut GpuResourceAllocator,
+    recorder: Option<&FlightRecorder>,
+) -> Result<M6WaveBallotRunResult, RexsError> {
+    let start = Instant::now();
+    let vk_caps = vk_dev.capabilities().vulkan.ok_or_else(|| {
+        RexsError::new(
+            ErrorKind::Unsupported,
+            "rhi::vulkan_rt",
+            "VulkanCapabilities missing on VulkanDevice",
+        )
+    })?;
+    let reported_sg = if vk_caps.subgroup_size == 0 {
+        32
+    } else {
+        vk_caps.subgroup_size
+    };
+    let wave_target = if reported_sg >= 64 {
+        WaveTarget::Wave64
+    } else {
+        WaveTarget::Wave32
+    };
+    let wave_target_label = match wave_target {
+        WaveTarget::Wave64 => "wave64".to_owned(),
+        WaveTarget::Wave32 => "wave32".to_owned(),
+    };
+
+    let compiled = compile_m6_wave_ballot_shader(wave_target, recorder)?;
+    let lane_count = 64usize;
+    let inputs: Vec<f32> = (0..lane_count)
+        .map(|i| ((i % 7) as f32) * 0.4 + 0.25)
+        .collect();
+    let byte_len = (lane_count * size_of::<u32>()) as u64;
+    let in_bytes: Vec<u8> = inputs.iter().flat_map(|f| f.to_le_bytes()).collect();
+
+    let rt_fns = unsafe { RtDeviceFns::load(vk_dev)? };
+    let dfns = vk_dev.device_fns();
+    let dev = vk_dev.vk_device();
+
+    let gpu_placed = allocator.alloc_placed(
+        TelemetryMemoryClass::DeviceLocal,
+        byte_len * 5,
+        4096,
+        recorder,
+    )?;
+    let rb_handle = allocator.alloc_readback_buffer(byte_len * 4, recorder)?;
+
+    let (up_buf, up_mem) = vk_dev.create_buffer_with_memory(
+        byte_len,
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+    )?;
+    let (in_buf, in_mem) = vk_dev.create_buffer_with_memory(
+        byte_len,
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+    )?;
+
+    let mut out_bufs = [0u64; 4];
+    let mut out_mems = [0u64; 4];
+    let mut rb_bufs = [0u64; 4];
+    let mut rb_mems = [0u64; 4];
+    for idx in 0..4 {
+        let (ob, om) = vk_dev.create_buffer_with_memory(
+            byte_len,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        )?;
+        out_bufs[idx] = ob;
+        out_mems[idx] = om;
+        let (rb, rm) = vk_dev.create_buffer_with_memory(
+            byte_len,
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+                | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        )?;
+        rb_bufs[idx] = rb;
+        rb_mems[idx] = rm;
+    }
+
+    let mut shader_mod: VkShaderModule = VK_NULL_HANDLE;
+    let mut set_layout: VkDescriptorSetLayout = VK_NULL_HANDLE;
+    let mut pipe_layout: VkPipelineLayout = VK_NULL_HANDLE;
+    let mut desc_pool: VkDescriptorPool = VK_NULL_HANDLE;
+    let mut pipeline: VkPipeline = VK_NULL_HANDLE;
+
+    let exec_res = (|| -> Result<[Vec<u8>; 4], RexsError> {
+        unsafe { upload_host_buffer(vk_dev, up_mem, &in_bytes)? };
+
+        let mod_info = VkShaderModuleCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO_VAL,
+            p_next: ptr::null(),
+            flags: 0,
+            code_size: compiled.spirv.words.len() * 4,
+            p_code: compiled.spirv.words.as_ptr(),
+        };
+        let res =
+            unsafe { (dfns.create_shader_module)(dev, &mod_info, ptr::null(), &mut shader_mod) };
+        if res != VK_SUCCESS {
+            return Err(RexsError::new(
+                ErrorKind::BackendFailure,
+                "rhi::vulkan_rt",
+                format!("vkCreateShaderModule(M6WaveBallot) failed: {res}"),
+            ));
+        }
+
+        let dsl_bindings: Vec<VkDescriptorSetLayoutBinding> = (0..5u32)
+            .map(|binding| VkDescriptorSetLayoutBinding {
+                binding,
+                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                p_immutable_samplers: ptr::null(),
+            })
+            .collect();
+        let dsl_info = VkDescriptorSetLayoutCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            binding_count: dsl_bindings.len() as u32,
+            p_bindings: dsl_bindings.as_ptr(),
+        };
+        let res = unsafe {
+            (rt_fns.create_descriptor_set_layout)(dev, &dsl_info, ptr::null(), &mut set_layout)
+        };
+        if res != VK_SUCCESS {
+            return Err(RexsError::new(
+                ErrorKind::BackendFailure,
+                "rhi::vulkan_rt",
+                format!("vkCreateDescriptorSetLayout(M6WaveBallot) failed: {res}"),
+            ));
+        }
+
+        let pl_info = VkPipelineLayoutCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO_VAL,
+            p_next: ptr::null(),
+            flags: 0,
+            set_layout_count: 1,
+            p_set_layouts: &set_layout,
+            push_constant_range_count: 0,
+            p_push_constant_ranges: ptr::null(),
+        };
+        let res =
+            unsafe { (dfns.create_pipeline_layout)(dev, &pl_info, ptr::null(), &mut pipe_layout) };
+        if res != VK_SUCCESS {
+            return Err(RexsError::new(
+                ErrorKind::BackendFailure,
+                "rhi::vulkan_rt",
+                format!("vkCreatePipelineLayout(M6WaveBallot) failed: {res}"),
+            ));
+        }
+
+        let pool_size = VkDescriptorPoolSize {
+            ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            descriptor_count: 5,
+        };
+        let dp_info = VkDescriptorPoolCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            max_sets: 1,
+            pool_size_count: 1,
+            p_pool_sizes: &pool_size,
+        };
+        let res =
+            unsafe { (rt_fns.create_descriptor_pool)(dev, &dp_info, ptr::null(), &mut desc_pool) };
+        if res != VK_SUCCESS {
+            return Err(RexsError::new(
+                ErrorKind::BackendFailure,
+                "rhi::vulkan_rt",
+                format!("vkCreateDescriptorPool(M6WaveBallot) failed: {res}"),
+            ));
+        }
+
+        let alloc_ds = VkDescriptorSetAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            p_next: ptr::null(),
+            descriptor_pool: desc_pool,
+            descriptor_set_count: 1,
+            p_set_layouts: &set_layout,
+        };
+        let mut desc_set: VkDescriptorSet = VK_NULL_HANDLE;
+        let res = unsafe { (rt_fns.allocate_descriptor_sets)(dev, &alloc_ds, &mut desc_set) };
+        if res != VK_SUCCESS {
+            return Err(RexsError::new(
+                ErrorKind::BackendFailure,
+                "rhi::vulkan_rt",
+                format!("vkAllocateDescriptorSets(M6WaveBallot) failed: {res}"),
+            ));
+        }
+
+        let buf_infos = [
+            VkDescriptorBufferInfo {
+                buffer: in_buf,
+                offset: 0,
+                range: VK_WHOLE_SIZE,
+            },
+            VkDescriptorBufferInfo {
+                buffer: out_bufs[0],
+                offset: 0,
+                range: VK_WHOLE_SIZE,
+            },
+            VkDescriptorBufferInfo {
+                buffer: out_bufs[1],
+                offset: 0,
+                range: VK_WHOLE_SIZE,
+            },
+            VkDescriptorBufferInfo {
+                buffer: out_bufs[2],
+                offset: 0,
+                range: VK_WHOLE_SIZE,
+            },
+            VkDescriptorBufferInfo {
+                buffer: out_bufs[3],
+                offset: 0,
+                range: VK_WHOLE_SIZE,
+            },
+        ];
+        let writes: Vec<VkWriteDescriptorSet> = buf_infos
+            .iter()
+            .enumerate()
+            .map(|(binding, info)| VkWriteDescriptorSet {
+                s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                p_next: ptr::null(),
+                dst_set: desc_set,
+                dst_binding: binding as u32,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                p_image_info: ptr::null(),
+                p_buffer_info: info,
+                p_texel_buffer_view: ptr::null(),
+            })
+            .collect();
+        unsafe {
+            (rt_fns.update_descriptor_sets)(
+                dev,
+                writes.len() as u32,
+                writes.as_ptr(),
+                0,
+                ptr::null(),
+            )
+        };
+
+        let entry = b"main\0";
+        let cp_info = VkComputePipelineCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            stage: VkPipelineShaderStageCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL,
+                p_next: ptr::null(),
+                flags: 0,
+                stage: VK_SHADER_STAGE_COMPUTE_BIT,
+                module: shader_mod,
+                p_name: entry.as_ptr(),
+                p_specialization_info: ptr::null(),
+            },
+            layout: pipe_layout,
+            base_pipeline_handle: VK_NULL_HANDLE,
+            base_pipeline_index: -1,
+        };
+        let res = unsafe {
+            (rt_fns.create_compute_pipelines)(
+                dev,
+                VK_NULL_HANDLE,
+                1,
+                &cp_info,
+                ptr::null(),
+                &mut pipeline,
+            )
+        };
+        if res != VK_SUCCESS {
+            return Err(RexsError::new(
+                ErrorKind::BackendFailure,
+                "rhi::vulkan_rt",
+                format!("vkCreateComputePipelines(M6WaveBallot) failed: {res}"),
+            ));
+        }
+
+        let cmd = vk_dev.alloc_and_begin_cmd()?;
+        unsafe {
+            (dfns.cmd_copy_buffer)(cmd, up_buf, in_buf, 1, &[0, 0, byte_len]);
+            let b_in = VkBufferMemoryBarrier {
+                s_type: VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                p_next: ptr::null(),
+                src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                dst_access_mask: VK_ACCESS_SHADER_READ_BIT,
+                src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                buffer: in_buf,
+                offset: 0,
+                size: VK_WHOLE_SIZE,
+            };
+            (dfns.cmd_pipeline_barrier)(
+                cmd,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0,
+                0,
+                ptr::null(),
+                1,
+                &b_in,
+                0,
+                ptr::null(),
+            );
+            (dfns.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+            (rt_fns.cmd_bind_descriptor_sets)(
+                cmd,
+                VK_PIPELINE_BIND_POINT_COMPUTE,
+                pipe_layout,
+                0,
+                1,
+                &desc_set,
+                0,
+                ptr::null(),
+            );
+            (rt_fns.cmd_dispatch)(cmd, 1, 1, 1);
+
+            let out_barriers: Vec<VkBufferMemoryBarrier> = out_bufs
+                .iter()
+                .map(|&buf| VkBufferMemoryBarrier {
+                    s_type: VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                    p_next: ptr::null(),
+                    src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
+                    dst_access_mask: VK_ACCESS_TRANSFER_READ_BIT,
+                    src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                    dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                    buffer: buf,
+                    offset: 0,
+                    size: VK_WHOLE_SIZE,
+                })
+                .collect();
+            (dfns.cmd_pipeline_barrier)(
+                cmd,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0,
+                0,
+                ptr::null(),
+                out_barriers.len() as u32,
+                out_barriers.as_ptr(),
+                0,
+                ptr::null(),
+            );
+            for i in 0..4 {
+                (dfns.cmd_copy_buffer)(cmd, out_bufs[i], rb_bufs[i], 1, &[0, 0, byte_len]);
+            }
+            let rb_barriers: Vec<VkBufferMemoryBarrier> = rb_bufs
+                .iter()
+                .map(|&buf| VkBufferMemoryBarrier {
+                    s_type: VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                    p_next: ptr::null(),
+                    src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                    dst_access_mask: VK_ACCESS_HOST_READ_BIT,
+                    src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                    dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                    buffer: buf,
+                    offset: 0,
+                    size: VK_WHOLE_SIZE,
+                })
+                .collect();
+            (dfns.cmd_pipeline_barrier)(
+                cmd,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_HOST_BIT,
+                0,
+                0,
+                ptr::null(),
+                rb_barriers.len() as u32,
+                rb_barriers.as_ptr(),
+                0,
+                ptr::null(),
+            );
+        }
+        allocator.submit_readback(&gpu_placed, &rb_handle, byte_len * 4, recorder)?;
+        let sub_res = vk_dev.submit_and_wait(cmd);
+        unsafe {
+            (dfns.free_command_buffers)(dev, vk_dev.command_pool(), 1, &cmd);
+        }
+        sub_res?;
+
+        Ok([
+            unsafe { readback_host_buffer(vk_dev, rb_mems[0], byte_len as usize)? },
+            unsafe { readback_host_buffer(vk_dev, rb_mems[1], byte_len as usize)? },
+            unsafe { readback_host_buffer(vk_dev, rb_mems[2], byte_len as usize)? },
+            unsafe { readback_host_buffer(vk_dev, rb_mems[3], byte_len as usize)? },
+        ])
+    })();
+
+    unsafe {
+        if pipeline != VK_NULL_HANDLE {
+            (dfns.destroy_pipeline)(dev, pipeline, ptr::null());
+        }
+        if desc_pool != VK_NULL_HANDLE {
+            (rt_fns.destroy_descriptor_pool)(dev, desc_pool, ptr::null());
+        }
+        if pipe_layout != VK_NULL_HANDLE {
+            (dfns.destroy_pipeline_layout)(dev, pipe_layout, ptr::null());
+        }
+        if set_layout != VK_NULL_HANDLE {
+            (rt_fns.destroy_descriptor_set_layout)(dev, set_layout, ptr::null());
+        }
+        if shader_mod != VK_NULL_HANDLE {
+            (dfns.destroy_shader_module)(dev, shader_mod, ptr::null());
+        }
+        (dfns.destroy_buffer)(dev, up_buf, ptr::null());
+        (dfns.free_memory)(dev, up_mem, ptr::null());
+        (dfns.destroy_buffer)(dev, in_buf, ptr::null());
+        (dfns.free_memory)(dev, in_mem, ptr::null());
+        for i in 0..4 {
+            (dfns.destroy_buffer)(dev, out_bufs[i], ptr::null());
+            (dfns.free_memory)(dev, out_mems[i], ptr::null());
+            (dfns.destroy_buffer)(dev, rb_bufs[i], ptr::null());
+            (dfns.free_memory)(dev, rb_mems[i], ptr::null());
+        }
+    }
+    let _ = allocator.free_dma_buffer(rb_handle.id, recorder);
+    let _ = allocator.release_placed(gpu_placed.id, 1, recorder);
+
+    let [lo_bytes, hi_bytes, cnt_bytes, sum_bytes] = exec_res?;
+    let to_u32_vec = |b: &[u8]| -> Vec<u32> {
+        b.chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    };
+    let gpu_lo = to_u32_vec(&lo_bytes);
+    let gpu_hi = to_u32_vec(&hi_bytes);
+    let gpu_cnt = to_u32_vec(&cnt_bytes);
+    let gpu_sum: Vec<f32> = sum_bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+
+    let cpu_ref = reference_m6_wave_ballot(&inputs, M6_WAVE_BALLOT_THRESHOLD, reported_sg);
+    let mut ballot_mismatches = 0usize;
+    let mut bit_count_mismatches = 0usize;
+    let mut max_abs_diff = 0.0f32;
+    for i in 0..lane_count {
+        if gpu_lo[i] != cpu_ref.ballot_lo[i] || gpu_hi[i] != cpu_ref.ballot_hi[i] {
+            ballot_mismatches += 1;
+        }
+        if gpu_cnt[i] != cpu_ref.bit_count[i] {
+            bit_count_mismatches += 1;
+        }
+        let d = (gpu_sum[i] - cpu_ref.wave_sum[i]).abs();
+        if d > max_abs_diff || d.is_nan() {
+            max_abs_diff = if d.is_nan() { f32::INFINITY } else { d };
+        }
+    }
+
+    let mut gpu_all = Vec::with_capacity(lo_bytes.len() + hi_bytes.len() + cnt_bytes.len());
+    gpu_all.extend_from_slice(&lo_bytes);
+    gpu_all.extend_from_slice(&hi_bytes);
+    gpu_all.extend_from_slice(&cnt_bytes);
+    let mut ref_all = Vec::with_capacity(gpu_all.len());
+    ref_all.extend(cpu_ref.ballot_lo.iter().flat_map(|v| v.to_le_bytes()));
+    ref_all.extend(cpu_ref.ballot_hi.iter().flat_map(|v| v.to_le_bytes()));
+    ref_all.extend(cpu_ref.bit_count.iter().flat_map(|v| v.to_le_bytes()));
+    let gpu_sha256_hex = sha256_hex(&gpu_all);
+    let ref_sha256_hex = sha256_hex(&ref_all);
+    let exec_time_us = start.elapsed().as_micros().max(1) as u64;
+
+    let sg1_idx = (reported_sg as usize).min(lane_count - 1);
+    let sg0_ballot_lo_hex = format!("0x{:08x}", gpu_lo[0]);
+    let sg0_ballot_hi_hex = format!("0x{:08x}", gpu_hi[0]);
+    let sg1_ballot_lo_hex = format!("0x{:08x}", gpu_lo[sg1_idx]);
+
+    if let Some(rec) = recorder {
+        rec.record_visual_hash("vulkan_m6_wave_ballot", 0, &gpu_sha256_hex[..16]);
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "reported_subgroup_size".to_owned(),
+            TelemetryValue::U64(u64::from(reported_sg)),
+        );
+        fields.insert(
+            "ballot_mismatches".to_owned(),
+            TelemetryValue::U64(ballot_mismatches as u64),
+        );
+        fields.insert(
+            "bit_count_mismatches".to_owned(),
+            TelemetryValue::U64(bit_count_mismatches as u64),
+        );
+        fields.insert(
+            "max_abs_diff".to_owned(),
+            TelemetryValue::F64(f64::from(max_abs_diff)),
+        );
+        rec.emit_event(
+            SubsystemDomain::Rhi,
+            "vulkan.m6_wave_ballot",
+            Some(exec_time_us),
+            format!(
+                "Live Vulkan M6 Subgroup Ballot + FAdd ({wave_target_label}, sg={reported_sg}): ballot_mismatches={ballot_mismatches} bit_count_mismatches={bit_count_mismatches} max_abs_diff={max_abs_diff:.6}"
+            ),
+            fields,
+        );
+    }
+
+    Ok(M6WaveBallotRunResult {
+        reported_subgroup_size: reported_sg,
+        min_subgroup_size: vk_caps.min_subgroup_size,
+        max_subgroup_size: vk_caps.max_subgroup_size,
+        subgroup_size_control: vk_caps.subgroup_size_control,
+        wave64_supported: vk_caps.supports_wave64(),
+        wave_target_label,
+        lane_count,
+        rdna2_instructions: compiled.rdna2_instruction_count,
+        spirv_words: compiled.spirv.words.len(),
+        wave64_ops_lowered: compiled.ir_module.telemetry.wave64_ops_lowered,
+        threshold: M6_WAVE_BALLOT_THRESHOLD,
+        ballot_mismatches,
+        bit_count_mismatches,
+        max_abs_diff,
+        sg0_ballot_lo_hex,
+        sg0_ballot_hi_hex,
+        sg0_bit_count: gpu_cnt[0],
+        sg0_wave_sum: gpu_sum[0],
+        sg1_ballot_lo_hex,
+        sg1_bit_count: gpu_cnt[sg1_idx],
+        sg1_wave_sum: gpu_sum[sg1_idx],
+        gpu_sha256_hex,
+        ref_sha256_hex,
+        exec_time_us,
+    })
 }

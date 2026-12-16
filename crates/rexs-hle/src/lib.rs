@@ -16,6 +16,7 @@ pub mod sys_services;
 pub mod threading;
 pub mod vfs;
 pub mod video_bridge;
+pub mod vmem;
 pub mod window;
 pub mod xg_layout;
 
@@ -67,9 +68,9 @@ pub use resolver::{
 pub use runtime::{
     D3D12CommandQueueHandle, D3D12DeviceHandle, DStorageFactoryHandle, DStorageQueueHandle,
     DStorageQueueStatus, DStorageSourceType, DxgiFactoryHandle, HleCallArgs, HleCallOutcome,
-    HleCallValue, HleDispatchTable, HleRuntimeConfig, HleRuntimeContext, SimulatedRhiDevice,
-    XAsyncBlockId, XAsyncStatus, XMemAllocation, XMemTitleMemoryStatus, XSystemDeviceType,
-    XSystemRuntimeInfo, XTaskQueueHandle,
+    HleCallValue, HleDispatchTable, HleRuntime, HleRuntimeConfig, HleRuntimeContext,
+    SimulatedRhiDevice, XAsyncBlockId, XAsyncStatus, XMemAllocation, XMemTitleMemoryStatus,
+    XSystemDeviceType, XSystemRuntimeInfo, XTaskQueueHandle,
 };
 pub use sys_services::{
     MonotonicClock, StorageContainerHandle, StorageProviderHandle, SysServicesRuntime,
@@ -85,6 +86,14 @@ pub use video_bridge::{
     encode_rgba8_to_nv12_bt709, BinkFrameBuffersInfo, BinkHandle, BinkOpenOptions,
     BinkPlatformInfo, BinkSessionSnapshot, DecodedRgba8Frame, Nv12Frame, VideoBridgeRuntime,
     Yuv420pFrame,
+};
+pub use vmem::{
+    run_vmem_concurrent_stress, GuestVmemManager, HeapHandle, MemoryBasicInformation,
+    PageProtection, VmemStats, VmemStressReport, DEFAULT_PROCESS_HEAP, GUEST_ALLOC_GRANULARITY,
+    GUEST_PAGE_SIZE, HEAP_CREATE_ENABLE_EXECUTE, HEAP_GENERATE_EXCEPTIONS, HEAP_NO_SERIALIZE,
+    HEAP_ZERO_MEMORY, MEM_COMMIT, MEM_DECOMMIT, MEM_FREE, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE,
+    PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_NOACCESS,
+    PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
 };
 pub use window::{
     CreateWindowDesc, WindowMessage, WindowRuntime, WindowState, CW_USEDEFAULT, PM_NOREMOVE,
@@ -1163,5 +1172,170 @@ mod tests {
 
         assert_eq!(rec.snapshot(32).rows_lost, 0);
         let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn vmem_and_win64_heap_dispatch_enforces_wx() {
+        let rec = test_recorder();
+        let mut ctx = HleRuntime::new(HleRuntimeConfig::default()).expect("ctx");
+
+        assert!(HleDispatchTable::dispatch(
+            &mut ctx,
+            None,
+            "kernel32.dll",
+            "VirtualAlloc",
+            HleCallArgs::VirtualAlloc {
+                addr: 0,
+                size: 4096,
+                alloc_type: MEM_RESERVE | MEM_COMMIT,
+                protect: PAGE_EXECUTE_READWRITE,
+            },
+            &rec,
+        )
+        .is_err());
+
+        let HleCallValue::U64(va) = HleDispatchTable::dispatch(
+            &mut ctx,
+            None,
+            "kernel32.dll",
+            "VirtualAlloc",
+            HleCallArgs::VirtualAlloc {
+                addr: 0,
+                size: 8192,
+                alloc_type: MEM_RESERVE | MEM_COMMIT,
+                protect: PAGE_READWRITE,
+            },
+            &rec,
+        )
+        .unwrap()
+        .value
+        else {
+            panic!("expected VA");
+        };
+
+        let HleCallValue::U32(old_prot) = HleDispatchTable::dispatch(
+            &mut ctx,
+            None,
+            "kernel32.dll",
+            "VirtualProtect",
+            HleCallArgs::VirtualProtect {
+                addr: va,
+                size: 4096,
+                new_protect: PAGE_EXECUTE_READ,
+            },
+            &rec,
+        )
+        .unwrap()
+        .value
+        else {
+            panic!("expected old_prot");
+        };
+        assert_eq!(old_prot, PAGE_READWRITE);
+
+        let HleCallValue::MemoryBasicInfo(mbi) = HleDispatchTable::dispatch(
+            &mut ctx,
+            None,
+            "kernel32.dll",
+            "VirtualQuery",
+            HleCallArgs::VirtualQuery { addr: va },
+            &rec,
+        )
+        .unwrap()
+        .value
+        else {
+            panic!("expected MemoryBasicInfo");
+        };
+        assert_eq!(mbi.state, MEM_COMMIT);
+        assert_eq!(mbi.protect, PAGE_EXECUTE_READ);
+
+        HleDispatchTable::dispatch(
+            &mut ctx,
+            None,
+            "kernel32.dll",
+            "VirtualFree",
+            HleCallArgs::VirtualFree {
+                addr: va,
+                size: 0,
+                free_type: MEM_RELEASE,
+            },
+            &rec,
+        )
+        .unwrap();
+
+        let HleCallValue::U64(heap) = HleDispatchTable::dispatch(
+            &mut ctx,
+            None,
+            "kernel32.dll",
+            "HeapCreate",
+            HleCallArgs::HeapCreate {
+                options: 0,
+                initial_size: 65_536,
+                maximum_size: 0,
+            },
+            &rec,
+        )
+        .unwrap()
+        .value
+        else {
+            panic!("expected heap handle");
+        };
+        let HleCallValue::U64(p) = HleDispatchTable::dispatch(
+            &mut ctx,
+            None,
+            "kernel32.dll",
+            "HeapAlloc",
+            HleCallArgs::HeapAlloc {
+                heap,
+                flags: HEAP_ZERO_MEMORY,
+                bytes: 256,
+            },
+            &rec,
+        )
+        .unwrap()
+        .value
+        else {
+            panic!("expected heap ptr");
+        };
+        let HleCallValue::U64(p2) = HleDispatchTable::dispatch(
+            &mut ctx,
+            None,
+            "kernel32.dll",
+            "HeapReAlloc",
+            HleCallArgs::HeapReAlloc {
+                heap,
+                flags: HEAP_ZERO_MEMORY,
+                ptr: p,
+                bytes: 1024,
+            },
+            &rec,
+        )
+        .unwrap()
+        .value
+        else {
+            panic!("expected realloc ptr");
+        };
+        HleDispatchTable::dispatch(
+            &mut ctx,
+            None,
+            "kernel32.dll",
+            "HeapFree",
+            HleCallArgs::HeapFree {
+                heap,
+                flags: 0,
+                ptr: p2,
+            },
+            &rec,
+        )
+        .unwrap();
+        HleDispatchTable::dispatch(
+            &mut ctx,
+            None,
+            "kernel32.dll",
+            "HeapDestroy",
+            HleCallArgs::HeapDestroy { heap },
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(rec.snapshot(32).rows_lost, 0);
     }
 }

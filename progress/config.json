@@ -7,8 +7,8 @@
   "first_beta_release": "XBuild Build 1",
   "beta_milestone": "M9",
   "current_stage": "Stage 7 (M6) First-Boot & Graphics Readiness Active (6 of 10 Stages Complete — M0–M5 Done!)",
-  "status_note": "6 of 10 stages complete (M0–M5 100% done after @arthurvanl's pure-std Linux evdev stack in PRs #20–#22 completed Stage 5 / M4!) and Stage 7 (M6) active: Entry #21 verified our 4-pass RGBA16F HDR Post-Processing chain (HDR 3D + D32_SFLOAT -> Bright-Pass + Horiz Bloom -> Vert Bloom -> ACES Filmic + Bilinear DRS Upscale) + closed-loop DynamicResolutionController across 60 continuous frames (100% -> ~73% -> 50% -> 100%) on RTX 4060 Ti with 0 image reallocations, peak HDR luma=6.506 (25,901 px > 2.5), 7,334.20x bloom halo contrast, SSIM=0.999990 at 100% (SSIM@50%=0.973150), 0 depth inversions, p50=122 us / p99=572 us, rows_lost == 0.",
-  "plain_status_note": "6 of 10 stages complete (Stages 1–6 all done!) and Stage 7 (First Boot & Early Rendering) is advancing smoothly! Entry #21 added full HDR rendering, a 2-pass glowing bloom halo, smooth ACES filmic tone mapping so bright lights never blow out into flat white, and automatic dynamic resolution scaling (100% -> 50% -> 100%) across 60 live frames on our RTX 4060 Ti with zero texture reallocations and 99.999% visual accuracy.",
+  "status_note": "6 of 10 stages complete (M0–M5 100% done after @arthurvanl's pure-std Linux evdev stack in PRs #20–#22 completed Stage 5 / M4!) and Stage 7 (M6) active: Entry #22 added a W^X-enforcing VirtualAlloc/VirtualProtect/VirtualFree/VirtualQuery + Win64 HeapAlloc/HeapReAlloc/HeapFree manager (8-thread 4,400-cycle stress: 0 leaks, 0 overlaps, 8,808/8,808 RWX blocked), RDNA2 Subgroup Ballot (v_cmp_gt_f32 -> OpGroupNonUniformBallot + OpGroupNonUniformBallotBitCount) & Wave Reductions (OpGroupNonUniformFAdd) verified live on RTX 4060 Ti (--m6-wave-ballot: 0 ballot mismatches, 0 bit_count mismatches, max_abs_diff=0.000004, sha256 exact), and unified rexs-run CLI (--doctor, --self-test, --inspect), rows_lost == 0.",
+  "plain_status_note": "6 of 10 stages complete (Stages 1–6 all done!) and Stage 7 (First Boot & Early Rendering) is advancing fast! Entry #22 shipped our W^X-safe VirtualAlloc & Win64 Heap manager (4,400 stress cycles across 8 threads with zero leaks and 100% RWX rejection), RDNA2 GPU subgroup ballot & wave-sum reductions verified bit-exact across 64 lanes on our RTX 4060 Ti, and our unified rexs-run command-line launcher (--doctor, --self-test, --inspect).",
   "repo_visibility": "public",
   "contact_email": "contact@minixs.dev",
   "planned_public_domain": "progress.minixs.dev",
@@ -21,11 +21,20 @@
       "os": "Windows (64-bit)",
       "backends": ["Vulkan 1.4.357", "DirectX 12"],
       "m2_bringup_status": "pass",
-      "m2_bringup_label": "VERIFIED: M0–M3, M5 + M6 HDR/DRS, Shader Pool & 120s Async",
+      "m2_bringup_label": "VERIFIED: M0–M3, M5 + M6 Wave Ballot, HDR/DRS, Shader Pool & 120s Async",
       "m4_4k_parity_status": "pass",
       "m4_4k_parity_label": "4K RT OFF/ON: Passed (SSIM 1.000000)",
-      "m4_rayquery_note": "Verified across M0–M6: 4K RT OFF/ON (8.29M rays, SSIM 1.000000), M5 3-pass RenderGraph + PSO matrix (99.17%) + PM4/BDA/PreClamp (SSIM 0.999907), Entry #17 rexs-m6-boot 60-frame 8-crate boot (SSIM 0.999971), Entry #18 --m6-mrt-deferred 30-frame MRT G-Buffer + 2-Light PBR (SSIM 0.999873), Entry #19 --m6-async-endurance 120s 7,241-frame Async Compute QF=2 + MipStreamManager 2/2 recoveries (SSIM 0.999869, p50=184 us, +0.0000 MiB/min Healthy), Entry #20 --m6-async-shader-pool 180-frame 4-thread async shader pool + RXSC 10.55x warm speedup + crash bundle (p50=92 us, p99=264 us, SSIM 0.999871), Entry #21 --m6-hdr-drs 60-frame RGBA16F HDR + 2-pass Bloom + ACES Filmic + zero-realloc DRS 100%->50%->100% (peak_luma=6.506, 7,334x halo, SSIM=0.999990, p50=122 us), 30-min 6-cycle soak (6/6 recoveries, +0.0000 MiB/min)",
+      "m4_rayquery_note": "Verified across M0–M6: 4K RT OFF/ON (8.29M rays, SSIM 1.000000), M5 3-pass RenderGraph + PSO matrix (99.17%) + PM4/BDA/PreClamp (SSIM 0.999907), Entry #17 rexs-m6-boot 60-frame 8-crate boot (SSIM 0.999971), Entry #18 --m6-mrt-deferred 30-frame MRT G-Buffer + 2-Light PBR (SSIM 0.999873), Entry #19 --m6-async-endurance 120s 7,241-frame Async Compute QF=2 + MipStreamManager 2/2 recoveries (SSIM 0.999869, p50=184 us, +0.0000 MiB/min Healthy), Entry #20 --m6-async-shader-pool 180-frame 4-thread async shader pool + RXSC 10.55x warm speedup + crash bundle (p50=92 us, p99=264 us, SSIM 0.999871), Entry #21 --m6-hdr-drs 60-frame RGBA16F HDR + 2-pass Bloom + ACES Filmic + zero-realloc DRS 100%->50%->100% (peak_luma=6.506, 7,334x halo, SSIM=0.999990, p50=122 us), Entry #22 --m6-wave-ballot 64-lane RDNA2 Subgroup Ballot + FAdd (0 mismatches, max_abs_diff=0.000004, sha256 exact) + W^X VirtualAlloc/HeapAlloc + rexs-run CLI, 30-min 6-cycle soak (6/6 recoveries, +0.0000 MiB/min)",
       "test_runs": [
+        {
+          "id": "m6_wave_ballot",
+          "label": "M6 RDNA2 Subgroup Ballot & Wave Reductions",
+          "quickLabel": "M6 Wave Ballot",
+          "quick": true,
+          "stage": "Stage 7 (M6)",
+          "path": "traces/m6-wave-ballot-hardware.json",
+          "desc": "64-lane RDNA2 compute dispatch verifying OpGroupNonUniformBallot + OpGroupNonUniformBallotBitCount (sg0=0xcf9f3e7c cnt=22, sg1=0x7cf9f3e7 cnt=23) and OpGroupNonUniformFAdd (sum=44.0 / 47.6, max_abs_diff=0.000004) on RTX 4060 Ti with 0 mismatches."
+        },
         {
           "id": "m6_hdr_drs",
           "label": "M6 60-Frame RGBA16F HDR Bloom, ACES & Zero-Realloc DRS",

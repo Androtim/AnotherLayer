@@ -145,6 +145,8 @@ pub enum ScalarAluOp {
     SNotB64,
     SWqmB32,
     SWqmB64,
+    SBcnt1I32B32,
+    SBcnt1I32B64,
     SAndSaveexecB64,
     UnknownSop2(u8),
     UnknownSop1(u8),
@@ -332,6 +334,18 @@ pub enum Rdna2InsnKind {
         src1: Option<Rdna2Operand>,
         src2: Option<Rdna2Operand>,
     },
+    /// VOP2 instruction with GFX10.3 `DPP16` cross-lane modifier (`SRC0 = 0xFA`).
+    // Spec: https://gpuopen.com/documentation/amd-isa-documentation/
+    VectorDpp {
+        op: VectorAluOp,
+        vdst: u8,
+        vsrc0: u8,
+        vsrc1: u8,
+        dpp_ctrl: u16,
+        row_mask: u8,
+        bank_mask: u8,
+        bound_ctrl: bool,
+    },
     VectorCmp {
         op: VectorCmpOp,
         src0: Rdna2Operand,
@@ -503,6 +517,8 @@ impl Rdna2Decoder {
             8 => ScalarAluOp::SNotB64,
             9 => ScalarAluOp::SWqmB32,
             10 => ScalarAluOp::SWqmB64,
+            14 => ScalarAluOp::SBcnt1I32B32,
+            15 => ScalarAluOp::SBcnt1I32B64,
             36 => ScalarAluOp::SAndSaveexecB64,
             other => ScalarAluOp::UnknownSop1(other),
         };
@@ -607,12 +623,6 @@ impl Rdna2Decoder {
         let vdst = ((w0 >> 17) & 0xFF) as u8;
         let vsrc1 = ((w0 >> 9) & 0xFF) as u8;
         let src0_raw = (w0 & 0x1FF) as u16;
-        let has_lit = src0_raw == 255;
-        let lit = if has_lit {
-            Some(Self::read_literal(words, pc, 1)?)
-        } else {
-            None
-        };
         let op = match op_raw {
             1 => VectorAluOp::VCndmaskB32,
             3 => VectorAluOp::VAddF32,
@@ -630,6 +640,36 @@ impl Rdna2Decoder {
             37 => VectorAluOp::VAddNcU32,
             43 => VectorAluOp::VFmacF32,
             other => VectorAluOp::Unknown(u16::from(other)),
+        };
+        // GFX10.3 VOP2 DPP16 modifier (`SRC0 = 0xFA` / `250`) carries a 32-bit DPP control word.
+        if src0_raw == 250 {
+            let dpp_word = Self::read_literal(words, pc, 1)?;
+            let vsrc0 = (dpp_word & 0xFF) as u8;
+            let dpp_ctrl = ((dpp_word >> 8) & 0x1FF) as u16;
+            let bound_ctrl = ((dpp_word >> 19) & 0x1) != 0;
+            let bank_mask = ((dpp_word >> 24) & 0xF) as u8;
+            let row_mask = ((dpp_word >> 28) & 0xF) as u8;
+            return Ok(Rdna2Instruction {
+                word_offset: pc,
+                word_len: 2,
+                format: Rdna2Format::Vop2,
+                kind: Rdna2InsnKind::VectorDpp {
+                    op,
+                    vdst,
+                    vsrc0,
+                    vsrc1,
+                    dpp_ctrl,
+                    row_mask,
+                    bank_mask,
+                    bound_ctrl,
+                },
+            });
+        }
+        let has_lit = src0_raw == 255;
+        let lit = if has_lit {
+            Some(Self::read_literal(words, pc, 1)?)
+        } else {
+            None
         };
         Ok(Rdna2Instruction {
             word_offset: pc,
@@ -1099,6 +1139,53 @@ impl Rdna2Encoder {
         if let Some(l) = lit {
             self.words.push(l);
         }
+    }
+
+    /// Encodes AMD RDNA2 `S_MOV_B64` (`SOP1` opcode `4`).
+    // Spec: https://gpuopen.com/documentation/amd-isa-documentation/
+    pub fn s_mov_b64(&mut self, sdst: u8, src: Rdna2Operand) {
+        let (ss, lit) = src.to_ssrc8();
+        self.words.push(
+            (0b1_0111_1101 << 23) | (u32::from(sdst & 0x7F) << 16) | (4u32 << 8) | u32::from(ss),
+        );
+        if let Some(l) = lit {
+            self.words.push(l);
+        }
+    }
+
+    /// Encodes AMD RDNA2 `S_BCNT1_I32_B64` (`SOP1` opcode `15`): 64-bit ballot popcount.
+    // Spec: https://gpuopen.com/documentation/amd-isa-documentation/
+    pub fn s_bcnt1_i32_b64(&mut self, sdst: u8, src: Rdna2Operand) {
+        let (ss, lit) = src.to_ssrc8();
+        self.words.push(
+            (0b1_0111_1101 << 23) | (u32::from(sdst & 0x7F) << 16) | (15u32 << 8) | u32::from(ss),
+        );
+        if let Some(l) = lit {
+            self.words.push(l);
+        }
+    }
+
+    /// Encodes AMD RDNA2 `V_ADD_F32` with `DPP16` modifier (`VOP2` op `3`, `SRC0 = 0xFA`).
+    // Spec: https://gpuopen.com/documentation/amd-isa-documentation/
+    #[allow(clippy::too_many_arguments)]
+    pub fn v_add_f32_dpp(
+        &mut self,
+        vdst: u8,
+        vsrc0: u8,
+        vsrc1: u8,
+        dpp_ctrl: u16,
+        row_mask: u8,
+        bank_mask: u8,
+        bound_ctrl: bool,
+    ) {
+        self.words
+            .push((3u32 << 25) | (u32::from(vdst) << 17) | (u32::from(vsrc1) << 9) | 250u32);
+        let dpp_word = u32::from(vsrc0)
+            | (u32::from(dpp_ctrl & 0x1FF) << 8)
+            | (u32::from(bound_ctrl) << 19)
+            | (u32::from(bank_mask & 0xF) << 24)
+            | (u32::from(row_mask & 0xF) << 28);
+        self.words.push(dpp_word);
     }
 
     pub fn s_add_u32(&mut self, sdst: u8, src0: Rdna2Operand, src1: Rdna2Operand) {
@@ -1928,5 +2015,54 @@ mod tests {
                 VectorAluOp::VSqrtF32
             ]
         );
+    }
+
+    #[test]
+    fn encoder_round_trips_ballot_popcount_and_vadd_dpp16() {
+        let mut enc = Rdna2Encoder::new();
+        enc.v_cmp_gt_f32(Rdna2Operand::Vgpr(1), 6);
+        enc.s_mov_b64(24, Rdna2Operand::VccLo);
+        enc.s_bcnt1_i32_b64(26, Rdna2Operand::Sgpr(24));
+        enc.v_add_f32_dpp(2, 2, 2, 0x111, 0xF, 0xF, true);
+        let insns = Rdna2Decoder::decode(&enc.finish()).expect("decode subgroup/dpp insns");
+        assert_eq!(insns.len(), 4);
+        assert!(matches!(
+            insns[0].kind,
+            Rdna2InsnKind::VectorCmp {
+                op: VectorCmpOp::VCmpGtF32,
+                ..
+            }
+        ));
+        assert!(matches!(
+            insns[1].kind,
+            Rdna2InsnKind::ScalarAlu {
+                op: ScalarAluOp::SMovB64,
+                sdst: Rdna2Operand::Sgpr(24),
+                src0: Rdna2Operand::VccLo,
+                ..
+            }
+        ));
+        assert!(matches!(
+            insns[2].kind,
+            Rdna2InsnKind::ScalarAlu {
+                op: ScalarAluOp::SBcnt1I32B64,
+                sdst: Rdna2Operand::Sgpr(26),
+                src0: Rdna2Operand::Sgpr(24),
+                ..
+            }
+        ));
+        assert!(matches!(
+            insns[3].kind,
+            Rdna2InsnKind::VectorDpp {
+                op: VectorAluOp::VAddF32,
+                vdst: 2,
+                vsrc0: 2,
+                vsrc1: 2,
+                dpp_ctrl: 0x111,
+                row_mask: 0xF,
+                bank_mask: 0xF,
+                bound_ctrl: true,
+            }
+        ));
     }
 }

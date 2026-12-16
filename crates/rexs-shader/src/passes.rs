@@ -208,6 +208,46 @@ pub fn lower_wave64_to_wave32(
                         }
                     }
                 }
+                IrOp::Wave64BallotLo { pred } => {
+                    report.wave64_ops_lowered += 1;
+                    report.subgroup_ops_emitted += 1;
+                    new_ops.push(IrInst {
+                        result: inst.result,
+                        ty: IrType::U32,
+                        op: IrOp::SubgroupBallotLo { pred: *pred },
+                        stage_tag: inst.stage_tag,
+                    });
+                }
+                IrOp::Wave64BallotHi { pred } => {
+                    report.wave64_ops_lowered += 1;
+                    report.subgroup_ops_emitted += 1;
+                    new_ops.push(IrInst {
+                        result: inst.result,
+                        ty: IrType::U32,
+                        op: IrOp::SubgroupBallotHi { pred: *pred },
+                        stage_tag: inst.stage_tag,
+                    });
+                }
+                IrOp::Wave64BallotBitCount { pred } => {
+                    report.wave64_ops_lowered += 1;
+                    report.subgroup_ops_emitted += 1;
+                    new_ops.push(IrInst {
+                        result: inst.result,
+                        ty: IrType::U32,
+                        op: IrOp::SubgroupBallotBitCount { pred: *pred },
+                        stage_tag: inst.stage_tag,
+                    });
+                }
+                IrOp::Wave64FAddReduce { val } => {
+                    report.wave64_ops_lowered += 1;
+                    report.subgroup_ops_emitted += 1;
+                    new_ops.push(IrInst {
+                        result: inst.result,
+                        ty: IrType::F32,
+                        op: IrOp::SubgroupFAddReduce { val: *val },
+                        stage_tag: inst.stage_tag,
+                    });
+                }
                 IrOp::Wave64Wqm { mask } => {
                     report.wqm_ops_lowered += 1;
                     let res = inst.result.unwrap_or_else(&mut alloc_val);

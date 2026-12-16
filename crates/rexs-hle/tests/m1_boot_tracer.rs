@@ -255,8 +255,8 @@ fn m1_end_to_end_boot_tracer_reaches_rhi_device_and_queue_losslessly() {
     let import_audit = audit_imports(&pe, &mut rec);
     assert_eq!(import_audit.dll_count, 5);
     assert_eq!(import_audit.total_imports, 10);
-    assert_eq!(import_audit.native_forward, 2);
-    assert_eq!(import_audit.hle_implemented, 7);
+    assert_eq!(import_audit.native_forward, 1);
+    assert_eq!(import_audit.hle_implemented, 8);
     assert_eq!(import_audit.hle_stubbed, 1);
     assert_eq!(import_audit.unsupported, 0);
 

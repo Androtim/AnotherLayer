@@ -11,14 +11,14 @@ use rexs_rhi::{
     enumerate_d3d12_adapters, enumerate_vulkan_adapters, enumerate_vulkan_instance_extensions,
     execute_m5_pm4_live, execute_m5_pso_blend_matrix, execute_m5_render_graph,
     execute_m6_async_shader_pool, execute_m6_hdr_drs, execute_m6_mrt_deferred,
-    execute_rdna2_3d_graphics, execute_rdna2_4k_rtoff, execute_rdna2_4k_rton,
-    execute_rdna2_compute_alu, execute_rdna2_compute_loop, execute_rdna2_expanded_tex_branch,
-    execute_rdna2_pkrtz, execute_rdna2_rayquery_triangle, execute_rdna2_ubo_compute,
-    execute_rdna2_valu, negotiate_wsi_extensions, probe_display_capabilities, probe_host_wsi,
-    run_resize_smoke, AdaptiveBudgetConfig, AdaptiveVramController, AllocatorConfig,
-    AsyncComputeEnduranceEngine, AsyncComputeShaders, CommandQueueDesc, CommandQueueKind,
-    D3D12Device, ExternalVulkanPressure, GpuResourceAllocator, GraphicsDevice,
-    M5RenderGraphShaders, M6MrtDeferredShaders, MemoryGrowthWatchdog, MemorySample,
+    execute_m6_wave_ballot, execute_rdna2_3d_graphics, execute_rdna2_4k_rtoff,
+    execute_rdna2_4k_rton, execute_rdna2_compute_alu, execute_rdna2_compute_loop,
+    execute_rdna2_expanded_tex_branch, execute_rdna2_pkrtz, execute_rdna2_rayquery_triangle,
+    execute_rdna2_ubo_compute, execute_rdna2_valu, negotiate_wsi_extensions,
+    probe_display_capabilities, probe_host_wsi, run_resize_smoke, AdaptiveBudgetConfig,
+    AdaptiveVramController, AllocatorConfig, AsyncComputeEnduranceEngine, AsyncComputeShaders,
+    CommandQueueDesc, CommandQueueKind, D3D12Device, ExternalVulkanPressure, GpuResourceAllocator,
+    GraphicsDevice, M5RenderGraphShaders, M6MrtDeferredShaders, MemoryGrowthWatchdog, MemorySample,
     MipStreamConfig, Parity4kRunResult, PresentMode, PressureLevel, ReferenceRhiDevice,
     SwapchainBridge, SwapchainColorFormat, SwapchainConfig, SwapchainState, VendorDriverProfile,
     VulkanDevice, VulkanMipStreamPool, VulkanPlacedBlock, VulkanStreamingConfig,
@@ -66,6 +66,7 @@ enum ProbeMode {
     M6AsyncEndurance,
     M6AsyncShaderPool,
     M6HdrDrs,
+    M6WaveBallot,
     Wsi,
     M4ValuParity,
     M4PkrtzParity,
@@ -90,6 +91,7 @@ fn default_trace_path(mode: ProbeMode) -> PathBuf {
         ProbeMode::M6AsyncEndurance => "progress/traces/m6-async-endurance-hardware.json",
         ProbeMode::M6AsyncShaderPool => "progress/traces/m6-async-shader-pool-hardware.json",
         ProbeMode::M6HdrDrs => "progress/traces/m6-hdr-drs-hardware.json",
+        ProbeMode::M6WaveBallot => "progress/traces/m6-wave-ballot-hardware.json",
         ProbeMode::M4ValuParity => "progress/traces/m4-valu-parity-hardware.json",
         ProbeMode::M4PkrtzParity => "progress/traces/m4-pkrtz-parity-hardware.json",
         ProbeMode::Wsi => "progress/traces/wsi-probe.json",
@@ -211,6 +213,10 @@ fn main() -> ExitCode {
                 mode = ProbeMode::M6HdrDrs;
                 i += 1;
             }
+            "--m6-wave-ballot" => {
+                mode = ProbeMode::M6WaveBallot;
+                i += 1;
+            }
             "--wsi-probe" => {
                 mode = ProbeMode::Wsi;
                 i += 1;
@@ -255,7 +261,7 @@ fn main() -> ExitCode {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: rexs-gpu-probe [--m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m4-valu-parity | --m5-soak | --m5-30min-soak | --m5-render-graph | --m5-pso-matrix | --m5-pm4-live | --m6-mrt-deferred | --m6-async-endurance | --m6-async-shader-pool | --m6-hdr-drs | --wsi-probe] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]"
+                    "Usage: rexs-gpu-probe [--m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m4-valu-parity | --m5-soak | --m5-30min-soak | --m5-render-graph | --m5-pso-matrix | --m5-pm4-live | --m6-mrt-deferred | --m6-async-endurance | --m6-async-shader-pool | --m6-hdr-drs | --m6-wave-ballot | --wsi-probe] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -308,6 +314,9 @@ fn main() -> ExitCode {
         }
         ProbeMode::M6HdrDrs => {
             return run_m6_hdr_drs_probe(out_path, capture_dir);
+        }
+        ProbeMode::M6WaveBallot => {
+            return run_m6_wave_ballot_probe(out_path);
         }
         ProbeMode::Wsi => return run_wsi_probe(out_path),
         ProbeMode::M4ValuParity => return run_m4_valu_parity_probe(out_path),
@@ -8042,6 +8051,311 @@ fn run_m6_hdr_drs_probe(out_path: PathBuf, capture_dir: Option<PathBuf>) -> Exit
     }
     println!(
         "[trace] wrote M6 HDR+DRS hardware telemetry to {} ({} B, rows_lost={})",
+        out_path.display(),
+        full_json.len(),
+        snap.rows_lost
+    );
+    ExitCode::SUCCESS
+}
+
+fn run_m6_wave_ballot_probe(out_path: PathBuf) -> ExitCode {
+    let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+        "m6-wave-ballot-hardware",
+        "ReXS",
+        "m6-wave-ballot",
+        HostCpuFeatures {
+            sse4_2: true,
+            avx: true,
+            avx2: true,
+            xsave: true,
+            sse4a_supported: false,
+            clzero_supported: false,
+        },
+        false,
+        RunKind::LiveHardware,
+    ));
+
+    let vk_dev = match VulkanDevice::new_best_hardware(Some(&recorder)) {
+        Ok(dev) => dev,
+        Err(err) => {
+            eprintln!("VulkanDevice bring-up failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if !vk_dev.capabilities().supports_baseline_bindless() {
+        eprintln!("Vulkan device does not meet ReXS baseline bindless/sync capabilities");
+        return ExitCode::FAILURE;
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    let d3d_dev = D3D12Device::new_best_hardware(Some(&recorder)).ok();
+    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+    let d3d_dev: Option<D3D12Device> = None;
+
+    let vk_budget = match vk_dev.query_memory_budget() {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("VK_EXT_memory_budget query failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut alloc = GpuResourceAllocator::new(AllocatorConfig::default());
+    let mut ctrl = AdaptiveVramController::new(AdaptiveBudgetConfig::default())
+        .expect("default adaptive config valid");
+    let _ = alloc.update_adaptive_budget(&mut ctrl, &vk_budget, Some(&recorder));
+
+    let report = match execute_m6_wave_ballot(&vk_dev, &mut alloc, Some(&recorder)) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("M6 Wave Ballot & Reduction execution failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    println!(
+        "[m6-wave-ballot] `{}` target={} (sg={} range={}..={} ctrl={} wave64={}) | lanes={} rdna2_insns={} spirv_words={} | sg0_ballot={}/{} cnt={} sum={:.4} | sg1_ballot={} cnt={} sum={:.4} | ballot_mismatches={} bit_count_mismatches={} max_abs_diff={:.6} ({} us)",
+        vk_dev.adapter_info().device_name,
+        report.wave_target_label,
+        report.reported_subgroup_size,
+        report.min_subgroup_size,
+        report.max_subgroup_size,
+        report.subgroup_size_control,
+        report.wave64_supported,
+        report.lane_count,
+        report.rdna2_instructions,
+        report.spirv_words,
+        report.sg0_ballot_lo_hex,
+        report.sg0_ballot_hi_hex,
+        report.sg0_bit_count,
+        report.sg0_wave_sum,
+        report.sg1_ballot_lo_hex,
+        report.sg1_bit_count,
+        report.sg1_wave_sum,
+        report.ballot_mismatches,
+        report.bit_count_mismatches,
+        report.max_abs_diff,
+        report.exec_time_us,
+    );
+
+    if report.ballot_mismatches != 0
+        || report.bit_count_mismatches != 0
+        || report.max_abs_diff > 1e-4
+    {
+        eprintln!(
+            "FAIL: M6 Wave Ballot gates failed (ballot_mismatches={}, bit_count_mismatches={}, max_abs_diff={:.6})",
+            report.ballot_mismatches, report.bit_count_mismatches, report.max_abs_diff
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let snap = recorder.snapshot(48);
+    assert!(
+        snap.is_lossless(),
+        "FlightRecorder must have rows_lost == 0"
+    );
+
+    let base_json = snap.to_summary_json();
+    let without_brace = base_json
+        .trim_end()
+        .strip_suffix('}')
+        .expect("TelemetrySnapshot ends with brace")
+        .trim_end();
+
+    let vk_info = vk_dev.adapter_info();
+    let vk_budget_bytes = vk_dev
+        .query_memory_budget()
+        .map(|b| b.budget_bytes)
+        .unwrap_or(0);
+
+    let mut full_json = String::with_capacity(base_json.len() + 4096);
+    full_json.push_str(without_brace);
+    full_json.push_str(",\n");
+    full_json.push_str("  \"m6_wave_ballot\": {\n");
+    let _ = writeln!(
+        full_json,
+        "    \"wave_target\": \"{}\",",
+        escape_json(&report.wave_target_label)
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"reported_subgroup_size\": {},",
+        report.reported_subgroup_size
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"min_subgroup_size\": {},",
+        report.min_subgroup_size
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"max_subgroup_size\": {},",
+        report.max_subgroup_size
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"subgroup_size_control\": {},",
+        report.subgroup_size_control
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"wave64_supported\": {},",
+        report.wave64_supported
+    );
+    let _ = writeln!(full_json, "    \"lane_count\": {},", report.lane_count);
+    let _ = writeln!(
+        full_json,
+        "    \"rdna2_instructions\": {},",
+        report.rdna2_instructions
+    );
+    let _ = writeln!(full_json, "    \"spirv_words\": {},", report.spirv_words);
+    let _ = writeln!(
+        full_json,
+        "    \"wave64_ops_lowered\": {},",
+        report.wave64_ops_lowered
+    );
+    let _ = writeln!(full_json, "    \"threshold\": {:.4},", report.threshold);
+    let _ = writeln!(
+        full_json,
+        "    \"ballot_mismatches\": {},",
+        report.ballot_mismatches
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"bit_count_mismatches\": {},",
+        report.bit_count_mismatches
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"max_abs_diff\": {:.6},",
+        report.max_abs_diff
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"sg0_ballot_lo_hex\": \"{}\",",
+        report.sg0_ballot_lo_hex
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"sg0_ballot_hi_hex\": \"{}\",",
+        report.sg0_ballot_hi_hex
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"sg0_bit_count\": {},",
+        report.sg0_bit_count
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"sg0_wave_sum\": {:.4},",
+        report.sg0_wave_sum
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"sg1_ballot_lo_hex\": \"{}\",",
+        report.sg1_ballot_lo_hex
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"sg1_bit_count\": {},",
+        report.sg1_bit_count
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"sg1_wave_sum\": {:.4},",
+        report.sg1_wave_sum
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"gpu_sha256\": \"{}\",",
+        report.gpu_sha256_hex
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"ref_sha256\": \"{}\",",
+        report.ref_sha256_hex
+    );
+    let _ = writeln!(full_json, "    \"exec_time_us\": {}", report.exec_time_us);
+    full_json.push_str("  },\n");
+    full_json.push_str("  \"hardware_probe\": {\n");
+    full_json.push_str("    \"vulkan\": {\n");
+    let _ = writeln!(
+        full_json,
+        "      \"device_name\": \"{}\",",
+        escape_json(&vk_info.device_name)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"vendor_id\": \"0x{:04x}\",",
+        vk_info.vendor_id
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"device_id\": \"0x{:04x}\",",
+        vk_info.device_id
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"api_version\": \"{}\",",
+        vk_info.api_version_string()
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"luid_hex\": \"{}\",",
+        format_luid_hex(&vk_info.adapter_luid)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"memory_budget_bytes\": {}",
+        vk_budget_bytes
+    );
+    full_json.push_str("    },\n");
+    if let Some(d3d_dev) = d3d_dev.as_ref() {
+        let d3d_info = d3d_dev.adapter_info();
+        let d3d_caps = d3d_dev.capabilities().d3d12.expect("d3d12 caps");
+        let (d3d_budget_b, d3d_usage_b, _, _) =
+            d3d_dev.query_video_memory_details().unwrap_or((0, 0, 0, 0));
+        full_json.push_str("    \"d3d12\": {\n");
+        let _ = writeln!(
+            full_json,
+            "      \"device_name\": \"{}\",",
+            escape_json(&d3d_info.description)
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"luid_hex\": \"{}\",",
+            format_luid_hex(&d3d_dev.capabilities().adapter_luid)
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"shader_model\": \"{}.{}\",",
+            d3d_caps.shader_model_major, d3d_caps.shader_model_minor
+        );
+        let _ = writeln!(full_json, "      \"dxr_tier\": {},", d3d_caps.dxr_tier);
+        let _ = writeln!(
+            full_json,
+            "      \"memory_budget_bytes\": {},",
+            d3d_budget_b
+        );
+        let _ = writeln!(full_json, "      \"memory_used_bytes\": {}", d3d_usage_b);
+        full_json.push_str("    }\n");
+    } else {
+        full_json.push_str("    \"d3d12\": {\"status\": \"skipped_vulkan_only\"}\n");
+    }
+    full_json.push_str("  }\n");
+    full_json.push_str("}\n");
+
+    if let Some(parent) = out_path.parent() {
+        if let Err(err) = fs::create_dir_all(parent) {
+            eprintln!("Failed to create trace directory: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Err(err) = fs::write(&out_path, &full_json) {
+        eprintln!("Failed to write {}: {err}", out_path.display());
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "[trace] wrote M6 Wave Ballot & Reduction hardware telemetry to {} ({} B, rows_lost={})",
         out_path.display(),
         full_json.len(),
         snap.rows_lost

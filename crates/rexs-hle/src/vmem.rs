@@ -1,0 +1,1529 @@
+//! From-scratch thread-safe, `W^X`-enforcing Guest Virtual Memory & Win64 Heap Manager.
+//!
+//! Implements Windows `VirtualAlloc`, `VirtualProtect`, `VirtualFree`, `VirtualQuery`,
+//! and `HeapCreate` / `HeapAlloc` / `HeapReAlloc` / `HeapFree` / `HeapDestroy` /
+//! `GetProcessHeap` semantics with strict `W^X` enforcement (rejecting `PAGE_EXECUTE_READWRITE`
+//! and `HEAP_CREATE_ENABLE_EXECUTE`), zero overlapping address ranges, and free-range coalescing.
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualalloc
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualprotect
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualfree
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualquery
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heapcreate
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heapalloc
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heaprealloc
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heapfree
+
+use rexs_core::{ErrorKind, FlightRecorder, RexsError, SubsystemDomain, TelemetryValue};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// Standard Win64 guest page size (4 KiB).
+pub const GUEST_PAGE_SIZE: u64 = 4096;
+/// Standard Win64 `dwAllocationGranularity` (64 KiB).
+pub const GUEST_ALLOC_GRANULARITY: u64 = 65_536;
+
+/// Win32 allocation type flags.
+pub const MEM_COMMIT: u32 = 0x0000_1000;
+pub const MEM_RESERVE: u32 = 0x0000_2000;
+pub const MEM_DECOMMIT: u32 = 0x0000_4000;
+pub const MEM_RELEASE: u32 = 0x0000_8000;
+pub const MEM_FREE: u32 = 0x0001_0000;
+
+/// Win32 page protection flags (`W^X` enforced: `RWX` is strictly rejected).
+pub const PAGE_NOACCESS: u32 = 0x01;
+pub const PAGE_READONLY: u32 = 0x02;
+pub const PAGE_READWRITE: u32 = 0x04;
+pub const PAGE_WRITECOPY: u32 = 0x08;
+pub const PAGE_EXECUTE: u32 = 0x10;
+pub const PAGE_EXECUTE_READ: u32 = 0x20;
+pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+pub const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
+
+/// Win32 heap flags.
+pub const HEAP_NO_SERIALIZE: u32 = 0x0000_0001;
+pub const HEAP_GENERATE_EXCEPTIONS: u32 = 0x0000_0004;
+pub const HEAP_ZERO_MEMORY: u32 = 0x0000_0008;
+pub const HEAP_CREATE_ENABLE_EXECUTE: u32 = 0x0004_0000;
+
+const DEFAULT_VA_BASE: u64 = 0x0000_0200_0000_0000;
+const DEFAULT_VA_LIMIT: u64 = 0x0000_07FF_FFFF_0000;
+const DEFAULT_HEAP_SLAB_BYTES: u64 = 256 * 1024;
+const HEAP_BLOCK_ALIGNMENT: u64 = 16;
+
+/// Handle identifying a Win64 guest heap instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HeapHandle(pub u64);
+
+/// Default process heap handle returned by `GetProcessHeap`.
+pub const DEFAULT_PROCESS_HEAP: HeapHandle = HeapHandle(0x0001_0000);
+
+/// Validated `W^X` guest page protection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageProtection {
+    NoAccess,
+    ReadOnly,
+    ReadWrite,
+    Execute,
+    ExecuteRead,
+}
+
+impl PageProtection {
+    /// Converts a Win32 `PAGE_*` protection constant into a `W^X`-validated `PageProtection`.
+    /// Rejects `PAGE_EXECUTE_READWRITE` (`0x40`) and `PAGE_EXECUTE_WRITECOPY` (`0x80`).
+    pub fn from_win32(protect: u32) -> Result<Self, RexsError> {
+        let base = protect & 0xFF;
+        match base {
+            PAGE_NOACCESS => Ok(Self::NoAccess),
+            PAGE_READONLY => Ok(Self::ReadOnly),
+            PAGE_READWRITE | PAGE_WRITECOPY => Ok(Self::ReadWrite),
+            PAGE_EXECUTE => Ok(Self::Execute),
+            PAGE_EXECUTE_READ => Ok(Self::ExecuteRead),
+            PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY => Err(RexsError::new(
+                ErrorKind::PolicyViolation,
+                "hle::vmem",
+                format!(
+                    "W^X policy violation: writable+executable protection 0x{protect:x} is forbidden"
+                ),
+            )),
+            other => Err(RexsError::invalid_input(
+                "hle::vmem",
+                format!("unsupported page protection 0x{other:x}"),
+            )),
+        }
+    }
+
+    /// Converts back to the canonical Win32 `PAGE_*` constant.
+    #[must_use]
+    pub const fn to_win32(self) -> u32 {
+        match self {
+            Self::NoAccess => PAGE_NOACCESS,
+            Self::ReadOnly => PAGE_READONLY,
+            Self::ReadWrite => PAGE_READWRITE,
+            Self::Execute => PAGE_EXECUTE,
+            Self::ExecuteRead => PAGE_EXECUTE_READ,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_writable(self) -> bool {
+        matches!(self, Self::ReadWrite)
+    }
+
+    #[must_use]
+    pub const fn is_readable(self) -> bool {
+        !matches!(self, Self::NoAccess)
+    }
+}
+
+/// Guest `MEMORY_BASIC_INFORMATION` returned by `VirtualQuery`.
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-memory_basic_information
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryBasicInformation {
+    pub base_address: u64,
+    pub allocation_base: u64,
+    pub allocation_protect: u32,
+    pub region_size: u64,
+    pub state: u32,
+    pub protect: u32,
+}
+
+/// Live snapshot of guest virtual memory and Win64 heap usage/health counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VmemStats {
+    pub active_regions: usize,
+    pub reserved_bytes: u64,
+    pub committed_bytes: u64,
+    pub free_va_blocks: usize,
+    pub active_heaps: usize,
+    pub active_heap_allocations: usize,
+    pub active_heap_bytes: u64,
+    pub rwx_rejections: u64,
+    pub total_virtual_allocs: u64,
+    pub total_virtual_protects: u64,
+    pub total_virtual_frees: u64,
+    pub total_virtual_queries: u64,
+    pub total_heap_creates: u64,
+    pub total_heap_allocs: u64,
+    pub total_heap_reallocs: u64,
+    pub total_heap_frees: u64,
+    pub overlapping_regions_found: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PageEntry {
+    committed: bool,
+    protect: PageProtection,
+}
+
+#[derive(Debug, Clone)]
+struct VmemRegion {
+    base: u64,
+    size: u64,
+    va_span: u64,
+    alloc_protect: PageProtection,
+    pages: Vec<PageEntry>,
+    page_data: BTreeMap<u64, Vec<u8>>,
+}
+
+impl VmemRegion {
+    fn end(&self) -> u64 {
+        self.base + self.va_span
+    }
+
+    fn committed_end(&self) -> u64 {
+        self.base + self.size
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HeapAllocMeta {
+    slab_idx: usize,
+    offset: u64,
+    aligned_len: u64,
+    requested_len: u64,
+}
+
+#[derive(Debug, Clone)]
+struct HeapSlab {
+    base: u64,
+    size: u64,
+    free_blocks: BTreeMap<u64, u64>,
+    live_count: usize,
+    data: Vec<u8>,
+}
+
+impl HeapSlab {
+    fn new(base: u64, size: u64) -> Self {
+        let mut free_blocks = BTreeMap::new();
+        free_blocks.insert(0, size);
+        Self {
+            base,
+            size,
+            free_blocks,
+            live_count: 0,
+            data: vec![0u8; size as usize],
+        }
+    }
+
+    fn alloc_block(&mut self, aligned_len: u64, zero: bool) -> Option<u64> {
+        let found = self
+            .free_blocks
+            .iter()
+            .find(|(_, len)| **len >= aligned_len)
+            .map(|(off, len)| (*off, *len));
+        let (off, avail) = found?;
+        self.free_blocks.remove(&off);
+        if avail > aligned_len {
+            self.free_blocks
+                .insert(off + aligned_len, avail - aligned_len);
+        }
+        if zero {
+            let start = off as usize;
+            let end = start + aligned_len as usize;
+            self.data[start..end].fill(0);
+        }
+        self.live_count += 1;
+        Some(off)
+    }
+
+    fn free_block(&mut self, offset: u64, aligned_len: u64) {
+        self.live_count = self.live_count.saturating_sub(1);
+        insert_coalesced_range(&mut self.free_blocks, offset, aligned_len);
+    }
+
+    fn try_extend_in_place(&mut self, offset: u64, old_len: u64, new_len: u64, zero: bool) -> bool {
+        let tail = offset + old_len;
+        let extra = new_len - old_len;
+        let Some(&avail_after) = self.free_blocks.get(&tail) else {
+            return false;
+        };
+        if avail_after < extra {
+            return false;
+        }
+        self.free_blocks.remove(&tail);
+        if avail_after > extra {
+            self.free_blocks.insert(tail + extra, avail_after - extra);
+        }
+        if zero {
+            let start = tail as usize;
+            let end = start + extra as usize;
+            self.data[start..end].fill(0);
+        }
+        true
+    }
+
+    fn shrink_in_place(&mut self, offset: u64, old_len: u64, new_len: u64) {
+        if new_len < old_len {
+            insert_coalesced_range(&mut self.free_blocks, offset + new_len, old_len - new_len);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct HeapState {
+    max_size: u64,
+    slabs: Vec<HeapSlab>,
+    allocs: BTreeMap<u64, HeapAllocMeta>,
+}
+
+struct VmemState {
+    next_va_cursor: u64,
+    va_limit: u64,
+    free_va_ranges: BTreeMap<u64, u64>,
+    regions: BTreeMap<u64, VmemRegion>,
+    next_heap_id: u64,
+    heaps: BTreeMap<u64, HeapState>,
+    ptr_to_heap: BTreeMap<u64, u64>,
+}
+
+/// Thread-safe, `W^X`-enforcing guest virtual memory and Win64 heap manager.
+pub struct GuestVmemManager {
+    state: Mutex<VmemState>,
+    rwx_rejections: AtomicU64,
+    total_virtual_allocs: AtomicU64,
+    total_virtual_protects: AtomicU64,
+    total_virtual_frees: AtomicU64,
+    total_virtual_queries: AtomicU64,
+    total_heap_creates: AtomicU64,
+    total_heap_allocs: AtomicU64,
+    total_heap_reallocs: AtomicU64,
+    total_heap_frees: AtomicU64,
+}
+
+impl Default for GuestVmemManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GuestVmemManager {
+    /// Creates an isolated guest virtual memory manager pre-seeded with the default process heap.
+    #[must_use]
+    pub fn new() -> Self {
+        let mut inner = VmemState {
+            next_va_cursor: DEFAULT_VA_BASE,
+            va_limit: DEFAULT_VA_LIMIT,
+            free_va_ranges: BTreeMap::new(),
+            regions: BTreeMap::new(),
+            next_heap_id: DEFAULT_PROCESS_HEAP.0 + 0x1000,
+            heaps: BTreeMap::new(),
+            ptr_to_heap: BTreeMap::new(),
+        };
+        let slab_base = virtual_alloc_locked(
+            &mut inner,
+            None,
+            DEFAULT_HEAP_SLAB_BYTES,
+            MEM_RESERVE | MEM_COMMIT,
+            PageProtection::ReadWrite,
+        )
+        .expect("initial process heap slab fits in guest VA space");
+        inner.heaps.insert(
+            DEFAULT_PROCESS_HEAP.0,
+            HeapState {
+                max_size: 0,
+                slabs: vec![HeapSlab::new(slab_base, DEFAULT_HEAP_SLAB_BYTES)],
+                allocs: BTreeMap::new(),
+            },
+        );
+
+        Self {
+            state: Mutex::new(inner),
+            rwx_rejections: AtomicU64::new(0),
+            total_virtual_allocs: AtomicU64::new(0),
+            total_virtual_protects: AtomicU64::new(0),
+            total_virtual_frees: AtomicU64::new(0),
+            total_virtual_queries: AtomicU64::new(0),
+            total_heap_creates: AtomicU64::new(0),
+            total_heap_allocs: AtomicU64::new(0),
+            total_heap_reallocs: AtomicU64::new(0),
+            total_heap_frees: AtomicU64::new(0),
+        }
+    }
+
+    /// Returns the default process heap handle (`GetProcessHeap`).
+    #[must_use]
+    pub const fn get_process_heap(&self) -> HeapHandle {
+        DEFAULT_PROCESS_HEAP
+    }
+
+    /// Enforces `W^X` protection validation, counting rejected RWX attempts.
+    fn validate_wx(&self, protect: u32) -> Result<PageProtection, RexsError> {
+        match PageProtection::from_win32(protect) {
+            Ok(p) => Ok(p),
+            Err(err) => {
+                if err.kind() == ErrorKind::PolicyViolation {
+                    self.rwx_rejections.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Win32 `VirtualAlloc`: reserves and/or commits guest pages with strict `W^X` enforcement.
+    pub fn virtual_alloc(
+        &self,
+        addr: Option<u64>,
+        size: u64,
+        alloc_type: u32,
+        protect: u32,
+    ) -> Result<u64, RexsError> {
+        let validated_prot = self.validate_wx(protect)?;
+        let req_addr = addr.filter(|&a| a != 0);
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let base = virtual_alloc_locked(&mut guard, req_addr, size, alloc_type, validated_prot)?;
+        self.total_virtual_allocs.fetch_add(1, Ordering::Relaxed);
+        Ok(base)
+    }
+
+    /// Win32 `VirtualProtect`: updates page protections on committed pages and returns old protection.
+    /// Rejects `PAGE_EXECUTE_READWRITE` / `PAGE_EXECUTE_WRITECOPY` (`W^X`).
+    pub fn virtual_protect(
+        &self,
+        addr: u64,
+        size: u64,
+        new_protect: u32,
+    ) -> Result<u32, RexsError> {
+        let new_prot = self.validate_wx(new_protect)?;
+        if addr == 0 || size == 0 {
+            return Err(RexsError::invalid_input(
+                "hle::vmem",
+                "VirtualProtect requires non-zero addr and size",
+            ));
+        }
+        let page_start = align_down(addr, GUEST_PAGE_SIZE);
+        let page_end = align_up_checked(addr.saturating_add(size), GUEST_PAGE_SIZE)?;
+
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_, region) = find_region_mut(&mut guard.regions, page_start, page_end)?;
+        let start_idx = ((page_start - region.base) / GUEST_PAGE_SIZE) as usize;
+        let end_idx = ((page_end - region.base) / GUEST_PAGE_SIZE) as usize;
+
+        for entry in &region.pages[start_idx..end_idx] {
+            if !entry.committed {
+                return Err(RexsError::invalid_input(
+                    "hle::vmem",
+                    format!("VirtualProtect on uncommitted page at 0x{page_start:016x}"),
+                ));
+            }
+        }
+        let old_prot = region.pages[start_idx].protect.to_win32();
+        for entry in &mut region.pages[start_idx..end_idx] {
+            entry.protect = new_prot;
+        }
+        self.total_virtual_protects.fetch_add(1, Ordering::Relaxed);
+        Ok(old_prot)
+    }
+
+    /// Win32 `VirtualFree`: supports `MEM_DECOMMIT` (for committed pages) and `MEM_RELEASE` (`size == 0`).
+    pub fn virtual_free(&self, addr: u64, size: u64, free_type: u32) -> Result<u64, RexsError> {
+        if addr == 0 {
+            return Err(RexsError::invalid_input(
+                "hle::vmem",
+                "VirtualFree requires non-null address",
+            ));
+        }
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let freed = virtual_free_locked(&mut guard, addr, size, free_type)?;
+        self.total_virtual_frees.fetch_add(1, Ordering::Relaxed);
+        Ok(freed)
+    }
+
+    /// Win32 `VirtualQuery`: inspects the contiguous region state & protection starting at `addr`.
+    pub fn virtual_query(&self, addr: u64) -> Result<MemoryBasicInformation, RexsError> {
+        let page_addr = align_down(addr, GUEST_PAGE_SIZE);
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.total_virtual_queries.fetch_add(1, Ordering::Relaxed);
+
+        if let Some((_, region)) = guard
+            .regions
+            .range(..=page_addr)
+            .next_back()
+            .filter(|(_, r)| page_addr >= r.base && page_addr < r.committed_end())
+        {
+            let idx = ((page_addr - region.base) / GUEST_PAGE_SIZE) as usize;
+            let first = region.pages[idx];
+            let mut run = 1usize;
+            while idx + run < region.pages.len() && region.pages[idx + run] == first {
+                run += 1;
+            }
+            return Ok(MemoryBasicInformation {
+                base_address: page_addr,
+                allocation_base: region.base,
+                allocation_protect: region.alloc_protect.to_win32(),
+                region_size: (run as u64) * GUEST_PAGE_SIZE,
+                state: if first.committed {
+                    MEM_COMMIT
+                } else {
+                    MEM_RESERVE
+                },
+                protect: if first.committed {
+                    first.protect.to_win32()
+                } else {
+                    0
+                },
+            });
+        }
+
+        let next_base = guard
+            .regions
+            .range(page_addr..)
+            .next()
+            .map_or(guard.va_limit, |(b, _)| *b);
+        let region_size = next_base.saturating_sub(page_addr).max(GUEST_PAGE_SIZE);
+        Ok(MemoryBasicInformation {
+            base_address: page_addr,
+            allocation_base: 0,
+            allocation_protect: 0,
+            region_size,
+            state: MEM_FREE,
+            protect: PAGE_NOACCESS,
+        })
+    }
+
+    /// Writes bytes into committed, writable guest pages inside `GuestVmemManager`.
+    pub fn write_guest_bytes(&self, addr: u64, data: &[u8]) -> Result<(), RexsError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let end_addr = addr
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| RexsError::invalid_input("hle::vmem", "address overflow"))?;
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(&heap_id) = guard.ptr_to_heap.range(..=addr).next_back().map(|(_, h)| h) {
+            if let Some(heap) = guard.heaps.get_mut(&heap_id) {
+                if let Some((&alloc_base, meta)) = heap.allocs.range(..=addr).next_back() {
+                    if end_addr <= alloc_base + meta.aligned_len {
+                        let inner_off = (addr - alloc_base) as usize;
+                        let slab = &mut heap.slabs[meta.slab_idx];
+                        let s = meta.offset as usize + inner_off;
+                        slab.data[s..s + data.len()].copy_from_slice(data);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let page_start = align_down(addr, GUEST_PAGE_SIZE);
+        let page_end = align_up_checked(end_addr, GUEST_PAGE_SIZE)?;
+        let (_, region) = find_region_mut(&mut guard.regions, page_start, page_end)?;
+        let start_idx = ((page_start - region.base) / GUEST_PAGE_SIZE) as usize;
+        let end_idx = ((page_end - region.base) / GUEST_PAGE_SIZE) as usize;
+        for entry in &region.pages[start_idx..end_idx] {
+            if !entry.committed || !entry.protect.is_writable() {
+                return Err(RexsError::new(
+                    ErrorKind::PolicyViolation,
+                    "hle::vmem",
+                    format!("write fault at guest VA 0x{addr:016x}"),
+                ));
+            }
+        }
+        let mut cursor = 0usize;
+        while cursor < data.len() {
+            let cur_va = addr + cursor as u64;
+            let page_base = align_down(cur_va, GUEST_PAGE_SIZE);
+            let page_off = (cur_va - page_base) as usize;
+            let chunk = (GUEST_PAGE_SIZE as usize - page_off).min(data.len() - cursor);
+            let page_buf = region
+                .page_data
+                .entry(page_base)
+                .or_insert_with(|| vec![0u8; GUEST_PAGE_SIZE as usize]);
+            page_buf[page_off..page_off + chunk].copy_from_slice(&data[cursor..cursor + chunk]);
+            cursor += chunk;
+        }
+        Ok(())
+    }
+
+    /// Reads bytes from committed, readable guest pages inside `GuestVmemManager`.
+    pub fn read_guest_bytes(&self, addr: u64, len: usize) -> Result<Vec<u8>, RexsError> {
+        let mut out = vec![0u8; len];
+        if len == 0 {
+            return Ok(out);
+        }
+        let end_addr = addr
+            .checked_add(len as u64)
+            .ok_or_else(|| RexsError::invalid_input("hle::vmem", "address overflow"))?;
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(&heap_id) = guard.ptr_to_heap.range(..=addr).next_back().map(|(_, h)| h) {
+            if let Some(heap) = guard.heaps.get(&heap_id) {
+                if let Some((&alloc_base, meta)) = heap.allocs.range(..=addr).next_back() {
+                    if end_addr <= alloc_base + meta.aligned_len {
+                        let inner_off = (addr - alloc_base) as usize;
+                        let slab = &heap.slabs[meta.slab_idx];
+                        let s = meta.offset as usize + inner_off;
+                        out.copy_from_slice(&slab.data[s..s + len]);
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+        let page_start = align_down(addr, GUEST_PAGE_SIZE);
+        let page_end = align_up_checked(end_addr, GUEST_PAGE_SIZE)?;
+        let (_, region) = find_region(&guard.regions, page_start, page_end)?;
+        let start_idx = ((page_start - region.base) / GUEST_PAGE_SIZE) as usize;
+        let end_idx = ((page_end - region.base) / GUEST_PAGE_SIZE) as usize;
+        for entry in &region.pages[start_idx..end_idx] {
+            if !entry.committed || !entry.protect.is_readable() {
+                return Err(RexsError::new(
+                    ErrorKind::PolicyViolation,
+                    "hle::vmem",
+                    format!("read fault at guest VA 0x{addr:016x}"),
+                ));
+            }
+        }
+        let mut cursor = 0usize;
+        while cursor < len {
+            let cur_va = addr + cursor as u64;
+            let page_base = align_down(cur_va, GUEST_PAGE_SIZE);
+            let page_off = (cur_va - page_base) as usize;
+            let chunk = (GUEST_PAGE_SIZE as usize - page_off).min(len - cursor);
+            if let Some(page_buf) = region.page_data.get(&page_base) {
+                out[cursor..cursor + chunk].copy_from_slice(&page_buf[page_off..page_off + chunk]);
+            }
+            cursor += chunk;
+        }
+        Ok(out)
+    }
+
+    /// Win32 `HeapCreate`: creates a private non-executable heap backed by `VirtualAlloc`.
+    /// Rejects `HEAP_CREATE_ENABLE_EXECUTE` (`W^X`).
+    pub fn heap_create(
+        &self,
+        options: u32,
+        initial_size: u64,
+        maximum_size: u64,
+    ) -> Result<HeapHandle, RexsError> {
+        if options & HEAP_CREATE_ENABLE_EXECUTE != 0 {
+            self.rwx_rejections.fetch_add(1, Ordering::Relaxed);
+            return Err(RexsError::new(
+                ErrorKind::PolicyViolation,
+                "hle::vmem",
+                "W^X policy violation: HEAP_CREATE_ENABLE_EXECUTE is forbidden",
+            ));
+        }
+        let slab_bytes = align_up_checked(
+            initial_size.max(GUEST_ALLOC_GRANULARITY),
+            GUEST_ALLOC_GRANULARITY,
+        )?;
+        if maximum_size != 0 && maximum_size < slab_bytes {
+            return Err(RexsError::invalid_input(
+                "hle::vmem",
+                "HeapCreate maximum_size cannot be smaller than initial_size",
+            ));
+        }
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slab_base = virtual_alloc_locked(
+            &mut guard,
+            None,
+            slab_bytes,
+            MEM_RESERVE | MEM_COMMIT,
+            PageProtection::ReadWrite,
+        )?;
+        let id = guard.next_heap_id;
+        guard.next_heap_id += 0x1000;
+        let handle = HeapHandle(id);
+        guard.heaps.insert(
+            id,
+            HeapState {
+                max_size: maximum_size,
+                slabs: vec![HeapSlab::new(slab_base, slab_bytes)],
+                allocs: BTreeMap::new(),
+            },
+        );
+        self.total_heap_creates.fetch_add(1, Ordering::Relaxed);
+        Ok(handle)
+    }
+
+    /// Win32 `HeapAlloc`: allocates a 16-byte aligned block from `heap` (grows via `VirtualAlloc`).
+    pub fn heap_alloc(&self, heap: HeapHandle, flags: u32, bytes: u64) -> Result<u64, RexsError> {
+        let aligned_len = align_up_checked(bytes.max(1), HEAP_BLOCK_ALIGNMENT)?;
+        let zero = (flags & HEAP_ZERO_MEMORY) != 0;
+
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ptr = heap_alloc_locked(&mut guard, heap, aligned_len, bytes, zero)?;
+        self.total_heap_allocs.fetch_add(1, Ordering::Relaxed);
+        Ok(ptr)
+    }
+
+    /// Win32 `HeapReAlloc`: resizes an active heap allocation, preserving existing contents.
+    pub fn heap_realloc(
+        &self,
+        heap: HeapHandle,
+        flags: u32,
+        ptr: u64,
+        bytes: u64,
+    ) -> Result<u64, RexsError> {
+        if ptr == 0 {
+            return Err(RexsError::invalid_input(
+                "hle::vmem",
+                "HeapReAlloc requires non-null pointer",
+            ));
+        }
+        let aligned_new = align_up_checked(bytes.max(1), HEAP_BLOCK_ALIGNMENT)?;
+        let zero = (flags & HEAP_ZERO_MEMORY) != 0;
+
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let hstate = guard.heaps.get_mut(&heap.0).ok_or_else(|| {
+            RexsError::invalid_input("hle::vmem", format!("unknown heap handle 0x{:x}", heap.0))
+        })?;
+        let old_meta = *hstate.allocs.get(&ptr).ok_or_else(|| {
+            RexsError::invalid_input("hle::vmem", format!("invalid HeapReAlloc ptr 0x{ptr:016x}"))
+        })?;
+
+        if aligned_new <= old_meta.aligned_len {
+            let slab = &mut hstate.slabs[old_meta.slab_idx];
+            slab.shrink_in_place(old_meta.offset, old_meta.aligned_len, aligned_new);
+            if let Some(m) = hstate.allocs.get_mut(&ptr) {
+                m.aligned_len = aligned_new;
+                m.requested_len = bytes;
+            }
+            self.total_heap_reallocs.fetch_add(1, Ordering::Relaxed);
+            return Ok(ptr);
+        }
+
+        if hstate.slabs[old_meta.slab_idx].try_extend_in_place(
+            old_meta.offset,
+            old_meta.aligned_len,
+            aligned_new,
+            zero,
+        ) {
+            if let Some(m) = hstate.allocs.get_mut(&ptr) {
+                m.aligned_len = aligned_new;
+                m.requested_len = bytes;
+            }
+            self.total_heap_reallocs.fetch_add(1, Ordering::Relaxed);
+            return Ok(ptr);
+        }
+
+        let copy_len = old_meta.requested_len.min(bytes) as usize;
+        let saved = hstate.slabs[old_meta.slab_idx].data
+            [old_meta.offset as usize..old_meta.offset as usize + copy_len]
+            .to_vec();
+
+        let new_ptr = heap_alloc_locked(&mut guard, heap, aligned_new, bytes, zero)?;
+        {
+            let hstate = guard.heaps.get_mut(&heap.0).expect("heap still exists");
+            let new_meta = hstate.allocs[&new_ptr];
+            let dst_off = new_meta.offset as usize;
+            hstate.slabs[new_meta.slab_idx].data[dst_off..dst_off + copy_len]
+                .copy_from_slice(&saved);
+        }
+        heap_free_locked(&mut guard, heap, ptr)?;
+        self.total_heap_reallocs.fetch_add(1, Ordering::Relaxed);
+        Ok(new_ptr)
+    }
+
+    /// Win32 `HeapFree`: frees a heap allocation and coalesces adjacent free blocks.
+    pub fn heap_free(&self, heap: HeapHandle, _flags: u32, ptr: u64) -> Result<bool, RexsError> {
+        if ptr == 0 {
+            return Ok(true);
+        }
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        heap_free_locked(&mut guard, heap, ptr)?;
+        self.total_heap_frees.fetch_add(1, Ordering::Relaxed);
+        Ok(true)
+    }
+
+    /// Win32 `HeapDestroy`: releases all backing virtual slabs of a private heap.
+    pub fn heap_destroy(&self, heap: HeapHandle) -> Result<bool, RexsError> {
+        if heap == DEFAULT_PROCESS_HEAP {
+            return Err(RexsError::invalid_input(
+                "hle::vmem",
+                "HeapDestroy cannot destroy the default process heap",
+            ));
+        }
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let hstate = guard.heaps.remove(&heap.0).ok_or_else(|| {
+            RexsError::invalid_input("hle::vmem", format!("unknown heap handle 0x{:x}", heap.0))
+        })?;
+        for ptr in hstate.allocs.keys() {
+            guard.ptr_to_heap.remove(ptr);
+        }
+        for slab in hstate.slabs {
+            if slab.size > 0 {
+                let _ = virtual_free_locked(&mut guard, slab.base, 0, MEM_RELEASE);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Returns a consistent snapshot of guest VMem & heap state, including overlap audit.
+    #[must_use]
+    pub fn stats(&self) -> VmemStats {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut reserved_bytes = 0u64;
+        let mut committed_bytes = 0u64;
+        let mut prev_end: Option<u64> = None;
+        let mut overlapping = 0usize;
+
+        for region in guard.regions.values() {
+            if let Some(pe) = prev_end {
+                if region.base < pe {
+                    overlapping += 1;
+                }
+            }
+            prev_end = Some(region.end());
+            reserved_bytes = reserved_bytes.saturating_add(region.size);
+            let comm = region.pages.iter().filter(|p| p.committed).count() as u64 * GUEST_PAGE_SIZE;
+            committed_bytes = committed_bytes.saturating_add(comm);
+        }
+
+        let mut active_heap_allocations = 0usize;
+        let mut active_heap_bytes = 0u64;
+        for h in guard.heaps.values() {
+            active_heap_allocations += h.allocs.len();
+            for m in h.allocs.values() {
+                active_heap_bytes = active_heap_bytes.saturating_add(m.aligned_len);
+            }
+        }
+
+        VmemStats {
+            active_regions: guard.regions.len(),
+            reserved_bytes,
+            committed_bytes,
+            free_va_blocks: guard.free_va_ranges.len(),
+            active_heaps: guard.heaps.len(),
+            active_heap_allocations,
+            active_heap_bytes,
+            rwx_rejections: self.rwx_rejections.load(Ordering::Relaxed),
+            total_virtual_allocs: self.total_virtual_allocs.load(Ordering::Relaxed),
+            total_virtual_protects: self.total_virtual_protects.load(Ordering::Relaxed),
+            total_virtual_frees: self.total_virtual_frees.load(Ordering::Relaxed),
+            total_virtual_queries: self.total_virtual_queries.load(Ordering::Relaxed),
+            total_heap_creates: self.total_heap_creates.load(Ordering::Relaxed),
+            total_heap_allocs: self.total_heap_allocs.load(Ordering::Relaxed),
+            total_heap_reallocs: self.total_heap_reallocs.load(Ordering::Relaxed),
+            total_heap_frees: self.total_heap_frees.load(Ordering::Relaxed),
+            overlapping_regions_found: overlapping,
+        }
+    }
+}
+
+/// Summary produced by [`run_vmem_concurrent_stress`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VmemStressReport {
+    pub threads: usize,
+    pub total_cycles: u64,
+    pub rwx_attempts: u64,
+    pub rwx_rejections: u64,
+    pub overlapping_regions: usize,
+    pub leaked_heap_allocations: usize,
+    pub leaked_heap_bytes: u64,
+    pub final_active_regions: usize,
+    pub rows_lost: u64,
+}
+
+/// Runs a multi-threaded `GuestVmemManager` stress test across `threads` OS threads
+/// (`cycles_per_thread` reserve/commit/protect/RWX-probe/heap-alloc/realloc/free cycles each).
+pub fn run_vmem_concurrent_stress(
+    threads: usize,
+    cycles_per_thread: usize,
+    recorder: Option<&FlightRecorder>,
+) -> Result<VmemStressReport, RexsError> {
+    let vmem = Arc::new(GuestVmemManager::new());
+    let base_regions = vmem.stats().active_regions;
+    let total_cycles = (threads * cycles_per_thread) as u64;
+    let rwx_attempts = (threads * cycles_per_thread * 2) as u64;
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let vm = Arc::clone(&vmem);
+            handles.push(scope.spawn(move || -> Result<(), RexsError> {
+                let priv_heap = vm.heap_create(0, 64 * 1024, 0)?;
+                // Verify HEAP_CREATE_ENABLE_EXECUTE is always rejected (W^X).
+                let exec_heap = vm.heap_create(HEAP_CREATE_ENABLE_EXECUTE, 64 * 1024, 0);
+                if exec_heap.is_ok() {
+                    return Err(RexsError::new(
+                        ErrorKind::PolicyViolation,
+                        "hle::vmem",
+                        "HEAP_CREATE_ENABLE_EXECUTE was unexpectedly accepted",
+                    ));
+                }
+
+                let proc_heap = vm.get_process_heap();
+                for iter in 0..cycles_per_thread {
+                    let req_size = GUEST_PAGE_SIZE * (((tid + iter) % 4 + 1) as u64);
+                    // 1. Reserve -> Query -> Commit -> Protect -> Query -> RWX-Reject -> Decommit -> Release
+                    let va = vm.virtual_alloc(None, req_size, MEM_RESERVE, PAGE_NOACCESS)?;
+                    let q_res = vm.virtual_query(va)?;
+                    if q_res.state != MEM_RESERVE || q_res.allocation_base != va {
+                        return Err(RexsError::invalid_input(
+                            "hle::vmem",
+                            "VirtualQuery mismatch after MEM_RESERVE",
+                        ));
+                    }
+                    vm.virtual_alloc(Some(va), req_size, MEM_COMMIT, PAGE_READWRITE)?;
+                    let pattern = [(tid as u8).wrapping_add(iter as u8); 16];
+                    vm.write_guest_bytes(va, &pattern)?;
+                    let old_prot = vm.virtual_protect(va, req_size, PAGE_EXECUTE_READ)?;
+                    if old_prot != PAGE_READWRITE {
+                        return Err(RexsError::invalid_input(
+                            "hle::vmem",
+                            "VirtualProtect did not report PAGE_READWRITE as prior protection",
+                        ));
+                    }
+                    let q_rx = vm.virtual_query(va)?;
+                    if q_rx.state != MEM_COMMIT || q_rx.protect != PAGE_EXECUTE_READ {
+                        return Err(RexsError::invalid_input(
+                            "hle::vmem",
+                            "VirtualQuery mismatch after VirtualProtect(RX)",
+                        ));
+                    }
+                    if vm
+                        .virtual_protect(va, req_size, PAGE_EXECUTE_READWRITE)
+                        .is_ok()
+                    {
+                        return Err(RexsError::new(
+                            ErrorKind::PolicyViolation,
+                            "hle::vmem",
+                            "VirtualProtect(PAGE_EXECUTE_READWRITE) was unexpectedly accepted",
+                        ));
+                    }
+                    if vm
+                        .virtual_alloc(
+                            None,
+                            GUEST_PAGE_SIZE,
+                            MEM_RESERVE | MEM_COMMIT,
+                            PAGE_EXECUTE_READWRITE,
+                        )
+                        .is_ok()
+                    {
+                        return Err(RexsError::new(
+                            ErrorKind::PolicyViolation,
+                            "hle::vmem",
+                            "VirtualAlloc(PAGE_EXECUTE_READWRITE) was unexpectedly accepted",
+                        ));
+                    }
+                    let read_back = vm.read_guest_bytes(va, pattern.len())?;
+                    if read_back != pattern {
+                        return Err(RexsError::invalid_input(
+                            "hle::vmem",
+                            "guest page bytes corrupted across VirtualProtect",
+                        ));
+                    }
+                    vm.virtual_free(va, req_size, MEM_DECOMMIT)?;
+                    vm.virtual_free(va, 0, MEM_RELEASE)?;
+
+                    // 2. Private Heap + Shared Process Heap: HeapAlloc -> ReAlloc -> Free
+                    let p1 = vm.heap_alloc(priv_heap, HEAP_ZERO_MEMORY, 128)?;
+                    vm.write_guest_bytes(p1, &[0xAB, 0xCD, 0xEF, 0x01])?;
+                    let p1_grow = vm.heap_realloc(priv_heap, HEAP_ZERO_MEMORY, p1, 512)?;
+                    let check = vm.read_guest_bytes(p1_grow, 4)?;
+                    if check != [0xAB, 0xCD, 0xEF, 0x01] {
+                        return Err(RexsError::invalid_input(
+                            "hle::vmem",
+                            "HeapReAlloc failed to preserve payload",
+                        ));
+                    }
+                    let p1_shrink = vm.heap_realloc(priv_heap, 0, p1_grow, 64)?;
+                    vm.heap_free(priv_heap, 0, p1_shrink)?;
+
+                    let ps = vm.heap_alloc(proc_heap, HEAP_ZERO_MEMORY, 96)?;
+                    vm.heap_free(proc_heap, 0, ps)?;
+                }
+
+                vm.heap_destroy(priv_heap)?;
+                Ok(())
+            }));
+        }
+
+        for h in handles {
+            let res = h.join().map_err(|_| {
+                RexsError::new(
+                    ErrorKind::BackendFailure,
+                    "hle::vmem",
+                    "stress thread panicked",
+                )
+            })?;
+            res?;
+        }
+        Ok::<(), RexsError>(())
+    })?;
+
+    let stats = vmem.stats();
+    if stats.overlapping_regions_found != 0 {
+        return Err(RexsError::new(
+            ErrorKind::PolicyViolation,
+            "hle::vmem",
+            format!(
+                "detected {} overlapping guest regions",
+                stats.overlapping_regions_found
+            ),
+        ));
+    }
+    if stats.active_heap_allocations != 0 || stats.active_heap_bytes != 0 {
+        return Err(RexsError::new(
+            ErrorKind::PolicyViolation,
+            "hle::vmem",
+            format!(
+                "leaked {} heap allocations ({} B)",
+                stats.active_heap_allocations, stats.active_heap_bytes
+            ),
+        ));
+    }
+    if stats.active_regions != base_regions {
+        return Err(RexsError::new(
+            ErrorKind::PolicyViolation,
+            "hle::vmem",
+            format!(
+                "leaked virtual regions: expected {base_regions}, got {}",
+                stats.active_regions
+            ),
+        ));
+    }
+
+    if let Some(rec) = recorder {
+        let mut fields = BTreeMap::new();
+        fields.insert("threads".to_owned(), TelemetryValue::U64(threads as u64));
+        fields.insert("total_cycles".to_owned(), TelemetryValue::U64(total_cycles));
+        fields.insert(
+            "rwx_rejections".to_owned(),
+            TelemetryValue::U64(stats.rwx_rejections),
+        );
+        fields.insert(
+            "overlapping_regions".to_owned(),
+            TelemetryValue::U64(stats.overlapping_regions_found as u64),
+        );
+        rec.emit_event(
+            SubsystemDomain::Hle,
+            "hle.vmem_stress",
+            None,
+            format!(
+                "VMem {threads}-thread stress ({total_cycles} cycles): 0 leaks, 0 overlaps, {}/{} RWX blocked",
+                stats.rwx_rejections,
+                rwx_attempts + threads as u64
+            ),
+            fields,
+        );
+    }
+
+    let rows_lost = recorder.map_or(0, |r| r.snapshot(16).rows_lost);
+    Ok(VmemStressReport {
+        threads,
+        total_cycles,
+        rwx_attempts: rwx_attempts + threads as u64,
+        rwx_rejections: stats.rwx_rejections,
+        overlapping_regions: stats.overlapping_regions_found,
+        leaked_heap_allocations: stats.active_heap_allocations,
+        leaked_heap_bytes: stats.active_heap_bytes,
+        final_active_regions: stats.active_regions,
+        rows_lost,
+    })
+}
+
+fn align_down(val: u64, align: u64) -> u64 {
+    val & !(align - 1)
+}
+
+fn align_up_checked(val: u64, align: u64) -> Result<u64, RexsError> {
+    let rem = val % align;
+    if rem == 0 {
+        Ok(val)
+    } else {
+        val.checked_add(align - rem)
+            .ok_or_else(|| RexsError::invalid_input("hle::vmem", "size alignment overflow"))
+    }
+}
+
+fn insert_coalesced_range(map: &mut BTreeMap<u64, u64>, start: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    let mut new_start = start;
+    let mut new_end = start.saturating_add(len);
+
+    if let Some((&prev_start, &prev_len)) = map.range(..=start).next_back() {
+        if prev_start.saturating_add(prev_len) == new_start {
+            map.remove(&prev_start);
+            new_start = prev_start;
+        }
+    }
+    if let Some(&next_len) = map.get(&new_end) {
+        map.remove(&new_end);
+        new_end = new_end.saturating_add(next_len);
+    }
+    map.insert(new_start, new_end - new_start);
+}
+
+fn find_region(
+    regions: &BTreeMap<u64, VmemRegion>,
+    page_start: u64,
+    page_end: u64,
+) -> Result<(u64, &VmemRegion), RexsError> {
+    let Some((&base, region)) = regions.range(..=page_start).next_back() else {
+        return Err(RexsError::invalid_input(
+            "hle::vmem",
+            format!("no virtual region at 0x{page_start:016x}"),
+        ));
+    };
+    if page_start < region.base || page_end > region.committed_end() {
+        return Err(RexsError::invalid_input(
+            "hle::vmem",
+            format!(
+                "range [0x{page_start:016x}, 0x{page_end:016x}) outside region [0x{:016x}, 0x{:016x})",
+                region.base,
+                region.committed_end()
+            ),
+        ));
+    }
+    Ok((base, region))
+}
+
+fn find_region_mut(
+    regions: &mut BTreeMap<u64, VmemRegion>,
+    page_start: u64,
+    page_end: u64,
+) -> Result<(u64, &mut VmemRegion), RexsError> {
+    let Some((&base, region)) = regions.range_mut(..=page_start).next_back() else {
+        return Err(RexsError::invalid_input(
+            "hle::vmem",
+            format!("no virtual region at 0x{page_start:016x}"),
+        ));
+    };
+    if page_start < region.base || page_end > region.committed_end() {
+        return Err(RexsError::invalid_input(
+            "hle::vmem",
+            format!(
+                "range [0x{page_start:016x}, 0x{page_end:016x}) outside region [0x{:016x}, 0x{:016x})",
+                region.base,
+                region.committed_end()
+            ),
+        ));
+    }
+    Ok((base, region))
+}
+
+fn allocate_va_span(state: &mut VmemState, va_span: u64) -> Result<u64, RexsError> {
+    let found = state
+        .free_va_ranges
+        .iter()
+        .find(|(_, len)| **len >= va_span)
+        .map(|(s, l)| (*s, *l));
+    if let Some((start, avail)) = found {
+        state.free_va_ranges.remove(&start);
+        if avail > va_span {
+            state
+                .free_va_ranges
+                .insert(start + va_span, avail - va_span);
+        }
+        return Ok(start);
+    }
+    let addr = state.next_va_cursor;
+    let next = addr
+        .checked_add(va_span)
+        .ok_or_else(|| RexsError::new(ErrorKind::BudgetExhausted, "hle::vmem", "VA overflow"))?;
+    if next > state.va_limit {
+        return Err(RexsError::new(
+            ErrorKind::BudgetExhausted,
+            "hle::vmem",
+            "guest VA space exhausted",
+        ));
+    }
+    state.next_va_cursor = next;
+    Ok(addr)
+}
+
+fn reserve_specific_va_span(
+    state: &mut VmemState,
+    base: u64,
+    va_span: u64,
+) -> Result<u64, RexsError> {
+    let end = base
+        .checked_add(va_span)
+        .ok_or_else(|| RexsError::invalid_input("hle::vmem", "VA overflow"))?;
+    if base < DEFAULT_VA_BASE || end > state.va_limit {
+        return Err(RexsError::invalid_input(
+            "hle::vmem",
+            format!("requested VA 0x{base:016x} outside guest address window"),
+        ));
+    }
+    for region in state.regions.values() {
+        if base < region.end() && end > region.base {
+            return Err(RexsError::invalid_input(
+                "hle::vmem",
+                format!("requested VA 0x{base:016x} overlaps existing region"),
+            ));
+        }
+    }
+    // Remove or split any free_va_ranges overlapping [base, end).
+    let overlapping_free: Vec<(u64, u64)> = state
+        .free_va_ranges
+        .iter()
+        .filter(|(&fs, &fl)| fs < end && fs + fl > base)
+        .map(|(&fs, &fl)| (fs, fl))
+        .collect();
+    for (fs, fl) in overlapping_free {
+        state.free_va_ranges.remove(&fs);
+        let fe = fs + fl;
+        if fs < base {
+            state.free_va_ranges.insert(fs, base - fs);
+        }
+        if fe > end {
+            state.free_va_ranges.insert(end, fe - end);
+        }
+    }
+    if end > state.next_va_cursor {
+        if state.next_va_cursor < base {
+            insert_coalesced_range(
+                &mut state.free_va_ranges,
+                state.next_va_cursor,
+                base - state.next_va_cursor,
+            );
+        }
+        state.next_va_cursor = end;
+    }
+    Ok(base)
+}
+
+fn virtual_alloc_locked(
+    state: &mut VmemState,
+    req_addr: Option<u64>,
+    size: u64,
+    alloc_type: u32,
+    prot: PageProtection,
+) -> Result<u64, RexsError> {
+    if size == 0 {
+        return Err(RexsError::invalid_input(
+            "hle::vmem",
+            "VirtualAlloc size must be > 0",
+        ));
+    }
+    let has_reserve = (alloc_type & MEM_RESERVE) != 0;
+    let has_commit = (alloc_type & MEM_COMMIT) != 0;
+    if !has_reserve && !has_commit {
+        return Err(RexsError::invalid_input(
+            "hle::vmem",
+            format!("VirtualAlloc invalid alloc_type 0x{alloc_type:x}"),
+        ));
+    }
+
+    if !has_reserve && has_commit {
+        if let Some(addr) = req_addr {
+            let page_start = align_down(addr, GUEST_PAGE_SIZE);
+            let page_end = align_up_checked(addr.saturating_add(size), GUEST_PAGE_SIZE)?;
+            let (_, region) = find_region_mut(&mut state.regions, page_start, page_end)?;
+            let start_idx = ((page_start - region.base) / GUEST_PAGE_SIZE) as usize;
+            let end_idx = ((page_end - region.base) / GUEST_PAGE_SIZE) as usize;
+            for entry in &mut region.pages[start_idx..end_idx] {
+                entry.committed = true;
+                entry.protect = prot;
+            }
+            return Ok(page_start);
+        }
+    }
+
+    let aligned_size = align_up_checked(size, GUEST_PAGE_SIZE)?;
+    let va_span = align_up_checked(aligned_size, GUEST_ALLOC_GRANULARITY)?;
+    let base = match req_addr {
+        Some(a) => {
+            let req_base = align_down(a, GUEST_ALLOC_GRANULARITY);
+            reserve_specific_va_span(state, req_base, va_span)?
+        }
+        None => allocate_va_span(state, va_span)?,
+    };
+
+    let page_count = (aligned_size / GUEST_PAGE_SIZE) as usize;
+    let initial_entry = if has_commit {
+        PageEntry {
+            committed: true,
+            protect: prot,
+        }
+    } else {
+        PageEntry {
+            committed: false,
+            protect: PageProtection::NoAccess,
+        }
+    };
+
+    state.regions.insert(
+        base,
+        VmemRegion {
+            base,
+            size: aligned_size,
+            va_span,
+            alloc_protect: prot,
+            pages: vec![initial_entry; page_count],
+            page_data: BTreeMap::new(),
+        },
+    );
+    Ok(base)
+}
+
+fn virtual_free_locked(
+    state: &mut VmemState,
+    addr: u64,
+    size: u64,
+    free_type: u32,
+) -> Result<u64, RexsError> {
+    if free_type == MEM_RELEASE {
+        if size != 0 {
+            return Err(RexsError::invalid_input(
+                "hle::vmem",
+                "VirtualFree(MEM_RELEASE) requires dwSize == 0",
+            ));
+        }
+        let region = state.regions.remove(&addr).ok_or_else(|| {
+            RexsError::invalid_input(
+                "hle::vmem",
+                format!("VirtualFree(MEM_RELEASE) base 0x{addr:016x} not found"),
+            )
+        })?;
+        insert_coalesced_range(&mut state.free_va_ranges, region.base, region.va_span);
+        return Ok(region.size);
+    }
+
+    if free_type == MEM_DECOMMIT {
+        if size == 0 {
+            return Err(RexsError::invalid_input(
+                "hle::vmem",
+                "VirtualFree(MEM_DECOMMIT) requires non-zero size",
+            ));
+        }
+        let page_start = align_down(addr, GUEST_PAGE_SIZE);
+        let page_end = align_up_checked(addr.saturating_add(size), GUEST_PAGE_SIZE)?;
+        let (_, region) = find_region_mut(&mut state.regions, page_start, page_end)?;
+        let start_idx = ((page_start - region.base) / GUEST_PAGE_SIZE) as usize;
+        let end_idx = ((page_end - region.base) / GUEST_PAGE_SIZE) as usize;
+        for (idx, entry) in region.pages[start_idx..end_idx].iter_mut().enumerate() {
+            entry.committed = false;
+            entry.protect = PageProtection::NoAccess;
+            let p_va = page_start + (idx as u64) * GUEST_PAGE_SIZE;
+            region.page_data.remove(&p_va);
+        }
+        return Ok(page_end - page_start);
+    }
+
+    Err(RexsError::invalid_input(
+        "hle::vmem",
+        format!("unsupported VirtualFree type 0x{free_type:x}"),
+    ))
+}
+
+fn heap_alloc_locked(
+    state: &mut VmemState,
+    heap: HeapHandle,
+    aligned_len: u64,
+    requested_len: u64,
+    zero: bool,
+) -> Result<u64, RexsError> {
+    let mut found_loc: Option<(usize, u64, u64)> = None;
+    {
+        let hstate = state.heaps.get_mut(&heap.0).ok_or_else(|| {
+            RexsError::invalid_input("hle::vmem", format!("unknown heap handle 0x{:x}", heap.0))
+        })?;
+        for (slab_idx, slab) in hstate.slabs.iter_mut().enumerate() {
+            if let Some(off) = slab.alloc_block(aligned_len, zero) {
+                found_loc = Some((slab_idx, off, slab.base + off));
+                break;
+            }
+        }
+    }
+
+    if let Some((slab_idx, offset, ptr)) = found_loc {
+        let hstate = state.heaps.get_mut(&heap.0).expect("heap exists");
+        hstate.allocs.insert(
+            ptr,
+            HeapAllocMeta {
+                slab_idx,
+                offset,
+                aligned_len,
+                requested_len,
+            },
+        );
+        state.ptr_to_heap.insert(ptr, heap.0);
+        return Ok(ptr);
+    }
+
+    // Grow heap with a new VirtualAlloc slab.
+    let current_total: u64 = state.heaps[&heap.0].slabs.iter().map(|s| s.size).sum();
+    let max_size = state.heaps[&heap.0].max_size;
+    let grow_bytes = align_up_checked(
+        aligned_len.max(DEFAULT_HEAP_SLAB_BYTES),
+        GUEST_ALLOC_GRANULARITY,
+    )?;
+    if max_size != 0 && current_total.saturating_add(grow_bytes) > max_size {
+        return Err(RexsError::new(
+            ErrorKind::BudgetExhausted,
+            "hle::vmem",
+            format!("heap 0x{:x} max_size ({max_size} B) exhausted", heap.0),
+        ));
+    }
+
+    let new_base = virtual_alloc_locked(
+        state,
+        None,
+        grow_bytes,
+        MEM_RESERVE | MEM_COMMIT,
+        PageProtection::ReadWrite,
+    )?;
+    let mut new_slab = HeapSlab::new(new_base, grow_bytes);
+    let offset = new_slab.alloc_block(aligned_len, zero).ok_or_else(|| {
+        RexsError::new(ErrorKind::BudgetExhausted, "hle::vmem", "slab alloc failed")
+    })?;
+    let ptr = new_base + offset;
+
+    let hstate = state.heaps.get_mut(&heap.0).expect("heap exists");
+    let slab_idx = hstate.slabs.len();
+    hstate.slabs.push(new_slab);
+    hstate.allocs.insert(
+        ptr,
+        HeapAllocMeta {
+            slab_idx,
+            offset,
+            aligned_len,
+            requested_len,
+        },
+    );
+    state.ptr_to_heap.insert(ptr, heap.0);
+    Ok(ptr)
+}
+
+fn heap_free_locked(state: &mut VmemState, heap: HeapHandle, ptr: u64) -> Result<(), RexsError> {
+    let hstate = state.heaps.get_mut(&heap.0).ok_or_else(|| {
+        RexsError::invalid_input("hle::vmem", format!("unknown heap handle 0x{:x}", heap.0))
+    })?;
+    let meta = hstate.allocs.remove(&ptr).ok_or_else(|| {
+        RexsError::invalid_input(
+            "hle::vmem",
+            format!(
+                "double-free or invalid pointer 0x{ptr:016x} in heap 0x{:x}",
+                heap.0
+            ),
+        )
+    })?;
+    state.ptr_to_heap.remove(&ptr);
+    let slab = &mut hstate.slabs[meta.slab_idx];
+    slab.free_block(meta.offset, meta.aligned_len);
+    if meta.slab_idx > 0 && slab.live_count == 0 && slab.size > 0 {
+        let base = slab.base;
+        slab.size = 0;
+        slab.data.clear();
+        slab.free_blocks.clear();
+        let _ = virtual_free_locked(state, base, 0, MEM_RELEASE);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rexs_core::{FlightRecorder, HostCpuFeatures, ProvenanceMetadata, RunKind};
+
+    #[test]
+    fn vmem_enforces_wx_and_supports_reserve_commit_protect_query_free() {
+        let vm = GuestVmemManager::new();
+        assert_eq!(
+            vm.virtual_alloc(None, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PolicyViolation
+        );
+        assert_eq!(
+            vm.virtual_alloc(None, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_WRITECOPY)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PolicyViolation
+        );
+
+        let base = vm
+            .virtual_alloc(None, 8192, MEM_RESERVE, PAGE_NOACCESS)
+            .expect("MEM_RESERVE");
+        let q1 = vm.virtual_query(base).unwrap();
+        assert_eq!(q1.state, MEM_RESERVE);
+        assert_eq!(q1.region_size, 8192);
+
+        // Cannot protect uncommitted memory.
+        assert!(vm.virtual_protect(base, 4096, PAGE_READWRITE).is_err());
+
+        // Commit first page only.
+        vm.virtual_alloc(Some(base), 4096, MEM_COMMIT, PAGE_READWRITE)
+            .unwrap();
+        let q2 = vm.virtual_query(base).unwrap();
+        assert_eq!(q2.state, MEM_COMMIT);
+        assert_eq!(q2.protect, PAGE_READWRITE);
+        assert_eq!(q2.region_size, 4096);
+
+        let q3 = vm.virtual_query(base + 4096).unwrap();
+        assert_eq!(q3.state, MEM_RESERVE);
+        assert_eq!(q3.region_size, 4096);
+
+        vm.write_guest_bytes(base, b"XBuild").unwrap();
+        let old = vm.virtual_protect(base, 4096, PAGE_EXECUTE_READ).unwrap();
+        assert_eq!(old, PAGE_READWRITE);
+        assert!(vm.write_guest_bytes(base, b"Nope").is_err());
+        assert_eq!(vm.read_guest_bytes(base, 6).unwrap(), b"XBuild");
+
+        // RWX protect rejected.
+        assert_eq!(
+            vm.virtual_protect(base, 4096, PAGE_EXECUTE_READWRITE)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PolicyViolation
+        );
+
+        // Release with non-zero size rejected per Win32 spec.
+        assert!(vm.virtual_free(base, 4096, MEM_RELEASE).is_err());
+        assert_eq!(vm.virtual_free(base, 0, MEM_RELEASE).unwrap(), 8192);
+
+        let q_free = vm.virtual_query(base).unwrap();
+        assert_eq!(q_free.state, MEM_FREE);
+        assert_eq!(vm.stats().rwx_rejections, 3);
+    }
+
+    #[test]
+    fn vmem_8_thread_stress_test_zero_leaks_and_rwx_rejected() {
+        let rec = FlightRecorder::new(ProvenanceMetadata::new(
+            "vmem-8t-stress",
+            "ReXS",
+            "dev",
+            HostCpuFeatures::default(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+        let report =
+            run_vmem_concurrent_stress(8, 550, Some(&rec)).expect("8-thread stress passes");
+        assert_eq!(report.threads, 8);
+        assert_eq!(report.total_cycles, 4400);
+        assert_eq!(report.overlapping_regions, 0);
+        assert_eq!(report.leaked_heap_allocations, 0);
+        assert_eq!(report.leaked_heap_bytes, 0);
+        assert_eq!(report.rwx_rejections, report.rwx_attempts);
+        assert_eq!(report.rows_lost, 0);
+    }
+}

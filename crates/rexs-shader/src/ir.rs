@@ -233,6 +233,18 @@ pub enum IrOp {
     Wave64Ballot {
         pred: ValueId,
     },
+    Wave64BallotLo {
+        pred: ValueId,
+    },
+    Wave64BallotHi {
+        pred: ValueId,
+    },
+    Wave64BallotBitCount {
+        pred: ValueId,
+    },
+    Wave64FAddReduce {
+        val: ValueId,
+    },
     Wave64Wqm {
         mask: ValueId,
     },
@@ -246,6 +258,12 @@ pub enum IrOp {
     },
     SubgroupBallotHi {
         pred: ValueId,
+    },
+    SubgroupBallotBitCount {
+        pred: ValueId,
+    },
+    SubgroupFAddReduce {
+        val: ValueId,
     },
     WaveSplitMaskLo {
         mask64: ValueId,
@@ -420,6 +438,7 @@ impl ShaderModule {
 struct LifterRegState {
     vgpr_val: BTreeMap<u8, (ValueId, IrType)>,
     sgpr_val: BTreeMap<u8, (ValueId, IrType)>,
+    sgpr_ballot_pred: BTreeMap<u8, ValueId>,
     vcc_cond: Option<ValueId>,
     scc_cond: Option<ValueId>,
 }
@@ -799,7 +818,9 @@ pub fn lift_rdna2_to_ir_with_inputs(
             IrTerminator::Return
         };
 
-        for insn in &insns[start..end] {
+        let mut insn_idx = start;
+        while insn_idx < end {
+            let insn = &insns[insn_idx];
             match &insn.kind {
                 Rdna2InsnKind::ScalarAlu {
                     op,
@@ -834,6 +855,61 @@ pub fn lift_rdna2_to_ir_with_inputs(
                                 &state.sgpr_val,
                             );
                             state.sgpr_val.insert(*s, (v, IrType::U32));
+                        }
+                    }
+                    ScalarAluOp::SMovB64 => {
+                        if let Rdna2Operand::Sgpr(s) = sdst {
+                            if matches!(src0, Rdna2Operand::VccLo | Rdna2Operand::VccHi) {
+                                let pred = state.vcc_cond.unwrap_or_else(|| {
+                                    module.push_op(
+                                        cur_blk,
+                                        IrType::Bool,
+                                        IrOp::ConstBool(true),
+                                        StageTag::Shared,
+                                    )
+                                });
+                                let lo = module.push_op(
+                                    cur_blk,
+                                    IrType::U32,
+                                    IrOp::Wave64BallotLo { pred },
+                                    StageTag::Shared,
+                                );
+                                let hi = module.push_op(
+                                    cur_blk,
+                                    IrType::U32,
+                                    IrOp::Wave64BallotHi { pred },
+                                    StageTag::Shared,
+                                );
+                                state.sgpr_val.insert(*s, (lo, IrType::U32));
+                                state
+                                    .sgpr_val
+                                    .insert(s.saturating_add(1), (hi, IrType::U32));
+                                state.sgpr_ballot_pred.insert(*s, pred);
+                            }
+                        }
+                    }
+                    ScalarAluOp::SBcnt1I32B64 | ScalarAluOp::SBcnt1I32B32 => {
+                        if let Rdna2Operand::Sgpr(s) = sdst {
+                            let pred = match src0 {
+                                Rdna2Operand::Sgpr(ss) => state.sgpr_ballot_pred.get(ss).copied(),
+                                Rdna2Operand::VccLo | Rdna2Operand::VccHi => state.vcc_cond,
+                                _ => None,
+                            }
+                            .unwrap_or_else(|| {
+                                module.push_op(
+                                    cur_blk,
+                                    IrType::Bool,
+                                    IrOp::ConstBool(true),
+                                    StageTag::Shared,
+                                )
+                            });
+                            let cnt = module.push_op(
+                                cur_blk,
+                                IrType::U32,
+                                IrOp::Wave64BallotBitCount { pred },
+                                StageTag::Shared,
+                            );
+                            state.sgpr_val.insert(*s, (cnt, IrType::U32));
                         }
                     }
                     ScalarAluOp::SAddU32
@@ -909,6 +985,36 @@ pub fn lift_rdna2_to_ir_with_inputs(
                         &mut state.vgpr_val,
                         &state.sgpr_val,
                     )?;
+                }
+                Rdna2InsnKind::VectorDpp {
+                    op: VectorAluOp::VAddF32,
+                    vdst,
+                    vsrc0,
+                    ..
+                } => {
+                    let input_val = resolve_vgpr_f32(&mut module, cur_blk, *vsrc0, &state.vgpr_val);
+                    // Collapse consecutive RDNA2 DPP16 butterfly reduction steps on `vdst`.
+                    while insn_idx + 1 < end {
+                        if matches!(
+                            insns[insn_idx + 1].kind,
+                            Rdna2InsnKind::VectorDpp {
+                                op: VectorAluOp::VAddF32,
+                                vdst: next_vdst,
+                                ..
+                            } if next_vdst == *vdst
+                        ) {
+                            insn_idx += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let reduced = module.push_op(
+                        cur_blk,
+                        IrType::F32,
+                        IrOp::Wave64FAddReduce { val: input_val },
+                        StageTag::Shared,
+                    );
+                    state.vgpr_val.insert(*vdst, (reduced, IrType::F32));
                 }
                 Rdna2InsnKind::VectorCmp { op, src0, src1, .. } => {
                     let cmp_op = match op {
@@ -1532,6 +1638,7 @@ pub fn lift_rdna2_to_ir_with_inputs(
                 },
                 _ => {}
             }
+            insn_idx += 1;
         }
 
         if let Some(blk) = module.blocks.iter_mut().find(|b| b.id == cur_blk) {
@@ -1693,7 +1800,7 @@ fn collect_written_regs(
             } => {
                 sgprs.insert(*s);
             }
-            Rdna2InsnKind::VectorAlu { vdst, .. } => {
+            Rdna2InsnKind::VectorAlu { vdst, .. } | Rdna2InsnKind::VectorDpp { vdst, .. } => {
                 vgprs.insert(*vdst);
             }
             Rdna2InsnKind::VectorCmp { sdst: Some(s), .. } => {

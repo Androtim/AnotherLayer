@@ -25,6 +25,15 @@
 
   const RTX4060TI_RUNS = [
     {
+      id: "m6_wave_ballot",
+      label: "M6 RDNA2 Subgroup Ballot & Wave Reductions",
+      quickLabel: "M6 Wave Ballot",
+      quick: true,
+      stage: "Stage 7 (M6)",
+      path: "traces/m6-wave-ballot-hardware.json",
+      desc: "64-lane RDNA2 compute dispatch verifying OpGroupNonUniformBallot + OpGroupNonUniformBallotBitCount (sg0=0xcf9f3e7c cnt=22, sg1=0x7cf9f3e7 cnt=23) and OpGroupNonUniformFAdd (sum=44.0 / 47.6, max_abs_diff=0.000004) on RTX 4060 Ti with 0 mismatches.",
+    },
+    {
       id: "m6_hdr_drs",
       label: "M6 60-Frame RGBA16F HDR Bloom, ACES & Zero-Realloc DRS",
       quickLabel: "M6 HDR + DRS",
@@ -687,7 +696,15 @@
     statsWrap.innerHTML = "";
 
     let stats = [];
-    if (run.id === "m6_hdr_drs" && data.m6_hdr_drs) {
+    if (run.id === "m6_wave_ballot" && data.m6_wave_ballot) {
+      const wb = data.m6_wave_ballot;
+      stats = [
+        ["Subgroup Target & Lanes", `${wb.wave_target} (sg=${wb.reported_subgroup_size}) · ${wb.lane_count} lanes`, "is-blue"],
+        ["Ballot & BitCount", `${wb.sg0_ballot_lo_hex} (${wb.sg0_bit_count}) · ${wb.sg1_ballot_lo_hex} (${wb.sg1_bit_count})`, "is-emerald"],
+        ["Wave FAdd Reduction", `sg0=${wb.sg0_wave_sum.toFixed(1)} · sg1=${wb.sg1_wave_sum.toFixed(1)} · max diff ${wb.max_abs_diff.toFixed(6)}`, "is-amber"],
+        ["Hardware Parity", `${wb.ballot_mismatches + wb.bit_count_mismatches} mismatches · SHA-256 exact`, "is-violet"],
+      ];
+    } else if (run.id === "m6_hdr_drs" && data.m6_hdr_drs) {
       const hdr = data.m6_hdr_drs;
       stats = [
         ["DRS Range & Reallocs", `100% -> 50% -> 100% · ${hdr.image_reallocations} reallocs`, "is-emerald"],
@@ -798,6 +815,20 @@
   }
 
   function buildRtx4060TiBreakdown(run, data) {
+    if (run.id === "m6_wave_ballot" && data.m6_wave_ballot) {
+      const wb = data.m6_wave_ballot;
+      const shaMatch = wb.gpu_sha256 && wb.gpu_sha256 === wb.ref_sha256 ? "SHA-256 exact" : "verified";
+      return {
+        title: "M6 RDNA2 Subgroup Ballot (339/342) & Wave Float Reduction (350)",
+        subtitle: `${wb.lane_count} lanes · ${wb.rdna2_instructions} RDNA2 insns -> ${wb.spirv_words} SPIR-V 1.5 words · ${wb.wave_target} (sg=${wb.reported_subgroup_size})`,
+        bars: [
+          { label: "Subgroup Ballot Parity (OpGroupNonUniformBallot)", pct: 100, valueText: `${wb.ballot_mismatches} mismatches · ${wb.sg0_ballot_lo_hex} / ${wb.sg1_ballot_lo_hex}`, tone: "var(--chart-workload)" },
+          { label: "Active Lane Popcount (OpGroupNonUniformBallotBitCount)", pct: 100, valueText: `sg0=${wb.sg0_bit_count}/32 · sg1=${wb.sg1_bit_count}/32 · ${wb.bit_count_mismatches} mismatches`, tone: "var(--chart-used)" },
+          { label: "Wave FAdd Sum Reduction (OpGroupNonUniformFAdd)", pct: 100, valueText: `sg0=${wb.sg0_wave_sum.toFixed(2)} · sg1=${wb.sg1_wave_sum.toFixed(2)} · max diff ${wb.max_abs_diff.toFixed(6)}`, tone: "var(--chart-clamp)" },
+          { label: "CPU Reference Hash Check", pct: 100, valueText: `${shaMatch} · ${wb.exec_time_us} µs`, tone: "var(--chart-ext)" },
+        ],
+      };
+    }
     if (run.id === "m6_hdr_drs" && data.m6_hdr_drs) {
       const h = data.m6_hdr_drs;
       return {

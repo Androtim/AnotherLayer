@@ -1105,6 +1105,24 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
         );
     }
 
+    if let Some(val) = load_json(
+        root,
+        "progress/traces/m6-wave-ballot-hardware.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_live_hardware_trace(
+            &val,
+            "progress/traces/m6-wave-ballot-hardware.json",
+            &mut violations,
+        );
+        validate_m6_wave_ballot_trace(
+            &val,
+            "progress/traces/m6-wave-ballot-hardware.json",
+            &mut violations,
+        );
+    }
+
     if violations.is_empty() {
         Ok(checked)
     } else {
@@ -2286,6 +2304,54 @@ fn validate_m6_hdr_drs_trace(val: &JsonVal, path: &str, violations: &mut Vec<Vio
                 detail: format!("M6 HDR+DRS trace requires `{zero_key} == 0`"),
             }),
         }
+    }
+}
+
+fn validate_m6_wave_ballot_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
+    let Some(obj) = val.as_obj() else {
+        return;
+    };
+    let Some(m6) = obj.get("m6_wave_ballot").and_then(JsonVal::as_obj) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M6 Wave Ballot trace missing `m6_wave_ballot` object".to_owned(),
+        });
+        return;
+    };
+    for (key, min_val) in [
+        ("reported_subgroup_size", 32.0),
+        ("lane_count", 64.0),
+        ("rdna2_instructions", 16.0),
+        ("spirv_words", 300.0),
+        ("wave64_ops_lowered", 4.0),
+    ] {
+        match m6.get(key) {
+            Some(JsonVal::Num(n)) if *n >= min_val => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M6 Wave Ballot trace requires `{key} >= {min_val}`"),
+            }),
+        }
+    }
+    for zero_key in ["ballot_mismatches", "bit_count_mismatches"] {
+        match m6.get(zero_key) {
+            Some(JsonVal::Num(n)) if *n == 0.0 => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M6 Wave Ballot trace requires `{zero_key} == 0`"),
+            }),
+        }
+    }
+    match m6.get("max_abs_diff") {
+        Some(JsonVal::Num(n)) if *n <= 1e-4 => {}
+        _ => violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M6 Wave Ballot trace requires `max_abs_diff <= 1e-4`".to_owned(),
+        }),
     }
 }
 
