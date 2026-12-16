@@ -9,6 +9,8 @@
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/html/vkspec.html
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html
 
+mod oracle_draw;
+
 use crate::allocator::GpuResourceAllocator;
 use crate::async_compute::{
     select_async_compute_queue, AsyncComputeTopology, QueueFamilyProps, QueueSelection,
@@ -21,6 +23,7 @@ use crate::{
 use al_core::{
     AlError, ErrorKind, FlightRecorder, SubsystemDomain, TelemetryMemoryClass, TelemetryValue,
 };
+use oracle_draw::OracleDraw;
 use std::collections::BTreeMap;
 use std::ffi::{c_void, CStr, CString};
 use std::mem::{size_of, zeroed};
@@ -2055,6 +2058,7 @@ pub struct VulkanDevice {
     next_fence_id: u64,
     instance_fns: InstanceFns,
     device_fns: DeviceFns,
+    pending_draw: Option<OracleDraw>,
     // Keep loader last so Drop destroys VkDevice & VkInstance before unloading the DLL/SO.
     _loader: VulkanLoader,
 }
@@ -2480,6 +2484,7 @@ impl VulkanDevice {
             next_fence_id: 1,
             instance_fns,
             device_fns,
+            pending_draw: None,
             _loader: loader,
         })
     }
@@ -3075,7 +3080,7 @@ impl VulkanDevice {
         Ok(())
     }
 
-    pub(crate) fn submit_and_wait(&self, cmd: VkCommandBuffer) -> Result<(), AlError> {
+    fn submit_with_fence(&self, cmd: VkCommandBuffer) -> Result<VkFence, AlError> {
         let res = unsafe { (self.device_fns.end_command_buffer)(cmd) };
         if res != VK_SUCCESS {
             return Err(AlError::new(
@@ -3114,11 +3119,23 @@ impl VulkanDevice {
         };
         let sub_res =
             unsafe { (self.device_fns.queue_submit)(self.graphics_queue, 1, &submit, fence) };
-        let wait_res = if sub_res == VK_SUCCESS {
-            unsafe { (self.device_fns.wait_for_fences)(self.device, 1, &fence, VK_TRUE, u64::MAX) }
-        } else {
-            sub_res
-        };
+        if sub_res != VK_SUCCESS {
+            // SAFETY: submission failed, so the fence is not in use.
+            unsafe { (self.device_fns.destroy_fence)(self.device, fence, ptr::null()) };
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::vulkan",
+                format!("vkQueueSubmit failed: {sub_res}"),
+            ));
+        }
+        Ok(fence)
+    }
+
+    pub(crate) fn submit_and_wait(&self, cmd: VkCommandBuffer) -> Result<(), AlError> {
+        let fence = self.submit_with_fence(cmd)?;
+        // SAFETY: synchronously retire this submission before releasing the fence.
+        let wait_res =
+            unsafe { (self.device_fns.wait_for_fences)(self.device, 1, &fence, VK_TRUE, u64::MAX) };
         unsafe { (self.device_fns.destroy_fence)(self.device, fence, ptr::null()) };
         if wait_res != VK_SUCCESS {
             return Err(AlError::new(
@@ -3141,34 +3158,17 @@ impl VulkanDevice {
         let start = Instant::now();
         let w = ORACLE_TARGET_SIZE;
         let h = ORACLE_TARGET_SIZE;
-        let byte_len = u64::from(w) * u64::from(h) * 4;
-
-        let gpu_placed = allocator.alloc_placed(
-            TelemetryMemoryClass::DeviceLocal,
-            byte_len,
-            64 * 1024,
-            recorder,
-        )?;
-        let readback_handle = allocator.alloc_readback_buffer(byte_len, recorder)?;
-
-        let (image, image_mem) = self.create_image_2d_with_memory(
-            w,
-            h,
-            VK_IMAGE_USAGE_TRANSFER_DST_BIT
-                | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
-                | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-        )?;
-        let (rb_buf, rb_mem) = self.create_buffer_with_memory(
-            byte_len,
-            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-                | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
-                | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-        )?;
-
+        self.retire_pending_draw()?;
+        let mut draw = OracleDraw::default();
         let exec_res = (|| -> Result<Vec<u8>, AlError> {
-            let cmd = self.alloc_and_begin_cmd()?;
+            let image = draw.image(
+                self,
+                w,
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                    | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                    | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+            )?;
+            let cmd = draw.begin(self)?;
             let range = VkImageSubresourceRange {
                 aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
                 base_mip_level: 0,
@@ -3251,90 +3251,9 @@ impl VulkanDevice {
                 );
             }
 
-            let copy_region = VkBufferImageCopy {
-                buffer_offset: 0,
-                buffer_row_length: 0,
-                buffer_image_height: 0,
-                image_subresource: VkImageSubresourceLayers {
-                    aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                },
-                image_offset: [0, 0, 0],
-                image_extent: [w, h, 1],
-            };
-            unsafe {
-                (self.device_fns.cmd_copy_image_to_buffer)(
-                    cmd,
-                    image,
-                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    rb_buf,
-                    1,
-                    &copy_region,
-                );
-            }
-
-            let to_host = VkBufferMemoryBarrier {
-                s_type: VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-                p_next: ptr::null(),
-                src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
-                dst_access_mask: VK_ACCESS_HOST_READ_BIT,
-                src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                buffer: rb_buf,
-                offset: 0,
-                size: VK_WHOLE_SIZE,
-            };
-            unsafe {
-                (self.device_fns.cmd_pipeline_barrier)(
-                    cmd,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    VK_PIPELINE_STAGE_HOST_BIT,
-                    0,
-                    0,
-                    ptr::null(),
-                    1,
-                    &to_host,
-                    0,
-                    ptr::null(),
-                );
-            }
-
-            allocator.submit_readback(&gpu_placed, &readback_handle, byte_len, recorder)?;
-            let submit_res = self.submit_and_wait(cmd);
-            unsafe {
-                (self.device_fns.free_command_buffers)(self.device, self.command_pool, 1, &cmd);
-            }
-            submit_res?;
-
-            let mut mapped: *mut c_void = ptr::null_mut();
-            let res = unsafe {
-                (self.device_fns.map_memory)(self.device, rb_mem, 0, byte_len, 0, &mut mapped)
-            };
-            if res != VK_SUCCESS || mapped.is_null() {
-                return Err(AlError::new(
-                    ErrorKind::BackendFailure,
-                    "rhi::vulkan",
-                    format!("vkMapMemory readback failed: {res}"),
-                ));
-            }
-            let bytes =
-                unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), byte_len as usize) }
-                    .to_vec();
-            unsafe { (self.device_fns.unmap_memory)(self.device, rb_mem) };
-            Ok(bytes)
+            draw.readback(self, image, allocator, recorder)
         })();
-
-        unsafe {
-            (self.device_fns.destroy_buffer)(self.device, rb_buf, ptr::null());
-            (self.device_fns.free_memory)(self.device, rb_mem, ptr::null());
-            (self.device_fns.destroy_image)(self.device, image, ptr::null());
-            (self.device_fns.free_memory)(self.device, image_mem, ptr::null());
-        }
-        let _ = allocator.free_dma_buffer(readback_handle.id, recorder);
-        let _ = allocator.release_placed(gpu_placed.id, 1, recorder);
-
+        draw.finish(self);
         let fb = exec_res?;
         let hash = fnv1a_64(&fb);
         let hash_hex = format!("0x{hash:016x}");
@@ -3404,8 +3323,10 @@ impl VulkanDevice {
         let start = Instant::now();
         let w = ORACLE_TARGET_SIZE;
         let h = ORACLE_TARGET_SIZE;
-        let fb_bytes = u64::from(w) * u64::from(h) * 4;
+        self.retire_pending_draw()?;
 
+        // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkVertexInputAttributeDescription.html
+        // vec2 and vec4 fetched at byte offsets 0 and 8 with stride 24.
         #[repr(C)]
         #[derive(Clone, Copy)]
         struct GpuVertex {
@@ -3456,179 +3377,53 @@ impl VulkanDevice {
         let vert_spv = build_oracle_triangle_vert_spv();
         let frag_spv = build_oracle_triangle_frag_spv();
 
-        let gpu_placed = allocator.alloc_placed(
-            TelemetryMemoryClass::DeviceLocal,
-            fb_bytes,
-            64 * 1024,
-            recorder,
-        )?;
-        let readback_handle = allocator.alloc_readback_buffer(fb_bytes, recorder)?;
-
-        let (image, image_mem) = self.create_image_2d_with_memory(
-            w,
-            h,
-            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-        )?;
-
-        let view_info = VkImageViewCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-            p_next: ptr::null(),
-            flags: 0,
-            image,
-            view_type: VK_IMAGE_VIEW_TYPE_2D,
-            format: VK_FORMAT_R8G8B8A8_UNORM,
-            components: [0, 0, 0, 0],
-            subresource_range: VkImageSubresourceRange {
-                aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
-                base_mip_level: 0,
-                level_count: 1,
-                base_array_layer: 0,
-                layer_count: 1,
-            },
-        };
-        let mut image_view: VkImageView = VK_NULL_HANDLE;
-        let view_res = unsafe {
-            (self.device_fns.create_image_view)(
-                self.device,
-                &view_info,
-                ptr::null(),
-                &mut image_view,
-            )
-        };
-        if view_res != VK_SUCCESS {
-            unsafe {
-                (self.device_fns.destroy_image)(self.device, image, ptr::null());
-                (self.device_fns.free_memory)(self.device, image_mem, ptr::null());
-            }
-            return Err(AlError::new(
-                ErrorKind::BackendFailure,
-                "rhi::vulkan",
-                format!("vkCreateImageView failed: {view_res}"),
-            ));
-        }
-
-        let vb_bytes = size_of::<[GpuVertex; 6]>() as u64;
-        let ib_bytes = size_of::<[u16; 6]>() as u64;
-        let (vb_upload, vb_upload_mem) = self.create_buffer_with_memory(
-            vb_bytes,
-            VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-        )?;
-        let (vb_gpu, vb_gpu_mem) = self.create_buffer_with_memory(
-            vb_bytes,
-            VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-        )?;
-        let (ib_upload, ib_upload_mem) = self.create_buffer_with_memory(
-            ib_bytes,
-            VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-        )?;
-        let (ib_gpu, ib_gpu_mem) = self.create_buffer_with_memory(
-            ib_bytes,
-            VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-        )?;
-        let (rb_buf, rb_mem) = self.create_buffer_with_memory(
-            fb_bytes,
-            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-                | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
-                | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-        )?;
-
-        let mut vert_mod: VkShaderModule = VK_NULL_HANDLE;
-        let mut frag_mod: VkShaderModule = VK_NULL_HANDLE;
-        let mut pipe_layout: VkPipelineLayout = VK_NULL_HANDLE;
-        let mut pipeline: VkPipeline = VK_NULL_HANDLE;
-
+        let mut draw = OracleDraw::default();
         let exec_res = (|| -> Result<Vec<u8>, AlError> {
-            // Upload vertex & index bytes into Upload staging buffers.
-            unsafe {
-                let mut p: *mut c_void = ptr::null_mut();
-                if (self.device_fns.map_memory)(self.device, vb_upload_mem, 0, vb_bytes, 0, &mut p)
-                    != VK_SUCCESS
-                {
-                    return Err(AlError::new(
-                        ErrorKind::BackendFailure,
-                        "rhi::vulkan",
-                        "failed to map vertex upload buffer",
-                    ));
-                }
-                ptr::copy_nonoverlapping(
-                    vertices.as_ptr().cast::<u8>(),
-                    p.cast(),
-                    vb_bytes as usize,
-                );
-                (self.device_fns.unmap_memory)(self.device, vb_upload_mem);
-
-                let mut p_ib: *mut c_void = ptr::null_mut();
-                if (self.device_fns.map_memory)(
-                    self.device,
-                    ib_upload_mem,
-                    0,
-                    ib_bytes,
-                    0,
-                    &mut p_ib,
-                ) != VK_SUCCESS
-                {
-                    return Err(AlError::new(
-                        ErrorKind::BackendFailure,
-                        "rhi::vulkan",
-                        "failed to map index upload buffer",
-                    ));
-                }
-                ptr::copy_nonoverlapping(
-                    indices.as_ptr().cast::<u8>(),
-                    p_ib.cast(),
-                    ib_bytes as usize,
-                );
-                (self.device_fns.unmap_memory)(self.device, ib_upload_mem);
-            }
-
-            let vs_info = VkShaderModuleCreateInfo {
-                s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-                p_next: ptr::null(),
-                flags: 0,
-                code_size: vert_spv.len() * 4,
-                p_code: vert_spv.as_ptr(),
-            };
-            let fs_info = VkShaderModuleCreateInfo {
-                s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-                p_next: ptr::null(),
-                flags: 0,
-                code_size: frag_spv.len() * 4,
-                p_code: frag_spv.as_ptr(),
-            };
-            if unsafe {
-                (self.device_fns.create_shader_module)(
-                    self.device,
-                    &vs_info,
-                    ptr::null(),
-                    &mut vert_mod,
+            let image = draw.image(
+                self,
+                w,
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            )?;
+            let image_view = draw.view(self, image)?;
+            let vb_bytes = size_of::<[GpuVertex; 6]>() as u64;
+            let ib_bytes = size_of::<[u16; 6]>() as u64;
+            const _: () = assert!(size_of::<GpuVertex>() == 24);
+            // SAFETY: both arrays are initialized without padding and remain
+            // live through the synchronous host copies to coherent staging.
+            let (vb_upload, ib_upload) = unsafe {
+                (
+                    draw.upload(
+                        self,
+                        std::slice::from_raw_parts(
+                            vertices.as_ptr().cast::<u8>(),
+                            vb_bytes as usize,
+                        ),
+                    )?,
+                    draw.upload(
+                        self,
+                        std::slice::from_raw_parts(
+                            indices.as_ptr().cast::<u8>(),
+                            ib_bytes as usize,
+                        ),
+                    )?,
                 )
-            } != VK_SUCCESS
-                || unsafe {
-                    (self.device_fns.create_shader_module)(
-                        self.device,
-                        &fs_info,
-                        ptr::null(),
-                        &mut frag_mod,
-                    )
-                } != VK_SUCCESS
-            {
-                return Err(AlError::new(
-                    ErrorKind::BackendFailure,
-                    "rhi::vulkan",
-                    "vkCreateShaderModule failed for original SPIR-V oracle",
-                ));
-            }
+            };
+            let (vb_gpu, _) = draw.buffer(
+                self,
+                vb_bytes,
+                VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            )?;
+            let (ib_gpu, _) = draw.buffer(
+                self,
+                ib_bytes,
+                VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            )?;
+            let vert_mod = draw.shader(self, &vert_spv)?;
+            let frag_mod = draw.shader(self, &frag_spv)?;
 
+            let mut pipe_layout = VK_NULL_HANDLE;
             let layout_info = VkPipelineLayoutCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
                 p_next: ptr::null(),
@@ -3654,6 +3449,7 @@ impl VulkanDevice {
                 ));
             }
 
+            draw.layout = pipe_layout;
             let entry = b"main\0";
             let stages = [
                 VkPipelineShaderStageCreateInfo {
@@ -3804,6 +3600,7 @@ impl VulkanDevice {
                 base_pipeline_handle: VK_NULL_HANDLE,
                 base_pipeline_index: -1,
             };
+            let mut pipeline = VK_NULL_HANDLE;
             let p_res = unsafe {
                 (self.device_fns.create_graphics_pipelines)(
                     self.device,
@@ -3822,7 +3619,8 @@ impl VulkanDevice {
                 ));
             }
 
-            let cmd = self.alloc_and_begin_cmd()?;
+            draw.pipeline = pipeline;
+            let cmd = draw.begin(self)?;
 
             // Upload vertex & index buffers to DeviceLocal memory.
             unsafe {
@@ -3977,111 +3775,9 @@ impl VulkanDevice {
                 );
             }
 
-            let copy_region = VkBufferImageCopy {
-                buffer_offset: 0,
-                buffer_row_length: 0,
-                buffer_image_height: 0,
-                image_subresource: VkImageSubresourceLayers {
-                    aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                },
-                image_offset: [0, 0, 0],
-                image_extent: [w, h, 1],
-            };
-            unsafe {
-                (self.device_fns.cmd_copy_image_to_buffer)(
-                    cmd,
-                    image,
-                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    rb_buf,
-                    1,
-                    &copy_region,
-                );
-            }
-
-            let to_host = VkBufferMemoryBarrier {
-                s_type: VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-                p_next: ptr::null(),
-                src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
-                dst_access_mask: VK_ACCESS_HOST_READ_BIT,
-                src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                buffer: rb_buf,
-                offset: 0,
-                size: VK_WHOLE_SIZE,
-            };
-            unsafe {
-                (self.device_fns.cmd_pipeline_barrier)(
-                    cmd,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    VK_PIPELINE_STAGE_HOST_BIT,
-                    0,
-                    0,
-                    ptr::null(),
-                    1,
-                    &to_host,
-                    0,
-                    ptr::null(),
-                );
-            }
-
-            allocator.submit_readback(&gpu_placed, &readback_handle, fb_bytes, recorder)?;
-            let submit_res = self.submit_and_wait(cmd);
-            unsafe {
-                (self.device_fns.free_command_buffers)(self.device, self.command_pool, 1, &cmd);
-            }
-            submit_res?;
-
-            let mut mapped: *mut c_void = ptr::null_mut();
-            let res = unsafe {
-                (self.device_fns.map_memory)(self.device, rb_mem, 0, fb_bytes, 0, &mut mapped)
-            };
-            if res != VK_SUCCESS || mapped.is_null() {
-                return Err(AlError::new(
-                    ErrorKind::BackendFailure,
-                    "rhi::vulkan",
-                    format!("vkMapMemory readback failed: {res}"),
-                ));
-            }
-            let bytes =
-                unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), fb_bytes as usize) }
-                    .to_vec();
-            unsafe { (self.device_fns.unmap_memory)(self.device, rb_mem) };
-            Ok(bytes)
+            draw.readback(self, image, allocator, recorder)
         })();
-
-        unsafe {
-            if pipeline != VK_NULL_HANDLE {
-                (self.device_fns.destroy_pipeline)(self.device, pipeline, ptr::null());
-            }
-            if pipe_layout != VK_NULL_HANDLE {
-                (self.device_fns.destroy_pipeline_layout)(self.device, pipe_layout, ptr::null());
-            }
-            if frag_mod != VK_NULL_HANDLE {
-                (self.device_fns.destroy_shader_module)(self.device, frag_mod, ptr::null());
-            }
-            if vert_mod != VK_NULL_HANDLE {
-                (self.device_fns.destroy_shader_module)(self.device, vert_mod, ptr::null());
-            }
-            (self.device_fns.destroy_buffer)(self.device, rb_buf, ptr::null());
-            (self.device_fns.free_memory)(self.device, rb_mem, ptr::null());
-            (self.device_fns.destroy_buffer)(self.device, ib_gpu, ptr::null());
-            (self.device_fns.free_memory)(self.device, ib_gpu_mem, ptr::null());
-            (self.device_fns.destroy_buffer)(self.device, ib_upload, ptr::null());
-            (self.device_fns.free_memory)(self.device, ib_upload_mem, ptr::null());
-            (self.device_fns.destroy_buffer)(self.device, vb_gpu, ptr::null());
-            (self.device_fns.free_memory)(self.device, vb_gpu_mem, ptr::null());
-            (self.device_fns.destroy_buffer)(self.device, vb_upload, ptr::null());
-            (self.device_fns.free_memory)(self.device, vb_upload_mem, ptr::null());
-            (self.device_fns.destroy_image_view)(self.device, image_view, ptr::null());
-            (self.device_fns.destroy_image)(self.device, image, ptr::null());
-            (self.device_fns.free_memory)(self.device, image_mem, ptr::null());
-        }
-        let _ = allocator.free_dma_buffer(readback_handle.id, recorder);
-        let _ = allocator.release_placed(gpu_placed.id, 1, recorder);
-
+        draw.finish(self);
         let fb = exec_res?;
         let hash = fnv1a_64(&fb);
         let hash_hex = format!("0x{hash:016x}");
@@ -4263,6 +3959,12 @@ impl GraphicsDevice for VulkanDevice {
 
 impl Drop for VulkanDevice {
     fn drop(&mut self) {
+        // A timed-out driver may still be using the device. If a final poll
+        // fails, leave it to process teardown rather than freeing live objects
+        // or turning a bounded draw into an unbounded vkDeviceWaitIdle.
+        if self.retire_pending_draw().is_err() {
+            return;
+        }
         unsafe {
             let _ = (self.device_fns.device_wait_idle)(self.device);
             let _ = (self.device_fns.queue_wait_idle)(self.graphics_queue);
