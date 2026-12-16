@@ -1034,34 +1034,37 @@ pub fn lift_rdna2_to_ir_with_inputs(
                     )?;
                 }
                 Rdna2InsnKind::VectorDpp {
-                    op: VectorAluOp::VAddF32,
+                    op,
                     vdst,
                     vsrc0,
-                    ..
+                    vsrc1,
+                    dpp_ctrl,
+                    row_mask,
+                    bank_mask,
+                    bound_ctrl,
                 } => {
-                    let input_val = resolve_vgpr_f32(&mut module, cur_blk, *vsrc0, &state.vgpr_val);
-                    // Collapse consecutive RDNA2 DPP16 butterfly reduction steps on `vdst`.
-                    while insn_idx + 1 < end {
-                        if matches!(
-                            insns[insn_idx + 1].kind,
-                            Rdna2InsnKind::VectorDpp {
-                                op: VectorAluOp::VAddF32,
-                                vdst: next_vdst,
-                                ..
-                            } if next_vdst == *vdst
-                        ) {
-                            insn_idx += 1;
-                        } else {
-                            break;
-                        }
+                    if let Some((reduce_vdst, input_vgpr, steps)) =
+                        match_wave64_fadd_dpp_reduction(insns, insn_idx, end)
+                    {
+                        let input_val =
+                            resolve_vgpr_f32(&mut module, cur_blk, input_vgpr, &state.vgpr_val);
+                        let reduced = module.push_op(
+                            cur_blk,
+                            IrType::F32,
+                            IrOp::Wave64FAddReduce { val: input_val },
+                            StageTag::Shared,
+                        );
+                        state.vgpr_val.insert(reduce_vdst, (reduced, IrType::F32));
+                        insn_idx += steps - 1;
+                    } else {
+                        return Err(AlError::new(
+                            ErrorKind::Unsupported,
+                            "shader::ir",
+                            format!(
+                                "unsupported RDNA2 DPP instruction in lifter: op={op:?}, vdst=v{vdst}, vsrc0=v{vsrc0}, vsrc1=v{vsrc1}, dpp_ctrl=0x{dpp_ctrl:03X}, row_mask=0x{row_mask:X}, bank_mask=0x{bank_mask:X}, bound_ctrl={bound_ctrl}"
+                            ),
+                        ));
                     }
-                    let reduced = module.push_op(
-                        cur_blk,
-                        IrType::F32,
-                        IrOp::Wave64FAddReduce { val: input_val },
-                        StageTag::Shared,
-                    );
-                    state.vgpr_val.insert(*vdst, (reduced, IrType::F32));
                 }
                 Rdna2InsnKind::VectorCmp { op, src0, src1, .. } => {
                     let cmp_op = match op {
@@ -1952,6 +1955,62 @@ pub fn lift_rdna2_to_ir_with_inputs(
     }
 
     Ok(module)
+}
+
+/// Canonical 6-step RDNA2 DPP16 wave64 butterfly sum reduction control sequence:
+/// `row_shr:1`, `row_shr:2`, `row_shr:4`, `row_shr:8`, `row_bcast:15`, `row_bcast:31`.
+const WAVE64_FADD_DPP_REDUCE_CTRLS: [u16; 6] = [0x111, 0x112, 0x114, 0x118, 0x142, 0x143];
+
+/// Recognizes a complete 6-step `v_add_f32` DPP16 wave64 butterfly reduction chain starting at
+/// `start` within the basic-block slice `[start, end)`.
+fn match_wave64_fadd_dpp_reduction(
+    insns: &[Rdna2Instruction],
+    start: usize,
+    end: usize,
+) -> Option<(u8, u8, usize)> {
+    let steps = WAVE64_FADD_DPP_REDUCE_CTRLS.len();
+    if start + steps > end {
+        return None;
+    }
+    let Rdna2InsnKind::VectorDpp {
+        op: VectorAluOp::VAddF32,
+        vdst,
+        vsrc0: input_vgpr,
+        vsrc1,
+        dpp_ctrl,
+        row_mask: 0xF,
+        bank_mask: 0xF,
+        bound_ctrl: true,
+    } = insns[start].kind
+    else {
+        return None;
+    };
+    if input_vgpr != vsrc1 || dpp_ctrl != WAVE64_FADD_DPP_REDUCE_CTRLS[0] {
+        return None;
+    }
+    for (offset, &expected_ctrl) in WAVE64_FADD_DPP_REDUCE_CTRLS.iter().enumerate().skip(1) {
+        let Rdna2InsnKind::VectorDpp {
+            op: VectorAluOp::VAddF32,
+            vdst: step_vdst,
+            vsrc0: step_vsrc0,
+            vsrc1: step_vsrc1,
+            dpp_ctrl: step_ctrl,
+            row_mask: 0xF,
+            bank_mask: 0xF,
+            bound_ctrl: true,
+        } = insns[start + offset].kind
+        else {
+            return None;
+        };
+        if step_vdst != vdst
+            || step_vsrc0 != vdst
+            || step_vsrc1 != vdst
+            || step_ctrl != expected_ctrl
+        {
+            return None;
+        }
+    }
+    Some((vdst, input_vgpr, steps))
 }
 
 fn collect_written_regs(
@@ -3135,5 +3194,185 @@ mod tests {
             })
             .expect("fragment IMAGE_SAMPLE_L must keep explicit lod");
         assert!(matches!(op(&frag_l, explicit_lod), IrOp::ConstF32(v) if *v == 2.0));
+    }
+
+    fn lift_words(name: &str, words: &[u32]) -> Result<ShaderModule, AlError> {
+        let insns = Rdna2Decoder::decode(words)?;
+        lift_rdna2_to_ir(name, ShaderStage::Compute, [1, 1, 1], Vec::new(), &insns)
+    }
+
+    #[test]
+    fn dpp_butterfly_reduction_chain_lowers_to_wave64_fadd_reduce() {
+        // In-place 6-step butterfly reduction on v2.
+        let mut enc = Rdna2Encoder::new();
+        enc.v_mov_b32(2, Rdna2Operand::Literal32(3.5f32.to_bits()));
+        for dpp_ctrl in [0x111u16, 0x112, 0x114, 0x118, 0x142, 0x143] {
+            enc.v_add_f32_dpp(2, 2, 2, dpp_ctrl, 0xF, 0xF, true);
+        }
+        enc.s_endpgm();
+        let module = lift_words("dpp_reduce_inplace", &enc.finish())
+            .expect("canonical in-place DPP butterfly chain lowers cleanly");
+        let reduces: Vec<ValueId> = module
+            .blocks
+            .iter()
+            .flat_map(|b| &b.ops)
+            .filter_map(|inst| match inst.op {
+                IrOp::Wave64FAddReduce { val } => Some(val),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reduces.len(), 1);
+        assert!(matches!(op(&module, reduces[0]), IrOp::ConstF32(v) if *v == 3.5));
+
+        // Separate source-to-dest initial step: v1 -> v2, then v2 accumulates remaining 5 steps.
+        let mut enc = Rdna2Encoder::new();
+        enc.v_mov_b32(1, Rdna2Operand::Literal32(7.0f32.to_bits()));
+        enc.v_add_f32_dpp(2, 1, 1, 0x111, 0xF, 0xF, true);
+        for dpp_ctrl in [0x112u16, 0x114, 0x118, 0x142, 0x143] {
+            enc.v_add_f32_dpp(2, 2, 2, dpp_ctrl, 0xF, 0xF, true);
+        }
+        enc.s_endpgm();
+        let module = lift_words("dpp_reduce_src_to_dst", &enc.finish())
+            .expect("source-to-dest DPP butterfly chain lowers cleanly");
+        let reduces: Vec<ValueId> = module
+            .blocks
+            .iter()
+            .flat_map(|b| &b.ops)
+            .filter_map(|inst| match inst.op {
+                IrOp::Wave64FAddReduce { val } => Some(val),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reduces.len(), 1);
+        assert!(matches!(op(&module, reduces[0]), IrOp::ConstF32(v) if *v == 7.0));
+    }
+
+    #[test]
+    fn standalone_dpp_vadd_returns_unsupported() {
+        for dpp_ctrl in [0x101u16, 0x111, 0x142] {
+            let mut enc = Rdna2Encoder::new();
+            enc.v_mov_b32(2, Rdna2Operand::Literal32(1.0f32.to_bits()));
+            enc.v_add_f32_dpp(2, 2, 2, dpp_ctrl, 0xF, 0xF, true);
+            enc.s_endpgm();
+            let err = lift_words("standalone_dpp", &enc.finish())
+                .expect_err("standalone DPP v_add_f32 must not lower to Wave64FAddReduce");
+            assert_eq!(err.kind(), ErrorKind::Unsupported);
+        }
+    }
+
+    #[test]
+    fn non_reduction_dpp_sequences_return_unsupported() {
+        let canonical = [0x111u16, 0x112, 0x114, 0x118, 0x142, 0x143];
+
+        // 1. Partial chain (first 4 steps only).
+        let mut enc = Rdna2Encoder::new();
+        enc.v_mov_b32(2, Rdna2Operand::Literal32(1.0f32.to_bits()));
+        for dpp_ctrl in [0x111u16, 0x112, 0x114, 0x118] {
+            enc.v_add_f32_dpp(2, 2, 2, dpp_ctrl, 0xF, 0xF, true);
+        }
+        enc.s_endpgm();
+        assert_eq!(
+            lift_words("partial_dpp", &enc.finish()).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+
+        // 2. Wrong control sequence (6 steps all 0x111).
+        let mut enc = Rdna2Encoder::new();
+        enc.v_mov_b32(2, Rdna2Operand::Literal32(1.0f32.to_bits()));
+        for _ in 0..6 {
+            enc.v_add_f32_dpp(2, 2, 2, 0x111, 0xF, 0xF, true);
+        }
+        enc.s_endpgm();
+        assert_eq!(
+            lift_words("wrong_ctrl_seq", &enc.finish())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Unsupported
+        );
+
+        // 3. Mismatched vsrc0 != vsrc1 on step 0.
+        let mut enc = Rdna2Encoder::new();
+        enc.v_mov_b32(2, Rdna2Operand::Literal32(1.0f32.to_bits()));
+        enc.v_add_f32_dpp(2, 2, 3, 0x111, 0xF, 0xF, true);
+        for &dpp_ctrl in &canonical[1..] {
+            enc.v_add_f32_dpp(2, 2, 2, dpp_ctrl, 0xF, 0xF, true);
+        }
+        enc.s_endpgm();
+        assert_eq!(
+            lift_words("mismatched_vsrc1_step0", &enc.finish())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Unsupported
+        );
+
+        // 4. Mismatched accumulator on step 1 (vsrc0 = 3 instead of 2).
+        let mut enc = Rdna2Encoder::new();
+        enc.v_mov_b32(2, Rdna2Operand::Literal32(1.0f32.to_bits()));
+        enc.v_add_f32_dpp(2, 2, 2, canonical[0], 0xF, 0xF, true);
+        enc.v_add_f32_dpp(2, 3, 2, canonical[1], 0xF, 0xF, true);
+        for &dpp_ctrl in &canonical[2..] {
+            enc.v_add_f32_dpp(2, 2, 2, dpp_ctrl, 0xF, 0xF, true);
+        }
+        enc.s_endpgm();
+        assert_eq!(
+            lift_words("mismatched_acc_step1", &enc.finish())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Unsupported
+        );
+
+        // 5. Partial row_mask (0x5).
+        let mut enc = Rdna2Encoder::new();
+        enc.v_mov_b32(2, Rdna2Operand::Literal32(1.0f32.to_bits()));
+        for (i, &dpp_ctrl) in canonical.iter().enumerate() {
+            let row_mask = if i == 2 { 0x5 } else { 0xF };
+            enc.v_add_f32_dpp(2, 2, 2, dpp_ctrl, row_mask, 0xF, true);
+        }
+        enc.s_endpgm();
+        assert_eq!(
+            lift_words("partial_row_mask", &enc.finish())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Unsupported
+        );
+
+        // 6. Partial bank_mask (0x3).
+        let mut enc = Rdna2Encoder::new();
+        enc.v_mov_b32(2, Rdna2Operand::Literal32(1.0f32.to_bits()));
+        for (i, &dpp_ctrl) in canonical.iter().enumerate() {
+            let bank_mask = if i == 3 { 0x3 } else { 0xF };
+            enc.v_add_f32_dpp(2, 2, 2, dpp_ctrl, 0xF, bank_mask, true);
+        }
+        enc.s_endpgm();
+        assert_eq!(
+            lift_words("partial_bank_mask", &enc.finish())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Unsupported
+        );
+
+        // 7. bound_ctrl == false.
+        let mut enc = Rdna2Encoder::new();
+        enc.v_mov_b32(2, Rdna2Operand::Literal32(1.0f32.to_bits()));
+        for (i, &dpp_ctrl) in canonical.iter().enumerate() {
+            let bound_ctrl = i != 4;
+            enc.v_add_f32_dpp(2, 2, 2, dpp_ctrl, 0xF, 0xF, bound_ctrl);
+        }
+        enc.s_endpgm();
+        assert_eq!(
+            lift_words("bound_ctrl_false", &enc.finish())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Unsupported
+        );
+
+        // 8. Non-VAddF32 DPP instruction (VOP2 v_mul_f32 op_raw = 8, SRC0 = 250).
+        let mul_w0 = (8u32 << 25) | (2u32 << 17) | (2u32 << 9) | 250u32;
+        let mul_dpp_word = 2u32 | (0x111u32 << 8) | (1u32 << 19) | (0xFu32 << 24) | (0xFu32 << 28);
+        let words = [mul_w0, mul_dpp_word, 0xBF81_0000];
+        assert_eq!(
+            lift_words("non_vadd_dpp", &words).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
     }
 }
