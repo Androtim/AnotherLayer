@@ -293,15 +293,59 @@ pub(crate) struct VkPhysicalDevicePropertiesHeader {
     max_push_constants_size: u32,
     max_memory_allocation_count: u32,
     max_sampler_allocation_count: u32,
-    // Offset 44..220 inside VkPhysicalDeviceLimits:
-    // 4-byte align pad + 2x VkDeviceSize (16 B) + 39x u32 (156 B) = 176 bytes.
-    _limits_mid: [u32; 44],
+    // Offset 44..216 inside VkPhysicalDeviceLimits:
+    // 4-byte align pad + 2x VkDeviceSize (16 B) + 38x u32 (152 B) = 172 bytes.
+    _limits_mid: [u32; 43],
+    max_compute_shared_memory_size: u32,
     max_compute_work_group_count: [u32; 3],
+    max_compute_work_group_invocations: u32,
+    max_compute_work_group_size: [u32; 3],
+    // Offset 248..304 inside VkPhysicalDeviceLimits:
+    // 13x u32/f32 (52 B) + 4-byte align pad before size_t (56 B total = 14 u32s).
+    _limits_after_wg: [u32; 14],
+    min_memory_map_alignment: usize,
+    min_texel_buffer_offset_alignment: u64,
+    min_uniform_buffer_offset_alignment: u64,
+    min_storage_buffer_offset_alignment: u64,
+    // Offset 336..420 inside VkPhysicalDeviceLimits: 21x u32/i32/f32 (84 B).
+    _limits_before_ts: [u32; 21],
+    timestamp_compute_and_graphics: VkBool32,
+    timestamp_period: f32,
     // Remaining VkPhysicalDeviceLimits + VkPhysicalDeviceSparseProperties bytes (824 total).
-    _rest: [u8; 824 - 296 - 44 - 176 - 12],
+    _rest: [u8; 824 - 724],
 }
 
 const _: () = assert!(size_of::<VkPhysicalDevicePropertiesHeader>() == 824);
+const _: () = assert!(
+    std::mem::offset_of!(
+        VkPhysicalDevicePropertiesHeader,
+        max_compute_shared_memory_size
+    ) == 512
+);
+const _: () = assert!(
+    std::mem::offset_of!(
+        VkPhysicalDevicePropertiesHeader,
+        max_compute_work_group_count
+    ) == 516
+);
+const _: () = assert!(
+    std::mem::offset_of!(
+        VkPhysicalDevicePropertiesHeader,
+        min_uniform_buffer_offset_alignment
+    ) == 616
+);
+const _: () = assert!(
+    std::mem::offset_of!(
+        VkPhysicalDevicePropertiesHeader,
+        min_storage_buffer_offset_alignment
+    ) == 624
+);
+const _: () = assert!(
+    std::mem::offset_of!(
+        VkPhysicalDevicePropertiesHeader,
+        timestamp_compute_and_graphics
+    ) == 716
+);
 
 #[repr(C)]
 pub(crate) struct VkPhysicalDeviceProperties2 {
@@ -1368,7 +1412,14 @@ pub struct VulkanAdapterInfo {
     pub async_compute_selection: QueueSelection,
     pub device_local_heap_bytes: u64,
     pub max_image_dimension_2d: u32,
+    pub max_compute_shared_memory_size: u32,
     pub max_compute_work_group_count: [u32; 3],
+    pub max_compute_work_group_invocations: u32,
+    pub max_compute_work_group_size: [u32; 3],
+    pub min_uniform_buffer_offset_alignment: u64,
+    pub min_storage_buffer_offset_alignment: u64,
+    pub timestamp_compute_and_graphics: bool,
+    pub timestamp_period_ns_bits: u32,
     pub ray_tracing_supported: bool,
     pub vk_khr_swapchain: bool,
     pub vk_ext_hdr_metadata: bool,
@@ -1383,6 +1434,11 @@ impl VulkanAdapterInfo {
             "{}.{}.{}",
             self.api_version_major, self.api_version_minor, self.api_version_patch
         )
+    }
+
+    #[must_use]
+    pub fn timestamp_period_ns(&self) -> f32 {
+        f32::from_bits(self.timestamp_period_ns_bits)
     }
 }
 
@@ -1748,7 +1804,14 @@ pub(crate) fn inspect_physical_device(
         async_compute_selection,
         device_local_heap_bytes,
         max_image_dimension_2d: props2.properties.max_image_dimension_2d,
+        max_compute_shared_memory_size: props2.properties.max_compute_shared_memory_size,
         max_compute_work_group_count: props2.properties.max_compute_work_group_count,
+        max_compute_work_group_invocations: props2.properties.max_compute_work_group_invocations,
+        max_compute_work_group_size: props2.properties.max_compute_work_group_size,
+        min_uniform_buffer_offset_alignment: props2.properties.min_uniform_buffer_offset_alignment,
+        min_storage_buffer_offset_alignment: props2.properties.min_storage_buffer_offset_alignment,
+        timestamp_compute_and_graphics: props2.properties.timestamp_compute_and_graphics == VK_TRUE,
+        timestamp_period_ns_bits: props2.properties.timestamp_period.to_bits(),
         ray_tracing_supported,
         vk_khr_swapchain,
         vk_ext_hdr_metadata,

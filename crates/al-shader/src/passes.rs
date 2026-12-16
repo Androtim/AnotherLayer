@@ -871,4 +871,65 @@ mod tests {
             .iter()
             .any(|e| e.kind == "shader.rayquery_lower"));
     }
+
+    #[test]
+    fn cross_wave32_vs_wave64_ballot_reduction_and_wwm_mask_parity() {
+        let mut base = ShaderModule::new(
+            "cull_wave_parity",
+            ShaderStage::Compute,
+            [64, 1, 1],
+            Vec::new(),
+        );
+        let b0 = BlockId(0);
+        let pred = base.push_op(b0, IrType::Bool, IrOp::ConstBool(true), StageTag::Shared);
+        let val = base.push_op(b0, IrType::F32, IrOp::ConstF32(1.5), StageTag::Shared);
+        let exec = base.push_op(b0, IrType::U64, IrOp::Wave64ExecMask, StageTag::Shared);
+        let _ballot = base.push_op(
+            b0,
+            IrType::U64,
+            IrOp::Wave64Ballot { pred },
+            StageTag::Shared,
+        );
+        let _cnt = base.push_op(
+            b0,
+            IrType::U32,
+            IrOp::Wave64BallotBitCount { pred },
+            StageTag::Shared,
+        );
+        let _sum = base.push_op(
+            b0,
+            IrType::F32,
+            IrOp::Wave64FAddReduce { val },
+            StageTag::Shared,
+        );
+        let _wqm = base.push_op(
+            b0,
+            IrType::U64,
+            IrOp::Wave64Wqm { mask: exec },
+            StageTag::Shared,
+        );
+
+        let mut w64 = base.clone();
+        let rep64 = lower_wave64_to_wave32(&mut w64, WaveTarget::Wave64).expect("w64 ok");
+        let mut w32 = base;
+        let rep32 = lower_wave64_to_wave32(&mut w32, WaveTarget::Wave32).expect("w32 ok");
+
+        assert_eq!(rep64.wave64_ops_lowered, 4);
+        assert_eq!(rep32.wave64_ops_lowered, 4);
+        assert_eq!(rep64.wqm_ops_lowered, 1);
+        assert_eq!(rep32.wqm_ops_lowered, 1);
+
+        for (active, pred_mask) in [
+            (0xFFFF_FFFF_FFFF_FFFFu64, 0xAAAA_5555_0F0F_F0F0u64),
+            (0x0001_0000_8000_0001u64, 0x0001_0000_8000_0001u64),
+            (0x0123_4567_89AB_CDEFu64, 0xFEDC_BA98_7654_3210u64),
+        ] {
+            let (b64, q64) =
+                simulate_wave_semantics(&w64.blocks[0], WaveTarget::Wave64, active, pred_mask);
+            let (b32, q32) =
+                simulate_wave_semantics(&w32.blocks[0], WaveTarget::Wave32, active, pred_mask);
+            assert_eq!(b64, b32);
+            assert_eq!(q64, q32);
+        }
+    }
 }

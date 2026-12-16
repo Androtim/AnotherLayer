@@ -2141,6 +2141,78 @@ Opening **Stage 8 (`M7`: Full Graphics, Audio &amp; Stability Fixes)** means pus
 
 ---
 
+## Entry #32 — 2026-12-16: Stage 9 (`M8`) Kickoff — Signal-Driven Multi-Vendor GPU Tuner, Cross-Wave SPIR-V Parity, `1080p/1440p/4K` RT OFF/ON Matrix & Zero-Alloc `FrameArena` (`--m8-perf-matrix`)
+
+> **What We Built in Plain English:** Different graphics cards behave very differently under the hood—NVIDIA uses 32-thread waves, AMD RDNA uses 64-thread waves and tight 4 KiB texture alignment, and Intel Arc or Linux Mesa setups vary in queue count and buffer alignment. Instead of hardcoding a fragile lookup table of card names, **Entry #32** kicks off **Stage 9 (`M8`: Multi-Vendor Parity & Performance Tuning)** by reading live hardware signals directly from Vulkan to configure pipelines automatically, verifying that 32-lane and 64-lane shaders match bit-for-bit, introducing a lock-free `FrameArena` ring buffer that translates **5,000 heavy 500-draw frames with literally zero heap allocations** (`4.04 µs/frame`), and running a repeatable **1080p / 1440p / 4K (`3840×2160`) Ray-Tracing OFF vs. ON** live benchmark on our RTX 4060 Ti (**`319.94 AVG FPS` at `4K RT ON`** and **`1,167.07 AVG FPS` at `1080p RT ON`**).
+
+### 32.1 Signal-Driven Multi-Vendor Capability Profile & `AdaptivePipelinePlan` (`crates/al-rhi/src/device_tuner.rs`, `vulkan.rs`)
+
+- **Live `VkPhysicalDeviceLimits` & Capability Inspection (`vulkan.rs`):** Extended `VkPhysicalDevicePropertiesHeader` (verified with compile-time `size_of == 824` and `offset_of!` assertions) and `VulkanAdapterInfo` to report `max_compute_shared_memory_size`, `max_compute_work_group_invocations`, `max_compute_work_group_size`, `min_uniform_buffer_offset_alignment`, `min_storage_buffer_offset_alignment`, `timestamp_compute_and_graphics`, and `timestamp_period_ns`.
+- **Zero-Table `AdaptivePipelinePlan::derive(&profile)`:** Combines live subgroup properties (`subgroupSize`, `min/max_subgroup_size`, `VK_EXT_subgroup_size_control`), buffer alignment limits, `maxPushConstantsSize`, queue topology (`DedicatedFamily` / `SecondaryInGraphicsFamily` / `SharedGraphicsQueue`), `VK_KHR_ray_query`, `vkGetImageMemoryRequirements` small-texture alignment, and live `VK_EXT_memory_budget` headroom to adapt in **both** directions when external VRAM load changes—gracefully covering NVIDIA (`Wave32`), AMD RDNA2/3/4 (`Wave64` + `4 KiB` small-texture slabs), and Intel Arc / single-queue Mesa ANV/RADV without vendor-ID `if/else` cliffs.
+- **Cross-Wave (`Wave32` vs. `Wave64`) SPIR-V Parity (`crates/al-shader/src/{spirv,passes}.rs`):** Added `cross_wave32_vs_wave64_subgroup_ballot_reduction_and_cull_kernel_parity` and `cross_wave32_vs_wave64_ballot_reduction_and_wwm_mask_parity` verifying SPIR-V 1.5 structural opcode parity and bit-consistent `64`-lane vs. `2×32`-lane ballot, bit-count, `OpGroupNonUniformFAdd` reduction, WWM quad expansion, and compute culling/indirect/LOD kernels (`44/44` `al-shader` tests PASS).
+
+<svg viewBox="0 0 820 230" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Entry 32 Stage 9 Multi-Vendor Tuner, FrameArena & 1080p/1440p/4K Matrix">
+  <rect x="0" y="0" width="820" height="230" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="410" y="23" text-anchor="middle" font-family="sans-serif" font-size="13" font-weight="bold" fill="#0f172a">Entry #32 — Stage 9 (M8) Kickoff: Signal-Driven Multi-Vendor Tuner, Zero-Alloc FrameArena &amp; 6-Cell Perf Matrix</text>
+
+  <rect x="16" y="40" width="252" height="96" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+  <text x="142" y="59" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="bold" fill="#1e3a8a">DeviceCapabilityProfile (Live Signals)</text>
+  <text x="142" y="76" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#1d4ed8">subgroupSize | sg_size_control</text>
+  <text x="142" y="92" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#1d4ed8">minUboAlign | maxPushConstants</text>
+  <text x="142" y="108" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#475569">QueueTopology | VK_KHR_ray_query</text>
+  <text x="142" y="124" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#1e40af">SmallTexAlign | VK_EXT_memory_budget</text>
+
+  <line x1="268" y1="88" x2="294" y2="88" stroke="#475569" stroke-width="1.8"/>
+  <polygon points="294,88 287,84 287,92" fill="#475569"/>
+
+  <rect x="294" y="40" width="248" height="96" rx="6" fill="#ecfeff" stroke="#0891b2" stroke-width="1.5"/>
+  <text x="418" y="59" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="bold" fill="#155e75">AdaptivePipelinePlan (Zero Tables)</text>
+  <text x="418" y="76" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#0e7490">Wave32 / Wave64 Parity Lowering</text>
+  <text x="418" y="92" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#0e7490">Async Overlap vs Inline Queue</text>
+  <text x="418" y="108" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#0e7490">4 KiB / 16 KiB / 64 KiB Tex Slabs</text>
+  <text x="418" y="124" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#155e75">Hardware RT &lt;-&gt; Budget Fallback</text>
+
+  <line x1="542" y1="88" x2="566" y2="88" stroke="#475569" stroke-width="1.8"/>
+  <polygon points="566,88 559,84 559,92" fill="#475569"/>
+
+  <rect x="566" y="40" width="238" height="96" rx="6" fill="#ecfdf5" stroke="#059669" stroke-width="1.5"/>
+  <text x="685" y="59" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="bold" fill="#065f46">RTX 4060 Ti 6-Cell Matrix</text>
+  <text x="685" y="76" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#047857">1080p: 1,450.3 OFF / 1,167.1 ON</text>
+  <text x="685" y="92" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#047857">1440p:   881.7 OFF /   711.9 ON</text>
+  <text x="685" y="108" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#065f46">4K:      394.9 OFF /   319.9 ON</text>
+  <text x="685" y="124" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#065f46">4K RT ON: 3.126 ms | 7,120 MiB free</text>
+
+  <rect x="16" y="150" width="388" height="64" rx="6" fill="#fffbeb" stroke="#d97706" stroke-width="1.2"/>
+  <text x="210" y="169" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="bold" fill="#92400e">Lock-Free 3-Slot FrameArena (crates/al-rhi/src/frame_arena.rs)</text>
+  <text x="210" y="186" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#b45309">AtomicU8 CAS ring | Flat ArenaCommand / Draw / Barrier vectors</text>
+  <text x="210" y="201" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#b45309">5,000f x 500 draws: 0 heap allocs, 0 reallocs, 4.04 us/frame</text>
+
+  <rect x="416" y="150" width="388" height="64" rx="6" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.2"/>
+  <text x="610" y="169" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="bold" fill="#5b21b6">Cross-Wave SPIR-V 1.5 Parity (al-shader 44/44 PASS)</text>
+  <text x="610" y="186" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#6d28d9">Wave32 vs Wave64 structural opcode + 64-lane ballot/FAdd/WWM match</text>
+  <text x="610" y="201" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#6d28d9">Visibility cull, indirect-args, and explicit-LOD compute parity OK</text>
+</svg>
+
+### 32.2 Zero-Allocation Hot-Path `FrameArena` (`crates/al-rhi/src/frame_arena.rs` & `tests/frame_arena_zero_alloc.rs`)
+
+- **Lock-Free 3-Slot Ring Buffer:** `FrameArena` manages `3` cache-line-aligned `FrameSlotArena` slots gated by `AtomicU8` CAS (`SLOT_FREE <-> SLOT_ACQUIRED`) and `AtomicU64` frame cursor—zero mutexes. Each slot holds flat `Copy` `ArenaCommand`, `GuestBarrier`, `ArenaDrawDescriptor`, `ArenaResourceBinding`, and resource-state scratch vectors that reset in `O(1)` via `.clear()` without releasing backing heap capacity.
+- **Global-Allocator Zero-Allocation Proof:** `crates/al-rhi/tests/frame_arena_zero_alloc.rs` installs a pure-`std` counting `#[global_allocator]` wrapping `std::alloc::System`. After `3` warmup frames, translating `5,000` simulated `500`-draw frames (`2,500,000` draws + barrier coalescing) performs **`0` `alloc()` calls**, **`0` `realloc()` calls**, and **`0` backing capacity growth** (`320,304 B` invariant) at **`4.04 µs/frame`** in `--release` (`35.98 µs/frame` unoptimized debug).
+
+### 32.3 Live `1080p / 1440p / 4K` RT OFF/ON Matrix Results (`RTX 4060 Ti` — `progress/traces/m8-perf-matrix-hardware.json`)
+
+| Matrix Cell (`20` Warmup + `100` Measured Frames) | AVG FPS | `1% Low` / `0.1% Low` | Jitter % | GPU Mean (`p50` / `p99`) | Live VRAM Headroom &amp; RT Hits |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **`1080p` (`1920×1080`) RT OFF** | **`1,450.28`** | `729.39` / `729.39` | `11.98%` | `0.690 ms` (`0.668` / `0.976`) | `7,148.7 MiB` free · `168,465` shadow px |
+| **`1080p` (`1920×1080`) RT ON** | **`1,167.07`** | `637.35` / `637.35` | `8.76%` | `0.857 ms` (`0.844` / `0.964`) | `7,120.0 MiB` free · `317,210` refl (`3,929` arch) |
+| **`1440p` (`2560×1440`) RT OFF** | **`881.74`** | `446.03` / `446.03` | `10.21%` | `1.134 ms` (`1.116` / `1.308`) | `7,120.0 MiB` free · `299,469` shadow px |
+| **`1440p` (`2560×1440`) RT ON** | **`711.90`** | `402.41` / `402.41` | `8.29%` | `1.405 ms` (`1.385` / `1.639`) | `7,120.0 MiB` free · `563,787` refl (`6,981` arch) |
+| **`4K` (`3840×2160`) RT OFF** | **`394.93`** | `201.09` / `201.09` | `10.19%` | `2.532 ms` (`2.498` / `2.796`) | `7,120.0 MiB` free · `673,791` shadow px |
+| **`4K` (`3840×2160`) RT ON** | **`319.94`** | `175.47` / `175.47` | `8.76%` | `3.126 ms` (`3.064` / `3.432`) | `7,120.0 MiB` free · `1,268,274` refl (**`15,711` arch**) [10] |
+
+- **Full Workspace Verification:** `cargo clippy --workspace --all-targets -- -D warnings` (`0` warnings), `cargo fmt --all -- --check` PASS, `cargo test --workspace` (`al-rhi` `106/106` + `5` + `1` `frame_arena_zero_alloc`, `al-hle` `78/78` + `3`, `al-runtime` `7/7` + `2` + `1` `frame_arena_runtime` + `2` + `1`, `al-shader` `44/44`, `al-loader` `12/12`, `al-core` `9/9`, `al-bench` `9/9` + `3`, `xtask` `6/6`), `xtask policy`, `xtask devlog-check`, and `xtask build-site` all PASS.
+
+---
+
 ## Specifications, Citations & Credits
 
 ### Technical Specifications & Legal References
@@ -2154,7 +2226,7 @@ Opening **Stage 8 (`M7`: Full Graphics, Audio &amp; Stability Fixes)** means pus
 - **[7] Microsoft Corporation.** *Microsoft GDK & Win32 Public Developer Documentation* — Xbox Graphics Texture Layout (`XG` / `XGCreateTextureComputer`), Audio Hardware Acceleration (`AcpHal` / `xapu` / `chad`), `XAudio2`, `XInput` (`XInputGetState`, `XInputSetState`, `XInputGetCapabilities`), `GameInput`, and console media lifecycle interfaces.
 - **[8] Advanced Micro Devices (AMD).** *AMD FidelityFX SDK Open-Source Loader Contract* — `ffxCreateContext`, `ffxDestroyContext`, `ffxQuery`, `ffxDispatch`, quality modes, and Halton jitter guidance. `gpuopen.com/manuals/fidelityfx_sdk/`
 - **[9] European Union & French Republic.** *EU Directive 2009/24/EC (Article 6 — Software Interoperability)*; *French Law No. 2004-575 (LCEN Art. 6-III-2)*; and *General Data Protection Regulation (GDPR)*.
-- **[10] AnotherLayer Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #29, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, `progress/devlog/2026-12-16.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, `m6-async-endurance-hardware.json`, `m6-async-shader-pool-hardware.json`, `m6-hdr-drs-hardware.json`, `m6-wave-ballot-hardware.json`, `m6-csm-indirect-hardware.json`, `m6-gpu-cull-hiz-hardware.json`, `m6-tiled-ssao-hardware.json`, `m6-skinning-particles-hardware.json`, `m6-taa-ibl-hardware.json`, `m7-volumetric-ssr-hardware.json`, `m7-rt-hybrid-hardware.json`, `m7-meshlet-lod-hardware.json`, and `m7-full-stack-hardware.json` through Entry #31).
+- **[10] AnotherLayer Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #29, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, `progress/devlog/2026-12-16.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, `m6-async-endurance-hardware.json`, `m6-async-shader-pool-hardware.json`, `m6-hdr-drs-hardware.json`, `m6-wave-ballot-hardware.json`, `m6-csm-indirect-hardware.json`, `m6-gpu-cull-hiz-hardware.json`, `m6-tiled-ssao-hardware.json`, `m6-skinning-particles-hardware.json`, `m6-taa-ibl-hardware.json`, `m7-volumetric-ssr-hardware.json`, `m7-rt-hybrid-hardware.json`, `m7-meshlet-lod-hardware.json`, `m7-full-stack-hardware.json`, and `m8-perf-matrix-hardware.json` through Entry #32).
 
 ### Credits & Acknowledgments
 

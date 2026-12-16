@@ -12,6 +12,10 @@ pub mod m7_full_stack;
 pub mod mapper;
 pub mod seh;
 
+pub use al_rhi::{
+    benchmark_frame_arena_zero_alloc, build_simulated_draw_command_list,
+    translate_guest_commands_into_slot, FrameArena, FrameArenaBenchReport, FRAME_ARENA_SLOTS,
+};
 pub use binder::{
     bind_and_prepare_pe64, BoundIatEntry, BoundPe64Image, BoundTlsState, Pe64Runtime,
     PerThreadStaticTls, RuntimeBindConfig, RuntimeExecutionReport,

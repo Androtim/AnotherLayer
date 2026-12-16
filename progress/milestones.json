@@ -278,14 +278,14 @@
           "label": "NVIDIA, AMD (Windows + Linux Mesa RADV) & Intel Arc Parity",
           "status": "in_progress",
           "acceptance_criteria": "Visual and functional parity verified across NVIDIA, AMD (Windows + Linux Mesa RADV), and Intel Arc GPUs.",
-          "evidence": "Stage 9 (M8) activated after Stage 8 (M7) capstone (--m7-full-stack) passed; NVIDIA RTX 4060 Ti baseline verified across M0-M7, multi-vendor AMD/Intel Arc & Linux Mesa RADV parity sweeps queued."
+          "evidence": "Entry #32 shipped signal-driven DeviceCapabilityProfile + AdaptivePipelinePlan (crates/al-rhi/src/device_tuner.rs: subgroupSize, minUniformBufferOffsetAlignment, maxPushConstantsSize, dedicated async-compute queue, VK_KHR_ray_query, VK_EXT_memory_budget headroom, and vkGetImageMemoryRequirements small-texture alignment with zero vendor/model tables) plus cross-wave Wave32 vs Wave64 SPIR-V lowering & structural parity tests across subgroup ballot, wave reductions, WWM, and compute culling kernels (al-shader 44/44 PASS). NVIDIA RTX 4060 Ti baseline verified; multi-vendor AMD/Intel Arc & Linux Mesa RADV parity sweeps queued."
         },
         {
           "id": "M8-G2",
           "label": "Repeatable FPS, Frame-Pacing & 4K Visual Parity Gates",
           "status": "in_progress",
           "acceptance_criteria": "N >= 3 paired ABBA median+IQR FPS and 1% low frame-pacing gates plus 4K visual parity SSIM >= 0.990 pass across rigs.",
-          "evidence": "Stage 9 (M8) active; FramePacer 60.00 FPS (0.26% jitter) and 4K RT OFF/ON SSIM=1.000000 harnesses ready for multi-vendor N >= 3 ABBA benchmarking."
+          "evidence": "Entry #32 shipped the repeatable 6-cell 1080p/1440p/4K x RT OFF/ON benchmark (--m8-perf-matrix in al-gpu-probe, verified live on RTX 4060 Ti: 1080p RT OFF 1,450.28 FPS / RT ON 1,167.07 FPS, 1440p RT OFF 881.74 FPS / RT ON 711.90 FPS, 4K RT OFF 394.93 FPS / RT ON 319.94 FPS with 1% Low 175.47, 3.126 ms GPU, 7,120.0 MiB headroom, 15,711 arch RT hits -> progress/traces/m8-perf-matrix-hardware.json) and lock-free 3-slot FrameArena command recycling (0 heap allocs/reallocs across 5,000 simulated 500-draw frames, 4.04 us/frame release encode)."
         }
       ]
     },

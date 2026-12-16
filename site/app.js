@@ -25,6 +25,14 @@
 
   const RTX4060TI_RUNS = [
     {
+      id: "m8_perf_matrix",
+      label: "M8 1080p / 1440p / 4K RT OFF & RT ON Performance Matrix + Zero-Alloc FrameArena",
+      quickLabel: "M8 Perf Matrix",
+      quick: true,
+      stage: "Stage 9 (M8)",
+      path: "traces/m8-perf-matrix-hardware.json",
+    },
+    {
       id: "m7_full_stack",
       label: "M7 Capstone Full-Stack 120-Frame GPU + Audio + Pacing + HLE",
       quickLabel: "M7 Full-Stack",
@@ -862,7 +870,19 @@
     statsWrap.innerHTML = "";
 
     let stats = [];
-    if (run.id === "m7_full_stack" && data.m7_full_stack) {
+    if (run.id === "m8_perf_matrix" && data.m8_perf_matrix) {
+      const m8 = data.m8_perf_matrix;
+      const c1080On = m8.cells.find((c) => c.width === 1920 && c.rt_enabled);
+      const c1440On = m8.cells.find((c) => c.width === 2560 && c.rt_enabled);
+      const c4kOn = m8.cells.find((c) => c.width === 3840 && c.rt_enabled);
+      const fa = m8.frame_arena || {};
+      stats = [
+        ["4K RT ON (3840x2160)", c4kOn ? `${c4kOn.avg_fps.toFixed(2)} FPS (1% ${c4kOn.p1_low_fps.toFixed(2)}, ${c4kOn.gpu_mean_ms.toFixed(2)} ms)` : "-", "is-emerald"],
+        ["1440p / 1080p RT ON", c1440On && c1080On ? `${c1440On.avg_fps.toFixed(1)} / ${c1080On.avg_fps.toFixed(1)} FPS` : "-", "is-blue"],
+        ["Adaptive Signal Plan", `${m8.adaptive_plan.wave_target} · UBO ${m8.adaptive_plan.ubo_offset_alignment_bytes}B · ${m8.adaptive_plan.small_texture_pool_mode}`, "is-amber"],
+        ["FrameArena (5,000f x 500d)", `${fa.reallocations_during_steady_state} reallocs · ${fa.encode_us_per_frame.toFixed(2)} µs/frame`, "is-violet"],
+      ];
+    } else if (run.id === "m7_full_stack" && data.m7_full_stack) {
       const fs = data.m7_full_stack;
       stats = [
         ["Frame Pacing (120f)", `${fs.pacing_avg_fps.toFixed(2)} FPS (1% ${fs.pacing_p1_low_fps.toFixed(2)}, jitter ${fs.pacing_jitter_pct.toFixed(2)}%)`, "is-emerald"],
@@ -1037,6 +1057,37 @@
   }
 
   function buildRtx4060TiBreakdown(run, data) {
+    if (run.id === "m8_perf_matrix" && data.m8_perf_matrix) {
+      const m8 = data.m8_perf_matrix;
+      const c1080Off = m8.cells.find((c) => c.width === 1920 && !c.rt_enabled);
+      const c1080On = m8.cells.find((c) => c.width === 1920 && c.rt_enabled);
+      const c1440On = m8.cells.find((c) => c.width === 2560 && c.rt_enabled);
+      const c4kOff = m8.cells.find((c) => c.width === 3840 && !c.rt_enabled);
+      const c4kOn = m8.cells.find((c) => c.width === 3840 && c.rt_enabled);
+      const maxFps = Math.max(1, c1080Off ? c1080Off.avg_fps : 1500);
+      const fa = m8.frame_arena || {};
+      const dp = m8.device_profile || {};
+      const ap = m8.adaptive_plan || {};
+      return {
+        title: "Stage 9 (M8) Kickoff: 1080p / 1440p / 4K RT OFF & RT ON Performance Matrix",
+        subtitle: `${dp.device_name} · sg=${dp.subgroup_size}->${ap.wave_target} · UBO ${ap.ubo_offset_alignment_bytes}B · Push ${ap.inline_push_constant_budget_bytes}B · ${ap.async_compute_policy} · ${ap.small_texture_pool_mode}`,
+        bars: [
+          { label: "1080p (1920x1080) RT OFF / RT ON", pct: ((c1080On?.avg_fps || 0) / maxFps) * 100, valueText: `RT OFF ${c1080Off?.avg_fps.toFixed(2)} FPS (${c1080Off?.gpu_mean_ms.toFixed(3)} ms) · RT ON ${c1080On?.avg_fps.toFixed(2)} FPS (1% ${c1080On?.p1_low_fps.toFixed(2)})`, tone: "var(--chart-workload)" },
+          { label: "1440p (2560x1440) RT ON", pct: ((c1440On?.avg_fps || 0) / maxFps) * 100, valueText: `${c1440On?.avg_fps.toFixed(2)} AVG FPS · 1% Low ${c1440On?.p1_low_fps.toFixed(2)} · Jitter ${c1440On?.jitter_pct.toFixed(2)}% · GPU ${c1440On?.gpu_mean_ms.toFixed(3)} ms`, tone: "var(--chart-used)" },
+          { label: "4K (3840x2160) RT OFF / RT ON", pct: ((c4kOn?.avg_fps || 0) / maxFps) * 100, valueText: `RT OFF ${c4kOff?.avg_fps.toFixed(2)} FPS · RT ON ${c4kOn?.avg_fps.toFixed(2)} FPS (1% ${c4kOn?.p1_low_fps.toFixed(2)}, ${c4kOn?.gpu_mean_ms.toFixed(3)} ms, ${c4kOn?.vram_headroom_mib.toFixed(1)} MiB free)`, tone: "var(--chart-clamp)" },
+          { label: "FrameArena Zero-Alloc CPU Encode", pct: fa.reallocations_during_steady_state === 0 ? 100 : 0, valueText: `${fa.measured_frames?.toLocaleString()}f x ${fa.draws_per_frame} draws · ${fa.reallocations_during_steady_state} reallocs · ${fa.encode_us_per_frame.toFixed(2)} µs/frame`, tone: "var(--chart-ext)" },
+        ],
+        footer: `4K RT ON: ${c4kOn?.rt_reflection_hits.toLocaleString()} RT refl (${c4kOn?.offscreen_arch_rt_hits.toLocaleString()} arch) · ${c4kOn?.shadowed_pixels.toLocaleString()} shadow px · ${c4kOn?.nan_inf_pixels} NaN · FNV-1a: ${c4kOn?.fb_fnv1a_64}`,
+        readout: [
+          ["1080p RT OFF / ON", `${c1080Off?.avg_fps.toFixed(1)} / ${c1080On?.avg_fps.toFixed(1)} FPS`, "pill-pass"],
+          ["1440p RT ON", `${c1440On?.avg_fps.toFixed(1)} FPS (1% ${c1440On?.p1_low_fps.toFixed(1)})`, "pill-pass"],
+          ["4K RT OFF / ON", `${c4kOff?.avg_fps.toFixed(1)} / ${c4kOn?.avg_fps.toFixed(1)} FPS`, "pill-pass"],
+          ["4K RT ON Latencies", `p50=${c4kOn?.gpu_p50_ms.toFixed(3)} ms · p99=${c4kOn?.gpu_p99_ms.toFixed(3)} ms`, "pill-pass"],
+          ["FrameArena 0-Alloc", `${fa.reallocations_during_steady_state} reallocs · ${fa.encode_us_per_frame.toFixed(2)} µs/f`, "pill-pass"],
+          ["VRAM Headroom (4K)", `${c4kOn?.vram_headroom_mib.toFixed(1)} MiB free`, "pill-pass"],
+        ],
+      };
+    }
     if (run.id === "m7_full_stack" && data.m7_full_stack) {
       const fs = data.m7_full_stack;
       const audioIntegrityPct = fs.audio_underruns === 0 && fs.audio_clipped_samples === 0 && fs.audio_nan_inf_samples === 0 && fs.audio_frames_drained === fs.audio_frames_mixed ? 100 : 0;
@@ -2694,6 +2745,7 @@
       : (STATE.flightM1?.hle || flight.hle || {});
     const checksums = flight.hle?.visual_hash_checksums || [];
 
+    const m8PerfMatrix = flight.m8_perf_matrix || null;
     const m7FullStack = flight.m7_full_stack || null;
     const m6TaaIbl = flight.m6_taa_ibl || null;
     const m6HdrDrs = flight.m6_hdr_drs || null;
@@ -2737,7 +2789,9 @@
       ? `Tested live with ${formatPlainBytesGbMb(mem.vram_budget_bytes)} video memory, ${m3s.async_upload_ops} async uploads, and ${m3s.reuse_pool_evictions} automatic pool evictions.`
       : `Using ${formatPlainBytesGbMb(mem.vram_usage_bytes)} of ${formatPlainBytesGbMb(mem.vram_budget_bytes || 7529824256)} video memory with ${formatPlainBytesGbMb(mem.vram_headroom_bytes || 0)} free headroom.`;
 
-    const gfxBadge = m7FullStack
+    const gfxBadge = m8PerfMatrix
+      ? `M8 Matrix · ${m8PerfMatrix.cells.find((c) => c.width === 3840 && c.rt_enabled)?.avg_fps.toFixed(1) || "319.9"} FPS 4K RT`
+      : m7FullStack
       ? `M7 Full-Stack · ${m7FullStack.pacing_avg_fps.toFixed(2)} FPS`
       : m6TaaIbl
       ? `TAA+IBL · SSIM ${m6TaaIbl.ssim_vs_4xssaa.toFixed(6)}`
@@ -2765,7 +2819,13 @@
       ? "Pixel-Verified"
       : "Verified";
 
-    const gfxSummary = m7FullStack
+    const gfxSummary = m8PerfMatrix
+      ? (() => {
+          const c4kOn = m8PerfMatrix.cells.find((c) => c.width === 3840 && c.rt_enabled);
+          const c1080On = m8PerfMatrix.cells.find((c) => c.width === 1920 && c.rt_enabled);
+          return `Signal-driven AdaptivePipelinePlan (${m8PerfMatrix.adaptive_plan.wave_target}, UBO ${m8PerfMatrix.adaptive_plan.ubo_offset_alignment_bytes}B, ${m8PerfMatrix.adaptive_plan.small_texture_pool_mode}) ran 1080p RT ON at ${c1080On?.avg_fps.toFixed(2)} FPS and 4K RT ON at ${c4kOn?.avg_fps.toFixed(2)} FPS (1% ${c4kOn?.p1_low_fps.toFixed(2)}, ${c4kOn?.gpu_mean_ms.toFixed(3)} ms GPU, ${c4kOn?.vram_headroom_mib.toFixed(1)} MiB VRAM free).`;
+        })()
+      : m7FullStack
       ? `${m7FullStack.frames_rendered}-frame Vulkan 1.4 RT+Shadows+Volumetric+TAA+DRS capstone ran at ${m7FullStack.pacing_avg_fps.toFixed(2)} AVG FPS (${m7FullStack.pacing_jitter_pct.toFixed(2)}% jitter, gpu p50=${m7FullStack.gpu_frame_p50_us} µs) synced with ${m7FullStack.audio_frames_drained.toLocaleString()} 48 kHz audio frames (0 underruns).`
       : m6TaaIbl
       ? `16-frame Halton TAA + 5-mip 64x64 RGBA16F Cubemap IBL rendered ${m6TaaIbl.width}x${m6TaaIbl.height} with -${m6TaaIbl.edge_aliasing_reduction_pct.toFixed(2)}% edge aliasing variance, SSIM ${m6TaaIbl.ssim_vs_4xssaa.toFixed(6)} vs 4xSSAA, ${m6TaaIbl.wake_ghost_pixels} wake ghosts, and ${m6TaaIbl.gpu_us} µs GPU time.`

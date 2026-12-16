@@ -1990,7 +1990,7 @@ fn create_buffer_with_memory_flags(
     Ok((buffer, memory, actual_flags))
 }
 
-fn probe_vendor_image_alignment(
+pub(crate) fn probe_vendor_image_alignment(
     device: &VulkanDevice,
 ) -> Result<VendorImageAlignmentInfo, AlError> {
     let vk_dev = device.vk_device();

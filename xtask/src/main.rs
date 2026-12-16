@@ -1307,6 +1307,24 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
         );
     }
 
+    if let Some(val) = load_json(
+        root,
+        "progress/traces/m8-perf-matrix-hardware.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_live_hardware_trace(
+            &val,
+            "progress/traces/m8-perf-matrix-hardware.json",
+            &mut violations,
+        );
+        validate_m8_perf_matrix_trace(
+            &val,
+            "progress/traces/m8-perf-matrix-hardware.json",
+            &mut violations,
+        );
+    }
+
     if violations.is_empty() {
         Ok(checked)
     } else {
@@ -2995,6 +3013,95 @@ fn validate_m7_full_stack_trace(val: &JsonVal, path: &str, violations: &mut Vec<
             rule: "devlog-schema",
             detail: "M7 Full-Stack trace requires `watchdog_verdict == \"Healthy\"`".to_owned(),
         });
+    }
+}
+
+fn validate_m8_perf_matrix_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
+    let Some(obj) = val.as_obj() else {
+        return;
+    };
+    let Some(m8) = obj.get("m8_perf_matrix").and_then(JsonVal::as_obj) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M8 Perf Matrix trace missing `m8_perf_matrix` object".to_owned(),
+        });
+        return;
+    };
+    for sub in ["device_profile", "adaptive_plan", "frame_arena"] {
+        if m8.get(sub).and_then(JsonVal::as_obj).is_none() {
+            violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M8 Perf Matrix trace missing `{sub}` object"),
+            });
+        }
+    }
+    if let Some(fa) = m8.get("frame_arena").and_then(JsonVal::as_obj) {
+        if !matches!(
+            fa.get("reallocations_during_steady_state"),
+            Some(JsonVal::Num(n)) if *n == 0.0
+        ) {
+            violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: "M8 FrameArena requires `reallocations_during_steady_state == 0`"
+                    .to_owned(),
+            });
+        }
+        if !matches!(fa.get("measured_frames"), Some(JsonVal::Num(n)) if *n == 5000.0) {
+            violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: "M8 FrameArena requires `measured_frames == 5000`".to_owned(),
+            });
+        }
+    }
+    let Some(cells) = m8.get("cells").and_then(JsonVal::as_arr) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M8 Perf Matrix trace missing `cells` array".to_owned(),
+        });
+        return;
+    };
+    if cells.len() != 6 {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: format!(
+                "M8 Perf Matrix trace requires 6 cells, found {}",
+                cells.len()
+            ),
+        });
+        return;
+    }
+    for (idx, item) in cells.iter().enumerate() {
+        let Some(c) = item.as_obj() else {
+            violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M8 Perf Matrix cells[{idx}] must be an object"),
+            });
+            continue;
+        };
+        for key in ["avg_fps", "p1_low_fps", "p01_low_fps", "gpu_mean_ms"] {
+            match c.get(key) {
+                Some(JsonVal::Num(n)) if *n > 0.0 => {}
+                _ => violations.push(Violation {
+                    path: path.to_owned(),
+                    rule: "devlog-schema",
+                    detail: format!("M8 Perf Matrix cells[{idx}] requires `{key} > 0`"),
+                }),
+            }
+        }
+        if !matches!(c.get("nan_inf_pixels"), Some(JsonVal::Num(n)) if *n == 0.0) {
+            violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M8 Perf Matrix cells[{idx}] requires `nan_inf_pixels == 0`"),
+            });
+        }
     }
 }
 

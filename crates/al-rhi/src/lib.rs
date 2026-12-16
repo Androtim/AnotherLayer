@@ -9,13 +9,16 @@ pub mod cmd_translate;
 pub mod csm_indirect;
 pub mod d3d12;
 pub mod deferred_mrt;
+pub mod device_tuner;
 pub mod drs;
+pub mod frame_arena;
 pub mod gpu_cull_hiz;
 pub mod gpu_va;
 pub mod hdr_post;
 pub mod m6_boot;
 pub mod m6_shader_pool;
 pub mod m7_full_stack;
+pub mod m8_perf_matrix;
 pub mod meshlet_lod;
 pub mod mip_streamer;
 pub mod oracle;
@@ -76,9 +79,19 @@ pub use deferred_mrt::{
     M6MrtDeferredShaders, VertexMrt3d, VertexStreamRing, VertexStreamRingStats, M6_MRT_FRAME_COUNT,
     M6_VERTEX_RING_SLOTS,
 };
+pub use device_tuner::{
+    AdaptivePipelinePlan, AsyncComputeExecutionPolicy, DeviceCapabilityProfile,
+    DeviceCapabilitySignals, RtExecutionMode, SmallTexturePoolMode,
+};
 pub use drs::{
     DrsConfig, DrsDirection, DrsStepReport, DrsViewport, DynamicResolutionController,
     DRS_DEFAULT_HEIGHT, DRS_DEFAULT_WIDTH, DRS_MAX_SCALE, DRS_MIN_SCALE,
+};
+pub use frame_arena::{
+    benchmark_frame_arena_zero_alloc, build_simulated_draw_command_list,
+    translate_guest_commands_into_slot, ArenaCommand, ArenaDrawDescriptor, ArenaResourceBinding,
+    ArenaTranslateReport, FrameArena, FrameArenaBenchReport, FrameSlotArena, FrameSlotGuard,
+    FRAME_ARENA_SLOTS,
 };
 pub use gpu_cull_hiz::{
     build_m6_hiz_copy_depth_comp_spv, build_m6_hiz_cull_comp_spv, build_m6_hiz_downsample_comp_spv,
@@ -107,8 +120,13 @@ pub use m6_shader_pool::{
     LiveShaderPsoPromoter, M6AsyncShaderPoolReport, M6_SHADER_POOL_FRAMES, M6_SHADER_POOL_WORKERS,
 };
 pub use m7_full_stack::{
+    build_m7_fs_lighting_vol_comp_spv, build_m7_fs_taa_aces_comp_spv_for_size, M7FullStackConfig,
     M7FullStackFrameGpuMetrics, M7FullStackGpuReport, M7FullStackGpuSession, M7_FS_FRAME_COUNT,
     M7_FS_HEIGHT, M7_FS_SHADOW_SIZE, M7_FS_WIDTH,
+};
+pub use m8_perf_matrix::{
+    execute_m8_perf_matrix, M8PerfCellReport, M8PerfMatrixReport, M8_MATRIX_MEASURED_FRAMES,
+    M8_MATRIX_WARMUP_FRAMES, M8_PERF_MATRIX_CELLS,
 };
 pub use meshlet_lod::{
     build_m7_meshlet_cull_comp_spv, build_m7_meshlet_frag_spv, build_m7_meshlet_scene,

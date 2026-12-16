@@ -5995,4 +5995,90 @@ mod tests {
         assert!((ref_bf.frexp_mant[0] - 0.8125).abs() < 1e-6);
         assert!((ref_bf.ldexp_out[0] - 6.5).abs() < 1e-6);
     }
+
+    fn walk_spirv_opcodes(words: &[u32]) -> Vec<(u16, u16)> {
+        let mut ops = Vec::new();
+        let mut i = 5usize;
+        while i < words.len() {
+            let wc = (words[i] >> 16) as usize;
+            let op = (words[i] & 0xFFFF) as u16;
+            assert!(
+                wc >= 1 && i + wc <= words.len(),
+                "malformed SPIR-V word count"
+            );
+            ops.push((op, wc as u16));
+            i += wc;
+        }
+        ops
+    }
+
+    #[test]
+    fn cross_wave32_vs_wave64_subgroup_ballot_reduction_and_cull_kernel_parity() {
+        // 1. Subgroup ballot + wave float reduction parity (Wave32 vs Wave64)
+        let w32_ballot = compile_m6_wave_ballot_shader(WaveTarget::Wave32, None)
+            .expect("Wave32 ballot shader compiles");
+        let w64_ballot = compile_m6_wave_ballot_shader(WaveTarget::Wave64, None)
+            .expect("Wave64 ballot shader compiles");
+
+        let ops32 = walk_spirv_opcodes(&w32_ballot.spirv.words);
+        let ops64 = walk_spirv_opcodes(&w64_ballot.spirv.words);
+        assert_eq!(
+            ops32, ops64,
+            "Wave32 and Wave64 subgroup ballot/reduction SPIR-V opcodes must match structurally"
+        );
+        for compiled in [&w32_ballot, &w64_ballot] {
+            assert_eq!(compiled.spirv.words[0], SPIRV_MAGIC);
+            assert_eq!(compiled.spirv.words[1], SPIRV_VERSION_1_5);
+            assert!(compiled.spirv.validation.uses_subgroup_ops);
+            assert_eq!(compiled.ir_module.workgroup_size, [64, 1, 1]);
+            assert_eq!(compiled.ir_module.bindings.len(), 5);
+        }
+
+        // Verify 2x32-lane vs 1x64-lane ballot + reduction equivalence across multiple patterns
+        for seed in 0..8u32 {
+            let inputs: Vec<f32> = (0..64)
+                .map(|lane| (((lane as u32).wrapping_mul(37 + seed) % 19) as f32) * 0.25)
+                .collect();
+            let r32 = reference_m6_wave_ballot(&inputs, M6_WAVE_BALLOT_THRESHOLD, 32);
+            let r64 = reference_m6_wave_ballot(&inputs, M6_WAVE_BALLOT_THRESHOLD, 64);
+
+            // Wave64 lane 0..31 matches Wave32 wave 0, and Wave64 hi32 matches Wave32 wave 1.
+            assert_eq!(r64.ballot_lo[0], r32.ballot_lo[0]);
+            assert_eq!(r64.ballot_hi[0], r32.ballot_lo[32]);
+            assert_eq!(r64.bit_count[0], r32.bit_count[0] + r32.bit_count[32]);
+            assert!((r64.wave_sum[0] - (r32.wave_sum[0] + r32.wave_sum[32])).abs() < 1e-4);
+        }
+
+        // 2. Compute culling & indirect-args kernel structural parity (Wave32 vs Wave64)
+        let vis32 = compile_m6_visibility_compute_shader(WaveTarget::Wave32, None)
+            .expect("Wave32 visibility compute compiles");
+        let vis64 = compile_m6_visibility_compute_shader(WaveTarget::Wave64, None)
+            .expect("Wave64 visibility compute compiles");
+        assert_eq!(
+            walk_spirv_opcodes(&vis32.spirv.words),
+            walk_spirv_opcodes(&vis64.spirv.words)
+        );
+        assert_eq!(vis32.ir_module.bindings, vis64.ir_module.bindings);
+        assert_eq!(vis32.ir_module.workgroup_size, [64, 1, 1]);
+
+        let ind32 = compile_m5_indirect_args_compute_shader(WaveTarget::Wave32, None)
+            .expect("Wave32 indirect args compute compiles");
+        let ind64 = compile_m5_indirect_args_compute_shader(WaveTarget::Wave64, None)
+            .expect("Wave64 indirect args compute compiles");
+        assert_eq!(
+            walk_spirv_opcodes(&ind32.spirv.words),
+            walk_spirv_opcodes(&ind64.spirv.words)
+        );
+        assert_eq!(ind32.ir_module.bindings, ind64.ir_module.bindings);
+
+        let lod32 = compile_m6_lod_probe_compute_shader(WaveTarget::Wave32, None)
+            .expect("Wave32 lod probe compiles");
+        let lod64 = compile_m6_lod_probe_compute_shader(WaveTarget::Wave64, None)
+            .expect("Wave64 lod probe compiles");
+        assert_eq!(
+            walk_spirv_opcodes(&lod32.spirv.words),
+            walk_spirv_opcodes(&lod64.spirv.words)
+        );
+        assert_eq!(lod32.ir_module.bindings, lod64.ir_module.bindings);
+    }
 }

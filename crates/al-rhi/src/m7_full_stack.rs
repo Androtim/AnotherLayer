@@ -144,14 +144,14 @@ pub const M7_FS_SHADOW_SIZE: u32 = 512;
 /// Continuous frame count for the Stage 8 full-stack integrated stress run (`120`).
 pub const M7_FS_FRAME_COUNT: usize = 120;
 
-const VK_FORMAT_R16G16_SFLOAT: u32 = 83;
-const VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: u32 = 3;
-const VK_IMAGE_LAYOUT_GENERAL: u32 = 1;
-const VK_IMAGE_USAGE_STORAGE_BIT: VkFlags = 0x0000_0008;
-const VK_FILTER_NEAREST: u32 = 0;
-const VK_FILTER_LINEAR: u32 = 1;
-const VK_SAMPLER_MIPMAP_MODE_NEAREST: u32 = 0;
-const VK_SAMPLER_MIPMAP_MODE_LINEAR: u32 = 1;
+pub(crate) const VK_FORMAT_R16G16_SFLOAT: u32 = 83;
+pub(crate) const VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: u32 = 3;
+pub(crate) const VK_IMAGE_LAYOUT_GENERAL: u32 = 1;
+pub(crate) const VK_IMAGE_USAGE_STORAGE_BIT: VkFlags = 0x0000_0008;
+pub(crate) const VK_FILTER_NEAREST: u32 = 0;
+pub(crate) const VK_FILTER_LINEAR: u32 = 1;
+pub(crate) const VK_SAMPLER_MIPMAP_MODE_NEAREST: u32 = 0;
+pub(crate) const VK_SAMPLER_MIPMAP_MODE_LINEAR: u32 = 1;
 
 const GLSL_EXP: u32 = 27;
 const GLSL_POW: u32 = 26;
@@ -191,7 +191,7 @@ pub struct M7FullStackUniforms {
     pub frame_params: [f32; 4],  // 20: [alpha, frame_idx_f32, texel_x, texel_y]
 }
 
-const UBO_VEC4_COUNT: usize = 21;
+pub(crate) const UBO_VEC4_COUNT: usize = 21;
 const _: () = assert!(size_of::<M7FullStackUniforms>() == UBO_VEC4_COUNT * 16);
 
 /// Per-frame GPU telemetry emitted by [`M7FullStackGpuSession::render_frame`].
@@ -232,6 +232,7 @@ pub struct M7FullStackGpuReport {
     pub gpu_frame_p50_us: u128,
     pub gpu_frame_p95_us: u128,
     pub gpu_frame_p99_us: u128,
+    pub frame_gpu_times_us: Vec<u128>,
     pub non_zero_pixels: usize,
     pub luma_mean: f64,
     pub luma_stddev: f64,
@@ -242,7 +243,7 @@ pub struct M7FullStackGpuReport {
     pub final_fb_rgba8: Vec<u8>,
 }
 
-fn halton_seq(mut idx: usize, base: usize) -> f32 {
+pub(crate) fn halton_seq(mut idx: usize, base: usize) -> f32 {
     let mut f = 1.0f32;
     let mut r = 0.0f32;
     let b = base as f32;
@@ -254,7 +255,7 @@ fn halton_seq(mut idx: usize, base: usize) -> f32 {
     r
 }
 
-fn build_sun_light_vp(sun_dir: [f32; 3]) -> [[f32; 4]; 4] {
+pub(crate) fn build_sun_light_vp(sun_dir: [f32; 3]) -> [[f32; 4]; 4] {
     let eye = [sun_dir[0] * 14.0, sun_dir[1] * 14.0, sun_dir[2] * 14.0];
     let (vp, _) = build_camera_vp(eye, [0.0, 0.8, 0.0], 55.0, 1.0, 2.0, 34.0);
     vp
@@ -299,9 +300,9 @@ fn animated_instance_trs(
     }
 }
 
-type TransformPair = ([[f32; 4]; 3], [[f32; 3]; 3]);
+pub(crate) type TransformPair = ([[f32; 4]; 3], [[f32; 3]; 3]);
 
-fn build_animated_frame_vertices(
+pub(crate) fn build_animated_frame_vertices(
     scene: &RtHybridSceneData,
     frame_idx: usize,
 ) -> (Vec<VertexM7FullStack3d>, Vec<TransformPair>) {
@@ -751,8 +752,15 @@ pub fn build_m7_fs_gbuffer_frag_spv() -> Vec<u32> {
 /// Builds Pass 3 Compute (`16x16`) Hybrid PBR + `VK_KHR_ray_query` Shadows & 1-Bounce
 /// Reflections + `3x3` PCF Soft Shadows + 8-step Volumetric Light-Shaft Fog -> `RGBA16F`.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn build_m7_fs_hybrid_rt_vol_comp_spv() -> Vec<u32> {
+    build_m7_fs_lighting_vol_comp_spv(true)
+}
+
+/// Builds Pass 3 Compute (`16x16`) PBR Lighting + `3x3` PCF Shadows + Volumetric Light-Shaft Fog
+/// (`RGBA16F`), toggling `VK_KHR_ray_query` sun shadows & 1-bounce reflections via `rt_enabled`.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn build_m7_fs_lighting_vol_comp_spv(rt_enabled: bool) -> Vec<u32> {
     let mut s = SpirvBuilder::new();
     let main_id = s.id();
     let fn_sky = s.id();
@@ -772,40 +780,22 @@ pub fn build_m7_fs_hybrid_rt_vol_comp_spv() -> Vec<u32> {
     let out_hdr_var = s.id();
     let stats_var = s.id();
 
-    // Capabilities + SPV_KHR_ray_query
+    // Capabilities + optional SPV_KHR_ray_query
     s.emit(17, &[1]); // Shader
-    s.emit(17, &[4472]); // RayQueryKHR
-    let mut ext_ops = Vec::new();
-    SpirvBuilder::emit_str_words(&mut ext_ops, "SPV_KHR_ray_query");
-    s.emit(10, &ext_ops);
+    if rt_enabled {
+        s.emit(17, &[4472]); // RayQueryKHR
+        let mut ext_ops = Vec::new();
+        SpirvBuilder::emit_str_words(&mut ext_ops, "SPV_KHR_ray_query");
+        s.emit(10, &ext_ops);
+    }
 
     let glsl = s.ext_inst_import("GLSL.std.450");
     s.emit(14, &[0, 1]);
-    s.entry_point(
-        5,
-        main_id,
-        "main",
-        &[
-            gid_var,
-            ubo_var,
-            tlas_var,
-            img_ni_var,
-            img_wp_var,
-            img_sh_var,
-            samp_var,
-            inst_var,
-            norm_var,
-            out_hdr_var,
-            stats_var,
-        ],
-    );
-    s.emit(16, &[main_id, 17, 16, 16, 1]); // LocalSize 16x16x1
-
-    // Decorations
-    s.emit(71, &[gid_var, 11, 28]); // BuiltIn GlobalInvocationId
-    for (idx, var) in [
-        ubo_var,
-        tlas_var,
+    let mut ep_vars = vec![gid_var, ubo_var];
+    if rt_enabled {
+        ep_vars.push(tlas_var);
+    }
+    ep_vars.extend([
         img_ni_var,
         img_wp_var,
         img_sh_var,
@@ -814,12 +804,29 @@ pub fn build_m7_fs_hybrid_rt_vol_comp_spv() -> Vec<u32> {
         norm_var,
         out_hdr_var,
         stats_var,
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    ]);
+    s.entry_point(5, main_id, "main", &ep_vars);
+    s.emit(16, &[main_id, 17, 16, 16, 1]); // LocalSize 16x16x1
+
+    // Decorations
+    s.emit(71, &[gid_var, 11, 28]); // BuiltIn GlobalInvocationId
+    for (idx, var) in [
+        (0u32, ubo_var),
+        (1, tlas_var),
+        (2, img_ni_var),
+        (3, img_wp_var),
+        (4, img_sh_var),
+        (5, samp_var),
+        (6, inst_var),
+        (7, norm_var),
+        (8, out_hdr_var),
+        (9, stats_var),
+    ] {
+        if idx == 1 && !rt_enabled {
+            continue;
+        }
         s.emit(71, &[var, 34, 0]);
-        s.emit(71, &[var, 33, idx as u32]);
+        s.emit(71, &[var, 33, idx]);
     }
     s.emit(71, &[inst_var, 24]); // NonWritable
     s.emit(71, &[norm_var, 24]); // NonWritable
@@ -895,7 +902,9 @@ pub fn build_m7_fs_hybrid_rt_vol_comp_spv() -> Vec<u32> {
     s.emit(23, &[t_v3u, t_u32, 3]);
     s.emit(33, &[t_fn_void, t_void]);
     s.emit(33, &[t_fn_sky, t_v3, t_v3]);
-    s.emit(33, &[t_fn_rt_sh, t_f32, t_v3, t_v3]);
+    if rt_enabled {
+        s.emit(33, &[t_fn_rt_sh, t_f32, t_v3, t_v3]);
+    }
     s.emit(33, &[t_fn_pcf_sh, t_f32, t_v3]);
     s.emit(
         33,
@@ -923,10 +932,12 @@ pub fn build_m7_fs_hybrid_rt_vol_comp_spv() -> Vec<u32> {
     s.emit(32, &[t_ptr_stats, 12, t_st_stats]);
     s.emit(32, &[t_ptr_sb_u, 12, t_u32]);
 
-    s.emit(5341, &[t_accel]);
-    s.emit(32, &[t_ptr_accel, 0, t_accel]);
-    s.emit(4472, &[t_rq]);
-    s.emit(32, &[t_ptr_fn_rq, 7, t_rq]);
+    if rt_enabled {
+        s.emit(5341, &[t_accel]);
+        s.emit(32, &[t_ptr_accel, 0, t_accel]);
+        s.emit(4472, &[t_rq]);
+        s.emit(32, &[t_ptr_fn_rq, 7, t_rq]);
+    }
 
     s.emit(25, &[t_img, t_f32, 1, 0, 0, 0, 1, 0]);
     s.emit(32, &[t_ptr_img, 0, t_img]);
@@ -1015,7 +1026,9 @@ pub fn build_m7_fs_hybrid_rt_vol_comp_spv() -> Vec<u32> {
     // Globals
     s.emit(59, &[t_ptr_in_v3u, gid_var, 1]);
     s.emit(59, &[t_ptr_ubo, ubo_var, 2]);
-    s.emit(59, &[t_ptr_accel, tlas_var, 0]);
+    if rt_enabled {
+        s.emit(59, &[t_ptr_accel, tlas_var, 0]);
+    }
     s.emit(59, &[t_ptr_img, img_ni_var, 0]);
     s.emit(59, &[t_ptr_img, img_wp_var, 0]);
     s.emit(59, &[t_ptr_img, img_sh_var, 0]);
@@ -1117,7 +1130,7 @@ pub fn build_m7_fs_hybrid_rt_vol_comp_spv() -> Vec<u32> {
     // ------------------------------------------------------------------------
     // fn_rt_shadow(origin: v3, sun_dir: v3) -> f32
     // ------------------------------------------------------------------------
-    {
+    if rt_enabled {
         s.emit(54, &[t_f32, fn_rt_shadow, 0, t_fn_rt_sh]);
         let p_orig = s.id();
         let p_dir = s.id();
@@ -1504,7 +1517,9 @@ pub fn build_m7_fs_hybrid_rt_vol_comp_spv() -> Vec<u32> {
     s.emit(59, &[t_ptr_fn_v3, hdr_accum, 7]);
     s.emit(59, &[t_ptr_fn_f, ray_dist_var, 7]);
     s.emit(59, &[t_ptr_fn_v3, col_var, 7]);
-    s.emit(59, &[t_ptr_fn_rq, rq, 7]);
+    if rt_enabled {
+        s.emit(59, &[t_ptr_fn_rq, rq, 7]);
+    }
     s.emit(59, &[t_ptr_fn_v3, refl_col, 7]);
     s.emit(59, &[t_ptr_fn_v3, vol_scatter, 7]);
     s.emit(59, &[t_ptr_fn_f, trans_var, 7]);
@@ -1682,12 +1697,16 @@ pub fn build_m7_fs_hybrid_rt_vol_comp_spv() -> Vec<u32> {
         let sun_v4 = ld_ubo(&mut s, 17);
         let sun_dir = v4_to_v3(&mut s, sun_v4);
 
-        // Combine Hardware RT Shadow + 3x3 PCF Soft Shadow
-        let rt_vis = s.id();
-        s.emit(57, &[t_f32, rt_vis, fn_rt_shadow, sh_orig, sun_dir]);
+        // Combine Hardware RT Shadow + 3x3 PCF Soft Shadow (or pure 3x3 PCF when RT OFF)
         let pcf_vis = s.id();
         s.emit(57, &[t_f32, pcf_vis, fn_pcf_shadow, pos_surf]);
-        let sun_vis = fmix(&mut s, rt_vis, pcf_vis, f_val(0.50));
+        let sun_vis = if rt_enabled {
+            let rt_vis = s.id();
+            s.emit(57, &[t_f32, rt_vis, fn_rt_shadow, sh_orig, sun_dir]);
+            fmix(&mut s, rt_vis, pcf_vis, f_val(0.50))
+        } else {
+            pcf_vis
+        };
 
         let in_shadow = s.id();
         s.emit(184, &[t_bool, in_shadow, sun_vis, f_val(0.50)]);
@@ -1748,197 +1767,203 @@ pub fn build_m7_fs_hybrid_rt_vol_comp_spv() -> Vec<u32> {
             let refl_dir = s.id();
             s.emit(12, &[t_v3, refl_dir, glsl, GLSL_REFLECT, view_dir, n_surf]);
 
-            let tlas = s.id();
-            s.emit(61, &[t_accel, tlas, tlas_var]);
-            s.emit(
-                4473,
-                &[
-                    rq,
-                    tlas,
-                    u_consts[&0x01], // OpaqueKHR
-                    u_consts[&0xFF],
-                    sh_orig,
-                    f_val(0.02),
-                    refl_dir,
-                    f_val(48.0),
-                ],
-            );
+            if rt_enabled {
+                let tlas = s.id();
+                s.emit(61, &[t_accel, tlas, tlas_var]);
+                s.emit(
+                    4473,
+                    &[
+                        rq,
+                        tlas,
+                        u_consts[&0x01], // OpaqueKHR
+                        u_consts[&0xFF],
+                        sh_orig,
+                        f_val(0.02),
+                        refl_dir,
+                        f_val(48.0),
+                    ],
+                );
 
-            let l_hdr = s.id();
-            let l_body = s.id();
-            let l_cont = s.id();
-            let l_end = s.id();
-            s.emit(249, &[l_hdr]);
-            s.emit(248, &[l_hdr]);
-            let proc_r = s.id();
-            s.emit(4477, &[t_bool, proc_r, rq]);
-            s.emit(246, &[l_end, l_cont, 0]);
-            s.emit(250, &[proc_r, l_body, l_end]);
-            s.emit(248, &[l_body]);
-            s.emit(249, &[l_cont]);
-            s.emit(248, &[l_cont]);
-            s.emit(249, &[l_hdr]);
-            s.emit(248, &[l_end]);
+                let l_hdr = s.id();
+                let l_body = s.id();
+                let l_cont = s.id();
+                let l_end = s.id();
+                s.emit(249, &[l_hdr]);
+                s.emit(248, &[l_hdr]);
+                let proc_r = s.id();
+                s.emit(4477, &[t_bool, proc_r, rq]);
+                s.emit(246, &[l_end, l_cont, 0]);
+                s.emit(250, &[proc_r, l_body, l_end]);
+                s.emit(248, &[l_body]);
+                s.emit(249, &[l_cont]);
+                s.emit(248, &[l_cont]);
+                s.emit(249, &[l_hdr]);
+                s.emit(248, &[l_end]);
 
-            let hit_ty = s.id();
-            s.emit(4479, &[t_u32, hit_ty, rq, u_consts[&1]]);
-            let did_hit = s.id();
-            s.emit(171, &[t_bool, did_hit, hit_ty, u_consts[&0]]);
+                let hit_ty = s.id();
+                s.emit(4479, &[t_u32, hit_ty, rq, u_consts[&1]]);
+                let did_hit = s.id();
+                s.emit(171, &[t_bool, did_hit, hit_ty, u_consts[&0]]);
 
-            let b_hit = s.id();
-            let b_miss = s.id();
-            let b_blend = s.id();
-            s.emit(247, &[b_blend, 0]);
-            s.emit(250, &[did_hit, b_hit, b_miss]);
+                let b_hit = s.id();
+                let b_miss = s.id();
+                let b_blend = s.id();
+                s.emit(247, &[b_blend, 0]);
+                s.emit(250, &[did_hit, b_hit, b_miss]);
 
-            s.emit(248, &[b_miss]);
-            {
+                s.emit(248, &[b_miss]);
+                {
+                    let r_sky = s.id();
+                    s.emit(57, &[t_v3, r_sky, fn_sky, refl_dir]);
+                    s.emit(62, &[refl_col, r_sky]);
+                    s.emit(249, &[b_blend]);
+                }
+
+                s.emit(248, &[b_hit]);
+                {
+                    let p_st1 = s.id();
+                    s.emit(
+                        65,
+                        &[t_ptr_sb_u, p_st1, stats_var, i_consts[&0], u_consts[&1]],
+                    );
+                    let d1 = s.id();
+                    s.emit(
+                        234,
+                        &[t_u32, d1, p_st1, u_consts[&1], u_consts[&0], u_consts[&1]],
+                    );
+
+                    let hit_t = s.id();
+                    s.emit(6018, &[t_f32, hit_t, rq, u_consts[&1]]);
+                    let h_inst = s.id();
+                    s.emit(6019, &[t_u32, h_inst, rq, u_consts[&1]]);
+                    let h_prim = s.id();
+                    s.emit(6023, &[t_u32, h_prim, rq, u_consts[&1]]);
+
+                    // Off-screen arch counter (inst == 9)
+                    let is_arch = s.id();
+                    s.emit(170, &[t_bool, is_arch, h_inst, u_consts[&9]]);
+                    let b_arch = s.id();
+                    let b_arch_done = s.id();
+                    s.emit(247, &[b_arch_done, 0]);
+                    s.emit(250, &[is_arch, b_arch, b_arch_done]);
+                    s.emit(248, &[b_arch]);
+                    {
+                        let p_st2 = s.id();
+                        s.emit(
+                            65,
+                            &[t_ptr_sb_u, p_st2, stats_var, i_consts[&0], u_consts[&2]],
+                        );
+                        let d2 = s.id();
+                        s.emit(
+                            234,
+                            &[t_u32, d2, p_st2, u_consts[&1], u_consts[&0], u_consts[&1]],
+                        );
+                        s.emit(249, &[b_arch_done]);
+                    }
+                    s.emit(248, &[b_arch_done]);
+
+                    let r_step = s.id();
+                    s.emit(142, &[t_v3, r_step, refl_dir, hit_t]);
+                    let hit_pos = s.id();
+                    s.emit(129, &[t_v3, hit_pos, sh_orig, r_step]);
+
+                    let h_base = s.id();
+                    s.emit(132, &[t_u32, h_base, h_inst, u_consts[&16]]);
+                    let ld_hf = |s: &mut SpirvBuilder, off: u32| -> u32 {
+                        let idx = s.id();
+                        s.emit(128, &[t_u32, idx, h_base, u_consts[&off]]);
+                        let p = s.id();
+                        s.emit(65, &[t_ptr_sb_f, p, inst_var, i_consts[&0], idx]);
+                        let v = s.id();
+                        s.emit(61, &[t_f32, v, p]);
+                        v
+                    };
+                    let tri_base_f = ld_hf(&mut s, 3);
+                    let tri_base_u = s.id();
+                    s.emit(109, &[t_u32, tri_base_u, tri_base_f]);
+                    let tri_idx = s.id();
+                    s.emit(128, &[t_u32, tri_idx, tri_base_u, h_prim]);
+                    let n_base = s.id();
+                    s.emit(132, &[t_u32, n_base, tri_idx, u_consts[&4]]);
+                    let ld_nf = |s: &mut SpirvBuilder, off: u32| -> u32 {
+                        let idx = s.id();
+                        s.emit(128, &[t_u32, idx, n_base, u_consts[&off]]);
+                        let p = s.id();
+                        s.emit(65, &[t_ptr_sb_f, p, norm_var, i_consts[&0], idx]);
+                        let v = s.id();
+                        s.emit(61, &[t_f32, v, p]);
+                        v
+                    };
+                    let lnx = ld_nf(&mut s, 0);
+                    let lny = ld_nf(&mut s, 1);
+                    let lnz = ld_nf(&mut s, 2);
+                    let ln = s.id();
+                    s.emit(80, &[t_v3, ln, lnx, lny, lnz]);
+
+                    let r0_x = ld_hf(&mut s, 0);
+                    let r0_y = ld_hf(&mut s, 1);
+                    let r0_z = ld_hf(&mut s, 2);
+                    let r1_x = ld_hf(&mut s, 4);
+                    let r1_y = ld_hf(&mut s, 5);
+                    let r1_z = ld_hf(&mut s, 6);
+                    let r2_x = ld_hf(&mut s, 8);
+                    let r2_y = ld_hf(&mut s, 9);
+                    let r2_z = ld_hf(&mut s, 10);
+                    let r0 = s.id();
+                    let r1 = s.id();
+                    let r2 = s.id();
+                    s.emit(80, &[t_v3, r0, r0_x, r0_y, r0_z]);
+                    s.emit(80, &[t_v3, r1, r1_x, r1_y, r1_z]);
+                    s.emit(80, &[t_v3, r2, r2_x, r2_y, r2_z]);
+                    let dr0 = dot_v3(&mut s, r0, ln);
+                    let dr1 = dot_v3(&mut s, r1, ln);
+                    let dr2 = dot_v3(&mut s, r2, ln);
+                    let wn_raw = s.id();
+                    s.emit(80, &[t_v3, wn_raw, dr0, dr1, dr2]);
+                    let hit_n = norm_v3(&mut s, wn_raw);
+
+                    let h_emi = ld_hf(&mut s, 7);
+                    let h_met = ld_hf(&mut s, 11);
+                    let h_ar = ld_hf(&mut s, 12);
+                    let h_ag = ld_hf(&mut s, 13);
+                    let h_ab = ld_hf(&mut s, 14);
+                    let h_alb = s.id();
+                    s.emit(80, &[t_v3, h_alb, h_ar, h_ag, h_ab]);
+                    let h_rgh = ld_hf(&mut s, 15);
+
+                    let hn_off = s.id();
+                    s.emit(142, &[t_v3, hn_off, hit_n, f_val(0.02)]);
+                    let h_sh_orig = s.id();
+                    s.emit(129, &[t_v3, h_sh_orig, hit_pos, hn_off]);
+                    let h_vis = s.id();
+                    s.emit(57, &[t_f32, h_vis, fn_rt_shadow, h_sh_orig, sun_dir]);
+
+                    let h_is_fl_b = s.id();
+                    let h_is_fl_u = s.id();
+                    s.emit(170, &[t_bool, h_is_fl_b, h_inst, u_consts[&0]]);
+                    s.emit(
+                        169,
+                        &[t_u32, h_is_fl_u, h_is_fl_b, u_consts[&1], u_consts[&0]],
+                    );
+
+                    let h_col = s.id();
+                    s.emit(
+                        57,
+                        &[
+                            t_v3, h_col, fn_shade, hit_pos, hit_n, refl_dir, h_alb, h_rgh, h_met,
+                            h_emi, h_vis, h_is_fl_u,
+                        ],
+                    );
+                    s.emit(62, &[refl_col, h_col]);
+                    s.emit(249, &[b_blend]);
+                }
+
+                s.emit(248, &[b_blend]);
+            } else {
                 let r_sky = s.id();
                 s.emit(57, &[t_v3, r_sky, fn_sky, refl_dir]);
                 s.emit(62, &[refl_col, r_sky]);
-                s.emit(249, &[b_blend]);
             }
-
-            s.emit(248, &[b_hit]);
-            {
-                let p_st1 = s.id();
-                s.emit(
-                    65,
-                    &[t_ptr_sb_u, p_st1, stats_var, i_consts[&0], u_consts[&1]],
-                );
-                let d1 = s.id();
-                s.emit(
-                    234,
-                    &[t_u32, d1, p_st1, u_consts[&1], u_consts[&0], u_consts[&1]],
-                );
-
-                let hit_t = s.id();
-                s.emit(6018, &[t_f32, hit_t, rq, u_consts[&1]]);
-                let h_inst = s.id();
-                s.emit(6019, &[t_u32, h_inst, rq, u_consts[&1]]);
-                let h_prim = s.id();
-                s.emit(6023, &[t_u32, h_prim, rq, u_consts[&1]]);
-
-                // Off-screen arch counter (inst == 9)
-                let is_arch = s.id();
-                s.emit(170, &[t_bool, is_arch, h_inst, u_consts[&9]]);
-                let b_arch = s.id();
-                let b_arch_done = s.id();
-                s.emit(247, &[b_arch_done, 0]);
-                s.emit(250, &[is_arch, b_arch, b_arch_done]);
-                s.emit(248, &[b_arch]);
-                {
-                    let p_st2 = s.id();
-                    s.emit(
-                        65,
-                        &[t_ptr_sb_u, p_st2, stats_var, i_consts[&0], u_consts[&2]],
-                    );
-                    let d2 = s.id();
-                    s.emit(
-                        234,
-                        &[t_u32, d2, p_st2, u_consts[&1], u_consts[&0], u_consts[&1]],
-                    );
-                    s.emit(249, &[b_arch_done]);
-                }
-                s.emit(248, &[b_arch_done]);
-
-                let r_step = s.id();
-                s.emit(142, &[t_v3, r_step, refl_dir, hit_t]);
-                let hit_pos = s.id();
-                s.emit(129, &[t_v3, hit_pos, sh_orig, r_step]);
-
-                let h_base = s.id();
-                s.emit(132, &[t_u32, h_base, h_inst, u_consts[&16]]);
-                let ld_hf = |s: &mut SpirvBuilder, off: u32| -> u32 {
-                    let idx = s.id();
-                    s.emit(128, &[t_u32, idx, h_base, u_consts[&off]]);
-                    let p = s.id();
-                    s.emit(65, &[t_ptr_sb_f, p, inst_var, i_consts[&0], idx]);
-                    let v = s.id();
-                    s.emit(61, &[t_f32, v, p]);
-                    v
-                };
-                let tri_base_f = ld_hf(&mut s, 3);
-                let tri_base_u = s.id();
-                s.emit(109, &[t_u32, tri_base_u, tri_base_f]);
-                let tri_idx = s.id();
-                s.emit(128, &[t_u32, tri_idx, tri_base_u, h_prim]);
-                let n_base = s.id();
-                s.emit(132, &[t_u32, n_base, tri_idx, u_consts[&4]]);
-                let ld_nf = |s: &mut SpirvBuilder, off: u32| -> u32 {
-                    let idx = s.id();
-                    s.emit(128, &[t_u32, idx, n_base, u_consts[&off]]);
-                    let p = s.id();
-                    s.emit(65, &[t_ptr_sb_f, p, norm_var, i_consts[&0], idx]);
-                    let v = s.id();
-                    s.emit(61, &[t_f32, v, p]);
-                    v
-                };
-                let lnx = ld_nf(&mut s, 0);
-                let lny = ld_nf(&mut s, 1);
-                let lnz = ld_nf(&mut s, 2);
-                let ln = s.id();
-                s.emit(80, &[t_v3, ln, lnx, lny, lnz]);
-
-                let r0_x = ld_hf(&mut s, 0);
-                let r0_y = ld_hf(&mut s, 1);
-                let r0_z = ld_hf(&mut s, 2);
-                let r1_x = ld_hf(&mut s, 4);
-                let r1_y = ld_hf(&mut s, 5);
-                let r1_z = ld_hf(&mut s, 6);
-                let r2_x = ld_hf(&mut s, 8);
-                let r2_y = ld_hf(&mut s, 9);
-                let r2_z = ld_hf(&mut s, 10);
-                let r0 = s.id();
-                let r1 = s.id();
-                let r2 = s.id();
-                s.emit(80, &[t_v3, r0, r0_x, r0_y, r0_z]);
-                s.emit(80, &[t_v3, r1, r1_x, r1_y, r1_z]);
-                s.emit(80, &[t_v3, r2, r2_x, r2_y, r2_z]);
-                let dr0 = dot_v3(&mut s, r0, ln);
-                let dr1 = dot_v3(&mut s, r1, ln);
-                let dr2 = dot_v3(&mut s, r2, ln);
-                let wn_raw = s.id();
-                s.emit(80, &[t_v3, wn_raw, dr0, dr1, dr2]);
-                let hit_n = norm_v3(&mut s, wn_raw);
-
-                let h_emi = ld_hf(&mut s, 7);
-                let h_met = ld_hf(&mut s, 11);
-                let h_ar = ld_hf(&mut s, 12);
-                let h_ag = ld_hf(&mut s, 13);
-                let h_ab = ld_hf(&mut s, 14);
-                let h_alb = s.id();
-                s.emit(80, &[t_v3, h_alb, h_ar, h_ag, h_ab]);
-                let h_rgh = ld_hf(&mut s, 15);
-
-                let hn_off = s.id();
-                s.emit(142, &[t_v3, hn_off, hit_n, f_val(0.02)]);
-                let h_sh_orig = s.id();
-                s.emit(129, &[t_v3, h_sh_orig, hit_pos, hn_off]);
-                let h_vis = s.id();
-                s.emit(57, &[t_f32, h_vis, fn_rt_shadow, h_sh_orig, sun_dir]);
-
-                let h_is_fl_b = s.id();
-                let h_is_fl_u = s.id();
-                s.emit(170, &[t_bool, h_is_fl_b, h_inst, u_consts[&0]]);
-                s.emit(
-                    169,
-                    &[t_u32, h_is_fl_u, h_is_fl_b, u_consts[&1], u_consts[&0]],
-                );
-
-                let h_col = s.id();
-                s.emit(
-                    57,
-                    &[
-                        t_v3, h_col, fn_shade, hit_pos, hit_n, refl_dir, h_alb, h_rgh, h_met,
-                        h_emi, h_vis, h_is_fl_u,
-                    ],
-                );
-                s.emit(62, &[refl_col, h_col]);
-                s.emit(249, &[b_blend]);
-            }
-
-            s.emit(248, &[b_blend]);
             let rc = s.id();
             s.emit(61, &[t_v3, rc, refl_col]);
             let neg_v = s.id();
@@ -2149,6 +2174,13 @@ pub fn build_m7_fs_hybrid_rt_vol_comp_spv() -> Vec<u32> {
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn build_m7_fs_taa_aces_comp_spv() -> Vec<u32> {
+    build_m7_fs_taa_aces_comp_spv_for_size(M7_FS_WIDTH, M7_FS_HEIGHT)
+}
+
+/// Builds Pass 4 Compute (`16x16`) TAA + ACES Filmic tone mapping for arbitrary `(width, height)`.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn build_m7_fs_taa_aces_comp_spv_for_size(width: u32, height: u32) -> Vec<u32> {
     let mut s = SpirvBuilder::new();
     let glsl = s.ext_inst_import("GLSL.std.450");
     let main_id = s.id();
@@ -2268,10 +2300,10 @@ pub fn build_m7_fs_taa_aces_comp_spv() -> Vec<u32> {
     let f_243 = mk_f(&mut s, 2.43);
     let f_251 = mk_f(&mut s, 2.51);
     let f_inv_gamma = mk_f(&mut s, 1.0 / 2.2);
-    let f_min_out_u = mk_f(&mut s, 0.5 / (M7_FS_WIDTH as f32));
-    let f_min_out_v = mk_f(&mut s, 0.5 / (M7_FS_HEIGHT as f32));
-    let f_max_out_u = mk_f(&mut s, 1.0 - 0.5 / (M7_FS_WIDTH as f32));
-    let f_max_out_v = mk_f(&mut s, 1.0 - 0.5 / (M7_FS_HEIGHT as f32));
+    let f_min_out_u = mk_f(&mut s, 0.5 / (width.max(1) as f32));
+    let f_min_out_v = mk_f(&mut s, 0.5 / (height.max(1) as f32));
+    let f_max_out_u = mk_f(&mut s, 1.0 - 0.5 / (width.max(1) as f32));
+    let f_max_out_v = mk_f(&mut s, 1.0 - 0.5 / (height.max(1) as f32));
     let f_neg1 = mk_f(&mut s, -1.0);
     let f_pos1 = mk_f(&mut s, 1.0);
 
@@ -2686,13 +2718,40 @@ pub fn build_m7_fs_taa_aces_comp_spv() -> Vec<u32> {
 // Live 120-Frame Vulkan 1.4 Full-Stack GPU Session
 // ============================================================================
 
+/// Configuration for [`M7FullStackGpuSession::new_with_config`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct M7FullStackConfig {
+    pub width: u32,
+    pub height: u32,
+    pub rt_enabled: bool,
+    pub enable_shader_pool: bool,
+    pub enable_drs_modulation: bool,
+    pub total_frames: usize,
+    pub readback_final_frame: bool,
+}
+
+impl Default for M7FullStackConfig {
+    fn default() -> Self {
+        Self {
+            width: M7_FS_WIDTH,
+            height: M7_FS_HEIGHT,
+            rt_enabled: true,
+            enable_shader_pool: true,
+            enable_drs_modulation: true,
+            total_frames: M7_FS_FRAME_COUNT,
+            readback_final_frame: true,
+        }
+    }
+}
+
 /// Owns all pre-allocated Vulkan 1.4 pipelines, acceleration structures, images,
 /// background `AsyncShaderCompilerPool`, `DynamicResolutionController`, and
-/// `MemoryGrowthWatchdog` for the 120-frame Stage 8 Capstone loop.
+/// `MemoryGrowthWatchdog` for the Stage 8 Capstone and Stage 9 Multi-Res Matrix loops.
 pub struct M7FullStackGpuSession<'a> {
+    config: M7FullStackConfig,
     vk_dev: &'a mut VulkanDevice,
     allocator: &'a mut GpuResourceAllocator,
-    rt_fns: RtHybridFns,
+    rt_fns: Option<RtHybridFns>,
     gfns: GraphVkFns,
     scene: RtHybridSceneData,
     blas_holders: Vec<BlasGpuHolder>,
@@ -2770,12 +2829,12 @@ pub struct M7FullStackGpuSession<'a> {
     drs_max_scale: f32,
     drs_final_scale: f32,
     watchdog: MemoryGrowthWatchdog,
-    shader_pool: AsyncShaderCompilerPool,
-    shader_cache: Arc<LocalShaderCache>,
+    shader_pool: Option<AsyncShaderCompilerPool>,
+    shader_cache: Option<Arc<LocalShaderCache>>,
     shader_keys: Vec<String>,
     shader_ready_count: u64,
     shader_pool_stalls: u64,
-    cache_temp_dir: PathBuf,
+    cache_temp_dir: Option<PathBuf>,
     prev_vp: [[f32; 4]; 4],
     sun_dir: [f32; 3],
     light_vp: [[f32; 4]; 4],
@@ -2788,27 +2847,48 @@ pub struct M7FullStackGpuSession<'a> {
 impl<'a> M7FullStackGpuSession<'a> {
     /// Initializes all pre-allocated GPU targets, BLAS/TLAS acceleration structures,
     /// Vulkan 1.4 pipelines, `AsyncShaderCompilerPool`, `DynamicResolutionController`,
-    /// and `MemoryGrowthWatchdog`.
-    #[allow(clippy::too_many_lines)]
+    /// and `MemoryGrowthWatchdog` using the default `1280x720` Stage 8 Capstone config.
     pub fn new(
         vk_dev: &'a mut VulkanDevice,
         allocator: &'a mut GpuResourceAllocator,
         recorder: Option<&FlightRecorder>,
     ) -> Result<Self, AlError> {
-        if !vk_dev.supports_hardware_ray_query() {
+        Self::new_with_config(vk_dev, allocator, M7FullStackConfig::default(), recorder)
+    }
+
+    /// Initializes the 4-pass Vulkan 1.4 session with explicit resolution, RT OFF/ON,
+    /// shader pool, DRS modulation, and frame-count settings.
+    #[allow(clippy::too_many_lines)]
+    pub fn new_with_config(
+        vk_dev: &'a mut VulkanDevice,
+        allocator: &'a mut GpuResourceAllocator,
+        config: M7FullStackConfig,
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<Self, AlError> {
+        if config.rt_enabled && !vk_dev.supports_hardware_ray_query() {
             return Err(AlError::new(
                 ErrorKind::Unsupported,
                 "rhi::m7_full_stack",
                 "VK_KHR_acceleration_structure / VK_KHR_ray_query not supported on active device",
             ));
         }
+        if config.width == 0 || config.height == 0 || config.total_frames == 0 {
+            return Err(AlError::invalid_input(
+                "rhi::m7_full_stack",
+                "width, height, and total_frames must be > 0",
+            ));
+        }
 
-        let rt_fns = unsafe { RtHybridFns::load(vk_dev)? };
+        let rt_fns = if config.rt_enabled {
+            Some(unsafe { RtHybridFns::load(vk_dev)? })
+        } else {
+            None
+        };
         let gfns = unsafe { GraphVkFns::load(vk_dev)? };
         let dfns = vk_dev.device_fns();
         let dev = vk_dev.vk_device();
 
-        let fb_bytes = u64::from(M7_FS_WIDTH) * u64::from(M7_FS_HEIGHT) * 4;
+        let fb_bytes = u64::from(config.width) * u64::from(config.height) * 4;
         let gpu_placed_handle = allocator.alloc_placed(
             al_core::TelemetryMemoryClass::DeviceLocal,
             fb_bytes,
@@ -2816,306 +2896,333 @@ impl<'a> M7FullStackGpuSession<'a> {
             recorder,
         )?;
 
-        // Background AsyncShaderCompilerPool pre-warming 32-shader RDNA2 corpus
-        let pid = std::process::id();
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let cache_temp_dir = std::env::temp_dir().join(format!("al_m7_fs_alsc_{pid}_{nanos}"));
-        let _ = fs::remove_dir_all(&cache_temp_dir);
-        let shader_cache = Arc::new(LocalShaderCache::new(&cache_temp_dir)?);
-        let shader_pool = AsyncShaderCompilerPool::new(Arc::clone(&shader_cache), 4, None);
-        let info = vk_dev.adapter_info();
-        let corpus = build_m6_shader_pool_corpus(
-            WaveTarget::Wave32,
-            info.vendor_id,
-            info.device_id,
-            info.driver_version,
-        );
-        let outcomes = shader_pool.submit_batch(
-            corpus
-                .into_iter()
-                .map(|r| (r, CompilePriority::Background))
-                .collect::<Vec<_>>(),
-        );
-        let shader_keys: Vec<String> = outcomes.into_iter().map(|o| o.key_hex).collect();
+        // Optional background AsyncShaderCompilerPool pre-warming 32-shader RDNA2 corpus
+        let (shader_pool, shader_cache, shader_keys, cache_temp_dir) = if config.enable_shader_pool
+        {
+            let pid = std::process::id();
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!("al_m7_fs_alsc_{pid}_{nanos}"));
+            let _ = fs::remove_dir_all(&dir);
+            let cache = Arc::new(LocalShaderCache::new(&dir)?);
+            let pool = AsyncShaderCompilerPool::new(Arc::clone(&cache), 4, None);
+            let info = vk_dev.adapter_info();
+            let corpus = build_m6_shader_pool_corpus(
+                WaveTarget::Wave32,
+                info.vendor_id,
+                info.device_id,
+                info.driver_version,
+            );
+            let outcomes = pool.submit_batch(
+                corpus
+                    .into_iter()
+                    .map(|r| (r, CompilePriority::Background))
+                    .collect::<Vec<_>>(),
+            );
+            let keys: Vec<String> = outcomes.into_iter().map(|o| o.key_hex).collect();
+            (Some(pool), Some(cache), keys, Some(dir))
+        } else {
+            (None, None, Vec::new(), None)
+        };
 
         let scene = build_m7_rt_hybrid_scene();
 
-        // 1. Build 4 GPU BLAS meshes
-        let mut blas_holders = Vec::with_capacity(scene.blas_meshes.len());
-        for mesh in &scene.blas_meshes {
-            let vb_bytes: Vec<u8> = mesh
-                .positions
-                .iter()
-                .flat_map(|p| [p[0].to_le_bytes(), p[1].to_le_bytes(), p[2].to_le_bytes()].concat())
-                .collect();
-            let vb_sz = vb_bytes.len() as u64;
-            let (vb_up, vb_up_mem) = vk_dev.create_buffer_with_memory(
-                vb_sz,
+        // 1. Build 4 GPU BLAS meshes + 10-Instance TLAS buffers when RT is enabled
+        let mut blas_holders = Vec::new();
+        let mut tlas = VK_NULL_HANDLE;
+        let mut tlas_buf = VK_NULL_HANDLE;
+        let mut tlas_mem = VK_NULL_HANDLE;
+        let mut tlas_scratch_buf = VK_NULL_HANDLE;
+        let mut tlas_scratch_mem = VK_NULL_HANDLE;
+        let mut tlas_scratch_aligned = 0u64;
+        let mut inst_up = VK_NULL_HANDLE;
+        let mut inst_up_mem = VK_NULL_HANDLE;
+        let mut inst_gpu = VK_NULL_HANDLE;
+        let mut inst_gpu_mem = VK_NULL_HANDLE;
+        let mut inst_addr = 0u64;
+
+        if let Some(ref rt_fns_ref) = rt_fns {
+            blas_holders.reserve(scene.blas_meshes.len());
+            for mesh in &scene.blas_meshes {
+                let vb_bytes: Vec<u8> = mesh
+                    .positions
+                    .iter()
+                    .flat_map(|p| {
+                        [p[0].to_le_bytes(), p[1].to_le_bytes(), p[2].to_le_bytes()].concat()
+                    })
+                    .collect();
+                let vb_sz = vb_bytes.len() as u64;
+                let (vb_up, vb_up_mem) = vk_dev.create_buffer_with_memory(
+                    vb_sz,
+                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                )?;
+                let (vb_gpu, vb_gpu_mem, vb_addr) = unsafe {
+                    create_bda_buf(
+                        vk_dev,
+                        rt_fns_ref,
+                        vb_sz,
+                        VK_BUFFER_USAGE_TRANSFER_DST_BIT
+                            | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
+                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                    )?
+                };
+                unsafe { upload_host_slice(vk_dev, vb_up_mem, &vb_bytes)? };
+
+                let cmd = vk_dev.alloc_and_begin_cmd()?;
+                unsafe {
+                    (dfns.cmd_copy_buffer)(cmd, vb_up, vb_gpu, 1, &[0, 0, vb_sz]);
+                    let b = VkBufferMemoryBarrier {
+                        s_type: VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                        p_next: ptr::null(),
+                        src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                        dst_access_mask: VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR,
+                        src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                        dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                        buffer: vb_gpu,
+                        offset: 0,
+                        size: VK_WHOLE_SIZE,
+                    };
+                    (dfns.cmd_pipeline_barrier)(
+                        cmd,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                        0,
+                        0,
+                        ptr::null(),
+                        1,
+                        &b,
+                        0,
+                        ptr::null(),
+                    );
+                }
+                let sub = vk_dev.submit_and_wait(cmd);
+                unsafe { (dfns.free_command_buffers)(dev, vk_dev.command_pool(), 1, &cmd) };
+                sub?;
+
+                let tri_count = mesh.tri_normals.len() as u32;
+                let tri_geom = VkAccelerationStructureGeometryKHR {
+                    s_type: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+                    p_next: ptr::null(),
+                    geometry_type: VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+                    geometry: VkAccelerationStructureGeometryDataKHR {
+                        triangles: VkAccelerationStructureGeometryTrianglesDataKHR {
+                            s_type:
+                                VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR,
+                            p_next: ptr::null(),
+                            vertex_format: VK_FORMAT_R32G32B32_SFLOAT,
+                            vertex_data: vb_addr,
+                            vertex_stride: 12,
+                            max_vertex: (mesh.positions.len() as u32).saturating_sub(1),
+                            index_type: VK_INDEX_TYPE_NONE_KHR,
+                            index_data: 0,
+                            transform_data: 0,
+                        },
+                    },
+                    flags: VK_GEOMETRY_OPAQUE_BIT_KHR,
+                };
+                let mut build_info = VkAccelerationStructureBuildGeometryInfoKHR {
+                    s_type: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+                    p_next: ptr::null(),
+                    ty: VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+                    flags: VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
+                    mode: VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+                    src_acceleration_structure: VK_NULL_HANDLE,
+                    dst_acceleration_structure: VK_NULL_HANDLE,
+                    geometry_count: 1,
+                    p_geometries: &tri_geom,
+                    pp_geometries: ptr::null(),
+                    scratch_data: 0,
+                };
+                let mut sizes: VkAccelerationStructureBuildSizesInfoKHR = unsafe { zeroed() };
+                sizes.s_type = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
+                unsafe {
+                    (rt_fns_ref.get_as_build_sizes)(
+                        dev,
+                        VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                        &build_info,
+                        &tri_count,
+                        &mut sizes,
+                    );
+                }
+
+                let (as_buf, as_mem, _) = unsafe {
+                    create_bda_buf(
+                        vk_dev,
+                        rt_fns_ref,
+                        sizes.acceleration_structure_size,
+                        VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR,
+                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                    )?
+                };
+                let (scratch_buf, scratch_mem, scratch_addr) = unsafe {
+                    create_bda_buf(
+                        vk_dev,
+                        rt_fns_ref,
+                        sizes.build_scratch_size + 256,
+                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                    )?
+                };
+                let scratch_aligned = (scratch_addr + 255) & !255;
+
+                let as_ci = VkAccelerationStructureCreateInfoKHR {
+                    s_type: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
+                    p_next: ptr::null(),
+                    create_flags: 0,
+                    buffer: as_buf,
+                    offset: 0,
+                    size: sizes.acceleration_structure_size,
+                    ty: VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+                    device_address: 0,
+                };
+                let mut as_handle = VK_NULL_HANDLE;
+                let res =
+                    unsafe { (rt_fns_ref.create_as)(dev, &as_ci, ptr::null(), &mut as_handle) };
+                if res != VK_SUCCESS {
+                    return Err(AlError::new(
+                        ErrorKind::BackendFailure,
+                        "rhi::m7_full_stack",
+                        format!("vkCreateAccelerationStructureKHR(BLAS) failed: {res}"),
+                    ));
+                }
+
+                build_info.dst_acceleration_structure = as_handle;
+                build_info.scratch_data = scratch_aligned;
+                let range = VkAccelerationStructureBuildRangeInfoKHR {
+                    primitive_count: tri_count,
+                    primitive_offset: 0,
+                    first_vertex: 0,
+                    transform_offset: 0,
+                };
+                let range_ptr: *const VkAccelerationStructureBuildRangeInfoKHR = &range;
+                let cmd = vk_dev.alloc_and_begin_cmd()?;
+                unsafe { (rt_fns_ref.cmd_build_as)(cmd, 1, &build_info, &range_ptr) };
+                let sub = vk_dev.submit_and_wait(cmd);
+                unsafe { (dfns.free_command_buffers)(dev, vk_dev.command_pool(), 1, &cmd) };
+                sub?;
+
+                let addr_info = VkAccelerationStructureDeviceAddressInfoKHR {
+                    s_type: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR,
+                    p_next: ptr::null(),
+                    acceleration_structure: as_handle,
+                };
+                let device_addr = unsafe { (rt_fns_ref.get_as_device_address)(dev, &addr_info) };
+                blas_holders.push(BlasGpuHolder {
+                    as_handle,
+                    as_buf,
+                    as_mem,
+                    vb_up,
+                    vb_up_mem,
+                    vb_gpu,
+                    vb_gpu_mem,
+                    scratch_buf,
+                    scratch_mem,
+                    device_addr,
+                });
+            }
+
+            // 2. Allocate 10-Instance TLAS buffers (rebuilt in-place per frame)
+            let inst_count_u32 = scene.instances.len() as u32;
+            let inst_bytes_len =
+                (scene.instances.len() * size_of::<VkAccelerationStructureInstanceKHR>()) as u64;
+            (inst_up, inst_up_mem) = vk_dev.create_buffer_with_memory(
+                inst_bytes_len,
                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
             )?;
-            let (vb_gpu, vb_gpu_mem, vb_addr) = unsafe {
+            (inst_gpu, inst_gpu_mem, inst_addr) = unsafe {
                 create_bda_buf(
                     vk_dev,
-                    &rt_fns,
-                    vb_sz,
+                    rt_fns_ref,
+                    inst_bytes_len,
                     VK_BUFFER_USAGE_TRANSFER_DST_BIT
                         | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                 )?
             };
-            unsafe { upload_host_slice(vk_dev, vb_up_mem, &vb_bytes)? };
-
-            let cmd = vk_dev.alloc_and_begin_cmd()?;
-            unsafe {
-                (dfns.cmd_copy_buffer)(cmd, vb_up, vb_gpu, 1, &[0, 0, vb_sz]);
-                let b = VkBufferMemoryBarrier {
-                    s_type: VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-                    p_next: ptr::null(),
-                    src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
-                    dst_access_mask: VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR,
-                    src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                    dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                    buffer: vb_gpu,
-                    offset: 0,
-                    size: VK_WHOLE_SIZE,
-                };
-                (dfns.cmd_pipeline_barrier)(
-                    cmd,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-                    0,
-                    0,
-                    ptr::null(),
-                    1,
-                    &b,
-                    0,
-                    ptr::null(),
-                );
-            }
-            let sub = vk_dev.submit_and_wait(cmd);
-            unsafe { (dfns.free_command_buffers)(dev, vk_dev.command_pool(), 1, &cmd) };
-            sub?;
-
-            let tri_count = mesh.tri_normals.len() as u32;
-            let tri_geom = VkAccelerationStructureGeometryKHR {
+            let tlas_geom = VkAccelerationStructureGeometryKHR {
                 s_type: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
                 p_next: ptr::null(),
-                geometry_type: VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+                geometry_type: VK_GEOMETRY_TYPE_INSTANCES_KHR,
                 geometry: VkAccelerationStructureGeometryDataKHR {
-                    triangles: VkAccelerationStructureGeometryTrianglesDataKHR {
+                    instances: VkAccelerationStructureGeometryInstancesDataKHR {
                         s_type:
-                            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR,
+                            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR,
                         p_next: ptr::null(),
-                        vertex_format: VK_FORMAT_R32G32B32_SFLOAT,
-                        vertex_data: vb_addr,
-                        vertex_stride: 12,
-                        max_vertex: (mesh.positions.len() as u32).saturating_sub(1),
-                        index_type: VK_INDEX_TYPE_NONE_KHR,
-                        index_data: 0,
-                        transform_data: 0,
+                        array_of_pointers: 0,
+                        data: inst_addr,
                     },
                 },
                 flags: VK_GEOMETRY_OPAQUE_BIT_KHR,
             };
-            let mut build_info = VkAccelerationStructureBuildGeometryInfoKHR {
+            let tlas_build_info = VkAccelerationStructureBuildGeometryInfoKHR {
                 s_type: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
                 p_next: ptr::null(),
-                ty: VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+                ty: VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
                 flags: VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
                 mode: VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
                 src_acceleration_structure: VK_NULL_HANDLE,
                 dst_acceleration_structure: VK_NULL_HANDLE,
                 geometry_count: 1,
-                p_geometries: &tri_geom,
+                p_geometries: &tlas_geom,
                 pp_geometries: ptr::null(),
                 scratch_data: 0,
             };
-            let mut sizes: VkAccelerationStructureBuildSizesInfoKHR = unsafe { zeroed() };
-            sizes.s_type = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
+            let mut tlas_sizes: VkAccelerationStructureBuildSizesInfoKHR = unsafe { zeroed() };
+            tlas_sizes.s_type = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
             unsafe {
-                (rt_fns.get_as_build_sizes)(
+                (rt_fns_ref.get_as_build_sizes)(
                     dev,
                     VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
-                    &build_info,
-                    &tri_count,
-                    &mut sizes,
+                    &tlas_build_info,
+                    &inst_count_u32,
+                    &mut tlas_sizes,
                 );
             }
-
-            let (as_buf, as_mem, _) = unsafe {
+            (tlas_buf, tlas_mem, _) = unsafe {
                 create_bda_buf(
                     vk_dev,
-                    &rt_fns,
-                    sizes.acceleration_structure_size,
+                    rt_fns_ref,
+                    tlas_sizes.acceleration_structure_size,
                     VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR,
                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                 )?
             };
-            let (scratch_buf, scratch_mem, scratch_addr) = unsafe {
+            let tlas_scratch_addr;
+            (tlas_scratch_buf, tlas_scratch_mem, tlas_scratch_addr) = unsafe {
                 create_bda_buf(
                     vk_dev,
-                    &rt_fns,
-                    sizes.build_scratch_size + 256,
+                    rt_fns_ref,
+                    tlas_sizes.build_scratch_size + 256,
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                 )?
             };
-            let scratch_aligned = (scratch_addr + 255) & !255;
-
-            let as_ci = VkAccelerationStructureCreateInfoKHR {
+            tlas_scratch_aligned = (tlas_scratch_addr + 255) & !255;
+            let tlas_ci = VkAccelerationStructureCreateInfoKHR {
                 s_type: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
                 p_next: ptr::null(),
                 create_flags: 0,
-                buffer: as_buf,
+                buffer: tlas_buf,
                 offset: 0,
-                size: sizes.acceleration_structure_size,
-                ty: VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+                size: tlas_sizes.acceleration_structure_size,
+                ty: VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
                 device_address: 0,
             };
-            let mut as_handle = VK_NULL_HANDLE;
-            let res = unsafe { (rt_fns.create_as)(dev, &as_ci, ptr::null(), &mut as_handle) };
-            if res != VK_SUCCESS {
+            if unsafe { (rt_fns_ref.create_as)(dev, &tlas_ci, ptr::null(), &mut tlas) }
+                != VK_SUCCESS
+            {
                 return Err(AlError::new(
                     ErrorKind::BackendFailure,
                     "rhi::m7_full_stack",
-                    format!("vkCreateAccelerationStructureKHR(BLAS) failed: {res}"),
+                    "vkCreateAccelerationStructureKHR(TLAS) failed",
                 ));
             }
-
-            build_info.dst_acceleration_structure = as_handle;
-            build_info.scratch_data = scratch_aligned;
-            let range = VkAccelerationStructureBuildRangeInfoKHR {
-                primitive_count: tri_count,
-                primitive_offset: 0,
-                first_vertex: 0,
-                transform_offset: 0,
-            };
-            let range_ptr: *const VkAccelerationStructureBuildRangeInfoKHR = &range;
-            let cmd = vk_dev.alloc_and_begin_cmd()?;
-            unsafe { (rt_fns.cmd_build_as)(cmd, 1, &build_info, &range_ptr) };
-            let sub = vk_dev.submit_and_wait(cmd);
-            unsafe { (dfns.free_command_buffers)(dev, vk_dev.command_pool(), 1, &cmd) };
-            sub?;
-
-            let addr_info = VkAccelerationStructureDeviceAddressInfoKHR {
-                s_type: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR,
-                p_next: ptr::null(),
-                acceleration_structure: as_handle,
-            };
-            let device_addr = unsafe { (rt_fns.get_as_device_address)(dev, &addr_info) };
-            blas_holders.push(BlasGpuHolder {
-                as_handle,
-                as_buf,
-                as_mem,
-                vb_up,
-                vb_up_mem,
-                vb_gpu,
-                vb_gpu_mem,
-                scratch_buf,
-                scratch_mem,
-                device_addr,
-            });
-        }
-
-        // 2. Allocate 10-Instance TLAS buffers (rebuilt in-place per frame)
-        let inst_count_u32 = scene.instances.len() as u32;
-        let inst_bytes_len =
-            (scene.instances.len() * size_of::<VkAccelerationStructureInstanceKHR>()) as u64;
-        let (inst_up, inst_up_mem) = vk_dev.create_buffer_with_memory(
-            inst_bytes_len,
-            VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-        )?;
-        let (inst_gpu, inst_gpu_mem, inst_addr) = unsafe {
-            create_bda_buf(
-                vk_dev,
-                &rt_fns,
-                inst_bytes_len,
-                VK_BUFFER_USAGE_TRANSFER_DST_BIT
-                    | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
-                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-            )?
-        };
-        let tlas_geom = VkAccelerationStructureGeometryKHR {
-            s_type: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
-            p_next: ptr::null(),
-            geometry_type: VK_GEOMETRY_TYPE_INSTANCES_KHR,
-            geometry: VkAccelerationStructureGeometryDataKHR {
-                instances: VkAccelerationStructureGeometryInstancesDataKHR {
-                    s_type: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR,
-                    p_next: ptr::null(),
-                    array_of_pointers: 0,
-                    data: inst_addr,
-                },
-            },
-            flags: VK_GEOMETRY_OPAQUE_BIT_KHR,
-        };
-        let tlas_build_info = VkAccelerationStructureBuildGeometryInfoKHR {
-            s_type: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
-            p_next: ptr::null(),
-            ty: VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
-            flags: VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
-            mode: VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
-            src_acceleration_structure: VK_NULL_HANDLE,
-            dst_acceleration_structure: VK_NULL_HANDLE,
-            geometry_count: 1,
-            p_geometries: &tlas_geom,
-            pp_geometries: ptr::null(),
-            scratch_data: 0,
-        };
-        let mut tlas_sizes: VkAccelerationStructureBuildSizesInfoKHR = unsafe { zeroed() };
-        tlas_sizes.s_type = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
-        unsafe {
-            (rt_fns.get_as_build_sizes)(
-                dev,
-                VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
-                &tlas_build_info,
-                &inst_count_u32,
-                &mut tlas_sizes,
-            );
-        }
-        let (tlas_buf, tlas_mem, _) = unsafe {
-            create_bda_buf(
-                vk_dev,
-                &rt_fns,
-                tlas_sizes.acceleration_structure_size,
-                VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR,
-                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-            )?
-        };
-        let (tlas_scratch_buf, tlas_scratch_mem, tlas_scratch_addr) = unsafe {
-            create_bda_buf(
-                vk_dev,
-                &rt_fns,
-                tlas_sizes.build_scratch_size + 256,
-                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-            )?
-        };
-        let tlas_scratch_aligned = (tlas_scratch_addr + 255) & !255;
-        let tlas_ci = VkAccelerationStructureCreateInfoKHR {
-            s_type: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
-            p_next: ptr::null(),
-            create_flags: 0,
-            buffer: tlas_buf,
-            offset: 0,
-            size: tlas_sizes.acceleration_structure_size,
-            ty: VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
-            device_address: 0,
-        };
-        let mut tlas = VK_NULL_HANDLE;
-        if unsafe { (rt_fns.create_as)(dev, &tlas_ci, ptr::null(), &mut tlas) } != VK_SUCCESS {
-            return Err(AlError::new(
-                ErrorKind::BackendFailure,
-                "rhi::m7_full_stack",
-                "vkCreateAccelerationStructureKHR(TLAS) failed",
-            ));
         }
 
         // 3. Pre-allocate all fixed-resolution images (zero image reallocations!)
@@ -3132,8 +3239,8 @@ impl<'a> M7FullStackGpuSession<'a> {
         let img_g_norm = unsafe {
             create_rt_img(
                 vk_dev,
-                M7_FS_WIDTH,
-                M7_FS_HEIGHT,
+                config.width,
+                config.height,
                 VK_FORMAT_R32G32B32A32_SFLOAT,
                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                 VK_IMAGE_ASPECT_COLOR_BIT,
@@ -3142,8 +3249,8 @@ impl<'a> M7FullStackGpuSession<'a> {
         let img_g_wpos = unsafe {
             create_rt_img(
                 vk_dev,
-                M7_FS_WIDTH,
-                M7_FS_HEIGHT,
+                config.width,
+                config.height,
                 VK_FORMAT_R32G32B32A32_SFLOAT,
                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                 VK_IMAGE_ASPECT_COLOR_BIT,
@@ -3152,8 +3259,8 @@ impl<'a> M7FullStackGpuSession<'a> {
         let img_g_vel = unsafe {
             create_rt_img(
                 vk_dev,
-                M7_FS_WIDTH,
-                M7_FS_HEIGHT,
+                config.width,
+                config.height,
                 VK_FORMAT_R16G16_SFLOAT,
                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                 VK_IMAGE_ASPECT_COLOR_BIT,
@@ -3162,8 +3269,8 @@ impl<'a> M7FullStackGpuSession<'a> {
         let img_g_depth = unsafe {
             create_rt_img(
                 vk_dev,
-                M7_FS_WIDTH,
-                M7_FS_HEIGHT,
+                config.width,
+                config.height,
                 VK_FORMAT_D32_SFLOAT,
                 VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
                 VK_IMAGE_ASPECT_DEPTH_BIT,
@@ -3172,8 +3279,8 @@ impl<'a> M7FullStackGpuSession<'a> {
         let img_hdr_lit = unsafe {
             create_rt_img(
                 vk_dev,
-                M7_FS_WIDTH,
-                M7_FS_HEIGHT,
+                config.width,
+                config.height,
                 VK_FORMAT_R16G16B16A16_SFLOAT,
                 VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                 VK_IMAGE_ASPECT_COLOR_BIT,
@@ -3183,8 +3290,8 @@ impl<'a> M7FullStackGpuSession<'a> {
             unsafe {
                 create_rt_img(
                     vk_dev,
-                    M7_FS_WIDTH,
-                    M7_FS_HEIGHT,
+                    config.width,
+                    config.height,
                     VK_FORMAT_R16G16B16A16_SFLOAT,
                     VK_IMAGE_USAGE_STORAGE_BIT
                         | VK_IMAGE_USAGE_SAMPLED_BIT
@@ -3195,8 +3302,8 @@ impl<'a> M7FullStackGpuSession<'a> {
             unsafe {
                 create_rt_img(
                     vk_dev,
-                    M7_FS_WIDTH,
-                    M7_FS_HEIGHT,
+                    config.width,
+                    config.height,
                     VK_FORMAT_R16G16B16A16_SFLOAT,
                     VK_IMAGE_USAGE_STORAGE_BIT
                         | VK_IMAGE_USAGE_SAMPLED_BIT
@@ -3208,8 +3315,8 @@ impl<'a> M7FullStackGpuSession<'a> {
         let img_out_ldr = unsafe {
             create_rt_img(
                 vk_dev,
-                M7_FS_WIDTH,
-                M7_FS_HEIGHT,
+                config.width,
+                config.height,
                 VK_FORMAT_R8G8B8A8_UNORM,
                 VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                 VK_IMAGE_ASPECT_COLOR_BIT,
@@ -3346,9 +3453,18 @@ impl<'a> M7FullStackGpuSession<'a> {
         let sh_vs_mod = unsafe { create_shader_mod(vk_dev, &build_m7_fs_shadow_vert_spv())? };
         let gb_vs_mod = unsafe { create_shader_mod(vk_dev, &build_m7_fs_gbuffer_vert_spv())? };
         let gb_fs_mod = unsafe { create_shader_mod(vk_dev, &build_m7_fs_gbuffer_frag_spv())? };
-        let rt_cs_mod =
-            unsafe { create_shader_mod(vk_dev, &build_m7_fs_hybrid_rt_vol_comp_spv())? };
-        let taa_cs_mod = unsafe { create_shader_mod(vk_dev, &build_m7_fs_taa_aces_comp_spv())? };
+        let rt_cs_mod = unsafe {
+            create_shader_mod(
+                vk_dev,
+                &build_m7_fs_lighting_vol_comp_spv(config.rt_enabled),
+            )?
+        };
+        let taa_cs_mod = unsafe {
+            create_shader_mod(
+                vk_dev,
+                &build_m7_fs_taa_aces_comp_spv_for_size(config.width, config.height),
+            )?
+        };
 
         let make_dsl =
             |bindings: &[VkDescriptorSetLayoutBinding]| -> Result<VkDescriptorSetLayout, AlError> {
@@ -3408,21 +3524,23 @@ impl<'a> M7FullStackGpuSession<'a> {
             stage_flags: VK_SHADER_STAGE_VERTEX_BIT,
             p_immutable_samplers: ptr::null(),
         }])?;
-        let rt_dsl = make_dsl(&[
-            VkDescriptorSetLayoutBinding {
-                binding: 0,
-                descriptor_type: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                descriptor_count: 1,
-                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
-                p_immutable_samplers: ptr::null(),
-            },
-            VkDescriptorSetLayoutBinding {
+        let mut rt_bindings = vec![VkDescriptorSetLayoutBinding {
+            binding: 0,
+            descriptor_type: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            descriptor_count: 1,
+            stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+            p_immutable_samplers: ptr::null(),
+        }];
+        if config.rt_enabled {
+            rt_bindings.push(VkDescriptorSetLayoutBinding {
                 binding: 1,
                 descriptor_type: VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
                 descriptor_count: 1,
                 stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
                 p_immutable_samplers: ptr::null(),
-            },
+            });
+        }
+        rt_bindings.extend([
             VkDescriptorSetLayoutBinding {
                 binding: 2,
                 descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
@@ -3479,7 +3597,8 @@ impl<'a> M7FullStackGpuSession<'a> {
                 stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
                 p_immutable_samplers: ptr::null(),
             },
-        ])?;
+        ]);
+        let rt_dsl = make_dsl(&rt_bindings)?;
         let taa_dsl = make_dsl(&[
             VkDescriptorSetLayoutBinding {
                 binding: 0,
@@ -3537,14 +3656,10 @@ impl<'a> M7FullStackGpuSession<'a> {
         let rt_pl = make_pl(rt_dsl)?;
         let taa_pl = make_pl(taa_dsl)?;
 
-        let pool_sizes = [
+        let mut pool_sizes = vec![
             VkDescriptorPoolSize {
                 ty: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
                 descriptor_count: 8,
-            },
-            VkDescriptorPoolSize {
-                ty: VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
-                descriptor_count: 2,
             },
             VkDescriptorPoolSize {
                 ty: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
@@ -3563,6 +3678,12 @@ impl<'a> M7FullStackGpuSession<'a> {
                 descriptor_count: 8,
             },
         ];
+        if config.rt_enabled {
+            pool_sizes.push(VkDescriptorPoolSize {
+                ty: VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+                descriptor_count: 2,
+            });
+        }
         let dp_ci = VkDescriptorPoolCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
             p_next: ptr::null(),
@@ -3725,22 +3846,10 @@ impl<'a> M7FullStackGpuSession<'a> {
             p_buffer_info: ptr::null(),
             p_texel_buffer_view: ptr::null(),
         };
-        let writes = [
+        let mut writes = vec![
             w_buf(sh_set, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &ubo_bi),
             w_buf(gb_set, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &ubo_bi),
             w_buf(rt_set, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &ubo_bi),
-            VkWriteDescriptorSet {
-                s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                p_next: (&raw const tlas_w).cast(),
-                dst_set: rt_set,
-                dst_binding: 1,
-                dst_array_element: 0,
-                descriptor_count: 1,
-                descriptor_type: VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
-                p_image_info: ptr::null(),
-                p_buffer_info: ptr::null(),
-                p_texel_buffer_view: ptr::null(),
-            },
             w_img(rt_set, 2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ni_ii),
             w_img(rt_set, 3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &wp_ii),
             w_img(rt_set, 4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &sh_ii),
@@ -3786,6 +3895,20 @@ impl<'a> M7FullStackGpuSession<'a> {
             w_img(taa_sets[1], 5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ldr_rw_ii),
             w_buf(taa_sets[1], 6, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &ubo_bi),
         ];
+        if config.rt_enabled {
+            writes.push(VkWriteDescriptorSet {
+                s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                p_next: (&raw const tlas_w).cast(),
+                dst_set: rt_set,
+                dst_binding: 1,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+                p_image_info: ptr::null(),
+                p_buffer_info: ptr::null(),
+                p_texel_buffer_view: ptr::null(),
+            });
+        }
         unsafe {
             (gfns.update_descriptor_sets)(
                 dev,
@@ -4138,8 +4261,8 @@ impl<'a> M7FullStackGpuSession<'a> {
         sub?;
 
         let drs = DynamicResolutionController::new(DrsConfig {
-            backing_width: M7_FS_WIDTH,
-            backing_height: M7_FS_HEIGHT,
+            backing_width: config.width,
+            backing_height: config.height,
             min_scale: 0.50,
             max_scale: 1.00,
             target_frame_time_ms: 16.666_668,
@@ -4168,12 +4291,13 @@ impl<'a> M7FullStackGpuSession<'a> {
             [0.0, 1.85, 4.8],
             [0.0, 1.0, -0.5],
             48.0,
-            (M7_FS_WIDTH as f32) / (M7_FS_HEIGHT as f32),
+            (config.width as f32) / (config.height as f32),
             0.2,
             40.0,
         );
 
         Ok(Self {
+            config,
             vk_dev,
             allocator,
             rt_fns,
@@ -4258,7 +4382,7 @@ impl<'a> M7FullStackGpuSession<'a> {
             prev_vp: init_vp,
             sun_dir,
             light_vp,
-            gpu_times_us: Vec::with_capacity(M7_FS_FRAME_COUNT),
+            gpu_times_us: Vec::with_capacity(config.total_frames),
             frames_rendered: 0,
             last_stats: [0; 4],
             gpu_placed_handle,
@@ -4278,17 +4402,21 @@ impl<'a> M7FullStackGpuSession<'a> {
         let gpu_t0 = Instant::now();
 
         // 1. Non-blocking AsyncShaderCompilerPool poll (0 draw-thread stalls)
-        let mut ready_now = 0u64;
-        for key in &self.shader_keys {
-            if let Some(res) = self.shader_pool.poll_ready(key) {
-                let _ = res?;
-                ready_now += 1;
+        if let Some(ref pool) = self.shader_pool {
+            let mut ready_now = 0u64;
+            for key in &self.shader_keys {
+                if let Some(res) = pool.poll_ready(key) {
+                    let _ = res?;
+                    ready_now += 1;
+                }
             }
+            self.shader_ready_count = ready_now;
         }
-        self.shader_ready_count = ready_now;
 
-        // 2. Closed-loop DRS step (exercises 100% -> <=70% -> 100% with 0 image reallocations)
-        let simulated_gpu_load_ms = if (30..65).contains(&frame_idx) {
+        // 2. Closed-loop DRS step (exercises 100% -> <=70% -> 100% when modulation enabled)
+        let simulated_gpu_load_ms = if !self.config.enable_drs_modulation {
+            8.0
+        } else if (30..65).contains(&frame_idx) {
             21.0
         } else if (65..80).contains(&frame_idx) {
             13.5
@@ -4312,18 +4440,26 @@ impl<'a> M7FullStackGpuSession<'a> {
         }
 
         let mut inst_gpu_frame = self.scene.instance_gpu.clone();
-        let mut vk_instances = Vec::with_capacity(self.scene.instances.len());
+        let mut vk_instances = if self.config.rt_enabled {
+            Vec::with_capacity(self.scene.instances.len())
+        } else {
+            Vec::new()
+        };
         for (idx, base) in self.scene.instances.iter().enumerate() {
             let (xf, nm) = &xforms[idx];
             inst_gpu_frame[idx].nmat_r0_tri_base[0..3].copy_from_slice(&nm[0]);
             inst_gpu_frame[idx].nmat_r1_emissive[0..3].copy_from_slice(&nm[1]);
             inst_gpu_frame[idx].nmat_r2_metal[0..3].copy_from_slice(&nm[2]);
-            vk_instances.push(VkAccelerationStructureInstanceKHR {
-                transform: *xf,
-                instance_custom_index_and_mask: (0xFFu32 << 24) | (base.custom_index & 0x00FF_FFFF),
-                sbt_offset_and_flags: 0,
-                acceleration_structure_reference: self.blas_holders[base.blas_index].device_addr,
-            });
+            if self.config.rt_enabled {
+                vk_instances.push(VkAccelerationStructureInstanceKHR {
+                    transform: *xf,
+                    instance_custom_index_and_mask: (0xFFu32 << 24)
+                        | (base.custom_index & 0x00FF_FFFF),
+                    sbt_offset_and_flags: 0,
+                    acceleration_structure_reference: self.blas_holders[base.blas_index]
+                        .device_addr,
+                });
+            }
         }
         unsafe {
             ptr::copy_nonoverlapping(
@@ -4331,11 +4467,13 @@ impl<'a> M7FullStackGpuSession<'a> {
                 self.inst_ssbo_mapped,
                 std::mem::size_of_val(inst_gpu_frame.as_slice()),
             );
-            upload_host_slice(self.vk_dev, self.inst_up_mem, &vk_instances)?;
+            if self.config.rt_enabled {
+                upload_host_slice(self.vk_dev, self.inst_up_mem, &vk_instances)?;
+            }
         }
 
         // 4. Camera VP + Halton(2,3) sub-pixel jitter
-        let aspect = (M7_FS_WIDTH as f32) / (M7_FS_HEIGHT as f32);
+        let aspect = (self.config.width as f32) / (self.config.height as f32);
         let (base_vp, _) =
             build_camera_vp([0.0, 1.85, 4.8], [0.0, 1.0, -0.5], 48.0, aspect, 0.2, 40.0);
         let hx = halton_seq(frame_idx + 1, 2) - 0.5;
@@ -4357,12 +4495,12 @@ impl<'a> M7FullStackGpuSession<'a> {
             inv_vp,
             prev_vp: self.prev_vp,
             light_vp: self.light_vp,
-            cam_pos_w: [0.0, 1.85, 4.8, M7_FS_WIDTH as f32],
+            cam_pos_w: [0.0, 1.85, 4.8, self.config.width as f32],
             sun_dir_h: [
                 self.sun_dir[0],
                 self.sun_dir[1],
                 self.sun_dir[2],
-                M7_FS_HEIGHT as f32,
+                self.config.height as f32,
             ],
             drs_uv: [
                 vp.uv_scale[0],
@@ -4385,70 +4523,78 @@ impl<'a> M7FullStackGpuSession<'a> {
         let cmd = self.vk_dev.alloc_and_begin_cmd()?;
 
         unsafe {
-            // Upload TLAS instances & zero stats
-            (dfns.cmd_copy_buffer)(cmd, self.inst_up, self.inst_gpu, 1, &[0, 0, inst_bytes_len]);
+            // Upload TLAS instances (when RT enabled) & zero stats
             (dfns.cmd_copy_buffer)(cmd, self.stats_zero_up, self.stats_buf, 1, &[0, 0, 16]);
-            let inst_bar = VkBufferMemoryBarrier {
-                s_type: VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-                p_next: ptr::null(),
-                src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
-                dst_access_mask: VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR,
-                src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                buffer: self.inst_gpu,
-                offset: 0,
-                size: VK_WHOLE_SIZE,
-            };
-            (dfns.cmd_pipeline_barrier)(
-                cmd,
-                VK_PIPELINE_STAGE_TRANSFER_BIT,
-                VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-                0,
-                0,
-                ptr::null(),
-                1,
-                &inst_bar,
-                0,
-                ptr::null(),
-            );
+            if let Some(ref rt_fns_ref) = self.rt_fns {
+                (dfns.cmd_copy_buffer)(
+                    cmd,
+                    self.inst_up,
+                    self.inst_gpu,
+                    1,
+                    &[0, 0, inst_bytes_len],
+                );
+                let inst_bar = VkBufferMemoryBarrier {
+                    s_type: VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                    p_next: ptr::null(),
+                    src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                    dst_access_mask: VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR,
+                    src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                    dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                    buffer: self.inst_gpu,
+                    offset: 0,
+                    size: VK_WHOLE_SIZE,
+                };
+                (dfns.cmd_pipeline_barrier)(
+                    cmd,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                    0,
+                    0,
+                    ptr::null(),
+                    1,
+                    &inst_bar,
+                    0,
+                    ptr::null(),
+                );
 
-            // Rebuild TLAS
-            let tlas_geom = VkAccelerationStructureGeometryKHR {
-                s_type: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
-                p_next: ptr::null(),
-                geometry_type: VK_GEOMETRY_TYPE_INSTANCES_KHR,
-                geometry: VkAccelerationStructureGeometryDataKHR {
-                    instances: VkAccelerationStructureGeometryInstancesDataKHR {
-                        s_type:
-                            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR,
-                        p_next: ptr::null(),
-                        array_of_pointers: 0,
-                        data: self.inst_addr,
+                // Rebuild TLAS
+                let tlas_geom = VkAccelerationStructureGeometryKHR {
+                    s_type: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+                    p_next: ptr::null(),
+                    geometry_type: VK_GEOMETRY_TYPE_INSTANCES_KHR,
+                    geometry: VkAccelerationStructureGeometryDataKHR {
+                        instances: VkAccelerationStructureGeometryInstancesDataKHR {
+                            s_type:
+                                VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR,
+                            p_next: ptr::null(),
+                            array_of_pointers: 0,
+                            data: self.inst_addr,
+                        },
                     },
-                },
-                flags: VK_GEOMETRY_OPAQUE_BIT_KHR,
-            };
-            let tlas_bi = VkAccelerationStructureBuildGeometryInfoKHR {
-                s_type: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
-                p_next: ptr::null(),
-                ty: VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
-                flags: VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
-                mode: VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
-                src_acceleration_structure: VK_NULL_HANDLE,
-                dst_acceleration_structure: self.tlas,
-                geometry_count: 1,
-                p_geometries: &tlas_geom,
-                pp_geometries: ptr::null(),
-                scratch_data: self.tlas_scratch_aligned,
-            };
-            let tlas_range = VkAccelerationStructureBuildRangeInfoKHR {
-                primitive_count: vk_instances.len() as u32,
-                primitive_offset: 0,
-                first_vertex: 0,
-                transform_offset: 0,
-            };
-            let tlas_range_ptr: *const VkAccelerationStructureBuildRangeInfoKHR = &tlas_range;
-            (self.rt_fns.cmd_build_as)(cmd, 1, &tlas_bi, &tlas_range_ptr);
+                    flags: VK_GEOMETRY_OPAQUE_BIT_KHR,
+                };
+                let tlas_bi = VkAccelerationStructureBuildGeometryInfoKHR {
+                    s_type: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+                    p_next: ptr::null(),
+                    ty: VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+                    flags: VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
+                    mode: VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+                    src_acceleration_structure: VK_NULL_HANDLE,
+                    dst_acceleration_structure: self.tlas,
+                    geometry_count: 1,
+                    p_geometries: &tlas_geom,
+                    pp_geometries: ptr::null(),
+                    scratch_data: self.tlas_scratch_aligned,
+                };
+                let tlas_range = VkAccelerationStructureBuildRangeInfoKHR {
+                    primitive_count: vk_instances.len() as u32,
+                    primitive_offset: 0,
+                    first_vertex: 0,
+                    transform_offset: 0,
+                };
+                let tlas_range_ptr: *const VkAccelerationStructureBuildRangeInfoKHR = &tlas_range;
+                (rt_fns_ref.cmd_build_as)(cmd, 1, &tlas_bi, &tlas_range_ptr);
+            }
 
             // Transition Shadow & G-Buffer targets
             emit_img_barrier(
@@ -4776,7 +4922,12 @@ impl<'a> M7FullStackGpuSession<'a> {
                 0,
                 ptr::null(),
             );
-            (self.gfns.cmd_dispatch)(cmd, M7_FS_WIDTH.div_ceil(16), M7_FS_HEIGHT.div_ceil(16), 1);
+            (self.gfns.cmd_dispatch)(
+                cmd,
+                self.config.width.div_ceil(16),
+                self.config.height.div_ceil(16),
+                1,
+            );
 
             // Transition TAA_hist[curr] -> SHADER_READ_ONLY for next frame
             emit_img_barrier(
@@ -4819,7 +4970,7 @@ impl<'a> M7FullStackGpuSession<'a> {
             );
             (dfns.cmd_copy_buffer)(cmd, self.stats_buf, self.stats_rb, 1, &[0, 0, 16]);
 
-            if frame_idx + 1 == M7_FS_FRAME_COUNT {
+            if self.config.readback_final_frame && frame_idx + 1 == self.config.total_frames {
                 emit_img_barrier(
                     self.vk_dev,
                     &self.gfns,
@@ -4844,7 +4995,7 @@ impl<'a> M7FullStackGpuSession<'a> {
                         layer_count: 1,
                     },
                     image_offset: [0, 0, 0],
-                    image_extent: [M7_FS_WIDTH, M7_FS_HEIGHT, 1],
+                    image_extent: [self.config.width, self.config.height, 1],
                 };
                 (dfns.cmd_copy_image_to_buffer)(
                     cmd,
@@ -4893,7 +5044,7 @@ impl<'a> M7FullStackGpuSession<'a> {
         self.last_stats = [stats_vec[0], stats_vec[1], stats_vec[2], stats_vec[3]];
 
         // Sample live VK_EXT_memory_budget into MemoryGrowthWatchdog every 10 frames
-        if frame_idx % 10 == 0 || frame_idx + 1 == M7_FS_FRAME_COUNT {
+        if frame_idx % 10 == 0 || frame_idx + 1 == self.config.total_frames {
             if let Ok(budget) = self.vk_dev.query_memory_budget() {
                 let sample = MemorySample {
                     timestamp_ms: elapsed_ms_since_start,
@@ -4918,23 +5069,31 @@ impl<'a> M7FullStackGpuSession<'a> {
         })
     }
 
-    /// Finalizes the 120-frame session, reads back the final `1280x720` RGBA8 frame,
+    /// Finalizes the session, reads back the final `width x height` RGBA8 frame (if enabled),
     /// verifies visual health, shader pool & watchdog status, and frees all GPU resources.
     pub fn finish(
         mut self,
         recorder: Option<&FlightRecorder>,
     ) -> Result<M7FullStackGpuReport, AlError> {
-        self.shader_pool.wait_all();
-        let pool_stats = self.shader_pool.stats();
+        let (pool_compiled, cache_hits) =
+            if let (Some(ref pool), Some(ref cache)) = (&self.shader_pool, &self.shader_cache) {
+                pool.wait_all();
+                (pool.stats().completed_ok, cache.stats().cache_hits)
+            } else {
+                (0, 0)
+            };
 
-        let fb_len = (M7_FS_WIDTH as usize) * (M7_FS_HEIGHT as usize) * 4;
-        let final_fb_rgba8: Vec<u8> =
-            unsafe { readback_host_vec(self.vk_dev, self.out_rb_mem, fb_len)? };
+        let pixel_count = (self.config.width as usize) * (self.config.height as usize);
+        let fb_len = pixel_count * 4;
+        let final_fb_rgba8: Vec<u8> = if self.config.readback_final_frame {
+            unsafe { readback_host_vec(self.vk_dev, self.out_rb_mem, fb_len)? }
+        } else {
+            Vec::new()
+        };
 
         let mut non_zero_pixels = 0usize;
         let mut sum_luma = 0.0f64;
         let mut sum_luma2 = 0.0f64;
-        let pixel_count = (M7_FS_WIDTH as usize) * (M7_FS_HEIGHT as usize);
         for px in final_fb_rgba8.chunks_exact(4) {
             if px[0] > 0 || px[1] > 0 || px[2] > 0 {
                 non_zero_pixels += 1;
@@ -4945,8 +5104,16 @@ impl<'a> M7FullStackGpuSession<'a> {
             sum_luma += luma;
             sum_luma2 += luma * luma;
         }
-        let luma_mean = sum_luma / (pixel_count as f64);
-        let luma_var = (sum_luma2 / (pixel_count as f64)) - luma_mean * luma_mean;
+        let luma_mean = if final_fb_rgba8.is_empty() {
+            0.0
+        } else {
+            sum_luma / (pixel_count as f64)
+        };
+        let luma_var = if final_fb_rgba8.is_empty() {
+            0.0
+        } else {
+            (sum_luma2 / (pixel_count as f64)) - luma_mean * luma_mean
+        };
         let luma_stddev = luma_var.max(0.0).sqrt();
 
         let mut sorted = self.gpu_times_us.clone();
@@ -4996,8 +5163,8 @@ impl<'a> M7FullStackGpuSession<'a> {
                 None,
                 format!(
                     "M7 Full-Stack {}x{} x{} frames | DRS [{:.2}..{:.2}]->1.00 (0 realloc) | RT refl={} arch={} | shadow_px={} vol_px={} | Watchdog={} ({:+.4} MiB/min)",
-                    M7_FS_WIDTH,
-                    M7_FS_HEIGHT,
+                    self.config.width,
+                    self.config.height,
                     self.frames_rendered,
                     self.drs_min_scale,
                     self.drs_max_scale,
@@ -5015,14 +5182,23 @@ impl<'a> M7FullStackGpuSession<'a> {
         let _ = self
             .allocator
             .release_placed(self.gpu_placed_handle.id, 1, recorder);
+        let frame_gpu_times_us = self.gpu_times_us.clone();
         self.cleanup_vk();
 
         Ok(M7FullStackGpuReport {
-            width: M7_FS_WIDTH,
-            height: M7_FS_HEIGHT,
+            width: self.config.width,
+            height: self.config.height,
             frames_rendered: self.frames_rendered,
-            blas_count: self.scene.blas_meshes.len(),
-            tlas_instance_count: self.scene.instances.len(),
+            blas_count: if self.config.rt_enabled {
+                self.scene.blas_meshes.len()
+            } else {
+                0
+            },
+            tlas_instance_count: if self.config.rt_enabled {
+                self.scene.instances.len()
+            } else {
+                0
+            },
             shadow_map_size: M7_FS_SHADOW_SIZE,
             drs_min_scale: self.drs_min_scale,
             drs_max_scale: self.drs_max_scale,
@@ -5032,8 +5208,8 @@ impl<'a> M7FullStackGpuSession<'a> {
             rt_reflection_hits_last_frame: self.last_stats[1],
             offscreen_arch_rt_hits_last_frame: self.last_stats[2],
             volumetric_shaft_pixels_last_frame: self.last_stats[3],
-            shader_pool_shaders_compiled: pool_stats.completed_ok,
-            shader_pool_cache_hits: self.shader_cache.stats().cache_hits,
+            shader_pool_shaders_compiled: pool_compiled,
+            shader_pool_cache_hits: cache_hits,
             shader_pool_draw_stalls: self.shader_pool_stalls,
             watchdog_verdict: wd.verdict,
             watchdog_steady_ols_mib_per_min: wd.slope_mib_per_min,
@@ -5041,6 +5217,7 @@ impl<'a> M7FullStackGpuSession<'a> {
             gpu_frame_p50_us: pct(0.50),
             gpu_frame_p95_us: pct(0.95),
             gpu_frame_p99_us: pct(0.99),
+            frame_gpu_times_us,
             non_zero_pixels,
             luma_mean,
             luma_stddev,
@@ -5134,29 +5311,33 @@ impl<'a> M7FullStackGpuSession<'a> {
                     (dfns.free_memory)(dev, m, ptr::null());
                 }
             }
-            if self.tlas != VK_NULL_HANDLE {
-                (self.rt_fns.destroy_as)(dev, self.tlas, ptr::null());
-            }
-            for bh in &self.blas_holders {
-                if bh.as_handle != VK_NULL_HANDLE {
-                    (self.rt_fns.destroy_as)(dev, bh.as_handle, ptr::null());
+            if let Some(ref rt_fns_ref) = self.rt_fns {
+                if self.tlas != VK_NULL_HANDLE {
+                    (rt_fns_ref.destroy_as)(dev, self.tlas, ptr::null());
                 }
-                for (b, m) in [
-                    (bh.as_buf, bh.as_mem),
-                    (bh.vb_up, bh.vb_up_mem),
-                    (bh.vb_gpu, bh.vb_gpu_mem),
-                    (bh.scratch_buf, bh.scratch_mem),
-                ] {
-                    if b != VK_NULL_HANDLE {
-                        (dfns.destroy_buffer)(dev, b, ptr::null());
+                for bh in &self.blas_holders {
+                    if bh.as_handle != VK_NULL_HANDLE {
+                        (rt_fns_ref.destroy_as)(dev, bh.as_handle, ptr::null());
                     }
-                    if m != VK_NULL_HANDLE {
-                        (dfns.free_memory)(dev, m, ptr::null());
+                    for (b, m) in [
+                        (bh.as_buf, bh.as_mem),
+                        (bh.vb_up, bh.vb_up_mem),
+                        (bh.vb_gpu, bh.vb_gpu_mem),
+                        (bh.scratch_buf, bh.scratch_mem),
+                    ] {
+                        if b != VK_NULL_HANDLE {
+                            (dfns.destroy_buffer)(dev, b, ptr::null());
+                        }
+                        if m != VK_NULL_HANDLE {
+                            (dfns.free_memory)(dev, m, ptr::null());
+                        }
                     }
                 }
             }
         }
-        let _ = fs::remove_dir_all(&self.cache_temp_dir);
+        if let Some(ref dir) = self.cache_temp_dir {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 }
 
