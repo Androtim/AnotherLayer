@@ -465,13 +465,50 @@ impl AsyncIoManager {
         Ok(req_id)
     }
 
-    /// Dequeues a completed packet from `port` (`GetQueuedCompletionStatus` shim).
+    /// Dequeues a single completed packet from `port` (`GetQueuedCompletionStatus` shim).
     pub fn get_queued_completion_status(
         &self,
         port: IoCompletionPortHandle,
         timeout_ms: u32,
         recorder: &FlightRecorder,
     ) -> Result<Option<QueuedCompletionStatus>, AlError> {
+        Ok(self
+            .dequeue_completion_packets(port, 1, timeout_ms, "GetQueuedCompletionStatus", recorder)?
+            .into_iter()
+            .next())
+    }
+
+    /// Batch-dequeues up to `max_entries` completed packets from `port` (`GetQueuedCompletionStatusEx` shim).
+    pub fn get_queued_completion_status_ex(
+        &self,
+        port: IoCompletionPortHandle,
+        max_entries: usize,
+        timeout_ms: u32,
+        recorder: &FlightRecorder,
+    ) -> Result<Vec<QueuedCompletionStatus>, AlError> {
+        if max_entries == 0 {
+            return Err(AlError::invalid_input(
+                "hle::async_io",
+                "GetQueuedCompletionStatusEx requires max_entries >= 1",
+            ));
+        }
+        self.dequeue_completion_packets(
+            port,
+            max_entries,
+            timeout_ms,
+            "GetQueuedCompletionStatusEx",
+            recorder,
+        )
+    }
+
+    fn dequeue_completion_packets(
+        &self,
+        port: IoCompletionPortHandle,
+        max_entries: usize,
+        timeout_ms: u32,
+        api_name: &str,
+        recorder: &FlightRecorder,
+    ) -> Result<Vec<QueuedCompletionStatus>, AlError> {
         let port_state = self.lookup_port(port)?;
         let deadline = if timeout_ms == INFINITE {
             None
@@ -485,14 +522,12 @@ impl AsyncIoManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         loop {
-            if let Some(pkt) = guard.queue.pop_front() {
+            if !guard.queue.is_empty() {
+                let take = guard.queue.len().min(max_entries);
+                let out: Vec<QueuedCompletionStatus> = guard.queue.drain(..take).collect();
                 drop(guard);
-                recorder.record_hle_call(
-                    "KERNEL32.dll",
-                    "GetQueuedCompletionStatus",
-                    HleCallDisposition::Handled,
-                );
-                return Ok(Some(pkt));
+                recorder.record_hle_call("KERNEL32.dll", api_name, HleCallDisposition::Handled);
+                return Ok(out);
             }
             if guard.closed {
                 return Err(AlError::invalid_input(
@@ -502,12 +537,8 @@ impl AsyncIoManager {
             }
             if timeout_ms == 0 {
                 drop(guard);
-                recorder.record_hle_call(
-                    "KERNEL32.dll",
-                    "GetQueuedCompletionStatus",
-                    HleCallDisposition::Handled,
-                );
-                return Ok(None);
+                recorder.record_hle_call("KERNEL32.dll", api_name, HleCallDisposition::Handled);
+                return Ok(Vec::new());
             }
             match deadline {
                 None => {
@@ -522,10 +553,10 @@ impl AsyncIoManager {
                         drop(guard);
                         recorder.record_hle_call(
                             "KERNEL32.dll",
-                            "GetQueuedCompletionStatus",
+                            api_name,
                             HleCallDisposition::Handled,
                         );
-                        return Ok(None);
+                        return Ok(Vec::new());
                     }
                     let (g, res) = port_state
                         .cv
@@ -536,10 +567,10 @@ impl AsyncIoManager {
                         drop(guard);
                         recorder.record_hle_call(
                             "KERNEL32.dll",
-                            "GetQueuedCompletionStatus",
+                            api_name,
                             HleCallDisposition::Handled,
                         );
-                        return Ok(None);
+                        return Ok(Vec::new());
                     }
                 }
             }
@@ -1272,6 +1303,91 @@ mod tests {
             .read_file_overlapped(&vfs, VfsHandle(999_999), 0, 16, 0x100, None, &rec)
             .is_err());
 
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn iocp_64_op_vfs_burst_and_multithread_post_dequeue_ex_complete_cleanly() {
+        let sandbox = make_temp_sandbox("iocp_64_ex");
+        let payload: Vec<u8> = (0..4096u32).map(|i| (i & 0xFF) as u8).collect();
+        fs::write(sandbox.join("burst.bin"), &payload).unwrap();
+
+        let next_id = Arc::new(AtomicU64::new(0x5000));
+        let vfs = Arc::new(VfsRouter::new(Arc::clone(&next_id)));
+        vfs.mount_root("T:\\", &sandbox).unwrap();
+        let rec = test_recorder();
+        let threading = Arc::new(ThreadingRuntime::new(Arc::clone(&next_id)));
+        let mgr = Arc::new(AsyncIoManager::new(Arc::clone(&next_id), threading));
+
+        let port = mgr
+            .create_io_completion_port(&vfs, None, None, 0, 4, &rec)
+            .unwrap();
+        let fh = vfs.create_file("T:\\burst.bin", true, &rec).unwrap();
+        mgr.create_io_completion_port(&vfs, Some(fh), Some(port), 0xAB45, 4, &rec)
+            .unwrap();
+
+        let mut req_ids = Vec::with_capacity(64);
+        for i in 0..64u64 {
+            let rid = mgr
+                .read_file_overlapped(&vfs, fh, i * 64, 64, 0x9000 + i * 32, None, &rec)
+                .unwrap();
+            req_ids.push(rid);
+        }
+
+        let mut drained = Vec::new();
+        while drained.len() < 64 {
+            let batch = mgr
+                .get_queued_completion_status_ex(port, 16, 5_000, &rec)
+                .unwrap();
+            assert!(!batch.is_empty(), "IOCP burst batch must make progress");
+            drained.extend(batch);
+        }
+        assert_eq!(drained.len(), 64);
+        for pkt in &drained {
+            assert_eq!(pkt.completion_key, 0xAB45);
+            assert_eq!(pkt.error_code, ERROR_SUCCESS);
+            assert_eq!(pkt.bytes_transferred, 64);
+        }
+        for rid in req_ids {
+            assert!(mgr.release_request(rid));
+        }
+
+        // Concurrent PostQueuedCompletionStatus + GetQueuedCompletionStatusEx across 4 producer threads
+        let mut producers = Vec::new();
+        for t in 0..4u64 {
+            let mgr_c = Arc::clone(&mgr);
+            let rec_c = rec.clone();
+            producers.push(std::thread::spawn(move || {
+                for k in 0..16u64 {
+                    mgr_c
+                        .post_queued_completion_status(
+                            port,
+                            (t * 16 + k) as u32,
+                            0xC000 + t,
+                            0xD000 + k * 8,
+                            &rec_c,
+                        )
+                        .unwrap();
+                }
+            }));
+        }
+        let mut posted = Vec::new();
+        while posted.len() < 64 {
+            let batch = mgr
+                .get_queued_completion_status_ex(port, 8, 5_000, &rec)
+                .unwrap();
+            assert!(!batch.is_empty());
+            posted.extend(batch);
+        }
+        for p in producers {
+            p.join().unwrap();
+        }
+        assert_eq!(posted.len(), 64);
+
+        assert!(vfs.close_handle(fh, &rec));
+        mgr.on_vfs_handle_closed(fh, &rec);
+        assert!(mgr.close_port(port, &rec));
+        assert_eq!(mgr.open_port_count(), 0);
         let _ = fs::remove_dir_all(&sandbox);
     }
 }

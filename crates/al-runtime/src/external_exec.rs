@@ -143,6 +143,9 @@ pub struct ExternalPe64Inspection {
     pub host_forwarded_imports: usize,
     pub hle_stubbed_imports: usize,
     pub unresolved_imports: usize,
+    pub linux_hle_handled_imports: usize,
+    pub linux_unresolved_imports: usize,
+    pub linux_unresolved_symbols: Vec<String>,
     pub per_dll: Vec<ExternalDllAudit>,
 }
 
@@ -201,6 +204,30 @@ impl ExternalPe64Inspection {
             self.hle_stubbed_imports,
             self.unresolved_imports
         );
+        let _ = writeln!(
+            out,
+            "  Linux HLE Import Coverage: handled={}/{} unresolved={}",
+            self.linux_hle_handled_imports, self.total_imports, self.linux_unresolved_imports
+        );
+        if !self.linux_unresolved_symbols.is_empty() {
+            let preview: Vec<&str> = self
+                .linux_unresolved_symbols
+                .iter()
+                .take(12)
+                .map(String::as_str)
+                .collect();
+            let suffix = if self.linux_unresolved_symbols.len() > 12 {
+                " ..."
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "    Linux unresolved sample: {}{}",
+                preview.join(", "),
+                suffix
+            );
+        }
         for dll in &self.per_dll {
             let api_tag = if dll.is_api_set {
                 format!(" -> {}", dll.canonical_dll)
@@ -291,6 +318,24 @@ impl ExternalPe64Inspection {
             "  \"unresolved_imports\": {},",
             self.unresolved_imports
         );
+        let _ = writeln!(
+            out,
+            "  \"linux_hle_handled_imports\": {},",
+            self.linux_hle_handled_imports
+        );
+        let _ = writeln!(
+            out,
+            "  \"linux_unresolved_imports\": {},",
+            self.linux_unresolved_imports
+        );
+        out.push_str("  \"linux_unresolved_symbols\": [");
+        for (idx, sym) in self.linux_unresolved_symbols.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "\"{}\"", escape_json(sym));
+        }
+        out.push_str("],\n");
         out.push_str("  \"per_dll\": [\n");
         for (idx, dll) in self.per_dll.iter().enumerate() {
             let comma = if idx + 1 == self.per_dll.len() {
@@ -754,6 +799,8 @@ pub fn inspect_external_pe64_bytes(
     let mut host_forwarded_imports = 0usize;
     let mut hle_stubbed_imports = 0usize;
     let mut unresolved_imports = 0usize;
+    let mut linux_hle_handled_imports = 0usize;
+    let mut linux_unresolved_symbols = Vec::new();
 
     let descriptors = pe
         .imports
@@ -807,6 +854,13 @@ pub fn inspect_external_pe64_bytes(
                     unresolved_imports += 1;
                 }
             }
+            if is_known_crt_data_export(&canonical, &sym_name)
+                || is_linux_hle_supported_symbol(&canonical, &sym_name)
+            {
+                linux_hle_handled_imports += 1;
+            } else {
+                linux_unresolved_symbols.push(format!("{dll_name}!{sym_name}"));
+            }
             dll_audit.symbols.push(ExternalSymbolBinding {
                 dll_name: dll_name.to_owned(),
                 canonical_dll: canonical.clone(),
@@ -843,6 +897,9 @@ pub fn inspect_external_pe64_bytes(
         host_forwarded_imports,
         hle_stubbed_imports,
         unresolved_imports,
+        linux_hle_handled_imports,
+        linux_unresolved_imports: linux_unresolved_symbols.len(),
+        linux_unresolved_symbols,
         per_dll,
     })
 }
@@ -874,6 +931,549 @@ fn is_known_crt_data_export(canonical_dll: &str, sym_name: &str) -> bool {
             | "_timezone"
             | "_tzname"
     )
+}
+
+/// Returns `true` when AnotherLayer's native Linux `x86_64` PE64 HLE table provides
+/// an implementation for `(canonical_dll, sym_name)` (used by cross-platform `--inspect-only`).
+#[must_use]
+pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> bool {
+    match canonical_dll {
+        "kernel32.dll" | "kernelbase.dll" => matches!(
+            sym_name,
+            "___chkstk_ms"
+                | "__C_specific_handler"
+                | "__chkstk"
+                | "_chkstk"
+                | "AcquireSRWLockExclusive"
+                | "AcquireSRWLockShared"
+                | "AddVectoredExceptionHandler"
+                | "CancelIo"
+                | "CancelIoEx"
+                | "CancelWaitableTimer"
+                | "CheckRemoteDebuggerPresent"
+                | "CloseHandle"
+                | "ConvertFiberToThread"
+                | "ConvertThreadToFiber"
+                | "ConvertThreadToFiberEx"
+                | "CreateDirectoryA"
+                | "CreateDirectoryW"
+                | "CreateEventA"
+                | "CreateEventW"
+                | "CreateFiber"
+                | "CreateFiberEx"
+                | "CreateFileA"
+                | "CreateFileMapping2"
+                | "CreateFileMappingA"
+                | "CreateFileMappingW"
+                | "CreateFileW"
+                | "CreateIoCompletionPort"
+                | "CreateNamedPipeW"
+                | "CreateSemaphoreExW"
+                | "CreateSemaphoreW"
+                | "CreateThread"
+                | "CreateToolhelp32Snapshot"
+                | "CreateWaitableTimerExW"
+                | "CreateWaitableTimerW"
+                | "DecodePointer"
+                | "DecodeSystemPointer"
+                | "DeleteCriticalSection"
+                | "DeleteFiber"
+                | "DeleteFileA"
+                | "DeleteFileW"
+                | "DuplicateHandle"
+                | "EncodePointer"
+                | "EncodeSystemPointer"
+                | "EnterCriticalSection"
+                | "ExitProcess"
+                | "ExitThread"
+                | "FindClose"
+                | "FindFirstFileA"
+                | "FindFirstFileExW"
+                | "FindFirstFileW"
+                | "FindNextFileA"
+                | "FindNextFileW"
+                | "FlsAlloc"
+                | "FlsFree"
+                | "FlsGetValue"
+                | "FlsSetValue"
+                | "FlushFileBuffers"
+                | "FlushInstructionCache"
+                | "FormatMessageW"
+                | "FreeEnvironmentStringsA"
+                | "FreeEnvironmentStringsW"
+                | "FreeLibrary"
+                | "GetACP"
+                | "GetCommandLineA"
+                | "GetCommandLineW"
+                | "GetConsoleMode"
+                | "GetConsoleOutputCP"
+                | "GetCPInfo"
+                | "GetCurrentDirectoryA"
+                | "GetCurrentDirectoryW"
+                | "GetCurrentFiber"
+                | "GetCurrentProcess"
+                | "GetCurrentProcessId"
+                | "GetCurrentProcessorNumberEx"
+                | "GetCurrentThread"
+                | "GetCurrentThreadId"
+                | "GetEnvironmentStrings"
+                | "GetEnvironmentStringsA"
+                | "GetEnvironmentStringsW"
+                | "GetEnvironmentVariableA"
+                | "GetEnvironmentVariableW"
+                | "GetExitCodeThread"
+                | "GetFiberData"
+                | "GetFileAttributesA"
+                | "GetFileAttributesExA"
+                | "GetFileAttributesExW"
+                | "GetFileAttributesW"
+                | "GetFileInformationByHandle"
+                | "GetFileInformationByHandleEx"
+                | "GetFileSize"
+                | "GetFileSizeEx"
+                | "GetFileType"
+                | "GetFullPathNameA"
+                | "GetFullPathNameW"
+                | "GetLastError"
+                | "GetLogicalProcessorInformationEx"
+                | "GetModuleFileNameA"
+                | "GetModuleFileNameW"
+                | "GetModuleHandleA"
+                | "GetModuleHandleExA"
+                | "GetModuleHandleExW"
+                | "GetModuleHandleW"
+                | "GetNativeSystemInfo"
+                | "GetOEMCP"
+                | "GetOverlappedResult"
+                | "GetProcAddress"
+                | "GetProcessHeap"
+                | "GetQueuedCompletionStatus"
+                | "GetQueuedCompletionStatusEx"
+                | "GetStdHandle"
+                | "GetSystemInfo"
+                | "GetSystemTimeAsFileTime"
+                | "GetSystemTimePreciseAsFileTime"
+                | "GetTempPathA"
+                | "GetTempPathW"
+                | "GetThreadDescription"
+                | "GetThreadId"
+                | "GetTickCount"
+                | "GetTickCount64"
+                | "GetVersionExA"
+                | "GetVersionExW"
+                | "GlobalAlloc"
+                | "GlobalFree"
+                | "GlobalLock"
+                | "GlobalReAlloc"
+                | "GlobalUnlock"
+                | "HeapAlloc"
+                | "HeapCreate"
+                | "HeapDestroy"
+                | "HeapFree"
+                | "HeapReAlloc"
+                | "HeapSize"
+                | "HeapValidate"
+                | "InitializeConditionVariable"
+                | "InitializeCriticalSection"
+                | "InitializeCriticalSectionAndSpinCount"
+                | "InitializeCriticalSectionEx"
+                | "InitializeSRWLock"
+                | "InitOnceBeginInitialize"
+                | "InitOnceComplete"
+                | "InitOnceExecuteOnce"
+                | "InitOnceInitialize"
+                | "IsDebuggerPresent"
+                | "IsProcessorFeaturePresent"
+                | "IsThreadAFiber"
+                | "IsValidCodePage"
+                | "IsValidLocaleName"
+                | "LeaveCriticalSection"
+                | "LoadLibraryA"
+                | "LoadLibraryExA"
+                | "LoadLibraryExW"
+                | "LoadLibraryW"
+                | "LocalAlloc"
+                | "LocalFree"
+                | "LocalReAlloc"
+                | "MapViewOfFile"
+                | "MapViewOfFile3"
+                | "Module32FirstW"
+                | "Module32NextW"
+                | "MultiByteToWideChar"
+                | "OutputDebugStringA"
+                | "OutputDebugStringW"
+                | "PostQueuedCompletionStatus"
+                | "QueryPerformanceCounter"
+                | "QueryPerformanceFrequency"
+                | "QueryThreadCycleTime"
+                | "RaiseException"
+                | "ReadFile"
+                | "ReadFileEx"
+                | "ReleaseSemaphore"
+                | "ReleaseSRWLockExclusive"
+                | "ReleaseSRWLockShared"
+                | "RemoveDirectoryA"
+                | "RemoveDirectoryW"
+                | "RemoveVectoredExceptionHandler"
+                | "ResetEvent"
+                | "ResumeThread"
+                | "RtlCaptureContext"
+                | "RtlDecodePointer"
+                | "RtlEncodePointer"
+                | "RtlLookupFunctionEntry"
+                | "RtlRestoreContext"
+                | "RtlUnwindEx"
+                | "RtlVirtualUnwind"
+                | "SetConsoleMode"
+                | "SetCurrentDirectoryA"
+                | "SetCurrentDirectoryW"
+                | "SetEnvironmentVariableA"
+                | "SetEnvironmentVariableW"
+                | "SetEvent"
+                | "SetFileInformationByHandle"
+                | "SetFilePointer"
+                | "SetFilePointerEx"
+                | "SetFileTime"
+                | "SetLastError"
+                | "SetThreadDescription"
+                | "SetThreadStackGuarantee"
+                | "SetUnhandledExceptionFilter"
+                | "SetWaitableTimer"
+                | "SetWaitableTimerEx"
+                | "Sleep"
+                | "SleepConditionVariableCS"
+                | "SleepConditionVariableSRW"
+                | "SleepEx"
+                | "SwitchToFiber"
+                | "SwitchToThread"
+                | "TerminateProcess"
+                | "TlsAlloc"
+                | "TlsFree"
+                | "TlsGetValue"
+                | "TlsSetValue"
+                | "TryAcquireSRWLockExclusive"
+                | "TryAcquireSRWLockShared"
+                | "TryEnterCriticalSection"
+                | "UnmapViewOfFile"
+                | "UnmapViewOfFile2"
+                | "VirtualAlloc"
+                | "VirtualAlloc2"
+                | "VirtualFree"
+                | "VirtualProtect"
+                | "VirtualQuery"
+                | "WaitForMultipleObjects"
+                | "WaitForMultipleObjectsEx"
+                | "WaitForSingleObject"
+                | "WaitForSingleObjectEx"
+                | "WaitOnAddress"
+                | "WakeAllConditionVariable"
+                | "WakeByAddressAll"
+                | "WakeByAddressSingle"
+                | "WakeConditionVariable"
+                | "WideCharToMultiByte"
+                | "WriteConsoleA"
+                | "WriteConsoleW"
+                | "WriteFile"
+        ),
+        "ntdll.dll" => matches!(
+            sym_name,
+            "___chkstk_ms"
+                | "__C_specific_handler"
+                | "__chkstk"
+                | "_chkstk"
+                | "DecodePointer"
+                | "DecodeSystemPointer"
+                | "EncodePointer"
+                | "EncodeSystemPointer"
+                | "NtReadFile"
+                | "NtWriteFile"
+                | "RtlAcquireSRWLockExclusive"
+                | "RtlAcquireSRWLockShared"
+                | "RtlAddVectoredExceptionHandler"
+                | "RtlAllocateHeap"
+                | "RtlCaptureContext"
+                | "RtlDecodePointer"
+                | "RtlDeleteCriticalSection"
+                | "RtlEncodePointer"
+                | "RtlEnterCriticalSection"
+                | "RtlFreeHeap"
+                | "RtlGetLastWin32Error"
+                | "RtlGetVersion"
+                | "RtlInitializeConditionVariable"
+                | "RtlInitializeCriticalSection"
+                | "RtlInitializeCriticalSectionAndSpinCount"
+                | "RtlInitializeCriticalSectionEx"
+                | "RtlInitializeSRWLock"
+                | "RtlLeaveCriticalSection"
+                | "RtlLookupFunctionEntry"
+                | "RtlNtStatusToDosError"
+                | "RtlReAllocateHeap"
+                | "RtlReleaseSRWLockExclusive"
+                | "RtlReleaseSRWLockShared"
+                | "RtlRemoveVectoredExceptionHandler"
+                | "RtlRestoreContext"
+                | "RtlSetLastWin32Error"
+                | "RtlSizeHeap"
+                | "RtlSleepConditionVariableSRW"
+                | "RtlTryAcquireSRWLockExclusive"
+                | "RtlTryAcquireSRWLockShared"
+                | "RtlTryEnterCriticalSection"
+                | "RtlUnwindEx"
+                | "RtlVirtualUnwind"
+                | "RtlWakeAllConditionVariable"
+                | "RtlWakeConditionVariable"
+        ),
+        "user32.dll" => matches!(
+            sym_name,
+            "AdjustWindowRect"
+                | "AdjustWindowRectEx"
+                | "BeginPaint"
+                | "CreateWindowExA"
+                | "CreateWindowExW"
+                | "DefWindowProcA"
+                | "DefWindowProcW"
+                | "DestroyWindow"
+                | "DispatchMessageA"
+                | "DispatchMessageW"
+                | "EndPaint"
+                | "GetAsyncKeyState"
+                | "GetClientRect"
+                | "GetCursorPos"
+                | "GetDC"
+                | "GetDpiForWindow"
+                | "GetKeyState"
+                | "GetMessageA"
+                | "GetMessageW"
+                | "GetSystemMetrics"
+                | "GetWindowRect"
+                | "IsIconic"
+                | "IsWindow"
+                | "LoadCursorA"
+                | "LoadCursorW"
+                | "LoadIconA"
+                | "LoadIconW"
+                | "MoveWindow"
+                | "PeekMessageA"
+                | "PeekMessageW"
+                | "PostMessageA"
+                | "PostMessageW"
+                | "PostQuitMessage"
+                | "RegisterClassA"
+                | "RegisterClassExA"
+                | "RegisterClassExW"
+                | "RegisterClassW"
+                | "ReleaseDC"
+                | "ScreenToClient"
+                | "SendMessageA"
+                | "SendMessageW"
+                | "SetCursor"
+                | "SetProcessDPIAware"
+                | "SetProcessDpiAwarenessContext"
+                | "SetWindowPos"
+                | "SetWindowTextA"
+                | "SetWindowTextW"
+                | "ShowCursor"
+                | "ShowWindow"
+                | "SystemParametersInfoW"
+                | "TranslateMessage"
+                | "UnregisterClassA"
+                | "UnregisterClassW"
+                | "UpdateWindow"
+        ),
+        "gdi32.dll" => matches!(
+            sym_name,
+            "CreateSolidBrush"
+                | "DeleteObject"
+                | "GetDeviceCaps"
+                | "GetStockObject"
+                | "SelectObject"
+                | "StretchDIBits"
+        ),
+        "msvcrt.dll" | "ucrtbase.dll" => matches!(
+            sym_name,
+            "___chkstk_ms"
+                | "__acrt_iob_func"
+                | "__C_specific_handler"
+                | "__chkstk"
+                | "__doserrno"
+                | "__getmainargs"
+                | "__iob_func"
+                | "__p___argc"
+                | "__p___argv"
+                | "__p___wargv"
+                | "__p__acmdln"
+                | "__p__commode"
+                | "__p__fmode"
+                | "__p__wcmdln"
+                | "__set_app_type"
+                | "__setusermatherr"
+                | "__wgetmainargs"
+                | "_aligned_free"
+                | "_aligned_malloc"
+                | "_amsg_exit"
+                | "_c_exit"
+                | "_cexit"
+                | "_chkstk"
+                | "_configure_narrow_argv"
+                | "_configure_wide_argv"
+                | "_crt_at_quick_exit"
+                | "_crt_atexit"
+                | "_errno"
+                | "_execute_onexit_table"
+                | "_Exit"
+                | "_exit"
+                | "_flushall"
+                | "_fpreset"
+                | "_get_initial_narrow_environment"
+                | "_get_initial_wide_environment"
+                | "_initialize_narrow_environment"
+                | "_initialize_onexit_table"
+                | "_initialize_wide_environment"
+                | "_initterm"
+                | "_initterm_e"
+                | "_onexit"
+                | "_purecall"
+                | "_register_onexit_function"
+                | "_seh_filter_exe"
+                | "_set_app_type"
+                | "_set_invalid_parameter_handler"
+                | "_set_new_mode"
+                | "_stricmp"
+                | "abort"
+                | "atan2"
+                | "atan2f"
+                | "atexit"
+                | "calloc"
+                | "ceil"
+                | "ceilf"
+                | "cos"
+                | "cosf"
+                | "exit"
+                | "exp"
+                | "expf"
+                | "fabs"
+                | "fabsf"
+                | "fflush"
+                | "floor"
+                | "floorf"
+                | "fprintf"
+                | "free"
+                | "fwrite"
+                | "ldexp"
+                | "log"
+                | "log10"
+                | "logf"
+                | "malloc"
+                | "memcmp"
+                | "memcpy"
+                | "memmove"
+                | "memset"
+                | "pow"
+                | "powf"
+                | "putchar"
+                | "puts"
+                | "rand"
+                | "realloc"
+                | "signal"
+                | "sin"
+                | "sinf"
+                | "sqrt"
+                | "sqrtf"
+                | "srand"
+                | "strcmp"
+                | "stricmp"
+                | "strlen"
+                | "strncmp"
+                | "strnlen"
+                | "tan"
+                | "tanf"
+                | "tanh"
+                | "terminate"
+                | "vfprintf"
+                | "wcscmp"
+                | "wcslen"
+        ),
+        "vcruntime140.dll" => matches!(
+            sym_name,
+            "___chkstk_ms"
+                | "__C_specific_handler"
+                | "__chkstk"
+                | "_chkstk"
+                | "_purecall"
+                | "memcmp"
+                | "memcpy"
+                | "memmove"
+                | "memset"
+        ),
+        "ws2_32.dll" | "wsock32.dll" => matches!(
+            sym_name,
+            "accept"
+                | "bind"
+                | "closesocket"
+                | "connect"
+                | "getsockname"
+                | "ioctlsocket"
+                | "listen"
+                | "recv"
+                | "recvfrom"
+                | "select"
+                | "send"
+                | "sendto"
+                | "socket"
+                | "WSACleanup"
+                | "WSAGetLastError"
+                | "WSASetLastError"
+                | "WSAStartup"
+        ),
+        "advapi32.dll" => matches!(
+            sym_name,
+            "RegCloseKey"
+                | "RegOpenKeyExA"
+                | "RegOpenKeyExW"
+                | "RegQueryValueExA"
+                | "RegQueryValueExW"
+        ),
+        "ole32.dll" | "combase.dll" => matches!(
+            sym_name,
+            "CoCreateInstance"
+                | "CoInitialize"
+                | "CoInitializeEx"
+                | "CoTaskMemAlloc"
+                | "CoTaskMemFree"
+                | "CoUninitialize"
+        ),
+        "shell32.dll" => sym_name == "CommandLineToArgvW",
+        "bcrypt.dll" => sym_name == "BCryptGenRandom",
+        "bcryptprimitives.dll" => sym_name == "ProcessPrng",
+        "xinput1_4.dll" | "xinput1_3.dll" | "xinput9_1_0.dll" => matches!(
+            sym_name,
+            "XInputGetCapabilities" | "XInputGetState" | "XInputSetState"
+        ),
+        "dxgi.dll" => matches!(
+            sym_name,
+            "CreateDXGIFactory" | "CreateDXGIFactory1" | "CreateDXGIFactory2"
+        ),
+        "d3d12.dll" | "d3d12_x.dll" | "d3d12_xs.dll" => matches!(
+            sym_name,
+            "D3D12CreateDevice"
+                | "D3D12CreateDeviceX"
+                | "D3D12EnableExperimentalFeatures"
+                | "D3D12GetDebugInterface"
+                | "D3D12SerializeRootSignature"
+                | "D3D12SerializeVersionedRootSignature"
+                | "D3D12XboxCreateDevice"
+        ),
+        "xaudio2_9.dll" | "xaudio2_9redist.dll" => sym_name == "XAudio2Create",
+        "gameinput.dll" => sym_name == "GameInputCreate",
+        "dstorage.dll" | "dstoragecore.dll" | "dstorage_x.dll" | "dstorage_xs.dll" => matches!(
+            sym_name,
+            "DStorageCreateCompressionCodec"
+                | "DStorageGetFactory"
+                | "DStorageSetConfiguration"
+                | "DStorageSetConfiguration1"
+        ),
+        _ => false,
+    }
 }
 
 fn is_hle_intercepted_symbol(
@@ -4897,7 +5497,113 @@ mod tests {
             .any(|d| d.is_api_set && d.canonical_dll == "kernel32.dll"));
         let summary = insp.format_summary();
         assert!(summary.contains("unresolved=0"));
+        assert_eq!(insp.linux_unresolved_imports, 0);
+        assert!(insp.linux_hle_handled_imports == insp.total_imports);
         assert!(insp.to_json().contains("\"unresolved_imports\": 0"));
+        assert!(insp.to_json().contains("\"linux_unresolved_imports\": 0"));
+    }
+
+    #[test]
+    fn entry45_sync_iocp_topology_and_layerbench_linux_hle_catalog_covers_all_imports() {
+        let pairs: &[(&str, &[&str])] = &[
+            (
+                "KERNEL32.dll",
+                &[
+                    "InitializeSRWLock",
+                    "AcquireSRWLockExclusive",
+                    "ReleaseSRWLockExclusive",
+                    "TryAcquireSRWLockExclusive",
+                    "AcquireSRWLockShared",
+                    "ReleaseSRWLockShared",
+                    "TryAcquireSRWLockShared",
+                    "InitializeConditionVariable",
+                    "SleepConditionVariableSRW",
+                    "SleepConditionVariableCS",
+                    "WakeConditionVariable",
+                    "WakeAllConditionVariable",
+                    "InitOnceInitialize",
+                    "InitOnceBeginInitialize",
+                    "InitOnceComplete",
+                    "InitOnceExecuteOnce",
+                    "WaitOnAddress",
+                    "WakeByAddressSingle",
+                    "WakeByAddressAll",
+                    "CreateIoCompletionPort",
+                    "PostQueuedCompletionStatus",
+                    "GetQueuedCompletionStatus",
+                    "GetQueuedCompletionStatusEx",
+                    "GetOverlappedResult",
+                    "CancelIo",
+                    "CancelIoEx",
+                    "ReadFileEx",
+                    "GetLogicalProcessorInformationEx",
+                    "SetThreadDescription",
+                    "GetThreadDescription",
+                    "GetCurrentProcessorNumberEx",
+                    "QueryThreadCycleTime",
+                    "GetSystemTimePreciseAsFileTime",
+                    "IsDebuggerPresent",
+                    "OutputDebugStringA",
+                    "OutputDebugStringW",
+                    "CreateNamedPipeW",
+                    "DuplicateHandle",
+                    "GetConsoleOutputCP",
+                    "GetFileInformationByHandle",
+                    "GetFileInformationByHandleEx",
+                    "SetFileInformationByHandle",
+                    "SetFileTime",
+                    "RemoveDirectoryW",
+                    "FormatMessageW",
+                    "CreateToolhelp32Snapshot",
+                    "Module32FirstW",
+                    "Module32NextW",
+                    "IsThreadAFiber",
+                    "SetThreadStackGuarantee",
+                ],
+            ),
+            (
+                "ntdll.dll",
+                &["NtReadFile", "NtWriteFile", "RtlNtStatusToDosError"],
+            ),
+            (
+                "msvcrt.dll",
+                &[
+                    "__iob_func",
+                    "_fpreset",
+                    "fprintf",
+                    "vfprintf",
+                    "fwrite",
+                    "ldexp",
+                    "log10",
+                    "tanh",
+                ],
+            ),
+            ("USER32.dll", &["IsIconic", "SystemParametersInfoW"]),
+            ("GDI32.dll", &["StretchDIBits"]),
+            ("ole32.dll", &["CoCreateInstance"]),
+        ];
+        for &(dll, syms) in pairs {
+            let canon = canonical_module_name(dll);
+            for &sym in syms {
+                let imp = ImportSymbol::ByName {
+                    hint: 0,
+                    name: sym.to_owned(),
+                };
+                assert_ne!(
+                    classify_external_binding(dll, &imp, sym, false),
+                    ExternalSymbolBindingKind::Unresolved,
+                    "expected resolved on Windows audit for {dll}!{sym}"
+                );
+                assert!(
+                    is_linux_hle_supported_symbol(&canon, sym),
+                    "expected Linux HLE support for {dll} ({canon})!{sym}"
+                );
+            }
+        }
+        assert!(!is_linux_hle_supported_symbol(
+            "unknown_vendor.dll",
+            "ProprietaryEntry"
+        ));
     }
 
     #[test]
@@ -5751,6 +6457,294 @@ mod tests {
             assert_eq!(rep.exit_intercepted_via, "EntryReturn");
             assert_eq!(rep.wx_violations, 0);
             assert!(rep.hle_calls_recorded >= 10);
+        }
+
+        #[test]
+        fn linux_x86_64_pe64_sync_iocp_diagnostics_and_layerbench_crt_e2e() {
+            let (mut img, slots) = build_custom_pe64(
+                &[
+                    (
+                        "KERNEL32.dll",
+                        &[
+                            "InitOnceExecuteOnce",
+                            "InitOnceBeginInitialize",
+                            "InitOnceComplete",
+                            "InitializeSRWLock",
+                            "AcquireSRWLockExclusive",
+                            "TryAcquireSRWLockExclusive",
+                            "ReleaseSRWLockExclusive",
+                            "InitializeConditionVariable",
+                            "SleepConditionVariableSRW",
+                            "WakeAllConditionVariable",
+                            "WaitOnAddress",
+                            "WakeByAddressAll",
+                            "CreateIoCompletionPort",
+                            "PostQueuedCompletionStatus",
+                            "GetQueuedCompletionStatusEx",
+                            "QueryThreadCycleTime",
+                            "GetSystemTimePreciseAsFileTime",
+                            "IsDebuggerPresent",
+                            "OutputDebugStringA",
+                            "FormatMessageW",
+                            "CloseHandle",
+                            "ExitProcess",
+                        ],
+                    ),
+                    ("ntdll.dll", &["RtlNtStatusToDosError"]),
+                    ("msvcrt.dll", &["tanh"]),
+                    ("USER32.dll", &["IsIconic"]),
+                    ("ole32.dll", &["CoCreateInstance"]),
+                ],
+                None,
+            );
+            let iat = |dll: &str, sym: &str| slots[&(dll.to_owned(), sym.to_owned())];
+            let kiat = |sym: &str| iat("KERNEL32.dll", sym);
+
+            write_cstr(&mut img, 0x2300, "Entry45 Linux E2E");
+
+            // InitOnce callback at RVA 0x1800: increments [0x3108] and stores *ctx = 0x1234_5678
+            {
+                let mut cb = X64Asm::new(&mut img, 0x1800, 0x1800);
+                cb.emit_rip_disp32(&[0xFF, 0x05], 0x3108); // inc dword ptr [rip+0x3108]
+                cb.emit(&[0x49, 0xC7, 0x00]); // mov qword ptr [r8], 0x12345678
+                cb.emit(&0x1234_5678u32.to_le_bytes());
+                cb.emit(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]); // mov eax, 1; ret
+            }
+
+            let code_len = {
+                let mut asm = X64Asm::new(&mut img, 0x1000, 0x1000);
+                let frame = 0x58u32;
+                emit_prolog(&mut asm, frame);
+
+                // 1. InitOnceExecuteOnce called twice; callback runs exactly once
+                for pass in 0u32..2 {
+                    asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x3100); // rcx = &once1
+                    asm.emit_rip_disp32(&[0x48, 0x8D, 0x15], 0x1800); // rdx = cb
+                    asm.emit(&[0x45, 0x31, 0xC0]); // r8 = NULL
+                    asm.emit_rip_disp32(&[0x4C, 0x8D, 0x0D], 0x3110); // r9 = &out_ctx1
+                    asm.emit_rip_disp32(&[0xFF, 0x15], kiat("InitOnceExecuteOnce"));
+                    asm.emit(&[0x85, 0xC0]);
+                    asm.jcc_fail(0x84, 10 + pass);
+                }
+                asm.emit_rip_disp32(&[0x8B, 0x05], 0x3108);
+                asm.emit(&[0x83, 0xF8, 0x01]);
+                asm.jcc_fail(0x85, 12);
+                asm.emit_rip_disp32(&[0x48, 0x8B, 0x05], 0x3110);
+                asm.emit(&[0x3D]);
+                asm.emit(&0x1234_5678u32.to_le_bytes());
+                asm.jcc_fail(0x85, 13);
+
+                // 2. InitOnceBeginInitialize + InitOnceComplete + INIT_ONCE_CHECK_ONLY
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x3118); // rcx = &once2
+                asm.emit(&[0x31, 0xD2]); // flags = 0
+                asm.emit_rip_disp32(&[0x4C, 0x8D, 0x05], 0x3120); // r8 = &pending
+                asm.emit(&[0x45, 0x31, 0xC9]); // r9 = NULL
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("InitOnceBeginInitialize"));
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x84, 14);
+                asm.emit_rip_disp32(&[0x8B, 0x05], 0x3120);
+                asm.emit(&[0x83, 0xF8, 0x01]);
+                asm.jcc_fail(0x85, 15);
+
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x3118); // &once2
+                asm.emit(&[0x31, 0xD2]); // flags = 0
+                asm.emit(&[0x49, 0xC7, 0xC0]); // mov r8, 0x1234ABCD
+                asm.emit(&0x1234_ABCDu32.to_le_bytes());
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("InitOnceComplete"));
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x84, 16);
+
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x3118);
+                asm.emit(&[0xBA, 0x01, 0x00, 0x00, 0x00]); // INIT_ONCE_CHECK_ONLY
+                asm.emit_rip_disp32(&[0x4C, 0x8D, 0x05], 0x3120); // &pending
+                asm.emit_rip_disp32(&[0x4C, 0x8D, 0x0D], 0x3128); // &out_ctx2
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("InitOnceBeginInitialize"));
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x84, 17);
+                asm.emit_rip_disp32(&[0x8B, 0x05], 0x3120);
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x85, 18); // pending must now be 0
+                asm.emit_rip_disp32(&[0x48, 0x8B, 0x05], 0x3128);
+                asm.emit(&[0x3D]);
+                asm.emit(&0x1234_ABCDu32.to_le_bytes());
+                asm.jcc_fail(0x85, 19);
+
+                // 3. SRWLock + ConditionVariable
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x3130);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("InitializeSRWLock"));
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x3130);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("AcquireSRWLockExclusive"));
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x3130);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("TryAcquireSRWLockExclusive"));
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x85, 20);
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x3138);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("InitializeConditionVariable"));
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x3138); // &cv
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x15], 0x3130); // &srw
+                asm.emit(&[0x41, 0xB8, 5, 0, 0, 0, 0x45, 0x31, 0xC9]); // 5ms timeout, flags = 0
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("SleepConditionVariableSRW"));
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x85, 21); // timed out -> FALSE (lock re-acquired)
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x3130);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("ReleaseSRWLockExclusive"));
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x3138);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("WakeAllConditionVariable"));
+
+                // 4. WaitOnAddress + WakeByAddressAll (value differs -> immediate TRUE)
+                asm.emit(&[0xB8]);
+                asm.emit(&0x1234_5678u32.to_le_bytes());
+                asm.emit_rip_disp32(&[0x89, 0x05], 0x3140);
+                asm.emit(&[0xB8, 1, 0, 0, 0]);
+                asm.emit_rip_disp32(&[0x89, 0x05], 0x3144);
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x3140);
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x15], 0x3144);
+                asm.emit(&[0x41, 0xB8, 4, 0, 0, 0, 0x41, 0xB9, 50, 0, 0, 0]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("WaitOnAddress"));
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x84, 22);
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x3140);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("WakeByAddressAll"));
+
+                // 5. IOCP: CreateIoCompletionPort -> PostQueuedCompletionStatus x2 -> GetQueuedCompletionStatusEx
+                asm.emit(&[0x48, 0xC7, 0xC1, 0xFF, 0xFF, 0xFF, 0xFF]); // INVALID_HANDLE_VALUE
+                asm.emit(&[0x31, 0xD2, 0x45, 0x31, 0xC0, 0x41, 0xB9, 2, 0, 0, 0]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("CreateIoCompletionPort"));
+                asm.emit(&[0x48, 0x89, 0xC3, 0x48, 0x85, 0xDB]); // rbx = iocp handle
+                asm.jcc_fail(0x84, 23);
+
+                for pass in 0u32..2 {
+                    asm.emit(&[0x48, 0x89, 0xD9]); // rcx = rbx
+                    asm.emit(&[0xBA]);
+                    asm.emit(&4096u32.to_le_bytes()); // bytes = 4096
+                    asm.emit(&[0x41, 0xB8]);
+                    asm.emit(&0x55AAu32.to_le_bytes()); // completion key = 0x55AA
+                    asm.emit_rip_disp32(&[0x4C, 0x8D, 0x0D], 0x3150); // lpOverlapped
+                    asm.emit_rip_disp32(&[0xFF, 0x15], kiat("PostQueuedCompletionStatus"));
+                    asm.emit(&[0x85, 0xC0]);
+                    asm.jcc_fail(0x84, 24 + pass);
+                }
+
+                asm.emit(&[0x48, 0xC7, 0x44, 0x24, 0x20, 100, 0, 0, 0]); // timeout_ms = 100
+                asm.emit(&[0x48, 0xC7, 0x44, 0x24, 0x28, 0, 0, 0, 0]); // alertable = 0
+                asm.emit(&[0x48, 0x89, 0xD9]);
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x15], 0x3180); // entries
+                asm.emit(&[0x41, 0xB8, 4, 0, 0, 0]); // count = 4
+                asm.emit_rip_disp32(&[0x4C, 0x8D, 0x0D], 0x31C0); // &removed
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("GetQueuedCompletionStatusEx"));
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x84, 26);
+                asm.emit_rip_disp32(&[0x8B, 0x05], 0x31C0);
+                asm.emit(&[0x83, 0xF8, 0x02]);
+                asm.jcc_fail(0x85, 27);
+                asm.emit_rip_disp32(&[0x48, 0x8B, 0x05], 0x3180); // entry[0].lpCompletionKey
+                asm.emit(&[0x3D]);
+                asm.emit(&0x55AAu32.to_le_bytes());
+                asm.jcc_fail(0x85, 28);
+                asm.emit_rip_disp32(&[0x8B, 0x05], 0x3198); // entry[0].dwNumberOfBytesTransferred
+                asm.emit(&[0x3D]);
+                asm.emit(&4096u32.to_le_bytes());
+                asm.jcc_fail(0x85, 29);
+
+                asm.emit(&[0x48, 0x89, 0xD9]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("CloseHandle"));
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x84, 30);
+
+                // 6. Diagnostics / NTDLL / CRT / USER32 / OLE32
+                asm.emit(&[0x48, 0xC7, 0xC1, 0xFE, 0xFF, 0xFF, 0xFF]); // GetCurrentThread() = -2
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x15], 0x31C8);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("QueryThreadCycleTime"));
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x84, 31);
+                asm.emit_rip_disp32(&[0x48, 0x8B, 0x05], 0x31C8);
+                asm.emit(&[0x48, 0x85, 0xC0]);
+                asm.jcc_fail(0x84, 32);
+
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x31D0);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("GetSystemTimePreciseAsFileTime"));
+                asm.emit_rip_disp32(&[0x48, 0x8B, 0x05], 0x31D0);
+                asm.emit(&[0x48, 0x85, 0xC0]);
+                asm.jcc_fail(0x84, 33);
+
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("IsDebuggerPresent"));
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x85, 34);
+
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x2300);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("OutputDebugStringA"));
+
+                // FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM=0x1000, NULL, 2, 0, &buf, 128, NULL)
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x05], 0x31E0);
+                asm.emit(&[0x48, 0x89, 0x44, 0x24, 0x20]); // arg5 = &buf
+                asm.emit(&[0x48, 0xC7, 0x44, 0x24, 0x28, 128, 0, 0, 0]); // arg6 = 128
+                asm.emit(&[0x48, 0xC7, 0x44, 0x24, 0x30, 0, 0, 0, 0]); // arg7 = NULL
+                asm.emit(&[0xB9]);
+                asm.emit(&0x1000u32.to_le_bytes()); // dwFlags
+                asm.emit(&[0x31, 0xD2, 0x41, 0xB8, 2, 0, 0, 0, 0x45, 0x31, 0xC9]); // NULL, msg=2, lang=0
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("FormatMessageW"));
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x84, 35);
+
+                // RtlNtStatusToDosError(STATUS_OBJECT_NAME_NOT_FOUND = 0xC0000034) == 2
+                asm.emit(&[0xB9]);
+                asm.emit(&0xC000_0034u32.to_le_bytes());
+                asm.emit_rip_disp32(&[0xFF, 0x15], iat("ntdll.dll", "RtlNtStatusToDosError"));
+                asm.emit(&[0x83, 0xF8, 0x02]);
+                asm.jcc_fail(0x85, 36);
+
+                // msvcrt!tanh(0.0) == 0.0
+                asm.emit(&[0x66, 0x0F, 0x57, 0xC0]); // xorpd xmm0, xmm0
+                asm.emit_rip_disp32(&[0xFF, 0x15], iat("msvcrt.dll", "tanh"));
+                asm.emit(&[0xF2, 0x0F, 0x2C, 0xC0, 0x85, 0xC0]); // cvttsd2si eax, xmm0; test eax, eax
+                asm.jcc_fail(0x85, 37);
+
+                // user32!IsIconic(NULL) == 0
+                asm.emit(&[0x31, 0xC9]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], iat("USER32.dll", "IsIconic"));
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x85, 38);
+
+                // ole32!CoCreateInstance -> REGDB_E_CLASSNOTREG (0x80040154)
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x05], 0x3128);
+                asm.emit(&[0x48, 0x89, 0x44, 0x24, 0x20]); // &out
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x32E0);
+                asm.emit(&[0x31, 0xD2, 0x41, 0xB8, 1, 0, 0, 0]);
+                asm.emit_rip_disp32(&[0x4C, 0x8D, 0x0D], 0x32F0);
+                asm.emit_rip_disp32(&[0xFF, 0x15], iat("ole32.dll", "CoCreateInstance"));
+                asm.emit(&[0x3D]);
+                asm.emit(&0x8004_0154u32.to_le_bytes());
+                asm.jcc_fail(0x85, 39);
+
+                // ExitProcess(88)
+                asm.emit(&[0xB9, 88, 0, 0, 0]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("ExitProcess"));
+                emit_ret_code(&mut asm, frame, 0);
+                emit_fail_blocks(&mut asm, frame);
+                asm.cursor as u32
+            };
+            assert!(code_len < 0x800);
+
+            write_u32(&mut img, 0x5004, 0x1000 + code_len);
+
+            let cfg = ExternalExecConfig {
+                live_gpu: false,
+                host_dx_passthrough: false,
+                ..ExternalExecConfig::default()
+            };
+            let res = execute_external_pe64_bytes(
+                &img,
+                "sync_iocp_e2e.exe",
+                r"C:\Test\sync_iocp_e2e.exe",
+                &cfg,
+            );
+            let rep = res.expect("Linux x86_64 sync/IOCP/diagnostics/CRT PE64 E2E succeeds");
+            assert!(rep.native_executed);
+            assert_eq!(rep.guest_exit_code, 88);
+            assert_eq!(rep.exit_intercepted_via, "ExitProcess");
+            assert_eq!(rep.wx_violations, 0);
+            assert_eq!(rep.inspection.linux_unresolved_imports, 0);
+            assert!(rep.hle_calls_recorded >= 25);
         }
     }
 }

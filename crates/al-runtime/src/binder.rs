@@ -1407,19 +1407,85 @@ fn dispatch_iat_call(
             }
             return Ok(freq);
         }
-        "GetSystemTimeAsFileTime" => {
+        "GetSystemTimeAsFileTime" | "GetSystemTimePreciseAsFileTime" => {
             let sys = env
                 .hle
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .sys_services_handle();
-            let ft = sys.get_system_time_as_file_time(&env.recorder);
+            let ft = if symbol_name == "GetSystemTimePreciseAsFileTime" {
+                sys.get_system_time_precise_as_file_time(&env.recorder)
+            } else {
+                sys.get_system_time_as_file_time(&env.recorder)
+            };
             #[cfg(all(windows, target_arch = "x86_64"))]
             if arg0 >= 0x10000 {
                 win64_abi_mem::write_u64(arg0, ft);
                 return Ok(0);
             }
             return Ok(ft);
+        }
+        "QueryThreadCycleTime" => {
+            let sys = env
+                .hle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .sys_services_handle();
+            let cycles = sys.query_thread_cycle_time(arg0, &env.recorder);
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if arg1 >= 0x10000 {
+                win64_abi_mem::write_u64(arg1, cycles);
+                return Ok(1);
+            }
+            return Ok(cycles);
+        }
+        "GetCurrentProcessorNumberEx" => {
+            let sys = env
+                .hle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .sys_services_handle();
+            let pn = sys.get_current_processor_number_ex(&env.recorder);
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if arg0 >= 0x10000 {
+                let _ = win64_abi_mem::copy_to_guest(arg0, &pn.to_win64_bytes());
+            }
+            return Ok(u64::from(pn.number));
+        }
+        "OutputDebugStringA" | "OutputDebugStringW" => {
+            let wide = symbol_name.ends_with('W');
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            let msg = if wide {
+                win64_abi_mem::read_utf16_str(arg0).unwrap_or_default()
+            } else {
+                win64_abi_mem::read_c_str(arg0).unwrap_or_default()
+            };
+            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            let msg = String::new();
+            let sys = env
+                .hle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .sys_services_handle();
+            sys.output_debug_string(wide, &msg, &env.recorder);
+            return Ok(0);
+        }
+        "SetThreadDescription" => {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            let desc = win64_abi_mem::read_utf16_str(arg1).unwrap_or_default();
+            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            let desc = String::new();
+            let threading = env
+                .hle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .threading_handle();
+            return Ok(
+                match threading.set_thread_description(arg0, desc, &env.recorder) {
+                    Ok(()) => 0,
+                    Err(_) => al_hle::E_INVALIDARG as u64,
+                },
+            );
         }
         "GetCommandLineA" => {
             let sys = env
@@ -2252,6 +2318,23 @@ fn dispatch_iat_call(
             timeout_ms: arg2 as u32,
             flags: arg3 as u32,
         },
+        "InitOnceInitialize" => HleCallArgs::InitOnce {
+            init_once_addr: arg0,
+            flags: 0,
+            context: 0,
+        },
+        "InitOnceBeginInitialize" => HleCallArgs::InitOnce {
+            init_once_addr: arg0,
+            flags: arg1 as u32,
+            context: 0,
+        },
+        "InitOnceComplete" => HleCallArgs::InitOnce {
+            init_once_addr: arg0,
+            flags: arg1 as u32,
+            context: arg2,
+        },
+        "GetThreadDescription" => HleCallArgs::Handle(arg0),
+        "IsDebuggerPresent" => HleCallArgs::None,
         "WakeByAddressSingle" | "WakeByAddressAll" => HleCallArgs::Address(arg0),
         "CreateEventW" => HleCallArgs::CreateEvent {
             manual_reset: arg1 != 0,
@@ -2333,6 +2416,11 @@ fn dispatch_iat_call(
         HleCallValue::Fence(f) => f.0,
         HleCallValue::DStorageFactory(f) => f.0,
         HleCallValue::DStorageQueue(q) => q.0,
+        HleCallValue::IoCompletionPort(p) => p.0,
+        HleCallValue::OverlappedRequest(r) => r.0,
+        HleCallValue::InitOnceBegin(res) => u64::from(res.succeeded),
+        HleCallValue::QueuedCompletionBatch(v) => u64::from(!v.is_empty()),
+        HleCallValue::ProcessorNumber(pn) => u64::from(pn.number),
         _ => 0,
     })
 }

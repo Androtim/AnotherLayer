@@ -30,11 +30,13 @@ use al_core::{
     RunKind, SubsystemDomain, TelemetryValue,
 };
 use al_hle::{
-    dstorage_get_factory_com, resolve_ordinal_symbol, AudioInputComBridge, CreateWindowDesc,
-    D3D12ComBridge, DStorageComBridge, InputRuntime, LogicalProcessorRelation, SandboxSockAddr,
-    SeekOrigin, SimulatedRhiDevice, SysServicesRuntime, ThreadingRuntime, VfsRouter, WindowRuntime,
-    WinsockSandbox, AF_INET, AF_INET6, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY,
-    FLS_OUT_OF_INDEXES, INVALID_SOCKET, SOCKET_ERROR, TLS_OUT_OF_INDEXES, WAIT_FAILED, WSAEINVAL,
+    dstorage_get_factory_com, resolve_ordinal_symbol, AsyncIoManager, AudioInputComBridge,
+    CreateWindowDesc, D3D12ComBridge, DStorageComBridge, InputRuntime, IoCompletionPortHandle,
+    LogicalProcessorRelation, SandboxSockAddr, SeekOrigin, SimulatedRhiDevice, SysServicesRuntime,
+    ThreadingRuntime, VfsRouter, WindowRuntime, WinsockSandbox, AF_INET, AF_INET6, ERROR_SUCCESS,
+    FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FLS_OUT_OF_INDEXES, INIT_ONCE_ASYNC,
+    INIT_ONCE_INIT_FAILED, INVALID_SOCKET, SOCKET_ERROR, SW_MINIMIZE, SW_SHOWMINIMIZED,
+    TLS_OUT_OF_INDEXES, WAIT_FAILED, WSAEINVAL,
 };
 use al_loader::{
     apply_base_relocations, canonical_module_name, parse_base_relocations, parse_static_tls,
@@ -48,9 +50,9 @@ use al_rhi::{
 use al_shader::LocalShaderCache;
 use std::alloc::{alloc, alloc_zeroed, dealloc, Layout};
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -83,13 +85,25 @@ const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 const ERROR_NO_MORE_FILES: u32 = 18;
+const ERROR_HANDLE_EOF: u32 = 38;
+const ERROR_NOT_SUPPORTED: u32 = 50;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const ERROR_ENVVAR_NOT_FOUND: u32 = 203;
+const WAIT_TIMEOUT_ERR: u32 = 258;
 const STILL_ACTIVE: u32 = 259;
+const ERROR_IO_PENDING_ERR: u32 = 997;
+
+const FILE_TYPE_PIPE: u32 = 3;
+const STATUS_SUCCESS: i32 = 0;
+const STATUS_PENDING_NT: i32 = 0x0000_0103;
+const STATUS_INVALID_HANDLE_NT: i32 = 0xC000_0008u32 as i32;
+const STATUS_INVALID_PARAMETER_NT: i32 = 0xC000_000Du32 as i32;
+const STATUS_END_OF_FILE_NT: i32 = 0xC000_0011u32 as i32;
+const STATUS_UNSUCCESSFUL_NT: i32 = 0xC000_0001u32 as i32;
 
 const WM_DESTROY: u32 = 0x0002;
 const WM_CLOSE: u32 = 0x0010;
@@ -178,6 +192,24 @@ unsafe impl Sync for HeapAllocEntry {}
 struct LinuxOpenFile {
     file: File,
     cursor: u64,
+    host_path: PathBuf,
+    delete_on_close: bool,
+}
+
+struct LinuxPipeState {
+    buffer: Mutex<VecDeque<u8>>,
+}
+
+struct LinuxToolhelpModuleEntry {
+    base_addr: u64,
+    base_size: u32,
+    module_name: String,
+    exe_path: String,
+}
+
+struct LinuxToolhelpSnapshot {
+    entries: Vec<LinuxToolhelpModuleEntry>,
+    cursor: usize,
 }
 
 struct LinuxFindState {
@@ -308,6 +340,7 @@ struct LinuxExecEnv {
     next_handle: Arc<AtomicU64>,
     sys_services: Arc<SysServicesRuntime>,
     threading: Arc<ThreadingRuntime>,
+    async_io: Arc<AsyncIoManager>,
     vfs: Arc<VfsRouter>,
     windows: Arc<WindowRuntime>,
     winsock: Arc<WinsockSandbox>,
@@ -321,6 +354,11 @@ struct LinuxExecEnv {
     heap_allocs: Mutex<BTreeMap<usize, HeapAllocEntry>>,
     custom_heaps: Mutex<BTreeSet<u64>>,
     files: Mutex<BTreeMap<u64, Arc<Mutex<LinuxOpenFile>>>>,
+    named_pipes: Mutex<BTreeMap<u64, Arc<LinuxPipeState>>>,
+    named_pipe_names: Mutex<BTreeMap<String, Arc<LinuxPipeState>>>,
+    iocp_file_keys: Mutex<BTreeMap<u64, (IoCompletionPortHandle, u64)>>,
+    toolhelp_snapshots: Mutex<BTreeMap<u64, LinuxToolhelpSnapshot>>,
+    stack_guarantee: AtomicU32,
     find_handles: Mutex<BTreeMap<u64, LinuxFindState>>,
     crit_secs: Mutex<BTreeMap<u64, Arc<ReentrantCritSec>>>,
     window_classes: Mutex<BTreeMap<String, (u16, usize)>>,
@@ -512,6 +550,16 @@ fn system_time_to_filetime_100ns(ts: Option<SystemTime>) -> u64 {
     let ticks = (dur.as_secs().saturating_mul(10_000_000))
         .saturating_add(u64::from(dur.subsec_nanos() / 100));
     WINDOWS_TO_UNIX_EPOCH_100NS.saturating_add(ticks)
+}
+
+fn filetime_100ns_to_system_time(ft: u64) -> Option<SystemTime> {
+    if ft == 0 || ft < WINDOWS_TO_UNIX_EPOCH_100NS {
+        return None;
+    }
+    let delta_100ns = ft - WINDOWS_TO_UNIX_EPOCH_100NS;
+    let secs = delta_100ns / 10_000_000;
+    let nanos = ((delta_100ns % 10_000_000) * 100) as u32;
+    UNIX_EPOCH.checked_add(Duration::new(secs, nanos))
 }
 
 fn wildcard_match(pattern: &str, name: &str) -> bool {
@@ -2137,8 +2185,15 @@ unsafe extern "win64" fn hle_release_semaphore(
             set_last_error(0);
             1
         }
-        Err(_) => {
-            set_last_error(87);
+        Err(err) => {
+            let msg = err.to_string();
+            if msg.contains("invalid semaphore") {
+                set_last_error(ERROR_INVALID_HANDLE);
+            } else if msg.contains("exceeds max_count") || msg.contains("overflow") {
+                set_last_error(298); // ERROR_TOO_MANY_POSTS
+            } else {
+                set_last_error(ERROR_INVALID_PARAMETER);
+            }
             0
         }
     }
@@ -2266,11 +2321,11 @@ unsafe extern "win64" fn hle_acquire_srw_lock_exclusive(lock: *mut c_void) {
     }
 }
 
-unsafe extern "win64" fn hle_try_acquire_srw_lock_exclusive(lock: *mut c_void) -> u8 {
+unsafe extern "win64" fn hle_try_acquire_srw_lock_exclusive(lock: *mut c_void) -> i32 {
     let Some(env) = LinuxExecEnv::get_env() else {
         return 0;
     };
-    u8::from(
+    i32::from(
         env.threading
             .try_acquire_srw_lock_exclusive(lock as usize as u64, &env.recorder),
     )
@@ -2290,11 +2345,11 @@ unsafe extern "win64" fn hle_acquire_srw_lock_shared(lock: *mut c_void) {
     }
 }
 
-unsafe extern "win64" fn hle_try_acquire_srw_lock_shared(lock: *mut c_void) -> u8 {
+unsafe extern "win64" fn hle_try_acquire_srw_lock_shared(lock: *mut c_void) -> i32 {
     let Some(env) = LinuxExecEnv::get_env() else {
         return 0;
     };
-    u8::from(
+    i32::from(
         env.threading
             .try_acquire_srw_lock_shared(lock as usize as u64, &env.recorder),
     )
@@ -2370,7 +2425,13 @@ unsafe extern "win64" fn hle_wait_on_address(
         },
         &env.recorder,
     );
-    i32::from(ok)
+    if ok {
+        set_last_error(0);
+        1
+    } else {
+        set_last_error(1460); // ERROR_TIMEOUT
+        0
+    }
 }
 
 unsafe extern "win64" fn hle_wake_by_address_single(address: *const c_void) {
@@ -2448,21 +2509,30 @@ unsafe extern "win64" fn hle_sleep_condition_variable_cs(
         return 0;
     };
     let cs_arc = get_or_init_crit_sec(&env, cs as usize as u64);
-    cs_arc.leave();
-    let ok = env.threading.sleep_condition_variable_srw(
-        cv as usize as u64,
+    let ok = env.threading.sleep_condition_variable_with_unlock(
         cv as usize as u64,
         timeout_ms,
-        0,
+        || cs_arc.leave(),
+        || cs_arc.enter(),
+        "SleepConditionVariableCS",
         &env.recorder,
     );
-    cs_arc.enter();
-    i32::from(ok)
+    if ok {
+        set_last_error(0);
+        1
+    } else {
+        set_last_error(1460); // ERROR_TIMEOUT
+        0
+    }
 }
 
 unsafe extern "win64" fn hle_init_once_initialize(once: *mut usize) {
     if !once.is_null() {
         *once = 0;
+        if let Some(env) = LinuxExecEnv::get_env() {
+            env.threading
+                .init_once_initialize(once as usize as u64, &env.recorder);
+        }
     }
 }
 
@@ -2476,48 +2546,68 @@ unsafe extern "win64" fn hle_init_once_begin_initialize(
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let atomic = &*(once.cast::<std::sync::atomic::AtomicUsize>());
-    let cur = atomic.load(Ordering::Acquire);
-    if (cur & 3) == 2 {
-        *pending = 0;
-        if !context.is_null() {
-            *context = (cur & !3) as *mut c_void;
-        }
-        return 1;
-    }
-    if (flags & 1) != 0 {
+    let Some(env) = LinuxExecEnv::get_env() else {
         *pending = 0;
         return 0;
-    }
-    loop {
-        match atomic.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => {
-                *pending = 1;
-                return 1;
-            }
-            Err(v) if (v & 3) == 2 => {
-                *pending = 0;
-                if !context.is_null() {
-                    *context = (v & !3) as *mut c_void;
-                }
-                return 1;
-            }
-            Err(_) => std::thread::yield_now(),
+    };
+    let Ok(res) =
+        env.threading
+            .init_once_begin_initialize(once as usize as u64, flags, &env.recorder)
+    else {
+        *pending = 0;
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    *pending = i32::from(res.pending);
+    if res.succeeded && !res.pending {
+        let ctx_val = res.context as usize;
+        if !context.is_null() {
+            *context = ctx_val as *mut c_void;
         }
+        let atomic = &*(once.cast::<std::sync::atomic::AtomicUsize>());
+        atomic.store((ctx_val & !3) | 2, Ordering::Release);
     }
+    i32::from(res.succeeded)
 }
 
 unsafe extern "win64" fn hle_init_once_complete(
     once: *mut usize,
-    _flags: u32,
+    flags: u32,
     context: *mut c_void,
 ) -> i32 {
     if once.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let atomic = &*(once.cast::<std::sync::atomic::AtomicUsize>());
-    atomic.store((context as usize & !3) | 2, Ordering::Release);
-    1
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let ok = env.threading.init_once_complete(
+        once as usize as u64,
+        flags,
+        context as usize as u64,
+        &env.recorder,
+    );
+    if ok {
+        let atomic = &*(once.cast::<std::sync::atomic::AtomicUsize>());
+        if (flags & INIT_ONCE_INIT_FAILED) != 0 {
+            atomic.store(0, Ordering::Release);
+        } else {
+            atomic.store((context as usize & !3) | 2, Ordering::Release);
+        }
+        set_last_error(0);
+    } else if (flags & INIT_ONCE_ASYNC) != 0 {
+        set_last_error(ERROR_ALREADY_EXISTS);
+    } else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+    }
+    if ok {
+        set_last_error(0);
+        1
+    } else {
+        set_last_error(1460); // ERROR_TIMEOUT
+        0
+    }
 }
 
 unsafe extern "win64" fn hle_init_once_execute_once(
@@ -2530,19 +2620,25 @@ unsafe extern "win64" fn hle_init_once_execute_once(
     if hle_init_once_begin_initialize(once, 0, &mut pending, context) == 0 {
         return 0;
     }
-    if pending != 0 && !init_fn.is_null() {
+    if pending != 0 {
+        if init_fn.is_null() {
+            let _ = hle_init_once_complete(once, INIT_ONCE_INIT_FAILED, ptr::null_mut());
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
         let f: unsafe extern "win64" fn(*mut usize, *mut c_void, *mut *mut c_void) -> i32 =
             std::mem::transmute(init_fn);
         let mut ctx_val = ptr::null_mut();
         let ok = f(once, param, &mut ctx_val);
         if ok != 0 {
-            let _ = hle_init_once_complete(once, 0, ctx_val);
+            if hle_init_once_complete(once, 0, ctx_val) == 0 {
+                return 0;
+            }
             if !context.is_null() {
                 *context = ctx_val;
             }
         } else {
-            let atomic = &*(once.cast::<std::sync::atomic::AtomicUsize>());
-            atomic.store(0, Ordering::Release);
+            let _ = hle_init_once_complete(once, INIT_ONCE_INIT_FAILED, ptr::null_mut());
         }
         return ok;
     }
@@ -2784,12 +2880,27 @@ unsafe extern "win64" fn hle_get_file_type(h_file: *mut c_void) -> u32 {
         h,
         STD_INPUT_SENTINEL | STD_OUTPUT_SENTINEL | STD_ERROR_SENTINEL
     ) {
-        2 // FILE_TYPE_CHAR
-    } else if h != 0 && h != u64::MAX {
+        return 2; // FILE_TYPE_CHAR
+    }
+    if let Some(env) = LinuxExecEnv::get_env() {
+        if env
+            .named_pipes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&h)
+        {
+            return FILE_TYPE_PIPE;
+        }
+    }
+    if h != 0 && h != u64::MAX {
         1 // FILE_TYPE_DISK
     } else {
         0 // FILE_TYPE_UNKNOWN
     }
+}
+
+unsafe extern "win64" fn hle_get_console_output_cp() -> u32 {
+    65001 // CP_UTF8
 }
 
 unsafe extern "win64" fn hle_get_console_mode(_h: *mut c_void, mode: *mut u32) -> i32 {
@@ -2858,6 +2969,13 @@ unsafe extern "win64" fn hle_write_console_w(
     }
 }
 
+fn canonicalize_pipe_name(raw: &str) -> Option<String> {
+    let norm = raw.replace('/', "\\").to_ascii_lowercase();
+    norm.strip_prefix(r"\\.\pipe\")
+        .or_else(|| norm.strip_prefix(r"\\?\pipe\"))
+        .map(str::to_owned)
+}
+
 fn create_file_common(
     env: &LinuxExecEnv,
     raw_path: &str,
@@ -2868,6 +2986,25 @@ fn create_file_common(
     let sym = if wide { "CreateFileW" } else { "CreateFileA" };
     env.recorder
         .record_hle_call("KERNEL32.dll", sym, HleCallDisposition::Handled);
+    if let Some(pipe_key) = canonicalize_pipe_name(raw_path) {
+        let existing = env
+            .named_pipe_names
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&pipe_key)
+            .cloned();
+        if let Some(pipe) = existing {
+            let h = env.next_handle.fetch_add(1, Ordering::Relaxed);
+            env.named_pipes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(h, pipe);
+            set_last_error(0);
+            return h as usize as *mut c_void;
+        }
+        set_last_error(ERROR_FILE_NOT_FOUND);
+        return INVALID_HANDLE_VAL;
+    }
     let host_path = resolve_linux_path(env, raw_path);
     let want_read = (desired_access & 0x8000_0000) != 0
         || (desired_access & 0x1000_0000) != 0
@@ -2915,7 +3052,15 @@ fn create_file_common(
             env.files
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(h, Arc::new(Mutex::new(LinuxOpenFile { file, cursor: 0 })));
+                .insert(
+                    h,
+                    Arc::new(Mutex::new(LinuxOpenFile {
+                        file,
+                        cursor: 0,
+                        host_path,
+                        delete_on_close: false,
+                    })),
+                );
             set_last_error(0);
             h as usize as *mut c_void
         }
@@ -3000,6 +3145,40 @@ unsafe extern "win64" fn hle_read_file(
             }
         };
     }
+    if let Some(pipe) = env
+        .named_pipes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&h)
+        .cloned()
+    {
+        let slice = std::slice::from_raw_parts_mut(buf, bytes_to_read as usize);
+        let mut pg = pipe
+            .buffer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pg.is_empty() && bytes_to_read > 0 && !overlapped.is_null() {
+            drop(pg);
+            let ov_u64 = overlapped.cast::<u64>();
+            *ov_u64 = u64::from(STATUS_PENDING_NT as u32);
+            *ov_u64.add(1) = 0;
+            set_last_error(ERROR_IO_PENDING_ERR);
+            return 0;
+        }
+        let n = pg.len().min(slice.len());
+        for slot in &mut slice[..n] {
+            *slot = pg.pop_front().unwrap_or(0);
+        }
+        drop(pg);
+        if !bytes_read.is_null() {
+            *bytes_read = n as u32;
+        }
+        if !overlapped.is_null() {
+            complete_guest_overlapped(&env, h, overlapped, n as u32);
+        }
+        set_last_error(0);
+        return 1;
+    }
     let entry = env
         .files
         .lock()
@@ -3040,15 +3219,63 @@ unsafe extern "win64" fn hle_read_file(
     }
     if overlapped.is_null() {
         guard.cursor = guard.cursor.saturating_add(total as u64);
+    } else if bytes_to_read > 0 && total == 0 {
+        complete_guest_overlapped_status(&env, h, overlapped, 0xC000_0011, 0);
+        if !bytes_read.is_null() {
+            *bytes_read = 0;
+        }
+        set_last_error(ERROR_HANDLE_EOF);
+        return 0;
     } else {
-        let ov_u64 = overlapped.cast::<u64>();
-        *ov_u64.add(1) = total as u64;
+        complete_guest_overlapped(&env, h, overlapped, total as u32);
     }
     if !bytes_read.is_null() {
         *bytes_read = total as u32;
     }
     set_last_error(0);
     1
+}
+
+unsafe fn complete_guest_overlapped_status(
+    env: &LinuxExecEnv,
+    file_h: u64,
+    overlapped: *mut c_void,
+    nt_status: u64,
+    bytes_transferred: u32,
+) {
+    let ov_u64 = overlapped.cast::<u64>();
+    *ov_u64 = nt_status;
+    *ov_u64.add(1) = u64::from(bytes_transferred);
+    let h_ev = *ov_u64.add(3);
+    if (h_ev & !1usize as u64) != 0 {
+        let _ = env.threading.set_event(h_ev & !1u64, &env.recorder);
+    }
+    if (h_ev & 1) == 0 {
+        let iocp_assoc = env
+            .iocp_file_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&file_h)
+            .copied();
+        if let Some((port, key)) = iocp_assoc {
+            let _ = env.async_io.post_queued_completion_status(
+                port,
+                bytes_transferred,
+                key,
+                overlapped as usize as u64,
+                &env.recorder,
+            );
+        }
+    }
+}
+
+unsafe fn complete_guest_overlapped(
+    env: &LinuxExecEnv,
+    file_h: u64,
+    overlapped: *mut c_void,
+    bytes_transferred: u32,
+) {
+    complete_guest_overlapped_status(env, file_h, overlapped, 0, bytes_transferred);
 }
 
 unsafe extern "win64" fn hle_write_file(
@@ -3096,6 +3323,28 @@ unsafe extern "win64" fn hle_write_file(
             }
         };
     }
+    if let Some(pipe) = env
+        .named_pipes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&h)
+        .cloned()
+    {
+        let mut pg = pipe
+            .buffer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pg.extend(slice);
+        drop(pg);
+        if !bytes_written.is_null() {
+            *bytes_written = slice.len() as u32;
+        }
+        if !overlapped.is_null() {
+            complete_guest_overlapped(&env, h, overlapped, slice.len() as u32);
+        }
+        set_last_error(0);
+        return 1;
+    }
     let entry = env
         .files
         .lock()
@@ -3131,6 +3380,8 @@ unsafe extern "win64" fn hle_write_file(
     }
     if overlapped.is_null() {
         guard.cursor = guard.cursor.saturating_add(slice.len() as u64);
+    } else {
+        complete_guest_overlapped(&env, h, overlapped, slice.len() as u32);
     }
     if !bytes_written.is_null() {
         *bytes_written = slice.len() as u32;
@@ -3298,8 +3549,39 @@ unsafe extern "win64" fn hle_close_handle(h_obj: *mut c_void) -> i32 {
     let Some(env) = LinuxExecEnv::get_env() else {
         return 0;
     };
-    if env
+    env.iocp_file_keys
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&h);
+    if let Some(removed) = env
         .files
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&h)
+    {
+        if Arc::strong_count(&removed) == 1 {
+            let guard = removed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.delete_on_close {
+                let _ = fs::remove_file(&guard.host_path);
+            }
+        }
+        set_last_error(0);
+        return 1;
+    }
+    if env
+        .named_pipes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&h)
+        .is_some()
+    {
+        set_last_error(0);
+        return 1;
+    }
+    if env
+        .toolhelp_snapshots
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&h)
@@ -3318,6 +3600,13 @@ unsafe extern "win64" fn hle_close_handle(h_obj: *mut c_void) -> i32 {
         set_last_error(0);
         return 1;
     }
+    if env
+        .async_io
+        .close_port(IoCompletionPortHandle(h), &env.recorder)
+    {
+        set_last_error(0);
+        return 1;
+    }
     env.suspended_threads
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3328,7 +3617,671 @@ unsafe extern "win64" fn hle_close_handle(h_obj: *mut c_void) -> i32 {
         .remove(&h);
     let ok = env.threading.close_handle(h, &env.recorder);
     set_last_error(if ok { 0 } else { ERROR_INVALID_HANDLE });
-    i32::from(ok)
+    if ok {
+        set_last_error(0);
+        1
+    } else {
+        set_last_error(1460); // ERROR_TIMEOUT
+        0
+    }
+}
+
+unsafe extern "win64" fn hle_create_io_completion_port(
+    file_handle: *mut c_void,
+    existing_port: *mut c_void,
+    completion_key: usize,
+    concurrent_threads: u32,
+) -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null_mut();
+    };
+    let existing =
+        (!existing_port.is_null()).then_some(IoCompletionPortHandle(existing_port as usize as u64));
+    let fh_u64 = file_handle as usize as u64;
+    if fh_u64 != u64::MAX && fh_u64 != 0 {
+        let known = env
+            .files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&fh_u64)
+            || env
+                .named_pipes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&fh_u64);
+        if !known {
+            set_last_error(ERROR_INVALID_HANDLE);
+            return ptr::null_mut();
+        }
+    } else if existing.is_some() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return ptr::null_mut();
+    }
+    match env.async_io.create_io_completion_port(
+        &env.vfs,
+        None,
+        existing,
+        completion_key as u64,
+        concurrent_threads,
+        &env.recorder,
+    ) {
+        Ok(port) => {
+            if fh_u64 != u64::MAX && fh_u64 != 0 {
+                env.iocp_file_keys
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(fh_u64, (port, completion_key as u64));
+            }
+            set_last_error(0);
+            port.0 as usize as *mut c_void
+        }
+        Err(_) => {
+            set_last_error(ERROR_INVALID_HANDLE);
+            ptr::null_mut()
+        }
+    }
+}
+
+unsafe extern "win64" fn hle_post_queued_completion_status(
+    port: *mut c_void,
+    bytes_transferred: u32,
+    completion_key: usize,
+    overlapped: *mut c_void,
+) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let h = IoCompletionPortHandle(port as usize as u64);
+    match env.async_io.post_queued_completion_status(
+        h,
+        bytes_transferred,
+        completion_key as u64,
+        overlapped as usize as u64,
+        &env.recorder,
+    ) {
+        Ok(()) => {
+            set_last_error(0);
+            1
+        }
+        Err(_) => {
+            set_last_error(ERROR_INVALID_HANDLE);
+            0
+        }
+    }
+}
+
+unsafe extern "win64" fn hle_get_queued_completion_status(
+    port: *mut c_void,
+    lp_bytes: *mut u32,
+    lp_key: *mut usize,
+    lp_overlapped: *mut *mut c_void,
+    timeout_ms: u32,
+) -> i32 {
+    if lp_bytes.is_null() || lp_key.is_null() || lp_overlapped.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    *lp_overlapped = ptr::null_mut();
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let h = IoCompletionPortHandle(port as usize as u64);
+    match env
+        .async_io
+        .get_queued_completion_status(h, timeout_ms, &env.recorder)
+    {
+        Ok(Some(pkt)) => {
+            *lp_bytes = pkt.bytes_transferred;
+            *lp_key = pkt.completion_key as usize;
+            *lp_overlapped = pkt.overlapped_ptr as usize as *mut c_void;
+            set_last_error(pkt.error_code);
+            i32::from(pkt.error_code == ERROR_SUCCESS)
+        }
+        Ok(None) => {
+            set_last_error(WAIT_TIMEOUT_ERR);
+            0
+        }
+        Err(_) => {
+            set_last_error(ERROR_INVALID_HANDLE);
+            0
+        }
+    }
+}
+
+unsafe extern "win64" fn hle_get_queued_completion_status_ex(
+    port: *mut c_void,
+    entries_ptr: *mut u8,
+    count: u32,
+    num_entries_removed: *mut u32,
+    timeout_ms: u32,
+    _alertable: i32,
+) -> i32 {
+    if entries_ptr.is_null() || num_entries_removed.is_null() || count == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    *num_entries_removed = 0;
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let h = IoCompletionPortHandle(port as usize as u64);
+    match env
+        .async_io
+        .get_queued_completion_status_ex(h, count as usize, timeout_ms, &env.recorder)
+    {
+        Ok(pkts) if !pkts.is_empty() => {
+            let out_slice = std::slice::from_raw_parts_mut(entries_ptr, pkts.len() * 32);
+            out_slice.fill(0);
+            for (idx, pkt) in pkts.iter().enumerate() {
+                let off = idx * 32;
+                out_slice[off..off + 8].copy_from_slice(&pkt.completion_key.to_le_bytes());
+                out_slice[off + 8..off + 16].copy_from_slice(&pkt.overlapped_ptr.to_le_bytes());
+                out_slice[off + 16..off + 24]
+                    .copy_from_slice(&u64::from(pkt.error_code).to_le_bytes());
+                out_slice[off + 24..off + 28].copy_from_slice(&pkt.bytes_transferred.to_le_bytes());
+            }
+            *num_entries_removed = pkts.len() as u32;
+            set_last_error(0);
+            1
+        }
+        Ok(_) => {
+            set_last_error(WAIT_TIMEOUT_ERR);
+            0
+        }
+        Err(_) => {
+            set_last_error(ERROR_INVALID_HANDLE);
+            0
+        }
+    }
+}
+
+unsafe extern "win64" fn hle_get_overlapped_result(
+    _h_file: *mut c_void,
+    overlapped: *mut c_void,
+    bytes_transferred: *mut u32,
+    wait: i32,
+) -> i32 {
+    if overlapped.is_null() || bytes_transferred.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let ov_u64 = overlapped.cast::<u64>();
+    let mut internal = *ov_u64;
+    if wait != 0 && (internal & 0xFFFF_FFFF) == STATUS_PENDING_NT as u64 {
+        let h_ev = *ov_u64.add(3) & !1u64;
+        if h_ev != 0 {
+            if let Some(env) = LinuxExecEnv::get_env() {
+                let _ = env
+                    .threading
+                    .wait_for_single_object(h_ev, 5_000, &env.recorder);
+            }
+        }
+        internal = *ov_u64;
+    }
+    *bytes_transferred = (*ov_u64.add(1)) as u32;
+    if (internal & 0xFFFF_FFFF) == STATUS_PENDING_NT as u64 {
+        set_last_error(ERROR_IO_PENDING_ERR);
+        0
+    } else if (internal & 0xFFFF_FFFF) == 0xC000_0120 {
+        set_last_error(995); // ERROR_OPERATION_ABORTED
+        0
+    } else if internal != 0 {
+        set_last_error(ERROR_HANDLE_EOF);
+        0
+    } else {
+        set_last_error(0);
+        1
+    }
+}
+
+unsafe extern "win64" fn hle_cancel_io(h_file: *mut c_void) -> i32 {
+    hle_cancel_io_ex(h_file, ptr::null())
+}
+
+unsafe extern "win64" fn hle_cancel_io_ex(h_file: *mut c_void, overlapped: *const c_void) -> i32 {
+    let h = h_file as usize as u64;
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let valid = env
+        .files
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&h)
+        || env
+            .named_pipes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&h);
+    if !valid {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    if !overlapped.is_null() {
+        let ov_u64 = overlapped as *mut u64;
+        if (*ov_u64 & 0xFFFF_FFFF) == STATUS_PENDING_NT as u64 {
+            complete_guest_overlapped_status(&env, h, overlapped as *mut c_void, 0xC000_0120, 0);
+        }
+    }
+    set_last_error(0);
+    1
+}
+
+unsafe extern "win64" fn hle_read_file_ex(
+    h_file: *mut c_void,
+    buf: *mut u8,
+    bytes_to_read: u32,
+    overlapped: *mut c_void,
+    completion_routine: *const c_void,
+) -> i32 {
+    if overlapped.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let mut transferred = 0u32;
+    let ok = hle_read_file(h_file, buf, bytes_to_read, &mut transferred, overlapped);
+    if ok == 0 {
+        return 0;
+    }
+    let err = get_last_error();
+    if !completion_routine.is_null() {
+        let cb: unsafe extern "win64" fn(u32, u32, *mut c_void) =
+            std::mem::transmute(completion_routine);
+        cb(err, transferred, overlapped);
+    }
+    1
+}
+
+unsafe extern "win64" fn hle_create_named_pipe_w(
+    name: *const u16,
+    _open_mode: u32,
+    _pipe_mode: u32,
+    _max_instances: u32,
+    _out_buf: u32,
+    _in_buf: u32,
+    _default_timeout: u32,
+    _sec_attrs: *mut c_void,
+) -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return INVALID_HANDLE_VAL;
+    };
+    env.recorder.record_hle_call(
+        "KERNEL32.dll",
+        "CreateNamedPipeW",
+        HleCallDisposition::Handled,
+    );
+    let pipe = if let Some(raw_name) = read_wstr(name) {
+        let key = canonicalize_pipe_name(&raw_name)
+            .unwrap_or_else(|| raw_name.replace('/', "\\").to_ascii_lowercase());
+        let mut by_name = env
+            .named_pipe_names
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(by_name.entry(key).or_insert_with(|| {
+            Arc::new(LinuxPipeState {
+                buffer: Mutex::new(VecDeque::new()),
+            })
+        }))
+    } else {
+        Arc::new(LinuxPipeState {
+            buffer: Mutex::new(VecDeque::new()),
+        })
+    };
+    let h = env.next_handle.fetch_add(1, Ordering::Relaxed);
+    env.named_pipes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(h, pipe);
+    set_last_error(0);
+    h as usize as *mut c_void
+}
+
+unsafe extern "win64" fn hle_duplicate_handle(
+    _src_proc: *mut c_void,
+    src_handle: *mut c_void,
+    _dst_proc: *mut c_void,
+    dst_handle: *mut *mut c_void,
+    _desired_access: u32,
+    _inherit: i32,
+    options: u32,
+) -> i32 {
+    if dst_handle.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let h = src_handle as usize as u64;
+    if matches!(
+        h,
+        STD_INPUT_SENTINEL | STD_OUTPUT_SENTINEL | STD_ERROR_SENTINEL | u64::MAX
+    ) || h == u64::MAX - 1
+    {
+        *dst_handle = src_handle;
+        set_last_error(0);
+        return 1;
+    }
+    let dup_file = {
+        let mut files = env
+            .files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        files.get(&h).cloned().map(|arc| {
+            let dup = env.next_handle.fetch_add(1, Ordering::Relaxed);
+            files.insert(dup, arc);
+            dup
+        })
+    };
+    let new_h = if let Some(dup) = dup_file {
+        dup
+    } else {
+        let dup_pipe = {
+            let mut pipes = env
+                .named_pipes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pipes.get(&h).cloned().map(|arc| {
+                let dup = env.next_handle.fetch_add(1, Ordering::Relaxed);
+                pipes.insert(dup, arc);
+                dup
+            })
+        };
+        if let Some(dup) = dup_pipe {
+            dup
+        } else if let Some(dup_sync) = env.threading.duplicate_handle(h, &env.recorder) {
+            dup_sync
+        } else {
+            set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+    };
+    *dst_handle = new_h as usize as *mut c_void;
+    if (options & 1) != 0 {
+        let _ = hle_close_handle(src_handle);
+    }
+    set_last_error(0);
+    1
+}
+
+unsafe extern "win64" fn hle_get_file_information_by_handle(
+    h_file: *mut c_void,
+    out_info: *mut u8,
+) -> i32 {
+    if out_info.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let h = h_file as usize as u64;
+    let entry = env
+        .files
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&h)
+        .cloned();
+    let Some(entry) = entry else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let guard = entry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Ok(meta) = guard.file.metadata() else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let buf = std::slice::from_raw_parts_mut(out_info, 52);
+    buf.fill(0);
+    buf[0..4].copy_from_slice(&metadata_to_win32_attrs(&meta).to_le_bytes());
+    let ct = system_time_to_filetime_100ns(meta.created().ok());
+    let at = system_time_to_filetime_100ns(meta.accessed().ok());
+    let wt = system_time_to_filetime_100ns(meta.modified().ok());
+    buf[4..12].copy_from_slice(&ct.to_le_bytes());
+    buf[12..20].copy_from_slice(&at.to_le_bytes());
+    buf[20..28].copy_from_slice(&wt.to_le_bytes());
+    buf[28..32].copy_from_slice(&0x414C_4653u32.to_le_bytes()); // volume serial "ALFS"
+    buf[32..36].copy_from_slice(&((meta.len() >> 32) as u32).to_le_bytes());
+    buf[36..40].copy_from_slice(&(meta.len() as u32).to_le_bytes());
+    buf[40..44].copy_from_slice(&1u32.to_le_bytes()); // nNumberOfLinks
+    buf[48..52].copy_from_slice(&(h as u32).to_le_bytes());
+    set_last_error(0);
+    1
+}
+
+unsafe extern "win64" fn hle_get_file_information_by_handle_ex(
+    h_file: *mut c_void,
+    info_class: u32,
+    out_info: *mut u8,
+    buf_size: u32,
+) -> i32 {
+    if out_info.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let h = h_file as usize as u64;
+    let entry = env
+        .files
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&h)
+        .cloned();
+    let Some(entry) = entry else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let guard = entry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Ok(meta) = guard.file.metadata() else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    match info_class {
+        0 => {
+            // FileBasicInfo (40 bytes)
+            if (buf_size as usize) < 40 {
+                set_last_error(ERROR_INSUFFICIENT_BUFFER);
+                return 0;
+            }
+            let buf = std::slice::from_raw_parts_mut(out_info, 40);
+            buf.fill(0);
+            let ct = system_time_to_filetime_100ns(meta.created().ok());
+            let at = system_time_to_filetime_100ns(meta.accessed().ok());
+            let wt = system_time_to_filetime_100ns(meta.modified().ok());
+            buf[0..8].copy_from_slice(&ct.to_le_bytes());
+            buf[8..16].copy_from_slice(&at.to_le_bytes());
+            buf[16..24].copy_from_slice(&wt.to_le_bytes());
+            buf[24..32].copy_from_slice(&wt.to_le_bytes());
+            buf[32..36].copy_from_slice(&metadata_to_win32_attrs(&meta).to_le_bytes());
+            set_last_error(0);
+            1
+        }
+        1 => {
+            // FileStandardInfo (24 bytes)
+            if (buf_size as usize) < 24 {
+                set_last_error(ERROR_INSUFFICIENT_BUFFER);
+                return 0;
+            }
+            let buf = std::slice::from_raw_parts_mut(out_info, 24);
+            buf.fill(0);
+            let len = meta.len();
+            let alloc_sz = len.div_ceil(4096).saturating_mul(4096);
+            buf[0..8].copy_from_slice(&alloc_sz.to_le_bytes());
+            buf[8..16].copy_from_slice(&len.to_le_bytes());
+            buf[16..20].copy_from_slice(&1u32.to_le_bytes());
+            buf[20] = u8::from(guard.delete_on_close);
+            buf[21] = u8::from(meta.is_dir());
+            set_last_error(0);
+            1
+        }
+        2 => {
+            // FileNameInfo (4 + UTF-16LE bytes)
+            let name = guard.host_path.to_string_lossy();
+            let wide: Vec<u16> = name.encode_utf16().collect();
+            let byte_len = wide.len() * 2;
+            if (buf_size as usize) < 4 + byte_len {
+                set_last_error(ERROR_INSUFFICIENT_BUFFER);
+                return 0;
+            }
+            let buf = std::slice::from_raw_parts_mut(out_info, 4 + byte_len);
+            buf[0..4].copy_from_slice(&(byte_len as u32).to_le_bytes());
+            for (i, u) in wide.iter().enumerate() {
+                buf[4 + i * 2..6 + i * 2].copy_from_slice(&u.to_le_bytes());
+            }
+            set_last_error(0);
+            1
+        }
+        9 => {
+            // FileAttributeTagInfo (8 bytes)
+            if (buf_size as usize) < 8 {
+                set_last_error(ERROR_INSUFFICIENT_BUFFER);
+                return 0;
+            }
+            let buf = std::slice::from_raw_parts_mut(out_info, 8);
+            buf.fill(0);
+            buf[0..4].copy_from_slice(&metadata_to_win32_attrs(&meta).to_le_bytes());
+            set_last_error(0);
+            1
+        }
+        _ => {
+            set_last_error(ERROR_NOT_SUPPORTED);
+            0
+        }
+    }
+}
+
+unsafe extern "win64" fn hle_set_file_information_by_handle(
+    h_file: *mut c_void,
+    info_class: u32,
+    in_info: *const u8,
+    buf_size: u32,
+) -> i32 {
+    if in_info.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let h = h_file as usize as u64;
+    let entry = env
+        .files
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&h)
+        .cloned();
+    let Some(entry) = entry else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let mut guard = entry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match info_class {
+        0 => {
+            if (buf_size as usize) < 40 {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            let buf = std::slice::from_raw_parts(in_info, 40);
+            let at = u64::from_le_bytes(buf[8..16].try_into().unwrap_or([0; 8]));
+            let wt = u64::from_le_bytes(buf[16..24].try_into().unwrap_or([0; 8]));
+            let mut times = FileTimes::new();
+            if let Some(st) = filetime_100ns_to_system_time(at) {
+                times = times.set_accessed(st);
+            }
+            if let Some(st) = filetime_100ns_to_system_time(wt) {
+                times = times.set_modified(st);
+            }
+            let _ = guard.file.set_times(times);
+            set_last_error(0);
+            1
+        }
+        4 | 21 => {
+            // FileDispositionInfo (1+ byte) / FileDispositionInfoEx (DWORD flags)
+            let buf = std::slice::from_raw_parts(in_info, buf_size as usize);
+            guard.delete_on_close = buf.first().copied().unwrap_or(0) != 0;
+            set_last_error(0);
+            1
+        }
+        5 | 6 => {
+            // FileAllocationInfo / FileEndOfFileInfo (8 bytes)
+            if (buf_size as usize) < 8 {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            let new_len = u64::from_le_bytes(
+                std::slice::from_raw_parts(in_info, 8)
+                    .try_into()
+                    .unwrap_or([0; 8]),
+            );
+            match guard.file.set_len(new_len) {
+                Ok(()) => {
+                    set_last_error(0);
+                    1
+                }
+                Err(err) => {
+                    set_last_error(io_err_to_win32(&err));
+                    0
+                }
+            }
+        }
+        _ => {
+            set_last_error(0);
+            1
+        }
+    }
+}
+
+unsafe extern "win64" fn hle_set_file_time(
+    h_file: *mut c_void,
+    _creation_time: *const u64,
+    last_access_time: *const u64,
+    last_write_time: *const u64,
+) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let entry = env
+        .files
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(h_file as usize as u64))
+        .cloned();
+    let Some(entry) = entry else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let guard = entry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut times = FileTimes::new();
+    if !last_access_time.is_null() {
+        if let Some(st) = filetime_100ns_to_system_time(*last_access_time) {
+            times = times.set_accessed(st);
+        }
+    }
+    if !last_write_time.is_null() {
+        if let Some(st) = filetime_100ns_to_system_time(*last_write_time) {
+            times = times.set_modified(st);
+        }
+    }
+    match guard.file.set_times(times) {
+        Ok(()) => {
+            set_last_error(0);
+            1
+        }
+        Err(err) => {
+            set_last_error(io_err_to_win32(&err));
+            0
+        }
+    }
 }
 
 unsafe extern "win64" fn hle_get_file_attributes_w(path: *const u16) -> u32 {
@@ -3797,6 +4750,46 @@ unsafe extern "win64" fn hle_delete_file_a(path: *const u8) -> i32 {
     i32::from(fs::remove_file(resolve_linux_path(&env, &raw)).is_ok())
 }
 
+unsafe extern "win64" fn hle_remove_directory_w(path: *const u16) -> i32 {
+    let Some(raw) = read_wstr(path) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    match fs::remove_dir(resolve_linux_path(&env, &raw)) {
+        Ok(()) => {
+            set_last_error(0);
+            1
+        }
+        Err(err) => {
+            set_last_error(io_err_to_win32(&err));
+            0
+        }
+    }
+}
+
+unsafe extern "win64" fn hle_remove_directory_a(path: *const u8) -> i32 {
+    let Some(raw) = read_cstr(path) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    match fs::remove_dir(resolve_linux_path(&env, &raw)) {
+        Ok(()) => {
+            set_last_error(0);
+            1
+        }
+        Err(err) => {
+            set_last_error(io_err_to_win32(&err));
+            0
+        }
+    }
+}
+
 unsafe extern "win64" fn hle_create_directory_w(path: *const u16, _sec: *mut c_void) -> i32 {
     let Some(raw) = read_wstr(path) else {
         return 0;
@@ -3957,7 +4950,13 @@ unsafe extern "win64" fn hle_is_processor_feature_present(feature: u32) -> i32 {
         23 => std::is_x86_feature_detected!("avx"),
         _ => false,
     };
-    i32::from(ok)
+    if ok {
+        set_last_error(0);
+        1
+    } else {
+        set_last_error(1460); // ERROR_TIMEOUT
+        0
+    }
 }
 
 unsafe extern "win64" fn hle_rtl_get_version(ver: *mut u8) -> i32 {
@@ -4005,8 +5004,385 @@ unsafe extern "win64" fn hle_check_remote_debugger_present(
     1
 }
 
-unsafe extern "win64" fn hle_output_debug_string_a(_s: *const u8) {}
-unsafe extern "win64" fn hle_output_debug_string_w(_s: *const u16) {}
+unsafe extern "win64" fn hle_output_debug_string_a(s: *const u8) {
+    if let (Some(env), Some(msg)) = (LinuxExecEnv::get_env(), read_cstr(s)) {
+        env.sys_services
+            .output_debug_string(false, &msg, &env.recorder);
+    }
+}
+unsafe extern "win64" fn hle_output_debug_string_w(s: *const u16) {
+    if let (Some(env), Some(msg)) = (LinuxExecEnv::get_env(), read_wstr(s)) {
+        env.sys_services
+            .output_debug_string(true, &msg, &env.recorder);
+    }
+}
+
+unsafe extern "win64" fn hle_get_system_time_precise_as_file_time(out: *mut [u32; 2]) {
+    if out.is_null() {
+        return;
+    }
+    let ft = if let Some(env) = LinuxExecEnv::get_env() {
+        env.sys_services
+            .get_system_time_precise_as_file_time(&env.recorder)
+    } else {
+        system_time_to_filetime_100ns(Some(SystemTime::now()))
+    };
+    *out = [ft as u32, (ft >> 32) as u32];
+}
+
+unsafe extern "win64" fn hle_query_thread_cycle_time(
+    h_thread: *mut c_void,
+    cycle_time: *mut u64,
+) -> i32 {
+    if cycle_time.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    *cycle_time = env
+        .sys_services
+        .query_thread_cycle_time(h_thread as usize as u64, &env.recorder);
+    set_last_error(0);
+    1
+}
+
+unsafe extern "win64" fn hle_is_thread_a_fiber() -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    i32::from(env.threading.get_current_fiber(&env.recorder) != 0)
+}
+
+unsafe extern "win64" fn hle_set_thread_stack_guarantee(stack_size: *mut u32) -> i32 {
+    if stack_size.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let requested = *stack_size;
+    if let Some(env) = LinuxExecEnv::get_env() {
+        let prev = if requested > 0 {
+            env.stack_guarantee.swap(requested, Ordering::AcqRel)
+        } else {
+            env.stack_guarantee.load(Ordering::Acquire)
+        };
+        *stack_size = prev;
+    } else {
+        *stack_size = 0x2000;
+    }
+    set_last_error(0);
+    1
+}
+
+unsafe extern "win64" fn hle_format_message_w(
+    flags: u32,
+    _source: *const c_void,
+    message_id: u32,
+    _language_id: u32,
+    buffer: *mut u16,
+    size: u32,
+    _arguments: *const c_void,
+) -> u32 {
+    if buffer.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let msg = match message_id {
+        0 => "The operation completed successfully.".to_owned(),
+        2 => "The system cannot find the file specified.".to_owned(),
+        5 => "Access is denied.".to_owned(),
+        6 => "The handle is invalid.".to_owned(),
+        8 => "Not enough memory resources are available to process this command.".to_owned(),
+        18 => "There are no more files.".to_owned(),
+        38 => "Reached the end of the file.".to_owned(),
+        50 => "The request is not supported.".to_owned(),
+        87 => "The parameter is incorrect.".to_owned(),
+        122 => "The data area passed to a system call is too small.".to_owned(),
+        126 => "The specified module could not be found.".to_owned(),
+        127 => "The specified procedure could not be found.".to_owned(),
+        183 => "Cannot create a file when that file already exists.".to_owned(),
+        258 => "The wait operation timed out.".to_owned(),
+        997 => "Overlapped I/O operation is in progress.".to_owned(),
+        _ => format!("Win32 error 0x{message_id:08X}."),
+    };
+    let wide = to_wide_z(&msg);
+    let chars_no_nul = (wide.len() - 1) as u32;
+    if (flags & 0x0100) != 0 {
+        // FORMAT_MESSAGE_ALLOCATE_BUFFER: `buffer` is `LPWSTR*`
+        let byte_len = wide.len().saturating_mul(2);
+        let mem = hle_local_alloc(0x40, byte_len).cast::<u16>();
+        if mem.is_null() {
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return 0;
+        }
+        ptr::copy_nonoverlapping(wide.as_ptr(), mem, wide.len());
+        *(buffer.cast::<u64>()) = mem as usize as u64;
+        set_last_error(0);
+        return chars_no_nul;
+    }
+    if size == 0 || (size as usize) < wide.len() {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    ptr::copy_nonoverlapping(wide.as_ptr(), buffer, wide.len());
+    set_last_error(0);
+    chars_no_nul
+}
+
+unsafe extern "win64" fn hle_create_toolhelp32_snapshot(
+    _flags: u32,
+    _th32_pid: u32,
+) -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return INVALID_HANDLE_VAL;
+    };
+    let mut entries = Vec::new();
+    let main_name = Path::new(&env.guest_exe_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("guest.exe")
+        .to_owned();
+    entries.push(LinuxToolhelpModuleEntry {
+        base_addr: env.guest_base,
+        base_size: env.guest_size as u32,
+        module_name: main_name,
+        exe_path: env.guest_exe_path.clone(),
+    });
+    let syn = env
+        .synthetic_hmods
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (dll, &base) in syn.iter() {
+        entries.push(LinuxToolhelpModuleEntry {
+            base_addr: base,
+            base_size: 0x10000,
+            module_name: dll.clone(),
+            exe_path: format!("C:\\Windows\\System32\\{dll}"),
+        });
+    }
+    drop(syn);
+    let h = env.next_handle.fetch_add(1, Ordering::Relaxed);
+    env.toolhelp_snapshots
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(h, LinuxToolhelpSnapshot { entries, cursor: 0 });
+    set_last_error(0);
+    h as usize as *mut c_void
+}
+
+unsafe fn write_module_entry32w(
+    lpme: *mut u8,
+    entry: &LinuxToolhelpModuleEntry,
+    module_id: u32,
+    pid: u32,
+) -> i32 {
+    if lpme.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let dw_size = u32::from_le_bytes(ptr::read_unaligned(lpme.cast::<[u8; 4]>()));
+    if dw_size < 1080 {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    let out = std::slice::from_raw_parts_mut(lpme, 1080);
+    out.fill(0);
+    out[0..4].copy_from_slice(&1080u32.to_le_bytes());
+    out[4..8].copy_from_slice(&module_id.to_le_bytes());
+    out[8..12].copy_from_slice(&pid.to_le_bytes());
+    out[12..16].copy_from_slice(&0xFFFFu32.to_le_bytes());
+    out[16..20].copy_from_slice(&0xFFFFu32.to_le_bytes());
+    out[24..32].copy_from_slice(&entry.base_addr.to_le_bytes());
+    out[32..36].copy_from_slice(&entry.base_size.to_le_bytes());
+    out[40..48].copy_from_slice(&entry.base_addr.to_le_bytes());
+    let mod_w: Vec<u16> = entry.module_name.encode_utf16().take(255).collect();
+    for (i, u) in mod_w.iter().enumerate() {
+        out[48 + i * 2..50 + i * 2].copy_from_slice(&u.to_le_bytes());
+    }
+    let exe_w: Vec<u16> = entry.exe_path.encode_utf16().take(259).collect();
+    for (i, u) in exe_w.iter().enumerate() {
+        out[560 + i * 2..562 + i * 2].copy_from_slice(&u.to_le_bytes());
+    }
+    set_last_error(0);
+    1
+}
+
+unsafe extern "win64" fn hle_module32_first_w(snapshot: *mut c_void, lpme: *mut u8) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let h = snapshot as usize as u64;
+    let mut snaps = env
+        .toolhelp_snapshots
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(snap) = snaps.get_mut(&h) else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    snap.cursor = 0;
+    if let Some(first) = snap.entries.first() {
+        let ok = write_module_entry32w(lpme, first, 1, std::process::id());
+        if ok != 0 {
+            snap.cursor = 1;
+        }
+        ok
+    } else {
+        set_last_error(ERROR_NO_MORE_FILES);
+        0
+    }
+}
+
+unsafe extern "win64" fn hle_module32_next_w(snapshot: *mut c_void, lpme: *mut u8) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let h = snapshot as usize as u64;
+    let mut snaps = env
+        .toolhelp_snapshots
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(snap) = snaps.get_mut(&h) else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let idx = snap.cursor;
+    if let Some(entry) = snap.entries.get(idx) {
+        let ok = write_module_entry32w(lpme, entry, (idx + 1) as u32, std::process::id());
+        if ok != 0 {
+            snap.cursor += 1;
+        }
+        ok
+    } else {
+        set_last_error(ERROR_NO_MORE_FILES);
+        0
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "win64" fn hle_nt_read_file(
+    file_handle: *mut c_void,
+    event: *mut c_void,
+    _apc_routine: *const c_void,
+    _apc_context: *mut c_void,
+    io_status_block: *mut [u64; 2],
+    buffer: *mut u8,
+    length: u32,
+    byte_offset: *const i64,
+    _key: *const u32,
+) -> i32 {
+    if io_status_block.is_null() || buffer.is_null() {
+        return STATUS_INVALID_PARAMETER_NT;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return STATUS_UNSUCCESSFUL_NT;
+    };
+    let mut ov = [0u64; 4]; // 32-byte synthetic OVERLAPPED
+    let use_ov = !byte_offset.is_null() && *byte_offset >= 0;
+    if use_ov {
+        ov[2] = *byte_offset as u64;
+    }
+    let mut n_read = 0u32;
+    let ok = hle_read_file(
+        file_handle,
+        buffer,
+        length,
+        &mut n_read,
+        if use_ov {
+            ov.as_mut_ptr().cast::<c_void>()
+        } else {
+            ptr::null_mut()
+        },
+    );
+    if ok == 0 {
+        let err = get_last_error();
+        let st = match err {
+            ERROR_INVALID_HANDLE => STATUS_INVALID_HANDLE_NT,
+            ERROR_HANDLE_EOF => STATUS_END_OF_FILE_NT,
+            _ => STATUS_UNSUCCESSFUL_NT,
+        };
+        *io_status_block = [st as i64 as u64, 0];
+        return st;
+    }
+    if n_read == 0 && length > 0 {
+        *io_status_block = [STATUS_END_OF_FILE_NT as i64 as u64, 0];
+        return STATUS_END_OF_FILE_NT;
+    }
+    *io_status_block = [0, u64::from(n_read)];
+    if !event.is_null() {
+        let _ = env
+            .threading
+            .set_event(event as usize as u64, &env.recorder);
+    }
+    STATUS_SUCCESS
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "win64" fn hle_nt_write_file(
+    file_handle: *mut c_void,
+    event: *mut c_void,
+    _apc_routine: *const c_void,
+    _apc_context: *mut c_void,
+    io_status_block: *mut [u64; 2],
+    buffer: *const u8,
+    length: u32,
+    byte_offset: *const i64,
+    _key: *const u32,
+) -> i32 {
+    if io_status_block.is_null() || (buffer.is_null() && length > 0) {
+        return STATUS_INVALID_PARAMETER_NT;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return STATUS_UNSUCCESSFUL_NT;
+    };
+    let mut ov = [0u64; 4];
+    let use_ov = !byte_offset.is_null() && *byte_offset >= 0;
+    if use_ov {
+        ov[2] = *byte_offset as u64;
+    }
+    let mut n_written = 0u32;
+    let ok = hle_write_file(
+        file_handle,
+        buffer,
+        length,
+        &mut n_written,
+        if use_ov {
+            ov.as_mut_ptr().cast::<c_void>()
+        } else {
+            ptr::null_mut()
+        },
+    );
+    if ok == 0 {
+        let st = match get_last_error() {
+            ERROR_INVALID_HANDLE => STATUS_INVALID_HANDLE_NT,
+            _ => STATUS_UNSUCCESSFUL_NT,
+        };
+        *io_status_block = [st as i64 as u64, 0];
+        return st;
+    }
+    *io_status_block = [0, u64::from(n_written)];
+    if !event.is_null() {
+        let _ = env
+            .threading
+            .set_event(event as usize as u64, &env.recorder);
+    }
+    STATUS_SUCCESS
+}
+
+unsafe extern "win64" fn hle_rtl_nt_status_to_dos_error(status: i32) -> u32 {
+    match status as u32 {
+        0 => 0,
+        0x0000_0103 => ERROR_IO_PENDING_ERR, // STATUS_PENDING
+        0xC000_0005 | 0xC000_0022 => ERROR_ACCESS_DENIED,
+        0xC000_0008 => ERROR_INVALID_HANDLE,
+        0xC000_000D => ERROR_INVALID_PARAMETER,
+        0xC000_000F | 0xC000_0034 => ERROR_FILE_NOT_FOUND,
+        0xC000_0011 => ERROR_HANDLE_EOF,
+        0xC000_0035 => ERROR_ALREADY_EXISTS,
+        other => other & 0xFFFF,
+    }
+}
 
 unsafe extern "win64" fn hle_encode_pointer(ptr_val: *mut c_void) -> *mut c_void {
     ((ptr_val as usize) ^ 0x5A5A_5A5A_5A5A_5A5A) as *mut c_void
@@ -4919,6 +6295,73 @@ unsafe extern "win64" fn hle_get_system_metrics(index: i32) -> i32 {
     }
 }
 
+unsafe extern "win64" fn hle_is_iconic(hwnd: *mut c_void) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let minimized = env
+        .windows
+        .window_state(hwnd as usize as u64)
+        .is_some_and(|st| st.show_cmd == SW_SHOWMINIMIZED || st.show_cmd == SW_MINIMIZE);
+    i32::from(minimized)
+}
+
+unsafe extern "win64" fn hle_system_parameters_info_w(
+    ui_action: u32,
+    _ui_param: u32,
+    pv_param: *mut c_void,
+    _f_win_ini: u32,
+) -> i32 {
+    match ui_action {
+        0x0030 => {
+            // SPI_GETWORKAREA -> RECT { 0, 0, 1920, 1080 }
+            if !pv_param.is_null() {
+                let rect = pv_param.cast::<i32>();
+                *rect = 0;
+                *rect.add(1) = 0;
+                *rect.add(2) = 1920;
+                *rect.add(3) = 1080;
+            }
+            set_last_error(0);
+            1
+        }
+        0x000A => {
+            if !pv_param.is_null() {
+                *(pv_param.cast::<u32>()) = 31; // SPI_GETKEYBOARDSPEED
+            }
+            1
+        }
+        0x0016 => {
+            if !pv_param.is_null() {
+                *(pv_param.cast::<u32>()) = 1; // SPI_GETKEYBOARDDELAY
+            }
+            1
+        }
+        0x0062 | 0x0064 => {
+            if !pv_param.is_null() {
+                *(pv_param.cast::<u32>()) = 4; // SPI_GETMOUSEHOVERWIDTH/HEIGHT
+            }
+            1
+        }
+        0x0068 | 0x006C => {
+            if !pv_param.is_null() {
+                *(pv_param.cast::<u32>()) = 3; // SPI_GETWHEELSCROLLLINES/CHARS
+            }
+            1
+        }
+        0x200E | 0x2010 => {
+            if !pv_param.is_null() {
+                *(pv_param.cast::<u32>()) = 1; // SPI_GETFOCUSBORDERWIDTH/HEIGHT
+            }
+            1
+        }
+        _ => {
+            set_last_error(0);
+            1
+        }
+    }
+}
+
 unsafe extern "win64" fn hle_get_dc(_hwnd: *mut c_void) -> *mut c_void {
     0x0002_0001usize as *mut c_void
 }
@@ -4962,6 +6405,32 @@ unsafe extern "win64" fn hle_get_device_caps(_hdc: *mut c_void, index: i32) -> i
         88 | 90 => 96,
         _ => 1,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "win64" fn hle_gdi32_stretch_dibits(
+    hdc: *mut c_void,
+    _x_dest: i32,
+    _y_dest: i32,
+    dest_w: i32,
+    dest_h: i32,
+    _x_src: i32,
+    _y_src: i32,
+    _src_w: i32,
+    src_h: i32,
+    _bits: *const c_void,
+    _bmi: *const c_void,
+    _usage: u32,
+    _rop: u32,
+) -> i32 {
+    if hdc.is_null() {
+        return 0;
+    }
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.recorder
+            .record_hle_call("GDI32.dll", "StretchDIBits", HleCallDisposition::Handled);
+    }
+    src_h.max(dest_h).max(dest_w.min(1)).max(0)
 }
 
 // ---- XInput / D3D12 / DXGI / XAudio2 / GameInput / DirectStorage / Winsock ----
@@ -5615,6 +7084,10 @@ unsafe extern "win64" fn hle_crt_acrt_iob_func(idx: u32) -> *mut c_void {
             .cast::<c_void>()
     })
 }
+unsafe extern "win64" fn hle_crt_iob_func() -> *mut c_void {
+    hle_crt_acrt_iob_func(0)
+}
+unsafe extern "win64" fn hle_crt_fpreset() {}
 unsafe extern "win64" fn hle_crt_errno() -> *mut i32 {
     LinuxExecEnv::get_env().map_or(ptr::null_mut(), |e| {
         (&raw const *e.crt_data.errno_val).cast_mut()
@@ -5878,6 +7351,235 @@ unsafe extern "win64" fn hle_crt_fabs(x: f64) -> f64 {
 unsafe extern "win64" fn hle_crt_fabsf(x: f32) -> f32 {
     x.abs()
 }
+unsafe extern "win64" fn hle_crt_ldexp(x: f64, exp: i32) -> f64 {
+    if !x.is_finite() || x == 0.0 || exp == 0 {
+        return x;
+    }
+    let mut val = x;
+    let mut rem = exp;
+    while rem > 512 {
+        val *= (2.0f64).powi(512);
+        rem -= 512;
+    }
+    while rem < -512 {
+        val *= (2.0f64).powi(-512);
+        rem += 512;
+    }
+    val * (2.0f64).powi(rem)
+}
+unsafe extern "win64" fn hle_crt_log10(x: f64) -> f64 {
+    x.log10()
+}
+unsafe extern "win64" fn hle_crt_tanh(x: f64) -> f64 {
+    x.tanh()
+}
+
+fn crt_stream_is_stderr(env: Option<&LinuxExecEnv>, stream: *mut c_void) -> bool {
+    let Some(env) = env else {
+        return false;
+    };
+    let base = env.crt_data.iob.as_ptr() as usize;
+    matches!((stream as usize).checked_sub(base), Some(96 | 128))
+}
+
+unsafe fn format_crt_printf_with_reader<F>(fmt: &str, mut next_arg: F) -> String
+where
+    F: FnMut() -> Option<u64>,
+{
+    use std::fmt::Write as _;
+    let bytes = fmt.as_bytes();
+    let mut out = String::with_capacity(fmt.len() + 32);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            out.push(bytes[i] as char);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'%' {
+            out.push('%');
+            i += 1;
+            continue;
+        }
+        // Skip flags, width, precision
+        while i < bytes.len() && matches!(bytes[i], b'-' | b'+' | b' ' | b'#' | b'0') {
+            i += 1;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'.' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+        let mut is_64 = false;
+        if bytes.get(i..i + 3) == Some(b"I64") {
+            is_64 = true;
+            i += 3;
+        } else {
+            while i < bytes.len() && matches!(bytes[i], b'l' | b'h' | b'z' | b't') {
+                if bytes[i] == b'l' || bytes[i] == b'z' {
+                    is_64 = true;
+                }
+                i += 1;
+            }
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let spec = bytes[i];
+        i += 1;
+        let arg = next_arg().unwrap_or(0);
+        match spec {
+            b'd' | b'i' => {
+                if is_64 {
+                    let _ = write!(out, "{}", arg as i64);
+                } else {
+                    let _ = write!(out, "{}", arg as i32);
+                }
+            }
+            b'u' => {
+                if is_64 {
+                    let _ = write!(out, "{arg}");
+                } else {
+                    let _ = write!(out, "{}", arg as u32);
+                }
+            }
+            b'x' => {
+                if is_64 {
+                    let _ = write!(out, "{arg:x}");
+                } else {
+                    let _ = write!(out, "{:x}", arg as u32);
+                }
+            }
+            b'X' => {
+                if is_64 {
+                    let _ = write!(out, "{arg:X}");
+                } else {
+                    let _ = write!(out, "{:X}", arg as u32);
+                }
+            }
+            b'p' => {
+                let _ = write!(out, "0x{arg:016x}");
+            }
+            b'c' => {
+                out.push((arg as u8) as char);
+            }
+            b's' => {
+                if (arg as usize) >= 0x10000 {
+                    if let Some(s) = read_cstr(arg as usize as *const u8) {
+                        out.push_str(&s);
+                    } else {
+                        out.push_str("(null)");
+                    }
+                } else {
+                    out.push_str("(null)");
+                }
+            }
+            b'S' => {
+                if (arg as usize) >= 0x10000 {
+                    if let Some(s) = read_wstr(arg as usize as *const u16) {
+                        out.push_str(&s);
+                    } else {
+                        out.push_str("(null)");
+                    }
+                } else {
+                    out.push_str("(null)");
+                }
+            }
+            b'f' | b'F' | b'g' | b'G' | b'e' | b'E' => {
+                let _ = write!(out, "{}", f64::from_bits(arg));
+            }
+            other => {
+                out.push('%');
+                out.push(other as char);
+            }
+        }
+    }
+    out
+}
+
+unsafe fn write_crt_stream(stream: *mut c_void, bytes: &[u8]) -> bool {
+    let env = LinuxExecEnv::get_env();
+    if crt_stream_is_stderr(env.as_deref(), stream) {
+        std::io::stderr().write_all(bytes).is_ok()
+    } else {
+        std::io::stdout().write_all(bytes).is_ok()
+    }
+}
+
+unsafe extern "win64" fn hle_crt_vfprintf(
+    stream: *mut c_void,
+    fmt: *const u8,
+    ap: *const u64,
+) -> i32 {
+    let Some(fmt_str) = read_cstr(fmt) else {
+        return -1;
+    };
+    let mut idx = 0usize;
+    let formatted = format_crt_printf_with_reader(&fmt_str, || {
+        if ap.is_null() || (ap as usize) < 0x10000 {
+            return None;
+        }
+        let val = *ap.add(idx);
+        idx += 1;
+        Some(val)
+    });
+    if write_crt_stream(stream, formatted.as_bytes()) {
+        formatted.len() as i32
+    } else {
+        -1
+    }
+}
+
+unsafe extern "win64" fn hle_crt_fprintf(
+    stream: *mut c_void,
+    fmt: *const u8,
+    a2: u64,
+    a3: u64,
+) -> i32 {
+    let Some(fmt_str) = read_cstr(fmt) else {
+        return -1;
+    };
+    let args = [a2, a3];
+    let mut idx = 0usize;
+    let formatted = format_crt_printf_with_reader(&fmt_str, || {
+        let v = args.get(idx).copied();
+        idx += 1;
+        v
+    });
+    if write_crt_stream(stream, formatted.as_bytes()) {
+        formatted.len() as i32
+    } else {
+        -1
+    }
+}
+
+unsafe extern "win64" fn hle_crt_fwrite(
+    ptr_data: *const u8,
+    size: usize,
+    nmemb: usize,
+    stream: *mut c_void,
+) -> usize {
+    if ptr_data.is_null() || size == 0 || nmemb == 0 {
+        return 0;
+    }
+    let Some(total) = size.checked_mul(nmemb) else {
+        return 0;
+    };
+    let slice = std::slice::from_raw_parts(ptr_data, total);
+    if write_crt_stream(stream, slice) {
+        nmemb
+    } else {
+        0
+    }
+}
 
 unsafe extern "win64" fn hle_advapi_reg_open_not_found(
     _hkey: *mut c_void,
@@ -5923,6 +7625,27 @@ unsafe extern "win64" fn hle_ole_co_task_mem_alloc(cb: usize) -> *mut c_void {
 
 unsafe extern "win64" fn hle_ole_co_task_mem_free(pv: *mut c_void) {
     hle_crt_free(pv);
+}
+
+unsafe extern "win64" fn hle_ole_co_create_instance(
+    _rclsid: *const c_void,
+    p_unk_outer: *mut c_void,
+    _dw_cls_context: u32,
+    _riid: *const c_void,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if ppv.is_null() {
+        return al_hle::E_POINTER;
+    }
+    *ppv = ptr::null_mut();
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.recorder
+            .record_hle_call("ole32.dll", "CoCreateInstance", HleCallDisposition::Handled);
+    }
+    if !p_unk_outer.is_null() {
+        return 0x8004_0110u32 as i32; // CLASS_E_NOAGGREGATION
+    }
+    0x8004_0154u32 as i32 // REGDB_E_CLASSNOTREG
 }
 
 unsafe extern "win64" fn hle_shell_command_line_to_argv_w(
@@ -6260,6 +7983,24 @@ fn hle_target_addr_for(_env: &LinuxExecEnv, canonical_dll: &str, sym_name: &str)
         ("kernel32.dll" | "kernelbase.dll", "GetCurrentFiber") => {
             hle_get_current_fiber as *const () as usize
         }
+        ("kernel32.dll" | "kernelbase.dll", "IsThreadAFiber") => {
+            hle_is_thread_a_fiber as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetThreadStackGuarantee") => {
+            hle_set_thread_stack_guarantee as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateToolhelp32Snapshot") => {
+            hle_create_toolhelp32_snapshot as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "Module32FirstW") => {
+            hle_module32_first_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "Module32NextW") => {
+            hle_module32_next_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "FormatMessageW") => {
+            hle_format_message_w as *const () as usize
+        }
         ("kernel32.dll" | "kernelbase.dll", "GetFiberData") => {
             hle_get_fiber_data as *const () as usize
         }
@@ -6339,6 +8080,56 @@ fn hle_target_addr_for(_env: &LinuxExecEnv, canonical_dll: &str, sym_name: &str)
         }
         ("kernel32.dll" | "kernelbase.dll", "GetFileType") => {
             hle_get_file_type as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetConsoleOutputCP") => {
+            hle_get_console_output_cp as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateNamedPipeW") => {
+            hle_create_named_pipe_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "DuplicateHandle") => {
+            hle_duplicate_handle as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateIoCompletionPort") => {
+            hle_create_io_completion_port as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "PostQueuedCompletionStatus") => {
+            hle_post_queued_completion_status as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetQueuedCompletionStatus") => {
+            hle_get_queued_completion_status as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetQueuedCompletionStatusEx") => {
+            hle_get_queued_completion_status_ex as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetOverlappedResult") => {
+            hle_get_overlapped_result as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CancelIo") => hle_cancel_io as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "CancelIoEx") => hle_cancel_io_ex as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "ReadFileEx") => hle_read_file_ex as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "GetFileInformationByHandle") => {
+            hle_get_file_information_by_handle as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetFileInformationByHandleEx") => {
+            hle_get_file_information_by_handle_ex as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetFileInformationByHandle") => {
+            hle_set_file_information_by_handle as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetFileTime") => {
+            hle_set_file_time as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "RemoveDirectoryW") => {
+            hle_remove_directory_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "RemoveDirectoryA") => {
+            hle_remove_directory_a as *const () as usize
+        }
+        ("ntdll.dll", "NtReadFile") => hle_nt_read_file as *const () as usize,
+        ("ntdll.dll", "NtWriteFile") => hle_nt_write_file as *const () as usize,
+        ("ntdll.dll", "RtlNtStatusToDosError") => {
+            hle_rtl_nt_status_to_dos_error as *const () as usize
         }
         ("kernel32.dll" | "kernelbase.dll", "GetConsoleMode") => {
             hle_get_console_mode as *const () as usize
@@ -6459,10 +8250,15 @@ fn hle_target_addr_for(_env: &LinuxExecEnv, canonical_dll: &str, sym_name: &str)
         ("kernel32.dll" | "kernelbase.dll", "SwitchToThread") => {
             hle_switch_to_thread as *const () as usize
         }
-        (
-            "kernel32.dll" | "kernelbase.dll",
-            "GetSystemTimeAsFileTime" | "GetSystemTimePreciseAsFileTime",
-        ) => hle_get_system_time_as_file_time as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "GetSystemTimeAsFileTime") => {
+            hle_get_system_time_as_file_time as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetSystemTimePreciseAsFileTime") => {
+            hle_get_system_time_precise_as_file_time as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "QueryThreadCycleTime") => {
+            hle_query_thread_cycle_time as *const () as usize
+        }
         ("kernel32.dll" | "kernelbase.dll", "GetSystemInfo" | "GetNativeSystemInfo") => {
             hle_get_system_info as *const () as usize
         }
@@ -6598,6 +8394,10 @@ fn hle_target_addr_for(_env: &LinuxExecEnv, canonical_dll: &str, sym_name: &str)
         }
         ("user32.dll", "GetDpiForWindow") => hle_get_dpi_for_window as *const () as usize,
         ("user32.dll", "GetSystemMetrics") => hle_get_system_metrics as *const () as usize,
+        ("user32.dll", "IsIconic") => hle_is_iconic as *const () as usize,
+        ("user32.dll", "SystemParametersInfoW") => {
+            hle_system_parameters_info_w as *const () as usize
+        }
         ("user32.dll", "GetDC") => hle_get_dc as *const () as usize,
         ("user32.dll", "ReleaseDC") => hle_release_dc as *const () as usize,
         ("user32.dll", "BeginPaint") => hle_begin_paint as *const () as usize,
@@ -6607,6 +8407,7 @@ fn hle_target_addr_for(_env: &LinuxExecEnv, canonical_dll: &str, sym_name: &str)
         ("gdi32.dll", "DeleteObject") => hle_delete_object as *const () as usize,
         ("gdi32.dll", "SelectObject") => hle_select_object as *const () as usize,
         ("gdi32.dll", "GetDeviceCaps") => hle_get_device_caps as *const () as usize,
+        ("gdi32.dll", "StretchDIBits") => hle_gdi32_stretch_dibits as *const () as usize,
         // BCrypt / Input / DX / Audio / DirectStorage
         ("bcrypt.dll", "BCryptGenRandom") => hle_bcrypt_gen_random as *const () as usize,
         ("bcryptprimitives.dll", "ProcessPrng") => hle_process_prng as *const () as usize,
@@ -6743,6 +8544,8 @@ fn hle_target_addr_for(_env: &LinuxExecEnv, canonical_dll: &str, sym_name: &str)
         ("msvcrt.dll" | "ucrtbase.dll", "__acrt_iob_func") => {
             hle_crt_acrt_iob_func as *const () as usize
         }
+        ("msvcrt.dll" | "ucrtbase.dll", "__iob_func") => hle_crt_iob_func as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_fpreset") => hle_crt_fpreset as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll", "_errno") => hle_crt_errno as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll", "__doserrno") => hle_crt_doserrno as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll", "signal") => hle_crt_signal as *const () as usize,
@@ -6802,6 +8605,12 @@ fn hle_target_addr_for(_env: &LinuxExecEnv, canonical_dll: &str, sym_name: &str)
         ("msvcrt.dll" | "ucrtbase.dll", "logf") => hle_crt_logf as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll", "fabs") => hle_crt_fabs as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll", "fabsf") => hle_crt_fabsf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "ldexp") => hle_crt_ldexp as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "log10") => hle_crt_log10 as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "tanh") => hle_crt_tanh as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "fprintf") => hle_crt_fprintf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "vfprintf") => hle_crt_vfprintf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "fwrite") => hle_crt_fwrite as *const () as usize,
         (
             "msvcrt.dll" | "ucrtbase.dll" | "vcruntime140.dll",
             "__C_specific_handler" | "_purecall",
@@ -6826,6 +8635,9 @@ fn hle_target_addr_for(_env: &LinuxExecEnv, canonical_dll: &str, sym_name: &str)
         }
         ("ole32.dll" | "combase.dll", "CoTaskMemFree") => {
             hle_ole_co_task_mem_free as *const () as usize
+        }
+        ("ole32.dll" | "combase.dll", "CoCreateInstance") => {
+            hle_ole_co_create_instance as *const () as usize
         }
         ("shell32.dll", "CommandLineToArgvW") => {
             hle_shell_command_line_to_argv_w as *const () as usize
@@ -6869,6 +8681,25 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("kernel32.dll", "QueryPerformanceFrequency"),
     ("kernel32.dll", "GetTickCount64"),
     ("kernel32.dll", "Sleep"),
+    ("kernel32.dll", "CreateIoCompletionPort"),
+    ("kernel32.dll", "PostQueuedCompletionStatus"),
+    ("kernel32.dll", "GetQueuedCompletionStatus"),
+    ("kernel32.dll", "GetQueuedCompletionStatusEx"),
+    ("kernel32.dll", "InitOnceExecuteOnce"),
+    ("kernel32.dll", "InitOnceBeginInitialize"),
+    ("kernel32.dll", "InitOnceComplete"),
+    ("kernel32.dll", "AcquireSRWLockExclusive"),
+    ("kernel32.dll", "ReleaseSRWLockExclusive"),
+    ("kernel32.dll", "SleepConditionVariableSRW"),
+    ("kernel32.dll", "WakeAllConditionVariable"),
+    ("kernel32.dll", "WaitOnAddress"),
+    ("kernel32.dll", "WakeByAddressSingle"),
+    ("kernel32.dll", "WakeByAddressAll"),
+    ("kernel32.dll", "QueryThreadCycleTime"),
+    ("kernel32.dll", "GetSystemTimePreciseAsFileTime"),
+    ("kernel32.dll", "DuplicateHandle"),
+    ("kernel32.dll", "OutputDebugStringA"),
+    ("kernel32.dll", "OutputDebugStringW"),
     ("kernel32.dll", "RtlLookupFunctionEntry"),
     ("user32.dll", "RegisterClassExW"),
     ("user32.dll", "CreateWindowExW"),
@@ -7017,6 +8848,10 @@ pub(super) fn run_native_linux64(
 
     let next_handle = Arc::new(AtomicU64::new(0x5000_0000));
     let threading = Arc::new(ThreadingRuntime::new(Arc::clone(&next_handle)));
+    let async_io = Arc::new(AsyncIoManager::new(
+        Arc::clone(&next_handle),
+        Arc::clone(&threading),
+    ));
     let vfs = Arc::new(VfsRouter::new(Arc::new(AtomicU64::new(0x6000_0000))));
     if let Some(exe_dir) = Path::new(guest_exe_path).parent() {
         if exe_dir.is_dir() {
@@ -7243,6 +9078,7 @@ pub(super) fn run_native_linux64(
         next_handle,
         sys_services,
         threading,
+        async_io,
         vfs,
         windows: Arc::new(WindowRuntime::new()),
         winsock: Arc::new(WinsockSandbox::new()),
@@ -7256,6 +9092,11 @@ pub(super) fn run_native_linux64(
         heap_allocs: Mutex::new(BTreeMap::new()),
         custom_heaps: Mutex::new(BTreeSet::new()),
         files: Mutex::new(BTreeMap::new()),
+        named_pipes: Mutex::new(BTreeMap::new()),
+        named_pipe_names: Mutex::new(BTreeMap::new()),
+        iocp_file_keys: Mutex::new(BTreeMap::new()),
+        toolhelp_snapshots: Mutex::new(BTreeMap::new()),
+        stack_guarantee: AtomicU32::new(0x2000),
         find_handles: Mutex::new(BTreeMap::new()),
         crit_secs: Mutex::new(BTreeMap::new()),
         window_classes: Mutex::new(BTreeMap::new()),

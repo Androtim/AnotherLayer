@@ -6,7 +6,8 @@
 
 use crate::ir::{
     lift_rdna2_to_ir, lift_rdna2_to_ir_with_inputs, BindingDesc, BindingKind, BlockId, IrOp,
-    IrTerminator, IrType, ShaderModule, ShaderStage, StageInputAttr, ValueId,
+    IrTerminator, IrType, ShaderModule, ShaderStage, StageInputAttr, SubgroupOpKind,
+    SubgroupScanMode, ValueId,
 };
 use crate::passes::{
     demerge_stages, lower_bvh_to_ray_query, lower_wave64_to_wave32, structurize_cfg, WaveTarget,
@@ -107,6 +108,14 @@ const OP_BRANCH: u16 = 249;
 const OP_BRANCH_CONDITIONAL: u16 = 250;
 const OP_KILL: u16 = 252;
 const OP_RETURN: u16 = 253;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformElect (opcode 333)
+const OP_GROUP_NON_UNIFORM_ELECT: u16 = 333;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformAll (opcode 334)
+const OP_GROUP_NON_UNIFORM_ALL: u16 = 334;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformAny (opcode 335)
+const OP_GROUP_NON_UNIFORM_ANY: u16 = 335;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformBroadcastFirst (opcode 338)
+const OP_GROUP_NON_UNIFORM_BROADCAST_FIRST: u16 = 338;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformBallot (opcode 339)
 const OP_GROUP_NON_UNIFORM_BALLOT: u16 = 339;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformBallotBitCount (opcode 342)
@@ -121,6 +130,24 @@ const OP_GROUP_NON_UNIFORM_F_ADD: u16 = 350;
 const OP_GROUP_NON_UNIFORM_I_MUL: u16 = 351;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformFMul (opcode 352)
 const OP_GROUP_NON_UNIFORM_F_MUL: u16 = 352;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformSMin (opcode 353)
+const OP_GROUP_NON_UNIFORM_S_MIN: u16 = 353;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformUMin (opcode 354)
+const OP_GROUP_NON_UNIFORM_U_MIN: u16 = 354;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformFMin (opcode 355)
+const OP_GROUP_NON_UNIFORM_F_MIN: u16 = 355;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformSMax (opcode 356)
+const OP_GROUP_NON_UNIFORM_S_MAX: u16 = 356;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformUMax (opcode 357)
+const OP_GROUP_NON_UNIFORM_U_MAX: u16 = 357;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformFMax (opcode 358)
+const OP_GROUP_NON_UNIFORM_F_MAX: u16 = 358;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformBitwiseAnd (opcode 359)
+const OP_GROUP_NON_UNIFORM_BITWISE_AND: u16 = 359;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformBitwiseOr (opcode 360)
+const OP_GROUP_NON_UNIFORM_BITWISE_OR: u16 = 360;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformBitwiseXor (opcode 361)
+const OP_GROUP_NON_UNIFORM_BITWISE_XOR: u16 = 361;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformQuadBroadcast (opcode 365)
 const OP_GROUP_NON_UNIFORM_QUAD_BROADCAST: u16 = 365;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformQuadSwap (opcode 366)
@@ -140,7 +167,10 @@ const OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR: u16 = 6025;
 // Capabilities & Storage Classes & Execution Models
 const CAP_SHADER: u32 = 1;
 const CAP_INT64: u32 = 11;
+const CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 29;
+const CAP_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 30;
 const CAP_GROUP_NON_UNIFORM: u32 = 61;
+const CAP_GROUP_NON_UNIFORM_VOTE: u32 = 62;
 const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
 const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
 const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
@@ -177,6 +207,7 @@ const DEC_NON_UNIFORM: u32 = 5300;
 
 const BUILTIN_POSITION: u32 = 0;
 const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
+const BUILTIN_SUBGROUP_SIZE: u32 = 36;
 const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
 
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/GLSL.std.450.html (Sqrt = 31, InverseSqrt = 32)
@@ -191,6 +222,8 @@ const GLSL_STD_450_LDEXP: u32 = 53;
 const SCOPE_DEVICE: u32 = 1;
 const SCOPE_SUBGROUP: u32 = 3;
 const GROUP_OP_REDUCE: u32 = 0;
+const GROUP_OP_INCLUSIVE_SCAN: u32 = 1;
+const GROUP_OP_EXCLUSIVE_SCAN: u32 = 2;
 const SEMANTICS_NONE: u32 = 0;
 
 /// Structural validation report for emitted SPIR-V binaries.
@@ -304,12 +337,20 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
     let mut uses_depth_image_sampling = false;
     let mut uses_frexp_struct = false;
     let mut uses_bindless_descriptors = false;
+    let mut uses_bindless_sampled_image = false;
+    let mut uses_bindless_storage_buf = false;
+    let mut uses_bindless_non_uniform_image = false;
+    let mut uses_bindless_non_uniform_buf = false;
     let mut uses_subgroup = false;
+    let mut uses_subgroup_vote = false;
+    let mut uses_subgroup_ballot = false;
     let mut uses_subgroup_arithmetic = false;
+    let mut uses_subgroup_shuffle = false;
     let mut uses_quad = false;
     let mut uses_u64 = false;
     let mut uses_gid = false;
     let mut uses_sub_id = false;
+    let mut uses_sub_size = false;
     let mut uses_builtin_pos = false;
     let mut input_locs: BTreeMap<u32, IrType> = BTreeMap::new();
     let mut output_locs: BTreeMap<u32, IrType> = BTreeMap::new();
@@ -354,8 +395,34 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                 IrOp::SampleTexture2dArray { lod, .. } => {
                     uses_image_sampling = true;
                     uses_bindless_descriptors = true;
+                    uses_bindless_sampled_image = true;
+                    uses_bindless_non_uniform_image = true;
                     if lod.is_none() && module.stage != ShaderStage::Fragment {
                         const_f32s.insert(0.0f32.to_bits());
+                    }
+                }
+                IrOp::SampleBindlessTexture2d {
+                    image_non_uniform,
+                    sampler_non_uniform,
+                    lod,
+                    ..
+                } => {
+                    uses_image_sampling = true;
+                    uses_bindless_descriptors = true;
+                    uses_bindless_sampled_image = true;
+                    if *image_non_uniform || *sampler_non_uniform {
+                        uses_bindless_non_uniform_image = true;
+                    }
+                    if lod.is_none() && module.stage != ShaderStage::Fragment {
+                        const_f32s.insert(0.0f32.to_bits());
+                    }
+                }
+                IrOp::LoadBindlessStorageU32 { non_uniform, .. }
+                | IrOp::StoreBindlessStorageU32 { non_uniform, .. } => {
+                    uses_bindless_descriptors = true;
+                    uses_bindless_storage_buf = true;
+                    if *non_uniform {
+                        uses_bindless_non_uniform_buf = true;
                     }
                 }
                 IrOp::SampleTexture2dDref { .. } => {
@@ -388,12 +455,37 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                 | IrOp::SubgroupBallotLo { .. }
                 | IrOp::SubgroupBallotHi { .. }
                 | IrOp::SubgroupBallotBitCount { .. }
-                | IrOp::WaveSplitMaskLo { .. }
+                | IrOp::SubgroupBroadcastFirst { .. } => {
+                    uses_subgroup = true;
+                    uses_subgroup_ballot = true;
+                }
+                IrOp::WaveSplitMaskLo { .. }
                 | IrOp::WaveSplitMaskHi { .. }
-                | IrOp::SubgroupWqmNative(_) => uses_subgroup = true,
+                | IrOp::SubgroupWqmNative(_)
+                | IrOp::SubgroupElect => {
+                    uses_subgroup = true;
+                }
+                IrOp::SubgroupAll { .. } | IrOp::SubgroupAny { .. } => {
+                    uses_subgroup = true;
+                    uses_subgroup_vote = true;
+                }
+                IrOp::SubgroupShuffle { .. } => {
+                    uses_subgroup = true;
+                    uses_subgroup_shuffle = true;
+                }
                 IrOp::SubgroupFAddReduce { .. } => {
                     uses_subgroup = true;
                     uses_subgroup_arithmetic = true;
+                }
+                IrOp::SubgroupGroupOp { mode, .. } => {
+                    uses_subgroup = true;
+                    uses_subgroup_arithmetic = true;
+                    let group_op = match mode {
+                        SubgroupScanMode::Reduce => GROUP_OP_REDUCE,
+                        SubgroupScanMode::InclusiveScan => GROUP_OP_INCLUSIVE_SCAN,
+                        SubgroupScanMode::ExclusiveScan => GROUP_OP_EXCLUSIVE_SCAN,
+                    };
+                    const_u32s.insert(group_op);
                 }
                 IrOp::SubgroupQuadBroadcast { .. }
                 | IrOp::SubgroupQuadSwapHorizontal(_)
@@ -406,6 +498,10 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                 IrOp::SubgroupLocalInvocationId => {
                     uses_subgroup = true;
                     uses_sub_id = true;
+                }
+                IrOp::SubgroupSize => {
+                    uses_subgroup = true;
+                    uses_sub_size = true;
                 }
                 IrOp::ConstBool(b) => {
                     const_bools.insert(*b);
@@ -440,6 +536,16 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
             BindingKind::SampledImage2dArray => {
                 uses_image_sampling = true;
                 uses_bindless_descriptors = true;
+                uses_bindless_sampled_image = true;
+            }
+            BindingKind::BindlessSamplerArray => {
+                uses_image_sampling = true;
+                uses_bindless_descriptors = true;
+                uses_bindless_sampled_image = true;
+            }
+            BindingKind::BindlessStorageBufferArray { .. } => {
+                uses_bindless_descriptors = true;
+                uses_bindless_storage_buf = true;
             }
             BindingKind::UniformBuffer { vec4_count } => {
                 const_u32s.insert(vec4_count.max(1));
@@ -478,7 +584,7 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
     let t_v3u32 = w.alloc_id();
     let t_v4u32 = w.alloc_id();
     let t_ptr_in_v3u32 = w.alloc_id();
-    let t_ptr_in_u32 = if uses_sub_id {
+    let t_ptr_in_u32 = if uses_sub_id || uses_sub_size {
         Some(w.alloc_id())
     } else {
         None
@@ -523,6 +629,11 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
 
     let gl_gid_var = if uses_gid { Some(w.alloc_id()) } else { None };
     let gl_sub_id_var = if uses_sub_id {
+        Some(w.alloc_id())
+    } else {
+        None
+    };
+    let gl_sub_size_var = if uses_sub_size {
         Some(w.alloc_id())
     } else {
         None
@@ -600,6 +711,7 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
     struct BindingTypes {
         binding: u32,
         kind: BindingKind,
+        inner_arr_ty: u32,
         arr_ty: u32,
         struct_ty: u32,
         ptr_struct_ty: u32,
@@ -615,6 +727,19 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                 binding_infos.push(BindingTypes {
                     binding: b.binding,
                     kind: b.kind,
+                    inner_arr_ty: 0,
+                    arr_ty: w.alloc_id(),
+                    struct_ty: w.alloc_id(),
+                    ptr_struct_ty: w.alloc_id(),
+                    ptr_elem_ty: w.alloc_id(),
+                    var_id: w.alloc_id(),
+                });
+            }
+            BindingKind::BindlessStorageBufferArray { .. } => {
+                binding_infos.push(BindingTypes {
+                    binding: b.binding,
+                    kind: b.kind,
+                    inner_arr_ty: w.alloc_id(),
                     arr_ty: w.alloc_id(),
                     struct_ty: w.alloc_id(),
                     ptr_struct_ty: w.alloc_id(),
@@ -626,6 +751,7 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                 binding_infos.push(BindingTypes {
                     binding: b.binding,
                     kind: b.kind,
+                    inner_arr_ty: 0,
                     arr_ty: 0,
                     struct_ty: 0,
                     ptr_struct_ty: t_ptr_accel.unwrap_or_else(|| w.alloc_id()),
@@ -637,6 +763,7 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                 binding_infos.push(BindingTypes {
                     binding: b.binding,
                     kind: b.kind,
+                    inner_arr_ty: 0,
                     arr_ty: 0,
                     struct_ty: 0,
                     ptr_struct_ty: t_ptr_img_2d.unwrap_or_else(|| w.alloc_id()),
@@ -648,6 +775,7 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                 binding_infos.push(BindingTypes {
                     binding: b.binding,
                     kind: b.kind,
+                    inner_arr_ty: 0,
                     arr_ty: 0,
                     struct_ty: 0,
                     ptr_struct_ty: t_ptr_img_2d_depth.unwrap_or_else(|| w.alloc_id()),
@@ -655,10 +783,11 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                     var_id: w.alloc_id(),
                 });
             }
-            BindingKind::SampledImage2dArray => {
+            BindingKind::SampledImage2dArray | BindingKind::BindlessSamplerArray => {
                 binding_infos.push(BindingTypes {
                     binding: b.binding,
                     kind: b.kind,
+                    inner_arr_ty: 0,
                     arr_ty: w.alloc_id(),
                     struct_ty: 0,
                     ptr_struct_ty: w.alloc_id(),
@@ -670,6 +799,7 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                 binding_infos.push(BindingTypes {
                     binding: b.binding,
                     kind: b.kind,
+                    inner_arr_ty: 0,
                     arr_ty: 0,
                     struct_ty: 0,
                     ptr_struct_ty: t_ptr_sampler.unwrap_or_else(|| w.alloc_id()),
@@ -682,19 +812,49 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
 
     // Pre-allocate NonUniform result IDs for bindless descriptor array accesses so
     // `OpDecorate %id NonUniform` can be emitted in Section 7 (Decorations).
+    struct BindlessSampleIds {
+        img_ptr: u32,
+        img_val: u32,
+        smp_ptr: u32,
+        smp_val: u32,
+        si_val: u32,
+    }
     let mut bindless_ids: BTreeMap<(BlockId, usize), (u32, u32, u32)> = BTreeMap::new();
+    let mut bindless_sample_ids: BTreeMap<(BlockId, usize), BindlessSampleIds> = BTreeMap::new();
+    let mut bindless_buf_ptr_ids: BTreeMap<(BlockId, usize), (u32, bool)> = BTreeMap::new();
     if uses_bindless_descriptors {
         for blk in &module.blocks {
             for (inst_idx, inst) in blk.ops.iter().enumerate() {
-                if matches!(inst.op, IrOp::SampleTexture2dArray { .. }) {
-                    bindless_ids.insert(
-                        (blk.id, inst_idx),
-                        (w.alloc_id(), w.alloc_id(), w.alloc_id()),
-                    );
+                match &inst.op {
+                    IrOp::SampleTexture2dArray { .. } => {
+                        bindless_ids.insert(
+                            (blk.id, inst_idx),
+                            (w.alloc_id(), w.alloc_id(), w.alloc_id()),
+                        );
+                    }
+                    IrOp::SampleBindlessTexture2d { .. } => {
+                        bindless_sample_ids.insert(
+                            (blk.id, inst_idx),
+                            BindlessSampleIds {
+                                img_ptr: w.alloc_id(),
+                                img_val: w.alloc_id(),
+                                smp_ptr: w.alloc_id(),
+                                smp_val: w.alloc_id(),
+                                si_val: w.alloc_id(),
+                            },
+                        );
+                    }
+                    IrOp::LoadBindlessStorageU32 { non_uniform, .. }
+                    | IrOp::StoreBindlessStorageU32 { non_uniform, .. } => {
+                        bindless_buf_ptr_ids
+                            .insert((blk.id, inst_idx), (w.alloc_id(), *non_uniform));
+                    }
+                    _ => {}
                 }
             }
         }
     }
+    let uses_non_uniform = uses_bindless_non_uniform_image || uses_bindless_non_uniform_buf;
 
     // 1. Capabilities
     w.emit(OP_CAPABILITY, &[CAP_SHADER]);
@@ -703,10 +863,18 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
     }
     if uses_subgroup {
         w.emit(OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM]);
-        w.emit(OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM_BALLOT]);
+    }
+    if uses_subgroup_vote {
+        w.emit(OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM_VOTE]);
     }
     if uses_subgroup_arithmetic {
         w.emit(OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM_ARITHMETIC]);
+    }
+    if uses_subgroup_ballot {
+        w.emit(OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM_BALLOT]);
+    }
+    if uses_subgroup_shuffle {
+        w.emit(OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM_SHUFFLE]);
     }
     if uses_quad {
         w.emit(OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM_QUAD]);
@@ -715,12 +883,28 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
         w.emit(OP_CAPABILITY, &[CAP_RAY_QUERY_KHR]);
     }
     if uses_bindless_descriptors {
-        w.emit(OP_CAPABILITY, &[CAP_SHADER_NON_UNIFORM]);
+        if uses_non_uniform {
+            w.emit(OP_CAPABILITY, &[CAP_SHADER_NON_UNIFORM]);
+        }
         w.emit(OP_CAPABILITY, &[CAP_RUNTIME_DESCRIPTOR_ARRAY]);
-        w.emit(
-            OP_CAPABILITY,
-            &[CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING],
-        );
+        if uses_bindless_sampled_image {
+            w.emit(OP_CAPABILITY, &[CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING]);
+            if uses_bindless_non_uniform_image {
+                w.emit(
+                    OP_CAPABILITY,
+                    &[CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING],
+                );
+            }
+        }
+        if uses_bindless_storage_buf {
+            w.emit(OP_CAPABILITY, &[CAP_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING]);
+            if uses_bindless_non_uniform_buf {
+                w.emit(
+                    OP_CAPABILITY,
+                    &[CAP_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING],
+                );
+            }
+        }
     }
 
     // 2. Extensions
@@ -749,6 +933,9 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
     }
     if let Some(sid) = gl_sub_id_var {
         ep_ops.push(sid);
+    }
+    if let Some(ssz) = gl_sub_size_var {
+        ep_ops.push(ssz);
     }
     if let Some(pv) = gl_pv_var {
         ep_ops.push(pv);
@@ -797,6 +984,9 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
             &[sid, DEC_BUILTIN, BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID],
         );
     }
+    if let Some(ssz) = gl_sub_size_var {
+        w.emit(OP_DECORATE, &[ssz, DEC_BUILTIN, BUILTIN_SUBGROUP_SIZE]);
+    }
     if let Some(pv_struct) = t_pv_struct {
         w.emit(OP_DECORATE, &[pv_struct, DEC_BLOCK]);
         w.emit(
@@ -830,10 +1020,21 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                 w.emit(OP_DECORATE, &[bi.var_id, DEC_DESCRIPTOR_SET, 0]);
                 w.emit(OP_DECORATE, &[bi.var_id, DEC_BINDING, bi.binding]);
             }
+            BindingKind::BindlessStorageBufferArray { readonly } => {
+                w.emit(OP_DECORATE, &[bi.inner_arr_ty, DEC_ARRAY_STRIDE, 4]);
+                w.emit(OP_DECORATE, &[bi.struct_ty, DEC_BLOCK]);
+                w.emit(OP_MEMBER_DECORATE, &[bi.struct_ty, 0, DEC_OFFSET, 0]);
+                w.emit(OP_DECORATE, &[bi.var_id, DEC_DESCRIPTOR_SET, 0]);
+                w.emit(OP_DECORATE, &[bi.var_id, DEC_BINDING, bi.binding]);
+                if readonly {
+                    w.emit(OP_DECORATE, &[bi.var_id, DEC_NON_WRITABLE]);
+                }
+            }
             BindingKind::AccelerationStructure
             | BindingKind::SampledImage2d
             | BindingKind::SampledDepthImage2d
             | BindingKind::SampledImage2dArray
+            | BindingKind::BindlessSamplerArray
             | BindingKind::Sampler => {
                 w.emit(OP_DECORATE, &[bi.var_id, DEC_DESCRIPTOR_SET, 0]);
                 w.emit(OP_DECORATE, &[bi.var_id, DEC_BINDING, bi.binding]);
@@ -844,6 +1045,45 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
         w.emit(OP_DECORATE, &[ptr_id, DEC_NON_UNIFORM]);
         w.emit(OP_DECORATE, &[img_val, DEC_NON_UNIFORM]);
         w.emit(OP_DECORATE, &[si_val, DEC_NON_UNIFORM]);
+    }
+    for (
+        &(blk_id, inst_idx),
+        &BindlessSampleIds {
+            img_ptr,
+            img_val,
+            smp_ptr,
+            smp_val,
+            si_val,
+        },
+    ) in &bindless_sample_ids
+    {
+        if let Some(blk) = module.blocks.iter().find(|b| b.id == blk_id) {
+            if let Some(inst) = blk.ops.get(inst_idx) {
+                if let IrOp::SampleBindlessTexture2d {
+                    image_non_uniform,
+                    sampler_non_uniform,
+                    ..
+                } = inst.op
+                {
+                    if image_non_uniform {
+                        w.emit(OP_DECORATE, &[img_ptr, DEC_NON_UNIFORM]);
+                        w.emit(OP_DECORATE, &[img_val, DEC_NON_UNIFORM]);
+                    }
+                    if sampler_non_uniform {
+                        w.emit(OP_DECORATE, &[smp_ptr, DEC_NON_UNIFORM]);
+                        w.emit(OP_DECORATE, &[smp_val, DEC_NON_UNIFORM]);
+                    }
+                    if image_non_uniform || sampler_non_uniform {
+                        w.emit(OP_DECORATE, &[si_val, DEC_NON_UNIFORM]);
+                    }
+                }
+            }
+        }
+    }
+    for &(ptr_id, non_uniform) in bindless_buf_ptr_ids.values() {
+        if non_uniform {
+            w.emit(OP_DECORATE, &[ptr_id, DEC_NON_UNIFORM]);
+        }
     }
 
     // 8. Types
@@ -996,6 +1236,24 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                     &[bi.ptr_struct_ty, SC_UNIFORM_CONSTANT, bi.arr_ty],
                 );
             }
+            BindingKind::BindlessSamplerArray => {
+                let samp = t_sampler.unwrap();
+                w.emit(OP_TYPE_RUNTIME_ARRAY, &[bi.arr_ty, samp]);
+                w.emit(
+                    OP_TYPE_POINTER,
+                    &[bi.ptr_struct_ty, SC_UNIFORM_CONSTANT, bi.arr_ty],
+                );
+            }
+            BindingKind::BindlessStorageBufferArray { .. } => {
+                w.emit(OP_TYPE_RUNTIME_ARRAY, &[bi.inner_arr_ty, t_u32]);
+                w.emit(OP_TYPE_STRUCT, &[bi.struct_ty, bi.inner_arr_ty]);
+                w.emit(OP_TYPE_RUNTIME_ARRAY, &[bi.arr_ty, bi.struct_ty]);
+                w.emit(
+                    OP_TYPE_POINTER,
+                    &[bi.ptr_struct_ty, SC_STORAGE_BUFFER, bi.arr_ty],
+                );
+                w.emit(OP_TYPE_POINTER, &[bi.ptr_elem_ty, SC_STORAGE_BUFFER, t_u32]);
+            }
             BindingKind::AccelerationStructure
             | BindingKind::SampledImage2d
             | BindingKind::SampledDepthImage2d
@@ -1009,6 +1267,9 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
     }
     if let (Some(sid), Some(ptr_u32)) = (gl_sub_id_var, t_ptr_in_u32) {
         w.emit(OP_VARIABLE, &[ptr_u32, sid, SC_INPUT]);
+    }
+    if let (Some(ssz), Some(ptr_u32)) = (gl_sub_size_var, t_ptr_in_u32) {
+        w.emit(OP_VARIABLE, &[ptr_u32, ssz, SC_INPUT]);
     }
     if let (Some(pv_var), Some(ptr_pv)) = (gl_pv_var, t_ptr_out_pv) {
         w.emit(OP_VARIABLE, &[ptr_pv, pv_var, SC_OUTPUT]);
@@ -1025,6 +1286,7 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
             | BindingKind::SampledImage2d
             | BindingKind::SampledDepthImage2d
             | BindingKind::SampledImage2dArray
+            | BindingKind::BindlessSamplerArray
             | BindingKind::Sampler => SC_UNIFORM_CONSTANT,
             BindingKind::UniformBuffer { .. } => SC_UNIFORM,
             _ => SC_STORAGE_BUFFER,
@@ -1152,6 +1414,14 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                     let sid_var = gl_sub_id_var.expect("sub id variable present");
                     let loaded = w.alloc_id();
                     w.emit(OP_LOAD, &[t_u32, loaded, sid_var]);
+                    if let Some(r) = inst.result {
+                        val_map.insert(r, loaded);
+                    }
+                }
+                IrOp::SubgroupSize => {
+                    let ssz_var = gl_sub_size_var.expect("sub size variable present");
+                    let loaded = w.alloc_id();
+                    w.emit(OP_LOAD, &[t_u32, loaded, ssz_var]);
                     if let Some(r) = inst.result {
                         val_map.insert(r, loaded);
                     }
@@ -1943,6 +2213,180 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                     }
                     val_map.insert(inst.result.unwrap(), texel_id);
                 }
+                IrOp::SampleBindlessTexture2d {
+                    image_array_binding,
+                    image_index,
+                    sampler_array_binding,
+                    sampler_index,
+                    uv,
+                    lod,
+                    ..
+                } => {
+                    let img_bi = binding_infos
+                        .iter()
+                        .find(|b| {
+                            b.binding == *image_array_binding
+                                && matches!(b.kind, BindingKind::SampledImage2dArray)
+                        })
+                        .ok_or_else(|| {
+                            AlError::invalid_input(
+                                "shader::spirv",
+                                format!(
+                                    "missing SampledImage2dArray binding {image_array_binding}"
+                                ),
+                            )
+                        })?;
+                    let samp_bi = binding_infos
+                        .iter()
+                        .find(|b| {
+                            b.binding == *sampler_array_binding
+                                && matches!(
+                                    b.kind,
+                                    BindingKind::BindlessSamplerArray | BindingKind::Sampler
+                                )
+                        })
+                        .ok_or_else(|| {
+                            AlError::invalid_input(
+                                "shader::spirv",
+                                format!(
+                                    "missing BindlessSamplerArray or Sampler binding {sampler_array_binding}"
+                                ),
+                            )
+                        })?;
+                    let img_ty = t_img_2d.unwrap();
+                    let ptr_img_ty = t_ptr_img_2d.unwrap();
+                    let samp_ty = t_sampler.unwrap();
+                    let ptr_samp_ty = t_ptr_sampler.unwrap();
+                    let si_ty = t_sampled_img_2d.unwrap();
+                    let BindlessSampleIds {
+                        img_ptr,
+                        img_val,
+                        smp_ptr,
+                        smp_val,
+                        si_val,
+                    } = bindless_sample_ids[&(blk.id, inst_idx)];
+                    let texel_id = w.alloc_id();
+                    w.emit(
+                        OP_ACCESS_CHAIN,
+                        &[ptr_img_ty, img_ptr, img_bi.var_id, lookup(*image_index)?],
+                    );
+                    w.emit(OP_LOAD, &[img_ty, img_val, img_ptr]);
+                    if matches!(samp_bi.kind, BindingKind::BindlessSamplerArray) {
+                        w.emit(
+                            OP_ACCESS_CHAIN,
+                            &[
+                                ptr_samp_ty,
+                                smp_ptr,
+                                samp_bi.var_id,
+                                lookup(*sampler_index)?,
+                            ],
+                        );
+                        w.emit(OP_LOAD, &[samp_ty, smp_val, smp_ptr]);
+                    } else {
+                        w.emit(OP_LOAD, &[samp_ty, smp_val, samp_bi.var_id]);
+                    }
+                    w.emit(OP_SAMPLED_IMAGE, &[si_ty, si_val, img_val, smp_val]);
+                    match lod {
+                        Some(lod_val) => {
+                            w.emit(
+                                OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+                                &[
+                                    t_v4f32,
+                                    texel_id,
+                                    si_val,
+                                    lookup(*uv)?,
+                                    0x2,
+                                    lookup(*lod_val)?,
+                                ],
+                            );
+                        }
+                        None if module.stage == ShaderStage::Fragment => {
+                            w.emit(
+                                OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+                                &[t_v4f32, texel_id, si_val, lookup(*uv)?],
+                            );
+                        }
+                        None => {
+                            let lod_zero = f32_map[&0.0f32.to_bits()];
+                            w.emit(
+                                OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+                                &[t_v4f32, texel_id, si_val, lookup(*uv)?, 0x2, lod_zero],
+                            );
+                        }
+                    }
+                    val_map.insert(inst.result.unwrap(), texel_id);
+                }
+                IrOp::LoadBindlessStorageU32 {
+                    buffer_array_binding,
+                    buffer_index,
+                    element_index,
+                    ..
+                } => {
+                    let bi = binding_infos
+                        .iter()
+                        .find(|b| {
+                            b.binding == *buffer_array_binding
+                                && matches!(b.kind, BindingKind::BindlessStorageBufferArray { .. })
+                        })
+                        .ok_or_else(|| {
+                            AlError::invalid_input(
+                                "shader::spirv",
+                                format!(
+                                    "missing BindlessStorageBufferArray binding {buffer_array_binding}"
+                                ),
+                            )
+                        })?;
+                    let (ptr_id, _) = bindless_buf_ptr_ids[&(blk.id, inst_idx)];
+                    let loaded_id = w.alloc_id();
+                    w.emit(
+                        OP_ACCESS_CHAIN,
+                        &[
+                            bi.ptr_elem_ty,
+                            ptr_id,
+                            bi.var_id,
+                            lookup(*buffer_index)?,
+                            c_i32_0,
+                            lookup(*element_index)?,
+                        ],
+                    );
+                    w.emit(OP_LOAD, &[t_u32, loaded_id, ptr_id]);
+                    val_map.insert(inst.result.unwrap(), loaded_id);
+                }
+                IrOp::StoreBindlessStorageU32 {
+                    buffer_array_binding,
+                    buffer_index,
+                    element_index,
+                    value,
+                    ..
+                } => {
+                    let bi = binding_infos
+                        .iter()
+                        .find(|b| {
+                            b.binding == *buffer_array_binding
+                                && matches!(b.kind, BindingKind::BindlessStorageBufferArray { .. })
+                        })
+                        .ok_or_else(|| {
+                            AlError::invalid_input(
+                                "shader::spirv",
+                                format!(
+                                    "missing BindlessStorageBufferArray binding {buffer_array_binding}"
+                                ),
+                            )
+                        })?;
+                    let (ptr_id, _) = bindless_buf_ptr_ids[&(blk.id, inst_idx)];
+                    w.emit(
+                        OP_ACCESS_CHAIN,
+                        &[
+                            bi.ptr_elem_ty,
+                            ptr_id,
+                            bi.var_id,
+                            lookup(*buffer_index)?,
+                            c_i32_0,
+                            lookup(*element_index)?,
+                        ],
+                    );
+                    w.emit(OP_STORE, &[ptr_id, lookup(*value)?]);
+                }
                 IrOp::UniformLoadScalar {
                     binding,
                     dword_index,
@@ -2083,6 +2527,76 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                         &[t_f32, sum_id, scope, GROUP_OP_REDUCE, lookup(*val)?],
                     );
                     val_map.insert(inst.result.unwrap(), sum_id);
+                }
+                IrOp::SubgroupElect => {
+                    let scope = u32_map[&SCOPE_SUBGROUP];
+                    let id = w.alloc_id();
+                    w.emit(OP_GROUP_NON_UNIFORM_ELECT, &[t_bool, id, scope]);
+                    val_map.insert(inst.result.unwrap(), id);
+                }
+                IrOp::SubgroupAll { pred } => {
+                    let scope = u32_map[&SCOPE_SUBGROUP];
+                    let id = w.alloc_id();
+                    w.emit(
+                        OP_GROUP_NON_UNIFORM_ALL,
+                        &[t_bool, id, scope, lookup(*pred)?],
+                    );
+                    val_map.insert(inst.result.unwrap(), id);
+                }
+                IrOp::SubgroupAny { pred } => {
+                    let scope = u32_map[&SCOPE_SUBGROUP];
+                    let id = w.alloc_id();
+                    w.emit(
+                        OP_GROUP_NON_UNIFORM_ANY,
+                        &[t_bool, id, scope, lookup(*pred)?],
+                    );
+                    val_map.insert(inst.result.unwrap(), id);
+                }
+                IrOp::SubgroupBroadcastFirst { val } => {
+                    let scope = u32_map[&SCOPE_SUBGROUP];
+                    let id = w.alloc_id();
+                    w.emit(
+                        OP_GROUP_NON_UNIFORM_BROADCAST_FIRST,
+                        &[res_ty, id, scope, lookup(*val)?],
+                    );
+                    val_map.insert(inst.result.unwrap(), id);
+                }
+                IrOp::SubgroupShuffle { val, lane } => {
+                    let scope = u32_map[&SCOPE_SUBGROUP];
+                    let id = w.alloc_id();
+                    w.emit(
+                        OP_GROUP_NON_UNIFORM_SHUFFLE,
+                        &[res_ty, id, scope, lookup(*val)?, lookup(*lane)?],
+                    );
+                    val_map.insert(inst.result.unwrap(), id);
+                }
+                IrOp::SubgroupGroupOp { kind, mode, val } => {
+                    let scope = u32_map[&SCOPE_SUBGROUP];
+                    let group_op = match mode {
+                        SubgroupScanMode::Reduce => GROUP_OP_REDUCE,
+                        SubgroupScanMode::InclusiveScan => GROUP_OP_INCLUSIVE_SCAN,
+                        SubgroupScanMode::ExclusiveScan => GROUP_OP_EXCLUSIVE_SCAN,
+                    };
+                    let spv_op = match kind {
+                        SubgroupOpKind::AddF32 => OP_GROUP_NON_UNIFORM_F_ADD,
+                        SubgroupOpKind::AddI32 | SubgroupOpKind::AddU32 => {
+                            OP_GROUP_NON_UNIFORM_I_ADD
+                        }
+                        SubgroupOpKind::MulF32 => OP_GROUP_NON_UNIFORM_F_MUL,
+                        SubgroupOpKind::MulI32 => OP_GROUP_NON_UNIFORM_I_MUL,
+                        SubgroupOpKind::MinF32 => OP_GROUP_NON_UNIFORM_F_MIN,
+                        SubgroupOpKind::MinI32 => OP_GROUP_NON_UNIFORM_S_MIN,
+                        SubgroupOpKind::MinU32 => OP_GROUP_NON_UNIFORM_U_MIN,
+                        SubgroupOpKind::MaxF32 => OP_GROUP_NON_UNIFORM_F_MAX,
+                        SubgroupOpKind::MaxI32 => OP_GROUP_NON_UNIFORM_S_MAX,
+                        SubgroupOpKind::MaxU32 => OP_GROUP_NON_UNIFORM_U_MAX,
+                        SubgroupOpKind::BitwiseAnd => OP_GROUP_NON_UNIFORM_BITWISE_AND,
+                        SubgroupOpKind::BitwiseOr => OP_GROUP_NON_UNIFORM_BITWISE_OR,
+                        SubgroupOpKind::BitwiseXor => OP_GROUP_NON_UNIFORM_BITWISE_XOR,
+                    };
+                    let id = w.alloc_id();
+                    w.emit(spv_op, &[res_ty, id, scope, group_op, lookup(*val)?]);
+                    val_map.insert(inst.result.unwrap(), id);
                 }
                 IrOp::WaveSplitMaskLo { mask64 } | IrOp::WaveSplitMaskHi { mask64 } => {
                     val_map.insert(inst.result.unwrap(), lookup(*mask64)?);
@@ -2376,6 +2890,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut uses_image_sampling = false;
     let mut uses_uniform_buffers = false;
     let mut uses_bindless_descriptors = false;
+    let mut uses_non_uniform_descriptors = false;
     let mut selection_merge_count = 0usize;
     let mut loop_merge_count = 0usize;
     let mut expect_merge_terminator = false;
@@ -2414,12 +2929,26 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         has_shader_cap = true;
                     } else if cap == CAP_RAY_QUERY_KHR {
                         has_ray_query_cap = true;
-                    } else if cap == CAP_GROUP_NON_UNIFORM || cap == CAP_GROUP_NON_UNIFORM_SHUFFLE {
+                    } else if cap == CAP_GROUP_NON_UNIFORM
+                        || cap == CAP_GROUP_NON_UNIFORM_VOTE
+                        || cap == CAP_GROUP_NON_UNIFORM_ARITHMETIC
+                        || cap == CAP_GROUP_NON_UNIFORM_BALLOT
+                        || cap == CAP_GROUP_NON_UNIFORM_SHUFFLE
+                        || cap == CAP_GROUP_NON_UNIFORM_QUAD
+                    {
                         uses_subgroup_ops = true;
-                    } else if cap == CAP_SHADER_NON_UNIFORM {
-                        has_non_uniform_cap = true;
-                    } else if cap == CAP_RUNTIME_DESCRIPTOR_ARRAY
+                    } else if cap == CAP_SHADER_NON_UNIFORM
+                        || cap == CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING
                         || cap == CAP_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
+                    {
+                        if cap == CAP_SHADER_NON_UNIFORM {
+                            has_non_uniform_cap = true;
+                        }
+                        uses_non_uniform_descriptors = true;
+                        uses_bindless_descriptors = true;
+                    } else if cap == CAP_RUNTIME_DESCRIPTOR_ARRAY
+                        || cap == CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING
+                        || cap == CAP_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING
                     {
                         if cap == CAP_RUNTIME_DESCRIPTOR_ARRAY {
                             has_runtime_desc_array_cap = true;
@@ -2437,6 +2966,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             }
             OP_DECORATE => {
                 if ops.get(1).copied() == Some(DEC_NON_UNIFORM) {
+                    uses_non_uniform_descriptors = true;
                     uses_bindless_descriptors = true;
                 }
             }
@@ -2466,13 +2996,26 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_TYPE_ACCELERATION_STRUCTURE_KHR => {
                 uses_ray_query = true;
             }
-            OP_GROUP_NON_UNIFORM_BALLOT
+            OP_GROUP_NON_UNIFORM_ELECT
+            | OP_GROUP_NON_UNIFORM_ALL
+            | OP_GROUP_NON_UNIFORM_ANY
+            | OP_GROUP_NON_UNIFORM_BROADCAST_FIRST
+            | OP_GROUP_NON_UNIFORM_BALLOT
             | OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT
             | OP_GROUP_NON_UNIFORM_SHUFFLE
             | OP_GROUP_NON_UNIFORM_I_ADD
             | OP_GROUP_NON_UNIFORM_F_ADD
             | OP_GROUP_NON_UNIFORM_I_MUL
             | OP_GROUP_NON_UNIFORM_F_MUL
+            | OP_GROUP_NON_UNIFORM_S_MIN
+            | OP_GROUP_NON_UNIFORM_U_MIN
+            | OP_GROUP_NON_UNIFORM_F_MIN
+            | OP_GROUP_NON_UNIFORM_S_MAX
+            | OP_GROUP_NON_UNIFORM_U_MAX
+            | OP_GROUP_NON_UNIFORM_F_MAX
+            | OP_GROUP_NON_UNIFORM_BITWISE_AND
+            | OP_GROUP_NON_UNIFORM_BITWISE_OR
+            | OP_GROUP_NON_UNIFORM_BITWISE_XOR
             | OP_GROUP_NON_UNIFORM_QUAD_BROADCAST
             | OP_GROUP_NON_UNIFORM_QUAD_SWAP => {
                 uses_subgroup_ops = true;
@@ -2596,6 +3139,10 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_ATOMIC_I_ADD
             | OP_PHI
             | OP_EXT_INST
+            | OP_GROUP_NON_UNIFORM_ELECT
+            | OP_GROUP_NON_UNIFORM_ALL
+            | OP_GROUP_NON_UNIFORM_ANY
+            | OP_GROUP_NON_UNIFORM_BROADCAST_FIRST
             | OP_GROUP_NON_UNIFORM_BALLOT
             | OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT
             | OP_GROUP_NON_UNIFORM_SHUFFLE
@@ -2603,6 +3150,15 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_GROUP_NON_UNIFORM_F_ADD
             | OP_GROUP_NON_UNIFORM_I_MUL
             | OP_GROUP_NON_UNIFORM_F_MUL
+            | OP_GROUP_NON_UNIFORM_S_MIN
+            | OP_GROUP_NON_UNIFORM_U_MIN
+            | OP_GROUP_NON_UNIFORM_F_MIN
+            | OP_GROUP_NON_UNIFORM_S_MAX
+            | OP_GROUP_NON_UNIFORM_U_MAX
+            | OP_GROUP_NON_UNIFORM_F_MAX
+            | OP_GROUP_NON_UNIFORM_BITWISE_AND
+            | OP_GROUP_NON_UNIFORM_BITWISE_OR
+            | OP_GROUP_NON_UNIFORM_BITWISE_XOR
             | OP_GROUP_NON_UNIFORM_QUAD_BROADCAST
             | OP_GROUP_NON_UNIFORM_QUAD_SWAP
             | OP_RAY_QUERY_PROCEED_KHR
@@ -2679,12 +3235,18 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             "RayQuery instructions require OpCapability RayQueryKHR and SPV_KHR_ray_query",
         ));
     }
-    if uses_bindless_descriptors
+    if uses_non_uniform_descriptors
         && (!has_non_uniform_cap || !has_runtime_desc_array_cap || !has_desc_indexing_ext)
     {
         return Err(AlError::parse(
             "shader::spirv",
-            "Bindless descriptor indexing requires OpCapability ShaderNonUniform, RuntimeDescriptorArray, and SPV_EXT_descriptor_indexing",
+            "Non-uniform bindless descriptor indexing requires OpCapability ShaderNonUniform, RuntimeDescriptorArray, and SPV_EXT_descriptor_indexing",
+        ));
+    }
+    if uses_bindless_descriptors && (!has_runtime_desc_array_cap || !has_desc_indexing_ext) {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "Bindless descriptor indexing requires OpCapability RuntimeDescriptorArray and SPV_EXT_descriptor_indexing",
         ));
     }
     if has_entry_point && execution_model == EXEC_MODEL_FRAGMENT && !has_origin_upper_left {
@@ -6582,5 +7144,247 @@ mod tests {
         assert!(!insts_comp
             .iter()
             .any(|(op, _)| *op == OP_IMAGE_SAMPLE_IMPLICIT_LOD));
+    }
+
+    #[test]
+    fn ir_sm66_bindless_uniform_vs_non_uniform_and_wave_intrinsics_emit_valid_spirv() {
+        use crate::ir::{BlockId, ShaderModule, StageTag};
+        use crate::passes::structurize_cfg;
+
+        // 1. Uniform dynamic bindless heap access: must NOT emit ShaderNonUniform / DEC_NON_UNIFORM
+        let mut uniform_mod = ShaderModule::new(
+            "bindless_uniform_cs",
+            ShaderStage::Compute,
+            [64, 1, 1],
+            vec![
+                BindingDesc {
+                    set: 0,
+                    binding: 80,
+                    kind: BindingKind::SampledImage2dArray,
+                    name: "tex_heap".to_owned(),
+                },
+                BindingDesc {
+                    set: 0,
+                    binding: 81,
+                    kind: BindingKind::BindlessStorageBufferArray { readonly: false },
+                    name: "buf_heap".to_owned(),
+                },
+                BindingDesc {
+                    set: 0,
+                    binding: 82,
+                    kind: BindingKind::BindlessSamplerArray,
+                    name: "smp_heap".to_owned(),
+                },
+            ],
+        );
+        let b0 = BlockId(0);
+        let c0 = uniform_mod.push_op(b0, IrType::U32, IrOp::ConstU32(0), StageTag::Shared);
+        let c1 = uniform_mod.push_op(b0, IrType::U32, IrOp::ConstU32(1), StageTag::Shared);
+        let half = uniform_mod.push_op(b0, IrType::F32, IrOp::ConstF32(0.5), StageTag::Shared);
+        let uv = uniform_mod.push_op(
+            b0,
+            IrType::Vec2F32,
+            IrOp::MakeVec2F32(half, half),
+            StageTag::Shared,
+        );
+        let texel = uniform_mod.push_op(
+            b0,
+            IrType::Vec4F32,
+            IrOp::SampleBindlessTexture2d {
+                image_array_binding: 80,
+                image_index: c0,
+                image_non_uniform: false,
+                sampler_array_binding: 82,
+                sampler_index: c1,
+                sampler_non_uniform: false,
+                uv,
+                lod: Some(half),
+            },
+            StageTag::Shared,
+        );
+        let r_f = uniform_mod.push_op(
+            b0,
+            IrType::F32,
+            IrOp::ExtractVecF32 {
+                vec: texel,
+                index: 0,
+            },
+            StageTag::Shared,
+        );
+        let r_u = uniform_mod.push_op(b0, IrType::U32, IrOp::CvtF32ToU32(r_f), StageTag::Shared);
+        let prev = uniform_mod.push_op(
+            b0,
+            IrType::U32,
+            IrOp::LoadBindlessStorageU32 {
+                buffer_array_binding: 81,
+                buffer_index: c0,
+                non_uniform: false,
+                element_index: c0,
+            },
+            StageTag::Shared,
+        );
+        let sum = uniform_mod.push_op(b0, IrType::U32, IrOp::AddU32(prev, r_u), StageTag::Shared);
+        uniform_mod.push_void_op(
+            b0,
+            IrOp::StoreBindlessStorageU32 {
+                buffer_array_binding: 81,
+                buffer_index: c1,
+                non_uniform: false,
+                element_index: c0,
+                value: sum,
+            },
+            StageTag::Shared,
+        );
+        structurize_cfg(&mut uniform_mod).expect("structurize");
+        let uniform_spv = emit_spirv(&uniform_mod).expect("emit uniform bindless SPIR-V");
+        let uniform_rep = validate_spirv(&uniform_spv.words).expect("validate uniform bindless");
+        assert!(uniform_rep.uses_bindless_descriptors);
+        assert!(!uniform_rep.uses_subgroup_ops);
+        let insts_u = iter_spirv_instructions(&uniform_spv.words);
+        let caps_u: Vec<u32> = insts_u
+            .iter()
+            .filter(|(op, _)| *op == OP_CAPABILITY)
+            .map(|(_, ops)| ops[0])
+            .collect();
+        assert!(caps_u.contains(&CAP_RUNTIME_DESCRIPTOR_ARRAY));
+        assert!(caps_u.contains(&CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING));
+        assert!(caps_u.contains(&CAP_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING));
+        assert!(!caps_u.contains(&CAP_SHADER_NON_UNIFORM));
+        assert!(!caps_u.contains(&CAP_GROUP_NON_UNIFORM));
+        assert!(!insts_u
+            .iter()
+            .any(|(op, ops)| *op == OP_DECORATE && ops.get(1) == Some(&DEC_NON_UNIFORM)));
+
+        // 2. Non-uniform bindless + full SM6.0-6.6 wave ops
+        let mut wave_mod = ShaderModule::new(
+            "wave_and_nonuniform_cs",
+            ShaderStage::Compute,
+            [64, 1, 1],
+            vec![BindingDesc {
+                set: 0,
+                binding: 81,
+                kind: BindingKind::BindlessStorageBufferArray { readonly: false },
+                name: "buf_heap".to_owned(),
+            }],
+        );
+        let gid_x = wave_mod.push_op(b0, IrType::U32, IrOp::GlobalInvocationIdX, StageTag::Shared);
+        let c1_w = wave_mod.push_op(b0, IrType::U32, IrOp::ConstU32(1), StageTag::Shared);
+        let c_true = wave_mod.push_op(b0, IrType::Bool, IrOp::ConstBool(true), StageTag::Shared);
+        let lane_sz = wave_mod.push_op(b0, IrType::U32, IrOp::SubgroupSize, StageTag::Shared);
+        let elect = wave_mod.push_op(b0, IrType::Bool, IrOp::SubgroupElect, StageTag::Shared);
+        let all_t = wave_mod.push_op(
+            b0,
+            IrType::Bool,
+            IrOp::SubgroupAll { pred: c_true },
+            StageTag::Shared,
+        );
+        let any_t = wave_mod.push_op(
+            b0,
+            IrType::Bool,
+            IrOp::SubgroupAny { pred: elect },
+            StageTag::Shared,
+        );
+        let bcast = wave_mod.push_op(
+            b0,
+            IrType::U32,
+            IrOp::SubgroupBroadcastFirst { val: lane_sz },
+            StageTag::Shared,
+        );
+        let shuf = wave_mod.push_op(
+            b0,
+            IrType::U32,
+            IrOp::SubgroupShuffle {
+                val: bcast,
+                lane: c1_w,
+            },
+            StageTag::Shared,
+        );
+        let red_xor = wave_mod.push_op(
+            b0,
+            IrType::U32,
+            IrOp::SubgroupGroupOp {
+                kind: SubgroupOpKind::BitwiseXor,
+                mode: SubgroupScanMode::Reduce,
+                val: shuf,
+            },
+            StageTag::Shared,
+        );
+        let scan_add = wave_mod.push_op(
+            b0,
+            IrType::U32,
+            IrOp::SubgroupGroupOp {
+                kind: SubgroupOpKind::AddU32,
+                mode: SubgroupScanMode::ExclusiveScan,
+                val: red_xor,
+            },
+            StageTag::Shared,
+        );
+        let sel = wave_mod.push_op(
+            b0,
+            IrType::U32,
+            IrOp::Select {
+                cond: any_t,
+                if_true: scan_add,
+                if_false: gid_x,
+            },
+            StageTag::Shared,
+        );
+        let final_v = wave_mod.push_op(
+            b0,
+            IrType::U32,
+            IrOp::Select {
+                cond: all_t,
+                if_true: sel,
+                if_false: gid_x,
+            },
+            StageTag::Shared,
+        );
+        wave_mod.push_void_op(
+            b0,
+            IrOp::StoreBindlessStorageU32 {
+                buffer_array_binding: 81,
+                buffer_index: gid_x,
+                non_uniform: true,
+                element_index: gid_x,
+                value: final_v,
+            },
+            StageTag::Shared,
+        );
+        structurize_cfg(&mut wave_mod).expect("structurize");
+        let wave_spv = emit_spirv(&wave_mod).expect("emit wave + nonuniform SPIR-V");
+        let wave_rep = validate_spirv(&wave_spv.words).expect("validate wave + nonuniform");
+        assert!(wave_rep.uses_subgroup_ops);
+        assert!(wave_rep.uses_bindless_descriptors);
+        let insts_w = iter_spirv_instructions(&wave_spv.words);
+        let caps_w: Vec<u32> = insts_w
+            .iter()
+            .filter(|(op, _)| *op == OP_CAPABILITY)
+            .map(|(_, ops)| ops[0])
+            .collect();
+        for req_cap in [
+            CAP_GROUP_NON_UNIFORM,
+            CAP_GROUP_NON_UNIFORM_VOTE,
+            CAP_GROUP_NON_UNIFORM_ARITHMETIC,
+            CAP_GROUP_NON_UNIFORM_BALLOT,
+            CAP_GROUP_NON_UNIFORM_SHUFFLE,
+            CAP_SHADER_NON_UNIFORM,
+            CAP_RUNTIME_DESCRIPTOR_ARRAY,
+            CAP_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING,
+        ] {
+            assert!(caps_w.contains(&req_cap), "missing capability {req_cap}");
+        }
+        let ops_w: Vec<u16> = insts_w.iter().map(|(op, _)| *op).collect();
+        assert!(ops_w.contains(&OP_GROUP_NON_UNIFORM_ELECT));
+        assert!(ops_w.contains(&OP_GROUP_NON_UNIFORM_ALL));
+        assert!(ops_w.contains(&OP_GROUP_NON_UNIFORM_ANY));
+        assert!(ops_w.contains(&OP_GROUP_NON_UNIFORM_BROADCAST_FIRST));
+        assert!(ops_w.contains(&OP_GROUP_NON_UNIFORM_SHUFFLE));
+        assert!(ops_w.contains(&OP_GROUP_NON_UNIFORM_BITWISE_XOR));
+        assert!(ops_w.contains(&OP_GROUP_NON_UNIFORM_I_ADD));
+        assert!(insts_w.iter().any(|(op, ops)| {
+            *op == OP_DECORATE
+                && ops.get(1) == Some(&DEC_BUILTIN)
+                && ops.get(2) == Some(&BUILTIN_SUBGROUP_SIZE)
+        }));
     }
 }

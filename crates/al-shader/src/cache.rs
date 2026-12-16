@@ -977,6 +977,11 @@ fn encode_binding_kind(buf: &mut Vec<u8>, kind: BindingKind) {
         BindingKind::SampledImage2dArray => buf.push(6),
         BindingKind::Sampler => buf.push(7),
         BindingKind::SampledDepthImage2d => buf.push(8),
+        BindingKind::BindlessStorageBufferArray { readonly } => {
+            buf.push(9);
+            buf.push(u8::from(readonly));
+        }
+        BindingKind::BindlessSamplerArray => buf.push(10),
     }
 }
 

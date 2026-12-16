@@ -28,6 +28,10 @@ pub const INFINITE: u32 = 0xFFFF_FFFF;
 pub const TLS_OUT_OF_INDEXES: u32 = 0xFFFF_FFFF;
 pub const FLS_OUT_OF_INDEXES: u32 = 0xFFFF_FFFF;
 pub const CONDITION_VARIABLE_LOCKMODE_SHARED: u32 = 0x0000_0001;
+pub const INIT_ONCE_CHECK_ONLY: u32 = 0x0000_0001;
+pub const INIT_ONCE_ASYNC: u32 = 0x0000_0002;
+pub const INIT_ONCE_INIT_FAILED: u32 = 0x0000_0004;
+pub const INIT_ONCE_CTX_RESERVED_BITS: usize = 2;
 pub const CREATE_WAITABLE_TIMER_MANUAL_RESET: u32 = 0x0000_0001;
 pub const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
 pub const MAX_TLS_SLOTS: u32 = 1088;
@@ -522,6 +526,36 @@ pub struct FiberRecord {
     pub switch_count: u64,
 }
 
+#[derive(Debug, Default)]
+struct InitOnceInner {
+    in_progress: bool,
+    completed: bool,
+    context: u64,
+}
+
+#[derive(Debug)]
+struct InitOnceState {
+    inner: Mutex<InitOnceInner>,
+    cv: Condvar,
+}
+
+impl InitOnceState {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(InitOnceInner::default()),
+            cv: Condvar::new(),
+        }
+    }
+}
+
+/// Result of calling [`ThreadingRuntime::init_once_begin_initialize`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InitOnceBeginResult {
+    pub succeeded: bool,
+    pub pending: bool,
+    pub context: u64,
+}
+
 /// Thread-safe Win64 thread, synchronization, dynamic TLS/FLS, fiber state, and waitable timer runtime.
 #[derive(Debug)]
 pub struct ThreadingRuntime {
@@ -536,6 +570,7 @@ pub struct ThreadingRuntime {
     fls: Arc<Mutex<FlsTable>>,
     srw_locks: Mutex<BTreeMap<u64, Arc<SrwLockState>>>,
     cond_vars: Mutex<BTreeMap<u64, Arc<ConditionVariableState>>>,
+    init_onces: Mutex<BTreeMap<u64, Arc<InitOnceState>>>,
     addr_wait_shards: Vec<Mutex<BTreeMap<u64, VecDeque<Arc<WaiterNode>>>>>,
     sync_objects: Mutex<BTreeMap<u64, SyncObject>>,
     any_signal: Arc<(Mutex<u64>, Condvar)>,
@@ -574,6 +609,7 @@ impl ThreadingRuntime {
             })),
             srw_locks: Mutex::new(BTreeMap::new()),
             cond_vars: Mutex::new(BTreeMap::new()),
+            init_onces: Mutex::new(BTreeMap::new()),
             addr_wait_shards,
             sync_objects: Mutex::new(BTreeMap::new()),
             any_signal: Arc::new((Mutex::new(0), Condvar::new())),
@@ -1274,19 +1310,24 @@ impl ThreadingRuntime {
     ///
     /// Enqueues the waiter before releasing `lock_addr` so concurrent `WakeConditionVariable` /
     /// `WakeAllConditionVariable` calls never lose a wakeup.
-    pub fn sleep_condition_variable_srw(
+    /// Enqueues a waiter on `cv_addr` BEFORE calling `unlock()`, then re-acquires via `relock()`.
+    pub fn sleep_condition_variable_with_unlock<U, R>(
         &self,
         cv_addr: u64,
-        lock_addr: u64,
         timeout_ms: u32,
-        flags: u32,
+        unlock: U,
+        relock: R,
+        api_name: &str,
         recorder: &FlightRecorder,
-    ) -> bool {
+    ) -> bool
+    where
+        U: FnOnce(),
+        R: FnOnce(),
+    {
         let cv_state = self.get_or_create_cv(cv_addr);
-        let shared_mode = (flags & CONDITION_VARIABLE_LOCKMODE_SHARED) != 0;
         let waiter = WaiterNode::new();
 
-        // Enqueue BEFORE releasing the SRW lock so any waker that acquires the lock
+        // Enqueue BEFORE releasing the lock so any waker that acquires the lock
         // afterwards is guaranteed to observe this waiter.
         {
             let mut q = cv_state
@@ -1296,11 +1337,7 @@ impl ThreadingRuntime {
             q.push_back(Arc::clone(&waiter));
         }
 
-        if shared_mode {
-            self.release_srw_lock_shared(lock_addr, recorder);
-        } else {
-            self.release_srw_lock_exclusive(lock_addr, recorder);
-        }
+        unlock();
 
         let woken = wait_on_node(&waiter, timeout_ms, || {
             let mut q = cv_state
@@ -1320,18 +1357,202 @@ impl ThreadingRuntime {
             }
         });
 
-        if shared_mode {
-            self.acquire_srw_lock_shared(lock_addr, recorder);
-        } else {
-            self.acquire_srw_lock_exclusive(lock_addr, recorder);
-        }
+        relock();
 
+        recorder.record_hle_call("KERNEL32.dll", api_name, HleCallDisposition::Handled);
+        woken
+    }
+
+    /// `SleepConditionVariableSRW` shim — atomically sleeps and releases/re-acquires the SRW lock.
+    pub fn sleep_condition_variable_srw(
+        &self,
+        cv_addr: u64,
+        lock_addr: u64,
+        timeout_ms: u32,
+        flags: u32,
+        recorder: &FlightRecorder,
+    ) -> bool {
+        let shared_mode = (flags & CONDITION_VARIABLE_LOCKMODE_SHARED) != 0;
+        self.sleep_condition_variable_with_unlock(
+            cv_addr,
+            timeout_ms,
+            || {
+                if shared_mode {
+                    self.release_srw_lock_shared(lock_addr, recorder);
+                } else {
+                    self.release_srw_lock_exclusive(lock_addr, recorder);
+                }
+            },
+            || {
+                if shared_mode {
+                    self.acquire_srw_lock_shared(lock_addr, recorder);
+                } else {
+                    self.acquire_srw_lock_exclusive(lock_addr, recorder);
+                }
+            },
+            "SleepConditionVariableSRW",
+            recorder,
+        )
+    }
+
+    fn get_or_create_init_once(&self, addr: u64) -> Arc<InitOnceState> {
+        let mut map = self
+            .init_onces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(
+            map.entry(addr)
+                .or_insert_with(|| Arc::new(InitOnceState::new())),
+        )
+    }
+
+    /// `InitOnceInitialize` shim — resets a one-time initialization structure at `init_once_addr`.
+    pub fn init_once_initialize(&self, init_once_addr: u64, recorder: &FlightRecorder) {
+        self.init_onces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(init_once_addr, Arc::new(InitOnceState::new()));
         recorder.record_hle_call(
             "KERNEL32.dll",
-            "SleepConditionVariableSRW",
+            "InitOnceInitialize",
             HleCallDisposition::Handled,
         );
-        woken
+    }
+
+    /// `InitOnceBeginInitialize` shim following Win32 synchronous, async, and check-only rules.
+    pub fn init_once_begin_initialize(
+        &self,
+        init_once_addr: u64,
+        flags: u32,
+        recorder: &FlightRecorder,
+    ) -> Result<InitOnceBeginResult, AlError> {
+        if (flags & INIT_ONCE_CHECK_ONLY) != 0 && (flags & INIT_ONCE_ASYNC) != 0 {
+            return Err(AlError::invalid_input(
+                "hle::threading",
+                "InitOnceBeginInitialize rejects simultaneous INIT_ONCE_CHECK_ONLY and INIT_ONCE_ASYNC",
+            ));
+        }
+        let state = self.get_or_create_init_once(init_once_addr);
+        let mut guard = state
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let result = loop {
+            if guard.completed {
+                break InitOnceBeginResult {
+                    succeeded: true,
+                    pending: false,
+                    context: guard.context,
+                };
+            }
+            if (flags & INIT_ONCE_CHECK_ONLY) != 0 {
+                break InitOnceBeginResult {
+                    succeeded: false,
+                    pending: false,
+                    context: 0,
+                };
+            }
+            if (flags & INIT_ONCE_ASYNC) != 0 || !guard.in_progress {
+                guard.in_progress = true;
+                break InitOnceBeginResult {
+                    succeeded: true,
+                    pending: true,
+                    context: 0,
+                };
+            }
+            guard = state
+                .cv
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        };
+        drop(guard);
+        recorder.record_hle_call(
+            "KERNEL32.dll",
+            "InitOnceBeginInitialize",
+            HleCallDisposition::Handled,
+        );
+        Ok(result)
+    }
+
+    /// `InitOnceComplete` shim completing or failing a pending one-time initialization.
+    pub fn init_once_complete(
+        &self,
+        init_once_addr: u64,
+        flags: u32,
+        context: u64,
+        recorder: &FlightRecorder,
+    ) -> bool {
+        let state = self.get_or_create_init_once(init_once_addr);
+        let mut guard = state
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ok = if (flags & INIT_ONCE_INIT_FAILED) != 0 {
+            if (flags & INIT_ONCE_ASYNC) != 0 || !guard.in_progress || guard.completed {
+                false
+            } else {
+                guard.in_progress = false;
+                state.cv.notify_one();
+                true
+            }
+        } else if guard.completed || !guard.in_progress {
+            false
+        } else {
+            guard.completed = true;
+            guard.in_progress = false;
+            guard.context = context;
+            state.cv.notify_all();
+            true
+        };
+        drop(guard);
+        recorder.record_hle_call(
+            "KERNEL32.dll",
+            "InitOnceComplete",
+            HleCallDisposition::Handled,
+        );
+        ok
+    }
+
+    /// `InitOnceExecuteOnce` shim guaranteeing `init_fn` succeeds at most once across threads.
+    pub fn init_once_execute_once<F>(
+        &self,
+        init_once_addr: u64,
+        mut init_fn: F,
+        context: &mut u64,
+        recorder: &FlightRecorder,
+    ) -> bool
+    where
+        F: FnMut(&mut u64) -> bool,
+    {
+        let Ok(begin) = self.init_once_begin_initialize(init_once_addr, 0, recorder) else {
+            return false;
+        };
+        if !begin.pending {
+            *context = begin.context;
+            recorder.record_hle_call(
+                "KERNEL32.dll",
+                "InitOnceExecuteOnce",
+                HleCallDisposition::Handled,
+            );
+            return begin.succeeded;
+        }
+        let mut local_ctx = *context;
+        let ok = if init_fn(&mut local_ctx) {
+            let completed = self.init_once_complete(init_once_addr, 0, local_ctx, recorder);
+            if completed {
+                *context = local_ctx;
+            }
+            completed
+        } else {
+            let _ = self.init_once_complete(init_once_addr, INIT_ONCE_INIT_FAILED, 0, recorder);
+            false
+        };
+        recorder.record_hle_call(
+            "KERNEL32.dll",
+            "InitOnceExecuteOnce",
+            HleCallDisposition::Handled,
+        );
+        ok
     }
 
     /// `WakeConditionVariable` shim — wakes at most one active waiter without losing signals.
@@ -2183,6 +2404,24 @@ impl ThreadingRuntime {
         } else {
             None
         }
+    }
+
+    /// Duplicates a tracked Event, Semaphore, Timer, or Thread handle (`DuplicateHandle`).
+    pub fn duplicate_handle(&self, handle: u64, recorder: &FlightRecorder) -> Option<u64> {
+        let mut map = self
+            .sync_objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cloned = map.get(&handle).cloned()?;
+        let dup = self.next_handle.fetch_add(1, Ordering::Relaxed);
+        map.insert(dup, cloned);
+        drop(map);
+        recorder.record_hle_call(
+            "KERNEL32.dll",
+            "DuplicateHandle",
+            HleCallDisposition::Handled,
+        );
+        Some(dup)
     }
 
     /// Closes an Event, Timer, or Thread handle, detaching running thread handles without blocking.
@@ -3257,5 +3496,163 @@ mod tests {
         assert_eq!(rt.wait_for_single_object(done, 2_000, &rec), WAIT_OBJECT_0);
         assert!(rt.close_handle(gate, &rec));
         assert!(rt.close_handle(done, &rec));
+    }
+
+    #[test]
+    fn init_once_execute_once_begin_complete_failure_retry_and_multithread_contention() {
+        use std::sync::atomic::AtomicUsize;
+
+        let rt = Arc::new(ThreadingRuntime::default());
+        let rec = test_recorder();
+        let once_addr = 0x1_0000_9000u64;
+
+        rt.init_once_initialize(once_addr, &rec);
+        let chk_before = rt
+            .init_once_begin_initialize(once_addr, INIT_ONCE_CHECK_ONLY, &rec)
+            .expect("check before init");
+        assert!(!chk_before.succeeded);
+
+        // First attempt fails -> releases waiter / next contender to retry
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut ctx_val = 0u64;
+        assert!(!rt.init_once_execute_once(
+            once_addr,
+            |_c| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                false
+            },
+            &mut ctx_val,
+            &rec,
+        ));
+
+        // Second wave across 8 contending threads -> callback succeeds EXACTLY once!
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut joins = Vec::new();
+        for _ in 0..8 {
+            let rt_c = Arc::clone(&rt);
+            let rec_c = rec.clone();
+            let calls_c = Arc::clone(&calls);
+            let bar_c = Arc::clone(&barrier);
+            joins.push(std::thread::spawn(move || {
+                bar_c.wait();
+                let mut local_ctx = 0u64;
+                let ok = rt_c.init_once_execute_once(
+                    once_addr,
+                    |ctx_out| {
+                        calls_c.fetch_add(1, Ordering::SeqCst);
+                        *ctx_out = 0xDEAD_C0DE_0045u64;
+                        true
+                    },
+                    &mut local_ctx,
+                    &rec_c,
+                );
+                assert!(ok);
+                assert_eq!(local_ctx, 0xDEAD_C0DE_0045u64);
+            }));
+        }
+        for j in joins {
+            j.join().unwrap();
+        }
+        // 1 failed attempt + 1 successful init = 2 calls total across 9 attempts
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let chk_after = rt
+            .init_once_begin_initialize(once_addr, INIT_ONCE_CHECK_ONLY, &rec)
+            .expect("check after init");
+        assert!(chk_after.succeeded);
+        assert!(!chk_after.pending);
+        assert_eq!(chk_after.context, 0xDEAD_C0DE_0045u64);
+
+        // INIT_ONCE_ASYNC loser loses cleanly
+        let async_addr = 0x1_0000_9100u64;
+        let b1 = rt
+            .init_once_begin_initialize(async_addr, INIT_ONCE_ASYNC, &rec)
+            .unwrap();
+        let b2 = rt
+            .init_once_begin_initialize(async_addr, INIT_ONCE_ASYNC, &rec)
+            .unwrap();
+        assert!(b1.pending && b2.pending);
+        assert!(rt.init_once_complete(async_addr, INIT_ONCE_ASYNC, 0x1110, &rec));
+        assert!(!rt.init_once_complete(async_addr, INIT_ONCE_ASYNC, 0x2220, &rec));
+        let final_async = rt
+            .init_once_begin_initialize(async_addr, INIT_ONCE_CHECK_ONLY, &rec)
+            .unwrap();
+        assert_eq!(final_async.context, 0x1110);
+    }
+
+    #[test]
+    fn multithread_srw_cv_and_wait_on_address_wake_all_race_free() {
+        let rt = Arc::new(ThreadingRuntime::default());
+        let rec = test_recorder();
+        let lock_addr = 0x2_0000_1000u64;
+        let cv_addr = 0x2_0000_1008u64;
+        rt.initialize_srw_lock(lock_addr, &rec);
+        rt.initialize_condition_variable(cv_addr, &rec);
+
+        let shared_ready = Arc::new(AtomicU32::new(0));
+        let wake_count = Arc::new(AtomicU32::new(0));
+        let futex_word = Arc::new(AtomicU32::new(0));
+        let futex_addr = 0x2_0000_2000u64;
+
+        let mut joins = Vec::new();
+        for _ in 0..4 {
+            let rt_c = Arc::clone(&rt);
+            let rec_c = rec.clone();
+            let ready_c = Arc::clone(&shared_ready);
+            let woke_c = Arc::clone(&wake_count);
+            joins.push(std::thread::spawn(move || {
+                rt_c.acquire_srw_lock_exclusive(lock_addr, &rec_c);
+                while ready_c.load(Ordering::Acquire) == 0 {
+                    assert!(
+                        rt_c.sleep_condition_variable_srw(cv_addr, lock_addr, INFINITE, 0, &rec_c)
+                    );
+                }
+                woke_c.fetch_add(1, Ordering::AcqRel);
+                rt_c.release_srw_lock_exclusive(lock_addr, &rec_c);
+            }));
+        }
+        // Let CV waiters park, then wake all under lock
+        std::thread::sleep(Duration::from_millis(25));
+        rt.acquire_srw_lock_exclusive(lock_addr, &rec);
+        shared_ready.store(1, Ordering::Release);
+        rt.wake_all_condition_variable(cv_addr, &rec);
+        rt.release_srw_lock_exclusive(lock_addr, &rec);
+        for j in joins {
+            j.join().unwrap();
+        }
+        assert_eq!(wake_count.load(Ordering::Acquire), 4);
+
+        // WaitOnAddress / WakeByAddressAll across 4 waiters
+        let mut addr_joins = Vec::new();
+        let cmp = 0u32.to_le_bytes();
+        let done_waiters = Arc::new(AtomicU32::new(0));
+        for _ in 0..4 {
+            let rt_c = Arc::clone(&rt);
+            let rec_c = rec.clone();
+            let word_c = Arc::clone(&futex_word);
+            let done_c = Arc::clone(&done_waiters);
+            addr_joins.push(std::thread::spawn(move || {
+                while word_c.load(Ordering::Acquire) == 0 {
+                    assert!(rt_c.wait_on_address_with_reader(
+                        futex_addr,
+                        &cmp,
+                        2_000,
+                        |_, dst| {
+                            dst.copy_from_slice(&word_c.load(Ordering::Acquire).to_le_bytes());
+                            true
+                        },
+                        &rec_c,
+                    ));
+                }
+                done_c.fetch_add(1, Ordering::AcqRel);
+            }));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        futex_word.store(1, Ordering::Release);
+        rt.wake_by_address_all(futex_addr, &rec);
+        for j in addr_joins {
+            j.join().unwrap();
+        }
+        assert_eq!(done_waiters.load(Ordering::Acquire), 4);
     }
 }

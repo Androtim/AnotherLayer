@@ -30,10 +30,10 @@ use crate::input::{
 use crate::loader_hle::{bcrypt_gen_random_vec, DynamicModuleRegistry, ProcLookup};
 use crate::resolver::{classify_import, resolve_import_symbol_name, ImportResolution};
 use crate::sys_services::{
-    GuestSystemInfo, LogicalProcessorInfoEx, LogicalProcessorRelation, StorageContainerHandle,
-    StorageProviderHandle, SysServicesRuntime,
+    GuestSystemInfo, LogicalProcessorInfoEx, LogicalProcessorRelation, ProcessorNumber,
+    StorageContainerHandle, StorageProviderHandle, SysServicesRuntime,
 };
-use crate::threading::{AsyncWorkerPool, ThreadingRuntime, INFINITE};
+use crate::threading::{AsyncWorkerPool, InitOnceBeginResult, ThreadingRuntime, INFINITE};
 use crate::veh::{
     GuestContextRecord, VehDispatchResult, VehHandle, VehManager, EXCEPTION_CONTINUE_EXECUTION,
     EXCEPTION_CONTINUE_SEARCH,
@@ -1508,6 +1508,18 @@ pub enum HleCallArgs {
         timeout_ms: u32,
         flags: u32,
     },
+    InitOnce {
+        init_once_addr: u64,
+        flags: u32,
+        context: u64,
+    },
+    SetThreadDescription {
+        thread_handle: u64,
+        description: String,
+    },
+    DebugString {
+        message: String,
+    },
     WaitOnAddress {
         addr: u64,
         compare_bytes: Vec<u8>,
@@ -1704,6 +1716,11 @@ pub enum HleCallArgs {
         port: IoCompletionPortHandle,
         timeout_ms: u32,
     },
+    GetQueuedCompletionStatusEx {
+        port: IoCompletionPortHandle,
+        max_entries: usize,
+        timeout_ms: u32,
+    },
     PostQueuedCompletionStatus {
         port: IoCompletionPortHandle,
         bytes_transferred: u32,
@@ -1838,8 +1855,11 @@ pub enum HleCallValue {
     MemoryBasicInfo(MemoryBasicInformation),
     IoCompletionPort(IoCompletionPortHandle),
     QueuedCompletion(Option<QueuedCompletionStatus>),
+    QueuedCompletionBatch(Vec<QueuedCompletionStatus>),
     OverlappedRequest(OverlappedRequestId),
     OverlappedResult(OverlappedResult),
+    InitOnceBegin(InitOnceBeginResult),
+    ProcessorNumber(ProcessorNumber),
     WsaData(Result<WsaDataInfo, i32>),
     AddrInfoList(Result<Vec<SandboxAddrInfo>, i32>),
     ModuleResult(Result<u64, u32>),
@@ -2471,6 +2491,90 @@ impl HleDispatchTable {
                     value: HleCallValue::Unit,
                 })
             }
+            "InitOnceInitialize" => {
+                let HleCallArgs::InitOnce { init_once_addr, .. } = args else {
+                    return Err(AlError::invalid_input(
+                        "hle::dispatch",
+                        "InitOnceInitialize requires HleCallArgs::InitOnce",
+                    ));
+                };
+                ctx.threading.init_once_initialize(init_once_addr, recorder);
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Unit,
+                })
+            }
+            "InitOnceBeginInitialize" => {
+                let HleCallArgs::InitOnce {
+                    init_once_addr,
+                    flags,
+                    ..
+                } = args
+                else {
+                    return Err(AlError::invalid_input(
+                        "hle::dispatch",
+                        "InitOnceBeginInitialize requires HleCallArgs::InitOnce",
+                    ));
+                };
+                let res =
+                    ctx.threading
+                        .init_once_begin_initialize(init_once_addr, flags, recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::InitOnceBegin(res),
+                })
+            }
+            "InitOnceComplete" => {
+                let HleCallArgs::InitOnce {
+                    init_once_addr,
+                    flags,
+                    context,
+                } = args
+                else {
+                    return Err(AlError::invalid_input(
+                        "hle::dispatch",
+                        "InitOnceComplete requires HleCallArgs::InitOnce",
+                    ));
+                };
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Bool(ctx.threading.init_once_complete(
+                        init_once_addr,
+                        flags,
+                        context,
+                        recorder,
+                    )),
+                })
+            }
+            "SetThreadDescription" => {
+                let HleCallArgs::SetThreadDescription {
+                    thread_handle,
+                    description,
+                } = args
+                else {
+                    return Err(AlError::invalid_input(
+                        "hle::dispatch",
+                        "SetThreadDescription requires HleCallArgs::SetThreadDescription",
+                    ));
+                };
+                ctx.threading
+                    .set_thread_description(thread_handle, description, recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Bool(true),
+                })
+            }
+            "GetThreadDescription" => {
+                let h = match args {
+                    HleCallArgs::Handle(h) => h,
+                    _ => u64::MAX - 1,
+                };
+                let desc = ctx.threading.get_thread_description(h, recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::OptionalString(Some(desc)),
+                })
+            }
             "WaitOnAddress" => {
                 let HleCallArgs::WaitOnAddress {
                     addr,
@@ -2703,6 +2807,7 @@ impl HleDispatchTable {
             }
             "CreateIoCompletionPort"
             | "GetQueuedCompletionStatus"
+            | "GetQueuedCompletionStatusEx"
             | "PostQueuedCompletionStatus"
             | "ReadFileOverlapped"
             | "ReadFileEx"
@@ -2737,7 +2842,13 @@ impl HleDispatchTable {
             | "GetSystemInfo"
             | "GetNativeSystemInfo"
             | "GetLogicalProcessorInformationEx"
+            | "GetCurrentProcessorNumberEx"
+            | "QueryThreadCycleTime"
             | "GetSystemTimeAsFileTime"
+            | "GetSystemTimePreciseAsFileTime"
+            | "IsDebuggerPresent"
+            | "OutputDebugStringA"
+            | "OutputDebugStringW"
             | "GetCommandLineA"
             | "GetCommandLineW"
             | "GetEnvironmentVariableA"
@@ -3107,6 +3218,11 @@ impl HleDispatchTable {
             | "SleepConditionVariableSRW"
             | "WakeConditionVariable"
             | "WakeAllConditionVariable"
+            | "InitOnceInitialize"
+            | "InitOnceBeginInitialize"
+            | "InitOnceComplete"
+            | "SetThreadDescription"
+            | "GetThreadDescription"
             | "WaitOnAddress"
             | "WakeByAddressSingle"
             | "WakeByAddressAll"
@@ -3407,6 +3523,91 @@ impl HleDispatchTable {
                             value: HleCallValue::Unit,
                         })
                     }
+                    "InitOnceInitialize" => {
+                        let HleCallArgs::InitOnce { init_once_addr, .. } = args else {
+                            return Err(AlError::invalid_input(
+                                "hle::dispatch_shared",
+                                "InitOnceInitialize requires HleCallArgs::InitOnce",
+                            ));
+                        };
+                        threading.init_once_initialize(init_once_addr, recorder);
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::Unit,
+                        })
+                    }
+                    "InitOnceBeginInitialize" => {
+                        let HleCallArgs::InitOnce {
+                            init_once_addr,
+                            flags,
+                            ..
+                        } = args
+                        else {
+                            return Err(AlError::invalid_input(
+                                "hle::dispatch_shared",
+                                "InitOnceBeginInitialize requires HleCallArgs::InitOnce",
+                            ));
+                        };
+                        let res = threading.init_once_begin_initialize(
+                            init_once_addr,
+                            flags,
+                            recorder,
+                        )?;
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::InitOnceBegin(res),
+                        })
+                    }
+                    "InitOnceComplete" => {
+                        let HleCallArgs::InitOnce {
+                            init_once_addr,
+                            flags,
+                            context,
+                        } = args
+                        else {
+                            return Err(AlError::invalid_input(
+                                "hle::dispatch_shared",
+                                "InitOnceComplete requires HleCallArgs::InitOnce",
+                            ));
+                        };
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::Bool(threading.init_once_complete(
+                                init_once_addr,
+                                flags,
+                                context,
+                                recorder,
+                            )),
+                        })
+                    }
+                    "SetThreadDescription" => {
+                        let HleCallArgs::SetThreadDescription {
+                            thread_handle,
+                            description,
+                        } = args
+                        else {
+                            return Err(AlError::invalid_input(
+                                "hle::dispatch_shared",
+                                "SetThreadDescription requires HleCallArgs::SetThreadDescription",
+                            ));
+                        };
+                        threading.set_thread_description(thread_handle, description, recorder)?;
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::Bool(true),
+                        })
+                    }
+                    "GetThreadDescription" => {
+                        let h = match args {
+                            HleCallArgs::Handle(h) => h,
+                            _ => u64::MAX - 1,
+                        };
+                        let desc = threading.get_thread_description(h, recorder)?;
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::OptionalString(Some(desc)),
+                        })
+                    }
                     "WaitOnAddress" => {
                         let HleCallArgs::WaitOnAddress {
                             addr,
@@ -3679,6 +3880,7 @@ impl HleDispatchTable {
             }
             "CreateIoCompletionPort"
             | "GetQueuedCompletionStatus"
+            | "GetQueuedCompletionStatusEx"
             | "PostQueuedCompletionStatus"
             | "ReadFileOverlapped"
             | "ReadFileEx"
@@ -3770,7 +3972,13 @@ impl HleDispatchTable {
             | "GetSystemInfo"
             | "GetNativeSystemInfo"
             | "GetLogicalProcessorInformationEx"
+            | "GetCurrentProcessorNumberEx"
+            | "QueryThreadCycleTime"
             | "GetSystemTimeAsFileTime"
+            | "GetSystemTimePreciseAsFileTime"
+            | "IsDebuggerPresent"
+            | "OutputDebugStringA"
+            | "OutputDebugStringW"
             | "GetCommandLineA"
             | "GetCommandLineW"
             | "GetEnvironmentVariableA"
@@ -4151,6 +4359,29 @@ fn dispatch_async_io_symbol(
                 value: HleCallValue::QueuedCompletion(pkt),
             })
         }
+        "GetQueuedCompletionStatusEx" => {
+            let HleCallArgs::GetQueuedCompletionStatusEx {
+                port,
+                max_entries,
+                timeout_ms,
+            } = args
+            else {
+                return Err(AlError::invalid_input(
+                    "hle::dispatch",
+                    "GetQueuedCompletionStatusEx requires HleCallArgs::GetQueuedCompletionStatusEx",
+                ));
+            };
+            let pkts = async_io.get_queued_completion_status_ex(
+                port,
+                max_entries,
+                timeout_ms,
+                recorder,
+            )?;
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::QueuedCompletionBatch(pkts),
+            })
+        }
         "PostQueuedCompletionStatus" => {
             let HleCallArgs::PostQueuedCompletionStatus {
                 port,
@@ -4282,6 +4513,39 @@ fn dispatch_sys_services_symbol(
             disposition: HleCallDisposition::Handled,
             value: HleCallValue::U64(sys.get_system_time_as_file_time(recorder)),
         }),
+        "GetSystemTimePreciseAsFileTime" => Ok(HleCallOutcome {
+            disposition: HleCallDisposition::Handled,
+            value: HleCallValue::U64(sys.get_system_time_precise_as_file_time(recorder)),
+        }),
+        "GetCurrentProcessorNumberEx" => Ok(HleCallOutcome {
+            disposition: HleCallDisposition::Handled,
+            value: HleCallValue::ProcessorNumber(sys.get_current_processor_number_ex(recorder)),
+        }),
+        "QueryThreadCycleTime" => {
+            let thread_handle = match args {
+                HleCallArgs::Handle(h) => h,
+                _ => u64::MAX - 1,
+            };
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::U64(sys.query_thread_cycle_time(thread_handle, recorder)),
+            })
+        }
+        "IsDebuggerPresent" => Ok(HleCallOutcome {
+            disposition: HleCallDisposition::Handled,
+            value: HleCallValue::Bool(sys.is_debugger_present(recorder)),
+        }),
+        "OutputDebugStringA" | "OutputDebugStringW" => {
+            let msg = match args {
+                HleCallArgs::DebugString { message } => message,
+                _ => String::new(),
+            };
+            sys.output_debug_string(symbol == "OutputDebugStringW", &msg, recorder);
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::Unit,
+            })
+        }
         "GetCommandLineA" | "GetCommandLineW" => Ok(HleCallOutcome {
             disposition: HleCallDisposition::Handled,
             value: HleCallValue::OptionalString(Some(

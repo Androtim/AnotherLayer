@@ -67,6 +67,35 @@ pub enum BindingKind {
     SampledDepthImage2d,
     SampledImage2dArray,
     Sampler,
+    BindlessStorageBufferArray { readonly: bool },
+    BindlessSamplerArray,
+}
+
+/// Wave/subgroup collective or scan operation kind mapped to SPIR-V `GroupNonUniform` ops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubgroupOpKind {
+    AddF32,
+    AddI32,
+    AddU32,
+    MulF32,
+    MulI32,
+    MinF32,
+    MinI32,
+    MinU32,
+    MaxF32,
+    MaxI32,
+    MaxU32,
+    BitwiseAnd,
+    BitwiseOr,
+    BitwiseXor,
+}
+
+/// `GroupOperation` mode for SPIR-V `GroupNonUniform` arithmetic and bitwise instructions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubgroupScanMode {
+    Reduce,
+    InclusiveScan,
+    ExclusiveScan,
 }
 
 /// Resource descriptor binding in descriptor set 0.
@@ -354,6 +383,51 @@ pub enum IrOp {
     },
     RayQueryCommittedFrontFace {
         rq: ValueId,
+    },
+
+    // SM 6.0-6.6 portable subgroup & bindless descriptor heap ops
+    SubgroupSize,
+    SubgroupElect,
+    SubgroupAll {
+        pred: ValueId,
+    },
+    SubgroupAny {
+        pred: ValueId,
+    },
+    SubgroupBroadcastFirst {
+        val: ValueId,
+    },
+    SubgroupShuffle {
+        val: ValueId,
+        lane: ValueId,
+    },
+    SubgroupGroupOp {
+        kind: SubgroupOpKind,
+        mode: SubgroupScanMode,
+        val: ValueId,
+    },
+    SampleBindlessTexture2d {
+        image_array_binding: u32,
+        image_index: ValueId,
+        image_non_uniform: bool,
+        sampler_array_binding: u32,
+        sampler_index: ValueId,
+        sampler_non_uniform: bool,
+        uv: ValueId,
+        lod: Option<ValueId>,
+    },
+    LoadBindlessStorageU32 {
+        buffer_array_binding: u32,
+        buffer_index: ValueId,
+        non_uniform: bool,
+        element_index: ValueId,
+    },
+    StoreBindlessStorageU32 {
+        buffer_array_binding: u32,
+        buffer_index: ValueId,
+        non_uniform: bool,
+        element_index: ValueId,
+        value: ValueId,
     },
 }
 

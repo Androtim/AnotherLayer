@@ -8,7 +8,7 @@ use al_core::{
     AlError, ErrorKind, FlightRecorder, HleCallDisposition, SubsystemDomain, TelemetryValue,
 };
 use al_loader::{lookup_runtime_function, normalize_runtime_functions, RuntimeFunction};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{fence, AtomicU64, Ordering};
@@ -230,9 +230,10 @@ impl LogicalProcessorInfoEx {
         out[0..4].copy_from_slice(&relation.to_le_bytes());
         out[4..8].copy_from_slice(&(size as u32).to_le_bytes());
         if relation == 0 {
+            // PROCESSOR_RELATIONSHIP: Flags(8), EfficiencyClass(9), Reserved[20](10..30), GroupCount(30..32)
             out[8] = flags;
-            out[9] = 1;
-            out[28..30].copy_from_slice(&1u16.to_le_bytes());
+            out[9] = 0;
+            out[30..32].copy_from_slice(&1u16.to_le_bytes());
             out[32..40].copy_from_slice(&active_mask.to_le_bytes());
         } else if relation == 2 {
             // CACHE_RELATIONSHIP (Level 1, Associativity 8, LineSize 64, CacheSize, Type=Unified)
@@ -289,6 +290,8 @@ struct RegisteredPdataModule {
     functions: Vec<RuntimeFunction>,
 }
 
+const MAX_DEBUG_STRING_LOG: usize = 256;
+
 /// Thread-safe system services runtime: monotonic high-res timers, kernel waitable
 /// Event/Semaphore forwarding, local user profile ID, and sandboxed container storage.
 #[derive(Debug)]
@@ -303,6 +306,7 @@ pub struct SysServicesRuntime {
     command_line: Mutex<String>,
     sandbox_env: Mutex<BTreeMap<String, String>>,
     pdata_modules: Mutex<Vec<RegisteredPdataModule>>,
+    debug_strings: Mutex<VecDeque<String>>,
 }
 
 impl SysServicesRuntime {
@@ -336,6 +340,7 @@ impl SysServicesRuntime {
             command_line: Mutex::new("\"C:\\Program Files\\AnotherLayer\\guest.exe\"".to_owned()),
             sandbox_env: Mutex::new(env),
             pdata_modules: Mutex::new(Vec::new()),
+            debug_strings: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -403,6 +408,83 @@ impl SysServicesRuntime {
             HleCallDisposition::Handled,
         );
         WINDOWS_TO_UNIX_EPOCH_100NS.saturating_add(unix_100ns)
+    }
+
+    /// `GetSystemTimePreciseAsFileTime` returning high-precision UTC 100-ns intervals since `1601-01-01`.
+    pub fn get_system_time_precise_as_file_time(&self, recorder: &FlightRecorder) -> u64 {
+        let unix_100ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0u64, |d| (d.as_nanos() / 100) as u64);
+        recorder.record_hle_call(
+            KERNEL32_DLL,
+            "GetSystemTimePreciseAsFileTime",
+            HleCallDisposition::Handled,
+        );
+        WINDOWS_TO_UNIX_EPOCH_100NS.saturating_add(unix_100ns)
+    }
+
+    /// `QueryThreadCycleTime` shim returning monotonic virtual CPU cycles (~3.0 GHz derived from QPC).
+    pub fn query_thread_cycle_time(&self, _thread_handle: u64, recorder: &FlightRecorder) -> u64 {
+        let cycles = self.clock.sample_qpc().saturating_mul(300);
+        recorder.record_hle_call(
+            KERNEL32_DLL,
+            "QueryThreadCycleTime",
+            HleCallDisposition::Handled,
+        );
+        cycles
+    }
+
+    /// `IsDebuggerPresent` shim — always returns `false` (`0`) under HLE execution.
+    pub fn is_debugger_present(&self, recorder: &FlightRecorder) -> bool {
+        recorder.record_hle_call(
+            KERNEL32_DLL,
+            "IsDebuggerPresent",
+            HleCallDisposition::Handled,
+        );
+        false
+    }
+
+    /// `OutputDebugStringA` / `OutputDebugStringW` shim logging guest diagnostic strings into
+    /// both `FlightRecorder` and a bounded ring buffer for inspection.
+    pub fn output_debug_string(&self, wide: bool, message: &str, recorder: &FlightRecorder) {
+        let api_name = if wide {
+            "OutputDebugStringW"
+        } else {
+            "OutputDebugStringA"
+        };
+        let sanitized = message.trim_end_matches('\0').to_owned();
+        {
+            let mut log = self
+                .debug_strings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if log.len() >= MAX_DEBUG_STRING_LOG {
+                log.pop_front();
+            }
+            log.push_back(sanitized.clone());
+        }
+        let mut fields = BTreeMap::new();
+        fields.insert("api".to_owned(), TelemetryValue::Str(api_name.to_owned()));
+        fields.insert("message".to_owned(), TelemetryValue::Str(sanitized.clone()));
+        recorder.emit_event(
+            SubsystemDomain::Hle,
+            "hle.output_debug_string",
+            None,
+            sanitized,
+            fields,
+        );
+        recorder.record_hle_call(KERNEL32_DLL, api_name, HleCallDisposition::Handled);
+    }
+
+    /// Returns a snapshot of captured `OutputDebugStringA/W` messages in FIFO order.
+    #[must_use]
+    pub fn recent_debug_strings(&self) -> Vec<String> {
+        self.debug_strings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// Updates the sandboxed guest command line returned by `GetCommandLineA`/`W`.
@@ -1271,7 +1353,13 @@ mod tests {
         let topo =
             sys.get_logical_processor_information_ex(LogicalProcessorRelation::ProcessorCore, &rec);
         assert_eq!(topo.logical_processors, info.number_of_processors);
-        assert_eq!(topo.to_win64_bytes().len(), 48);
+        let topo_bytes = topo.to_win64_bytes();
+        assert_eq!(topo_bytes.len(), 48);
+        assert_eq!(u16::from_le_bytes([topo_bytes[30], topo_bytes[31]]), 1);
+        assert_eq!(
+            u64::from_le_bytes(topo_bytes[32..40].try_into().unwrap()),
+            info.active_processor_mask
+        );
         let topo_all =
             sys.get_logical_processor_information_ex(LogicalProcessorRelation::All, &rec);
         assert!(topo_all.to_win64_bytes().len() > 48);
@@ -1280,7 +1368,19 @@ mod tests {
         assert!(u32::from(proc_num.number) < info.number_of_processors.max(1));
 
         let ft = sys.get_system_time_as_file_time(&rec);
+        let ft_precise = sys.get_system_time_precise_as_file_time(&rec);
         assert!(ft > WINDOWS_TO_UNIX_EPOCH_100NS);
+        assert!(ft_precise >= ft);
+        let c0 = sys.query_thread_cycle_time(u64::MAX - 1, &rec);
+        let c1 = sys.query_thread_cycle_time(u64::MAX - 1, &rec);
+        assert!(c1 > c0);
+        assert!(!sys.is_debugger_present(&rec));
+        sys.output_debug_string(false, "[al] boot diag A", &rec);
+        sys.output_debug_string(true, "[al] boot diag W", &rec);
+        assert_eq!(
+            sys.recent_debug_strings(),
+            vec!["[al] boot diag A".to_owned(), "[al] boot diag W".to_owned()]
+        );
 
         sys.set_command_line("\"T:\\bin\\guest.exe\" --profile=boot");
         assert!(sys.get_command_line(true, &rec).contains("--profile=boot"));

@@ -4,8 +4,8 @@
     {
       "date": "2026-12-16",
       "file": "2026-12-16.json",
-      "title": "Day 2: Build 2 Core GPU Engineering — Modular Vulkan Executor, Real Hardware GPU Timestamps & Persistent Pipeline/Shader Caching (Entries #20–#44)",
-      "stage": "Build 2 Core GPU Engineering Verified (Entries #20–#44)",
+      "title": "Day 2: Build 2 Milestone — SM6.6 DXIL Bindless & Wave Intrinsics, Deep Win64 HLE & Core GPU Engineering (Entries #20–#45)",
+      "stage": "Build 2 SM6.6 DXIL & Deep Win64 HLE Verified (Entries #20–#45)",
       "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"]
     },
     {
