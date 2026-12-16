@@ -2185,7 +2185,7 @@ impl ThreadingRuntime {
         }
     }
 
-    /// Closes an Event or Thread handle, joining completed/running thread handles cleanly.
+    /// Closes an Event, Timer, or Thread handle, detaching running thread handles without blocking.
     pub fn close_handle(&self, handle: u64, recorder: &FlightRecorder) -> bool {
         let removed = self
             .sync_objects
@@ -2200,9 +2200,7 @@ impl ThreadingRuntime {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .join_handle
                     .take();
-                if let Some(jh) = join {
-                    let _ = jh.join();
-                }
+                drop(join);
             } else if let SyncObject::Timer(timer) = obj {
                 let mut g = timer
                     .inner
@@ -3227,5 +3225,37 @@ mod tests {
         assert!(rt.delete_fiber(worker_fiber, &rec));
         assert!(rt.delete_fiber(main_fiber, &rec));
         assert_eq!(rt.get_current_fiber(&rec), 0);
+    }
+
+    #[test]
+    fn close_handle_detaches_running_thread_without_blocking() {
+        let rt = Arc::new(ThreadingRuntime::default());
+        let rec = test_recorder();
+        let gate = rt.create_event(true, false, &rec);
+        let done = rt.create_event(true, false, &rec);
+
+        let rt_worker = Arc::clone(&rt);
+        let rec_worker = rec.clone();
+        let (worker_handle, _tid) = rt
+            .spawn_thread(
+                "close-handle-detach-worker",
+                Box::new(move || {
+                    assert_eq!(
+                        rt_worker.wait_for_single_object(gate, INFINITE, &rec_worker),
+                        WAIT_OBJECT_0
+                    );
+                    assert!(rt_worker.set_event(done, &rec_worker));
+                    0
+                }),
+                &rec,
+            )
+            .unwrap();
+
+        // Closing the handle while the worker is blocked on `gate` must detach immediately.
+        assert!(rt.close_handle(worker_handle, &rec));
+        assert!(rt.set_event(gate, &rec));
+        assert_eq!(rt.wait_for_single_object(done, 2_000, &rec), WAIT_OBJECT_0);
+        assert!(rt.close_handle(gate, &rec));
+        assert!(rt.close_handle(done, &rec));
     }
 }

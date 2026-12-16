@@ -350,6 +350,7 @@ impl Pe64Runtime {
             arg1,
             arg2,
             arg3,
+            0,
         )
     }
 
@@ -934,32 +935,49 @@ fn find_exec_trampoline_cursor(pe: &Pe64Image, mapped: &[u8]) -> Option<u32> {
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
+fn emit_iat_thunk_with_target(
+    arena: &mut ExecutableThunkArena,
+    slot_ctx: *const IatSlotContext,
+    fn_addr: u64,
+) -> Result<u64, AlError> {
+    // Win64 ABI x86-64 trampoline preserving RCX, RDX, R8, R9, forwarding caller's
+    // 5th stack argument (`[rsp + 0x70]` after `sub rsp, 0x48`) to `[rsp + 0x20]`,
+    // and passing `slot_ctx` as the 6th argument in `[rsp + 0x28]`:
+    //   sub rsp, 0x48                    ; 48 83 EC 48
+    //   mov rax, qword ptr [rsp + 0x70]  ; 48 8B 44 24 70
+    //   mov qword ptr [rsp + 0x20], rax  ; 48 89 44 24 20
+    //   mov rax, imm64 (slot_ctx)        ; 48 B8 <8B>
+    //   mov qword ptr [rsp + 0x28], rax  ; 48 89 44 24 28
+    //   mov rax, imm64 (trampoline_fn)   ; 48 B8 <8B>
+    //   call rax                         ; FF D0
+    //   add rsp, 0x48                    ; 48 83 C4 48
+    //   ret                              ; C3
+    let ctx_addr = slot_ctx as usize as u64;
+    let mut stub = Vec::with_capacity(46);
+    stub.extend_from_slice(&[0x48, 0x83, 0xEC, 0x48]);
+    stub.extend_from_slice(&[0x48, 0x8B, 0x44, 0x24, 0x70]);
+    stub.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x20]);
+    stub.extend_from_slice(&[0x48, 0xB8]);
+    stub.extend_from_slice(&ctx_addr.to_le_bytes());
+    stub.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x28]);
+    stub.extend_from_slice(&[0x48, 0xB8]);
+    stub.extend_from_slice(&fn_addr.to_le_bytes());
+    stub.extend_from_slice(&[0xFF, 0xD0]);
+    stub.extend_from_slice(&[0x48, 0x83, 0xC4, 0x48, 0xC3]);
+    arena.emit_stub(&stub)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn emit_iat_thunk(
     arena: &mut ExecutableThunkArena,
     slot_ctx: *const IatSlotContext,
     _flat_idx: usize,
 ) -> Result<u64, AlError> {
-    // Win64 ABI x86-64 trampoline preserving RCX, RDX, R8, R9 and forwarding `slot_ctx`
-    // as the 5th stack argument `[rsp + 0x20]` to `al_iat_trampoline`:
-    //   mov rax, imm64 (slot_ctx)         ; 48 B8 <8B>
-    //   sub rsp, 0x38                     ; 48 83 EC 38
-    //   mov qword ptr [rsp + 0x20], rax   ; 48 89 44 24 20
-    //   mov rax, imm64 (trampoline_fn)    ; 48 B8 <8B>
-    //   call rax                          ; FF D0
-    //   add rsp, 0x38                     ; 48 83 C4 38
-    //   ret                               ; C3
-    let fn_addr = al_iat_trampoline as *const () as usize as u64;
-    let ctx_addr = slot_ctx as usize as u64;
-    let mut stub = Vec::with_capacity(36);
-    stub.extend_from_slice(&[0x48, 0xB8]);
-    stub.extend_from_slice(&ctx_addr.to_le_bytes());
-    stub.extend_from_slice(&[0x48, 0x83, 0xEC, 0x38]);
-    stub.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x20]);
-    stub.extend_from_slice(&[0x48, 0xB8]);
-    stub.extend_from_slice(&fn_addr.to_le_bytes());
-    stub.extend_from_slice(&[0xFF, 0xD0]);
-    stub.extend_from_slice(&[0x48, 0x83, 0xC4, 0x38, 0xC3]);
-    arena.emit_stub(&stub)
+    emit_iat_thunk_with_target(
+        arena,
+        slot_ctx,
+        al_iat_trampoline as *const () as usize as u64,
+    )
 }
 
 #[cfg(not(all(windows, target_arch = "x86_64")))]
@@ -978,6 +996,7 @@ extern "win64" fn al_iat_trampoline(
     arg1: u64,
     arg2: u64,
     arg3: u64,
+    arg4: u64,
     slot_ctx: *const IatSlotContext,
 ) -> u64 {
     if slot_ctx.is_null() {
@@ -994,6 +1013,7 @@ extern "win64" fn al_iat_trampoline(
             arg1,
             arg2,
             arg3,
+            arg4,
         )
         .unwrap_or(u64::MAX)
     }
@@ -1192,7 +1212,9 @@ fn dispatch_iat_call(
     arg1: u64,
     arg2: u64,
     arg3: u64,
+    arg4: u64,
 ) -> Result<u64, AlError> {
+    let _ = arg4;
     let symbol_name = resolve_import_symbol_name(dll_name, symbol_name);
 
     // Handle Win64 pointer-heavy or thread-spawning ABI shims cleanly.
@@ -2317,8 +2339,85 @@ fn dispatch_iat_call(
 
 #[cfg(all(test, windows, target_arch = "x86_64"))]
 mod tests {
-    use super::win64_abi_mem;
+    use super::{emit_iat_thunk_with_target, win64_abi_mem, ExecutableThunkArena, IatSlotContext};
     use al_hle::VfsFindData;
+    use std::cell::RefCell;
+
+    #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+    struct CapturedWin64Call {
+        arg0: u64,
+        arg1: u64,
+        arg2: u64,
+        arg3: u64,
+        arg4: u64,
+        slot_ctx: usize,
+    }
+
+    thread_local! {
+        static CAPTURED_CALL: RefCell<Option<CapturedWin64Call>> = const { RefCell::new(None) };
+    }
+
+    extern "win64" fn capture_trampoline(
+        arg0: u64,
+        arg1: u64,
+        arg2: u64,
+        arg3: u64,
+        arg4: u64,
+        slot_ctx: *const IatSlotContext,
+    ) -> u64 {
+        CAPTURED_CALL.with(|cell| {
+            *cell.borrow_mut() = Some(CapturedWin64Call {
+                arg0,
+                arg1,
+                arg2,
+                arg3,
+                arg4,
+                slot_ctx: slot_ctx as usize,
+            });
+        });
+        0xDEAD_BEEF_CAFE_BABEu64
+    }
+
+    #[test]
+    fn win64_iat_thunk_preserves_fifth_stack_argument_and_slot_ctx() {
+        let mut arena = ExecutableThunkArena::new(4096).expect("allocate thunk arena");
+        let dummy: u64 = 0x1234_5678_9ABC_DEF0;
+        let expected_ctx = std::ptr::from_ref(&dummy).cast::<IatSlotContext>();
+        let thunk_addr = emit_iat_thunk_with_target(
+            &mut arena,
+            expected_ctx,
+            capture_trampoline as *const () as usize as u64,
+        )
+        .expect("emit Win64 IAT thunk");
+        arena.finalize_rx().expect("finalize W^X RX arena");
+
+        let guest_fn: extern "win64" fn(u64, u64, u64, u64, u64) -> u64 = unsafe {
+            std::mem::transmute::<usize, extern "win64" fn(u64, u64, u64, u64, u64) -> u64>(
+                thunk_addr as usize,
+            )
+        };
+        let ret = guest_fn(
+            0x1111_0000_0000_0001,
+            0x2222_0000_0000_0002,
+            0x3333_0000_0000_0003,
+            0x4444_0000_0000_0004,
+            0x5555_0000_0000_0005,
+        );
+        assert_eq!(ret, 0xDEAD_BEEF_CAFE_BABEu64);
+
+        let captured = CAPTURED_CALL.with(|cell| cell.borrow_mut().take()).unwrap();
+        assert_eq!(
+            captured,
+            CapturedWin64Call {
+                arg0: 0x1111_0000_0000_0001,
+                arg1: 0x2222_0000_0000_0002,
+                arg2: 0x3333_0000_0000_0003,
+                arg3: 0x4444_0000_0000_0004,
+                arg4: 0x5555_0000_0000_0005,
+                slot_ctx: expected_ctx as usize,
+            }
+        );
+    }
 
     #[test]
     fn write_win32_find_data_a_is_320_bytes_and_does_not_overflow() {

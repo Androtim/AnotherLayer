@@ -60,6 +60,8 @@ const DEFAULT_VA_BASE: u64 = 0x0000_0200_0000_0000;
 const DEFAULT_VA_LIMIT: u64 = 0x0000_07FF_FFFF_0000;
 const DEFAULT_HEAP_SLAB_BYTES: u64 = 256 * 1024;
 const HEAP_BLOCK_ALIGNMENT: u64 = 16;
+/// Maximum backing allocation permitted for a single `CreateFileMapping2` section (512 MiB).
+pub const MAX_FILE_MAPPING_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Handle identifying a Win64 guest heap instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -619,6 +621,15 @@ impl GuestVmemManager {
             ));
         }
         let aligned_max = align_up_checked(maximum_size, GUEST_PAGE_SIZE)?;
+        if aligned_max > MAX_FILE_MAPPING_BYTES {
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::vmem",
+                format!(
+                    "CreateFileMapping2 aligned size {aligned_max} exceeds {MAX_FILE_MAPPING_BYTES} byte limit"
+                ),
+            ));
+        }
         let committed = (sec_flags & SEC_RESERVE) == 0;
         let mut guard = self
             .state
@@ -1876,7 +1887,9 @@ fn replace_placeholder_locked(
         align_up_checked(size, GUEST_PAGE_SIZE)?,
         GUEST_ALLOC_GRANULARITY,
     )?;
-    let end = target + span;
+    let end = target.checked_add(span).ok_or_else(|| {
+        AlError::invalid_input("hle::vmem", "placeholder replacement range overflow")
+    })?;
     let (&reg_base, region) = state.regions.range(..=target).next_back().ok_or_else(|| {
         AlError::invalid_input(
             "hle::vmem",
@@ -2010,7 +2023,9 @@ fn virtual_free_locked(
                 "MEM_COALESCE_PLACEHOLDERS requires 64 KiB aligned addr and size",
             ));
         }
-        let target_end = addr + size;
+        let target_end = addr
+            .checked_add(size)
+            .ok_or_else(|| AlError::invalid_input("hle::vmem", "placeholder range overflow"))?;
         let keys: Vec<u64> = state
             .regions
             .range(addr..target_end)
@@ -2384,5 +2399,54 @@ mod tests {
         vm.virtual_free(ph, 0, MEM_RELEASE)
             .expect("release placeholder");
         assert!(vm.close_file_mapping(sec));
+    }
+
+    #[test]
+    fn create_file_mapping2_rejects_sizes_exceeding_budget() {
+        let vm = GuestVmemManager::new();
+        let over_by_one = vm
+            .create_file_mapping2(PAGE_READWRITE | SEC_COMMIT, MAX_FILE_MAPPING_BYTES + 1, &[])
+            .unwrap_err();
+        assert_eq!(over_by_one.kind(), ErrorKind::BudgetExhausted);
+
+        let huge = vm
+            .create_file_mapping2(PAGE_READWRITE | SEC_COMMIT, 1u64 << 40, &[])
+            .unwrap_err();
+        assert_eq!(huge.kind(), ErrorKind::BudgetExhausted);
+    }
+
+    #[test]
+    fn placeholder_coalesce_and_replace_reject_address_overflow() {
+        let vm = GuestVmemManager::new();
+        let near_max = u64::MAX - GUEST_ALLOC_GRANULARITY + 1;
+
+        let coalesce_err = vm
+            .virtual_free(
+                near_max,
+                GUEST_ALLOC_GRANULARITY,
+                MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS,
+            )
+            .unwrap_err();
+        assert_eq!(coalesce_err.kind(), ErrorKind::InvalidInput);
+
+        let replace_err = vm
+            .virtual_alloc2(
+                Some(near_max),
+                GUEST_ALLOC_GRANULARITY,
+                MEM_RESERVE | MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                &[],
+            )
+            .unwrap_err();
+        assert_eq!(replace_err.kind(), ErrorKind::InvalidInput);
+
+        let split_err = vm
+            .virtual_free(
+                near_max,
+                GUEST_ALLOC_GRANULARITY,
+                MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+            )
+            .unwrap_err();
+        assert_eq!(split_err.kind(), ErrorKind::InvalidInput);
     }
 }
