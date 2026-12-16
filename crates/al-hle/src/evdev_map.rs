@@ -1,11 +1,12 @@
 //! Pure mapping from a Linux evdev gamepad snapshot to the XInput state the HLE layer serves.
 //!
-//! Layout follows the kernel gamepad convention (`BTN_SOUTH/EAST/WEST/NORTH` are the bottom /
-//! right / left / top face buttons), which lines up with the Xbox `A/B/X/Y` layout.
+//! Face buttons follow the kernel position convention unless the device is known to report
+//! Xbox letter aliases instead.
 
 use crate::evdev::{
-    EvdevGamepadState, BTN_EAST, BTN_NORTH, BTN_SELECT, BTN_SOUTH, BTN_START, BTN_THUMBL,
-    BTN_THUMBR, BTN_TL, BTN_TR, BTN_WEST,
+    EvdevGamepadState, TriggerAxes, ABS_HAT0X, ABS_HAT0Y, ABS_HAT2X, ABS_HAT2Y, ABS_RX, ABS_RY,
+    ABS_RZ, ABS_X, ABS_Y, ABS_Z, BTN_EAST, BTN_NORTH, BTN_SELECT, BTN_SOUTH, BTN_START, BTN_THUMBL,
+    BTN_THUMBR, BTN_TL, BTN_TL2, BTN_TR, BTN_TR2, BTN_WEST,
 };
 use crate::input::{
     XInputGamepad, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -62,7 +63,12 @@ fn map_stick(range: AxisRange, value: i32, invert: bool) -> i16 {
         return 0; // degenerate range: report centred rather than a full deflection
     }
     let scaled = range.scale_unsigned(value, 65535) - 32768;
-    let scaled = if invert { -1 - scaled } else { scaled };
+    // Preserve exact neutral for an absent Y axis under the default calibration.
+    let scaled = if invert && scaled != 0 {
+        -1 - scaled
+    } else {
+        scaled
+    };
     i16::try_from(scaled.clamp(i64::from(i16::MIN), i64::from(i16::MAX))).unwrap_or(0)
 }
 
@@ -70,15 +76,111 @@ fn map_trigger(range: AxisRange, value: i32) -> u8 {
     u8::try_from(range.scale_unsigned(value, 255)).unwrap_or(u8::MAX)
 }
 
-/// Converts an evdev snapshot into an `XINPUT_GAMEPAD`. The D-pad comes from `ABS_HAT0X/Y`
-/// (negative = left / up, positive = right / down, per the kernel gamepad doc).
+/// Independent Linux axis ranges. Missing or invalid ranges use Xbox defaults.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EvdevCalibration {
+    pub(crate) ranges: [Option<AxisRange>; 8],
+    pub(crate) triggers: TriggerAxes,
+    pub(crate) xbox_letters: bool,
+}
+
+pub(crate) const AXES: [u16; 8] = [
+    ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ, ABS_HAT0X, ABS_HAT0Y,
+];
+
+impl EvdevCalibration {
+    fn range(&self, index: usize) -> AxisRange {
+        let defaults = EvdevAxisRanges::default();
+        self.ranges[index].unwrap_or(match AXES[index] {
+            ABS_Z | ABS_RZ => defaults.trigger,
+            ABS_HAT0X | ABS_HAT0Y => AxisRange { min: -1, max: 1 },
+            _ => defaults.stick,
+        })
+    }
+
+    /// Convert one committed report, preferring analog over duplicate digital triggers.
+    #[must_use]
+    pub fn map(&self, state: &EvdevGamepadState) -> XInputGamepad {
+        let trigger = |index: usize, code, value| {
+            if self.ranges[index].is_none() && state.is_pressed(code) {
+                u8::MAX
+            } else {
+                map_trigger(self.range(index), value)
+            }
+        };
+        XInputGamepad {
+            buttons: map_buttons(state, self.xbox_letters),
+            left_trigger: trigger(2, BTN_TL2, state.left_trigger),
+            right_trigger: trigger(5, BTN_TR2, state.right_trigger),
+            thumb_lx: map_stick(self.range(0), state.left_x, false),
+            thumb_ly: map_stick(self.range(1), state.left_y, true),
+            thumb_rx: map_stick(self.range(3), state.right_x, false),
+            thumb_ry: map_stick(self.range(4), state.right_y, true),
+        }
+    }
+}
+
+impl std::fmt::Display for EvdevCalibration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let layout = if self.xbox_letters {
+            "xbox-letters"
+        } else {
+            "positional"
+        };
+        write!(f, "layout={layout}")?;
+        let left = if self.triggers.left == ABS_HAT2Y {
+            "HAT2Y"
+        } else {
+            "Z"
+        };
+        let right = if self.triggers.right == ABS_HAT2X {
+            "HAT2X"
+        } else {
+            "RZ"
+        };
+        for (i, label) in ["X", "Y", left, "RX", "RY", right, "HAT0X", "HAT0Y"]
+            .iter()
+            .enumerate()
+        {
+            let AxisRange { min, max } = self.range(i);
+            let source = if self.ranges[i].is_some() {
+                "EVIOCGABS"
+            } else {
+                "fallback"
+            };
+            write!(f, " ABS_{label}={min}..={max}({source})")?;
+        }
+        Ok(())
+    }
+}
+
+/// Convert using shared stick and trigger ranges for legacy callers.
 #[must_use]
 pub fn evdev_to_xinput(state: &EvdevGamepadState, ranges: &EvdevAxisRanges) -> XInputGamepad {
-    const BUTTONS: [(u16, u16); 10] = [
+    EvdevCalibration {
+        ranges: AXES.map(|axis| match axis {
+            ABS_Z | ABS_RZ => Some(ranges.trigger),
+            ABS_HAT0X | ABS_HAT0Y => None,
+            _ => Some(ranges.stick),
+        }),
+        ..EvdevCalibration::default()
+    }
+    .map(state)
+}
+
+fn map_buttons(state: &EvdevGamepadState, xbox_letters: bool) -> u16 {
+    // Spec: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/uapi/linux/input-event-codes.h
+    // BTN_X aliases BTN_NORTH and BTN_Y aliases BTN_WEST.
+    let (x, y) = if xbox_letters {
+        (BTN_NORTH, BTN_WEST)
+    } else {
+        (BTN_WEST, BTN_NORTH)
+    };
+    let buttons_by_code = [
         (BTN_SOUTH, XINPUT_GAMEPAD_A),
         (BTN_EAST, XINPUT_GAMEPAD_B),
-        (BTN_WEST, XINPUT_GAMEPAD_X),
-        (BTN_NORTH, XINPUT_GAMEPAD_Y),
+        (x, XINPUT_GAMEPAD_X),
+        (y, XINPUT_GAMEPAD_Y),
         (BTN_TL, XINPUT_GAMEPAD_LEFT_SHOULDER),
         (BTN_TR, XINPUT_GAMEPAD_RIGHT_SHOULDER),
         (BTN_SELECT, XINPUT_GAMEPAD_BACK),
@@ -87,7 +189,7 @@ pub fn evdev_to_xinput(state: &EvdevGamepadState, ranges: &EvdevAxisRanges) -> X
         (BTN_THUMBR, XINPUT_GAMEPAD_RIGHT_THUMB),
     ];
     let mut buttons = 0u16;
-    for (btn, mask) in BUTTONS {
+    for (btn, mask) in buttons_by_code {
         if state.is_pressed(btn) {
             buttons |= mask;
         }
@@ -102,15 +204,7 @@ pub fn evdev_to_xinput(state: &EvdevGamepadState, ranges: &EvdevAxisRanges) -> X
     } else if state.hat_y > 0 {
         buttons |= XINPUT_GAMEPAD_DPAD_DOWN;
     }
-    XInputGamepad {
-        buttons,
-        left_trigger: map_trigger(ranges.trigger, state.left_trigger),
-        right_trigger: map_trigger(ranges.trigger, state.right_trigger),
-        thumb_lx: map_stick(ranges.stick, state.left_x, false),
-        thumb_ly: map_stick(ranges.stick, state.left_y, true),
-        thumb_rx: map_stick(ranges.stick, state.right_x, false),
-        thumb_ry: map_stick(ranges.stick, state.right_y, true),
-    }
+    buttons
 }
 
 #[cfg(test)]

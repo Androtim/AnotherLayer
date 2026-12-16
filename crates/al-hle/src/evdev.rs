@@ -1,9 +1,9 @@
 //! Pure Linux evdev `struct input_event` parser and gamepad state tracker.
 //!
 //! The parser works on plain bytes, so it is unit-testable on any host without input
-//! hardware or `/dev/input` access. Device discovery, live reads and the mapping into
-//! [`crate::InputRuntime::push_input`] build on top of it in later changes. Records are decoded as
-//! little-endian 64-bit `struct input_event` (x86_64 / aarch64 Linux).
+//! hardware or `/dev/input` access. Records are decoded as little-endian 64-bit
+//! `struct input_event` (x86_64 / aarch64 Linux). To seed a tracker from device
+//! state, see [`crate::evdev_device::EvdevReader::gamepad_snapshot`].
 
 use al_core::AlError;
 
@@ -18,6 +18,8 @@ pub const EV_KEY: u16 = 0x01;
 pub const EV_ABS: u16 = 0x03;
 // Spec: https://www.kernel.org/doc/html/latest/input/event-codes.html (SYN_REPORT)
 pub const SYN_REPORT: u16 = 0;
+// Spec: https://docs.kernel.org/input/event-codes.html#ev-syn
+pub const SYN_DROPPED: u16 = 3;
 
 // Spec: https://www.kernel.org/doc/html/latest/input/gamepad.html (gamepad button codes)
 pub const BTN_SOUTH: u16 = 0x130;
@@ -26,6 +28,12 @@ pub const BTN_NORTH: u16 = 0x133;
 pub const BTN_WEST: u16 = 0x134;
 pub const BTN_TL: u16 = 0x136;
 pub const BTN_TR: u16 = 0x137;
+pub const BTN_TL2: u16 = 0x138;
+pub const BTN_TR2: u16 = 0x139;
+pub const BTN_DPAD_UP: u16 = 0x220;
+pub const BTN_DPAD_DOWN: u16 = 0x221;
+pub const BTN_DPAD_LEFT: u16 = 0x222;
+pub const BTN_DPAD_RIGHT: u16 = 0x223;
 pub const BTN_SELECT: u16 = 0x13a;
 pub const BTN_START: u16 = 0x13b;
 pub const BTN_MODE: u16 = 0x13c;
@@ -41,6 +49,25 @@ pub const ABS_RY: u16 = 0x04;
 pub const ABS_RZ: u16 = 0x05;
 pub const ABS_HAT0X: u16 = 0x10;
 pub const ABS_HAT0Y: u16 = 0x11;
+// Spec: https://docs.kernel.org/input/gamepad.html#events
+pub const ABS_HAT2X: u16 = 0x14;
+pub const ABS_HAT2Y: u16 = 0x15;
+
+/// Selected lower trigger sources, shared by snapshot acquisition and live reports.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TriggerAxes {
+    pub left: u16,
+    pub right: u16,
+}
+
+impl Default for TriggerAxes {
+    fn default() -> Self {
+        Self {
+            left: ABS_Z,
+            right: ABS_RZ,
+        }
+    }
+}
 
 /// One decoded Linux input event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,8 +105,7 @@ pub fn parse_input_events(bytes: &[u8]) -> Result<Vec<LinuxInputEvent>, AlError>
         .collect())
 }
 
-/// Raw gamepad snapshot. Axis values are the device's own units (normalizing to the GDK range
-/// needs per-device axis limits and comes in a later change).
+/// Raw snapshot in device units. [`crate::evdev_map::EvdevCalibration::map`] converts it to XInput.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EvdevGamepadState {
     /// Bit `n` is set while button `BTN_SOUTH + n` (codes `0x130..=0x13f`) is held.
@@ -112,6 +138,8 @@ pub struct EvdevGamepadTracker {
     pending: EvdevGamepadState,
     committed: EvdevGamepadState,
     reports: u64,
+    digital_pad: u8,
+    pub(crate) triggers: TriggerAxes,
 }
 
 impl EvdevGamepadTracker {
@@ -132,25 +160,46 @@ impl EvdevGamepadTracker {
                     self.pending.buttons |= bit;
                 }
             }
+            EV_KEY if (BTN_DPAD_UP..=BTN_DPAD_RIGHT).contains(&ev.code) => {
+                let bit = 1 << (ev.code - BTN_DPAD_UP);
+                if ev.value == 0 {
+                    self.digital_pad &= !bit;
+                } else {
+                    self.digital_pad |= bit;
+                }
+            }
             EV_ABS => match ev.code {
                 ABS_X => self.pending.left_x = ev.value,
                 ABS_Y => self.pending.left_y = ev.value,
-                ABS_Z => self.pending.left_trigger = ev.value,
+                code if code == self.triggers.left => self.pending.left_trigger = ev.value,
                 ABS_RX => self.pending.right_x = ev.value,
                 ABS_RY => self.pending.right_y = ev.value,
-                ABS_RZ => self.pending.right_trigger = ev.value,
+                code if code == self.triggers.right => self.pending.right_trigger = ev.value,
                 ABS_HAT0X => self.pending.hat_x = ev.value,
                 ABS_HAT0Y => self.pending.hat_y = ev.value,
                 _ => {}
             },
             EV_SYN if ev.code == SYN_REPORT => {
-                self.committed = self.pending;
+                self.commit();
                 self.reports += 1;
                 return true;
             }
             _ => {}
         }
         false
+    }
+
+    // A snapshot seeds both states without fabricating a SYN_REPORT. Keep the
+    // raw hats separate so releasing digital directions restores their values.
+    pub(crate) fn commit(&mut self) {
+        self.committed = self.pending;
+        let held = |code| i32::from(self.digital_pad & (1u8 << (code - BTN_DPAD_UP)) != 0);
+        if held(BTN_DPAD_LEFT) + held(BTN_DPAD_RIGHT) > 0 {
+            self.committed.hat_x = held(BTN_DPAD_RIGHT) - held(BTN_DPAD_LEFT);
+        }
+        if held(BTN_DPAD_UP) + held(BTN_DPAD_DOWN) > 0 {
+            self.committed.hat_y = held(BTN_DPAD_DOWN) - held(BTN_DPAD_UP);
+        }
     }
 
     /// Last state published by a `SYN_REPORT`.
