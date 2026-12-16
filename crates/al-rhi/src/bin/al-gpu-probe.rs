@@ -593,7 +593,11 @@ fn run_m2(out_path: PathBuf) -> ProbeResult<()> {
         })?;
         (vk, Some(dx))
     } else {
-        (VulkanDevice::new_best_hardware(Some(&recorder))?, None)
+        #[cfg(target_os = "linux")]
+        let vk = VulkanDevice::new_for_m2(Some(&recorder))?;
+        #[cfg(not(target_os = "linux"))]
+        let vk = VulkanDevice::new_best_hardware(Some(&recorder))?;
+        (vk, None)
     };
     if !vk_dev.adapter_info().is_hardware_gpu || !vk_dev.capabilities().supports_baseline_bindless()
     {

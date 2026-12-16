@@ -1769,6 +1769,7 @@ pub(crate) fn inspect_physical_device(
     let patch = vk_version_patch(api_ver);
     let is_vk14_or_newer = major > 1 || (major == 1 && minor >= 4);
 
+    // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VK_EXT_memory_budget.html
     let memory_budget = has_ext("VK_EXT_memory_budget");
     let push_descriptor = has_ext("VK_KHR_push_descriptor") || is_vk14_or_newer;
     let memory_priority = has_ext("VK_EXT_memory_priority");
@@ -2124,26 +2125,70 @@ pub struct VulkanDevice {
     _loader: VulkanLoader,
 }
 
+#[derive(Clone, Copy)]
+enum AdapterTarget {
+    Best,
+    Luid([u8; 8]),
+    M2,
+}
+
+#[derive(Clone, Copy)]
+struct AdapterFeatures {
+    hardware: bool,
+    baseline: bool,
+    dynamic_rendering: bool,
+    memory_budget: bool,
+    discrete: bool,
+    local_bytes: u64,
+}
+
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VK_EXT_memory_budget.html
+fn select_adapter(
+    target: AdapterTarget,
+    adapters: impl Iterator<Item = AdapterFeatures>,
+) -> Option<usize> {
+    adapters
+        .enumerate()
+        .filter(|(_, a)| {
+            !matches!(target, AdapterTarget::M2)
+                || (a.hardware && a.baseline && a.dynamic_rendering && a.memory_budget)
+        })
+        .max_by_key(|(_, a)| {
+            (
+                a.hardware,
+                a.baseline && a.dynamic_rendering,
+                a.discrete,
+                a.local_bytes,
+            )
+        })
+        .map(|(index, _)| index)
+}
+
 impl VulkanDevice {
     /// Opens the best available Vulkan 1.3/1.4 hardware adapter (preferring discrete GPU
     /// meeting `VulkanCapabilities::meets_baseline()`).
     pub fn new_best_hardware(recorder: Option<&FlightRecorder>) -> Result<Self, AlError> {
-        Self::open(None, false, recorder)
+        Self::open(AdapterTarget::Best, false, recorder)
+    }
+
+    /// Require all Vulkan-only M2 capabilities before preferring discrete hardware.
+    pub fn new_for_m2(recorder: Option<&FlightRecorder>) -> Result<Self, AlError> {
+        Self::open(AdapterTarget::M2, false, recorder)
     }
 
     /// Require a physical, dynamically renderable GPU on the first node of this adapter.
     pub fn new_for_luid(luid: [u8; 8], recorder: Option<&FlightRecorder>) -> Result<Self, AlError> {
-        Self::open(Some(luid), false, recorder)
+        Self::open(AdapterTarget::Luid(luid), false, recorder)
     }
 
     /// Opens the best available Vulkan 1.3/1.4 hardware adapter with WSI surface and
     /// `VK_KHR_swapchain` extensions enabled whenever supported by the host ICD/driver.
     pub fn new_best_hardware_wsi(recorder: Option<&FlightRecorder>) -> Result<Self, AlError> {
-        Self::open(None, true, recorder)
+        Self::open(AdapterTarget::Best, true, recorder)
     }
 
     fn open(
-        target: Option<[u8; 8]>,
+        target: AdapterTarget,
         enable_wsi: bool,
         recorder: Option<&FlightRecorder>,
     ) -> Result<Self, AlError> {
@@ -2194,44 +2239,39 @@ impl VulkanDevice {
             {
                 // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceIDProperties.html
                 // Recheck identity on the new instance, independent of enumeration order.
-                if target.is_some_and(|id| {
-                    id == [0; 8]
+                if let AdapterTarget::Luid(id) = target {
+                    if id == [0; 8]
                         || !info.is_hardware_gpu
                         || !info.luid_valid
                         || info.adapter_luid != id
                         || info.device_node_mask != 1
                         || !dyn_ren
                         || !info.capabilities.meets_baseline()
-                }) {
-                    continue;
+                    {
+                        continue;
+                    }
                 }
                 candidates.push((phys, info, dyn_ren, has_push_desc_ext));
             }
         }
-        if candidates.is_empty() {
-            unsafe { (instance_fns.destroy_instance)(instance, ptr::null()) };
-            return Err(AlError::new(
-                ErrorKind::Unsupported,
-                "rhi::vulkan",
-                "no compatible Vulkan graphics device found",
-            ));
-        }
-
-        let best_idx = candidates
+        let features = candidates
             .iter()
-            .enumerate()
-            .max_by_key(|(_, (_, info, dyn_ren, _))| {
-                let baseline = u8::from(info.capabilities.meets_baseline() && *dyn_ren);
-                let discrete = u8::from(info.is_discrete);
-                (
-                    info.is_hardware_gpu,
-                    baseline,
-                    discrete,
-                    info.device_local_heap_bytes,
-                )
-            })
-            .map(|(i, _)| i)
-            .unwrap_or(0);
+            .map(|(_, info, dyn_ren, _)| AdapterFeatures {
+                hardware: info.is_hardware_gpu,
+                baseline: info.capabilities.meets_baseline(),
+                dynamic_rendering: *dyn_ren,
+                memory_budget: info.capabilities.memory_budget,
+                discrete: info.is_discrete,
+                local_bytes: info.device_local_heap_bytes,
+            });
+        let Some(best_idx) = select_adapter(target, features) else {
+            unsafe { (instance_fns.destroy_instance)(instance, ptr::null()) };
+            let reason = match target {
+                AdapterTarget::M2 => "M2 requires a physical Vulkan GPU with baseline capabilities, dynamic rendering and VK_EXT_memory_budget",
+                _ => "no compatible Vulkan graphics device found",
+            };
+            return Err(AlError::new(ErrorKind::Unsupported, "rhi::vulkan", reason));
+        };
 
         let (physical_device, adapter_info, dynamic_rendering, has_push_desc_ext) =
             candidates.swap_remove(best_idx);
@@ -2278,6 +2318,7 @@ impl VulkanDevice {
         }
 
         let mut ext_names: Vec<*const u8> = Vec::new();
+        // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VK_EXT_memory_budget.html
         if adapter_info.capabilities.memory_budget {
             ext_names.push(c"VK_EXT_memory_budget".as_ptr().cast());
         }
@@ -4291,6 +4332,78 @@ fn build_oracle_fragment_spv(textured: bool) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const INTEGRATED: AdapterFeatures = AdapterFeatures {
+        hardware: true,
+        baseline: true,
+        dynamic_rendering: true,
+        memory_budget: true,
+        discrete: false,
+        local_bytes: 4096,
+    };
+
+    #[test]
+    fn m2_selection_skips_discrete_without_budget_only_for_m2() {
+        let discrete = AdapterFeatures {
+            discrete: true,
+            memory_budget: false,
+            ..INTEGRATED
+        };
+        let adapters = [discrete, INTEGRATED];
+        assert_eq!(
+            select_adapter(AdapterTarget::M2, adapters.into_iter()),
+            Some(1)
+        );
+        assert_eq!(
+            select_adapter(AdapterTarget::Best, adapters.into_iter()),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn m2_selection_rejects_missing_requirements() {
+        let adapters = [
+            AdapterFeatures {
+                hardware: false,
+                ..INTEGRATED
+            },
+            AdapterFeatures {
+                baseline: false,
+                ..INTEGRATED
+            },
+            AdapterFeatures {
+                dynamic_rendering: false,
+                ..INTEGRATED
+            },
+            AdapterFeatures {
+                memory_budget: false,
+                ..INTEGRATED
+            },
+        ];
+        assert_eq!(
+            select_adapter(AdapterTarget::M2, adapters.into_iter()),
+            None
+        );
+        assert_eq!(select_adapter(AdapterTarget::M2, std::iter::empty()), None);
+    }
+
+    #[test]
+    fn m2_selection_prefers_discrete_then_larger_heap() {
+        let discrete = AdapterFeatures {
+            discrete: true,
+            local_bytes: 2048,
+            ..INTEGRATED
+        };
+        let smaller = AdapterFeatures {
+            local_bytes: 1024,
+            ..discrete
+        };
+        let adapters = [discrete, smaller, INTEGRATED];
+        assert_eq!(
+            select_adapter(AdapterTarget::M2, adapters.into_iter()),
+            Some(0)
+        );
+    }
 
     fn validate_spirv_stream(words: &[u32]) {
         assert!(words.len() > 5);
