@@ -38,6 +38,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const S_OK: i32 = 0;
+pub const E_NOTIMPL: i32 = 0x8000_4001u32 as i32;
 pub const E_FAIL: i32 = 0x8000_4005u32 as i32;
 pub const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
 pub const E_POINTER: i32 = 0x8000_4003u32 as i32;
@@ -277,6 +278,34 @@ pub const IID_ID3D12_QUERY_HEAP: Guid = Guid::new(
     0x469e,
     [0xa6, 0x1d, 0x97, 0x0e, 0xc5, 0x83, 0xca, 0xb4],
 );
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nn-d3d12-id3d12device1
+pub const IID_ID3D12_DEVICE1: Guid = Guid::new(
+    0x77ac_ce80,
+    0x638e,
+    0x4e65,
+    [0x88, 0x95, 0xc1, 0xf2, 0x33, 0x86, 0x86, 0x3e],
+);
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nn-d3d12-id3d12device2
+pub const IID_ID3D12_DEVICE2: Guid = Guid::new(
+    0x30ba_a41e,
+    0xb15b,
+    0x475c,
+    [0xa0, 0xbb, 0x1a, 0xf5, 0xc5, 0xb6, 0x43, 0x28],
+);
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nn-d3d12-id3d12device3
+pub const IID_ID3D12_DEVICE3: Guid = Guid::new(
+    0x81da_dc15,
+    0x2bad,
+    0x4392,
+    [0x93, 0xc5, 0x10, 0x13, 0x45, 0xc4, 0xaa, 0x98],
+);
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nn-d3d12-id3d12device4
+pub const IID_ID3D12_DEVICE4: Guid = Guid::new(
+    0xe865_df17,
+    0xa9ee,
+    0x46f9,
+    [0xa4, 0x63, 0x30, 0x98, 0x31, 0x5a, 0xa2, 0xe5],
+);
 pub const IID_ID3D12_DEVICE5: Guid = Guid::new(
     0x8b4f_173b,
     0x2fea,
@@ -503,6 +532,17 @@ pub struct D3d12ShaderBytecode {
     pub bytecode_length: u64,
 }
 
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_input_layout_desc
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct D3d12InputLayoutDesc {
+    pub p_input_element_descs: u64,
+    pub num_elements: u32,
+}
+
+const _: () = assert!(size_of::<D3d12InputLayoutDesc>() == 16);
+
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_graphics_pipeline_state_desc
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct D3d12GraphicsPipelineStateDesc {
@@ -521,8 +561,7 @@ pub struct D3d12GraphicsPipelineStateDesc {
     pub sample_mask: u32,
     pub rasterizer_state_bytes: [u8; 44],
     pub depth_stencil_state_bytes: [u8; 52],
-    pub input_element_descs: u64,
-    pub input_num_elements: u32,
+    pub input_layout: D3d12InputLayoutDesc,
     pub ib_strip_cut_value: u32,
     pub primitive_topology_type: u32,
     pub num_render_targets: u32,
@@ -534,7 +573,20 @@ pub struct D3d12GraphicsPipelineStateDesc {
     pub flags: u32,
 }
 
-const _: () = assert!(size_of::<D3d12GraphicsPipelineStateDesc>() == 648);
+const _: () = assert!(size_of::<D3d12GraphicsPipelineStateDesc>() == 656);
+const _: () = assert!(std::mem::offset_of!(D3d12GraphicsPipelineStateDesc, input_layout) == 552);
+const _: () =
+    assert!(std::mem::offset_of!(D3d12GraphicsPipelineStateDesc, ib_strip_cut_value) == 568);
+const _: () =
+    assert!(std::mem::offset_of!(D3d12GraphicsPipelineStateDesc, primitive_topology_type) == 572);
+const _: () =
+    assert!(std::mem::offset_of!(D3d12GraphicsPipelineStateDesc, num_render_targets) == 576);
+const _: () = assert!(std::mem::offset_of!(D3d12GraphicsPipelineStateDesc, rtv_formats) == 580);
+const _: () = assert!(std::mem::offset_of!(D3d12GraphicsPipelineStateDesc, dsv_format) == 612);
+const _: () = assert!(std::mem::offset_of!(D3d12GraphicsPipelineStateDesc, sample_desc) == 616);
+const _: () = assert!(std::mem::offset_of!(D3d12GraphicsPipelineStateDesc, node_mask) == 624);
+const _: () = assert!(std::mem::offset_of!(D3d12GraphicsPipelineStateDesc, cached_pso) == 632);
+const _: () = assert!(std::mem::offset_of!(D3d12GraphicsPipelineStateDesc, flags) == 648);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -542,6 +594,17 @@ pub struct D3d12ResourceAllocationInfo {
     pub size_in_bytes: u64,
     pub alignment: u64,
 }
+
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_resource_allocation_info1
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct D3d12ResourceAllocationInfo1 {
+    pub offset: u64,
+    pub alignment: u64,
+    pub size_in_bytes: u64,
+}
+
+const _: () = assert!(size_of::<D3d12ResourceAllocationInfo1>() == 24);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -551,6 +614,8 @@ pub struct D3d12HeapDesc {
     pub alignment: u64,
     pub flags: u32,
 }
+
+const _: () = assert!(size_of::<D3d12HeapDesc>() == 48);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -999,6 +1064,7 @@ struct SwapChainEntry {
 
 #[derive(Debug)]
 struct HeapEntry {
+    desc: D3d12HeapDesc,
     heap_kind: u32,
     data: Pin<Box<[u8]>>,
     vram_charged_bytes: u64,
@@ -3629,6 +3695,17 @@ fn d3d12_state_to_guest(state: u32, is_depth: bool) -> GuestResourceState {
     }
 }
 
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/dxgiformat/ne-dxgiformat-dxgi_format
+fn bc_block_bytes_for_format(format: u32) -> Option<u32> {
+    match format {
+        // BC1 (70..=72) and BC4 (79..=81): 8 bytes per 4x4 block
+        70..=72 | 79..=81 => Some(8),
+        // BC2 (73..=75), BC3 (76..=78), BC5 (82..=84), BC6H (94..=96), BC7 (97..=99): 16 bytes per 4x4 block
+        73..=78 | 82..=84 | 94..=99 => Some(16),
+        _ => None,
+    }
+}
+
 fn bytes_per_pixel_for_format(format: u32) -> u32 {
     match format {
         2 => 16,      // R32G32B32A32_FLOAT
@@ -4065,12 +4142,26 @@ fn supports_iid(kind: ComObjectKind, iid: &Guid) -> bool {
                 || *iid == IID_IDXGI_SWAP_CHAIN3
         }
         ComObjectKind::D3d12Device => {
-            *iid == IID_ID3D12_OBJECT || *iid == IID_ID3D12_DEVICE || *iid == IID_ID3D12_DEVICE5
+            *iid == IID_ID3D12_OBJECT
+                || *iid == IID_ID3D12_DEVICE
+                || *iid == IID_ID3D12_DEVICE1
+                || *iid == IID_ID3D12_DEVICE2
+                || *iid == IID_ID3D12_DEVICE3
+                || *iid == IID_ID3D12_DEVICE4
+                || *iid == IID_ID3D12_DEVICE5
         }
-        ComObjectKind::D3d12Heap => *iid == IID_ID3D12_OBJECT || *iid == IID_ID3D12_HEAP,
-        ComObjectKind::D3d12QueryHeap => *iid == IID_ID3D12_OBJECT || *iid == IID_ID3D12_QUERY_HEAP,
+        ComObjectKind::D3d12Heap => {
+            *iid == IID_ID3D12_OBJECT || *iid == IID_ID3D12_DEVICE_CHILD || *iid == IID_ID3D12_HEAP
+        }
+        ComObjectKind::D3d12QueryHeap => {
+            *iid == IID_ID3D12_OBJECT
+                || *iid == IID_ID3D12_DEVICE_CHILD
+                || *iid == IID_ID3D12_QUERY_HEAP
+        }
         ComObjectKind::D3d12CommandSignature => {
-            *iid == IID_ID3D12_OBJECT || *iid == IID_ID3D12_COMMAND_SIGNATURE
+            *iid == IID_ID3D12_OBJECT
+                || *iid == IID_ID3D12_DEVICE_CHILD
+                || *iid == IID_ID3D12_COMMAND_SIGNATURE
         }
         ComObjectKind::D3d12CommandQueue => {
             *iid == IID_ID3D12_OBJECT
@@ -4180,6 +4271,18 @@ unsafe fn stub_hresult_impl(_this: *mut GuestComObject) -> i32 {
     S_OK
 }
 
+unsafe fn stub_notimpl_impl(_this: *mut GuestComObject) -> i32 {
+    E_NOTIMPL
+}
+
+unsafe fn stub_dxgi_not_found_impl(_this: *mut GuestComObject) -> i32 {
+    DXGI_ERROR_NOT_FOUND
+}
+
+unsafe fn stub_true_impl(_this: *mut GuestComObject) -> i32 {
+    1
+}
+
 unsafe fn stub_void_impl(_this: *mut GuestComObject) {}
 
 unsafe fn d3d12_get_device_impl(
@@ -4202,6 +4305,9 @@ com_fn!(com_query_interface(this: *mut GuestComObject, riid: *const Guid, ppv: *
 com_fn!(com_add_ref(this: *mut GuestComObject) -> u32 => iunknown_add_ref_impl);
 com_fn!(com_release(this: *mut GuestComObject) -> u32 => iunknown_release_impl);
 com_fn!(com_stub_hr(this: *mut GuestComObject) -> i32 => stub_hresult_impl);
+com_fn!(com_stub_notimpl(this: *mut GuestComObject) -> i32 => stub_notimpl_impl);
+com_fn!(com_stub_dxgi_not_found(this: *mut GuestComObject) -> i32 => stub_dxgi_not_found_impl);
+com_fn!(com_stub_true(this: *mut GuestComObject) -> i32 => stub_true_impl);
 com_fn!(com_stub_void(this: *mut GuestComObject) => stub_void_impl);
 com_fn!(com_get_device(this: *mut GuestComObject, riid: *const Guid, ppv: *mut *mut GuestComObject) -> i32 => d3d12_get_device_impl);
 
@@ -5386,9 +5492,9 @@ unsafe fn d3d12_dev_create_graphics_pso_impl(
     let ps_spirv = ps_info.map(|p| p.words);
 
     let mut input_elements = Vec::new();
-    if desc.input_element_descs >= 0x10000 && desc.input_num_elements > 0 {
-        let cnt = (desc.input_num_elements as usize).min(32);
-        let base = desc.input_element_descs as usize as *const u8;
+    if desc.input_layout.p_input_element_descs >= 0x10000 && desc.input_layout.num_elements > 0 {
+        let cnt = (desc.input_layout.num_elements as usize).min(32);
+        let base = desc.input_layout.p_input_element_descs as usize as *const u8;
         let mut slot_offsets = [0u32; 16];
         for i in 0..cnt {
             let ep = base.add(i * 32);
@@ -6462,6 +6568,113 @@ unsafe fn d3d12_dev_get_resource_allocation_info_impl(
     out_info
 }
 
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-getcustomheapproperties
+unsafe fn d3d12_dev_get_custom_heap_properties_impl(
+    _this: *mut GuestComObject,
+    out_props: *mut D3d12HeapProperties,
+    node_mask: u32,
+    heap_type: u32,
+) -> *mut D3d12HeapProperties {
+    if !out_props.is_null() {
+        let mask = node_mask.max(1);
+        let (cpu_page_property, memory_pool_preference) = match heap_type {
+            1 => (1, 2), // DEFAULT -> NOT_AVAILABLE, L1
+            2 => (2, 1), // UPLOAD -> WRITE_COMBINE, L0
+            3 => (3, 1), // READBACK -> WRITE_BACK, L0
+            _ => (0, 0), // UNKNOWN
+        };
+        ptr::write_unaligned(
+            out_props,
+            D3d12HeapProperties {
+                kind: 4, // D3D12_HEAP_TYPE_CUSTOM
+                cpu_page_property,
+                memory_pool_preference,
+                creation_node_mask: mask,
+                visible_node_mask: mask,
+            },
+        );
+    }
+    out_props
+}
+
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device4-getresourceallocationinfo1
+unsafe fn d3d12_dev_get_resource_allocation_info1_impl(
+    this: *mut GuestComObject,
+    out_info: *mut D3d12ResourceAllocationInfo,
+    visible_mask: u32,
+    num_resource_descs: u32,
+    p_resource_descs: *const D3d12ResourceDesc,
+    p_resource_allocation_info1: *mut D3d12ResourceAllocationInfo1,
+) -> *mut D3d12ResourceAllocationInfo {
+    let mut total_size = 0u64;
+    let mut max_align = 65536u64;
+    if !p_resource_descs.is_null() && num_resource_descs > 0 {
+        max_align = 0;
+        for i in 0..(num_resource_descs as usize).min(32) {
+            let mut single = D3d12ResourceAllocationInfo::default();
+            d3d12_dev_get_resource_allocation_info_impl(
+                this,
+                &mut single,
+                visible_mask,
+                1,
+                p_resource_descs.add(i),
+            );
+            let align = single.alignment.max(4096);
+            let offset = total_size.next_multiple_of(align);
+            if !p_resource_allocation_info1.is_null() {
+                ptr::write_unaligned(
+                    p_resource_allocation_info1.add(i),
+                    D3d12ResourceAllocationInfo1 {
+                        offset,
+                        alignment: align,
+                        size_in_bytes: single.size_in_bytes,
+                    },
+                );
+            }
+            total_size = offset.saturating_add(single.size_in_bytes);
+            max_align = max_align.max(align);
+        }
+        if max_align == 0 {
+            max_align = 65536;
+        }
+        total_size = total_size.max(max_align);
+    } else {
+        total_size = 65536;
+    }
+    if !out_info.is_null() {
+        ptr::write_unaligned(
+            out_info,
+            D3d12ResourceAllocationInfo {
+                size_in_bytes: total_size,
+                alignment: max_align,
+            },
+        );
+    }
+    out_info
+}
+
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12heap-getdesc
+unsafe fn d3d12_heap_obj_get_desc_impl(
+    this: *mut GuestComObject,
+    out_desc: *mut D3d12HeapDesc,
+) -> *mut D3d12HeapDesc {
+    if !out_desc.is_null() {
+        let desc = valid_obj(this)
+            .and_then(|o| {
+                o.bridge
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .heaps
+                    .get(&o.id)
+                    .map(|h| h.desc)
+            })
+            .unwrap_or_default();
+        ptr::write_unaligned(out_desc, desc);
+    }
+    out_desc
+}
+
 unsafe fn d3d12_dev_create_heap_impl(
     this: *mut GuestComObject,
     p_desc: *const D3d12HeapDesc,
@@ -6504,6 +6717,7 @@ unsafe fn d3d12_dev_create_heap_impl(
     st.heaps.insert(
         id,
         HeapEntry {
+            desc,
             heap_kind: desc.properties.kind,
             data: Pin::new(vec![0u8; len].into_boxed_slice()),
             vram_charged_bytes,
@@ -6613,26 +6827,44 @@ unsafe fn d3d12_dev_get_copyable_footprints_impl(
     if p_resource_desc.is_null() {
         return;
     }
+    if num_subresources == 0 {
+        if !p_total_bytes.is_null() {
+            ptr::write_unaligned(p_total_bytes, 0);
+        }
+        return;
+    }
     let desc = ptr::read_unaligned(p_resource_desc);
     let (h, row_pitch, row_bytes, _) = resource_footprint_metrics(&desc);
+    let mip_levels = usize::from(desc.mip_levels).max(1);
+    let bc_block_bytes = bc_block_bytes_for_format(desc.format);
     let mut offset = base_offset;
     let mut total = 0u64;
-    let count = num_subresources.max(1);
-    for i in 0..count as usize {
-        let mip = first_subresource as usize + i;
-        let mw = ((desc.width as u32) >> mip.min(16)).max(1);
-        let mh = (h >> mip.min(16)).max(1);
-        let bpp = bytes_per_pixel_for_format(desc.format);
-        let r_bytes = if desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-            row_bytes
+    for i in 0..num_subresources as usize {
+        let sub = first_subresource as usize + i;
+        let mip = sub % mip_levels;
+        let shift = mip.min(16);
+        let mw = ((desc.width as u32) >> shift).max(1);
+        let mh = (h >> shift).max(1);
+        let md = if desc.dimension == 4 {
+            (u32::from(desc.depth_or_array_size).max(1) >> shift).max(1)
         } else {
-            u64::from(mw) * u64::from(bpp)
+            1
         };
-        let r_pitch = if desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-            row_pitch
-        } else {
-            (r_bytes as u32).max(1).next_multiple_of(256)
-        };
+        let (fp_w, fp_h, num_rows, r_bytes, r_pitch) =
+            if desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+                (desc.width as u32, 1u32, 1u32, row_bytes, row_pitch)
+            } else if let Some(block_bytes) = bc_block_bytes {
+                let blocks_x = mw.div_ceil(4);
+                let blocks_y = mh.div_ceil(4);
+                let rb = u64::from(blocks_x) * u64::from(block_bytes);
+                let rp = (rb as u32).max(1).next_multiple_of(256);
+                (blocks_x * 4, blocks_y * 4, blocks_y, rb, rp)
+            } else {
+                let bpp = bytes_per_pixel_for_format(desc.format);
+                let rb = u64::from(mw) * u64::from(bpp);
+                let rp = (rb as u32).max(1).next_multiple_of(256);
+                (mw, mh, mh, rb, rp)
+            };
         if !p_layouts.is_null() {
             ptr::write_unaligned(
                 p_layouts.add(i),
@@ -6640,32 +6872,28 @@ unsafe fn d3d12_dev_get_copyable_footprints_impl(
                     offset,
                     footprint: D3d12SubresourceFootprint {
                         format: desc.format,
-                        width: mw,
-                        height: mh,
-                        depth: 1,
+                        width: fp_w,
+                        height: fp_h,
+                        depth: md,
                         row_pitch: r_pitch,
                     },
                 },
             );
         }
         if !p_num_rows.is_null() {
-            ptr::write_unaligned(p_num_rows.add(i), mh);
+            ptr::write_unaligned(p_num_rows.add(i), num_rows);
         }
         if !p_row_size_in_bytes.is_null() {
             ptr::write_unaligned(p_row_size_in_bytes.add(i), r_bytes);
         }
-        let sub_sz = if mh <= 1 {
+        let total_rows = u64::from(num_rows) * u64::from(md);
+        let sub_sz = if total_rows <= 1 {
             r_bytes
         } else {
-            u64::from(mh - 1) * u64::from(r_pitch) + r_bytes
+            (total_rows - 1) * u64::from(r_pitch) + r_bytes
         };
-        let aligned_sub = sub_sz.next_multiple_of(512);
-        offset = offset.saturating_add(aligned_sub);
-        total = if i + 1 == count as usize {
-            (offset - base_offset - aligned_sub).saturating_add(sub_sz)
-        } else {
-            total
-        };
+        total = offset.saturating_sub(base_offset).saturating_add(sub_sz);
+        offset = offset.saturating_add(sub_sz.next_multiple_of(512));
     }
     if !p_total_bytes.is_null() {
         ptr::write_unaligned(p_total_bytes, total);
@@ -6786,6 +7014,9 @@ com_fn!(d3d12_dev_create_sampler(this: *mut GuestComObject, d: *const c_void, ds
 com_fn!(d3d12_dev_copy_descriptors(this: *mut GuestComObject, nd: u32, pd: *const D3d12CpuDescriptorHandle, pds: *const u32, ns: u32, ps: *const D3d12CpuDescriptorHandle, pss: *const u32, ty: u32) => d3d12_dev_copy_descriptors_impl);
 com_fn!(d3d12_dev_copy_descriptors_simple(this: *mut GuestComObject, n: u32, dst: D3d12CpuDescriptorHandle, src: D3d12CpuDescriptorHandle, ty: u32) => d3d12_dev_copy_descriptors_simple_impl);
 com_fn!(d3d12_dev_get_resource_alloc_info(this: *mut GuestComObject, out: *mut D3d12ResourceAllocationInfo, mask: u32, n: u32, d: *const D3d12ResourceDesc) -> *mut D3d12ResourceAllocationInfo => d3d12_dev_get_resource_allocation_info_impl);
+com_fn!(d3d12_dev_get_custom_heap_props(this: *mut GuestComObject, out: *mut D3d12HeapProperties, mask: u32, ht: u32) -> *mut D3d12HeapProperties => d3d12_dev_get_custom_heap_properties_impl);
+com_fn!(d3d12_dev_get_resource_alloc_info1(this: *mut GuestComObject, out: *mut D3d12ResourceAllocationInfo, mask: u32, n: u32, d: *const D3d12ResourceDesc, info1: *mut D3d12ResourceAllocationInfo1) -> *mut D3d12ResourceAllocationInfo => d3d12_dev_get_resource_allocation_info1_impl);
+com_fn!(d3d12_heap_obj_get_desc(this: *mut GuestComObject, out: *mut D3d12HeapDesc) -> *mut D3d12HeapDesc => d3d12_heap_obj_get_desc_impl);
 com_fn!(d3d12_dev_create_committed_resource(this: *mut GuestComObject, hp: *const D3d12HeapProperties, hf: u32, d: *const D3d12ResourceDesc, init: u32, cv: *const c_void, riid: *const Guid, pp: *mut *mut GuestComObject) -> i32 => d3d12_dev_create_committed_resource_impl);
 com_fn!(d3d12_dev_create_heap(this: *mut GuestComObject, d: *const D3d12HeapDesc, riid: *const Guid, pp: *mut *mut GuestComObject) -> i32 => d3d12_dev_create_heap_impl);
 com_fn!(d3d12_dev_create_placed_resource(this: *mut GuestComObject, h: *mut GuestComObject, off: u64, d: *const D3d12ResourceDesc, init: u32, cv: *const c_void, riid: *const Guid, pp: *mut *mut GuestComObject) -> i32 => d3d12_dev_create_placed_resource_impl);
@@ -8000,6 +8231,15 @@ unsafe impl<const N: usize> Sync for ComVTable<N> {}
 const fn s_hr() -> *const c_void {
     com_stub_hr as *const () as *const c_void
 }
+const fn s_ni() -> *const c_void {
+    com_stub_notimpl as *const () as *const c_void
+}
+const fn s_nf() -> *const c_void {
+    com_stub_dxgi_not_found as *const () as *const c_void
+}
+const fn s_true() -> *const c_void {
+    com_stub_true as *const () as *const c_void
+}
 const fn s_vd() -> *const c_void {
     com_stub_void as *const () as *const c_void
 }
@@ -8023,28 +8263,28 @@ static VTBL_DXGI_FACTORY4: ComVTable<28> = ComVTable([
     s_hr(),                                                               // 3: SetPrivateData
     s_hr(),                                                      // 4: SetPrivateDataInterface
     s_hr(),                                                      // 5: GetPrivateData
-    s_hr(),                                                      // 6: GetParent
+    s_ni(),                                                      // 6: GetParent
     dxgi_factory_enum_adapters1 as *const () as *const c_void,   // 7: EnumAdapters
     s_hr(),                                                      // 8: MakeWindowAssociation
     s_hr(),                                                      // 9: GetWindowAssociation
     dxgi_factory_create_swapchain as *const () as *const c_void, // 10: CreateSwapChain
-    s_hr(),                                                      // 11: CreateSoftwareAdapter
+    s_ni(),                                                      // 11: CreateSoftwareAdapter
     dxgi_factory_enum_adapters1 as *const () as *const c_void,   // 12: EnumAdapters1
-    s_hr(),                                                      // 13: IsCurrent
+    s_true(),                                                    // 13: IsCurrent
     s_hr(),                                                      // 14: IsWindowedStereoEnabled
     dxgi_factory_create_swapchain_for_hwnd as *const () as *const c_void, // 15: CreateSwapChainForHwnd
     dxgi_factory_create_swapchain_for_core_window as *const () as *const c_void, // 16: CreateSwapChainForCoreWindow
-    s_hr(), // 17: GetSharedResourceAdapterLuid
+    s_ni(), // 17: GetSharedResourceAdapterLuid
     s_hr(), // 18: RegisterStereoStatusWindow
     s_hr(), // 19: RegisterStereoStatusEvent
     s_vd(), // 20: UnregisterStereoStatus
     s_hr(), // 21: RegisterOcclusionStatusWindow
     s_hr(), // 22: RegisterOcclusionStatusEvent
     s_vd(), // 23: UnregisterOcclusionStatus
-    s_hr(), // 24: CreateSwapChainForComposition
+    s_ni(), // 24: CreateSwapChainForComposition
     s_hr(), // 25: GetCreationFlags
     dxgi_factory_enum_adapter_by_luid as *const () as *const c_void, // 26: EnumAdapterByLuid
-    s_hr(), // 27: EnumWarpAdapter
+    s_ni(), // 27: EnumWarpAdapter
 ]);
 
 static VTBL_DXGI_ADAPTER3: ComVTable<18> = ComVTable([
@@ -8054,8 +8294,8 @@ static VTBL_DXGI_ADAPTER3: ComVTable<18> = ComVTable([
     s_hr(),                                                // 3: SetPrivateData
     s_hr(),                                                // 4: SetPrivateDataInterface
     s_hr(),                                                // 5: GetPrivateData
-    s_hr(),                                                // 6: GetParent
-    s_hr(),                                                // 7: EnumOutputs
+    s_ni(),                                                // 6: GetParent
+    s_nf(),                                                // 7: EnumOutputs
     s_hr(),                                                // 8: GetDesc
     s_hr(),                                                // 9: CheckInterfaceSupport
     dxgi_adapter_get_desc1 as *const () as *const c_void,  // 10: GetDesc1
@@ -8138,14 +8378,14 @@ static VTBL_D3D12_DEVICE: ComVTable<67> = ComVTable([
     d3d12_dev_copy_descriptors as *const () as *const c_void,  // 23: CopyDescriptors
     d3d12_dev_copy_descriptors_simple as *const () as *const c_void, // 24: CopyDescriptorsSimple
     d3d12_dev_get_resource_alloc_info as *const () as *const c_void, // 25: GetResourceAllocationInfo
-    s_hr(),                                                          // 26: GetCustomHeapProperties
+    d3d12_dev_get_custom_heap_props as *const () as *const c_void,   // 26: GetCustomHeapProperties
     d3d12_dev_create_committed_resource as *const () as *const c_void, // 27: CreateCommittedResource
     d3d12_dev_create_heap as *const () as *const c_void,               // 28: CreateHeap
     d3d12_dev_create_placed_resource as *const () as *const c_void,    // 29: CreatePlacedResource
-    s_hr(),                                                            // 30: CreateReservedResource
-    s_hr(),                                                            // 31: CreateSharedHandle
-    s_hr(),                                                            // 32: OpenSharedHandle
-    s_hr(),                                                            // 33: OpenSharedHandleByName
+    s_ni(),                                                            // 30: CreateReservedResource
+    s_ni(),                                                            // 31: CreateSharedHandle
+    s_ni(),                                                            // 32: OpenSharedHandle
+    s_ni(),                                                            // 33: OpenSharedHandleByName
     s_hr(),                                                            // 34: MakeResident
     s_hr(),                                                            // 35: Evict
     d3d12_dev_create_fence as *const () as *const c_void,              // 36: CreateFence
@@ -8157,29 +8397,29 @@ static VTBL_D3D12_DEVICE: ComVTable<67> = ComVTable([
     s_vd(),                                                            // 42: GetResourceTiling
     d3d12_dev_get_adapter_luid as *const () as *const c_void,          // 43: GetAdapterLuid
     // ID3D12Device1..5 slots (44..66)
-    s_hr(),                                                        // 44: CreatePipelineLibrary
+    s_ni(), // 44: CreatePipelineLibrary
     s_hr(), // 45: SetEventOnMultipleFenceCompletion
     s_hr(), // 46: SetResidencyPriority
-    s_hr(), // 47: CreatePipelineState
-    s_hr(), // 48: OpenExistingHeapFromAddress
-    s_hr(), // 49: OpenExistingHeapFromFileMapping
+    s_ni(), // 47: CreatePipelineState
+    s_ni(), // 48: OpenExistingHeapFromAddress
+    s_ni(), // 49: OpenExistingHeapFromFileMapping
     s_hr(), // 50: EnqueueMakeResident
-    s_hr(), // 51: CreateCommandList1
-    s_hr(), // 52: CreateProtectedResourceSession
-    s_hr(), // 53: CreateCommittedResource1
-    s_hr(), // 54: CreateHeap1
-    s_hr(), // 55: CreateReservedResource1
-    s_hr(), // 56: GetResourceAllocationInfo1
-    s_hr(), // 57: CreateLifetimeTracker
-    s_vd(), // 58: RemoveDevice
-    s_hr(), // 59: EnumerateMetaCommands
+    s_ni(), // 51: CreateCommandList1
+    s_ni(), // 52: CreateProtectedResourceSession
+    s_ni(), // 53: CreateCommittedResource1
+    s_ni(), // 54: CreateHeap1
+    s_ni(), // 55: CreateReservedResource1
+    d3d12_dev_get_resource_alloc_info1 as *const () as *const c_void, // 56: GetResourceAllocationInfo1
+    s_ni(),                                                           // 57: CreateLifetimeTracker
+    s_vd(),                                                           // 58: RemoveDevice
+    s_hr(),                                                           // 59: EnumerateMetaCommands
     s_hr(), // 60: EnumerateMetaCommandParameters
-    s_hr(), // 61: CreateMetaCommand
-    s_hr(), // 62: CreateStateObject
+    s_ni(), // 61: CreateMetaCommand
+    s_ni(), // 62: CreateStateObject
     d3d12_dev5_get_rt_prebuild_info as *const () as *const c_void, // 63: GetRaytracingAccelerationStructurePrebuildInfo
     s_hr(), // 64: CheckDriverMatchingIdentifier
-    s_hr(), // 65: GetRaytracingShaderIdentifier
-    s_hr(), // 66: CreateStateObject1
+    s_ni(), // 65: GetRaytracingShaderIdentifier
+    s_ni(), // 66: CreateStateObject1
 ]);
 
 static VTBL_D3D12_COMMAND_QUEUE: ComVTable<19> = ComVTable([
@@ -8311,6 +8551,19 @@ static VTBL_D3D12_RESOURCE: ComVTable<15> = ComVTable([
     s_hr(),                                      // 14: GetHeapProperties
 ]);
 
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nn-d3d12-id3d12heap
+static VTBL_D3D12_HEAP: ComVTable<9> = ComVTable([
+    qi(),
+    ar(),
+    rl(),
+    s_hr(),
+    s_hr(),
+    s_hr(),
+    s_hr(),
+    gd(),
+    d3d12_heap_obj_get_desc as *const () as *const c_void, // 8: GetDesc
+]);
+
 static VTBL_D3D12_ROOT_SIGNATURE: ComVTable<8> =
     ComVTable([qi(), ar(), rl(), s_hr(), s_hr(), s_hr(), s_hr(), gd()]);
 
@@ -8323,7 +8576,7 @@ static VTBL_D3D12_PIPELINE_STATE: ComVTable<9> = ComVTable([
     s_hr(),
     s_hr(),
     gd(),
-    s_hr(),
+    s_ni(), // 8: GetCachedBlob
 ]);
 
 static VTBL_D3D12_FENCE: ComVTable<11> = ComVTable([
@@ -8359,7 +8612,7 @@ const fn vtable_for_kind(kind: ComObjectKind) -> *const *const c_void {
         ComObjectKind::D3d12GraphicsCommandList => VTBL_D3D12_GRAPHICS_COMMAND_LIST.0.as_ptr(),
         ComObjectKind::D3d12DescriptorHeap => VTBL_D3D12_DESCRIPTOR_HEAP.0.as_ptr(),
         ComObjectKind::D3d12Resource => VTBL_D3D12_RESOURCE.0.as_ptr(),
-        ComObjectKind::D3d12Heap => VTBL_D3D12_ROOT_SIGNATURE.0.as_ptr(),
+        ComObjectKind::D3d12Heap => VTBL_D3D12_HEAP.0.as_ptr(),
         ComObjectKind::D3d12RootSignature => VTBL_D3D12_ROOT_SIGNATURE.0.as_ptr(),
         ComObjectKind::D3d12PipelineState => VTBL_D3D12_PIPELINE_STATE.0.as_ptr(),
         ComObjectKind::D3d12Fence => VTBL_D3D12_FENCE.0.as_ptr(),
@@ -9615,6 +9868,386 @@ mod tests {
             for obj in [
                 cl, alloc, bb0, sc, factory, pso_dxil, rtv_heap, fence, q_copy, q_direct, dev,
             ] {
+                f_rel(obj);
+            }
+        }
+        assert_eq!(bridge.leaked_com_object_count(), 0);
+    }
+
+    #[test]
+    fn com_win64_pso_desc_raw_layout_and_vtable_abi_fixes() {
+        let rec = FlightRecorder::new(ProvenanceMetadata::new(
+            "hle-com-abi-audit-test",
+            "AnotherLayer",
+            "test",
+            HostCpuFeatures::default(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+        let sim = SimulatedRhiDevice::vulkan_baseline(
+            "AnotherLayer Simulated Adapter",
+            8 * 1024 * 1024 * 1024,
+        );
+        let bridge = D3D12ComBridge::new(
+            sim.capabilities().clone(),
+            sim.query_memory_budget().unwrap(),
+            None,
+            None,
+            rec,
+        )
+        .expect("bridge");
+
+        #[cfg(target_arch = "x86_64")]
+        type AbiFnHeapGetDesc =
+            unsafe extern "win64" fn(*mut GuestComObject, *mut D3d12HeapDesc) -> *mut D3d12HeapDesc;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiFnHeapGetDesc = unsafe extern "system" fn(
+            *mut GuestComObject,
+            *mut D3d12HeapDesc,
+        ) -> *mut D3d12HeapDesc;
+
+        #[cfg(target_arch = "x86_64")]
+        type AbiFnCustomHeapProps = unsafe extern "win64" fn(
+            *mut GuestComObject,
+            *mut D3d12HeapProperties,
+            u32,
+            u32,
+        ) -> *mut D3d12HeapProperties;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiFnCustomHeapProps = unsafe extern "system" fn(
+            *mut GuestComObject,
+            *mut D3d12HeapProperties,
+            u32,
+            u32,
+        ) -> *mut D3d12HeapProperties;
+
+        #[cfg(target_arch = "x86_64")]
+        type AbiFnAllocInfo1 = unsafe extern "win64" fn(
+            *mut GuestComObject,
+            *mut D3d12ResourceAllocationInfo,
+            u32,
+            u32,
+            *const D3d12ResourceDesc,
+            *mut D3d12ResourceAllocationInfo1,
+        )
+            -> *mut D3d12ResourceAllocationInfo;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiFnAllocInfo1 = unsafe extern "system" fn(
+            *mut GuestComObject,
+            *mut D3d12ResourceAllocationInfo,
+            u32,
+            u32,
+            *const D3d12ResourceDesc,
+            *mut D3d12ResourceAllocationInfo1,
+        )
+            -> *mut D3d12ResourceAllocationInfo;
+
+        #[cfg(target_arch = "x86_64")]
+        type AbiFnCreateHeap = unsafe extern "win64" fn(
+            *mut GuestComObject,
+            *const D3d12HeapDesc,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiFnCreateHeap = unsafe extern "system" fn(
+            *mut GuestComObject,
+            *const D3d12HeapDesc,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+
+        #[cfg(target_arch = "x86_64")]
+        type AbiFnStubHr = unsafe extern "win64" fn(*mut GuestComObject) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiFnStubHr = unsafe extern "system" fn(*mut GuestComObject) -> i32;
+
+        #[cfg(target_arch = "x86_64")]
+        type AbiFnGetFootprints = unsafe extern "win64" fn(
+            *mut GuestComObject,
+            *const D3d12ResourceDesc,
+            u32,
+            u32,
+            u64,
+            *mut D3d12PlacedSubresourceFootprint,
+            *mut u32,
+            *mut u64,
+            *mut u64,
+        );
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiFnGetFootprints = unsafe extern "system" fn(
+            *mut GuestComObject,
+            *const D3d12ResourceDesc,
+            u32,
+            u32,
+            u64,
+            *mut D3d12PlacedSubresourceFootprint,
+            *mut u32,
+            *mut u64,
+            *mut u64,
+        );
+
+        unsafe {
+            let dev = bridge.create_d3d12_device();
+            let factory = bridge.create_dxgi_factory4();
+            let f_qi: AbiFnQI = vslot(dev, 0);
+            let f_rel: AbiFnAddRef = vslot(dev, 2);
+
+            // 1. Raw Win64 656-byte D3D12_GRAPHICS_PIPELINE_STATE_DESC layout verification.
+            // Spec: d3d12.h Win64 offsets (InputLayout +552 [16B], PrimitiveTopologyType +572,
+            // NumRenderTargets +576, RTVFormats +580, DSVFormat +612, SampleDesc +616, Flags +648).
+            let mut raw_pso = [0u8; 656];
+            raw_pso[572..576].copy_from_slice(&3u32.to_le_bytes()); // TRIANGLE
+            raw_pso[576..580].copy_from_slice(&2u32.to_le_bytes()); // NumRenderTargets = 2
+            raw_pso[580..584].copy_from_slice(&DXGI_FORMAT_R8G8B8A8_UNORM.to_le_bytes());
+            raw_pso[584..588].copy_from_slice(&10u32.to_le_bytes()); // R16G16B16A16_FLOAT
+            raw_pso[612..616].copy_from_slice(&40u32.to_le_bytes()); // D32_FLOAT
+            raw_pso[616..620].copy_from_slice(&1u32.to_le_bytes()); // SampleDesc.Count = 1
+            let f_create_pso: AbiFnCreateGfxPso = vslot(dev, 10);
+            let mut pso = ptr::null_mut();
+            assert_eq!(
+                f_create_pso(
+                    dev,
+                    raw_pso.as_ptr().cast::<D3d12GraphicsPipelineStateDesc>(),
+                    &IID_ID3D12_PIPELINE_STATE,
+                    &mut pso,
+                ),
+                S_OK
+            );
+            {
+                let st = bridge.state.lock().unwrap();
+                let entry = st.psos.get(&(*pso).id).expect("pso entry");
+                assert_eq!(entry.num_rts, 2);
+                assert_eq!(entry.rtv_formats[0], DXGI_FORMAT_R8G8B8A8_UNORM);
+                assert_eq!(entry.rtv_formats[1], 10);
+                assert_eq!(entry.dsv_format, 40);
+            }
+            // ID3D12PipelineState::GetCachedBlob (slot 8) returns E_NOTIMPL instead of S_OK.
+            let f_get_cached: AbiFnStubHr = vslot(pso, 8);
+            assert_eq!(f_get_cached(pso), E_NOTIMPL);
+
+            // 2. ID3D12Device QueryInterface supports ID3D12Device1..5.
+            for iid in [
+                IID_ID3D12_DEVICE1,
+                IID_ID3D12_DEVICE2,
+                IID_ID3D12_DEVICE3,
+                IID_ID3D12_DEVICE4,
+                IID_ID3D12_DEVICE5,
+            ] {
+                let mut iface: *mut c_void = ptr::null_mut();
+                assert_eq!(f_qi(dev, &iid, &mut iface), S_OK);
+                assert_eq!(iface, dev.cast());
+                f_rel(dev);
+            }
+
+            // 3. ID3D12Heap::GetDesc (slot 8) & ID3D12DeviceChild QI.
+            let f_create_heap: AbiFnCreateHeap = vslot(dev, 28);
+            let want_heap = D3d12HeapDesc {
+                size_in_bytes: 256 * 1024,
+                properties: D3d12HeapProperties {
+                    kind: 1,
+                    cpu_page_property: 0,
+                    memory_pool_preference: 0,
+                    creation_node_mask: 1,
+                    visible_node_mask: 1,
+                },
+                alignment: 65536,
+                flags: 0,
+            };
+            let mut heap = ptr::null_mut();
+            assert_eq!(
+                f_create_heap(dev, &want_heap, &IID_ID3D12_HEAP, &mut heap),
+                S_OK
+            );
+            let mut heap_child: *mut c_void = ptr::null_mut();
+            assert_eq!(f_qi(heap, &IID_ID3D12_DEVICE_CHILD, &mut heap_child), S_OK);
+            f_rel(heap);
+            let f_heap_get_desc: AbiFnHeapGetDesc = vslot(heap, 8);
+            let mut got_heap = D3d12HeapDesc::default();
+            let ret_ptr = f_heap_get_desc(heap, &mut got_heap);
+            assert_eq!(ret_ptr, &mut got_heap as *mut D3d12HeapDesc);
+            assert_eq!(got_heap.size_in_bytes, 256 * 1024);
+            assert_eq!(got_heap.properties, want_heap.properties);
+            assert_eq!(got_heap.alignment, 65536);
+
+            // 4. ID3D12Device::GetCustomHeapProperties (slot 26) & GetResourceAllocationInfo1 (slot 56).
+            let f_custom_props: AbiFnCustomHeapProps = vslot(dev, 26);
+            let mut custom_props = D3d12HeapProperties::default();
+            let props_ret = f_custom_props(dev, &mut custom_props, 1, 2); // UPLOAD
+            assert_eq!(props_ret, &mut custom_props as *mut D3d12HeapProperties);
+            assert_eq!(custom_props.kind, 4); // CUSTOM
+            assert_eq!(custom_props.cpu_page_property, 2); // WRITE_COMBINE
+            assert_eq!(custom_props.memory_pool_preference, 1); // L0
+
+            let f_alloc_info1: AbiFnAllocInfo1 = vslot(dev, 56);
+            let descs = [
+                D3d12ResourceDesc {
+                    dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    width: 4096,
+                    height: 1,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    ..Default::default()
+                },
+                D3d12ResourceDesc {
+                    dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    width: 64,
+                    height: 64,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    ..Default::default()
+                },
+            ];
+            let mut combined = D3d12ResourceAllocationInfo::default();
+            let mut per_res = [D3d12ResourceAllocationInfo1::default(); 2];
+            let ai_ret = f_alloc_info1(
+                dev,
+                &mut combined,
+                0,
+                2,
+                descs.as_ptr(),
+                per_res.as_mut_ptr(),
+            );
+            assert_eq!(ai_ret, &mut combined as *mut D3d12ResourceAllocationInfo);
+            assert_eq!(per_res[0].offset, 0);
+            assert!(per_res[1].offset >= per_res[0].size_in_bytes);
+            assert!(combined.size_in_bytes >= per_res[1].offset + per_res[1].size_in_bytes);
+
+            // 5. DXGI/D3D12 unimplemented slots return proper status codes instead of S_OK.
+            let f_is_current: AbiFnStubHr = vslot(factory, 13);
+            assert_eq!(f_is_current(factory), 1); // TRUE
+            let f_enum_adapters: AbiFnEnumAdapters1 = vslot(factory, 12);
+            let mut adapter = ptr::null_mut();
+            assert_eq!(f_enum_adapters(factory, 0, &mut adapter), S_OK);
+            let f_enum_outputs: AbiFnStubHr = vslot(adapter, 7);
+            assert_eq!(f_enum_outputs(adapter), DXGI_ERROR_NOT_FOUND);
+            let f_create_reserved: AbiFnStubHr = vslot(dev, 30);
+            assert_eq!(f_create_reserved(dev), E_NOTIMPL);
+
+            // 6. GetCopyableFootprints: num_subresources == 0 guard, Texture2D array mip modulo,
+            //    and BC7 4x4 block-compressed sizing.
+            let f_footprints: AbiFnGetFootprints = vslot(dev, 38);
+            let mut total_zero = 0xDEAD_BEEFu64;
+            let tex_arr = D3d12ResourceDesc {
+                dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                width: 64,
+                height: 32,
+                depth_or_array_size: 2,
+                mip_levels: 2,
+                format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                ..Default::default()
+            };
+            // Must not dereference p_layouts/p_num_rows/p_row_size_in_bytes when count == 0.
+            f_footprints(
+                dev,
+                &tex_arr,
+                0,
+                0,
+                0,
+                ptr::NonNull::dangling().as_ptr(),
+                ptr::NonNull::dangling().as_ptr(),
+                ptr::NonNull::dangling().as_ptr(),
+                &mut total_zero,
+            );
+            assert_eq!(total_zero, 0);
+
+            let mut arr_layouts = [D3d12PlacedSubresourceFootprint::default(); 4];
+            let mut arr_rows = [0u32; 4];
+            let mut arr_rsz = [0u64; 4];
+            let mut arr_tot = 0u64;
+            f_footprints(
+                dev,
+                &tex_arr,
+                0,
+                4,
+                0,
+                arr_layouts.as_mut_ptr(),
+                arr_rows.as_mut_ptr(),
+                arr_rsz.as_mut_ptr(),
+                &mut arr_tot,
+            );
+            // Slice 0: mip 0 (64x32), mip 1 (32x16); Slice 1: mip 0 (64x32), mip 1 (32x16).
+            assert_eq!(
+                (
+                    arr_layouts[0].footprint.width,
+                    arr_layouts[0].footprint.height
+                ),
+                (64, 32)
+            );
+            assert_eq!(
+                (
+                    arr_layouts[1].footprint.width,
+                    arr_layouts[1].footprint.height
+                ),
+                (32, 16)
+            );
+            assert_eq!(
+                (
+                    arr_layouts[2].footprint.width,
+                    arr_layouts[2].footprint.height
+                ),
+                (64, 32)
+            );
+            assert_eq!(
+                (
+                    arr_layouts[3].footprint.width,
+                    arr_layouts[3].footprint.height
+                ),
+                (32, 16)
+            );
+
+            // BC7 (format 98, 16 B per 4x4 block) 12x8 with 3 mips: 12x8 -> 6x4 -> 3x2.
+            let bc7_desc = D3d12ResourceDesc {
+                dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                width: 12,
+                height: 8,
+                depth_or_array_size: 1,
+                mip_levels: 3,
+                format: 98, // DXGI_FORMAT_BC7_UNORM
+                ..Default::default()
+            };
+            let mut bc_layouts = [D3d12PlacedSubresourceFootprint::default(); 3];
+            let mut bc_rows = [0u32; 3];
+            let mut bc_rsz = [0u64; 3];
+            let mut bc_tot = 0u64;
+            f_footprints(
+                dev,
+                &bc7_desc,
+                0,
+                3,
+                0,
+                bc_layouts.as_mut_ptr(),
+                bc_rows.as_mut_ptr(),
+                bc_rsz.as_mut_ptr(),
+                &mut bc_tot,
+            );
+            // Mip 0: 12x8 -> 3x2 blocks -> 2 rows, 48 B/row, 256 B pitch.
+            assert_eq!(bc_rows[0], 2);
+            assert_eq!(bc_rsz[0], 48);
+            assert_eq!(bc_layouts[0].footprint.row_pitch, 256);
+            // Mip 1: 6x4 -> 2x1 blocks -> footprint 8x4, 1 row, 32 B/row.
+            assert_eq!(
+                (
+                    bc_layouts[1].footprint.width,
+                    bc_layouts[1].footprint.height
+                ),
+                (8, 4)
+            );
+            assert_eq!(bc_rows[1], 1);
+            assert_eq!(bc_rsz[1], 32);
+            // Mip 2: 3x2 -> 1x1 block -> footprint 4x4, 1 row, 16 B/row.
+            assert_eq!(
+                (
+                    bc_layouts[2].footprint.width,
+                    bc_layouts[2].footprint.height
+                ),
+                (4, 4)
+            );
+            assert_eq!(bc_rows[2], 1);
+            assert_eq!(bc_rsz[2], 16);
+
+            for obj in [pso, heap, adapter, factory, dev] {
                 f_rel(obj);
             }
         }

@@ -16,12 +16,12 @@ use al_hle::d3d12_com::{
 };
 use al_hle::{
     D3D12ComBridge, D3d12CommandQueueDesc, D3d12CpuDescriptorHandle, D3d12DescriptorHeapDesc,
-    D3d12GpuDescriptorHandle, D3d12GraphicsPipelineStateDesc, D3d12HeapProperties, D3d12Rect,
-    D3d12ResourceDesc, D3d12ResourceTransitionBarrier, D3d12ShaderBytecode, D3d12VertexBufferView,
-    D3d12Viewport, DxgiSampleDesc, DxgiSwapChainDesc1, GuestComObject, Guid, SimulatedRhiDevice,
-    D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_STATE_COMMON,
-    D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_PRESENT,
+    D3d12GpuDescriptorHandle, D3d12GraphicsPipelineStateDesc, D3d12HeapProperties,
+    D3d12InputLayoutDesc, D3d12Rect, D3d12ResourceDesc, D3d12ResourceTransitionBarrier,
+    D3d12ShaderBytecode, D3d12VertexBufferView, D3d12Viewport, DxgiSampleDesc, DxgiSwapChainDesc1,
+    GuestComObject, Guid, SimulatedRhiDevice, D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_PRESENT,
     D3D12_RESOURCE_STATE_RENDER_TARGET, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, IID_ID3D12_COMMAND_ALLOCATOR,
     IID_ID3D12_COMMAND_QUEUE, IID_ID3D12_DESCRIPTOR_HEAP, IID_ID3D12_FENCE,
@@ -937,8 +937,10 @@ pub fn run_dxgi_window_self_test(live_gpu: bool) -> Result<DxgiWindowSelfTestOut
         pso_desc.rasterizer_state_bytes[0..4].copy_from_slice(&3u32.to_le_bytes()); // FillMode = Solid
         pso_desc.rasterizer_state_bytes[4..8].copy_from_slice(&1u32.to_le_bytes()); // CullMode = None
         pso_desc.rasterizer_state_bytes[24..28].copy_from_slice(&1u32.to_le_bytes()); // DepthClipEnable = TRUE
-        pso_desc.input_element_descs = input_elems.as_ptr() as usize as u64;
-        pso_desc.input_num_elements = input_elems.len() as u32;
+        pso_desc.input_layout = D3d12InputLayoutDesc {
+            p_input_element_descs: input_elems.as_ptr() as usize as u64,
+            num_elements: input_elems.len() as u32,
+        };
         pso_desc.primitive_topology_type = 3;
         pso_desc.num_render_targets = 1;
         pso_desc.rtv_formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;

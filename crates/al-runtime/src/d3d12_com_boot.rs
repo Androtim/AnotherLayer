@@ -16,10 +16,10 @@ use al_core::{
 };
 use al_hle::{
     D3D12ComBridge, D3D12ComStats, D3d12CommandQueueDesc, D3d12DescriptorHeapDesc,
-    D3d12GraphicsPipelineStateDesc, D3d12HeapProperties, D3d12Rect, D3d12ResourceBarrier,
-    D3d12ResourceDesc, D3d12ResourceTransitionBarrier, D3d12VertexBufferView, D3d12Viewport,
-    DxgiAdapterDesc1, DxgiQueryVideoMemoryInfo, DxgiSampleDesc, DxgiSwapChainDesc1, Guid,
-    SimulatedRhiDevice, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3d12GraphicsPipelineStateDesc, D3d12HeapProperties, D3d12InputLayoutDesc, D3d12Rect,
+    D3d12ResourceBarrier, D3d12ResourceDesc, D3d12ResourceTransitionBarrier, D3d12VertexBufferView,
+    D3d12Viewport, DxgiAdapterDesc1, DxgiQueryVideoMemoryInfo, DxgiSampleDesc, DxgiSwapChainDesc1,
+    Guid, SimulatedRhiDevice, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_RESOURCE_DIMENSION_BUFFER,
     D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_PRESENT,
     D3D12_RESOURCE_STATE_RENDER_TARGET, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, IID_ID3D12_COMMAND_ALLOCATOR,
@@ -133,7 +133,7 @@ const DATA_SC_DESC1: u32 = RVA_DATA + 0x0270; // 48 B
 const DATA_HEAP_DESC_RTV: u32 = RVA_DATA + 0x02A0; // 16 B
 const DATA_HEAP_PROPS: u32 = RVA_DATA + 0x02B0; // 20 B
 const DATA_VB_RES_DESC: u32 = RVA_DATA + 0x02D0; // 56 B
-const DATA_PSO_DESC: u32 = RVA_DATA + 0x0310; // 648 B (D3d12GraphicsPipelineStateDesc -> ends 0x0598)
+const DATA_PSO_DESC: u32 = RVA_DATA + 0x0310; // 656 B (D3d12GraphicsPipelineStateDesc -> ends 0x05A0)
 const DATA_BARRIER_PRESENT_RT: u32 = RVA_DATA + 0x05B0; // 32 B
 const DATA_BARRIER_RT_PRESENT: u32 = RVA_DATA + 0x05D0; // 32 B
 const DATA_VIEWPORT: u32 = RVA_DATA + 0x05F0; // 24 B
@@ -614,8 +614,7 @@ pub fn build_d3d12_com_guest_pe64() -> Vec<u8> {
             sample_mask: u32::MAX,
             rasterizer_state_bytes: [0; 44],
             depth_stencil_state_bytes: [0; 52],
-            input_element_descs: 0,
-            input_num_elements: 0,
+            input_layout: D3d12InputLayoutDesc::default(),
             ib_strip_cut_value: 0,
             primitive_topology_type: 3,
             num_render_targets: 1,
