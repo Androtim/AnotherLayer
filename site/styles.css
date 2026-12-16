@@ -783,9 +783,15 @@ pre code {
 
 .fps-track {
   display: grid;
-  grid-template-columns: 52px minmax(0, 1fr) 78px;
+  grid-template-columns: 52px minmax(0, 1fr) 86px;
   gap: 10px;
   align-items: center;
+}
+
+.fps-meta {
+  font-size: 0.78rem;
+  color: var(--ink-muted);
+  margin-top: 2px;
 }
 
 .fps-tag {
@@ -850,6 +856,18 @@ pre code {
 
 .tech-details-body strong {
   color: var(--ink);
+}
+
+.tech-details-body pre {
+  margin: 10px 0 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--code-bg);
+  color: var(--code-ink);
+  overflow-x: auto;
+  max-width: 100%;
+  font-size: 0.82rem;
+  line-height: 1.5;
 }
 
 /* Hardware Table */
@@ -994,6 +1012,24 @@ pre code {
 .download-card-top p {
   margin: 0;
   color: var(--ink-muted);
+}
+
+.quickstart-steps {
+  margin: 0;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  color: var(--ink-muted);
+  font-size: 0.94rem;
+}
+
+.quickstart-steps strong {
+  color: var(--ink);
+}
+
+.download-card .tech-details {
+  margin-top: 0;
 }
 
 .cli-box {
@@ -1242,7 +1278,7 @@ pre code {
   }
 
   .fps-track {
-    grid-template-columns: 44px minmax(0, 1fr) 80px;
+    grid-template-columns: 44px minmax(0, 1fr) 82px;
     gap: 6px;
   }
 }
@@ -1482,7 +1518,7 @@ pre code {
   }
 
   .fps-track {
-    grid-template-columns: 44px minmax(0, 1fr) 72px;
+    grid-template-columns: 44px minmax(0, 1fr) 78px;
     gap: 6px;
   }
 

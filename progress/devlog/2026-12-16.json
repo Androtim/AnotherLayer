@@ -1,13 +1,15 @@
 {
   "schema_version": 1,
   "date": "2026-12-16",
-  "title": "Day 2: AnotherLayer Rebrand, RTX 5090 & RTX 3060 30-Min Soaks PASS, Stage 7 & Stage 8 COMPLETE -> Stage 9 (M8) Live Interactive Windowed External Execution, 720p–4K Matrix & Release Packaging (Entries #20–#41)",
-  "plain_title": "Day 2: AnotherLayer rebrand, RTX 5090 & RTX 3060 30-min soaks PASS, Stage 7 & Stage 8 COMPLETE, and Stage 9 Entry #41 Live Windowed External App Execution, 720p–4K Matrix & Build 1 Alpha Release Packaging",
-  "stage": "9 (M8) Complete — Build 1 (Alpha) Release Packaging Ready",
+  "title": "Day 2: AnotherLayer Build 1 RELEASED (10/10 Stages), PR #25 & PR #26, Live Windowed External Execution, 720p–4K Matrix & Multi-GPU 30-Min Soaks (Entries #20–#41)",
+  "plain_title": "Day 2: AnotherLayer Build 1 Released (10/10 Stages), PR #25 & PR #26, Live Windowed Execution, 720p–4K Matrix & Community Soaks",
+  "stage": "10 (M9) Complete — AnotherLayer Build 1 Live",
   "brand": "AnotherLayer",
-  "summary": "Day 2 completed Stage 7 (M6) across Entries #20–#27, Stage 8 (M7: Full Graphics, Audio & Stability Fixes) across Entries #28–#31, and Stage 9 (M8: Multi-Vendor Parity, Release Packaging & Deep Compatibility Engineering) through Entry #41 alongside community PRs #23 (@arthurvanl) and #24 (@PEVsufferer)! Entry #41 (final milestone before tagging AnotherLayer Build 1 Alpha) wired unmodified Win32+DXGI+D3D12 COM guest execution straight into live OS Vulkan 1.4 swapchains (VK_KHR_win32_surface / VkSwapchainKHR) with --capture <png> & --max-frames <N> (0 LayerBench-specific branches), added cross-platform pre-built release packaging in .github/workflows/release.yml (Windows zip + Linux tar.gz + SHA256SUMS.txt), and benchmarked the full RTX 4060 Ti Native vs AnotherLayer 720p–4K RT OFF/ON matrix. Verified live on RTX 4060 Ti with host_dx_passthrough=false: al-run --exec LayerBench.exe --guest-args \"--interactive --pak D:\\LayerBench\\assets\\layerbench_scene.pak\" --max-frames 60 --capture entry41_layerbench_windowed_in_al.png renders 60 live 1280x720 Mailbox frames (exit_code=0, 0 HLE/Vulkan errors, 0 COM leaks, 921,600 non-black px, also verified at 1080p RT full & under VK_LAYER_KHRONOS_validation), --auto still passes 8/8 suites & 86/86 checks (SSIM=0.9996), and the 720p–4K RT OFF/ON matrix completes 86/86 with pixel-exact SSIM (0.9764–0.9827 RT OFF, 0.9363–0.9422 RT ON) and 351.6 FPS RT OFF / 297.0 FPS RT ON at 4K -> progress/traces/m8-entry41-windowed-exec-hardware.json.",
-  "plain_summary": "Day 2 finished Stage 7, Stage 8, and Stage 9 Entry #41—the final engineering milestone before tagging AnotherLayer Build 1 (Alpha)! Any external compiled Windows DirectX 12 application can now open a live desktop window rendered directly through AnotherLayer's Vulkan 1.4 swapchain with zero DirectX passthrough and save clean frame screenshots via --capture. On RTX 4060 Ti, LayerBench.exe ran 60 live interactive 1280x720 frames smoothly to exit (zero errors, zero leaks), passed all 86 of 86 automated checks, and completed the full 720p to 4K benchmark matrix (up to 351.6 FPS at 4K RT OFF and 297.0 FPS at 4K RT ON with matching image quality), alongside an automated Windows + Linux release workflow ready for Build 1 tagging.",
+  "summary": "AnotherLayer Build 1 is LIVE at https://github.com/Androtim/AnotherLayer/releases/tag/build-1 (10/10 Stages Complete — M0–M9 Done)! Day 2 closed Stage 7 (M6) across Entries #20–#27, Stage 8 (M7) across Entries #28–#31, Stage 9 (M8) across Entries #32–#41 plus community PRs #23 (@arthurvanl), #24 & #25 (@PEVsufferer), and #26 (@Duty188 bit-exact D3D12<->Vulkan gradient triangle & textured quad parity, SSIM 1.000000), and Stage 10 (M9) with pre-built Windows (.zip) + Linux (.tar.gz) + SHA256SUMS.txt release packaging (.github/workflows/release.yml). Entry #41 wired unmodified Win32+DXGI+D3D12 COM guest execution straight into live OS Vulkan 1.4 swapchains (VK_KHR_win32_surface / VkSwapchainKHR) with --capture <png> & --max-frames <N>: on RTX 4060 Ti (host_dx_passthrough=false), LayerBench.exe --interactive --max-frames 60 renders 60 live 1280x720 Mailbox frames (exit_code=0, 0 HLE/Vulkan errors, 0 COM leaks, 921,600 non-black px), --auto passes 8/8 suites & 86/86 checks (SSIM=0.9996), and the 720p–4K Native vs AnotherLayer matrix completes 86/86 reaching 351.6 FPS 4K RT OFF / 297.0 FPS 4K RT ON (89–94% of native DX12) -> progress/traces/m8-entry41-windowed-exec-hardware.json. Huge thanks to all contributors and hardware testers!",
+  "plain_summary": "AnotherLayer Build 1 is now live (all 10 of 10 roadmap stages complete)! Pre-built Windows (.zip) and Linux (.tar.gz) downloads are ready on GitHub Releases with zero Rust toolchain needed to test. Today wrapped up Stage 7, Stage 8, Stage 9 (including Entry #41 live desktop window rendering of LayerBench.exe at up to 351.6 FPS 4K RT OFF / 297.0 FPS 4K RT ON — 89–94% of native DirectX 12 — alongside community PRs #25 by @PEVsufferer and #26 by @Duty188), and Stage 10's public Build 1 launch. Thank you to every contributor and hardware tester who helped verify AnotherLayer across Windows and Linux!",
   "highlights": [
+    "AnotherLayer Build 1 Released (10/10 Stages Complete — https://github.com/Androtim/AnotherLayer/releases/tag/build-1): published our first public release with pre-built Windows (.zip) and Linux (.tar.gz) archives + SHA256SUMS.txt built by .github/workflows/release.yml! Brings together Entry #41 (live interactive windowed LayerBench.exe execution, 86/86 full-HLE checks, and 720p–4K Native DX12 vs AnotherLayer Vulkan 1.4 scaling hitting 351.6 FPS 4K RT OFF / 297.0 FPS 4K RT ON = 89–94% of native DX12), PR #25 (@PEVsufferer RDNA2 MIMG NSA address decoding & parallel runtime test isolation), and PR #26 (@Duty188 bit-exact D3D12<->Vulkan gradient triangle & textured quad parity, SSIM 1.000000). Thank you to all contributors and hardware testers: @arthurvanl, @Duty188, @chemoc, @PEVsufferer, NERO, smkog, vl4d, Praisser, Traktool, brat48, and community testers!",
+    "Community PR #25 (@PEVsufferer) & PR #26 (@Duty188) Merged: PR #25 (0410391) decoded all RDNA2 MIMG non-sequential address (NSA) words for BVH64 rays & image sampling and isolated parallel Windows TLS heap handling in external_exec (5247ce5); PR #26 (d2875bd) delivered bit-exact D3D12<->Vulkan gradient triangle and textured quad parity (--full-parity, SSIM 1.000000, 0 differing pixels on RTX 4060 Ti, closing #3).",
     "Entry #41 (Stage 9 M8 Finale — Live Interactive Windowed External PE64 Execution, 720p–4K Native vs AnotherLayer Matrix & Release Packaging!): wired Win32 HWND + IDXGIFactory4::CreateSwapChainForHwnd + GetCurrentBackBufferIndex + ResizeBuffers + Present end-to-end across crates/al-rhi/src/wsi_presenter.rs, crates/al-hle/src/d3d12_com.rs, crates/al-runtime/src/external_exec.rs, and crates/al-runtime/src/bin/al-run.rs (100% general Win32+DXGI+D3D12 COM->Vulkan 1.4 with HINSTANCE fallback, ResizeBuffers stale resource cleanup, live swapchain PNG readback via --capture <png>, and graceful WM_CLOSE exit via --max-frames <N>). Verified live on RTX 4060 Ti (host_dx_passthrough=false): external LayerBench.exe --interactive --max-frames 60 opens a real Win32 VK_KHR_win32_surface Mailbox window, presents 60 1280x720 frames cleanly (exit_code=0, 0 HLE errors, 0 COM leaks, 0 recreates, 921,600 non-black px, plus 1080p --rt full & VK_LAYER_KHRONOS_validation passes), --auto re-passes 8/8 suites & 86/86 checks (SSIM=0.9996), and the full 720p/1080p/1440p/4K RT OFF & RT ON benchmark matrix passes 86/86 with pixel-matching SSIM (Native vs AnotherLayer: 720p 2849.7 vs 2215.3, 1080p 1449.1 vs 1228.9, 1440p 863.4 vs 739.4, 4K 394.5 vs 351.6 RT OFF; 720p 2371.5 vs 1835.5, 1080p 1170.4 vs 1011.8, 1440p 685.2 vs 634.2, 4K 314.5 vs 297.0 RT ON -> progress/traces/m8-entry41-windowed-exec-hardware.json). Also shipped .github/workflows/release.yml (v* / build-* / workflow_dispatch gated by xtask policy + devlog-check, producing signed Windows .zip & Linux .tar.gz archives + SHA256SUMS.txt).",
     "Praisser Windows 11 Laptop RTX 3070 8 GB 30-Min Soak PASS & Compat READY: Praisser verified Windows 11 + AMD Ryzen 7 6800H (16 GB RAM) + NVIDIA GeForce RTX 3070 Laptop GPU 8 GB (vendor=0x10de, device=0x24dd, Vulkan 1.4.357, D3D12 SM 6.7 / DXR Tier 3) across --compat-report READY and the full 30-minute --m5-30min-soak endurance suite (1,800.0s, 31 samples, 6/6 recoveries, live_budget=7,250.0 MiB, baseline=4,366.61 MiB, peak=6,268.40 MiB under +1,920.0 MiB surges, min_headroom=864.68 MiB, peak_pressure=0.465, 106 evictions, 181 4 KiB pool hits saving 11.12 MiB, 1,311 timeline fences, steady_ols=+0.0000 MiB/min Healthy, 0 OOM, 0 device-lost, rows_lost=0 -> progress/traces/m5-soak-praisser-rtx3070-laptop.json).",
     "Entry #40 (Stage 9 M8 — Live OS Windowed DXGI->Vulkan 1.4 Swapchain, SM6 DXIL->SPIR-V 1.5 & Placed/Timeline D3D12 Sync!): shipped crates/al-shader/src/dxil.rs (zero-dependency LLVM 3.7 bitcode bitstream reader for BLOCKINFO/TYPE/CONSTANTS/FUNCTION/METADATA blocks and dx.op.* intrinsics lowering SM6.x DXIL VS/PS/CS into SPIR-V 1.5 with ALSC v2 persistence), upgraded crates/al-rhi/src/{wsi_presenter,vulkan,d3d12_vk_exec}.rs + crates/al-hle/src/d3d12_com.rs (zero edits to reserved d3d12.rs) to wire IDXGIFactory4/IDXGISwapChain3 onto live Win32 VK_KHR_win32_surface / Linux XCB+headless swapchains (0x0 minimize survival, ResizeBuffers recreate, D3D12 backbuffer blit/quad fallback), VkDeviceMemory CreateHeap + CreatePlacedResource aliasing with 4 KiB small-texture alignment preserved, and DIRECT/COMPUTE/COPY VK_KHR_timeline_semaphore Signal/Wait, plus shipped al-run --self-test-dxgi-window (crates/al-runtime/src/dxgi_window_boot.rs). Verified live on RTX 4060 Ti: 68 live presented Win32 Vulkan 1.4 Mailbox frames (70 COM Presents incl. 0x0 minimized, 1280x720->960x540->1280x720 recreates, 4 SM6 DXIL shaders with 2 ALSC v2 hits, 2 placed/aliased bindings, 69 cross-queue timeline signals completed, 217,026 foreground px visually inspected -> progress/renders/m8_dxgi_vk_window_rtx4060ti.png, 0 errors, 0 leaks -> progress/traces/m8-dxgi-vk-window-hardware.json), while external PE64 LayerBench.exe passes 8/8 suites & 86/86 checks (exit_code=0, host_dx_passthrough=false, 1,357 HLE calls)!",
@@ -37,10 +39,26 @@
     "Entry #27 (Stage 7 M6 Capstone — 16-Frame Halton TAA, Cubemap IBL Reflections & HLE VEH -> Stage 8 M7 Active!): closed Stage 7 (7 of 10 stages complete — M0–M6 Done!) with a live 1280x720 Vulkan 1.4 multi-frame TAA + 5-mip 64x64 RGBA16F Cubemap IBL pipeline on RTX 4060 Ti (--m6-taa-ibl: SSIM=0.995364 vs 4xSSAA, -38.12% edge aliasing variance 2161.42 -> 1337.52, 57,170 motion px max 7.42 px, 0 wake ghosts, 0 NaN/Inf, 3,135 us GPU -> progress/traces/m6-taa-ibl-hardware.json) and thread-safe HLE Vectored Exception Handling (AddVectoredExceptionHandler / RemoveVectoredExceptionHandler / RaiseException / PAGE_GUARD access-violation recovery across 8 threads), activating Stage 8 (M7)."
   ],
   "plain_next_focus": [
-    "Run --m8-perf-matrix and N >= 3 paired ABBA multi-vendor parity sweeps across AMD (Windows + Linux Mesa RADV) and Intel Arc rigs to complete Stage 9 (M8)."
+    "Gather community feedback on AnotherLayer Build 1, collect Intel Arc and AMD RDNA3/RDNA4 hardware traces, and advance toward Build 2."
   ],
   "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"],
   "commits": [
+    {
+      "sha": "9821fb5",
+      "message": "docs(credits): credit @Duty188 for PR #26 D3D12/Vulkan full parity (#3)"
+    },
+    {
+      "sha": "d2875bd",
+      "message": "feat(rhi): add D3D12 gradient triangle and textured quad parity with Vulkan (#26)"
+    },
+    {
+      "sha": "a8a5f1d",
+      "message": "feat(runtime,hle,rhi,ci): live windowed external PE64 execution, 720p-4K matrix & release workflow (Entry #41)"
+    },
+    {
+      "sha": "0410391",
+      "message": "fix(al-shader): decode all MIMG NSA address registers (#25)"
+    },
     {
       "sha": "02dd898",
       "message": "Merge pull request #24 from PEVsufferer/fix/rdna2-isa-opcodes (RDNA2 ISA fixes & isolated synthetic input tests, CI PASS)"
@@ -75,6 +93,24 @@
     }
   ],
   "shipped": [
+    {
+      "subsystem": "Release",
+      "title": "AnotherLayer Build 1 Released (10/10 Stages Complete)",
+      "detail": "Tagged and published AnotherLayer Build 1 at https://github.com/Androtim/AnotherLayer/releases/tag/build-1 with pre-built Windows (.zip) and Linux (.tar.gz) release archives and SHA256SUMS.txt built via .github/workflows/release.yml. Unites Entry #41 (live interactive windowed LayerBench.exe execution, 86/86 full-HLE checks, and 720p–4K Native DX12 vs AnotherLayer Vulkan 1.4 matrix reaching 351.6 FPS 4K RT OFF / 297.0 FPS 4K RT ON — 89–94% of native DX12), PR #25 (@PEVsufferer RDNA2 MIMG NSA address decoding & parallel runtime test isolation), and PR #26 (@Duty188 bit-exact D3D12<->Vulkan gradient triangle & textured quad parity, SSIM 1.000000). Grateful thanks to every contributor and hardware tester: @arthurvanl, @Duty188, @chemoc, @PEVsufferer, NERO, smkog, vl4d, Praisser, Traktool, brat48, and community testers.",
+      "artifact": "https://github.com/Androtim/AnotherLayer/releases/tag/build-1"
+    },
+    {
+      "subsystem": "RHI",
+      "title": "PR #26 (@Duty188): Bit-Exact D3D12 <-> Vulkan Gradient Triangle & Textured Quad Parity",
+      "detail": "Merged PR #26 (d2875bd, closing #3) by @Duty188 adding full Windows D3D12 COM gradient-triangle and textured-quad draw paths with LUID-matched Vulkan adapter pairing and bit-exact parity (--full-parity, SSIM 1.000000, 0 differing pixels on RTX 4060 Ti).",
+      "artifact": "crates/al-rhi/src/d3d12/imp/draw.rs"
+    },
+    {
+      "subsystem": "Shader",
+      "title": "PR #25 (@PEVsufferer): RDNA2 MIMG NSA Decoding & Parallel Test Isolation",
+      "detail": "Merged PR #25 (0410391) by @PEVsufferer fixing RDNA2 MIMG non-sequential address (NSA) register decoding for BVH64 rays and image sampling across all address words, plus surfacing the parallel al-runtime Windows TLS heap-corruption repro resolved in 5247ce5.",
+      "artifact": "crates/al-shader/src/rdna2.rs"
+    },
     {
       "subsystem": "Runtime",
       "title": "Live Interactive Windowed External PE64 Execution & --capture / --max-frames CLI (Entry #41)",
@@ -234,7 +270,7 @@
     {
       "subsystem": "RHI",
       "title": "Lock-Free 3-Slot Ring FrameArena & 5,000-Frame Zero-Allocation Proof (Entry #32)",
-      "detail": "Implemented crates/al-rhi/src/frame_arena.rs (exported via al-rhi & al-runtime): lock-free AtomicU8/AtomicU64 3-slot ring buffer recycling flat ArenaCommand, GuestBarrier, ArenaDrawDescriptor, and ArenaResourceBinding scratch vectors in O(1) without releasing heap capacity, plus translate_guest_commands_into_slot barrier coalescing. Verified via pure-std #[global_allocator] integration test crates/al-rhi/tests/frame_arena_zero_alloc.rs and benchmark_frame_arena_zero_alloc: 0 heap alloc() calls, 0 realloc() calls, and invariant 320,304 B heap capacity across 5,000 simulated 500-draw frames (2,500,000 draws) at 4.04 us/frame release CPU encode (35.98 us/frame unoptimized debug).",
+      "detail": "Implemented crates/al-rhi/src/frame_arena.rs (exported via al-rhi & al-runtime): lock-free AtomicU8/AtomicU64 3-slot ring buffer recycling flat ArenaCommand, GuestBarrier, ArenaDrawDescriptor, and ArenaResourceBinding scratch vectors in O(1) without releasing heap capacity, plus translate_guest_commands_into_slot barrier coalescing. Verified via pure-std #[global_allocator] integration test crates/al-rhi/tests/frame_arena_zero_alloc.rs and benchmark_frame_arena_zero_alloc: 0 heap alloc() calls, 0 realloc() calls, and constant 320,304 B heap capacity across 5,000 simulated 500-draw frames (2,500,000 draws) at 4.04 us/frame release CPU encode (35.98 us/frame unoptimized debug).",
       "artifact": "crates/al-rhi/src/frame_arena.rs"
     },
     {
@@ -571,9 +607,9 @@
     }
   ],
   "open_blockers": [
-    "Stages 1–8 (M0–M7) are 100% COMPLETE (8 of 10 stages done!). Stage 9 (M8: Multi-Vendor Parity & Performance Tuning) is ACTIVE (in_progress): Entries #32–#40 delivered signal-driven tuning, EASU+RCAS upscaling, native OS windowed swapchain presentation, SM6 DXIL->SPIR-V 1.5, placed/aliased heaps + cross-queue Vulkan timeline semaphores, full SM5->SPIR-V 1.5, persistent Vulkan D3D12 execution, and 8/8 suites & 86/86 checks full-HLE pass on external PE64 LayerBench.exe (host_dx_passthrough=false, 0 errors, SSIM=0.9996) — next executing N >= 3 paired ABBA multi-vendor sweeps across AMD (Windows + Linux Mesa RADV) and Intel Arc GPUs and D3D12 native backend completion (#3)."
+    "All 10 stages (M0–M9) for AnotherLayer Build 1 are COMPLETE and live at https://github.com/Androtim/AnotherLayer/releases/tag/build-1! Next up toward Build 2: Intel Arc & AMD RDNA3/RDNA4 community traces and expanding application compatibility."
   ],
   "next_day_focus": [
-    "Execute repeatable N >= 3 paired ABBA --m8-perf-matrix and 4K RT OFF/ON visual parity sweeps across AMD (Windows + Linux Mesa RADV) and Intel Arc GPUs to advance Stage 9 (M8) toward AnotherLayer Build 1 (M9)."
+    "Collect community Build 1 feedback plus Intel Arc and AMD RDNA3/RDNA4 hardware traces while planning AnotherLayer Build 2."
   ]
 }

@@ -63,8 +63,8 @@
     '4k': {
       src: './assets/layerbench-4k.png',
       alt: 'LayerBench v0.3.0 Native 4K 3840x2160 scene render with soft shadows and ray-traced lighting',
-      heroCaption: 'Native 4K (3840x2160) scene render — 419 FPS RT OFF / 361 FPS RT ON on an RTX 4060 Ti 8 GB baseline.',
-      benchCaption: 'Viewing: <strong>Native 4K Render (3840x2160)</strong> — full-resolution scene output verifying 4K parity across Windows and Linux GPUs.'
+      heroCaption: 'Native 4K (3840x2160) scene — 351.6 FPS RT OFF / 297.0 FPS RT ON inside AnotherLayer on RTX 4060 Ti (89–94% of native DX12).',
+      benchCaption: 'Viewing: <strong>Native 4K Render (3840x2160)</strong> — 351.6 FPS RT OFF / 297.0 FPS RT ON inside AnotherLayer (89–94% of native DX12).'
     }
   };
 

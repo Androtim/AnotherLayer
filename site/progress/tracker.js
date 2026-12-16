@@ -2495,7 +2495,9 @@
       .map((m, idx) => ({ id: m.id, num: idx + 1, status: m.status }))
       .filter((entry) => entry.status === "in_progress");
     const activeLabel =
-      activeStages.length > 1
+      doneStages >= totalStages
+        ? "Live Release"
+        : activeStages.length > 1
         ? `Stages ${activeStages.map((s) => s.num).join(" & ")} active (${activeStages.map((s) => s.id).join(", ")})`
         : activeStages.length === 1
         ? `Stage ${activeStages[0].num} active (${activeStages[0].id})`

@@ -76,17 +76,18 @@
     <section id="overview" class="hero">
       <div class="container hero-grid">
         <div class="hero-copy">
-          <p class="hero-eyebrow">PURE RUST &middot; 0 EXTERNAL CRATES &middot; LICENSE v1.0</p>
+          <p class="hero-eyebrow"><span class="status-tag status-pass">LIVE</span> ANOTHERLAYER BUILD 1 &middot; 10/10 STAGES &middot; PURE RUST &middot; LICENSE v1.0</p>
           <h1>Run 64-bit software across Windows &amp; Linux.</h1>
           <p class="hero-subtitle">
             Built completely from scratch in pure Rust with <strong>0 external dependencies</strong>.
-            AnotherLayer translates Win64 binaries and DirectX 12 into native Vulkan 1.4 with smart adaptive GPU memory control.
+            AnotherLayer translates Win64 binaries and DirectX 12 into native Vulkan 1.4 &mdash; hitting
+            <strong>351.6 FPS 4K RT OFF / 297.0 FPS 4K RT ON</strong> (89&ndash;94% of native DX12) on RTX 4060 Ti.
           </p>
 
           <div class="hero-cta">
-            <a href="#download" class="btn btn-primary">Download Preview</a>
+            <a href="https://github.com/Androtim/AnotherLayer/releases/tag/build-1" target="_blank" rel="noopener noreferrer" class="btn btn-primary"><span class="desktop-only">Download AnotherLayer Build 1</span><span class="mobile-only">Download Build 1</span></a>
             <a href="./progress/" class="btn btn-secondary"><span><span class="desktop-only">Explore </span>Progress Tracker &rarr;</span></a>
-            <a href="https://github.com/Androtim/AnotherLayer" target="_blank" rel="noopener noreferrer" class="btn btn-ghost hero-cta-github"><span class="desktop-only">Source on GitHub</span><span class="mobile-only">View Source on GitHub &rarr;</span></a>
+            <a href="#download" class="btn btn-ghost hero-cta-github"><span class="desktop-only">2-Step Quickstart</span><span class="mobile-only">2-Step Quickstart &amp; Source &rarr;</span></a>
           </div>
 
           <dl class="hero-facts">
@@ -95,12 +96,12 @@
               <dd><span class="desktop-only">0 (Pure <code>std</code>)</span><span class="mobile-only">0 Crates</span></dd>
             </div>
             <div>
-              <dt><span class="desktop-only">Graphics Backend</span><span class="mobile-only">Backend</span></dt>
-              <dd><span class="desktop-only">Native Vulkan 1.4</span><span class="mobile-only">Vulkan 1.4</span></dd>
+              <dt><span class="desktop-only">4K Vulkan Parity</span><span class="mobile-only">4K Parity</span></dt>
+              <dd><span class="desktop-only">89&ndash;94% of Native DX12</span><span class="mobile-only">89&ndash;94% Native</span></dd>
             </div>
             <div>
-              <dt><span class="desktop-only">Roadmap Progress</span><span class="mobile-only">Roadmap</span></dt>
-              <dd><span class="desktop-only">Stage 9 of 10 Active</span><span class="mobile-only">Stage 9 / 10</span></dd>
+              <dt><span class="desktop-only">Release Status</span><span class="mobile-only">Status</span></dt>
+              <dd><span class="desktop-only">Build 1 &mdash; Live (10/10 Stages)</span><span class="mobile-only">Build 1 Live (10/10)</span></dd>
             </div>
           </dl>
         </div>
@@ -219,12 +220,15 @@
 
           <div class="bench-panel">
             <div class="bench-panel-header">
-              <h3>RTX 4060 Ti 8 GB Baseline</h3>
-              <span class="bench-badge">LayerBench v0.3.0</span>
+              <h3>RTX 4060 Ti: Native DX12 vs AnotherLayer</h3>
+              <span class="bench-badge">Build 1 &middot; Entry #41</span>
             </div>
-            <p class="bench-panel-sub">Measured frames per second from 720p through native 4K with hardware Ray Tracing OFF and ON.</p>
+            <p class="bench-panel-sub">
+              Unmodified <code>LayerBench.exe</code> translated to Vulkan 1.4 with zero DirectX passthrough &mdash; hitting
+              <strong>351.6 FPS 4K RT OFF</strong> and <strong>297.0 FPS 4K RT ON</strong> (<strong>89&ndash;94% of native DX12</strong>, 86/86 checks PASS).
+            </p>
 
-            <div class="fps-bars" role="table" aria-label="LayerBench v0.3.0 RTX 4060 Ti FPS comparison">
+            <div class="fps-bars" role="table" aria-label="Entry #41 RTX 4060 Ti Native DX12 vs AnotherLayer Vulkan 1.4 FPS comparison">
               <div class="fps-row" role="row">
                 <div class="fps-res" role="rowheader">
                   <strong>720p</strong>
@@ -233,14 +237,15 @@
                 <div class="fps-tracks">
                   <div class="fps-track">
                     <span class="fps-tag">RT OFF</span>
-                    <div class="bar-bg"><div class="bar-fill bar-cobalt" style="--w: 100%;"></div></div>
-                    <strong class="fps-val">2,744 FPS</strong>
+                    <div class="bar-bg"><div class="bar-fill bar-cobalt" style="--w: 77.7%;"></div></div>
+                    <strong class="fps-val">2,215.3 FPS</strong>
                   </div>
                   <div class="fps-track">
                     <span class="fps-tag">RT ON</span>
-                    <div class="bar-bg"><div class="bar-fill bar-emerald" style="--w: 91.4%;"></div></div>
-                    <strong class="fps-val">2,509 FPS</strong>
+                    <div class="bar-bg"><div class="bar-fill bar-emerald" style="--w: 64.4%;"></div></div>
+                    <strong class="fps-val">1,835.5 FPS</strong>
                   </div>
+                  <div class="fps-meta">Native DX12: 2,849.7 RT OFF (77.7%) &middot; 2,371.5 RT ON (77.4%)</div>
                 </div>
               </div>
 
@@ -252,14 +257,15 @@
                 <div class="fps-tracks">
                   <div class="fps-track">
                     <span class="fps-tag">RT OFF</span>
-                    <div class="bar-bg"><div class="bar-fill bar-cobalt" style="--w: 53.1%;"></div></div>
-                    <strong class="fps-val">1,457 FPS</strong>
+                    <div class="bar-bg"><div class="bar-fill bar-cobalt" style="--w: 43.1%;"></div></div>
+                    <strong class="fps-val">1,228.9 FPS</strong>
                   </div>
                   <div class="fps-track">
                     <span class="fps-tag">RT ON</span>
-                    <div class="bar-bg"><div class="bar-fill bar-emerald" style="--w: 47.8%;"></div></div>
-                    <strong class="fps-val">1,313 FPS</strong>
+                    <div class="bar-bg"><div class="bar-fill bar-emerald" style="--w: 35.5%;"></div></div>
+                    <strong class="fps-val">1,011.8 FPS</strong>
                   </div>
+                  <div class="fps-meta">Native DX12: 1,449.1 RT OFF (84.8%) &middot; 1,170.4 RT ON (86.5%)</div>
                 </div>
               </div>
 
@@ -271,14 +277,15 @@
                 <div class="fps-tracks">
                   <div class="fps-track">
                     <span class="fps-tag">RT OFF</span>
-                    <div class="bar-bg"><div class="bar-fill bar-cobalt" style="--w: 32.0%;"></div></div>
-                    <strong class="fps-val">877 FPS</strong>
+                    <div class="bar-bg"><div class="bar-fill bar-cobalt" style="--w: 25.9%;"></div></div>
+                    <strong class="fps-val">739.4 FPS</strong>
                   </div>
                   <div class="fps-track">
                     <span class="fps-tag">RT ON</span>
-                    <div class="bar-bg"><div class="bar-fill bar-emerald" style="--w: 28.7%;"></div></div>
-                    <strong class="fps-val">788 FPS</strong>
+                    <div class="bar-bg"><div class="bar-fill bar-emerald" style="--w: 22.3%;"></div></div>
+                    <strong class="fps-val">634.2 FPS</strong>
                   </div>
+                  <div class="fps-meta">Native DX12: 863.4 RT OFF (85.6%) &middot; 685.2 RT ON (92.6%)</div>
                 </div>
               </div>
 
@@ -290,14 +297,15 @@
                 <div class="fps-tracks">
                   <div class="fps-track">
                     <span class="fps-tag">RT OFF</span>
-                    <div class="bar-bg"><div class="bar-fill bar-cobalt" style="--w: 15.3%;"></div></div>
-                    <strong class="fps-val">419 FPS</strong>
+                    <div class="bar-bg"><div class="bar-fill bar-cobalt" style="--w: 12.3%;"></div></div>
+                    <strong class="fps-val">351.6 FPS</strong>
                   </div>
                   <div class="fps-track">
                     <span class="fps-tag">RT ON</span>
-                    <div class="bar-bg"><div class="bar-fill bar-emerald" style="--w: 13.2%;"></div></div>
-                    <strong class="fps-val">361 FPS</strong>
+                    <div class="bar-bg"><div class="bar-fill bar-emerald" style="--w: 10.4%;"></div></div>
+                    <strong class="fps-val">297.0 FPS</strong>
                   </div>
+                  <div class="fps-meta">Native DX12: 394.5 RT OFF (89.1%) &middot; 314.5 RT ON (94.4%)</div>
                 </div>
               </div>
             </div>
@@ -345,7 +353,7 @@
                 <td data-label="Operating System"><div class="hw-val">Windows 11 (64-bit)</div></td>
                 <td data-label="GPU &amp; System"><div class="hw-val"><strong>NVIDIA RTX 4060 Ti 8 GB</strong><span class="hw-sub">Intel i7-13700F</span></div></td>
                 <td data-label="Tester"><div class="hw-val">Primary Dev Rig</div></td>
-                <td data-label="Verified Results"><div class="hw-val"><span class="status-tag status-pass">PASS</span> M0&ndash;M8, External PE64 Exec, 30-min soak (+0.0000 MiB/min)</div></td>
+                <td data-label="Verified Results"><div class="hw-val"><span class="status-tag status-pass">PASS</span> M0&ndash;M9 (Build 1 Live), 86/86 External PE64, 4K 351.6 / 297.0 FPS</div></td>
               </tr>
               <tr>
                 <td data-label="Operating System"><div class="hw-val">Linux Wayland (Mesa RADV)</div></td>
@@ -369,13 +377,13 @@
                 <td data-label="Operating System"><div class="hw-val">Nobara Linux 44</div></td>
                 <td data-label="GPU &amp; System"><div class="hw-val"><strong>NVIDIA RTX 4070 12 GB</strong><span class="hw-sub">Vulkan</span></div></td>
                 <td data-label="Tester"><div class="hw-val"><code>@Duty188</code></div></td>
-                <td data-label="Verified Results"><div class="hw-val"><span class="status-tag status-pass">PASS</span> 30-min soak (6/6 recoveries, +0.0000 MiB/min) + adaptive surge PR #19</div></td>
+                <td data-label="Verified Results"><div class="hw-val"><span class="status-tag status-pass">PASS</span> 30-min soak (6/6), surge PR #19, D3D12/Vulkan parity PR #26</div></td>
               </tr>
               <tr>
                 <td data-label="Operating System"><div class="hw-val">Windows 11 (64-bit)</div></td>
                 <td data-label="GPU &amp; System"><div class="hw-val"><strong>NVIDIA RTX 3060 Ti 8 GB</strong><span class="hw-sub">AMD Ryzen 5 5600XT</span></div></td>
                 <td data-label="Tester"><div class="hw-val"><code>@PEVsufferer</code></div></td>
-                <td data-label="Verified Results"><div class="hw-val"><span class="status-tag status-pass">PASS</span> RDNA2 ISA fixes PR #24 + 10/10 GPU probes</div></td>
+                <td data-label="Verified Results"><div class="hw-val"><span class="status-tag status-pass">PASS</span> RDNA2 ISA PR #24, MIMG NSA PR #25 &amp; 10/10 GPU probes</div></td>
               </tr>
               <tr>
                 <td data-label="Operating System"><div class="hw-val">Windows 11 x64</div></td>
@@ -425,40 +433,54 @@
     <section id="download" class="section" aria-labelledby="download-heading">
       <div class="container">
         <div class="section-head">
-          <p class="section-kicker">Try It Locally</p>
-          <h2 id="download-heading">Download &amp; Get Started</h2>
-          <p>AnotherLayer is licensed under LICENSE v1.0; LayerBench is dual-licensed MIT / Apache-2.0. Build from source today or grab pre-built binaries as Build 1 lands.</p>
+          <p class="section-kicker">No Rust Required to Test</p>
+          <h2 id="download-heading">Download AnotherLayer Build 1</h2>
+          <p>Pre-built Windows (<code>.zip</code>) and Linux (<code>.tar.gz</code>) archives with <code>SHA256SUMS.txt</code> are live now &mdash; test in two quick steps with zero Rust toolchain setup.</p>
         </div>
 
         <div class="download-grid">
           <article class="download-card card-cobalt">
             <div class="download-card-top">
-              <span class="release-tag tag-amber">Alpha &mdash; Coming Very Soon</span>
+              <span class="release-tag tag-emerald">Live Release &middot; Build 1 (10/10 Stages)</span>
               <h3>AnotherLayer Build 1</h3>
               <p>
-                Pure-Rust compatibility runtime, PE64 loader, D3D12-to-Vulkan 1.4 bridge, and adaptive GPU memory manager.
+                Download pre-built Windows <code>.zip</code> or Linux <code>.tar.gz</code> archives (verified with <code>SHA256SUMS.txt</code>) &mdash; no Rust required.
               </p>
             </div>
 
-            <div class="cli-box" aria-label="Quick-start terminal commands">
+            <ol class="quickstart-steps">
+              <li><strong>Step 1:</strong> Download <strong>AnotherLayer Build 1</strong> + <strong>LayerBench v0.3.0</strong> and unzip both folders.</li>
+              <li><strong>Step 2:</strong> Run a quick system check or launch LayerBench in a live Vulkan 1.4 window:</li>
+            </ol>
+
+            <div class="cli-box" aria-label="Pre-built quick-start terminal commands">
               <div class="cli-header">
-                <span>Quick-Start Commands</span>
-                <button type="button" class="copy-btn" data-copy="al-run --quick-test&#10;al-run --full-test">Copy</button>
+                <span>2-Step Quickstart (Pre-Built Binaries)</span>
+                <button type="button" class="copy-btn" data-copy=".\al-run.exe --quick-test&#10;.\al-run.exe --exec LayerBench.exe --guest-args &quot;--interactive&quot;">Copy</button>
               </div>
-              <pre><code>al-run --quick-test
-al-run --full-test</code></pre>
+              <pre><code>.\al-run.exe --quick-test
+.\al-run.exe --exec LayerBench.exe --guest-args "--interactive"</code></pre>
             </div>
 
+            <details class="tech-details">
+              <summary>For developers: build &amp; run from source with Cargo</summary>
+              <div class="tech-details-body">
+                <p>Requires Rust 1.98+ (<code>x86_64-pc-windows-gnu</code> on Windows or standard target on Linux) &mdash; 0 external crates:</p>
+                <pre><code>cargo run --release -p al-runtime --bin al-run -- --quick-test
+cargo run --release -p al-runtime --bin al-run -- --exec path\to\LayerBench.exe --guest-args "--interactive"</code></pre>
+              </div>
+            </details>
+
             <div class="download-actions">
-              <a href="https://github.com/Androtim/AnotherLayer/releases" target="_blank" rel="noopener noreferrer" class="btn btn-primary">GitHub Releases</a>
+              <a href="https://github.com/Androtim/AnotherLayer/releases/tag/build-1" target="_blank" rel="noopener noreferrer" class="btn btn-primary">Download Build 1</a>
               <a href="./progress/" class="btn btn-secondary"><span><span class="desktop-only">Full </span>Progress Tracker &rarr;</span></a>
             </div>
           </article>
 
           <article class="download-card card-emerald">
             <div class="download-card-top">
-              <span class="release-tag tag-emerald">MIT / Apache-2.0 &middot; Available</span>
-              <h3>LayerBench Conformance Suite</h3>
+              <span class="release-tag tag-emerald">MIT / Apache-2.0 &middot; v0.3.0 Available</span>
+              <h3>LayerBench v0.3.0 Suite</h3>
               <p>
                 Our standalone, 100% original 3D stress workload and 86-check test binary used to verify AnotherLayer across
                 Windows and Linux GPUs.
@@ -466,13 +488,13 @@ al-run --full-test</code></pre>
             </div>
 
             <ul class="suite-highlights">
-              <li>Pre-compiled Windows 64-bit zip &amp; full source code</li>
+              <li>Pre-compiled Windows 64-bit <code>.zip</code> &amp; full source code (no Rust needed)</li>
               <li>Interactive 1080p&ndash;4K Live Stress-Lab HUD (<code>Tab</code> to toggle)</li>
               <li>Automated JSON pass/fail report for all 86 checks</li>
             </ul>
 
             <div class="download-actions">
-              <a href="https://github.com/Androtim/LayerBench/releases" target="_blank" rel="noopener noreferrer" class="btn btn-emerald">LayerBench Releases</a>
+              <a href="https://github.com/Androtim/LayerBench/releases" target="_blank" rel="noopener noreferrer" class="btn btn-emerald">Download LayerBench v0.3.0</a>
               <a href="https://github.com/Androtim/LayerBench" target="_blank" rel="noopener noreferrer" class="btn btn-secondary">Source on GitHub</a>
             </div>
           </article>
