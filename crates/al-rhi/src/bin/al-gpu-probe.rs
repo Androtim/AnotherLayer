@@ -400,7 +400,14 @@ fn main() -> ExitCode {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: al-gpu-probe [--full-parity | --m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m4-valu-parity | --m4-pkrtz-parity | --m5-soak | --m5-30min-soak | --m5-render-graph | --m5-pso-matrix | --m5-pm4-live | --m6-mrt-deferred | --m6-async-endurance | --m6-async-shader-pool | --m6-hdr-drs | --m6-wave-ballot | --m6-csm-indirect | --m6-gpu-cull-hiz | --m6-tiled-ssao | --m6-skinning-particles | --m6-taa-ibl | --m7-volumetric-ssr | --m7-rt-hybrid | --m7-shader-isa | --m7-meshlet-lod | --m7-full-stack | --m8-perf-matrix | --m8-upscaler | --m8-swapchain-present | --wsi-probe] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]\n\nM2 uses Vulkan on this platform and also requires D3D12 on Windows.\nWindows full check on one GPU: al-gpu-probe --full-parity --out m2-result.json\nDefault M2 trace on success: {}\nCompleted Windows draw comparisons that fail SSIM, RGB or alpha write target/m2-live-failed.json.\nEarlier failures, including clear mismatch, leave the default trace untouched.\nUse --out to save the result or an error report to a specific path. Check the exit code first.",
+                    "M2 uses Vulkan on this platform and also requires D3D12 on Windows.\n\
+                     Windows full check on one GPU: al-gpu-probe --full-parity --out m2-result.json\n\
+                     Default M2 trace on success: {}\n\
+                     Completed Windows draw comparisons that fail SSIM, RGB or alpha write target/m2-live-failed.json.\n\
+                     Earlier failures, including clear mismatch, leave the default trace untouched.\n\
+                     Use --out to save the result or an error report to a specific path. Check the exit code first.\n\
+                     \n\
+                     Usage: al-gpu-probe [--full-parity | --m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m4-valu-parity | --m4-pkrtz-parity | --m5-soak | --m5-30min-soak | --m5-render-graph | --m5-pso-matrix | --m5-pm4-live | --m6-mrt-deferred | --m6-async-endurance | --m6-async-shader-pool | --m6-hdr-drs | --m6-wave-ballot | --m6-csm-indirect | --m6-gpu-cull-hiz | --m6-tiled-ssao | --m6-skinning-particles | --m6-taa-ibl | --m7-volumetric-ssr | --m7-rt-hybrid | --m7-shader-isa | --m7-meshlet-lod | --m7-full-stack | --m8-perf-matrix | --m8-upscaler | --m8-swapchain-present | --wsi-probe] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]",
                     default_trace_path(ProbeMode::M2Bringup).display()
                 );
                 return ExitCode::SUCCESS;
