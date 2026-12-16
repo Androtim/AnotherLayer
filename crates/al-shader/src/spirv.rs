@@ -104,8 +104,16 @@ const OP_RETURN: u16 = 253;
 const OP_GROUP_NON_UNIFORM_BALLOT: u16 = 339;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformBallotBitCount (opcode 342)
 const OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT: u16 = 342;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformShuffle (opcode 345)
+const OP_GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformIAdd (opcode 349)
+const OP_GROUP_NON_UNIFORM_I_ADD: u16 = 349;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformFAdd (opcode 350)
 const OP_GROUP_NON_UNIFORM_F_ADD: u16 = 350;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformIMul (opcode 351)
+const OP_GROUP_NON_UNIFORM_I_MUL: u16 = 351;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformFMul (opcode 352)
+const OP_GROUP_NON_UNIFORM_F_MUL: u16 = 352;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformQuadBroadcast (opcode 365)
 const OP_GROUP_NON_UNIFORM_QUAD_BROADCAST: u16 = 365;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformQuadSwap (opcode 366)
@@ -128,11 +136,13 @@ const CAP_INT64: u32 = 11;
 const CAP_GROUP_NON_UNIFORM: u32 = 61;
 const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
 const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
+const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
 const CAP_GROUP_NON_UNIFORM_QUAD: u32 = 68;
 const CAP_RAY_QUERY_KHR: u32 = 4472;
 const CAP_SHADER_NON_UNIFORM: u32 = 5301;
 const CAP_RUNTIME_DESCRIPTOR_ARRAY: u32 = 5302;
 const CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5307;
+const CAP_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING: u32 = 5308;
 
 const SC_UNIFORM_CONSTANT: u32 = 0;
 const SC_INPUT: u32 = 1;
@@ -2309,12 +2319,16 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         has_shader_cap = true;
                     } else if cap == CAP_RAY_QUERY_KHR {
                         has_ray_query_cap = true;
-                    } else if cap == CAP_GROUP_NON_UNIFORM {
+                    } else if cap == CAP_GROUP_NON_UNIFORM || cap == CAP_GROUP_NON_UNIFORM_SHUFFLE {
                         uses_subgroup_ops = true;
                     } else if cap == CAP_SHADER_NON_UNIFORM {
                         has_non_uniform_cap = true;
-                    } else if cap == CAP_RUNTIME_DESCRIPTOR_ARRAY {
-                        has_runtime_desc_array_cap = true;
+                    } else if cap == CAP_RUNTIME_DESCRIPTOR_ARRAY
+                        || cap == CAP_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
+                    {
+                        if cap == CAP_RUNTIME_DESCRIPTOR_ARRAY {
+                            has_runtime_desc_array_cap = true;
+                        }
                         uses_bindless_descriptors = true;
                     }
                 }
@@ -2359,7 +2373,11 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             }
             OP_GROUP_NON_UNIFORM_BALLOT
             | OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT
+            | OP_GROUP_NON_UNIFORM_SHUFFLE
+            | OP_GROUP_NON_UNIFORM_I_ADD
             | OP_GROUP_NON_UNIFORM_F_ADD
+            | OP_GROUP_NON_UNIFORM_I_MUL
+            | OP_GROUP_NON_UNIFORM_F_MUL
             | OP_GROUP_NON_UNIFORM_QUAD_BROADCAST
             | OP_GROUP_NON_UNIFORM_QUAD_SWAP => {
                 uses_subgroup_ops = true;
@@ -2481,7 +2499,11 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_EXT_INST
             | OP_GROUP_NON_UNIFORM_BALLOT
             | OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT
+            | OP_GROUP_NON_UNIFORM_SHUFFLE
+            | OP_GROUP_NON_UNIFORM_I_ADD
             | OP_GROUP_NON_UNIFORM_F_ADD
+            | OP_GROUP_NON_UNIFORM_I_MUL
+            | OP_GROUP_NON_UNIFORM_F_MUL
             | OP_GROUP_NON_UNIFORM_QUAD_BROADCAST
             | OP_GROUP_NON_UNIFORM_QUAD_SWAP
             | OP_RAY_QUERY_PROCEED_KHR
@@ -5739,7 +5761,15 @@ mod tests {
                 OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT,
                 342,
             ),
+            (
+                "OpGroupNonUniformShuffle",
+                OP_GROUP_NON_UNIFORM_SHUFFLE,
+                345,
+            ),
+            ("OpGroupNonUniformIAdd", OP_GROUP_NON_UNIFORM_I_ADD, 349),
             ("OpGroupNonUniformFAdd", OP_GROUP_NON_UNIFORM_F_ADD, 350),
+            ("OpGroupNonUniformIMul", OP_GROUP_NON_UNIFORM_I_MUL, 351),
+            ("OpGroupNonUniformFMul", OP_GROUP_NON_UNIFORM_F_MUL, 352),
             (
                 "OpGroupNonUniformQuadBroadcast",
                 OP_GROUP_NON_UNIFORM_QUAD_BROADCAST,
@@ -5795,11 +5825,13 @@ mod tests {
         assert_eq!(CAP_GROUP_NON_UNIFORM, 61);
         assert_eq!(CAP_GROUP_NON_UNIFORM_ARITHMETIC, 63);
         assert_eq!(CAP_GROUP_NON_UNIFORM_BALLOT, 64);
+        assert_eq!(CAP_GROUP_NON_UNIFORM_SHUFFLE, 65);
         assert_eq!(CAP_GROUP_NON_UNIFORM_QUAD, 68);
         assert_eq!(CAP_RAY_QUERY_KHR, 4472);
         assert_eq!(CAP_SHADER_NON_UNIFORM, 5301);
         assert_eq!(CAP_RUNTIME_DESCRIPTOR_ARRAY, 5302);
         assert_eq!(CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING, 5307);
+        assert_eq!(CAP_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING, 5308);
 
         // Storage classes & Decorations & Execution models/modes
         assert_eq!(SC_UNIFORM_CONSTANT, 0);

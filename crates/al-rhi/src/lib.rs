@@ -78,10 +78,11 @@ pub use d3d12::{
     DxgiDisplayProbe,
 };
 pub use d3d12_vk_exec::{
-    D3d12ExecBatchResult, D3d12ExecBoundSlot, D3d12ExecCommand, D3d12ExecComputePsoSpec,
-    D3d12ExecGraphicsPsoSpec, D3d12ExecHeapSpec, D3d12ExecInputElement, D3d12ExecQueueKind,
-    D3d12ExecResolvedBinding, D3d12ExecResourceKind, D3d12ExecResourceSpec,
-    D3d12ExecShaderBindingSpec, D3d12VkExecutor, SwapchainEventTuple,
+    compile_shader_container_to_spirv, detect_shader_container_kind, D3d12ExecBatchResult,
+    D3d12ExecBoundSlot, D3d12ExecCommand, D3d12ExecComputePsoSpec, D3d12ExecGraphicsPsoSpec,
+    D3d12ExecHeapSpec, D3d12ExecInputElement, D3d12ExecQueueKind, D3d12ExecResolvedBinding,
+    D3d12ExecResourceKind, D3d12ExecResourceSpec, D3d12ExecShaderBindingSpec,
+    D3d12ShaderContainerKind, D3d12VkExecutor, SwapchainEventTuple,
 };
 pub use deferred_mrt::{
     build_m6_deferred_scene_frame, build_m6_mipmapped_albedo_rgba8, deferred_lighting_ubo_vec4s,

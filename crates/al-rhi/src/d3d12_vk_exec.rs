@@ -81,7 +81,14 @@ const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO: u32 = 32;
 const VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO: u32 = 33;
 const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO: u32 = 34;
 const VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET: u32 = 35;
+const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO: u32 = 1_000_161_000;
 const VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO: u32 = 29;
+
+const VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT: VkFlags = 0x0000_0002;
+const VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT: VkFlags = 0x0000_0002;
+const VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT: VkFlags = 0x0000_0001;
+const VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT: VkFlags = 0x0000_0008;
+const BINDLESS_DESCRIPTOR_ARRAY_CAPACITY: u32 = 128;
 
 const VK_DESCRIPTOR_TYPE_SAMPLER: u32 = 0;
 const VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: u32 = 2;
@@ -141,6 +148,14 @@ struct VkDescriptorSetLayoutCreateInfo {
     flags: VkFlags,
     binding_count: u32,
     p_bindings: *const VkDescriptorSetLayoutBinding,
+}
+
+#[repr(C)]
+struct VkDescriptorSetLayoutBindingFlagsCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    binding_count: u32,
+    p_binding_flags: *const VkFlags,
 }
 
 #[repr(C)]
@@ -305,6 +320,16 @@ type FnCmdClearDepthStencilImage = unsafe extern "system" fn(
 );
 type FnCmdDrawIndexedIndirect =
     unsafe extern "system" fn(VkCommandBuffer, VkBuffer, VkDeviceSize, u32, u32);
+type FnCmdDrawIndirectCount = unsafe extern "system" fn(
+    VkCommandBuffer,
+    VkBuffer,
+    VkDeviceSize,
+    VkBuffer,
+    VkDeviceSize,
+    u32,
+    u32,
+);
+type FnCmdDispatchIndirect = unsafe extern "system" fn(VkCommandBuffer, VkBuffer, VkDeviceSize);
 
 struct D3d12VkFns {
     create_sampler: FnCreateSampler,
@@ -318,15 +343,20 @@ struct D3d12VkFns {
     cmd_bind_descriptor_sets: FnCmdBindDescriptorSets,
     create_compute_pipelines: FnCreateComputePipelines,
     cmd_dispatch: FnCmdDispatch,
+    cmd_dispatch_indirect: FnCmdDispatchIndirect,
     cmd_copy_image: FnCmdCopyImage,
     cmd_clear_depth_stencil_image: FnCmdClearDepthStencilImage,
+    cmd_draw_indirect: FnCmdDrawIndexedIndirect,
     cmd_draw_indexed_indirect: FnCmdDrawIndexedIndirect,
+    cmd_draw_indirect_count: Option<FnCmdDrawIndirectCount>,
+    cmd_draw_indexed_indirect_count: Option<FnCmdDrawIndirectCount>,
 }
 
 impl D3d12VkFns {
     unsafe fn load(vk_dev: &VulkanDevice) -> Result<Self, AlError> {
         let gdpa = vk_dev.instance_fns().get_device_proc_addr;
         let dev = vk_dev.vk_device();
+        let allow_count = vk_dev.supports_draw_indirect_count();
         Ok(Self {
             create_sampler: device_proc(gdpa, dev, b"vkCreateSampler\0")?,
             destroy_sampler: device_proc(gdpa, dev, b"vkDestroySampler\0")?,
@@ -343,13 +373,25 @@ impl D3d12VkFns {
             cmd_bind_descriptor_sets: device_proc(gdpa, dev, b"vkCmdBindDescriptorSets\0")?,
             create_compute_pipelines: device_proc(gdpa, dev, b"vkCreateComputePipelines\0")?,
             cmd_dispatch: device_proc(gdpa, dev, b"vkCmdDispatch\0")?,
+            cmd_dispatch_indirect: device_proc(gdpa, dev, b"vkCmdDispatchIndirect\0")?,
             cmd_copy_image: device_proc(gdpa, dev, b"vkCmdCopyImage\0")?,
             cmd_clear_depth_stencil_image: device_proc(
                 gdpa,
                 dev,
                 b"vkCmdClearDepthStencilImage\0",
             )?,
+            cmd_draw_indirect: device_proc(gdpa, dev, b"vkCmdDrawIndirect\0")?,
             cmd_draw_indexed_indirect: device_proc(gdpa, dev, b"vkCmdDrawIndexedIndirect\0")?,
+            cmd_draw_indirect_count: if allow_count {
+                device_proc(gdpa, dev, b"vkCmdDrawIndirectCount\0").ok()
+            } else {
+                None
+            },
+            cmd_draw_indexed_indirect_count: if allow_count {
+                device_proc(gdpa, dev, b"vkCmdDrawIndexedIndirectCount\0").ok()
+            } else {
+                None
+            },
         })
     }
 }
@@ -401,10 +443,99 @@ pub struct D3d12ExecResourceSpec {
     pub placed_heap: Option<(u64, u64)>,
 }
 
-/// Set 0 SPIR-V binding declaration extracted from compiled DXBC.
+/// Detected shader container classification for D3D12 PSO lowering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum D3d12ShaderContainerKind {
+    DxbcSm5,
+    DxilContainer,
+    DxilRawBitcode,
+}
+
+/// Inspects raw D3D12 shader bytecode (`DXBC` SM5 vs `DXIL` chunk vs raw LLVM `BC\xc0\xde`).
+pub fn detect_shader_container_kind(bytes: &[u8]) -> Result<D3d12ShaderContainerKind, AlError> {
+    if bytes.len() >= 4 {
+        let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if magic == al_shader::DXIL_LLVM_BITCODE_MAGIC {
+            return Ok(D3d12ShaderContainerKind::DxilRawBitcode);
+        }
+    }
+    if bytes.starts_with(b"DXBC") {
+        let parsed = al_shader::parse_dxbc_container(bytes)?;
+        if parsed.dxil_info.is_some() {
+            return Ok(D3d12ShaderContainerKind::DxilContainer);
+        }
+        if parsed.sm5_program.is_some() {
+            return Ok(D3d12ShaderContainerKind::DxbcSm5);
+        }
+        return Err(AlError::parse(
+            "rhi::d3d12_vk_exec",
+            "DXBC container has neither SHEX/SHDR nor DXIL chunk",
+        ));
+    }
+    Err(AlError::parse(
+        "rhi::d3d12_vk_exec",
+        "unrecognized D3D12 shader bytecode (expected DXBC or LLVM DXIL bitcode)",
+    ))
+}
+
+/// Automatically routes DXBC (`sm5_spirv`) vs DXIL (`al_shader::compile_dxil_to_spirv`)
+/// into validated SPIR-V 1.5 with optional `ALSC v2` caching.
+pub fn compile_shader_container_to_spirv(
+    bytes: &[u8],
+    shader_name: &str,
+    wave_target: al_shader::WaveTarget,
+    cache: Option<&al_shader::LocalShaderCache>,
+    device_ids: (u32, u32, u32),
+    recorder: Option<&FlightRecorder>,
+) -> Result<
+    (
+        D3d12ShaderContainerKind,
+        al_shader::CompiledDxbcShader,
+        Option<al_shader::CachedShaderArtifact>,
+    ),
+    AlError,
+> {
+    let kind = detect_shader_container_kind(bytes)?;
+    let (compiled, cached) = match kind {
+        D3d12ShaderContainerKind::DxbcSm5 => al_shader::compile_dxbc_to_spirv(
+            bytes,
+            shader_name,
+            wave_target,
+            cache,
+            device_ids,
+            recorder,
+        )?,
+        D3d12ShaderContainerKind::DxilContainer | D3d12ShaderContainerKind::DxilRawBitcode => {
+            al_shader::compile_dxil_to_spirv(
+                bytes,
+                shader_name,
+                wave_target,
+                cache,
+                device_ids,
+                recorder,
+            )?
+        }
+    };
+    Ok((kind, compiled, cached))
+}
+
+fn binding_kind_to_exec_code(kind: al_shader::DxbcBindingKind) -> u32 {
+    match kind {
+        al_shader::DxbcBindingKind::ConstantBuffer => 0,
+        al_shader::DxbcBindingKind::TextureSrv => 1,
+        al_shader::DxbcBindingKind::StructuredSrv => 2,
+        al_shader::DxbcBindingKind::Sampler => 3,
+        al_shader::DxbcBindingKind::StructuredUav => 4,
+        al_shader::DxbcBindingKind::BindlessTextureArray => 5,
+        al_shader::DxbcBindingKind::BindlessStorageBufferArray => 6,
+        al_shader::DxbcBindingKind::BindlessSamplerArray => 7,
+    }
+}
+
+/// Set 0 SPIR-V binding declaration extracted from compiled DXBC/DXIL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct D3d12ExecShaderBindingSpec {
-    pub kind: u32, // 0=CBV, 1=TexSRV, 2=StructSRV, 3=Sampler, 4=StructUAV
+    pub kind: u32, // 0=CBV, 1=TexSRV, 2=StructSRV, 3=Sampler, 4=StructUAV, 5=BindlessTexArr, 6=BindlessBufArr, 7=BindlessSamplerArr
     pub register: u32,
     pub spirv_binding: u32,
 }
@@ -457,6 +588,160 @@ pub struct D3d12ExecComputePsoSpec {
     pub bindings: Vec<D3d12ExecShaderBindingSpec>,
 }
 
+impl D3d12ExecGraphicsPsoSpec {
+    /// Builds a graphics PSO spec directly from raw DXBC/DXIL containers by auto-detecting
+    /// SM5 vs SM6 DXIL and lowering each stage to validated SPIR-V 1.5.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_shader_containers(
+        id: u64,
+        vs_bytecode: &[u8],
+        ps_bytecode: Option<&[u8]>,
+        wave_target: al_shader::WaveTarget,
+        input_elements: Vec<D3d12ExecInputElement>,
+        fill_mode: u32,
+        cull_mode: u32,
+        front_ccw: bool,
+        depth_bias: i32,
+        slope_scaled_depth_bias: f32,
+        depth_enable: bool,
+        depth_write: bool,
+        depth_func: u32,
+        blend_enable: [bool; 8],
+        src_blend: [u32; 8],
+        dst_blend: [u32; 8],
+        blend_op: [u32; 8],
+        src_blend_alpha: [u32; 8],
+        dst_blend_alpha: [u32; 8],
+        blend_op_alpha: [u32; 8],
+        write_mask: [u8; 8],
+        num_rts: u32,
+        rtv_formats: [u32; 8],
+        dsv_format: u32,
+        cache: Option<&al_shader::LocalShaderCache>,
+        device_ids: (u32, u32, u32),
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<
+        (
+            Self,
+            D3d12ShaderContainerKind,
+            Option<D3d12ShaderContainerKind>,
+        ),
+        AlError,
+    > {
+        let (vs_kind, vs, _) = compile_shader_container_to_spirv(
+            vs_bytecode,
+            &format!("gfx_pso_{id}_vs"),
+            wave_target,
+            cache,
+            device_ids,
+            recorder,
+        )?;
+        let mut bindings: Vec<D3d12ExecShaderBindingSpec> = vs
+            .bindings
+            .iter()
+            .map(|b| D3d12ExecShaderBindingSpec {
+                kind: binding_kind_to_exec_code(b.kind),
+                register: b.register,
+                spirv_binding: b.spirv_binding,
+            })
+            .collect();
+        let (ps_spirv, ps_kind) = if let Some(ps_bytes) = ps_bytecode {
+            let (pk, ps, _) = compile_shader_container_to_spirv(
+                ps_bytes,
+                &format!("gfx_pso_{id}_ps"),
+                wave_target,
+                cache,
+                device_ids,
+                recorder,
+            )?;
+            bindings.extend(ps.bindings.iter().map(|b| D3d12ExecShaderBindingSpec {
+                kind: binding_kind_to_exec_code(b.kind),
+                register: b.register,
+                spirv_binding: b.spirv_binding,
+            }));
+            (Some(ps.spirv.words), Some(pk))
+        } else {
+            (None, None)
+        };
+        bindings.sort_by_key(|b| b.spirv_binding);
+        bindings.dedup_by_key(|b| b.spirv_binding);
+        let vs_inputs = vs
+            .input_signature
+            .iter()
+            .map(|s| (s.semantic_name.clone(), s.semantic_index, s.register))
+            .collect();
+        Ok((
+            Self {
+                id,
+                vs_spirv: vs.spirv.words,
+                ps_spirv,
+                bindings,
+                vs_inputs,
+                input_elements,
+                fill_mode,
+                cull_mode,
+                front_ccw,
+                depth_bias,
+                slope_scaled_depth_bias,
+                depth_enable,
+                depth_write,
+                depth_func,
+                blend_enable,
+                src_blend,
+                dst_blend,
+                blend_op,
+                src_blend_alpha,
+                dst_blend_alpha,
+                blend_op_alpha,
+                write_mask,
+                num_rts,
+                rtv_formats,
+                dsv_format,
+            },
+            vs_kind,
+            ps_kind,
+        ))
+    }
+}
+
+impl D3d12ExecComputePsoSpec {
+    /// Builds a compute PSO spec directly from raw DXBC/DXIL bytecode by auto-routing SM5 vs DXIL.
+    pub fn from_shader_container(
+        id: u64,
+        cs_bytecode: &[u8],
+        wave_target: al_shader::WaveTarget,
+        cache: Option<&al_shader::LocalShaderCache>,
+        device_ids: (u32, u32, u32),
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<(Self, D3d12ShaderContainerKind), AlError> {
+        let (kind, cs, _) = compile_shader_container_to_spirv(
+            cs_bytecode,
+            &format!("cmp_pso_{id}_cs"),
+            wave_target,
+            cache,
+            device_ids,
+            recorder,
+        )?;
+        let bindings = cs
+            .bindings
+            .iter()
+            .map(|b| D3d12ExecShaderBindingSpec {
+                kind: binding_kind_to_exec_code(b.kind),
+                register: b.register,
+                spirv_binding: b.spirv_binding,
+            })
+            .collect();
+        Ok((
+            Self {
+                id,
+                cs_spirv: cs.spirv.words,
+                bindings,
+            },
+            kind,
+        ))
+    }
+}
+
 /// Resolved binding payload ready for Vulkan descriptor set writes.
 #[derive(Debug, Clone)]
 pub enum D3d12ExecResolvedBinding {
@@ -489,13 +774,14 @@ pub enum D3d12ExecResolvedBinding {
         min_lod: f32,
         max_lod: f32,
     },
+    DescriptorArray(Vec<(u32, D3d12ExecResolvedBinding)>),
 }
 
 /// Pre-resolved binding entry for one Set 0 SPIR-V binding slot.
 #[derive(Debug, Clone)]
 pub struct D3d12ExecBoundSlot {
     pub spirv_binding: u32,
-    pub kind: u32, // 0=CBV, 1=TexSRV, 2=StructSRV, 3=Sampler, 4=StructUAV
+    pub kind: u32, // 0=CBV, 1=TexSRV, 2=StructSRV, 3=Sampler, 4=StructUAV, 5=BindlessTexArr, 6=BindlessBufArr, 7=BindlessSamplerArr
     pub stages: u32,
     pub payload: D3d12ExecResolvedBinding,
 }
@@ -576,11 +862,23 @@ pub enum D3d12ExecCommand {
         vertex_offset: i32,
         first_instance: u32,
     },
+    DrawIndirect {
+        pso_id: u64,
+        bindings: Vec<D3d12ExecBoundSlot>,
+        arg_buf_id: u64,
+        arg_offset: u64,
+        count_buf_id: Option<u64>,
+        count_offset: u64,
+        max_count: u32,
+        stride: u32,
+    },
     DrawIndexedIndirect {
         pso_id: u64,
         bindings: Vec<D3d12ExecBoundSlot>,
         arg_buf_id: u64,
         arg_offset: u64,
+        count_buf_id: Option<u64>,
+        count_offset: u64,
         max_count: u32,
         stride: u32,
     },
@@ -590,6 +888,12 @@ pub enum D3d12ExecCommand {
         x: u32,
         y: u32,
         z: u32,
+    },
+    DispatchIndirect {
+        pso_id: u64,
+        bindings: Vec<D3d12ExecBoundSlot>,
+        arg_buf_id: u64,
+        arg_offset: u64,
     },
     AliasingBarrier {
         before_id: u64,
@@ -792,6 +1096,31 @@ impl D3d12VkExecutor {
 
     pub fn vulkan_device(&self) -> &VulkanDevice {
         &self.vk_dev
+    }
+
+    /// Compiles raw DXBC (`SM5`) or `DXIL` (`SM6`) bytecode using this adapter's wave target and device IDs.
+    pub fn compile_shader_bytecode_to_spirv(
+        &self,
+        bytes: &[u8],
+        shader_name: &str,
+        cache: Option<&al_shader::LocalShaderCache>,
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<(D3d12ShaderContainerKind, al_shader::CompiledDxbcShader), AlError> {
+        let info = self.vk_dev.adapter_info();
+        let wave_target = if info.capabilities.supports_wave64() {
+            al_shader::WaveTarget::Wave64
+        } else {
+            al_shader::WaveTarget::Wave32
+        };
+        let (kind, compiled, _) = compile_shader_container_to_spirv(
+            bytes,
+            shader_name,
+            wave_target,
+            cache,
+            (info.vendor_id, info.device_id, info.driver_version),
+            recorder,
+        )?;
+        Ok((kind, compiled))
     }
 
     #[must_use]
@@ -1941,33 +2270,106 @@ impl D3d12VkExecutor {
         bindings: &[D3d12ExecShaderBindingSpec],
         default_stages: u32,
     ) -> Result<CompiledPsoSetLayout, AlError> {
-        let mut seen: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+        let mut seen: BTreeMap<u32, (u32, u32, u32)> = BTreeMap::new();
+        let mut any_bindless = false;
+        let allow_bindless = self.vk_dev.adapter_info().capabilities.descriptor_indexing;
         for b in bindings {
-            let vk_ty = match b.kind {
-                0 => VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                1 => VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-                2 | 4 => VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                _ => VK_DESCRIPTOR_TYPE_SAMPLER,
+            let (vk_ty, count) = match b.kind {
+                0 => (VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1),
+                1 => (VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1),
+                2 | 4 => (VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1),
+                3 => (VK_DESCRIPTOR_TYPE_SAMPLER, 1),
+                5 => {
+                    any_bindless = true;
+                    (
+                        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                        if allow_bindless {
+                            BINDLESS_DESCRIPTOR_ARRAY_CAPACITY
+                        } else {
+                            1
+                        },
+                    )
+                }
+                6 => {
+                    any_bindless = true;
+                    (
+                        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                        if allow_bindless {
+                            BINDLESS_DESCRIPTOR_ARRAY_CAPACITY
+                        } else {
+                            1
+                        },
+                    )
+                }
+                7 => {
+                    any_bindless = true;
+                    (
+                        VK_DESCRIPTOR_TYPE_SAMPLER,
+                        if allow_bindless {
+                            BINDLESS_DESCRIPTOR_ARRAY_CAPACITY
+                        } else {
+                            1
+                        },
+                    )
+                }
+                _ => (VK_DESCRIPTOR_TYPE_SAMPLER, 1),
             };
             let entry = seen
                 .entry(b.spirv_binding)
-                .or_insert((vk_ty, default_stages));
+                .or_insert((vk_ty, default_stages, count));
             entry.1 |= default_stages;
+            entry.2 = entry.2.max(count);
         }
         let dsl_bindings: Vec<VkDescriptorSetLayoutBinding> = seen
             .iter()
-            .map(|(&binding, &(ty, stages))| VkDescriptorSetLayoutBinding {
-                binding,
-                descriptor_type: ty,
-                descriptor_count: 1,
-                stage_flags: stages,
-                p_immutable_samplers: ptr::null(),
+            .map(
+                |(&binding, &(ty, stages, count))| VkDescriptorSetLayoutBinding {
+                    binding,
+                    descriptor_type: ty,
+                    descriptor_count: count,
+                    stage_flags: stages,
+                    p_immutable_samplers: ptr::null(),
+                },
+            )
+            .collect();
+        let bind_flags: Vec<VkFlags> = seen
+            .values()
+            .map(|&(_, _, count)| {
+                if count > 1 && allow_bindless {
+                    let mut f = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
+                    if self.vk_dev.adapter_info().capabilities.update_after_bind {
+                        f |= VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+                    }
+                    f
+                } else {
+                    0
+                }
             })
             .collect();
+        let use_update_after_bind_flags = any_bindless
+            && allow_bindless
+            && !bind_flags.is_empty()
+            && self.vk_dev.adapter_info().capabilities.partially_bound;
+        let flags_ci = VkDescriptorSetLayoutBindingFlagsCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+            p_next: ptr::null(),
+            binding_count: bind_flags.len() as u32,
+            p_binding_flags: bind_flags.as_ptr(),
+        };
         let dsl_ci = VkDescriptorSetLayoutCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-            p_next: ptr::null(),
-            flags: 0,
+            p_next: if use_update_after_bind_flags {
+                (&raw const flags_ci).cast()
+            } else {
+                ptr::null()
+            },
+            flags: if use_update_after_bind_flags
+                && self.vk_dev.adapter_info().capabilities.update_after_bind
+            {
+                VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT
+            } else {
+                0
+            },
             binding_count: dsl_bindings.len() as u32,
             p_bindings: if dsl_bindings.is_empty() {
                 ptr::null()
@@ -2023,7 +2425,10 @@ impl D3d12VkExecutor {
                 "vkCreatePipelineLayout failed",
             ));
         }
-        let binding_defs = seen.into_iter().map(|(b, (ty, st))| (b, ty, st)).collect();
+        let binding_defs = seen
+            .into_iter()
+            .map(|(b, (ty, st, _))| (b, ty, st))
+            .collect();
         Ok(CompiledPsoSetLayout {
             set_layout,
             pipe_layout,
@@ -2571,12 +2976,15 @@ impl D3d12VkExecutor {
         let mut ssbo_cnt = 0u32;
         let mut img_cnt = 0u32;
         let mut samp_cnt = 0u32;
+        let mut has_bindless_slots = false;
         for cmd in commands {
             let slots = match cmd {
                 D3d12ExecCommand::DrawInstanced { bindings, .. }
                 | D3d12ExecCommand::DrawIndexedInstanced { bindings, .. }
+                | D3d12ExecCommand::DrawIndirect { bindings, .. }
                 | D3d12ExecCommand::DrawIndexedIndirect { bindings, .. }
-                | D3d12ExecCommand::Dispatch { bindings, .. } => bindings.as_slice(),
+                | D3d12ExecCommand::Dispatch { bindings, .. }
+                | D3d12ExecCommand::DispatchIndirect { bindings, .. } => bindings.as_slice(),
                 _ => &[],
             };
             if !slots.is_empty() {
@@ -2586,6 +2994,18 @@ impl D3d12VkExecutor {
                         0 => ubo_cnt += 1,
                         1 => img_cnt += 1,
                         2 | 4 => ssbo_cnt += 1,
+                        5 => {
+                            has_bindless_slots = true;
+                            img_cnt += BINDLESS_DESCRIPTOR_ARRAY_CAPACITY;
+                        }
+                        6 => {
+                            has_bindless_slots = true;
+                            ssbo_cnt += BINDLESS_DESCRIPTOR_ARRAY_CAPACITY;
+                        }
+                        7 => {
+                            has_bindless_slots = true;
+                            samp_cnt += BINDLESS_DESCRIPTOR_ARRAY_CAPACITY;
+                        }
                         _ => samp_cnt += 1,
                     }
                 }
@@ -2593,11 +3013,23 @@ impl D3d12VkExecutor {
                 cmd,
                 D3d12ExecCommand::DrawInstanced { .. }
                     | D3d12ExecCommand::DrawIndexedInstanced { .. }
+                    | D3d12ExecCommand::DrawIndirect { .. }
                     | D3d12ExecCommand::DrawIndexedIndirect { .. }
                     | D3d12ExecCommand::Dispatch { .. }
+                    | D3d12ExecCommand::DispatchIndirect { .. }
             ) {
                 set_count += 1;
             }
+        }
+        if self
+            .gfx_pso_data
+            .values()
+            .any(|p| p.spec.bindings.iter().any(|b| b.kind >= 5))
+        {
+            has_bindless_slots = true;
+            img_cnt = img_cnt.max(BINDLESS_DESCRIPTOR_ARRAY_CAPACITY);
+            ssbo_cnt = ssbo_cnt.max(BINDLESS_DESCRIPTOR_ARRAY_CAPACITY);
+            samp_cnt = samp_cnt.max(BINDLESS_DESCRIPTOR_ARRAY_CAPACITY);
         }
         set_count = set_count.max(1);
         let pool_sizes = [
@@ -2621,7 +3053,14 @@ impl D3d12VkExecutor {
         let dp_ci = VkDescriptorPoolCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
             p_next: ptr::null(),
-            flags: 0,
+            flags: if has_bindless_slots
+                && self.vk_dev.adapter_info().capabilities.descriptor_indexing
+                && self.vk_dev.adapter_info().capabilities.update_after_bind
+            {
+                VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT
+            } else {
+                0
+            },
             max_sets: set_count + 4,
             pool_size_count: pool_sizes.len() as u32,
             p_pool_sizes: pool_sizes.as_ptr(),
@@ -3399,104 +3838,42 @@ impl D3d12VkExecutor {
                         unsafe { (self.vk_dev.device_fns().cmd_end_rendering)(vk_cmd) };
                         in_render_pass = false;
                     }
-                    // Transition any sampled textures used by compute before dispatch
-                    for slot in bindings {
-                        if let D3d12ExecResolvedBinding::TextureSrv { resource_id, .. } =
-                            slot.payload
-                        {
-                            if let Some(img) = self.images.get_mut(&resource_id) {
-                                let ih = img.image;
-                                if img.current_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL {
-                                    let (ss, sa) = layout_stage_access_for_queue(
-                                        img.current_layout,
-                                        queue_kind,
-                                    );
-                                    let (ds, da) = layout_stage_access_for_queue(
-                                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                        queue_kind,
-                                    );
-                                    let b = VkImageMemoryBarrier {
-                                        s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                                        p_next: ptr::null(),
-                                        src_access_mask: sa,
-                                        dst_access_mask: da,
-                                        old_layout: img.current_layout,
-                                        new_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                        src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                                        dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                                        image: ih,
-                                        subresource_range: VkImageSubresourceRange {
-                                            aspect_mask: if img.is_depth {
-                                                VK_IMAGE_ASPECT_DEPTH_BIT
-                                            } else {
-                                                VK_IMAGE_ASPECT_COLOR_BIT
-                                            },
-                                            base_mip_level: 0,
-                                            level_count: img.mip_levels,
-                                            base_array_layer: 0,
-                                            layer_count: 1,
-                                        },
-                                    };
-                                    unsafe {
-                                        (self.vk_dev.device_fns().cmd_pipeline_barrier)(
-                                            vk_cmd,
-                                            ss,
-                                            ds,
-                                            0,
-                                            0,
-                                            ptr::null(),
-                                            0,
-                                            ptr::null(),
-                                            1,
-                                            &b,
-                                        );
-                                    }
-                                    img.current_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                                    vk_barriers += 1;
-                                }
-                            }
-                        }
-                    }
-                    self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, &mut vk_barriers);
-                    let (pipe, pipe_layout, set_layout, binding_defs) = {
-                        let cp = self.cmp_pipelines.get(pso_id).ok_or_else(|| {
-                            AlError::invalid_input(
-                                "rhi::d3d12_vk_exec",
-                                format!("unknown compute PSO {pso_id}"),
-                            )
-                        })?;
-                        (
-                            cp.pipeline,
-                            cp.layout.pipe_layout,
-                            cp.layout.set_layout,
-                            cp.layout.binding_defs.clone(),
-                        )
-                    };
-                    let dset = self.allocate_and_write_descriptor_set(
+                    self.bind_compute_pso_and_descriptors(
+                        vk_cmd,
+                        queue_kind,
                         batch_pool,
-                        set_layout,
-                        &binding_defs,
+                        *pso_id,
                         bindings,
+                        &mut vk_barriers,
                     )?;
                     unsafe {
-                        (self.vk_dev.device_fns().cmd_bind_pipeline)(
-                            vk_cmd,
-                            VK_PIPELINE_BIND_POINT_COMPUTE,
-                            pipe,
-                        );
-                        if dset != VK_NULL_HANDLE {
-                            (self.fns.cmd_bind_descriptor_sets)(
-                                vk_cmd,
-                                VK_PIPELINE_BIND_POINT_COMPUTE,
-                                pipe_layout,
-                                0,
-                                1,
-                                &dset,
-                                0,
-                                ptr::null(),
-                            );
-                        }
                         (self.fns.cmd_dispatch)(vk_cmd, (*x).max(1), (*y).max(1), (*z).max(1));
+                    }
+                    self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, &mut vk_barriers);
+                    compute_dispatches += 1;
+                }
+                D3d12ExecCommand::DispatchIndirect {
+                    pso_id,
+                    bindings,
+                    arg_buf_id,
+                    arg_offset,
+                } => {
+                    if in_render_pass {
+                        unsafe { (self.vk_dev.device_fns().cmd_end_rendering)(vk_cmd) };
+                        in_render_pass = false;
+                    }
+                    self.bind_compute_pso_and_descriptors(
+                        vk_cmd,
+                        queue_kind,
+                        batch_pool,
+                        *pso_id,
+                        bindings,
+                        &mut vk_barriers,
+                    )?;
+                    if let Some(arg_b) = self.buffers.get(arg_buf_id) {
+                        unsafe {
+                            (self.fns.cmd_dispatch_indirect)(vk_cmd, arg_b.buffer, *arg_offset);
+                        }
                     }
                     self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, &mut vk_barriers);
                     compute_dispatches += 1;
@@ -3505,6 +3882,9 @@ impl D3d12VkExecutor {
                     pso_id, bindings, ..
                 }
                 | D3d12ExecCommand::DrawIndexedInstanced {
+                    pso_id, bindings, ..
+                }
+                | D3d12ExecCommand::DrawIndirect {
                     pso_id, bindings, ..
                 }
                 | D3d12ExecCommand::DrawIndexedIndirect {
@@ -3917,9 +4297,61 @@ impl D3d12VkExecutor {
                                 }
                             }
                         }
+                        D3d12ExecCommand::DrawIndirect {
+                            arg_buf_id,
+                            arg_offset,
+                            count_buf_id,
+                            count_offset,
+                            max_count,
+                            stride,
+                            ..
+                        } => {
+                            if let Some(arg_b) = self.buffers.get(arg_buf_id) {
+                                let eff_stride = (*stride).max(16);
+                                if let (Some(cnt_id), Some(count_fn)) =
+                                    (*count_buf_id, self.fns.cmd_draw_indirect_count)
+                                {
+                                    if let Some(cnt_b) = self.buffers.get(&cnt_id) {
+                                        unsafe {
+                                            count_fn(
+                                                vk_cmd,
+                                                arg_b.buffer,
+                                                *arg_offset,
+                                                cnt_b.buffer,
+                                                *count_offset,
+                                                (*max_count).max(1),
+                                                eff_stride,
+                                            );
+                                        }
+                                    } else {
+                                        unsafe {
+                                            (self.fns.cmd_draw_indirect)(
+                                                vk_cmd,
+                                                arg_b.buffer,
+                                                *arg_offset,
+                                                *max_count,
+                                                eff_stride,
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    unsafe {
+                                        (self.fns.cmd_draw_indirect)(
+                                            vk_cmd,
+                                            arg_b.buffer,
+                                            *arg_offset,
+                                            *max_count,
+                                            eff_stride,
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         D3d12ExecCommand::DrawIndexedIndirect {
                             arg_buf_id,
                             arg_offset,
+                            count_buf_id,
+                            count_offset,
                             max_count,
                             stride,
                             ..
@@ -3933,17 +4365,48 @@ impl D3d12VkExecutor {
                                     } else {
                                         VK_INDEX_TYPE_UINT16
                                     };
+                                    let eff_stride = (*stride).max(20);
                                     unsafe {
                                         (self.vk_dev.device_fns().cmd_bind_index_buffer)(
                                             vk_cmd, ib.buffer, ib_off, idx_ty,
                                         );
-                                        (self.fns.cmd_draw_indexed_indirect)(
-                                            vk_cmd,
-                                            arg_b.buffer,
-                                            *arg_offset,
-                                            *max_count,
-                                            *stride,
-                                        );
+                                    }
+                                    if let (Some(cnt_id), Some(count_fn)) =
+                                        (*count_buf_id, self.fns.cmd_draw_indexed_indirect_count)
+                                    {
+                                        if let Some(cnt_b) = self.buffers.get(&cnt_id) {
+                                            unsafe {
+                                                count_fn(
+                                                    vk_cmd,
+                                                    arg_b.buffer,
+                                                    *arg_offset,
+                                                    cnt_b.buffer,
+                                                    *count_offset,
+                                                    (*max_count).max(1),
+                                                    eff_stride,
+                                                );
+                                            }
+                                        } else {
+                                            unsafe {
+                                                (self.fns.cmd_draw_indexed_indirect)(
+                                                    vk_cmd,
+                                                    arg_b.buffer,
+                                                    *arg_offset,
+                                                    *max_count,
+                                                    eff_stride,
+                                                );
+                                            }
+                                        }
+                                    } else {
+                                        unsafe {
+                                            (self.fns.cmd_draw_indexed_indirect)(
+                                                vk_cmd,
+                                                arg_b.buffer,
+                                                *arg_offset,
+                                                *max_count,
+                                                eff_stride,
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -3996,6 +4459,111 @@ impl D3d12VkExecutor {
             completion_val: tracker_val,
         });
         Ok((draw_calls, compute_dispatches, vk_barriers))
+    }
+
+    fn bind_compute_pso_and_descriptors(
+        &mut self,
+        vk_cmd: VkCommandBuffer,
+        queue_kind: D3d12ExecQueueKind,
+        batch_pool: VkDescriptorPool,
+        pso_id: u64,
+        bindings: &[D3d12ExecBoundSlot],
+        vk_barriers: &mut usize,
+    ) -> Result<(), AlError> {
+        for slot in bindings {
+            if let D3d12ExecResolvedBinding::TextureSrv { resource_id, .. } = slot.payload {
+                if let Some(img) = self.images.get_mut(&resource_id) {
+                    let ih = img.image;
+                    if img.current_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL {
+                        let (ss, sa) =
+                            layout_stage_access_for_queue(img.current_layout, queue_kind);
+                        let (ds, da) = layout_stage_access_for_queue(
+                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            queue_kind,
+                        );
+                        let b = VkImageMemoryBarrier {
+                            s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                            p_next: ptr::null(),
+                            src_access_mask: sa,
+                            dst_access_mask: da,
+                            old_layout: img.current_layout,
+                            new_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                            dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                            image: ih,
+                            subresource_range: VkImageSubresourceRange {
+                                aspect_mask: if img.is_depth {
+                                    VK_IMAGE_ASPECT_DEPTH_BIT
+                                } else {
+                                    VK_IMAGE_ASPECT_COLOR_BIT
+                                },
+                                base_mip_level: 0,
+                                level_count: img.mip_levels,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            },
+                        };
+                        unsafe {
+                            (self.vk_dev.device_fns().cmd_pipeline_barrier)(
+                                vk_cmd,
+                                ss,
+                                ds,
+                                0,
+                                0,
+                                ptr::null(),
+                                0,
+                                ptr::null(),
+                                1,
+                                &b,
+                            );
+                        }
+                        img.current_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                        *vk_barriers += 1;
+                    }
+                }
+            }
+        }
+        self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, vk_barriers);
+        let (pipe, pipe_layout, set_layout, binding_defs) = {
+            let cp = self.cmp_pipelines.get(&pso_id).ok_or_else(|| {
+                AlError::invalid_input(
+                    "rhi::d3d12_vk_exec",
+                    format!("unknown compute PSO {pso_id}"),
+                )
+            })?;
+            (
+                cp.pipeline,
+                cp.layout.pipe_layout,
+                cp.layout.set_layout,
+                cp.layout.binding_defs.clone(),
+            )
+        };
+        let dset = self.allocate_and_write_descriptor_set(
+            batch_pool,
+            set_layout,
+            &binding_defs,
+            bindings,
+        )?;
+        unsafe {
+            (self.vk_dev.device_fns().cmd_bind_pipeline)(
+                vk_cmd,
+                VK_PIPELINE_BIND_POINT_COMPUTE,
+                pipe,
+            );
+            if dset != VK_NULL_HANDLE {
+                (self.fns.cmd_bind_descriptor_sets)(
+                    vk_cmd,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    pipe_layout,
+                    0,
+                    1,
+                    &dset,
+                    0,
+                    ptr::null(),
+                );
+            }
+        }
+        Ok(())
     }
 
     fn get_or_create_view_for_id(
@@ -4095,10 +4663,138 @@ impl D3d12VkExecutor {
             Buf(VkDescriptorBufferInfo),
             Img(VkDescriptorImageInfo),
         }
-        let mut infos: Vec<(u32, u32, InfoKind)> = Vec::with_capacity(binding_defs.len());
+        let mut infos: Vec<(u32, u32, u32, InfoKind)> = Vec::with_capacity(binding_defs.len());
 
         for &(binding, vk_ty, _) in binding_defs {
             let matched = provided.iter().find(|p| p.spirv_binding == binding);
+            if let Some(D3d12ExecResolvedBinding::DescriptorArray(items)) =
+                matched.map(|m| &m.payload)
+            {
+                let entries: &[(u32, D3d12ExecResolvedBinding)] = items.as_slice();
+                if entries.is_empty() {
+                    match vk_ty {
+                        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER => {
+                            let db = self.dummy_buf.as_ref().unwrap();
+                            infos.push((
+                                binding,
+                                0,
+                                vk_ty,
+                                InfoKind::Buf(VkDescriptorBufferInfo {
+                                    buffer: db.buffer,
+                                    offset: 0,
+                                    range: VK_WHOLE_SIZE,
+                                }),
+                            ));
+                        }
+                        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE => {
+                            let dt = self.dummy_tex.as_ref().unwrap();
+                            let view = *dt.views.values().next().unwrap();
+                            infos.push((
+                                binding,
+                                0,
+                                vk_ty,
+                                InfoKind::Img(VkDescriptorImageInfo {
+                                    sampler: 0,
+                                    image_view: view,
+                                    image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                }),
+                            ));
+                        }
+                        _ => {
+                            infos.push((
+                                binding,
+                                0,
+                                VK_DESCRIPTOR_TYPE_SAMPLER,
+                                InfoKind::Img(VkDescriptorImageInfo {
+                                    sampler: self.default_sampler,
+                                    image_view: 0,
+                                    image_layout: 0,
+                                }),
+                            ));
+                        }
+                    }
+                } else {
+                    for (arr_idx, sub) in entries {
+                        let dst_idx = (*arr_idx).min(BINDLESS_DESCRIPTOR_ARRAY_CAPACITY - 1);
+                        match (vk_ty, sub) {
+                            (
+                                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                D3d12ExecResolvedBinding::StorageBuffer {
+                                    resource_id,
+                                    offset,
+                                    size,
+                                },
+                            ) => {
+                                let info = if let Some(b) = self.buffers.get(resource_id) {
+                                    let off = (*offset).min(b.size_bytes.saturating_sub(4));
+                                    let rng = if *size == 0 {
+                                        VK_WHOLE_SIZE
+                                    } else {
+                                        (*size).min(b.size_bytes - off).max(4)
+                                    };
+                                    VkDescriptorBufferInfo {
+                                        buffer: b.buffer,
+                                        offset: off,
+                                        range: rng,
+                                    }
+                                } else {
+                                    let db = self.dummy_buf.as_ref().unwrap();
+                                    VkDescriptorBufferInfo {
+                                        buffer: db.buffer,
+                                        offset: 0,
+                                        range: VK_WHOLE_SIZE,
+                                    }
+                                };
+                                infos.push((binding, dst_idx, vk_ty, InfoKind::Buf(info)));
+                            }
+                            (
+                                VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                                D3d12ExecResolvedBinding::TextureSrv {
+                                    resource_id,
+                                    most_detailed_mip,
+                                    mip_levels,
+                                },
+                            ) => {
+                                let view = if self.images.contains_key(resource_id) {
+                                    self.get_or_create_view_for_id(
+                                        *resource_id,
+                                        *most_detailed_mip,
+                                        *mip_levels,
+                                    )?
+                                } else {
+                                    let dt = self.dummy_tex.as_ref().unwrap();
+                                    *dt.views.values().next().unwrap()
+                                };
+                                infos.push((
+                                    binding,
+                                    dst_idx,
+                                    vk_ty,
+                                    InfoKind::Img(VkDescriptorImageInfo {
+                                        sampler: 0,
+                                        image_view: view,
+                                        image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                    }),
+                                ));
+                            }
+                            (VK_DESCRIPTOR_TYPE_SAMPLER, samp_binding) => {
+                                let samp = self.get_or_create_sampler(samp_binding)?;
+                                infos.push((
+                                    binding,
+                                    dst_idx,
+                                    VK_DESCRIPTOR_TYPE_SAMPLER,
+                                    InfoKind::Img(VkDescriptorImageInfo {
+                                        sampler: samp,
+                                        image_view: 0,
+                                        image_layout: 0,
+                                    }),
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                continue;
+            }
             match vk_ty {
                 VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER => {
                     let info = match matched.map(|m| &m.payload) {
@@ -4145,7 +4841,7 @@ impl D3d12VkExecutor {
                             }
                         }
                     };
-                    infos.push((binding, vk_ty, InfoKind::Buf(info)));
+                    infos.push((binding, 0, vk_ty, InfoKind::Buf(info)));
                 }
                 VK_DESCRIPTOR_TYPE_STORAGE_BUFFER => {
                     let info = match matched.map(|m| &m.payload) {
@@ -4184,7 +4880,7 @@ impl D3d12VkExecutor {
                             }
                         }
                     };
-                    infos.push((binding, vk_ty, InfoKind::Buf(info)));
+                    infos.push((binding, 0, vk_ty, InfoKind::Buf(info)));
                 }
                 VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE => {
                     let view = match matched.map(|m| &m.payload) {
@@ -4205,6 +4901,7 @@ impl D3d12VkExecutor {
                     };
                     infos.push((
                         binding,
+                        0,
                         vk_ty,
                         InfoKind::Img(VkDescriptorImageInfo {
                             sampler: 0,
@@ -4220,6 +4917,7 @@ impl D3d12VkExecutor {
                     };
                     infos.push((
                         binding,
+                        0,
                         VK_DESCRIPTOR_TYPE_SAMPLER,
                         InfoKind::Img(VkDescriptorImageInfo {
                             sampler: samp,
@@ -4232,14 +4930,14 @@ impl D3d12VkExecutor {
         }
 
         let mut writes = Vec::with_capacity(infos.len());
-        for (binding, vk_ty, info) in &infos {
+        for (binding, arr_idx, vk_ty, info) in &infos {
             match info {
                 InfoKind::Buf(bi) => writes.push(VkWriteDescriptorSet {
                     s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                     p_next: ptr::null(),
                     dst_set: dset,
                     dst_binding: *binding,
-                    dst_array_element: 0,
+                    dst_array_element: *arr_idx,
                     descriptor_count: 1,
                     descriptor_type: *vk_ty,
                     p_image_info: ptr::null(),
@@ -4251,7 +4949,7 @@ impl D3d12VkExecutor {
                     p_next: ptr::null(),
                     dst_set: dset,
                     dst_binding: *binding,
-                    dst_array_element: 0,
+                    dst_array_element: *arr_idx,
                     descriptor_count: 1,
                     descriptor_type: *vk_ty,
                     p_image_info: ii,
@@ -4270,6 +4968,16 @@ impl D3d12VkExecutor {
             );
         }
         Ok(dset)
+    }
+
+    /// Ensures a resource exists in Vulkan and uploads updated CPU buffer contents when host-visible.
+    pub fn sync_resource_buffer_bytes(
+        &mut self,
+        spec: &D3d12ExecResourceSpec,
+        bytes: &[u8],
+    ) -> Result<(), AlError> {
+        self.ensure_resource(spec)?;
+        self.upload_bytes_to_buffer(spec.id, bytes)
     }
 }
 
@@ -4541,13 +5249,7 @@ mod tests {
         .expect("compile DXIL CS");
 
         let to_spec = |b: &al_shader::DxbcSpirvBinding| D3d12ExecShaderBindingSpec {
-            kind: match b.kind {
-                al_shader::DxbcBindingKind::ConstantBuffer => 0,
-                al_shader::DxbcBindingKind::TextureSrv => 1,
-                al_shader::DxbcBindingKind::StructuredSrv => 2,
-                al_shader::DxbcBindingKind::Sampler => 3,
-                al_shader::DxbcBindingKind::StructuredUav => 4,
-            },
+            kind: binding_kind_to_exec_code(b.kind),
             register: b.register,
             spirv_binding: b.spirv_binding,
         };
@@ -5113,5 +5815,95 @@ mod tests {
         exec.destroy_swapchain(900);
         exec.destroy_heap(50);
         exec.destroy_fence(1);
+    }
+
+    #[test]
+    fn cpu_auto_routes_dxbc_vs_dxil_containers_into_pso_specs() {
+        let sm5_vs = al_shader::build_m8_3d_vertex_dxbc();
+        let sm5_ps = al_shader::build_m8_3d_pixel_dxbc();
+        let dxil_vs = build_m8_dxil_vertex_dxbc();
+        let dxil_ps = build_m8_dxil_pixel_dxbc();
+        let dxil_cs = build_m8_dxil_compute_dxbc();
+
+        let (gfx_sm5, vk_sm5, pk_sm5) = D3d12ExecGraphicsPsoSpec::from_shader_containers(
+            1,
+            &sm5_vs,
+            Some(&sm5_ps),
+            WaveTarget::Wave32,
+            Vec::new(),
+            3,
+            3,
+            false,
+            0,
+            0.0,
+            true,
+            true,
+            2,
+            [false; 8],
+            [2; 8],
+            [1; 8],
+            [1; 8],
+            [2; 8],
+            [1; 8],
+            [1; 8],
+            [0xF; 8],
+            1,
+            [28; 8],
+            0,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("auto-route SM5 graphics PSO");
+        assert_eq!(vk_sm5, D3d12ShaderContainerKind::DxbcSm5);
+        assert_eq!(pk_sm5, Some(D3d12ShaderContainerKind::DxbcSm5));
+        assert_eq!(gfx_sm5.vs_spirv.first().copied(), Some(0x0723_0203));
+
+        let (gfx_dxil, vk_dxil, pk_dxil) = D3d12ExecGraphicsPsoSpec::from_shader_containers(
+            2,
+            &dxil_vs,
+            Some(&dxil_ps),
+            WaveTarget::Wave32,
+            Vec::new(),
+            3,
+            3,
+            false,
+            0,
+            0.0,
+            true,
+            true,
+            2,
+            [false; 8],
+            [2; 8],
+            [1; 8],
+            [1; 8],
+            [2; 8],
+            [1; 8],
+            [1; 8],
+            [0xF; 8],
+            1,
+            [28; 8],
+            0,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("auto-route DXIL graphics PSO");
+        assert_eq!(vk_dxil, D3d12ShaderContainerKind::DxilContainer);
+        assert_eq!(pk_dxil, Some(D3d12ShaderContainerKind::DxilContainer));
+        assert_eq!(gfx_dxil.vs_spirv.first().copied(), Some(0x0723_0203));
+
+        let (cmp_dxil, ck) = D3d12ExecComputePsoSpec::from_shader_container(
+            3,
+            &dxil_cs,
+            WaveTarget::Wave64,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("auto-route DXIL compute PSO");
+        assert_eq!(ck, D3d12ShaderContainerKind::DxilContainer);
+        assert_eq!(cmp_dxil.cs_spirv.first().copied(), Some(0x0723_0203));
+        assert!(detect_shader_container_kind(b"BAD!").is_err());
     }
 }

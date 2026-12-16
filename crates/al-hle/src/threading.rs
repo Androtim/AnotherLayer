@@ -509,12 +509,29 @@ enum SyncObject {
     Timer(Arc<TimerState>),
 }
 
-/// Thread-safe Win64 thread, synchronization, dynamic TLS/FLS, and waitable timer runtime.
+#[derive(Debug, Clone)]
+pub struct FiberRecord {
+    pub fiber_id: u64,
+    pub stack_commit: usize,
+    pub stack_reserve: usize,
+    pub flags: u32,
+    pub start_address: u64,
+    pub parameter: u64,
+    pub owner_os_tid: Option<ThreadId>,
+    pub is_thread_fiber: bool,
+    pub switch_count: u64,
+}
+
+/// Thread-safe Win64 thread, synchronization, dynamic TLS/FLS, fiber state, and waitable timer runtime.
 #[derive(Debug)]
 pub struct ThreadingRuntime {
     next_handle: Arc<AtomicU64>,
     next_win_tid: AtomicU32,
     tid_map: Mutex<HashMap<ThreadId, u32>>,
+    thread_descriptions: Mutex<BTreeMap<u32, String>>,
+    next_fiber_id: AtomicU64,
+    fibers: Mutex<BTreeMap<u64, FiberRecord>>,
+    thread_current_fiber: Mutex<HashMap<ThreadId, u64>>,
     tls: Arc<Mutex<TlsTable>>,
     fls: Arc<Mutex<FlsTable>>,
     srw_locks: Mutex<BTreeMap<u64, Arc<SrwLockState>>>,
@@ -543,6 +560,10 @@ impl ThreadingRuntime {
             next_handle,
             next_win_tid: AtomicU32::new(1),
             tid_map: Mutex::new(HashMap::new()),
+            thread_descriptions: Mutex::new(BTreeMap::new()),
+            next_fiber_id: AtomicU64::new(0x0000_F1B0_0001_0000),
+            fibers: Mutex::new(BTreeMap::new()),
+            thread_current_fiber: Mutex::new(HashMap::new()),
             tls: Arc::new(Mutex::new(TlsTable {
                 next_slot: 0,
                 ..TlsTable::default()
@@ -567,6 +588,278 @@ impl ThreadingRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *gen = gen.wrapping_add(1);
         cv.notify_all();
+    }
+
+    fn current_win_tid_silent(&self) -> u32 {
+        let os_tid = thread::current().id();
+        let mut map = self
+            .tid_map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *map.entry(os_tid)
+            .or_insert_with(|| self.next_win_tid.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn resolve_thread_win_tid(&self, thread_handle: u64) -> Option<u32> {
+        if thread_handle == 0
+            || thread_handle == 0xFFFF_FFFF_FFFF_FFFEu64
+            || thread_handle == u64::MAX - 1
+        {
+            return Some(self.current_win_tid_silent());
+        }
+        let obj = self
+            .sync_objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&thread_handle)
+            .cloned();
+        match obj {
+            Some(SyncObject::Thread(st)) => Some(st.win_tid),
+            _ => None,
+        }
+    }
+
+    /// `SetThreadDescription` shim storing per-thread UTF-8 description names cleanly.
+    pub fn set_thread_description(
+        &self,
+        thread_handle: u64,
+        description: impl Into<String>,
+        recorder: &FlightRecorder,
+    ) -> Result<(), AlError> {
+        let tid = self.resolve_thread_win_tid(thread_handle).ok_or_else(|| {
+            AlError::invalid_input(
+                "hle::threading",
+                format!("SetThreadDescription unknown thread handle 0x{thread_handle:x}"),
+            )
+        })?;
+        self.thread_descriptions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(tid, description.into());
+        recorder.record_hle_call(
+            "KERNEL32.dll",
+            "SetThreadDescription",
+            HleCallDisposition::Handled,
+        );
+        Ok(())
+    }
+
+    /// `GetThreadDescription` shim retrieving the stored thread description.
+    pub fn get_thread_description(
+        &self,
+        thread_handle: u64,
+        recorder: &FlightRecorder,
+    ) -> Result<String, AlError> {
+        let tid = self.resolve_thread_win_tid(thread_handle).ok_or_else(|| {
+            AlError::invalid_input(
+                "hle::threading",
+                format!("GetThreadDescription unknown thread handle 0x{thread_handle:x}"),
+            )
+        })?;
+        let name = self
+            .thread_descriptions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&tid)
+            .cloned()
+            .unwrap_or_default();
+        recorder.record_hle_call(
+            "KERNEL32.dll",
+            "GetThreadDescription",
+            HleCallDisposition::Handled,
+        );
+        Ok(name)
+    }
+
+    /// `SwitchToThread` shim yielding the calling OS thread slice.
+    pub fn switch_to_thread(&self, recorder: &FlightRecorder) -> bool {
+        thread::yield_now();
+        recorder.record_hle_call(
+            "KERNEL32.dll",
+            "SwitchToThread",
+            HleCallDisposition::Handled,
+        );
+        true
+    }
+
+    /// `ConvertThreadToFiberEx` / `ConvertThreadToFiber` pure-std fiber table entry.
+    pub fn convert_thread_to_fiber_ex(
+        &self,
+        parameter: u64,
+        flags: u32,
+        recorder: &FlightRecorder,
+    ) -> Result<u64, AlError> {
+        let os_tid = thread::current().id();
+        let mut active_map = self
+            .thread_current_fiber
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(&existing) = active_map.get(&os_tid) {
+            return Err(AlError::invalid_input(
+                "hle::threading",
+                format!("thread already converted to fiber 0x{existing:x}"),
+            ));
+        }
+        let fiber_id = self.next_fiber_id.fetch_add(16, Ordering::Relaxed);
+        self.fibers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                fiber_id,
+                FiberRecord {
+                    fiber_id,
+                    stack_commit: 0,
+                    stack_reserve: 0,
+                    flags,
+                    start_address: 0,
+                    parameter,
+                    owner_os_tid: Some(os_tid),
+                    is_thread_fiber: true,
+                    switch_count: 1,
+                },
+            );
+        active_map.insert(os_tid, fiber_id);
+        let sym = if flags != 0 {
+            "ConvertThreadToFiberEx"
+        } else {
+            "ConvertThreadToFiber"
+        };
+        recorder.record_hle_call("KERNEL32.dll", sym, HleCallDisposition::Handled);
+        Ok(fiber_id)
+    }
+
+    /// `CreateFiberEx` / `CreateFiber` creating a cooperative fiber descriptor in pure std.
+    pub fn create_fiber_ex(
+        &self,
+        stack_commit: usize,
+        stack_reserve: usize,
+        flags: u32,
+        start_address: u64,
+        parameter: u64,
+        recorder: &FlightRecorder,
+    ) -> u64 {
+        let fiber_id = self.next_fiber_id.fetch_add(16, Ordering::Relaxed);
+        self.fibers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                fiber_id,
+                FiberRecord {
+                    fiber_id,
+                    stack_commit,
+                    stack_reserve: stack_reserve.max(stack_commit),
+                    flags,
+                    start_address,
+                    parameter,
+                    owner_os_tid: None,
+                    is_thread_fiber: false,
+                    switch_count: 0,
+                },
+            );
+        let sym = if flags != 0 || stack_commit != stack_reserve {
+            "CreateFiberEx"
+        } else {
+            "CreateFiber"
+        };
+        recorder.record_hle_call("KERNEL32.dll", sym, HleCallDisposition::Handled);
+        fiber_id
+    }
+
+    /// `SwitchToFiber` updating active fiber ownership cleanly and returning `(prev_fiber, entry, param)`.
+    pub fn switch_to_fiber(
+        &self,
+        target_fiber_id: u64,
+        recorder: &FlightRecorder,
+    ) -> Result<(u64, u64, u64), AlError> {
+        let os_tid = thread::current().id();
+        let mut active_map = self
+            .thread_current_fiber
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev_fiber = active_map.get(&os_tid).copied().unwrap_or(0);
+        let mut fibers = self
+            .fibers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(prev) = fibers.get_mut(&prev_fiber) {
+            prev.owner_os_tid = None;
+        }
+        let target = fibers.get_mut(&target_fiber_id).ok_or_else(|| {
+            AlError::invalid_input(
+                "hle::threading",
+                format!("SwitchToFiber unknown fiber 0x{target_fiber_id:x}"),
+            )
+        })?;
+        if let Some(other_tid) = target.owner_os_tid {
+            if other_tid != os_tid {
+                return Err(AlError::invalid_input(
+                    "hle::threading",
+                    format!("fiber 0x{target_fiber_id:x} is active on another OS thread"),
+                ));
+            }
+        }
+        target.owner_os_tid = Some(os_tid);
+        target.switch_count += 1;
+        let ret = (prev_fiber, target.start_address, target.parameter);
+        active_map.insert(os_tid, target_fiber_id);
+        recorder.record_hle_call("KERNEL32.dll", "SwitchToFiber", HleCallDisposition::Handled);
+        Ok(ret)
+    }
+
+    /// `DeleteFiber` destroying a fiber descriptor cleanly.
+    pub fn delete_fiber(&self, fiber_id: u64, recorder: &FlightRecorder) -> bool {
+        let mut active_map = self
+            .thread_current_fiber
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let os_tid = thread::current().id();
+        if active_map.get(&os_tid).copied() == Some(fiber_id) {
+            active_map.remove(&os_tid);
+        }
+        let removed = self
+            .fibers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&fiber_id)
+            .is_some();
+        recorder.record_hle_call("KERNEL32.dll", "DeleteFiber", HleCallDisposition::Handled);
+        removed
+    }
+
+    /// `GetCurrentFiber` returning the calling thread's active fiber ID (0 if not converted).
+    pub fn get_current_fiber(&self, recorder: &FlightRecorder) -> u64 {
+        let id = self
+            .thread_current_fiber
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&thread::current().id())
+            .copied()
+            .unwrap_or(0);
+        recorder.record_hle_call(
+            "KERNEL32.dll",
+            "GetCurrentFiber",
+            HleCallDisposition::Handled,
+        );
+        id
+    }
+
+    /// `GetFiberData` returning the calling thread's active fiber parameter pointer.
+    pub fn get_fiber_data(&self, recorder: &FlightRecorder) -> u64 {
+        let cur = self
+            .thread_current_fiber
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&thread::current().id())
+            .copied()
+            .unwrap_or(0);
+        let param = self
+            .fibers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&cur)
+            .map_or(0, |f| f.parameter);
+        recorder.record_hle_call("KERNEL32.dll", "GetFiberData", HleCallDisposition::Handled);
+        param
     }
 
     /// Returns a stable, non-zero Win32 `u32` thread ID for the calling OS thread.
@@ -1412,6 +1705,25 @@ impl ThreadingRuntime {
             HleCallDisposition::Handled,
         );
         Ok(true)
+    }
+
+    /// `SetWaitableTimerEx` shim supporting extended `tolerable_delay_ms` & wake context.
+    pub fn set_waitable_timer_ex(
+        &self,
+        handle: u64,
+        due_time_100ns: i64,
+        period_ms: i32,
+        _wake_context: Option<u64>,
+        _tolerable_delay_ms: u32,
+        recorder: &FlightRecorder,
+    ) -> Result<bool, AlError> {
+        let ok = self.set_waitable_timer(handle, due_time_100ns, period_ms, recorder)?;
+        recorder.record_hle_call(
+            "KERNEL32.dll",
+            "SetWaitableTimerEx",
+            HleCallDisposition::Handled,
+        );
+        Ok(ok)
     }
 
     /// `CancelWaitableTimer` shim halting future expirations while leaving the current signaled state intact.
@@ -2871,5 +3183,49 @@ mod tests {
         assert!(rt.close_handle(t_cancel, &rec));
         assert!(rt.close_handle(ev_never, &rec));
         assert_eq!(rec.snapshot(128).rows_lost, 0);
+    }
+
+    #[test]
+    fn thread_descriptions_switch_to_thread_and_cooperative_fiber_table() {
+        let rt = ThreadingRuntime::default();
+        let rec = test_recorder();
+
+        rt.set_thread_description(u64::MAX - 1, "MainRenderThread", &rec)
+            .expect("SetThreadDescription current");
+        assert_eq!(
+            rt.get_thread_description(u64::MAX - 1, &rec)
+                .expect("GetThreadDescription current"),
+            "MainRenderThread"
+        );
+        assert!(rt.switch_to_thread(&rec));
+
+        let main_fiber = rt
+            .convert_thread_to_fiber_ex(0xDEAD_BEEF, 1, &rec)
+            .expect("ConvertThreadToFiberEx");
+        assert_eq!(rt.get_current_fiber(&rec), main_fiber);
+        assert_eq!(rt.get_fiber_data(&rec), 0xDEAD_BEEF);
+        // Converting same thread twice must fail
+        assert!(rt.convert_thread_to_fiber_ex(0, 0, &rec).is_err());
+
+        let worker_fiber =
+            rt.create_fiber_ex(64 * 1024, 256 * 1024, 1, 0x1_4000_2000, 0xCAFE_BABE, &rec);
+        let (prev, entry, param) = rt
+            .switch_to_fiber(worker_fiber, &rec)
+            .expect("SwitchToFiber to worker");
+        assert_eq!(prev, main_fiber);
+        assert_eq!(entry, 0x1_4000_2000);
+        assert_eq!(param, 0xCAFE_BABE);
+        assert_eq!(rt.get_current_fiber(&rec), worker_fiber);
+        assert_eq!(rt.get_fiber_data(&rec), 0xCAFE_BABE);
+
+        let (prev2, _, param2) = rt
+            .switch_to_fiber(main_fiber, &rec)
+            .expect("SwitchToFiber back to main");
+        assert_eq!(prev2, worker_fiber);
+        assert_eq!(param2, 0xDEAD_BEEF);
+
+        assert!(rt.delete_fiber(worker_fiber, &rec));
+        assert!(rt.delete_fiber(main_fiber, &rec));
+        assert_eq!(rt.get_current_fiber(&rec), 0);
     }
 }

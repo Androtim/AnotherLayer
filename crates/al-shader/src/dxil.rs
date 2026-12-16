@@ -17,6 +17,8 @@ use crate::ir::ShaderStage;
 use crate::passes::WaveTarget;
 use crate::sm5_spirv::{
     spirv_binding_for_cbv, spirv_binding_for_sampler, spirv_binding_for_srv, spirv_binding_for_uav,
+    SPIRV_BINDING_BINDLESS_BUF_ARRAY, SPIRV_BINDING_BINDLESS_SAMPLER_ARRAY,
+    SPIRV_BINDING_BINDLESS_TEX_ARRAY,
 };
 use crate::spirv::{validate_spirv, SpirvCompileResult, SPIRV_MAGIC, SPIRV_VERSION_1_5};
 use al_core::{AlError, ErrorKind, FlightRecorder, SubsystemDomain, TelemetryValue};
@@ -192,13 +194,18 @@ const DXOP_THREAD_ID: u32 = 93;
 const DXOP_GROUP_ID: u32 = 94;
 const DXOP_THREAD_ID_IN_GROUP: u32 = 95;
 const DXOP_FLATTENED_THREAD_ID_IN_GROUP: u32 = 96;
+const DXOP_WAVE_ACTIVE_BALLOT: u32 = 116;
+const DXOP_WAVE_READ_LANE_AT: u32 = 117;
+const DXOP_WAVE_PREFIX_OP: u32 = 121;
 const DXOP_RAW_BUFFER_LOAD: u32 = 139;
 const DXOP_RAW_BUFFER_STORE: u32 = 140;
 const DXOP_ANNOTATE_HANDLE: u32 = 216;
 const DXOP_CREATE_HANDLE_FROM_BINDING: u32 = 217;
+const DXOP_CREATE_HANDLE_FROM_HEAP: u32 = 218;
 
 // ---- SPIR-V 1.5 Core & GLSL.std.450 Constants ----
 
+const OP_EXTENSION: u16 = 10;
 const OP_EXT_INST_IMPORT: u16 = 11;
 const OP_EXT_INST: u16 = 12;
 const OP_MEMORY_MODEL: u16 = 14;
@@ -299,6 +306,12 @@ const OP_BRANCH_CONDITIONAL: u16 = 250;
 const OP_SWITCH: u16 = 251;
 const OP_KILL: u16 = 252;
 const OP_RETURN: u16 = 253;
+const OP_GROUP_NON_UNIFORM_BALLOT: u16 = 339;
+const OP_GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;
+const OP_GROUP_NON_UNIFORM_I_ADD: u16 = 349;
+const OP_GROUP_NON_UNIFORM_F_ADD: u16 = 350;
+const OP_GROUP_NON_UNIFORM_I_MUL: u16 = 351;
+const OP_GROUP_NON_UNIFORM_F_MUL: u16 = 352;
 
 const GLSL_ROUND_EVEN: u32 = 2;
 const GLSL_TRUNC: u32 = 3;
@@ -328,6 +341,14 @@ const GLSL_FIND_S_MSB: u32 = 74;
 const GLSL_FIND_U_MSB: u32 = 75;
 
 const CAP_SHADER: u32 = 1;
+const CAP_GROUP_NON_UNIFORM: u32 = 61;
+const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
+const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
+const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
+const CAP_SHADER_NON_UNIFORM: u32 = 5301;
+const CAP_RUNTIME_DESCRIPTOR_ARRAY: u32 = 5302;
+const CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5307;
+const CAP_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING: u32 = 5308;
 const EXEC_MODEL_VERTEX: u32 = 0;
 const EXEC_MODEL_FRAGMENT: u32 = 4;
 const EXEC_MODEL_GL_COMPUTE: u32 = 5;
@@ -350,6 +371,7 @@ const DEC_LOCATION: u32 = 30;
 const DEC_BINDING: u32 = 33;
 const DEC_DESCRIPTOR_SET: u32 = 34;
 const DEC_OFFSET: u32 = 35;
+const DEC_NON_UNIFORM: u32 = 5300;
 
 const BUILTIN_POSITION: u32 = 0;
 const BUILTIN_FRAG_COORD: u32 = 15;
@@ -362,6 +384,8 @@ const BUILTIN_VERTEX_INDEX: u32 = 42;
 const BUILTIN_INSTANCE_INDEX: u32 = 43;
 
 const SCOPE_WORKGROUP: u32 = 2;
+const SCOPE_SUBGROUP: u32 = 3;
+const GROUP_OP_EXCLUSIVE_SCAN: u32 = 2;
 const SEMANTICS_ACQUIRE_RELEASE_WORKGROUP: u32 = 0x0108;
 const IMAGE_OPERAND_BIAS: u32 = 0x01;
 const IMAGE_OPERAND_LOD: u32 = 0x02;
@@ -2771,9 +2795,138 @@ fn collect_dxil_bindings(module: &ParsedDxilModule) -> Vec<DxbcSpirvBinding> {
             }),
         }
     }
+    let (bindless_tex, bindless_buf, bindless_sampler) = detect_module_bindless_usage(module);
+    if bindless_tex {
+        out.push(DxbcSpirvBinding {
+            kind: DxbcBindingKind::BindlessTextureArray,
+            register: 0,
+            spirv_binding: SPIRV_BINDING_BINDLESS_TEX_ARRAY,
+            vec4_count_or_stride: 0,
+        });
+    }
+    if bindless_buf {
+        out.push(DxbcSpirvBinding {
+            kind: DxbcBindingKind::BindlessStorageBufferArray,
+            register: 0,
+            spirv_binding: SPIRV_BINDING_BINDLESS_BUF_ARRAY,
+            vec4_count_or_stride: 4,
+        });
+    }
+    if bindless_sampler {
+        out.push(DxbcSpirvBinding {
+            kind: DxbcBindingKind::BindlessSamplerArray,
+            register: 0,
+            spirv_binding: SPIRV_BINDING_BINDLESS_SAMPLER_ARRAY,
+            vec4_count_or_stride: 0,
+        });
+    }
     out.sort_by_key(|b| b.spirv_binding);
     out.dedup_by_key(|b| b.spirv_binding);
     out
+}
+
+fn resolve_func_const_u32(val_id: usize, values: &[LlvmValue]) -> Option<u32> {
+    match &values.get(val_id)?.kind {
+        LlvmValueKind::Constant {
+            val: LlvmConstant::Int(n),
+            ..
+        } => Some(*n as u32),
+        LlvmValueKind::Constant {
+            val: LlvmConstant::Null,
+            ..
+        } => Some(0),
+        _ => None,
+    }
+}
+
+/// Scans DXIL entry function calls for SM 6.6 `createHandleFromHeap` instructions and classifies
+/// whether `ResourceDescriptorHeap[]` / `SamplerDescriptorHeap[]` bindless descriptor arrays are used.
+fn detect_module_bindless_usage(module: &ParsedDxilModule) -> (bool, bool, bool) {
+    let Some(entry) = module.entry_function.as_ref() else {
+        return (false, false, false);
+    };
+    let mut heap_handles: BTreeMap<usize, bool> = BTreeMap::new(); // res_id -> is_sampler_heap
+    for blk in &entry.blocks {
+        for inst in blk {
+            if let IrInstruction::Call {
+                res_id: Some(rid),
+                callee_name,
+                args,
+                ..
+            } = inst
+            {
+                let opcode = args
+                    .first()
+                    .and_then(|&a| resolve_func_const_u32(a, &entry.values))
+                    .unwrap_or_else(|| infer_dxop_from_name(callee_name));
+                if opcode == DXOP_CREATE_HANDLE_FROM_HEAP {
+                    let is_sampler = args
+                        .get(2)
+                        .and_then(|&a| resolve_func_const_u32(a, &entry.values))
+                        .is_some_and(|v| v != 0);
+                    heap_handles.insert(*rid, is_sampler);
+                } else if opcode == DXOP_ANNOTATE_HANDLE {
+                    if let Some(&src) = args.get(1) {
+                        if let Some(&is_smp) = heap_handles.get(&src) {
+                            heap_handles.insert(*rid, is_smp);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if heap_handles.is_empty() {
+        return (false, false, false);
+    }
+
+    let mut uses_tex = false;
+    let mut uses_buf = false;
+    let mut uses_sampler = heap_handles.values().any(|&s| s);
+
+    for blk in &entry.blocks {
+        for inst in blk {
+            if let IrInstruction::Call {
+                callee_name, args, ..
+            } = inst
+            {
+                let opcode = args
+                    .first()
+                    .and_then(|&a| resolve_func_const_u32(a, &entry.values))
+                    .unwrap_or_else(|| infer_dxop_from_name(callee_name));
+                match opcode {
+                    DXOP_SAMPLE | DXOP_SAMPLE_BIAS | DXOP_SAMPLE_LEVEL | DXOP_SAMPLE_CMP
+                    | DXOP_SAMPLE_CMP_LZ => {
+                        if let Some(&tex_arg) = args.get(1) {
+                            if heap_handles.get(&tex_arg) == Some(&false) {
+                                uses_tex = true;
+                            }
+                        }
+                        if let Some(&smp_arg) = args.get(2) {
+                            if heap_handles.get(&smp_arg) == Some(&true) {
+                                uses_sampler = true;
+                            }
+                        }
+                    }
+                    DXOP_BUFFER_LOAD
+                    | DXOP_RAW_BUFFER_LOAD
+                    | DXOP_BUFFER_STORE
+                    | DXOP_RAW_BUFFER_STORE => {
+                        if let Some(&buf_arg) = args.get(1) {
+                            if heap_handles.get(&buf_arg) == Some(&false) {
+                                uses_buf = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if heap_handles.values().any(|&s| !s) && !uses_tex && !uses_buf {
+        uses_tex = true;
+    }
+    (uses_tex, uses_buf, uses_sampler)
 }
 
 pub(crate) fn extract_dxil_bitcode_slice(container: &DxbcContainer) -> Result<&[u8], AlError> {
@@ -2799,6 +2952,7 @@ pub(crate) fn extract_dxil_bitcode_slice(container: &DxbcContainer) -> Result<&[
 struct SpvEmitter {
     next_id: u32,
     caps: Vec<u32>,
+    extensions: Vec<u32>,
     ext_imports: Vec<u32>,
     memory_model: Vec<u32>,
     entry_points: Vec<u32>,
@@ -2806,6 +2960,8 @@ struct SpvEmitter {
     decorations: Vec<u32>,
     types_globals: Vec<u32>,
     body: Vec<u32>,
+    declared_caps: BTreeSet<u32>,
+    declared_exts: BTreeSet<String>,
 }
 
 impl SpvEmitter {
@@ -2813,6 +2969,7 @@ impl SpvEmitter {
         Self {
             next_id: 1,
             caps: Vec::new(),
+            extensions: Vec::new(),
             ext_imports: Vec::new(),
             memory_model: Vec::new(),
             entry_points: Vec::new(),
@@ -2820,6 +2977,21 @@ impl SpvEmitter {
             decorations: Vec::new(),
             types_globals: Vec::new(),
             body: Vec::new(),
+            declared_caps: BTreeSet::new(),
+            declared_exts: BTreeSet::new(),
+        }
+    }
+
+    fn cap(&mut self, c: u32) {
+        if self.declared_caps.insert(c) {
+            Self::inst(&mut self.caps, OP_CAPABILITY, &[c]);
+        }
+    }
+
+    fn ext(&mut self, name: &str) {
+        if self.declared_exts.insert(name.to_owned()) {
+            let words = encode_spv_str(name);
+            Self::inst(&mut self.extensions, OP_EXTENSION, &words);
         }
     }
 
@@ -2850,6 +3022,7 @@ impl SpvEmitter {
     fn finish(self) -> Vec<u32> {
         let mut out = Vec::with_capacity(
             5 + self.caps.len()
+                + self.extensions.len()
                 + self.ext_imports.len()
                 + self.memory_model.len()
                 + self.entry_points.len()
@@ -2864,6 +3037,7 @@ impl SpvEmitter {
         out.push(self.next_id);
         out.push(0);
         out.extend_from_slice(&self.caps);
+        out.extend_from_slice(&self.extensions);
         out.extend_from_slice(&self.ext_imports);
         out.extend_from_slice(&self.memory_model);
         out.extend_from_slice(&self.entry_points);
@@ -2889,10 +3063,24 @@ fn encode_spv_str(s: &str) -> Vec<u32> {
 
 #[derive(Debug, Clone)]
 enum DxilLoweredVal {
-    Scalar { spv_id: u32, spv_ty: u32 },
+    Scalar {
+        spv_id: u32,
+        spv_ty: u32,
+    },
     Struct(Vec<DxilLoweredVal>),
-    Handle { class: DxilResClass, reg: u32 },
-    Ptr { var_id: u32, elem_spv_ty: u32 },
+    Handle {
+        class: DxilResClass,
+        reg: u32,
+    },
+    BindlessHandle {
+        is_sampler_heap: bool,
+        index_val_id: usize,
+        non_uniform: bool,
+    },
+    Ptr {
+        var_id: u32,
+        elem_spv_ty: u32,
+    },
 }
 
 type PhiEdgeMap = BTreeMap<(usize, usize), Vec<(u32, u32, usize)>>;
@@ -2922,6 +3110,9 @@ struct DxilSpirvCtx<'a> {
     sampler_vars: BTreeMap<u32, u32>,
     srv_buf_vars: BTreeMap<u32, (u32, u32)>,
     uav_buf_vars: BTreeMap<u32, (u32, u32)>,
+    bindless_tex_var: Option<u32>,
+    bindless_buf_var: Option<u32>,
+    bindless_sampler_var: Option<u32>,
 
     in_loc_vars: BTreeMap<u32, u32>,
     out_loc_vars: BTreeMap<u32, u32>,
@@ -2947,7 +3138,7 @@ struct DxilSpirvCtx<'a> {
 impl<'a> DxilSpirvCtx<'a> {
     fn new(module: &'a ParsedDxilModule) -> Self {
         let mut spv = SpvEmitter::new();
-        SpvEmitter::inst(&mut spv.caps, OP_CAPABILITY, &[CAP_SHADER]);
+        spv.cap(CAP_SHADER);
         let glsl_id = spv.alloc();
         let mut ext_ops = vec![glsl_id];
         ext_ops.extend_from_slice(&encode_spv_str("GLSL.std.450"));
@@ -3014,6 +3205,9 @@ impl<'a> DxilSpirvCtx<'a> {
             sampler_vars: BTreeMap::new(),
             srv_buf_vars: BTreeMap::new(),
             uav_buf_vars: BTreeMap::new(),
+            bindless_tex_var: None,
+            bindless_buf_var: None,
+            bindless_sampler_var: None,
             in_loc_vars: BTreeMap::new(),
             out_loc_vars: BTreeMap::new(),
             in_pos_var: None,
@@ -3077,7 +3271,13 @@ impl<'a> DxilSpirvCtx<'a> {
             Some(LlvmType::Integer(_)) => self.t_i32,
             Some(LlvmType::Vector { len: 2, .. }) => self.t_v2f32,
             Some(LlvmType::Vector { len: 3, .. }) => self.t_v3f32,
-            Some(LlvmType::Vector { len: 4, .. }) => self.t_v4f32,
+            Some(LlvmType::Vector { len: 4, elem }) => {
+                if matches!(self.module.types.get(*elem), Some(LlvmType::Integer(_))) {
+                    self.t_v4u32
+                } else {
+                    self.t_v4f32
+                }
+            }
             _ => self.t_f32,
         }
     }
@@ -3344,8 +3544,63 @@ impl<'a> DxilSpirvCtx<'a> {
             iface_vars.push(var_id);
         }
 
-        // Structured/Raw SRVs & UAVs
-        if !srv_buf_slots.is_empty() || !uav_buf_slots.is_empty() {
+        // SM 6.6 dynamic bindless descriptor arrays (ResourceDescriptorHeap[] / SamplerDescriptorHeap[])
+        let (uses_bindless_tex, uses_bindless_buf, uses_bindless_sampler) =
+            detect_module_bindless_usage(self.module);
+        if uses_bindless_tex || uses_bindless_buf || uses_bindless_sampler {
+            self.spv.ext("SPV_EXT_descriptor_indexing");
+            self.spv.cap(CAP_SHADER_NON_UNIFORM);
+            self.spv.cap(CAP_RUNTIME_DESCRIPTOR_ARRAY);
+            if uses_bindless_tex || uses_bindless_sampler {
+                self.spv.cap(CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING);
+            }
+            if uses_bindless_buf {
+                self.spv.cap(CAP_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING);
+            }
+        }
+        if uses_bindless_tex {
+            let t_rt_img = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.types_globals,
+                OP_TYPE_RUNTIME_ARRAY,
+                &[t_rt_img, self.t_img2d],
+            );
+            let ptr_rt_img = self.ptr_type(SC_UNIFORM_CONSTANT, t_rt_img);
+            let var_id = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.types_globals,
+                OP_VARIABLE,
+                &[ptr_rt_img, var_id, SC_UNIFORM_CONSTANT],
+            );
+            self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[0]);
+            self.spv
+                .dec(var_id, DEC_BINDING, &[SPIRV_BINDING_BINDLESS_TEX_ARRAY]);
+            self.bindless_tex_var = Some(var_id);
+            iface_vars.push(var_id);
+        }
+        if uses_bindless_sampler {
+            let t_rt_smp = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.types_globals,
+                OP_TYPE_RUNTIME_ARRAY,
+                &[t_rt_smp, self.t_sampler],
+            );
+            let ptr_rt_smp = self.ptr_type(SC_UNIFORM_CONSTANT, t_rt_smp);
+            let var_id = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.types_globals,
+                OP_VARIABLE,
+                &[ptr_rt_smp, var_id, SC_UNIFORM_CONSTANT],
+            );
+            self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[0]);
+            self.spv
+                .dec(var_id, DEC_BINDING, &[SPIRV_BINDING_BINDLESS_SAMPLER_ARRAY]);
+            self.bindless_sampler_var = Some(var_id);
+            iface_vars.push(var_id);
+        }
+
+        // Structured/Raw SRVs, UAVs & bindless SSBO heap
+        if !srv_buf_slots.is_empty() || !uav_buf_slots.is_empty() || uses_bindless_buf {
             let t_rt_arr = self.spv.alloc();
             SpvEmitter::inst(
                 &mut self.spv.types_globals,
@@ -3389,6 +3644,26 @@ impl<'a> DxilSpirvCtx<'a> {
                     .dec(var_id, DEC_BINDING, &[spirv_binding_for_uav(slot)]);
                 self.uav_buf_vars
                     .insert(slot, (var_id, (stride / 4).max(1)));
+                iface_vars.push(var_id);
+            }
+            if uses_bindless_buf {
+                let t_rt_ssbo = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.types_globals,
+                    OP_TYPE_RUNTIME_ARRAY,
+                    &[t_rt_ssbo, t_ssbo],
+                );
+                let ptr_rt_ssbo = self.ptr_type(SC_STORAGE_BUFFER, t_rt_ssbo);
+                let var_id = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.types_globals,
+                    OP_VARIABLE,
+                    &[ptr_rt_ssbo, var_id, SC_STORAGE_BUFFER],
+                );
+                self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[0]);
+                self.spv
+                    .dec(var_id, DEC_BINDING, &[SPIRV_BINDING_BINDLESS_BUF_ARRAY]);
+                self.bindless_buf_var = Some(var_id);
                 iface_vars.push(var_id);
             }
         }
@@ -4328,6 +4603,127 @@ impl<'a> DxilSpirvCtx<'a> {
                     },
                 );
             }
+            IrInstruction::ExtractElt {
+                res_id,
+                ty,
+                vec,
+                idx,
+            } => {
+                let spv_ty = self.llvm_ty_to_spv(*ty);
+                let lane = self.resolve_const_u32(*idx, func_values).unwrap_or(0);
+                let out = match self.val_map.get(vec).cloned() {
+                    Some(DxilLoweredVal::Struct(elems)) => {
+                        if let Some(DxilLoweredVal::Scalar {
+                            spv_id,
+                            spv_ty: ety,
+                        }) = elems.get(lane as usize)
+                        {
+                            self.bitcast_to(spv_ty, *spv_id, *ety)
+                        } else {
+                            let cu = self.const_u32(0);
+                            self.bitcast_to(spv_ty, cu, self.t_u32)
+                        }
+                    }
+                    Some(DxilLoweredVal::Scalar {
+                        spv_id,
+                        spv_ty: vty,
+                    }) if vty == self.t_v2f32
+                        || vty == self.t_v3f32
+                        || vty == self.t_v4f32
+                        || vty == self.t_v3u32
+                        || vty == self.t_v4u32 =>
+                    {
+                        let comp_ty = if vty == self.t_v3u32 || vty == self.t_v4u32 {
+                            self.t_u32
+                        } else {
+                            self.t_f32
+                        };
+                        let max_lane = if vty == self.t_v2f32 {
+                            1
+                        } else if vty == self.t_v3f32 || vty == self.t_v3u32 {
+                            2
+                        } else {
+                            3
+                        };
+                        let ex = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.body,
+                            OP_COMPOSITE_EXTRACT,
+                            &[comp_ty, ex, spv_id, lane.min(max_lane)],
+                        );
+                        self.bitcast_to(spv_ty, ex, comp_ty)
+                    }
+                    _ => {
+                        let cu = self.const_u32(0);
+                        self.bitcast_to(spv_ty, cu, self.t_u32)
+                    }
+                };
+                self.val_map.insert(
+                    *res_id,
+                    DxilLoweredVal::Scalar {
+                        spv_id: out,
+                        spv_ty,
+                    },
+                );
+            }
+            IrInstruction::InsertElt {
+                res_id,
+                ty,
+                vec,
+                elt,
+                idx,
+            } => {
+                let spv_ty = self.llvm_ty_to_spv(*ty);
+                let len = match self.module.types.get(*ty) {
+                    Some(LlvmType::Vector { len, .. }) => (*len as usize).clamp(2, 4),
+                    _ => 4,
+                };
+                let elem_ty = if spv_ty == self.t_v3u32 || spv_ty == self.t_v4u32 {
+                    self.t_u32
+                } else {
+                    self.t_f32
+                };
+                let lane = self.resolve_const_u32(*idx, func_values).unwrap_or(0) as usize;
+                let (new_elt, _) = self.resolve_val_scalar(*elt, func_values, Some(elem_ty));
+                let mut lanes = Vec::with_capacity(len);
+                let existing = self.val_map.get(vec).cloned();
+                for i in 0..len {
+                    if i == lane {
+                        lanes.push(new_elt);
+                    } else if let Some(DxilLoweredVal::Scalar {
+                        spv_id,
+                        spv_ty: vty,
+                    }) = existing
+                    {
+                        if vty == spv_ty {
+                            let ex = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_COMPOSITE_EXTRACT,
+                                &[elem_ty, ex, spv_id, i as u32],
+                            );
+                            lanes.push(ex);
+                        } else {
+                            let cu = self.const_u32(0);
+                            lanes.push(self.bitcast_to(elem_ty, cu, self.t_u32));
+                        }
+                    } else {
+                        let cu = self.const_u32(0);
+                        lanes.push(self.bitcast_to(elem_ty, cu, self.t_u32));
+                    }
+                }
+                let out = self.spv.alloc();
+                let mut ops = vec![spv_ty, out];
+                ops.extend_from_slice(&lanes);
+                SpvEmitter::inst(&mut self.spv.body, OP_COMPOSITE_CONSTRUCT, &ops);
+                self.val_map.insert(
+                    *res_id,
+                    DxilLoweredVal::Scalar {
+                        spv_id: out,
+                        spv_ty,
+                    },
+                );
+            }
             IrInstruction::Load { res_id, ty, ptr } => {
                 let spv_ty = self.llvm_ty_to_spv(*ty);
                 if let Some(DxilLoweredVal::Ptr {
@@ -4374,6 +4770,104 @@ impl<'a> DxilSpirvCtx<'a> {
             _ => {}
         }
         Ok(())
+    }
+
+    fn load_image_handle(&mut self, handle_val: usize, func_values: &[LlvmValue]) -> Option<u32> {
+        match self.val_map.get(&handle_val).cloned() {
+            Some(DxilLoweredVal::Handle { reg, .. }) => {
+                let &t_var = self.tex_vars.get(&reg)?;
+                let img = self.spv.alloc();
+                SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_img2d, img, t_var]);
+                Some(img)
+            }
+            Some(DxilLoweredVal::BindlessHandle {
+                is_sampler_heap: false,
+                index_val_id,
+                non_uniform,
+            }) => {
+                let heap_var = self.bindless_tex_var?;
+                let (idx_u, _) =
+                    self.resolve_val_scalar(index_val_id, func_values, Some(self.t_u32));
+                let ptr_ty = self.ptr_type(SC_UNIFORM_CONSTANT, self.t_img2d);
+                let ptr = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_ACCESS_CHAIN,
+                    &[ptr_ty, ptr, heap_var, idx_u],
+                );
+                if non_uniform {
+                    self.spv.dec(ptr, DEC_NON_UNIFORM, &[]);
+                }
+                let img = self.spv.alloc();
+                SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_img2d, img, ptr]);
+                Some(img)
+            }
+            _ => None,
+        }
+    }
+
+    fn load_sampler_handle(&mut self, handle_val: usize, func_values: &[LlvmValue]) -> Option<u32> {
+        match self.val_map.get(&handle_val).cloned() {
+            Some(DxilLoweredVal::Handle { reg, .. }) => {
+                let &s_var = self.sampler_vars.get(&reg)?;
+                let smp = self.spv.alloc();
+                SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_sampler, smp, s_var]);
+                Some(smp)
+            }
+            Some(DxilLoweredVal::BindlessHandle {
+                is_sampler_heap: true,
+                index_val_id,
+                non_uniform,
+            }) => {
+                let heap_var = self.bindless_sampler_var?;
+                let (idx_u, _) =
+                    self.resolve_val_scalar(index_val_id, func_values, Some(self.t_u32));
+                let ptr_ty = self.ptr_type(SC_UNIFORM_CONSTANT, self.t_sampler);
+                let ptr = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_ACCESS_CHAIN,
+                    &[ptr_ty, ptr, heap_var, idx_u],
+                );
+                if non_uniform {
+                    self.spv.dec(ptr, DEC_NON_UNIFORM, &[]);
+                }
+                let smp = self.spv.alloc();
+                SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_sampler, smp, ptr]);
+                Some(smp)
+            }
+            _ => None,
+        }
+    }
+
+    fn buffer_base_word_idx(&mut self, is_raw: bool, stride_words: u32, idx: u32, off: u32) -> u32 {
+        let c2 = self.const_u32(2);
+        if is_raw {
+            let w = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.body,
+                OP_SHIFT_RIGHT_LOGICAL,
+                &[self.t_u32, w, idx, c2],
+            );
+            w
+        } else {
+            let stride_c = self.const_u32(stride_words.max(1));
+            let mul = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.body,
+                OP_I_MUL,
+                &[self.t_u32, mul, idx, stride_c],
+            );
+            let off_w = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.body,
+                OP_SHIFT_RIGHT_LOGICAL,
+                &[self.t_u32, off_w, off, c2],
+            );
+            let sum = self.spv.alloc();
+            SpvEmitter::inst(&mut self.spv.body, OP_I_ADD, &[self.t_u32, sum, mul, off_w]);
+            sum
+        }
     }
 
     fn emit_dxil_call(
@@ -4431,6 +4925,28 @@ impl<'a> DxilSpirvCtx<'a> {
                     if let Some(h) = args.get(1).and_then(|a| self.val_map.get(a)).cloned() {
                         self.val_map.insert(rid, h);
                     }
+                }
+            }
+            DXOP_CREATE_HANDLE_FROM_HEAP => {
+                if let Some(rid) = res_id {
+                    let index_val_id = args.get(1).copied().unwrap_or(0);
+                    let is_sampler_heap = args
+                        .get(2)
+                        .and_then(|&a| self.resolve_const_u32(a, func_values))
+                        .is_some_and(|v| v != 0);
+                    let non_uniform = args
+                        .get(3)
+                        .and_then(|&a| self.resolve_const_u32(a, func_values))
+                        .unwrap_or(1)
+                        != 0;
+                    self.val_map.insert(
+                        rid,
+                        DxilLoweredVal::BindlessHandle {
+                            is_sampler_heap,
+                            index_val_id,
+                            non_uniform,
+                        },
+                    );
                 }
             }
             DXOP_LOAD_INPUT => {
@@ -4958,14 +5474,8 @@ impl<'a> DxilSpirvCtx<'a> {
             DXOP_SAMPLE | DXOP_SAMPLE_BIAS | DXOP_SAMPLE_LEVEL | DXOP_SAMPLE_CMP
             | DXOP_SAMPLE_CMP_LZ => {
                 if let Some(rid) = res_id {
-                    let t_reg = match args.get(1).and_then(|a| self.val_map.get(a)) {
-                        Some(DxilLoweredVal::Handle { reg, .. }) => *reg,
-                        _ => 0,
-                    };
-                    let s_reg = match args.get(2).and_then(|a| self.val_map.get(a)) {
-                        Some(DxilLoweredVal::Handle { reg, .. }) => *reg,
-                        _ => 0,
-                    };
+                    let tex_arg = args.get(1).copied().unwrap_or(0);
+                    let smp_arg = args.get(2).copied().unwrap_or(0);
                     let (u, _) = self.resolve_val_scalar(
                         args.get(3).copied().unwrap_or(0),
                         func_values,
@@ -4984,18 +5494,11 @@ impl<'a> DxilSpirvCtx<'a> {
                     );
 
                     let mut comps = Vec::with_capacity(4);
-                    if let (Some(&t_var), Some(&s_var)) =
-                        (self.tex_vars.get(&t_reg), self.sampler_vars.get(&s_reg))
-                    {
-                        let img = self.spv.alloc();
-                        let smp = self.spv.alloc();
+                    if let (Some(img), Some(smp)) = (
+                        self.load_image_handle(tex_arg, func_values),
+                        self.load_sampler_handle(smp_arg, func_values),
+                    ) {
                         let si = self.spv.alloc();
-                        SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_img2d, img, t_var]);
-                        SpvEmitter::inst(
-                            &mut self.spv.body,
-                            OP_LOAD,
-                            &[self.t_sampler, smp, s_var],
-                        );
                         SpvEmitter::inst(
                             &mut self.spv.body,
                             OP_SAMPLED_IMAGE,
@@ -5154,10 +5657,7 @@ impl<'a> DxilSpirvCtx<'a> {
             }
             DXOP_BUFFER_LOAD | DXOP_RAW_BUFFER_LOAD => {
                 if let Some(rid) = res_id {
-                    let (cls, reg) = match args.get(1).and_then(|a| self.val_map.get(a)) {
-                        Some(DxilLoweredVal::Handle { class, reg }) => (*class, *reg),
-                        _ => (DxilResClass::Srv, 0),
-                    };
+                    let handle_val = args.get(1).copied().unwrap_or(0);
                     let elem_spv_ty = match self.module.types.get(ret_ty) {
                         Some(LlvmType::Struct { fields, .. }) => fields
                             .first()
@@ -5174,47 +5674,40 @@ impl<'a> DxilSpirvCtx<'a> {
                         func_values,
                         Some(self.t_u32),
                     );
-                    let var_info = if cls == DxilResClass::Uav {
-                        self.uav_buf_vars.get(&reg).copied()
-                    } else {
-                        self.srv_buf_vars.get(&reg).copied()
+                    let target = match self.val_map.get(&handle_val).cloned() {
+                        Some(DxilLoweredVal::BindlessHandle {
+                            is_sampler_heap: false,
+                            index_val_id,
+                            non_uniform,
+                        }) => self
+                            .bindless_buf_var
+                            .map(|bv| (bv, 1u32, Some((index_val_id, non_uniform)))),
+                        Some(DxilLoweredVal::Handle { class, reg }) => {
+                            let info = if class == DxilResClass::Uav {
+                                self.uav_buf_vars.get(&reg).copied()
+                            } else {
+                                self.srv_buf_vars.get(&reg).copied()
+                            };
+                            info.map(|(v, sw)| (v, sw, None))
+                        }
+                        _ => None,
                     };
                     let mut comps = Vec::with_capacity(4);
-                    if let Some((buf_var, stride_words)) = var_info {
+                    if let Some((buf_var, stride_words, bindless_idx)) = target {
                         let ptr_u32 = self.ptr_type(SC_STORAGE_BUFFER, self.t_u32);
                         let c0 = self.const_u32(0);
-                        let base_word = if opcode == DXOP_RAW_BUFFER_LOAD {
-                            let c2 = self.const_u32(2);
-                            let w = self.spv.alloc();
-                            SpvEmitter::inst(
-                                &mut self.spv.body,
-                                OP_SHIFT_RIGHT_LOGICAL,
-                                &[self.t_u32, w, idx, c2],
-                            );
-                            w
-                        } else {
-                            let stride_c = self.const_u32(stride_words.max(1));
-                            let mul = self.spv.alloc();
-                            SpvEmitter::inst(
-                                &mut self.spv.body,
-                                OP_I_MUL,
-                                &[self.t_u32, mul, idx, stride_c],
-                            );
-                            let c2 = self.const_u32(2);
-                            let off_w = self.spv.alloc();
-                            SpvEmitter::inst(
-                                &mut self.spv.body,
-                                OP_SHIFT_RIGHT_LOGICAL,
-                                &[self.t_u32, off_w, off, c2],
-                            );
-                            let sum = self.spv.alloc();
-                            SpvEmitter::inst(
-                                &mut self.spv.body,
-                                OP_I_ADD,
-                                &[self.t_u32, sum, mul, off_w],
-                            );
-                            sum
-                        };
+                        let base_word = self.buffer_base_word_idx(
+                            opcode == DXOP_RAW_BUFFER_LOAD,
+                            stride_words,
+                            idx,
+                            off,
+                        );
+                        let heap_idx = bindless_idx.map(|(id, nu)| {
+                            (
+                                self.resolve_val_scalar(id, func_values, Some(self.t_u32)).0,
+                                nu,
+                            )
+                        });
                         for c in 0..4u32 {
                             let cc = self.const_u32(c);
                             let word_idx = self.spv.alloc();
@@ -5224,11 +5717,22 @@ impl<'a> DxilSpirvCtx<'a> {
                                 &[self.t_u32, word_idx, base_word, cc],
                             );
                             let ptr = self.spv.alloc();
-                            SpvEmitter::inst(
-                                &mut self.spv.body,
-                                OP_ACCESS_CHAIN,
-                                &[ptr_u32, ptr, buf_var, c0, word_idx],
-                            );
+                            if let Some((h_u, non_uniform)) = heap_idx {
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_ACCESS_CHAIN,
+                                    &[ptr_u32, ptr, buf_var, h_u, c0, word_idx],
+                                );
+                                if non_uniform {
+                                    self.spv.dec(ptr, DEC_NON_UNIFORM, &[]);
+                                }
+                            } else {
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_ACCESS_CHAIN,
+                                    &[ptr_u32, ptr, buf_var, c0, word_idx],
+                                );
+                            }
                             let raw_u = self.spv.alloc();
                             SpvEmitter::inst(
                                 &mut self.spv.body,
@@ -5256,11 +5760,23 @@ impl<'a> DxilSpirvCtx<'a> {
                 }
             }
             DXOP_BUFFER_STORE | DXOP_RAW_BUFFER_STORE => {
-                let reg = match args.get(1).and_then(|a| self.val_map.get(a)) {
-                    Some(DxilLoweredVal::Handle { reg, .. }) => *reg,
-                    _ => 0,
+                let handle_val = args.get(1).copied().unwrap_or(0);
+                let target = match self.val_map.get(&handle_val).cloned() {
+                    Some(DxilLoweredVal::BindlessHandle {
+                        is_sampler_heap: false,
+                        index_val_id,
+                        non_uniform,
+                    }) => self
+                        .bindless_buf_var
+                        .map(|bv| (bv, 1u32, Some((index_val_id, non_uniform)))),
+                    Some(DxilLoweredVal::Handle { reg, .. }) => self
+                        .uav_buf_vars
+                        .get(&reg)
+                        .copied()
+                        .map(|(v, sw)| (v, sw, None)),
+                    _ => None,
                 };
-                if let Some((buf_var, stride_words)) = self.uav_buf_vars.get(&reg).copied() {
+                if let Some((buf_var, stride_words, bindless_idx)) = target {
                     let (idx, _) = self.resolve_val_scalar(
                         args.get(2).copied().unwrap_or(0),
                         func_values,
@@ -5277,38 +5793,18 @@ impl<'a> DxilSpirvCtx<'a> {
                         .unwrap_or(0xF);
                     let ptr_u32 = self.ptr_type(SC_STORAGE_BUFFER, self.t_u32);
                     let c0 = self.const_u32(0);
-                    let base_word = if opcode == DXOP_RAW_BUFFER_STORE {
-                        let c2 = self.const_u32(2);
-                        let w = self.spv.alloc();
-                        SpvEmitter::inst(
-                            &mut self.spv.body,
-                            OP_SHIFT_RIGHT_LOGICAL,
-                            &[self.t_u32, w, idx, c2],
-                        );
-                        w
-                    } else {
-                        let stride_c = self.const_u32(stride_words.max(1));
-                        let mul = self.spv.alloc();
-                        SpvEmitter::inst(
-                            &mut self.spv.body,
-                            OP_I_MUL,
-                            &[self.t_u32, mul, idx, stride_c],
-                        );
-                        let c2 = self.const_u32(2);
-                        let off_w = self.spv.alloc();
-                        SpvEmitter::inst(
-                            &mut self.spv.body,
-                            OP_SHIFT_RIGHT_LOGICAL,
-                            &[self.t_u32, off_w, off, c2],
-                        );
-                        let sum = self.spv.alloc();
-                        SpvEmitter::inst(
-                            &mut self.spv.body,
-                            OP_I_ADD,
-                            &[self.t_u32, sum, mul, off_w],
-                        );
-                        sum
-                    };
+                    let base_word = self.buffer_base_word_idx(
+                        opcode == DXOP_RAW_BUFFER_STORE,
+                        stride_words,
+                        idx,
+                        off,
+                    );
+                    let heap_idx = bindless_idx.map(|(id, nu)| {
+                        (
+                            self.resolve_val_scalar(id, func_values, Some(self.t_u32)).0,
+                            nu,
+                        )
+                    });
                     for c in 0..4u32 {
                         if (mask & (1 << c)) == 0 {
                             continue;
@@ -5326,14 +5822,124 @@ impl<'a> DxilSpirvCtx<'a> {
                             &[self.t_u32, word_idx, base_word, cc],
                         );
                         let ptr = self.spv.alloc();
-                        SpvEmitter::inst(
-                            &mut self.spv.body,
-                            OP_ACCESS_CHAIN,
-                            &[ptr_u32, ptr, buf_var, c0, word_idx],
-                        );
+                        if let Some((h_u, non_uniform)) = heap_idx {
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_ACCESS_CHAIN,
+                                &[ptr_u32, ptr, buf_var, h_u, c0, word_idx],
+                            );
+                            if non_uniform {
+                                self.spv.dec(ptr, DEC_NON_UNIFORM, &[]);
+                            }
+                        } else {
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_ACCESS_CHAIN,
+                                &[ptr_u32, ptr, buf_var, c0, word_idx],
+                            );
+                        }
                         SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[ptr, val_u]);
                     }
                     self.body_ops += 1;
+                }
+            }
+            DXOP_WAVE_ACTIVE_BALLOT => {
+                if let Some(rid) = res_id {
+                    self.spv.cap(CAP_GROUP_NON_UNIFORM);
+                    self.spv.cap(CAP_GROUP_NON_UNIFORM_BALLOT);
+                    let (cond, _) = self.resolve_val_scalar(
+                        args.get(1).copied().unwrap_or(0),
+                        func_values,
+                        Some(self.t_bool),
+                    );
+                    let scope = self.const_u32(SCOPE_SUBGROUP);
+                    let ballot = self.spv.alloc();
+                    SpvEmitter::inst(
+                        &mut self.spv.body,
+                        OP_GROUP_NON_UNIFORM_BALLOT,
+                        &[self.t_v4u32, ballot, scope, cond],
+                    );
+                    self.body_ops += 1;
+                    self.val_map.insert(
+                        rid,
+                        DxilLoweredVal::Scalar {
+                            spv_id: ballot,
+                            spv_ty: self.t_v4u32,
+                        },
+                    );
+                }
+            }
+            DXOP_WAVE_READ_LANE_AT => {
+                if let Some(rid) = res_id {
+                    self.spv.cap(CAP_GROUP_NON_UNIFORM);
+                    self.spv.cap(CAP_GROUP_NON_UNIFORM_SHUFFLE);
+                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let (expr, _) = self.resolve_val_scalar(
+                        args.get(1).copied().unwrap_or(0),
+                        func_values,
+                        Some(spv_ty),
+                    );
+                    let (lane, _) = self.resolve_val_scalar(
+                        args.get(2).copied().unwrap_or(0),
+                        func_values,
+                        Some(self.t_u32),
+                    );
+                    let scope = self.const_u32(SCOPE_SUBGROUP);
+                    let out = self.spv.alloc();
+                    SpvEmitter::inst(
+                        &mut self.spv.body,
+                        OP_GROUP_NON_UNIFORM_SHUFFLE,
+                        &[spv_ty, out, scope, expr, lane],
+                    );
+                    self.body_ops += 1;
+                    self.val_map.insert(
+                        rid,
+                        DxilLoweredVal::Scalar {
+                            spv_id: out,
+                            spv_ty,
+                        },
+                    );
+                }
+            }
+            DXOP_WAVE_PREFIX_OP => {
+                if let Some(rid) = res_id {
+                    self.spv.cap(CAP_GROUP_NON_UNIFORM);
+                    self.spv.cap(CAP_GROUP_NON_UNIFORM_ARITHMETIC);
+                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let (expr, _) = self.resolve_val_scalar(
+                        args.get(1).copied().unwrap_or(0),
+                        func_values,
+                        Some(spv_ty),
+                    );
+                    let op_kind = args
+                        .get(2)
+                        .and_then(|&a| self.resolve_const_u32(a, func_values))
+                        .unwrap_or(0);
+                    let is_float = matches!(
+                        spv_ty,
+                        t if t == self.t_f32 || t == self.t_v2f32 || t == self.t_v3f32 || t == self.t_v4f32
+                    );
+                    let spv_op = match (op_kind, is_float) {
+                        (1, true) => OP_GROUP_NON_UNIFORM_F_MUL,
+                        (1, false) => OP_GROUP_NON_UNIFORM_I_MUL,
+                        (_, true) => OP_GROUP_NON_UNIFORM_F_ADD,
+                        (_, false) => OP_GROUP_NON_UNIFORM_I_ADD,
+                    };
+                    let scope = self.const_u32(SCOPE_SUBGROUP);
+                    let out = self.spv.alloc();
+                    SpvEmitter::inst(
+                        &mut self.spv.body,
+                        spv_op,
+                        &[spv_ty, out, scope, GROUP_OP_EXCLUSIVE_SCAN, expr],
+                    );
+                    self.body_ops += 1;
+                    self.val_map.insert(
+                        rid,
+                        DxilLoweredVal::Scalar {
+                            spv_id: out,
+                            spv_ty,
+                        },
+                    );
                 }
             }
             DXOP_BARRIER => {
@@ -5372,8 +5978,12 @@ fn infer_dxop_from_name(name: &str) -> u32 {
         DXOP_LOAD_INPUT
     } else if name.starts_with("dx.op.storeOutput") {
         DXOP_STORE_OUTPUT
+    } else if name.starts_with("dx.op.createHandleFromHeap") {
+        DXOP_CREATE_HANDLE_FROM_HEAP
     } else if name.starts_with("dx.op.createHandleFromBinding") {
         DXOP_CREATE_HANDLE_FROM_BINDING
+    } else if name.starts_with("dx.op.annotateHandle") {
+        DXOP_ANNOTATE_HANDLE
     } else if name.starts_with("dx.op.createHandle") {
         DXOP_CREATE_HANDLE
     } else if name.starts_with("dx.op.cbufferLoadLegacy") {
@@ -5404,6 +6014,12 @@ fn infer_dxop_from_name(name: &str) -> u32 {
         DXOP_GROUP_ID
     } else if name.starts_with("dx.op.flattenedThreadIdInGroup") {
         DXOP_FLATTENED_THREAD_ID_IN_GROUP
+    } else if name.starts_with("dx.op.waveActiveBallot") {
+        DXOP_WAVE_ACTIVE_BALLOT
+    } else if name.starts_with("dx.op.waveReadLaneAt") {
+        DXOP_WAVE_READ_LANE_AT
+    } else if name.starts_with("dx.op.wavePrefixOp") {
+        DXOP_WAVE_PREFIX_OP
     } else if name.starts_with("dx.op.bufferLoad") {
         DXOP_BUFFER_LOAD
     } else if name.starts_with("dx.op.bufferStore") {
@@ -5430,6 +6046,79 @@ pub struct LoweredDxilShader {
     pub lowered_ops: usize,
     pub decoded_instructions: usize,
     pub spirv: SpirvCompileResult,
+}
+
+/// Compiles either a `DXBC`-wrapped `DXIL` container or raw LLVM 3.7 bitcode (`BC\xc0\xde`)
+/// into validated SPIR-V 1.5, routing through [`LocalShaderCache`] when provided.
+pub fn compile_dxil_to_spirv(
+    bytes: &[u8],
+    shader_name: &str,
+    wave_target: WaveTarget,
+    cache: Option<&crate::cache::LocalShaderCache>,
+    device_ids: (u32, u32, u32),
+    recorder: Option<&FlightRecorder>,
+) -> Result<
+    (
+        crate::dxbc::CompiledDxbcShader,
+        Option<crate::cache::CachedShaderArtifact>,
+    ),
+    AlError,
+> {
+    if bytes.starts_with(b"DXBC") {
+        let container = crate::dxbc::parse_dxbc_container(bytes)?;
+        if container.dxil_info.is_none() {
+            return Err(AlError::parse(
+                "shader::dxil",
+                "DXBC container supplied to compile_dxil_to_spirv has no DXIL chunk",
+            ));
+        }
+        return crate::dxbc::compile_dxbc_container_with_cache(
+            &container,
+            bytes,
+            shader_name,
+            wave_target,
+            cache,
+            device_ids,
+            recorder,
+        );
+    }
+
+    let magic = bytes
+        .get(0..4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    if magic != Some(DXIL_LLVM_BITCODE_MAGIC) {
+        return Err(AlError::parse(
+            "shader::dxil",
+            "expected DXBC container with DXIL chunk or raw LLVM bitcode (BC\\xc0\\xde)",
+        ));
+    }
+
+    let parsed = parse_dxil_module(bytes, None, &[], &[])?;
+    let prog_stage = match parsed.stage {
+        ShaderStage::Vertex => DxbcProgramStage::Vertex,
+        ShaderStage::Fragment => DxbcProgramStage::Pixel,
+        ShaderStage::Compute => DxbcProgramStage::Compute,
+        other => {
+            return Err(AlError::new(
+                ErrorKind::Unsupported,
+                "shader::dxil",
+                format!("unsupported DXIL stage `{other:?}`"),
+            ));
+        }
+    };
+    let dxil_chunk =
+        wrap_bitcode_as_dxil_chunk(prog_stage, parsed.sm_major, parsed.sm_minor, bytes);
+    let synthetic_dxbc = crate::dxbc::build_dxbc_container(&[(b"DXIL", &dxil_chunk)]);
+    let container = crate::dxbc::parse_dxbc_container(&synthetic_dxbc)?;
+    crate::dxbc::compile_dxbc_container_with_cache(
+        &container,
+        bytes,
+        shader_name,
+        wave_target,
+        cache,
+        device_ids,
+        recorder,
+    )
 }
 
 /// Parses and lowers a `DXIL` chunk inside `container` into validated SPIR-V 1.5 words.
@@ -6986,5 +7675,424 @@ mod tests {
             idx += wc.max(1);
         }
         assert!(saw_fmul && saw_fadd && saw_udiv && saw_fabs && saw_sin && saw_sqrt);
+    }
+
+    #[test]
+    fn dxil_sm66_bindless_descriptor_heap_and_compile_dxil_to_spirv_roundtrip() {
+        // SM 6.6 Pixel Shader reading ResourceDescriptorHeap[idx] texture + buffer and SamplerDescriptorHeap[0].
+        let mut w = BitcodeWriter::new();
+        let bi = w.enter_subblock(2, BLOCKINFO_BLOCK_ID, 3);
+        w.write_unabbrev(3, BLOCKINFO_CODE_SETBID, &[u64::from(METADATA_BLOCK_ID)]);
+        w.write_abbrev_string_def(3, u64::from(METADATA_STRING));
+        w.end_subblock(3, bi);
+        let mb = w.enter_subblock(2, MODULE_BLOCK_ID, 4);
+        w.write_unabbrev(4, MODULE_CODE_VERSION, &[1]);
+        let tb = w.enter_subblock(4, TYPE_BLOCK_ID_NEW, 4);
+        w.write_unabbrev(4, TYPE_CODE_NUMENTRY, &[12]);
+        w.write_unabbrev(4, TYPE_CODE_VOID, &[]); // 0
+        w.write_unabbrev(4, TYPE_CODE_FLOAT, &[]); // 1
+        w.write_unabbrev(4, TYPE_CODE_INTEGER, &[32]); // 2: i32
+        w.write_unabbrev(4, TYPE_CODE_INTEGER, &[1]); // 3: i1
+        w.write_unabbrev(4, TYPE_CODE_INTEGER, &[8]); // 4: i8
+        write_str_rec(&mut w, 4, TYPE_CODE_STRUCT_NAME, "dx.types.Handle");
+        w.write_unabbrev(4, TYPE_CODE_STRUCT_NAMED, &[0, 2]); // 5
+        write_str_rec(&mut w, 4, TYPE_CODE_STRUCT_NAME, "dx.types.ResRet.f32");
+        w.write_unabbrev(4, TYPE_CODE_STRUCT_NAMED, &[0, 1, 1, 1, 1, 2]); // 6
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0]); // 7
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0, 2, 2, 2, 4, 1]); // 8: storeOutput
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 5, 2, 2, 3, 3]); // 9: createHandleFromHeap
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 6, 2, 5, 5, 1, 1]); // 10: sample
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 6, 2, 5, 2, 2]); // 11: rawBufferLoad
+        w.end_subblock(4, tb);
+
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[7, 0, 0, 0]); // 0 main
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[8, 0, 1, 0]); // 1 storeOutput
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[9, 0, 1, 0]); // 2 createHandleFromHeap
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[10, 0, 1, 0]); // 3 sample
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[11, 0, 1, 0]); // 4 rawBufferLoad
+
+        let mcb = w.enter_subblock(4, CONSTANTS_BLOCK_ID, 4);
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[2]);
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(6)]); // 5: i32 6
+        w.end_subblock(4, mcb);
+
+        let st = w.enter_subblock(4, VALUE_SYMTAB_BLOCK_ID, 4);
+        for (vid, name) in [
+            (0usize, "main"),
+            (1, "dx.op.storeOutput.f32"),
+            (2, "dx.op.createHandleFromHeap"),
+            (3, "dx.op.sample.f32"),
+            (4, "dx.op.rawBufferLoad.f32"),
+        ] {
+            let mut ops = vec![vid as u64];
+            ops.extend(name.as_bytes().iter().map(|&b| u64::from(b)));
+            w.write_unabbrev(4, VST_CODE_ENTRY, &ops);
+        }
+        w.end_subblock(4, st);
+
+        let mdb = w.enter_subblock(4, METADATA_BLOCK_ID, 4);
+        write_str_rec(&mut w, 4, METADATA_STRING, "ps"); // 0
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 5]); // 1: i32 6
+        w.write_unabbrev(4, METADATA_NODE, &[1, 2, 2]); // 2: {"ps", 6, 6}
+        write_str_rec(&mut w, 4, METADATA_NAME, "dx.shaderModel");
+        w.write_unabbrev(4, METADATA_NAMED_NODE, &[2]);
+        w.write_unabbrev(4, METADATA_NODE, &[0, 0, 0, 0]); // 3
+        write_str_rec(&mut w, 4, METADATA_NAME, "dx.entryPoints");
+        w.write_unabbrev(4, METADATA_NAMED_NODE, &[3]);
+        w.end_subblock(4, mdb);
+
+        let fb = w.enter_subblock(4, FUNCTION_BLOCK_ID, 4);
+        w.write_unabbrev(4, FUNC_CODE_DECLAREBLOCKS, &[1]);
+        let fcb = w.enter_subblock(4, CONSTANTS_BLOCK_ID, 4);
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[2]);
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(218)]); // 6: CREATE_HANDLE_FROM_HEAP
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(2)]); // 7: tex heap idx 2
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(3)]); // 8: buf heap idx 3
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(0)]); // 9: i32 0
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(60)]); // 10: SAMPLE
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(139)]); // 11: RAW_BUFFER_LOAD
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(5)]); // 12: STORE_OUTPUT
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[3]);
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(0)]); // 13: i1 0
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(1)]); // 14: i1 1
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[1]);
+        w.write_unabbrev(4, CST_CODE_FLOAT, &[u64::from(0.5f32.to_bits())]); // 15: f32 0.5
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[4]);
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(0)]); // 16: i8 0
+        w.end_subblock(4, fcb);
+
+        let rel = |cur: usize, target: usize| -> u64 { (cur - target) as u64 };
+        // Inst 17: h_tex = call createHandleFromHeap(218, idx=2, sampler=0, nonUniform=1)
+        let c = 17usize;
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[
+                0,
+                0,
+                rel(c, 2),
+                rel(c, 6),
+                rel(c, 7),
+                rel(c, 13),
+                rel(c, 14),
+            ],
+        );
+        // Inst 18: h_smp = call createHandleFromHeap(218, idx=0, sampler=1, nonUniform=1)
+        let c = 18usize;
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[
+                0,
+                0,
+                rel(c, 2),
+                rel(c, 6),
+                rel(c, 9),
+                rel(c, 14),
+                rel(c, 14),
+            ],
+        );
+        // Inst 19: h_buf = call createHandleFromHeap(218, idx=3, sampler=0, nonUniform=1)
+        let c = 19usize;
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[
+                0,
+                0,
+                rel(c, 2),
+                rel(c, 6),
+                rel(c, 8),
+                rel(c, 13),
+                rel(c, 14),
+            ],
+        );
+        // Inst 20: smp_ret = call sample(60, h_tex, h_smp, 0.5, 0.5)
+        let c = 20usize;
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[
+                0,
+                0,
+                rel(c, 3),
+                rel(c, 10),
+                rel(c, 17),
+                rel(c, 18),
+                rel(c, 15),
+                rel(c, 15),
+            ],
+        );
+        // Inst 21: buf_ret = call rawBufferLoad(139, h_buf, 0, 0)
+        let c = 21usize;
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[
+                0,
+                0,
+                rel(c, 4),
+                rel(c, 11),
+                rel(c, 19),
+                rel(c, 9),
+                rel(c, 9),
+            ],
+        );
+        // Inst 22: extractval smp_ret, 0
+        w.write_unabbrev(4, FUNC_CODE_INST_EXTRACTVAL, &[rel(22, 20), 0]);
+        // Inst 23: extractval buf_ret, 0
+        w.write_unabbrev(4, FUNC_CODE_INST_EXTRACTVAL, &[rel(23, 21), 0]);
+        // Inst 24: fadd r22, r23
+        w.write_unabbrev(4, FUNC_CODE_INST_BINOP, &[rel(24, 22), rel(24, 23), 1]);
+        // Inst 25: storeOutput(5, sig=0, row=0, col=0, val=24)
+        let c = 25usize;
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[
+                0,
+                0,
+                rel(c, 1),
+                rel(c, 12),
+                rel(c, 9),
+                rel(c, 9),
+                rel(c, 16),
+                rel(c, 24),
+            ],
+        );
+        w.write_unabbrev(4, FUNC_CODE_INST_RET, &[]);
+        w.end_subblock(4, fb);
+        w.end_subblock(2, mb);
+        let raw_bitcode = w.finish();
+
+        // Test raw bitcode auto-wrapping path in compile_dxil_to_spirv
+        let (compiled_raw, _) = compile_dxil_to_spirv(
+            &raw_bitcode,
+            "sm66_bindless_ps_raw",
+            WaveTarget::Wave32,
+            None,
+            (0x10DE, 0x2803, 1),
+            None,
+        )
+        .expect("compile raw SM6.6 bindless DXIL bitcode");
+        assert!(compiled_raw.has_dxil);
+        assert!(compiled_raw.spirv.validation.uses_bindless_descriptors);
+        assert!(compiled_raw.bindings.iter().any(|b| {
+            b.kind == DxbcBindingKind::BindlessTextureArray
+                && b.spirv_binding == SPIRV_BINDING_BINDLESS_TEX_ARRAY
+        }));
+        assert!(compiled_raw.bindings.iter().any(|b| {
+            b.kind == DxbcBindingKind::BindlessStorageBufferArray
+                && b.spirv_binding == SPIRV_BINDING_BINDLESS_BUF_ARRAY
+        }));
+        assert!(compiled_raw.bindings.iter().any(|b| {
+            b.kind == DxbcBindingKind::BindlessSamplerArray
+                && b.spirv_binding == SPIRV_BINDING_BINDLESS_SAMPLER_ARRAY
+        }));
+
+        // Also test DXBC-wrapped DXIL container path through compile_dxil_to_spirv
+        let dxil_chunk = wrap_bitcode_as_dxil_chunk(DxbcProgramStage::Pixel, 6, 6, &raw_bitcode);
+        let dxbc = crate::dxbc::build_dxbc_container(&[(b"DXIL", &dxil_chunk)]);
+        let (compiled_dxbc, _) = compile_dxil_to_spirv(
+            &dxbc,
+            "sm66_bindless_ps_dxbc",
+            WaveTarget::Wave32,
+            None,
+            (0x10DE, 0x2803, 1),
+            None,
+        )
+        .expect("compile DXBC-wrapped SM6.6 bindless DXIL");
+        assert_eq!(compiled_raw.spirv.words, compiled_dxbc.spirv.words);
+    }
+
+    #[test]
+    fn dxil_wave_intrinsics_read_lane_ballot_and_prefix_sum_emit_valid_spirv() {
+        // Compute Shader (SM 6.0) invoking waveActiveBallot, waveReadLaneAt, wavePrefixOp (sum).
+        let mut w = BitcodeWriter::new();
+        let bi = w.enter_subblock(2, BLOCKINFO_BLOCK_ID, 3);
+        w.write_unabbrev(3, BLOCKINFO_CODE_SETBID, &[u64::from(METADATA_BLOCK_ID)]);
+        w.write_abbrev_string_def(3, u64::from(METADATA_STRING));
+        w.end_subblock(3, bi);
+
+        let mb = w.enter_subblock(2, MODULE_BLOCK_ID, 4);
+        w.write_unabbrev(4, MODULE_CODE_VERSION, &[1]);
+
+        let tb = w.enter_subblock(4, TYPE_BLOCK_ID_NEW, 4);
+        w.write_unabbrev(4, TYPE_CODE_NUMENTRY, &[12]);
+        w.write_unabbrev(4, TYPE_CODE_VOID, &[]); // 0
+        w.write_unabbrev(4, TYPE_CODE_INTEGER, &[32]); // 1: i32
+        w.write_unabbrev(4, TYPE_CODE_INTEGER, &[1]); // 2: i1
+        w.write_unabbrev(4, TYPE_CODE_INTEGER, &[8]); // 3: i8
+        w.write_unabbrev(4, TYPE_CODE_VECTOR, &[4, 1]); // 4: <4 x i32>
+        write_str_rec(&mut w, 4, TYPE_CODE_STRUCT_NAME, "dx.types.Handle");
+        w.write_unabbrev(4, TYPE_CODE_STRUCT_NAMED, &[0, 1]); // 5
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0]); // 6: void()
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 4, 1, 2]); // 7: <4 x i32>(i32, i1) ballot
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 1, 1, 1, 1]); // 8: i32(i32, i32, i32) readLaneAt
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 1, 1, 1, 3, 2]); // 9: i32(i32, i32, i8, i1) prefixOp
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 5, 1, 3, 1, 1, 2]); // 10: createHandle
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0, 1, 5, 1, 1, 1, 1, 1, 1, 3]); // 11: rawBufferStore
+        w.end_subblock(4, tb);
+
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[6, 0, 0, 0]); // 0 cs_main
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[7, 0, 1, 0]); // 1 waveActiveBallot
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[8, 0, 1, 0]); // 2 waveReadLaneAt
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[9, 0, 1, 0]); // 3 wavePrefixOp
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[10, 0, 1, 0]); // 4 createHandle
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[11, 0, 1, 0]); // 5 rawBufferStore
+
+        let mcb = w.enter_subblock(4, CONSTANTS_BLOCK_ID, 4);
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[1]);
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(6)]); // 6: i32 6
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(32)]); // 7: i32 32
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(1)]); // 8: i32 1
+        w.end_subblock(4, mcb);
+
+        let st = w.enter_subblock(4, VALUE_SYMTAB_BLOCK_ID, 4);
+        for (vid, name) in [
+            (0usize, "cs_main"),
+            (1, "dx.op.waveActiveBallot"),
+            (2, "dx.op.waveReadLaneAt.i32"),
+            (3, "dx.op.wavePrefixOp.i32"),
+            (4, "dx.op.createHandle"),
+            (5, "dx.op.rawBufferStore.i32"),
+        ] {
+            let mut ops = vec![vid as u64];
+            ops.extend(name.as_bytes().iter().map(|&b| u64::from(b)));
+            w.write_unabbrev(4, VST_CODE_ENTRY, &ops);
+        }
+        w.end_subblock(4, st);
+
+        let mdb = w.enter_subblock(4, METADATA_BLOCK_ID, 4);
+        write_str_rec(&mut w, 4, METADATA_STRING, "cs"); // 0
+        w.write_unabbrev(4, METADATA_VALUE, &[1, 6]); // 1: i32 6
+        w.write_unabbrev(4, METADATA_VALUE, &[1, 8]); // 2: i32 1
+        w.write_unabbrev(4, METADATA_VALUE, &[1, 7]); // 3: i32 32
+        w.write_unabbrev(4, METADATA_NODE, &[1, 2, 2]); // 4: {"cs", 6, 1}
+        write_str_rec(&mut w, 4, METADATA_NAME, "dx.shaderModel");
+        w.write_unabbrev(4, METADATA_NAMED_NODE, &[4]);
+        w.write_unabbrev(4, METADATA_NODE, &[4, 2, 2]); // 5: numthreads(32, 1, 1)
+        w.write_unabbrev(4, METADATA_NODE, &[0, 0, 0, 0, 6]); // 6: entry tuple + tag? keep simple:
+        let _ = 5;
+        w.write_unabbrev(4, METADATA_NODE, &[0, 0, 0, 0]); // 7
+        write_str_rec(&mut w, 4, METADATA_NAME, "dx.entryPoints");
+        w.write_unabbrev(4, METADATA_NAMED_NODE, &[7]);
+        w.end_subblock(4, mdb);
+
+        let fb = w.enter_subblock(4, FUNCTION_BLOCK_ID, 4);
+        w.write_unabbrev(4, FUNC_CODE_DECLAREBLOCKS, &[1]);
+        let fcb = w.enter_subblock(4, CONSTANTS_BLOCK_ID, 4);
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[1]);
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(57)]); // 9: CREATE_HANDLE
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(116)]); // 10: WAVE_ACTIVE_BALLOT
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(117)]); // 11: WAVE_READ_LANE_AT
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(121)]); // 12: WAVE_PREFIX_OP
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(140)]); // 13: RAW_BUFFER_STORE
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(0)]); // 14: i32 0
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(4)]); // 15: i32 4 (lane)
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[2]);
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(1)]); // 16: i1 1
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(0)]); // 17: i1 0
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[3]);
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(1)]); // 18: i8 1 (UAV class)
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(0)]); // 19: i8 0 (sum)
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(1)]); // 20: i8 1 (mask)
+        w.end_subblock(4, fcb);
+
+        let rel = |cur: usize, target: usize| -> u64 { (cur - target) as u64 };
+        // Inst 21: uav = createHandle(57, UAV=1, range=0, reg=0, nonUniform=0)
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[
+                0,
+                0,
+                rel(21, 4),
+                rel(21, 9),
+                rel(21, 18),
+                rel(21, 14),
+                rel(21, 14),
+                rel(21, 17),
+            ],
+        );
+        // Inst 22: ballot = waveActiveBallot(116, true)
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[0, 0, rel(22, 1), rel(22, 10), rel(22, 16)],
+        );
+        // Inst 23: lane0 = extractelement ballot, 0
+        w.write_unabbrev(4, FUNC_CODE_INST_EXTRACTELT, &[rel(23, 22), rel(23, 14)]);
+        // Inst 24: read = waveReadLaneAt(117, lane0, lane=4)
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[0, 0, rel(24, 2), rel(24, 11), rel(24, 23), rel(24, 15)],
+        );
+        // Inst 25: prefix = wavePrefixOp(121, read, opKind=0, isSigned=0)
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[
+                0,
+                0,
+                rel(25, 3),
+                rel(25, 12),
+                rel(25, 24),
+                rel(25, 19),
+                rel(25, 17),
+            ],
+        );
+        // Inst 26: rawBufferStore(140, uav, idx=0, off=0, v0=prefix, v1=0, v2=0, v3=0, mask=1)
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[
+                0,
+                0,
+                rel(26, 5),
+                rel(26, 13),
+                rel(26, 21),
+                rel(26, 14),
+                rel(26, 14),
+                rel(26, 25),
+                rel(26, 14),
+                rel(26, 14),
+                rel(26, 14),
+                rel(26, 20),
+            ],
+        );
+        w.write_unabbrev(4, FUNC_CODE_INST_RET, &[]);
+        w.end_subblock(4, fb);
+        w.end_subblock(2, mb);
+
+        let raw_bitcode = w.finish();
+        let (compiled, _) = compile_dxil_to_spirv(
+            &raw_bitcode,
+            "wave_intrinsics_cs",
+            WaveTarget::Wave32,
+            None,
+            (0x10DE, 0x2803, 1),
+            None,
+        )
+        .expect("compile DXIL wave intrinsics shader");
+        assert!(compiled.spirv.validation.uses_subgroup_ops);
+
+        let ops: Vec<u16> = compiled.spirv.words[5..]
+            .iter()
+            .scan(0usize, |skip, &word| {
+                if *skip > 0 {
+                    *skip -= 1;
+                    return Some(None);
+                }
+                let wc = (word >> 16) as usize;
+                *skip = wc.saturating_sub(1);
+                Some(Some((word & 0xFFFF) as u16))
+            })
+            .flatten()
+            .collect();
+        assert!(ops.contains(&OP_GROUP_NON_UNIFORM_BALLOT));
+        assert!(ops.contains(&OP_GROUP_NON_UNIFORM_SHUFFLE));
+        assert!(ops.contains(&OP_GROUP_NON_UNIFORM_I_ADD));
     }
 }

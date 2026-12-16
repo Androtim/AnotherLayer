@@ -36,12 +36,14 @@ pub use dxbc::{
 };
 pub use dxil::{
     build_m8_dxil_compute_dxbc, build_m8_dxil_pixel_dxbc, build_m8_dxil_vertex_dxbc,
-    extract_dxil_spirv_bindings_and_wg, lower_dxil_container_to_spirv, wrap_bitcode_as_dxil_chunk,
-    BitcodeWriter, LoweredDxilShader,
+    compile_dxil_to_spirv, extract_dxil_spirv_bindings_and_wg, lower_dxil_container_to_spirv,
+    wrap_bitcode_as_dxil_chunk, BitcodeWriter, LoweredDxilShader,
 };
 pub use sm5_spirv::{
     extract_dxbc_spirv_bindings, extract_dxbc_workgroup_size, spirv_binding_for_cbv,
     spirv_binding_for_sampler, spirv_binding_for_srv, spirv_binding_for_uav,
+    SPIRV_BINDING_BINDLESS_BUF_ARRAY, SPIRV_BINDING_BINDLESS_SAMPLER_ARRAY,
+    SPIRV_BINDING_BINDLESS_TEX_ARRAY,
 };
 
 pub use ir::{

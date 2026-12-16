@@ -67,6 +67,24 @@ impl XgFormat {
     pub const fn is_depth(self) -> bool {
         matches!(self, Self::D32Float)
     }
+
+    /// Maps common Windows `DXGI_FORMAT` values to [`XgFormat`].
+    #[must_use]
+    pub const fn from_dxgi_format(dxgi: u32) -> Option<Self> {
+        match dxgi {
+            2..=4 => Some(Self::R32G32B32A32Float),
+            10..=14 => Some(Self::R16G16B16A16Float),
+            27..=32 => Some(Self::R8G8B8A8Unorm),
+            40 => Some(Self::D32Float),
+            61 => Some(Self::R8Unorm),
+            71 | 72 => Some(Self::Bc1Unorm),
+            77 | 78 => Some(Self::Bc3Unorm),
+            80 | 81 => Some(Self::Bc5Unorm),
+            87 | 91 => Some(Self::B8G8R8A8Unorm),
+            98 | 99 => Some(Self::Bc7Unorm),
+            _ => None,
+        }
+    }
 }
 
 /// Texture dimensionality (`2D` vs `3D`).
@@ -377,6 +395,86 @@ const fn align_up(val: u64, align: u64) -> u64 {
     }
 }
 
+fn morton_2d(x: u32, y: u32) -> u32 {
+    let mut mx = x & 0xFFFF;
+    let mut my = y & 0xFFFF;
+    mx = (mx | (mx << 8)) & 0x00FF_00FF;
+    mx = (mx | (mx << 4)) & 0x0F0F_0F0F;
+    mx = (mx | (mx << 2)) & 0x3333_3333;
+    mx = (mx | (mx << 1)) & 0x5555_5555;
+    my = (my | (my << 8)) & 0x00FF_00FF;
+    my = (my | (my << 4)) & 0x0F0F_0F0F;
+    my = (my | (my << 2)) & 0x3333_3333;
+    my = (my | (my << 1)) & 0x5555_5555;
+    mx | (my << 1)
+}
+
+fn xg_swizzle_copy(
+    desc: &XgTextureDesc,
+    layout: &XgTextureLayout,
+    mip_level: u32,
+    src: &[u8],
+    encode_to_tiled: bool,
+) -> Result<Vec<u8>, AlError> {
+    let mip = layout.mips.get(mip_level as usize).ok_or_else(|| {
+        AlError::invalid_input("hle::xg_layout", format!("invalid mip {mip_level}"))
+    })?;
+    let (bw, bh, bpb) = desc.format.block_metrics();
+    let bpw = mip.width.div_ceil(bw).max(1) as usize;
+    let bph = mip.height.div_ceil(bh).max(1) as usize;
+    let elem = bpb as usize;
+    let linear_len = bpw * bph * elem;
+    let tiled_len = (mip.size_bytes as usize).max(linear_len);
+    let tile_w = 8usize;
+    let tile_h = 8usize;
+    let tiles_x = bpw.div_ceil(tile_w).max(1);
+    let tile_bytes = tile_w * tile_h * elem;
+    let mut out = if encode_to_tiled {
+        vec![0u8; tiled_len]
+    } else {
+        vec![0u8; linear_len]
+    };
+    for by in 0..bph {
+        for bx in 0..bpw {
+            let lin_off = (by * bpw + bx) * elem;
+            let tx = bx / tile_w;
+            let ty = by / tile_h;
+            let lx = (bx % tile_w) as u32;
+            let ly = (by % tile_h) as u32;
+            let swiz_idx = morton_2d(lx, ly) as usize;
+            let tiled_off = (ty * tiles_x + tx) * tile_bytes + swiz_idx * elem;
+            if encode_to_tiled {
+                if lin_off + elem <= src.len() && tiled_off + elem <= out.len() {
+                    out[tiled_off..tiled_off + elem].copy_from_slice(&src[lin_off..lin_off + elem]);
+                }
+            } else if tiled_off + elem <= src.len() && lin_off + elem <= out.len() {
+                out[lin_off..lin_off + elem].copy_from_slice(&src[tiled_off..tiled_off + elem]);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Converts tightly packed linear texel/block bytes of a mip into XG 8x8 Morton-swizzled layout.
+pub fn tile_linear_to_xg_64kb(
+    desc: &XgTextureDesc,
+    layout: &XgTextureLayout,
+    mip_level: u32,
+    linear_src: &[u8],
+) -> Result<Vec<u8>, AlError> {
+    xg_swizzle_copy(desc, layout, mip_level, linear_src, true)
+}
+
+/// Converts XG 8x8 Morton-swizzled mip bytes back into tightly packed linear texel/block rows.
+pub fn untile_xg_64kb_to_linear(
+    desc: &XgTextureDesc,
+    layout: &XgTextureLayout,
+    mip_level: u32,
+    tiled_src: &[u8],
+) -> Result<Vec<u8>, AlError> {
+    xg_swizzle_copy(desc, layout, mip_level, tiled_src, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -633,5 +731,22 @@ mod tests {
             .place_in_small_texture_pool(big_handle, &mut pool, Some(&rec))
             .is_err());
         assert_eq!(rec.snapshot(64).rows_lost, 0);
+    }
+
+    #[test]
+    fn xg_64kb_tile_and_untile_roundtrip_is_bit_exact() {
+        let d = desc(
+            XgTextureDimension::Tex2D,
+            (64, 64, 1),
+            1,
+            XgFormat::R8G8B8A8Unorm,
+        );
+        let layout = compute_texture_layout(&d).expect("XG layout");
+        let linear: Vec<u8> = (0..(64 * 64 * 4))
+            .map(|i| ((i * 37 + 13) & 0xFF) as u8)
+            .collect();
+        let tiled = tile_linear_to_xg_64kb(&d, &layout, 0, &linear).expect("tile");
+        let detiled = untile_xg_64kb_to_linear(&d, &layout, 0, &tiled).expect("untile");
+        assert_eq!(detiled, linear);
     }
 }

@@ -7,6 +7,7 @@ pub mod audio_input_com;
 pub mod audio_wasapi;
 pub mod bvh_builder;
 pub mod d3d12_com;
+pub mod dstorage_com;
 pub mod evdev;
 pub mod evdev_device;
 pub mod evdev_map;
@@ -55,25 +56,37 @@ pub use bvh_builder::{
 };
 pub use d3d12_com::{
     D3D12ComBridge, D3D12ComStats, D3D12FrameExecutionResult, D3d12CommandQueueDesc,
-    D3d12CpuDescriptorHandle, D3d12DescriptorHeapDesc, D3d12GpuDescriptorHandle,
-    D3d12GraphicsPipelineStateDesc, D3d12HeapDesc, D3d12HeapProperties, D3d12IndexBufferView,
-    D3d12InputLayoutDesc, D3d12Range, D3d12Rect, D3d12ResourceAllocationInfo,
-    D3d12ResourceAllocationInfo1, D3d12ResourceBarrier, D3d12ResourceDesc,
-    D3d12ResourceTransitionBarrier, D3d12ShaderBytecode, D3d12VertexBufferView, D3d12Viewport,
-    DxgiAdapterDesc1, DxgiLuid, DxgiModeDesc, DxgiQueryVideoMemoryInfo, DxgiSampleDesc,
-    DxgiSwapChainDesc, DxgiSwapChainDesc1, GuestComObject, Guid, D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_PRESENT,
+    D3d12CommandSignatureDesc, D3d12CpuDescriptorHandle, D3d12DescriptorHeapDesc,
+    D3d12GpuDescriptorHandle, D3d12GraphicsPipelineStateDesc, D3d12HeapDesc, D3d12HeapProperties,
+    D3d12IndexBufferView, D3d12IndirectArgKind, D3d12InputLayoutDesc, D3d12PipelineStateStreamDesc,
+    D3d12Range, D3d12Rect, D3d12ResourceAllocationInfo, D3d12ResourceAllocationInfo1,
+    D3d12ResourceBarrier, D3d12ResourceDesc, D3d12ResourceDesc1, D3d12ResourceTransitionBarrier,
+    D3d12ShaderBytecode, D3d12VertexBufferView, D3d12Viewport, DxgiAdapterDesc1, DxgiLuid,
+    DxgiModeDesc, DxgiQueryVideoMemoryInfo, DxgiSampleDesc, DxgiSwapChainDesc, DxgiSwapChainDesc1,
+    GuestComObject, Guid, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_STATE_COMMON,
+    D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_PRESENT,
     D3D12_RESOURCE_STATE_RENDER_TARGET, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, DXGI_FORMAT_R16_UINT,
     DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN,
     DXGI_MEMORY_SEGMENT_GROUP_LOCAL, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER,
     IID_ID3D12_COMMAND_ALLOCATOR, IID_ID3D12_COMMAND_LIST, IID_ID3D12_COMMAND_QUEUE,
-    IID_ID3D12_DESCRIPTOR_HEAP, IID_ID3D12_DEVICE, IID_ID3D12_DEVICE1, IID_ID3D12_DEVICE2,
-    IID_ID3D12_DEVICE3, IID_ID3D12_DEVICE4, IID_ID3D12_DEVICE5, IID_ID3D12_FENCE,
-    IID_ID3D12_GRAPHICS_COMMAND_LIST, IID_ID3D12_PIPELINE_STATE, IID_ID3D12_RESOURCE,
-    IID_ID3D12_ROOT_SIGNATURE, IID_ID3DBLOB, IID_IDXGI_ADAPTER1, IID_IDXGI_ADAPTER3,
-    IID_IDXGI_FACTORY4, IID_IDXGI_SWAP_CHAIN, IID_IDXGI_SWAP_CHAIN1, IID_IDXGI_SWAP_CHAIN3,
-    IID_IUNKNOWN, S_OK,
+    IID_ID3D12_COMMAND_SIGNATURE, IID_ID3D12_DESCRIPTOR_HEAP, IID_ID3D12_DEVICE,
+    IID_ID3D12_DEVICE1, IID_ID3D12_DEVICE10, IID_ID3D12_DEVICE2, IID_ID3D12_DEVICE3,
+    IID_ID3D12_DEVICE4, IID_ID3D12_DEVICE5, IID_ID3D12_FENCE, IID_ID3D12_GRAPHICS_COMMAND_LIST,
+    IID_ID3D12_PIPELINE_STATE, IID_ID3D12_RESOURCE, IID_ID3D12_ROOT_SIGNATURE, IID_ID3DBLOB,
+    IID_IDXGI_ADAPTER1, IID_IDXGI_ADAPTER3, IID_IDXGI_FACTORY4, IID_IDXGI_SWAP_CHAIN,
+    IID_IDXGI_SWAP_CHAIN1, IID_IDXGI_SWAP_CHAIN3, IID_IUNKNOWN, S_OK,
+};
+pub use dstorage_com::{
+    dstorage_get_factory_com, DStorageComBridge, DStorageComKind, DStorageComObject,
+    DStorageComStats, DStorageDestinationBuffer, DStorageDestinationMemory,
+    DStorageDestinationTextureRegion, DStorageErrorRecord, DStorageQueueDesc, DStorageQueueInfo,
+    DStorageRequestOptions, DStorageRequestRaw, DStorageSourceFile, DStorageSourceMemory,
+    Win32ByHandleFileInformation, DSTORAGE_COMPRESSION_FORMAT_NONE,
+    DSTORAGE_REQUEST_DESTINATION_BUFFER, DSTORAGE_REQUEST_DESTINATION_MEMORY,
+    DSTORAGE_REQUEST_DESTINATION_TEXTURE_REGION, DSTORAGE_REQUEST_SOURCE_FILE,
+    DSTORAGE_REQUEST_SOURCE_MEMORY, IID_IDSTORAGE_FACTORY, IID_IDSTORAGE_FILE, IID_IDSTORAGE_QUEUE,
+    IID_IDSTORAGE_QUEUE1, IID_IDSTORAGE_STATUS_ARRAY,
 };
 pub use evdev::{
     parse_input_events, EvdevGamepadState, EvdevGamepadTracker, LinuxInputEvent,
@@ -123,8 +136,8 @@ pub use spatial_audio::{
 };
 pub use sys_services::{
     GuestSystemInfo, LogicalProcessorInfoEx, LogicalProcessorRelation, MonotonicClock,
-    StorageContainerHandle, StorageProviderHandle, SysServicesRuntime, DEFAULT_LOCAL_USER_ID,
-    WIN32_QPC_FREQUENCY_HZ,
+    ProcessorNumber, StorageContainerHandle, StorageProviderHandle, SysServicesRuntime,
+    DEFAULT_LOCAL_USER_ID, WIN32_QPC_FREQUENCY_HZ,
 };
 pub use threading::{
     AsyncWorkerPool, FlsCallback, ThreadingRuntime, CONDITION_VARIABLE_LOCKMODE_SHARED,
@@ -151,12 +164,13 @@ pub use video_bridge::{
     Yuv420pFrame,
 };
 pub use vmem::{
-    run_vmem_concurrent_stress, GuestMemoryFault, GuestVmemManager, HeapHandle,
-    MemoryBasicInformation, PageProtection, VmemStats, VmemStressReport, DEFAULT_PROCESS_HEAP,
-    GUEST_ALLOC_GRANULARITY, GUEST_PAGE_SIZE, HEAP_CREATE_ENABLE_EXECUTE, HEAP_GENERATE_EXCEPTIONS,
-    HEAP_NO_SERIALIZE, HEAP_ZERO_MEMORY, MEM_COMMIT, MEM_DECOMMIT, MEM_FREE, MEM_RELEASE,
-    MEM_RESERVE, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
-    PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
+    run_vmem_concurrent_stress, FileMappingHandle, GuestMemoryFault, GuestVmemManager, HeapHandle,
+    MemAddressRequirements, MemExtendedParameter, MemoryBasicInformation, PageProtection,
+    VmemStats, VmemStressReport, DEFAULT_PROCESS_HEAP, GUEST_ALLOC_GRANULARITY, GUEST_PAGE_SIZE,
+    HEAP_CREATE_ENABLE_EXECUTE, HEAP_GENERATE_EXCEPTIONS, HEAP_NO_SERIALIZE, HEAP_ZERO_MEMORY,
+    MEM_COMMIT, MEM_DECOMMIT, MEM_FREE, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE, PAGE_EXECUTE_READ,
+    PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY,
+    PAGE_READWRITE, PAGE_WRITECOPY,
 };
 pub use window::{
     CreateWindowDesc, WindowMessage, WindowRuntime, WindowState, CW_USEDEFAULT, PM_NOREMOVE,
@@ -171,9 +185,9 @@ pub use winsock_sandbox::{
     WSAEINVAL, WSAENOTSOCK, WSANOTINITIALISED, WSAVERNOTSUPPORTED, WSA_SUCCESS,
 };
 pub use xg_layout::{
-    compute_texture_layout, XgComputerHandle, XgFormat, XgLayoutRuntime, XgMipLevelLayout,
-    XgSwizzleMode, XgTextureDesc, XgTextureDimension, XgTextureLayout, XG_ROW_PITCH_ALIGNMENT,
-    XG_STANDARD_TILE_BYTES,
+    compute_texture_layout, tile_linear_to_xg_64kb, untile_xg_64kb_to_linear, XgComputerHandle,
+    XgFormat, XgLayoutRuntime, XgMipLevelLayout, XgSwizzleMode, XgTextureDesc, XgTextureDimension,
+    XgTextureLayout, XG_ROW_PITCH_ALIGNMENT, XG_STANDARD_TILE_BYTES,
 };
 
 #[cfg(test)]

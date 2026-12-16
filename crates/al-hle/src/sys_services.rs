@@ -183,6 +183,22 @@ impl GuestSystemInfo {
     }
 }
 
+/// Win64 `PROCESSOR_NUMBER` structure (`GetCurrentProcessorNumberEx`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessorNumber {
+    pub group: u16,
+    pub number: u8,
+    pub reserved: u8,
+}
+
+impl ProcessorNumber {
+    #[must_use]
+    pub const fn to_win64_bytes(&self) -> [u8; 4] {
+        let g = self.group.to_le_bytes();
+        [g[0], g[1], self.number, self.reserved]
+    }
+}
+
 /// CPU topology relationship reported by `GetLogicalProcessorInformationEx`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogicalProcessorRelation {
@@ -209,18 +225,60 @@ pub struct LogicalProcessorInfoEx {
 }
 
 impl LogicalProcessorInfoEx {
-    /// Serializes a compact Win64 `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` record
-    /// (`RelationProcessorCore` = 48-byte `Relationship(4) + Size(4) + GROUP_AFFINITY/Flags`).
+    fn encode_group_record(relation: u32, size: usize, active_mask: u64, flags: u8) -> Vec<u8> {
+        let mut out = vec![0u8; size];
+        out[0..4].copy_from_slice(&relation.to_le_bytes());
+        out[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+        if relation == 0 {
+            out[8] = flags;
+            out[9] = 1;
+            out[28..30].copy_from_slice(&1u16.to_le_bytes());
+            out[32..40].copy_from_slice(&active_mask.to_le_bytes());
+        } else if relation == 2 {
+            // CACHE_RELATIONSHIP (Level 1, Associativity 8, LineSize 64, CacheSize, Type=Unified)
+            out[8] = flags.max(1);
+            out[9] = 8;
+            out[10..12].copy_from_slice(&64u16.to_le_bytes());
+            out[12..16].copy_from_slice(&65_536u32.to_le_bytes());
+            out[16..20].copy_from_slice(&2u32.to_le_bytes()); // CacheUnified
+            out[32..40].copy_from_slice(&active_mask.to_le_bytes());
+        } else {
+            out[32.min(size - 8)..40.min(size)].copy_from_slice(&active_mask.to_le_bytes());
+        }
+        out
+    }
+
+    /// Serializes Win64 `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` record(s).
+    /// (`ProcessorCore` = 48-byte `Relationship(4) + Size(4) + GROUP_AFFINITY/Flags`).
     #[must_use]
     pub fn to_win64_bytes(&self) -> Vec<u8> {
-        let mut out = vec![0u8; 48];
-        out[0..4].copy_from_slice(&(self.relation as u32).to_le_bytes());
-        out[4..8].copy_from_slice(&48u32.to_le_bytes());
-        out[8] = 1; // SMT Flags = LTP_PC_SMT
-        out[9] = 1; // EfficiencyClass
-        out[28..30].copy_from_slice(&1u16.to_le_bytes()); // GroupCount = 1
-        out[32..40].copy_from_slice(&self.active_group_mask.to_le_bytes());
-        out
+        match self.relation {
+            LogicalProcessorRelation::All => {
+                let mut out = Self::encode_group_record(0, 48, self.active_group_mask, 1);
+                out.extend(Self::encode_group_record(1, 40, self.active_group_mask, 0));
+                out.extend(Self::encode_group_record(2, 48, self.active_group_mask, 1));
+                out.extend(Self::encode_group_record(3, 48, self.active_group_mask, 0));
+                out.extend(Self::encode_group_record(4, 48, self.active_group_mask, 0));
+                out
+            }
+            LogicalProcessorRelation::NumaNode => {
+                Self::encode_group_record(1, 40, self.active_group_mask, 0)
+            }
+            LogicalProcessorRelation::Cache => {
+                let mut rec = Self::encode_group_record(2, 48, self.active_group_mask, 1);
+                rec[12..16].copy_from_slice(&self.l1_cache_bytes.to_le_bytes());
+                rec
+            }
+            LogicalProcessorRelation::ProcessorPackage => {
+                Self::encode_group_record(3, 48, self.active_group_mask, 0)
+            }
+            LogicalProcessorRelation::Group => {
+                Self::encode_group_record(4, 48, self.active_group_mask, 0)
+            }
+            LogicalProcessorRelation::ProcessorCore => {
+                Self::encode_group_record(0, 48, self.active_group_mask, 1)
+            }
+        }
     }
 }
 
@@ -313,6 +371,24 @@ impl SysServicesRuntime {
             l1_cache_bytes: 64 * 1024,
             l2_cache_bytes: 512 * 1024,
             l3_cache_bytes: 16 * 1024 * 1024,
+        }
+    }
+
+    /// `GetCurrentProcessorNumberEx` shim returning Group 0 and a deterministic logical index.
+    pub fn get_current_processor_number_ex(&self, recorder: &FlightRecorder) -> ProcessorNumber {
+        let sys = GuestSystemInfo::host_default();
+        let cpu_count = sys.number_of_processors.clamp(1, 64);
+        let tid = self.threading.get_current_thread_id(recorder);
+        let number = (tid.saturating_sub(1) % cpu_count) as u8;
+        recorder.record_hle_call(
+            KERNEL32_DLL,
+            "GetCurrentProcessorNumberEx",
+            HleCallDisposition::Handled,
+        );
+        ProcessorNumber {
+            group: 0,
+            number,
+            reserved: 0,
         }
     }
 
@@ -1196,6 +1272,12 @@ mod tests {
             sys.get_logical_processor_information_ex(LogicalProcessorRelation::ProcessorCore, &rec);
         assert_eq!(topo.logical_processors, info.number_of_processors);
         assert_eq!(topo.to_win64_bytes().len(), 48);
+        let topo_all =
+            sys.get_logical_processor_information_ex(LogicalProcessorRelation::All, &rec);
+        assert!(topo_all.to_win64_bytes().len() > 48);
+        let proc_num = sys.get_current_processor_number_ex(&rec);
+        assert_eq!(proc_num.group, 0);
+        assert!(u32::from(proc_num.number) < info.number_of_processors.max(1));
 
         let ft = sys.get_system_time_as_file_time(&rec);
         assert!(ft > WINDOWS_TO_UNIX_EPOCH_100NS);

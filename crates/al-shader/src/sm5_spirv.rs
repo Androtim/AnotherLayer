@@ -8,6 +8,7 @@
 //!   - `t0..t31` (sampled `2D` images or structured `StorageBuffer`s) -> bindings `16..47`
 //!   - `s0..s15` (`Sampler`) -> bindings `48..63`
 //!   - `u0..u15` (`StorageBuffer` RW structured UAVs) -> bindings `64..79`
+//!   - SM 6.6 bindless descriptor heaps (`ResourceDescriptorHeap[]` / `SamplerDescriptorHeap[]`) -> bindings `80..82`
 //! - `groupshared` TGSM (`Workgroup` arrays) + `sync_g_t` (`OpControlBarrier`)
 //! - Structured control flow (`if_z`/`if_nz`/`else`/`endif`/`loop`/`endloop`/`break`/`breakc`/`discard`/`ret`)
 //! - Base-2 SM5 `exp`/`log` (`Exp2`/`Log2`), `udiv` (`0xFFFF_FFFF` on div-zero), `dp2`/`dp3`/`dp4`,
@@ -190,6 +191,13 @@ pub const fn spirv_binding_for_sampler(slot: u32) -> u32 {
 pub const fn spirv_binding_for_uav(slot: u32) -> u32 {
     64 + slot
 }
+
+/// Set 0 SPIR-V binding index for SM 6.6 `ResourceDescriptorHeap[]` sampled 2D images.
+pub const SPIRV_BINDING_BINDLESS_TEX_ARRAY: u32 = 80;
+/// Set 0 SPIR-V binding index for SM 6.6 `ResourceDescriptorHeap[]` byte-address / structured buffers.
+pub const SPIRV_BINDING_BINDLESS_BUF_ARRAY: u32 = 81;
+/// Set 0 SPIR-V binding index for SM 6.6 `SamplerDescriptorHeap[]` samplers.
+pub const SPIRV_BINDING_BINDLESS_SAMPLER_ARRAY: u32 = 82;
 
 #[derive(Debug, Clone)]
 struct ProgramDecls {

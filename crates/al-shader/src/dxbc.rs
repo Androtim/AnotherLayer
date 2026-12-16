@@ -414,6 +414,12 @@ pub enum DxbcBindingKind {
     StructuredSrv,
     Sampler,
     StructuredUav,
+    /// SM 6.6 dynamic `ResourceDescriptorHeap[]` unbounded sampled-texture array (`OpTypeRuntimeArray`).
+    BindlessTextureArray,
+    /// SM 6.6 dynamic `ResourceDescriptorHeap[]` unbounded storage-buffer array (`OpTypeRuntimeArray`).
+    BindlessStorageBufferArray,
+    /// SM 6.6 dynamic `SamplerDescriptorHeap[]` unbounded sampler array (`OpTypeRuntimeArray`).
+    BindlessSamplerArray,
 }
 
 /// Single Set 0 SPIR-V binding entry extracted from a DXBC shader.
@@ -1319,6 +1325,28 @@ pub fn compile_dxbc_to_spirv(
     recorder: Option<&FlightRecorder>,
 ) -> Result<(CompiledDxbcShader, Option<CachedShaderArtifact>), AlError> {
     let container = parse_dxbc_container(dxbc_bytes)?;
+    compile_dxbc_container_with_cache(
+        &container,
+        dxbc_bytes,
+        shader_name,
+        wave_target,
+        cache,
+        device_ids,
+        recorder,
+    )
+}
+
+/// Shared DXBC/DXIL container lowering + `LocalShaderCache` driver used by both
+/// [`compile_dxbc_to_spirv`] and [`crate::dxil::compile_dxil_to_spirv`].
+pub(crate) fn compile_dxbc_container_with_cache(
+    container: &DxbcContainer,
+    source_bytes: &[u8],
+    shader_name: &str,
+    wave_target: WaveTarget,
+    cache: Option<&LocalShaderCache>,
+    device_ids: (u32, u32, u32),
+    recorder: Option<&FlightRecorder>,
+) -> Result<(CompiledDxbcShader, Option<CachedShaderArtifact>), AlError> {
     let is_sm5 = container.sm5_program.is_some();
     let has_dxil = container.dxil_info.is_some();
     let mut decoded_instruction_count = container
@@ -1342,7 +1370,7 @@ pub fn compile_dxbc_to_spirv(
         (st, "DXBC-SM5-V2")
     } else if has_dxil {
         let (dxil_stage, _wg, _bindings) =
-            crate::dxil::extract_dxil_spirv_bindings_and_wg(&container)?;
+            crate::dxil::extract_dxil_spirv_bindings_and_wg(container)?;
         (dxil_stage, "DXBC-DXIL-V1")
     } else {
         return Err(AlError::parse(
@@ -1354,7 +1382,7 @@ pub fn compile_dxbc_to_spirv(
     if let Some(cache_ref) = cache {
         let key_in = ShaderCacheBytesKeyInput {
             source_tag,
-            source_bytes: dxbc_bytes,
+            source_bytes,
             wave_target,
             compiler_version: DEFAULT_COMPILER_VERSION,
             device_vendor_id: device_ids.0,
@@ -1363,7 +1391,7 @@ pub fn compile_dxbc_to_spirv(
         };
         let mut lowered_ir_ops = 0usize;
         let artifact = cache_ref.load_or_compile_bytes(shader_name, &key_in, recorder, || {
-            let compiled = lower_dxbc_to_spirv(&container, shader_name, wave_target, recorder)?;
+            let compiled = lower_dxbc_to_spirv(container, shader_name, wave_target, recorder)?;
             lowered_ir_ops = compiled.lowered_ir_ops;
             Ok((
                 compiled.decoded_instruction_count,
@@ -1377,11 +1405,11 @@ pub fn compile_dxbc_to_spirv(
         }
         let (bindings, workgroup_size) = if is_sm5 {
             (
-                extract_dxbc_spirv_bindings(&container),
-                extract_dxbc_workgroup_size(&container),
+                extract_dxbc_spirv_bindings(container),
+                extract_dxbc_workgroup_size(container),
             )
         } else {
-            let (_st, wg, b) = crate::dxil::extract_dxil_spirv_bindings_and_wg(&container)?;
+            let (_st, wg, b) = crate::dxil::extract_dxil_spirv_bindings_and_wg(container)?;
             (b, wg)
         };
         let compiled = CompiledDxbcShader {
@@ -1403,7 +1431,7 @@ pub fn compile_dxbc_to_spirv(
         return Ok((compiled, Some(artifact)));
     }
 
-    let compiled = lower_dxbc_to_spirv(&container, shader_name, wave_target, recorder)?;
+    let compiled = lower_dxbc_to_spirv(container, shader_name, wave_target, recorder)?;
     Ok((compiled, None))
 }
 

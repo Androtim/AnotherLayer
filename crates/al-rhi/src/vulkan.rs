@@ -2545,15 +2545,30 @@ impl VulkanDevice {
         vk13_enable.dynamic_rendering = if dynamic_rendering { VK_TRUE } else { VK_FALSE };
         vk13_enable.synchronization2 = VK_TRUE;
 
+        let mut vk12_avail: VkPhysicalDeviceVulkan12Features = unsafe { zeroed() };
+        vk12_avail.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        let mut feats2_avail: VkPhysicalDeviceFeatures2 = unsafe { zeroed() };
+        feats2_avail.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        feats2_avail.p_next = (&raw mut vk12_avail).cast();
+        unsafe { (instance_fns.get_physical_device_features2)(physical_device, &mut feats2_avail) };
+
         let mut vk12_enable: VkPhysicalDeviceVulkan12Features = unsafe { zeroed() };
         vk12_enable.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
         vk12_enable.p_next = (&raw mut vk13_enable).cast();
         vk12_enable.descriptor_indexing =
             VkBool32::from(adapter_info.capabilities.descriptor_indexing);
+        vk12_enable.shader_sampled_image_array_non_uniform_indexing =
+            vk12_avail.shader_sampled_image_array_non_uniform_indexing;
+        vk12_enable.shader_storage_buffer_array_non_uniform_indexing =
+            vk12_avail.shader_storage_buffer_array_non_uniform_indexing;
         vk12_enable.descriptor_binding_sampled_image_update_after_bind =
             VkBool32::from(adapter_info.capabilities.update_after_bind);
+        vk12_enable.descriptor_binding_storage_buffer_update_after_bind =
+            vk12_avail.descriptor_binding_storage_buffer_update_after_bind;
         vk12_enable.descriptor_binding_partially_bound =
             VkBool32::from(adapter_info.capabilities.partially_bound);
+        vk12_enable.descriptor_binding_variable_descriptor_count =
+            vk12_avail.descriptor_binding_variable_descriptor_count;
         vk12_enable.runtime_descriptor_array =
             VkBool32::from(adapter_info.capabilities.runtime_descriptor_array);
         vk12_enable.timeline_semaphore =
@@ -2727,6 +2742,11 @@ impl VulkanDevice {
     #[must_use]
     pub const fn supports_hdr_metadata(&self) -> bool {
         self.adapter_info.vk_ext_hdr_metadata
+    }
+
+    #[must_use]
+    pub const fn supports_draw_indirect_count(&self) -> bool {
+        self.adapter_info.draw_indirect_count
     }
 
     #[must_use]

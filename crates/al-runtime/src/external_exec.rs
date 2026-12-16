@@ -829,7 +829,14 @@ fn is_hle_intercepted_symbol(
     host_dx_passthrough: bool,
 ) -> bool {
     match canonical_dll {
-        "d3d12.dll" | "dxgi.dll" => !host_dx_passthrough,
+        "d3d12.dll" | "d3d12_x.dll" | "d3d12_xs.dll" | "dxgi.dll" => !host_dx_passthrough,
+        "dstorage.dll" | "dstoragecore.dll" | "dstorage_x.dll" | "dstorage_xs.dll" => matches!(
+            sym_name,
+            "DStorageGetFactory"
+                | "DStorageSetConfiguration"
+                | "DStorageSetConfiguration1"
+                | "DStorageCreateCompressionCodec"
+        ),
         "xaudio2_9.dll" | "xaudio2_9redist.dll" | "gameinput.dll" => true,
         "xinput1_4.dll" | "xinput1_3.dll" | "xinput9_1_0.dll" => matches!(
             sym_name,
@@ -882,6 +889,27 @@ fn is_hle_intercepted_symbol(
                 | "SetUnhandledExceptionFilter"
                 | "FlsAlloc"
                 | "FlsFree"
+                | "VirtualAlloc2"
+                | "CreateFileMapping2"
+                | "MapViewOfFile3"
+                | "UnmapViewOfFile"
+                | "UnmapViewOfFile2"
+                | "SetThreadDescription"
+                | "GetThreadDescription"
+                | "CreateWaitableTimerExW"
+                | "SetWaitableTimerEx"
+                | "GetLogicalProcessorInformationEx"
+                | "SwitchToThread"
+                | "GetCurrentProcessorNumberEx"
+                | "ConvertThreadToFiber"
+                | "ConvertThreadToFiberEx"
+                | "ConvertFiberToThread"
+                | "CreateFiber"
+                | "CreateFiberEx"
+                | "SwitchToFiber"
+                | "DeleteFiber"
+                | "GetCurrentFiber"
+                | "GetFiberData"
         ),
         "ntdll.dll" => sym_name == "RtlLookupFunctionEntry",
         "msvcrt.dll" | "ucrtbase.dll" => matches!(
@@ -1041,7 +1069,8 @@ mod win64_exec {
     use crate::seh::{RuntimeFunctionEntry, SehUnwindTable};
     use al_core::{sha256_hex, HleCallDisposition, SubsystemDomain, TelemetryValue};
     use al_hle::{
-        AudioInputComBridge, D3D12ComBridge, InputRuntime, SimulatedRhiDevice, SysServicesRuntime,
+        dstorage_get_factory_com, AudioInputComBridge, D3D12ComBridge, DStorageComBridge,
+        InputRuntime, SimulatedRhiDevice, SysServicesRuntime, ThreadingRuntime, VfsRouter,
         Win32XInputPoller,
     };
     use al_loader::{apply_base_relocations, rewrite_amd_isa_in_mapped_image, TlsSlotManager};
@@ -1253,6 +1282,147 @@ mod win64_exec {
         }
     }
 
+    type FnVirtualAlloc = unsafe extern "win64" fn(*mut c_void, usize, u32, u32) -> *mut c_void;
+    type FnVirtualAlloc2 = unsafe extern "win64" fn(
+        *mut c_void,
+        *mut c_void,
+        usize,
+        u32,
+        u32,
+        *mut c_void,
+        u32,
+    ) -> *mut c_void;
+    type FnCreateFileMapping2 = unsafe extern "win64" fn(
+        *mut c_void,
+        *mut c_void,
+        u32,
+        u32,
+        u32,
+        u64,
+        *const u16,
+        *mut c_void,
+        u32,
+    ) -> *mut c_void;
+    type FnMapViewOfFile3 = unsafe extern "win64" fn(
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        u64,
+        usize,
+        u32,
+        u32,
+        *mut c_void,
+        u32,
+    ) -> *mut c_void;
+    type FnUnmapViewOfFile = unsafe extern "win64" fn(*const c_void) -> i32;
+    type FnUnmapViewOfFile2 = unsafe extern "win64" fn(*mut c_void, *const c_void, u32) -> i32;
+    type FnSetThreadDesc = unsafe extern "win64" fn(*mut c_void, *const u16) -> i32;
+    type FnGetThreadDesc = unsafe extern "win64" fn(*mut c_void, *mut *mut u16) -> i32;
+    type FnCreateWaitableTimerExW =
+        unsafe extern "win64" fn(*mut c_void, *const u16, u32, u32) -> *mut c_void;
+    type FnSetWaitableTimerEx = unsafe extern "win64" fn(
+        *mut c_void,
+        *const i64,
+        i32,
+        *const c_void,
+        *mut c_void,
+        *mut c_void,
+        u32,
+    ) -> i32;
+    type FnGetLogicalProcInfoEx = unsafe extern "win64" fn(u32, *mut u8, *mut u32) -> i32;
+    type FnSwitchToThread = unsafe extern "win64" fn() -> i32;
+    type FnGetCurrentProcNumEx = unsafe extern "win64" fn(*mut [u8; 4]);
+    type FnConvertThreadToFiber = unsafe extern "win64" fn(*mut c_void) -> *mut c_void;
+    type FnConvertThreadToFiberEx = unsafe extern "win64" fn(*mut c_void, u32) -> *mut c_void;
+    type FnConvertFiberToThread = unsafe extern "win64" fn() -> i32;
+    type FnCreateFiber = unsafe extern "win64" fn(usize, *const c_void, *mut c_void) -> *mut c_void;
+    type FnCreateFiberEx =
+        unsafe extern "win64" fn(usize, usize, u32, *const c_void, *mut c_void) -> *mut c_void;
+    type FnSwitchToFiber = unsafe extern "win64" fn(*mut c_void);
+    type FnDeleteFiber = unsafe extern "win64" fn(*mut c_void);
+
+    #[derive(Default)]
+    struct Win64KernelProcs {
+        virtual_alloc: Option<FnVirtualAlloc>,
+        virtual_alloc2: Option<FnVirtualAlloc2>,
+        create_file_mapping2: Option<FnCreateFileMapping2>,
+        map_view_of_file3: Option<FnMapViewOfFile3>,
+        unmap_view_of_file: Option<FnUnmapViewOfFile>,
+        unmap_view_of_file2: Option<FnUnmapViewOfFile2>,
+        set_thread_description: Option<FnSetThreadDesc>,
+        get_thread_description: Option<FnGetThreadDesc>,
+        create_waitable_timer_ex_w: Option<FnCreateWaitableTimerExW>,
+        set_waitable_timer_ex: Option<FnSetWaitableTimerEx>,
+        get_logical_proc_info_ex: Option<FnGetLogicalProcInfoEx>,
+        switch_to_thread: Option<FnSwitchToThread>,
+        get_current_proc_num_ex: Option<FnGetCurrentProcNumEx>,
+        convert_thread_to_fiber: Option<FnConvertThreadToFiber>,
+        convert_thread_to_fiber_ex: Option<FnConvertThreadToFiberEx>,
+        convert_fiber_to_thread: Option<FnConvertFiberToThread>,
+        create_fiber: Option<FnCreateFiber>,
+        create_fiber_ex: Option<FnCreateFiberEx>,
+        switch_to_fiber: Option<FnSwitchToFiber>,
+        delete_fiber: Option<FnDeleteFiber>,
+    }
+
+    impl Win64KernelProcs {
+        unsafe fn load() -> Self {
+            let h_kb = LoadLibraryA(c"kernelbase.dll".as_ptr().cast::<u8>());
+            let h_k32 = LoadLibraryA(c"kernel32.dll".as_ptr().cast::<u8>());
+            macro_rules! ksym {
+                ($name:expr, $ty:ty) => {{
+                    let mut p = if !h_kb.is_null() {
+                        GetProcAddress(h_kb, $name.as_ptr().cast::<u8>())
+                    } else {
+                        ptr::null()
+                    };
+                    if p.is_null() && !h_k32.is_null() {
+                        p = GetProcAddress(h_k32, $name.as_ptr().cast::<u8>());
+                    }
+                    if p.is_null() {
+                        None
+                    } else {
+                        Some(std::mem::transmute::<*const c_void, $ty>(p))
+                    }
+                }};
+            }
+            Self {
+                virtual_alloc: ksym!(c"VirtualAlloc", FnVirtualAlloc),
+                virtual_alloc2: ksym!(c"VirtualAlloc2", FnVirtualAlloc2),
+                create_file_mapping2: ksym!(c"CreateFileMapping2", FnCreateFileMapping2),
+                map_view_of_file3: ksym!(c"MapViewOfFile3", FnMapViewOfFile3),
+                unmap_view_of_file: ksym!(c"UnmapViewOfFile", FnUnmapViewOfFile),
+                unmap_view_of_file2: ksym!(c"UnmapViewOfFile2", FnUnmapViewOfFile2),
+                set_thread_description: ksym!(c"SetThreadDescription", FnSetThreadDesc),
+                get_thread_description: ksym!(c"GetThreadDescription", FnGetThreadDesc),
+                create_waitable_timer_ex_w: ksym!(
+                    c"CreateWaitableTimerExW",
+                    FnCreateWaitableTimerExW
+                ),
+                set_waitable_timer_ex: ksym!(c"SetWaitableTimerEx", FnSetWaitableTimerEx),
+                get_logical_proc_info_ex: ksym!(
+                    c"GetLogicalProcessorInformationEx",
+                    FnGetLogicalProcInfoEx
+                ),
+                switch_to_thread: ksym!(c"SwitchToThread", FnSwitchToThread),
+                get_current_proc_num_ex: ksym!(
+                    c"GetCurrentProcessorNumberEx",
+                    FnGetCurrentProcNumEx
+                ),
+                convert_thread_to_fiber: ksym!(c"ConvertThreadToFiber", FnConvertThreadToFiber),
+                convert_thread_to_fiber_ex: ksym!(
+                    c"ConvertThreadToFiberEx",
+                    FnConvertThreadToFiberEx
+                ),
+                convert_fiber_to_thread: ksym!(c"ConvertFiberToThread", FnConvertFiberToThread),
+                create_fiber: ksym!(c"CreateFiber", FnCreateFiber),
+                create_fiber_ex: ksym!(c"CreateFiberEx", FnCreateFiberEx),
+                switch_to_fiber: ksym!(c"SwitchToFiber", FnSwitchToFiber),
+                delete_fiber: ksym!(c"DeleteFiber", FnDeleteFiber),
+            }
+        }
+    }
+
     struct CounterSlot {
         dll_name: String,
         symbol_name: String,
@@ -1271,7 +1441,10 @@ mod win64_exec {
         argv_ptrs: Mutex<Pin<Box<[usize]>>>,
         tls_callback_vas: Vec<u64>,
         sys_services: Arc<SysServicesRuntime>,
+        threading: Arc<ThreadingRuntime>,
         d3d12_com: Arc<D3D12ComBridge>,
+        dstorage_com: Arc<DStorageComBridge>,
+        kernel_procs: Win64KernelProcs,
         audio_input_com: Arc<AudioInputComBridge>,
         input_runtime: Arc<InputRuntime>,
         xinput_poller: Mutex<Win32XInputPoller>,
@@ -2408,6 +2581,510 @@ mod win64_exec {
         0
     }
 
+    unsafe extern "win64" fn hle_d3d12_xbox_create_device(
+        _p_adapter: *mut c_void,
+        _p_params: *const c_void,
+        _riid: *const c_void,
+        pp_device: *mut *mut c_void,
+    ) -> i32 {
+        if pp_device.is_null() {
+            return al_hle::d3d12_com::E_POINTER;
+        }
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return al_hle::d3d12_com::E_FAIL;
+        };
+        env.recorder.record_hle_call(
+            "d3d12_x.dll",
+            "D3D12XboxCreateDevice",
+            HleCallDisposition::Handled,
+        );
+        let ptr = env.d3d12_com.xbox_create_device();
+        *pp_device = ptr.cast::<c_void>();
+        0
+    }
+
+    unsafe extern "win64" fn hle_dstorage_get_factory(
+        riid: *const al_hle::Guid,
+        ppv: *mut *mut c_void,
+    ) -> i32 {
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return al_hle::d3d12_com::E_FAIL;
+        };
+        dstorage_get_factory_com(&env.dstorage_com, riid, ppv)
+    }
+
+    unsafe extern "win64" fn hle_dstorage_set_configuration(_cfg: *const c_void) -> i32 {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            env.recorder.record_hle_call(
+                "dstorage.dll",
+                "DStorageSetConfiguration",
+                HleCallDisposition::Handled,
+            );
+        }
+        al_hle::S_OK
+    }
+
+    unsafe extern "win64" fn hle_dstorage_create_compression_codec(
+        _format: u32,
+        _num_threads: u32,
+        _riid: *const al_hle::Guid,
+        ppv: *mut *mut c_void,
+    ) -> i32 {
+        if !ppv.is_null() {
+            *ppv = ptr::null_mut();
+        }
+        0x8000_4001u32 as i32
+    }
+
+    // ---- Win64 VirtualAlloc2 / Mapping / Thread / Fiber HLE Hooks ----
+
+    fn sanitize_vmem_protect(protect: u32) -> u32 {
+        // Strict W^X enforcement: convert RWX (0x40) requests to RW (0x04).
+        if protect == al_hle::PAGE_EXECUTE_READWRITE {
+            al_hle::PAGE_READWRITE
+        } else {
+            protect
+        }
+    }
+
+    unsafe extern "win64" fn hle_virtual_alloc2(
+        process: *mut c_void,
+        base_addr: *mut c_void,
+        size: usize,
+        alloc_type: u32,
+        protect: u32,
+        ext_params: *mut c_void,
+        param_count: u32,
+    ) -> *mut c_void {
+        let clean_prot = sanitize_vmem_protect(protect);
+        if let Some(env) = ExternalExecEnv::get_env() {
+            env.recorder.record_hle_call(
+                "kernelbase.dll",
+                "VirtualAlloc2",
+                HleCallDisposition::Handled,
+            );
+            if let Some(f) = env.kernel_procs.virtual_alloc2 {
+                return f(
+                    process,
+                    base_addr,
+                    size,
+                    alloc_type,
+                    clean_prot,
+                    ext_params,
+                    param_count,
+                );
+            }
+            if let Some(f) = env.kernel_procs.virtual_alloc {
+                return f(base_addr, size, alloc_type, clean_prot);
+            }
+        }
+        ptr::null_mut()
+    }
+
+    unsafe extern "win64" fn hle_create_file_mapping2(
+        file: *mut c_void,
+        sec_attrs: *mut c_void,
+        desired_access: u32,
+        protect: u32,
+        alloc_attrs: u32,
+        max_size: u64,
+        name: *const u16,
+        ext_params: *mut c_void,
+        param_count: u32,
+    ) -> *mut c_void {
+        let clean_prot = sanitize_vmem_protect(protect);
+        if let Some(env) = ExternalExecEnv::get_env() {
+            env.recorder.record_hle_call(
+                "kernelbase.dll",
+                "CreateFileMapping2",
+                HleCallDisposition::Handled,
+            );
+            if let Some(f) = env.kernel_procs.create_file_mapping2 {
+                return f(
+                    file,
+                    sec_attrs,
+                    desired_access,
+                    clean_prot,
+                    alloc_attrs,
+                    max_size,
+                    name,
+                    ext_params,
+                    param_count,
+                );
+            }
+        }
+        ptr::null_mut()
+    }
+
+    unsafe extern "win64" fn hle_map_view_of_file3(
+        mapping: *mut c_void,
+        process: *mut c_void,
+        base_addr: *mut c_void,
+        offset: u64,
+        view_size: usize,
+        alloc_type: u32,
+        protect: u32,
+        ext_params: *mut c_void,
+        param_count: u32,
+    ) -> *mut c_void {
+        let clean_prot = sanitize_vmem_protect(protect);
+        if let Some(env) = ExternalExecEnv::get_env() {
+            env.recorder.record_hle_call(
+                "kernelbase.dll",
+                "MapViewOfFile3",
+                HleCallDisposition::Handled,
+            );
+            if let Some(f) = env.kernel_procs.map_view_of_file3 {
+                return f(
+                    mapping,
+                    process,
+                    base_addr,
+                    offset,
+                    view_size,
+                    alloc_type,
+                    clean_prot,
+                    ext_params,
+                    param_count,
+                );
+            }
+        }
+        ptr::null_mut()
+    }
+
+    unsafe extern "win64" fn hle_unmap_view_of_file(base_addr: *const c_void) -> i32 {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            env.recorder.record_hle_call(
+                "kernel32.dll",
+                "UnmapViewOfFile",
+                HleCallDisposition::Handled,
+            );
+            if let Some(f) = env.kernel_procs.unmap_view_of_file {
+                return f(base_addr);
+            }
+        }
+        0
+    }
+
+    unsafe extern "win64" fn hle_unmap_view_of_file2(
+        process: *mut c_void,
+        base_addr: *const c_void,
+        unmap_flags: u32,
+    ) -> i32 {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            env.recorder.record_hle_call(
+                "kernelbase.dll",
+                "UnmapViewOfFile2",
+                HleCallDisposition::Handled,
+            );
+            if let Some(f) = env.kernel_procs.unmap_view_of_file2 {
+                return f(process, base_addr, unmap_flags);
+            }
+            if let Some(f) = env.kernel_procs.unmap_view_of_file {
+                return f(base_addr);
+            }
+        }
+        0
+    }
+
+    unsafe extern "win64" fn hle_set_thread_description(
+        h_thread: *mut c_void,
+        desc_w: *const u16,
+    ) -> i32 {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            if !desc_w.is_null() && (desc_w as usize) >= 0x10000 {
+                let mut len = 0usize;
+                while len < 512 && ptr::read_unaligned(desc_w.add(len)) != 0 {
+                    len += 1;
+                }
+                let words = (0..len)
+                    .map(|i| ptr::read_unaligned(desc_w.add(i)))
+                    .collect::<Vec<u16>>();
+                let desc = String::from_utf16_lossy(&words);
+                let tid_key = if h_thread.is_null() {
+                    u64::from(env.threading.get_current_thread_id(&env.recorder))
+                } else {
+                    h_thread as usize as u64
+                };
+                let _ = env
+                    .threading
+                    .set_thread_description(tid_key, desc, &env.recorder);
+            }
+            if let Some(f) = env.kernel_procs.set_thread_description {
+                return f(h_thread, desc_w);
+            }
+            return al_hle::S_OK;
+        }
+        al_hle::E_FAIL
+    }
+
+    unsafe extern "win64" fn hle_get_thread_description(
+        h_thread: *mut c_void,
+        p_desc_w: *mut *mut u16,
+    ) -> i32 {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            env.recorder.record_hle_call(
+                "kernelbase.dll",
+                "GetThreadDescription",
+                HleCallDisposition::Handled,
+            );
+            if let Some(f) = env.kernel_procs.get_thread_description {
+                return f(h_thread, p_desc_w);
+            }
+        }
+        al_hle::E_FAIL
+    }
+
+    unsafe extern "win64" fn hle_create_waitable_timer_ex_w(
+        attrs: *mut c_void,
+        name_w: *const u16,
+        flags: u32,
+        desired_access: u32,
+    ) -> *mut c_void {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            env.recorder.record_hle_call(
+                "kernel32.dll",
+                "CreateWaitableTimerExW",
+                HleCallDisposition::Handled,
+            );
+            if let Some(f) = env.kernel_procs.create_waitable_timer_ex_w {
+                return f(attrs, name_w, flags, desired_access);
+            }
+        }
+        ptr::null_mut()
+    }
+
+    unsafe extern "win64" fn hle_set_waitable_timer_ex(
+        timer: *mut c_void,
+        due_time: *const i64,
+        period: i32,
+        completion_routine: *const c_void,
+        arg: *mut c_void,
+        wake_ctx: *mut c_void,
+        tolerable_delay: u32,
+    ) -> i32 {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            env.recorder.record_hle_call(
+                "kernel32.dll",
+                "SetWaitableTimerEx",
+                HleCallDisposition::Handled,
+            );
+            if let Some(f) = env.kernel_procs.set_waitable_timer_ex {
+                return f(
+                    timer,
+                    due_time,
+                    period,
+                    completion_routine,
+                    arg,
+                    wake_ctx,
+                    tolerable_delay,
+                );
+            }
+        }
+        0
+    }
+
+    unsafe extern "win64" fn hle_get_logical_processor_info_ex(
+        rel: u32,
+        buf: *mut u8,
+        ret_len: *mut u32,
+    ) -> i32 {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            env.recorder.record_hle_call(
+                "kernel32.dll",
+                "GetLogicalProcessorInformationEx",
+                HleCallDisposition::Handled,
+            );
+            if let Some(f) = env.kernel_procs.get_logical_proc_info_ex {
+                return f(rel, buf, ret_len);
+            }
+            if ret_len.is_null() {
+                return 0;
+            }
+            let relation = match rel {
+                0 => al_hle::LogicalProcessorRelation::ProcessorCore,
+                1 => al_hle::LogicalProcessorRelation::NumaNode,
+                2 => al_hle::LogicalProcessorRelation::Cache,
+                3 => al_hle::LogicalProcessorRelation::ProcessorPackage,
+                4 => al_hle::LogicalProcessorRelation::Group,
+                _ => al_hle::LogicalProcessorRelation::All,
+            };
+            let raw = env
+                .sys_services
+                .get_logical_processor_information_ex(relation, &env.recorder)
+                .to_win64_bytes();
+            let needed = raw.len() as u32;
+            let cap = *ret_len;
+            *ret_len = needed;
+            if buf.is_null() || cap < needed {
+                SetLastError(122); // ERROR_INSUFFICIENT_BUFFER
+                return 0;
+            }
+            ptr::copy_nonoverlapping(raw.as_ptr(), buf, raw.len());
+            return 1;
+        }
+        0
+    }
+
+    unsafe extern "win64" fn hle_switch_to_thread() -> i32 {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            let _ = env.threading.switch_to_thread(&env.recorder);
+            if let Some(f) = env.kernel_procs.switch_to_thread {
+                return f();
+            }
+        }
+        std::thread::yield_now();
+        1
+    }
+
+    unsafe extern "win64" fn hle_get_current_processor_number_ex(proc_num: *mut [u8; 4]) {
+        if proc_num.is_null() {
+            return;
+        }
+        if let Some(env) = ExternalExecEnv::get_env() {
+            env.recorder.record_hle_call(
+                "kernel32.dll",
+                "GetCurrentProcessorNumberEx",
+                HleCallDisposition::Handled,
+            );
+            if let Some(f) = env.kernel_procs.get_current_proc_num_ex {
+                f(proc_num);
+                return;
+            }
+            let pn = env
+                .sys_services
+                .get_current_processor_number_ex(&env.recorder);
+            ptr::write_unaligned(proc_num, pn.to_win64_bytes());
+        }
+    }
+
+    unsafe extern "win64" fn hle_convert_thread_to_fiber(param: *mut c_void) -> *mut c_void {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            env.recorder.record_hle_call(
+                "kernel32.dll",
+                "ConvertThreadToFiber",
+                HleCallDisposition::Handled,
+            );
+            if let Some(f) = env.kernel_procs.convert_thread_to_fiber {
+                return f(param);
+            }
+        }
+        ptr::null_mut()
+    }
+
+    unsafe extern "win64" fn hle_convert_thread_to_fiber_ex(
+        param: *mut c_void,
+        flags: u32,
+    ) -> *mut c_void {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            env.recorder.record_hle_call(
+                "kernel32.dll",
+                "ConvertThreadToFiberEx",
+                HleCallDisposition::Handled,
+            );
+            if let Some(f) = env.kernel_procs.convert_thread_to_fiber_ex {
+                return f(param, flags);
+            }
+        }
+        ptr::null_mut()
+    }
+
+    unsafe extern "win64" fn hle_convert_fiber_to_thread() -> i32 {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            env.recorder.record_hle_call(
+                "kernel32.dll",
+                "ConvertFiberToThread",
+                HleCallDisposition::Handled,
+            );
+            if let Some(f) = env.kernel_procs.convert_fiber_to_thread {
+                return f();
+            }
+        }
+        0
+    }
+
+    unsafe extern "win64" fn hle_create_fiber(
+        stack_size: usize,
+        start_addr: *const c_void,
+        param: *mut c_void,
+    ) -> *mut c_void {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            env.recorder.record_hle_call(
+                "kernel32.dll",
+                "CreateFiber",
+                HleCallDisposition::Handled,
+            );
+            if let Some(f) = env.kernel_procs.create_fiber {
+                return f(stack_size, start_addr, param);
+            }
+        }
+        ptr::null_mut()
+    }
+
+    unsafe extern "win64" fn hle_create_fiber_ex(
+        stack_commit: usize,
+        stack_reserve: usize,
+        flags: u32,
+        start_addr: *const c_void,
+        param: *mut c_void,
+    ) -> *mut c_void {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            env.recorder.record_hle_call(
+                "kernel32.dll",
+                "CreateFiberEx",
+                HleCallDisposition::Handled,
+            );
+            if let Some(f) = env.kernel_procs.create_fiber_ex {
+                return f(stack_commit, stack_reserve, flags, start_addr, param);
+            }
+        }
+        ptr::null_mut()
+    }
+
+    unsafe extern "win64" fn hle_switch_to_fiber(fiber: *mut c_void) {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            env.recorder.record_hle_call(
+                "kernel32.dll",
+                "SwitchToFiber",
+                HleCallDisposition::Handled,
+            );
+            if let Some(f) = env.kernel_procs.switch_to_fiber {
+                f(fiber);
+            }
+        }
+    }
+
+    unsafe extern "win64" fn hle_delete_fiber(fiber: *mut c_void) {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            env.recorder.record_hle_call(
+                "kernel32.dll",
+                "DeleteFiber",
+                HleCallDisposition::Handled,
+            );
+            if let Some(f) = env.kernel_procs.delete_fiber {
+                f(fiber);
+            }
+        }
+    }
+
+    unsafe extern "win64" fn hle_get_current_fiber() -> *mut c_void {
+        let mut val: usize = 0;
+        std::arch::asm!(
+            "mov {}, gs:[0x20]",
+            out(reg) val,
+            options(pure, readonly, nostack)
+        );
+        val as *mut c_void
+    }
+
+    unsafe extern "win64" fn hle_get_fiber_data() -> *mut c_void {
+        let cur = hle_get_current_fiber();
+        if cur.is_null() || (cur as usize) < 0x10000 {
+            ptr::null_mut()
+        } else {
+            ptr::read_unaligned(cur.cast::<*mut c_void>())
+        }
+    }
+
     unsafe extern "win64" fn hle_d3d12_serialize_root_signature(
         p_desc: *const c_void,
         version: u32,
@@ -2790,6 +3467,69 @@ mod win64_exec {
             }
             ("kernel32.dll" | "kernelbase.dll", "FlsAlloc") => hle_fls_alloc as *const () as usize,
             ("kernel32.dll" | "kernelbase.dll", "FlsFree") => hle_fls_free as *const () as usize,
+            ("kernel32.dll" | "kernelbase.dll", "VirtualAlloc2") => {
+                hle_virtual_alloc2 as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "CreateFileMapping2") => {
+                hle_create_file_mapping2 as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "MapViewOfFile3") => {
+                hle_map_view_of_file3 as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "UnmapViewOfFile") => {
+                hle_unmap_view_of_file as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "UnmapViewOfFile2") => {
+                hle_unmap_view_of_file2 as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "SetThreadDescription") => {
+                hle_set_thread_description as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "GetThreadDescription") => {
+                hle_get_thread_description as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "CreateWaitableTimerExW") => {
+                hle_create_waitable_timer_ex_w as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "SetWaitableTimerEx") => {
+                hle_set_waitable_timer_ex as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "GetLogicalProcessorInformationEx") => {
+                hle_get_logical_processor_info_ex as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "SwitchToThread") => {
+                hle_switch_to_thread as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "GetCurrentProcessorNumberEx") => {
+                hle_get_current_processor_number_ex as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "ConvertThreadToFiber") => {
+                hle_convert_thread_to_fiber as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "ConvertThreadToFiberEx") => {
+                hle_convert_thread_to_fiber_ex as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "ConvertFiberToThread") => {
+                hle_convert_fiber_to_thread as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "CreateFiber") => {
+                hle_create_fiber as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "CreateFiberEx") => {
+                hle_create_fiber_ex as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "SwitchToFiber") => {
+                hle_switch_to_fiber as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "DeleteFiber") => {
+                hle_delete_fiber as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "GetCurrentFiber") => {
+                hle_get_current_fiber as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "GetFiberData") => {
+                hle_get_fiber_data as *const () as usize
+            }
             ("msvcrt.dll" | "ucrtbase.dll", "exit") => hle_msvcrt_exit as *const () as usize,
             ("msvcrt.dll" | "ucrtbase.dll", "_exit") => {
                 hle_msvcrt_underscore_exit as *const () as usize
@@ -2824,15 +3564,39 @@ mod win64_exec {
             ("dxgi.dll", "CreateDXGIFactory2") if !host_dx_passthrough => {
                 hle_create_dxgi_factory2 as *const () as usize
             }
-            ("d3d12.dll", "D3D12CreateDevice") if !host_dx_passthrough => {
+            ("d3d12.dll" | "d3d12_x.dll" | "d3d12_xs.dll", "D3D12CreateDevice")
+                if !host_dx_passthrough =>
+            {
                 hle_d3d12_create_device as *const () as usize
             }
-            ("d3d12.dll", "D3D12SerializeRootSignature") if !host_dx_passthrough => {
+            ("d3d12.dll" | "d3d12_x.dll" | "d3d12_xs.dll", "D3D12XboxCreateDevice")
+                if !host_dx_passthrough =>
+            {
+                hle_d3d12_xbox_create_device as *const () as usize
+            }
+            ("d3d12.dll" | "d3d12_x.dll" | "d3d12_xs.dll", "D3D12SerializeRootSignature")
+                if !host_dx_passthrough =>
+            {
                 hle_d3d12_serialize_root_signature as *const () as usize
             }
-            ("d3d12.dll", "D3D12SerializeVersionedRootSignature") if !host_dx_passthrough => {
+            (
+                "d3d12.dll" | "d3d12_x.dll" | "d3d12_xs.dll",
+                "D3D12SerializeVersionedRootSignature",
+            ) if !host_dx_passthrough => {
                 hle_d3d12_serialize_versioned_root_signature as *const () as usize
             }
+            (
+                "dstorage.dll" | "dstoragecore.dll" | "dstorage_x.dll" | "dstorage_xs.dll",
+                "DStorageGetFactory",
+            ) => hle_dstorage_get_factory as *const () as usize,
+            (
+                "dstorage.dll" | "dstoragecore.dll" | "dstorage_x.dll" | "dstorage_xs.dll",
+                "DStorageSetConfiguration" | "DStorageSetConfiguration1",
+            ) => hle_dstorage_set_configuration as *const () as usize,
+            (
+                "dstorage.dll" | "dstoragecore.dll" | "dstorage_x.dll" | "dstorage_xs.dll",
+                "DStorageCreateCompressionCodec",
+            ) => hle_dstorage_create_compression_codec as *const () as usize,
             ("xaudio2_9.dll" | "xaudio2_9redist.dll", "XAudio2Create") => {
                 hle_xaudio2_create as *const () as usize
             }
@@ -2889,6 +3653,29 @@ mod win64_exec {
         ("kernel32.dll", "ExitThread"),
         ("kernel32.dll", "ExitProcess"),
         ("kernel32.dll", "TerminateProcess"),
+        ("kernel32.dll", "FlsAlloc"),
+        ("kernel32.dll", "FlsFree"),
+        ("kernel32.dll", "VirtualAlloc2"),
+        ("kernel32.dll", "CreateFileMapping2"),
+        ("kernel32.dll", "MapViewOfFile3"),
+        ("kernel32.dll", "UnmapViewOfFile"),
+        ("kernel32.dll", "UnmapViewOfFile2"),
+        ("kernel32.dll", "SetThreadDescription"),
+        ("kernel32.dll", "GetThreadDescription"),
+        ("kernel32.dll", "CreateWaitableTimerExW"),
+        ("kernel32.dll", "SetWaitableTimerEx"),
+        ("kernel32.dll", "GetLogicalProcessorInformationEx"),
+        ("kernel32.dll", "SwitchToThread"),
+        ("kernel32.dll", "GetCurrentProcessorNumberEx"),
+        ("kernel32.dll", "ConvertThreadToFiber"),
+        ("kernel32.dll", "ConvertThreadToFiberEx"),
+        ("kernel32.dll", "ConvertFiberToThread"),
+        ("kernel32.dll", "CreateFiber"),
+        ("kernel32.dll", "CreateFiberEx"),
+        ("kernel32.dll", "SwitchToFiber"),
+        ("kernel32.dll", "DeleteFiber"),
+        ("kernel32.dll", "GetCurrentFiber"),
+        ("kernel32.dll", "GetFiberData"),
         ("ntdll.dll", "RtlLookupFunctionEntry"),
         ("bcrypt.dll", "BCryptGenRandom"),
         ("xinput1_4.dll", "XInputGetState"),
@@ -2902,8 +3689,17 @@ mod win64_exec {
         ("dxgi.dll", "CreateDXGIFactory1"),
         ("dxgi.dll", "CreateDXGIFactory2"),
         ("d3d12.dll", "D3D12CreateDevice"),
+        ("d3d12.dll", "D3D12XboxCreateDevice"),
         ("d3d12.dll", "D3D12SerializeRootSignature"),
         ("d3d12.dll", "D3D12SerializeVersionedRootSignature"),
+        ("d3d12_x.dll", "D3D12XboxCreateDevice"),
+        ("d3d12_xs.dll", "D3D12XboxCreateDevice"),
+        ("dstorage.dll", "DStorageGetFactory"),
+        ("dstorage.dll", "DStorageSetConfiguration"),
+        ("dstorage.dll", "DStorageSetConfiguration1"),
+        ("dstoragecore.dll", "DStorageGetFactory"),
+        ("dstorage_x.dll", "DStorageGetFactory"),
+        ("dstorage_xs.dll", "DStorageGetFactory"),
         ("xaudio2_9.dll", "XAudio2Create"),
         ("xaudio2_9redist.dll", "XAudio2Create"),
         ("gameinput.dll", "GameInputCreate"),
@@ -3089,10 +3885,30 @@ mod win64_exec {
         let uniq = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
+        let next_handle = Arc::new(AtomicU64::new(0x5000_0000));
+        let threading = Arc::new(ThreadingRuntime::new(Arc::clone(&next_handle)));
+        let vfs = Arc::new(VfsRouter::new(Arc::new(AtomicU64::new(0x6000_0000))));
+        if let Some(exe_dir) = Path::new(guest_exe_path).parent() {
+            if exe_dir.is_dir() {
+                let _ = vfs.mount_root("T:\\", exe_dir);
+            }
+        }
         let cache_dir = std::env::temp_dir().join(format!("al_ext_exec_alsc_{uniq}"));
         let shader_cache = Arc::new(LocalShaderCache::new(&cache_dir)?);
-        let d3d12_com = D3D12ComBridge::new(caps, budget, vk_dev, None, recorder.clone())?;
+        let d3d12_com = D3D12ComBridge::new(
+            caps,
+            budget,
+            vk_dev,
+            Some(Arc::clone(&threading)),
+            recorder.clone(),
+        )?;
         d3d12_com.attach_shader_cache(shader_cache);
+        let dstorage_com = DStorageComBridge::new(
+            vfs,
+            Some(Arc::clone(&threading)),
+            Some(Arc::clone(&d3d12_com)),
+            recorder.clone(),
+        );
         if config.capture_present_png.is_some() {
             if config.host_dx_passthrough {
                 return Err(AlError::invalid_input(
@@ -3153,9 +3969,7 @@ mod win64_exec {
         };
 
         // 2. Register .pdata SEH functions in both HLE SysServicesRuntime and Windows OS unwinder
-        let next_handle = Arc::new(AtomicU64::new(0x5000_0000));
-        let threading = Arc::new(al_hle::ThreadingRuntime::new(Arc::clone(&next_handle)));
-        let sys_services = Arc::new(SysServicesRuntime::new(next_handle, threading));
+        let sys_services = Arc::new(SysServicesRuntime::new(next_handle, Arc::clone(&threading)));
         sys_services.register_unwind_table(
             actual_base,
             u64::from(pe.optional.size_of_image),
@@ -3184,6 +3998,7 @@ mod win64_exec {
         ptrs.push(0);
 
         let ws2 = unsafe { Ws2Procs::load() };
+        let kernel_procs = unsafe { Win64KernelProcs::load() };
         let (flushall_fn, getmainargs_fn) = unsafe {
             let h_crt = LoadLibraryA(c"msvcrt.dll".as_ptr().cast::<u8>());
             if h_crt.is_null() {
@@ -3224,8 +4039,14 @@ mod win64_exec {
         };
         if !config.host_dx_passthrough {
             register_syn("d3d12.dll");
+            register_syn("d3d12_x.dll");
+            register_syn("d3d12_xs.dll");
             register_syn("dxgi.dll");
         }
+        register_syn("dstorage.dll");
+        register_syn("dstoragecore.dll");
+        register_syn("dstorage_x.dll");
+        register_syn("dstorage_xs.dll");
         register_syn("xinput1_4.dll");
         register_syn("xinput1_3.dll");
         register_syn("xinput9_1_0.dll");
@@ -3244,7 +4065,10 @@ mod win64_exec {
             argv_ptrs: Mutex::new(Pin::new(ptrs.into_boxed_slice())),
             tls_callback_vas,
             sys_services,
+            threading,
             d3d12_com,
+            dstorage_com,
+            kernel_procs,
             audio_input_com,
             input_runtime,
             xinput_poller: Mutex::new(xinput_poller),
@@ -4062,5 +4886,40 @@ mod tests {
             assert_eq!(rep.guest_exit_code, 42);
         }
         loader.join().unwrap();
+    }
+
+    #[test]
+    fn external_pe64_classifies_build2_win64_fibers_vmem_d3d12x_and_dstorage_as_hle_intercepted() {
+        let pairs: [(&str, &str); 14] = [
+            ("kernel32.dll", "VirtualAlloc2"),
+            ("api-ms-win-core-memory-l1-1-6.dll", "CreateFileMapping2"),
+            ("api-ms-win-core-memory-l1-1-6.dll", "MapViewOfFile3"),
+            ("kernelbase.dll", "UnmapViewOfFile2"),
+            (
+                "api-ms-win-core-processthreads-l1-1-3.dll",
+                "SetThreadDescription",
+            ),
+            ("kernelbase.dll", "GetThreadDescription"),
+            ("kernel32.dll", "SetWaitableTimerEx"),
+            ("kernel32.dll", "GetCurrentProcessorNumberEx"),
+            ("kernel32.dll", "ConvertThreadToFiberEx"),
+            ("kernel32.dll", "CreateFiberEx"),
+            ("kernel32.dll", "SwitchToFiber"),
+            ("kernel32.dll", "DeleteFiber"),
+            ("d3d12_x.dll", "D3D12XboxCreateDevice"),
+            ("dstorage.dll", "DStorageGetFactory"),
+        ];
+        for (dll, sym) in pairs {
+            let imp = ImportSymbol::ByName {
+                hint: 0,
+                name: sym.to_owned(),
+            };
+            let kind = classify_external_binding(dll, &imp, sym, false);
+            assert_eq!(
+                kind,
+                ExternalSymbolBindingKind::HleIntercepted,
+                "expected HleIntercepted for {dll}!{sym}"
+            );
+        }
     }
 }

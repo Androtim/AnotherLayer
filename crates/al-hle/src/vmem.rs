@@ -29,6 +29,15 @@ pub const MEM_RESERVE: u32 = 0x0000_2000;
 pub const MEM_DECOMMIT: u32 = 0x0000_4000;
 pub const MEM_RELEASE: u32 = 0x0000_8000;
 pub const MEM_FREE: u32 = 0x0001_0000;
+pub const MEM_RESERVE_PLACEHOLDER: u32 = 0x0004_0000;
+pub const MEM_REPLACE_PLACEHOLDER: u32 = 0x0000_4000;
+pub const MEM_COALESCE_PLACEHOLDERS: u32 = 0x0000_0001;
+pub const MEM_PRESERVE_PLACEHOLDER: u32 = 0x0000_0002;
+pub const SEC_COMMIT: u32 = 0x0800_0000;
+pub const SEC_RESERVE: u32 = 0x0400_0000;
+pub const FILE_MAP_WRITE: u32 = 0x0002;
+pub const FILE_MAP_READ: u32 = 0x0004;
+pub const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
 
 /// Win32 page protection flags (`W^X` enforced: `RWX` is strictly rejected).
 pub const PAGE_NOACCESS: u32 = 0x01;
@@ -55,6 +64,25 @@ const HEAP_BLOCK_ALIGNMENT: u64 = 16;
 /// Handle identifying a Win64 guest heap instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HeapHandle(pub u64);
+
+/// Handle identifying a `CreateFileMapping2` section object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FileMappingHandle(pub u64);
+
+/// Win32 `MEM_ADDRESS_REQUIREMENTS` for `VirtualAlloc2` and `MapViewOfFile3`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MemAddressRequirements {
+    pub lowest_starting_address: u64,
+    pub highest_ending_address: u64,
+    pub alignment: u64,
+}
+
+/// Extended parameter passed to `VirtualAlloc2` / `CreateFileMapping2` / `MapViewOfFile3`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemExtendedParameter {
+    AddressRequirements(MemAddressRequirements),
+    NumaNode(u32),
+}
 
 /// Default process heap handle returned by `GetProcessHeap`.
 pub const DEFAULT_PROCESS_HEAP: HeapHandle = HeapHandle(0x0001_0000);
@@ -258,11 +286,21 @@ struct PageEntry {
 }
 
 #[derive(Debug, Clone)]
+struct FileMappingSection {
+    max_size: u64,
+    max_protect: PageProtection,
+    committed: bool,
+    backing: Arc<Mutex<Vec<u8>>>,
+}
+
+#[derive(Debug, Clone)]
 struct VmemRegion {
     base: u64,
     size: u64,
     va_span: u64,
     alloc_protect: PageProtection,
+    is_placeholder: bool,
+    mapping_backing: Option<(Arc<Mutex<Vec<u8>>>, u64)>,
     pages: Vec<PageEntry>,
     page_data: BTreeMap<u64, Vec<u8>>,
 }
@@ -373,6 +411,9 @@ struct VmemState {
     va_limit: u64,
     free_va_ranges: BTreeMap<u64, u64>,
     regions: BTreeMap<u64, VmemRegion>,
+    next_mapping_id: u64,
+    file_mappings: BTreeMap<u64, FileMappingSection>,
+    mapped_views: BTreeMap<u64, u64>,
     next_heap_id: u64,
     heaps: BTreeMap<u64, HeapState>,
     ptr_to_heap: BTreeMap<u64, u64>,
@@ -407,6 +448,9 @@ impl GuestVmemManager {
             va_limit: DEFAULT_VA_LIMIT,
             free_va_ranges: BTreeMap::new(),
             regions: BTreeMap::new(),
+            next_mapping_id: 0x0002_0000,
+            file_mappings: BTreeMap::new(),
+            mapped_views: BTreeMap::new(),
             next_heap_id: DEFAULT_PROCESS_HEAP.0 + 0x1000,
             heaps: BTreeMap::new(),
             ptr_to_heap: BTreeMap::new(),
@@ -486,6 +530,258 @@ impl GuestVmemManager {
         )?;
         self.total_virtual_allocs.fetch_add(1, Ordering::Relaxed);
         Ok(base)
+    }
+
+    /// Win32 `VirtualAlloc2`: supports placeholder reservation/replacement, custom alignment,
+    /// address-window constraints (`MEM_ADDRESS_REQUIREMENTS`), and strict `W^X`.
+    pub fn virtual_alloc2(
+        &self,
+        addr: Option<u64>,
+        size: u64,
+        alloc_type: u32,
+        protect: u32,
+        extended_params: &[MemExtendedParameter],
+    ) -> Result<u64, AlError> {
+        let (validated_prot, guard_flag) = self.validate_wx_with_guard(protect)?;
+        let req_addr = addr.filter(|&a| a != 0);
+        let addr_reqs = extract_addr_requirements(extended_params)?;
+        let is_placeholder = (alloc_type & MEM_RESERVE_PLACEHOLDER) != 0;
+        let is_replace =
+            (alloc_type & MEM_REPLACE_PLACEHOLDER) != 0 && (alloc_type & MEM_RESERVE) != 0;
+
+        if is_placeholder
+            && ((alloc_type & MEM_COMMIT) != 0 || validated_prot != PageProtection::NoAccess)
+        {
+            return Err(AlError::invalid_input(
+                "hle::vmem",
+                "MEM_RESERVE_PLACEHOLDER requires MEM_RESERVE | MEM_RESERVE_PLACEHOLDER and PAGE_NOACCESS",
+            ));
+        }
+
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let base = if is_replace {
+            let target = req_addr.ok_or_else(|| {
+                AlError::invalid_input(
+                    "hle::vmem",
+                    "MEM_REPLACE_PLACEHOLDER requires non-null target address",
+                )
+            })?;
+            replace_placeholder_locked(
+                &mut guard,
+                target,
+                size,
+                (alloc_type & MEM_COMMIT) != 0,
+                validated_prot,
+                guard_flag,
+                None,
+            )?
+        } else {
+            virtual_alloc2_locked(
+                &mut guard,
+                req_addr,
+                size,
+                alloc_type,
+                validated_prot,
+                guard_flag,
+                is_placeholder,
+                addr_reqs,
+            )?
+        };
+        self.total_virtual_allocs.fetch_add(1, Ordering::Relaxed);
+        Ok(base)
+    }
+
+    /// Win32 `CreateFileMapping2`: creates a virtual section backed by anonymous pagefile storage
+    /// with strict `W^X` protection enforcement.
+    pub fn create_file_mapping2(
+        &self,
+        protect: u32,
+        maximum_size: u64,
+        extended_params: &[MemExtendedParameter],
+    ) -> Result<FileMappingHandle, AlError> {
+        if maximum_size == 0 {
+            return Err(AlError::invalid_input(
+                "hle::vmem",
+                "CreateFileMapping2 requires non-zero maximum_size",
+            ));
+        }
+        let sec_flags = protect & 0xFF00_0000;
+        let page_prot = protect & 0x00FF_FFFF;
+        let _ = extract_addr_requirements(extended_params)?;
+        let (max_protect, has_guard) = self.validate_wx_with_guard(page_prot)?;
+        if has_guard {
+            return Err(AlError::invalid_input(
+                "hle::vmem",
+                "CreateFileMapping2 does not permit PAGE_GUARD",
+            ));
+        }
+        let aligned_max = align_up_checked(maximum_size, GUEST_PAGE_SIZE)?;
+        let committed = (sec_flags & SEC_RESERVE) == 0;
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = guard.next_mapping_id;
+        guard.next_mapping_id += 1;
+        guard.file_mappings.insert(
+            id,
+            FileMappingSection {
+                max_size: aligned_max,
+                max_protect,
+                committed,
+                backing: Arc::new(Mutex::new(vec![0u8; aligned_max as usize])),
+            },
+        );
+        Ok(FileMappingHandle(id))
+    }
+
+    /// Win32 `MapViewOfFile3`: maps a file mapping section view into guest VA space,
+    /// supporting `MEM_REPLACE_PLACEHOLDER` and `MemAddressRequirements`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn map_view_of_file3(
+        &self,
+        mapping: FileMappingHandle,
+        base_address: Option<u64>,
+        offset: u64,
+        view_size: u64,
+        alloc_type: u32,
+        page_protection: u32,
+        extended_params: &[MemExtendedParameter],
+    ) -> Result<u64, AlError> {
+        if (offset % GUEST_ALLOC_GRANULARITY) != 0 {
+            return Err(AlError::invalid_input(
+                "hle::vmem",
+                format!("MapViewOfFile3 offset 0x{offset:x} must be 64 KiB aligned"),
+            ));
+        }
+        let (prot, has_guard) = self.validate_wx_with_guard(page_protection)?;
+        if has_guard {
+            return Err(AlError::invalid_input(
+                "hle::vmem",
+                "MapViewOfFile3 cannot combine PAGE_GUARD",
+            ));
+        }
+        let addr_reqs = extract_addr_requirements(extended_params)?;
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let section = guard
+            .file_mappings
+            .get(&mapping.0)
+            .cloned()
+            .ok_or_else(|| {
+                AlError::invalid_input(
+                    "hle::vmem",
+                    format!("unknown file mapping handle 0x{:x}", mapping.0),
+                )
+            })?;
+        if prot.is_writable() && !section.max_protect.is_writable() {
+            return Err(AlError::invalid_input(
+                "hle::vmem",
+                "MapViewOfFile3 requested write access on read-only section",
+            ));
+        }
+        if offset >= section.max_size {
+            return Err(AlError::invalid_input(
+                "hle::vmem",
+                "MapViewOfFile3 offset exceeds section maximum size",
+            ));
+        }
+        let effective_size = if view_size == 0 {
+            section.max_size - offset
+        } else {
+            let aligned = align_up_checked(view_size, GUEST_PAGE_SIZE)?;
+            if offset.saturating_add(aligned) > section.max_size {
+                return Err(AlError::invalid_input(
+                    "hle::vmem",
+                    "MapViewOfFile3 view range exceeds section maximum size",
+                ));
+            }
+            aligned
+        };
+
+        let is_replace = (alloc_type & MEM_REPLACE_PLACEHOLDER) != 0;
+        let view_base = if is_replace {
+            let target = base_address.filter(|&a| a != 0).ok_or_else(|| {
+                AlError::invalid_input(
+                    "hle::vmem",
+                    "MapViewOfFile3(MEM_REPLACE_PLACEHOLDER) requires non-null base_address",
+                )
+            })?;
+            replace_placeholder_locked(
+                &mut guard,
+                target,
+                effective_size,
+                section.committed,
+                prot,
+                false,
+                Some((Arc::clone(&section.backing), offset)),
+            )?
+        } else {
+            let base = virtual_alloc2_locked(
+                &mut guard,
+                base_address.filter(|&a| a != 0),
+                effective_size,
+                MEM_RESERVE | if section.committed { MEM_COMMIT } else { 0 },
+                prot,
+                false,
+                false,
+                addr_reqs,
+            )?;
+            if let Some(reg) = guard.regions.get_mut(&base) {
+                reg.mapping_backing = Some((Arc::clone(&section.backing), offset));
+            }
+            base
+        };
+        guard.mapped_views.insert(view_base, mapping.0);
+        self.total_virtual_allocs.fetch_add(1, Ordering::Relaxed);
+        Ok(view_base)
+    }
+
+    /// Win32 `UnmapViewOfFile` / `UnmapViewOfFile2`: unmaps a view created by `MapViewOfFile3`
+    /// and returns `MEM_RELEASE` (or restores placeholder if `MEM_PRESERVE_PLACEHOLDER` is set).
+    pub fn unmap_view_of_file(&self, base_address: u64, flags: u32) -> Result<(), AlError> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.mapped_views.remove(&base_address).ok_or_else(|| {
+            AlError::invalid_input(
+                "hle::vmem",
+                format!("UnmapViewOfFile2 unknown view base 0x{base_address:016x}"),
+            )
+        })?;
+        if (flags & MEM_PRESERVE_PLACEHOLDER) != 0 {
+            let reg = guard.regions.get_mut(&base_address).ok_or_else(|| {
+                AlError::invalid_input("hle::vmem", "missing mapped region for UnmapViewOfFile2")
+            })?;
+            reg.mapping_backing = None;
+            reg.is_placeholder = true;
+            reg.alloc_protect = PageProtection::NoAccess;
+            for p in &mut reg.pages {
+                p.committed = false;
+                p.protect = PageProtection::NoAccess;
+                p.guard = false;
+            }
+            reg.page_data.clear();
+        } else {
+            let _ = virtual_free_locked(&mut guard, base_address, 0, MEM_RELEASE)?;
+        }
+        Ok(())
+    }
+
+    /// Closes a `CreateFileMapping2` handle (existing mapped views continue holding `Arc` backing).
+    pub fn close_file_mapping(&self, mapping: FileMappingHandle) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .file_mappings
+            .remove(&mapping.0)
+            .is_some()
     }
 
     /// Win32 `VirtualProtect`: updates page protections on committed pages and returns old protection.
@@ -670,6 +966,20 @@ impl GuestVmemManager {
                 });
             }
         }
+        if let Some((backing, map_off)) = &region.mapping_backing {
+            let rel_off = map_off.saturating_add(addr - region.base) as usize;
+            let mut slice = backing
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if rel_off.saturating_add(data.len()) <= slice.len() {
+                slice[rel_off..rel_off + data.len()].copy_from_slice(data);
+                return Ok(());
+            }
+            return Err(GuestMemoryFault::AccessViolation {
+                fault_va: addr,
+                is_write: true,
+            });
+        }
         let mut cursor = 0usize;
         while cursor < data.len() {
             let cur_va = addr + cursor as u64;
@@ -758,6 +1068,20 @@ impl GuestVmemManager {
                     is_write: false,
                 });
             }
+        }
+        if let Some((backing, map_off)) = &region.mapping_backing {
+            let rel_off = map_off.saturating_add(addr - region.base) as usize;
+            let slice = backing
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if rel_off.saturating_add(len) <= slice.len() {
+                out.copy_from_slice(&slice[rel_off..rel_off + len]);
+                return Ok(out);
+            }
+            return Err(GuestMemoryFault::AccessViolation {
+                fault_va: addr,
+                is_write: false,
+            });
         }
         let mut cursor = 0usize;
         while cursor < len {
@@ -1283,34 +1607,99 @@ fn find_region_mut(
     Ok((base, region))
 }
 
-fn allocate_va_span(state: &mut VmemState, va_span: u64) -> Result<u64, AlError> {
-    let found = state
-        .free_va_ranges
-        .iter()
-        .find(|(_, len)| **len >= va_span)
-        .map(|(s, l)| (*s, *l));
-    if let Some((start, avail)) = found {
-        state.free_va_ranges.remove(&start);
-        if avail > va_span {
-            state
-                .free_va_ranges
-                .insert(start + va_span, avail - va_span);
+fn extract_addr_requirements(
+    extended_params: &[MemExtendedParameter],
+) -> Result<MemAddressRequirements, AlError> {
+    let mut req = MemAddressRequirements::default();
+    for p in extended_params {
+        if let MemExtendedParameter::AddressRequirements(r) = p {
+            if r.alignment != 0 && (!r.alignment.is_power_of_two() || r.alignment < GUEST_PAGE_SIZE)
+            {
+                return Err(AlError::invalid_input(
+                    "hle::vmem",
+                    format!(
+                        "MEM_ADDRESS_REQUIREMENTS invalid alignment 0x{:x}",
+                        r.alignment
+                    ),
+                ));
+            }
+            if r.highest_ending_address != 0
+                && r.highest_ending_address <= r.lowest_starting_address
+            {
+                return Err(AlError::invalid_input(
+                    "hle::vmem",
+                    "MEM_ADDRESS_REQUIREMENTS highest_ending_address must exceed lowest_starting_address",
+                ));
+            }
+            req = *r;
         }
-        return Ok(start);
     }
-    let addr = state.next_va_cursor;
-    let next = addr
-        .checked_add(va_span)
-        .ok_or_else(|| AlError::new(ErrorKind::BudgetExhausted, "hle::vmem", "VA overflow"))?;
-    if next > state.va_limit {
+    Ok(req)
+}
+
+fn allocate_va_span_aligned(
+    state: &mut VmemState,
+    va_span: u64,
+    req: MemAddressRequirements,
+) -> Result<u64, AlError> {
+    let align = req.alignment.max(GUEST_ALLOC_GRANULARITY);
+    let min_addr = req.lowest_starting_address.max(DEFAULT_VA_BASE);
+    let max_end = if req.highest_ending_address == 0 {
+        state.va_limit
+    } else {
+        req.highest_ending_address.min(state.va_limit)
+    };
+    if min_addr >= max_end {
         return Err(AlError::new(
             ErrorKind::BudgetExhausted,
             "hle::vmem",
-            "guest VA space exhausted",
+            "guest VA window empty for MEM_ADDRESS_REQUIREMENTS",
         ));
     }
+
+    let mut chosen: Option<(u64, u64, u64)> = None;
+    for (&fs, &fl) in &state.free_va_ranges {
+        let fe = fs + fl;
+        let cand_start = align_up_checked(fs.max(min_addr), align)?;
+        if cand_start.saturating_add(va_span) <= fe.min(max_end) {
+            chosen = Some((fs, fl, cand_start));
+            break;
+        }
+    }
+    if let Some((fs, fl, cand_start)) = chosen {
+        state.free_va_ranges.remove(&fs);
+        let fe = fs + fl;
+        if cand_start > fs {
+            insert_coalesced_range(&mut state.free_va_ranges, fs, cand_start - fs);
+        }
+        let cand_end = cand_start + va_span;
+        if fe > cand_end {
+            insert_coalesced_range(&mut state.free_va_ranges, cand_end, fe - cand_end);
+        }
+        return Ok(cand_start);
+    }
+
+    let cursor_start = state.next_va_cursor.max(min_addr);
+    let aligned_addr = align_up_checked(cursor_start, align)?;
+    let next = aligned_addr
+        .checked_add(va_span)
+        .ok_or_else(|| AlError::new(ErrorKind::BudgetExhausted, "hle::vmem", "VA overflow"))?;
+    if next > max_end {
+        return Err(AlError::new(
+            ErrorKind::BudgetExhausted,
+            "hle::vmem",
+            "guest VA space exhausted for address requirements",
+        ));
+    }
+    if aligned_addr > state.next_va_cursor {
+        insert_coalesced_range(
+            &mut state.free_va_ranges,
+            state.next_va_cursor,
+            aligned_addr - state.next_va_cursor,
+        );
+    }
     state.next_va_cursor = next;
-    Ok(addr)
+    Ok(aligned_addr)
 }
 
 fn reserve_specific_va_span(
@@ -1373,6 +1762,29 @@ fn virtual_alloc_locked(
     prot: PageProtection,
     guard_flag: bool,
 ) -> Result<u64, AlError> {
+    virtual_alloc2_locked(
+        state,
+        req_addr,
+        size,
+        alloc_type,
+        prot,
+        guard_flag,
+        false,
+        MemAddressRequirements::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn virtual_alloc2_locked(
+    state: &mut VmemState,
+    req_addr: Option<u64>,
+    size: u64,
+    alloc_type: u32,
+    prot: PageProtection,
+    guard_flag: bool,
+    is_placeholder: bool,
+    addr_reqs: MemAddressRequirements,
+) -> Result<u64, AlError> {
     if size == 0 {
         return Err(AlError::invalid_input(
             "hle::vmem",
@@ -1411,7 +1823,7 @@ fn virtual_alloc_locked(
             let req_base = align_down(a, GUEST_ALLOC_GRANULARITY);
             reserve_specific_va_span(state, req_base, va_span)?
         }
-        None => allocate_va_span(state, va_span)?,
+        None => allocate_va_span_aligned(state, va_span, addr_reqs)?,
     };
 
     let page_count = (aligned_size / GUEST_PAGE_SIZE) as usize;
@@ -1436,11 +1848,123 @@ fn virtual_alloc_locked(
             size: aligned_size,
             va_span,
             alloc_protect: prot,
+            is_placeholder,
+            mapping_backing: None,
             pages: vec![initial_entry; page_count],
             page_data: BTreeMap::new(),
         },
     );
     Ok(base)
+}
+
+fn replace_placeholder_locked(
+    state: &mut VmemState,
+    target: u64,
+    size: u64,
+    committed: bool,
+    prot: PageProtection,
+    guard_flag: bool,
+    mapping_backing: Option<(Arc<Mutex<Vec<u8>>>, u64)>,
+) -> Result<u64, AlError> {
+    if (target % GUEST_ALLOC_GRANULARITY) != 0 || size == 0 {
+        return Err(AlError::invalid_input(
+            "hle::vmem",
+            "placeholder replacement requires 64 KiB aligned target and non-zero size",
+        ));
+    }
+    let span = align_up_checked(
+        align_up_checked(size, GUEST_PAGE_SIZE)?,
+        GUEST_ALLOC_GRANULARITY,
+    )?;
+    let end = target + span;
+    let (&reg_base, region) = state.regions.range(..=target).next_back().ok_or_else(|| {
+        AlError::invalid_input(
+            "hle::vmem",
+            format!("no placeholder region covering 0x{target:016x}"),
+        )
+    })?;
+    if !region.is_placeholder || target < reg_base || end > region.end() {
+        return Err(AlError::invalid_input(
+            "hle::vmem",
+            format!("range [0x{target:016x}, 0x{end:016x}) is not an uncommitted placeholder"),
+        ));
+    }
+    let old = state.regions.remove(&reg_base).unwrap();
+    if target > reg_base {
+        let prefix_span = target - reg_base;
+        let prefix_pages = (prefix_span / GUEST_PAGE_SIZE) as usize;
+        state.regions.insert(
+            reg_base,
+            VmemRegion {
+                base: reg_base,
+                size: prefix_span,
+                va_span: prefix_span,
+                alloc_protect: PageProtection::NoAccess,
+                is_placeholder: true,
+                mapping_backing: None,
+                pages: vec![
+                    PageEntry {
+                        committed: false,
+                        protect: PageProtection::NoAccess,
+                        guard: false
+                    };
+                    prefix_pages
+                ],
+                page_data: BTreeMap::new(),
+            },
+        );
+    }
+    if end < old.end() {
+        let suffix_span = old.end() - end;
+        let suffix_pages = (suffix_span / GUEST_PAGE_SIZE) as usize;
+        state.regions.insert(
+            end,
+            VmemRegion {
+                base: end,
+                size: suffix_span,
+                va_span: suffix_span,
+                alloc_protect: PageProtection::NoAccess,
+                is_placeholder: true,
+                mapping_backing: None,
+                pages: vec![
+                    PageEntry {
+                        committed: false,
+                        protect: PageProtection::NoAccess,
+                        guard: false
+                    };
+                    suffix_pages
+                ],
+                page_data: BTreeMap::new(),
+            },
+        );
+    }
+    let aligned_size = align_up_checked(size, GUEST_PAGE_SIZE)?;
+    let page_count = (aligned_size / GUEST_PAGE_SIZE) as usize;
+    state.regions.insert(
+        target,
+        VmemRegion {
+            base: target,
+            size: aligned_size,
+            va_span: span,
+            alloc_protect: prot,
+            is_placeholder: false,
+            mapping_backing,
+            pages: vec![
+                PageEntry {
+                    committed,
+                    protect: if committed {
+                        prot
+                    } else {
+                        PageProtection::NoAccess
+                    },
+                    guard: guard_flag,
+                };
+                page_count
+            ],
+            page_data: BTreeMap::new(),
+        },
+    );
+    Ok(target)
 }
 
 fn virtual_free_locked(
@@ -1449,6 +1973,99 @@ fn virtual_free_locked(
     size: u64,
     free_type: u32,
 ) -> Result<u64, AlError> {
+    if free_type == (MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) {
+        if size == 0
+            || (addr % GUEST_ALLOC_GRANULARITY) != 0
+            || (size % GUEST_ALLOC_GRANULARITY) != 0
+        {
+            return Err(AlError::invalid_input(
+                "hle::vmem",
+                "MEM_PRESERVE_PLACEHOLDER split requires 64 KiB aligned addr and size",
+            ));
+        }
+        return replace_placeholder_locked(
+            state,
+            addr,
+            size,
+            false,
+            PageProtection::NoAccess,
+            false,
+            None,
+        )
+        .map(|_| {
+            if let Some(r) = state.regions.get_mut(&addr) {
+                r.is_placeholder = true;
+            }
+            size
+        });
+    }
+
+    if free_type == (MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) {
+        if size == 0
+            || (addr % GUEST_ALLOC_GRANULARITY) != 0
+            || (size % GUEST_ALLOC_GRANULARITY) != 0
+        {
+            return Err(AlError::invalid_input(
+                "hle::vmem",
+                "MEM_COALESCE_PLACEHOLDERS requires 64 KiB aligned addr and size",
+            ));
+        }
+        let target_end = addr + size;
+        let keys: Vec<u64> = state
+            .regions
+            .range(addr..target_end)
+            .map(|(&k, _)| k)
+            .collect();
+        if keys.is_empty() {
+            return Err(AlError::invalid_input(
+                "hle::vmem",
+                "no placeholders in coalesce range",
+            ));
+        }
+        let mut cursor = addr;
+        for &k in &keys {
+            let r = &state.regions[&k];
+            if !r.is_placeholder || r.base != cursor {
+                return Err(AlError::invalid_input(
+                    "hle::vmem",
+                    "MEM_COALESCE_PLACEHOLDERS requires contiguous placeholder regions",
+                ));
+            }
+            cursor = r.end();
+        }
+        if cursor != target_end {
+            return Err(AlError::invalid_input(
+                "hle::vmem",
+                "MEM_COALESCE_PLACEHOLDERS span mismatch",
+            ));
+        }
+        for k in keys {
+            state.regions.remove(&k);
+        }
+        let page_count = (size / GUEST_PAGE_SIZE) as usize;
+        state.regions.insert(
+            addr,
+            VmemRegion {
+                base: addr,
+                size,
+                va_span: size,
+                alloc_protect: PageProtection::NoAccess,
+                is_placeholder: true,
+                mapping_backing: None,
+                pages: vec![
+                    PageEntry {
+                        committed: false,
+                        protect: PageProtection::NoAccess,
+                        guard: false,
+                    };
+                    page_count
+                ],
+                page_data: BTreeMap::new(),
+            },
+        );
+        return Ok(size);
+    }
+
     if free_type == MEM_RELEASE {
         if size != 0 {
             return Err(AlError::invalid_input(
@@ -1684,5 +2301,88 @@ mod tests {
         assert_eq!(report.leaked_heap_bytes, 0);
         assert_eq!(report.rwx_rejections, report.rwx_attempts);
         assert_eq!(report.rows_lost, 0);
+    }
+
+    #[test]
+    fn virtual_alloc2_placeholders_alignment_and_map_view_of_file3_roundtrip() {
+        let vm = GuestVmemManager::new();
+        // 1) Aligned VirtualAlloc2 (1 MiB aligned) + W^X check
+        assert_eq!(
+            vm.virtual_alloc2(
+                None,
+                65_536,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_EXECUTE_READWRITE,
+                &[],
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::PolicyViolation
+        );
+        let aligned = vm
+            .virtual_alloc2(
+                None,
+                65_536,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+                &[MemExtendedParameter::AddressRequirements(
+                    MemAddressRequirements {
+                        lowest_starting_address: 0,
+                        highest_ending_address: 0,
+                        alignment: 1024 * 1024,
+                    },
+                )],
+            )
+            .expect("aligned VirtualAlloc2");
+        assert_eq!(aligned % (1024 * 1024), 0);
+        assert_eq!(vm.virtual_free(aligned, 0, MEM_RELEASE).unwrap(), 65_536);
+
+        // 2) Placeholder reserve -> split -> replace with MapViewOfFile3 -> alias write/read -> coalesce
+        let ph = vm
+            .virtual_alloc2(
+                None,
+                256 * 1024,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                &[],
+            )
+            .expect("placeholder reserve");
+        vm.virtual_free(ph + 65_536, 65_536, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)
+            .expect("split placeholder");
+
+        let sec = vm
+            .create_file_mapping2(PAGE_READWRITE | SEC_COMMIT, 128 * 1024, &[])
+            .expect("CreateFileMapping2");
+        let view1 = vm
+            .map_view_of_file3(
+                sec,
+                Some(ph + 65_536),
+                0,
+                65_536,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                &[],
+            )
+            .expect("MapViewOfFile3 replace placeholder");
+        assert_eq!(view1, ph + 65_536);
+        let view2 = vm
+            .map_view_of_file3(sec, None, 0, 65_536, 0, PAGE_READONLY, &[])
+            .expect("second read-only alias view");
+        vm.write_guest_bytes(view1 + 128, b"DirectMapping3!")
+            .expect("write shared view");
+        assert_eq!(
+            vm.read_guest_bytes(view2 + 128, 15).expect("read alias"),
+            b"DirectMapping3!"
+        );
+        assert!(vm.write_guest_bytes(view2, b"Denied").is_err());
+
+        vm.unmap_view_of_file(view2, 0).expect("unmap view2");
+        vm.unmap_view_of_file(view1, MEM_PRESERVE_PLACEHOLDER)
+            .expect("unmap view1 preserving placeholder");
+        vm.virtual_free(ph, 256 * 1024, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)
+            .expect("coalesce placeholders");
+        vm.virtual_free(ph, 0, MEM_RELEASE)
+            .expect("release placeholder");
+        assert!(vm.close_file_mapping(sec));
     }
 }

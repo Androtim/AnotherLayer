@@ -1,0 +1,1919 @@
+//! Real Win64 COM `lpVtbl` bridge for DirectStorage (`dstorage.dll`), backed by
+//! [`VfsRouter`] sandboxed file I/O, [`AsyncWorkerPool`] concurrent streaming threads,
+//! [`ThreadingRuntime`] events, and [`D3D12ComBridge`] GPU resource uploads & fence signals.
+// Specs:
+// - Microsoft DirectStorage (`dstorage.h`): `DStorageGetFactory`, `IDStorageFactory`,
+//   `IDStorageQueue`, `IDStorageQueue1`, `IDStorageFile`, `IDStorageStatusArray`
+
+use crate::d3d12_com::{
+    D3D12ComBridge, Guid, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_POINTER, IID_IUNKNOWN, S_OK,
+};
+use crate::threading::{AsyncWorkerPool, ThreadingRuntime};
+use crate::vfs::{VfsHandle, VfsRouter};
+use al_core::{FlightRecorder, HleCallDisposition, SubsystemDomain, TelemetryValue};
+use std::collections::{BTreeMap, VecDeque};
+use std::ffi::c_void;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+const COM_MAGIC: u32 = 0x4453_544F; // "DSTO"
+const E_NOTIMPL: i32 = 0x8000_4001u32 as i32;
+
+/// `IDStorageFactory` (`6924ea0c-c3cd-4826-b10a-f64f4ed927c1`).
+pub const IID_IDSTORAGE_FACTORY: Guid = Guid {
+    data1: 0x6924_ea0c,
+    data2: 0xc3cd,
+    data3: 0x4826,
+    data4: [0xb1, 0x0a, 0xf6, 0x4f, 0x4e, 0xd9, 0x27, 0xc1],
+};
+
+/// `IDStorageQueue` (`cfdbd83f-9e06-4fda-8ea5-69042137f49b`).
+pub const IID_IDSTORAGE_QUEUE: Guid = Guid {
+    data1: 0xcfdb_d83f,
+    data2: 0x9e06,
+    data3: 0x4fda,
+    data4: [0x8e, 0xa5, 0x69, 0x04, 0x21, 0x37, 0xf4, 0x9b],
+};
+
+/// `IDStorageQueue1` (`dd2f482c-5eff-41e8-9c9e-d2374b278128`).
+pub const IID_IDSTORAGE_QUEUE1: Guid = Guid {
+    data1: 0xdd2f_482c,
+    data2: 0x5eff,
+    data3: 0x41e8,
+    data4: [0x9c, 0x9e, 0xd2, 0x37, 0x4b, 0x27, 0x81, 0x28],
+};
+
+/// `IDStorageFile` (`5de95e7b-955a-4868-a73c-243b29f4b8da`).
+pub const IID_IDSTORAGE_FILE: Guid = Guid {
+    data1: 0x5de9_5e7b,
+    data2: 0x955a,
+    data3: 0x4868,
+    data4: [0xa7, 0x3c, 0x24, 0x3b, 0x29, 0xf4, 0xb8, 0xda],
+};
+
+/// `IDStorageStatusArray` (`82397587-7cd5-453b-a02e-31379bd64656`).
+pub const IID_IDSTORAGE_STATUS_ARRAY: Guid = Guid {
+    data1: 0x8239_7587,
+    data2: 0x7cd5,
+    data3: 0x453b,
+    data4: [0xa0, 0x2e, 0x31, 0x37, 0x9b, 0xd6, 0x46, 0x56],
+};
+
+pub const DSTORAGE_REQUEST_SOURCE_FILE: u64 = 0;
+pub const DSTORAGE_REQUEST_SOURCE_MEMORY: u64 = 1;
+
+pub const DSTORAGE_REQUEST_DESTINATION_MEMORY: u64 = 0;
+pub const DSTORAGE_REQUEST_DESTINATION_BUFFER: u64 = 1;
+pub const DSTORAGE_REQUEST_DESTINATION_TEXTURE_REGION: u64 = 2;
+
+pub const DSTORAGE_COMPRESSION_FORMAT_NONE: u8 = 0;
+
+/// Win64 `DSTORAGE_QUEUE_DESC` matching `dstorage.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DStorageQueueDesc {
+    pub source_type: u64,
+    pub capacity: u16,
+    pub priority: i8,
+    pub _pad: [u8; 5],
+    pub name: u64,
+    pub device: u64,
+}
+
+/// Win64 `DSTORAGE_QUEUE_INFO` matching `dstorage.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DStorageQueueInfo {
+    pub desc: DStorageQueueDesc,
+    pub empty_slot_count: u32,
+    pub request_count_until_auto_submit: u32,
+}
+
+/// Win64 `DSTORAGE_REQUEST_OPTIONS` (`dstorage.h`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DStorageRequestOptions {
+    /// Low byte: `CompressionFormat: u8`; byte 1: `GaclTransformType: u8`.
+    pub compression_and_reserved: u64,
+    /// Bit 0: `SourceType`; bits 1..=7: `DestinationType`.
+    pub source_and_dest_flags: u64,
+}
+
+impl DStorageRequestOptions {
+    #[must_use]
+    pub fn compression_format(self) -> u8 {
+        (self.compression_and_reserved & 0xFF) as u8
+    }
+
+    #[must_use]
+    pub fn source_type(self) -> u64 {
+        self.source_and_dest_flags & 0x1
+    }
+
+    #[must_use]
+    pub fn destination_type(self) -> u64 {
+        (self.source_and_dest_flags >> 1) & 0x7F
+    }
+}
+
+/// Win64 `DSTORAGE_SOURCE_FILE` matching `dstorage.h` (24 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DStorageSourceFile {
+    pub source: u64,
+    pub offset: u64,
+    pub size: u32,
+    pub _pad: u32,
+}
+
+/// Win64 `DSTORAGE_SOURCE_MEMORY` matching `dstorage.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DStorageSourceMemory {
+    pub source: u64,
+    pub size: u32,
+    pub _pad: u32,
+}
+
+/// Win64 `DSTORAGE_DESTINATION_MEMORY` matching `dstorage.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DStorageDestinationMemory {
+    pub buffer: u64,
+    pub size: u32,
+    pub _pad: u32,
+}
+
+/// Win64 `DSTORAGE_DESTINATION_BUFFER` matching `dstorage.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DStorageDestinationBuffer {
+    pub resource: u64,
+    pub offset: u64,
+    pub size: u32,
+    pub _pad: u32,
+}
+
+/// Win64 `DSTORAGE_DESTINATION_TEXTURE_REGION` matching `dstorage.h` (40 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DStorageDestinationTextureRegion {
+    pub resource: u64,
+    pub subresource_index: u32,
+    pub left: u32,
+    pub top: u32,
+    pub front: u32,
+    pub right: u32,
+    pub bottom: u32,
+    pub back: u32,
+    pub _pad: u32,
+}
+
+/// Raw 104-byte Win64 `DSTORAGE_REQUEST` binary image matching `dstorage.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DStorageRequestRaw {
+    pub options: DStorageRequestOptions,
+    pub source_words: [u64; 3],
+    pub destination_words: [u64; 5],
+    pub uncompressed_size: u32,
+    pub _pad: u32,
+    pub cancellation_tag: u64,
+    pub name: u64,
+}
+
+/// Win32 `BY_HANDLE_FILE_INFORMATION` returned by `IDStorageFile::GetFileInformation`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Win32ByHandleFileInformation {
+    pub file_attributes: u32,
+    pub creation_time_low: u32,
+    pub creation_time_high: u32,
+    pub last_access_time_low: u32,
+    pub last_access_time_high: u32,
+    pub last_write_time_low: u32,
+    pub last_write_time_high: u32,
+    pub volume_serial_number: u32,
+    pub file_size_high: u32,
+    pub file_size_low: u32,
+    pub number_of_links: u32,
+    pub file_index_high: u32,
+    pub file_index_low: u32,
+}
+
+/// Win64 `DSTORAGE_ERROR_RECORD` written by `IDStorageQueue::RetrieveErrorRecord` (128 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DStorageErrorRecord {
+    pub failure_count: u32,
+    pub _pad: u32,
+    pub first_failure_hresult: i32,
+    pub first_failure_command_type: u32,
+    pub failed_request: DStorageRequestRaw,
+    pub filename: u64,
+}
+
+impl Default for DStorageErrorRecord {
+    fn default() -> Self {
+        Self {
+            failure_count: 0,
+            _pad: 0,
+            first_failure_hresult: S_OK,
+            first_failure_command_type: 0,
+            failed_request: DStorageRequestRaw::default(),
+            filename: 0,
+        }
+    }
+}
+
+/// Telemetry counters exposed for DirectStorage unit verification.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DStorageComStats {
+    pub live_com_objects: u64,
+    pub total_com_created: u64,
+    pub total_com_released: u64,
+    pub files_opened: u64,
+    pub requests_submitted: u64,
+    pub bytes_streamed: u64,
+    pub fence_signals: u64,
+    pub error_count: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DStorageComKind {
+    Factory,
+    Queue,
+    File,
+    StatusArray,
+}
+
+/// Guest-addressable DirectStorage COM object whose first field is `lpVtbl`.
+#[repr(C)]
+pub struct DStorageComObject {
+    vtable: *const *const c_void,
+    magic: u32,
+    kind: DStorageComKind,
+    id: u64,
+    ref_count: AtomicU32,
+    bridge: Arc<DStorageComBridge>,
+}
+
+#[derive(Debug, Clone)]
+struct OpenFileEntry {
+    vfs_handle: VfsHandle,
+    guest_path: String,
+    size_bytes: u64,
+    file_attributes: u32,
+    creation_time_100ns: u64,
+    last_write_time_100ns: u64,
+    closed: bool,
+}
+
+#[derive(Debug)]
+struct StatusArrayEntry {
+    slots: Vec<AtomicSlotState>,
+}
+
+#[derive(Debug)]
+struct AtomicSlotState {
+    completed: AtomicBool,
+    hresult: Mutex<i32>,
+}
+
+impl AtomicSlotState {
+    fn new() -> Self {
+        Self {
+            completed: AtomicBool::new(false),
+            hresult: Mutex::new(S_OK),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum QueuedSource {
+    File {
+        file_id: u64,
+        offset: u64,
+        size: u32,
+    },
+    Memory(Vec<u8>),
+    InvalidFilePtr,
+}
+
+#[derive(Debug, Clone)]
+enum QueuedDest {
+    Memory { addr: usize, size: u32 },
+    Buffer { res_id: u64, offset: u64, size: u32 },
+    TextureRegion { res_id: u64 },
+    Invalid,
+}
+
+#[derive(Debug, Clone)]
+enum QueuedCommand {
+    Request {
+        raw: DStorageRequestRaw,
+        compression: u8,
+        source: QueuedSource,
+        dest: QueuedDest,
+    },
+    Signal {
+        fence_id: u64,
+        value: u64,
+    },
+    Status {
+        array_id: u64,
+        index: u32,
+    },
+    SetEvent {
+        event_handle: u64,
+    },
+}
+
+#[derive(Debug)]
+struct QueueState {
+    desc: DStorageQueueDesc,
+    pending: VecDeque<QueuedCommand>,
+    in_flight: usize,
+    closed: bool,
+    error_event_handle: u64,
+    error_count: u32,
+    first_error: Option<(i32, u32, DStorageRequestRaw)>,
+}
+
+#[derive(Debug, Default)]
+struct BridgeState {
+    next_id: u64,
+    debug_flags: u32,
+    staging_buffer_size: u32,
+    files: BTreeMap<u64, Arc<Mutex<OpenFileEntry>>>,
+    status_arrays: BTreeMap<u64, Arc<StatusArrayEntry>>,
+    queues: BTreeMap<u64, Arc<Mutex<QueueState>>>,
+}
+
+/// Stateful host DirectStorage COM runtime backed by VFS + worker threads + D3D12 fences.
+pub struct DStorageComBridge {
+    vfs: Arc<VfsRouter>,
+    threading: Option<Arc<ThreadingRuntime>>,
+    d3d12: Option<Arc<D3D12ComBridge>>,
+    recorder: FlightRecorder,
+    worker_pool: AsyncWorkerPool,
+    state: Mutex<BridgeState>,
+    live_com_objects: AtomicU64,
+    total_com_created: AtomicU64,
+    total_com_released: AtomicU64,
+    files_opened: AtomicU64,
+    requests_submitted: AtomicU64,
+    bytes_streamed: AtomicU64,
+    fence_signals: AtomicU64,
+    error_count: AtomicU64,
+}
+
+impl DStorageComBridge {
+    /// Creates a DirectStorage COM bridge bound to `vfs`, optional `threading` event runtime,
+    /// and optional `d3d12` COM bridge for GPU buffer uploads and fence signaling.
+    #[must_use]
+    pub fn new(
+        vfs: Arc<VfsRouter>,
+        threading: Option<Arc<ThreadingRuntime>>,
+        d3d12: Option<Arc<D3D12ComBridge>>,
+        recorder: FlightRecorder,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            vfs,
+            threading,
+            d3d12,
+            recorder,
+            worker_pool: AsyncWorkerPool::new(4),
+            state: Mutex::new(BridgeState {
+                next_id: 1,
+                staging_buffer_size: 32 * 1024 * 1024,
+                ..BridgeState::default()
+            }),
+            live_com_objects: AtomicU64::new(0),
+            total_com_created: AtomicU64::new(0),
+            total_com_released: AtomicU64::new(0),
+            files_opened: AtomicU64::new(0),
+            requests_submitted: AtomicU64::new(0),
+            bytes_streamed: AtomicU64::new(0),
+            fence_signals: AtomicU64::new(0),
+            error_count: AtomicU64::new(0),
+        })
+    }
+
+    /// Creates an `IDStorageFactory` COM interface (`DStorageGetFactory`).
+    #[must_use]
+    pub fn create_factory(self: &Arc<Self>) -> *mut DStorageComObject {
+        self.recorder.record_hle_call(
+            "dstorage.dll",
+            "DStorageGetFactory",
+            HleCallDisposition::Handled,
+        );
+        self.alloc_com_object(DStorageComKind::Factory, VTBL_DSTORAGE_FACTORY.0.as_ptr())
+    }
+
+    /// Returns count of live un-released DirectStorage COM interfaces (`0` = zero leaks).
+    #[must_use]
+    pub fn leaked_com_object_count(&self) -> u64 {
+        self.live_com_objects.load(Ordering::Relaxed)
+    }
+
+    /// Returns a snapshot of runtime DirectStorage COM metrics.
+    #[must_use]
+    pub fn stats(&self) -> DStorageComStats {
+        DStorageComStats {
+            live_com_objects: self.live_com_objects.load(Ordering::Relaxed),
+            total_com_created: self.total_com_created.load(Ordering::Relaxed),
+            total_com_released: self.total_com_released.load(Ordering::Relaxed),
+            files_opened: self.files_opened.load(Ordering::Relaxed),
+            requests_submitted: self.requests_submitted.load(Ordering::Relaxed),
+            bytes_streamed: self.bytes_streamed.load(Ordering::Relaxed),
+            fence_signals: self.fence_signals.load(Ordering::Relaxed),
+            error_count: self.error_count.load(Ordering::Relaxed),
+        }
+    }
+
+    fn alloc_id(&self) -> u64 {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = st.next_id;
+        st.next_id += 1;
+        id
+    }
+
+    fn alloc_com_object(
+        self: &Arc<Self>,
+        kind: DStorageComKind,
+        vtable: *const *const c_void,
+    ) -> *mut DStorageComObject {
+        let id = self.alloc_id();
+        self.alloc_com_object_with_id(kind, vtable, id)
+    }
+
+    fn alloc_com_object_with_id(
+        self: &Arc<Self>,
+        kind: DStorageComKind,
+        vtable: *const *const c_void,
+        id: u64,
+    ) -> *mut DStorageComObject {
+        self.live_com_objects.fetch_add(1, Ordering::Relaxed);
+        self.total_com_created.fetch_add(1, Ordering::Relaxed);
+        Box::into_raw(Box::new(DStorageComObject {
+            vtable,
+            magic: COM_MAGIC,
+            kind,
+            id,
+            ref_count: AtomicU32::new(1),
+            bridge: Arc::clone(self),
+        }))
+    }
+}
+
+/// Entrypoint implementing Win32 `DStorageGetFactory(REFIID riid, void** ppv)`.
+///
+/// # Safety
+/// `riid` (when non-null) and `ppv` must point to valid readable/writable guest memory.
+pub unsafe fn dstorage_get_factory_com(
+    bridge: &Arc<DStorageComBridge>,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    *ppv = ptr::null_mut();
+    if !riid.is_null() {
+        let g = *riid;
+        if g != IID_IUNKNOWN && g != IID_IDSTORAGE_FACTORY {
+            return E_NOINTERFACE;
+        }
+    }
+    let obj = bridge.create_factory();
+    *ppv = obj.cast::<c_void>();
+    S_OK
+}
+
+struct ComVTable<const N: usize>([*const c_void; N]);
+unsafe impl<const N: usize> Sync for ComVTable<N> {}
+
+unsafe fn valid_obj<'a>(ptr: *mut DStorageComObject) -> Option<&'a DStorageComObject> {
+    if ptr.is_null() || (ptr as usize) < 0x10000 {
+        return None;
+    }
+    let obj = &*ptr;
+    (obj.magic == COM_MAGIC).then_some(obj)
+}
+
+unsafe fn read_utf16_cstr(ptr: *const u16) -> String {
+    if ptr.is_null() || (ptr as usize) < 0x10000 {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while len < 4096 && ptr::read_unaligned(ptr.add(len)) != 0 {
+        len += 1;
+    }
+    let mut words = Vec::with_capacity(len);
+    for i in 0..len {
+        words.push(ptr::read_unaligned(ptr.add(i)));
+    }
+    String::from_utf16_lossy(&words)
+}
+
+unsafe fn read_utf8_cstr(ptr: *const u8, max_len: usize) -> String {
+    if ptr.is_null() || (ptr as usize) < 0x10000 {
+        return String::new();
+    }
+    let mut bytes = Vec::new();
+    for i in 0..max_len {
+        let b = ptr::read_unaligned(ptr.add(i));
+        if b == 0 {
+            break;
+        }
+        bytes.push(b);
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+macro_rules! win64_abi_fn {
+    ($name:ident($($arg:ident : $ty:ty),* $(,)?) -> $ret:ty $body:block) => {
+        #[cfg(target_arch = "x86_64")]
+        unsafe extern "win64" fn $name($($arg: $ty),*) -> $ret $body
+        #[cfg(not(target_arch = "x86_64"))]
+        unsafe extern "system" fn $name($($arg: $ty),*) -> $ret $body
+    };
+}
+
+win64_abi_fn!(ds_qi(this: *mut DStorageComObject, riid: *const Guid, ppv: *mut *mut c_void) -> i32 {
+    let Some(obj) = valid_obj(this) else {
+        return E_POINTER;
+    };
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    *ppv = ptr::null_mut();
+    let Some(g) = (!riid.is_null()).then(|| *riid) else {
+        return E_INVALIDARG;
+    };
+    let ok = g == IID_IUNKNOWN
+        || match obj.kind {
+            DStorageComKind::Factory => g == IID_IDSTORAGE_FACTORY,
+            DStorageComKind::Queue => g == IID_IDSTORAGE_QUEUE || g == IID_IDSTORAGE_QUEUE1,
+            DStorageComKind::File => g == IID_IDSTORAGE_FILE,
+            DStorageComKind::StatusArray => g == IID_IDSTORAGE_STATUS_ARRAY,
+        };
+    if ok {
+        obj.ref_count.fetch_add(1, Ordering::Relaxed);
+        *ppv = this.cast::<c_void>();
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+});
+
+win64_abi_fn!(ds_add_ref(this: *mut DStorageComObject) -> u32 {
+    let Some(obj) = valid_obj(this) else {
+        return 0;
+    };
+    obj.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+});
+
+win64_abi_fn!(ds_release(this: *mut DStorageComObject) -> u32 {
+    let Some(obj) = valid_obj(this) else {
+        return 0;
+    };
+    let prev = obj.ref_count.fetch_sub(1, Ordering::AcqRel);
+    if prev == 1 {
+        let boxed = Box::from_raw(this);
+        boxed.bridge.live_com_objects.fetch_sub(1, Ordering::Relaxed);
+        boxed.bridge.total_com_released.fetch_add(1, Ordering::Relaxed);
+        0
+    } else {
+        prev.saturating_sub(1)
+    }
+});
+
+win64_abi_fn!(ds_factory_create_queue(
+    this: *mut DStorageComObject,
+    desc_ptr: *const DStorageQueueDesc,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    *ppv = ptr::null_mut();
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    if obj.kind != DStorageComKind::Factory || desc_ptr.is_null() {
+        return E_INVALIDARG;
+    }
+    if !riid.is_null() {
+        let g = *riid;
+        if g != IID_IUNKNOWN && g != IID_IDSTORAGE_QUEUE && g != IID_IDSTORAGE_QUEUE1 {
+            return E_NOINTERFACE;
+        }
+    }
+    let desc = ptr::read_unaligned(desc_ptr);
+    if desc.capacity == 0 {
+        return E_INVALIDARG;
+    }
+    let q_name = read_utf8_cstr(desc.name as usize as *const u8, 256);
+    let err_ev = match &obj.bridge.threading {
+        Some(thr) => thr.create_event(true, false, &obj.bridge.recorder),
+        None => obj.bridge.alloc_id() | 0x4556_0000,
+    };
+    let id = obj.bridge.alloc_id();
+    let q_state = Arc::new(Mutex::new(QueueState {
+        desc,
+        pending: VecDeque::with_capacity(desc.capacity as usize),
+        in_flight: 0,
+        closed: false,
+        error_event_handle: err_ev,
+        error_count: 0,
+        first_error: None,
+    }));
+    obj.bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .queues
+        .insert(id, q_state);
+    obj.bridge.recorder.record_hle_call(
+        "dstorage.dll",
+        "IDStorageFactory::CreateQueue",
+        HleCallDisposition::Handled,
+    );
+    if !q_name.is_empty() {
+        let mut fields = BTreeMap::new();
+        fields.insert("queue_name".to_owned(), TelemetryValue::Str(q_name));
+        obj.bridge.recorder.emit_event(
+            SubsystemDomain::Hle,
+            "hle.dstorage_create_queue",
+            None,
+            format!("IDStorageFactory::CreateQueue -> id={id}"),
+            fields,
+        );
+    }
+    let com = obj
+        .bridge
+        .alloc_com_object_with_id(DStorageComKind::Queue, VTBL_DSTORAGE_QUEUE.0.as_ptr(), id);
+    *ppv = com.cast::<c_void>();
+    S_OK
+});
+
+win64_abi_fn!(ds_factory_create_status_array(
+    this: *mut DStorageComObject,
+    capacity: u32,
+    _name: *const u8,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    *ppv = ptr::null_mut();
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    if obj.kind != DStorageComKind::Factory || capacity == 0 {
+        return E_INVALIDARG;
+    }
+    if !riid.is_null() {
+        let g = *riid;
+        if g != IID_IUNKNOWN && g != IID_IDSTORAGE_STATUS_ARRAY {
+            return E_NOINTERFACE;
+        }
+    }
+    let id = obj.bridge.alloc_id();
+    let slots = (0..capacity.min(65536)).map(|_| AtomicSlotState::new()).collect();
+    obj.bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .status_arrays
+        .insert(id, Arc::new(StatusArrayEntry { slots }));
+    obj.bridge.recorder.record_hle_call(
+        "dstorage.dll",
+        "IDStorageFactory::CreateStatusArray",
+        HleCallDisposition::Handled,
+    );
+    let com = obj.bridge.alloc_com_object_with_id(
+        DStorageComKind::StatusArray,
+        VTBL_DSTORAGE_STATUS_ARRAY.0.as_ptr(),
+        id,
+    );
+    *ppv = com.cast::<c_void>();
+    S_OK
+});
+
+win64_abi_fn!(ds_factory_open_file(
+    this: *mut DStorageComObject,
+    path_ptr: *const u16,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    *ppv = ptr::null_mut();
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    if obj.kind != DStorageComKind::Factory || path_ptr.is_null() {
+        return E_INVALIDARG;
+    }
+    if !riid.is_null() {
+        let g = *riid;
+        if g != IID_IUNKNOWN && g != IID_IDSTORAGE_FILE {
+            return E_NOINTERFACE;
+        }
+    }
+    let guest_path = read_utf16_cstr(path_ptr);
+    if guest_path.is_empty() {
+        return E_INVALIDARG;
+    }
+    let Ok(vfs_handle) = obj.bridge.vfs.create_file(&guest_path, true, &obj.bridge.recorder) else {
+        return 0x8007_0002u32 as i32; // ERROR_FILE_NOT_FOUND
+    };
+    let size_bytes = obj
+        .bridge
+        .vfs
+        .get_file_size_ex(vfs_handle, &obj.bridge.recorder)
+        .unwrap_or(0);
+    let attrs = obj
+        .bridge
+        .vfs
+        .get_file_attributes_ex(&guest_path, true, &obj.bridge.recorder)
+        .ok();
+    let id = obj.bridge.alloc_id();
+    let entry = Arc::new(Mutex::new(OpenFileEntry {
+        vfs_handle,
+        guest_path,
+        size_bytes,
+        file_attributes: attrs.map_or(crate::vfs::FILE_ATTRIBUTE_ARCHIVE, |a| a.file_attributes),
+        creation_time_100ns: attrs.map_or(0, |a| a.creation_time_100ns),
+        last_write_time_100ns: attrs.map_or(0, |a| a.last_write_time_100ns),
+        closed: false,
+    }));
+    obj.bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .files
+        .insert(id, entry);
+    obj.bridge.files_opened.fetch_add(1, Ordering::Relaxed);
+    obj.bridge.recorder.record_hle_call(
+        "dstorage.dll",
+        "IDStorageFactory::OpenFile",
+        HleCallDisposition::Handled,
+    );
+    let com = obj
+        .bridge
+        .alloc_com_object_with_id(DStorageComKind::File, VTBL_DSTORAGE_FILE.0.as_ptr(), id);
+    *ppv = com.cast::<c_void>();
+    S_OK
+});
+
+win64_abi_fn!(ds_factory_set_debug_flags(this: *mut DStorageComObject, flags: u32) -> () {
+    if let Some(obj) = valid_obj(this) {
+        if obj.kind == DStorageComKind::Factory {
+            obj.bridge
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .debug_flags = flags;
+        }
+    }
+});
+
+win64_abi_fn!(ds_factory_set_staging_size(this: *mut DStorageComObject, size: u32) -> i32 {
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    if obj.kind != DStorageComKind::Factory || size == 0 {
+        return E_INVALIDARG;
+    }
+    obj.bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .staging_buffer_size = size;
+    S_OK
+});
+
+win64_abi_fn!(ds_file_close(this: *mut DStorageComObject) -> () {
+    if let Some(obj) = valid_obj(this) {
+        if obj.kind == DStorageComKind::File {
+            let entry = obj
+                .bridge
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .files
+                .get(&obj.id)
+                .cloned();
+            if let Some(f) = entry {
+                let mut g = f.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !g.closed {
+                    g.closed = true;
+                    let _ = obj.bridge.vfs.close_handle(g.vfs_handle, &obj.bridge.recorder);
+                }
+            }
+        }
+    }
+});
+
+win64_abi_fn!(ds_file_get_info(
+    this: *mut DStorageComObject,
+    info_ptr: *mut Win32ByHandleFileInformation,
+) -> i32 {
+    if info_ptr.is_null() {
+        return E_POINTER;
+    }
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    if obj.kind != DStorageComKind::File {
+        return E_INVALIDARG;
+    }
+    let entry = obj
+        .bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .files
+        .get(&obj.id)
+        .cloned();
+    let Some(f) = entry else {
+        return E_FAIL;
+    };
+    let g = f.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if g.closed {
+        return E_FAIL;
+    }
+    let info = Win32ByHandleFileInformation {
+        file_attributes: g.file_attributes,
+        creation_time_low: g.creation_time_100ns as u32,
+        creation_time_high: (g.creation_time_100ns >> 32) as u32,
+        last_access_time_low: g.last_write_time_100ns as u32,
+        last_access_time_high: (g.last_write_time_100ns >> 32) as u32,
+        last_write_time_low: g.last_write_time_100ns as u32,
+        last_write_time_high: (g.last_write_time_100ns >> 32) as u32,
+        volume_serial_number: 0x414C_4453,
+        file_size_high: (g.size_bytes >> 32) as u32,
+        file_size_low: g.size_bytes as u32,
+        number_of_links: 1,
+        file_index_high: (obj.id >> 32) as u32,
+        file_index_low: obj.id as u32,
+    };
+    ptr::write_unaligned(info_ptr, info);
+    S_OK
+});
+
+win64_abi_fn!(ds_status_is_complete(this: *mut DStorageComObject, index: u32) -> bool {
+    let Some(obj) = valid_obj(this) else {
+        return false;
+    };
+    if obj.kind != DStorageComKind::StatusArray {
+        return false;
+    }
+    let arr = obj
+        .bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .status_arrays
+        .get(&obj.id)
+        .cloned();
+    arr.and_then(|a| a.slots.get(index as usize).map(|s| s.completed.load(Ordering::Acquire)))
+        .unwrap_or(false)
+});
+
+win64_abi_fn!(ds_status_get_hresult(this: *mut DStorageComObject, index: u32) -> i32 {
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    if obj.kind != DStorageComKind::StatusArray {
+        return E_INVALIDARG;
+    }
+    let arr = obj
+        .bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .status_arrays
+        .get(&obj.id)
+        .cloned();
+    arr.and_then(|a| {
+        a.slots
+            .get(index as usize)
+            .map(|s| *s.hresult.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    })
+    .unwrap_or(E_INVALIDARG)
+});
+
+fn parse_queued_request(raw: &DStorageRequestRaw) -> QueuedCommand {
+    let src_ty = raw.options.source_type();
+    let dst_ty = raw.options.destination_type();
+    let comp = raw.options.compression_format();
+
+    let source = if src_ty == DSTORAGE_REQUEST_SOURCE_MEMORY {
+        let src_ptr = raw.source_words[0] as usize as *const u8;
+        let src_size = (raw.source_words[1] & 0xFFFF_FFFF) as u32;
+        if (src_ptr as usize) < 0x10000 {
+            QueuedSource::InvalidFilePtr
+        } else {
+            let bytes = unsafe { std::slice::from_raw_parts(src_ptr, src_size as usize) }.to_vec();
+            QueuedSource::Memory(bytes)
+        }
+    } else {
+        let file_ptr = raw.source_words[0] as usize as *mut DStorageComObject;
+        let offset = raw.source_words[1];
+        let size = (raw.source_words[2] & 0xFFFF_FFFF) as u32;
+        match unsafe { valid_obj(file_ptr) } {
+            Some(fobj) if fobj.kind == DStorageComKind::File => QueuedSource::File {
+                file_id: fobj.id,
+                offset,
+                size,
+            },
+            _ => QueuedSource::InvalidFilePtr,
+        }
+    };
+
+    let dest = match dst_ty {
+        DSTORAGE_REQUEST_DESTINATION_MEMORY => {
+            let addr = raw.destination_words[0] as usize;
+            let size = (raw.destination_words[1] & 0xFFFF_FFFF) as u32;
+            if addr < 0x10000 {
+                QueuedDest::Invalid
+            } else {
+                QueuedDest::Memory { addr, size }
+            }
+        }
+        DSTORAGE_REQUEST_DESTINATION_BUFFER => {
+            let res_ptr = raw.destination_words[0] as usize as *mut c_void;
+            let offset = raw.destination_words[1];
+            let size = (raw.destination_words[2] & 0xFFFF_FFFF) as u32;
+            match D3D12ComBridge::resolve_com_resource_id(res_ptr) {
+                Some(res_id) => QueuedDest::Buffer {
+                    res_id,
+                    offset,
+                    size,
+                },
+                None => QueuedDest::Invalid,
+            }
+        }
+        DSTORAGE_REQUEST_DESTINATION_TEXTURE_REGION => {
+            let res_ptr = raw.destination_words[0] as usize as *mut c_void;
+            match D3D12ComBridge::resolve_com_resource_id(res_ptr) {
+                Some(res_id) => QueuedDest::TextureRegion { res_id },
+                None => QueuedDest::Invalid,
+            }
+        }
+        _ => QueuedDest::Invalid,
+    };
+
+    QueuedCommand::Request {
+        raw: *raw,
+        compression: comp,
+        source,
+        dest,
+    }
+}
+
+fn dispatch_queue_batch(
+    bridge: &Arc<DStorageComBridge>,
+    queue_id: u64,
+    q_arc: Arc<Mutex<QueueState>>,
+) {
+    let (batch, capacity) = {
+        let mut q = q_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if q.closed || q.pending.is_empty() {
+            return;
+        }
+        let batch: Vec<QueuedCommand> = q.pending.drain(..).collect();
+        q.in_flight += batch.len();
+        (batch, q.desc.capacity)
+    };
+    let batch_count = batch.len();
+    bridge
+        .requests_submitted
+        .fetch_add(batch_count as u64, Ordering::Relaxed);
+    let b = Arc::clone(bridge);
+    bridge.worker_pool.submit(Box::new(move || {
+        let mut batch_hr = S_OK;
+        let mut streamed_bytes = 0u64;
+        for cmd in &batch {
+            match cmd {
+                QueuedCommand::Request {
+                    raw,
+                    compression,
+                    source,
+                    dest,
+                } => {
+                    let res = execute_dstorage_request(&b, *compression, source, dest);
+                    match res {
+                        Ok(n) => streamed_bytes += n as u64,
+                        Err(hr) => {
+                            if batch_hr == S_OK {
+                                batch_hr = hr;
+                            }
+                            b.error_count.fetch_add(1, Ordering::Relaxed);
+                            let mut q = q_arc
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            q.error_count += 1;
+                            if q.first_error.is_none() {
+                                q.first_error = Some((hr, 0, *raw));
+                            }
+                            let ev = q.error_event_handle;
+                            drop(q);
+                            if ev != 0 {
+                                if let Some(thr) = &b.threading {
+                                    let _ = thr.set_event(ev, &b.recorder);
+                                }
+                            }
+                        }
+                    }
+                }
+                QueuedCommand::Signal { fence_id, value } => {
+                    if let Some(d3d12) = &b.d3d12 {
+                        let _ = d3d12.signal_fence_by_id(*fence_id, *value);
+                        b.fence_signals.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                QueuedCommand::Status { array_id, index } => {
+                    let arr = b
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .status_arrays
+                        .get(array_id)
+                        .cloned();
+                    if let Some(a) = arr {
+                        if let Some(slot) = a.slots.get(*index as usize) {
+                            *slot
+                                .hresult
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = batch_hr;
+                            slot.completed.store(true, Ordering::Release);
+                        }
+                    }
+                    batch_hr = S_OK;
+                }
+                QueuedCommand::SetEvent { event_handle } => {
+                    if let Some(thr) = &b.threading {
+                        let _ = thr.set_event(*event_handle, &b.recorder);
+                    }
+                }
+            }
+        }
+        b.bytes_streamed
+            .fetch_add(streamed_bytes, Ordering::Relaxed);
+        let mut q = q_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        q.in_flight = q.in_flight.saturating_sub(batch_count);
+        drop(q);
+
+        let mut fields = BTreeMap::new();
+        fields.insert("queue_id".to_owned(), TelemetryValue::U64(queue_id));
+        fields.insert(
+            "commands".to_owned(),
+            TelemetryValue::U64(batch_count as u64),
+        );
+        fields.insert(
+            "bytes_streamed".to_owned(),
+            TelemetryValue::U64(streamed_bytes),
+        );
+        fields.insert(
+            "capacity".to_owned(),
+            TelemetryValue::U64(u64::from(capacity)),
+        );
+        b.recorder.emit_event(
+            SubsystemDomain::Hle,
+            "hle.dstorage_submit",
+            None,
+            format!(
+                "IDStorageQueue::Submit(q={queue_id}, cmds={batch_count}, bytes={streamed_bytes})"
+            ),
+            fields,
+        );
+    }));
+}
+
+fn execute_dstorage_request(
+    bridge: &DStorageComBridge,
+    compression: u8,
+    source: &QueuedSource,
+    dest: &QueuedDest,
+) -> Result<usize, i32> {
+    if compression != DSTORAGE_COMPRESSION_FORMAT_NONE {
+        return Err(E_NOTIMPL);
+    }
+    let payload: Vec<u8> = match source {
+        QueuedSource::InvalidFilePtr => return Err(E_INVALIDARG),
+        QueuedSource::Memory(bytes) => bytes.clone(),
+        QueuedSource::File {
+            file_id,
+            offset,
+            size,
+        } => {
+            let file_arc = bridge
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .files
+                .get(file_id)
+                .cloned()
+                .ok_or(E_INVALIDARG)?;
+            let (vfs_handle, closed, file_size) = {
+                let g = file_arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _ = &g.guest_path;
+                (g.vfs_handle, g.closed, g.size_bytes)
+            };
+            if closed || offset.saturating_add(u64::from(*size)) > file_size {
+                return Err(E_INVALIDARG);
+            }
+            let data = bridge
+                .vfs
+                .read_file_at(vfs_handle, *offset, *size as usize, &bridge.recorder)
+                .map_err(|_| E_FAIL)?;
+            if data.len() < *size as usize {
+                return Err(0x8007_0026u32 as i32); // ERROR_HANDLE_EOF
+            }
+            data
+        }
+    };
+
+    match dest {
+        QueuedDest::Invalid => Err(E_INVALIDARG),
+        QueuedDest::Memory { addr, size } => {
+            let copy_len = payload.len().min(*size as usize);
+            unsafe {
+                ptr::copy_nonoverlapping(payload.as_ptr(), (*addr) as *mut u8, copy_len);
+            }
+            Ok(copy_len)
+        }
+        QueuedDest::Buffer {
+            res_id,
+            offset,
+            size,
+        } => {
+            let d3d12 = bridge.d3d12.as_ref().ok_or(E_FAIL)?;
+            let copy_len = payload.len().min(*size as usize);
+            d3d12
+                .write_resource_region_and_upload(*res_id, *offset, &payload[..copy_len])
+                .map_err(|_| E_FAIL)?;
+            Ok(copy_len)
+        }
+        QueuedDest::TextureRegion { res_id } => {
+            let d3d12 = bridge.d3d12.as_ref().ok_or(E_FAIL)?;
+            d3d12
+                .write_resource_region_and_upload(*res_id, 0, &payload)
+                .map_err(|_| E_FAIL)?;
+            Ok(payload.len())
+        }
+    }
+}
+
+fn push_cmd_and_maybe_autosubmit(obj: &DStorageComObject, cmd: QueuedCommand) {
+    let q_arc = obj
+        .bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .queues
+        .get(&obj.id)
+        .cloned();
+    let Some(q_arc) = q_arc else {
+        return;
+    };
+    let should_submit = {
+        let mut q = q_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if q.closed {
+            return;
+        }
+        q.pending.push_back(cmd);
+        let half = ((q.desc.capacity as usize) / 2).max(1);
+        q.desc.capacity >= 2 && q.pending.len() >= half
+    };
+    if should_submit {
+        dispatch_queue_batch(&obj.bridge, obj.id, q_arc);
+    }
+}
+
+win64_abi_fn!(ds_queue_enqueue_request(
+    this: *mut DStorageComObject,
+    req_ptr: *const DStorageRequestRaw,
+) -> () {
+    let Some(obj) = valid_obj(this) else {
+        return;
+    };
+    if obj.kind != DStorageComKind::Queue || req_ptr.is_null() {
+        return;
+    }
+    let raw = ptr::read_unaligned(req_ptr);
+    let cmd = parse_queued_request(&raw);
+    push_cmd_and_maybe_autosubmit(obj, cmd);
+});
+
+win64_abi_fn!(ds_queue_enqueue_signal(
+    this: *mut DStorageComObject,
+    fence_ptr: *mut c_void,
+    value: u64,
+) -> () {
+    let Some(obj) = valid_obj(this) else {
+        return;
+    };
+    if obj.kind != DStorageComKind::Queue {
+        return;
+    }
+    if let Some(fence_id) = D3D12ComBridge::resolve_com_fence_id(fence_ptr) {
+        push_cmd_and_maybe_autosubmit(obj, QueuedCommand::Signal { fence_id, value });
+    }
+});
+
+win64_abi_fn!(ds_queue_enqueue_status(
+    this: *mut DStorageComObject,
+    status_ptr: *mut DStorageComObject,
+    index: u32,
+) -> () {
+    let Some(obj) = valid_obj(this) else {
+        return;
+    };
+    if obj.kind != DStorageComKind::Queue {
+        return;
+    }
+    if let Some(st_obj) = valid_obj(status_ptr) {
+        if st_obj.kind == DStorageComKind::StatusArray {
+            push_cmd_and_maybe_autosubmit(
+                obj,
+                QueuedCommand::Status {
+                    array_id: st_obj.id,
+                    index,
+                },
+            );
+        }
+    }
+});
+
+win64_abi_fn!(ds_queue_enqueue_set_event(
+    this: *mut DStorageComObject,
+    event_handle: u64,
+) -> () {
+    let Some(obj) = valid_obj(this) else {
+        return;
+    };
+    if obj.kind != DStorageComKind::Queue || event_handle == 0 {
+        return;
+    }
+    push_cmd_and_maybe_autosubmit(obj, QueuedCommand::SetEvent { event_handle });
+});
+
+win64_abi_fn!(ds_queue_submit(this: *mut DStorageComObject) -> () {
+    let Some(obj) = valid_obj(this) else {
+        return;
+    };
+    if obj.kind != DStorageComKind::Queue {
+        return;
+    }
+    obj.bridge.recorder.record_hle_call(
+        "dstorage.dll",
+        "IDStorageQueue::Submit",
+        HleCallDisposition::Handled,
+    );
+    let q_arc = obj
+        .bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .queues
+        .get(&obj.id)
+        .cloned();
+    if let Some(q_arc) = q_arc {
+        dispatch_queue_batch(&obj.bridge, obj.id, q_arc);
+    }
+});
+
+win64_abi_fn!(ds_queue_cancel_with_tag(
+    this: *mut DStorageComObject,
+    mask: u64,
+    value: u64,
+) -> () {
+    let Some(obj) = valid_obj(this) else {
+        return;
+    };
+    if obj.kind != DStorageComKind::Queue {
+        return;
+    }
+    let q_arc = obj
+        .bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .queues
+        .get(&obj.id)
+        .cloned();
+    if let Some(q_arc) = q_arc {
+        let mut q = q_arc.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        q.pending.retain(|cmd| match cmd {
+            QueuedCommand::Request { raw, .. } => (raw.cancellation_tag & mask) != (value & mask),
+            _ => true,
+        });
+    }
+});
+
+win64_abi_fn!(ds_queue_close(this: *mut DStorageComObject) -> () {
+    let Some(obj) = valid_obj(this) else {
+        return;
+    };
+    if obj.kind != DStorageComKind::Queue {
+        return;
+    }
+    let q_arc = obj
+        .bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .queues
+        .get(&obj.id)
+        .cloned();
+    if let Some(q_arc) = q_arc {
+        let mut q = q_arc.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        q.closed = true;
+        q.pending.clear();
+    }
+});
+
+win64_abi_fn!(ds_queue_get_error_event(this: *mut DStorageComObject) -> u64 {
+    let Some(obj) = valid_obj(this) else {
+        return 0;
+    };
+    if obj.kind != DStorageComKind::Queue {
+        return 0;
+    }
+    let q_arc = obj
+        .bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .queues
+        .get(&obj.id)
+        .cloned();
+    q_arc
+        .map(|q| q.lock().unwrap_or_else(std::sync::PoisonError::into_inner).error_event_handle)
+        .unwrap_or(0)
+});
+
+win64_abi_fn!(ds_queue_retrieve_error_record(
+    this: *mut DStorageComObject,
+    record_ptr: *mut DStorageErrorRecord,
+) -> () {
+    if record_ptr.is_null() {
+        return;
+    }
+    let Some(obj) = valid_obj(this) else {
+        return;
+    };
+    if obj.kind != DStorageComKind::Queue {
+        return;
+    }
+    let q_arc = obj
+        .bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .queues
+        .get(&obj.id)
+        .cloned();
+    if let Some(q_arc) = q_arc {
+        let mut q = q_arc.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (hr, cmd_ty, req) = q.first_error.unwrap_or((S_OK, 0, DStorageRequestRaw::default()));
+        let rec = DStorageErrorRecord {
+            failure_count: q.error_count,
+            _pad: 0,
+            first_failure_hresult: hr,
+            first_failure_command_type: cmd_ty,
+            failed_request: req,
+            filename: 0,
+        };
+        ptr::write_unaligned(record_ptr, rec);
+        q.error_count = 0;
+        q.first_error = None;
+        let ev = q.error_event_handle;
+        drop(q);
+        if ev != 0 {
+            if let Some(thr) = &obj.bridge.threading {
+                let _ = thr.reset_event(ev, &obj.bridge.recorder);
+            }
+        }
+    }
+});
+
+win64_abi_fn!(ds_queue_query(
+    this: *mut DStorageComObject,
+    info_ptr: *mut DStorageQueueInfo,
+) -> () {
+    if info_ptr.is_null() {
+        return;
+    }
+    let Some(obj) = valid_obj(this) else {
+        return;
+    };
+    if obj.kind != DStorageComKind::Queue {
+        return;
+    }
+    let q_arc = obj
+        .bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .queues
+        .get(&obj.id)
+        .cloned();
+    if let Some(q_arc) = q_arc {
+        let q = q_arc.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let used = q.pending.len() + q.in_flight;
+        let empty = (q.desc.capacity as usize).saturating_sub(used) as u32;
+        let half = ((q.desc.capacity as usize) / 2).max(1);
+        let info = DStorageQueueInfo {
+            desc: q.desc,
+            empty_slot_count: empty,
+            request_count_until_auto_submit: half.saturating_sub(q.pending.len()) as u32,
+        };
+        ptr::write_unaligned(info_ptr, info);
+    }
+});
+
+static VTBL_DSTORAGE_FACTORY: ComVTable<8> = ComVTable([
+    ds_qi as *const () as *const c_void,
+    ds_add_ref as *const () as *const c_void,
+    ds_release as *const () as *const c_void,
+    ds_factory_create_queue as *const () as *const c_void,
+    ds_factory_create_status_array as *const () as *const c_void,
+    ds_factory_open_file as *const () as *const c_void,
+    ds_factory_set_debug_flags as *const () as *const c_void,
+    ds_factory_set_staging_size as *const () as *const c_void,
+]);
+
+static VTBL_DSTORAGE_QUEUE: ComVTable<13> = ComVTable([
+    ds_qi as *const () as *const c_void,
+    ds_add_ref as *const () as *const c_void,
+    ds_release as *const () as *const c_void,
+    ds_queue_enqueue_request as *const () as *const c_void,
+    ds_queue_enqueue_signal as *const () as *const c_void,
+    ds_queue_enqueue_status as *const () as *const c_void,
+    ds_queue_submit as *const () as *const c_void,
+    ds_queue_cancel_with_tag as *const () as *const c_void,
+    ds_queue_close as *const () as *const c_void,
+    ds_queue_get_error_event as *const () as *const c_void,
+    ds_queue_retrieve_error_record as *const () as *const c_void,
+    ds_queue_query as *const () as *const c_void,
+    ds_queue_enqueue_set_event as *const () as *const c_void,
+]);
+
+static VTBL_DSTORAGE_FILE: ComVTable<5> = ComVTable([
+    ds_qi as *const () as *const c_void,
+    ds_add_ref as *const () as *const c_void,
+    ds_release as *const () as *const c_void,
+    ds_file_close as *const () as *const c_void,
+    ds_file_get_info as *const () as *const c_void,
+]);
+
+static VTBL_DSTORAGE_STATUS_ARRAY: ComVTable<5> = ComVTable([
+    ds_qi as *const () as *const c_void,
+    ds_add_ref as *const () as *const c_void,
+    ds_release as *const () as *const c_void,
+    ds_status_is_complete as *const () as *const c_void,
+    ds_status_get_hresult as *const () as *const c_void,
+]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::d3d12_com::{
+        D3d12HeapProperties, D3d12ResourceDesc, DxgiSampleDesc, GuestComObject,
+        D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_STATE_COMMON, IID_ID3D12_FENCE,
+        IID_ID3D12_RESOURCE,
+    };
+    use crate::runtime::SimulatedRhiDevice;
+    use crate::threading::WAIT_OBJECT_0;
+    use al_core::{HostCpuFeatures, ProvenanceMetadata, RunKind};
+    use al_rhi::GraphicsDevice;
+    use std::time::{Duration, Instant};
+
+    unsafe fn vslot<T: Copy>(obj: *mut DStorageComObject, idx: usize) -> T {
+        let vt = (*obj).vtable;
+        ptr::read(vt.add(idx) as *const T)
+    }
+
+    unsafe fn d3d_vslot<T: Copy>(obj: *mut GuestComObject, idx: usize) -> T {
+        let vt = *(obj as *const *const *const c_void);
+        ptr::read(vt.add(idx) as *const T)
+    }
+
+    fn recorder() -> FlightRecorder {
+        FlightRecorder::new(ProvenanceMetadata::new(
+            "dstorage-unit",
+            "AnotherLayer",
+            "dev",
+            HostCpuFeatures::default(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ))
+    }
+
+    #[test]
+    fn dstorage_streams_file_to_memory_d3d12_buffer_fence_and_captures_errors() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "al_dstorage_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let payload: Vec<u8> = (0..1024u32).map(|i| ((i * 17 + 5) & 0xFF) as u8).collect();
+        std::fs::write(temp_dir.join("chunk.bin"), &payload).unwrap();
+
+        let rec = recorder();
+        let next_h = Arc::new(AtomicU64::new(0x1000));
+        let vfs = Arc::new(VfsRouter::new(Arc::clone(&next_h)));
+        vfs.mount_root("D:\\", &temp_dir).unwrap();
+        let thr = Arc::new(ThreadingRuntime::new(next_h));
+        let sim = SimulatedRhiDevice::vulkan_baseline(
+            "AnotherLayer DStorage Sim",
+            4 * 1024 * 1024 * 1024,
+        );
+        let d3d12 = D3D12ComBridge::new(
+            sim.capabilities().clone(),
+            sim.query_memory_budget().unwrap(),
+            None,
+            Some(Arc::clone(&thr)),
+            rec.clone(),
+        )
+        .unwrap();
+        let ds = DStorageComBridge::new(
+            vfs,
+            Some(Arc::clone(&thr)),
+            Some(Arc::clone(&d3d12)),
+            rec.clone(),
+        );
+
+        unsafe {
+            #[cfg(target_arch = "x86_64")]
+            type AbiRel = unsafe extern "win64" fn(*mut DStorageComObject) -> u32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiRel = unsafe extern "system" fn(*mut DStorageComObject) -> u32;
+            #[cfg(target_arch = "x86_64")]
+            type AbiCreateQ = unsafe extern "win64" fn(
+                *mut DStorageComObject,
+                *const DStorageQueueDesc,
+                *const Guid,
+                *mut *mut c_void,
+            ) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiCreateQ = unsafe extern "system" fn(
+                *mut DStorageComObject,
+                *const DStorageQueueDesc,
+                *const Guid,
+                *mut *mut c_void,
+            ) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type AbiCreateStatus = unsafe extern "win64" fn(
+                *mut DStorageComObject,
+                u32,
+                *const u8,
+                *const Guid,
+                *mut *mut c_void,
+            ) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiCreateStatus = unsafe extern "system" fn(
+                *mut DStorageComObject,
+                u32,
+                *const u8,
+                *const Guid,
+                *mut *mut c_void,
+            ) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type AbiOpenFile = unsafe extern "win64" fn(
+                *mut DStorageComObject,
+                *const u16,
+                *const Guid,
+                *mut *mut c_void,
+            ) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiOpenFile = unsafe extern "system" fn(
+                *mut DStorageComObject,
+                *const u16,
+                *const Guid,
+                *mut *mut c_void,
+            ) -> i32;
+
+            let mut factory_raw = ptr::null_mut();
+            assert_eq!(
+                dstorage_get_factory_com(&ds, &IID_IDSTORAGE_FACTORY, &mut factory_raw),
+                S_OK
+            );
+            let factory = factory_raw.cast::<DStorageComObject>();
+            let f_rel: AbiRel = vslot(factory, 2);
+
+            let q_desc = DStorageQueueDesc {
+                source_type: DSTORAGE_REQUEST_SOURCE_FILE,
+                capacity: 32,
+                priority: 0,
+                _pad: [0; 5],
+                name: 0,
+                device: 0,
+            };
+            let mut q_raw = ptr::null_mut();
+            let f_create_q: AbiCreateQ = vslot(factory, 3);
+            assert_eq!(
+                f_create_q(factory, &q_desc, &IID_IDSTORAGE_QUEUE1, &mut q_raw),
+                S_OK
+            );
+            let queue = q_raw.cast::<DStorageComObject>();
+
+            let mut st_raw = ptr::null_mut();
+            let f_create_st: AbiCreateStatus = vslot(factory, 4);
+            assert_eq!(
+                f_create_st(
+                    factory,
+                    4,
+                    ptr::null(),
+                    &IID_IDSTORAGE_STATUS_ARRAY,
+                    &mut st_raw
+                ),
+                S_OK
+            );
+            let status = st_raw.cast::<DStorageComObject>();
+
+            let path_w: Vec<u16> = "D:\\chunk.bin\0".encode_utf16().collect();
+            let mut file_raw = ptr::null_mut();
+            let f_open: AbiOpenFile = vslot(factory, 5);
+            assert_eq!(
+                f_open(factory, path_w.as_ptr(), &IID_IDSTORAGE_FILE, &mut file_raw),
+                S_OK
+            );
+            let file = file_raw.cast::<DStorageComObject>();
+
+            #[cfg(target_arch = "x86_64")]
+            type AbiFileInfo = unsafe extern "win64" fn(
+                *mut DStorageComObject,
+                *mut Win32ByHandleFileInformation,
+            ) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiFileInfo = unsafe extern "system" fn(
+                *mut DStorageComObject,
+                *mut Win32ByHandleFileInformation,
+            ) -> i32;
+            let f_info: AbiFileInfo = vslot(file, 4);
+            let mut fi = Win32ByHandleFileInformation::default();
+            assert_eq!(f_info(file, &mut fi), S_OK);
+            assert_eq!(fi.file_size_low, 1024);
+
+            // Create D3D12 destination resource & fence
+            let dev = d3d12.create_d3d12_device();
+            #[cfg(target_arch = "x86_64")]
+            type AbiD3dRel = unsafe extern "win64" fn(*mut GuestComObject) -> u32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiD3dRel = unsafe extern "system" fn(*mut GuestComObject) -> u32;
+            #[cfg(target_arch = "x86_64")]
+            type AbiCreateRes = unsafe extern "win64" fn(
+                *mut GuestComObject,
+                *const D3d12HeapProperties,
+                u32,
+                *const D3d12ResourceDesc,
+                u32,
+                *const c_void,
+                *const Guid,
+                *mut *mut GuestComObject,
+            ) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiCreateRes = unsafe extern "system" fn(
+                *mut GuestComObject,
+                *const D3d12HeapProperties,
+                u32,
+                *const D3d12ResourceDesc,
+                u32,
+                *const c_void,
+                *const Guid,
+                *mut *mut GuestComObject,
+            ) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type AbiCreateFence = unsafe extern "win64" fn(
+                *mut GuestComObject,
+                u64,
+                u32,
+                *const Guid,
+                *mut *mut GuestComObject,
+            ) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiCreateFence = unsafe extern "system" fn(
+                *mut GuestComObject,
+                u64,
+                u32,
+                *const Guid,
+                *mut *mut GuestComObject,
+            ) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type AbiFenceCompleted = unsafe extern "win64" fn(*mut GuestComObject) -> u64;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiFenceCompleted = unsafe extern "system" fn(*mut GuestComObject) -> u64;
+
+            let f_d3d_rel: AbiD3dRel = d3d_vslot(dev, 2);
+            let f_create_res: AbiCreateRes = d3d_vslot(dev, 27);
+            let f_create_fence: AbiCreateFence = d3d_vslot(dev, 36);
+            let mut gpu_buf = ptr::null_mut();
+            let buf_desc = D3d12ResourceDesc {
+                dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                alignment: 0,
+                width: 1024,
+                height: 1,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format: 0,
+                sample_desc: DxgiSampleDesc {
+                    count: 1,
+                    quality: 0,
+                },
+                layout: 1,
+                flags: 0,
+            };
+            assert_eq!(
+                f_create_res(
+                    dev,
+                    &D3d12HeapProperties {
+                        kind: 2,
+                        ..Default::default()
+                    },
+                    0,
+                    &buf_desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    ptr::null(),
+                    &IID_ID3D12_RESOURCE,
+                    &mut gpu_buf,
+                ),
+                S_OK
+            );
+            let mut fence = ptr::null_mut();
+            assert_eq!(
+                f_create_fence(dev, 0, 0, &IID_ID3D12_FENCE, &mut fence),
+                S_OK
+            );
+            let f_fence_val: AbiFenceCompleted = d3d_vslot(fence, 8);
+
+            // Enqueue File -> Memory, File -> D3D12 Buffer, Status, Signal, SetEvent
+            let mut dst_mem = vec![0u8; 256];
+            let req_mem = DStorageRequestRaw {
+                options: DStorageRequestOptions {
+                    compression_and_reserved: 0,
+                    source_and_dest_flags: DSTORAGE_REQUEST_SOURCE_FILE
+                        | (DSTORAGE_REQUEST_DESTINATION_MEMORY << 1),
+                },
+                source_words: [file as usize as u64, 128, 256],
+                destination_words: [dst_mem.as_mut_ptr() as usize as u64, 256, 0, 0, 0],
+                uncompressed_size: 256,
+                ..Default::default()
+            };
+            let req_gpu = DStorageRequestRaw {
+                options: DStorageRequestOptions {
+                    compression_and_reserved: 0,
+                    source_and_dest_flags: DSTORAGE_REQUEST_SOURCE_FILE
+                        | (DSTORAGE_REQUEST_DESTINATION_BUFFER << 1),
+                },
+                source_words: [file as usize as u64, 0, 512],
+                destination_words: [gpu_buf as usize as u64, 64, 512, 0, 0],
+                uncompressed_size: 512,
+                ..Default::default()
+            };
+
+            #[cfg(target_arch = "x86_64")]
+            type AbiEnqReq =
+                unsafe extern "win64" fn(*mut DStorageComObject, *const DStorageRequestRaw);
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiEnqReq =
+                unsafe extern "system" fn(*mut DStorageComObject, *const DStorageRequestRaw);
+            #[cfg(target_arch = "x86_64")]
+            type AbiEnqSig = unsafe extern "win64" fn(*mut DStorageComObject, *mut c_void, u64);
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiEnqSig = unsafe extern "system" fn(*mut DStorageComObject, *mut c_void, u64);
+            #[cfg(target_arch = "x86_64")]
+            type AbiEnqSt =
+                unsafe extern "win64" fn(*mut DStorageComObject, *mut DStorageComObject, u32);
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiEnqSt =
+                unsafe extern "system" fn(*mut DStorageComObject, *mut DStorageComObject, u32);
+            #[cfg(target_arch = "x86_64")]
+            type AbiSubmit = unsafe extern "win64" fn(*mut DStorageComObject);
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiSubmit = unsafe extern "system" fn(*mut DStorageComObject);
+            #[cfg(target_arch = "x86_64")]
+            type AbiEnqEv = unsafe extern "win64" fn(*mut DStorageComObject, u64);
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiEnqEv = unsafe extern "system" fn(*mut DStorageComObject, u64);
+            #[cfg(target_arch = "x86_64")]
+            type AbiIsComp = unsafe extern "win64" fn(*mut DStorageComObject, u32) -> bool;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiIsComp = unsafe extern "system" fn(*mut DStorageComObject, u32) -> bool;
+            #[cfg(target_arch = "x86_64")]
+            type AbiGetHr = unsafe extern "win64" fn(*mut DStorageComObject, u32) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiGetHr = unsafe extern "system" fn(*mut DStorageComObject, u32) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type AbiErrEv = unsafe extern "win64" fn(*mut DStorageComObject) -> u64;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiErrEv = unsafe extern "system" fn(*mut DStorageComObject) -> u64;
+            #[cfg(target_arch = "x86_64")]
+            type AbiErrRec =
+                unsafe extern "win64" fn(*mut DStorageComObject, *mut DStorageErrorRecord);
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiErrRec =
+                unsafe extern "system" fn(*mut DStorageComObject, *mut DStorageErrorRecord);
+
+            let done_ev = thr.create_event(true, false, &rec);
+            let f_enq_req: AbiEnqReq = vslot(queue, 3);
+            let f_enq_sig: AbiEnqSig = vslot(queue, 4);
+            let f_enq_st: AbiEnqSt = vslot(queue, 5);
+            let f_submit: AbiSubmit = vslot(queue, 6);
+            let f_err_ev: AbiErrEv = vslot(queue, 9);
+            let f_err_rec: AbiErrRec = vslot(queue, 10);
+            let f_enq_ev: AbiEnqEv = vslot(queue, 12);
+            let f_st_comp: AbiIsComp = vslot(status, 3);
+            let f_st_hr: AbiGetHr = vslot(status, 4);
+
+            f_enq_req(queue, &req_mem);
+            f_enq_req(queue, &req_gpu);
+            f_enq_st(queue, status, 0);
+            f_enq_sig(queue, fence.cast::<c_void>(), 42);
+            f_enq_ev(queue, done_ev);
+            f_submit(queue);
+
+            assert_eq!(
+                thr.wait_for_single_object(done_ev, 5_000, &rec),
+                WAIT_OBJECT_0
+            );
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !f_st_comp(status, 0) && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            assert!(f_st_comp(status, 0));
+            assert_eq!(f_st_hr(status, 0), S_OK);
+            assert_eq!(dst_mem, payload[128..384]);
+            assert_eq!(f_fence_val(fence), 42);
+
+            // Verify out-of-range read signals error event and populates RetrieveErrorRecord.
+            let bad_req = DStorageRequestRaw {
+                options: DStorageRequestOptions {
+                    compression_and_reserved: 0,
+                    source_and_dest_flags: DSTORAGE_REQUEST_SOURCE_FILE
+                        | (DSTORAGE_REQUEST_DESTINATION_MEMORY << 1),
+                },
+                source_words: [file as usize as u64, 900, 512],
+                destination_words: [dst_mem.as_mut_ptr() as usize as u64, 256, 0, 0, 0],
+                ..Default::default()
+            };
+            f_enq_req(queue, &bad_req);
+            f_enq_st(queue, status, 1);
+            f_submit(queue);
+
+            let err_ev = f_err_ev(queue);
+            assert_eq!(
+                thr.wait_for_single_object(err_ev, 5_000, &rec),
+                WAIT_OBJECT_0
+            );
+            let mut err_rec = DStorageErrorRecord::default();
+            f_err_rec(queue, &mut err_rec);
+            assert_eq!(err_rec.failure_count, 1);
+            assert_ne!(err_rec.first_failure_hresult, S_OK);
+            assert!(f_st_comp(status, 1));
+            assert_ne!(f_st_hr(status, 1), S_OK);
+
+            for o in [gpu_buf, fence, dev] {
+                f_d3d_rel(o);
+            }
+            for o in [file, status, queue, factory] {
+                f_rel(o);
+            }
+        }
+        assert_eq!(d3d12.leaked_com_object_count(), 0);
+        assert_eq!(ds.leaked_com_object_count(), 0);
+        let st = ds.stats();
+        assert_eq!(st.files_opened, 1);
+        assert!(st.bytes_streamed >= 768);
+        assert_eq!(st.fence_signals, 1);
+        assert_eq!(st.error_count, 1);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+}
