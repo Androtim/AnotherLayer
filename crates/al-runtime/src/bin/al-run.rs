@@ -31,7 +31,9 @@ use al_rhi::{
     run_swapchain_demo, AdaptivePipelinePlan, DeviceCapabilityProfile, GraphicsDevice, PresentMode,
     SwapchainDemoConfig, VulkanDevice,
 };
-use al_runtime::{bind_and_prepare_pe64, PageProtection, RuntimeBindConfig};
+use al_runtime::{
+    bind_and_prepare_pe64, run_pe64_boot_pipeline, PageProtection, RuntimeBindConfig,
+};
 use al_shader::{WaveTarget, SHADER_CACHE_VERSION};
 use std::env;
 use std::fmt::Write as _;
@@ -48,6 +50,8 @@ Usage:
   al-run --compat-report [--json] [--out <p>]  Print path-sanitized JSON + plain-English readiness summary
   al-run --demo-window [--demo-frames <N>]     Open live OS window + Vulkan swapchain loop (self-closes after N frames)
   al-run --self-test                           Run PE64 W^X + 8-thread VMem stress + VFS + crash-bundle checks
+  al-run --self-test-pe64 [--out <p>] [--no-gpu]
+                                               Execute 8-section PE64 binary through Win64/HLE -> GPU/audio/input
   al-run --inspect <pe64-path>                 Read-only PE64 header, section, import, .reloc & .pdata ISA audit
   al-run --help | -h                           Print this help message";
 
@@ -68,6 +72,10 @@ enum CliCommand {
         capture_path: Option<PathBuf>,
     },
     SelfTest,
+    SelfTestPe64 {
+        live_gpu: bool,
+        out_path: Option<PathBuf>,
+    },
     Inspect(PathBuf),
 }
 
@@ -92,6 +100,7 @@ where
     let mut demo_fps: Option<u32> = Some(60);
     let mut demo_capture: Option<PathBuf> = None;
     let mut has_demo_opts = false;
+    let mut live_gpu = true;
 
     while i < collected.len() {
         match collected[i].as_str() {
@@ -202,7 +211,7 @@ where
                 json_only = true;
                 i += 1;
             }
-            "--out" | "--output" => {
+            "--out" | "--output" | "--trace-out" => {
                 let p = collected
                     .get(i + 1)
                     .ok_or_else(|| "--out requires a <path> argument".to_owned())?;
@@ -212,11 +221,25 @@ where
                 out_path = Some(PathBuf::from(p));
                 i += 2;
             }
+            "--no-gpu" => {
+                live_gpu = false;
+                i += 1;
+            }
             "--self-test" => {
                 if cmd.is_some() {
                     return Err("specify only one command mode".to_owned());
                 }
                 cmd = Some(CliCommand::SelfTest);
+                i += 1;
+            }
+            "--self-test-pe64" => {
+                if cmd.is_some() {
+                    return Err("specify only one command mode".to_owned());
+                }
+                cmd = Some(CliCommand::SelfTestPe64 {
+                    live_gpu: true,
+                    out_path: None,
+                });
                 i += 1;
             }
             "--inspect" => {
@@ -261,9 +284,18 @@ where
                 })
             }
         }
+        Some(CliCommand::SelfTestPe64 { .. }) => {
+            if json_only {
+                Err("--json is only supported with --compat-report".to_owned())
+            } else if has_demo_opts {
+                Err("--demo-frames/--width/--height/--present-mode/--fps/--capture require --demo-window".to_owned())
+            } else {
+                Ok(CliCommand::SelfTestPe64 { live_gpu, out_path })
+            }
+        }
         Some(other) => {
-            if json_only || out_path.is_some() {
-                Err("--json and --out are only supported with --compat-report".to_owned())
+            if json_only || out_path.is_some() || !live_gpu {
+                Err("--json, --out, and --no-gpu are not valid with this command".to_owned())
             } else if has_demo_opts {
                 Err("--demo-frames/--width/--height/--present-mode/--fps/--capture require --demo-window".to_owned())
             } else {
@@ -1495,6 +1527,79 @@ fn run_demo_window(
     }
 }
 
+fn run_self_test_pe64(live_gpu: bool, out_path: Option<&Path>) -> ExitCode {
+    match run_pe64_boot_pipeline(live_gpu) {
+        Ok(out) => {
+            let r = &out.report;
+            println!(
+                "[self-test-pe64] PASS | sections={} | ASLR 0x{:016x} -> 0x{:016x} (delta={}, relocs={})",
+                r.section_count, r.preferred_base, r.actual_base, r.reloc_delta, r.relocs_applied
+            );
+            println!(
+                "  TLS callbacks executed={} cookie_ok={} | .pdata unwind_found={} | delay-load .didat patched=0x{:x} ({})",
+                r.tls_callbacks_executed,
+                r.tls_cookie_verified,
+                r.pdata_entry_found,
+                r.delay_load_resolved_addr,
+                r.delay_load_verified
+            );
+            println!(
+                "  NativeWin64={} exit_code={} | pid={} sys_page={} cpus={} rng_ok={} d3d12_dev={} xa2={} gi={} | unresolved_imports={} wx_violations={} mem_leaks={}",
+                r.native_executed,
+                r.guest_exit_code,
+                r.guest_pid,
+                r.guest_system_page_size,
+                r.guest_system_cpus,
+                r.guest_rng_entropy_nonzero,
+                r.guest_d3d12_device_handle,
+                r.guest_xaudio2_handle,
+                r.guest_gameinput_handle,
+                r.unsupported_imports,
+                r.wx_violations,
+                r.xmem_leaked_bytes
+            );
+            println!(
+                "  LiveGPU={} ({} Vk {}) {}x{} SSIM={:.6} depth_inv={} gpu_us={} | SpatialAudio {} frames rms={:.4} peak={:.4} underruns={} | Input slots={} | rows_lost={} wall={} us",
+                r.live_gpu_executed,
+                r.gpu_device_name,
+                r.vk_api_version,
+                r.gpu_width,
+                r.gpu_height,
+                r.gpu_ssim,
+                r.gpu_depth_inversions,
+                r.gpu_time_us,
+                r.audio_frames_mixed,
+                r.audio_rms,
+                r.audio_peak_abs,
+                r.audio_underruns,
+                r.xinput_slots_polled,
+                r.rows_lost,
+                r.wall_time_us
+            );
+            if let Some(path) = out_path {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                }
+                if let Err(err) = fs::write(path, out.to_trace_json()) {
+                    eprintln!(
+                        "AnotherLayer self-test-pe64 failed writing `{}`: {err}",
+                        path.display()
+                    );
+                    return ExitCode::FAILURE;
+                }
+                println!("  Trace written: {}", path.display());
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("[self-test-pe64] FAIL: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     match parse_cli_args_from(env::args().skip(1)) {
         Ok(CliCommand::Help) => {
@@ -1515,6 +1620,9 @@ fn main() -> ExitCode {
             capture_path,
         }) => run_demo_window(demo_frames, width, height, present_mode, fps, capture_path),
         Ok(CliCommand::SelfTest) => run_self_test(),
+        Ok(CliCommand::SelfTestPe64 { live_gpu, out_path }) => {
+            run_self_test_pe64(live_gpu, out_path.as_deref())
+        }
         Ok(CliCommand::Inspect(path)) => run_inspect(&path),
         Err(msg) => {
             eprintln!("{msg}");
@@ -1582,6 +1690,13 @@ mod tests {
         assert_eq!(
             parse_cli_args_from(["--self-test"]).unwrap(),
             CliCommand::SelfTest
+        );
+        assert_eq!(
+            parse_cli_args_from(["--self-test-pe64", "--no-gpu", "--out", "boot.json"]).unwrap(),
+            CliCommand::SelfTestPe64 {
+                live_gpu: false,
+                out_path: Some(PathBuf::from("boot.json")),
+            }
         );
         assert_eq!(
             parse_cli_args_from(["--inspect", "sample.exe"]).unwrap(),

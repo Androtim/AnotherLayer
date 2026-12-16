@@ -274,6 +274,20 @@ pub fn apply_base_relocations(
     Ok(report)
 }
 
+/// Selects a 64 KiB-aligned randomized ASLR slide guaranteed to differ from `preferred_base`
+/// (`delta != 0`) using a deterministic or entropy-derived seed.
+#[must_use]
+pub fn choose_aslr_base(preferred_base: u64, seed: u64) -> u64 {
+    // 64 KiB granularity (Windows allocation granularity), +/- 1..=255 slots -> +/- 16 MiB window
+    let mixed = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17) ^ 0xA076_1D64_78BD_642F;
+    let slots = ((mixed % 255) + 1) * 0x1_0000;
+    if (mixed >> 8) & 1 == 0 || preferred_base <= slots + 0x10_0000 {
+        preferred_base.saturating_add(slots)
+    } else {
+        preferred_base.saturating_sub(slots)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,5 +378,36 @@ mod tests {
         let mut scratch = [0u8; 8];
         write_u16(&mut scratch, 0, 1);
         write_u64(&mut scratch, 0, 2);
+    }
+
+    #[test]
+    fn rebases_downward_with_negative_aslr_delta() {
+        let bytes = build_synthetic_pe64_with_extras();
+        let pe = Pe64Image::parse(&bytes).unwrap();
+        let table = parse_base_relocations(&bytes, &pe).unwrap();
+        let mut mapped = pe.map_image_buffer(&bytes, None).unwrap();
+
+        let lower_base = choose_aslr_base(pe.optional.image_base, 1);
+        assert_ne!(lower_base, pe.optional.image_base);
+        assert_eq!(lower_base & 0xFFFF, 0);
+
+        let negative_base = pe.optional.image_base - 0x0010_0000;
+        let report = apply_base_relocations(
+            &mut mapped,
+            &table,
+            pe.optional.image_base,
+            negative_base,
+            None,
+        )
+        .expect("negative ASLR delta should apply cleanly");
+        assert_eq!(report.delta, -0x0010_0000);
+        assert_eq!(
+            u64::from_le_bytes(mapped[0x1040..0x1048].try_into().unwrap()),
+            0x0000_0001_3FF0_2000
+        );
+        assert_eq!(
+            u32::from_le_bytes(mapped[0x1050..0x1054].try_into().unwrap()),
+            0x3FF0_2010
+        );
     }
 }

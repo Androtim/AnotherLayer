@@ -47,6 +47,8 @@
 - [Entry #31 — 2026-12-16: Stage 8 (`M7`) Capstone Full-Stack 120-Frame Stability Torture Suite & Deterministic ALSC CI Verification -> Stage 9 (`M8`) Active (`--m7-full-stack`)](#entry-31--2026-12-16-stage-8-m7-capstone-full-stack-120-frame-stability-torture-suite--deterministic-alsc-ci-verification---stage-9-m8-active---m7-full-stack)
 - [Entry #32 — 2026-12-16: Stage 9 (`M8`) Kickoff — Signal-Driven Multi-Vendor GPU Tuner, Cross-Wave SPIR-V Parity, `1080p/1440p/4K` RT OFF/ON Matrix & Zero-Alloc `FrameArena` (`--m8-perf-matrix`)](#entry-32--2026-12-16-stage-9-m8-kickoff--signal-driven-multi-vendor-gpu-tuner-cross-wave-spir-v-parity-1080p1440p4k-rt-offon-matrix--zero-alloc-framearena---m8-perf-matrix)
 - [Entry #33 — 2026-12-16: Stage 9 (`M8`) — 2-Pass Compute `1440p -> 4K` Quality Spatial Upscaler (`EASU` + `RCAS`), Compressed `ALSC` v2 Shader Cache & `al-run --compat-report`](#entry-33--2026-12-16-stage-9-m8--2-pass-compute-1440p---4k-quality-spatial-upscaler-easu--rcas-compressed-alsc-v2-shader-cache--al-run---compat-report)
+- [Entry #34 — 2026-12-16: Stage 9 (`M8`) — Live Native OS Window & `3`-In-Flight Vulkan Swapchain Presenter (`al-run --demo-window`, `--m8-swapchain-present`) + Reproducible Beta Packager (`xtask package-beta`)](#entry-34--2026-12-16-stage-9-m8--live-native-os-window--3-in-flight-vulkan-swapchain-presenter-al-run---demo-window---m8-swapchain-present--reproducible-beta-packager-xtask-package-beta)
+- [Entry #35 — 2026-12-16: Stage 9 (`M8`) — Production PE64 Loader (`ASLR`/`API-Set`/Delay-Load/`.tls`/`.pdata`), Full Win64 Boot HLE & Live Compiled-PE64 Guest Boot-to-GPU Execution (`al-run --self-test-pe64`)](#entry-35--2026-12-16-stage-9-m8--production-pe64-loader-aslrapi-setdelay-loadtlspdata-full-win64-boot-hle--live-compiled-pe64-guest-boot-to-gpu-execution-al-run---self-test-pe64)
 - [Specifications, Citations & Credits](#specifications-citations--credits)
 
 ---
@@ -2369,6 +2371,78 @@ Opening **Stage 8 (`M7`: Full Graphics, Audio &amp; Stability Fixes)** means pus
 
 ---
 
+## Entry #35 — 2026-12-16: Stage 9 (`M8`) — Production PE64 Loader (`ASLR`/`API-Set`/Delay-Load/`.tls`/`.pdata`), Full Win64 Boot HLE & Live Compiled-PE64 Guest Boot-to-GPU Execution (`al-run --self-test-pe64`)
+
+> **What We Built in Plain English:** Real compiled Windows x86-64 executables rely on far more than flat code loading: they expect randomized load addresses (`ASLR`), hundreds of virtual `api-ms-win-*` DLL forwards, lazy delay-loaded libraries patched only when called, pre-entrypoint `.tls` initialization callbacks, binary-searchable `.pdata` stack unwind tables, and a rich set of Win64 startup APIs (`LoadLibrary`, `GetProcAddress`, CPU topology, clocks, jailed file search, and OS cryptographic randomness). **Entry #35** builds that entire production loader & Win64 startup layer from scratch (`std`-only) and proves it end-to-end with `al-run --self-test-pe64`: a realistic **8-section PE64 binary** is mapped at a live shifted OS `ASLR` address, executes its `.tls` callback and x86-64 entry machine code natively into our HLE shims (`API-Set`, `bcrypt`, `user32`, `D3D12`, `XAudio2`, ordinal `#1` `GameInput`), lazily patches its `.didat` delay-import table under strict `W^X`, and drives a live **RTX 4060 Ti Vulkan 1.4 3D frame**, spatial audio mix, and input poll with **`0` unresolved imports, `0` W^X violations, `0` leaks, and `rows_lost = 0`**. Stage 9 (`M8`) stays `in_progress` pending real community AMD/Intel/D3D12 verification (`#1`, `#3`, `#4`, `#15`).
+
+### 35.1 Production PE64 Loader Extensions (`crates/al-loader`)
+
+- **Windows API-Set Schema Resolver (`crates/al-loader/src/apiset.rs`):** Maps `api-ms-win-core-*`, `api-ms-win-crt-*`, `api-ms-win-security-*`, `api-ms-win-eventing-*`, `api-ms-win-networking-*`, and `ext-ms-win-*` virtual contract DLLs cleanly to canonical host HLE modules (`kernel32.dll`, `ntdll.dll`, `ucrtbase.dll`, `user32.dll`, `bcrypt.dll`, `ws2_32.dll`, `advapi32.dll`, `combase.dll`, `gdi32.dll`, `shell32.dll`, `version.dll`) with custom override support via `ApiSetResolver`.
+- **Delay-Load Import Parsing & Lazy IAT Patching (`crates/al-loader/src/delay_import.rs`):** Parses `IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT` (`[13]`) `ImgDelayDescr` descriptors (both modern RVA mode `grAttrs & 1 != 0` and legacy VA mode), canonicalizes target DLLs via API-Set resolution, and implements lazy on-demand `resolve_delay_import` + `patch_delay_slot_in_image` (patching both the delay-IAT slot in `.didat` and the descriptor's cached `HMODULE` slot). In `crates/al-runtime/src/mapper.rs`, `MappedPe64Image::writable_section_mut_slice` restricts post-lock writes strictly to `PageProtection::ReadWrite` pages so lazy `.didat` resolution never weakens `W^X`.
+- **Randomized ASLR Relocation & `.pdata` Unwind Lookup:** Added `choose_aslr_base` and negative-delta relocation verification in `reloc.rs`, plus `O(log N)` binary-search `lookup_runtime_function` + `parse_unwind_info` (`UNWIND_INFO` / `UNWIND_CODE` / exception handler RVA) in `pdata_isa.rs`. Verified across `18/18` `al-loader` unit tests including an 8-section synthetic binary suite (`.text`, `.rdata`, `.data`, `.idata`, `.didat`, `.pdata`, `.tls`, `.reloc`).
+
+### 35.2 High-Frequency Win64 Boot HLE & Native PE64 Boot-to-GPU (`crates/al-hle`, `crates/al-runtime`)
+
+- **Dynamic Module Loader & OS CSPRNG (`crates/al-hle/src/loader_hle.rs`):** Implemented thread-safe `DynamicModuleRegistry` (`LoadLibraryA/W/Ex*`, `GetModuleHandleA/W`, `GetProcAddress` by symbol name AND `#ordinal`, `FreeLibrary`, `GetModuleFileNameW/A`) wired into `ApiSetResolver`, plus pure-`std` OS-backed `bcrypt_gen_random` (`BCryptGenRandom` via Windows `bcrypt.dll` / Linux `/dev/urandom`).
+- **Topology, Timers, Unwind & Jailed Enumeration (`sys_services.rs`, `vfs.rs`, `runtime.rs`):** Added `GuestSystemInfo` (`48`-byte Win64 `SYSTEM_INFO`), `LogicalProcessorInfoEx` (`GetLogicalProcessorInformationEx`), `GetSystemTimeAsFileTime`, isolated `GetCommandLineA/W` & `GetEnvironmentVariableW`, `FlushInstructionCache`, `.pdata` `RtlLookupFunctionEntry`, `XAudio2Create`, and sandbox-jailed `FindFirstFileW` / `FindNextFileW` / `FindClose` / `GetFileAttributesExW` rejecting traversal and symlink escapes (`86/86` `al-hle` tests PASS).
+- **Live Native PE64 Boot-to-GPU (`crates/al-runtime/src/{binder,pe64_boot,bin/al-run}.rs`):** Added `execute_tls_callbacks` (`DLL_PROCESS_ATTACH = 1` before `AddressOfEntryPoint`), expanded `dispatch_iat_call` for Win64 pointer/ABI conventions, and shipped `al-run --self-test-pe64` executing real x86-64 code on live RTX 4060 Ti Vulkan 1.4 hardware (`progress/traces/m8-pe64-boot-hardware.json`).
+
+<svg viewBox="0 0 820 190" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Entry 35 Production PE64 Loader to Live Vulkan Boot Pipeline">
+  <rect x="0" y="0" width="820" height="190" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="410" y="22" text-anchor="middle" font-family="sans-serif" font-size="12.5" font-weight="bold" fill="#0f172a">Entry #35 — Stage 9 (M8): 8-Section PE64 Loader -&gt; Win64 Boot HLE -&gt; Live RTX 4060 Ti GPU Frame</text>
+
+  <rect x="16" y="38" width="186" height="86" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+  <text x="109" y="57" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="bold" fill="#1e3a8a">1. Production PE64 Map</text>
+  <text x="109" y="74" text-anchor="middle" font-family="monospace" font-size="8.6" fill="#1d4ed8">ASLR Delta != 0 (.reloc)</text>
+  <text x="109" y="89" text-anchor="middle" font-family="monospace" font-size="8.6" fill="#1d4ed8">API-Set -&gt; Canonical DLL</text>
+  <text x="109" y="104" text-anchor="middle" font-family="monospace" font-size="8.6" fill="#1d4ed8">W^X RX/RO/RW (0 RWX)</text>
+  <text x="109" y="118" text-anchor="middle" font-family="monospace" font-size="8.6" fill="#1e40af">.pdata RtlAddFunctionTable</text>
+
+  <line x1="202" y1="81" x2="224" y2="81" stroke="#475569" stroke-width="1.8"/>
+  <polygon points="224,81 217,77 217,85" fill="#475569"/>
+
+  <rect x="224" y="38" width="190" height="86" rx="6" fill="#ecfeff" stroke="#0891b2" stroke-width="1.5"/>
+  <text x="319" y="57" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="bold" fill="#155e75">2. TLS + Native EntryPoint</text>
+  <text x="319" y="74" text-anchor="middle" font-family="monospace" font-size="8.6" fill="#0e7490">.tls Callback #1 (Reason=1)</text>
+  <text x="319" y="89" text-anchor="middle" font-family="monospace" font-size="8.6" fill="#0e7490">x64 Code -&gt; RX IAT Thunks</text>
+  <text x="319" y="104" text-anchor="middle" font-family="monospace" font-size="8.6" fill="#0e7490">Lazy .didat Post-W^X Patch</text>
+  <text x="319" y="118" text-anchor="middle" font-family="monospace" font-size="8.6" fill="#155e75">exit_code = 0 (Verified)</text>
+
+  <line x1="414" y1="81" x2="436" y2="81" stroke="#475569" stroke-width="1.8"/>
+  <polygon points="436,81 429,77 429,85" fill="#475569"/>
+
+  <rect x="436" y="38" width="182" height="86" rx="6" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.5"/>
+  <text x="527" y="57" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="bold" fill="#166534">3. Win64 Boot HLE Layer</text>
+  <text x="527" y="74" text-anchor="middle" font-family="monospace" font-size="8.6" fill="#15803d">LoadLibrary/GetProcAddr(#)</text>
+  <text x="527" y="89" text-anchor="middle" font-family="monospace" font-size="8.6" fill="#15803d">SysInfo/Topo/QPC/FILETIME</text>
+  <text x="527" y="104" text-anchor="middle" font-family="monospace" font-size="8.6" fill="#15803d">Jailed FindFirstFileW</text>
+  <text x="527" y="118" text-anchor="middle" font-family="monospace" font-size="8.6" fill="#166534">OS BCryptGenRandom CSPRNG</text>
+
+  <line x1="618" y1="81" x2="640" y2="81" stroke="#475569" stroke-width="1.8"/>
+  <polygon points="640,81 633,77 633,85" fill="#475569"/>
+
+  <rect x="640" y="38" width="164" height="86" rx="6" fill="#ecfdf5" stroke="#059669" stroke-width="1.5"/>
+  <text x="722" y="57" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="bold" fill="#065f46">4. Live RTX 4060 Ti</text>
+  <text x="722" y="74" text-anchor="middle" font-family="monospace" font-size="8.6" fill="#047857">Vk 1.4.357 1280x720 3D</text>
+  <text x="722" y="89" text-anchor="middle" font-family="monospace" font-size="8.6" fill="#047857">SSIM 0.999908 | 253 us</text>
+  <text x="722" y="104" text-anchor="middle" font-family="monospace" font-size="8.6" fill="#065f46">Audio 800f | 0 Underrun</text>
+  <text x="722" y="118" text-anchor="middle" font-family="monospace" font-size="8.6" fill="#065f46">4 XInput | 0 Leaks/Lost</text>
+
+  <rect x="16" y="138" width="788" height="38" rx="6" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.2"/>
+  <text x="410" y="161" text-anchor="middle" font-family="monospace" font-size="9" fill="#5b21b6">al-run --self-test-pe64 -&gt; Base 0x000001e5a4740000 (+2.08 TB ASLR) | 16/16 Imports | 0 W^X Viol | rows_lost=0</text>
+</svg>
+
+### 35.3 Verified Live Hardware Results (`al-run --self-test-pe64`, `progress/traces/m8-pe64-boot-hardware.json`)
+
+| Check / Subsystem | Observed Output (`RTX 4060 Ti` + Native `x86_64` Windows) |
+| :--- | :--- |
+| **8-Section PE64 + ASLR + `W^X`** | Base `0x000001e5a4740000` (`delta = +2,080,449,495,040`), `4` relocations (`2` `DIR64`, `2` `ABSOLUTE`), **`0` `W^X` violations** |
+| **API-Set, `.tls`, `.pdata` & `.didat`** | **`16`/`16` imports** (`0` unsupported), **`.tls` callback `#1`** (`0x544c5331cafebabe`), **`.pdata` binary search match**, **`.didat` lazily patched** (`0x1e5a47502d0`) post-`W^X` |
+| **Native Win64 Execution** | **`exit_code = 0`**, `PID = 32524`, `page = 4096`, `24` CPUs, OS `BCryptGenRandom` non-zero, `User32` `HWND`, `D3D12` Dev/Queue/Fence, `XAudio2`, `GameInput#1` |
+| **Live GPU + Spatial Audio + Input** | **Vulkan `1.4.357` `1280×720` `SSIM = 0.999908` (`253 µs`, `0` inv)** · `800` spatial audio frames (`rms = 0.0280`, `0` underruns) · `4` XInput slots · **`0` leaked bytes, `rows_lost = 0`** |
+
+---
+
 ## Specifications, Citations & Credits
 
 ### Technical Specifications & Legal References
@@ -2382,7 +2456,7 @@ Opening **Stage 8 (`M7`: Full Graphics, Audio &amp; Stability Fixes)** means pus
 - **[7] Microsoft Corporation.** *Microsoft GDK & Win32 Public Developer Documentation* — Xbox Graphics Texture Layout (`XG` / `XGCreateTextureComputer`), Audio Hardware Acceleration (`AcpHal` / `xapu` / `chad`), `XAudio2`, `XInput` (`XInputGetState`, `XInputSetState`, `XInputGetCapabilities`), `GameInput`, and console media lifecycle interfaces.
 - **[8] Advanced Micro Devices (AMD).** *AMD FidelityFX SDK Open-Source Loader Contract* — `ffxCreateContext`, `ffxDestroyContext`, `ffxQuery`, `ffxDispatch`, quality modes, and Halton jitter guidance. `gpuopen.com/manuals/fidelityfx_sdk/`
 - **[9] European Union & French Republic.** *EU Directive 2009/24/EC (Article 6 — Software Interoperability)*; *French Law No. 2004-575 (LCEN Art. 6-III-2)*; and *General Data Protection Regulation (GDPR)*.
-- **[10] AnotherLayer Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #29, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, `progress/devlog/2026-12-16.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, `m6-async-endurance-hardware.json`, `m6-async-shader-pool-hardware.json`, `m6-hdr-drs-hardware.json`, `m6-wave-ballot-hardware.json`, `m6-csm-indirect-hardware.json`, `m6-gpu-cull-hiz-hardware.json`, `m6-tiled-ssao-hardware.json`, `m6-skinning-particles-hardware.json`, `m6-taa-ibl-hardware.json`, `m7-volumetric-ssr-hardware.json`, `m7-rt-hybrid-hardware.json`, `m7-meshlet-lod-hardware.json`, `m7-full-stack-hardware.json`, `m8-upscaler-hardware.json`, and `m8-swapchain-present-hardware.json` through Entry #34).
+- **[10] AnotherLayer Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #29, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, `progress/devlog/2026-12-16.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, `m6-async-endurance-hardware.json`, `m6-async-shader-pool-hardware.json`, `m6-hdr-drs-hardware.json`, `m6-wave-ballot-hardware.json`, `m6-csm-indirect-hardware.json`, `m6-gpu-cull-hiz-hardware.json`, `m6-tiled-ssao-hardware.json`, `m6-skinning-particles-hardware.json`, `m6-taa-ibl-hardware.json`, `m7-volumetric-ssr-hardware.json`, `m7-rt-hybrid-hardware.json`, `m7-meshlet-lod-hardware.json`, `m7-full-stack-hardware.json`, `m8-upscaler-hardware.json`, `m8-swapchain-present-hardware.json`, and `m8-pe64-boot-hardware.json` through Entry #35).
 
 ### Credits & Acknowledgments
 

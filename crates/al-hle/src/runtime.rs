@@ -25,14 +25,20 @@ use crate::fidelityfx::{
 use crate::input::{
     GameInputReading, InputRuntime, XInputCapabilities, XInputState, XInputVibration,
 };
+use crate::loader_hle::{bcrypt_gen_random_vec, DynamicModuleRegistry, ProcLookup};
 use crate::resolver::{classify_import, resolve_import_symbol_name, ImportResolution};
-use crate::sys_services::{StorageContainerHandle, StorageProviderHandle, SysServicesRuntime};
+use crate::sys_services::{
+    GuestSystemInfo, LogicalProcessorInfoEx, LogicalProcessorRelation, StorageContainerHandle,
+    StorageProviderHandle, SysServicesRuntime,
+};
 use crate::threading::{AsyncWorkerPool, ThreadingRuntime, INFINITE};
 use crate::veh::{
     GuestContextRecord, VehDispatchResult, VehHandle, VehManager, EXCEPTION_CONTINUE_EXECUTION,
     EXCEPTION_CONTINUE_SEARCH,
 };
-use crate::vfs::{SeekOrigin, VfsHandle, VfsRouter};
+use crate::vfs::{
+    SeekOrigin, VfsFileAttributeData, VfsFindData, VfsFindHandle, VfsHandle, VfsRouter,
+};
 use crate::video_bridge::{
     BinkFrameBuffersInfo, BinkHandle, BinkOpenOptions, BinkPlatformInfo, VideoBridgeRuntime,
 };
@@ -51,7 +57,7 @@ use al_core::{
     AlError, ErrorKind, FlightRecorder, HleCallDisposition, HostCpuFeatures, SubsystemDomain,
     TelemetryMemoryClass, TelemetryValue,
 };
-use al_loader::ImportSymbol;
+use al_loader::{ImportSymbol, RuntimeFunction};
 use al_rhi::{
     AdaptiveBudgetConfig, AdaptiveVramController, BackendKind, CommandQueueDesc,
     CommandQueueHandle, CommandQueueKind, D3D12Capabilities, FenceHandle, GraphicsDevice,
@@ -256,6 +262,7 @@ pub struct HleRuntimeContext {
     pub async_io: Arc<AsyncIoManager>,
     pub veh: Arc<VehManager>,
     pub winsock: Arc<WinsockSandbox>,
+    pub dynamic_loader: Arc<DynamicModuleRegistry>,
 }
 
 impl HleRuntimeContext {
@@ -279,6 +286,7 @@ impl HleRuntimeContext {
         ));
         let veh = Arc::new(VehManager::new(Arc::clone(&next_handle_id)));
         let winsock = Arc::new(WinsockSandbox::new());
+        let dynamic_loader = Arc::new(DynamicModuleRegistry::new());
         Ok(Self {
             config,
             vram_ctrl,
@@ -308,6 +316,7 @@ impl HleRuntimeContext {
             async_io,
             veh,
             winsock,
+            dynamic_loader,
         })
     }
 
@@ -373,6 +382,12 @@ impl HleRuntimeContext {
     #[must_use]
     pub fn sys_services_handle(&self) -> Arc<SysServicesRuntime> {
         Arc::clone(&self.sys_services)
+    }
+
+    /// Returns a cloned `Arc` to the [`DynamicModuleRegistry`].
+    #[must_use]
+    pub fn dynamic_loader_handle(&self) -> Arc<DynamicModuleRegistry> {
+        Arc::clone(&self.dynamic_loader)
     }
 
     // ---- XMem Shims ----
@@ -1717,6 +1732,33 @@ pub enum HleCallArgs {
         af_hint: i32,
         sock_type_hint: i32,
     },
+    ModuleName {
+        name: Option<String>,
+    },
+    GetProcAddress {
+        hmodule: u64,
+        name: Option<String>,
+        ordinal: Option<u16>,
+    },
+    ModuleHandle(Option<u64>),
+    FlushInstructionCache {
+        process: u64,
+        base_addr: u64,
+        size: usize,
+    },
+    ProcessorTopologyRelation(LogicalProcessorRelation),
+    EnvVarName {
+        name: String,
+    },
+    PathQuery {
+        path: String,
+    },
+    FindHandle(VfsFindHandle),
+    RandomBytesLen(usize),
+    LookupFunctionEntry {
+        control_pc: u64,
+    },
+    SetError(u32),
 }
 
 /// Typed return value emitted by `HleDispatchTable::dispatch`.
@@ -1772,6 +1814,15 @@ pub enum HleCallValue {
     OverlappedResult(OverlappedResult),
     WsaData(Result<WsaDataInfo, i32>),
     AddrInfoList(Result<Vec<SandboxAddrInfo>, i32>),
+    ModuleResult(Result<u64, u32>),
+    ModulePathResult(Result<String, u32>),
+    SystemInfo(GuestSystemInfo),
+    LogicalProcessorInfo(LogicalProcessorInfoEx),
+    OptionalString(Option<String>),
+    FileAttributes(VfsFileAttributeData),
+    FindFirstResult(Option<(VfsFindHandle, VfsFindData)>),
+    FindNextResult(Option<VfsFindData>),
+    RuntimeFunctionEntry(Option<(u64, RuntimeFunction)>),
 }
 
 /// Outcome returned by `HleDispatchTable::dispatch`.
@@ -2570,6 +2621,51 @@ impl HleDispatchTable {
                     value: HleCallValue::U64(pos),
                 })
             }
+            "FindFirstFileW"
+            | "FindFirstFileA"
+            | "FindNextFileW"
+            | "FindNextFileA"
+            | "FindClose"
+            | "GetFileAttributesExW"
+            | "GetFileAttributesExA"
+            | "GetFileAttributesW" => dispatch_vfs_query_symbol(&ctx.vfs, symbol, args, recorder),
+            "LoadLibraryA" | "LoadLibraryW" | "LoadLibraryExA" | "LoadLibraryExW"
+            | "GetModuleHandleA" | "GetModuleHandleW" | "GetProcAddress" | "FreeLibrary"
+            | "GetModuleFileNameA" | "GetModuleFileNameW" | "GetLastError" | "SetLastError" => {
+                dispatch_dynamic_loader_symbol(&ctx.dynamic_loader, symbol, args, recorder)
+            }
+            "BCryptGenRandom" => {
+                let len = match args {
+                    HleCallArgs::RandomBytesLen(n) => n,
+                    _ => 32,
+                };
+                let bytes = bcrypt_gen_random_vec(len, recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Bytes(bytes),
+                })
+            }
+            "XAudio2Create" => {
+                let id = ctx.alloc_id();
+                recorder.record_hle_call(
+                    "xaudio2_9.dll",
+                    "XAudio2Create",
+                    HleCallDisposition::Handled,
+                );
+                let mut fields = BTreeMap::new();
+                fields.insert("xaudio2_handle".to_owned(), TelemetryValue::U64(id));
+                recorder.emit_event(
+                    SubsystemDomain::Hle,
+                    "hle.xaudio2_create",
+                    None,
+                    format!("XAudio2Create() -> handle={id}"),
+                    fields,
+                );
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::U64(id),
+                })
+            }
             "CreateIoCompletionPort"
             | "GetQueuedCompletionStatus"
             | "PostQueuedCompletionStatus"
@@ -2603,6 +2699,19 @@ impl HleDispatchTable {
             "QueryPerformanceCounter"
             | "QueryPerformanceFrequency"
             | "GetTickCount64"
+            | "GetSystemInfo"
+            | "GetNativeSystemInfo"
+            | "GetLogicalProcessorInformationEx"
+            | "GetSystemTimeAsFileTime"
+            | "GetCommandLineA"
+            | "GetCommandLineW"
+            | "GetEnvironmentVariableA"
+            | "GetEnvironmentVariableW"
+            | "FlushInstructionCache"
+            | "RtlLookupFunctionEntry"
+            | "GetCurrentProcessId"
+            | "GetCurrentProcess"
+            | "GetCurrentThread"
             | "CreateSemaphoreW"
             | "ReleaseSemaphore"
             | "XUserGetId"
@@ -3472,6 +3581,67 @@ impl HleDispatchTable {
                     _ => unreachable!(),
                 }
             }
+            "FindFirstFileW"
+            | "FindFirstFileA"
+            | "FindNextFileW"
+            | "FindNextFileA"
+            | "FindClose"
+            | "GetFileAttributesExW"
+            | "GetFileAttributesExA"
+            | "GetFileAttributesW" => {
+                let vfs = {
+                    ctx.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .vfs_handle()
+                };
+                dispatch_vfs_query_symbol(&vfs, symbol, args, recorder)
+            }
+            "LoadLibraryA" | "LoadLibraryW" | "LoadLibraryExA" | "LoadLibraryExW"
+            | "GetModuleHandleA" | "GetModuleHandleW" | "GetProcAddress" | "FreeLibrary"
+            | "GetModuleFileNameA" | "GetModuleFileNameW" | "GetLastError" | "SetLastError" => {
+                let loader = {
+                    ctx.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .dynamic_loader_handle()
+                };
+                dispatch_dynamic_loader_symbol(&loader, symbol, args, recorder)
+            }
+            "BCryptGenRandom" => {
+                let len = match args {
+                    HleCallArgs::RandomBytesLen(n) => n,
+                    _ => 32,
+                };
+                let bytes = bcrypt_gen_random_vec(len, recorder)?;
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Bytes(bytes),
+                })
+            }
+            "XAudio2Create" => {
+                let id = {
+                    ctx.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .alloc_id()
+                };
+                recorder.record_hle_call(
+                    "xaudio2_9.dll",
+                    "XAudio2Create",
+                    HleCallDisposition::Handled,
+                );
+                let mut fields = BTreeMap::new();
+                fields.insert("xaudio2_handle".to_owned(), TelemetryValue::U64(id));
+                recorder.emit_event(
+                    SubsystemDomain::Hle,
+                    "hle.xaudio2_create",
+                    None,
+                    format!("XAudio2Create() -> handle={id}"),
+                    fields,
+                );
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::U64(id),
+                })
+            }
             "CreateIoCompletionPort"
             | "GetQueuedCompletionStatus"
             | "PostQueuedCompletionStatus"
@@ -3562,6 +3732,19 @@ impl HleDispatchTable {
             "QueryPerformanceCounter"
             | "QueryPerformanceFrequency"
             | "GetTickCount64"
+            | "GetSystemInfo"
+            | "GetNativeSystemInfo"
+            | "GetLogicalProcessorInformationEx"
+            | "GetSystemTimeAsFileTime"
+            | "GetCommandLineA"
+            | "GetCommandLineW"
+            | "GetEnvironmentVariableA"
+            | "GetEnvironmentVariableW"
+            | "FlushInstructionCache"
+            | "RtlLookupFunctionEntry"
+            | "GetCurrentProcessId"
+            | "GetCurrentProcess"
+            | "GetCurrentThread"
             | "CreateSemaphoreW"
             | "ReleaseSemaphore"
             | "XUserGetId"
@@ -4044,6 +4227,111 @@ fn dispatch_sys_services_symbol(
             disposition: HleCallDisposition::Handled,
             value: HleCallValue::U64(sys.get_tick_count64(recorder)),
         }),
+        "GetSystemInfo" | "GetNativeSystemInfo" => Ok(HleCallOutcome {
+            disposition: HleCallDisposition::Handled,
+            value: HleCallValue::SystemInfo(sys.get_system_info(recorder)),
+        }),
+        "GetLogicalProcessorInformationEx" => {
+            let rel = match args {
+                HleCallArgs::ProcessorTopologyRelation(r) => r,
+                _ => LogicalProcessorRelation::ProcessorCore,
+            };
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::LogicalProcessorInfo(
+                    sys.get_logical_processor_information_ex(rel, recorder),
+                ),
+            })
+        }
+        "GetSystemTimeAsFileTime" => Ok(HleCallOutcome {
+            disposition: HleCallDisposition::Handled,
+            value: HleCallValue::U64(sys.get_system_time_as_file_time(recorder)),
+        }),
+        "GetCommandLineA" | "GetCommandLineW" => Ok(HleCallOutcome {
+            disposition: HleCallDisposition::Handled,
+            value: HleCallValue::OptionalString(Some(
+                sys.get_command_line(symbol == "GetCommandLineW", recorder),
+            )),
+        }),
+        "GetEnvironmentVariableA" | "GetEnvironmentVariableW" => {
+            let HleCallArgs::EnvVarName { name } = args else {
+                return Err(AlError::invalid_input(
+                    "hle::dispatch",
+                    "GetEnvironmentVariable requires HleCallArgs::EnvVarName",
+                ));
+            };
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::OptionalString(sys.get_environment_variable(
+                    &name,
+                    symbol == "GetEnvironmentVariableW",
+                    recorder,
+                )),
+            })
+        }
+        "FlushInstructionCache" => {
+            let (process, base_addr, size) = match args {
+                HleCallArgs::FlushInstructionCache {
+                    process,
+                    base_addr,
+                    size,
+                } => (process, base_addr, size),
+                _ => (u64::MAX, 0, 0),
+            };
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::Bool(
+                    sys.flush_instruction_cache(process, base_addr, size, recorder),
+                ),
+            })
+        }
+        "RtlLookupFunctionEntry" => {
+            let HleCallArgs::LookupFunctionEntry { control_pc } = args else {
+                return Err(AlError::invalid_input(
+                    "hle::dispatch",
+                    "RtlLookupFunctionEntry requires HleCallArgs::LookupFunctionEntry",
+                ));
+            };
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::RuntimeFunctionEntry(
+                    sys.rtl_lookup_function_entry(control_pc, recorder),
+                ),
+            })
+        }
+        "GetCurrentProcessId" => {
+            recorder.record_hle_call(
+                "KERNEL32.dll",
+                "GetCurrentProcessId",
+                HleCallDisposition::Handled,
+            );
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::U32(std::process::id()),
+            })
+        }
+        "GetCurrentProcess" => {
+            recorder.record_hle_call(
+                "KERNEL32.dll",
+                "GetCurrentProcess",
+                HleCallDisposition::Handled,
+            );
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::U64(u64::MAX),
+            })
+        }
+        "GetCurrentThread" => {
+            recorder.record_hle_call(
+                "KERNEL32.dll",
+                "GetCurrentThread",
+                HleCallDisposition::Handled,
+            );
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::U64(u64::MAX.wrapping_sub(1)),
+            })
+        }
         "CreateSemaphoreW" => {
             let (initial_count, maximum_count) = match args {
                 HleCallArgs::CreateSemaphore {
@@ -4628,5 +4916,177 @@ fn dispatch_veh_symbol(
     Ok(HleCallOutcome {
         disposition: HleCallDisposition::Handled,
         value: val,
+    })
+}
+
+fn dispatch_dynamic_loader_symbol(
+    loader: &DynamicModuleRegistry,
+    symbol: &str,
+    args: HleCallArgs,
+    recorder: &FlightRecorder,
+) -> Result<HleCallOutcome, AlError> {
+    let value = match symbol {
+        "LoadLibraryA" | "LoadLibraryW" | "LoadLibraryExA" | "LoadLibraryExW" => {
+            let HleCallArgs::ModuleName { name } = args else {
+                return Err(AlError::invalid_input(
+                    "hle::dispatch_loader",
+                    "LoadLibrary requires HleCallArgs::ModuleName",
+                ));
+            };
+            let wide = symbol.ends_with('W');
+            HleCallValue::ModuleResult(loader.load_library(
+                name.as_deref().unwrap_or(""),
+                wide,
+                recorder,
+            ))
+        }
+        "GetModuleHandleA" | "GetModuleHandleW" => {
+            let wide = symbol.ends_with('W');
+            let name_opt = match args {
+                HleCallArgs::ModuleName { name } => name,
+                HleCallArgs::None => None,
+                _ => {
+                    return Err(AlError::invalid_input(
+                        "hle::dispatch_loader",
+                        "GetModuleHandle requires HleCallArgs::ModuleName or None",
+                    ));
+                }
+            };
+            HleCallValue::ModuleResult(loader.get_module_handle(
+                name_opt.as_deref(),
+                wide,
+                recorder,
+            ))
+        }
+        "GetProcAddress" => {
+            let HleCallArgs::GetProcAddress {
+                hmodule,
+                name,
+                ordinal,
+            } = args
+            else {
+                return Err(AlError::invalid_input(
+                    "hle::dispatch_loader",
+                    "GetProcAddress requires HleCallArgs::GetProcAddress",
+                ));
+            };
+            let res = if let Some(ord) = ordinal {
+                loader.get_proc_address(hmodule, ProcLookup::Ordinal(ord), recorder)
+            } else {
+                loader.get_proc_address(
+                    hmodule,
+                    ProcLookup::Name(name.as_deref().unwrap_or("")),
+                    recorder,
+                )
+            };
+            HleCallValue::ModuleResult(res)
+        }
+        "FreeLibrary" => {
+            let hmod = match args {
+                HleCallArgs::ModuleHandle(Some(h)) | HleCallArgs::Handle(h) => h,
+                _ => 0,
+            };
+            HleCallValue::Bool(loader.free_library(hmod, recorder))
+        }
+        "GetModuleFileNameA" | "GetModuleFileNameW" => {
+            let hmod = match args {
+                HleCallArgs::ModuleHandle(h) => h,
+                HleCallArgs::Handle(h) => Some(h),
+                HleCallArgs::None => None,
+                _ => None,
+            };
+            HleCallValue::ModulePathResult(loader.get_module_file_name(
+                hmod,
+                symbol.ends_with('W'),
+                recorder,
+            ))
+        }
+        "GetLastError" => {
+            recorder.record_hle_call("KERNEL32.dll", "GetLastError", HleCallDisposition::Handled);
+            HleCallValue::U32(loader.get_last_error())
+        }
+        "SetLastError" => {
+            let code = match args {
+                HleCallArgs::SetError(c) => c,
+                _ => 0,
+            };
+            recorder.record_hle_call("KERNEL32.dll", "SetLastError", HleCallDisposition::Handled);
+            loader.set_last_error(code);
+            HleCallValue::Unit
+        }
+        _ => unreachable!(),
+    };
+    Ok(HleCallOutcome {
+        disposition: HleCallDisposition::Handled,
+        value,
+    })
+}
+
+fn dispatch_vfs_query_symbol(
+    vfs: &VfsRouter,
+    symbol: &str,
+    args: HleCallArgs,
+    recorder: &FlightRecorder,
+) -> Result<HleCallOutcome, AlError> {
+    let value = match symbol {
+        "FindFirstFileW" | "FindFirstFileA" => {
+            let path = match args {
+                HleCallArgs::PathQuery { path } | HleCallArgs::CreateFile { path } => path,
+                _ => {
+                    return Err(AlError::invalid_input(
+                        "hle::dispatch_vfs",
+                        "FindFirstFile requires HleCallArgs::PathQuery",
+                    ));
+                }
+            };
+            HleCallValue::FindFirstResult(vfs.find_first_file(
+                &path,
+                symbol.ends_with('W'),
+                recorder,
+            )?)
+        }
+        "FindNextFileW" | "FindNextFileA" => {
+            let HleCallArgs::FindHandle(h) = args else {
+                return Err(AlError::invalid_input(
+                    "hle::dispatch_vfs",
+                    "FindNextFile requires HleCallArgs::FindHandle",
+                ));
+            };
+            HleCallValue::FindNextResult(vfs.find_next_file(h, symbol.ends_with('W'), recorder)?)
+        }
+        "FindClose" => {
+            let h = match args {
+                HleCallArgs::FindHandle(fh) => fh,
+                HleCallArgs::Handle(raw) => VfsFindHandle(raw),
+                _ => {
+                    return Err(AlError::invalid_input(
+                        "hle::dispatch_vfs",
+                        "FindClose requires HleCallArgs::FindHandle",
+                    ));
+                }
+            };
+            HleCallValue::Bool(vfs.find_close(h, recorder))
+        }
+        "GetFileAttributesExW" | "GetFileAttributesExA" | "GetFileAttributesW" => {
+            let path = match args {
+                HleCallArgs::PathQuery { path } | HleCallArgs::CreateFile { path } => path,
+                _ => {
+                    return Err(AlError::invalid_input(
+                        "hle::dispatch_vfs",
+                        "GetFileAttributes requires HleCallArgs::PathQuery",
+                    ));
+                }
+            };
+            HleCallValue::FileAttributes(vfs.get_file_attributes_ex(
+                &path,
+                symbol.ends_with('W'),
+                recorder,
+            )?)
+        }
+        _ => unreachable!(),
+    };
+    Ok(HleCallOutcome {
+        disposition: HleCallDisposition::Handled,
+        value,
     })
 }

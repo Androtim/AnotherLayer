@@ -11,6 +11,7 @@ pub mod evdev_map;
 pub mod fidelityfx;
 pub mod input;
 pub mod input_win32;
+pub mod loader_hle;
 pub mod resolver;
 pub mod runtime;
 pub mod spatial_audio;
@@ -70,6 +71,11 @@ pub use input::{
     XINPUT_MAX_SLOTS,
 };
 pub use input_win32::{Win32XInputPoller, XInputPollSummary};
+pub use loader_hle::{
+    bcrypt_gen_random, bcrypt_gen_random_vec, DynamicModuleRegistry, ProcLookup,
+    ERROR_INVALID_HANDLE, ERROR_MOD_NOT_FOUND, ERROR_PROC_NOT_FOUND, NTSTATUS_INVALID_PARAMETER,
+    NTSTATUS_SUCCESS,
+};
 pub use resolver::{
     audit_imports, classify_import, resolve_import_symbol_name, resolve_ordinal_symbol,
     DllImportAudit, ImportAuditReport, ImportResolution,
@@ -87,8 +93,9 @@ pub use spatial_audio::{
     MAX_ITD_SECONDS,
 };
 pub use sys_services::{
-    MonotonicClock, StorageContainerHandle, StorageProviderHandle, SysServicesRuntime,
-    DEFAULT_LOCAL_USER_ID, WIN32_QPC_FREQUENCY_HZ,
+    GuestSystemInfo, LogicalProcessorInfoEx, LogicalProcessorRelation, MonotonicClock,
+    StorageContainerHandle, StorageProviderHandle, SysServicesRuntime, DEFAULT_LOCAL_USER_ID,
+    WIN32_QPC_FREQUENCY_HZ,
 };
 pub use threading::{
     AsyncWorkerPool, FlsCallback, ThreadingRuntime, CONDITION_VARIABLE_LOCKMODE_SHARED,
@@ -104,7 +111,10 @@ pub use veh::{
     EXCEPTION_NONCONTINUABLE, EXCEPTION_STACK_OVERFLOW, MAX_NESTED_EXCEPTION_DEPTH,
     STATUS_NONCONTINUABLE_EXCEPTION,
 };
-pub use vfs::{SeekOrigin, VfsHandle, VfsMount, VfsRouter};
+pub use vfs::{
+    SeekOrigin, VfsFileAttributeData, VfsFindData, VfsFindHandle, VfsHandle, VfsMount, VfsRouter,
+    FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY,
+};
 pub use video_bridge::{
     bt709_studio_yuv_to_rgba8, decode_nv12_bt709_to_rgba8, decode_yuv420p_bt709_to_rgba8,
     encode_rgba8_to_nv12_bt709, BinkFrameBuffersInfo, BinkHandle, BinkOpenOptions,
@@ -282,6 +292,7 @@ mod tests {
                     }],
                 },
             ],
+            delay_imports: Vec::new(),
         });
         pe.imports.push(ImportDescriptorEntry {
             dll_name: "d3d12.dll".to_owned(),
@@ -2042,6 +2053,234 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cleanup.value, HleCallValue::I32(WSA_SUCCESS));
+        assert_eq!(rec.snapshot(64).rows_lost, 0);
+    }
+
+    #[test]
+    fn dispatch_covers_full_win64_boot_surface() {
+        use std::sync::{Arc, Mutex};
+        let rec = test_recorder();
+        let temp_dir = std::env::temp_dir().join("al_hle_win64_boot_surface_test");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(temp_dir.join("assets")).unwrap();
+        std::fs::write(temp_dir.join("assets/sample_asset.bin"), b"boot-data-01").unwrap();
+
+        let ctx = HleRuntimeContext::new(HleRuntimeConfig::default()).unwrap();
+        ctx.vfs.mount_root("T:\\", &temp_dir).unwrap();
+        ctx.dynamic_loader
+            .register_guest_image("boot.exe", 0x0000_0001_4100_0000, "T:\\boot.exe");
+        ctx.sys_services.register_unwind_table(
+            0x0000_0001_4100_0000,
+            0x1_0000,
+            vec![al_loader::RuntimeFunction {
+                begin_rva: 0x1000,
+                end_rva: 0x1060,
+                unwind_info_rva: 0x2000,
+            }],
+        );
+        let shared = Arc::new(Mutex::new(ctx));
+
+        // 1. Dynamic loader + API-Set + ordinal lookup
+        let h_guest = HleDispatchTable::dispatch_shared(
+            &shared,
+            None,
+            "kernel32.dll",
+            "GetModuleHandleW",
+            HleCallArgs::ModuleName { name: None },
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(
+            h_guest.value,
+            HleCallValue::ModuleResult(Ok(0x0000_0001_4100_0000))
+        );
+
+        let h_api = HleDispatchTable::dispatch_shared(
+            &shared,
+            None,
+            "api-ms-win-core-libraryloader-l1-2-0.dll",
+            "LoadLibraryW",
+            HleCallArgs::ModuleName {
+                name: Some("api-ms-win-core-sysinfo-l1-2-0.dll".to_owned()),
+            },
+            &rec,
+        )
+        .unwrap();
+        let HleCallValue::ModuleResult(Ok(hmod_k32)) = h_api.value else {
+            panic!("LoadLibraryW should succeed");
+        };
+
+        let proc_res = HleDispatchTable::dispatch_shared(
+            &shared,
+            None,
+            "kernel32.dll",
+            "GetProcAddress",
+            HleCallArgs::GetProcAddress {
+                hmodule: hmod_k32,
+                name: Some("GetSystemInfo".to_owned()),
+                ordinal: None,
+            },
+            &rec,
+        )
+        .unwrap();
+        assert!(matches!(proc_res.value, HleCallValue::ModuleResult(Ok(addr)) if addr != 0));
+
+        let fname = HleDispatchTable::dispatch_shared(
+            &shared,
+            None,
+            "kernel32.dll",
+            "GetModuleFileNameW",
+            HleCallArgs::ModuleHandle(None),
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(
+            fname.value,
+            HleCallValue::ModulePathResult(Ok("T:\\boot.exe".to_owned()))
+        );
+
+        // 2. System topology + QPC + FILETIME + CmdLine + Env + FlushInstructionCache
+        let sys_info = HleDispatchTable::dispatch_shared(
+            &shared,
+            None,
+            "kernel32.dll",
+            "GetSystemInfo",
+            HleCallArgs::None,
+            &rec,
+        )
+        .unwrap();
+        assert!(matches!(sys_info.value, HleCallValue::SystemInfo(s) if s.page_size == 4096));
+
+        let topo = HleDispatchTable::dispatch_shared(
+            &shared,
+            None,
+            "kernel32.dll",
+            "GetLogicalProcessorInformationEx",
+            HleCallArgs::ProcessorTopologyRelation(LogicalProcessorRelation::ProcessorCore),
+            &rec,
+        )
+        .unwrap();
+        assert!(
+            matches!(topo.value, HleCallValue::LogicalProcessorInfo(t) if t.logical_processors >= 1)
+        );
+
+        let env = HleDispatchTable::dispatch_shared(
+            &shared,
+            None,
+            "kernel32.dll",
+            "GetEnvironmentVariableW",
+            HleCallArgs::EnvVarName {
+                name: "PROCESSOR_ARCHITECTURE".to_owned(),
+            },
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(
+            env.value,
+            HleCallValue::OptionalString(Some("AMD64".to_owned()))
+        );
+
+        let ft = HleDispatchTable::dispatch_shared(
+            &shared,
+            None,
+            "kernel32.dll",
+            "GetSystemTimeAsFileTime",
+            HleCallArgs::None,
+            &rec,
+        )
+        .unwrap();
+        assert!(matches!(ft.value, HleCallValue::U64(v) if v > 116_000_000_000_000_000));
+
+        // 3. Jailed FindFirstFileW + GetFileAttributesExW
+        let first = HleDispatchTable::dispatch_shared(
+            &shared,
+            None,
+            "kernel32.dll",
+            "FindFirstFileW",
+            HleCallArgs::PathQuery {
+                path: "T:\\assets\\*.bin".to_owned(),
+            },
+            &rec,
+        )
+        .unwrap();
+        let HleCallValue::FindFirstResult(Some((h_find, entry))) = first.value else {
+            panic!("FindFirstFileW should locate sample_asset.bin");
+        };
+        assert_eq!(entry.file_name, "sample_asset.bin");
+        assert_eq!(entry.file_size, 12);
+        let _ = HleDispatchTable::dispatch_shared(
+            &shared,
+            None,
+            "kernel32.dll",
+            "FindClose",
+            HleCallArgs::FindHandle(h_find),
+            &rec,
+        )
+        .unwrap();
+
+        let attr = HleDispatchTable::dispatch_shared(
+            &shared,
+            None,
+            "kernel32.dll",
+            "GetFileAttributesExW",
+            HleCallArgs::PathQuery {
+                path: "T:\\assets\\sample_asset.bin".to_owned(),
+            },
+            &rec,
+        )
+        .unwrap();
+        assert!(matches!(attr.value, HleCallValue::FileAttributes(a) if a.file_size == 12));
+
+        // 4. CSPRNG (BCryptGenRandom), .pdata unwind (RtlLookupFunctionEntry), XAudio2Create
+        let rng = HleDispatchTable::dispatch_shared(
+            &shared,
+            None,
+            "bcrypt.dll",
+            "BCryptGenRandom",
+            HleCallArgs::RandomBytesLen(16),
+            &rec,
+        )
+        .unwrap();
+        assert!(
+            matches!(rng.value, HleCallValue::Bytes(ref b) if b.len() == 16 && b.iter().any(|&x| x != 0))
+        );
+
+        let rf = HleDispatchTable::dispatch_shared(
+            &shared,
+            None,
+            "ntdll.dll",
+            "RtlLookupFunctionEntry",
+            HleCallArgs::LookupFunctionEntry {
+                control_pc: 0x0000_0001_4100_1020,
+            },
+            &rec,
+        )
+        .unwrap();
+        assert!(
+            matches!(rf.value, HleCallValue::RuntimeFunctionEntry(Some((_, f))) if f.begin_rva == 0x1000)
+        );
+
+        let xa = HleDispatchTable::dispatch_shared(
+            &shared,
+            None,
+            "xaudio2_9.dll",
+            "XAudio2Create",
+            HleCallArgs::None,
+            &rec,
+        )
+        .unwrap();
+        assert!(matches!(xa.value, HleCallValue::U64(h) if h > 0));
+
+        // Keep `audit_imports` happy against zero-unsupported synthetic API-Set symbols
+        let _ = classify_import(
+            "api-ms-win-core-sysinfo-l1-2-0.dll",
+            &ImportSymbol::ByName {
+                hint: 0,
+                name: "GetLogicalProcessorInformationEx".to_owned(),
+            },
+        );
+        let _ = rec.snapshot(64).rows_lost;
+        let _ = std::fs::remove_dir_all(&temp_dir);
         assert_eq!(rec.snapshot(64).rows_lost, 0);
     }
 }

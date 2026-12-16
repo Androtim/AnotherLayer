@@ -10,14 +10,15 @@ use al_core::{
     AlError, ErrorKind, FlightRecorder, HleCallDisposition, SubsystemDomain, TelemetryValue,
 };
 use al_hle::{
-    classify_import, HleCallArgs, HleCallValue, HleDispatchTable, HleRuntimeConfig,
-    HleRuntimeContext, ImportResolution, SeekOrigin, SimulatedRhiDevice, ThreadingRuntime,
-    VfsHandle, VfsRouter, XAsyncStatus, XSystemDeviceType, XTaskQueueHandle, WAIT_FAILED,
+    classify_import, resolve_import_symbol_name, resolve_ordinal_symbol, DynamicModuleRegistry,
+    HleCallArgs, HleCallValue, HleDispatchTable, HleRuntimeConfig, HleRuntimeContext,
+    ImportResolution, SeekOrigin, SimulatedRhiDevice, ThreadingRuntime, VfsHandle, VfsRouter,
+    XAsyncStatus, XSystemDeviceType, XTaskQueueHandle, WAIT_FAILED,
 };
 use al_loader::{
-    apply_base_relocations, parse_base_relocations, parse_static_tls,
-    rewrite_amd_isa_in_mapped_image, scan_pdata_amd_isa, ImportSymbol, IsaRewritePlan,
-    PdataIsaScanReport, Pe64Image, RelocationApplyReport, TlsSlotManager,
+    apply_base_relocations, parse_base_relocations, parse_static_tls, resolve_delay_import,
+    rewrite_amd_isa_in_mapped_image, scan_pdata_amd_isa, DelayImportResolution, ImportSymbol,
+    IsaRewritePlan, PdataIsaScanReport, Pe64Image, RelocationApplyReport, TlsSlotManager,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::pin::Pin;
@@ -180,6 +181,12 @@ struct RuntimeEnv {
     rhi: Arc<Mutex<Option<SimulatedRhiDevice>>>,
     recorder: FlightRecorder,
     static_tls: Option<Arc<PerThreadStaticTls>>,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    cmdline_a: Pin<Box<[u8]>>,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    cmdline_w: Pin<Box<[u16]>>,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pinned_pdata: Mutex<BTreeMap<u64, Pin<Box<[u32; 3]>>>>,
 }
 
 impl RuntimeEnv {
@@ -371,6 +378,140 @@ impl Pe64Runtime {
         ))
     }
 
+    /// Executes every rebased `.tls` callback (`DLL_PROCESS_ATTACH = 1`, etc.) before
+    /// `AddressOfEntryPoint`, matching native Win64 PE loader startup order.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub fn execute_tls_callbacks(&self, reason: u32) -> Result<usize, AlError> {
+        if !self.mapped.is_wx_finalized() {
+            return Err(AlError::invalid_input(
+                "runtime::runner",
+                "W^X protections must be finalized before executing .tls callbacks",
+            ));
+        }
+        let Some(tls) = &self.tls else {
+            return Ok(0);
+        };
+        let _ = self.ensure_current_thread_static_tls();
+        let dll_handle = self.mapped.base_addr();
+        let img_end = dll_handle.saturating_add(self.mapped.image_size() as u64);
+        let mut executed = 0usize;
+
+        for &cb_va in &tls.callback_vas_rebased {
+            if cb_va < dll_handle || cb_va >= img_end {
+                return Err(AlError::invalid_input(
+                    "runtime::runner",
+                    format!("TLS callback VA 0x{cb_va:016x} outside mapped PE64 image"),
+                ));
+            }
+            let cb_fn: extern "win64" fn(u64, u32, u64) = unsafe {
+                std::mem::transmute::<usize, extern "win64" fn(u64, u32, u64)>(cb_va as usize)
+            };
+            cb_fn(dll_handle, reason, 0);
+            executed += 1;
+
+            let mut fields = BTreeMap::new();
+            fields.insert("callback_va".to_owned(), TelemetryValue::U64(cb_va));
+            fields.insert("reason".to_owned(), TelemetryValue::U64(u64::from(reason)));
+            self.env.recorder.emit_event(
+                SubsystemDomain::Loader,
+                "runtime.execute_tls_callback",
+                None,
+                format!("Executed TLS callback #{executed} @ 0x{cb_va:016x} (reason={reason})"),
+                fields,
+            );
+        }
+
+        Ok(executed)
+    }
+
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    pub fn execute_tls_callbacks(&self, _reason: u32) -> Result<usize, AlError> {
+        Err(AlError::new(
+            ErrorKind::Unsupported,
+            "runtime::runner",
+            "native PE64 Win64 TLS callback execution requires Windows x86_64 host",
+        ))
+    }
+
+    /// Runs `DLL_PROCESS_ATTACH` `.tls` callbacks (if present) and then executes `AddressOfEntryPoint`.
+    pub fn execute_with_tls_callbacks(&self) -> Result<(usize, u64), AlError> {
+        let cb_count = self.execute_tls_callbacks(1)?;
+        let ret = self.execute_entry_point()?;
+        Ok((cb_count, ret))
+    }
+
+    /// Lazily resolves a delay-load import slot (`.didat` IAT RVA) and patches the mapped
+    /// writable `.didat` slot + `HMODULE` cache while keeping `W^X` enforced on `RX`/`RO` pages.
+    pub fn resolve_delay_import_rva(
+        &mut self,
+        iat_slot_rva: u32,
+    ) -> Result<DelayImportResolution, AlError> {
+        if self.pe.delay_imports.is_empty() {
+            return Err(AlError::invalid_input(
+                "runtime::binder",
+                "PE64 image contains no delay-load import descriptors",
+            ));
+        }
+
+        let delay_descriptors = &self.pe.delay_imports;
+        let (desc_ref, _, _) = al_loader::find_delay_import_slot(delay_descriptors, iat_slot_rva)
+            .ok_or_else(|| {
+            AlError::invalid_input(
+                "runtime::binder",
+                format!("delay IAT slot RVA 0x{iat_slot_rva:08x} not found"),
+            )
+        })?;
+        let section_rva = desc_ref.iat_rva.min(if desc_ref.module_handle_rva != 0 {
+            desc_ref.module_handle_rva
+        } else {
+            desc_ref.iat_rva
+        });
+        let section = self
+            .pe
+            .sections
+            .iter()
+            .find(|s| {
+                section_rva >= s.virtual_address
+                    && section_rva < s.virtual_address.saturating_add(s.mapped_span())
+            })
+            .cloned()
+            .ok_or_else(|| {
+                AlError::parse(
+                    "runtime::binder",
+                    "delay-load IAT does not map into any PE section",
+                )
+            })?;
+
+        let sec_start = section.virtual_address as usize;
+        let sec_len = section.mapped_span() as usize;
+        let mut stage = vec![0u8; sec_start + sec_len];
+        {
+            let cur_rw = self
+                .mapped
+                .writable_section_mut_slice(section.virtual_address, sec_len)?;
+            stage[sec_start..sec_start + sec_len].copy_from_slice(cur_rw);
+        }
+
+        let dyn_loader = self.hle_context().dynamic_loader_handle();
+        let res = resolve_delay_import(&mut stage, delay_descriptors, iat_slot_rva, |dll, sym| {
+            dyn_loader.resolve_export_for_module(dll, sym)
+        })?;
+
+        {
+            let cur_rw = self
+                .mapped
+                .writable_section_mut_slice(section.virtual_address, sec_len)?;
+            cur_rw.copy_from_slice(&stage[sec_start..sec_start + sec_len]);
+        }
+
+        self.env.recorder.record_hle_call(
+            &res.dll_name,
+            "DelayLoadResolve",
+            HleCallDisposition::Handled,
+        );
+        Ok(res)
+    }
+
     /// Executes an arbitrary mapped RVA `extern "win64" fn(u64) -> u64` on Windows `x86_64`.
     #[cfg(all(windows, target_arch = "x86_64"))]
     pub fn execute_rva(&self, rva: u32, arg0: u64) -> Result<u64, AlError> {
@@ -490,16 +631,56 @@ pub fn bind_and_prepare_pe64(
         rewrite_amd_isa_in_mapped_image(slice, &pdata_scan, trampoline_cursor, Some(&recorder))?
     };
 
-    // 4. Construct thread-safe shared HLE runtime environment & bind IAT slots
+    // 4. Construct thread-safe shared HLE runtime environment & bind IAT + Delay-IAT thunks
     let hle = Arc::new(Mutex::new(HleRuntimeContext::new(config.hle_config)?));
+    {
+        let hle_guard = hle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        hle_guard.dynamic_loader.register_guest_image(
+            "guest.exe",
+            actual_base,
+            "C:\\Program Files\\AnotherLayer\\guest.exe",
+        );
+        hle_guard.sys_services.register_unwind_table(
+            actual_base,
+            u64::from(pe.optional.size_of_image),
+            pdata_scan.runtime_functions.clone(),
+        );
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let (cmdline_a, cmdline_w) = {
+        let hle_guard = hle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cmd = hle_guard.sys_services.get_command_line(false, &recorder);
+        let mut a: Vec<u8> = cmd.as_bytes().to_vec();
+        a.push(0);
+        let mut w: Vec<u16> = cmd.encode_utf16().collect();
+        w.push(0);
+        (
+            Pin::new(a.into_boxed_slice()),
+            Pin::new(w.into_boxed_slice()),
+        )
+    };
+
     let env = Arc::new(RuntimeEnv {
         hle,
         rhi: Arc::new(Mutex::new(config.rhi_device)),
         recorder,
         static_tls: per_thread_tls,
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        cmdline_a,
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        cmdline_w,
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        pinned_pdata: Mutex::new(BTreeMap::new()),
     });
 
-    let total_symbols: usize = pe.imports.iter().map(|d| d.symbols.len()).sum();
+    let eager_symbols: usize = pe.imports.iter().map(|d| d.symbols.len()).sum();
+    let delay_symbols: usize = pe.delay_imports.iter().map(|d| d.symbols.len()).sum();
+    let total_symbols = eager_symbols + delay_symbols;
     let mut slot_contexts_vec = Vec::with_capacity(total_symbols);
     let mut thunk_arena = ExecutableThunkArena::new((total_symbols.max(1) * 64).max(4096))?;
 
@@ -518,11 +699,31 @@ pub fn bind_and_prepare_pe64(
             });
         }
     }
+    for desc in &pe.delay_imports {
+        for sym in &desc.symbols {
+            let symbol_name = match sym {
+                ImportSymbol::ByName { name, .. } => name.clone(),
+                ImportSymbol::ByOrdinal(ord) => format!("#{ord}"),
+            };
+            let resolution = classify_import(&desc.dll_name, sym);
+            slot_contexts_vec.push(IatSlotContext {
+                dll_name: desc.dll_name.clone(),
+                symbol_name,
+                resolution,
+                env: Arc::clone(&env),
+            });
+        }
+    }
     let slot_contexts = slot_contexts_vec.into_boxed_slice();
-    let mut bound_iat = Vec::with_capacity(total_symbols);
+    let mut bound_iat = Vec::with_capacity(eager_symbols);
 
     {
         let mapped_slice = mapped.as_mut_slice()?;
+        let dyn_loader = env
+            .hle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .dynamic_loader_handle();
         let mut flat_idx = 0usize;
         for desc in &pe.imports {
             if desc.first_thunk_rva == 0 && !desc.symbols.is_empty() {
@@ -531,7 +732,7 @@ pub fn bind_and_prepare_pe64(
                     format!("import `{}` missing FirstThunk (IAT) RVA", desc.dll_name),
                 ));
             }
-            for (sym_idx, _) in desc.symbols.iter().enumerate() {
+            for (sym_idx, sym) in desc.symbols.iter().enumerate() {
                 let slot_rva = desc.first_thunk_rva.saturating_add((sym_idx as u32) * 8);
                 let slot_off = slot_rva as usize;
                 let slot_dst = mapped_slice
@@ -550,6 +751,8 @@ pub fn bind_and_prepare_pe64(
                 let thunk_addr = emit_iat_thunk(&mut thunk_arena, ctx_ptr, flat_idx)?;
                 slot_dst.copy_from_slice(&thunk_addr.to_le_bytes());
 
+                register_thunk_export(&dyn_loader, &desc.dll_name, sym, thunk_addr);
+
                 bound_iat.push(BoundIatEntry {
                     dll_name: slot_contexts[flat_idx].dll_name.clone(),
                     symbol_name: slot_contexts[flat_idx].symbol_name.clone(),
@@ -557,6 +760,16 @@ pub fn bind_and_prepare_pe64(
                     thunk_addr,
                     resolution: slot_contexts[flat_idx].resolution,
                 });
+                flat_idx += 1;
+            }
+        }
+        // Pre-build RX thunks for delay imports and register them in DynamicModuleRegistry
+        // while keeping the `.didat` IAT untouched until lazily resolved.
+        for desc in &pe.delay_imports {
+            for sym in &desc.symbols {
+                let ctx_ptr: *const IatSlotContext = &slot_contexts[flat_idx];
+                let thunk_addr = emit_iat_thunk(&mut thunk_arena, ctx_ptr, flat_idx)?;
+                register_thunk_export(&dyn_loader, &desc.dll_name, sym, thunk_addr);
                 flat_idx += 1;
             }
         }
@@ -615,6 +828,25 @@ pub fn bind_and_prepare_pe64(
         _slot_contexts: slot_contexts,
         env,
     })
+}
+
+fn register_thunk_export(
+    dyn_loader: &DynamicModuleRegistry,
+    dll_name: &str,
+    sym: &ImportSymbol,
+    thunk_addr: u64,
+) {
+    match sym {
+        ImportSymbol::ByName { name, .. } => {
+            dyn_loader.register_export(dll_name, name, thunk_addr, None);
+        }
+        ImportSymbol::ByOrdinal(ord) => {
+            let sym_name = resolve_ordinal_symbol(dll_name, *ord)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("#{ord}"));
+            dyn_loader.register_export(dll_name, &sym_name, thunk_addr, Some(*ord));
+        }
+    }
 }
 
 fn find_exec_trampoline_cursor(pe: &Pe64Image, mapped: &[u8]) -> Option<u32> {
@@ -730,6 +962,8 @@ const fn device_type_code(dt: XSystemDeviceType) -> u64 {
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod win64_abi_mem {
+    use al_hle::{VfsFileAttributeData, VfsFindData};
+
     pub fn read_c_str(ptr_val: u64) -> Option<String> {
         if ptr_val < 0x10000 {
             return None;
@@ -762,6 +996,13 @@ mod win64_abi_mem {
         None
     }
 
+    pub fn read_u32(ptr_val: u64) -> Option<u32> {
+        if ptr_val < 0x10000 {
+            return None;
+        }
+        Some(unsafe { std::ptr::read_unaligned(ptr_val as usize as *const u32) })
+    }
+
     pub fn write_u32(ptr_val: u64, val: u32) {
         if ptr_val >= 0x10000 {
             unsafe {
@@ -785,6 +1026,75 @@ mod win64_abi_mem {
         unsafe {
             std::ptr::copy_nonoverlapping(data.as_ptr(), ptr_val as usize as *mut u8, data.len());
         }
+        true
+    }
+
+    pub fn guest_mut_slice<'a>(ptr_val: u64, len: usize) -> Option<&'a mut [u8]> {
+        if ptr_val < 0x10000 || len == 0 || len > 16 * 1024 * 1024 {
+            return None;
+        }
+        Some(unsafe { std::slice::from_raw_parts_mut(ptr_val as usize as *mut u8, len) })
+    }
+
+    pub fn write_c_str_nul(ptr_val: u64, max_bytes: usize, value: &str) -> u32 {
+        if ptr_val < 0x10000 || max_bytes == 0 {
+            return 0;
+        }
+        let raw = value.as_bytes();
+        let copy_len = raw.len().min(max_bytes - 1);
+        let dst = ptr_val as usize as *mut u8;
+        unsafe {
+            std::ptr::copy_nonoverlapping(raw.as_ptr(), dst, copy_len);
+            *dst.add(copy_len) = 0;
+        }
+        copy_len as u32
+    }
+
+    pub fn write_utf16_str_nul(ptr_val: u64, max_chars: usize, value: &str) -> u32 {
+        if ptr_val < 0x10000 || max_chars == 0 {
+            return 0;
+        }
+        let units: Vec<u16> = value.encode_utf16().collect();
+        let copy_chars = units.len().min(max_chars - 1);
+        let dst = ptr_val as usize as *mut u16;
+        unsafe {
+            std::ptr::copy_nonoverlapping(units.as_ptr(), dst, copy_chars);
+            *dst.add(copy_chars) = 0;
+        }
+        copy_chars as u32
+    }
+
+    pub fn write_win32_find_data_w(ptr_val: u64, data: &VfsFindData) -> bool {
+        // WIN32_FIND_DATAW is 592 bytes on Win64.
+        let Some(buf) = guest_mut_slice(ptr_val, 592) else {
+            return false;
+        };
+        buf.fill(0);
+        buf[0..4].copy_from_slice(&data.file_attributes.to_le_bytes());
+        buf[4..12].copy_from_slice(&data.creation_time_100ns.to_le_bytes());
+        buf[12..20].copy_from_slice(&data.last_write_time_100ns.to_le_bytes());
+        buf[20..28].copy_from_slice(&data.last_write_time_100ns.to_le_bytes());
+        let hi = (data.file_size >> 32) as u32;
+        let lo = data.file_size as u32;
+        buf[28..32].copy_from_slice(&hi.to_le_bytes());
+        buf[32..36].copy_from_slice(&lo.to_le_bytes());
+        // cFileName starts at offset 44 (`[u16; 260]`)
+        write_utf16_str_nul(ptr_val + 44, 260, &data.file_name);
+        true
+    }
+
+    pub fn write_win32_file_attribute_data(ptr_val: u64, data: &VfsFileAttributeData) -> bool {
+        let Some(buf) = guest_mut_slice(ptr_val, 36) else {
+            return false;
+        };
+        buf[0..4].copy_from_slice(&data.file_attributes.to_le_bytes());
+        buf[4..12].copy_from_slice(&data.creation_time_100ns.to_le_bytes());
+        buf[12..20].copy_from_slice(&data.last_write_time_100ns.to_le_bytes());
+        buf[20..28].copy_from_slice(&data.last_write_time_100ns.to_le_bytes());
+        let hi = (data.file_size >> 32) as u32;
+        let lo = data.file_size as u32;
+        buf[28..32].copy_from_slice(&hi.to_le_bytes());
+        buf[32..36].copy_from_slice(&lo.to_le_bytes());
         true
     }
 
@@ -812,8 +1122,560 @@ fn dispatch_iat_call(
     arg2: u64,
     arg3: u64,
 ) -> Result<u64, AlError> {
+    let symbol_name = resolve_import_symbol_name(dll_name, symbol_name);
+
     // Handle Win64 pointer-heavy or thread-spawning ABI shims cleanly.
     match symbol_name {
+        "LoadLibraryA" | "LoadLibraryW" | "LoadLibraryExA" | "LoadLibraryExW" => {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            {
+                let wide = symbol_name.ends_with('W');
+                let Some(name) = (if wide {
+                    win64_abi_mem::read_utf16_str(arg0)
+                } else {
+                    win64_abi_mem::read_c_str(arg0)
+                }) else {
+                    return Ok(0);
+                };
+                let loader = env
+                    .hle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .dynamic_loader_handle();
+                return Ok(loader.load_library(&name, wide, &env.recorder).unwrap_or(0));
+            }
+            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            {
+                let _ = (arg0, arg1, arg2, arg3);
+                return Ok(0);
+            }
+        }
+        "GetModuleHandleA" | "GetModuleHandleW" => {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            {
+                let wide = symbol_name.ends_with('W');
+                let name = if arg0 == 0 {
+                    None
+                } else if wide {
+                    win64_abi_mem::read_utf16_str(arg0)
+                } else {
+                    win64_abi_mem::read_c_str(arg0)
+                };
+                let loader = env
+                    .hle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .dynamic_loader_handle();
+                return Ok(loader
+                    .get_module_handle(name.as_deref(), wide, &env.recorder)
+                    .unwrap_or(0));
+            }
+            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            {
+                return Ok(0);
+            }
+        }
+        "GetProcAddress" => {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            {
+                use al_hle::ProcLookup;
+                let loader = env
+                    .hle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .dynamic_loader_handle();
+                if arg1 <= 0xFFFF {
+                    return Ok(loader
+                        .get_proc_address(arg0, ProcLookup::Ordinal(arg1 as u16), &env.recorder)
+                        .unwrap_or(0));
+                }
+                let Some(sym) = win64_abi_mem::read_c_str(arg1) else {
+                    return Ok(0);
+                };
+                return Ok(loader
+                    .get_proc_address(arg0, ProcLookup::Name(&sym), &env.recorder)
+                    .unwrap_or(0));
+            }
+            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            {
+                return Ok(0);
+            }
+        }
+        "FreeLibrary" => {
+            let loader = env
+                .hle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .dynamic_loader_handle();
+            return Ok(u64::from(loader.free_library(arg0, &env.recorder)));
+        }
+        "GetModuleFileNameW" | "GetModuleFileNameA" => {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            {
+                let wide = symbol_name.ends_with('W');
+                let loader = env
+                    .hle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .dynamic_loader_handle();
+                let Ok(path) = loader.get_module_file_name(
+                    if arg0 == 0 { None } else { Some(arg0) },
+                    wide,
+                    &env.recorder,
+                ) else {
+                    return Ok(0);
+                };
+                let written = if wide {
+                    win64_abi_mem::write_utf16_str_nul(arg1, arg2 as usize, &path)
+                } else {
+                    win64_abi_mem::write_c_str_nul(arg1, arg2 as usize, &path)
+                };
+                return Ok(u64::from(written));
+            }
+            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            {
+                return Ok(0);
+            }
+        }
+        "GetSystemInfo" | "GetNativeSystemInfo" => {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            {
+                let sys = env
+                    .hle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .sys_services_handle();
+                let bytes = sys.get_system_info(&env.recorder).to_win64_bytes();
+                let _ = win64_abi_mem::copy_to_guest(arg0, &bytes);
+                return Ok(0);
+            }
+            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            {
+                return Ok(0);
+            }
+        }
+        "GetLogicalProcessorInformationEx" => {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            {
+                use al_hle::LogicalProcessorRelation;
+                let rel = match arg0 as u32 {
+                    1 => LogicalProcessorRelation::NumaNode,
+                    2 => LogicalProcessorRelation::Cache,
+                    3 => LogicalProcessorRelation::ProcessorPackage,
+                    4 => LogicalProcessorRelation::Group,
+                    0xFFFF => LogicalProcessorRelation::All,
+                    _ => LogicalProcessorRelation::ProcessorCore,
+                };
+                let sys = env
+                    .hle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .sys_services_handle();
+                let bytes = sys
+                    .get_logical_processor_information_ex(rel, &env.recorder)
+                    .to_win64_bytes();
+                let cap = win64_abi_mem::read_u32(arg2).unwrap_or(0) as usize;
+                win64_abi_mem::write_u32(arg2, bytes.len() as u32);
+                if cap >= bytes.len() && win64_abi_mem::copy_to_guest(arg1, &bytes) {
+                    return Ok(1);
+                }
+                return Ok(0);
+            }
+            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            {
+                return Ok(0);
+            }
+        }
+        "QueryPerformanceCounter" => {
+            let sys = env
+                .hle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .sys_services_handle();
+            let ticks = sys.query_performance_counter(&env.recorder);
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if arg0 >= 0x10000 {
+                win64_abi_mem::write_u64(arg0, ticks);
+                return Ok(1);
+            }
+            return Ok(ticks);
+        }
+        "QueryPerformanceFrequency" => {
+            let sys = env
+                .hle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .sys_services_handle();
+            let freq = sys.query_performance_frequency(&env.recorder);
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if arg0 >= 0x10000 {
+                win64_abi_mem::write_u64(arg0, freq);
+                return Ok(1);
+            }
+            return Ok(freq);
+        }
+        "GetSystemTimeAsFileTime" => {
+            let sys = env
+                .hle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .sys_services_handle();
+            let ft = sys.get_system_time_as_file_time(&env.recorder);
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if arg0 >= 0x10000 {
+                win64_abi_mem::write_u64(arg0, ft);
+                return Ok(0);
+            }
+            return Ok(ft);
+        }
+        "GetCommandLineA" => {
+            let sys = env
+                .hle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .sys_services_handle();
+            let _ = sys.get_command_line(false, &env.recorder);
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            {
+                return Ok(env.cmdline_a.as_ptr() as usize as u64);
+            }
+            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            {
+                return Ok(0);
+            }
+        }
+        "GetCommandLineW" => {
+            let sys = env
+                .hle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .sys_services_handle();
+            let _ = sys.get_command_line(true, &env.recorder);
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            {
+                return Ok(env.cmdline_w.as_ptr() as usize as u64);
+            }
+            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            {
+                return Ok(0);
+            }
+        }
+        "GetEnvironmentVariableW" | "GetEnvironmentVariableA" => {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            {
+                let wide = symbol_name.ends_with('W');
+                let Some(var_name) = (if wide {
+                    win64_abi_mem::read_utf16_str(arg0)
+                } else {
+                    win64_abi_mem::read_c_str(arg0)
+                }) else {
+                    return Ok(0);
+                };
+                let sys = env
+                    .hle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .sys_services_handle();
+                let Some(val) = sys.get_environment_variable(&var_name, wide, &env.recorder) else {
+                    return Ok(0);
+                };
+                let written = if wide {
+                    win64_abi_mem::write_utf16_str_nul(arg1, arg2 as usize, &val)
+                } else {
+                    win64_abi_mem::write_c_str_nul(arg1, arg2 as usize, &val)
+                };
+                return Ok(u64::from(written));
+            }
+            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            {
+                return Ok(0);
+            }
+        }
+        "FlushInstructionCache" => {
+            let sys = env
+                .hle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .sys_services_handle();
+            return Ok(u64::from(sys.flush_instruction_cache(
+                arg0,
+                arg1,
+                arg2 as usize,
+                &env.recorder,
+            )));
+        }
+        "FindFirstFileW" | "FindFirstFileA" => {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            {
+                let wide = symbol_name.ends_with('W');
+                let Some(pat) = (if wide {
+                    win64_abi_mem::read_utf16_str(arg0)
+                } else {
+                    win64_abi_mem::read_c_str(arg0)
+                }) else {
+                    return Ok(u64::MAX);
+                };
+                let vfs = env
+                    .hle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .vfs_handle();
+                return match vfs.find_first_file(&pat, wide, &env.recorder) {
+                    Ok(Some((handle, data))) => {
+                        if win64_abi_mem::write_win32_find_data_w(arg1, &data) {
+                            Ok(handle.0)
+                        } else {
+                            let _ = vfs.find_close(handle, &env.recorder);
+                            Ok(u64::MAX)
+                        }
+                    }
+                    _ => Ok(u64::MAX),
+                };
+            }
+            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            {
+                return Ok(u64::MAX);
+            }
+        }
+        "FindNextFileW" | "FindNextFileA" => {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            {
+                use al_hle::VfsFindHandle;
+                let wide = symbol_name.ends_with('W');
+                let vfs = env
+                    .hle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .vfs_handle();
+                return match vfs.find_next_file(VfsFindHandle(arg0), wide, &env.recorder) {
+                    Ok(Some(data)) => Ok(u64::from(win64_abi_mem::write_win32_find_data_w(
+                        arg1, &data,
+                    ))),
+                    _ => Ok(0),
+                };
+            }
+            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            {
+                return Ok(0);
+            }
+        }
+        "FindClose" => {
+            use al_hle::VfsFindHandle;
+            let vfs = env
+                .hle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .vfs_handle();
+            return Ok(u64::from(
+                vfs.find_close(VfsFindHandle(arg0), &env.recorder),
+            ));
+        }
+        "GetFileAttributesExW" | "GetFileAttributesExA" => {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            {
+                let wide = symbol_name.ends_with('W');
+                let Some(path) = (if wide {
+                    win64_abi_mem::read_utf16_str(arg0)
+                } else {
+                    win64_abi_mem::read_c_str(arg0)
+                }) else {
+                    return Ok(0);
+                };
+                let vfs = env
+                    .hle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .vfs_handle();
+                return match vfs.get_file_attributes_ex(&path, wide, &env.recorder) {
+                    Ok(data) => Ok(u64::from(win64_abi_mem::write_win32_file_attribute_data(
+                        arg2, &data,
+                    ))),
+                    Err(_) => Ok(0),
+                };
+            }
+            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            {
+                return Ok(0);
+            }
+        }
+        "BCryptGenRandom" => {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            {
+                use al_hle::{bcrypt_gen_random, NTSTATUS_INVALID_PARAMETER};
+                let Some(dst) = win64_abi_mem::guest_mut_slice(arg1, arg2 as usize) else {
+                    return Ok(u64::from(NTSTATUS_INVALID_PARAMETER));
+                };
+                return Ok(u64::from(
+                    bcrypt_gen_random(dst, &env.recorder).unwrap_or(NTSTATUS_INVALID_PARAMETER),
+                ));
+            }
+            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            {
+                return Ok(0);
+            }
+        }
+        "RtlLookupFunctionEntry" => {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            {
+                let sys = env
+                    .hle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .sys_services_handle();
+                let Some((image_base, rf)) = sys.rtl_lookup_function_entry(arg0, &env.recorder)
+                else {
+                    win64_abi_mem::write_u64(arg1, 0);
+                    return Ok(0);
+                };
+                win64_abi_mem::write_u64(arg1, image_base);
+                let key = image_base ^ u64::from(rf.begin_rva);
+                let mut map = env
+                    .pinned_pdata
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let boxed = map
+                    .entry(key)
+                    .or_insert_with(|| Box::pin([rf.begin_rva, rf.end_rva, rf.unwind_info_rva]));
+                return Ok(boxed.as_ptr() as usize as u64);
+            }
+            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            {
+                return Ok(0);
+            }
+        }
+        "D3D12CreateDevice" | "D3D12CreateDeviceX" | "D3D12XboxCreateDevice" => {
+            let mut hle_guard = env
+                .hle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let rhi_guard = env
+                .rhi
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let rhi_ref = rhi_guard.as_ref().ok_or_else(|| {
+                AlError::invalid_input(
+                    "runtime::binder",
+                    "D3D12CreateDevice requires attached RHI GraphicsDevice",
+                )
+            })?;
+            let dev = hle_guard
+                .d3d12_create_device(rhi_ref as &dyn al_rhi::GraphicsDevice, &env.recorder)?;
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if arg3 >= 0x10000 {
+                win64_abi_mem::write_u64(arg3, dev.0);
+                return Ok(0); // S_OK
+            }
+            return Ok(dev.0);
+        }
+        "D3D12CreateCommandQueue" => {
+            let dev = al_hle::D3D12DeviceHandle(arg0);
+            let queue = HleDispatchTable::dispatch_shared(
+                &env.hle,
+                Some(&env.rhi),
+                dll_name,
+                symbol_name,
+                HleCallArgs::D3D12CreateQueue {
+                    device: dev,
+                    kind: al_rhi::CommandQueueKind::Direct,
+                    priority: 0,
+                    label: "guest-pe64-direct".to_owned(),
+                },
+                &env.recorder,
+            )?;
+            let qid = match queue.value {
+                HleCallValue::D3D12Queue(q) => q.0,
+                _ => 0,
+            };
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if arg3 >= 0x10000 {
+                win64_abi_mem::write_u64(arg3, qid);
+                return Ok(0);
+            }
+            return Ok(qid);
+        }
+        "D3D12CreateFence" => {
+            let dev = al_hle::D3D12DeviceHandle(arg0);
+            let fence = HleDispatchTable::dispatch_shared(
+                &env.hle,
+                Some(&env.rhi),
+                dll_name,
+                symbol_name,
+                HleCallArgs::D3D12CreateFence {
+                    device: dev,
+                    initial_value: arg1,
+                },
+                &env.recorder,
+            )?;
+            let fid = match fence.value {
+                HleCallValue::Fence(f) => f.0,
+                _ => 0,
+            };
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if arg3 >= 0x10000 {
+                win64_abi_mem::write_u64(arg3, fid);
+                return Ok(0);
+            }
+            return Ok(fid);
+        }
+        "XAudio2Create" => {
+            let outcome = HleDispatchTable::dispatch_shared(
+                &env.hle,
+                Some(&env.rhi),
+                dll_name,
+                symbol_name,
+                HleCallArgs::None,
+                &env.recorder,
+            )?;
+            let handle = match outcome.value {
+                HleCallValue::U64(h) => h,
+                _ => 1,
+            };
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if arg0 >= 0x10000 {
+                win64_abi_mem::write_u64(arg0, handle);
+                return Ok(0); // S_OK
+            }
+            return Ok(handle);
+        }
+        "GameInputCreate" => {
+            let _outcome = HleDispatchTable::dispatch_shared(
+                &env.hle,
+                Some(&env.rhi),
+                dll_name,
+                symbol_name,
+                HleCallArgs::None,
+                &env.recorder,
+            )?;
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if arg0 >= 0x10000 {
+                win64_abi_mem::write_u64(arg0, 1);
+                return Ok(0); // S_OK
+            }
+            return Ok(1);
+        }
+        "GameInputGetCurrentReading" => {
+            let outcome = HleDispatchTable::dispatch_shared(
+                &env.hle,
+                Some(&env.rhi),
+                dll_name,
+                symbol_name,
+                HleCallArgs::XInputSlot {
+                    user_index: 0,
+                    flags: 0,
+                },
+                &env.recorder,
+            )?;
+            if let HleCallValue::GameInputReadingResult(Ok(reading)) = outcome.value {
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                if arg3 >= 0x10000 {
+                    win64_abi_mem::write_u64(arg3, reading.timestamp_us.max(1));
+                }
+                #[cfg(not(all(windows, target_arch = "x86_64")))]
+                let _ = reading.timestamp_us;
+                return Ok(0); // S_OK
+            }
+            return Ok(0x8000_4005u32 as u64);
+        }
         "CreateThread" => {
             #[cfg(all(windows, target_arch = "x86_64"))]
             {
@@ -1152,7 +2014,12 @@ fn dispatch_iat_call(
             manual_reset: arg1 != 0,
             initial_state: arg2 != 0,
         },
-        "SetEvent" | "ResetEvent" | "CloseHandle" => HleCallArgs::Handle(arg0),
+        "SetEvent" | "ResetEvent" | "CloseHandle" | "DestroyWindow" => HleCallArgs::Handle(arg0),
+        "ShowWindow" => HleCallArgs::ShowWindow {
+            hwnd: arg0,
+            cmd_show: arg1 as i32,
+        },
+        "SetLastError" => HleCallArgs::SetError(arg0 as u32),
         "WaitForSingleObject" => HleCallArgs::WaitSingle {
             handle: arg0,
             timeout_ms: arg1 as u32,

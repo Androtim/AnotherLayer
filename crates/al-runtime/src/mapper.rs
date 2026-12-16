@@ -477,6 +477,42 @@ impl MappedPe64Image {
         Ok(unsafe { slice::from_raw_parts_mut(self.base.as_ptr(), self.image_size) })
     }
 
+    /// Mutable view of an `RW`-protected section region (for example `.didat` lazy delay-IAT
+    /// patching) that stays strictly W^X-compliant after `finalize_wx_protections`.
+    /// Rejects writes targeting `ReadOnly` or `ExecuteRead` (`RX`) regions.
+    pub fn writable_section_mut_slice(
+        &mut self,
+        rva: u32,
+        len: usize,
+    ) -> Result<&mut [u8], AlError> {
+        let start = rva as usize;
+        let end = start.checked_add(len).ok_or_else(|| {
+            AlError::invalid_input("runtime::mapper", "writable section slice overflow")
+        })?;
+        if end > self.image_size {
+            return Err(AlError::invalid_input(
+                "runtime::mapper",
+                format!("range 0x{rva:08x}+{len} exceeds mapped image size"),
+            ));
+        }
+        if self.wx_finalized {
+            let covers_rw = self.sections.iter().any(|sec| {
+                let sec_start = sec.rva as usize;
+                let sec_end = sec_start.saturating_add(sec.mapped_bytes);
+                sec.protection == PageProtection::ReadWrite && start >= sec_start && end <= sec_end
+            });
+            if !covers_rw {
+                return Err(AlError::new(
+                    ErrorKind::PolicyViolation,
+                    "runtime::mapper",
+                    format!("W^X policy blocked write to non-RW range 0x{rva:08x}..0x{end:08x}"),
+                ));
+            }
+        }
+        let whole = unsafe { slice::from_raw_parts_mut(self.base.as_ptr(), self.image_size) };
+        Ok(&mut whole[start..end])
+    }
+
     /// Applies strict `W^X` per-section OS page protections (`PAGE_READONLY` for headers/rdata/pdata/reloc,
     /// `PAGE_READWRITE` for writable data, `PAGE_EXECUTE_READ` for executable `.text` — never `RWX`).
     pub fn finalize_wx_protections(

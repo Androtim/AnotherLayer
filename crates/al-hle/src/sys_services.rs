@@ -7,15 +7,20 @@ use crate::threading::ThreadingRuntime;
 use al_core::{
     AlError, ErrorKind, FlightRecorder, HleCallDisposition, SubsystemDomain, TelemetryValue,
 };
+use al_loader::{lookup_runtime_function, normalize_runtime_functions, RuntimeFunction};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{fence, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const KERNEL32_DLL: &str = "KERNEL32.dll";
+const NTDLL_DLL: &str = "ntdll.dll";
 const XGAMERUNTIME_DLL: &str = "xgameruntime.dll";
+/// Offset between Unix epoch (`1970-01-01`) and Windows FILETIME epoch (`1601-01-01`) in 100-ns units.
+const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
+const PROCESSOR_ARCHITECTURE_AMD64: u16 = 9;
 
 /// Standard Win64 hardware QPC tick frequency (`10 MHz` = 100 ns resolution).
 pub const WIN32_QPC_FREQUENCY_HZ: u64 = 10_000_000;
@@ -118,6 +123,114 @@ struct StorageContainerState {
     container_dir: PathBuf,
 }
 
+/// Win64 `SYSTEM_INFO` snapshot returned by `GetSystemInfo` / `GetNativeSystemInfo`.
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/ns-sysinfoapi-system_info
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuestSystemInfo {
+    pub processor_architecture: u16,
+    pub page_size: u32,
+    pub min_application_address: u64,
+    pub max_application_address: u64,
+    pub active_processor_mask: u64,
+    pub number_of_processors: u32,
+    pub processor_type: u32,
+    pub allocation_granularity: u32,
+    pub processor_level: u16,
+    pub processor_revision: u16,
+}
+
+impl GuestSystemInfo {
+    /// Builds a `SYSTEM_INFO` matching the live host logical CPU count for AMD64 guests.
+    #[must_use]
+    pub fn host_default() -> Self {
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 64) as u32)
+            .unwrap_or(4);
+        let mask = if cpus >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << cpus) - 1
+        };
+        Self {
+            processor_architecture: PROCESSOR_ARCHITECTURE_AMD64,
+            page_size: 4096,
+            min_application_address: 0x0000_0000_0001_0000,
+            max_application_address: 0x0000_7FFF_FFFE_FFFF,
+            active_processor_mask: mask,
+            number_of_processors: cpus,
+            processor_type: 8664,
+            allocation_granularity: 65_536,
+            processor_level: 6,
+            processor_revision: 0x4601,
+        }
+    }
+
+    /// Serializes into the exact 48-byte Win64 `SYSTEM_INFO` C struct layout.
+    #[must_use]
+    pub fn to_win64_bytes(&self) -> [u8; 48] {
+        let mut out = [0u8; 48];
+        out[0..2].copy_from_slice(&self.processor_architecture.to_le_bytes());
+        out[4..8].copy_from_slice(&self.page_size.to_le_bytes());
+        out[8..16].copy_from_slice(&self.min_application_address.to_le_bytes());
+        out[16..24].copy_from_slice(&self.max_application_address.to_le_bytes());
+        out[24..32].copy_from_slice(&self.active_processor_mask.to_le_bytes());
+        out[32..36].copy_from_slice(&self.number_of_processors.to_le_bytes());
+        out[36..40].copy_from_slice(&self.processor_type.to_le_bytes());
+        out[40..44].copy_from_slice(&self.allocation_granularity.to_le_bytes());
+        out[44..46].copy_from_slice(&self.processor_level.to_le_bytes());
+        out[46..48].copy_from_slice(&self.processor_revision.to_le_bytes());
+        out
+    }
+}
+
+/// CPU topology relationship reported by `GetLogicalProcessorInformationEx`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogicalProcessorRelation {
+    ProcessorCore = 0,
+    NumaNode = 1,
+    Cache = 2,
+    ProcessorPackage = 3,
+    Group = 4,
+    All = 0xFFFF,
+}
+
+/// Cross-platform topology descriptor produced by `GetLogicalProcessorInformationEx`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogicalProcessorInfoEx {
+    pub relation: LogicalProcessorRelation,
+    pub logical_processors: u32,
+    pub active_group_mask: u64,
+    pub physical_cores: u32,
+    pub numa_nodes: u32,
+    pub packages: u32,
+    pub l1_cache_bytes: u32,
+    pub l2_cache_bytes: u32,
+    pub l3_cache_bytes: u32,
+}
+
+impl LogicalProcessorInfoEx {
+    /// Serializes a compact Win64 `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` record
+    /// (`RelationProcessorCore` = 48-byte `Relationship(4) + Size(4) + GROUP_AFFINITY/Flags`).
+    #[must_use]
+    pub fn to_win64_bytes(&self) -> Vec<u8> {
+        let mut out = vec![0u8; 48];
+        out[0..4].copy_from_slice(&(self.relation as u32).to_le_bytes());
+        out[4..8].copy_from_slice(&48u32.to_le_bytes());
+        out[8] = 1; // SMT Flags = LTP_PC_SMT
+        out[9] = 1; // EfficiencyClass
+        out[28..30].copy_from_slice(&1u16.to_le_bytes()); // GroupCount = 1
+        out[32..40].copy_from_slice(&self.active_group_mask.to_le_bytes());
+        out
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RegisteredPdataModule {
+    image_base: u64,
+    image_end: u64,
+    functions: Vec<RuntimeFunction>,
+}
+
 /// Thread-safe system services runtime: monotonic high-res timers, kernel waitable
 /// Event/Semaphore forwarding, local user profile ID, and sandboxed container storage.
 #[derive(Debug)]
@@ -129,6 +242,9 @@ pub struct SysServicesRuntime {
     storage_root: Mutex<Option<PathBuf>>,
     providers: Mutex<BTreeMap<u64, StorageProviderState>>,
     containers: Mutex<BTreeMap<u64, StorageContainerState>>,
+    command_line: Mutex<String>,
+    sandbox_env: Mutex<BTreeMap<String, String>>,
+    pdata_modules: Mutex<Vec<RegisteredPdataModule>>,
 }
 
 impl SysServicesRuntime {
@@ -136,6 +252,21 @@ impl SysServicesRuntime {
     /// `ThreadingRuntime` waitable-object table.
     #[must_use]
     pub fn new(next_handle: Arc<AtomicU64>, threading: Arc<ThreadingRuntime>) -> Self {
+        let sys_info = GuestSystemInfo::host_default();
+        let mut env = BTreeMap::new();
+        env.insert("WINDIR".to_owned(), "C:\\Windows".to_owned());
+        env.insert("SYSTEMROOT".to_owned(), "C:\\Windows".to_owned());
+        env.insert("TEMP".to_owned(), "C:\\Temp".to_owned());
+        env.insert("TMP".to_owned(), "C:\\Temp".to_owned());
+        env.insert(
+            "NUMBER_OF_PROCESSORS".to_owned(),
+            sys_info.number_of_processors.to_string(),
+        );
+        env.insert("PROCESSOR_ARCHITECTURE".to_owned(), "AMD64".to_owned());
+        env.insert(
+            "LOCALAPPDATA".to_owned(),
+            "C:\\Users\\AnotherLayer\\AppData\\Local".to_owned(),
+        );
         Self {
             clock: MonotonicClock::new(),
             threading,
@@ -144,7 +275,173 @@ impl SysServicesRuntime {
             storage_root: Mutex::new(None),
             providers: Mutex::new(BTreeMap::new()),
             containers: Mutex::new(BTreeMap::new()),
+            command_line: Mutex::new("\"C:\\Program Files\\AnotherLayer\\guest.exe\"".to_owned()),
+            sandbox_env: Mutex::new(env),
+            pdata_modules: Mutex::new(Vec::new()),
         }
+    }
+
+    // ---- Win64 System Topology, Clocks, Process Environment & .pdata Unwind ----
+
+    /// `GetSystemInfo` / `GetNativeSystemInfo` shim reporting live CPU topology.
+    pub fn get_system_info(&self, recorder: &FlightRecorder) -> GuestSystemInfo {
+        recorder.record_hle_call(KERNEL32_DLL, "GetSystemInfo", HleCallDisposition::Handled);
+        GuestSystemInfo::host_default()
+    }
+
+    /// `GetLogicalProcessorInformationEx` shim returning logical/core/NUMA/cache topology.
+    pub fn get_logical_processor_information_ex(
+        &self,
+        relation: LogicalProcessorRelation,
+        recorder: &FlightRecorder,
+    ) -> LogicalProcessorInfoEx {
+        let sys = GuestSystemInfo::host_default();
+        let logical = sys.number_of_processors;
+        let physical = (logical / 2).max(1);
+        recorder.record_hle_call(
+            KERNEL32_DLL,
+            "GetLogicalProcessorInformationEx",
+            HleCallDisposition::Handled,
+        );
+        LogicalProcessorInfoEx {
+            relation,
+            logical_processors: logical,
+            active_group_mask: sys.active_processor_mask,
+            physical_cores: physical,
+            numa_nodes: 1,
+            packages: 1,
+            l1_cache_bytes: 64 * 1024,
+            l2_cache_bytes: 512 * 1024,
+            l3_cache_bytes: 16 * 1024 * 1024,
+        }
+    }
+
+    /// `GetSystemTimeAsFileTime` returning UTC 100-ns intervals since `1601-01-01`.
+    pub fn get_system_time_as_file_time(&self, recorder: &FlightRecorder) -> u64 {
+        let unix_100ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0u64, |d| (d.as_nanos() / 100) as u64);
+        recorder.record_hle_call(
+            KERNEL32_DLL,
+            "GetSystemTimeAsFileTime",
+            HleCallDisposition::Handled,
+        );
+        WINDOWS_TO_UNIX_EPOCH_100NS.saturating_add(unix_100ns)
+    }
+
+    /// Updates the sandboxed guest command line returned by `GetCommandLineA`/`W`.
+    pub fn set_command_line(&self, cmd: impl Into<String>) {
+        *self
+            .command_line
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = cmd.into();
+    }
+
+    /// `GetCommandLineA` / `GetCommandLineW` returning the sandboxed guest command line.
+    pub fn get_command_line(&self, wide: bool, recorder: &FlightRecorder) -> String {
+        let sym = if wide {
+            "GetCommandLineW"
+        } else {
+            "GetCommandLineA"
+        };
+        recorder.record_hle_call(KERNEL32_DLL, sym, HleCallDisposition::Handled);
+        self.command_line
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Inserts or overrides a variable inside the isolated guest environment map.
+    pub fn set_sandbox_env_var(&self, name: impl AsRef<str>, value: impl Into<String>) {
+        self.sandbox_env
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(name.as_ref().trim().to_ascii_uppercase(), value.into());
+    }
+
+    /// `GetEnvironmentVariableW` / `GetEnvironmentVariableA` from the sandboxed environment map.
+    pub fn get_environment_variable(
+        &self,
+        name: &str,
+        wide: bool,
+        recorder: &FlightRecorder,
+    ) -> Option<String> {
+        let sym = if wide {
+            "GetEnvironmentVariableW"
+        } else {
+            "GetEnvironmentVariableA"
+        };
+        recorder.record_hle_call(KERNEL32_DLL, sym, HleCallDisposition::Handled);
+        let key = name.trim().to_ascii_uppercase();
+        self.sandbox_env
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+    }
+
+    /// `FlushInstructionCache` barrier ensuring mapped/rewritten code is visible before execution.
+    pub fn flush_instruction_cache(
+        &self,
+        _process: u64,
+        _base_address: u64,
+        _size: usize,
+        recorder: &FlightRecorder,
+    ) -> bool {
+        fence(Ordering::SeqCst);
+        recorder.record_hle_call(
+            KERNEL32_DLL,
+            "FlushInstructionCache",
+            HleCallDisposition::Handled,
+        );
+        true
+    }
+
+    /// Registers a PE64 module's `.pdata` `RUNTIME_FUNCTION` table for `RtlLookupFunctionEntry`.
+    pub fn register_unwind_table(
+        &self,
+        image_base: u64,
+        size_of_image: u64,
+        mut functions: Vec<RuntimeFunction>,
+    ) {
+        normalize_runtime_functions(&mut functions);
+        let image_end = image_base.saturating_add(size_of_image);
+        let mut guard = self
+            .pdata_modules
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|m| m.image_base != image_base);
+        guard.push(RegisteredPdataModule {
+            image_base,
+            image_end,
+            functions,
+        });
+    }
+
+    /// `RtlLookupFunctionEntry` returning `(module_image_base, RUNTIME_FUNCTION)` for `control_pc`.
+    pub fn rtl_lookup_function_entry(
+        &self,
+        control_pc: u64,
+        recorder: &FlightRecorder,
+    ) -> Option<(u64, RuntimeFunction)> {
+        recorder.record_hle_call(
+            NTDLL_DLL,
+            "RtlLookupFunctionEntry",
+            HleCallDisposition::Handled,
+        );
+        let guard = self
+            .pdata_modules
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for module in guard.iter() {
+            if control_pc >= module.image_base && control_pc < module.image_end {
+                let rva = u32::try_from(control_pc - module.image_base).ok()?;
+                if let Some(rf) = lookup_runtime_function(&module.functions, rva) {
+                    return Some((module.image_base, rf));
+                }
+            }
+        }
+        None
     }
 
     // ---- High-Resolution Monotonic Timers ----
@@ -878,5 +1175,63 @@ mod tests {
         assert_eq!(rec.snapshot(32).rows_lost, 0);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn win64_boot_topology_env_command_line_and_rtl_lookup_function_entry() {
+        let rec = test_recorder();
+        let next_id = Arc::new(AtomicU64::new(100));
+        let threading = Arc::new(ThreadingRuntime::new(Arc::clone(&next_id)));
+        let sys = SysServicesRuntime::new(next_id, threading);
+
+        let info = sys.get_system_info(&rec);
+        assert_eq!(info.processor_architecture, PROCESSOR_ARCHITECTURE_AMD64);
+        assert_eq!(info.page_size, 4096);
+        assert_eq!(info.allocation_granularity, 65_536);
+        assert!(info.number_of_processors >= 1);
+        let raw_info = info.to_win64_bytes();
+        assert_eq!(u32::from_le_bytes(raw_info[4..8].try_into().unwrap()), 4096);
+
+        let topo =
+            sys.get_logical_processor_information_ex(LogicalProcessorRelation::ProcessorCore, &rec);
+        assert_eq!(topo.logical_processors, info.number_of_processors);
+        assert_eq!(topo.to_win64_bytes().len(), 48);
+
+        let ft = sys.get_system_time_as_file_time(&rec);
+        assert!(ft > WINDOWS_TO_UNIX_EPOCH_100NS);
+
+        sys.set_command_line("\"T:\\bin\\guest.exe\" --profile=boot");
+        assert!(sys.get_command_line(true, &rec).contains("--profile=boot"));
+        sys.set_sandbox_env_var("AL_TEST_FLAG", "enabled");
+        assert_eq!(
+            sys.get_environment_variable("al_test_flag", true, &rec)
+                .as_deref(),
+            Some("enabled")
+        );
+        assert!(sys.flush_instruction_cache(u64::MAX, 0x1_4000_1000, 64, &rec));
+
+        // Register .pdata functions out of order and verify binary-search lookup
+        sys.register_unwind_table(
+            0x1_4010_0000,
+            0x10_000,
+            vec![
+                RuntimeFunction {
+                    begin_rva: 0x2000,
+                    end_rva: 0x2080,
+                    unwind_info_rva: 0x4020,
+                },
+                RuntimeFunction {
+                    begin_rva: 0x1000,
+                    end_rva: 0x1040,
+                    unwind_info_rva: 0x4000,
+                },
+            ],
+        );
+        let hit = sys
+            .rtl_lookup_function_entry(0x1_4010_2030, &rec)
+            .expect("pc inside registered function resolves");
+        assert_eq!(hit.0, 0x1_4010_0000);
+        assert_eq!(hit.1.begin_rva, 0x2000);
+        assert!(sys.rtl_lookup_function_entry(0x1_4010_1800, &rec).is_none());
     }
 }

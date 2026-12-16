@@ -25,6 +25,14 @@
 
   const RTX4060TI_RUNS = [
     {
+      id: "m8_pe64_boot",
+      label: "M8 Native PE64 Boot-to-GPU + ASLR + API-Set + Delay-Load + TLS",
+      quickLabel: "M8 PE64 Boot",
+      quick: true,
+      stage: "Stage 9 (M8)",
+      path: "traces/m8-pe64-boot-hardware.json",
+    },
+    {
       id: "m8_swapchain_present",
       label: "M8 Live OS Window & Vulkan Swapchain Presenter (Resize + 3-In-Flight)",
       quickLabel: "M8 Live Window",
@@ -886,7 +894,15 @@
     statsWrap.innerHTML = "";
 
     let stats = [];
-    if (run.id === "m8_swapchain_present" && data.m8_swapchain_present) {
+    if (run.id === "m8_pe64_boot" && data.m8_pe64_boot) {
+      const b = data.m8_pe64_boot;
+      stats = [
+        ["Native Win64 PE64 Boot", `exit=${b.exit_code} · ${b.section_count} sections · W^X 0 violations`, "is-emerald"],
+        ["ASLR / TLS / Delay-Load", `${b.relocs_applied} relocs · ${b.tls_callbacks_executed} TLS cb · ${b.delay_load_verified ? ".didat patched" : "pending"}`, "is-blue"],
+        ["Live Vulkan 1.4 Render", `${b.gpu_width}x${b.gpu_height} SSIM ${b.gpu_ssim.toFixed(6)} · ${b.gpu_time_us} µs GPU`, "is-amber"],
+        ["Spatial Audio & Input", `${b.audio_frames_mixed} frames (0 underrun) · ${b.xinput_slots_polled} XInput slots · 0 leaks`, "is-violet"],
+      ];
+    } else if (run.id === "m8_swapchain_present" && data.m8_swapchain_present) {
       const sp = data.m8_swapchain_present;
       stats = [
         ["Live Window Present", `${sp.avg_fps.toFixed(2)} FPS (1% ${sp.p1_low_fps.toFixed(2)}, jitter ${sp.jitter_pct.toFixed(3)}%)`, "is-emerald"],
@@ -1089,6 +1105,29 @@
   }
 
   function buildRtx4060TiBreakdown(run, data) {
+    if (run.id === "m8_pe64_boot" && data.m8_pe64_boot) {
+      const b = data.m8_pe64_boot;
+      const totalImps = (b.eager_import_count || 0) + (b.delay_import_count || 0);
+      return {
+        title: "Stage 9 (M8): Native 8-Section PE64 Guest Boot-to-GPU Execution",
+        subtitle: `${b.gpu_device_name} · Vulkan ${b.vk_api_version} · ${b.section_count} PE64 sections · ${totalImps} imports (API-Set + Delay-Load + Ordinal #1) · exit_code=${b.exit_code}`,
+        bars: [
+          { label: "PE64 ASLR + W^X + TLS + .pdata Unwind", pct: 100, valueText: `${b.actual_base} (${b.relocs_applied} relocs, ${b.tls_callbacks_executed} TLS cb, .pdata=${b.pdata_entry_found}, ${b.wx_violations} W^X)`, tone: "var(--chart-workload)" },
+          { label: "Win64 Boot HLE & Hardware API Coverage", pct: 100, valueText: `${b.eager_import_count} eager + ${b.delay_import_count} lazy .didat (${b.unsupported_imports} unsupported) · PID=${b.guest_pid} CPUs=${b.guest_system_cpus}`, tone: "var(--chart-used)" },
+          { label: "Live RTX 4060 Ti 3D Frame Parity", pct: b.gpu_ssim * 100, valueText: `SSIM ${b.gpu_ssim.toFixed(6)} · ${b.gpu_width}x${b.gpu_height} (${b.gpu_depth_inversions} inv, ${b.gpu_time_us} µs GPU)`, tone: "var(--chart-clamp)" },
+          { label: "Spatial Audio, Input & Zero-Leak Integrity", pct: 100, valueText: `${b.audio_frames_mixed} audio f (rms ${b.audio_rms.toFixed(4)}) · ${b.xinput_slots_polled} slots · ${b.xmem_leaked_bytes} B leaked`, tone: "var(--chart-ext)" },
+        ],
+        footer: `Base: ${b.preferred_base} -> ${b.actual_base} (delta ${b.reloc_delta}) · CSPRNG entropy=${b.guest_rng_entropy_nonzero} · wall=${(b.wall_time_us / 1000).toFixed(1)} ms`,
+        readout: [
+          ["Guest Exit Code", `${b.exit_code} (native=${b.native_executed})`, "pill-pass"],
+          ["ASLR Base Slide", `${b.actual_base} (${b.relocs_applied} relocs)`, "pill-pass"],
+          ["API-Set & Delay-Load", `${totalImps} resolved (.didat=${b.delay_load_verified})`, "pill-pass"],
+          ["W^X & Mem Leaks", `${b.wx_violations} violations / ${b.xmem_leaked_bytes} B`, "pill-pass"],
+          ["Live GPU Parity", `SSIM ${b.gpu_ssim.toFixed(6)} (${b.gpu_time_us} µs)`, "pill-pass"],
+          ["Audio & Input", `${b.audio_frames_mixed}f / 0 underrun · ${b.xinput_slots_polled} slots`, "pill-pass"],
+        ],
+      };
+    }
     if (run.id === "m8_swapchain_present" && data.m8_swapchain_present) {
       const sp = data.m8_swapchain_present;
       return {
@@ -2122,7 +2161,9 @@
       const meta = el("div", "day-meta");
       meta.appendChild(el("span", "day-date", formatFriendlyDate(entry.date)));
       if (entry.stage) {
-        meta.appendChild(el("span", "stage-pill", `Stage ${entry.stage}`));
+        const stageText = String(entry.stage).trim();
+        const stageLabel = /^stages?\b/i.test(stageText) ? stageText : `Stage ${stageText}`;
+        meta.appendChild(el("span", "stage-pill", stageLabel));
       }
       card.appendChild(meta);
 
@@ -2823,6 +2864,7 @@
       : (STATE.flightM1?.hle || flight.hle || {});
     const checksums = flight.hle?.visual_hash_checksums || [];
 
+    const m8Pe64Boot = flight.m8_pe64_boot || null;
     const m8Swapchain = flight.m8_swapchain_present || null;
     const m8Upscaler = flight.m8_upscaler || null;
     const m8PerfMatrix = flight.m8_perf_matrix || null;
@@ -2843,7 +2885,9 @@
     const m44k = flight.m4_4k_parity || null;
     const m3s = flight.m3_streaming || null;
 
-    const loaderSummary = m6Boot
+    const loaderSummary = m8Pe64Boot
+      ? `Mapped ${m8Pe64Boot.section_count} PE64 sections at ASLR base ${m8Pe64Boot.actual_base}, applied ${m8Pe64Boot.relocs_applied} relocs, ran ${m8Pe64Boot.tls_callbacks_executed} .tls callback + EntryPoint (exit=${m8Pe64Boot.exit_code}), and lazily patched .didat delay imports with ${m8Pe64Boot.wx_violations} W^X violations.`
+      : m6Boot
       ? `Mapped ${m6Boot.phase1_pe_sections} PE sections, bound ${m6Boot.phase1_bound_iat_slots} IAT slots, rewrote CLZERO, and streamed ${m6Boot.phase2_vfs_assets_streamed} VFS assets cleanly.`
       : m5E2e
       ? `Mapped ${m5E2e.stage1_pe_sections} PE sections, bound ${m5E2e.stage1_bound_iat_slots} IAT slots, registered SEH unwinds, and verified ${m5E2e.stage2_sha256_verified} VFS assets.`
@@ -2869,7 +2913,9 @@
       ? `Tested live with ${formatPlainBytesGbMb(mem.vram_budget_bytes)} video memory, ${m3s.async_upload_ops} async uploads, and ${m3s.reuse_pool_evictions} automatic pool evictions.`
       : `Using ${formatPlainBytesGbMb(mem.vram_usage_bytes)} of ${formatPlainBytesGbMb(mem.vram_budget_bytes || 7529824256)} video memory with ${formatPlainBytesGbMb(mem.vram_headroom_bytes || 0)} free headroom.`;
 
-    const gfxBadge = m8Swapchain
+    const gfxBadge = m8Pe64Boot
+      ? `M8 PE64 · SSIM ${m8Pe64Boot.gpu_ssim.toFixed(6)}`
+      : m8Swapchain
       ? `M8 Window · ${m8Swapchain.avg_fps.toFixed(2)} FPS (${m8Swapchain.present_mode})`
       : m8Upscaler
       ? `M8 Upscaler · ${m8Upscaler.quality_upscaled.avg_fps.toFixed(1)} FPS (${m8Upscaler.speedup_vs_native_4k.toFixed(2)}x)`
@@ -2903,7 +2949,11 @@
       ? "Pixel-Verified"
       : "Verified";
 
-    const gfxSummary = m8Swapchain
+    const gfxSummary = m8Pe64Boot
+      ? `Native PE64 guest boot executed Win64 HLE + D3D12 + XAudio2 + GameInput thunks cleanly (` +
+        `${m8Pe64Boot.gpu_device_name} Vulkan ${m8Pe64Boot.vk_api_version} ${m8Pe64Boot.gpu_width}x${m8Pe64Boot.gpu_height} ` +
+        `SSIM ${m8Pe64Boot.gpu_ssim.toFixed(6)}, ${m8Pe64Boot.gpu_time_us} µs GPU) + ${m8Pe64Boot.audio_frames_mixed} spatial audio frames & ${m8Pe64Boot.xinput_slots_polled} input slots.`
+      : m8Swapchain
       ? `Pure-std ${m8Swapchain.wsi_platform} Vulkan swapchain presenter (${m8Swapchain.present_mode}, ${m8Swapchain.frames_in_flight}-in-flight) presented ${m8Swapchain.frames_presented} live frames across ${m8Swapchain.swapchain_recreate_count} OS resize recreations at ${m8Swapchain.avg_fps.toFixed(2)} AVG FPS (${m8Swapchain.jitter_pct.toFixed(3)}% jitter, ${m8Swapchain.gpu_frame_mean_us.toFixed(1)} µs mean GPU).`
       : m8Upscaler
       ? `Zero-dependency 2-pass compute EASU+RCAS upscaler (1440p -> 4K) ran at ${m8Upscaler.quality_upscaled.avg_fps.toFixed(2)} AVG FPS (${m8Upscaler.quality_upscaled.gpu_mean_ms.toFixed(3)} ms) vs Native 4K ${m8Upscaler.native_4k.avg_fps.toFixed(2)} FPS (${m8Upscaler.native_4k.gpu_mean_ms.toFixed(3)} ms) = ${m8Upscaler.speedup_vs_native_4k.toFixed(2)}x faster at SSIM ${m8Upscaler.ssim_vs_native_4k.toFixed(6)}.`

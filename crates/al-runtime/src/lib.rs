@@ -10,6 +10,7 @@ pub mod e2e_pipeline;
 pub mod frame_pacer;
 pub mod m7_full_stack;
 pub mod mapper;
+pub mod pe64_boot;
 pub mod seh;
 
 pub use al_rhi::{
@@ -26,4 +27,7 @@ pub use m7_full_stack::{
     M7_FS_TOTAL_AUDIO_FRAMES,
 };
 pub use mapper::{ExecutableThunkArena, MappedPe64Image, MappedSectionProtection, PageProtection};
+pub use pe64_boot::{
+    build_realistic_boot_pe64, run_pe64_boot_pipeline, Pe64BootReport, Pe64BootRunOutput,
+};
 pub use seh::{RuntimeFunctionEntry, SehUnwindTable};

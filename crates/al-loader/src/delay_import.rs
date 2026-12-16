@@ -1,0 +1,444 @@
+//! PE32+ Delay-Load Import Table (`IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT`) parser
+//! and lazy on-demand IAT patcher.
+//!
+//! Real Windows x86-64 binaries compiled with `/DELAYLOAD:<dll>` store lazy
+//! import descriptors (`ImgDelayDescr`) pointing to an initially-stubbed delay
+//! IAT in `.didat`. On first call, the loader resolves the module (with API-Set
+//! schema canonicalization), patches the target IAT slot and optional `HMODULE`
+//! cache slot in mapped memory, and returns the resolved host/thunk address.
+
+use al_core::AlError;
+
+use crate::{
+    apiset::canonical_module_name, parse_thunk_table64, read_c_string, read_u32, rva_to_offset,
+    DataDirectory, ImportSymbol, OptionalHeader64, SectionHeader,
+    IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT,
+};
+
+const DELAY_IMPORT_DESCRIPTOR_SIZE: usize = 32;
+const MAX_DELAY_IMPORT_DESCRIPTORS: usize = 256;
+const DELAY_LOAD_ATTR_RVA: u32 = 1;
+
+/// Parsed PE32+ `ImgDelayDescr` delay-load import entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DelayImportDescriptor {
+    /// Descriptor flags (`grAttrs`, bit 0 = 1 indicates RVA encoding).
+    pub attributes: u32,
+    /// `true` when descriptor addresses are image-relative RVAs (`grAttrs & 1 != 0`).
+    pub uses_rva: bool,
+    /// Raw DLL name embedded in the PE binary.
+    pub dll_name: String,
+    /// Canonical module name resolved via [`crate::apiset::canonical_module_name`].
+    pub canonical_dll_name: String,
+    /// RVA of the cached `HMODULE` pointer slot (`phmod`), or `0` if absent.
+    pub module_handle_rva: u32,
+    /// RVA of the writable delay IAT (`pIAT`).
+    pub iat_rva: u32,
+    /// RVA of the delay Import Name Table (`pINT`).
+    pub int_rva: u32,
+    /// Optional RVA of the bound delay IAT (`pBoundIAT`).
+    pub bound_iat_rva: u32,
+    /// Optional RVA of the unload delay IAT (`pUnloadIAT`).
+    pub unload_iat_rva: u32,
+    /// Optional timestamp (`dwTimeStamp`).
+    pub timestamp: u32,
+    /// Delay-loaded symbols belonging to this descriptor in IAT slot order.
+    pub symbols: Vec<ImportSymbol>,
+}
+
+/// Summary returned after resolving and patching a delay-load IAT slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DelayImportResolution {
+    /// Raw DLL name on the descriptor.
+    pub dll_name: String,
+    /// Canonical host module name after API-Set schema lookup.
+    pub canonical_dll_name: String,
+    /// Resolved symbol metadata.
+    pub symbol: ImportSymbol,
+    /// Zero-based index within the descriptor's delay IAT.
+    pub slot_index: usize,
+    /// RVA of the patched 8-byte IAT slot.
+    pub iat_slot_rva: u32,
+    /// RVA of the patched `HMODULE` cache slot (`0` if descriptor had none).
+    pub module_handle_rva: u32,
+    /// Module handle written to `module_handle_rva` (if non-zero).
+    pub module_handle: u64,
+    /// Resolved 64-bit target function pointer written to `iat_slot_rva`.
+    pub resolved_address: u64,
+}
+
+/// Parses `IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT` (`data_directories[13]`).
+///
+/// Returns an empty vector when the PE image has no delay-load directory.
+pub fn parse_delay_imports(
+    bytes: &[u8],
+    optional: &OptionalHeader64,
+    sections: &[SectionHeader],
+) -> Result<Vec<DelayImportDescriptor>, AlError> {
+    let Some(delay_dir) = optional
+        .data_directories
+        .get(IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT)
+        .copied()
+        .filter(DataDirectory::is_present)
+    else {
+        return Ok(Vec::new());
+    };
+
+    let mut desc_off = rva_to_offset(sections, delay_dir.virtual_address).ok_or_else(|| {
+        AlError::parse(
+            "pe64.delay_import",
+            "delay-import directory RVA does not map to any section",
+        )
+    })?;
+
+    let mut descriptors = Vec::new();
+    for _ in 0..MAX_DELAY_IMPORT_DESCRIPTORS {
+        if desc_off.saturating_add(DELAY_IMPORT_DESCRIPTOR_SIZE) > bytes.len() {
+            return Err(AlError::parse(
+                "pe64.delay_import",
+                "delay-import descriptor extends past end of PE buffer",
+            ));
+        }
+
+        let attributes = read_u32(bytes, desc_off)?;
+        let raw_name = read_u32(bytes, desc_off + 4)?;
+        let raw_hmod = read_u32(bytes, desc_off + 8)?;
+        let raw_iat = read_u32(bytes, desc_off + 12)?;
+        let raw_int = read_u32(bytes, desc_off + 16)?;
+        let raw_bound_iat = read_u32(bytes, desc_off + 20)?;
+        let raw_unload_iat = read_u32(bytes, desc_off + 24)?;
+        let timestamp = read_u32(bytes, desc_off + 28)?;
+
+        if attributes == 0
+            && raw_name == 0
+            && raw_hmod == 0
+            && raw_iat == 0
+            && raw_int == 0
+            && raw_bound_iat == 0
+            && raw_unload_iat == 0
+            && timestamp == 0
+        {
+            break;
+        }
+        if raw_name == 0 {
+            break;
+        }
+
+        let uses_rva = (attributes & DELAY_LOAD_ATTR_RVA) != 0;
+        let name_rva = field_to_rva(uses_rva, raw_name, optional.image_base)?;
+        let module_handle_rva = field_to_rva(uses_rva, raw_hmod, optional.image_base)?;
+        let iat_rva = field_to_rva(uses_rva, raw_iat, optional.image_base)?;
+        let int_rva = field_to_rva(uses_rva, raw_int, optional.image_base)?;
+        let bound_iat_rva = field_to_rva(uses_rva, raw_bound_iat, optional.image_base)?;
+        let unload_iat_rva = field_to_rva(uses_rva, raw_unload_iat, optional.image_base)?;
+
+        let dll_name_off = rva_to_offset(sections, name_rva).ok_or_else(|| {
+            AlError::parse(
+                "pe64.delay_import",
+                format!("delay-import DLL name RVA 0x{name_rva:08x} unmapped"),
+            )
+        })?;
+        let dll_name = read_c_string(bytes, dll_name_off)?;
+        let canonical_dll_name = canonical_module_name(&dll_name);
+
+        let thunk_rva = if int_rva != 0 { int_rva } else { iat_rva };
+        let symbols = if thunk_rva != 0 {
+            parse_thunk_table64(bytes, sections, thunk_rva)?
+        } else {
+            Vec::new()
+        };
+
+        descriptors.push(DelayImportDescriptor {
+            attributes,
+            uses_rva,
+            dll_name,
+            canonical_dll_name,
+            module_handle_rva,
+            iat_rva,
+            int_rva,
+            bound_iat_rva,
+            unload_iat_rva,
+            timestamp,
+            symbols,
+        });
+
+        desc_off += DELAY_IMPORT_DESCRIPTOR_SIZE;
+    }
+
+    Ok(descriptors)
+}
+
+/// Looks up the descriptor, slot index, and symbol corresponding to a delay-IAT slot RVA.
+#[must_use]
+pub fn find_delay_import_slot(
+    descriptors: &[DelayImportDescriptor],
+    iat_slot_rva: u32,
+) -> Option<(&DelayImportDescriptor, usize, &ImportSymbol)> {
+    for desc in descriptors {
+        if desc.iat_rva == 0 || iat_slot_rva < desc.iat_rva {
+            continue;
+        }
+        let delta = iat_slot_rva - desc.iat_rva;
+        if delta % 8 != 0 {
+            continue;
+        }
+        let slot_index = (delta / 8) as usize;
+        if let Some(sym) = desc.symbols.get(slot_index) {
+            return Some((desc, slot_index, sym));
+        }
+    }
+    None
+}
+
+/// Lazily resolves a delay-load import identified by `iat_slot_rva` and patches
+/// both the 64-bit IAT slot and the descriptor's `HMODULE` cache slot inside
+/// `mapped_image`.
+///
+/// The `resolver` closure receives `(canonical_dll_name, symbol)` and returns
+/// `Some((module_handle, resolved_proc_address))` on success.
+pub fn resolve_delay_import<F>(
+    mapped_image: &mut [u8],
+    descriptors: &[DelayImportDescriptor],
+    iat_slot_rva: u32,
+    mut resolver: F,
+) -> Result<DelayImportResolution, AlError>
+where
+    F: FnMut(&str, &ImportSymbol) -> Option<(u64, u64)>,
+{
+    let (desc, slot_index, symbol) =
+        find_delay_import_slot(descriptors, iat_slot_rva).ok_or_else(|| {
+            AlError::invalid_input(
+                "pe64.delay_import",
+                format!("delay-import IAT slot RVA 0x{iat_slot_rva:08x} not registered"),
+            )
+        })?;
+
+    let (module_handle, resolved_address) =
+        resolver(&desc.canonical_dll_name, symbol).ok_or_else(|| {
+            AlError::new(
+                al_core::ErrorKind::Unsupported,
+                "pe64.delay_import",
+                format!(
+                    "failed to resolve delay import {} ({}): {:?}",
+                    desc.dll_name, desc.canonical_dll_name, symbol
+                ),
+            )
+        })?;
+
+    patch_delay_slot_in_image(
+        mapped_image,
+        desc,
+        slot_index,
+        symbol,
+        module_handle,
+        resolved_address,
+    )
+}
+
+/// Patches a single delay-load slot index directly inside a mapped PE64 buffer.
+pub fn patch_delay_slot_in_image(
+    mapped_image: &mut [u8],
+    descriptor: &DelayImportDescriptor,
+    slot_index: usize,
+    symbol: &ImportSymbol,
+    module_handle: u64,
+    resolved_address: u64,
+) -> Result<DelayImportResolution, AlError> {
+    let slot_offset = slot_index
+        .checked_mul(8)
+        .and_then(|b| u32::try_from(b).ok())
+        .and_then(|b| descriptor.iat_rva.checked_add(b))
+        .ok_or_else(|| AlError::parse("pe64.delay_import", "delay-IAT slot RVA overflow"))?;
+
+    write_u64_at_rva(mapped_image, slot_offset, resolved_address)?;
+
+    if descriptor.module_handle_rva != 0 && module_handle != 0 {
+        let existing = read_u64_at_rva(mapped_image, descriptor.module_handle_rva)?;
+        if existing == 0 {
+            write_u64_at_rva(mapped_image, descriptor.module_handle_rva, module_handle)?;
+        }
+    }
+
+    Ok(DelayImportResolution {
+        dll_name: descriptor.dll_name.clone(),
+        canonical_dll_name: descriptor.canonical_dll_name.clone(),
+        symbol: symbol.clone(),
+        slot_index,
+        iat_slot_rva: slot_offset,
+        module_handle_rva: descriptor.module_handle_rva,
+        module_handle,
+        resolved_address,
+    })
+}
+
+fn field_to_rva(uses_rva: bool, raw_field: u32, preferred_image_base: u64) -> Result<u32, AlError> {
+    if raw_field == 0 || uses_rva {
+        return Ok(raw_field);
+    }
+    let delta = u64::from(raw_field)
+        .checked_sub(preferred_image_base)
+        .ok_or_else(|| {
+            AlError::parse(
+                "pe64.delay_import",
+                format!(
+                    "legacy VA delay-import field 0x{raw_field:08x} below ImageBase 0x{preferred_image_base:016x}"
+                ),
+            )
+        })?;
+    u32::try_from(delta).map_err(|_| {
+        AlError::parse(
+            "pe64.delay_import",
+            "legacy VA delay-import RVA exceeds 32-bit range",
+        )
+    })
+}
+
+fn read_u64_at_rva(mapped_image: &[u8], rva: u32) -> Result<u64, AlError> {
+    let off = rva as usize;
+    let slice = mapped_image.get(off..off + 8).ok_or_else(|| {
+        AlError::parse(
+            "pe64.delay_import",
+            format!("delay-import read RVA 0x{rva:08x} out of mapped image bounds"),
+        )
+    })?;
+    Ok(u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
+}
+
+fn write_u64_at_rva(mapped_image: &mut [u8], rva: u32, value: u64) -> Result<(), AlError> {
+    let off = rva as usize;
+    let slice = mapped_image.get_mut(off..off + 8).ok_or_else(|| {
+        AlError::parse(
+            "pe64.delay_import",
+            format!("delay-import write RVA 0x{rva:08x} out of mapped image bounds"),
+        )
+    })?;
+    slice.copy_from_slice(&value.to_le_bytes());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Pe64Image, IMAGE_ORDINAL_FLAG64};
+
+    #[test]
+    fn parses_and_lazily_patches_delay_import_descriptor_with_apiset() {
+        let mut pe_bytes = vec![0u8; 0x1600];
+        pe_bytes[0..2].copy_from_slice(b"MZ");
+        pe_bytes[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe_bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+
+        let coff = 0x84usize;
+        pe_bytes[coff..coff + 2].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe_bytes[coff + 2..coff + 4].copy_from_slice(&2u16.to_le_bytes());
+        pe_bytes[coff + 16..coff + 18].copy_from_slice(&0x00F0u16.to_le_bytes());
+        pe_bytes[coff + 18..coff + 20].copy_from_slice(&0x0022u16.to_le_bytes());
+
+        let opt = coff + 20;
+        pe_bytes[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
+        pe_bytes[opt + 16..opt + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe_bytes[opt + 24..opt + 32].copy_from_slice(&0x1_4000_0000u64.to_le_bytes());
+        pe_bytes[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe_bytes[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes());
+        pe_bytes[opt + 56..opt + 60].copy_from_slice(&0x3000u32.to_le_bytes());
+        pe_bytes[opt + 60..opt + 64].copy_from_slice(&0x400u32.to_le_bytes());
+        pe_bytes[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+
+        // DataDirectory[13] = IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT at RVA 0x2000, size 64
+        let dd_delay = opt + 112 + IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT * 8;
+        pe_bytes[dd_delay..dd_delay + 4].copy_from_slice(&0x2000u32.to_le_bytes());
+        pe_bytes[dd_delay + 4..dd_delay + 8].copy_from_slice(&64u32.to_le_bytes());
+
+        // Sections: .text (RVA 0x1000, raw 0x400), .didat (RVA 0x2000, raw 0x800, size 0xE00)
+        let sec0 = opt + 0x00F0;
+        pe_bytes[sec0..sec0 + 5].copy_from_slice(b".text");
+        pe_bytes[sec0 + 8..sec0 + 12].copy_from_slice(&0x200u32.to_le_bytes());
+        pe_bytes[sec0 + 12..sec0 + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe_bytes[sec0 + 16..sec0 + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        pe_bytes[sec0 + 20..sec0 + 24].copy_from_slice(&0x400u32.to_le_bytes());
+        pe_bytes[sec0 + 36..sec0 + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+
+        let sec1 = sec0 + 40;
+        pe_bytes[sec1..sec1 + 6].copy_from_slice(b".didat");
+        pe_bytes[sec1 + 8..sec1 + 12].copy_from_slice(&0xE00u32.to_le_bytes());
+        pe_bytes[sec1 + 12..sec1 + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+        pe_bytes[sec1 + 16..sec1 + 20].copy_from_slice(&0xE00u32.to_le_bytes());
+        pe_bytes[sec1 + 20..sec1 + 24].copy_from_slice(&0x800u32.to_le_bytes());
+        pe_bytes[sec1 + 36..sec1 + 40].copy_from_slice(&0xC000_0040u32.to_le_bytes());
+
+        // .text entry ret
+        pe_bytes[0x400] = 0xC3;
+
+        // Build ImgDelayDescr at RVA 0x2000 (file off 0x800):
+        // hmod @ 0x2060, delay IAT @ 0x2080, delay INT @ 0x20A0, DLL name @ 0x20C0, Hint/Name @ 0x2100
+        let d = 0x800usize;
+        pe_bytes[d..d + 4].copy_from_slice(&1u32.to_le_bytes()); // grAttrs = 1 (RVA)
+        pe_bytes[d + 4..d + 8].copy_from_slice(&0x20C0u32.to_le_bytes()); // szName
+        pe_bytes[d + 8..d + 12].copy_from_slice(&0x2060u32.to_le_bytes()); // phmod
+        pe_bytes[d + 12..d + 16].copy_from_slice(&0x2080u32.to_le_bytes()); // pIAT
+        pe_bytes[d + 16..d + 20].copy_from_slice(&0x20A0u32.to_le_bytes()); // pINT
+
+        // DLL name at 0x20C0 (file 0x8C0)
+        let dll = b"api-ms-win-core-sysinfo-l1-2-0.dll\0";
+        pe_bytes[0x8C0..0x8C0 + dll.len()].copy_from_slice(dll);
+
+        // Stub value initially in IAT[0] (0x2080) and IAT[1] (0x2088)
+        pe_bytes[0x880..0x888].copy_from_slice(&0x1_4000_1050u64.to_le_bytes());
+        pe_bytes[0x888..0x890].copy_from_slice(&0x1_4000_1070u64.to_le_bytes());
+
+        // INT at 0x20A0 (file 0x8A0): slot 0 = ByName("GetSystemInfo"), slot 1 = ByOrdinal(99)
+        pe_bytes[0x8A0..0x8A8].copy_from_slice(&0x2100u64.to_le_bytes());
+        pe_bytes[0x8A8..0x8B0].copy_from_slice(&(IMAGE_ORDINAL_FLAG64 | 99u64).to_le_bytes());
+        pe_bytes[0x8B0..0x8B8].copy_from_slice(&0u64.to_le_bytes());
+
+        // Hint/Name at 0x2100 (file 0x900)
+        pe_bytes[0x900..0x902].copy_from_slice(&7u16.to_le_bytes());
+        let sym = b"GetSystemInfo\0";
+        pe_bytes[0x902..0x902 + sym.len()].copy_from_slice(sym);
+
+        let pe = Pe64Image::parse(&pe_bytes).expect("PE parse should succeed");
+        assert_eq!(pe.delay_imports.len(), 1);
+        let desc = &pe.delay_imports[0];
+        assert!(desc.uses_rva);
+        assert_eq!(desc.dll_name, "api-ms-win-core-sysinfo-l1-2-0.dll");
+        assert_eq!(desc.canonical_dll_name, "kernel32.dll");
+        assert_eq!(desc.symbols.len(), 2);
+        assert_eq!(
+            desc.symbols[0],
+            ImportSymbol::ByName {
+                hint: 7,
+                name: "GetSystemInfo".to_string(),
+            }
+        );
+        assert_eq!(desc.symbols[1], ImportSymbol::ByOrdinal(99));
+
+        let mut mapped = pe.map_image_buffer(&pe_bytes, None).expect("map image");
+        let res = resolve_delay_import(&mut mapped, &pe.delay_imports, 0x2080, |dll, sym| {
+            assert_eq!(dll, "kernel32.dll");
+            match sym {
+                ImportSymbol::ByName { name, .. } if name == "GetSystemInfo" => {
+                    Some((0x7FFE_0001_0000, 0x7FFE_0001_1234))
+                }
+                _ => None,
+            }
+        })
+        .expect("lazy delay import resolution should succeed");
+
+        assert_eq!(res.resolved_address, 0x7FFE_0001_1234);
+        assert_eq!(
+            read_u64_at_rva(&mapped, 0x2080).expect("read patched IAT"),
+            0x7FFE_0001_1234
+        );
+        assert_eq!(
+            read_u64_at_rva(&mapped, 0x2060).expect("read patched HMODULE"),
+            0x7FFE_0001_0000
+        );
+        // Second delay slot remains untouched until called lazily.
+        assert_eq!(
+            read_u64_at_rva(&mapped, 0x2088).expect("second slot remains stub"),
+            0x1_4000_1070
+        );
+    }
+}

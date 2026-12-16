@@ -15,11 +15,39 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// Win32 file attribute flags for VFS metadata queries.
+pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+pub const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x0000_0020;
+const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
 
 /// Opaque Win64-compatible virtual file handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct VfsHandle(pub u64);
+
+/// Opaque Win64-compatible search handle returned by `FindFirstFileW`/`A`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct VfsFindHandle(pub u64);
+
+/// Metadata entry produced by `FindFirstFileW` / `FindNextFileW`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VfsFindData {
+    pub file_name: String,
+    pub file_size: u64,
+    pub file_attributes: u32,
+    pub creation_time_100ns: u64,
+    pub last_write_time_100ns: u64,
+}
+
+/// File attribute block produced by `GetFileAttributesExW` / `GetFileAttributesW`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VfsFileAttributeData {
+    pub file_attributes: u32,
+    pub file_size: u64,
+    pub creation_time_100ns: u64,
+    pub last_write_time_100ns: u64,
+}
 
 /// Seek origin matching Win32 `SetFilePointerEx` (`FILE_BEGIN`, `FILE_CURRENT`, `FILE_END`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,11 +89,18 @@ struct VfsOpenFile {
     size: u64,
 }
 
+#[derive(Debug)]
+struct FindEnumeratorState {
+    entries: Vec<VfsFindData>,
+    cursor: usize,
+}
+
 /// Thread-safe sandboxed Virtual Filesystem router and open file handle table.
 #[derive(Debug)]
 pub struct VfsRouter {
     mounts: RwLock<Vec<VfsMount>>,
     handles: Mutex<BTreeMap<u64, Arc<Mutex<VfsOpenFile>>>>,
+    find_handles: Mutex<BTreeMap<u64, FindEnumeratorState>>,
     next_handle: Arc<AtomicU64>,
 }
 
@@ -82,6 +117,7 @@ impl VfsRouter {
         Self {
             mounts: RwLock::new(Vec::new()),
             handles: Mutex::new(BTreeMap::new()),
+            find_handles: Mutex::new(BTreeMap::new()),
             next_handle,
         }
     }
@@ -490,6 +526,246 @@ impl VfsRouter {
         }
         removed
     }
+
+    /// Queries metadata strictly inside the sandbox (`GetFileAttributesExW` / `GetFileAttributesW`).
+    pub fn get_file_attributes_ex(
+        &self,
+        guest_path: &str,
+        wide: bool,
+        recorder: &FlightRecorder,
+    ) -> Result<VfsFileAttributeData, AlError> {
+        let sym = if wide {
+            "GetFileAttributesExW"
+        } else {
+            "GetFileAttributesExA"
+        };
+        let (_root, host_path) = self.resolve_guest_path(guest_path)?;
+        let meta = fs::metadata(&host_path).map_err(|err| {
+            AlError::new(
+                ErrorKind::Io,
+                "hle::vfs",
+                format!("unable to stat `{guest_path}`: {err}"),
+            )
+        })?;
+        recorder.record_hle_call("KERNEL32.dll", sym, HleCallDisposition::Handled);
+        Ok(metadata_to_attr_data(&meta))
+    }
+
+    /// Opens a sandbox-jailed directory enumeration (`FindFirstFileW` / `FindFirstFileA`).
+    ///
+    /// Supports Win32 wildcards (`*`, `?`, `*.*`) in the final path component while
+    /// enforcing traversal, drive, UNC, and symlink containment on the directory root.
+    pub fn find_first_file(
+        &self,
+        guest_pattern: &str,
+        wide: bool,
+        recorder: &FlightRecorder,
+    ) -> Result<Option<(VfsFindHandle, VfsFindData)>, AlError> {
+        let sym = if wide {
+            "FindFirstFileW"
+        } else {
+            "FindFirstFileA"
+        };
+        let (dir_guest, file_pattern) = split_guest_dir_and_pattern(guest_pattern)?;
+        let (host_root, host_dir) = self.resolve_guest_path(&dir_guest)?;
+
+        if !host_dir.is_dir() {
+            recorder.record_hle_call("KERNEL32.dll", sym, HleCallDisposition::Handled);
+            return Ok(None);
+        }
+
+        let mut matches = Vec::new();
+        for entry_res in fs::read_dir(&host_dir).map_err(|err| {
+            AlError::new(
+                ErrorKind::Io,
+                "hle::vfs",
+                format!("read_dir failed for `{dir_guest}`: {err}"),
+            )
+        })? {
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            let file_name = entry.file_name().to_string_lossy().into_owned();
+            if !matches_win32_wildcard(&file_pattern, &file_name) {
+                continue;
+            }
+            // Enforce symlink jail for every enumerated child entry.
+            let Ok(canon_child) = fs::canonicalize(entry.path()) else {
+                continue;
+            };
+            if !canon_child.starts_with(&host_root) {
+                continue;
+            }
+            let Ok(meta) = fs::metadata(&canon_child) else {
+                continue;
+            };
+            let attr = metadata_to_attr_data(&meta);
+            matches.push(VfsFindData {
+                file_name,
+                file_size: attr.file_size,
+                file_attributes: attr.file_attributes,
+                creation_time_100ns: attr.creation_time_100ns,
+                last_write_time_100ns: attr.last_write_time_100ns,
+            });
+        }
+
+        matches.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+        recorder.record_hle_call("KERNEL32.dll", sym, HleCallDisposition::Handled);
+
+        let Some(first) = matches.first().cloned() else {
+            return Ok(None);
+        };
+
+        let handle_id = self.next_handle.fetch_add(1, Ordering::Relaxed);
+        self.find_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                handle_id,
+                FindEnumeratorState {
+                    entries: matches,
+                    cursor: 1,
+                },
+            );
+
+        Ok(Some((VfsFindHandle(handle_id), first)))
+    }
+
+    /// Advances an open sandbox search handle (`FindNextFileW` / `FindNextFileA`).
+    pub fn find_next_file(
+        &self,
+        handle: VfsFindHandle,
+        wide: bool,
+        recorder: &FlightRecorder,
+    ) -> Result<Option<VfsFindData>, AlError> {
+        let sym = if wide {
+            "FindNextFileW"
+        } else {
+            "FindNextFileA"
+        };
+        let mut guard = self
+            .find_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = guard.get_mut(&handle.0).ok_or_else(|| {
+            AlError::invalid_input("hle::vfs", format!("unknown VFS find handle {}", handle.0))
+        })?;
+        let next = state.entries.get(state.cursor).cloned();
+        if next.is_some() {
+            state.cursor += 1;
+        }
+        recorder.record_hle_call("KERNEL32.dll", sym, HleCallDisposition::Handled);
+        Ok(next)
+    }
+
+    /// Closes a sandbox search handle (`FindClose`).
+    pub fn find_close(&self, handle: VfsFindHandle, recorder: &FlightRecorder) -> bool {
+        let removed = self
+            .find_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&handle.0)
+            .is_some();
+        recorder.record_hle_call("KERNEL32.dll", "FindClose", HleCallDisposition::Handled);
+        removed
+    }
+}
+
+fn system_time_to_filetime(t: std::io::Result<SystemTime>) -> u64 {
+    t.ok()
+        .and_then(|st| st.duration_since(UNIX_EPOCH).ok())
+        .map_or(WINDOWS_TO_UNIX_EPOCH_100NS, |d| {
+            WINDOWS_TO_UNIX_EPOCH_100NS.saturating_add((d.as_nanos() / 100) as u64)
+        })
+}
+
+fn metadata_to_attr_data(meta: &fs::Metadata) -> VfsFileAttributeData {
+    let attrs = if meta.is_dir() {
+        FILE_ATTRIBUTE_DIRECTORY
+    } else {
+        FILE_ATTRIBUTE_ARCHIVE
+    };
+    let len = if meta.is_dir() { 0 } else { meta.len() };
+    let write_ft = system_time_to_filetime(meta.modified());
+    let create_ft = meta
+        .created()
+        .ok()
+        .and_then(|st| st.duration_since(UNIX_EPOCH).ok())
+        .map_or(write_ft, |d| {
+            WINDOWS_TO_UNIX_EPOCH_100NS.saturating_add((d.as_nanos() / 100) as u64)
+        });
+    VfsFileAttributeData {
+        file_attributes: attrs,
+        file_size: len,
+        creation_time_100ns: create_ft,
+        last_write_time_100ns: write_ft,
+    }
+}
+
+fn split_guest_dir_and_pattern(raw_pattern: &str) -> Result<(String, String), AlError> {
+    let norm = raw_pattern.trim().replace('\\', "/");
+    if norm.is_empty() || norm.contains('\0') {
+        return Err(AlError::invalid_input(
+            "hle::vfs",
+            "FindFirstFile pattern must not be empty",
+        ));
+    }
+    let Some((dir, pat)) = norm.rsplit_once('/') else {
+        return Err(AlError::new(
+            ErrorKind::PolicyViolation,
+            "hle::vfs",
+            format!("unmounted relative search pattern `{raw_pattern}` rejected"),
+        ));
+    };
+    let clean_dir = if dir.ends_with(':') {
+        format!("{dir}/")
+    } else if dir.is_empty() {
+        "/".to_owned()
+    } else {
+        dir.to_owned()
+    };
+    let clean_pat = if pat.is_empty() {
+        "*".to_owned()
+    } else {
+        pat.to_owned()
+    };
+    Ok((clean_dir, clean_pat))
+}
+
+fn matches_win32_wildcard(pattern: &str, name: &str) -> bool {
+    if pattern == "*" || pattern == "*.*" {
+        return true;
+    }
+    let p: Vec<u8> = pattern.to_ascii_lowercase().into_bytes();
+    let s: Vec<u8> = name.to_ascii_lowercase().into_bytes();
+    wildcard_dp(&p, &s)
+}
+
+fn wildcard_dp(p: &[u8], s: &[u8]) -> bool {
+    let (mut pi, mut si) = (0usize, 0usize);
+    let mut star_p = None;
+    let mut star_s = 0usize;
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_p = Some(pi);
+            star_s = si;
+            pi += 1;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_s += 1;
+            si = star_s;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 fn read_exact_or_eof(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -594,6 +870,62 @@ mod tests {
                 "expected PolicyViolation for {bad}"
             );
         }
+
+        let _ = fs::remove_dir_all(&sandbox);
+        assert_eq!(rec.snapshot(32).rows_lost, 0);
+    }
+
+    #[test]
+    fn jailed_find_first_next_close_and_get_file_attributes_ex() {
+        let rec = test_recorder();
+        let sandbox = make_temp_sandbox("find");
+        fs::create_dir_all(sandbox.join("shaders")).unwrap();
+        fs::write(sandbox.join("shaders/vs_main.spv"), b"spv-vs-12345").unwrap();
+        fs::write(sandbox.join("shaders/fs_main.spv"), b"spv-fs-1234567").unwrap();
+        fs::write(sandbox.join("shaders/readme.txt"), b"note").unwrap();
+
+        let vfs = VfsRouter::default();
+        vfs.mount_root("T:\\", &sandbox).unwrap();
+
+        let attr = vfs
+            .get_file_attributes_ex("T:\\shaders\\fs_main.spv", true, &rec)
+            .expect("attributes query inside sandbox");
+        assert_eq!(attr.file_size, 14);
+        assert_eq!(attr.file_attributes, FILE_ATTRIBUTE_ARCHIVE);
+
+        let dir_attr = vfs
+            .get_file_attributes_ex("T:\\shaders", true, &rec)
+            .expect("directory attributes");
+        assert_eq!(dir_attr.file_attributes, FILE_ATTRIBUTE_DIRECTORY);
+
+        let (h_find, first) = vfs
+            .find_first_file("T:\\shaders\\*.spv", true, &rec)
+            .expect("find succeeds")
+            .expect("at least one .spv");
+        let second = vfs
+            .find_next_file(h_find, true, &rec)
+            .expect("second file")
+            .expect("two .spv files");
+        assert!(vfs.find_next_file(h_find, true, &rec).unwrap().is_none());
+        assert!(vfs.find_close(h_find, &rec));
+        assert_eq!(
+            vec![first.file_name, second.file_name],
+            vec!["fs_main.spv".to_owned(), "vs_main.spv".to_owned()]
+        );
+
+        // Escape attempts via FindFirstFileW / GetFileAttributesExW must fail with PolicyViolation
+        assert_eq!(
+            vfs.find_first_file("T:\\..\\*", true, &rec)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PolicyViolation
+        );
+        assert_eq!(
+            vfs.get_file_attributes_ex("C:\\Windows\\win.ini", true, &rec)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PolicyViolation
+        );
 
         let _ = fs::remove_dir_all(&sandbox);
         assert_eq!(rec.snapshot(32).rows_lost, 0);

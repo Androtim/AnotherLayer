@@ -1366,6 +1366,24 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
         );
     }
 
+    if let Some(val) = load_json(
+        root,
+        "progress/traces/m8-pe64-boot-hardware.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_live_hardware_trace(
+            &val,
+            "progress/traces/m8-pe64-boot-hardware.json",
+            &mut violations,
+        );
+        validate_m8_pe64_boot_trace(
+            &val,
+            "progress/traces/m8-pe64-boot-hardware.json",
+            &mut violations,
+        );
+    }
+
     if violations.is_empty() {
         Ok(checked)
     } else {
@@ -3195,6 +3213,42 @@ fn validate_m8_upscaler_trace(val: &JsonVal, path: &str, violations: &mut Vec<Vi
                 detail: format!("M8 Upscaler `{sub}` requires 4K `non_zero_pixels == 8294400`"),
             });
         }
+    }
+}
+
+fn validate_m8_pe64_boot_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
+    let Some(obj) = val.as_obj() else {
+        return;
+    };
+    let Some(boot) = obj.get("m8_pe64_boot").and_then(JsonVal::as_obj) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M8 PE64 Boot trace missing `m8_pe64_boot` object".to_owned(),
+        });
+        return;
+    };
+    for key in [
+        "exit_code",
+        "wx_violations",
+        "unsupported_imports",
+        "xmem_leaked_bytes",
+        "audio_underruns",
+    ] {
+        if !matches!(boot.get(key), Some(JsonVal::Num(n)) if *n == 0.0) {
+            violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M8 PE64 Boot requires `{key} == 0`"),
+            });
+        }
+    }
+    if !matches!(boot.get("gpu_ssim"), Some(JsonVal::Num(n)) if *n >= 0.99) {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M8 PE64 Boot requires `gpu_ssim >= 0.99`".to_owned(),
+        });
     }
 }
 

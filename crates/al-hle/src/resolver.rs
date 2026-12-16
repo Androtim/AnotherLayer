@@ -212,7 +212,41 @@ fn classify_known_symbol(module_stem: &str, name: &str) -> Option<ImportResoluti
             | "SetEvent"
             | "ResetEvent"
             | "CreateSemaphoreW"
-            | "ReleaseSemaphore" => return Some(ImportResolution::HleImplemented),
+            | "ReleaseSemaphore"
+            | "LoadLibraryA"
+            | "LoadLibraryW"
+            | "LoadLibraryExA"
+            | "LoadLibraryExW"
+            | "GetModuleHandleA"
+            | "GetModuleHandleW"
+            | "GetProcAddress"
+            | "FreeLibrary"
+            | "GetModuleFileNameA"
+            | "GetModuleFileNameW"
+            | "FlushInstructionCache"
+            | "GetSystemInfo"
+            | "GetNativeSystemInfo"
+            | "GetLogicalProcessorInformationEx"
+            | "GetSystemTimeAsFileTime"
+            | "GetCommandLineA"
+            | "GetCommandLineW"
+            | "GetEnvironmentVariableA"
+            | "GetEnvironmentVariableW"
+            | "GetCurrentProcessId"
+            | "GetCurrentProcess"
+            | "GetCurrentThread"
+            | "GetLastError"
+            | "SetLastError"
+            | "FindFirstFileA"
+            | "FindFirstFileW"
+            | "FindNextFileA"
+            | "FindNextFileW"
+            | "FindClose"
+            | "GetFileAttributesExA"
+            | "GetFileAttributesExW"
+            | "GetFileAttributesW"
+            | "BCryptGenRandom"
+            | "RtlLookupFunctionEntry" => return Some(ImportResolution::HleImplemented),
             "SetProcessDPIAware" | "SetProcessDpiAwarenessContext" => {
                 return Some(ImportResolution::HleStubbed)
             }
@@ -263,6 +297,8 @@ fn classify_known_symbol(module_stem: &str, name: &str) -> Option<ImportResoluti
             "D3D12CreateDevice"
             | "D3D12CreateDeviceX"
             | "D3D12XboxCreateDevice"
+            | "D3D12CreateCommandQueue"
+            | "D3D12CreateFence"
             | "D3D12GetDebugInterface"
             | "D3D12SerializeRootSignature"
             | "D3D12SerializeVersionedRootSignature"
@@ -484,13 +520,7 @@ fn classify_gdk_symbol_by_prefix(module_stem: &str, name: &str) -> ImportResolut
 }
 
 fn is_native_win_apiset(module_stem: &str) -> bool {
-    module_stem.starts_with("api-ms-win-core-")
-        || module_stem.starts_with("api-ms-win-crt-")
-        || module_stem.starts_with("api-ms-win-security-")
-        || module_stem.starts_with("api-ms-win-eventing-")
-        || module_stem.starts_with("api-ms-win-shcore-")
-        || module_stem.starts_with("api-ms-win-devices-")
-        || module_stem.starts_with("ext-ms-win-")
+    al_loader::is_api_set_name(module_stem)
 }
 
 fn is_native_win32_dll(module_stem: &str) -> bool {
@@ -581,13 +611,23 @@ fn is_gdk_or_dx_dll(module_stem: &str) -> bool {
 /// telemetry into `recorder` with `rows_lost == 0`, and returning a complete breakdown.
 pub fn audit_imports(pe: &Pe64Image, recorder: &mut FlightRecorder) -> ImportAuditReport {
     let mut report = ImportAuditReport {
-        dll_count: pe.imports.len(),
+        dll_count: pe.imports.len() + pe.delay_imports.len(),
         ..ImportAuditReport::default()
     };
 
-    for desc in &pe.imports {
+    let dll_iter = pe
+        .imports
+        .iter()
+        .map(|d| (d.dll_name.as_str(), d.symbols.as_slice()))
+        .chain(
+            pe.delay_imports
+                .iter()
+                .map(|d| (d.dll_name.as_str(), d.symbols.as_slice())),
+        );
+
+    for (dll_name, symbols) in dll_iter {
         let mut dll_audit = DllImportAudit {
-            dll_name: desc.dll_name.clone(),
+            dll_name: dll_name.to_owned(),
             total: 0,
             native_forward: 0,
             hle_implemented: 0,
@@ -596,13 +636,13 @@ pub fn audit_imports(pe: &Pe64Image, recorder: &mut FlightRecorder) -> ImportAud
             unsupported_symbols: Vec::new(),
         };
 
-        for sym in &desc.symbols {
+        for sym in symbols {
             let sym_label = match sym {
                 ImportSymbol::ByName { name, .. } => name.clone(),
                 ImportSymbol::ByOrdinal(ord) => format!("#{ord}"),
             };
-            let res = classify_import(&desc.dll_name, sym);
-            recorder.record_hle_call(&desc.dll_name, &sym_label, res.to_hle_disposition());
+            let res = classify_import(dll_name, sym);
+            recorder.record_hle_call(dll_name, &sym_label, res.to_hle_disposition());
 
             dll_audit.total += 1;
             report.total_imports += 1;
@@ -628,7 +668,7 @@ pub fn audit_imports(pe: &Pe64Image, recorder: &mut FlightRecorder) -> ImportAud
         }
 
         let mut fields = BTreeMap::new();
-        fields.insert("dll".to_owned(), TelemetryValue::Str(desc.dll_name.clone()));
+        fields.insert("dll".to_owned(), TelemetryValue::Str(dll_name.to_owned()));
         fields.insert("total".to_owned(), TelemetryValue::U64(dll_audit.total));
         fields.insert(
             "native_forward".to_owned(),
@@ -652,7 +692,7 @@ pub fn audit_imports(pe: &Pe64Image, recorder: &mut FlightRecorder) -> ImportAud
             None,
             format!(
                 "Audited {}: total={} native={} hle={} stubbed={} unsupported={}",
-                desc.dll_name,
+                dll_name,
                 dll_audit.total,
                 dll_audit.native_forward,
                 dll_audit.hle_implemented,

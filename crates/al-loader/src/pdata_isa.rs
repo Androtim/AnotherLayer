@@ -228,6 +228,108 @@ pub fn parse_runtime_functions(
     Ok(funcs)
 }
 
+/// Binary-searches a sorted `.pdata` table for the `RUNTIME_FUNCTION` covering `rva`
+/// (`begin_rva <= rva < end_rva`), matching Windows `RtlLookupFunctionEntry` semantics.
+///
+/// Runs in `O(log N)` when `functions` is sorted by `begin_rva`.
+#[must_use]
+pub fn lookup_runtime_function(functions: &[RuntimeFunction], rva: u32) -> Option<RuntimeFunction> {
+    if functions.is_empty() {
+        return None;
+    }
+    let idx = functions.partition_point(|f| f.begin_rva <= rva);
+    if idx == 0 {
+        return None;
+    }
+    let cand = functions[idx - 1];
+    if rva >= cand.begin_rva && rva < cand.end_rva {
+        Some(cand)
+    } else {
+        None
+    }
+}
+
+/// Sorts `.pdata` `RUNTIME_FUNCTION` records by `begin_rva` so binary search via
+/// [`lookup_runtime_function`] is valid even on non-canonical section layouts.
+pub fn normalize_runtime_functions(functions: &mut [RuntimeFunction]) {
+    functions.sort_by_key(|f| (f.begin_rva, f.end_rva));
+}
+
+/// Single 2-byte x86-64 `UNWIND_CODE` record inside `.xdata`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnwindCode {
+    pub code_offset: u8,
+    pub unwind_op: u8,
+    pub op_info: u8,
+}
+
+/// Parsed x86-64 `.xdata` `UNWIND_INFO` header referenced by `RuntimeFunction::unwind_info_rva`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnwindInfoHeader {
+    pub version: u8,
+    pub flags: u8,
+    pub size_of_prolog: u8,
+    pub count_of_codes: u8,
+    pub frame_register: u8,
+    pub frame_offset: u8,
+    pub unwind_codes: Vec<UnwindCode>,
+    pub exception_handler_rva: Option<u32>,
+}
+
+/// Parses an x86-64 `UNWIND_INFO` record at byte `offset` inside a mapped or raw PE buffer.
+pub fn parse_unwind_info(bytes: &[u8], offset: usize) -> Result<UnwindInfoHeader, AlError> {
+    let hdr = bytes.get(offset..offset + 4).ok_or_else(|| {
+        AlError::parse(
+            "pe64::pdata",
+            format!("UNWIND_INFO header at 0x{offset:x} out of bounds"),
+        )
+    })?;
+    let version = hdr[0] & 0x07;
+    let flags = hdr[0] >> 3;
+    let size_of_prolog = hdr[1];
+    let count_of_codes = hdr[2];
+    let frame_register = hdr[3] & 0x0F;
+    let frame_offset = hdr[3] >> 4;
+
+    let code_count = usize::from(count_of_codes);
+    let codes_start = offset + 4;
+    let codes_end = codes_start + code_count * 2;
+    let codes_bytes = bytes.get(codes_start..codes_end).ok_or_else(|| {
+        AlError::parse(
+            "pe64::pdata",
+            "UNWIND_INFO code array extends past buffer bounds",
+        )
+    })?;
+    let mut unwind_codes = Vec::with_capacity(code_count);
+    for chunk in codes_bytes.chunks_exact(2) {
+        unwind_codes.push(UnwindCode {
+            code_offset: chunk[0],
+            unwind_op: chunk[1] & 0x0F,
+            op_info: chunk[1] >> 4,
+        });
+    }
+
+    // Handler RVA follows the 4-byte-aligned UNWIND_CODE array when EHANDLER (0x1) or UHANDLER (0x2) is set.
+    let aligned_after_codes = codes_start + code_count.div_ceil(2) * 4;
+    let has_handler = (flags & 0x03) != 0 && (flags & 0x04) == 0;
+    let exception_handler_rva = if has_handler {
+        Some(read_u32(bytes, aligned_after_codes)?)
+    } else {
+        None
+    };
+
+    Ok(UnwindInfoHeader {
+        version,
+        flags,
+        size_of_prolog,
+        count_of_codes,
+        frame_register,
+        frame_offset,
+        unwind_codes,
+        exception_handler_rva,
+    })
+}
+
 /// Scans all `.pdata` `RUNTIME_FUNCTION` code ranges in raw PE bytes using the
 /// from-scratch x86-64 instruction decoder and emits `FlightRecorder` spans.
 pub fn scan_pdata_amd_isa(
@@ -1331,6 +1433,24 @@ mod tests {
             0x1000u32 + ((ENTRY_COUNT - 1) as u32) * 16
         );
 
+        // Verify O(log N) binary search across 300k entries
+        assert_eq!(lookup_runtime_function(&funcs, 0x0FFF), None);
+        assert_eq!(lookup_runtime_function(&funcs, 0x1000), Some(funcs[0]));
+        assert_eq!(lookup_runtime_function(&funcs, 0x1007), Some(funcs[0]));
+        assert_eq!(lookup_runtime_function(&funcs, 0x1008), None);
+        let mid_idx = ENTRY_COUNT / 2;
+        let mid_rva = funcs[mid_idx].begin_rva + 3;
+        assert_eq!(
+            lookup_runtime_function(&funcs, mid_rva),
+            Some(funcs[mid_idx])
+        );
+        let last_rva = funcs[ENTRY_COUNT - 1].begin_rva + 7;
+        assert_eq!(
+            lookup_runtime_function(&funcs, last_rva),
+            Some(funcs[ENTRY_COUNT - 1])
+        );
+        assert_eq!(lookup_runtime_function(&funcs, last_rva + 1), None);
+
         // Verify section-bounds guard catches directory size exceeding section raw bounds
         crate::tests::write_u32(
             &mut img,
@@ -1339,5 +1459,27 @@ mod tests {
         );
         let pe_over = Pe64Image::parse(&img).unwrap();
         assert!(parse_runtime_functions(&img, &pe_over).is_err());
+    }
+
+    #[test]
+    fn parses_xdata_unwind_info_with_exception_handler() {
+        // Version=1, Flags=1 (UNW_FLAG_EHANDLER => top 5 bits = 0x08 | 1 = 0x09)
+        // Prolog=4, CountOfCodes=2 (4 bytes), FrameReg=RBP (5), FrameOff=0
+        let xdata: [u8; 12] = [
+            0x09, 0x04, 0x02, 0x05, // header
+            0x04, 0x12, // ALLOC_SMALL (op=2, info=1 -> 16B) at prolog off 4
+            0x01, 0x50, // PUSH_NONVOL (op=0, info=5 RBP) at prolog off 1
+            0x34, 0x12, 0x00, 0x00, // exception handler RVA 0x00001234
+        ];
+        let info = parse_unwind_info(&xdata, 0).expect("UNWIND_INFO should parse");
+        assert_eq!(info.version, 1);
+        assert_eq!(info.flags, 1);
+        assert_eq!(info.size_of_prolog, 4);
+        assert_eq!(info.count_of_codes, 2);
+        assert_eq!(info.frame_register, 5);
+        assert_eq!(info.unwind_codes.len(), 2);
+        assert_eq!(info.unwind_codes[0].unwind_op, 2);
+        assert_eq!(info.unwind_codes[1].op_info, 5);
+        assert_eq!(info.exception_handler_rva, Some(0x1234));
     }
 }

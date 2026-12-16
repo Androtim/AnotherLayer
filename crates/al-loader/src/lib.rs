@@ -4,19 +4,31 @@
 //! Written strictly from the public Microsoft PE/COFF and AMD64 ISA specifications.
 // Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format
 
+pub mod apiset;
+pub mod delay_import;
 pub mod pdata_isa;
 pub mod reloc;
 pub mod tls;
 
+pub use apiset::{
+    canonical_module_name, is_api_set_name, normalize_dll_name, resolve_api_set, ApiSetResolution,
+    ApiSetResolver,
+};
+pub use delay_import::{
+    find_delay_import_slot, parse_delay_imports, patch_delay_slot_in_image, resolve_delay_import,
+    DelayImportDescriptor, DelayImportResolution,
+};
 pub use pdata_isa::{
     build_lowering_stub, emulate_clzero, emulate_extrq_imm, emulate_extrq_reg, emulate_insertq_imm,
-    emulate_insertq_reg, parse_runtime_functions, rewrite_amd_isa_in_mapped_image,
+    emulate_insertq_reg, lookup_runtime_function, normalize_runtime_functions,
+    parse_runtime_functions, parse_unwind_info, rewrite_amd_isa_in_mapped_image,
     scan_code_buffer_amd_isa, scan_pdata_amd_isa, AmdIsaDetail, DetectedAmdInsn, IsaRewritePlan,
-    PdataIsaScanReport, RewriteSite, RewriteStrategy, RuntimeFunction,
+    PdataIsaScanReport, RewriteSite, RewriteStrategy, RuntimeFunction, UnwindCode,
+    UnwindInfoHeader,
 };
 pub use reloc::{
-    apply_base_relocations, parse_base_relocations, BaseRelocationBlock, BaseRelocationEntry,
-    BaseRelocationTable, RelocationApplyReport, RelocationType,
+    apply_base_relocations, choose_aslr_base, parse_base_relocations, BaseRelocationBlock,
+    BaseRelocationEntry, BaseRelocationTable, RelocationApplyReport, RelocationType,
 };
 pub use tls::{parse_static_tls, ImageTlsDirectory64, StaticTlsPlan, TlsSlotManager};
 
@@ -49,6 +61,12 @@ pub const IMAGE_DIRECTORY_ENTRY_IMPORT: usize = 1;
 pub const IMAGE_DIRECTORY_ENTRY_EXCEPTION: usize = 3;
 pub const IMAGE_DIRECTORY_ENTRY_BASERELOC: usize = 5;
 pub const IMAGE_DIRECTORY_ENTRY_TLS: usize = 9;
+pub const IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT: usize = 13;
+
+/// OptionalHeader `DllCharacteristics`: image can be relocated at load time (ASLR).
+pub const IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE: u16 = 0x0040;
+/// OptionalHeader `DllCharacteristics`: image is compatible with NX / Data Execution Prevention.
+pub const IMAGE_DLLCHARACTERISTICS_NX_COMPAT: u16 = 0x0100;
 
 const DOS_HEADER_SIZE: usize = 64;
 const DOS_LFANEW_OFFSET: usize = 0x3C;
@@ -172,6 +190,7 @@ pub struct Pe64Image {
     pub optional: OptionalHeader64,
     pub sections: Vec<SectionHeader>,
     pub imports: Vec<ImportDescriptorEntry>,
+    pub delay_imports: Vec<DelayImportDescriptor>,
 }
 
 impl Pe64Image {
@@ -311,6 +330,7 @@ impl Pe64Image {
         }
 
         let imports = parse_imports(bytes, &optional, &sections)?;
+        let delay_imports = parse_delay_imports(bytes, &optional, &sections)?;
 
         Ok(Self {
             e_lfanew,
@@ -318,6 +338,7 @@ impl Pe64Image {
             optional,
             sections,
             imports,
+            delay_imports,
         })
     }
 
@@ -355,6 +376,41 @@ impl Pe64Image {
             .get(IMAGE_DIRECTORY_ENTRY_TLS)
             .copied()
             .filter(DataDirectory::is_present)
+    }
+
+    /// Returns the delay-load import directory entry if present.
+    #[must_use]
+    pub fn delay_import_directory(&self) -> Option<DataDirectory> {
+        self.optional
+            .data_directories
+            .get(IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT)
+            .copied()
+            .filter(DataDirectory::is_present)
+    }
+
+    /// Returns `true` when `IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE` is set.
+    #[must_use]
+    pub const fn supports_dynamic_base(&self) -> bool {
+        (self.optional.dll_characteristics & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE) != 0
+    }
+
+    /// Resolves every eager and delay-loaded import DLL name through the API-Set schema.
+    #[must_use]
+    pub fn canonical_import_modules(&self) -> Vec<(String, String, bool)> {
+        let mut out = Vec::new();
+        let resolver = ApiSetResolver::new();
+        for imp in &self.imports {
+            let res = resolver.resolve(&imp.dll_name);
+            out.push((imp.dll_name.clone(), res.canonical_module, false));
+        }
+        for delay in &self.delay_imports {
+            out.push((
+                delay.dll_name.clone(),
+                delay.canonical_dll_name.clone(),
+                true,
+            ));
+        }
+        out
     }
 
     /// Materializes a flat virtual image buffer of `size_of_image` bytes with headers
@@ -470,7 +526,7 @@ pub fn run_m1_loader_pipeline(
     ))
 }
 
-fn rva_to_offset(sections: &[SectionHeader], rva: u32) -> Option<usize> {
+pub(crate) fn rva_to_offset(sections: &[SectionHeader], rva: u32) -> Option<usize> {
     sections.iter().find_map(|s| s.rva_to_file_offset(rva))
 }
 
@@ -551,7 +607,7 @@ fn parse_imports(
     Ok(entries)
 }
 
-fn parse_thunk_table64(
+pub(crate) fn parse_thunk_table64(
     bytes: &[u8],
     sections: &[SectionHeader],
     table_rva: u32,
@@ -1047,5 +1103,210 @@ pub(crate) mod tests {
         assert_eq!(snap.loader.amd_isa_detected_total, 7);
         assert_eq!(snap.loader.amd_isa_rewritten_total, 7);
         assert_eq!(snap.loader.ud_traps_unhandled, 0);
+    }
+
+    #[test]
+    fn loads_realistic_8_section_pe64_with_aslr_apiset_delay_tls_and_pdata() {
+        // 8 realistic PE64 sections: .text, .rdata, .data, .idata, .didat, .pdata, .tls, .reloc
+        const IMAGE_BASE: u64 = 0x0000_0001_4000_0000;
+        const SIZE_OF_IMAGE: u32 = 0x9000;
+        let mut pe = vec![0u8; 0x2400];
+
+        pe[0..2].copy_from_slice(&IMAGE_DOS_SIGNATURE.to_le_bytes());
+        write_u32(&mut pe, DOS_LFANEW_OFFSET, 0x80);
+        write_u32(&mut pe, 0x80, IMAGE_NT_SIGNATURE);
+
+        let coff = 0x84usize;
+        write_u16(&mut pe, coff, IMAGE_FILE_MACHINE_AMD64);
+        write_u16(&mut pe, coff + 2, 8);
+        write_u16(&mut pe, coff + 16, 0x00F0);
+        write_u16(&mut pe, coff + 18, 0x0022);
+
+        let opt = coff + COFF_HEADER_SIZE;
+        write_u16(&mut pe, opt, IMAGE_NT_OPTIONAL_HDR64_MAGIC);
+        write_u32(&mut pe, opt + 16, 0x1000); // AddressOfEntryPoint
+        write_u64(&mut pe, opt + 24, IMAGE_BASE);
+        write_u32(&mut pe, opt + 32, 0x1000);
+        write_u32(&mut pe, opt + 36, 0x200);
+        write_u32(&mut pe, opt + 56, SIZE_OF_IMAGE);
+        write_u32(&mut pe, opt + 60, 0x400);
+        write_u16(&mut pe, opt + 68, 3);
+        write_u16(
+            &mut pe,
+            opt + 70,
+            IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE | IMAGE_DLLCHARACTERISTICS_NX_COMPAT,
+        );
+        write_u32(&mut pe, opt + 108, 16);
+
+        let dd = opt + PE64_OPTIONAL_HEADER_MIN_SIZE;
+        // [1] .idata (0x4000, size 40)
+        write_u32(&mut pe, dd + IMAGE_DIRECTORY_ENTRY_IMPORT * 8, 0x4000);
+        write_u32(&mut pe, dd + IMAGE_DIRECTORY_ENTRY_IMPORT * 8 + 4, 40);
+        // [3] .pdata (0x6000, size 36 -> 3 functions)
+        write_u32(&mut pe, dd + IMAGE_DIRECTORY_ENTRY_EXCEPTION * 8, 0x6000);
+        write_u32(&mut pe, dd + IMAGE_DIRECTORY_ENTRY_EXCEPTION * 8 + 4, 36);
+        // [5] .reloc (0x8000, size 24)
+        write_u32(&mut pe, dd + IMAGE_DIRECTORY_ENTRY_BASERELOC * 8, 0x8000);
+        write_u32(&mut pe, dd + IMAGE_DIRECTORY_ENTRY_BASERELOC * 8 + 4, 24);
+        // [9] .tls (0x7000, size 40)
+        write_u32(&mut pe, dd + IMAGE_DIRECTORY_ENTRY_TLS * 8, 0x7000);
+        write_u32(&mut pe, dd + IMAGE_DIRECTORY_ENTRY_TLS * 8 + 4, 40);
+        // [13] .didat (0x5000, size 64)
+        write_u32(&mut pe, dd + IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT * 8, 0x5000);
+        write_u32(&mut pe, dd + IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT * 8 + 4, 64);
+
+        let specs: [(&str, u32, u32, u32); 8] = [
+            (".text", 0x1000, 0x400, 0x6000_0020),
+            (".rdata", 0x2000, 0x800, 0x4000_0040),
+            (".data", 0x3000, 0xC00, 0xC000_0040),
+            (".idata", 0x4000, 0x1000, 0xC000_0040),
+            (".didat", 0x5000, 0x1400, 0xC000_0040),
+            (".pdata", 0x6000, 0x1800, 0x4000_0040),
+            (".tls", 0x7000, 0x1C00, 0xC000_0040),
+            (".reloc", 0x8000, 0x2000, 0x4200_0040),
+        ];
+        let sec_table = opt + 0x00F0;
+        for (idx, (name, va, raw, chars)) in specs.iter().enumerate() {
+            let s = sec_table + idx * SECTION_HEADER_SIZE;
+            pe[s..s + name.len()].copy_from_slice(name.as_bytes());
+            write_u32(&mut pe, s + 8, 0x400);
+            write_u32(&mut pe, s + 12, *va);
+            write_u32(&mut pe, s + 16, 0x400);
+            write_u32(&mut pe, s + 20, *raw);
+            write_u32(&mut pe, s + 36, *chars);
+        }
+
+        // .text (raw 0x400, VA 0x1000): function 1 (0x1000..0x1020), func 2 (0x1040..0x1060), func 3 (0x1080..0x10A0)
+        pe[0x400..0x404].copy_from_slice(&[0x31, 0xC0, 0xC3, 0x90]); // xor eax,eax; ret; nop
+        pe[0x440] = 0xC3;
+        pe[0x480] = 0xC3;
+
+        // .rdata (raw 0x800, VA 0x2000): UNWIND_INFO at 0x2000 + DIR64 ptr at 0x2020 + HIGHLOW ptr at 0x2040
+        pe[0x800..0x804].copy_from_slice(&[0x01, 0x00, 0x00, 0x00]); // UNWIND_INFO v1 no codes
+        write_u64(&mut pe, 0x820, IMAGE_BASE + 0x3010); // relocated DIR64 pointer to .data
+        write_u32(&mut pe, 0x840, 0x4000_3010); // relocated HIGHLOW low-32 pointer
+
+        // .data (raw 0xC00, VA 0x3000): TLS raw template + index at 0x3040
+        write_u64(&mut pe, 0xC10, 0xCAFE_BABE_1234_5678);
+
+        // .idata (raw 0x1000, VA 0x4000): API-Set import api-ms-win-core-processthreads-l1-1-0.dll
+        write_u32(&mut pe, 0x1000, 0x4040); // OFT
+        write_u32(&mut pe, 0x100C, 0x4060); // Name
+        write_u32(&mut pe, 0x1010, 0x4080); // FT
+        write_u64(&mut pe, 0x1040, 0x40A0); // Hint/Name RVA
+        pe[0x1060..0x1060 + 42].copy_from_slice(b"api-ms-win-core-processthreads-l1-1-0.dll\0");
+        write_u16(&mut pe, 0x10A0, 1);
+        pe[0x10A2..0x10A2 + 21].copy_from_slice(b"GetCurrentProcessId\0\0");
+
+        // .didat (raw 0x1400, VA 0x5000): Delay-load ext-ms-win-ntuser-window-l1-1-0.dll
+        write_u32(&mut pe, 0x1400, 1); // RVA attributes
+        write_u32(&mut pe, 0x1404, 0x5080); // DLL name
+        write_u32(&mut pe, 0x1408, 0x5060); // phmod
+        write_u32(&mut pe, 0x140C, 0x5040); // pIAT
+        write_u32(&mut pe, 0x1410, 0x5050); // pINT
+        write_u64(&mut pe, 0x1440, IMAGE_BASE + 0x1040); // initial helper stub
+        write_u64(&mut pe, 0x1450, 0x50C0); // Hint/Name RVA
+        let delay_dll = b"ext-ms-win-ntuser-window-l1-1-0.dll\0";
+        pe[0x1480..0x1480 + delay_dll.len()].copy_from_slice(delay_dll);
+        write_u16(&mut pe, 0x14C0, 2);
+        pe[0x14C2..0x14C2 + 12].copy_from_slice(b"MessageBoxW\0");
+
+        // .pdata (raw 0x1800, VA 0x6000): 3 sorted RUNTIME_FUNCTION records
+        for (i, (b, e)) in [(0x1000u32, 0x1020u32), (0x1040, 0x1060), (0x1080, 0x10A0)]
+            .iter()
+            .enumerate()
+        {
+            let p = 0x1800 + i * 12;
+            write_u32(&mut pe, p, *b);
+            write_u32(&mut pe, p + 4, *e);
+            write_u32(&mut pe, p + 8, 0x2000);
+        }
+
+        // .tls (raw 0x1C00, VA 0x7000): IMAGE_TLS_DIRECTORY64 + callback VA list
+        write_u64(&mut pe, 0x1C00, IMAGE_BASE + 0x3000); // StartAddressOfRawData
+        write_u64(&mut pe, 0x1C08, IMAGE_BASE + 0x3020); // EndAddressOfRawData (32B)
+        write_u64(&mut pe, 0x1C10, IMAGE_BASE + 0x3040); // AddressOfIndex
+        write_u64(&mut pe, 0x1C18, IMAGE_BASE + 0x7060); // AddressOfCallBacks
+        write_u32(&mut pe, 0x1C20, 16); // SizeOfZeroFill
+        write_u64(&mut pe, 0x1C60, IMAGE_BASE + 0x1040); // callback #1 VA
+        write_u64(&mut pe, 0x1C68, 0);
+
+        // .reloc (raw 0x2000, VA 0x8000): Page 0x2000 (DIR64 @ 0x20, HIGHLOW @ 0x40), Page 0x7000 (DIR64 @ 0x60)
+        write_u32(&mut pe, 0x2000, 0x2000);
+        write_u32(&mut pe, 0x2004, 12);
+        write_u16(&mut pe, 0x2008, (10u16 << 12) | 0x0020);
+        write_u16(&mut pe, 0x200A, (3u16 << 12) | 0x0040);
+        write_u32(&mut pe, 0x200C, 0x7000);
+        write_u32(&mut pe, 0x2010, 12);
+        write_u16(&mut pe, 0x2014, (10u16 << 12) | 0x0060);
+        write_u16(&mut pe, 0x2016, 0); // ABSOLUTE padding
+
+        let parsed = Pe64Image::parse(&pe).expect("8-section PE64 should parse");
+        assert_eq!(parsed.sections.len(), 8);
+        assert!(parsed.supports_dynamic_base());
+
+        let canonical = parsed.canonical_import_modules();
+        assert_eq!(canonical.len(), 2);
+        assert_eq!(canonical[0].1, "kernel32.dll");
+        assert!(!canonical[0].2);
+        assert_eq!(canonical[1].1, "user32.dll");
+        assert!(canonical[1].2);
+
+        // Map at randomized ASLR base != ImageBase
+        let aslr_base = choose_aslr_base(IMAGE_BASE, 0xDEAD_BEEF_CAFE_BABEu64);
+        assert_ne!(aslr_base, IMAGE_BASE);
+        let delta = aslr_base.wrapping_sub(IMAGE_BASE);
+
+        let mut mapped = parsed.map_image_buffer(&pe, None).expect("map 8 sections");
+        let reloc_tbl = parse_base_relocations(&pe, &parsed).expect("parse relocs");
+        let reloc_rep =
+            apply_base_relocations(&mut mapped, &reloc_tbl, IMAGE_BASE, aslr_base, None)
+                .expect("apply relocs");
+        assert_eq!(reloc_rep.dir64_count, 2);
+        assert_eq!(reloc_rep.highlow_count, 1);
+        assert_eq!(reloc_rep.absolute_count, 1);
+
+        let relocated_qword = u64::from_le_bytes(mapped[0x2020..0x2028].try_into().unwrap());
+        assert_eq!(relocated_qword, (IMAGE_BASE + 0x3010).wrapping_add(delta));
+        let relocated_cb = u64::from_le_bytes(mapped[0x7060..0x7068].try_into().unwrap());
+        assert_eq!(relocated_cb, (IMAGE_BASE + 0x1040).wrapping_add(delta));
+
+        // Verify TLS plan extracts callback RVA cleanly
+        let tls = parse_static_tls(&pe, &parsed, None)
+            .expect("parse TLS")
+            .expect("TLS present");
+        assert_eq!(tls.callback_rvas, vec![0x1040]);
+        assert_eq!(tls.template_data.len(), 32);
+
+        // Verify .pdata binary search + UNWIND_INFO parsing
+        let funcs = parse_runtime_functions(&pe, &parsed).expect("parse .pdata");
+        assert_eq!(funcs.len(), 3);
+        assert_eq!(lookup_runtime_function(&funcs, 0x1055), Some(funcs[1]));
+        assert_eq!(lookup_runtime_function(&funcs, 0x1060), None);
+        let unwind = parse_unwind_info(&mapped, funcs[1].unwind_info_rva as usize).unwrap();
+        assert_eq!(unwind.version, 1);
+
+        // Verify lazy delay-import IAT patching at .didat slot 0x5040
+        let delay_res =
+            resolve_delay_import(&mut mapped, &parsed.delay_imports, 0x5040, |dll, sym| {
+                if dll == "user32.dll" {
+                    if let ImportSymbol::ByName { name, .. } = sym {
+                        if name == "MessageBoxW" {
+                            return Some((0x7FFE_1000_0000, 0x7FFE_1000_ABCD));
+                        }
+                    }
+                }
+                None
+            })
+            .expect("lazy delay import resolves");
+        assert_eq!(delay_res.resolved_address, 0x7FFE_1000_ABCD);
+        assert_eq!(
+            u64::from_le_bytes(mapped[0x5040..0x5048].try_into().unwrap()),
+            0x7FFE_1000_ABCD
+        );
+        assert_eq!(
+            u64::from_le_bytes(mapped[0x5060..0x5068].try_into().unwrap()),
+            0x7FFE_1000_0000
+        );
     }
 }
