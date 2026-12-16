@@ -11,7 +11,7 @@ use al_rhi::{
     enumerate_d3d12_adapters, enumerate_vulkan_adapters, enumerate_vulkan_instance_extensions,
     execute_m5_pm4_live, execute_m5_pso_blend_matrix, execute_m5_render_graph,
     execute_m6_async_shader_pool, execute_m6_csm_indirect, execute_m6_gpu_cull_hiz,
-    execute_m6_hdr_drs, execute_m6_mrt_deferred, execute_m6_skinning_particles,
+    execute_m6_hdr_drs, execute_m6_mrt_deferred, execute_m6_skinning_particles, execute_m6_taa_ibl,
     execute_m6_tiled_ssao, execute_m6_wave_ballot, execute_rdna2_3d_graphics,
     execute_rdna2_4k_rtoff, execute_rdna2_4k_rton, execute_rdna2_compute_alu,
     execute_rdna2_compute_loop, execute_rdna2_expanded_tex_branch, execute_rdna2_pkrtz,
@@ -72,6 +72,7 @@ enum ProbeMode {
     M6GpuCullHiz,
     M6TiledSsao,
     M6SkinningParticles,
+    M6TaaIbl,
     Wsi,
     M4ValuParity,
     M4PkrtzParity,
@@ -101,6 +102,7 @@ fn default_trace_path(mode: ProbeMode) -> PathBuf {
         ProbeMode::M6GpuCullHiz => "progress/traces/m6-gpu-cull-hiz-hardware.json",
         ProbeMode::M6TiledSsao => "progress/traces/m6-tiled-ssao-hardware.json",
         ProbeMode::M6SkinningParticles => "progress/traces/m6-skinning-particles-hardware.json",
+        ProbeMode::M6TaaIbl => "progress/traces/m6-taa-ibl-hardware.json",
         ProbeMode::M4ValuParity => "progress/traces/m4-valu-parity-hardware.json",
         ProbeMode::M4PkrtzParity => "progress/traces/m4-pkrtz-parity-hardware.json",
         ProbeMode::Wsi => "progress/traces/wsi-probe.json",
@@ -242,6 +244,10 @@ fn main() -> ExitCode {
                 mode = ProbeMode::M6SkinningParticles;
                 i += 1;
             }
+            "--m6-taa-ibl" => {
+                mode = ProbeMode::M6TaaIbl;
+                i += 1;
+            }
             "--wsi-probe" => {
                 mode = ProbeMode::Wsi;
                 i += 1;
@@ -286,7 +292,7 @@ fn main() -> ExitCode {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: al-gpu-probe [--m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m4-valu-parity | --m5-soak | --m5-30min-soak | --m5-render-graph | --m5-pso-matrix | --m5-pm4-live | --m6-mrt-deferred | --m6-async-endurance | --m6-async-shader-pool | --m6-hdr-drs | --m6-wave-ballot | --m6-csm-indirect | --m6-gpu-cull-hiz | --m6-tiled-ssao | --m6-skinning-particles | --wsi-probe] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]"
+                    "Usage: al-gpu-probe [--m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m4-valu-parity | --m5-soak | --m5-30min-soak | --m5-render-graph | --m5-pso-matrix | --m5-pm4-live | --m6-mrt-deferred | --m6-async-endurance | --m6-async-shader-pool | --m6-hdr-drs | --m6-wave-ballot | --m6-csm-indirect | --m6-gpu-cull-hiz | --m6-tiled-ssao | --m6-skinning-particles | --m6-taa-ibl | --wsi-probe] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -354,6 +360,9 @@ fn main() -> ExitCode {
         }
         ProbeMode::M6SkinningParticles => {
             return run_m6_skinning_particles_probe(out_path, capture_dir);
+        }
+        ProbeMode::M6TaaIbl => {
+            return run_m6_taa_ibl_probe(out_path, capture_dir);
         }
         ProbeMode::Wsi => return run_wsi_probe(out_path),
         ProbeMode::M4ValuParity => return run_m4_valu_parity_probe(out_path),
@@ -9824,6 +9833,357 @@ fn run_m6_skinning_particles_probe(out_path: PathBuf, capture_dir: Option<PathBu
     }
     println!(
         "[trace] wrote M6 Skinning + Particles hardware telemetry to {} ({} B, rows_lost={})",
+        out_path.display(),
+        full_json.len(),
+        snap.rows_lost
+    );
+    ExitCode::SUCCESS
+}
+
+fn run_m6_taa_ibl_probe(out_path: PathBuf, capture_dir: Option<PathBuf>) -> ExitCode {
+    let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+        "m6-taa-ibl-hardware",
+        "AnotherLayer",
+        "m6-taa-ibl",
+        HostCpuFeatures {
+            sse4_2: true,
+            avx: true,
+            avx2: true,
+            xsave: true,
+            sse4a_supported: false,
+            clzero_supported: false,
+        },
+        false,
+        RunKind::LiveHardware,
+    ));
+
+    let mut vk_dev = match VulkanDevice::new_best_hardware(Some(&recorder)) {
+        Ok(dev) => dev,
+        Err(err) => {
+            eprintln!("VulkanDevice bring-up failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if !vk_dev.capabilities().supports_baseline_bindless() {
+        eprintln!("Vulkan device does not meet baseline bindless/sync capabilities");
+        return ExitCode::FAILURE;
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    let d3d_dev = D3D12Device::new_best_hardware(Some(&recorder)).ok();
+    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+    let d3d_dev: Option<D3D12Device> = None;
+
+    let vk_budget = match vk_dev.query_memory_budget() {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("VK_EXT_memory_budget query failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut alloc = GpuResourceAllocator::new(AllocatorConfig::default());
+    let mut ctrl = AdaptiveVramController::new(AdaptiveBudgetConfig::default())
+        .expect("default adaptive config valid");
+    let _ = alloc.update_adaptive_budget(&mut ctrl, &vk_budget, Some(&recorder));
+
+    let report = match execute_m6_taa_ibl(&mut vk_dev, &mut alloc, Some(&recorder)) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("M6 TAA + IBL execution failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    println!(
+        "[m6-taa-ibl] `{}` {}x{} | frames={} cube={}x{} ({} mips) tris={} | ssim_vs_4xssaa={:.6} (aliased={:.6} diff_px={} max_ch={}) | edge_var: {:.2} -> {:.2} (-{:.2}%) | mv_px={} max_mv={:.2} wake_ghosts={} (wake_max_ch={}) | sky_luma={:.3} spec_luma={:.3} nan_inf={} inv={} | gpu_us={} wall_us={}",
+        vk_dev.adapter_info().device_name,
+        report.width,
+        report.height,
+        report.frames_accumulated,
+        report.cubemap_size,
+        report.cubemap_size,
+        report.cubemap_mip_levels,
+        report.triangle_count,
+        report.ssim_vs_4xssaa,
+        report.ssim_aliased_vs_4xssaa,
+        report.diff_pixels_vs_4xssaa,
+        report.max_channel_diff_vs_4xssaa,
+        report.aliased_edge_variance,
+        report.taa_edge_variance,
+        report.edge_aliasing_reduction_pct,
+        report.motion_pixels_nonzero,
+        report.max_motion_px,
+        report.wake_ghost_pixels,
+        report.wake_max_channel_diff,
+        report.ibl_skybox_luma_mean,
+        report.ibl_specular_luma_mean,
+        report.nan_inf_pixels,
+        report.depth_occlusion_inversions,
+        report.gpu_us,
+        report.total_wall_time_us,
+    );
+
+    if report.frames_accumulated != 16
+        || report.cubemap_size < 64
+        || report.cubemap_mip_levels < 5
+        || report.ssim_vs_4xssaa < 0.995
+        || report.edge_aliasing_reduction_pct <= 5.0
+        || report.motion_pixels_nonzero == 0
+        || report.wake_ghost_pixels != 0
+        || report.nan_inf_pixels != 0
+        || report.depth_occlusion_inversions != 0
+    {
+        eprintln!(
+            "FAIL: M6 TAA + IBL gates failed (ssim={:.6}, edge_red={:.2}%, mv_px={}, wake_ghosts={}, nan_inf={}, inv={})",
+            report.ssim_vs_4xssaa,
+            report.edge_aliasing_reduction_pct,
+            report.motion_pixels_nonzero,
+            report.wake_ghost_pixels,
+            report.nan_inf_pixels,
+            report.depth_occlusion_inversions,
+        );
+        return ExitCode::FAILURE;
+    }
+
+    if let Some(dir) = &capture_dir {
+        if let Err(err) = fs::create_dir_all(dir) {
+            eprintln!("Failed to create capture dir {}: {err}", dir.display());
+            return ExitCode::FAILURE;
+        }
+        let png_bytes = encode_png_rgba8(&report.framebuffer_rgba8, report.width, report.height);
+        let png_path = dir.join("m6_taa_ibl_rtx4060ti.png");
+        if let Err(err) = fs::write(&png_path, &png_bytes) {
+            eprintln!("Failed to write {}: {err}", png_path.display());
+            return ExitCode::FAILURE;
+        }
+        println!(
+            "[capture] wrote 1280x720 M6 TAA + IBL PNG: {} ({} B)",
+            png_path.display(),
+            png_bytes.len()
+        );
+    }
+
+    let snap = recorder.snapshot(48);
+    assert!(
+        snap.is_lossless(),
+        "FlightRecorder must have rows_lost == 0"
+    );
+
+    let base_json = snap.to_summary_json();
+    let without_brace = base_json
+        .trim_end()
+        .strip_suffix('}')
+        .expect("TelemetrySnapshot ends with brace")
+        .trim_end();
+
+    let vk_info = vk_dev.adapter_info();
+    let vk_budget_bytes = vk_dev
+        .query_memory_budget()
+        .map(|b| b.budget_bytes)
+        .unwrap_or(0);
+
+    let mut full_json = String::with_capacity(base_json.len() + 6144);
+    full_json.push_str(without_brace);
+    full_json.push_str(",\n");
+    full_json.push_str("  \"m6_taa_ibl\": {\n");
+    let _ = writeln!(full_json, "    \"width\": {},", report.width);
+    let _ = writeln!(full_json, "    \"height\": {},", report.height);
+    let _ = writeln!(
+        full_json,
+        "    \"frames_accumulated\": {},",
+        report.frames_accumulated
+    );
+    let _ = writeln!(full_json, "    \"cubemap_size\": {},", report.cubemap_size);
+    let _ = writeln!(
+        full_json,
+        "    \"cubemap_mip_levels\": {},",
+        report.cubemap_mip_levels
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"triangle_count\": {},",
+        report.triangle_count
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"ssim_vs_4xssaa\": {:.6},",
+        report.ssim_vs_4xssaa
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"ssim_aliased_vs_4xssaa\": {:.6},",
+        report.ssim_aliased_vs_4xssaa
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"diff_pixels_vs_4xssaa\": {},",
+        report.diff_pixels_vs_4xssaa
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"max_channel_diff_vs_4xssaa\": {},",
+        report.max_channel_diff_vs_4xssaa
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"aliased_edge_variance\": {:.4},",
+        report.aliased_edge_variance
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"taa_edge_variance\": {:.4},",
+        report.taa_edge_variance
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"edge_aliasing_reduction_pct\": {:.4},",
+        report.edge_aliasing_reduction_pct
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"motion_pixels_nonzero\": {},",
+        report.motion_pixels_nonzero
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"max_motion_px\": {:.4},",
+        report.max_motion_px
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"wake_ghost_pixels\": {},",
+        report.wake_ghost_pixels
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"wake_max_channel_diff\": {},",
+        report.wake_max_channel_diff
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"ibl_skybox_luma_mean\": {:.4},",
+        report.ibl_skybox_luma_mean
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"ibl_specular_luma_mean\": {:.4},",
+        report.ibl_specular_luma_mean
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"nan_inf_pixels\": {},",
+        report.nan_inf_pixels
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"depth_occlusion_inversions\": {},",
+        report.depth_occlusion_inversions
+    );
+    let _ = writeln!(full_json, "    \"pass_count\": {},", report.pass_count);
+    let _ = writeln!(full_json, "    \"raw_barriers\": {},", report.raw_barriers);
+    let _ = writeln!(
+        full_json,
+        "    \"emitted_barriers\": {},",
+        report.emitted_barriers
+    );
+    let _ = writeln!(full_json, "    \"gpu_us\": {},", report.gpu_us);
+    let _ = writeln!(
+        full_json,
+        "    \"total_wall_time_us\": {},",
+        report.total_wall_time_us
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"fb_fnv1a_64\": \"{}\",",
+        report.fnv1a_64_hex
+    );
+    let _ = writeln!(full_json, "    \"fb_sha256\": \"{}\",", report.sha256_hex);
+    let _ = writeln!(
+        full_json,
+        "    \"ssaa4x_sha256\": \"{}\"",
+        report.ssaa4x_sha256_hex
+    );
+    full_json.push_str("  },\n");
+    full_json.push_str("  \"hardware_probe\": {\n");
+    full_json.push_str("    \"vulkan\": {\n");
+    let _ = writeln!(
+        full_json,
+        "      \"device_name\": \"{}\",",
+        escape_json(&vk_info.device_name)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"vendor_id\": \"0x{:04x}\",",
+        vk_info.vendor_id
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"device_id\": \"0x{:04x}\",",
+        vk_info.device_id
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"api_version\": \"{}\",",
+        vk_info.api_version_string()
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"luid_hex\": \"{}\",",
+        format_luid_hex(&vk_info.adapter_luid)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"memory_budget_bytes\": {}",
+        vk_budget_bytes
+    );
+    full_json.push_str("    },\n");
+    if let Some(d3d_dev) = d3d_dev.as_ref() {
+        let d3d_info = d3d_dev.adapter_info();
+        let d3d_caps = d3d_dev.capabilities().d3d12.expect("d3d12 caps");
+        let (d3d_budget_b, d3d_usage_b, _, _) =
+            d3d_dev.query_video_memory_details().unwrap_or((0, 0, 0, 0));
+        full_json.push_str("    \"d3d12\": {\n");
+        let _ = writeln!(
+            full_json,
+            "      \"device_name\": \"{}\",",
+            escape_json(&d3d_info.description)
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"luid_hex\": \"{}\",",
+            format_luid_hex(&d3d_dev.capabilities().adapter_luid)
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"shader_model\": \"{}.{}\",",
+            d3d_caps.shader_model_major, d3d_caps.shader_model_minor
+        );
+        let _ = writeln!(full_json, "      \"dxr_tier\": {},", d3d_caps.dxr_tier);
+        let _ = writeln!(
+            full_json,
+            "      \"memory_budget_bytes\": {},",
+            d3d_budget_b
+        );
+        let _ = writeln!(full_json, "      \"memory_used_bytes\": {}", d3d_usage_b);
+        full_json.push_str("    }\n");
+    } else {
+        full_json.push_str("    \"d3d12\": {\"status\": \"skipped_vulkan_only\"}\n");
+    }
+    full_json.push_str("  }\n");
+    full_json.push_str("}\n");
+
+    if let Some(parent) = out_path.parent() {
+        if let Err(err) = fs::create_dir_all(parent) {
+            eprintln!("Failed to create trace directory: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Err(err) = fs::write(&out_path, &full_json) {
+        eprintln!("Failed to write {}: {err}", out_path.display());
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "[trace] wrote M6 TAA + IBL hardware telemetry to {} ({} B, rows_lost={})",
         out_path.display(),
         full_json.len(),
         snap.rows_lost

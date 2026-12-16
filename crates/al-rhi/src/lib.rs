@@ -23,6 +23,7 @@ pub mod render_graph;
 pub mod root_spill;
 pub mod skinning_particles;
 pub mod swapchain;
+pub mod taa_ibl;
 pub mod tiled_ssao;
 pub mod vulkan;
 pub mod vulkan_3d;
@@ -159,6 +160,14 @@ pub use skinning_particles::{
 pub use swapchain::{
     probe_display_capabilities, DisplayProbeReport, PresentMode, SwapchainBackbufferView,
     SwapchainBridge, SwapchainCapabilities, SwapchainColorFormat, SwapchainConfig, SwapchainState,
+};
+pub use taa_ibl::{
+    build_m6_taa_geom_frag_spv, build_m6_taa_geom_vert_spv, build_m6_taa_ibl_scene,
+    build_m6_taa_resolve_comp_spv, build_m6_taa_skybox_frag_spv, build_m6_taa_skybox_vert_spv,
+    build_procedural_ibl_cubemap_rgba16f, evaluate_procedural_sunset_sky, execute_m6_taa_ibl,
+    halton_jitter_px, halton_sequence, M6TaaIblRunResult, TaaIblSceneData, TaaResolveUniforms,
+    TaaSceneUniforms, VertexTaa3d, M6_IBL_CUBE_MIPS, M6_IBL_CUBE_SIZE, M6_TAA_FRAME_COUNT,
+    M6_TAA_HEIGHT, M6_TAA_WIDTH,
 };
 pub use tiled_ssao::{
     build_m6_ssao_bilateral_blur_comp_spv, build_m6_ssao_raw_comp_spv,

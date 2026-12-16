@@ -25,6 +25,15 @@
 
   const RTX4060TI_RUNS = [
     {
+      id: "m6_taa_ibl",
+      label: "M6 16-Frame Halton TAA + Cubemap IBL Reflections",
+      quickLabel: "M6 TAA + IBL",
+      quick: true,
+      stage: "Stage 7 (M6)",
+      path: "traces/m6-taa-ibl-hardware.json",
+      desc: "16 Halton-jittered 1280x720 Vulkan 1.4 frames combining a procedural sunset skybox dome, 5-mip 64x64 RGBA16F IBL cubemap reflections, per-pixel RG16F motion vectors, and 3x3 YCoCg variance-clamped compute TAA resolve (SSIM 0.995364 vs 4xSSAA, -38.12% edge aliasing variance, 0 wake ghosts, 0 NaN/Inf).",
+    },
+    {
       id: "m6_wave_ballot",
       label: "M6 RDNA2 Subgroup Ballot & Wave Reductions",
       quickLabel: "M6 Wave Ballot",
@@ -818,7 +827,15 @@
     statsWrap.innerHTML = "";
 
     let stats = [];
-    if (run.id === "m6_skinning_particles" && data.m6_skinning_particles) {
+    if (run.id === "m6_taa_ibl" && data.m6_taa_ibl) {
+      const taa = data.m6_taa_ibl;
+      stats = [
+        ["SSIM vs 4xSSAA", `${taa.ssim_vs_4xssaa.toFixed(6)} (aliased ${taa.ssim_aliased_vs_4xssaa.toFixed(6)})`, "is-emerald"],
+        ["Edge Aliasing Reduction", `-${taa.edge_aliasing_reduction_pct.toFixed(2)}% (${taa.aliased_edge_variance.toFixed(0)} -> ${taa.taa_edge_variance.toFixed(0)})`, "is-blue"],
+        ["Motion Vectors & Wake", `${taa.motion_pixels_nonzero.toLocaleString()} px (max ${taa.max_motion_px.toFixed(2)} px) · ${taa.wake_ghost_pixels} ghosts`, "is-amber"],
+        ["IBL & GPU Integrity", `${taa.cubemap_size}x${taa.cubemap_size}x6 (${taa.cubemap_mip_levels} mips) · ${taa.gpu_us} µs · ${taa.nan_inf_pixels} NaN`, "is-violet"],
+      ];
+    } else if (run.id === "m6_skinning_particles" && data.m6_skinning_particles) {
       const sp = data.m6_skinning_particles;
       stats = [
         ["16-Bone Compute Skinning", `${sp.vertex_count.toLocaleString()} verts · ${sp.frames_simulated} frames · pos err ${sp.max_pos_error.toExponential(2)}`, "is-blue"],
@@ -953,6 +970,28 @@
   }
 
   function buildRtx4060TiBreakdown(run, data) {
+    if (run.id === "m6_taa_ibl" && data.m6_taa_ibl) {
+      const taa = data.m6_taa_ibl;
+      return {
+        title: "M6 16-Frame Halton TAA & 5-Mip Cubemap IBL Reflections",
+        subtitle: `${taa.width}x${taa.height} · ${taa.frames_accumulated} Halton frames · ${taa.cubemap_size}x${taa.cubemap_size} RGBA16F cubemap (${taa.cubemap_mip_levels} mips) · ${taa.triangle_count} tris`,
+        bars: [
+          { label: "4xSSAA Reference Parity", pct: taa.ssim_vs_4xssaa * 100, valueText: `SSIM ${taa.ssim_vs_4xssaa.toFixed(6)} (vs aliased ${taa.ssim_aliased_vs_4xssaa.toFixed(6)})`, tone: "var(--chart-workload)" },
+          { label: "Edge Aliasing Variance Drop", pct: Math.min(100, taa.edge_aliasing_reduction_pct), valueText: `-${taa.edge_aliasing_reduction_pct.toFixed(2)}% (${taa.aliased_edge_variance.toFixed(2)} -> ${taa.taa_edge_variance.toFixed(2)})`, tone: "var(--chart-used)" },
+          { label: "RG16F Reprojection & Zero Wake Ghosting", pct: 100, valueText: `${taa.motion_pixels_nonzero.toLocaleString()} moving px (max ${taa.max_motion_px.toFixed(2)} px) · ${taa.wake_ghost_pixels} wake ghosts (max diff ${taa.wake_max_channel_diff})`, tone: "var(--chart-clamp)" },
+          { label: "Cubemap IBL & Numerical Safety", pct: 100, valueText: `sky ${taa.ibl_skybox_luma_mean.toFixed(3)} · spec ${taa.ibl_specular_luma_mean.toFixed(3)} · ${taa.gpu_us} µs GPU · ${taa.nan_inf_pixels} NaN/Inf`, tone: "var(--chart-ext)" },
+        ],
+        footer: `Barriers: ${taa.emitted_barriers}/${taa.raw_barriers} across ${taa.pass_count} Vulkan 1.4 passes · Depth inversions: ${taa.depth_occlusion_inversions} · FNV-1a: ${taa.fb_fnv1a_64}`,
+        readout: [
+          ["Frames & Resolution", `${taa.frames_accumulated} Halton (${taa.width}x${taa.height})`, null],
+          ["TAA vs 4xSSAA", `SSIM ${taa.ssim_vs_4xssaa.toFixed(6)}`, "pill-pass"],
+          ["Edge Variance Drop", `-${taa.edge_aliasing_reduction_pct.toFixed(2)}%`, "pill-pass"],
+          ["Disoccluded Wake", `${taa.wake_ghost_pixels} ghosts (max ch ${taa.wake_max_channel_diff})`, "pill-pass"],
+          ["IBL Cubemap (5 Mips)", `${taa.cubemap_size}x${taa.cubemap_size}x6 · spec ${taa.ibl_specular_luma_mean.toFixed(3)}`, "pill-pass"],
+          ["GPU Execution", `${taa.gpu_us} µs · 0 NaN/Inf · 0 inv`, "pill-pass"],
+        ],
+      };
+    }
     if (run.id === "m6_skinning_particles" && data.m6_skinning_particles) {
       const sp = data.m6_skinning_particles;
       const livePct = (sp.live_particles_drawn / Math.max(1, sp.particle_count)) * 100;
@@ -2489,6 +2528,7 @@
       : (STATE.flightM1?.hle || flight.hle || {});
     const checksums = flight.hle?.visual_hash_checksums || [];
 
+    const m6TaaIbl = flight.m6_taa_ibl || null;
     const m6HdrDrs = flight.m6_hdr_drs || null;
     const m6ShaderPool = flight.m6_async_shader_pool || null;
     const m6Async = flight.m6_async_endurance || null;
@@ -2530,7 +2570,9 @@
       ? `Tested live with ${formatPlainBytesGbMb(mem.vram_budget_bytes)} video memory, ${m3s.async_upload_ops} async uploads, and ${m3s.reuse_pool_evictions} automatic pool evictions.`
       : `Using ${formatPlainBytesGbMb(mem.vram_usage_bytes)} of ${formatPlainBytesGbMb(mem.vram_budget_bytes || 7529824256)} video memory with ${formatPlainBytesGbMb(mem.vram_headroom_bytes || 0)} free headroom.`;
 
-    const gfxBadge = m6HdrDrs
+    const gfxBadge = m6TaaIbl
+      ? `TAA+IBL · SSIM ${m6TaaIbl.ssim_vs_4xssaa.toFixed(6)}`
+      : m6HdrDrs
       ? `DRS 0 Reallocs · SSIM ${m6HdrDrs.ssim_final_100.toFixed(6)}`
       : m6ShaderPool
       ? `${m6ShaderPool.warm_speedup_x.toFixed(2)}x ALSC · SSIM ${m6ShaderPool.ssim.toFixed(6)}`
@@ -2554,7 +2596,9 @@
       ? "Pixel-Verified"
       : "Verified";
 
-    const gfxSummary = m6HdrDrs
+    const gfxSummary = m6TaaIbl
+      ? `16-frame Halton TAA + 5-mip 64x64 RGBA16F Cubemap IBL rendered ${m6TaaIbl.width}x${m6TaaIbl.height} with -${m6TaaIbl.edge_aliasing_reduction_pct.toFixed(2)}% edge aliasing variance, SSIM ${m6TaaIbl.ssim_vs_4xssaa.toFixed(6)} vs 4xSSAA, ${m6TaaIbl.wake_ghost_pixels} wake ghosts, and ${m6TaaIbl.gpu_us} µs GPU time.`
+      : m6HdrDrs
       ? `4-pass RGBA16F HDR + 2-pass Bloom + ACES Filmic chain rendered ${m6HdrDrs.frames_rendered} frames stepping 100% -> 50% -> 100% with 0 image reallocations (peak luma ${m6HdrDrs.peak_hdr_luminance.toFixed(3)}, ${m6HdrDrs.bloom_halo_contrast_ratio.toFixed(1)}x bloom halo, p50=${m6HdrDrs.frame_p50_us} µs).`
       : m6ShaderPool
       ? `4-thread AsyncShaderCompilerPool compiled ${m6ShaderPool.distinct_shaders} RDNA2 shaders (${m6ShaderPool.dedup_hits} dedup hits) + pre-warmed ${m6ShaderPool.graphics_psos_promoted + m6ShaderPool.compute_psos_promoted} Vulkan PSOs off the draw thread across ${m6ShaderPool.frames_rendered} frames (p50=${m6ShaderPool.frame_p50_us} µs, p99=${m6ShaderPool.frame_p99_us} µs, 0 stalls).`
@@ -2602,7 +2646,7 @@
         summary: gfxSummary,
         metrics: [
           ["PSO Compiles", `${rhi.pso_shader_compiles || 0} · Hits: ${rhi.pso_cache_hits || 0}`],
-          ["GPU Timing", m6ShaderPool ? `p50 ${m6ShaderPool.frame_p50_us} µs` : m6Async ? `p50 ${m6Async.frame_p50_us} µs` : formatDurationLabel((rhi.p50_ms || 0) * 1000)],
+          ["GPU Timing", m6TaaIbl ? `${m6TaaIbl.gpu_us} µs total` : m6ShaderPool ? `p50 ${m6ShaderPool.frame_p50_us} µs` : m6Async ? `p50 ${m6Async.frame_p50_us} µs` : formatDurationLabel((rhi.p50_ms || 0) * 1000)],
         ],
       },
       {
@@ -2800,7 +2844,7 @@
       card.appendChild(top);
 
       const summaryText = rig.id === "rig1-nvidia"
-        ? "12 live JSON traces (M6 120s Async, M6 Boot, M5 Soak, 4K RT)"
+        ? "Live RTX 4060 Ti telemetry across Stages M0-M6 (TAA+IBL, HDR+DRS, Async, Boot, 4K RT)"
         : comm
         ? comm.summaryLine
         : "Upcoming multi-vendor target — submit hardware results on GitHub";

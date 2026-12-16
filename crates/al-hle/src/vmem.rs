@@ -39,6 +39,7 @@ pub const PAGE_EXECUTE: u32 = 0x10;
 pub const PAGE_EXECUTE_READ: u32 = 0x20;
 pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 pub const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
+pub const PAGE_GUARD: u32 = 0x100;
 
 /// Win32 heap flags.
 pub const HEAP_NO_SERIALIZE: u32 = 0x0000_0001;
@@ -69,28 +70,50 @@ pub enum PageProtection {
 }
 
 impl PageProtection {
+    /// Converts a Win32 `PAGE_*` protection constant into a `W^X`-validated `PageProtection`
+    /// plus whether `PAGE_GUARD` (`0x100`) is set.
+    /// Rejects `PAGE_EXECUTE_READWRITE` (`0x40`), `PAGE_EXECUTE_WRITECOPY` (`0x80`),
+    /// and `PAGE_NOACCESS | PAGE_GUARD`.
+    pub fn from_win32_with_guard(protect: u32) -> Result<(Self, bool), AlError> {
+        let base = protect & 0xFF;
+        let has_guard = (protect & PAGE_GUARD) != 0;
+        let prot = match base {
+            PAGE_NOACCESS => {
+                if has_guard {
+                    return Err(AlError::invalid_input(
+                        "hle::vmem",
+                        "PAGE_GUARD cannot be combined with PAGE_NOACCESS",
+                    ));
+                }
+                Self::NoAccess
+            }
+            PAGE_READONLY => Self::ReadOnly,
+            PAGE_READWRITE | PAGE_WRITECOPY => Self::ReadWrite,
+            PAGE_EXECUTE => Self::Execute,
+            PAGE_EXECUTE_READ => Self::ExecuteRead,
+            PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY => {
+                return Err(AlError::new(
+                    ErrorKind::PolicyViolation,
+                    "hle::vmem",
+                    format!(
+                        "W^X policy violation: writable+executable protection 0x{protect:x} is forbidden"
+                    ),
+                ))
+            }
+            other => {
+                return Err(AlError::invalid_input(
+                    "hle::vmem",
+                    format!("unsupported page protection 0x{other:x}"),
+                ))
+            }
+        };
+        Ok((prot, has_guard))
+    }
+
     /// Converts a Win32 `PAGE_*` protection constant into a `W^X`-validated `PageProtection`.
     /// Rejects `PAGE_EXECUTE_READWRITE` (`0x40`) and `PAGE_EXECUTE_WRITECOPY` (`0x80`).
     pub fn from_win32(protect: u32) -> Result<Self, AlError> {
-        let base = protect & 0xFF;
-        match base {
-            PAGE_NOACCESS => Ok(Self::NoAccess),
-            PAGE_READONLY => Ok(Self::ReadOnly),
-            PAGE_READWRITE | PAGE_WRITECOPY => Ok(Self::ReadWrite),
-            PAGE_EXECUTE => Ok(Self::Execute),
-            PAGE_EXECUTE_READ => Ok(Self::ExecuteRead),
-            PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY => Err(AlError::new(
-                ErrorKind::PolicyViolation,
-                "hle::vmem",
-                format!(
-                    "W^X policy violation: writable+executable protection 0x{protect:x} is forbidden"
-                ),
-            )),
-            other => Err(AlError::invalid_input(
-                "hle::vmem",
-                format!("unsupported page protection 0x{other:x}"),
-            )),
-        }
+        Self::from_win32_with_guard(protect).map(|(prot, _)| prot)
     }
 
     /// Converts back to the canonical Win32 `PAGE_*` constant.
@@ -150,10 +173,88 @@ pub struct VmemStats {
     pub overlapping_regions_found: usize,
 }
 
+/// Hardware-style guest memory fault emitted on guard-page touch or protection violation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestMemoryFault {
+    /// One-shot `PAGE_GUARD` trigger (`STATUS_GUARD_PAGE_VIOLATION` = `0x8000_0001`).
+    GuardPage { fault_va: u64, is_write: bool },
+    /// Access violation (`STATUS_ACCESS_VIOLATION` = `0xC000_0005`).
+    AccessViolation { fault_va: u64, is_write: bool },
+    /// Unmapped or out-of-bounds guest address.
+    InvalidAddress { fault_va: u64, is_write: bool },
+}
+
+impl GuestMemoryFault {
+    /// Win32/NT exception code corresponding to this memory fault.
+    #[must_use]
+    pub const fn exception_code(self) -> u32 {
+        match self {
+            Self::GuardPage { .. } => 0x8000_0001,
+            Self::AccessViolation { .. } | Self::InvalidAddress { .. } => 0xC000_0005,
+        }
+    }
+
+    /// Guest virtual address that triggered the fault.
+    #[must_use]
+    pub const fn fault_va(self) -> u64 {
+        match self {
+            Self::GuardPage { fault_va, .. }
+            | Self::AccessViolation { fault_va, .. }
+            | Self::InvalidAddress { fault_va, .. } => fault_va,
+        }
+    }
+
+    /// `ExceptionInformation[0]` access type (`0` = read, `1` = write).
+    #[must_use]
+    pub const fn access_kind(self) -> u64 {
+        let is_write = match self {
+            Self::GuardPage { is_write, .. }
+            | Self::AccessViolation { is_write, .. }
+            | Self::InvalidAddress { is_write, .. } => is_write,
+        };
+        if is_write {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Converts the fault into an `AlError`.
+    #[must_use]
+    pub fn into_error(self) -> AlError {
+        match self {
+            Self::GuardPage { fault_va, is_write } => AlError::new(
+                ErrorKind::PolicyViolation,
+                "hle::vmem",
+                format!(
+                    "guard page fault ({}) at guest VA 0x{fault_va:016x}",
+                    if is_write { "write" } else { "read" }
+                ),
+            ),
+            Self::AccessViolation { fault_va, is_write } => AlError::new(
+                ErrorKind::PolicyViolation,
+                "hle::vmem",
+                format!(
+                    "{} fault at guest VA 0x{fault_va:016x}",
+                    if is_write { "write" } else { "read" }
+                ),
+            ),
+            Self::InvalidAddress { fault_va, is_write } => AlError::invalid_input(
+                "hle::vmem",
+                format!(
+                    "unmapped {} address 0x{fault_va:016x}",
+                    if is_write { "write" } else { "read" }
+                ),
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PageEntry {
     committed: bool,
     protect: PageProtection,
+    guard: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -316,6 +417,7 @@ impl GuestVmemManager {
             DEFAULT_HEAP_SLAB_BYTES,
             MEM_RESERVE | MEM_COMMIT,
             PageProtection::ReadWrite,
+            false,
         )
         .expect("initial process heap slab fits in guest VA space");
         inner.heaps.insert(
@@ -348,8 +450,8 @@ impl GuestVmemManager {
     }
 
     /// Enforces `W^X` protection validation, counting rejected RWX attempts.
-    fn validate_wx(&self, protect: u32) -> Result<PageProtection, AlError> {
-        match PageProtection::from_win32(protect) {
+    fn validate_wx_with_guard(&self, protect: u32) -> Result<(PageProtection, bool), AlError> {
+        match PageProtection::from_win32_with_guard(protect) {
             Ok(p) => Ok(p),
             Err(err) => {
                 if err.kind() == ErrorKind::PolicyViolation {
@@ -368,13 +470,20 @@ impl GuestVmemManager {
         alloc_type: u32,
         protect: u32,
     ) -> Result<u64, AlError> {
-        let validated_prot = self.validate_wx(protect)?;
+        let (validated_prot, guard_flag) = self.validate_wx_with_guard(protect)?;
         let req_addr = addr.filter(|&a| a != 0);
         let mut guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let base = virtual_alloc_locked(&mut guard, req_addr, size, alloc_type, validated_prot)?;
+        let base = virtual_alloc_locked(
+            &mut guard,
+            req_addr,
+            size,
+            alloc_type,
+            validated_prot,
+            guard_flag,
+        )?;
         self.total_virtual_allocs.fetch_add(1, Ordering::Relaxed);
         Ok(base)
     }
@@ -382,7 +491,7 @@ impl GuestVmemManager {
     /// Win32 `VirtualProtect`: updates page protections on committed pages and returns old protection.
     /// Rejects `PAGE_EXECUTE_READWRITE` / `PAGE_EXECUTE_WRITECOPY` (`W^X`).
     pub fn virtual_protect(&self, addr: u64, size: u64, new_protect: u32) -> Result<u32, AlError> {
-        let new_prot = self.validate_wx(new_protect)?;
+        let (new_prot, new_guard) = self.validate_wx_with_guard(new_protect)?;
         if addr == 0 || size == 0 {
             return Err(AlError::invalid_input(
                 "hle::vmem",
@@ -408,9 +517,15 @@ impl GuestVmemManager {
                 ));
             }
         }
-        let old_prot = region.pages[start_idx].protect.to_win32();
+        let old_prot = region.pages[start_idx].protect.to_win32()
+            | if region.pages[start_idx].guard {
+                PAGE_GUARD
+            } else {
+                0
+            };
         for entry in &mut region.pages[start_idx..end_idx] {
             entry.protect = new_prot;
+            entry.guard = new_guard;
         }
         self.total_virtual_protects.fetch_add(1, Ordering::Relaxed);
         Ok(old_prot)
@@ -465,7 +580,7 @@ impl GuestVmemManager {
                     MEM_RESERVE
                 },
                 protect: if first.committed {
-                    first.protect.to_win32()
+                    first.protect.to_win32() | if first.guard { PAGE_GUARD } else { 0 }
                 } else {
                     0
                 },
@@ -488,14 +603,22 @@ impl GuestVmemManager {
         })
     }
 
-    /// Writes bytes into committed, writable guest pages inside `GuestVmemManager`.
-    pub fn write_guest_bytes(&self, addr: u64, data: &[u8]) -> Result<(), AlError> {
+    /// Writes bytes into committed, writable guest pages inside `GuestVmemManager`,
+    /// returning structured [`GuestMemoryFault`] details on `PAGE_GUARD` or access violations.
+    pub fn write_guest_bytes_fault_aware(
+        &self,
+        addr: u64,
+        data: &[u8],
+    ) -> Result<(), GuestMemoryFault> {
         if data.is_empty() {
             return Ok(());
         }
-        let end_addr = addr
-            .checked_add(data.len() as u64)
-            .ok_or_else(|| AlError::invalid_input("hle::vmem", "address overflow"))?;
+        let end_addr =
+            addr.checked_add(data.len() as u64)
+                .ok_or(GuestMemoryFault::InvalidAddress {
+                    fault_va: addr,
+                    is_write: true,
+                })?;
         let mut guard = self
             .state
             .lock()
@@ -514,17 +637,37 @@ impl GuestVmemManager {
             }
         }
         let page_start = align_down(addr, GUEST_PAGE_SIZE);
-        let page_end = align_up_checked(end_addr, GUEST_PAGE_SIZE)?;
-        let (_, region) = find_region_mut(&mut guard.regions, page_start, page_end)?;
+        let page_end = align_up_checked(end_addr, GUEST_PAGE_SIZE).map_err(|_| {
+            GuestMemoryFault::InvalidAddress {
+                fault_va: addr,
+                is_write: true,
+            }
+        })?;
+        let (_, region) =
+            find_region_mut(&mut guard.regions, page_start, page_end).map_err(|_| {
+                GuestMemoryFault::InvalidAddress {
+                    fault_va: addr,
+                    is_write: true,
+                }
+            })?;
         let start_idx = ((page_start - region.base) / GUEST_PAGE_SIZE) as usize;
         let end_idx = ((page_end - region.base) / GUEST_PAGE_SIZE) as usize;
-        for entry in &region.pages[start_idx..end_idx] {
+        for (rel_idx, entry) in region.pages[start_idx..end_idx].iter_mut().enumerate() {
+            let page_va = page_start + (rel_idx as u64) * GUEST_PAGE_SIZE;
+            let fault_va = addr.max(page_va);
             if !entry.committed || !entry.protect.is_writable() {
-                return Err(AlError::new(
-                    ErrorKind::PolicyViolation,
-                    "hle::vmem",
-                    format!("write fault at guest VA 0x{addr:016x}"),
-                ));
+                return Err(GuestMemoryFault::AccessViolation {
+                    fault_va,
+                    is_write: true,
+                });
+            }
+            if entry.guard {
+                // Windows PAGE_GUARD is one-shot: clearing the guard bit on first touch.
+                entry.guard = false;
+                return Err(GuestMemoryFault::GuardPage {
+                    fault_va,
+                    is_write: true,
+                });
             }
         }
         let mut cursor = 0usize;
@@ -543,16 +686,30 @@ impl GuestVmemManager {
         Ok(())
     }
 
-    /// Reads bytes from committed, readable guest pages inside `GuestVmemManager`.
-    pub fn read_guest_bytes(&self, addr: u64, len: usize) -> Result<Vec<u8>, AlError> {
+    /// Writes bytes into committed, writable guest pages inside `GuestVmemManager`.
+    pub fn write_guest_bytes(&self, addr: u64, data: &[u8]) -> Result<(), AlError> {
+        self.write_guest_bytes_fault_aware(addr, data)
+            .map_err(GuestMemoryFault::into_error)
+    }
+
+    /// Reads bytes from committed, readable guest pages inside `GuestVmemManager`,
+    /// returning structured [`GuestMemoryFault`] details on `PAGE_GUARD` or access violations.
+    pub fn read_guest_bytes_fault_aware(
+        &self,
+        addr: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, GuestMemoryFault> {
         let mut out = vec![0u8; len];
         if len == 0 {
             return Ok(out);
         }
         let end_addr = addr
             .checked_add(len as u64)
-            .ok_or_else(|| AlError::invalid_input("hle::vmem", "address overflow"))?;
-        let guard = self
+            .ok_or(GuestMemoryFault::InvalidAddress {
+                fault_va: addr,
+                is_write: false,
+            })?;
+        let mut guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -570,17 +727,36 @@ impl GuestVmemManager {
             }
         }
         let page_start = align_down(addr, GUEST_PAGE_SIZE);
-        let page_end = align_up_checked(end_addr, GUEST_PAGE_SIZE)?;
-        let (_, region) = find_region(&guard.regions, page_start, page_end)?;
+        let page_end = align_up_checked(end_addr, GUEST_PAGE_SIZE).map_err(|_| {
+            GuestMemoryFault::InvalidAddress {
+                fault_va: addr,
+                is_write: false,
+            }
+        })?;
+        let (_, region) =
+            find_region_mut(&mut guard.regions, page_start, page_end).map_err(|_| {
+                GuestMemoryFault::InvalidAddress {
+                    fault_va: addr,
+                    is_write: false,
+                }
+            })?;
         let start_idx = ((page_start - region.base) / GUEST_PAGE_SIZE) as usize;
         let end_idx = ((page_end - region.base) / GUEST_PAGE_SIZE) as usize;
-        for entry in &region.pages[start_idx..end_idx] {
+        for (rel_idx, entry) in region.pages[start_idx..end_idx].iter_mut().enumerate() {
+            let page_va = page_start + (rel_idx as u64) * GUEST_PAGE_SIZE;
+            let fault_va = addr.max(page_va);
             if !entry.committed || !entry.protect.is_readable() {
-                return Err(AlError::new(
-                    ErrorKind::PolicyViolation,
-                    "hle::vmem",
-                    format!("read fault at guest VA 0x{addr:016x}"),
-                ));
+                return Err(GuestMemoryFault::AccessViolation {
+                    fault_va,
+                    is_write: false,
+                });
+            }
+            if entry.guard {
+                entry.guard = false;
+                return Err(GuestMemoryFault::GuardPage {
+                    fault_va,
+                    is_write: false,
+                });
             }
         }
         let mut cursor = 0usize;
@@ -595,6 +771,12 @@ impl GuestVmemManager {
             cursor += chunk;
         }
         Ok(out)
+    }
+
+    /// Reads bytes from committed, readable guest pages inside `GuestVmemManager`.
+    pub fn read_guest_bytes(&self, addr: u64, len: usize) -> Result<Vec<u8>, AlError> {
+        self.read_guest_bytes_fault_aware(addr, len)
+            .map_err(GuestMemoryFault::into_error)
     }
 
     /// Win32 `HeapCreate`: creates a private non-executable heap backed by `VirtualAlloc`.
@@ -633,6 +815,7 @@ impl GuestVmemManager {
             slab_bytes,
             MEM_RESERVE | MEM_COMMIT,
             PageProtection::ReadWrite,
+            false,
         )?;
         let id = guard.next_heap_id;
         guard.next_heap_id += 0x1000;
@@ -1076,30 +1259,6 @@ fn insert_coalesced_range(map: &mut BTreeMap<u64, u64>, start: u64, len: u64) {
     map.insert(new_start, new_end - new_start);
 }
 
-fn find_region(
-    regions: &BTreeMap<u64, VmemRegion>,
-    page_start: u64,
-    page_end: u64,
-) -> Result<(u64, &VmemRegion), AlError> {
-    let Some((&base, region)) = regions.range(..=page_start).next_back() else {
-        return Err(AlError::invalid_input(
-            "hle::vmem",
-            format!("no virtual region at 0x{page_start:016x}"),
-        ));
-    };
-    if page_start < region.base || page_end > region.committed_end() {
-        return Err(AlError::invalid_input(
-            "hle::vmem",
-            format!(
-                "range [0x{page_start:016x}, 0x{page_end:016x}) outside region [0x{:016x}, 0x{:016x})",
-                region.base,
-                region.committed_end()
-            ),
-        ));
-    }
-    Ok((base, region))
-}
-
 fn find_region_mut(
     regions: &mut BTreeMap<u64, VmemRegion>,
     page_start: u64,
@@ -1212,6 +1371,7 @@ fn virtual_alloc_locked(
     size: u64,
     alloc_type: u32,
     prot: PageProtection,
+    guard_flag: bool,
 ) -> Result<u64, AlError> {
     if size == 0 {
         return Err(AlError::invalid_input(
@@ -1238,6 +1398,7 @@ fn virtual_alloc_locked(
             for entry in &mut region.pages[start_idx..end_idx] {
                 entry.committed = true;
                 entry.protect = prot;
+                entry.guard = guard_flag;
             }
             return Ok(page_start);
         }
@@ -1258,11 +1419,13 @@ fn virtual_alloc_locked(
         PageEntry {
             committed: true,
             protect: prot,
+            guard: guard_flag,
         }
     } else {
         PageEntry {
             committed: false,
             protect: PageProtection::NoAccess,
+            guard: false,
         }
     };
 
@@ -1386,6 +1549,7 @@ fn heap_alloc_locked(
         grow_bytes,
         MEM_RESERVE | MEM_COMMIT,
         PageProtection::ReadWrite,
+        false,
     )?;
     let mut new_slab = HeapSlab::new(new_base, grow_bytes);
     let offset = new_slab.alloc_block(aligned_len, zero).ok_or_else(|| {

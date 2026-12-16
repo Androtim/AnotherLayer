@@ -1118,6 +1118,19 @@ fn dispatch_iat_call(
             period_ms: arg2 as i32,
         },
         "CancelWaitableTimer" => HleCallArgs::Handle(arg0),
+        "AddVectoredExceptionHandler" => HleCallArgs::AddVectoredExceptionHandler {
+            first: arg0 as u32,
+            handler_addr: arg1,
+            default_disposition: 0,
+        },
+        "RemoveVectoredExceptionHandler" => {
+            HleCallArgs::RemoveVectoredExceptionHandler { handle: arg0 }
+        }
+        "RaiseException" => HleCallArgs::RaiseException {
+            code: arg0 as u32,
+            flags: arg1 as u32,
+            args: Vec::new(),
+        },
         "InitializeSRWLock"
         | "AcquireSRWLockExclusive"
         | "ReleaseSRWLockExclusive"

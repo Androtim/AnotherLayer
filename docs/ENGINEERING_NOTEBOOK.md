@@ -40,6 +40,9 @@
 - [Entry #22 — 2026-12-16: Stage 7 (`M6`) Guest Virtual Memory & Win64 Heap (`W^X`), RDNA2 Subgroup Ballot / Wave Reductions & Unified `al-run` CLI (Block O)](#entry-22--2026-12-16-stage-7-m6-guest-virtual-memory--win64-heap-wx-rdna2-subgroup-ballot--wave-reductions--unified-al-run-cli-block-o)
 - [Entry #23 — 2026-12-16: Stage 7 (`M6`) 2-Cascade Directional Soft Shadow Maps (`CSM + 3×3 PCF`), `vkCmdDispatchIndirect` Pre-Clamping & Hardened `xtask policy` (Block P)](#entry-23--2026-12-16-stage-7-m6-2-cascade-directional-soft-shadow-maps-csm--33-pcf-vkcmddispatchindirect-pre-clamping--hardened-xtask-policy-block-p)
 - [Entry #24 — 2026-12-16: Stage 7 (`M6`) GPU-Driven Frustum + Hi-Z Depth Pyramid Occlusion Culling & Multi-Threaded Guest Sync (`SRWLock`, `ConditionVariableSRW`, `WaitOnAddress`) (Block Q)](#entry-24--2026-12-16-stage-7-m6-gpu-driven-frustum--hi-z-depth-pyramid-occlusion-culling--multi-threaded-guest-sync-srwlock-conditionvariablesrw-waitonaddress-block-q)
+- [Entry #25 — 2026-12-16: Stage 7 (`M6`) Compute 16×16 Tiled 64-Light Culling, Bilateral SSAO & HLE Async Overlapped I/O (`--m6-tiled-ssao`, Block R)](#entry-25--2026-12-16-stage-7-m6-compute-1616-tiled-64-light-culling-bilateral-ssao--hle-async-overlapped-io---m6-tiled-ssao-block-r)
+- [Entry #26 — 2026-12-16: Stage 7 (`M6`) Compute Skeletal Skinning, GPU Particle Physics & Indirect Draw + HLE TLS/FLS & Waitable Timers (Block S)](#entry-26--2026-12-16-stage-7-m6-compute-skeletal-skinning-gpu-particle-physics--indirect-draw--hle-tlsfls--waitable-timers-block-s)
+- [Entry #27 — 2026-12-16: Stage 7 (`M6`) Capstone — 16-Frame Halton TAA + Cubemap IBL Reflections (`--m6-taa-ibl`), HLE Vectored Exception Handling & Completing Stage 7 -> Activating Stage 8 (`M7`) (Block T)](#entry-27--2026-12-16-stage-7-m6-capstone--16-frame-halton-taa--cubemap-ibl-reflections---m6-taa-ibl-hle-vectored-exception-handling--completing-stage-7---activating-stage-8-m7-block-t)
 - [Specifications, Citations & Credits](#specifications-citations--credits)
 
 ---
@@ -1737,6 +1740,83 @@ Real-time 3D characters bend smoothly using bone weights instead of rigid blocks
 
 ---
 
+## Entry #27 — 2026-12-16: Stage 7 (`M6`) Capstone — 16-Frame Halton TAA + Cubemap IBL Reflections (`--m6-taa-ibl`), HLE Vectored Exception Handling & Completing Stage 7 -> Activating Stage 8 (`M7`) (Block T)
+
+### Why We Built This
+Even crisp shadows, SSAO, and skinned meshes suffer from distracting edge shimmer on diagonal silhouettes and overly flat diffuse surfaces without temporal smoothing and environment reflections. At the same time, real Win64 binaries depend on **Vectored Exception Handling (`VEH`)** and one-shot `PAGE_GUARD` faults to catch and recover from lazy allocations or probe memory safely. Landing both pillars completes every Stage 7 (`M6`) graphics, runtime, and stability gate on live RTX 4060 Ti (plus community AMD RX 6600, RTX 4070, RTX 3060, and RTX 5090 rigs) and opens **Stage 8 (`M7`: Full Graphics, Audio & Stability Fixes)**.
+
+### 27.1 Multi-Frame Halton TAA (`RG16F` Motion Vectors + `3×3` YCoCg Clamping) & Procedural Cubemap IBL (`crates/al-rhi/src/taa_ibl.rs`)
+
+1. **5-Mip `64×64×6` Procedural Cubemap (`VK_IMAGE_VIEW_TYPE_CUBE`, `RGBA16F`):**
+   - Synthesizes a procedural warm sunset sky dome (zenith indigo, golden horizon haze, sun disc + halo, and cool ground bounce) across all 6 cubemap faces and 5 box-filtered mip levels (`mip0` `64×64` down to `mip4` `4×4`) for roughness-driven pre-filtered specular IBL.
+2. **Pass 1A/1B — Skybox Dome, Reflective Metallic PBR Scene & Exact `RG16F` Screen-Space Motion Vectors (`1280×720`, 16 Halton Frames):**
+   - Sub-pixel jitter follows a deterministic base-(2, 3) Halton sequence centered in `[-0.5, +0.5)` pixels across `16` animated frames.
+   - Pass 1A draws the analytical skybox dome (`vel = 0`), and Pass 1B renders static reflective checkerboard + diagonal lattice struts alongside a rotating reflective chrome/gold/cobalt octahedron centerpiece (`centerpiece_model_matrix(f)`), sampling the mipmapped `IBL` cubemap via `OpImageSampleExplicitLod` and writing exact per-pixel screen-space velocity `(curr_ndc - prev_ndc) * 0.5` into `RG16F`.
+3. **Pass 2 — Compute TAA Resolve (`16×16` Workgroups, YCoCg Variance/AABB Clamp & Ping-Pong History):**
+   - Reprojects `prev_uv = uv - vel`, bilinearly samples the prior `RGBA16F` history buffer, converts to YCoCg luminance-chroma space, clamps to the `3×3` current-frame variance/AABB min-max box, detects disocclusion rims (`self_still && nb_moving || cdist > 0.14`) to flush stale foreground history cleanly, swaps `hist_a` ↔ `hist_b`, and applies ACES Filmic + sRGB tone mapping into `out_ldr`.
+   - Verified against both an un-jittered single-frame baseline and a GPU-rendered `4×` RGSS supersampled reference (`al-gpu-probe --m6-taa-ibl`).
+
+### 27.2 Thread-Safe HLE Vectored Exception Handling (`VEH`) & `PAGE_GUARD` Recovery (`crates/al-hle/src/veh.rs`, `vmem.rs`)
+
+- **Ordered Handler Chain (`AddVectoredExceptionHandler` / `RemoveVectoredExceptionHandler`):** Registered under a dedicated `RwLock` with `first != 0` prepend (stacking at the head) and `first == 0` append semantics plus deterministic handle teardown.
+- **Fault Dispatch & Guard Recovery (`RaiseException`, `PAGE_GUARD` / `EXCEPTION_ACCESS_VIOLATION`):** Added `PAGE_GUARD` (`0x100`) one-shot trapping and structured `GuestMemoryFault` reporting to `vmem.rs`. When a guest read or write hits a guard page, `VehManager` clears the one-shot guard flag after dispatching registered `VEH` handlers; if a handler returns `EXCEPTION_CONTINUE_EXECUTION`, the memory access completes transparently without panicking. Nested exceptions enforce `MAX_NESTED_EXCEPTION_DEPTH = 16`, and `EXCEPTION_NONCONTINUABLE` raises reject continuation safely.
+
+<svg viewBox="0 0 820 220" width="820" height="220" xmlns="http://www.w3.org/2000/svg" style="max-width:100%;height:auto;border:1px solid #cbd5e1;border-radius:8px;background:#f8fafc;">
+  <text x="410" y="24" text-anchor="middle" font-family="sans-serif" font-size="13" font-weight="bold" fill="#0f172a">Entry #27: 16-Frame Halton TAA + Cubemap IBL Pipeline &amp; HLE VEH Dispatch (M6 Complete -&gt; M7 Active)</text>
+  <rect x="20" y="46" width="175" height="92" rx="6" fill="#fff7ed" stroke="#ea580c" stroke-width="1.5"/>
+  <text x="107" y="66" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="bold" fill="#9a3412">5-Mip IBL Cubemap</text>
+  <text x="107" y="84" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#7c2d12">64x64x6 RGBA16F (5 mips)</text>
+  <text x="107" y="100" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#475569">Sunset dome + roughness</text>
+  <text x="107" y="114" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#475569">specular reflections</text>
+  <text x="107" y="128" text-anchor="middle" font-family="monospace" font-size="9" fill="#9a3412">sky=1.591 spec=0.222</text>
+
+  <line x1="195" y1="92" x2="225" y2="92" stroke="#475569" stroke-width="1.8"/>
+  <polygon points="225,92 218,88 218,96" fill="#475569"/>
+
+  <rect x="225" y="46" width="185" height="92" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+  <text x="317" y="66" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="bold" fill="#1e40af">Pass 1: PBR + Motion</text>
+  <text x="317" y="84" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#1d4ed8">16x Halton (b2,b3) jitter</text>
+  <text x="317" y="100" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#475569">472 tris + lattice + centerpiece</text>
+  <text x="317" y="114" text-anchor="middle" font-family="monospace" font-size="9" fill="#1e40af">RG16F: 57,170 moving px</text>
+  <text x="317" y="128" text-anchor="middle" font-family="monospace" font-size="9" fill="#1e40af">max speed = 7.42 px</text>
+
+  <line x1="410" y1="92" x2="440" y2="92" stroke="#475569" stroke-width="1.8"/>
+  <polygon points="440,92 433,88 433,96" fill="#475569"/>
+
+  <rect x="440" y="46" width="185" height="92" rx="6" fill="#ecfdf5" stroke="#059669" stroke-width="1.5"/>
+  <text x="532" y="66" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="bold" fill="#065f46">Pass 2: TAA Resolve</text>
+  <text x="532" y="84" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#047857">3x3 YCoCg variance clamp</text>
+  <text x="532" y="100" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#475569">Disocclusion rim flush +</text>
+  <text x="532" y="114" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#475569">ping-pong hist + ACES</text>
+  <text x="532" y="128" text-anchor="middle" font-family="monospace" font-size="9" fill="#065f46">edge var -38.12% | 0 ghosts</text>
+
+  <line x1="625" y1="92" x2="655" y2="92" stroke="#475569" stroke-width="1.8"/>
+  <polygon points="655,92 648,88 648,96" fill="#475569"/>
+
+  <rect x="655" y="46" width="145" height="92" rx="6" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"/>
+  <text x="727" y="66" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="bold" fill="#5b21b6">4xSSAA Oracle</text>
+  <text x="727" y="86" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#6d28d9">SSIM = 0.995364</text>
+  <text x="727" y="102" text-anchor="middle" font-family="monospace" font-size="9" fill="#475569">(aliased 0.984308)</text>
+  <text x="727" y="118" text-anchor="middle" font-family="monospace" font-size="9" fill="#5b21b6">0 NaN/Inf | 0 inv</text>
+  <text x="727" y="131" text-anchor="middle" font-family="monospace" font-size="9" fill="#5b21b6">3,135 us GPU</text>
+
+  <rect x="20" y="154" width="780" height="48" rx="6" fill="#fef2f2" stroke="#dc2626" stroke-width="1.2"/>
+  <text x="410" y="174" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="bold" fill="#991b1b">HLE VEH &amp; Stage Transition: Add/RemoveVectoredExceptionHandler + RaiseException + PAGE_GUARD (69/69 lib tests)</text>
+  <text x="410" y="191" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#7f1d1d">M6 (Stage 7) = PASS (7 of 10 stages complete!)  -&gt;  M7 (Stage 8: Full Graphics, Audio &amp; Stability Fixes) = ACTIVE</text>
+</svg>
+
+### 27.3 Live Verification Results (`RTX 4060 Ti`, Vulkan `1.4.357` & HLE VEH)
+
+| Verification Check / Metric | Observed Result (`RTX 4060 Ti` / `i7-13700F`) |
+| :--- | :--- |
+| **Procedural IBL Cubemap &amp; Scene (`--m6-taa-ibl`)** | `64×64×6` `RGBA16F` (`5` mip levels) · `1280×720` (`472` triangles, `16` Halton jittered frames) · `sky_luma = 1.591`, `spec_luma = 0.222` |
+| **TAA Edge Aliasing &amp; Motion Vectors** | Edge variance **`2,161.42 → 1,337.52` (`-38.12%` aliasing reduction)** · **`57,170` non-zero `RG16F` motion pixels** (`max = 7.42 px`) |
+| **Anti-Ghosting &amp; `4×SSAA` Parity** | **`0` disoccluded wake ghost pixels** (`wake_max_ch = 2`) · **`SSIM = 0.995364`** vs GPU `4×SSAA` (`aliased = 0.984308`) · **`0` NaN/Inf**, **`0` inversions** · **`3,135 µs` GPU** (`progress/traces/m6-taa-ibl-hardware.json`) [10] |
+| **HLE Vectored Exception Handling (`al-hle`)** | `AddVectoredExceptionHandler` (`first`/`last`), `RemoveVectoredExceptionHandler`, `RaiseException` (`EXCEPTION_NONCONTINUABLE`), `MAX_NESTED_EXCEPTION_DEPTH = 16`, `PAGE_GUARD` one-shot recovery &amp; 8-thread stress · **`69/69` lib tests + `al-runtime` PASS** |
+| **Milestones &amp; Workspace Verification** | **Stage 7 (`M6`) marked `pass` (`7 of 10` stages done!) -> Stage 8 (`M7`) marked `in_progress`** · `cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace`, `xtask policy`, `devlog-check`, and `build-site` all PASS (`0` external crates) |
+
+---
+
 ## Specifications, Citations & Credits
 
 ### Technical Specifications & Legal References
@@ -1750,7 +1830,7 @@ Real-time 3D characters bend smoothly using bone weights instead of rigid blocks
 - **[7] Microsoft Corporation.** *Microsoft GDK & Win32 Public Developer Documentation* — Xbox Graphics Texture Layout (`XG` / `XGCreateTextureComputer`), Audio Hardware Acceleration (`AcpHal` / `xapu` / `chad`), `XAudio2`, `XInput` (`XInputGetState`, `XInputSetState`, `XInputGetCapabilities`), `GameInput`, and console media lifecycle interfaces.
 - **[8] Advanced Micro Devices (AMD).** *AMD FidelityFX SDK Open-Source Loader Contract* — `ffxCreateContext`, `ffxDestroyContext`, `ffxQuery`, `ffxDispatch`, quality modes, and Halton jitter guidance. `gpuopen.com/manuals/fidelityfx_sdk/`
 - **[9] European Union & French Republic.** *EU Directive 2009/24/EC (Article 6 — Software Interoperability)*; *French Law No. 2004-575 (LCEN Art. 6-III-2)*; and *General Data Protection Regulation (GDPR)*.
-- **[10] AnotherLayer Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #26, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, `progress/devlog/2026-12-16.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, `m6-async-endurance-hardware.json`, `m6-async-shader-pool-hardware.json`, `m6-hdr-drs-hardware.json`, `m6-wave-ballot-hardware.json`, `m6-csm-indirect-hardware.json`, `m6-gpu-cull-hiz-hardware.json`, `m6-tiled-ssao-hardware.json`, and `m6-skinning-particles-hardware.json`).
+- **[10] AnotherLayer Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #27, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, `progress/devlog/2026-12-16.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, `m6-async-endurance-hardware.json`, `m6-async-shader-pool-hardware.json`, `m6-hdr-drs-hardware.json`, `m6-wave-ballot-hardware.json`, `m6-csm-indirect-hardware.json`, `m6-gpu-cull-hiz-hardware.json`, `m6-tiled-ssao-hardware.json`, `m6-skinning-particles-hardware.json`, and `m6-taa-ibl-hardware.json`).
 
 ### Credits & Acknowledgments
 

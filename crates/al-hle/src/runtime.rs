@@ -28,6 +28,10 @@ use crate::input::{
 use crate::resolver::{classify_import, resolve_import_symbol_name, ImportResolution};
 use crate::sys_services::{StorageContainerHandle, StorageProviderHandle, SysServicesRuntime};
 use crate::threading::{AsyncWorkerPool, ThreadingRuntime, INFINITE};
+use crate::veh::{
+    GuestContextRecord, VehDispatchResult, VehHandle, VehManager, EXCEPTION_CONTINUE_EXECUTION,
+    EXCEPTION_CONTINUE_SEARCH,
+};
 use crate::vfs::{SeekOrigin, VfsHandle, VfsRouter};
 use crate::video_bridge::{
     BinkFrameBuffersInfo, BinkHandle, BinkOpenOptions, BinkPlatformInfo, VideoBridgeRuntime,
@@ -247,6 +251,7 @@ pub struct HleRuntimeContext {
     pub sys_services: Arc<SysServicesRuntime>,
     pub vmem: Arc<GuestVmemManager>,
     pub async_io: Arc<AsyncIoManager>,
+    pub veh: Arc<VehManager>,
 }
 
 impl HleRuntimeContext {
@@ -268,6 +273,7 @@ impl HleRuntimeContext {
             Arc::clone(&next_handle_id),
             Arc::clone(&threading),
         ));
+        let veh = Arc::new(VehManager::new(Arc::clone(&next_handle_id)));
         Ok(Self {
             config,
             vram_ctrl,
@@ -295,6 +301,7 @@ impl HleRuntimeContext {
             sys_services,
             vmem,
             async_io,
+            veh,
         })
     }
 
@@ -324,6 +331,12 @@ impl HleRuntimeContext {
     #[must_use]
     pub fn async_io_handle(&self) -> Arc<AsyncIoManager> {
         Arc::clone(&self.async_io)
+    }
+
+    /// Returns a cloned `Arc` to the thread-safe guest [`VehManager`].
+    #[must_use]
+    pub fn veh_handle(&self) -> Arc<VehManager> {
+        Arc::clone(&self.veh)
     }
 
     /// Returns a cloned `Arc` to the background `AsyncWorkerPool`.
@@ -1658,6 +1671,19 @@ pub enum HleCallArgs {
         wait: bool,
         timeout_ms: u32,
     },
+    AddVectoredExceptionHandler {
+        first: u32,
+        handler_addr: u64,
+        default_disposition: i32,
+    },
+    RemoveVectoredExceptionHandler {
+        handle: u64,
+    },
+    RaiseException {
+        code: u32,
+        flags: u32,
+        args: Vec<u64>,
+    },
 }
 
 /// Typed return value emitted by `HleDispatchTable::dispatch`.
@@ -2518,6 +2544,9 @@ impl HleDispatchTable {
             | "CancelIo"
             | "GetOverlappedResult" => {
                 dispatch_async_io_symbol(&ctx.async_io, &ctx.vfs, symbol, args, recorder)
+            }
+            "AddVectoredExceptionHandler" | "RemoveVectoredExceptionHandler" | "RaiseException" => {
+                dispatch_veh_symbol(&ctx.veh, dll, symbol, args, recorder)
             }
             "CloseHandle" => {
                 let h = match args {
@@ -3419,6 +3448,14 @@ impl HleDispatchTable {
                     (guard.async_io_handle(), guard.vfs_handle())
                 };
                 dispatch_async_io_symbol(&async_io, &vfs, symbol, args, recorder)
+            }
+            "AddVectoredExceptionHandler" | "RemoveVectoredExceptionHandler" | "RaiseException" => {
+                let veh = {
+                    ctx.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .veh_handle()
+                };
+                dispatch_veh_symbol(&veh, dll, symbol, args, recorder)
             }
             "CloseHandle" => {
                 let h = match args {
@@ -4327,6 +4364,83 @@ fn dispatch_vmem_symbol(
             };
             let ok = vmem.heap_destroy(HeapHandle(heap))?;
             HleCallValue::Bool(ok)
+        }
+        _ => unreachable!(),
+    };
+    recorder.record_hle_call(dll, symbol, HleCallDisposition::Handled);
+    Ok(HleCallOutcome {
+        disposition: HleCallDisposition::Handled,
+        value: val,
+    })
+}
+
+fn dispatch_veh_symbol(
+    veh: &VehManager,
+    dll: &str,
+    symbol: &str,
+    args: HleCallArgs,
+    recorder: &FlightRecorder,
+) -> Result<HleCallOutcome, AlError> {
+    let val = match symbol {
+        "AddVectoredExceptionHandler" => {
+            let (first, _handler_addr, default_disp) = match args {
+                HleCallArgs::AddVectoredExceptionHandler {
+                    first,
+                    handler_addr,
+                    default_disposition,
+                } => (first, handler_addr, default_disposition),
+                HleCallArgs::None => (0, 0, EXCEPTION_CONTINUE_SEARCH),
+                _ => {
+                    return Err(AlError::invalid_input(
+                        "hle::dispatch",
+                        "AddVectoredExceptionHandler requires HleCallArgs::AddVectoredExceptionHandler",
+                    ));
+                }
+            };
+            let handle = veh.add_vectored_exception_handler(
+                first,
+                Arc::new(move |_| {
+                    if default_disp == EXCEPTION_CONTINUE_EXECUTION {
+                        EXCEPTION_CONTINUE_EXECUTION
+                    } else {
+                        EXCEPTION_CONTINUE_SEARCH
+                    }
+                }),
+            );
+            HleCallValue::U64(handle.0)
+        }
+        "RemoveVectoredExceptionHandler" => {
+            let handle = match args {
+                HleCallArgs::RemoveVectoredExceptionHandler { handle }
+                | HleCallArgs::Handle(handle) => VehHandle(handle),
+                _ => {
+                    return Err(AlError::invalid_input(
+                        "hle::dispatch",
+                        "RemoveVectoredExceptionHandler requires HleCallArgs::RemoveVectoredExceptionHandler or Handle",
+                    ));
+                }
+            };
+            HleCallValue::U32(veh.remove_vectored_exception_handler(handle))
+        }
+        "RaiseException" => {
+            let (code, flags, exc_args) = match args {
+                HleCallArgs::RaiseException { code, flags, args } => (code, flags, args),
+                HleCallArgs::None => (0xE000_0001, 0, Vec::new()),
+                _ => {
+                    return Err(AlError::invalid_input(
+                        "hle::dispatch",
+                        "RaiseException requires HleCallArgs::RaiseException",
+                    ));
+                }
+            };
+            let mut ctx = GuestContextRecord::default();
+            let res = veh.raise_exception(code, flags, &exc_args, &mut ctx, Some(recorder))?;
+            HleCallValue::I32(match res {
+                VehDispatchResult::ContinueExecution { .. } => EXCEPTION_CONTINUE_EXECUTION,
+                VehDispatchResult::ContinueSearch { .. }
+                | VehDispatchResult::NestedRecursionGuarded { .. }
+                | VehDispatchResult::NoncontinuableViolation { .. } => EXCEPTION_CONTINUE_SEARCH,
+            })
         }
         _ => unreachable!(),
     };

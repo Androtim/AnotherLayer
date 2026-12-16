@@ -15,6 +15,7 @@ pub mod resolver;
 pub mod runtime;
 pub mod sys_services;
 pub mod threading;
+pub mod veh;
 pub mod vfs;
 pub mod video_bridge;
 pub mod vmem;
@@ -88,6 +89,14 @@ pub use threading::{
     INFINITE, MAX_FLS_SLOTS, MAX_TLS_SLOTS, TLS_OUT_OF_INDEXES, WAIT_FAILED, WAIT_OBJECT_0,
     WAIT_TIMEOUT,
 };
+pub use veh::{
+    GuestContextRecord, GuestExceptionPointers, GuestExceptionRecord, VehCallback,
+    VehDispatchResult, VehHandle, VehManager, EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT,
+    EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_EXECUTE_HANDLER,
+    EXCEPTION_GUARD_PAGE, EXCEPTION_ILLEGAL_INSTRUCTION, EXCEPTION_MAXIMUM_PARAMETERS,
+    EXCEPTION_NONCONTINUABLE, EXCEPTION_STACK_OVERFLOW, MAX_NESTED_EXCEPTION_DEPTH,
+    STATUS_NONCONTINUABLE_EXCEPTION,
+};
 pub use vfs::{SeekOrigin, VfsHandle, VfsMount, VfsRouter};
 pub use video_bridge::{
     bt709_studio_yuv_to_rgba8, decode_nv12_bt709_to_rgba8, decode_yuv420p_bt709_to_rgba8,
@@ -96,12 +105,12 @@ pub use video_bridge::{
     Yuv420pFrame,
 };
 pub use vmem::{
-    run_vmem_concurrent_stress, GuestVmemManager, HeapHandle, MemoryBasicInformation,
-    PageProtection, VmemStats, VmemStressReport, DEFAULT_PROCESS_HEAP, GUEST_ALLOC_GRANULARITY,
-    GUEST_PAGE_SIZE, HEAP_CREATE_ENABLE_EXECUTE, HEAP_GENERATE_EXCEPTIONS, HEAP_NO_SERIALIZE,
-    HEAP_ZERO_MEMORY, MEM_COMMIT, MEM_DECOMMIT, MEM_FREE, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE,
-    PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_NOACCESS,
-    PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
+    run_vmem_concurrent_stress, GuestMemoryFault, GuestVmemManager, HeapHandle,
+    MemoryBasicInformation, PageProtection, VmemStats, VmemStressReport, DEFAULT_PROCESS_HEAP,
+    GUEST_ALLOC_GRANULARITY, GUEST_PAGE_SIZE, HEAP_CREATE_ENABLE_EXECUTE, HEAP_GENERATE_EXCEPTIONS,
+    HEAP_NO_SERIALIZE, HEAP_ZERO_MEMORY, MEM_COMMIT, MEM_DECOMMIT, MEM_FREE, MEM_RELEASE,
+    MEM_RESERVE, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
+    PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
 };
 pub use window::{
     CreateWindowDesc, WindowMessage, WindowRuntime, WindowState, CW_USEDEFAULT, PM_NOREMOVE,
@@ -1785,6 +1794,80 @@ mod tests {
         )
         .unwrap();
         assert_eq!(close_res.value, HleCallValue::Bool(true));
+        assert_eq!(rec.snapshot(64).rows_lost, 0);
+    }
+
+    #[test]
+    fn hle_dispatch_shared_veh_and_guard_page_recovery() {
+        let rec = test_recorder();
+        let ctx = std::sync::Arc::new(std::sync::Mutex::new(
+            HleRuntimeContext::new(HleRuntimeConfig::default()).unwrap(),
+        ));
+
+        let HleCallValue::U64(h_first) = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "KERNEL32.dll",
+            "AddVectoredExceptionHandler",
+            HleCallArgs::AddVectoredExceptionHandler {
+                first: 1,
+                handler_addr: 0x0001_4000_2000,
+                default_disposition: EXCEPTION_CONTINUE_EXECUTION,
+            },
+            &rec,
+        )
+        .unwrap()
+        .value
+        else {
+            panic!("expected VEH handle");
+        };
+
+        let raised = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "KERNEL32.dll",
+            "RaiseException",
+            HleCallArgs::RaiseException {
+                code: EXCEPTION_BREAKPOINT,
+                flags: 0,
+                args: vec![0xAA, 0xBB],
+            },
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(
+            raised.value,
+            HleCallValue::I32(EXCEPTION_CONTINUE_EXECUTION)
+        );
+
+        let removed = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "KERNEL32.dll",
+            "RemoveVectoredExceptionHandler",
+            HleCallArgs::RemoveVectoredExceptionHandler { handle: h_first },
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(removed.value, HleCallValue::U32(1));
+
+        let raised_after = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "KERNEL32.dll",
+            "RaiseException",
+            HleCallArgs::RaiseException {
+                code: EXCEPTION_BREAKPOINT,
+                flags: 0,
+                args: Vec::new(),
+            },
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(
+            raised_after.value,
+            HleCallValue::I32(EXCEPTION_CONTINUE_SEARCH)
+        );
         assert_eq!(rec.snapshot(64).rows_lost, 0);
     }
 }

@@ -1217,6 +1217,24 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
         );
     }
 
+    if let Some(val) = load_json(
+        root,
+        "progress/traces/m6-taa-ibl-hardware.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_live_hardware_trace(
+            &val,
+            "progress/traces/m6-taa-ibl-hardware.json",
+            &mut violations,
+        );
+        validate_m6_taa_ibl_trace(
+            &val,
+            "progress/traces/m6-taa-ibl-hardware.json",
+            &mut violations,
+        );
+    }
+
     if violations.is_empty() {
         Ok(checked)
     } else {
@@ -2642,6 +2660,56 @@ fn validate_m6_skinning_particles_trace(
                 path: path.to_owned(),
                 rule: "devlog-schema",
                 detail: format!("M6 Skinning+Particles trace requires `{zero_key} == 0`"),
+            }),
+        }
+    }
+}
+
+fn validate_m6_taa_ibl_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
+    let Some(obj) = val.as_obj() else {
+        return;
+    };
+    let Some(m6) = obj.get("m6_taa_ibl").and_then(JsonVal::as_obj) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M6 TAA+IBL trace missing `m6_taa_ibl` object".to_owned(),
+        });
+        return;
+    };
+    for (key, min_val) in [
+        ("width", 1280.0),
+        ("height", 720.0),
+        ("frames_accumulated", 16.0),
+        ("cubemap_size", 64.0),
+        ("cubemap_mip_levels", 5.0),
+        ("triangle_count", 200.0),
+        ("ssim_vs_4xssaa", 0.995),
+        ("edge_aliasing_reduction_pct", 5.0),
+        ("motion_pixels_nonzero", 1000.0),
+        ("ibl_skybox_luma_mean", 0.1),
+        ("ibl_specular_luma_mean", 0.05),
+    ] {
+        match m6.get(key) {
+            Some(JsonVal::Num(n)) if *n >= min_val => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M6 TAA+IBL trace requires `{key} >= {min_val}`"),
+            }),
+        }
+    }
+    for zero_key in [
+        "wake_ghost_pixels",
+        "nan_inf_pixels",
+        "depth_occlusion_inversions",
+    ] {
+        match m6.get(zero_key) {
+            Some(JsonVal::Num(n)) if *n == 0.0 => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M6 TAA+IBL trace requires `{zero_key} == 0`"),
             }),
         }
     }
