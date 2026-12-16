@@ -64,6 +64,7 @@ pub enum BindingKind {
     UniformBuffer { vec4_count: u32 },
     AccelerationStructure,
     SampledImage2d,
+    SampledDepthImage2d,
     SampledImage2dArray,
     Sampler,
 }
@@ -149,6 +150,26 @@ pub enum IrOp {
     XorU32(ValueId, ValueId),
     ShlU32(ValueId, ValueId),
     ShrU32(ValueId, ValueId),
+    BfeU32 {
+        base: ValueId,
+        offset: ValueId,
+        width: ValueId,
+    },
+    BfeI32 {
+        base: ValueId,
+        offset: ValueId,
+        width: ValueId,
+    },
+    BfiB32 {
+        mask: ValueId,
+        insert: ValueId,
+        base: ValueId,
+    },
+    FrexpMantF32(ValueId),
+    LdexpF32 {
+        mant: ValueId,
+        exp_bits: ValueId,
+    },
 
     CvtU32ToF32(ValueId),
     CvtF32ToU32(ValueId),
@@ -193,6 +214,19 @@ pub enum IrOp {
         sampler_binding: u32,
         uv: ValueId,
         lod: ValueId,
+    },
+    SampleTexture2dDref {
+        image_binding: u32,
+        sampler_binding: u32,
+        uv: ValueId,
+        dref: ValueId,
+        explicit_lod_zero: bool,
+    },
+    GatherTexture2d {
+        image_binding: u32,
+        sampler_binding: u32,
+        uv: ValueId,
+        component: u32,
     },
 
     UniformLoadScalar {
@@ -1411,85 +1445,169 @@ pub fn lift_rdna2_to_ir_with_inputs(
                 Rdna2InsnKind::ImageSample(desc) => {
                     let image_binding = module.binding_for_srsrc(desc.srsrc_sgpr);
                     let sampler_binding = module.binding_for_srsrc(desc.ssamp_sgpr);
-                    let u_reg = desc.vaddr_base_vgpr;
-                    let v_reg = desc.extra_vaddr_vgprs[0]
-                        .unwrap_or_else(|| desc.vaddr_base_vgpr.saturating_add(1));
-                    let u = resolve_vgpr_f32(&mut module, cur_blk, u_reg, &state.vgpr_val);
-                    let v = resolve_vgpr_f32(&mut module, cur_blk, v_reg, &state.vgpr_val);
-                    let uv = module.push_op(
-                        cur_blk,
-                        IrType::Vec2F32,
-                        IrOp::MakeVec2F32(u, v),
-                        StageTag::Shared,
-                    );
-                    let lod = if desc.explicit_lod {
-                        let lod_reg = desc.extra_vaddr_vgprs[1]
+                    if desc.depth_compare {
+                        let dref_reg = desc.vaddr_base_vgpr;
+                        let u_reg = desc.extra_vaddr_vgprs[0]
+                            .unwrap_or_else(|| desc.vaddr_base_vgpr.saturating_add(1));
+                        let v_reg = desc.extra_vaddr_vgprs[1]
                             .unwrap_or_else(|| desc.vaddr_base_vgpr.saturating_add(2));
-                        resolve_vgpr_f32(&mut module, cur_blk, lod_reg, &state.vgpr_val)
-                    } else {
-                        module.push_op(cur_blk, IrType::F32, IrOp::ConstF32(0.0), StageTag::Shared)
-                    };
-                    let is_bindless = module
-                        .bindings
-                        .iter()
-                        .find(|b| b.binding == image_binding)
-                        .is_some_and(|b| matches!(b.kind, BindingKind::SampledImage2dArray));
-                    let texel = if is_bindless {
-                        let image_index = state
-                            .sgpr_val
-                            .get(&desc.srsrc_sgpr)
-                            .map(|(id, _)| *id)
-                            .unwrap_or_else(|| {
-                                module.push_op(
-                                    cur_blk,
-                                    IrType::U32,
-                                    IrOp::ConstU32(0),
-                                    StageTag::Shared,
-                                )
-                            });
-                        module.telemetry.bindless_image_samples += 1;
-                        module.push_op(
+                        let dref =
+                            resolve_vgpr_f32(&mut module, cur_blk, dref_reg, &state.vgpr_val);
+                        let u = resolve_vgpr_f32(&mut module, cur_blk, u_reg, &state.vgpr_val);
+                        let v = resolve_vgpr_f32(&mut module, cur_blk, v_reg, &state.vgpr_val);
+                        let uv = module.push_op(
                             cur_blk,
-                            IrType::Vec4F32,
-                            IrOp::SampleTexture2dArray {
-                                image_array_binding: image_binding,
-                                image_index,
-                                sampler_binding,
-                                uv,
-                                lod,
-                            },
+                            IrType::Vec2F32,
+                            IrOp::MakeVec2F32(u, v),
                             StageTag::Shared,
-                        )
-                    } else {
-                        module.push_op(
+                        );
+                        let dref_val = module.push_op(
                             cur_blk,
-                            IrType::Vec4F32,
-                            IrOp::SampleTexture2d {
+                            IrType::F32,
+                            IrOp::SampleTexture2dDref {
                                 image_binding,
                                 sampler_binding,
                                 uv,
-                                lod,
+                                dref,
+                                explicit_lod_zero: desc.lod_zero,
                             },
                             StageTag::Shared,
-                        )
-                    };
-                    module.telemetry.image_sample_ops += 1;
-
-                    let mask = if desc.dmask == 0 { 0xF } else { desc.dmask };
-                    let mut dst_reg = desc.vdst_vgpr;
-                    for lane in 0..4u32 {
-                        if (mask & (1 << lane)) != 0 {
+                        );
+                        module.telemetry.image_sample_ops += 1;
+                        state
+                            .vgpr_val
+                            .insert(desc.vdst_vgpr, (dref_val, IrType::F32));
+                    } else if desc.gather4 {
+                        let u_reg = desc.vaddr_base_vgpr;
+                        let v_reg = desc.extra_vaddr_vgprs[0]
+                            .unwrap_or_else(|| desc.vaddr_base_vgpr.saturating_add(1));
+                        let u = resolve_vgpr_f32(&mut module, cur_blk, u_reg, &state.vgpr_val);
+                        let v = resolve_vgpr_f32(&mut module, cur_blk, v_reg, &state.vgpr_val);
+                        let uv = module.push_op(
+                            cur_blk,
+                            IrType::Vec2F32,
+                            IrOp::MakeVec2F32(u, v),
+                            StageTag::Shared,
+                        );
+                        let component = match desc.dmask & 0xF {
+                            0x2 => 1,
+                            0x4 => 2,
+                            0x8 => 3,
+                            _ => 0,
+                        };
+                        let gathered = module.push_op(
+                            cur_blk,
+                            IrType::Vec4F32,
+                            IrOp::GatherTexture2d {
+                                image_binding,
+                                sampler_binding,
+                                uv,
+                                component,
+                            },
+                            StageTag::Shared,
+                        );
+                        module.telemetry.image_sample_ops += 1;
+                        for lane in 0..4u32 {
                             let comp = module.push_op(
                                 cur_blk,
                                 IrType::F32,
                                 IrOp::ExtractVecF32 {
-                                    vec: texel,
+                                    vec: gathered,
                                     index: lane,
                                 },
                                 StageTag::Shared,
                             );
-                            state.vgpr_val.insert(dst_reg, (comp, IrType::F32));
-                            dst_reg = dst_reg.saturating_add(1);
+                            state.vgpr_val.insert(
+                                desc.vdst_vgpr.saturating_add(lane as u8),
+                                (comp, IrType::F32),
+                            );
+                        }
+                    } else {
+                        let u_reg = desc.vaddr_base_vgpr;
+                        let v_reg = desc.extra_vaddr_vgprs[0]
+                            .unwrap_or_else(|| desc.vaddr_base_vgpr.saturating_add(1));
+                        let u = resolve_vgpr_f32(&mut module, cur_blk, u_reg, &state.vgpr_val);
+                        let v = resolve_vgpr_f32(&mut module, cur_blk, v_reg, &state.vgpr_val);
+                        let uv = module.push_op(
+                            cur_blk,
+                            IrType::Vec2F32,
+                            IrOp::MakeVec2F32(u, v),
+                            StageTag::Shared,
+                        );
+                        let lod = if desc.explicit_lod {
+                            let lod_reg = desc.extra_vaddr_vgprs[1]
+                                .unwrap_or_else(|| desc.vaddr_base_vgpr.saturating_add(2));
+                            resolve_vgpr_f32(&mut module, cur_blk, lod_reg, &state.vgpr_val)
+                        } else {
+                            module.push_op(
+                                cur_blk,
+                                IrType::F32,
+                                IrOp::ConstF32(0.0),
+                                StageTag::Shared,
+                            )
+                        };
+                        let is_bindless = module
+                            .bindings
+                            .iter()
+                            .find(|b| b.binding == image_binding)
+                            .is_some_and(|b| matches!(b.kind, BindingKind::SampledImage2dArray));
+                        let texel = if is_bindless {
+                            let image_index = state
+                                .sgpr_val
+                                .get(&desc.srsrc_sgpr)
+                                .map(|(id, _)| *id)
+                                .unwrap_or_else(|| {
+                                    module.push_op(
+                                        cur_blk,
+                                        IrType::U32,
+                                        IrOp::ConstU32(0),
+                                        StageTag::Shared,
+                                    )
+                                });
+                            module.telemetry.bindless_image_samples += 1;
+                            module.push_op(
+                                cur_blk,
+                                IrType::Vec4F32,
+                                IrOp::SampleTexture2dArray {
+                                    image_array_binding: image_binding,
+                                    image_index,
+                                    sampler_binding,
+                                    uv,
+                                    lod,
+                                },
+                                StageTag::Shared,
+                            )
+                        } else {
+                            module.push_op(
+                                cur_blk,
+                                IrType::Vec4F32,
+                                IrOp::SampleTexture2d {
+                                    image_binding,
+                                    sampler_binding,
+                                    uv,
+                                    lod,
+                                },
+                                StageTag::Shared,
+                            )
+                        };
+                        module.telemetry.image_sample_ops += 1;
+
+                        let mask = if desc.dmask == 0 { 0xF } else { desc.dmask };
+                        let mut dst_reg = desc.vdst_vgpr;
+                        for lane in 0..4u32 {
+                            if (mask & (1 << lane)) != 0 {
+                                let comp = module.push_op(
+                                    cur_blk,
+                                    IrType::F32,
+                                    IrOp::ExtractVecF32 {
+                                        vec: texel,
+                                        index: lane,
+                                    },
+                                    StageTag::Shared,
+                                );
+                                state.vgpr_val.insert(dst_reg, (comp, IrType::F32));
+                                dst_reg = dst_reg.saturating_add(1);
+                            }
                         }
                     }
                 }
@@ -2108,6 +2226,108 @@ fn lift_vector_alu(
                 sgpr_val,
             );
             let r = module.push_op(entry, IrType::F32, IrOp::Med3F32(a, b, c), StageTag::Shared);
+            vgpr_val.insert(vdst, (r, IrType::F32));
+        }
+        VectorAluOp::VBfeU32 => {
+            let base = resolve_operand_u32(module, entry, src0, vgpr_val, sgpr_val);
+            let offset = resolve_operand_u32(
+                module,
+                entry,
+                src1.unwrap_or(Rdna2Operand::InlineInt(0)),
+                vgpr_val,
+                sgpr_val,
+            );
+            let width = resolve_operand_u32(
+                module,
+                entry,
+                src2.unwrap_or(Rdna2Operand::InlineInt(0)),
+                vgpr_val,
+                sgpr_val,
+            );
+            let r = module.push_op(
+                entry,
+                IrType::U32,
+                IrOp::BfeU32 {
+                    base,
+                    offset,
+                    width,
+                },
+                StageTag::Shared,
+            );
+            vgpr_val.insert(vdst, (r, IrType::U32));
+        }
+        VectorAluOp::VBfeI32 => {
+            let base = resolve_operand_u32(module, entry, src0, vgpr_val, sgpr_val);
+            let offset = resolve_operand_u32(
+                module,
+                entry,
+                src1.unwrap_or(Rdna2Operand::InlineInt(0)),
+                vgpr_val,
+                sgpr_val,
+            );
+            let width = resolve_operand_u32(
+                module,
+                entry,
+                src2.unwrap_or(Rdna2Operand::InlineInt(0)),
+                vgpr_val,
+                sgpr_val,
+            );
+            let r = module.push_op(
+                entry,
+                IrType::U32,
+                IrOp::BfeI32 {
+                    base,
+                    offset,
+                    width,
+                },
+                StageTag::Shared,
+            );
+            vgpr_val.insert(vdst, (r, IrType::U32));
+        }
+        VectorAluOp::VBfiB32 => {
+            let mask = resolve_operand_u32(module, entry, src0, vgpr_val, sgpr_val);
+            let insert = resolve_operand_u32(
+                module,
+                entry,
+                src1.unwrap_or(Rdna2Operand::InlineInt(0)),
+                vgpr_val,
+                sgpr_val,
+            );
+            let base = resolve_operand_u32(
+                module,
+                entry,
+                src2.unwrap_or(Rdna2Operand::InlineInt(0)),
+                vgpr_val,
+                sgpr_val,
+            );
+            let r = module.push_op(
+                entry,
+                IrType::U32,
+                IrOp::BfiB32 { mask, insert, base },
+                StageTag::Shared,
+            );
+            vgpr_val.insert(vdst, (r, IrType::U32));
+        }
+        VectorAluOp::VFrexpMantF32 => {
+            let x = resolve_operand_f32(module, entry, src0, vgpr_val, sgpr_val);
+            let r = module.push_op(entry, IrType::F32, IrOp::FrexpMantF32(x), StageTag::Shared);
+            vgpr_val.insert(vdst, (r, IrType::F32));
+        }
+        VectorAluOp::VLdexpF32 => {
+            let mant = resolve_operand_f32(module, entry, src0, vgpr_val, sgpr_val);
+            let exp_bits = resolve_operand_u32(
+                module,
+                entry,
+                src1.unwrap_or(Rdna2Operand::InlineInt(0)),
+                vgpr_val,
+                sgpr_val,
+            );
+            let r = module.push_op(
+                entry,
+                IrType::F32,
+                IrOp::LdexpF32 { mant, exp_bits },
+                StageTag::Shared,
+            );
             vgpr_val.insert(vdst, (r, IrType::F32));
         }
         VectorAluOp::VAddNcU32 => {

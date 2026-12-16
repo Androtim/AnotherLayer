@@ -21,6 +21,7 @@ pub mod pm4;
 pub mod pso_cache;
 pub mod render_graph;
 pub mod root_spill;
+pub mod rt_hybrid;
 pub mod skinning_particles;
 pub mod swapchain;
 pub mod taa_ibl;
@@ -148,6 +149,13 @@ pub use root_spill::{
     PUSH_CONSTANT_BUDGET_DWORDS, ROOT_SPILL_ALIGN_BYTES, ROOT_SPILL_FLAG_ACTIVE,
     SPILL_TRAILER_BYTES,
 };
+pub use rt_hybrid::{
+    build_m7_rt_gbuffer_frag_spv, build_m7_rt_gbuffer_vert_spv, build_m7_rt_hybrid_comp_spv,
+    build_m7_rt_hybrid_scene, execute_m7_rt_hybrid, reference_m7_rt_hybrid_cpu, BlasMeshData,
+    M7RtHybridRunResult, RtHybridInstanceGpu, RtHybridOracleOutput, RtHybridSceneData,
+    RtHybridUniforms, TlasInstanceDesc, VertexRtHybrid3d, M7_RT_BLAS_COUNT, M7_RT_HEIGHT,
+    M7_RT_INSTANCE_COUNT, M7_RT_OFFSCREEN_ARCH_ID, M7_RT_WIDTH,
+};
 pub use skinning_particles::{
     build_m6_particle_frag_spv, build_m6_particle_reset_comp_spv, build_m6_particle_sim_comp_spv,
     build_m6_particle_vert_spv, build_m6_skin_mesh_frag_spv, build_m6_skin_mesh_vert_spv,
@@ -197,13 +205,13 @@ pub use vulkan_3d::{
     M4_3D_READBACK_CHUNK_ROWS, M4_3D_WIDTH,
 };
 pub use vulkan_rt::{
-    execute_m6_wave_ballot, execute_rdna2_4k_rtoff, execute_rdna2_4k_rton,
-    execute_rdna2_compute_alu, execute_rdna2_compute_loop, execute_rdna2_expanded_tex_branch,
-    execute_rdna2_pkrtz, execute_rdna2_rayquery_triangle, execute_rdna2_ubo_compute,
-    execute_rdna2_valu, ComputeAluRunResult, ComputeLoopRunResult, ExpandedTexBranchRunResult,
-    M6WaveBallotRunResult, Parity4kRunResult, PkrtzRunResult, RayQueryRunResult,
-    UboComputeRunResult, UboPassDispatchResult, ValuRunResult, M4_4K_HEIGHT,
-    M4_4K_READBACK_CHUNK_BYTES, M4_4K_WIDTH, VALU_MAX_ULP,
+    execute_m6_wave_ballot, execute_m7_shader_isa_parity, execute_rdna2_4k_rtoff,
+    execute_rdna2_4k_rton, execute_rdna2_compute_alu, execute_rdna2_compute_loop,
+    execute_rdna2_expanded_tex_branch, execute_rdna2_pkrtz, execute_rdna2_rayquery_triangle,
+    execute_rdna2_ubo_compute, execute_rdna2_valu, ComputeAluRunResult, ComputeLoopRunResult,
+    ExpandedTexBranchRunResult, M6WaveBallotRunResult, M7ShaderIsaParityResult, Parity4kRunResult,
+    PkrtzRunResult, RayQueryRunResult, UboComputeRunResult, UboPassDispatchResult, ValuRunResult,
+    M4_4K_HEIGHT, M4_4K_READBACK_CHUNK_BYTES, M4_4K_WIDTH, VALU_MAX_ULP,
 };
 pub use vulkan_streaming::{
     ExternalVulkanPressure, VendorImageAlignmentInfo, VulkanPlacedBlock, VulkanSmallTextureHandle,

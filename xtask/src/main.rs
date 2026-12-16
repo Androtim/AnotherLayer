@@ -1253,6 +1253,24 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
         );
     }
 
+    if let Some(val) = load_json(
+        root,
+        "progress/traces/m7-rt-hybrid-hardware.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_live_hardware_trace(
+            &val,
+            "progress/traces/m7-rt-hybrid-hardware.json",
+            &mut violations,
+        );
+        validate_m7_rt_hybrid_trace(
+            &val,
+            "progress/traces/m7-rt-hybrid-hardware.json",
+            &mut violations,
+        );
+    }
+
     if violations.is_empty() {
         Ok(checked)
     } else {
@@ -2771,6 +2789,55 @@ fn validate_m7_volumetric_ssr_trace(val: &JsonVal, path: &str, violations: &mut 
                 path: path.to_owned(),
                 rule: "devlog-schema",
                 detail: format!("M7 Volumetric+SSR trace requires `{zero_key} == 0`"),
+            }),
+        }
+    }
+}
+
+fn validate_m7_rt_hybrid_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
+    let Some(obj) = val.as_obj() else {
+        return;
+    };
+    let Some(m7) = obj.get("m7_rt_hybrid").and_then(JsonVal::as_obj) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M7 RT Hybrid trace missing `m7_rt_hybrid` object".to_owned(),
+        });
+        return;
+    };
+    for (key, min_val) in [
+        ("width", 1280.0),
+        ("height", 720.0),
+        ("blas_count", 4.0),
+        ("tlas_instance_count", 8.0),
+        ("total_tlas_triangles", 200.0),
+        ("shadowed_pixels_gpu", 20_000.0),
+        ("reflection_hit_pixels_gpu", 80_000.0),
+        ("offscreen_arch_reflection_hits_gpu", 2_000.0),
+        ("shadow_contrast_ratio", 1.3),
+        ("ssim_vs_oracle", 0.999),
+    ] {
+        match m7.get(key) {
+            Some(JsonVal::Num(n)) if *n >= min_val => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M7 RT Hybrid trace requires `{key} >= {min_val}`"),
+            }),
+        }
+    }
+    for zero_key in [
+        "offscreen_arch_primary_pixels",
+        "nan_inf_pixels",
+        "depth_occlusion_inversions",
+    ] {
+        match m7.get(zero_key) {
+            Some(JsonVal::Num(n)) if *n == 0.0 => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M7 RT Hybrid trace requires `{zero_key} == 0`"),
             }),
         }
     }

@@ -581,6 +581,7 @@ fn encode_binding_kind(buf: &mut Vec<u8>, kind: BindingKind) {
         BindingKind::SampledImage2d => buf.push(5),
         BindingKind::SampledImage2dArray => buf.push(6),
         BindingKind::Sampler => buf.push(7),
+        BindingKind::SampledDepthImage2d => buf.push(8),
     }
 }
 

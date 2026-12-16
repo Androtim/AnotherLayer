@@ -253,7 +253,7 @@
           "label": "Missing Shader Ops & Lighting/Shadow/RT Artifact Fixes",
           "status": "in_progress",
           "acceptance_criteria": "Completes remaining RDNA2 shader opcodes and eliminates lighting, shadow, post-process, and ray-tracing artifacts.",
-          "evidence": "Stage 8 (M7) kicked off with Entry #28 --m7-volumetric-ssr on live RTX 4060 Ti: 3-pass Vulkan 1.4 Volumetric Fog / Henyey-Greenstein Light-Shaft Raymarching (32 steps, 2.00x shaft contrast) + View-Space Screen-Space Reflections (64+4 steps, 105,947 floor hit px matching oracle) + ACES Filmic Composite (SSIM=0.999825 vs CPU oracle, 0 NaN/Inf, 0 inversions, 4,574 us GPU -> progress/traces/m7-volumetric-ssr-hardware.json); remaining RDNA2 shader opcodes and RT edge cases queued next."
+          "evidence": "Stage 8 (M7) active with Entry #28 --m7-volumetric-ssr (1280x720 Volumetric Fog + View-Space SSR, 105,947 SSR hits, 2.00x shaft contrast, SSIM=0.999825, 4,574 us GPU -> progress/traces/m7-volumetric-ssr-hardware.json) and Entry #29 --m7-rt-hybrid + --m7-shader-isa on live RTX 4060 Ti: Vulkan 1.4 VK_KHR_acceleration_structure + VK_KHR_ray_query hybrid pipeline (4 BLAS, 10 TLAS inst, SSIM=0.999950 vs CPU oracle, 67,279 shadowed px at 1.41x contrast, 167,811 reflection hits including 15,143 off-screen overhead arch hits with 0 primary px, 0 NaN/Inf, 759 us GPU -> progress/traces/m7-rt-hybrid-hardware.json) plus 64-lane RDNA2 depth-compare (image_sample_c/lz), image_gather4, v_bfe_u32/i32, v_bfi_b32, v_frexp_mant_f32 & v_ldexp_f32 SPIR-V lowering & hardware execution parity (0 mismatches, max_diff=0.000000)."
         },
         {
           "id": "M7-G2",

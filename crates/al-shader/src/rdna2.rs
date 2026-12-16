@@ -220,6 +220,16 @@ pub enum VectorAluOp {
     VMaxF32,
     /// `V_MED3_F32` (VOP3 `0x157`): median of three f32 operands.
     VMed3F32,
+    /// `V_BFE_U32` (VOP3 `0x148`): unsigned bitfield extract `(src0 >> (src1 & 31)) & mask(src2 & 31)`.
+    VBfeU32,
+    /// `V_BFE_I32` (VOP3 `0x149`): signed bitfield extract with sign extension.
+    VBfeI32,
+    /// `V_BFI_B32` (VOP3 `0x14A`): bitfield insert `(src0 & src1) | (~src0 & src2)`.
+    VBfiB32,
+    /// `V_FREXP_MANT_F32` (VOP1 `0x40` / VOP3 `0x1C0`): IEEE-754 mantissa in `(-1, -0.5] U [0.5, 1)`.
+    VFrexpMantF32,
+    /// `V_LDEXP_F32` (VOP3 `0x362`): IEEE-754 scale `src0 * 2^src1`.
+    VLdexpF32,
     Unknown(u16),
 }
 
@@ -292,7 +302,8 @@ pub struct Rdna2Instruction {
     pub kind: Rdna2InsnKind,
 }
 
-/// Hardware texture sampling MIMG instruction (`IMAGE_SAMPLE` `0x20`, `IMAGE_SAMPLE_L` `0x24`, `IMAGE_SAMPLE_LZ` `0x27`).
+/// Hardware texture sampling MIMG instruction (`IMAGE_SAMPLE` `0x20`, `IMAGE_SAMPLE_L` `0x24`,
+/// `IMAGE_SAMPLE_LZ` `0x27`, `IMAGE_SAMPLE_C` `0x28`, `IMAGE_SAMPLE_C_LZ` `0x2F`, `IMAGE_GATHER4` `0x40`).
 // Spec: https://gpuopen.com/documentation/amd-isa-documentation/
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageSampleDesc {
@@ -307,6 +318,8 @@ pub struct ImageSampleDesc {
     pub unorm: bool,
     pub explicit_lod: bool,
     pub lod_zero: bool,
+    pub depth_compare: bool,
+    pub gather4: bool,
 }
 
 /// Detailed payload of a decoded RDNA2 instruction.
@@ -705,6 +718,7 @@ impl Rdna2Decoder {
             42 => VectorAluOp::VRcpF32,
             46 => VectorAluOp::VRsqF32,
             51 => VectorAluOp::VSqrtF32,
+            64 => VectorAluOp::VFrexpMantF32,
             other => VectorAluOp::Unknown(0x180 + u16::from(other)),
         };
         Ok(Rdna2Instruction {
@@ -793,6 +807,9 @@ impl Rdna2Decoder {
             0x11D => VectorAluOp::VXorB32,
             0x12B => VectorAluOp::VFmacF32,
             0x12F => VectorAluOp::VCvtPkrtzF16F32,
+            0x148 => VectorAluOp::VBfeU32,
+            0x149 => VectorAluOp::VBfeI32,
+            0x14A => VectorAluOp::VBfiB32,
             0x14B => VectorAluOp::VFmaF32,
             0x157 => VectorAluOp::VMed3F32,
             0x181 => VectorAluOp::VMovB32,
@@ -802,11 +819,18 @@ impl Rdna2Decoder {
             0x1AA => VectorAluOp::VRcpF32,
             0x1AE => VectorAluOp::VRsqF32,
             0x1B3 => VectorAluOp::VSqrtF32,
+            0x1C0 => VectorAluOp::VFrexpMantF32,
+            0x362 => VectorAluOp::VLdexpF32,
             other => VectorAluOp::Unknown(other),
         };
         let has_src2 = matches!(
             op,
-            VectorAluOp::VFmaF32 | VectorAluOp::VCndmaskB32 | VectorAluOp::VMed3F32
+            VectorAluOp::VFmaF32
+                | VectorAluOp::VCndmaskB32
+                | VectorAluOp::VMed3F32
+                | VectorAluOp::VBfeU32
+                | VectorAluOp::VBfeI32
+                | VectorAluOp::VBfiB32
         );
         let has_src1 = !(0x180..0x200).contains(&op_raw);
         Ok(Rdna2Instruction {
@@ -971,7 +995,7 @@ impl Rdna2Decoder {
             }
         }
 
-        if matches!(opcode, 0x20 | 0x24 | 0x27) {
+        if matches!(opcode, 0x20 | 0x24 | 0x27 | 0x28 | 0x2F | 0x40) {
             return Ok(Rdna2Instruction {
                 word_offset: pc,
                 word_len,
@@ -987,7 +1011,9 @@ impl Rdna2Decoder {
                     dmask,
                     unorm,
                     explicit_lod: opcode == 0x24,
-                    lod_zero: opcode == 0x27,
+                    lod_zero: matches!(opcode, 0x27 | 0x2F),
+                    depth_compare: matches!(opcode, 0x28 | 0x2F),
+                    gather4: opcode == 0x40,
                 }),
             });
         }
@@ -1471,6 +1497,70 @@ impl Rdna2Encoder {
         src1: Rdna2Operand,
         src2: Rdna2Operand,
     ) {
+        self.encode_vop3_3src(0x157, vdst, src0, src1, src2);
+    }
+
+    /// Encodes AMD RDNA2 `V_BFE_U32` (`VOP3` opcode `0x148` / `328`).
+    // Spec: https://gpuopen.com/documentation/amd-isa-documentation/
+    pub fn v_bfe_u32(
+        &mut self,
+        vdst: u8,
+        src0: Rdna2Operand,
+        src1: Rdna2Operand,
+        src2: Rdna2Operand,
+    ) {
+        self.encode_vop3_3src(0x148, vdst, src0, src1, src2);
+    }
+
+    /// Encodes AMD RDNA2 `V_BFE_I32` (`VOP3` opcode `0x149` / `329`).
+    // Spec: https://gpuopen.com/documentation/amd-isa-documentation/
+    pub fn v_bfe_i32(
+        &mut self,
+        vdst: u8,
+        src0: Rdna2Operand,
+        src1: Rdna2Operand,
+        src2: Rdna2Operand,
+    ) {
+        self.encode_vop3_3src(0x149, vdst, src0, src1, src2);
+    }
+
+    /// Encodes AMD RDNA2 `V_BFI_B32` (`VOP3` opcode `0x14A` / `330`).
+    // Spec: https://gpuopen.com/documentation/amd-isa-documentation/
+    pub fn v_bfi_b32(
+        &mut self,
+        vdst: u8,
+        src0: Rdna2Operand,
+        src1: Rdna2Operand,
+        src2: Rdna2Operand,
+    ) {
+        self.encode_vop3_3src(0x14A, vdst, src0, src1, src2);
+    }
+
+    /// Encodes AMD RDNA2 `V_FREXP_MANT_F32` (`VOP1` opcode `0x40` / `64`).
+    // Spec: https://gpuopen.com/documentation/amd-isa-documentation/
+    pub fn v_frexp_mant_f32(&mut self, vdst: u8, src0: Rdna2Operand) {
+        let (s0, lit) = src0.to_src9();
+        self.words
+            .push((0b011_1111 << 25) | (u32::from(vdst) << 17) | (0x40u32 << 9) | u32::from(s0));
+        if let Some(l) = lit {
+            self.words.push(l);
+        }
+    }
+
+    /// Encodes AMD RDNA2 `V_LDEXP_F32` (`VOP3` opcode `0x362` / `866`).
+    // Spec: https://gpuopen.com/documentation/amd-isa-documentation/
+    pub fn v_ldexp_f32(&mut self, vdst: u8, src0: Rdna2Operand, src1: Rdna2Operand) {
+        self.encode_vop3_3src(0x362, vdst, src0, src1, Rdna2Operand::InlineInt(0));
+    }
+
+    fn encode_vop3_3src(
+        &mut self,
+        opcode: u16,
+        vdst: u8,
+        src0: Rdna2Operand,
+        src1: Rdna2Operand,
+        src2: Rdna2Operand,
+    ) {
         let (s0, l0) = src0.to_src9();
         let (s1, l1) = src1.to_src9();
         let (s2, l2) = src2.to_src9();
@@ -1479,7 +1569,7 @@ impl Rdna2Encoder {
             "VOP3 can encode at most one 32-bit literal"
         );
         self.words
-            .push((0b110101 << 26) | (0x157u32 << 16) | u32::from(vdst));
+            .push((0b110101 << 26) | (u32::from(opcode & 0x3FF) << 16) | u32::from(vdst));
         self.words
             .push((u32::from(s2) << 18) | (u32::from(s1) << 9) | u32::from(s0));
         if let Some(l) = l0.or(l1).or(l2) {
@@ -1649,6 +1739,45 @@ impl Rdna2Encoder {
         dmask: u8,
     ) {
         self.encode_mimg_sample(0x27, vdst, vaddr_base, srsrc_sgpr, ssamp_sgpr, dmask);
+    }
+
+    /// Encodes AMD RDNA2 `IMAGE_SAMPLE_C` (`MIMG` opcode `0x28`, hardware depth-compare).
+    // Spec: https://gpuopen.com/documentation/amd-isa-documentation/
+    pub fn image_sample_c(
+        &mut self,
+        vdst: u8,
+        vaddr_base: u8,
+        srsrc_sgpr: u8,
+        ssamp_sgpr: u8,
+        dmask: u8,
+    ) {
+        self.encode_mimg_sample(0x28, vdst, vaddr_base, srsrc_sgpr, ssamp_sgpr, dmask);
+    }
+
+    /// Encodes AMD RDNA2 `IMAGE_SAMPLE_C_LZ` (`MIMG` opcode `0x2F`, hardware depth-compare at LOD 0).
+    // Spec: https://gpuopen.com/documentation/amd-isa-documentation/
+    pub fn image_sample_c_lz(
+        &mut self,
+        vdst: u8,
+        vaddr_base: u8,
+        srsrc_sgpr: u8,
+        ssamp_sgpr: u8,
+        dmask: u8,
+    ) {
+        self.encode_mimg_sample(0x2F, vdst, vaddr_base, srsrc_sgpr, ssamp_sgpr, dmask);
+    }
+
+    /// Encodes AMD RDNA2 `IMAGE_GATHER4` (`MIMG` opcode `0x40`, 4-texel component gather).
+    // Spec: https://gpuopen.com/documentation/amd-isa-documentation/
+    pub fn image_gather4(
+        &mut self,
+        vdst: u8,
+        vaddr_base: u8,
+        srsrc_sgpr: u8,
+        ssamp_sgpr: u8,
+        dmask: u8,
+    ) {
+        self.encode_mimg_sample(0x40, vdst, vaddr_base, srsrc_sgpr, ssamp_sgpr, dmask);
     }
 
     fn encode_mimg_sample(
@@ -2059,6 +2188,108 @@ mod tests {
                 bank_mask: 0xF,
                 bound_ctrl: true,
             }
+        ));
+    }
+
+    #[test]
+    fn decodes_and_encodes_m7_graphics_isa_ops() {
+        let mut enc = Rdna2Encoder::new();
+        enc.v_bfe_u32(
+            2,
+            Rdna2Operand::Vgpr(0),
+            Rdna2Operand::InlineInt(4),
+            Rdna2Operand::InlineInt(8),
+        );
+        enc.v_bfe_i32(
+            3,
+            Rdna2Operand::Vgpr(0),
+            Rdna2Operand::InlineInt(12),
+            Rdna2Operand::InlineInt(8),
+        );
+        enc.v_bfi_b32(
+            4,
+            Rdna2Operand::Literal32(0x00FF_00FF),
+            Rdna2Operand::Vgpr(1),
+            Rdna2Operand::Vgpr(2),
+        );
+        enc.v_frexp_mant_f32(5, Rdna2Operand::Vgpr(1));
+        enc.v_ldexp_f32(6, Rdna2Operand::Vgpr(5), Rdna2Operand::InlineInt(3));
+        enc.image_sample_c(7, 8, 0, 4, 0x1);
+        enc.image_sample_c_lz(8, 8, 0, 4, 0x1);
+        enc.image_gather4(10, 12, 8, 12, 0x2);
+        enc.s_endpgm();
+
+        let decoded = Rdna2Decoder::decode(&enc.finish()).expect("M7 graphics ISA ops decode");
+        assert_eq!(decoded.len(), 9);
+        assert!(matches!(
+            decoded[0].kind,
+            Rdna2InsnKind::VectorAlu {
+                op: VectorAluOp::VBfeU32,
+                vdst: 2,
+                ..
+            }
+        ));
+        assert!(matches!(
+            decoded[1].kind,
+            Rdna2InsnKind::VectorAlu {
+                op: VectorAluOp::VBfeI32,
+                vdst: 3,
+                ..
+            }
+        ));
+        assert!(matches!(
+            decoded[2].kind,
+            Rdna2InsnKind::VectorAlu {
+                op: VectorAluOp::VBfiB32,
+                vdst: 4,
+                ..
+            }
+        ));
+        assert!(matches!(
+            decoded[3].kind,
+            Rdna2InsnKind::VectorAlu {
+                op: VectorAluOp::VFrexpMantF32,
+                vdst: 5,
+                ..
+            }
+        ));
+        assert!(matches!(
+            decoded[4].kind,
+            Rdna2InsnKind::VectorAlu {
+                op: VectorAluOp::VLdexpF32,
+                vdst: 6,
+                ..
+            }
+        ));
+        assert!(matches!(
+            decoded[5].kind,
+            Rdna2InsnKind::ImageSample(ImageSampleDesc {
+                opcode: 0x28,
+                depth_compare: true,
+                lod_zero: false,
+                gather4: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            decoded[6].kind,
+            Rdna2InsnKind::ImageSample(ImageSampleDesc {
+                opcode: 0x2F,
+                depth_compare: true,
+                lod_zero: true,
+                gather4: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            decoded[7].kind,
+            Rdna2InsnKind::ImageSample(ImageSampleDesc {
+                opcode: 0x40,
+                depth_compare: false,
+                gather4: true,
+                dmask: 0x2,
+                ..
+            })
         ));
     }
 }

@@ -58,6 +58,9 @@ const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 const OP_COMPOSITE_EXTRACT: u16 = 81;
 const OP_SAMPLED_IMAGE: u16 = 86;
 const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
+const OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD: u16 = 89;
+const OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD: u16 = 90;
+const OP_IMAGE_GATHER: u16 = 96;
 const OP_CONVERT_F_TO_U: u16 = 109;
 const OP_CONVERT_U_TO_F: u16 = 112;
 const OP_U_CONVERT: u16 = 113;
@@ -84,6 +87,9 @@ const OP_SHIFT_RIGHT_LOGICAL: u16 = 194;
 const OP_BITWISE_OR: u16 = 197;
 const OP_BITWISE_XOR: u16 = 198;
 const OP_BITWISE_AND: u16 = 199;
+const OP_NOT: u16 = 200;
+const OP_BIT_FIELD_S_EXTRACT: u16 = 202;
+const OP_BIT_FIELD_U_EXTRACT: u16 = 203;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpAtomicIAdd
 const OP_ATOMIC_I_ADD: u16 = 234;
 const OP_PHI: u16 = 245;
@@ -161,6 +167,8 @@ const GLSL_STD_450_INVERSE_SQRT: u32 = 32;
 const GLSL_STD_450_FMIN: u32 = 37;
 const GLSL_STD_450_FMAX: u32 = 40;
 const GLSL_STD_450_FMA: u32 = 50;
+const GLSL_STD_450_FREXP_STRUCT: u32 = 52;
+const GLSL_STD_450_LDEXP: u32 = 53;
 
 const SCOPE_DEVICE: u32 = 1;
 const SCOPE_SUBGROUP: u32 = 3;
@@ -275,6 +283,8 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
 
     let mut uses_ray_query = false;
     let mut uses_image_sampling = false;
+    let mut uses_depth_image_sampling = false;
+    let mut uses_frexp_struct = false;
     let mut uses_bindless_descriptors = false;
     let mut uses_subgroup = false;
     let mut uses_subgroup_arithmetic = false;
@@ -321,6 +331,21 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                 IrOp::SampleTexture2dArray { .. } => {
                     uses_image_sampling = true;
                     uses_bindless_descriptors = true;
+                }
+                IrOp::SampleTexture2dDref { .. } => {
+                    uses_image_sampling = true;
+                    uses_depth_image_sampling = true;
+                    const_f32s.insert(0.0f32.to_bits());
+                }
+                IrOp::GatherTexture2d { component, .. } => {
+                    uses_image_sampling = true;
+                    const_u32s.insert((*component).min(3));
+                }
+                IrOp::BfeU32 { .. } | IrOp::BfeI32 { .. } => {
+                    const_u32s.insert(0x1F);
+                }
+                IrOp::FrexpMantF32(_) => {
+                    uses_frexp_struct = true;
                 }
                 IrOp::UniformLoadScalar { dword_index, .. } => {
                     const_u32s.insert(*dword_index);
@@ -381,6 +406,10 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
         match b.kind {
             BindingKind::SampledImage2d | BindingKind::Sampler => {
                 uses_image_sampling = true;
+            }
+            BindingKind::SampledDepthImage2d => {
+                uses_image_sampling = true;
+                uses_depth_image_sampling = true;
             }
             BindingKind::SampledImage2dArray => {
                 uses_image_sampling = true;
@@ -521,6 +550,26 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
     } else {
         None
     };
+    let t_img_2d_depth = if uses_depth_image_sampling {
+        Some(w.alloc_id())
+    } else {
+        None
+    };
+    let t_ptr_img_2d_depth = if uses_depth_image_sampling {
+        Some(w.alloc_id())
+    } else {
+        None
+    };
+    let t_sampled_img_2d_depth = if uses_depth_image_sampling {
+        Some(w.alloc_id())
+    } else {
+        None
+    };
+    let t_frexp_struct = if uses_frexp_struct {
+        Some(w.alloc_id())
+    } else {
+        None
+    };
 
     struct BindingTypes {
         binding: u32,
@@ -565,6 +614,17 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                     arr_ty: 0,
                     struct_ty: 0,
                     ptr_struct_ty: t_ptr_img_2d.unwrap_or_else(|| w.alloc_id()),
+                    ptr_elem_ty: 0,
+                    var_id: w.alloc_id(),
+                });
+            }
+            BindingKind::SampledDepthImage2d => {
+                binding_infos.push(BindingTypes {
+                    binding: b.binding,
+                    kind: b.kind,
+                    arr_ty: 0,
+                    struct_ty: 0,
+                    ptr_struct_ty: t_ptr_img_2d_depth.unwrap_or_else(|| w.alloc_id()),
                     ptr_elem_ty: 0,
                     var_id: w.alloc_id(),
                 });
@@ -746,6 +806,7 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
             }
             BindingKind::AccelerationStructure
             | BindingKind::SampledImage2d
+            | BindingKind::SampledDepthImage2d
             | BindingKind::SampledImage2dArray
             | BindingKind::Sampler => {
                 w.emit(OP_DECORATE, &[bi.var_id, DEC_DESCRIPTOR_SET, 0]);
@@ -819,6 +880,17 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
         w.emit(OP_TYPE_SAMPLER, &[samp]);
         w.emit(OP_TYPE_POINTER, &[ptr_samp, SC_UNIFORM_CONSTANT, samp]);
         w.emit(OP_TYPE_SAMPLED_IMAGE, &[simg, img]);
+    }
+    if let (Some(dimg), Some(ptr_dimg), Some(sdimg)) =
+        (t_img_2d_depth, t_ptr_img_2d_depth, t_sampled_img_2d_depth)
+    {
+        // OpTypeImage %f32 2D(1) Depth=1 Arrayed=0 MS=0 Sampled=1 Unknown(0)
+        w.emit(OP_TYPE_IMAGE, &[dimg, t_f32, 1, 1, 0, 0, 1, 0]);
+        w.emit(OP_TYPE_POINTER, &[ptr_dimg, SC_UNIFORM_CONSTANT, dimg]);
+        w.emit(OP_TYPE_SAMPLED_IMAGE, &[sdimg, dimg]);
+    }
+    if let Some(frexp_st) = t_frexp_struct {
+        w.emit(OP_TYPE_STRUCT, &[frexp_st, t_f32, t_i32]);
     }
 
     // 8. Scalar/Vector/Base Types & Constants (constants must precede OpTypeArray)
@@ -900,6 +972,7 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
             }
             BindingKind::AccelerationStructure
             | BindingKind::SampledImage2d
+            | BindingKind::SampledDepthImage2d
             | BindingKind::Sampler => {}
         }
     }
@@ -924,6 +997,7 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
         let sc = match bi.kind {
             BindingKind::AccelerationStructure
             | BindingKind::SampledImage2d
+            | BindingKind::SampledDepthImage2d
             | BindingKind::SampledImage2dArray
             | BindingKind::Sampler => SC_UNIFORM_CONSTANT,
             BindingKind::UniformBuffer { .. } => SC_UNIFORM,
@@ -1204,6 +1278,89 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                     w.emit(
                         OP_SHIFT_RIGHT_LOGICAL,
                         &[res_ty, id, lookup(*a)?, lookup(*b)?],
+                    );
+                    val_map.insert(inst.result.unwrap(), id);
+                }
+                IrOp::BfeU32 {
+                    base,
+                    offset,
+                    width,
+                } => {
+                    let mask_5 = u32_map[&0x1F];
+                    let off5 = w.alloc_id();
+                    w.emit(OP_BITWISE_AND, &[t_u32, off5, lookup(*offset)?, mask_5]);
+                    let wid5 = w.alloc_id();
+                    w.emit(OP_BITWISE_AND, &[t_u32, wid5, lookup(*width)?, mask_5]);
+                    let id = w.alloc_id();
+                    w.emit(
+                        OP_BIT_FIELD_U_EXTRACT,
+                        &[t_u32, id, lookup(*base)?, off5, wid5],
+                    );
+                    val_map.insert(inst.result.unwrap(), id);
+                }
+                IrOp::BfeI32 {
+                    base,
+                    offset,
+                    width,
+                } => {
+                    let mask_5 = u32_map[&0x1F];
+                    let off5 = w.alloc_id();
+                    w.emit(OP_BITWISE_AND, &[t_u32, off5, lookup(*offset)?, mask_5]);
+                    let wid5 = w.alloc_id();
+                    w.emit(OP_BITWISE_AND, &[t_u32, wid5, lookup(*width)?, mask_5]);
+                    let base_i = w.alloc_id();
+                    w.emit(OP_BITCAST, &[t_i32, base_i, lookup(*base)?]);
+                    let ext_i = w.alloc_id();
+                    w.emit(OP_BIT_FIELD_S_EXTRACT, &[t_i32, ext_i, base_i, off5, wid5]);
+                    let id = w.alloc_id();
+                    w.emit(OP_BITCAST, &[t_u32, id, ext_i]);
+                    val_map.insert(inst.result.unwrap(), id);
+                }
+                IrOp::BfiB32 { mask, insert, base } => {
+                    let vm = lookup(*mask)?;
+                    let vi = lookup(*insert)?;
+                    let vb = lookup(*base)?;
+                    let a = w.alloc_id();
+                    w.emit(OP_BITWISE_AND, &[t_u32, a, vm, vi]);
+                    let not_m = w.alloc_id();
+                    w.emit(OP_NOT, &[t_u32, not_m, vm]);
+                    let b = w.alloc_id();
+                    w.emit(OP_BITWISE_AND, &[t_u32, b, not_m, vb]);
+                    let id = w.alloc_id();
+                    w.emit(OP_BITWISE_OR, &[t_u32, id, a, b]);
+                    val_map.insert(inst.result.unwrap(), id);
+                }
+                IrOp::FrexpMantF32(x) => {
+                    let st_ty = t_frexp_struct.unwrap();
+                    let st_id = w.alloc_id();
+                    w.emit(
+                        OP_EXT_INST,
+                        &[
+                            st_ty,
+                            st_id,
+                            glsl_ext,
+                            GLSL_STD_450_FREXP_STRUCT,
+                            lookup(*x)?,
+                        ],
+                    );
+                    let id = w.alloc_id();
+                    w.emit(OP_COMPOSITE_EXTRACT, &[t_f32, id, st_id, 0]);
+                    val_map.insert(inst.result.unwrap(), id);
+                }
+                IrOp::LdexpF32 { mant, exp_bits } => {
+                    let exp_i = w.alloc_id();
+                    w.emit(OP_BITCAST, &[t_i32, exp_i, lookup(*exp_bits)?]);
+                    let id = w.alloc_id();
+                    w.emit(
+                        OP_EXT_INST,
+                        &[
+                            t_f32,
+                            id,
+                            glsl_ext,
+                            GLSL_STD_450_LDEXP,
+                            lookup(*mant)?,
+                            exp_i,
+                        ],
                     );
                     val_map.insert(inst.result.unwrap(), id);
                 }
@@ -1507,6 +1664,126 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                         &[t_v4f32, texel_id, si_val, lookup(*uv)?, 0x2, lookup(*lod)?],
                     );
                     val_map.insert(inst.result.unwrap(), texel_id);
+                }
+                IrOp::SampleTexture2dDref {
+                    image_binding,
+                    sampler_binding,
+                    uv,
+                    dref,
+                    explicit_lod_zero,
+                } => {
+                    let img_bi = binding_infos
+                        .iter()
+                        .find(|b| {
+                            b.binding == *image_binding
+                                && matches!(
+                                    b.kind,
+                                    BindingKind::SampledDepthImage2d | BindingKind::SampledImage2d
+                                )
+                        })
+                        .ok_or_else(|| {
+                            AlError::invalid_input(
+                                "shader::spirv",
+                                format!("missing SampledDepthImage2d binding {image_binding}"),
+                            )
+                        })?;
+                    let samp_bi = binding_infos
+                        .iter()
+                        .find(|b| {
+                            b.binding == *sampler_binding && matches!(b.kind, BindingKind::Sampler)
+                        })
+                        .ok_or_else(|| {
+                            AlError::invalid_input(
+                                "shader::spirv",
+                                format!("missing Sampler binding {sampler_binding}"),
+                            )
+                        })?;
+                    let is_depth = matches!(img_bi.kind, BindingKind::SampledDepthImage2d);
+                    let img_ty = if is_depth {
+                        t_img_2d_depth.unwrap()
+                    } else {
+                        t_img_2d.unwrap()
+                    };
+                    let si_ty = if is_depth {
+                        t_sampled_img_2d_depth.unwrap()
+                    } else {
+                        t_sampled_img_2d.unwrap()
+                    };
+                    let samp_ty = t_sampler.unwrap();
+                    let img_val = w.alloc_id();
+                    let samp_val = w.alloc_id();
+                    let si_val = w.alloc_id();
+                    let dref_out = w.alloc_id();
+                    w.emit(OP_LOAD, &[img_ty, img_val, img_bi.var_id]);
+                    w.emit(OP_LOAD, &[samp_ty, samp_val, samp_bi.var_id]);
+                    w.emit(OP_SAMPLED_IMAGE, &[si_ty, si_val, img_val, samp_val]);
+                    if !*explicit_lod_zero && module.stage == ShaderStage::Fragment {
+                        w.emit(
+                            OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD,
+                            &[t_f32, dref_out, si_val, lookup(*uv)?, lookup(*dref)?],
+                        );
+                    } else {
+                        let lod_zero = f32_map[&0.0f32.to_bits()];
+                        w.emit(
+                            OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD,
+                            &[
+                                t_f32,
+                                dref_out,
+                                si_val,
+                                lookup(*uv)?,
+                                lookup(*dref)?,
+                                0x2,
+                                lod_zero,
+                            ],
+                        );
+                    }
+                    val_map.insert(inst.result.unwrap(), dref_out);
+                }
+                IrOp::GatherTexture2d {
+                    image_binding,
+                    sampler_binding,
+                    uv,
+                    component,
+                } => {
+                    let img_bi = binding_infos
+                        .iter()
+                        .find(|b| {
+                            b.binding == *image_binding
+                                && matches!(b.kind, BindingKind::SampledImage2d)
+                        })
+                        .ok_or_else(|| {
+                            AlError::invalid_input(
+                                "shader::spirv",
+                                format!("missing SampledImage2d binding {image_binding}"),
+                            )
+                        })?;
+                    let samp_bi = binding_infos
+                        .iter()
+                        .find(|b| {
+                            b.binding == *sampler_binding && matches!(b.kind, BindingKind::Sampler)
+                        })
+                        .ok_or_else(|| {
+                            AlError::invalid_input(
+                                "shader::spirv",
+                                format!("missing Sampler binding {sampler_binding}"),
+                            )
+                        })?;
+                    let img_ty = t_img_2d.unwrap();
+                    let samp_ty = t_sampler.unwrap();
+                    let si_ty = t_sampled_img_2d.unwrap();
+                    let img_val = w.alloc_id();
+                    let samp_val = w.alloc_id();
+                    let si_val = w.alloc_id();
+                    let gather_id = w.alloc_id();
+                    let comp_id = u32_map[&(*component).min(3)];
+                    w.emit(OP_LOAD, &[img_ty, img_val, img_bi.var_id]);
+                    w.emit(OP_LOAD, &[samp_ty, samp_val, samp_bi.var_id]);
+                    w.emit(OP_SAMPLED_IMAGE, &[si_ty, si_val, img_val, samp_val]);
+                    w.emit(
+                        OP_IMAGE_GATHER,
+                        &[t_v4f32, gather_id, si_val, lookup(*uv)?, comp_id],
+                    );
+                    val_map.insert(inst.result.unwrap(), gather_id);
                 }
                 IrOp::SampleTexture2dArray {
                     image_array_binding,
@@ -2090,7 +2367,10 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_TYPE_SAMPLER
             | OP_TYPE_SAMPLED_IMAGE
             | OP_SAMPLED_IMAGE
-            | OP_IMAGE_SAMPLE_EXPLICIT_LOD => {
+            | OP_IMAGE_SAMPLE_EXPLICIT_LOD
+            | OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD
+            | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+            | OP_IMAGE_GATHER => {
                 uses_image_sampling = true;
             }
             OP_SELECTION_MERGE => {
@@ -2146,6 +2426,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_COMPOSITE_EXTRACT
             | OP_SAMPLED_IMAGE
             | OP_IMAGE_SAMPLE_EXPLICIT_LOD
+            | OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD
+            | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+            | OP_IMAGE_GATHER
             | OP_CONVERT_F_TO_U
             | OP_CONVERT_U_TO_F
             | OP_U_CONVERT
@@ -2172,6 +2455,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_BITWISE_OR
             | OP_BITWISE_XOR
             | OP_BITWISE_AND
+            | OP_NOT
+            | OP_BIT_FIELD_S_EXTRACT
+            | OP_BIT_FIELD_U_EXTRACT
             | OP_ATOMIC_I_ADD
             | OP_PHI
             | OP_EXT_INST
@@ -4907,6 +5193,435 @@ pub fn compile_m6_wave_ballot_shader(
     )
 }
 
+/// CPU reference output for [`compile_m7_bitfield_frexp_ldexp_shader`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct M7BitfieldFrexpLdexpReference {
+    pub bfe_u32: Vec<u32>,
+    pub bfe_i32: Vec<u32>,
+    pub bfi_b32: Vec<u32>,
+    pub frexp_mant: Vec<f32>,
+    pub ldexp_out: Vec<f32>,
+}
+
+/// Computes the exact IEEE-754 / RDNA2 reference outputs for `v_bfe_u32`, `v_bfe_i32`,
+/// `v_bfi_b32`, `v_frexp_mant_f32`, and `v_ldexp_f32`.
+#[must_use]
+pub fn reference_m7_bitfield_frexp_ldexp(
+    in_u32: &[u32],
+    in_f32: &[f32],
+) -> M7BitfieldFrexpLdexpReference {
+    let n = in_u32.len().min(in_f32.len());
+    let mut bfe_u32 = Vec::with_capacity(n);
+    let mut bfe_i32 = Vec::with_capacity(n);
+    let mut bfi_b32 = Vec::with_capacity(n);
+    let mut frexp_mant = Vec::with_capacity(n);
+    let mut ldexp_out = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let val = in_u32[i];
+        let u_ext = (val >> 4) & 0xFF;
+        let raw_8 = ((val >> 12) & 0xFF) as i32;
+        let s_ext = ((raw_8 << 24) >> 24) as u32;
+        let ins = (0x00FF_00FF & val) | (!0x00FF_00FF & 0xAAAA_5555);
+
+        let f = in_f32[i];
+        let mant = if f == 0.0 || !f.is_finite() {
+            f
+        } else {
+            let bits = f.to_bits();
+            // Normalized IEEE-754 significand in (-1.0, -0.5] U [0.5, 1.0): exponent = -1 -> biased 126 (0x3F00_0000).
+            f32::from_bits((bits & 0x807F_FFFF) | 0x3F00_0000)
+        };
+        let scaled = mant * 8.0; // ldexp(mant, 3)
+
+        bfe_u32.push(u_ext);
+        bfe_i32.push(s_ext);
+        bfi_b32.push(ins);
+        frexp_mant.push(mant);
+        ldexp_out.push(scaled);
+    }
+
+    M7BitfieldFrexpLdexpReference {
+        bfe_u32,
+        bfe_i32,
+        bfi_b32,
+        frexp_mant,
+        ldexp_out,
+    }
+}
+
+/// Builds an AMD RDNA2 compute kernel exercising `v_bfe_u32`, `v_bfe_i32`, `v_bfi_b32`,
+/// `v_frexp_mant_f32`, and `v_ldexp_f32`.
+#[must_use]
+pub fn build_rdna2_m7_bitfield_frexp_ldexp_program() -> Vec<u32> {
+    let mut enc = Rdna2Encoder::new();
+    // Load u32 input from binding 0 (s[0:3]) into v1, f32 input from binding 1 (s[4:7]) into v2.
+    enc.buffer_load_dword(1, 0, 0, 0);
+    enc.buffer_load_dword(2, 0, 4, 0);
+    // v_bfe_u32 v3, v1, 4, 8
+    enc.v_bfe_u32(
+        3,
+        Rdna2Operand::Vgpr(1),
+        Rdna2Operand::InlineInt(4),
+        Rdna2Operand::InlineInt(8),
+    );
+    // v_bfe_i32 v4, v1, 12, 8
+    enc.v_bfe_i32(
+        4,
+        Rdna2Operand::Vgpr(1),
+        Rdna2Operand::InlineInt(12),
+        Rdna2Operand::InlineInt(8),
+    );
+    // v_bfi_b32 v5, 0x00FF00FF, v1, v6 (v6 = 0xAAAA5555)
+    enc.v_mov_b32(6, Rdna2Operand::Literal32(0xAAAA_5555));
+    enc.v_bfi_b32(
+        5,
+        Rdna2Operand::Literal32(0x00FF_00FF),
+        Rdna2Operand::Vgpr(1),
+        Rdna2Operand::Vgpr(6),
+    );
+    // v_frexp_mant_f32 v7, v2
+    enc.v_frexp_mant_f32(7, Rdna2Operand::Vgpr(2));
+    // v_ldexp_f32 v8, v7, 3
+    enc.v_ldexp_f32(8, Rdna2Operand::Vgpr(7), Rdna2Operand::InlineInt(3));
+    // Store outputs to bindings 2..=6 (s[8:11]..s[24:27]).
+    enc.buffer_store_dword(3, 0, 8, 0);
+    enc.buffer_store_dword(4, 0, 12, 0);
+    enc.buffer_store_dword(5, 0, 16, 0);
+    enc.buffer_store_dword(7, 0, 20, 0);
+    enc.buffer_store_dword(8, 0, 24, 0);
+    enc.s_endpgm();
+    enc.finish()
+}
+
+/// Compiles the M7 RDNA2 bitfield + frexp/ldexp compute shader to SPIR-V 1.5.
+pub fn compile_m7_bitfield_frexp_ldexp_shader(
+    wave_target: WaveTarget,
+    recorder: Option<&FlightRecorder>,
+) -> Result<CompiledRdna2Shader, AlError> {
+    let words = build_rdna2_m7_bitfield_frexp_ldexp_program();
+    let bindings = vec![
+        BindingDesc {
+            set: 0,
+            binding: 0,
+            kind: BindingKind::StorageBufferU32 { readonly: true },
+            name: "in_u32".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 1,
+            kind: BindingKind::StorageBufferF32 { readonly: true },
+            name: "in_f32".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 2,
+            kind: BindingKind::StorageBufferU32 { readonly: false },
+            name: "out_bfe_u32".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 3,
+            kind: BindingKind::StorageBufferU32 { readonly: false },
+            name: "out_bfe_i32".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 4,
+            kind: BindingKind::StorageBufferU32 { readonly: false },
+            name: "out_bfi_b32".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 5,
+            kind: BindingKind::StorageBufferF32 { readonly: false },
+            name: "out_frexp_mant".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 6,
+            kind: BindingKind::StorageBufferF32 { readonly: false },
+            name: "out_ldexp".to_owned(),
+        },
+    ];
+    compile_rdna2_to_spirv(
+        "m7_rdna2_bitfield_frexp_ldexp",
+        ShaderStage::Compute,
+        [64, 1, 1],
+        bindings,
+        &words,
+        wave_target,
+        recorder,
+    )
+}
+
+/// Builds an AMD RDNA2 compute kernel exercising `image_sample_c_lz` (`0x2F`) and
+/// `image_gather4` (`0x40`) across 64 lanes.
+#[must_use]
+pub fn build_rdna2_m7_depth_gather_compute_program() -> Vec<u32> {
+    let mut enc = Rdna2Encoder::new();
+    // binding 0: dref -> v16, binding 1: u -> v17, binding 2: v -> v18
+    enc.buffer_load_dword(16, 0, 0, 0);
+    enc.buffer_load_dword(17, 0, 4, 0);
+    enc.buffer_load_dword(18, 0, 8, 0);
+    // image_sample_c_lz v20, v[16:18], s[12:15] (binding 3), s[16:19] (binding 4), dmask=0x1
+    enc.image_sample_c_lz(20, 16, 12, 16, 0x1);
+    // Copy (u, v) to v24..v25 for image_gather4
+    enc.v_mov_b32(24, Rdna2Operand::Vgpr(17));
+    enc.v_mov_b32(25, Rdna2Operand::Vgpr(18));
+    // image_gather4 v[28:31], v[24:25], s[20:23] (binding 5), s[24:27] (binding 6), dmask=0x2 (Green)
+    enc.image_gather4(28, 24, 20, 24, 0x2);
+    // Store results to bindings 7..=11 (s[28:31]..s[44:47])
+    enc.buffer_store_dword(20, 0, 28, 0);
+    enc.buffer_store_dword(28, 0, 32, 0);
+    enc.buffer_store_dword(29, 0, 36, 0);
+    enc.buffer_store_dword(30, 0, 40, 0);
+    enc.buffer_store_dword(31, 0, 44, 0);
+    enc.s_endpgm();
+    enc.finish()
+}
+
+/// Compiles the M7 RDNA2 `image_sample_c_lz` + `image_gather4` compute shader to SPIR-V 1.5.
+pub fn compile_m7_depth_gather_compute_shader(
+    wave_target: WaveTarget,
+    recorder: Option<&FlightRecorder>,
+) -> Result<CompiledRdna2Shader, AlError> {
+    let words = build_rdna2_m7_depth_gather_compute_program();
+    let bindings = vec![
+        BindingDesc {
+            set: 0,
+            binding: 0,
+            kind: BindingKind::StorageBufferF32 { readonly: true },
+            name: "in_dref".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 1,
+            kind: BindingKind::StorageBufferF32 { readonly: true },
+            name: "in_u".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 2,
+            kind: BindingKind::StorageBufferF32 { readonly: true },
+            name: "in_v".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 3,
+            kind: BindingKind::SampledDepthImage2d,
+            name: "shadow_depth".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 4,
+            kind: BindingKind::Sampler,
+            name: "shadow_cmp_sampler".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 5,
+            kind: BindingKind::SampledImage2d,
+            name: "gather_tex".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 6,
+            kind: BindingKind::Sampler,
+            name: "gather_sampler".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 7,
+            kind: BindingKind::StorageBufferF32 { readonly: false },
+            name: "out_dref".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 8,
+            kind: BindingKind::StorageBufferF32 { readonly: false },
+            name: "out_gather_x".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 9,
+            kind: BindingKind::StorageBufferF32 { readonly: false },
+            name: "out_gather_y".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 10,
+            kind: BindingKind::StorageBufferF32 { readonly: false },
+            name: "out_gather_z".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 11,
+            kind: BindingKind::StorageBufferF32 { readonly: false },
+            name: "out_gather_w".to_owned(),
+        },
+    ];
+    compile_rdna2_to_spirv(
+        "m7_rdna2_depth_gather_compute",
+        ShaderStage::Compute,
+        [64, 1, 1],
+        bindings,
+        &words,
+        wave_target,
+        recorder,
+    )
+}
+
+/// Builds an AMD RDNA2 Fragment shader exercising `image_sample_c` (`0x28`, implicit LOD
+/// `OpImageSampleDrefImplicitLod`) and `image_gather4` (`0x40`, `OpImageGather`).
+#[must_use]
+pub fn build_rdna2_m7_depth_gather_fragment_program() -> Vec<u32> {
+    let mut enc = Rdna2Encoder::new();
+    // Inputs: v0=u, v1=v, v2=dref
+    // Arrange v16=dref, v17=u, v18=v for image_sample_c
+    enc.v_mov_b32(16, Rdna2Operand::Vgpr(2));
+    enc.v_mov_b32(17, Rdna2Operand::Vgpr(0));
+    enc.v_mov_b32(18, Rdna2Operand::Vgpr(1));
+    // binding 0: SampledDepthImage2d (s[0:3]), binding 1: Sampler (s[4:7])
+    enc.image_sample_c(20, 16, 0, 4, 0x1);
+    // binding 2: SampledImage2d (s[8:11]), binding 3: Sampler (s[12:15])
+    enc.v_mov_b32(22, Rdna2Operand::Vgpr(0));
+    enc.v_mov_b32(23, Rdna2Operand::Vgpr(1));
+    enc.image_gather4(24, 22, 8, 12, 0x1);
+    // Multiply gathered components by shadow factor v20 and export MRT0
+    enc.v_mul_f32(24, Rdna2Operand::Vgpr(24), 20);
+    enc.v_mul_f32(25, Rdna2Operand::Vgpr(25), 20);
+    enc.v_mul_f32(26, Rdna2Operand::Vgpr(26), 20);
+    enc.v_mov_b32(27, Rdna2Operand::InlineFloatBits(1.0f32.to_bits()));
+    enc.exp(0, 0xF, false, true, [24, 25, 26, 27]);
+    enc.s_endpgm();
+    enc.finish()
+}
+
+/// Compiles the M7 RDNA2 `image_sample_c` + `image_gather4` Fragment shader to SPIR-V 1.5.
+pub fn compile_m7_depth_gather_fragment_shader(
+    wave_target: WaveTarget,
+    recorder: Option<&FlightRecorder>,
+) -> Result<CompiledRdna2Shader, AlError> {
+    let words = build_rdna2_m7_depth_gather_fragment_program();
+    let bindings = vec![
+        BindingDesc {
+            set: 0,
+            binding: 0,
+            kind: BindingKind::SampledDepthImage2d,
+            name: "shadow_depth".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 1,
+            kind: BindingKind::Sampler,
+            name: "shadow_cmp_sampler".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 2,
+            kind: BindingKind::SampledImage2d,
+            name: "gather_tex".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 3,
+            kind: BindingKind::Sampler,
+            name: "gather_sampler".to_owned(),
+        },
+    ];
+    let inputs = vec![
+        StageInputAttr {
+            location: 0,
+            ty: IrType::Vec2F32,
+            base_vgpr: 0,
+        },
+        StageInputAttr {
+            location: 1,
+            ty: IrType::F32,
+            base_vgpr: 2,
+        },
+    ];
+    compile_rdna2_to_spirv_with_inputs(
+        "m7_rdna2_depth_gather_fragment",
+        ShaderStage::Fragment,
+        [1, 1, 1],
+        bindings,
+        &inputs,
+        &words,
+        wave_target,
+        recorder,
+    )
+}
+
+/// CPU reference output for [`compile_m7_depth_gather_compute_shader`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct M7DepthGatherReference {
+    pub dref_compare: Vec<f32>,
+    pub gather_x: Vec<f32>,
+    pub gather_y: Vec<f32>,
+    pub gather_z: Vec<f32>,
+    pub gather_w: Vec<f32>,
+}
+
+/// Computes exact Vulkan `OpImageSampleDrefExplicitLod` (`LESS_OR_EQUAL`) + `OpImageGather`
+/// (bilinear 4-texel footprint `(i0,j1), (i1,j1), (i1,j0), (i0,j0)`) reference outputs.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn reference_m7_depth_gather(
+    dref: &[f32],
+    u_coords: &[f32],
+    v_coords: &[f32],
+    depth_tex: &[f32],
+    color_rgba8: &[u8],
+    tex_w: u32,
+    tex_h: u32,
+    component: usize,
+) -> M7DepthGatherReference {
+    let n = dref.len().min(u_coords.len()).min(v_coords.len());
+    let mut dref_compare = Vec::with_capacity(n);
+    let mut gather_x = Vec::with_capacity(n);
+    let mut gather_y = Vec::with_capacity(n);
+    let mut gather_z = Vec::with_capacity(n);
+    let mut gather_w = Vec::with_capacity(n);
+
+    let clamp_coord = |c: i32, max: u32| -> usize { c.clamp(0, (max as i32) - 1) as usize };
+    let sample_rgba = |x: usize, y: usize| -> f32 {
+        let idx = (y * (tex_w as usize) + x) * 4 + component;
+        f32::from(color_rgba8[idx]) / 255.0
+    };
+
+    for idx in 0..n {
+        let u = u_coords[idx].clamp(0.0, 1.0);
+        let v = v_coords[idx].clamp(0.0, 1.0);
+        // Nearest depth compare (`VK_COMPARE_OP_LESS_OR_EQUAL`: dref <= depth_texel -> 1.0 else 0.0)
+        let dx = clamp_coord((u * (tex_w as f32)).floor() as i32, tex_w);
+        let dy = clamp_coord((v * (tex_h as f32)).floor() as i32, tex_h);
+        let tex_d = depth_tex[dy * (tex_w as usize) + dx];
+        dref_compare.push(if dref[idx] <= tex_d { 1.0 } else { 0.0 });
+
+        // Vulkan OpImageGather footprint: (i0, j1), (i1, j1), (i1, j0), (i0, j0)
+        let fx = u * (tex_w as f32) - 0.5;
+        let fy = v * (tex_h as f32) - 0.5;
+        let i0 = clamp_coord(fx.floor() as i32, tex_w);
+        let j0 = clamp_coord(fy.floor() as i32, tex_h);
+        let i1 = clamp_coord(fx.floor() as i32 + 1, tex_w);
+        let j1 = clamp_coord(fy.floor() as i32 + 1, tex_h);
+        gather_x.push(sample_rgba(i0, j1));
+        gather_y.push(sample_rgba(i1, j1));
+        gather_z.push(sample_rgba(i1, j0));
+        gather_w.push(sample_rgba(i0, j0));
+    }
+
+    M7DepthGatherReference {
+        dref_compare,
+        gather_x,
+        gather_y,
+        gather_z,
+        gather_w,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4952,6 +5667,17 @@ mod tests {
             ("OpCompositeExtract", OP_COMPOSITE_EXTRACT, 81),
             ("OpSampledImage", OP_SAMPLED_IMAGE, 86),
             ("OpImageSampleExplicitLod", OP_IMAGE_SAMPLE_EXPLICIT_LOD, 88),
+            (
+                "OpImageSampleDrefImplicitLod",
+                OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD,
+                89,
+            ),
+            (
+                "OpImageSampleDrefExplicitLod",
+                OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD,
+                90,
+            ),
+            ("OpImageGather", OP_IMAGE_GATHER, 96),
             ("OpConvertFToU", OP_CONVERT_F_TO_U, 109),
             ("OpConvertUToF", OP_CONVERT_U_TO_F, 112),
             ("OpUConvert", OP_U_CONVERT, 113),
@@ -4978,6 +5704,9 @@ mod tests {
             ("OpBitwiseOr", OP_BITWISE_OR, 197),
             ("OpBitwiseXor", OP_BITWISE_XOR, 198),
             ("OpBitwiseAnd", OP_BITWISE_AND, 199),
+            ("OpNot", OP_NOT, 200),
+            ("OpBitFieldSExtract", OP_BIT_FIELD_S_EXTRACT, 202),
+            ("OpBitFieldUExtract", OP_BIT_FIELD_U_EXTRACT, 203),
             ("OpAtomicIAdd", OP_ATOMIC_I_ADD, 234),
             ("OpPhi", OP_PHI, 245),
             ("OpLoopMerge", OP_LOOP_MERGE, 246),
@@ -5202,5 +5931,68 @@ mod tests {
         assert_eq!(ref32.ballot_hi[0], 0);
         assert_ne!(ref64.ballot_hi[0], 0);
         assert_eq!(ref32.bit_count[0] + ref32.bit_count[32], ref64.bit_count[0]);
+    }
+
+    #[test]
+    fn compiles_m7_bitfield_frexp_ldexp_and_depth_gather_shaders_to_valid_spirv_1_5() {
+        let bf = compile_m7_bitfield_frexp_ldexp_shader(WaveTarget::Wave32, None)
+            .expect("M7 bitfield+frexp+ldexp shader compiles cleanly");
+        assert_eq!(bf.spirv.words[0], SPIRV_MAGIC);
+        assert_eq!(bf.spirv.words[1], SPIRV_VERSION_1_5);
+        assert!(bf
+            .spirv
+            .words
+            .iter()
+            .any(|&w| (w & 0xFFFF) as u16 == OP_BIT_FIELD_U_EXTRACT));
+        assert!(bf
+            .spirv
+            .words
+            .iter()
+            .any(|&w| (w & 0xFFFF) as u16 == OP_BIT_FIELD_S_EXTRACT));
+        assert!(bf
+            .spirv
+            .words
+            .iter()
+            .any(|&w| (w & 0xFFFF) as u16 == OP_NOT));
+
+        let dg_comp = compile_m7_depth_gather_compute_shader(WaveTarget::Wave32, None)
+            .expect("M7 depth+gather compute shader compiles cleanly");
+        assert!(dg_comp.spirv.validation.uses_image_sampling);
+        assert!(dg_comp
+            .spirv
+            .words
+            .iter()
+            .any(|&w| (w & 0xFFFF) as u16 == OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD));
+        assert!(dg_comp
+            .spirv
+            .words
+            .iter()
+            .any(|&w| (w & 0xFFFF) as u16 == OP_IMAGE_GATHER));
+
+        let dg_frag = compile_m7_depth_gather_fragment_shader(WaveTarget::Wave32, None)
+            .expect("M7 depth+gather fragment shader compiles cleanly");
+        assert_eq!(
+            dg_frag.spirv.validation.execution_model,
+            EXEC_MODEL_FRAGMENT
+        );
+        assert!(dg_frag.spirv.validation.uses_image_sampling);
+        assert!(dg_frag
+            .spirv
+            .words
+            .iter()
+            .any(|&w| (w & 0xFFFF) as u16 == OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD));
+        assert!(dg_frag
+            .spirv
+            .words
+            .iter()
+            .any(|&w| (w & 0xFFFF) as u16 == OP_IMAGE_GATHER));
+
+        let ref_bf = reference_m7_bitfield_frexp_ldexp(&[0x1238_9AB0], &[6.5]);
+        assert_eq!(ref_bf.bfe_u32[0], 0xAB);
+        // bits [19:12] = 0x89 -> sign-extended i32 = -119
+        assert_eq!(ref_bf.bfe_i32[0] as i32, -119);
+        assert_eq!(ref_bf.bfi_b32[0], 0xAA38_55B0);
+        assert!((ref_bf.frexp_mant[0] - 0.8125).abs() < 1e-6);
+        assert!((ref_bf.ldexp_out[0] - 6.5).abs() < 1e-6);
     }
 }

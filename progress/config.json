@@ -7,8 +7,8 @@
   "first_beta_release": "AnotherLayer Build 1",
   "beta_milestone": "M9",
   "current_stage": "Stage 8 (M7) Full Graphics, Audio & Stability Fixes Active (7 of 10 Stages Complete — M0–M6 Done!)",
-  "status_note": "7 of 10 stages complete (M0–M6 100% done!) and Stage 8 (M7: Full Graphics, Audio & Stability Fixes) kicked off with Entry #28: 3-pass Vulkan 1.4 Volumetric Fog / Henyey-Greenstein Light-Shaft Raymarching + View-Space Screen-Space Reflections (SSR) & ACES Composite (--m7-volumetric-ssr: 1280x720, SSIM=0.999825 vs CPU oracle, 105,947 SSR hits matching oracle bit-for-bit, 2.00x volumetric shaft contrast, 0 NaN/Inf, 0 depth inversions, 4,574 us GPU on RTX 4060 Ti, rows_lost == 0) plus 3D Spatialized Positional Audio Engine (SpatialAudioEngine: inverse-distance rolloff, >12 dB azimuth/ITD panning, <1% Doppler pitch shift, 4-comb + 2-allpass Schroeder reverb bus, and 48,000-frame 8-emitter stress pass with 0 underruns).",
-  "plain_status_note": "7 of 10 stages complete (Stages 1–7 all done!) and Stage 8 (Full Graphics, Audio & Stability Fixes) just kicked off with Entry #28! On RTX 4060 Ti, wet stone floors now reflect glowing colored pillars in real time alongside 32-step volumetric light shafts streaming through overhead beams (SSIM 0.999825 vs our reference oracle), while our new 3D spatial audio engine adds distance fade, directional ear timing/panning, Doppler pitch shift, and Schroeder room reverb.",
+  "status_note": "7 of 10 stages complete (M0–M6 100% done!) and Stage 8 (M7: Full Graphics, Audio & Stability Fixes) accelerated with Entry #29: Vulkan 1.4 VK_KHR_acceleration_structure + VK_KHR_ray_query 1280x720 Hardware RT Shadows + 1-Bounce Reflections Hybrid PBR (--m7-rt-hybrid on RTX 4060 Ti: 4 BLAS meshes, 10 TLAS instances, SSIM=0.999950 vs CPU oracle, 67,279 shadowed px at 1.41x contrast, 167,811 reflection hits including 15,143 off-screen overhead arch hits invisible to primary/SSR with 0 primary px, 0 NaN/Inf, 759 us GPU -> progress/traces/m7-rt-hybrid-hardware.json) plus Extended RDNA2 Graphics Shader ISA coverage (image_sample_c, image_sample_c_lz, image_gather4, v_bfe_u32/i32, v_bfi_b32, v_frexp_mant_f32, v_ldexp_f32 -- 64-lane compute + fragment Dref parity on RTX 4060 Ti with 0 mismatches, max_diff=0.000000), building on Entry #28 Volumetric Light-Shaft Fog + SSR and 3D Spatial Audio.",
+  "plain_status_note": "7 of 10 stages complete (Stages 1–7 all done!) and Stage 8 (Full Graphics, Audio & Stability Fixes) reached Entry #29! On RTX 4060 Ti, a new hardware ray-tracing hybrid pipeline casts true GPU shadows and crisp mirror reflections (reflecting an overhead arch located behind the camera that screen-space reflections cannot see, with 0.999950 visual accuracy vs our CPU oracle), alongside extended RDNA2 shader support for shadow-map compares, 4-tap gathers, bitfield ops, and IEEE-754 mantissa/exponent math.",
   "repo_visibility": "public",
   "contact_email": "contact@anotherlayer.dev",
   "planned_public_domain": "anotherlayer.dev",
@@ -21,11 +21,20 @@
       "os": "Windows (64-bit)",
       "backends": ["Vulkan 1.4.357", "DirectX 12"],
       "m2_bringup_status": "pass",
-      "m2_bringup_label": "VERIFIED: M0–M6 Complete + M7 Kickoff (Volumetric Fog + SSR, TAA+IBL, Skinning+Particles)",
+      "m2_bringup_label": "VERIFIED: M0–M6 Complete + M7 Active (RT Hybrid Shadows+Reflections, RDNA2 Depth/Gather/BFE ISA, Fog+SSR)",
       "m4_4k_parity_status": "pass",
       "m4_4k_parity_label": "4K RT OFF/ON: Passed (SSIM 1.000000)",
-      "m4_rayquery_note": "Verified across M0–M6 + M7 Kickoff: 4K RT OFF/ON (8.29M rays, SSIM 1.000000), M5 3-pass RenderGraph + PSO matrix (99.17%) + PM4/BDA/PreClamp (SSIM 0.999907), Entry #17–#27 completing all M6 gates (Boot, MRT PBR, 120s Async, 4T Shader Pool, HDR+DRS, Wave Ballot, CSM+Indirect, Hi-Z Cull, Tiled 64-Light+SSAO, Skinning+4K Particles, TAA+Cubemap IBL SSIM=0.995364), and Entry #28 --m7-volumetric-ssr 32-Step HG Volumetric Light Shafts + View-Space SSR Reflections (SSIM=0.999825 vs oracle, 105,947 SSR hits, 2.00x shaft contrast, 0 NaN/Inf, 4,574 us GPU), 30-min 6-cycle soak (6/6 recoveries, +0.0000 MiB/min)",
+      "m4_rayquery_note": "Verified across M0–M6 + M7 Active: 4K RT OFF/ON (8.29M rays, SSIM 1.000000), M5 RenderGraph + PSO matrix (99.17%), all M6 gates (#17–#27), Entry #28 --m7-volumetric-ssr (SSIM=0.999825, 105,947 SSR hits, 2.00x shafts, 4,574 us GPU), Entry #29 --m7-rt-hybrid Hardware RT Shadows + 1-Bounce Off-Screen Reflections (4 BLAS, 10 TLAS inst, SSIM=0.999950, 67,279 shadowed px, 15,143 off-screen arch refl hits with 0 primary px, 759 us GPU) + --m7-shader-isa 64-lane Dref/Gather4/BFE/BFI/Frexp/Ldexp parity (0 mismatches), and 30-min 6-cycle soak (+0.0000 MiB/min)",
       "test_runs": [
+        {
+          "id": "m7_rt_hybrid",
+          "label": "M7 Hardware RT Shadows + 1-Bounce Off-Screen Reflections Hybrid PBR",
+          "quickLabel": "M7 RT Hybrid",
+          "quick": true,
+          "stage": "Stage 8 (M7)",
+          "path": "traces/m7-rt-hybrid-hardware.json",
+          "desc": "Vulkan 1.4 VK_KHR_acceleration_structure + VK_KHR_ray_query 1280x720 hybrid pipeline on RTX 4060 Ti: raster G-buffer + 4 BLAS / 10 TLAS instances tracing hardware OpRayQueryInitializeKHR sun shadow rays (67,279 shadowed px == oracle, 1.41x contrast) and 1-bounce RT reflections (167,811 hit px) capturing 15,143 off-screen overhead arch reflection pixels invisible to primary camera/SSR (0 primary px, SSIM 0.999950 vs CPU oracle, 0 NaN/Inf, 759 us GPU)."
+        },
         {
           "id": "m7_volumetric_ssr",
           "label": "M7 Volumetric Light-Shaft Fog & Screen-Space Reflections (SSR)",

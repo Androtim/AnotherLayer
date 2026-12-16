@@ -1893,6 +1893,83 @@ Opening **Stage 8 (`M7`: Full Graphics, Audio &amp; Stability Fixes)** means pus
 
 ---
 
+## Entry #29 — Stage 8 (M7): Hardware Ray-Traced Shadows &amp; Off-Screen Reflections (`VK_KHR_ray_query`) + Extended RDNA2 Graphics Shader ISA (Dec 16, 2026)
+
+> **What We Built in Plain English:** Screen-space reflections (like Entry #28's puddle SSR) work great for objects already sitting inside the camera frame, but a puddle or chrome wall can never reflect an overhead arch located *behind* the camera unless the GPU actually traces rays through 3D space. In Entry #29, we built a real Vulkan hardware ray-tracing scene (`--m7-rt-hybrid`) on our RTX 4060 Ti with a mirror floor, tilted chrome monolith, colored pillars, floating crystals, an overhead beam casting sharp ray-traced sun shadows, and an off-screen overhead arch placed behind the viewer (`z = +7.2`). Our GPU trace hits `15,143` mirror reflection pixels of that unseen arch (`0` primary pixels!) and matches our CPU reference raytracer at `SSIM = 0.999950` in `759 µs`. Alongside that, we added full SPIR-V lowering and live RTX 4060 Ti verification for eight high-frequency RDNA2 graphics shader instructions—depth-compare shadow sampling, 4-tap texture gathers, bitfield insert/extract, and IEEE-754 mantissa/exponent ops (`0` mismatches across `64` lanes).
+
+### 29.1 Hardware Ray-Traced Shadows &amp; 1-Bounce Reflections Hybrid PBR (`crates/al-rhi/src/rt_hybrid.rs`)
+
+- **Multi-BLAS / Multi-Instance Vulkan TLAS (`VK_KHR_acceleration_structure`):** Builds `4` distinct bottom-level acceleration structures (`BLAS` for the mirror floor, box monolith/pillars/beam, icosahedron, and multi-segment overhead arch) instanced `10` times inside a top-level acceleration structure (`TLAS`, `222` triangles total): a mirror-finish dark slate floor (`roughness = 0.03`, `metallic = 0.88`), a tilted central chrome monolith (`-7°` X pitch, `metallic = 0.97`), crimson/amber/cobalt/emerald corner pillars, two rotated floating icosahedra, an overhead sun-occluder cross-beam, and the **off-screen warm-cream overhead arch (`instanceCustomIndex = 9`)** positioned behind and above the camera (`z = +7.2`, camera at `z = +4.8`).
+- **3-Pass Hybrid Raster G-Buffer + `VK_KHR_ray_query` Compute (`1280×720`):**
+  1. **Pass 1 (`RenderGraph` Graphics G-Buffer):** Rasterizes primary surfaces into `g_normal_id` (`RGBA16F` world normal + surface metadata) and `g_world_pos` (`RGBA32F` world position + roughness/metallic) backed by `D32_SFLOAT` depth (`0` depth inversions).
+  2. **Pass 2 (`VK_KHR_ray_query` Compute Trace &amp; PBR Shade):** Uses inline `OpRayQueryInitializeKHR` against the GPU `TLAS` to shoot:
+     - **Primary sun shadow rays** toward the normalized sun direction (yielding **`67,279` shadowed pixels** matching our CPU oracle `67,279` with **`1.41×`** lit/shadowed contrast);
+     - **1-bounce hardware reflection rays** plus **secondary reflection shadow rays** off the mirror floor and tilted chrome monolith (**`167,811` reflection hits** vs `167,812` CPU oracle, capturing **`15,143` off-screen overhead arch reflection pixels** even though the arch occupies **`0` primary screen pixels**).
+  3. **Pass 3 (Linear Readback &amp; CPU Analytical Raytracer Oracle Audit):** Verifies `RenderGraph` barrier coalescing (`7/7` barriers across `3` passes), **`0` NaN/Inf** pixels via SPIR-V `OpIsNan`/`OpIsInf` telemetry guards, and exact analytical raytracer parity (**`SSIM = 0.999950`**, **`759 µs` GPU**, `progress/traces/m7-rt-hybrid-hardware.json`).
+
+<svg viewBox="0 0 820 218" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Entry 29 M7 Hybrid Ray-Traced Shadows and Off-Screen Reflections Pipeline">
+  <rect x="0" y="0" width="820" height="218" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="410" y="24" text-anchor="middle" font-family="sans-serif" font-size="13" font-weight="bold" fill="#0f172a">Entry #29 — M7 Hybrid PBR Pipeline: Raster G-Buffer + VK_KHR_ray_query Shadows &amp; Off-Screen Reflections</text>
+
+  <rect x="20" y="44" width="175" height="94" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+  <text x="107" y="64" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="bold" fill="#1e3a8a">Pass 1: G-Buffer + TLAS</text>
+  <text x="107" y="82" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#1d4ed8">4 BLAS · 10 TLAS inst</text>
+  <text x="107" y="98" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#475569">RGBA16F Normal/WorldPos</text>
+  <text x="107" y="114" text-anchor="middle" font-family="monospace" font-size="9" fill="#1e40af">D32_SFLOAT · 0 inv</text>
+  <text x="107" y="128" text-anchor="middle" font-family="monospace" font-size="9" fill="#1e40af">Arch #9 off-screen z=+7.2</text>
+
+  <line x1="195" y1="91" x2="225" y2="91" stroke="#475569" stroke-width="1.8"/>
+  <polygon points="225,91 218,87 218,95" fill="#475569"/>
+
+  <rect x="225" y="44" width="190" height="94" rx="6" fill="#ecfeff" stroke="#0891b2" stroke-width="1.5"/>
+  <text x="320" y="64" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="bold" fill="#155e75">Pass 2a: RT Sun Shadows</text>
+  <text x="320" y="82" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#0e7490">OpRayQueryInitializeKHR</text>
+  <text x="320" y="98" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#475569">Pergola cross-beam occluder</text>
+  <text x="320" y="114" text-anchor="middle" font-family="monospace" font-size="9" fill="#155e75">67,279 px == 67,279 oracle</text>
+  <text x="320" y="128" text-anchor="middle" font-family="monospace" font-size="9" fill="#155e75">1.41x shadow contrast</text>
+
+  <line x1="415" y1="91" x2="445" y2="91" stroke="#475569" stroke-width="1.8"/>
+  <polygon points="445,91 438,87 438,95" fill="#475569"/>
+
+  <rect x="445" y="44" width="195" height="94" rx="6" fill="#fffbeb" stroke="#d97706" stroke-width="1.5"/>
+  <text x="542" y="64" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="bold" fill="#92400e">Pass 2b: 1-Bounce RT Refl</text>
+  <text x="542" y="82" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#b45309">167,811 hit px (Floor+Mirror)</text>
+  <text x="542" y="98" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#475569">Chrome monolith sees behind cam</text>
+  <text x="542" y="114" text-anchor="middle" font-family="monospace" font-size="9" fill="#92400e">Arch #9: 15,143 refl hits</text>
+  <text x="542" y="128" text-anchor="middle" font-family="monospace" font-size="9" fill="#92400e">0 primary px (beyond SSR!)</text>
+
+  <line x1="640" y1="91" x2="665" y2="91" stroke="#475569" stroke-width="1.8"/>
+  <polygon points="665,91 658,87 658,95" fill="#475569"/>
+
+  <rect x="665" y="44" width="135" height="94" rx="6" fill="#ecfdf5" stroke="#059669" stroke-width="1.5"/>
+  <text x="732" y="64" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="bold" fill="#065f46">CPU Oracle Gate</text>
+  <text x="732" y="84" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#047857">SSIM = 0.999950</text>
+  <text x="732" y="100" text-anchor="middle" font-family="monospace" font-size="9" fill="#475569">7/7 merged barriers</text>
+  <text x="732" y="116" text-anchor="middle" font-family="monospace" font-size="9" fill="#065f46">0 NaN/Inf | 0 inv</text>
+  <text x="732" y="130" text-anchor="middle" font-family="monospace" font-size="9" fill="#065f46">759 us GPU</text>
+
+  <rect x="20" y="154" width="780" height="48" rx="6" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.2"/>
+  <text x="410" y="174" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="bold" fill="#5b21b6">Extended RDNA2 Graphics ISA: image_sample_c/lz (Dref) + image_gather4 + v_bfe_u32/i32 + v_bfi_b32 + v_frexp_mant_f32 + v_ldexp_f32</text>
+  <text x="410" y="191" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#6d28d9">SPIR-V 1.5 Khronos-audited | 42/42 al-shader tests | RTX 4060 Ti 64-lane compute + fragment Dref parity: 0 mismatches, max_diff=0.000000</text>
+</svg>
+
+### 29.2 Extended RDNA2 Graphics Shader ISA Coverage (`crates/al-shader`)
+
+- **Hardware Shadow-Map Depth-Compare &amp; 4-Tap Texture Gather:** Added RDNA2 `MIMG` decode/encode, IR lifting (`BindingKind::SampledDepthImage2d`, `IrOp::SampleTexture2dDref`, `IrOp::GatherTexture2d`), SPIR-V 1.5 emission (`OpImageSampleDrefImplicitLod` `89` in fragment shaders, `OpImageSampleDrefExplicitLod` `90`, `OpImageGather` `96` with `OpTypeImage` `Depth=1`), and Khronos Unified Specification validation for `image_sample_c` (`0x28`), `image_sample_c_lz` (`0x2F`), and `image_gather4` (`0x40`).
+- **Bitfield Extraction/Insert &amp; IEEE-754 Mantissa/Exponent Scaling:** Added `VOP3` / `VOP1` decode/encode, IR lifting, and SPIR-V 1.5 emission for `v_bfe_u32` (`OpBitFieldUExtract` `203`), `v_bfe_i32` (`OpBitFieldSExtract` `202`), `v_bfi_b32` (`(mask &amp; ins) | (~mask &amp; orig)` via `OpNot` `200`/`OpBitwiseAnd`/`OpBitwiseOr`), `v_frexp_mant_f32` (`GLSL.std.450` `FrexpStruct` `52`), and `v_ldexp_f32` (`GLSL.std.450` `Ldexp` `53`), passing all `42/42` `al-shader` unit tests and live RTX 4060 Ti execution parity (`0` lane mismatches across `64` lanes).
+
+### 29.3 Live Verification Results (`RTX 4060 Ti`, Vulkan `1.4.357` &amp; `al-shader`)
+
+| Verification Check / Metric | Observed Result (`RTX 4060 Ti` / `i7-13700F`) |
+| :--- | :--- |
+| **Hybrid RT Acceleration Structure (`--m7-rt-hybrid`)** | `1280×720` · `4` GPU BLAS meshes · `10` TLAS instances (`222` tris) · `3` passes (`7/7` coalesced barriers) |
+| **Hardware RT Sun Shadows (`OpRayQueryInitializeKHR`)** | **`67,279` shadowed pixels** (`== 67,279` CPU oracle exact match!) · **`1.41×` shadow contrast** |
+| **1-Bounce Reflections &amp; Off-Screen Arch (`#9`)** | **`167,811` total reflection hits** (`oracle = 167,812`) · **`15,143` off-screen arch reflection pixels** (`== 15,143` oracle) with **`0` primary screen pixels** |
+| **CPU Oracle Parity &amp; Numerical Safety** | **`SSIM = 0.999950`** (`diff_px = 58`) · **`0` NaN/Inf**, **`0` depth inversions** · **`759 µs` GPU** (`progress/traces/m7-rt-hybrid-hardware.json`) [10] |
+| **Extended RDNA2 Graphics ISA (`--m7-shader-isa`)** | **`64` lanes** (`image_sample_c/lz` `32/64` Dref pass + fragment `OpImageSampleDrefImplicitLod` module verified, `image_gather4`, `v_bfe_u32/i32`, `v_bfi_b32`, `v_frexp_mant_f32`, `v_ldexp_f32`): **`0` mismatches**, `max_diff = 0.000000` (**`42/42` `al-shader` tests PASS**) |
+
+---
+
 ## Specifications, Citations & Credits
 
 ### Technical Specifications & Legal References
@@ -1906,7 +1983,7 @@ Opening **Stage 8 (`M7`: Full Graphics, Audio &amp; Stability Fixes)** means pus
 - **[7] Microsoft Corporation.** *Microsoft GDK & Win32 Public Developer Documentation* — Xbox Graphics Texture Layout (`XG` / `XGCreateTextureComputer`), Audio Hardware Acceleration (`AcpHal` / `xapu` / `chad`), `XAudio2`, `XInput` (`XInputGetState`, `XInputSetState`, `XInputGetCapabilities`), `GameInput`, and console media lifecycle interfaces.
 - **[8] Advanced Micro Devices (AMD).** *AMD FidelityFX SDK Open-Source Loader Contract* — `ffxCreateContext`, `ffxDestroyContext`, `ffxQuery`, `ffxDispatch`, quality modes, and Halton jitter guidance. `gpuopen.com/manuals/fidelityfx_sdk/`
 - **[9] European Union & French Republic.** *EU Directive 2009/24/EC (Article 6 — Software Interoperability)*; *French Law No. 2004-575 (LCEN Art. 6-III-2)*; and *General Data Protection Regulation (GDPR)*.
-- **[10] AnotherLayer Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #28, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, `progress/devlog/2026-12-16.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, `m6-async-endurance-hardware.json`, `m6-async-shader-pool-hardware.json`, `m6-hdr-drs-hardware.json`, `m6-wave-ballot-hardware.json`, `m6-csm-indirect-hardware.json`, `m6-gpu-cull-hiz-hardware.json`, `m6-tiled-ssao-hardware.json`, `m6-skinning-particles-hardware.json`, `m6-taa-ibl-hardware.json`, and `m7-volumetric-ssr-hardware.json`).
+- **[10] AnotherLayer Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #29, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, `progress/devlog/2026-12-16.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, `m6-async-endurance-hardware.json`, `m6-async-shader-pool-hardware.json`, `m6-hdr-drs-hardware.json`, `m6-wave-ballot-hardware.json`, `m6-csm-indirect-hardware.json`, `m6-gpu-cull-hiz-hardware.json`, `m6-tiled-ssao-hardware.json`, `m6-skinning-particles-hardware.json`, `m6-taa-ibl-hardware.json`, `m7-volumetric-ssr-hardware.json`, and `m7-rt-hybrid-hardware.json`).
 
 ### Credits & Acknowledgments
 

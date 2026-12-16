@@ -25,6 +25,15 @@
 
   const RTX4060TI_RUNS = [
     {
+      id: "m7_rt_hybrid",
+      label: "M7 Hardware RT Shadows + 1-Bounce Off-Screen Reflections Hybrid PBR",
+      quickLabel: "M7 RT Hybrid",
+      quick: true,
+      stage: "Stage 8 (M7)",
+      path: "traces/m7-rt-hybrid-hardware.json",
+      desc: "Vulkan 1.4 VK_KHR_acceleration_structure + VK_KHR_ray_query 1280x720 hybrid pipeline (4 BLAS meshes, 10 TLAS instances) tracing hardware sun shadows (67,279 shadowed px, 1.41x contrast) and 1-bounce reflections (167,811 hit px) including 15,143 off-screen overhead arch reflection hits invisible to primary/SSR (0 primary px, SSIM 0.999950 vs CPU oracle, 0 NaN/Inf, 759 us GPU).",
+    },
+    {
       id: "m7_volumetric_ssr",
       label: "M7 Volumetric Light-Shaft Fog + Screen-Space Reflections",
       quickLabel: "M7 Fog + SSR",
@@ -836,7 +845,15 @@
     statsWrap.innerHTML = "";
 
     let stats = [];
-    if (run.id === "m7_volumetric_ssr" && data.m7_volumetric_ssr) {
+    if (run.id === "m7_rt_hybrid" && data.m7_rt_hybrid) {
+      const rt = data.m7_rt_hybrid;
+      stats = [
+        ["CPU Oracle Parity", `SSIM ${rt.ssim_vs_oracle.toFixed(6)} (${rt.diff_pixels_vs_oracle} diff px)`, "is-emerald"],
+        ["Hardware RT Shadows", `${rt.shadowed_pixels_gpu.toLocaleString()} px (oracle ${rt.shadowed_pixels_oracle.toLocaleString()}) · ${rt.shadow_contrast_ratio.toFixed(2)}x`, "is-blue"],
+        ["Off-Screen Arch Hits", `${rt.offscreen_arch_reflection_hits_gpu.toLocaleString()} refl px (${rt.offscreen_arch_primary_pixels} primary)`, "is-amber"],
+        ["1-Bounce & GPU Time", `${rt.reflection_hit_pixels_gpu.toLocaleString()} refl · ${rt.gpu_us} µs · ${rt.nan_inf_pixels} NaN`, "is-violet"],
+      ];
+    } else if (run.id === "m7_volumetric_ssr" && data.m7_volumetric_ssr) {
       const vs = data.m7_volumetric_ssr;
       stats = [
         ["CPU Oracle Parity", `SSIM ${vs.ssim_vs_oracle.toFixed(6)} (max diff ${vs.max_channel_diff_vs_oracle})`, "is-emerald"],
@@ -987,6 +1004,32 @@
   }
 
   function buildRtx4060TiBreakdown(run, data) {
+    if (run.id === "m7_rt_hybrid" && data.m7_rt_hybrid) {
+      const rt = data.m7_rt_hybrid;
+      const totalPx = rt.width * rt.height;
+      const shadowPct = Math.min(100, (rt.shadowed_pixels_gpu / Math.max(1, totalPx)) * 500);
+      const reflPct = Math.min(100, (rt.reflection_hit_pixels_gpu / Math.max(1, totalPx)) * 300);
+      const archPct = Math.min(100, (rt.offscreen_arch_reflection_hits_gpu / 20000) * 100);
+      return {
+        title: "M7 Hardware RT Shadows & 1-Bounce Off-Screen Reflections (VK_KHR_ray_query)",
+        subtitle: `${rt.width}x${rt.height} · ${rt.blas_count} BLAS · ${rt.tlas_instance_count} TLAS instances (${rt.total_tlas_triangles} tris) · raster G-buffer + hardware OpRayQueryInitializeKHR shadow & 1-bounce reflection rays`,
+        bars: [
+          { label: "CPU Analytical Oracle Parity", pct: rt.ssim_vs_oracle * 100, valueText: `SSIM ${rt.ssim_vs_oracle.toFixed(6)} (${rt.diff_pixels_vs_oracle} diff px, max ch ${rt.max_channel_diff_vs_oracle})`, tone: "var(--chart-workload)" },
+          { label: "Hardware Ray-Traced Sun Shadows", pct: shadowPct, valueText: `${rt.shadowed_pixels_gpu.toLocaleString()} shadowed px == oracle ${rt.shadowed_pixels_oracle.toLocaleString()} (${rt.shadow_contrast_ratio.toFixed(2)}x contrast)`, tone: "var(--chart-used)" },
+          { label: "Off-Screen Overhead Arch Reflections", pct: archPct, valueText: `${rt.offscreen_arch_reflection_hits_gpu.toLocaleString()} hit px == oracle ${rt.offscreen_arch_reflection_hits_oracle.toLocaleString()} · ${rt.offscreen_arch_primary_pixels} primary px (beyond SSR!)`, tone: "var(--chart-clamp)" },
+          { label: "Total 1-Bounce Reflections & Safety", pct: reflPct, valueText: `${rt.reflection_hit_pixels_gpu.toLocaleString()} hit px (oracle ${rt.reflection_hit_pixels_oracle.toLocaleString()}) · ${rt.gpu_us} µs GPU · ${rt.nan_inf_pixels} NaN/Inf`, tone: "var(--chart-ext)" },
+        ],
+        footer: `Barriers: ${rt.emitted_barriers}/${rt.raw_barriers} across ${rt.pass_count} Vulkan 1.4 passes · Depth inversions: ${rt.depth_occlusion_inversions} · FNV-1a: ${rt.fb_fnv1a_64}`,
+        readout: [
+          ["Acceleration Struct", `${rt.blas_count} BLAS · ${rt.tlas_instance_count} TLAS (${rt.total_tlas_triangles} tris)`, null],
+          ["Oracle Parity", `SSIM ${rt.ssim_vs_oracle.toFixed(6)}`, "pill-pass"],
+          ["RT Sun Shadows", `${rt.shadowed_pixels_gpu.toLocaleString()} px (${rt.shadow_contrast_ratio.toFixed(2)}x)`, "pill-pass"],
+          ["Off-Screen Arch Hits", `${rt.offscreen_arch_reflection_hits_gpu.toLocaleString()} px (${rt.offscreen_arch_primary_pixels} primary)`, "pill-pass"],
+          ["1-Bounce Floor+Mirror", `${rt.reflection_hit_pixels_gpu.toLocaleString()} / ${rt.reflection_hit_pixels_oracle.toLocaleString()} px`, "pill-pass"],
+          ["GPU Execution", `${rt.gpu_us} µs · ${rt.emitted_barriers}/${rt.raw_barriers} barriers`, "pill-pass"],
+        ],
+      };
+    }
     if (run.id === "m7_volumetric_ssr" && data.m7_volumetric_ssr) {
       const vs = data.m7_volumetric_ssr;
       const totalPx = vs.width * vs.height;
