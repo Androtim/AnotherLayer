@@ -345,6 +345,15 @@ impl VfsRouter {
             })
     }
 
+    /// Resolves an open [`VfsHandle`] to its sandbox-validated canonical host path and size.
+    pub fn resolve_open_handle(&self, handle: VfsHandle) -> Result<(PathBuf, u64), AlError> {
+        let entry = self.lookup_entry(handle)?;
+        let guard = entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok((guard.host_path.clone(), guard.size))
+    }
+
     /// Reads up to `max_bytes` sequentially from `handle` (`ReadFile` shim).
     pub fn read_file(
         &self,

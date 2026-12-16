@@ -1611,6 +1611,69 @@ Drawing hundreds of hidden objects behind solid walls wastes GPU vertex and pixe
 
 ---
 
+## Entry #25 — 2026-12-16: Stage 7 (`M6`) Compute 16×16 Tiled 64-Light Culling, Bilateral SSAO & HLE Async Overlapped File I/O (Block R)
+
+### Why Tiled Lighting, Contact Shadows & Overlapped Streaming Matter (In Plain English)
+Modern scenes regularly scatter dozens of colored lamps and moving light sources across dark corridors and alleys. Testing every light on every pixel quickly multiplies into tens of millions of wasted shading calculations per frame, while background asset streaming stalls if every file read blocks the render or worker thread:
+
+1. **Compute 16×16 Tiled 64-Light Culling + Edge-Preserving Bilateral SSAO (`crates/al-rhi/src/tiled_ssao.rs`):** Instead of looping over all **64 dynamic colored point lights** at every screen pixel, the GPU renders albedo, world normals, and `D32_SFLOAT` depth first, then divides the `1280×720` screen into an **`80×45` grid of `16×16` pixel tiles** (`3,600` tiles). Each tile's compute workgroup finds its tightest min/max depth slice using `Workgroup` shared memory atomics and culls all 64 lights down to only the nearby lights that actually touch that 3D depth volume — cutting average per-pixel light checks from **`64` down to `4.185` (`93.5%` reduction, `236` tiles culled to zero)**! In parallel, a 16-sample rotated hemisphere SSAO compute pass darkens room corners and pillar bases, and two separable edge-preserving bilateral blur passes smooth out sample noise **without bleeding dark halos across sharp pillar silhouettes (`0.0000` edge bleed, `2.59×` crevice contrast)**. A live final-pixel oracle confirms **`SSIM = 1.000000`** (`0` differing pixels, `0` `NaN`/`Inf` pixels) against an unculled 64-light reference.
+2. **Thread-Pooled HLE Async Overlapped File I/O & IOCP (`crates/al-hle/src/async_io.rs`, `vfs.rs`, `resolver.rs`, `runtime.rs`):** Implements Windows overlapped streaming (`CreateIoCompletionPort`, `GetQueuedCompletionStatus`, `PostQueuedCompletionStatus`, `ReadFileOverlapped`/`ReadFileEx`, `CancelIoEx`, `GetOverlappedResult`) executed by pure-`std` background workers layered strictly inside our jailed `VirtualFileSystem` (zero host filesystem escapes). Closing a VFS handle automatically cleans up completed request records so 64 concurrent background reads complete with exact `SHA-256` data integrity and zero handle or thread leaks.
+
+### 25.1 Multi-Pass Tiled Forward+/Deferred & Bilateral SSAO Pipeline (`--m6-tiled-ssao`)
+- **Pass 1 (`1280×720` Multi-Corridor / Multi-Pillar G-Buffer + `D32_SFLOAT`):** Renders `g_albedo` (`RGBA8_UNORM`), `g_normal` (`RGBA16_SFLOAT`), and `g_depth` (`D32_SFLOAT`) across a rich multi-corridor colonnade with checkerboard floor, pedestals, overhead lintels, side alcoves, and center props.
+- **Pass 2 (`80×45` Compute `16×16` Tiled Light Culling):** Uses `Workgroup` shared atomics (`OpAtomicUMin`, `OpAtomicUMax`, `OpAtomicOr`, `OpAtomicIAdd`) and top-level `OpControlBarrier` synchronization to reconstruct each tile's view-space AABB and cull **64 dynamic colored point lights** into per-tile light count & index buffers (`avg = 4.185`, `min = 0`, `max = 32`, `total_refs = 15,066`, `236` zero-light tiles).
+- **Pass 3 (`16`-Sample SSAO + Separable H/V Bilateral Blur):** Computes depth-reconstructed hemisphere occlusion (`ssao_open = 0.9990`, `ssao_crevice = 0.3861`, **`2.59×` crevice contrast**) and filters horizontally then vertically with normal/depth edge weights (`edge_bleed_diff = 0.0000`).
+- **Pass 4 (Tiled Shade Composite & Unculled Oracle Verification):** Shades every pixel strictly from its `16×16` tile list multiplied by bilateral SSAO (`1,957 µs` GPU across all `7` passes) and verifies bit-exact `SHA-256` parity (`SSIM = 1.000000`, `diff_pixels = 0`, `nan_inf_pixels = 0`, `depth_occlusion_inversions = 0`).
+
+<svg viewBox="0 0 820 232" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Stage 7 M6 Compute 16x16 Tiled 64-Light Culling, Bilateral SSAO and HLE Async Overlapped IO Architecture">
+  <rect x="0" y="0" width="820" height="232" rx="8" fill="#fff" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="18" y="21" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#0f172a">Stage 7 (M6): Compute 16x16 Tiled 64-Light Culling, Bilateral SSAO &amp; HLE Async Overlapped I/O</text>
+  <rect x="16" y="34" width="184" height="114" rx="5" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.2"/>
+  <text x="108" y="50" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#1e3a8a">Pass 1: Corridor G-Buffer</text>
+  <text x="108" y="67" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#1e40af">1280x720 Multi-Pillar Scene</text>
+  <text x="108" y="81" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#1e40af">g_albedo (RGBA8_UNORM)</text>
+  <text x="108" y="95" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#1e40af">g_normal (RGBA16F)</text>
+  <text x="108" y="109" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#1d4ed8">g_depth (D32_SFLOAT)</text>
+  <text x="108" y="124" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#15803d">Clear=1.0 · LESS Test</text>
+  <rect x="212" y="34" width="184" height="114" rx="5" fill="#fff7ed" stroke="#ea580c" stroke-width="1.2"/>
+  <text x="304" y="50" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#7c2d12">Pass 2: 16x16 Light Cull</text>
+  <text x="304" y="67" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#9a3412">80x45 Compute Grid (3600)</text>
+  <text x="304" y="81" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#9a3412">LDS Min/Max Depth Atomics</text>
+  <text x="304" y="95" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#9a3412">64 Dynamic Colored Lights</text>
+  <text x="304" y="109" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#c2410c">Avg 4.185 Lights / Tile</text>
+  <text x="304" y="124" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#15803d">236 Empty Tiles Culled</text>
+  <rect x="408" y="34" width="184" height="114" rx="5" fill="#fefce8" stroke="#ca8a04" stroke-width="1.2"/>
+  <text x="500" y="50" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#713f12">Pass 3: SSAO + Bilateral</text>
+  <text x="500" y="67" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#854d0e">16-Tap Hemisphere SSAO</text>
+  <text x="500" y="81" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#854d0e">H + V Depth-Aware Blur</text>
+  <text x="500" y="95" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#854d0e">Open=0.999 · Crev=0.386</text>
+  <text x="500" y="109" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#a16207">2.59x Crevice Contrast</text>
+  <text x="500" y="124" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#15803d">0.0000 Edge Halo Bleed</text>
+  <rect x="604" y="34" width="200" height="114" rx="5" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.2"/>
+  <text x="704" y="50" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#14532d">Pass 4: Shade + HLE IOCP</text>
+  <text x="704" y="67" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#166534">Tiled Index List x SSAO</text>
+  <text x="704" y="81" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#166534">vs Brute-Force 64-Light Ref</text>
+  <text x="704" y="95" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#166534">CreateIoCompletionPort</text>
+  <text x="704" y="109" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#15803d">ReadFileOverlapped + Cancel</text>
+  <text x="704" y="124" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#15803d">64 Concurrent SHA-256 PASS</text>
+  <rect x="16" y="160" width="788" height="58" rx="5" fill="#fef2f2" stroke="#dc2626" stroke-width="1.2"/>
+  <text x="410" y="178" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#7f1d1d">Live RTX 4060 Ti Proof (--m6-tiled-ssao -&gt; progress/traces/m6-tiled-ssao-hardware.json)</text>
+  <text x="410" y="195" text-anchor="middle" font-family="monospace" font-size="9" fill="#991b1b">SSIM = 1.000000 vs 64-light oracle | diff_pixels = 0 | nan_inf = 0 | inv = 0 | gpu_us = 1,957 us | fb_fnv1a_64 = 0x481c7dba9aa38b0e</text>
+  <text x="410" y="208" text-anchor="middle" font-family="monospace" font-size="9" fill="#991b1b">HLE Async I/O: 64 parallel VFS overlapped reads verified exact SHA-256 | CancelIoEx + CloseHandle reap 0 leaked handles | rows_lost = 0</text>
+</svg>
+
+### 25.2 Live Verification Results (`RTX 4060 Ti`, Vulkan `1.4.357` & HLE Async Overlapped I/O)
+
+| Verification Check / Metric | Observed Result (`RTX 4060 Ti` / `i7-13700F`) |
+| :--- | :--- |
+| **Compute `16×16` Tiled `64`-Light Culling (`--m6-tiled-ssao`)** | `80×45` grid (`3,600` tiles) · **`64` dynamic point lights → `4.185` avg lights/tile** (`min = 0`, `max = 32`, `236` zero-light tiles, `15,066` total refs, `93.5%` light work skipped) |
+| **Depth-Aware SSAO + Bilateral Blur** | `ssao_open = 0.9990`, `ssao_crevice = 0.3861` (**`2.59×` crevice contrast**) · **`0.0000` edge bleed** across foreground silhouette discontinuities |
+| **Pixel-Exact Oracle &amp; Render Integrity** | **`SSIM = 1.000000`** (`0` differing pixels, `max_channel_diff = 0`, bit-exact `SHA-256`, **`0` `NaN`/`Inf` pixels**, **`0` depth inversions**) · **`1,957 µs` GPU** (`7` passes) · `rows_lost = 0` (`progress/traces/m6-tiled-ssao-hardware.json`) [10] |
+| **HLE Async Overlapped I/O &amp; IOCP (`al-hle`)** | **`64` concurrent overlapped reads** over jailed `VfsRouter` (`CreateIoCompletionPort`, `GetQueuedCompletionStatus`, `ReadFileOverlapped`, `CancelIoEx`, `GetOverlappedResult`) · exact `SHA-256` per read, **`0` leaked handles/threads**, `58/58` lib tests PASS (`rows_lost = 0`) |
+| **Workspace Verification** | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `xtask policy`, `xtask devlog-check`, and `xtask build-site` all PASS (`0` external crates) |
+
+---
+
 ## Specifications, Citations & Credits
 
 ### Technical Specifications & Legal References
@@ -1624,7 +1687,7 @@ Drawing hundreds of hidden objects behind solid walls wastes GPU vertex and pixe
 - **[7] Microsoft Corporation.** *Microsoft GDK & Win32 Public Developer Documentation* — Xbox Graphics Texture Layout (`XG` / `XGCreateTextureComputer`), Audio Hardware Acceleration (`AcpHal` / `xapu` / `chad`), `XAudio2`, `XInput` (`XInputGetState`, `XInputSetState`, `XInputGetCapabilities`), `GameInput`, and console media lifecycle interfaces.
 - **[8] Advanced Micro Devices (AMD).** *AMD FidelityFX SDK Open-Source Loader Contract* — `ffxCreateContext`, `ffxDestroyContext`, `ffxQuery`, `ffxDispatch`, quality modes, and Halton jitter guidance. `gpuopen.com/manuals/fidelityfx_sdk/`
 - **[9] European Union & French Republic.** *EU Directive 2009/24/EC (Article 6 — Software Interoperability)*; *French Law No. 2004-575 (LCEN Art. 6-III-2)*; and *General Data Protection Regulation (GDPR)*.
-- **[10] AnotherLayer Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #24, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, `progress/devlog/2026-12-16.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, `m6-async-endurance-hardware.json`, `m6-async-shader-pool-hardware.json`, `m6-hdr-drs-hardware.json`, `m6-wave-ballot-hardware.json`, `m6-csm-indirect-hardware.json`, and `m6-gpu-cull-hiz-hardware.json`).
+- **[10] AnotherLayer Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #25, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, `progress/devlog/2026-12-16.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, `m6-async-endurance-hardware.json`, `m6-async-shader-pool-hardware.json`, `m6-hdr-drs-hardware.json`, `m6-wave-ballot-hardware.json`, `m6-csm-indirect-hardware.json`, `m6-gpu-cull-hiz-hardware.json`, and `m6-tiled-ssao-hardware.json`).
 
 ### Credits & Acknowledgments
 

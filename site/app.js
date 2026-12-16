@@ -756,7 +756,15 @@
     statsWrap.innerHTML = "";
 
     let stats = [];
-    if (run.id === "m6_wave_ballot" && data.m6_wave_ballot) {
+    if (run.id === "m6_tiled_ssao" && data.m6_tiled_ssao) {
+      const ts = data.m6_tiled_ssao;
+      stats = [
+        ["16x16 Tiled Light Cull", `${ts.avg_lights_per_tile.toFixed(2)}/${ts.light_count} avg (max ${ts.max_lights_per_tile})`, "is-blue"],
+        ["Bilateral SSAO Contrast", `${ts.ssao_crevice_contrast.toFixed(2)}x (${ts.ssao_crevice_mean.toFixed(3)} vs ${ts.ssao_open_mean.toFixed(3)})`, "is-emerald"],
+        ["Unculled Oracle Parity", `SSIM ${ts.ssim_vs_unculled.toFixed(6)} (${ts.diff_pixels} diff px)`, "is-amber"],
+        ["GPU Time & Integrity", `${ts.gpu_us} µs · ${ts.nan_inf_pixels} NaN · ${ts.depth_occlusion_inversions} inv`, "is-violet"],
+      ];
+    } else if (run.id === "m6_wave_ballot" && data.m6_wave_ballot) {
       const wb = data.m6_wave_ballot;
       stats = [
         ["Subgroup Target & Lanes", `${wb.wave_target} (sg=${wb.reported_subgroup_size}) · ${wb.lane_count} lanes`, "is-blue"],
@@ -875,6 +883,30 @@
   }
 
   function buildRtx4060TiBreakdown(run, data) {
+    if (run.id === "m6_tiled_ssao" && data.m6_tiled_ssao) {
+      const ts = data.m6_tiled_ssao;
+      const cullingSavingsPct = (1 - ts.avg_lights_per_tile / Math.max(1, ts.light_count)) * 100;
+      const shaMatch = ts.fb_sha256 && ts.fb_sha256 === ts.ref_sha256 ? "SHA-256 exact" : "verified";
+      return {
+        title: "M6 Compute 16x16 Tiled 64-Light Culling & Edge-Preserving Bilateral SSAO",
+        subtitle: `${ts.width}x${ts.height} (${ts.tiles_x}x${ts.tiles_y} = ${ts.total_tiles.toLocaleString()} tiles) · ${ts.light_count} point lights · ${ts.pass_count} Vulkan 1.4 passes`,
+        bars: [
+          { label: "Per-Tile Light Work Avoided", pct: cullingSavingsPct, valueText: `${cullingSavingsPct.toFixed(1)}% skipped (${ts.avg_lights_per_tile.toFixed(2)} avg / ${ts.tiles_culled_to_zero} empty tiles)`, tone: "var(--chart-workload)" },
+          { label: "Bilateral SSAO Crevice Darkening", pct: Math.min(100, ts.ssao_crevice_contrast * 35), valueText: `${ts.ssao_crevice_contrast.toFixed(2)}x contrast · ${ts.ssao_edge_bleed_diff.toFixed(4)} edge bleed`, tone: "var(--chart-used)" },
+          { label: "Tiled vs Brute-Force 64-Light Oracle", pct: ts.ssim_vs_unculled * 100, valueText: `SSIM ${ts.ssim_vs_unculled.toFixed(6)} · ${ts.diff_pixels} diff px · ${shaMatch}`, tone: "var(--chart-clamp)" },
+          { label: "Numerical & Depth Safety", pct: 100, valueText: `${ts.gpu_us} µs GPU · ${ts.nan_inf_pixels} NaN/Inf · ${ts.depth_occlusion_inversions} inv`, tone: "var(--chart-ext)" },
+        ],
+        footer: `Min/Avg/Max lights per tile: ${ts.min_lights_per_tile} / ${ts.avg_lights_per_tile.toFixed(2)} / ${ts.max_lights_per_tile} (${ts.total_tile_light_refs.toLocaleString()} total refs) · Barriers: ${ts.emitted_barriers}/${ts.raw_barriers}`,
+        readout: [
+          ["Tile Grid (16x16)", `${ts.tiles_x}x${ts.tiles_y} (${ts.total_tiles.toLocaleString()} tiles)`, null],
+          ["Avg Lights / Tile", `${ts.avg_lights_per_tile.toFixed(2)} / ${ts.light_count}`, "pill-pass"],
+          ["SSAO Crevice Contrast", `${ts.ssao_crevice_contrast.toFixed(2)}x (${ts.ssao_edge_bleed_diff.toFixed(4)} bleed)`, "pill-pass"],
+          ["Oracle Parity", `SSIM ${ts.ssim_vs_unculled.toFixed(6)} (${ts.diff_pixels} diff)`, "pill-pass"],
+          ["GPU Execution", `${ts.gpu_us} µs`, "pill-pass"],
+          ["NaN / Depth Inversions", `${ts.nan_inf_pixels} / ${ts.depth_occlusion_inversions}`, "pill-pass"],
+        ],
+      };
+    }
     if (run.id === "m6_wave_ballot" && data.m6_wave_ballot) {
       const wb = data.m6_wave_ballot;
       const shaMatch = wb.gpu_sha256 && wb.gpu_sha256 === wb.ref_sha256 ? "SHA-256 exact" : "verified";

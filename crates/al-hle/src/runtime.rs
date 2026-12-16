@@ -6,6 +6,10 @@
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-d3d12createdevice
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/dstorage/nf-dstorage-dstoragegetfactory
 
+use crate::async_io::{
+    AsyncIoManager, IoCompletionPortHandle, OverlappedRequestId, OverlappedResult,
+    QueuedCompletionStatus,
+};
 use crate::audio_apu::{
     AcpHalHandle, AcpShapeContextPool, ApuAllocation, AudioApuRuntime, XApuCommand,
     XApuConnectionHandle, XApuResult, XDspConnectionHandle,
@@ -242,6 +246,7 @@ pub struct HleRuntimeContext {
     pub window: Arc<WindowRuntime>,
     pub sys_services: Arc<SysServicesRuntime>,
     pub vmem: Arc<GuestVmemManager>,
+    pub async_io: Arc<AsyncIoManager>,
 }
 
 impl HleRuntimeContext {
@@ -259,6 +264,10 @@ impl HleRuntimeContext {
             Arc::clone(&threading),
         ));
         let vmem = Arc::new(GuestVmemManager::new());
+        let async_io = Arc::new(AsyncIoManager::new(
+            Arc::clone(&next_handle_id),
+            Arc::clone(&threading),
+        ));
         Ok(Self {
             config,
             vram_ctrl,
@@ -285,6 +294,7 @@ impl HleRuntimeContext {
             window,
             sys_services,
             vmem,
+            async_io,
         })
     }
 
@@ -308,6 +318,12 @@ impl HleRuntimeContext {
     #[must_use]
     pub fn vmem_handle(&self) -> Arc<GuestVmemManager> {
         Arc::clone(&self.vmem)
+    }
+
+    /// Returns a cloned `Arc` to the thread-pooled [`AsyncIoManager`].
+    #[must_use]
+    pub fn async_io_handle(&self) -> Arc<AsyncIoManager> {
+        Arc::clone(&self.async_io)
     }
 
     /// Returns a cloned `Arc` to the background `AsyncWorkerPool`.
@@ -1304,6 +1320,14 @@ impl HleRuntimeContext {
 
     pub fn win32_close_handle(&self, handle: u64, recorder: &FlightRecorder) -> bool {
         if self.vfs.close_handle(VfsHandle(handle), recorder) {
+            self.async_io
+                .on_vfs_handle_closed(VfsHandle(handle), recorder);
+            return true;
+        }
+        if self
+            .async_io
+            .close_port(IoCompletionPortHandle(handle), recorder)
+        {
             return true;
         }
         self.threading.close_handle(handle, recorder)
@@ -1589,6 +1613,38 @@ pub enum HleCallArgs {
     HeapDestroy {
         heap: u64,
     },
+    CreateIoCompletionPort {
+        file_handle: Option<VfsHandle>,
+        existing_port: Option<IoCompletionPortHandle>,
+        completion_key: u64,
+        concurrent_threads: u32,
+    },
+    GetQueuedCompletionStatus {
+        port: IoCompletionPortHandle,
+        timeout_ms: u32,
+    },
+    PostQueuedCompletionStatus {
+        port: IoCompletionPortHandle,
+        bytes_transferred: u32,
+        completion_key: u64,
+        overlapped_ptr: u64,
+    },
+    ReadFileOverlapped {
+        handle: VfsHandle,
+        offset: u64,
+        max_bytes: usize,
+        overlapped_ptr: u64,
+        event_handle: Option<u64>,
+    },
+    CancelIoEx {
+        handle: VfsHandle,
+        overlapped_ptr: Option<u64>,
+    },
+    GetOverlappedResult {
+        request_id: OverlappedRequestId,
+        wait: bool,
+        timeout_ms: u32,
+    },
 }
 
 /// Typed return value emitted by `HleDispatchTable::dispatch`.
@@ -1638,6 +1694,10 @@ pub enum HleCallValue {
     StorageProvider(StorageProviderHandle),
     StorageContainer(StorageContainerHandle),
     MemoryBasicInfo(MemoryBasicInformation),
+    IoCompletionPort(IoCompletionPortHandle),
+    QueuedCompletion(Option<QueuedCompletionStatus>),
+    OverlappedRequest(OverlappedRequestId),
+    OverlappedResult(OverlappedResult),
 }
 
 /// Outcome returned by `HleDispatchTable::dispatch`.
@@ -2349,6 +2409,16 @@ impl HleDispatchTable {
                     disposition: HleCallDisposition::Handled,
                     value: HleCallValue::U64(pos),
                 })
+            }
+            "CreateIoCompletionPort"
+            | "GetQueuedCompletionStatus"
+            | "PostQueuedCompletionStatus"
+            | "ReadFileOverlapped"
+            | "ReadFileEx"
+            | "CancelIoEx"
+            | "CancelIo"
+            | "GetOverlappedResult" => {
+                dispatch_async_io_symbol(&ctx.async_io, &ctx.vfs, symbol, args, recorder)
             }
             "CloseHandle" => {
                 let h = match args {
@@ -3139,6 +3209,22 @@ impl HleDispatchTable {
                     _ => unreachable!(),
                 }
             }
+            "CreateIoCompletionPort"
+            | "GetQueuedCompletionStatus"
+            | "PostQueuedCompletionStatus"
+            | "ReadFileOverlapped"
+            | "ReadFileEx"
+            | "CancelIoEx"
+            | "CancelIo"
+            | "GetOverlappedResult" => {
+                let (async_io, vfs) = {
+                    let guard = ctx
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    (guard.async_io_handle(), guard.vfs_handle())
+                };
+                dispatch_async_io_symbol(&async_io, &vfs, symbol, args, recorder)
+            }
             "CloseHandle" => {
                 let h = match args {
                     HleCallArgs::Handle(h) => h,
@@ -3150,14 +3236,23 @@ impl HleDispatchTable {
                         ));
                     }
                 };
-                let (vfs, threading) = {
+                let (vfs, threading, async_io) = {
                     let guard = ctx
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    (guard.vfs_handle(), guard.threading_handle())
+                    (
+                        guard.vfs_handle(),
+                        guard.threading_handle(),
+                        guard.async_io_handle(),
+                    )
                 };
-                let ok =
-                    vfs.close_handle(VfsHandle(h), recorder) || threading.close_handle(h, recorder);
+                let ok = if vfs.close_handle(VfsHandle(h), recorder) {
+                    async_io.on_vfs_handle_closed(VfsHandle(h), recorder);
+                    true
+                } else {
+                    async_io.close_port(IoCompletionPortHandle(h), recorder)
+                        || threading.close_handle(h, recorder)
+                };
                 Ok(HleCallOutcome {
                     disposition: HleCallDisposition::Handled,
                     value: HleCallValue::Bool(ok),
@@ -3373,6 +3468,145 @@ fn dispatch_input_symbol(
                 value: HleCallValue::GameInputReadingResult(
                     input.game_input_get_current_reading(user_index, recorder),
                 ),
+            })
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn dispatch_async_io_symbol(
+    async_io: &AsyncIoManager,
+    vfs: &VfsRouter,
+    symbol: &str,
+    args: HleCallArgs,
+    recorder: &FlightRecorder,
+) -> Result<HleCallOutcome, AlError> {
+    match symbol {
+        "CreateIoCompletionPort" => {
+            let HleCallArgs::CreateIoCompletionPort {
+                file_handle,
+                existing_port,
+                completion_key,
+                concurrent_threads,
+            } = args
+            else {
+                return Err(AlError::invalid_input(
+                    "hle::dispatch",
+                    "CreateIoCompletionPort requires HleCallArgs::CreateIoCompletionPort",
+                ));
+            };
+            let port = async_io.create_io_completion_port(
+                vfs,
+                file_handle,
+                existing_port,
+                completion_key,
+                concurrent_threads,
+                recorder,
+            )?;
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::IoCompletionPort(port),
+            })
+        }
+        "GetQueuedCompletionStatus" => {
+            let HleCallArgs::GetQueuedCompletionStatus { port, timeout_ms } = args else {
+                return Err(AlError::invalid_input(
+                    "hle::dispatch",
+                    "GetQueuedCompletionStatus requires HleCallArgs::GetQueuedCompletionStatus",
+                ));
+            };
+            let pkt = async_io.get_queued_completion_status(port, timeout_ms, recorder)?;
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::QueuedCompletion(pkt),
+            })
+        }
+        "PostQueuedCompletionStatus" => {
+            let HleCallArgs::PostQueuedCompletionStatus {
+                port,
+                bytes_transferred,
+                completion_key,
+                overlapped_ptr,
+            } = args
+            else {
+                return Err(AlError::invalid_input(
+                    "hle::dispatch",
+                    "PostQueuedCompletionStatus requires HleCallArgs::PostQueuedCompletionStatus",
+                ));
+            };
+            async_io.post_queued_completion_status(
+                port,
+                bytes_transferred,
+                completion_key,
+                overlapped_ptr,
+                recorder,
+            )?;
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::Bool(true),
+            })
+        }
+        "ReadFileOverlapped" | "ReadFileEx" => {
+            let HleCallArgs::ReadFileOverlapped {
+                handle,
+                offset,
+                max_bytes,
+                overlapped_ptr,
+                event_handle,
+            } = args
+            else {
+                return Err(AlError::invalid_input(
+                    "hle::dispatch",
+                    "ReadFileOverlapped requires HleCallArgs::ReadFileOverlapped",
+                ));
+            };
+            let req_id = async_io.read_file_overlapped(
+                vfs,
+                handle,
+                offset,
+                max_bytes,
+                overlapped_ptr,
+                event_handle,
+                recorder,
+            )?;
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::OverlappedRequest(req_id),
+            })
+        }
+        "CancelIoEx" | "CancelIo" => {
+            let HleCallArgs::CancelIoEx {
+                handle,
+                overlapped_ptr,
+            } = args
+            else {
+                return Err(AlError::invalid_input(
+                    "hle::dispatch",
+                    "CancelIoEx requires HleCallArgs::CancelIoEx",
+                ));
+            };
+            let count = async_io.cancel_io_ex(handle, overlapped_ptr, recorder)?;
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::U32(count),
+            })
+        }
+        "GetOverlappedResult" => {
+            let HleCallArgs::GetOverlappedResult {
+                request_id,
+                wait,
+                timeout_ms,
+            } = args
+            else {
+                return Err(AlError::invalid_input(
+                    "hle::dispatch",
+                    "GetOverlappedResult requires HleCallArgs::GetOverlappedResult",
+                ));
+            };
+            let res = async_io.get_overlapped_result(request_id, wait, timeout_ms, recorder)?;
+            Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::OverlappedResult(res),
             })
         }
         _ => unreachable!(),

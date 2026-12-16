@@ -1181,6 +1181,24 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
         );
     }
 
+    if let Some(val) = load_json(
+        root,
+        "progress/traces/m6-tiled-ssao-hardware.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_live_hardware_trace(
+            &val,
+            "progress/traces/m6-tiled-ssao-hardware.json",
+            &mut violations,
+        );
+        validate_m6_tiled_ssao_trace(
+            &val,
+            "progress/traces/m6-tiled-ssao-hardware.json",
+            &mut violations,
+        );
+    }
+
     if violations.is_empty() {
         Ok(checked)
     } else {
@@ -2492,6 +2510,57 @@ fn validate_m6_gpu_cull_hiz_trace(val: &JsonVal, path: &str, violations: &mut Ve
                 path: path.to_owned(),
                 rule: "devlog-schema",
                 detail: format!("M6 GPU Cull+Hi-Z trace requires `{zero_key} == 0`"),
+            }),
+        }
+    }
+}
+
+fn validate_m6_tiled_ssao_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
+    let Some(obj) = val.as_obj() else {
+        return;
+    };
+    let Some(m6) = obj.get("m6_tiled_ssao").and_then(JsonVal::as_obj) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M6 Tiled+SSAO trace missing `m6_tiled_ssao` object".to_owned(),
+        });
+        return;
+    };
+    for (key, min_val) in [
+        ("total_tiles", 3600.0),
+        ("light_count", 64.0),
+        ("ssao_crevice_contrast", 1.3),
+        ("ssim_vs_unculled", 0.9995),
+    ] {
+        match m6.get(key) {
+            Some(JsonVal::Num(n)) if *n >= min_val => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M6 Tiled+SSAO trace requires `{key} >= {min_val}`"),
+            }),
+        }
+    }
+    match m6.get("avg_lights_per_tile") {
+        Some(JsonVal::Num(n)) if *n > 0.0 && *n < 32.0 => {}
+        _ => violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M6 Tiled+SSAO trace requires `0.0 < avg_lights_per_tile < 32.0`".to_owned(),
+        }),
+    }
+    for zero_key in [
+        "diff_pixels",
+        "nan_inf_pixels",
+        "depth_occlusion_inversions",
+    ] {
+        match m6.get(zero_key) {
+            Some(JsonVal::Num(n)) if *n == 0.0 => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M6 Tiled+SSAO trace requires `{zero_key} == 0`"),
             }),
         }
     }

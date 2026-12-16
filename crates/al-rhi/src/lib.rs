@@ -22,6 +22,7 @@ pub mod pso_cache;
 pub mod render_graph;
 pub mod root_spill;
 pub mod swapchain;
+pub mod tiled_ssao;
 pub mod vulkan;
 pub mod vulkan_3d;
 pub mod vulkan_rt;
@@ -147,6 +148,15 @@ pub use root_spill::{
 pub use swapchain::{
     probe_display_capabilities, DisplayProbeReport, PresentMode, SwapchainBackbufferView,
     SwapchainBridge, SwapchainCapabilities, SwapchainColorFormat, SwapchainConfig, SwapchainState,
+};
+pub use tiled_ssao::{
+    build_m6_ssao_bilateral_blur_comp_spv, build_m6_ssao_raw_comp_spv,
+    build_m6_tiled_gbuffer_frag_spv, build_m6_tiled_gbuffer_vert_spv,
+    build_m6_tiled_light_cull_comp_spv, build_m6_tiled_shade_comp_spv, build_m6_tiled_ssao_scene,
+    execute_m6_tiled_ssao, M6TiledSsaoRunResult, PointLightGpu, TiledSceneUniforms,
+    TiledSsaoSceneData, VertexTiled3d, M6_SSAO_KERNEL_SAMPLES, M6_TILED_HEIGHT,
+    M6_TILED_LIGHT_COUNT, M6_TILED_TILES_X, M6_TILED_TILES_Y, M6_TILED_TILE_SIZE,
+    M6_TILED_TOTAL_TILES, M6_TILED_WIDTH,
 };
 pub use vulkan::{
     enumerate_vulkan_adapters, enumerate_vulkan_instance_extensions, VulkanAdapterInfo,

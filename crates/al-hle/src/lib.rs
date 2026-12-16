@@ -1,6 +1,7 @@
 //! From-scratch Win64 API-Set & Xbox GDK High-Level Emulation (HLE) resolver,
 //! stateful runtime dispatch shims, RHI bootstrap bridge, and import coverage auditor.
 
+pub mod async_io;
 pub mod audio_apu;
 pub mod audio_wasapi;
 pub mod bvh_builder;
@@ -20,6 +21,11 @@ pub mod vmem;
 pub mod window;
 pub mod xg_layout;
 
+pub use async_io::{
+    AsyncIoManager, IoCompletionPortHandle, OverlappedIoStatus, OverlappedRequestId,
+    OverlappedResult, QueuedCompletionStatus, ERROR_HANDLE_EOF, ERROR_IO_INCOMPLETE,
+    ERROR_IO_PENDING, ERROR_NOT_FOUND, ERROR_OPERATION_ABORTED, INVALID_HANDLE_VALUE,
+};
 pub use audio_apu::{
     soft_limit_sample, AcpHalHandle, AcpShapeContextPool, ApuAllocation, AudioApuRuntime,
     AudioMixerEngine, AudioMixerStats, MixerRenderStats, MixerVoiceDesc, MixerVoiceHandle,
@@ -1469,5 +1475,186 @@ mod tests {
         .unwrap();
         assert_eq!(waiter.join().unwrap().value, HleCallValue::Bool(true));
         assert_eq!(rec.snapshot(64).rows_lost, 0);
+    }
+
+    #[test]
+    fn hle_dispatch_shared_iocp_overlapped_read_cancel_and_close() {
+        use al_core::sha256_hex;
+        use al_loader::ImportSymbol;
+
+        let rec = test_recorder();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "al_hle_dispatch_iocp_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let payload: Vec<u8> = (0u32..4096)
+            .map(|i| ((i.wrapping_mul(29) ^ (i >> 3)) & 0xff) as u8)
+            .collect();
+        let expected_sha = sha256_hex(&payload[128..128 + 1024]);
+        std::fs::write(temp_dir.join("stream.bin"), &payload).unwrap();
+
+        let ctx = std::sync::Arc::new(std::sync::Mutex::new(
+            HleRuntimeContext::new(HleRuntimeConfig::default()).unwrap(),
+        ));
+        ctx.lock().unwrap().vfs.mount_root("G:", &temp_dir).unwrap();
+
+        for sym in [
+            "CreateIoCompletionPort",
+            "ReadFileOverlapped",
+            "GetQueuedCompletionStatus",
+            "CancelIoEx",
+            "GetOverlappedResult",
+        ] {
+            assert_eq!(
+                classify_import(
+                    "KERNEL32.dll",
+                    &ImportSymbol::ByName {
+                        hint: 0,
+                        name: sym.to_owned(),
+                    },
+                ),
+                ImportResolution::HleImplemented,
+                "symbol {sym} should resolve to HleImplemented"
+            );
+        }
+
+        let HleCallValue::VfsHandle(file_h) = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "KERNEL32.dll",
+            "CreateFileW",
+            HleCallArgs::CreateFile {
+                path: "G:\\stream.bin".to_owned(),
+            },
+            &rec,
+        )
+        .unwrap()
+        .value
+        else {
+            panic!("expected VfsHandle");
+        };
+
+        let HleCallValue::IoCompletionPort(port) = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "KERNEL32.dll",
+            "CreateIoCompletionPort",
+            HleCallArgs::CreateIoCompletionPort {
+                file_handle: Some(file_h),
+                existing_port: None,
+                completion_key: 0x4C59_5231,
+                concurrent_threads: 4,
+            },
+            &rec,
+        )
+        .unwrap()
+        .value
+        else {
+            panic!("expected IoCompletionPort");
+        };
+
+        let HleCallValue::OverlappedRequest(req) = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "KERNEL32.dll",
+            "ReadFileOverlapped",
+            HleCallArgs::ReadFileOverlapped {
+                handle: file_h,
+                offset: 128,
+                max_bytes: 1024,
+                overlapped_ptr: 0x2000_1000,
+                event_handle: None,
+            },
+            &rec,
+        )
+        .unwrap()
+        .value
+        else {
+            panic!("expected OverlappedRequest");
+        };
+
+        let HleCallValue::QueuedCompletion(Some(pkt)) = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "KERNEL32.dll",
+            "GetQueuedCompletionStatus",
+            HleCallArgs::GetQueuedCompletionStatus {
+                port,
+                timeout_ms: 5_000,
+            },
+            &rec,
+        )
+        .unwrap()
+        .value
+        else {
+            panic!("expected completion packet");
+        };
+        assert_eq!(pkt.completion_key, 0x4C59_5231);
+        assert_eq!(pkt.overlapped_ptr, 0x2000_1000);
+        assert_eq!(pkt.bytes_transferred, 1024);
+
+        let HleCallValue::OverlappedResult(res) = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "KERNEL32.dll",
+            "GetOverlappedResult",
+            HleCallArgs::GetOverlappedResult {
+                request_id: req,
+                wait: true,
+                timeout_ms: 1_000,
+            },
+            &rec,
+        )
+        .unwrap()
+        .value
+        else {
+            panic!("expected OverlappedResult");
+        };
+        assert_eq!(res.bytes_transferred, 1024);
+        assert_eq!(sha256_hex(&res.data), expected_sha);
+
+        let HleCallValue::U32(cancelled) = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "KERNEL32.dll",
+            "CancelIoEx",
+            HleCallArgs::CancelIoEx {
+                handle: file_h,
+                overlapped_ptr: None,
+            },
+            &rec,
+        )
+        .unwrap()
+        .value
+        else {
+            panic!("expected u32 cancel count");
+        };
+        assert_eq!(cancelled, 0);
+
+        let closed = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "KERNEL32.dll",
+            "CloseHandle",
+            HleCallArgs::Handle(file_h.0),
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(closed.value, HleCallValue::Bool(true));
+
+        let aio = ctx.lock().unwrap().async_io_handle();
+        assert_eq!(aio.open_port_count(), 1);
+        assert_eq!(aio.active_request_count(), 0);
+        // CloseHandle on the VFS handle automatically reaped retained requests (zero leaks).
+        assert_eq!(aio.retained_request_count(), 0);
+        assert!(aio.close_port(port, &rec));
+        assert_eq!(aio.open_port_count(), 0);
+        assert_eq!(rec.snapshot(64).rows_lost, 0);
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
