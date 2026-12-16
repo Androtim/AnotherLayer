@@ -23,6 +23,7 @@ captures/
 *.dmp
 *.mdmp
 *.png
+!site/assets/*.png
 *.rgba
 
 # OS & editor files
