@@ -151,6 +151,7 @@ mod imp {
     use std::ffi::c_void;
     use std::mem::zeroed;
     use std::ptr;
+    use std::sync::OnceLock;
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     type Hresult = i32;
@@ -511,70 +512,72 @@ mod imp {
     type FnD3d12CreateDevice =
         unsafe extern "system" fn(*mut ComObj, u32, *const Guid, *mut *mut ComObj) -> Hresult;
 
+    #[derive(Clone, Copy)]
     struct DxLibraries {
-        dxgi: *mut c_void,
-        d3d12: *mut c_void,
+        _dxgi: *mut c_void,
+        _d3d12: *mut c_void,
         create_dxgi_factory2: FnCreateDxgiFactory2,
         d3d12_create_device: FnD3d12CreateDevice,
     }
 
+    // SAFETY: `dxgi.dll` and `d3d12.dll` stay loaded for the process lifetime via `DX_LIBRARIES`
+    // (never `FreeLibrary`ed mid-flight during parallel tests), and factory/device entrypoints are
+    // process-global function pointers.
+    unsafe impl Send for DxLibraries {}
+    unsafe impl Sync for DxLibraries {}
+
+    static DX_LIBRARIES: OnceLock<Result<DxLibraries, AlError>> = OnceLock::new();
+
     impl DxLibraries {
         fn open() -> Result<Self, AlError> {
-            let dxgi = unsafe { LoadLibraryA(c"dxgi.dll".as_ptr().cast()) };
-            if dxgi.is_null() {
-                return Err(AlError::new(
-                    ErrorKind::Unsupported,
-                    "rhi::d3d12",
-                    "dxgi.dll unavailable on host",
-                ));
-            }
-            let d3d12 = unsafe { LoadLibraryA(c"d3d12.dll".as_ptr().cast()) };
-            if d3d12.is_null() {
-                unsafe { FreeLibrary(dxgi) };
-                return Err(AlError::new(
-                    ErrorKind::Unsupported,
-                    "rhi::d3d12",
-                    "d3d12.dll unavailable on host",
-                ));
-            }
+            DX_LIBRARIES
+                .get_or_init(|| {
+                    let dxgi = unsafe { LoadLibraryA(c"dxgi.dll".as_ptr().cast()) };
+                    if dxgi.is_null() {
+                        return Err(AlError::new(
+                            ErrorKind::Unsupported,
+                            "rhi::d3d12",
+                            "dxgi.dll unavailable on host",
+                        ));
+                    }
+                    let d3d12 = unsafe { LoadLibraryA(c"d3d12.dll".as_ptr().cast()) };
+                    if d3d12.is_null() {
+                        unsafe { FreeLibrary(dxgi) };
+                        return Err(AlError::new(
+                            ErrorKind::Unsupported,
+                            "rhi::d3d12",
+                            "d3d12.dll unavailable on host",
+                        ));
+                    }
 
-            let f_fac = unsafe { GetProcAddress(dxgi, c"CreateDXGIFactory2".as_ptr().cast()) };
-            let f_dev = unsafe { GetProcAddress(d3d12, c"D3D12CreateDevice".as_ptr().cast()) };
-            if f_fac.is_null() || f_dev.is_null() {
-                unsafe {
-                    FreeLibrary(d3d12);
-                    FreeLibrary(dxgi);
-                }
-                return Err(AlError::new(
-                    ErrorKind::Unsupported,
-                    "rhi::d3d12",
-                    "CreateDXGIFactory2 or D3D12CreateDevice missing",
-                ));
-            }
+                    let f_fac =
+                        unsafe { GetProcAddress(dxgi, c"CreateDXGIFactory2".as_ptr().cast()) };
+                    let f_dev =
+                        unsafe { GetProcAddress(d3d12, c"D3D12CreateDevice".as_ptr().cast()) };
+                    if f_fac.is_null() || f_dev.is_null() {
+                        unsafe {
+                            FreeLibrary(d3d12);
+                            FreeLibrary(dxgi);
+                        }
+                        return Err(AlError::new(
+                            ErrorKind::Unsupported,
+                            "rhi::d3d12",
+                            "CreateDXGIFactory2 or D3D12CreateDevice missing",
+                        ));
+                    }
 
-            Ok(Self {
-                dxgi,
-                d3d12,
-                create_dxgi_factory2: unsafe {
-                    std::mem::transmute::<*mut c_void, FnCreateDxgiFactory2>(f_fac)
-                },
-                d3d12_create_device: unsafe {
-                    std::mem::transmute::<*mut c_void, FnD3d12CreateDevice>(f_dev)
-                },
-            })
-        }
-    }
-
-    impl Drop for DxLibraries {
-        fn drop(&mut self) {
-            unsafe {
-                if !self.d3d12.is_null() {
-                    let _ = FreeLibrary(self.d3d12);
-                }
-                if !self.dxgi.is_null() {
-                    let _ = FreeLibrary(self.dxgi);
-                }
-            }
+                    Ok(Self {
+                        _dxgi: dxgi,
+                        _d3d12: d3d12,
+                        create_dxgi_factory2: unsafe {
+                            std::mem::transmute::<*mut c_void, FnCreateDxgiFactory2>(f_fac)
+                        },
+                        d3d12_create_device: unsafe {
+                            std::mem::transmute::<*mut c_void, FnD3d12CreateDevice>(f_dev)
+                        },
+                    })
+                })
+                .clone()
         }
     }
 

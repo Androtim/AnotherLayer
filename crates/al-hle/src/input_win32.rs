@@ -24,7 +24,6 @@ pub struct XInputPollSummary {
 mod win32_ffi {
     use super::{XInputGamepad, XInputVibration, ERROR_DEVICE_NOT_CONNECTED, ERROR_SUCCESS};
     use std::ffi::c_void;
-    use std::ptr;
 
     #[repr(C)]
     #[derive(Debug, Clone, Copy, Default)]
@@ -63,8 +62,9 @@ mod win32_ffi {
         fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
     }
 
+    #[derive(Clone, Copy)]
     pub(super) struct LoadedXInputDll {
-        pub hmodule: *mut c_void,
+        pub _hmodule: *mut c_void,
         pub library_name: &'static str,
         pub get_state: FnXInputGetState,
         pub set_state: FnXInputSetState,
@@ -73,32 +73,41 @@ mod win32_ffi {
     unsafe impl Send for LoadedXInputDll {}
     unsafe impl Sync for LoadedXInputDll {}
 
+    static XINPUT_DLL: std::sync::OnceLock<Result<LoadedXInputDll, String>> =
+        std::sync::OnceLock::new();
+
     impl LoadedXInputDll {
         pub(super) fn load() -> Result<Self, String> {
-            for candidate in ["xinput1_4.dll", "xinput9_1_0.dll"] {
-                let wide: Vec<u16> = candidate.encode_utf16().chain(Some(0)).collect();
-                let hmod = unsafe { LoadLibraryW(wide.as_ptr()) };
-                if hmod.is_null() {
-                    continue;
-                }
-                let f_get = unsafe { GetProcAddress(hmod, c"XInputGetState".as_ptr().cast()) };
-                let f_set = unsafe { GetProcAddress(hmod, c"XInputSetState".as_ptr().cast()) };
-                if f_get.is_null() || f_set.is_null() {
-                    unsafe {
-                        let _ = FreeLibrary(hmod);
+            XINPUT_DLL
+                .get_or_init(|| {
+                    for candidate in ["xinput1_4.dll", "xinput9_1_0.dll"] {
+                        let wide: Vec<u16> = candidate.encode_utf16().chain(Some(0)).collect();
+                        let hmod = unsafe { LoadLibraryW(wide.as_ptr()) };
+                        if hmod.is_null() {
+                            continue;
+                        }
+                        let f_get =
+                            unsafe { GetProcAddress(hmod, c"XInputGetState".as_ptr().cast()) };
+                        let f_set =
+                            unsafe { GetProcAddress(hmod, c"XInputSetState".as_ptr().cast()) };
+                        if f_get.is_null() || f_set.is_null() {
+                            unsafe {
+                                let _ = FreeLibrary(hmod);
+                            }
+                            continue;
+                        }
+                        let get_state: FnXInputGetState = unsafe { std::mem::transmute(f_get) };
+                        let set_state: FnXInputSetState = unsafe { std::mem::transmute(f_set) };
+                        return Ok(Self {
+                            _hmodule: hmod,
+                            library_name: candidate,
+                            get_state,
+                            set_state,
+                        });
                     }
-                    continue;
-                }
-                let get_state: FnXInputGetState = unsafe { std::mem::transmute(f_get) };
-                let set_state: FnXInputSetState = unsafe { std::mem::transmute(f_set) };
-                return Ok(Self {
-                    hmodule: hmod,
-                    library_name: candidate,
-                    get_state,
-                    set_state,
-                });
-            }
-            Err("neither xinput1_4.dll nor xinput9_1_0.dll could be loaded".to_owned())
+                    Err("neither xinput1_4.dll nor xinput9_1_0.dll could be loaded".to_owned())
+                })
+                .clone()
         }
 
         pub(super) fn read_slot(&self, user_index: u32) -> Result<XInputGamepad, u32> {
@@ -129,17 +138,6 @@ mod win32_ffi {
                 w_right_motor_speed: vib.right_motor_speed,
             };
             unsafe { (self.set_state)(user_index, &raw) }
-        }
-    }
-
-    impl Drop for LoadedXInputDll {
-        fn drop(&mut self) {
-            if !self.hmodule.is_null() {
-                unsafe {
-                    let _ = FreeLibrary(self.hmodule);
-                }
-                self.hmodule = ptr::null_mut();
-            }
         }
     }
 }
