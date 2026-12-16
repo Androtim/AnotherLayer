@@ -278,6 +278,17 @@
       "runtime_fps_label": "RTX 4060 Ti 1080p/1440p/4K Matrix Verified (Multi-Vendor Queued)"
     },
     {
+      "id": "rig7-nvidia-rtx5090-smkog",
+      "label": "NVIDIA RTX 5090 FE 32 GB (smkog) / Ryzen 9 9950X3D",
+      "os": "Windows 11 (Driver 616.92)",
+      "backends": ["Vulkan 1.4.351", "DirectX 12 (SM 6.7)"],
+      "m2_bringup_status": "pass",
+      "m2_bringup_label": "VERIFIED: 30-Min Soak (6/6) + 600f Live Window (60.00 FPS) + Compat READY",
+      "m4_rayquery_note": "Verified by smkog on Windows 11 + AMD Ryzen 9 9950X3D + NVIDIA GeForce RTX 5090 FE 32 GB (driver 616.92, Vulkan 1.4.351, D3D12 SM 6.7): --compat-report READY (31,419 MiB budget, WASAPI 48 kHz, xinput1_4.dll), --demo-window 600 live frames (60.00 FPS, 1% Low 59.41, 0.222% jitter, 406.8 us GPU), and full 30-min --m5-30min-soak PASS (1,800.00s, 6/6 recoveries, peak 26,309.93 MiB under +8,064 MiB surges, min headroom 3,344.71 MiB, steady_ols=+0.0000 MiB/min Healthy, 181 4 KiB pool hits saving 10.61 MiB, 0 OOM, rows_lost=0 -> traces/m5-soak-smkog-rtx5090.json)",
+      "runtime_fps_status": "in_progress",
+      "runtime_fps_label": "RTX 4060 Ti 1080p/1440p/4K Matrix Verified (Multi-Vendor Queued)"
+    },
+    {
       "id": "rig3-amd-rx7900xtx",
       "label": "AMD RX 7900 XTX 24 GB / i7-10700K",
       "os": "Windows + Linux (64-bit)",

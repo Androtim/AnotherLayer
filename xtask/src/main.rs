@@ -286,7 +286,7 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
             .unwrap_or_default();
         if matches!(
             name,
-            ".git" | "target" | "dist-site" | "dist-release" | "captures" | "logs"
+            ".git" | "target" | "dist-site" | "dist-release" | "captures" | "logs" | "reports"
         ) {
             continue;
         }

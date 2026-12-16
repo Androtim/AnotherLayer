@@ -16,6 +16,7 @@ const MIN_SPIN_MARGIN_NS: u64 = 400_000; // 0.4 ms
 const INITIAL_SPIN_MARGIN_NS: u64 = 1_200_000; // 1.2 ms
 const MAX_SPIN_MARGIN_NS: u64 = 4_000_000; // 4.0 ms
 const OVERSHOOT_THRESHOLD_NS: u64 = 200_000; // 0.2 ms
+const MODAL_STALL_THRESHOLD_NS: u64 = 250_000_000; // 250 ms OS modal drag / focus stall
 
 /// Supported frame-rate pacing targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,6 +200,7 @@ mod os_timer {
 #[derive(Debug)]
 pub struct FramePacer {
     target: FramePaceTarget,
+    hardware_paced: bool,
     spin_margin_ns: u64,
     frame_anchor: Instant,
     last_present: Instant,
@@ -215,6 +217,7 @@ impl FramePacer {
         let now = Instant::now();
         Self {
             target,
+            hardware_paced: false,
             spin_margin_ns: INITIAL_SPIN_MARGIN_NS,
             frame_anchor: now,
             last_present: now,
@@ -223,6 +226,23 @@ impl FramePacer {
             frame_times_ms: Vec::with_capacity(256),
             timer: os_timer::HighResSleepTimer::new(),
         }
+    }
+
+    /// Configures whether presentation is already hardware-paced (e.g. `PresentMode::Fifo` VSync).
+    ///
+    /// When enabled, [`FramePacer::pace_frame`] skips redundant software sleep and spin-waiting
+    /// while still recording accurate frame-to-frame durations and re-anchoring across stalls.
+    pub fn set_hardware_paced(&mut self, hardware_paced: bool) {
+        if self.hardware_paced && !hardware_paced {
+            self.frame_anchor = Instant::now();
+        }
+        self.hardware_paced = hardware_paced;
+    }
+
+    /// Returns whether hardware-paced (VSync/FIFO) mode is active.
+    #[must_use]
+    pub const fn is_hardware_paced(&self) -> bool {
+        self.hardware_paced
     }
 
     /// Updates the pacing target live without clearing recorded history.
@@ -256,7 +276,15 @@ impl FramePacer {
 
     /// Paces the current frame to the target cadence using coarse high-res OS sleep
     /// followed by a closed-loop spin-tail, adapting `spin_margin_ns` dynamically.
+    ///
+    /// When `hardware_paced` is enabled (e.g. `PresentMode::Fifo`), skips redundant software
+    /// sleep/spin while still recording accurate frame-to-frame telemetry.
     pub fn pace_frame(&mut self) -> PacedFrameSample {
+        if self.hardware_paced {
+            let present = Instant::now();
+            return self.record_present_at(present, 0, 0, 0, present);
+        }
+
         let period_ns = self.target.frame_period_ns();
         let target_deadline = self.frame_anchor + Duration::from_nanos(period_ns);
         let before_wait = Instant::now();
@@ -296,23 +324,59 @@ impl FramePacer {
         }
         let present = Instant::now();
         let spun_ns = (present.saturating_duration_since(spin_start)).as_nanos() as u64;
-
-        let frametime_ns = (present.saturating_duration_since(self.last_present)).as_nanos() as u64;
-        let frametime_ms = (frametime_ns.max(1) as f64) / 1_000_000.0;
         let overshoot_ns = present
             .saturating_duration_since(target_deadline)
             .as_nanos() as u64;
-        if overshoot_ns > OVERSHOOT_THRESHOLD_NS {
+
+        self.record_present_at(present, slept_ns, spun_ns, overshoot_ns, target_deadline)
+    }
+
+    fn record_present_at(
+        &mut self,
+        present: Instant,
+        slept_ns: u64,
+        spun_ns: u64,
+        overshoot_ns: u64,
+        target_deadline: Instant,
+    ) -> PacedFrameSample {
+        let frametime_ns = present
+            .saturating_duration_since(self.last_present)
+            .as_nanos() as u64;
+        let frametime_ms = (frametime_ns.max(1) as f64) / 1_000_000.0;
+
+        if frametime_ns > MODAL_STALL_THRESHOLD_NS {
+            // Ignore OS modal window-drag / focus stalls (> 250 ms) so they do not poison
+            // 0.1% Low telemetry or leave the target clock permanently behind.
+            self.frame_anchor = present;
+            self.last_present = present;
+            let sample = PacedFrameSample {
+                frame_index: self.frame_index,
+                frametime_ms,
+                slept_us: slept_ns / 1_000,
+                spun_us: spun_ns / 1_000,
+                overshoot_us: 0,
+                spin_margin_us: self.spin_margin_ns / 1_000,
+            };
+            self.frame_index += 1;
+            return sample;
+        }
+
+        if !self.hardware_paced && overshoot_ns > OVERSHOOT_THRESHOLD_NS {
             self.overshoot_frames += 1;
         }
 
-        // Prevent drift accumulation while avoiding burst catch-up after genuine stalls.
-        let stall_cap = target_deadline + Duration::from_nanos(period_ns);
-        self.frame_anchor = if present > stall_cap {
-            present
+        if self.hardware_paced {
+            self.frame_anchor = present;
         } else {
-            target_deadline
-        };
+            // Prevent drift accumulation while avoiding burst catch-up after genuine stalls.
+            let period_ns = self.target.frame_period_ns();
+            let stall_cap = target_deadline + Duration::from_nanos(period_ns);
+            self.frame_anchor = if present > stall_cap {
+                present
+            } else {
+                target_deadline
+            };
+        }
         self.last_present = present;
         self.frame_times_ms.push(frametime_ms);
 
@@ -517,5 +581,82 @@ mod tests {
             "30 FPS jitter={:.3}% (limit={max_jitter_pct:.1}%)",
             st30.jitter_pct
         );
+    }
+
+    #[test]
+    fn hardware_paced_fifo_skips_redundant_sleep_and_records_metrics() {
+        let mut pacer = FramePacer::new(FramePaceTarget::Fps60);
+        pacer.set_hardware_paced(true);
+        assert!(pacer.is_hardware_paced());
+
+        // Live calls must not sleep ~16.6 ms per frame when hardware VSync already paces.
+        let wall_t0 = Instant::now();
+        for _ in 0..8 {
+            let sample = pacer.pace_frame();
+            assert_eq!(sample.slept_us, 0);
+            assert_eq!(sample.spun_us, 0);
+            assert_eq!(sample.overshoot_us, 0);
+        }
+        assert!(
+            wall_t0.elapsed() < Duration::from_millis(50),
+            "hardware-paced mode must skip software sleep"
+        );
+        assert_eq!(pacer.frame_times_ms().len(), 8);
+
+        // Simulated 16.6667 ms VSync cadences must still record accurate FPS/1% Low/Jitter.
+        pacer.reset();
+        assert!(pacer.is_hardware_paced());
+        let base = Instant::now();
+        pacer.frame_anchor = base;
+        pacer.last_present = base;
+        for i in 1..=120u64 {
+            let jitter_us = if i == 60 { 300 } else { 0 };
+            let t = base + Duration::from_nanos(i * 16_666_666 + jitter_us * 1_000);
+            let s = pacer.record_present_at(t, 0, 0, 0, t);
+            assert_eq!(s.slept_us, 0);
+            assert_eq!(s.spun_us, 0);
+        }
+        let st = pacer.stats().expect("stats");
+        assert_eq!(st.frame_count, 120);
+        assert!((st.avg_fps - 60.0).abs() < 0.2, "avg_fps={:.2}", st.avg_fps);
+        assert!(st.p1_low_fps > 58.0, "p1_low={:.2}", st.p1_low_fps);
+        assert!(st.jitter_pct < 1.0, "jitter={:.3}%", st.jitter_pct);
+    }
+
+    #[test]
+    fn modal_stall_over_250ms_is_ignored_and_reanchored() {
+        let mut pacer = FramePacer::new(FramePaceTarget::Fps60);
+        let base = Instant::now();
+        pacer.frame_anchor = base;
+        pacer.last_present = base;
+
+        let mut cursor = base;
+        for _ in 0..20 {
+            cursor += Duration::from_nanos(16_666_666);
+            let _ = pacer.record_present_at(cursor, 0, 0, 0, cursor);
+        }
+
+        // Simulate a 650 ms OS modal window-drag stall (> 250 ms).
+        cursor += Duration::from_millis(650);
+        let stall_sample = pacer.record_present_at(cursor, 0, 0, 0, cursor);
+        assert!(stall_sample.frametime_ms > 250.0);
+        assert_eq!(pacer.frame_anchor, cursor);
+        assert_eq!(pacer.last_present, cursor);
+
+        // Resume normal 60 Hz cadence after drag ends; stats must remain unpoisoned.
+        for _ in 0..20 {
+            cursor += Duration::from_nanos(16_666_666);
+            let _ = pacer.record_present_at(cursor, 0, 0, 0, cursor);
+        }
+        assert_eq!(pacer.frame_times_ms().len(), 40);
+        let st = pacer.stats().expect("stats");
+        assert!((st.avg_fps - 60.0).abs() < 0.2, "avg_fps={:.2}", st.avg_fps);
+        assert!(st.p01_low_fps > 58.0, "p01_low={:.2}", st.p01_low_fps);
+        assert!(st.jitter_pct < 0.5, "jitter={:.3}%", st.jitter_pct);
+
+        // Switching back from hardware-paced to software-paced re-anchors cleanly.
+        pacer.set_hardware_paced(true);
+        pacer.set_hardware_paced(false);
+        assert!(!pacer.is_hardware_paced());
     }
 }

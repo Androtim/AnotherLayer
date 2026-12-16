@@ -39,6 +39,25 @@ Run the automated conformance suite directly through AnotherLayer:
 al-run --exec LayerBench.exe --guest-args "--auto"
 ```
 
+## Quick Testing (1-Command Hardware Verification)
+
+Every diagnostic command automatically saves its output into a gitignored `reports/` folder (override with `--out <path>` / `--capture <path>`, or skip writing files with `--no-save`):
+
+```powershell
+# 1. Fast ~10-second check: system readiness + 300-frame live Vulkan window
+al-run --quick-test
+# -> saves reports/hardware-report.md + reports/demo-capture.png
+
+# 2. Full verification: --quick-test + 30-minute VRAM pressure & recovery soak
+al-run --full-test
+# -> saves reports/hardware-report.md + reports/demo-capture.png + reports/gpu-soak.json
+```
+
+Individual commands also auto-save into `reports/` by default:
+- `al-run --compat-report` -> `reports/compat-report.txt`
+- `al-run --demo-window` -> `reports/demo-window.txt` + `reports/demo-capture.png`
+- `al-gpu-probe --m5-30min-soak` -> `reports/gpu-soak.json`
+
 ## Build & Verification
 
 Set `CARGO_TARGET_DIR` inside your local workspace clone to keep build artifacts off the system drive:

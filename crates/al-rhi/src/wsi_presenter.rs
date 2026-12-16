@@ -3210,6 +3210,7 @@ pub fn run_swapchain_demo(
     let mut slot_idx = 0usize;
     let mut next_resize_idx = 0usize;
     let mut captured_rgba8: Option<(Vec<u8>, u32, u32, u32)> = None;
+    let mut last_capture_state: Option<(SwapchainPushConstants, (u32, u32))> = None;
     let mut pending_recreate = false;
     let start_time = Instant::now();
     if let Some(ref mut p) = pacer {
@@ -3384,6 +3385,9 @@ pub fn run_swapchain_demo(
                 },
                 frame_norm: ((frames_presented % 60) as f32) / 60.0,
             };
+            if cfg.capture_png_path.is_some() {
+                last_capture_state = Some((push, active_sc.extent));
+            }
 
             let submit_t0 = Instant::now();
             record_swapchain_render_commands(
@@ -3485,6 +3489,7 @@ pub fn run_swapchain_demo(
             frames_presented += 1;
             slot_idx = (slot_idx + 1) % SWAPCHAIN_FRAMES_IN_FLIGHT;
             if let Some(ref mut p) = pacer {
+                p.set_hardware_paced(active_sc.present_mode == PresentMode::Fifo);
                 let _ = p.pace_frame();
                 if cfg.pacer_warmup_frames > 0 && frames_presented == cfg.pacer_warmup_frames {
                     p.reset();
@@ -3523,6 +3528,14 @@ pub fn run_swapchain_demo(
                 (0, 0),
             )
         };
+    if loop_res.is_ok() && cfg.capture_png_path.is_some() && captured_rgba8.is_none() {
+        if let (Some(pipeline), Some((push, extent))) = (pipeline_slot.as_ref(), last_capture_state)
+        {
+            if let Ok((raw, fmt)) = render_offscreen_capture(vk_dev, extent, push, pipeline) {
+                captured_rgba8 = Some((raw, extent.0, extent.1, fmt));
+            }
+        }
+    }
     if let Some(pipeline) = pipeline_slot.take() {
         pipeline.destroy(vk_dev);
     }

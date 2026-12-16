@@ -11,6 +11,8 @@ target/
 *.log
 /logs/
 logs/
+/reports/
+reports/
 
 # Environment & local secrets
 .env

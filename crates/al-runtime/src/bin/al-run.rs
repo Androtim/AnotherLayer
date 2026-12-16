@@ -42,16 +42,20 @@ use std::env;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const HELP_TEXT: &str = "\
 AnotherLayer Unified Runtime CLI (al-run)
 
 Usage:
+  al-run --quick-test [--no-save]              Run compat check + 300-frame live window; save reports/hardware-report.md + reports/demo-capture.png
+  al-run --full-test [--no-save]               Run --quick-test + 30-min GPU soak; save reports/hardware-report.md + reports/demo-capture.png + reports/gpu-soak.json
   al-run --doctor                              Inspect host CPU, Vulkan/D3D12, Wave32/Wave64 & VRAM budget
-  al-run --compat-report [--json] [--out <p>]  Print path-sanitized JSON + plain-English readiness summary
-  al-run --demo-window [--demo-frames <N>]     Open live OS window + Vulkan swapchain loop (self-closes after N frames)
+  al-run --compat-report [--json] [--out <p>] [--no-save]
+                                               Print & save path-sanitized readiness report (default: reports/compat-report.txt)
+  al-run --demo-window [--demo-frames <N>] [--capture <p>] [--out <p>] [--no-save]
+                                               Open live OS window + Vulkan swapchain loop (default: reports/demo-window.txt + reports/demo-capture.png)
   al-run --self-test                           Run PE64 W^X + 8-thread VMem stress + VFS + crash-bundle checks
   al-run --self-test-pe64 [--out <p>] [--no-gpu]
                                                Execute 8-section PE64 binary through Win64/HLE -> GPU/audio/input
@@ -73,6 +77,7 @@ enum CliCommand {
     CompatReport {
         json_only: bool,
         out_path: Option<PathBuf>,
+        no_save: bool,
     },
     DemoWindow {
         demo_frames: Option<u64>,
@@ -81,6 +86,28 @@ enum CliCommand {
         present_mode: PresentMode,
         fps: Option<u32>,
         capture_path: Option<PathBuf>,
+        out_path: Option<PathBuf>,
+        no_save: bool,
+    },
+    QuickTest {
+        demo_frames: u64,
+        width: u32,
+        height: u32,
+        present_mode: PresentMode,
+        fps: Option<u32>,
+        capture_path: Option<PathBuf>,
+        out_path: Option<PathBuf>,
+        no_save: bool,
+    },
+    FullTest {
+        demo_frames: u64,
+        width: u32,
+        height: u32,
+        present_mode: PresentMode,
+        fps: Option<u32>,
+        capture_path: Option<PathBuf>,
+        out_path: Option<PathBuf>,
+        no_save: bool,
     },
     SelfTest,
     SelfTestPe64 {
@@ -137,6 +164,7 @@ where
     let mut demo_capture: Option<PathBuf> = None;
     let mut has_demo_opts = false;
     let mut live_gpu = true;
+    let mut no_save = false;
     let mut inspect_only = false;
     let mut guest_args: Option<String> = None;
     let mut host_dx = false;
@@ -160,6 +188,7 @@ where
                 cmd = Some(CliCommand::CompatReport {
                     json_only: false,
                     out_path: None,
+                    no_save: false,
                 });
                 i += 1;
             }
@@ -174,7 +203,45 @@ where
                     present_mode: PresentMode::Mailbox,
                     fps: Some(60),
                     capture_path: None,
+                    out_path: None,
+                    no_save: false,
                 });
+                i += 1;
+            }
+            "--quick-test" => {
+                if cmd.is_some() {
+                    return Err("specify only one command mode".to_owned());
+                }
+                cmd = Some(CliCommand::QuickTest {
+                    demo_frames: 300,
+                    width: 1280,
+                    height: 720,
+                    present_mode: PresentMode::Mailbox,
+                    fps: Some(60),
+                    capture_path: None,
+                    out_path: None,
+                    no_save: false,
+                });
+                i += 1;
+            }
+            "--full-test" => {
+                if cmd.is_some() {
+                    return Err("specify only one command mode".to_owned());
+                }
+                cmd = Some(CliCommand::FullTest {
+                    demo_frames: 300,
+                    width: 1280,
+                    height: 720,
+                    present_mode: PresentMode::Mailbox,
+                    fps: Some(60),
+                    capture_path: None,
+                    out_path: None,
+                    no_save: false,
+                });
+                i += 1;
+            }
+            "--no-save" => {
+                no_save = true;
                 i += 1;
             }
             "--demo-frames" => {
@@ -392,12 +459,16 @@ where
                 Ok(CliCommand::CompatReport {
                     json_only,
                     out_path,
+                    no_save,
                 })
             }
         }
         Some(CliCommand::DemoWindow { .. }) => {
-            if json_only || out_path.is_some() {
-                Err("--json and --out are only supported with --compat-report".to_owned())
+            if json_only {
+                Err(
+                    "--json is only supported with --compat-report or --exec --inspect-only"
+                        .to_owned(),
+                )
             } else if has_exec_opts {
                 Err("--inspect-only, --guest-args, and --host-dx require --exec".to_owned())
             } else {
@@ -408,6 +479,44 @@ where
                     present_mode: demo_present_mode,
                     fps: demo_fps,
                     capture_path: demo_capture,
+                    out_path,
+                    no_save,
+                })
+            }
+        }
+        Some(CliCommand::QuickTest { .. }) => {
+            if json_only || png_path.is_some() {
+                Err("--json and --png are not valid with --quick-test".to_owned())
+            } else if has_exec_opts {
+                Err("--inspect-only, --guest-args, and --host-dx require --exec".to_owned())
+            } else {
+                Ok(CliCommand::QuickTest {
+                    demo_frames: demo_frames.unwrap_or(300),
+                    width: demo_width,
+                    height: demo_height,
+                    present_mode: demo_present_mode,
+                    fps: demo_fps,
+                    capture_path: demo_capture,
+                    out_path,
+                    no_save,
+                })
+            }
+        }
+        Some(CliCommand::FullTest { .. }) => {
+            if json_only || png_path.is_some() {
+                Err("--json and --png are not valid with --full-test".to_owned())
+            } else if has_exec_opts {
+                Err("--inspect-only, --guest-args, and --host-dx require --exec".to_owned())
+            } else {
+                Ok(CliCommand::FullTest {
+                    demo_frames: demo_frames.unwrap_or(300),
+                    width: demo_width,
+                    height: demo_height,
+                    present_mode: demo_present_mode,
+                    fps: demo_fps,
+                    capture_path: demo_capture,
+                    out_path,
+                    no_save,
                 })
             }
         }
@@ -507,8 +616,11 @@ where
             }
         }
         Some(other) => {
-            if json_only || out_path.is_some() || png_path.is_some() || !live_gpu {
-                Err("--json, --out, --png, and --no-gpu are not valid with this command".to_owned())
+            if json_only || out_path.is_some() || png_path.is_some() || !live_gpu || no_save {
+                Err(
+                    "--json, --out, --png, --no-gpu, and --no-save are not valid with this command"
+                        .to_owned(),
+                )
             } else if has_demo_opts {
                 Err("--demo-frames/--width/--height/--present-mode/--fps/--capture require --demo-window".to_owned())
             } else if has_exec_opts {
@@ -1130,29 +1242,129 @@ fn build_compat_report() -> CompatReportOutput {
     }
 }
 
-fn run_compat_report(json_only: bool, out_path: Option<&Path>) -> ExitCode {
-    let report = build_compat_report();
-    if let Some(p) = out_path {
-        if let Some(parent) = p.parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = fs::create_dir_all(parent);
-            }
+fn resolve_abs_path(path: &Path) -> String {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    if let Ok(canon) = fs::canonicalize(&abs) {
+        let s = canon.to_string_lossy();
+        #[cfg(windows)]
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return stripped.to_owned();
         }
-        if let Err(err) = fs::write(p, &report.json) {
-            eprintln!(
-                "al-run --compat-report: failed writing {}: {err}",
-                p.display()
-            );
-            return ExitCode::FAILURE;
+        return s.into_owned();
+    }
+    abs.display().to_string()
+}
+
+fn write_report_file(path: &Path, content: &str) -> Result<String, String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("failed creating {}: {err}", parent.display()))?;
+        }
+    }
+    fs::write(path, content).map_err(|err| format!("failed writing {}: {err}", path.display()))?;
+    Ok(resolve_abs_path(path))
+}
+
+fn resolve_compat_report_path(out_path: Option<&Path>, no_save: bool) -> Option<PathBuf> {
+    if no_save {
+        None
+    } else {
+        Some(
+            out_path
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("reports/compat-report.txt")),
+        )
+    }
+}
+
+fn resolve_demo_window_paths(
+    out_path: Option<&Path>,
+    capture_path: Option<&Path>,
+    no_save: bool,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    if no_save {
+        (None, None)
+    } else {
+        (
+            Some(
+                out_path
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("reports/demo-window.txt")),
+            ),
+            Some(
+                capture_path
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("reports/demo-capture.png")),
+            ),
+        )
+    }
+}
+
+fn resolve_quick_test_paths(
+    out_path: Option<&Path>,
+    capture_path: Option<&Path>,
+    no_save: bool,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    if no_save {
+        (None, None)
+    } else {
+        (
+            Some(
+                out_path
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("reports/hardware-report.md")),
+            ),
+            Some(
+                capture_path
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("reports/demo-capture.png")),
+            ),
+        )
+    }
+}
+
+fn run_compat_report(json_only: bool, out_path: Option<&Path>, no_save: bool) -> ExitCode {
+    let report = build_compat_report();
+    let formatted_text = format!(
+        "{}--- COMPAT REPORT JSON ---\n{}--- END COMPAT REPORT JSON ---\n",
+        report.plain_english, report.json
+    );
+    let mut saved_abs: Option<String> = None;
+    if let Some(p) = resolve_compat_report_path(out_path, no_save) {
+        let is_json_ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+        let body = if json_only || is_json_ext {
+            &report.json
+        } else {
+            &formatted_text
+        };
+        match write_report_file(&p, body) {
+            Ok(abs) => saved_abs = Some(abs),
+            Err(err) => {
+                eprintln!("al-run --compat-report: {err}");
+                return ExitCode::FAILURE;
+            }
         }
     }
     if json_only {
         print!("{}", report.json);
+        if let Some(abs) = saved_abs {
+            eprintln!("Saved report to: {abs}");
+        }
     } else {
-        print!("{}", report.plain_english);
-        println!("--- COMPAT REPORT JSON ---");
-        print!("{}", report.json);
-        println!("--- END COMPAT REPORT JSON ---");
+        print!("{formatted_text}");
+        if let Some(abs) = saved_abs {
+            println!("Saved report to: {abs}");
+        }
     }
     if report.rows_lost == 0 {
         ExitCode::SUCCESS
@@ -1650,14 +1862,21 @@ fn run_inspect(path: &Path) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn run_demo_window(
+struct DemoWindowOutcome {
+    report: al_rhi::SwapchainDemoReport,
+    summary_text: String,
+    rows_lost: u64,
+    saved_capture_abs: Option<String>,
+}
+
+fn execute_demo_window(
     demo_frames: Option<u64>,
     width: u32,
     height: u32,
     present_mode: PresentMode,
     fps: Option<u32>,
     capture_path: Option<PathBuf>,
-) -> ExitCode {
+) -> Result<DemoWindowOutcome, String> {
     let cpu = detect_host_cpu_features();
     let recorder = FlightRecorder::new(ProvenanceMetadata::new(
         "al-run-demo-window",
@@ -1668,13 +1887,8 @@ fn run_demo_window(
         RunKind::LiveHardware,
     ));
 
-    let vk_dev = match VulkanDevice::new_best_hardware_wsi(Some(&recorder)) {
-        Ok(dev) => dev,
-        Err(err) => {
-            eprintln!("AnotherLayer demo-window failed to initialize Vulkan: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let vk_dev = VulkanDevice::new_best_hardware_wsi(Some(&recorder))
+        .map_err(|err| format!("AnotherLayer demo-window failed to initialize Vulkan: {err}"))?;
 
     let cfg = SwapchainDemoConfig {
         title: "AnotherLayer — Live Vulkan Swapchain Demo (Esc to close)".to_owned(),
@@ -1689,56 +1903,446 @@ fn run_demo_window(
         force_headless: false,
     };
 
-    match run_swapchain_demo(&vk_dev, &cfg, Some(&recorder)) {
-        Ok(rep) => {
-            let snap = recorder.snapshot(16);
-            println!("AnotherLayer Live Vulkan Swapchain Demo");
-            println!("  GPU: `{}` (Vulkan {})", rep.device_name, rep.api_version);
-            println!(
-                "  WSI: {} (headless_fallback={}) | Format={} | PresentMode={} | SwapchainImages={} | InFlight={}",
-                rep.wsi_platform.as_str(),
-                rep.is_headless_fallback,
-                rep.swapchain_format,
-                rep.present_mode_selected.as_str(),
-                rep.swapchain_image_count,
-                rep.frames_in_flight
-            );
-            println!(
-                "  Result: {} frames presented | final={}x{} | resizes={} | recreates={} | ood/subopt={} | GPU mean={:.1} us | rows_lost={} | clean_shutdown={}",
-                rep.frames_presented,
-                rep.final_extent.0,
-                rep.final_extent.1,
-                rep.resize_events_observed,
-                rep.swapchain_recreate_count,
-                rep.out_of_date_or_suboptimal_count,
-                rep.gpu_frame_mean_us,
-                snap.rows_lost,
-                rep.clean_shutdown
-            );
-            if let Some(st) = rep.pacer_stats {
-                println!(
-                    "  FramePacer ({} FPS target): AVG={:.2} FPS | 1% Low={:.2} | 0.1% Low={:.2} | Jitter={:.3}%",
-                    st.target_fps, st.avg_fps, st.p1_low_fps, st.p01_low_fps, st.jitter_pct
-                );
+    let rep = run_swapchain_demo(&vk_dev, &cfg, Some(&recorder))
+        .map_err(|err| format!("AnotherLayer demo-window failed: {err}"))?;
+    let snap = recorder.snapshot(16);
+    let mut summary = String::with_capacity(512);
+    let _ = writeln!(summary, "AnotherLayer Live Vulkan Swapchain Demo");
+    let _ = writeln!(
+        summary,
+        "  GPU: `{}` (Vulkan {})",
+        rep.device_name, rep.api_version
+    );
+    let _ = writeln!(
+        summary,
+        "  WSI: {} (headless_fallback={}) | Format={} | PresentMode={} | SwapchainImages={} | InFlight={}",
+        rep.wsi_platform.as_str(),
+        rep.is_headless_fallback,
+        rep.swapchain_format,
+        rep.present_mode_selected.as_str(),
+        rep.swapchain_image_count,
+        rep.frames_in_flight
+    );
+    let _ = writeln!(
+        summary,
+        "  Result: {} frames presented | final={}x{} | resizes={} | recreates={} | ood/subopt={} | GPU mean={:.1} us (p50={:.1} us, p99={:.1} us) | rows_lost={} | clean_shutdown={}",
+        rep.frames_presented,
+        rep.final_extent.0,
+        rep.final_extent.1,
+        rep.resize_events_observed,
+        rep.swapchain_recreate_count,
+        rep.out_of_date_or_suboptimal_count,
+        rep.gpu_frame_mean_us,
+        rep.gpu_frame_p50_us,
+        rep.gpu_frame_p99_us,
+        snap.rows_lost,
+        rep.clean_shutdown
+    );
+    if let Some(st) = rep.pacer_stats {
+        let _ = writeln!(
+            summary,
+            "  FramePacer ({} FPS target): AVG={:.2} FPS | 1% Low={:.2} | 0.1% Low={:.2} | Jitter={:.3}%",
+            st.target_fps, st.avg_fps, st.p1_low_fps, st.p01_low_fps, st.jitter_pct
+        );
+    }
+    let saved_capture_abs = if let (Some(path), Some(sha)) =
+        (capture_path.as_ref(), rep.captured_png_sha256.as_ref())
+    {
+        let abs = resolve_abs_path(path);
+        let _ = writeln!(
+            summary,
+            "  Capture: {} (sha256={}, non_black_px={})",
+            abs, sha, rep.captured_non_black_pixels
+        );
+        Some(abs)
+    } else {
+        None
+    };
+
+    Ok(DemoWindowOutcome {
+        report: rep,
+        summary_text: summary,
+        rows_lost: snap.rows_lost,
+        saved_capture_abs,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_demo_window(
+    demo_frames: Option<u64>,
+    width: u32,
+    height: u32,
+    present_mode: PresentMode,
+    fps: Option<u32>,
+    capture_path: Option<PathBuf>,
+    out_path: Option<PathBuf>,
+    no_save: bool,
+) -> ExitCode {
+    let (summary_path, resolved_capture_path) =
+        resolve_demo_window_paths(out_path.as_deref(), capture_path.as_deref(), no_save);
+    match execute_demo_window(
+        demo_frames,
+        width,
+        height,
+        present_mode,
+        fps,
+        resolved_capture_path,
+    ) {
+        Ok(outcome) => {
+            print!("{}", outcome.summary_text);
+            if let Some(p) = summary_path {
+                match write_report_file(&p, &outcome.summary_text) {
+                    Ok(abs) => println!("Saved summary to: {abs}"),
+                    Err(err) => {
+                        eprintln!("al-run --demo-window: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
             }
-            if let (Some(path), Some(sha)) = (capture_path, rep.captured_png_sha256) {
-                println!(
-                    "  Capture: {} (sha256={}, non_black_px={})",
-                    path.display(),
-                    sha,
-                    rep.captured_non_black_pixels
-                );
+            if let Some(cap_abs) = outcome.saved_capture_abs {
+                println!("Saved screenshot to: {cap_abs}");
             }
-            if snap.rows_lost == 0 && rep.clean_shutdown {
+            if outcome.rows_lost == 0 && outcome.report.clean_shutdown {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE
             }
         }
         Err(err) => {
-            eprintln!("AnotherLayer demo-window failed: {err}");
+            eprintln!("{err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn extract_json_field_raw<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\":");
+    let idx = json.find(&needle)?;
+    let rest = json[idx + needle.len()..].trim_start();
+    if let Some(after_quote) = rest.strip_prefix('"') {
+        let end = after_quote.find('"')?;
+        Some(&after_quote[..end])
+    } else {
+        let end = rest.find([',', '\n', '}', ']']).unwrap_or(rest.len());
+        Some(rest[..end].trim())
+    }
+}
+
+fn format_hardware_report_markdown(
+    compat: &CompatReportOutput,
+    demo: &DemoWindowOutcome,
+    capture_abs: Option<&str>,
+    soak_section: Option<&str>,
+) -> String {
+    let mut md = String::with_capacity(4096);
+    let _ = writeln!(md, "# AnotherLayer Hardware Verification Report\n");
+    let _ = writeln!(
+        md,
+        "## 1. Compatibility & System Readiness (`--compat-report`)\n"
+    );
+    let _ = writeln!(md, "```text");
+    md.push_str(&compat.plain_english);
+    let _ = writeln!(md, "```\n");
+
+    let rep = &demo.report;
+    let _ = writeln!(
+        md,
+        "## 2. Live Swapchain Window (`--demo-window --demo-frames {}`)\n",
+        rep.frames_presented
+    );
+    let _ = writeln!(md, "| Metric | Value |");
+    let _ = writeln!(md, "| :--- | :--- |");
+    let _ = writeln!(
+        md,
+        "| GPU | `{}` (Vulkan {}) |",
+        rep.device_name, rep.api_version
+    );
+    let _ = writeln!(
+        md,
+        "| WSI Platform | `{}` (headless_fallback={}) |",
+        rep.wsi_platform.as_str(),
+        rep.is_headless_fallback
+    );
+    let _ = writeln!(
+        md,
+        "| PresentMode / Images | `{}` / {} images ({} in-flight) |",
+        rep.present_mode_selected.as_str(),
+        rep.swapchain_image_count,
+        rep.frames_in_flight
+    );
+    let _ = writeln!(
+        md,
+        "| Resolution / Frames | {}x{} / {} presented (recreates={}, ood/subopt={}) |",
+        rep.final_extent.0,
+        rep.final_extent.1,
+        rep.frames_presented,
+        rep.swapchain_recreate_count,
+        rep.out_of_date_or_suboptimal_count
+    );
+    let _ = writeln!(
+        md,
+        "| GPU Frame Time | mean={:.1} us, p50={:.1} us, p99={:.1} us |",
+        rep.gpu_frame_mean_us, rep.gpu_frame_p50_us, rep.gpu_frame_p99_us
+    );
+    if let Some(st) = rep.pacer_stats {
+        let _ = writeln!(
+            md,
+            "| FramePacer ({} FPS) | AVG={:.2} FPS, 1% Low={:.2}, 0.1% Low={:.2}, Jitter={:.3}% |",
+            st.target_fps, st.avg_fps, st.p1_low_fps, st.p01_low_fps, st.jitter_pct
+        );
+    }
+    if let Some(sha) = &rep.captured_png_sha256 {
+        let _ = writeln!(
+            md,
+            "| Screenshot | `{}` (`{}`, non_black_px={}) |",
+            capture_abs.unwrap_or("reports/demo-capture.png"),
+            sha,
+            rep.captured_non_black_pixels
+        );
+    }
+    let _ = writeln!(
+        md,
+        "| Integrity | rows_lost={}, clean_shutdown={} |\n",
+        demo.rows_lost, rep.clean_shutdown
+    );
+
+    if let Some(soak_md) = soak_section {
+        md.push_str(soak_md);
+        md.push('\n');
+    }
+
+    let _ = writeln!(md, "<details>");
+    let _ = writeln!(md, "<summary>Raw --compat-report JSON</summary>\n");
+    let _ = writeln!(md, "```json");
+    md.push_str(&compat.json);
+    let _ = writeln!(md, "```");
+    let _ = writeln!(md, "</details>");
+    md
+}
+
+fn format_soak_markdown_section(soak_json: &str, soak_abs: Option<&str>) -> String {
+    let mut md = String::with_capacity(1024);
+    let _ = writeln!(md, "## 3. 30-Minute Endurance Soak (`--m5-30min-soak`)\n");
+    let _ = writeln!(md, "| Metric | Value |");
+    let _ = writeln!(md, "| :--- | :--- |");
+    if let (Some(done), Some(target)) = (
+        extract_json_field_raw(soak_json, "recovery_cycles_completed"),
+        extract_json_field_raw(soak_json, "recovery_cycles_target"),
+    ) {
+        let _ = writeln!(md, "| Recovery Cycles | {done} / {target} |");
+    }
+    if let Some(dur) = extract_json_field_raw(soak_json, "duration_secs") {
+        let _ = writeln!(md, "| Duration | {dur} s |");
+    }
+    if let (Some(budget), Some(peak), Some(headroom)) = (
+        extract_json_field_raw(soak_json, "live_budget_mib"),
+        extract_json_field_raw(soak_json, "peak_vram_mib"),
+        extract_json_field_raw(soak_json, "min_headroom_mib"),
+    ) {
+        let _ = writeln!(
+            md,
+            "| VRAM (Budget / Peak / Min Headroom) | {budget} MiB / {peak} MiB / {headroom} MiB |"
+        );
+    }
+    if let (Some(slope), Some(verdict)) = (
+        extract_json_field_raw(soak_json, "watchdog_steady_state_ols_slope_mib_per_min"),
+        extract_json_field_raw(soak_json, "watchdog_verdict"),
+    ) {
+        let _ = writeln!(
+            md,
+            "| Leak Watchdog | `{verdict}` ({slope} MiB/min steady OLS) |"
+        );
+    }
+    if let (Some(hits), Some(saved_bytes)) = (
+        extract_json_field_raw(soak_json, "small_tex_pool_hits"),
+        extract_json_field_raw(soak_json, "small_tex_saved_alignment_bytes"),
+    ) {
+        let saved_mib = saved_bytes
+            .parse::<f64>()
+            .map_or(0.0, |b| b / (1024.0 * 1024.0));
+        let _ = writeln!(
+            md,
+            "| 4 KiB Small-Tex Pool | {hits} hits ({saved_mib:.2} MiB saved) |"
+        );
+    }
+    if let (Some(oom), Some(lost)) = (
+        extract_json_field_raw(soak_json, "oom_errors"),
+        extract_json_field_raw(soak_json, "rows_lost"),
+    ) {
+        let _ = writeln!(
+            md,
+            "| Errors / Telemetry | oom_errors={oom}, rows_lost={lost} |"
+        );
+    }
+    if let Some(path) = soak_abs {
+        let _ = writeln!(md, "| Trace File | `{path}` |");
+    }
+    md
+}
+
+fn build_gpu_probe_soak_command(soak_out: &Path) -> Command {
+    let sibling_name = if cfg!(windows) {
+        "al-gpu-probe.exe"
+    } else {
+        "al-gpu-probe"
+    };
+    if let Ok(exe) = env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            let sibling = parent.join(sibling_name);
+            if sibling.is_file() {
+                let mut cmd = Command::new(sibling);
+                cmd.arg("--m5-30min-soak").arg("--out").arg(soak_out);
+                return cmd;
+            }
+        }
+    }
+    let cargo_bin = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let mut cmd = Command::new(cargo_bin);
+    cmd.args([
+        "run",
+        "--release",
+        "-p",
+        "al-rhi",
+        "--bin",
+        "al-gpu-probe",
+        "--",
+        "--m5-30min-soak",
+        "--out",
+    ])
+    .arg(soak_out);
+    cmd
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_quick_or_full_test(
+    full_test: bool,
+    demo_frames: u64,
+    width: u32,
+    height: u32,
+    present_mode: PresentMode,
+    fps: Option<u32>,
+    capture_path: Option<PathBuf>,
+    out_path: Option<PathBuf>,
+    no_save: bool,
+) -> ExitCode {
+    let label = if full_test {
+        "--full-test"
+    } else {
+        "--quick-test"
+    };
+    let steps = if full_test { 3 } else { 2 };
+    println!("[1/{steps}] Running compatibility readiness check (--compat-report)...");
+    let compat = build_compat_report();
+    print!("{}", compat.plain_english);
+
+    println!(
+        "[2/{steps}] Running {demo_frames}-frame live Vulkan swapchain check (--demo-window)..."
+    );
+    let (report_path, resolved_capture_path) =
+        resolve_quick_test_paths(out_path.as_deref(), capture_path.as_deref(), no_save);
+    let demo = match execute_demo_window(
+        Some(demo_frames),
+        width,
+        height,
+        present_mode,
+        fps,
+        resolved_capture_path,
+    ) {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            eprintln!("al-run {label}: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    print!("{}", demo.summary_text);
+
+    let mut soak_section: Option<String> = None;
+    let mut soak_saved_abs: Option<String> = None;
+    let mut soak_ok = true;
+    if full_test {
+        println!("[3/3] Running 30-minute endurance soak (al-gpu-probe --m5-30min-soak)...");
+        let temp_soak =
+            env::temp_dir().join(format!("al_full_test_soak_{}.json", std::process::id()));
+        let soak_target = if no_save {
+            temp_soak.clone()
+        } else {
+            PathBuf::from("reports/gpu-soak.json")
+        };
+        let status = build_gpu_probe_soak_command(&soak_target).status();
+        match status {
+            Ok(st) if st.success() => {
+                if !no_save {
+                    soak_saved_abs = Some(resolve_abs_path(&soak_target));
+                }
+                if let Ok(json_text) = fs::read_to_string(&soak_target) {
+                    soak_section = Some(format_soak_markdown_section(
+                        &json_text,
+                        soak_saved_abs.as_deref(),
+                    ));
+                }
+            }
+            Ok(st) => {
+                soak_ok = false;
+                eprintln!("al-run --full-test: al-gpu-probe exited with status {st}");
+                if let Ok(json_text) = fs::read_to_string(&soak_target) {
+                    if !no_save {
+                        soak_saved_abs = Some(resolve_abs_path(&soak_target));
+                    }
+                    soak_section = Some(format_soak_markdown_section(
+                        &json_text,
+                        soak_saved_abs.as_deref(),
+                    ));
+                }
+            }
+            Err(err) => {
+                soak_ok = false;
+                eprintln!("al-run --full-test: failed launching al-gpu-probe: {err}");
+            }
+        }
+        if no_save {
+            let _ = fs::remove_file(&temp_soak);
+        }
+    }
+
+    let md = format_hardware_report_markdown(
+        &compat,
+        &demo,
+        demo.saved_capture_abs.as_deref(),
+        soak_section.as_deref(),
+    );
+
+    let mut report_saved_abs: Option<String> = None;
+    if let Some(p) = report_path {
+        match write_report_file(&p, &md) {
+            Ok(abs) => report_saved_abs = Some(abs),
+            Err(err) => {
+                eprintln!("al-run {label}: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if !no_save {
+        println!();
+        println!(
+            "{} Complete! Upload these files when sharing hardware test results:",
+            if full_test { "Full-Test" } else { "Quick-Test" }
+        );
+        if let Some(abs) = &report_saved_abs {
+            println!("  Saved report to:     {abs}");
+        }
+        if let Some(abs) = &demo.saved_capture_abs {
+            println!("  Saved screenshot to: {abs}");
+        }
+        if let Some(abs) = &soak_saved_abs {
+            println!("  Saved soak trace to: {abs}");
+        }
+    }
+
+    if compat.rows_lost == 0 && demo.rows_lost == 0 && demo.report.clean_shutdown && soak_ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 
@@ -2208,7 +2812,8 @@ fn main() -> ExitCode {
         Ok(CliCommand::CompatReport {
             json_only,
             out_path,
-        }) => run_compat_report(json_only, out_path.as_deref()),
+            no_save,
+        }) => run_compat_report(json_only, out_path.as_deref(), no_save),
         Ok(CliCommand::DemoWindow {
             demo_frames,
             width,
@@ -2216,7 +2821,58 @@ fn main() -> ExitCode {
             present_mode,
             fps,
             capture_path,
-        }) => run_demo_window(demo_frames, width, height, present_mode, fps, capture_path),
+            out_path,
+            no_save,
+        }) => run_demo_window(
+            demo_frames,
+            width,
+            height,
+            present_mode,
+            fps,
+            capture_path,
+            out_path,
+            no_save,
+        ),
+        Ok(CliCommand::QuickTest {
+            demo_frames,
+            width,
+            height,
+            present_mode,
+            fps,
+            capture_path,
+            out_path,
+            no_save,
+        }) => run_quick_or_full_test(
+            false,
+            demo_frames,
+            width,
+            height,
+            present_mode,
+            fps,
+            capture_path,
+            out_path,
+            no_save,
+        ),
+        Ok(CliCommand::FullTest {
+            demo_frames,
+            width,
+            height,
+            present_mode,
+            fps,
+            capture_path,
+            out_path,
+            no_save,
+        }) => run_quick_or_full_test(
+            true,
+            demo_frames,
+            width,
+            height,
+            present_mode,
+            fps,
+            capture_path,
+            out_path,
+            no_save,
+        ),
         Ok(CliCommand::SelfTest) => run_self_test(),
         Ok(CliCommand::SelfTestPe64 { live_gpu, out_path }) => {
             run_self_test_pe64(live_gpu, out_path.as_deref())
@@ -2281,14 +2937,24 @@ mod tests {
             parse_cli_args_from(["--compat-report"]).unwrap(),
             CliCommand::CompatReport {
                 json_only: false,
-                out_path: None
+                out_path: None,
+                no_save: false,
+            }
+        );
+        assert_eq!(
+            parse_cli_args_from(["--compat-report", "--no-save"]).unwrap(),
+            CliCommand::CompatReport {
+                json_only: false,
+                out_path: None,
+                no_save: true,
             }
         );
         assert_eq!(
             parse_cli_args_from(["--compat-report", "--json", "--out", "compat.json"]).unwrap(),
             CliCommand::CompatReport {
                 json_only: true,
-                out_path: Some(PathBuf::from("compat.json"))
+                out_path: Some(PathBuf::from("compat.json")),
+                no_save: false,
             }
         );
         assert_eq!(
@@ -2313,6 +2979,34 @@ mod tests {
                 present_mode: PresentMode::Fifo,
                 fps: None,
                 capture_path: None,
+                out_path: None,
+                no_save: false,
+            }
+        );
+        assert_eq!(
+            parse_cli_args_from(["--quick-test"]).unwrap(),
+            CliCommand::QuickTest {
+                demo_frames: 300,
+                width: 1280,
+                height: 720,
+                present_mode: PresentMode::Mailbox,
+                fps: Some(60),
+                capture_path: None,
+                out_path: None,
+                no_save: false,
+            }
+        );
+        assert_eq!(
+            parse_cli_args_from(["--full-test", "--no-save"]).unwrap(),
+            CliCommand::FullTest {
+                demo_frames: 300,
+                width: 1280,
+                height: 720,
+                present_mode: PresentMode::Mailbox,
+                fps: Some(60),
+                capture_path: None,
+                out_path: None,
+                no_save: true,
             }
         );
         assert!(parse_cli_args_from(["--demo-frames", "60"]).is_err());
@@ -2453,5 +3147,63 @@ mod tests {
         assert!(summary.vfs_traversal_blocked);
         assert!(summary.crash_bundle_bytes > 200);
         assert_eq!(summary.rows_lost, 0);
+    }
+
+    #[test]
+    fn default_report_paths_and_no_save_behave_cross_platform() {
+        assert_eq!(
+            resolve_compat_report_path(None, false),
+            Some(PathBuf::from("reports/compat-report.txt"))
+        );
+        assert_eq!(
+            resolve_compat_report_path(Some(Path::new("custom/out.txt")), false),
+            Some(PathBuf::from("custom/out.txt"))
+        );
+        assert_eq!(
+            resolve_compat_report_path(Some(Path::new("custom/out.txt")), true),
+            None
+        );
+
+        assert_eq!(
+            resolve_demo_window_paths(None, None, false),
+            (
+                Some(PathBuf::from("reports/demo-window.txt")),
+                Some(PathBuf::from("reports/demo-capture.png")),
+            )
+        );
+        assert_eq!(
+            resolve_demo_window_paths(
+                Some(Path::new("custom/win.txt")),
+                Some(Path::new("custom/cap.png")),
+                false
+            ),
+            (
+                Some(PathBuf::from("custom/win.txt")),
+                Some(PathBuf::from("custom/cap.png")),
+            )
+        );
+        assert_eq!(
+            resolve_demo_window_paths(None, Some(Path::new("custom/cap.png")), true),
+            (None, None)
+        );
+
+        assert_eq!(
+            resolve_quick_test_paths(None, None, false),
+            (
+                Some(PathBuf::from("reports/hardware-report.md")),
+                Some(PathBuf::from("reports/demo-capture.png")),
+            )
+        );
+        assert_eq!(resolve_quick_test_paths(None, None, true), (None, None));
+
+        // Verify nested parent directory creation when saving a report.
+        let temp_dir =
+            env::temp_dir().join(format!("al_run_report_path_test_{}", std::process::id()));
+        let report_file = temp_dir.join("reports").join("compat-report.txt");
+        let saved_abs = write_report_file(&report_file, "ok\n").expect("writes report");
+        assert!(report_file.is_file());
+        assert!(!saved_abs.is_empty());
+        assert!(!saved_abs.starts_with(r"\\?\"));
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

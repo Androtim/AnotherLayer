@@ -383,6 +383,12 @@
                 <td data-label="Tester"><div class="hw-val">Community Tester</div></td>
                 <td data-label="Verified Results"><div class="hw-val"><span class="status-tag status-pass">PASS</span> 30-min soak (6/6 recoveries, +0.0000 MiB/min)</div></td>
               </tr>
+              <tr>
+                <td data-label="Operating System"><div class="hw-val">Windows 11 (64-bit)</div></td>
+                <td data-label="GPU &amp; System"><div class="hw-val"><strong>NVIDIA RTX 5090 FE 32 GB</strong><span class="hw-sub">AMD Ryzen 9 9950X3D</span></div></td>
+                <td data-label="Tester"><div class="hw-val">smkog</div></td>
+                <td data-label="Verified Results"><div class="hw-val"><span class="status-tag status-pass">PASS</span> Live window 60.00 FPS (0.222% jitter) + 30-min soak (6/6 recoveries)</div></td>
+              </tr>
             </tbody>
           </table>
         </div>
@@ -425,11 +431,10 @@
             <div class="cli-box" aria-label="Quick-start terminal commands">
               <div class="cli-header">
                 <span>Quick-Start Commands</span>
-                <button type="button" class="copy-btn" data-copy="al-run --compat-report&#10;al-run --demo-window&#10;al-gpu-probe --m5-30min-soak">Copy</button>
+                <button type="button" class="copy-btn" data-copy="al-run --quick-test&#10;al-run --full-test">Copy</button>
               </div>
-              <pre><code>al-run --compat-report
-al-run --demo-window
-al-gpu-probe --m5-30min-soak</code></pre>
+              <pre><code>al-run --quick-test
+al-run --full-test</code></pre>
             </div>
 
             <div class="download-actions">

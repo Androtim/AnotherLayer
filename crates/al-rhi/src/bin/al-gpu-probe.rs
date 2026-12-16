@@ -89,7 +89,33 @@ enum ProbeMode {
     M4PkrtzParity,
 }
 
+fn resolve_soak_30min_out_path(custom_out: Option<PathBuf>) -> PathBuf {
+    custom_out.unwrap_or_else(|| PathBuf::from("reports/gpu-soak.json"))
+}
+
+fn format_abs_path(path: &std::path::Path) -> String {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    if let Ok(canon) = fs::canonicalize(&abs) {
+        let s = canon.to_string_lossy();
+        #[cfg(windows)]
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return stripped.to_owned();
+        }
+        return s.into_owned();
+    }
+    abs.display().to_string()
+}
+
 fn default_trace_path(mode: ProbeMode) -> PathBuf {
+    if matches!(mode, ProbeMode::M5Soak30Min) {
+        return resolve_soak_30min_out_path(None);
+    }
     let rel = match mode {
         ProbeMode::M2Bringup => "progress/traces/m2-live-gpu-bringup.json",
         ProbeMode::M3Pressure => "progress/traces/m3-live-vram-pressure.json",
@@ -100,7 +126,7 @@ fn default_trace_path(mode: ProbeMode) -> PathBuf {
         ProbeMode::M4Graphics3d => "progress/traces/m4-3d-graphics-hardware.json",
         ProbeMode::M4Parity4k => "progress/traces/m4-4k-parity-hardware.json",
         ProbeMode::M5Soak => "progress/traces/m5-soak-abba-hardware.json",
-        ProbeMode::M5Soak30Min => "progress/traces/m5-30min-soak-hardware.json",
+        ProbeMode::M5Soak30Min => "reports/gpu-soak.json",
         ProbeMode::M5RenderGraph => "progress/traces/m5-render-graph-hardware.json",
         ProbeMode::M5PsoMatrix => "progress/traces/m5-pso-matrix-hardware.json",
         ProbeMode::M5Pm4Live => "progress/traces/m5-pm4-live-hardware.json",
@@ -12917,8 +12943,11 @@ fn run_m5_30min_soak_probe(
     full_json.push_str("  ]\n");
     full_json.push_str("}\n");
 
-    if let Err(err) = finalize_soak_30min_trace(&out_path, &full_json, gate_result) {
-        eprintln!("FAIL: {err} (trace saved to {})", out_path.display());
+    let finalize_res = finalize_soak_30min_trace(&out_path, &full_json, gate_result);
+    let abs_saved = format_abs_path(&out_path);
+    if let Err(err) = finalize_res {
+        eprintln!("FAIL: {err}");
+        eprintln!("Saved soak trace to: {abs_saved}");
         return ExitCode::FAILURE;
     }
 
@@ -12927,13 +12956,14 @@ fn run_m5_30min_soak_probe(
         samples.len(),
         total_elapsed_secs,
         schedule.cycles,
-        out_path.display(),
+        abs_saved,
         snap.rows_lost,
         recovery_cycles_completed,
         schedule.cycles,
         steady_wd_status.slope_mib_per_min,
         steady_wd_status.verdict,
     );
+    println!("Saved soak trace to: {abs_saved}");
     ExitCode::SUCCESS
 }
 
@@ -14308,6 +14338,31 @@ mod tests {
         let written = fs::read_to_string(&trace_path).expect("trace must exist on disk");
         assert_eq!(written, payload);
 
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn soak_30min_defaults_to_reports_dir_and_honors_explicit_out() {
+        assert_eq!(
+            default_trace_path(ProbeMode::M5Soak30Min),
+            PathBuf::from("reports/gpu-soak.json")
+        );
+        assert_eq!(
+            resolve_soak_30min_out_path(None),
+            PathBuf::from("reports/gpu-soak.json")
+        );
+        assert_eq!(
+            resolve_soak_30min_out_path(Some(PathBuf::from("custom/my-soak.json"))),
+            PathBuf::from("custom/my-soak.json")
+        );
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "al_soak_default_parent_test_{}",
+            std::process::id()
+        ));
+        let nested = temp_dir.join("reports").join("gpu-soak.json");
+        finalize_soak_30min_trace(&nested, "{\"ok\":true}\n", Ok(())).expect("creates parent dirs");
+        assert!(nested.is_file());
         let _ = fs::remove_dir_all(&temp_dir);
     }
 }
