@@ -13,6 +13,7 @@ pub mod input;
 pub mod input_win32;
 pub mod resolver;
 pub mod runtime;
+pub mod spatial_audio;
 pub mod sys_services;
 pub mod threading;
 pub mod veh;
@@ -78,6 +79,11 @@ pub use runtime::{
     HleCallValue, HleDispatchTable, HleRuntime, HleRuntimeConfig, HleRuntimeContext,
     SimulatedRhiDevice, XAsyncBlockId, XAsyncStatus, XMemAllocation, XMemTitleMemoryStatus,
     XSystemDeviceType, XSystemRuntimeInfo, XTaskQueueHandle,
+};
+pub use spatial_audio::{
+    AudioListener3D, SchroederReverbBus, SpatialAudioEngine, SpatialEmitterDesc,
+    SpatialEmitterHandle, SpatialEmitterParams, SpatialMixStats, DEFAULT_SPEED_OF_SOUND_MPS,
+    MAX_ITD_SECONDS,
 };
 pub use sys_services::{
     MonotonicClock, StorageContainerHandle, StorageProviderHandle, SysServicesRuntime,

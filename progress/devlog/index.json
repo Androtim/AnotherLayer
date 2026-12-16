@@ -4,8 +4,8 @@
     {
       "date": "2026-12-16",
       "file": "2026-12-16.json",
-      "title": "Day 2: AnotherLayer Rebrand, RTX 5090 30-Min Soak PASS & Stage 7 (M6) Async Shader Pool, HDR/DRS, W^X VMem, Wave Ballot & Soft CSM Shadows (Entries #20–#23)",
-      "stage": "7 (M6) Active — 6 of 10 Stages Complete (M0–M5 Done!)",
+      "title": "Day 2: AnotherLayer Rebrand, RTX 5090 & RTX 3060 30-Min Soaks PASS, Stage 7 (M6) COMPLETE & Stage 8 (M7) Kickoff — Volumetric Fog+SSR & 3D Spatial Audio (Entries #20–#28)",
+      "stage": "Stage 8 (M7) Active — 7 of 10 Stages Complete (M0–M6 Done!)",
       "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"]
     },
     {

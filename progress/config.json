@@ -7,8 +7,8 @@
   "first_beta_release": "AnotherLayer Build 1",
   "beta_milestone": "M9",
   "current_stage": "Stage 8 (M7) Full Graphics, Audio & Stability Fixes Active (7 of 10 Stages Complete — M0–M6 Done!)",
-  "status_note": "7 of 10 stages complete (M0–M6 100% done!) and Stage 8 (M7: Full Graphics, Audio & Stability Fixes) now active: Entry #27 closed Stage 7 (M6) with 16-frame Halton TAA (RG16F motion vectors + 3x3 YCoCg variance/AABB neighborhood clamping) + 5-mip 64x64 RGBA16F Procedural Cubemap IBL Sunset Skybox & Specular Reflections (SSIM=0.995364 vs 4xSSAA, -38.12% edge aliasing variance, 57,170 motion px, 0 wake ghosts, 0 NaN/Inf, 3,135 us GPU on RTX 4060 Ti, rows_lost == 0) plus thread-safe HLE Vectored Exception Handling (AddVectoredExceptionHandler / RemoveVectoredExceptionHandler / RaiseException / PAGE_GUARD fault recovery across 8 threads).",
-  "plain_status_note": "7 of 10 stages complete (Stages 1–7 all done!) and Stage 8 (Full Graphics, Audio & Stability Fixes) is now active! Entry #27 completed Stage 7 with Temporal Anti-Aliasing (smoothing jagged edges by 38.12% over 16 frames with zero ghosting streaks) plus dynamic sunset sky and reflective metal surfaces on RTX 4060 Ti, alongside safe Windows exception handling (VEH + guard-page recovery) across multiple threads.",
+  "status_note": "7 of 10 stages complete (M0–M6 100% done!) and Stage 8 (M7: Full Graphics, Audio & Stability Fixes) kicked off with Entry #28: 3-pass Vulkan 1.4 Volumetric Fog / Henyey-Greenstein Light-Shaft Raymarching + View-Space Screen-Space Reflections (SSR) & ACES Composite (--m7-volumetric-ssr: 1280x720, SSIM=0.999825 vs CPU oracle, 105,947 SSR hits matching oracle bit-for-bit, 2.00x volumetric shaft contrast, 0 NaN/Inf, 0 depth inversions, 4,574 us GPU on RTX 4060 Ti, rows_lost == 0) plus 3D Spatialized Positional Audio Engine (SpatialAudioEngine: inverse-distance rolloff, >12 dB azimuth/ITD panning, <1% Doppler pitch shift, 4-comb + 2-allpass Schroeder reverb bus, and 48,000-frame 8-emitter stress pass with 0 underruns).",
+  "plain_status_note": "7 of 10 stages complete (Stages 1–7 all done!) and Stage 8 (Full Graphics, Audio & Stability Fixes) just kicked off with Entry #28! On RTX 4060 Ti, wet stone floors now reflect glowing colored pillars in real time alongside 32-step volumetric light shafts streaming through overhead beams (SSIM 0.999825 vs our reference oracle), while our new 3D spatial audio engine adds distance fade, directional ear timing/panning, Doppler pitch shift, and Schroeder room reverb.",
   "repo_visibility": "public",
   "contact_email": "contact@anotherlayer.dev",
   "planned_public_domain": "anotherlayer.dev",
@@ -21,11 +21,20 @@
       "os": "Windows (64-bit)",
       "backends": ["Vulkan 1.4.357", "DirectX 12"],
       "m2_bringup_status": "pass",
-      "m2_bringup_label": "VERIFIED: M0–M6 Complete (TAA+IBL, Skinning+Particles, Tiled+SSAO, Hi-Z, CSM, HDR/DRS)",
+      "m2_bringup_label": "VERIFIED: M0–M6 Complete + M7 Kickoff (Volumetric Fog + SSR, TAA+IBL, Skinning+Particles)",
       "m4_4k_parity_status": "pass",
       "m4_4k_parity_label": "4K RT OFF/ON: Passed (SSIM 1.000000)",
-      "m4_rayquery_note": "Verified across M0–M6: 4K RT OFF/ON (8.29M rays, SSIM 1.000000), M5 3-pass RenderGraph + PSO matrix (99.17%) + PM4/BDA/PreClamp (SSIM 0.999907), Entry #17 al-m6-boot 60-frame 8-crate boot (SSIM 0.999971), Entry #18 --m6-mrt-deferred 30-frame MRT G-Buffer + 2-Light PBR (SSIM 0.999873), Entry #19 --m6-async-endurance 120s 7,241-frame Async Compute QF=2 + MipStreamManager 2/2 recoveries (SSIM 0.999869, p50=184 us, +0.0000 MiB/min Healthy), Entry #20 --m6-async-shader-pool 180-frame 4-thread async shader pool + ALSC 10.55x warm speedup + crash bundle (p50=92 us, p99=264 us, SSIM 0.999871), Entry #21 --m6-hdr-drs 60-frame RGBA16F HDR + 2-pass Bloom + ACES Filmic + zero-realloc DRS 100%->50%->100% (peak_luma=6.506, 7,334x halo, SSIM=0.999990, p50=122 us), Entry #22 --m6-wave-ballot 64-lane RDNA2 Subgroup Ballot + FAdd (0 mismatches, max_abs_diff=0.000004, sha256 exact) + W^X VirtualAlloc/HeapAlloc + al-run CLI, Entry #23 --m6-csm-indirect 2-Cascade CSM + 3x3 PCF + vkCmdDispatchIndirect (indirect=2, clamped=1, proof=256/256, near_sh=23,994 px, far_sh=12,285 px, soft_pcf_edges=3,993 px, SSIM=0.999991, 0 inversions, 1,382 us GPU), Entry #24 --m6-gpu-cull-hiz 11-mip R32_SFLOAT Hi-Z + 6-plane Frustum Culling + vkCmdDrawIndexedIndirect (288 -> 96 drawn, 103 frustum, 89 Hi-Z occluded, SSIM=1.000000, 0 diff px, 613 us GPU), Entry #25 --m6-tiled-ssao Compute 16x16 Tiled 64-Light Culling (avg 4.18/64 lights/tile) + Bilateral SSAO (2.59x contrast, 0.0000 bleed, SSIM=1.000000, 0 diff px, 1,957 us GPU), Entry #26 --m6-skinning-particles 16-Bone Compute Skinning (2,688 verts, 30 frames, pos_err=0.00000036) + 4,096 GPU Particles & vkCmdDrawIndirect (3,520 live, 648 bounces, 1,886 respawns, SSIM=0.999999, 2,492 us GPU), Entry #27 --m6-taa-ibl 16-Frame Halton TAA + 5-Mip 64x64 RGBA16F Cubemap IBL Reflections (SSIM=0.995364 vs 4xSSAA, -38.12% edge aliasing variance, 57,170 motion px, 0 wake ghosts, 0 NaN/Inf, 3,135 us GPU), 30-min 6-cycle soak (6/6 recoveries, +0.0000 MiB/min)",
+      "m4_rayquery_note": "Verified across M0–M6 + M7 Kickoff: 4K RT OFF/ON (8.29M rays, SSIM 1.000000), M5 3-pass RenderGraph + PSO matrix (99.17%) + PM4/BDA/PreClamp (SSIM 0.999907), Entry #17–#27 completing all M6 gates (Boot, MRT PBR, 120s Async, 4T Shader Pool, HDR+DRS, Wave Ballot, CSM+Indirect, Hi-Z Cull, Tiled 64-Light+SSAO, Skinning+4K Particles, TAA+Cubemap IBL SSIM=0.995364), and Entry #28 --m7-volumetric-ssr 32-Step HG Volumetric Light Shafts + View-Space SSR Reflections (SSIM=0.999825 vs oracle, 105,947 SSR hits, 2.00x shaft contrast, 0 NaN/Inf, 4,574 us GPU), 30-min 6-cycle soak (6/6 recoveries, +0.0000 MiB/min)",
       "test_runs": [
+        {
+          "id": "m7_volumetric_ssr",
+          "label": "M7 Volumetric Light-Shaft Fog & Screen-Space Reflections (SSR)",
+          "quickLabel": "M7 Volumetric + SSR",
+          "quick": true,
+          "stage": "Stage 8 (M7)",
+          "path": "traces/m7-volumetric-ssr-hardware.json",
+          "desc": "3-pass Vulkan 1.4 1280x720 atmospheric & reflective pipeline on RTX 4060 Ti: wet stone floor + 6 glowing monoliths + 8 AABB shadow occluders -> 64-step compute view-space SSR (105,947 hit pixels, Fresnel + roughness fade) -> 32-step exponential height fog with Henyey-Greenstein light shafts (2.00x contrast) + ACES composite (SSIM 0.999825 vs CPU oracle, 0 NaN/Inf, 0 inv, 4,574 us GPU)."
+        },
         {
           "id": "m6_taa_ibl",
           "label": "M6 16-Frame Halton TAA + Cubemap IBL Reflections",

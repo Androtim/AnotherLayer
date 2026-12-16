@@ -25,6 +25,15 @@
 
   const RTX4060TI_RUNS = [
     {
+      id: "m7_volumetric_ssr",
+      label: "M7 Volumetric Light-Shaft Fog + Screen-Space Reflections",
+      quickLabel: "M7 Fog + SSR",
+      quick: true,
+      stage: "Stage 8 (M7)",
+      path: "traces/m7-volumetric-ssr-hardware.json",
+      desc: "3-pass 1280x720 Vulkan 1.4 reflective + atmospheric pipeline rendering wet-floor puddles & glowing monoliths into RGBA16F color/normal+roughness + D32_SFLOAT depth, running 64-step compute view-space SSR (105,947 reflected pixels) and 32-step exponential height-fog + Henyey-Greenstein light shafts (2.00x shaft contrast, SSIM 0.999825 vs CPU oracle, 0 NaN/Inf, 4,574 us GPU).",
+    },
+    {
       id: "m6_taa_ibl",
       label: "M6 16-Frame Halton TAA + Cubemap IBL Reflections",
       quickLabel: "M6 TAA + IBL",
@@ -827,7 +836,15 @@
     statsWrap.innerHTML = "";
 
     let stats = [];
-    if (run.id === "m6_taa_ibl" && data.m6_taa_ibl) {
+    if (run.id === "m7_volumetric_ssr" && data.m7_volumetric_ssr) {
+      const vs = data.m7_volumetric_ssr;
+      stats = [
+        ["CPU Oracle Parity", `SSIM ${vs.ssim_vs_oracle.toFixed(6)} (max diff ${vs.max_channel_diff_vs_oracle})`, "is-emerald"],
+        ["Compute View-Space SSR", `${vs.ssr_hit_pixels.toLocaleString()} px (oracle ${vs.ssr_hit_pixels_oracle.toLocaleString()}) · luma ${vs.ssr_mean_luma.toFixed(3)}`, "is-blue"],
+        ["Volumetric Light Shafts", `${vs.volumetric_shaft_contrast_ratio.toFixed(2)}x (${vs.volumetric_shaft_lit_luma.toFixed(3)} vs ${vs.volumetric_shaft_shadow_luma.toFixed(3)})`, "is-amber"],
+        ["HDR Peak & GPU Time", `peak ${vs.peak_hdr_luma.toFixed(2)} · ${vs.gpu_us} µs · ${vs.nan_inf_pixels} NaN`, "is-violet"],
+      ];
+    } else if (run.id === "m6_taa_ibl" && data.m6_taa_ibl) {
       const taa = data.m6_taa_ibl;
       stats = [
         ["SSIM vs 4xSSAA", `${taa.ssim_vs_4xssaa.toFixed(6)} (aliased ${taa.ssim_aliased_vs_4xssaa.toFixed(6)})`, "is-emerald"],
@@ -970,6 +987,31 @@
   }
 
   function buildRtx4060TiBreakdown(run, data) {
+    if (run.id === "m7_volumetric_ssr" && data.m7_volumetric_ssr) {
+      const vs = data.m7_volumetric_ssr;
+      const totalPx = vs.width * vs.height;
+      const hitPct = (vs.ssr_hit_pixels / Math.max(1, totalPx)) * 100;
+      const contrastBarPct = Math.min(100, (vs.volumetric_shaft_contrast_ratio / 2.5) * 100);
+      return {
+        title: "M7 Volumetric Light-Shaft Fog & Compute Screen-Space Reflections",
+        subtitle: `${vs.width}x${vs.height} · ${vs.triangle_count} tris · ${vs.ssr_max_steps}-step compute view-space SSR · ${vs.volumetric_steps}-step Henyey-Greenstein exponential height fog`,
+        bars: [
+          { label: "CPU Reference Oracle Parity", pct: vs.ssim_vs_oracle * 100, valueText: `SSIM ${vs.ssim_vs_oracle.toFixed(6)} (${vs.diff_pixels_vs_oracle.toLocaleString()} diff px, max ch ${vs.max_channel_diff_vs_oracle})`, tone: "var(--chart-workload)" },
+          { label: "Wet-Floor Screen-Space Reflections", pct: Math.min(100, hitPct * 3), valueText: `${vs.ssr_hit_pixels.toLocaleString()} hit px == oracle ${vs.ssr_hit_pixels_oracle.toLocaleString()} · mean luma ${vs.ssr_mean_luma.toFixed(4)}`, tone: "var(--chart-used)" },
+          { label: "Volumetric Light-Shaft Contrast", pct: contrastBarPct, valueText: `${vs.volumetric_shaft_contrast_ratio.toFixed(4)}x (lit ${vs.volumetric_shaft_lit_luma.toFixed(4)} vs shadow ${vs.volumetric_shaft_shadow_luma.toFixed(4)})`, tone: "var(--chart-clamp)" },
+          { label: "HDR Range & Numerical Integrity", pct: 100, valueText: `peak ${vs.peak_hdr_luma.toFixed(3)} · ${vs.gpu_us} µs GPU · ${vs.nan_inf_pixels} NaN/Inf · ${vs.depth_occlusion_inversions} inv`, tone: "var(--chart-ext)" },
+        ],
+        footer: `Barriers: ${vs.emitted_barriers}/${vs.raw_barriers} across ${vs.pass_count} Vulkan 1.4 passes · FNV-1a: ${vs.fb_fnv1a_64} · SHA-256 matched oracle policy`,
+        readout: [
+          ["Render Target", `${vs.width}x${vs.height} (${vs.volumetric_steps} fog / ${vs.ssr_max_steps} SSR steps)`, null],
+          ["Oracle Parity", `SSIM ${vs.ssim_vs_oracle.toFixed(6)}`, "pill-pass"],
+          ["SSR Floor Hits", `${vs.ssr_hit_pixels.toLocaleString()} / ${vs.ssr_hit_pixels_oracle.toLocaleString()}`, "pill-pass"],
+          ["Light-Shaft Contrast", `${vs.volumetric_shaft_contrast_ratio.toFixed(2)}x (${vs.volumetric_shaft_lit_luma.toFixed(3)}/${vs.volumetric_shaft_shadow_luma.toFixed(3)})`, "pill-pass"],
+          ["HDR Peak Luma", `${vs.peak_hdr_luma.toFixed(3)} (0 NaN/Inf)`, "pill-pass"],
+          ["GPU Execution", `${vs.gpu_us} µs · ${vs.emitted_barriers}/${vs.raw_barriers} barriers`, "pill-pass"],
+        ],
+      };
+    }
     if (run.id === "m6_taa_ibl" && data.m6_taa_ibl) {
       const taa = data.m6_taa_ibl;
       return {

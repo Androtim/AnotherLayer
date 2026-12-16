@@ -1235,6 +1235,24 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
         );
     }
 
+    if let Some(val) = load_json(
+        root,
+        "progress/traces/m7-volumetric-ssr-hardware.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_live_hardware_trace(
+            &val,
+            "progress/traces/m7-volumetric-ssr-hardware.json",
+            &mut violations,
+        );
+        validate_m7_volumetric_ssr_trace(
+            &val,
+            "progress/traces/m7-volumetric-ssr-hardware.json",
+            &mut violations,
+        );
+    }
+
     if violations.is_empty() {
         Ok(checked)
     } else {
@@ -2710,6 +2728,49 @@ fn validate_m6_taa_ibl_trace(val: &JsonVal, path: &str, violations: &mut Vec<Vio
                 path: path.to_owned(),
                 rule: "devlog-schema",
                 detail: format!("M6 TAA+IBL trace requires `{zero_key} == 0`"),
+            }),
+        }
+    }
+}
+
+fn validate_m7_volumetric_ssr_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
+    let Some(obj) = val.as_obj() else {
+        return;
+    };
+    let Some(m7) = obj.get("m7_volumetric_ssr").and_then(JsonVal::as_obj) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M7 Volumetric+SSR trace missing `m7_volumetric_ssr` object".to_owned(),
+        });
+        return;
+    };
+    for (key, min_val) in [
+        ("width", 1280.0),
+        ("height", 720.0),
+        ("volumetric_steps", 32.0),
+        ("ssr_max_steps", 64.0),
+        ("triangle_count", 400.0),
+        ("ssr_hit_pixels", 40_001.0),
+        ("volumetric_shaft_contrast_ratio", 1.5),
+        ("ssim_vs_oracle", 0.999),
+    ] {
+        match m7.get(key) {
+            Some(JsonVal::Num(n)) if *n >= min_val => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M7 Volumetric+SSR trace requires `{key} >= {min_val}`"),
+            }),
+        }
+    }
+    for zero_key in ["nan_inf_pixels", "depth_occlusion_inversions"] {
+        match m7.get(zero_key) {
+            Some(JsonVal::Num(n)) if *n == 0.0 => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M7 Volumetric+SSR trace requires `{zero_key} == 0`"),
             }),
         }
     }

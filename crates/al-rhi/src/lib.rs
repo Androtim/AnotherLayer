@@ -25,6 +25,7 @@ pub mod skinning_particles;
 pub mod swapchain;
 pub mod taa_ibl;
 pub mod tiled_ssao;
+pub mod volumetric_ssr;
 pub mod vulkan;
 pub mod vulkan_3d;
 pub mod vulkan_rt;
@@ -177,6 +178,13 @@ pub use tiled_ssao::{
     TiledSsaoSceneData, VertexTiled3d, M6_SSAO_KERNEL_SAMPLES, M6_TILED_HEIGHT,
     M6_TILED_LIGHT_COUNT, M6_TILED_TILES_X, M6_TILED_TILES_Y, M6_TILED_TILE_SIZE,
     M6_TILED_TOTAL_TILES, M6_TILED_WIDTH,
+};
+pub use volumetric_ssr::{
+    build_m7_ssr_comp_spv, build_m7_vol_fog_comp_spv, build_m7_vol_ssr_geom_frag_spv,
+    build_m7_vol_ssr_geom_vert_spv, build_m7_volumetric_ssr_scene, execute_m7_volumetric_ssr,
+    reference_m7_volumetric_ssr_cpu, M7VolumetricSsrRunResult, VertexVolSsr3d,
+    VolumetricSsrSceneData, VolumetricSsrUniforms, M7_OCCLUDER_COUNT, M7_SSR_MAX_STEPS,
+    M7_VOL_FOG_STEPS, M7_VOL_SSR_HEIGHT, M7_VOL_SSR_WIDTH,
 };
 pub use vulkan::{
     enumerate_vulkan_adapters, enumerate_vulkan_instance_extensions, VulkanAdapterInfo,

@@ -253,14 +253,14 @@
           "label": "Missing Shader Ops & Lighting/Shadow/RT Artifact Fixes",
           "status": "in_progress",
           "acceptance_criteria": "Completes remaining RDNA2 shader opcodes and eliminates lighting, shadow, post-process, and ray-tracing artifacts.",
-          "evidence": "Stage 8 (M7) activated after Entry #27 completed M6 (M0–M6 pass); next RDNA2 instruction coverage, lighting/shadow/RT polish, and audio/stability endurance work queued."
+          "evidence": "Stage 8 (M7) kicked off with Entry #28 --m7-volumetric-ssr on live RTX 4060 Ti: 3-pass Vulkan 1.4 Volumetric Fog / Henyey-Greenstein Light-Shaft Raymarching (32 steps, 2.00x shaft contrast) + View-Space Screen-Space Reflections (64+4 steps, 105,947 floor hit px matching oracle) + ACES Filmic Composite (SSIM=0.999825 vs CPU oracle, 0 NaN/Inf, 0 inversions, 4,574 us GPU -> progress/traces/m7-volumetric-ssr-hardware.json); remaining RDNA2 shader opcodes and RT edge cases queued next."
         },
         {
           "id": "M7-G2",
           "label": "Audio/Input Sync & Multi-Hour Session Stability",
           "status": "pending",
           "acceptance_criteria": "Audio sync, input latency, and multi-hour endurance runs pass with MemoryGrowthWatchdog Healthy and 0 TDR/OOM faults.",
-          "evidence": "Pending M6 completion."
+          "evidence": "Entry #28 shipped 3D Spatialized Positional Audio Engine (crates/al-hle/src/spatial_audio.rs: SpatialAudioEngine with listener pose/velocity, inverse-distance attenuation, >12 dB azimuth/ITD stereo panning, <1% Doppler pitch shifting, 4-comb + 2-allpass Schroeder reverb send bus, and 48,000-frame 8-emitter stress pass with 0 underruns and peak <= 1.0); multi-hour endurance verification queued."
         }
       ]
     },

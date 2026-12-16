@@ -1817,6 +1817,82 @@ Even crisp shadows, SSAO, and skinned meshes suffer from distracting edge shimme
 
 ---
 
+## Entry #28 — 2026-12-16: Stage 8 (`M7`) Kickoff — Volumetric Fog &amp; Light-Shaft Raymarching + Wet-Floor SSR (`--m7-volumetric-ssr`) and 3D Spatialized Positional Audio (`Doppler` + `Schroeder Reverb`) (Block U)
+
+### Why We Built This
+Opening **Stage 8 (`M7`: Full Graphics, Audio &amp; Stability Fixes)** means pushing beyond solid geometry and crisp anti-aliased silhouettes into full atmospheric mood and three-dimensional soundscapes. Real scenes need sun and spotlight beams slicing cleanly through dusty air around shadow-casting pillars, wet stone floors reflecting nearby glowing geometry in real time, and stereo sound that tells you immediately whether a source is moving past your left ear or echoing across a hall.
+
+### 28.1 Volumetric Light-Shaft Fog &amp; Compute View-Space SSR (`crates/al-rhi/src/volumetric_ssr.rs`)
+
+1. **Pass 1 — Reflective Wet Puddle Floor &amp; Emissive Monolith G-Buffer (`1280×720`, `720` triangles):**
+   - Renders a dark tiled stone arena (`y = 0`) with smooth wet puddles (`roughness ≈ 0.08`) fading into drier textured slate (`roughness ≈ 0.55`), four glowing emissive pillars (Cyan, Amber, Coral, and Electric Blue), and shadow-casting arch blocks into **three hardware targets**: `RGBA16F` linear lit color, `RGBA16F` packed world normal + roughness, and `D32_SFLOAT` hardware depth.
+2. **Pass 2 — Compute View-Space Screen-Space Reflections (`16×16` Workgroups, `64` March Steps):**
+   - Reconstructs view-space positions and reflected rays `R = reflect(V, N)` for glossy floor pixels, marches `64` adaptive depth-comparison steps against the `D32_SFLOAT` depth buffer with Fresnel modulation and roughness fade, and writes crisp colored reflections of the glowing pillars onto wet puddle regions.
+3. **Pass 3 — `32`-Step Volumetric Fog, Henyey-Greenstein Light Shafts &amp; ACES Composite:**
+   - Marches `32` exponential height-fog intervals from the camera along each pixel ray, evaluates analytical AABB shadow blockers against diagonal directional + spotlight shafts, applies a **Henyey-Greenstein (`g = 0.62`)** forward-scattering phase function so beams brighten when looking toward the light source, blends SSR + in-scattered radiance, and finishes with ACES Filmic + sRGB tone mapping (`--m7-volumetric-ssr`).
+
+<svg viewBox="0 0 820 220" width="820" height="220" xmlns="http://www.w3.org/2000/svg" style="max-width:100%;height:auto;border:1px solid #cbd5e1;border-radius:8px;background:#f8fafc;">
+  <text x="410" y="24" text-anchor="middle" font-family="sans-serif" font-size="13" font-weight="bold" fill="#0f172a">Entry #28: Stage 8 (M7) Kickoff — 3-Pass Volumetric Light-Shaft Fog + Wet-Floor SSR &amp; 3D Spatial Audio</text>
+  <rect x="20" y="44" width="175" height="94" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+  <text x="107" y="64" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="bold" fill="#1e40af">Pass 1: Scene + G-Buffer</text>
+  <text x="107" y="82" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#1d4ed8">1280x720 (720 tris)</text>
+  <text x="107" y="98" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#475569">RGBA16F Lit Color</text>
+  <text x="107" y="113" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#475569">RGBA16F Normal + Rough</text>
+  <text x="107" y="128" text-anchor="middle" font-family="monospace" font-size="9" fill="#1e40af">D32_SFLOAT Depth</text>
+
+  <line x1="195" y1="91" x2="225" y2="91" stroke="#475569" stroke-width="1.8"/>
+  <polygon points="225,91 218,87 218,95" fill="#475569"/>
+
+  <rect x="225" y="44" width="185" height="94" rx="6" fill="#ecfeff" stroke="#0891b2" stroke-width="1.5"/>
+  <text x="317" y="64" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="bold" fill="#155e75">Pass 2: Compute SSR</text>
+  <text x="317" y="82" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#0e7490">64-step view-space march</text>
+  <text x="317" y="98" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#475569">Fresnel + puddle fade</text>
+  <text x="317" y="114" text-anchor="middle" font-family="monospace" font-size="9" fill="#155e75">105,947 hit px (exact!)</text>
+  <text x="317" y="128" text-anchor="middle" font-family="monospace" font-size="9" fill="#155e75">mean SSR luma = 0.2516</text>
+
+  <line x1="410" y1="91" x2="440" y2="91" stroke="#475569" stroke-width="1.8"/>
+  <polygon points="440,91 433,87 433,95" fill="#475569"/>
+
+  <rect x="440" y="44" width="185" height="94" rx="6" fill="#fffbeb" stroke="#d97706" stroke-width="1.5"/>
+  <text x="532" y="64" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="bold" fill="#92400e">Pass 3: Vol Fog + ACES</text>
+  <text x="532" y="82" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#b45309">32 height-fog steps</text>
+  <text x="532" y="98" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#475569">Henyey-Greenstein shafts</text>
+  <text x="532" y="114" text-anchor="middle" font-family="monospace" font-size="9" fill="#92400e">2.0009x shaft contrast</text>
+  <text x="532" y="128" text-anchor="middle" font-family="monospace" font-size="9" fill="#92400e">peak HDR = 2.7876</text>
+
+  <line x1="625" y1="91" x2="655" y2="91" stroke="#475569" stroke-width="1.8"/>
+  <polygon points="655,91 648,87 648,95" fill="#475569"/>
+
+  <rect x="655" y="44" width="145" height="94" rx="6" fill="#ecfdf5" stroke="#059669" stroke-width="1.5"/>
+  <text x="727" y="64" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="bold" fill="#065f46">CPU Oracle Gate</text>
+  <text x="727" y="84" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#047857">SSIM = 0.999825</text>
+  <text x="727" y="100" text-anchor="middle" font-family="monospace" font-size="9" fill="#475569">10/12 merged barriers</text>
+  <text x="727" y="116" text-anchor="middle" font-family="monospace" font-size="9" fill="#065f46">0 NaN/Inf | 0 inv</text>
+  <text x="727" y="130" text-anchor="middle" font-family="monospace" font-size="9" fill="#065f46">4,574 us GPU</text>
+
+  <rect x="20" y="154" width="780" height="48" rx="6" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.2"/>
+  <text x="410" y="174" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="bold" fill="#5b21b6">3D Spatial Audio (48 kHz): Azimuth/ITD Panning (&gt;12 dB) + Rolloff + Doppler (&lt;1%) + 4-Comb/2-Allpass Schroeder Reverb</text>
+  <text x="410" y="191" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#6d28d9">Feeds 0.85 C1 soft-clipping limiter | 48,000-frame (1s) 8-emitter stress test: 0 underruns, 0 NaN/Inf, peak &lt;= 1.0 (5/5 PASS)</text>
+</svg>
+
+### 28.2 3D Spatialized Positional Audio Engine (`crates/al-hle/src/spatial_audio.rs`)
+
+- **3D Listener &amp; Inverse-Distance Attenuation (`AudioListener3D` / `SpatialEmitterDesc`):** Computes world-to-listener basis projection (`right`, `up`, `forward`), clamped inverse-distance gain `ref_dist / (ref_dist + rolloff * (d - ref_dist))`, and smooth distance damping so distant emitters settle naturally without hard pop thresholds.
+- **Azimuth ILD + Interaural Time Delay (`ITD`) &amp; Doppler Pitch Shift:** Combines directional cosine loudness panning with physical speed-of-sound (`343 m/s`) sub-sample interaural delay between left and right ears, plus relative-velocity Doppler resampling `(c + v_listener) / (c - v_source)` clamped safely against Mach singularity.
+- **Schroeder Room Reverb Send &amp; `0.85` C1 Soft-Clipping Master:** Routes wet send energy through **4 parallel feedback comb filters** and **2 series allpass diffusers** tuned for crisp, metallic-free spatial decay before summing with dry spatial channels into our `0.85`-knee C1 soft-clipping limiter.
+
+### 28.3 Live Verification Results (`RTX 4060 Ti`, Vulkan `1.4.357` &amp; `SpatialAudioEngine`)
+
+| Verification Check / Metric | Observed Result (`RTX 4060 Ti` / `i7-13700F`) |
+| :--- | :--- |
+| **Scene &amp; G-Buffer (`--m7-volumetric-ssr`)** | `1280×720` (`720` tris) · `RGBA16F` Color + `RGBA16F` Normal/Roughness + `D32_SFLOAT` Depth · `3` passes (`10/12` coalesced barriers) |
+| **Screen-Space Reflections (`64` Steps)** | **`105,947` reflected floor pixels** (`== 105,947` CPU oracle exact match!) · mean reflected luma **`0.2516`** across wet puddle regions |
+| **Volumetric Light-Shaft Fog (`32` Steps)** | Lit beam luma `0.1144` vs shadowed region `0.0572` = **`2.0009×` measurable light-shaft contrast** · peak HDR luma **`2.7876`** |
+| **CPU Oracle Parity &amp; Numerical Safety** | **`SSIM = 0.999825`** (`max_ch = 22`) · **`0` NaN/Inf**, **`0` depth inversions** · **`4,574 µs` GPU** (`progress/traces/m7-volumetric-ssr-hardware.json`) [10] |
+| **3D Spatialized Audio (`al-hle::spatial_audio`)** | Off-axis L/R separation **`&gt; 12 dB`**, inverse-distance curve verified, Doppler pitch error **`&lt; 1%`**, Schroeder comb+allpass decay verified, `48,000`-frame `8`-emitter stress: **`0` underruns**, **`0` NaN/Inf**, peak **`≤ 1.0`** (**`5/5` tests PASS**) |
+
+---
+
 ## Specifications, Citations & Credits
 
 ### Technical Specifications & Legal References
@@ -1830,7 +1906,7 @@ Even crisp shadows, SSAO, and skinned meshes suffer from distracting edge shimme
 - **[7] Microsoft Corporation.** *Microsoft GDK & Win32 Public Developer Documentation* — Xbox Graphics Texture Layout (`XG` / `XGCreateTextureComputer`), Audio Hardware Acceleration (`AcpHal` / `xapu` / `chad`), `XAudio2`, `XInput` (`XInputGetState`, `XInputSetState`, `XInputGetCapabilities`), `GameInput`, and console media lifecycle interfaces.
 - **[8] Advanced Micro Devices (AMD).** *AMD FidelityFX SDK Open-Source Loader Contract* — `ffxCreateContext`, `ffxDestroyContext`, `ffxQuery`, `ffxDispatch`, quality modes, and Halton jitter guidance. `gpuopen.com/manuals/fidelityfx_sdk/`
 - **[9] European Union & French Republic.** *EU Directive 2009/24/EC (Article 6 — Software Interoperability)*; *French Law No. 2004-575 (LCEN Art. 6-III-2)*; and *General Data Protection Regulation (GDPR)*.
-- **[10] AnotherLayer Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #27, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, `progress/devlog/2026-12-16.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, `m6-async-endurance-hardware.json`, `m6-async-shader-pool-hardware.json`, `m6-hdr-drs-hardware.json`, `m6-wave-ballot-hardware.json`, `m6-csm-indirect-hardware.json`, `m6-gpu-cull-hiz-hardware.json`, `m6-tiled-ssao-hardware.json`, `m6-skinning-particles-hardware.json`, and `m6-taa-ibl-hardware.json`).
+- **[10] AnotherLayer Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #28, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, `progress/devlog/2026-12-16.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, `m6-async-endurance-hardware.json`, `m6-async-shader-pool-hardware.json`, `m6-hdr-drs-hardware.json`, `m6-wave-ballot-hardware.json`, `m6-csm-indirect-hardware.json`, `m6-gpu-cull-hiz-hardware.json`, `m6-tiled-ssao-hardware.json`, `m6-skinning-particles-hardware.json`, `m6-taa-ibl-hardware.json`, and `m7-volumetric-ssr-hardware.json`).
 
 ### Credits & Acknowledgments
 

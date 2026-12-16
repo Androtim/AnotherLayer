@@ -943,6 +943,10 @@ impl SpirvBuilder {
         self.emit(15, &ops);
     }
 
+    pub(crate) fn extend_raw_words(&mut self, extra: &[u32]) {
+        self.words.extend_from_slice(extra);
+    }
+
     pub(crate) fn finish(mut self) -> Vec<u32> {
         self.words[3] = self.next_id;
         self.words

@@ -12,20 +12,21 @@ use al_rhi::{
     execute_m5_pm4_live, execute_m5_pso_blend_matrix, execute_m5_render_graph,
     execute_m6_async_shader_pool, execute_m6_csm_indirect, execute_m6_gpu_cull_hiz,
     execute_m6_hdr_drs, execute_m6_mrt_deferred, execute_m6_skinning_particles, execute_m6_taa_ibl,
-    execute_m6_tiled_ssao, execute_m6_wave_ballot, execute_rdna2_3d_graphics,
-    execute_rdna2_4k_rtoff, execute_rdna2_4k_rton, execute_rdna2_compute_alu,
-    execute_rdna2_compute_loop, execute_rdna2_expanded_tex_branch, execute_rdna2_pkrtz,
-    execute_rdna2_rayquery_triangle, execute_rdna2_ubo_compute, execute_rdna2_valu,
-    negotiate_wsi_extensions, probe_display_capabilities, probe_host_wsi, run_resize_smoke,
-    AdaptiveBudgetConfig, AdaptiveVramController, AllocatorConfig, AsyncComputeEnduranceEngine,
-    AsyncComputeShaders, CommandQueueDesc, CommandQueueKind, D3D12Device, ExternalVulkanPressure,
-    GpuResourceAllocator, GraphicsDevice, M5RenderGraphShaders, M6MrtDeferredShaders,
-    MemoryGrowthWatchdog, MemorySample, MipStreamConfig, Parity4kRunResult, PresentMode,
-    PressureLevel, ReferenceRhiDevice, SwapchainBridge, SwapchainColorFormat, SwapchainConfig,
-    SwapchainState, VendorDriverProfile, VulkanDevice, VulkanMipStreamPool, VulkanPlacedBlock,
-    VulkanStreamingConfig, VulkanStreamingEngine, WatchdogConfig, WatchdogVerdict, WsiPlatform,
-    WsiSessionHint, DEFAULT_REUSE_CACHE_CEILING_BYTES, M4_3D_HEIGHT, M4_3D_WIDTH, M4_4K_HEIGHT,
-    M4_4K_WIDTH, M5_PSO_MATRIX_FRAMES, ORACLE_TARGET_SIZE, VALU_MAX_ULP,
+    execute_m6_tiled_ssao, execute_m6_wave_ballot, execute_m7_volumetric_ssr,
+    execute_rdna2_3d_graphics, execute_rdna2_4k_rtoff, execute_rdna2_4k_rton,
+    execute_rdna2_compute_alu, execute_rdna2_compute_loop, execute_rdna2_expanded_tex_branch,
+    execute_rdna2_pkrtz, execute_rdna2_rayquery_triangle, execute_rdna2_ubo_compute,
+    execute_rdna2_valu, negotiate_wsi_extensions, probe_display_capabilities, probe_host_wsi,
+    run_resize_smoke, AdaptiveBudgetConfig, AdaptiveVramController, AllocatorConfig,
+    AsyncComputeEnduranceEngine, AsyncComputeShaders, CommandQueueDesc, CommandQueueKind,
+    D3D12Device, ExternalVulkanPressure, GpuResourceAllocator, GraphicsDevice,
+    M5RenderGraphShaders, M6MrtDeferredShaders, MemoryGrowthWatchdog, MemorySample,
+    MipStreamConfig, Parity4kRunResult, PresentMode, PressureLevel, ReferenceRhiDevice,
+    SwapchainBridge, SwapchainColorFormat, SwapchainConfig, SwapchainState, VendorDriverProfile,
+    VulkanDevice, VulkanMipStreamPool, VulkanPlacedBlock, VulkanStreamingConfig,
+    VulkanStreamingEngine, WatchdogConfig, WatchdogVerdict, WsiPlatform, WsiSessionHint,
+    DEFAULT_REUSE_CACHE_CEILING_BYTES, M4_3D_HEIGHT, M4_3D_WIDTH, M4_4K_HEIGHT, M4_4K_WIDTH,
+    M5_PSO_MATRIX_FRAMES, ORACLE_TARGET_SIZE, VALU_MAX_ULP,
 };
 use al_shader::{
     build_rdna2_ubo_compute_program, compile_m4_3d_fragment_shader, compile_m4_3d_vertex_shader,
@@ -73,6 +74,7 @@ enum ProbeMode {
     M6TiledSsao,
     M6SkinningParticles,
     M6TaaIbl,
+    M7VolumetricSsr,
     Wsi,
     M4ValuParity,
     M4PkrtzParity,
@@ -103,6 +105,7 @@ fn default_trace_path(mode: ProbeMode) -> PathBuf {
         ProbeMode::M6TiledSsao => "progress/traces/m6-tiled-ssao-hardware.json",
         ProbeMode::M6SkinningParticles => "progress/traces/m6-skinning-particles-hardware.json",
         ProbeMode::M6TaaIbl => "progress/traces/m6-taa-ibl-hardware.json",
+        ProbeMode::M7VolumetricSsr => "progress/traces/m7-volumetric-ssr-hardware.json",
         ProbeMode::M4ValuParity => "progress/traces/m4-valu-parity-hardware.json",
         ProbeMode::M4PkrtzParity => "progress/traces/m4-pkrtz-parity-hardware.json",
         ProbeMode::Wsi => "progress/traces/wsi-probe.json",
@@ -248,6 +251,10 @@ fn main() -> ExitCode {
                 mode = ProbeMode::M6TaaIbl;
                 i += 1;
             }
+            "--m7-volumetric-ssr" => {
+                mode = ProbeMode::M7VolumetricSsr;
+                i += 1;
+            }
             "--wsi-probe" => {
                 mode = ProbeMode::Wsi;
                 i += 1;
@@ -292,7 +299,7 @@ fn main() -> ExitCode {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: al-gpu-probe [--m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m4-valu-parity | --m5-soak | --m5-30min-soak | --m5-render-graph | --m5-pso-matrix | --m5-pm4-live | --m6-mrt-deferred | --m6-async-endurance | --m6-async-shader-pool | --m6-hdr-drs | --m6-wave-ballot | --m6-csm-indirect | --m6-gpu-cull-hiz | --m6-tiled-ssao | --m6-skinning-particles | --m6-taa-ibl | --wsi-probe] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]"
+                    "Usage: al-gpu-probe [--m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m4-valu-parity | --m5-soak | --m5-30min-soak | --m5-render-graph | --m5-pso-matrix | --m5-pm4-live | --m6-mrt-deferred | --m6-async-endurance | --m6-async-shader-pool | --m6-hdr-drs | --m6-wave-ballot | --m6-csm-indirect | --m6-gpu-cull-hiz | --m6-tiled-ssao | --m6-skinning-particles | --m6-taa-ibl | --m7-volumetric-ssr | --wsi-probe] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -363,6 +370,9 @@ fn main() -> ExitCode {
         }
         ProbeMode::M6TaaIbl => {
             return run_m6_taa_ibl_probe(out_path, capture_dir);
+        }
+        ProbeMode::M7VolumetricSsr => {
+            return run_m7_volumetric_ssr_probe(out_path, capture_dir);
         }
         ProbeMode::Wsi => return run_wsi_probe(out_path),
         ProbeMode::M4ValuParity => return run_m4_valu_parity_probe(out_path),
@@ -10184,6 +10194,331 @@ fn run_m6_taa_ibl_probe(out_path: PathBuf, capture_dir: Option<PathBuf>) -> Exit
     }
     println!(
         "[trace] wrote M6 TAA + IBL hardware telemetry to {} ({} B, rows_lost={})",
+        out_path.display(),
+        full_json.len(),
+        snap.rows_lost
+    );
+    ExitCode::SUCCESS
+}
+
+fn run_m7_volumetric_ssr_probe(out_path: PathBuf, capture_dir: Option<PathBuf>) -> ExitCode {
+    let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+        "m7-volumetric-ssr-hardware",
+        "AnotherLayer",
+        "m7-volumetric-ssr",
+        HostCpuFeatures {
+            sse4_2: true,
+            avx: true,
+            avx2: true,
+            xsave: true,
+            sse4a_supported: false,
+            clzero_supported: false,
+        },
+        false,
+        RunKind::LiveHardware,
+    ));
+
+    let mut vk_dev = match VulkanDevice::new_best_hardware(Some(&recorder)) {
+        Ok(dev) => dev,
+        Err(err) => {
+            eprintln!("VulkanDevice bring-up failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if !vk_dev.capabilities().supports_baseline_bindless() {
+        eprintln!("Vulkan device does not meet baseline bindless/sync capabilities");
+        return ExitCode::FAILURE;
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    let d3d_dev = D3D12Device::new_best_hardware(Some(&recorder)).ok();
+    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+    let d3d_dev: Option<D3D12Device> = None;
+
+    let vk_budget = match vk_dev.query_memory_budget() {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("VK_EXT_memory_budget query failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut alloc = GpuResourceAllocator::new(AllocatorConfig::default());
+    let mut ctrl = AdaptiveVramController::new(AdaptiveBudgetConfig::default())
+        .expect("default adaptive config valid");
+    let _ = alloc.update_adaptive_budget(&mut ctrl, &vk_budget, Some(&recorder));
+
+    let report = match execute_m7_volumetric_ssr(&mut vk_dev, &mut alloc, Some(&recorder)) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("M7 Volumetric + SSR execution failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    println!(
+        "[m7-volumetric-ssr] `{}` {}x{} | fog_steps={} ssr_steps={} tris={} | ssim_vs_oracle={:.6} (diff_px={} max_ch={}) | ssr_hits={} (oracle={}) ssr_luma={:.3} | shaft_lit={:.4} shaft_sh={:.4} contrast={:.2}x | peak_hdr={:.3} nan_inf={} inv={} | gpu_us={} wall_us={}",
+        vk_dev.adapter_info().device_name,
+        report.width,
+        report.height,
+        report.volumetric_steps,
+        report.ssr_max_steps,
+        report.triangle_count,
+        report.ssim_vs_oracle,
+        report.diff_pixels_vs_oracle,
+        report.max_channel_diff_vs_oracle,
+        report.ssr_hit_pixels,
+        report.ssr_hit_pixels_oracle,
+        report.ssr_mean_luma,
+        report.volumetric_shaft_lit_luma,
+        report.volumetric_shaft_shadow_luma,
+        report.volumetric_shaft_contrast_ratio,
+        report.peak_hdr_luma,
+        report.nan_inf_pixels,
+        report.depth_occlusion_inversions,
+        report.gpu_us,
+        report.total_wall_time_us,
+    );
+
+    if report.ssim_vs_oracle < 0.999
+        || report.ssr_hit_pixels <= 40_000
+        || report.volumetric_shaft_contrast_ratio < 1.5
+        || report.nan_inf_pixels != 0
+        || report.depth_occlusion_inversions != 0
+    {
+        eprintln!(
+            "FAIL: M7 Volumetric + SSR gates failed (ssim={:.6}, ssr_hits={}, shaft_contrast={:.2}x, nan_inf={}, inv={})",
+            report.ssim_vs_oracle,
+            report.ssr_hit_pixels,
+            report.volumetric_shaft_contrast_ratio,
+            report.nan_inf_pixels,
+            report.depth_occlusion_inversions,
+        );
+        return ExitCode::FAILURE;
+    }
+
+    if let Some(dir) = &capture_dir {
+        if let Err(err) = fs::create_dir_all(dir) {
+            eprintln!("Failed to create capture dir {}: {err}", dir.display());
+            return ExitCode::FAILURE;
+        }
+        let png_bytes = encode_png_rgba8(&report.framebuffer_rgba8, report.width, report.height);
+        let png_path = dir.join("m7_volumetric_ssr_rtx4060ti.png");
+        if let Err(err) = fs::write(&png_path, &png_bytes) {
+            eprintln!("Failed to write {}: {err}", png_path.display());
+            return ExitCode::FAILURE;
+        }
+        println!(
+            "[capture] wrote 1280x720 M7 Volumetric + SSR PNG: {} ({} B)",
+            png_path.display(),
+            png_bytes.len()
+        );
+    }
+
+    let snap = recorder.snapshot(48);
+    assert!(
+        snap.is_lossless(),
+        "FlightRecorder must have rows_lost == 0"
+    );
+
+    let base_json = snap.to_summary_json();
+    let without_brace = base_json
+        .trim_end()
+        .strip_suffix('}')
+        .expect("TelemetrySnapshot ends with brace")
+        .trim_end();
+
+    let vk_info = vk_dev.adapter_info();
+    let vk_budget_bytes = vk_dev
+        .query_memory_budget()
+        .map(|b| b.budget_bytes)
+        .unwrap_or(0);
+
+    let mut full_json = String::with_capacity(base_json.len() + 6144);
+    full_json.push_str(without_brace);
+    full_json.push_str(",\n");
+    full_json.push_str("  \"m7_volumetric_ssr\": {\n");
+    let _ = writeln!(full_json, "    \"width\": {},", report.width);
+    let _ = writeln!(full_json, "    \"height\": {},", report.height);
+    let _ = writeln!(
+        full_json,
+        "    \"volumetric_steps\": {},",
+        report.volumetric_steps
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"ssr_max_steps\": {},",
+        report.ssr_max_steps
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"triangle_count\": {},",
+        report.triangle_count
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"ssr_hit_pixels\": {},",
+        report.ssr_hit_pixels
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"ssr_hit_pixels_oracle\": {},",
+        report.ssr_hit_pixels_oracle
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"ssr_mean_luma\": {:.4},",
+        report.ssr_mean_luma
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"volumetric_shaft_lit_luma\": {:.4},",
+        report.volumetric_shaft_lit_luma
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"volumetric_shaft_shadow_luma\": {:.4},",
+        report.volumetric_shaft_shadow_luma
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"volumetric_shaft_contrast_ratio\": {:.4},",
+        report.volumetric_shaft_contrast_ratio
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"peak_hdr_luma\": {:.4},",
+        report.peak_hdr_luma
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"ssim_vs_oracle\": {:.6},",
+        report.ssim_vs_oracle
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"diff_pixels_vs_oracle\": {},",
+        report.diff_pixels_vs_oracle
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"max_channel_diff_vs_oracle\": {},",
+        report.max_channel_diff_vs_oracle
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"nan_inf_pixels\": {},",
+        report.nan_inf_pixels
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"depth_occlusion_inversions\": {},",
+        report.depth_occlusion_inversions
+    );
+    let _ = writeln!(full_json, "    \"pass_count\": {},", report.pass_count);
+    let _ = writeln!(full_json, "    \"raw_barriers\": {},", report.raw_barriers);
+    let _ = writeln!(
+        full_json,
+        "    \"emitted_barriers\": {},",
+        report.emitted_barriers
+    );
+    let _ = writeln!(full_json, "    \"gpu_us\": {},", report.gpu_us);
+    let _ = writeln!(
+        full_json,
+        "    \"total_wall_time_us\": {},",
+        report.total_wall_time_us
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"fb_fnv1a_64\": \"{}\",",
+        report.fnv1a_64_hex
+    );
+    let _ = writeln!(full_json, "    \"fb_sha256\": \"{}\",", report.sha256_hex);
+    let _ = writeln!(
+        full_json,
+        "    \"oracle_sha256\": \"{}\"",
+        report.oracle_sha256_hex
+    );
+    full_json.push_str("  },\n");
+    full_json.push_str("  \"hardware_probe\": {\n");
+    full_json.push_str("    \"vulkan\": {\n");
+    let _ = writeln!(
+        full_json,
+        "      \"device_name\": \"{}\",",
+        escape_json(&vk_info.device_name)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"vendor_id\": \"0x{:04x}\",",
+        vk_info.vendor_id
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"device_id\": \"0x{:04x}\",",
+        vk_info.device_id
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"api_version\": \"{}\",",
+        vk_info.api_version_string()
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"luid_hex\": \"{}\",",
+        format_luid_hex(&vk_info.adapter_luid)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"memory_budget_bytes\": {}",
+        vk_budget_bytes
+    );
+    full_json.push_str("    },\n");
+    if let Some(d3d_dev) = d3d_dev.as_ref() {
+        let d3d_info = d3d_dev.adapter_info();
+        let d3d_caps = d3d_dev.capabilities().d3d12.expect("d3d12 caps");
+        let (d3d_budget_b, d3d_usage_b, _, _) =
+            d3d_dev.query_video_memory_details().unwrap_or((0, 0, 0, 0));
+        full_json.push_str("    \"d3d12\": {\n");
+        let _ = writeln!(
+            full_json,
+            "      \"device_name\": \"{}\",",
+            escape_json(&d3d_info.description)
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"luid_hex\": \"{}\",",
+            format_luid_hex(&d3d_dev.capabilities().adapter_luid)
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"shader_model\": \"{}.{}\",",
+            d3d_caps.shader_model_major, d3d_caps.shader_model_minor
+        );
+        let _ = writeln!(full_json, "      \"dxr_tier\": {},", d3d_caps.dxr_tier);
+        let _ = writeln!(
+            full_json,
+            "      \"memory_budget_bytes\": {},",
+            d3d_budget_b
+        );
+        let _ = writeln!(full_json, "      \"memory_used_bytes\": {}", d3d_usage_b);
+        full_json.push_str("    }\n");
+    } else {
+        full_json.push_str("    \"d3d12\": {\"status\": \"skipped_vulkan_only\"}\n");
+    }
+    full_json.push_str("  }\n");
+    full_json.push_str("}\n");
+
+    if let Some(parent) = out_path.parent() {
+        if let Err(err) = fs::create_dir_all(parent) {
+            eprintln!("Failed to create trace directory: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Err(err) = fs::write(&out_path, &full_json) {
+        eprintln!("Failed to write {}: {err}", out_path.display());
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "[trace] wrote M7 Volumetric + SSR hardware telemetry to {} ({} B, rows_lost={})",
         out_path.display(),
         full_json.len(),
         snap.rows_lost
