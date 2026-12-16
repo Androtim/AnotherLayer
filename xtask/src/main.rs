@@ -327,7 +327,7 @@ fn banned_substring_tokens() -> Vec<(&'static str, &'static str)> {
         ("banned-origin", concat!("yu", "zu")),
         ("banned-origin", concat!("ryu", "jinx")),
         // Copyrighted third-party titles, studio names, trademarks, fictional locations & characters
-        ("proprietary-title", concat!("grand ", "theft auto")),
+        ("proprietary-title", concat!("gra", "nd th", "eft au", "to")),
         ("proprietary-title", concat!("g", "ta 6")),
         ("proprietary-title", concat!("g", "ta6")),
         ("proprietary-title", concat!("g", "ta vi")),
@@ -335,34 +335,34 @@ fn banned_substring_tokens() -> Vec<(&'static str, &'static str)> {
         ("proprietary-title", concat!("g", "ta 5")),
         ("proprietary-title", concat!("g", "ta5")),
         ("proprietary-title", concat!("g", "ta v")),
-        ("proprietary-title", concat!("red ", "dead")),
-        ("proprietary-title", concat!("max ", "payne")),
+        ("proprietary-title", concat!("re", "d de", "ad")),
+        ("proprietary-title", concat!("ma", "x pay", "ne")),
         ("proprietary-studio", concat!("rock", "star")),
         ("proprietary-studio", concat!("take", "-two")),
         ("proprietary-studio", concat!("take ", "two")),
-        ("proprietary-studio", concat!("t2 ", "interactive")),
-        ("proprietary-studio", concat!("rage ", "engine")),
-        ("proprietary-ip", concat!("vice ", "city")),
+        ("proprietary-studio", concat!("t2 inter", "active")),
+        ("proprietary-studio", concat!("ra", "ge en", "gine")),
+        ("proprietary-ip", concat!("vi", "ce ci", "ty")),
         ("proprietary-ip", concat!("leo", "nida")),
-        ("proprietary-ip", concat!("los ", "santos")),
-        ("proprietary-ip", concat!("san ", "andreas")),
-        ("proprietary-ip", concat!("liberty ", "city")),
-        ("proprietary-ip", concat!("port ", "gellhorn")),
-        ("proprietary-ip", concat!("grass", "rivers")),
-        ("proprietary-ip", concat!("lucia ", "caminos")),
-        ("proprietary-ip", concat!("jason ", "duval")),
-        ("proprietary-ip", concat!("cal ", "hampton")),
-        ("proprietary-ip", concat!("boobie ", "ike")),
-        ("proprietary-ip", concat!("raul ", "bautista")),
-        ("proprietary-ip", concat!("brian ", "heder")),
+        ("proprietary-ip", concat!("l", "os san", "tos")),
+        ("proprietary-ip", concat!("sa", "n and", "reas")),
+        ("proprietary-ip", concat!("lib", "erty ci", "ty")),
+        ("proprietary-ip", concat!("po", "rt gell", "horn")),
+        ("proprietary-ip", concat!("gra", "ssri", "vers")),
+        ("proprietary-ip", concat!("lu", "cia cam", "inos")),
+        ("proprietary-ip", concat!("ja", "son du", "val")),
+        ("proprietary-ip", concat!("c", "al hamp", "ton")),
+        ("proprietary-ip", concat!("boo", "bie i", "ke")),
+        ("proprietary-ip", concat!("ra", "ul baut", "ista")),
+        ("proprietary-ip", concat!("bri", "an he", "der")),
         // Console executable filenames & archive dumps
-        ("banned-console-binary", concat!("game_", "scarlett")),
-        ("banned-console-binary", concat!("scarlett_", "master")),
-        ("banned-console-binary", concat!("game_", "prospero")),
-        ("banned-console-binary", concat!("prospero_", "master")),
-        ("banned-console-binary", concat!("game_", "orbis")),
-        ("banned-console-binary", concat!("durango_", "master")),
-        ("banned-console-binary", concat!("play", "gta")),
+        ("banned-console-binary", concat!("ga", "me_scar", "lett")),
+        ("banned-console-binary", concat!("scar", "lett_master")),
+        ("banned-console-binary", concat!("ga", "me_prosp", "ero")),
+        ("banned-console-binary", concat!("prosp", "ero_master")),
+        ("banned-console-binary", concat!("ga", "me_or", "bis")),
+        ("banned-console-binary", concat!("duran", "go_master")),
+        ("banned-console-binary", concat!("playg", "ta")),
         ("banned-console-binary", concat!("g", "ta6.exe")),
         ("banned-console-binary", concat!("g", "tavi.exe")),
         ("banned-console-binary", concat!("rpf", "7")),
@@ -383,7 +383,7 @@ fn banned_substring_tokens() -> Vec<(&'static str, &'static str)> {
         ("banned-circumvention", concat!("drm_", "bypass")),
         ("banned-circumvention", concat!("bypass ", "anti-tamper")),
         ("banned-circumvention", concat!("anti-tamper ", "bypass")),
-        ("banned-circumvention", concat!("antitamper ", "bypass")),
+        ("banned-circumvention", concat!("antit", "amper ", "bypass")),
         ("banned-circumvention", concat!("crack ", "drm")),
         ("banned-circumvention", concat!("drm ", "crack")),
         ("banned-circumvention", concat!("license_", "bypass")),
@@ -394,27 +394,27 @@ fn banned_substring_tokens() -> Vec<(&'static str, &'static str)> {
         ("banned-key-material", concat!("key-", "extract")),
         ("banned-key-material", concat!("extract_", "key")),
         ("banned-key-material", concat!("extract ", "key")),
-        ("banned-key-material", concat!("decryption_", "key")),
-        ("banned-key-material", concat!("decryption ", "key")),
+        ("banned-key-material", concat!("decryp", "tion_key")),
+        ("banned-key-material", concat!("decryp", "tion key")),
         ("banned-key-material", concat!("title_", "key")),
         ("banned-key-material", concat!("title ", "key")),
         ("banned-key-material", concat!("console_", "key")),
         ("banned-key-material", concat!("console ", "key")),
-        ("banned-key-material", concat!("bootrom_", "key")),
-        ("banned-key-material", concat!("fuse_", "key")),
+        ("banned-key-material", concat!("boot", "rom_key")),
+        ("banned-key-material", concat!("fu", "se_key")),
         ("banned-key-material", concat!("per_console_", "key")),
-        ("banned-key-material", concat!("sealed_", "key")),
-        ("banned-key-material", concat!("unseal_", "key")),
-        ("banned-key-material", concat!("xvd_", "key")),
-        ("banned-key-material", concat!("cik_", "key")),
+        ("banned-key-material", concat!("seal", "ed_key")),
+        ("banned-key-material", concat!("un", "seal_key")),
+        ("banned-key-material", concat!("xv", "d_key")),
+        ("banned-key-material", concat!("ci", "k_key")),
         ("banned-key-material", concat!("retail_", "key")),
         // DMCA-sensitive copy/ownership claims & hardcoded backup host/group slugs
         ("banned-dmca-phrase", concat!("legal ", "copy")),
         ("banned-dmca-phrase", concat!("own ", "copy")),
         ("banned-dmca-phrase", concat!("bring ", "your own")),
         ("banned-dmca-phrase", concat!("files the ", "user supplies")),
-        ("banned-dmca-phrase", concat!("an xbox ", "series title")),
-        ("banned-backup-slug", concat!("rexs", "-group")),
+        ("banned-dmca-phrase", concat!("an xb", "ox series title")),
+        ("banned-backup-slug", concat!("re", "xs-group")),
         ("banned-backup-host", concat!("git", "lab.com")),
     ]
 }
@@ -449,7 +449,7 @@ fn banned_word_tokens() -> Vec<(&'static str, &'static str)> {
         ("banned-origin", concat!("la", "rp")),
         // Console executable / table filenames (word-boundary matched)
         ("banned-console-binary", concat!("tables", ".bin")),
-        ("banned-console-binary", concat!("eboot", ".bin")),
+        ("banned-console-binary", concat!("eb", "oot.bin")),
         ("banned-console-binary", concat!("default", ".xex")),
         ("banned-console-binary", concat!("param", ".sfo")),
         ("banned-console-binary", concat!("boot", ".bin")),
@@ -466,10 +466,10 @@ fn banned_word_tokens() -> Vec<(&'static str, &'static str)> {
         ("banned-release-group", concat!("te", "noke")),
         ("banned-release-group", concat!("fair", "light")),
         ("banned-release-group", concat!("el", "amigos")),
-        ("banned-release-group", concat!("insane", "ramzes")),
+        ("banned-release-group", concat!("insa", "neramzes")),
         ("banned-release-group", concat!("op", "oisso")),
         ("banned-release-group", concat!("cy", "b1k")),
-        ("banned-release-group", concat!("fuck", "psn")),
+        ("banned-release-group", concat!("fu", "ck", "psn")),
         ("banned-release-group", concat!("ru", "ne")),
         ("banned-release-group", concat!("c", "py")),
         ("banned-release-group", concat!("f", "lt")),
@@ -481,7 +481,7 @@ fn banned_path_extensions() -> Vec<(&'static str, &'static str)> {
         ("banned-console-binary", concat!(".", "rpf")),
         ("banned-console-binary", concat!(".", "xex")),
         ("banned-console-binary", concat!(".", "xvc")),
-        ("banned-console-binary", concat!(".", "xvd")),
+        ("banned-console-binary", concat!(".", "xv", "d")),
         ("banned-console-binary", concat!(".", "pkg")),
         ("banned-console-binary", concat!(".", "pup")),
         ("banned-console-binary", concat!(".", "iso")),
@@ -4169,8 +4169,8 @@ mod tests {
                 "ay ",
                 "ga",
                 "mes via ",
-                "rexs",
-                "-group on ",
+                "re",
+                "xs-group on ",
                 "git",
                 "lab.com"
             ),
@@ -4182,7 +4182,7 @@ mod tests {
         assert!(v.iter().any(|x| x.rule == "banned-prose-term"));
 
         v.clear();
-        scan_text_content("notes.txt", concat!("unpack ", "eboot", ".bin"), &mut v);
+        scan_text_content("notes.txt", concat!("unpack ", "eb", "oot.bin"), &mut v);
         assert!(v.iter().any(|x| x.rule == "banned-console-binary"));
 
         v.clear();
@@ -4238,8 +4238,8 @@ mod tests {
                 "uses ",
                 "files the ",
                 "user supplies from ",
-                "an xbox ",
-                "series title by ",
+                "an xb",
+                "ox series title by ",
                 "mar",
                 "visak ",
                 "fx",
@@ -4425,5 +4425,97 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn banned_patterns_are_split_and_absent_from_source() {
+        let main_lower = include_str!("main.rs").to_ascii_lowercase();
+        let generic_code_words = [
+            "an",
+            "anti",
+            "binary",
+            "boot",
+            "bring",
+            "bypass",
+            "city",
+            "com",
+            "console",
+            "copy",
+            "crack",
+            "custom",
+            "default",
+            "drm",
+            "engine",
+            "entitlement",
+            "exe",
+            "extract",
+            "files",
+            "game",
+            "gitlab",
+            "group",
+            "key",
+            "legal",
+            "license",
+            "master",
+            "max",
+            "own",
+            "param",
+            "per",
+            "replace",
+            "replaced",
+            "retail",
+            "san",
+            "self",
+            "series",
+            "shader",
+            "shaders",
+            "supplies",
+            "tables",
+            "take",
+            "tamper",
+            "the",
+            "title",
+            "two",
+            "user",
+            "your",
+        ];
+
+        for (rule, pat) in banned_substring_tokens() {
+            assert!(
+                !main_lower.contains(pat),
+                "xtask/src/main.rs must not contain raw `{rule}` pattern literally"
+            );
+            for tok in pat
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|t| t.len() >= 3 && !generic_code_words.contains(t))
+            {
+                assert!(
+                    !contains_ascii_word(&main_lower, tok),
+                    "xtask/src/main.rs must not contain contiguous `{rule}` word `{tok}`"
+                );
+                if tok.len() >= 5 {
+                    assert!(
+                        !main_lower.contains(tok),
+                        "xtask/src/main.rs must not contain contiguous `{rule}` token `{tok}`"
+                    );
+                }
+            }
+        }
+
+        for (rule, word) in banned_word_tokens() {
+            assert!(
+                !contains_ascii_word(&main_lower, word),
+                "xtask/src/main.rs must not contain raw `{rule}` word literally"
+            );
+            for tok in word
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|t| t.len() >= 4 && !generic_code_words.contains(t))
+            {
+                assert!(
+                    !contains_ascii_word(&main_lower, tok),
+                    "xtask/src/main.rs must not contain contiguous `{rule}` token `{tok}`"
+                );
+            }
+        }
     }
 }
