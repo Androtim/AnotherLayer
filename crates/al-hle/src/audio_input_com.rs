@@ -276,6 +276,8 @@ pub struct AudioInputComBridge {
     total_com_released: AtomicU64,
     #[cfg(all(windows, target_arch = "x86_64"))]
     xinput_poller: Option<Win32XInputPoller>,
+    #[cfg(target_os = "linux")]
+    evdev_poller: Option<Mutex<crate::evdev_poll::EvdevPoller>>,
 }
 
 // Bridge pointers stored inside `AudioInputComObject` remain valid as long as `Arc<AudioInputComBridge>` lives.
@@ -320,7 +322,7 @@ impl AudioInputComBridge {
         let xinput_poller = poll_hardware
             .then(Win32XInputPoller::open)
             .and_then(Result::ok);
-        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        #[cfg(not(any(target_os = "linux", all(windows, target_arch = "x86_64"))))]
         let _ = poll_hardware;
         Arc::new(Self {
             state: Mutex::new(BridgeState {
@@ -350,6 +352,8 @@ impl AudioInputComBridge {
             total_com_released: AtomicU64::new(0),
             #[cfg(all(windows, target_arch = "x86_64"))]
             xinput_poller,
+            #[cfg(target_os = "linux")]
+            evdev_poller: poll_hardware.then(Mutex::default),
         })
     }
 
@@ -945,9 +949,24 @@ impl AudioInputComBridge {
         id
     }
 
+    fn current_gamepad_slot(&self) -> u32 {
+        #[cfg(target_os = "linux")]
+        if self.evdev_poller.is_some() {
+            return (0..crate::XINPUT_MAX_SLOTS as u32)
+                .find(|&slot| self.input.is_connected(slot))
+                .unwrap_or(0);
+        }
+        0
+    }
+
     /// Returns a monotonic microsecond timestamp (`IGameInput::GetCurrentTimestamp`).
     #[must_use]
     pub fn game_input_current_timestamp(&self) -> u64 {
+        #[cfg(target_os = "linux")]
+        if self.evdev_poller.is_some() {
+            // Switching to an idle controller can expose an older reading timestamp.
+            return self.input.monotonic_timestamp_us();
+        }
         let ts = self
             .input
             .game_input_get_current_reading(0, &self.recorder)
@@ -955,7 +974,7 @@ impl AudioInputComBridge {
         ts.max(1)
     }
 
-    /// Captures a new `IGameInputReading` handle from live [`InputRuntime`] slot 0.
+    /// Captures a new `IGameInputReading` handle from the current [`InputRuntime`] slot.
     pub fn game_input_get_current_reading_handle(&self, input_kind: u32) -> Result<u64, i32> {
         if (input_kind & GAMEINPUT_KIND_GAMEPAD) == 0 && input_kind != 0 {
             return Err(E_INVALIDARG);
@@ -963,7 +982,7 @@ impl AudioInputComBridge {
         self.sync_live_hardware_non_clobbering();
         let reading = self
             .input
-            .game_input_get_current_reading(0, &self.recorder)
+            .game_input_get_current_reading(self.current_gamepad_slot(), &self.recorder)
             .map_err(|_| E_FAIL)?;
         let gamepad_state = reading_to_gameinput_gamepad(&reading);
         let mut g = self
@@ -1042,10 +1061,15 @@ impl AudioInputComBridge {
         }
     }
 
-    /// Non-clobbering hardware refresh: copies physical XInput slot data into
-    /// [`InputRuntime`] ONLY when a real hardware controller is currently connected,
-    /// leaving synthetic/default slot 0 connected when running headless.
+    /// Refresh physical controllers, leaving synthetic slots alone when headless.
     fn sync_live_hardware_non_clobbering(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(poller) = &self.evdev_poller {
+            poller
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .poll_into(&self.input);
+        }
         #[cfg(all(windows, target_arch = "x86_64"))]
         if let Some(poller) = &self.xinput_poller {
             let probe = InputRuntime::new();
@@ -1778,18 +1802,58 @@ mod tests {
         assert_eq!(size_of::<GameInputGamepadState>(), 28);
     }
 
-    #[test]
-    fn xaudio2_and_gameinput_com_vtables_mix_48khz_audio_poll_gamepad_and_zero_leak() {
+    fn test_recorder() -> FlightRecorder {
         use al_core::{HostCpuFeatures, ProvenanceMetadata, RunKind};
 
-        let rec = FlightRecorder::new(ProvenanceMetadata::new(
+        FlightRecorder::new(ProvenanceMetadata::new(
             "audio-input-com-test",
             "AnotherLayer",
             "test",
             HostCpuFeatures::default(),
             false,
             RunKind::SyntheticUnitHarness,
-        ));
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn evdev_gameinput_follows_first_connected_slot_only_with_polling_enabled() {
+        let input = Arc::new(InputRuntime::new());
+        let live = AudioInputComBridge::new(test_recorder(), Arc::clone(&input));
+        live.evdev_poller.as_ref().unwrap().lock().unwrap().discover = Vec::new;
+        input.set_connected(1, true);
+        input
+            .push_input(
+                1,
+                XInputGamepad {
+                    buttons: XINPUT_GAMEPAD_A,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let read = || {
+            let id = live
+                .game_input_get_current_reading_handle(GAMEINPUT_KIND_GAMEPAD)
+                .unwrap();
+            live.reading_get_gamepad_state(id).unwrap().buttons
+        };
+        input.push_input(0, XInputGamepad::default()).unwrap();
+        assert_eq!(read(), 0);
+        let before = live.game_input_current_timestamp();
+        input.set_connected(0, false);
+        assert_eq!(read(), GAMEINPUT_GAMEPAD_A);
+        assert!(live.game_input_current_timestamp() >= before);
+        assert!(!input.is_connected(0));
+        let synthetic = AudioInputComBridge::with_hardware_polling(test_recorder(), input, false);
+        assert_eq!(
+            synthetic.game_input_get_current_reading_handle(GAMEINPUT_KIND_GAMEPAD),
+            Err(E_FAIL)
+        );
+    }
+
+    #[test]
+    fn xaudio2_and_gameinput_com_vtables_mix_48khz_audio_poll_gamepad_and_zero_leak() {
+        let rec = test_recorder();
         let input = Arc::new(InputRuntime::new());
         let _ = input.set_connected(0, true);
         let _ = input.push_input(
@@ -1805,6 +1869,8 @@ mod tests {
             },
         );
         let bridge = AudioInputComBridge::with_hardware_polling(rec, Arc::clone(&input), false);
+        #[cfg(target_os = "linux")]
+        assert!(bridge.evdev_poller.is_none());
 
         // 1. Direct Win64 COM pointer lifecycle test (same calls Win64 PE64 makes via lpVtbl)
         let xa2 = bridge.alloc_xaudio2_com() as *mut c_void;
