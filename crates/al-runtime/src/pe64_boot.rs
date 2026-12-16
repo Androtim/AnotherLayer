@@ -54,6 +54,7 @@ const RVA_RELOC: u32 = 0x8000;
 const DATA_TLS_TEMPLATE: u32 = RVA_DATA; // 16 bytes
 const DATA_TLS_INDEX: u32 = RVA_DATA + 0x10;
 const DATA_TLS_SENTINEL: u32 = RVA_DATA + 0x18;
+#[cfg(all(windows, target_arch = "x86_64"))]
 const DATA_RELOC_DIR64: u32 = RVA_DATA + 0x20;
 const DATA_OUT_PID: u32 = RVA_DATA + 0x30;
 const DATA_OUT_QPC: u32 = RVA_DATA + 0x38;
@@ -1299,6 +1300,7 @@ const fn rva_to_idata_off(rva: u32) -> usize {
     0x1000 + ((rva - RVA_IDATA) as usize)
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn read_u32(buf: &[u8], off: usize) -> u32 {
     u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
 }
