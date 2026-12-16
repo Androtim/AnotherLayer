@@ -1819,7 +1819,7 @@ fn drive_full_com_sequence_cross_platform(
     let _ = ai.voice_set_volume(AudioInputComKind::XAudio2SourceVoice, sv_id, 0.75);
     let _ = ai.source_voice_set_frequency_ratio(sv_id, 1.0);
     let _ = ai.source_voice_start(sv_id);
-    let st = ai.source_voice_get_state(sv_id);
+    let st: XAudio2VoiceState = ai.source_voice_get_state(sv_id);
     let _ = ai.source_voice_stop(sv_id);
     ai.xaudio2_stop_engine(xa2_id);
     ai.voice_destroy(AudioInputComKind::XAudio2SourceVoice, sv_id);
