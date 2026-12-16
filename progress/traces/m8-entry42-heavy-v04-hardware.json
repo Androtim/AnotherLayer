@@ -1,0 +1,2377 @@
+{
+  "schema_version": 1,
+  "run_id": "al-run-exec-LayerBench.exe",
+  "source": "live_hardware",
+  "source_label": "Live Hardware",
+  "rows_lost": 0,
+  "event_count": 235,
+  "provenance": {
+    "brand": "AnotherLayer",
+    "build_commit": "0.1.0",
+    "crate_version": "0.1.0",
+    "target_os": "windows",
+    "target_arch": "x86_64",
+    "run_kind": "live_hardware",
+    "cpu_features": {
+      "sse4a": false,
+      "clzero": false,
+      "monitorx": false
+    }
+  },
+  "loader": {
+    "pe_sections_mapped": 9,
+    "base_relocs_applied": 1106,
+    "base_relocs_dir64": 1086,
+    "base_relocs_highlow": 0,
+    "base_relocs_absolute": 20,
+    "static_tls_template_bytes": 8,
+    "static_tls_zero_fill_bytes": 0,
+    "static_tls_callbacks_count": 2,
+    "pdata_runtime_functions_scanned": 1487,
+    "amd_isa_detected_total": 0,
+    "amd_isa_rewritten_total": 0,
+    "clzero_detected": 0,
+    "clzero_rewritten": 0,
+    "insertq_detected": 0,
+    "insertq_rewritten": 0,
+    "extrq_detected": 0,
+    "extrq_rewritten": 0,
+    "monitorx_detected": 0,
+    "monitorx_rewritten": 0,
+    "mwaitx_detected": 0,
+    "mwaitx_rewritten": 0,
+    "ud_traps_unhandled": 0,
+    "scan_wall_us": 2651,
+    "rewrite_wall_us": 0
+  },
+  "memory": {
+    "classes": {
+      "DeviceLocal": {
+        "live_bytes": 0,
+        "peak_bytes": 0,
+        "alloc_count": 0,
+        "free_count": 0
+      },
+      "Upload": {
+        "live_bytes": 0,
+        "peak_bytes": 0,
+        "alloc_count": 0,
+        "free_count": 0
+      },
+      "Readback": {
+        "live_bytes": 0,
+        "peak_bytes": 0,
+        "alloc_count": 0,
+        "free_count": 0
+      },
+      "HostMappedDynamic": {
+        "live_bytes": 0,
+        "peak_bytes": 0,
+        "alloc_count": 0,
+        "free_count": 0
+      },
+      "TransientAliased": {
+        "live_bytes": 0,
+        "peak_bytes": 0,
+        "alloc_count": 0,
+        "free_count": 0
+      }
+    },
+    "dma_upload_bytes": 0,
+    "dma_readback_bytes": 0,
+    "readback_cap_hits": 0,
+    "small_tex_pool_hits": 0,
+    "small_tex_saved_alignment_bytes": 0,
+    "placed_reuse_hits": 0,
+    "placed_reuse_misses": 0,
+    "va_mapped_pages": 0,
+    "va_map_ops": 0,
+    "va_unmap_ops": 0,
+    "va_fault_count": 0,
+    "va_dirty_flushes": 0,
+    "va_dirty_pages_flushed": 0,
+    "vram_budget_bytes": 7302995968,
+    "vram_usage_bytes": 5839552512,
+    "vram_headroom_bytes": 1463443456,
+    "pressure_0_1": 0.0,
+    "reported_budget_clamp_ratio": 1.0
+  },
+  "rhi": {
+    "frame_count": 0,
+    "mean_ms": 0.0,
+    "p50_ms": 0.0,
+    "p95_ms": 0.0,
+    "p99_ms": 0.0,
+    "fps_mean": 0.0,
+    "fps_1pct_low": 0.0,
+    "fps_0_1pct_low": 0.0,
+    "cpu_time_us": 0,
+    "gpu_time_us": 0,
+    "command_submissions": 0,
+    "fence_wait_stalls": 0,
+    "pso_shader_compiles": 0,
+    "pso_cache_hits": 6,
+    "pso_cache_misses": 0,
+    "swapchain_resizes": 0
+  },
+  "hle": {
+    "import_calls_handled": 27041,
+    "import_calls_stubbed": 0,
+    "import_calls_unhandled": 0,
+    "error_count": 0,
+    "fault_count": 0,
+    "per_symbol_calls": {
+      "KERNEL32.dll!CreateThread": {
+        "handled": 1045,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "KERNEL32.dll!LoadLibraryW": {
+        "handled": 1,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "KERNEL32.dll!SetEvent": {
+        "handled": 89,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "KERNEL32.dll!SetThreadDescription": {
+        "handled": 1,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!D3D12CreateDevice": {
+        "handled": 2,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!D3D12SerializeRootSignature": {
+        "handled": 2,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!ID3D12CommandAllocator::Reset": {
+        "handled": 88,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!ID3D12CommandQueue::ExecuteCommandLists": {
+        "handled": 89,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!ID3D12CommandQueue::Signal": {
+        "handled": 90,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!ID3D12Device::CreateCommandAllocator": {
+        "handled": 1,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!ID3D12Device::CreateCommandList": {
+        "handled": 1,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!ID3D12Device::CreateCommandQueue": {
+        "handled": 1,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!ID3D12Device::CreateCommandSignature": {
+        "handled": 1,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!ID3D12Device::CreateCommittedResource": {
+        "handled": 206,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!ID3D12Device::CreateDescriptorHeap": {
+        "handled": 3,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!ID3D12Device::CreateFence": {
+        "handled": 1,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!ID3D12Device::CreateGraphicsPipelineState": {
+        "handled": 9,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!ID3D12Device::CreateRenderTargetView": {
+        "handled": 9,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!ID3D12Device::CreateRootSignature": {
+        "handled": 1,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!ID3D12Fence::SetEventOnCompletion": {
+        "handled": 89,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!ID3D12GraphicsCommandList::Close": {
+        "handled": 89,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "d3d12.dll!ID3D12GraphicsCommandList::Reset": {
+        "handled": 88,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "dxgi.dll!CreateDXGIFactory2": {
+        "handled": 2,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "dxgi.dll!IDXGIAdapter3::GetDesc1": {
+        "handled": 1,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "dxgi.dll!IDXGIAdapter3::QueryVideoMemoryInfo": {
+        "handled": 130,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "dxgi.dll!IDXGIFactory4::CreateSwapChain": {
+        "handled": 1,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "dxgi.dll!IDXGIFactory4::EnumAdapters1": {
+        "handled": 1,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "dxgi.dll!IDXGISwapChain3::Present": {
+        "handled": 45,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "kernel32.dll!CreateWaitableTimerExW": {
+        "handled": 24907,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "kernel32.dll!SetThreadDescription": {
+        "handled": 1,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "msvcrt.dll!exit": {
+        "handled": 1,
+        "stubbed": 0,
+        "unhandled": 0
+      },
+      "xinput1_4.dll!XInputGetState": {
+        "handled": 46,
+        "stubbed": 0,
+        "unhandled": 0
+      }
+    },
+    "visual_hash_checksums": []
+  },
+  "recent_events": [
+    {
+      "seq": 108,
+      "timestamp_ns": 2184230400,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #13 (1920x1080, next_bb=1)",
+      "fields": {
+        "backbuffer_index": 1,
+        "flags": 0,
+        "present_count": 13,
+        "sync_interval": 0
+      }
+    },
+    {
+      "seq": 109,
+      "timestamp_ns": 2184641100,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.xinput_get_state",
+      "duration_us": null,
+      "message": "XInputGetState(slot=0) -> ERROR_DEVICE_NOT_CONNECTED",
+      "fields": {
+        "connected": false,
+        "error_code": 1167,
+        "slot": 0
+      }
+    },
+    {
+      "seq": 110,
+      "timestamp_ns": 2264008300,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 8058,
+      "message": "D3d12VkExecutor(Direct) batch: draws=0 dispatches=0 vk_barriers=77",
+      "fields": {
+        "dispatches": 0,
+        "draws": 0,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 111,
+      "timestamp_ns": 2283314100,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 713,
+      "message": "D3d12VkExecutor(Direct) batch: draws=10 dispatches=0 vk_barriers=29",
+      "fields": {
+        "dispatches": 0,
+        "draws": 10,
+        "queue": "Direct",
+        "vk_barriers": 29
+      }
+    },
+    {
+      "seq": 112,
+      "timestamp_ns": 2289979400,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #14 (1920x1080, next_bb=0)",
+      "fields": {
+        "backbuffer_index": 0,
+        "flags": 0,
+        "present_count": 14,
+        "sync_interval": 0
+      }
+    },
+    {
+      "seq": 113,
+      "timestamp_ns": 2290155000,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.xinput_get_state",
+      "duration_us": null,
+      "message": "XInputGetState(slot=0) -> ERROR_DEVICE_NOT_CONNECTED",
+      "fields": {
+        "connected": false,
+        "error_code": 1167,
+        "slot": 0
+      }
+    },
+    {
+      "seq": 114,
+      "timestamp_ns": 2377690500,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 8344,
+      "message": "D3d12VkExecutor(Direct) batch: draws=0 dispatches=0 vk_barriers=77",
+      "fields": {
+        "dispatches": 0,
+        "draws": 0,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 115,
+      "timestamp_ns": 2397095000,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 653,
+      "message": "D3d12VkExecutor(Direct) batch: draws=10 dispatches=0 vk_barriers=29",
+      "fields": {
+        "dispatches": 0,
+        "draws": 10,
+        "queue": "Direct",
+        "vk_barriers": 29
+      }
+    },
+    {
+      "seq": 116,
+      "timestamp_ns": 2404189800,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #15 (1920x1080, next_bb=1)",
+      "fields": {
+        "backbuffer_index": 1,
+        "flags": 0,
+        "present_count": 15,
+        "sync_interval": 0
+      }
+    },
+    {
+      "seq": 117,
+      "timestamp_ns": 2404381100,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.xinput_get_state",
+      "duration_us": null,
+      "message": "XInputGetState(slot=0) -> ERROR_DEVICE_NOT_CONNECTED",
+      "fields": {
+        "connected": false,
+        "error_code": 1167,
+        "slot": 0
+      }
+    },
+    {
+      "seq": 118,
+      "timestamp_ns": 2485439500,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 8132,
+      "message": "D3d12VkExecutor(Direct) batch: draws=0 dispatches=0 vk_barriers=77",
+      "fields": {
+        "dispatches": 0,
+        "draws": 0,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 119,
+      "timestamp_ns": 2505354200,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 723,
+      "message": "D3d12VkExecutor(Direct) batch: draws=10 dispatches=0 vk_barriers=29",
+      "fields": {
+        "dispatches": 0,
+        "draws": 10,
+        "queue": "Direct",
+        "vk_barriers": 29
+      }
+    },
+    {
+      "seq": 120,
+      "timestamp_ns": 2512909700,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #16 (1920x1080, next_bb=0)",
+      "fields": {
+        "backbuffer_index": 0,
+        "flags": 0,
+        "present_count": 16,
+        "sync_interval": 0
+      }
+    },
+    {
+      "seq": 121,
+      "timestamp_ns": 2513297800,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.xinput_get_state",
+      "duration_us": null,
+      "message": "XInputGetState(slot=0) -> ERROR_DEVICE_NOT_CONNECTED",
+      "fields": {
+        "connected": false,
+        "error_code": 1167,
+        "slot": 0
+      }
+    },
+    {
+      "seq": 122,
+      "timestamp_ns": 2595141600,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 7859,
+      "message": "D3d12VkExecutor(Direct) batch: draws=0 dispatches=0 vk_barriers=77",
+      "fields": {
+        "dispatches": 0,
+        "draws": 0,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 123,
+      "timestamp_ns": 2614827500,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 812,
+      "message": "D3d12VkExecutor(Direct) batch: draws=10 dispatches=0 vk_barriers=29",
+      "fields": {
+        "dispatches": 0,
+        "draws": 10,
+        "queue": "Direct",
+        "vk_barriers": 29
+      }
+    },
+    {
+      "seq": 124,
+      "timestamp_ns": 2621344500,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #17 (1920x1080, next_bb=1)",
+      "fields": {
+        "backbuffer_index": 1,
+        "flags": 0,
+        "present_count": 17,
+        "sync_interval": 0
+      }
+    },
+    {
+      "seq": 125,
+      "timestamp_ns": 2621516800,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.xinput_get_state",
+      "duration_us": null,
+      "message": "XInputGetState(slot=0) -> ERROR_DEVICE_NOT_CONNECTED",
+      "fields": {
+        "connected": false,
+        "error_code": 1167,
+        "slot": 0
+      }
+    },
+    {
+      "seq": 126,
+      "timestamp_ns": 2699167800,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 8011,
+      "message": "D3d12VkExecutor(Direct) batch: draws=0 dispatches=0 vk_barriers=77",
+      "fields": {
+        "dispatches": 0,
+        "draws": 0,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 127,
+      "timestamp_ns": 2718649700,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 715,
+      "message": "D3d12VkExecutor(Direct) batch: draws=10 dispatches=0 vk_barriers=29",
+      "fields": {
+        "dispatches": 0,
+        "draws": 10,
+        "queue": "Direct",
+        "vk_barriers": 29
+      }
+    },
+    {
+      "seq": 128,
+      "timestamp_ns": 2725603300,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #18 (1920x1080, next_bb=0)",
+      "fields": {
+        "backbuffer_index": 0,
+        "flags": 0,
+        "present_count": 18,
+        "sync_interval": 0
+      }
+    },
+    {
+      "seq": 129,
+      "timestamp_ns": 2725795700,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.xinput_get_state",
+      "duration_us": null,
+      "message": "XInputGetState(slot=0) -> ERROR_DEVICE_NOT_CONNECTED",
+      "fields": {
+        "connected": false,
+        "error_code": 1167,
+        "slot": 0
+      }
+    },
+    {
+      "seq": 130,
+      "timestamp_ns": 2811444300,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 8557,
+      "message": "D3d12VkExecutor(Direct) batch: draws=0 dispatches=0 vk_barriers=77",
+      "fields": {
+        "dispatches": 0,
+        "draws": 0,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 131,
+      "timestamp_ns": 2830776200,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 704,
+      "message": "D3d12VkExecutor(Direct) batch: draws=10 dispatches=0 vk_barriers=29",
+      "fields": {
+        "dispatches": 0,
+        "draws": 10,
+        "queue": "Direct",
+        "vk_barriers": 29
+      }
+    },
+    {
+      "seq": 132,
+      "timestamp_ns": 2838319800,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #19 (1920x1080, next_bb=1)",
+      "fields": {
+        "backbuffer_index": 1,
+        "flags": 0,
+        "present_count": 19,
+        "sync_interval": 0
+      }
+    },
+    {
+      "seq": 133,
+      "timestamp_ns": 2838823300,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.xinput_get_state",
+      "duration_us": null,
+      "message": "XInputGetState(slot=0) -> ERROR_DEVICE_NOT_CONNECTED",
+      "fields": {
+        "connected": false,
+        "error_code": 1167,
+        "slot": 0
+      }
+    },
+    {
+      "seq": 134,
+      "timestamp_ns": 2920400300,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 8102,
+      "message": "D3d12VkExecutor(Direct) batch: draws=0 dispatches=0 vk_barriers=77",
+      "fields": {
+        "dispatches": 0,
+        "draws": 0,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 135,
+      "timestamp_ns": 2939886600,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 795,
+      "message": "D3d12VkExecutor(Direct) batch: draws=10 dispatches=0 vk_barriers=29",
+      "fields": {
+        "dispatches": 0,
+        "draws": 10,
+        "queue": "Direct",
+        "vk_barriers": 29
+      }
+    },
+    {
+      "seq": 136,
+      "timestamp_ns": 2949514800,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #20 (1920x1080, next_bb=0)",
+      "fields": {
+        "backbuffer_index": 0,
+        "flags": 0,
+        "present_count": 20,
+        "sync_interval": 0
+      }
+    },
+    {
+      "seq": 137,
+      "timestamp_ns": 2949698000,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.xinput_get_state",
+      "duration_us": null,
+      "message": "XInputGetState(slot=0) -> ERROR_DEVICE_NOT_CONNECTED",
+      "fields": {
+        "connected": false,
+        "error_code": 1167,
+        "slot": 0
+      }
+    },
+    {
+      "seq": 138,
+      "timestamp_ns": 3035003600,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 8180,
+      "message": "D3d12VkExecutor(Direct) batch: draws=0 dispatches=0 vk_barriers=77",
+      "fields": {
+        "dispatches": 0,
+        "draws": 0,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 139,
+      "timestamp_ns": 3054499000,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 679,
+      "message": "D3d12VkExecutor(Direct) batch: draws=10 dispatches=0 vk_barriers=29",
+      "fields": {
+        "dispatches": 0,
+        "draws": 10,
+        "queue": "Direct",
+        "vk_barriers": 29
+      }
+    },
+    {
+      "seq": 140,
+      "timestamp_ns": 3064660300,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #21 (1920x1080, next_bb=1)",
+      "fields": {
+        "backbuffer_index": 1,
+        "flags": 0,
+        "present_count": 21,
+        "sync_interval": 0
+      }
+    },
+    {
+      "seq": 141,
+      "timestamp_ns": 3064844100,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.xinput_get_state",
+      "duration_us": null,
+      "message": "XInputGetState(slot=0) -> ERROR_DEVICE_NOT_CONNECTED",
+      "fields": {
+        "connected": false,
+        "error_code": 1167,
+        "slot": 0
+      }
+    },
+    {
+      "seq": 142,
+      "timestamp_ns": 3145781500,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 8652,
+      "message": "D3d12VkExecutor(Direct) batch: draws=0 dispatches=0 vk_barriers=77",
+      "fields": {
+        "dispatches": 0,
+        "draws": 0,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 143,
+      "timestamp_ns": 3165396600,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 711,
+      "message": "D3d12VkExecutor(Direct) batch: draws=10 dispatches=0 vk_barriers=29",
+      "fields": {
+        "dispatches": 0,
+        "draws": 10,
+        "queue": "Direct",
+        "vk_barriers": 29
+      }
+    },
+    {
+      "seq": 144,
+      "timestamp_ns": 3176320300,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #22 (1920x1080, next_bb=0)",
+      "fields": {
+        "backbuffer_index": 0,
+        "flags": 0,
+        "present_count": 22,
+        "sync_interval": 0
+      }
+    },
+    {
+      "seq": 145,
+      "timestamp_ns": 3176708900,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.xinput_get_state",
+      "duration_us": null,
+      "message": "XInputGetState(slot=0) -> ERROR_DEVICE_NOT_CONNECTED",
+      "fields": {
+        "connected": false,
+        "error_code": 1167,
+        "slot": 0
+      }
+    },
+    {
+      "seq": 146,
+      "timestamp_ns": 3263083800,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 10948,
+      "message": "D3d12VkExecutor(Direct) batch: draws=0 dispatches=0 vk_barriers=77",
+      "fields": {
+        "dispatches": 0,
+        "draws": 0,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 147,
+      "timestamp_ns": 3284190300,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 685,
+      "message": "D3d12VkExecutor(Direct) batch: draws=10 dispatches=0 vk_barriers=29",
+      "fields": {
+        "dispatches": 0,
+        "draws": 10,
+        "queue": "Direct",
+        "vk_barriers": 29
+      }
+    },
+    {
+      "seq": 148,
+      "timestamp_ns": 3293979200,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #23 (1920x1080, next_bb=1)",
+      "fields": {
+        "backbuffer_index": 1,
+        "flags": 0,
+        "present_count": 23,
+        "sync_interval": 0
+      }
+    },
+    {
+      "seq": 149,
+      "timestamp_ns": 3294154500,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.xinput_get_state",
+      "duration_us": null,
+      "message": "XInputGetState(slot=0) -> ERROR_DEVICE_NOT_CONNECTED",
+      "fields": {
+        "connected": false,
+        "error_code": 1167,
+        "slot": 0
+      }
+    },
+    {
+      "seq": 150,
+      "timestamp_ns": 3372754100,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 8530,
+      "message": "D3d12VkExecutor(Direct) batch: draws=0 dispatches=0 vk_barriers=77",
+      "fields": {
+        "dispatches": 0,
+        "draws": 0,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 151,
+      "timestamp_ns": 3393456200,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 733,
+      "message": "D3d12VkExecutor(Direct) batch: draws=10 dispatches=0 vk_barriers=29",
+      "fields": {
+        "dispatches": 0,
+        "draws": 10,
+        "queue": "Direct",
+        "vk_barriers": 29
+      }
+    },
+    {
+      "seq": 152,
+      "timestamp_ns": 3404351000,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #24 (1920x1080, next_bb=0)",
+      "fields": {
+        "backbuffer_index": 0,
+        "flags": 0,
+        "present_count": 24,
+        "sync_interval": 0
+      }
+    },
+    {
+      "seq": 153,
+      "timestamp_ns": 3404537000,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.xinput_get_state",
+      "duration_us": null,
+      "message": "XInputGetState(slot=0) -> ERROR_DEVICE_NOT_CONNECTED",
+      "fields": {
+        "connected": false,
+        "error_code": 1167,
+        "slot": 0
+      }
+    },
+    {
+      "seq": 154,
+      "timestamp_ns": 3486709700,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 8016,
+      "message": "D3d12VkExecutor(Direct) batch: draws=0 dispatches=0 vk_barriers=77",
+      "fields": {
+        "dispatches": 0,
+        "draws": 0,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 155,
+      "timestamp_ns": 3508411900,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 1240,
+      "message": "D3d12VkExecutor(Direct) batch: draws=10 dispatches=0 vk_barriers=29",
+      "fields": {
+        "dispatches": 0,
+        "draws": 10,
+        "queue": "Direct",
+        "vk_barriers": 29
+      }
+    },
+    {
+      "seq": 156,
+      "timestamp_ns": 3519499200,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #25 (1920x1080, next_bb=1)",
+      "fields": {
+        "backbuffer_index": 1,
+        "flags": 0,
+        "present_count": 25,
+        "sync_interval": 0
+      }
+    },
+    {
+      "seq": 157,
+      "timestamp_ns": 3519862600,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.xinput_get_state",
+      "duration_us": null,
+      "message": "XInputGetState(slot=0) -> ERROR_DEVICE_NOT_CONNECTED",
+      "fields": {
+        "connected": false,
+        "error_code": 1167,
+        "slot": 0
+      }
+    },
+    {
+      "seq": 158,
+      "timestamp_ns": 3599428400,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 8308,
+      "message": "D3d12VkExecutor(Direct) batch: draws=0 dispatches=0 vk_barriers=77",
+      "fields": {
+        "dispatches": 0,
+        "draws": 0,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 159,
+      "timestamp_ns": 3618710100,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 642,
+      "message": "D3d12VkExecutor(Direct) batch: draws=10 dispatches=0 vk_barriers=29",
+      "fields": {
+        "dispatches": 0,
+        "draws": 10,
+        "queue": "Direct",
+        "vk_barriers": 29
+      }
+    },
+    {
+      "seq": 160,
+      "timestamp_ns": 3629383300,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #26 (1920x1080, next_bb=0)",
+      "fields": {
+        "backbuffer_index": 0,
+        "flags": 0,
+        "present_count": 26,
+        "sync_interval": 0
+      }
+    },
+    {
+      "seq": 161,
+      "timestamp_ns": 3629562000,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.xinput_get_state",
+      "duration_us": null,
+      "message": "XInputGetState(slot=0) -> ERROR_DEVICE_NOT_CONNECTED",
+      "fields": {
+        "connected": false,
+        "error_code": 1167,
+        "slot": 0
+      }
+    },
+    {
+      "seq": 162,
+      "timestamp_ns": 3713794100,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 8137,
+      "message": "D3d12VkExecutor(Direct) batch: draws=0 dispatches=0 vk_barriers=77",
+      "fields": {
+        "dispatches": 0,
+        "draws": 0,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 163,
+      "timestamp_ns": 3733270700,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 704,
+      "message": "D3d12VkExecutor(Direct) batch: draws=10 dispatches=0 vk_barriers=29",
+      "fields": {
+        "dispatches": 0,
+        "draws": 10,
+        "queue": "Direct",
+        "vk_barriers": 29
+      }
+    },
+    {
+      "seq": 164,
+      "timestamp_ns": 3744582700,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #27 (1920x1080, next_bb=1)",
+      "fields": {
+        "backbuffer_index": 1,
+        "flags": 0,
+        "present_count": 27,
+        "sync_interval": 0
+      }
+    },
+    {
+      "seq": 165,
+      "timestamp_ns": 3744760300,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.xinput_get_state",
+      "duration_us": null,
+      "message": "XInputGetState(slot=0) -> ERROR_DEVICE_NOT_CONNECTED",
+      "fields": {
+        "connected": false,
+        "error_code": 1167,
+        "slot": 0
+      }
+    },
+    {
+      "seq": 166,
+      "timestamp_ns": 3824017500,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 8224,
+      "message": "D3d12VkExecutor(Direct) batch: draws=0 dispatches=0 vk_barriers=77",
+      "fields": {
+        "dispatches": 0,
+        "draws": 0,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 167,
+      "timestamp_ns": 3843466200,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 773,
+      "message": "D3d12VkExecutor(Direct) batch: draws=10 dispatches=0 vk_barriers=29",
+      "fields": {
+        "dispatches": 0,
+        "draws": 10,
+        "queue": "Direct",
+        "vk_barriers": 29
+      }
+    },
+    {
+      "seq": 168,
+      "timestamp_ns": 3854815700,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #28 (1920x1080, next_bb=0)",
+      "fields": {
+        "backbuffer_index": 0,
+        "flags": 0,
+        "present_count": 28,
+        "sync_interval": 0
+      }
+    },
+    {
+      "seq": 169,
+      "timestamp_ns": 3855191900,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.xinput_get_state",
+      "duration_us": null,
+      "message": "XInputGetState(slot=0) -> ERROR_DEVICE_NOT_CONNECTED",
+      "fields": {
+        "connected": false,
+        "error_code": 1167,
+        "slot": 0
+      }
+    },
+    {
+      "seq": 170,
+      "timestamp_ns": 3941103300,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 8966,
+      "message": "D3d12VkExecutor(Direct) batch: draws=0 dispatches=0 vk_barriers=77",
+      "fields": {
+        "dispatches": 0,
+        "draws": 0,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 171,
+      "timestamp_ns": 3960561200,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 652,
+      "message": "D3d12VkExecutor(Direct) batch: draws=10 dispatches=0 vk_barriers=29",
+      "fields": {
+        "dispatches": 0,
+        "draws": 10,
+        "queue": "Direct",
+        "vk_barriers": 29
+      }
+    },
+    {
+      "seq": 172,
+      "timestamp_ns": 3971947200,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #29 (1920x1080, next_bb=1)",
+      "fields": {
+        "backbuffer_index": 1,
+        "flags": 0,
+        "present_count": 29,
+        "sync_interval": 0
+      }
+    },
+    {
+      "seq": 173,
+      "timestamp_ns": 3972138200,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.xinput_get_state",
+      "duration_us": null,
+      "message": "XInputGetState(slot=0) -> ERROR_DEVICE_NOT_CONNECTED",
+      "fields": {
+        "connected": false,
+        "error_code": 1167,
+        "slot": 0
+      }
+    },
+    {
+      "seq": 174,
+      "timestamp_ns": 4048465000,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 7959,
+      "message": "D3d12VkExecutor(Direct) batch: draws=0 dispatches=0 vk_barriers=77",
+      "fields": {
+        "dispatches": 0,
+        "draws": 0,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 175,
+      "timestamp_ns": 4068502200,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 661,
+      "message": "D3d12VkExecutor(Direct) batch: draws=10 dispatches=0 vk_barriers=29",
+      "fields": {
+        "dispatches": 0,
+        "draws": 10,
+        "queue": "Direct",
+        "vk_barriers": 29
+      }
+    },
+    {
+      "seq": 176,
+      "timestamp_ns": 4080485400,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #30 (1920x1080, next_bb=0)",
+      "fields": {
+        "backbuffer_index": 0,
+        "flags": 0,
+        "present_count": 30,
+        "sync_interval": 0
+      }
+    },
+    {
+      "seq": 177,
+      "timestamp_ns": 4080669300,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.xinput_get_state",
+      "duration_us": null,
+      "message": "XInputGetState(slot=0) -> ERROR_DEVICE_NOT_CONNECTED",
+      "fields": {
+        "connected": false,
+        "error_code": 1167,
+        "slot": 0
+      }
+    },
+    {
+      "seq": 178,
+      "timestamp_ns": 4177579700,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 23012,
+      "message": "D3d12VkExecutor(Direct) batch: draws=0 dispatches=0 vk_barriers=77",
+      "fields": {
+        "dispatches": 0,
+        "draws": 0,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 179,
+      "timestamp_ns": 4197613000,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 669,
+      "message": "D3d12VkExecutor(Direct) batch: draws=10 dispatches=0 vk_barriers=29",
+      "fields": {
+        "dispatches": 0,
+        "draws": 10,
+        "queue": "Direct",
+        "vk_barriers": 29
+      }
+    },
+    {
+      "seq": 180,
+      "timestamp_ns": 4210673400,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #31 (1920x1080, next_bb=1)",
+      "fields": {
+        "backbuffer_index": 1,
+        "flags": 0,
+        "present_count": 31,
+        "sync_interval": 0
+      }
+    },
+    {
+      "seq": 181,
+      "timestamp_ns": 4211051800,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.xinput_get_state",
+      "duration_us": null,
+      "message": "XInputGetState(slot=0) -> ERROR_DEVICE_NOT_CONNECTED",
+      "fields": {
+        "connected": false,
+        "error_code": 1167,
+        "slot": 0
+      }
+    },
+    {
+      "seq": 182,
+      "timestamp_ns": 4290327500,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 8187,
+      "message": "D3d12VkExecutor(Direct) batch: draws=0 dispatches=0 vk_barriers=77",
+      "fields": {
+        "dispatches": 0,
+        "draws": 0,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 183,
+      "timestamp_ns": 4309696000,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 647,
+      "message": "D3d12VkExecutor(Direct) batch: draws=10 dispatches=0 vk_barriers=29",
+      "fields": {
+        "dispatches": 0,
+        "draws": 10,
+        "queue": "Direct",
+        "vk_barriers": 29
+      }
+    },
+    {
+      "seq": 184,
+      "timestamp_ns": 4321778700,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #32 (1920x1080, next_bb=0)",
+      "fields": {
+        "backbuffer_index": 0,
+        "flags": 0,
+        "present_count": 32,
+        "sync_interval": 0
+      }
+    },
+    {
+      "seq": 185,
+      "timestamp_ns": 4322174400,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.xinput_get_state",
+      "duration_us": null,
+      "message": "XInputGetState(slot=0) -> ERROR_DEVICE_NOT_CONNECTED",
+      "fields": {
+        "connected": false,
+        "error_code": 1167,
+        "slot": 0
+      }
+    },
+    {
+      "seq": 186,
+      "timestamp_ns": 4406870700,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 8250,
+      "message": "D3d12VkExecutor(Direct) batch: draws=0 dispatches=0 vk_barriers=77",
+      "fields": {
+        "dispatches": 0,
+        "draws": 0,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 187,
+      "timestamp_ns": 4425958000,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 641,
+      "message": "D3d12VkExecutor(Direct) batch: draws=10 dispatches=0 vk_barriers=29",
+      "fields": {
+        "dispatches": 0,
+        "draws": 10,
+        "queue": "Direct",
+        "vk_barriers": 29
+      }
+    },
+    {
+      "seq": 188,
+      "timestamp_ns": 4438835200,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #33 (1920x1080, next_bb=1)",
+      "fields": {
+        "backbuffer_index": 1,
+        "flags": 0,
+        "present_count": 33,
+        "sync_interval": 0
+      }
+    },
+    {
+      "seq": 189,
+      "timestamp_ns": 4439020700,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.xinput_get_state",
+      "duration_us": null,
+      "message": "XInputGetState(slot=0) -> ERROR_DEVICE_NOT_CONNECTED",
+      "fields": {
+        "connected": false,
+        "error_code": 1167,
+        "slot": 0
+      }
+    },
+    {
+      "seq": 190,
+      "timestamp_ns": 4517985400,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 8346,
+      "message": "D3d12VkExecutor(Direct) batch: draws=0 dispatches=0 vk_barriers=77",
+      "fields": {
+        "dispatches": 0,
+        "draws": 0,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 191,
+      "timestamp_ns": 4542343800,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 656,
+      "message": "D3d12VkExecutor(Direct) batch: draws=10 dispatches=0 vk_barriers=29",
+      "fields": {
+        "dispatches": 0,
+        "draws": 10,
+        "queue": "Direct",
+        "vk_barriers": 29
+      }
+    },
+    {
+      "seq": 192,
+      "timestamp_ns": 4555881600,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #34 (1920x1080, next_bb=0)",
+      "fields": {
+        "backbuffer_index": 0,
+        "flags": 0,
+        "present_count": 34,
+        "sync_interval": 0
+      }
+    },
+    {
+      "seq": 193,
+      "timestamp_ns": 4556268300,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.xinput_get_state",
+      "duration_us": null,
+      "message": "XInputGetState(slot=0) -> ERROR_DEVICE_NOT_CONNECTED",
+      "fields": {
+        "connected": false,
+        "error_code": 1167,
+        "slot": 0
+      }
+    },
+    {
+      "seq": 194,
+      "timestamp_ns": 4641647500,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 8281,
+      "message": "D3d12VkExecutor(Direct) batch: draws=0 dispatches=0 vk_barriers=77",
+      "fields": {
+        "dispatches": 0,
+        "draws": 0,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 195,
+      "timestamp_ns": 4661540200,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 708,
+      "message": "D3d12VkExecutor(Direct) batch: draws=10 dispatches=0 vk_barriers=29",
+      "fields": {
+        "dispatches": 0,
+        "draws": 10,
+        "queue": "Direct",
+        "vk_barriers": 29
+      }
+    },
+    {
+      "seq": 196,
+      "timestamp_ns": 4674847500,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #35 (1920x1080, next_bb=1)",
+      "fields": {
+        "backbuffer_index": 1,
+        "flags": 0,
+        "present_count": 35,
+        "sync_interval": 0
+      }
+    },
+    {
+      "seq": 197,
+      "timestamp_ns": 4675032500,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.xinput_get_state",
+      "duration_us": null,
+      "message": "XInputGetState(slot=0) -> ERROR_DEVICE_NOT_CONNECTED",
+      "fields": {
+        "connected": false,
+        "error_code": 1167,
+        "slot": 0
+      }
+    },
+    {
+      "seq": 198,
+      "timestamp_ns": 4753321500,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 8476,
+      "message": "D3d12VkExecutor(Direct) batch: draws=0 dispatches=0 vk_barriers=77",
+      "fields": {
+        "dispatches": 0,
+        "draws": 0,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 199,
+      "timestamp_ns": 4773073600,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 708,
+      "message": "D3d12VkExecutor(Direct) batch: draws=10 dispatches=0 vk_barriers=29",
+      "fields": {
+        "dispatches": 0,
+        "draws": 10,
+        "queue": "Direct",
+        "vk_barriers": 29
+      }
+    },
+    {
+      "seq": 200,
+      "timestamp_ns": 4787037300,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #36 (1920x1080, next_bb=0)",
+      "fields": {
+        "backbuffer_index": 0,
+        "flags": 0,
+        "present_count": 36,
+        "sync_interval": 0
+      }
+    },
+    {
+      "seq": 201,
+      "timestamp_ns": 4787241200,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.xinput_get_state",
+      "duration_us": null,
+      "message": "XInputGetState(slot=0) -> ERROR_DEVICE_NOT_CONNECTED",
+      "fields": {
+        "connected": false,
+        "error_code": 1167,
+        "slot": 0
+      }
+    },
+    {
+      "seq": 202,
+      "timestamp_ns": 4874056600,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 8186,
+      "message": "D3d12VkExecutor(Direct) batch: draws=0 dispatches=0 vk_barriers=77",
+      "fields": {
+        "dispatches": 0,
+        "draws": 0,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 203,
+      "timestamp_ns": 4894311000,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 754,
+      "message": "D3d12VkExecutor(Direct) batch: draws=10 dispatches=0 vk_barriers=29",
+      "fields": {
+        "dispatches": 0,
+        "draws": 10,
+        "queue": "Direct",
+        "vk_barriers": 29
+      }
+    },
+    {
+      "seq": 204,
+      "timestamp_ns": 4908214700,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #37 (1920x1080, next_bb=1)",
+      "fields": {
+        "backbuffer_index": 1,
+        "flags": 0,
+        "present_count": 37,
+        "sync_interval": 0
+      }
+    },
+    {
+      "seq": 205,
+      "timestamp_ns": 4908591700,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.xinput_get_state",
+      "duration_us": null,
+      "message": "XInputGetState(slot=0) -> ERROR_DEVICE_NOT_CONNECTED",
+      "fields": {
+        "connected": false,
+        "error_code": 1167,
+        "slot": 0
+      }
+    },
+    {
+      "seq": 206,
+      "timestamp_ns": 4988821400,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 8143,
+      "message": "D3d12VkExecutor(Direct) batch: draws=0 dispatches=0 vk_barriers=77",
+      "fields": {
+        "dispatches": 0,
+        "draws": 0,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 207,
+      "timestamp_ns": 5008945100,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 719,
+      "message": "D3d12VkExecutor(Direct) batch: draws=10 dispatches=0 vk_barriers=29",
+      "fields": {
+        "dispatches": 0,
+        "draws": 10,
+        "queue": "Direct",
+        "vk_barriers": 29
+      }
+    },
+    {
+      "seq": 208,
+      "timestamp_ns": 5022301700,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #38 (1920x1080, next_bb=0)",
+      "fields": {
+        "backbuffer_index": 0,
+        "flags": 0,
+        "present_count": 38,
+        "sync_interval": 0
+      }
+    },
+    {
+      "seq": 209,
+      "timestamp_ns": 5022504800,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.xinput_get_state",
+      "duration_us": null,
+      "message": "XInputGetState(slot=0) -> ERROR_DEVICE_NOT_CONNECTED",
+      "fields": {
+        "connected": false,
+        "error_code": 1167,
+        "slot": 0
+      }
+    },
+    {
+      "seq": 210,
+      "timestamp_ns": 5106319200,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 8271,
+      "message": "D3d12VkExecutor(Direct) batch: draws=0 dispatches=0 vk_barriers=77",
+      "fields": {
+        "dispatches": 0,
+        "draws": 0,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 211,
+      "timestamp_ns": 5126144800,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 703,
+      "message": "D3d12VkExecutor(Direct) batch: draws=10 dispatches=0 vk_barriers=29",
+      "fields": {
+        "dispatches": 0,
+        "draws": 10,
+        "queue": "Direct",
+        "vk_barriers": 29
+      }
+    },
+    {
+      "seq": 212,
+      "timestamp_ns": 5139768000,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #39 (1920x1080, next_bb=1)",
+      "fields": {
+        "backbuffer_index": 1,
+        "flags": 0,
+        "present_count": 39,
+        "sync_interval": 0
+      }
+    },
+    {
+      "seq": 213,
+      "timestamp_ns": 5139966500,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.xinput_get_state",
+      "duration_us": null,
+      "message": "XInputGetState(slot=0) -> ERROR_DEVICE_NOT_CONNECTED",
+      "fields": {
+        "connected": false,
+        "error_code": 1167,
+        "slot": 0
+      }
+    },
+    {
+      "seq": 214,
+      "timestamp_ns": 5221524000,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 8274,
+      "message": "D3d12VkExecutor(Direct) batch: draws=0 dispatches=0 vk_barriers=77",
+      "fields": {
+        "dispatches": 0,
+        "draws": 0,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 215,
+      "timestamp_ns": 5241305000,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 695,
+      "message": "D3d12VkExecutor(Direct) batch: draws=10 dispatches=0 vk_barriers=29",
+      "fields": {
+        "dispatches": 0,
+        "draws": 10,
+        "queue": "Direct",
+        "vk_barriers": 29
+      }
+    },
+    {
+      "seq": 216,
+      "timestamp_ns": 5255461100,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #40 (1920x1080, next_bb=0)",
+      "fields": {
+        "backbuffer_index": 0,
+        "flags": 0,
+        "present_count": 40,
+        "sync_interval": 0
+      }
+    },
+    {
+      "seq": 217,
+      "timestamp_ns": 5255864100,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.xinput_get_state",
+      "duration_us": null,
+      "message": "XInputGetState(slot=0) -> ERROR_DEVICE_NOT_CONNECTED",
+      "fields": {
+        "connected": false,
+        "error_code": 1167,
+        "slot": 0
+      }
+    },
+    {
+      "seq": 218,
+      "timestamp_ns": 5341562300,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 8490,
+      "message": "D3d12VkExecutor(Direct) batch: draws=0 dispatches=0 vk_barriers=77",
+      "fields": {
+        "dispatches": 0,
+        "draws": 0,
+        "queue": "Direct",
+        "vk_barriers": 77
+      }
+    },
+    {
+      "seq": 219,
+      "timestamp_ns": 5360936200,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 651,
+      "message": "D3d12VkExecutor(Direct) batch: draws=10 dispatches=0 vk_barriers=29",
+      "fields": {
+        "dispatches": 0,
+        "draws": 10,
+        "queue": "Direct",
+        "vk_barriers": 29
+      }
+    },
+    {
+      "seq": 220,
+      "timestamp_ns": 5375056200,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #41 (1920x1080, next_bb=1)",
+      "fields": {
+        "backbuffer_index": 1,
+        "flags": 0,
+        "present_count": 41,
+        "sync_interval": 0
+      }
+    },
+    {
+      "seq": 221,
+      "timestamp_ns": 5375235400,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.xinput_get_state",
+      "duration_us": null,
+      "message": "XInputGetState(slot=0) -> ERROR_DEVICE_NOT_CONNECTED",
+      "fields": {
+        "connected": false,
+        "error_code": 1167,
+        "slot": 0
+      }
+    },
+    {
+      "seq": 222,
+      "timestamp_ns": 5428856700,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 8876,
+      "message": "D3d12VkExecutor(Direct) batch: draws=0 dispatches=0 vk_barriers=75",
+      "fields": {
+        "dispatches": 0,
+        "draws": 0,
+        "queue": "Direct",
+        "vk_barriers": 75
+      }
+    },
+    {
+      "seq": 223,
+      "timestamp_ns": 5441448600,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 699,
+      "message": "D3d12VkExecutor(Direct) batch: draws=10 dispatches=0 vk_barriers=29",
+      "fields": {
+        "dispatches": 0,
+        "draws": 10,
+        "queue": "Direct",
+        "vk_barriers": 29
+      }
+    },
+    {
+      "seq": 224,
+      "timestamp_ns": 5455911400,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #42 (1920x1080, next_bb=0)",
+      "fields": {
+        "backbuffer_index": 0,
+        "flags": 0,
+        "present_count": 42,
+        "sync_interval": 0
+      }
+    },
+    {
+      "seq": 225,
+      "timestamp_ns": 5456078800,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.xinput_get_state",
+      "duration_us": null,
+      "message": "XInputGetState(slot=0) -> ERROR_DEVICE_NOT_CONNECTED",
+      "fields": {
+        "connected": false,
+        "error_code": 1167,
+        "slot": 0
+      }
+    },
+    {
+      "seq": 226,
+      "timestamp_ns": 5511139800,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 8267,
+      "message": "D3d12VkExecutor(Direct) batch: draws=0 dispatches=0 vk_barriers=75",
+      "fields": {
+        "dispatches": 0,
+        "draws": 0,
+        "queue": "Direct",
+        "vk_barriers": 75
+      }
+    },
+    {
+      "seq": 227,
+      "timestamp_ns": 5521270500,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 696,
+      "message": "D3d12VkExecutor(Direct) batch: draws=10 dispatches=0 vk_barriers=29",
+      "fields": {
+        "dispatches": 0,
+        "draws": 10,
+        "queue": "Direct",
+        "vk_barriers": 29
+      }
+    },
+    {
+      "seq": 228,
+      "timestamp_ns": 5536390800,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #43 (1920x1080, next_bb=1)",
+      "fields": {
+        "backbuffer_index": 1,
+        "flags": 0,
+        "present_count": 43,
+        "sync_interval": 0
+      }
+    },
+    {
+      "seq": 229,
+      "timestamp_ns": 5536791300,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.xinput_get_state",
+      "duration_us": null,
+      "message": "XInputGetState(slot=0) -> ERROR_DEVICE_NOT_CONNECTED",
+      "fields": {
+        "connected": false,
+        "error_code": 1167,
+        "slot": 0
+      }
+    },
+    {
+      "seq": 230,
+      "timestamp_ns": 5547077600,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 650,
+      "message": "D3d12VkExecutor(Direct) batch: draws=10 dispatches=0 vk_barriers=31",
+      "fields": {
+        "dispatches": 0,
+        "draws": 10,
+        "queue": "Direct",
+        "vk_barriers": 31
+      }
+    },
+    {
+      "seq": 231,
+      "timestamp_ns": 5561590400,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #44 (1920x1080, next_bb=0)",
+      "fields": {
+        "backbuffer_index": 0,
+        "flags": 0,
+        "present_count": 44,
+        "sync_interval": 0
+      }
+    },
+    {
+      "seq": 232,
+      "timestamp_ns": 5561780300,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.xinput_get_state",
+      "duration_us": null,
+      "message": "XInputGetState(slot=0) -> ERROR_DEVICE_NOT_CONNECTED",
+      "fields": {
+        "connected": false,
+        "error_code": 1167,
+        "slot": 0
+      }
+    },
+    {
+      "seq": 233,
+      "timestamp_ns": 5564710000,
+      "thread_tag": 11604940766689367085,
+      "domain": "rhi",
+      "kind": "rhi.d3d12_vk_exec_batch",
+      "duration_us": 676,
+      "message": "D3d12VkExecutor(Direct) batch: draws=10 dispatches=0 vk_barriers=28",
+      "fields": {
+        "dispatches": 0,
+        "draws": 10,
+        "queue": "Direct",
+        "vk_barriers": 28
+      }
+    },
+    {
+      "seq": 234,
+      "timestamp_ns": 5582753900,
+      "thread_tag": 11604940766689367085,
+      "domain": "hle",
+      "kind": "hle.dxgi_present",
+      "duration_us": null,
+      "message": "IDXGISwapChain3::Present #45 (1920x1080, next_bb=1)",
+      "fields": {
+        "backbuffer_index": 1,
+        "flags": 0,
+        "present_count": 45,
+        "sync_interval": 0
+      }
+    },
+    {
+      "seq": 235,
+      "timestamp_ns": 5672566200,
+      "thread_tag": 11607861069573327826,
+      "domain": "loader",
+      "kind": "runtime.external_exec_complete",
+      "duration_us": 5672568,
+      "message": "Executed `LayerBench.exe` (exit_code=0 via msvcrt_exit, resolved=200, wx_violations=0)",
+      "fields": {
+        "exit_code": 0,
+        "host_forwarded_calls": 230388,
+        "resolved_imports": 200
+      }
+    }
+  ],
+  "m8_external_pe64_exec": {
+    "binary_name": "LayerBench.exe",
+    "image_bytes": 1741584,
+    "native_executed": true,
+    "host_dx_passthrough": false,
+    "exit_code": 0,
+    "exit_intercepted_via": "msvcrt_exit",
+    "preferred_base": "0x0000000140000000",
+    "actual_base": "0x00000264467b0000",
+    "reloc_delta": 2624333742080,
+    "relocs_applied": 1106,
+    "section_count": 9,
+    "dll_count": 10,
+    "total_imports": 200,
+    "hle_intercepted_imports": 44,
+    "host_forwarded_imports": 156,
+    "unresolved_imports": 0,
+    "wx_violations": 0,
+    "tls_callbacks_executed": 2,
+    "seh_unwind_entries": 1487,
+    "amd_isa_rewritten": 0,
+    "hle_calls_recorded": 27041,
+    "host_forwarded_calls_recorded": 230388,
+    "dynamic_load_library_calls": 1,
+    "dynamic_get_proc_address_calls": 6,
+    "per_dll_calls": {
+      "KERNEL32.dll": 153511,
+      "USER32.dll": 496,
+      "api-ms-win-core-synch-l1-2-0.dll": 323,
+      "d3d12.dll": 2,
+      "dxgi.dll": 1,
+      "kernel32.dll": 25971,
+      "msvcrt.dll": 76059,
+      "ntdll.dll": 4,
+      "xinput1_4.dll": 45
+    },
+    "rows_lost": 0,
+    "wall_time_us": 5818549
+  },
+  "m8_windowed_exec": {
+    "wsi_platform": "WindowsWin32",
+    "is_headless_fallback": false,
+    "width": 1920,
+    "height": 1080,
+    "swapchain_format": "VK_FORMAT_44",
+    "present_mode": "Mailbox",
+    "swapchain_image_count": 3,
+    "frames_presented": 45,
+    "total_com_presents": 45,
+    "swapchain_recreate_count": 0,
+    "blit_count": 45,
+    "graphics_fallback_count": 0,
+    "live_com_objects_leaked": 0,
+    "capture_width": 1920,
+    "capture_height": 1080,
+    "capture_non_black_pixels": 2073600,
+    "capture_sha256": "953ac0cb7e04981333e524ce31ea0d23dd3077e9ad9135726b7f0c41e4f51e48"
+  },
+  "hardware_probe": {
+    "vulkan": {
+      "device_name": "NVIDIA GeForce RTX 4060 Ti",
+      "vendor_id": "0x10de",
+      "device_id": "0x2803",
+      "api_version": "1.4.357",
+      "luid_hex": "f716010000000000",
+      "memory_budget_bytes": 7529824256
+    },
+    "d3d12": {
+      "device_name": "NVIDIA GeForce RTX 4060 Ti",
+      "luid_hex": "f716010000000000",
+      "shader_model": "6.7",
+      "dxr_tier": 3,
+      "memory_budget_bytes": 7529824256,
+      "memory_used_bytes": 29663232
+    }
+  },
+  "m8_heavy_v04_conformance": {
+    "gpu": "NVIDIA GeForce RTX 4060 Ti 8GB",
+    "guest_binary": "LayerBench.exe (v0.4.0, da5c7cf, --auto)",
+    "host_dx_passthrough": false,
+    "exit_code": 0,
+    "conformance_suites_passed": 9,
+    "conformance_suites_total": 9,
+    "conformance_checks_passed": 102,
+    "conformance_checks_total": 102,
+    "anotherlayer_total_duration_ms": 13381.94,
+    "anotherlayer_wall_ms": 13796.75,
+    "anotherlayer_hle_calls": 7572,
+    "anotherlayer_hle_errors": 0,
+    "anotherlayer_rows_lost": 0,
+    "pbr_1280x720_ssim": 0.9996,
+    "pbr_1280x720_sha256": "d5d1401c25fc1b39ee24d4539bdf7e4fbe52e3ba5351962782e595aff15830fc"
+  },
+  "m8_native_vs_anotherlayer_heavy_matrix": {
+    "gpu": "NVIDIA GeForce RTX 4060 Ti 8GB",
+    "guest_binary": "LayerBench.exe (v0.4.0, da5c7cf, --auto --heavy --res matrix --suite 06,09)",
+    "host_dx_passthrough": false,
+    "workload_preset": "Heavy (AAA Citadel)",
+    "vram_target_pct": 80,
+    "conformance_suites_passed": 9,
+    "conformance_checks_passed": 102,
+    "anotherlayer_hle_errors": 0,
+    "anotherlayer_rows_lost": 0,
+    "native_suite_06_09_ms": 16565.36,
+    "anotherlayer_suite_06_09_ms": 23326.75,
+    "note": "Under AnotherLayer, guest D3D12 timestamp ResolveQueryData reads a 0.1250 ms synthetic counter delta, so al_wall_frame_ms (1000 / al_avg_fps) reports actual frame time. First-cell 720p absorbs cold PSO/pipeline creation inside the matrix; 1080p/1440p/4K reflect steady-state Heavy ExecuteIndirect scaling (79.3-87.1% of Native DX12) with 4-decimal SSIM parity.",
+    "results": [
+      {
+        "preset": "720p",
+        "resolution": "1280x720",
+        "rt_mode": "full",
+        "triangles_per_frame": 2278272,
+        "indirect_batches": 33,
+        "native_avg_fps": 241.6549,
+        "native_1pct_low_fps": 215.8988,
+        "native_gpu_ms": 3.3329,
+        "native_vram_mib": 5529.4766,
+        "native_vram_budget_mib": 6924.4844,
+        "native_vram_pct": 79.85,
+        "native_ssim": 0.2008,
+        "al_avg_fps": 77.3638,
+        "al_1pct_low_fps": 33.6219,
+        "al_wall_frame_ms": 12.9259,
+        "al_vram_mib": 5532.6562,
+        "al_vram_budget_mib": 6981.0625,
+        "al_vram_pct": 79.25,
+        "al_ssim": 0.2008,
+        "native_parity_pct": 32.01,
+        "passed": true
+      },
+      {
+        "preset": "1080p",
+        "resolution": "1920x1080",
+        "rt_mode": "full",
+        "triangles_per_frame": 2278272,
+        "indirect_batches": 33,
+        "native_avg_fps": 173.6178,
+        "native_1pct_low_fps": 151.5772,
+        "native_gpu_ms": 4.8355,
+        "native_vram_mib": 5591.2266,
+        "native_vram_budget_mib": 6924.4844,
+        "native_vram_pct": 80.75,
+        "native_ssim": 0.1994,
+        "al_avg_fps": 151.265,
+        "al_1pct_low_fps": 132.0672,
+        "al_wall_frame_ms": 6.6109,
+        "al_vram_mib": 5594.5312,
+        "al_vram_budget_mib": 6981.0625,
+        "al_vram_pct": 80.14,
+        "al_ssim": 0.1994,
+        "native_parity_pct": 87.13,
+        "passed": true
+      },
+      {
+        "preset": "1440p",
+        "resolution": "2560x1440",
+        "rt_mode": "full",
+        "triangles_per_frame": 2278272,
+        "indirect_batches": 33,
+        "native_avg_fps": 126.0483,
+        "native_1pct_low_fps": 110.8254,
+        "native_gpu_ms": 7.2065,
+        "native_vram_mib": 5675.9141,
+        "native_vram_budget_mib": 6924.4844,
+        "native_vram_pct": 81.97,
+        "native_ssim": 0.1989,
+        "al_avg_fps": 99.9521,
+        "al_1pct_low_fps": 83.6344,
+        "al_wall_frame_ms": 10.0048,
+        "al_vram_mib": 5678.9062,
+        "al_vram_budget_mib": 6981.0625,
+        "al_vram_pct": 81.35,
+        "al_ssim": 0.1989,
+        "native_parity_pct": 79.3,
+        "passed": true
+      },
+      {
+        "preset": "4k",
+        "resolution": "3840x2160",
+        "rt_mode": "full",
+        "triangles_per_frame": 2278272,
+        "indirect_batches": 33,
+        "native_avg_fps": 62.3439,
+        "native_1pct_low_fps": 54.6332,
+        "native_gpu_ms": 14.9703,
+        "native_vram_mib": 5897.7891,
+        "native_vram_budget_mib": 6924.4844,
+        "native_vram_pct": 85.17,
+        "native_ssim": 0.1984,
+        "al_avg_fps": 51.6918,
+        "al_1pct_low_fps": 46.8237,
+        "al_wall_frame_ms": 19.3454,
+        "al_vram_mib": 5900.1562,
+        "al_vram_budget_mib": 6981.0625,
+        "al_vram_pct": 84.52,
+        "al_ssim": 0.1984,
+        "native_parity_pct": 82.91,
+        "passed": true
+      }
+    ]
+  }
+}

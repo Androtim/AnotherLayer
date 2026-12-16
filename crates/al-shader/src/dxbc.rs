@@ -56,7 +56,10 @@ const SM5_OP_ILT: u16 = 0x22;
 const SM5_OP_IMAD: u16 = 0x23;
 const SM5_OP_IMAX: u16 = 0x24;
 const SM5_OP_IMIN: u16 = 0x25;
+const SM5_OP_IMUL: u16 = 0x26;
 const SM5_OP_INE: u16 = 0x27;
+const SM5_OP_INEG: u16 = 0x28;
+const SM5_OP_ISHL: u16 = 0x29;
 const SM5_OP_ISHR: u16 = 0x2A;
 const SM5_OP_ITOF: u16 = 0x2B;
 const SM5_OP_LOG: u16 = 0x2F;
@@ -87,6 +90,8 @@ const SM5_OP_SINCOS: u16 = 0x4D;
 const SM5_OP_UDIV: u16 = 0x4E;
 const SM5_OP_ULT: u16 = 0x4F;
 const SM5_OP_UGE: u16 = 0x50;
+const SM5_OP_UMUL: u16 = 0x51;
+const SM5_OP_UMAD: u16 = 0x52;
 const SM5_OP_UMAX: u16 = 0x53;
 const SM5_OP_UMIN: u16 = 0x54;
 const SM5_OP_USHR: u16 = 0x55;
@@ -371,14 +376,19 @@ pub enum Sm5Opcode {
     Utof,
     Iadd,
     Imad,
+    Imul,
     Imin,
     Imax,
     Ieq,
     Ine,
     Ige,
     Ilt,
+    Ineg,
+    Ishl,
     Ishr,
     Ushr,
+    Umul,
+    Umad,
     Umin,
     Umax,
     Udiv,
@@ -887,9 +897,12 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_IGE => Sm5Opcode::Ige,
         SM5_OP_ILT => Sm5Opcode::Ilt,
         SM5_OP_IMAD => Sm5Opcode::Imad,
+        SM5_OP_IMUL => Sm5Opcode::Imul,
         SM5_OP_IMAX => Sm5Opcode::Imax,
         SM5_OP_IMIN => Sm5Opcode::Imin,
         SM5_OP_INE => Sm5Opcode::Ine,
+        SM5_OP_INEG => Sm5Opcode::Ineg,
+        SM5_OP_ISHL => Sm5Opcode::Ishl,
         SM5_OP_ISHR => Sm5Opcode::Ishr,
         SM5_OP_ITOF => Sm5Opcode::Itof,
         SM5_OP_LOG => Sm5Opcode::Log,
@@ -920,6 +933,8 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_UDIV => Sm5Opcode::Udiv,
         SM5_OP_ULT => Sm5Opcode::Ult,
         SM5_OP_UGE => Sm5Opcode::Uge,
+        SM5_OP_UMUL => Sm5Opcode::Umul,
+        SM5_OP_UMAD => Sm5Opcode::Umad,
         SM5_OP_UMAX => Sm5Opcode::Umax,
         SM5_OP_UMIN => Sm5Opcode::Umin,
         SM5_OP_USHR => Sm5Opcode::Ushr,

@@ -2467,6 +2467,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | 134 // OpUDiv
             | OP_F_DIV
             | 137 // OpUMod
+            | 151 // OpUMulExtended
+            | 152 // OpSMulExtended
             | OP_SELECT
             | OP_I_EQUAL
             | 171 // OpINotEqual

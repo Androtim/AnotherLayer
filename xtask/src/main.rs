@@ -1457,6 +1457,24 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
         );
     }
 
+    if let Some(val) = load_json(
+        root,
+        "progress/traces/m8-entry42-heavy-v04-hardware.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_live_hardware_trace(
+            &val,
+            "progress/traces/m8-entry42-heavy-v04-hardware.json",
+            &mut violations,
+        );
+        validate_m8_entry42_heavy_v04_trace(
+            &val,
+            "progress/traces/m8-entry42-heavy-v04-hardware.json",
+            &mut violations,
+        );
+    }
+
     if violations.is_empty() {
         Ok(checked)
     } else {
@@ -3600,6 +3618,94 @@ fn validate_m8_entry41_windowed_exec_trace(
             path: path.to_owned(),
             rule: "devlog-schema",
             detail: "M8 Entry #41 matrix requires 8 resolution rows in `results`".to_owned(),
+        });
+    }
+}
+
+fn validate_m8_entry42_heavy_v04_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
+    validate_m8_external_pe64_exec_trace(val, path, violations);
+    let Some(obj) = val.as_obj() else {
+        return;
+    };
+    let Some(win) = obj.get("m8_windowed_exec").and_then(JsonVal::as_obj) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M8 Entry #42 trace missing `m8_windowed_exec` object".to_owned(),
+        });
+        return;
+    };
+    if !matches!(win.get("is_headless_fallback"), Some(JsonVal::Bool)) {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M8 Entry #42 requires `is_headless_fallback` boolean".to_owned(),
+        });
+    }
+    if !matches!(win.get("live_com_objects_leaked"), Some(JsonVal::Num(n)) if *n == 0.0) {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M8 Entry #42 requires `live_com_objects_leaked == 0`".to_owned(),
+        });
+    }
+    for (key, min_val) in [
+        ("frames_presented", 45.0),
+        ("total_com_presents", 45.0),
+        ("blit_count", 45.0),
+        ("capture_non_black_pixels", 1_000_000.0),
+    ] {
+        if !matches!(win.get(key), Some(JsonVal::Num(n)) if *n >= min_val) {
+            violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M8 Entry #42 requires `{key} >= {min_val}`"),
+            });
+        }
+    }
+    let Some(conf) = obj
+        .get("m8_heavy_v04_conformance")
+        .and_then(JsonVal::as_obj)
+    else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M8 Entry #42 trace missing `m8_heavy_v04_conformance` object".to_owned(),
+        });
+        return;
+    };
+    for (key, exact) in [
+        ("conformance_suites_passed", 9.0),
+        ("conformance_checks_passed", 102.0),
+        ("anotherlayer_hle_errors", 0.0),
+        ("anotherlayer_rows_lost", 0.0),
+    ] {
+        if !matches!(conf.get(key), Some(JsonVal::Num(n)) if (*n - exact).abs() < f64::EPSILON) {
+            violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M8 Entry #42 conformance requires `{key} == {exact}`"),
+            });
+        }
+    }
+    let Some(matrix) = obj
+        .get("m8_native_vs_anotherlayer_heavy_matrix")
+        .and_then(JsonVal::as_obj)
+    else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M8 Entry #42 trace missing `m8_native_vs_anotherlayer_heavy_matrix` object"
+                .to_owned(),
+        });
+        return;
+    };
+    if !matches!(matrix.get("results"), Some(JsonVal::Arr(arr)) if arr.len() >= 4) {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M8 Entry #42 matrix requires at least 4 resolution rows in `results`"
+                .to_owned(),
         });
     }
 }

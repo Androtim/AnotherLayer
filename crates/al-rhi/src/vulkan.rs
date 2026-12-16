@@ -209,6 +209,7 @@ pub(crate) const VK_SHADER_STAGE_VERTEX_BIT: VkFlags = 0x1;
 pub(crate) const VK_SHADER_STAGE_FRAGMENT_BIT: VkFlags = 0x10;
 pub(crate) const VK_SHADER_STAGE_COMPUTE_BIT: VkFlags = 0x20;
 pub(crate) const VK_VERTEX_INPUT_RATE_VERTEX: u32 = 0;
+pub(crate) const VK_VERTEX_INPUT_RATE_INSTANCE: u32 = 1;
 pub(crate) const VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: u32 = 3;
 pub(crate) const VK_POLYGON_MODE_FILL: u32 = 0;
 // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkCullModeFlagBits.html
@@ -2577,9 +2578,37 @@ impl VulkanDevice {
             VkBool32::from(adapter_info.capabilities.buffer_device_address);
         vk12_enable.draw_indirect_count = VkBool32::from(adapter_info.draw_indirect_count);
 
+        // Enable core D3D12-baseline physical device features (notably robustBufferAccess so
+        // speculative out-of-bounds buffer reads hoisted by HLSL/DXBC compilers return zero rather
+        // than faulting the GPU).
+        const CORE_D3D12_FEATURE_INDICES: &[usize] = &[
+            0,  // robustBufferAccess
+            1,  // fullDrawIndexUint32
+            3,  // independentBlend
+            9,  // multiDrawIndirect
+            10, // drawIndirectFirstInstance
+            11, // depthClamp
+            12, // depthBiasClamp
+            13, // fillModeNonSolid
+            19, // samplerAnisotropy
+            25, // vertexPipelineStoresAndAtomics
+            26, // fragmentStoresAndAtomics
+            28, // shaderImageGatherExtended
+            33, // shaderUniformBufferArrayDynamicIndexing
+            34, // shaderSampledImageArrayDynamicIndexing
+            35, // shaderStorageBufferArrayDynamicIndexing
+            36, // shaderStorageImageArrayDynamicIndexing
+        ];
+        let mut feats2_enable: VkPhysicalDeviceFeatures2 = unsafe { zeroed() };
+        feats2_enable.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        feats2_enable.p_next = (&raw mut vk12_enable).cast();
+        for &idx in CORE_D3D12_FEATURE_INDICES {
+            feats2_enable.features.features[idx] = feats2_avail.features.features[idx];
+        }
+
         let dev_info = VkDeviceCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-            p_next: (&raw const vk12_enable).cast(),
+            p_next: (&raw const feats2_enable).cast(),
             flags: 0,
             queue_create_info_count: queue_infos.len() as u32,
             p_queue_create_infos: queue_infos.as_ptr(),

@@ -58,8 +58,8 @@ use crate::vulkan::{
     VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO_VAL,
     VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO_VAL,
     VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_VAL, VK_STRUCTURE_TYPE_RENDERING_INFO_VAL,
-    VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO_VAL, VK_SUCCESS, VK_VERTEX_INPUT_RATE_VERTEX,
-    VK_WHOLE_SIZE,
+    VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO_VAL, VK_SUCCESS, VK_VERTEX_INPUT_RATE_INSTANCE,
+    VK_VERTEX_INPUT_RATE_VERTEX, VK_WHOLE_SIZE,
 };
 use crate::wsi_presenter::{
     CapturedSwapchainRgba8, LiveSwapchainConfig, LiveSwapchainMetrics, LiveSwapchainSourceImage,
@@ -548,6 +548,10 @@ pub struct D3d12ExecInputElement {
     pub dxgi_format: u32,
     pub input_slot: u32,
     pub aligned_byte_offset: u32,
+    /// `0` = `D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA`,
+    /// `1` = `D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA`.
+    pub input_slot_class: u32,
+    pub instance_data_step_rate: u32,
 }
 
 /// Complete graphics pipeline specification passed from `al-hle`.
@@ -1026,6 +1030,67 @@ type ResolvedGfxPipeline = (
     VkDescriptorSetLayout,
     Vec<(u32, u32, u32)>,
 );
+
+/// Builds Vulkan vertex binding and attribute descriptions from D3D12 input elements,
+/// preserving `PER_INSTANCE_DATA` vs `PER_VERTEX_DATA` input rates per slot.
+fn build_vertex_input_descs(
+    input_elements: &[D3d12ExecInputElement],
+    vs_inputs: &[(String, u32, u32)],
+    vb_strides: &BTreeMap<u32, u32>,
+) -> (
+    Vec<VkVertexInputBindingDescription>,
+    Vec<VkVertexInputAttributeDescription>,
+) {
+    let mut running_offsets: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut attr_descs = Vec::new();
+    let mut used_slots = BTreeSet::new();
+    let mut slot_per_instance: BTreeMap<u32, bool> = BTreeMap::new();
+    for elem in input_elements {
+        let offset = if elem.aligned_byte_offset == u32::MAX {
+            *running_offsets.get(&elem.input_slot).unwrap_or(&0)
+        } else {
+            elem.aligned_byte_offset
+        };
+        let fmt_bytes = dxgi_format_byte_size(elem.dxgi_format).max(4);
+        running_offsets.insert(elem.input_slot, offset + fmt_bytes);
+        used_slots.insert(elem.input_slot);
+        if elem.input_slot_class == 1 {
+            slot_per_instance.insert(elem.input_slot, true);
+        }
+        let loc = vs_inputs
+            .iter()
+            .find(|(name, idx, _)| {
+                name.eq_ignore_ascii_case(&elem.semantic_name) && *idx == elem.semantic_index
+            })
+            .map(|&(_, _, reg)| reg);
+        if let Some(location) = loc {
+            attr_descs.push(VkVertexInputAttributeDescription {
+                location,
+                binding: elem.input_slot,
+                format: dxgi_to_vk_vertex_format(elem.dxgi_format),
+                offset,
+            });
+        }
+    }
+    let mut binding_descs = Vec::new();
+    for &slot in &used_slots {
+        let stride = vb_strides
+            .get(&slot)
+            .copied()
+            .unwrap_or_else(|| running_offsets.get(&slot).copied().unwrap_or(16));
+        let input_rate = if slot_per_instance.get(&slot).copied().unwrap_or(false) {
+            VK_VERTEX_INPUT_RATE_INSTANCE
+        } else {
+            VK_VERTEX_INPUT_RATE_VERTEX
+        };
+        binding_descs.push(VkVertexInputBindingDescription {
+            binding: slot,
+            stride,
+            input_rate,
+        });
+    }
+    (binding_descs, attr_descs)
+}
 
 impl D3d12VkExecutor {
     /// Initializes the Vulkan executor using an existing live [`VulkanDevice`].
@@ -1514,6 +1579,21 @@ impl D3d12VkExecutor {
                 );
             }
         }
+    }
+
+    /// Returns the resource and heap IDs currently backed by Vulkan device memory.
+    #[must_use]
+    pub fn materialized_ids(
+        &self,
+    ) -> (
+        std::collections::BTreeSet<u64>,
+        std::collections::BTreeSet<u64>,
+    ) {
+        let mut res_ids = std::collections::BTreeSet::new();
+        res_ids.extend(self.buffers.keys().copied());
+        res_ids.extend(self.images.keys().copied());
+        let heap_ids = self.heaps.keys().copied().collect();
+        (res_ids, heap_ids)
     }
 
     pub fn create_fence(&mut self, fence_id: u64, initial_value: u64) -> Result<(), AlError> {
@@ -2565,47 +2645,8 @@ impl D3d12VkExecutor {
             });
         }
 
-        // Vertex Input Bindings + Attributes
-        let mut running_offsets: BTreeMap<u32, u32> = BTreeMap::new();
-        let mut attr_descs = Vec::new();
-        let mut used_slots = BTreeSet::new();
-        for elem in &spec.input_elements {
-            let offset = if elem.aligned_byte_offset == u32::MAX {
-                *running_offsets.get(&elem.input_slot).unwrap_or(&0)
-            } else {
-                elem.aligned_byte_offset
-            };
-            let fmt_bytes = dxgi_format_byte_size(elem.dxgi_format).max(4);
-            running_offsets.insert(elem.input_slot, offset + fmt_bytes);
-            used_slots.insert(elem.input_slot);
-            let loc = spec
-                .vs_inputs
-                .iter()
-                .find(|(name, idx, _)| {
-                    name.eq_ignore_ascii_case(&elem.semantic_name) && *idx == elem.semantic_index
-                })
-                .map(|&(_, _, reg)| reg);
-            if let Some(location) = loc {
-                attr_descs.push(VkVertexInputAttributeDescription {
-                    location,
-                    binding: elem.input_slot,
-                    format: dxgi_to_vk_vertex_format(elem.dxgi_format),
-                    offset,
-                });
-            }
-        }
-        let mut binding_descs = Vec::new();
-        for &slot in &used_slots {
-            let stride = vb_strides
-                .get(&slot)
-                .copied()
-                .unwrap_or_else(|| running_offsets.get(&slot).copied().unwrap_or(16));
-            binding_descs.push(VkVertexInputBindingDescription {
-                binding: slot,
-                stride,
-                input_rate: VK_VERTEX_INPUT_RATE_VERTEX,
-            });
-        }
+        let (binding_descs, attr_descs) =
+            build_vertex_input_descs(&spec.input_elements, &spec.vs_inputs, vb_strides);
 
         let vi = VkPipelineVertexInputStateCreateInfo {
             s_type: VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO_VAL,
@@ -5409,6 +5450,8 @@ mod tests {
                     dxgi_format: 2,
                     input_slot: 0,
                     aligned_byte_offset: 0,
+                    input_slot_class: 0,
+                    instance_data_step_rate: 0,
                 },
                 D3d12ExecInputElement {
                     semantic_name: "TEXCOORD".to_owned(),
@@ -5416,6 +5459,8 @@ mod tests {
                     dxgi_format: 16,
                     input_slot: 0,
                     aligned_byte_offset: 16,
+                    input_slot_class: 0,
+                    instance_data_step_rate: 0,
                 },
             ],
             fill_mode: 3,
@@ -5905,5 +5950,44 @@ mod tests {
         assert_eq!(ck, D3d12ShaderContainerKind::DxilContainer);
         assert_eq!(cmp_dxil.cs_spirv.first().copied(), Some(0x0723_0203));
         assert!(detect_shader_container_kind(b"BAD!").is_err());
+    }
+
+    #[test]
+    fn vertex_input_respects_per_instance_slot_class() {
+        let elements = vec![
+            D3d12ExecInputElement {
+                semantic_name: "POSITION".to_owned(),
+                semantic_index: 0,
+                dxgi_format: 6, // R32G32B32_FLOAT
+                input_slot: 0,
+                aligned_byte_offset: 0,
+                input_slot_class: 0,
+                instance_data_step_rate: 0,
+            },
+            D3d12ExecInputElement {
+                semantic_name: "TEXCOORD".to_owned(),
+                semantic_index: 2,
+                dxgi_format: 42, // R32_UINT
+                input_slot: 1,
+                aligned_byte_offset: 0,
+                input_slot_class: 1,
+                instance_data_step_rate: 1,
+            },
+        ];
+        let vs_inputs = vec![("POSITION".to_owned(), 0, 0), ("TEXCOORD".to_owned(), 2, 1)];
+        let mut vb_strides = BTreeMap::new();
+        vb_strides.insert(0, 64);
+        vb_strides.insert(1, 4);
+        let (bindings, attrs) = build_vertex_input_descs(&elements, &vs_inputs, &vb_strides);
+        assert_eq!(bindings.len(), 2);
+        assert_eq!(bindings[0].binding, 0);
+        assert_eq!(bindings[0].stride, 64);
+        assert_eq!(bindings[0].input_rate, VK_VERTEX_INPUT_RATE_VERTEX);
+        assert_eq!(bindings[1].binding, 1);
+        assert_eq!(bindings[1].stride, 4);
+        assert_eq!(bindings[1].input_rate, VK_VERTEX_INPUT_RATE_INSTANCE);
+        assert_eq!(attrs.len(), 2);
+        assert_eq!(attrs[1].location, 1);
+        assert_eq!(attrs[1].binding, 1);
     }
 }

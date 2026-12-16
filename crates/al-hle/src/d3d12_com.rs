@@ -34,7 +34,7 @@ use al_shader::{
     SPIRV_BINDING_BINDLESS_BUF_ARRAY, SPIRV_BINDING_BINDLESS_SAMPLER_ARRAY,
     SPIRV_BINDING_BINDLESS_TEX_ARRAY,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::pin::Pin;
@@ -1905,18 +1905,22 @@ impl D3D12ComBridge {
     }
 
     fn query_live_vram(&self) -> Result<(MemoryBudgetSnapshot, u64), AlError> {
-        let mut live_snap = {
+        let (mut live_snap, materialized_res, materialized_heaps) = {
             let vk_guard = self
                 .vk_exec
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(exec) = vk_guard.as_ref() {
-                exec.0.vulkan_device().query_memory_budget()?
+                let snap = exec.0.vulkan_device().query_memory_budget()?;
+                let (res_ids, heap_ids) = exec.0.materialized_ids();
+                (snap, res_ids, heap_ids)
             } else {
-                self.state
+                let snap = self
+                    .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .fallback_budget
+                    .fallback_budget;
+                (snap, BTreeSet::new(), BTreeSet::new())
             }
         };
         let mut st = self
@@ -1924,9 +1928,28 @@ impl D3D12ComBridge {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         st.vram_budget_queries += 1;
+        // Count only D3D12 resources/heaps not yet materialized in Vulkan so we never
+        // double-count live VK_EXT_memory_budget usage once Vulkan allocates them.
+        let pending_vram: u64 = if materialized_res.is_empty() && materialized_heaps.is_empty() {
+            st.tracked_vram_used_bytes
+        } else {
+            let res_pending: u64 = st
+                .resources
+                .iter()
+                .filter(|(id, r)| r.vram_charged_bytes > 0 && !materialized_res.contains(id))
+                .map(|(_, r)| r.vram_charged_bytes)
+                .sum();
+            let heap_pending: u64 = st
+                .heaps
+                .iter()
+                .filter(|(id, h)| h.vram_charged_bytes > 0 && !materialized_heaps.contains(id))
+                .map(|(_, h)| h.vram_charged_bytes)
+                .sum();
+            res_pending.saturating_add(heap_pending)
+        };
         live_snap.used_bytes = live_snap
             .used_bytes
-            .saturating_add(st.tracked_vram_used_bytes)
+            .saturating_add(pending_vram)
             .min(live_snap.budget_bytes);
         let actuators = st.vram_ctrl.update(&live_snap)?;
         let effective_budget = ((live_snap.budget_bytes as f64)
@@ -4504,14 +4527,98 @@ fn resource_footprint_metrics(desc: &D3d12ResourceDesc) -> (u32, u32, u64, u64) 
     (h, row_pitch, row_bytes, copy_total)
 }
 
+struct SubresourceFootprintInfo {
+    width: u32,
+    height: u32,
+    depth: u32,
+    num_rows: u32,
+    row_bytes: u64,
+    row_pitch: u32,
+    sub_bytes: u64,
+}
+
+fn compute_subresource_footprint(desc: &D3d12ResourceDesc, sub: usize) -> SubresourceFootprintInfo {
+    if desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        let len = desc.width.max(1);
+        let pitch = (len as u32).next_multiple_of(256);
+        return SubresourceFootprintInfo {
+            width: desc.width as u32,
+            height: 1,
+            depth: 1,
+            num_rows: 1,
+            row_bytes: len,
+            row_pitch: pitch,
+            sub_bytes: len,
+        };
+    }
+    let mip_levels = usize::from(desc.mip_levels).max(1);
+    let mip = sub % mip_levels;
+    let shift = mip.min(16);
+    let mw = ((desc.width as u32) >> shift).max(1);
+    let mh = (desc.height.max(1) >> shift).max(1);
+    let md = if desc.dimension == 4 {
+        (u32::from(desc.depth_or_array_size).max(1) >> shift).max(1)
+    } else {
+        1
+    };
+    let (fp_w, fp_h, num_rows, row_bytes, row_pitch) =
+        if let Some(block_bytes) = bc_block_bytes_for_format(desc.format) {
+            let blocks_x = mw.div_ceil(4);
+            let blocks_y = mh.div_ceil(4);
+            let rb = u64::from(blocks_x) * u64::from(block_bytes);
+            let rp = (rb as u32).max(1).next_multiple_of(256);
+            (blocks_x * 4, blocks_y * 4, blocks_y, rb, rp)
+        } else {
+            let bpp = bytes_per_pixel_for_format(desc.format);
+            let rb = u64::from(mw) * u64::from(bpp);
+            let rp = (rb as u32).max(1).next_multiple_of(256);
+            (mw, mh, mh, rb, rp)
+        };
+    let total_rows = u64::from(num_rows) * u64::from(md);
+    let sub_bytes = if total_rows <= 1 {
+        row_bytes
+    } else {
+        (total_rows - 1) * u64::from(row_pitch) + row_bytes
+    };
+    SubresourceFootprintInfo {
+        width: fp_w,
+        height: fp_h,
+        depth: md,
+        num_rows,
+        row_bytes,
+        row_pitch,
+        sub_bytes,
+    }
+}
+
+fn compute_resource_total_bytes(desc: &D3d12ResourceDesc) -> u64 {
+    if desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        return desc.width.max(64);
+    }
+    let mips = usize::from(desc.mip_levels.max(1));
+    let slices = if desc.dimension == 4 {
+        1usize
+    } else {
+        usize::from(desc.depth_or_array_size.max(1))
+    };
+    let num_sub = mips.saturating_mul(slices);
+    let mut offset = 0u64;
+    let mut total = 0u64;
+    for sub in 0..num_sub {
+        let info = compute_subresource_footprint(desc, sub);
+        total = offset.saturating_add(info.sub_bytes);
+        offset = offset.saturating_add(info.sub_bytes.next_multiple_of(512));
+    }
+    total.max(64)
+}
+
+const MAX_CPU_BACKING_BYTES: usize = 1024 * 1024 * 1024;
+
 fn resource_backing_len(desc: &D3d12ResourceDesc) -> usize {
     if desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-        (desc.width as usize).clamp(64, 64 * 1024 * 1024)
+        (desc.width as usize).clamp(64, MAX_CPU_BACKING_BYTES)
     } else {
-        let (h, row_pitch, _, _) = resource_footprint_metrics(desc);
-        (h as usize)
-            .saturating_mul(row_pitch as usize)
-            .clamp(64, 64 * 1024 * 1024)
+        (compute_resource_total_bytes(desc) as usize).clamp(64, MAX_CPU_BACKING_BYTES)
     }
 }
 
@@ -4536,6 +4643,10 @@ fn write_resource_bytes<F: FnOnce(&mut [u8])>(st: &mut BridgeState, id: u64, f: 
         let Some(res) = st.resources.get_mut(&id) else {
             return;
         };
+        if res.cpu_backing.is_none() && res.placed_heap.is_none() {
+            let len = resource_backing_len(&res.desc);
+            res.cpu_backing = Some(Pin::new(vec![0u8; len].into_boxed_slice()));
+        }
         if let Some(buf) = res.cpu_backing.as_mut() {
             f(buf);
             return;
@@ -6299,6 +6410,49 @@ fn collect_dedup_exec_bindings(lists: [&[DxbcSpirvBinding]; 3]) -> Vec<D3d12Exec
     out
 }
 
+/// Parses `D3D12_INPUT_ELEMENT_DESC` array (32 bytes per entry on Win64) into executor descriptors.
+unsafe fn parse_d3d12_input_elements(
+    base_ptr: u64,
+    num_elements: u32,
+) -> Vec<D3d12ExecInputElement> {
+    let mut input_elements = Vec::new();
+    if base_ptr < 0x10000 || num_elements == 0 {
+        return input_elements;
+    }
+    let cnt = (num_elements as usize).min(32);
+    let base = base_ptr as usize as *const u8;
+    let mut slot_offsets = [0u32; 16];
+    for i in 0..cnt {
+        let ep = base.add(i * 32);
+        let sem_ptr = ptr::read_unaligned(ep.cast::<u64>());
+        let sem_idx = ptr::read_unaligned(ep.add(8).cast::<u32>());
+        let fmt = ptr::read_unaligned(ep.add(12).cast::<u32>());
+        let slot = ptr::read_unaligned(ep.add(16).cast::<u32>()).min(15);
+        let raw_off = ptr::read_unaligned(ep.add(20).cast::<u32>());
+        let input_slot_class = ptr::read_unaligned(ep.add(24).cast::<u32>());
+        let instance_data_step_rate = ptr::read_unaligned(ep.add(28).cast::<u32>());
+        let aligned_byte_offset = if raw_off == u32::MAX {
+            slot_offsets[slot as usize]
+        } else {
+            raw_off
+        };
+        let elem_bytes = dxgi_format_element_bytes(fmt);
+        slot_offsets[slot as usize] = aligned_byte_offset
+            .saturating_add(elem_bytes)
+            .next_multiple_of(4);
+        input_elements.push(D3d12ExecInputElement {
+            semantic_name: read_cstring_guest(sem_ptr),
+            semantic_index: sem_idx,
+            dxgi_format: fmt,
+            input_slot: slot,
+            aligned_byte_offset,
+            input_slot_class,
+            instance_data_step_rate,
+        });
+    }
+    input_elements
+}
+
 unsafe fn d3d12_dev_create_graphics_pso_impl(
     this: *mut GuestComObject,
     p_desc: *const D3d12GraphicsPipelineStateDesc,
@@ -6347,36 +6501,12 @@ unsafe fn d3d12_dev_create_graphics_pso_impl(
     let vs_spirv = vs_info.map(|v| v.words);
     let ps_spirv = ps_info.map(|p| p.words);
 
-    let mut input_elements = Vec::new();
-    if desc.input_layout.p_input_element_descs >= 0x10000 && desc.input_layout.num_elements > 0 {
-        let cnt = (desc.input_layout.num_elements as usize).min(32);
-        let base = desc.input_layout.p_input_element_descs as usize as *const u8;
-        let mut slot_offsets = [0u32; 16];
-        for i in 0..cnt {
-            let ep = base.add(i * 32);
-            let sem_ptr = ptr::read_unaligned(ep.cast::<u64>());
-            let sem_idx = ptr::read_unaligned(ep.add(8).cast::<u32>());
-            let fmt = ptr::read_unaligned(ep.add(12).cast::<u32>());
-            let slot = ptr::read_unaligned(ep.add(16).cast::<u32>()).min(15);
-            let raw_off = ptr::read_unaligned(ep.add(20).cast::<u32>());
-            let aligned_byte_offset = if raw_off == u32::MAX {
-                slot_offsets[slot as usize]
-            } else {
-                raw_off
-            };
-            let elem_bytes = dxgi_format_element_bytes(fmt);
-            slot_offsets[slot as usize] = aligned_byte_offset
-                .saturating_add(elem_bytes)
-                .next_multiple_of(4);
-            input_elements.push(D3d12ExecInputElement {
-                semantic_name: read_cstring_guest(sem_ptr),
-                semantic_index: sem_idx,
-                dxgi_format: fmt,
-                input_slot: slot,
-                aligned_byte_offset,
-            });
-        }
-    }
+    let input_elements = unsafe {
+        parse_d3d12_input_elements(
+            desc.input_layout.p_input_element_descs,
+            desc.input_layout.num_elements,
+        )
+    };
 
     let rb = &desc.rasterizer_state_bytes;
     let fill_mode_raw = u32::from_le_bytes(rb[0..4].try_into().unwrap());
@@ -6763,36 +6893,8 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
         )
     };
 
-    let mut input_elements = Vec::new();
-    if input_elements_ptr >= 0x10000 && input_num_elements > 0 {
-        let cnt = (input_num_elements as usize).min(32);
-        let eb = input_elements_ptr as usize as *const u8;
-        let mut slot_offsets = [0u32; 16];
-        for i in 0..cnt {
-            let ep = eb.add(i * 32);
-            let sem_ptr = ptr::read_unaligned(ep.cast::<u64>());
-            let sem_idx = ptr::read_unaligned(ep.add(8).cast::<u32>());
-            let fmt = ptr::read_unaligned(ep.add(12).cast::<u32>());
-            let slot = ptr::read_unaligned(ep.add(16).cast::<u32>()).min(15);
-            let raw_off = ptr::read_unaligned(ep.add(20).cast::<u32>());
-            let aligned_byte_offset = if raw_off == u32::MAX {
-                slot_offsets[slot as usize]
-            } else {
-                raw_off
-            };
-            let elem_bytes = dxgi_format_element_bytes(fmt);
-            slot_offsets[slot as usize] = aligned_byte_offset
-                .saturating_add(elem_bytes)
-                .next_multiple_of(4);
-            input_elements.push(D3d12ExecInputElement {
-                semantic_name: read_cstring_guest(sem_ptr),
-                semantic_index: sem_idx,
-                dxgi_format: fmt,
-                input_slot: slot,
-                aligned_byte_offset,
-            });
-        }
-    }
+    let input_elements =
+        unsafe { parse_d3d12_input_elements(input_elements_ptr, input_num_elements) };
 
     let mut st = obj
         .bridge
@@ -7430,7 +7532,15 @@ unsafe fn d3d12_dev_create_committed_resource_core(
     let heap = ptr::read_unaligned(p_heap_props);
     let desc = ptr::read_unaligned(p_desc);
     let backing_len = resource_backing_len(&desc);
-    let cpu_backing = if backing_len > 0 {
+    let has_live_vk = obj
+        .bridge
+        .vk_exec
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some();
+    // DEFAULT heap (kind == 1) resources live in GPU VRAM when Vulkan is active; avoid
+    // eagerly allocating multi-GiB mirror buffers in system RAM unless mapped or in CPU fallback.
+    let cpu_backing = if (heap.kind != 1 || !has_live_vk) && backing_len > 0 {
         Some(Pin::new(vec![0u8; backing_len].into_boxed_slice()))
     } else {
         None
@@ -7439,7 +7549,7 @@ unsafe fn d3d12_dev_create_committed_resource_core(
         if desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
             desc.width
         } else {
-            backing_len as u64
+            compute_resource_total_bytes(&desc)
         }
     } else {
         0
@@ -8301,37 +8411,11 @@ unsafe fn d3d12_dev_get_copyable_footprints_impl(
         return;
     }
     let desc = ptr::read_unaligned(p_resource_desc);
-    let (h, row_pitch, row_bytes, _) = resource_footprint_metrics(&desc);
-    let mip_levels = usize::from(desc.mip_levels).max(1);
-    let bc_block_bytes = bc_block_bytes_for_format(desc.format);
     let mut offset = base_offset;
     let mut total = 0u64;
     for i in 0..num_subresources as usize {
         let sub = first_subresource as usize + i;
-        let mip = sub % mip_levels;
-        let shift = mip.min(16);
-        let mw = ((desc.width as u32) >> shift).max(1);
-        let mh = (h >> shift).max(1);
-        let md = if desc.dimension == 4 {
-            (u32::from(desc.depth_or_array_size).max(1) >> shift).max(1)
-        } else {
-            1
-        };
-        let (fp_w, fp_h, num_rows, r_bytes, r_pitch) =
-            if desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-                (desc.width as u32, 1u32, 1u32, row_bytes, row_pitch)
-            } else if let Some(block_bytes) = bc_block_bytes {
-                let blocks_x = mw.div_ceil(4);
-                let blocks_y = mh.div_ceil(4);
-                let rb = u64::from(blocks_x) * u64::from(block_bytes);
-                let rp = (rb as u32).max(1).next_multiple_of(256);
-                (blocks_x * 4, blocks_y * 4, blocks_y, rb, rp)
-            } else {
-                let bpp = bytes_per_pixel_for_format(desc.format);
-                let rb = u64::from(mw) * u64::from(bpp);
-                let rp = (rb as u32).max(1).next_multiple_of(256);
-                (mw, mh, mh, rb, rp)
-            };
+        let info = compute_subresource_footprint(&desc, sub);
         if !p_layouts.is_null() {
             ptr::write_unaligned(
                 p_layouts.add(i),
@@ -8339,28 +8423,24 @@ unsafe fn d3d12_dev_get_copyable_footprints_impl(
                     offset,
                     footprint: D3d12SubresourceFootprint {
                         format: desc.format,
-                        width: fp_w,
-                        height: fp_h,
-                        depth: md,
-                        row_pitch: r_pitch,
+                        width: info.width,
+                        height: info.height,
+                        depth: info.depth,
+                        row_pitch: info.row_pitch,
                     },
                 },
             );
         }
         if !p_num_rows.is_null() {
-            ptr::write_unaligned(p_num_rows.add(i), num_rows);
+            ptr::write_unaligned(p_num_rows.add(i), info.num_rows);
         }
         if !p_row_size_in_bytes.is_null() {
-            ptr::write_unaligned(p_row_size_in_bytes.add(i), r_bytes);
+            ptr::write_unaligned(p_row_size_in_bytes.add(i), info.row_bytes);
         }
-        let total_rows = u64::from(num_rows) * u64::from(md);
-        let sub_sz = if total_rows <= 1 {
-            r_bytes
-        } else {
-            (total_rows - 1) * u64::from(r_pitch) + r_bytes
-        };
-        total = offset.saturating_sub(base_offset).saturating_add(sub_sz);
-        offset = offset.saturating_add(sub_sz.next_multiple_of(512));
+        total = offset
+            .saturating_sub(base_offset)
+            .saturating_add(info.sub_bytes);
+        offset = offset.saturating_add(info.sub_bytes.next_multiple_of(512));
     }
     if !p_total_bytes.is_null() {
         ptr::write_unaligned(p_total_bytes, total);
@@ -12046,5 +12126,49 @@ mod tests {
             }
         }
         assert_eq!(bridge.leaked_com_object_count(), 0);
+    }
+
+    #[test]
+    fn parse_d3d12_input_elements_preserves_per_instance_classification() {
+        let sem_pos = b"POSITION\0";
+        let sem_inst = b"TEXCOORD\0";
+        #[repr(C)]
+        struct RawInputElement {
+            sem: u64,
+            sem_idx: u32,
+            fmt: u32,
+            slot: u32,
+            aligned_off: u32,
+            slot_class: u32,
+            step_rate: u32,
+        }
+        let raw = [
+            RawInputElement {
+                sem: sem_pos.as_ptr() as usize as u64,
+                sem_idx: 0,
+                fmt: 6,
+                slot: 0,
+                aligned_off: 0,
+                slot_class: 0,
+                step_rate: 0,
+            },
+            RawInputElement {
+                sem: sem_inst.as_ptr() as usize as u64,
+                sem_idx: 2,
+                fmt: 42,
+                slot: 1,
+                aligned_off: 0,
+                slot_class: 1,
+                step_rate: 1,
+            },
+        ];
+        let parsed = unsafe { parse_d3d12_input_elements(raw.as_ptr() as usize as u64, 2) };
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].input_slot_class, 0);
+        assert_eq!(parsed[1].semantic_name, "TEXCOORD");
+        assert_eq!(parsed[1].semantic_index, 2);
+        assert_eq!(parsed[1].input_slot, 1);
+        assert_eq!(parsed[1].input_slot_class, 1);
+        assert_eq!(parsed[1].instance_data_step_rate, 1);
     }
 }
