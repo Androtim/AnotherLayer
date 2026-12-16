@@ -784,44 +784,44 @@ fn build_d3d12_com_idata(img: &mut [u8]) -> BTreeMap<&'static str, u32> {
     iat_slots
 }
 
-fn emit_mov_rcx_u32(a: &mut X64Asm<'_>, v: u32) {
+pub(crate) fn emit_mov_rcx_u32(a: &mut X64Asm<'_>, v: u32) {
     a.emit(&[0xB9]);
     a.emit(&v.to_le_bytes());
 }
 
-fn emit_mov_edx_u32(a: &mut X64Asm<'_>, v: u32) {
+pub(crate) fn emit_mov_edx_u32(a: &mut X64Asm<'_>, v: u32) {
     a.emit(&[0xBA]);
     a.emit(&v.to_le_bytes());
 }
 
-fn emit_mov_r8d_u32(a: &mut X64Asm<'_>, v: u32) {
+pub(crate) fn emit_mov_r8d_u32(a: &mut X64Asm<'_>, v: u32) {
     a.emit(&[0x41, 0xB8]);
     a.emit(&v.to_le_bytes());
 }
 
-fn emit_mov_r9d_u32(a: &mut X64Asm<'_>, v: u32) {
+pub(crate) fn emit_mov_r9d_u32(a: &mut X64Asm<'_>, v: u32) {
     a.emit(&[0x41, 0xB9]);
     a.emit(&v.to_le_bytes());
 }
 
-fn emit_stack_arg_imm32(a: &mut X64Asm<'_>, rsp_off: u8, v: u32) {
+pub(crate) fn emit_stack_arg_imm32(a: &mut X64Asm<'_>, rsp_off: u8, v: u32) {
     a.emit(&[0x48, 0xC7, 0x44, 0x24, rsp_off]);
     a.emit(&v.to_le_bytes());
 }
 
-fn emit_stack_arg_mem(a: &mut X64Asm<'_>, rsp_off: u8, target_rva: u32) {
+pub(crate) fn emit_stack_arg_mem(a: &mut X64Asm<'_>, rsp_off: u8, target_rva: u32) {
     a.emit_rip_disp32(&[0x48, 0x8B, 0x05], target_rva);
     a.emit(&[0x48, 0x89, 0x44, 0x24, rsp_off]);
 }
 
-fn emit_stack_arg_lea(a: &mut X64Asm<'_>, rsp_off: u8, target_rva: u32) {
+pub(crate) fn emit_stack_arg_lea(a: &mut X64Asm<'_>, rsp_off: u8, target_rva: u32) {
     a.emit_rip_disp32(&[0x48, 0x8D, 0x05], target_rva);
     a.emit(&[0x48, 0x89, 0x44, 0x24, rsp_off]);
 }
 
 /// Calls COM interface vtable method `[rcx]->lpVtbl[slot]` (`mov rax, [rcx]; call [rax + slot*8]`).
 /// Caller must have loaded `rcx` with the COM object pointer and set `rdx`, `r8`, `r9`, `[rsp+0x20..]`.
-fn emit_vcall_rcx(a: &mut X64Asm<'_>, slot: usize) {
+pub(crate) fn emit_vcall_rcx(a: &mut X64Asm<'_>, slot: usize) {
     a.emit(&[0x48, 0x8B, 0x01]); // mov rax, [rcx]
     let disp = (slot * 8) as i32;
     if disp == 0 {
@@ -835,23 +835,23 @@ fn emit_vcall_rcx(a: &mut X64Asm<'_>, slot: usize) {
 }
 
 /// Loads `rcx = *(u64*)com_slot_rva`, executes `mov rax, [rcx]; call [rax + slot*8]`.
-fn emit_vcall_from(a: &mut X64Asm<'_>, com_slot_rva: u32, slot: usize) {
+pub(crate) fn emit_vcall_from(a: &mut X64Asm<'_>, com_slot_rva: u32, slot: usize) {
     a.emit_rip_disp32(&[0x48, 0x8B, 0x0D], com_slot_rva); // mov rcx, [com_slot]
     emit_vcall_rcx(a, slot);
 }
 
-fn emit_require_s_ok(a: &mut X64Asm<'_>, fail_code: u32) {
+pub(crate) fn emit_require_s_ok(a: &mut X64Asm<'_>, fail_code: u32) {
     a.emit(&[0x85, 0xC0]); // test eax, eax
     a.jcc_fail(0x85, fail_code); // jnz fail_code
 }
 
-fn emit_require_nonnull(a: &mut X64Asm<'_>, ptr_rva: u32, fail_code: u32) {
+pub(crate) fn emit_require_nonnull(a: &mut X64Asm<'_>, ptr_rva: u32, fail_code: u32) {
     a.emit_rip_disp32(&[0x48, 0x8B, 0x05], ptr_rva);
     a.emit(&[0x48, 0x85, 0xC0]); // test rax, rax
     a.jcc_fail(0x84, fail_code); // jz fail_code
 }
 
-fn emit_release_slot(a: &mut X64Asm<'_>, com_slot_rva: u32) {
+pub(crate) fn emit_release_slot(a: &mut X64Asm<'_>, com_slot_rva: u32) {
     emit_vcall_from(a, com_slot_rva, 2); // IUnknown::Release (slot 2)
 }
 

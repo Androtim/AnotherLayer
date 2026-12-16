@@ -23,6 +23,7 @@ dependencies = [
  "al-core",
  "al-loader",
  "al-rhi",
+ "al-shader",
 ]
 
 [[package]]

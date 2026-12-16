@@ -10,10 +10,11 @@ use al_core::{
     AlError, ErrorKind, FlightRecorder, HleCallDisposition, SubsystemDomain, TelemetryValue,
 };
 use al_hle::{
-    classify_import, resolve_import_symbol_name, resolve_ordinal_symbol, D3D12ComBridge,
-    DynamicModuleRegistry, HleCallArgs, HleCallValue, HleDispatchTable, HleRuntimeConfig,
-    HleRuntimeContext, ImportResolution, SeekOrigin, SimulatedRhiDevice, ThreadingRuntime,
-    VfsHandle, VfsRouter, XAsyncStatus, XSystemDeviceType, XTaskQueueHandle, WAIT_FAILED,
+    classify_import, resolve_import_symbol_name, resolve_ordinal_symbol, AudioInputComBridge,
+    D3D12ComBridge, DynamicModuleRegistry, HleCallArgs, HleCallValue, HleDispatchTable,
+    HleRuntimeConfig, HleRuntimeContext, ImportResolution, SeekOrigin, SimulatedRhiDevice,
+    ThreadingRuntime, VfsHandle, VfsRouter, XAsyncStatus, XSystemDeviceType, XTaskQueueHandle,
+    WAIT_FAILED,
 };
 use al_loader::{
     apply_base_relocations, parse_base_relocations, parse_static_tls, resolve_delay_import,
@@ -39,6 +40,8 @@ pub struct RuntimeBindConfig {
     pub rhi_device: Option<SimulatedRhiDevice>,
     /// Optional explicit Win64 `DXGI` / `D3D12` COM vtable bridge (e.g., bound to a live Vulkan 1.4 device).
     pub d3d12_com_bridge: Option<Arc<D3D12ComBridge>>,
+    /// Optional explicit Win64 `IXAudio2` / `IGameInput` COM vtable bridge.
+    pub audio_input_com_bridge: Option<Arc<AudioInputComBridge>>,
 }
 
 impl Default for RuntimeBindConfig {
@@ -52,6 +55,7 @@ impl Default for RuntimeBindConfig {
                 8 * 1024 * 1024 * 1024,
             )),
             d3d12_com_bridge: None,
+            audio_input_com_bridge: None,
         }
     }
 }
@@ -183,6 +187,7 @@ struct RuntimeEnv {
     hle: Arc<Mutex<HleRuntimeContext>>,
     rhi: Arc<Mutex<Option<SimulatedRhiDevice>>>,
     d3d12_com: Arc<D3D12ComBridge>,
+    audio_input_com: Arc<AudioInputComBridge>,
     recorder: FlightRecorder,
     static_tls: Option<Arc<PerThreadStaticTls>>,
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -266,6 +271,12 @@ impl Pe64Runtime {
     #[must_use]
     pub fn d3d12_com_bridge(&self) -> Arc<D3D12ComBridge> {
         Arc::clone(&self.env.d3d12_com)
+    }
+
+    /// Returns the attached [`AudioInputComBridge`] (`IXAudio2` & `IGameInput`).
+    #[must_use]
+    pub fn audio_input_com_bridge(&self) -> Arc<AudioInputComBridge> {
+        Arc::clone(&self.env.audio_input_com)
     }
 
     /// Number of `.pdata` SEH `RUNTIME_FUNCTION` entries registered for this image.
@@ -664,12 +675,16 @@ pub fn bind_and_prepare_pe64(
     };
 
     let hle = Arc::new(Mutex::new(HleRuntimeContext::new(config.hle_config)?));
-    {
+    let audio_input_com = {
         let mut hle_guard = hle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         d3d12_com.attach_threading(hle_guard.threading_handle());
         hle_guard.attach_d3d12_com_bridge(Arc::clone(&d3d12_com));
+        let audio_input_com = config.audio_input_com_bridge.unwrap_or_else(|| {
+            AudioInputComBridge::new(recorder.clone(), hle_guard.input_handle())
+        });
+        hle_guard.attach_audio_input_com_bridge(Arc::clone(&audio_input_com));
         hle_guard.dynamic_loader.register_guest_image(
             "guest.exe",
             actual_base,
@@ -680,7 +695,8 @@ pub fn bind_and_prepare_pe64(
             u64::from(pe.optional.size_of_image),
             pdata_scan.runtime_functions.clone(),
         );
-    }
+        audio_input_com
+    };
 
     #[cfg(all(windows, target_arch = "x86_64"))]
     let (cmdline_a, cmdline_w) = {
@@ -702,6 +718,7 @@ pub fn bind_and_prepare_pe64(
         hle,
         rhi: Arc::new(Mutex::new(config.rhi_device)),
         d3d12_com,
+        audio_input_com,
         recorder,
         static_tls: per_thread_tls,
         #[cfg(all(windows, target_arch = "x86_64"))]
@@ -1750,40 +1767,22 @@ fn dispatch_iat_call(
             return Ok(fid);
         }
         "XAudio2Create" => {
-            let outcome = HleDispatchTable::dispatch_shared(
-                &env.hle,
-                Some(&env.rhi),
-                dll_name,
-                symbol_name,
-                HleCallArgs::None,
-                &env.recorder,
-            )?;
-            let handle = match outcome.value {
-                HleCallValue::U64(h) => h,
-                _ => 1,
-            };
+            let ptr_val = env.audio_input_com.alloc_xaudio2_com() as usize as u64;
             #[cfg(all(windows, target_arch = "x86_64"))]
             if arg0 >= 0x10000 {
-                win64_abi_mem::write_u64(arg0, handle);
+                win64_abi_mem::write_u64(arg0, ptr_val);
                 return Ok(0); // S_OK
             }
-            return Ok(handle);
+            return Ok(ptr_val);
         }
         "GameInputCreate" => {
-            let _outcome = HleDispatchTable::dispatch_shared(
-                &env.hle,
-                Some(&env.rhi),
-                dll_name,
-                symbol_name,
-                HleCallArgs::None,
-                &env.recorder,
-            )?;
+            let ptr_val = env.audio_input_com.alloc_game_input_com() as usize as u64;
             #[cfg(all(windows, target_arch = "x86_64"))]
             if arg0 >= 0x10000 {
-                win64_abi_mem::write_u64(arg0, 1);
+                win64_abi_mem::write_u64(arg0, ptr_val);
                 return Ok(0); // S_OK
             }
-            return Ok(1);
+            return Ok(ptr_val);
         }
         "GameInputGetCurrentReading" => {
             let outcome = HleDispatchTable::dispatch_shared(

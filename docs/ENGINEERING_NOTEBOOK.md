@@ -50,6 +50,7 @@
 - [Entry #34 — 2026-12-16: Stage 9 (`M8`) — Live Native OS Window & `3`-In-Flight Vulkan Swapchain Presenter (`al-run --demo-window`, `--m8-swapchain-present`) + Reproducible Beta Packager (`xtask package-beta`)](#entry-34--2026-12-16-stage-9-m8--live-native-os-window--3-in-flight-vulkan-swapchain-presenter-al-run---demo-window---m8-swapchain-present--reproducible-beta-packager-xtask-package-beta)
 - [Entry #35 — 2026-12-16: Stage 9 (`M8`) — Production PE64 Loader (`ASLR`/`API-Set`/Delay-Load/`.tls`/`.pdata`), Full Win64 Boot HLE & Live Compiled-PE64 Guest Boot-to-GPU Execution (`al-run --self-test-pe64`)](#entry-35--2026-12-16-stage-9-m8--production-pe64-loader-aslrapi-setdelay-loadtlspdata-full-win64-boot-hle--live-compiled-pe64-guest-boot-to-gpu-execution-al-run---self-test-pe64)
 - [Entry #36 — 2026-12-16: Stage 9 (`M8`) — Live Binary Win64 D3D12 & DXGI COM VTable Bridge to Vulkan 1.4 (`al-run --self-test-d3d12-com`)](#entry-36--2026-12-16-stage-9-m8--live-binary-win64-d3d12--dxgi-com-vtable-bridge-to-vulkan-14-al-run---self-test-d3d12-com)
+- [Entry #37 — 2026-12-16: Stage 9 (`M8`) — DXBC/DXIL Container Parser -> SPIR-V 1.5 + `ALSC v2` Cache & Live `IXAudio2` / `IGameInput` COM VTables (`al-run --self-test-full-com`)](#entry-37--2026-12-16-stage-9-m8--dxbc-dxil-container-parser---spir-v-15--alsc-v2-cache--live-ixaudio2--igameinput-com-vtables-al-run---self-test-full-com)
 - [Specifications, Citations & Credits](#specifications-citations--credits)
 
 ---
@@ -2507,6 +2508,76 @@ Opening **Stage 8 (`M7`: Full Graphics, Audio &amp; Stability Fixes)** means pus
 
 ---
 
+## Entry #37 — 2026-12-16: Stage 9 (`M8`) — DXBC/DXIL Container Parser -> SPIR-V 1.5 + `ALSC v2` Cache & Live `IXAudio2` / `IGameInput` COM VTables (`al-run --self-test-full-com`)
+
+### Why We Built This Next
+Standard Windows x86-64 binaries do not pass hand-written SPIR-V blobs to `CreateGraphicsPipelineState`, nor do they configure audio and controllers through custom emulator callbacks. Compiled D3D12 applications submit binary `DXBC` (Shader Model 4.0/5.0/5.1) or `DXIL` (Shader Model 6.x LLVM bitcode) shader containers inside `D3D12_SHADER_BYTECODE`, call `xaudio2_9.dll!XAudio2Create` to push compressed/PCM waves through COM voice interfaces, and resolve `gameinput.dll` (often imported purely by Ordinal `#1`) to read timestamps and controller state via `IGameInput` and `IGameInputReading` COM vtables. Entry #37 replaces those remaining standalone handles with binary-faithful parsers, translators, and live COM vtable dispatch across graphics, shaders, audio, and controller input in a single unified PE64 guest run.
+
+### 37.1 Pure-Rust DXBC/DXIL Container Parser & SPIR-V 1.5 Lowering (`crates/al-shader/src/dxbc.rs` + `cache.rs`)
+
+- **Strict Container & Chunk Framing:** Parses standard `DXBC` headers (`DXBC` FourCC magic, 16-byte checksum digest, total byte length, chunk count, and bounds-checked chunk offset table), extracting `ISGN` / `OSGN` semantic signatures, `RDEF` resource bindings, `SHEX` / `SHDR` SM4/SM5 bytecode streams, and `DXIL` (`0x4C49_5844`) LLVM bitcode (`0xDEC0_4342`) container headers.
+- **SM5.0 Instruction Decoder -> SSA IR -> Vulkan 1.4 SPIR-V 1.5:** Decodes `dcl_input`, `dcl_input_ps`, `dcl_output`, `dcl_output_siv`, `dcl_constantbuffer`, `dcl_resource`, `dcl_sampler`, `dcl_temps`, `dcl_resource_structured`, `dcl_uav_structured`, `dcl_thread_group`, `mov`, `add`, `mul`, `mad`, `dp3`, `dp4`, `min`, `max`, `rsq`, `sample`, `ld_structured`, `store_structured`, `utof`, and `ret`, lowering vertex, pixel, and compute stages cleanly through `al-shader::ir` -> `emit_spirv` -> `validate_spirv` and integrating byte-keyed SHA-256 + LZ77/CRC32 storage (`ALSC v2`) inside `LocalShaderCache::load_or_compile_bytes`.
+- **Automatic Pipeline Integration:** `d3d12_com.rs::CreateGraphicsPipelineState` automatically inspects `D3D12_SHADER_BYTECODE` for `DXBC` magic, lowers to `Wave32`/`Wave64` SPIR-V 1.5 matching live adapter capabilities, caches the result in `ALSC v2`, and executes the lowered vertex and fragment shaders directly on Vulkan 1.4.
+
+### 37.2 Live Win64 COM VTables for `IXAudio2` & `IGameInput` (`crates/al-hle/src/audio_input_com.rs` + `binder.rs`)
+
+- **Packed XAudio2 Structs & Non-`IUnknown` Voice VTables:** Follows Windows SDK `#pragma pack(push, 1)` binary layouts for `WaveFormatEx` (`18 B`), `XAudio2VoiceDetails` (`16 B`), `XAudio2Buffer` (`44 B`), and `XAudio2VoiceState` (`20 B`), implementing `IXAudio2` (`IUnknown` + `CreateSourceVoice`, `CreateMasteringVoice`, `StartEngine`, `StopEngine`), `IXAudio2MasteringVoice` (`GetVoiceDetails`, `SetVolume`, `GetVolume`, `DestroyVoice`, `GetChannelMask`), and `IXAudio2SourceVoice` (`SubmitSourceBuffer`, `Start`, `Stop`, `GetState`, `SetFrequencyRatio`, `GetFrequencyRatio`, `DestroyVoice`) wired straight into our 48 kHz `AudioMixerEngine` (supporting 16-bit PCM & 32-bit float mono/stereo with linear resampling and zero underruns).
+- **GameInput Ordinal `#1` & COM Reading VTables:** `gameinput.dll` resolves both named `GameInputCreate` and Ordinal `#1` through `binder.rs` to allocate `IGameInput` (`GetCurrentTimestamp`, `GetCurrentReading`) and `IGameInputReading` (`GetInputKind`, `GetSequenceNumber`, `GetTimestamp`, `GetGamepadState`), normalizing buttons, triggers, and thumbsticks from live `InputRuntime` (plus non-clobbering live OS XInput / evdev polling when physical hardware is attached) with atomic `IUnknown` teardown (`0` leaked COM objects).
+
+### 37.3 Unified Full-COM + DXBC Verification (`al-run --self-test-full-com`)
+
+<svg viewBox="0 0 820 190" xmlns="http://www.w3.org/2000/svg" width="100%" style="max-width:820px;margin:10px 0;">
+  <rect x="0" y="0" width="820" height="190" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="410" y="22" text-anchor="middle" font-family="sans-serif" font-size="12.5" font-weight="bold" fill="#0f172a">Entry #37 — Stage 9 (M8): Unified Win64 COM (DXBC-&gt;SPIR-V + XAudio2 + GameInput #1)</text>
+
+  <rect x="16" y="38" width="184" height="86" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+  <text x="108" y="57" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="bold" fill="#1e3a8a">1. Guest PE64 + DXBC</text>
+  <text x="108" y="75" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">ASLR 6-sec (0 W^X)</text>
+  <text x="108" y="90" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">VS+PS DXBC in .rdata</text>
+  <text x="108" y="105" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">Ordinal #1 GameInput</text>
+
+  <path d="M 200 81 L 218 81" stroke="#475569" stroke-width="1.8" fill="none"/>
+  <polygon points="218,76 228,81 218,86" fill="#475569"/>
+
+  <rect x="228" y="38" width="188" height="86" rx="6" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.5"/>
+  <text x="322" y="57" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="bold" fill="#14532d">2. DXBC -&gt; ALSC v2</text>
+  <text x="322" y="75" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">4 DXBC -&gt; SPIR-V 1.5</text>
+  <text x="322" y="90" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">2 Cold Miss -&gt; 2 Warm Hit</text>
+  <text x="322" y="105" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">Wave32 RTX 4060 Ti</text>
+
+  <path d="M 416 81 L 434 81" stroke="#475569" stroke-width="1.8" fill="none"/>
+  <polygon points="434,76 444,81 434,86" fill="#475569"/>
+
+  <rect x="444" y="38" width="184" height="86" rx="6" fill="#fffbeb" stroke="#d97706" stroke-width="1.5"/>
+  <text x="536" y="57" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="bold" fill="#78350f">3. Audio &amp; Input COM</text>
+  <text x="536" y="75" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">XAudio2 48kHz 480 samp</text>
+  <text x="536" y="90" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">rms=0.2611 (0 underrun)</text>
+  <text x="536" y="105" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">GI kind=0x40000 btn=0x5</text>
+
+  <path d="M 628 81 L 646 81" stroke="#475569" stroke-width="1.8" fill="none"/>
+  <polygon points="646,76 656,81 646,86" fill="#475569"/>
+
+  <rect x="656" y="38" width="148" height="86" rx="6" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"/>
+  <text x="730" y="57" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="bold" fill="#4c1d95">4. Zero-Leak Verdict</text>
+  <text x="730" y="75" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">SSIM 0.999908 (789us)</text>
+  <text x="730" y="90" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">D3D12 15/15 (0 leaks)</text>
+  <text x="730" y="105" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">AI 5/5 COM (0 leaks)</text>
+
+  <rect x="16" y="138" width="788" height="36" rx="5" fill="#e2e8f0" stroke="#94a3b8" stroke-width="1"/>
+  <text x="410" y="160" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="bold" fill="#0f172a">Verified Live Hardware Result: exit_code=0 · 20/20 COM Release (0 leaks) · 0 val errs · 0 underruns · rows_lost=0</text>
+</svg>
+
+| Verification Gate | Verified Entry #37 Result (`progress/traces/m8-full-com-dxbc-hardware.json`) |
+| :--- | :--- |
+| **Native PE64 Full COM Execution** | `6`-section ASLR PE64 (`native-win64-x86_64`, `2` relocs, `0` W^X violations, `gameinput.dll` Ordinal `#1` resolved, `exit_code = 0`) |
+| **DXBC Parser & `ALSC v2` Cache** | `4` DXBC containers lowered (`d3d12_com_vs_dxbc` `11 -> 332` SPIR-V words, `d3d12_com_ps_dxbc` `10 -> 355` words): `2` cold misses -> `2` warm CRC32/LZ77 `ALSC v2` cache hits |
+| **Vulkan 1.4 Live GPU Render** | `NVIDIA GeForce RTX 4060 Ti` (`Vk 1.4.357`, `Wave32`, `1280x720`): `1` draw, `2` D3D12 -> `5` Vk barriers, **`SSIM = 0.999908`**, **`789 us`** GPU, `0` validation errors, PNG visually inspected |
+| **XAudio2 & GameInput COM** | `IXAudio2` / Mastering / SourceVoice: `48,000 Hz`, `480` samples played, `rms = (0.2611, 0.2611)`, **`0` underruns**; `IGameInput` Ordinal `#1`: `kind = 0x40000`, `buttons = 0x5`, `RT = 1.00` |
+| **COM Ownership & Zero Leaks** | `D3D12` `15/15` + `AudioInput` `5/5` COM interfaces created &amp; released cleanly (`0` leaked COM objects, `rows_lost = 0`) |
+| **Workspace &amp; Dual-OS Tooling** | `al-shader` (`49`), `al-hle` (`87+2+1`), `al-runtime` (`7+3+1+2+1`), `clippy --all-targets -- -D warnings`, `test --workspace`, and `xtask devlog-check` / `policy` **PASS** |
+
+---
+
 ## Specifications, Citations & Credits
 
 ### Technical Specifications & Legal References
@@ -2520,7 +2591,7 @@ Opening **Stage 8 (`M7`: Full Graphics, Audio &amp; Stability Fixes)** means pus
 - **[7] Microsoft Corporation.** *Microsoft GDK & Win32 Public Developer Documentation* — Xbox Graphics Texture Layout (`XG` / `XGCreateTextureComputer`), Audio Hardware Acceleration (`AcpHal` / `xapu` / `chad`), `XAudio2`, `XInput` (`XInputGetState`, `XInputSetState`, `XInputGetCapabilities`), `GameInput`, and console media lifecycle interfaces.
 - **[8] Advanced Micro Devices (AMD).** *AMD FidelityFX SDK Open-Source Loader Contract* — `ffxCreateContext`, `ffxDestroyContext`, `ffxQuery`, `ffxDispatch`, quality modes, and Halton jitter guidance. `gpuopen.com/manuals/fidelityfx_sdk/`
 - **[9] European Union & French Republic.** *EU Directive 2009/24/EC (Article 6 — Software Interoperability)*; *French Law No. 2004-575 (LCEN Art. 6-III-2)*; and *General Data Protection Regulation (GDPR)*.
-- **[10] AnotherLayer Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #29, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, `progress/devlog/2026-12-16.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, `m6-async-endurance-hardware.json`, `m6-async-shader-pool-hardware.json`, `m6-hdr-drs-hardware.json`, `m6-wave-ballot-hardware.json`, `m6-csm-indirect-hardware.json`, `m6-gpu-cull-hiz-hardware.json`, `m6-tiled-ssao-hardware.json`, `m6-skinning-particles-hardware.json`, `m6-taa-ibl-hardware.json`, `m7-volumetric-ssr-hardware.json`, `m7-rt-hybrid-hardware.json`, `m7-meshlet-lod-hardware.json`, `m7-full-stack-hardware.json`, `m8-upscaler-hardware.json`, `m8-swapchain-present-hardware.json`, `m8-pe64-boot-hardware.json`, and `m8-d3d12-com-hardware.json` through Entry #36).
+- **[10] AnotherLayer Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #29, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, `progress/devlog/2026-12-16.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, `m6-async-endurance-hardware.json`, `m6-async-shader-pool-hardware.json`, `m6-hdr-drs-hardware.json`, `m6-wave-ballot-hardware.json`, `m6-csm-indirect-hardware.json`, `m6-gpu-cull-hiz-hardware.json`, `m6-tiled-ssao-hardware.json`, `m6-skinning-particles-hardware.json`, `m6-taa-ibl-hardware.json`, `m7-volumetric-ssr-hardware.json`, `m7-rt-hybrid-hardware.json`, `m7-meshlet-lod-hardware.json`, `m7-full-stack-hardware.json`, `m8-upscaler-hardware.json`, `m8-swapchain-present-hardware.json`, `m8-pe64-boot-hardware.json`, and `m8-d3d12-com-hardware.json`, `m8-full-com-dxbc-hardware.json`, and `m5-soak-nero-rtx3070.json` through Entry #37).
 
 ### Credits & Acknowledgments
 
@@ -2528,5 +2599,6 @@ Opening **Stage 8 (`M7`: Full Graphics, Audio &amp; Stability Fixes)** means pus
 - **[@arthurvanl](https://github.com/arthurvanl) (Arthur)** — Linux Wayland + Mesa RADV (`AMD Radeon RX 6600`, Vulkan `1.4.363`) hardware verification (`4K RT ON SSIM = 1.000000`, `30`-min soak `6/6` recoveries), `spirv-val` audit ([#7](https://github.com/Androtim/AnotherLayer/issues/7)), and PRs `#8–#14` &amp; `#16–#18` (optional non-Windows D3D12 probes, `OpGroupNonUniformQuadBroadcast`/`QuadSwap` fix, `xg_layout` `BC5`/`BC7`/`3D` mip tests, `--wsi-probe` rapid-resize test, RDNA2 math opcode fixes, Wave64 subgroup size range reporting, `--m4-valu-parity`, and `v_cvt_pkrtz_f16_f32` / `--m4-pkrtz-parity`).
 - **[@Duty188](https://github.com/Duty188)** — Nobara Linux 44 (`NVIDIA RTX 4070`, Vulkan) hardware verification (`30`-min soak `6/6` recoveries, `+0.0000 MiB/min` Healthy), PR `#19` (adaptive live-budget external surge scaling), and diagnosing the parallel `al-rhi --lib` Vulkan test race.
 - **@chemoc** — CachyOS Linux (`NVIDIA GeForce RTX 3060 12 GB`, driver `620.85.02`, Vulkan `1.4.357`) `30`-minute endurance soak verification (`6/6` recoveries, peak `8,106.31 MiB`, `100` evictions, `steady_ols=+0.0000 MiB/min`, `watchdog=Healthy`, `rows_lost=0`) and Linux `M2` GPU bring-up (`al-gpu-probe`) D3D12 fallback fix.
+- **NERO** — Windows 11 Pro 25H2 (`AMD Ryzen 5 3600` + `NVIDIA GeForce RTX 3070 8 GB`, driver `621.47`, Vulkan `1.4.357`, D3D12 `SM 6.7` / `DXR Tier 3`) full verification: `--compat-report` (`READY`), `--demo-window` `600` frames (`60.00 FPS`, `1% Low 56.41`, `1.89%` jitter), and `30`-minute soak PASS (`1,800.00s`, `6/6` recoveries, `+0.0000 MiB/min` Healthy, `0` OOM, `rows_lost=0`).
 - **Traktool** — Independent Compatibility Researcher (hardware/memory forensics on PCIe WC readback cliffs & descriptor pinning, plus `OrviaKnowledge` benchmark schema discussions).
 - **Contributors & Hardware Testers** — Permanently recorded in [`CREDITS.md`](../CREDITS.md).

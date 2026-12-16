@@ -25,6 +25,14 @@
 
   const RTX4060TI_RUNS = [
     {
+      id: "m8_full_com_dxbc",
+      label: "M8 Full COM + DXBC Shader Bridge (D3D12 + XAudio2 + GameInput #1)",
+      quickLabel: "M8 Full COM+DXBC",
+      quick: true,
+      stage: "Stage 9 (M8)",
+      path: "traces/m8-full-com-dxbc-hardware.json",
+    },
+    {
       id: "m8_d3d12_com",
       label: "M8 Live Guest D3D12 & DXGI COM VTable Bridge -> Vulkan 1.4",
       quickLabel: "M8 D3D12 COM",
@@ -1014,7 +1022,15 @@
     statsWrap.innerHTML = "";
 
     let stats = [];
-    if (run.id === "m8_d3d12_com" && data.m8_d3d12_com) {
+    if (run.id === "m8_full_com_dxbc" && data.m8_full_com_dxbc) {
+      const f = data.m8_full_com_dxbc;
+      stats = [
+        ["DXBC->SPIR-V + ALSC v2", `${f.dxbc_shaders_lowered} lowered · ${f.dxbc_cache_misses} miss / ${f.dxbc_cache_hits} ALSC hits · 0 W^X`, "is-emerald"],
+        ["D3D12 + AudioInput COM", `exit=${f.exit_code} · D3D12 ${f.d3d12_total_com_created}/${f.d3d12_total_com_released} · AI ${f.audio_input_total_com_created}/${f.audio_input_total_com_released} (0 leaks)`, "is-blue"],
+        ["RTX 4060 Ti Vulkan 1.4", `${f.width}x${f.height} ${f.shader_wave_mode} SSIM ${f.gpu_ssim.toFixed(6)} · ${(f.gpu_time_us / 1000).toFixed(3)} ms · ${f.validation_errors} err`, "is-amber"],
+        ["XAudio2 & GameInput #1", `${f.audio_sample_rate_hz / 1000} kHz (${f.audio_samples_played} samp, 0 underruns) · GI ord#1 buttons=0x${f.gameinput_buttons.toString(16)}`, "is-violet"],
+      ];
+    } else if (run.id === "m8_d3d12_com" && data.m8_d3d12_com) {
       const c = data.m8_d3d12_com;
       stats = [
         ["Win64 D3D12 COM Bridge", `exit=${c.exit_code} · ${c.total_com_created} created / ${c.total_com_released} released · ${c.live_com_objects} leaked`, "is-emerald"],
@@ -1233,6 +1249,31 @@
   }
 
   function buildRtx4060TiBreakdown(run, data) {
+    if (run.id === "m8_full_com_dxbc" && data.m8_full_com_dxbc) {
+      const f = data.m8_full_com_dxbc;
+      const totalCom = f.d3d12_total_com_created + f.audio_input_total_com_created;
+      const relCom = f.d3d12_total_com_released + f.audio_input_total_com_released;
+      const liveCom = f.d3d12_live_com_objects + f.audio_input_live_com_objects;
+      return {
+        title: "Stage 9 (M8 Block AD): Unified Win64 COM + DXBC->SPIR-V 1.5 + XAudio2 + GameInput",
+        subtitle: `${f.gpu_device_name} · Vulkan ${f.vk_api_version} (${f.shader_wave_mode}) · ${f.guest_abi} · ${totalCom}/${relCom} COM objs (${liveCom} leaked)`,
+        bars: [
+          { label: "DXBC SM5.0 Parser -> SPIR-V 1.5 + ALSC v2", pct: 100, valueText: `${f.dxbc_shaders_lowered} DXBC lowered (${f.dxbc_cache_misses} miss -> ${f.dxbc_cache_hits} ALSC v2 hits) · exit=${f.exit_code} · ${f.wx_violations} W^X`, tone: "var(--chart-workload)" },
+          { label: "RTX 4060 Ti Vulkan 1.4 3D Render", pct: f.gpu_ssim * 100, valueText: `${f.width}x${f.height} SSIM ${f.gpu_ssim.toFixed(6)} · ${(f.gpu_time_us / 1000).toFixed(3)} ms · ${f.draws_executed} draw · ${f.barriers_translated} barriers · ${f.validation_errors} errs`, tone: "var(--chart-used)" },
+          { label: "IXAudio2 48 kHz Mixer COM VTable Bridge", pct: 100, valueText: `${f.audio_sample_rate_hz} Hz · ${f.audio_samples_played} samples played · ${f.audio_underruns} underruns · rms=(${f.audio_rms_left.toFixed(4)}, ${f.audio_rms_right.toFixed(4)})`, tone: "var(--chart-clamp)" },
+          { label: "IGameInput Ordinal #1 & Zero-Leak Teardown", pct: 100, valueText: `ord#1=${f.gameinput_ordinal_1_resolved} kind=0x${f.gameinput_kind.toString(16)} btn=0x${f.gameinput_buttons.toString(16)} · ${liveCom} leaked COM · ${data.rows_lost || 0} rows_lost`, tone: "var(--chart-ext)" },
+        ],
+        footer: `PE64 ASLR base ${f.actual_base} (${f.relocs_applied} relocs) · FNV1a=${f.framebuffer_fnv1a_hex}`,
+        readout: [
+          ["DXBC->SPIR-V", `${f.dxbc_shaders_lowered} lowered (${f.dxbc_cache_hits} ALSC hits)`, "pill-pass"],
+          ["COM Refcount Leaks", `${liveCom} (${totalCom}/${relCom})`, "pill-pass"],
+          ["Live GPU Parity", `SSIM ${f.gpu_ssim.toFixed(6)} (${f.gpu_time_us} us)`, "pill-pass"],
+          ["XAudio2 48 kHz", `${f.audio_samples_played} samp (${f.audio_underruns} underrun)`, "pill-pass"],
+          ["GameInput #1", `buttons=0x${f.gameinput_buttons.toString(16)} RT=${f.gameinput_right_trigger.toFixed(2)}`, "pill-pass"],
+          ["Telemetry Integrity", `${data.rows_lost || 0} rows_lost · ${f.wx_violations} W^X`, "pill-pass"],
+        ],
+      };
+    }
     if (run.id === "m8_d3d12_com" && data.m8_d3d12_com) {
       const c = data.m8_d3d12_com;
       return {
@@ -3014,6 +3055,7 @@
       : (STATE.flightM1?.hle || flight.hle || {});
     const checksums = flight.hle?.visual_hash_checksums || [];
 
+    const m8FullComDxbc = flight.m8_full_com_dxbc || null;
     const m8D3d12Com = flight.m8_d3d12_com || null;
     const m8Pe64Boot = flight.m8_pe64_boot || null;
     const m8Swapchain = flight.m8_swapchain_present || null;
@@ -3036,7 +3078,9 @@
     const m44k = flight.m4_4k_parity || null;
     const m3s = flight.m3_streaming || null;
 
-    const loaderSummary = m8D3d12Com
+    const loaderSummary = m8FullComDxbc
+      ? `Executed ASLR-relocated Win64 PE64 machine code (${m8FullComDxbc.relocs_applied} relocs, ${m8FullComDxbc.wx_violations} W^X, gameinput.dll Ordinal #1 resolved) lowering ${m8FullComDxbc.dxbc_shaders_lowered} DXBC shaders (${m8FullComDxbc.dxbc_cache_hits} ALSC v2 hits), driving ${m8FullComDxbc.d3d12_total_com_created} D3D12 COM + ${m8FullComDxbc.audio_input_total_com_created} XAudio2/GameInput COM objects through real lpVtbl pointers with 0 leaks (exit=${m8FullComDxbc.exit_code}).`
+      : m8D3d12Com
       ? `Executed ASLR-relocated Win64 PE64 machine code (${m8D3d12Com.relocs_applied} relocs, ${m8D3d12Com.total_bound_imports} IAT imports, ${m8D3d12Com.wx_violations} W^X violations) calling ${m8D3d12Com.total_com_created} DXGI/D3D12 COM objects through real lpVtbl pointers and cleanly releasing all ${m8D3d12Com.total_com_released} (${m8D3d12Com.live_com_objects} leaked, exit=${m8D3d12Com.exit_code}).`
       : m8Pe64Boot
       ? `Mapped ${m8Pe64Boot.section_count} PE64 sections at ASLR base ${m8Pe64Boot.actual_base}, applied ${m8Pe64Boot.relocs_applied} relocs, ran ${m8Pe64Boot.tls_callbacks_executed} .tls callback + EntryPoint (exit=${m8Pe64Boot.exit_code}), and lazily patched .didat delay imports with ${m8Pe64Boot.wx_violations} W^X violations.`
@@ -3066,7 +3110,9 @@
       ? `Tested live with ${formatPlainBytesGbMb(mem.vram_budget_bytes)} video memory, ${m3s.async_upload_ops} async uploads, and ${m3s.reuse_pool_evictions} automatic pool evictions.`
       : `Using ${formatPlainBytesGbMb(mem.vram_usage_bytes)} of ${formatPlainBytesGbMb(mem.vram_budget_bytes || 7529824256)} video memory with ${formatPlainBytesGbMb(mem.vram_headroom_bytes || 0)} free headroom.`;
 
-    const gfxBadge = m8D3d12Com
+    const gfxBadge = m8FullComDxbc
+      ? `M8 Full COM+DXBC · SSIM ${m8FullComDxbc.gpu_ssim.toFixed(6)}`
+      : m8D3d12Com
       ? `M8 D3D12 COM · SSIM ${m8D3d12Com.gpu_ssim.toFixed(6)}`
       : m8Pe64Boot
       ? `M8 PE64 · SSIM ${m8Pe64Boot.gpu_ssim.toFixed(6)}`
@@ -3104,7 +3150,9 @@
       ? "Pixel-Verified"
       : "Verified";
 
-    const gfxSummary = m8D3d12Com
+    const gfxSummary = m8FullComDxbc
+      ? `Unified Win64 COM bridge parsed real DXBC VS/PS bytecode into SPIR-V 1.5 (ALSC v2 miss=${m8FullComDxbc.dxbc_cache_misses}, hit=${m8FullComDxbc.dxbc_cache_hits}) on ${m8FullComDxbc.gpu_device_name} Vulkan ${m8FullComDxbc.vk_api_version} (${m8FullComDxbc.shader_wave_mode}) ${m8FullComDxbc.width}x${m8FullComDxbc.height} at SSIM ${m8FullComDxbc.gpu_ssim.toFixed(6)} (${m8FullComDxbc.gpu_time_us} us GPU, ${m8FullComDxbc.validation_errors} errors) alongside 48 kHz XAudio2 (${m8FullComDxbc.audio_samples_played} samples, 0 underruns) & GameInput #1 polling.`
+      : m8D3d12Com
       ? `Live Win64 D3D12 & DXGI COM vtable bridge translated ${m8D3d12Com.command_lists_executed} guest command list (${m8D3d12Com.draws_executed} draw, ${m8D3d12Com.barriers_translated} D3D12 barriers, ${m8D3d12Com.resize_count} SwapChain resize, ${m8D3d12Com.fence_signals} fence signal) straight to ${m8D3d12Com.gpu_device_name} Vulkan ${m8D3d12Com.vk_api_version} (${m8D3d12Com.shader_wave_mode}) ${m8D3d12Com.width}x${m8D3d12Com.height} at SSIM ${m8D3d12Com.gpu_ssim.toFixed(6)} (${m8D3d12Com.render_time_ms.toFixed(3)} ms, ${m8D3d12Com.validation_errors} errors).`
       : m8Pe64Boot
       ? `Native PE64 guest boot executed Win64 HLE + D3D12 + XAudio2 + GameInput thunks cleanly (` +

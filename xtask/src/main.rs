@@ -1402,6 +1402,24 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
         );
     }
 
+    if let Some(val) = load_json(
+        root,
+        "progress/traces/m8-full-com-dxbc-hardware.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_live_hardware_trace(
+            &val,
+            "progress/traces/m8-full-com-dxbc-hardware.json",
+            &mut violations,
+        );
+        validate_m8_full_com_dxbc_trace(
+            &val,
+            "progress/traces/m8-full-com-dxbc-hardware.json",
+            &mut violations,
+        );
+    }
+
     if violations.is_empty() {
         Ok(checked)
     } else {
@@ -3309,6 +3327,51 @@ fn validate_m8_d3d12_com_trace(val: &JsonVal, path: &str, violations: &mut Vec<V
             rule: "devlog-schema",
             detail: "M8 D3D12 COM requires `gpu_ssim >= 0.995`".to_owned(),
         });
+    }
+}
+
+fn validate_m8_full_com_dxbc_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
+    let Some(obj) = val.as_obj() else {
+        return;
+    };
+    let Some(fc) = obj.get("m8_full_com_dxbc").and_then(JsonVal::as_obj) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M8 Full COM + DXBC trace missing `m8_full_com_dxbc` object".to_owned(),
+        });
+        return;
+    };
+    for key in [
+        "exit_code",
+        "d3d12_live_com_objects",
+        "audio_input_live_com_objects",
+        "validation_errors",
+        "wx_violations",
+        "audio_underruns",
+    ] {
+        if !matches!(fc.get(key), Some(JsonVal::Num(n)) if *n == 0.0) {
+            violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M8 Full COM + DXBC requires `{key} == 0`"),
+            });
+        }
+    }
+    for (key, min_val) in [
+        ("dxbc_shaders_lowered", 4.0),
+        ("dxbc_cache_hits", 2.0),
+        ("draws_executed", 1.0),
+        ("gpu_ssim", 0.995),
+        ("audio_samples_played", 480.0),
+    ] {
+        if !matches!(fc.get(key), Some(JsonVal::Num(n)) if *n >= min_val) {
+            violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M8 Full COM + DXBC requires `{key} >= {min_val}`"),
+            });
+        }
     }
 }
 

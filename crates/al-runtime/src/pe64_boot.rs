@@ -473,7 +473,7 @@ pub fn build_realistic_boot_pe64() -> Vec<u8> {
     img
 }
 
-enum SymRef {
+pub(crate) enum SymRef {
     Name(&'static str),
     Ordinal(&'static str, u16),
 }

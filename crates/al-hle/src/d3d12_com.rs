@@ -18,6 +18,7 @@ use al_rhi::{
     GuestImageRole, GuestPipelineDesc, GuestPipelineId, GuestPipelineKind, GuestResourceState,
     GuestResourceTarget, MemoryBudgetSnapshot, RhiCapabilities, Vertex3d, VulkanDevice,
 };
+use al_shader::{compile_dxbc_to_spirv, LocalShaderCache, WaveTarget, DXBC_MAGIC};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -666,6 +667,9 @@ pub struct D3D12ComStats {
     pub present_count: u64,
     pub resize_count: u64,
     pub fence_signals: u64,
+    pub dxbc_shaders_lowered: u64,
+    pub dxbc_cache_hits: u64,
+    pub dxbc_cache_misses: u64,
 }
 
 struct BridgeState {
@@ -694,6 +698,9 @@ struct BridgeState {
     present_count: u64,
     resize_count: u64,
     fence_signals: u64,
+    dxbc_shaders_lowered: u64,
+    dxbc_cache_hits: u64,
+    dxbc_cache_misses: u64,
 }
 
 /// Serialized wrapper around [`VulkanDevice`] ensuring strict single-thread queue/pool access.
@@ -710,6 +717,7 @@ pub struct D3D12ComBridge {
     caps: RhiCapabilities,
     vk_dev: Mutex<Option<SendVulkanDevice>>,
     threading: Mutex<Option<Arc<ThreadingRuntime>>>,
+    shader_cache: Mutex<Option<Arc<LocalShaderCache>>>,
     recorder: FlightRecorder,
     live_com_objects: AtomicU64,
     total_com_created: AtomicU64,
@@ -751,6 +759,7 @@ impl D3D12ComBridge {
             caps,
             vk_dev: Mutex::new(vk_dev.map(SendVulkanDevice)),
             threading: Mutex::new(threading),
+            shader_cache: Mutex::new(None),
             recorder,
             live_com_objects: AtomicU64::new(0),
             total_com_created: AtomicU64::new(0),
@@ -781,6 +790,9 @@ impl D3D12ComBridge {
                 present_count: 0,
                 resize_count: 0,
                 fence_signals: 0,
+                dxbc_shaders_lowered: 0,
+                dxbc_cache_hits: 0,
+                dxbc_cache_misses: 0,
             }),
         }))
     }
@@ -806,6 +818,30 @@ impl D3D12ComBridge {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = Some(thr);
+    }
+
+    /// Attaches a [`LocalShaderCache`] (`ALSC v2`) for automatic DXBC -> SPIR-V caching.
+    pub fn attach_shader_cache(&self, cache: Arc<LocalShaderCache>) {
+        let mut guard = self
+            .shader_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(cache);
+    }
+
+    /// Active subgroup lowering target matching the attached adapter capabilities.
+    #[must_use]
+    pub fn wave_target(&self) -> WaveTarget {
+        let is_wave64 = self
+            .caps
+            .vulkan
+            .as_ref()
+            .is_some_and(al_rhi::VulkanCapabilities::supports_wave64);
+        if is_wave64 {
+            WaveTarget::Wave64
+        } else {
+            WaveTarget::Wave32
+        }
     }
 
     /// Creates a real `IDXGIFactory4` COM interface pointer for guest code.
@@ -884,6 +920,9 @@ impl D3D12ComBridge {
             present_count: st.present_count,
             resize_count: st.resize_count,
             fence_signals: st.fence_signals,
+            dxbc_shaders_lowered: st.dxbc_shaders_lowered,
+            dxbc_cache_hits: st.dxbc_cache_hits,
+            dxbc_cache_misses: st.dxbc_cache_misses,
         }
     }
 
@@ -1564,8 +1603,79 @@ fn decode_guest_indices(bytes: &[u8], format: u32) -> Vec<u16> {
     }
 }
 
-fn read_spirv_if_valid(ptr_addr: u64, byte_len: u64) -> Option<Vec<u32>> {
-    if ptr_addr < 0x10000 || byte_len < 20 || (byte_len % 4) != 0 || byte_len > 4 * 1024 * 1024 {
+fn decode_shader_bytecode_or_dxbc(
+    bridge: &D3D12ComBridge,
+    stage_label: &str,
+    ptr_addr: u64,
+    byte_len: u64,
+) -> Option<Vec<u32>> {
+    if ptr_addr < 0x10000 || !(4..=4 * 1024 * 1024).contains(&byte_len) {
+        return None;
+    }
+    let first_bytes = unsafe { ptr::read_unaligned(ptr_addr as usize as *const [u8; 4]) };
+    if first_bytes == DXBC_MAGIC {
+        let raw = unsafe {
+            std::slice::from_raw_parts(ptr_addr as usize as *const u8, byte_len as usize)
+        };
+        let cache = bridge
+            .shader_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let luid = bridge.caps.adapter_luid;
+        let vendor = u32::from_le_bytes([luid[0], luid[1], luid[2], luid[3]]);
+        let dev_id = u32::from_le_bytes([luid[4], luid[5], luid[6], luid[7]]);
+        let drv = bridge.caps.vulkan.as_ref().map_or(1, |v| {
+            (u32::from(v.api_version_major) << 16) | u32::from(v.api_version_minor)
+        });
+        let wave_target = bridge.wave_target();
+        return match compile_dxbc_to_spirv(
+            raw,
+            stage_label,
+            wave_target,
+            cache.as_deref(),
+            (vendor, dev_id, drv),
+            Some(&bridge.recorder),
+        ) {
+            Ok((compiled, maybe_artifact)) => {
+                let mut st = bridge
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                st.dxbc_shaders_lowered += 1;
+                if let Some(art) = maybe_artifact {
+                    if art.cache_hit {
+                        st.dxbc_cache_hits += 1;
+                    } else {
+                        st.dxbc_cache_misses += 1;
+                    }
+                }
+                bridge.recorder.emit_event(
+                    SubsystemDomain::Rhi,
+                    "hle.d3d12_pso_dxbc_lowered",
+                    None,
+                    format!(
+                        "{stage_label}: lowered DXBC -> {} SPIR-V words",
+                        compiled.spirv.words.len()
+                    ),
+                    BTreeMap::new(),
+                );
+                Some(compiled.spirv.words)
+            }
+            Err(err) => {
+                bridge.recorder.emit_event(
+                    SubsystemDomain::Rhi,
+                    "hle.d3d12_pso_dxbc_error",
+                    None,
+                    format!("{stage_label}: DXBC lower error: {err}"),
+                    BTreeMap::new(),
+                );
+                None
+            }
+        };
+    }
+
+    if byte_len < 20 || (byte_len % 4) != 0 {
         return None;
     }
     let word_count = (byte_len / 4) as usize;
@@ -2520,8 +2630,18 @@ unsafe fn d3d12_dev_create_graphics_pso_impl(
     } else {
         0
     };
-    let vs_spirv = read_spirv_if_valid(desc.vs.p_shader_bytecode, desc.vs.bytecode_length);
-    let ps_spirv = read_spirv_if_valid(desc.ps.p_shader_bytecode, desc.ps.bytecode_length);
+    let vs_spirv = decode_shader_bytecode_or_dxbc(
+        &obj.bridge,
+        "d3d12_com_vs_dxbc",
+        desc.vs.p_shader_bytecode,
+        desc.vs.bytecode_length,
+    );
+    let ps_spirv = decode_shader_bytecode_or_dxbc(
+        &obj.bridge,
+        "d3d12_com_ps_dxbc",
+        desc.ps.p_shader_bytecode,
+        desc.ps.bytecode_length,
+    );
     let mut st = obj
         .bridge
         .state
@@ -4890,5 +5010,97 @@ mod tests {
         assert_eq!(st.resize_count, 1);
         assert_eq!(st.fence_signals, 1);
         assert_eq!(rec.snapshot(64).rows_lost, 0);
+    }
+
+    #[test]
+    fn create_graphics_pso_lowers_real_dxbc_containers_and_hits_alsc_v2_cache() {
+        use al_core::{HostCpuFeatures, ProvenanceMetadata, RunKind};
+        use al_shader::{build_m8_3d_pixel_dxbc, build_m8_3d_vertex_dxbc};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        #[cfg(target_arch = "x86_64")]
+        type AbiFnPso = unsafe extern "win64" fn(
+            *mut GuestComObject,
+            *const D3d12GraphicsPipelineStateDesc,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiFnPso = unsafe extern "system" fn(
+            *mut GuestComObject,
+            *const D3d12GraphicsPipelineStateDesc,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let cache_dir = std::env::temp_dir().join(format!("al_d3d12_dxbc_cache_{uniq}"));
+        let cache = Arc::new(LocalShaderCache::new(&cache_dir).expect("open ALSC v2"));
+
+        let rec = FlightRecorder::new(ProvenanceMetadata::new(
+            "d3d12-dxbc-cache-test",
+            "AnotherLayer",
+            "test",
+            HostCpuFeatures::default(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+        let sim = SimulatedRhiDevice::vulkan_baseline(
+            "AnotherLayer Simulated Adapter",
+            8 * 1024 * 1024 * 1024,
+        );
+        let bridge = D3D12ComBridge::new(
+            sim.capabilities().clone(),
+            sim.query_memory_budget().unwrap(),
+            None,
+            None,
+            rec.clone(),
+        )
+        .expect("bridge");
+        bridge.attach_shader_cache(Arc::clone(&cache));
+
+        let vs_dxbc = build_m8_3d_vertex_dxbc();
+        let ps_dxbc = build_m8_3d_pixel_dxbc();
+
+        unsafe {
+            let dev = bridge.create_d3d12_device();
+            let mut desc: D3d12GraphicsPipelineStateDesc = std::mem::zeroed();
+            desc.vs = D3d12ShaderBytecode {
+                p_shader_bytecode: vs_dxbc.as_ptr() as usize as u64,
+                bytecode_length: vs_dxbc.len() as u64,
+            };
+            desc.ps = D3d12ShaderBytecode {
+                p_shader_bytecode: ps_dxbc.as_ptr() as usize as u64,
+                bytecode_length: ps_dxbc.len() as u64,
+            };
+            desc.num_render_targets = 1;
+            desc.rtv_formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+            desc.sample_desc = DxgiSampleDesc {
+                count: 1,
+                quality: 0,
+            };
+
+            let f_pso: AbiFnPso = vslot(dev, 10);
+            let mut pso1: *mut GuestComObject = ptr::null_mut();
+            let mut pso2: *mut GuestComObject = ptr::null_mut();
+            assert_eq!(f_pso(dev, &desc, ptr::null(), &mut pso1), S_OK);
+            assert_eq!(f_pso(dev, &desc, ptr::null(), &mut pso2), S_OK);
+
+            let f_rel: AbiFnAddRef = vslot(dev, 2);
+            f_rel(pso2);
+            f_rel(pso1);
+            f_rel(dev);
+        }
+
+        let st = bridge.stats();
+        assert_eq!(st.live_com_objects, 0);
+        assert_eq!(st.dxbc_shaders_lowered, 4);
+        assert_eq!(st.dxbc_cache_misses, 2);
+        assert_eq!(st.dxbc_cache_hits, 2);
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
     }
 }

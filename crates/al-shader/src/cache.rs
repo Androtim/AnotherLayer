@@ -52,6 +52,19 @@ pub struct ShaderCacheKeyInput<'a> {
     pub driver_version: u32,
 }
 
+/// Inputs hashed to form a deterministic, driver- and source-byte-scoped shader cache key
+/// for non-RDNA2 shader payloads (such as DXBC containers).
+#[derive(Debug, Clone)]
+pub struct ShaderCacheBytesKeyInput<'a> {
+    pub source_tag: &'a str,
+    pub source_bytes: &'a [u8],
+    pub wave_target: WaveTarget,
+    pub compiler_version: &'a str,
+    pub device_vendor_id: u32,
+    pub device_id: u32,
+    pub driver_version: u32,
+}
+
 /// Cumulative counters tracked by [`LocalShaderCache`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ShaderCacheStats {
@@ -169,6 +182,31 @@ impl LocalShaderCache {
         (digest, hex)
     }
 
+    /// Computes the deterministic SHA-256 key digest and lowercase hex string for a raw
+    /// source-byte payload (such as a DXBC/DXIL shader container).
+    #[must_use]
+    pub fn compute_bytes_key(input: &ShaderCacheBytesKeyInput<'_>) -> ([u8; 32], String) {
+        let mut buf = Vec::with_capacity(64 + input.source_tag.len() + input.source_bytes.len());
+        buf.extend_from_slice(b"ALSC-BYTES-V1");
+        buf.extend_from_slice(&(input.source_tag.len() as u32).to_le_bytes());
+        buf.extend_from_slice(input.source_tag.as_bytes());
+        buf.extend_from_slice(&(input.source_bytes.len() as u32).to_le_bytes());
+        buf.extend_from_slice(input.source_bytes);
+        buf.push(match input.wave_target {
+            WaveTarget::Wave32 => 32,
+            WaveTarget::Wave64 => 64,
+        });
+        buf.extend_from_slice(&(input.compiler_version.len() as u32).to_le_bytes());
+        buf.extend_from_slice(input.compiler_version.as_bytes());
+        buf.extend_from_slice(&input.device_vendor_id.to_le_bytes());
+        buf.extend_from_slice(&input.device_id.to_le_bytes());
+        buf.extend_from_slice(&input.driver_version.to_le_bytes());
+
+        let digest = sha256(&buf);
+        let hex = sha256_hex(&buf);
+        (digest, hex)
+    }
+
     /// Returns the filesystem path for a cache entry key.
     #[must_use]
     pub fn entry_path(&self, key_hex: &str) -> PathBuf {
@@ -185,6 +223,64 @@ impl LocalShaderCache {
         recorder: Option<&FlightRecorder>,
     ) -> Result<CachedShaderArtifact, AlError> {
         let (key_digest, key_hex) = Self::compute_key(key_input);
+        self.load_or_compile_with(shader_name, key_digest, key_hex, recorder, || {
+            let compiled = if key_input.stage_inputs.is_empty() {
+                compile_rdna2_to_spirv(
+                    shader_name,
+                    key_input.stage,
+                    key_input.workgroup_size,
+                    key_input.bindings.to_vec(),
+                    key_input.rdna2_words,
+                    key_input.wave_target,
+                    recorder,
+                )?
+            } else {
+                compile_rdna2_to_spirv_with_inputs(
+                    shader_name,
+                    key_input.stage,
+                    key_input.workgroup_size,
+                    key_input.bindings.to_vec(),
+                    key_input.stage_inputs,
+                    key_input.rdna2_words,
+                    key_input.wave_target,
+                    recorder,
+                )?
+            };
+            Ok((
+                compiled.rdna2_instruction_count,
+                compiled.spirv.words,
+                compiled.spirv.validation,
+            ))
+        })
+    }
+
+    /// Looks up or compiles any custom-keyed shader payload (e.g., DXBC -> SPIR-V 1.5)
+    /// inside the same `ALSC v2` LZ77 + CRC32 + SHA-256 atomic disk cache.
+    pub fn load_or_compile_bytes<F>(
+        &self,
+        shader_name: &str,
+        key_input: &ShaderCacheBytesKeyInput<'_>,
+        recorder: Option<&FlightRecorder>,
+        compile_fn: F,
+    ) -> Result<CachedShaderArtifact, AlError>
+    where
+        F: FnOnce() -> Result<(usize, Vec<u32>, SpirvValidationReport), AlError>,
+    {
+        let (key_digest, key_hex) = Self::compute_bytes_key(key_input);
+        self.load_or_compile_with(shader_name, key_digest, key_hex, recorder, compile_fn)
+    }
+
+    fn load_or_compile_with<F>(
+        &self,
+        shader_name: &str,
+        key_digest: [u8; 32],
+        key_hex: String,
+        recorder: Option<&FlightRecorder>,
+        compile_fn: F,
+    ) -> Result<CachedShaderArtifact, AlError>
+    where
+        F: FnOnce() -> Result<(usize, Vec<u32>, SpirvValidationReport), AlError>,
+    {
         let entry_path = self.entry_path(&key_hex);
         let mut evicted_corrupt = false;
 
@@ -335,28 +431,7 @@ impl LocalShaderCache {
 
         // Cold compile on cache miss (or after corrupt eviction).
         let compile_start = Instant::now();
-        let compiled = if key_input.stage_inputs.is_empty() {
-            compile_rdna2_to_spirv(
-                shader_name,
-                key_input.stage,
-                key_input.workgroup_size,
-                key_input.bindings.to_vec(),
-                key_input.rdna2_words,
-                key_input.wave_target,
-                recorder,
-            )?
-        } else {
-            compile_rdna2_to_spirv_with_inputs(
-                shader_name,
-                key_input.stage,
-                key_input.workgroup_size,
-                key_input.bindings.to_vec(),
-                key_input.stage_inputs,
-                key_input.rdna2_words,
-                key_input.wave_target,
-                recorder,
-            )?
-        };
+        let (insn_count, spirv_words, validation) = compile_fn()?;
         let compile_us = compile_start.elapsed().as_micros().max(1) as u64;
 
         let written = Self::write_atomic_entry(
@@ -364,12 +439,12 @@ impl LocalShaderCache {
             &entry_path,
             &key_hex,
             &key_digest,
-            compiled.rdna2_instruction_count as u32,
+            insn_count as u32,
             compile_us,
-            &compiled.spirv.words,
+            &spirv_words,
         )?;
 
-        let spirv_sha256_hex = sha256_words_hex(&compiled.spirv.words);
+        let spirv_sha256_hex = sha256_words_hex(&spirv_words);
         let stats_snap = {
             let mut st = self
                 .stats
@@ -448,10 +523,10 @@ impl LocalShaderCache {
             evicted_corrupt,
             key_hex,
             entry_path,
-            rdna2_instruction_count: compiled.rdna2_instruction_count,
-            spirv_words: compiled.spirv.words,
+            rdna2_instruction_count: insn_count,
+            spirv_words,
             spirv_sha256_hex,
-            validation: compiled.spirv.validation,
+            validation,
             elapsed_us: compile_us,
             baseline_compile_us: compile_us,
             raw_spirv_bytes: written.raw_spirv_bytes,

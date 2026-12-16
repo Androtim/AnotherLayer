@@ -9,6 +9,7 @@ pub mod binder;
 pub mod d3d12_com_boot;
 pub mod e2e_pipeline;
 pub mod frame_pacer;
+pub mod full_com_boot;
 pub mod m7_full_stack;
 pub mod mapper;
 pub mod pe64_boot;
@@ -26,6 +27,9 @@ pub use d3d12_com_boot::{
     build_d3d12_com_guest_pe64, run_d3d12_com_pipeline, D3d12ComReport, D3d12ComRunOutput,
 };
 pub use frame_pacer::{FramePaceStats, FramePaceTarget, FramePacer, PacedFrameSample};
+pub use full_com_boot::{
+    build_full_com_dxbc_guest_pe64, run_full_com_pipeline, FullComReport, FullComRunOutput,
+};
 pub use m7_full_stack::{
     run_m7_full_stack_torture, M7FullStackReport, M7_FS_AUDIO_FRAMES_PER_VIDEO_FRAME,
     M7_FS_TOTAL_AUDIO_FRAMES,

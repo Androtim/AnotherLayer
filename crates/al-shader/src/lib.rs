@@ -8,6 +8,7 @@
 
 pub mod async_pool;
 pub mod cache;
+pub mod dxbc;
 pub mod ir;
 pub mod passes;
 pub mod rdna2;
@@ -19,8 +20,16 @@ pub use async_pool::{
 };
 pub use cache::{
     compress_lz_bytes, crc32_ieee, decompress_lz_bytes, CachedShaderArtifact, LocalShaderCache,
-    ShaderCacheKeyInput, ShaderCacheStats, ALSC_CODEC_LZ, ALSC_CODEC_RAW, DEFAULT_COMPILER_VERSION,
-    SHADER_CACHE_MAGIC, SHADER_CACHE_VERSION,
+    ShaderCacheBytesKeyInput, ShaderCacheKeyInput, ShaderCacheStats, ALSC_CODEC_LZ, ALSC_CODEC_RAW,
+    DEFAULT_COMPILER_VERSION, SHADER_CACHE_MAGIC, SHADER_CACHE_VERSION,
+};
+pub use dxbc::{
+    build_dxbc_container, build_m8_3d_pixel_dxbc, build_m8_3d_vertex_dxbc,
+    build_m8_compute_mad_dxbc, compile_dxbc_to_spirv, encode_dxbc_signature_chunk,
+    lower_dxbc_to_spirv, parse_dxbc_container, parse_sm5_program, CompiledDxbcShader, DxbcChunk,
+    DxbcConstantBufferDesc, DxbcContainer, DxbcProgramStage, DxbcResourceBindingDesc,
+    DxbcSignatureElement, DxilHeaderInfo, Sm5Instruction, Sm5Opcode, Sm5Operand, Sm5Program,
+    Sm5RegType, DXBC_MAGIC, DXIL_LLVM_BITCODE_MAGIC, DXIL_PROGRAM_MAGIC,
 };
 
 pub use ir::{

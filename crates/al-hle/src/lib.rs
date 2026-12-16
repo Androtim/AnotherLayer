@@ -3,6 +3,7 @@
 
 pub mod async_io;
 pub mod audio_apu;
+pub mod audio_input_com;
 pub mod audio_wasapi;
 pub mod bvh_builder;
 pub mod d3d12_com;
@@ -37,6 +38,11 @@ pub use audio_apu::{
     MixerVoicePcm, StereoPcmRingBuffer, XApuCommand, XApuConnectionHandle, XApuResult,
     XDspConnectionHandle, AUDIO_MIXER_CHANNELS, AUDIO_MIXER_SAMPLE_RATE_HZ,
     DEFAULT_MIXER_RING_FRAMES, SOFT_LIMITER_KNEE,
+};
+pub use audio_input_com::{
+    xinput_to_gameinput_gamepad, AudioInputComBridge, AudioInputComKind, AudioInputComObject,
+    AudioInputComStats, GameInputGamepadState, WaveFormatEx, XAudio2Buffer, XAudio2VoiceDetails,
+    XAudio2VoiceState, GAMEINPUT_GAMEPAD_A, GAMEINPUT_GAMEPAD_MENU, GAMEINPUT_KIND_GAMEPAD,
 };
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub use audio_wasapi::WasapiAudioSink;

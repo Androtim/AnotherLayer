@@ -14,6 +14,7 @@ use crate::audio_apu::{
     AcpHalHandle, AcpShapeContextPool, ApuAllocation, AudioApuRuntime, XApuCommand,
     XApuConnectionHandle, XApuResult, XDspConnectionHandle,
 };
+use crate::audio_input_com::AudioInputComBridge;
 use crate::bvh_builder::{
     BvhBatchedBuildDesc, BvhBuilderHandle, BvhBuilderRuntime, BvhCopyMode, BvhPrebuildInfo,
     BvhPrebuildInputs,
@@ -265,6 +266,7 @@ pub struct HleRuntimeContext {
     pub winsock: Arc<WinsockSandbox>,
     pub dynamic_loader: Arc<DynamicModuleRegistry>,
     d3d12_com: Option<Arc<D3D12ComBridge>>,
+    audio_input_com: Option<Arc<AudioInputComBridge>>,
 }
 
 impl HleRuntimeContext {
@@ -320,6 +322,7 @@ impl HleRuntimeContext {
             winsock,
             dynamic_loader,
             d3d12_com: None,
+            audio_input_com: None,
         })
     }
 
@@ -332,6 +335,17 @@ impl HleRuntimeContext {
     #[must_use]
     pub fn d3d12_com_bridge(&self) -> Option<Arc<D3D12ComBridge>> {
         self.d3d12_com.as_ref().map(Arc::clone)
+    }
+
+    /// Attaches an [`AudioInputComBridge`] to this HLE runtime context.
+    pub fn attach_audio_input_com_bridge(&mut self, bridge: Arc<AudioInputComBridge>) {
+        self.audio_input_com = Some(bridge);
+    }
+
+    /// Returns the attached [`AudioInputComBridge`] if initialized.
+    #[must_use]
+    pub fn audio_input_com_bridge(&self) -> Option<Arc<AudioInputComBridge>> {
+        self.audio_input_com.as_ref().map(Arc::clone)
     }
 
     fn alloc_id(&mut self) -> u64 {
