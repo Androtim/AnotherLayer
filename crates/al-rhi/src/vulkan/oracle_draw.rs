@@ -307,6 +307,50 @@ impl OracleDraw {
 }
 
 impl VulkanDevice {
+    // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/vkQueueSubmit.html
+    // The draw retains the submitted fence until its bounded wait confirms retirement.
+    fn submit_with_fence(&self, cmd: VkCommandBuffer) -> Result<VkFence, AlError> {
+        // SAFETY: cmd is recording outside rendering and belongs to this queue family.
+        let res = unsafe { (self.device_fns.end_command_buffer)(cmd) };
+        check("vkEndCommandBuffer(oracle)", res)?;
+        let fence_info = VkFenceCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+        };
+        let mut fence: VkFence = VK_NULL_HANDLE;
+        // SAFETY: valid unsignaled fence description and writable output.
+        let res = unsafe {
+            (self.device_fns.create_fence)(self.device, &fence_info, ptr::null(), &mut fence)
+        };
+        check("vkCreateFence(oracle)", res)?;
+
+        let submit = VkSubmitInfo {
+            s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            p_next: ptr::null(),
+            wait_semaphore_count: 0,
+            p_wait_semaphores: ptr::null(),
+            p_wait_dst_stage_mask: ptr::null(),
+            command_buffer_count: 1,
+            p_command_buffers: &cmd,
+            signal_semaphore_count: 0,
+            p_signal_semaphores: ptr::null(),
+        };
+        // SAFETY: one executable buffer, an unused fence and serialized queue access.
+        let sub_res =
+            unsafe { (self.device_fns.queue_submit)(self.graphics_queue, 1, &submit, fence) };
+        if sub_res != VK_SUCCESS {
+            // SAFETY: submission failed, so the fence is not in use.
+            unsafe { (self.device_fns.destroy_fence)(self.device, fence, ptr::null()) };
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::vulkan",
+                format!("vkQueueSubmit failed: {sub_res}"),
+            ));
+        }
+        Ok(fence)
+    }
+
     pub(super) fn retire_pending_draw(&mut self) -> Result<(), AlError> {
         if let Some(mut draw) = self.pending_draw.take() {
             // SAFETY: this fence and all submitted resources were retained on timeout.

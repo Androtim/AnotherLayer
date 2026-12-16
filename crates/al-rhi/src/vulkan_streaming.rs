@@ -1762,7 +1762,8 @@ impl ExternalVulkanPressure {
             ));
         }
 
-        let device_fns = unsafe { DeviceFns::load(instance_fns.get_device_proc_addr, device) }?;
+        // SAFETY: this fresh secondary device is the only owned child, with default allocators.
+        let device_fns = unsafe { DeviceFns::load(instance, &instance_fns, device) }?;
 
         // Probe a dummy DEVICE_LOCAL buffer to discover a valid DEVICE_LOCAL memory type index.
         let buf_info = VkBufferCreateInfo {

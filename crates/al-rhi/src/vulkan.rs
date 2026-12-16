@@ -1474,6 +1474,7 @@ impl VulkanAdapterInfo {
 
 pub(crate) struct InstanceFns {
     pub(crate) destroy_instance: FnDestroyInstance,
+    destroy_device: FnDestroyDevice,
     pub(crate) enumerate_physical_devices: FnEnumeratePhysicalDevices,
     pub(crate) get_physical_device_properties2: FnGetPhysicalDeviceProperties2,
     pub(crate) get_physical_device_features2: FnGetPhysicalDeviceFeatures2,
@@ -1632,6 +1633,21 @@ pub(crate) fn create_instance_and_fns_with_extensions(
         },
     };
 
+    // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/vkDestroyInstance.html
+    // Resolve the loader export before creation. A null instance cannot query this command.
+    // SAFETY: the loader stays resident and the symbol name is NUL-terminated.
+    let destroy = unsafe { dynlib::symbol(loader._handle, b"vkDestroyInstance\0") };
+    if destroy.is_null() {
+        return Err(AlError::new(
+            ErrorKind::Unsupported,
+            "rhi::vulkan",
+            "vkDestroyInstance missing from Vulkan loader",
+        ));
+    }
+    // SAFETY: this non-null core export has the vkDestroyInstance signature.
+    let destroy_instance =
+        unsafe { std::mem::transmute::<*const c_void, FnDestroyInstance>(destroy) };
+
     let mut instance: VkInstance = ptr::null_mut();
     let res = unsafe { create_instance(&inst_info, ptr::null(), &mut instance) };
     if res != VK_SUCCESS || instance.is_null() {
@@ -1642,9 +1658,14 @@ pub(crate) fn create_instance_and_fns_with_extensions(
         ));
     }
 
-    let fns = unsafe {
-        InstanceFns {
-            destroy_instance: loader.instance_proc(instance, b"vkDestroyInstance\0")?,
+    // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/vkGetInstanceProcAddr.html
+    // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/vkDestroyDevice.html
+    // SAFETY: these core commands match the field signatures and may dispatch
+    // on this live instance or its children, including a future logical device.
+    let fns = (|| unsafe {
+        Ok(InstanceFns {
+            destroy_instance,
+            destroy_device: loader.instance_proc(instance, b"vkDestroyDevice\0")?,
             enumerate_physical_devices: loader
                 .instance_proc(instance, b"vkEnumeratePhysicalDevices\0")?,
             get_physical_device_properties2: loader
@@ -1659,8 +1680,12 @@ pub(crate) fn create_instance_and_fns_with_extensions(
                 .instance_proc(instance, b"vkGetPhysicalDeviceMemoryProperties2\0")?,
             create_device: loader.instance_proc(instance, b"vkCreateDevice\0")?,
             get_device_proc_addr: loader.instance_proc(instance, b"vkGetDeviceProcAddr\0")?,
-        }
-    };
+        })
+    })()
+    .inspect_err(|_: &AlError| {
+        // SAFETY: no children exist yet and creation used the default allocator.
+        unsafe { destroy_instance(instance, ptr::null()) };
+    })?;
 
     Ok((loader, instance, fns, instance_api, enabled_ext_names))
 }
@@ -1978,12 +2003,25 @@ pub fn enumerate_vulkan_adapters() -> Result<Vec<VulkanAdapterInfo>, AlError> {
 }
 
 impl DeviceFns {
+    /// On failure releases both handles. Call only for a newly created device
+    /// that is the instance's sole explicitly owned child, with default allocators.
     pub(crate) unsafe fn load(
-        gdpa: FnGetDeviceProcAddr,
+        instance: VkInstance,
+        fns: &InstanceFns,
         device: VkDevice,
     ) -> Result<Self, AlError> {
+        // SAFETY: the caller owns this fresh device and its parent. Dispatch
+        // lookup creates no resources, so failure permits immediate teardown.
+        unsafe { Self::resolve(fns, device) }.inspect_err(|_| unsafe {
+            (fns.destroy_device)(device, ptr::null());
+            (fns.destroy_instance)(instance, ptr::null());
+        })
+    }
+
+    unsafe fn resolve(fns: &InstanceFns, device: VkDevice) -> Result<Self, AlError> {
+        let gdpa = fns.get_device_proc_addr;
         Ok(Self {
-            destroy_device: device_proc(gdpa, device, b"vkDestroyDevice\0")?,
+            destroy_device: fns.destroy_device,
             get_device_queue: device_proc(gdpa, device, b"vkGetDeviceQueue\0")?,
             device_wait_idle: device_proc(gdpa, device, b"vkDeviceWaitIdle\0")?,
             create_semaphore: device_proc(gdpa, device, b"vkCreateSemaphore\0")?,
@@ -2365,8 +2403,8 @@ impl VulkanDevice {
             ));
         }
 
-        let gdpa = instance_fns.get_device_proc_addr;
-        let device_fns = unsafe { DeviceFns::load(gdpa, device) }?;
+        // SAFETY: this is the only logical device, with no children or custom allocator.
+        let device_fns = unsafe { DeviceFns::load(instance, &instance_fns, device) }?;
 
         let mut graphics_queue: VkQueue = ptr::null_mut();
         unsafe {
@@ -3122,8 +3160,7 @@ impl VulkanDevice {
         Ok(())
     }
 
-    fn submit_with_fence(&self, cmd: VkCommandBuffer) -> Result<VkFence, AlError> {
-        // SAFETY: cmd is recording outside rendering and belongs to this queue family.
+    pub(crate) fn submit_and_wait(&self, cmd: VkCommandBuffer) -> Result<(), AlError> {
         let res = unsafe { (self.device_fns.end_command_buffer)(cmd) };
         if res != VK_SUCCESS {
             return Err(AlError::new(
@@ -3138,7 +3175,6 @@ impl VulkanDevice {
             flags: 0,
         };
         let mut fence: VkFence = VK_NULL_HANDLE;
-        // SAFETY: valid unsignaled fence description and writable output.
         let res = unsafe {
             (self.device_fns.create_fence)(self.device, &fence_info, ptr::null(), &mut fence)
         };
@@ -3161,27 +3197,13 @@ impl VulkanDevice {
             signal_semaphore_count: 0,
             p_signal_semaphores: ptr::null(),
         };
-        // SAFETY: one executable buffer, an unused fence and serialized queue access.
         let sub_res =
             unsafe { (self.device_fns.queue_submit)(self.graphics_queue, 1, &submit, fence) };
-        if sub_res != VK_SUCCESS {
-            // SAFETY: submission failed, so the fence is not in use.
-            unsafe { (self.device_fns.destroy_fence)(self.device, fence, ptr::null()) };
-            return Err(AlError::new(
-                ErrorKind::BackendFailure,
-                "rhi::vulkan",
-                format!("vkQueueSubmit failed: {sub_res}"),
-            ));
-        }
-        Ok(fence)
-    }
-
-    pub(crate) fn submit_and_wait(&self, cmd: VkCommandBuffer) -> Result<(), AlError> {
-        let fence = self.submit_with_fence(cmd)?;
-        // SAFETY: synchronously retire this submission before releasing the fence.
-        let wait_res =
-            unsafe { (self.device_fns.wait_for_fences)(self.device, 1, &fence, VK_TRUE, u64::MAX) };
-        // SAFETY: the blocking wait retired the fence or the device was lost.
+        let wait_res = if sub_res == VK_SUCCESS {
+            unsafe { (self.device_fns.wait_for_fences)(self.device, 1, &fence, VK_TRUE, u64::MAX) }
+        } else {
+            sub_res
+        };
         unsafe { (self.device_fns.destroy_fence)(self.device, fence, ptr::null()) };
         if wait_res != VK_SUCCESS {
             return Err(AlError::new(
