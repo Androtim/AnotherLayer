@@ -1018,7 +1018,10 @@ fn dispatch_queue_batch(
                 } => {
                     let res = execute_dstorage_request(&b, *compression, source, dest);
                     match res {
-                        Ok(n) => streamed_bytes += n as u64,
+                        Ok(n) => {
+                            streamed_bytes += n as u64;
+                            b.bytes_streamed.fetch_add(n as u64, Ordering::Relaxed);
+                        }
                         Err(hr) => {
                             if batch_hr == S_OK {
                                 batch_hr = hr;
@@ -1073,8 +1076,6 @@ fn dispatch_queue_batch(
                 }
             }
         }
-        b.bytes_streamed
-            .fetch_add(streamed_bytes, Ordering::Relaxed);
         let mut q = q_arc
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1853,6 +1854,13 @@ mod tests {
             let f_st_comp: AbiIsComp = vslot(status, 3);
             let f_st_hr: AbiGetHr = vslot(status, 4);
 
+            let wait_status = |idx: u32| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !f_st_comp(status, idx) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
+
             f_enq_req(queue, &req_mem);
             f_enq_req(queue, &req_gpu);
             f_enq_st(queue, status, 0);
@@ -1864,10 +1872,7 @@ mod tests {
                 thr.wait_for_single_object(done_ev, 5_000, &rec),
                 WAIT_OBJECT_0
             );
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while !f_st_comp(status, 0) && Instant::now() < deadline {
-                std::thread::yield_now();
-            }
+            wait_status(0);
             assert!(f_st_comp(status, 0));
             assert_eq!(f_st_hr(status, 0), S_OK);
             assert_eq!(dst_mem, payload[128..384]);
@@ -1893,6 +1898,9 @@ mod tests {
                 thr.wait_for_single_object(err_ev, 5_000, &rec),
                 WAIT_OBJECT_0
             );
+            // `err_ev` is signaled as soon as the failing request executes, before the
+            // trailing `QueuedCommand::Status` entry completes on the worker thread.
+            wait_status(1);
             let mut err_rec = DStorageErrorRecord::default();
             f_err_rec(queue, &mut err_rec);
             assert_eq!(err_rec.failure_count, 1);
