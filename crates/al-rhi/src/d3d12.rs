@@ -15,11 +15,15 @@
 #[cfg(any(windows, test))]
 fn shader_model(mut query: impl FnMut(u32) -> Result<u32, i32>) -> Result<(u8, u8), i32> {
     // Older runtimes can reject an unknown maximum instead of capping it.
-    let model = match query(0x67) {
-        Err(hr) if hr == 0x8007_0057u32 as i32 => query(0x66)?,
-        result => result?,
-    };
-    Ok((((model >> 4) & 0xF) as u8, (model & 0xF) as u8))
+    const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
+    for maximum in (0x60..=0x67).rev().chain([0x51]) {
+        match query(maximum) {
+            Err(E_INVALIDARG) => continue,
+            Err(hr) => return Err(hr),
+            Ok(model) => return Ok((((model >> 4) & 0xF) as u8, (model & 0xF) as u8)),
+        }
+    }
+    Err(E_INVALIDARG)
 }
 
 #[cfg(any(windows, test))]
@@ -1432,6 +1436,31 @@ pub use imp::{
 mod tests {
     use super::*;
     use al_core::ErrorKind;
+
+    #[test]
+    fn shader_model_retries_until_runtime_recognizes_maximum() {
+        // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d_shader_model
+        let maxima = [0x67, 0x66, 0x65, 0x64, 0x63, 0x62, 0x61, 0x60, 0x51];
+        // Spec: https://learn.microsoft.com/en-us/windows/win32/seccrypto/common-hresult-values
+        let invalid_arg = 0x8007_0057u32 as i32;
+        for (limit, expected, count) in [
+            (0x65, Ok((6, 5)), 3),
+            (0x51, Ok((5, 1)), 9),
+            (0, Err(invalid_arg), 9),
+        ] {
+            let mut attempted = Vec::new();
+            let result = shader_model(|max| {
+                attempted.push(max);
+                if max > limit {
+                    Err(invalid_arg)
+                } else {
+                    Ok(max)
+                }
+            });
+            assert_eq!(result, expected);
+            assert_eq!(attempted, maxima[..count]);
+        }
+    }
 
     #[test]
     fn retries_only_unknown_shader_models() {
