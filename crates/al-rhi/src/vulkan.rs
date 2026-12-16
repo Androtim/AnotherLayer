@@ -2011,11 +2011,18 @@ impl DeviceFns {
         fns: &InstanceFns,
         device: VkDevice,
     ) -> Result<Self, AlError> {
-        // SAFETY: the caller owns this fresh device and its parent. Dispatch
-        // lookup creates no resources, so failure permits immediate teardown.
+        // SAFETY: the caller owns both handles. No child survives a load error.
+        unsafe { Self::load_device(fns, device) }.inspect_err(|_| unsafe {
+            (fns.destroy_instance)(instance, ptr::null());
+        })
+    }
+
+    /// The caller retains the instance for other physical devices.
+    unsafe fn load_device(fns: &InstanceFns, device: VkDevice) -> Result<Self, AlError> {
+        // SAFETY: dispatch lookup creates no resources. The fresh logical device
+        // has no children and can be destroyed on failure.
         unsafe { Self::resolve(fns, device) }.inspect_err(|_| unsafe {
             (fns.destroy_device)(device, ptr::null());
-            (fns.destroy_instance)(instance, ptr::null());
         })
     }
 
@@ -2144,25 +2151,59 @@ struct AdapterFeatures {
 }
 
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VK_EXT_memory_budget.html
-fn select_adapter(
+fn initialize_adapter<T>(
     target: AdapterTarget,
     adapters: impl Iterator<Item = AdapterFeatures>,
-) -> Option<usize> {
-    adapters
+    mut initialize: impl FnMut(usize) -> Result<T, AlError>,
+) -> Result<T, AlError> {
+    let mut ranked: Vec<_> = adapters
         .enumerate()
         .filter(|(_, a)| {
             !matches!(target, AdapterTarget::M2)
                 || (a.hardware && a.baseline && a.dynamic_rendering && a.memory_budget)
         })
-        .max_by_key(|(_, a)| {
-            (
-                a.baseline && a.dynamic_rendering,
-                a.discrete,
-                a.api_version_minor >= 3,
-                a.local_bytes,
-            )
-        })
-        .map(|(index, _)| index)
+        .collect();
+    if ranked.is_empty() {
+        let reason = match target {
+            AdapterTarget::M2 => "M2 requires a physical Vulkan GPU with baseline capabilities, dynamic rendering and VK_EXT_memory_budget",
+            _ => "no compatible Vulkan graphics device found",
+        };
+        return Err(AlError::new(ErrorKind::Unsupported, "rhi::vulkan", reason));
+    }
+    // A stable sort followed by reverse iteration preserves max_by_key's last tie.
+    ranked.sort_by_key(|(_, a)| {
+        (
+            a.baseline && a.dynamic_rendering,
+            a.discrete,
+            a.api_version_minor >= 3,
+            a.local_bytes,
+        )
+    });
+    let mut errors = Vec::new();
+    for (index, _) in ranked.into_iter().rev() {
+        match initialize(index) {
+            Err(err) if matches!(target, AdapterTarget::M2) => {
+                errors.push(err.message().to_owned());
+            }
+            result => return result,
+        }
+    }
+    Err(AlError::new(
+        ErrorKind::BackendFailure,
+        "rhi::vulkan",
+        errors.join("\n"),
+    ))
+}
+
+struct InitializedDevice {
+    device: VkDevice,
+    device_fns: DeviceFns,
+    graphics_queue: VkQueue,
+    async_transfer_queue: VkQueue,
+    async_compute_queue: VkQueue,
+    command_pool: VkCommandPool,
+    compute_command_pool: VkCommandPool,
+    swapchain_extension_enabled: bool,
 }
 
 impl VulkanDevice {
@@ -2266,18 +2307,147 @@ impl VulkanDevice {
                 api_version_minor: info.capabilities.api_version_minor,
                 local_bytes: info.device_local_heap_bytes,
             });
-        let Some(best_idx) = select_adapter(target, features) else {
+        let surface_enabled = enable_wsi
+            && enabled_instance_extensions
+                .iter()
+                .any(|e| e == "VK_KHR_surface");
+        let (best_idx, initialized) = initialize_adapter(target, features, |index| {
+            let (phys, info, dynamic, push_desc) = &candidates[index];
+            let device = Self::create_logical_device(
+                &instance_fns,
+                *phys,
+                info,
+                *dynamic,
+                *push_desc,
+                surface_enabled,
+            )
+            .map_err(|err| {
+                if matches!(target, AdapterTarget::M2) {
+                    AlError::new(
+                        err.kind(),
+                        "rhi::vulkan",
+                        format!(
+                            "adapter #{} `{}`: {}",
+                            info.index,
+                            info.device_name,
+                            err.message()
+                        ),
+                    )
+                } else {
+                    err
+                }
+            })?;
+            Ok((index, device))
+        })
+        .inspect_err(|_| {
+            // SAFETY: failed attempts release all child objects. The instance is
+            // shared by candidates and belongs to the first successful device.
             unsafe { (instance_fns.destroy_instance)(instance, ptr::null()) };
-            let reason = match target {
-                AdapterTarget::M2 => "M2 requires a physical Vulkan GPU with baseline capabilities, dynamic rendering and VK_EXT_memory_budget",
-                _ => "no compatible Vulkan graphics device found",
-            };
-            return Err(AlError::new(ErrorKind::Unsupported, "rhi::vulkan", reason));
+        })?;
+        let (physical_device, adapter_info, dynamic_rendering, _) =
+            candidates.swap_remove(best_idx);
+        let InitializedDevice {
+            device,
+            device_fns,
+            graphics_queue,
+            async_transfer_queue,
+            async_compute_queue,
+            command_pool,
+            compute_command_pool,
+            swapchain_extension_enabled,
+        } = initialized;
+
+        let caps = RhiCapabilities {
+            backend: BackendKind::Vulkan,
+            device_name: adapter_info.device_name.clone(),
+            adapter_luid: adapter_info.adapter_luid,
+            vulkan: Some(adapter_info.capabilities),
+            d3d12: None,
         };
 
-        let (physical_device, adapter_info, dynamic_rendering, has_push_desc_ext) =
-            candidates.swap_remove(best_idx);
+        if let Some(rec) = recorder {
+            let mut fields = BTreeMap::new();
+            fields.insert(
+                "device_name".to_owned(),
+                TelemetryValue::Str(adapter_info.device_name.clone()),
+            );
+            fields.insert(
+                "api_version".to_owned(),
+                TelemetryValue::Str(adapter_info.api_version_string()),
+            );
+            fields.insert(
+                "instance_api".to_owned(),
+                TelemetryValue::Str(format!(
+                    "{}.{}.{}",
+                    vk_version_major(instance_api),
+                    vk_version_minor(instance_api),
+                    vk_version_patch(instance_api)
+                )),
+            );
+            fields.insert(
+                "vendor_id".to_owned(),
+                TelemetryValue::U64(u64::from(adapter_info.vendor_id)),
+            );
+            fields.insert(
+                "device_id".to_owned(),
+                TelemetryValue::U64(u64::from(adapter_info.device_id)),
+            );
+            fields.insert(
+                "baseline_bindless".to_owned(),
+                TelemetryValue::Bool(caps.supports_baseline_bindless()),
+            );
+            fields.insert(
+                "async_transfer_queue".to_owned(),
+                TelemetryValue::Bool(adapter_info.async_transfer_queue_family.is_some()),
+            );
+            rec.emit_event(
+                SubsystemDomain::Rhi,
+                "vulkan.device_init",
+                None,
+                format!(
+                    "Vulkan {} initialized on `{}` (baseline={}, memory_budget={})",
+                    adapter_info.api_version_string(),
+                    adapter_info.device_name,
+                    caps.supports_baseline_bindless(),
+                    adapter_info.capabilities.memory_budget
+                ),
+                fields,
+            );
+        }
 
+        Ok(Self {
+            instance,
+            physical_device,
+            device,
+            graphics_queue,
+            async_transfer_queue,
+            async_compute_queue,
+            command_pool,
+            compute_command_pool,
+            adapter_info,
+            caps,
+            dynamic_rendering_enabled: dynamic_rendering,
+            enabled_instance_extensions,
+            swapchain_extension_enabled,
+            queues: BTreeMap::new(),
+            next_queue_id: 1,
+            fences: BTreeMap::new(),
+            next_fence_id: 1,
+            instance_fns,
+            device_fns,
+            pending_draw: None,
+            _loader: loader,
+        })
+    }
+
+    fn create_logical_device(
+        instance_fns: &InstanceFns,
+        physical_device: VkPhysicalDevice,
+        adapter_info: &VulkanAdapterInfo,
+        dynamic_rendering: bool,
+        has_push_desc_ext: bool,
+        surface_enabled: bool,
+    ) -> Result<InitializedDevice, AlError> {
         let priorities_two = [1.0f32, 1.0f32];
         let gfx_queue_count = if adapter_info.async_compute_topology
             == AsyncComputeTopology::SecondaryInGraphicsFamily
@@ -2333,11 +2503,7 @@ impl VulkanDevice {
         if adapter_info.capabilities.pageable_device_local_memory {
             ext_names.push(c"VK_EXT_pageable_device_local_memory".as_ptr().cast());
         }
-        let swapchain_extension_enabled = enable_wsi
-            && enabled_instance_extensions
-                .iter()
-                .any(|e| e == "VK_KHR_surface")
-            && adapter_info.vk_khr_swapchain;
+        let swapchain_extension_enabled = surface_enabled && adapter_info.vk_khr_swapchain;
         if swapchain_extension_enabled {
             ext_names.push(c"VK_KHR_swapchain".as_ptr().cast());
         }
@@ -2438,7 +2604,6 @@ impl VulkanDevice {
             (instance_fns.create_device)(physical_device, &dev_info, ptr::null(), &mut device)
         };
         if res != VK_SUCCESS || device.is_null() {
-            unsafe { (instance_fns.destroy_instance)(instance, ptr::null()) };
             return Err(AlError::new(
                 ErrorKind::BackendFailure,
                 "rhi::vulkan",
@@ -2446,8 +2611,8 @@ impl VulkanDevice {
             ));
         }
 
-        // SAFETY: this is the only logical device, with no children or custom allocator.
-        let device_fns = unsafe { DeviceFns::load(instance, &instance_fns, device) }?;
+        // SAFETY: this logical device has no children or custom allocator.
+        let device_fns = unsafe { DeviceFns::load_device(instance_fns, device) }?;
 
         let mut graphics_queue: VkQueue = ptr::null_mut();
         unsafe {
@@ -2494,7 +2659,6 @@ impl VulkanDevice {
         if res != VK_SUCCESS {
             unsafe {
                 (device_fns.destroy_device)(device, ptr::null());
-                (instance_fns.destroy_instance)(instance, ptr::null());
             }
             return Err(AlError::new(
                 ErrorKind::BackendFailure,
@@ -2520,7 +2684,6 @@ impl VulkanDevice {
             unsafe {
                 (device_fns.destroy_command_pool)(device, command_pool, ptr::null());
                 (device_fns.destroy_device)(device, ptr::null());
-                (instance_fns.destroy_instance)(instance, ptr::null());
             }
             return Err(AlError::new(
                 ErrorKind::BackendFailure,
@@ -2529,86 +2692,15 @@ impl VulkanDevice {
             ));
         }
 
-        let caps = RhiCapabilities {
-            backend: BackendKind::Vulkan,
-            device_name: adapter_info.device_name.clone(),
-            adapter_luid: adapter_info.adapter_luid,
-            vulkan: Some(adapter_info.capabilities),
-            d3d12: None,
-        };
-
-        if let Some(rec) = recorder {
-            let mut fields = BTreeMap::new();
-            fields.insert(
-                "device_name".to_owned(),
-                TelemetryValue::Str(adapter_info.device_name.clone()),
-            );
-            fields.insert(
-                "api_version".to_owned(),
-                TelemetryValue::Str(adapter_info.api_version_string()),
-            );
-            fields.insert(
-                "instance_api".to_owned(),
-                TelemetryValue::Str(format!(
-                    "{}.{}.{}",
-                    vk_version_major(instance_api),
-                    vk_version_minor(instance_api),
-                    vk_version_patch(instance_api)
-                )),
-            );
-            fields.insert(
-                "vendor_id".to_owned(),
-                TelemetryValue::U64(u64::from(adapter_info.vendor_id)),
-            );
-            fields.insert(
-                "device_id".to_owned(),
-                TelemetryValue::U64(u64::from(adapter_info.device_id)),
-            );
-            fields.insert(
-                "baseline_bindless".to_owned(),
-                TelemetryValue::Bool(caps.supports_baseline_bindless()),
-            );
-            fields.insert(
-                "async_transfer_queue".to_owned(),
-                TelemetryValue::Bool(adapter_info.async_transfer_queue_family.is_some()),
-            );
-            rec.emit_event(
-                SubsystemDomain::Rhi,
-                "vulkan.device_init",
-                None,
-                format!(
-                    "Vulkan {} initialized on `{}` (baseline={}, memory_budget={})",
-                    adapter_info.api_version_string(),
-                    adapter_info.device_name,
-                    caps.supports_baseline_bindless(),
-                    adapter_info.capabilities.memory_budget
-                ),
-                fields,
-            );
-        }
-
-        Ok(Self {
-            instance,
-            physical_device,
+        Ok(InitializedDevice {
             device,
+            device_fns,
             graphics_queue,
             async_transfer_queue,
             async_compute_queue,
             command_pool,
             compute_command_pool,
-            adapter_info,
-            caps,
-            dynamic_rendering_enabled: dynamic_rendering,
-            enabled_instance_extensions,
             swapchain_extension_enabled,
-            queues: BTreeMap::new(),
-            next_queue_id: 1,
-            fences: BTreeMap::new(),
-            next_fence_id: 1,
-            instance_fns,
-            device_fns,
-            pending_draw: None,
-            _loader: loader,
         })
     }
 
@@ -4339,6 +4431,13 @@ mod tests {
         assert_eq!(offset_of!(Features, subgroup_broadcast_dynamic_id), 200);
     }
 
+    fn select_adapter(
+        target: AdapterTarget,
+        adapters: impl Iterator<Item = AdapterFeatures>,
+    ) -> Option<usize> {
+        initialize_adapter(target, adapters, Ok).ok()
+    }
+
     const INTEGRATED: AdapterFeatures = AdapterFeatures {
         hardware: true,
         baseline: true,
@@ -4348,6 +4447,52 @@ mod tests {
         api_version_minor: 3,
         local_bytes: 4096,
     };
+
+    #[test]
+    fn m2_retries_initialization_only_and_stops_at_first_success() {
+        let discrete = AdapterFeatures {
+            discrete: true,
+            ..INTEGRATED
+        };
+        let second = AdapterFeatures {
+            local_bytes: 8192,
+            ..INTEGRATED
+        };
+        let unsuitable = AdapterFeatures {
+            memory_budget: false,
+            local_bytes: 16384,
+            ..discrete
+        };
+        let adapters = [INTEGRATED, second, discrete, unsuitable];
+        let mut tried = Vec::new();
+        let chosen = initialize_adapter(AdapterTarget::M2, adapters.into_iter(), |i| {
+            tried.push(i);
+            if i == 2 {
+                return Err(AlError::invalid_input("test", "device creation failed"));
+            }
+            Ok(i)
+        })
+        .unwrap();
+        assert_eq!(chosen, 1);
+        assert_eq!(tried, [2, 1]);
+        tried.clear();
+        let err = initialize_adapter(AdapterTarget::M2, adapters.into_iter(), |i| {
+            tried.push(i);
+            Err::<(), _>(AlError::invalid_input("test", format!("failure {i}")))
+        })
+        .unwrap_err()
+        .to_string();
+        assert_eq!(tried, [2, 1, 0]);
+        for i in tried.drain(..) {
+            assert!(err.contains(&format!("failure {i}")));
+        }
+        let result = initialize_adapter(AdapterTarget::Best, adapters.into_iter(), |i| {
+            tried.push(i);
+            Err::<(), _>(AlError::invalid_input("test", "unchanged non-M2 failure"))
+        });
+        assert!(result.is_err());
+        assert_eq!(tried, [3]);
+    }
 
     #[test]
     fn best_adapter_keeps_api_priority_before_heap_size() {
