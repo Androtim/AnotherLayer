@@ -2155,8 +2155,8 @@ fn select_adapter(
         })
         .max_by_key(|(_, a)| {
             (
-                a.hardware,
                 a.baseline && a.dynamic_rendering,
+                a.hardware,
                 a.discrete,
                 a.local_bytes,
             )
@@ -4343,6 +4343,28 @@ mod tests {
         discrete: false,
         local_bytes: 4096,
     };
+
+    #[test]
+    fn best_adapter_keeps_baseline_priority_outside_m2() {
+        let incompatible = AdapterFeatures {
+            discrete: true,
+            dynamic_rendering: false,
+            ..INTEGRATED
+        };
+        let compatible = AdapterFeatures {
+            hardware: false,
+            ..INTEGRATED
+        };
+        let adapters = [incompatible, compatible];
+        assert_eq!(
+            select_adapter(AdapterTarget::Best, adapters.into_iter()),
+            Some(1)
+        );
+        assert_eq!(
+            select_adapter(AdapterTarget::M2, adapters.into_iter()),
+            None
+        );
+    }
 
     #[test]
     fn m2_selection_skips_discrete_without_budget_only_for_m2() {
