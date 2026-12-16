@@ -22,6 +22,7 @@ use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const WAIT_OBJECT_0: u32 = 0x0000_0000;
+pub const WAIT_ABANDONED: u32 = 0x0000_0080;
 pub const WAIT_TIMEOUT: u32 = 0x0000_0102;
 pub const WAIT_FAILED: u32 = 0xFFFF_FFFF;
 pub const INFINITE: u32 = 0xFFFF_FFFF;
@@ -262,6 +263,20 @@ struct SemaphoreInner {
 #[derive(Debug)]
 struct SemaphoreState {
     inner: Mutex<SemaphoreInner>,
+    cv: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct WinMutexInner {
+    owner_tid: Option<u32>,
+    recursion: u32,
+    abandoned: bool,
+}
+
+#[derive(Debug)]
+struct WinMutexState {
+    _name: Option<String>,
+    inner: Mutex<WinMutexInner>,
     cv: Condvar,
 }
 
@@ -509,6 +524,7 @@ impl Drop for TimerScheduler {
 enum SyncObject {
     Event(Arc<EventState>),
     Semaphore(Arc<SemaphoreState>),
+    Mutex(Arc<WinMutexState>),
     Thread(Arc<ThreadState>),
     Timer(Arc<TimerState>),
 }
@@ -573,6 +589,7 @@ pub struct ThreadingRuntime {
     init_onces: Mutex<BTreeMap<u64, Arc<InitOnceState>>>,
     addr_wait_shards: Vec<Mutex<BTreeMap<u64, VecDeque<Arc<WaiterNode>>>>>,
     sync_objects: Mutex<BTreeMap<u64, SyncObject>>,
+    named_mutexes: Mutex<BTreeMap<String, Weak<WinMutexState>>>,
     any_signal: Arc<(Mutex<u64>, Condvar)>,
     timer_scheduler: TimerScheduler,
 }
@@ -612,6 +629,7 @@ impl ThreadingRuntime {
             init_onces: Mutex::new(BTreeMap::new()),
             addr_wait_shards,
             sync_objects: Mutex::new(BTreeMap::new()),
+            named_mutexes: Mutex::new(BTreeMap::new()),
             any_signal: Arc::new((Mutex::new(0), Condvar::new())),
             timer_scheduler: TimerScheduler::new(),
         }
@@ -2071,6 +2089,130 @@ impl ThreadingRuntime {
         Ok(prev)
     }
 
+    /// `CreateMutexA`/`CreateMutexW` shim returning `(handle, already_exists)`.
+    ///
+    /// When a live named mutex already exists, a handle to the existing object is returned with
+    /// `already_exists = true` and ownership is not transferred even if `initial_owner` is set.
+    pub fn create_mutex(
+        &self,
+        initial_owner: bool,
+        name: Option<&str>,
+        recorder: &FlightRecorder,
+    ) -> (u64, bool) {
+        let caller_tid = self.current_win_tid_silent();
+        let clean_name = name.filter(|s| !s.is_empty()).map(str::to_owned);
+        let (mtx, already_exists) = if let Some(ref key) = clean_name {
+            let mut named = self
+                .named_mutexes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            named.retain(|_, weak| weak.strong_count() > 0);
+            if let Some(existing) = named.get(key).and_then(Weak::upgrade) {
+                (existing, true)
+            } else {
+                let created = Arc::new(WinMutexState {
+                    _name: Some(key.clone()),
+                    inner: Mutex::new(WinMutexInner {
+                        owner_tid: initial_owner.then_some(caller_tid),
+                        recursion: u32::from(initial_owner),
+                        abandoned: false,
+                    }),
+                    cv: Condvar::new(),
+                });
+                named.insert(key.clone(), Arc::downgrade(&created));
+                (created, false)
+            }
+        } else {
+            let created = Arc::new(WinMutexState {
+                _name: None,
+                inner: Mutex::new(WinMutexInner {
+                    owner_tid: initial_owner.then_some(caller_tid),
+                    recursion: u32::from(initial_owner),
+                    abandoned: false,
+                }),
+                cv: Condvar::new(),
+            });
+            (created, false)
+        };
+
+        let id = self.next_handle.fetch_add(1, Ordering::Relaxed);
+        self.sync_objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, SyncObject::Mutex(mtx));
+        recorder.record_hle_call("KERNEL32.dll", "CreateMutexW", HleCallDisposition::Handled);
+        (id, already_exists)
+    }
+
+    /// `OpenMutexA`/`OpenMutexW` shim opening a new handle to an existing live named mutex.
+    pub fn open_mutex(&self, name: &str, recorder: &FlightRecorder) -> Option<u64> {
+        let existing = if name.is_empty() {
+            None
+        } else {
+            let mut named = self
+                .named_mutexes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            named.retain(|_, weak| weak.strong_count() > 0);
+            named.get(name).and_then(Weak::upgrade)
+        };
+        recorder.record_hle_call("KERNEL32.dll", "OpenMutexW", HleCallDisposition::Handled);
+        let mtx = existing?;
+        let id = self.next_handle.fetch_add(1, Ordering::Relaxed);
+        self.sync_objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, SyncObject::Mutex(mtx));
+        Some(id)
+    }
+
+    /// `ReleaseMutex` shim decrementing ownership count and waking one waiting thread when free.
+    ///
+    /// Returns `Err(6)` (`ERROR_INVALID_HANDLE`) for unknown handles and `Err(288)`
+    /// (`ERROR_NOT_OWNER`) when called by a thread that does not own the mutex.
+    pub fn release_mutex(&self, handle: u64, recorder: &FlightRecorder) -> Result<(), u32> {
+        const ERROR_INVALID_HANDLE_CODE: u32 = 6;
+        const ERROR_NOT_OWNER_CODE: u32 = 288;
+        let caller_tid = self.current_win_tid_silent();
+        let obj = self
+            .sync_objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&handle)
+            .cloned();
+        let Some(SyncObject::Mutex(mtx)) = obj else {
+            recorder.record_hle_call("KERNEL32.dll", "ReleaseMutex", HleCallDisposition::Handled);
+            return Err(ERROR_INVALID_HANDLE_CODE);
+        };
+        let became_free = {
+            let mut g = mtx
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if g.owner_tid != Some(caller_tid) || g.recursion == 0 {
+                recorder.record_hle_call(
+                    "KERNEL32.dll",
+                    "ReleaseMutex",
+                    HleCallDisposition::Handled,
+                );
+                return Err(ERROR_NOT_OWNER_CODE);
+            }
+            g.recursion -= 1;
+            if g.recursion == 0 {
+                g.owner_tid = None;
+                mtx.cv.notify_one();
+                true
+            } else {
+                false
+            }
+        };
+        if became_free {
+            self.notify_any_signal();
+        }
+        recorder.record_hle_call("KERNEL32.dll", "ReleaseMutex", HleCallDisposition::Handled);
+        Ok(())
+    }
+
     /// Spawns a real OS thread (`CreateThread` shim), returning `(thread_handle, win_tid)`.
     pub fn spawn_thread(
         self: &Arc<Self>,
@@ -2152,7 +2294,7 @@ impl ThreadingRuntime {
         Ok((handle, win_tid))
     }
 
-    fn try_consume_signal(obj: &SyncObject) -> bool {
+    fn try_consume_signal(obj: &SyncObject, caller_tid: u32) -> bool {
         match obj {
             SyncObject::Event(ev) => {
                 let mut g = ev
@@ -2175,6 +2317,24 @@ impl ThreadingRuntime {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if g.count > 0 {
                     g.count -= 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            SyncObject::Mutex(mtx) => {
+                let mut g = mtx
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if g.owner_tid.is_none() || g.owner_tid == Some(caller_tid) {
+                    if g.owner_tid == Some(caller_tid) {
+                        g.recursion = g.recursion.saturating_add(1);
+                    } else {
+                        g.owner_tid = Some(caller_tid);
+                        g.recursion = 1;
+                    }
+                    g.abandoned = false;
                     true
                 } else {
                     false
@@ -2225,7 +2385,8 @@ impl ThreadingRuntime {
             return WAIT_FAILED;
         };
 
-        let res = wait_single_obj(&obj, timeout_ms);
+        let caller_tid = self.current_win_tid_silent();
+        let res = wait_single_obj(&obj, timeout_ms, caller_tid);
         recorder.record_hle_call(
             "KERNEL32.dll",
             "WaitForSingleObject",
@@ -2270,6 +2431,7 @@ impl ThreadingRuntime {
             out
         };
 
+        let caller_tid = self.current_win_tid_silent();
         let deadline = if timeout_ms == INFINITE {
             None
         } else {
@@ -2290,7 +2452,8 @@ impl ThreadingRuntime {
                         }
                     }
                 };
-                if wait_single_obj(obj, rem_ms) != WAIT_OBJECT_0 {
+                let wait_res = wait_single_obj(obj, rem_ms, caller_tid);
+                if wait_res != WAIT_OBJECT_0 && wait_res != WAIT_ABANDONED {
                     all_ok = false;
                     break;
                 }
@@ -2307,7 +2470,7 @@ impl ThreadingRuntime {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 for (idx, obj) in objs.iter().enumerate() {
-                    if Self::try_consume_signal(obj) {
+                    if Self::try_consume_signal(obj, caller_tid) {
                         recorder.record_hle_call(
                             "KERNEL32.dll",
                             "WaitForMultipleObjects",
@@ -2344,7 +2507,7 @@ impl ThreadingRuntime {
                         if timeout_res.timed_out() {
                             // One final check before reporting timeout.
                             for (idx, obj) in objs.iter().enumerate() {
-                                if Self::try_consume_signal(obj) {
+                                if Self::try_consume_signal(obj, caller_tid) {
                                     recorder.record_hle_call(
                                         "KERNEL32.dll",
                                         "WaitForMultipleObjects",
@@ -2366,6 +2529,12 @@ impl ThreadingRuntime {
             HleCallDisposition::Handled,
         );
         res
+    }
+
+    /// Runs all pending FLS exit destructors and clears TLS/FLS slots for the calling thread
+    /// immediately (before any enclosing guest TEB / `gs_base` teardown).
+    pub fn cleanup_current_thread_tls_fls(&self) {
+        cleanup_thread_tls_fls(thread::current().id(), &self.tls, &self.fls);
     }
 
     /// Reads the exit code of a completed thread handle (`GetExitCodeThread`).
@@ -2456,7 +2625,7 @@ impl ThreadingRuntime {
     }
 }
 
-fn wait_single_obj(obj: &SyncObject, timeout_ms: u32) -> u32 {
+fn wait_single_obj(obj: &SyncObject, timeout_ms: u32, caller_tid: u32) -> u32 {
     let deadline = if timeout_ms == INFINITE {
         None
     } else {
@@ -2535,6 +2704,55 @@ fn wait_single_obj(obj: &SyncObject, timeout_ms: u32) -> u32 {
             }
             g.count -= 1;
             WAIT_OBJECT_0
+        }
+        SyncObject::Mutex(mtx) => {
+            let mut g = mtx
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while g.owner_tid.is_some() && g.owner_tid != Some(caller_tid) {
+                if timeout_ms == 0 {
+                    return WAIT_TIMEOUT;
+                }
+                match deadline {
+                    None => {
+                        g = mtx
+                            .cv
+                            .wait(g)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    Some(dl) => {
+                        let rem = dl.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            return WAIT_TIMEOUT;
+                        }
+                        let (next_g, tr) = mtx
+                            .cv
+                            .wait_timeout(g, rem)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        g = next_g;
+                        if tr.timed_out()
+                            && g.owner_tid.is_some()
+                            && g.owner_tid != Some(caller_tid)
+                        {
+                            return WAIT_TIMEOUT;
+                        }
+                    }
+                }
+            }
+            let was_abandoned = g.abandoned;
+            g.abandoned = false;
+            if g.owner_tid == Some(caller_tid) {
+                g.recursion = g.recursion.saturating_add(1);
+            } else {
+                g.owner_tid = Some(caller_tid);
+                g.recursion = 1;
+            }
+            if was_abandoned {
+                WAIT_ABANDONED
+            } else {
+                WAIT_OBJECT_0
+            }
         }
         SyncObject::Thread(th) => {
             let mut g = th
@@ -3654,5 +3872,49 @@ mod tests {
             j.join().unwrap();
         }
         assert_eq!(done_waiters.load(Ordering::Acquire), 4);
+    }
+
+    #[test]
+    fn mutex_create_open_reentrant_wait_and_release_semantics() {
+        let rec = test_recorder();
+        let rt = Arc::new(ThreadingRuntime::default());
+
+        // Named mutex creation + ERROR_ALREADY_EXISTS indicator + OpenMutex
+        let (h1, exists1) = rt.create_mutex(true, Some("Global\\AnotherLayerTestMtx"), &rec);
+        assert!(!exists1);
+        let (h2, exists2) = rt.create_mutex(false, Some("Global\\AnotherLayerTestMtx"), &rec);
+        assert!(exists2);
+        let h_open = rt
+            .open_mutex("Global\\AnotherLayerTestMtx", &rec)
+            .expect("OpenMutex should find live named mutex");
+        assert!(rt.open_mutex("NoSuchMutex", &rec).is_none());
+
+        // Reentrant wait on the owning thread succeeds immediately and requires matching releases
+        assert_eq!(rt.wait_for_single_object(h1, 0, &rec), WAIT_OBJECT_0);
+
+        // Other thread times out while owned, then acquires once released twice
+        let rt_t = Arc::clone(&rt);
+        let rec_t = rec.clone();
+        let worker = std::thread::spawn(move || {
+            assert_eq!(rt_t.release_mutex(h2, &rec_t), Err(288)); // ERROR_NOT_OWNER
+            assert_eq!(rt_t.wait_for_single_object(h2, 10, &rec_t), WAIT_TIMEOUT);
+            assert_eq!(
+                rt_t.wait_for_multiple_objects(&[h2], false, 5_000, &rec_t),
+                WAIT_OBJECT_0
+            );
+            assert_eq!(rt_t.release_mutex(h2, &rec_t), Ok(()));
+        });
+
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(rt.release_mutex(h1, &rec), Ok(()));
+        assert_eq!(rt.release_mutex(h1, &rec), Ok(()));
+        assert_eq!(rt.release_mutex(h1, &rec), Err(288));
+
+        worker.join().unwrap();
+        assert!(rt.close_handle(h1, &rec));
+        assert!(rt.close_handle(h2, &rec));
+        assert!(rt.close_handle(h_open, &rec));
+        // Once all handles close, OpenMutex returns None cleanly
+        assert!(rt.open_mutex("Global\\AnotherLayerTestMtx", &rec).is_none());
     }
 }

@@ -77,14 +77,47 @@ impl ImportAuditReport {
     }
 }
 
-/// Resolves well-known PE32+ ordinal-only imports (such as `GameInput.dll` `#1` -> `GameInputCreate`)
-/// into their canonical Win32/GDK symbol names.
+/// Resolves well-known PE32+ ordinal-only imports (such as `GameInput.dll` `#1` -> `GameInputCreate`
+/// and standard public Windows Sockets `WS2_32.dll` `#1`..`#151` ordinals) into their canonical
+/// Win32/GDK symbol names.
+// Spec: https://learn.microsoft.com/en-us/windows/win32/winsock/windows-sockets-start-page-2
 #[must_use]
 pub fn resolve_ordinal_symbol(dll_name: &str, ordinal: u16) -> Option<&'static str> {
     let dll_lower = dll_name.trim().to_ascii_lowercase();
     let module_stem = dll_lower.strip_suffix(".dll").unwrap_or(&dll_lower);
     match (module_stem, ordinal) {
         ("gameinput", 1) => Some("GameInputCreate"),
+        ("ws2_32" | "wsock32", 1) => Some("accept"),
+        ("ws2_32" | "wsock32", 2) => Some("bind"),
+        ("ws2_32" | "wsock32", 3) => Some("closesocket"),
+        ("ws2_32" | "wsock32", 4) => Some("connect"),
+        ("ws2_32" | "wsock32", 5) => Some("getpeername"),
+        ("ws2_32" | "wsock32", 6) => Some("getsockname"),
+        ("ws2_32" | "wsock32", 7) => Some("getsockopt"),
+        ("ws2_32" | "wsock32", 8) => Some("htonl"),
+        ("ws2_32" | "wsock32", 9) => Some("htons"),
+        ("ws2_32" | "wsock32", 10) => Some("ioctlsocket"),
+        ("ws2_32" | "wsock32", 11) => Some("inet_addr"),
+        ("ws2_32" | "wsock32", 12) => Some("inet_ntoa"),
+        ("ws2_32" | "wsock32", 13) => Some("listen"),
+        ("ws2_32" | "wsock32", 14) => Some("ntohl"),
+        ("ws2_32" | "wsock32", 15) => Some("ntohs"),
+        ("ws2_32" | "wsock32", 16) => Some("recv"),
+        ("ws2_32" | "wsock32", 17) => Some("recvfrom"),
+        ("ws2_32" | "wsock32", 18) => Some("select"),
+        ("ws2_32" | "wsock32", 19) => Some("send"),
+        ("ws2_32" | "wsock32", 20) => Some("sendto"),
+        ("ws2_32" | "wsock32", 21) => Some("setsockopt"),
+        ("ws2_32" | "wsock32", 22) => Some("shutdown"),
+        ("ws2_32" | "wsock32", 23) => Some("socket"),
+        ("ws2_32" | "wsock32", 51) => Some("gethostbyaddr"),
+        ("ws2_32" | "wsock32", 52) => Some("gethostbyname"),
+        ("ws2_32" | "wsock32", 57) => Some("gethostname"),
+        ("ws2_32" | "wsock32", 111) => Some("WSAGetLastError"),
+        ("ws2_32" | "wsock32", 112) => Some("WSASetLastError"),
+        ("ws2_32" | "wsock32", 115) => Some("WSAStartup"),
+        ("ws2_32" | "wsock32", 116) => Some("WSACleanup"),
+        ("ws2_32" | "wsock32", 151) => Some("__WSAFDIsSet"),
         _ => None,
     }
 }
@@ -239,6 +272,25 @@ fn classify_known_symbol(module_stem: &str, name: &str) -> Option<ImportResoluti
             | "WakeByAddressSingle"
             | "WakeByAddressAll"
             | "CreateEventW"
+            | "CreateMutexA"
+            | "CreateMutexW"
+            | "CreateMutexExA"
+            | "CreateMutexExW"
+            | "OpenMutexA"
+            | "OpenMutexW"
+            | "ReleaseMutex"
+            | "InitializeSListHead"
+            | "InterlockedPushEntrySList"
+            | "InterlockedPopEntrySList"
+            | "InterlockedFlushSList"
+            | "QueryDepthSList"
+            | "RtlInitializeSListHead"
+            | "RtlInterlockedPushEntrySList"
+            | "RtlInterlockedPopEntrySList"
+            | "RtlInterlockedFlushSList"
+            | "RtlQueryDepthSList"
+            | "lstrlenA"
+            | "lstrlenW"
             | "SetEvent"
             | "ResetEvent"
             | "CreateSemaphoreW"
@@ -282,7 +334,12 @@ fn classify_known_symbol(module_stem: &str, name: &str) -> Option<ImportResoluti
             | "GetFileAttributesExW"
             | "GetFileAttributesW"
             | "BCryptGenRandom"
-            | "RtlLookupFunctionEntry" => return Some(ImportResolution::HleImplemented),
+            | "RtlLookupFunctionEntry"
+            | "__current_exception"
+            | "__current_exception_context"
+            | "__CxxFrameHandler3"
+            | "__CxxFrameHandler4"
+            | "_CxxThrowException" => return Some(ImportResolution::HleImplemented),
             "SetProcessDPIAware" | "SetProcessDpiAwarenessContext" => {
                 return Some(ImportResolution::HleStubbed)
             }
@@ -309,6 +366,29 @@ fn classify_known_symbol(module_stem: &str, name: &str) -> Option<ImportResoluti
             | "closesocket"
             | "bind"
             | "connect"
+            | "listen"
+            | "accept"
+            | "getpeername"
+            | "getsockname"
+            | "getsockopt"
+            | "setsockopt"
+            | "ioctlsocket"
+            | "select"
+            | "send"
+            | "recv"
+            | "sendto"
+            | "recvfrom"
+            | "shutdown"
+            | "htonl"
+            | "htons"
+            | "ntohl"
+            | "ntohs"
+            | "inet_addr"
+            | "inet_ntoa"
+            | "gethostbyaddr"
+            | "gethostbyname"
+            | "gethostname"
+            | "__WSAFDIsSet"
             | "getaddrinfo"
             | "freeaddrinfo" => return Some(ImportResolution::HleImplemented),
             _ => return None,
@@ -787,4 +867,69 @@ pub fn audit_imports(pe: &Pe64Image, recorder: &mut FlightRecorder) -> ImportAud
     );
 
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_ws2_32_public_ordinals_and_classifies_them_cleanly() {
+        let expected: &[(u16, &str)] = &[
+            (1, "accept"),
+            (2, "bind"),
+            (3, "closesocket"),
+            (4, "connect"),
+            (5, "getpeername"),
+            (6, "getsockname"),
+            (7, "getsockopt"),
+            (8, "htonl"),
+            (9, "htons"),
+            (10, "ioctlsocket"),
+            (11, "inet_addr"),
+            (12, "inet_ntoa"),
+            (13, "listen"),
+            (14, "ntohl"),
+            (15, "ntohs"),
+            (16, "recv"),
+            (17, "recvfrom"),
+            (18, "select"),
+            (19, "send"),
+            (20, "sendto"),
+            (21, "setsockopt"),
+            (22, "shutdown"),
+            (23, "socket"),
+            (51, "gethostbyaddr"),
+            (52, "gethostbyname"),
+            (57, "gethostname"),
+            (111, "WSAGetLastError"),
+            (112, "WSASetLastError"),
+            (115, "WSAStartup"),
+            (116, "WSACleanup"),
+            (151, "__WSAFDIsSet"),
+        ];
+
+        for &(ord, name) in expected {
+            for dll in ["WS2_32.dll", "ws2_32", "wsock32.dll"] {
+                assert_eq!(
+                    resolve_ordinal_symbol(dll, ord),
+                    Some(name),
+                    "{dll}!#{ord} should resolve to {name}"
+                );
+                assert_eq!(
+                    classify_import(dll, &ImportSymbol::ByOrdinal(ord)),
+                    ImportResolution::HleImplemented,
+                    "{dll}!#{ord} should classify as HleImplemented"
+                );
+            }
+            let hash_label = format!("#{ord}");
+            assert_eq!(resolve_import_symbol_name("WS2_32.dll", &hash_label), name);
+        }
+
+        assert_eq!(resolve_ordinal_symbol("WS2_32.dll", 9999), None);
+        assert_eq!(
+            resolve_ordinal_symbol("GameInput.dll", 1),
+            Some("GameInputCreate")
+        );
+    }
 }

@@ -238,6 +238,7 @@ struct SandboxSocketState {
     rx_stream: Option<Arc<LoopbackTcpPipe>>,
     tx_stream: Option<Arc<LoopbackTcpPipe>>,
     udp_inbox: VecDeque<(SandboxSockAddr, Vec<u8>)>,
+    sock_opts: BTreeMap<(i32, i32), Vec<u8>>,
 }
 
 #[derive(Debug, Default)]
@@ -387,6 +388,7 @@ impl WinsockSandbox {
                 rx_stream: None,
                 tx_stream: None,
                 udp_inbox: VecDeque::new(),
+                sock_opts: BTreeMap::new(),
             },
         );
         g.sockets_created += 1;
@@ -670,6 +672,7 @@ impl WinsockSandbox {
                         rx_stream: Some(p.server_rx),
                         tx_stream: Some(p.server_tx),
                         udp_inbox: VecDeque::new(),
+                        sock_opts: BTreeMap::new(),
                     },
                 );
                 g.sockets_created += 1;
@@ -1145,6 +1148,132 @@ impl WinsockSandbox {
         g.sockets.get(&sock).and_then(|s| s.bound_addr)
     }
 
+    /// `getpeername(s, name, namelen)` shim returning the connected loopback peer address.
+    pub fn peer_addr(&self, sock: u64, recorder: &FlightRecorder) -> Result<SandboxSockAddr, i32> {
+        let g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        recorder.record_hle_call(WS2_32_DLL, "getpeername", HleCallDisposition::Handled);
+        if g.wsa_refcount == 0 {
+            self.set_last_error(WSANOTINITIALISED);
+            return Err(WSANOTINITIALISED);
+        }
+        let Some(st) = g.sockets.get(&sock) else {
+            self.set_last_error(WSAENOTSOCK);
+            return Err(WSAENOTSOCK);
+        };
+        let Some(peer) = st.connected_peer else {
+            self.set_last_error(WSAENOTCONN);
+            return Err(WSAENOTCONN);
+        };
+        self.set_last_error(WSA_SUCCESS);
+        Ok(peer)
+    }
+
+    /// `setsockopt(s, level, optname, optval, optlen)` shim storing synthetic per-socket options.
+    pub fn set_sock_opt(
+        &self,
+        sock: u64,
+        level: i32,
+        optname: i32,
+        val: &[u8],
+        recorder: &FlightRecorder,
+    ) -> i32 {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        recorder.record_hle_call(WS2_32_DLL, "setsockopt", HleCallDisposition::Handled);
+        if g.wsa_refcount == 0 {
+            self.set_last_error(WSANOTINITIALISED);
+            return SOCKET_ERROR;
+        }
+        let Some(st) = g.sockets.get_mut(&sock) else {
+            self.set_last_error(WSAENOTSOCK);
+            return SOCKET_ERROR;
+        };
+        st.sock_opts.insert((level, optname), val.to_vec());
+        self.set_last_error(WSA_SUCCESS);
+        WSA_SUCCESS
+    }
+
+    /// `getsockopt(s, level, optname, optval, optlen)` shim querying synthetic socket options.
+    pub fn get_sock_opt(
+        &self,
+        sock: u64,
+        level: i32,
+        optname: i32,
+        recorder: &FlightRecorder,
+    ) -> Result<Vec<u8>, i32> {
+        let g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        recorder.record_hle_call(WS2_32_DLL, "getsockopt", HleCallDisposition::Handled);
+        if g.wsa_refcount == 0 {
+            self.set_last_error(WSANOTINITIALISED);
+            return Err(WSANOTINITIALISED);
+        }
+        let Some(st) = g.sockets.get(&sock) else {
+            self.set_last_error(WSAENOTSOCK);
+            return Err(WSAENOTSOCK);
+        };
+        const SOL_SOCKET: i32 = 0xFFFF;
+        const SO_ERROR: i32 = 0x1007;
+        const SO_TYPE: i32 = 0x1008;
+        let bytes = if let Some(stored) = st.sock_opts.get(&(level, optname)) {
+            stored.clone()
+        } else if level == SOL_SOCKET && optname == SO_ERROR {
+            let err = if st.connect_failed {
+                WSAECONNREFUSED
+            } else {
+                0
+            };
+            err.to_le_bytes().to_vec()
+        } else if level == SOL_SOCKET && optname == SO_TYPE {
+            st.sock_type.to_le_bytes().to_vec()
+        } else {
+            0i32.to_le_bytes().to_vec()
+        };
+        self.set_last_error(WSA_SUCCESS);
+        Ok(bytes)
+    }
+
+    /// `shutdown(s, how)` shim closing receive (`0`), send (`1`), or both (`2`) loopback halves.
+    pub fn shutdown(&self, sock: u64, how: i32, recorder: &FlightRecorder) -> i32 {
+        let g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        recorder.record_hle_call(WS2_32_DLL, "shutdown", HleCallDisposition::Handled);
+        if g.wsa_refcount == 0 {
+            self.set_last_error(WSANOTINITIALISED);
+            return SOCKET_ERROR;
+        }
+        let Some(st) = g.sockets.get(&sock) else {
+            self.set_last_error(WSAENOTSOCK);
+            return SOCKET_ERROR;
+        };
+        if !(0..=2).contains(&how) {
+            self.set_last_error(WSAEINVAL);
+            return SOCKET_ERROR;
+        }
+        if matches!(how, 0 | 2) {
+            if let Some(ref rx) = st.rx_stream {
+                rx.closed.store(true, Ordering::Release);
+            }
+        }
+        if matches!(how, 1 | 2) {
+            if let Some(ref tx) = st.tx_stream {
+                tx.closed.store(true, Ordering::Release);
+            }
+        }
+        self.cv.notify_all();
+        self.set_last_error(WSA_SUCCESS);
+        WSA_SUCCESS
+    }
+
     /// Returns snapshot telemetry counters for the offline Winsock sandbox.
     #[must_use]
     pub fn stats(&self) -> WinsockSandboxStats {
@@ -1409,5 +1538,22 @@ mod tests {
             )
             .unwrap();
         assert_eq!(ready.except, vec![closed_tcp]);
+
+        // getpeername, setsockopt/getsockopt, and shutdown
+        assert_eq!(ws.peer_addr(client, &rec), Ok(laddr));
+        assert_eq!(
+            ws.set_sock_opt(client, 0xFFFF, 0x0004, &1i32.to_le_bytes(), &rec),
+            WSA_SUCCESS
+        );
+        assert_eq!(
+            ws.get_sock_opt(client, 0xFFFF, 0x0004, &rec),
+            Ok(1i32.to_le_bytes().to_vec())
+        );
+        assert_eq!(
+            ws.get_sock_opt(client, 0xFFFF, 0x1008, &rec),
+            Ok(SOCK_STREAM.to_le_bytes().to_vec())
+        );
+        assert_eq!(ws.shutdown(client, 1, &rec), WSA_SUCCESS);
+        assert_eq!(ws.send(client, b"after-shutdown", &rec), SOCKET_ERROR);
     }
 }

@@ -967,6 +967,10 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "CreateFileMappingW"
                 | "CreateFileW"
                 | "CreateIoCompletionPort"
+                | "CreateMutexA"
+                | "CreateMutexExA"
+                | "CreateMutexExW"
+                | "CreateMutexW"
                 | "CreateNamedPipeW"
                 | "CreateSemaphoreExW"
                 | "CreateSemaphoreW"
@@ -1077,11 +1081,15 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "InitializeCriticalSection"
                 | "InitializeCriticalSectionAndSpinCount"
                 | "InitializeCriticalSectionEx"
+                | "InitializeSListHead"
                 | "InitializeSRWLock"
                 | "InitOnceBeginInitialize"
                 | "InitOnceComplete"
                 | "InitOnceExecuteOnce"
                 | "InitOnceInitialize"
+                | "InterlockedFlushSList"
+                | "InterlockedPopEntrySList"
+                | "InterlockedPushEntrySList"
                 | "IsDebuggerPresent"
                 | "IsProcessorFeaturePresent"
                 | "IsThreadAFiber"
@@ -1095,20 +1103,26 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "LocalAlloc"
                 | "LocalFree"
                 | "LocalReAlloc"
+                | "lstrlenA"
+                | "lstrlenW"
                 | "MapViewOfFile"
                 | "MapViewOfFile3"
                 | "Module32FirstW"
                 | "Module32NextW"
                 | "MultiByteToWideChar"
+                | "OpenMutexA"
+                | "OpenMutexW"
                 | "OutputDebugStringA"
                 | "OutputDebugStringW"
                 | "PostQueuedCompletionStatus"
+                | "QueryDepthSList"
                 | "QueryPerformanceCounter"
                 | "QueryPerformanceFrequency"
                 | "QueryThreadCycleTime"
                 | "RaiseException"
                 | "ReadFile"
                 | "ReadFileEx"
+                | "ReleaseMutex"
                 | "ReleaseSemaphore"
                 | "ReleaseSRWLockExclusive"
                 | "ReleaseSRWLockShared"
@@ -1203,10 +1217,15 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "RtlInitializeCriticalSection"
                 | "RtlInitializeCriticalSectionAndSpinCount"
                 | "RtlInitializeCriticalSectionEx"
+                | "RtlInitializeSListHead"
                 | "RtlInitializeSRWLock"
+                | "RtlInterlockedFlushSList"
+                | "RtlInterlockedPopEntrySList"
+                | "RtlInterlockedPushEntrySList"
                 | "RtlLeaveCriticalSection"
                 | "RtlLookupFunctionEntry"
                 | "RtlNtStatusToDosError"
+                | "RtlQueryDepthSList"
                 | "RtlReAllocateHeap"
                 | "RtlReleaseSRWLockExclusive"
                 | "RtlReleaseSRWLockShared"
@@ -1314,6 +1333,7 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "_c_exit"
                 | "_cexit"
                 | "_chkstk"
+                | "_configthreadlocale"
                 | "_configure_narrow_argv"
                 | "_configure_wide_argv"
                 | "_crt_at_quick_exit"
@@ -1326,6 +1346,7 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "_fpreset"
                 | "_get_initial_narrow_environment"
                 | "_get_initial_wide_environment"
+                | "_get_fmode"
                 | "_initialize_narrow_environment"
                 | "_initialize_onexit_table"
                 | "_initialize_wide_environment"
@@ -1334,8 +1355,10 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "_onexit"
                 | "_purecall"
                 | "_register_onexit_function"
+                | "_register_thread_local_exe_atexit_callback"
                 | "_seh_filter_exe"
                 | "_set_app_type"
+                | "_set_fmode"
                 | "_set_invalid_parameter_handler"
                 | "_set_new_mode"
                 | "_stricmp"
@@ -1344,24 +1367,35 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "atan2f"
                 | "atexit"
                 | "calloc"
+                | "cbrt"
+                | "cbrtf"
                 | "ceil"
                 | "ceilf"
                 | "cos"
                 | "cosf"
                 | "exit"
                 | "exp"
+                | "exp2"
+                | "exp2f"
                 | "expf"
                 | "fabs"
                 | "fabsf"
                 | "fflush"
                 | "floor"
                 | "floorf"
+                | "fmod"
+                | "fmodf"
                 | "fprintf"
                 | "free"
                 | "fwrite"
+                | "hypot"
+                | "hypotf"
                 | "ldexp"
                 | "log"
                 | "log10"
+                | "log10f"
+                | "log2"
+                | "log2f"
                 | "logf"
                 | "malloc"
                 | "memcmp"
@@ -1374,6 +1408,8 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "puts"
                 | "rand"
                 | "realloc"
+                | "round"
+                | "roundf"
                 | "signal"
                 | "sin"
                 | "sinf"
@@ -1388,17 +1424,25 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "tan"
                 | "tanf"
                 | "tanh"
+                | "tanhf"
                 | "terminate"
+                | "trunc"
+                | "truncf"
                 | "vfprintf"
                 | "wcscmp"
                 | "wcslen"
         ),
-        "vcruntime140.dll" => matches!(
+        "vcruntime140.dll" | "vcruntime140_1.dll" => matches!(
             sym_name,
             "___chkstk_ms"
                 | "__C_specific_handler"
+                | "__CxxFrameHandler3"
+                | "__CxxFrameHandler4"
                 | "__chkstk"
+                | "__current_exception"
+                | "__current_exception_context"
                 | "_chkstk"
+                | "_CxxThrowException"
                 | "_purecall"
                 | "memcmp"
                 | "memcpy"
@@ -1407,18 +1451,32 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
         ),
         "ws2_32.dll" | "wsock32.dll" => matches!(
             sym_name,
-            "accept"
+            "__WSAFDIsSet"
+                | "accept"
                 | "bind"
                 | "closesocket"
                 | "connect"
+                | "gethostbyaddr"
+                | "gethostbyname"
+                | "gethostname"
+                | "getpeername"
                 | "getsockname"
+                | "getsockopt"
+                | "htonl"
+                | "htons"
+                | "inet_addr"
+                | "inet_ntoa"
                 | "ioctlsocket"
                 | "listen"
+                | "ntohl"
+                | "ntohs"
                 | "recv"
                 | "recvfrom"
                 | "select"
                 | "send"
                 | "sendto"
+                | "setsockopt"
+                | "shutdown"
                 | "socket"
                 | "WSACleanup"
                 | "WSAGetLastError"
@@ -1514,6 +1572,8 @@ fn is_hle_intercepted_symbol(
                 | "recv"
                 | "sendto"
                 | "recvfrom"
+                | "gethostbyname"
+                | "gethostbyaddr"
         ),
         "bcrypt.dll" => sym_name == "BCryptGenRandom",
         "kernel32.dll" | "kernelbase.dll" => matches!(
@@ -1785,10 +1845,58 @@ mod x64_shared {
                 | "RtlUnwindEx"
                 | "RtlVirtualUnwind"
                 | "__C_specific_handler"
+                | "__CxxFrameHandler3"
+                | "__CxxFrameHandler4"
                 | "__chkstk"
                 | "_chkstk"
                 | "___chkstk_ms"
         )
+    }
+
+    #[repr(C)]
+    pub(super) struct Win64Hostent {
+        pub(super) h_name: *const u8,
+        pub(super) h_aliases: *const *const u8,
+        pub(super) h_addrtype: i16,
+        pub(super) h_length: i16,
+        pub(super) _pad: u32,
+        pub(super) h_addr_list: *const *const u8,
+    }
+
+    pub(super) struct LoopbackHostentStorage {
+        name: [u8; 10],
+        addr: [u8; 4],
+        aliases: [*const u8; 1],
+        addrs: [*const u8; 2],
+        hostent: Win64Hostent,
+    }
+
+    impl LoopbackHostentStorage {
+        pub(super) fn new() -> Self {
+            Self {
+                name: *b"localhost\0",
+                addr: [127, 0, 0, 1],
+                aliases: [ptr::null()],
+                addrs: [ptr::null(); 2],
+                hostent: Win64Hostent {
+                    h_name: ptr::null(),
+                    h_aliases: ptr::null(),
+                    h_addrtype: 2, // AF_INET
+                    h_length: 4,
+                    _pad: 0,
+                    h_addr_list: ptr::null(),
+                },
+            }
+        }
+
+        pub(super) fn as_hostent_ptr(&mut self) -> *mut Win64Hostent {
+            self.hostent.h_name = self.name.as_ptr();
+            self.hostent.h_aliases = self.aliases.as_ptr();
+            self.addrs[0] = self.addr.as_ptr();
+            self.addrs[1] = ptr::null();
+            self.hostent.h_addr_list = self.addrs.as_ptr();
+            &raw mut self.hostent
+        }
     }
 
     pub(super) fn to_wide_z(s: &str) -> Vec<u16> {
@@ -2556,6 +2664,16 @@ mod win64_exec {
             if canonical_dll == "kernelbase.dll" {
                 return map
                     .get(&("kernel32.dll".to_owned(), resolved_sym.to_owned()))
+                    .copied();
+            }
+            if canonical_dll == "wsock32.dll" {
+                return map
+                    .get(&("ws2_32.dll".to_owned(), resolved_sym.to_owned()))
+                    .copied();
+            }
+            if canonical_dll == "vcruntime140_1.dll" {
+                return map
+                    .get(&("vcruntime140.dll".to_owned(), resolved_sym.to_owned()))
                     .copied();
             }
             None
@@ -4238,6 +4356,72 @@ mod win64_exec {
         -1
     }
 
+    thread_local! {
+        static WIN_LOOPBACK_HOSTENT: std::cell::UnsafeCell<LoopbackHostentStorage> =
+            std::cell::UnsafeCell::new(LoopbackHostentStorage::new());
+    }
+
+    unsafe extern "win64" fn hle_ws2_gethostbyname(name: *const u8) -> *mut Win64Hostent {
+        let host = read_cstr(name).unwrap_or_default();
+        let lower = host.trim().to_ascii_lowercase();
+        let is_local = lower.is_empty() || lower == "localhost" || lower == "127.0.0.1";
+        if let Some(env) = ExternalExecEnv::get_env() {
+            if !is_local {
+                env.recorder.record_hle_call(
+                    "ws2_32.dll",
+                    "gethostbyname_blocked_ext",
+                    HleCallDisposition::Handled,
+                );
+                if let Some(set_err) = env.ws2.wsa_set_last_error {
+                    set_err(10065);
+                }
+                return ptr::null_mut();
+            }
+            env.recorder.record_hle_call(
+                "ws2_32.dll",
+                "gethostbyname",
+                HleCallDisposition::Handled,
+            );
+        }
+        if is_local {
+            WIN_LOOPBACK_HOSTENT.with(|cell| (*cell.get()).as_hostent_ptr())
+        } else {
+            ptr::null_mut()
+        }
+    }
+
+    unsafe extern "win64" fn hle_ws2_gethostbyaddr(
+        addr: *const u8,
+        len: i32,
+        af: i32,
+    ) -> *mut Win64Hostent {
+        let is_local =
+            af == 2 && len == 4 && !addr.is_null() && std::slice::from_raw_parts(addr, 4)[0] == 127;
+        if let Some(env) = ExternalExecEnv::get_env() {
+            if !is_local {
+                env.recorder.record_hle_call(
+                    "ws2_32.dll",
+                    "gethostbyaddr_blocked_ext",
+                    HleCallDisposition::Handled,
+                );
+                if let Some(set_err) = env.ws2.wsa_set_last_error {
+                    set_err(10065);
+                }
+                return ptr::null_mut();
+            }
+            env.recorder.record_hle_call(
+                "ws2_32.dll",
+                "gethostbyaddr",
+                HleCallDisposition::Handled,
+            );
+        }
+        if is_local {
+            WIN_LOOPBACK_HOSTENT.with(|cell| (*cell.get()).as_hostent_ptr())
+        } else {
+            ptr::null_mut()
+        }
+    }
+
     fn hle_target_addr_for(
         canonical_dll: &str,
         sym_name: &str,
@@ -4473,6 +4657,12 @@ mod win64_exec {
             ("ws2_32.dll" | "wsock32.dll", "recv") => hle_ws2_recv as *const () as usize,
             ("ws2_32.dll" | "wsock32.dll", "sendto") => hle_ws2_sendto as *const () as usize,
             ("ws2_32.dll" | "wsock32.dll", "recvfrom") => hle_ws2_recvfrom as *const () as usize,
+            ("ws2_32.dll" | "wsock32.dll", "gethostbyname") => {
+                hle_ws2_gethostbyname as *const () as usize
+            }
+            ("ws2_32.dll" | "wsock32.dll", "gethostbyaddr") => {
+                hle_ws2_gethostbyaddr as *const () as usize
+            }
             _ => return None,
         };
         Some(addr as u64)
@@ -4548,6 +4738,25 @@ mod win64_exec {
         ("xaudio2_9.dll", "XAudio2Create"),
         ("xaudio2_9redist.dll", "XAudio2Create"),
         ("gameinput.dll", "GameInputCreate"),
+        ("ws2_32.dll", "WSAStartup"),
+        ("ws2_32.dll", "WSACleanup"),
+        ("ws2_32.dll", "WSAGetLastError"),
+        ("ws2_32.dll", "WSASetLastError"),
+        ("ws2_32.dll", "socket"),
+        ("ws2_32.dll", "closesocket"),
+        ("ws2_32.dll", "bind"),
+        ("ws2_32.dll", "connect"),
+        ("ws2_32.dll", "listen"),
+        ("ws2_32.dll", "accept"),
+        ("ws2_32.dll", "getsockname"),
+        ("ws2_32.dll", "ioctlsocket"),
+        ("ws2_32.dll", "select"),
+        ("ws2_32.dll", "send"),
+        ("ws2_32.dll", "recv"),
+        ("ws2_32.dll", "sendto"),
+        ("ws2_32.dll", "recvfrom"),
+        ("ws2_32.dll", "gethostbyname"),
+        ("ws2_32.dll", "gethostbyaddr"),
     ];
 
     struct GuestMainThreadArgs {
@@ -5812,9 +6021,229 @@ mod tests {
         assert!(!x64_shared::is_direct_unwind_intrinsic("GetTickCount64"));
     }
 
+    fn build_custom_pe64(
+        dlls: &[(&str, &[&str])],
+        tls_callback_rva: Option<u32>,
+    ) -> (Vec<u8>, BTreeMap<(String, String), u32>) {
+        let mut img = vec![0u8; 0x8000];
+        let e_lfanew: u32 = 0x80;
+        write_u16(&mut img, 0x00, IMAGE_DOS_SIGNATURE);
+        write_u32(&mut img, 0x3C, e_lfanew);
+
+        let nt = e_lfanew as usize;
+        write_u32(&mut img, nt, IMAGE_NT_SIGNATURE);
+        write_u16(&mut img, nt + 4, IMAGE_FILE_MACHINE_AMD64);
+        write_u16(&mut img, nt + 6, 7);
+        write_u16(&mut img, nt + 20, 240);
+        write_u16(&mut img, nt + 22, 0x0022);
+
+        let opt = nt + 24;
+        write_u16(&mut img, opt, IMAGE_NT_OPTIONAL_HDR64_MAGIC);
+        write_u32(&mut img, opt + 4, 0x1000);
+        write_u32(&mut img, opt + 16, 0x1000);
+        write_u64(&mut img, opt + 24, TEST_BASE);
+        write_u32(&mut img, opt + 32, 0x1000);
+        write_u32(&mut img, opt + 36, 0x200);
+        write_u32(&mut img, opt + 56, 0x8000);
+        write_u32(&mut img, opt + 60, 0x400);
+        write_u16(&mut img, opt + 68, 3);
+        write_u16(
+            &mut img,
+            opt + 70,
+            IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE | IMAGE_DLLCHARACTERISTICS_NX_COMPAT | 0x0020,
+        );
+        write_u32(&mut img, opt + 108, 16);
+
+        let dd = opt + 112;
+        write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_IMPORT * 8, 0x4000);
+        write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_IMPORT * 8 + 4, 0x1000);
+        write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_EXCEPTION * 8, 0x5000);
+        write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_EXCEPTION * 8 + 4, 12);
+        write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_BASERELOC * 8, 0x7000);
+        write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_BASERELOC * 8 + 4, 12);
+        write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_TLS * 8, 0x6000);
+        write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_TLS * 8 + 4, 40);
+
+        let sec_defs = [
+            (".text", 0x1000u32, 0x1000u32, 0x6000_0020u32),
+            (".rdata", 0x2000, 0x1000, 0x4000_0040),
+            (".data", 0x3000, 0x1000, 0xC000_0040),
+            (".idata", 0x4000, 0x1000, 0x4000_0040),
+            (".pdata", 0x5000, 0x1000, 0x4000_0040),
+            (".tls", 0x6000, 0x1000, 0xC000_0040),
+            (".reloc", 0x7000, 0x1000, 0x4000_0040),
+        ];
+        for (idx, (name, rva, sz, chars)) in sec_defs.iter().enumerate() {
+            let o = opt + 240 + idx * 40;
+            img[o..o + name.len()].copy_from_slice(name.as_bytes());
+            write_u32(&mut img, o + 8, *sz);
+            write_u32(&mut img, o + 12, *rva);
+            write_u32(&mut img, o + 16, *sz);
+            write_u32(&mut img, o + 20, *rva);
+            write_u32(&mut img, o + 36, *chars);
+        }
+
+        let mut oft_cur = 0x4100u32;
+        let mut iat_cur = 0x4400u32;
+        let mut str_cur = 0x4700u32;
+        let mut slot_rvas = BTreeMap::new();
+        assert!((dlls.len() + 1) * 20 <= 0x100);
+        for (d_idx, (dll, syms)) in dlls.iter().enumerate() {
+            let desc_off = 0x4000 + d_idx * 20;
+            let dll_rva = str_cur;
+            str_cur += write_cstr(&mut img, str_cur as usize, dll) as u32;
+            write_u32(&mut img, desc_off, oft_cur);
+            write_u32(&mut img, desc_off + 12, dll_rva);
+            write_u32(&mut img, desc_off + 16, iat_cur);
+            for &sym in *syms {
+                if let Some(ord) = sym.strip_prefix('#').and_then(|s| s.parse::<u16>().ok()) {
+                    let val = 0x8000_0000_0000_0000u64 | u64::from(ord);
+                    write_u64(&mut img, oft_cur as usize, val);
+                    write_u64(&mut img, iat_cur as usize, val);
+                } else {
+                    let hn_rva = str_cur;
+                    write_u16(&mut img, hn_rva as usize, 0);
+                    let written = write_cstr(&mut img, (hn_rva + 2) as usize, sym);
+                    str_cur += ((2 + written + 1) & !1) as u32;
+                    write_u64(&mut img, oft_cur as usize, u64::from(hn_rva));
+                    write_u64(&mut img, iat_cur as usize, u64::from(hn_rva));
+                }
+                slot_rvas.insert(((*dll).to_owned(), sym.to_owned()), iat_cur);
+                oft_cur += 8;
+                iat_cur += 8;
+            }
+            write_u64(&mut img, oft_cur as usize, 0);
+            write_u64(&mut img, iat_cur as usize, 0);
+            oft_cur += 8;
+            iat_cur += 8;
+        }
+        assert!(oft_cur <= 0x4400 && iat_cur <= 0x4700 && str_cur <= 0x5000);
+
+        // Static TLS at 0x6000 (.data template at 0x3020, index at 0x3010)
+        write_u64(&mut img, 0x3020, 0x1122_3344_5566_7788);
+        write_u64(&mut img, 0x6000, TEST_BASE + 0x3020);
+        write_u64(&mut img, 0x6008, TEST_BASE + 0x3028);
+        write_u64(&mut img, 0x6010, TEST_BASE + 0x3010);
+        if let Some(cb_rva) = tls_callback_rva {
+            write_u64(&mut img, 0x3050, TEST_BASE + u64::from(cb_rva));
+            write_u64(&mut img, 0x3058, 0);
+            write_u64(&mut img, 0x6018, TEST_BASE + 0x3050);
+        } else {
+            write_u64(&mut img, 0x6018, 0);
+        }
+        write_u32(&mut img, 0x6020, 8);
+
+        // .reloc block at 0x7000 patching 0x3040 (points to TEST_BASE + 0x2000)
+        write_u64(&mut img, 0x3040, TEST_BASE + 0x2000);
+        write_u32(&mut img, 0x7000, 0x3000);
+        write_u32(&mut img, 0x7004, 12);
+        write_u16(&mut img, 0x7008, (10u16 << 12) | 0x0040);
+        write_u16(&mut img, 0x700A, 0);
+
+        // Minimal .pdata + UNWIND_INFO
+        img[0x2010] = 0x01;
+        img[0x2011] = 0x04;
+        img[0x2012] = 0x01;
+        img[0x2013] = 0x00;
+        img[0x2014] = 0x04;
+        img[0x2015] = 0x82;
+        write_u32(&mut img, 0x5000, 0x1000);
+        write_u32(&mut img, 0x5004, 0x1400);
+        write_u32(&mut img, 0x5008, 0x2010);
+
+        (img, slot_rvas)
+    }
+
+    #[test]
+    fn entry47_msvc_ucrt_vcruntime_slist_mutex_and_ws2_ordinals_catalog_covers_all_imports() {
+        let (img, _slots) = build_custom_pe64(
+            &[
+                (
+                    "KERNEL32.dll",
+                    &[
+                        "InitializeSListHead",
+                        "InterlockedPushEntrySList",
+                        "InterlockedPopEntrySList",
+                        "InterlockedFlushSList",
+                        "QueryDepthSList",
+                        "lstrlenW",
+                        "lstrlenA",
+                        "CreateMutexA",
+                        "CreateMutexW",
+                        "OpenMutexA",
+                        "OpenMutexW",
+                        "ReleaseMutex",
+                    ],
+                ),
+                (
+                    "WS2_32.dll",
+                    &[
+                        "#1", "#2", "#3", "#4", "#5", "#6", "#7", "#8", "#9", "#10", "#11", "#12",
+                        "#13", "#14", "#15", "#16", "#17", "#18", "#19", "#20", "#21", "#22",
+                        "#23", "#51", "#52", "#57", "#111", "#112", "#115", "#116", "#151",
+                    ],
+                ),
+                (
+                    "VCRUNTIME140.dll",
+                    &[
+                        "__current_exception_context",
+                        "__current_exception",
+                        "__CxxFrameHandler3",
+                        "__CxxFrameHandler4",
+                        "_CxxThrowException",
+                    ],
+                ),
+                (
+                    "api-ms-win-crt-math-l1-1-0.dll",
+                    &[
+                        "tanhf", "log2", "log2f", "log10f", "fmod", "round", "fmodf", "roundf",
+                        "trunc", "truncf", "tanh", "exp2", "exp2f", "cbrt", "cbrtf", "hypot",
+                        "hypotf",
+                    ],
+                ),
+                (
+                    "api-ms-win-crt-runtime-l1-1-0.dll",
+                    &["_register_thread_local_exe_atexit_callback"],
+                ),
+                (
+                    "api-ms-win-crt-stdio-l1-1-0.dll",
+                    &["_set_fmode", "_get_fmode"],
+                ),
+                ("api-ms-win-crt-locale-l1-1-0.dll", &["_configthreadlocale"]),
+            ],
+            None,
+        );
+        let inspection = inspect_external_pe64_bytes(&img, "entry47_msvc_probe.exe", false)
+            .expect("inspect synthetic MSVC ordinal PE64");
+        assert_eq!(inspection.unresolved_imports, 0);
+        assert_eq!(
+            inspection.linux_unresolved_imports, 0,
+            "remaining Linux unresolved imports: {:?}",
+            inspection.linux_unresolved_symbols
+        );
+        assert_eq!(
+            inspection.hle_intercepted_imports + inspection.host_forwarded_imports,
+            inspection.total_imports
+        );
+        assert!(inspection.hle_intercepted_imports >= 19);
+        assert_eq!(
+            inspection.linux_hle_handled_imports,
+            inspection.total_imports
+        );
+        assert_eq!(inspection.per_dll.len(), 7);
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     mod linux_e2e_tests {
         use super::*;
+
+        fn write_utf16_z(buf: &mut [u8], rva: usize, text: &str) {
+            let mut cur = rva;
+            for u in text.encode_utf16().chain(std::iter::once(0u16)) {
+                write_u16(buf, cur, u);
+                cur += 2;
+            }
+        }
 
         fn emit_prolog(asm: &mut X64Asm<'_>, stack_alloc: u32) {
             // push rbp; mov rbp, rsp; push rbx; push rsi; push rdi; sub rsp, imm32
@@ -5838,139 +6267,6 @@ mod tests {
                 asm.patch_rel32(imm_off, target_rva);
                 emit_ret_code(asm, stack_alloc, code);
             }
-        }
-
-        fn write_utf16_z(buf: &mut [u8], rva: usize, text: &str) {
-            let mut cur = rva;
-            for u in text.encode_utf16().chain(std::iter::once(0u16)) {
-                write_u16(buf, cur, u);
-                cur += 2;
-            }
-        }
-
-        fn build_custom_pe64(
-            dlls: &[(&str, &[&str])],
-            tls_callback_rva: Option<u32>,
-        ) -> (Vec<u8>, BTreeMap<(String, String), u32>) {
-            let mut img = vec![0u8; 0x8000];
-            let e_lfanew: u32 = 0x80;
-            write_u16(&mut img, 0x00, IMAGE_DOS_SIGNATURE);
-            write_u32(&mut img, 0x3C, e_lfanew);
-
-            let nt = e_lfanew as usize;
-            write_u32(&mut img, nt, IMAGE_NT_SIGNATURE);
-            write_u16(&mut img, nt + 4, IMAGE_FILE_MACHINE_AMD64);
-            write_u16(&mut img, nt + 6, 7);
-            write_u16(&mut img, nt + 20, 240);
-            write_u16(&mut img, nt + 22, 0x0022);
-
-            let opt = nt + 24;
-            write_u16(&mut img, opt, IMAGE_NT_OPTIONAL_HDR64_MAGIC);
-            write_u32(&mut img, opt + 4, 0x1000);
-            write_u32(&mut img, opt + 16, 0x1000);
-            write_u64(&mut img, opt + 24, TEST_BASE);
-            write_u32(&mut img, opt + 32, 0x1000);
-            write_u32(&mut img, opt + 36, 0x200);
-            write_u32(&mut img, opt + 56, 0x8000);
-            write_u32(&mut img, opt + 60, 0x400);
-            write_u16(&mut img, opt + 68, 3);
-            write_u16(
-                &mut img,
-                opt + 70,
-                IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE | IMAGE_DLLCHARACTERISTICS_NX_COMPAT | 0x0020,
-            );
-            write_u32(&mut img, opt + 108, 16);
-
-            let dd = opt + 112;
-            write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_IMPORT * 8, 0x4000);
-            write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_IMPORT * 8 + 4, 0x600);
-            write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_EXCEPTION * 8, 0x5000);
-            write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_EXCEPTION * 8 + 4, 12);
-            write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_BASERELOC * 8, 0x7000);
-            write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_BASERELOC * 8 + 4, 12);
-            write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_TLS * 8, 0x6000);
-            write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_TLS * 8 + 4, 40);
-
-            let sec_defs = [
-                (".text", 0x1000u32, 0x1000u32, 0x6000_0020u32),
-                (".rdata", 0x2000, 0x1000, 0x4000_0040),
-                (".data", 0x3000, 0x1000, 0xC000_0040),
-                (".idata", 0x4000, 0x1000, 0x4000_0040),
-                (".pdata", 0x5000, 0x1000, 0x4000_0040),
-                (".tls", 0x6000, 0x1000, 0xC000_0040),
-                (".reloc", 0x7000, 0x1000, 0x4000_0040),
-            ];
-            for (idx, (name, rva, sz, chars)) in sec_defs.iter().enumerate() {
-                let o = opt + 240 + idx * 40;
-                img[o..o + name.len()].copy_from_slice(name.as_bytes());
-                write_u32(&mut img, o + 8, *sz);
-                write_u32(&mut img, o + 12, *rva);
-                write_u32(&mut img, o + 16, *sz);
-                write_u32(&mut img, o + 20, *rva);
-                write_u32(&mut img, o + 36, *chars);
-            }
-
-            let mut oft_cur = 0x4100u32;
-            let mut iat_cur = 0x4200u32;
-            let mut str_cur = 0x4400u32;
-            let mut slot_rvas = BTreeMap::new();
-            for (d_idx, (dll, syms)) in dlls.iter().enumerate() {
-                let desc_off = 0x4000 + d_idx * 20;
-                let dll_rva = str_cur;
-                str_cur += write_cstr(&mut img, str_cur as usize, dll) as u32;
-                write_u32(&mut img, desc_off, oft_cur);
-                write_u32(&mut img, desc_off + 12, dll_rva);
-                write_u32(&mut img, desc_off + 16, iat_cur);
-                for &sym in *syms {
-                    let hn_rva = str_cur;
-                    write_u16(&mut img, hn_rva as usize, 0);
-                    let written = write_cstr(&mut img, (hn_rva + 2) as usize, sym);
-                    str_cur += ((2 + written + 1) & !1) as u32;
-                    write_u64(&mut img, oft_cur as usize, u64::from(hn_rva));
-                    write_u64(&mut img, iat_cur as usize, u64::from(hn_rva));
-                    slot_rvas.insert(((*dll).to_owned(), sym.to_owned()), iat_cur);
-                    oft_cur += 8;
-                    iat_cur += 8;
-                }
-                write_u64(&mut img, oft_cur as usize, 0);
-                write_u64(&mut img, iat_cur as usize, 0);
-                oft_cur += 8;
-                iat_cur += 8;
-            }
-
-            // Static TLS at 0x6000 (.data template at 0x3020, index at 0x3010)
-            write_u64(&mut img, 0x3020, 0x1122_3344_5566_7788);
-            write_u64(&mut img, 0x6000, TEST_BASE + 0x3020);
-            write_u64(&mut img, 0x6008, TEST_BASE + 0x3028);
-            write_u64(&mut img, 0x6010, TEST_BASE + 0x3010);
-            if let Some(cb_rva) = tls_callback_rva {
-                write_u64(&mut img, 0x3050, TEST_BASE + u64::from(cb_rva));
-                write_u64(&mut img, 0x3058, 0);
-                write_u64(&mut img, 0x6018, TEST_BASE + 0x3050);
-            } else {
-                write_u64(&mut img, 0x6018, 0);
-            }
-            write_u32(&mut img, 0x6020, 8);
-
-            // .reloc block at 0x7000 patching 0x3040 (points to TEST_BASE + 0x2000)
-            write_u64(&mut img, 0x3040, TEST_BASE + 0x2000);
-            write_u32(&mut img, 0x7000, 0x3000);
-            write_u32(&mut img, 0x7004, 12);
-            write_u16(&mut img, 0x7008, (10u16 << 12) | 0x0040);
-            write_u16(&mut img, 0x700A, 0);
-
-            // Minimal .pdata + UNWIND_INFO
-            img[0x2010] = 0x01;
-            img[0x2011] = 0x04;
-            img[0x2012] = 0x01;
-            img[0x2013] = 0x00;
-            img[0x2014] = 0x04;
-            img[0x2015] = 0x82;
-            write_u32(&mut img, 0x5000, 0x1000);
-            write_u32(&mut img, 0x5004, 0x1400);
-            write_u32(&mut img, 0x5008, 0x2010);
-
-            (img, slot_rvas)
         }
 
         #[test]
@@ -6723,7 +7019,7 @@ mod tests {
                 emit_fail_blocks(&mut asm, frame);
                 asm.cursor as u32
             };
-            assert!(code_len < 0x800);
+            assert!(code_len < 0xE00);
 
             write_u32(&mut img, 0x5004, 0x1000 + code_len);
 
@@ -6745,6 +7041,511 @@ mod tests {
             assert_eq!(rep.wx_violations, 0);
             assert_eq!(rep.inspection.linux_unresolved_imports, 0);
             assert!(rep.hle_calls_recorded >= 25);
+        }
+
+        #[test]
+        fn linux_x86_64_pe64_entry47_msvc_slist_mutex_ws2_ordinals_ucrt_vcrt_e2e() {
+            let (mut img, slots) = build_custom_pe64(
+                &[
+                    (
+                        "KERNEL32.dll",
+                        &[
+                            "InitializeSListHead",
+                            "InterlockedPushEntrySList",
+                            "InterlockedPopEntrySList",
+                            "InterlockedFlushSList",
+                            "QueryDepthSList",
+                            "lstrlenW",
+                            "CreateMutexA",
+                            "OpenMutexA",
+                            "WaitForSingleObject",
+                            "ReleaseMutex",
+                            "CloseHandle",
+                            "ExitProcess",
+                        ],
+                    ),
+                    (
+                        "WS2_32.dll",
+                        &[
+                            "#1", "#2", "#3", "#4", "#6", "#8", "#9", "#10", "#13", "#16", "#17",
+                            "#18", "#19", "#20", "#23", "#111", "#115", "#116",
+                        ],
+                    ),
+                    (
+                        "VCRUNTIME140.dll",
+                        &[
+                            "__current_exception",
+                            "__current_exception_context",
+                            "__CxxFrameHandler3",
+                        ],
+                    ),
+                    (
+                        "api-ms-win-crt-math-l1-1-0.dll",
+                        &[
+                            "tanhf", "log2", "log10f", "fmod", "round", "fmodf", "roundf",
+                        ],
+                    ),
+                    (
+                        "api-ms-win-crt-runtime-l1-1-0.dll",
+                        &["_register_thread_local_exe_atexit_callback"],
+                    ),
+                    ("api-ms-win-crt-stdio-l1-1-0.dll", &["_set_fmode"]),
+                    ("api-ms-win-crt-locale-l1-1-0.dll", &["_configthreadlocale"]),
+                ],
+                None,
+            );
+            let iat = |dll: &str, sym: &str| slots[&(dll.to_owned(), sym.to_owned())];
+            let kiat = |sym: &str| iat("KERNEL32.dll", sym);
+            let wiat = |ord: &str| iat("WS2_32.dll", ord);
+
+            // Read-only test strings and IEEE-754 float constants in .rdata (0x2400..0x2490)
+            write_cstr(&mut img, 0x2400, "Global\\Entry47E2EMutex");
+            write_utf16_z(&mut img, 0x2420, "Hi!");
+            img[0x2440..0x2444].copy_from_slice(&0.0_f32.to_le_bytes());
+            img[0x2444..0x2448].copy_from_slice(&100.0_f32.to_le_bytes());
+            img[0x2448..0x244C].copy_from_slice(&11.0_f32.to_le_bytes());
+            img[0x244C..0x2450].copy_from_slice(&4.0_f32.to_le_bytes());
+            img[0x2450..0x2454].copy_from_slice(&2.6_f32.to_le_bytes());
+            img[0x2458..0x2460].copy_from_slice(&8.0_f64.to_le_bytes());
+            img[0x2460..0x2468].copy_from_slice(&11.0_f64.to_le_bytes());
+            img[0x2468..0x2470].copy_from_slice(&4.0_f64.to_le_bytes());
+            img[0x2470..0x2478].copy_from_slice(&2.6_f64.to_le_bytes());
+
+            // Preload UDP/TCP payload "PING" at 0x3680
+            write_u32(&mut img, 0x3680, 0x474E_4950);
+
+            // Thread-local atexit callback stub at 0x1E00: xor eax, eax; ret
+            {
+                let mut cb = X64Asm::new(&mut img, 0x1E00, 0x1E00);
+                cb.emit(&[0x31, 0xC0, 0xC3]);
+            }
+
+            let code_len = {
+                let mut asm = X64Asm::new(&mut img, 0x1000, 0x1000);
+                let frame = 0x68u32;
+                emit_prolog(&mut asm, frame);
+
+                // 1. lstrlenW("Hi!") == 3
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x2420);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("lstrlenW"));
+                asm.emit(&[0x83, 0xF8, 0x03]);
+                asm.jcc_fail(0x85, 10);
+
+                // 2. SList push 2, depth=2, pop, flush, depth=0
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x3100);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("InitializeSListHead"));
+
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x3100);
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x15], 0x3120);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("InterlockedPushEntrySList"));
+                asm.emit(&[0x48, 0x85, 0xC0]);
+                asm.jcc_fail(0x85, 11);
+
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x3100);
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x15], 0x3130);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("InterlockedPushEntrySList"));
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x3120);
+                asm.emit(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
+                asm.jcc_fail(0x85, 12);
+
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x3100);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("QueryDepthSList"));
+                asm.emit(&[0x66, 0x83, 0xF8, 0x02]);
+                asm.jcc_fail(0x85, 13);
+
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x3100);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("InterlockedPopEntrySList"));
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x3130);
+                asm.emit(&[0x48, 0x39, 0xC8]);
+                asm.jcc_fail(0x85, 14);
+
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x3100);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("InterlockedFlushSList"));
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x3120);
+                asm.emit(&[0x48, 0x39, 0xC8]);
+                asm.jcc_fail(0x85, 15);
+
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x3100);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("QueryDepthSList"));
+                asm.emit(&[0x66, 0x85, 0xC0]);
+                asm.jcc_fail(0x85, 16);
+
+                // 3. CreateMutexA + OpenMutexA + reentrant WaitForSingleObject + ReleaseMutex + CloseHandle
+                asm.emit(&[0x31, 0xC9, 0x31, 0xD2]);
+                asm.emit_rip_disp32(&[0x4C, 0x8D, 0x05], 0x2400);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("CreateMutexA"));
+                asm.emit(&[0x48, 0x85, 0xC0]);
+                asm.jcc_fail(0x84, 17);
+                asm.emit(&[0x48, 0x89, 0xC3]); // rbx = hMutex
+
+                asm.emit(&[0xB9, 0x01, 0x00, 0x1F, 0x00, 0x31, 0xD2]); // SYNCHRONIZE | MUTEX_ALL_ACCESS
+                asm.emit_rip_disp32(&[0x4C, 0x8D, 0x05], 0x2400);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("OpenMutexA"));
+                asm.emit(&[0x48, 0x85, 0xC0]);
+                asm.jcc_fail(0x84, 18);
+                asm.emit(&[0x48, 0x89, 0xC6]); // rsi = hOpened
+
+                for step in 0..2u32 {
+                    asm.emit(&[0x48, 0x89, 0xD9, 0xBA, 100, 0, 0, 0]);
+                    asm.emit_rip_disp32(&[0xFF, 0x15], kiat("WaitForSingleObject"));
+                    asm.emit(&[0x85, 0xC0]);
+                    asm.jcc_fail(0x85, 19 + step);
+                }
+                for step in 0..2u32 {
+                    asm.emit(&[0x48, 0x89, 0xD9]);
+                    asm.emit_rip_disp32(&[0xFF, 0x15], kiat("ReleaseMutex"));
+                    asm.emit(&[0x85, 0xC0]);
+                    asm.jcc_fail(0x84, 21 + step);
+                }
+                asm.emit(&[0x48, 0x89, 0xF1]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("CloseHandle"));
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x84, 23);
+                asm.emit(&[0x48, 0x89, 0xD9]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("CloseHandle"));
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x84, 24);
+
+                // 4. VCRUNTIME140 + UCRT runtime/stdio/locale/math
+                asm.emit_rip_disp32(
+                    &[0xFF, 0x15],
+                    iat("VCRUNTIME140.dll", "__current_exception"),
+                );
+                asm.emit(&[0x48, 0x85, 0xC0]);
+                asm.jcc_fail(0x84, 25);
+                asm.emit_rip_disp32(
+                    &[0xFF, 0x15],
+                    iat("VCRUNTIME140.dll", "__current_exception_context"),
+                );
+                asm.emit(&[0x48, 0x85, 0xC0]);
+                asm.jcc_fail(0x84, 26);
+                asm.emit(&[0x31, 0xC9, 0x31, 0xD2, 0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], iat("VCRUNTIME140.dll", "__CxxFrameHandler3"));
+                asm.emit(&[0x83, 0xF8, 0x01]);
+                asm.jcc_fail(0x85, 27);
+
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x1E00);
+                asm.emit_rip_disp32(
+                    &[0xFF, 0x15],
+                    iat(
+                        "api-ms-win-crt-runtime-l1-1-0.dll",
+                        "_register_thread_local_exe_atexit_callback",
+                    ),
+                );
+                asm.emit(&[0xB9, 0x00, 0x80, 0x00, 0x00]); // _O_BINARY
+                asm.emit_rip_disp32(
+                    &[0xFF, 0x15],
+                    iat("api-ms-win-crt-stdio-l1-1-0.dll", "_set_fmode"),
+                );
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x85, 28);
+                asm.emit(&[0xB9, 0x01, 0x00, 0x00, 0x00]);
+                asm.emit_rip_disp32(
+                    &[0xFF, 0x15],
+                    iat("api-ms-win-crt-locale-l1-1-0.dll", "_configthreadlocale"),
+                );
+                asm.emit(&[0x83, 0xF8, 0x02]);
+                asm.jcc_fail(0x85, 29);
+
+                // UCRT float/double ABI calls: exact outputs verified via xmm0
+                asm.emit_rip_disp32(&[0xF3, 0x0F, 0x10, 0x05], 0x2440); // tanhf(0.0f32) == 0.0f32
+                asm.emit_rip_disp32(
+                    &[0xFF, 0x15],
+                    iat("api-ms-win-crt-math-l1-1-0.dll", "tanhf"),
+                );
+                asm.emit(&[0x66, 0x0F, 0x7E, 0xC0, 0x85, 0xC0]); // movd eax, xmm0; test eax, eax
+                asm.jcc_fail(0x85, 30);
+
+                asm.emit_rip_disp32(&[0xF2, 0x0F, 0x10, 0x05], 0x2458); // log2(8.0) == 3.0
+                asm.emit_rip_disp32(&[0xFF, 0x15], iat("api-ms-win-crt-math-l1-1-0.dll", "log2"));
+                asm.emit(&[0xF2, 0x0F, 0x2C, 0xC0, 0x83, 0xF8, 0x03]);
+                asm.jcc_fail(0x85, 31);
+
+                asm.emit_rip_disp32(&[0xF3, 0x0F, 0x10, 0x05], 0x2444); // log10f(100.0) == 2.0
+                asm.emit_rip_disp32(
+                    &[0xFF, 0x15],
+                    iat("api-ms-win-crt-math-l1-1-0.dll", "log10f"),
+                );
+                asm.emit(&[0xF3, 0x0F, 0x2C, 0xC0, 0x83, 0xF8, 0x02]);
+                asm.jcc_fail(0x85, 32);
+
+                asm.emit_rip_disp32(&[0xF2, 0x0F, 0x10, 0x05], 0x2460); // fmod(11.0, 4.0) == 3.0
+                asm.emit_rip_disp32(&[0xF2, 0x0F, 0x10, 0x0D], 0x2468);
+                asm.emit_rip_disp32(&[0xFF, 0x15], iat("api-ms-win-crt-math-l1-1-0.dll", "fmod"));
+                asm.emit(&[0xF2, 0x0F, 0x2C, 0xC0, 0x83, 0xF8, 0x03]);
+                asm.jcc_fail(0x85, 33);
+
+                asm.emit_rip_disp32(&[0xF2, 0x0F, 0x10, 0x05], 0x2470); // round(2.6) == 3.0
+                asm.emit_rip_disp32(
+                    &[0xFF, 0x15],
+                    iat("api-ms-win-crt-math-l1-1-0.dll", "round"),
+                );
+                asm.emit(&[0xF2, 0x0F, 0x2C, 0xC0, 0x83, 0xF8, 0x03]);
+                asm.jcc_fail(0x85, 34);
+
+                asm.emit_rip_disp32(&[0xF3, 0x0F, 0x10, 0x05], 0x2448); // fmodf(11.0, 4.0) == 3.0
+                asm.emit_rip_disp32(&[0xF3, 0x0F, 0x10, 0x0D], 0x244C);
+                asm.emit_rip_disp32(
+                    &[0xFF, 0x15],
+                    iat("api-ms-win-crt-math-l1-1-0.dll", "fmodf"),
+                );
+                asm.emit(&[0xF3, 0x0F, 0x2C, 0xC0, 0x83, 0xF8, 0x03]);
+                asm.jcc_fail(0x85, 35);
+
+                asm.emit_rip_disp32(&[0xF3, 0x0F, 0x10, 0x05], 0x2450); // roundf(2.6) == 3.0
+                asm.emit_rip_disp32(
+                    &[0xFF, 0x15],
+                    iat("api-ms-win-crt-math-l1-1-0.dll", "roundf"),
+                );
+                asm.emit(&[0xF3, 0x0F, 0x2C, 0xC0, 0x83, 0xF8, 0x03]);
+                asm.jcc_fail(0x85, 36);
+
+                // 5. WS2_32 ordinal imports: WSAStartup(#115), socket(#23), htonl(#8), htons(#9),
+                // bind(#2), listen(#13), getsockname(#6), connect(#4), select(#18), accept(#1),
+                // ioctlsocket(#10), send(#19), recv(#16), sendto(#20), recvfrom(#17),
+                // WSAGetLastError(#111), closesocket(#3), WSACleanup(#116)
+                asm.emit(&[0xB9, 0x02, 0x02, 0x00, 0x00]);
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x15], 0x3200);
+                asm.emit_rip_disp32(&[0xFF, 0x15], wiat("#115")); // WSAStartup
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x85, 40);
+
+                asm.emit_rip_disp32(&[0xFF, 0x15], wiat("#111")); // WSAGetLastError() == 0
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x85, 41);
+
+                // sockaddr_in 127.0.0.1:0 at 0x3400
+                asm.emit(&[0xB9]);
+                asm.emit(&0x7F00_0001u32.to_le_bytes());
+                asm.emit_rip_disp32(&[0xFF, 0x15], wiat("#8")); // htonl
+                asm.emit_rip_disp32(&[0x89, 0x05], 0x3404);
+                asm.emit(&[0x31, 0xC9]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], wiat("#9")); // htons(0)
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x15], 0x3400);
+                asm.emit(&[0x66, 0xC7, 0x02, 0x02, 0x00, 0x66, 0x89, 0x42, 0x02]);
+
+                // TCP listener in rbx
+                asm.emit(&[0xB9, 2, 0, 0, 0, 0xBA, 1, 0, 0, 0, 0x41, 0xB8, 6, 0, 0, 0]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], wiat("#23")); // socket
+                asm.emit(&[0x48, 0x83, 0xF8, 0xFF]);
+                asm.jcc_fail(0x84, 42);
+                asm.emit(&[0x48, 0x89, 0xC3]); // rbx = listen_sock
+
+                asm.emit(&[0x48, 0x89, 0xD9]);
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x15], 0x3400);
+                asm.emit(&[0x41, 0xB8, 16, 0, 0, 0]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], wiat("#2")); // bind
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x85, 43);
+
+                asm.emit(&[0x48, 0x89, 0xD9, 0xBA, 4, 0, 0, 0]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], wiat("#13")); // listen
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x85, 44);
+
+                asm.emit_rip_disp32(&[0x4C, 0x8D, 0x05], 0x3410);
+                asm.emit(&[0x41, 0xC7, 0x00, 16, 0, 0, 0, 0x48, 0x89, 0xD9]);
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x15], 0x3420);
+                asm.emit_rip_disp32(&[0xFF, 0x15], wiat("#6")); // getsockname
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x85, 45);
+
+                // TCP client in rsi
+                asm.emit(&[0xB9, 2, 0, 0, 0, 0xBA, 1, 0, 0, 0, 0x41, 0xB8, 6, 0, 0, 0]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], wiat("#23")); // socket
+                asm.emit(&[0x48, 0x83, 0xF8, 0xFF]);
+                asm.jcc_fail(0x84, 46);
+                asm.emit(&[0x48, 0x89, 0xC6]); // rsi = client_sock
+
+                asm.emit(&[0x48, 0x89, 0xF1]);
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x15], 0x3420);
+                asm.emit(&[0x41, 0xB8, 16, 0, 0, 0]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], wiat("#4")); // connect
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x85, 47);
+
+                // select readfds = {listen_sock}
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x15], 0x3450);
+                asm.emit(&[0xC7, 0x02, 1, 0, 0, 0, 0x48, 0x89, 0x5A, 0x08]);
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x05], 0x3660);
+                asm.emit(&[0xC7, 0x00, 1, 0, 0, 0, 0xC7, 0x40, 0x04, 0, 0, 0, 0]);
+                asm.emit(&[0x48, 0x89, 0x44, 0x24, 0x20]); // arg5 = &tv
+                asm.emit(&[0x31, 0xC9, 0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], wiat("#18")); // select
+                asm.emit(&[0x83, 0xF8, 0x01]);
+                asm.jcc_fail(0x85, 48);
+
+                asm.emit(&[0x48, 0x89, 0xD9, 0x31, 0xD2, 0x45, 0x31, 0xC0]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], wiat("#1")); // accept
+                asm.emit(&[0x48, 0x83, 0xF8, 0xFF]);
+                asm.jcc_fail(0x84, 49);
+                asm.emit(&[0x48, 0x89, 0xC7]); // rdi = accepted_sock
+
+                asm.emit(&[0x48, 0x89, 0xF1]);
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x15], 0x3680);
+                asm.emit(&[0x41, 0xB8, 4, 0, 0, 0, 0x45, 0x31, 0xC9]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], wiat("#19")); // send
+                asm.emit(&[0x83, 0xF8, 0x04]);
+                asm.jcc_fail(0x85, 50);
+
+                asm.emit_rip_disp32(&[0x4C, 0x8D, 0x05], 0x3440);
+                asm.emit(&[0x41, 0xC7, 0x00, 1, 0, 0, 0, 0x48, 0x89, 0xF9, 0xBA]);
+                asm.emit(&0x8004_667Eu32.to_le_bytes()); // FIONBIO
+                asm.emit_rip_disp32(&[0xFF, 0x15], wiat("#10")); // ioctlsocket
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x85, 51);
+
+                asm.emit(&[0x48, 0x89, 0xF9]);
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x15], 0x3690);
+                asm.emit(&[0x41, 0xB8, 4, 0, 0, 0, 0x45, 0x31, 0xC9]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], wiat("#16")); // recv
+                asm.emit(&[0x83, 0xF8, 0x04]);
+                asm.jcc_fail(0x85, 52);
+                asm.emit_rip_disp32(&[0x8B, 0x05], 0x3690);
+                asm.emit(&[0x3D]);
+                asm.emit(&0x474E_4950u32.to_le_bytes());
+                asm.jcc_fail(0x85, 53);
+
+                for (step, reg_mov) in [
+                    (54u32, [0x48u8, 0x89, 0xF9]), // rcx = rdi
+                    (55, [0x48, 0x89, 0xF1]),      // rcx = rsi
+                    (56, [0x48, 0x89, 0xD9]),      // rcx = rbx
+                ] {
+                    asm.emit(&reg_mov);
+                    asm.emit_rip_disp32(&[0xFF, 0x15], wiat("#3")); // closesocket
+                    asm.emit(&[0x85, 0xC0]);
+                    asm.jcc_fail(0x85, step);
+                }
+
+                // UDP loopback via #23 socket, #2 bind, #6 getsockname, #20 sendto, #17 recvfrom, #3 close
+                asm.emit(&[0xB9, 2, 0, 0, 0, 0xBA, 2, 0, 0, 0, 0x41, 0xB8, 17, 0, 0, 0]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], wiat("#23"));
+                asm.emit(&[0x48, 0x83, 0xF8, 0xFF]);
+                asm.jcc_fail(0x84, 57);
+                asm.emit(&[0x48, 0x89, 0xC3]);
+
+                asm.emit(&[0x48, 0x89, 0xD9]);
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x15], 0x3400);
+                asm.emit(&[0x41, 0xB8, 16, 0, 0, 0]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], wiat("#2"));
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x85, 58);
+
+                asm.emit_rip_disp32(&[0x4C, 0x8D, 0x05], 0x3410);
+                asm.emit(&[0x41, 0xC7, 0x00, 16, 0, 0, 0, 0x48, 0x89, 0xD9]);
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x15], 0x3420);
+                asm.emit_rip_disp32(&[0xFF, 0x15], wiat("#6"));
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x85, 59);
+
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x05], 0x3420);
+                asm.emit(&[0x48, 0x89, 0x44, 0x24, 0x20]); // arg5 = &bound_sa
+                asm.emit(&[0x48, 0xC7, 0x44, 0x24, 0x28, 16, 0, 0, 0]); // arg6 = 16
+                asm.emit(&[0x48, 0x89, 0xD9]);
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x15], 0x3680);
+                asm.emit(&[0x41, 0xB8, 4, 0, 0, 0, 0x45, 0x31, 0xC9]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], wiat("#20")); // sendto
+                asm.emit(&[0x83, 0xF8, 0x04]);
+                asm.jcc_fail(0x85, 60);
+
+                asm.emit(&[0x48, 0xC7, 0x44, 0x24, 0x20, 0, 0, 0, 0]); // arg5 = NULL
+                asm.emit(&[0x48, 0xC7, 0x44, 0x24, 0x28, 0, 0, 0, 0]); // arg6 = NULL
+                asm.emit(&[0x48, 0x89, 0xD9]);
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x15], 0x3698);
+                asm.emit(&[0x41, 0xB8, 4, 0, 0, 0, 0x45, 0x31, 0xC9]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], wiat("#17")); // recvfrom
+                asm.emit(&[0x83, 0xF8, 0x04]);
+                asm.jcc_fail(0x85, 61);
+                asm.emit_rip_disp32(&[0x8B, 0x05], 0x3698);
+                asm.emit(&[0x3D]);
+                asm.emit(&0x474E_4950u32.to_le_bytes());
+                asm.jcc_fail(0x85, 62);
+
+                asm.emit(&[0x48, 0x89, 0xD9]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], wiat("#3")); // closesocket
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x85, 63);
+
+                asm.emit_rip_disp32(&[0xFF, 0x15], wiat("#116")); // WSACleanup
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x85, 64);
+
+                // ExitProcess(77)
+                asm.emit(&[0xB9, 77, 0, 0, 0]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("ExitProcess"));
+                emit_ret_code(&mut asm, frame, 0);
+                emit_fail_blocks(&mut asm, frame);
+                asm.cursor as u32
+            };
+            assert!(code_len < 0xE00);
+
+            write_u32(&mut img, 0x5004, 0x1000 + code_len);
+
+            let cfg = ExternalExecConfig {
+                live_gpu: false,
+                host_dx_passthrough: false,
+                ..ExternalExecConfig::default()
+            };
+            let rep = execute_external_pe64_bytes(
+                &img,
+                "entry47_msvc_e2e.exe",
+                r"C:\Test\entry47_msvc_e2e.exe",
+                &cfg,
+            )
+            .expect("Linux x86_64 MSVC/UCRT/VCRUNTIME/WS2_32 ordinal PE64 E2E succeeds");
+            assert!(rep.native_executed);
+            assert_eq!(rep.guest_exit_code, 77);
+            assert_eq!(rep.exit_intercepted_via, "ExitProcess");
+            assert_eq!(rep.wx_violations, 0);
+            assert_eq!(rep.inspection.linux_unresolved_imports, 0);
+            let dll_calls = |name: &str| -> u64 {
+                rep.per_dll_call_counts
+                    .iter()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| *v)
+                    .sum()
+            };
+            assert!(
+                rep.hle_calls_recorded >= 15,
+                "hle_calls_recorded={}, counts={:?}",
+                rep.hle_calls_recorded,
+                rep.per_dll_call_counts
+            );
+            assert!(
+                dll_calls("KERNEL32.dll") >= 16,
+                "counts={:?}",
+                rep.per_dll_call_counts
+            );
+            assert!(
+                dll_calls("WS2_32.dll") >= 20,
+                "counts={:?}",
+                rep.per_dll_call_counts
+            );
+            assert!(
+                dll_calls("VCRUNTIME140.dll") >= 3,
+                "counts={:?}",
+                rep.per_dll_call_counts
+            );
+            assert!(
+                dll_calls("api-ms-win-crt-math-l1-1-0.dll") >= 7,
+                "counts={:?}",
+                rep.per_dll_call_counts
+            );
+            assert!(
+                dll_calls("api-ms-win-crt-runtime-l1-1-0.dll") >= 1,
+                "counts={:?}",
+                rep.per_dll_call_counts
+            );
+            assert!(
+                dll_calls("api-ms-win-crt-stdio-l1-1-0.dll") >= 1,
+                "counts={:?}",
+                rep.per_dll_call_counts
+            );
+            assert!(
+                dll_calls("api-ms-win-crt-locale-l1-1-0.dll") >= 1,
+                "counts={:?}",
+                rep.per_dll_call_counts
+            );
         }
     }
 }

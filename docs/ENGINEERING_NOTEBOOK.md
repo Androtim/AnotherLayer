@@ -53,6 +53,14 @@
 - [Entry #37 — 2026-12-16: Stage 9 (`M8`) — DXBC/DXIL Container Parser -> SPIR-V 1.5 + `ALSC v2` Cache & Live `IXAudio2` / `IGameInput` COM VTables (`al-run --self-test-full-com`)](#entry-37--2026-12-16-stage-9-m8--dxbc-dxil-container-parser---spir-v-15--alsc-v2-cache--live-ixaudio2--igameinput-com-vtables-al-run---self-test-full-com)
 - [Entry #38 — 2026-12-16: Stage 9 (`M8`) — Real External Compiled PE64 Execution (`al-run --exec LayerBench.exe`)](#entry-38--2026-12-16-stage-9-m8--real-external-compiled-pe64-execution-al-run---exec-layerbenchexe)
 - [Entry #39 — 2026-12-16: Stage 9 (`M8`) — Full SM5 DXBC->SPIR-V Compiler, Persistent Vulkan 1.4 D3D12 Bridge & 86/86 Full-HLE External PE64 Pass (`LayerBench.exe`)](#entry-39--2026-12-16-stage-9-m8--full-sm5-dxbc-spir-v-compiler-persistent-vulkan-14-d3d12-bridge--8686-full-hle-external-pe64-pass-layerbenchexe)
+- [Entry #40 — 2026-12-16: Stage 9 (`M8`) — Live OS Windowed Swapchain Bridge (`DXGI 1.4 -> Vulkan 1.4`), General-Purpose SM6 DXIL LLVM Bitcode -> SPIR-V 1.5 Lowering & Placed/Aliased Heaps + Cross-Queue Timeline Fences](#entry-40--2026-12-16-stage-9-m8--live-os-windowed-swapchain-bridge-dxgi-14--vulkan-14-general-purpose-sm6-dxil-llvm-bitcode--spir-v-15-lowering--placedaliased-heaps--cross-queue-timeline-fences)
+- [Entry #41 — 2026-12-16: Stage 9 (`M8`) Finale — `AnotherLayer Build 1`, Live Interactive Windowed PE64, 720p–4K Matrix & Build 2 Stage 1 Foundations](#entry-41--2026-12-16-stage-9-m8-finale--anotherlayer-build-1-live-interactive-windowed-pe64-720p4k-matrix--build-2-stage-1-foundations)
+- [Entry #42 — 2026-12-16: Build 2 Stage 2 — 102/102 `LayerBench v0.4.0` Checks, Heavy Citadel 2.28M-Triangle Adaptive Benchmark & Core Vulkan Robustness](#entry-42--2026-12-16-build-2-stage-2--102102-layerbench-v040-checks-heavy-citadel-228m-triangle-adaptive-benchmark--core-vulkan-robustness)
+- [Entry #43 — 2026-12-16: Build 2 — Native Linux `x86_64` PE64 Execution Engine (`--exec`), Community PRs `#35–#43` & Privacy-Safe Report Paths](#entry-43--2026-12-16-build-2--native-linux-x86_64-pe64-execution-engine---exec-community-prs-3543--privacy-safe-report-paths)
+- [Entry #44 — 2026-12-16: Build 2 — 11-Submodule Vulkan Executor, Live `VkQueryPool` Hardware GPU Timestamps & Persistent `.alpc` / `.alspv` Caching](#entry-44--2026-12-16-build-2--11-submodule-vulkan-executor-live-vkquerypool-hardware-gpu-timestamps--persistent-alpc--alspv-caching)
+- [Entry #45 — 2026-12-16: Build 2 — SM6.6 DXIL Bindless Descriptor Heaps & Wave Intrinsics (`#28`), Deep Win64/GDK HLE Sync/IOCP Expansion & PR `#44`](#entry-45--2026-12-16-build-2--sm66-dxil-bindless-descriptor-heaps--wave-intrinsics-28-deep-win64gdk-hle-synciocp-expansion--pr-44)
+- [Entry #46 — 2026-12-16: Build 2 — Zero-Docker CI `cargo-deny`, Linux `x86_64` VEH/`PAGE_GUARD` Recovery & Live RTX 4060 Ti SM6.6 DXIL Hardware Execution](#entry-46--2026-12-16-build-2--zero-docker-ci-cargo-deny-linux-x86_64-vehpage_guard-recovery--live-rtx-4060-ti-sm66-dxil-hardware-execution)
+- [Entry #47 — 2026-12-16: Build 2 — Linux MSVC + `WS2_32` Ordinal Compatibility on Official `LayerBench v0.4.0` Release & Compact Notebook Refresh (`#30`)](#entry-47--2026-12-16-build-2--linux-msvc--ws2_32-ordinal-compatibility-on-official-layerbench-v040-release--compact-notebook-refresh-30)
 - [Specifications, Citations & Credits](#specifications-citations--credits)
 
 ---
@@ -2796,6 +2804,137 @@ Entry #39 proved unmodified compiled Win64 binaries (`LayerBench.exe`) pass `8/8
 
 ---
 
+## Entry #41 — 2026-12-16: Stage 9 (`M8`) Finale — `AnotherLayer Build 1`, Live Interactive Windowed PE64, 720p–4K Matrix & Build 2 Stage 1 Foundations
+
+With offscreen swapchain, placed heaps, timeline semaphores, and initial SM6.x DXIL lowering proven in Entry #40, **Entry #41** closes Stage 9 (`M8`) and launches **AnotherLayer Build 1** (`build-1`) as a public cross-platform beta release, while opening **Build 2 Stage 1** (`10f24c6`).
+
+In plain English, an external Windows Direct3D 12 application can now open a real desktop window, render live Vulkan frames onto it, resize cleanly, save frame captures via `--capture <png>`, and scale smoothly from 720p to 4K with hardware ray tracing enabled. At the same time, automated GitHub release packaging builds signed archives for both Windows and Linux straight from public source code.
+
+### Key Architectural Upgrades & Results
+
+1. **Live Interactive Windowed External PE64 Execution (`crates/al-rhi/src/wsi_presenter.rs`, `crates/al-hle/src/d3d12_com.rs`, `crates/al-runtime/src/{external_exec,bin/al-run}.rs`):**
+   - Wired Win32 `HWND` creation and `IDXGIFactory4::CreateSwapChainForHwnd` / `GetCurrentBackBufferIndex` / `ResizeBuffers` / `Present` onto `LiveVkSwapchain` (`VK_KHR_win32_surface` with `HINSTANCE` fallback), with bounded exit (`--max-frames <N>` posting `WM_CLOSE` after `N` presents), swapchain readback (`--capture <png>`), and `m8_windowed_exec` trace telemetry.
+   - Live RTX 4060 Ti (`host_dx_passthrough=false`): interactive `--max-frames 60` presented `60` live 1280x720 Mailbox frames (`exit_code=0`, `0` HLE errors, `0` COM leaks, `921,600` non-black px), alongside 1080p `--rt full` and `VK_LAYER_KHRONOS_validation` passes.
+   - Full 720p–4K Native DX12 vs AnotherLayer Vulkan 1.4 benchmark matrix (`progress/traces/m8-entry41-windowed-exec-hardware.json`) passed `8/8` suites and `86/86` checks with matching SSIM (`0.9996`): **RT OFF** `2849.7 vs 2215.3 FPS` (720p), `1449.1 vs 1228.9` (1080p), `863.4 vs 739.4` (1440p), `394.5 vs 351.6` (4K); **RT ON** `2371.5 vs 1835.5` (720p), `1170.4 vs 1011.8` (1080p), `685.2 vs 634.2` (1440p), `314.5 vs 297.0` (4K) — holding **89–94% of native Direct3D 12 throughput at 4K**.
+2. **Automated Cross-Platform Release Packaging & `AnotherLayer Build 1` (`.github/workflows/release.yml`, `xtask/src/main.rs`):**
+   - Added `.github/workflows/release.yml` gated on `xtask policy` + `xtask devlog-check`, producing `--release --locked` archives (`AnotherLayer-<tag>-windows-x86_64.zip`, `AnotherLayer-<tag>-linux-x86_64.tar.gz`, and `SHA256SUMS.txt`). Tagged `build-1` (`347/347` workspace tests PASS across all 8 crates, `0` external crates in `Cargo.lock`).
+3. **Build 2 Stage 1 Foundations (`10f24c6`):**
+   - Added `ExecuteIndirect` (`ID3D12GraphicsCommandList::ExecuteIndirect`, `ID3D12CommandSignature`), Win64 fibers + `VirtualAlloc2` placeholders, DirectStorage COM streaming (`crates/al-hle/src/dstorage_com.rs`), and expanded SM6 DXIL routing across `crates/al-hle/`, `crates/al-rhi/`, `crates/al-runtime/`, and `crates/al-shader/`.
+
+---
+
+## Entry #42 — 2026-12-16: Build 2 Stage 2 — 102/102 `LayerBench v0.4.0` Checks, Heavy Citadel 2.28M-Triangle Adaptive Benchmark & Core Vulkan Robustness
+
+Commit [`3078719`](https://github.com/Androtim/AnotherLayer/commit/3078719) advances runtime compatibility to **`LayerBench v0.4.0`** (Heavy & Extreme presets, adaptive VRAM pressure sweeps, and instanced GPU draw pipelines) with **102/102 checks PASS** on live RTX 4060 Ti hardware (`progress/traces/m8-entry42-heavy-v04-hardware.json`).
+
+1. **SM5 Integer Lowering & Per-Instance Vertex Input Rates (`crates/al-shader/src/{dxbc,sm5_spirv,spirv}.rs`, `crates/al-hle/src/d3d12_com.rs`, `crates/al-rhi/src/d3d12_vk_exec.rs`):**
+   - Implemented SM5 integer instructions (`imul`, `umul`, `umad`, `ishl`, `ineg`) plus `OpUMulExtended`/`OpSMulExtended` validation and `ISGN` `uvec4`/`ivec4` input signatures, and propagated `D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA` -> `VK_VERTEX_INPUT_RATE_INSTANCE`.
+2. **VRAM Accounting, 1 GiB Resource Backing & Core Vulkan Safety Features (`crates/al-rhi/src/vulkan.rs`, `crates/al-hle/src/d3d12_com.rs`):**
+   - Skipped redundant CPU mirrors for `DEFAULT`-heap GPU resources up to 1 GiB, deduplicated `query_live_vram` against materialized Vulkan allocations, and enabled core D3D12-baseline `VkPhysicalDeviceFeatures` (`robustBufferAccess`, `multiDrawIndirect`, `drawIndirectFirstInstance`).
+3. **Verified Live RTX 4060 Ti `LayerBench v0.4.0` Telemetry (`host_dx_passthrough=false`):**
+   - **Suite & Memory Verification:** `9/9` suites, `102/102` checks **PASS** (`exit_code=0`, `0` HLE errors, `rows_lost=0`, `SSIM=0.9996`, adaptive VRAM pressure ramp `3535 -> 3405 -> 3535 MiB`).
+   - **Heavy Adaptive 1080p Interactive & 1080p–4K Matrix:** `45` live `1920x1080` Win32 Mailbox frames (`2.28M` triangles/frame across `33` `ExecuteIndirect` batches, `5569/6965 MiB = 80.0%` VRAM, `0` COM leaks) and pixel-matched scaling (`1080p 151.3 vs 173.6`, `1440p 100.0 vs 126.0`, `4K 51.7 vs 62.3 FPS` — `79–87%` of native DX12).
+
+---
+
+## Entry #43 — 2026-12-16: Build 2 — Native Linux `x86_64` PE64 Execution Engine (`--exec`), Community PRs `#35–#43` & Privacy-Safe Report Paths
+
+Commit [`af626eb`](https://github.com/Androtim/AnotherLayer/commit/af626eb) completes Step 2 of [Issue `#30`](https://github.com/Androtim/AnotherLayer/issues/30), bringing the same unmodified Win64 PE64 execution engine natively to Linux `x86_64` (`al-run --exec`) with zero external crates.
+
+1. **Native Linux `x86_64` PE64 ABI & Loader (`crates/al-runtime/src/{linux64_exec,linux_abi,external_exec,bin/al-run}.rs`):**
+   - Built `linux64_exec.rs` (`7,559` initial lines) and extended `linux_abi.rs` with Linux `arch_prctl(ARCH_SET_GS)` guest TEB & static-TLS slot provisioning, W^X `mmap`/`mprotect` section enforcement, Win64 `ms_abi` HLE thunk trampolines, guest exit longjmp guards, headless Linux Wayland/X11 WSI fixes (`crates/al-rhi/src/wsi_presenter.rs`), and sanitized privacy-safe report output paths.
+2. **Community Contributor Integrations Prior to Entry #44 (`CREDITS.md`):**
+   - **`@Praisser` (`#35`, `#37`):** Enforced `DEVICE_LOCAL` VRAM memory-type flags, per-queue timeline trackers, `vkResetFences` ordering, `FindFirstFileA` buffer bounds, and `__chkstk`/Win64 ABI fixes.
+   - **`@Duty188` (`#36`, `#38`, `#39`):** Calibrated Linux `evdev` gamepads from device capabilities, wired `GameInput` polling, and added controller/keyboard diagnostics in `al-evdev-probe`.
+   - **`@PEVsufferer` (`#40–#43`):** Added bindless `DescriptorArray` SRV layout transitions, PSO-aware `VkDescriptorPool` sizing, signed RDNA2 integer comparisons, fragment implicit-LOD sampling, Win64 IAT 5th-arg preservation, non-blocking `CloseHandle`, bounded `vmem` ranges, and strict RDNA2 DPP butterfly matching.
+
+---
+
+## Entry #44 — 2026-12-16: Build 2 — 11-Submodule Vulkan Executor, Live `VkQueryPool` Hardware GPU Timestamps & Persistent `.alpc` / `.alspv` Caching
+
+Commit [`fab41fa`](https://github.com/Androtim/AnotherLayer/commit/fab41fa) modularizes our Vulkan translation backend and upgrades timing & caching from synthetic placeholders to real hardware telemetry and persistent disk caches.
+
+In plain English, breaking the large Vulkan file into 11 focused pieces keeps future updates isolated and conflict-free, wiring real GPU hardware timers replaces fake timing numbers with actual nanoseconds measured on silicon, and saving compiled shaders and Vulkan pipelines to disk skips cold-start compilation on subsequent launches.
+
+| Component | Change (`crates/al-rhi/src/d3d12_vk_exec/` & `crates/al-hle/`) | Verified Result (`progress/traces/m8-entry44-gpu-timing-cache-hardware.json`) |
+| --- | --- | --- |
+| **11-File Vulkan Executor Split** | Split 6,291-line monolith into `mod.rs`, `ffi.rs`, `types.rs`, `cache.rs`, `timestamps.rs`, `barriers.rs`, `memory.rs`, `descriptors.rs`, `pipelines.rs`, `indirect.rs`, `submit.rs` | `15/15` executor + `3/3` bindless sync stress tests **PASS**, zero API regressions |
+| **Hardware `VkQueryPool` Timestamps** | Exposed `timestampPeriod`, `pipeline_cache_uuid` & `timestampValidBits`; implemented `EndQuery` / `ResolveQueryData` / `GetTimestampFrequency` via `vkCmdResetQueryPool` + `vkCmdWriteTimestamp` | Replaced frozen `0.12 ms`: `--auto` reads `0.36 / 0.75 / 1.29 / 2.91 ms` (`720p..4K`); `--heavy` reads `5.60 / 8.75 / 18.45 ms` (`1080p..4K`); interactive HUD shows `13.35 ms` |
+| **Atomic `.alpc` & `.alspv` / ALSC Cache** | Atomic write-temp-then-rename `VkPipelineCache` (keyed by vendor/device/driver/UUID) + SPIR-V/ALSC disk cache (`AL_CACHE_DIR` / OS local cache) | Warm runs: `156/156` ALSC hits (`21->0` misses), `447,083 B` `.alpc` loaded across `66` PSOs (`0` corrupt evictions), 2-frame startup `-68.38 ms` (`1,059.62 -> 991.24 ms`) |
+| **External `LayerBench v0.4.0` Full Run** | Live RTX 4060 Ti (`host_dx_passthrough=false`) | `9/9` suites & `102/102` checks **PASS** (`SSIM=0.9996`, `0` errors, `rows_lost=0`) |
+
+---
+
+## Entry #45 — 2026-12-16: Build 2 — SM6.6 DXIL Bindless Descriptor Heaps & Wave Intrinsics (`#28`), Deep Win64/GDK HLE Sync/IOCP Expansion & PR `#44`
+
+Commit [`52be282`](https://github.com/Androtim/AnotherLayer/commit/52be282) implements Shader Model 6.6 bindless heaps and wave intrinsics ([Issue `#28`](https://github.com/Androtim/AnotherLayer/issues/28)) alongside deep Win64/Linux HLE runtime coverage, reaching `200/200` resolved imports on MinGW-built `LayerBench.exe` under Linux.
+
+1. **SM6.6 DXIL Bindless Heaps & Wave Intrinsics (`crates/al-shader/src/{dxil,ir,spirv,cache}.rs`):**
+   - Lowered `dx.op.createHandleFromHeap` (`218`) + `dx.op.annotateHandle` (`216`) + `cbufferLoad*` into `ResourceDescriptorHeap[]` / `SamplerDescriptorHeap[]` bindings, emitting SPIR-V `NonUniform` (decoration `5300`) and `ShaderNonUniform` capability strictly when dynamically indexed non-uniformly while keeping uniform cases lighter.
+   - Added all 10 SM6.0–6.6 wave intrinsics (`WaveIsFirstLane` `110`, `WaveGetLaneIndex` `111`, `WaveGetLaneCount` `112`, `WaveAnyTrue` `113`, `WaveAllTrue` `114`, `WaveActiveBallot` `116`, `WaveReadLaneAt` `117`, `WaveReadLaneFirst` `118`, `WaveActiveOp` `119`, `WaveActiveBit` `120`, `WavePrefixOp` `121`) mapped to `GroupNonUniform` SPIR-V ops (`80/80` `al-shader` unit tests PASS on Windows & Linux).
+2. **Win64/Linux HLE Sync, `AsyncIoManager` IOCP & Diagnostics (`crates/al-hle/`, `crates/al-runtime/`):**
+   - Implemented `InitOnce*`, race-free `SleepConditionVariableCS`/`SRW`, sharded `WaitOnAddress` (`ERROR_TIMEOUT`), `ReleaseSemaphore` limits, zero-extended `TryAcquireSRWLock*`, full IOCP `AsyncIoManager` (`CreateIoCompletionPort`, `GetQueuedCompletionStatusEx`, `ReadFileEx`, `CancelIoEx`, named pipes, `DuplicateHandle`), `GetLogicalProcessorInformationEx`, `QueryThreadCycleTime`, `OutputDebugStringA/W`, and CRT/GDI32/USER32/OLE32 helpers, clearing all 32 formerly unresolved MinGW `LayerBench.exe` imports (`200/200` handled; `02_cpu_threads_sync` `10/10` across 48 workers, `04_vfs_async_streaming` `10/10` 64-way IOCP, `05_d3d12_dxgi_com` `12/12`, `07_audio_spatial_48k` `9/9`). Credited `@arthurvanl` PR `#44` (`wl_seat.release` opcode 3 teardown fix) in `CREDITS.md`.
+
+---
+
+## Entry #46 — 2026-12-16: Build 2 — Zero-Docker CI `cargo-deny`, Linux `x86_64` VEH/`PAGE_GUARD` Recovery & Live RTX 4060 Ti SM6.6 DXIL Hardware Execution
+
+Commit [`68d256b`](https://github.com/Androtim/AnotherLayer/commit/68d256b) eliminates CI Docker rate limits, brings real POSIX signal-to-Win64 exception recovery and loopback networking to Linux PE64 execution, and proves live RTX 4060 Ti Vulkan 1.4 silicon execution of SM6.6 DXIL bindless & wave shaders.
+
+1. **Zero-Docker `cargo-deny` CI & PR `#45` Attribution (`.github/workflows/ci.yml`, `CREDITS.md`):**
+   - Replaced `EmbarkStudios/cargo-deny-action@v2` with `taiki-e/install-action@cargo-deny` + `cargo deny check licenses sources` so CI never stalls on Docker Hub `429` limits, and credited `@Duty188` for PR `#45` (`VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT` `0x04` fix + RTX 4070 validation).
+2. **Linux `x86_64` `SA_SIGINFO` VEH / `PAGE_GUARD`, 64 KiB Alignment & Offline Loopback (`crates/al-runtime/src/{linux_abi,linux64_exec,mapper}.rs`, `crates/al-hle/src/winsock_sandbox.rs`):**
+   - Installed wait-free 4-bank atomic LIFO/FIFO Win64 VEH snapshots (`GUEST_VEH_BANKS`) catching `SIGSEGV`/`SIGBUS`/`SIGILL` (`0xC000001D`) with full `CONTEXT` RIP/register patching and `SetUnhandledExceptionFilter`, plus one-shot `PAGE_GUARD` fault recovery (`4,096` tracked guard pages synced with `VirtualQuery`/`VirtualProtect`), `64 KiB` allocation granularity (`map_with_prot_aligned`), ext4/tmpfs case-insensitive VFS path lookup (strictly blocking `..` escapes), and offline loopback Winsock2 TCP/UDP (`listen`/`accept`/`ioctlsocket`/`select`/`send`/`recv`/`sendto`/`recvfrom`).
+   - MinGW `LayerBench.exe` passed **6/6 non-`D3DCompile` suites (`60/60`, `exit_code=0`)** and `73/73` non-`D3DCompile` checks natively on Linux (`12/12` on live Mesa `llvmpipe` Vulkan `1.4.335`).
+3. **Live RTX 4060 Ti SM6.6 DXIL Bindless & Wave Verification (`crates/al-rhi/tests/sm66_dxil_bindless_wave_gpu.rs`, `crates/al-shader/src/dxil.rs`):**
+   - Hardware execution exposed a bug where `collect_dxil_bindings` skipped `createHandle`/`rawBufferStore` UAVs lacking `!dx.resources` metadata; unified slot discovery in `resolve_dxil_resource_slots`. Both wave intrinsics (`WaveActiveSum=496` at `subgroup_size=32` on RTX 4060 Ti; `28` at `subgroup_size=8` on `llvmpipe`) and dynamic `ResourceDescriptorHeap[]` bindless textures/buffers (`r=[11.000, 20.500, 30.450, 41.350]`) pass cleanly (`462/462` Windows + `472/472` Linux tests, `0` clippy warnings).
+
+---
+
+## Entry #47 — 2026-12-16: Build 2 — Linux MSVC + `WS2_32` Ordinal Compatibility on Official `LayerBench v0.4.0` Release & Compact Notebook Refresh (`#30`)
+
+When community tester **[@arthurvanl](https://github.com/arthurvanl)** tested commit `52be282` on CachyOS Linux (`AMD RX 6600`) against our **official GitHub Release MSVC-built `LayerBench v0.4.0` binary** (`LayerBench-v0.4.0-windows-x86_64.zip`, `1,346,560` B), pre-launch inspection surfaced **34 unresolved imports**. Our local workstation tests had built `LayerBench.exe` with the GNU/MinGW toolchain, whereas the official release was built with MSVC (`cl`/UCRT/VCRUNTIME), which links several C++ exception helpers, `SList`/Mutex primitives, UCRT float math functions (`api-ms-win-crt-*`), and **WinSock2 imports referenced strictly by ordinal number (`WS2_32.dll!#1..#116`)** rather than ASCII names.
+
+In everyday terms, an MSVC-compiled Windows `.exe` asks for some networking functions by numeric ID (`#16`, `#115`, etc.) instead of by name and calls a few MSVC-specific C++ startup, mutex, and floating-point helpers on exit. Entry #47 resolves every one of those general Windows ABI requirements and also fixes an exit-time crash where MSVC runtime destructors accessed the Win64 `gs:` thread block just after thread teardown cleared `gs_base`.
+
+<svg viewBox="0 0 820 175" width="820" height="175" xmlns="http://www.w3.org/2000/svg" style="max-width:100%;height:auto;border:1px solid #cbd5e1;background:#ffffff;margin:8px 0;">
+  <text x="410" y="20" text-anchor="middle" font-family="sans-serif" font-size="12" font-weight="bold" fill="#0f172a">Entry #47: Closing All 34 MSVC &amp; WS2_32 Ordinal Imports + Clean FLS Teardown on Linux x86_64</text>
+  <rect x="16" y="34" width="188" height="122" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+  <text x="110" y="54" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="bold" fill="#1e40af">MSVC Release PE64</text>
+  <text x="110" y="72" text-anchor="middle" font-family="monospace" font-size="9" fill="#1e293b">WS2_32!#1..#116 (16)</text>
+  <text x="110" y="88" text-anchor="middle" font-family="monospace" font-size="9" fill="#1e293b">SList + CreateMutexA</text>
+  <text x="110" y="104" text-anchor="middle" font-family="monospace" font-size="9" fill="#1e293b">VCRUNTIME140 EH (4)</text>
+  <text x="110" y="120" text-anchor="middle" font-family="monospace" font-size="9" fill="#1e293b">UCRT xmm0 math (10)</text>
+  <text x="110" y="138" text-anchor="middle" font-family="sans-serif" font-size="9" font-weight="bold" fill="#b91c1c">Before: 34 unresolved</text>
+  <line x1="204" y1="95" x2="230" y2="95" stroke="#475569" stroke-width="2"/>
+  <rect x="230" y="34" width="350" height="122" fill="#f8fafc" stroke="#0f766e" stroke-width="1.5"/>
+  <text x="405" y="54" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="bold" fill="#0f766e">General Public-Spec HLE Resolution</text>
+  <text x="405" y="72" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#1e293b">al-hle::resolver ordinal table -> WinsockSandbox loop</text>
+  <text x="405" y="88" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#1e293b">16B SLIST_HEADER shards + reentrant Mutex handles</text>
+  <text x="405" y="104" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#1e293b">TLS __current_exception + extern "win64" f32/f64 math</text>
+  <text x="405" y="120" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#1e293b">cleanup_current_thread_tls_fls() BEFORE GuestTeb drop</text>
+  <text x="405" y="138" text-anchor="middle" font-family="sans-serif" font-size="9" font-weight="bold" fill="#0f766e">Zero hardcoded overrides; general ABI thunks</text>
+  <line x1="580" y1="95" x2="606" y2="95" stroke="#475569" stroke-width="2"/>
+  <rect x="606" y="34" width="198" height="122" fill="#f0fdf4" stroke="#15803d" stroke-width="1.5"/>
+  <text x="705" y="54" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="bold" fill="#166534">WSL Ubuntu Linux Proof</text>
+  <text x="705" y="72" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#14532d">209/209 handled, 0 unres.</text>
+  <text x="705" y="88" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#14532d">73/73 non-D3DCompile PASS</text>
+  <text x="705" y="104" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#14532d">17.4M UCRT + 38 WS2 calls</text>
+  <text x="705" y="120" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#14532d">llvmpipe 05_dxgi: 12/12</text>
+  <text x="705" y="138" text-anchor="middle" font-family="sans-serif" font-size="9" font-weight="bold" fill="#166534">Clean crt_exit, 0 crashes</text>
+</svg>
+
+### Implemented Architecture & Engineering Details
+
+| Subsystem | Implementation (`crates/al-hle/` & `crates/al-runtime/`) | Scope & Verification |
+| --- | --- | --- |
+| **`WS2_32.dll` Public Ordinal Table & Sandbox Ops** | Mapped canonical WinSock2 ordinals `#1–#23`, `#51`, `#52`, `#57`, `#111`, `#112`, `#115`, `#116`, and `#151` in `al-hle/src/resolver.rs` (`resolve_ordinal_symbol` + `classify_known_symbol`) and Linux `hle_get_proc_address` / `hle_thunk_for`; added `getpeername`, `setsockopt`, `getsockopt`, `shutdown`, `htonl/s`, `ntohl/s`, `inet_addr`, `inet_ntoa`, `__WSAFDIsSet`, `gethostname`, `gethostbyname`/`gethostbyaddr` (loopback-only) in `winsock_sandbox.rs`, `external_exec.rs`, and `linux64_exec.rs` | `16/16` `WS2_32.dll` imports on official `LayerBench.exe` intercepted cleanly; loopback TCP/UDP & ordinal PE64 E2E PASS (`0` host sockets) |
+| **Win64 `SList`, `lstrlenW/A` & Reentrant Mutexes** | Implemented sharded 16-byte `[Depth\|Seq, Next]` `SLIST_HEADER` ops (`InitializeSListHead`, `InterlockedPush/Pop/FlushSList`, `QueryDepthSList`, `ntdll!Rtl*SList`), `lstrlenW`/`A`, `WAIT_ABANDONED`, `WinMutexState` (`SyncObject::Mutex`), `CreateMutexA/W/Ex*`, `OpenMutexA/W`, and `ReleaseMutex` wired into `WaitForSingleObject`/`WaitForMultipleObjects` (`threading.rs`, `linux64_exec.rs`) | Direct unit tests + `02_cpu_threads_sync` (`10/10`) + PE64 E2E PASS (`CREATE`/`OPEN`/reentrant waits/LIFO flush exact) |
+| **`VCRUNTIME140` EH & UCRT Win64 Float Math + FLS Teardown Fix** | Added `vcruntime140`/`vcruntime140_1` TLS exception pointers (`__current_exception`, `__current_exception_context`), `__CxxFrameHandler3/4` unwinding intrinsics, `_CxxThrowException` guest exit (`0xE06D7363`), 18 `extern "win64"` `xmm0`/`xmm1` UCRT math shims (`tanhf`, `log2`, `log10f`, `fmod`, `fmodf`, `round`, `roundf`, `trunc`, `exp2`, `cbrt`, `hypot`, etc.), `_register_thread_local_exe_atexit_callback`, `_set_fmode`/`_get_fmode`, and `_configthreadlocale`; called `threading.cleanup_current_thread_tls_fls()` **before** `_teb` drops in `hle_create_thread` and `al-linux-pe64-main` to prevent `gs_base=0` faults inside glibc `__call_tls_dtors` | Eliminated MSVC `LayerBench.exe` exit SIGSEGV; `17,406,121` UCRT math calls, `7,580` `VCRUNTIME140` calls, `0` errors across `--auto` (`73/73` non-`D3DCompile` PASS) & `12/12` `05_d3d12_dxgi_com` on live Mesa `llvmpipe` Vulkan `1.4.335` |
+| **Compact Notebook Refresh (`< 1.0 MB`)** | Added Entries `#41–#47` to `docs/ENGINEERING_NOTEBOOK.md` and stripped Chromium `/StructTreeRoot` accessibility bloat (`23,302` objects -> `~220` reachable objects) + inline rounded-box Bezier overhead while retaining crisp typography and vector SVGs | `docs/ENGINEERING_NOTEBOOK.pdf` regenerated cleanly under `1.0 MB` (`xtask policy` PASS) |
+
+---
+
 ## Specifications, Citations & Credits
 
 ### Technical Specifications & Legal References
@@ -2814,7 +2953,7 @@ Entry #39 proved unmodified compiled Win64 binaries (`LayerBench.exe`) pass `8/8
 ### Credits & Acknowledgments
 
 - **Androtim** — Project Founder, Lead Architect & Maintainer (**AnotherLayer**; beta series `Build 1`, `Build 2`, ...).
-- **[@arthurvanl](https://github.com/arthurvanl) (Arthur)** — Linux Wayland + Mesa RADV (`AMD Radeon RX 6600`, Vulkan `1.4.363`) hardware verification (`4K RT ON SSIM = 1.000000`, `30`-min soak `6/6` recoveries), `spirv-val` audit ([#7](https://github.com/Androtim/AnotherLayer/issues/7)), and PRs `#8–#14` &amp; `#16–#18` (optional non-Windows D3D12 probes, `OpGroupNonUniformQuadBroadcast`/`QuadSwap` fix, `xg_layout` `BC5`/`BC7`/`3D` mip tests, `--wsi-probe` rapid-resize test, RDNA2 math opcode fixes, Wave64 subgroup size range reporting, `--m4-valu-parity`, and `v_cvt_pkrtz_f16_f32` / `--m4-pkrtz-parity`).
+- **[@arthurvanl](https://github.com/arthurvanl) (Arthur)** — Linux Wayland + Mesa RADV (`AMD Radeon RX 6600`, Vulkan `1.4.363`) hardware verification (`4K RT ON SSIM = 1.000000`, `30`-min soak `6/6` recoveries), `spirv-val` audit ([#7](https://github.com/Androtim/AnotherLayer/issues/7)), PRs `#8–#14`, `#16–#18`, `#20–#23`, `#27`, `#31`, `#44` (including `al-evdev-probe`, `arch_prctl` Linux TEB `#30`, and Wayland `wl_seat.release` fix), and decisive CachyOS Linux MSVC `LayerBench v0.4.0` import diagnostics ([#30](https://github.com/Androtim/AnotherLayer/issues/30)).
 - **[@Duty188](https://github.com/Duty188)** — Nobara Linux 44 (`NVIDIA RTX 4070`, Vulkan) hardware verification (`30`-min soak `6/6` recoveries, `+0.0000 MiB/min` Healthy), PR `#19` (adaptive live-budget external surge scaling), and diagnosing the parallel `al-rhi --lib` Vulkan test race.
 - **@chemoc** — CachyOS Linux (`NVIDIA GeForce RTX 3060 12 GB`, driver `620.85.02`, Vulkan `1.4.357`) `30`-minute endurance soak verification (`6/6` recoveries, peak `8,106.31 MiB`, `100` evictions, `steady_ols=+0.0000 MiB/min`, `watchdog=Healthy`, `rows_lost=0`) and Linux `M2` GPU bring-up (`al-gpu-probe`) D3D12 fallback fix.
 - **[@PEVsufferer](https://github.com/PEVsufferer)** — RDNA2 `SOP1`/`SOP2`/`MUBUF`/`GLOBAL`/`MIMG` opcode and field-layout fixes checked against AMD's ISA specification with raw-word regression tests, synthetic input unit-test isolation, and Windows 11 + NVIDIA GeForce RTX 3060 Ti `8 GB` shader &amp; ray-query verification ([#24](https://github.com/Androtim/AnotherLayer/pull/24)).

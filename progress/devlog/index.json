@@ -4,8 +4,8 @@
     {
       "date": "2026-12-16",
       "file": "2026-12-16.json",
-      "title": "Day 2: Build 2 Milestone — CI De-Flake, Native Linux VEH/PAGE_GUARD LayerBench Conformance & Live RTX 4060 Ti SM6.6 DXIL Hardware Proof (Entries #20–#46)",
-      "stage": "Build 2 SM6.6 DXIL Hardware Proof & Native Linux x86_64 Conformance Verified (Entries #20–#46)",
+      "title": "Day 2: Build 2 Milestone — Linux MSVC + WS2_32 Ordinal LayerBench v0.4.0 Compatibility & Compact Notebook Refresh (Entries #20–#47)",
+      "stage": "Build 2 Linux MSVC Release Conformance Verified on Official LayerBench v0.4.0 (Entries #20–#47)",
       "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"]
     },
     {
