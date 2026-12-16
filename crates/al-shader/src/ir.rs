@@ -4,8 +4,8 @@
 //! `Decode (RDNA2) -> Stage De-Merge -> Typed SSA IR -> Pre-CFG Wave64->32 & WWM Lowering -> Inline RayQuery Lowering -> CFG Structurization -> SPIR-V 1.5 Emit`.
 
 use crate::rdna2::{
-    MemOp, Rdna2InsnKind, Rdna2Instruction, Rdna2Operand, ScalarAluOp, ScalarCmpOp, ScalarCtrlOp,
-    VectorAluOp, VectorCmpOp,
+    BvhIntersectRayDesc, ImageSampleDesc, MemOp, Rdna2InsnKind, Rdna2Instruction, Rdna2Operand,
+    ScalarAluOp, ScalarCmpOp, ScalarCtrlOp, VectorAluOp, VectorCmpOp,
 };
 use al_core::{AlError, ErrorKind};
 use std::collections::BTreeMap;
@@ -1329,6 +1329,19 @@ pub fn lift_rdna2_to_ir_with_inputs(
                         }
                         _ => {}
                     }
+                }
+                // Spec: https://gpuopen.com/machine-readable-isa/ (ENC_MIMG)
+                // A16=1: address components are 16-bit, so reading each VGPR as f32 is wrong.
+                Rdna2InsnKind::Bvh64IntersectRay(BvhIntersectRayDesc { a16: true, .. })
+                | Rdna2InsnKind::ImageSample(ImageSampleDesc { a16: true, .. }) => {
+                    return Err(AlError::new(
+                        ErrorKind::Unsupported,
+                        "shader::ir",
+                        format!(
+                            "MIMG with 16-bit addresses (A16) at word {} is not supported",
+                            insn.word_offset
+                        ),
+                    ));
                 }
                 Rdna2InsnKind::Bvh64IntersectRay(desc) => {
                     let accel_binding = module.binding_for_srsrc(desc.srsrc_sgpr);
@@ -2754,5 +2767,120 @@ fn resolve_operand_u32(
             module.push_op(entry, IrType::U32, IrOp::ConstU32(bits), StageTag::Shared)
         }
         _ => module.push_op(entry, IrType::U32, IrOp::ConstU32(0), StageTag::Shared),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rdna2::{Rdna2Decoder, Rdna2Encoder};
+
+    /// Lifts `mimg` after setting each `v[reg]` to the constant `reg as f32`, so every address
+    /// operand reveals which register it was read from.
+    fn lift_with_tagged_vgprs(regs: &[u8], mimg: &[u32]) -> Result<ShaderModule, AlError> {
+        let mut enc = Rdna2Encoder::new();
+        for &reg in regs {
+            enc.v_mov_b32(reg, Rdna2Operand::Literal32(f32::from(reg).to_bits()));
+        }
+        let mut words = enc.finish();
+        words.extend_from_slice(mimg);
+        words.push(0xBF81_0000); // s_endpgm
+        let insns = Rdna2Decoder::decode(&words)?;
+        lift_rdna2_to_ir("mimg", ShaderStage::Compute, [1, 1, 1], Vec::new(), &insns)
+    }
+
+    fn op(module: &ShaderModule, id: ValueId) -> &IrOp {
+        let ops = module.blocks.iter().flat_map(|b| &b.ops);
+        &ops.into_iter().find(|i| i.result == Some(id)).unwrap().op
+    }
+
+    /// Registers behind a tagged scalar or vector operand.
+    fn source_regs(module: &ShaderModule, id: ValueId) -> Vec<f32> {
+        match op(module, id) {
+            IrOp::ConstF32(f) => vec![*f],
+            IrOp::MakeVec2F32(a, b) => [*a, *b]
+                .iter()
+                .flat_map(|v| source_regs(module, *v))
+                .collect(),
+            IrOp::MakeVec3F32(a, b, c) => [*a, *b, *c]
+                .iter()
+                .flat_map(|v| source_regs(module, *v))
+                .collect(),
+            other => panic!("unexpected address operand {other:?}"),
+        }
+    }
+
+    // Raw words are assembled by hand from AMD's machine-readable RDNA2 ISA (MIMG_NSA1..3).
+    // Spec: https://gpuopen.com/machine-readable-isa/
+
+    #[test]
+    fn bvh64_nsa_ray_operands_come_from_the_listed_vgprs() {
+        let regs = [30, 12, 45, 3, 60, 7, 22, 51, 18, 33, 9, 41];
+        let mimg = [
+            0xF19C_0F07,
+            0x0002_141E,
+            u32::from_le_bytes([12, 45, 3, 60]),
+            u32::from_le_bytes([7, 22, 51, 18]),
+            u32::from_le_bytes([33, 9, 41, 0]),
+        ];
+        let module = lift_with_tagged_vgprs(&regs, &mimg).unwrap();
+        let ray = module.blocks.iter().flat_map(|b| &b.ops).find_map(|i| {
+            if let IrOp::Bvh64IntersectRay {
+                tmax,
+                origin,
+                dir,
+                inv_dir,
+                ..
+            } = i.op
+            {
+                return Some([tmax, origin, dir, inv_dir]);
+            }
+            None
+        });
+        let got = ray.unwrap().map(|v| source_regs(&module, v));
+        assert_eq!(got[0], [45.0]);
+        assert_eq!(got[1], [3.0, 60.0, 7.0]);
+        assert_eq!(got[2], [22.0, 51.0, 18.0]);
+        assert_eq!(got[3], [33.0, 9.0, 41.0]);
+    }
+
+    #[test]
+    fn image_sample_nsa_coordinates_come_from_the_listed_vgprs() {
+        // image_sample_l v20, [v30, v12, v45]: u, v, lod
+        let nsa = u32::from_le_bytes([12, 45, 0, 0]);
+        let module =
+            lift_with_tagged_vgprs(&[30, 12, 45], &[0xF090_0F0A, 0x0002_141E, nsa]).unwrap();
+        let sample = module.blocks.iter().flat_map(|b| &b.ops).find_map(|i| {
+            if let IrOp::SampleTexture2d { uv, lod, .. } = i.op {
+                return Some((uv, lod));
+            }
+            None
+        });
+        let (uv, lod) = sample.unwrap();
+        assert_eq!(source_regs(&module, uv), [30.0, 12.0]);
+        assert_eq!(source_regs(&module, lod), [45.0]);
+
+        // image_sample_c v20, [v30, v12, v45]: depth reference, u, v
+        let module =
+            lift_with_tagged_vgprs(&[30, 12, 45], &[0xF0A0_0F0A, 0x0002_141E, nsa]).unwrap();
+        let sample = module.blocks.iter().flat_map(|b| &b.ops).find_map(|i| {
+            if let IrOp::SampleTexture2dDref { uv, dref, .. } = i.op {
+                return Some((uv, dref));
+            }
+            None
+        });
+        let (uv, dref) = sample.unwrap();
+        assert_eq!(source_regs(&module, dref), [30.0]);
+        assert_eq!(source_regs(&module, uv), [12.0, 45.0]);
+    }
+
+    #[test]
+    fn a16_packed_addresses_are_rejected_instead_of_read_as_f32() {
+        for w0 in [0xF19C_0F01, 0xF080_0F08] {
+            let lift = |w1| lift_with_tagged_vgprs(&[30], &[w0, w1]);
+            assert!(lift(0x0002_141E).is_ok());
+            let err = lift(0x4002_141E).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Unsupported);
+        }
     }
 }

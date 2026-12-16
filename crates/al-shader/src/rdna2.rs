@@ -282,7 +282,8 @@ pub struct BvhIntersectRayDesc {
     pub opcode: u8,
     pub vdst_vgpr: u8,
     pub vaddr_base_vgpr: u8,
-    pub extra_vaddr_vgprs: [Option<u8>; 3],
+    /// `VADDRA..VADDRL` from the NSA words; all `None` when addresses are consecutive.
+    pub extra_vaddr_vgprs: [Option<u8>; 12],
     pub srsrc_sgpr: u8,
     pub node_ptr_vgpr_pair: (u8, u8),
     pub tmax_vgpr: u8,
@@ -310,11 +311,14 @@ pub struct ImageSampleDesc {
     pub opcode: u8,
     pub vdst_vgpr: u8,
     pub vaddr_base_vgpr: u8,
-    pub extra_vaddr_vgprs: [Option<u8>; 3],
+    /// `VADDRA..VADDRL` from the NSA words; all `None` when addresses are consecutive.
+    pub extra_vaddr_vgprs: [Option<u8>; 12],
     pub srsrc_sgpr: u8,
     pub ssamp_sgpr: u8,
     pub dim: u8,
     pub dmask: u8,
+    /// Coordinates are packed 16-bit values instead of one `f32` per VGPR.
+    pub a16: bool,
     pub unorm: bool,
     pub explicit_lod: bool,
     pub lod_zero: bool,
@@ -993,11 +997,14 @@ impl Rdna2Decoder {
         let srsrc = (((w1 >> 16) & 0x1F) as u8).saturating_mul(4);
         let ssamp = (((w1 >> 21) & 0x1F) as u8).saturating_mul(4);
 
-        let mut extra_vaddr_vgprs = [None; 3];
-        for (slot, word_idx) in (0..nsamp).enumerate() {
-            if slot < 3 {
-                extra_vaddr_vgprs[slot] = Some((words[pc + 2 + word_idx] & 0xFF) as u8);
-            }
+        // Spec: https://gpuopen.com/machine-readable-isa/ (MIMG_NSA1..3)
+        // Each NSA word holds four 8-bit VGPR numbers, lowest byte first (VADDRA at bit 64).
+        let mut extra_vaddr_vgprs = [None; 12];
+        let nsa_bytes = words[pc + 2..pc + word_len]
+            .iter()
+            .flat_map(|w| w.to_le_bytes());
+        for (slot, vgpr) in extra_vaddr_vgprs.iter_mut().zip(nsa_bytes) {
+            *slot = Some(vgpr);
         }
 
         if matches!(opcode, 0x20 | 0x24 | 0x27 | 0x28 | 0x2F | 0x40) {
@@ -1014,6 +1021,7 @@ impl Rdna2Decoder {
                     ssamp_sgpr: ssamp,
                     dim,
                     dmask,
+                    a16,
                     unorm,
                     explicit_lod: opcode == 0x24,
                     lod_zero: matches!(opcode, 0x27 | 0x2F),
@@ -1024,10 +1032,25 @@ impl Rdna2Decoder {
         }
 
         if opcode == 0xE7 {
-            // IMAGE_BVH64_INTERSECT_RAY packs 12 VGPR arguments starting at vaddr0:
-            // vaddr+0..1: node_ptr (64-bit), vaddr+2: ray_extent (tmax),
-            // vaddr+3..5: ray_origin (xyz), vaddr+6..8: ray_dir (xyz), vaddr+9..11: ray_inv_dir (xyz).
-            let b = vaddr0;
+            // IMAGE_BVH64_INTERSECT_RAY takes 12 VGPR addresses, consecutive from VADDR or listed
+            // in the NSA words: 0..1: node_ptr (64-bit), 2: ray_extent (tmax), 3..5: ray_origin
+            // (xyz), 6..8: ray_dir (xyz), 9..11: ray_inv_dir (xyz).
+            // With A16 the components are 16-bit and laid out differently; the lifter rejects it.
+            if !a16 && matches!(nsamp, 1 | 2) {
+                return Err(AlError::parse(
+                    "shader::rdna2",
+                    format!(
+                        "IMAGE_BVH64_INTERSECT_RAY at word {pc} needs 12 addresses, but NSA={nsamp} lists {}",
+                        1 + 4 * nsamp
+                    ),
+                ));
+            }
+            let vaddr = |n: u8| match n.checked_sub(1) {
+                Some(slot) => {
+                    extra_vaddr_vgprs[usize::from(slot)].unwrap_or_else(|| vaddr0.saturating_add(n))
+                }
+                None => vaddr0,
+            };
             return Ok(Rdna2Instruction {
                 word_offset: pc,
                 word_len,
@@ -1035,26 +1058,14 @@ impl Rdna2Decoder {
                 kind: Rdna2InsnKind::Bvh64IntersectRay(BvhIntersectRayDesc {
                     opcode,
                     vdst_vgpr: vdst,
-                    vaddr_base_vgpr: b,
+                    vaddr_base_vgpr: vaddr0,
                     extra_vaddr_vgprs,
                     srsrc_sgpr: srsrc,
-                    node_ptr_vgpr_pair: (b, b.saturating_add(1)),
-                    tmax_vgpr: b.saturating_add(2),
-                    origin_vgpr_xyz: (
-                        b.saturating_add(3),
-                        b.saturating_add(4),
-                        b.saturating_add(5),
-                    ),
-                    dir_vgpr_xyz: (
-                        b.saturating_add(6),
-                        b.saturating_add(7),
-                        b.saturating_add(8),
-                    ),
-                    inv_dir_vgpr_xyz: (
-                        b.saturating_add(9),
-                        b.saturating_add(10),
-                        b.saturating_add(11),
-                    ),
+                    node_ptr_vgpr_pair: (vaddr(0), vaddr(1)),
+                    tmax_vgpr: vaddr(2),
+                    origin_vgpr_xyz: (vaddr(3), vaddr(4), vaddr(5)),
+                    dir_vgpr_xyz: (vaddr(6), vaddr(7), vaddr(8)),
+                    inv_dir_vgpr_xyz: (vaddr(9), vaddr(10), vaddr(11)),
                     a16,
                     dmask,
                 }),
@@ -2404,6 +2415,41 @@ mod tests {
         match decode(0xF080_0F08 | (1 << 25) | (1 << 17) | (1 << 7), w1) {
             Rdna2InsnKind::ImageSample(d) => assert_eq!((d.opcode, d.dim), (0x20, 1)),
             other => panic!("expected IMAGE_SAMPLE, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mimg_nsa_words_carry_four_vaddr_fields_each() {
+        // NSA=3 (bits [2:1]): VADDR=v30, then VADDRA..VADDRK in consecutive bytes from bit 64.
+        let words = [
+            0xF19C_0F07,
+            0x0002_141E,
+            u32::from_le_bytes([12, 45, 3, 60]),
+            u32::from_le_bytes([7, 22, 51, 18]),
+            u32::from_le_bytes([33, 9, 41, 0]),
+            0xBF81_0000, // s_endpgm
+        ];
+        let decoded = Rdna2Decoder::decode(&words).unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].word_len, 5);
+        match decoded[0].kind {
+            Rdna2InsnKind::Bvh64IntersectRay(d) => {
+                assert_eq!(d.node_ptr_vgpr_pair, (30, 12));
+                assert_eq!(d.tmax_vgpr, 45);
+                assert_eq!(d.origin_vgpr_xyz, (3, 60, 7));
+                assert_eq!(d.dir_vgpr_xyz, (22, 51, 18));
+                assert_eq!(d.inv_dir_vgpr_xyz, (33, 9, 41));
+            }
+            ref other => panic!("expected BVH64, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bvh64_rejects_nsa_words_that_cannot_hold_twelve_addresses() {
+        for (w0, nsa) in [(0xF19C_0F03, 1), (0xF19C_0F05, 2)] {
+            let mut words = vec![w0, 0x0002_141E];
+            words.resize(2 + nsa, 0);
+            assert!(Rdna2Decoder::decode(&words).is_err(), "NSA={nsa}");
         }
     }
 
