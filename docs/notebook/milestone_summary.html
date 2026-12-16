@@ -1,0 +1,958 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AnotherLayer — Milestone &amp; Hardware Summary</title>
+  <style>
+    :root {
+      --bg: #FAF9F6;
+      --surface: #FFFFFF;
+      --surface-alt: #F3EFE6;
+      --ink: #111827;
+      --ink-muted: #4B5563;
+      --ink-soft: #6B7280;
+      --border: #E5E7EB;
+      --border-warm: #E2DDD2;
+      --blue: #2563EB;
+      --blue-dark: #1D4ED8;
+      --blue-tint: #EFF6FF;
+      --blue-border: #BFDBFE;
+      --teal: #0D9488;
+      --teal-tint: #F0FDFA;
+      --teal-border: #99F6E4;
+      --emerald: #10B981;
+      --emerald-dark: #059669;
+      --emerald-tint: #ECFDF5;
+      --emerald-border: #A7F3D0;
+      --amber: #D97706;
+      --amber-tint: #FFFBEB;
+      --amber-border: #FDE68A;
+    }
+
+    @page {
+      size: 13.3333in 7.5in;
+      margin: 0;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: "Plus Jakarta Sans", "Segoe UI", system-ui, -apple-system, sans-serif;
+      -webkit-font-smoothing: antialiased;
+      -webkit-print-color-adjust: exact;
+      print-color-adjust: exact;
+    }
+
+    .deck {
+      width: 1280px;
+      margin: 0 auto;
+    }
+
+    .slide {
+      width: 1280px;
+      height: 720px;
+      padding: 28px 48px 22px 48px;
+      background: var(--bg);
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      overflow: hidden;
+      page-break-after: always;
+      break-after: page;
+    }
+
+    .slide:last-child {
+      page-break-after: auto;
+      break-after: auto;
+    }
+
+    .slide-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border-warm);
+      margin-bottom: 12px;
+    }
+
+    .brand-mini {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .kicker {
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 0.09em;
+      text-transform: uppercase;
+      color: var(--blue);
+      background: var(--blue-tint);
+      border: 1px solid var(--blue-border);
+      padding: 3px 10px;
+      border-radius: 999px;
+    }
+
+    .kicker.teal {
+      color: var(--teal);
+      background: var(--teal-tint);
+      border-color: var(--teal-border);
+    }
+
+    .kicker.emerald {
+      color: var(--emerald-dark);
+      background: var(--emerald-tint);
+      border-color: var(--emerald-border);
+    }
+
+    .slide-meta {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink-soft);
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+
+    .page-pill {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--ink);
+      font-weight: 700;
+      padding: 2px 10px;
+      border-radius: 999px;
+      font-size: 11.5px;
+    }
+
+    .title-block {
+      margin-bottom: 11px;
+    }
+
+    .title-block h1 {
+      margin: 0 0 8px 0;
+      font-size: 27px;
+      font-weight: 800;
+      letter-spacing: -0.025em;
+      line-height: 1.15;
+      color: var(--ink);
+    }
+
+    .takeaway {
+      margin: 0;
+      font-size: 14.5px;
+      line-height: 1.45;
+      color: var(--ink-muted);
+      padding-left: 12px;
+      border-left: 3.5px solid var(--blue);
+      font-weight: 500;
+    }
+
+    .takeaway.teal { border-left-color: var(--teal); }
+    .takeaway.emerald { border-left-color: var(--emerald); }
+
+    /* Page 1 Two-Column Milestone Layout */
+    .ms-grid {
+      flex: 1 1 auto;
+      display: grid;
+      grid-template-columns: 1fr 1.15fr;
+      gap: 18px;
+      min-height: 0;
+      margin-bottom: 10px;
+    }
+
+    .ms-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 12px 16px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+
+    .ms-card.build1 { border-top: 4.5px solid var(--emerald); }
+    .ms-card.build2 { border-top: 4.5px solid var(--blue); }
+
+    .ms-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 7px;
+    }
+
+    .ms-head h2 {
+      margin: 0;
+      font-size: 18.5px;
+      font-weight: 800;
+      color: var(--ink);
+    }
+
+    .status-pill {
+      font-size: 10.5px;
+      font-weight: 800;
+      padding: 3px 10px;
+      border-radius: 999px;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+    }
+
+    .status-pill.green {
+      background: var(--emerald-tint);
+      color: #065F46;
+      border: 1px solid var(--emerald-border);
+    }
+
+    .status-pill.blue {
+      background: var(--blue-tint);
+      color: #1E3A8A;
+      border: 1px solid var(--blue-border);
+    }
+
+    .ms-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .ms-list li {
+      background: var(--bg);
+      border: 1px solid var(--border-warm);
+      border-radius: 8px;
+      padding: 5.5px 10px;
+      font-size: 11.7px;
+      line-height: 1.3;
+      color: var(--ink-muted);
+    }
+
+    .ms-list li strong {
+      color: var(--ink);
+      display: block;
+      font-size: 12.2px;
+      margin-bottom: 1px;
+    }
+
+    .ms-kpi-row {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+      margin-top: 8px;
+    }
+
+    .kpi-box {
+      background: var(--emerald-tint);
+      border: 1px solid var(--emerald-border);
+      border-radius: 8px;
+      padding: 6px 8px;
+      text-align: center;
+    }
+
+    .kpi-box.blue {
+      background: var(--blue-tint);
+      border-color: var(--blue-border);
+    }
+
+    .kpi-val {
+      font-size: 17.5px;
+      font-weight: 800;
+      color: var(--ink);
+      line-height: 1.15;
+    }
+
+    .kpi-lbl {
+      font-size: 10.5px;
+      font-weight: 600;
+      color: var(--ink-muted);
+      margin-top: 2px;
+    }
+
+    .stage-strip {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 7px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .stage-strip-title {
+      font-size: 12px;
+      font-weight: 800;
+      color: var(--ink);
+      white-space: nowrap;
+    }
+
+    .stage-summary-line {
+      font-size: 11.8px;
+      font-weight: 600;
+      color: #065F46;
+      margin: 0;
+    }
+
+    /* Page 2 Hardware Matrix + Chart */
+    .hw-layout {
+      flex: 1 1 auto;
+      display: grid;
+      grid-template-columns: 1.52fr 1fr;
+      gap: 18px;
+      min-height: 0;
+      margin-bottom: 10px;
+    }
+
+    .table-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 12px 14px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .card-title {
+      font-size: 13.5px;
+      font-weight: 800;
+      color: var(--ink);
+      margin: 0 0 8px 0;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .card-title span {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--teal);
+      background: var(--teal-tint);
+      border: 1px solid var(--teal-border);
+      padding: 2px 8px;
+      border-radius: 999px;
+    }
+
+    table.hw {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 11.4px;
+    }
+
+    table.hw th {
+      text-align: left;
+      padding: 6px 8px;
+      font-size: 10.5px;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--ink-soft);
+      background: var(--bg);
+      border-bottom: 1.5px solid var(--border);
+    }
+
+    table.hw td {
+      padding: 6.5px 8px;
+      border-bottom: 1px solid var(--border);
+      color: var(--ink-muted);
+      vertical-align: middle;
+      line-height: 1.3;
+    }
+
+    table.hw tr:last-child td {
+      border-bottom: none;
+    }
+
+    table.hw td strong {
+      color: var(--ink);
+      font-weight: 700;
+    }
+
+    .tag-pass {
+      display: inline-block;
+      font-size: 10px;
+      font-weight: 800;
+      color: #065F46;
+      background: var(--emerald-tint);
+      border: 1px solid var(--emerald-border);
+      padding: 1px 6px;
+      border-radius: 4px;
+      margin-right: 4px;
+    }
+
+    .chart-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+
+    .chart-card svg {
+      width: 100%;
+      flex: 1 1 auto;
+      display: block;
+    }
+
+    .soak-note {
+      background: var(--emerald-tint);
+      border: 1px solid var(--emerald-border);
+      border-radius: 9px;
+      padding: 9px 12px;
+      font-size: 11.8px;
+      line-height: 1.4;
+      color: #065F46;
+    }
+
+    .soak-note strong {
+      display: block;
+      font-size: 12.2px;
+      margin-bottom: 2px;
+    }
+
+    /* Page 3 Community Grid */
+    .comm-grid {
+      flex: 1 1 auto;
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 12px;
+      min-height: 0;
+      margin-bottom: 10px;
+    }
+
+    .comm-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--blue);
+      border-radius: 10px;
+      padding: 11px 14px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+
+    .comm-card.teal { border-left-color: var(--teal); }
+    .comm-card.emerald { border-left-color: var(--emerald); }
+
+    .comm-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      margin-bottom: 4px;
+    }
+
+    .comm-name {
+      font-size: 14px;
+      font-weight: 800;
+      color: var(--ink);
+    }
+
+    .comm-role {
+      font-size: 10.5px;
+      font-weight: 700;
+      color: var(--blue);
+      background: var(--blue-tint);
+      padding: 2px 7px;
+      border-radius: 999px;
+    }
+
+    .comm-card.teal .comm-role { color: var(--teal); background: var(--teal-tint); }
+    .comm-card.emerald .comm-role { color: #065F46; background: var(--emerald-tint); }
+
+    .comm-desc {
+      margin: 0;
+      font-size: 11.8px;
+      line-height: 1.4;
+      color: var(--ink-muted);
+    }
+
+    .links-bar {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 12px;
+    }
+
+    .link-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-top: 3px solid var(--blue);
+      border-radius: 10px;
+      padding: 10px 14px;
+    }
+
+    .link-box.teal { border-top-color: var(--teal); }
+    .link-box.emerald { border-top-color: var(--emerald); }
+    .link-box.amber { border-top-color: var(--amber); }
+
+    .link-box strong {
+      display: block;
+      font-size: 12.5px;
+      color: var(--ink);
+      margin-bottom: 2px;
+    }
+
+    .link-box span {
+      font-size: 11.5px;
+      color: var(--blue-dark);
+      font-weight: 600;
+    }
+
+    .doc-footer {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-top: 8px;
+      padding-top: 7px;
+      border-top: 1px solid var(--border-warm);
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--ink-soft);
+    }
+
+    .doc-footer strong {
+      color: var(--ink);
+      font-weight: 700;
+    }
+
+    svg text {
+      font-family: "Plus Jakarta Sans", "Segoe UI", system-ui, sans-serif;
+    }
+  </style>
+</head>
+<body>
+<div class="deck">
+
+  <!-- ==================== PAGE 1: BUILD 1 & BUILD 2 AT A GLANCE ==================== -->
+  <section class="slide">
+    <div>
+      <div class="slide-top">
+        <div class="brand-mini">
+          <svg width="24" height="24" viewBox="0 0 512 512" fill="none"><path d="M 220.16 252 Q 256 236 291.84 252 L 444.16 320 Q 480 336 444.16 352 L 291.84 420 Q 256 436 220.16 420 L 67.84 352 Q 32 336 67.84 320 Z" fill="#2563EB"/><path d="M 220.16 160 Q 256 144 291.84 160 L 444.16 228 Q 480 244 444.16 260 L 291.84 328 Q 256 344 220.16 328 L 67.84 260 Q 32 244 67.84 228 Z" fill="#0EA5E9"/><path d="M 220.16 68 Q 256 52 291.84 68 L 444.16 136 Q 480 152 444.16 168 L 291.84 236 Q 256 252 220.16 236 L 67.84 168 Q 32 152 67.84 136 Z" fill="#10B981"/></svg>
+          <span class="kicker">Milestone Summary · 1 / 3</span>
+        </div>
+        <div class="slide-meta">
+          <span>AnotherLayer · anotherlayer.dev</span>
+          <span class="page-pill">1 / 3</span>
+        </div>
+      </div>
+
+      <div class="title-block">
+        <h1>Build 1 &amp; Build 2 At a Glance</h1>
+        <p class="takeaway">From our first 10-stage Public Alpha release (Build 1) to deep GPU timing, persistent caching, modern shaders, and native Linux execution (Build 2).</p>
+      </div>
+    </div>
+
+    <div class="ms-grid">
+      <!-- Build 1 Column -->
+      <div class="ms-card build1">
+        <div>
+          <div class="ms-head">
+            <h2>Build 1 — Public Alpha</h2>
+            <span class="status-pill green">10 / 10 Stages Done</span>
+          </div>
+          <ul class="ms-list">
+            <li>
+              <strong>Pure Rust From Scratch (0 External Crates)</strong>
+              Complete Windows &amp; Linux compatibility runtime built solely on Rust's standard library.
+            </li>
+            <li>
+              <strong>Live Windowed Execution (Windows &amp; Linux)</strong>
+              Pre-built Windows &amp; Linux archives with SHA-256 checksums, running unmodified <code>LayerBench.exe</code> at 60+ FPS.
+            </li>
+            <li>
+              <strong>86 / 86 Automated Checks &amp; 4K Ray Tracing</strong>
+              Passes PE64 loading, DirectX 12, RDNA2/DXBC/DXIL shaders, spatial audio, input, and 30-min zero-leak VRAM soaks.
+            </li>
+          </ul>
+        </div>
+        <div class="ms-kpi-row">
+          <div class="kpi-box">
+            <div class="kpi-val">86 / 86</div>
+            <div class="kpi-lbl">LayerBench v0.3 Checks</div>
+          </div>
+          <div class="kpi-box">
+            <div class="kpi-val">351.6 FPS</div>
+            <div class="kpi-lbl">4K RT OFF (89.1%)</div>
+          </div>
+          <div class="kpi-box">
+            <div class="kpi-val">297.0 FPS</div>
+            <div class="kpi-lbl">4K RT ON (94.4%)</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Build 2 Column -->
+      <div class="ms-card build2">
+        <div>
+          <div class="ms-head">
+            <h2>Build 2 — Headline Achievements</h2>
+            <span class="status-pill blue">Active Milestone</span>
+          </div>
+          <ul class="ms-list">
+            <li>
+              <strong>Modular Vulkan 1.4 Execution Core</strong>
+              Split the graphics translator into 11 focused submodules for barriers, memory, descriptors, and pipelines.
+            </li>
+            <li>
+              <strong>Real Vulkan Hardware GPU Timers</strong>
+              Live hardware query timestamps replace synthetic estimates (0.36 ms at 720p to 2.91 ms at 4K; Heavy 1080p 5.60 ms).
+            </li>
+            <li>
+              <strong>Persistent On-Disk Shader &amp; Pipeline Cache</strong>
+              Saves translated SPIR-V shaders and compiled GPU pipelines to disk (156/156 warm hits, cutting repeat stutter).
+            </li>
+            <li>
+              <strong>Shader Model 6.6 Bindless &amp; Wave Shaders on Live GPUs</strong>
+              Dynamic resource heaps and cross-lane Wave math verified live on RTX 4060 Ti (32-lane) and Linux Mesa (8-lane).
+            </li>
+            <li>
+              <strong>Official Windows MSVC LayerBench.exe Native on Linux</strong>
+              Runs the unmodified GitHub Release binary natively on Linux x86-64 (209/209 imports resolved, 0 crashes).
+            </li>
+          </ul>
+        </div>
+        <div class="ms-kpi-row">
+          <div class="kpi-box blue">
+            <div class="kpi-val">102 / 102</div>
+            <div class="kpi-lbl">LayerBench v0.4 Checks</div>
+          </div>
+          <div class="kpi-box blue">
+            <div class="kpi-val">2.28M Tris</div>
+            <div class="kpi-lbl">Heavy Scene / Frame</div>
+          </div>
+          <div class="kpi-box blue">
+            <div class="kpi-val">209 / 209</div>
+            <div class="kpi-lbl">Linux MSVC Imports</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="stage-strip">
+      <div class="stage-strip-title">Build 1 Foundation Roadmap (10 / 10 Complete):</div>
+      <p class="stage-summary-line">Setup &amp; Safety → Loader &amp; CPU → Smart VRAM → Shaders &amp; 3D → Files, Audio &amp; Input → GPU Commands → First Boot → Stability &amp; RT → Multi-GPU Parity → Public Beta</p>
+    </div>
+
+    <div class="doc-footer">
+      <span><strong>AL-SUM-002</strong> · Revision 2.0 · Updated Dec 16, 2026</span>
+      <span>Source-Available (AnotherLayer LICENSE v1.0) · LayerBench: MIT / Apache-2.0</span>
+    </div>
+  </section>
+
+  <!-- ==================== PAGE 2: VERIFIED REAL-HARDWARE MATRIX ==================== -->
+  <section class="slide">
+    <div>
+      <div class="slide-top">
+        <div class="brand-mini">
+          <svg width="24" height="24" viewBox="0 0 512 512" fill="none"><path d="M 220.16 252 Q 256 236 291.84 252 L 444.16 320 Q 480 336 444.16 352 L 291.84 420 Q 256 436 220.16 420 L 67.84 352 Q 32 336 67.84 320 Z" fill="#2563EB"/><path d="M 220.16 160 Q 256 144 291.84 160 L 444.16 228 Q 480 244 444.16 260 L 291.84 328 Q 256 344 220.16 328 L 67.84 260 Q 32 244 67.84 228 Z" fill="#0EA5E9"/><path d="M 220.16 68 Q 256 52 291.84 68 L 444.16 136 Q 480 152 444.16 168 L 291.84 236 Q 256 252 220.16 236 L 67.84 168 Q 32 152 67.84 136 Z" fill="#10B981"/></svg>
+          <span class="kicker teal">Hardware Verification · 2 / 3</span>
+        </div>
+        <div class="slide-meta">
+          <span>AnotherLayer · anotherlayer.dev</span>
+          <span class="page-pill">2 / 3</span>
+        </div>
+      </div>
+
+      <div class="title-block">
+        <h1>Verified Real-Hardware Matrix (9 Community &amp; Dev GPUs)</h1>
+        <p class="takeaway teal">Independently tested across Windows and Linux desktop &amp; laptop GPUs from NVIDIA and AMD—delivering 80–94% of native DirectX 12 speed with zero memory leaks.</p>
+      </div>
+    </div>
+
+    <div class="hw-layout">
+      <!-- Left: 9 Verified GPUs Table -->
+      <div class="table-card">
+        <div class="card-title">
+          9 Verified GPUs Across Windows &amp; Linux
+          <span>7 NVIDIA · 2 AMD</span>
+        </div>
+        <table class="hw">
+          <thead>
+            <tr>
+              <th>GPU &amp; Memory</th>
+              <th>Operating System</th>
+              <th>Tester</th>
+              <th>Verified Results</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>NVIDIA RTX 4060 Ti 8 GB</strong></td>
+              <td>Windows 11 (x64)</td>
+              <td>Androtim</td>
+              <td><span class="tag-pass">PASS</span>Build 2 102/102, Heavy 80–87%, 4K 351.6/297.0 FPS</td>
+            </tr>
+            <tr>
+              <td><strong>NVIDIA RTX 5090 FE 32 GB</strong></td>
+              <td>Windows 11 (x64)</td>
+              <td>smkog &amp; Tester</td>
+              <td><span class="tag-pass">PASS</span>60.00 FPS live window, 30-min soak (6/6, 0 leak)</td>
+            </tr>
+            <tr>
+              <td><strong>NVIDIA RTX 4070 12 GB</strong></td>
+              <td>Nobara Linux 44</td>
+              <td>@Duty188</td>
+              <td><span class="tag-pass">PASS</span>30-min soak (6/6, 0 leak), Vulkan validation</td>
+            </tr>
+            <tr>
+              <td><strong>NVIDIA RTX 3070 8 GB</strong></td>
+              <td>Windows 11 Pro 25H2</td>
+              <td>NERO</td>
+              <td><span class="tag-pass">PASS</span>60.00 FPS live window, 30-min soak, v0.4.0 Heavy</td>
+            </tr>
+            <tr>
+              <td><strong>NVIDIA RTX 3070 Laptop 8 GB</strong></td>
+              <td>Windows 11 (x64)</td>
+              <td>@Praisser</td>
+              <td><span class="tag-pass">PASS</span>Compat READY, 30-min soak (6/6, 0 leak)</td>
+            </tr>
+            <tr>
+              <td><strong>NVIDIA RTX 3060 12 GB</strong></td>
+              <td>CachyOS Linux</td>
+              <td>@chemoc</td>
+              <td><span class="tag-pass">PASS</span>30-min soak (6/6, 0 leak), Linux Vulkan fix</td>
+            </tr>
+            <tr>
+              <td><strong>NVIDIA RTX 3060 Ti 8 GB</strong></td>
+              <td>Windows 11 (x64)</td>
+              <td>@PEVsufferer</td>
+              <td><span class="tag-pass">PASS</span>10/10 GPU probes, ray-query &amp; bindless stress</td>
+            </tr>
+            <tr>
+              <td><strong>AMD Radeon RX 6800 16 GB</strong></td>
+              <td>Windows 11 (x64)</td>
+              <td>vl4d</td>
+              <td><span class="tag-pass">PASS</span>Native Wave64, 1,959 frames, 30-min soak (6/6)</td>
+            </tr>
+            <tr>
+              <td><strong>AMD Radeon RX 6600 8 GB</strong></td>
+              <td>Linux Wayland (RADV)</td>
+              <td>@arthurvanl</td>
+              <td><span class="tag-pass">PASS</span>4K RT ON (SSIM 1.0000), 30-min soak (6/6)</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- Right: LayerBench Performance Chart + Soak Box -->
+      <div class="chart-card">
+        <div class="card-title">
+          LayerBench Scaling (RTX 4060 Ti)
+          <span>Vulkan 1.4 vs Native DX12</span>
+        </div>
+
+        <svg viewBox="0 0 440 315" fill="none" aria-label="Native DX12 vs AnotherLayer Vulkan 1.4 FPS comparison">
+          <!-- Section 1: LayerBench v0.4.0 Heavy Adaptive -->
+          <text x="4" y="18" font-size="11.5" font-weight="800" fill="#1E3A8A">LayerBench v0.4.0 Heavy (2.28M Tris · 80% Adaptive VRAM)</text>
+
+          <!-- 1080p Heavy -->
+          <text x="4" y="46" font-size="11.5" font-weight="700" fill="#111827">1080p</text>
+          <rect x="64" y="34" width="230" height="12" rx="4" fill="#E5E7EB"/>
+          <rect x="64" y="34" width="230" height="12" rx="4" fill="#CBD5E1"/>
+          <rect x="64" y="34" width="200" height="12" rx="4" fill="#2563EB"/>
+          <text x="302" y="44" font-size="10.5" font-weight="700" fill="#111827">151.3 / 173.6 FPS (87.2%)</text>
+
+          <!-- 1440p Heavy -->
+          <text x="4" y="76" font-size="11.5" font-weight="700" fill="#111827">1440p</text>
+          <rect x="64" y="64" width="167" height="12" rx="4" fill="#CBD5E1"/>
+          <rect x="64" y="64" width="132" height="12" rx="4" fill="#2563EB"/>
+          <text x="302" y="74" font-size="10.5" font-weight="700" fill="#111827">100.0 / 126.0 FPS (79.4%)</text>
+
+          <!-- 4K Heavy -->
+          <text x="4" y="106" font-size="11.5" font-weight="700" fill="#111827">4K</text>
+          <rect x="64" y="94" width="83" height="12" rx="4" fill="#CBD5E1"/>
+          <rect x="64" y="94" width="69" height="12" rx="4" fill="#2563EB"/>
+          <text x="302" y="104" font-size="10.5" font-weight="700" fill="#111827">51.7 / 62.3 FPS (83.0%)</text>
+
+          <line x1="4" y1="126" x2="436" y2="126" stroke="#E5E7EB" stroke-width="1"/>
+
+          <!-- Section 2: LayerBench v0.3.0 4K Baseline & RT -->
+          <text x="4" y="148" font-size="11.5" font-weight="800" fill="#065F46">LayerBench v0.3.0 4K (3840×2160 · RT OFF &amp; RT ON)</text>
+
+          <!-- 4K RT OFF -->
+          <text x="4" y="178" font-size="11" font-weight="700" fill="#111827">4K RT OFF</text>
+          <rect x="82" y="166" width="212" height="13" rx="4" fill="#CBD5E1"/>
+          <rect x="82" y="166" width="189" height="13" rx="4" fill="#0D9488"/>
+          <text x="302" y="177" font-size="10.5" font-weight="700" fill="#111827">351.6 / 394.5 FPS (89.1%)</text>
+
+          <!-- 4K RT ON -->
+          <text x="4" y="208" font-size="11" font-weight="700" fill="#111827">4K RT ON</text>
+          <rect x="82" y="196" width="169" height="13" rx="4" fill="#CBD5E1"/>
+          <rect x="82" y="196" width="160" height="13" rx="4" fill="#10B981"/>
+          <text x="302" y="207" font-size="10.5" font-weight="700" fill="#111827">297.0 / 314.5 FPS (94.4%)</text>
+
+          <!-- Legend -->
+          <rect x="4" y="232" width="12" height="10" rx="2" fill="#2563EB"/>
+          <text x="22" y="241" font-size="10.5" font-weight="600" fill="#4B5563">AnotherLayer Vulkan 1.4</text>
+          <rect x="168" y="232" width="12" height="10" rx="2" fill="#CBD5E1"/>
+          <text x="186" y="241" font-size="10.5" font-weight="600" fill="#4B5563">Native DirectX 12 Baseline</text>
+
+          <!-- Visual Parity Pill -->
+          <rect x="4" y="256" width="432" height="48" rx="8" fill="#EFF6FF" stroke="#BFDBFE"/>
+          <text x="220" y="276" text-anchor="middle" font-size="11.5" font-weight="800" fill="#1E3A8A">Visual Parity Confirmed: 0.9996–1.0000 SSIM</text>
+          <text x="220" y="293" text-anchor="middle" font-size="10.5" font-weight="600" fill="#3B82F6">4-decimal image parity match against native DirectX 12</text>
+        </svg>
+
+        <div class="soak-note">
+          <strong>30-Minute Endurance Soak Pass Rate: 100%</strong>
+          6/6 full bidirectional recoveries under multi-GB VRAM surges with flat zero-leak trends (+0.00 MiB/min) across Windows &amp; Linux rigs.
+        </div>
+      </div>
+    </div>
+
+    <div class="doc-footer">
+      <span><strong>AL-SUM-002</strong> · Revision 2.0 · Updated Dec 16, 2026</span>
+      <span>Targets: Windows &amp; Linux x86-64 · Vulkan 1.4</span>
+    </div>
+  </section>
+
+  <!-- ==================== PAGE 3: BUILT WITH THE COMMUNITY ==================== -->
+  <section class="slide">
+    <div>
+      <div class="slide-top">
+        <div class="brand-mini">
+          <svg width="24" height="24" viewBox="0 0 512 512" fill="none"><path d="M 220.16 252 Q 256 236 291.84 252 L 444.16 320 Q 480 336 444.16 352 L 291.84 420 Q 256 436 220.16 420 L 67.84 352 Q 32 336 67.84 320 Z" fill="#2563EB"/><path d="M 220.16 160 Q 256 144 291.84 160 L 444.16 228 Q 480 244 444.16 260 L 291.84 328 Q 256 344 220.16 328 L 67.84 260 Q 32 244 67.84 228 Z" fill="#0EA5E9"/><path d="M 220.16 68 Q 256 52 291.84 68 L 444.16 136 Q 480 152 444.16 168 L 291.84 236 Q 256 252 220.16 236 L 67.84 168 Q 32 152 67.84 136 Z" fill="#10B981"/></svg>
+          <span class="kicker emerald">Community &amp; Credits · 3 / 3</span>
+        </div>
+        <div class="slide-meta">
+          <span>AnotherLayer · anotherlayer.dev</span>
+          <span class="page-pill">3 / 3</span>
+        </div>
+      </div>
+
+      <div class="title-block">
+        <h1>Built With the Community</h1>
+        <p class="takeaway emerald">AnotherLayer is shaped by open hardware testing, bug reports, shader &amp; Linux pull requests, and transparent verification from community contributors.</p>
+      </div>
+    </div>
+
+    <div class="comm-grid">
+      <div class="comm-card">
+        <div>
+          <div class="comm-top">
+            <span class="comm-name">Androtim</span>
+            <span class="comm-role">Founder &amp; Lead</span>
+          </div>
+          <p class="comm-desc">Architected the pure-Rust core runtime, PE64 loader, adaptive VRAM controller, DirectX 12 &amp; shader translators, and LayerBench suite.</p>
+        </div>
+      </div>
+
+      <div class="comm-card teal">
+        <div>
+          <div class="comm-top">
+            <span class="comm-name">@arthurvanl (Arthur)</span>
+            <span class="comm-role">Linux &amp; AMD RADV</span>
+          </div>
+          <p class="comm-desc">Led Linux AMD RX 6600 Mesa RADV testing (4K RT ON SSIM 1.0000), authored the Linux evdev gamepad stack, Wayland fixes, and MSVC Linux diagnostics.</p>
+        </div>
+      </div>
+
+      <div class="comm-card emerald">
+        <div>
+          <div class="comm-top">
+            <span class="comm-name">@Duty188</span>
+            <span class="comm-role">Parity &amp; Linux GPU</span>
+          </div>
+          <p class="comm-desc">Delivered bit-exact D3D12-to-Vulkan parity, adaptive VRAM surge scaling, Linux gamepad calibration, and Nobara RTX 4070 validation checks.</p>
+        </div>
+      </div>
+
+      <div class="comm-card">
+        <div>
+          <div class="comm-top">
+            <span class="comm-name">@PEVsufferer (Sott)</span>
+            <span class="comm-role">Shaders &amp; ABI</span>
+          </div>
+          <p class="comm-desc">Fixed RDNA2 shader &amp; ray-query decoding, bindless descriptor sizing, Win64 stack argument forwarding, and RTX 3060 Ti hardware verification.</p>
+        </div>
+      </div>
+
+      <div class="comm-card teal">
+        <div>
+          <div class="comm-top">
+            <span class="comm-name">@Praisser</span>
+            <span class="comm-role">DXIL, VRAM &amp; Laptop</span>
+          </div>
+          <p class="comm-desc">Improved DXIL shader signedness, timeline semaphore sync, Win64 pipeline descriptors, and ran the first Laptop RTX 3070 30-min soak.</p>
+        </div>
+      </div>
+
+      <div class="comm-card emerald">
+        <div>
+          <div class="comm-top">
+            <span class="comm-name">@chemoc</span>
+            <span class="comm-role">CachyOS RTX 3060</span>
+          </div>
+          <p class="comm-desc">Resolved Linux non-Windows GPU bring-up fallback behavior and verified full 30-minute zero-leak endurance on CachyOS RTX 3060 12 GB.</p>
+        </div>
+      </div>
+
+      <div class="comm-card">
+        <div>
+          <div class="comm-top">
+            <span class="comm-name">NERO &amp; smkog</span>
+            <span class="comm-role">RTX 3070 &amp; 5090 FE</span>
+          </div>
+          <p class="comm-desc">Verified 60.00 FPS live desktop windows, 30-min zero-leak soaks, and Heavy/Extreme sustained LayerBench stress on Windows 11.</p>
+        </div>
+      </div>
+
+      <div class="comm-card teal">
+        <div>
+          <div class="comm-top">
+            <span class="comm-name">vl4d</span>
+            <span class="comm-role">AMD RX 6800 Wave64</span>
+          </div>
+          <p class="comm-desc">Delivered the first Windows AMD RX 6800 native 64-lane Wave verification, 1,959-frame pacing insights, and 30-min zero-leak soak.</p>
+        </div>
+      </div>
+
+      <div class="comm-card emerald">
+        <div>
+          <div class="comm-top">
+            <span class="comm-name">Traktool, brat48 &amp; Testers</span>
+            <span class="comm-role">Research &amp; QA</span>
+          </div>
+          <p class="comm-desc">Shared telemetry research, repository policy hygiene feedback, and independent RTX 5090 verification runs.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="links-bar">
+      <div class="link-box">
+        <strong>Website &amp; Progress Tracker</strong>
+        <span>https://anotherlayer.dev/</span>
+      </div>
+      <div class="link-box teal">
+        <strong>AnotherLayer Source</strong>
+        <span>github.com/Androtim/AnotherLayer</span>
+      </div>
+      <div class="link-box emerald">
+        <strong>LayerBench Test Suite</strong>
+        <span>github.com/Androtim/LayerBench</span>
+      </div>
+      <div class="link-box amber">
+        <strong>Community Chat &amp; Testing</strong>
+        <span>https://fluxer.gg/MMCYhEF7</span>
+      </div>
+    </div>
+
+    <div class="doc-footer">
+      <span><strong>AL-SUM-002</strong> · Revision 2.0 · Updated Dec 16, 2026</span>
+      <span>anotherlayer.dev · github.com/Androtim/AnotherLayer</span>
+    </div>
+  </section>
+
+</div>
+</body>
+</html>

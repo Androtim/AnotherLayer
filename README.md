@@ -90,11 +90,13 @@ cargo test --workspace
 cargo deny check licenses
 ```
 
-## Engineering Notebook & Collaborator Starter Issues
+## Architecture, Documentation & Starter Issues
 
-- [`docs/ENGINEERING_NOTEBOOK.md`](./docs/ENGINEERING_NOTEBOOK.md) — Chronological, append-only low-level developer lab notebook covering early bring-up (`M0`–`M4`) with verified RTX 4060 Ti telemetry, citations, and credits.
-- [`docs/ENGINEERING_NOTEBOOK.pdf`](./docs/ENGINEERING_NOTEBOOK.pdf) — Print-ready PDF edition with crisp inline vector SVG diagrams.
-- [`docs/STARTER_ISSUES.md`](./docs/STARTER_ISSUES.md) — Scoped collaborator starter issues ready for public opening (Linux AMD RX 7900 XTX, RDNA2 loops, D3D12 parity, endurance soak, XG BC5/BC7 tests, Wayland/X11 WSI).
+- **[Architecture & Engineering Handbook (`docs/ENGINEERING_NOTEBOOK.pdf`)](./docs/ENGINEERING_NOTEBOOK.pdf)** — *How AnotherLayer works*: 12-page visual guide with vector diagrams and trade-off takeaways (`AL-ARCH-001`, Rev 2.0).
+- **[Milestone & Hardware Summary (`docs/MILESTONE_SUMMARY.pdf`)](./docs/MILESTONE_SUMMARY.pdf)** — *Verified rigs & Build 1/2 snapshot*: 3-page summary across 9 Windows & Linux GPUs (`AL-SUM-002`, Rev 2.0).
+- **[Architecture Decision Records (`docs/decisions/`)](./docs/decisions/README.md)** — *Why key design choices were made* (zero dependencies, shared Vulkan 1.4 core, closed-loop VRAM, native PE64 loader).
+- **[Chronological Progress Log (`progress/devlog/` & `https://anotherlayer.dev/progress/`)](./progress/devlog/README.md)** — Daily verified engineering updates and live milestone tracker (also indexed in [`docs/ENGINEERING_NOTEBOOK.md`](./docs/ENGINEERING_NOTEBOOK.md)).
+- **[`docs/STARTER_ISSUES.md`](./docs/STARTER_ISSUES.md)** — Scoped collaborator starter issues ready for public opening (Linux AMD RX 7900 XTX, RDNA2 loops, D3D12 parity, endurance soak, XG BC5/BC7 tests, Wayland/X11 WSI).
 
 ## Documentation & Governance
 

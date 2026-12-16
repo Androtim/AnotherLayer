@@ -1,0 +1,1959 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AnotherLayer — How It Works (Architecture &amp; Engineering Handbook)</title>
+  <style>
+    :root {
+      --bg: #FAF9F6;
+      --surface: #FFFFFF;
+      --surface-alt: #F3EFE6;
+      --ink: #111827;
+      --ink-muted: #4B5563;
+      --ink-soft: #6B7280;
+      --border: #E5E7EB;
+      --border-warm: #E2DDD2;
+      --blue: #2563EB;
+      --blue-dark: #1D4ED8;
+      --blue-tint: #EFF6FF;
+      --blue-border: #BFDBFE;
+      --teal: #0D9488;
+      --teal-tint: #F0FDFA;
+      --teal-border: #99F6E4;
+      --emerald: #10B981;
+      --emerald-dark: #059669;
+      --emerald-tint: #ECFDF5;
+      --emerald-border: #A7F3D0;
+      --amber: #D97706;
+      --amber-tint: #FFFBEB;
+      --amber-border: #FDE68A;
+      --sky: #0EA5E9;
+      --sky-tint: #F0F9FF;
+      --sky-border: #BAE6FD;
+    }
+
+    @page {
+      size: 13.3333in 7.5in;
+      margin: 0;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: "Plus Jakarta Sans", "Segoe UI", system-ui, -apple-system, sans-serif;
+      -webkit-font-smoothing: antialiased;
+      -webkit-print-color-adjust: exact;
+      print-color-adjust: exact;
+    }
+
+    .deck {
+      width: 1280px;
+      margin: 0 auto;
+    }
+
+    .slide {
+      width: 1280px;
+      height: 720px;
+      padding: 34px 48px 30px 48px;
+      background: var(--bg);
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      overflow: hidden;
+      page-break-after: always;
+      break-after: page;
+    }
+
+    .slide:last-child {
+      page-break-after: auto;
+      break-after: auto;
+    }
+
+    /* Consistent Slide Header */
+    .slide-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border-warm);
+      margin-bottom: 12px;
+    }
+
+    .brand-mini {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .kicker {
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 0.09em;
+      text-transform: uppercase;
+      color: var(--blue);
+      background: var(--blue-tint);
+      border: 1px solid var(--blue-border);
+      padding: 3px 10px;
+      border-radius: 999px;
+    }
+
+    .kicker.teal {
+      color: var(--teal);
+      background: var(--teal-tint);
+      border-color: var(--teal-border);
+    }
+
+    .kicker.emerald {
+      color: var(--emerald-dark);
+      background: var(--emerald-tint);
+      border-color: var(--emerald-border);
+    }
+
+    .slide-meta {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink-soft);
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+
+    .page-pill {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--ink);
+      font-weight: 700;
+      padding: 2px 10px;
+      border-radius: 999px;
+      font-size: 11.5px;
+    }
+
+    .title-block {
+      margin-bottom: 14px;
+    }
+
+    .title-block h1 {
+      margin: 0 0 8px 0;
+      font-size: 27px;
+      font-weight: 800;
+      letter-spacing: -0.025em;
+      line-height: 1.15;
+      color: var(--ink);
+    }
+
+    .takeaway {
+      margin: 0;
+      font-size: 14.5px;
+      line-height: 1.45;
+      color: var(--ink-muted);
+      padding-left: 12px;
+      border-left: 3.5px solid var(--blue);
+      font-weight: 500;
+    }
+
+    .takeaway.teal { border-left-color: var(--teal); }
+    .takeaway.emerald { border-left-color: var(--emerald); }
+
+    /* Visual Stage */
+    .diagram-card {
+      flex: 1 1 auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px 18px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 0;
+      margin-bottom: 14px;
+    }
+
+    .diagram-card svg {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+
+    /* Bottom Callout Row */
+    .callouts {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 14px;
+    }
+
+    .callouts.four {
+      grid-template-columns: repeat(4, 1fr);
+    }
+
+    .callout {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-top: 3.5px solid var(--blue);
+      border-radius: 10px;
+      padding: 11px 14px;
+    }
+
+    .callout.teal { border-top-color: var(--teal); }
+    .callout.emerald { border-top-color: var(--emerald); }
+    .callout.amber { border-top-color: var(--amber); }
+
+    .callout h3 {
+      margin: 0 0 4px 0;
+      font-size: 13.5px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    .callout p {
+      margin: 0;
+      font-size: 12.2px;
+      line-height: 1.42;
+      color: var(--ink-muted);
+    }
+
+    /* Cover Slide Specifics */
+    .cover-slide {
+      padding: 46px 56px 40px 56px;
+      background: var(--bg);
+    }
+
+    .cover-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .cover-brand {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+
+    .cover-brand span {
+      font-size: 20px;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+    }
+
+    .cover-badge {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--teal);
+      background: var(--teal-tint);
+      border: 1px solid var(--teal-border);
+      padding: 6px 14px;
+      border-radius: 999px;
+    }
+
+    .cover-hero {
+      display: grid;
+      grid-template-columns: 1.25fr 0.95fr;
+      gap: 40px;
+      align-items: center;
+      flex: 1 1 auto;
+      padding: 16px 0;
+    }
+
+    .cover-eyebrow {
+      display: inline-block;
+      font-size: 12px;
+      font-weight: 800;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      color: var(--blue);
+      margin-bottom: 12px;
+    }
+
+    .cover-title {
+      margin: 0 0 14px 0;
+      font-size: 48px;
+      font-weight: 800;
+      letter-spacing: -0.03em;
+      line-height: 1.06;
+      color: var(--ink);
+    }
+
+    .cover-sub {
+      margin: 0 0 20px 0;
+      font-size: 18px;
+      line-height: 1.5;
+      color: var(--ink-muted);
+      max-width: 600px;
+    }
+
+    .cover-note {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 16px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink-muted);
+    }
+
+    .cover-art {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 24px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      height: 330px;
+    }
+
+    .cover-pillars {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 18px;
+    }
+
+    .pillar {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-left: 4.5px solid var(--blue);
+      border-radius: 12px;
+      padding: 16px 20px;
+    }
+
+    .pillar.teal { border-left-color: var(--teal); }
+    .pillar.emerald { border-left-color: var(--emerald); }
+
+    .pillar-num {
+      font-size: 20px;
+      font-weight: 800;
+      color: var(--ink);
+      margin-bottom: 4px;
+      letter-spacing: -0.015em;
+    }
+
+    .pillar-desc {
+      font-size: 13px;
+      line-height: 1.45;
+      color: var(--ink-muted);
+      margin: 0;
+    }
+
+    .cover-footer {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-top: 14px;
+      padding-top: 11px;
+      border-top: 1px solid var(--border-warm);
+      font-size: 11.5px;
+      color: var(--ink-soft);
+      font-weight: 600;
+      gap: 16px;
+    }
+
+    .doc-ctrl {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      color: var(--ink-muted);
+    }
+
+    .doc-ctrl strong {
+      color: var(--ink);
+      font-weight: 700;
+    }
+
+    .doc-sep {
+      color: var(--border-warm);
+      font-weight: 700;
+    }
+
+    /* Page 2 Visual Contents / Reader Map */
+    .toc-grid {
+      flex: 1 1 auto;
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 16px;
+      min-height: 0;
+      margin-bottom: 14px;
+    }
+
+    .toc-track {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-top: 4px solid var(--blue);
+      border-radius: 14px;
+      padding: 15px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .toc-track.teal { border-top-color: var(--teal); }
+    .toc-track.emerald { border-top-color: var(--emerald); }
+
+    .toc-track-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border-warm);
+    }
+
+    .toc-track-title {
+      font-size: 14.5px;
+      font-weight: 800;
+      color: var(--ink);
+      letter-spacing: -0.01em;
+    }
+
+    .toc-track-pages {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 9px;
+      border-radius: 999px;
+      color: var(--blue-dark);
+      background: var(--blue-tint);
+      border: 1px solid var(--blue-border);
+    }
+
+    .toc-track.teal .toc-track-pages {
+      color: var(--teal);
+      background: var(--teal-tint);
+      border-color: var(--teal-border);
+    }
+
+    .toc-track.emerald .toc-track-pages {
+      color: var(--emerald-dark);
+      background: var(--emerald-tint);
+      border-color: var(--emerald-border);
+    }
+
+    .toc-items {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      flex: 1 1 auto;
+      justify-content: flex-start;
+    }
+
+    .toc-item {
+      background: var(--bg);
+      border: 1px solid var(--border-warm);
+      border-radius: 9px;
+      padding: 9px 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .toc-item-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .toc-item-name {
+      font-size: 13px;
+      font-weight: 800;
+      color: var(--ink);
+    }
+
+    .toc-page-num {
+      font-size: 11px;
+      font-weight: 800;
+      color: var(--ink-muted);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      padding: 1px 8px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }
+
+    .toc-item-desc {
+      margin: 0;
+      font-size: 11.8px;
+      line-height: 1.38;
+      color: var(--ink-muted);
+    }
+
+    /* SVG shared text styling */
+    svg text {
+      font-family: "Plus Jakarta Sans", "Segoe UI", system-ui, sans-serif;
+    }
+    .svg-title { font-size: 14px; font-weight: 700; fill: #111827; }
+    .svg-sub { font-size: 11.5px; font-weight: 500; fill: #4B5563; }
+    .svg-label { font-size: 12px; font-weight: 700; fill: #111827; }
+    .svg-badge { font-size: 10.5px; font-weight: 700; letter-spacing: 0.04em; }
+    .svg-mono { font-family: "JetBrains Mono", "Cascadia Code", Consolas, monospace; font-size: 11.5px; font-weight: 600; }
+  </style>
+</head>
+<body>
+<div class="deck">
+
+  <!-- ==================== PAGE 1: COVER ==================== -->
+  <section class="slide cover-slide">
+    <div class="cover-header">
+      <div class="cover-brand">
+        <svg width="36" height="36" viewBox="0 0 512 512" fill="none" aria-hidden="true">
+          <path d="M 49.92 335 Q 49.92 343 67.84 351 L 220.16 419 Q 256 435 291.84 419 L 444.16 351 Q 462.08 343 462.08 335 L 462.08 364 Q 462.08 372 444.16 380 L 291.84 448 Q 256 464 220.16 448 L 67.84 380 Q 49.92 372 49.92 364 Z" fill="#1D4ED8"/>
+          <path d="M 220.16 252 Q 256 236 291.84 252 L 444.16 320 Q 480 336 444.16 352 L 291.84 420 Q 256 436 220.16 420 L 67.84 352 Q 32 336 67.84 320 Z" fill="#2563EB"/>
+          <path d="M 49.92 243 Q 49.92 251 67.84 259 L 220.16 327 Q 256 343 291.84 327 L 444.16 259 Q 462.08 251 462.08 243 L 462.08 272 Q 462.08 280 444.16 288 L 291.84 356 Q 256 372 220.16 356 L 67.84 288 Q 49.92 280 49.92 272 Z" fill="#0284C7"/>
+          <path d="M 220.16 160 Q 256 144 291.84 160 L 444.16 228 Q 480 244 444.16 260 L 291.84 328 Q 256 344 220.16 328 L 67.84 260 Q 32 244 67.84 228 Z" fill="#0EA5E9"/>
+          <path d="M 49.92 151 Q 49.92 159 67.84 167 L 220.16 235 Q 256 251 291.84 235 L 444.16 167 Q 462.08 159 462.08 151 L 462.08 180 Q 462.08 188 444.16 196 L 291.84 264 Q 256 280 220.16 264 L 67.84 196 Q 49.92 188 49.92 180 Z" fill="#059669"/>
+          <path d="M 220.16 68 Q 256 52 291.84 68 L 444.16 136 Q 480 152 444.16 168 L 291.84 236 Q 256 252 220.16 236 L 67.84 168 Q 32 152 67.84 136 Z" fill="#10B981"/>
+        </svg>
+        <span>AnotherLayer</span>
+      </div>
+      <div class="cover-badge">Architecture &amp; Engineering Handbook</div>
+    </div>
+
+    <div class="cover-hero">
+      <div>
+        <span class="cover-eyebrow">System Architecture Guide</span>
+        <h1 class="cover-title">AnotherLayer —<br/>How It Works</h1>
+        <p class="cover-sub">
+          A source-available 64-bit compatibility layer written from scratch in pure Rust that lets Windows programs and DirectX 12 graphics run natively on Windows and Linux via Vulkan 1.4.
+        </p>
+        <div class="cover-note">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#2563EB" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
+          Plain-English guide to every subsystem — from loading an executable to rendering 4K frames.
+        </div>
+      </div>
+
+      <div class="cover-art">
+        <svg viewBox="0 0 420 270" fill="none" aria-label="AnotherLayer three-tier architecture stack">
+          <!-- Top Layer: Guest App -->
+          <rect x="46" y="18" width="328" height="58" rx="12" fill="#EFF6FF" stroke="#2563EB" stroke-width="2"/>
+          <text x="210" y="43" text-anchor="middle" font-size="15" font-weight="800" fill="#1E3A8A">64-Bit Windows App (.exe)</text>
+          <text x="210" y="62" text-anchor="middle" font-size="12" font-weight="600" fill="#3B82F6">Unmodified machine code, shaders &amp; DirectX 12 calls</text>
+
+          <!-- Arrow down -->
+          <line x1="210" y1="76" x2="210" y2="100" stroke="#2563EB" stroke-width="2.2"/>
+          <polygon points="204,96 216,96 210,104" fill="#2563EB"/>
+
+          <!-- Middle Layer: AnotherLayer Core -->
+          <rect x="26" y="106" width="368" height="72" rx="12" fill="#F0FDFA" stroke="#0D9488" stroke-width="2.2"/>
+          <text x="210" y="131" text-anchor="middle" font-size="15.5" font-weight="800" fill="#115E59">AnotherLayer Core Engine (Pure Rust)</text>
+          <text x="210" y="151" text-anchor="middle" font-size="11.5" font-weight="600" fill="#0F766E">Binary Loader · Calling Bridge · Adaptive Memory · Shader Compiler</text>
+          <text x="210" y="167" text-anchor="middle" font-size="11" font-weight="600" fill="#0D9488">Sandboxed Files · Audio Mixer · Controller Translation</text>
+
+          <!-- Arrow down -->
+          <line x1="130" y1="178" x2="130" y2="202" stroke="#10B981" stroke-width="2.2"/>
+          <polygon points="124,198 136,198 130,206" fill="#10B981"/>
+          <line x1="290" y1="178" x2="290" y2="202" stroke="#10B981" stroke-width="2.2"/>
+          <polygon points="284,198 296,198 290,206" fill="#10B981"/>
+
+          <!-- Bottom Layer: Native OS & Vulkan 1.4 -->
+          <rect x="26" y="208" width="176" height="50" rx="10" fill="#ECFDF5" stroke="#10B981" stroke-width="2"/>
+          <text x="114" y="230" text-anchor="middle" font-size="13.5" font-weight="800" fill="#065F46">Windows Host</text>
+          <text x="114" y="247" text-anchor="middle" font-size="11" font-weight="600" fill="#047857">Vulkan 1.4 · Win32 · WASAPI</text>
+
+          <rect x="218" y="208" width="176" height="50" rx="10" fill="#ECFDF5" stroke="#10B981" stroke-width="2"/>
+          <text x="306" y="230" text-anchor="middle" font-size="13.5" font-weight="800" fill="#065F46">Linux Host</text>
+          <text x="306" y="247" text-anchor="middle" font-size="11" font-weight="600" fill="#047857">Vulkan 1.4 · Wayland/X11 · evdev</text>
+        </svg>
+      </div>
+    </div>
+
+    <div class="cover-pillars">
+      <div class="pillar">
+        <div class="pillar-num">Built From Scratch in Pure Rust</div>
+        <p class="pillar-desc">Authored directly from public hardware and API specifications with zero borrowed third-party compatibility code.</p>
+      </div>
+      <div class="pillar teal">
+        <div class="pillar-num">0 External Dependencies</div>
+        <p class="pillar-desc">Uses only the Rust standard library across the entire engine—keeping builds fast, compact, and straightforward to audit.</p>
+      </div>
+      <div class="pillar emerald">
+        <div class="pillar-num">Windows &amp; Linux Vulkan 1.4</div>
+        <p class="pillar-desc">One shared translation core powers both desktop platforms, bringing DirectX 12 workloads natively to Vulkan 1.4.</p>
+      </div>
+    </div>
+
+    <div class="cover-footer">
+      <div class="doc-ctrl">
+        <span><strong>Document ID:</strong> AL-ARCH-001</span>
+        <span class="doc-sep">·</span>
+        <span><strong>Revision:</strong> 2.0 (Build 2)</span>
+        <span class="doc-sep">·</span>
+        <span><strong>Targets:</strong> Windows &amp; Linux x86-64</span>
+        <span class="doc-sep">·</span>
+        <span><strong>License:</strong> AnotherLayer LICENSE v1.0</span>
+      </div>
+      <span>anotherlayer.dev · github.com/Androtim/AnotherLayer</span>
+    </div>
+  </section>
+
+  <!-- ==================== PAGE 2: CONTENTS & READER MAP ==================== -->
+  <section class="slide">
+    <div>
+      <div class="slide-top">
+        <div class="brand-mini">
+          <svg width="22" height="22" viewBox="0 0 512 512" fill="none"><path d="M 220.16 252 Q 256 236 291.84 252 L 444.16 320 Q 480 336 444.16 352 L 291.84 420 Q 256 436 220.16 420 L 67.84 352 Q 32 336 67.84 320 Z" fill="#2563EB"/><path d="M 220.16 160 Q 256 144 291.84 160 L 444.16 228 Q 480 244 444.16 260 L 291.84 328 Q 256 344 220.16 328 L 67.84 260 Q 32 244 67.84 228 Z" fill="#0EA5E9"/><path d="M 220.16 68 Q 256 52 291.84 68 L 444.16 136 Q 480 152 444.16 168 L 291.84 236 Q 256 252 220.16 236 L 67.84 168 Q 32 152 67.84 136 Z" fill="#10B981"/></svg>
+          <span class="kicker">Contents · Reader Map</span>
+        </div>
+        <div class="slide-meta">
+          <span>AnotherLayer Engineering Handbook</span>
+          <span class="page-pill">2 / 12</span>
+        </div>
+      </div>
+
+      <div class="title-block">
+        <h1>Handbook Contents &amp; Architecture Tracks</h1>
+        <p class="takeaway">Ten focused chapters organized into three tracks—jump straight to how apps launch, how graphics and video memory scale, or how everything is verified.</p>
+      </div>
+    </div>
+
+    <div class="toc-grid">
+      <!-- Track 1 -->
+      <div class="toc-track">
+        <div class="toc-track-head">
+          <span class="toc-track-title">1. Foundation &amp; Execution</span>
+          <span class="toc-track-pages">Pages 3–5</span>
+        </div>
+        <div class="toc-items">
+          <div class="toc-item">
+            <div class="toc-item-top">
+              <span class="toc-item-name">01 · The Big Picture</span>
+              <span class="toc-page-num">p. 3</span>
+            </div>
+            <p class="toc-item-desc">End-to-end journey from an unmodified Windows app to native CPU, audio, input, and Vulkan 1.4.</p>
+          </div>
+          <div class="toc-item">
+            <div class="toc-item-top">
+              <span class="toc-item-name">02 · Program Loader (PE64)</span>
+              <span class="toc-page-num">p. 4</span>
+            </div>
+            <p class="toc-item-desc">Unpacking sections, adjusting ASLR addresses, resolving virtual DLLs, and locking strict W^X memory.</p>
+          </div>
+          <div class="toc-item">
+            <div class="toc-item-top">
+              <span class="toc-item-name">03 · CPU &amp; Safety Nets</span>
+              <span class="toc-page-num">p. 5</span>
+            </div>
+            <p class="toc-item-desc">Win64-to-Linux register bridges, upfront instruction rewrites, C++ unwind tables, and guard pages.</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- Track 2 -->
+      <div class="toc-track teal">
+        <div class="toc-track-head">
+          <span class="toc-track-title">2. Memory, Graphics &amp; Shaders</span>
+          <span class="toc-track-pages">Pages 6–8</span>
+        </div>
+        <div class="toc-items">
+          <div class="toc-item">
+            <div class="toc-item-top">
+              <span class="toc-item-name">04 · Smart Memory &amp; VRAM</span>
+              <span class="toc-page-num">p. 6</span>
+            </div>
+            <p class="toc-item-desc">64 KB virtual page tables, 4 KB small-texture pools, and closed-loop live VRAM surge recovery.</p>
+          </div>
+          <div class="toc-item">
+            <div class="toc-item-top">
+              <span class="toc-item-name">05 · Graphics Pipeline (DX12 → Vk)</span>
+              <span class="toc-page-num">p. 7</span>
+            </div>
+            <p class="toc-item-desc">Smart barrier merging, GPU indirect pre-clamping, hardware timestamp queries, and Vulkan 1.4 submission.</p>
+          </div>
+          <div class="toc-item">
+            <div class="toc-item-top">
+              <span class="toc-item-name">06 · Shaders &amp; Caching</span>
+              <span class="toc-page-num">p. 8</span>
+            </div>
+            <p class="toc-item-desc">DXBC, DXIL, and RDNA2 translation to SPIR-V 1.4 with a driver-aware compressed disk cache.</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- Track 3 -->
+      <div class="toc-track emerald">
+        <div class="toc-track-head">
+          <span class="toc-track-title">3. Platform, Proof &amp; Philosophy</span>
+          <span class="toc-track-pages">Pages 9–12</span>
+        </div>
+        <div class="toc-items">
+          <div class="toc-item">
+            <div class="toc-item-top">
+              <span class="toc-item-name">07 · OS Integration &amp; Safety</span>
+              <span class="toc-page-num">p. 9</span>
+            </div>
+            <p class="toc-item-desc">Win32/Wayland/WASAPI/evdev adapters paired with file-jail and loopback network sandboxing.</p>
+          </div>
+          <div class="toc-item">
+            <div class="toc-item-top">
+              <span class="toc-item-name">08 · Cross-Platform Split</span>
+              <span class="toc-page-num">p. 10</span>
+            </div>
+            <p class="toc-item-desc">How ~90% shared pure-Rust core code powers both Windows and Linux through thin ~5% edges.</p>
+          </div>
+          <div class="toc-item">
+            <div class="toc-item-top">
+              <span class="toc-item-name">09 · Verification &amp; Quality</span>
+              <span class="toc-page-num">p. 11</span>
+            </div>
+            <p class="toc-item-desc">LayerBench 102/102 checks, 30-min zero-leak soak, 9 verified GPUs, and 0.9996–1.0000 SSIM parity.</p>
+          </div>
+          <div class="toc-item">
+            <div class="toc-item-top">
+              <span class="toc-item-name">10 · Philosophy &amp; Roadmap</span>
+              <span class="toc-page-num">p. 12</span>
+            </div>
+            <p class="toc-item-desc">Zero external crates, public-spec engineering, and progress from Build 1 through Build 2 onward.</p>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="callouts">
+      <div class="callout">
+        <h3>First-Time Reader?</h3>
+        <p>Start with <strong>01 The Big Picture (p. 3)</strong> and <strong>08 Cross-Platform Split (p. 10)</strong> for the quickest mental model of the runtime.</p>
+      </div>
+      <div class="callout teal">
+        <h3>Exploring Graphics &amp; Performance?</h3>
+        <p>Jump to <strong>04 Smart Memory (p. 6)</strong>, <strong>05 Graphics Pipeline (p. 7)</strong>, and <strong>06 Shaders &amp; Caching (p. 8)</strong>.</p>
+      </div>
+      <div class="callout emerald">
+        <h3>Companion Architecture Docs</h3>
+        <p>See <strong>docs/decisions/</strong> for 1-page ADRs, <strong>MILESTONE_SUMMARY.pdf</strong> for hardware tables, and <strong>anotherlayer.dev/progress/</strong> for live logs.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== PAGE 2: THE BIG PICTURE ==================== -->
+  <section class="slide">
+    <div>
+      <div class="slide-top">
+        <div class="brand-mini">
+          <svg width="22" height="22" viewBox="0 0 512 512" fill="none"><path d="M 220.16 252 Q 256 236 291.84 252 L 444.16 320 Q 480 336 444.16 352 L 291.84 420 Q 256 436 220.16 420 L 67.84 352 Q 32 336 67.84 320 Z" fill="#2563EB"/><path d="M 220.16 160 Q 256 144 291.84 160 L 444.16 228 Q 480 244 444.16 260 L 291.84 328 Q 256 344 220.16 328 L 67.84 260 Q 32 244 67.84 228 Z" fill="#0EA5E9"/><path d="M 220.16 68 Q 256 52 291.84 68 L 444.16 136 Q 480 152 444.16 168 L 291.84 236 Q 256 252 220.16 236 L 67.84 168 Q 32 152 67.84 136 Z" fill="#10B981"/></svg>
+          <span class="kicker">01 / The Big Picture</span>
+        </div>
+        <div class="slide-meta">
+          <span>AnotherLayer Engineering Handbook</span>
+          <span class="page-pill">3 / 12</span>
+        </div>
+      </div>
+
+      <div class="title-block">
+        <h1>End-to-End Flow: How an App Runs Through AnotherLayer</h1>
+        <p class="takeaway">Think of AnotherLayer as a real-time translator sitting between an unmodified 64-bit Windows program and your PC's native operating system and graphics card.</p>
+      </div>
+    </div>
+
+    <div class="diagram-card">
+      <svg viewBox="0 0 1140 360" fill="none" aria-label="End-to-end flow diagram from Windows app to native hardware">
+        <defs>
+          <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563EB"/>
+          </marker>
+          <marker id="arr-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#0D9488"/>
+          </marker>
+          <marker id="arr-em" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#10B981"/>
+          </marker>
+        </defs>
+
+        <!-- Outer AnotherLayer container -->
+        <rect x="218" y="18" width="690" height="324" rx="16" fill="#FAF9F6" stroke="#CBD5E1" stroke-width="1.5" stroke-dasharray="6 4"/>
+        <text x="563" y="42" text-anchor="middle" font-size="12" font-weight="800" fill="#4B5563" letter-spacing="0.08em">ANOTHERLAYER COMPATIBILITY RUNTIME</text>
+
+        <!-- Box 1: Input Binary -->
+        <rect x="16" y="102" width="166" height="156" rx="12" fill="#F3EFE6" stroke="#CEC7B8" stroke-width="2"/>
+        <rect x="30" y="116" width="138" height="24" rx="6" fill="#FFFFFF" stroke="#CEC7B8"/>
+        <text x="99" y="132" text-anchor="middle" class="svg-badge" fill="#374151">INPUT PROGRAM</text>
+        <text x="99" y="164" text-anchor="middle" class="svg-title">64-Bit Windows</text>
+        <text x="99" y="182" text-anchor="middle" class="svg-title">App (.exe)</text>
+        <text x="99" y="208" text-anchor="middle" class="svg-sub">Machine code,</text>
+        <text x="99" y="224" text-anchor="middle" class="svg-sub">DirectX 12 calls &amp;</text>
+        <text x="99" y="240" text-anchor="middle" class="svg-sub">compiled shaders</text>
+
+        <!-- Arrow 1 -> 2 -->
+        <line x1="182" y1="180" x2="232" y2="180" stroke="#2563EB" stroke-width="2.4" marker-end="url(#arr-blue)"/>
+
+        <!-- Stage 1: Loader -->
+        <rect x="238" y="64" width="150" height="232" rx="12" fill="#EFF6FF" stroke="#2563EB" stroke-width="2"/>
+        <text x="313" y="90" text-anchor="middle" class="svg-badge" fill="#1D4ED8">STEP 1</text>
+        <text x="313" y="114" text-anchor="middle" class="svg-title">PE64 Loader</text>
+        <rect x="252" y="132" width="122" height="36" rx="7" fill="#FFFFFF" stroke="#BFDBFE"/>
+        <text x="313" y="154" text-anchor="middle" class="svg-sub">Unpack sections</text>
+        <rect x="252" y="178" width="122" height="36" rx="7" fill="#FFFFFF" stroke="#BFDBFE"/>
+        <text x="313" y="200" text-anchor="middle" class="svg-sub">Fix addresses</text>
+        <rect x="252" y="224" width="122" height="36" rx="7" fill="#FFFFFF" stroke="#BFDBFE"/>
+        <text x="313" y="246" text-anchor="middle" class="svg-sub">Wire API imports</text>
+        <text x="313" y="280" text-anchor="middle" font-size="10.5" font-weight="700" fill="#2563EB">Strict W^X Rules</text>
+
+        <!-- Arrow 2 -> 3 -->
+        <line x1="388" y1="180" x2="412" y2="180" stroke="#2563EB" stroke-width="2.4" marker-end="url(#arr-blue)"/>
+
+        <!-- Stage 2: CPU & OS Services -->
+        <rect x="418" y="64" width="212" height="106" rx="12" fill="#F0F9FF" stroke="#0EA5E9" stroke-width="2"/>
+        <text x="524" y="88" text-anchor="middle" class="svg-badge" fill="#0369A1">STEP 2A · EXECUTION</text>
+        <text x="524" y="110" text-anchor="middle" class="svg-title">CPU &amp; Calling Bridge</text>
+        <text x="524" y="132" text-anchor="middle" class="svg-sub">Win64-to-Linux registers</text>
+        <text x="524" y="150" text-anchor="middle" class="svg-sub">Threads, TLS &amp; guard nets</text>
+
+        <rect x="418" y="190" width="212" height="106" rx="12" fill="#F0FDFA" stroke="#0D9488" stroke-width="2"/>
+        <text x="524" y="214" text-anchor="middle" class="svg-badge" fill="#0F766E">STEP 2B · SYSTEM</text>
+        <text x="524" y="236" text-anchor="middle" class="svg-title">OS Services &amp; Sandbox</text>
+        <text x="524" y="258" text-anchor="middle" class="svg-sub">Jailed files, timers &amp; locks</text>
+        <text x="524" y="276" text-anchor="middle" class="svg-sub">Audio mixer, input &amp; loopback</text>
+
+        <!-- Arrows 2 -> 3 -->
+        <path d="M 630 117 L 656 117 L 656 155 L 672 155" stroke="#0D9488" stroke-width="2.2" marker-end="url(#arr-teal)"/>
+        <path d="M 630 243 L 656 243 L 656 205 L 672 205" stroke="#0D9488" stroke-width="2.2" marker-end="url(#arr-teal)"/>
+
+        <!-- Stage 3: Graphics & Shader Translator -->
+        <rect x="678" y="64" width="212" height="232" rx="12" fill="#F0FDFA" stroke="#0D9488" stroke-width="2"/>
+        <text x="784" y="90" text-anchor="middle" class="svg-badge" fill="#0F766E">STEP 3 · GRAPHICS</text>
+        <text x="784" y="114" text-anchor="middle" class="svg-title">Graphics &amp; Shaders</text>
+        <rect x="694" y="132" width="180" height="36" rx="7" fill="#FFFFFF" stroke="#99F6E4"/>
+        <text x="784" y="154" text-anchor="middle" class="svg-sub">DirectX 12 → Vulkan 1.4</text>
+        <rect x="694" y="178" width="180" height="36" rx="7" fill="#FFFFFF" stroke="#99F6E4"/>
+        <text x="784" y="200" text-anchor="middle" class="svg-sub">Shaders → SPIR-V + Cache</text>
+        <rect x="694" y="224" width="180" height="36" rx="7" fill="#FFFFFF" stroke="#99F6E4"/>
+        <text x="784" y="246" text-anchor="middle" class="svg-sub">Closed-loop VRAM control</text>
+        <text x="784" y="280" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0D9488">Hardware GPU Timers</text>
+
+        <!-- Arrows to Hardware -->
+        <line x1="890" y1="100" x2="942" y2="80" stroke="#10B981" stroke-width="2.2" marker-end="url(#arr-em)"/>
+        <line x1="890" y1="154" x2="942" y2="148" stroke="#10B981" stroke-width="2.2" marker-end="url(#arr-em)"/>
+        <line x1="890" y1="210" x2="942" y2="216" stroke="#10B981" stroke-width="2.2" marker-end="url(#arr-em)"/>
+        <line x1="890" y1="264" x2="942" y2="284" stroke="#10B981" stroke-width="2.2" marker-end="url(#arr-em)"/>
+
+        <!-- Output Hardware Targets -->
+        <rect x="948" y="48" width="176" height="58" rx="10" fill="#ECFDF5" stroke="#10B981" stroke-width="2"/>
+        <text x="1036" y="74" text-anchor="middle" class="svg-label" fill="#065F46">Native GPU</text>
+        <text x="1036" y="92" text-anchor="middle" class="svg-sub">Vulkan 1.4 (NVIDIA / AMD)</text>
+
+        <rect x="948" y="116" width="176" height="58" rx="10" fill="#ECFDF5" stroke="#10B981" stroke-width="2"/>
+        <text x="1036" y="142" text-anchor="middle" class="svg-label" fill="#065F46">OS Display Window</text>
+        <text x="1036" y="160" text-anchor="middle" class="svg-sub">Win32 · Wayland · X11</text>
+
+        <rect x="948" y="184" width="176" height="58" rx="10" fill="#ECFDF5" stroke="#10B981" stroke-width="2"/>
+        <text x="1036" y="210" text-anchor="middle" class="svg-label" fill="#065F46">Spatial Audio</text>
+        <text x="1036" y="228" text-anchor="middle" class="svg-sub">WASAPI · Linux Audio</text>
+
+        <rect x="948" y="252" width="176" height="58" rx="10" fill="#ECFDF5" stroke="#10B981" stroke-width="2"/>
+        <text x="1036" y="278" text-anchor="middle" class="svg-label" fill="#065F46">Controllers &amp; Input</text>
+        <text x="1036" y="296" text-anchor="middle" class="svg-sub">XInput/GameInput · evdev</text>
+      </svg>
+    </div>
+
+    <div class="callouts">
+      <div class="callout">
+        <h3>Native CPU Speed</h3>
+        <p>Standard 64-bit x86-64 instructions run directly on your processor—no slow software CPU emulation loop.</p>
+      </div>
+      <div class="callout teal">
+        <h3>Zero Wine or Proton</h3>
+        <p>Every loader, system shim, shader translator, and Vulkan bridge lives inside one self-contained Rust runtime.</p>
+      </div>
+      <div class="callout emerald">
+        <h3>Safe From Startup</h3>
+        <p>Memory permissions, folder boundaries, and network sockets are locked down before the app's first instruction executes.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== PAGE 3: PE64 LOADER ==================== -->
+  <section class="slide">
+    <div>
+      <div class="slide-top">
+        <div class="brand-mini">
+          <svg width="22" height="22" viewBox="0 0 512 512" fill="none"><path d="M 220.16 252 Q 256 236 291.84 252 L 444.16 320 Q 480 336 444.16 352 L 291.84 420 Q 256 436 220.16 420 L 67.84 352 Q 32 336 67.84 320 Z" fill="#2563EB"/><path d="M 220.16 160 Q 256 144 291.84 160 L 444.16 228 Q 480 244 444.16 260 L 291.84 328 Q 256 344 220.16 328 L 67.84 260 Q 32 244 67.84 228 Z" fill="#0EA5E9"/><path d="M 220.16 68 Q 256 52 291.84 68 L 444.16 136 Q 480 152 444.16 168 L 291.84 236 Q 256 252 220.16 236 L 67.84 168 Q 32 152 67.84 136 Z" fill="#10B981"/></svg>
+          <span class="kicker">02 / Program Loader</span>
+        </div>
+        <div class="slide-meta">
+          <span>AnotherLayer Engineering Handbook</span>
+          <span class="page-pill">4 / 12</span>
+        </div>
+      </div>
+
+      <div class="title-block">
+        <h1>Loading &amp; Running Windows Apps (PE64 Loader)</h1>
+        <p class="takeaway">Loading a Windows executable is like unpacking a flat-pack kit into a new room: every piece goes on its own shelf, measurements adapt to the room, and outlets plug into AnotherLayer.</p>
+      </div>
+    </div>
+
+    <div class="diagram-card">
+      <svg viewBox="0 0 1140 360" fill="none" aria-label="4-step PE64 loading sequence">
+        <defs>
+          <marker id="arr3" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563EB"/>
+          </marker>
+          <marker id="arr3e" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#10B981"/>
+          </marker>
+        </defs>
+
+        <!-- Step 1: On-disk file -->
+        <rect x="20" y="34" width="225" height="292" rx="12" fill="#F3EFE6" stroke="#CEC7B8" stroke-width="2"/>
+        <text x="132" y="62" text-anchor="middle" class="svg-badge" fill="#374151">1. READ FILE ON DISK</text>
+        <text x="132" y="84" text-anchor="middle" class="svg-title">Windows .exe (PE64)</text>
+
+        <rect x="38" y="102" width="189" height="32" rx="6" fill="#FFFFFF" stroke="#CEC7B8"/>
+        <text x="132" y="122" text-anchor="middle" class="svg-sub">Header &amp; Layout Map</text>
+        <rect x="38" y="142" width="189" height="32" rx="6" fill="#EFF6FF" stroke="#BFDBFE"/>
+        <text x="132" y="162" text-anchor="middle" class="svg-sub">Machine Code Section</text>
+        <rect x="38" y="182" width="189" height="32" rx="6" fill="#F0FDFA" stroke="#99F6E4"/>
+        <text x="132" y="202" text-anchor="middle" class="svg-sub">Data &amp; Constants</text>
+        <rect x="38" y="222" width="189" height="32" rx="6" fill="#FFFBEB" stroke="#FDE68A"/>
+        <text x="132" y="242" text-anchor="middle" class="svg-sub">Relocation &amp; Unwind Tables</text>
+        <rect x="38" y="262" width="189" height="32" rx="6" fill="#ECFDF5" stroke="#A7F3D0"/>
+        <text x="132" y="282" text-anchor="middle" class="svg-sub">Imports &amp; Thread Template</text>
+
+        <line x1="245" y1="180" x2="280" y2="180" stroke="#2563EB" stroke-width="2.4" marker-end="url(#arr3)"/>
+
+        <!-- Step 2: Memory Mapping & Relocations -->
+        <rect x="288" y="34" width="265" height="292" rx="12" fill="#EFF6FF" stroke="#2563EB" stroke-width="2"/>
+        <text x="420" y="62" text-anchor="middle" class="svg-badge" fill="#1D4ED8">2. UNPACK &amp; ADJUST</text>
+        <text x="420" y="84" text-anchor="middle" class="svg-title">64 KB Memory Placement</text>
+
+        <rect x="306" y="106" width="229" height="58" rx="8" fill="#FFFFFF" stroke="#BFDBFE"/>
+        <text x="420" y="128" text-anchor="middle" class="svg-label" fill="#1E3A8A">Place at Safe Landing Address</text>
+        <text x="420" y="147" text-anchor="middle" class="svg-sub">Aligned to 64 KB Windows boundaries</text>
+
+        <rect x="306" y="176" width="229" height="58" rx="8" fill="#FFFFFF" stroke="#BFDBFE"/>
+        <text x="420" y="198" text-anchor="middle" class="svg-label" fill="#1E3A8A">Apply ASLR Relocations</text>
+        <text x="420" y="217" text-anchor="middle" class="svg-sub">Shift pointers to match actual RAM address</text>
+
+        <rect x="306" y="246" width="229" height="58" rx="8" fill="#ECFDF5" stroke="#10B981" stroke-width="1.5"/>
+        <text x="420" y="268" text-anchor="middle" class="svg-label" fill="#065F46">Lock Strict W^X Permissions</text>
+        <text x="420" y="287" text-anchor="middle" class="svg-sub">Code = Read+Exec · Data = Read+Write</text>
+
+        <line x1="553" y1="180" x2="588" y2="180" stroke="#2563EB" stroke-width="2.4" marker-end="url(#arr3)"/>
+
+        <!-- Step 3: Wire Imports & TLS -->
+        <rect x="596" y="34" width="265" height="292" rx="12" fill="#F0FDFA" stroke="#0D9488" stroke-width="2"/>
+        <text x="728" y="62" text-anchor="middle" class="svg-badge" fill="#0F766E">3. WIRE OUTLETS &amp; THREADS</text>
+        <text x="728" y="84" text-anchor="middle" class="svg-title">Import &amp; TLS Binding</text>
+
+        <rect x="614" y="106" width="229" height="58" rx="8" fill="#FFFFFF" stroke="#99F6E4"/>
+        <text x="728" y="128" text-anchor="middle" class="svg-label" fill="#115E59">Resolve API-Set &amp; Ordinals</text>
+        <text x="728" y="147" text-anchor="middle" class="svg-sub">Virtual Windows DLLs &amp; delayed imports</text>
+
+        <rect x="614" y="176" width="229" height="58" rx="8" fill="#FFFFFF" stroke="#99F6E4"/>
+        <text x="728" y="198" text-anchor="middle" class="svg-label" fill="#115E59">Patch Import Table Stubs</text>
+        <text x="728" y="217" text-anchor="middle" class="svg-sub">Route Windows API calls into Rust bridges</text>
+
+        <rect x="614" y="246" width="229" height="58" rx="8" fill="#FFFFFF" stroke="#99F6E4"/>
+        <text x="728" y="268" text-anchor="middle" class="svg-label" fill="#115E59">Create Thread Workspace</text>
+        <text x="728" y="287" text-anchor="middle" class="svg-sub">Isolated per-thread local storage &amp; hooks</text>
+
+        <line x1="861" y1="180" x2="896" y2="180" stroke="#10B981" stroke-width="2.4" marker-end="url(#arr3e)"/>
+
+        <!-- Step 4: Execute Safely -->
+        <rect x="904" y="64" width="216" height="232" rx="12" fill="#ECFDF5" stroke="#10B981" stroke-width="2.2"/>
+        <text x="1012" y="92" text-anchor="middle" class="svg-badge" fill="#047857">4. RUN NATIVELY</text>
+        <text x="1012" y="116" text-anchor="middle" class="svg-title" fill="#065F46">Live Execution</text>
+        <text x="1012" y="144" text-anchor="middle" class="svg-sub">Pre-entry thread callbacks</text>
+        <text x="1012" y="162" text-anchor="middle" class="svg-sub">run before main entry point</text>
+
+        <rect x="922" y="182" width="180" height="44" rx="8" fill="#FFFFFF" stroke="#A7F3D0"/>
+        <text x="1012" y="202" text-anchor="middle" class="svg-label" fill="#065F46">Windows Host</text>
+        <text x="1012" y="218" text-anchor="middle" class="svg-sub">Full-HLE · Zero Wine</text>
+
+        <rect x="922" y="236" width="180" height="44" rx="8" fill="#FFFFFF" stroke="#A7F3D0"/>
+        <text x="1012" y="256" text-anchor="middle" class="svg-label" fill="#065F46">Linux x86-64 Host</text>
+        <text x="1012" y="272" text-anchor="middle" class="svg-sub">Native .exe · Zero Proton</text>
+      </svg>
+    </div>
+
+    <div class="callouts">
+      <div class="callout">
+        <h3>Never Writable &amp; Executable</h3>
+        <p>Relocations and instruction rewrites finish before memory permissions lock—code pages are never writable and executable at once.</p>
+      </div>
+      <div class="callout teal">
+        <h3>Virtual DLLs &amp; Delay-Loads</h3>
+        <p>Modern Windows virtual API sets, numeric ordinals, and lazy delay-loaded libraries resolve cleanly inside AnotherLayer.</p>
+      </div>
+      <div class="callout emerald">
+        <h3>Why This Approach: Built-In Loader vs. Wine</h3>
+        <p>Writing our own PE64 unpacker keeps Windows and Linux on one identical code path without inheriting Wine's large legacy surface.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== PAGE 4: CPU & SAFETY NETS ==================== -->
+  <section class="slide">
+    <div>
+      <div class="slide-top">
+        <div class="brand-mini">
+          <svg width="22" height="22" viewBox="0 0 512 512" fill="none"><path d="M 220.16 252 Q 256 236 291.84 252 L 444.16 320 Q 480 336 444.16 352 L 291.84 420 Q 256 436 220.16 420 L 67.84 352 Q 32 336 67.84 320 Z" fill="#2563EB"/><path d="M 220.16 160 Q 256 144 291.84 160 L 444.16 228 Q 480 244 444.16 260 L 291.84 328 Q 256 344 220.16 328 L 67.84 260 Q 32 244 67.84 228 Z" fill="#0EA5E9"/><path d="M 220.16 68 Q 256 52 291.84 68 L 444.16 136 Q 480 152 444.16 168 L 291.84 236 Q 256 252 220.16 236 L 67.84 168 Q 32 152 67.84 136 Z" fill="#10B981"/></svg>
+          <span class="kicker teal">03 / CPU &amp; Safety Nets</span>
+        </div>
+        <div class="slide-meta">
+          <span>AnotherLayer Engineering Handbook</span>
+          <span class="page-pill">5 / 12</span>
+        </div>
+      </div>
+
+      <div class="title-block">
+        <h1>CPU Instructions, Calling Bridges &amp; Safety Nets</h1>
+        <p class="takeaway teal">Even on the exact same processor, Windows and Linux hand arguments to functions differently—like two teams reading from different seating charts.</p>
+      </div>
+    </div>
+
+    <div class="diagram-card">
+      <svg viewBox="0 0 1140 360" fill="none" aria-label="Windows vs Linux calling convention seating chart and safety nets">
+        <defs>
+          <marker id="arr4b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563EB"/>
+          </marker>
+          <marker id="arr4t" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#0D9488"/>
+          </marker>
+        </defs>
+
+        <!-- TOP PANEL: CALLING BRIDGE SEATING CHART -->
+        <rect x="16" y="14" width="1108" height="162" rx="12" fill="#FAF9F6" stroke="#E2DDD2" stroke-width="1.5"/>
+        <text x="34" y="38" class="svg-badge" fill="#1D4ED8">A. THE CALLING BRIDGE ("SEATING CHART" TRANSLATOR)</text>
+
+        <!-- Windows Caller -->
+        <rect x="34" y="52" width="320" height="106" rx="10" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.8"/>
+        <text x="194" y="74" text-anchor="middle" class="svg-title" fill="#1E3A8A">Windows x64 Calling Rule</text>
+        <text x="194" y="96" text-anchor="middle" class="svg-mono" fill="#1D4ED8">Arg 1-4: RCX, RDX, R8, R9</text>
+        <text x="194" y="116" text-anchor="middle" class="svg-sub">Float args: XMM0–XMM3 · 32B shadow space</text>
+        <text x="194" y="138" text-anchor="middle" class="svg-sub">Preserves non-volatile XMM6–XMM15</text>
+
+        <!-- Bridge -->
+        <line x1="354" y1="105" x2="418" y2="105" stroke="#2563EB" stroke-width="2.4" marker-end="url(#arr4b)"/>
+        <rect x="424" y="52" width="292" height="106" rx="10" fill="#F0FDFA" stroke="#0D9488" stroke-width="2"/>
+        <text x="570" y="76" text-anchor="middle" class="svg-title" fill="#115E59">Win64-to-Linux Bridge</text>
+        <text x="570" y="100" text-anchor="middle" class="svg-sub">Swaps register slots cleanly in nanoseconds</text>
+        <text x="570" y="120" text-anchor="middle" class="svg-sub">Forwards 5th+ stack arguments intact</text>
+        <text x="570" y="140" text-anchor="middle" class="svg-sub">Sets Windows thread block register (GS)</text>
+        <line x1="716" y1="105" x2="780" y2="105" stroke="#0D9488" stroke-width="2.4" marker-end="url(#arr4t)"/>
+
+        <!-- Linux Handler -->
+        <rect x="786" y="52" width="320" height="106" rx="10" fill="#ECFDF5" stroke="#10B981" stroke-width="1.8"/>
+        <text x="946" y="74" text-anchor="middle" class="svg-title" fill="#065F46">Linux Native Handler</text>
+        <text x="946" y="96" text-anchor="middle" class="svg-mono" fill="#047857">Arg 1-6: RDI, RSI, RDX, RCX, R8, R9</text>
+        <text x="946" y="116" text-anchor="middle" class="svg-sub">Float args: XMM0–XMM7 · Stack aligned 16B</text>
+        <text x="946" y="138" text-anchor="middle" class="svg-sub">Runs Rust system handler &amp; returns cleanly</text>
+
+        <!-- BOTTOM LEFT: UPFRONT INSTRUCTION REWRITER -->
+        <rect x="16" y="192" width="544" height="154" rx="12" fill="#FFFFFF" stroke="#E5E7EB" stroke-width="1.5"/>
+        <text x="34" y="216" class="svg-badge" fill="#D97706">B. UPFRONT INSTRUCTION REWRITER</text>
+        <rect x="34" y="232" width="150" height="94" rx="8" fill="#FFFBEB" stroke="#FDE68A" stroke-width="1.5"/>
+        <text x="109" y="258" text-anchor="middle" class="svg-label" fill="#92400E">Rare CPU Ops</text>
+        <text x="109" y="280" text-anchor="middle" class="svg-sub">Console cache-line</text>
+        <text x="109" y="298" text-anchor="middle" class="svg-sub">&amp; bitfield ops</text>
+
+        <line x1="184" y1="279" x2="216" y2="279" stroke="#0D9488" stroke-width="2.2" marker-end="url(#arr4t)"/>
+
+        <rect x="222" y="232" width="158" height="94" rx="8" fill="#F0FDFA" stroke="#99F6E4" stroke-width="1.5"/>
+        <text x="301" y="258" text-anchor="middle" class="svg-label" fill="#115E59">Scan Unwind Table</text>
+        <text x="301" y="280" text-anchor="middle" class="svg-sub">Finds exact function</text>
+        <text x="301" y="298" text-anchor="middle" class="svg-sub">bounds before launch</text>
+
+        <line x1="380" y1="279" x2="412" y2="279" stroke="#0D9488" stroke-width="2.2" marker-end="url(#arr4t)"/>
+
+        <rect x="418" y="232" width="124" height="94" rx="8" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1.5"/>
+        <text x="480" y="258" text-anchor="middle" class="svg-label" fill="#065F46">Standard x64</text>
+        <text x="480" y="280" text-anchor="middle" class="svg-sub">0 illegal opcode</text>
+        <text x="480" y="298" text-anchor="middle" class="svg-sub">crashes at runtime</text>
+
+        <!-- BOTTOM RIGHT: GUARD PAGES & EXCEPTION SAFETY NET -->
+        <rect x="580" y="192" width="544" height="154" rx="12" fill="#FFFFFF" stroke="#E5E7EB" stroke-width="1.5"/>
+        <text x="598" y="216" class="svg-badge" fill="#047857">C. GUARD PAGES &amp; EXCEPTION SAFETY NETS</text>
+        <rect x="598" y="232" width="150" height="94" rx="8" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1.5"/>
+        <text x="673" y="258" text-anchor="middle" class="svg-label" fill="#1E3A8A">Memory Touch</text>
+        <text x="673" y="280" text-anchor="middle" class="svg-sub">Hits a guard page or</text>
+        <text x="673" y="298" text-anchor="middle" class="svg-sub">raises C++ exception</text>
+
+        <line x1="748" y1="279" x2="780" y2="279" stroke="#2563EB" stroke-width="2.2" marker-end="url(#arr4b)"/>
+
+        <rect x="786" y="232" width="158" height="94" rx="8" fill="#F0F9FF" stroke="#BAE6FD" stroke-width="1.5"/>
+        <text x="865" y="258" text-anchor="middle" class="svg-label" fill="#0369A1">Vectored Handler</text>
+        <text x="865" y="280" text-anchor="middle" class="svg-sub">Translates OS fault into</text>
+        <text x="865" y="298" text-anchor="middle" class="svg-sub">Windows recovery rule</text>
+
+        <line x1="944" y1="279" x2="976" y2="279" stroke="#2563EB" stroke-width="2.2" marker-end="url(#arr4b)"/>
+
+        <rect x="982" y="232" width="124" height="94" rx="8" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1.5"/>
+        <text x="1044" y="258" text-anchor="middle" class="svg-label" fill="#065F46">Safe Resume</text>
+        <text x="1044" y="280" text-anchor="middle" class="svg-sub">Unlocks one-shot</text>
+        <text x="1044" y="298" text-anchor="middle" class="svg-sub">guard &amp; continues</text>
+      </svg>
+    </div>
+
+    <div class="callouts">
+      <div class="callout">
+        <h3>Zero Slow Trap Emulation</h3>
+        <p>Rare console or AMD instructions are rewritten upfront in microseconds before code starts, avoiding costly runtime traps.</p>
+      </div>
+      <div class="callout teal">
+        <h3>Full C++ Exception Support</h3>
+        <p>Function unwind tables and runtime exception slots are wired so Windows C++ error handlers unwind and exit cleanly.</p>
+      </div>
+      <div class="callout emerald">
+        <h3>Why This Approach: Native CPU vs. Emulation</h3>
+        <p>Running x86-64 code natively with upfront rewrites and guard-page recovery avoids slow software CPU emulation loops.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== PAGE 5: MEMORY & ADAPTIVE VRAM ==================== -->
+  <section class="slide">
+    <div>
+      <div class="slide-top">
+        <div class="brand-mini">
+          <svg width="22" height="22" viewBox="0 0 512 512" fill="none"><path d="M 220.16 252 Q 256 236 291.84 252 L 444.16 320 Q 480 336 444.16 352 L 291.84 420 Q 256 436 220.16 420 L 67.84 352 Q 32 336 67.84 320 Z" fill="#2563EB"/><path d="M 220.16 160 Q 256 144 291.84 160 L 444.16 228 Q 480 244 444.16 260 L 291.84 328 Q 256 344 220.16 328 L 67.84 260 Q 32 244 67.84 228 Z" fill="#0EA5E9"/><path d="M 220.16 68 Q 256 52 291.84 68 L 444.16 136 Q 480 152 444.16 168 L 291.84 236 Q 256 252 220.16 236 L 67.84 168 Q 32 152 67.84 136 Z" fill="#10B981"/></svg>
+          <span class="kicker">04 / Smart Memory &amp; VRAM</span>
+        </div>
+        <div class="slide-meta">
+          <span>AnotherLayer Engineering Handbook</span>
+          <span class="page-pill">6 / 12</span>
+        </div>
+      </div>
+
+      <div class="title-block">
+        <h1>Memory &amp; Closed-Loop Adaptive VRAM Management</h1>
+        <p class="takeaway">Instead of guessing your graphics card's limits with rigid lookup tables, AnotherLayer watches live free video memory every frame and smoothly scales in both directions.</p>
+      </div>
+    </div>
+
+    <div class="diagram-card">
+      <svg viewBox="0 0 1140 360" fill="none" aria-label="Virtual address mapping and closed-loop adaptive VRAM controller">
+        <defs>
+          <marker id="arr5b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563EB"/>
+          </marker>
+          <marker id="arr5t" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#0D9488"/>
+          </marker>
+          <marker id="arr5e" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#10B981"/>
+          </marker>
+          <marker id="arr5a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#D97706"/>
+          </marker>
+        </defs>
+
+        <!-- LEFT: Virtual Address Space vs Real GPU Memory -->
+        <rect x="14" y="14" width="538" height="332" rx="12" fill="#FAF9F6" stroke="#E2DDD2" stroke-width="1.5"/>
+        <text x="32" y="38" class="svg-badge" fill="#1D4ED8">A. VIRTUAL ADDRESS SPACE → REAL GPU MEMORY</text>
+
+        <!-- App Virtual Space -->
+        <rect x="32" y="54" width="210" height="274" rx="10" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.8"/>
+        <text x="137" y="78" text-anchor="middle" class="svg-title" fill="#1E3A8A">App Virtual View</text>
+        <text x="137" y="96" text-anchor="middle" class="svg-sub">64 KB aligned pages</text>
+
+        <rect x="48" y="114" width="178" height="42" rx="6" fill="#FFFFFF" stroke="#BFDBFE"/>
+        <text x="137" y="133" text-anchor="middle" class="svg-label">Reserved Placeholders</text>
+        <text x="137" y="149" text-anchor="middle" class="svg-sub">Fast 2-level page table</text>
+
+        <rect x="48" y="168" width="178" height="42" rx="6" fill="#FFFFFF" stroke="#BFDBFE"/>
+        <text x="137" y="187" text-anchor="middle" class="svg-label">Placed &amp; Aliased Heaps</text>
+        <text x="137" y="203" text-anchor="middle" class="svg-sub">Shares slabs across passes</text>
+
+        <rect x="48" y="222" width="178" height="42" rx="6" fill="#FFFFFF" stroke="#BFDBFE"/>
+        <text x="137" y="241" text-anchor="middle" class="svg-label">Tiny 1–4 KB Textures</text>
+        <text x="137" y="257" text-anchor="middle" class="svg-sub">Avoids 64 KB slot waste</text>
+
+        <text x="137" y="294" text-anchor="middle" font-size="11" font-weight="700" fill="#2563EB">O(1) Address Lookup</text>
+        <text x="137" y="310" text-anchor="middle" class="svg-sub">Zero per-frame CPU churn</text>
+
+        <!-- Arrows -->
+        <line x1="242" y1="135" x2="294" y2="108" stroke="#2563EB" stroke-width="2" marker-end="url(#arr5b)"/>
+        <line x1="242" y1="189" x2="294" y2="189" stroke="#0D9488" stroke-width="2" marker-end="url(#arr5t)"/>
+        <line x1="242" y1="243" x2="294" y2="280" stroke="#10B981" stroke-width="2" marker-end="url(#arr5e)"/>
+
+        <!-- 5 Real Memory Classes -->
+        <rect x="302" y="54" width="232" height="274" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+        <text x="418" y="76" text-anchor="middle" class="svg-title">5 Real GPU Memory Pools</text>
+
+        <rect x="316" y="88" width="204" height="40" rx="6" fill="#F0FDFA" stroke="#99F6E4"/>
+        <text x="418" y="106" text-anchor="middle" class="svg-label" fill="#115E59">Device-Local VRAM</text>
+        <text x="418" y="121" text-anchor="middle" class="svg-sub">Render targets, meshes &amp; BVHs</text>
+
+        <rect x="316" y="135" width="204" height="40" rx="6" fill="#EFF6FF" stroke="#BFDBFE"/>
+        <text x="418" y="153" text-anchor="middle" class="svg-label" fill="#1E3A8A">Upload Staging Ring</text>
+        <text x="418" y="168" text-anchor="middle" class="svg-sub">One-way CPU → GPU transfers</text>
+
+        <rect x="316" y="182" width="204" height="40" rx="6" fill="#F0F9FF" stroke="#BAE6FD"/>
+        <text x="418" y="200" text-anchor="middle" class="svg-label" fill="#0369A1">Bounded Readback</text>
+        <text x="418" y="215" text-anchor="middle" class="svg-sub">Capped per-frame GPU → CPU</text>
+
+        <rect x="316" y="229" width="204" height="40" rx="6" fill="#FFFBEB" stroke="#FDE68A"/>
+        <text x="418" y="247" text-anchor="middle" class="svg-label" fill="#92400E">Dynamic Host-Mapped</text>
+        <text x="418" y="262" text-anchor="middle" class="svg-sub">Per-frame uniforms &amp; vertices</text>
+
+        <rect x="316" y="276" width="204" height="42" rx="6" fill="#ECFDF5" stroke="#10B981" stroke-width="1.5"/>
+        <text x="418" y="294" text-anchor="middle" class="svg-label" fill="#065F46">4 KB Small-Texture Pool</text>
+        <text x="418" y="310" text-anchor="middle" class="svg-sub">Cuts alignment waste by &gt;90%</text>
+
+        <!-- RIGHT: Closed-Loop Adaptive VRAM Controller -->
+        <rect x="570" y="14" width="556" height="332" rx="12" fill="#FAF9F6" stroke="#E2DDD2" stroke-width="1.5"/>
+        <text x="588" y="38" class="svg-badge" fill="#0F766E">B. CLOSED-LOOP ADAPTIVE VRAM CONTROLLER</text>
+
+        <!-- Node 1: Top -->
+        <rect x="728" y="54" width="240" height="54" rx="10" fill="#EFF6FF" stroke="#2563EB" stroke-width="2"/>
+        <text x="848" y="77" text-anchor="middle" class="svg-label" fill="#1E3A8A">1. Read Live Driver Budget</text>
+        <text x="848" y="95" text-anchor="middle" class="svg-sub">Checks free GPU headroom continuously</text>
+
+        <!-- Arrow 1 -> 2 (Right) -->
+        <path d="M 968 81 L 1018 81 L 1018 136" stroke="#D97706" stroke-width="2.4" marker-end="url(#arr5a)"/>
+
+        <!-- Node 2: Right (Pressure) -->
+        <rect x="920" y="144" width="194" height="72" rx="10" fill="#FFFBEB" stroke="#D97706" stroke-width="2"/>
+        <text x="1017" y="169" text-anchor="middle" class="svg-label" fill="#92400E">2. Other App Grabs VRAM</text>
+        <text x="1017" y="187" text-anchor="middle" class="svg-sub">Browser or video opens;</text>
+        <text x="1017" y="203" text-anchor="middle" class="svg-sub">headroom drops smoothly</text>
+
+        <!-- Arrow 2 -> 3 (Bottom) -->
+        <path d="M 1018 216 L 1018 289 L 974 289" stroke="#0D9488" stroke-width="2.4" marker-end="url(#arr5t)"/>
+
+        <!-- Node 3: Bottom -->
+        <rect x="728" y="258" width="240" height="64" rx="10" fill="#F0FDFA" stroke="#0D9488" stroke-width="2"/>
+        <text x="848" y="281" text-anchor="middle" class="svg-label" fill="#115E59">3. Trim &amp; Stream Down</text>
+        <text x="848" y="299" text-anchor="middle" class="svg-sub">Evicts idle slabs &amp; lowers mip</text>
+        <text x="848" y="314" text-anchor="middle" class="svg-sub">detail — zero crashes or OOM</text>
+
+        <!-- Arrow 3 -> 4 (Left) -->
+        <path d="M 728 289 L 679 289 L 679 224" stroke="#10B981" stroke-width="2.4" marker-end="url(#arr5e)"/>
+
+        <!-- Node 4: Left (Recovery) -->
+        <rect x="582" y="144" width="194" height="72" rx="10" fill="#ECFDF5" stroke="#10B981" stroke-width="2"/>
+        <text x="679" y="169" text-anchor="middle" class="svg-label" fill="#065F46">4. Other App Closes</text>
+        <text x="679" y="187" text-anchor="middle" class="svg-sub">Headroom returns; sharp</text>
+        <text x="679" y="203" text-anchor="middle" class="svg-sub">textures stream back to 100%</text>
+
+        <!-- Arrow 4 -> 1 -->
+        <path d="M 679 144 L 679 81 L 720 81" stroke="#2563EB" stroke-width="2.4" marker-end="url(#arr5b)"/>
+
+        <!-- Center Watchdog badge (clean gap x=786..910) -->
+        <rect x="786" y="154" width="124" height="52" rx="26" fill="#FFFFFF" stroke="#E2DDD2" stroke-width="1.5"/>
+        <text x="848" y="176" text-anchor="middle" font-size="10.5" font-weight="800" fill="#0D9488">LEAK WATCHDOG</text>
+        <text x="848" y="193" text-anchor="middle" font-size="10.5" font-weight="700" fill="#059669">+0.00 MiB/min</text>
+      </svg>
+    </div>
+
+    <div class="callouts">
+      <div class="callout">
+        <h3>No Hardcoded GPU Tiers</h3>
+        <p>Memory targets adapt continuously from live driver headroom signals instead of brittle per-GPU-model rules.</p>
+      </div>
+      <div class="callout teal">
+        <h3>90%+ Small-Texture Savings</h3>
+        <p>Pooling tiny textures into 4 KB blocks preserves real hardware alignment while reclaiming over 90% of wasted video memory.</p>
+      </div>
+      <div class="callout emerald">
+        <h3>Why This Approach: Live Loop vs. Static Tiers</h3>
+        <p>Fixed per-GPU memory tables break when another app opens; live headroom feedback recovers 6/6 multi-GB surges with zero leaks.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== PAGE 6: DIRECTX 12 TO VULKAN 1.4 ==================== -->
+  <section class="slide">
+    <div>
+      <div class="slide-top">
+        <div class="brand-mini">
+          <svg width="22" height="22" viewBox="0 0 512 512" fill="none"><path d="M 220.16 252 Q 256 236 291.84 252 L 444.16 320 Q 480 336 444.16 352 L 291.84 420 Q 256 436 220.16 420 L 67.84 352 Q 32 336 67.84 320 Z" fill="#2563EB"/><path d="M 220.16 160 Q 256 144 291.84 160 L 444.16 228 Q 480 244 444.16 260 L 291.84 328 Q 256 344 220.16 328 L 67.84 260 Q 32 244 67.84 228 Z" fill="#0EA5E9"/><path d="M 220.16 68 Q 256 52 291.84 68 L 444.16 136 Q 480 152 444.16 168 L 291.84 236 Q 256 252 220.16 236 L 67.84 168 Q 32 152 67.84 136 Z" fill="#10B981"/></svg>
+          <span class="kicker teal">05 / Graphics Pipeline</span>
+        </div>
+        <div class="slide-meta">
+          <span>AnotherLayer Engineering Handbook</span>
+          <span class="page-pill">7 / 12</span>
+        </div>
+      </div>
+
+      <div class="title-block">
+        <h1>Translating DirectX 12 to Native Vulkan 1.4</h1>
+        <p class="takeaway teal">Modern 3D apps record thousands of drawing instructions every frame; AnotherLayer merges wasted waits, validates indirect work, and submits straight to Vulkan 1.4.</p>
+      </div>
+    </div>
+
+    <div class="diagram-card">
+      <svg viewBox="0 0 1140 360" fill="none" aria-label="DirectX 12 to Vulkan 1.4 translation pipeline">
+        <defs>
+          <marker id="arr6b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563EB"/>
+          </marker>
+          <marker id="arr6t" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#0D9488"/>
+          </marker>
+          <marker id="arr6e" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#10B981"/>
+          </marker>
+        </defs>
+
+        <!-- Stage 1: DX12 Commands -->
+        <rect x="16" y="42" width="194" height="276" rx="12" fill="#EFF6FF" stroke="#2563EB" stroke-width="2"/>
+        <text x="113" y="70" text-anchor="middle" class="svg-badge" fill="#1D4ED8">1. APP COMMANDS</text>
+        <text x="113" y="94" text-anchor="middle" class="svg-title">DirectX 12 Stream</text>
+        <rect x="30" y="114" width="166" height="40" rx="7" fill="#FFFFFF" stroke="#BFDBFE"/>
+        <text x="113" y="138" text-anchor="middle" class="svg-sub">Root signatures &amp; heaps</text>
+        <rect x="30" y="164" width="166" height="40" rx="7" fill="#FFFFFF" stroke="#BFDBFE"/>
+        <text x="113" y="188" text-anchor="middle" class="svg-sub">Render &amp; shadow passes</text>
+        <rect x="30" y="214" width="166" height="40" rx="7" fill="#FFFFFF" stroke="#BFDBFE"/>
+        <text x="113" y="238" text-anchor="middle" class="svg-sub">Compute &amp; copy queues</text>
+        <rect x="30" y="264" width="166" height="40" rx="7" fill="#FFFFFF" stroke="#BFDBFE"/>
+        <text x="113" y="288" text-anchor="middle" class="svg-sub">Indirect draw batches</text>
+
+        <line x1="210" y1="180" x2="238" y2="180" stroke="#2563EB" stroke-width="2.4" marker-end="url(#arr6b)"/>
+
+        <!-- Stage 2: Smart Barrier Merging -->
+        <rect x="244" y="42" width="204" height="276" rx="12" fill="#F0FDFA" stroke="#0D9488" stroke-width="2"/>
+        <text x="346" y="70" text-anchor="middle" class="svg-badge" fill="#0F766E">2. OPTIMIZE WAITS</text>
+        <text x="346" y="94" text-anchor="middle" class="svg-title">Smart Barrier Merging</text>
+
+        <rect x="260" y="116" width="172" height="54" rx="7" fill="#FFFBEB" stroke="#FDE68A"/>
+        <text x="346" y="138" text-anchor="middle" class="svg-label" fill="#92400E">Before: Many Tiny Waits</text>
+        <text x="346" y="156" text-anchor="middle" class="svg-sub">[Wait A] [Wait B] [Wait C]</text>
+
+        <line x1="346" y1="170" x2="346" y2="198" stroke="#0D9488" stroke-width="2" marker-end="url(#arr6t)"/>
+
+        <rect x="260" y="204" width="172" height="58" rx="7" fill="#ECFDF5" stroke="#A7F3D0"/>
+        <text x="346" y="227" text-anchor="middle" class="svg-label" fill="#065F46">After: Batched Sync</text>
+        <text x="346" y="245" text-anchor="middle" class="svg-sub">Single combined barrier</text>
+
+        <text x="346" y="290" text-anchor="middle" font-size="11" font-weight="700" fill="#0D9488">Cuts wasted GPU stalls</text>
+        <text x="346" y="306" text-anchor="middle" class="svg-sub">&amp; tracks live image layouts</text>
+
+        <line x1="448" y1="180" x2="476" y2="180" stroke="#0D9488" stroke-width="2.4" marker-end="url(#arr6t)"/>
+
+        <!-- Stage 3: Descriptors & Safe Indirect Draws -->
+        <rect x="482" y="42" width="212" height="276" rx="12" fill="#F0F9FF" stroke="#0EA5E9" stroke-width="2"/>
+        <text x="588" y="70" text-anchor="middle" class="svg-badge" fill="#0369A1">3. BIND &amp; GUARD</text>
+        <text x="588" y="94" text-anchor="middle" class="svg-title">Descriptors &amp; Indirect</text>
+
+        <rect x="498" y="116" width="180" height="84" rx="8" fill="#FFFFFF" stroke="#BAE6FD"/>
+        <text x="588" y="140" text-anchor="middle" class="svg-label" fill="#0369A1">Descriptor &amp; Root Binding</text>
+        <text x="588" y="160" text-anchor="middle" class="svg-sub">Fast inline push constants +</text>
+        <text x="588" y="177" text-anchor="middle" class="svg-sub">GPU address spill + bindless</text>
+
+        <rect x="498" y="214" width="180" height="84" rx="8" fill="#FFFFFF" stroke="#BAE6FD"/>
+        <text x="588" y="238" text-anchor="middle" class="svg-label" fill="#0369A1">GPU Indirect Pre-Clamp</text>
+        <text x="588" y="258" text-anchor="middle" class="svg-sub">Clamps bad draw counts on</text>
+        <text x="588" y="275" text-anchor="middle" class="svg-sub">GPU before drawing starts</text>
+
+        <line x1="694" y1="180" x2="722" y2="180" stroke="#0D9488" stroke-width="2.4" marker-end="url(#arr6t)"/>
+
+        <!-- Stage 4: Real Hardware Timers -->
+        <rect x="728" y="42" width="184" height="276" rx="12" fill="#FFFFFF" stroke="#E2DDD2" stroke-width="2"/>
+        <text x="820" y="70" text-anchor="middle" class="svg-badge" fill="#D97706">4. MEASURE</text>
+        <text x="820" y="94" text-anchor="middle" class="svg-title">Hardware GPU</text>
+        <text x="820" y="113" text-anchor="middle" class="svg-title">Timers</text>
+
+        <circle cx="820" cy="176" r="38" fill="#FFFBEB" stroke="#D97706" stroke-width="2"/>
+        <line x1="820" y1="176" x2="820" y2="152" stroke="#92400E" stroke-width="2.5" stroke-linecap="round"/>
+        <line x1="820" y1="176" x2="838" y2="184" stroke="#D97706" stroke-width="2.5" stroke-linecap="round"/>
+
+        <text x="820" y="242" text-anchor="middle" class="svg-label" fill="#92400E">True Pass Latency</text>
+        <text x="820" y="262" text-anchor="middle" class="svg-sub">Vulkan query timestamps</text>
+        <text x="820" y="280" text-anchor="middle" class="svg-sub">measure exact GPU ms</text>
+        <text x="820" y="298" text-anchor="middle" class="svg-sub">(720p 0.36ms → 4K 2.91ms)</text>
+
+        <line x1="912" y1="180" x2="940" y2="180" stroke="#10B981" stroke-width="2.4" marker-end="url(#arr6e)"/>
+
+        <!-- Stage 5: Native Vulkan 1.4 Submission -->
+        <rect x="946" y="42" width="178" height="276" rx="12" fill="#ECFDF5" stroke="#10B981" stroke-width="2.2"/>
+        <text x="1035" y="70" text-anchor="middle" class="svg-badge" fill="#047857">5. SUBMIT &amp; SHOW</text>
+        <text x="1035" y="94" text-anchor="middle" class="svg-title" fill="#065F46">Vulkan 1.4</text>
+        <text x="1035" y="113" text-anchor="middle" class="svg-title" fill="#065F46">Submission</text>
+
+        <rect x="960" y="132" width="150" height="46" rx="7" fill="#FFFFFF" stroke="#A7F3D0"/>
+        <text x="1035" y="152" text-anchor="middle" class="svg-label" fill="#065F46">Timeline Queues</text>
+        <text x="1035" y="168" text-anchor="middle" class="svg-sub">Graphics + Async Compute</text>
+
+        <rect x="960" y="188" width="150" height="46" rx="7" fill="#FFFFFF" stroke="#A7F3D0"/>
+        <text x="1035" y="208" text-anchor="middle" class="svg-label" fill="#065F46">Zero-Alloc Frame Ring</text>
+        <text x="1035" y="224" text-anchor="middle" class="svg-sub">3-in-flight pacing</text>
+
+        <rect x="960" y="244" width="150" height="54" rx="7" fill="#10B981"/>
+        <text x="1035" y="268" text-anchor="middle" font-size="13" font-weight="800" fill="#FFFFFF">Swapchain Frame</text>
+        <text x="1035" y="286" text-anchor="middle" font-size="11" font-weight="600" fill="#ECFDF5">80–94% Native Speed</text>
+      </svg>
+    </div>
+
+    <div class="callouts">
+      <div class="callout">
+        <h3>Fewer Pipeline Bubbles</h3>
+        <p>Adjacent resource barriers are merged into single synchronization steps, keeping graphics and compute units busy.</p>
+      </div>
+      <div class="callout teal">
+        <h3>Safe Indirects &amp; Real GPU Timers</h3>
+        <p>Indirect draw counts clamp safely on the GPU before drawing, while live Vulkan timestamp queries measure true pass latency.</p>
+      </div>
+      <div class="callout emerald">
+        <h3>Why This Approach: Shared Vulkan 1.4 Core</h3>
+        <p>Translating DirectX 12 directly to Vulkan 1.4 with merged barriers lets one graphics engine hit 80–94% native speed across both OSes.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== PAGE 7: SHADERS & PERSISTENT CACHING ==================== -->
+  <section class="slide">
+    <div>
+      <div class="slide-top">
+        <div class="brand-mini">
+          <svg width="22" height="22" viewBox="0 0 512 512" fill="none"><path d="M 220.16 252 Q 256 236 291.84 252 L 444.16 320 Q 480 336 444.16 352 L 291.84 420 Q 256 436 220.16 420 L 67.84 352 Q 32 336 67.84 320 Z" fill="#2563EB"/><path d="M 220.16 160 Q 256 144 291.84 160 L 444.16 228 Q 480 244 444.16 260 L 291.84 328 Q 256 344 220.16 328 L 67.84 260 Q 32 244 67.84 228 Z" fill="#0EA5E9"/><path d="M 220.16 68 Q 256 52 291.84 68 L 444.16 136 Q 480 152 444.16 168 L 291.84 236 Q 256 252 220.16 236 L 67.84 168 Q 32 152 67.84 136 Z" fill="#10B981"/></svg>
+          <span class="kicker">06 / Shaders &amp; Caching</span>
+        </div>
+        <div class="slide-meta">
+          <span>AnotherLayer Engineering Handbook</span>
+          <span class="page-pill">8 / 12</span>
+        </div>
+      </div>
+
+      <div class="title-block">
+        <h1>Shader Translation &amp; Persistent Caching</h1>
+        <p class="takeaway">Every material, shadow, and ray-traced reflection runs as a small GPU program; AnotherLayer translates them to Vulkan's native SPIR-V once and saves the compiled result to disk.</p>
+      </div>
+    </div>
+
+    <div class="diagram-card">
+      <svg viewBox="0 0 1140 360" fill="none" aria-label="Universal shader translation and cold vs warm persistent caching">
+        <defs>
+          <marker id="arr7b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563EB"/>
+          </marker>
+          <marker id="arr7t" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#0D9488"/>
+          </marker>
+          <marker id="arr7e" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#10B981"/>
+          </marker>
+        </defs>
+
+        <!-- TOP: Universal Shader Translator -->
+        <rect x="16" y="12" width="1108" height="170" rx="12" fill="#FAF9F6" stroke="#E2DDD2" stroke-width="1.5"/>
+        <text x="34" y="34" class="svg-badge" fill="#1D4ED8">A. UNIVERSAL SHADER TRANSLATION PIPELINE</text>
+
+        <!-- 3 Inputs -->
+        <rect x="34" y="48" width="220" height="36" rx="8" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.6"/>
+        <text x="144" y="70" text-anchor="middle" class="svg-label" fill="#1E3A8A">SM5 Bytecode (DXBC)</text>
+
+        <rect x="34" y="92" width="220" height="36" rx="8" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.6"/>
+        <text x="144" y="114" text-anchor="middle" class="svg-label" fill="#1E3A8A">SM6 LLVM Bitcode (DXIL)</text>
+
+        <rect x="34" y="136" width="220" height="36" rx="8" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.6"/>
+        <text x="144" y="158" text-anchor="middle" class="svg-label" fill="#1E3A8A">RDNA2 Machine Shaders</text>
+
+        <!-- Converging Arrows -->
+        <path d="M 254 66 L 298 66 L 298 106 L 336 106" stroke="#2563EB" stroke-width="2" marker-end="url(#arr7b)"/>
+        <line x1="254" y1="110" x2="336" y2="110" stroke="#2563EB" stroke-width="2" marker-end="url(#arr7b)"/>
+        <path d="M 254 154 L 298 154 L 298 114 L 336 114" stroke="#2563EB" stroke-width="2" marker-end="url(#arr7b)"/>
+
+        <!-- Middle IR -->
+        <rect x="344" y="48" width="376" height="124" rx="10" fill="#F0FDFA" stroke="#0D9488" stroke-width="2"/>
+        <text x="532" y="73" text-anchor="middle" class="svg-title" fill="#115E59">Clean Intermediate Form</text>
+        <text x="532" y="96" text-anchor="middle" class="svg-sub">Structured branches, loops &amp; resource slot mapping</text>
+        <rect x="364" y="112" width="160" height="44" rx="7" fill="#FFFFFF" stroke="#99F6E4"/>
+        <text x="444" y="132" text-anchor="middle" class="svg-label" fill="#0F766E">SM6.6 Bindless Heaps</text>
+        <text x="444" y="148" text-anchor="middle" class="svg-sub">Dynamic descriptor indexing</text>
+        <rect x="540" y="112" width="160" height="44" rx="7" fill="#FFFFFF" stroke="#99F6E4"/>
+        <text x="620" y="132" text-anchor="middle" class="svg-label" fill="#0F766E">Parallel Wave Math</text>
+        <text x="620" y="148" text-anchor="middle" class="svg-sub">32/64-lane + inline RayQuery</text>
+
+        <line x1="720" y1="110" x2="778" y2="110" stroke="#10B981" stroke-width="2.4" marker-end="url(#arr7e)"/>
+
+        <!-- Output SPIR-V -->
+        <rect x="786" y="48" width="320" height="124" rx="10" fill="#ECFDF5" stroke="#10B981" stroke-width="2.2"/>
+        <text x="946" y="76" text-anchor="middle" class="svg-title" fill="#065F46">Native Vulkan SPIR-V 1.4</text>
+        <text x="946" y="100" text-anchor="middle" class="svg-sub">Strict Khronos specification check</text>
+        <text x="946" y="120" text-anchor="middle" class="svg-sub">Runs natively on NVIDIA &amp; AMD GPUs</text>
+        <rect x="816" y="134" width="260" height="26" rx="13" fill="#10B981"/>
+        <text x="946" y="151" text-anchor="middle" font-size="11" font-weight="800" fill="#FFFFFF">Zero External Shader Tools Needed</text>
+
+        <!-- BOTTOM: Cold vs Warm Cache -->
+        <rect x="16" y="196" width="1108" height="150" rx="12" fill="#FFFFFF" stroke="#E5E7EB" stroke-width="1.5"/>
+        <text x="34" y="218" class="svg-badge" fill="#0F766E">B. ON-DISK SHADER &amp; PIPELINE CACHE (ELIMINATES REPEAT STUTTER)</text>
+
+        <!-- Cold Run -->
+        <rect x="34" y="232" width="510" height="98" rx="10" fill="#FFFBEB" stroke="#FDE68A" stroke-width="1.5"/>
+        <text x="52" y="254" class="svg-label" fill="#92400E">First (Cold) Run — Compile &amp; Save</text>
+        <rect x="52" y="268" width="128" height="46" rx="7" fill="#FFFFFF" stroke="#FDE68A"/>
+        <text x="116" y="295" text-anchor="middle" class="svg-sub">App asks for shader</text>
+        <line x1="180" y1="291" x2="206" y2="291" stroke="#D97706" stroke-width="2" marker-end="url(#arr7t)"/>
+        <rect x="212" y="268" width="144" height="46" rx="7" fill="#FFFFFF" stroke="#FDE68A"/>
+        <text x="284" y="288" text-anchor="middle" class="svg-sub">Translate + compile</text>
+        <text x="284" y="303" text-anchor="middle" class="svg-sub">Vulkan GPU pipeline</text>
+        <line x1="356" y1="291" x2="382" y2="291" stroke="#D97706" stroke-width="2" marker-end="url(#arr7t)"/>
+        <rect x="388" y="268" width="140" height="46" rx="7" fill="#F0FDFA" stroke="#0D9488"/>
+        <text x="458" y="288" text-anchor="middle" class="svg-label" fill="#115E59">Save to Disk</text>
+        <text x="458" y="303" text-anchor="middle" class="svg-sub">Compressed &amp; hashed</text>
+
+        <!-- Warm Run -->
+        <rect x="564" y="232" width="542" height="98" rx="10" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1.5"/>
+        <text x="582" y="254" class="svg-label" fill="#065F46">Next (Warm) Run — Instant Disk Reload (Zero Compile Stutter)</text>
+        <rect x="582" y="268" width="136" height="46" rx="7" fill="#FFFFFF" stroke="#A7F3D0"/>
+        <text x="650" y="295" text-anchor="middle" class="svg-sub">App asks for shader</text>
+        <line x1="718" y1="291" x2="744" y2="291" stroke="#10B981" stroke-width="2" marker-end="url(#arr7e)"/>
+        <rect x="750" y="268" width="166" height="46" rx="7" fill="#FFFFFF" stroke="#A7F3D0"/>
+        <text x="833" y="288" text-anchor="middle" class="svg-label" fill="#065F46">100% Warm Cache Hit</text>
+        <text x="833" y="303" text-anchor="middle" class="svg-sub">Reads shader + pipeline</text>
+        <line x1="916" y1="291" x2="942" y2="291" stroke="#10B981" stroke-width="2" marker-end="url(#arr7e)"/>
+        <rect x="948" y="268" width="142" height="46" rx="7" fill="#10B981"/>
+        <text x="1019" y="288" text-anchor="middle" font-size="11.5" font-weight="800" fill="#FFFFFF">Ready Immediately</text>
+        <text x="1019" y="304" text-anchor="middle" font-size="10.5" font-weight="600" fill="#ECFDF5">Auto-resets on driver update</text>
+      </svg>
+    </div>
+
+    <div class="callouts">
+      <div class="callout">
+        <h3>Modern SM6.6 &amp; Wave Math</h3>
+        <p>Supports bindless resource heaps, cross-lane Wave reductions, and inline hardware ray queries across 32-lane and 64-lane GPUs.</p>
+      </div>
+      <div class="callout teal">
+        <h3>Two-Layer Persistent Cache</h3>
+        <p>Both translated SPIR-V shaders and compiled Vulkan GPU pipelines save atomically to disk, cutting startup and frame hitches.</p>
+      </div>
+      <div class="callout emerald">
+        <h3>Why This Approach: Driver-Keyed Disk Cache</h3>
+        <p>On-the-fly compiles cause frame hitching; driver- and build-keyed disk caching avoids stutter and auto-rebuilds after updates.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== PAGE 8: WINDOWING, AUDIO, CONTROLLERS & SANDBOX ==================== -->
+  <section class="slide">
+    <div>
+      <div class="slide-top">
+        <div class="brand-mini">
+          <svg width="22" height="22" viewBox="0 0 512 512" fill="none"><path d="M 220.16 252 Q 256 236 291.84 252 L 444.16 320 Q 480 336 444.16 352 L 291.84 420 Q 256 436 220.16 420 L 67.84 352 Q 32 336 67.84 320 Z" fill="#2563EB"/><path d="M 220.16 160 Q 256 144 291.84 160 L 444.16 228 Q 480 244 444.16 260 L 291.84 328 Q 256 344 220.16 328 L 67.84 260 Q 32 244 67.84 228 Z" fill="#0EA5E9"/><path d="M 220.16 68 Q 256 52 291.84 68 L 444.16 136 Q 480 152 444.16 168 L 291.84 236 Q 256 252 220.16 236 L 67.84 168 Q 32 152 67.84 136 Z" fill="#10B981"/></svg>
+          <span class="kicker emerald">07 / OS Integration &amp; Safety</span>
+        </div>
+        <div class="slide-meta">
+          <span>AnotherLayer Engineering Handbook</span>
+          <span class="page-pill">9 / 12</span>
+        </div>
+      </div>
+
+      <div class="title-block">
+        <h1>Windowing, Audio, Controllers &amp; Safe Sandboxing</h1>
+        <p class="takeaway emerald">The core engine speaks one clean internal language for windows, audio, and gamepads—thin OS adapters plug in at each edge while a safety jail guards files and networking.</p>
+      </div>
+    </div>
+
+    <div class="diagram-card">
+      <svg viewBox="0 0 1140 360" fill="none" aria-label="Windows and Linux peripheral adapters plugged into shared engine plus safety sandbox">
+        <defs>
+          <marker id="arr8b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563EB"/>
+          </marker>
+          <marker id="arr8t" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#0D9488"/>
+          </marker>
+        </defs>
+
+        <!-- Left Column: Windows -->
+        <rect x="16" y="16" width="318" height="222" rx="12" fill="#EFF6FF" stroke="#2563EB" stroke-width="2"/>
+        <text x="175" y="42" text-anchor="middle" class="svg-badge" fill="#1D4ED8">WINDOWS NATIVE ADAPTERS</text>
+
+        <rect x="34" y="56" width="282" height="50" rx="8" fill="#FFFFFF" stroke="#BFDBFE"/>
+        <text x="175" y="78" text-anchor="middle" class="svg-label" fill="#1E3A8A">Win32 Desktop Window</text>
+        <text x="175" y="95" text-anchor="middle" class="svg-sub">Live window resize, minimize &amp; VRR swapchain</text>
+
+        <rect x="34" y="114" width="282" height="50" rx="8" fill="#FFFFFF" stroke="#BFDBFE"/>
+        <text x="175" y="136" text-anchor="middle" class="svg-label" fill="#1E3A8A">WASAPI Shared Audio</text>
+        <text x="175" y="153" text-anchor="middle" class="svg-sub">48 kHz low-latency stereo &amp; 3D spatial output</text>
+
+        <rect x="34" y="172" width="282" height="50" rx="8" fill="#FFFFFF" stroke="#BFDBFE"/>
+        <text x="175" y="194" text-anchor="middle" class="svg-label" fill="#1E3A8A">XInput &amp; GameInput</text>
+        <text x="175" y="211" text-anchor="middle" class="svg-sub">4-slot controllers, triggers &amp; rumble haptics</text>
+
+        <!-- Arrows Left -> Center -->
+        <line x1="334" y1="81" x2="394" y2="81" stroke="#2563EB" stroke-width="2.2" marker-end="url(#arr8b)"/>
+        <line x1="334" y1="139" x2="394" y2="139" stroke="#2563EB" stroke-width="2.2" marker-end="url(#arr8b)"/>
+        <line x1="334" y1="197" x2="394" y2="197" stroke="#2563EB" stroke-width="2.2" marker-end="url(#arr8b)"/>
+
+        <!-- Center Core Engine -->
+        <rect x="402" y="16" width="336" height="222" rx="12" fill="#F0FDFA" stroke="#0D9488" stroke-width="2.2"/>
+        <text x="570" y="42" text-anchor="middle" class="svg-badge" fill="#0F766E">UNIFIED ENGINE INTERFACE</text>
+
+        <rect x="422" y="56" width="296" height="50" rx="8" fill="#FFFFFF" stroke="#99F6E4"/>
+        <text x="570" y="78" text-anchor="middle" class="svg-label" fill="#115E59">Swapchain &amp; Frame Pacer</text>
+        <text x="570" y="95" text-anchor="middle" class="svg-sub">Smooth 30/60/120 FPS &amp; 0x0 minimize survival</text>
+
+        <rect x="422" y="114" width="296" height="50" rx="8" fill="#FFFFFF" stroke="#99F6E4"/>
+        <text x="570" y="136" text-anchor="middle" class="svg-label" fill="#115E59">48 kHz Spatial Audio Mixer</text>
+        <text x="570" y="153" text-anchor="middle" class="svg-sub">Multi-voice Doppler, reverb &amp; soft-clipping</text>
+
+        <rect x="422" y="172" width="296" height="50" rx="8" fill="#FFFFFF" stroke="#99F6E4"/>
+        <text x="570" y="194" text-anchor="middle" class="svg-label" fill="#115E59">Normalized 4-Slot Input</text>
+        <text x="570" y="211" text-anchor="middle" class="svg-sub">Circular stick deadzones &amp; calibrated triggers</text>
+
+        <!-- Arrows Right -> Center -->
+        <line x1="806" y1="81" x2="746" y2="81" stroke="#0D9488" stroke-width="2.2" marker-end="url(#arr8t)"/>
+        <line x1="806" y1="139" x2="746" y2="139" stroke="#0D9488" stroke-width="2.2" marker-end="url(#arr8t)"/>
+        <line x1="806" y1="197" x2="746" y2="197" stroke="#0D9488" stroke-width="2.2" marker-end="url(#arr8t)"/>
+
+        <!-- Right Column: Linux -->
+        <rect x="806" y="16" width="318" height="222" rx="12" fill="#ECFDF5" stroke="#10B981" stroke-width="2"/>
+        <text x="965" y="42" text-anchor="middle" class="svg-badge" fill="#047857">LINUX NATIVE ADAPTERS</text>
+
+        <rect x="824" y="56" width="282" height="50" rx="8" fill="#FFFFFF" stroke="#A7F3D0"/>
+        <text x="965" y="78" text-anchor="middle" class="svg-label" fill="#065F46">Wayland &amp; X11 Surface</text>
+        <text x="965" y="95" text-anchor="middle" class="svg-sub">Dynamic compositor resize &amp; clean teardown</text>
+
+        <rect x="824" y="114" width="282" height="50" rx="8" fill="#FFFFFF" stroke="#A7F3D0"/>
+        <text x="965" y="136" text-anchor="middle" class="svg-label" fill="#065F46">PipeWire &amp; Linux Audio</text>
+        <text x="965" y="153" text-anchor="middle" class="svg-sub">Zero-underrun ring buffer &amp; headless fallback</text>
+
+        <rect x="824" y="172" width="282" height="50" rx="8" fill="#FFFFFF" stroke="#A7F3D0"/>
+        <text x="965" y="194" text-anchor="middle" class="svg-label" fill="#065F46">Linux evdev Input</text>
+        <text x="965" y="211" text-anchor="middle" class="svg-sub">Auto-discovers gamepads &amp; calibrates axes</text>
+
+        <!-- Bottom: Built-In Safety Sandbox -->
+        <rect x="16" y="254" width="1108" height="92" rx="12" fill="#FFFBEB" stroke="#FDE68A" stroke-width="2"/>
+        <text x="36" y="278" class="svg-badge" fill="#92400E">BUILT-IN SAFETY SANDBOX (ALWAYS ON)</text>
+
+        <rect x="36" y="290" width="520" height="44" rx="8" fill="#FFFFFF" stroke="#FDE68A"/>
+        <text x="52" y="309" class="svg-label" fill="#92400E">Safe File Jail (Zero Folder Escapes)</text>
+        <text x="52" y="325" class="svg-sub">Case-insensitive Windows path matching on Linux while strictly blocking ".." traversal escapes</text>
+
+        <rect x="576" y="290" width="528" height="44" rx="8" fill="#FFFFFF" stroke="#FDE68A"/>
+        <text x="592" y="309" class="svg-label" fill="#92400E">Offline Loopback Networking by Default</text>
+        <text x="592" y="325" class="svg-sub">Localhost TCP/UDP sockets run safely in-process while external internet traffic stays blocked</text>
+      </svg>
+    </div>
+
+    <div class="callouts">
+      <div class="callout">
+        <h3>Glitch-Free Resizing</h3>
+        <p>Handles minimized zero-size windows, rapid drag-resizing, and variable refresh rate displays cleanly on both desktops.</p>
+      </div>
+      <div class="callout teal">
+        <h3>Matched Gamepad Feel</h3>
+        <p>Linux gamepad axes automatically calibrate to match Windows trigger and thumbstick deadzones out of the box.</p>
+      </div>
+      <div class="callout amber">
+        <h3>Locked-Down File &amp; Net Sandbox</h3>
+        <p>Apps can safely read mixed-case asset paths on Linux without ever escaping their assigned app or save directory.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== PAGE 9: ONE CORE, TWO OPERATING SYSTEMS ==================== -->
+  <section class="slide">
+    <div>
+      <div class="slide-top">
+        <div class="brand-mini">
+          <svg width="22" height="22" viewBox="0 0 512 512" fill="none"><path d="M 220.16 252 Q 256 236 291.84 252 L 444.16 320 Q 480 336 444.16 352 L 291.84 420 Q 256 436 220.16 420 L 67.84 352 Q 32 336 67.84 320 Z" fill="#2563EB"/><path d="M 220.16 160 Q 256 144 291.84 160 L 444.16 228 Q 480 244 444.16 260 L 291.84 328 Q 256 344 220.16 328 L 67.84 260 Q 32 244 67.84 228 Z" fill="#0EA5E9"/><path d="M 220.16 68 Q 256 52 291.84 68 L 444.16 136 Q 480 152 444.16 168 L 291.84 236 Q 256 252 220.16 236 L 67.84 168 Q 32 152 67.84 136 Z" fill="#10B981"/></svg>
+          <span class="kicker">08 / Cross-Platform Split</span>
+        </div>
+        <div class="slide-meta">
+          <span>AnotherLayer Engineering Handbook</span>
+          <span class="page-pill">10 / 12</span>
+        </div>
+      </div>
+
+      <div class="title-block">
+        <h1>One Core, Two Operating Systems</h1>
+        <p class="takeaway">Roughly 90% of AnotherLayer is identical, platform-independent Rust code—only a thin outer edge translates OS-specific handles for Windows or Linux.</p>
+      </div>
+    </div>
+
+    <div class="diagram-card">
+      <svg viewBox="0 0 1140 360" fill="none" aria-label="100% shared core engine flanked by thin Windows and Linux host adapters">
+        <defs>
+          <marker id="arr9b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563EB"/>
+          </marker>
+          <marker id="arr9e" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#10B981"/>
+          </marker>
+        </defs>
+
+        <!-- Thin Left Edge: Windows -->
+        <rect x="16" y="20" width="236" height="320" rx="12" fill="#EFF6FF" stroke="#2563EB" stroke-width="2"/>
+        <text x="134" y="48" text-anchor="middle" class="svg-badge" fill="#1D4ED8">THIN EDGE (~5%)</text>
+        <text x="134" y="70" text-anchor="middle" class="svg-title" fill="#1E3A8A">Windows Host</text>
+
+        <rect x="32" y="90" width="204" height="52" rx="8" fill="#FFFFFF" stroke="#BFDBFE"/>
+        <text x="134" y="113" text-anchor="middle" class="svg-label" fill="#1E3A8A">Virtual Memory &amp; SEH</text>
+        <text x="134" y="130" text-anchor="middle" class="svg-sub">Win32 memory &amp; unwind hooks</text>
+
+        <rect x="32" y="154" width="204" height="52" rx="8" fill="#FFFFFF" stroke="#BFDBFE"/>
+        <text x="134" y="177" text-anchor="middle" class="svg-label" fill="#1E3A8A">Win32 Window Surface</text>
+        <text x="134" y="194" text-anchor="middle" class="svg-sub">Desktop Vulkan presentation</text>
+
+        <rect x="32" y="218" width="204" height="52" rx="8" fill="#FFFFFF" stroke="#BFDBFE"/>
+        <text x="134" y="241" text-anchor="middle" class="svg-label" fill="#1E3A8A">WASAPI &amp; XInput</text>
+        <text x="134" y="258" text-anchor="middle" class="svg-sub">Audio &amp; controller devices</text>
+
+        <text x="134" y="308" text-anchor="middle" font-size="11" font-weight="700" fill="#2563EB">Direct Win64 Calling</text>
+        <text x="134" y="324" text-anchor="middle" class="svg-sub">Zero register remapping needed</text>
+
+        <!-- Bidirectional arrows -->
+        <line x1="252" y1="180" x2="296" y2="180" stroke="#2563EB" stroke-width="2.4" marker-start="url(#arr9b)" marker-end="url(#arr9b)"/>
+
+        <!-- Large Center Block: 100% Shared Core -->
+        <rect x="302" y="20" width="536" height="320" rx="14" fill="#F0FDFA" stroke="#0D9488" stroke-width="2.4"/>
+        <text x="570" y="48" text-anchor="middle" class="svg-badge" fill="#0F766E">SHARED CORE ENGINE (~90% OF CODEBASE)</text>
+        <text x="570" y="72" text-anchor="middle" font-size="17" font-weight="800" fill="#115E59">100% Identical Across Windows &amp; Linux</text>
+
+        <rect x="324" y="92" width="236" height="70" rx="9" fill="#FFFFFF" stroke="#99F6E4"/>
+        <text x="442" y="116" text-anchor="middle" class="svg-label" fill="#115E59">PE64 Loader &amp; Relocator</text>
+        <text x="442" y="135" text-anchor="middle" class="svg-sub">Unpacks binaries, patches imports,</text>
+        <text x="442" y="150" text-anchor="middle" class="svg-sub">rewrites rare CPU instructions</text>
+
+        <rect x="580" y="92" width="236" height="70" rx="9" fill="#FFFFFF" stroke="#99F6E4"/>
+        <text x="698" y="116" text-anchor="middle" class="svg-label" fill="#115E59">DirectX 12 → Vulkan 1.4</text>
+        <text x="698" y="135" text-anchor="middle" class="svg-sub">Command translation, barrier</text>
+        <text x="698" y="150" text-anchor="middle" class="svg-sub">merging &amp; hardware GPU timers</text>
+
+        <rect x="324" y="176" width="236" height="70" rx="9" fill="#FFFFFF" stroke="#99F6E4"/>
+        <text x="442" y="200" text-anchor="middle" class="svg-label" fill="#115E59">Universal Shader Compiler</text>
+        <text x="442" y="219" text-anchor="middle" class="svg-sub">DXBC, DXIL &amp; RDNA2 → SPIR-V</text>
+        <text x="442" y="234" text-anchor="middle" class="svg-sub">plus compressed on-disk caching</text>
+
+        <rect x="580" y="176" width="236" height="70" rx="9" fill="#FFFFFF" stroke="#99F6E4"/>
+        <text x="698" y="200" text-anchor="middle" class="svg-label" fill="#115E59">Adaptive VRAM &amp; Pools</text>
+        <text x="698" y="219" text-anchor="middle" class="svg-sub">64 KB virtual pages, 4 KB texture</text>
+        <text x="698" y="234" text-anchor="middle" class="svg-sub">packing &amp; closed-loop budget</text>
+
+        <rect x="324" y="258" width="492" height="64" rx="9" fill="#FFFFFF" stroke="#99F6E4"/>
+        <text x="570" y="282" text-anchor="middle" class="svg-label" fill="#115E59">OS Shims, Threads, Sync, Async File Jail, Audio Mixer &amp; Telemetry</text>
+        <text x="570" y="302" text-anchor="middle" class="svg-sub">Mutexes, condition variables, fiber cleanup, spatial audio DSP, and lossless flight recorder</text>
+
+        <!-- Bidirectional arrows -->
+        <line x1="838" y1="180" x2="882" y2="180" stroke="#10B981" stroke-width="2.4" marker-start="url(#arr9e)" marker-end="url(#arr9e)"/>
+
+        <!-- Thin Right Edge: Linux -->
+        <rect x="888" y="20" width="236" height="320" rx="12" fill="#ECFDF5" stroke="#10B981" stroke-width="2"/>
+        <text x="1006" y="48" text-anchor="middle" class="svg-badge" fill="#047857">THIN EDGE (~5%)</text>
+        <text x="1006" y="70" text-anchor="middle" class="svg-title" fill="#065F46">Linux Host</text>
+
+        <rect x="904" y="90" width="204" height="52" rx="8" fill="#FFFFFF" stroke="#A7F3D0"/>
+        <text x="1006" y="113" text-anchor="middle" class="svg-label" fill="#065F46">POSIX Map &amp; Signals</text>
+        <text x="1006" y="130" text-anchor="middle" class="svg-sub">Memory, GS thread block &amp; traps</text>
+
+        <rect x="904" y="154" width="204" height="52" rx="8" fill="#FFFFFF" stroke="#A7F3D0"/>
+        <text x="1006" y="177" text-anchor="middle" class="svg-label" fill="#065F46">Win64-to-Linux Bridge</text>
+        <text x="1006" y="194" text-anchor="middle" class="svg-sub">Calling rules &amp; math ABI shims</text>
+
+        <rect x="904" y="218" width="204" height="52" rx="8" fill="#FFFFFF" stroke="#A7F3D0"/>
+        <text x="1006" y="241" text-anchor="middle" class="svg-label" fill="#065F46">Wayland/X11 &amp; evdev</text>
+        <text x="1006" y="258" text-anchor="middle" class="svg-sub">Display, audio &amp; gamepad drivers</text>
+
+        <text x="1006" y="308" text-anchor="middle" font-size="11" font-weight="700" fill="#047857">No Wine or Proton</text>
+        <text x="1006" y="324" text-anchor="middle" class="svg-sub">Runs Windows .exe directly</text>
+      </svg>
+    </div>
+
+    <div class="callouts">
+      <div class="callout">
+        <h3>Fix Once, Ship Everywhere</h3>
+        <p>Every shader compiler improvement, barrier optimization, or DirectX 12 fix upgrades Windows and Linux simultaneously.</p>
+      </div>
+      <div class="callout teal">
+        <h3>Native Linux Compatibility</h3>
+        <p>Unmodified Windows executables—including official Visual C++ release binaries—run directly on Linux x86-64.</p>
+      </div>
+      <div class="callout emerald">
+        <h3>Why This Approach: Thin Edges, 0 Crates</h3>
+        <p>Isolating OS glue to ~5% host edges with zero external crates prevents dependency drift and lands core fixes on both OSes at once.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== PAGE 10: TESTING & PROOF ON REAL HARDWARE ==================== -->
+  <section class="slide">
+    <div>
+      <div class="slide-top">
+        <div class="brand-mini">
+          <svg width="22" height="22" viewBox="0 0 512 512" fill="none"><path d="M 220.16 252 Q 256 236 291.84 252 L 444.16 320 Q 480 336 444.16 352 L 291.84 420 Q 256 436 220.16 420 L 67.84 352 Q 32 336 67.84 320 Z" fill="#2563EB"/><path d="M 220.16 160 Q 256 144 291.84 160 L 444.16 228 Q 480 244 444.16 260 L 291.84 328 Q 256 344 220.16 328 L 67.84 260 Q 32 244 67.84 228 Z" fill="#0EA5E9"/><path d="M 220.16 68 Q 256 52 291.84 68 L 444.16 136 Q 480 152 444.16 168 L 291.84 236 Q 256 252 220.16 236 L 67.84 168 Q 32 152 67.84 136 Z" fill="#10B981"/></svg>
+          <span class="kicker emerald">09 / Verification &amp; Quality</span>
+        </div>
+        <div class="slide-meta">
+          <span>AnotherLayer Engineering Handbook</span>
+          <span class="page-pill">11 / 12</span>
+        </div>
+      </div>
+
+      <div class="title-block">
+        <h1>Testing &amp; Proof on Real Hardware (LayerBench)</h1>
+        <p class="takeaway emerald">Every claim must survive automated correctness checks, 30-minute memory endurance tests, and pixel-by-pixel image comparisons against native DirectX 12.</p>
+      </div>
+    </div>
+
+    <div class="diagram-card">
+      <svg viewBox="0 0 1140 360" fill="none" aria-label="Four verification pillars from LayerBench to pixel parity">
+        <!-- 4 Pillars -->
+        <rect x="16" y="20" width="262" height="234" rx="12" fill="#EFF6FF" stroke="#2563EB" stroke-width="2"/>
+        <rect x="34" y="38" width="96" height="22" rx="11" fill="#2563EB"/>
+        <text x="82" y="53" text-anchor="middle" font-size="10.5" font-weight="800" fill="#FFFFFF">PILLAR 1</text>
+        <text x="34" y="88" class="svg-title" fill="#1E3A8A">102 Automated Checks</text>
+        <text x="34" y="108" class="svg-sub">LayerBench v0.4.0 Suite</text>
+        <line x1="34" y1="122" x2="260" y2="122" stroke="#BFDBFE" stroke-width="1.5"/>
+        <text x="34" y="144" class="svg-sub">• PE64 loading &amp; relocations</text>
+        <text x="34" y="166" class="svg-sub">• 48-thread sync &amp; exceptions</text>
+        <text x="34" y="188" class="svg-sub">• 64-way async file streaming</text>
+        <text x="34" y="210" class="svg-sub">• DirectX 12, audio &amp; loopback</text>
+        <text x="34" y="236" font-size="12" font-weight="800" fill="#1D4ED8">Result: 102 / 102 PASS</text>
+
+        <rect x="298" y="20" width="262" height="234" rx="12" fill="#F0FDFA" stroke="#0D9488" stroke-width="2"/>
+        <rect x="316" y="38" width="96" height="22" rx="11" fill="#0D9488"/>
+        <text x="364" y="53" text-anchor="middle" font-size="10.5" font-weight="800" fill="#FFFFFF">PILLAR 2</text>
+        <text x="316" y="88" class="svg-title" fill="#115E59">Heavy &amp; Extreme 3D</text>
+        <text x="316" y="108" class="svg-sub">720p to 4K Stress Scenes</text>
+        <line x1="316" y1="122" x2="542" y2="122" stroke="#99F6E4" stroke-width="1.5"/>
+        <text x="316" y="144" class="svg-sub">• 2.28M triangles per frame</text>
+        <text x="316" y="166" class="svg-sub">• 33 indirect draw batches</text>
+        <text x="316" y="188" class="svg-sub">• Ray-traced shadows &amp; reflections</text>
+        <text x="316" y="210" class="svg-sub">• 80% adaptive VRAM load</text>
+        <text x="316" y="236" font-size="12" font-weight="800" fill="#0F766E">Result: 80–94% Native Speed</text>
+
+        <rect x="580" y="20" width="262" height="234" rx="12" fill="#FFFBEB" stroke="#D97706" stroke-width="2"/>
+        <rect x="598" y="38" width="96" height="22" rx="11" fill="#D97706"/>
+        <text x="646" y="53" text-anchor="middle" font-size="10.5" font-weight="800" fill="#FFFFFF">PILLAR 3</text>
+        <text x="598" y="88" class="svg-title" fill="#92400E">30-Minute Endurance</text>
+        <text x="598" y="108" class="svg-sub">Live Multi-GB VRAM Surges</text>
+        <line x1="598" y1="122" x2="824" y2="122" stroke="#FDE68A" stroke-width="1.5"/>
+        <text x="598" y="144" class="svg-sub">• 6 consecutive memory surges</text>
+        <text x="598" y="166" class="svg-sub">• Continuous leak trend check</text>
+        <text x="598" y="188" class="svg-sub">• Zero OOM or device resets</text>
+        <text x="598" y="210" class="svg-sub">• Tested on 8 GB to 32 GB GPUs</text>
+        <text x="598" y="236" font-size="12" font-weight="800" fill="#B45309">Result: 6/6 Recoveries, 0 Leaks</text>
+
+        <rect x="862" y="20" width="262" height="234" rx="12" fill="#ECFDF5" stroke="#10B981" stroke-width="2"/>
+        <rect x="880" y="38" width="96" height="22" rx="11" fill="#10B981"/>
+        <text x="928" y="53" text-anchor="middle" font-size="10.5" font-weight="800" fill="#FFFFFF">PILLAR 4</text>
+        <text x="880" y="88" class="svg-title" fill="#065F46">Pixel-Exact Visual Check</text>
+        <text x="880" y="108" class="svg-sub">Speed Never Cheats Quality</text>
+        <line x1="880" y1="122" x2="1106" y2="122" stroke="#A7F3D0" stroke-width="1.5"/>
+        <text x="880" y="144" class="svg-sub">• Native DX12 vs Vulkan frame</text>
+        <text x="880" y="166" class="svg-sub">• Structural similarity (SSIM)</text>
+        <text x="880" y="188" class="svg-sub">• Depth order &amp; shadow check</text>
+        <text x="880" y="210" class="svg-sub">• Visual PNG inspection</text>
+        <text x="880" y="236" font-size="12" font-weight="800" fill="#047857">Result: 0.9996–1.0000 SSIM</text>
+
+        <!-- Bottom Banner: Multi-Vendor & Lossless Telemetry -->
+        <rect x="16" y="272" width="1108" height="72" rx="12" fill="#FAF9F6" stroke="#E2DDD2" stroke-width="1.5"/>
+        <text x="570" y="300" text-anchor="middle" class="svg-title">Verified Across 9 Real Community &amp; Developer GPUs (Windows &amp; Linux)</text>
+        <text x="570" y="324" text-anchor="middle" class="svg-sub">NVIDIA RTX 3060 / 3060 Ti / 3070 / 3070 Laptop / 4060 Ti / 4070 / 5090 FE · AMD Radeon RX 6600 (Mesa RADV) &amp; RX 6800 (Wave64)</text>
+      </svg>
+    </div>
+
+    <div class="callouts">
+      <div class="callout">
+        <h3>Complete Flight Telemetry</h3>
+        <p>Every test run records loader, memory, graphics, and API health events with strict zero-dropped-rows checks.</p>
+      </div>
+      <div class="callout teal">
+        <h3>Noise-Free Comparisons</h3>
+        <p>Repeatable A-B-B-A paired benchmark runs cancel background system variance before confirming any performance gain.</p>
+      </div>
+      <div class="callout emerald">
+        <h3>Open Benchmark Suite</h3>
+        <p>LayerBench is dual-licensed MIT / Apache-2.0 so anyone can reproduce every number on their own Windows or Linux PC.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== PAGE 11: PHILOSOPHY & WHAT'S NEXT ==================== -->
+  <section class="slide">
+    <div>
+      <div class="slide-top">
+        <div class="brand-mini">
+          <svg width="22" height="22" viewBox="0 0 512 512" fill="none"><path d="M 220.16 252 Q 256 236 291.84 252 L 444.16 320 Q 480 336 444.16 352 L 291.84 420 Q 256 436 220.16 420 L 67.84 352 Q 32 336 67.84 320 Z" fill="#2563EB"/><path d="M 220.16 160 Q 256 144 291.84 160 L 444.16 228 Q 480 244 444.16 260 L 291.84 328 Q 256 344 220.16 328 L 67.84 260 Q 32 244 67.84 228 Z" fill="#0EA5E9"/><path d="M 220.16 68 Q 256 52 291.84 68 L 444.16 136 Q 480 152 444.16 168 L 291.84 236 Q 256 252 220.16 236 L 67.84 168 Q 32 152 67.84 136 Z" fill="#10B981"/></svg>
+          <span class="kicker">10 / Philosophy &amp; Roadmap</span>
+        </div>
+        <div class="slide-meta">
+          <span>AnotherLayer Engineering Handbook</span>
+          <span class="page-pill">12 / 12</span>
+        </div>
+      </div>
+
+      <div class="title-block">
+        <h1>Design Philosophy &amp; What's Next</h1>
+        <p class="takeaway">Building from scratch with zero third-party crates keeps AnotherLayer fast to compile, straightforward to inspect, and ready for long-term multi-platform growth.</p>
+      </div>
+    </div>
+
+    <div class="diagram-card">
+      <svg viewBox="0 0 1140 360" fill="none" aria-label="Roadmap from Build 1 through Build 2 to future milestones">
+        <defs>
+          <marker id="arr11" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#0D9488"/>
+          </marker>
+        </defs>
+
+        <!-- Timeline spine -->
+        <line x1="60" y1="68" x2="1080" y2="68" stroke="#CBD5E1" stroke-width="4" stroke-linecap="round"/>
+        <line x1="60" y1="68" x2="720" y2="68" stroke="#10B981" stroke-width="4" stroke-linecap="round"/>
+
+        <!-- Milestone 1: Build 1 -->
+        <circle cx="195" cy="68" r="14" fill="#10B981" stroke="#FFFFFF" stroke-width="3"/>
+        <rect x="24" y="100" width="342" height="236" rx="12" fill="#ECFDF5" stroke="#10B981" stroke-width="2"/>
+        <rect x="42" y="118" width="132" height="24" rx="12" fill="#10B981"/>
+        <text x="108" y="134" text-anchor="middle" font-size="11" font-weight="800" fill="#FFFFFF">BUILD 1 · COMPLETE</text>
+        <text x="42" y="168" class="svg-title" fill="#065F46">Public Alpha Foundation</text>
+        <text x="42" y="192" class="svg-sub">• All 10 foundation stages complete</text>
+        <text x="42" y="214" class="svg-sub">• PE64 loader, W^X &amp; calling bridge</text>
+        <text x="42" y="236" class="svg-sub">• Adaptive VRAM + 30-min zero-leak soak</text>
+        <text x="42" y="258" class="svg-sub">• LayerBench v0.3.0 86/86 passing</text>
+        <text x="42" y="280" class="svg-sub">• Pre-built Windows &amp; Linux archives</text>
+        <text x="42" y="314" font-size="12" font-weight="800" fill="#047857">4K: 351.6 / 297.0 FPS (89–94% Native)</text>
+
+        <line x1="366" y1="218" x2="392" y2="218" stroke="#0D9488" stroke-width="2.4" marker-end="url(#arr11)"/>
+
+        <!-- Milestone 2: Build 2 -->
+        <circle cx="570" cy="68" r="14" fill="#2563EB" stroke="#FFFFFF" stroke-width="3"/>
+        <rect x="399" y="100" width="342" height="236" rx="12" fill="#EFF6FF" stroke="#2563EB" stroke-width="2.2"/>
+        <rect x="417" y="118" width="118" height="24" rx="12" fill="#2563EB"/>
+        <text x="476" y="134" text-anchor="middle" font-size="11" font-weight="800" fill="#FFFFFF">BUILD 2 · ACTIVE</text>
+        <text x="417" y="168" class="svg-title" fill="#1E3A8A">Depth, Caching &amp; Linux MSVC</text>
+        <text x="417" y="192" class="svg-sub">• Modular 11-part Vulkan 1.4 executor</text>
+        <text x="417" y="214" class="svg-sub">• Real hardware Vulkan GPU timers</text>
+        <text x="417" y="236" class="svg-sub">• Persistent shader &amp; pipeline cache</text>
+        <text x="417" y="258" class="svg-sub">• SM6.6 bindless + Wave shaders on GPU</text>
+        <text x="417" y="280" class="svg-sub">• Official Windows LayerBench.exe on Linux</text>
+        <text x="417" y="314" font-size="12" font-weight="800" fill="#1D4ED8">102/102 Checks · 2.28M Tris Heavy Mode</text>
+
+        <line x1="741" y1="218" x2="767" y2="218" stroke="#0D9488" stroke-width="2.4" marker-end="url(#arr11)"/>
+
+        <!-- Milestone 3: Next -->
+        <circle cx="945" cy="68" r="14" fill="#0D9488" stroke="#FFFFFF" stroke-width="3"/>
+        <rect x="774" y="100" width="342" height="236" rx="12" fill="#F0FDFA" stroke="#0D9488" stroke-width="2"/>
+        <rect x="792" y="118" width="136" height="24" rx="12" fill="#0D9488"/>
+        <text x="860" y="134" text-anchor="middle" font-size="11" font-weight="800" fill="#FFFFFF">BUILD 3+ · UPCOMING</text>
+        <text x="792" y="168" class="svg-title" fill="#115E59">Broader Hardware &amp; Apps</text>
+        <text x="792" y="192" class="svg-sub">• Intel Arc &amp; AMD RDNA3/RDNA4 verification</text>
+        <text x="792" y="214" class="svg-sub">• Expanded real-world Windows app bring-up</text>
+        <text x="792" y="236" class="svg-sub">• Multi-vendor 1080p–4K scaling sweeps</text>
+        <text x="792" y="258" class="svg-sub">• Deeper Linux desktop &amp; audio polish</text>
+        <text x="792" y="280" class="svg-sub">• Continued zero-dependency discipline</text>
+        <text x="792" y="314" font-size="12" font-weight="800" fill="#0F766E">Community Testing Open at anotherlayer.dev</text>
+      </svg>
+    </div>
+
+    <div class="callouts">
+      <div class="callout">
+        <h3>Zero Third-Party Bloat</h3>
+        <p>Pure Rust standard library code compiles quickly and leaves zero hidden supply-chain dependencies to maintain.</p>
+      </div>
+      <div class="callout teal">
+        <h3>Public-Spec Engineering</h3>
+        <p>Built strictly from published Microsoft, Khronos Vulkan/SPIR-V, and AMD ISA specifications—fully independent and transparent.</p>
+      </div>
+      <div class="callout emerald">
+        <h3>Built With the Community</h3>
+        <p>Volunteers test real hardware, contribute fixes, and publish verifiable traces on anotherlayer.dev and GitHub.</p>
+      </div>
+    </div>
+  </section>
+
+</div>
+</body>
+</html>
