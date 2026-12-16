@@ -84,6 +84,13 @@ mod imp {
             ))
         }
 
+        pub fn new_for_luid(
+            _luid: [u8; 8],
+            recorder: Option<&FlightRecorder>,
+        ) -> Result<Self, AlError> {
+            Self::new_best_hardware(recorder)
+        }
+
         pub fn adapter_info(&self) -> &D3D12AdapterInfo {
             unreachable!("D3D12Device cannot be constructed on non-Windows")
         }
@@ -290,6 +297,7 @@ mod imp {
         [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
     );
 
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-luid
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct Luid {
@@ -306,6 +314,7 @@ mod imp {
         }
     }
 
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/dxgi/ns-dxgi-dxgi_adapter_desc1
     #[repr(C)]
     struct DxgiAdapterDesc1 {
         description: [u16; 128],
@@ -413,6 +422,7 @@ mod imp {
         node_mask: u32,
     }
 
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_heap_properties
     #[repr(C)]
     struct D3d12HeapProperties {
         kind: u32,
@@ -428,6 +438,7 @@ mod imp {
         quality: u32,
     }
 
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_resource_desc
     #[repr(C)]
     struct D3d12ResourceDesc {
         dimension: u32,
@@ -442,6 +453,7 @@ mod imp {
         flags: u32,
     }
 
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_descriptor_heap_desc
     #[repr(C)]
     struct D3d12DescriptorHeapDesc {
         kind: u32,
@@ -450,18 +462,21 @@ mod imp {
         node_mask: u32,
     }
 
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_cpu_descriptor_handle
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct D3d12CpuDescriptorHandle {
         ptr: usize,
     }
 
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_range
     #[repr(C)]
     struct D3d12Range {
         begin: usize,
         end: usize,
     }
 
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_resource_transition_barrier
     #[repr(C)]
     struct D3d12ResourceTransitionBarrier {
         p_resource: *mut ComObj,
@@ -470,6 +485,7 @@ mod imp {
         state_after: u32,
     }
 
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_resource_barrier
     #[repr(C)]
     struct D3d12ResourceBarrier {
         kind: u32,
@@ -477,6 +493,7 @@ mod imp {
         transition: D3d12ResourceTransitionBarrier,
     }
 
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_subresource_footprint
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct D3d12SubresourceFootprint {
@@ -487,6 +504,7 @@ mod imp {
         row_pitch: u32,
     }
 
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_placed_subresource_footprint
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct D3d12PlacedSubresourceFootprint {
@@ -494,18 +512,31 @@ mod imp {
         footprint: D3d12SubresourceFootprint,
     }
 
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_texture_copy_location
     #[repr(C)]
     union D3d12TextureCopyUnion {
         placed_footprint: D3d12PlacedSubresourceFootprint,
         subresource_index: u32,
     }
 
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_texture_copy_location
     #[repr(C)]
     struct D3d12TextureCopyLocation {
         p_resource: *mut ComObj,
         kind: u32,
         u: D3d12TextureCopyUnion,
     }
+
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_texture_copy_location
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_resource_barrier
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_resource_desc
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        assert!(std::mem::size_of::<D3d12TextureCopyLocation>() == 48);
+        assert!(std::mem::offset_of!(D3d12TextureCopyLocation, u) == 16);
+        assert!(std::mem::size_of::<D3d12ResourceBarrier>() == 32);
+        assert!(std::mem::size_of::<D3d12ResourceDesc>() == 56);
+    };
 
     #[repr(C)]
     struct ComObj {
@@ -829,6 +860,24 @@ mod imp {
         /// Opens the best available hardware DXGI/D3D12 adapter and initializes
         /// `ID3D12Device`, a Direct command queue, and an async Copy command queue.
         pub fn new_best_hardware(recorder: Option<&FlightRecorder>) -> Result<Self, AlError> {
+            Self::open(None, recorder)
+        }
+
+        /// Open only the hardware DXGI adapter identified by the caller.
+        pub fn new_for_luid(
+            luid: [u8; 8],
+            recorder: Option<&FlightRecorder>,
+        ) -> Result<Self, AlError> {
+            if luid == [0; 8] {
+                return Err(AlError::invalid_input("rhi::d3d12", "empty adapter LUID"));
+            }
+            Self::open(Some(luid), recorder)
+        }
+
+        fn open(
+            target: Option<[u8; 8]>,
+            recorder: Option<&FlightRecorder>,
+        ) -> Result<Self, AlError> {
             let libs = DxLibraries::open()?;
             let mut factory: *mut ComObj = ptr::null_mut();
             let hr = unsafe { (libs.create_dxgi_factory2)(0, &IID_IDXGIFACTORY4, &mut factory) };
@@ -869,6 +918,13 @@ mod imp {
                     adapter_luid: desc.adapter_luid.to_bytes(),
                     is_software: is_sw,
                 };
+                // Spec: https://learn.microsoft.com/en-us/windows/win32/api/dxgi/ns-dxgi-dxgi_adapter_desc1
+                // Spec: https://learn.microsoft.com/en-us/windows/win32/api/dxgi/ne-dxgi-dxgi_adapter_flag
+                if target.is_some_and(|id| is_sw || id != info.adapter_luid) {
+                    // SAFETY: EnumAdapters1 supplied one owned reference, not retained in best.
+                    unsafe { com_release(adapter1) };
+                    continue;
+                }
                 let replace = match &best {
                     None => true,
                     Some((cur, _)) => {
@@ -934,6 +990,26 @@ mod imp {
                     "rhi::d3d12",
                     format!("D3D12CreateDevice failed: 0x{dev_hr:08x}"),
                 ));
+            }
+
+            // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-getnodecount
+            // Spec: https://github.com/microsoft/DirectX-Headers/blob/bd514ce9b0c3504610e27a5d51a2f9c31063c281/include/directx/d3d12.idl#L4049-L4053
+            // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_command_queue_desc
+            // The M2 queues use zero node masks, valid for a single physical node only.
+            if target.is_some() {
+                // SAFETY: D3D12CreateDevice returned a live ID3D12Device. No queues exist yet.
+                unsafe {
+                    let count: unsafe extern "system" fn(*mut ComObj) -> u32 = vtbl_slot(device, 7);
+                    if count(device) != 1 {
+                        com_release(device);
+                        com_release(adapter3);
+                        return Err(AlError::new(
+                            ErrorKind::Unsupported,
+                            "rhi::d3d12",
+                            "parity requires a single-node D3D12 adapter",
+                        ));
+                    }
+                }
             }
 
             // Query D3D12 capabilities via ID3D12Device::CheckFeatureSupport (slot 13).
@@ -1078,6 +1154,9 @@ mod imp {
                 ));
             }
 
+            // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-getadapterluid
+            // Spec: https://github.com/microsoft/DirectX-Headers/blob/bd514ce9b0c3504610e27a5d51a2f9c31063c281/include/directx/d3d12.idl#L4049-L4261
+            // Spec: https://learn.microsoft.com/en-us/windows/win32/midl/-cstruct-out
             // Read GetAdapterLuid (slot 43, hidden RetVal per MSVC C++ COM ABI).
             type FnGetAdapterLuid = unsafe extern "system" fn(*mut ComObj, *mut Luid) -> *mut Luid;
             let get_luid: FnGetAdapterLuid = unsafe { vtbl_slot(device, 43) };
