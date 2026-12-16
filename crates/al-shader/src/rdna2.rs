@@ -275,7 +275,7 @@ pub enum MemOp {
     Unknown(u8),
 }
 
-/// Hardware ray-tracing / MIMG instruction (`IMAGE_BVH64_INTERSECT_RAY`, opcode `0xE6`).
+/// Hardware ray-tracing / MIMG instruction (`IMAGE_BVH64_INTERSECT_RAY`, opcode `0xE7`).
 // Spec: https://gpuopen.com/documentation/amd-isa-documentation/
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BvhIntersectRayDesc {
@@ -488,16 +488,17 @@ impl Rdna2Decoder {
         } else {
             None
         };
+        // Spec: https://gpuopen.com/machine-readable-isa/ (ENC_SOP2)
         let op = match op_raw {
             0 => ScalarAluOp::SAddU32,
             1 => ScalarAluOp::SSubU32,
             2 => ScalarAluOp::SAddI32,
-            12 => ScalarAluOp::SAndB32,
-            13 => ScalarAluOp::SAndB64,
-            14 => ScalarAluOp::SOrB32,
-            15 => ScalarAluOp::SOrB64,
-            28 => ScalarAluOp::SLshlB32,
-            44 => ScalarAluOp::SMulI32,
+            14 => ScalarAluOp::SAndB32,
+            15 => ScalarAluOp::SAndB64,
+            16 => ScalarAluOp::SOrB32,
+            17 => ScalarAluOp::SOrB64,
+            30 => ScalarAluOp::SLshlB32,
+            38 => ScalarAluOp::SMulI32,
             other => ScalarAluOp::UnknownSop2(other),
         };
         Ok(Rdna2Instruction {
@@ -523,6 +524,7 @@ impl Rdna2Decoder {
         } else {
             None
         };
+        // Spec: https://gpuopen.com/machine-readable-isa/ (ENC_SOP1)
         let op = match op_raw {
             3 => ScalarAluOp::SMovB32,
             4 => ScalarAluOp::SMovB64,
@@ -530,8 +532,8 @@ impl Rdna2Decoder {
             8 => ScalarAluOp::SNotB64,
             9 => ScalarAluOp::SWqmB32,
             10 => ScalarAluOp::SWqmB64,
-            14 => ScalarAluOp::SBcnt1I32B32,
-            15 => ScalarAluOp::SBcnt1I32B64,
+            15 => ScalarAluOp::SBcnt1I32B32,
+            16 => ScalarAluOp::SBcnt1I32B64,
             36 => ScalarAluOp::SAndSaveexecB64,
             other => ScalarAluOp::UnknownSop1(other),
         };
@@ -899,11 +901,12 @@ impl Rdna2Decoder {
         let srsrc = (((w1 >> 16) & 0x1F) as u8).saturating_mul(4);
         let vdata = ((w1 >> 8) & 0xFF) as u8;
         let vaddr = (w1 & 0xFF) as u8;
+        // Spec: https://gpuopen.com/machine-readable-isa/ (ENC_MUBUF)
         let op = match op_raw {
-            0x14 => MemOp::BufferLoadDword,
-            0x17 => MemOp::BufferLoadDwordx4,
+            0x0C => MemOp::BufferLoadDword,
+            0x0E => MemOp::BufferLoadDwordx4,
             0x1C => MemOp::BufferStoreDword,
-            0x1F => MemOp::BufferStoreDwordx4,
+            0x1E => MemOp::BufferStoreDwordx4,
             0x32 => MemOp::BufferAtomicAdd,
             other => MemOp::Unknown(other),
         };
@@ -933,8 +936,10 @@ impl Rdna2Decoder {
         let raw_off = (w0 & 0xFFF) as i16;
         let signed_off = i32::from((raw_off << 4) >> 4);
         let vdst = ((w1 >> 24) & 0xFF) as u8;
-        let vdata = ((w1 >> 16) & 0xFF) as u8;
-        let saddr = ((w1 >> 8) & 0xFF) as u8;
+        // Spec: https://gpuopen.com/machine-readable-isa/ (ENC_FLAT_GLBL)
+        // Word1: [31:24]=VDST, [22:16]=SADDR, [15:8]=DATA, [7:0]=ADDR
+        let saddr = ((w1 >> 16) & 0x7F) as u8;
+        let vdata = ((w1 >> 8) & 0xFF) as u8;
         let vaddr = (w1 & 0xFF) as u8;
         let is_store = matches!(op_raw, 0x1C | 0x1E);
         let op = match op_raw {
@@ -966,14 +971,14 @@ impl Rdna2Decoder {
                 format!("truncated MIMG instruction at word {pc}"),
             )
         })?;
-        // Spec: https://gpuopen.com/documentation/amd-isa-documentation/
-        // RDNA2 MIMG Word0: [31:26]=111100, [25:18]=OP (8-bit, 0xE6 = IMAGE_BVH64_INTERSECT_RAY),
-        // [17]=A16, [11:8]=DMASK, [2:1]=NSAMP (extra VADDR words in NSA mode).
-        let opcode = ((w0 >> 18) & 0xFF) as u8;
-        let a16 = ((w0 >> 17) & 0x1) != 0;
+        // Spec: https://gpuopen.com/machine-readable-isa/ (ENC_MIMG)
+        // Word0: [31:26]=111100, [24:18]=OP[6:0], [12]=UNORM, [11:8]=DMASK, [5:3]=DIM,
+        // [2:1]=NSA (extra VADDR words), [0]=OP[7]. Word1: [30]=A16.
+        let opcode = (((w0 >> 18) & 0x7F) | ((w0 & 0x1) << 7)) as u8;
+        let a16 = ((w1 >> 30) & 0x1) != 0;
         let unorm = ((w0 >> 12) & 0x1) != 0;
         let dmask = ((w0 >> 8) & 0xF) as u8;
-        let dim = ((w0 >> 3) & 0x1F) as u8;
+        let dim = ((w0 >> 3) & 0x7) as u8;
         let nsamp = ((w0 >> 1) & 0x3) as usize;
         let word_len = 2 + nsamp;
         if pc + word_len > words.len() {
@@ -1018,7 +1023,7 @@ impl Rdna2Decoder {
             });
         }
 
-        if opcode == 0xE6 {
+        if opcode == 0xE7 {
             // IMAGE_BVH64_INTERSECT_RAY packs 12 VGPR arguments starting at vaddr0:
             // vaddr+0..1: node_ptr (64-bit), vaddr+2: ray_extent (tmax),
             // vaddr+3..5: ray_origin (xyz), vaddr+6..8: ray_dir (xyz), vaddr+9..11: ray_inv_dir (xyz).
@@ -1175,12 +1180,12 @@ impl Rdna2Encoder {
         }
     }
 
-    /// Encodes AMD RDNA2 `S_BCNT1_I32_B64` (`SOP1` opcode `15`): 64-bit ballot popcount.
+    /// Encodes AMD RDNA2 `S_BCNT1_I32_B64` (`SOP1` opcode `16`): 64-bit ballot popcount.
     // Spec: https://gpuopen.com/documentation/amd-isa-documentation/
     pub fn s_bcnt1_i32_b64(&mut self, sdst: u8, src: Rdna2Operand) {
         let (ss, lit) = src.to_ssrc8();
         self.words.push(
-            (0b1_0111_1101 << 23) | (u32::from(sdst & 0x7F) << 16) | (15u32 << 8) | u32::from(ss),
+            (0b1_0111_1101 << 23) | (u32::from(sdst & 0x7F) << 16) | (16u32 << 8) | u32::from(ss),
         );
         if let Some(l) = lit {
             self.words.push(l);
@@ -1615,7 +1620,7 @@ impl Rdna2Encoder {
 
     pub fn buffer_load_dword(&mut self, vdata: u8, vaddr: u8, srsrc_sgpr: u8, offset: u16) {
         self.words
-            .push((0b111000 << 26) | (0x14u32 << 18) | u32::from(offset & 0xFFF));
+            .push((0b111000 << 26) | (0x0Cu32 << 18) | u32::from(offset & 0xFFF));
         self.words.push(
             (u32::from((srsrc_sgpr / 4) & 0x1F) << 16) | (u32::from(vdata) << 8) | u32::from(vaddr),
         );
@@ -1688,17 +1693,17 @@ impl Rdna2Encoder {
 
     pub fn global_load_dword(&mut self, vdst: u8, vaddr: u8, saddr_sgpr: u8, offset: i16) {
         self.words.push(
-            (0b110111 << 26) | (0x0Cu32 << 18) | (2u32 << 16) | u32::from((offset as u16) & 0xFFF),
+            (0b110111 << 26) | (0x0Cu32 << 18) | (2u32 << 14) | u32::from((offset as u16) & 0xFFF),
         );
         self.words
-            .push((u32::from(vdst) << 24) | (u32::from(saddr_sgpr) << 8) | u32::from(vaddr));
+            .push((u32::from(vdst) << 24) | (u32::from(saddr_sgpr) << 16) | u32::from(vaddr));
     }
 
     pub fn image_bvh64_intersect_ray(&mut self, vdst: u8, vaddr_base: u8, srsrc_sgpr: u8) {
-        // Spec: https://gpuopen.com/documentation/amd-isa-documentation/
-        // MIMG opcode 0xE6 (IMAGE_BVH64_INTERSECT_RAY), DMASK=0xF.
+        // Spec: https://gpuopen.com/machine-readable-isa/ (ENC_MIMG)
+        // IMAGE_BVH64_INTERSECT_RAY = 0xE7: OP[6:0] at [24:18], OP[7] at bit 0; DMASK=0xF.
         self.words
-            .push((0b111100 << 26) | (0xE6u32 << 18) | (0xFu32 << 8));
+            .push((0b111100 << 26) | (0x67u32 << 18) | (0xFu32 << 8) | 1);
         self.words.push(
             (u32::from((srsrc_sgpr / 4) & 0x1F) << 16)
                 | (u32::from(vdst) << 8)
@@ -1790,7 +1795,7 @@ impl Rdna2Encoder {
         dmask: u8,
     ) {
         // Spec: https://gpuopen.com/documentation/amd-isa-documentation/
-        // MIMG: [31:26]=0b111100, [25:18]=OP, [11:8]=DMASK, [7:3]=DIM (1 = 2D)
+        // MIMG: [31:26]=0b111100, [24:18]=OP[6:0], [11:8]=DMASK, [5:3]=DIM (1 = 2D)
         self.words.push(
             (0b111100 << 26)
                 | (u32::from(opcode) << 18)
@@ -1942,7 +1947,7 @@ mod tests {
         assert!(matches!(
             decoded[14].kind,
             Rdna2InsnKind::Bvh64IntersectRay(BvhIntersectRayDesc {
-                opcode: 0xE6,
+                opcode: 0xE7,
                 vdst_vgpr: 20,
                 vaddr_base_vgpr: 8,
                 srsrc_sgpr: 8,
@@ -1969,7 +1974,7 @@ mod tests {
         // VOP3 without second word
         assert!(Rdna2Decoder::decode(&[0b110101 << 26]).is_err());
         // MIMG without second word
-        assert!(Rdna2Decoder::decode(&[(0b111100 << 26) | (0xE6 << 18)]).is_err());
+        assert!(Rdna2Decoder::decode(&[(0b111100 << 26) | (0x67 << 18) | 1]).is_err());
         // VOP1 with literal marker 0xFF but missing literal word
         assert!(Rdna2Decoder::decode(&[(0b011_1111 << 25) | (1 << 9) | 255]).is_err());
     }
@@ -2291,5 +2296,135 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    // Raw words below are assembled by hand from AMD's machine-readable RDNA2 ISA, never through
+    // `Rdna2Encoder`, so a wrong number shared by the encoder and decoder cannot pass.
+    // Spec: https://gpuopen.com/machine-readable-isa/
+
+    #[test]
+    fn scalar_alu_opcodes_match_amd_rdna2_isa() {
+        let decode_op =
+            |word: u32| match Rdna2Decoder::decode(&[word]).expect("SALU decodes")[0].kind {
+                Rdna2InsnKind::ScalarAlu { op, .. } => op,
+                ref other => panic!("expected ScalarAlu, got {other:?}"),
+            };
+        let sop2 = |op: u32| (0b10 << 30) | (op << 23) | (2 << 16) | (1 << 8);
+        for (op, want) in [
+            (0, ScalarAluOp::SAddU32),
+            (1, ScalarAluOp::SSubU32),
+            (2, ScalarAluOp::SAddI32),
+            (14, ScalarAluOp::SAndB32),
+            (15, ScalarAluOp::SAndB64),
+            (16, ScalarAluOp::SOrB32),
+            (17, ScalarAluOp::SOrB64),
+            (30, ScalarAluOp::SLshlB32),
+            (38, ScalarAluOp::SMulI32),
+            // 28 is S_XNOR_B32 and 44 is S_ABSDIFF_I32: neither is lifted yet.
+            (28, ScalarAluOp::UnknownSop2(28)),
+            (44, ScalarAluOp::UnknownSop2(44)),
+        ] {
+            assert_eq!(decode_op(sop2(op)), want, "SOP2 opcode {op}");
+        }
+        let sop1 = |op: u32| (0b1_0111_1101 << 23) | (2 << 16) | (op << 8);
+        for (op, want) in [
+            // 14 is S_BCNT0_I32_B64 (counts zero bits).
+            (14, ScalarAluOp::UnknownSop1(14)),
+            (15, ScalarAluOp::SBcnt1I32B32),
+            (16, ScalarAluOp::SBcnt1I32B64),
+        ] {
+            assert_eq!(decode_op(sop1(op)), want, "SOP1 opcode {op}");
+        }
+    }
+
+    #[test]
+    fn mubuf_opcodes_match_amd_rdna2_isa() {
+        for (op, want) in [
+            (0x0C, MemOp::BufferLoadDword),
+            (0x0E, MemOp::BufferLoadDwordx4),
+            (0x1C, MemOp::BufferStoreDword),
+            (0x1E, MemOp::BufferStoreDwordx4),
+            // 0x1F is BUFFER_STORE_DWORDX3.
+            (0x1F, MemOp::Unknown(0x1F)),
+            (0x32, MemOp::BufferAtomicAdd),
+        ] {
+            let insns = Rdna2Decoder::decode(&[(0b111000 << 26) | (op << 18), 0]).unwrap();
+            assert!(
+                matches!(insns[0].kind, Rdna2InsnKind::Memory { op, .. } if op == want),
+                "MUBUF opcode {op:#x}: {:?}",
+                insns[0].kind
+            );
+        }
+    }
+
+    #[test]
+    fn global_data_and_saddr_fields_match_amd_rdna2_isa() {
+        // SEG[15:14]=2 (GLOBAL); word1: VDST[31:24], SADDR[22:16], DATA[15:8], ADDR[7:0].
+        let store = [0xDC70_8010, 0x0006_0501]; // global_store_dword v1, v5, s[6:7] offset:16
+        let load = [0xDC30_8010, 0x0706_0001]; // global_load_dword v7, v1, s[6:7] offset:16
+        for (words, want_op, want_data) in [
+            (store, MemOp::GlobalStoreDword, 5),
+            (load, MemOp::GlobalLoadDword, 7),
+        ] {
+            assert_eq!(
+                Rdna2Decoder::decode(&words).unwrap()[0].kind,
+                Rdna2InsnKind::Memory {
+                    op: want_op,
+                    data_reg: want_data,
+                    addr_reg: 1,
+                    sbase_or_srsrc: 6,
+                    offset: 16,
+                    is_scalar: false,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn mimg_split_opcode_and_modifier_fields_match_amd_rdna2_isa() {
+        let decode = |w0, w1| Rdna2Decoder::decode(&[w0, w1]).unwrap()[0].kind.clone();
+        let w1 = 0x0002_1408; // SRSRC=s[8:11], VDATA=v20, VADDR=v8
+
+        // OP[6:0]=0x67 at [24:18] and OP[7]=1 at bit 0: 0xE7, IMAGE_BVH64_INTERSECT_RAY.
+        for (word1, want_a16) in [(w1, false), (w1 | (1 << 30), true)] {
+            match decode(0xF19C_0F01, word1) {
+                Rdna2InsnKind::Bvh64IntersectRay(d) => {
+                    assert_eq!((d.opcode, d.vdst_vgpr, d.srsrc_sgpr), (0xE7, 20, 8));
+                    assert_eq!(d.a16, want_a16);
+                }
+                other => panic!("expected BVH64, got {other:?}"),
+            }
+        }
+        // 0xE6 is IMAGE_BVH_INTERSECT_RAY: 32-bit node pointer, so a different VADDR layout.
+        assert!(matches!(
+            decode(0xF198_0F01, w1),
+            Rdna2InsnKind::MimgOther { opcode: 0xE6, .. }
+        ));
+        // image_sample dim:2D with SLC (bit 25), LWE (bit 17) and DLC (bit 7) set.
+        match decode(0xF080_0F08 | (1 << 25) | (1 << 17) | (1 << 7), w1) {
+            Rdna2InsnKind::ImageSample(d) => assert_eq!((d.opcode, d.dim), (0x20, 1)),
+            other => panic!("expected IMAGE_SAMPLE, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn encoder_emits_amd_rdna2_isa_words() {
+        let mut enc = Rdna2Encoder::new();
+        enc.s_bcnt1_i32_b64(2, Rdna2Operand::Sgpr(0));
+        enc.buffer_load_dword(1, 0, 4, 0);
+        enc.global_load_dword(7, 1, 6, 16);
+        enc.image_bvh64_intersect_ray(20, 8, 8);
+        assert_eq!(
+            enc.finish(),
+            [
+                0xBE82_1000, // s_bcnt1_i32_b64 s2, s[0:1]
+                0xE030_0000,
+                0x0001_0100, // buffer_load_dword v1, s[4:7]
+                0xDC30_8010,
+                0x0706_0001, // global_load_dword v7, v1, s[6:7] offset:16
+                0xF19C_0F01,
+                0x0002_1408, // image_bvh64_intersect_ray v20, v8.., s[8:11]
+            ]
+        );
     }
 }

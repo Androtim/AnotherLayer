@@ -260,7 +260,7 @@ Console GPU shaders arrive as **AMD RDNA2 (`GFX10.3`)** machine words [3]. Earli
 
 ```mermaid
 flowchart LR
-    RDNA["RDNA2 Words (SOP/VOP/MIMG, s_wqm_b64, 0xE6 BVH64, if/else, IMAGE_SAMPLE)"] --> DEC["Rdna2Decoder (32/64-bit GFX10.3)"]
+    RDNA["RDNA2 Words (SOP/VOP/MIMG, s_wqm_b64, 0xE7 BVH64, if/else, IMAGE_SAMPLE)"] --> DEC["Rdna2Decoder (32/64-bit GFX10.3)"]
     DEC --> IR["Typed SSA IR + Stage De-Merger (MergedVsHs / MergedVsGs)"]
     IR --> PRE["Pre-CFG Lowering: Wave64 -> Wave32 / WWM + BVH64 -> RayQuery"]
     PRE --> CFG["Post-Dominator CFG (OpSelectionMerge / OpBranchConditional / OpPhi)"]
@@ -275,7 +275,7 @@ flowchart LR
 4. **Structured `if/else` & 2D Texture Sampling (`ddad2ef`):** Decodes `v_cmp_eq_u32`, `v_cmp_lt_u32`, `v_cndmask_b32`, `s_cbranch_scc0/1`, `s_cbranch_vccz/nz`, `s_branch`, and `MIMG` `IMAGE_SAMPLE` / `IMAGE_SAMPLE_L` / `IMAGE_SAMPLE_LZ` [3]. `structurize_cfg` computes post-dominator merge blocks and emits legal `OpSelectionMerge`, `OpBranchConditional`, `OpPhi`, and `OpImageSampleExplicitLod` into SPIR-V 1.5 [5].
 
 ### 5.2 Hardware `RayQuery`, 4K Parity & Expanded Texture+Branch Verification (`vulkan_rt.rs`)
-Console inline ray tracing uses `IMAGE_BVH64_INTERSECT_RAY` (opcode `0xE6`) [3]. `lower_bvh_to_ray_query` expands each `0xE6` instruction into **5 `SPV_KHR_ray_query` ops** (`OpRayQueryInitializeKHR`, `OpRayQueryProceedKHR`, `OpRayQueryGetIntersectionTypeKHR`, etc.) [5], while `vulkan_rt.rs` builds real hardware **BLAS**, **TLAS**, and fence-serialized AS copies directly on GPU RT cores [4][5].
+Console inline ray tracing uses `IMAGE_BVH64_INTERSECT_RAY` (opcode `0xE7`) [3]. `lower_bvh_to_ray_query` expands each `0xE7` instruction into **5 `SPV_KHR_ray_query` ops** (`OpRayQueryInitializeKHR`, `OpRayQueryProceedKHR`, `OpRayQueryGetIntersectionTypeKHR`, etc.) [5], while `vulkan_rt.rs` builds real hardware **BLAS**, **TLAS**, and fence-serialized AS copies directly on GPU RT cores [4][5].
 
 **All Verified RTX 4060 Ti Shader & Ray-Tracing Hardware Runs (`al-gpu-probe`) [10]:**
 
@@ -1456,7 +1456,7 @@ Real Windows and console executables expect to allocate and reshape memory dynam
 - **8-Thread Stress Proof:** `8` concurrent OS threads executed `4,400` full reserve/commit/protect/RWX-probe/heap-alloc/realloc/free cycles (`550` per thread) with **`0` memory leaks**, **`0` overlapping VA ranges**, **`8,808 / 8,808` (`100%`) RWX attempts blocked**, and **`rows_lost == 0`**.
 
 ### 22.2 RDNA2 Subgroup Ballot (`339`/`342`) & Wave Sum Reduction (`350`) (`crates/al-shader`, `al-gpu-probe --m6-wave-ballot`)
-- **RDNA2 ISA Lifting (`rdna2.rs` → `ir.rs` → `passes.rs` → `spirv.rs`):** Added `SOP1` `s_mov_b64` (`4`) + `s_bcnt1_i32_b64` (`15`) and `VOP2` `DPP16` (`SRC0 = 0xFA`) decoding/encoding (`v_add_f32_dpp` butterfly `row_shr:1/2/4/8`, `row_bcast:15/31`). Lifted `v_cmp_gt_f32` + `s_mov_b64` → `OpGroupNonUniformBallot` (`339`), `s_bcnt1_i32_b64` → `OpGroupNonUniformBallotBitCount` (`342`), and DPP16 sum butterfly → `OpGroupNonUniformFAdd` (`350`, `Capability GroupNonUniformArithmetic = 63`), audited in our Khronos Unified Spec test [3][5].
+- **RDNA2 ISA Lifting (`rdna2.rs` → `ir.rs` → `passes.rs` → `spirv.rs`):** Added `SOP1` `s_mov_b64` (`4`) + `s_bcnt1_i32_b64` (`16`) and `VOP2` `DPP16` (`SRC0 = 0xFA`) decoding/encoding (`v_add_f32_dpp` butterfly `row_shr:1/2/4/8`, `row_bcast:15/31`). Lifted `v_cmp_gt_f32` + `s_mov_b64` → `OpGroupNonUniformBallot` (`339`), `s_bcnt1_i32_b64` → `OpGroupNonUniformBallotBitCount` (`342`), and DPP16 sum butterfly → `OpGroupNonUniformFAdd` (`350`, `Capability GroupNonUniformArithmetic = 63`), audited in our Khronos Unified Spec test [3][5].
 - **Portable Wave32 / Wave64 Execution:** Queries live `VulkanCapabilities::subgroup_size` (`32` on RTX 4060 Ti; `64`-ready on AMD RADV) and runs Vulkan-only (`D3D12` optional off Windows) so Linux testers (`@arthurvanl`, `@Duty188`) can run `--m6-wave-ballot` natively.
 
 <svg viewBox="0 0 820 236" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Stage 7 M6 VMem W^X, RDNA2 Subgroup Ballot/Reduction, and al-run CLI Architecture">
@@ -2654,7 +2654,7 @@ Self-assembled synthetic test binaries inside our own test harness prove individ
 
 - **[1] Microsoft Corporation.** *PE Format (PE and COFF Specification)* & *x64 Calling Convention* — PE32+ headers, `.reloc` base relocations (`DataDirectory[5]`), `.pdata` `RUNTIME_FUNCTION` table (`DataDirectory[3]`), `IMAGE_TLS_DIRECTORY64` (`DataDirectory[9]`), `VirtualAlloc`/`VirtualProtect` `W^X`, and Win64 ABI stack/register rules. `learn.microsoft.com/windows/win32/debug/pe-format`
 - **[2] Advanced Micro Devices (AMD).** *AMD64 Architecture Programmer's Manual, Volume 3: General-Purpose and System Instructions* — `CLZERO`, `EXTRQ`, `INSERTQ`, `MONITORX`, and `MWAITX` encodings and semantics.
-- **[3] Advanced Micro Devices (AMD).** *AMD RDNA 2 Instruction Set Architecture Reference Guide (GFX10.3)* — `SOP*`, `VOP*`, `SMEM` (`s_buffer_load_dword` / `s_buffer_load_dwordx4`), `MIMG`, `s_wqm_b64`, `IMAGE_SAMPLE`, `IMAGE_BVH64_INTERSECT_RAY` (`0xE6`), and scalar conditional branches.
+- **[3] Advanced Micro Devices (AMD).** *AMD RDNA 2 Instruction Set Architecture Reference Guide (GFX10.3)* — `SOP*`, `VOP*`, `SMEM` (`s_buffer_load_dword` / `s_buffer_load_dwordx4`), `MIMG`, `s_wqm_b64`, `IMAGE_SAMPLE`, `IMAGE_BVH64_INTERSECT_RAY` (`0xE7`), and scalar conditional branches.
 - **[4] The Khronos Group.** *Vulkan 1.4 Specification* — `VK_EXT_memory_budget`, `VK_EXT_descriptor_indexing`, `VK_KHR_timeline_semaphore`, `VK_KHR_dynamic_rendering`, `VK_KHR_buffer_device_address`, `VK_KHR_push_descriptor`, `VK_KHR_swapchain`, `VK_EXT_swapchain_colorspace`, and WSI extensions. `registry.khronos.org/vulkan/`
 - **[5] The Khronos Group.** *Vulkan Ray Tracing (`VK_KHR_acceleration_structure`, `VK_KHR_ray_query`) & SPIR-V 1.5 Unified Specification (`SPV_KHR_ray_query`, `SPV_EXT_descriptor_indexing`)* — Inline ray query traversal, structured control flow (`OpSelectionMerge`, `OpLoopMerge`, `OpPhi`), `OpGroupNonUniformBallot` (`339`), `OpGroupNonUniformBallotBitCount` (`342`), `OpGroupNonUniformFAdd` (`350`), `OpGroupNonUniformQuadBroadcast` (`365`) / `QuadSwap` (`366`), bindless descriptor arrays (`RuntimeDescriptorArray`, `ShaderNonUniform`), and `OpImageSampleExplicitLod`.
 - **[6] Microsoft Corporation.** *Direct3D 12 & DXGI Specifications (`DirectX-Specs`)* — `ID3D12Device`, Small Resource Placement (`D3D12SmallResources`), `IDXGIAdapter3::QueryVideoMemoryInfo`, `DXGI_FEATURE_PRESENT_ALLOW_TEARING`, and `IDXGIOutput6` HDR10 metadata. `microsoft.github.io/DirectX-Specs`

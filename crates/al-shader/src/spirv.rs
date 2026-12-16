@@ -2630,7 +2630,7 @@ pub fn build_rdna2_pkrtz_program() -> Vec<u32> {
     enc.finish()
 }
 
-/// Builds a genuine AMD RDNA2 machine-word inline ray-tracing (`IMAGE_BVH64_INTERSECT_RAY` `0xE6`)
+/// Builds a genuine AMD RDNA2 machine-word inline ray-tracing (`IMAGE_BVH64_INTERSECT_RAY` `0xE7`)
 /// shader that traces 64x64 primary camera rays, blends triangle barycentrics vs a vertical sky
 /// gradient, packs RGBA8, and stores into an output `u32` storage buffer.
 #[must_use]
@@ -3036,7 +3036,7 @@ pub fn compile_m4_pkrtz_shader(
     )
 }
 
-/// Compiles the M4 RDNA2 hardware `IMAGE_BVH64_INTERSECT_RAY` (`0xE6`) program into a
+/// Compiles the M4 RDNA2 hardware `IMAGE_BVH64_INTERSECT_RAY` (`0xE7`) program into a
 /// SPIR-V 1.5 `SPV_KHR_ray_query` compute module.
 pub fn compile_m4_rayquery_shader(
     wave_target: WaveTarget,
@@ -3249,7 +3249,7 @@ pub fn build_rdna2_4k_rtoff_program() -> Vec<u32> {
     enc.finish()
 }
 
-/// Builds a genuine AMD RDNA2 4K (`3840x2160`) RT ON shader (`IMAGE_BVH64_INTERSECT_RAY 0xE6`)
+/// Builds a genuine AMD RDNA2 4K (`3840x2160`) RT ON shader (`IMAGE_BVH64_INTERSECT_RAY 0xE7`)
 /// shooting 8,294,400 primary camera rays and shading hits with barycentrics + 3D ray-depth lighting.
 #[must_use]
 pub fn build_rdna2_4k_rton_program() -> Vec<u32> {

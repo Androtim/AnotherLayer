@@ -28,7 +28,7 @@
 - **Suggested Labels:** `help wanted`, `shaders`, `good first issue`
 - **Milestone:** `M4` / `M5`
 - **Summary:**
-  `crates/al-shader` currently decodes straight-line `SOP*`/`VOP*`, `s_wqm_b64`, `IMAGE_BVH64_INTERSECT_RAY` (`0xE6`), `IMAGE_SAMPLE*`, and structured `if/else` branching (`OpSelectionMerge` + `OpBranchConditional` + `OpPhi`). Real compute and pixel workloads also rely on counted and conditional loops (`s_cbranch_scc0`/`1` back-edges) and additional `VOP3` ALU encodings (such as `v_mad_f32`, `v_fma_f32`, `v_min_f32`, `v_max_f32`, and `v_cvt_pkrtz_f16_f32`).
+  `crates/al-shader` currently decodes straight-line `SOP*`/`VOP*`, `s_wqm_b64`, `IMAGE_BVH64_INTERSECT_RAY` (`0xE7`), `IMAGE_SAMPLE*`, and structured `if/else` branching (`OpSelectionMerge` + `OpBranchConditional` + `OpPhi`). Real compute and pixel workloads also rely on counted and conditional loops (`s_cbranch_scc0`/`1` back-edges) and additional `VOP3` ALU encodings (such as `v_mad_f32`, `v_fma_f32`, `v_min_f32`, `v_max_f32`, and `v_cvt_pkrtz_f16_f32`).
 - **Files to Inspect / Update:**
   - [`crates/al-shader/src/rdna2.rs`](../crates/al-shader/src/rdna2.rs) (GFX10.3 `VOP3` decode + `// Spec:` AMD RDNA2 ISA citations)
   - [`crates/al-shader/src/ir.rs`](../crates/al-shader/src/ir.rs) (loop header / back-edge representation)
