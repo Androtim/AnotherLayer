@@ -314,7 +314,7 @@ pub enum IrOp {
     SubgroupQuadSwapDiagonal(ValueId),
     SubgroupWqmNative(ValueId),
 
-    // Pre-lowering hardware RT op (from RDNA2 IMAGE_BVH64_INTERSECT_RAY 0xE6)
+    // Pre-lowering hardware RT op (from RDNA2 IMAGE_BVH64_INTERSECT_RAY 0xE7)
     Bvh64IntersectRay {
         accel_binding: u32,
         node_ptr: ValueId,

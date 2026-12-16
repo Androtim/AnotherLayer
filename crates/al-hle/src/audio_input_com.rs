@@ -305,8 +305,23 @@ impl AudioInputComBridge {
     /// Creates a new audio + input COM bridge backed by `input` and `AudioMixerEngine`.
     #[must_use]
     pub fn new(recorder: FlightRecorder, input: Arc<InputRuntime>) -> Arc<Self> {
+        Self::with_hardware_polling(recorder, input, true)
+    }
+
+    /// Like [`Self::new`], but with `poll_hardware == false` readings come only from `input`, so a
+    /// controller plugged into the host cannot overwrite synthetic state.
+    #[must_use]
+    pub fn with_hardware_polling(
+        recorder: FlightRecorder,
+        input: Arc<InputRuntime>,
+        poll_hardware: bool,
+    ) -> Arc<Self> {
         #[cfg(all(windows, target_arch = "x86_64"))]
-        let xinput_poller = Win32XInputPoller::open().ok();
+        let xinput_poller = poll_hardware
+            .then(Win32XInputPoller::open)
+            .and_then(Result::ok);
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        let _ = poll_hardware;
         Arc::new(Self {
             state: Mutex::new(BridgeState {
                 next_id: 1,
@@ -1789,7 +1804,7 @@ mod tests {
                 thumb_ry: 32767,
             },
         );
-        let bridge = AudioInputComBridge::new(rec, Arc::clone(&input));
+        let bridge = AudioInputComBridge::with_hardware_polling(rec, Arc::clone(&input), false);
 
         // 1. Direct Win64 COM pointer lifecycle test (same calls Win64 PE64 makes via lpVtbl)
         let xa2 = bridge.alloc_xaudio2_com() as *mut c_void;

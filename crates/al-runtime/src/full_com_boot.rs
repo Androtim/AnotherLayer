@@ -26,7 +26,8 @@ use al_core::{
     AlError, FlightRecorder, HostCpuFeatures, ProvenanceMetadata, RunKind, TelemetrySnapshot,
 };
 use al_hle::audio_input_com::{
-    GameInputGamepadState, WaveFormatEx, XAudio2Buffer, XAudio2VoiceState, GAMEINPUT_KIND_GAMEPAD,
+    AudioInputComBridge, GameInputGamepadState, WaveFormatEx, XAudio2Buffer, XAudio2VoiceState,
+    GAMEINPUT_KIND_GAMEPAD,
 };
 use al_hle::d3d12_com::{
     D3D12ComBridge, D3d12CommandQueueDesc, D3d12DescriptorHeapDesc, D3d12GraphicsPipelineStateDesc,
@@ -41,7 +42,7 @@ use al_hle::d3d12_com::{
     IID_ID3D12_PIPELINE_STATE, IID_ID3D12_RESOURCE, IID_ID3D12_ROOT_SIGNATURE, IID_IDXGI_ADAPTER3,
     IID_IDXGI_FACTORY4,
 };
-use al_hle::input::{XInputGamepad, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_START};
+use al_hle::input::{InputRuntime, XInputGamepad, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_START};
 use al_hle::SimulatedRhiDevice;
 use al_rhi::{
     build_m4_3d_scene_mesh, D3D12Device, GraphicsDevice, MemoryBudgetSnapshot, RhiCapabilities,
@@ -1952,7 +1953,14 @@ pub fn run_full_com_pipeline(live_gpu: bool) -> Result<FullComRunOutput, AlError
         hle_config: Default::default(),
         rhi_device: None,
         d3d12_com_bridge: Some(Arc::clone(&d3d_bridge)),
-        audio_input_com_bridge: None,
+        // The simulated run asserts on the synthetic pad below, so it must not read a real one.
+        audio_input_com_bridge: (!live_gpu).then(|| {
+            AudioInputComBridge::with_hardware_polling(
+                recorder.clone(),
+                Arc::new(InputRuntime::new()),
+                false,
+            )
+        }),
     };
     let runtime = bind_and_prepare_pe64(&pe_bytes, bind_cfg, recorder.clone())?;
 

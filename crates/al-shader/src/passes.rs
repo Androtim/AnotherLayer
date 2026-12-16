@@ -333,7 +333,7 @@ pub fn lower_wave64_to_wave32(
     Ok(report)
 }
 
-/// Lowers `IrOp::Bvh64IntersectRay` (from RDNA2 `IMAGE_BVH64_INTERSECT_RAY` `0xE6`) into
+/// Lowers `IrOp::Bvh64IntersectRay` (from RDNA2 `IMAGE_BVH64_INTERSECT_RAY` `0xE7`) into
 /// `SPV_KHR_ray_query` SSA primitives (`RayQueryInit`, `RayQueryProceed`, `RayQueryCommittedHit`,
 /// `RayQueryCommittedT`, `RayQueryCommittedBarycentrics`), reporting counts to `FlightRecorder`.
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html
