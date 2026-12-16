@@ -40,6 +40,30 @@ fn unpack_rgba8(src: &[u8], width: usize, height: usize, pitch: usize) -> Option
     Some(result)
 }
 
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12commandqueue-signal
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12fence-getcompletedvalue
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OracleFence {
+    Unsignaled,
+    Queued,
+    Complete,
+    Removed,
+}
+
+#[cfg(any(windows, test))]
+impl OracleFence {
+    // A timeout leaves the private signal queued. Removal is terminal.
+    fn observe(&mut self, value: u64) -> Self {
+        match value {
+            u64::MAX => *self = Self::Removed,
+            1 if *self == Self::Queued => *self = Self::Complete,
+            _ => {}
+        }
+        *self
+    }
+}
+
 #[cfg(not(windows))]
 mod imp {
     use crate::allocator::GpuResourceAllocator;
@@ -1411,7 +1435,7 @@ mod imp {
                 }
                 com_release(self.copy_queue);
                 com_release(self.adapter3);
-                if let Some(submission) = self.pending.take() {
+                if let Some(mut submission) = self.pending.take() {
                     if !submission.retired() {
                         // An unhealthy queue can still touch its submission. Keep this single
                         // batch, its direct queue and device alive until process exit.
@@ -1436,6 +1460,21 @@ pub use imp::{
 mod tests {
     use super::*;
     use al_core::ErrorKind;
+
+    #[test]
+    fn oracle_fence_accepts_late_completion_only_after_successful_signal() {
+        use OracleFence::*;
+        let mut timed_out = Queued;
+        assert_eq!(timed_out.observe(0), Queued); // Deadline reached.
+        assert_eq!(timed_out.observe(0), Queued); // Next call still blocked.
+        assert_eq!(timed_out.observe(1), Complete);
+
+        let mut failed = Unsignaled;
+        assert_eq!(failed.observe(1), Unsignaled);
+        let mut removed = Queued;
+        assert_eq!(removed.observe(u64::MAX), Removed);
+        assert_eq!(removed.observe(1), Removed);
+    }
 
     #[test]
     fn shader_model_retries_until_runtime_recognizes_maximum() {

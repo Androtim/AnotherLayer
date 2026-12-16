@@ -3,6 +3,7 @@
 // Spec: https://learn.microsoft.com/en-us/dotnet/standard/native-interop/qualify-net-types-for-interoperation#define-com-interfaces-in-net
 // Spec: https://github.com/microsoft/DirectX-Headers/blob/bd514ce9b0c3504610e27a5d51a2f9c31063c281/include/directx/d3d12.idl#L3425-L3577
 
+use super::super::OracleFence;
 use super::*;
 use crate::oracle::{
     build_oracle_clear_color, build_oracle_gradient_triangle, CommandList, CommandOp,
@@ -188,6 +189,7 @@ impl Objects {
 }
 
 pub(super) struct Submission {
+    status: OracleFence,
     fence: *mut ComObj,
     _objects: Objects,
 }
@@ -203,9 +205,14 @@ impl Submission {
         }
     }
 
-    pub(super) fn retired(&self) -> bool {
+    fn poll(&mut self) -> OracleFence {
+        let value = self.completed();
+        self.status.observe(value)
+    }
+
+    pub(super) fn retired(&mut self) -> bool {
         // Device removal (UINT64_MAX) ends GPU access too, but never allows a read.
-        self.completed() != 0
+        matches!(self.poll(), OracleFence::Complete | OracleFence::Removed)
     }
 }
 
@@ -368,7 +375,8 @@ impl D3D12Device {
         // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12commandqueue-executecommandlists
         // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12commandqueue-signal
         // Spec: https://github.com/microsoft/DirectX-Headers/blob/bd514ce9b0c3504610e27a5d51a2f9c31063c281/include/directx/d3d12.idl#L3946-L3980
-        self.pending = Some(Submission {
+        let pending = self.pending.insert(Submission {
+            status: OracleFence::Unsignaled,
             fence,
             _objects: objects,
         });
@@ -382,12 +390,14 @@ impl D3D12Device {
             execute(queue, 1, &list);
             check(signal(queue, fence, 1), "CommandQueue::Signal")?;
         }
+        pending.status = OracleFence::Queued;
         let start = Instant::now();
-        let pending = self.pending.as_ref().expect("submission installed");
         loop {
-            match pending.completed() {
-                1 => return Ok(self.pending.take().expect("completed submission")),
-                u64::MAX => return Err(failure("Device removed during oracle draw")),
+            match pending.poll() {
+                OracleFence::Complete => {
+                    return Ok(self.pending.take().expect("completed submission"))
+                }
+                OracleFence::Removed => return Err(failure("Device removed during oracle draw")),
                 _ if start.elapsed() >= Duration::from_secs(10) => {
                     return Err(failure("Timed out waiting for D3D12 oracle fence"))
                 }
@@ -430,10 +440,21 @@ impl D3D12Device {
         commands: CommandList,
         frame_index: u64,
     ) -> Result<OracleFrameOutput, AlError> {
-        if self.pending.is_some() {
-            return Err(failure(
-                "Previous oracle submission failed; recreate device",
-            ));
+        if let Some(previous) = &mut self.pending {
+            if previous.status == OracleFence::Queued {
+                previous.poll();
+            }
+            match previous.status {
+                // Release a late completion without reading the abandoned frame.
+                OracleFence::Complete => self.pending = None,
+                OracleFence::Queued => {
+                    return Err(failure("Previous oracle submission still pending"))
+                }
+                OracleFence::Removed => return Err(failure("Device removed during oracle draw")),
+                OracleFence::Unsignaled => {
+                    return Err(failure("Previous oracle signal failed; recreate device"))
+                }
+            }
         }
         let start = Instant::now();
         let w = ORACLE_TARGET_SIZE;
