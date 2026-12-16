@@ -245,8 +245,13 @@ pub enum VectorCmpOp {
     VCmpGeF32,
     VCmpLtI32,
     VCmpEqI32,
+    VCmpLeI32,
+    VCmpGtI32,
+    VCmpLgI32,
+    VCmpGeI32,
     VCmpLtU32,
     VCmpEqU32,
+    VCmpLeU32,
     VCmpGtU32,
     VCmpLgU32,
     VCmpGeU32,
@@ -1130,8 +1135,13 @@ fn decode_vopc_opcode(op_raw: u8) -> VectorCmpOp {
         0x06 => VectorCmpOp::VCmpGeF32,
         0x81 => VectorCmpOp::VCmpLtI32,
         0x82 => VectorCmpOp::VCmpEqI32,
+        0x83 => VectorCmpOp::VCmpLeI32,
+        0x84 => VectorCmpOp::VCmpGtI32,
+        0x85 => VectorCmpOp::VCmpLgI32,
+        0x86 => VectorCmpOp::VCmpGeI32,
         0xC1 => VectorCmpOp::VCmpLtU32,
         0xC2 => VectorCmpOp::VCmpEqU32,
+        0xC3 => VectorCmpOp::VCmpLeU32,
         0xC4 => VectorCmpOp::VCmpGtU32,
         0xC5 => VectorCmpOp::VCmpLgU32,
         0xC6 => VectorCmpOp::VCmpGeU32,
@@ -1237,14 +1247,50 @@ impl Rdna2Encoder {
         }
     }
 
-    pub fn s_cmp_lt_u32(&mut self, src0: Rdna2Operand, src1: Rdna2Operand) {
+    fn encode_sopc(&mut self, op: u8, src0: Rdna2Operand, src1: Rdna2Operand) {
         let (s0, l0) = src0.to_ssrc8();
         let (s1, l1) = src1.to_ssrc8();
-        self.words
-            .push((0b1_0111_1110 << 23) | (10u32 << 16) | (u32::from(s1) << 8) | u32::from(s0));
+        debug_assert!(
+            !(l0.is_some() && l1.is_some() && l0 != l1),
+            "SOPC can encode at most one distinct 32-bit literal"
+        );
+        self.words.push(
+            (0b1_0111_1110 << 23)
+                | (u32::from(op & 0x7F) << 16)
+                | (u32::from(s1) << 8)
+                | u32::from(s0),
+        );
         if let Some(l) = l0.or(l1) {
             self.words.push(l);
         }
+    }
+
+    pub fn s_cmp_eq_i32(&mut self, src0: Rdna2Operand, src1: Rdna2Operand) {
+        self.encode_sopc(0, src0, src1);
+    }
+
+    pub fn s_cmp_lg_i32(&mut self, src0: Rdna2Operand, src1: Rdna2Operand) {
+        self.encode_sopc(1, src0, src1);
+    }
+
+    pub fn s_cmp_gt_i32(&mut self, src0: Rdna2Operand, src1: Rdna2Operand) {
+        self.encode_sopc(2, src0, src1);
+    }
+
+    pub fn s_cmp_ge_i32(&mut self, src0: Rdna2Operand, src1: Rdna2Operand) {
+        self.encode_sopc(3, src0, src1);
+    }
+
+    pub fn s_cmp_lt_i32(&mut self, src0: Rdna2Operand, src1: Rdna2Operand) {
+        self.encode_sopc(4, src0, src1);
+    }
+
+    pub fn s_cmp_le_i32(&mut self, src0: Rdna2Operand, src1: Rdna2Operand) {
+        self.encode_sopc(5, src0, src1);
+    }
+
+    pub fn s_cmp_lt_u32(&mut self, src0: Rdna2Operand, src1: Rdna2Operand) {
+        self.encode_sopc(10, src0, src1);
     }
 
     #[must_use]
@@ -1593,40 +1639,54 @@ impl Rdna2Encoder {
         }
     }
 
-    pub fn v_cmp_lt_f32(&mut self, src0: Rdna2Operand, vsrc1: u8) {
+    fn encode_vopc(&mut self, op: u8, src0: Rdna2Operand, vsrc1: u8) {
         let (s0, lit) = src0.to_src9();
-        self.words
-            .push((0b011_1110 << 25) | (1u32 << 17) | (u32::from(vsrc1) << 9) | u32::from(s0));
+        self.words.push(
+            (0b011_1110 << 25) | (u32::from(op) << 17) | (u32::from(vsrc1) << 9) | u32::from(s0),
+        );
         if let Some(l) = lit {
             self.words.push(l);
         }
+    }
+
+    pub fn v_cmp_lt_f32(&mut self, src0: Rdna2Operand, vsrc1: u8) {
+        self.encode_vopc(1, src0, vsrc1);
     }
 
     pub fn v_cmp_gt_f32(&mut self, src0: Rdna2Operand, vsrc1: u8) {
-        let (s0, lit) = src0.to_src9();
-        self.words
-            .push((0b011_1110 << 25) | (4u32 << 17) | (u32::from(vsrc1) << 9) | u32::from(s0));
-        if let Some(l) = lit {
-            self.words.push(l);
-        }
+        self.encode_vopc(4, src0, vsrc1);
+    }
+
+    pub fn v_cmp_lt_i32(&mut self, src0: Rdna2Operand, vsrc1: u8) {
+        self.encode_vopc(0x81, src0, vsrc1);
+    }
+
+    pub fn v_cmp_eq_i32(&mut self, src0: Rdna2Operand, vsrc1: u8) {
+        self.encode_vopc(0x82, src0, vsrc1);
+    }
+
+    pub fn v_cmp_le_i32(&mut self, src0: Rdna2Operand, vsrc1: u8) {
+        self.encode_vopc(0x83, src0, vsrc1);
+    }
+
+    pub fn v_cmp_gt_i32(&mut self, src0: Rdna2Operand, vsrc1: u8) {
+        self.encode_vopc(0x84, src0, vsrc1);
+    }
+
+    pub fn v_cmp_lg_i32(&mut self, src0: Rdna2Operand, vsrc1: u8) {
+        self.encode_vopc(0x85, src0, vsrc1);
+    }
+
+    pub fn v_cmp_ge_i32(&mut self, src0: Rdna2Operand, vsrc1: u8) {
+        self.encode_vopc(0x86, src0, vsrc1);
     }
 
     pub fn v_cmp_lt_u32(&mut self, src0: Rdna2Operand, vsrc1: u8) {
-        let (s0, lit) = src0.to_src9();
-        self.words
-            .push((0b011_1110 << 25) | (0xC1u32 << 17) | (u32::from(vsrc1) << 9) | u32::from(s0));
-        if let Some(l) = lit {
-            self.words.push(l);
-        }
+        self.encode_vopc(0xC1, src0, vsrc1);
     }
 
     pub fn v_cmp_eq_u32(&mut self, src0: Rdna2Operand, vsrc1: u8) {
-        let (s0, lit) = src0.to_src9();
-        self.words
-            .push((0b011_1110 << 25) | (0xC2u32 << 17) | (u32::from(vsrc1) << 9) | u32::from(s0));
-        if let Some(l) = lit {
-            self.words.push(l);
-        }
+        self.encode_vopc(0xC2, src0, vsrc1);
     }
 
     pub fn buffer_load_dword(&mut self, vdata: u8, vaddr: u8, srsrc_sgpr: u8, offset: u16) {
@@ -2471,6 +2531,91 @@ mod tests {
                 0xF19C_0F01,
                 0x0002_1408, // image_bvh64_intersect_ray v20, v8.., s[8:11]
             ]
+        );
+    }
+
+    #[test]
+    fn encoder_round_trips_signed_i32_scalar_and_vector_comparisons() {
+        let mut enc = Rdna2Encoder::new();
+        enc.s_cmp_lt_i32(Rdna2Operand::InlineInt(-1), Rdna2Operand::InlineInt(1));
+        enc.s_cmp_le_i32(Rdna2Operand::InlineInt(-5), Rdna2Operand::InlineInt(-2));
+        enc.s_cmp_gt_i32(Rdna2Operand::InlineInt(-2), Rdna2Operand::InlineInt(-5));
+        enc.s_cmp_ge_i32(Rdna2Operand::InlineInt(-1), Rdna2Operand::InlineInt(-1));
+        enc.v_cmp_lt_i32(Rdna2Operand::InlineInt(-1), 2);
+        enc.v_cmp_le_i32(Rdna2Operand::InlineInt(-5), 3);
+        enc.v_cmp_gt_i32(Rdna2Operand::InlineInt(-2), 4);
+        enc.v_cmp_ge_i32(Rdna2Operand::InlineInt(-1), 5);
+        let words = enc.finish();
+        let decoded = Rdna2Decoder::decode(&words).expect("signed comparisons decode");
+        assert_eq!(decoded.len(), 8);
+
+        assert_eq!(
+            decoded[0].kind,
+            Rdna2InsnKind::ScalarCmp {
+                op: ScalarCmpOp::SCmpLtI32,
+                src0: Rdna2Operand::InlineInt(-1),
+                src1: Rdna2Operand::InlineInt(1),
+            }
+        );
+        assert_eq!(
+            decoded[1].kind,
+            Rdna2InsnKind::ScalarCmp {
+                op: ScalarCmpOp::SCmpLeI32,
+                src0: Rdna2Operand::InlineInt(-5),
+                src1: Rdna2Operand::InlineInt(-2),
+            }
+        );
+        assert_eq!(
+            decoded[2].kind,
+            Rdna2InsnKind::ScalarCmp {
+                op: ScalarCmpOp::SCmpGtI32,
+                src0: Rdna2Operand::InlineInt(-2),
+                src1: Rdna2Operand::InlineInt(-5),
+            }
+        );
+        assert_eq!(
+            decoded[3].kind,
+            Rdna2InsnKind::ScalarCmp {
+                op: ScalarCmpOp::SCmpGeI32,
+                src0: Rdna2Operand::InlineInt(-1),
+                src1: Rdna2Operand::InlineInt(-1),
+            }
+        );
+        assert_eq!(
+            decoded[4].kind,
+            Rdna2InsnKind::VectorCmp {
+                op: VectorCmpOp::VCmpLtI32,
+                src0: Rdna2Operand::InlineInt(-1),
+                src1: Rdna2Operand::Vgpr(2),
+                sdst: None,
+            }
+        );
+        assert_eq!(
+            decoded[5].kind,
+            Rdna2InsnKind::VectorCmp {
+                op: VectorCmpOp::VCmpLeI32,
+                src0: Rdna2Operand::InlineInt(-5),
+                src1: Rdna2Operand::Vgpr(3),
+                sdst: None,
+            }
+        );
+        assert_eq!(
+            decoded[6].kind,
+            Rdna2InsnKind::VectorCmp {
+                op: VectorCmpOp::VCmpGtI32,
+                src0: Rdna2Operand::InlineInt(-2),
+                src1: Rdna2Operand::Vgpr(4),
+                sdst: None,
+            }
+        );
+        assert_eq!(
+            decoded[7].kind,
+            Rdna2InsnKind::VectorCmp {
+                op: VectorCmpOp::VCmpGeI32,
+                src0: Rdna2Operand::InlineInt(-1),
+                src1: Rdna2Operand::Vgpr(5),
+                sdst: None,
+            }
         );
     }
 }

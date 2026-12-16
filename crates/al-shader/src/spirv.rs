@@ -57,6 +57,7 @@ const OP_MEMBER_DECORATE: u16 = 72;
 const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 const OP_COMPOSITE_EXTRACT: u16 = 81;
 const OP_SAMPLED_IMAGE: u16 = 86;
+const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
 const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
 const OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD: u16 = 89;
 const OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD: u16 = 90;
@@ -74,9 +75,15 @@ const OP_F_MUL: u16 = 133;
 const OP_F_DIV: u16 = 136;
 const OP_SELECT: u16 = 169;
 const OP_I_EQUAL: u16 = 170;
-const OP_U_GREATER_THAN: u16 = 174;
-const OP_U_GREATER_THAN_EQUAL: u16 = 175;
+const OP_I_NOT_EQUAL: u16 = 171;
+const OP_U_GREATER_THAN: u16 = 172;
+const OP_S_GREATER_THAN: u16 = 173;
+const OP_U_GREATER_THAN_EQUAL: u16 = 174;
+const OP_S_GREATER_THAN_EQUAL: u16 = 175;
 const OP_U_LESS_THAN: u16 = 176;
+const OP_S_LESS_THAN: u16 = 177;
+const OP_U_LESS_THAN_EQUAL: u16 = 178;
+const OP_S_LESS_THAN_EQUAL: u16 = 179;
 const OP_F_ORD_EQUAL: u16 = 180;
 const OP_F_ORD_LESS_THAN: u16 = 184;
 const OP_F_ORD_GREATER_THAN: u16 = 186;
@@ -338,10 +345,18 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                 | IrOp::RayQueryCommittedT { .. }
                 | IrOp::RayQueryCommittedBarycentrics { .. }
                 | IrOp::RayQueryCommittedFrontFace { .. } => uses_ray_query = true,
-                IrOp::SampleTexture2d { .. } => uses_image_sampling = true,
-                IrOp::SampleTexture2dArray { .. } => {
+                IrOp::SampleTexture2d { lod, .. } => {
+                    uses_image_sampling = true;
+                    if lod.is_none() && module.stage != ShaderStage::Fragment {
+                        const_f32s.insert(0.0f32.to_bits());
+                    }
+                }
+                IrOp::SampleTexture2dArray { lod, .. } => {
                     uses_image_sampling = true;
                     uses_bindless_descriptors = true;
+                    if lod.is_none() && module.stage != ShaderStage::Fragment {
+                        const_f32s.insert(0.0f32.to_bits());
+                    }
                 }
                 IrOp::SampleTexture2dDref { .. } => {
                     uses_image_sampling = true;
@@ -1429,6 +1444,14 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                     w.emit(OP_U_LESS_THAN, &[t_bool, id, lookup(*a)?, lookup(*b)?]);
                     val_map.insert(inst.result.unwrap(), id);
                 }
+                IrOp::CmpLeU32(a, b) => {
+                    let id = w.alloc_id();
+                    w.emit(
+                        OP_U_LESS_THAN_EQUAL,
+                        &[t_bool, id, lookup(*a)?, lookup(*b)?],
+                    );
+                    val_map.insert(inst.result.unwrap(), id);
+                }
                 IrOp::CmpGtU32(a, b) => {
                     let id = w.alloc_id();
                     w.emit(OP_U_GREATER_THAN, &[t_bool, id, lookup(*a)?, lookup(*b)?]);
@@ -1445,6 +1468,30 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                 IrOp::CmpEqU32(a, b) => {
                     let id = w.alloc_id();
                     w.emit(OP_I_EQUAL, &[t_bool, id, lookup(*a)?, lookup(*b)?]);
+                    val_map.insert(inst.result.unwrap(), id);
+                }
+                IrOp::CmpNeU32(a, b) => {
+                    let id = w.alloc_id();
+                    w.emit(OP_I_NOT_EQUAL, &[t_bool, id, lookup(*a)?, lookup(*b)?]);
+                    val_map.insert(inst.result.unwrap(), id);
+                }
+                IrOp::CmpLtI32(a, b)
+                | IrOp::CmpLeI32(a, b)
+                | IrOp::CmpGtI32(a, b)
+                | IrOp::CmpGeI32(a, b) => {
+                    let sa = w.alloc_id();
+                    let sb = w.alloc_id();
+                    w.emit(OP_BITCAST, &[t_i32, sa, lookup(*a)?]);
+                    w.emit(OP_BITCAST, &[t_i32, sb, lookup(*b)?]);
+                    let cmp_opcode = match &inst.op {
+                        IrOp::CmpLtI32(_, _) => OP_S_LESS_THAN,
+                        IrOp::CmpLeI32(_, _) => OP_S_LESS_THAN_EQUAL,
+                        IrOp::CmpGtI32(_, _) => OP_S_GREATER_THAN,
+                        IrOp::CmpGeI32(_, _) => OP_S_GREATER_THAN_EQUAL,
+                        _ => unreachable!(),
+                    };
+                    let id = w.alloc_id();
+                    w.emit(cmp_opcode, &[t_bool, id, sa, sb]);
                     val_map.insert(inst.result.unwrap(), id);
                 }
                 IrOp::Select {
@@ -1669,11 +1716,35 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                     w.emit(OP_LOAD, &[img_ty, img_val, img_bi.var_id]);
                     w.emit(OP_LOAD, &[samp_ty, samp_val, samp_bi.var_id]);
                     w.emit(OP_SAMPLED_IMAGE, &[si_ty, si_val, img_val, samp_val]);
-                    // ImageOperands: Lod = 0x2
-                    w.emit(
-                        OP_IMAGE_SAMPLE_EXPLICIT_LOD,
-                        &[t_v4f32, texel_id, si_val, lookup(*uv)?, 0x2, lookup(*lod)?],
-                    );
+                    match lod {
+                        Some(lod_val) => {
+                            // ImageOperands: Lod = 0x2
+                            w.emit(
+                                OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+                                &[
+                                    t_v4f32,
+                                    texel_id,
+                                    si_val,
+                                    lookup(*uv)?,
+                                    0x2,
+                                    lookup(*lod_val)?,
+                                ],
+                            );
+                        }
+                        None if module.stage == ShaderStage::Fragment => {
+                            w.emit(
+                                OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+                                &[t_v4f32, texel_id, si_val, lookup(*uv)?],
+                            );
+                        }
+                        None => {
+                            let lod_zero = f32_map[&0.0f32.to_bits()];
+                            w.emit(
+                                OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+                                &[t_v4f32, texel_id, si_val, lookup(*uv)?, 0x2, lod_zero],
+                            );
+                        }
+                    }
                     val_map.insert(inst.result.unwrap(), texel_id);
                 }
                 IrOp::SampleTexture2dDref {
@@ -1842,10 +1913,34 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                     w.emit(OP_LOAD, &[img_ty, img_val, ptr_id]);
                     w.emit(OP_LOAD, &[samp_ty, samp_val, samp_bi.var_id]);
                     w.emit(OP_SAMPLED_IMAGE, &[si_ty, si_val, img_val, samp_val]);
-                    w.emit(
-                        OP_IMAGE_SAMPLE_EXPLICIT_LOD,
-                        &[t_v4f32, texel_id, si_val, lookup(*uv)?, 0x2, lookup(*lod)?],
-                    );
+                    match lod {
+                        Some(lod_val) => {
+                            w.emit(
+                                OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+                                &[
+                                    t_v4f32,
+                                    texel_id,
+                                    si_val,
+                                    lookup(*uv)?,
+                                    0x2,
+                                    lookup(*lod_val)?,
+                                ],
+                            );
+                        }
+                        None if module.stage == ShaderStage::Fragment => {
+                            w.emit(
+                                OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+                                &[t_v4f32, texel_id, si_val, lookup(*uv)?],
+                            );
+                        }
+                        None => {
+                            let lod_zero = f32_map[&0.0f32.to_bits()];
+                            w.emit(
+                                OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+                                &[t_v4f32, texel_id, si_val, lookup(*uv)?, 0x2, lod_zero],
+                            );
+                        }
+                    }
                     val_map.insert(inst.result.unwrap(), texel_id);
                 }
                 IrOp::UniformLoadScalar {
@@ -2386,7 +2481,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_TYPE_SAMPLER
             | OP_TYPE_SAMPLED_IMAGE
             | OP_SAMPLED_IMAGE
-            | 87 // OpImageSampleImplicitLod
+            | OP_IMAGE_SAMPLE_IMPLICIT_LOD
             | OP_IMAGE_SAMPLE_EXPLICIT_LOD
             | OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD
             | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
@@ -2445,7 +2540,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_COMPOSITE_CONSTRUCT
             | OP_COMPOSITE_EXTRACT
             | OP_SAMPLED_IMAGE
-            | 87 // OpImageSampleImplicitLod
+            | OP_IMAGE_SAMPLE_IMPLICIT_LOD
             | OP_IMAGE_SAMPLE_EXPLICIT_LOD
             | OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD
             | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
@@ -2471,13 +2566,15 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | 152 // OpSMulExtended
             | OP_SELECT
             | OP_I_EQUAL
-            | 171 // OpINotEqual
-            | 172 // OpUGreaterThan
-            | 173 // OpSGreaterThan
+            | OP_I_NOT_EQUAL
             | OP_U_GREATER_THAN
+            | OP_S_GREATER_THAN
             | OP_U_GREATER_THAN_EQUAL
+            | OP_S_GREATER_THAN_EQUAL
             | OP_U_LESS_THAN
-            | 177 // OpSLessThan
+            | OP_S_LESS_THAN
+            | OP_U_LESS_THAN_EQUAL
+            | OP_S_LESS_THAN_EQUAL
             | OP_F_ORD_EQUAL
             | 183 // OpFUnordNotEqual
             | OP_F_ORD_LESS_THAN
@@ -5708,6 +5805,7 @@ mod tests {
             ("OpCompositeConstruct", OP_COMPOSITE_CONSTRUCT, 80),
             ("OpCompositeExtract", OP_COMPOSITE_EXTRACT, 81),
             ("OpSampledImage", OP_SAMPLED_IMAGE, 86),
+            ("OpImageSampleImplicitLod", OP_IMAGE_SAMPLE_IMPLICIT_LOD, 87),
             ("OpImageSampleExplicitLod", OP_IMAGE_SAMPLE_EXPLICIT_LOD, 88),
             (
                 "OpImageSampleDrefImplicitLod",
@@ -5733,9 +5831,15 @@ mod tests {
             ("OpFDiv", OP_F_DIV, 136),
             ("OpSelect", OP_SELECT, 169),
             ("OpIEqual", OP_I_EQUAL, 170),
-            ("OpUGreaterThan", OP_U_GREATER_THAN, 174),
-            ("OpUGreaterThanEqual", OP_U_GREATER_THAN_EQUAL, 175),
+            ("OpINotEqual", OP_I_NOT_EQUAL, 171),
+            ("OpUGreaterThan", OP_U_GREATER_THAN, 172),
+            ("OpSGreaterThan", OP_S_GREATER_THAN, 173),
+            ("OpUGreaterThanEqual", OP_U_GREATER_THAN_EQUAL, 174),
+            ("OpSGreaterThanEqual", OP_S_GREATER_THAN_EQUAL, 175),
             ("OpULessThan", OP_U_LESS_THAN, 176),
+            ("OpSLessThan", OP_S_LESS_THAN, 177),
+            ("OpULessThanEqual", OP_U_LESS_THAN_EQUAL, 178),
+            ("OpSLessThanEqual", OP_S_LESS_THAN_EQUAL, 179),
             ("OpFOrdEqual", OP_F_ORD_EQUAL, 180),
             ("OpFOrdLessThan", OP_F_ORD_LESS_THAN, 184),
             ("OpFOrdGreaterThan", OP_F_ORD_GREATER_THAN, 186),
@@ -6132,5 +6236,351 @@ mod tests {
             walk_spirv_opcodes(&lod64.spirv.words)
         );
         assert_eq!(lod32.ir_module.bindings, lod64.ir_module.bindings);
+    }
+
+    fn iter_spirv_instructions(words: &[u32]) -> Vec<(u16, Vec<u32>)> {
+        let mut out = Vec::new();
+        let mut i = 5usize;
+        while i < words.len() {
+            let wc = (words[i] >> 16) as usize;
+            let op = (words[i] & 0xFFFF) as u16;
+            assert!(wc >= 1 && i + wc <= words.len());
+            out.push((op, words[i + 1..i + wc].to_vec()));
+            i += wc;
+        }
+        out
+    }
+
+    #[test]
+    fn compiles_signed_scalar_and_vector_i32_comparisons_to_signed_spirv_ops() {
+        type BuildCmpCase = fn(&mut Rdna2Encoder);
+        let cases: &[(&str, u16, BuildCmpCase)] = &[
+            ("s_cmp_lt_i32", OP_S_LESS_THAN, |enc| {
+                enc.s_cmp_lt_i32(Rdna2Operand::InlineInt(-1), Rdna2Operand::InlineInt(1));
+                let br = enc.s_cbranch_scc0(0);
+                enc.v_mov_b32(1, Rdna2Operand::InlineInt(1));
+                let skip = enc.s_branch(0);
+                let false_lbl = enc.current_word_offset();
+                enc.patch_sopp_branch(br, false_lbl);
+                enc.v_mov_b32(1, Rdna2Operand::InlineInt(0));
+                let end_lbl = enc.current_word_offset();
+                enc.patch_sopp_branch(skip, end_lbl);
+            }),
+            ("s_cmp_le_i32", OP_S_LESS_THAN_EQUAL, |enc| {
+                enc.s_cmp_le_i32(Rdna2Operand::InlineInt(-5), Rdna2Operand::InlineInt(-2));
+                let br = enc.s_cbranch_scc0(0);
+                enc.v_mov_b32(1, Rdna2Operand::InlineInt(1));
+                let skip = enc.s_branch(0);
+                let false_lbl = enc.current_word_offset();
+                enc.patch_sopp_branch(br, false_lbl);
+                enc.v_mov_b32(1, Rdna2Operand::InlineInt(0));
+                let end_lbl = enc.current_word_offset();
+                enc.patch_sopp_branch(skip, end_lbl);
+            }),
+            ("s_cmp_gt_i32", OP_S_GREATER_THAN, |enc| {
+                enc.s_cmp_gt_i32(Rdna2Operand::InlineInt(-2), Rdna2Operand::InlineInt(-5));
+                let br = enc.s_cbranch_scc0(0);
+                enc.v_mov_b32(1, Rdna2Operand::InlineInt(1));
+                let skip = enc.s_branch(0);
+                let false_lbl = enc.current_word_offset();
+                enc.patch_sopp_branch(br, false_lbl);
+                enc.v_mov_b32(1, Rdna2Operand::InlineInt(0));
+                let end_lbl = enc.current_word_offset();
+                enc.patch_sopp_branch(skip, end_lbl);
+            }),
+            ("s_cmp_ge_i32", OP_S_GREATER_THAN_EQUAL, |enc| {
+                enc.s_cmp_ge_i32(Rdna2Operand::InlineInt(-1), Rdna2Operand::InlineInt(-1));
+                let br = enc.s_cbranch_scc0(0);
+                enc.v_mov_b32(1, Rdna2Operand::InlineInt(1));
+                let skip = enc.s_branch(0);
+                let false_lbl = enc.current_word_offset();
+                enc.patch_sopp_branch(br, false_lbl);
+                enc.v_mov_b32(1, Rdna2Operand::InlineInt(0));
+                let end_lbl = enc.current_word_offset();
+                enc.patch_sopp_branch(skip, end_lbl);
+            }),
+            ("v_cmp_lt_i32", OP_S_LESS_THAN, |enc| {
+                enc.v_mov_b32(2, Rdna2Operand::InlineInt(1));
+                enc.v_cmp_lt_i32(Rdna2Operand::InlineInt(-1), 2);
+                enc.v_cndmask_b32(1, Rdna2Operand::InlineInt(0), 2);
+            }),
+            ("v_cmp_le_i32", OP_S_LESS_THAN_EQUAL, |enc| {
+                enc.v_mov_b32(2, Rdna2Operand::InlineInt(-2));
+                enc.v_cmp_le_i32(Rdna2Operand::InlineInt(-5), 2);
+                enc.v_cndmask_b32(1, Rdna2Operand::InlineInt(0), 2);
+            }),
+            ("v_cmp_gt_i32", OP_S_GREATER_THAN, |enc| {
+                enc.v_mov_b32(2, Rdna2Operand::InlineInt(-5));
+                enc.v_cmp_gt_i32(Rdna2Operand::InlineInt(-2), 2);
+                enc.v_cndmask_b32(1, Rdna2Operand::InlineInt(0), 2);
+            }),
+            ("v_cmp_ge_i32", OP_S_GREATER_THAN_EQUAL, |enc| {
+                enc.v_mov_b32(2, Rdna2Operand::InlineInt(-1));
+                enc.v_cmp_ge_i32(Rdna2Operand::InlineInt(-1), 2);
+                enc.v_cndmask_b32(1, Rdna2Operand::InlineInt(0), 2);
+            }),
+        ];
+
+        let bindings = vec![BindingDesc {
+            set: 0,
+            binding: 0,
+            kind: BindingKind::StorageBufferU32 { readonly: false },
+            name: "out_buf".to_owned(),
+        }];
+
+        for &(label, expected_op, build) in cases {
+            let mut enc = Rdna2Encoder::new();
+            build(&mut enc);
+            enc.v_mov_b32(3, Rdna2Operand::InlineInt(0));
+            enc.buffer_store_dword(1, 3, 0, 0);
+            enc.s_endpgm();
+            let words = enc.finish();
+
+            let compiled = compile_rdna2_to_spirv(
+                label,
+                ShaderStage::Compute,
+                [64, 1, 1],
+                bindings.clone(),
+                &words,
+                WaveTarget::Wave32,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{label} compilation failed: {e}"));
+
+            validate_spirv(&compiled.spirv.words)
+                .unwrap_or_else(|e| panic!("{label} validation failed: {e}"));
+
+            let insts = iter_spirv_instructions(&compiled.spirv.words);
+            let t_i32_id = insts
+                .iter()
+                .find_map(|(op, ops)| {
+                    if *op == OP_TYPE_INT && ops.as_slice() == [ops[0], 32, 1] {
+                        Some(ops[0])
+                    } else {
+                        None
+                    }
+                })
+                .expect("OpTypeInt 32 1 must be declared");
+
+            let bitcast_types: BTreeMap<u32, u32> = insts
+                .iter()
+                .filter(|(op, _)| *op == OP_BITCAST)
+                .map(|(_, ops)| (ops[1], ops[0]))
+                .collect();
+
+            let cmp_inst = insts
+                .iter()
+                .find(|(op, _)| *op == expected_op)
+                .unwrap_or_else(|| {
+                    panic!("{label}: expected SPIR-V opcode {expected_op} in output")
+                });
+            assert_eq!(bitcast_types.get(&cmp_inst.1[2]), Some(&t_i32_id));
+            assert_eq!(bitcast_types.get(&cmp_inst.1[3]), Some(&t_i32_id));
+
+            for forbidden in [
+                OP_U_LESS_THAN,
+                OP_U_LESS_THAN_EQUAL,
+                OP_U_GREATER_THAN,
+                OP_U_GREATER_THAN_EQUAL,
+                OP_F_ORD_LESS_THAN,
+                OP_F_ORD_LESS_THAN_EQUAL,
+                OP_F_ORD_GREATER_THAN,
+                OP_F_ORD_GREATER_THAN_EQUAL,
+            ] {
+                assert!(
+                    !insts.iter().any(|(op, _)| *op == forbidden),
+                    "{label}: unexpected fallback comparison opcode {forbidden}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compiles_fragment_implicit_and_explicit_lod_and_compute_fallback_correctly() {
+        let frag_inputs = [StageInputAttr {
+            location: 0,
+            ty: IrType::Vec2F32,
+            base_vgpr: 0,
+        }];
+        let bindings_2d = vec![
+            BindingDesc {
+                set: 0,
+                binding: 0,
+                kind: BindingKind::SampledImage2d,
+                name: "tex".to_owned(),
+            },
+            BindingDesc {
+                set: 0,
+                binding: 1,
+                kind: BindingKind::Sampler,
+                name: "samp".to_owned(),
+            },
+        ];
+
+        // 1. Fragment IMAGE_SAMPLE (0x20, explicit_lod=false) -> OpImageSampleImplicitLod (87)
+        let mut enc_frag_implicit = Rdna2Encoder::new();
+        enc_frag_implicit.image_sample(12, 0, 0, 4, 0xF);
+        enc_frag_implicit.exp(0, 0xF, false, true, [12, 13, 14, 15]);
+        enc_frag_implicit.s_endpgm();
+        let frag_implicit = compile_rdna2_to_spirv_with_inputs(
+            "frag_implicit_sample",
+            ShaderStage::Fragment,
+            [1, 1, 1],
+            bindings_2d.clone(),
+            &frag_inputs,
+            &enc_frag_implicit.finish(),
+            WaveTarget::Wave32,
+            None,
+        )
+        .expect("fragment IMAGE_SAMPLE compiles cleanly");
+        validate_spirv(&frag_implicit.spirv.words).expect("fragment IMAGE_SAMPLE validates");
+        let insts_imp = iter_spirv_instructions(&frag_implicit.spirv.words);
+        let implicit_samples: Vec<_> = insts_imp
+            .iter()
+            .filter(|(op, _)| *op == OP_IMAGE_SAMPLE_IMPLICIT_LOD)
+            .collect();
+        assert_eq!(implicit_samples.len(), 1);
+        assert_eq!(implicit_samples[0].1.len(), 4);
+        assert!(!insts_imp
+            .iter()
+            .any(|(op, _)| *op == OP_IMAGE_SAMPLE_EXPLICIT_LOD));
+
+        // 2. Fragment bindless IMAGE_SAMPLE (0x20, explicit_lod=false) -> OpImageSampleImplicitLod (87)
+        let bindings_arr = vec![
+            BindingDesc {
+                set: 0,
+                binding: 0,
+                kind: BindingKind::SampledImage2dArray,
+                name: "tex_arr".to_owned(),
+            },
+            BindingDesc {
+                set: 0,
+                binding: 1,
+                kind: BindingKind::Sampler,
+                name: "samp".to_owned(),
+            },
+        ];
+        let mut enc_frag_bindless = Rdna2Encoder::new();
+        enc_frag_bindless.s_mov_b32(0, Rdna2Operand::InlineInt(1));
+        enc_frag_bindless.image_sample(12, 0, 0, 4, 0xF);
+        enc_frag_bindless.exp(0, 0xF, false, true, [12, 13, 14, 15]);
+        enc_frag_bindless.s_endpgm();
+        let frag_bindless = compile_rdna2_to_spirv_with_inputs(
+            "frag_bindless_implicit",
+            ShaderStage::Fragment,
+            [1, 1, 1],
+            bindings_arr,
+            &frag_inputs,
+            &enc_frag_bindless.finish(),
+            WaveTarget::Wave32,
+            None,
+        )
+        .expect("fragment bindless IMAGE_SAMPLE compiles cleanly");
+        validate_spirv(&frag_bindless.spirv.words)
+            .expect("fragment bindless IMAGE_SAMPLE validates");
+        let insts_bindless = iter_spirv_instructions(&frag_bindless.spirv.words);
+        assert!(insts_bindless
+            .iter()
+            .any(|(op, _)| *op == OP_IMAGE_SAMPLE_IMPLICIT_LOD));
+        assert!(!insts_bindless
+            .iter()
+            .any(|(op, _)| *op == OP_IMAGE_SAMPLE_EXPLICIT_LOD));
+
+        // 3. Fragment IMAGE_SAMPLE_L (0x24, explicit_lod=true) -> OpImageSampleExplicitLod (88)
+        let mut enc_frag_explicit = Rdna2Encoder::new();
+        enc_frag_explicit.v_mov_b32(2, Rdna2Operand::InlineFloatBits(1.0f32.to_bits()));
+        enc_frag_explicit.image_sample_l(12, 0, 0, 4, 0xF);
+        enc_frag_explicit.exp(0, 0xF, false, true, [12, 13, 14, 15]);
+        enc_frag_explicit.s_endpgm();
+        let frag_explicit = compile_rdna2_to_spirv_with_inputs(
+            "frag_explicit_sample_l",
+            ShaderStage::Fragment,
+            [1, 1, 1],
+            bindings_2d.clone(),
+            &frag_inputs,
+            &enc_frag_explicit.finish(),
+            WaveTarget::Wave32,
+            None,
+        )
+        .expect("fragment IMAGE_SAMPLE_L compiles cleanly");
+        validate_spirv(&frag_explicit.spirv.words).expect("fragment IMAGE_SAMPLE_L validates");
+        let insts_exp = iter_spirv_instructions(&frag_explicit.spirv.words);
+        let explicit_samples: Vec<_> = insts_exp
+            .iter()
+            .filter(|(op, _)| *op == OP_IMAGE_SAMPLE_EXPLICIT_LOD)
+            .collect();
+        assert_eq!(explicit_samples.len(), 1);
+        assert_eq!(explicit_samples[0].1.len(), 6);
+        assert_eq!(explicit_samples[0].1[4], 0x2);
+        assert!(!insts_exp
+            .iter()
+            .any(|(op, _)| *op == OP_IMAGE_SAMPLE_IMPLICIT_LOD));
+
+        // 4. Fragment IMAGE_SAMPLE_LZ (0x27, lod_zero=true) -> OpImageSampleExplicitLod (88)
+        let mut enc_frag_lz = Rdna2Encoder::new();
+        enc_frag_lz.image_sample_lz(12, 0, 0, 4, 0xF);
+        enc_frag_lz.exp(0, 0xF, false, true, [12, 13, 14, 15]);
+        enc_frag_lz.s_endpgm();
+        let frag_lz = compile_rdna2_to_spirv_with_inputs(
+            "frag_explicit_sample_lz",
+            ShaderStage::Fragment,
+            [1, 1, 1],
+            bindings_2d.clone(),
+            &frag_inputs,
+            &enc_frag_lz.finish(),
+            WaveTarget::Wave32,
+            None,
+        )
+        .expect("fragment IMAGE_SAMPLE_LZ compiles cleanly");
+        validate_spirv(&frag_lz.spirv.words).expect("fragment IMAGE_SAMPLE_LZ validates");
+        let insts_lz = iter_spirv_instructions(&frag_lz.spirv.words);
+        assert!(insts_lz
+            .iter()
+            .any(|(op, _)| *op == OP_IMAGE_SAMPLE_EXPLICIT_LOD));
+        assert!(!insts_lz
+            .iter()
+            .any(|(op, _)| *op == OP_IMAGE_SAMPLE_IMPLICIT_LOD));
+
+        // 5. Compute IMAGE_SAMPLE (0x20, explicit_lod=false) -> OpImageSampleExplicitLod (88) w/ 0.0
+        let mut comp_bindings = bindings_2d;
+        comp_bindings.push(BindingDesc {
+            set: 0,
+            binding: 2,
+            kind: BindingKind::StorageBufferF32 { readonly: false },
+            name: "out_buf".to_owned(),
+        });
+        let mut enc_comp = Rdna2Encoder::new();
+        enc_comp.v_mov_b32(0, Rdna2Operand::InlineFloatBits(0.5f32.to_bits()));
+        enc_comp.v_mov_b32(1, Rdna2Operand::InlineFloatBits(0.5f32.to_bits()));
+        enc_comp.image_sample(12, 0, 0, 4, 0xF);
+        enc_comp.v_mov_b32(16, Rdna2Operand::InlineInt(0));
+        enc_comp.buffer_store_dword(12, 16, 8, 0);
+        enc_comp.s_endpgm();
+        let comp_implicit = compile_rdna2_to_spirv(
+            "comp_implicit_fallback",
+            ShaderStage::Compute,
+            [64, 1, 1],
+            comp_bindings,
+            &enc_comp.finish(),
+            WaveTarget::Wave32,
+            None,
+        )
+        .expect("compute IMAGE_SAMPLE compiles cleanly");
+        validate_spirv(&comp_implicit.spirv.words).expect("compute IMAGE_SAMPLE validates");
+        let insts_comp = iter_spirv_instructions(&comp_implicit.spirv.words);
+        let comp_samples: Vec<_> = insts_comp
+            .iter()
+            .filter(|(op, _)| *op == OP_IMAGE_SAMPLE_EXPLICIT_LOD)
+            .collect();
+        assert_eq!(comp_samples.len(), 1);
+        assert_eq!(comp_samples[0].1[4], 0x2);
+        let lod_id = comp_samples[0].1[5];
+        let zero_f32_const = insts_comp.iter().any(|(op, ops)| {
+            *op == OP_CONSTANT && ops.len() == 3 && ops[1] == lod_id && ops[2] == 0.0f32.to_bits()
+        });
+        assert!(zero_f32_const, "compute fallback LOD must be 0.0f32");
+        assert!(!insts_comp
+            .iter()
+            .any(|(op, _)| *op == OP_IMAGE_SAMPLE_IMPLICIT_LOD));
     }
 }
