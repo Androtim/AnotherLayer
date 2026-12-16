@@ -120,6 +120,8 @@ fn default_trace_path(mode: ProbeMode) -> PathBuf {
         return resolve_soak_30min_out_path(None);
     }
     let rel = match mode {
+        // devlog-check reserves the tracked trace for runs with both backends.
+        ProbeMode::M2Bringup if !cfg!(windows) => "target/m2-live-vulkan-only.json",
         ProbeMode::M2Bringup => "progress/traces/m2-live-gpu-bringup.json",
         ProbeMode::M3Pressure => "progress/traces/m3-live-vram-pressure.json",
         ProbeMode::M4RayQuery => "progress/traces/m4-shader-rayquery-hardware.json",
@@ -187,6 +189,13 @@ fn escape_json(s: &str) -> String {
         }
     }
     out
+}
+
+fn option_path(option: &str, value: Option<&str>) -> Result<PathBuf, String> {
+    value
+        .filter(|path| !path.is_empty() && !path.starts_with("--") && *path != "-h")
+        .map(PathBuf::from)
+        .ok_or_else(|| format!("Missing path for {option}: expected {option} <path>"))
 }
 
 fn main() -> ExitCode {
@@ -367,23 +376,21 @@ fn main() -> ExitCode {
                 }
                 i += 2;
             }
-            "--capture-dir" | "--out" | "--output"
-                if args.get(i + 1).map(String::as_str) == Some("--full-parity") =>
-            {
-                eprintln!("Missing path before --full-parity");
-                return ExitCode::FAILURE;
-            }
-            "--capture-dir" if i + 1 < args.len() => {
-                capture_dir = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--out" | "--output" if i + 1 < args.len() => {
-                custom_out = Some(PathBuf::from(&args[i + 1]));
+            option @ ("--capture-dir" | "--out" | "--output") => {
+                match option_path(option, args.get(i + 1).map(String::as_str)) {
+                    Ok(path) if option == "--capture-dir" => capture_dir = Some(path),
+                    Ok(path) => custom_out = Some(path),
+                    Err(err) => {
+                        eprintln!("{err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
                 i += 2;
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: al-gpu-probe [--full-parity | --m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m4-valu-parity | --m4-pkrtz-parity | --m5-soak | --m5-30min-soak | --m5-render-graph | --m5-pso-matrix | --m5-pm4-live | --m6-mrt-deferred | --m6-async-endurance | --m6-async-shader-pool | --m6-hdr-drs | --m6-wave-ballot | --m6-csm-indirect | --m6-gpu-cull-hiz | --m6-tiled-ssao | --m6-skinning-particles | --m6-taa-ibl | --m7-volumetric-ssr | --m7-rt-hybrid | --m7-shader-isa | --m7-meshlet-lod | --m7-full-stack | --m8-perf-matrix | --m8-upscaler | --m8-swapchain-present | --wsi-probe] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]\nM2 defaults to full parity on Windows and Vulkan-only elsewhere. --full-parity requires both backends on the same hardware."
+                    "Usage: al-gpu-probe [--full-parity | --m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m4-valu-parity | --m4-pkrtz-parity | --m5-soak | --m5-30min-soak | --m5-render-graph | --m5-pso-matrix | --m5-pm4-live | --m6-mrt-deferred | --m6-async-endurance | --m6-async-shader-pool | --m6-hdr-drs | --m6-wave-ballot | --m6-csm-indirect | --m6-gpu-cull-hiz | --m6-tiled-ssao | --m6-skinning-particles | --m6-taa-ibl | --m7-volumetric-ssr | --m7-rt-hybrid | --m7-shader-isa | --m7-meshlet-lod | --m7-full-stack | --m8-perf-matrix | --m8-upscaler | --m8-swapchain-present | --wsi-probe] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]\nM2 defaults to full parity on Windows and Vulkan-only elsewhere. --full-parity requires both backends on the same hardware.\nDefault M2 trace: {}",
+                    default_trace_path(ProbeMode::M2Bringup).display()
                 );
                 return ExitCode::SUCCESS;
             }
@@ -499,6 +506,10 @@ fn main() -> ExitCode {
 }
 
 type ProbeResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+fn scene_error(label: &'static str) -> impl FnOnce(al_core::AlError) -> String {
+    move |err| format!("{label}: {err}")
+}
 
 fn run_m2(out_path: PathBuf) -> ProbeResult<()> {
     let recorder = FlightRecorder::new(ProvenanceMetadata::new(
@@ -644,7 +655,9 @@ fn run_m2(out_path: PathBuf) -> ProbeResult<()> {
     }
 
     alloc.begin_frame();
-    let vk_clear = vk_dev.execute_oracle_clear_color(&mut alloc, Some(&recorder))?;
+    let vk_clear = vk_dev
+        .execute_oracle_clear_color(&mut alloc, Some(&recorder))
+        .map_err(scene_error("Vulkan oracle_clear_color"))?;
     parity::check_clear("Vulkan", &vk_clear, &ref_clear)?;
     println!(
         "[vulkan] PASS oracle_clear_color PIXEL-EXACT match fnv1a={} sha256={}",
@@ -652,9 +665,13 @@ fn run_m2(out_path: PathBuf) -> ProbeResult<()> {
     );
 
     alloc.begin_frame();
-    let vk_tri = vk_dev.execute_oracle_gradient_triangle(&mut alloc, Some(&recorder))?;
+    let vk_tri = vk_dev
+        .execute_oracle_gradient_triangle(&mut alloc, Some(&recorder))
+        .map_err(scene_error("Vulkan oracle_gradient_triangle"))?;
     alloc.begin_frame();
-    let vk_quad = vk_dev.execute_oracle_textured_quad(&mut alloc, Some(&recorder))?;
+    let vk_quad = vk_dev
+        .execute_oracle_textured_quad(&mut alloc, Some(&recorder))
+        .map_err(scene_error("Vulkan oracle_textured_quad"))?;
     let vk = [vk_tri, vk_quad];
     let (dx, dx_json) = if let Some(device) = d3d {
         let (draws, json) = run_m2_d3d(device, &ref_clear, &recorder, &mut alloc, &mut ctrl)?;
@@ -900,7 +917,9 @@ fn run_m2_d3d(
     );
 
     alloc.begin_frame();
-    let d3d_clear = d3d_dev.execute_oracle_clear_color(alloc, Some(recorder))?;
+    let d3d_clear = d3d_dev
+        .execute_oracle_clear_color(alloc, Some(recorder))
+        .map_err(scene_error("D3D12 oracle_clear_color"))?;
     parity::check_clear("D3D12", &d3d_clear, ref_clear)?;
     println!(
         "[d3d12] PASS oracle_clear_color PIXEL-EXACT match fnv1a={} sha256={}",
@@ -908,9 +927,13 @@ fn run_m2_d3d(
     );
 
     alloc.begin_frame();
-    let tri = d3d_dev.execute_oracle_gradient_triangle(alloc, Some(recorder))?;
+    let tri = d3d_dev
+        .execute_oracle_gradient_triangle(alloc, Some(recorder))
+        .map_err(scene_error("D3D12 oracle_gradient_triangle"))?;
     alloc.begin_frame();
-    let quad = d3d_dev.execute_oracle_textured_quad(alloc, Some(recorder))?;
+    let quad = d3d_dev
+        .execute_oracle_textured_quad(alloc, Some(recorder))
+        .map_err(scene_error("D3D12 oracle_textured_quad"))?;
     let d3d_info = d3d_dev.adapter_info();
     let mut full_json = String::from("{\n      \"luid_valid\": true,\n");
     let _ = writeln!(
@@ -14173,6 +14196,55 @@ fn run_m8_swapchain_present_probe(out_path: PathBuf, capture_dir: Option<PathBuf
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_full_m2_runs_default_to_the_tracked_trace() {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let root = manifest.parent().unwrap().parent().unwrap();
+        let m2 = if cfg!(windows) {
+            "progress/traces/m2-live-gpu-bringup.json"
+        } else {
+            "target/m2-live-vulkan-only.json"
+        };
+        assert_eq!(default_trace_path(ProbeMode::M2Bringup), root.join(m2));
+        assert_eq!(
+            default_trace_path(ProbeMode::M6HdrDrs),
+            root.join("progress/traces/m6-hdr-drs-hardware.json")
+        );
+    }
+
+    #[test]
+    fn path_options_require_a_value_and_leave_flags_unconsumed() {
+        for option in ["--out", "--output", "--capture-dir"] {
+            for value in [
+                None,
+                Some(""),
+                Some("--full-parity"),
+                Some("--out"),
+                Some("-h"),
+            ] {
+                let err = option_path(option, value).unwrap_err();
+                assert!(err.contains(&format!("{option} <path>")));
+            }
+            let path = "./--my trace.json";
+            assert_eq!(
+                option_path(option, Some(path)).unwrap(),
+                PathBuf::from(path)
+            );
+        }
+    }
+
+    #[test]
+    fn scene_failures_keep_the_backend_scene_and_original_diagnostic() {
+        for label in [
+            "D3D12 oracle_textured_quad",
+            "Vulkan oracle_gradient_triangle",
+        ] {
+            let err = al_core::AlError::invalid_input("readback", "missing pixels");
+            let expected = format!("{label}: {err}");
+            assert_eq!(scene_error(label)(err), expected);
+        }
+    }
 
     const MIB: u64 = 1024 * 1024;
 
