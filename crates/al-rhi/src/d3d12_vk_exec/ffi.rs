@@ -39,7 +39,8 @@ pub(super) const VK_QUERY_RESULT_WAIT_BIT: u32 = 0x0000_0002;
 pub(super) const VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT: VkFlags = 0x0000_0002;
 pub(super) const VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT: VkFlags = 0x0000_0002;
 pub(super) const VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT: VkFlags = 0x0000_0001;
-pub(super) const VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT: VkFlags = 0x0000_0008;
+// Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkDescriptorBindingFlagBits.html
+pub(super) const VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT: VkFlags = 0x0000_0004;
 pub(super) const BINDLESS_DESCRIPTOR_ARRAY_CAPACITY: u32 = 128;
 
 pub(super) const VK_DESCRIPTOR_TYPE_SAMPLER: u32 = 0;
