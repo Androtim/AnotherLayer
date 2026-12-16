@@ -1420,6 +1420,24 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
         );
     }
 
+    if let Some(val) = load_json(
+        root,
+        "progress/traces/m8-external-pe64-exec-hardware.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_live_hardware_trace(
+            &val,
+            "progress/traces/m8-external-pe64-exec-hardware.json",
+            &mut violations,
+        );
+        validate_m8_external_pe64_exec_trace(
+            &val,
+            "progress/traces/m8-external-pe64-exec-hardware.json",
+            &mut violations,
+        );
+    }
+
     if violations.is_empty() {
         Ok(checked)
     } else {
@@ -3370,6 +3388,63 @@ fn validate_m8_full_com_dxbc_trace(val: &JsonVal, path: &str, violations: &mut V
                 path: path.to_owned(),
                 rule: "devlog-schema",
                 detail: format!("M8 Full COM + DXBC requires `{key} >= {min_val}`"),
+            });
+        }
+    }
+}
+
+fn validate_m8_external_pe64_exec_trace(
+    val: &JsonVal,
+    path: &str,
+    violations: &mut Vec<Violation>,
+) {
+    let Some(obj) = val.as_obj() else {
+        return;
+    };
+    let Some(ext) = obj.get("m8_external_pe64_exec").and_then(JsonVal::as_obj) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M8 External PE64 Exec trace missing `m8_external_pe64_exec` object".to_owned(),
+        });
+        return;
+    };
+    if !matches!(ext.get("native_executed"), Some(JsonVal::Bool)) {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M8 External PE64 Exec requires `native_executed` boolean".to_owned(),
+        });
+    }
+    if !matches!(ext.get("binary_name"), Some(JsonVal::Str(s)) if s == "LayerBench.exe") {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M8 External PE64 Exec requires `binary_name == \"LayerBench.exe\"`".to_owned(),
+        });
+    }
+    for key in ["unresolved_imports", "wx_violations", "rows_lost"] {
+        if !matches!(ext.get(key), Some(JsonVal::Num(n)) if *n == 0.0) {
+            violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M8 External PE64 Exec requires `{key} == 0`"),
+            });
+        }
+    }
+    for (key, min_val) in [
+        ("section_count", 9.0),
+        ("total_imports", 200.0),
+        ("relocs_applied", 1000.0),
+        ("seh_unwind_entries", 1000.0),
+        ("hle_calls_recorded", 100.0),
+        ("host_forwarded_calls_recorded", 10000.0),
+    ] {
+        if !matches!(ext.get(key), Some(JsonVal::Num(n)) if *n >= min_val) {
+            violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M8 External PE64 Exec requires `{key} >= {min_val}`"),
             });
         }
     }

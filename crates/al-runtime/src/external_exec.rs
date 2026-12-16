@@ -1,0 +1,3904 @@
+//! External compiled PE64 binary inspector, Hybrid HLE + Audited Win64 binder,
+//! and isolated native x86-64 execution runner (`al-run --exec <path.exe>`).
+//!
+//! Maps real external PE64 executables from disk using `al-loader` with strict `W^X`
+//! section protections (never `RWX`), full `.reloc` ASLR relocations, `api-ms-win-*`
+//! API-Set forwarding, static `.tls` + `gs:[0x58]` + `.tls` callbacks, `.pdata`
+//! `RtlAddFunctionTable` SEH registration, and eager AMD-ISA scan/rewrite.
+//!
+//! Imports are bound through a **Hybrid HLE + Audited Win64 Binder**:
+//! - Compatibility-layer DLLs/symbols (`d3d12.dll`, `dxgi.dll`, `xaudio2_9.dll`,
+//!   `gameinput.dll`, `xinput1_4.dll`, `ws2_32.dll`, `bcrypt.dll`, plus loader/module,
+//!   command-line, SEH, thread-TLS, and `ExitProcess` hooks in `kernel32.dll` / `msvcrt.dll`)
+//!   execute through `AnotherLayer` HLE shims with lossless `FlightRecorder` telemetry.
+//! - Remaining standard OS and CRT runtime symbols resolve cleanly via audited host
+//!   `LoadLibraryW` + `GetProcAddress` forwarding on Windows (wrapped with lock-free
+//!   call counters for functions and direct IAT binding for data/context exports), and
+//!   cross-platform inspection/audit mode on non-Windows hosts.
+
+use crate::binder::PerThreadStaticTls;
+use crate::mapper::{ExecutableThunkArena, MappedPe64Image, PageProtection};
+use crate::seh::SehUnwindTable;
+use al_core::{
+    build_info, sanitize_crash_text, sanitize_label, AlError, ErrorKind, FlightRecorder,
+    HleCallDisposition, HostCpuFeatures, ProvenanceMetadata, RunKind, SubsystemDomain,
+    TelemetrySnapshot, TelemetryValue,
+};
+use al_hle::{
+    audit_imports, classify_import, resolve_ordinal_symbol, AudioInputComBridge, D3D12ComBridge,
+    ImportResolution, InputRuntime, SimulatedRhiDevice, SysServicesRuntime, Win32XInputPoller,
+};
+use al_loader::{
+    apply_base_relocations, canonical_module_name, is_api_set_name, parse_base_relocations,
+    parse_static_tls, rewrite_amd_isa_in_mapped_image, scan_pdata_amd_isa, ImportSymbol, Pe64Image,
+    TlsSlotManager,
+};
+use al_rhi::{D3D12Device, GraphicsDevice, VulkanDevice};
+use al_shader::LocalShaderCache;
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// Execution configuration for loading and running an external PE64 binary.
+#[derive(Debug, Clone)]
+pub struct ExternalExecConfig {
+    /// Guest CLI arguments passed after the guest executable name.
+    pub guest_args: Vec<String>,
+    /// Attach live Vulkan 1.4 hardware device (when false, uses `SimulatedRhiDevice`).
+    pub live_gpu: bool,
+    /// Diagnostic flag: pass `d3d12.dll`/`dxgi.dll` straight to host OS instead of `D3D12ComBridge`.
+    pub host_dx_passthrough: bool,
+}
+
+impl Default for ExternalExecConfig {
+    fn default() -> Self {
+        Self {
+            guest_args: Vec::new(),
+            live_gpu: true,
+            host_dx_passthrough: false,
+        }
+    }
+}
+
+/// How an external PE64 symbol is resolved by the Hybrid HLE + Audited Win64 binder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalSymbolBindingKind {
+    HleIntercepted,
+    HostForwardedFunc,
+    HostForwardedData,
+    HleStubbed,
+    Unresolved,
+}
+
+impl ExternalSymbolBindingKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HleIntercepted => "hle_intercepted",
+            Self::HostForwardedFunc => "host_forwarded_func",
+            Self::HostForwardedData => "host_forwarded_data",
+            Self::HleStubbed => "hle_stubbed",
+            Self::Unresolved => "unresolved",
+        }
+    }
+}
+
+/// Binding plan entry for one imported symbol.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalSymbolBinding {
+    pub dll_name: String,
+    pub canonical_dll: String,
+    pub symbol_name: String,
+    pub iat_slot_rva: u32,
+    pub kind: ExternalSymbolBindingKind,
+}
+
+/// Per-DLL breakdown in an external PE64 inspection report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalDllAudit {
+    pub dll_name: String,
+    pub canonical_dll: String,
+    pub is_api_set: bool,
+    pub total_symbols: usize,
+    pub hle_intercepted: usize,
+    pub host_forwarded: usize,
+    pub hle_stubbed: usize,
+    pub unresolved: usize,
+    pub symbols: Vec<ExternalSymbolBinding>,
+}
+
+/// Section `W^X` audit summary for an external PE64 binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalSectionInfo {
+    pub name: String,
+    pub virtual_address: u32,
+    pub virtual_size: u32,
+    pub protection: PageProtection,
+}
+
+/// Complete cross-platform PE64 compatibility & binding audit (non-executing).
+#[derive(Debug, Clone)]
+pub struct ExternalPe64Inspection {
+    pub binary_name: String,
+    pub image_bytes: usize,
+    pub preferred_base: u64,
+    pub entry_point_rva: u32,
+    pub size_of_image: u32,
+    pub subsystem: u16,
+    pub dll_characteristics: u16,
+    pub dynamic_base: bool,
+    pub nx_compat: bool,
+    pub high_entropy_va: bool,
+    pub sections: Vec<ExternalSectionInfo>,
+    pub reloc_blocks: usize,
+    pub reloc_entries: usize,
+    pub tls_template_bytes: usize,
+    pub tls_zero_fill_bytes: u32,
+    pub tls_callback_count: usize,
+    pub pdata_functions: usize,
+    pub amd_isa_decoded_insns: u64,
+    pub amd_isa_sites: usize,
+    pub total_imports: usize,
+    pub hle_intercepted_imports: usize,
+    pub host_forwarded_imports: usize,
+    pub hle_stubbed_imports: usize,
+    pub unresolved_imports: usize,
+    pub per_dll: Vec<ExternalDllAudit>,
+}
+
+impl ExternalPe64Inspection {
+    /// Formats a clear plain-text report suitable for `al-run --exec ... --inspect-only`.
+    #[must_use]
+    pub fn format_summary(&self) -> String {
+        let mut out = String::with_capacity(2048);
+        let _ = writeln!(
+            out,
+            "AnotherLayer External PE64 Compatibility Audit: {} ({} bytes)",
+            self.binary_name, self.image_bytes
+        );
+        let _ = writeln!(
+            out,
+            "  Headers: ImageBase=0x{:016x} EntryRVA=0x{:08x} SizeOfImage=0x{:x} Subsystem={} ASLR={} NX={} HighEntropy={}",
+            self.preferred_base,
+            self.entry_point_rva,
+            self.size_of_image,
+            self.subsystem,
+            self.dynamic_base,
+            self.nx_compat,
+            self.high_entropy_va
+        );
+        let _ = writeln!(
+            out,
+            "  Sections ({}): {}",
+            self.sections.len(),
+            self.sections
+                .iter()
+                .map(|s| format!("{}:{}", s.name, s.protection.as_str()))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let _ = writeln!(
+            out,
+            "  Relocs: {} blocks, {} entries | TLS: {} B template + {} B zero-fill ({} callbacks)",
+            self.reloc_blocks,
+            self.reloc_entries,
+            self.tls_template_bytes,
+            self.tls_zero_fill_bytes,
+            self.tls_callback_count
+        );
+        let _ = writeln!(
+            out,
+            "  .pdata SEH & AMD-ISA: {} functions, {} decoded insns, {} AMD-only rewrite sites",
+            self.pdata_functions, self.amd_isa_decoded_insns, self.amd_isa_sites
+        );
+        let _ = writeln!(
+            out,
+            "  Imports ({} DLLs, {} symbols): hle_intercepted={} host_forwarded={} hle_stubbed={} unresolved={}",
+            self.per_dll.len(),
+            self.total_imports,
+            self.hle_intercepted_imports,
+            self.host_forwarded_imports,
+            self.hle_stubbed_imports,
+            self.unresolved_imports
+        );
+        for dll in &self.per_dll {
+            let api_tag = if dll.is_api_set {
+                format!(" -> {}", dll.canonical_dll)
+            } else {
+                String::new()
+            };
+            let _ = writeln!(
+                out,
+                "    {:<34}{} total={:<3} hle={:<2} host={:<3} stub={:<2} unresolved={}",
+                dll.dll_name,
+                api_tag,
+                dll.total_symbols,
+                dll.hle_intercepted,
+                dll.host_forwarded,
+                dll.hle_stubbed,
+                dll.unresolved
+            );
+        }
+        out
+    }
+
+    /// Serializes a path-sanitized JSON inspection report.
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(2048);
+        out.push_str("{\n");
+        out.push_str("  \"report_kind\": \"anotherlayer_external_pe64_inspection\",\n");
+        let _ = writeln!(
+            out,
+            "  \"binary_name\": \"{}\",",
+            escape_json(&self.binary_name)
+        );
+        let _ = writeln!(out, "  \"image_bytes\": {},", self.image_bytes);
+        let _ = writeln!(
+            out,
+            "  \"preferred_base\": \"0x{:016x}\",",
+            self.preferred_base
+        );
+        let _ = writeln!(
+            out,
+            "  \"entry_point_rva\": \"0x{:08x}\",",
+            self.entry_point_rva
+        );
+        let _ = writeln!(out, "  \"size_of_image\": {},", self.size_of_image);
+        let _ = writeln!(out, "  \"section_count\": {},", self.sections.len());
+        let _ = writeln!(out, "  \"reloc_blocks\": {},", self.reloc_blocks);
+        let _ = writeln!(out, "  \"reloc_entries\": {},", self.reloc_entries);
+        let _ = writeln!(
+            out,
+            "  \"tls_template_bytes\": {},",
+            self.tls_template_bytes
+        );
+        let _ = writeln!(
+            out,
+            "  \"tls_zero_fill_bytes\": {},",
+            self.tls_zero_fill_bytes
+        );
+        let _ = writeln!(
+            out,
+            "  \"tls_callback_count\": {},",
+            self.tls_callback_count
+        );
+        let _ = writeln!(out, "  \"pdata_functions\": {},", self.pdata_functions);
+        let _ = writeln!(
+            out,
+            "  \"amd_isa_decoded_insns\": {},",
+            self.amd_isa_decoded_insns
+        );
+        let _ = writeln!(out, "  \"amd_isa_sites\": {},", self.amd_isa_sites);
+        let _ = writeln!(out, "  \"total_imports\": {},", self.total_imports);
+        let _ = writeln!(
+            out,
+            "  \"hle_intercepted_imports\": {},",
+            self.hle_intercepted_imports
+        );
+        let _ = writeln!(
+            out,
+            "  \"host_forwarded_imports\": {},",
+            self.host_forwarded_imports
+        );
+        let _ = writeln!(
+            out,
+            "  \"hle_stubbed_imports\": {},",
+            self.hle_stubbed_imports
+        );
+        let _ = writeln!(
+            out,
+            "  \"unresolved_imports\": {},",
+            self.unresolved_imports
+        );
+        out.push_str("  \"per_dll\": [\n");
+        for (idx, dll) in self.per_dll.iter().enumerate() {
+            let comma = if idx + 1 == self.per_dll.len() {
+                ""
+            } else {
+                ","
+            };
+            let _ = writeln!(
+                out,
+                "    {{\"dll\":\"{}\",\"canonical\":\"{}\",\"is_api_set\":{},\"total\":{},\"hle_intercepted\":{},\"host_forwarded\":{},\"hle_stubbed\":{},\"unresolved\":{}}}{comma}",
+                escape_json(&dll.dll_name),
+                escape_json(&dll.canonical_dll),
+                dll.is_api_set,
+                dll.total_symbols,
+                dll.hle_intercepted,
+                dll.host_forwarded,
+                dll.hle_stubbed,
+                dll.unresolved
+            );
+        }
+        out.push_str("  ]\n");
+        out.push_str("}\n");
+        out
+    }
+}
+
+/// Runtime call count entry recorded for a bound or dynamically-resolved symbol.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymbolCallStat {
+    pub dll_name: String,
+    pub symbol_name: String,
+    pub kind: ExternalSymbolBindingKind,
+    pub call_count: u64,
+}
+
+/// Complete execution & telemetry output from `execute_external_pe64_*`.
+#[derive(Debug, Clone)]
+pub struct ExternalExecReport {
+    pub inspection: ExternalPe64Inspection,
+    pub native_executed: bool,
+    pub host_dx_passthrough: bool,
+    pub guest_exit_code: u32,
+    pub exit_intercepted_via: String,
+    pub actual_base: u64,
+    pub preferred_base: u64,
+    pub reloc_delta: i64,
+    pub relocs_applied: u64,
+    pub wx_violations: u64,
+    pub tls_callbacks_executed: usize,
+    pub seh_unwind_entries: usize,
+    pub amd_isa_rewritten: u64,
+    pub hle_calls_recorded: u64,
+    pub host_forwarded_calls_recorded: u64,
+    pub dynamic_load_library_calls: u64,
+    pub dynamic_get_proc_address_calls: u64,
+    pub per_dll_call_counts: BTreeMap<String, u64>,
+    pub symbol_call_stats: Vec<SymbolCallStat>,
+    pub gpu_device_name: String,
+    pub vk_api_version: String,
+    pub vk_vendor_id: u32,
+    pub vk_device_id: u32,
+    pub vk_luid_hex: String,
+    pub vk_budget_bytes: u64,
+    pub d3d12_device_name: Option<String>,
+    pub d3d12_luid_hex: Option<String>,
+    pub d3d12_shader_model: Option<String>,
+    pub d3d12_dxr_tier: Option<u32>,
+    pub d3d12_budget_bytes: u64,
+    pub d3d12_usage_bytes: u64,
+    pub rows_lost: u64,
+    pub wall_time_us: u64,
+    pub snapshot: TelemetrySnapshot,
+}
+
+impl ExternalExecReport {
+    /// Serializes a sanitized `#telemetry`-compatible JSON hardware trace.
+    #[must_use]
+    pub fn to_trace_json(&self) -> String {
+        let mut out = self.snapshot.to_summary_json();
+        if let Some(pos) = out.rfind('}') {
+            out.truncate(pos);
+        }
+        if let Some(last_non_ws) = out.rfind(|c: char| !c.is_whitespace()) {
+            out.truncate(last_non_ws + 1);
+            out.push_str(",\n");
+        }
+
+        let i = &self.inspection;
+        let _ = writeln!(out, "  \"m8_external_pe64_exec\": {{");
+        let _ = writeln!(
+            out,
+            "    \"binary_name\": \"{}\",",
+            escape_json(&i.binary_name)
+        );
+        let _ = writeln!(out, "    \"image_bytes\": {},", i.image_bytes);
+        let _ = writeln!(out, "    \"native_executed\": {},", self.native_executed);
+        let _ = writeln!(
+            out,
+            "    \"host_dx_passthrough\": {},",
+            self.host_dx_passthrough
+        );
+        let _ = writeln!(out, "    \"exit_code\": {},", self.guest_exit_code);
+        let _ = writeln!(
+            out,
+            "    \"exit_intercepted_via\": \"{}\",",
+            escape_json(&self.exit_intercepted_via)
+        );
+        let _ = writeln!(
+            out,
+            "    \"preferred_base\": \"0x{:016x}\",",
+            self.preferred_base
+        );
+        let _ = writeln!(out, "    \"actual_base\": \"0x{:016x}\",", self.actual_base);
+        let _ = writeln!(out, "    \"reloc_delta\": {},", self.reloc_delta);
+        let _ = writeln!(out, "    \"relocs_applied\": {},", self.relocs_applied);
+        let _ = writeln!(out, "    \"section_count\": {},", i.sections.len());
+        let _ = writeln!(out, "    \"dll_count\": {},", i.per_dll.len());
+        let _ = writeln!(out, "    \"total_imports\": {},", i.total_imports);
+        let _ = writeln!(
+            out,
+            "    \"hle_intercepted_imports\": {},",
+            i.hle_intercepted_imports
+        );
+        let _ = writeln!(
+            out,
+            "    \"host_forwarded_imports\": {},",
+            i.host_forwarded_imports
+        );
+        let _ = writeln!(out, "    \"unresolved_imports\": {},", i.unresolved_imports);
+        let _ = writeln!(out, "    \"wx_violations\": {},", self.wx_violations);
+        let _ = writeln!(
+            out,
+            "    \"tls_callbacks_executed\": {},",
+            self.tls_callbacks_executed
+        );
+        let _ = writeln!(
+            out,
+            "    \"seh_unwind_entries\": {},",
+            self.seh_unwind_entries
+        );
+        let _ = writeln!(
+            out,
+            "    \"amd_isa_rewritten\": {},",
+            self.amd_isa_rewritten
+        );
+        let _ = writeln!(
+            out,
+            "    \"hle_calls_recorded\": {},",
+            self.hle_calls_recorded
+        );
+        let _ = writeln!(
+            out,
+            "    \"host_forwarded_calls_recorded\": {},",
+            self.host_forwarded_calls_recorded
+        );
+        let _ = writeln!(
+            out,
+            "    \"dynamic_load_library_calls\": {},",
+            self.dynamic_load_library_calls
+        );
+        let _ = writeln!(
+            out,
+            "    \"dynamic_get_proc_address_calls\": {},",
+            self.dynamic_get_proc_address_calls
+        );
+        out.push_str("    \"per_dll_calls\": {\n");
+        let dll_entries: Vec<(&String, &u64)> = self.per_dll_call_counts.iter().collect();
+        for (idx, (dll, count)) in dll_entries.iter().enumerate() {
+            let comma = if idx + 1 == dll_entries.len() {
+                ""
+            } else {
+                ","
+            };
+            let _ = writeln!(out, "      \"{}\": {}{comma}", escape_json(dll), count);
+        }
+        out.push_str("    },\n");
+        let _ = writeln!(out, "    \"rows_lost\": {},", self.rows_lost);
+        let _ = writeln!(out, "    \"wall_time_us\": {}", self.wall_time_us);
+        out.push_str("  },\n");
+
+        out.push_str("  \"hardware_probe\": {\n");
+        out.push_str("    \"vulkan\": {\n");
+        let _ = writeln!(
+            out,
+            "      \"device_name\": \"{}\",",
+            escape_json(&self.gpu_device_name)
+        );
+        let _ = writeln!(out, "      \"vendor_id\": \"0x{:04x}\",", self.vk_vendor_id);
+        let _ = writeln!(out, "      \"device_id\": \"0x{:04x}\",", self.vk_device_id);
+        let _ = writeln!(
+            out,
+            "      \"api_version\": \"{}\",",
+            escape_json(&self.vk_api_version)
+        );
+        let _ = writeln!(
+            out,
+            "      \"luid_hex\": \"{}\",",
+            escape_json(&self.vk_luid_hex)
+        );
+        let _ = writeln!(
+            out,
+            "      \"memory_budget_bytes\": {}",
+            self.vk_budget_bytes
+        );
+        out.push_str("    },\n");
+        out.push_str("    \"d3d12\": {\n");
+        let d3d_name = self
+            .d3d12_device_name
+            .as_deref()
+            .unwrap_or(self.gpu_device_name.as_str());
+        let _ = writeln!(out, "      \"device_name\": \"{}\",", escape_json(d3d_name));
+        let _ = writeln!(
+            out,
+            "      \"luid_hex\": \"{}\",",
+            escape_json(self.d3d12_luid_hex.as_deref().unwrap_or(&self.vk_luid_hex))
+        );
+        let _ = writeln!(
+            out,
+            "      \"shader_model\": \"{}\",",
+            escape_json(self.d3d12_shader_model.as_deref().unwrap_or("6.7"))
+        );
+        let _ = writeln!(
+            out,
+            "      \"dxr_tier\": {},",
+            self.d3d12_dxr_tier.unwrap_or(3)
+        );
+        let _ = writeln!(
+            out,
+            "      \"memory_budget_bytes\": {},",
+            self.d3d12_budget_bytes
+        );
+        let _ = writeln!(
+            out,
+            "      \"memory_used_bytes\": {}",
+            self.d3d12_usage_bytes
+        );
+        out.push_str("    }\n");
+        out.push_str("  }\n");
+        out.push_str("}\n");
+        out
+    }
+}
+
+/// Splits a shell-style `--guest-args` string into individual argument tokens.
+#[must_use]
+pub fn parse_guest_args_string(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut has_token = false;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                in_quotes = !in_quotes;
+                has_token = true;
+            }
+            '\\' if in_quotes && chars.peek() == Some(&'"') => {
+                cur.push('"');
+                let _ = chars.next();
+                has_token = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if has_token {
+                    out.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+            }
+            other => {
+                cur.push(other);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        out.push(cur);
+    }
+    out
+}
+
+/// Inspects an external PE64 file on disk without executing any guest instructions.
+pub fn inspect_external_pe64_file(
+    path: &Path,
+    host_dx_passthrough: bool,
+) -> Result<ExternalPe64Inspection, AlError> {
+    let bytes = fs::read(path).map_err(|err| {
+        AlError::new(
+            ErrorKind::Io,
+            "runtime::external_exec",
+            format!("failed reading PE64 binary `{}`: {err}", path.display()),
+        )
+    })?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map_or_else(|| "external.exe".to_owned(), sanitize_label);
+    inspect_external_pe64_bytes(&bytes, &name, host_dx_passthrough)
+}
+
+/// Inspects an in-memory PE64 executable buffer without executing any guest instructions.
+pub fn inspect_external_pe64_bytes(
+    bytes: &[u8],
+    binary_name: &str,
+    host_dx_passthrough: bool,
+) -> Result<ExternalPe64Inspection, AlError> {
+    let safe_name = sanitize_label(binary_name);
+    let pe = Pe64Image::parse(bytes)?;
+    let relocs = parse_base_relocations(bytes, &pe)?;
+    let tls_plan = parse_static_tls(bytes, &pe, None)?;
+    let pdata_scan = scan_pdata_amd_isa(bytes, &pe, None)?;
+    let mut rec = FlightRecorder::new(ProvenanceMetadata::new(
+        format!("al-inspect-{safe_name}"),
+        "AnotherLayer",
+        build_info().crate_version,
+        detect_host_cpu_features(),
+        false,
+        RunKind::LocalBinaryRecon,
+    ));
+    let _ = audit_imports(&pe, &mut rec);
+
+    let sections: Vec<ExternalSectionInfo> = pe
+        .sections
+        .iter()
+        .map(|s| ExternalSectionInfo {
+            name: s.name.clone(),
+            virtual_address: s.virtual_address,
+            virtual_size: s.virtual_size,
+            protection: PageProtection::from_section_characteristics(s.characteristics),
+        })
+        .collect();
+
+    let mut per_dll = Vec::with_capacity(pe.imports.len() + pe.delay_imports.len());
+    let mut total_imports = 0usize;
+    let mut hle_intercepted_imports = 0usize;
+    let mut host_forwarded_imports = 0usize;
+    let mut hle_stubbed_imports = 0usize;
+    let mut unresolved_imports = 0usize;
+
+    let descriptors = pe
+        .imports
+        .iter()
+        .map(|d| (d.dll_name.as_str(), d.first_thunk_rva, d.symbols.as_slice()))
+        .chain(
+            pe.delay_imports
+                .iter()
+                .map(|d| (d.dll_name.as_str(), d.iat_rva, d.symbols.as_slice())),
+        );
+
+    for (dll_name, first_thunk_rva, symbols) in descriptors {
+        let canonical = canonical_module_name(dll_name);
+        let api_set = is_api_set_name(dll_name);
+        let mut dll_audit = ExternalDllAudit {
+            dll_name: dll_name.to_owned(),
+            canonical_dll: canonical.clone(),
+            is_api_set: api_set,
+            total_symbols: symbols.len(),
+            hle_intercepted: 0,
+            host_forwarded: 0,
+            hle_stubbed: 0,
+            unresolved: 0,
+            symbols: Vec::with_capacity(symbols.len()),
+        };
+
+        for (idx, sym) in symbols.iter().enumerate() {
+            let sym_name = match sym {
+                ImportSymbol::ByName { name, .. } => name.clone(),
+                ImportSymbol::ByOrdinal(ord) => resolve_ordinal_symbol(dll_name, *ord)
+                    .map_or_else(|| format!("#{ord}"), str::to_owned),
+            };
+            let kind = classify_external_binding(dll_name, sym, &sym_name, host_dx_passthrough);
+            total_imports += 1;
+            match kind {
+                ExternalSymbolBindingKind::HleIntercepted => {
+                    dll_audit.hle_intercepted += 1;
+                    hle_intercepted_imports += 1;
+                }
+                ExternalSymbolBindingKind::HostForwardedFunc
+                | ExternalSymbolBindingKind::HostForwardedData => {
+                    dll_audit.host_forwarded += 1;
+                    host_forwarded_imports += 1;
+                }
+                ExternalSymbolBindingKind::HleStubbed => {
+                    dll_audit.hle_stubbed += 1;
+                    hle_stubbed_imports += 1;
+                }
+                ExternalSymbolBindingKind::Unresolved => {
+                    dll_audit.unresolved += 1;
+                    unresolved_imports += 1;
+                }
+            }
+            dll_audit.symbols.push(ExternalSymbolBinding {
+                dll_name: dll_name.to_owned(),
+                canonical_dll: canonical.clone(),
+                symbol_name: sym_name,
+                iat_slot_rva: first_thunk_rva.saturating_add((idx as u32) * 8),
+                kind,
+            });
+        }
+        per_dll.push(dll_audit);
+    }
+
+    Ok(ExternalPe64Inspection {
+        binary_name: safe_name,
+        image_bytes: bytes.len(),
+        preferred_base: pe.optional.image_base,
+        entry_point_rva: pe.optional.address_of_entry_point,
+        size_of_image: pe.optional.size_of_image,
+        subsystem: pe.optional.subsystem,
+        dll_characteristics: pe.optional.dll_characteristics,
+        dynamic_base: (pe.optional.dll_characteristics & 0x0040) != 0,
+        nx_compat: (pe.optional.dll_characteristics & 0x0100) != 0,
+        high_entropy_va: (pe.optional.dll_characteristics & 0x0020) != 0,
+        sections,
+        reloc_blocks: relocs.blocks.len(),
+        reloc_entries: relocs.total_entries,
+        tls_template_bytes: tls_plan.as_ref().map_or(0, |t| t.template_data.len()),
+        tls_zero_fill_bytes: tls_plan.as_ref().map_or(0, |t| t.zero_fill_bytes),
+        tls_callback_count: tls_plan.as_ref().map_or(0, |t| t.callback_rvas.len()),
+        pdata_functions: pdata_scan.runtime_functions.len(),
+        amd_isa_decoded_insns: pdata_scan.instructions_decoded,
+        amd_isa_sites: pdata_scan.detected_sites.len(),
+        total_imports,
+        hle_intercepted_imports,
+        host_forwarded_imports,
+        hle_stubbed_imports,
+        unresolved_imports,
+        per_dll,
+    })
+}
+
+fn is_known_crt_data_export(canonical_dll: &str, sym_name: &str) -> bool {
+    if !matches!(
+        canonical_dll,
+        "msvcrt.dll" | "ucrtbase.dll" | "vcruntime140.dll"
+    ) {
+        return false;
+    }
+    matches!(
+        sym_name,
+        "__initenv"
+            | "_commode"
+            | "_fmode"
+            | "_acmdln"
+            | "_wcmdln"
+            | "_environ"
+            | "_wenviron"
+            | "__argc"
+            | "__argv"
+            | "__wargv"
+            | "_pgmptr"
+            | "_wpgmptr"
+            | "_iob"
+            | "_daylight"
+            | "_dstbias"
+            | "_timezone"
+            | "_tzname"
+    )
+}
+
+fn is_hle_intercepted_symbol(
+    canonical_dll: &str,
+    sym_name: &str,
+    host_dx_passthrough: bool,
+) -> bool {
+    match canonical_dll {
+        "d3d12.dll" | "dxgi.dll" => !host_dx_passthrough,
+        "xaudio2_9.dll" | "xaudio2_9redist.dll" | "gameinput.dll" => true,
+        "xinput1_4.dll" | "xinput1_3.dll" | "xinput9_1_0.dll" => matches!(
+            sym_name,
+            "XInputGetState" | "XInputSetState" | "XInputGetCapabilities"
+        ),
+        "ws2_32.dll" | "wsock32.dll" => matches!(
+            sym_name,
+            "WSAStartup"
+                | "WSACleanup"
+                | "WSAGetLastError"
+                | "WSASetLastError"
+                | "socket"
+                | "closesocket"
+                | "bind"
+                | "connect"
+                | "listen"
+                | "accept"
+                | "getsockname"
+                | "ioctlsocket"
+                | "select"
+                | "send"
+                | "recv"
+                | "sendto"
+                | "recvfrom"
+        ),
+        "bcrypt.dll" => sym_name == "BCryptGenRandom",
+        "kernel32.dll" | "kernelbase.dll" => matches!(
+            sym_name,
+            "GetModuleHandleA"
+                | "GetModuleHandleW"
+                | "GetModuleHandleExA"
+                | "GetModuleHandleExW"
+                | "GetModuleFileNameA"
+                | "GetModuleFileNameW"
+                | "LoadLibraryA"
+                | "LoadLibraryW"
+                | "LoadLibraryExA"
+                | "LoadLibraryExW"
+                | "FreeLibrary"
+                | "GetProcAddress"
+                | "GetCommandLineA"
+                | "GetCommandLineW"
+                | "RtlLookupFunctionEntry"
+                | "CreateThread"
+                | "ExitProcess"
+                | "TerminateProcess"
+                | "AddVectoredExceptionHandler"
+                | "RemoveVectoredExceptionHandler"
+                | "SetUnhandledExceptionFilter"
+                | "FlsAlloc"
+                | "FlsFree"
+        ),
+        "ntdll.dll" => sym_name == "RtlLookupFunctionEntry",
+        "msvcrt.dll" | "ucrtbase.dll" => matches!(
+            sym_name,
+            "exit"
+                | "_exit"
+                | "abort"
+                | "__getmainargs"
+                | "atexit"
+                | "_onexit"
+                | "_cexit"
+                | "_amsg_exit"
+                | "__setusermatherr"
+                | "signal"
+        ),
+        _ => false,
+    }
+}
+
+fn classify_external_binding(
+    dll_name: &str,
+    sym: &ImportSymbol,
+    sym_name: &str,
+    host_dx_passthrough: bool,
+) -> ExternalSymbolBindingKind {
+    let canonical = canonical_module_name(dll_name);
+    if is_hle_intercepted_symbol(&canonical, sym_name, host_dx_passthrough) {
+        return ExternalSymbolBindingKind::HleIntercepted;
+    }
+    if is_known_crt_data_export(&canonical, sym_name) {
+        return ExternalSymbolBindingKind::HostForwardedData;
+    }
+    match classify_import(dll_name, sym) {
+        ImportResolution::NativeHostForward | ImportResolution::HleImplemented => {
+            ExternalSymbolBindingKind::HostForwardedFunc
+        }
+        ImportResolution::HleStubbed => ExternalSymbolBindingKind::HleStubbed,
+        ImportResolution::Unsupported => ExternalSymbolBindingKind::Unresolved,
+    }
+}
+
+/// Loads, maps, binds, and executes an external compiled PE64 executable on disk.
+pub fn execute_external_pe64_file(
+    path: &Path,
+    config: &ExternalExecConfig,
+) -> Result<ExternalExecReport, AlError> {
+    let bytes = fs::read(path).map_err(|err| {
+        AlError::new(
+            ErrorKind::Io,
+            "runtime::external_exec",
+            format!("failed reading PE64 binary `{}`: {err}", path.display()),
+        )
+    })?;
+    let abs_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let win_path_str = abs_path
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_owned();
+    let binary_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map_or_else(|| "external.exe".to_owned(), sanitize_label);
+    execute_external_pe64_bytes(&bytes, &binary_name, &win_path_str, config)
+}
+
+/// Loads, maps, binds, and executes an external PE64 executable buffer.
+pub fn execute_external_pe64_bytes(
+    pe_bytes: &[u8],
+    binary_name: &str,
+    guest_exe_path: &str,
+    config: &ExternalExecConfig,
+) -> Result<ExternalExecReport, AlError> {
+    let inspection =
+        inspect_external_pe64_bytes(pe_bytes, binary_name, config.host_dx_passthrough)?;
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        win64_exec::run_native_win64(pe_bytes, inspection, guest_exe_path, config)
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        let _ = guest_exe_path;
+        Err(AlError::new(
+            ErrorKind::Unsupported,
+            "runtime::external_exec",
+            format!(
+                "native PE64 execution of `{}` requires Windows x86_64 host (inspection: {} imports, {} unresolved)",
+                inspection.binary_name, inspection.total_imports, inspection.unresolved_imports
+            ),
+        ))
+    }
+}
+
+fn detect_host_cpu_features() -> HostCpuFeatures {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        let sse4_2 = std::is_x86_feature_detected!("sse4.2");
+        let avx = std::is_x86_feature_detected!("avx");
+        let avx2 = std::is_x86_feature_detected!("avx2");
+        let xsave = std::is_x86_feature_detected!("xsave");
+        #[cfg(target_arch = "x86_64")]
+        let (sse4a_supported, clzero_supported) = {
+            let max_ext = std::arch::x86_64::__cpuid(0x8000_0000).eax;
+            let sse4a = if max_ext >= 0x8000_0001 {
+                (std::arch::x86_64::__cpuid(0x8000_0001).ecx & (1 << 6)) != 0
+            } else {
+                false
+            };
+            let clzero = if max_ext >= 0x8000_0008 {
+                (std::arch::x86_64::__cpuid_count(0x8000_0008, 0).ebx & 1) != 0
+            } else {
+                false
+            };
+            (sse4a, clzero)
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let (sse4a_supported, clzero_supported) = (false, false);
+
+        HostCpuFeatures {
+            sse4_2,
+            avx,
+            avx2,
+            xsave,
+            sse4a_supported,
+            clzero_supported,
+        }
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        HostCpuFeatures::default()
+    }
+}
+
+fn escape_json(s: &str) -> String {
+    let clean = sanitize_crash_text(s);
+    let mut out = String::with_capacity(clean.len() + 8);
+    for ch in clean.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod win64_exec {
+    use super::*;
+    use crate::seh::RuntimeFunctionEntry;
+    use std::ffi::c_void;
+    use std::pin::Pin;
+    use std::ptr;
+    use std::sync::atomic::{AtomicBool, AtomicU32};
+
+    const PAGE_EXECUTE: u32 = 0x10;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+    const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+    const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
+    const MEM_COMMIT: u32 = 0x1000;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+    const ERROR_MOD_NOT_FOUND: u32 = 126;
+    const ERROR_PROC_NOT_FOUND: u32 = 127;
+    const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+    const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
+    const HLE_SYNTHETIC_HMOD_BASE: u64 = 0x0000_7FFE_4000_0000;
+    const GUEST_TLS_INDEX: u32 = 240;
+    const GUEST_TLS_ARRAY_SLOTS: usize = 256;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct MemoryBasicInformation {
+        base_address: *mut c_void,
+        allocation_base: *mut c_void,
+        allocation_protect: u32,
+        partition_id: u16,
+        region_size: usize,
+        state: u32,
+        protect: u32,
+        type_: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryA(lp_lib_file_name: *const u8) -> *mut c_void;
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+        fn LoadLibraryExA(
+            lp_lib_file_name: *const u8,
+            h_file: *mut c_void,
+            dw_flags: u32,
+        ) -> *mut c_void;
+        fn LoadLibraryExW(
+            lp_lib_file_name: *const u16,
+            h_file: *mut c_void,
+            dw_flags: u32,
+        ) -> *mut c_void;
+        fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+        fn GetModuleHandleA(lp_module_name: *const u8) -> *mut c_void;
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+        fn GetModuleHandleExA(
+            dw_flags: u32,
+            lp_module_name: *const u8,
+            ph_module: *mut *mut c_void,
+        ) -> i32;
+        fn GetModuleHandleExW(
+            dw_flags: u32,
+            lp_module_name: *const u16,
+            ph_module: *mut *mut c_void,
+        ) -> i32;
+        fn GetModuleFileNameA(h_module: *mut c_void, lp_filename: *mut u8, n_size: u32) -> u32;
+        fn GetModuleFileNameW(h_module: *mut c_void, lp_filename: *mut u16, n_size: u32) -> u32;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
+        fn SetLastError(dw_err_code: u32);
+        fn GetLastError() -> u32;
+        fn CreateThread(
+            lp_thread_attributes: *mut c_void,
+            dw_stack_size: usize,
+            lp_start_address: unsafe extern "win64" fn(*mut c_void) -> u32,
+            lp_parameter: *mut c_void,
+            dw_creation_flags: u32,
+            lp_thread_id: *mut u32,
+        ) -> *mut c_void;
+        fn ExitThread(dw_exit_code: u32) -> !;
+        fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+        fn GetExitCodeThread(h_thread: *mut c_void, lp_exit_code: *mut u32) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
+        fn VirtualQuery(
+            lp_address: *const c_void,
+            lp_buffer: *mut MemoryBasicInformation,
+            dw_length: usize,
+        ) -> usize;
+        fn RtlLookupFunctionEntry(
+            control_pc: u64,
+            image_base: *mut u64,
+            history_table: *mut c_void,
+        ) -> *const RuntimeFunctionEntry;
+        fn AddVectoredExceptionHandler(first: u32, handler: *const c_void) -> *mut c_void;
+        fn RemoveVectoredExceptionHandler(handle: *mut c_void) -> u32;
+        fn SetUnhandledExceptionFilter(
+            lp_top_level_exception_filter: *const c_void,
+        ) -> *const c_void;
+        fn FlsAlloc(lp_callback: *const c_void) -> u32;
+        fn FlsFree(dw_fls_index: u32) -> i32;
+    }
+
+    static EXEC_SERIAL_LOCK: Mutex<()> = Mutex::new(());
+    static ACTIVE_ENV: Mutex<Option<Arc<ExternalExecEnv>>> = Mutex::new(None);
+
+    #[derive(Default)]
+    struct Ws2Procs {
+        wsa_startup: Option<unsafe extern "win64" fn(u16, *mut c_void) -> i32>,
+        wsa_cleanup: Option<unsafe extern "win64" fn() -> i32>,
+        wsa_get_last_error: Option<unsafe extern "win64" fn() -> i32>,
+        wsa_set_last_error: Option<unsafe extern "win64" fn(i32)>,
+        socket: Option<unsafe extern "win64" fn(i32, i32, i32) -> usize>,
+        closesocket: Option<unsafe extern "win64" fn(usize) -> i32>,
+        bind: Option<unsafe extern "win64" fn(usize, *const u8, i32) -> i32>,
+        connect: Option<unsafe extern "win64" fn(usize, *const u8, i32) -> i32>,
+        listen: Option<unsafe extern "win64" fn(usize, i32) -> i32>,
+        accept: Option<unsafe extern "win64" fn(usize, *mut u8, *mut i32) -> usize>,
+        getsockname: Option<unsafe extern "win64" fn(usize, *mut u8, *mut i32) -> i32>,
+        ioctlsocket: Option<unsafe extern "win64" fn(usize, i32, *mut u32) -> i32>,
+        select: Option<
+            unsafe extern "win64" fn(
+                i32,
+                *mut c_void,
+                *mut c_void,
+                *mut c_void,
+                *const c_void,
+            ) -> i32,
+        >,
+        send: Option<unsafe extern "win64" fn(usize, *const u8, i32, i32) -> i32>,
+        recv: Option<unsafe extern "win64" fn(usize, *mut u8, i32, i32) -> i32>,
+        sendto: Option<unsafe extern "win64" fn(usize, *const u8, i32, i32, *const u8, i32) -> i32>,
+        recvfrom:
+            Option<unsafe extern "win64" fn(usize, *mut u8, i32, i32, *mut u8, *mut i32) -> i32>,
+    }
+
+    impl Ws2Procs {
+        unsafe fn load() -> Self {
+            let h = LoadLibraryA(c"ws2_32.dll".as_ptr().cast::<u8>());
+            if h.is_null() {
+                return Self::default();
+            }
+            macro_rules! sym {
+                ($name:expr, $ty:ty) => {{
+                    let p = GetProcAddress(h, $name.as_ptr().cast::<u8>());
+                    if p.is_null() {
+                        None
+                    } else {
+                        Some(std::mem::transmute::<*const c_void, $ty>(p))
+                    }
+                }};
+            }
+            Self {
+                wsa_startup: sym!(
+                    c"WSAStartup",
+                    unsafe extern "win64" fn(u16, *mut c_void) -> i32
+                ),
+                wsa_cleanup: sym!(c"WSACleanup", unsafe extern "win64" fn() -> i32),
+                wsa_get_last_error: sym!(c"WSAGetLastError", unsafe extern "win64" fn() -> i32),
+                wsa_set_last_error: sym!(c"WSASetLastError", unsafe extern "win64" fn(i32)),
+                socket: sym!(c"socket", unsafe extern "win64" fn(i32, i32, i32) -> usize),
+                closesocket: sym!(c"closesocket", unsafe extern "win64" fn(usize) -> i32),
+                bind: sym!(
+                    c"bind",
+                    unsafe extern "win64" fn(usize, *const u8, i32) -> i32
+                ),
+                connect: sym!(
+                    c"connect",
+                    unsafe extern "win64" fn(usize, *const u8, i32) -> i32
+                ),
+                listen: sym!(c"listen", unsafe extern "win64" fn(usize, i32) -> i32),
+                accept: sym!(
+                    c"accept",
+                    unsafe extern "win64" fn(usize, *mut u8, *mut i32) -> usize
+                ),
+                getsockname: sym!(
+                    c"getsockname",
+                    unsafe extern "win64" fn(usize, *mut u8, *mut i32) -> i32
+                ),
+                ioctlsocket: sym!(
+                    c"ioctlsocket",
+                    unsafe extern "win64" fn(usize, i32, *mut u32) -> i32
+                ),
+                select: sym!(
+                    c"select",
+                    unsafe extern "win64" fn(
+                        i32,
+                        *mut c_void,
+                        *mut c_void,
+                        *mut c_void,
+                        *const c_void,
+                    ) -> i32
+                ),
+                send: sym!(
+                    c"send",
+                    unsafe extern "win64" fn(usize, *const u8, i32, i32) -> i32
+                ),
+                recv: sym!(
+                    c"recv",
+                    unsafe extern "win64" fn(usize, *mut u8, i32, i32) -> i32
+                ),
+                sendto: sym!(
+                    c"sendto",
+                    unsafe extern "win64" fn(usize, *const u8, i32, i32, *const u8, i32) -> i32
+                ),
+                recvfrom: sym!(
+                    c"recvfrom",
+                    unsafe extern "win64" fn(usize, *mut u8, i32, i32, *mut u8, *mut i32) -> i32
+                ),
+            }
+        }
+    }
+
+    struct CounterSlot {
+        dll_name: String,
+        symbol_name: String,
+        kind: ExternalSymbolBindingKind,
+        counter: Pin<Box<AtomicU64>>,
+    }
+
+    struct ExternalExecEnv {
+        recorder: FlightRecorder,
+        guest_base: u64,
+        guest_size: u64,
+        guest_exe_path: String,
+        cmdline_a: Pin<Box<[u8]>>,
+        cmdline_w: Pin<Box<[u16]>>,
+        argv_cstrs: Vec<Pin<Box<[u8]>>>,
+        argv_ptrs: Mutex<Pin<Box<[usize]>>>,
+        static_tls: Option<Arc<PerThreadStaticTls>>,
+        tls_callback_vas: Vec<u64>,
+        sys_services: Arc<SysServicesRuntime>,
+        d3d12_com: Arc<D3D12ComBridge>,
+        audio_input_com: Arc<AudioInputComBridge>,
+        input_runtime: Arc<InputRuntime>,
+        xinput_poller: Mutex<Win32XInputPoller>,
+        ws2: Ws2Procs,
+        flushall_fn: Option<unsafe extern "win64" fn() -> i32>,
+        getmainargs_fn: Option<
+            unsafe extern "win64" fn(
+                *mut i32,
+                *mut *mut *const u8,
+                *mut *mut *const u8,
+                i32,
+                *mut c_void,
+            ) -> i32,
+        >,
+        pinned_pdata: Mutex<BTreeMap<u64, Pin<Box<RuntimeFunctionEntry>>>>,
+        hle_thunks: Mutex<BTreeMap<(String, String), u64>>,
+        synthetic_hmods: Mutex<BTreeMap<String, u64>>,
+        hmod_to_canonical: Mutex<BTreeMap<u64, String>>,
+        guest_veh_handles: Mutex<Vec<usize>>,
+        orig_unhandled_filter: Mutex<Option<usize>>,
+        guest_fls_indices: Mutex<Vec<u32>>,
+        guest_onexit_callbacks: Mutex<Vec<usize>>,
+        guest_signal_handlers: Mutex<BTreeMap<i32, usize>>,
+        counters: Mutex<Vec<CounterSlot>>,
+        dynamic_load_library_calls: AtomicU64,
+        dynamic_get_proc_address_calls: AtomicU64,
+        guest_exited: AtomicBool,
+        guest_exit_code: AtomicU32,
+        exit_via: Mutex<String>,
+    }
+
+    impl ExternalExecEnv {
+        fn get_env() -> Option<Arc<Self>> {
+            ACTIVE_ENV
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .map(Arc::clone)
+        }
+
+        fn alloc_counter(
+            &self,
+            dll_name: &str,
+            symbol_name: &str,
+            kind: ExternalSymbolBindingKind,
+        ) -> *const AtomicU64 {
+            let mut list = self
+                .counters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let counter = Box::pin(AtomicU64::new(0));
+            let ptr: *const AtomicU64 = &*counter;
+            list.push(CounterSlot {
+                dll_name: dll_name.to_owned(),
+                symbol_name: symbol_name.to_owned(),
+                kind,
+                counter,
+            });
+            ptr
+        }
+
+        fn run_guest_onexit_callbacks(&self) {
+            loop {
+                let next_cb = self
+                    .guest_onexit_callbacks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .pop();
+                let Some(cb_addr) = next_cb else {
+                    break;
+                };
+                if cb_addr != 0 {
+                    unsafe {
+                        let f: unsafe extern "win64" fn() -> i32 = std::mem::transmute(cb_addr);
+                        let _ = f();
+                    }
+                }
+            }
+        }
+
+        fn cleanup_host_registrations(&self) {
+            if let Some(orig) = self
+                .orig_unhandled_filter
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                unsafe {
+                    let _ = SetUnhandledExceptionFilter(orig as *const c_void);
+                }
+            }
+            let vehs = std::mem::take(
+                &mut *self
+                    .guest_veh_handles
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            for h in vehs {
+                if h != 0 {
+                    unsafe {
+                        let _ = RemoveVectoredExceptionHandler(h as *mut c_void);
+                    }
+                }
+            }
+            let fls = std::mem::take(
+                &mut *self
+                    .guest_fls_indices
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            for idx in fls {
+                unsafe {
+                    let _ = FlsFree(idx);
+                }
+            }
+        }
+
+        fn record_exit_and_clean_env(env: Arc<Self>, code: u32, via: &str) {
+            env.guest_exit_code.store(code, Ordering::Release);
+            env.guest_exited.store(true, Ordering::Release);
+            *env.exit_via
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = via.to_owned();
+            env.run_guest_onexit_callbacks();
+            if let Some(flush) = env.flushall_fn {
+                unsafe {
+                    let _ = flush();
+                }
+            }
+            let cbs = env.tls_callback_vas.clone();
+            let base = env.guest_base;
+            drop(env);
+            unsafe {
+                run_tls_callbacks(&cbs, base, 0);
+                force_restore_current_thread_tls();
+            }
+        }
+
+        fn hle_thunk_for(&self, canonical_dll: &str, symbol_name: &str) -> Option<u64> {
+            let resolved_sym =
+                resolve_ordinal_symbol(canonical_dll, parse_ordinal_hint(symbol_name))
+                    .unwrap_or(symbol_name);
+            let map = self
+                .hle_thunks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(&addr) = map.get(&(canonical_dll.to_owned(), resolved_sym.to_owned())) {
+                return Some(addr);
+            }
+            if canonical_dll == "kernelbase.dll" {
+                return map
+                    .get(&("kernel32.dll".to_owned(), resolved_sym.to_owned()))
+                    .copied();
+            }
+            None
+        }
+    }
+
+    fn parse_ordinal_hint(s: &str) -> u16 {
+        s.strip_prefix('#')
+            .and_then(|rest| rest.trim().parse::<u16>().ok())
+            .unwrap_or(0)
+    }
+
+    fn is_executable_protect(prot: u32) -> bool {
+        (prot
+            & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
+            != 0
+    }
+
+    fn is_direct_unwind_intrinsic(sym_name: &str) -> bool {
+        matches!(
+            sym_name,
+            "RtlCaptureContext" | "RtlUnwindEx" | "RtlVirtualUnwind" | "__C_specific_handler"
+        )
+    }
+
+    fn to_wide_z(s: &str) -> Vec<u16> {
+        let mut w: Vec<u16> = s.encode_utf16().collect();
+        w.push(0);
+        w
+    }
+
+    unsafe fn read_cstr(ptr_val: *const u8) -> Option<String> {
+        if ptr_val.is_null() || (ptr_val as usize) < 0x10000 {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        for i in 0..4096usize {
+            let b = *ptr_val.add(i);
+            if b == 0 {
+                return Some(String::from_utf8_lossy(&bytes).into_owned());
+            }
+            bytes.push(b);
+        }
+        None
+    }
+
+    unsafe fn read_wstr(ptr_val: *const u16) -> Option<String> {
+        if ptr_val.is_null() || (ptr_val as usize) < 0x10000 {
+            return None;
+        }
+        let mut units = Vec::new();
+        for i in 0..2048usize {
+            let u = *ptr_val.add(i);
+            if u == 0 {
+                return Some(String::from_utf16_lossy(&units));
+            }
+            units.push(u);
+        }
+        None
+    }
+
+    unsafe fn write_cstr_buf(dst: *mut u8, cap: usize, value: &str) -> u32 {
+        if dst.is_null() || cap == 0 {
+            return 0;
+        }
+        let bytes = value.as_bytes();
+        let n = bytes.len().min(cap - 1);
+        ptr::copy_nonoverlapping(bytes.as_ptr(), dst, n);
+        *dst.add(n) = 0;
+        n as u32
+    }
+
+    unsafe fn write_wstr_buf(dst: *mut u16, cap: usize, value: &str) -> u32 {
+        if dst.is_null() || cap == 0 {
+            return 0;
+        }
+        let units: Vec<u16> = value.encode_utf16().collect();
+        let n = units.len().min(cap - 1);
+        ptr::copy_nonoverlapping(units.as_ptr(), dst, n);
+        *dst.add(n) = 0;
+        n as u32
+    }
+
+    unsafe fn read_gs_58() -> u64 {
+        let val: u64;
+        std::arch::asm!(
+            "mov {}, gs:[0x58]",
+            out(reg) val,
+            options(nostack, readonly, preserves_flags)
+        );
+        val
+    }
+
+    unsafe fn write_gs_58(val: u64) {
+        std::arch::asm!(
+            "mov gs:[0x58], {}",
+            in(reg) val,
+            options(nostack, preserves_flags)
+        );
+    }
+
+    thread_local! {
+        static GUEST_TLS_STATE: std::cell::Cell<(u64, *mut [u64; GUEST_TLS_ARRAY_SLOTS])> =
+            const { std::cell::Cell::new((0, ptr::null_mut())) };
+    }
+
+    unsafe fn force_restore_current_thread_tls() {
+        GUEST_TLS_STATE.with(|cell| {
+            let (orig, ptr_arr) = cell.get();
+            if !ptr_arr.is_null() {
+                cell.set((0, ptr::null_mut()));
+                if read_gs_58() == (ptr_arr as usize as u64) {
+                    write_gs_58(orig);
+                }
+                drop(Box::from_raw(ptr_arr));
+            }
+        });
+    }
+
+    struct GuestThreadTlsGuard {
+        active: bool,
+    }
+
+    impl GuestThreadTlsGuard {
+        unsafe fn enter(static_tls: Option<&Arc<PerThreadStaticTls>>) -> Self {
+            let Some(tls) = static_tls else {
+                return Self { active: false };
+            };
+            let orig_gs_58 = read_gs_58();
+            let guest_slot = tls.ensure_current_thread_slot();
+            let arr = Box::into_raw(Box::new([0u64; GUEST_TLS_ARRAY_SLOTS]));
+            if orig_gs_58 != 0 {
+                let mut mbi = MemoryBasicInformation::default();
+                let q = VirtualQuery(
+                    orig_gs_58 as *const c_void,
+                    &mut mbi,
+                    std::mem::size_of::<MemoryBasicInformation>(),
+                );
+                let low_prot = mbi.protect & 0xFF;
+                let readable = matches!(low_prot, 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80)
+                    && (mbi.protect & 0x100) == 0;
+                if q > 0 && mbi.state == MEM_COMMIT && readable {
+                    let region_end = (mbi.base_address as usize).saturating_add(mbi.region_size);
+                    let avail_bytes = region_end.saturating_sub(orig_gs_58 as usize);
+                    let slots_to_copy = (avail_bytes / 8).min(GUEST_TLS_INDEX as usize);
+                    if slots_to_copy > 0 {
+                        ptr::copy_nonoverlapping(
+                            orig_gs_58 as *const u64,
+                            (*arr).as_mut_ptr(),
+                            slots_to_copy,
+                        );
+                    }
+                }
+            }
+            (*arr)[GUEST_TLS_INDEX as usize] = guest_slot;
+            GUEST_TLS_STATE.with(|c| c.set((orig_gs_58, arr)));
+            write_gs_58(arr as usize as u64);
+            Self { active: true }
+        }
+    }
+
+    impl Drop for GuestThreadTlsGuard {
+        fn drop(&mut self) {
+            if self.active {
+                unsafe {
+                    force_restore_current_thread_tls();
+                }
+            }
+        }
+    }
+
+    unsafe fn run_tls_callbacks(callbacks: &[u64], dll_handle: u64, reason: u32) {
+        for &va in callbacks {
+            if va != 0 {
+                let cb: unsafe extern "win64" fn(u64, u32, u64) = std::mem::transmute::<
+                    usize,
+                    unsafe extern "win64" fn(u64, u32, u64),
+                >(va as usize);
+                cb(dll_handle, reason, 0);
+            }
+        }
+    }
+
+    fn emit_counter_tail_jump(
+        arena: &mut ExecutableThunkArena,
+        counter_ptr: *const AtomicU64,
+        target_addr: u64,
+    ) -> Result<u64, AlError> {
+        let mut stub = Vec::with_capacity(26);
+        // mov rax, imm64_counter
+        stub.extend_from_slice(&[0x48, 0xB8]);
+        stub.extend_from_slice(&(counter_ptr as usize as u64).to_le_bytes());
+        // lock inc qword ptr [rax]
+        stub.extend_from_slice(&[0xF0, 0x48, 0xFF, 0x00]);
+        // mov rax, imm64_target
+        stub.extend_from_slice(&[0x48, 0xB8]);
+        stub.extend_from_slice(&target_addr.to_le_bytes());
+        // jmp rax
+        stub.extend_from_slice(&[0xFF, 0xE0]);
+        arena.emit_stub(&stub)
+    }
+
+    // ---- HLE Win64 ABI Hook Implementations ----
+
+    unsafe extern "win64" fn hle_get_module_handle_a(name: *const u8) -> *mut c_void {
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return GetModuleHandleA(name);
+        };
+        if name.is_null() {
+            SetLastError(0);
+            return env.guest_base as usize as *mut c_void;
+        }
+        if let Some(s) = read_cstr(name) {
+            let canonical = canonical_module_name(&s);
+            let hmod = env
+                .synthetic_hmods
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&canonical)
+                .copied();
+            if let Some(h) = hmod {
+                SetLastError(0);
+                return h as usize as *mut c_void;
+            }
+        }
+        GetModuleHandleA(name)
+    }
+
+    unsafe extern "win64" fn hle_get_module_handle_w(name: *const u16) -> *mut c_void {
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return GetModuleHandleW(name);
+        };
+        if name.is_null() {
+            SetLastError(0);
+            return env.guest_base as usize as *mut c_void;
+        }
+        if let Some(s) = read_wstr(name) {
+            let canonical = canonical_module_name(&s);
+            let hmod = env
+                .synthetic_hmods
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&canonical)
+                .copied();
+            if let Some(h) = hmod {
+                SetLastError(0);
+                return h as usize as *mut c_void;
+            }
+        }
+        GetModuleHandleW(name)
+    }
+
+    unsafe extern "win64" fn hle_get_module_handle_ex_a(
+        flags: u32,
+        name: *const u8,
+        out_mod: *mut *mut c_void,
+    ) -> i32 {
+        if out_mod.is_null() {
+            SetLastError(87);
+            return 0;
+        }
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return GetModuleHandleExA(flags, name, out_mod);
+        };
+        if (flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS) != 0 {
+            let addr = name as usize as u64;
+            if addr >= env.guest_base && addr < env.guest_base.saturating_add(env.guest_size) {
+                *out_mod = env.guest_base as usize as *mut c_void;
+                SetLastError(0);
+                return 1;
+            }
+            return GetModuleHandleExA(flags, name, out_mod);
+        }
+        if name.is_null() {
+            *out_mod = env.guest_base as usize as *mut c_void;
+            SetLastError(0);
+            return 1;
+        }
+        let _ = GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+        GetModuleHandleExA(flags, name, out_mod)
+    }
+
+    unsafe extern "win64" fn hle_get_module_handle_ex_w(
+        flags: u32,
+        name: *const u16,
+        out_mod: *mut *mut c_void,
+    ) -> i32 {
+        if out_mod.is_null() {
+            SetLastError(87);
+            return 0;
+        }
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return GetModuleHandleExW(flags, name, out_mod);
+        };
+        if (flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS) != 0 {
+            let addr = name as usize as u64;
+            if addr >= env.guest_base && addr < env.guest_base.saturating_add(env.guest_size) {
+                *out_mod = env.guest_base as usize as *mut c_void;
+                SetLastError(0);
+                return 1;
+            }
+            return GetModuleHandleExW(flags, name, out_mod);
+        }
+        if name.is_null() {
+            *out_mod = env.guest_base as usize as *mut c_void;
+            SetLastError(0);
+            return 1;
+        }
+        GetModuleHandleExW(flags, name, out_mod)
+    }
+
+    unsafe extern "win64" fn hle_get_module_file_name_a(
+        h_module: *mut c_void,
+        buf: *mut u8,
+        size: u32,
+    ) -> u32 {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            if h_module.is_null() || (h_module as usize as u64) == env.guest_base {
+                SetLastError(0);
+                return write_cstr_buf(buf, size as usize, &env.guest_exe_path);
+            }
+        }
+        GetModuleFileNameA(h_module, buf, size)
+    }
+
+    unsafe extern "win64" fn hle_get_module_file_name_w(
+        h_module: *mut c_void,
+        buf: *mut u16,
+        size: u32,
+    ) -> u32 {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            if h_module.is_null() || (h_module as usize as u64) == env.guest_base {
+                SetLastError(0);
+                return write_wstr_buf(buf, size as usize, &env.guest_exe_path);
+            }
+        }
+        GetModuleFileNameW(h_module, buf, size)
+    }
+
+    fn load_library_common(
+        env: &ExternalExecEnv,
+        raw_name: &str,
+        wide: bool,
+        flags: u32,
+    ) -> *mut c_void {
+        env.dynamic_load_library_calls
+            .fetch_add(1, Ordering::Relaxed);
+        let canonical = canonical_module_name(raw_name);
+        if let Some(&syn) = env
+            .synthetic_hmods
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&canonical)
+        {
+            env.recorder.record_hle_call(
+                "KERNEL32.dll",
+                if wide { "LoadLibraryW" } else { "LoadLibraryA" },
+                HleCallDisposition::Handled,
+            );
+            unsafe { SetLastError(0) };
+            return syn as usize as *mut c_void;
+        }
+
+        let real_hmod = unsafe {
+            if wide {
+                let w = to_wide_z(raw_name);
+                if flags != 0 {
+                    LoadLibraryExW(w.as_ptr(), ptr::null_mut(), flags)
+                } else {
+                    LoadLibraryW(w.as_ptr())
+                }
+            } else {
+                let mut c = raw_name.as_bytes().to_vec();
+                c.push(0);
+                if flags != 0 {
+                    LoadLibraryExA(c.as_ptr(), ptr::null_mut(), flags)
+                } else {
+                    LoadLibraryA(c.as_ptr())
+                }
+            }
+        };
+
+        if !real_hmod.is_null() {
+            env.hmod_to_canonical
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(real_hmod as usize as u64, canonical);
+            env.recorder.record_hle_call(
+                "KERNEL32.dll",
+                if wide { "LoadLibraryW" } else { "LoadLibraryA" },
+                HleCallDisposition::Handled,
+            );
+            unsafe { SetLastError(0) };
+        } else {
+            let err = unsafe { GetLastError() };
+            if err == 0 {
+                unsafe { SetLastError(ERROR_MOD_NOT_FOUND) };
+            }
+        }
+        real_hmod
+    }
+
+    unsafe extern "win64" fn hle_load_library_a(name: *const u8) -> *mut c_void {
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return LoadLibraryA(name);
+        };
+        let Some(s) = read_cstr(name) else {
+            SetLastError(ERROR_MOD_NOT_FOUND);
+            return ptr::null_mut();
+        };
+        load_library_common(&env, &s, false, 0)
+    }
+
+    unsafe extern "win64" fn hle_load_library_w(name: *const u16) -> *mut c_void {
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return LoadLibraryW(name);
+        };
+        let Some(s) = read_wstr(name) else {
+            SetLastError(ERROR_MOD_NOT_FOUND);
+            return ptr::null_mut();
+        };
+        load_library_common(&env, &s, true, 0)
+    }
+
+    unsafe extern "win64" fn hle_load_library_ex_a(
+        name: *const u8,
+        h_file: *mut c_void,
+        flags: u32,
+    ) -> *mut c_void {
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return LoadLibraryExA(name, h_file, flags);
+        };
+        let Some(s) = read_cstr(name) else {
+            SetLastError(ERROR_MOD_NOT_FOUND);
+            return ptr::null_mut();
+        };
+        load_library_common(&env, &s, false, flags)
+    }
+
+    unsafe extern "win64" fn hle_load_library_ex_w(
+        name: *const u16,
+        h_file: *mut c_void,
+        flags: u32,
+    ) -> *mut c_void {
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return LoadLibraryExW(name, h_file, flags);
+        };
+        let Some(s) = read_wstr(name) else {
+            SetLastError(ERROR_MOD_NOT_FOUND);
+            return ptr::null_mut();
+        };
+        load_library_common(&env, &s, true, flags)
+    }
+
+    unsafe extern "win64" fn hle_free_library(h_module: *mut c_void) -> i32 {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            let key = h_module as usize as u64;
+            let is_syn = env
+                .synthetic_hmods
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .values()
+                .any(|&v| v == key);
+            if is_syn {
+                SetLastError(0);
+                return 1;
+            }
+        }
+        FreeLibrary(h_module)
+    }
+
+    unsafe fn identify_hmod_canonical(
+        env: &ExternalExecEnv,
+        h_module: *mut c_void,
+    ) -> Option<String> {
+        let h = h_module as usize as u64;
+        if let Some(found) = env
+            .hmod_to_canonical
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&h)
+            .cloned()
+        {
+            return Some(found);
+        }
+        let mut buf = [0u16; 512];
+        let n = GetModuleFileNameW(h_module, buf.as_mut_ptr(), buf.len() as u32);
+        if n > 0 {
+            let full = String::from_utf16_lossy(&buf[..n as usize]);
+            if let Some(file_name) = Path::new(&full).file_name().and_then(|x| x.to_str()) {
+                let canon = canonical_module_name(file_name);
+                env.hmod_to_canonical
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(h, canon.clone());
+                return Some(canon);
+            }
+        }
+        None
+    }
+
+    unsafe extern "win64" fn hle_get_proc_address(
+        h_module: *mut c_void,
+        proc_name: *const u8,
+    ) -> *const c_void {
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return GetProcAddress(h_module, proc_name);
+        };
+        env.dynamic_get_proc_address_calls
+            .fetch_add(1, Ordering::Relaxed);
+        if h_module.is_null() || proc_name.is_null() {
+            SetLastError(ERROR_PROC_NOT_FOUND);
+            return ptr::null();
+        }
+        let sym_label = if (proc_name as usize) <= 0xFFFF {
+            format!("#{}", proc_name as usize)
+        } else if let Some(s) = read_cstr(proc_name) {
+            s
+        } else {
+            SetLastError(ERROR_PROC_NOT_FOUND);
+            return ptr::null();
+        };
+
+        let is_syn = env
+            .synthetic_hmods
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .any(|&v| v == (h_module as usize as u64));
+
+        if let Some(canon) = identify_hmod_canonical(&env, h_module) {
+            if let Some(hle_addr) = env.hle_thunk_for(&canon, &sym_label) {
+                env.recorder
+                    .record_hle_call(&canon, &sym_label, HleCallDisposition::Handled);
+                SetLastError(0);
+                return hle_addr as usize as *const c_void;
+            }
+            if is_syn {
+                SetLastError(ERROR_PROC_NOT_FOUND);
+                return ptr::null();
+            }
+        } else if is_syn {
+            SetLastError(ERROR_PROC_NOT_FOUND);
+            return ptr::null();
+        }
+
+        let resolved = GetProcAddress(h_module, proc_name);
+        if resolved.is_null() {
+            SetLastError(ERROR_PROC_NOT_FOUND);
+        } else {
+            SetLastError(0);
+        }
+        resolved
+    }
+
+    unsafe extern "win64" fn hle_get_command_line_a() -> *const u8 {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            return env.cmdline_a.as_ptr();
+        }
+        c"guest.exe".as_ptr().cast::<u8>()
+    }
+
+    unsafe extern "win64" fn hle_get_command_line_w() -> *const u16 {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            return env.cmdline_w.as_ptr();
+        }
+        ptr::null()
+    }
+
+    unsafe extern "win64" fn hle_rtl_lookup_function_entry(
+        control_pc: u64,
+        image_base: *mut u64,
+        history_table: *mut c_void,
+    ) -> *const RuntimeFunctionEntry {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            if control_pc >= env.guest_base
+                && control_pc < env.guest_base.saturating_add(env.guest_size)
+            {
+                if let Some((base, rf)) = env
+                    .sys_services
+                    .rtl_lookup_function_entry(control_pc, &env.recorder)
+                {
+                    if !image_base.is_null() {
+                        *image_base = base;
+                    }
+                    let key = base ^ u64::from(rf.begin_rva);
+                    let mut map = env
+                        .pinned_pdata
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let pinned = map.entry(key).or_insert_with(|| {
+                        Box::pin(RuntimeFunctionEntry {
+                            begin_address: rf.begin_rva,
+                            end_address: rf.end_rva,
+                            unwind_info_address: rf.unwind_info_rva,
+                        })
+                    });
+                    return (&**pinned) as *const RuntimeFunctionEntry;
+                }
+            }
+        }
+        RtlLookupFunctionEntry(control_pc, image_base, history_table)
+    }
+
+    struct WorkerStartPayload {
+        env: Arc<ExternalExecEnv>,
+        start_addr: unsafe extern "win64" fn(*mut c_void) -> u32,
+        param: *mut c_void,
+    }
+
+    unsafe extern "win64" fn guest_worker_thread_entry(raw: *mut c_void) -> u32 {
+        let (static_tls, tls_cbs, guest_base, start_addr, param) = {
+            let payload = Box::from_raw(raw.cast::<WorkerStartPayload>());
+            (
+                payload.env.static_tls.clone(),
+                payload.env.tls_callback_vas.clone(),
+                payload.env.guest_base,
+                payload.start_addr,
+                payload.param,
+            )
+        };
+        let _tls_guard = GuestThreadTlsGuard::enter(static_tls.as_ref());
+        run_tls_callbacks(&tls_cbs, guest_base, 2);
+        let ret = (start_addr)(param);
+        run_tls_callbacks(&tls_cbs, guest_base, 3);
+        ret
+    }
+
+    unsafe extern "win64" fn hle_create_thread(
+        lp_thread_attributes: *mut c_void,
+        dw_stack_size: usize,
+        lp_start_address: *const c_void,
+        lp_parameter: *mut c_void,
+        dw_creation_flags: u32,
+        lp_thread_id: *mut u32,
+    ) -> *mut c_void {
+        let Some(start_fn) = (!lp_start_address.is_null()).then(|| {
+            std::mem::transmute::<*const c_void, unsafe extern "win64" fn(*mut c_void) -> u32>(
+                lp_start_address,
+            )
+        }) else {
+            SetLastError(87);
+            return ptr::null_mut();
+        };
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return CreateThread(
+                lp_thread_attributes,
+                dw_stack_size,
+                start_fn,
+                lp_parameter,
+                dw_creation_flags,
+                lp_thread_id,
+            );
+        };
+        env.recorder
+            .record_hle_call("KERNEL32.dll", "CreateThread", HleCallDisposition::Handled);
+        let payload = Box::into_raw(Box::new(WorkerStartPayload {
+            env,
+            start_addr: start_fn,
+            param: lp_parameter,
+        }));
+        let h = CreateThread(
+            lp_thread_attributes,
+            dw_stack_size,
+            guest_worker_thread_entry,
+            payload.cast::<c_void>(),
+            dw_creation_flags,
+            lp_thread_id,
+        );
+        if h.is_null() {
+            drop(Box::from_raw(payload));
+        }
+        h
+    }
+
+    unsafe extern "win64" fn hle_exit_process(exit_code: u32) -> ! {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            env.recorder.record_hle_call(
+                "KERNEL32.dll",
+                "ExitProcess",
+                HleCallDisposition::Handled,
+            );
+            ExternalExecEnv::record_exit_and_clean_env(env, exit_code, "ExitProcess");
+        }
+        ExitThread(exit_code)
+    }
+
+    unsafe extern "win64" fn hle_terminate_process(h_process: *mut c_void, exit_code: u32) -> i32 {
+        if h_process == GetCurrentProcess() {
+            if let Some(env) = ExternalExecEnv::get_env() {
+                env.recorder.record_hle_call(
+                    "KERNEL32.dll",
+                    "TerminateProcess",
+                    HleCallDisposition::Handled,
+                );
+                ExternalExecEnv::record_exit_and_clean_env(env, exit_code, "TerminateProcess");
+                ExitThread(exit_code);
+            }
+        }
+        TerminateProcess(h_process, exit_code)
+    }
+
+    unsafe extern "win64" fn hle_msvcrt_exit(exit_code: i32) -> ! {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            env.recorder
+                .record_hle_call("msvcrt.dll", "exit", HleCallDisposition::Handled);
+            ExternalExecEnv::record_exit_and_clean_env(env, exit_code as u32, "msvcrt_exit");
+        }
+        ExitThread(exit_code as u32)
+    }
+
+    unsafe extern "win64" fn hle_msvcrt_underscore_exit(exit_code: i32) -> ! {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            env.recorder
+                .record_hle_call("msvcrt.dll", "_exit", HleCallDisposition::Handled);
+            ExternalExecEnv::record_exit_and_clean_env(env, exit_code as u32, "msvcrt_exit");
+        }
+        ExitThread(exit_code as u32)
+    }
+
+    unsafe extern "win64" fn hle_msvcrt_abort() -> ! {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            env.recorder
+                .record_hle_call("msvcrt.dll", "abort", HleCallDisposition::Handled);
+            ExternalExecEnv::record_exit_and_clean_env(env, 3, "msvcrt_abort");
+        }
+        ExitThread(3)
+    }
+
+    unsafe extern "win64" fn hle_add_vectored_exception_handler(
+        first: u32,
+        handler: *const c_void,
+    ) -> *mut c_void {
+        let h = AddVectoredExceptionHandler(first, handler);
+        if !h.is_null() {
+            if let Some(env) = ExternalExecEnv::get_env() {
+                env.guest_veh_handles
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(h as usize);
+            }
+        }
+        h
+    }
+
+    unsafe extern "win64" fn hle_remove_vectored_exception_handler(handle: *mut c_void) -> u32 {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            env.guest_veh_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|&x| x != (handle as usize));
+        }
+        RemoveVectoredExceptionHandler(handle)
+    }
+
+    unsafe extern "win64" fn hle_set_unhandled_exception_filter(
+        filter: *const c_void,
+    ) -> *const c_void {
+        let prev = SetUnhandledExceptionFilter(filter);
+        if let Some(env) = ExternalExecEnv::get_env() {
+            let mut slot = env
+                .orig_unhandled_filter
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot.is_none() {
+                *slot = Some(prev as usize);
+            }
+        }
+        prev
+    }
+
+    unsafe extern "win64" fn hle_fls_alloc(callback: *const c_void) -> u32 {
+        let idx = FlsAlloc(callback);
+        if idx != 0xFFFF_FFFF {
+            if let Some(env) = ExternalExecEnv::get_env() {
+                env.guest_fls_indices
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(idx);
+            }
+        }
+        idx
+    }
+
+    unsafe extern "win64" fn hle_fls_free(dw_fls_index: u32) -> i32 {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            env.guest_fls_indices
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|&x| x != dw_fls_index);
+        }
+        FlsFree(dw_fls_index)
+    }
+
+    unsafe extern "win64" fn hle_msvcrt_onexit(func: *const c_void) -> *const c_void {
+        if func.is_null() {
+            return ptr::null();
+        }
+        if let Some(env) = ExternalExecEnv::get_env() {
+            env.guest_onexit_callbacks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(func as usize);
+            return func;
+        }
+        ptr::null()
+    }
+
+    unsafe extern "win64" fn hle_msvcrt_atexit(func: *const c_void) -> i32 {
+        if hle_msvcrt_onexit(func).is_null() {
+            -1
+        } else {
+            0
+        }
+    }
+
+    unsafe extern "win64" fn hle_msvcrt_cexit() {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            env.run_guest_onexit_callbacks();
+            if let Some(flush) = env.flushall_fn {
+                let _ = flush();
+            }
+        }
+    }
+
+    unsafe extern "win64" fn hle_msvcrt_amsg_exit(rterrnum: i32) -> ! {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            env.recorder
+                .record_hle_call("msvcrt.dll", "_amsg_exit", HleCallDisposition::Handled);
+            ExternalExecEnv::record_exit_and_clean_env(
+                env,
+                rterrnum.max(1) as u32,
+                "msvcrt__amsg_exit",
+            );
+        }
+        ExitThread(rterrnum.max(1) as u32)
+    }
+
+    unsafe extern "win64" fn hle_msvcrt_setusermatherr(_handler: *const c_void) {}
+
+    unsafe extern "win64" fn hle_msvcrt_signal(sig: i32, func: *const c_void) -> *const c_void {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            let mut map = env
+                .guest_signal_handlers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let prev = map.insert(sig, func as usize).unwrap_or(0);
+            return prev as *const c_void;
+        }
+        ptr::null()
+    }
+
+    unsafe extern "win64" fn hle_msvcrt_getmainargs(
+        argc: *mut i32,
+        argv: *mut *mut *const u8,
+        envp: *mut *mut *const u8,
+        do_wildcard: i32,
+        start_info: *mut c_void,
+    ) -> i32 {
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return 0;
+        };
+        let rc = if let Some(host_fn) = env.getmainargs_fn {
+            host_fn(argc, argv, envp, do_wildcard, start_info)
+        } else {
+            0
+        };
+        if !argc.is_null() && !argv.is_null() && !env.argv_cstrs.is_empty() {
+            *argc = env.argv_cstrs.len() as i32;
+            let mut ptrs_guard = env
+                .argv_ptrs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *argv = ptrs_guard.as_mut_ptr().cast::<*const u8>();
+        }
+        rc
+    }
+
+    unsafe extern "win64" fn hle_bcrypt_gen_random(
+        _h_algorithm: *mut c_void,
+        pb_buffer: *mut u8,
+        cb_buffer: u32,
+        _dw_flags: u32,
+    ) -> i32 {
+        if pb_buffer.is_null() {
+            return 0xC000_000Du32 as i32;
+        }
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return 0xC000_0001u32 as i32;
+        };
+        let slice = std::slice::from_raw_parts_mut(pb_buffer, cb_buffer as usize);
+        match al_hle::bcrypt_gen_random(slice, &env.recorder) {
+            Ok(status) => status as i32,
+            Err(_) => 0xC000_000Du32 as i32,
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct RawXInputGamepad {
+        w_buttons: u16,
+        b_left_trigger: u8,
+        b_right_trigger: u8,
+        s_thumb_lx: i16,
+        s_thumb_ly: i16,
+        s_thumb_rx: i16,
+        s_thumb_ry: i16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct RawXInputState {
+        dw_packet_number: u32,
+        gamepad: RawXInputGamepad,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct RawXInputVibration {
+        w_left_motor_speed: u16,
+        w_right_motor_speed: u16,
+    }
+
+    unsafe extern "win64" fn hle_xinput_get_state(
+        user_index: u32,
+        p_state: *mut RawXInputState,
+    ) -> u32 {
+        if p_state.is_null() {
+            return 87;
+        }
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return al_hle::ERROR_DEVICE_NOT_CONNECTED;
+        };
+        {
+            let poller = env
+                .xinput_poller
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = poller.poll_into(&env.input_runtime);
+        }
+        match env
+            .input_runtime
+            .xinput_get_state(user_index, &env.recorder)
+        {
+            Ok(st) => {
+                ptr::write_unaligned(
+                    p_state,
+                    RawXInputState {
+                        dw_packet_number: st.packet_number,
+                        gamepad: RawXInputGamepad {
+                            w_buttons: st.gamepad.buttons,
+                            b_left_trigger: st.gamepad.left_trigger,
+                            b_right_trigger: st.gamepad.right_trigger,
+                            s_thumb_lx: st.gamepad.thumb_lx,
+                            s_thumb_ly: st.gamepad.thumb_ly,
+                            s_thumb_rx: st.gamepad.thumb_rx,
+                            s_thumb_ry: st.gamepad.thumb_ry,
+                        },
+                    },
+                );
+                0
+            }
+            Err(code) => code,
+        }
+    }
+
+    unsafe extern "win64" fn hle_xinput_set_state(
+        user_index: u32,
+        p_vibration: *const RawXInputVibration,
+    ) -> u32 {
+        if p_vibration.is_null() {
+            return 87;
+        }
+        let vib = ptr::read_unaligned(p_vibration);
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return al_hle::ERROR_DEVICE_NOT_CONNECTED;
+        };
+        match env.input_runtime.xinput_set_state(
+            user_index,
+            u32::from(vib.w_left_motor_speed),
+            u32::from(vib.w_right_motor_speed),
+            &env.recorder,
+        ) {
+            Ok(_) => {
+                let poller = env
+                    .xinput_poller
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _ = poller.forward_rumble(&env.input_runtime, user_index);
+                0
+            }
+            Err(code) => code,
+        }
+    }
+
+    unsafe extern "win64" fn hle_xinput_get_capabilities(
+        user_index: u32,
+        flags: u32,
+        p_caps: *mut [u8; 20],
+    ) -> u32 {
+        if p_caps.is_null() {
+            return 87;
+        }
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return al_hle::ERROR_DEVICE_NOT_CONNECTED;
+        };
+        match env
+            .input_runtime
+            .xinput_get_capabilities(user_index, flags, &env.recorder)
+        {
+            Ok(caps) => {
+                let mut raw = [0u8; 20];
+                raw[0] = caps.dev_type;
+                raw[1] = caps.sub_type;
+                raw[2..4].copy_from_slice(&caps.flags.to_le_bytes());
+                ptr::write_unaligned(p_caps, raw);
+                0
+            }
+            Err(code) => code,
+        }
+    }
+
+    // ---- D3D12 / DXGI / XAudio2 / GameInput COM Factory Hooks ----
+
+    unsafe extern "win64" fn hle_create_dxgi_factory(
+        _riid: *const c_void,
+        pp_factory: *mut *mut c_void,
+    ) -> i32 {
+        if pp_factory.is_null() {
+            return al_hle::d3d12_com::E_POINTER;
+        }
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return al_hle::d3d12_com::E_FAIL;
+        };
+        let ptr = env.d3d12_com.create_dxgi_factory4();
+        *pp_factory = ptr.cast::<c_void>();
+        0
+    }
+
+    unsafe extern "win64" fn hle_create_dxgi_factory2(
+        _flags: u32,
+        _riid: *const c_void,
+        pp_factory: *mut *mut c_void,
+    ) -> i32 {
+        hle_create_dxgi_factory(_riid, pp_factory)
+    }
+
+    unsafe extern "win64" fn hle_d3d12_create_device(
+        _p_adapter: *mut c_void,
+        _minimum_feature_level: u32,
+        _riid: *const c_void,
+        pp_device: *mut *mut c_void,
+    ) -> i32 {
+        if pp_device.is_null() {
+            return al_hle::d3d12_com::E_POINTER;
+        }
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return al_hle::d3d12_com::E_FAIL;
+        };
+        let ptr = env.d3d12_com.create_d3d12_device();
+        *pp_device = ptr.cast::<c_void>();
+        0
+    }
+
+    unsafe extern "win64" fn hle_d3d12_serialize_root_signature(
+        _p_desc: *const c_void,
+        version: u32,
+        pp_blob: *mut *mut c_void,
+        pp_error_blob: *mut *mut c_void,
+    ) -> i32 {
+        if pp_blob.is_null() {
+            return al_hle::d3d12_com::E_POINTER;
+        }
+        if !pp_error_blob.is_null() {
+            *pp_error_blob = ptr::null_mut();
+        }
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return al_hle::d3d12_com::E_FAIL;
+        };
+        let ptr = env.d3d12_com.serialize_root_signature_blob(version);
+        *pp_blob = ptr.cast::<c_void>();
+        0
+    }
+
+    unsafe extern "win64" fn hle_d3d12_serialize_versioned_root_signature(
+        _p_desc: *const c_void,
+        pp_blob: *mut *mut c_void,
+        pp_error_blob: *mut *mut c_void,
+    ) -> i32 {
+        hle_d3d12_serialize_root_signature(_p_desc, 1, pp_blob, pp_error_blob)
+    }
+
+    unsafe extern "win64" fn hle_xaudio2_create(
+        pp_xa2: *mut *mut c_void,
+        _flags: u32,
+        _processor: u32,
+    ) -> i32 {
+        if pp_xa2.is_null() {
+            return al_hle::d3d12_com::E_POINTER;
+        }
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return al_hle::d3d12_com::E_FAIL;
+        };
+        *pp_xa2 = env.audio_input_com.alloc_xaudio2_com().cast::<c_void>();
+        0
+    }
+
+    unsafe extern "win64" fn hle_gameinput_create(pp_gi: *mut *mut c_void) -> i32 {
+        if pp_gi.is_null() {
+            return al_hle::d3d12_com::E_POINTER;
+        }
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return al_hle::d3d12_com::E_FAIL;
+        };
+        *pp_gi = env.audio_input_com.alloc_game_input_com().cast::<c_void>();
+        0
+    }
+
+    // ---- Winsock2 Loopback-Enforced HLE Wrappers ----
+
+    unsafe fn is_sockaddr_loopback_or_unspecified(addr: *const u8, addrlen: i32) -> bool {
+        if addr.is_null() || addrlen < 8 {
+            return false;
+        }
+        let family = u16::from_le_bytes([*addr, *addr.add(1)]);
+        if family == 2 && addrlen >= 8 {
+            // AF_INET: sin_addr at bytes [4..8]
+            let b0 = *addr.add(4);
+            let b1 = *addr.add(5);
+            let b2 = *addr.add(6);
+            let b3 = *addr.add(7);
+            return b0 == 127 || (b0 == 0 && b1 == 0 && b2 == 0 && b3 == 0);
+        }
+        if family == 23 && addrlen >= 24 {
+            // AF_INET6: sin6_addr at bytes [8..24]
+            let bytes = std::slice::from_raw_parts(addr.add(8), 16);
+            let is_v6_loopback = bytes[..15].iter().all(|&x| x == 0) && bytes[15] == 1;
+            let is_v6_any = bytes.iter().all(|&x| x == 0);
+            return is_v6_loopback || is_v6_any;
+        }
+        false
+    }
+
+    unsafe extern "win64" fn hle_ws2_startup(ver: u16, data: *mut c_void) -> i32 {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            env.recorder
+                .record_hle_call("ws2_32.dll", "WSAStartup", HleCallDisposition::Handled);
+            if let Some(f) = env.ws2.wsa_startup {
+                return f(ver, data);
+            }
+        }
+        -1
+    }
+
+    unsafe extern "win64" fn hle_ws2_cleanup() -> i32 {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            env.recorder
+                .record_hle_call("ws2_32.dll", "WSACleanup", HleCallDisposition::Handled);
+            if let Some(f) = env.ws2.wsa_cleanup {
+                return f();
+            }
+        }
+        -1
+    }
+
+    unsafe extern "win64" fn hle_ws2_get_last_error() -> i32 {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            if let Some(f) = env.ws2.wsa_get_last_error {
+                return f();
+            }
+        }
+        0
+    }
+
+    unsafe extern "win64" fn hle_ws2_set_last_error(err: i32) {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            if let Some(f) = env.ws2.wsa_set_last_error {
+                f(err);
+            }
+        }
+    }
+
+    unsafe extern "win64" fn hle_ws2_socket(af: i32, ty: i32, proto: i32) -> usize {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            env.recorder
+                .record_hle_call("ws2_32.dll", "socket", HleCallDisposition::Handled);
+            if let Some(f) = env.ws2.socket {
+                return f(af, ty, proto);
+            }
+        }
+        usize::MAX
+    }
+
+    unsafe extern "win64" fn hle_ws2_closesocket(s: usize) -> i32 {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            if let Some(f) = env.ws2.closesocket {
+                return f(s);
+            }
+        }
+        -1
+    }
+
+    unsafe extern "win64" fn hle_ws2_bind(s: usize, name: *const u8, namelen: i32) -> i32 {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            if !is_sockaddr_loopback_or_unspecified(name, namelen) {
+                env.recorder.record_hle_call(
+                    "ws2_32.dll",
+                    "bind_blocked_ext",
+                    HleCallDisposition::Handled,
+                );
+                if let Some(set_err) = env.ws2.wsa_set_last_error {
+                    set_err(10065);
+                }
+                return -1;
+            }
+            env.recorder
+                .record_hle_call("ws2_32.dll", "bind", HleCallDisposition::Handled);
+            if let Some(f) = env.ws2.bind {
+                return f(s, name, namelen);
+            }
+        }
+        -1
+    }
+
+    unsafe extern "win64" fn hle_ws2_connect(s: usize, name: *const u8, namelen: i32) -> i32 {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            if !is_sockaddr_loopback_or_unspecified(name, namelen) {
+                env.recorder.record_hle_call(
+                    "ws2_32.dll",
+                    "connect_blocked_ext",
+                    HleCallDisposition::Handled,
+                );
+                if let Some(set_err) = env.ws2.wsa_set_last_error {
+                    set_err(10065);
+                }
+                return -1;
+            }
+            env.recorder
+                .record_hle_call("ws2_32.dll", "connect", HleCallDisposition::Handled);
+            if let Some(f) = env.ws2.connect {
+                return f(s, name, namelen);
+            }
+        }
+        -1
+    }
+
+    unsafe extern "win64" fn hle_ws2_listen(s: usize, backlog: i32) -> i32 {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            if let Some(f) = env.ws2.listen {
+                return f(s, backlog);
+            }
+        }
+        -1
+    }
+
+    unsafe extern "win64" fn hle_ws2_accept(s: usize, addr: *mut u8, addrlen: *mut i32) -> usize {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            if let Some(f) = env.ws2.accept {
+                return f(s, addr, addrlen);
+            }
+        }
+        usize::MAX
+    }
+
+    unsafe extern "win64" fn hle_ws2_getsockname(
+        s: usize,
+        name: *mut u8,
+        namelen: *mut i32,
+    ) -> i32 {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            if let Some(f) = env.ws2.getsockname {
+                return f(s, name, namelen);
+            }
+        }
+        -1
+    }
+
+    unsafe extern "win64" fn hle_ws2_ioctlsocket(s: usize, cmd: i32, argp: *mut u32) -> i32 {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            if let Some(f) = env.ws2.ioctlsocket {
+                return f(s, cmd, argp);
+            }
+        }
+        -1
+    }
+
+    unsafe extern "win64" fn hle_ws2_select(
+        nfds: i32,
+        readfds: *mut c_void,
+        writefds: *mut c_void,
+        exceptfds: *mut c_void,
+        timeout: *const c_void,
+    ) -> i32 {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            if let Some(f) = env.ws2.select {
+                return f(nfds, readfds, writefds, exceptfds, timeout);
+            }
+        }
+        -1
+    }
+
+    unsafe extern "win64" fn hle_ws2_send(s: usize, buf: *const u8, len: i32, flags: i32) -> i32 {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            if let Some(f) = env.ws2.send {
+                return f(s, buf, len, flags);
+            }
+        }
+        -1
+    }
+
+    unsafe extern "win64" fn hle_ws2_recv(s: usize, buf: *mut u8, len: i32, flags: i32) -> i32 {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            if let Some(f) = env.ws2.recv {
+                return f(s, buf, len, flags);
+            }
+        }
+        -1
+    }
+
+    unsafe extern "win64" fn hle_ws2_sendto(
+        s: usize,
+        buf: *const u8,
+        len: i32,
+        flags: i32,
+        to: *const u8,
+        tolen: i32,
+    ) -> i32 {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            if !to.is_null() && !is_sockaddr_loopback_or_unspecified(to, tolen) {
+                if let Some(set_err) = env.ws2.wsa_set_last_error {
+                    set_err(10065);
+                }
+                return -1;
+            }
+            if let Some(f) = env.ws2.sendto {
+                return f(s, buf, len, flags, to, tolen);
+            }
+        }
+        -1
+    }
+
+    unsafe extern "win64" fn hle_ws2_recvfrom(
+        s: usize,
+        buf: *mut u8,
+        len: i32,
+        flags: i32,
+        from: *mut u8,
+        fromlen: *mut i32,
+    ) -> i32 {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            if let Some(f) = env.ws2.recvfrom {
+                return f(s, buf, len, flags, from, fromlen);
+            }
+        }
+        -1
+    }
+
+    fn hle_target_addr_for(
+        canonical_dll: &str,
+        sym_name: &str,
+        host_dx_passthrough: bool,
+    ) -> Option<u64> {
+        let addr: usize = match (canonical_dll, sym_name) {
+            ("kernel32.dll" | "kernelbase.dll", "GetModuleHandleA") => {
+                hle_get_module_handle_a as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "GetModuleHandleW") => {
+                hle_get_module_handle_w as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "GetModuleHandleExA") => {
+                hle_get_module_handle_ex_a as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "GetModuleHandleExW") => {
+                hle_get_module_handle_ex_w as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "GetModuleFileNameA") => {
+                hle_get_module_file_name_a as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "GetModuleFileNameW") => {
+                hle_get_module_file_name_w as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "LoadLibraryA") => {
+                hle_load_library_a as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "LoadLibraryW") => {
+                hle_load_library_w as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "LoadLibraryExA") => {
+                hle_load_library_ex_a as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "LoadLibraryExW") => {
+                hle_load_library_ex_w as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "FreeLibrary") => {
+                hle_free_library as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "GetProcAddress") => {
+                hle_get_proc_address as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "GetCommandLineA") => {
+                hle_get_command_line_a as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "GetCommandLineW") => {
+                hle_get_command_line_w as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll" | "ntdll.dll", "RtlLookupFunctionEntry") => {
+                hle_rtl_lookup_function_entry as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "CreateThread") => {
+                hle_create_thread as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "ExitProcess") => {
+                hle_exit_process as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "TerminateProcess") => {
+                hle_terminate_process as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "AddVectoredExceptionHandler") => {
+                hle_add_vectored_exception_handler as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "RemoveVectoredExceptionHandler") => {
+                hle_remove_vectored_exception_handler as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "SetUnhandledExceptionFilter") => {
+                hle_set_unhandled_exception_filter as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "FlsAlloc") => hle_fls_alloc as *const () as usize,
+            ("kernel32.dll" | "kernelbase.dll", "FlsFree") => hle_fls_free as *const () as usize,
+            ("msvcrt.dll" | "ucrtbase.dll", "exit") => hle_msvcrt_exit as *const () as usize,
+            ("msvcrt.dll" | "ucrtbase.dll", "_exit") => {
+                hle_msvcrt_underscore_exit as *const () as usize
+            }
+            ("msvcrt.dll" | "ucrtbase.dll", "abort") => hle_msvcrt_abort as *const () as usize,
+            ("msvcrt.dll" | "ucrtbase.dll", "__getmainargs") => {
+                hle_msvcrt_getmainargs as *const () as usize
+            }
+            ("msvcrt.dll" | "ucrtbase.dll", "_onexit") => hle_msvcrt_onexit as *const () as usize,
+            ("msvcrt.dll" | "ucrtbase.dll", "atexit") => hle_msvcrt_atexit as *const () as usize,
+            ("msvcrt.dll" | "ucrtbase.dll", "_cexit") => hle_msvcrt_cexit as *const () as usize,
+            ("msvcrt.dll" | "ucrtbase.dll", "_amsg_exit") => {
+                hle_msvcrt_amsg_exit as *const () as usize
+            }
+            ("msvcrt.dll" | "ucrtbase.dll", "__setusermatherr") => {
+                hle_msvcrt_setusermatherr as *const () as usize
+            }
+            ("msvcrt.dll" | "ucrtbase.dll", "signal") => hle_msvcrt_signal as *const () as usize,
+            ("bcrypt.dll", "BCryptGenRandom") => hle_bcrypt_gen_random as *const () as usize,
+            ("xinput1_4.dll" | "xinput1_3.dll" | "xinput9_1_0.dll", "XInputGetState") => {
+                hle_xinput_get_state as *const () as usize
+            }
+            ("xinput1_4.dll" | "xinput1_3.dll" | "xinput9_1_0.dll", "XInputSetState") => {
+                hle_xinput_set_state as *const () as usize
+            }
+            ("xinput1_4.dll" | "xinput1_3.dll" | "xinput9_1_0.dll", "XInputGetCapabilities") => {
+                hle_xinput_get_capabilities as *const () as usize
+            }
+            ("dxgi.dll", "CreateDXGIFactory" | "CreateDXGIFactory1") if !host_dx_passthrough => {
+                hle_create_dxgi_factory as *const () as usize
+            }
+            ("dxgi.dll", "CreateDXGIFactory2") if !host_dx_passthrough => {
+                hle_create_dxgi_factory2 as *const () as usize
+            }
+            ("d3d12.dll", "D3D12CreateDevice") if !host_dx_passthrough => {
+                hle_d3d12_create_device as *const () as usize
+            }
+            ("d3d12.dll", "D3D12SerializeRootSignature") if !host_dx_passthrough => {
+                hle_d3d12_serialize_root_signature as *const () as usize
+            }
+            ("d3d12.dll", "D3D12SerializeVersionedRootSignature") if !host_dx_passthrough => {
+                hle_d3d12_serialize_versioned_root_signature as *const () as usize
+            }
+            ("xaudio2_9.dll" | "xaudio2_9redist.dll", "XAudio2Create") => {
+                hle_xaudio2_create as *const () as usize
+            }
+            ("gameinput.dll", "GameInputCreate") => hle_gameinput_create as *const () as usize,
+            ("ws2_32.dll" | "wsock32.dll", "WSAStartup") => hle_ws2_startup as *const () as usize,
+            ("ws2_32.dll" | "wsock32.dll", "WSACleanup") => hle_ws2_cleanup as *const () as usize,
+            ("ws2_32.dll" | "wsock32.dll", "WSAGetLastError") => {
+                hle_ws2_get_last_error as *const () as usize
+            }
+            ("ws2_32.dll" | "wsock32.dll", "WSASetLastError") => {
+                hle_ws2_set_last_error as *const () as usize
+            }
+            ("ws2_32.dll" | "wsock32.dll", "socket") => hle_ws2_socket as *const () as usize,
+            ("ws2_32.dll" | "wsock32.dll", "closesocket") => {
+                hle_ws2_closesocket as *const () as usize
+            }
+            ("ws2_32.dll" | "wsock32.dll", "bind") => hle_ws2_bind as *const () as usize,
+            ("ws2_32.dll" | "wsock32.dll", "connect") => hle_ws2_connect as *const () as usize,
+            ("ws2_32.dll" | "wsock32.dll", "listen") => hle_ws2_listen as *const () as usize,
+            ("ws2_32.dll" | "wsock32.dll", "accept") => hle_ws2_accept as *const () as usize,
+            ("ws2_32.dll" | "wsock32.dll", "getsockname") => {
+                hle_ws2_getsockname as *const () as usize
+            }
+            ("ws2_32.dll" | "wsock32.dll", "ioctlsocket") => {
+                hle_ws2_ioctlsocket as *const () as usize
+            }
+            ("ws2_32.dll" | "wsock32.dll", "select") => hle_ws2_select as *const () as usize,
+            ("ws2_32.dll" | "wsock32.dll", "send") => hle_ws2_send as *const () as usize,
+            ("ws2_32.dll" | "wsock32.dll", "recv") => hle_ws2_recv as *const () as usize,
+            ("ws2_32.dll" | "wsock32.dll", "sendto") => hle_ws2_sendto as *const () as usize,
+            ("ws2_32.dll" | "wsock32.dll", "recvfrom") => hle_ws2_recvfrom as *const () as usize,
+            _ => return None,
+        };
+        Some(addr as u64)
+    }
+
+    const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
+        ("kernel32.dll", "GetModuleHandleA"),
+        ("kernel32.dll", "GetModuleHandleW"),
+        ("kernel32.dll", "GetModuleHandleExA"),
+        ("kernel32.dll", "GetModuleHandleExW"),
+        ("kernel32.dll", "GetModuleFileNameA"),
+        ("kernel32.dll", "GetModuleFileNameW"),
+        ("kernel32.dll", "LoadLibraryA"),
+        ("kernel32.dll", "LoadLibraryW"),
+        ("kernel32.dll", "LoadLibraryExA"),
+        ("kernel32.dll", "LoadLibraryExW"),
+        ("kernel32.dll", "FreeLibrary"),
+        ("kernel32.dll", "GetProcAddress"),
+        ("kernel32.dll", "GetCommandLineA"),
+        ("kernel32.dll", "GetCommandLineW"),
+        ("kernel32.dll", "RtlLookupFunctionEntry"),
+        ("kernel32.dll", "CreateThread"),
+        ("kernel32.dll", "ExitProcess"),
+        ("kernel32.dll", "TerminateProcess"),
+        ("ntdll.dll", "RtlLookupFunctionEntry"),
+        ("bcrypt.dll", "BCryptGenRandom"),
+        ("xinput1_4.dll", "XInputGetState"),
+        ("xinput1_4.dll", "XInputSetState"),
+        ("xinput1_4.dll", "XInputGetCapabilities"),
+        ("xinput1_3.dll", "XInputGetState"),
+        ("xinput1_3.dll", "XInputSetState"),
+        ("xinput9_1_0.dll", "XInputGetState"),
+        ("xinput9_1_0.dll", "XInputSetState"),
+        ("dxgi.dll", "CreateDXGIFactory"),
+        ("dxgi.dll", "CreateDXGIFactory1"),
+        ("dxgi.dll", "CreateDXGIFactory2"),
+        ("d3d12.dll", "D3D12CreateDevice"),
+        ("d3d12.dll", "D3D12SerializeRootSignature"),
+        ("d3d12.dll", "D3D12SerializeVersionedRootSignature"),
+        ("xaudio2_9.dll", "XAudio2Create"),
+        ("xaudio2_9redist.dll", "XAudio2Create"),
+        ("gameinput.dll", "GameInputCreate"),
+    ];
+
+    struct GuestMainThreadArgs {
+        env: Arc<ExternalExecEnv>,
+        entry_addr: u64,
+    }
+
+    unsafe extern "win64" fn guest_main_thread_entry(raw: *mut c_void) -> u32 {
+        let (static_tls, tls_callback_vas, guest_base, entry_addr) = {
+            let args = Box::from_raw(raw.cast::<GuestMainThreadArgs>());
+            (
+                args.env.static_tls.clone(),
+                args.env.tls_callback_vas.clone(),
+                args.env.guest_base,
+                args.entry_addr,
+            )
+        };
+        let _tls_guard = GuestThreadTlsGuard::enter(static_tls.as_ref());
+        run_tls_callbacks(&tls_callback_vas, guest_base, 1);
+
+        let entry_fn: unsafe extern "win64" fn() -> u32 =
+            std::mem::transmute::<usize, unsafe extern "win64" fn() -> u32>(entry_addr as usize);
+        let ret = entry_fn();
+
+        if let Some(env) = ExternalExecEnv::get_env() {
+            env.guest_exit_code.store(ret, Ordering::Release);
+            env.guest_exited.store(true, Ordering::Release);
+            *env.exit_via
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = "EntryReturn".to_owned();
+            env.run_guest_onexit_callbacks();
+            if let Some(flush) = env.flushall_fn {
+                let _ = flush();
+            }
+        }
+        run_tls_callbacks(&tls_callback_vas, guest_base, 0);
+        ret
+    }
+
+    fn find_exec_slack_rva(pe: &Pe64Image, mapped: &[u8]) -> Option<u32> {
+        const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+        let exec_sec = pe
+            .sections
+            .iter()
+            .find(|s| (s.characteristics & IMAGE_SCN_MEM_EXECUTE) != 0)?;
+        let start = exec_sec.virtual_address as usize;
+        let end = start
+            .saturating_add(exec_sec.mapped_span() as usize)
+            .min(mapped.len());
+        if end <= start + 64 {
+            return None;
+        }
+        let slice = &mapped[start..end];
+        let mut run = 0usize;
+        for (idx, &b) in slice.iter().enumerate() {
+            if b == 0xCC || b == 0x00 {
+                run += 1;
+                if run >= 128 {
+                    let raw_rva = start + idx + 1 - run;
+                    let aligned = (raw_rva + 31) & !15;
+                    if aligned + 96 <= end {
+                        return Some(aligned as u32);
+                    }
+                }
+            } else {
+                run = 0;
+            }
+        }
+        None
+    }
+
+    fn format_guest_cmdline(guest_exe_path: &str, args: &[String]) -> String {
+        let mut cmd = if guest_exe_path.contains(' ') {
+            format!("\"{guest_exe_path}\"")
+        } else {
+            guest_exe_path.to_owned()
+        };
+        for arg in args {
+            cmd.push(' ');
+            if arg.is_empty() || arg.contains(' ') || arg.contains('\t') {
+                cmd.push('"');
+                for ch in arg.chars() {
+                    if ch == '"' {
+                        cmd.push_str("\\\"");
+                    } else {
+                        cmd.push(ch);
+                    }
+                }
+                cmd.push('"');
+            } else {
+                cmd.push_str(arg);
+            }
+        }
+        cmd
+    }
+
+    pub(super) fn run_native_win64(
+        pe_bytes: &[u8],
+        mut inspection: ExternalPe64Inspection,
+        guest_exe_path: &str,
+        config: &ExternalExecConfig,
+    ) -> Result<ExternalExecReport, AlError> {
+        let _serial = EXEC_SERIAL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let wall_start = Instant::now();
+
+        let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+            format!("al-run-exec-{}", inspection.binary_name),
+            "AnotherLayer",
+            build_info().crate_version,
+            detect_host_cpu_features(),
+            false,
+            if config.live_gpu {
+                RunKind::LiveHardware
+            } else {
+                RunKind::SyntheticUnitHarness
+            },
+        ));
+
+        let mut d3d12_device_name = None;
+        let mut d3d12_luid_hex = None;
+        let mut d3d12_shader_model = None;
+        let mut d3d12_dxr_tier = None;
+        let mut d3d12_budget_bytes = 0u64;
+        let mut d3d12_usage_bytes = 0u64;
+
+        let (caps, budget, vk_dev, vk_api_version, vk_vendor_id, vk_device_id) = if config.live_gpu
+        {
+            let dev = VulkanDevice::new_best_hardware(Some(&recorder))?;
+            let info = dev.adapter_info();
+            let ver = info.api_version_string();
+            let (vid, did) = (info.vendor_id, info.device_id);
+            if let Ok(d3d_dev) = D3D12Device::new_best_hardware(Some(&recorder)) {
+                let dinfo = d3d_dev.adapter_info();
+                let dcaps = d3d_dev.capabilities().d3d12;
+                d3d12_device_name = Some(dinfo.description.clone());
+                d3d12_luid_hex = Some(
+                    dinfo
+                        .adapter_luid
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect(),
+                );
+                d3d12_shader_model =
+                    dcaps.map(|c| format!("{}.{}", c.shader_model_major, c.shader_model_minor));
+                d3d12_dxr_tier = dcaps.map(|c| u32::from(c.dxr_tier));
+                if let Ok(db) = d3d_dev.query_memory_budget() {
+                    d3d12_budget_bytes = db.budget_bytes;
+                    d3d12_usage_bytes = db.used_bytes;
+                }
+            }
+            let caps = dev.capabilities().clone();
+            let budget = dev.query_memory_budget()?;
+            (caps, budget, Some(dev), ver, vid, did)
+        } else {
+            let sim = SimulatedRhiDevice::vulkan_baseline(
+                "AnotherLayer Simulated Vulkan 1.4",
+                8 * 1024 * 1024 * 1024,
+            );
+            (
+                sim.capabilities().clone(),
+                sim.query_memory_budget()?,
+                None,
+                "1.4.0".to_owned(),
+                0x10DE,
+                0x0000,
+            )
+        };
+
+        let gpu_device_name = caps.device_name.clone();
+        let vk_luid_hex: String = caps
+            .adapter_luid
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let vk_budget_bytes = budget.budget_bytes;
+
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let cache_dir = std::env::temp_dir().join(format!("al_ext_exec_alsc_{uniq}"));
+        let shader_cache = Arc::new(LocalShaderCache::new(&cache_dir)?);
+        let d3d12_com = D3D12ComBridge::new(caps, budget, vk_dev, None, recorder.clone())?;
+        d3d12_com.attach_shader_cache(shader_cache);
+
+        let input_runtime = Arc::new(InputRuntime::new());
+        let audio_input_com =
+            AudioInputComBridge::new(recorder.clone(), Arc::clone(&input_runtime));
+        let xinput_poller = Win32XInputPoller::open_or_stub();
+        let _ = xinput_poller.poll_into(&input_runtime);
+
+        // 1. Parse + map PE64 with strict W^X, relocations, static TLS, and AMD-ISA rewrite
+        let pe = Pe64Image::parse(pe_bytes)?;
+        let mut mapped = MappedPe64Image::map_from_pe(pe_bytes, &pe, Some(&recorder))?;
+        let actual_base = mapped.base_addr();
+        let reloc_table = parse_base_relocations(pe_bytes, &pe)?;
+        let reloc_report = {
+            let slice = mapped.as_mut_slice()?;
+            apply_base_relocations(
+                slice,
+                &reloc_table,
+                pe.optional.image_base,
+                actual_base,
+                Some(&recorder),
+            )?
+        };
+
+        let tls_plan = parse_static_tls(pe_bytes, &pe, Some(&recorder))?;
+        let (static_tls, tls_callback_vas) = if let Some(plan) = tls_plan {
+            let mgr = TlsSlotManager::new(plan.clone(), GUEST_TLS_INDEX);
+            {
+                let slice = mapped.as_mut_slice()?;
+                mgr.install_index_in_image(slice)?;
+            }
+            let cb_vas: Vec<u64> = plan
+                .callback_rvas
+                .iter()
+                .map(|&rva| actual_base.wrapping_add(u64::from(rva)))
+                .collect();
+            let per_thread = Arc::new(PerThreadStaticTls::new(
+                plan.template_data,
+                plan.zero_fill_bytes,
+            ));
+            (Some(per_thread), cb_vas)
+        } else {
+            (None, Vec::new())
+        };
+
+        let pdata_scan = scan_pdata_amd_isa(pe_bytes, &pe, Some(&recorder))?;
+        let trampoline_cursor = find_exec_slack_rva(&pe, mapped.as_slice());
+        let isa_rewrite_plan = {
+            let slice = mapped.as_mut_slice()?;
+            rewrite_amd_isa_in_mapped_image(slice, &pdata_scan, trampoline_cursor, Some(&recorder))?
+        };
+
+        // 2. Register .pdata SEH functions in both HLE SysServicesRuntime and Windows OS unwinder
+        let next_handle = Arc::new(AtomicU64::new(0x5000_0000));
+        let threading = Arc::new(al_hle::ThreadingRuntime::new(Arc::clone(&next_handle)));
+        let sys_services = Arc::new(SysServicesRuntime::new(next_handle, threading));
+        sys_services.register_unwind_table(
+            actual_base,
+            u64::from(pe.optional.size_of_image),
+            pdata_scan.runtime_functions.clone(),
+        );
+        let seh_table =
+            SehUnwindTable::register(actual_base, &pdata_scan.runtime_functions, Some(&recorder))?;
+
+        // 3. Build guest command line + argc/argv + host runtime helpers
+        let cmdline_str = format_guest_cmdline(guest_exe_path, &config.guest_args);
+        let mut cmdline_a_vec = cmdline_str.as_bytes().to_vec();
+        cmdline_a_vec.push(0);
+        let mut cmdline_w_vec = cmdline_str.encode_utf16().collect::<Vec<u16>>();
+        cmdline_w_vec.push(0);
+
+        let mut argv_cstrs = Vec::with_capacity(1 + config.guest_args.len());
+        let mut exe_c = guest_exe_path.as_bytes().to_vec();
+        exe_c.push(0);
+        argv_cstrs.push(Pin::new(exe_c.into_boxed_slice()));
+        for a in &config.guest_args {
+            let mut v = a.as_bytes().to_vec();
+            v.push(0);
+            argv_cstrs.push(Pin::new(v.into_boxed_slice()));
+        }
+        let mut ptrs: Vec<usize> = argv_cstrs.iter().map(|s| s.as_ptr() as usize).collect();
+        ptrs.push(0);
+
+        let ws2 = unsafe { Ws2Procs::load() };
+        let (flushall_fn, getmainargs_fn) = unsafe {
+            let h_crt = LoadLibraryA(c"msvcrt.dll".as_ptr().cast::<u8>());
+            if h_crt.is_null() {
+                (None, None)
+            } else {
+                let p_flush = GetProcAddress(h_crt, c"_flushall".as_ptr().cast::<u8>());
+                let p_gma = GetProcAddress(h_crt, c"__getmainargs".as_ptr().cast::<u8>());
+                (
+                    (!p_flush.is_null()).then(|| {
+                        std::mem::transmute::<*const c_void, unsafe extern "win64" fn() -> i32>(
+                            p_flush,
+                        )
+                    }),
+                    (!p_gma.is_null()).then(|| {
+                        std::mem::transmute::<
+                            *const c_void,
+                            unsafe extern "win64" fn(
+                                *mut i32,
+                                *mut *mut *const u8,
+                                *mut *mut *const u8,
+                                i32,
+                                *mut c_void,
+                            ) -> i32,
+                        >(p_gma)
+                    }),
+                )
+            }
+        };
+
+        let mut synthetic_hmods = BTreeMap::new();
+        let mut hmod_to_canonical = BTreeMap::new();
+        let mut next_syn = HLE_SYNTHETIC_HMOD_BASE;
+        let mut register_syn = |dll: &str| {
+            let h = next_syn;
+            next_syn += 0x10000;
+            synthetic_hmods.insert(dll.to_owned(), h);
+            hmod_to_canonical.insert(h, dll.to_owned());
+        };
+        if !config.host_dx_passthrough {
+            register_syn("d3d12.dll");
+            register_syn("dxgi.dll");
+        }
+        register_syn("xinput1_4.dll");
+        register_syn("xinput1_3.dll");
+        register_syn("xinput9_1_0.dll");
+        register_syn("xaudio2_9.dll");
+        register_syn("xaudio2_9redist.dll");
+        register_syn("gameinput.dll");
+
+        let env = Arc::new(ExternalExecEnv {
+            recorder: recorder.clone(),
+            guest_base: actual_base,
+            guest_size: u64::from(pe.optional.size_of_image),
+            guest_exe_path: guest_exe_path.to_owned(),
+            cmdline_a: Pin::new(cmdline_a_vec.into_boxed_slice()),
+            cmdline_w: Pin::new(cmdline_w_vec.into_boxed_slice()),
+            argv_cstrs,
+            argv_ptrs: Mutex::new(Pin::new(ptrs.into_boxed_slice())),
+            static_tls,
+            tls_callback_vas,
+            sys_services,
+            d3d12_com,
+            audio_input_com,
+            input_runtime,
+            xinput_poller: Mutex::new(xinput_poller),
+            ws2,
+            flushall_fn,
+            getmainargs_fn,
+            pinned_pdata: Mutex::new(BTreeMap::new()),
+            hle_thunks: Mutex::new(BTreeMap::new()),
+            synthetic_hmods: Mutex::new(synthetic_hmods),
+            hmod_to_canonical: Mutex::new(hmod_to_canonical),
+            guest_veh_handles: Mutex::new(Vec::new()),
+            orig_unhandled_filter: Mutex::new(None),
+            guest_fls_indices: Mutex::new(Vec::new()),
+            guest_onexit_callbacks: Mutex::new(Vec::new()),
+            guest_signal_handlers: Mutex::new(BTreeMap::new()),
+            counters: Mutex::new(Vec::new()),
+            dynamic_load_library_calls: AtomicU64::new(0),
+            dynamic_get_proc_address_calls: AtomicU64::new(0),
+            guest_exited: AtomicBool::new(false),
+            guest_exit_code: AtomicU32::new(0),
+            exit_via: Mutex::new("EntryReturn".to_owned()),
+        });
+
+        // 4. Allocate RX thunk arena, pre-emit HLE catalog thunks, and bind EVERY IAT slot
+        let total_iat: usize = pe.imports.iter().map(|d| d.symbols.len()).sum();
+        let mut thunk_arena = ExecutableThunkArena::new(
+            ((total_iat + PRE_EMIT_HLE_CATALOG.len() + 16) * 48).max(8192),
+        )?;
+
+        {
+            let mut thunks = env
+                .hle_thunks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for &(dll, sym) in PRE_EMIT_HLE_CATALOG {
+                if let Some(target) = hle_target_addr_for(dll, sym, config.host_dx_passthrough) {
+                    let ctr =
+                        env.alloc_counter(dll, sym, ExternalSymbolBindingKind::HleIntercepted);
+                    let addr = emit_counter_tail_jump(&mut thunk_arena, ctr, target)?;
+                    thunks.insert((dll.to_owned(), sym.to_owned()), addr);
+                }
+            }
+        }
+
+        let mut resolved_total = 0usize;
+        let mut unresolved_list = Vec::new();
+        {
+            let mapped_slice = mapped.as_mut_slice()?;
+            let mut host_dll_cache: BTreeMap<String, *mut c_void> = BTreeMap::new();
+
+            for (desc_idx, desc) in pe.imports.iter().enumerate() {
+                if desc.first_thunk_rva == 0 && !desc.symbols.is_empty() {
+                    return Err(AlError::parse(
+                        "runtime::external_exec",
+                        format!("import `{}` missing FirstThunk (IAT) RVA", desc.dll_name),
+                    ));
+                }
+                let canonical = canonical_module_name(&desc.dll_name);
+                let host_hmod = *host_dll_cache
+                    .entry(desc.dll_name.clone())
+                    .or_insert_with(|| {
+                        let w = to_wide_z(&desc.dll_name);
+                        let mut h = unsafe { LoadLibraryW(w.as_ptr()) };
+                        if h.is_null() {
+                            let cw = to_wide_z(&canonical);
+                            h = unsafe { LoadLibraryW(cw.as_ptr()) };
+                        }
+                        if !h.is_null() {
+                            env.hmod_to_canonical
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .insert(h as usize as u64, canonical.clone());
+                        }
+                        h
+                    });
+
+                for (sym_idx, sym) in desc.symbols.iter().enumerate() {
+                    let sym_name = match sym {
+                        ImportSymbol::ByName { name, .. } => name.clone(),
+                        ImportSymbol::ByOrdinal(ord) => {
+                            resolve_ordinal_symbol(&desc.dll_name, *ord)
+                                .map_or_else(|| format!("#{ord}"), str::to_owned)
+                        }
+                    };
+                    let slot_rva = desc.first_thunk_rva.saturating_add((sym_idx as u32) * 8);
+                    let slot_off = slot_rva as usize;
+                    let slot_dst =
+                        mapped_slice
+                            .get_mut(slot_off..slot_off + 8)
+                            .ok_or_else(|| {
+                                AlError::parse(
+                                    "runtime::external_exec",
+                                    format!("IAT slot 0x{slot_rva:08x} out of bounds"),
+                                )
+                            })?;
+
+                    if let Some(hle_addr) = env.hle_thunk_for(&canonical, &sym_name) {
+                        slot_dst.copy_from_slice(&hle_addr.to_le_bytes());
+                        resolved_total += 1;
+                        continue;
+                    }
+                    if let Some(target) =
+                        hle_target_addr_for(&canonical, &sym_name, config.host_dx_passthrough)
+                    {
+                        let ctr = env.alloc_counter(
+                            &desc.dll_name,
+                            &sym_name,
+                            ExternalSymbolBindingKind::HleIntercepted,
+                        );
+                        let addr = emit_counter_tail_jump(&mut thunk_arena, ctr, target)?;
+                        env.hle_thunks
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert((canonical.clone(), sym_name.clone()), addr);
+                        slot_dst.copy_from_slice(&addr.to_le_bytes());
+                        resolved_total += 1;
+                        continue;
+                    }
+
+                    if host_hmod.is_null() {
+                        unresolved_list.push(format!("{}!{}", desc.dll_name, sym_name));
+                        continue;
+                    }
+                    let host_ptr = unsafe {
+                        match sym {
+                            ImportSymbol::ByName { name, .. } => {
+                                let mut c = name.as_bytes().to_vec();
+                                c.push(0);
+                                GetProcAddress(host_hmod, c.as_ptr())
+                            }
+                            ImportSymbol::ByOrdinal(ord) => {
+                                GetProcAddress(host_hmod, (*ord as usize) as *const u8)
+                            }
+                        }
+                    };
+                    if host_ptr.is_null() {
+                        unresolved_list.push(format!("{}!{}", desc.dll_name, sym_name));
+                        continue;
+                    }
+
+                    let mut mbi = MemoryBasicInformation::default();
+                    let q_ok = unsafe {
+                        VirtualQuery(
+                            host_ptr,
+                            &mut mbi,
+                            std::mem::size_of::<MemoryBasicInformation>(),
+                        )
+                    } > 0;
+                    let is_exec = q_ok && is_executable_protect(mbi.protect);
+                    let host_addr = host_ptr as usize as u64;
+
+                    if !is_exec
+                        || is_known_crt_data_export(&canonical, &sym_name)
+                        || is_direct_unwind_intrinsic(&sym_name)
+                    {
+                        let kind = if !is_exec || is_known_crt_data_export(&canonical, &sym_name) {
+                            ExternalSymbolBindingKind::HostForwardedData
+                        } else {
+                            ExternalSymbolBindingKind::HostForwardedFunc
+                        };
+                        if let Some(dll_audit) = inspection.per_dll.get_mut(desc_idx) {
+                            if let Some(sb) = dll_audit.symbols.get_mut(sym_idx) {
+                                sb.kind = kind;
+                            }
+                        }
+                        slot_dst.copy_from_slice(&host_addr.to_le_bytes());
+                    } else {
+                        let ctr = env.alloc_counter(
+                            &desc.dll_name,
+                            &sym_name,
+                            ExternalSymbolBindingKind::HostForwardedFunc,
+                        );
+                        let addr = emit_counter_tail_jump(&mut thunk_arena, ctr, host_addr)?;
+                        slot_dst.copy_from_slice(&addr.to_le_bytes());
+                    }
+                    resolved_total += 1;
+                }
+            }
+        }
+
+        if !unresolved_list.is_empty() {
+            return Err(AlError::new(
+                ErrorKind::Unsupported,
+                "runtime::external_exec",
+                format!(
+                    "{} unresolved PE64 imports: {}",
+                    unresolved_list.len(),
+                    unresolved_list.join(", ")
+                ),
+            ));
+        }
+
+        // 5. Lock W^X on BOTH thunk arena and mapped PE64 sections (never RWX!)
+        thunk_arena.finalize_rx()?;
+        mapped.finalize_wx_protections(Some(&recorder))?;
+        let wx_violations = count_wx_violations(&mapped, &thunk_arena);
+        if wx_violations > 0 {
+            return Err(AlError::new(
+                ErrorKind::PolicyViolation,
+                "runtime::external_exec",
+                format!("W^X verification failed with {wx_violations} violations"),
+            ));
+        }
+
+        let entry_addr = mapped.entry_point_addr().ok_or_else(|| {
+            AlError::invalid_input(
+                "runtime::external_exec",
+                "PE64 image has no AddressOfEntryPoint",
+            )
+        })?;
+
+        if config.host_dx_passthrough {
+            unsafe {
+                let _ = LoadLibraryA(c"d3dcompiler_47.dll".as_ptr().cast::<u8>());
+                let _ = LoadLibraryA(c"dxilconv.dll".as_ptr().cast::<u8>());
+            }
+        }
+
+        // 6. Install active environment and run guest inside controlled OS thread
+        {
+            let mut active = ACTIVE_ENV
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *active = Some(Arc::clone(&env));
+        }
+
+        let guest_thread_payload = Box::into_raw(Box::new(GuestMainThreadArgs {
+            env: Arc::clone(&env),
+            entry_addr,
+        }));
+        let mut tid = 0u32;
+        let thread_handle = unsafe {
+            CreateThread(
+                ptr::null_mut(),
+                0,
+                guest_main_thread_entry,
+                guest_thread_payload.cast::<c_void>(),
+                0,
+                &mut tid,
+            )
+        };
+        if thread_handle.is_null() {
+            unsafe {
+                drop(Box::from_raw(guest_thread_payload));
+            }
+            let mut active = ACTIVE_ENV
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *active = None;
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "runtime::external_exec",
+                "CreateThread failed launching guest main thread",
+            ));
+        }
+
+        unsafe {
+            let _ = WaitForSingleObject(thread_handle, INFINITE);
+        }
+        let mut thread_exit_code = 0u32;
+        unsafe {
+            let _ = GetExitCodeThread(thread_handle, &mut thread_exit_code);
+            let _ = CloseHandle(thread_handle);
+        }
+
+        {
+            let mut active = ACTIVE_ENV
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *active = None;
+        }
+
+        let guest_exit_code = if env.guest_exited.load(Ordering::Acquire) {
+            env.guest_exit_code.load(Ordering::Acquire)
+        } else {
+            thread_exit_code
+        };
+        let exit_intercepted_via = env
+            .exit_via
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+
+        // 7. Collect per-DLL and per-symbol telemetry before dropping runtime
+        let mut per_dll_call_counts: BTreeMap<String, u64> = BTreeMap::new();
+        let mut symbol_call_stats = Vec::new();
+        let mut host_forwarded_calls_recorded = 0u64;
+        {
+            let ctrs = env
+                .counters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for slot in ctrs.iter() {
+                let count = slot.counter.load(Ordering::Relaxed);
+                if count > 0 {
+                    *per_dll_call_counts
+                        .entry(slot.dll_name.clone())
+                        .or_insert(0) += count;
+                    if matches!(
+                        slot.kind,
+                        ExternalSymbolBindingKind::HostForwardedFunc
+                            | ExternalSymbolBindingKind::HostForwardedData
+                    ) {
+                        host_forwarded_calls_recorded += count;
+                    }
+                    symbol_call_stats.push(SymbolCallStat {
+                        dll_name: slot.dll_name.clone(),
+                        symbol_name: slot.symbol_name.clone(),
+                        kind: slot.kind,
+                        call_count: count,
+                    });
+                }
+            }
+        }
+        symbol_call_stats.sort_by_key(|a| std::cmp::Reverse(a.call_count));
+
+        let mut summary_fields = BTreeMap::new();
+        summary_fields.insert(
+            "exit_code".to_owned(),
+            TelemetryValue::U64(u64::from(guest_exit_code)),
+        );
+        summary_fields.insert(
+            "resolved_imports".to_owned(),
+            TelemetryValue::U64(resolved_total as u64),
+        );
+        summary_fields.insert(
+            "host_forwarded_calls".to_owned(),
+            TelemetryValue::U64(host_forwarded_calls_recorded),
+        );
+        recorder.emit_event(
+            SubsystemDomain::Loader,
+            "runtime.external_exec_complete",
+            Some(wall_start.elapsed().as_micros() as u64),
+            format!(
+                "Executed `{}` (exit_code={} via {}, resolved={}, wx_violations={})",
+                inspection.binary_name,
+                guest_exit_code,
+                exit_intercepted_via,
+                resolved_total,
+                wx_violations
+            ),
+            summary_fields,
+        );
+
+        let snap = recorder.snapshot(128);
+        let hle_calls_recorded = snap.hle.import_calls_handled + snap.hle.import_calls_stubbed;
+        let rows_lost = snap.rows_lost;
+        let dyn_ll = env.dynamic_load_library_calls.load(Ordering::Relaxed);
+        let dyn_gpa = env.dynamic_get_proc_address_calls.load(Ordering::Relaxed);
+        let tls_callbacks_executed = env.tls_callback_vas.len();
+        let seh_unwind_entries = seh_table.unwind_entry_count();
+
+        let _ = fs::remove_dir_all(&cache_dir);
+        env.cleanup_host_registrations();
+        drop(env);
+        drop(seh_table);
+        drop(mapped);
+        drop(thunk_arena);
+
+        Ok(ExternalExecReport {
+            inspection,
+            native_executed: true,
+            host_dx_passthrough: config.host_dx_passthrough,
+            guest_exit_code,
+            exit_intercepted_via,
+            actual_base,
+            preferred_base: pe.optional.image_base,
+            reloc_delta: reloc_report.delta,
+            relocs_applied: reloc_report.applied_total,
+            wx_violations,
+            tls_callbacks_executed,
+            seh_unwind_entries,
+            amd_isa_rewritten: isa_rewrite_plan.rewritten_inline_or_trampoline,
+            hle_calls_recorded,
+            host_forwarded_calls_recorded,
+            dynamic_load_library_calls: dyn_ll,
+            dynamic_get_proc_address_calls: dyn_gpa,
+            per_dll_call_counts,
+            symbol_call_stats,
+            gpu_device_name,
+            vk_api_version,
+            vk_vendor_id,
+            vk_device_id,
+            vk_luid_hex,
+            vk_budget_bytes,
+            d3d12_device_name,
+            d3d12_luid_hex,
+            d3d12_shader_model,
+            d3d12_dxr_tier,
+            d3d12_budget_bytes,
+            d3d12_usage_bytes,
+            rows_lost,
+            wall_time_us: wall_start.elapsed().as_micros() as u64,
+            snapshot: snap,
+        })
+    }
+
+    fn count_wx_violations(mapped: &MappedPe64Image, arena: &ExecutableThunkArena) -> u64 {
+        let mut violations = 0u64;
+        if !mapped.is_wx_finalized() || !arena.is_finalized() {
+            violations += 1;
+        }
+        for sec in mapped.section_protections() {
+            if sec.protection == PageProtection::ExecuteRead && sec.mapped_bytes == 0 {
+                violations += 1;
+            }
+        }
+        let mut mbi = MemoryBasicInformation::default();
+        let ok = unsafe {
+            VirtualQuery(
+                mapped.base_addr() as usize as *const c_void,
+                &mut mbi,
+                std::mem::size_of::<MemoryBasicInformation>(),
+            )
+        };
+        if ok > 0 && mbi.protect == PAGE_EXECUTE_READWRITE {
+            violations += 1;
+        }
+        violations
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pe64_boot::{write_cstr, write_u16, write_u32, write_u64, X64Asm};
+    use al_loader::{
+        IMAGE_DIRECTORY_ENTRY_BASERELOC, IMAGE_DIRECTORY_ENTRY_EXCEPTION,
+        IMAGE_DIRECTORY_ENTRY_IMPORT, IMAGE_DIRECTORY_ENTRY_TLS,
+        IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE, IMAGE_DLLCHARACTERISTICS_NX_COMPAT,
+        IMAGE_DOS_SIGNATURE, IMAGE_FILE_MACHINE_AMD64, IMAGE_NT_OPTIONAL_HDR64_MAGIC,
+        IMAGE_NT_SIGNATURE,
+    };
+
+    const TEST_BASE: u64 = 0x0000_0001_4000_0000;
+
+    /// Builds a valid multi-DLL PE64 executable calling `GetModuleHandleW`, `GetCommandLineW`,
+    /// `BCryptGenRandom`, `XInputGetState`, `D3D12CreateDevice`, and `ExitProcess(42)`!
+    fn build_synthetic_external_pe64() -> Vec<u8> {
+        let mut img = vec![0u8; 0x8000];
+        let e_lfanew: u32 = 0x80;
+        write_u16(&mut img, 0x00, IMAGE_DOS_SIGNATURE);
+        write_u32(&mut img, 0x3C, e_lfanew);
+
+        let nt = e_lfanew as usize;
+        write_u32(&mut img, nt, IMAGE_NT_SIGNATURE);
+        write_u16(&mut img, nt + 4, IMAGE_FILE_MACHINE_AMD64);
+        write_u16(&mut img, nt + 6, 7); // sections
+        write_u16(&mut img, nt + 20, 240);
+        write_u16(&mut img, nt + 22, 0x0022);
+
+        let opt = nt + 24;
+        write_u16(&mut img, opt, IMAGE_NT_OPTIONAL_HDR64_MAGIC);
+        write_u32(&mut img, opt + 4, 0x1000);
+        write_u32(&mut img, opt + 16, 0x1000); // EntryPoint
+        write_u64(&mut img, opt + 24, TEST_BASE);
+        write_u32(&mut img, opt + 32, 0x1000);
+        write_u32(&mut img, opt + 36, 0x200);
+        write_u32(&mut img, opt + 56, 0x8000); // SizeOfImage
+        write_u32(&mut img, opt + 60, 0x400); // SizeOfHeaders
+        write_u16(&mut img, opt + 68, 3); // Console
+        write_u16(
+            &mut img,
+            opt + 70,
+            IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE | IMAGE_DLLCHARACTERISTICS_NX_COMPAT | 0x0020,
+        );
+        write_u32(&mut img, opt + 108, 16);
+
+        let dd = opt + 112;
+        write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_IMPORT * 8, 0x4000);
+        write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_IMPORT * 8 + 4, 0x600);
+        write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_EXCEPTION * 8, 0x5000);
+        write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_EXCEPTION * 8 + 4, 12);
+        write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_BASERELOC * 8, 0x7000);
+        write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_BASERELOC * 8 + 4, 12);
+        write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_TLS * 8, 0x6000);
+        write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_TLS * 8 + 4, 40);
+
+        let sec_defs = [
+            (".text", 0x1000u32, 0x1000u32, 0x6000_0020u32),
+            (".rdata", 0x2000, 0x1000, 0x4000_0040),
+            (".data", 0x3000, 0x1000, 0xC000_0040),
+            (".idata", 0x4000, 0x1000, 0x4000_0040),
+            (".pdata", 0x5000, 0x1000, 0x4000_0040),
+            (".tls", 0x6000, 0x1000, 0xC000_0040),
+            (".reloc", 0x7000, 0x1000, 0x4000_0040),
+        ];
+        for (idx, (name, rva, sz, chars)) in sec_defs.iter().enumerate() {
+            let o = opt + 240 + idx * 40;
+            img[o..o + name.len()].copy_from_slice(name.as_bytes());
+            write_u32(&mut img, o + 8, *sz);
+            write_u32(&mut img, o + 12, *rva);
+            write_u32(&mut img, o + 16, *sz);
+            write_u32(&mut img, o + 20, *rva);
+            write_u32(&mut img, o + 36, *chars);
+        }
+
+        // Import descriptors across 6 DLLs at 0x4000 (7 * 20 = 140 bytes)
+        let dlls: [(&str, &[&str]); 6] = [
+            (
+                "KERNEL32.dll",
+                &[
+                    "GetModuleHandleW",
+                    "GetCommandLineW",
+                    "GetTickCount64",
+                    "ExitProcess",
+                ],
+            ),
+            ("msvcrt.dll", &["_commode", "strlen"]),
+            ("bcryptprimitives.dll", &["ProcessPrng"]),
+            ("api-ms-win-core-synch-l1-2-0.dll", &["WaitOnAddress"]),
+            ("bcrypt.dll", &["BCryptGenRandom"]),
+            ("xinput1_4.dll", &["XInputGetState"]),
+        ];
+
+        let mut oft_cur = 0x4100u32;
+        let mut iat_cur = 0x4200u32;
+        let mut str_cur = 0x4300u32;
+        let mut slot_rvas: BTreeMap<(&str, &str), u32> = BTreeMap::new();
+
+        for (d_idx, (dll, syms)) in dlls.iter().enumerate() {
+            let desc_off = 0x4000 + d_idx * 20;
+            let dll_rva = str_cur;
+            str_cur += write_cstr(&mut img, str_cur as usize, dll) as u32;
+
+            write_u32(&mut img, desc_off, oft_cur);
+            write_u32(&mut img, desc_off + 12, dll_rva);
+            write_u32(&mut img, desc_off + 16, iat_cur);
+
+            for &sym in *syms {
+                let hn_rva = str_cur;
+                write_u16(&mut img, hn_rva as usize, 0);
+                let written = write_cstr(&mut img, (hn_rva + 2) as usize, sym);
+                str_cur += ((2 + written + 1) & !1) as u32;
+                write_u64(&mut img, oft_cur as usize, u64::from(hn_rva));
+                write_u64(&mut img, iat_cur as usize, u64::from(hn_rva));
+                slot_rvas.insert((*dll, sym), iat_cur);
+                oft_cur += 8;
+                iat_cur += 8;
+            }
+            write_u64(&mut img, oft_cur as usize, 0);
+            write_u64(&mut img, iat_cur as usize, 0);
+            oft_cur += 8;
+            iat_cur += 8;
+        }
+
+        // Static TLS at 0x6000
+        write_u64(&mut img, 0x3020, 0x1122_3344_5566_7788);
+        write_u64(&mut img, 0x6000, TEST_BASE + 0x3020); // StartAddressOfRawData
+        write_u64(&mut img, 0x6008, TEST_BASE + 0x3028); // EndAddressOfRawData
+        write_u64(&mut img, 0x6010, TEST_BASE + 0x3010); // AddressOfIndex
+        write_u64(&mut img, 0x6018, 0); // No callbacks
+        write_u32(&mut img, 0x6020, 8);
+
+        // .reloc block at 0x7000
+        write_u64(&mut img, 0x3040, TEST_BASE + 0x2000);
+        write_u32(&mut img, 0x7000, 0x3000);
+        write_u32(&mut img, 0x7004, 12);
+        write_u16(&mut img, 0x7008, (10u16 << 12) | 0x0040);
+        write_u16(&mut img, 0x700A, 0);
+
+        // EntryPoint machine code at 0x1000
+        let code_len = {
+            let mut asm = X64Asm::new(&mut img, 0x1000, 0x1000);
+            asm.emit(&[0x48, 0x83, 0xEC, 0x48]); // sub rsp, 0x48
+                                                 // GetModuleHandleW(NULL) -> verifies non-null
+            asm.emit(&[0x48, 0x31, 0xC9]); // xor rcx, rcx
+            asm.emit_rip_disp32(
+                &[0xFF, 0x15],
+                slot_rvas[&("KERNEL32.dll", "GetModuleHandleW")],
+            );
+            // GetCommandLineW()
+            asm.emit_rip_disp32(
+                &[0xFF, 0x15],
+                slot_rvas[&("KERNEL32.dll", "GetCommandLineW")],
+            );
+            // BCryptGenRandom(NULL, rsp+0x20, 16, 2)
+            asm.emit(&[0x48, 0x31, 0xC9]); // xor rcx, rcx
+            asm.emit(&[0x48, 0x8D, 0x54, 0x24, 0x20]); // lea rdx, [rsp+0x20]
+            asm.emit(&[0x41, 0xB8, 0x10, 0x00, 0x00, 0x00]); // mov r8d, 16
+            asm.emit(&[0x41, 0xB9, 0x02, 0x00, 0x00, 0x00]); // mov r9d, 2
+            asm.emit_rip_disp32(&[0xFF, 0x15], slot_rvas[&("bcrypt.dll", "BCryptGenRandom")]);
+            // XInputGetState(0, rsp+0x20)
+            asm.emit(&[0x31, 0xC9]); // xor ecx, ecx
+            asm.emit(&[0x48, 0x8D, 0x54, 0x24, 0x20]); // lea rdx, [rsp+0x20]
+            asm.emit_rip_disp32(
+                &[0xFF, 0x15],
+                slot_rvas[&("xinput1_4.dll", "XInputGetState")],
+            );
+            // ExitProcess(42)
+            asm.emit(&[0xB9, 42, 0, 0, 0]); // mov ecx, 42
+            asm.emit_rip_disp32(&[0xFF, 0x15], slot_rvas[&("KERNEL32.dll", "ExitProcess")]);
+            asm.emit(&[0x48, 0x83, 0xC4, 0x48, 0xC3]);
+            asm.cursor as u32
+        };
+
+        // .pdata + .rdata UNWIND_INFO
+        img[0x2010] = 0x01;
+        img[0x2011] = 0x04;
+        img[0x2012] = 0x01;
+        img[0x2013] = 0x00;
+        img[0x2014] = 0x04;
+        img[0x2015] = 0x82;
+        write_u32(&mut img, 0x5000, 0x1000);
+        write_u32(&mut img, 0x5004, 0x1000 + code_len);
+        write_u32(&mut img, 0x5008, 0x2010);
+
+        img
+    }
+
+    #[test]
+    fn external_pe64_inspection_audits_hybrid_hle_and_host_bindings_zero_unresolved() {
+        let pe = build_synthetic_external_pe64();
+        let insp = inspect_external_pe64_bytes(&pe, "synthetic_ext.exe", false)
+            .expect("inspection succeeds");
+        assert_eq!(insp.unresolved_imports, 0);
+        assert_eq!(insp.per_dll.len(), 6);
+        assert_eq!(insp.hle_intercepted_imports, 5);
+        assert_eq!(insp.host_forwarded_imports, 5);
+        assert!(insp.nx_compat && insp.dynamic_base);
+        assert!(insp
+            .per_dll
+            .iter()
+            .any(|d| d.is_api_set && d.canonical_dll == "kernel32.dll"));
+        let summary = insp.format_summary();
+        assert!(summary.contains("unresolved=0"));
+        assert!(insp.to_json().contains("\"unresolved_imports\": 0"));
+    }
+
+    #[test]
+    fn guest_args_parser_preserves_quoted_paths_and_flags() {
+        let parsed = parse_guest_args_string(
+            r#"--auto --suite 01_pe64 --out "D:\Out Dir\report.json" --no-gpu"#,
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                "--auto",
+                "--suite",
+                "01_pe64",
+                "--out",
+                r"D:\Out Dir\report.json",
+                "--no-gpu",
+            ]
+        );
+    }
+
+    #[test]
+    fn external_pe64_executes_and_isolates_exit_process_cleanly() {
+        let pe = build_synthetic_external_pe64();
+        let cfg = ExternalExecConfig {
+            guest_args: vec!["--suite".to_owned(), "01".to_owned()],
+            live_gpu: false,
+            host_dx_passthrough: false,
+        };
+        let res = execute_external_pe64_bytes(
+            &pe,
+            "synthetic_ext.exe",
+            r"C:\Program Files\AnotherLayer\synthetic_ext.exe",
+            &cfg,
+        );
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            let rep = res.expect("synthetic external PE64 executes cleanly on Windows");
+            assert!(rep.native_executed);
+            assert_eq!(rep.guest_exit_code, 42);
+            assert_eq!(rep.exit_intercepted_via, "ExitProcess");
+            assert_eq!(rep.wx_violations, 0);
+            assert_eq!(rep.rows_lost, 0);
+            assert!(rep.hle_calls_recorded >= 3);
+            let trace = rep.to_trace_json();
+            assert!(trace.contains("\"m8_external_pe64_exec\""));
+            assert!(trace.contains("\"exit_code\": 42"));
+        }
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        {
+            let err = res.expect_err("non-Windows returns clean Unsupported");
+            assert_eq!(err.kind, ErrorKind::Unsupported);
+        }
+    }
+}

@@ -8,6 +8,7 @@
 pub mod binder;
 pub mod d3d12_com_boot;
 pub mod e2e_pipeline;
+pub mod external_exec;
 pub mod frame_pacer;
 pub mod full_com_boot;
 pub mod m7_full_stack;
@@ -25,6 +26,12 @@ pub use binder::{
 };
 pub use d3d12_com_boot::{
     build_d3d12_com_guest_pe64, run_d3d12_com_pipeline, D3d12ComReport, D3d12ComRunOutput,
+};
+pub use external_exec::{
+    execute_external_pe64_bytes, execute_external_pe64_file, inspect_external_pe64_bytes,
+    inspect_external_pe64_file, parse_guest_args_string, ExternalDllAudit, ExternalExecConfig,
+    ExternalExecReport, ExternalPe64Inspection, ExternalSectionInfo, ExternalSymbolBinding,
+    ExternalSymbolBindingKind, SymbolCallStat,
 };
 pub use frame_pacer::{FramePaceStats, FramePaceTarget, FramePacer, PacedFrameSample};
 pub use full_com_boot::{

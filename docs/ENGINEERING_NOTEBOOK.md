@@ -51,6 +51,7 @@
 - [Entry #35 — 2026-12-16: Stage 9 (`M8`) — Production PE64 Loader (`ASLR`/`API-Set`/Delay-Load/`.tls`/`.pdata`), Full Win64 Boot HLE & Live Compiled-PE64 Guest Boot-to-GPU Execution (`al-run --self-test-pe64`)](#entry-35--2026-12-16-stage-9-m8--production-pe64-loader-aslrapi-setdelay-loadtlspdata-full-win64-boot-hle--live-compiled-pe64-guest-boot-to-gpu-execution-al-run---self-test-pe64)
 - [Entry #36 — 2026-12-16: Stage 9 (`M8`) — Live Binary Win64 D3D12 & DXGI COM VTable Bridge to Vulkan 1.4 (`al-run --self-test-d3d12-com`)](#entry-36--2026-12-16-stage-9-m8--live-binary-win64-d3d12--dxgi-com-vtable-bridge-to-vulkan-14-al-run---self-test-d3d12-com)
 - [Entry #37 — 2026-12-16: Stage 9 (`M8`) — DXBC/DXIL Container Parser -> SPIR-V 1.5 + `ALSC v2` Cache & Live `IXAudio2` / `IGameInput` COM VTables (`al-run --self-test-full-com`)](#entry-37--2026-12-16-stage-9-m8--dxbc-dxil-container-parser---spir-v-15--alsc-v2-cache--live-ixaudio2--igameinput-com-vtables-al-run---self-test-full-com)
+- [Entry #38 — 2026-12-16: Stage 9 (`M8`) — Real External Compiled PE64 Execution (`al-run --exec LayerBench.exe`)](#entry-38--2026-12-16-stage-9-m8--real-external-compiled-pe64-execution-al-run---exec-layerbenchexe)
 - [Specifications, Citations & Credits](#specifications-citations--credits)
 
 ---
@@ -2575,6 +2576,75 @@ Standard Windows x86-64 binaries do not pass hand-written SPIR-V blobs to `Creat
 | **XAudio2 & GameInput COM** | `IXAudio2` / Mastering / SourceVoice: `48,000 Hz`, `480` samples played, `rms = (0.2611, 0.2611)`, **`0` underruns**; `IGameInput` Ordinal `#1`: `kind = 0x40000`, `buttons = 0x5`, `RT = 1.00` |
 | **COM Ownership & Zero Leaks** | `D3D12` `15/15` + `AudioInput` `5/5` COM interfaces created &amp; released cleanly (`0` leaked COM objects, `rows_lost = 0`) |
 | **Workspace &amp; Dual-OS Tooling** | `al-shader` (`49`), `al-hle` (`87+2+1`), `al-runtime` (`7+3+1+2+1`), `clippy --all-targets -- -D warnings`, `test --workspace`, and `xtask devlog-check` / `policy` **PASS** |
+
+---
+
+## Entry #38 — 2026-12-16: Stage 9 (`M8`) — Real External Compiled PE64 Execution (`al-run --exec LayerBench.exe`)
+
+### Why We Built This Next
+Self-assembled synthetic test binaries inside our own test harness prove individual loader and COM paths in isolation, whereas a **real external compiled Win64 executable** produced independently by Rust/MinGW (`rustc` + LLVM + CRT startup `__tmainCRTStartup` + `.tls` initializers + C constructors + Win32 exception chains) stresses every subtle edge of the PE32+ format and Win64 ABI at once. Entry #38 delivers `al-run --exec <path.exe>` to audit, isolate, relocate, bind, and execute real compiled Windows x86-64 binaries on disk with full `FlightRecorder` telemetry.
+
+### 38.1 Hybrid HLE + Audited Win64 Binder (`crates/al-runtime/src/external_exec.rs` + `bin/al-run.rs`)
+
+- **Cross-Platform Audit Mode (`--inspect-only`) & Strict Mapping:** Parses external PE64 binaries through `al-loader`, enforces strict `W^X` section protections (`never RWX`), applies full `.reloc` ASLR base relocations (`DIR64`/`HIGHLOW`/`ABSOLUTE`), resolves `api-ms-win-*` / `ext-ms-win-*` virtual contracts via `apiset.rs`, prepares static `.tls` templates and `.tls` callbacks, registers `.pdata` unwind tables via `RtlAddFunctionTable`, and scans all executable sections for AMD-ISA instructions (`0` unhandled `#UD` traps).
+- **ABI-Exact Call Routing & CRT Data Exports:** Replaces fixed-register wrappers with `26`-byte lock-free `AtomicU64` tail-jump counter stubs (`mov rax, counter; lock inc qword ptr [rax]; mov rax, target; jmp rax`), preserving `5+` stack arguments and `XMM0..3` floating-point returns (`pow`, `exp`, `tanh`, `CreateWindowExW`, `StretchDIBits`). Detects imported CRT data variables (`__initenv`, `_commode`, `_fmode`) via table + `VirtualQuery` executable-page checks so IAT data dereferences read live host globals directly rather than code stubs.
+- **Process-Global Guest Isolation (`ExitProcess` / `_onexit` / `VEH` / `FLS` / `.tls`):** Intercepts `d3d12.dll`, `dxgi.dll`, `xaudio2_9.dll`, `gameinput.dll`, `xinput1_4.dll`, `ws2_32.dll` (loopback-sandboxed), and `bcrypt.dll` (`BCryptGenRandom`) through `AnotherLayer` HLE while forwarding standard CRT/Win32 calls cleanly to audited host DLLs (`KERNEL32.dll`, `USER32.dll`, `GDI32.dll`, `ole32.dll`, `msvcrt.dll`, `ntdll.dll`, `bcryptprimitives.dll`). Executes the guest inside an isolated OS thread with an expanded `gs:[0x58]` TLS array preserving all pre-loaded system DLL slots (such as `msctf.dll`), isolates guest `msvcrt!_onexit`/`atexit`/`_cexit`/`signal` callbacks so the shared CRT never jumps into an unmapped guest image on host shutdown, auto-unregisters guest `VEH`/`SetUnhandledExceptionFilter`/`FlsAlloc` registrations before `VirtualFree`, and intercepts `ExitProcess` / `msvcrt!exit` / `abort` cleanly while returning the exact guest exit code.
+
+### 38.2 Extended `D3D12` COM Surface & Native Resolver Coverage (`crates/al-hle/src/d3d12_com.rs` + `resolver.rs`)
+
+- **Device Feature, Placement & Copy Operations:** Added `ID3D12Heap`, `ID3D12QueryHeap`, `ID3D12CommandSignature`, `ID3D12Device::CheckFeatureSupport` (`OPTIONS`, `FEATURE_LEVELS`, `OPTIONS1`, `OPTIONS5`), `GetResourceAllocationInfo` (`4 KiB` small-resource alignment), `GetCopyableFootprints`, `CreateHeap`, `CreatePlacedResource` (aliased & offset placement), `CreateQueryHeap`, `CreateCommandSignature`, `ID3D12Device5::GetRaytracingAccelerationStructurePrebuildInfo`, `CopyBufferRegion`, `CopyTextureRegion`, `CopyResource`, `AliasingBarrier`, CPU texture backing + `ClearRenderTargetView` sync, Windows OS `SetEvent` fallback in `ID3D12Fence::SetEventOnCompletion`, and live surge VRAM tracking (`placed_heap` + `tracked_vram_used_bytes`).
+- **Additional Win32 DLL Support:** Added `bcryptprimitives.dll` (`ProcessPrng`) and `d3dcompiler_47.dll` / `46` / `43` to `al-hle::resolver::is_native_win32_dll`, reducing unresolved imports on real compiled Rust/MinGW binaries to `0`.
+
+### 38.3 Live RTX 4060 Ti Verification on Independent PE64 Binary (`LayerBench.exe`)
+
+<svg viewBox="0 0 820 190" xmlns="http://www.w3.org/2000/svg" width="100%" style="max-width:820px;margin:10px 0;">
+  <rect x="0" y="0" width="820" height="190" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="410" y="22" text-anchor="middle" font-family="sans-serif" font-size="12.5" font-weight="bold" fill="#0f172a">Entry #38 — Stage 9 (M8): External Compiled PE64 Execution (al-run --exec LayerBench.exe)</text>
+
+  <rect x="16" y="38" width="188" height="86" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+  <text x="110" y="57" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="bold" fill="#1e3a8a">1. External PE64 (1.56 MB)</text>
+  <text x="110" y="75" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">9 W^X sec · 1,022 reloc</text>
+  <text x="110" y="90" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">2 .tls cb · 1,389 .pdata</text>
+  <text x="110" y="105" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">10 DLLs / 200 sym (0 unres)</text>
+
+  <path d="M 204 81 L 222 81" stroke="#475569" stroke-width="1.8" fill="none"/>
+  <polygon points="222,76 232,81 222,86" fill="#475569"/>
+
+  <rect x="232" y="38" width="188" height="86" rx="6" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.5"/>
+  <text x="326" y="57" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="bold" fill="#14532d">2. Hybrid HLE + Binder</text>
+  <text x="326" y="75" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">41 HLE + 159 Host Bind</text>
+  <text x="326" y="90" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">1,179 HLE · 1.49M Host Calls</text>
+  <text x="326" y="105" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">7 LoadLib · 68 GetProcAddr</text>
+
+  <path d="M 420 81 L 438 81" stroke="#475569" stroke-width="1.8" fill="none"/>
+  <polygon points="438,76 448,81 438,86" fill="#475569"/>
+
+  <rect x="448" y="38" width="176" height="86" rx="6" fill="#fffbeb" stroke="#d97706" stroke-width="1.5"/>
+  <text x="536" y="57" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="bold" fill="#78350f">3. RTX 4060 Ti Live HLE</text>
+  <text x="536" y="75" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">Suites 01-05,07,08: 100%</text>
+  <text x="536" y="90" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">05 D3D12 COM: 12/12 PASS</text>
+  <text x="536" y="105" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">06 SM5 HLSL: 2/15 (Honest)</text>
+
+  <path d="M 624 81 L 642 81" stroke="#475569" stroke-width="1.8" fill="none"/>
+  <polygon points="642,76 652,81 642,86" fill="#475569"/>
+
+  <rect x="652" y="38" width="152" height="86" rx="6" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"/>
+  <text x="728" y="57" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="bold" fill="#4c1d95">4. Verdict &amp; Gap Log</text>
+  <text x="728" y="75" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">HLE: 7/8 Suites (73/86)</text>
+  <text x="728" y="90" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">Host-DX: 8/8 (86/86 OK)</text>
+  <text x="728" y="105" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">0 W^X · rows_lost = 0</text>
+
+  <rect x="16" y="138" width="788" height="36" rx="5" fill="#e2e8f0" stroke="#94a3b8" stroke-width="1"/>
+  <text x="410" y="160" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="bold" fill="#0f172a">Verified Live Hardware Result: 200/200 Imports Resolved · 73/86 Full HLE Checks (5.79s) · 86/86 --host-dx Checks · rows_lost = 0</text>
+</svg>
+
+| Verification Gate | Verified Entry #38 Result (`progress/traces/m8-external-pe64-exec-hardware.json`) |
+| :--- | :--- |
+| **External PE64 Mapping (`LayerBench.exe`)** | `1,558,668` B (`1.56 MB`), `9` `W^X` sections (`.text:RX` `.data:RW` `.rdata/.pdata/.xdata/.idata/.reloc:R` `.bss/.tls:RW`), ASLR base `0x000002102c5b0000` (`1,022` relocs), `2` `.tls` callbacks, `1,389` `.pdata` functions, `0` `W^X` violations |
+| **Hybrid HLE + Audited Win64 Binder** | `10` DLLs / `200` symbols (`41` HLE + `159` host-forwarded + **`0` unresolved**), `7` dynamic `LoadLibraryW`, `68` `GetProcAddress`, **`1,179` HLE calls + `1,487,955` host-forwarded calls**, clean `msvcrt_exit` (`wall = 5,791.3 ms`, `rows_lost = 0`) |
+| **Suites `01`–`05`, `07`–`08` (Full HLE)** | **7/7 Suites (`71/71` checks) PASS** on RTX 4060 Ti: `01_pe64_loader_tls` (`10/10`), `02_cpu_threads_sync` (`10/10`, `48` workers), `03_exceptions_veh_guard` (`9/9`, `PAGE_GUARD` + `VEH`), `04_vfs_async_streaming` (`10/10`, `64`-slot IOCP), **`05_d3d12_dxgi_com` (`12/12` via `D3D12ComBridge -> Vulkan 1.4`)**, `07_audio_spatial_48k` (`9/9`), `08_input_window_pacing` (`11/11`) |
+| **Suite `06` Full-Scene SM5 HLSL Audit** | **Full HLE (`2/15` PASS):** `indirect_draw_bounds_safety` &amp; `hud_overlay_live_composite` PASS; remaining `13` full-scene HLSL checks bounded cleanly &amp; logged exact next SM5 gaps (`0x020`, `0x02f`, `0x00e`, `0x048`, `0x031`, compute `vThreadID` vs `Input`). **Diagnostic `--host-dx`: `8/8` suites / `86/86` checks PASS** (`1280x720` `SSIM = 0.9996`, `4K` `400.6 FPS`; post-report OS `LdrShutdownThread` TLS teardown hits `0xC0000374` on dynamic host `nvwgf2umx`) |
+| **Workspace &amp; Dual-OS Tooling** | `al-hle` (`87+2+1`), `al-runtime` (`10+3+1+2+1`), `clippy --workspace --all-targets -- -D warnings`, `test --workspace`, and `xtask devlog-check` / `policy` **PASS** |
 
 ---
 

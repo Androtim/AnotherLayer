@@ -32,8 +32,9 @@ use al_rhi::{
     SwapchainDemoConfig, VulkanDevice,
 };
 use al_runtime::{
-    bind_and_prepare_pe64, run_d3d12_com_pipeline, run_full_com_pipeline, run_pe64_boot_pipeline,
-    PageProtection, RuntimeBindConfig,
+    bind_and_prepare_pe64, execute_external_pe64_file, inspect_external_pe64_file,
+    parse_guest_args_string, run_d3d12_com_pipeline, run_full_com_pipeline, run_pe64_boot_pipeline,
+    ExternalExecConfig, PageProtection, RuntimeBindConfig,
 };
 use al_shader::{WaveTarget, SHADER_CACHE_VERSION};
 use std::env;
@@ -58,6 +59,8 @@ Usage:
   al-run --self-test-full-com [--out <p>] [--png <p>] [--no-gpu]
                                                Execute PE64 binary calling D3D12 (DXBC->SPIR-V+ALSC v2) + XAudio2 + GameInput COM vtables
   al-run --inspect <pe64-path>                 Read-only PE64 header, section, import, .reloc & .pdata ISA audit
+  al-run --exec <path.exe> [--inspect-only] [--guest-args \"...\"] [--trace-out <json>] [--no-gpu] [--host-dx]
+                                               Inspect or execute a real compiled external PE64 binary
   al-run --help | -h                           Print this help message";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,6 +95,15 @@ enum CliCommand {
         png_path: Option<PathBuf>,
     },
     Inspect(PathBuf),
+    Exec {
+        path: PathBuf,
+        inspect_only: bool,
+        guest_args: Option<String>,
+        live_gpu: bool,
+        host_dx: bool,
+        json_only: bool,
+        out_path: Option<PathBuf>,
+    },
 }
 
 fn parse_cli_args_from<I, S>(args: I) -> Result<CliCommand, String>
@@ -100,7 +112,7 @@ where
     S: AsRef<str>,
 {
     let collected: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
-    if collected.is_empty() || collected.iter().any(|a| a == "-h" || a == "--help") {
+    if collected.is_empty() {
         return Ok(CliCommand::Help);
     }
 
@@ -117,9 +129,15 @@ where
     let mut demo_capture: Option<PathBuf> = None;
     let mut has_demo_opts = false;
     let mut live_gpu = true;
+    let mut inspect_only = false;
+    let mut guest_args: Option<String> = None;
+    let mut host_dx = false;
 
     while i < collected.len() {
         match collected[i].as_str() {
+            "-h" | "--help" => {
+                return Ok(CliCommand::Help);
+            }
             "--doctor" => {
                 if cmd.is_some() {
                     return Err("specify only one command mode".to_owned());
@@ -303,14 +321,54 @@ where
                 cmd = Some(CliCommand::Inspect(PathBuf::from(p)));
                 i += 2;
             }
+            "--exec" => {
+                if cmd.is_some() {
+                    return Err("specify only one command mode".to_owned());
+                }
+                let p = collected
+                    .get(i + 1)
+                    .ok_or_else(|| "--exec requires a <path.exe> argument".to_owned())?;
+                if p.starts_with('-') {
+                    return Err(format!("--exec expected a file path, got `{p}`"));
+                }
+                cmd = Some(CliCommand::Exec {
+                    path: PathBuf::from(p),
+                    inspect_only: false,
+                    guest_args: None,
+                    live_gpu: true,
+                    host_dx: false,
+                    json_only: false,
+                    out_path: None,
+                });
+                i += 2;
+            }
+            "--inspect-only" => {
+                inspect_only = true;
+                i += 1;
+            }
+            "--guest-args" => {
+                let raw = collected
+                    .get(i + 1)
+                    .ok_or_else(|| "--guest-args requires an argument string".to_owned())?;
+                guest_args = Some(raw.clone());
+                i += 2;
+            }
+            "--host-dx" => {
+                host_dx = true;
+                i += 1;
+            }
             other => return Err(format!("unknown argument `{other}`\n\n{HELP_TEXT}")),
         }
     }
+
+    let has_exec_opts = inspect_only || guest_args.is_some() || host_dx;
 
     match cmd {
         Some(CliCommand::CompatReport { .. }) => {
             if has_demo_opts {
                 Err("--demo-frames/--width/--height/--present-mode/--fps/--capture require --demo-window".to_owned())
+            } else if has_exec_opts {
+                Err("--inspect-only, --guest-args, and --host-dx require --exec".to_owned())
             } else {
                 Ok(CliCommand::CompatReport {
                     json_only,
@@ -321,6 +379,8 @@ where
         Some(CliCommand::DemoWindow { .. }) => {
             if json_only || out_path.is_some() {
                 Err("--json and --out are only supported with --compat-report".to_owned())
+            } else if has_exec_opts {
+                Err("--inspect-only, --guest-args, and --host-dx require --exec".to_owned())
             } else {
                 Ok(CliCommand::DemoWindow {
                     demo_frames,
@@ -334,7 +394,10 @@ where
         }
         Some(CliCommand::SelfTestPe64 { .. }) => {
             if json_only {
-                Err("--json is only supported with --compat-report".to_owned())
+                Err(
+                    "--json is only supported with --compat-report or --exec --inspect-only"
+                        .to_owned(),
+                )
             } else if png_path.is_some() {
                 Err(
                     "--png is only supported with --self-test-d3d12-com or --self-test-full-com"
@@ -342,15 +405,22 @@ where
                 )
             } else if has_demo_opts {
                 Err("--demo-frames/--width/--height/--present-mode/--fps/--capture require --demo-window".to_owned())
+            } else if has_exec_opts {
+                Err("--inspect-only, --guest-args, and --host-dx require --exec".to_owned())
             } else {
                 Ok(CliCommand::SelfTestPe64 { live_gpu, out_path })
             }
         }
         Some(CliCommand::SelfTestD3d12Com { .. }) => {
             if json_only {
-                Err("--json is only supported with --compat-report".to_owned())
+                Err(
+                    "--json is only supported with --compat-report or --exec --inspect-only"
+                        .to_owned(),
+                )
             } else if has_demo_opts {
                 Err("--demo-frames/--width/--height/--present-mode/--fps/--capture require --demo-window".to_owned())
+            } else if has_exec_opts {
+                Err("--inspect-only, --guest-args, and --host-dx require --exec".to_owned())
             } else {
                 Ok(CliCommand::SelfTestD3d12Com {
                     live_gpu,
@@ -361,9 +431,14 @@ where
         }
         Some(CliCommand::SelfTestFullCom { .. }) => {
             if json_only {
-                Err("--json is only supported with --compat-report".to_owned())
+                Err(
+                    "--json is only supported with --compat-report or --exec --inspect-only"
+                        .to_owned(),
+                )
             } else if has_demo_opts {
                 Err("--demo-frames/--width/--height/--present-mode/--fps/--capture require --demo-window".to_owned())
+            } else if has_exec_opts {
+                Err("--inspect-only, --guest-args, and --host-dx require --exec".to_owned())
             } else {
                 Ok(CliCommand::SelfTestFullCom {
                     live_gpu,
@@ -372,11 +447,35 @@ where
                 })
             }
         }
+        Some(CliCommand::Exec { path, .. }) => {
+            if png_path.is_some() {
+                Err(
+                    "--png is only supported with --self-test-d3d12-com or --self-test-full-com"
+                        .to_owned(),
+                )
+            } else if has_demo_opts {
+                Err("--demo-frames/--width/--height/--present-mode/--fps/--capture require --demo-window".to_owned())
+            } else if json_only && !inspect_only {
+                Err("--json with --exec requires --inspect-only (use --trace-out for execution JSON)".to_owned())
+            } else {
+                Ok(CliCommand::Exec {
+                    path,
+                    inspect_only,
+                    guest_args,
+                    live_gpu,
+                    host_dx,
+                    json_only,
+                    out_path,
+                })
+            }
+        }
         Some(other) => {
             if json_only || out_path.is_some() || png_path.is_some() || !live_gpu {
                 Err("--json, --out, --png, and --no-gpu are not valid with this command".to_owned())
             } else if has_demo_opts {
                 Err("--demo-frames/--width/--height/--present-mode/--fps/--capture require --demo-window".to_owned())
+            } else if has_exec_opts {
+                Err("--inspect-only, --guest-args, and --host-dx require --exec".to_owned())
             } else {
                 Ok(other)
             }
@@ -1831,6 +1930,136 @@ fn run_self_test_full_com(
     }
 }
 
+fn run_exec(
+    path: &Path,
+    inspect_only: bool,
+    guest_args_raw: Option<&str>,
+    live_gpu: bool,
+    host_dx: bool,
+    json_only: bool,
+    out_path: Option<&Path>,
+) -> ExitCode {
+    if inspect_only {
+        match inspect_external_pe64_file(path, host_dx) {
+            Ok(insp) => {
+                let json = insp.to_json();
+                if let Some(trace_path) = out_path {
+                    if let Some(parent) = trace_path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            if let Err(err) = fs::create_dir_all(parent) {
+                                eprintln!(
+                                    "[exec --inspect-only] failed creating parent directory: {err}"
+                                );
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    }
+                    if let Err(err) = fs::write(trace_path, &json) {
+                        eprintln!("[exec --inspect-only] failed writing JSON report: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                if json_only {
+                    print!("{json}");
+                } else {
+                    print!("{}", insp.format_summary());
+                    if let Some(trace_path) = out_path {
+                        println!("  Inspection JSON written: {}", trace_path.display());
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("[exec --inspect-only] FAIL: {err}");
+                ExitCode::FAILURE
+            }
+        }
+    } else {
+        let guest_args = guest_args_raw
+            .map(parse_guest_args_string)
+            .unwrap_or_default();
+        let config = ExternalExecConfig {
+            guest_args,
+            live_gpu,
+            host_dx_passthrough: host_dx,
+        };
+        match execute_external_pe64_file(path, &config) {
+            Ok(report) => {
+                let i = &report.inspection;
+                println!(
+                    "[exec] {} | exit_code={} ({}) | base=0x{:016x} (pref=0x{:016x}, delta={}) | relocs={} | wx_violations={}",
+                    i.binary_name,
+                    report.guest_exit_code,
+                    report.exit_intercepted_via,
+                    report.actual_base,
+                    report.preferred_base,
+                    report.reloc_delta,
+                    report.relocs_applied,
+                    report.wx_violations
+                );
+                println!(
+                    "  Loader/SEH: sections={} reloc_blocks={} tls_callbacks={} seh_entries={} amd_rewritten={} | imports={} (hle={} host={} unresolved={})",
+                    i.sections.len(),
+                    i.reloc_blocks,
+                    report.tls_callbacks_executed,
+                    report.seh_unwind_entries,
+                    report.amd_isa_rewritten,
+                    i.total_imports,
+                    i.hle_intercepted_imports,
+                    i.host_forwarded_imports,
+                    i.unresolved_imports
+                );
+                println!(
+                    "  Telemetry: hle_calls={} host_calls={} dyn_load={} dyn_proc={} | GPU={} ({}) | rows_lost={} wall={:.2}ms",
+                    report.hle_calls_recorded,
+                    report.host_forwarded_calls_recorded,
+                    report.dynamic_load_library_calls,
+                    report.dynamic_get_proc_address_calls,
+                    report.gpu_device_name,
+                    report.vk_api_version,
+                    report.rows_lost,
+                    report.wall_time_us as f64 / 1000.0
+                );
+                if !report.per_dll_call_counts.is_empty() {
+                    let breakdown = report
+                        .per_dll_call_counts
+                        .iter()
+                        .map(|(dll, cnt)| format!("{dll}={cnt}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    println!("  Per-DLL tracked calls: {breakdown}");
+                }
+                if let Some(trace_path) = out_path {
+                    if let Some(parent) = trace_path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            if let Err(err) = fs::create_dir_all(parent) {
+                                eprintln!("[exec] failed creating trace parent directory: {err}");
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    }
+                    if let Err(err) = fs::write(trace_path, report.to_trace_json()) {
+                        eprintln!("[exec] failed writing trace JSON: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                    println!("  Trace JSON written: {}", trace_path.display());
+                }
+                if report.guest_exit_code == 0 {
+                    ExitCode::SUCCESS
+                } else if report.guest_exit_code <= 255 {
+                    ExitCode::from(report.guest_exit_code as u8)
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err(err) => {
+                eprintln!("[exec] FAIL: {err}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
 fn main() -> ExitCode {
     match parse_cli_args_from(env::args().skip(1)) {
         Ok(CliCommand::Help) => {
@@ -1865,6 +2094,23 @@ fn main() -> ExitCode {
             png_path,
         }) => run_self_test_full_com(live_gpu, out_path.as_deref(), png_path.as_deref()),
         Ok(CliCommand::Inspect(path)) => run_inspect(&path),
+        Ok(CliCommand::Exec {
+            path,
+            inspect_only,
+            guest_args,
+            live_gpu,
+            host_dx,
+            json_only,
+            out_path,
+        }) => run_exec(
+            &path,
+            inspect_only,
+            guest_args.as_deref(),
+            live_gpu,
+            host_dx,
+            json_only,
+            out_path.as_deref(),
+        ),
         Err(msg) => {
             eprintln!("{msg}");
             ExitCode::FAILURE
@@ -1977,6 +2223,43 @@ mod tests {
             CliCommand::Inspect(PathBuf::from("sample.exe"))
         );
         assert!(parse_cli_args_from(["--inspect"]).is_err());
+        assert_eq!(
+            parse_cli_args_from([
+                "--exec",
+                "app.exe",
+                "--guest-args",
+                "--auto --out r.json",
+                "--trace-out",
+                "trace.json",
+                "--no-gpu",
+                "--host-dx"
+            ])
+            .unwrap(),
+            CliCommand::Exec {
+                path: PathBuf::from("app.exe"),
+                inspect_only: false,
+                guest_args: Some("--auto --out r.json".to_owned()),
+                live_gpu: false,
+                host_dx: true,
+                json_only: false,
+                out_path: Some(PathBuf::from("trace.json")),
+            }
+        );
+        assert_eq!(
+            parse_cli_args_from(["--exec", "app.exe", "--inspect-only", "--json"]).unwrap(),
+            CliCommand::Exec {
+                path: PathBuf::from("app.exe"),
+                inspect_only: true,
+                guest_args: None,
+                live_gpu: true,
+                host_dx: false,
+                json_only: true,
+                out_path: None,
+            }
+        );
+        assert!(parse_cli_args_from(["--exec"]).is_err());
+        assert!(parse_cli_args_from(["--doctor", "--inspect-only"]).is_err());
+        assert!(parse_cli_args_from(["--exec", "app.exe", "--json"]).is_err());
         assert!(parse_cli_args_from(["--unknown-flag"]).is_err());
         assert!(parse_cli_args_from(["--doctor", "--self-test"]).is_err());
     }

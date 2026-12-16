@@ -3055,6 +3055,7 @@
       : (STATE.flightM1?.hle || flight.hle || {});
     const checksums = flight.hle?.visual_hash_checksums || [];
 
+    const m8ExternalExec = flight.m8_external_pe64_exec || null;
     const m8FullComDxbc = flight.m8_full_com_dxbc || null;
     const m8D3d12Com = flight.m8_d3d12_com || null;
     const m8Pe64Boot = flight.m8_pe64_boot || null;
@@ -3078,7 +3079,9 @@
     const m44k = flight.m4_4k_parity || null;
     const m3s = flight.m3_streaming || null;
 
-    const loaderSummary = m8FullComDxbc
+    const loaderSummary = m8ExternalExec
+      ? `Executed external PE64 binary ${m8ExternalExec.binary_name} (${(m8ExternalExec.image_bytes / 1024).toFixed(0)} KiB, ${m8ExternalExec.section_count} W^X sections at ${m8ExternalExec.actual_base}, ${m8ExternalExec.relocs_applied} relocs, ${m8ExternalExec.tls_callbacks_executed} .tls callbacks, ${m8ExternalExec.seh_unwind_entries} .pdata SEH entries, ${m8ExternalExec.total_imports} imports with ${m8ExternalExec.unresolved_imports} unresolved, ${m8ExternalExec.hle_calls_recorded} HLE + ${m8ExternalExec.host_forwarded_calls_recorded.toLocaleString()} host calls).`
+      : m8FullComDxbc
       ? `Executed ASLR-relocated Win64 PE64 machine code (${m8FullComDxbc.relocs_applied} relocs, ${m8FullComDxbc.wx_violations} W^X, gameinput.dll Ordinal #1 resolved) lowering ${m8FullComDxbc.dxbc_shaders_lowered} DXBC shaders (${m8FullComDxbc.dxbc_cache_hits} ALSC v2 hits), driving ${m8FullComDxbc.d3d12_total_com_created} D3D12 COM + ${m8FullComDxbc.audio_input_total_com_created} XAudio2/GameInput COM objects through real lpVtbl pointers with 0 leaks (exit=${m8FullComDxbc.exit_code}).`
       : m8D3d12Com
       ? `Executed ASLR-relocated Win64 PE64 machine code (${m8D3d12Com.relocs_applied} relocs, ${m8D3d12Com.total_bound_imports} IAT imports, ${m8D3d12Com.wx_violations} W^X violations) calling ${m8D3d12Com.total_com_created} DXGI/D3D12 COM objects through real lpVtbl pointers and cleanly releasing all ${m8D3d12Com.total_com_released} (${m8D3d12Com.live_com_objects} leaked, exit=${m8D3d12Com.exit_code}).`
