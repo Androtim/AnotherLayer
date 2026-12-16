@@ -882,6 +882,58 @@ pub fn reference_m6_hdr_drs_rgba8(
     }
 }
 
+/// Makes the module valid SPIR-V 1.4+ regardless of the order the caller emitted in:
+/// `OpExtInstImport` moves after `OpCapability` / `OpExtension`, and every module-scope
+/// `OpVariable` is listed in each `OpEntryPoint` interface. RADV segfaults in pipeline
+/// creation on modules that break these rules.
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#_logical_layout_of_a_module
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpEntryPoint
+pub(crate) fn fix_spirv_module_layout(words: &mut Vec<u32>) {
+    const OP_EXTENSION: u32 = 10;
+    const OP_EXT_INST_IMPORT: u32 = 11;
+    const OP_ENTRY_POINT: u32 = 15;
+    const OP_CAPABILITY: u32 = 17;
+    const OP_VARIABLE: u32 = 59;
+    const STORAGE_CLASS_FUNCTION: u32 = 7;
+
+    let mut instructions: Vec<Vec<u32>> = Vec::new();
+    let mut i = 5;
+    while i < words.len() {
+        let count = ((words[i] >> 16) as usize).max(1);
+        let end = (i + count).min(words.len());
+        instructions.push(words[i..end].to_vec());
+        i = end;
+    }
+    let globals: Vec<u32> = instructions
+        .iter()
+        .filter(|x| x[0] & 0xffff == OP_VARIABLE && x.len() >= 4)
+        .filter(|x| x[3] != STORAGE_CLASS_FUNCTION)
+        .map(|x| x[2])
+        .collect();
+    for ins in &mut instructions {
+        if ins[0] & 0xffff != OP_ENTRY_POINT || ins.len() < 4 {
+            continue;
+        }
+        // Operands: model, function id, nul-terminated name, interface ids.
+        let name_words = ins[3..]
+            .iter()
+            .position(|w| w.to_le_bytes().contains(&0))
+            .map_or(ins.len() - 3, |p| p + 1);
+        let listed = ins[3 + name_words..].to_vec();
+        ins.extend(globals.iter().filter(|id| !listed.contains(id)));
+        ins[0] = ((ins.len() as u32) << 16) | OP_ENTRY_POINT;
+    }
+    // Stable sort: only the leading sections move, everything else keeps its order.
+    instructions.sort_by_key(|x| match x[0] & 0xffff {
+        OP_CAPABILITY => 0,
+        OP_EXTENSION => 1,
+        OP_EXT_INST_IMPORT => 2,
+        _ => 3,
+    });
+    words.truncate(5);
+    words.extend(instructions.into_iter().flatten());
+}
+
 pub(crate) struct SpirvBuilder {
     words: Vec<u32>,
     next_id: u32,
@@ -948,6 +1000,7 @@ impl SpirvBuilder {
     }
 
     pub(crate) fn finish(mut self) -> Vec<u32> {
+        fix_spirv_module_layout(&mut self.words);
         self.words[3] = self.next_id;
         self.words
     }
@@ -3259,5 +3312,44 @@ mod tests {
             out.bloom_far_bg_mean_luma
         );
         assert_eq!(out.ldr_rgba8.len(), 320 * 180 * 4);
+    }
+}
+
+#[cfg(test)]
+mod spirv_builder_layout_tests {
+    use super::SpirvBuilder;
+
+    #[test]
+    fn finish_orders_imports_and_lists_all_global_variables() {
+        let mut s = SpirvBuilder::new();
+        let glsl = s.ext_inst_import("GLSL.std.450");
+        let (main_id, input, uniform, local, ty) = (s.id(), s.id(), s.id(), s.id(), s.id());
+        s.emit(17, &[1]); // OpCapability Shader, deliberately after the import
+        s.emit(14, &[0, 1]);
+        s.entry_point(5, main_id, "main", &[input]);
+        s.emit(59, &[ty, input, 1]); // Input
+        s.emit(59, &[ty, uniform, 2]); // Uniform, missing from the interface
+        s.emit(59, &[ty, local, 7]); // Function: must not be listed
+        let words = s.finish();
+
+        let mut opcodes = Vec::new();
+        let mut entry = Vec::new();
+        let mut i = 5;
+        while i < words.len() {
+            let count = (words[i] >> 16) as usize;
+            opcodes.push(words[i] & 0xffff);
+            if words[i] & 0xffff == 15 {
+                entry = words[i..i + count].to_vec();
+            }
+            i += count;
+        }
+        assert_eq!(
+            &opcodes[..3],
+            &[17, 11, 14],
+            "capability, import, memory model"
+        );
+        // model, function, "main" + nul (2 words), then the interface.
+        assert_eq!(&entry[5..], &[input, uniform]);
+        assert!(!entry[5..].contains(&local) && glsl == 1);
     }
 }

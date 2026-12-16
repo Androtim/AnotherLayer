@@ -3488,6 +3488,7 @@ impl Pm4SpirvAsm {
     }
 
     fn finish(mut self) -> Vec<u32> {
+        crate::hdr_post::fix_spirv_module_layout(&mut self.words);
         self.words[3] = self.next_id;
         self.words
     }
