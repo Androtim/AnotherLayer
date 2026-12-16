@@ -4,6 +4,8 @@ use al_rhi::{compute_ssim_rgba8, diff_rgba8, OracleFrameOutput as Frame, ORACLE_
 use std::fmt::Write as _;
 
 const SIZE: u32 = ORACLE_TARGET_SIZE;
+const FRAME_BYTES: usize = (SIZE * SIZE * 4) as usize;
+pub(super) const MIN_SSIM: f64 = 0.995;
 const SCENES: [&str; 2] = ["oracle_gradient_triangle", "oracle_textured_quad"];
 pub(super) type Draws = [Frame; 2];
 
@@ -63,10 +65,25 @@ pub(super) fn open_pair<T>(
     )
 }
 
+pub(super) fn check_clear(backend: &str, got: &Frame, reference: &Frame) -> Result<(), String> {
+    if got.framebuffer_rgba8 != reference.framebuffer_rgba8
+        || got.fnv1a_64 != reference.fnv1a_64
+        || got.sha256_hex != reference.sha256_hex
+    {
+        let (diff, max) = diff_rgba8(&got.framebuffer_rgba8, &reference.framebuffer_rgba8);
+        return Err(format!(
+            "{backend} oracle_clear_color mismatch! got {:#018x} vs ref {:#018x} diff_px={diff} max_ch_diff={max}",
+            got.fnv1a_64, reference.fnv1a_64
+        ));
+    }
+    Ok(())
+}
+
 pub(super) struct Comparison {
     pub pair: &'static str,
     pub scene: &'static str,
     pub ssim: f64,
+    pub min_rgb_ssim: f64,
     pub diff: usize,
     pub alpha_diff_pixels: usize,
     pub max: u8,
@@ -74,7 +91,10 @@ pub(super) struct Comparison {
 
 impl Comparison {
     pub fn passed(&self) -> bool {
-        self.ssim.is_finite() && self.ssim >= 0.995 && self.alpha_diff_pixels == 0
+        [self.ssim, self.min_rgb_ssim]
+            .iter()
+            .all(|&score| score.is_finite() && score >= MIN_SSIM)
+            && self.alpha_diff_pixels == 0
     }
 }
 
@@ -82,7 +102,7 @@ fn validate(frame: &Frame, scene: &str) -> Result<(), String> {
     if frame.scene != scene
         || frame.width != SIZE
         || frame.height != SIZE
-        || frame.framebuffer_rgba8.len() != (SIZE * SIZE * 4) as usize
+        || frame.framebuffer_rgba8.len() != FRAME_BYTES
         || frame.draw_calls == 0
     {
         return Err(format!(
@@ -97,6 +117,25 @@ fn validate(frame: &Frame, scene: &str) -> Result<(), String> {
     Ok(())
 }
 
+// Replicate a single channel across RGB so the existing luminance metric
+// measures that channel in isolation. Reuse both planes for every scene and pair.
+fn min_rgb_ssim(a: &[u8], b: &[u8], scratch: &mut [Vec<u8>; 2]) -> Option<f64> {
+    let mut minimum = 1.0_f64;
+    for channel in 0..3 {
+        for (src, plane) in [a, b].into_iter().zip(scratch.iter_mut()) {
+            for (pixel, dst) in src.chunks_exact(4).zip(plane.chunks_exact_mut(4)) {
+                dst[..3].fill(pixel[channel]);
+            }
+        }
+        let score = compute_ssim_rgba8(&scratch[0], &scratch[1], SIZE, SIZE);
+        if !score.is_finite() {
+            return None;
+        }
+        minimum = minimum.min(score);
+    }
+    Some(minimum)
+}
+
 pub(super) fn compare(
     reference: &Draws,
     vk: &Draws,
@@ -106,6 +145,7 @@ pub(super) fn compare(
     if full && d3d.is_none() {
         return Err("full parity requires D3D12 and Vulkan".into());
     }
+    let mut scratch = std::array::from_fn(|_| vec![255; FRAME_BYTES]);
     let mut scores = Vec::new();
     let mut pair = |name, left: &Draws, right: &Draws| -> Result<(), String> {
         for (i, scene) in SCENES.iter().copied().enumerate() {
@@ -117,6 +157,8 @@ pub(super) fn compare(
             if !ssim.is_finite() {
                 return Err(format!("{scene} {name}: non-finite SSIM"));
             }
+            let min_rgb_ssim = min_rgb_ssim(a, b, &mut scratch)
+                .ok_or_else(|| format!("{scene} {name}: non-finite RGB SSIM"))?;
             let (diff, max) = diff_rgba8(a, b);
             // SSIM measures luminance. Both scenes require exact opacity.
             let alpha_diff_pixels = a
@@ -128,6 +170,7 @@ pub(super) fn compare(
                 pair: name,
                 scene,
                 ssim,
+                min_rgb_ssim,
                 diff,
                 alpha_diff_pixels,
                 max,
@@ -166,7 +209,7 @@ pub(super) fn report(
     let scope = if full { "full" } else { "vulkan_only" };
     let passed = dx.is_some() && accepted(scores, true);
     let mut json = format!(
-        r#"{{"scope":"{scope}","full_parity_passed":{},"minimum_ssim":0.995,"frames":{{"#,
+        r#"{{"scope":"{scope}","full_parity_passed":{},"minimum_ssim":{MIN_SSIM},"frames":{{"#,
         full && passed
     );
     for (name, draws) in [
@@ -199,10 +242,11 @@ pub(super) fn report(
         }
         let _ = write!(
             json,
-            r#"{{"scene":"{}","pair":"{}","ssim":{},"diff_pixels":{},"alpha_diff_pixels":{},"max_channel_diff":{},"passed":{}}}"#,
+            r#"{{"scene":"{}","pair":"{}","ssim":{},"min_rgb_ssim":{},"diff_pixels":{},"alpha_diff_pixels":{},"max_channel_diff":{},"passed":{}}}"#,
             c.scene,
             c.pair,
             c.ssim,
+            c.min_rgb_ssim,
             c.diff,
             c.alpha_diff_pixels,
             c.max,
@@ -250,6 +294,53 @@ mod tests {
         })
         .unwrap();
         assert_eq!(chosen, [2; 8]);
+    }
+
+    #[test]
+    fn rejects_desaturated_d3d12_quad_despite_matching_luminance() {
+        let f = fixture();
+        let mut dx = f.clone();
+        for pixel in dx[1].framebuffer_rgba8.chunks_exact_mut(4) {
+            let gray = (0.299 * f64::from(pixel[0])
+                + 0.587 * f64::from(pixel[1])
+                + 0.114 * f64::from(pixel[2]))
+            .round() as u8;
+            pixel[..3].fill(gray);
+        }
+        let scores = compare(&f, &f, Some(&dx), true).unwrap();
+        for c in &scores {
+            let changed = c.scene == SCENES[1] && c.pair != "vulkan_reference";
+            assert!(c.ssim >= 0.995);
+            assert_eq!(c.alpha_diff_pixels, 0);
+            assert_eq!(c.diff, if changed { 4096 } else { 0 });
+            assert_eq!(c.min_rgb_ssim < MIN_SSIM, changed);
+            assert_eq!(c.passed(), !changed);
+        }
+        assert!(!accepted(&scores, true));
+        let json = report(&scores, true, &f, &f, Some(&dx));
+        assert_eq!(json.matches(r#""min_rgb_ssim":"#).count(), 6);
+        assert!(json.contains(r#""full_parity_passed":false"#));
+    }
+
+    #[test]
+    fn clear_mismatch_reports_both_hashes_and_pixel_errors() {
+        let mut dev = ReferenceRhiDevice::new_reference_oracle("test", 1 << 30);
+        let reference = run_all_m2_oracles(&mut dev, None).unwrap().remove(0);
+        let mut got = reference.clone();
+        got.framebuffer_rgba8[0] ^= 4;
+        got.framebuffer_rgba8[1] ^= 2;
+        got.framebuffer_rgba8[4] ^= 1;
+        got.fnv1a_64 ^= 1;
+        for backend in ["Vulkan", "D3D12"] {
+            check_clear(backend, &reference, &reference).unwrap();
+            let err = check_clear(backend, &got, &reference).unwrap_err();
+            assert!(err.contains(backend));
+            assert!(err.contains(&format!(
+                "got {:#018x} vs ref {}",
+                got.fnv1a_64, reference.fnv1a_64_hex
+            )));
+            assert!(err.contains("diff_px=2 max_ch_diff=4"));
+        }
     }
 
     #[test]
@@ -309,6 +400,10 @@ mod tests {
         assert!(!accepted(&all, true));
         all[5].pair = "d3d12_vulkan";
         for score in [0.99499999, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            all[5].ssim = 0.995;
+            all[5].min_rgb_ssim = score;
+            assert!(!accepted(&all, true));
+            all[5].min_rgb_ssim = 0.995;
             all[5].ssim = score;
             assert!(!accepted(&all, true));
         }

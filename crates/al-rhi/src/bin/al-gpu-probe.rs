@@ -645,12 +645,7 @@ fn run_m2(out_path: PathBuf) -> ProbeResult<()> {
 
     alloc.begin_frame();
     let vk_clear = vk_dev.execute_oracle_clear_color(&mut alloc, Some(&recorder))?;
-    if vk_clear.framebuffer_rgba8 != ref_clear.framebuffer_rgba8
-        || vk_clear.fnv1a_64 != ref_clear.fnv1a_64
-        || vk_clear.sha256_hex != ref_clear.sha256_hex
-    {
-        return Err("Vulkan oracle_clear_color mismatch".into());
-    }
+    parity::check_clear("Vulkan", &vk_clear, &ref_clear)?;
     println!(
         "[vulkan] PASS oracle_clear_color PIXEL-EXACT match fnv1a={} sha256={}",
         vk_clear.fnv1a_64_hex, vk_clear.sha256_hex
@@ -672,12 +667,16 @@ fn run_m2(out_path: PathBuf) -> ProbeResult<()> {
     for c in &scores {
         let status = if c.passed() { "PASS" } else { "FAIL" };
         let message = format!(
-            "{status} {} {} SSIM={:.9} diff_px={} alpha_diff_pixels={} max_ch_diff={}",
-            c.scene, c.pair, c.ssim, c.diff, c.alpha_diff_pixels, c.max
+            "{status} {} {} SSIM={:.9} min_rgb_ssim={:.9} diff_px={} alpha_diff_pixels={} max_ch_diff={}",
+            c.scene, c.pair, c.ssim, c.min_rgb_ssim, c.diff, c.alpha_diff_pixels, c.max
         );
         println!("[m2] {message}");
         let mut fields = BTreeMap::new();
         fields.insert("ssim".to_owned(), TelemetryValue::F64(c.ssim));
+        fields.insert(
+            "min_rgb_ssim".to_owned(),
+            TelemetryValue::F64(c.min_rgb_ssim),
+        );
         fields.insert("diff_pixels".to_owned(), TelemetryValue::U64(c.diff as u64));
         fields.insert(
             "alpha_diff_pixels".to_owned(),
@@ -846,7 +845,11 @@ fn run_m2(out_path: PathBuf) -> ProbeResult<()> {
         snap.event_count
     );
     if !parity::accepted(&scores, cfg!(windows)) {
-        return Err("M2 comparisons require SSIM >= 0.995 and exact alpha".into());
+        return Err(format!(
+            "M2 comparisons require SSIM and min_rgb_ssim >= {} and exact alpha",
+            parity::MIN_SSIM
+        )
+        .into());
     }
     if dx.is_some() {
         println!("[m2] PASS full parity: six comparisons on the same GPU");
@@ -898,12 +901,7 @@ fn run_m2_d3d(
 
     alloc.begin_frame();
     let d3d_clear = d3d_dev.execute_oracle_clear_color(alloc, Some(recorder))?;
-    if d3d_clear.framebuffer_rgba8 != ref_clear.framebuffer_rgba8
-        || d3d_clear.fnv1a_64 != ref_clear.fnv1a_64
-        || d3d_clear.sha256_hex != ref_clear.sha256_hex
-    {
-        return Err("D3D12 oracle_clear_color mismatch".into());
-    }
+    parity::check_clear("D3D12", &d3d_clear, ref_clear)?;
     println!(
         "[d3d12] PASS oracle_clear_color PIXEL-EXACT match fnv1a={} sha256={}",
         d3d_clear.fnv1a_64_hex, d3d_clear.sha256_hex
