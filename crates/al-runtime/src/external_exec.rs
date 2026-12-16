@@ -1036,7 +1036,7 @@ fn escape_json(s: &str) -> String {
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod win64_exec {
     use super::*;
-    use crate::binder::PerThreadStaticTls;
+    use crate::guest_tls::GuestTlsModule;
     use crate::mapper::{ExecutableThunkArena, MappedPe64Image};
     use crate::seh::{RuntimeFunctionEntry, SehUnwindTable};
     use al_core::{sha256_hex, HleCallDisposition, SubsystemDomain, TelemetryValue};
@@ -1058,18 +1058,12 @@ mod win64_exec {
     const PAGE_EXECUTE_READ: u32 = 0x20;
     const PAGE_EXECUTE_READWRITE: u32 = 0x40;
     const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
-    const MEM_COMMIT: u32 = 0x1000;
-    const HEAP_ZERO_MEMORY: u32 = 0x0000_0008;
     const INFINITE: u32 = 0xFFFF_FFFF;
     const ERROR_MOD_NOT_FOUND: u32 = 126;
     const ERROR_PROC_NOT_FOUND: u32 = 127;
     const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
     const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
     const HLE_SYNTHETIC_HMOD_BASE: u64 = 0x0000_7FFE_4000_0000;
-    const TH32CS_SNAPMODULE: u32 = 0x0000_0008;
-    const ERROR_BAD_LENGTH: u32 = 24;
-    const GUEST_TLS_INDEX: u32 = 240;
-    const GUEST_TLS_ARRAY_SLOTS: usize = 256;
 
     #[repr(C)]
     #[derive(Default)]
@@ -1083,21 +1077,6 @@ mod win64_exec {
         protect: u32,
         type_: u32,
     }
-
-    #[repr(C)]
-    struct ModuleEntry32W {
-        dw_size: u32,
-        th32_module_id: u32,
-        th32_process_id: u32,
-        glblcnt_usage: u32,
-        proccnt_usage: u32,
-        mod_base_addr: *mut u8,
-        mod_base_size: u32,
-        h_module: *mut c_void,
-        sz_module: [u16; 256],
-        sz_exe_path: [u16; 260],
-    }
-    const _: () = assert!(std::mem::size_of::<ModuleEntry32W>() == 1080);
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -1162,13 +1141,6 @@ mod win64_exec {
         ) -> *const c_void;
         fn FlsAlloc(lp_callback: *const c_void) -> u32;
         fn FlsFree(dw_fls_index: u32) -> i32;
-        fn GetCurrentThreadId() -> u32;
-        fn GetProcessHeap() -> *mut c_void;
-        fn HeapAlloc(h_heap: *mut c_void, dw_flags: u32, dw_bytes: usize) -> *mut c_void;
-        fn HeapFree(h_heap: *mut c_void, dw_flags: u32, lp_mem: *mut c_void) -> i32;
-        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut c_void;
-        fn Module32FirstW(h_snapshot: *mut c_void, lpme: *mut ModuleEntry32W) -> i32;
-        fn Module32NextW(h_snapshot: *mut c_void, lpme: *mut ModuleEntry32W) -> i32;
     }
 
     static EXEC_SERIAL_LOCK: Mutex<()> = Mutex::new(());
@@ -1297,7 +1269,6 @@ mod win64_exec {
         cmdline_w: Pin<Box<[u16]>>,
         argv_cstrs: Vec<Pin<Box<[u8]>>>,
         argv_ptrs: Mutex<Pin<Box<[usize]>>>,
-        static_tls: Option<Arc<PerThreadStaticTls>>,
         tls_callback_vas: Vec<u64>,
         sys_services: Arc<SysServicesRuntime>,
         d3d12_com: Arc<D3D12ComBridge>,
@@ -1431,9 +1402,6 @@ mod win64_exec {
             drop(env);
             unsafe {
                 run_tls_callbacks(&cbs, base, 0);
-                // Restore host TEB.ThreadLocalStoragePointer (gs:[0x58]) before calling
-                // host CRT/OS cleanup so `msvcrt!_flushall` and `ExitThread` see valid host TLS.
-                force_restore_current_thread_tls();
                 if let Some(flush) = flushall {
                     let _ = flush();
                 }
@@ -1535,206 +1503,6 @@ mod win64_exec {
         ptr::copy_nonoverlapping(units.as_ptr(), dst, n);
         *dst.add(n) = 0;
         n as u32
-    }
-
-    unsafe fn read_gs_58() -> u64 {
-        let val: u64;
-        std::arch::asm!(
-            "mov {}, gs:[0x58]",
-            out(reg) val,
-            options(nostack, readonly, preserves_flags)
-        );
-        val
-    }
-
-    unsafe fn write_gs_58(val: u64) {
-        std::arch::asm!(
-            "mov gs:[0x58], {}",
-            in(reg) val,
-            options(nostack, preserves_flags)
-        );
-    }
-
-    static GUEST_TLS_THREADS: Mutex<BTreeMap<u32, (u64, usize)>> = Mutex::new(BTreeMap::new());
-
-    unsafe fn force_restore_current_thread_tls() {
-        let tid = GetCurrentThreadId();
-        let entry = GUEST_TLS_THREADS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&tid);
-        if let Some((orig, ptr_arr_addr)) = entry {
-            if ptr_arr_addr != 0 && read_gs_58() == (ptr_arr_addr as u64) {
-                write_gs_58(orig);
-                let heap = GetProcessHeap();
-                if !heap.is_null() {
-                    let _ = HeapFree(heap, 0, ptr_arr_addr as *mut c_void);
-                }
-            }
-        }
-    }
-
-    unsafe fn query_committed_readable_bytes(addr: usize) -> usize {
-        let mut mbi = MemoryBasicInformation::default();
-        let q = VirtualQuery(
-            addr as *const c_void,
-            &mut mbi,
-            std::mem::size_of::<MemoryBasicInformation>(),
-        );
-        let low_prot = mbi.protect & 0xFF;
-        let readable = matches!(low_prot, 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80)
-            && (mbi.protect & 0x100) == 0;
-        if q > 0 && mbi.state == MEM_COMMIT && readable {
-            (mbi.base_address as usize)
-                .saturating_add(mbi.region_size)
-                .saturating_sub(addr)
-        } else {
-            0
-        }
-    }
-
-    /// Discovers how many host PE32+ static `.tls` slots exist in already-loaded modules
-    /// by inspecting `DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].AddressOfIndex` prior to
-    /// spawning the guest thread. That gives a safe upper bound on active `gs:[0x58]` slots
-    /// without guessing heap block sizes from `VirtualQuery` or calling `HeapSize`/`HeapValidate`
-    /// concurrently with LFH activity.
-    unsafe fn discover_host_tls_slots_bound() -> usize {
-        let invalid_handle = (-1isize) as *mut c_void;
-        let mut snap = ptr::null_mut();
-        for _ in 0..8 {
-            let h = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, 0);
-            if h != invalid_handle && !h.is_null() {
-                snap = h;
-                break;
-            }
-            if GetLastError() != ERROR_BAD_LENGTH {
-                return 0;
-            }
-        }
-        if snap.is_null() {
-            return 0;
-        }
-
-        let mut max_slots = 0usize;
-        let mut me: ModuleEntry32W = std::mem::zeroed();
-        me.dw_size = std::mem::size_of::<ModuleEntry32W>() as u32;
-        if Module32FirstW(snap, &mut me) != 0 {
-            loop {
-                let base = me.mod_base_addr as usize;
-                let mod_size = me.mod_base_size as usize;
-                if base != 0 && mod_size >= 0x200 && query_committed_readable_bytes(base) >= 0x40 {
-                    let e_magic = ptr::read_unaligned(base as *const u16);
-                    let e_lfanew = ptr::read_unaligned((base + 0x3C) as *const u32) as usize;
-                    if e_magic == 0x5A4D
-                        && e_lfanew >= 0x40
-                        && e_lfanew.saturating_add(264) <= mod_size
-                        && query_committed_readable_bytes(base + e_lfanew) >= 264
-                    {
-                        let nt = base + e_lfanew;
-                        let sig = ptr::read_unaligned(nt as *const u32);
-                        let opt_magic = ptr::read_unaligned((nt + 24) as *const u16);
-                        let num_dirs = ptr::read_unaligned((nt + 24 + 108) as *const u32);
-                        if sig == 0x0000_4550 && opt_magic == 0x20B && num_dirs > 9 {
-                            let tls_dd = nt + 24 + 112 + 9 * 8;
-                            let tls_rva = ptr::read_unaligned(tls_dd as *const u32) as usize;
-                            let tls_sz = ptr::read_unaligned((tls_dd + 4) as *const u32) as usize;
-                            if tls_rva != 0
-                                && tls_sz >= 24
-                                && tls_rva.saturating_add(24) <= mod_size
-                                && query_committed_readable_bytes(base + tls_rva) >= 24
-                            {
-                                let addr_of_idx =
-                                    ptr::read_unaligned((base + tls_rva + 16) as *const u64)
-                                        as usize;
-                                if addr_of_idx >= base
-                                    && addr_of_idx.saturating_add(4) <= base + mod_size
-                                    && query_committed_readable_bytes(addr_of_idx) >= 4
-                                {
-                                    let idx = ptr::read_unaligned(addr_of_idx as *const u32);
-                                    if idx < GUEST_TLS_INDEX {
-                                        max_slots = max_slots.max(idx as usize + 1);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if Module32NextW(snap, &mut me) == 0 {
-                    break;
-                }
-            }
-        }
-        let _ = CloseHandle(snap);
-        max_slots
-    }
-
-    struct GuestThreadTlsGuard {
-        active: bool,
-    }
-
-    impl GuestThreadTlsGuard {
-        unsafe fn enter(
-            static_tls: Option<&Arc<PerThreadStaticTls>>,
-            host_tls_slots: usize,
-        ) -> Self {
-            let Some(tls) = static_tls else {
-                return Self { active: false };
-            };
-            let heap = GetProcessHeap();
-            if heap.is_null() {
-                return Self { active: false };
-            }
-            let orig_gs_58 = read_gs_58();
-            let guest_slot = tls.ensure_current_thread_slot();
-            let arr_raw = HeapAlloc(
-                heap,
-                HEAP_ZERO_MEMORY,
-                GUEST_TLS_ARRAY_SLOTS * std::mem::size_of::<u64>(),
-            );
-            if arr_raw.is_null() {
-                return Self { active: false };
-            }
-            let arr = arr_raw.cast::<[u64; GUEST_TLS_ARRAY_SLOTS]>();
-            if orig_gs_58 != 0 && (orig_gs_58 & 7) == 0 && host_tls_slots > 0 {
-                let avail_bytes = query_committed_readable_bytes(orig_gs_58 as usize);
-                let slots_to_copy = host_tls_slots
-                    .min(avail_bytes / std::mem::size_of::<u64>())
-                    .min(GUEST_TLS_INDEX as usize);
-                if slots_to_copy > 0 {
-                    let src_start = orig_gs_58 as usize;
-                    let src_end =
-                        src_start.saturating_add(slots_to_copy * std::mem::size_of::<u64>());
-                    let dst_start = arr as usize;
-                    let dst_end = dst_start
-                        .saturating_add(GUEST_TLS_ARRAY_SLOTS * std::mem::size_of::<u64>());
-                    if src_end <= dst_start || dst_end <= src_start {
-                        ptr::copy_nonoverlapping(
-                            orig_gs_58 as *const u64,
-                            (*arr).as_mut_ptr(),
-                            slots_to_copy,
-                        );
-                    }
-                }
-            }
-            (*arr)[GUEST_TLS_INDEX as usize] = guest_slot;
-            let tid = GetCurrentThreadId();
-            GUEST_TLS_THREADS
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(tid, (orig_gs_58, arr as usize));
-            write_gs_58(arr as usize as u64);
-            Self { active: true }
-        }
-    }
-
-    impl Drop for GuestThreadTlsGuard {
-        fn drop(&mut self) {
-            if self.active {
-                unsafe {
-                    force_restore_current_thread_tls();
-                }
-            }
-        }
     }
 
     unsafe fn run_tls_callbacks(callbacks: &[u64], dll_handle: u64, reason: u32) {
@@ -2174,22 +1942,18 @@ mod win64_exec {
         env: Arc<ExternalExecEnv>,
         start_addr: unsafe extern "win64" fn(*mut c_void) -> u32,
         param: *mut c_void,
-        host_tls_slots: usize,
     }
 
     unsafe extern "win64" fn guest_worker_thread_entry(raw: *mut c_void) -> u32 {
-        let (static_tls, tls_cbs, guest_base, start_addr, param, host_tls_slots) = {
+        let (tls_cbs, guest_base, start_addr, param) = {
             let payload = Box::from_raw(raw.cast::<WorkerStartPayload>());
             (
-                payload.env.static_tls.clone(),
                 payload.env.tls_callback_vas.clone(),
                 payload.env.guest_base,
                 payload.start_addr,
                 payload.param,
-                payload.host_tls_slots,
             )
         };
-        let _tls_guard = GuestThreadTlsGuard::enter(static_tls.as_ref(), host_tls_slots);
         run_tls_callbacks(&tls_cbs, guest_base, 2);
         let ret = (start_addr)(param);
         run_tls_callbacks(&tls_cbs, guest_base, 3);
@@ -2224,12 +1988,10 @@ mod win64_exec {
         };
         env.recorder
             .record_hle_call("KERNEL32.dll", "CreateThread", HleCallDisposition::Handled);
-        let host_tls_slots = discover_host_tls_slots_bound();
         let payload = Box::into_raw(Box::new(WorkerStartPayload {
             env,
             start_addr: start_fn,
             param: lp_parameter,
-            host_tls_slots,
         }));
         let h = CreateThread(
             lp_thread_attributes,
@@ -2254,7 +2016,6 @@ mod win64_exec {
             drop(env);
             run_tls_callbacks(&cbs, base, 3);
         }
-        force_restore_current_thread_tls();
         ExitThread(exit_code)
     }
 
@@ -3151,21 +2912,17 @@ mod win64_exec {
     struct GuestMainThreadArgs {
         env: Arc<ExternalExecEnv>,
         entry_addr: u64,
-        host_tls_slots: usize,
     }
 
     unsafe extern "win64" fn guest_main_thread_entry(raw: *mut c_void) -> u32 {
-        let (static_tls, tls_callback_vas, guest_base, entry_addr, host_tls_slots) = {
+        let (tls_callback_vas, guest_base, entry_addr) = {
             let args = Box::from_raw(raw.cast::<GuestMainThreadArgs>());
             (
-                args.env.static_tls.clone(),
                 args.env.tls_callback_vas.clone(),
                 args.env.guest_base,
                 args.entry_addr,
-                args.host_tls_slots,
             )
         };
-        let tls_guard = GuestThreadTlsGuard::enter(static_tls.as_ref(), host_tls_slots);
         run_tls_callbacks(&tls_callback_vas, guest_base, 1);
 
         let entry_fn: unsafe extern "win64" fn() -> u32 =
@@ -3184,7 +2941,6 @@ mod win64_exec {
             None
         };
         run_tls_callbacks(&tls_callback_vas, guest_base, 0);
-        drop(tls_guard);
         if let Some(flush) = flushall {
             let _ = flush();
         }
@@ -3374,22 +3130,17 @@ mod win64_exec {
         };
 
         let tls_plan = parse_static_tls(pe_bytes, &pe, Some(&recorder))?;
-        let (static_tls, tls_callback_vas) = if let Some(plan) = tls_plan {
-            let mgr = TlsSlotManager::new(plan.clone(), GUEST_TLS_INDEX);
-            {
-                let slice = mapped.as_mut_slice()?;
-                mgr.install_index_in_image(slice)?;
-            }
+        // Held until the guest has finished: dropping it releases the guest's TLS slot.
+        let (_guest_tls, tls_callback_vas) = if let Some(plan) = tls_plan {
+            let guest_tls = GuestTlsModule::load(&plan)?;
             let cb_vas: Vec<u64> = plan
                 .callback_rvas
                 .iter()
                 .map(|&rva| actual_base.wrapping_add(u64::from(rva)))
                 .collect();
-            let per_thread = Arc::new(PerThreadStaticTls::new(
-                plan.template_data,
-                plan.zero_fill_bytes,
-            ));
-            (Some(per_thread), cb_vas)
+            TlsSlotManager::new(plan, guest_tls.index())
+                .install_index_in_image(mapped.as_mut_slice()?)?;
+            (Some(guest_tls), cb_vas)
         } else {
             (None, Vec::new())
         };
@@ -3491,7 +3242,6 @@ mod win64_exec {
             cmdline_w: Pin::new(cmdline_w_vec.into_boxed_slice()),
             argv_cstrs,
             argv_ptrs: Mutex::new(Pin::new(ptrs.into_boxed_slice())),
-            static_tls,
             tls_callback_vas,
             sys_services,
             d3d12_com,
@@ -3721,11 +3471,9 @@ mod win64_exec {
             *active = Some(Arc::clone(&env));
         }
 
-        let host_tls_slots = unsafe { discover_host_tls_slots_bound() };
         let guest_thread_payload = Box::into_raw(Box::new(GuestMainThreadArgs {
             env: Arc::clone(&env),
             entry_addr,
-            host_tls_slots,
         }));
         let mut tid = 0u32;
         let thread_handle = unsafe {
@@ -4277,5 +4025,42 @@ mod tests {
             let err = res.expect_err("non-Windows returns clean Unsupported");
             assert_eq!(err.kind(), ErrorKind::Unsupported);
         }
+    }
+
+    /// Each helper loaded here grows the OS loader's TLS table, which makes it replace the
+    /// `gs:[0x58]` array of every thread, including a guest thread that is running.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn external_pe64_static_tls_survives_concurrent_tls_module_loads() {
+        use crate::guest_tls::{tests::plan, GuestTlsModule};
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LoadLibraryA(name: *const u8) -> *mut std::ffi::c_void;
+        }
+        // Any DLL that uses static TLS while a thread exits; without one the race rarely shows.
+        assert!(!unsafe { LoadLibraryA(c"propsys.dll".as_ptr().cast()) }.is_null());
+
+        let pe = build_synthetic_external_pe64();
+        let cfg = ExternalExecConfig {
+            live_gpu: false,
+            host_dx_passthrough: false,
+            ..ExternalExecConfig::default()
+        };
+        let loader = std::thread::spawn(|| {
+            (0..200)
+                .map(|_| {
+                    let helper = GuestTlsModule::load(&plan(vec![1; 16], 0)).unwrap();
+                    // After the load, so that the first growth overlaps the first guest run.
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    helper
+                })
+                .collect::<Vec<_>>()
+        });
+        while !loader.is_finished() {
+            let rep = execute_external_pe64_bytes(&pe, "tls.exe", "tls.exe", &cfg).unwrap();
+            assert_eq!(rep.guest_exit_code, 42);
+        }
+        loader.join().unwrap();
     }
 }
