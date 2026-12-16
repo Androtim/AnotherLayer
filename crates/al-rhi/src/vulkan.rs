@@ -134,6 +134,8 @@ const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR: u32
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceRayQueryFeaturesKHR.html
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR: u32 = 1_000_348_013;
 
+// Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceType.html
+const VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: u32 = 1;
 const VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: u32 = 2;
 
 pub(crate) const VK_QUEUE_GRAPHICS_BIT: VkFlags = 0x1;
@@ -376,6 +378,7 @@ struct VkPhysicalDeviceSubgroupSizeControlProperties {
     required_subgroup_size_stages: u32,
 }
 
+// Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceIDProperties.html
 #[repr(C)]
 struct VkPhysicalDeviceIDProperties {
     s_type: u32,
@@ -1408,6 +1411,10 @@ pub struct VulkanAdapterInfo {
     pub driver_version: u32,
     pub adapter_luid: [u8; 8],
     pub luid_valid: bool,
+    /// Single-node mask within the DXGI adapter, zero when the LUID is invalid.
+    pub device_node_mask: u32,
+    /// True only for drivers reporting a discrete or integrated GPU.
+    pub is_hardware_gpu: bool,
     pub graphics_queue_family: u32,
     pub async_transfer_queue_family: Option<u32>,
     pub async_compute_queue_family: Option<u32>,
@@ -1820,6 +1827,14 @@ pub(crate) fn inspect_physical_device(
         }
     }
 
+    // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceIDProperties.html
+    // Invalid LUID and node mask fields are poison. Never use them as identifiers.
+    let luid_valid = id_props.device_luid_valid == VK_TRUE;
+    let (adapter_luid, device_node_mask) = if luid_valid {
+        (id_props.device_luid, id_props.device_node_mask)
+    } else {
+        ([0; VK_LUID_SIZE], 0)
+    };
     let info = VulkanAdapterInfo {
         index,
         device_name: cstr_from_fixed(&props2.properties.device_name),
@@ -1830,8 +1845,13 @@ pub(crate) fn inspect_physical_device(
         api_version_minor: minor,
         api_version_patch: patch,
         driver_version: props2.properties.driver_version,
-        adapter_luid: id_props.device_luid,
-        luid_valid: id_props.device_luid_valid == VK_TRUE,
+        adapter_luid,
+        luid_valid,
+        device_node_mask,
+        is_hardware_gpu: matches!(
+            props2.properties.device_type,
+            VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU | VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+        ),
         graphics_queue_family,
         async_transfer_queue_family,
         async_compute_queue_family,
@@ -2119,8 +2139,12 @@ impl VulkanDevice {
             .max_by_key(|(_, (_, info, dyn_ren, _))| {
                 let baseline = u8::from(info.capabilities.meets_baseline() && *dyn_ren);
                 let discrete = u8::from(info.is_discrete);
-                let integrated = u8::from(info.capabilities.api_version_minor >= 3);
-                (baseline, discrete, integrated, info.device_local_heap_bytes)
+                (
+                    info.is_hardware_gpu,
+                    baseline,
+                    discrete,
+                    info.device_local_heap_bytes,
+                )
             })
             .map(|(i, _)| i)
             .unwrap_or(0);
