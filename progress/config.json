@@ -289,6 +289,17 @@
       "runtime_fps_label": "RTX 4060 Ti 1080p/1440p/4K Matrix Verified (Multi-Vendor Queued)"
     },
     {
+      "id": "rig8-amd-rx6800-win",
+      "label": "AMD Radeon RX 6800 16 GB (Windows 11, vl4d) / Ryzen 9 7900X",
+      "os": "Windows 11 (Driver 32.0.21045.29003)",
+      "backends": ["Vulkan 1.4.315 (Native Wave64)", "DirectX 12 (SM 6.7 / DXR 2)"],
+      "m2_bringup_status": "pass",
+      "m2_bringup_label": "VERIFIED: Native Wave64 + 30-Min Soak (6/6) + 1,959f Live Window + Compat READY",
+      "m4_rayquery_note": "Verified by vl4d on Windows 11 + AMD Ryzen 9 7900X (64 GB RAM) + AMD Radeon RX 6800 16 GB (vendor=0x1002, device=0x73bf, driver 32.0.21045.29003, Vulkan 1.4.315, D3D12 SM 6.7 / DXR Tier 2): --compat-report READY (automatic native Wave64 subgroup=64, ubo_align=16B, slab_4kib, hardware_ray_query, WASAPI 48 kHz, xinput1_4.dll), --demo-window 1,959 live frames (63.0 us mean GPU, 0 errors, clean_shutdown=true), and full 30-min --m5-30min-soak PASS (1,800.0s, 31 samples, 6/6 recoveries, budget 15,569.21 MiB, baseline 9,336.77 MiB, peak 12,700.89 MiB under +3,968.0 MiB surges, min headroom 1,931.52 MiB, 162 pool evictions, 181 4 KiB pool hits saving 11.12 MiB, 1,459 timeline fences, steady_ols=+0.0000 MiB/min Healthy, 0 OOM, 0 device-lost, rows_lost=0 -> progress/traces/m5-soak-vl4d-rx6800.json)",
+      "runtime_fps_status": "in_progress",
+      "runtime_fps_label": "RTX 4060 Ti 1080p/1440p/4K Matrix Verified (Multi-Vendor Queued)"
+    },
+    {
       "id": "rig3-amd-rx7900xtx",
       "label": "AMD RX 7900 XTX 24 GB / i7-10700K",
       "os": "Windows + Linux (64-bit)",
