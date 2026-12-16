@@ -71,6 +71,48 @@ fn gradient(ops: &[CommandOp], view: ViewportRect) -> Result<Vertices, AlError> 
     Ok(data)
 }
 
+fn quad(ops: &[CommandOp], view: ViewportRect) -> Result<Vertices, AlError> {
+    use crate::oracle::ResourceState;
+    let [CommandOp::Barrier {
+        resource_id,
+        before: ResourceState::CopyDest,
+        after: ResourceState::ShaderResource,
+    }, CommandOp::DrawTexturedQuad {
+        rect,
+        texture,
+        uv_min,
+        uv_max,
+        tint,
+    }] = ops
+    else {
+        return Err(failure("Expected texture transition and quad"));
+    };
+    if *texture != texture::HANDLE || *resource_id != texture.0 || *tint != [1.0; 4] {
+        return Err(failure("Unsupported oracle texture binding or tint"));
+    }
+    let mut data = [[0.; 4]; 12];
+    let corners = [
+        (false, false),
+        (false, true),
+        (true, false),
+        (true, false),
+        (false, true),
+        (true, true),
+    ];
+    for (pair, (right, bottom)) in data.chunks_exact_mut(2).zip(corners) {
+        let x = rect.x + if right { rect.width } else { 0 };
+        let y = rect.y + if bottom { rect.height } else { 0 };
+        pair[0] = position(view, [x as f32, y as f32]);
+        pair[1] = [
+            if right { uv_max[0] } else { uv_min[0] },
+            if bottom { uv_max[1] } else { uv_min[1] },
+            0.,
+            0.,
+        ];
+    }
+    Ok(data)
+}
+
 fn bind_pipeline(
     objects: &mut Objects,
     device: *mut ComObj,
@@ -156,9 +198,22 @@ pub(super) fn record(
         right: (clip.x + clip.width) as i32,
         bottom: (clip.y + clip.height) as i32,
     };
-    let vertices = gradient(ops, view)?;
-    let shaders = shader::Shaders::build("", shader::GRADIENT)?;
+    let textured = matches!(ops.first(), Some(CommandOp::Barrier { .. }));
+    let (vertices, shaders) = if textured {
+        (
+            quad(ops, view)?,
+            shader::Shaders::build(texture::LAYOUT, texture::PIXEL)?,
+        )
+    } else {
+        (
+            gradient(ops, view)?,
+            shader::Shaders::build("", shader::GRADIENT)?,
+        )
+    };
     bind_pipeline(objects, device, list, pipeline, &shaders)?;
+    if textured {
+        texture::bind(objects, device, list)?;
+    }
     // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-rssetviewports
     // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-rssetscissorrects
     // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-omsetrendertargets
@@ -210,4 +265,18 @@ fn gradient_passes_both_windings_to_rasterizer() {
     assert_eq!(data[0], [0., 0.8125, 0.5, 1.]);
     assert_eq!(data[6], [-0.625, 0.625, 0.5, 1.]);
     assert_eq!(data[7], [1.; 4]);
+}
+
+#[test]
+fn quad_checks_binding_and_covers_uv_range() {
+    use crate::oracle::{build_oracle_textured_quad, OracleTextureHandle};
+    let scene = build_oracle_textured_quad(texture::HANDLE);
+    let CommandOp::SetPipeline { pipeline } = &scene.ops[1] else {
+        panic!("missing pipeline")
+    };
+    let data = quad(&scene.ops[2..], pipeline.viewport).unwrap();
+    assert_eq!(data[0], [-0.75, 0.75, 0.5, 1.]);
+    assert_eq!(data[11], [1., 1., 0., 0.]);
+    let invalid = build_oracle_textured_quad(OracleTextureHandle(2));
+    assert!(quad(&invalid.ops[2..], pipeline.viewport).is_err());
 }

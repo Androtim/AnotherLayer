@@ -12,6 +12,7 @@ use std::time::Duration;
 mod graphics;
 mod pso;
 mod shader;
+mod texture;
 
 fn failure(message: impl Into<String>) -> AlError {
     AlError::new(ErrorKind::BackendFailure, "rhi::d3d12", message)
@@ -257,7 +258,7 @@ fn transition(list: *mut ComObj, resource: *mut ComObj, before: u32, after: u32)
     }
 }
 
-// Spec: https://learn.microsoft.com/en-us/windows/win32/direct3d12/upload-and-readback-of-texture-data
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_subresource_footprint
 fn pitch(size: u32) -> u32 {
     (size * 4).div_ceil(256) * 256
 }
@@ -412,6 +413,16 @@ impl D3D12Device {
         self.oracle(allocator, recorder, build_oracle_gradient_triangle(), 1)
     }
 
+    /// Uploads the shared RGBA8 fixture and samples it through a shader-visible SRV.
+    pub fn execute_oracle_textured_quad(
+        &mut self,
+        allocator: &mut GpuResourceAllocator,
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<OracleFrameOutput, AlError> {
+        let commands = crate::oracle::build_oracle_textured_quad(texture::HANDLE);
+        self.oracle(allocator, recorder, commands, 2)
+    }
+
     fn oracle(
         &mut self,
         allocator: &mut GpuResourceAllocator,
@@ -526,7 +537,15 @@ impl D3D12Device {
         let hash_hex = format!("0x{hash:016x}");
         let sha_hex = sha256_hex(&fb);
 
+        let textured = matches!(draws.first(), Some(CommandOp::Barrier { .. }));
         if let Some(rec) = recorder {
+            if !draws.is_empty() {
+                rec.record_pso_activity(1, 0, 1);
+            }
+            if textured {
+                let side = u64::from(crate::oracle::ORACLE_TEXTURE_SIZE);
+                rec.record_dma_transfer(side * side * 4, 0, false);
+            }
             let wall_us = start.elapsed().as_micros().max(1) as u64;
             let frame_ms = (wall_us as f64 / 1000.0).max(0.05);
             rec.record_frame_sample(frame_ms, wall_us, wall_us, 1, 0);
@@ -566,7 +585,7 @@ impl D3D12Device {
             fnv1a_64_hex: hash_hex,
             sha256_hex: sha_hex,
             draw_calls: u64::from(!draws.is_empty()),
-            barriers: 2,
+            barriers: 2 + u64::from(textured),
         })
     }
 }
