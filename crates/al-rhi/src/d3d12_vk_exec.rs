@@ -945,7 +945,16 @@ struct GpuHeapRes {
     host_visible: bool,
 }
 
+fn queue_kind_slot(kind: D3d12ExecQueueKind) -> usize {
+    match kind {
+        D3d12ExecQueueKind::Direct => 0,
+        D3d12ExecQueueKind::Compute => 1,
+        D3d12ExecQueueKind::Copy => 2,
+    }
+}
+
 struct PendingTimelineSubmit {
+    queue_slot: usize,
     pool: VkCommandPool,
     cmd: VkCommandBuffer,
     desc_pool: VkDescriptorPool,
@@ -1000,11 +1009,16 @@ pub struct D3d12VkExecutor {
     fns: D3d12VkFns,
     queue_family_indices: Vec<u32>,
     transfer_command_pool: VkCommandPool,
-    exec_tracker_sem: VkSemaphore,
-    exec_tracker_seq: u64,
+    // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkTimelineSemaphoreSubmitInfo.html
+    // One timeline semaphore per queue kind (Direct=0, Compute=1, Copy=2) so out-of-order
+    // cross-queue completions never retire in-flight resources from another queue or violate
+    // VUID-vkQueueSubmit-pSignalSemaphores-03262.
+    exec_tracker_sems: [VkSemaphore; 3],
+    exec_tracker_seqs: [u64; 3],
     pending_submits: Vec<PendingTimelineSubmit>,
     heaps: BTreeMap<u64, GpuHeapRes>,
-    fences: BTreeMap<u64, VkSemaphore>,
+    /// Fence ID -> (VkSemaphore, highest submitted/signaled timeline value).
+    fences: BTreeMap<u64, (VkSemaphore, u64)>,
     swapchains: BTreeMap<u64, LiveVkSwapchain>,
     placed_bound_count: u64,
     placed_fallback_count: u64,
@@ -1130,14 +1144,36 @@ impl D3d12VkExecutor {
         } else {
             0
         };
-        let exec_tracker_sem = vk_dev.create_timeline_semaphore(0)?;
+        let mut exec_tracker_sems = [VK_NULL_HANDLE; 3];
+        for slot in &mut exec_tracker_sems {
+            match vk_dev.create_timeline_semaphore(0) {
+                Ok(sem) => *slot = sem,
+                Err(e) => {
+                    for &s in &exec_tracker_sems {
+                        if s != VK_NULL_HANDLE {
+                            vk_dev.destroy_semaphore_raw(s);
+                        }
+                    }
+                    if transfer_command_pool != 0 {
+                        unsafe {
+                            (vk_dev.device_fns().destroy_command_pool)(
+                                vk_dev.vk_device(),
+                                transfer_command_pool,
+                                ptr::null(),
+                            );
+                        }
+                    }
+                    return Err(e);
+                }
+            }
+        }
         let mut exec = Self {
             vk_dev,
             fns,
             queue_family_indices,
             transfer_command_pool,
-            exec_tracker_sem,
-            exec_tracker_seq: 0,
+            exec_tracker_sems,
+            exec_tracker_seqs: [0; 3],
             pending_submits: Vec::new(),
             heaps: BTreeMap::new(),
             fences: BTreeMap::new(),
@@ -1317,15 +1353,22 @@ impl D3d12VkExecutor {
         if self.pending_submits.is_empty() {
             return;
         }
-        let completed = self
-            .vk_dev
-            .timeline_semaphore_value(self.exec_tracker_sem)
-            .unwrap_or(0);
+        let completed = [
+            self.vk_dev
+                .timeline_semaphore_value(self.exec_tracker_sems[0])
+                .unwrap_or(0),
+            self.vk_dev
+                .timeline_semaphore_value(self.exec_tracker_sems[1])
+                .unwrap_or(0),
+            self.vk_dev
+                .timeline_semaphore_value(self.exec_tracker_sems[2])
+                .unwrap_or(0),
+        ];
         let dfns = self.vk_dev.device_fns();
         let dev = self.vk_dev.vk_device();
         let mut remaining = Vec::with_capacity(self.pending_submits.len());
         for sub in self.pending_submits.drain(..) {
-            if sub.completion_val <= completed {
+            if sub.completion_val <= completed[sub.queue_slot] {
                 self.vk_dev.free_cmd_in_pool(sub.pool, sub.cmd);
                 if sub.desc_pool != VK_NULL_HANDLE {
                     unsafe {
@@ -1349,8 +1392,14 @@ impl D3d12VkExecutor {
 
     pub fn wait_all_pending_submissions(&mut self) -> Result<(), AlError> {
         if !self.pending_submits.is_empty() {
-            self.vk_dev
-                .wait_timeline_semaphore(self.exec_tracker_sem, self.exec_tracker_seq)?;
+            for slot in 0..3 {
+                if self.exec_tracker_seqs[slot] > 0 {
+                    self.vk_dev.wait_timeline_semaphore(
+                        self.exec_tracker_sems[slot],
+                        self.exec_tracker_seqs[slot],
+                    )?;
+                }
+            }
             self.retire_completed_submissions();
         }
         Ok(())
@@ -1601,38 +1650,44 @@ impl D3d12VkExecutor {
             return Ok(());
         }
         let sem = self.vk_dev.create_timeline_semaphore(initial_value)?;
-        self.fences.insert(fence_id, sem);
+        self.fences.insert(fence_id, (sem, initial_value));
         Ok(())
     }
 
     pub fn destroy_fence(&mut self, fence_id: u64) {
         let _ = self.wait_all_pending_submissions();
-        if let Some(sem) = self.fences.remove(&fence_id) {
+        if let Some((sem, _)) = self.fences.remove(&fence_id) {
             self.vk_dev.destroy_semaphore_raw(sem);
         }
     }
 
     pub fn fence_completed_value(&self, fence_id: u64) -> Result<u64, AlError> {
-        let sem = *self.fences.get(&fence_id).ok_or_else(|| {
+        let &(sem, _) = self.fences.get(&fence_id).ok_or_else(|| {
             AlError::invalid_input("rhi::d3d12_vk_exec", format!("unknown fence {fence_id}"))
         })?;
         self.vk_dev.timeline_semaphore_value(sem)
     }
 
     pub fn fence_signal_cpu(&mut self, fence_id: u64, value: u64) -> Result<(), AlError> {
-        let sem = *self.fences.get(&fence_id).ok_or_else(|| {
+        let &(sem, last_submitted) = self.fences.get(&fence_id).ok_or_else(|| {
             AlError::invalid_input("rhi::d3d12_vk_exec", format!("unknown fence {fence_id}"))
         })?;
-        let cur = self.vk_dev.timeline_semaphore_value(sem)?;
+        let cur = self
+            .vk_dev
+            .timeline_semaphore_value(sem)?
+            .max(last_submitted);
         if value > cur {
             self.vk_dev.signal_timeline_semaphore(sem, value)?;
+            if let Some(entry) = self.fences.get_mut(&fence_id) {
+                entry.1 = value;
+            }
         }
         self.retire_completed_submissions();
         Ok(())
     }
 
     pub fn fence_wait_cpu(&mut self, fence_id: u64, value: u64) -> Result<(), AlError> {
-        let sem = *self.fences.get(&fence_id).ok_or_else(|| {
+        let &(sem, _) = self.fences.get(&fence_id).ok_or_else(|| {
             AlError::invalid_input("rhi::d3d12_vk_exec", format!("unknown fence {fence_id}"))
         })?;
         self.vk_dev.wait_timeline_semaphore(sem, value)?;
@@ -1648,16 +1703,18 @@ impl D3d12VkExecutor {
         signal_value: u64,
     ) -> Result<(), AlError> {
         self.retire_completed_submissions();
+        let queue_slot = queue_kind_slot(queue);
         let (vk_queue, pool, wait_stage) = self.resolve_queue(queue);
-        let sig_sem = *self.fences.get(&signal_fence_id).ok_or_else(|| {
-            AlError::invalid_input(
-                "rhi::d3d12_vk_exec",
-                format!("unknown signal fence {signal_fence_id}"),
-            )
-        })?;
+        let &(sig_sem, sig_last_submitted) =
+            self.fences.get(&signal_fence_id).ok_or_else(|| {
+                AlError::invalid_input(
+                    "rhi::d3d12_vk_exec",
+                    format!("unknown signal fence {signal_fence_id}"),
+                )
+            })?;
         let mut wait_pairs = Vec::with_capacity(wait_fences.len());
         for &(fid, val) in wait_fences {
-            let sem = *self.fences.get(&fid).ok_or_else(|| {
+            let &(sem, _) = self.fences.get(&fid).ok_or_else(|| {
                 AlError::invalid_input("rhi::d3d12_vk_exec", format!("unknown wait fence {fid}"))
             })?;
             wait_pairs.push((sem, val, wait_stage));
@@ -1674,17 +1731,33 @@ impl D3d12VkExecutor {
             ));
         }
 
-        self.exec_tracker_seq += 1;
-        let tracker_val = self.exec_tracker_seq;
-        let mut signal_pairs = vec![(self.exec_tracker_sem, tracker_val)];
-        let cur_fence = self.vk_dev.timeline_semaphore_value(sig_sem).unwrap_or(0);
-        if signal_value > cur_fence {
+        let tracker_val = self.exec_tracker_seqs[queue_slot] + 1;
+        let mut signal_pairs = vec![(self.exec_tracker_sems[queue_slot], tracker_val)];
+        let cur_fence = self
+            .vk_dev
+            .timeline_semaphore_value(sig_sem)
+            .unwrap_or(0)
+            .max(sig_last_submitted);
+        let will_signal_user_fence = signal_value > cur_fence;
+        if will_signal_user_fence {
             signal_pairs.push((sig_sem, signal_value));
         }
 
-        self.vk_dev
-            .submit_queue_timeline(vk_queue, cmd, &wait_pairs, &signal_pairs)?;
+        if let Err(e) = self
+            .vk_dev
+            .submit_queue_timeline(vk_queue, cmd, &wait_pairs, &signal_pairs)
+        {
+            self.vk_dev.free_cmd_in_pool(pool, cmd);
+            return Err(e);
+        }
+        self.exec_tracker_seqs[queue_slot] = tracker_val;
+        if will_signal_user_fence {
+            if let Some(entry) = self.fences.get_mut(&signal_fence_id) {
+                entry.1 = signal_value;
+            }
+        }
         self.pending_submits.push(PendingTimelineSubmit {
+            queue_slot,
             pool,
             cmd,
             desc_pool: VK_NULL_HANDLE,
@@ -1887,21 +1960,21 @@ impl D3d12VkExecutor {
                 } else {
                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
                 };
-                let mem_idx = match self.vk_dev.find_memory_type(
-                    reqs.memory_type_bits,
-                    if host_visible { props } else { 0 },
-                    props,
-                ) {
-                    Some(idx) => idx,
-                    None => {
-                        unsafe { (dfns.destroy_buffer)(dev, buf, ptr::null()) };
-                        return Err(AlError::new(
-                            ErrorKind::Unsupported,
-                            "rhi::d3d12_vk_exec",
-                            "no compatible Vulkan memory type for buffer",
-                        ));
-                    }
-                };
+                let mem_idx =
+                    match self
+                        .vk_dev
+                        .find_memory_type(reqs.memory_type_bits, props, props)
+                    {
+                        Some(idx) => idx,
+                        None => {
+                            unsafe { (dfns.destroy_buffer)(dev, buf, ptr::null()) };
+                            return Err(AlError::new(
+                                ErrorKind::Unsupported,
+                                "rhi::d3d12_vk_exec",
+                                "no compatible Vulkan memory type for buffer",
+                            ));
+                        }
+                    };
                 let ai = VkMemoryAllocateInfo {
                     s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
                     p_next: ptr::null(),
@@ -2925,18 +2998,28 @@ impl D3d12VkExecutor {
         let dfns = self.vk_dev.device_fns();
         let dev = self.vk_dev.vk_device();
         let mut mapped: *mut c_void = ptr::null_mut();
-        if unsafe { (dfns.map_memory)(dev, mem, 0, needed, 0, &mut mapped) } == VK_SUCCESS {
+        let map_res = unsafe { (dfns.map_memory)(dev, mem, 0, needed, 0, &mut mapped) };
+        if map_res != VK_SUCCESS {
             unsafe {
-                ptr::write_bytes(mapped.cast::<u8>(), 0, needed as usize);
-                if !words.is_empty() {
-                    ptr::copy_nonoverlapping(
-                        words.as_ptr().cast::<u8>(),
-                        mapped.cast::<u8>(),
-                        words.len() * 4,
-                    );
-                }
-                (dfns.unmap_memory)(dev, mem);
+                (dfns.destroy_buffer)(dev, buf, ptr::null());
+                (dfns.free_memory)(dev, mem, ptr::null());
             }
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::d3d12_vk_exec",
+                format!("vkMapMemory(inline_ubo) failed: {map_res}"),
+            ));
+        }
+        unsafe {
+            ptr::write_bytes(mapped.cast::<u8>(), 0, needed as usize);
+            if !words.is_empty() {
+                ptr::copy_nonoverlapping(
+                    words.as_ptr().cast::<u8>(),
+                    mapped.cast::<u8>(),
+                    words.len() * 4,
+                );
+            }
+            (dfns.unmap_memory)(dev, mem);
         }
         self.inline_ubo_bufs.push(GpuBufferRes {
             buffer: buf,
@@ -3207,13 +3290,22 @@ impl D3d12VkExecutor {
         wait_fences: &[(u64, u64)],
         signal_fences: &[(u64, u64)],
     ) -> Result<(usize, usize, usize), AlError> {
+        let queue_slot = queue_kind_slot(queue_kind);
         let (vk_queue, pool, wait_stage) = self.resolve_queue(queue_kind);
         let mut wait_pairs = Vec::with_capacity(wait_fences.len());
         for &(fid, val) in wait_fences {
-            let sem = *self.fences.get(&fid).ok_or_else(|| {
+            let &(sem, _) = self.fences.get(&fid).ok_or_else(|| {
                 AlError::invalid_input("rhi::d3d12_vk_exec", format!("unknown wait fence {fid}"))
             })?;
             wait_pairs.push((sem, val, wait_stage));
+        }
+        for &(fid, _) in signal_fences {
+            if !self.fences.contains_key(&fid) {
+                return Err(AlError::invalid_input(
+                    "rhi::d3d12_vk_exec",
+                    format!("unknown signal fence {fid}"),
+                ));
+            }
         }
 
         let vk_cmd = self.vk_dev.alloc_and_begin_cmd_in_pool(pool)?;
@@ -3547,7 +3639,19 @@ impl D3d12VkExecutor {
                         } else {
                             cw
                         };
-                        if *src_offset < s_sz {
+                        let row_stride_bytes = u64::from(row_len_texels) * u64::from(bpp);
+                        let min_copy_bytes = if ch == 0 {
+                            0
+                        } else {
+                            u64::from(ch - 1)
+                                .saturating_mul(row_stride_bytes)
+                                .saturating_add(u64::from(cw) * u64::from(bpp))
+                        };
+                        if cw > 0
+                            && ch > 0
+                            && *src_offset < s_sz
+                            && src_offset.saturating_add(min_copy_bytes) <= s_sz
+                        {
                             let bic = VkBufferImageCopy {
                                 buffer_offset: *src_offset,
                                 buffer_row_length: row_len_texels,
@@ -4472,16 +4576,22 @@ impl D3d12VkExecutor {
             ));
         }
 
-        self.exec_tracker_seq += 1;
-        let tracker_val = self.exec_tracker_seq;
-        let mut signal_pairs = vec![(self.exec_tracker_sem, tracker_val)];
+        let tracker_val = self.exec_tracker_seqs[queue_slot] + 1;
+        let mut signal_pairs = vec![(self.exec_tracker_sems[queue_slot], tracker_val)];
+        let mut signaled_user_fences: Vec<(u64, u64)> = Vec::new();
         for &(fid, val) in signal_fences {
-            let sem = *self.fences.get(&fid).ok_or_else(|| {
+            let &(sem, last_submitted) = self.fences.get(&fid).ok_or_else(|| {
+                self.vk_dev.free_cmd_in_pool(pool, vk_cmd);
                 AlError::invalid_input("rhi::d3d12_vk_exec", format!("unknown signal fence {fid}"))
             })?;
-            let cur = self.vk_dev.timeline_semaphore_value(sem).unwrap_or(0);
+            let cur = self
+                .vk_dev
+                .timeline_semaphore_value(sem)
+                .unwrap_or(0)
+                .max(last_submitted);
             if val > cur {
                 signal_pairs.push((sem, val));
+                signaled_user_fences.push((fid, val));
             }
         }
         if let Err(e) =
@@ -4491,8 +4601,15 @@ impl D3d12VkExecutor {
             self.vk_dev.free_cmd_in_pool(pool, vk_cmd);
             return Err(e);
         }
+        self.exec_tracker_seqs[queue_slot] = tracker_val;
+        for (fid, val) in signaled_user_fences {
+            if let Some(entry) = self.fences.get_mut(&fid) {
+                entry.1 = entry.1.max(val);
+            }
+        }
         let inline_ubos = std::mem::take(&mut self.inline_ubo_bufs);
         self.pending_submits.push(PendingTimelineSubmit {
+            queue_slot,
             pool,
             cmd: vk_cmd,
             desc_pool: batch_pool,
@@ -5096,11 +5213,13 @@ impl Drop for D3d12VkExecutor {
             for h in self.heaps.values() {
                 (dfns.free_memory)(dev, h.memory, ptr::null());
             }
-            for &sem in self.fences.values() {
+            for &(sem, _) in self.fences.values() {
                 self.vk_dev.destroy_semaphore_raw(sem);
             }
-            if self.exec_tracker_sem != VK_NULL_HANDLE {
-                self.vk_dev.destroy_semaphore_raw(self.exec_tracker_sem);
+            for &sem in &self.exec_tracker_sems {
+                if sem != VK_NULL_HANDLE {
+                    self.vk_dev.destroy_semaphore_raw(sem);
+                }
             }
             if self.transfer_command_pool != 0 {
                 (dfns.destroy_command_pool)(dev, self.transfer_command_pool, ptr::null());
@@ -5989,5 +6108,49 @@ mod tests {
         assert_eq!(attrs.len(), 2);
         assert_eq!(attrs[1].location, 1);
         assert_eq!(attrs[1].binding, 1);
+    }
+
+    #[test]
+    fn per_queue_timeline_trackers_and_failed_submit_do_not_deadlock() {
+        assert_eq!(queue_kind_slot(D3d12ExecQueueKind::Direct), 0);
+        assert_eq!(queue_kind_slot(D3d12ExecQueueKind::Compute), 1);
+        assert_eq!(queue_kind_slot(D3d12ExecQueueKind::Copy), 2);
+
+        let _gpu_guard = crate::gpu_test_lock();
+        let Ok(vk_dev) = VulkanDevice::new_best_hardware_wsi(None) else {
+            return;
+        };
+        let mut exec = D3d12VkExecutor::new(vk_dev).expect("executor");
+        exec.create_fence(10, 0).expect("fence 10");
+
+        // Unknown signal fence must fail cleanly without advancing exec_tracker_seqs
+        // (previously caused Drop / wait_all_pending_submissions to deadlock forever).
+        let err = exec.execute_batch_on_queue(
+            D3d12ExecQueueKind::Direct,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[(9999, 1)],
+            false,
+            None,
+        );
+        assert!(err.is_err());
+        assert_eq!(exec.exec_tracker_seqs, [0, 0, 0]);
+
+        // Duplicate / non-monotonic signal value across back-to-back submissions on
+        // independent queues must be suppressed and never deadlock or violate Vulkan sync.
+        exec.queue_signal(D3d12ExecQueueKind::Direct, &[], 10, 5)
+            .expect("signal 5 on direct");
+        exec.queue_signal(D3d12ExecQueueKind::Copy, &[], 10, 5)
+            .expect("duplicate signal 5 on copy");
+        exec.wait_all_pending_submissions()
+            .expect("wait all 3 queue trackers");
+        assert_eq!(exec.exec_tracker_seqs, [1, 0, 1]);
+        assert!(exec.fence_completed_value(10).expect("val") >= 5);
+        exec.destroy_fence(10);
     }
 }

@@ -5324,7 +5324,6 @@ impl LiveVkSwapchain {
                     );
                     self.slot_desc_pools[slot_index] = 0;
                 }
-                let _ = (dfns.reset_fences)(dev, 1, &in_flight);
             }
             let rb = if capture_rgba8 {
                 let byte_len = u64::from(w) * u64::from(h) * 4;
@@ -5339,7 +5338,7 @@ impl LiveVkSwapchain {
             } else {
                 None
             };
-            self.record_present_commands(
+            if let Err(e) = self.record_present_commands(
                 vk_dev,
                 cmd,
                 self.headless_image,
@@ -5351,7 +5350,31 @@ impl LiveVkSwapchain {
                 src.as_ref(),
                 rb.map(|(b, _)| b),
                 slot_index,
-            )?;
+            ) {
+                if let Some((rb_buf, rb_mem)) = rb {
+                    unsafe {
+                        (dfns.destroy_buffer)(dev, rb_buf, ptr::null());
+                        (dfns.free_memory)(dev, rb_mem, ptr::null());
+                    }
+                }
+                return Err(e);
+            }
+            // Spec: reset fence only after all fallible allocation/recording succeeds so a
+            // failed frame cannot leave `in_flight` unsignaled and deadlock the next frame.
+            let rres = unsafe { (dfns.reset_fences)(dev, 1, &in_flight) };
+            if rres != VK_SUCCESS {
+                if let Some((rb_buf, rb_mem)) = rb {
+                    unsafe {
+                        (dfns.destroy_buffer)(dev, rb_buf, ptr::null());
+                        (dfns.free_memory)(dev, rb_mem, ptr::null());
+                    }
+                }
+                return Err(AlError::new(
+                    ErrorKind::BackendFailure,
+                    "rhi::wsi_presenter",
+                    format!("vkResetFences(headless swapchain) failed: {rres}"),
+                ));
+            }
             let submit = VkSubmitInfo {
                 s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
                 p_next: ptr::null(),
@@ -5479,17 +5502,6 @@ impl LiveVkSwapchain {
                     sc.render_finished[idx],
                 )
             };
-            unsafe {
-                let rres = (dfns.reset_fences)(dev, 1, &in_flight);
-                if rres != VK_SUCCESS {
-                    return Err(AlError::new(
-                        ErrorKind::BackendFailure,
-                        "rhi::wsi_presenter",
-                        format!("vkResetFences(swapchain) failed: {rres}"),
-                    ));
-                }
-            }
-
             let rb = if capture_rgba8 && sc_can_src {
                 let byte_len = u64::from(sc_extent.0) * u64::from(sc_extent.1) * 4;
                 Some(vk_dev.create_buffer_with_memory(
@@ -5504,7 +5516,7 @@ impl LiveVkSwapchain {
                 None
             };
 
-            self.record_present_commands(
+            if let Err(e) = self.record_present_commands(
                 vk_dev,
                 cmd,
                 sc_image,
@@ -5516,7 +5528,32 @@ impl LiveVkSwapchain {
                 src.as_ref(),
                 rb.map(|(b, _)| b),
                 slot_index,
-            )?;
+            ) {
+                if let Some((rb_buf, rb_mem)) = rb {
+                    unsafe {
+                        (dfns.destroy_buffer)(dev, rb_buf, ptr::null());
+                        (dfns.free_memory)(dev, rb_mem, ptr::null());
+                    }
+                }
+                return Err(e);
+            }
+
+            // Spec: reset fence immediately before vkQueueSubmit so failed allocation/recording
+            // cannot leave `in_flight` unsignaled and deadlock the next present.
+            let rres = unsafe { (dfns.reset_fences)(dev, 1, &in_flight) };
+            if rres != VK_SUCCESS {
+                if let Some((rb_buf, rb_mem)) = rb {
+                    unsafe {
+                        (dfns.destroy_buffer)(dev, rb_buf, ptr::null());
+                        (dfns.free_memory)(dev, rb_mem, ptr::null());
+                    }
+                }
+                return Err(AlError::new(
+                    ErrorKind::BackendFailure,
+                    "rhi::wsi_presenter",
+                    format!("vkResetFences(swapchain) failed: {rres}"),
+                ));
+            }
 
             let wait_stage =
                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
