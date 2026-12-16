@@ -8,6 +8,7 @@ pub mod async_compute;
 pub mod cmd_translate;
 pub mod csm_indirect;
 pub mod d3d12;
+pub mod d3d12_vk_exec;
 pub mod deferred_mrt;
 pub mod device_tuner;
 pub mod drs;
@@ -75,6 +76,11 @@ pub use csm_indirect::{
 pub use d3d12::{
     enumerate_d3d12_adapters, probe_dxgi_display_capabilities, D3D12AdapterInfo, D3D12Device,
     DxgiDisplayProbe,
+};
+pub use d3d12_vk_exec::{
+    D3d12ExecBatchResult, D3d12ExecBoundSlot, D3d12ExecCommand, D3d12ExecComputePsoSpec,
+    D3d12ExecGraphicsPsoSpec, D3d12ExecInputElement, D3d12ExecResolvedBinding,
+    D3d12ExecResourceKind, D3d12ExecResourceSpec, D3d12ExecShaderBindingSpec, D3d12VkExecutor,
 };
 pub use deferred_mrt::{
     build_m6_deferred_scene_frame, build_m6_mipmapped_albedo_rgba8, deferred_lighting_ubo_vec4s,

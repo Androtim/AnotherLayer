@@ -98,6 +98,7 @@ const OP_SELECTION_MERGE: u16 = 247;
 const OP_LABEL: u16 = 248;
 const OP_BRANCH: u16 = 249;
 const OP_BRANCH_CONDITIONAL: u16 = 250;
+const OP_KILL: u16 = 252;
 const OP_RETURN: u16 = 253;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformBallot (opcode 339)
 const OP_GROUP_NON_UNIFORM_BALLOT: u16 = 339;
@@ -2367,6 +2368,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_TYPE_SAMPLER
             | OP_TYPE_SAMPLED_IMAGE
             | OP_SAMPLED_IMAGE
+            | 87 // OpImageSampleImplicitLod
             | OP_IMAGE_SAMPLE_EXPLICIT_LOD
             | OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD
             | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
@@ -2425,39 +2427,55 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_COMPOSITE_CONSTRUCT
             | OP_COMPOSITE_EXTRACT
             | OP_SAMPLED_IMAGE
+            | 87 // OpImageSampleImplicitLod
             | OP_IMAGE_SAMPLE_EXPLICIT_LOD
             | OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD
             | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
             | OP_IMAGE_GATHER
             | OP_CONVERT_F_TO_U
+            | 110 // OpConvertFToS
+            | 111 // OpConvertSToF
             | OP_CONVERT_U_TO_F
             | OP_U_CONVERT
             | OP_BITCAST
+            | 126 // OpSNegate
+            | 127 // OpFNegate
             | OP_I_ADD
             | OP_F_ADD
             | OP_I_SUB
             | OP_F_SUB
             | OP_I_MUL
             | OP_F_MUL
+            | 134 // OpUDiv
             | OP_F_DIV
+            | 137 // OpUMod
             | OP_SELECT
             | OP_I_EQUAL
+            | 171 // OpINotEqual
+            | 172 // OpUGreaterThan
+            | 173 // OpSGreaterThan
             | OP_U_GREATER_THAN
             | OP_U_GREATER_THAN_EQUAL
             | OP_U_LESS_THAN
+            | 177 // OpSLessThan
             | OP_F_ORD_EQUAL
+            | 183 // OpFUnordNotEqual
             | OP_F_ORD_LESS_THAN
             | OP_F_ORD_GREATER_THAN
             | OP_F_ORD_LESS_THAN_EQUAL
             | OP_F_ORD_GREATER_THAN_EQUAL
             | OP_SHIFT_LEFT_LOGICAL
             | OP_SHIFT_RIGHT_LOGICAL
+            | 195 // OpShiftRightArithmetic
             | OP_BITWISE_OR
             | OP_BITWISE_XOR
             | OP_BITWISE_AND
             | OP_NOT
+            | 201 // OpBitFieldInsert
             | OP_BIT_FIELD_S_EXTRACT
             | OP_BIT_FIELD_U_EXTRACT
+            | 204 // OpBitReverse
+            | 205 // OpBitCount
             | OP_ATOMIC_I_ADD
             | OP_PHI
             | OP_EXT_INST
@@ -2501,7 +2519,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 }
                 in_block = true;
             }
-            OP_BRANCH | OP_BRANCH_CONDITIONAL | OP_RETURN => {
+            OP_BRANCH | OP_BRANCH_CONDITIONAL | OP_KILL | OP_RETURN => {
                 if !in_block {
                     return Err(AlError::parse("shader::spirv", "terminator outside block"));
                 }

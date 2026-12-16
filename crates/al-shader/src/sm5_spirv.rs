@@ -1,0 +1,3151 @@
+//! Direct SM4/SM5 (`DXBC` `SHEX`/`SHDR`) -> SPIR-V 1.5 compiler for full HLSL/FXC shader fidelity.
+//!
+//! Emits structured, raw-bit-exact Vulkan 1.4 / SPIR-V 1.5 shaders supporting:
+//! - Graphics (`vs_5_0`, `ps_5_0`) and Compute (`cs_5_0`) stages
+//! - Packed `ISGN`/`OSGN` registers (`v1.xy` + `v1.zw` sharing one SPIR-V `Location`)
+//! - Collision-free Set 0 descriptor layout:
+//!   - `b0..b15` (`Uniform`) -> bindings `0..15`
+//!   - `t0..t31` (sampled `2D` images or structured `StorageBuffer`s) -> bindings `16..47`
+//!   - `s0..s15` (`Sampler`) -> bindings `48..63`
+//!   - `u0..u15` (`StorageBuffer` RW structured UAVs) -> bindings `64..79`
+//! - `groupshared` TGSM (`Workgroup` arrays) + `sync_g_t` (`OpControlBarrier`)
+//! - Structured control flow (`if_z`/`if_nz`/`else`/`endif`/`loop`/`endloop`/`break`/`breakc`/`discard`/`ret`)
+//! - Base-2 SM5 `exp`/`log` (`Exp2`/`Log2`), `udiv` (`0xFFFF_FFFF` on div-zero), `dp2`/`dp3`/`dp4`,
+//!   `sincos`, `ubfe`/`ibfe`/`bfi`, `sample`/`sample_l`/`sample_b`/`sample_c`/`sample_c_lz` with
+//!   resource swizzles, and `ld_structured`/`store_structured` on `t#`/`u#`/`g#`.
+
+use crate::dxbc::{
+    DxbcBindingKind, DxbcContainer, DxbcSpirvBinding, Sm5Instruction, Sm5Opcode, Sm5Operand,
+    Sm5Program, Sm5RegType,
+};
+use crate::ir::ShaderStage;
+use crate::passes::WaveTarget;
+use crate::spirv::{validate_spirv, SpirvCompileResult, SPIRV_MAGIC, SPIRV_VERSION_1_5};
+use al_core::{AlError, ErrorKind, FlightRecorder, SubsystemDomain, TelemetryValue};
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
+
+// SPIR-V 1.5 core opcodes verified against Khronos spirv.core.grammar.json
+const OP_EXT_INST_IMPORT: u16 = 11;
+const OP_EXT_INST: u16 = 12;
+const OP_MEMORY_MODEL: u16 = 14;
+const OP_ENTRY_POINT: u16 = 15;
+const OP_EXECUTION_MODE: u16 = 16;
+const OP_CAPABILITY: u16 = 17;
+const OP_TYPE_VOID: u16 = 19;
+const OP_TYPE_BOOL: u16 = 20;
+const OP_TYPE_INT: u16 = 21;
+const OP_TYPE_FLOAT: u16 = 22;
+const OP_TYPE_VECTOR: u16 = 23;
+const OP_TYPE_IMAGE: u16 = 25;
+const OP_TYPE_SAMPLER: u16 = 26;
+const OP_TYPE_SAMPLED_IMAGE: u16 = 27;
+const OP_TYPE_ARRAY: u16 = 28;
+const OP_TYPE_RUNTIME_ARRAY: u16 = 29;
+const OP_TYPE_STRUCT: u16 = 30;
+const OP_TYPE_POINTER: u16 = 32;
+const OP_TYPE_FUNCTION: u16 = 33;
+const OP_CONSTANT: u16 = 43;
+const OP_FUNCTION: u16 = 54;
+const OP_FUNCTION_END: u16 = 56;
+const OP_VARIABLE: u16 = 59;
+const OP_LOAD: u16 = 61;
+const OP_STORE: u16 = 62;
+const OP_ACCESS_CHAIN: u16 = 65;
+const OP_DECORATE: u16 = 71;
+const OP_MEMBER_DECORATE: u16 = 72;
+const OP_COMPOSITE_CONSTRUCT: u16 = 80;
+const OP_COMPOSITE_EXTRACT: u16 = 81;
+const OP_SAMPLED_IMAGE: u16 = 86;
+const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
+const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
+const OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD: u16 = 89;
+const OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD: u16 = 90;
+const OP_CONVERT_F_TO_U: u16 = 109;
+const OP_CONVERT_F_TO_S: u16 = 110;
+const OP_CONVERT_S_TO_F: u16 = 111;
+const OP_CONVERT_U_TO_F: u16 = 112;
+const OP_BITCAST: u16 = 124;
+const OP_S_NEGATE: u16 = 126;
+const OP_F_NEGATE: u16 = 127;
+const OP_I_ADD: u16 = 128;
+const OP_F_ADD: u16 = 129;
+const OP_I_SUB: u16 = 130;
+const OP_I_MUL: u16 = 132;
+const OP_F_MUL: u16 = 133;
+const OP_U_DIV: u16 = 134;
+const OP_F_DIV: u16 = 136;
+const OP_U_MOD: u16 = 137;
+const OP_SELECT: u16 = 169;
+const OP_I_EQUAL: u16 = 170;
+const OP_I_NOT_EQUAL: u16 = 171;
+const OP_U_GREATER_THAN_EQUAL: u16 = 174;
+const OP_S_GREATER_THAN_EQUAL: u16 = 175;
+const OP_U_LESS_THAN: u16 = 176;
+const OP_S_LESS_THAN: u16 = 177;
+const OP_F_ORD_EQUAL: u16 = 180;
+const OP_F_UNORD_NOT_EQUAL: u16 = 183;
+const OP_F_ORD_LESS_THAN: u16 = 184;
+const OP_F_ORD_GREATER_THAN_EQUAL: u16 = 190;
+const OP_SHIFT_RIGHT_LOGICAL: u16 = 194;
+const OP_SHIFT_RIGHT_ARITHMETIC: u16 = 195;
+const OP_BITWISE_OR: u16 = 197;
+const OP_BITWISE_XOR: u16 = 198;
+const OP_BITWISE_AND: u16 = 199;
+const OP_NOT: u16 = 200;
+const OP_BIT_FIELD_INSERT: u16 = 201;
+const OP_BIT_FIELD_S_EXTRACT: u16 = 202;
+const OP_BIT_FIELD_U_EXTRACT: u16 = 203;
+const OP_BIT_REVERSE: u16 = 204;
+const OP_BIT_COUNT: u16 = 205;
+const OP_CONTROL_BARRIER: u16 = 224;
+const OP_LOOP_MERGE: u16 = 246;
+const OP_SELECTION_MERGE: u16 = 247;
+const OP_LABEL: u16 = 248;
+const OP_BRANCH: u16 = 249;
+const OP_BRANCH_CONDITIONAL: u16 = 250;
+const OP_KILL: u16 = 252;
+const OP_RETURN: u16 = 253;
+
+// GLSL.std.450 opcodes
+const GLSL_ROUND_EVEN: u32 = 2;
+const GLSL_TRUNC: u32 = 3;
+const GLSL_F_ABS: u32 = 4;
+const GLSL_FLOOR: u32 = 8;
+const GLSL_CEIL: u32 = 9;
+const GLSL_FRACT: u32 = 10;
+const GLSL_SIN: u32 = 13;
+const GLSL_COS: u32 = 14;
+const GLSL_EXP2: u32 = 29;
+const GLSL_LOG2: u32 = 30;
+const GLSL_SQRT: u32 = 31;
+const GLSL_INVERSE_SQRT: u32 = 32;
+const GLSL_F_MIN: u32 = 37;
+const GLSL_U_MIN: u32 = 38;
+const GLSL_S_MIN: u32 = 39;
+const GLSL_F_MAX: u32 = 40;
+const GLSL_U_MAX: u32 = 41;
+const GLSL_S_MAX: u32 = 42;
+const GLSL_F_CLAMP: u32 = 43;
+const GLSL_FIND_I_LSB: u32 = 73;
+const GLSL_FIND_U_MSB: u32 = 75;
+
+const CAP_SHADER: u32 = 1;
+const EXEC_MODEL_VERTEX: u32 = 0;
+const EXEC_MODEL_FRAGMENT: u32 = 4;
+const EXEC_MODEL_GL_COMPUTE: u32 = 5;
+const EXEC_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
+const EXEC_MODE_DEPTH_REPLACING: u32 = 12;
+const EXEC_MODE_LOCAL_SIZE: u32 = 17;
+
+const SC_UNIFORM_CONSTANT: u32 = 0;
+const SC_INPUT: u32 = 1;
+const SC_UNIFORM: u32 = 2;
+const SC_OUTPUT: u32 = 3;
+const SC_WORKGROUP: u32 = 4;
+const SC_FUNCTION: u32 = 7;
+const SC_STORAGE_BUFFER: u32 = 12;
+
+const DEC_BLOCK: u32 = 2;
+const DEC_ARRAY_STRIDE: u32 = 6;
+const DEC_BUILTIN: u32 = 11;
+const DEC_FLAT: u32 = 14;
+const DEC_LOCATION: u32 = 30;
+const DEC_BINDING: u32 = 33;
+const DEC_DESCRIPTOR_SET: u32 = 34;
+const DEC_OFFSET: u32 = 35;
+
+const BUILTIN_POSITION: u32 = 0;
+const BUILTIN_FRAG_COORD: u32 = 15;
+const BUILTIN_FRAG_DEPTH: u32 = 22;
+const BUILTIN_WORKGROUP_ID: u32 = 26;
+const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
+const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
+const BUILTIN_LOCAL_INVOCATION_INDEX: u32 = 29;
+const BUILTIN_VERTEX_INDEX: u32 = 42;
+const BUILTIN_INSTANCE_INDEX: u32 = 43;
+
+const SCOPE_WORKGROUP: u32 = 2;
+const SEMANTICS_ACQUIRE_RELEASE_WORKGROUP: u32 = 0x0108;
+
+const IMAGE_OPERAND_BIAS: u32 = 0x01;
+const IMAGE_OPERAND_LOD: u32 = 0x02;
+
+/// Converts a DXBC `b#` slot index into its fixed Set 0 SPIR-V binding index.
+pub const fn spirv_binding_for_cbv(slot: u32) -> u32 {
+    slot
+}
+
+/// Converts a DXBC `t#` slot index into its fixed Set 0 SPIR-V binding index.
+pub const fn spirv_binding_for_srv(slot: u32) -> u32 {
+    16 + slot
+}
+
+/// Converts a DXBC `s#` slot index into its fixed Set 0 SPIR-V binding index.
+pub const fn spirv_binding_for_sampler(slot: u32) -> u32 {
+    48 + slot
+}
+
+/// Converts a DXBC `u#` slot index into its fixed Set 0 SPIR-V binding index.
+pub const fn spirv_binding_for_uav(slot: u32) -> u32 {
+    64 + slot
+}
+
+#[derive(Debug, Clone)]
+struct ProgramDecls {
+    workgroup_size: [u32; 3],
+    num_temps: usize,
+    cb_slots: BTreeMap<u32, u32>,
+    tex_srvs: BTreeSet<u32>,
+    struct_srvs: BTreeMap<u32, u32>,
+    samplers: BTreeMap<u32, bool>,
+    uav_strides: BTreeMap<u32, u32>,
+    tgsm_decls: BTreeMap<u32, (u32, u32)>,
+    input_regs: BTreeMap<u32, InRegInfo>,
+    output_regs: BTreeMap<u32, OutRegInfo>,
+    uses_depth_out: bool,
+    uses_vertex_id: Option<(u32, u8)>,
+    uses_instance_id: Option<(u32, u8)>,
+    uses_global_id: bool,
+    uses_group_id: bool,
+    uses_local_id: bool,
+    uses_local_index: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct InRegInfo {
+    is_sys_pos: bool,
+    is_vertex_id: bool,
+    is_instance_id: bool,
+    flat: bool,
+    mask: u8,
+}
+
+#[derive(Debug, Clone, Default)]
+struct OutRegInfo {
+    is_sys_pos: bool,
+    mask: u8,
+}
+
+fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<ProgramDecls, AlError> {
+    let stage = prog.stage.to_shader_stage().map_err(|msg| {
+        AlError::new(
+            ErrorKind::Unsupported,
+            "shader::dxbc",
+            format!("DXBC stage `{msg}` not supported for SPIR-V lowering"),
+        )
+    })?;
+
+    let mut workgroup_size = [1u32, 1, 1];
+    let mut num_temps = 0usize;
+    let mut cb_slots = BTreeMap::new();
+    let mut tex_srvs = BTreeSet::new();
+    let mut struct_srvs = BTreeMap::new();
+    let mut samplers = BTreeMap::new();
+    let mut uav_strides = BTreeMap::new();
+    let mut tgsm_decls = BTreeMap::new();
+    let mut input_regs: BTreeMap<u32, InRegInfo> = BTreeMap::new();
+    let mut output_regs: BTreeMap<u32, OutRegInfo> = BTreeMap::new();
+    let mut uses_depth_out = false;
+    let mut uses_vertex_id = None;
+    let mut uses_instance_id = None;
+    let mut uses_global_id = false;
+    let mut uses_group_id = false;
+    let mut uses_local_id = false;
+    let mut uses_local_index = false;
+
+    for sig in &container.input_signature {
+        let e = input_regs.entry(sig.register).or_default();
+        e.mask |= sig.mask;
+        if sig.system_value_type == 1 {
+            e.is_sys_pos = true;
+        } else if sig.system_value_type == 6 {
+            e.is_vertex_id = true;
+        } else if sig.system_value_type == 8 {
+            e.is_instance_id = true;
+        }
+    }
+    for sig in &container.output_signature {
+        if sig.system_value_type == 17 || sig.semantic_name.eq_ignore_ascii_case("SV_Depth") {
+            uses_depth_out = true;
+            continue;
+        }
+        let e = output_regs.entry(sig.register).or_default();
+        e.mask |= sig.mask;
+        if sig.system_value_type == 1 {
+            e.is_sys_pos = true;
+        }
+    }
+
+    for insn in &prog.instructions {
+        match insn.opcode {
+            Sm5Opcode::DclTemps => {
+                if let Some(&n) = insn.scalar_args.first() {
+                    num_temps = num_temps.max(n as usize);
+                }
+            }
+            Sm5Opcode::DclThreadGroup if insn.scalar_args.len() >= 3 => {
+                workgroup_size = [
+                    insn.scalar_args[0].max(1),
+                    insn.scalar_args[1].max(1),
+                    insn.scalar_args[2].max(1),
+                ];
+            }
+            Sm5Opcode::DclConstantBuffer => {
+                if let Some(op) = insn.operands.first() {
+                    let slot = op.indices.first().copied().unwrap_or(0);
+                    let vec4s = op.indices.get(1).copied().unwrap_or(1).max(1);
+                    let entry = cb_slots.entry(slot).or_insert(1);
+                    *entry = (*entry).max(vec4s);
+                }
+            }
+            Sm5Opcode::DclResource => {
+                if let Some(op) = insn.operands.first() {
+                    let slot = op.indices.first().copied().unwrap_or(0);
+                    tex_srvs.insert(slot);
+                }
+            }
+            Sm5Opcode::DclResourceStructured => {
+                if let Some(op) = insn.operands.first() {
+                    let slot = op.indices.first().copied().unwrap_or(0);
+                    let stride = insn.scalar_args.first().copied().unwrap_or(16).max(4);
+                    struct_srvs.insert(slot, stride);
+                }
+            }
+            Sm5Opcode::DclUavStructured => {
+                if let Some(op) = insn.operands.first() {
+                    let slot = op.indices.first().copied().unwrap_or(0);
+                    let stride = insn.scalar_args.first().copied().unwrap_or(4).max(4);
+                    uav_strides.insert(slot, stride);
+                }
+            }
+            Sm5Opcode::DclTgsmStructured => {
+                if let Some(op) = insn.operands.first() {
+                    let slot = op.indices.first().copied().unwrap_or(0);
+                    let stride = insn.scalar_args.first().copied().unwrap_or(4).max(4);
+                    let count = insn.scalar_args.get(1).copied().unwrap_or(1).max(1);
+                    tgsm_decls.insert(slot, (stride, count));
+                }
+            }
+            Sm5Opcode::DclSampler => {
+                if let Some(op) = insn.operands.first() {
+                    let slot = op.indices.first().copied().unwrap_or(0);
+                    let is_cmp = ((insn.raw_words.first().copied().unwrap_or(0) >> 11) & 0xF) == 1;
+                    samplers.insert(slot, is_cmp);
+                }
+            }
+            Sm5Opcode::DclInput | Sm5Opcode::DclInputPs => {
+                if let Some(op) = insn.operands.first() {
+                    match op.reg_type {
+                        Sm5RegType::ThreadId => uses_global_id = true,
+                        Sm5RegType::ThreadGroupId => uses_group_id = true,
+                        Sm5RegType::ThreadIdInGroup => uses_local_id = true,
+                        Sm5RegType::ThreadIdInGroupFlattened => uses_local_index = true,
+                        Sm5RegType::Input => {
+                            let reg = op.indices.first().copied().unwrap_or(0);
+                            let e = input_regs.entry(reg).or_default();
+                            e.mask |= op.write_mask.max(1);
+                            if insn.opcode == Sm5Opcode::DclInputPs {
+                                let interp =
+                                    (insn.raw_words.first().copied().unwrap_or(0) >> 11) & 0xF;
+                                if interp == 1 {
+                                    e.flat = true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Sm5Opcode::DclInputSgv | Sm5Opcode::DclInputPsSgv => {
+                if let Some(op) = insn.operands.first() {
+                    if op.reg_type == Sm5RegType::Input {
+                        let reg = op.indices.first().copied().unwrap_or(0);
+                        let sv = insn.scalar_args.first().copied().unwrap_or(0);
+                        let e = input_regs.entry(reg).or_default();
+                        e.mask |= op.write_mask.max(1);
+                        if sv == 6 {
+                            e.is_vertex_id = true;
+                            uses_vertex_id = Some((reg, op.write_mask.max(1)));
+                        } else if sv == 8 {
+                            e.is_instance_id = true;
+                            uses_instance_id = Some((reg, op.write_mask.max(1)));
+                        }
+                    }
+                }
+            }
+            Sm5Opcode::DclInputSiv | Sm5Opcode::DclInputPsSiv => {
+                if let Some(op) = insn.operands.first() {
+                    if op.reg_type == Sm5RegType::Input {
+                        let reg = op.indices.first().copied().unwrap_or(0);
+                        let sv = insn.scalar_args.first().copied().unwrap_or(0);
+                        let e = input_regs.entry(reg).or_default();
+                        e.mask |= op.write_mask.max(1);
+                        if sv == 1 {
+                            e.is_sys_pos = true;
+                        }
+                    }
+                }
+            }
+            Sm5Opcode::DclOutput => {
+                if let Some(op) = insn.operands.first() {
+                    match op.reg_type {
+                        Sm5RegType::OutputDepth => uses_depth_out = true,
+                        Sm5RegType::Output => {
+                            let reg = op.indices.first().copied().unwrap_or(0);
+                            let e = output_regs.entry(reg).or_default();
+                            e.mask |= op.write_mask.max(0xF);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Sm5Opcode::DclOutputSiv | Sm5Opcode::DclOutputSgv => {
+                if let Some(op) = insn.operands.first() {
+                    if op.reg_type == Sm5RegType::Output {
+                        let reg = op.indices.first().copied().unwrap_or(0);
+                        let sv = insn.scalar_args.first().copied().unwrap_or(0);
+                        let e = output_regs.entry(reg).or_default();
+                        e.mask |= op.write_mask.max(0xF);
+                        if sv == 1 {
+                            e.is_sys_pos = true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        for op in &insn.operands {
+            match op.reg_type {
+                Sm5RegType::Temp => {
+                    let r = op.indices.first().copied().unwrap_or(0) as usize;
+                    num_temps = num_temps.max(r + 1);
+                }
+                Sm5RegType::ThreadId => uses_global_id = true,
+                Sm5RegType::ThreadGroupId => uses_group_id = true,
+                Sm5RegType::ThreadIdInGroup => uses_local_id = true,
+                Sm5RegType::ThreadIdInGroupFlattened => uses_local_index = true,
+                Sm5RegType::OutputDepth => uses_depth_out = true,
+                _ => {}
+            }
+        }
+    }
+
+    if stage == ShaderStage::Vertex {
+        for (&reg, info) in &input_regs {
+            if info.is_vertex_id && uses_vertex_id.is_none() {
+                uses_vertex_id = Some((reg, info.mask.max(1)));
+            }
+            if info.is_instance_id && uses_instance_id.is_none() {
+                uses_instance_id = Some((reg, info.mask.max(1)));
+            }
+        }
+    }
+
+    Ok(ProgramDecls {
+        workgroup_size,
+        num_temps,
+        cb_slots,
+        tex_srvs,
+        struct_srvs,
+        samplers,
+        uav_strides,
+        tgsm_decls,
+        input_regs,
+        output_regs,
+        uses_depth_out,
+        uses_vertex_id,
+        uses_instance_id,
+        uses_global_id,
+        uses_group_id,
+        uses_local_id,
+        uses_local_index,
+    })
+}
+
+/// Extracts descriptor binding reflection from a parsed [`DxbcContainer`] for Vulkan pipeline creation.
+pub fn extract_dxbc_spirv_bindings(container: &DxbcContainer) -> Vec<DxbcSpirvBinding> {
+    let Some(prog) = container.sm5_program.as_ref() else {
+        return Vec::new();
+    };
+    let Ok(decls) = collect_decls(container, prog) else {
+        return Vec::new();
+    };
+    bindings_from_decls(&decls)
+}
+
+/// Extracts compute workgroup dimensions (`[x, y, z]`) declared by `dcl_thread_group`, defaulting to `[1, 1, 1]`.
+pub fn extract_dxbc_workgroup_size(container: &DxbcContainer) -> [u32; 3] {
+    let Some(prog) = container.sm5_program.as_ref() else {
+        return [1, 1, 1];
+    };
+    collect_decls(container, prog)
+        .map(|d| d.workgroup_size)
+        .unwrap_or([1, 1, 1])
+}
+
+fn bindings_from_decls(decls: &ProgramDecls) -> Vec<DxbcSpirvBinding> {
+    let mut out = Vec::new();
+    for (&slot, &vec4s) in &decls.cb_slots {
+        out.push(DxbcSpirvBinding {
+            kind: DxbcBindingKind::ConstantBuffer,
+            register: slot,
+            spirv_binding: spirv_binding_for_cbv(slot),
+            vec4_count_or_stride: vec4s,
+        });
+    }
+    for &slot in &decls.tex_srvs {
+        out.push(DxbcSpirvBinding {
+            kind: DxbcBindingKind::TextureSrv,
+            register: slot,
+            spirv_binding: spirv_binding_for_srv(slot),
+            vec4_count_or_stride: 0,
+        });
+    }
+    for (&slot, &stride) in &decls.struct_srvs {
+        out.push(DxbcSpirvBinding {
+            kind: DxbcBindingKind::StructuredSrv,
+            register: slot,
+            spirv_binding: spirv_binding_for_srv(slot),
+            vec4_count_or_stride: stride,
+        });
+    }
+    for &slot in decls.samplers.keys() {
+        out.push(DxbcSpirvBinding {
+            kind: DxbcBindingKind::Sampler,
+            register: slot,
+            spirv_binding: spirv_binding_for_sampler(slot),
+            vec4_count_or_stride: 0,
+        });
+    }
+    for (&slot, &stride) in &decls.uav_strides {
+        out.push(DxbcSpirvBinding {
+            kind: DxbcBindingKind::StructuredUav,
+            register: slot,
+            spirv_binding: spirv_binding_for_uav(slot),
+            vec4_count_or_stride: stride,
+        });
+    }
+    out
+}
+
+fn encode_str(s: &str) -> Vec<u32> {
+    let mut bytes = s.as_bytes().to_vec();
+    bytes.push(0);
+    while bytes.len() % 4 != 0 {
+        bytes.push(0);
+    }
+    bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+struct SpvBuilder {
+    next_id: u32,
+    caps: Vec<u32>,
+    ext_imports: Vec<u32>,
+    memory_model: Vec<u32>,
+    entry_points: Vec<u32>,
+    exec_modes: Vec<u32>,
+    decorations: Vec<u32>,
+    types_globals: Vec<u32>,
+    body: Vec<u32>,
+}
+
+impl SpvBuilder {
+    fn new() -> Self {
+        Self {
+            next_id: 1,
+            caps: Vec::new(),
+            ext_imports: Vec::new(),
+            memory_model: Vec::new(),
+            entry_points: Vec::new(),
+            exec_modes: Vec::new(),
+            decorations: Vec::new(),
+            types_globals: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    fn alloc(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn push_inst(dst: &mut Vec<u32>, op: u16, operands: &[u32]) {
+        let wc = (operands.len() + 1) as u32;
+        dst.push((wc << 16) | u32::from(op));
+        dst.extend_from_slice(operands);
+    }
+
+    fn dec(&mut self, id: u32, decoration: u32, extra: &[u32]) {
+        let mut ops = Vec::with_capacity(2 + extra.len());
+        ops.push(id);
+        ops.push(decoration);
+        ops.extend_from_slice(extra);
+        Self::push_inst(&mut self.decorations, OP_DECORATE, &ops);
+    }
+
+    fn member_dec(&mut self, struct_id: u32, member: u32, decoration: u32, extra: &[u32]) {
+        let mut ops = Vec::with_capacity(3 + extra.len());
+        ops.push(struct_id);
+        ops.push(member);
+        ops.push(decoration);
+        ops.extend_from_slice(extra);
+        Self::push_inst(&mut self.decorations, OP_MEMBER_DECORATE, &ops);
+    }
+
+    fn finish(self) -> Vec<u32> {
+        let total = 5
+            + self.caps.len()
+            + self.ext_imports.len()
+            + self.memory_model.len()
+            + self.entry_points.len()
+            + self.exec_modes.len()
+            + self.decorations.len()
+            + self.types_globals.len()
+            + self.body.len();
+        let mut out = Vec::with_capacity(total);
+        out.push(SPIRV_MAGIC);
+        out.push(SPIRV_VERSION_1_5);
+        out.push(0x414C_5335); // "ALS5"
+        out.push(self.next_id);
+        out.push(0);
+        out.extend_from_slice(&self.caps);
+        out.extend_from_slice(&self.ext_imports);
+        out.extend_from_slice(&self.memory_model);
+        out.extend_from_slice(&self.entry_points);
+        out.extend_from_slice(&self.exec_modes);
+        out.extend_from_slice(&self.decorations);
+        out.extend_from_slice(&self.types_globals);
+        out.extend_from_slice(&self.body);
+        out
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegValKind {
+    U32Raw,
+    F32,
+    S32,
+}
+
+struct LowerCtx<'a> {
+    stage: ShaderStage,
+    decls: &'a ProgramDecls,
+    b: SpvBuilder,
+    glsl_id: u32,
+
+    // Core types
+    t_void: u32,
+    t_bool: u32,
+    t_u32: u32,
+    t_i32: u32,
+    t_f32: u32,
+    t_v2f32: u32,
+    t_v3u32: u32,
+    t_v4u32: u32,
+    t_v4f32: u32,
+    t_img2d: u32,
+    t_sampler: u32,
+    t_sampled_img2d: u32,
+
+    // Interned constants & pointer types
+    u32_consts: BTreeMap<u32, u32>,
+    ptr_types: BTreeMap<(u32, u32), u32>,
+
+    // Resource / IO vars
+    cb_vars: BTreeMap<u32, (u32, u32)>, // slot -> (var_id, ptr_v4u32)
+    tex_vars: BTreeMap<u32, u32>,
+    sampler_vars: BTreeMap<u32, u32>,
+    struct_srv_vars: BTreeMap<u32, (u32, u32)>, // slot -> (var_id, stride_words)
+    uav_vars: BTreeMap<u32, (u32, u32)>,        // slot -> (var_id, stride_words)
+    tgsm_vars: BTreeMap<u32, (u32, u32)>,       // slot -> (var_id, stride_words)
+
+    // Stage IO vars
+    in_loc_vars: BTreeMap<u32, u32>,
+    out_loc_vars: BTreeMap<u32, u32>,
+    in_pos_var: Option<u32>,
+    out_pos_var: Option<u32>,
+    out_depth_var: Option<u32>,
+    in_vertex_id: Option<u32>,
+    in_instance_id: Option<u32>,
+    in_global_id: Option<u32>,
+    in_group_id: Option<u32>,
+    in_local_id: Option<u32>,
+    in_local_index: Option<u32>,
+
+    // Function-local variables
+    r_vars: Vec<u32>,
+    o_vars: BTreeMap<u32, u32>,
+    o_depth_shadow: Option<u32>,
+    epilogue_lbl: u32,
+    cur_terminated: bool,
+    body_ops: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CfScope {
+    If {
+        else_or_merge_lbl: u32,
+        merge_lbl: u32,
+        seen_else: bool,
+    },
+    Loop {
+        header_lbl: u32,
+        continue_lbl: u32,
+        merge_lbl: u32,
+    },
+}
+
+impl<'a> LowerCtx<'a> {
+    fn new(stage: ShaderStage, decls: &'a ProgramDecls) -> Self {
+        let mut b = SpvBuilder::new();
+        SpvBuilder::push_inst(&mut b.caps, OP_CAPABILITY, &[CAP_SHADER]);
+        let glsl_id = b.alloc();
+        let mut ext_ops = vec![glsl_id];
+        ext_ops.extend_from_slice(&encode_str("GLSL.std.450"));
+        SpvBuilder::push_inst(&mut b.ext_imports, OP_EXT_INST_IMPORT, &ext_ops);
+        SpvBuilder::push_inst(&mut b.memory_model, OP_MEMORY_MODEL, &[0, 1]); // Logical, GLSL450
+
+        let t_void = b.alloc();
+        let t_bool = b.alloc();
+        let t_u32 = b.alloc();
+        let t_i32 = b.alloc();
+        let t_f32 = b.alloc();
+        let t_v2f32 = b.alloc();
+        let t_v3u32 = b.alloc();
+        let t_v4u32 = b.alloc();
+        let t_v4f32 = b.alloc();
+        let t_fn_void = b.alloc();
+        let t_img2d = b.alloc();
+        let t_sampler = b.alloc();
+        let t_sampled_img2d = b.alloc();
+
+        SpvBuilder::push_inst(&mut b.types_globals, OP_TYPE_VOID, &[t_void]);
+        SpvBuilder::push_inst(&mut b.types_globals, OP_TYPE_BOOL, &[t_bool]);
+        SpvBuilder::push_inst(&mut b.types_globals, OP_TYPE_INT, &[t_u32, 32, 0]);
+        SpvBuilder::push_inst(&mut b.types_globals, OP_TYPE_INT, &[t_i32, 32, 1]);
+        SpvBuilder::push_inst(&mut b.types_globals, OP_TYPE_FLOAT, &[t_f32, 32]);
+        SpvBuilder::push_inst(&mut b.types_globals, OP_TYPE_VECTOR, &[t_v2f32, t_f32, 2]);
+        SpvBuilder::push_inst(&mut b.types_globals, OP_TYPE_VECTOR, &[t_v3u32, t_u32, 3]);
+        SpvBuilder::push_inst(&mut b.types_globals, OP_TYPE_VECTOR, &[t_v4u32, t_u32, 4]);
+        SpvBuilder::push_inst(&mut b.types_globals, OP_TYPE_VECTOR, &[t_v4f32, t_f32, 4]);
+        SpvBuilder::push_inst(&mut b.types_globals, OP_TYPE_FUNCTION, &[t_fn_void, t_void]);
+        SpvBuilder::push_inst(
+            &mut b.types_globals,
+            OP_TYPE_IMAGE,
+            &[t_img2d, t_f32, 1, 0, 0, 0, 1, 0], // Dim=2D(1), Depth=0, Arrayed=0, MS=0, Sampled=1, Format=Unknown(0)
+        );
+        SpvBuilder::push_inst(&mut b.types_globals, OP_TYPE_SAMPLER, &[t_sampler]);
+        SpvBuilder::push_inst(
+            &mut b.types_globals,
+            OP_TYPE_SAMPLED_IMAGE,
+            &[t_sampled_img2d, t_img2d],
+        );
+
+        let mut ctx = Self {
+            stage,
+            decls,
+            b,
+            glsl_id,
+            t_void,
+            t_bool,
+            t_u32,
+            t_i32,
+            t_f32,
+            t_v2f32,
+            t_v3u32,
+            t_v4u32,
+            t_v4f32,
+            t_img2d,
+            t_sampler,
+            t_sampled_img2d,
+            u32_consts: BTreeMap::new(),
+            ptr_types: BTreeMap::new(),
+            cb_vars: BTreeMap::new(),
+            tex_vars: BTreeMap::new(),
+            sampler_vars: BTreeMap::new(),
+            struct_srv_vars: BTreeMap::new(),
+            uav_vars: BTreeMap::new(),
+            tgsm_vars: BTreeMap::new(),
+            in_loc_vars: BTreeMap::new(),
+            out_loc_vars: BTreeMap::new(),
+            in_pos_var: None,
+            out_pos_var: None,
+            out_depth_var: None,
+            in_vertex_id: None,
+            in_instance_id: None,
+            in_global_id: None,
+            in_group_id: None,
+            in_local_id: None,
+            in_local_index: None,
+            r_vars: Vec::new(),
+            o_vars: BTreeMap::new(),
+            o_depth_shadow: None,
+            epilogue_lbl: 0,
+            cur_terminated: false,
+            body_ops: 0,
+        };
+        ctx.setup_globals_and_entry(t_fn_void);
+        ctx
+    }
+
+    fn const_u32(&mut self, val: u32) -> u32 {
+        if let Some(&id) = self.u32_consts.get(&val) {
+            return id;
+        }
+        let id = self.b.alloc();
+        SpvBuilder::push_inst(
+            &mut self.b.types_globals,
+            OP_CONSTANT,
+            &[self.t_u32, id, val],
+        );
+        self.u32_consts.insert(val, id);
+        id
+    }
+
+    fn const_f32_as_f32(&mut self, val: f32) -> u32 {
+        let cu = self.const_u32(val.to_bits());
+        self.bitcast(self.t_f32, cu)
+    }
+
+    fn ptr_type(&mut self, sc: u32, pointee: u32) -> u32 {
+        if let Some(&id) = self.ptr_types.get(&(sc, pointee)) {
+            return id;
+        }
+        let id = self.b.alloc();
+        SpvBuilder::push_inst(
+            &mut self.b.types_globals,
+            OP_TYPE_POINTER,
+            &[id, sc, pointee],
+        );
+        self.ptr_types.insert((sc, pointee), id);
+        id
+    }
+
+    fn setup_globals_and_entry(&mut self, t_fn_void: u32) {
+        let main_id = self.b.alloc();
+        self.epilogue_lbl = self.b.alloc();
+        let mut iface_vars: Vec<u32> = Vec::new();
+
+        // Constant buffers (b#)
+        let cbs: Vec<(u32, u32)> = self.decls.cb_slots.iter().map(|(&k, &v)| (k, v)).collect();
+        for (slot, vec4s) in cbs {
+            let len_id = self.const_u32(vec4s.max(1));
+            let t_arr = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_TYPE_ARRAY,
+                &[t_arr, self.t_v4u32, len_id],
+            );
+            self.b.dec(t_arr, DEC_ARRAY_STRIDE, &[16]);
+
+            let t_struct = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_TYPE_STRUCT,
+                &[t_struct, t_arr],
+            );
+            self.b.dec(t_struct, DEC_BLOCK, &[]);
+            self.b.member_dec(t_struct, 0, DEC_OFFSET, &[0]);
+
+            let ptr_struct = self.ptr_type(SC_UNIFORM, t_struct);
+            let ptr_elem = self.ptr_type(SC_UNIFORM, self.t_v4u32);
+            let var_id = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_VARIABLE,
+                &[ptr_struct, var_id, SC_UNIFORM],
+            );
+            self.b.dec(var_id, DEC_DESCRIPTOR_SET, &[0]);
+            self.b
+                .dec(var_id, DEC_BINDING, &[spirv_binding_for_cbv(slot)]);
+            self.cb_vars.insert(slot, (var_id, ptr_elem));
+            iface_vars.push(var_id);
+        }
+
+        // Texture2D SRVs (t#)
+        let texs: Vec<u32> = self.decls.tex_srvs.iter().copied().collect();
+        let ptr_img = self.ptr_type(SC_UNIFORM_CONSTANT, self.t_img2d);
+        for slot in texs {
+            let var_id = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_VARIABLE,
+                &[ptr_img, var_id, SC_UNIFORM_CONSTANT],
+            );
+            self.b.dec(var_id, DEC_DESCRIPTOR_SET, &[0]);
+            self.b
+                .dec(var_id, DEC_BINDING, &[spirv_binding_for_srv(slot)]);
+            self.tex_vars.insert(slot, var_id);
+            iface_vars.push(var_id);
+        }
+
+        // Samplers (s#)
+        let samps: Vec<u32> = self.decls.samplers.keys().copied().collect();
+        let ptr_samp = self.ptr_type(SC_UNIFORM_CONSTANT, self.t_sampler);
+        for slot in samps {
+            let var_id = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_VARIABLE,
+                &[ptr_samp, var_id, SC_UNIFORM_CONSTANT],
+            );
+            self.b.dec(var_id, DEC_DESCRIPTOR_SET, &[0]);
+            self.b
+                .dec(var_id, DEC_BINDING, &[spirv_binding_for_sampler(slot)]);
+            self.sampler_vars.insert(slot, var_id);
+            iface_vars.push(var_id);
+        }
+
+        // Structured SRVs (t#) & UAVs (u#) backed by StorageBuffer u32[]
+        if !self.decls.struct_srvs.is_empty() || !self.decls.uav_strides.is_empty() {
+            let t_rt_arr = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_TYPE_RUNTIME_ARRAY,
+                &[t_rt_arr, self.t_u32],
+            );
+            self.b.dec(t_rt_arr, DEC_ARRAY_STRIDE, &[4]);
+
+            let t_ssbo = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_TYPE_STRUCT,
+                &[t_ssbo, t_rt_arr],
+            );
+            self.b.dec(t_ssbo, DEC_BLOCK, &[]);
+            self.b.member_dec(t_ssbo, 0, DEC_OFFSET, &[0]);
+
+            let ptr_ssbo = self.ptr_type(SC_STORAGE_BUFFER, t_ssbo);
+            let srvs: Vec<(u32, u32)> = self
+                .decls
+                .struct_srvs
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect();
+            for (slot, stride) in srvs {
+                let var_id = self.b.alloc();
+                SpvBuilder::push_inst(
+                    &mut self.b.types_globals,
+                    OP_VARIABLE,
+                    &[ptr_ssbo, var_id, SC_STORAGE_BUFFER],
+                );
+                self.b.dec(var_id, DEC_DESCRIPTOR_SET, &[0]);
+                self.b
+                    .dec(var_id, DEC_BINDING, &[spirv_binding_for_srv(slot)]);
+                self.struct_srv_vars
+                    .insert(slot, (var_id, (stride / 4).max(1)));
+                iface_vars.push(var_id);
+            }
+            let uavs: Vec<(u32, u32)> = self
+                .decls
+                .uav_strides
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect();
+            for (slot, stride) in uavs {
+                let var_id = self.b.alloc();
+                SpvBuilder::push_inst(
+                    &mut self.b.types_globals,
+                    OP_VARIABLE,
+                    &[ptr_ssbo, var_id, SC_STORAGE_BUFFER],
+                );
+                self.b.dec(var_id, DEC_DESCRIPTOR_SET, &[0]);
+                self.b
+                    .dec(var_id, DEC_BINDING, &[spirv_binding_for_uav(slot)]);
+                self.uav_vars.insert(slot, (var_id, (stride / 4).max(1)));
+                iface_vars.push(var_id);
+            }
+        }
+
+        // Workgroup TGSM (g#)
+        let tgsms: Vec<(u32, u32, u32)> = self
+            .decls
+            .tgsm_decls
+            .iter()
+            .map(|(&k, &(s, c))| (k, s, c))
+            .collect();
+        for (slot, stride, count) in tgsms {
+            let stride_words = (stride / 4).max(1);
+            let total_words = stride_words.saturating_mul(count.max(1));
+            let len_id = self.const_u32(total_words);
+            let t_arr = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_TYPE_ARRAY,
+                &[t_arr, self.t_u32, len_id],
+            );
+            let ptr_wg = self.ptr_type(SC_WORKGROUP, t_arr);
+            let var_id = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_VARIABLE,
+                &[ptr_wg, var_id, SC_WORKGROUP],
+            );
+            self.tgsm_vars.insert(slot, (var_id, stride_words));
+            iface_vars.push(var_id);
+        }
+
+        // Builtin inputs
+        let ptr_in_u32 = self.ptr_type(SC_INPUT, self.t_u32);
+        let ptr_in_v3u32 = self.ptr_type(SC_INPUT, self.t_v3u32);
+        let ptr_in_v4f32 = self.ptr_type(SC_INPUT, self.t_v4f32);
+        let ptr_out_v4f32 = self.ptr_type(SC_OUTPUT, self.t_v4f32);
+        let ptr_out_f32 = self.ptr_type(SC_OUTPUT, self.t_f32);
+
+        if self.decls.uses_global_id {
+            let v = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_VARIABLE,
+                &[ptr_in_v3u32, v, SC_INPUT],
+            );
+            self.b.dec(v, DEC_BUILTIN, &[BUILTIN_GLOBAL_INVOCATION_ID]);
+            self.in_global_id = Some(v);
+            iface_vars.push(v);
+        }
+        if self.decls.uses_group_id {
+            let v = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_VARIABLE,
+                &[ptr_in_v3u32, v, SC_INPUT],
+            );
+            self.b.dec(v, DEC_BUILTIN, &[BUILTIN_WORKGROUP_ID]);
+            self.in_group_id = Some(v);
+            iface_vars.push(v);
+        }
+        if self.decls.uses_local_id {
+            let v = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_VARIABLE,
+                &[ptr_in_v3u32, v, SC_INPUT],
+            );
+            self.b.dec(v, DEC_BUILTIN, &[BUILTIN_LOCAL_INVOCATION_ID]);
+            self.in_local_id = Some(v);
+            iface_vars.push(v);
+        }
+        if self.decls.uses_local_index {
+            let v = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_VARIABLE,
+                &[ptr_in_u32, v, SC_INPUT],
+            );
+            self.b
+                .dec(v, DEC_BUILTIN, &[BUILTIN_LOCAL_INVOCATION_INDEX]);
+            self.in_local_index = Some(v);
+            iface_vars.push(v);
+        }
+        if self.decls.uses_vertex_id.is_some() {
+            let v = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_VARIABLE,
+                &[ptr_in_u32, v, SC_INPUT],
+            );
+            self.b.dec(v, DEC_BUILTIN, &[BUILTIN_VERTEX_INDEX]);
+            self.in_vertex_id = Some(v);
+            iface_vars.push(v);
+        }
+        if self.decls.uses_instance_id.is_some() {
+            let v = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_VARIABLE,
+                &[ptr_in_u32, v, SC_INPUT],
+            );
+            self.b.dec(v, DEC_BUILTIN, &[BUILTIN_INSTANCE_INDEX]);
+            self.in_instance_id = Some(v);
+            iface_vars.push(v);
+        }
+
+        // Stage inputs v#
+        let in_regs: Vec<(u32, InRegInfo)> = self
+            .decls
+            .input_regs
+            .iter()
+            .map(|(&k, v)| (k, v.clone()))
+            .collect();
+        for (reg, info) in in_regs {
+            if info.is_vertex_id || info.is_instance_id {
+                continue;
+            }
+            if info.is_sys_pos {
+                if self.stage == ShaderStage::Fragment {
+                    let v = self.b.alloc();
+                    SpvBuilder::push_inst(
+                        &mut self.b.types_globals,
+                        OP_VARIABLE,
+                        &[ptr_in_v4f32, v, SC_INPUT],
+                    );
+                    self.b.dec(v, DEC_BUILTIN, &[BUILTIN_FRAG_COORD]);
+                    self.in_pos_var = Some(v);
+                    iface_vars.push(v);
+                }
+                continue;
+            }
+            let v = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_VARIABLE,
+                &[ptr_in_v4f32, v, SC_INPUT],
+            );
+            self.b.dec(v, DEC_LOCATION, &[reg]);
+            if info.flat && self.stage == ShaderStage::Fragment {
+                self.b.dec(v, DEC_FLAT, &[]);
+            }
+            self.in_loc_vars.insert(reg, v);
+            iface_vars.push(v);
+        }
+
+        // Stage outputs o#
+        let out_regs: Vec<(u32, OutRegInfo)> = self
+            .decls
+            .output_regs
+            .iter()
+            .map(|(&k, v)| (k, v.clone()))
+            .collect();
+        for (reg, info) in out_regs {
+            if info.is_sys_pos && self.stage == ShaderStage::Vertex {
+                let v = self.b.alloc();
+                SpvBuilder::push_inst(
+                    &mut self.b.types_globals,
+                    OP_VARIABLE,
+                    &[ptr_out_v4f32, v, SC_OUTPUT],
+                );
+                self.b.dec(v, DEC_BUILTIN, &[BUILTIN_POSITION]);
+                self.out_pos_var = Some(v);
+                iface_vars.push(v);
+                continue;
+            }
+            let v = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_VARIABLE,
+                &[ptr_out_v4f32, v, SC_OUTPUT],
+            );
+            self.b.dec(v, DEC_LOCATION, &[reg]);
+            self.out_loc_vars.insert(reg, v);
+            iface_vars.push(v);
+        }
+
+        if self.decls.uses_depth_out && self.stage == ShaderStage::Fragment {
+            let v = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_VARIABLE,
+                &[ptr_out_f32, v, SC_OUTPUT],
+            );
+            self.b.dec(v, DEC_BUILTIN, &[BUILTIN_FRAG_DEPTH]);
+            self.out_depth_var = Some(v);
+            iface_vars.push(v);
+        }
+
+        // EntryPoint & ExecutionMode
+        let em = match self.stage {
+            ShaderStage::Vertex => EXEC_MODEL_VERTEX,
+            ShaderStage::Fragment => EXEC_MODEL_FRAGMENT,
+            _ => EXEC_MODEL_GL_COMPUTE,
+        };
+        let mut ep = vec![em, main_id];
+        ep.extend_from_slice(&encode_str("main"));
+        ep.extend_from_slice(&iface_vars);
+        SpvBuilder::push_inst(&mut self.b.entry_points, OP_ENTRY_POINT, &ep);
+
+        match self.stage {
+            ShaderStage::Compute => {
+                SpvBuilder::push_inst(
+                    &mut self.b.exec_modes,
+                    OP_EXECUTION_MODE,
+                    &[
+                        main_id,
+                        EXEC_MODE_LOCAL_SIZE,
+                        self.decls.workgroup_size[0].max(1),
+                        self.decls.workgroup_size[1].max(1),
+                        self.decls.workgroup_size[2].max(1),
+                    ],
+                );
+            }
+            ShaderStage::Fragment => {
+                SpvBuilder::push_inst(
+                    &mut self.b.exec_modes,
+                    OP_EXECUTION_MODE,
+                    &[main_id, EXEC_MODE_ORIGIN_UPPER_LEFT],
+                );
+                if self.decls.uses_depth_out {
+                    SpvBuilder::push_inst(
+                        &mut self.b.exec_modes,
+                        OP_EXECUTION_MODE,
+                        &[main_id, EXEC_MODE_DEPTH_REPLACING],
+                    );
+                }
+            }
+            _ => {}
+        }
+
+        // Declare Function + Entry Block + Function Variables (all OpVariables MUST precede non-OpVariables)
+        let ptr_fn_v4u32 = self.ptr_type(SC_FUNCTION, self.t_v4u32);
+        let ptr_fn_u32 = self.ptr_type(SC_FUNCTION, self.t_u32);
+        let c0 = self.const_u32(0);
+
+        SpvBuilder::push_inst(
+            &mut self.b.body,
+            OP_FUNCTION,
+            &[self.t_void, main_id, 0, t_fn_void],
+        );
+        let entry_lbl = self.b.alloc();
+        SpvBuilder::push_inst(&mut self.b.body, OP_LABEL, &[entry_lbl]);
+
+        for _ in 0..self.decls.num_temps {
+            let rv = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.body,
+                OP_VARIABLE,
+                &[ptr_fn_v4u32, rv, SC_FUNCTION],
+            );
+            self.r_vars.push(rv);
+        }
+        let out_keys: Vec<u32> = self.decls.output_regs.keys().copied().collect();
+        for reg in out_keys {
+            let ov = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.body,
+                OP_VARIABLE,
+                &[ptr_fn_v4u32, ov, SC_FUNCTION],
+            );
+            self.o_vars.insert(reg, ov);
+        }
+        if self.decls.uses_depth_out && self.stage == ShaderStage::Fragment {
+            let dv = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.body,
+                OP_VARIABLE,
+                &[ptr_fn_u32, dv, SC_FUNCTION],
+            );
+            self.o_depth_shadow = Some(dv);
+        }
+
+        let zero_v4 = self.emit(OP_COMPOSITE_CONSTRUCT, self.t_v4u32, &[c0, c0, c0, c0]);
+        for &rv in &self.r_vars {
+            SpvBuilder::push_inst(&mut self.b.body, OP_STORE, &[rv, zero_v4]);
+        }
+        for &ov in self.o_vars.values() {
+            SpvBuilder::push_inst(&mut self.b.body, OP_STORE, &[ov, zero_v4]);
+        }
+        if let Some(dv) = self.o_depth_shadow {
+            SpvBuilder::push_inst(&mut self.b.body, OP_STORE, &[dv, c0]);
+        }
+    }
+
+    fn emit(&mut self, op: u16, res_ty: u32, args: &[u32]) -> u32 {
+        let id = self.b.alloc();
+        let mut ops = Vec::with_capacity(2 + args.len());
+        ops.push(res_ty);
+        ops.push(id);
+        ops.extend_from_slice(args);
+        SpvBuilder::push_inst(&mut self.b.body, op, &ops);
+        self.body_ops += 1;
+        id
+    }
+
+    fn emit_void(&mut self, op: u16, args: &[u32]) {
+        SpvBuilder::push_inst(&mut self.b.body, op, args);
+        self.body_ops += 1;
+    }
+
+    fn glsl(&mut self, glsl_op: u32, res_ty: u32, args: &[u32]) -> u32 {
+        let id = self.b.alloc();
+        let mut ops = Vec::with_capacity(4 + args.len());
+        ops.push(res_ty);
+        ops.push(id);
+        ops.push(self.glsl_id);
+        ops.push(glsl_op);
+        ops.extend_from_slice(args);
+        SpvBuilder::push_inst(&mut self.b.body, OP_EXT_INST, &ops);
+        self.body_ops += 1;
+        id
+    }
+
+    fn bitcast(&mut self, res_ty: u32, val: u32) -> u32 {
+        self.emit(OP_BITCAST, res_ty, &[val])
+    }
+
+    fn load(&mut self, res_ty: u32, ptr: u32) -> u32 {
+        self.emit(OP_LOAD, res_ty, &[ptr])
+    }
+
+    fn extract_4(&mut self, comp_ty: u32, vec4: u32) -> [u32; 4] {
+        [
+            self.emit(OP_COMPOSITE_EXTRACT, comp_ty, &[vec4, 0]),
+            self.emit(OP_COMPOSITE_EXTRACT, comp_ty, &[vec4, 1]),
+            self.emit(OP_COMPOSITE_EXTRACT, comp_ty, &[vec4, 2]),
+            self.emit(OP_COMPOSITE_EXTRACT, comp_ty, &[vec4, 3]),
+        ]
+    }
+
+    fn load_input_u32x4(&mut self, reg: u32) -> Result<[u32; 4], AlError> {
+        let c0 = self.const_u32(0);
+        if self.stage == ShaderStage::Vertex {
+            if let Some((vreg, mask)) = self.decls.uses_vertex_id {
+                if vreg == reg {
+                    if let Some(vid_var) = self.in_vertex_id {
+                        let v = self.load(self.t_u32, vid_var);
+                        return Ok([
+                            if (mask & 1) != 0 { v } else { c0 },
+                            if (mask & 2) != 0 { v } else { c0 },
+                            if (mask & 4) != 0 { v } else { c0 },
+                            if (mask & 8) != 0 { v } else { c0 },
+                        ]);
+                    }
+                }
+            }
+            if let Some((ireg, mask)) = self.decls.uses_instance_id {
+                if ireg == reg {
+                    if let Some(iid_var) = self.in_instance_id {
+                        let v = self.load(self.t_u32, iid_var);
+                        return Ok([
+                            if (mask & 1) != 0 { v } else { c0 },
+                            if (mask & 2) != 0 { v } else { c0 },
+                            if (mask & 4) != 0 { v } else { c0 },
+                            if (mask & 8) != 0 { v } else { c0 },
+                        ]);
+                    }
+                }
+            }
+        }
+        if let Some(&loc_var) = self.in_loc_vars.get(&reg) {
+            let fv = self.load(self.t_v4f32, loc_var);
+            let uv = self.bitcast(self.t_v4u32, fv);
+            return Ok(self.extract_4(self.t_u32, uv));
+        }
+        if self.stage == ShaderStage::Fragment && reg == 0 {
+            if let Some(pos_var) = self.in_pos_var {
+                let fv = self.load(self.t_v4f32, pos_var);
+                let uv = self.bitcast(self.t_v4u32, fv);
+                return Ok(self.extract_4(self.t_u32, uv));
+            }
+        }
+        Ok([c0; 4])
+    }
+
+    fn eval_src_raw_u32x4(&mut self, op: &Sm5Operand) -> Result<[u32; 4], AlError> {
+        let c0 = self.const_u32(0);
+        let raw: [u32; 4] = match op.reg_type {
+            Sm5RegType::Temp => {
+                let idx = op.indices.first().copied().unwrap_or(0) as usize;
+                let ptr = *self.r_vars.get(idx).ok_or_else(|| {
+                    AlError::parse(
+                        "shader::dxbc",
+                        format!("temp register r{idx} out of bounds"),
+                    )
+                })?;
+                let v = self.load(self.t_v4u32, ptr);
+                self.extract_4(self.t_u32, v)
+            }
+            Sm5RegType::Input => {
+                let reg = op.indices.first().copied().unwrap_or(0);
+                self.load_input_u32x4(reg)?
+            }
+            Sm5RegType::Output => {
+                let reg = op.indices.first().copied().unwrap_or(0);
+                if let Some(&ptr) = self.o_vars.get(&reg) {
+                    let v = self.load(self.t_v4u32, ptr);
+                    self.extract_4(self.t_u32, v)
+                } else {
+                    [c0; 4]
+                }
+            }
+            Sm5RegType::Immediate32 => [
+                self.const_u32(op.imm32[0]),
+                self.const_u32(op.imm32[1]),
+                self.const_u32(op.imm32[2]),
+                self.const_u32(op.imm32[3]),
+            ],
+            Sm5RegType::ConstantBuffer => {
+                let slot = op.indices.first().copied().unwrap_or(0);
+                let vec_idx = op.indices.get(1).copied().unwrap_or(0);
+                let (cb_var, ptr_elem) = *self.cb_vars.get(&slot).ok_or_else(|| {
+                    AlError::parse(
+                        "shader::dxbc",
+                        format!("undeclared constant buffer cb{slot}"),
+                    )
+                })?;
+                let ci = self.const_u32(vec_idx);
+                let ptr = self.emit(OP_ACCESS_CHAIN, ptr_elem, &[cb_var, c0, ci]);
+                let v = self.load(self.t_v4u32, ptr);
+                self.extract_4(self.t_u32, v)
+            }
+            Sm5RegType::ThreadId => {
+                let v = self.load(self.t_v3u32, self.in_global_id.unwrap());
+                [
+                    self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[v, 0]),
+                    self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[v, 1]),
+                    self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[v, 2]),
+                    c0,
+                ]
+            }
+            Sm5RegType::ThreadGroupId => {
+                let v = self.load(self.t_v3u32, self.in_group_id.unwrap());
+                [
+                    self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[v, 0]),
+                    self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[v, 1]),
+                    self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[v, 2]),
+                    c0,
+                ]
+            }
+            Sm5RegType::ThreadIdInGroup => {
+                let v = self.load(self.t_v3u32, self.in_local_id.unwrap());
+                [
+                    self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[v, 0]),
+                    self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[v, 1]),
+                    self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[v, 2]),
+                    c0,
+                ]
+            }
+            Sm5RegType::ThreadIdInGroupFlattened => {
+                let x = self.load(self.t_u32, self.in_local_index.unwrap());
+                [x, x, x, x]
+            }
+            other => {
+                return Err(AlError::parse(
+                    "shader::dxbc",
+                    format!("unsupported SM5 source register type {other:?}"),
+                ));
+            }
+        };
+
+        if op.num_components <= 1 {
+            Ok([raw[0]; 4])
+        } else {
+            Ok([
+                raw[usize::from(op.swizzle[0] & 3)],
+                raw[usize::from(op.swizzle[1] & 3)],
+                raw[usize::from(op.swizzle[2] & 3)],
+                raw[usize::from(op.swizzle[3] & 3)],
+            ])
+        }
+    }
+
+    fn eval_src(&mut self, op: &Sm5Operand, kind: RegValKind) -> Result<[u32; 4], AlError> {
+        let raw = self.eval_src_raw_u32x4(op)?;
+        let effective_kind = if kind == RegValKind::U32Raw && (op.abs || op.negate) {
+            RegValKind::F32
+        } else {
+            kind
+        };
+        let mut out = [0u32; 4];
+        match effective_kind {
+            RegValKind::U32Raw => return Ok(raw),
+            RegValKind::F32 => {
+                for i in 0..4 {
+                    let mut v = self.bitcast(self.t_f32, raw[i]);
+                    if op.abs {
+                        v = self.glsl(GLSL_F_ABS, self.t_f32, &[v]);
+                    }
+                    if op.negate {
+                        v = self.emit(OP_F_NEGATE, self.t_f32, &[v]);
+                    }
+                    out[i] = if kind == RegValKind::U32Raw {
+                        self.bitcast(self.t_u32, v)
+                    } else {
+                        v
+                    };
+                }
+            }
+            RegValKind::S32 => {
+                for i in 0..4 {
+                    let mut v = self.bitcast(self.t_i32, raw[i]);
+                    if op.abs {
+                        let c0 = self.const_u32(0);
+                        let zero_i = self.bitcast(self.t_i32, c0);
+                        let neg = self.emit(OP_S_NEGATE, self.t_i32, &[v]);
+                        let is_neg = self.emit(OP_S_LESS_THAN, self.t_bool, &[v, zero_i]);
+                        v = self.emit(OP_SELECT, self.t_i32, &[is_neg, neg, v]);
+                    }
+                    if op.negate {
+                        v = self.emit(OP_S_NEGATE, self.t_i32, &[v]);
+                    }
+                    out[i] = v;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn write_dst(
+        &mut self,
+        dst: &Sm5Operand,
+        vals: [u32; 4],
+        val_kind: RegValKind,
+        saturate: bool,
+    ) -> Result<(), AlError> {
+        if dst.reg_type == Sm5RegType::Null {
+            return Ok(());
+        }
+        let mask = dst.write_mask & 0xF;
+        if mask == 0 {
+            return Ok(());
+        }
+
+        let mut uvals = [0u32; 4];
+        let (f0, f1) = if saturate {
+            (self.const_f32_as_f32(0.0), self.const_f32_as_f32(1.0))
+        } else {
+            (0, 0)
+        };
+        for i in 0..4 {
+            if (mask & (1 << i)) == 0 {
+                continue;
+            }
+            let raw_u = match val_kind {
+                RegValKind::U32Raw => {
+                    if saturate {
+                        let f = self.bitcast(self.t_f32, vals[i]);
+                        let cl = self.glsl(GLSL_F_CLAMP, self.t_f32, &[f, f0, f1]);
+                        self.bitcast(self.t_u32, cl)
+                    } else {
+                        vals[i]
+                    }
+                }
+                RegValKind::F32 => {
+                    let f = if saturate {
+                        self.glsl(GLSL_F_CLAMP, self.t_f32, &[vals[i], f0, f1])
+                    } else {
+                        vals[i]
+                    };
+                    self.bitcast(self.t_u32, f)
+                }
+                RegValKind::S32 => self.bitcast(self.t_u32, vals[i]),
+            };
+            uvals[i] = raw_u;
+        }
+
+        if dst.reg_type == Sm5RegType::OutputDepth {
+            if let Some(dv) = self.o_depth_shadow {
+                self.emit_void(OP_STORE, &[dv, uvals[0]]);
+            }
+            return Ok(());
+        }
+
+        let ptr = match dst.reg_type {
+            Sm5RegType::Temp => {
+                let idx = dst.indices.first().copied().unwrap_or(0) as usize;
+                *self.r_vars.get(idx).ok_or_else(|| {
+                    AlError::parse("shader::dxbc", format!("temp dst r{idx} out of bounds"))
+                })?
+            }
+            Sm5RegType::Output => {
+                let reg = dst.indices.first().copied().unwrap_or(0);
+                *self.o_vars.get(&reg).ok_or_else(|| {
+                    AlError::parse("shader::dxbc", format!("undeclared output o{reg}"))
+                })?
+            }
+            other => {
+                return Err(AlError::parse(
+                    "shader::dxbc",
+                    format!("unsupported SM5 destination register type {other:?}"),
+                ));
+            }
+        };
+
+        let merged = if mask == 0xF {
+            uvals
+        } else {
+            let prev = self.load(self.t_v4u32, ptr);
+            let prev_c = self.extract_4(self.t_u32, prev);
+            [
+                if (mask & 1) != 0 { uvals[0] } else { prev_c[0] },
+                if (mask & 2) != 0 { uvals[1] } else { prev_c[1] },
+                if (mask & 4) != 0 { uvals[2] } else { prev_c[2] },
+                if (mask & 8) != 0 { uvals[3] } else { prev_c[3] },
+            ]
+        };
+        let vec = self.emit(OP_COMPOSITE_CONSTRUCT, self.t_v4u32, &merged);
+        self.emit_void(OP_STORE, &[ptr, vec]);
+        Ok(())
+    }
+
+    fn eval_bool_cond(&mut self, op: &Sm5Operand, test_nz: bool) -> Result<u32, AlError> {
+        let raw = self.eval_src_raw_u32x4(op)?[0];
+        let c0 = self.const_u32(0);
+        Ok(self.emit(
+            if test_nz { OP_I_NOT_EQUAL } else { OP_I_EQUAL },
+            self.t_bool,
+            &[raw, c0],
+        ))
+    }
+
+    fn lower_instructions(&mut self, insns: &[Sm5Instruction]) -> Result<usize, AlError> {
+        let mut cf_stack: Vec<CfScope> = Vec::new();
+        let mut dead_cf_depth = 0usize;
+        let mut lowered = 0usize;
+
+        for insn in insns {
+            if self.cur_terminated {
+                match insn.opcode {
+                    Sm5Opcode::If | Sm5Opcode::Loop => {
+                        dead_cf_depth += 1;
+                        continue;
+                    }
+                    Sm5Opcode::Else if dead_cf_depth > 0 => continue,
+                    Sm5Opcode::Endif | Sm5Opcode::Endloop if dead_cf_depth > 0 => {
+                        dead_cf_depth -= 1;
+                        continue;
+                    }
+                    _ if dead_cf_depth > 0 => continue,
+                    _ => {}
+                }
+            }
+            match insn.opcode {
+                Sm5Opcode::DclGlobalFlags
+                | Sm5Opcode::DclConstantBuffer
+                | Sm5Opcode::DclResource
+                | Sm5Opcode::DclResourceStructured
+                | Sm5Opcode::DclUavStructured
+                | Sm5Opcode::DclTgsmStructured
+                | Sm5Opcode::DclSampler
+                | Sm5Opcode::DclInput
+                | Sm5Opcode::DclInputSgv
+                | Sm5Opcode::DclInputSiv
+                | Sm5Opcode::DclInputPs
+                | Sm5Opcode::DclInputPsSgv
+                | Sm5Opcode::DclInputPsSiv
+                | Sm5Opcode::DclOutput
+                | Sm5Opcode::DclOutputSgv
+                | Sm5Opcode::DclOutputSiv
+                | Sm5Opcode::DclTemps
+                | Sm5Opcode::DclThreadGroup => continue,
+
+                Sm5Opcode::Else => {
+                    let scope = cf_stack
+                        .last_mut()
+                        .ok_or_else(|| AlError::parse("shader::dxbc", "unmatched SM5 `else`"))?;
+                    let (else_lbl, merge_lbl) = match scope {
+                        CfScope::If {
+                            else_or_merge_lbl,
+                            merge_lbl,
+                            seen_else,
+                        } if !*seen_else => {
+                            *seen_else = true;
+                            (*else_or_merge_lbl, *merge_lbl)
+                        }
+                        _ => return Err(AlError::parse("shader::dxbc", "malformed SM5 `else`")),
+                    };
+                    if !self.cur_terminated {
+                        self.emit_void(OP_BRANCH, &[merge_lbl]);
+                    }
+                    self.emit_void(OP_LABEL, &[else_lbl]);
+                    self.cur_terminated = false;
+                    lowered += 1;
+                    continue;
+                }
+
+                Sm5Opcode::Endif => {
+                    let scope = cf_stack
+                        .pop()
+                        .ok_or_else(|| AlError::parse("shader::dxbc", "unmatched SM5 `endif`"))?;
+                    let (else_or_merge_lbl, merge_lbl, seen_else) = match scope {
+                        CfScope::If {
+                            else_or_merge_lbl,
+                            merge_lbl,
+                            seen_else,
+                        } => (else_or_merge_lbl, merge_lbl, seen_else),
+                        _ => {
+                            return Err(AlError::parse(
+                                "shader::dxbc",
+                                "mismatched `endif` inside loop",
+                            ))
+                        }
+                    };
+                    if !self.cur_terminated {
+                        self.emit_void(OP_BRANCH, &[merge_lbl]);
+                    }
+                    if !seen_else {
+                        // `else_or_merge_lbl` was already equal to `merge_lbl` when there was no `else`?
+                        // Wait: we emit `else_or_merge_lbl` cleanly as an empty forward block to `merge_lbl`
+                        // so `OpSelectionMerge` never needs lookahead for `else`.
+                        self.emit_void(OP_LABEL, &[else_or_merge_lbl]);
+                        self.emit_void(OP_BRANCH, &[merge_lbl]);
+                    }
+                    self.emit_void(OP_LABEL, &[merge_lbl]);
+                    self.cur_terminated = false;
+                    lowered += 1;
+                    continue;
+                }
+
+                Sm5Opcode::Endloop => {
+                    let scope = cf_stack
+                        .pop()
+                        .ok_or_else(|| AlError::parse("shader::dxbc", "unmatched SM5 `endloop`"))?;
+                    let (header_lbl, continue_lbl, merge_lbl) = match scope {
+                        CfScope::Loop {
+                            header_lbl,
+                            continue_lbl,
+                            merge_lbl,
+                        } => (header_lbl, continue_lbl, merge_lbl),
+                        _ => {
+                            return Err(AlError::parse(
+                                "shader::dxbc",
+                                "mismatched `endloop` inside if",
+                            ))
+                        }
+                    };
+                    if !self.cur_terminated {
+                        self.emit_void(OP_BRANCH, &[continue_lbl]);
+                    }
+                    self.emit_void(OP_LABEL, &[continue_lbl]);
+                    self.emit_void(OP_BRANCH, &[header_lbl]);
+                    self.emit_void(OP_LABEL, &[merge_lbl]);
+                    self.cur_terminated = false;
+                    lowered += 1;
+                    continue;
+                }
+
+                _ => {}
+            }
+
+            if self.cur_terminated {
+                continue;
+            }
+
+            lowered += 1;
+            self.lower_single_op(insn, &mut cf_stack)?;
+        }
+
+        if !self.cur_terminated {
+            self.emit_void(OP_BRANCH, &[self.epilogue_lbl]);
+        }
+        self.emit_void(OP_LABEL, &[self.epilogue_lbl]);
+        self.emit_epilogue_writes()?;
+        self.emit_void(OP_RETURN, &[]);
+        self.emit_void(OP_FUNCTION_END, &[]);
+        let _sm5_insns_lowered = self.body_ops;
+        let _ = lowered;
+        Ok(self.body_ops)
+    }
+
+    fn lower_single_op(
+        &mut self,
+        insn: &Sm5Instruction,
+        cf_stack: &mut Vec<CfScope>,
+    ) -> Result<(), AlError> {
+        let sat = insn.saturate;
+        let tok = insn.raw_words.first().copied().unwrap_or(0);
+        let test_nz = ((tok >> 18) & 1) != 0;
+
+        match insn.opcode {
+            Sm5Opcode::If => {
+                let cond_op = insn.operands.first().ok_or_else(|| {
+                    AlError::parse("shader::dxbc", "SM5 `if` missing condition operand")
+                })?;
+                let cond = self.eval_bool_cond(cond_op, test_nz)?;
+                let then_lbl = self.b.alloc();
+                let else_lbl = self.b.alloc();
+                let merge_lbl = self.b.alloc();
+                self.emit_void(OP_SELECTION_MERGE, &[merge_lbl, 0]);
+                self.emit_void(OP_BRANCH_CONDITIONAL, &[cond, then_lbl, else_lbl]);
+                self.emit_void(OP_LABEL, &[then_lbl]);
+                cf_stack.push(CfScope::If {
+                    else_or_merge_lbl: else_lbl,
+                    merge_lbl,
+                    seen_else: false,
+                });
+            }
+
+            Sm5Opcode::Loop => {
+                let header_lbl = self.b.alloc();
+                let body_lbl = self.b.alloc();
+                let continue_lbl = self.b.alloc();
+                let merge_lbl = self.b.alloc();
+                self.emit_void(OP_BRANCH, &[header_lbl]);
+                self.emit_void(OP_LABEL, &[header_lbl]);
+                self.emit_void(OP_LOOP_MERGE, &[merge_lbl, continue_lbl, 0]);
+                self.emit_void(OP_BRANCH, &[body_lbl]);
+                self.emit_void(OP_LABEL, &[body_lbl]);
+                cf_stack.push(CfScope::Loop {
+                    header_lbl,
+                    continue_lbl,
+                    merge_lbl,
+                });
+            }
+
+            Sm5Opcode::Break => {
+                let loop_merge = cf_stack
+                    .iter()
+                    .rev()
+                    .find_map(|s| match s {
+                        CfScope::Loop { merge_lbl, .. } => Some(*merge_lbl),
+                        _ => None,
+                    })
+                    .ok_or_else(|| AlError::parse("shader::dxbc", "SM5 `break` outside loop"))?;
+                self.emit_void(OP_BRANCH, &[loop_merge]);
+                self.cur_terminated = true;
+            }
+
+            Sm5Opcode::Breakc => {
+                let loop_merge = cf_stack
+                    .iter()
+                    .rev()
+                    .find_map(|s| match s {
+                        CfScope::Loop { merge_lbl, .. } => Some(*merge_lbl),
+                        _ => None,
+                    })
+                    .ok_or_else(|| AlError::parse("shader::dxbc", "SM5 `breakc` outside loop"))?;
+                let cond_op = insn.operands.first().ok_or_else(|| {
+                    AlError::parse("shader::dxbc", "SM5 `breakc` missing operand")
+                })?;
+                let cond = self.eval_bool_cond(cond_op, test_nz)?;
+                let break_lbl = self.b.alloc();
+                let fallthrough_lbl = self.b.alloc();
+                self.emit_void(OP_SELECTION_MERGE, &[fallthrough_lbl, 0]);
+                self.emit_void(OP_BRANCH_CONDITIONAL, &[cond, break_lbl, fallthrough_lbl]);
+                self.emit_void(OP_LABEL, &[break_lbl]);
+                self.emit_void(OP_BRANCH, &[loop_merge]);
+                self.emit_void(OP_LABEL, &[fallthrough_lbl]);
+            }
+
+            Sm5Opcode::Discard => {
+                let cond_op = insn.operands.first().ok_or_else(|| {
+                    AlError::parse("shader::dxbc", "SM5 `discard` missing operand")
+                })?;
+                let cond = self.eval_bool_cond(cond_op, test_nz)?;
+                let kill_lbl = self.b.alloc();
+                let fallthrough_lbl = self.b.alloc();
+                self.emit_void(OP_SELECTION_MERGE, &[fallthrough_lbl, 0]);
+                self.emit_void(OP_BRANCH_CONDITIONAL, &[cond, kill_lbl, fallthrough_lbl]);
+                self.emit_void(OP_LABEL, &[kill_lbl]);
+                self.emit_void(OP_KILL, &[]);
+                self.emit_void(OP_LABEL, &[fallthrough_lbl]);
+            }
+
+            Sm5Opcode::Ret => {
+                self.emit_void(OP_BRANCH, &[self.epilogue_lbl]);
+                self.cur_terminated = true;
+            }
+
+            Sm5Opcode::Sync => {
+                let sg = self.const_u32(SCOPE_WORKGROUP);
+                let sem = self.const_u32(SEMANTICS_ACQUIRE_RELEASE_WORKGROUP);
+                self.emit_void(OP_CONTROL_BARRIER, &[sg, sg, sem]);
+            }
+
+            Sm5Opcode::Mov => {
+                let (dst, s0) = ops2(insn)?;
+                let v = self.eval_src(s0, RegValKind::U32Raw)?;
+                self.write_dst(dst, v, RegValKind::U32Raw, sat)?;
+            }
+
+            Sm5Opcode::Movc => {
+                let (dst, s_cond, s_t, s_f) = ops4(insn)?;
+                let cond = self.eval_src(s_cond, RegValKind::U32Raw)?;
+                let vt = self.eval_src(s_t, RegValKind::U32Raw)?;
+                let vf = self.eval_src(s_f, RegValKind::U32Raw)?;
+                let c0 = self.const_u32(0);
+                let mut out = [0u32; 4];
+                for i in 0..4 {
+                    if (dst.write_mask & (1 << i)) != 0 {
+                        let b = self.emit(OP_I_NOT_EQUAL, self.t_bool, &[cond[i], c0]);
+                        out[i] = self.emit(OP_SELECT, self.t_u32, &[b, vt[i], vf[i]]);
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::U32Raw, sat)?;
+            }
+
+            Sm5Opcode::Add | Sm5Opcode::Mul | Sm5Opcode::Div | Sm5Opcode::Min | Sm5Opcode::Max => {
+                let (dst, s0, s1) = ops3(insn)?;
+                let a = self.eval_src(s0, RegValKind::F32)?;
+                let b = self.eval_src(s1, RegValKind::F32)?;
+                let mut out = [0u32; 4];
+                for i in 0..4 {
+                    if (dst.write_mask & (1 << i)) != 0 {
+                        out[i] = match insn.opcode {
+                            Sm5Opcode::Add => self.emit(OP_F_ADD, self.t_f32, &[a[i], b[i]]),
+                            Sm5Opcode::Mul => self.emit(OP_F_MUL, self.t_f32, &[a[i], b[i]]),
+                            Sm5Opcode::Div => self.emit(OP_F_DIV, self.t_f32, &[a[i], b[i]]),
+                            Sm5Opcode::Min => self.glsl(GLSL_F_MIN, self.t_f32, &[a[i], b[i]]),
+                            Sm5Opcode::Max => self.glsl(GLSL_F_MAX, self.t_f32, &[a[i], b[i]]),
+                            _ => unreachable!(),
+                        };
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::F32, sat)?;
+            }
+
+            Sm5Opcode::Mad => {
+                let (dst, s0, s1, s2) = ops4(insn)?;
+                let a = self.eval_src(s0, RegValKind::F32)?;
+                let b = self.eval_src(s1, RegValKind::F32)?;
+                let c = self.eval_src(s2, RegValKind::F32)?;
+                let mut out = [0u32; 4];
+                for i in 0..4 {
+                    if (dst.write_mask & (1 << i)) != 0 {
+                        let p = self.emit(OP_F_MUL, self.t_f32, &[a[i], b[i]]);
+                        out[i] = self.emit(OP_F_ADD, self.t_f32, &[p, c[i]]);
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::F32, sat)?;
+            }
+
+            Sm5Opcode::Dp2 | Sm5Opcode::Dp3 | Sm5Opcode::Dp4 => {
+                let (dst, s0, s1) = ops3(insn)?;
+                let a = self.eval_src(s0, RegValKind::F32)?;
+                let b = self.eval_src(s1, RegValKind::F32)?;
+                let lanes = match insn.opcode {
+                    Sm5Opcode::Dp2 => 2,
+                    Sm5Opcode::Dp3 => 3,
+                    _ => 4,
+                };
+                let mut sum = self.emit(OP_F_MUL, self.t_f32, &[a[0], b[0]]);
+                for k in 1..lanes {
+                    let p = self.emit(OP_F_MUL, self.t_f32, &[a[k], b[k]]);
+                    sum = self.emit(OP_F_ADD, self.t_f32, &[sum, p]);
+                }
+                self.write_dst(dst, [sum; 4], RegValKind::F32, sat)?;
+            }
+
+            Sm5Opcode::Exp
+            | Sm5Opcode::Log
+            | Sm5Opcode::Sqrt
+            | Sm5Opcode::Rsq
+            | Sm5Opcode::Rcp
+            | Sm5Opcode::Frc
+            | Sm5Opcode::RoundNe
+            | Sm5Opcode::RoundNi
+            | Sm5Opcode::RoundPi
+            | Sm5Opcode::RoundZ => {
+                let (dst, s0) = ops2(insn)?;
+                let a = self.eval_src(s0, RegValKind::F32)?;
+                let f1 = if insn.opcode == Sm5Opcode::Rcp {
+                    self.const_f32_as_f32(1.0)
+                } else {
+                    0
+                };
+                let mut out = [0u32; 4];
+                for i in 0..4 {
+                    if (dst.write_mask & (1 << i)) != 0 {
+                        out[i] = match insn.opcode {
+                            Sm5Opcode::Exp => self.glsl(GLSL_EXP2, self.t_f32, &[a[i]]),
+                            Sm5Opcode::Log => self.glsl(GLSL_LOG2, self.t_f32, &[a[i]]),
+                            Sm5Opcode::Sqrt => self.glsl(GLSL_SQRT, self.t_f32, &[a[i]]),
+                            Sm5Opcode::Rsq => self.glsl(GLSL_INVERSE_SQRT, self.t_f32, &[a[i]]),
+                            Sm5Opcode::Rcp => self.emit(OP_F_DIV, self.t_f32, &[f1, a[i]]),
+                            Sm5Opcode::Frc => self.glsl(GLSL_FRACT, self.t_f32, &[a[i]]),
+                            Sm5Opcode::RoundNe => self.glsl(GLSL_ROUND_EVEN, self.t_f32, &[a[i]]),
+                            Sm5Opcode::RoundNi => self.glsl(GLSL_FLOOR, self.t_f32, &[a[i]]),
+                            Sm5Opcode::RoundPi => self.glsl(GLSL_CEIL, self.t_f32, &[a[i]]),
+                            Sm5Opcode::RoundZ => self.glsl(GLSL_TRUNC, self.t_f32, &[a[i]]),
+                            _ => unreachable!(),
+                        };
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::F32, sat)?;
+            }
+
+            Sm5Opcode::Sincos => {
+                let (dst_sin, dst_cos, s0) = ops3(insn)?;
+                let a = self.eval_src(s0, RegValKind::F32)?;
+                if dst_sin.reg_type != Sm5RegType::Null {
+                    let mut out = [0u32; 4];
+                    for i in 0..4 {
+                        if (dst_sin.write_mask & (1 << i)) != 0 {
+                            out[i] = self.glsl(GLSL_SIN, self.t_f32, &[a[i]]);
+                        }
+                    }
+                    self.write_dst(dst_sin, out, RegValKind::F32, sat)?;
+                }
+                if dst_cos.reg_type != Sm5RegType::Null {
+                    let mut out = [0u32; 4];
+                    for i in 0..4 {
+                        if (dst_cos.write_mask & (1 << i)) != 0 {
+                            out[i] = self.glsl(GLSL_COS, self.t_f32, &[a[i]]);
+                        }
+                    }
+                    self.write_dst(dst_cos, out, RegValKind::F32, sat)?;
+                }
+            }
+
+            Sm5Opcode::Eq | Sm5Opcode::Ne | Sm5Opcode::Ge | Sm5Opcode::Lt => {
+                let (dst, s0, s1) = ops3(insn)?;
+                let a = self.eval_src(s0, RegValKind::F32)?;
+                let b = self.eval_src(s1, RegValKind::F32)?;
+                let c_true = self.const_u32(0xFFFF_FFFF);
+                let c_false = self.const_u32(0);
+                let cmp_op = match insn.opcode {
+                    Sm5Opcode::Eq => OP_F_ORD_EQUAL,
+                    Sm5Opcode::Ne => OP_F_UNORD_NOT_EQUAL,
+                    Sm5Opcode::Ge => OP_F_ORD_GREATER_THAN_EQUAL,
+                    _ => OP_F_ORD_LESS_THAN,
+                };
+                let mut out = [0u32; 4];
+                for i in 0..4 {
+                    if (dst.write_mask & (1 << i)) != 0 {
+                        let cond = self.emit(cmp_op, self.t_bool, &[a[i], b[i]]);
+                        out[i] = self.emit(OP_SELECT, self.t_u32, &[cond, c_true, c_false]);
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::Ieq
+            | Sm5Opcode::Ine
+            | Sm5Opcode::Ige
+            | Sm5Opcode::Ilt
+            | Sm5Opcode::Uge
+            | Sm5Opcode::Ult => {
+                let (dst, s0, s1) = ops3(insn)?;
+                let signed = matches!(insn.opcode, Sm5Opcode::Ige | Sm5Opcode::Ilt);
+                let a = self.eval_src(
+                    s0,
+                    if signed {
+                        RegValKind::S32
+                    } else {
+                        RegValKind::U32Raw
+                    },
+                )?;
+                let b = self.eval_src(
+                    s1,
+                    if signed {
+                        RegValKind::S32
+                    } else {
+                        RegValKind::U32Raw
+                    },
+                )?;
+                let c_true = self.const_u32(0xFFFF_FFFF);
+                let c_false = self.const_u32(0);
+                let cmp_op = match insn.opcode {
+                    Sm5Opcode::Ieq => OP_I_EQUAL,
+                    Sm5Opcode::Ine => OP_I_NOT_EQUAL,
+                    Sm5Opcode::Ige => OP_S_GREATER_THAN_EQUAL,
+                    Sm5Opcode::Ilt => OP_S_LESS_THAN,
+                    Sm5Opcode::Uge => OP_U_GREATER_THAN_EQUAL,
+                    _ => OP_U_LESS_THAN,
+                };
+                let mut out = [0u32; 4];
+                for i in 0..4 {
+                    if (dst.write_mask & (1 << i)) != 0 {
+                        let cond = self.emit(cmp_op, self.t_bool, &[a[i], b[i]]);
+                        out[i] = self.emit(OP_SELECT, self.t_u32, &[cond, c_true, c_false]);
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::Ftoi => {
+                let (dst, s0) = ops2(insn)?;
+                let a = self.eval_src(s0, RegValKind::F32)?;
+                let mut out = [0u32; 4];
+                for i in 0..4 {
+                    if (dst.write_mask & (1 << i)) != 0 {
+                        out[i] = self.emit(OP_CONVERT_F_TO_S, self.t_i32, &[a[i]]);
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::S32, false)?;
+            }
+
+            Sm5Opcode::Ftou => {
+                let (dst, s0) = ops2(insn)?;
+                let a = self.eval_src(s0, RegValKind::F32)?;
+                let mut out = [0u32; 4];
+                for i in 0..4 {
+                    if (dst.write_mask & (1 << i)) != 0 {
+                        out[i] = self.emit(OP_CONVERT_F_TO_U, self.t_u32, &[a[i]]);
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::Itof => {
+                let (dst, s0) = ops2(insn)?;
+                let a = self.eval_src(s0, RegValKind::S32)?;
+                let mut out = [0u32; 4];
+                for i in 0..4 {
+                    if (dst.write_mask & (1 << i)) != 0 {
+                        out[i] = self.emit(OP_CONVERT_S_TO_F, self.t_f32, &[a[i]]);
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::F32, sat)?;
+            }
+
+            Sm5Opcode::Utof => {
+                let (dst, s0) = ops2(insn)?;
+                let a = self.eval_src(s0, RegValKind::U32Raw)?;
+                let mut out = [0u32; 4];
+                for i in 0..4 {
+                    if (dst.write_mask & (1 << i)) != 0 {
+                        out[i] = self.emit(OP_CONVERT_U_TO_F, self.t_f32, &[a[i]]);
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::F32, sat)?;
+            }
+
+            Sm5Opcode::Iadd => {
+                let (dst, s0, s1) = ops3(insn)?;
+                let a = self.eval_src(s0, RegValKind::S32)?;
+                let b = self.eval_src(s1, RegValKind::S32)?;
+                let mut out = [0u32; 4];
+                for i in 0..4 {
+                    if (dst.write_mask & (1 << i)) != 0 {
+                        out[i] = self.emit(OP_I_ADD, self.t_i32, &[a[i], b[i]]);
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::S32, false)?;
+            }
+
+            Sm5Opcode::Imad => {
+                let (dst, s0, s1, s2) = ops4(insn)?;
+                let a = self.eval_src(s0, RegValKind::S32)?;
+                let b = self.eval_src(s1, RegValKind::S32)?;
+                let c = self.eval_src(s2, RegValKind::S32)?;
+                let mut out = [0u32; 4];
+                for i in 0..4 {
+                    if (dst.write_mask & (1 << i)) != 0 {
+                        let p = self.emit(OP_I_MUL, self.t_i32, &[a[i], b[i]]);
+                        out[i] = self.emit(OP_I_ADD, self.t_i32, &[p, c[i]]);
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::S32, false)?;
+            }
+
+            Sm5Opcode::Imin | Sm5Opcode::Imax => {
+                let (dst, s0, s1) = ops3(insn)?;
+                let a = self.eval_src(s0, RegValKind::S32)?;
+                let b = self.eval_src(s1, RegValKind::S32)?;
+                let gop = if insn.opcode == Sm5Opcode::Imin {
+                    GLSL_S_MIN
+                } else {
+                    GLSL_S_MAX
+                };
+                let mut out = [0u32; 4];
+                for i in 0..4 {
+                    if (dst.write_mask & (1 << i)) != 0 {
+                        out[i] = self.glsl(gop, self.t_i32, &[a[i], b[i]]);
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::S32, false)?;
+            }
+
+            Sm5Opcode::Umin | Sm5Opcode::Umax => {
+                let (dst, s0, s1) = ops3(insn)?;
+                let a = self.eval_src(s0, RegValKind::U32Raw)?;
+                let b = self.eval_src(s1, RegValKind::U32Raw)?;
+                let gop = if insn.opcode == Sm5Opcode::Umin {
+                    GLSL_U_MIN
+                } else {
+                    GLSL_U_MAX
+                };
+                let mut out = [0u32; 4];
+                for i in 0..4 {
+                    if (dst.write_mask & (1 << i)) != 0 {
+                        out[i] = self.glsl(gop, self.t_u32, &[a[i], b[i]]);
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::Ishr | Sm5Opcode::Ushr => {
+                let (dst, s0, s1) = ops3(insn)?;
+                let signed = insn.opcode == Sm5Opcode::Ishr;
+                let a = self.eval_src(
+                    s0,
+                    if signed {
+                        RegValKind::S32
+                    } else {
+                        RegValKind::U32Raw
+                    },
+                )?;
+                let b = self.eval_src(s1, RegValKind::U32Raw)?;
+                let c31 = self.const_u32(0x1F);
+                let mut out = [0u32; 4];
+                for i in 0..4 {
+                    if (dst.write_mask & (1 << i)) != 0 {
+                        let sh = self.emit(OP_BITWISE_AND, self.t_u32, &[b[i], c31]);
+                        if signed {
+                            let s = self.emit(OP_SHIFT_RIGHT_ARITHMETIC, self.t_i32, &[a[i], sh]);
+                            out[i] = self.bitcast(self.t_u32, s);
+                        } else {
+                            out[i] = self.emit(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[a[i], sh]);
+                        }
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::Udiv => {
+                let (dst_q, dst_r, s0, s1) = ops4(insn)?;
+                let a = self.eval_src(s0, RegValKind::U32Raw)?;
+                let b = self.eval_src(s1, RegValKind::U32Raw)?;
+                let c0 = self.const_u32(0);
+                let c1 = self.const_u32(1);
+                let c_all1 = self.const_u32(0xFFFF_FFFF);
+                let mask_q = if dst_q.reg_type == Sm5RegType::Null {
+                    0
+                } else {
+                    dst_q.write_mask & 0xF
+                };
+                let mask_r = if dst_r.reg_type == Sm5RegType::Null {
+                    0
+                } else {
+                    dst_r.write_mask & 0xF
+                };
+                let combined = mask_q | mask_r;
+                let mut out_q = [0u32; 4];
+                let mut out_r = [0u32; 4];
+                for i in 0..4 {
+                    if (combined & (1 << i)) == 0 {
+                        continue;
+                    }
+                    let is_zero = self.emit(OP_I_EQUAL, self.t_bool, &[b[i], c0]);
+                    let safe_b = self.emit(OP_SELECT, self.t_u32, &[is_zero, c1, b[i]]);
+                    if (mask_q & (1 << i)) != 0 {
+                        let q = self.emit(OP_U_DIV, self.t_u32, &[a[i], safe_b]);
+                        out_q[i] = self.emit(OP_SELECT, self.t_u32, &[is_zero, c_all1, q]);
+                    }
+                    if (mask_r & (1 << i)) != 0 {
+                        let r = self.emit(OP_U_MOD, self.t_u32, &[a[i], safe_b]);
+                        out_r[i] = self.emit(OP_SELECT, self.t_u32, &[is_zero, c_all1, r]);
+                    }
+                }
+                if mask_q != 0 {
+                    self.write_dst(dst_q, out_q, RegValKind::U32Raw, false)?;
+                }
+                if mask_r != 0 {
+                    self.write_dst(dst_r, out_r, RegValKind::U32Raw, false)?;
+                }
+            }
+
+            Sm5Opcode::And | Sm5Opcode::Or | Sm5Opcode::Xor => {
+                let (dst, s0, s1) = ops3(insn)?;
+                let a = self.eval_src(s0, RegValKind::U32Raw)?;
+                let b = self.eval_src(s1, RegValKind::U32Raw)?;
+                let sop = match insn.opcode {
+                    Sm5Opcode::And => OP_BITWISE_AND,
+                    Sm5Opcode::Or => OP_BITWISE_OR,
+                    _ => OP_BITWISE_XOR,
+                };
+                let mut out = [0u32; 4];
+                for i in 0..4 {
+                    if (dst.write_mask & (1 << i)) != 0 {
+                        out[i] = self.emit(sop, self.t_u32, &[a[i], b[i]]);
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::Not
+            | Sm5Opcode::Countbits
+            | Sm5Opcode::Bfrev
+            | Sm5Opcode::FirstbitLo
+            | Sm5Opcode::FirstbitHi => {
+                let (dst, s0) = ops2(insn)?;
+                let a = self.eval_src(s0, RegValKind::U32Raw)?;
+                let c0 = self.const_u32(0);
+                let c31 = self.const_u32(31);
+                let c_all1 = self.const_u32(0xFFFF_FFFF);
+                let mut out = [0u32; 4];
+                for i in 0..4 {
+                    if (dst.write_mask & (1 << i)) == 0 {
+                        continue;
+                    }
+                    out[i] = match insn.opcode {
+                        Sm5Opcode::Not => self.emit(OP_NOT, self.t_u32, &[a[i]]),
+                        Sm5Opcode::Countbits => self.emit(OP_BIT_COUNT, self.t_u32, &[a[i]]),
+                        Sm5Opcode::Bfrev => self.emit(OP_BIT_REVERSE, self.t_u32, &[a[i]]),
+                        Sm5Opcode::FirstbitLo => self.glsl(GLSL_FIND_I_LSB, self.t_u32, &[a[i]]),
+                        Sm5Opcode::FirstbitHi => {
+                            let msb = self.glsl(GLSL_FIND_U_MSB, self.t_u32, &[a[i]]);
+                            let inv = self.emit(OP_I_SUB, self.t_u32, &[c31, msb]);
+                            let is_zero = self.emit(OP_I_EQUAL, self.t_bool, &[a[i], c0]);
+                            self.emit(OP_SELECT, self.t_u32, &[is_zero, c_all1, inv])
+                        }
+                        _ => unreachable!(),
+                    };
+                }
+                self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::Ubfe | Sm5Opcode::Ibfe => {
+                // SM5: dst, width, offset, base
+                let (dst, s_w, s_o, s_base) = ops4(insn)?;
+                let w = self.eval_src(s_w, RegValKind::U32Raw)?;
+                let o = self.eval_src(s_o, RegValKind::U32Raw)?;
+                let signed = insn.opcode == Sm5Opcode::Ibfe;
+                let base = self.eval_src(
+                    s_base,
+                    if signed {
+                        RegValKind::S32
+                    } else {
+                        RegValKind::U32Raw
+                    },
+                )?;
+                let c0 = self.const_u32(0);
+                let c31 = self.const_u32(0x1F);
+                let c32 = self.const_u32(32);
+                let mut out = [0u32; 4];
+                for i in 0..4 {
+                    if (dst.write_mask & (1 << i)) == 0 {
+                        continue;
+                    }
+                    let wm = self.emit(OP_BITWISE_AND, self.t_u32, &[w[i], c31]);
+                    let om = self.emit(OP_BITWISE_AND, self.t_u32, &[o[i], c31]);
+                    let max_c = self.emit(OP_I_SUB, self.t_u32, &[c32, om]);
+                    let cm = self.glsl(GLSL_U_MIN, self.t_u32, &[wm, max_c]);
+                    let ext = if signed {
+                        let s = self.emit(OP_BIT_FIELD_S_EXTRACT, self.t_i32, &[base[i], om, cm]);
+                        self.bitcast(self.t_u32, s)
+                    } else {
+                        self.emit(OP_BIT_FIELD_U_EXTRACT, self.t_u32, &[base[i], om, cm])
+                    };
+                    let is_zero = self.emit(OP_I_EQUAL, self.t_bool, &[wm, c0]);
+                    out[i] = self.emit(OP_SELECT, self.t_u32, &[is_zero, c0, ext]);
+                }
+                self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::Bfi => {
+                // SM5: dst, width, offset, insert, base
+                let dst = insn
+                    .operands
+                    .first()
+                    .ok_or_else(|| AlError::parse("shader::dxbc", "bfi missing dst"))?;
+                let s_w = insn
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| AlError::parse("shader::dxbc", "bfi missing width"))?;
+                let s_o = insn
+                    .operands
+                    .get(2)
+                    .ok_or_else(|| AlError::parse("shader::dxbc", "bfi missing offset"))?;
+                let s_ins = insn
+                    .operands
+                    .get(3)
+                    .ok_or_else(|| AlError::parse("shader::dxbc", "bfi missing insert"))?;
+                let s_base = insn
+                    .operands
+                    .get(4)
+                    .ok_or_else(|| AlError::parse("shader::dxbc", "bfi missing base"))?;
+                let w = self.eval_src(s_w, RegValKind::U32Raw)?;
+                let o = self.eval_src(s_o, RegValKind::U32Raw)?;
+                let ins_v = self.eval_src(s_ins, RegValKind::U32Raw)?;
+                let base_v = self.eval_src(s_base, RegValKind::U32Raw)?;
+                let c0 = self.const_u32(0);
+                let c31 = self.const_u32(0x1F);
+                let c32 = self.const_u32(32);
+                let mut out = [0u32; 4];
+                for i in 0..4 {
+                    if (dst.write_mask & (1 << i)) == 0 {
+                        continue;
+                    }
+                    let wm = self.emit(OP_BITWISE_AND, self.t_u32, &[w[i], c31]);
+                    let om = self.emit(OP_BITWISE_AND, self.t_u32, &[o[i], c31]);
+                    let max_c = self.emit(OP_I_SUB, self.t_u32, &[c32, om]);
+                    let cm = self.glsl(GLSL_U_MIN, self.t_u32, &[wm, max_c]);
+                    let res = self.emit(
+                        OP_BIT_FIELD_INSERT,
+                        self.t_u32,
+                        &[base_v[i], ins_v[i], om, cm],
+                    );
+                    let is_zero = self.emit(OP_I_EQUAL, self.t_bool, &[wm, c0]);
+                    out[i] = self.emit(OP_SELECT, self.t_u32, &[is_zero, base_v[i], res]);
+                }
+                self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::Sample
+            | Sm5Opcode::SampleL
+            | Sm5Opcode::SampleB
+            | Sm5Opcode::SampleC
+            | Sm5Opcode::SampleCLz => {
+                let dst = insn
+                    .operands
+                    .first()
+                    .ok_or_else(|| AlError::parse("shader::dxbc", "sample missing dst"))?;
+                let s_coord = insn
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| AlError::parse("shader::dxbc", "sample missing coord"))?;
+                let s_tex = insn
+                    .operands
+                    .get(2)
+                    .ok_or_else(|| AlError::parse("shader::dxbc", "sample missing texture"))?;
+                let s_samp = insn
+                    .operands
+                    .get(3)
+                    .ok_or_else(|| AlError::parse("shader::dxbc", "sample missing sampler"))?;
+                let t_slot = s_tex.indices.first().copied().unwrap_or(0);
+                let s_slot = s_samp.indices.first().copied().unwrap_or(0);
+                let tex_var = *self.tex_vars.get(&t_slot).ok_or_else(|| {
+                    AlError::parse("shader::dxbc", format!("undeclared texture t{t_slot}"))
+                })?;
+                let samp_var = *self.sampler_vars.get(&s_slot).ok_or_else(|| {
+                    AlError::parse("shader::dxbc", format!("undeclared sampler s{s_slot}"))
+                })?;
+                let coord_c = self.eval_src(s_coord, RegValKind::F32)?;
+                let uv = self.emit(
+                    OP_COMPOSITE_CONSTRUCT,
+                    self.t_v2f32,
+                    &[coord_c[0], coord_c[1]],
+                );
+                let img_val = self.load(self.t_img2d, tex_var);
+                let samp_val = self.load(self.t_sampler, samp_var);
+                let sampled_img =
+                    self.emit(OP_SAMPLED_IMAGE, self.t_sampled_img2d, &[img_val, samp_val]);
+
+                let raw_rgba: [u32; 4] = match insn.opcode {
+                    Sm5Opcode::Sample => {
+                        let texel = if self.stage == ShaderStage::Fragment {
+                            self.emit(
+                                OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+                                self.t_v4f32,
+                                &[sampled_img, uv],
+                            )
+                        } else {
+                            let f0 = self.const_f32_as_f32(0.0);
+                            self.emit(
+                                OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+                                self.t_v4f32,
+                                &[sampled_img, uv, IMAGE_OPERAND_LOD, f0],
+                            )
+                        };
+                        self.extract_4(self.t_f32, texel)
+                    }
+                    Sm5Opcode::SampleL => {
+                        let s_lod = insn.operands.get(4).ok_or_else(|| {
+                            AlError::parse("shader::dxbc", "sample_l missing lod")
+                        })?;
+                        let lod = self.eval_src(s_lod, RegValKind::F32)?[0];
+                        let texel = self.emit(
+                            OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+                            self.t_v4f32,
+                            &[sampled_img, uv, IMAGE_OPERAND_LOD, lod],
+                        );
+                        self.extract_4(self.t_f32, texel)
+                    }
+                    Sm5Opcode::SampleB => {
+                        let s_bias = insn.operands.get(4).ok_or_else(|| {
+                            AlError::parse("shader::dxbc", "sample_b missing bias")
+                        })?;
+                        let bias = self.eval_src(s_bias, RegValKind::F32)?[0];
+                        let texel = self.emit(
+                            OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+                            self.t_v4f32,
+                            &[sampled_img, uv, IMAGE_OPERAND_BIAS, bias],
+                        );
+                        self.extract_4(self.t_f32, texel)
+                    }
+                    Sm5Opcode::SampleC => {
+                        let s_ref = insn.operands.get(4).ok_or_else(|| {
+                            AlError::parse("shader::dxbc", "sample_c missing dref")
+                        })?;
+                        let dref = self.eval_src(s_ref, RegValKind::F32)?[0];
+                        let d = self.emit(
+                            OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD,
+                            self.t_f32,
+                            &[sampled_img, uv, dref],
+                        );
+                        [d, d, d, d]
+                    }
+                    Sm5Opcode::SampleCLz => {
+                        let s_ref = insn.operands.get(4).ok_or_else(|| {
+                            AlError::parse("shader::dxbc", "sample_c_lz missing dref")
+                        })?;
+                        let dref = self.eval_src(s_ref, RegValKind::F32)?[0];
+                        let f0 = self.const_f32_as_f32(0.0);
+                        let d = self.emit(
+                            OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD,
+                            self.t_f32,
+                            &[sampled_img, uv, dref, IMAGE_OPERAND_LOD, f0],
+                        );
+                        [d, d, d, d]
+                    }
+                    _ => unreachable!(),
+                };
+
+                // Apply `t#` operand channel swizzle (e.g., `t4.yzwx` maps `.x` to `.w`)
+                let swizzled = if s_tex.num_components <= 1 {
+                    [raw_rgba[0]; 4]
+                } else {
+                    [
+                        raw_rgba[usize::from(s_tex.swizzle[0] & 3)],
+                        raw_rgba[usize::from(s_tex.swizzle[1] & 3)],
+                        raw_rgba[usize::from(s_tex.swizzle[2] & 3)],
+                        raw_rgba[usize::from(s_tex.swizzle[3] & 3)],
+                    ]
+                };
+                self.write_dst(dst, swizzled, RegValKind::F32, sat)?;
+            }
+
+            Sm5Opcode::LdStructured => {
+                // ld_structured dst, addr, byte_offset, t#/u#/g#
+                let (dst, s_addr, s_off, s_res) = ops4(insn)?;
+                let addr = self.eval_src(s_addr, RegValKind::U32Raw)?[0];
+                let byte_off = self.eval_src(s_off, RegValKind::U32Raw)?[0];
+                let slot = s_res.indices.first().copied().unwrap_or(0);
+                let (is_wg, var_id, stride_words) = match s_res.reg_type {
+                    Sm5RegType::Resource => {
+                        let &(v, sw) = self.struct_srv_vars.get(&slot).ok_or_else(|| {
+                            AlError::parse(
+                                "shader::dxbc",
+                                format!("undeclared structured SRV t{slot}"),
+                            )
+                        })?;
+                        (false, v, sw)
+                    }
+                    Sm5RegType::UnorderedAccessView => {
+                        let &(v, sw) = self.uav_vars.get(&slot).ok_or_else(|| {
+                            AlError::parse(
+                                "shader::dxbc",
+                                format!("undeclared structured UAV u{slot}"),
+                            )
+                        })?;
+                        (false, v, sw)
+                    }
+                    Sm5RegType::ThreadGroupSharedMemory => {
+                        let &(v, sw) = self.tgsm_vars.get(&slot).ok_or_else(|| {
+                            AlError::parse("shader::dxbc", format!("undeclared TGSM g{slot}"))
+                        })?;
+                        (true, v, sw)
+                    }
+                    other => {
+                        return Err(AlError::parse(
+                            "shader::dxbc",
+                            format!("unsupported ld_structured source {other:?}"),
+                        ));
+                    }
+                };
+                let c0 = self.const_u32(0);
+                let c2 = self.const_u32(2);
+                let c_stride = self.const_u32(stride_words);
+                let elem_base = self.emit(OP_I_MUL, self.t_u32, &[addr, c_stride]);
+                let word_off = self.emit(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[byte_off, c2]);
+                let base_word = self.emit(OP_I_ADD, self.t_u32, &[elem_base, word_off]);
+                let ptr_u32 = self.ptr_type(
+                    if is_wg {
+                        SC_WORKGROUP
+                    } else {
+                        SC_STORAGE_BUFFER
+                    },
+                    self.t_u32,
+                );
+
+                let mut loaded = [0u32; 4];
+                let mut out = [0u32; 4];
+                for (lane, dst_lane) in out.iter_mut().enumerate() {
+                    if (dst.write_mask & (1 << lane)) == 0 {
+                        continue;
+                    }
+                    let src_comp = if s_res.num_components <= 1 {
+                        0usize
+                    } else {
+                        usize::from(s_res.swizzle[lane] & 3)
+                    };
+                    if loaded[src_comp] == 0 {
+                        let idx = if src_comp == 0 {
+                            base_word
+                        } else {
+                            let ck = self.const_u32(src_comp as u32);
+                            self.emit(OP_I_ADD, self.t_u32, &[base_word, ck])
+                        };
+                        let ptr = if is_wg {
+                            self.emit(OP_ACCESS_CHAIN, ptr_u32, &[var_id, idx])
+                        } else {
+                            self.emit(OP_ACCESS_CHAIN, ptr_u32, &[var_id, c0, idx])
+                        };
+                        loaded[src_comp] = self.load(self.t_u32, ptr);
+                    }
+                    *dst_lane = loaded[src_comp];
+                }
+                self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::StoreStructured => {
+                // store_structured u#/g#[.mask], addr, byte_offset, src
+                let (dst, s_addr, s_off, s_src) = ops4(insn)?;
+                let addr = self.eval_src(s_addr, RegValKind::U32Raw)?[0];
+                let byte_off = self.eval_src(s_off, RegValKind::U32Raw)?[0];
+                let src_vals = self.eval_src(s_src, RegValKind::U32Raw)?;
+                let slot = dst.indices.first().copied().unwrap_or(0);
+                let (is_wg, var_id, stride_words) = match dst.reg_type {
+                    Sm5RegType::UnorderedAccessView => {
+                        let &(v, sw) = self.uav_vars.get(&slot).ok_or_else(|| {
+                            AlError::parse(
+                                "shader::dxbc",
+                                format!("undeclared structured UAV u{slot}"),
+                            )
+                        })?;
+                        (false, v, sw)
+                    }
+                    Sm5RegType::ThreadGroupSharedMemory => {
+                        let &(v, sw) = self.tgsm_vars.get(&slot).ok_or_else(|| {
+                            AlError::parse("shader::dxbc", format!("undeclared TGSM g{slot}"))
+                        })?;
+                        (true, v, sw)
+                    }
+                    other => {
+                        return Err(AlError::parse(
+                            "shader::dxbc",
+                            format!("unsupported store_structured dst {other:?}"),
+                        ));
+                    }
+                };
+                let c0 = self.const_u32(0);
+                let c2 = self.const_u32(2);
+                let c_stride = self.const_u32(stride_words);
+                let elem_base = self.emit(OP_I_MUL, self.t_u32, &[addr, c_stride]);
+                let word_off = self.emit(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[byte_off, c2]);
+                let base_word = self.emit(OP_I_ADD, self.t_u32, &[elem_base, word_off]);
+                let ptr_u32 = self.ptr_type(
+                    if is_wg {
+                        SC_WORKGROUP
+                    } else {
+                        SC_STORAGE_BUFFER
+                    },
+                    self.t_u32,
+                );
+
+                let mask = dst.write_mask & 0xF;
+                for (i, &src_word) in src_vals.iter().enumerate() {
+                    if (mask & (1 << i)) == 0 {
+                        continue;
+                    }
+                    let idx = if i == 0 {
+                        base_word
+                    } else {
+                        let ck = self.const_u32(i as u32);
+                        self.emit(OP_I_ADD, self.t_u32, &[base_word, ck])
+                    };
+                    let ptr = if is_wg {
+                        self.emit(OP_ACCESS_CHAIN, ptr_u32, &[var_id, idx])
+                    } else {
+                        self.emit(OP_ACCESS_CHAIN, ptr_u32, &[var_id, c0, idx])
+                    };
+                    self.emit_void(OP_STORE, &[ptr, src_word]);
+                }
+            }
+
+            other => {
+                return Err(AlError::new(
+                    ErrorKind::Unsupported,
+                    "shader::dxbc",
+                    format!("unsupported SM5 opcode {other:?} in SPIR-V lowering"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_epilogue_writes(&mut self) -> Result<(), AlError> {
+        let out_regs: Vec<u32> = self.o_vars.keys().copied().collect();
+        for reg in out_regs {
+            let shadow_ptr = self.o_vars[&reg];
+            let uv = self.load(self.t_v4u32, shadow_ptr);
+            let fv = self.bitcast(self.t_v4f32, uv);
+            if self.stage == ShaderStage::Vertex
+                && self
+                    .decls
+                    .output_regs
+                    .get(&reg)
+                    .is_some_and(|o| o.is_sys_pos)
+            {
+                if let Some(pos_var) = self.out_pos_var {
+                    self.emit_void(OP_STORE, &[pos_var, fv]);
+                }
+            } else if let Some(&loc_var) = self.out_loc_vars.get(&reg) {
+                self.emit_void(OP_STORE, &[loc_var, fv]);
+            }
+        }
+        if let (Some(dv_shadow), Some(dv_out)) = (self.o_depth_shadow, self.out_depth_var) {
+            let du = self.load(self.t_u32, dv_shadow);
+            let df = self.bitcast(self.t_f32, du);
+            self.emit_void(OP_STORE, &[dv_out, df]);
+        }
+        Ok(())
+    }
+}
+
+fn ops2(insn: &Sm5Instruction) -> Result<(&Sm5Operand, &Sm5Operand), AlError> {
+    let a = insn
+        .operands
+        .first()
+        .ok_or_else(|| AlError::parse("shader::dxbc", "missing operand 0"))?;
+    let b = insn
+        .operands
+        .get(1)
+        .ok_or_else(|| AlError::parse("shader::dxbc", "missing operand 1"))?;
+    Ok((a, b))
+}
+
+fn ops3(insn: &Sm5Instruction) -> Result<(&Sm5Operand, &Sm5Operand, &Sm5Operand), AlError> {
+    let a = insn
+        .operands
+        .first()
+        .ok_or_else(|| AlError::parse("shader::dxbc", "missing operand 0"))?;
+    let b = insn
+        .operands
+        .get(1)
+        .ok_or_else(|| AlError::parse("shader::dxbc", "missing operand 1"))?;
+    let c = insn
+        .operands
+        .get(2)
+        .ok_or_else(|| AlError::parse("shader::dxbc", "missing operand 2"))?;
+    Ok((a, b, c))
+}
+
+fn ops4(
+    insn: &Sm5Instruction,
+) -> Result<(&Sm5Operand, &Sm5Operand, &Sm5Operand, &Sm5Operand), AlError> {
+    let a = insn
+        .operands
+        .first()
+        .ok_or_else(|| AlError::parse("shader::dxbc", "missing operand 0"))?;
+    let b = insn
+        .operands
+        .get(1)
+        .ok_or_else(|| AlError::parse("shader::dxbc", "missing operand 1"))?;
+    let c = insn
+        .operands
+        .get(2)
+        .ok_or_else(|| AlError::parse("shader::dxbc", "missing operand 2"))?;
+    let d = insn
+        .operands
+        .get(3)
+        .ok_or_else(|| AlError::parse("shader::dxbc", "missing operand 3"))?;
+    Ok((a, b, c, d))
+}
+
+/// Output produced by direct SM5 -> SPIR-V lowering.
+#[derive(Debug, Clone)]
+pub struct Sm5LoweredOutput {
+    pub stage: ShaderStage,
+    pub lowered_ops: usize,
+    pub spirv: SpirvCompileResult,
+    pub bindings: Vec<DxbcSpirvBinding>,
+    pub workgroup_size: [u32; 3],
+}
+
+/// Compiles a parsed SM4/SM5 [`DxbcContainer`] directly into validated Vulkan 1.4 / SPIR-V 1.5 bytecode.
+pub fn lower_sm5_dxbc_to_spirv(
+    container: &DxbcContainer,
+    name: &str,
+    wave_target: WaveTarget,
+    recorder: Option<&FlightRecorder>,
+) -> Result<Sm5LoweredOutput, AlError> {
+    let t0 = Instant::now();
+    let prog = container.sm5_program.as_ref().ok_or_else(|| {
+        if container.dxil_info.is_some() {
+            AlError::new(
+                ErrorKind::Unsupported,
+                "shader::dxbc",
+                "DXIL bitcode lowering requires SM5 SHEX/SHDR fallback or DXIL IR decoder",
+            )
+        } else {
+            AlError::parse("shader::dxbc", "DXBC container missing SHEX/SHDR chunk")
+        }
+    })?;
+
+    let stage = prog.stage.to_shader_stage().map_err(|msg| {
+        AlError::new(
+            ErrorKind::Unsupported,
+            "shader::dxbc",
+            format!("DXBC stage `{msg}` not supported for SPIR-V lowering"),
+        )
+    })?;
+
+    let decls = collect_decls(container, prog)?;
+    let bindings = bindings_from_decls(&decls);
+    let wg = decls.workgroup_size;
+
+    let mut ctx = LowerCtx::new(stage, &decls);
+    let lowered_ops = ctx.lower_instructions(&prog.instructions)?;
+    let words = ctx.b.finish();
+    let validation = validate_spirv(&words)?;
+
+    if let Some(rec) = recorder {
+        let mut fields = BTreeMap::new();
+        fields.insert("shader".to_owned(), TelemetryValue::Str(name.to_owned()));
+        fields.insert(
+            "stage".to_owned(),
+            TelemetryValue::Str(format!("{stage:?}")),
+        );
+        fields.insert(
+            "sm5_insns".to_owned(),
+            TelemetryValue::U64(prog.instructions.len() as u64),
+        );
+        fields.insert(
+            "lowered_ops".to_owned(),
+            TelemetryValue::U64(lowered_ops as u64),
+        );
+        fields.insert(
+            "spirv_words".to_owned(),
+            TelemetryValue::U64(words.len() as u64),
+        );
+        fields.insert(
+            "duration_us".to_owned(),
+            TelemetryValue::U64(t0.elapsed().as_micros() as u64),
+        );
+        rec.emit_event(
+            SubsystemDomain::Rhi,
+            "shader.dxbc_sm5_spirv_lowered",
+            None,
+            format!(
+                "lowered DXBC `{name}` ({} SM5 insns -> {} SPIR-V words, {:?})",
+                prog.instructions.len(),
+                words.len(),
+                wave_target
+            ),
+            fields,
+        );
+    }
+
+    Ok(Sm5LoweredOutput {
+        stage,
+        lowered_ops,
+        spirv: SpirvCompileResult { words, validation },
+        bindings,
+        workgroup_size: wg,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dxbc::{
+        build_dxbc_container, encode_dxbc_signature_chunk, lower_dxbc_to_spirv,
+        parse_dxbc_container,
+    };
+
+    fn pack_shex(stage_ver: u32, body: &[u32]) -> Vec<u8> {
+        let mut words = Vec::with_capacity(2 + body.len());
+        words.push(stage_ver);
+        words.push((2 + body.len()) as u32);
+        words.extend_from_slice(body);
+        let mut bytes = Vec::with_capacity(words.len() * 4);
+        for w in words {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn lowers_compute_tgsm_sync_loop_breakc_udiv_bitfields_to_valid_spirv_1_5() {
+        // cs_5_0 exercising dcl_uav_structured, dcl_tgsm_structured, udiv(null, r0.x, ...),
+        // loop / breakc_nz / endloop, sync_g_t, ld_structured, ubfe, ibfe, bfi, exp, log, div, store_structured.
+        let shex = pack_shex(
+            0x0005_0050,
+            &[
+                0x0400_009E,
+                0x0011_E000,
+                0,
+                4, // dcl_uav_structured u0, 4
+                0x0200_005F,
+                0x0002_2012, // dcl_input vThreadIDInGroup.x
+                0x0200_005F,
+                0x0002_0012, // dcl_input vThreadID.x
+                0x0200_0068,
+                2, // dcl_temps 2
+                0x0500_00A0,
+                0x0011_F000,
+                0,
+                4,
+                8, // dcl_tgsm_structured g0, 4, 8
+                0x0400_009B,
+                4,
+                1,
+                1, // dcl_thread_group 4, 1, 1
+                // udiv null, r0.x, vThreadIDInGroup.x, l(3)
+                0x0700_004E,
+                0x0000_D000,
+                0x0010_0012,
+                0,
+                0x0002_200A,
+                0x0000_4001,
+                3,
+                // store_structured g0.x, r0.x, l(0), r0.x
+                0x0900_00A8,
+                0x0011_F012,
+                0,
+                0x0010_000A,
+                0,
+                0x0000_4001,
+                0,
+                0x0010_000A,
+                0,
+                // sync_g_t
+                0x0100_18BE,
+                // ld_structured r0.y, r0.x, l(0), g0.xxxx
+                0x0900_00A7,
+                0x0010_0022,
+                0,
+                0x0010_000A,
+                0,
+                0x0000_4001,
+                0,
+                0x0011_F006,
+                0,
+                // loop / ieq r1.x, r0.y, l(0) / breakc_nz r1.x / endloop
+                0x0100_0030,
+                0x0700_0020,
+                0x0010_0012,
+                1,
+                0x0010_001A,
+                0,
+                0x0000_4001,
+                0,
+                0x0304_0003,
+                0x0010_000A,
+                1,
+                0x0100_0016,
+                // ubfe r1.y, l(4), l(2), r0.x
+                0x0900_008A,
+                0x0010_0022,
+                1,
+                0x0000_4001,
+                4,
+                0x0000_4001,
+                2,
+                0x0010_000A,
+                0,
+                // ibfe r1.z, l(4), l(2), r0.x
+                0x0900_008B,
+                0x0010_0042,
+                1,
+                0x0000_4001,
+                4,
+                0x0000_4001,
+                2,
+                0x0010_000A,
+                0,
+                // bfi r1.w, l(4), l(2), r1.y, r0.y
+                0x0B00_008C,
+                0x0010_0082,
+                1,
+                0x0000_4001,
+                4,
+                0x0000_4001,
+                2,
+                0x0010_001A,
+                1,
+                0x0010_001A,
+                0,
+                // utof r0.z, r1.w ; log r0.z, r0.z ; exp r0.z, r0.z ; div r0.z, r0.z, l(2.0) ; ftou r1.x, r0.z
+                0x0500_0056,
+                0x0010_0042,
+                0,
+                0x0010_003A,
+                1,
+                0x0500_002F,
+                0x0010_0042,
+                0,
+                0x0010_002A,
+                0,
+                0x0500_0019,
+                0x0010_0042,
+                0,
+                0x0010_002A,
+                0,
+                0x0700_000E,
+                0x0010_0042,
+                0,
+                0x0010_002A,
+                0,
+                0x0000_4001,
+                0x4000_0000,
+                0x0500_001C,
+                0x0010_0012,
+                1,
+                0x0010_002A,
+                0,
+                // store_structured u0.x, vThreadID.x, l(0), r1.x
+                0x0800_00A8,
+                0x0011_E012,
+                0,
+                0x0002_000A,
+                0x0000_4001,
+                0,
+                0x0010_000A,
+                1,
+                // ret
+                0x0100_003E,
+            ],
+        );
+        let dxbc = build_dxbc_container(&[(b"SHEX", &shex)]);
+        let container = parse_dxbc_container(&dxbc).expect("parse CS DXBC");
+        let compiled = lower_dxbc_to_spirv(&container, "cs_full_test", WaveTarget::Wave32, None)
+            .expect("lower CS DXBC");
+        assert_eq!(compiled.stage, ShaderStage::Compute);
+        assert_eq!(compiled.workgroup_size, [4, 1, 1]);
+        assert_eq!(compiled.bindings.len(), 1);
+        assert_eq!(compiled.bindings[0].spirv_binding, spirv_binding_for_uav(0));
+        assert!(compiled.spirv.validation.loop_merge_count >= 1);
+    }
+
+    #[test]
+    fn lowers_vertex_sgv_packed_varyings_if_else_sample_l_and_discard() {
+        // vs_5_0 with SV_VertexID (v0.x), packed outputs o1.xy + o1.zw
+        let vs_isgn = encode_dxbc_signature_chunk(&[("SV_VertexID", 0, 6, 1, 0, 0x01)]);
+        let vs_osgn = encode_dxbc_signature_chunk(&[
+            ("SV_Position", 0, 1, 3, 0, 0x0F),
+            ("TEXCOORD", 0, 0, 3, 1, 0x03),
+            ("TEXCOORD", 1, 0, 3, 1, 0x0C),
+        ]);
+        let vs_shex = pack_shex(
+            0x0001_0050,
+            &[
+                0x0400_0060,
+                0x0010_1012,
+                0,
+                6, // dcl_input_sgv v0.x, vertex_id
+                0x0400_0067,
+                0x0010_20F2,
+                0,
+                1, // dcl_output_siv o0.xyzw, position
+                0x0300_0065,
+                0x0010_20F2,
+                1, // dcl_output o1.xyzw
+                0x0200_0068,
+                1, // dcl_temps 1
+                // ieq r0.x, v0.x, l(1) ; movc o0.xyzw, r0.xxxx, l(1.0,...), l(-1.0,...) ; mov o1.xyzw, l(0.5,...) ; ret
+                0x0700_0020,
+                0x0010_0012,
+                0,
+                0x0010_100A,
+                0,
+                0x0000_4001,
+                1,
+                0x0F00_0037,
+                0x0010_20F2,
+                0,
+                0x0010_0006,
+                0,
+                0x0000_4002,
+                0x3F80_0000,
+                0x3F80_0000,
+                0,
+                0x3F80_0000,
+                0x0000_4002,
+                0xBF80_0000,
+                0xBF80_0000,
+                0,
+                0x3F80_0000,
+                0x0800_0036,
+                0x0010_20F2,
+                1,
+                0x0000_4002,
+                0x3F00_0000,
+                0x3F00_0000,
+                0x3F00_0000,
+                0x3F00_0000,
+                0x0100_003E,
+            ],
+        );
+        let vs_dxbc = build_dxbc_container(&[
+            (b"ISGN", &vs_isgn),
+            (b"OSGN", &vs_osgn),
+            (b"SHEX", &vs_shex),
+        ]);
+        let vs_c = parse_dxbc_container(&vs_dxbc).expect("parse VS");
+        let vs_spv =
+            lower_dxbc_to_spirv(&vs_c, "vs_packed", WaveTarget::Wave32, None).expect("lower VS");
+        assert_eq!(vs_spv.stage, ShaderStage::Vertex);
+
+        // ps_5_0 reading packed v1.xy & v1.zw, sample_l t0.yzwx, lt + if_nz/else/endif + discard_nz
+        let ps_isgn = encode_dxbc_signature_chunk(&[
+            ("SV_Position", 0, 1, 3, 0, 0x0F),
+            ("TEXCOORD", 0, 0, 3, 1, 0x03),
+            ("TEXCOORD", 1, 0, 3, 1, 0x0C),
+        ]);
+        let ps_osgn = encode_dxbc_signature_chunk(&[("SV_Target", 0, 0, 3, 0, 0x0F)]);
+        let ps_shex = pack_shex(
+            0x0000_0050,
+            &[
+                0x0300_005A,
+                0x0010_6000,
+                0, // dcl_sampler s0
+                0x0400_1858,
+                0x0010_7000,
+                0,
+                0x5555, // dcl_resource t0
+                0x0300_1062,
+                0x0010_1032,
+                1, // dcl_input_ps linear v1.xy
+                0x0300_1062,
+                0x0010_10C2,
+                1, // dcl_input_ps linear v1.zw
+                0x0300_0065,
+                0x0010_20F2,
+                0, // dcl_output o0.xyzw
+                0x0200_0068,
+                1, // dcl_temps 1
+                // lt r0.x, v1.z, l(0.0) ; discard_nz r0.x
+                0x0700_0031,
+                0x0010_0012,
+                0,
+                0x0010_102A,
+                1,
+                0x0000_4001,
+                0,
+                0x0304_000D,
+                0x0010_000A,
+                0,
+                // sample_l r0.w, v1.xyxx, t0.yzwx, s0, l(0.0)
+                0x0B00_0048,
+                0x0010_0082,
+                0,
+                0x0010_1046,
+                1,
+                0x0010_7396,
+                0,
+                0x0010_6000,
+                0,
+                0x0000_4001,
+                0,
+                // ge r0.x, r0.w, l(0.5) ; if_nz r0.x ; mov o0.xyzw, l(1.0,1.0,1.0,1.0) ; else ; mov o0.xyzw, l(0,0,0,1.0) ; endif ; ret
+                0x0700_001D,
+                0x0010_0012,
+                0,
+                0x0010_003A,
+                0,
+                0x0000_4001,
+                0x3F00_0000,
+                0x0304_001F,
+                0x0010_000A,
+                0,
+                0x0800_0036,
+                0x0010_20F2,
+                0,
+                0x0000_4002,
+                0x3F80_0000,
+                0x3F80_0000,
+                0x3F80_0000,
+                0x3F80_0000,
+                0x0100_0012,
+                0x0800_0036,
+                0x0010_20F2,
+                0,
+                0x0000_4002,
+                0,
+                0,
+                0,
+                0x3F80_0000,
+                0x0100_0015,
+                0x0100_003E,
+            ],
+        );
+        let ps_dxbc = build_dxbc_container(&[
+            (b"ISGN", &ps_isgn),
+            (b"OSGN", &ps_osgn),
+            (b"SHEX", &ps_shex),
+        ]);
+        let ps_c = parse_dxbc_container(&ps_dxbc).expect("parse PS");
+        let ps_spv =
+            lower_dxbc_to_spirv(&ps_c, "ps_packed", WaveTarget::Wave32, None).expect("lower PS");
+        assert!(ps_spv.spirv.validation.uses_image_sampling);
+        assert!(ps_spv.spirv.validation.selection_merge_count >= 2);
+        assert_eq!(ps_spv.bindings.len(), 2);
+    }
+}

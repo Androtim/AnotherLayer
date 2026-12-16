@@ -52,6 +52,7 @@
 - [Entry #36 — 2026-12-16: Stage 9 (`M8`) — Live Binary Win64 D3D12 & DXGI COM VTable Bridge to Vulkan 1.4 (`al-run --self-test-d3d12-com`)](#entry-36--2026-12-16-stage-9-m8--live-binary-win64-d3d12--dxgi-com-vtable-bridge-to-vulkan-14-al-run---self-test-d3d12-com)
 - [Entry #37 — 2026-12-16: Stage 9 (`M8`) — DXBC/DXIL Container Parser -> SPIR-V 1.5 + `ALSC v2` Cache & Live `IXAudio2` / `IGameInput` COM VTables (`al-run --self-test-full-com`)](#entry-37--2026-12-16-stage-9-m8--dxbc-dxil-container-parser---spir-v-15--alsc-v2-cache--live-ixaudio2--igameinput-com-vtables-al-run---self-test-full-com)
 - [Entry #38 — 2026-12-16: Stage 9 (`M8`) — Real External Compiled PE64 Execution (`al-run --exec LayerBench.exe`)](#entry-38--2026-12-16-stage-9-m8--real-external-compiled-pe64-execution-al-run---exec-layerbenchexe)
+- [Entry #39 — 2026-12-16: Stage 9 (`M8`) — Full SM5 DXBC->SPIR-V Compiler, Persistent Vulkan 1.4 D3D12 Bridge & 86/86 Full-HLE External PE64 Pass (`LayerBench.exe`)](#entry-39--2026-12-16-stage-9-m8--full-sm5-dxbc-spir-v-compiler-persistent-vulkan-14-d3d12-bridge--8686-full-hle-external-pe64-pass-layerbenchexe)
 - [Specifications, Citations & Credits](#specifications-citations--credits)
 
 ---
@@ -2648,6 +2649,84 @@ Self-assembled synthetic test binaries inside our own test harness prove individ
 
 ---
 
+## Entry #39 — 2026-12-16: Stage 9 (`M8`) — Full SM5 DXBC->SPIR-V Compiler, Persistent Vulkan 1.4 D3D12 Bridge & 86/86 Full-HLE External PE64 Pass (`LayerBench.exe`)
+
+### Why We Built This Next
+Entry #38 proved `AnotherLayer` could load, relocate, isolate, and execute an external compiled Win64 binary (`LayerBench.exe`) with `0` unresolved imports and `0` `W^X` violations. Under full HLE translation (`host_dx_passthrough = false`), however, real multi-pass 3D DirectX 12 shaders compiled by Microsoft `FXC` (`d3dcompiler_47.dll`) immediately exposed three deep architectural gaps:
+1. Missing Shader Model 5 (`SM4.0`/`5.0`/`5.1`) binary instructions (`discard`, `rcp`, `frc`, `sincos`, `round_*`, bitfield `bfe`/`bfi`/`bfrev`/`countbits`/`firstbit_*`, `frexp`/`ldexp`, explicit-LOD/comparison sampling, `ld_structured`/`store_structured`, thread-group sync barriers, and compute system-value registers such as `vThreadID` and `vThreadGroupID`).
+2. Single-pass static layout translation in `D3D12ComBridge` that did not persist `VkImage` layouts across consecutive `ExecuteCommandLists` submissions, multi-mip uploads/readbacks, or depth-to-SRV shadow map transitions.
+3. Unimplemented root-signature parsing (`D3D12Serialize*RootSignature`) and descriptor table/constant/view slots (`CBV`/`SRV`/`UAV`/`DSV`/`Sampler`, `CreateComputePipelineState`, `EndQuery`/`ResolveQueryData`, `ExecuteIndirect`).
+
+Entry #39 eliminates every one of those translation gaps inside `al-shader`, `al-rhi`, `al-hle`, and `al-runtime` without touching `LayerBench.exe` or bypassing Vulkan — taking full-HLE compatibility from `73/86` straight to **`86/86` (`8/8` suites PASS)** on live RTX 4060 Ti hardware.
+
+### 39.1 Complete SM4.0/5.0/5.1 DXBC -> SPIR-V 1.5 Compiler (`crates/al-shader/src/sm5_spirv.rs`)
+
+- **Bit-Exact 32-Bit Register Shadow Architecture:** Every DXBC temporary (`r#`), input (`v#`), output (`o#`), indexable temporary (`x#`), and thread-group shared memory (`g#`) array uses uniform `4`-component `u32` vectors (`v4u32`), bitcasting (`OpBitcast`) between `f32`, `i32`, and `u32` as demanded by each SM5 instruction so floating-point negative-zero preservation (`-0.0 = 0x80000000`), bitfield packing (`ubfe`, `ibfe`, `bfi`, `bfrev`, `countbits`, `firstbit_hi`, `firstbit_lo`), and IEEE `frexp`/`ldexp` behave identically on the GPU.
+- **Full Opcode & Control-Flow Coverage:** Lowered all `61` real `FXC` instructions encountered across vertex, pixel, and compute stages (`0x000..0x093`, including `discard` -> `OpKill` before structured returns, `sincos`, `rcp`, `frc`, `round_ne`/`ni`/`pi`/`z`, `ushr`, `xor`, `not`, `ftou`, `umin`/`umax`/`imin`/`imax`/`imad`, `sample_l`, `sample_c`, `sample_c_lz`, `sample_b`, `ld_structured`/`store_structured` with byte-offset addressing, and `sync` -> `OpControlBarrier` workgroup + TGSM memory barrier), structured `if`/`else`/`endif` and `loop`/`endloop`/`breakc`, plus SM5 compute registers (`vThreadID`, `vThreadGroupID`, `vThreadIDInGroup`, `vThreadIDInGroupFlattened`).
+- **Collision-Free Descriptor Layout & `ALSC v2` Persistence:** Assigns deterministic Set `0` Vulkan bindings (`b# -> 0..15`, `t# -> 16..47`, `s# -> 48..63`, `u# -> 64..79`) and stores full `bindings` + `ISGN`/`OSGN` signature metadata inside `CompiledDxbcShader` on both cold compiles and warm `ALSC v2` disk cache hits (`20/20` real `FXC` containers compiled with `0` errors; `51/51` `al-shader` unit tests PASS).
+
+### 39.2 Persistent Multi-Pass Vulkan 1.4 Executor (`crates/al-rhi/src/d3d12_vk_exec.rs`)
+
+- **Live Resource & Image Layout State Machine:** Replaces single-shot scene submission with persistent `GpuBufferRes` and `GpuImageRes` lifetimes keyed by D3D12 resource ID across `CreateCommittedResource`, `CreatePlacedResource`, multiple `ExecuteCommandLists` submissions, and deterministic COM `Release()` teardown. Each `GpuImageRes` tracks its live `current_layout` and cached per-mip `VkImageView` handles so `VK_IMAGE_LAYOUT_UNDEFINED` / `TRANSFER_DST` / `COLOR_ATTACHMENT` / `DEPTH_STENCIL_ATTACHMENT` / `SHADER_READ_ONLY` / `TRANSFER_SRC` transitions always match actual Vulkan state with `0` barrier validation errors.
+- **Format, Viewport & Multi-Pass Fidelity:** Supports `RGBA16F` HDR targets, `R32_FLOAT` / `R32_UINT`, `RGBA8_UNORM` / `SRGB`, `BGRA8_UNORM`, and `D32_SFLOAT` depth targets re-bound as sampled shadow maps (`VK_IMAGE_ASPECT_DEPTH_BIT`), multi-mip `vkCmdCopyBufferToImage` / `vkCmdCopyImageToBuffer` with `bufferRowLength = row_pitch / bpp`, negative-height Vulkan viewport flipping with swapped front-face winding, full rasterizer/depth-stencil/blend states, compute `vkCmdDispatch`, and `vkCmdDrawIndexedIndirect` (`111+5+1` `al-rhi` tests PASS).
+
+### 39.3 Root Signatures, Descriptor VTables & Multi-Batch Sync (`crates/al-hle/src/d3d12_com.rs`)
+
+- **Win64 `ALRS` v2 Binary Root Signature Codec (`external_exec.rs` + `d3d12_com.rs`):** Parses `D3D12_ROOT_SIGNATURE_DESC` (`1_0` and `1_1` versioned descriptors, descriptor tables with `APPEND` offsets, 32-bit root constants, inline CBV/SRV/UAV views, and `52`-byte static samplers) directly in guest memory and serializes a compact binary `ALRS` v2 blob decoded by `ID3D12Device::CreateRootSignature`.
+- **Expanded COM Surface & Dual Path Routing:** Implemented `CreateComputePipelineState` (`11`), `CreateConstantBufferView` (`17`), `CreateShaderResourceView` (`18`), `CreateUnorderedAccessView` (`19`), mip-aware `CreateRenderTargetView` (`20`) / `CreateDepthStencilView` (`21`), `CreateSampler` (`22`), `CopyDescriptors` (`23`), `CopyDescriptorsSimple` (`24`), and `ID3D12GraphicsCommandList` slots `ClearState` (`11`), `SetDescriptorHeaps` (`28`), `SetComputeRootSignature` (`29`), `Set*RootDescriptorTable` (`31..32`), `Set*Root32BitConstant(s)` (`33..36`), `Set*RootCBV/SRV/UAV` (`37..42`), `OMSetRenderTargets` DSV (`46`), `ClearDepthStencilView` (`47`), subresource-aware `CopyTextureRegion` (`16`), `EndQuery`/`ResolveQueryData` (`53..54`), and `ExecuteIndirect` (`59`). Automatically routes multi-pass D3D12 workloads through `D3d12VkExecutor` with live `UPLOAD`->GPU and GPU->`READBACK` synchronization while keeping existing `SSIM = 1.000000` oracle self-tests intact (`87+2+1` `al-hle` and `10+3+1+2+1` `al-runtime` tests PASS).
+
+### 39.4 Live RTX 4060 Ti Full-HLE Proof (`8/8` Suites, `86/86` Checks PASS, `host_dx_passthrough = false`)
+
+<svg viewBox="0 0 820 190" xmlns="http://www.w3.org/2000/svg" width="100%" style="max-width:820px;margin:10px 0;">
+  <rect x="0" y="0" width="820" height="190" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="410" y="22" text-anchor="middle" font-family="sans-serif" font-size="12.5" font-weight="bold" fill="#0f172a">Entry #39 — Stage 9 (M8): Full-HLE External PE64 Execution on RTX 4060 Ti (86/86 Checks PASS)</text>
+
+  <rect x="16" y="38" width="188" height="86" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+  <text x="110" y="57" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="bold" fill="#1e3a8a">1. LayerBench.exe (PE64)</text>
+  <text x="110" y="75" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">1,558,668 B · 9 W^X sec</text>
+  <text x="110" y="90" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">200/200 sym (0 unres)</text>
+  <text x="110" y="105" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">host_dx_passthrough=false</text>
+
+  <path d="M 204 81 L 222 81" stroke="#475569" stroke-width="1.8" fill="none"/>
+  <polygon points="222,76 232,81 222,86" fill="#475569"/>
+
+  <rect x="232" y="38" width="188" height="86" rx="6" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.5"/>
+  <text x="326" y="57" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="bold" fill="#14532d">2. SM5 DXBC -&gt; SPIR-V</text>
+  <text x="326" y="75" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">61 FXC ops + TGSM sync</text>
+  <text x="326" y="90" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">Set 0 b#/t#/s#/u# exact</text>
+  <text x="326" y="105" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">101 ALSC v2 warm hits</text>
+
+  <path d="M 420 81 L 438 81" stroke="#475569" stroke-width="1.8" fill="none"/>
+  <polygon points="438,76 448,81 438,86" fill="#475569"/>
+
+  <rect x="448" y="38" width="188" height="86" rx="6" fill="#fffbeb" stroke="#d97706" stroke-width="1.5"/>
+  <text x="542" y="57" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="bold" fill="#78350f">3. D3D12 -&gt; Vulkan 1.4</text>
+  <text x="542" y="75" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">ALRS v2 + CBV/SRV/UAV/DSV</text>
+  <text x="542" y="90" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">Persistent VkImageLayout</text>
+  <text x="542" y="105" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">76 CmdLists · 0 HLE errs</text>
+
+  <path d="M 636 81 L 654 81" stroke="#475569" stroke-width="1.8" fill="none"/>
+  <polygon points="654,76 664,81 654,86" fill="#475569"/>
+
+  <rect x="664" y="38" width="140" height="86" rx="6" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"/>
+  <text x="734" y="57" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="bold" fill="#4c1d95">4. Live Verdict</text>
+  <text x="734" y="75" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">8/8 Suites PASS</text>
+  <text x="734" y="90" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">86/86 Checks PASS</text>
+  <text x="734" y="105" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">720p SSIM 0.9996</text>
+
+  <rect x="16" y="138" width="788" height="36" rx="5" fill="#e2e8f0" stroke="#94a3b8" stroke-width="1"/>
+  <text x="410" y="160" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="bold" fill="#0f172a">Verified Live Hardware Result (RTX 4060 Ti): exit_code = 0 · 86/86 Full-HLE Checks · 4K = 349.1 FPS (SSIM 0.9819) · rows_lost = 0</text>
+</svg>
+
+| Verification Gate | Verified Entry #39 Result (`progress/traces/m8-external-pe64-exec-hardware.json`) |
+| :--- | :--- |
+| **External PE64 Full-HLE Execution** | `al-run --exec LayerBench.exe` (`host_dx_passthrough = false`): **`exit_code = 0`**, ASLR base `0x0000021c8e810000`, `1,022` relocs, `2` `.tls` callbacks, `1,389` `.pdata` functions, `0` `W^X` violations, `0` unresolved imports (`41` HLE + `159` host), **`1,273` HLE calls** (`0` stubbed, `0` unhandled, **`error_count = 0`**, `fault_count = 0`) + `1,415,979` host calls, `rows_lost = 0`, `wall = 6,976.25 ms` |
+| **Suites `01`–`08` Conformance** | **`8/8` Suites / `86/86` Checks PASS** (`5,596.41 ms`): `01_pe64_loader_tls` (`10/10`), `02_cpu_threads_sync` (`10/10`), `03_exceptions_veh_guard` (`9/9`), `04_vfs_async_streaming` (`10/10`), `05_d3d12_dxgi_com` (`12/12`), **`06_3d_scene_rendering_shaders` (`15/15`)**, `07_audio_spatial_48k` (`9/9`), `08_input_window_pacing` (`11/11`) |
+| **Live 3D Scene, Compute & 4K Matrix** | `pbr_scene_1280x720` **`SSIM = 0.9996`** (`SHA-256 = d5d1401c25fc1b39ee24d4539bdf7e4fbe52e3ba5351962782e595aff15830fc`, visually verified in [`m8_external_layerbench_rtx4060ti.png`](../progress/renders/m8_external_layerbench_rtx4060ti.png)), bit-exact GPU math (`-0.0=0x80000000`, `bfe/bfi`, `frexp/ldexp`), `Wave32`/`Wave64` ballot parity, `5`-mip chain, `1024x1024` `D32` shadow map, `EASU+RCAS`, `SSAO+SSR+VolFog+TAA+Bloom`, `720p..4K` matrix (**`4K = 349.1 FPS`**, `1% Low 342.8` / `SSIM = 0.9819`), `101` warm `ALSC v2` hits |
+| **Full Workspace Suite & Policy** | `cargo +1.98.1-x86_64-pc-windows-gnu fmt --all -- --check`, `clippy --workspace --all-targets -- -D warnings` (`0` warnings), **`324` workspace tests** (`al-core 9`, `al-loader 18`, `al-shader 51`, `al-rhi 111+5+1`, `al-hle 87+2+1`, `al-bench 12+3`, `al-runtime 10+3+1+2+1`, `xtask 7`), `0` external crates, `xtask policy` &amp; `devlog-check` **PASS** |
+
+---
+
 ## Specifications, Citations & Credits
 
 ### Technical Specifications & Legal References
@@ -2661,7 +2740,7 @@ Self-assembled synthetic test binaries inside our own test harness prove individ
 - **[7] Microsoft Corporation.** *Microsoft GDK & Win32 Public Developer Documentation* — Xbox Graphics Texture Layout (`XG` / `XGCreateTextureComputer`), Audio Hardware Acceleration (`AcpHal` / `xapu` / `chad`), `XAudio2`, `XInput` (`XInputGetState`, `XInputSetState`, `XInputGetCapabilities`), `GameInput`, and console media lifecycle interfaces.
 - **[8] Advanced Micro Devices (AMD).** *AMD FidelityFX SDK Open-Source Loader Contract* — `ffxCreateContext`, `ffxDestroyContext`, `ffxQuery`, `ffxDispatch`, quality modes, and Halton jitter guidance. `gpuopen.com/manuals/fidelityfx_sdk/`
 - **[9] European Union & French Republic.** *EU Directive 2009/24/EC (Article 6 — Software Interoperability)*; *French Law No. 2004-575 (LCEN Art. 6-III-2)*; and *General Data Protection Regulation (GDPR)*.
-- **[10] AnotherLayer Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #29, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, `progress/devlog/2026-12-16.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, `m6-async-endurance-hardware.json`, `m6-async-shader-pool-hardware.json`, `m6-hdr-drs-hardware.json`, `m6-wave-ballot-hardware.json`, `m6-csm-indirect-hardware.json`, `m6-gpu-cull-hiz-hardware.json`, `m6-tiled-ssao-hardware.json`, `m6-skinning-particles-hardware.json`, `m6-taa-ibl-hardware.json`, `m7-volumetric-ssr-hardware.json`, `m7-rt-hybrid-hardware.json`, `m7-meshlet-lod-hardware.json`, `m7-full-stack-hardware.json`, `m8-upscaler-hardware.json`, `m8-swapchain-present-hardware.json`, `m8-pe64-boot-hardware.json`, and `m8-d3d12-com-hardware.json`, `m8-full-com-dxbc-hardware.json`, and `m5-soak-nero-rtx3070.json` through Entry #37).
+- **[10] AnotherLayer Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #29, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, `progress/devlog/2026-12-16.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, `m6-async-endurance-hardware.json`, `m6-async-shader-pool-hardware.json`, `m6-hdr-drs-hardware.json`, `m6-wave-ballot-hardware.json`, `m6-csm-indirect-hardware.json`, `m6-gpu-cull-hiz-hardware.json`, `m6-tiled-ssao-hardware.json`, `m6-skinning-particles-hardware.json`, `m6-taa-ibl-hardware.json`, `m7-volumetric-ssr-hardware.json`, `m7-rt-hybrid-hardware.json`, `m7-meshlet-lod-hardware.json`, `m7-full-stack-hardware.json`, `m8-upscaler-hardware.json`, `m8-swapchain-present-hardware.json`, `m8-pe64-boot-hardware.json`, and `m8-d3d12-com-hardware.json`, `m8-full-com-dxbc-hardware.json`, `m8-external-pe64-exec-hardware.json`, and `m5-soak-nero-rtx3070.json` through Entry #39).
 
 ### Credits & Acknowledgments
 

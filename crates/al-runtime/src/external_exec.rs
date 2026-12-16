@@ -2412,7 +2412,7 @@ mod win64_exec {
     }
 
     unsafe extern "win64" fn hle_d3d12_serialize_root_signature(
-        _p_desc: *const c_void,
+        p_desc: *const c_void,
         version: u32,
         pp_blob: *mut *mut c_void,
         pp_error_blob: *mut *mut c_void,
@@ -2426,17 +2426,32 @@ mod win64_exec {
         let Some(env) = ExternalExecEnv::get_env() else {
             return al_hle::d3d12_com::E_FAIL;
         };
-        let ptr = env.d3d12_com.serialize_root_signature_blob(version);
+        let ptr = env
+            .d3d12_com
+            .serialize_root_signature_from_desc(p_desc, version);
         *pp_blob = ptr.cast::<c_void>();
         0
     }
 
     unsafe extern "win64" fn hle_d3d12_serialize_versioned_root_signature(
-        _p_desc: *const c_void,
+        p_desc: *const c_void,
         pp_blob: *mut *mut c_void,
         pp_error_blob: *mut *mut c_void,
     ) -> i32 {
-        hle_d3d12_serialize_root_signature(_p_desc, 1, pp_blob, pp_error_blob)
+        if pp_blob.is_null() {
+            return al_hle::d3d12_com::E_POINTER;
+        }
+        if !pp_error_blob.is_null() {
+            *pp_error_blob = ptr::null_mut();
+        }
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return al_hle::d3d12_com::E_FAIL;
+        };
+        let ptr = env
+            .d3d12_com
+            .serialize_versioned_root_signature_from_desc(p_desc);
+        *pp_blob = ptr.cast::<c_void>();
+        0
     }
 
     unsafe extern "win64" fn hle_xaudio2_create(

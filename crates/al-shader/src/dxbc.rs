@@ -11,13 +11,11 @@
 use crate::cache::{
     CachedShaderArtifact, LocalShaderCache, ShaderCacheBytesKeyInput, DEFAULT_COMPILER_VERSION,
 };
-use crate::ir::{
-    BindingDesc, BindingKind, BlockId, IrType, ShaderModule, ShaderStage, StageTag, ValueId,
-};
-use crate::passes::{structurize_cfg, WaveTarget};
-use crate::spirv::{emit_spirv, validate_spirv, SpirvCompileResult};
-use al_core::{AlError, FlightRecorder, SubsystemDomain, TelemetryValue};
-use std::collections::BTreeMap;
+use crate::ir::ShaderStage;
+use crate::passes::WaveTarget;
+use crate::sm5_spirv::{extract_dxbc_spirv_bindings, extract_dxbc_workgroup_size};
+use crate::spirv::{validate_spirv, SpirvCompileResult};
+use al_core::{AlError, FlightRecorder};
 
 /// FourCC container magic (`"DXBC"` = `0x4342_5844` LE).
 pub const DXBC_MAGIC: [u8; 4] = *b"DXBC";
@@ -33,18 +31,67 @@ const MAX_SM5_INSTRUCTIONS: usize = 65_536;
 
 // SM4/SM5 (`d3d10TokenizedProgramFormat` / `d3d11TokenizedProgramFormat`) opcode numbers.
 const SM5_OP_ADD: u16 = 0x00;
+const SM5_OP_AND: u16 = 0x01;
+const SM5_OP_BREAK: u16 = 0x02;
+const SM5_OP_BREAKC: u16 = 0x03;
+const SM5_OP_DISCARD: u16 = 0x0D;
+const SM5_OP_DIV: u16 = 0x0E;
 const SM5_OP_DP2: u16 = 0x0F;
 const SM5_OP_DP3: u16 = 0x10;
 const SM5_OP_DP4: u16 = 0x11;
+const SM5_OP_ELSE: u16 = 0x12;
+const SM5_OP_EQ: u16 = 0x14;
+const SM5_OP_ENDIF: u16 = 0x15;
+const SM5_OP_ENDLOOP: u16 = 0x16;
+const SM5_OP_EXP: u16 = 0x19;
+const SM5_OP_FRC: u16 = 0x1A;
+const SM5_OP_FTOI: u16 = 0x1B;
+const SM5_OP_FTOU: u16 = 0x1C;
+const SM5_OP_GE: u16 = 0x1D;
+const SM5_OP_IADD: u16 = 0x1E;
+const SM5_OP_IF: u16 = 0x1F;
+const SM5_OP_IEQ: u16 = 0x20;
+const SM5_OP_IGE: u16 = 0x21;
+const SM5_OP_ILT: u16 = 0x22;
+const SM5_OP_IMAD: u16 = 0x23;
+const SM5_OP_IMAX: u16 = 0x24;
+const SM5_OP_IMIN: u16 = 0x25;
+const SM5_OP_INE: u16 = 0x27;
+const SM5_OP_ISHR: u16 = 0x2A;
+const SM5_OP_ITOF: u16 = 0x2B;
+const SM5_OP_LOG: u16 = 0x2F;
+const SM5_OP_LOOP: u16 = 0x30;
+const SM5_OP_LT: u16 = 0x31;
 const SM5_OP_MAD: u16 = 0x32;
-const SM5_OP_MAX: u16 = 0x34;
 const SM5_OP_MIN: u16 = 0x33;
+const SM5_OP_MAX: u16 = 0x34;
 const SM5_OP_MOV: u16 = 0x36;
+const SM5_OP_MOVC: u16 = 0x37;
 const SM5_OP_MUL: u16 = 0x38;
+const SM5_OP_NE: u16 = 0x39;
+const SM5_OP_NOT: u16 = 0x3B;
+const SM5_OP_OR: u16 = 0x3C;
 const SM5_OP_RET: u16 = 0x3E;
+const SM5_OP_ROUND_NE: u16 = 0x40;
+const SM5_OP_ROUND_NI: u16 = 0x41;
+const SM5_OP_ROUND_PI: u16 = 0x42;
+const SM5_OP_ROUND_Z: u16 = 0x43;
 const SM5_OP_RSQ: u16 = 0x44;
 const SM5_OP_SAMPLE: u16 = 0x45;
+const SM5_OP_SAMPLE_C: u16 = 0x46;
+const SM5_OP_SAMPLE_C_LZ: u16 = 0x47;
+const SM5_OP_SAMPLE_L: u16 = 0x48;
+const SM5_OP_SAMPLE_B: u16 = 0x4A;
+const SM5_OP_SQRT: u16 = 0x4B;
+const SM5_OP_SINCOS: u16 = 0x4D;
+const SM5_OP_UDIV: u16 = 0x4E;
+const SM5_OP_ULT: u16 = 0x4F;
+const SM5_OP_UGE: u16 = 0x50;
+const SM5_OP_UMAX: u16 = 0x53;
+const SM5_OP_UMIN: u16 = 0x54;
+const SM5_OP_USHR: u16 = 0x55;
 const SM5_OP_UTOF: u16 = 0x56;
+const SM5_OP_XOR: u16 = 0x57;
 const SM5_OP_DCL_RESOURCE: u16 = 0x58;
 const SM5_OP_DCL_CONSTANT_BUFFER: u16 = 0x59;
 const SM5_OP_DCL_SAMPLER: u16 = 0x5A;
@@ -59,13 +106,23 @@ const SM5_OP_DCL_OUTPUT_SGV: u16 = 0x66;
 const SM5_OP_DCL_OUTPUT_SIV: u16 = 0x67;
 const SM5_OP_DCL_TEMPS: u16 = 0x68;
 const SM5_OP_DCL_GLOBAL_FLAGS: u16 = 0x6A;
+const SM5_OP_RCP: u16 = 0x81;
+const SM5_OP_COUNTBITS: u16 = 0x86;
+const SM5_OP_FIRSTBIT_HI: u16 = 0x87;
+const SM5_OP_FIRSTBIT_LO: u16 = 0x88;
+const SM5_OP_UBFE: u16 = 0x8A;
+const SM5_OP_IBFE: u16 = 0x8B;
+const SM5_OP_BFI: u16 = 0x8C;
+const SM5_OP_BFREV: u16 = 0x8D;
 const SM5_OP_DCL_THREAD_GROUP: u16 = 0x9B;
 const SM5_OP_DCL_UAV_STRUCTURED: u16 = 0x9E;
+const SM5_OP_DCL_TGSM_STRUCTURED: u16 = 0xA0;
 const SM5_OP_DCL_RESOURCE_STRUCTURED: u16 = 0xA2;
 const SM5_OP_LD_STRUCTURED: u16 = 0xA7;
 const SM5_OP_STORE_STRUCTURED: u16 = 0xA8;
+const SM5_OP_SYNC: u16 = 0xBE;
 
-// SM4/SM5 operand register file types (`D3D10_SB_OPERAND_TYPE`).
+// SM4/SM5 operand register file types (`D3D10_SB_OPERAND_TYPE` / `D3D11_SB_OPERAND_TYPE`).
 const REG_TEMP: u8 = 0;
 const REG_INPUT: u8 = 1;
 const REG_OUTPUT: u8 = 2;
@@ -73,8 +130,14 @@ const REG_IMMEDIATE32: u8 = 4;
 const REG_SAMPLER: u8 = 6;
 const REG_RESOURCE: u8 = 7;
 const REG_CONSTANT_BUFFER: u8 = 8;
+const REG_OUTPUT_DEPTH: u8 = 12;
+const REG_NULL: u8 = 13;
 const REG_UNORDERED_ACCESS_VIEW: u8 = 30;
+const REG_TGSM: u8 = 31;
 const REG_THREAD_ID: u8 = 32;
+const REG_THREAD_GROUP_ID: u8 = 33;
+const REG_THREAD_ID_IN_GROUP: u8 = 34;
+const REG_THREAD_ID_IN_GROUP_FLATTENED: u8 = 36;
 
 /// DXBC shader program stage encoded in `SHEX`/`SHDR`/`DXIL` version headers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,8 +262,14 @@ pub enum Sm5RegType {
     Sampler,
     Resource,
     ConstantBuffer,
+    OutputDepth,
+    Null,
     UnorderedAccessView,
+    ThreadGroupSharedMemory,
     ThreadId,
+    ThreadGroupId,
+    ThreadIdInGroup,
+    ThreadIdInGroupFlattened,
     Other(u8),
 }
 
@@ -214,8 +283,14 @@ impl Sm5RegType {
             REG_SAMPLER => Self::Sampler,
             REG_RESOURCE => Self::Resource,
             REG_CONSTANT_BUFFER => Self::ConstantBuffer,
+            REG_OUTPUT_DEPTH => Self::OutputDepth,
+            REG_NULL => Self::Null,
             REG_UNORDERED_ACCESS_VIEW => Self::UnorderedAccessView,
+            REG_TGSM => Self::ThreadGroupSharedMemory,
             REG_THREAD_ID => Self::ThreadId,
+            REG_THREAD_GROUP_ID => Self::ThreadGroupId,
+            REG_THREAD_ID_IN_GROUP => Self::ThreadIdInGroup,
+            REG_THREAD_ID_IN_GROUP_FLATTENED => Self::ThreadIdInGroupFlattened,
             other => Self::Other(other),
         }
     }
@@ -242,6 +317,7 @@ pub enum Sm5Opcode {
     DclResource,
     DclResourceStructured,
     DclUavStructured,
+    DclTgsmStructured,
     DclSampler,
     DclInput,
     DclInputSgv,
@@ -254,22 +330,99 @@ pub enum Sm5Opcode {
     DclOutputSiv,
     DclTemps,
     DclThreadGroup,
+    Break,
+    Breakc,
+    Discard,
+    Else,
+    Endif,
+    Endloop,
+    If,
+    Loop,
+    Sync,
     Mov,
+    Movc,
     Add,
     Mul,
     Mad,
+    Div,
     Dp2,
     Dp3,
     Dp4,
     Min,
     Max,
+    Exp,
+    Log,
+    Sqrt,
     Rsq,
+    Rcp,
+    Frc,
+    Sincos,
+    RoundNe,
+    RoundNi,
+    RoundPi,
+    RoundZ,
+    Eq,
+    Ne,
+    Ge,
+    Lt,
+    Ftoi,
+    Ftou,
+    Itof,
+    Utof,
+    Iadd,
+    Imad,
+    Imin,
+    Imax,
+    Ieq,
+    Ine,
+    Ige,
+    Ilt,
+    Ishr,
+    Ushr,
+    Umin,
+    Umax,
+    Udiv,
+    Ult,
+    Uge,
+    And,
+    Or,
+    Xor,
+    Not,
+    Countbits,
+    Bfrev,
+    FirstbitHi,
+    FirstbitLo,
+    Ubfe,
+    Ibfe,
+    Bfi,
     Sample,
+    SampleC,
+    SampleCLz,
+    SampleL,
+    SampleB,
     LdStructured,
     StoreStructured,
-    Utof,
     Ret,
     Unknown(u16),
+}
+
+/// Kind of descriptor binding required in Set 0 of the lowered SPIR-V module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DxbcBindingKind {
+    ConstantBuffer,
+    TextureSrv,
+    StructuredSrv,
+    Sampler,
+    StructuredUav,
+}
+
+/// Single Set 0 SPIR-V binding entry extracted from a DXBC shader.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DxbcSpirvBinding {
+    pub kind: DxbcBindingKind,
+    pub register: u32,
+    pub spirv_binding: u32,
+    pub vec4_count_or_stride: u32,
 }
 
 /// Single decoded SM4/SM5 instruction.
@@ -301,6 +454,10 @@ pub struct CompiledDxbcShader {
     pub decoded_instruction_count: usize,
     pub lowered_ir_ops: usize,
     pub has_dxil: bool,
+    pub bindings: Vec<DxbcSpirvBinding>,
+    pub workgroup_size: [u32; 3],
+    pub input_signature: Vec<DxbcSignatureElement>,
+    pub output_signature: Vec<DxbcSignatureElement>,
     pub spirv: SpirvCompileResult,
 }
 
@@ -700,18 +857,67 @@ fn parse_dxil_chunk(payload: &[u8]) -> Result<DxilHeaderInfo, AlError> {
 fn decode_opcode(raw: u16) -> Sm5Opcode {
     match raw {
         SM5_OP_ADD => Sm5Opcode::Add,
+        SM5_OP_AND => Sm5Opcode::And,
+        SM5_OP_BREAK => Sm5Opcode::Break,
+        SM5_OP_BREAKC => Sm5Opcode::Breakc,
+        SM5_OP_DISCARD => Sm5Opcode::Discard,
+        SM5_OP_DIV => Sm5Opcode::Div,
         SM5_OP_DP2 => Sm5Opcode::Dp2,
         SM5_OP_DP3 => Sm5Opcode::Dp3,
         SM5_OP_DP4 => Sm5Opcode::Dp4,
+        SM5_OP_ELSE => Sm5Opcode::Else,
+        SM5_OP_EQ => Sm5Opcode::Eq,
+        SM5_OP_ENDIF => Sm5Opcode::Endif,
+        SM5_OP_ENDLOOP => Sm5Opcode::Endloop,
+        SM5_OP_EXP => Sm5Opcode::Exp,
+        SM5_OP_FRC => Sm5Opcode::Frc,
+        SM5_OP_FTOI => Sm5Opcode::Ftoi,
+        SM5_OP_FTOU => Sm5Opcode::Ftou,
+        SM5_OP_GE => Sm5Opcode::Ge,
+        SM5_OP_IADD => Sm5Opcode::Iadd,
+        SM5_OP_IF => Sm5Opcode::If,
+        SM5_OP_IEQ => Sm5Opcode::Ieq,
+        SM5_OP_IGE => Sm5Opcode::Ige,
+        SM5_OP_ILT => Sm5Opcode::Ilt,
+        SM5_OP_IMAD => Sm5Opcode::Imad,
+        SM5_OP_IMAX => Sm5Opcode::Imax,
+        SM5_OP_IMIN => Sm5Opcode::Imin,
+        SM5_OP_INE => Sm5Opcode::Ine,
+        SM5_OP_ISHR => Sm5Opcode::Ishr,
+        SM5_OP_ITOF => Sm5Opcode::Itof,
+        SM5_OP_LOG => Sm5Opcode::Log,
+        SM5_OP_LOOP => Sm5Opcode::Loop,
+        SM5_OP_LT => Sm5Opcode::Lt,
         SM5_OP_MAD => Sm5Opcode::Mad,
         SM5_OP_MIN => Sm5Opcode::Min,
         SM5_OP_MAX => Sm5Opcode::Max,
         SM5_OP_MOV => Sm5Opcode::Mov,
+        SM5_OP_MOVC => Sm5Opcode::Movc,
         SM5_OP_MUL => Sm5Opcode::Mul,
+        SM5_OP_NE => Sm5Opcode::Ne,
+        SM5_OP_NOT => Sm5Opcode::Not,
+        SM5_OP_OR => Sm5Opcode::Or,
         SM5_OP_RET => Sm5Opcode::Ret,
+        SM5_OP_ROUND_NE => Sm5Opcode::RoundNe,
+        SM5_OP_ROUND_NI => Sm5Opcode::RoundNi,
+        SM5_OP_ROUND_PI => Sm5Opcode::RoundPi,
+        SM5_OP_ROUND_Z => Sm5Opcode::RoundZ,
         SM5_OP_RSQ => Sm5Opcode::Rsq,
         SM5_OP_SAMPLE => Sm5Opcode::Sample,
+        SM5_OP_SAMPLE_C => Sm5Opcode::SampleC,
+        SM5_OP_SAMPLE_C_LZ => Sm5Opcode::SampleCLz,
+        SM5_OP_SAMPLE_L => Sm5Opcode::SampleL,
+        SM5_OP_SAMPLE_B => Sm5Opcode::SampleB,
+        SM5_OP_SQRT => Sm5Opcode::Sqrt,
+        SM5_OP_SINCOS => Sm5Opcode::Sincos,
+        SM5_OP_UDIV => Sm5Opcode::Udiv,
+        SM5_OP_ULT => Sm5Opcode::Ult,
+        SM5_OP_UGE => Sm5Opcode::Uge,
+        SM5_OP_UMAX => Sm5Opcode::Umax,
+        SM5_OP_UMIN => Sm5Opcode::Umin,
+        SM5_OP_USHR => Sm5Opcode::Ushr,
         SM5_OP_UTOF => Sm5Opcode::Utof,
+        SM5_OP_XOR => Sm5Opcode::Xor,
         SM5_OP_DCL_RESOURCE => Sm5Opcode::DclResource,
         SM5_OP_DCL_CONSTANT_BUFFER => Sm5Opcode::DclConstantBuffer,
         SM5_OP_DCL_SAMPLER => Sm5Opcode::DclSampler,
@@ -726,11 +932,21 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_DCL_OUTPUT_SIV => Sm5Opcode::DclOutputSiv,
         SM5_OP_DCL_TEMPS => Sm5Opcode::DclTemps,
         SM5_OP_DCL_GLOBAL_FLAGS => Sm5Opcode::DclGlobalFlags,
+        SM5_OP_RCP => Sm5Opcode::Rcp,
+        SM5_OP_COUNTBITS => Sm5Opcode::Countbits,
+        SM5_OP_FIRSTBIT_HI => Sm5Opcode::FirstbitHi,
+        SM5_OP_FIRSTBIT_LO => Sm5Opcode::FirstbitLo,
+        SM5_OP_UBFE => Sm5Opcode::Ubfe,
+        SM5_OP_IBFE => Sm5Opcode::Ibfe,
+        SM5_OP_BFI => Sm5Opcode::Bfi,
+        SM5_OP_BFREV => Sm5Opcode::Bfrev,
         SM5_OP_DCL_THREAD_GROUP => Sm5Opcode::DclThreadGroup,
         SM5_OP_DCL_UAV_STRUCTURED => Sm5Opcode::DclUavStructured,
+        SM5_OP_DCL_TGSM_STRUCTURED => Sm5Opcode::DclTgsmStructured,
         SM5_OP_DCL_RESOURCE_STRUCTURED => Sm5Opcode::DclResourceStructured,
         SM5_OP_LD_STRUCTURED => Sm5Opcode::LdStructured,
         SM5_OP_STORE_STRUCTURED => Sm5Opcode::StoreStructured,
+        SM5_OP_SYNC => Sm5Opcode::Sync,
         other => Sm5Opcode::Unknown(other),
     }
 }
@@ -929,7 +1145,14 @@ pub fn parse_sm5_program(payload: &[u8]) -> Result<Sm5Program, AlError> {
         let mut operands = Vec::new();
         let mut scalar_args = Vec::new();
         match opcode {
-            Sm5Opcode::DclGlobalFlags | Sm5Opcode::Ret => {}
+            Sm5Opcode::DclGlobalFlags
+            | Sm5Opcode::Ret
+            | Sm5Opcode::Break
+            | Sm5Opcode::Else
+            | Sm5Opcode::Endif
+            | Sm5Opcode::Endloop
+            | Sm5Opcode::Loop
+            | Sm5Opcode::Sync => {}
             Sm5Opcode::DclTemps | Sm5Opcode::DclThreadGroup => {
                 while cursor < inst_end {
                     scalar_args.push(words[cursor]);
@@ -950,7 +1173,9 @@ pub fn parse_sm5_program(payload: &[u8]) -> Result<Sm5Program, AlError> {
                     cursor += 1;
                 }
             }
-            Sm5Opcode::DclResourceStructured | Sm5Opcode::DclUavStructured => {
+            Sm5Opcode::DclResourceStructured
+            | Sm5Opcode::DclUavStructured
+            | Sm5Opcode::DclTgsmStructured => {
                 if cursor < inst_end {
                     operands.push(parse_operand(&words[..inst_end], &mut cursor)?);
                 }
@@ -1012,772 +1237,23 @@ pub fn lower_dxbc_to_spirv(
     wave_target: WaveTarget,
     recorder: Option<&FlightRecorder>,
 ) -> Result<CompiledDxbcShader, AlError> {
-    let prog = container.sm5_program.as_ref().ok_or_else(|| {
-        if container.dxil_info.is_some() {
-            AlError::new(
-                al_core::ErrorKind::Unsupported,
-                "shader::dxbc",
-                "DXIL bitcode lowering requires SM5 SHEX/SHDR fallback or DXIL IR decoder",
-            )
-        } else {
-            AlError::parse("shader::dxbc", "DXBC container missing SHEX/SHDR chunk")
-        }
-    })?;
-
-    let stage = prog.stage.to_shader_stage().map_err(|msg| {
-        AlError::new(
-            al_core::ErrorKind::Unsupported,
-            "shader::dxbc",
-            format!("DXBC stage `{msg}` not supported for SPIR-V lowering"),
-        )
-    })?;
-
-    let mut workgroup_size = [1u32, 1, 1];
-    let mut cb_slots: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut srv_textures: BTreeMap<u32, bool> = BTreeMap::new(); // reg -> structured
-    let mut sampler_slots: Vec<u32> = Vec::new();
-    let mut uav_slots: Vec<u32> = Vec::new();
-
-    for insn in &prog.instructions {
-        match insn.opcode {
-            Sm5Opcode::DclThreadGroup if insn.scalar_args.len() >= 3 => {
-                workgroup_size = [
-                    insn.scalar_args[0].max(1),
-                    insn.scalar_args[1].max(1),
-                    insn.scalar_args[2].max(1),
-                ];
-            }
-            Sm5Opcode::DclConstantBuffer => {
-                if let Some(op) = insn.operands.first() {
-                    let slot = op.indices.first().copied().unwrap_or(0);
-                    let vec4s = op.indices.get(1).copied().unwrap_or(1).max(1);
-                    let entry = cb_slots.entry(slot).or_insert(1);
-                    *entry = (*entry).max(vec4s);
-                }
-            }
-            Sm5Opcode::DclResource => {
-                if let Some(op) = insn.operands.first() {
-                    let slot = op.indices.first().copied().unwrap_or(0);
-                    srv_textures.insert(slot, false);
-                }
-            }
-            Sm5Opcode::DclResourceStructured => {
-                if let Some(op) = insn.operands.first() {
-                    let slot = op.indices.first().copied().unwrap_or(0);
-                    srv_textures.insert(slot, true);
-                }
-            }
-            Sm5Opcode::DclUavStructured => {
-                if let Some(op) = insn.operands.first() {
-                    let slot = op.indices.first().copied().unwrap_or(0);
-                    if !uav_slots.contains(&slot) {
-                        uav_slots.push(slot);
-                    }
-                }
-            }
-            Sm5Opcode::DclSampler => {
-                if let Some(op) = insn.operands.first() {
-                    let slot = op.indices.first().copied().unwrap_or(0);
-                    if !sampler_slots.contains(&slot) {
-                        sampler_slots.push(slot);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // Build deterministic descriptor bindings matching `al-rhi`'s graphics/compute layouts:
-    // - Graphics: SampledImage2d at t# (0), Sampler at s# (1), plus UniformBuffers after.
-    // - Compute: UniformBuffer cb0 at binding 0, structured SRVs at 1.., UAVs after.
-    let mut bindings = Vec::new();
-    let mut cb_bindings: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut tex_bindings: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut samp_bindings: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut uav_bindings: BTreeMap<u32, u32> = BTreeMap::new();
-
-    if stage == ShaderStage::Compute {
-        let mut next_b = 0u32;
-        for (&slot, &vec4_count) in &cb_slots {
-            cb_bindings.insert(slot, next_b);
-            bindings.push(BindingDesc {
-                set: 0,
-                binding: next_b,
-                kind: BindingKind::UniformBuffer { vec4_count },
-                name: format!("cb{slot}"),
-            });
-            next_b += 1;
-        }
-        for (&slot, &structured) in &srv_textures {
-            if structured {
-                tex_bindings.insert(slot, next_b);
-                bindings.push(BindingDesc {
-                    set: 0,
-                    binding: next_b,
-                    kind: BindingKind::StorageBufferF32 { readonly: true },
-                    name: format!("t{slot}"),
-                });
-                next_b += 1;
-            }
-        }
-        for &slot in &uav_slots {
-            uav_bindings.insert(slot, next_b);
-            bindings.push(BindingDesc {
-                set: 0,
-                binding: next_b,
-                kind: BindingKind::StorageBufferF32 { readonly: false },
-                name: format!("u{slot}"),
-            });
-            next_b += 1;
-        }
-    } else {
-        let mut next_b = 0u32;
-        for (&slot, &structured) in &srv_textures {
-            if !structured {
-                tex_bindings.insert(slot, next_b);
-                bindings.push(BindingDesc {
-                    set: 0,
-                    binding: next_b,
-                    kind: BindingKind::SampledImage2d,
-                    name: format!("t{slot}"),
-                });
-                next_b += 1;
-            }
-        }
-        for &slot in &sampler_slots {
-            samp_bindings.insert(slot, next_b);
-            bindings.push(BindingDesc {
-                set: 0,
-                binding: next_b,
-                kind: BindingKind::Sampler,
-                name: format!("s{slot}"),
-            });
-            next_b += 1;
-        }
-        for (&slot, &vec4_count) in &cb_slots {
-            cb_bindings.insert(slot, next_b);
-            bindings.push(BindingDesc {
-                set: 0,
-                binding: next_b,
-                kind: BindingKind::UniformBuffer { vec4_count },
-                name: format!("cb{slot}"),
-            });
-            next_b += 1;
-        }
-    }
-
-    let mut module = ShaderModule::new(name, stage, workgroup_size, bindings);
-    let entry = BlockId(0);
-    let zero_f32 = module.push_op(
-        entry,
-        IrType::F32,
-        crate::ir::IrOp::ConstF32(0.0),
-        StageTag::Shared,
-    );
-    let one_f32 = module.push_op(
-        entry,
-        IrType::F32,
-        crate::ir::IrOp::ConstF32(1.0),
-        StageTag::Shared,
-    );
-
-    // Map DXBC input registers -> SPIR-V interface locations using container signatures.
-    let mut input_loc_map: BTreeMap<u32, (u32, IrType)> = BTreeMap::new();
-    let mut next_in_loc = 0u32;
-    if !container.input_signature.is_empty() {
-        for sig in &container.input_signature {
-            if sig.system_value_type != 0 {
-                continue;
-            }
-            let ty = ir_type_for_mask(sig.mask);
-            input_loc_map.insert(sig.register, (next_in_loc, ty));
-            next_in_loc += 1;
-        }
-    }
-
-    // Track output register semantics (e.g. `o0` with `SV_Position` -> BuiltIn Position).
-    let mut pos_output_reg: Option<u32> = None;
-    let mut output_loc_map: BTreeMap<u32, (u32, IrType)> = BTreeMap::new();
-    let mut next_out_loc = 0u32;
-    if !container.output_signature.is_empty() {
-        for sig in &container.output_signature {
-            if sig.system_value_type == 1 && stage == ShaderStage::Vertex {
-                pos_output_reg = Some(sig.register);
-            } else {
-                let ty = ir_type_for_mask(sig.mask);
-                output_loc_map.insert(sig.register, (next_out_loc, ty));
-                next_out_loc += 1;
-            }
-        }
-    }
-
-    // Also inspect declared SM5 inputs/outputs in case a synthetic container omitted signatures.
-    for insn in &prog.instructions {
-        match insn.opcode {
-            Sm5Opcode::DclInput | Sm5Opcode::DclInputPs => {
-                if let Some(op) = insn.operands.first() {
-                    if op.reg_type == Sm5RegType::Input {
-                        let reg = op.indices.first().copied().unwrap_or(0);
-                        if let std::collections::btree_map::Entry::Vacant(e) =
-                            input_loc_map.entry(reg)
-                        {
-                            let ty = ir_type_for_mask(op.write_mask);
-                            e.insert((next_in_loc, ty));
-                            next_in_loc += 1;
-                        }
-                    }
-                }
-            }
-            Sm5Opcode::DclOutputSiv => {
-                if let Some(op) = insn.operands.first() {
-                    let reg = op.indices.first().copied().unwrap_or(0);
-                    let sysval = insn.scalar_args.first().copied().unwrap_or(0);
-                    if sysval == 1 && stage == ShaderStage::Vertex {
-                        pos_output_reg = Some(reg);
-                    }
-                }
-            }
-            Sm5Opcode::DclOutput => {
-                if let Some(op) = insn.operands.first() {
-                    let reg = op.indices.first().copied().unwrap_or(0);
-                    if Some(reg) != pos_output_reg && !output_loc_map.contains_key(&reg) {
-                        let ty = ir_type_for_mask(op.write_mask);
-                        output_loc_map.insert(reg, (next_out_loc, ty));
-                        next_out_loc += 1;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // Per-register scalar ValueIds `[x, y, z, w]`.
-    let mut temps: BTreeMap<u32, [ValueId; 4]> = BTreeMap::new();
-    let mut inputs: BTreeMap<u32, [ValueId; 4]> = BTreeMap::new();
-    let mut outputs: BTreeMap<u32, [ValueId; 4]> = BTreeMap::new();
-    let mut gid_x_cache: Option<ValueId> = None;
-
-    for (&reg, &(loc, ty)) in &input_loc_map {
-        let loaded = module.push_op(
-            entry,
-            ty,
-            crate::ir::IrOp::LoadInput { location: loc },
-            StageTag::Shared,
-        );
-        let comps = unpack_to_4_f32(&mut module, entry, loaded, ty, zero_f32, one_f32);
-        inputs.insert(reg, comps);
-    }
-
-    for insn in &prog.instructions {
-        match insn.opcode {
-            Sm5Opcode::DclGlobalFlags
-            | Sm5Opcode::DclConstantBuffer
-            | Sm5Opcode::DclResource
-            | Sm5Opcode::DclResourceStructured
-            | Sm5Opcode::DclUavStructured
-            | Sm5Opcode::DclSampler
-            | Sm5Opcode::DclInput
-            | Sm5Opcode::DclInputSgv
-            | Sm5Opcode::DclInputSiv
-            | Sm5Opcode::DclInputPs
-            | Sm5Opcode::DclInputPsSgv
-            | Sm5Opcode::DclInputPsSiv
-            | Sm5Opcode::DclOutput
-            | Sm5Opcode::DclOutputSgv
-            | Sm5Opcode::DclOutputSiv
-            | Sm5Opcode::DclTemps
-            | Sm5Opcode::DclThreadGroup => {}
-            Sm5Opcode::Mov => {
-                let (dst, src) = expect_ops_2(insn, "mov")?;
-                let sv = read_src_4(
-                    &mut module,
-                    entry,
-                    src,
-                    &temps,
-                    &inputs,
-                    &cb_bindings,
-                    zero_f32,
-                )?;
-                let out = apply_saturate(&mut module, entry, sv, insn.saturate, zero_f32, one_f32);
-                write_dst_4(&mut temps, &mut outputs, dst, out, zero_f32);
-            }
-            Sm5Opcode::Add => {
-                let (dst, a, b) = expect_ops_3(insn, "add")?;
-                let va = read_src_4(
-                    &mut module,
-                    entry,
-                    a,
-                    &temps,
-                    &inputs,
-                    &cb_bindings,
-                    zero_f32,
-                )?;
-                let vb = read_src_4(
-                    &mut module,
-                    entry,
-                    b,
-                    &temps,
-                    &inputs,
-                    &cb_bindings,
-                    zero_f32,
-                )?;
-                let mut res = [zero_f32; 4];
-                for c in 0..4 {
-                    if (dst.write_mask & (1 << c)) != 0 {
-                        res[c] = module.push_op(
-                            entry,
-                            IrType::F32,
-                            crate::ir::IrOp::AddF32(va[c], vb[c]),
-                            StageTag::Shared,
-                        );
-                    }
-                }
-                let out = apply_saturate(&mut module, entry, res, insn.saturate, zero_f32, one_f32);
-                write_dst_4(&mut temps, &mut outputs, dst, out, zero_f32);
-            }
-            Sm5Opcode::Mul => {
-                let (dst, a, b) = expect_ops_3(insn, "mul")?;
-                let va = read_src_4(
-                    &mut module,
-                    entry,
-                    a,
-                    &temps,
-                    &inputs,
-                    &cb_bindings,
-                    zero_f32,
-                )?;
-                let vb = read_src_4(
-                    &mut module,
-                    entry,
-                    b,
-                    &temps,
-                    &inputs,
-                    &cb_bindings,
-                    zero_f32,
-                )?;
-                let mut res = [zero_f32; 4];
-                for c in 0..4 {
-                    if (dst.write_mask & (1 << c)) != 0 {
-                        res[c] = module.push_op(
-                            entry,
-                            IrType::F32,
-                            crate::ir::IrOp::MulF32(va[c], vb[c]),
-                            StageTag::Shared,
-                        );
-                    }
-                }
-                let out = apply_saturate(&mut module, entry, res, insn.saturate, zero_f32, one_f32);
-                write_dst_4(&mut temps, &mut outputs, dst, out, zero_f32);
-            }
-            Sm5Opcode::Mad => {
-                let (dst, a, b, c_op) = expect_ops_4(insn, "mad")?;
-                let va = read_src_4(
-                    &mut module,
-                    entry,
-                    a,
-                    &temps,
-                    &inputs,
-                    &cb_bindings,
-                    zero_f32,
-                )?;
-                let vb = read_src_4(
-                    &mut module,
-                    entry,
-                    b,
-                    &temps,
-                    &inputs,
-                    &cb_bindings,
-                    zero_f32,
-                )?;
-                let vc = read_src_4(
-                    &mut module,
-                    entry,
-                    c_op,
-                    &temps,
-                    &inputs,
-                    &cb_bindings,
-                    zero_f32,
-                )?;
-                let mut res = [zero_f32; 4];
-                for comp in 0..4 {
-                    if (dst.write_mask & (1 << comp)) != 0 {
-                        res[comp] = module.push_op(
-                            entry,
-                            IrType::F32,
-                            crate::ir::IrOp::FmaF32(va[comp], vb[comp], vc[comp]),
-                            StageTag::Shared,
-                        );
-                    }
-                }
-                let out = apply_saturate(&mut module, entry, res, insn.saturate, zero_f32, one_f32);
-                write_dst_4(&mut temps, &mut outputs, dst, out, zero_f32);
-            }
-            Sm5Opcode::Dp2 | Sm5Opcode::Dp3 | Sm5Opcode::Dp4 => {
-                let (dst, a, b) = expect_ops_3(insn, "dp")?;
-                let n = match insn.opcode {
-                    Sm5Opcode::Dp2 => 2,
-                    Sm5Opcode::Dp3 => 3,
-                    _ => 4,
-                };
-                let va = read_src_4(
-                    &mut module,
-                    entry,
-                    a,
-                    &temps,
-                    &inputs,
-                    &cb_bindings,
-                    zero_f32,
-                )?;
-                let vb = read_src_4(
-                    &mut module,
-                    entry,
-                    b,
-                    &temps,
-                    &inputs,
-                    &cb_bindings,
-                    zero_f32,
-                )?;
-                let mut sum = module.push_op(
-                    entry,
-                    IrType::F32,
-                    crate::ir::IrOp::MulF32(va[0], vb[0]),
-                    StageTag::Shared,
-                );
-                for k in 1..n {
-                    sum = module.push_op(
-                        entry,
-                        IrType::F32,
-                        crate::ir::IrOp::FmaF32(va[k], vb[k], sum),
-                        StageTag::Shared,
-                    );
-                }
-                let out = apply_saturate(
-                    &mut module,
-                    entry,
-                    [sum; 4],
-                    insn.saturate,
-                    zero_f32,
-                    one_f32,
-                );
-                write_dst_4(&mut temps, &mut outputs, dst, out, zero_f32);
-            }
-            Sm5Opcode::Min => {
-                let (dst, a, b) = expect_ops_3(insn, "min")?;
-                let va = read_src_4(
-                    &mut module,
-                    entry,
-                    a,
-                    &temps,
-                    &inputs,
-                    &cb_bindings,
-                    zero_f32,
-                )?;
-                let vb = read_src_4(
-                    &mut module,
-                    entry,
-                    b,
-                    &temps,
-                    &inputs,
-                    &cb_bindings,
-                    zero_f32,
-                )?;
-                let mut res = [zero_f32; 4];
-                for c in 0..4 {
-                    if (dst.write_mask & (1 << c)) != 0 {
-                        res[c] = module.push_op(
-                            entry,
-                            IrType::F32,
-                            crate::ir::IrOp::MinF32(va[c], vb[c]),
-                            StageTag::Shared,
-                        );
-                    }
-                }
-                let out = apply_saturate(&mut module, entry, res, insn.saturate, zero_f32, one_f32);
-                write_dst_4(&mut temps, &mut outputs, dst, out, zero_f32);
-            }
-            Sm5Opcode::Max => {
-                let (dst, a, b) = expect_ops_3(insn, "max")?;
-                let va = read_src_4(
-                    &mut module,
-                    entry,
-                    a,
-                    &temps,
-                    &inputs,
-                    &cb_bindings,
-                    zero_f32,
-                )?;
-                let vb = read_src_4(
-                    &mut module,
-                    entry,
-                    b,
-                    &temps,
-                    &inputs,
-                    &cb_bindings,
-                    zero_f32,
-                )?;
-                let mut res = [zero_f32; 4];
-                for c in 0..4 {
-                    if (dst.write_mask & (1 << c)) != 0 {
-                        res[c] = module.push_op(
-                            entry,
-                            IrType::F32,
-                            crate::ir::IrOp::MaxF32(va[c], vb[c]),
-                            StageTag::Shared,
-                        );
-                    }
-                }
-                let out = apply_saturate(&mut module, entry, res, insn.saturate, zero_f32, one_f32);
-                write_dst_4(&mut temps, &mut outputs, dst, out, zero_f32);
-            }
-            Sm5Opcode::Rsq => {
-                let (dst, src) = expect_ops_2(insn, "rsq")?;
-                let sv = read_src_4(
-                    &mut module,
-                    entry,
-                    src,
-                    &temps,
-                    &inputs,
-                    &cb_bindings,
-                    zero_f32,
-                )?;
-                let mut res = [zero_f32; 4];
-                for c in 0..4 {
-                    if (dst.write_mask & (1 << c)) != 0 {
-                        res[c] = module.push_op(
-                            entry,
-                            IrType::F32,
-                            crate::ir::IrOp::RsqF32(sv[c]),
-                            StageTag::Shared,
-                        );
-                    }
-                }
-                let out = apply_saturate(&mut module, entry, res, insn.saturate, zero_f32, one_f32);
-                write_dst_4(&mut temps, &mut outputs, dst, out, zero_f32);
-            }
-            Sm5Opcode::Sample => {
-                let (dst, coord_op, tex_op, samp_op) = expect_ops_4(insn, "sample")?;
-                let coord = read_src_4(
-                    &mut module,
-                    entry,
-                    coord_op,
-                    &temps,
-                    &inputs,
-                    &cb_bindings,
-                    zero_f32,
-                )?;
-                let uv = module.push_op(
-                    entry,
-                    IrType::Vec2F32,
-                    crate::ir::IrOp::MakeVec2F32(coord[0], coord[1]),
-                    StageTag::Shared,
-                );
-                let t_slot = tex_op.indices.first().copied().unwrap_or(0);
-                let s_slot = samp_op.indices.first().copied().unwrap_or(0);
-                let img_b = *tex_bindings.get(&t_slot).ok_or_else(|| {
-                    AlError::parse(
-                        "shader::dxbc",
-                        format!("sample references undeclared t{t_slot}"),
-                    )
-                })?;
-                let samp_b = *samp_bindings.get(&s_slot).ok_or_else(|| {
-                    AlError::parse(
-                        "shader::dxbc",
-                        format!("sample references undeclared s{s_slot}"),
-                    )
-                })?;
-                let texel = module.push_op(
-                    entry,
-                    IrType::Vec4F32,
-                    crate::ir::IrOp::SampleTexture2d {
-                        image_binding: img_b,
-                        sampler_binding: samp_b,
-                        uv,
-                        lod: zero_f32,
-                    },
-                    StageTag::Shared,
-                );
-                let mut extracted = [zero_f32; 4];
-                for (c, slot) in extracted.iter_mut().enumerate() {
-                    *slot = module.push_op(
-                        entry,
-                        IrType::F32,
-                        crate::ir::IrOp::ExtractVecF32 {
-                            vec: texel,
-                            index: c as u32,
-                        },
-                        StageTag::Shared,
-                    );
-                }
-                let swizzled = [
-                    extracted[tex_op.swizzle[0] as usize],
-                    extracted[tex_op.swizzle[1] as usize],
-                    extracted[tex_op.swizzle[2] as usize],
-                    extracted[tex_op.swizzle[3] as usize],
-                ];
-                let out = apply_saturate(
-                    &mut module,
-                    entry,
-                    swizzled,
-                    insn.saturate,
-                    zero_f32,
-                    one_f32,
-                );
-                write_dst_4(&mut temps, &mut outputs, dst, out, zero_f32);
-            }
-            Sm5Opcode::LdStructured => {
-                // ld_structured dst, idx, byte_offset, t#
-                let (dst, idx_op, _off_op, tex_op) = expect_ops_4(insn, "ld_structured")?;
-                let gid_x = ensure_gid_x(&mut module, entry, &mut gid_x_cache, idx_op)?;
-                let t_slot = tex_op.indices.first().copied().unwrap_or(0);
-                let binding = *tex_bindings.get(&t_slot).ok_or_else(|| {
-                    AlError::parse(
-                        "shader::dxbc",
-                        format!("ld_structured references undeclared t{t_slot}"),
-                    )
-                })?;
-                let val = module.push_op(
-                    entry,
-                    IrType::F32,
-                    crate::ir::IrOp::LoadStorageF32 {
-                        binding,
-                        index: gid_x,
-                    },
-                    StageTag::Shared,
-                );
-                write_dst_4(&mut temps, &mut outputs, dst, [val; 4], zero_f32);
-            }
-            Sm5Opcode::StoreStructured => {
-                // store_structured u#, idx, byte_offset, src
-                let (uav_op, idx_op, _off_op, src_op) = expect_ops_4(insn, "store_structured")?;
-                let gid_x = ensure_gid_x(&mut module, entry, &mut gid_x_cache, idx_op)?;
-                let u_slot = uav_op.indices.first().copied().unwrap_or(0);
-                let binding = *uav_bindings.get(&u_slot).ok_or_else(|| {
-                    AlError::parse(
-                        "shader::dxbc",
-                        format!("store_structured references undeclared u{u_slot}"),
-                    )
-                })?;
-                let sv = read_src_4(
-                    &mut module,
-                    entry,
-                    src_op,
-                    &temps,
-                    &inputs,
-                    &cb_bindings,
-                    zero_f32,
-                )?;
-                module.push_void_op(
-                    entry,
-                    crate::ir::IrOp::StoreStorageF32 {
-                        binding,
-                        index: gid_x,
-                        value: sv[0],
-                    },
-                    StageTag::Shared,
-                );
-            }
-            Sm5Opcode::Utof => {
-                let (dst, src) = expect_ops_2(insn, "utof")?;
-                let u_val = match src.reg_type {
-                    Sm5RegType::ThreadId => {
-                        ensure_gid_x(&mut module, entry, &mut gid_x_cache, src)?
-                    }
-                    _ => module.push_op(
-                        entry,
-                        IrType::U32,
-                        crate::ir::IrOp::ConstU32(src.imm32[0]),
-                        StageTag::Shared,
-                    ),
-                };
-                let f_val = module.push_op(
-                    entry,
-                    IrType::F32,
-                    crate::ir::IrOp::CvtU32ToF32(u_val),
-                    StageTag::Shared,
-                );
-                write_dst_4(&mut temps, &mut outputs, dst, [f_val; 4], zero_f32);
-            }
-            Sm5Opcode::Ret => break,
-            Sm5Opcode::Unknown(op) => {
-                return Err(AlError::new(
-                    al_core::ErrorKind::Unsupported,
-                    "shader::dxbc",
-                    format!("unsupported SM5 opcode 0x{op:03x} in DXBC lowering"),
-                ));
-            }
-        }
-    }
-
-    // Flush written output registers into SPIR-V `StoreBuiltInPosition` / `StoreOutput`.
-    if let Some(pos_reg) = pos_output_reg {
-        if let Some(comps) = outputs.get(&pos_reg) {
-            let v4 = module.push_op(
-                entry,
-                IrType::Vec4F32,
-                crate::ir::IrOp::MakeVec4F32(comps[0], comps[1], comps[2], comps[3]),
-                StageTag::Shared,
-            );
-            module.push_void_op(
-                entry,
-                crate::ir::IrOp::StoreBuiltInPosition(v4),
-                StageTag::Shared,
-            );
-        }
-    }
-    for (&reg, &(loc, ty)) in &output_loc_map {
-        if let Some(comps) = outputs.get(&reg) {
-            let packed = pack_from_4_f32(&mut module, entry, comps, ty);
-            module.push_void_op(
-                entry,
-                crate::ir::IrOp::StoreOutput {
-                    location: loc,
-                    value: packed,
-                },
-                StageTag::Shared,
-            );
-        }
-    }
-
-    let lowered_ir_ops = module.blocks.iter().map(|b| b.ops.len()).sum::<usize>();
-    structurize_cfg(&mut module)?;
-    let spirv = emit_spirv(&module)?;
-
-    if let Some(rec) = recorder {
-        let mut fields = BTreeMap::new();
-        fields.insert("shader".to_owned(), TelemetryValue::Str(name.to_owned()));
-        fields.insert(
-            "decoded_insns".to_owned(),
-            TelemetryValue::U64(prog.instructions.len() as u64),
-        );
-        fields.insert(
-            "spirv_words".to_owned(),
-            TelemetryValue::U64(spirv.words.len() as u64),
-        );
-        rec.emit_event(
-            SubsystemDomain::Rhi,
-            "shader.dxbc_to_spirv",
-            None,
-            format!(
-                "Lowered DXBC `{name}` ({:?} SM{}.{}, {} SM5 insns -> {} SPIR-V 1.5 words, {:?})",
-                stage,
-                prog.sm_major,
-                prog.sm_minor,
-                prog.instructions.len(),
-                spirv.words.len(),
-                wave_target
-            ),
-            fields,
-        );
-    }
-
+    let lowered =
+        crate::sm5_spirv::lower_sm5_dxbc_to_spirv(container, name, wave_target, recorder)?;
     Ok(CompiledDxbcShader {
         name: name.to_owned(),
-        stage,
+        stage: lowered.stage,
         wave_target,
-        decoded_instruction_count: prog.instructions.len(),
-        lowered_ir_ops,
+        decoded_instruction_count: container
+            .sm5_program
+            .as_ref()
+            .map_or(0, |p| p.instructions.len()),
+        lowered_ir_ops: lowered.lowered_ops,
         has_dxil: container.dxil_info.is_some(),
-        spirv,
+        bindings: lowered.bindings,
+        workgroup_size: lowered.workgroup_size,
+        input_signature: container.input_signature.clone(),
+        output_signature: container.output_signature.clone(),
+        spirv: lowered.spirv,
     })
 }
 
@@ -1813,7 +1289,7 @@ pub fn compile_dxbc_to_spirv(
 
     if let Some(cache_ref) = cache {
         let key_in = ShaderCacheBytesKeyInput {
-            source_tag: "DXBC-SM5",
+            source_tag: "DXBC-SM5-V2",
             source_bytes: dxbc_bytes,
             wave_target,
             compiler_version: DEFAULT_COMPILER_VERSION,
@@ -1832,6 +1308,8 @@ pub fn compile_dxbc_to_spirv(
             ))
         })?;
         let validation = validate_spirv(&artifact.spirv_words)?;
+        let bindings = extract_dxbc_spirv_bindings(&container);
+        let workgroup_size = extract_dxbc_workgroup_size(&container);
         let compiled = CompiledDxbcShader {
             name: shader_name.to_owned(),
             stage,
@@ -1839,6 +1317,10 @@ pub fn compile_dxbc_to_spirv(
             decoded_instruction_count,
             lowered_ir_ops,
             has_dxil,
+            bindings,
+            workgroup_size,
+            input_signature: container.input_signature.clone(),
+            output_signature: container.output_signature.clone(),
             spirv: SpirvCompileResult {
                 words: artifact.spirv_words.clone(),
                 validation,
@@ -1849,308 +1331,6 @@ pub fn compile_dxbc_to_spirv(
 
     let compiled = lower_dxbc_to_spirv(&container, shader_name, wave_target, recorder)?;
     Ok((compiled, None))
-}
-
-fn ir_type_for_mask(mask: u8) -> IrType {
-    match mask & 0xF {
-        0x1 => IrType::F32,
-        0x3 => IrType::Vec2F32,
-        0x7 => IrType::Vec3F32,
-        _ => IrType::Vec4F32,
-    }
-}
-
-fn unpack_to_4_f32(
-    module: &mut ShaderModule,
-    block: BlockId,
-    val: ValueId,
-    ty: IrType,
-    zero: ValueId,
-    one: ValueId,
-) -> [ValueId; 4] {
-    let lanes = match ty {
-        IrType::F32 => return [val, zero, zero, one],
-        IrType::Vec2F32 => 2,
-        IrType::Vec3F32 => 3,
-        _ => 4,
-    };
-    let mut out = [zero, zero, zero, one];
-    for (idx, slot) in out.iter_mut().enumerate().take(lanes) {
-        *slot = module.push_op(
-            block,
-            IrType::F32,
-            crate::ir::IrOp::ExtractVecF32 {
-                vec: val,
-                index: idx as u32,
-            },
-            StageTag::Shared,
-        );
-    }
-    out
-}
-
-fn pack_from_4_f32(
-    module: &mut ShaderModule,
-    block: BlockId,
-    comps: &[ValueId; 4],
-    ty: IrType,
-) -> ValueId {
-    match ty {
-        IrType::F32 => comps[0],
-        IrType::Vec2F32 => module.push_op(
-            block,
-            IrType::Vec2F32,
-            crate::ir::IrOp::MakeVec2F32(comps[0], comps[1]),
-            StageTag::Shared,
-        ),
-        IrType::Vec3F32 => module.push_op(
-            block,
-            IrType::Vec3F32,
-            crate::ir::IrOp::MakeVec3F32(comps[0], comps[1], comps[2]),
-            StageTag::Shared,
-        ),
-        _ => module.push_op(
-            block,
-            IrType::Vec4F32,
-            crate::ir::IrOp::MakeVec4F32(comps[0], comps[1], comps[2], comps[3]),
-            StageTag::Shared,
-        ),
-    }
-}
-
-fn ensure_gid_x(
-    module: &mut ShaderModule,
-    block: BlockId,
-    cache: &mut Option<ValueId>,
-    op: &Sm5Operand,
-) -> Result<ValueId, AlError> {
-    if op.reg_type != Sm5RegType::ThreadId {
-        return Err(AlError::new(
-            al_core::ErrorKind::Unsupported,
-            "shader::dxbc",
-            format!("compute index expected vThreadID, got {:?}", op.reg_type),
-        ));
-    }
-    if let Some(v) = *cache {
-        return Ok(v);
-    }
-    let gid = module.push_op(
-        block,
-        IrType::U32,
-        crate::ir::IrOp::GlobalInvocationIdX,
-        StageTag::Shared,
-    );
-    *cache = Some(gid);
-    Ok(gid)
-}
-
-fn read_src_4(
-    module: &mut ShaderModule,
-    block: BlockId,
-    op: &Sm5Operand,
-    temps: &BTreeMap<u32, [ValueId; 4]>,
-    inputs: &BTreeMap<u32, [ValueId; 4]>,
-    cb_bindings: &BTreeMap<u32, u32>,
-    zero: ValueId,
-) -> Result<[ValueId; 4], AlError> {
-    let base = match op.reg_type {
-        Sm5RegType::Temp => {
-            let reg = op.indices.first().copied().unwrap_or(0);
-            temps.get(&reg).copied().unwrap_or([zero; 4])
-        }
-        Sm5RegType::Input => {
-            let reg = op.indices.first().copied().unwrap_or(0);
-            inputs.get(&reg).copied().unwrap_or([zero; 4])
-        }
-        Sm5RegType::Immediate32 => {
-            let mut vals = [zero; 4];
-            for (slot, bits) in vals.iter_mut().zip(op.imm32) {
-                *slot = module.push_op(
-                    block,
-                    IrType::F32,
-                    crate::ir::IrOp::ConstF32(f32::from_bits(bits)),
-                    StageTag::Shared,
-                );
-            }
-            vals
-        }
-        Sm5RegType::ConstantBuffer => {
-            let slot = op.indices.first().copied().unwrap_or(0);
-            let vec4_idx = op.indices.get(1).copied().unwrap_or(0);
-            let binding = *cb_bindings.get(&slot).ok_or_else(|| {
-                AlError::parse(
-                    "shader::dxbc",
-                    format!("constant buffer cb{slot} used without dcl_constantbuffer"),
-                )
-            })?;
-            let vec_val = module.push_op(
-                block,
-                IrType::Vec4F32,
-                crate::ir::IrOp::UniformLoadVec4 {
-                    binding,
-                    vec4_index: vec4_idx,
-                },
-                StageTag::Shared,
-            );
-            let mut vals = [zero; 4];
-            for (c, dst) in vals.iter_mut().enumerate() {
-                *dst = module.push_op(
-                    block,
-                    IrType::F32,
-                    crate::ir::IrOp::ExtractVecF32 {
-                        vec: vec_val,
-                        index: c as u32,
-                    },
-                    StageTag::Shared,
-                );
-            }
-            vals
-        }
-        other => {
-            return Err(AlError::new(
-                al_core::ErrorKind::Unsupported,
-                "shader::dxbc",
-                format!("unsupported SM5 source operand register type {other:?}"),
-            ));
-        }
-    };
-
-    let mut swizzled = [
-        base[(op.swizzle[0] & 3) as usize],
-        base[(op.swizzle[1] & 3) as usize],
-        base[(op.swizzle[2] & 3) as usize],
-        base[(op.swizzle[3] & 3) as usize],
-    ];
-
-    if op.abs {
-        for slot in &mut swizzled {
-            let neg_s = module.push_op(
-                block,
-                IrType::F32,
-                crate::ir::IrOp::SubF32(zero, *slot),
-                StageTag::Shared,
-            );
-            *slot = module.push_op(
-                block,
-                IrType::F32,
-                crate::ir::IrOp::MaxF32(*slot, neg_s),
-                StageTag::Shared,
-            );
-        }
-    }
-    if op.negate {
-        for slot in &mut swizzled {
-            *slot = module.push_op(
-                block,
-                IrType::F32,
-                crate::ir::IrOp::SubF32(zero, *slot),
-                StageTag::Shared,
-            );
-        }
-    }
-
-    Ok(swizzled)
-}
-
-fn apply_saturate(
-    module: &mut ShaderModule,
-    block: BlockId,
-    vals: [ValueId; 4],
-    saturate: bool,
-    zero: ValueId,
-    one: ValueId,
-) -> [ValueId; 4] {
-    if !saturate {
-        return vals;
-    }
-    let mut out = vals;
-    for slot in &mut out {
-        let lo = module.push_op(
-            block,
-            IrType::F32,
-            crate::ir::IrOp::MaxF32(*slot, zero),
-            StageTag::Shared,
-        );
-        *slot = module.push_op(
-            block,
-            IrType::F32,
-            crate::ir::IrOp::MinF32(lo, one),
-            StageTag::Shared,
-        );
-    }
-    out
-}
-
-fn write_dst_4(
-    temps: &mut BTreeMap<u32, [ValueId; 4]>,
-    outputs: &mut BTreeMap<u32, [ValueId; 4]>,
-    dst: &Sm5Operand,
-    vals: [ValueId; 4],
-    zero: ValueId,
-) {
-    let reg = dst.indices.first().copied().unwrap_or(0);
-    let target = match dst.reg_type {
-        Sm5RegType::Temp => temps.entry(reg).or_insert([zero; 4]),
-        Sm5RegType::Output => outputs.entry(reg).or_insert([zero; 4]),
-        _ => return,
-    };
-    for c in 0..4 {
-        if (dst.write_mask & (1 << c)) != 0 {
-            target[c] = vals[c];
-        }
-    }
-}
-
-fn expect_ops_2<'a>(
-    insn: &'a Sm5Instruction,
-    op: &str,
-) -> Result<(&'a Sm5Operand, &'a Sm5Operand), AlError> {
-    if insn.operands.len() < 2 {
-        return Err(AlError::parse(
-            "shader::dxbc",
-            format!("SM5 `{op}` requires 2 operands"),
-        ));
-    }
-    Ok((&insn.operands[0], &insn.operands[1]))
-}
-
-fn expect_ops_3<'a>(
-    insn: &'a Sm5Instruction,
-    op: &str,
-) -> Result<(&'a Sm5Operand, &'a Sm5Operand, &'a Sm5Operand), AlError> {
-    if insn.operands.len() < 3 {
-        return Err(AlError::parse(
-            "shader::dxbc",
-            format!("SM5 `{op}` requires 3 operands"),
-        ));
-    }
-    Ok((&insn.operands[0], &insn.operands[1], &insn.operands[2]))
-}
-
-fn expect_ops_4<'a>(
-    insn: &'a Sm5Instruction,
-    op: &str,
-) -> Result<
-    (
-        &'a Sm5Operand,
-        &'a Sm5Operand,
-        &'a Sm5Operand,
-        &'a Sm5Operand,
-    ),
-    AlError,
-> {
-    if insn.operands.len() < 4 {
-        return Err(AlError::parse(
-            "shader::dxbc",
-            format!("SM5 `{op}` requires 4 operands"),
-        ));
-    }
-    Ok((
-        &insn.operands[0],
-        &insn.operands[1],
-        &insn.operands[2],
-        &insn.operands[3],
-    ))
 }
 
 // ---- Pure-Rust DXBC Container & SM5.0 Synthetic Program Builders ----

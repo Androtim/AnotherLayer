@@ -1987,7 +1987,7 @@ pub fn execute_translated_guest_command_list(
             create_shader(cmp_words, &mut cmp_mod)?;
         }
 
-        // Graphics descriptor set layout: binding 0 = sampled image, binding 1 = sampler
+        // Graphics descriptor set layout: bindings 0/1 (RDNA2 M4) + bindings 16/48 (SM5 DXBC M8)
         let gfx_bindings = [
             VkDescriptorSetLayoutBinding {
                 binding: 0,
@@ -2003,12 +2003,26 @@ pub fn execute_translated_guest_command_list(
                 stage_flags: VK_SHADER_STAGE_FRAGMENT_BIT,
                 p_immutable_samplers: ptr::null(),
             },
+            VkDescriptorSetLayoutBinding {
+                binding: 16,
+                descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_FRAGMENT_BIT,
+                p_immutable_samplers: ptr::null(),
+            },
+            VkDescriptorSetLayoutBinding {
+                binding: 48,
+                descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLER,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_FRAGMENT_BIT,
+                p_immutable_samplers: ptr::null(),
+            },
         ];
         let gfx_dsl_info = VkDescriptorSetLayoutCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
             p_next: ptr::null(),
             flags: 0,
-            binding_count: 2,
+            binding_count: gfx_bindings.len() as u32,
             p_bindings: gfx_bindings.as_ptr(),
         };
         if unsafe {
@@ -2117,11 +2131,11 @@ pub fn execute_translated_guest_command_list(
         let pool_sizes = [
             VkDescriptorPoolSize {
                 ty: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-                descriptor_count: 1,
+                descriptor_count: 2,
             },
             VkDescriptorPoolSize {
                 ty: VK_DESCRIPTOR_TYPE_SAMPLER,
-                descriptor_count: 1,
+                descriptor_count: 2,
             },
             VkDescriptorPoolSize {
                 ty: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
@@ -2248,6 +2262,30 @@ pub fn execute_translated_guest_command_list(
             VkWriteDescriptorSet {
                 s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                 p_next: ptr::null(),
+                dst_set: gfx_desc_set,
+                dst_binding: 16,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                p_image_info: &img_info,
+                p_buffer_info: ptr::null(),
+                p_texel_buffer_view: ptr::null(),
+            },
+            VkWriteDescriptorSet {
+                s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                p_next: ptr::null(),
+                dst_set: gfx_desc_set,
+                dst_binding: 48,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLER,
+                p_image_info: &samp_desc_info,
+                p_buffer_info: ptr::null(),
+                p_texel_buffer_view: ptr::null(),
+            },
+            VkWriteDescriptorSet {
+                s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                p_next: ptr::null(),
                 dst_set: cmp_desc_set,
                 dst_binding: 2,
                 dst_array_element: 0,
@@ -2258,7 +2296,15 @@ pub fn execute_translated_guest_command_list(
                 p_texel_buffer_view: ptr::null(),
             },
         ];
-        unsafe { (vk_fns.update_descriptor_sets)(dev, 5, writes.as_ptr(), 0, ptr::null()) };
+        unsafe {
+            (vk_fns.update_descriptor_sets)(
+                dev,
+                writes.len() as u32,
+                writes.as_ptr(),
+                0,
+                ptr::null(),
+            )
+        };
 
         let entry = b"main\0";
         let stages = [
