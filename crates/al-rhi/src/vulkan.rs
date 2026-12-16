@@ -2139,6 +2139,7 @@ struct AdapterFeatures {
     dynamic_rendering: bool,
     memory_budget: bool,
     discrete: bool,
+    api_version_minor: u16,
     local_bytes: u64,
 }
 
@@ -2156,8 +2157,8 @@ fn select_adapter(
         .max_by_key(|(_, a)| {
             (
                 a.baseline && a.dynamic_rendering,
-                a.hardware,
                 a.discrete,
+                a.api_version_minor >= 3,
                 a.local_bytes,
             )
         })
@@ -2262,6 +2263,7 @@ impl VulkanDevice {
                 dynamic_rendering: *dyn_ren,
                 memory_budget: info.capabilities.memory_budget,
                 discrete: info.is_discrete,
+                api_version_minor: info.capabilities.api_version_minor,
                 local_bytes: info.device_local_heap_bytes,
             });
         let Some(best_idx) = select_adapter(target, features) else {
@@ -4343,8 +4345,27 @@ mod tests {
         dynamic_rendering: true,
         memory_budget: true,
         discrete: false,
+        api_version_minor: 3,
         local_bytes: 4096,
     };
+
+    #[test]
+    fn best_adapter_keeps_api_priority_before_heap_size() {
+        let modern = AdapterFeatures {
+            discrete: true,
+            baseline: false,
+            ..INTEGRATED
+        };
+        let legacy = AdapterFeatures {
+            api_version_minor: 2,
+            local_bytes: 8192,
+            ..modern
+        };
+        assert_eq!(
+            select_adapter(AdapterTarget::Best, [modern, legacy].into_iter()),
+            Some(0)
+        );
+    }
 
     #[test]
     fn best_adapter_keeps_baseline_priority_outside_m2() {
