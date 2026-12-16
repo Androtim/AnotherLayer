@@ -16,32 +16,20 @@
 //!   call counters for functions and direct IAT binding for data/context exports), and
 //!   cross-platform inspection/audit mode on non-Windows hosts.
 
-use crate::binder::PerThreadStaticTls;
-use crate::mapper::{ExecutableThunkArena, MappedPe64Image, PageProtection};
-use crate::seh::SehUnwindTable;
+use crate::mapper::PageProtection;
 use al_core::{
     build_info, sanitize_crash_text, sanitize_label, AlError, ErrorKind, FlightRecorder,
-    HleCallDisposition, HostCpuFeatures, ProvenanceMetadata, RunKind, SubsystemDomain,
-    TelemetrySnapshot, TelemetryValue,
+    HostCpuFeatures, ProvenanceMetadata, RunKind, TelemetrySnapshot,
 };
-use al_hle::{
-    audit_imports, classify_import, resolve_ordinal_symbol, AudioInputComBridge, D3D12ComBridge,
-    ImportResolution, InputRuntime, SimulatedRhiDevice, SysServicesRuntime, Win32XInputPoller,
-};
+use al_hle::{audit_imports, classify_import, resolve_ordinal_symbol, ImportResolution};
 use al_loader::{
-    apply_base_relocations, canonical_module_name, is_api_set_name, parse_base_relocations,
-    parse_static_tls, rewrite_amd_isa_in_mapped_image, scan_pdata_amd_isa, ImportSymbol, Pe64Image,
-    TlsSlotManager,
+    canonical_module_name, is_api_set_name, parse_base_relocations, parse_static_tls,
+    scan_pdata_amd_isa, ImportSymbol, Pe64Image,
 };
-use al_rhi::{D3D12Device, GraphicsDevice, VulkanDevice};
-use al_shader::LocalShaderCache;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Execution configuration for loading and running an external PE64 binary.
 #[derive(Debug, Clone)]
@@ -967,11 +955,23 @@ fn escape_json(s: &str) -> String {
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod win64_exec {
     use super::*;
-    use crate::seh::RuntimeFunctionEntry;
+    use crate::binder::PerThreadStaticTls;
+    use crate::mapper::{ExecutableThunkArena, MappedPe64Image};
+    use crate::seh::{RuntimeFunctionEntry, SehUnwindTable};
+    use al_core::{HleCallDisposition, SubsystemDomain, TelemetryValue};
+    use al_hle::{
+        AudioInputComBridge, D3D12ComBridge, InputRuntime, SimulatedRhiDevice, SysServicesRuntime,
+        Win32XInputPoller,
+    };
+    use al_loader::{apply_base_relocations, rewrite_amd_isa_in_mapped_image, TlsSlotManager};
+    use al_rhi::{D3D12Device, GraphicsDevice, VulkanDevice};
+    use al_shader::LocalShaderCache;
     use std::ffi::c_void;
     use std::pin::Pin;
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, AtomicU32};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     const PAGE_EXECUTE: u32 = 0x10;
     const PAGE_EXECUTE_READ: u32 = 0x20;
@@ -3898,7 +3898,7 @@ mod tests {
         #[cfg(not(all(windows, target_arch = "x86_64")))]
         {
             let err = res.expect_err("non-Windows returns clean Unsupported");
-            assert_eq!(err.kind, ErrorKind::Unsupported);
+            assert_eq!(err.kind(), ErrorKind::Unsupported);
         }
     }
 }
