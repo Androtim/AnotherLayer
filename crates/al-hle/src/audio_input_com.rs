@@ -1061,8 +1061,8 @@ impl AudioInputComBridge {
         }
     }
 
-    /// Refresh physical controllers, leaving synthetic slots alone when headless.
-    fn sync_live_hardware_non_clobbering(&self) {
+    /// Refresh physical controllers (`evdev` on Linux, `XInput` on Windows) without clobbering synthetic slots.
+    pub fn sync_live_hardware_non_clobbering(&self) {
         #[cfg(target_os = "linux")]
         if let Some(poller) = &self.evdev_poller {
             poller

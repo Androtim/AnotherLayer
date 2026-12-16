@@ -1309,6 +1309,72 @@ fn resolve_abs_path(path: &Path) -> String {
     abs.display().to_string()
 }
 
+fn format_report_relative_path_with_base(path: &Path, base_dir: Option<&Path>) -> String {
+    let normalize_sep = |raw: &str| {
+        raw.replace('\\', "/")
+            .trim_start_matches("./")
+            .trim_end_matches('/')
+            .to_owned()
+    };
+    let looks_absolute = |norm: &str| {
+        norm.starts_with('/')
+            || (norm.len() >= 2
+                && norm.as_bytes()[0].is_ascii_alphabetic()
+                && norm.as_bytes()[1] == b':')
+    };
+
+    let norm_path = path.to_string_lossy().replace('\\', "/");
+    let norm_path_trimmed = norm_path.trim_start_matches("//?/");
+
+    if let Some(base) = base_dir {
+        if let Ok(rel) = path.strip_prefix(base) {
+            let s = normalize_sep(&rel.to_string_lossy());
+            if !s.is_empty() {
+                return s;
+            }
+        }
+        let norm_base_raw = base.to_string_lossy().replace('\\', "/");
+        let norm_base = norm_base_raw
+            .trim_start_matches("//?/")
+            .trim_end_matches('/');
+        if let Some(rest) = norm_path_trimmed.strip_prefix(norm_base) {
+            if let Some(rel) = rest.strip_prefix('/') {
+                let s = normalize_sep(rel);
+                if !s.is_empty() {
+                    return s;
+                }
+            }
+        }
+        if let (Ok(canon_path), Ok(canon_base)) = (fs::canonicalize(path), fs::canonicalize(base)) {
+            if let Ok(rel) = canon_path.strip_prefix(&canon_base) {
+                let s = normalize_sep(&rel.to_string_lossy());
+                if !s.is_empty() {
+                    return s;
+                }
+            }
+        }
+    }
+
+    if !path.is_absolute() && !looks_absolute(norm_path_trimmed) {
+        let rel = normalize_sep(norm_path_trimmed);
+        if !rel.is_empty() {
+            return rel;
+        }
+    }
+
+    // Never embed absolute home/user paths into shareable reports when outside cwd.
+    norm_path_trimmed
+        .rsplit('/')
+        .find(|seg| !seg.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| normalize_sep(norm_path_trimmed))
+}
+
+fn format_report_relative_path(path: &Path) -> String {
+    let cwd = env::current_dir().ok();
+    format_report_relative_path_with_base(path, cwd.as_deref())
+}
+
 fn write_report_file(path: &Path, content: &str) -> Result<String, String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -1915,6 +1981,7 @@ struct DemoWindowOutcome {
     summary_text: String,
     rows_lost: u64,
     saved_capture_abs: Option<String>,
+    saved_capture_rel: Option<String>,
 }
 
 fn execute_demo_window(
@@ -1993,18 +2060,19 @@ fn execute_demo_window(
             st.target_fps, st.avg_fps, st.p1_low_fps, st.p01_low_fps, st.jitter_pct
         );
     }
-    let saved_capture_abs = if let (Some(path), Some(sha)) =
+    let (saved_capture_abs, saved_capture_rel) = if let (Some(path), Some(sha)) =
         (capture_path.as_ref(), rep.captured_png_sha256.as_ref())
     {
         let abs = resolve_abs_path(path);
+        let rel = format_report_relative_path(path);
         let _ = writeln!(
             summary,
             "  Capture: {} (sha256={}, non_black_px={})",
-            abs, sha, rep.captured_non_black_pixels
+            rel, sha, rep.captured_non_black_pixels
         );
-        Some(abs)
+        (Some(abs), Some(rel))
     } else {
-        None
+        (None, None)
     };
 
     Ok(DemoWindowOutcome {
@@ -2012,6 +2080,7 @@ fn execute_demo_window(
         summary_text: summary,
         rows_lost: snap.rows_lost,
         saved_capture_abs,
+        saved_capture_rel,
     })
 }
 
@@ -2079,7 +2148,7 @@ fn extract_json_field_raw<'a>(json: &'a str, key: &str) -> Option<&'a str> {
 fn format_hardware_report_markdown(
     compat: &CompatReportOutput,
     demo: &DemoWindowOutcome,
-    capture_abs: Option<&str>,
+    capture_rel: Option<&str>,
     soak_section: Option<&str>,
 ) -> String {
     let mut md = String::with_capacity(4096);
@@ -2143,7 +2212,7 @@ fn format_hardware_report_markdown(
         let _ = writeln!(
             md,
             "| Screenshot | `{}` (`{}`, non_black_px={}) |",
-            capture_abs.unwrap_or("reports/demo-capture.png"),
+            capture_rel.unwrap_or("reports/demo-capture.png"),
             sha,
             rep.captured_non_black_pixels
         );
@@ -2168,7 +2237,7 @@ fn format_hardware_report_markdown(
     md
 }
 
-fn format_soak_markdown_section(soak_json: &str, soak_abs: Option<&str>) -> String {
+fn format_soak_markdown_section(soak_json: &str, soak_rel: Option<&str>) -> String {
     let mut md = String::with_capacity(1024);
     let _ = writeln!(md, "## 3. 30-Minute Endurance Soak (`--m5-30min-soak`)\n");
     let _ = writeln!(md, "| Metric | Value |");
@@ -2222,7 +2291,7 @@ fn format_soak_markdown_section(soak_json: &str, soak_abs: Option<&str>) -> Stri
             "| Errors / Telemetry | oom_errors={oom}, rows_lost={lost} |"
         );
     }
-    if let Some(path) = soak_abs {
+    if let Some(path) = soak_rel {
         let _ = writeln!(md, "| Trace File | `{path}` |");
     }
     md
@@ -2306,6 +2375,7 @@ fn run_quick_or_full_test(
 
     let mut soak_section: Option<String> = None;
     let mut soak_saved_abs: Option<String> = None;
+    let soak_saved_rel: Option<String>;
     let mut soak_ok = true;
     if full_test {
         println!("[3/3] Running 30-minute endurance soak (al-gpu-probe --m5-30min-soak)...");
@@ -2322,10 +2392,11 @@ fn run_quick_or_full_test(
                 if !no_save {
                     soak_saved_abs = Some(resolve_abs_path(&soak_target));
                 }
+                soak_saved_rel = (!no_save).then(|| format_report_relative_path(&soak_target));
                 if let Ok(json_text) = fs::read_to_string(&soak_target) {
                     soak_section = Some(format_soak_markdown_section(
                         &json_text,
-                        soak_saved_abs.as_deref(),
+                        soak_saved_rel.as_deref(),
                     ));
                 }
             }
@@ -2336,9 +2407,10 @@ fn run_quick_or_full_test(
                     if !no_save {
                         soak_saved_abs = Some(resolve_abs_path(&soak_target));
                     }
+                    soak_saved_rel = (!no_save).then(|| format_report_relative_path(&soak_target));
                     soak_section = Some(format_soak_markdown_section(
                         &json_text,
-                        soak_saved_abs.as_deref(),
+                        soak_saved_rel.as_deref(),
                     ));
                 }
             }
@@ -2355,7 +2427,7 @@ fn run_quick_or_full_test(
     let md = format_hardware_report_markdown(
         &compat,
         &demo,
-        demo.saved_capture_abs.as_deref(),
+        demo.saved_capture_rel.as_deref(),
         soak_section.as_deref(),
     );
 
@@ -3304,5 +3376,59 @@ mod tests {
         assert!(!saved_abs.is_empty());
         assert!(!saved_abs.starts_with(r"\\?\"));
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn hardware_report_markdown_emits_relative_paths_without_usernames() {
+        assert_eq!(
+            format_report_relative_path_with_base(
+                Path::new("reports/demo-capture.png"),
+                Some(Path::new("/home/tester/AnotherLayer")),
+            ),
+            "reports/demo-capture.png"
+        );
+        assert_eq!(
+            format_report_relative_path_with_base(
+                Path::new("./reports/gpu-soak.json"),
+                Some(Path::new("/home/tester/AnotherLayer")),
+            ),
+            "reports/gpu-soak.json"
+        );
+        assert_eq!(
+            format_report_relative_path_with_base(
+                Path::new("/home/tester/AnotherLayer/reports/demo-capture.png"),
+                Some(Path::new("/home/tester/AnotherLayer")),
+            ),
+            "reports/demo-capture.png"
+        );
+        assert_eq!(
+            format_report_relative_path_with_base(
+                Path::new("/home/tester/outside/my-capture.png"),
+                Some(Path::new("/home/tester/AnotherLayer")),
+            ),
+            "my-capture.png"
+        );
+        assert_eq!(
+            format_report_relative_path_with_base(
+                Path::new(r"C:\Users\PrivatePerson\AnotherLayer\reports\demo-capture.png"),
+                Some(Path::new(r"C:\Users\PrivatePerson\AnotherLayer")),
+            ),
+            "reports/demo-capture.png"
+        );
+        assert_eq!(
+            format_report_relative_path_with_base(
+                Path::new(r"C:\Users\PrivatePerson\Desktop\outside.png"),
+                Some(Path::new(r"C:\Users\PrivatePerson\AnotherLayer")),
+            ),
+            "outside.png"
+        );
+
+        let soak_md = format_soak_markdown_section(
+            r#"{"recovery_cycles_completed":1,"recovery_cycles_target":1,"oom_errors":0,"rows_lost":0}"#,
+            Some("reports/gpu-soak.json"),
+        );
+        assert!(soak_md.contains("| Trace File | `reports/gpu-soak.json` |"));
+        assert!(!soak_md.contains("/home/"));
+        assert!(!soak_md.contains(r"C:\Users\"));
     }
 }
