@@ -986,6 +986,53 @@ fn dispatch_iat_call(
                 return Ok(u64::from(WAIT_FAILED));
             }
         }
+        "WaitOnAddress" => {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            {
+                let size = arg2 as usize;
+                if arg0 == 0 || arg1 == 0 || !matches!(size, 1 | 2 | 4 | 8) {
+                    return Ok(0);
+                }
+                let compare_bytes =
+                    unsafe { std::slice::from_raw_parts(arg1 as *const u8, size) }.to_vec();
+                let threading = env
+                    .hle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .threading_handle();
+                let ok = threading.wait_on_address_with_reader(
+                    arg0,
+                    &compare_bytes,
+                    arg3 as u32,
+                    |addr, dst| {
+                        let ptr = addr as *const u8;
+                        // SAFETY: Win64 guest ABI passes a valid aligned Address of `dst.len()` bytes.
+                        unsafe {
+                            match dst.len() {
+                                1 => dst[0] = std::ptr::read_volatile(ptr),
+                                2 => dst.copy_from_slice(
+                                    &std::ptr::read_volatile(ptr as *const u16).to_le_bytes(),
+                                ),
+                                4 => dst.copy_from_slice(
+                                    &std::ptr::read_volatile(ptr as *const u32).to_le_bytes(),
+                                ),
+                                8 => dst.copy_from_slice(
+                                    &std::ptr::read_volatile(ptr as *const u64).to_le_bytes(),
+                                ),
+                                _ => return false,
+                            }
+                        }
+                        true
+                    },
+                    &env.recorder,
+                );
+                return Ok(u64::from(ok));
+            }
+            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            {
+                return Ok(0);
+            }
+        }
         _ => {}
     }
 
@@ -1056,9 +1103,23 @@ fn dispatch_iat_call(
             value: arg1,
         },
         "TlsGetValue" | "TlsFree" => HleCallArgs::TlsSlot(arg0 as u32),
-        "InitializeSRWLock" | "AcquireSRWLockExclusive" | "ReleaseSRWLockExclusive" => {
-            HleCallArgs::SrwLock(arg0)
+        "InitializeSRWLock"
+        | "AcquireSRWLockExclusive"
+        | "ReleaseSRWLockExclusive"
+        | "AcquireSRWLockShared"
+        | "ReleaseSRWLockShared"
+        | "TryAcquireSRWLockExclusive"
+        | "TryAcquireSRWLockShared" => HleCallArgs::SrwLock(arg0),
+        "InitializeConditionVariable" | "WakeConditionVariable" | "WakeAllConditionVariable" => {
+            HleCallArgs::ConditionVariable(arg0)
         }
+        "SleepConditionVariableSRW" => HleCallArgs::SleepConditionVariableSrw {
+            cv_addr: arg0,
+            lock_addr: arg1,
+            timeout_ms: arg2 as u32,
+            flags: arg3 as u32,
+        },
+        "WakeByAddressSingle" | "WakeByAddressAll" => HleCallArgs::Address(arg0),
         "CreateEventW" => HleCallArgs::CreateEvent {
             manual_reset: arg1 != 0,
             initial_state: arg2 != 0,

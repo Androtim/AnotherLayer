@@ -22,7 +22,9 @@ pub const WAIT_TIMEOUT: u32 = 0x0000_0102;
 pub const WAIT_FAILED: u32 = 0xFFFF_FFFF;
 pub const INFINITE: u32 = 0xFFFF_FFFF;
 pub const TLS_OUT_OF_INDEXES: u32 = 0xFFFF_FFFF;
+pub const CONDITION_VARIABLE_LOCKMODE_SHARED: u32 = 0x0000_0001;
 const MAX_TLS_SLOTS: u32 = 1088;
+const ADDRESS_WAIT_SHARDS: usize = 64;
 
 #[derive(Debug, Default)]
 struct TlsTable {
@@ -32,19 +34,74 @@ struct TlsTable {
     values: HashMap<(ThreadId, u32), u64>,
 }
 
+#[derive(Debug, Default)]
+struct SrwInner {
+    exclusive: bool,
+    shared_readers: u32,
+    waiting_writers: u32,
+}
+
 #[derive(Debug)]
 struct SrwLockState {
-    locked: Mutex<bool>,
-    cv: Condvar,
+    inner: Mutex<SrwInner>,
+    readers_cv: Condvar,
+    writers_cv: Condvar,
 }
 
 impl SrwLockState {
     fn new() -> Self {
         Self {
-            locked: Mutex::new(false),
-            cv: Condvar::new(),
+            inner: Mutex::new(SrwInner::default()),
+            readers_cv: Condvar::new(),
+            writers_cv: Condvar::new(),
         }
     }
+}
+
+#[derive(Debug, Default)]
+struct WaiterNodeState {
+    woken: bool,
+    cancelled: bool,
+}
+
+#[derive(Debug)]
+struct WaiterNode {
+    state: Mutex<WaiterNodeState>,
+    cv: Condvar,
+}
+
+impl WaiterNode {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(WaiterNodeState::default()),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn try_wake(&self) -> bool {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if st.cancelled || st.woken {
+            return false;
+        }
+        st.woken = true;
+        self.cv.notify_one();
+        true
+    }
+}
+
+#[derive(Debug, Default)]
+struct ConditionVariableState {
+    waiters: Mutex<VecDeque<Arc<WaiterNode>>>,
+}
+
+#[inline]
+fn addr_wait_shard(addr: u64) -> usize {
+    // Mix high and low address bits across 64 buckets.
+    let mixed = addr ^ (addr >> 12) ^ (addr >> 24);
+    (mixed as usize) & (ADDRESS_WAIT_SHARDS - 1)
 }
 
 #[derive(Debug)]
@@ -100,6 +157,8 @@ pub struct ThreadingRuntime {
     tid_map: Mutex<HashMap<ThreadId, u32>>,
     tls: Mutex<TlsTable>,
     srw_locks: Mutex<BTreeMap<u64, Arc<SrwLockState>>>,
+    cond_vars: Mutex<BTreeMap<u64, Arc<ConditionVariableState>>>,
+    addr_wait_shards: Vec<Mutex<BTreeMap<u64, VecDeque<Arc<WaiterNode>>>>>,
     sync_objects: Mutex<BTreeMap<u64, SyncObject>>,
     any_signal: Arc<(Mutex<u64>, Condvar)>,
 }
@@ -114,6 +173,10 @@ impl ThreadingRuntime {
     /// Creates a new `ThreadingRuntime` sharing the runtime's handle allocator.
     #[must_use]
     pub fn new(next_handle: Arc<AtomicU64>) -> Self {
+        let mut addr_wait_shards = Vec::with_capacity(ADDRESS_WAIT_SHARDS);
+        for _ in 0..ADDRESS_WAIT_SHARDS {
+            addr_wait_shards.push(Mutex::new(BTreeMap::new()));
+        }
         Self {
             next_handle,
             next_win_tid: AtomicU32::new(1),
@@ -123,6 +186,8 @@ impl ThreadingRuntime {
                 ..TlsTable::default()
             }),
             srw_locks: Mutex::new(BTreeMap::new()),
+            cond_vars: Mutex::new(BTreeMap::new()),
+            addr_wait_shards,
             sync_objects: Mutex::new(BTreeMap::new()),
             any_signal: Arc::new((Mutex::new(0), Condvar::new())),
         }
@@ -245,6 +310,16 @@ impl ThreadingRuntime {
             .clone()
     }
 
+    fn get_or_create_cv(&self, cv_addr: u64) -> Arc<ConditionVariableState> {
+        let mut map = self
+            .cond_vars
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.entry(cv_addr)
+            .or_insert_with(|| Arc::new(ConditionVariableState::default()))
+            .clone()
+    }
+
     /// `InitializeSRWLock` shim.
     pub fn initialize_srw_lock(&self, lock_addr: u64, recorder: &FlightRecorder) {
         let _ = self.get_or_create_srw(lock_addr);
@@ -255,20 +330,23 @@ impl ThreadingRuntime {
         );
     }
 
-    /// `AcquireSRWLockExclusive` shim — blocks without holding global HLE mutexes.
+    /// `AcquireSRWLockExclusive` shim — writer-preferring exclusive lock without spinlocks.
     pub fn acquire_srw_lock_exclusive(&self, lock_addr: u64, recorder: &FlightRecorder) {
         let srw = self.get_or_create_srw(lock_addr);
         let mut guard = srw
-            .locked
+            .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while *guard {
+        guard.waiting_writers += 1;
+        while guard.exclusive || guard.shared_readers > 0 {
             guard = srw
-                .cv
+                .writers_cv
                 .wait(guard)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
-        *guard = true;
+        guard.waiting_writers -= 1;
+        guard.exclusive = true;
+        drop(guard);
         recorder.record_hle_call(
             "KERNEL32.dll",
             "AcquireSRWLockExclusive",
@@ -276,18 +354,374 @@ impl ThreadingRuntime {
         );
     }
 
+    /// `TryAcquireSRWLockExclusive` shim.
+    pub fn try_acquire_srw_lock_exclusive(&self, lock_addr: u64, recorder: &FlightRecorder) -> bool {
+        let srw = self.get_or_create_srw(lock_addr);
+        let mut guard = srw
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let acquired = if !guard.exclusive && guard.shared_readers == 0 {
+            guard.exclusive = true;
+            true
+        } else {
+            false
+        };
+        drop(guard);
+        recorder.record_hle_call(
+            "KERNEL32.dll",
+            "TryAcquireSRWLockExclusive",
+            HleCallDisposition::Handled,
+        );
+        acquired
+    }
+
     /// `ReleaseSRWLockExclusive` shim.
     pub fn release_srw_lock_exclusive(&self, lock_addr: u64, recorder: &FlightRecorder) {
         let srw = self.get_or_create_srw(lock_addr);
         let mut guard = srw
-            .locked
+            .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = false;
-        srw.cv.notify_one();
+        guard.exclusive = false;
+        if guard.waiting_writers > 0 {
+            srw.writers_cv.notify_one();
+        } else {
+            srw.readers_cv.notify_all();
+        }
+        drop(guard);
         recorder.record_hle_call(
             "KERNEL32.dll",
             "ReleaseSRWLockExclusive",
+            HleCallDisposition::Handled,
+        );
+    }
+
+    /// `AcquireSRWLockShared` shim — allows concurrent readers while yielding to waiting writers.
+    pub fn acquire_srw_lock_shared(&self, lock_addr: u64, recorder: &FlightRecorder) {
+        let srw = self.get_or_create_srw(lock_addr);
+        let mut guard = srw
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while guard.exclusive || guard.waiting_writers > 0 {
+            guard = srw
+                .readers_cv
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        guard.shared_readers += 1;
+        drop(guard);
+        recorder.record_hle_call(
+            "KERNEL32.dll",
+            "AcquireSRWLockShared",
+            HleCallDisposition::Handled,
+        );
+    }
+
+    /// `TryAcquireSRWLockShared` shim.
+    pub fn try_acquire_srw_lock_shared(&self, lock_addr: u64, recorder: &FlightRecorder) -> bool {
+        let srw = self.get_or_create_srw(lock_addr);
+        let mut guard = srw
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let acquired = if !guard.exclusive && guard.waiting_writers == 0 {
+            guard.shared_readers += 1;
+            true
+        } else {
+            false
+        };
+        drop(guard);
+        recorder.record_hle_call(
+            "KERNEL32.dll",
+            "TryAcquireSRWLockShared",
+            HleCallDisposition::Handled,
+        );
+        acquired
+    }
+
+    /// `ReleaseSRWLockShared` shim.
+    pub fn release_srw_lock_shared(&self, lock_addr: u64, recorder: &FlightRecorder) {
+        let srw = self.get_or_create_srw(lock_addr);
+        let mut guard = srw
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.shared_readers = guard.shared_readers.saturating_sub(1);
+        if guard.shared_readers == 0 && guard.waiting_writers > 0 {
+            srw.writers_cv.notify_one();
+        }
+        drop(guard);
+        recorder.record_hle_call(
+            "KERNEL32.dll",
+            "ReleaseSRWLockShared",
+            HleCallDisposition::Handled,
+        );
+    }
+
+    /// `InitializeConditionVariable` shim.
+    pub fn initialize_condition_variable(&self, cv_addr: u64, recorder: &FlightRecorder) {
+        let _ = self.get_or_create_cv(cv_addr);
+        recorder.record_hle_call(
+            "KERNEL32.dll",
+            "InitializeConditionVariable",
+            HleCallDisposition::Handled,
+        );
+    }
+
+    /// `SleepConditionVariableSRW` shim supporting both exclusive (`flags == 0`) and
+    /// shared (`CONDITION_VARIABLE_LOCKMODE_SHARED`) SRW lock modes and finite/infinite timeouts.
+    ///
+    /// Enqueues the waiter before releasing `lock_addr` so concurrent `WakeConditionVariable` /
+    /// `WakeAllConditionVariable` calls never lose a wakeup.
+    pub fn sleep_condition_variable_srw(
+        &self,
+        cv_addr: u64,
+        lock_addr: u64,
+        timeout_ms: u32,
+        flags: u32,
+        recorder: &FlightRecorder,
+    ) -> bool {
+        let cv_state = self.get_or_create_cv(cv_addr);
+        let shared_mode = (flags & CONDITION_VARIABLE_LOCKMODE_SHARED) != 0;
+        let waiter = WaiterNode::new();
+
+        // Enqueue BEFORE releasing the SRW lock so any waker that acquires the lock
+        // afterwards is guaranteed to observe this waiter.
+        {
+            let mut q = cv_state
+                .waiters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            q.push_back(Arc::clone(&waiter));
+        }
+
+        if shared_mode {
+            self.release_srw_lock_shared(lock_addr, recorder);
+        } else {
+            self.release_srw_lock_exclusive(lock_addr, recorder);
+        }
+
+        let woken = wait_on_node(&waiter, timeout_ms, || {
+            let mut q = cv_state
+                .waiters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            q.retain(|entry| !Arc::ptr_eq(entry, &waiter));
+            let mut st = waiter
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.woken {
+                true
+            } else {
+                st.cancelled = true;
+                false
+            }
+        });
+
+        if shared_mode {
+            self.acquire_srw_lock_shared(lock_addr, recorder);
+        } else {
+            self.acquire_srw_lock_exclusive(lock_addr, recorder);
+        }
+
+        recorder.record_hle_call(
+            "KERNEL32.dll",
+            "SleepConditionVariableSRW",
+            HleCallDisposition::Handled,
+        );
+        woken
+    }
+
+    /// `WakeConditionVariable` shim — wakes at most one active waiter without losing signals.
+    pub fn wake_condition_variable(&self, cv_addr: u64, recorder: &FlightRecorder) {
+        let cv_state = self.get_or_create_cv(cv_addr);
+        {
+            let mut q = cv_state
+                .waiters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while let Some(node) = q.pop_front() {
+                if node.try_wake() {
+                    break;
+                }
+            }
+        }
+        recorder.record_hle_call(
+            "KERNEL32.dll",
+            "WakeConditionVariable",
+            HleCallDisposition::Handled,
+        );
+    }
+
+    /// `WakeAllConditionVariable` shim — wakes all currently queued waiters.
+    pub fn wake_all_condition_variable(&self, cv_addr: u64, recorder: &FlightRecorder) {
+        let cv_state = self.get_or_create_cv(cv_addr);
+        {
+            let mut q = cv_state
+                .waiters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while let Some(node) = q.pop_front() {
+                let _ = node.try_wake();
+            }
+        }
+        recorder.record_hle_call(
+            "KERNEL32.dll",
+            "WakeAllConditionVariable",
+            HleCallDisposition::Handled,
+        );
+    }
+
+    /// `WaitOnAddress` shim backed by a caller-supplied atomic/memory byte reader.
+    ///
+    /// Performs the value comparison and waiter insertion under the address shard mutex so
+    /// concurrent `WakeByAddressSingle`/`WakeByAddressAll` calls cannot drop wakeups.
+    pub fn wait_on_address_with_reader<F>(
+        &self,
+        addr: u64,
+        compare_bytes: &[u8],
+        timeout_ms: u32,
+        mut read_current: F,
+        recorder: &FlightRecorder,
+    ) -> bool
+    where
+        F: FnMut(u64, &mut [u8]) -> bool,
+    {
+        let size = compare_bytes.len();
+        if !matches!(size, 1 | 2 | 4 | 8) {
+            recorder.record_hle_call(
+                "API-MS-WIN-CORE-SYNCH-L1-2-0.dll",
+                "WaitOnAddress",
+                HleCallDisposition::Handled,
+            );
+            return false;
+        }
+
+        let shard = &self.addr_wait_shards[addr_wait_shard(addr)];
+        let waiter = {
+            let mut map = shard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut current = [0u8; 8];
+            if !read_current(addr, &mut current[..size]) {
+                recorder.record_hle_call(
+                    "API-MS-WIN-CORE-SYNCH-L1-2-0.dll",
+                    "WaitOnAddress",
+                    HleCallDisposition::Handled,
+                );
+                return false;
+            }
+            if &current[..size] != compare_bytes {
+                recorder.record_hle_call(
+                    "API-MS-WIN-CORE-SYNCH-L1-2-0.dll",
+                    "WaitOnAddress",
+                    HleCallDisposition::Handled,
+                );
+                return true;
+            }
+            let node = WaiterNode::new();
+            map.entry(addr).or_default().push_back(Arc::clone(&node));
+            node
+        };
+
+        let woken = wait_on_node(&waiter, timeout_ms, || {
+            let mut map = shard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(q) = map.get_mut(&addr) {
+                q.retain(|entry| !Arc::ptr_eq(entry, &waiter));
+                if q.is_empty() {
+                    map.remove(&addr);
+                }
+            }
+            let mut st = waiter
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.woken {
+                true
+            } else {
+                st.cancelled = true;
+                false
+            }
+        });
+
+        recorder.record_hle_call(
+            "API-MS-WIN-CORE-SYNCH-L1-2-0.dll",
+            "WaitOnAddress",
+            HleCallDisposition::Handled,
+        );
+        woken
+    }
+
+    /// `WaitOnAddress` shim reading current bytes from [`crate::vmem::GuestVmemManager`].
+    pub fn wait_on_address_vmem(
+        &self,
+        addr: u64,
+        compare_bytes: &[u8],
+        timeout_ms: u32,
+        vmem: &crate::vmem::GuestVmemManager,
+        recorder: &FlightRecorder,
+    ) -> bool {
+        self.wait_on_address_with_reader(
+            addr,
+            compare_bytes,
+            timeout_ms,
+            |guest_addr, dst| match vmem.read_guest_bytes(guest_addr, dst.len()) {
+                Ok(bytes) if bytes.len() == dst.len() => {
+                    dst.copy_from_slice(&bytes);
+                    true
+                }
+                _ => false,
+            },
+            recorder,
+        )
+    }
+
+    /// `WakeByAddressSingle` shim — wakes one waiter parked on `addr`.
+    pub fn wake_by_address_single(&self, addr: u64, recorder: &FlightRecorder) {
+        let shard = &self.addr_wait_shards[addr_wait_shard(addr)];
+        {
+            let mut map = shard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(q) = map.get_mut(&addr) {
+                while let Some(node) = q.pop_front() {
+                    if node.try_wake() {
+                        break;
+                    }
+                }
+                if q.is_empty() {
+                    map.remove(&addr);
+                }
+            }
+        }
+        recorder.record_hle_call(
+            "API-MS-WIN-CORE-SYNCH-L1-2-0.dll",
+            "WakeByAddressSingle",
+            HleCallDisposition::Handled,
+        );
+    }
+
+    /// `WakeByAddressAll` shim — wakes all waiters parked on `addr`.
+    pub fn wake_by_address_all(&self, addr: u64, recorder: &FlightRecorder) {
+        let shard = &self.addr_wait_shards[addr_wait_shard(addr)];
+        {
+            let mut map = shard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(mut q) = map.remove(&addr) {
+                while let Some(node) = q.pop_front() {
+                    let _ = node.try_wake();
+                }
+            }
+        }
+        recorder.record_hle_call(
+            "API-MS-WIN-CORE-SYNCH-L1-2-0.dll",
+            "WakeByAddressAll",
             HleCallDisposition::Handled,
         );
     }
@@ -927,6 +1361,64 @@ fn wait_single_obj(obj: &SyncObject, timeout_ms: u32) -> u32 {
     }
 }
 
+fn wait_on_node<C>(node: &WaiterNode, timeout_ms: u32, on_timeout: C) -> bool
+where
+    C: FnOnce() -> bool,
+{
+    if timeout_ms == 0 {
+        let st = node
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if st.woken {
+            return true;
+        }
+        drop(st);
+        return on_timeout();
+    }
+
+    let deadline = if timeout_ms == INFINITE {
+        None
+    } else {
+        Some(Instant::now() + Duration::from_millis(u64::from(timeout_ms)))
+    };
+
+    let mut st = node
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while !st.woken {
+        match deadline {
+            None => {
+                st = node
+                    .cv
+                    .wait(st)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            Some(dl) => {
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    drop(st);
+                    return on_timeout();
+                }
+                let (next_st, tr) = node
+                    .cv
+                    .wait_timeout(st, rem)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                st = next_st;
+                if st.woken {
+                    return true;
+                }
+                if tr.timed_out() {
+                    drop(st);
+                    return on_timeout();
+                }
+            }
+        }
+    }
+    true
+}
+
 struct WorkerPoolInner {
     queue: Mutex<VecDeque<Box<dyn FnOnce() + Send>>>,
     cv: Condvar,
@@ -1095,5 +1587,304 @@ mod tests {
         assert!(rt.tls_free(slot, &rec));
         assert!(rt.close_handle(gate, &rec));
         assert_eq!(rec.snapshot(64).rows_lost, 0);
+    }
+
+    #[test]
+    fn srwlock_shared_allows_concurrent_readers_and_excludes_writers() {
+        let rt = Arc::new(ThreadingRuntime::default());
+        let rec = test_recorder();
+        let lock_addr = 0x2000_1000u64;
+        rt.initialize_srw_lock(lock_addr, &rec);
+
+        let active_readers = Arc::new(AtomicU32::new(0));
+        let max_concurrent_readers = Arc::new(AtomicU32::new(0));
+        let all_readers_inside = Arc::new((Mutex::new(0u32), Condvar::new()));
+
+        let mut reader_handles = Vec::new();
+        for _ in 0..4 {
+            let rt_c = Arc::clone(&rt);
+            let rec_c = rec.clone();
+            let active_c = Arc::clone(&active_readers);
+            let max_c = Arc::clone(&max_concurrent_readers);
+            let barrier_c = Arc::clone(&all_readers_inside);
+            reader_handles.push(thread::spawn(move || {
+                rt_c.acquire_srw_lock_shared(lock_addr, &rec_c);
+                let prev = active_c.fetch_add(1, Ordering::SeqCst);
+                let cur = prev + 1;
+                max_c.fetch_max(cur, Ordering::SeqCst);
+
+                // Wait until all 4 readers concurrently hold the shared lock.
+                let (mu, cv) = &*barrier_c;
+                let mut arrived = mu.lock().unwrap();
+                *arrived += 1;
+                if *arrived == 4 {
+                    cv.notify_all();
+                } else {
+                    while *arrived < 4 {
+                        arrived = cv.wait(arrived).unwrap();
+                    }
+                }
+                drop(arrived);
+
+                // TryAcquireSRWLockExclusive must fail while shared readers hold the lock.
+                assert!(!rt_c.try_acquire_srw_lock_exclusive(lock_addr, &rec_c));
+
+                active_c.fetch_sub(1, Ordering::SeqCst);
+                rt_c.release_srw_lock_shared(lock_addr, &rec_c);
+            }));
+        }
+
+        for h in reader_handles {
+            h.join().unwrap();
+        }
+        assert_eq!(max_concurrent_readers.load(Ordering::SeqCst), 4);
+        assert!(rt.try_acquire_srw_lock_exclusive(lock_addr, &rec));
+        assert!(!rt.try_acquire_srw_lock_shared(lock_addr, &rec));
+        rt.release_srw_lock_exclusive(lock_addr, &rec);
+        assert_eq!(rec.snapshot(128).rows_lost, 0);
+    }
+
+    #[test]
+    fn condition_variable_srw_timeout_and_wake_all_semantics() {
+        let rt = Arc::new(ThreadingRuntime::default());
+        let rec = test_recorder();
+        let lock_addr = 0x2000_2000u64;
+        let cv_addr = 0x2000_2010u64;
+        rt.initialize_srw_lock(lock_addr, &rec);
+        rt.initialize_condition_variable(cv_addr, &rec);
+
+        // Timed wait with no signal must return false and re-acquire lock.
+        rt.acquire_srw_lock_exclusive(lock_addr, &rec);
+        let woken = rt.sleep_condition_variable_srw(cv_addr, lock_addr, 15, 0, &rec);
+        assert!(!woken);
+        assert!(!rt.try_acquire_srw_lock_exclusive(lock_addr, &rec));
+        rt.release_srw_lock_exclusive(lock_addr, &rec);
+
+        // WakeAllConditionVariable wakes multiple shared-mode sleepers.
+        let ready = Arc::new(AtomicU32::new(0));
+        let signaled = Arc::new(Mutex::new(false));
+        let mut waiters = Vec::new();
+        for _ in 0..4 {
+            let rt_c = Arc::clone(&rt);
+            let rec_c = rec.clone();
+            let ready_c = Arc::clone(&ready);
+            let sig_c = Arc::clone(&signaled);
+            waiters.push(thread::spawn(move || {
+                rt_c.acquire_srw_lock_shared(lock_addr, &rec_c);
+                ready_c.fetch_add(1, Ordering::SeqCst);
+                while !*sig_c.lock().unwrap() {
+                    assert!(rt_c.sleep_condition_variable_srw(
+                        cv_addr,
+                        lock_addr,
+                        2_000,
+                        CONDITION_VARIABLE_LOCKMODE_SHARED,
+                        &rec_c,
+                    ));
+                }
+                rt_c.release_srw_lock_shared(lock_addr, &rec_c);
+            }));
+        }
+
+        while ready.load(Ordering::SeqCst) < 4 {
+            thread::yield_now();
+        }
+        rt.acquire_srw_lock_exclusive(lock_addr, &rec);
+        *signaled.lock().unwrap() = true;
+        rt.release_srw_lock_exclusive(lock_addr, &rec);
+        rt.wake_all_condition_variable(cv_addr, &rec);
+
+        for w in waiters {
+            w.join().unwrap();
+        }
+        assert_eq!(rec.snapshot(128).rows_lost, 0);
+    }
+
+    #[test]
+    fn wait_on_address_mismatch_timeout_and_wake_single_all() {
+        let rt = Arc::new(ThreadingRuntime::default());
+        let rec = test_recorder();
+        let word = Arc::new(AtomicU32::new(7));
+        let addr = 0x2000_3000u64;
+
+        // Immediate mismatch returns true without sleeping.
+        let cmp_other = 99u32.to_le_bytes();
+        assert!(rt.wait_on_address_with_reader(
+            addr,
+            &cmp_other,
+            5_000,
+            |_, dst| {
+                dst.copy_from_slice(&word.load(Ordering::SeqCst).to_le_bytes());
+                true
+            },
+            &rec,
+        ));
+
+        // Matching value with short timeout returns false.
+        let cmp_seven = 7u32.to_le_bytes();
+        assert!(!rt.wait_on_address_with_reader(
+            addr,
+            &cmp_seven,
+            15,
+            |_, dst| {
+                dst.copy_from_slice(&word.load(Ordering::SeqCst).to_le_bytes());
+                true
+            },
+            &rec,
+        ));
+
+        // Concurrent WakeByAddressAll unblocks all waiters.
+        let woken_count = Arc::new(AtomicU32::new(0));
+        let mut threads = Vec::new();
+        for _ in 0..3 {
+            let rt_c = Arc::clone(&rt);
+            let rec_c = rec.clone();
+            let word_c = Arc::clone(&word);
+            let wc_c = Arc::clone(&woken_count);
+            threads.push(thread::spawn(move || {
+                while word_c.load(Ordering::SeqCst) == 7 {
+                    assert!(rt_c.wait_on_address_with_reader(
+                        addr,
+                        &7u32.to_le_bytes(),
+                        2_000,
+                        |_, dst| {
+                            dst.copy_from_slice(&word_c.load(Ordering::SeqCst).to_le_bytes());
+                            true
+                        },
+                        &rec_c,
+                    ));
+                }
+                wc_c.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+
+        thread::sleep(Duration::from_millis(10));
+        word.store(42, Ordering::SeqCst);
+        rt.wake_by_address_all(addr, &rec);
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(woken_count.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn eight_thread_sync_stress_4000_handoffs_zero_lost_wakeups() {
+        let rt = Arc::new(ThreadingRuntime::default());
+        let rec = test_recorder();
+        let lock_addr = 0x3000_1000u64;
+        let cv_addr = 0x3000_1010u64;
+        let addr_key = 0x3000_2000u64;
+        rt.initialize_srw_lock(lock_addr, &rec);
+        rt.initialize_condition_variable(cv_addr, &rec);
+
+        // 8 threads total:
+        // - 4 producer/consumer CV+SRWLock threads performing 2,400 exclusive/shared handoffs
+        // - 4 WaitOnAddress/WakeByAddressSingle ping-pong threads performing 2,400 wake handoffs
+        // Total >= 4,800 concurrent wait/wake & reader/writer handoffs.
+        const CV_HANDOFFS: u64 = 2_400;
+        const ADDR_HANDOFFS: u32 = 2_400;
+
+        let start_t = Instant::now();
+        let cv_turn = Arc::new(AtomicU64::new(0));
+        struct SyncCell(std::cell::UnsafeCell<u64>);
+        unsafe impl Sync for SyncCell {}
+        let protected_cell = Arc::new(SyncCell(std::cell::UnsafeCell::new(0)));
+
+        let addr_turn = Arc::new(AtomicU32::new(0));
+        let completed_handoffs = Arc::new(AtomicU64::new(0));
+
+        let mut handles = Vec::with_capacity(8);
+
+        // 4 threads (IDs 0..4) on SRWLock (shared reads + exclusive writes) + ConditionVariableSRW.
+        for tid in 0..4u64 {
+            let rt_c = Arc::clone(&rt);
+            let rec_c = rec.clone();
+            let turn_c = Arc::clone(&cv_turn);
+            let cell_c = Arc::clone(&protected_cell);
+            let done_c = Arc::clone(&completed_handoffs);
+            handles.push(thread::spawn(move || loop {
+                rt_c.acquire_srw_lock_exclusive(lock_addr, &rec_c);
+                loop {
+                    let cur = turn_c.load(Ordering::SeqCst);
+                    if cur >= CV_HANDOFFS {
+                        rt_c.release_srw_lock_exclusive(lock_addr, &rec_c);
+                        rt_c.wake_all_condition_variable(cv_addr, &rec_c);
+                        return;
+                    }
+                    if cur % 4 == tid {
+                        unsafe {
+                            let p = cell_c.0.get();
+                            assert_eq!(*p, cur);
+                            *p = cur + 1;
+                        }
+                        turn_c.store(cur + 1, Ordering::SeqCst);
+                        done_c.fetch_add(1, Ordering::Relaxed);
+                        rt_c.release_srw_lock_exclusive(lock_addr, &rec_c);
+                        rt_c.wake_all_condition_variable(cv_addr, &rec_c);
+                        break;
+                    }
+                    assert!(
+                        rt_c.sleep_condition_variable_srw(cv_addr, lock_addr, 5_000, 0, &rec_c),
+                        "SRW/CV handoff timed out (lost wakeup or deadlock)"
+                    );
+                }
+                // Also verify concurrent shared read path sees valid monotonic state.
+                rt_c.acquire_srw_lock_shared(lock_addr, &rec_c);
+                let observed = unsafe { *cell_c.0.get() };
+                assert!(observed <= CV_HANDOFFS);
+                rt_c.release_srw_lock_shared(lock_addr, &rec_c);
+            }));
+        }
+
+        // 4 threads (IDs 0..4) on WaitOnAddress / WakeByAddressAll ring handoff.
+        for tid in 0..4u32 {
+            let rt_c = Arc::clone(&rt);
+            let rec_c = rec.clone();
+            let turn_c = Arc::clone(&addr_turn);
+            let done_c = Arc::clone(&completed_handoffs);
+            handles.push(thread::spawn(move || loop {
+                let cur = turn_c.load(Ordering::SeqCst);
+                if cur >= ADDR_HANDOFFS {
+                    rt_c.wake_by_address_all(addr_key, &rec_c);
+                    return;
+                }
+                if cur % 4 == tid {
+                    turn_c.store(cur + 1, Ordering::SeqCst);
+                    done_c.fetch_add(1, Ordering::Relaxed);
+                    rt_c.wake_by_address_all(addr_key, &rec_c);
+                } else {
+                    let cmp = cur.to_le_bytes();
+                    assert!(
+                        rt_c.wait_on_address_with_reader(
+                            addr_key,
+                            &cmp,
+                            5_000,
+                            |_, dst| {
+                                dst.copy_from_slice(&turn_c.load(Ordering::SeqCst).to_le_bytes());
+                                true
+                            },
+                            &rec_c,
+                        ),
+                        "WaitOnAddress handoff timed out (lost wakeup)"
+                    );
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("worker thread panicked");
+        }
+
+        let elapsed = start_t.elapsed();
+        assert_eq!(unsafe { *protected_cell.0.get() }, CV_HANDOFFS);
+        assert_eq!(addr_turn.load(Ordering::SeqCst), ADDR_HANDOFFS);
+        assert_eq!(
+            completed_handoffs.load(Ordering::Relaxed),
+            CV_HANDOFFS + u64::from(ADDR_HANDOFFS)
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "8-thread 4,800-handoff stress exceeded bounded latency: {elapsed:?}"
+        );
+        assert_eq!(rec.snapshot(256).rows_lost, 0);
     }
 }

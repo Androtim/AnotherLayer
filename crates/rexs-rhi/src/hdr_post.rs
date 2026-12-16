@@ -882,32 +882,32 @@ pub fn reference_m6_hdr_drs_rgba8(
     }
 }
 
-struct SpirvBuilder {
+pub(crate) struct SpirvBuilder {
     words: Vec<u32>,
     next_id: u32,
 }
 
 impl SpirvBuilder {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             words: vec![0x0723_0203, 0x0001_0500, 0, 0, 0],
             next_id: 1,
         }
     }
 
-    fn id(&mut self) -> u32 {
+    pub(crate) fn id(&mut self) -> u32 {
         let v = self.next_id;
         self.next_id += 1;
         v
     }
 
-    fn emit(&mut self, opcode: u16, operands: &[u32]) {
+    pub(crate) fn emit(&mut self, opcode: u16, operands: &[u32]) {
         let wc = (operands.len() + 1) as u32;
         self.words.push((wc << 16) | u32::from(opcode));
         self.words.extend_from_slice(operands);
     }
 
-    fn emit_str_words(dst: &mut Vec<u32>, s: &str) {
+    pub(crate) fn emit_str_words(dst: &mut Vec<u32>, s: &str) {
         let bytes = s.as_bytes();
         let word_len = (bytes.len() + 1).div_ceil(4);
         for w in 0..word_len {
@@ -922,7 +922,7 @@ impl SpirvBuilder {
         }
     }
 
-    fn ext_inst_import(&mut self, name: &str) -> u32 {
+    pub(crate) fn ext_inst_import(&mut self, name: &str) -> u32 {
         let id = self.id();
         let mut ops = vec![id];
         Self::emit_str_words(&mut ops, name);
@@ -930,14 +930,20 @@ impl SpirvBuilder {
         id
     }
 
-    fn entry_point(&mut self, exec_model: u32, fn_id: u32, name: &str, interfaces: &[u32]) {
+    pub(crate) fn entry_point(
+        &mut self,
+        exec_model: u32,
+        fn_id: u32,
+        name: &str,
+        interfaces: &[u32],
+    ) {
         let mut ops = vec![exec_model, fn_id];
         Self::emit_str_words(&mut ops, name);
         ops.extend_from_slice(interfaces);
         self.emit(15, &ops);
     }
 
-    fn finish(mut self) -> Vec<u32> {
+    pub(crate) fn finish(mut self) -> Vec<u32> {
         self.words[3] = self.next_id;
         self.words
     }

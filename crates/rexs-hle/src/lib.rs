@@ -77,8 +77,8 @@ pub use sys_services::{
     DEFAULT_LOCAL_USER_ID, WIN32_QPC_FREQUENCY_HZ,
 };
 pub use threading::{
-    AsyncWorkerPool, ThreadingRuntime, INFINITE, TLS_OUT_OF_INDEXES, WAIT_FAILED, WAIT_OBJECT_0,
-    WAIT_TIMEOUT,
+    AsyncWorkerPool, ThreadingRuntime, CONDITION_VARIABLE_LOCKMODE_SHARED, INFINITE,
+    TLS_OUT_OF_INDEXES, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 pub use vfs::{SeekOrigin, VfsHandle, VfsMount, VfsRouter};
 pub use video_bridge::{
@@ -1337,5 +1337,135 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rec.snapshot(32).rows_lost, 0);
+    }
+
+    #[test]
+    fn hle_dispatch_shared_srw_condvar_and_vmem_wait_on_address() {
+        let rec = test_recorder();
+        let ctx = std::sync::Arc::new(std::sync::Mutex::new(
+            HleRuntimeContext::new(HleRuntimeConfig::default()).unwrap(),
+        ));
+        let addr = {
+            let g = ctx.lock().unwrap();
+            let p = g
+                .vmem
+                .virtual_alloc(None, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+                .unwrap();
+            g.vmem.write_guest_bytes(p, &10u32.to_le_bytes()).unwrap();
+            p
+        };
+
+        assert_eq!(
+            classify_import(
+                "API-MS-WIN-CORE-SYNCH-L1-2-0.dll",
+                &ImportSymbol::ByName {
+                    hint: 0,
+                    name: "WaitOnAddress".to_owned(),
+                },
+            ),
+            ImportResolution::HleImplemented
+        );
+        assert_eq!(
+            classify_import(
+                "kernel32.dll",
+                &ImportSymbol::ByName {
+                    hint: 0,
+                    name: "SleepConditionVariableSRW".to_owned(),
+                },
+            ),
+            ImportResolution::HleImplemented
+        );
+
+        let srw_addr = addr + 64;
+        let cv_addr = addr + 128;
+
+        HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "kernel32.dll",
+            "InitializeSRWLock",
+            HleCallArgs::SrwLock(srw_addr),
+            &rec,
+        )
+        .unwrap();
+        HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "kernel32.dll",
+            "InitializeConditionVariable",
+            HleCallArgs::ConditionVariable(cv_addr),
+            &rec,
+        )
+        .unwrap();
+
+        // AcquireSRWLockShared -> SleepConditionVariableSRW timeout -> ReleaseSRWLockShared
+        HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "kernel32.dll",
+            "AcquireSRWLockShared",
+            HleCallArgs::SrwLock(srw_addr),
+            &rec,
+        )
+        .unwrap();
+        let timed_out = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "kernel32.dll",
+            "SleepConditionVariableSRW",
+            HleCallArgs::SleepConditionVariableSrw {
+                cv_addr,
+                lock_addr: srw_addr,
+                timeout_ms: 5,
+                flags: CONDITION_VARIABLE_LOCKMODE_SHARED,
+            },
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(timed_out.value, HleCallValue::Bool(false));
+        HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "kernel32.dll",
+            "ReleaseSRWLockShared",
+            HleCallArgs::SrwLock(srw_addr),
+            &rec,
+        )
+        .unwrap();
+
+        // Concurrent WaitOnAddress over GuestVmemManager + WakeByAddressSingle
+        let ctx_w = std::sync::Arc::clone(&ctx);
+        let rec_w = rec.clone();
+        let waiter = std::thread::spawn(move || {
+            HleDispatchTable::dispatch_shared(
+                &ctx_w,
+                None,
+                "API-MS-WIN-CORE-SYNCH-L1-2-0.dll",
+                "WaitOnAddress",
+                HleCallArgs::WaitOnAddress {
+                    addr,
+                    compare_bytes: 10u32.to_le_bytes().to_vec(),
+                    timeout_ms: 2_000,
+                },
+                &rec_w,
+            )
+            .unwrap()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        {
+            let g = ctx.lock().unwrap();
+            g.vmem.write_guest_bytes(addr, &20u32.to_le_bytes()).unwrap();
+        }
+        HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "API-MS-WIN-CORE-SYNCH-L1-2-0.dll",
+            "WakeByAddressSingle",
+            HleCallArgs::Address(addr),
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(waiter.join().unwrap().value, HleCallValue::Bool(true));
+        assert_eq!(rec.snapshot(64).rows_lost, 0);
     }
 }

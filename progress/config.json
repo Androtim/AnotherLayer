@@ -7,8 +7,8 @@
   "first_beta_release": "AnotherLayer Build 1",
   "beta_milestone": "M9",
   "current_stage": "Stage 7 (M6) First-Boot & Graphics Readiness Active (6 of 10 Stages Complete — M0–M5 Done!)",
-  "status_note": "6 of 10 stages complete (M0–M5 100% done after @arthurvanl's pure-std Linux evdev stack in PRs #20–#22 completed Stage 5 / M4!) and Stage 7 (M6) active: Entry #23 hardened xtask policy against newly observed 2026-12-15 DMCA triggers, added DispatchIndirect + maxComputeWorkGroupCount safety pre-clamping to GuestCommandList & PM4, and verified a live 4-pass Vulkan 1.4 2-Cascade Directional Soft Shadow Map (CSM + 3x3 PCF) + vkCmdDispatchIndirect pipeline on RTX 4060 Ti (--m6-csm-indirect, Vulkan-only Windows+Linux: indirect=2, clamped=1 [999,999,999->64], proof=256/256, near_sh=23,994 px, far_sh=12,285 px, soft_pcf_edges=3,993 px, contrast=3.22x, SSIM=0.999991, 0 inversions, 1,382 us GPU, rows_lost == 0).",
-  "plain_status_note": "6 of 10 stages complete (Stages 1–6 all done!) and Stage 7 (First Boot & Early Rendering) is moving fast! Entry #23 hardened our automated policy guard against newly observed DMCA phrases, added GPU indirect compute dispatch (vkCmdDispatchIndirect) with hardware bounds pre-clamping, and verified 2-cascade soft directional shadow maps (CSM + 3x3 PCF) on our RTX 4060 Ti (SSIM = 0.999991, 3,993 smooth penumbra pixels, zero crashes).",
+  "status_note": "6 of 10 stages complete (M0–M5 100% done after @arthurvanl's pure-std Linux evdev stack in PRs #20–#22 completed Stage 5 / M4!) and Stage 7 (M6) active: Entry #24 shipped a 4-pass Vulkan 1.4 GPU-Driven Frustum + Hi-Z Depth Pyramid Occlusion Culling pipeline verified live on RTX 4060 Ti (--m6-gpu-cull-hiz: 288 instances -> 103 frustum culled + 89 Hi-Z occluded + 96 surviving via vkCmdDrawIndexedIndirect, SSIM = 1.000000, diff_pixels = 0, zero_visual_pop = true, 613 us GPU, rows_lost == 0) plus race-free HLE SRWLock shared/exclusive, ConditionVariableSRW, and WaitOnAddress guest sync primitives (8-thread 4,800-handoff stress PASS, 0 lost wakeups).",
+  "plain_status_note": "6 of 10 stages complete (Stages 1–6 all done!) and Stage 7 (First Boot & Early Rendering) just took another big leap! Entry #24 built a GPU-driven Frustum + Hi-Z Depth Pyramid culling pipeline (skipping 192 out of 288 3D objects that are off-screen or hidden behind walls with pixel-identical SSIM = 1.000000 in 613 us on RTX 4060 Ti) and added race-free multi-threaded reader/writer locks, condition variables, and WaitOnAddress synchronization (4,800 concurrent handoffs across 8 threads with zero lost wakeups).",
   "repo_visibility": "public",
   "contact_email": "contact@minixs.dev",
   "planned_public_domain": "progress.minixs.dev",
@@ -21,11 +21,20 @@
       "os": "Windows (64-bit)",
       "backends": ["Vulkan 1.4.357", "DirectX 12"],
       "m2_bringup_status": "pass",
-      "m2_bringup_label": "VERIFIED: M0–M3, M5 + M6 CSM+PCF Indirect, Wave Ballot, HDR/DRS & 120s Async",
+      "m2_bringup_label": "VERIFIED: M0–M3, M5 + M6 GPU Cull+Hi-Z, CSM+PCF, Wave Ballot, HDR/DRS & 120s Async",
       "m4_4k_parity_status": "pass",
       "m4_4k_parity_label": "4K RT OFF/ON: Passed (SSIM 1.000000)",
-      "m4_rayquery_note": "Verified across M0–M6: 4K RT OFF/ON (8.29M rays, SSIM 1.000000), M5 3-pass RenderGraph + PSO matrix (99.17%) + PM4/BDA/PreClamp (SSIM 0.999907), Entry #17 rexs-m6-boot 60-frame 8-crate boot (SSIM 0.999971), Entry #18 --m6-mrt-deferred 30-frame MRT G-Buffer + 2-Light PBR (SSIM 0.999873), Entry #19 --m6-async-endurance 120s 7,241-frame Async Compute QF=2 + MipStreamManager 2/2 recoveries (SSIM 0.999869, p50=184 us, +0.0000 MiB/min Healthy), Entry #20 --m6-async-shader-pool 180-frame 4-thread async shader pool + RXSC 10.55x warm speedup + crash bundle (p50=92 us, p99=264 us, SSIM 0.999871), Entry #21 --m6-hdr-drs 60-frame RGBA16F HDR + 2-pass Bloom + ACES Filmic + zero-realloc DRS 100%->50%->100% (peak_luma=6.506, 7,334x halo, SSIM=0.999990, p50=122 us), Entry #22 --m6-wave-ballot 64-lane RDNA2 Subgroup Ballot + FAdd (0 mismatches, max_abs_diff=0.000004, sha256 exact) + W^X VirtualAlloc/HeapAlloc + rexs-run CLI, Entry #23 --m6-csm-indirect 2-Cascade CSM + 3x3 PCF + vkCmdDispatchIndirect (indirect=2, clamped=1, proof=256/256, near_sh=23,994 px, far_sh=12,285 px, soft_pcf_edges=3,993 px, SSIM=0.999991, 0 inversions, 1,382 us GPU), 30-min 6-cycle soak (6/6 recoveries, +0.0000 MiB/min)",
+      "m4_rayquery_note": "Verified across M0–M6: 4K RT OFF/ON (8.29M rays, SSIM 1.000000), M5 3-pass RenderGraph + PSO matrix (99.17%) + PM4/BDA/PreClamp (SSIM 0.999907), Entry #17 rexs-m6-boot 60-frame 8-crate boot (SSIM 0.999971), Entry #18 --m6-mrt-deferred 30-frame MRT G-Buffer + 2-Light PBR (SSIM 0.999873), Entry #19 --m6-async-endurance 120s 7,241-frame Async Compute QF=2 + MipStreamManager 2/2 recoveries (SSIM 0.999869, p50=184 us, +0.0000 MiB/min Healthy), Entry #20 --m6-async-shader-pool 180-frame 4-thread async shader pool + RXSC 10.55x warm speedup + crash bundle (p50=92 us, p99=264 us, SSIM 0.999871), Entry #21 --m6-hdr-drs 60-frame RGBA16F HDR + 2-pass Bloom + ACES Filmic + zero-realloc DRS 100%->50%->100% (peak_luma=6.506, 7,334x halo, SSIM=0.999990, p50=122 us), Entry #22 --m6-wave-ballot 64-lane RDNA2 Subgroup Ballot + FAdd (0 mismatches, max_abs_diff=0.000004, sha256 exact) + W^X VirtualAlloc/HeapAlloc + rexs-run CLI, Entry #23 --m6-csm-indirect 2-Cascade CSM + 3x3 PCF + vkCmdDispatchIndirect (indirect=2, clamped=1, proof=256/256, near_sh=23,994 px, far_sh=12,285 px, soft_pcf_edges=3,993 px, SSIM=0.999991, 0 inversions, 1,382 us GPU), Entry #24 --m6-gpu-cull-hiz 11-mip R32_SFLOAT Hi-Z + 6-plane Frustum Culling + vkCmdDrawIndexedIndirect (288 -> 96 drawn, 103 frustum, 89 Hi-Z occluded, SSIM=1.000000, 0 diff px, 613 us GPU), 30-min 6-cycle soak (6/6 recoveries, +0.0000 MiB/min)",
       "test_runs": [
+        {
+          "id": "m6_gpu_cull_hiz",
+          "label": "M6 GPU Frustum + Hi-Z Depth Pyramid Occlusion Culling",
+          "quickLabel": "M6 GPU Cull + Hi-Z",
+          "quick": true,
+          "stage": "Stage 7 (M6)",
+          "path": "traces/m6-gpu-cull-hiz-hardware.json",
+          "desc": "4-pass Vulkan 1.4 pipeline on RTX 4060 Ti: 1280x720 D32_SFLOAT occluder depth pre-pass -> 11-mip R32_SFLOAT conservative max Hi-Z pyramid -> compute 6-plane frustum + Hi-Z occlusion culling & atomic compaction across 288 instances -> vkCmdDrawIndexedIndirect (103 frustum culled, 89 Hi-Z occluded, 96 drawn, SSIM 1.000000 vs unculled, 0 diff px, 613 us GPU)."
+        },
         {
           "id": "m6_csm_indirect",
           "label": "M6 2-Cascade Soft CSM Shadows (3x3 PCF) & Indirect Compute",

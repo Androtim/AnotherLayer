@@ -39,6 +39,7 @@
 - [Entry #21 — 2026-12-16: Stage 7 (`M6`) HDR Post-Processing & Closed-Loop Dynamic Resolution Scaling (`--m6-hdr-drs`, Block N)](#entry-21--2026-12-16-stage-7-m6-hdr-post-processing--closed-loop-dynamic-resolution-scaling---m6-hdr-drs-block-n)
 - [Entry #22 — 2026-12-16: Stage 7 (`M6`) Guest Virtual Memory & Win64 Heap (`W^X`), RDNA2 Subgroup Ballot / Wave Reductions & Unified `rexs-run` CLI (Block O)](#entry-22--2026-12-16-stage-7-m6-guest-virtual-memory--win64-heap-wx-rdna2-subgroup-ballot--wave-reductions--unified-rexs-run-cli-block-o)
 - [Entry #23 — 2026-12-16: Stage 7 (`M6`) 2-Cascade Directional Soft Shadow Maps (`CSM + 3×3 PCF`), `vkCmdDispatchIndirect` Pre-Clamping & Hardened `xtask policy` (Block P)](#entry-23--2026-12-16-stage-7-m6-2-cascade-directional-soft-shadow-maps-csm--33-pcf-vkcmddispatchindirect-pre-clamping--hardened-xtask-policy-block-p)
+- [Entry #24 — 2026-12-16: Stage 7 (`M6`) GPU-Driven Frustum + Hi-Z Depth Pyramid Occlusion Culling & Multi-Threaded Guest Sync (`SRWLock`, `ConditionVariableSRW`, `WaitOnAddress`) (Block Q)](#entry-24--2026-12-16-stage-7-m6-gpu-driven-frustum--hi-z-depth-pyramid-occlusion-culling--multi-threaded-guest-sync-srwlock-conditionvariablesrw-waitonaddress-block-q)
 - [Specifications, Citations & Credits](#specifications-citations--credits)
 
 ---
@@ -1548,6 +1549,68 @@ A single shadow map stretched across an entire outdoor courtyard looks blocky up
 
 ---
 
+## Entry #24 — 2026-12-16: Stage 7 (`M6`) GPU-Driven Frustum + Hi-Z Depth Pyramid Occlusion Culling & Multi-Threaded Guest Sync (`SRWLock`, `ConditionVariableSRW`, `WaitOnAddress`) (Block Q)
+
+### Why GPU Occlusion Culling & Race-Free Guest Sync Matter (In Plain English)
+Drawing hundreds of hidden objects behind solid walls wastes GPU vertex and pixel time, while modern multi-threaded engines rely on lightweight reader/writer locks, condition variables, and address waits that spin up dozens of worker threads without burning CPU cores:
+
+1. **4-Pass GPU-Driven Frustum + Hi-Z Occlusion Culling (`crates/rexs-rhi/src/gpu_cull_hiz.rs`):** Instead of sending every 3D object in the world to the rasterizer, Pass 1 draws foreground occluder walls and pillars into a `1280×720 D32_SFLOAT` depth buffer. Pass 2 downsamples that depth map through an **11-level `R32_SFLOAT` Hi-Z depth pyramid** (`1280×720` down to `1×1`) using a conservative `max` compute reduction for standard `[0, 1]` Vulkan depth. Pass 3 tests all **288 instanced 3D objects** against the 6 view-frustum planes and the Hi-Z mip covering each object's projected screen box, compacting only visible objects into an output buffer and writing the exact `VkDrawIndexedIndirectCommand.instanceCount`. Pass 4 draws the surviving objects via **`vkCmdDrawIndexedIndirect`** and matches an unculled 288-object reference draw **pixel for pixel (`SSIM = 1.000000`, `0` differing pixels, `0` visual pop)**.
+2. **Multi-Threaded Guest Synchronization (`crates/rexs-hle/src/threading.rs`, `resolver.rs`, `runtime.rs`, `binder.rs`):** Added writer-preferring shared/exclusive `SRWLock` (`AcquireSRWLockShared`/`ReleaseSRWLockShared`/`TryAcquireSRWLock*`), enqueue-before-unlock `SleepConditionVariableSRW`/`WakeConditionVariable`/`WakeAllConditionVariable` (supporting both exclusive and `CONDITION_VARIABLE_LOCKMODE_SHARED` modes plus timeouts), and a 64-shard address-keyed `WaitOnAddress`/`WakeByAddressSingle`/`WakeByAddressAll` wait table with zero busy-wait spinlocks.
+
+### 24.1 4-Pass GPU Frustum + Hi-Z Pyramid Pipeline (`--m6-gpu-cull-hiz`)
+- **Pass 1 (`1280×720 D32_SFLOAT` Occluder Depth Pre-Pass):** Renders 3 foreground monolith walls (slate left wall, sandstone center obelisk, terracotta right wall) plus ground floor slab into `D32_SFLOAT`.
+- **Pass 2 (`11`-Mip `R32_SFLOAT` Compute Hi-Z Pyramid):** Pass 2a copies `D32_SFLOAT` to mip `0` (`1280×720`), and Pass 2b runs a 10-step conservative `max` compute reduction down to `1×1` (`1280×720 → 640×360 → … → 80×45 → 40×22 → … → 1×1`) with branchless odd-dimension border coverage so no trailing depth column or row is ever skipped.
+- **Pass 3 (6-Plane Frustum + Hi-Z Compute Compaction):** Evaluates `288` 3D instances (`40` foreground cubes, `56` sky towers above the walls, `112` objects tucked behind the occluder walls, and `80` objects outside the frustum), atomically compacting surviving objects and updating `VkDrawIndexedIndirectCommand.instanceCount`.
+- **Pass 4 (`vkCmdDrawIndexedIndirect` + Pixel-Exact Parity):** Draws `96` surviving objects in `613 µs` GPU time and compares `1280×720 RGBA8` against an unculled `288`-instance draw (`SSIM = 1.000000`, `diff_pixels = 0`, `fb_sha256 == ref_sha256`, `zero_visual_pop = true`).
+
+<svg viewBox="0 0 820 232" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Stage 7 M6 4-Pass GPU Frustum and Hi-Z Depth Pyramid Occlusion Culling Pipeline">
+  <rect x="0" y="0" width="820" height="232" rx="8" fill="#fff" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="18" y="21" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#0f172a">Stage 7 (M6): 4-Pass Vulkan 1.4 GPU Frustum + Hi-Z Pyramid Culling &amp; HLE Multi-Thread Sync</text>
+  <rect x="16" y="34" width="184" height="114" rx="5" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.2"/>
+  <text x="108" y="50" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#1e3a8a">Pass 1: Depth Pre-Pass</text>
+  <text x="108" y="67" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#1e40af">1280x720 D32_SFLOAT</text>
+  <text x="108" y="81" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#1e40af">3 Foreground Occluders</text>
+  <text x="108" y="95" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#1e40af">+ Ground Floor Slab</text>
+  <text x="108" y="109" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#1d4ed8">Standard [0,1] Depth</text>
+  <text x="108" y="124" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#15803d">Clear=1.0 · LESS Test</text>
+  <rect x="212" y="34" width="184" height="114" rx="5" fill="#fff7ed" stroke="#ea580c" stroke-width="1.2"/>
+  <text x="304" y="50" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#7c2d12">Pass 2: Hi-Z Pyramid</text>
+  <text x="304" y="67" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#9a3412">11-Mip R32_SFLOAT</text>
+  <text x="304" y="81" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#9a3412">1280x720 -&gt; 1x1 Compute</text>
+  <text x="304" y="95" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#9a3412">Conservative MAX Reduce</text>
+  <text x="304" y="109" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#c2410c">Branchless Odd-Border Safe</text>
+  <text x="304" y="124" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#15803d">Sync2 Per-Mip Barriers</text>
+  <rect x="408" y="34" width="184" height="114" rx="5" fill="#fefce8" stroke="#ca8a04" stroke-width="1.2"/>
+  <text x="500" y="50" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#713f12">Pass 3: Compute Cull</text>
+  <text x="500" y="67" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#854d0e">288 3D Instances Tested</text>
+  <text x="500" y="81" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#854d0e">6 Frustum + Hi-Z 4-Tap</text>
+  <text x="500" y="95" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#854d0e">103 Frustum · 89 Hi-Z</text>
+  <text x="500" y="109" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#a16207">Atomic Compact -&gt; 96</text>
+  <text x="500" y="124" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#15803d">Writes IndirectArgs</text>
+  <rect x="604" y="34" width="200" height="114" rx="5" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.2"/>
+  <text x="704" y="50" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#14532d">Pass 4: Indirect + Sync</text>
+  <text x="704" y="67" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#166534">vkCmdDrawIndexedIndirect</text>
+  <text x="704" y="81" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#166534">96 Surviving Drawn</text>
+  <text x="704" y="95" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#166534">SRWLock Shared/Excl</text>
+  <text x="704" y="109" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#15803d">CondVarSRW + WaitOnAddr</text>
+  <text x="704" y="124" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#15803d">4,800 MT Handoffs PASS</text>
+  <rect x="16" y="160" width="788" height="58" rx="5" fill="#fef2f2" stroke="#dc2626" stroke-width="1.2"/>
+  <text x="410" y="178" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#7f1d1d">Live RTX 4060 Ti Proof (--m6-gpu-cull-hiz -&gt; progress/traces/m6-gpu-cull-hiz-hardware.json)</text>
+  <text x="410" y="195" text-anchor="middle" font-family="monospace" font-size="9" fill="#991b1b">SSIM = 1.000000 vs 288 unculled | diff_pixels = 0 | zero_visual_pop = true | gpu_us = 613 us | fb_fnv1a_64 = 0xe5ae0af6adc7a10e</text>
+  <text x="410" y="208" text-anchor="middle" font-family="monospace" font-size="9" fill="#991b1b">8-thread HLE sync stress: 4,800 handoffs (2,400 SRW/CV + 2,400 WaitOnAddress) | 0 lost wakeups | 0 deadlocks | rows_lost = 0</text>
+</svg>
+
+### 24.2 Live Verification Results (`RTX 4060 Ti`, Vulkan `1.4.357` & Multi-Thread Sync)
+
+| Verification Check / Metric | Observed Result (`RTX 4060 Ti` / `i7-13700F`) |
+| :--- | :--- |
+| **GPU Frustum + Hi-Z Culling (`--m6-gpu-cull-hiz`)** | `288` total instances (`11`-mip `R32_SFLOAT` Hi-Z `1280×720 → 1×1`) · **`103` frustum culled**, **`89` Hi-Z occluded**, **`96` surviving drawn** (`indirect_instance_count = 96`) |
+| **Pixel-Exact Parity &amp; Timings** | **`SSIM = 1.000000`** vs unculled `288`-instance draw · **`0` differing pixels**, **`max_channel_diff = 0`**, **`0` depth inversions**, **`zero_visual_pop = true`** · **`613 µs` GPU** · `rows_lost = 0` (`progress/traces/m6-gpu-cull-hiz-hardware.json`) [10] |
+| **8-Thread Guest Sync Stress (`rexs-hle`)** | **`4,800` concurrent handoffs** (`2,400` `SRWLock`/`SleepConditionVariableSRW` + `2,400` `WaitOnAddress`/`WakeByAddressAll` across `8` OS threads) · **`0` lost wakeups**, **`0` deadlocks**, bounded latency (`0.14 s` total suite), `rows_lost = 0` |
+| **Workspace Verification** | `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `xtask policy`, `xtask devlog-check`, and `xtask build-site` all PASS (`0` external crates) |
+
+---
+
 ## Specifications, Citations & Credits
 
 ### Technical Specifications & Legal References
@@ -1561,7 +1624,7 @@ A single shadow map stretched across an entire outdoor courtyard looks blocky up
 - **[7] Microsoft Corporation.** *Microsoft GDK & Win32 Public Developer Documentation* — Xbox Graphics Texture Layout (`XG` / `XGCreateTextureComputer`), Audio Hardware Acceleration (`AcpHal` / `xapu` / `chad`), `XAudio2`, `XInput` (`XInputGetState`, `XInputSetState`, `XInputGetCapabilities`), `GameInput`, and console media lifecycle interfaces.
 - **[8] Advanced Micro Devices (AMD).** *AMD FidelityFX SDK Open-Source Loader Contract* — `ffxCreateContext`, `ffxDestroyContext`, `ffxQuery`, `ffxDispatch`, quality modes, and Halton jitter guidance. `gpuopen.com/manuals/fidelityfx_sdk/`
 - **[9] European Union & French Republic.** *EU Directive 2009/24/EC (Article 6 — Software Interoperability)*; *French Law No. 2004-575 (LCEN Art. 6-III-2)*; and *General Data Protection Regulation (GDPR)*.
-- **[10] AnotherLayer Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #23, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, `m6-async-endurance-hardware.json`, `m6-async-shader-pool-hardware.json`, `m6-hdr-drs-hardware.json`, `m6-wave-ballot-hardware.json`, and `m6-csm-indirect-hardware.json`).
+- **[10] AnotherLayer Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #24, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, `progress/devlog/2026-12-16.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, `m6-async-endurance-hardware.json`, `m6-async-shader-pool-hardware.json`, `m6-hdr-drs-hardware.json`, `m6-wave-ballot-hardware.json`, `m6-csm-indirect-hardware.json`, and `m6-gpu-cull-hiz-hardware.json`).
 
 ### Credits & Acknowledgments
 

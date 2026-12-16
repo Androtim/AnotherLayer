@@ -1163,6 +1163,24 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
         );
     }
 
+    if let Some(val) = load_json(
+        root,
+        "progress/traces/m6-gpu-cull-hiz-hardware.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_live_hardware_trace(
+            &val,
+            "progress/traces/m6-gpu-cull-hiz-hardware.json",
+            &mut violations,
+        );
+        validate_m6_gpu_cull_hiz_trace(
+            &val,
+            "progress/traces/m6-gpu-cull-hiz-hardware.json",
+            &mut violations,
+        );
+    }
+
     if violations.is_empty() {
         Ok(checked)
     } else {
@@ -2434,6 +2452,48 @@ fn validate_m6_csm_indirect_trace(val: &JsonVal, path: &str, violations: &mut Ve
             rule: "devlog-schema",
             detail: "M6 CSM+Indirect trace requires `depth_occlusion_inversions == 0`".to_owned(),
         }),
+    }
+}
+
+fn validate_m6_gpu_cull_hiz_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
+    let Some(obj) = val.as_obj() else {
+        return;
+    };
+    let Some(m6) = obj.get("m6_gpu_cull_hiz").and_then(JsonVal::as_obj) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M6 GPU Cull+Hi-Z trace missing `m6_gpu_cull_hiz` object".to_owned(),
+        });
+        return;
+    };
+    for (key, min_val) in [
+        ("hiz_mip_levels", 11.0),
+        ("total_instances", 256.0),
+        ("frustum_culled", 1.0),
+        ("hiz_occluded", 1.0),
+        ("surviving_drawn", 1.0),
+        ("indirect_instance_count", 1.0),
+        ("ssim_vs_unculled", 0.9995),
+    ] {
+        match m6.get(key) {
+            Some(JsonVal::Num(n)) if *n >= min_val => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M6 GPU Cull+Hi-Z trace requires `{key} >= {min_val}`"),
+            }),
+        }
+    }
+    for zero_key in ["diff_pixels", "depth_occlusion_inversions"] {
+        match m6.get(zero_key) {
+            Some(JsonVal::Num(n)) if *n == 0.0 => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M6 GPU Cull+Hi-Z trace requires `{zero_key} == 0`"),
+            }),
+        }
     }
 }
 

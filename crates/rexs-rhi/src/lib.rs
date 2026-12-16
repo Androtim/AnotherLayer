@@ -10,6 +10,7 @@ pub mod csm_indirect;
 pub mod d3d12;
 pub mod deferred_mrt;
 pub mod drs;
+pub mod gpu_cull_hiz;
 pub mod gpu_va;
 pub mod hdr_post;
 pub mod m6_boot;
@@ -71,6 +72,14 @@ pub use deferred_mrt::{
 pub use drs::{
     DrsConfig, DrsDirection, DrsStepReport, DrsViewport, DynamicResolutionController,
     DRS_DEFAULT_HEIGHT, DRS_DEFAULT_WIDTH, DRS_MAX_SCALE, DRS_MIN_SCALE,
+};
+pub use gpu_cull_hiz::{
+    build_m6_hiz_copy_depth_comp_spv, build_m6_hiz_cull_comp_spv,
+    build_m6_hiz_downsample_comp_spv, build_m6_hiz_instanced_vert_spv,
+    build_m6_hiz_lit_frag_spv, build_m6_hiz_occluder_vert_spv, build_m6_hiz_scene,
+    execute_m6_gpu_cull_hiz, hiz_mip_dimensions, HizCullSceneData, InstanceCullGpu,
+    M6GpuCullHizRunResult, VertexInstanceCube3d, VertexOccluder3d, M6_HIZ_HEIGHT,
+    M6_HIZ_MIP_LEVELS, M6_HIZ_TOTAL_INSTANCES, M6_HIZ_WIDTH,
 };
 pub use gpu_va::{
     DirtyPageSpan, GpuVaPageTable, PageFlags, PageMapping, VaTranslation, GPU_PAGE_MASK,

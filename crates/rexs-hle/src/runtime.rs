@@ -1396,6 +1396,19 @@ pub enum HleCallArgs {
         value: u64,
     },
     SrwLock(u64),
+    ConditionVariable(u64),
+    SleepConditionVariableSrw {
+        cv_addr: u64,
+        lock_addr: u64,
+        timeout_ms: u32,
+        flags: u32,
+    },
+    WaitOnAddress {
+        addr: u64,
+        compare_bytes: Vec<u8>,
+        timeout_ms: u32,
+    },
+    Address(u64),
     CreateEvent {
         manual_reset: bool,
         initial_state: bool,
@@ -2038,6 +2051,169 @@ impl HleDispatchTable {
                     value: HleCallValue::Unit,
                 })
             }
+            "AcquireSRWLockShared" => {
+                let HleCallArgs::SrwLock(addr) = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "AcquireSRWLockShared requires HleCallArgs::SrwLock",
+                    ));
+                };
+                ctx.threading.acquire_srw_lock_shared(addr, recorder);
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Unit,
+                })
+            }
+            "ReleaseSRWLockShared" => {
+                let HleCallArgs::SrwLock(addr) = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "ReleaseSRWLockShared requires HleCallArgs::SrwLock",
+                    ));
+                };
+                ctx.threading.release_srw_lock_shared(addr, recorder);
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Unit,
+                })
+            }
+            "TryAcquireSRWLockExclusive" => {
+                let HleCallArgs::SrwLock(addr) = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "TryAcquireSRWLockExclusive requires HleCallArgs::SrwLock",
+                    ));
+                };
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Bool(
+                        ctx.threading.try_acquire_srw_lock_exclusive(addr, recorder),
+                    ),
+                })
+            }
+            "TryAcquireSRWLockShared" => {
+                let HleCallArgs::SrwLock(addr) = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "TryAcquireSRWLockShared requires HleCallArgs::SrwLock",
+                    ));
+                };
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Bool(
+                        ctx.threading.try_acquire_srw_lock_shared(addr, recorder),
+                    ),
+                })
+            }
+            "InitializeConditionVariable" => {
+                let HleCallArgs::ConditionVariable(cv_addr) = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "InitializeConditionVariable requires HleCallArgs::ConditionVariable",
+                    ));
+                };
+                ctx.threading
+                    .initialize_condition_variable(cv_addr, recorder);
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Unit,
+                })
+            }
+            "SleepConditionVariableSRW" => {
+                let HleCallArgs::SleepConditionVariableSrw {
+                    cv_addr,
+                    lock_addr,
+                    timeout_ms,
+                    flags,
+                } = args
+                else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "SleepConditionVariableSRW requires HleCallArgs::SleepConditionVariableSrw",
+                    ));
+                };
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Bool(ctx.threading.sleep_condition_variable_srw(
+                        cv_addr, lock_addr, timeout_ms, flags, recorder,
+                    )),
+                })
+            }
+            "WakeConditionVariable" => {
+                let HleCallArgs::ConditionVariable(cv_addr) = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "WakeConditionVariable requires HleCallArgs::ConditionVariable",
+                    ));
+                };
+                ctx.threading.wake_condition_variable(cv_addr, recorder);
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Unit,
+                })
+            }
+            "WakeAllConditionVariable" => {
+                let HleCallArgs::ConditionVariable(cv_addr) = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "WakeAllConditionVariable requires HleCallArgs::ConditionVariable",
+                    ));
+                };
+                ctx.threading.wake_all_condition_variable(cv_addr, recorder);
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Unit,
+                })
+            }
+            "WaitOnAddress" => {
+                let HleCallArgs::WaitOnAddress {
+                    addr,
+                    compare_bytes,
+                    timeout_ms,
+                } = args
+                else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "WaitOnAddress requires HleCallArgs::WaitOnAddress",
+                    ));
+                };
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Bool(ctx.threading.wait_on_address_vmem(
+                        addr,
+                        &compare_bytes,
+                        timeout_ms,
+                        &ctx.vmem,
+                        recorder,
+                    )),
+                })
+            }
+            "WakeByAddressSingle" => {
+                let HleCallArgs::Address(addr) = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "WakeByAddressSingle requires HleCallArgs::Address",
+                    ));
+                };
+                ctx.threading.wake_by_address_single(addr, recorder);
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Unit,
+                })
+            }
+            "WakeByAddressAll" => {
+                let HleCallArgs::Address(addr) = args else {
+                    return Err(RexsError::invalid_input(
+                        "hle::dispatch",
+                        "WakeByAddressAll requires HleCallArgs::Address",
+                    ));
+                };
+                ctx.threading.wake_by_address_all(addr, recorder);
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Unit,
+                })
+            }
             "CreateEventW" => {
                 let (manual_reset, initial_state) = match args {
                     HleCallArgs::CreateEvent {
@@ -2534,6 +2710,17 @@ impl HleDispatchTable {
             | "InitializeSRWLock"
             | "AcquireSRWLockExclusive"
             | "ReleaseSRWLockExclusive"
+            | "AcquireSRWLockShared"
+            | "ReleaseSRWLockShared"
+            | "TryAcquireSRWLockExclusive"
+            | "TryAcquireSRWLockShared"
+            | "InitializeConditionVariable"
+            | "SleepConditionVariableSRW"
+            | "WakeConditionVariable"
+            | "WakeAllConditionVariable"
+            | "WaitOnAddress"
+            | "WakeByAddressSingle"
+            | "WakeByAddressAll"
             | "CreateEventW"
             | "SetEvent"
             | "ResetEvent"
@@ -2625,6 +2812,174 @@ impl HleDispatchTable {
                             ));
                         };
                         threading.release_srw_lock_exclusive(addr, recorder);
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::Unit,
+                        })
+                    }
+                    "AcquireSRWLockShared" => {
+                        let HleCallArgs::SrwLock(addr) = args else {
+                            return Err(RexsError::invalid_input(
+                                "hle::dispatch_shared",
+                                "AcquireSRWLockShared requires HleCallArgs::SrwLock",
+                            ));
+                        };
+                        threading.acquire_srw_lock_shared(addr, recorder);
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::Unit,
+                        })
+                    }
+                    "ReleaseSRWLockShared" => {
+                        let HleCallArgs::SrwLock(addr) = args else {
+                            return Err(RexsError::invalid_input(
+                                "hle::dispatch_shared",
+                                "ReleaseSRWLockShared requires HleCallArgs::SrwLock",
+                            ));
+                        };
+                        threading.release_srw_lock_shared(addr, recorder);
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::Unit,
+                        })
+                    }
+                    "TryAcquireSRWLockExclusive" => {
+                        let HleCallArgs::SrwLock(addr) = args else {
+                            return Err(RexsError::invalid_input(
+                                "hle::dispatch_shared",
+                                "TryAcquireSRWLockExclusive requires HleCallArgs::SrwLock",
+                            ));
+                        };
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::Bool(
+                                threading.try_acquire_srw_lock_exclusive(addr, recorder),
+                            ),
+                        })
+                    }
+                    "TryAcquireSRWLockShared" => {
+                        let HleCallArgs::SrwLock(addr) = args else {
+                            return Err(RexsError::invalid_input(
+                                "hle::dispatch_shared",
+                                "TryAcquireSRWLockShared requires HleCallArgs::SrwLock",
+                            ));
+                        };
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::Bool(
+                                threading.try_acquire_srw_lock_shared(addr, recorder),
+                            ),
+                        })
+                    }
+                    "InitializeConditionVariable" => {
+                        let HleCallArgs::ConditionVariable(cv_addr) = args else {
+                            return Err(RexsError::invalid_input(
+                                "hle::dispatch_shared",
+                                "InitializeConditionVariable requires HleCallArgs::ConditionVariable",
+                            ));
+                        };
+                        threading.initialize_condition_variable(cv_addr, recorder);
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::Unit,
+                        })
+                    }
+                    "SleepConditionVariableSRW" => {
+                        let HleCallArgs::SleepConditionVariableSrw {
+                            cv_addr,
+                            lock_addr,
+                            timeout_ms,
+                            flags,
+                        } = args
+                        else {
+                            return Err(RexsError::invalid_input(
+                                "hle::dispatch_shared",
+                                "SleepConditionVariableSRW requires HleCallArgs::SleepConditionVariableSrw",
+                            ));
+                        };
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::Bool(threading.sleep_condition_variable_srw(
+                                cv_addr, lock_addr, timeout_ms, flags, recorder,
+                            )),
+                        })
+                    }
+                    "WakeConditionVariable" => {
+                        let HleCallArgs::ConditionVariable(cv_addr) = args else {
+                            return Err(RexsError::invalid_input(
+                                "hle::dispatch_shared",
+                                "WakeConditionVariable requires HleCallArgs::ConditionVariable",
+                            ));
+                        };
+                        threading.wake_condition_variable(cv_addr, recorder);
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::Unit,
+                        })
+                    }
+                    "WakeAllConditionVariable" => {
+                        let HleCallArgs::ConditionVariable(cv_addr) = args else {
+                            return Err(RexsError::invalid_input(
+                                "hle::dispatch_shared",
+                                "WakeAllConditionVariable requires HleCallArgs::ConditionVariable",
+                            ));
+                        };
+                        threading.wake_all_condition_variable(cv_addr, recorder);
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::Unit,
+                        })
+                    }
+                    "WaitOnAddress" => {
+                        let HleCallArgs::WaitOnAddress {
+                            addr,
+                            compare_bytes,
+                            timeout_ms,
+                        } = args
+                        else {
+                            return Err(RexsError::invalid_input(
+                                "hle::dispatch_shared",
+                                "WaitOnAddress requires HleCallArgs::WaitOnAddress",
+                            ));
+                        };
+                        let vmem = {
+                            let guard = ctx
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard.vmem.clone()
+                        };
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::Bool(threading.wait_on_address_vmem(
+                                addr,
+                                &compare_bytes,
+                                timeout_ms,
+                                &vmem,
+                                recorder,
+                            )),
+                        })
+                    }
+                    "WakeByAddressSingle" => {
+                        let HleCallArgs::Address(addr) = args else {
+                            return Err(RexsError::invalid_input(
+                                "hle::dispatch_shared",
+                                "WakeByAddressSingle requires HleCallArgs::Address",
+                            ));
+                        };
+                        threading.wake_by_address_single(addr, recorder);
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::Unit,
+                        })
+                    }
+                    "WakeByAddressAll" => {
+                        let HleCallArgs::Address(addr) = args else {
+                            return Err(RexsError::invalid_input(
+                                "hle::dispatch_shared",
+                                "WakeByAddressAll requires HleCallArgs::Address",
+                            ));
+                        };
+                        threading.wake_by_address_all(addr, recorder);
                         Ok(HleCallOutcome {
                             disposition: HleCallDisposition::Handled,
                             value: HleCallValue::Unit,
