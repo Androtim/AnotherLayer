@@ -4320,6 +4320,8 @@ mod tests {
         assert!(out_dir.join("app.js").is_file());
         assert!(out_dir.join("anotherlayer-logo.svg").is_file());
         assert!(out_dir.join("favicon.svg").is_file());
+        assert!(out_dir.join("robots.txt").is_file());
+        assert!(out_dir.join("sitemap.xml").is_file());
         assert!(out_dir.join("_headers").is_file());
         assert!(out_dir.join("assets/anotherlayer-logo.svg").is_file());
         assert!(out_dir.join("assets/layerbench-hud.png").is_file());

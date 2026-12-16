@@ -47,18 +47,23 @@ jobs:
             exit 0
           fi
           echo "::add-mask::$TARGET_URL"
+          GIT_ARGS=()
           if [ -n "$TOKEN" ]; then
             echo "::add-mask::$TOKEN"
             AUTH=$(printf "oauth2:%s" "$TOKEN" | base64 -w0)
             echo "::add-mask::$AUTH"
-            if ! git -c http.extraHeader="Authorization: Basic ${AUTH}" push "$TARGET_URL" "HEAD:refs/heads/main" --tags >/dev/null 2>&1; then
-              echo "Offsite private backup push failed (target masked)."
+            GIT_ARGS=(-c "http.extraHeader=Authorization: Basic ${AUTH}")
+          fi
+          if ! git "${GIT_ARGS[@]}" push "$TARGET_URL" "HEAD:refs/heads/main" >/dev/null 2>&1; then
+            echo "Offsite private backup push failed (target masked)."
+            exit 1
+          fi
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            if ! git "${GIT_ARGS[@]}" push "$TARGET_URL" "refs/tags/${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+              echo "Offsite private backup tag push failed (target masked)."
               exit 1
             fi
           else
-            if ! git push "$TARGET_URL" "HEAD:refs/heads/main" --tags >/dev/null 2>&1; then
-              echo "Offsite private backup push failed (target masked)."
-              exit 1
-            fi
+            git "${GIT_ARGS[@]}" push "$TARGET_URL" --tags >/dev/null 2>&1 || true
           fi
           echo "Offsite private backup synced."

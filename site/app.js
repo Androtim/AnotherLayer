@@ -52,19 +52,19 @@
     });
   }
 
-  // Showcase View Switchers (HUD vs 4K)
+  // Showcase View Switchers (Stress Lab vs 4K Scene)
   var views = {
     hud: {
       src: './assets/layerbench-hud.png',
-      alt: 'LayerBench v0.3.0 Live Stress-Lab HUD running at 1456.6 FPS at 1080p with ray-traced shadows and reflections',
-      heroCaption: '1080p Live Stress-Lab HUD — interactive ray tracing, memory surge testing, and real-time frame telemetry.',
-      benchCaption: 'Viewing: <strong>Live Stress-Lab HUD (1080p)</strong> — real-time toggles for RT shadows/reflections, SSAO, TAA, EASU+RCAS upscaling, and live VRAM surge pressure.'
+      alt: 'LayerBench v0.3.0 Stress Lab running at 1080p with ray-traced shadows and reflections',
+      heroCaption: '1080p Stress Lab with ray tracing, memory surge testing, and frame telemetry.',
+      benchCaption: 'Stress Lab (1080p) with toggles for ray tracing, SSAO, TAA, upscaling, and memory surges.'
     },
     '4k': {
       src: './assets/layerbench-4k.png',
-      alt: 'LayerBench v0.3.0 Native 4K 3840x2160 scene render with soft shadows and ray-traced lighting',
-      heroCaption: 'Native 4K (3840x2160) scene — 351.6 FPS RT OFF / 297.0 FPS RT ON inside AnotherLayer on RTX 4060 Ti (89–94% of native DX12).',
-      benchCaption: 'Viewing: <strong>Native 4K Render (3840x2160)</strong> — 351.6 FPS RT OFF / 297.0 FPS RT ON inside AnotherLayer (89–94% of native DX12).'
+      alt: 'LayerBench v0.3.0 4K 3840x2160 scene render with soft shadows and ray-traced lighting',
+      heroCaption: '4K (3840x2160) scene: 351.6 FPS RT OFF, 297.0 FPS RT ON on RTX 4060 Ti.',
+      benchCaption: '4K Scene (3840x2160): 351.6 FPS RT OFF, 297.0 FPS RT ON inside AnotherLayer (89 to 94% of native DX12).'
     }
   };
 
@@ -79,11 +79,7 @@
       img.alt = data.alt;
     }
     if (caption) {
-      if (target === 'hero') {
-        caption.textContent = data.heroCaption;
-      } else {
-        caption.innerHTML = data.benchCaption;
-      }
+      caption.textContent = target === 'hero' ? data.heroCaption : data.benchCaption;
     }
 
     document.querySelectorAll('[data-showcase-target="' + target + '"]').forEach(function (btn) {
@@ -108,7 +104,7 @@
       if (!text || !navigator.clipboard) return;
       navigator.clipboard.writeText(text).then(function () {
         var prev = btn.textContent;
-        btn.textContent = 'Copied!';
+        btn.textContent = 'Copied';
         setTimeout(function () {
           btn.textContent = prev;
         }, 1600);
