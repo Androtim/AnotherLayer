@@ -182,9 +182,15 @@ pub enum IrOp {
     CmpGeF32(ValueId, ValueId),
     CmpEqF32(ValueId, ValueId),
     CmpLtU32(ValueId, ValueId),
+    CmpLeU32(ValueId, ValueId),
     CmpGtU32(ValueId, ValueId),
     CmpGeU32(ValueId, ValueId),
     CmpEqU32(ValueId, ValueId),
+    CmpNeU32(ValueId, ValueId),
+    CmpLtI32(ValueId, ValueId),
+    CmpLeI32(ValueId, ValueId),
+    CmpGtI32(ValueId, ValueId),
+    CmpGeI32(ValueId, ValueId),
     Select {
         cond: ValueId,
         if_true: ValueId,
@@ -206,14 +212,14 @@ pub enum IrOp {
         image_binding: u32,
         sampler_binding: u32,
         uv: ValueId,
-        lod: ValueId,
+        lod: Option<ValueId>,
     },
     SampleTexture2dArray {
         image_array_binding: u32,
         image_index: ValueId,
         sampler_binding: u32,
         uv: ValueId,
-        lod: ValueId,
+        lod: Option<ValueId>,
     },
     SampleTexture2dDref {
         image_binding: u32,
@@ -993,9 +999,16 @@ pub fn lift_rdna2_to_ir_with_inputs(
                     );
                     let cmp_op = match op {
                         ScalarCmpOp::SCmpEqI32 | ScalarCmpOp::SCmpEqU32 => IrOp::CmpEqU32(ua, ub),
-                        ScalarCmpOp::SCmpGtI32 | ScalarCmpOp::SCmpGtU32 => IrOp::CmpGtU32(ua, ub),
-                        ScalarCmpOp::SCmpGeI32 | ScalarCmpOp::SCmpGeU32 => IrOp::CmpGeU32(ua, ub),
-                        _ => IrOp::CmpLtU32(ua, ub),
+                        ScalarCmpOp::SCmpLgI32 | ScalarCmpOp::SCmpLgU32 => IrOp::CmpNeU32(ua, ub),
+                        ScalarCmpOp::SCmpGtI32 => IrOp::CmpGtI32(ua, ub),
+                        ScalarCmpOp::SCmpGeI32 => IrOp::CmpGeI32(ua, ub),
+                        ScalarCmpOp::SCmpLtI32 => IrOp::CmpLtI32(ua, ub),
+                        ScalarCmpOp::SCmpLeI32 => IrOp::CmpLeI32(ua, ub),
+                        ScalarCmpOp::SCmpGtU32 => IrOp::CmpGtU32(ua, ub),
+                        ScalarCmpOp::SCmpGeU32 => IrOp::CmpGeU32(ua, ub),
+                        ScalarCmpOp::SCmpLtU32 => IrOp::CmpLtU32(ua, ub),
+                        ScalarCmpOp::SCmpLeU32 => IrOp::CmpLeU32(ua, ub),
+                        ScalarCmpOp::Unknown(_) => IrOp::CmpLtU32(ua, ub),
                     };
                     state.scc_cond =
                         Some(module.push_op(cur_blk, IrType::Bool, cmp_op, StageTag::Shared));
@@ -1052,9 +1065,17 @@ pub fn lift_rdna2_to_ir_with_inputs(
                 }
                 Rdna2InsnKind::VectorCmp { op, src0, src1, .. } => {
                     let cmp_op = match op {
-                        VectorCmpOp::VCmpLtU32
+                        VectorCmpOp::VCmpLtI32
+                        | VectorCmpOp::VCmpEqI32
+                        | VectorCmpOp::VCmpLeI32
+                        | VectorCmpOp::VCmpGtI32
+                        | VectorCmpOp::VCmpLgI32
+                        | VectorCmpOp::VCmpGeI32
+                        | VectorCmpOp::VCmpLtU32
                         | VectorCmpOp::VCmpEqU32
+                        | VectorCmpOp::VCmpLeU32
                         | VectorCmpOp::VCmpGtU32
+                        | VectorCmpOp::VCmpLgU32
                         | VectorCmpOp::VCmpGeU32 => {
                             let ua = resolve_operand_u32(
                                 &mut module,
@@ -1071,10 +1092,21 @@ pub fn lift_rdna2_to_ir_with_inputs(
                                 &state.sgpr_val,
                             );
                             match op {
-                                VectorCmpOp::VCmpEqU32 => IrOp::CmpEqU32(ua, ub),
+                                VectorCmpOp::VCmpEqI32 | VectorCmpOp::VCmpEqU32 => {
+                                    IrOp::CmpEqU32(ua, ub)
+                                }
+                                VectorCmpOp::VCmpLgI32 | VectorCmpOp::VCmpLgU32 => {
+                                    IrOp::CmpNeU32(ua, ub)
+                                }
+                                VectorCmpOp::VCmpLtI32 => IrOp::CmpLtI32(ua, ub),
+                                VectorCmpOp::VCmpLeI32 => IrOp::CmpLeI32(ua, ub),
+                                VectorCmpOp::VCmpGtI32 => IrOp::CmpGtI32(ua, ub),
+                                VectorCmpOp::VCmpGeI32 => IrOp::CmpGeI32(ua, ub),
+                                VectorCmpOp::VCmpLtU32 => IrOp::CmpLtU32(ua, ub),
+                                VectorCmpOp::VCmpLeU32 => IrOp::CmpLeU32(ua, ub),
                                 VectorCmpOp::VCmpGtU32 => IrOp::CmpGtU32(ua, ub),
                                 VectorCmpOp::VCmpGeU32 => IrOp::CmpGeU32(ua, ub),
-                                _ => IrOp::CmpLtU32(ua, ub),
+                                _ => unreachable!(),
                             }
                         }
                         _ => {
@@ -1550,14 +1582,21 @@ pub fn lift_rdna2_to_ir_with_inputs(
                         let lod = if desc.explicit_lod {
                             let lod_reg = desc.extra_vaddr_vgprs[1]
                                 .unwrap_or_else(|| desc.vaddr_base_vgpr.saturating_add(2));
-                            resolve_vgpr_f32(&mut module, cur_blk, lod_reg, &state.vgpr_val)
+                            Some(resolve_vgpr_f32(
+                                &mut module,
+                                cur_blk,
+                                lod_reg,
+                                &state.vgpr_val,
+                            ))
+                        } else if !desc.lod_zero && module.stage == ShaderStage::Fragment {
+                            None
                         } else {
-                            module.push_op(
+                            Some(module.push_op(
                                 cur_blk,
                                 IrType::F32,
                                 IrOp::ConstF32(0.0),
                                 StageTag::Shared,
-                            )
+                            ))
                         };
                         let is_bindless = module
                             .bindings
@@ -2858,7 +2897,10 @@ mod tests {
         });
         let (uv, lod) = sample.unwrap();
         assert_eq!(source_regs(&module, uv), [30.0, 12.0]);
-        assert_eq!(source_regs(&module, lod), [45.0]);
+        assert_eq!(
+            source_regs(&module, lod.expect("image_sample_l provides explicit lod")),
+            [45.0]
+        );
 
         // image_sample_c v20, [v30, v12, v45]: depth reference, u, v
         let module =
@@ -2882,5 +2924,216 @@ mod tests {
             let err = lift(0x4002_141E).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::Unsupported);
         }
+    }
+
+    #[test]
+    fn lifts_signed_and_unsigned_integer_comparisons_distinctly() {
+        let mut enc = Rdna2Encoder::new();
+        enc.s_cmp_lt_i32(Rdna2Operand::InlineInt(-1), Rdna2Operand::InlineInt(1));
+        enc.s_cmp_le_i32(Rdna2Operand::InlineInt(-5), Rdna2Operand::InlineInt(-2));
+        enc.s_cmp_gt_i32(Rdna2Operand::InlineInt(-2), Rdna2Operand::InlineInt(-5));
+        enc.s_cmp_ge_i32(Rdna2Operand::InlineInt(-1), Rdna2Operand::InlineInt(-1));
+        enc.s_cmp_eq_i32(Rdna2Operand::InlineInt(-1), Rdna2Operand::InlineInt(-1));
+        enc.s_cmp_lg_i32(Rdna2Operand::InlineInt(-1), Rdna2Operand::InlineInt(1));
+        enc.s_cmp_lt_u32(Rdna2Operand::InlineInt(1), Rdna2Operand::InlineInt(2));
+        enc.v_mov_b32(1, Rdna2Operand::InlineInt(1));
+        enc.v_cmp_lt_i32(Rdna2Operand::InlineInt(-1), 1);
+        enc.v_cmp_le_i32(Rdna2Operand::InlineInt(-5), 1);
+        enc.v_cmp_gt_i32(Rdna2Operand::InlineInt(-2), 1);
+        enc.v_cmp_ge_i32(Rdna2Operand::InlineInt(-1), 1);
+        enc.v_cmp_eq_i32(Rdna2Operand::InlineInt(-1), 1);
+        enc.v_cmp_lg_i32(Rdna2Operand::InlineInt(-1), 1);
+        enc.v_cmp_lt_u32(Rdna2Operand::InlineInt(1), 1);
+        enc.v_cmp_eq_u32(Rdna2Operand::InlineInt(1), 1);
+        enc.s_endpgm();
+
+        let words = enc.finish();
+        let insns = Rdna2Decoder::decode(&words).unwrap();
+        let module = lift_rdna2_to_ir(
+            "cmp_i32",
+            ShaderStage::Compute,
+            [1, 1, 1],
+            Vec::new(),
+            &insns,
+        )
+        .unwrap();
+
+        let cmps: Vec<&IrOp> = module
+            .blocks
+            .iter()
+            .flat_map(|b| &b.ops)
+            .map(|inst| &inst.op)
+            .filter(|op| {
+                matches!(
+                    op,
+                    IrOp::CmpLtI32(..)
+                        | IrOp::CmpLeI32(..)
+                        | IrOp::CmpGtI32(..)
+                        | IrOp::CmpGeI32(..)
+                        | IrOp::CmpLtU32(..)
+                        | IrOp::CmpLeU32(..)
+                        | IrOp::CmpGtU32(..)
+                        | IrOp::CmpGeU32(..)
+                        | IrOp::CmpEqU32(..)
+                        | IrOp::CmpNeU32(..)
+                )
+            })
+            .collect();
+
+        assert_eq!(cmps.len(), 15);
+        assert!(matches!(cmps[0], IrOp::CmpLtI32(..)));
+        assert!(matches!(cmps[1], IrOp::CmpLeI32(..)));
+        assert!(matches!(cmps[2], IrOp::CmpGtI32(..)));
+        assert!(matches!(cmps[3], IrOp::CmpGeI32(..)));
+        assert!(matches!(cmps[4], IrOp::CmpEqU32(..)));
+        assert!(matches!(cmps[5], IrOp::CmpNeU32(..)));
+        assert!(matches!(cmps[6], IrOp::CmpLtU32(..)));
+        assert!(matches!(cmps[7], IrOp::CmpLtI32(..)));
+        assert!(matches!(cmps[8], IrOp::CmpLeI32(..)));
+        assert!(matches!(cmps[9], IrOp::CmpGtI32(..)));
+        assert!(matches!(cmps[10], IrOp::CmpGeI32(..)));
+        assert!(matches!(cmps[11], IrOp::CmpEqU32(..)));
+        assert!(matches!(cmps[12], IrOp::CmpNeU32(..)));
+        assert!(matches!(cmps[13], IrOp::CmpLtU32(..)));
+        assert!(matches!(cmps[14], IrOp::CmpEqU32(..)));
+    }
+
+    #[test]
+    fn lifts_image_sample_lod_by_stage_and_opcode() {
+        let bindings_2d = vec![
+            BindingDesc {
+                set: 0,
+                binding: 0,
+                kind: BindingKind::SampledImage2d,
+                name: "tex".to_owned(),
+            },
+            BindingDesc {
+                set: 0,
+                binding: 1,
+                kind: BindingKind::Sampler,
+                name: "samp".to_owned(),
+            },
+        ];
+        let bindings_array = vec![
+            BindingDesc {
+                set: 0,
+                binding: 0,
+                kind: BindingKind::SampledImage2dArray,
+                name: "tex_arr".to_owned(),
+            },
+            BindingDesc {
+                set: 0,
+                binding: 1,
+                kind: BindingKind::Sampler,
+                name: "samp".to_owned(),
+            },
+        ];
+
+        // 1. Fragment IMAGE_SAMPLE (0x20) -> lod: None (regular & bindless)
+        let mut enc = Rdna2Encoder::new();
+        enc.v_mov_b32(0, Rdna2Operand::InlineFloatBits(0.5f32.to_bits()));
+        enc.v_mov_b32(1, Rdna2Operand::InlineFloatBits(0.5f32.to_bits()));
+        enc.image_sample(12, 0, 0, 4, 0xF);
+        enc.s_endpgm();
+        let implicit_words = enc.finish();
+        let implicit_insns = Rdna2Decoder::decode(&implicit_words).unwrap();
+
+        let frag_implicit = lift_rdna2_to_ir(
+            "frag_implicit",
+            ShaderStage::Fragment,
+            [1, 1, 1],
+            bindings_2d.clone(),
+            &implicit_insns,
+        )
+        .unwrap();
+        assert!(frag_implicit.blocks[0]
+            .ops
+            .iter()
+            .any(|i| matches!(i.op, IrOp::SampleTexture2d { lod: None, .. })));
+
+        let frag_array_implicit = lift_rdna2_to_ir(
+            "frag_arr_implicit",
+            ShaderStage::Fragment,
+            [1, 1, 1],
+            bindings_array,
+            &implicit_insns,
+        )
+        .unwrap();
+        assert!(frag_array_implicit.blocks[0]
+            .ops
+            .iter()
+            .any(|i| matches!(i.op, IrOp::SampleTexture2dArray { lod: None, .. })));
+
+        // 2. Compute IMAGE_SAMPLE (0x20) -> lod: Some(ConstF32(0.0))
+        let comp_implicit = lift_rdna2_to_ir(
+            "comp_implicit",
+            ShaderStage::Compute,
+            [64, 1, 1],
+            bindings_2d.clone(),
+            &implicit_insns,
+        )
+        .unwrap();
+        let comp_lod = comp_implicit.blocks[0]
+            .ops
+            .iter()
+            .find_map(|i| match i.op {
+                IrOp::SampleTexture2d { lod, .. } => lod,
+                _ => None,
+            })
+            .expect("compute IMAGE_SAMPLE must materialize explicit lod 0.0");
+        assert!(matches!(op(&comp_implicit, comp_lod), IrOp::ConstF32(v) if *v == 0.0));
+
+        // 3. Fragment IMAGE_SAMPLE_LZ (0x27) -> lod: Some(ConstF32(0.0))
+        let mut enc_lz = Rdna2Encoder::new();
+        enc_lz.v_mov_b32(0, Rdna2Operand::InlineFloatBits(0.5f32.to_bits()));
+        enc_lz.v_mov_b32(1, Rdna2Operand::InlineFloatBits(0.5f32.to_bits()));
+        enc_lz.image_sample_lz(12, 0, 0, 4, 0xF);
+        enc_lz.s_endpgm();
+        let lz_words = enc_lz.finish();
+        let lz_insns = Rdna2Decoder::decode(&lz_words).unwrap();
+        let frag_lz = lift_rdna2_to_ir(
+            "frag_lz",
+            ShaderStage::Fragment,
+            [1, 1, 1],
+            bindings_2d.clone(),
+            &lz_insns,
+        )
+        .unwrap();
+        let lz_lod = frag_lz.blocks[0]
+            .ops
+            .iter()
+            .find_map(|i| match i.op {
+                IrOp::SampleTexture2d { lod, .. } => lod,
+                _ => None,
+            })
+            .expect("fragment IMAGE_SAMPLE_LZ must keep explicit lod 0.0");
+        assert!(matches!(op(&frag_lz, lz_lod), IrOp::ConstF32(v) if *v == 0.0));
+
+        // 4. Fragment IMAGE_SAMPLE_L (0x24) -> lod: Some(explicit vgpr)
+        let mut enc_l = Rdna2Encoder::new();
+        enc_l.v_mov_b32(0, Rdna2Operand::InlineFloatBits(0.25f32.to_bits()));
+        enc_l.v_mov_b32(1, Rdna2Operand::InlineFloatBits(0.25f32.to_bits()));
+        enc_l.v_mov_b32(2, Rdna2Operand::InlineFloatBits(2.0f32.to_bits()));
+        enc_l.image_sample_l(12, 0, 0, 4, 0xF);
+        enc_l.s_endpgm();
+        let l_words = enc_l.finish();
+        let l_insns = Rdna2Decoder::decode(&l_words).unwrap();
+        let frag_l = lift_rdna2_to_ir(
+            "frag_l",
+            ShaderStage::Fragment,
+            [1, 1, 1],
+            bindings_2d,
+            &l_insns,
+        )
+        .unwrap();
+        let explicit_lod = frag_l.blocks[0]
+            .ops
+            .iter()
+            .find_map(|i| match i.op {
+                IrOp::SampleTexture2d { lod, .. } => lod,
+                _ => None,
+            })
+            .expect("fragment IMAGE_SAMPLE_L must keep explicit lod");
+        assert!(matches!(op(&frag_l, explicit_lod), IrOp::ConstF32(v) if *v == 2.0));
     }
 }
