@@ -409,7 +409,7 @@ pub(crate) struct VkPhysicalDeviceFeatures2 {
     features: VkPhysicalDeviceFeatures,
 }
 
-// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceVulkan12Features.html
+// Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceVulkan12Features.html
 #[repr(C)]
 pub(crate) struct VkPhysicalDeviceVulkan12Features {
     pub(crate) s_type: u32,
@@ -432,6 +432,8 @@ pub(crate) struct VkPhysicalDeviceVulkan12Features {
     shader_storage_buffer_array_non_uniform_indexing: VkBool32,
     shader_storage_image_array_non_uniform_indexing: VkBool32,
     shader_input_attachment_array_non_uniform_indexing: VkBool32,
+    shader_uniform_texel_buffer_array_non_uniform_indexing: VkBool32,
+    shader_storage_texel_buffer_array_non_uniform_indexing: VkBool32,
     descriptor_binding_uniform_buffer_update_after_bind: VkBool32,
     descriptor_binding_sampled_image_update_after_bind: VkBool32,
     descriptor_binding_storage_image_update_after_bind: VkBool32,
@@ -4332,6 +4334,44 @@ fn build_oracle_fragment_spv(textured: bool) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceVulkan12Features.html
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn vulkan12_features_abi_64() {
+        use std::mem::{offset_of, size_of};
+        type Features = VkPhysicalDeviceVulkan12Features;
+
+        // The 16-byte header precedes 47 VkBool32 fields and 4 bytes of tail padding.
+        assert_eq!(size_of::<Features>(), 208);
+        assert_eq!(offset_of!(Features, descriptor_indexing), 52);
+        assert_eq!(
+            offset_of!(
+                Features,
+                shader_uniform_texel_buffer_array_non_uniform_indexing
+            ),
+            88
+        );
+        assert_eq!(
+            offset_of!(
+                Features,
+                shader_storage_texel_buffer_array_non_uniform_indexing
+            ),
+            92
+        );
+        assert_eq!(
+            offset_of!(Features, descriptor_binding_sampled_image_update_after_bind),
+            100
+        );
+        assert_eq!(
+            offset_of!(Features, descriptor_binding_partially_bound),
+            124
+        );
+        assert_eq!(offset_of!(Features, runtime_descriptor_array), 132);
+        assert_eq!(offset_of!(Features, timeline_semaphore), 164);
+        assert_eq!(offset_of!(Features, buffer_device_address), 168);
+        assert_eq!(offset_of!(Features, subgroup_broadcast_dynamic_id), 200);
+    }
 
     const INTEGRATED: AdapterFeatures = AdapterFeatures {
         hardware: true,
