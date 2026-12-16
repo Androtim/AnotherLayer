@@ -8,6 +8,10 @@ use crate::oracle::{
 
 // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkResult.html
 const VK_ERROR_DEVICE_LOST: VkResult = -4;
+// Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkMemoryPropertyFlagBits.html
+const READBACK_MEMORY: VkFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+    | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+    | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
 const FRAME_BYTES: u64 = ORACLE_TARGET_SIZE as u64 * ORACLE_TARGET_SIZE as u64 * 4;
 const DRAW_TIMEOUT_NS: u64 = 10_000_000_000;
 
@@ -185,13 +189,12 @@ impl OracleDraw {
         allocator: &mut GpuResourceAllocator,
         recorder: Option<&FlightRecorder>,
     ) -> Result<Vec<u8>, AlError> {
-        // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkMemoryPropertyFlagBits.html
-        let cached = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        // Charter §4.2 requires all three flags, including on the fallback path.
         let (buffer, memory) = dev.create_buffer_with_memory(
             FRAME_BYTES,
             VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            cached | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            cached,
+            READBACK_MEMORY,
+            READBACK_MEMORY,
         )?;
         self.buffers.push((buffer, memory));
         let copy = copy_region(ORACLE_TARGET_SIZE);
@@ -235,34 +238,15 @@ impl OracleDraw {
             self.wait(dev, DRAW_TIMEOUT_NS)?;
 
             let mut ptr = ptr::null_mut();
-            // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkStructureType.html
-            const VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE: u32 = 6;
-            // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkMappedMemoryRange.html
-            // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/vkInvalidateMappedMemoryRanges.html
-            // Map the whole dedicated allocation so the invalidate range ends at
-            // the allocation boundary even for a non-coherent atom larger than a frame.
-            let range = VkMappedMemoryRange {
-                s_type: VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
-                p_next: ptr::null(),
-                memory,
-                offset: 0,
-                size: VK_WHOLE_SIZE,
-            };
-            // SAFETY: transfer-to-host barrier and fence completed. No CPU writes.
-            // Invalidation is redundant on coherent memory. Only the copied pixels
-            // are read, and the mapping is released even on invalidation failure.
+            // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/vkMapMemory.html
+            // SAFETY: The transfer-to-host barrier and fence completed. Memory
+            // is coherent, and the mapped range covers exactly one copied frame.
             unsafe {
                 check(
                     "vkMapMemory(readback)",
-                    (dev.device_fns.map_memory)(dev.device, memory, 0, VK_WHOLE_SIZE, 0, &mut ptr),
+                    (dev.device_fns.map_memory)(dev.device, memory, 0, FRAME_BYTES, 0, &mut ptr),
                 )?;
-                let ready = check(
-                    "vkInvalidateMappedMemoryRanges",
-                    (dev.device_fns.invalidate_mapped_memory_ranges)(dev.device, 1, &range),
-                );
-                let bytes = if let Err(err) = ready {
-                    Err(err)
-                } else if ptr.is_null() {
+                let bytes = if ptr.is_null() {
                     Err(AlError::new(
                         ErrorKind::BackendFailure,
                         "rhi::vulkan",
@@ -640,6 +624,31 @@ mod tests {
         assert_eq!(v[1].pos_ndc, [-0.75, 0.8125]);
         assert_eq!(v[2].pos_ndc, [0.75, 0.8125]);
         assert_eq!(v[3].varying, [1.0; 4]);
+    }
+
+    #[test]
+    fn readback_requires_visible_coherent_cached_memory() {
+        let visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+        let coherent = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        let cached = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        let all = visible | coherent | cached;
+        let memory_type = |property_flags| VkMemoryType {
+            property_flags,
+            heap_index: 0,
+        };
+        let pick = |types: &[VkMemoryType], allowed| {
+            VulkanDevice::select_memory_type(types, allowed, READBACK_MEMORY, READBACK_MEMORY)
+        };
+        for missing in [visible, coherent, cached] {
+            assert_eq!(pick(&[memory_type(all & !missing)], 1), None);
+        }
+        let types = [
+            memory_type(visible | cached),
+            memory_type(visible | coherent),
+            memory_type(all | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+        ];
+        assert_eq!(pick(&types, 0b011), None);
+        assert_eq!(pick(&types, 0b111), Some((2, types[2].property_flags)));
     }
 
     #[test]
