@@ -240,6 +240,17 @@
       "runtime_fps_label": "RTX 4060 Ti 1080p/1440p/4K Matrix Verified (Multi-Vendor Queued)"
     },
     {
+      "id": "rig6-nvidia-rtx3070-win",
+      "label": "NVIDIA RTX 3070 8 GB (NERO) / Ryzen 5 3600",
+      "os": "Windows 11 Pro 25H2 (Driver 621.47)",
+      "backends": ["Vulkan 1.4.357", "DirectX 12 (SM 6.7 / DXR 3)"],
+      "m2_bringup_status": "pass",
+      "m2_bringup_label": "VERIFIED: 30-Min Soak (6/6) + 600f Live Window (60.00 FPS) + Compat READY",
+      "m4_rayquery_note": "Verified by NERO on Windows 11 Pro 25H2 + AMD Ryzen 5 3600 (6C/12T) + NVIDIA GeForce RTX 3070 8 GB (driver 621.47, Vulkan 1.4.357, D3D12 SM 6.7 / DXR Tier 3): --compat-report READY (WASAPI 48 kHz + xinput1_4.dll 1 slot), --demo-window 600 live frames (60.00 FPS, 1% Low 56.41, 1.89% jitter, 299.1 us GPU), and full 30-min --m5-30min-soak PASS (1,800.00s, 6/6 recoveries, peak 5,815.11 MiB under +1,856 MiB surges, min headroom 1,065.52 MiB, steady_ols=+0.0000 MiB/min Healthy, 181 4 KiB pool hits saving 11.12 MiB, 0 OOM, rows_lost=0 -> traces/m5-soak-nero-rtx3070.json)",
+      "runtime_fps_status": "in_progress",
+      "runtime_fps_label": "RTX 4060 Ti 1080p/1440p/4K Matrix Verified (Multi-Vendor Queued)"
+    },
+    {
       "id": "rig3-amd-rx7900xtx",
       "label": "AMD RX 7900 XTX 24 GB / i7-10700K",
       "os": "Windows + Linux (64-bit)",
