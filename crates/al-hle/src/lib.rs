@@ -7,6 +7,7 @@ pub mod audio_input_com;
 pub mod audio_wasapi;
 pub mod bvh_builder;
 pub mod d3d12_com;
+pub mod d3dcompiler;
 pub mod dstorage_com;
 pub mod evdev;
 pub mod evdev_device;
@@ -77,6 +78,10 @@ pub use d3d12_com::{
     IID_ID3D12_PIPELINE_STATE, IID_ID3D12_RESOURCE, IID_ID3D12_ROOT_SIGNATURE, IID_ID3DBLOB,
     IID_IDXGI_ADAPTER1, IID_IDXGI_ADAPTER3, IID_IDXGI_FACTORY4, IID_IDXGI_SWAP_CHAIN,
     IID_IDXGI_SWAP_CHAIN1, IID_IDXGI_SWAP_CHAIN3, IID_IUNKNOWN, S_OK,
+};
+pub use d3dcompiler::{
+    hle_d3d_compile, hle_d3d_compile2, hle_d3d_create_blob, hle_d3d_reflect, D3dShaderMacro,
+    E_OUTOFMEMORY,
 };
 pub use dstorage_com::{
     dstorage_get_factory_com, DStorageComBridge, DStorageComKind, DStorageComObject,

@@ -712,7 +712,6 @@ struct LowerCtx<'a> {
     r_vars: Vec<u32>,
     o_vars: BTreeMap<u32, u32>,
     o_depth_shadow: Option<u32>,
-    epilogue_lbl: u32,
     cur_terminated: bool,
     body_ops: usize,
 }
@@ -833,7 +832,6 @@ impl<'a> LowerCtx<'a> {
             r_vars: Vec::new(),
             o_vars: BTreeMap::new(),
             o_depth_shadow: None,
-            epilogue_lbl: 0,
             cur_terminated: false,
             body_ops: 0,
         };
@@ -876,7 +874,6 @@ impl<'a> LowerCtx<'a> {
 
     fn setup_globals_and_entry(&mut self, t_fn_void: u32) {
         let main_id = self.b.alloc();
-        self.epilogue_lbl = self.b.alloc();
         let mut iface_vars: Vec<u32> = Vec::new();
 
         // Constant buffers (b#)
@@ -1788,11 +1785,9 @@ impl<'a> LowerCtx<'a> {
         }
 
         if !self.cur_terminated {
-            self.emit_void(OP_BRANCH, &[self.epilogue_lbl]);
+            self.emit_epilogue_writes()?;
+            self.emit_void(OP_RETURN, &[]);
         }
-        self.emit_void(OP_LABEL, &[self.epilogue_lbl]);
-        self.emit_epilogue_writes()?;
-        self.emit_void(OP_RETURN, &[]);
         self.emit_void(OP_FUNCTION_END, &[]);
         let _sm5_insns_lowered = self.body_ops;
         let _ = lowered;
@@ -1879,6 +1874,43 @@ impl<'a> LowerCtx<'a> {
                 self.emit_void(OP_LABEL, &[fallthrough_lbl]);
             }
 
+            Sm5Opcode::Continue => {
+                let loop_cont = cf_stack
+                    .iter()
+                    .rev()
+                    .find_map(|s| match s {
+                        CfScope::Loop { continue_lbl, .. } => Some(*continue_lbl),
+                        _ => None,
+                    })
+                    .ok_or_else(|| AlError::parse("shader::dxbc", "SM5 `continue` outside loop"))?;
+                self.emit_void(OP_BRANCH, &[loop_cont]);
+                self.cur_terminated = true;
+            }
+
+            Sm5Opcode::Continuec => {
+                let loop_cont = cf_stack
+                    .iter()
+                    .rev()
+                    .find_map(|s| match s {
+                        CfScope::Loop { continue_lbl, .. } => Some(*continue_lbl),
+                        _ => None,
+                    })
+                    .ok_or_else(|| {
+                        AlError::parse("shader::dxbc", "SM5 `continuec` outside loop")
+                    })?;
+                let cond_op = insn.operands.first().ok_or_else(|| {
+                    AlError::parse("shader::dxbc", "SM5 `continuec` missing operand")
+                })?;
+                let cond = self.eval_bool_cond(cond_op, test_nz)?;
+                let cont_lbl = self.b.alloc();
+                let fallthrough_lbl = self.b.alloc();
+                self.emit_void(OP_SELECTION_MERGE, &[fallthrough_lbl, 0]);
+                self.emit_void(OP_BRANCH_CONDITIONAL, &[cond, cont_lbl, fallthrough_lbl]);
+                self.emit_void(OP_LABEL, &[cont_lbl]);
+                self.emit_void(OP_BRANCH, &[loop_cont]);
+                self.emit_void(OP_LABEL, &[fallthrough_lbl]);
+            }
+
             Sm5Opcode::Discard => {
                 let cond_op = insn.operands.first().ok_or_else(|| {
                     AlError::parse("shader::dxbc", "SM5 `discard` missing operand")
@@ -1894,7 +1926,10 @@ impl<'a> LowerCtx<'a> {
             }
 
             Sm5Opcode::Ret => {
-                self.emit_void(OP_BRANCH, &[self.epilogue_lbl]);
+                // Emit epilogue writes and `OpReturn` directly so early returns inside
+                // `if`/`loop` remain valid structured SPIR-V without jumping past merges.
+                self.emit_epilogue_writes()?;
+                self.emit_void(OP_RETURN, &[]);
                 self.cur_terminated = true;
             }
 

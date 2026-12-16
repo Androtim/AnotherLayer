@@ -10,6 +10,7 @@ pub mod async_pool;
 pub mod cache;
 pub mod dxbc;
 pub mod dxil;
+pub mod hlsl;
 pub mod ir;
 pub mod passes;
 pub mod rdna2;
@@ -27,11 +28,11 @@ pub use cache::{
 };
 pub use dxbc::{
     build_dxbc_container, build_m8_3d_pixel_dxbc, build_m8_3d_vertex_dxbc,
-    build_m8_compute_mad_dxbc, compile_dxbc_to_spirv, encode_dxbc_signature_chunk,
-    lower_dxbc_to_spirv, parse_dxbc_container, parse_sm5_program, CompiledDxbcShader,
-    DxbcBindingKind, DxbcChunk, DxbcConstantBufferDesc, DxbcContainer, DxbcProgramStage,
-    DxbcResourceBindingDesc, DxbcSignatureElement, DxbcSpirvBinding, DxilHeaderInfo,
-    Sm5Instruction, Sm5Opcode, Sm5Operand, Sm5Program, Sm5RegType, DXBC_MAGIC,
+    build_m8_compute_mad_dxbc, compile_dxbc_to_spirv, encode_dxbc_rdef_chunk,
+    encode_dxbc_signature_chunk, lower_dxbc_to_spirv, parse_dxbc_container, parse_sm5_program,
+    CompiledDxbcShader, DxbcBindingKind, DxbcChunk, DxbcConstantBufferDesc, DxbcContainer,
+    DxbcProgramStage, DxbcResourceBindingDesc, DxbcSignatureElement, DxbcSpirvBinding,
+    DxilHeaderInfo, Sm5Instruction, Sm5Opcode, Sm5Operand, Sm5Program, Sm5RegType, DXBC_MAGIC,
     DXIL_LLVM_BITCODE_MAGIC, DXIL_PROGRAM_MAGIC,
 };
 pub use dxil::{
@@ -39,6 +40,7 @@ pub use dxil::{
     compile_dxil_to_spirv, extract_dxil_spirv_bindings_and_wg, lower_dxil_container_to_spirv,
     wrap_bitcode_as_dxil_chunk, BitcodeWriter, LoweredDxilShader,
 };
+pub use hlsl::{compile_hlsl_to_dxbc, HlslCompileError, HlslCompileOptions, HlslDefine};
 pub use sm5_spirv::{
     extract_dxbc_spirv_bindings, extract_dxbc_workgroup_size, spirv_binding_for_cbv,
     spirv_binding_for_sampler, spirv_binding_for_srv, spirv_binding_for_uav,

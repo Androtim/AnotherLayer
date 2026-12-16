@@ -501,7 +501,7 @@ impl D3d12VkExecutor {
             base_pipeline_index: -1,
         };
         let mut pipeline: VkPipeline = VK_NULL_HANDLE;
-        if unsafe {
+        let vk_res = unsafe {
             (self.vk_dev.device_fns().create_graphics_pipelines)(
                 self.vk_dev.vk_device(),
                 self.pipeline_cache,
@@ -510,12 +510,18 @@ impl D3d12VkExecutor {
                 ptr::null(),
                 &mut pipeline,
             )
-        } != VK_SUCCESS
-        {
+        };
+        if vk_res != VK_SUCCESS {
             return Err(AlError::new(
                 ErrorKind::BackendFailure,
                 "rhi::d3d12_vk_exec",
-                "vkCreateGraphicsPipelines failed",
+                format!(
+                    "vkCreateGraphicsPipelines failed (res={vk_res}, pso={pso_id}, rts={rt_formats:?}, ds={depth_format}, cull={}, inputs={:?}, attrs={}, binds={})",
+                    spec.cull_mode,
+                    spec.vs_inputs,
+                    attr_descs.len(),
+                    binding_descs.len()
+                ),
             ));
         }
         self.pipelines_compiled_since_flush += 1;

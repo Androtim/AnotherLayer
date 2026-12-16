@@ -1,0 +1,330 @@
+//! Abstract syntax tree & type model for the pure-Rust SM5 HLSL compiler.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Span {
+    pub line: usize,
+    pub col: usize,
+}
+
+impl Span {
+    pub const fn new(line: usize, col: usize) -> Self {
+        Self { line, col }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScalarTy {
+    Void,
+    Bool,
+    Int,
+    Uint,
+    Float,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Ty {
+    Scalar(ScalarTy),
+    Vec(ScalarTy, u8),
+    Mat {
+        elem: ScalarTy,
+        rows: u8,
+        cols: u8,
+        row_major: bool,
+    },
+    Struct(String),
+    Array(Box<Ty>, usize),
+    Texture2D(Box<Ty>),
+    SamplerState {
+        comparison: bool,
+    },
+    StructuredBuffer(Box<Ty>),
+    RwStructuredBuffer(Box<Ty>),
+    ByteAddressBuffer {
+        rw: bool,
+    },
+}
+
+impl Ty {
+    pub fn with_row_major(self, row_major: bool) -> Self {
+        match self {
+            Self::Mat {
+                elem, rows, cols, ..
+            } => Self::Mat {
+                elem,
+                rows,
+                cols,
+                row_major,
+            },
+            other => other,
+        }
+    }
+
+    pub const fn is_void(&self) -> bool {
+        matches!(self, Self::Scalar(ScalarTy::Void))
+    }
+
+    pub const fn scalar_kind(&self) -> Option<ScalarTy> {
+        match self {
+            Self::Scalar(s) | Self::Vec(s, _) | Self::Mat { elem: s, .. } => Some(*s),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InterpMode {
+    Linear,
+    NoInterpolation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParamDir {
+    In,
+    Out,
+    InOut,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Semantic {
+    pub name: String,
+    pub index: u32,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RegisterBind {
+    pub kind: char, // 'b', 't', 's', 'u'
+    pub slot: u32,
+    pub _space: u32,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FieldDecl {
+    pub ty: Ty,
+    pub name: String,
+    pub array_len: Option<usize>,
+    pub semantic: Option<Semantic>,
+    pub interp: InterpMode,
+    pub _span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StructDecl {
+    pub name: String,
+    pub fields: Vec<FieldDecl>,
+    #[allow(dead_code)]
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CBufferDecl {
+    pub name: String,
+    pub register: Option<RegisterBind>,
+    pub fields: Vec<FieldDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ResourceDecl {
+    pub ty: Ty,
+    pub name: String,
+    pub register: Option<RegisterBind>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct GlobalVarDecl {
+    pub ty: Ty,
+    pub name: String,
+    pub array_len: Option<usize>,
+    pub groupshared: bool,
+    #[allow(dead_code)]
+    pub is_static: bool,
+    #[allow(dead_code)]
+    pub is_const: bool,
+    pub init: Option<Expr>,
+    #[allow(dead_code)]
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ParamDecl {
+    pub dir: ParamDir,
+    pub interp: InterpMode,
+    pub ty: Ty,
+    pub name: String,
+    pub semantic: Option<Semantic>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Attr {
+    pub name: String,
+    pub args: Vec<i64>,
+    pub _span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FunctionDecl {
+    pub attrs: Vec<Attr>,
+    pub ret_ty: Ty,
+    pub name: String,
+    pub params: Vec<ParamDecl>,
+    pub ret_semantic: Option<Semantic>,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum TopDecl {
+    Struct(StructDecl),
+    CBuffer(CBufferDecl),
+    Resource(ResourceDecl),
+    GlobalVar(GlobalVarDecl),
+    Function(FunctionDecl),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TranslationUnit {
+    pub decls: Vec<TopDecl>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct VarInitItem {
+    pub name: String,
+    pub array_len: Option<usize>,
+    pub init: Option<Expr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum ForInit {
+    VarDecl { ty: Ty, items: Vec<VarInitItem> },
+    Expr(Expr),
+    Empty,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Stmt {
+    Block(Vec<Stmt>),
+    VarDecl {
+        ty: Ty,
+        items: Vec<VarInitItem>,
+    },
+    Expr(Expr),
+    If {
+        cond: Expr,
+        then_br: Box<Stmt>,
+        else_br: Option<Box<Stmt>>,
+        span: Span,
+    },
+    For {
+        unroll: bool,
+        init: ForInit,
+        cond: Option<Expr>,
+        step: Option<Expr>,
+        body: Box<Stmt>,
+        span: Span,
+    },
+    While {
+        unroll: bool,
+        cond: Expr,
+        body: Box<Stmt>,
+        span: Span,
+    },
+    DoWhile {
+        body: Box<Stmt>,
+        cond: Expr,
+        span: Span,
+    },
+    Switch {
+        expr: Expr,
+        cases: Vec<(Option<i64>, Vec<Stmt>)>,
+        span: Span,
+    },
+    Break(#[allow(dead_code)] Span),
+    Continue(#[allow(dead_code)] Span),
+    Discard(#[allow(dead_code)] Span),
+    Return(Option<Expr>, Span),
+    Empty,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnaryOp {
+    Neg,
+    Pos,
+    LogNot,
+    BitNot,
+    PreInc,
+    PreDec,
+    PostInc,
+    PostDec,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BinaryOp {
+    Mul,
+    Div,
+    Rem,
+    Add,
+    Sub,
+    Shl,
+    Shr,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
+    BitAnd,
+    BitXor,
+    BitOr,
+    LogAnd,
+    LogOr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AssignOp {
+    Set,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Shr,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum ExprKind {
+    BoolLit(bool),
+    IntLit(i64),
+    UintLit(u64),
+    FloatLit(f32),
+    Ident(String),
+    InitList(Vec<Expr>),
+    Cast(Ty, Box<Expr>),
+    Construct(Ty, Vec<Expr>),
+    Call(String, Vec<Expr>),
+    MethodCall(Box<Expr>, String, Vec<Expr>),
+    Member(Box<Expr>, String),
+    Index(Box<Expr>, Box<Expr>),
+    Unary(UnaryOp, Box<Expr>),
+    Binary(BinaryOp, Box<Expr>, Box<Expr>),
+    Ternary(Box<Expr>, Box<Expr>, Box<Expr>),
+    Assign(AssignOp, Box<Expr>, Box<Expr>),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+impl Expr {
+    pub const fn new(kind: ExprKind, span: Span) -> Self {
+        Self { kind, span }
+    }
+}

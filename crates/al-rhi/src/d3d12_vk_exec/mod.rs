@@ -1603,4 +1603,180 @@ mod tests {
         for_each_srv_texture_id(&slots, |id| visited.push(id));
         assert_eq!(visited, vec![3, 7, 11]);
     }
+
+    #[test]
+    fn hlsl_quad_and_upscale_early_return_compile_to_valid_vk_graphics_pipeline() {
+        let _gpu_guard = crate::gpu_test_lock();
+        let Ok(vk_dev) = VulkanDevice::new_best_hardware_wsi(None) else {
+            return;
+        };
+        let mut exec = D3d12VkExecutor::new(vk_dev).expect("executor");
+        let hlsl = r#"
+cbuffer FrameCB : register(b0) {
+    float4 u_render_params;
+    float4 u_viewport_params;
+    float4 u_scale_params;
+    uint4 u_fx2;
+};
+Texture2D<float4> tex_slot0 : register(t0);
+Texture2D<float4> tex_slot1 : register(t1);
+SamplerState samp_linear : register(s0);
+SamplerState samp_point : register(s1);
+struct QuadOut {
+    float4 pos : SV_POSITION;
+    float2 uv  : TEXCOORD0;
+    float2 ndc : TEXCOORD1;
+};
+QuadOut VS_Quad(uint vid : SV_VertexID) {
+    float2 p;
+    p.x = (vid == 2u) ? 3.0f : -1.0f;
+    p.y = (vid == 1u) ? 3.0f : -1.0f;
+    QuadOut o;
+    o.pos = float4(p, 1.0f, 1.0f);
+    o.ndc = p;
+    o.uv = float2(p.x * 0.5f + 0.5f, -p.y * 0.5f + 0.5f);
+    return o;
+}
+float Luma(float3 c) { return dot(c, float3(0.299f, 0.587f, 0.114f)); }
+float3 AcesFilmic(float3 x) {
+    x = clamp(x, 0.0f, 1.0e6f);
+    return saturate((x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f));
+}
+float3 LinearToSrgb(float3 c) {
+    c = saturate(c);
+    float3 lo = c * 12.92f;
+    float3 hi = 1.055f * pow(max(c, 1e-6f), 1.0f / 2.4f) - 0.055f;
+    return lerp(lo, hi, step(0.0031308f, c));
+}
+float4 PS_UpscaleEasuRcas(QuadOut i) : SV_TARGET {
+    float2 out_dim = max(u_viewport_params.xy, float2(64.0f, 64.0f));
+    float2 px = 1.0f / out_dim;
+    float2 min_uv = px * 0.5f;
+    float2 max_uv = max(u_scale_params.xy - min_uv, min_uv);
+    float2 uv = clamp(i.uv * u_scale_params.xy, min_uv, max_uv);
+    float3 c_c = tex_slot0.SampleLevel(samp_linear, uv, 0.0f).rgb;
+    float3 hdr = c_c;
+    if (u_scale_params.x < 0.995f) {
+        float3 c_n = tex_slot0.SampleLevel(samp_linear, clamp(uv + float2(0.0f, -px.y), min_uv, max_uv), 0.0f).rgb;
+        float3 c_s = tex_slot0.SampleLevel(samp_linear, clamp(uv + float2(0.0f,  px.y), min_uv, max_uv), 0.0f).rgb;
+        float3 c_w = tex_slot0.SampleLevel(samp_linear, clamp(uv + float2(-px.x, 0.0f), min_uv, max_uv), 0.0f).rgb;
+        float3 c_e = tex_slot0.SampleLevel(samp_linear, clamp(uv + float2( px.x, 0.0f), min_uv, max_uv), 0.0f).rgb;
+        float gx = abs(Luma(c_e) - Luma(c_w));
+        float gy = abs(Luma(c_s) - Luma(c_n));
+        float wx = 1.0f / (1.0f + gx * 8.0f);
+        float wy = 1.0f / (1.0f + gy * 8.0f);
+        hdr = (c_c * 2.0f + (c_w + c_e) * wx + (c_n + c_s) * wy) / (2.0f + 2.0f * (wx + wy));
+    }
+    float sharp = u_scale_params.z;
+    if (sharp > 0.005f) {
+        float3 n = tex_slot0.SampleLevel(samp_point, clamp(uv + float2(0.0f, -px.y), min_uv, max_uv), 0.0f).rgb;
+        float3 s = tex_slot0.SampleLevel(samp_point, clamp(uv + float2(0.0f,  px.y), min_uv, max_uv), 0.0f).rgb;
+        float3 w = tex_slot0.SampleLevel(samp_point, clamp(uv + float2(-px.x, 0.0f), min_uv, max_uv), 0.0f).rgb;
+        float3 e = tex_slot0.SampleLevel(samp_point, clamp(uv + float2( px.x, 0.0f), min_uv, max_uv), 0.0f).rgb;
+        float3 mn = min(hdr, min(min(n, s), min(w, e)));
+        float3 mx = max(hdr, max(max(n, s), max(w, e)));
+        float3 lobe = saturate((1.0f - (mx - mn)) * 0.25f) * sharp * 0.42f;
+        float3 sharpened = (hdr + (n + s + w + e) * (-lobe)) / max(1.0f - 4.0f * lobe, 0.1f);
+        hdr = clamp(sharpened, mn, mx);
+    }
+    if (u_fx2.z != 0u) {
+        float3 bloom = tex_slot1.SampleLevel(samp_linear, uv, 0.0f).rgb;
+        hdr += bloom * 0.28f;
+        float3 mapped = AcesFilmic(hdr * u_render_params.w);
+        return float4(LinearToSrgb(mapped), 1.0f);
+    }
+    return float4(LinearToSrgb(saturate(hdr * u_render_params.w)), 1.0f);
+}
+"#;
+        let vs_dxbc = al_shader::compile_hlsl_to_dxbc(
+            hlsl,
+            &al_shader::HlslCompileOptions {
+                source_name: "v3.hlsl",
+                entry_point: "VS_Quad",
+                target: "vs_5_0",
+                defines: &[],
+                flags: 0,
+            },
+        )
+        .expect("VS_Quad compile");
+        let ps_dxbc = al_shader::compile_hlsl_to_dxbc(
+            hlsl,
+            &al_shader::HlslCompileOptions {
+                source_name: "v3.hlsl",
+                entry_point: "PS_UpscaleEasuRcas",
+                target: "ps_5_0",
+                defines: &[],
+                flags: 0,
+            },
+        )
+        .expect("PS_UpscaleEasuRcas compile");
+        let (vs, _) = compile_dxbc_to_spirv(
+            &vs_dxbc,
+            "VS_Quad",
+            WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("VS_Quad spirv");
+        let (ps, _) = compile_dxbc_to_spirv(
+            &ps_dxbc,
+            "PS_UpscaleEasuRcas",
+            WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("PS_UpscaleEasuRcas spirv");
+
+        let to_spec = |b: &al_shader::DxbcSpirvBinding| D3d12ExecShaderBindingSpec {
+            kind: binding_kind_to_exec_code(b.kind),
+            register: b.register,
+            spirv_binding: b.spirv_binding,
+        };
+        let mut gfx_bindings: Vec<D3d12ExecShaderBindingSpec> = vs
+            .bindings
+            .iter()
+            .chain(ps.bindings.iter())
+            .map(to_spec)
+            .collect();
+        gfx_bindings.sort_by_key(|b| b.spirv_binding);
+        gfx_bindings.dedup_by_key(|b| b.spirv_binding);
+        let vs_inputs = vs
+            .input_signature
+            .iter()
+            .map(|e| (e.semantic_name.clone(), e.semantic_index, e.register))
+            .collect();
+        let spec = D3d12ExecGraphicsPsoSpec {
+            id: 9001,
+            vs_spirv: vs.spirv.words,
+            ps_spirv: Some(ps.spirv.words),
+            bindings: gfx_bindings,
+            input_elements: Vec::new(),
+            vs_inputs,
+            cull_mode: 1,
+            front_ccw: false,
+            fill_mode: 3,
+            depth_bias: 0,
+            slope_scaled_depth_bias: 0.0,
+            depth_enable: false,
+            depth_write: false,
+            depth_func: 4,
+            blend_enable: [false; 8],
+            src_blend: [2; 8],
+            dst_blend: [1; 8],
+            blend_op: [1; 8],
+            src_blend_alpha: [2; 8],
+            dst_blend_alpha: [1; 8],
+            blend_op_alpha: [1; 8],
+            write_mask: [0xF; 8],
+            num_rts: 1,
+            rtv_formats: [28, 0, 0, 0, 0, 0, 0, 0],
+            dsv_format: 0,
+        };
+        exec.ensure_graphics_pso_data(&spec)
+            .expect("ensure_graphics_pso_data");
+        exec.get_or_create_graphics_pipeline(9001, &BTreeMap::new(), 4, &[37], 0)
+            .expect("get_or_create_graphics_pipeline for PS_UpscaleEasuRcas");
+    }
 }

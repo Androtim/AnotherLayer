@@ -958,6 +958,9 @@ impl Drop for GuestComObject {
                         }
                     }
                 }
+                ComObjectKind::D3dBlob => {
+                    st.blobs.remove(&self.id);
+                }
                 _ => {}
             }
         }
@@ -1762,6 +1765,25 @@ impl D3D12ComBridge {
             (1, ParsedRootSignature::default())
         };
         self.store_serialized_root_signature(version, &parsed)
+    }
+
+    /// Returns this bridge's telemetry recorder.
+    #[must_use]
+    pub const fn recorder(&self) -> &FlightRecorder {
+        &self.recorder
+    }
+
+    /// Allocates an `ID3DBlob` COM object holding arbitrary owned payload bytes.
+    pub fn create_blob_bytes(self: &Arc<Self>, bytes: Vec<u8>) -> *mut GuestComObject {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = st.next_id;
+        st.next_id += 1;
+        st.blobs.insert(id, Pin::new(bytes.into_boxed_slice()));
+        drop(st);
+        self.alloc_com(ComObjectKind::D3dBlob, id)
     }
 
     fn store_serialized_root_signature(

@@ -1,0 +1,529 @@
+//! Low-level SM5.0 (`SHEX`) token and operand encoder generating valid DXBC bytecode
+//! compatible with `dxbc.rs` and `sm5_spirv.rs`.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Reg {
+    Temp = 0,
+    Input = 1,
+    Output = 2,
+    Immediate32 = 4,
+    Sampler = 6,
+    Resource = 7,
+    ConstantBuffer = 8,
+    OutputDepth = 12,
+    Null = 13,
+    Uav = 30,
+    Tgsm = 31,
+    ThreadId = 32,
+    ThreadGroupId = 33,
+    ThreadIdInGroup = 34,
+    ThreadIdInGroupFlattened = 36,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Op {
+    pub reg: Reg,
+    pub num_components: u8, // 0, 1, 4
+    pub sel_mode: u8,       // 0 = mask, 1 = swizzle
+    pub mask: u8,
+    pub swizzle: [u8; 4],
+    pub indices: [u32; 2],
+    pub index_dim: u8,
+    pub imm32: [u32; 4],
+    pub neg: bool,
+    pub abs: bool,
+}
+
+impl Op {
+    pub const fn dst_r(idx: u32, mask: u8) -> Self {
+        Self {
+            reg: Reg::Temp,
+            num_components: 4,
+            sel_mode: 0,
+            mask,
+            swizzle: [0, 1, 2, 3],
+            indices: [idx, 0],
+            index_dim: 1,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+        }
+    }
+
+    pub const fn src_r(idx: u32, swizzle: [u8; 4]) -> Self {
+        Self {
+            reg: Reg::Temp,
+            num_components: 4,
+            sel_mode: 1,
+            mask: 0xF,
+            swizzle,
+            indices: [idx, 0],
+            index_dim: 1,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+        }
+    }
+
+    pub const fn dst_o(idx: u32, mask: u8) -> Self {
+        Self {
+            reg: Reg::Output,
+            num_components: 4,
+            sel_mode: 0,
+            mask,
+            swizzle: [0, 1, 2, 3],
+            indices: [idx, 0],
+            index_dim: 1,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+        }
+    }
+
+    pub const fn dst_o_depth() -> Self {
+        Self {
+            reg: Reg::OutputDepth,
+            num_components: 1,
+            sel_mode: 0,
+            mask: 0x1,
+            swizzle: [0, 0, 0, 0],
+            indices: [0, 0],
+            index_dim: 0,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+        }
+    }
+
+    pub const fn src_v(idx: u32, swizzle: [u8; 4]) -> Self {
+        Self {
+            reg: Reg::Input,
+            num_components: 4,
+            sel_mode: 1,
+            mask: 0xF,
+            swizzle,
+            indices: [idx, 0],
+            index_dim: 1,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+        }
+    }
+
+    pub const fn dcl_v(idx: u32, mask: u8) -> Self {
+        Self {
+            reg: Reg::Input,
+            num_components: 4,
+            sel_mode: 0,
+            mask,
+            swizzle: [0, 1, 2, 3],
+            indices: [idx, 0],
+            index_dim: 1,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+        }
+    }
+
+    pub const fn src_cb(slot: u32, vec_idx: u32, swizzle: [u8; 4]) -> Self {
+        Self {
+            reg: Reg::ConstantBuffer,
+            num_components: 4,
+            sel_mode: 1,
+            mask: 0xF,
+            swizzle,
+            indices: [slot, vec_idx],
+            index_dim: 2,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+        }
+    }
+
+    pub const fn imm1(v: u32) -> Self {
+        Self {
+            reg: Reg::Immediate32,
+            num_components: 1,
+            sel_mode: 0,
+            mask: 0xF,
+            swizzle: [0, 0, 0, 0],
+            indices: [0, 0],
+            index_dim: 0,
+            imm32: [v, v, v, v],
+            neg: false,
+            abs: false,
+        }
+    }
+
+    pub const fn imm4(vals: [u32; 4]) -> Self {
+        Self {
+            reg: Reg::Immediate32,
+            num_components: 4,
+            sel_mode: 1,
+            mask: 0xF,
+            swizzle: [0, 1, 2, 3],
+            indices: [0, 0],
+            index_dim: 0,
+            imm32: vals,
+            neg: false,
+            abs: false,
+        }
+    }
+
+    pub fn imm_f(v: f32) -> Self {
+        Self::imm1(v.to_bits())
+    }
+
+    pub const fn null() -> Self {
+        Self {
+            reg: Reg::Null,
+            num_components: 0,
+            sel_mode: 0,
+            mask: 0,
+            swizzle: [0; 4],
+            indices: [0, 0],
+            index_dim: 0,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+        }
+    }
+
+    pub const fn res_t(slot: u32, swizzle: [u8; 4]) -> Self {
+        Self {
+            reg: Reg::Resource,
+            num_components: 4,
+            sel_mode: 1,
+            mask: 0xF,
+            swizzle,
+            indices: [slot, 0],
+            index_dim: 1,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+        }
+    }
+
+    pub const fn res_u_src(slot: u32, swizzle: [u8; 4]) -> Self {
+        Self {
+            reg: Reg::Uav,
+            num_components: 4,
+            sel_mode: 1,
+            mask: 0xF,
+            swizzle,
+            indices: [slot, 0],
+            index_dim: 1,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+        }
+    }
+
+    pub const fn res_u_dst(slot: u32, mask: u8) -> Self {
+        Self {
+            reg: Reg::Uav,
+            num_components: 4,
+            sel_mode: 0,
+            mask,
+            swizzle: [0, 1, 2, 3],
+            indices: [slot, 0],
+            index_dim: 1,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+        }
+    }
+
+    pub const fn res_g_src(slot: u32, swizzle: [u8; 4]) -> Self {
+        Self {
+            reg: Reg::Tgsm,
+            num_components: 4,
+            sel_mode: 1,
+            mask: 0xF,
+            swizzle,
+            indices: [slot, 0],
+            index_dim: 1,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+        }
+    }
+
+    pub const fn res_g_dst(slot: u32, mask: u8) -> Self {
+        Self {
+            reg: Reg::Tgsm,
+            num_components: 4,
+            sel_mode: 0,
+            mask,
+            swizzle: [0, 1, 2, 3],
+            indices: [slot, 0],
+            index_dim: 1,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+        }
+    }
+
+    pub const fn sampler(slot: u32) -> Self {
+        Self {
+            reg: Reg::Sampler,
+            num_components: 0,
+            sel_mode: 0,
+            mask: 0,
+            swizzle: [0; 4],
+            indices: [slot, 0],
+            index_dim: 1,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+        }
+    }
+
+    pub const fn sys_compute(reg: Reg, swizzle: [u8; 4]) -> Self {
+        let is_scalar = matches!(reg, Reg::ThreadIdInGroupFlattened);
+        Self {
+            reg,
+            num_components: if is_scalar { 1 } else { 4 },
+            sel_mode: if is_scalar { 0 } else { 1 },
+            mask: 0xF,
+            swizzle,
+            indices: [0, 0],
+            index_dim: 0,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+        }
+    }
+
+    pub const fn with_neg(mut self) -> Self {
+        self.neg = !self.neg;
+        self
+    }
+
+    pub const fn with_abs(mut self) -> Self {
+        self.abs = true;
+        self.neg = false;
+        self
+    }
+
+    #[allow(dead_code)]
+    pub const fn with_swizzle(mut self, swizzle: [u8; 4]) -> Self {
+        self.swizzle = swizzle;
+        self.sel_mode = 1;
+        self
+    }
+
+    pub fn encode(&self, out: &mut Vec<u32>) {
+        let nc = match self.num_components {
+            0 => 0u32,
+            1 => 1u32,
+            _ => 2u32,
+        };
+        let sel_part = if self.num_components == 4 {
+            match self.sel_mode {
+                0 => (u32::from(self.mask) & 0xF) << 4,
+                1 => {
+                    let s = (u32::from(self.swizzle[0]) & 3)
+                        | ((u32::from(self.swizzle[1]) & 3) << 2)
+                        | ((u32::from(self.swizzle[2]) & 3) << 4)
+                        | ((u32::from(self.swizzle[3]) & 3) << 6);
+                    (1 << 2) | (s << 4)
+                }
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        let ext = self.neg || self.abs;
+        let tok = nc
+            | sel_part
+            | (u32::from(self.reg as u8) << 12)
+            | (u32::from(self.index_dim) << 20)
+            | (if ext { 1u32 << 31 } else { 0 });
+        out.push(tok);
+        if ext {
+            let mut mods = 0u32;
+            if self.neg {
+                mods |= 0x1;
+            }
+            if self.abs {
+                mods |= 0x2;
+            }
+            out.push(1 | (mods << 6));
+        }
+        for &idx in self.indices.iter().take(usize::from(self.index_dim)) {
+            out.push(idx);
+        }
+        if self.reg == Reg::Immediate32 {
+            let cnt = usize::from(self.num_components.max(1));
+            for &imm in self.imm32.iter().take(cnt) {
+                out.push(imm);
+            }
+        }
+    }
+}
+
+pub(crate) struct Sm5Builder {
+    pub decls: Vec<u32>,
+    pub body: Vec<u32>,
+}
+
+impl Sm5Builder {
+    pub fn new() -> Self {
+        Self {
+            decls: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    pub fn emit_decl_words(&mut self, op_base: u32, ops: &[Op], scalars: &[u32]) {
+        let mut buf = vec![0u32];
+        for o in ops {
+            o.encode(&mut buf);
+        }
+        buf.extend_from_slice(scalars);
+        let len = buf.len() as u32;
+        buf[0] = op_base | (len << 24);
+        self.decls.extend_from_slice(&buf);
+    }
+
+    pub fn emit_body(&mut self, raw_op: u16, saturate: bool, test_nz: bool, ops: &[Op]) {
+        let mut buf = vec![0u32];
+        for o in ops {
+            o.encode(&mut buf);
+        }
+        let len = buf.len() as u32;
+        let mut op_tok = u32::from(raw_op) | (len << 24);
+        if saturate {
+            op_tok |= 1 << 13;
+        }
+        if test_nz {
+            op_tok |= 1 << 18;
+        }
+        buf[0] = op_tok;
+        self.body.extend_from_slice(&buf);
+    }
+
+    pub fn emit_sync(&mut self) {
+        // `sync_g_t`: threadGroupSharedMemory (1<<11) | threadGroupSync (1<<12) = 0x1800
+        self.body.push(0x0100_18BE);
+    }
+
+    pub fn finish_shex(self, program_type: u16, num_temps: u32) -> Vec<u8> {
+        let mut words = Vec::with_capacity(2 + self.decls.len() + self.body.len() + 4);
+        words.push((u32::from(program_type) << 16) | 0x0050);
+        words.push(0); // length placeholder
+        words.push(0x0100_086A); // dcl_globalFlags refactoringAllowed
+        words.extend_from_slice(&self.decls);
+        if num_temps > 0 {
+            words.push(0x0200_0068);
+            words.push(num_temps);
+        }
+        words.extend_from_slice(&self.body);
+        words[1] = words.len() as u32;
+        let mut bytes = Vec::with_capacity(words.len() * 4);
+        for w in words {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        bytes
+    }
+}
+
+// SM5 opcode constants matching dxbc.rs
+pub(crate) const OP_ADD: u16 = 0x00;
+pub(crate) const OP_AND: u16 = 0x01;
+pub(crate) const OP_BREAK: u16 = 0x02;
+pub(crate) const OP_BREAKC: u16 = 0x03;
+pub(crate) const OP_CONTINUE: u16 = 0x0B;
+#[allow(dead_code)]
+pub(crate) const OP_CONTINUEC: u16 = 0x0C;
+pub(crate) const OP_DISCARD: u16 = 0x0D;
+pub(crate) const OP_DIV: u16 = 0x0E;
+pub(crate) const OP_DP2: u16 = 0x0F;
+pub(crate) const OP_DP3: u16 = 0x10;
+pub(crate) const OP_DP4: u16 = 0x11;
+pub(crate) const OP_ELSE: u16 = 0x12;
+pub(crate) const OP_EQ: u16 = 0x14;
+pub(crate) const OP_ENDIF: u16 = 0x15;
+pub(crate) const OP_ENDLOOP: u16 = 0x16;
+pub(crate) const OP_EXP: u16 = 0x19;
+pub(crate) const OP_FRC: u16 = 0x1A;
+pub(crate) const OP_FTOI: u16 = 0x1B;
+pub(crate) const OP_FTOU: u16 = 0x1C;
+pub(crate) const OP_GE: u16 = 0x1D;
+pub(crate) const OP_IADD: u16 = 0x1E;
+pub(crate) const OP_IF: u16 = 0x1F;
+pub(crate) const OP_IEQ: u16 = 0x20;
+pub(crate) const OP_IGE: u16 = 0x21;
+pub(crate) const OP_ILT: u16 = 0x22;
+pub(crate) const OP_IMAD: u16 = 0x23;
+pub(crate) const OP_IMAX: u16 = 0x24;
+pub(crate) const OP_IMIN: u16 = 0x25;
+pub(crate) const OP_IMUL: u16 = 0x26;
+pub(crate) const OP_INE: u16 = 0x27;
+pub(crate) const OP_INEG: u16 = 0x28;
+pub(crate) const OP_ISHL: u16 = 0x29;
+pub(crate) const OP_ISHR: u16 = 0x2A;
+pub(crate) const OP_ITOF: u16 = 0x2B;
+pub(crate) const OP_LOG: u16 = 0x2F;
+pub(crate) const OP_LOOP: u16 = 0x30;
+pub(crate) const OP_LT: u16 = 0x31;
+pub(crate) const OP_MAD: u16 = 0x32;
+pub(crate) const OP_MIN: u16 = 0x33;
+pub(crate) const OP_MAX: u16 = 0x34;
+pub(crate) const OP_MOV: u16 = 0x36;
+pub(crate) const OP_MOVC: u16 = 0x37;
+pub(crate) const OP_MUL: u16 = 0x38;
+pub(crate) const OP_NE: u16 = 0x39;
+pub(crate) const OP_NOT: u16 = 0x3B;
+pub(crate) const OP_OR: u16 = 0x3C;
+pub(crate) const OP_RET: u16 = 0x3E;
+pub(crate) const OP_ROUND_NE: u16 = 0x40;
+pub(crate) const OP_ROUND_NI: u16 = 0x41;
+pub(crate) const OP_ROUND_PI: u16 = 0x42;
+pub(crate) const OP_ROUND_Z: u16 = 0x43;
+pub(crate) const OP_RSQ: u16 = 0x44;
+pub(crate) const OP_SAMPLE: u16 = 0x45;
+pub(crate) const OP_SAMPLE_C: u16 = 0x46;
+pub(crate) const OP_SAMPLE_C_LZ: u16 = 0x47;
+pub(crate) const OP_SAMPLE_L: u16 = 0x48;
+pub(crate) const OP_SAMPLE_B: u16 = 0x4A;
+pub(crate) const OP_SQRT: u16 = 0x4B;
+pub(crate) const OP_SINCOS: u16 = 0x4D;
+pub(crate) const OP_UDIV: u16 = 0x4E;
+pub(crate) const OP_ULT: u16 = 0x4F;
+pub(crate) const OP_UGE: u16 = 0x50;
+pub(crate) const OP_UMUL: u16 = 0x51;
+pub(crate) const OP_UMAD: u16 = 0x52;
+pub(crate) const OP_UMAX: u16 = 0x53;
+pub(crate) const OP_UMIN: u16 = 0x54;
+pub(crate) const OP_USHR: u16 = 0x55;
+pub(crate) const OP_UTOF: u16 = 0x56;
+pub(crate) const OP_XOR: u16 = 0x57;
+pub(crate) const OP_DCL_RESOURCE: u16 = 0x58;
+pub(crate) const OP_DCL_CONSTANT_BUFFER: u16 = 0x59;
+pub(crate) const OP_DCL_SAMPLER: u16 = 0x5A;
+pub(crate) const OP_DCL_INPUT: u16 = 0x5F;
+pub(crate) const OP_DCL_INPUT_SGV: u16 = 0x60;
+pub(crate) const OP_DCL_INPUT_PS: u16 = 0x62;
+pub(crate) const OP_DCL_INPUT_PS_SIV: u16 = 0x64;
+pub(crate) const OP_DCL_OUTPUT: u16 = 0x65;
+pub(crate) const OP_DCL_OUTPUT_SIV: u16 = 0x67;
+pub(crate) const OP_RCP: u16 = 0x81;
+pub(crate) const OP_COUNTBITS: u16 = 0x86;
+pub(crate) const OP_FIRSTBIT_HI: u16 = 0x87;
+pub(crate) const OP_FIRSTBIT_LO: u16 = 0x88;
+#[allow(dead_code)]
+pub(crate) const OP_UBFE: u16 = 0x8A;
+#[allow(dead_code)]
+pub(crate) const OP_IBFE: u16 = 0x8B;
+#[allow(dead_code)]
+pub(crate) const OP_BFI: u16 = 0x8C;
+pub(crate) const OP_BFREV: u16 = 0x8D;
+pub(crate) const OP_DCL_THREAD_GROUP: u16 = 0x9B;
+pub(crate) const OP_DCL_UAV_STRUCTURED: u16 = 0x9E;
+pub(crate) const OP_DCL_TGSM_STRUCTURED: u16 = 0xA0;
+pub(crate) const OP_DCL_RESOURCE_STRUCTURED: u16 = 0xA2;
+pub(crate) const OP_LD_STRUCTURED: u16 = 0xA7;
+pub(crate) const OP_STORE_STRUCTURED: u16 = 0xA8;

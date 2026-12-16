@@ -1521,6 +1521,10 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "D3D12SerializeVersionedRootSignature"
                 | "D3D12XboxCreateDevice"
         ),
+        "d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll" => matches!(
+            sym_name,
+            "D3DCompile" | "D3DCompile2" | "D3DCreateBlob" | "D3DReflect"
+        ),
         "xaudio2_9.dll" | "xaudio2_9redist.dll" => sym_name == "XAudio2Create",
         "gameinput.dll" => sym_name == "GameInputCreate",
         "dstorage.dll" | "dstoragecore.dll" | "dstorage_x.dll" | "dstorage_xs.dll" => matches!(
@@ -1541,6 +1545,7 @@ fn is_hle_intercepted_symbol(
 ) -> bool {
     match canonical_dll {
         "d3d12.dll" | "d3d12_x.dll" | "d3d12_xs.dll" | "dxgi.dll" => !host_dx_passthrough,
+        "d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll" => !host_dx_passthrough,
         "dstorage.dll" | "dstoragecore.dll" | "dstorage_x.dll" | "dstorage_xs.dll" => matches!(
             sym_name,
             "DStorageGetFactory"
@@ -2145,9 +2150,12 @@ mod win64_exec {
     use crate::seh::{RuntimeFunctionEntry, SehUnwindTable};
     use al_core::{HleCallDisposition, SubsystemDomain, TelemetryValue};
     use al_hle::{
+        d3dcompiler::{
+            hle_d3d_compile, hle_d3d_compile2, hle_d3d_create_blob, hle_d3d_reflect, D3dShaderMacro,
+        },
         dstorage_get_factory_com, AudioInputComBridge, D3D12ComBridge, DStorageComBridge,
-        InputRuntime, SimulatedRhiDevice, SysServicesRuntime, ThreadingRuntime, VfsRouter,
-        Win32XInputPoller,
+        GuestComObject, InputRuntime, SimulatedRhiDevice, SysServicesRuntime, ThreadingRuntime,
+        VfsRouter, Win32XInputPoller,
     };
     use al_loader::{apply_base_relocations, rewrite_amd_isa_in_mapped_image, TlsSlotManager};
     use al_rhi::{resolve_cache_root, D3D12Device, GraphicsDevice, VulkanDevice};
@@ -4091,6 +4099,105 @@ mod win64_exec {
         0
     }
 
+    unsafe extern "win64" fn hle_d3d_compile_abi(
+        p_src_data: *const u8,
+        src_data_size: usize,
+        p_source_name: *const u8,
+        p_defines: *const D3dShaderMacro,
+        p_include: *const c_void,
+        p_entrypoint: *const u8,
+        p_target: *const u8,
+        flags1: u32,
+        flags2: u32,
+        pp_code: *mut *mut c_void,
+        pp_error_msgs: *mut *mut c_void,
+    ) -> i32 {
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return al_hle::d3d12_com::E_FAIL;
+        };
+        hle_d3d_compile(
+            p_src_data,
+            src_data_size,
+            p_source_name,
+            p_defines,
+            p_include,
+            p_entrypoint,
+            p_target,
+            flags1,
+            flags2,
+            pp_code.cast::<*mut GuestComObject>(),
+            pp_error_msgs.cast::<*mut GuestComObject>(),
+            &env.d3d12_com,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe extern "win64" fn hle_d3d_compile2_abi(
+        p_src_data: *const u8,
+        src_data_size: usize,
+        p_source_name: *const u8,
+        p_defines: *const D3dShaderMacro,
+        p_include: *const c_void,
+        p_entrypoint: *const u8,
+        p_target: *const u8,
+        flags1: u32,
+        flags2: u32,
+        secondary_data_flags: u32,
+        p_secondary_data: *const c_void,
+        secondary_data_size: usize,
+        pp_code: *mut *mut c_void,
+        pp_error_msgs: *mut *mut c_void,
+    ) -> i32 {
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return al_hle::d3d12_com::E_FAIL;
+        };
+        hle_d3d_compile2(
+            p_src_data,
+            src_data_size,
+            p_source_name,
+            p_defines,
+            p_include,
+            p_entrypoint,
+            p_target,
+            flags1,
+            flags2,
+            secondary_data_flags,
+            p_secondary_data,
+            secondary_data_size,
+            pp_code.cast::<*mut GuestComObject>(),
+            pp_error_msgs.cast::<*mut GuestComObject>(),
+            &env.d3d12_com,
+        )
+    }
+
+    unsafe extern "win64" fn hle_d3d_create_blob_abi(
+        size: usize,
+        pp_blob: *mut *mut c_void,
+    ) -> i32 {
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return al_hle::d3d12_com::E_FAIL;
+        };
+        hle_d3d_create_blob(size, pp_blob.cast::<*mut GuestComObject>(), &env.d3d12_com)
+    }
+
+    unsafe extern "win64" fn hle_d3d_reflect_abi(
+        p_src_data: *const u8,
+        src_data_size: usize,
+        p_interface: *const c_void,
+        pp_reflector: *mut *mut c_void,
+    ) -> i32 {
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return al_hle::d3d12_com::E_FAIL;
+        };
+        hle_d3d_reflect(
+            p_src_data,
+            src_data_size,
+            p_interface,
+            pp_reflector,
+            &env.d3d12_com,
+        )
+    }
+
     unsafe extern "win64" fn hle_xaudio2_create(
         pp_xa2: *mut *mut c_void,
         _flags: u32,
@@ -4614,6 +4721,25 @@ mod win64_exec {
             ) if !host_dx_passthrough => {
                 hle_d3d12_serialize_versioned_root_signature as *const () as usize
             }
+            ("d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll", "D3DCompile")
+                if !host_dx_passthrough =>
+            {
+                hle_d3d_compile_abi as *const () as usize
+            }
+            ("d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll", "D3DCompile2")
+                if !host_dx_passthrough =>
+            {
+                hle_d3d_compile2_abi as *const () as usize
+            }
+            (
+                "d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll",
+                "D3DCreateBlob",
+            ) if !host_dx_passthrough => hle_d3d_create_blob_abi as *const () as usize,
+            ("d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll", "D3DReflect")
+                if !host_dx_passthrough =>
+            {
+                hle_d3d_reflect_abi as *const () as usize
+            }
             (
                 "dstorage.dll" | "dstoragecore.dll" | "dstorage_x.dll" | "dstorage_xs.dll",
                 "DStorageGetFactory",
@@ -4727,6 +4853,10 @@ mod win64_exec {
         ("d3d12.dll", "D3D12XboxCreateDevice"),
         ("d3d12.dll", "D3D12SerializeRootSignature"),
         ("d3d12.dll", "D3D12SerializeVersionedRootSignature"),
+        ("d3dcompiler_47.dll", "D3DCompile"),
+        ("d3dcompiler_47.dll", "D3DCompile2"),
+        ("d3dcompiler_47.dll", "D3DCreateBlob"),
+        ("d3dcompiler_47.dll", "D3DReflect"),
         ("d3d12_x.dll", "D3D12XboxCreateDevice"),
         ("d3d12_xs.dll", "D3D12XboxCreateDevice"),
         ("dstorage.dll", "DStorageGetFactory"),
@@ -5036,6 +5166,9 @@ mod win64_exec {
             register_syn("d3d12_x.dll");
             register_syn("d3d12_xs.dll");
             register_syn("dxgi.dll");
+            register_syn("d3dcompiler_47.dll");
+            register_syn("d3dcompiler_46.dll");
+            register_syn("d3dcompiler_43.dll");
         }
         register_syn("dstorage.dll");
         register_syn("dstoragecore.dll");
@@ -6231,6 +6364,31 @@ mod tests {
             inspection.total_imports
         );
         assert_eq!(inspection.per_dll.len(), 7);
+    }
+
+    #[test]
+    fn inspects_d3dcompiler_47_46_43_imports_as_hle_handled_without_unresolved() {
+        let (img, _slots) = build_custom_pe64(
+            &[
+                (
+                    "d3dcompiler_47.dll",
+                    &["D3DCompile", "D3DCompile2", "D3DCreateBlob", "D3DReflect"],
+                ),
+                ("d3dcompiler_46.dll", &["D3DCompile"]),
+                ("d3dcompiler_43.dll", &["D3DCompile", "D3DCreateBlob"]),
+            ],
+            None,
+        );
+        let hle = inspect_external_pe64_bytes(&img, "d3dcompiler_probe.exe", false)
+            .expect("inspect HLE d3dcompiler PE64");
+        assert_eq!(hle.unresolved_imports, 0);
+        assert_eq!(hle.linux_unresolved_imports, 0);
+        assert_eq!(hle.hle_intercepted_imports, hle.total_imports);
+        assert_eq!(hle.linux_hle_handled_imports, hle.total_imports);
+
+        let passthrough = inspect_external_pe64_bytes(&img, "d3dcompiler_probe.exe", true)
+            .expect("inspect passthrough d3dcompiler PE64");
+        assert_eq!(passthrough.hle_intercepted_imports, 0);
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -7546,6 +7704,125 @@ mod tests {
                 "counts={:?}",
                 rep.per_dll_call_counts
             );
+        }
+
+        #[test]
+        fn linux_x86_64_pe64_d3dcompiler_47_loadlibrary_compile_and_id3dblob_e2e() {
+            let (mut img, slots) = build_custom_pe64(
+                &[
+                    (
+                        "KERNEL32.dll",
+                        &["LoadLibraryA", "GetProcAddress", "ExitProcess"],
+                    ),
+                    ("d3dcompiler_47.dll", &["D3DCreateBlob"]),
+                ],
+                None,
+            );
+            let iat = |dll: &str, sym: &str| slots[&(dll.to_owned(), sym.to_owned())];
+            let kiat = |sym: &str| iat("KERNEL32.dll", sym);
+            let dciat = |sym: &str| iat("d3dcompiler_47.dll", sym);
+
+            let hlsl = "float4 PS_E2E(float4 p : SV_Position) : SV_Target { return p; }";
+            write_cstr(&mut img, 0x2400, "d3dcompiler_47.dll");
+            write_cstr(&mut img, 0x2420, "D3DCompile");
+            write_cstr(&mut img, 0x2440, hlsl);
+            write_cstr(&mut img, 0x24A0, "PS_E2E");
+            write_cstr(&mut img, 0x24C0, "ps_5_0");
+
+            let code_len = {
+                let mut asm = X64Asm::new(&mut img, 0x1000, 0x1000);
+                let frame = 0x68u32;
+                emit_prolog(&mut asm, frame);
+
+                // hmod = LoadLibraryA("d3dcompiler_47.dll")
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x2400);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("LoadLibraryA"));
+                asm.emit(&[0x48, 0x85, 0xC0]);
+                asm.jcc_fail(0x84, 1);
+
+                // rbx = GetProcAddress(hmod, "D3DCompile")
+                asm.emit(&[0x48, 0x89, 0xC1]);
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x15], 0x2420);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("GetProcAddress"));
+                asm.emit(&[0x48, 0x85, 0xC0]);
+                asm.jcc_fail(0x84, 2);
+                asm.emit(&[0x48, 0x89, 0xC3]); // mov rbx, rax
+
+                // D3DCompile(hlsl, len, NULL, NULL, NULL, "PS_E2E", "ps_5_0", 0, 0, &code[0x3300], &err[0x3308])
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x2440); // rcx = hlsl
+                asm.emit(&[0xBA]);
+                asm.emit(&(hlsl.len() as u32).to_le_bytes()); // edx = len
+                asm.emit(&[0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9]); // r8=0, r9=0
+                asm.emit(&[0x48, 0xC7, 0x44, 0x24, 0x20, 0, 0, 0, 0]); // [rsp+0x20] = pInclude = 0
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x05], 0x24A0);
+                asm.emit(&[0x48, 0x89, 0x44, 0x24, 0x28]); // [rsp+0x28] = "PS_E2E"
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x05], 0x24C0);
+                asm.emit(&[0x48, 0x89, 0x44, 0x24, 0x30]); // [rsp+0x30] = "ps_5_0"
+                asm.emit(&[0xC7, 0x44, 0x24, 0x38, 0, 0, 0, 0]); // [rsp+0x38] = Flags1 = 0
+                asm.emit(&[0xC7, 0x44, 0x24, 0x40, 0, 0, 0, 0]); // [rsp+0x40] = Flags2 = 0
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x05], 0x3300);
+                asm.emit(&[0x48, 0x89, 0x44, 0x24, 0x48]); // [rsp+0x48] = &code_blob
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x05], 0x3308);
+                asm.emit(&[0x48, 0x89, 0x44, 0x24, 0x50]); // [rsp+0x50] = &err_blob
+                asm.emit(&[0xFF, 0xD3]); // call rbx
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x85, 3);
+
+                // rsi = code_blob; verify != NULL and GetBufferPointer() starts with "DXBC" (0x43425844)
+                asm.emit_rip_disp32(&[0x48, 0x8B, 0x35], 0x3300);
+                asm.emit(&[0x48, 0x85, 0xF6]);
+                asm.jcc_fail(0x84, 4);
+                asm.emit(&[0x48, 0x89, 0xF1, 0x48, 0x8B, 0x06, 0xFF, 0x50, 0x18]); // rcx=rsi; rax=*rsi; call [rax+24]
+                asm.emit(&[0x48, 0x85, 0xC0]);
+                asm.jcc_fail(0x84, 5);
+                asm.emit(&[0x8B, 0x00, 0x3D]);
+                asm.emit(&0x4342_5844u32.to_le_bytes()); // cmp dword ptr [rax], "DXBC"
+                asm.jcc_fail(0x85, 6);
+
+                // verify GetBufferSize() >= 32 and Release() == 0
+                asm.emit(&[0x48, 0x89, 0xF1, 0x48, 0x8B, 0x06, 0xFF, 0x50, 0x20]); // call [rax+32] GetBufferSize
+                asm.emit(&[0x48, 0x83, 0xF8, 32]);
+                asm.jcc_fail(0x82, 7); // jb fail 7
+                asm.emit(&[0x48, 0x89, 0xF1, 0x48, 0x8B, 0x06, 0xFF, 0x50, 0x10]); // call [rax+16] Release
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x85, 8);
+
+                // Static IAT D3DCreateBlob(48, &blob[0x3310]) and Release() == 0
+                asm.emit(&[0xB9, 48, 0, 0, 0]);
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x15], 0x3310);
+                asm.emit_rip_disp32(&[0xFF, 0x15], dciat("D3DCreateBlob"));
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x85, 9);
+                asm.emit_rip_disp32(&[0x48, 0x8B, 0x0D], 0x3310);
+                asm.emit(&[0x48, 0x8B, 0x01, 0xFF, 0x50, 0x10]); // Release()
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x85, 10);
+
+                // ExitProcess(48)
+                asm.emit(&[0xB9, 48, 0, 0, 0]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("ExitProcess"));
+                emit_ret_code(&mut asm, frame, 0);
+                emit_fail_blocks(&mut asm, frame);
+                asm.cursor as u32
+            };
+            write_u32(&mut img, 0x5004, 0x1000 + code_len);
+
+            let cfg = ExternalExecConfig {
+                live_gpu: false,
+                host_dx_passthrough: false,
+                ..ExternalExecConfig::default()
+            };
+            let rep = execute_external_pe64_bytes(
+                &img,
+                "entry48_d3dcompiler_e2e.exe",
+                r"C:\Test\entry48_d3dcompiler_e2e.exe",
+                &cfg,
+            )
+            .expect("Linux x86_64 LoadLibraryA(d3dcompiler_47.dll) + D3DCompile PE64 E2E succeeds");
+            assert!(rep.native_executed);
+            assert_eq!(rep.guest_exit_code, 48);
+            assert_eq!(rep.wx_violations, 0);
+            assert_eq!(rep.inspection.linux_unresolved_imports, 0);
         }
     }
 }

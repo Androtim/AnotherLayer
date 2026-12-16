@@ -1,0 +1,4075 @@
+//! Semantic analysis, reachability pruning, HLSL->SM5 lowering, and DXBC emission.
+
+use super::ast::*;
+use super::intrinsics::{eval_builtin_call, eval_method_call};
+use super::parser::eval_const_i64;
+use super::sm5_emit::*;
+use super::{HlslCompileError, ShaderTarget};
+use crate::dxbc::{
+    build_dxbc_container, encode_dxbc_rdef_chunk, encode_dxbc_signature_chunk,
+    DxbcConstantBufferDesc, DxbcResourceBindingDesc,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone)]
+pub(crate) struct CBufferField {
+    pub ty: Ty,
+    pub vec4_idx: u32,
+    pub comp: u8,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CBufferInfo {
+    pub name: String,
+    pub slot: u32,
+    pub vec4_count: u32,
+    pub fields: BTreeMap<String, CBufferField>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StructFieldLayout {
+    pub ty: Ty,
+    pub byte_offset: u32,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StructLayout {
+    pub stride_bytes: u32,
+    pub fields: BTreeMap<String, StructFieldLayout>,
+    pub field_order: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ResourceInfo {
+    pub ty: Ty,
+    pub name: String,
+    pub slot: u32,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TgsmInfo {
+    #[allow(dead_code)]
+    pub name: String,
+    pub slot: u32,
+    pub elem_ty: Ty,
+    pub stride_bytes: u32,
+    pub count: u32,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Val {
+    pub ty: Ty,
+    pub regs: Vec<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum LValue {
+    Regs {
+        ty: Ty,
+        regs: Vec<u32>,
+        mask: Option<Vec<u8>>, // swizzle indices when writing subset of 1 reg
+    },
+    StructBuf {
+        is_uav: bool,
+        is_tgsm: bool,
+        slot: u32,
+        idx_reg: u32,
+        byte_off: u32,
+        ty: Ty,
+    },
+    DynArray {
+        elem_ty: Ty,
+        elem_regs: usize,
+        all_regs: Vec<u32>,
+        idx_reg: u32,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SigField {
+    ty: Ty,
+    semantic: Semantic,
+    interp: InterpMode,
+    reg: u32,
+    mask: u8,
+    comp_type: u32,
+    sysval: u32,
+    path: Vec<String>,
+}
+
+struct InlineFnCtx {
+    ret_val: Option<Val>,
+    did_ret_reg: Option<u32>,
+    in_loop_depth: usize,
+}
+
+pub(crate) struct Lowerer<'a> {
+    pub source_name: &'a str,
+    #[allow(dead_code)]
+    pub target: ShaderTarget,
+    pub structs: BTreeMap<String, StructDecl>,
+    pub struct_layouts: BTreeMap<String, StructLayout>,
+    pub cbuffers: Vec<CBufferInfo>,
+    pub cb_field_map: BTreeMap<String, (usize, CBufferField)>,
+    pub resources: BTreeMap<String, ResourceInfo>,
+    pub tgsms: BTreeMap<String, TgsmInfo>,
+    pub static_globals: Vec<GlobalVarDecl>,
+    pub functions: BTreeMap<String, FunctionDecl>,
+
+    // Reachable resource tracking
+    pub used_cbs: BTreeSet<usize>,
+    pub used_resources: BTreeSet<String>,
+    pub used_tgsms: BTreeSet<String>,
+
+    // SM5 builder & register pool
+    pub sm5: Sm5Builder,
+    pub next_temp: u32,
+    pub free_temps: Vec<u32>,
+
+    // Scoped variables
+    scopes: Vec<BTreeMap<String, Val>>,
+    pub entry_outputs: Vec<SigField>,
+    pub compute_sys_regs: BTreeMap<String, (Reg, Ty)>,
+    inline_stack: Vec<InlineFnCtx>,
+}
+
+pub(crate) fn scalar_comp_type(s: ScalarTy) -> u32 {
+    match s {
+        ScalarTy::Uint | ScalarTy::Bool => 1,
+        ScalarTy::Int => 2,
+        ScalarTy::Float | ScalarTy::Void => 3,
+    }
+}
+
+pub(crate) fn ty_mask(ty: &Ty) -> u8 {
+    match ty {
+        Ty::Scalar(_) => 0x1,
+        Ty::Vec(_, n) => ((1u32 << (*n as u32)) - 1) as u8,
+        _ => 0xF,
+    }
+}
+
+pub(crate) fn ty_lanes(ty: &Ty) -> u8 {
+    match ty {
+        Ty::Scalar(ScalarTy::Void) => 0,
+        Ty::Scalar(_) => 1,
+        Ty::Vec(_, n) => *n,
+        _ => 4,
+    }
+}
+
+pub(crate) fn parse_swizzle_str(s: &str) -> Option<Vec<u8>> {
+    if s.is_empty() || s.len() > 4 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let is_xyzw = bytes.iter().all(|b| matches!(b, b'x' | b'y' | b'z' | b'w'));
+    let is_rgba = bytes.iter().all(|b| matches!(b, b'r' | b'g' | b'b' | b'a'));
+    if !is_xyzw && !is_rgba {
+        return None;
+    }
+    Some(
+        bytes
+            .iter()
+            .map(|&b| match b {
+                b'x' | b'r' => 0,
+                b'y' | b'g' => 1,
+                b'z' | b'b' => 2,
+                _ => 3,
+            })
+            .collect(),
+    )
+}
+
+pub(crate) fn swizzle_4(lanes: &[u8]) -> [u8; 4] {
+    match lanes.len() {
+        0 => [0, 0, 0, 0],
+        1 => [lanes[0]; 4],
+        2 => [lanes[0], lanes[1], lanes[1], lanes[1]],
+        3 => [lanes[0], lanes[1], lanes[2], lanes[2]],
+        _ => [lanes[0], lanes[1], lanes[2], lanes[3]],
+    }
+}
+
+fn sysval_from_semantic(sem: &Semantic, is_vs_in: bool) -> (u32, &'static str) {
+    let upper = sem.name.to_ascii_uppercase();
+    match upper.as_str() {
+        "SV_POSITION" => (1, "SV_Position"),
+        "SV_VERTEXID" if is_vs_in => (6, "SV_VertexID"),
+        "SV_INSTANCEID" if is_vs_in => (8, "SV_InstanceID"),
+        "SV_TARGET" => (68, "SV_Target"),
+        "SV_DEPTH" => (17, "SV_Depth"),
+        _ => (0, ""),
+    }
+}
+
+impl<'a> Lowerer<'a> {
+    pub fn err(&self, span: Span, code: &'static str, msg: impl Into<String>) -> HlslCompileError {
+        HlslCompileError::new(self.source_name, span.line, span.col, code, msg)
+    }
+
+    pub fn alloc_temp(&mut self) -> u32 {
+        if let Some(r) = self.free_temps.pop() {
+            r
+        } else {
+            let r = self.next_temp;
+            self.next_temp += 1;
+            r
+        }
+    }
+
+    pub fn alloc_temps_for(&mut self, ty: &Ty) -> Vec<u32> {
+        let cnt = self.reg_count_for(ty);
+        (0..cnt).map(|_| self.alloc_temp()).collect()
+    }
+
+    pub fn free_val(&mut self, v: &Val) {
+        for &r in &v.regs {
+            self.free_temps.push(r);
+        }
+    }
+
+    pub fn free_regs(&mut self, regs: &[u32]) {
+        for &r in regs {
+            self.free_temps.push(r);
+        }
+    }
+
+    pub fn reg_count_for(&self, ty: &Ty) -> usize {
+        match ty {
+            Ty::Scalar(ScalarTy::Void) => 0,
+            Ty::Scalar(_) | Ty::Vec(_, _) => 1,
+            Ty::Mat { rows, .. } => usize::from(*rows),
+            Ty::Struct(name) => self.structs.get(name).map_or(1, |st| {
+                st.fields
+                    .iter()
+                    .map(|f| {
+                        let base = self.reg_count_for(&f.ty);
+                        base * f.array_len.unwrap_or(1)
+                    })
+                    .sum()
+            }),
+            Ty::Array(elem, len) => self.reg_count_for(elem) * (*len),
+            _ => 0,
+        }
+    }
+
+    pub fn byte_size_for(&self, ty: &Ty) -> u32 {
+        match ty {
+            Ty::Scalar(ScalarTy::Void) => 0,
+            Ty::Scalar(_) => 4,
+            Ty::Vec(_, n) => u32::from(*n) * 4,
+            Ty::Mat { rows, cols, .. } => u32::from(*rows) * u32::from(*cols) * 4,
+            Ty::Struct(name) => self.struct_layouts.get(name).map_or(4, |l| l.stride_bytes),
+            Ty::Array(elem, len) => self.byte_size_for(elem) * (*len as u32),
+            _ => 4,
+        }
+    }
+
+    fn build_from_tu(
+        tu: TranslationUnit,
+        source_name: &'a str,
+        target: ShaderTarget,
+    ) -> Result<Self, HlslCompileError> {
+        let mut structs = BTreeMap::new();
+        let mut struct_order = Vec::new();
+        let mut cb_decls = Vec::new();
+        let mut res_decls = Vec::new();
+        let mut global_vars = Vec::new();
+        let mut functions = BTreeMap::new();
+
+        for d in tu.decls {
+            match d {
+                TopDecl::Struct(s) => {
+                    struct_order.push(s.name.clone());
+                    structs.insert(s.name.clone(), s);
+                }
+                TopDecl::CBuffer(c) => cb_decls.push(c),
+                TopDecl::Resource(r) => res_decls.push(r),
+                TopDecl::GlobalVar(g) => global_vars.push(g),
+                TopDecl::Function(f) => {
+                    functions.insert(f.name.clone(), f);
+                }
+            }
+        }
+
+        let mut struct_layouts = BTreeMap::new();
+        for name in &struct_order {
+            if let Some(sd) = structs.get(name) {
+                let mut fields = BTreeMap::new();
+                let mut field_order = Vec::new();
+                let mut off = 0u32;
+                for f in &sd.fields {
+                    let sz = compute_byte_size(&f.ty, &struct_layouts)
+                        * (f.array_len.unwrap_or(1) as u32);
+                    let field_ty = if let Some(len) = f.array_len {
+                        Ty::Array(Box::new(f.ty.clone()), len)
+                    } else {
+                        f.ty.clone()
+                    };
+                    fields.insert(
+                        f.name.clone(),
+                        StructFieldLayout {
+                            ty: field_ty,
+                            byte_offset: off,
+                        },
+                    );
+                    field_order.push(f.name.clone());
+                    off += sz;
+                }
+                struct_layouts.insert(
+                    name.clone(),
+                    StructLayout {
+                        stride_bytes: off.max(4),
+                        fields,
+                        field_order,
+                    },
+                );
+            }
+        }
+
+        // Assign cbuffer registers & field layouts (HLSL 16-byte register packing)
+        let mut used_b = BTreeSet::new();
+        for c in &cb_decls {
+            if let Some(r) = &c.register {
+                if r.kind != 'b' {
+                    return Err(HlslCompileError::new(
+                        source_name,
+                        c.span.line,
+                        c.span.col,
+                        "X3000",
+                        "cbuffer requires register(bN)",
+                    ));
+                }
+                used_b.insert(r.slot);
+            }
+        }
+        let mut next_b = 0u32;
+        let mut cbuffers = Vec::new();
+        let mut cb_field_map = BTreeMap::new();
+        for c in cb_decls {
+            let slot = if let Some(r) = &c.register {
+                r.slot
+            } else {
+                while used_b.contains(&next_b) {
+                    next_b += 1;
+                }
+                used_b.insert(next_b);
+                next_b
+            };
+            let mut vec4_idx = 0u32;
+            let mut comp = 0u8;
+            let mut fields = BTreeMap::new();
+            for f in &c.fields {
+                let f_ty = if let Some(len) = f.array_len {
+                    Ty::Array(Box::new(f.ty.clone()), len)
+                } else {
+                    f.ty.clone()
+                };
+                let (fv, fc, next_v, next_c) =
+                    pack_cbuffer_ty(&f_ty, &struct_layouts, vec4_idx, comp);
+                vec4_idx = next_v;
+                comp = next_c;
+                let info = CBufferField {
+                    ty: f_ty,
+                    vec4_idx: fv,
+                    comp: fc,
+                };
+                fields.insert(f.name.clone(), info.clone());
+                cb_field_map.insert(f.name.clone(), (cbuffers.len(), info));
+            }
+            let vec4_count = if comp > 0 { vec4_idx + 1 } else { vec4_idx }.max(1);
+            cbuffers.push(CBufferInfo {
+                name: c.name,
+                slot,
+                vec4_count,
+                fields,
+            });
+        }
+
+        // Assign t#/s#/u# slots
+        let mut used_t = BTreeSet::new();
+        let mut used_s = BTreeSet::new();
+        let mut used_u = BTreeSet::new();
+        for r in &res_decls {
+            if let Some(reg) = &r.register {
+                match reg.kind {
+                    't' => {
+                        used_t.insert(reg.slot);
+                    }
+                    's' => {
+                        used_s.insert(reg.slot);
+                    }
+                    'u' => {
+                        used_u.insert(reg.slot);
+                    }
+                    _ => {
+                        return Err(HlslCompileError::new(
+                            source_name,
+                            r.span.line,
+                            r.span.col,
+                            "X3000",
+                            format!(
+                                "invalid register type `{}` for resource `{}`",
+                                reg.kind, r.name
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        let mut next_t = 0u32;
+        let mut next_s = 0u32;
+        let mut next_u = 0u32;
+        let mut resources = BTreeMap::new();
+        for r in res_decls {
+            let slot = match (&r.ty, &r.register) {
+                (_, Some(reg)) => reg.slot,
+                (
+                    Ty::Texture2D(_)
+                    | Ty::StructuredBuffer(_)
+                    | Ty::ByteAddressBuffer { rw: false },
+                    None,
+                ) => {
+                    while used_t.contains(&next_t) {
+                        next_t += 1;
+                    }
+                    used_t.insert(next_t);
+                    next_t
+                }
+                (Ty::SamplerState { .. }, None) => {
+                    while used_s.contains(&next_s) {
+                        next_s += 1;
+                    }
+                    used_s.insert(next_s);
+                    next_s
+                }
+                (Ty::RwStructuredBuffer(_) | Ty::ByteAddressBuffer { rw: true }, None) => {
+                    while used_u.contains(&next_u) {
+                        next_u += 1;
+                    }
+                    used_u.insert(next_u);
+                    next_u
+                }
+                _ => 0,
+            };
+            resources.insert(
+                r.name.clone(),
+                ResourceInfo {
+                    ty: r.ty,
+                    name: r.name,
+                    slot,
+                },
+            );
+        }
+
+        // Collect groupshared & static globals
+        let mut tgsms = BTreeMap::new();
+        let mut static_globals = Vec::new();
+        let mut next_g = 0u32;
+        for g in global_vars {
+            if g.groupshared {
+                let stride = compute_byte_size(&g.ty, &struct_layouts).max(4);
+                let count = g.array_len.unwrap_or(1) as u32;
+                tgsms.insert(
+                    g.name.clone(),
+                    TgsmInfo {
+                        name: g.name,
+                        slot: next_g,
+                        elem_ty: g.ty,
+                        stride_bytes: stride,
+                        count,
+                    },
+                );
+                next_g += 1;
+            } else {
+                static_globals.push(g);
+            }
+        }
+
+        Ok(Self {
+            source_name,
+            target,
+            structs,
+            struct_layouts,
+            cbuffers,
+            cb_field_map,
+            resources,
+            tgsms,
+            static_globals,
+            functions,
+            used_cbs: BTreeSet::new(),
+            used_resources: BTreeSet::new(),
+            used_tgsms: BTreeSet::new(),
+            sm5: Sm5Builder::new(),
+            next_temp: 0,
+            free_temps: Vec::new(),
+            scopes: vec![BTreeMap::new()],
+            entry_outputs: Vec::new(),
+            compute_sys_regs: BTreeMap::new(),
+            inline_stack: Vec::new(),
+        })
+    }
+
+    fn collect_reachability(&mut self, entry: &FunctionDecl) {
+        let mut visited_fns = BTreeSet::new();
+        let mut queue = vec![entry.name.clone()];
+        let mut referenced_idents = BTreeSet::new();
+
+        while let Some(fname) = queue.pop() {
+            if !visited_fns.insert(fname.clone()) {
+                continue;
+            }
+            if let Some(f) = self.functions.get(&fname).cloned() {
+                for stmt in &f.body {
+                    collect_stmt_idents(stmt, &mut referenced_idents);
+                }
+                for id in &referenced_idents {
+                    if self.functions.contains_key(id) && !visited_fns.contains(id) {
+                        queue.push(id.clone());
+                    }
+                }
+            }
+        }
+        for g in &self.static_globals {
+            if referenced_idents.contains(&g.name) {
+                if let Some(init) = &g.init {
+                    collect_expr_idents(init, &mut referenced_idents);
+                }
+            }
+        }
+        for id in &referenced_idents {
+            if let Some(&(cb_idx, _)) = self.cb_field_map.get(id) {
+                self.used_cbs.insert(cb_idx);
+            }
+            if self.resources.contains_key(id) {
+                self.used_resources.insert(id.clone());
+            }
+            if self.tgsms.contains_key(id) {
+                self.used_tgsms.insert(id.clone());
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flatten_sig_type(
+        &self,
+        ty: &Ty,
+        sem: Option<&Semantic>,
+        interp: InterpMode,
+        path: Vec<String>,
+        is_vs_in: bool,
+        next_reg: &mut u32,
+        out: &mut Vec<SigField>,
+        span: Span,
+    ) -> Result<(), HlslCompileError> {
+        match ty {
+            Ty::Scalar(ScalarTy::Void) => Ok(()),
+            Ty::Struct(sname) => {
+                let st = self
+                    .structs
+                    .get(sname)
+                    .ok_or_else(|| self.err(span, "X3000", format!("unknown struct `{sname}`")))?;
+                for f in &st.fields {
+                    let mut p = path.clone();
+                    p.push(f.name.clone());
+                    self.flatten_sig_type(
+                        &f.ty,
+                        f.semantic.as_ref(),
+                        f.interp,
+                        p,
+                        is_vs_in,
+                        next_reg,
+                        out,
+                        span,
+                    )?;
+                }
+                Ok(())
+            }
+            Ty::Scalar(s) | Ty::Vec(s, _) => {
+                let sem = sem.ok_or_else(|| {
+                    self.err(
+                        span,
+                        "X3502",
+                        "shader input/output field missing semantic binding",
+                    )
+                })?;
+                let (sysval, _) = sysval_from_semantic(sem, is_vs_in);
+                let is_depth = sysval == 17;
+                let reg = if is_depth {
+                    u32::MAX
+                } else {
+                    let r = *next_reg;
+                    *next_reg += 1;
+                    r
+                };
+                out.push(SigField {
+                    ty: ty.clone(),
+                    semantic: sem.clone(),
+                    interp,
+                    reg,
+                    mask: if sysval == 1 || sysval == 68 {
+                        0xF
+                    } else {
+                        ty_mask(ty)
+                    },
+                    comp_type: scalar_comp_type(*s),
+                    sysval,
+                    path,
+                });
+                Ok(())
+            }
+            _ => Err(self.err(span, "X3000", "unsupported shader signature type")),
+        }
+    }
+
+    fn emit_resource_decls(&mut self) {
+        for &cb_idx in &self.used_cbs.clone() {
+            let cb = &self.cbuffers[cb_idx];
+            self.sm5.emit_decl_words(
+                u32::from(OP_DCL_CONSTANT_BUFFER),
+                &[Op::src_cb(cb.slot, cb.vec4_count, [0, 1, 2, 3])],
+                &[],
+            );
+        }
+        let res_names: Vec<String> = self.used_resources.iter().cloned().collect();
+        for rname in res_names {
+            let res = self.resources[&rname].clone();
+            match &res.ty {
+                Ty::Texture2D(_) => {
+                    // Resource dimension 3 = Texture2D (bits 15:11), return type 0x5555 = float4
+                    self.sm5.emit_decl_words(
+                        u32::from(OP_DCL_RESOURCE) | (3 << 11),
+                        &[Op::res_t(res.slot, [0, 0, 0, 0]).with_swizzle_raw_0()],
+                        &[0x0000_5555],
+                    );
+                }
+                Ty::SamplerState { comparison } => {
+                    let extra = if *comparison { 1 << 11 } else { 0 };
+                    self.sm5.emit_decl_words(
+                        u32::from(OP_DCL_SAMPLER) | extra,
+                        &[Op::sampler(res.slot)],
+                        &[],
+                    );
+                }
+                Ty::StructuredBuffer(elem_ty) => {
+                    let stride = self.byte_size_for(elem_ty).max(4);
+                    self.sm5.emit_decl_words(
+                        u32::from(OP_DCL_RESOURCE_STRUCTURED),
+                        &[Op::res_t(res.slot, [0, 0, 0, 0]).with_swizzle_raw_0()],
+                        &[stride],
+                    );
+                }
+                Ty::RwStructuredBuffer(elem_ty) => {
+                    let stride = self.byte_size_for(elem_ty).max(4);
+                    self.sm5.emit_decl_words(
+                        u32::from(OP_DCL_UAV_STRUCTURED),
+                        &[Op::res_u_dst(res.slot, 0)],
+                        &[stride],
+                    );
+                }
+                Ty::ByteAddressBuffer { rw: false } => {
+                    self.sm5.emit_decl_words(
+                        u32::from(OP_DCL_RESOURCE_STRUCTURED),
+                        &[Op::res_t(res.slot, [0, 0, 0, 0]).with_swizzle_raw_0()],
+                        &[4],
+                    );
+                }
+                Ty::ByteAddressBuffer { rw: true } => {
+                    self.sm5.emit_decl_words(
+                        u32::from(OP_DCL_UAV_STRUCTURED),
+                        &[Op::res_u_dst(res.slot, 0)],
+                        &[4],
+                    );
+                }
+                _ => {}
+            }
+        }
+        let tgsm_names: Vec<String> = self.used_tgsms.iter().cloned().collect();
+        for gname in tgsm_names {
+            let tg = &self.tgsms[&gname];
+            self.sm5.emit_decl_words(
+                u32::from(OP_DCL_TGSM_STRUCTURED),
+                &[Op::res_g_dst(tg.slot, 0)],
+                &[tg.stride_bytes, tg.count],
+            );
+        }
+    }
+
+    pub fn lookup_var(&self, name: &str) -> Option<&Val> {
+        for sc in self.scopes.iter().rev() {
+            if let Some(v) = sc.get(name) {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    pub fn insert_var(&mut self, name: String, val: Val) {
+        if let Some(top) = self.scopes.last_mut() {
+            top.insert(name, val);
+        }
+    }
+
+    pub fn push_scope(&mut self) {
+        self.scopes.push(BTreeMap::new());
+    }
+
+    pub fn pop_scope(&mut self) {
+        if let Some(top) = self.scopes.pop() {
+            for (_, v) in top {
+                self.free_val(&v);
+            }
+        }
+    }
+
+    pub fn copy_val(&mut self, src: &Val) -> Val {
+        let regs = self.alloc_temps_for(&src.ty);
+        for (&d, &s) in regs.iter().zip(src.regs.iter()) {
+            self.sm5.emit_body(
+                OP_MOV,
+                false,
+                false,
+                &[Op::dst_r(d, 0xF), Op::src_r(s, [0, 1, 2, 3])],
+            );
+        }
+        Val {
+            ty: src.ty.clone(),
+            regs,
+        }
+    }
+
+    pub fn make_zero_val(&mut self, ty: &Ty) -> Val {
+        let regs = self.alloc_temps_for(ty);
+        for &r in &regs {
+            self.sm5.emit_body(
+                OP_MOV,
+                false,
+                false,
+                &[Op::dst_r(r, 0xF), Op::imm4([0, 0, 0, 0])],
+            );
+        }
+        Val {
+            ty: ty.clone(),
+            regs,
+        }
+    }
+
+    pub fn cast_val(
+        &mut self,
+        val: &Val,
+        target_ty: &Ty,
+        span: Span,
+    ) -> Result<Val, HlslCompileError> {
+        if &val.ty == target_ty {
+            return Ok(self.copy_val(val));
+        }
+        match (&val.ty, target_ty) {
+            // Matrix <-> Matrix (possibly differing row_major flag)
+            (
+                Ty::Mat {
+                    elem: es,
+                    rows: er,
+                    cols: ec,
+                    ..
+                },
+                Ty::Mat {
+                    elem: ts,
+                    rows: tr,
+                    cols: tc,
+                    ..
+                },
+            ) if er == tr && ec == tc => {
+                let mut out_regs = Vec::with_capacity(usize::from(*tr));
+                for r in 0..usize::from(*tr) {
+                    let dst = self.alloc_temp();
+                    self.convert_reg_vec(*es, val.regs[r], *ts, dst, *tc, span)?;
+                    out_regs.push(dst);
+                }
+                Ok(Val {
+                    ty: target_ty.clone(),
+                    regs: out_regs,
+                })
+            }
+            // Scalar -> Vector broadcast
+            (Ty::Scalar(es), Ty::Vec(ts, n)) => {
+                let dst = self.alloc_temp();
+                let tmp = self.alloc_temp();
+                self.convert_reg_vec(*es, val.regs[0], *ts, tmp, 1, span)?;
+                self.sm5.emit_body(
+                    OP_MOV,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(dst, ((1u32 << (*n as u32)) - 1) as u8),
+                        Op::src_r(tmp, [0, 0, 0, 0]),
+                    ],
+                );
+                self.free_regs(&[tmp]);
+                Ok(Val {
+                    ty: target_ty.clone(),
+                    regs: vec![dst],
+                })
+            }
+            // Vector -> Scalar or narrower/equal Vector
+            (Ty::Vec(es, en), Ty::Scalar(ts)) => {
+                let dst = self.alloc_temp();
+                let _ = en;
+                self.convert_reg_vec(*es, val.regs[0], *ts, dst, 1, span)?;
+                Ok(Val {
+                    ty: target_ty.clone(),
+                    regs: vec![dst],
+                })
+            }
+            (Ty::Vec(es, en), Ty::Vec(ts, tn)) if en >= tn => {
+                let dst = self.alloc_temp();
+                self.convert_reg_vec(*es, val.regs[0], *ts, dst, *tn, span)?;
+                Ok(Val {
+                    ty: target_ty.clone(),
+                    regs: vec![dst],
+                })
+            }
+            (Ty::Scalar(es), Ty::Scalar(ts)) => {
+                let dst = self.alloc_temp();
+                self.convert_reg_vec(*es, val.regs[0], *ts, dst, 1, span)?;
+                Ok(Val {
+                    ty: target_ty.clone(),
+                    regs: vec![dst],
+                })
+            }
+            (Ty::Struct(a), Ty::Struct(b)) if a == b => Ok(self.copy_val(val)),
+            _ => Err(self.err(
+                span,
+                "X3017",
+                format!("cannot convert {:?} to {:?}", val.ty, target_ty),
+            )),
+        }
+    }
+
+    pub fn convert_reg_vec(
+        &mut self,
+        from_s: ScalarTy,
+        src_r: u32,
+        to_s: ScalarTy,
+        dst_r: u32,
+        lanes: u8,
+        span: Span,
+    ) -> Result<(), HlslCompileError> {
+        let mask = ((1u32 << u32::from(lanes.max(1))) - 1) as u8;
+        if from_s == to_s {
+            self.sm5.emit_body(
+                OP_MOV,
+                false,
+                false,
+                &[Op::dst_r(dst_r, mask), Op::src_r(src_r, [0, 1, 2, 3])],
+            );
+            return Ok(());
+        }
+        match (from_s, to_s) {
+            (ScalarTy::Int | ScalarTy::Uint, ScalarTy::Int | ScalarTy::Uint) => {
+                self.sm5.emit_body(
+                    OP_MOV,
+                    false,
+                    false,
+                    &[Op::dst_r(dst_r, mask), Op::src_r(src_r, [0, 1, 2, 3])],
+                );
+            }
+            (ScalarTy::Int, ScalarTy::Float) => {
+                self.sm5.emit_body(
+                    OP_ITOF,
+                    false,
+                    false,
+                    &[Op::dst_r(dst_r, mask), Op::src_r(src_r, [0, 1, 2, 3])],
+                );
+            }
+            (ScalarTy::Uint, ScalarTy::Float) => {
+                self.sm5.emit_body(
+                    OP_UTOF,
+                    false,
+                    false,
+                    &[Op::dst_r(dst_r, mask), Op::src_r(src_r, [0, 1, 2, 3])],
+                );
+            }
+            (ScalarTy::Float, ScalarTy::Int) => {
+                self.sm5.emit_body(
+                    OP_FTOI,
+                    false,
+                    false,
+                    &[Op::dst_r(dst_r, mask), Op::src_r(src_r, [0, 1, 2, 3])],
+                );
+            }
+            (ScalarTy::Float, ScalarTy::Uint) => {
+                self.sm5.emit_body(
+                    OP_FTOU,
+                    false,
+                    false,
+                    &[Op::dst_r(dst_r, mask), Op::src_r(src_r, [0, 1, 2, 3])],
+                );
+            }
+            (ScalarTy::Int | ScalarTy::Uint, ScalarTy::Bool) => {
+                self.sm5.emit_body(
+                    OP_INE,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(dst_r, mask),
+                        Op::src_r(src_r, [0, 1, 2, 3]),
+                        Op::imm1(0),
+                    ],
+                );
+            }
+            (ScalarTy::Float, ScalarTy::Bool) => {
+                self.sm5.emit_body(
+                    OP_NE,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(dst_r, mask),
+                        Op::src_r(src_r, [0, 1, 2, 3]),
+                        Op::imm_f(0.0),
+                    ],
+                );
+            }
+            (ScalarTy::Bool, ScalarTy::Int | ScalarTy::Uint) => {
+                self.sm5.emit_body(
+                    OP_MOVC,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(dst_r, mask),
+                        Op::src_r(src_r, [0, 1, 2, 3]),
+                        Op::imm1(1),
+                        Op::imm1(0),
+                    ],
+                );
+            }
+            (ScalarTy::Bool, ScalarTy::Float) => {
+                self.sm5.emit_body(
+                    OP_MOVC,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(dst_r, mask),
+                        Op::src_r(src_r, [0, 1, 2, 3]),
+                        Op::imm_f(1.0),
+                        Op::imm_f(0.0),
+                    ],
+                );
+            }
+            _ => {
+                return Err(self.err(
+                    span,
+                    "X3017",
+                    format!("cannot convert {from_s:?} to {to_s:?}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn unify_binary_types(&self, a: &Ty, b: &Ty, span: Span) -> Result<Ty, HlslCompileError> {
+        let sa = a
+            .scalar_kind()
+            .ok_or_else(|| self.err(span, "X3017", format!("invalid operand type {a:?}")))?;
+        let sb = b
+            .scalar_kind()
+            .ok_or_else(|| self.err(span, "X3017", format!("invalid operand type {b:?}")))?;
+        let s = match (sa, sb) {
+            (ScalarTy::Float, _) | (_, ScalarTy::Float) => ScalarTy::Float,
+            (ScalarTy::Uint, _) | (_, ScalarTy::Uint) => ScalarTy::Uint,
+            (ScalarTy::Int, _) | (_, ScalarTy::Int) => ScalarTy::Int,
+            (ScalarTy::Bool, ScalarTy::Bool) => ScalarTy::Bool,
+            _ => ScalarTy::Float,
+        };
+        match (a, b) {
+            (Ty::Scalar(_), Ty::Scalar(_)) => Ok(Ty::Scalar(s)),
+            (Ty::Scalar(_), Ty::Vec(_, n)) | (Ty::Vec(_, n), Ty::Scalar(_)) => Ok(Ty::Vec(s, *n)),
+            (Ty::Vec(_, n1), Ty::Vec(_, n2)) if n1 == n2 => Ok(Ty::Vec(s, *n1)),
+            (
+                Ty::Mat {
+                    rows,
+                    cols,
+                    row_major,
+                    ..
+                },
+                Ty::Scalar(_),
+            )
+            | (
+                Ty::Scalar(_),
+                Ty::Mat {
+                    rows,
+                    cols,
+                    row_major,
+                    ..
+                },
+            ) => Ok(Ty::Mat {
+                elem: s,
+                rows: *rows,
+                cols: *cols,
+                row_major: *row_major,
+            }),
+            (
+                Ty::Mat {
+                    rows: r1,
+                    cols: c1,
+                    row_major,
+                    ..
+                },
+                Ty::Mat {
+                    rows: r2, cols: c2, ..
+                },
+            ) if r1 == r2 && c1 == c2 => Ok(Ty::Mat {
+                elem: s,
+                rows: *r1,
+                cols: *c1,
+                row_major: *row_major,
+            }),
+            _ => Err(self.err(
+                span,
+                "X3017",
+                format!("incompatible binary operand types {a:?} and {b:?}"),
+            )),
+        }
+    }
+
+    pub fn lower_stmt_list(&mut self, stmts: &[Stmt]) -> Result<(), HlslCompileError> {
+        let mut guard_depth = 0usize;
+        for (idx, s) in stmts.iter().enumerate() {
+            self.lower_stmt(s)?;
+            if !self.inline_stack.is_empty() && idx + 1 < stmts.len() && stmt_contains_return(s) {
+                if let Some(did_ret) = self.inline_stack.last().and_then(|c| c.did_ret_reg) {
+                    self.sm5
+                        .emit_body(OP_IF, false, false, &[Op::src_r(did_ret, [0, 0, 0, 0])]);
+                    guard_depth += 1;
+                }
+            }
+        }
+        for _ in 0..guard_depth {
+            self.sm5.emit_body(OP_ENDIF, false, false, &[]);
+        }
+        Ok(())
+    }
+
+    pub fn lower_stmt(&mut self, stmt: &Stmt) -> Result<(), HlslCompileError> {
+        match stmt {
+            Stmt::Empty => Ok(()),
+            Stmt::Block(stmts) => {
+                self.push_scope();
+                self.lower_stmt_list(stmts)?;
+                self.pop_scope();
+                Ok(())
+            }
+            Stmt::VarDecl { ty, items } => {
+                for item in items {
+                    let full_ty = if let Some(len) = item.array_len {
+                        Ty::Array(Box::new(ty.clone()), len)
+                    } else {
+                        ty.clone()
+                    };
+                    let val = if let Some(init_expr) = &item.init {
+                        self.eval_init(&full_ty, init_expr)?
+                    } else {
+                        self.make_zero_val(&full_ty)
+                    };
+                    self.insert_var(item.name.clone(), val);
+                }
+                Ok(())
+            }
+            Stmt::Expr(e) => {
+                let v = self.eval_expr(e)?;
+                self.free_val(&v);
+                Ok(())
+            }
+            Stmt::If {
+                cond,
+                then_br,
+                else_br,
+                span,
+            } => {
+                let cv = self.eval_expr(cond)?;
+                let b_ty = Ty::Scalar(ScalarTy::Bool);
+                let cb = self.cast_val(&cv, &b_ty, *span)?;
+                self.free_val(&cv);
+                self.sm5
+                    .emit_body(OP_IF, false, true, &[Op::src_r(cb.regs[0], [0, 0, 0, 0])]);
+                self.free_val(&cb);
+                self.lower_stmt(then_br)?;
+                if let Some(eb) = else_br {
+                    self.sm5.emit_body(OP_ELSE, false, false, &[]);
+                    self.lower_stmt(eb)?;
+                }
+                self.sm5.emit_body(OP_ENDIF, false, false, &[]);
+                Ok(())
+            }
+            Stmt::For {
+                unroll,
+                init,
+                cond,
+                step,
+                body,
+                span,
+            } => {
+                if *unroll {
+                    if let Some(unrolled) = try_unroll_for(init, cond.as_ref(), step.as_ref(), body)
+                    {
+                        self.push_scope();
+                        for s in &unrolled {
+                            self.lower_stmt(s)?;
+                        }
+                        self.pop_scope();
+                        return Ok(());
+                    }
+                }
+                self.push_scope();
+                match init {
+                    ForInit::Empty => {}
+                    ForInit::Expr(e) => {
+                        let v = self.eval_expr(e)?;
+                        self.free_val(&v);
+                    }
+                    ForInit::VarDecl { ty, items } => {
+                        for item in items {
+                            let full_ty = if let Some(len) = item.array_len {
+                                Ty::Array(Box::new(ty.clone()), len)
+                            } else {
+                                ty.clone()
+                            };
+                            let val = if let Some(init_e) = &item.init {
+                                self.eval_init(&full_ty, init_e)?
+                            } else {
+                                self.make_zero_val(&full_ty)
+                            };
+                            self.insert_var(item.name.clone(), val);
+                        }
+                    }
+                }
+                if let Some(ctx) = self.inline_stack.last_mut() {
+                    ctx.in_loop_depth += 1;
+                }
+                self.sm5.emit_body(OP_LOOP, false, false, &[]);
+                if let Some(ce) = cond {
+                    let cv = self.eval_expr(ce)?;
+                    let cb = self.cast_val(&cv, &Ty::Scalar(ScalarTy::Bool), *span)?;
+                    self.free_val(&cv);
+                    // breakc_z cb.x
+                    self.sm5.emit_body(
+                        OP_BREAKC,
+                        false,
+                        false,
+                        &[Op::src_r(cb.regs[0], [0, 0, 0, 0])],
+                    );
+                    self.free_val(&cb);
+                }
+                self.lower_stmt(body)?;
+                if let Some(se) = step {
+                    let sv = self.eval_expr(se)?;
+                    self.free_val(&sv);
+                }
+                self.sm5.emit_body(OP_ENDLOOP, false, false, &[]);
+                if let Some(ctx) = self.inline_stack.last_mut() {
+                    ctx.in_loop_depth = ctx.in_loop_depth.saturating_sub(1);
+                    if ctx.in_loop_depth > 0 {
+                        if let Some(did_ret) = ctx.did_ret_reg {
+                            self.sm5.emit_body(
+                                OP_IF,
+                                false,
+                                true,
+                                &[Op::src_r(did_ret, [0, 0, 0, 0])],
+                            );
+                            self.sm5.emit_body(OP_BREAK, false, false, &[]);
+                            self.sm5.emit_body(OP_ENDIF, false, false, &[]);
+                        }
+                    }
+                }
+                self.pop_scope();
+                Ok(())
+            }
+            Stmt::While {
+                cond, body, span, ..
+            } => {
+                if let Some(ctx) = self.inline_stack.last_mut() {
+                    ctx.in_loop_depth += 1;
+                }
+                self.sm5.emit_body(OP_LOOP, false, false, &[]);
+                let cv = self.eval_expr(cond)?;
+                let cb = self.cast_val(&cv, &Ty::Scalar(ScalarTy::Bool), *span)?;
+                self.free_val(&cv);
+                self.sm5.emit_body(
+                    OP_BREAKC,
+                    false,
+                    false,
+                    &[Op::src_r(cb.regs[0], [0, 0, 0, 0])],
+                );
+                self.free_val(&cb);
+                self.lower_stmt(body)?;
+                self.sm5.emit_body(OP_ENDLOOP, false, false, &[]);
+                if let Some(ctx) = self.inline_stack.last_mut() {
+                    ctx.in_loop_depth = ctx.in_loop_depth.saturating_sub(1);
+                }
+                Ok(())
+            }
+            Stmt::DoWhile { body, cond, span } => {
+                if let Some(ctx) = self.inline_stack.last_mut() {
+                    ctx.in_loop_depth += 1;
+                }
+                self.sm5.emit_body(OP_LOOP, false, false, &[]);
+                self.lower_stmt(body)?;
+                let cv = self.eval_expr(cond)?;
+                let cb = self.cast_val(&cv, &Ty::Scalar(ScalarTy::Bool), *span)?;
+                self.free_val(&cv);
+                self.sm5.emit_body(
+                    OP_BREAKC,
+                    false,
+                    false,
+                    &[Op::src_r(cb.regs[0], [0, 0, 0, 0])],
+                );
+                self.free_val(&cb);
+                self.sm5.emit_body(OP_ENDLOOP, false, false, &[]);
+                if let Some(ctx) = self.inline_stack.last_mut() {
+                    ctx.in_loop_depth = ctx.in_loop_depth.saturating_sub(1);
+                }
+                Ok(())
+            }
+            Stmt::Switch { expr, cases, span } => {
+                let sv = self.eval_expr(expr)?;
+                let si = self.cast_val(&sv, &Ty::Scalar(ScalarTy::Int), *span)?;
+                self.free_val(&sv);
+                // Lower switch as single-iteration loop + if/else chain so `break;` jumps cleanly to endloop!
+                self.sm5.emit_body(OP_LOOP, false, false, &[]);
+                let mut open_ifs = 0usize;
+                for (label, stmts) in cases {
+                    if let Some(cval) = label {
+                        let cmp_r = self.alloc_temp();
+                        self.sm5.emit_body(
+                            OP_IEQ,
+                            false,
+                            false,
+                            &[
+                                Op::dst_r(cmp_r, 0x1),
+                                Op::src_r(si.regs[0], [0, 0, 0, 0]),
+                                Op::imm1(*cval as i32 as u32),
+                            ],
+                        );
+                        self.sm5
+                            .emit_body(OP_IF, false, true, &[Op::src_r(cmp_r, [0, 0, 0, 0])]);
+                        self.free_regs(&[cmp_r]);
+                        self.lower_stmt_list(stmts)?;
+                        self.sm5.emit_body(OP_ELSE, false, false, &[]);
+                        open_ifs += 1;
+                    } else {
+                        self.lower_stmt_list(stmts)?;
+                    }
+                }
+                for _ in 0..open_ifs {
+                    self.sm5.emit_body(OP_ENDIF, false, false, &[]);
+                }
+                self.sm5.emit_body(OP_BREAK, false, false, &[]);
+                self.sm5.emit_body(OP_ENDLOOP, false, false, &[]);
+                self.free_val(&si);
+                Ok(())
+            }
+            Stmt::Break(_) => {
+                self.sm5.emit_body(OP_BREAK, false, false, &[]);
+                Ok(())
+            }
+            Stmt::Continue(_) => {
+                self.sm5.emit_body(OP_CONTINUE, false, false, &[]);
+                Ok(())
+            }
+            Stmt::Discard(_) => {
+                self.sm5
+                    .emit_body(OP_DISCARD, false, true, &[Op::imm1(0xFFFF_FFFF)]);
+                Ok(())
+            }
+            Stmt::Return(opt_expr, span) => {
+                if let Some(ctx) = self.inline_stack.last() {
+                    let expected_ty = ctx.ret_val.as_ref().map(|v| v.ty.clone());
+                    let did_ret_reg = ctx.did_ret_reg;
+                    let ret_regs = ctx.ret_val.as_ref().map(|v| v.regs.clone());
+                    let in_loop = ctx.in_loop_depth > 0;
+                    if let (Some(e), Some(exp_ty), Some(dst_regs)) =
+                        (opt_expr, expected_ty, ret_regs)
+                    {
+                        let ev = self.eval_expr(e)?;
+                        let cv = self.cast_val(&ev, &exp_ty, *span)?;
+                        self.free_val(&ev);
+                        for (&d, &s) in dst_regs.iter().zip(cv.regs.iter()) {
+                            self.sm5.emit_body(
+                                OP_MOV,
+                                false,
+                                false,
+                                &[Op::dst_r(d, 0xF), Op::src_r(s, [0, 1, 2, 3])],
+                            );
+                        }
+                        self.free_val(&cv);
+                    }
+                    if let Some(dr) = did_ret_reg {
+                        self.sm5.emit_body(
+                            OP_MOV,
+                            false,
+                            false,
+                            &[Op::dst_r(dr, 0x1), Op::imm1(0xFFFF_FFFF)],
+                        );
+                    }
+                    if in_loop {
+                        self.sm5.emit_body(OP_BREAK, false, false, &[]);
+                    }
+                    return Ok(());
+                }
+
+                // Entry point return
+                if let Some(e) = opt_expr {
+                    let ev = self.eval_expr(e)?;
+                    let outputs = self.entry_outputs.clone();
+                    if outputs.len() == 1 && outputs[0].path.is_empty() {
+                        let out_f = &outputs[0];
+                        let cv = self.cast_val(&ev, &out_f.ty, *span)?;
+                        let dst = if out_f.sysval == 17 {
+                            Op::dst_o_depth()
+                        } else {
+                            Op::dst_o(out_f.reg, out_f.mask)
+                        };
+                        self.sm5.emit_body(
+                            OP_MOV,
+                            false,
+                            false,
+                            &[dst, Op::src_r(cv.regs[0], [0, 1, 2, 3])],
+                        );
+                        self.free_val(&cv);
+                    } else if let Ty::Struct(sname) = &ev.ty {
+                        let offsets = self.struct_field_reg_ranges(sname);
+                        for out_f in &outputs {
+                            if let Some((f_ty, start_r, _)) =
+                                out_f.path.first().and_then(|p| offsets.get(p))
+                            {
+                                let fval = Val {
+                                    ty: f_ty.clone(),
+                                    regs: vec![ev.regs[*start_r]],
+                                };
+                                let cv = self.cast_val(&fval, &out_f.ty, *span)?;
+                                let dst = if out_f.sysval == 17 {
+                                    Op::dst_o_depth()
+                                } else {
+                                    Op::dst_o(out_f.reg, out_f.mask)
+                                };
+                                self.sm5.emit_body(
+                                    OP_MOV,
+                                    false,
+                                    false,
+                                    &[dst, Op::src_r(cv.regs[0], [0, 1, 2, 3])],
+                                );
+                                self.free_val(&cv);
+                            }
+                        }
+                    }
+                    self.free_val(&ev);
+                }
+                self.sm5.emit_body(OP_RET, false, false, &[]);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn eval_init(&mut self, ty: &Ty, expr: &Expr) -> Result<Val, HlslCompileError> {
+        match (ty, &expr.kind) {
+            (Ty::Array(elem_ty, len), ExprKind::InitList(elems)) => {
+                let mut regs = Vec::new();
+                for i in 0..*len {
+                    if let Some(el_e) = elems.get(i) {
+                        let v = self.eval_init(elem_ty, el_e)?;
+                        regs.extend_from_slice(&v.regs);
+                    } else {
+                        let zv = self.make_zero_val(elem_ty);
+                        regs.extend_from_slice(&zv.regs);
+                    }
+                }
+                Ok(Val {
+                    ty: ty.clone(),
+                    regs,
+                })
+            }
+            (Ty::Struct(sname), ExprKind::InitList(elems)) => {
+                let fields = self
+                    .structs
+                    .get(sname)
+                    .ok_or_else(|| self.err(expr.span, "X3000", "unknown struct"))?
+                    .fields
+                    .clone();
+                let mut regs = Vec::new();
+                for (i, f) in fields.iter().enumerate() {
+                    let fty = if let Some(n) = f.array_len {
+                        Ty::Array(Box::new(f.ty.clone()), n)
+                    } else {
+                        f.ty.clone()
+                    };
+                    if let Some(el_e) = elems.get(i) {
+                        let v = self.eval_init(&fty, el_e)?;
+                        regs.extend_from_slice(&v.regs);
+                    } else {
+                        let zv = self.make_zero_val(&fty);
+                        regs.extend_from_slice(&zv.regs);
+                    }
+                }
+                Ok(Val {
+                    ty: ty.clone(),
+                    regs,
+                })
+            }
+            _ => {
+                let v = self.eval_expr(expr)?;
+                let c = self.cast_val(&v, ty, expr.span)?;
+                self.free_val(&v);
+                Ok(c)
+            }
+        }
+    }
+
+    pub fn eval_expr(&mut self, expr: &Expr) -> Result<Val, HlslCompileError> {
+        match &expr.kind {
+            ExprKind::BoolLit(b) => {
+                let r = self.alloc_temp();
+                self.sm5.emit_body(
+                    OP_MOV,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(r, 0x1),
+                        Op::imm1(if *b { 0xFFFF_FFFF } else { 0 }),
+                    ],
+                );
+                Ok(Val {
+                    ty: Ty::Scalar(ScalarTy::Bool),
+                    regs: vec![r],
+                })
+            }
+            ExprKind::IntLit(v) => {
+                let r = self.alloc_temp();
+                self.sm5.emit_body(
+                    OP_MOV,
+                    false,
+                    false,
+                    &[Op::dst_r(r, 0x1), Op::imm1((*v as i32) as u32)],
+                );
+                Ok(Val {
+                    ty: Ty::Scalar(ScalarTy::Int),
+                    regs: vec![r],
+                })
+            }
+            ExprKind::UintLit(v) => {
+                let r = self.alloc_temp();
+                self.sm5.emit_body(
+                    OP_MOV,
+                    false,
+                    false,
+                    &[Op::dst_r(r, 0x1), Op::imm1(*v as u32)],
+                );
+                Ok(Val {
+                    ty: Ty::Scalar(ScalarTy::Uint),
+                    regs: vec![r],
+                })
+            }
+            ExprKind::FloatLit(v) => {
+                let r = self.alloc_temp();
+                self.sm5
+                    .emit_body(OP_MOV, false, false, &[Op::dst_r(r, 0x1), Op::imm_f(*v)]);
+                Ok(Val {
+                    ty: Ty::Scalar(ScalarTy::Float),
+                    regs: vec![r],
+                })
+            }
+            ExprKind::Ident(name) => {
+                if let Some(v) = self.lookup_var(name).cloned() {
+                    return Ok(self.copy_val(&v));
+                }
+                if let Some((sys_reg, sys_ty)) = self.compute_sys_regs.get(name).cloned() {
+                    let r = self.alloc_temp();
+                    self.sm5.emit_body(
+                        OP_MOV,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(r, ty_mask(&sys_ty)),
+                            Op::sys_compute(sys_reg, [0, 1, 2, 3]),
+                        ],
+                    );
+                    return Ok(Val {
+                        ty: sys_ty,
+                        regs: vec![r],
+                    });
+                }
+                if let Some((cb_idx, field)) = self.cb_field_map.get(name).cloned() {
+                    let slot = self.cbuffers[cb_idx].slot;
+                    return self.load_from_cb(
+                        slot,
+                        field.vec4_idx,
+                        field.comp,
+                        &field.ty,
+                        expr.span,
+                    );
+                }
+                Err(self.err(
+                    expr.span,
+                    "X3004",
+                    format!("undeclared identifier `{name}`"),
+                ))
+            }
+            ExprKind::Cast(ty, inner) => {
+                let v = self.eval_expr(inner)?;
+                let c = self.cast_val(&v, ty, expr.span)?;
+                self.free_val(&v);
+                Ok(c)
+            }
+            ExprKind::Construct(ty, args) => self.eval_construct(ty, args, expr.span),
+            ExprKind::Member(base, field) => self.eval_member(base, field, expr.span),
+            ExprKind::Index(base, idx_expr) => self.eval_index(base, idx_expr, expr.span),
+            ExprKind::Call(name, args) => {
+                if let Some(func) = self.functions.get(name).cloned() {
+                    self.eval_user_call(&func, args, expr.span)
+                } else {
+                    eval_builtin_call(self, name, args, expr.span)
+                }
+            }
+            ExprKind::MethodCall(obj, method, args) => {
+                eval_method_call(self, obj, method, args, expr.span)
+            }
+            ExprKind::Unary(op, inner) => self.eval_unary(*op, inner, expr.span),
+            ExprKind::Binary(op, lhs, rhs) => self.eval_binary(*op, lhs, rhs, expr.span),
+            ExprKind::Ternary(cond, t, f) => self.eval_ternary(cond, t, f, expr.span),
+            ExprKind::Assign(op, lhs, rhs) => self.eval_assign(*op, lhs, rhs, expr.span),
+            ExprKind::InitList(_) => Err(self.err(
+                expr.span,
+                "X3000",
+                "initializer list only valid in variable declaration",
+            )),
+        }
+    }
+
+    pub fn load_from_cb(
+        &mut self,
+        slot: u32,
+        vec4_idx: u32,
+        comp: u8,
+        ty: &Ty,
+        span: Span,
+    ) -> Result<Val, HlslCompileError> {
+        match ty {
+            Ty::Scalar(_) | Ty::Vec(_, _) => {
+                let lanes = ty_lanes(ty);
+                let r = self.alloc_temp();
+                let swz = [comp, comp + 1, comp + 2, comp + 3].map(|c| c.min(3));
+                self.sm5.emit_body(
+                    OP_MOV,
+                    false,
+                    false,
+                    &[Op::dst_r(r, ty_mask(ty)), Op::src_cb(slot, vec4_idx, swz)],
+                );
+                let _ = lanes;
+                Ok(Val {
+                    ty: ty.clone(),
+                    regs: vec![r],
+                })
+            }
+            Ty::Mat {
+                elem,
+                rows,
+                cols,
+                row_major,
+            } => {
+                let mut regs = Vec::with_capacity(usize::from(*rows));
+                if *row_major {
+                    for r_i in 0..u32::from(*rows) {
+                        let r = self.alloc_temp();
+                        self.sm5.emit_body(
+                            OP_MOV,
+                            false,
+                            false,
+                            &[
+                                Op::dst_r(r, ((1u32 << u32::from(*cols)) - 1) as u8),
+                                Op::src_cb(slot, vec4_idx + r_i, [0, 1, 2, 3]),
+                            ],
+                        );
+                        regs.push(r);
+                    }
+                } else {
+                    // column_major in CB -> transpose columns into rows
+                    let mut tmp_cols = Vec::with_capacity(usize::from(*cols));
+                    for c_i in 0..u32::from(*cols) {
+                        let tc = self.alloc_temp();
+                        self.sm5.emit_body(
+                            OP_MOV,
+                            false,
+                            false,
+                            &[
+                                Op::dst_r(tc, 0xF),
+                                Op::src_cb(slot, vec4_idx + c_i, [0, 1, 2, 3]),
+                            ],
+                        );
+                        tmp_cols.push(tc);
+                    }
+                    for r_i in 0..*rows {
+                        let dst = self.alloc_temp();
+                        for c_i in 0..*cols {
+                            self.sm5.emit_body(
+                                OP_MOV,
+                                false,
+                                false,
+                                &[
+                                    Op::dst_r(dst, 1 << c_i),
+                                    Op::src_r(tmp_cols[usize::from(c_i)], [r_i; 4]),
+                                ],
+                            );
+                        }
+                        regs.push(dst);
+                    }
+                    self.free_regs(&tmp_cols);
+                }
+                Ok(Val {
+                    ty: Ty::Mat {
+                        elem: *elem,
+                        rows: *rows,
+                        cols: *cols,
+                        row_major: true,
+                    },
+                    regs,
+                })
+            }
+            _ => Err(self.err(span, "X3000", "unsupported cbuffer field type")),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_from_structured(
+        &mut self,
+        is_uav: bool,
+        is_tgsm: bool,
+        slot: u32,
+        idx_reg: u32,
+        byte_off: u32,
+        ty: &Ty,
+        span: Span,
+    ) -> Result<Val, HlslCompileError> {
+        let src_op = if is_tgsm {
+            Op::res_g_src(slot, [0, 1, 2, 3])
+        } else if is_uav {
+            Op::res_u_src(slot, [0, 1, 2, 3])
+        } else {
+            Op::res_t(slot, [0, 1, 2, 3])
+        };
+        match ty {
+            Ty::Scalar(_) | Ty::Vec(_, _) => {
+                let r = self.alloc_temp();
+                let mask = ty_mask(ty);
+                self.sm5.emit_body(
+                    OP_LD_STRUCTURED,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(r, mask),
+                        Op::src_r(idx_reg, [0, 0, 0, 0]),
+                        Op::imm1(byte_off),
+                        src_op,
+                    ],
+                );
+                Ok(Val {
+                    ty: ty.clone(),
+                    regs: vec![r],
+                })
+            }
+            Ty::Mat {
+                elem,
+                rows,
+                cols,
+                row_major,
+            } => {
+                let mut regs = Vec::with_capacity(usize::from(*rows));
+                let row_mask = ((1u32 << u32::from(*cols)) - 1) as u8;
+                if *row_major {
+                    for r_i in 0..u32::from(*rows) {
+                        let r = self.alloc_temp();
+                        self.sm5.emit_body(
+                            OP_LD_STRUCTURED,
+                            false,
+                            false,
+                            &[
+                                Op::dst_r(r, row_mask),
+                                Op::src_r(idx_reg, [0, 0, 0, 0]),
+                                Op::imm1(byte_off + r_i * u32::from(*cols) * 4),
+                                src_op,
+                            ],
+                        );
+                        regs.push(r);
+                    }
+                } else {
+                    let mut tmp_cols = Vec::with_capacity(usize::from(*cols));
+                    for c_i in 0..u32::from(*cols) {
+                        let tc = self.alloc_temp();
+                        self.sm5.emit_body(
+                            OP_LD_STRUCTURED,
+                            false,
+                            false,
+                            &[
+                                Op::dst_r(tc, 0xF),
+                                Op::src_r(idx_reg, [0, 0, 0, 0]),
+                                Op::imm1(byte_off + c_i * u32::from(*rows) * 4),
+                                src_op,
+                            ],
+                        );
+                        tmp_cols.push(tc);
+                    }
+                    for r_i in 0..*rows {
+                        let dst = self.alloc_temp();
+                        for c_i in 0..*cols {
+                            self.sm5.emit_body(
+                                OP_MOV,
+                                false,
+                                false,
+                                &[
+                                    Op::dst_r(dst, 1 << c_i),
+                                    Op::src_r(tmp_cols[usize::from(c_i)], [r_i; 4]),
+                                ],
+                            );
+                        }
+                        regs.push(dst);
+                    }
+                    self.free_regs(&tmp_cols);
+                }
+                Ok(Val {
+                    ty: Ty::Mat {
+                        elem: *elem,
+                        rows: *rows,
+                        cols: *cols,
+                        row_major: true,
+                    },
+                    regs,
+                })
+            }
+            Ty::Struct(sname) => {
+                let layout = self
+                    .struct_layouts
+                    .get(sname)
+                    .ok_or_else(|| self.err(span, "X3000", "unknown struct"))?
+                    .clone();
+                let mut regs = Vec::new();
+                for fname in &layout.field_order {
+                    let fl = &layout.fields[fname];
+                    let fv = self.load_from_structured(
+                        is_uav,
+                        is_tgsm,
+                        slot,
+                        idx_reg,
+                        byte_off + fl.byte_offset,
+                        &fl.ty,
+                        span,
+                    )?;
+                    regs.extend_from_slice(&fv.regs);
+                }
+                Ok(Val {
+                    ty: ty.clone(),
+                    regs,
+                })
+            }
+            _ => Err(self.err(span, "X3000", "unsupported structured buffer element type")),
+        }
+    }
+
+    pub fn store_to_structured(
+        &mut self,
+        is_tgsm: bool,
+        slot: u32,
+        idx_reg: u32,
+        byte_off: u32,
+        val: &Val,
+        span: Span,
+    ) -> Result<(), HlslCompileError> {
+        match &val.ty {
+            Ty::Scalar(_) | Ty::Vec(_, _) => {
+                let mask = ty_mask(&val.ty);
+                let dst_op = if is_tgsm {
+                    Op::res_g_dst(slot, mask)
+                } else {
+                    Op::res_u_dst(slot, mask)
+                };
+                self.sm5.emit_body(
+                    OP_STORE_STRUCTURED,
+                    false,
+                    false,
+                    &[
+                        dst_op,
+                        Op::src_r(idx_reg, [0, 0, 0, 0]),
+                        Op::imm1(byte_off),
+                        Op::src_r(val.regs[0], [0, 1, 2, 3]),
+                    ],
+                );
+                Ok(())
+            }
+            Ty::Struct(sname) => {
+                let layout = self
+                    .struct_layouts
+                    .get(sname)
+                    .ok_or_else(|| self.err(span, "X3000", "unknown struct"))?
+                    .clone();
+                let ranges = self.struct_field_reg_ranges(sname);
+                for fname in &layout.field_order {
+                    let fl = &layout.fields[fname];
+                    let (f_ty, sr, er) = &ranges[fname];
+                    let sub = Val {
+                        ty: f_ty.clone(),
+                        regs: val.regs[*sr..*er].to_vec(),
+                    };
+                    self.store_to_structured(
+                        is_tgsm,
+                        slot,
+                        idx_reg,
+                        byte_off + fl.byte_offset,
+                        &sub,
+                        span,
+                    )?;
+                }
+                Ok(())
+            }
+            _ => Err(self.err(span, "X3000", "unsupported structured store type")),
+        }
+    }
+
+    pub fn struct_field_reg_ranges(&self, sname: &str) -> BTreeMap<String, (Ty, usize, usize)> {
+        let mut out = BTreeMap::new();
+        if let Some(st) = self.structs.get(sname) {
+            let mut cur = 0usize;
+            for f in &st.fields {
+                let fty = if let Some(n) = f.array_len {
+                    Ty::Array(Box::new(f.ty.clone()), n)
+                } else {
+                    f.ty.clone()
+                };
+                let cnt = self.reg_count_for(&fty);
+                out.insert(f.name.clone(), (fty, cur, cur + cnt));
+                cur += cnt;
+            }
+        }
+        out
+    }
+
+    fn eval_construct(
+        &mut self,
+        ty: &Ty,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Val, HlslCompileError> {
+        let target_s = ty.scalar_kind().unwrap_or(ScalarTy::Float);
+        let needed = match ty {
+            Ty::Scalar(_) => 1usize,
+            Ty::Vec(_, n) => usize::from(*n),
+            Ty::Mat { rows, cols, .. } => usize::from(*rows) * usize::from(*cols),
+            _ => return Err(self.err(span, "X3000", "cannot construct non-numeric type")),
+        };
+        let mut flat_regs = Vec::new();
+        let mut evaluated = Vec::with_capacity(args.len());
+        for a in args {
+            evaluated.push(self.eval_expr(a)?);
+        }
+        // Single-scalar broadcast: `float3(0.0)`
+        if evaluated.len() == 1 && matches!(evaluated[0].ty, Ty::Scalar(_)) && needed > 1 {
+            let tmp = self.alloc_temp();
+            let es = evaluated[0].ty.scalar_kind().unwrap_or(ScalarTy::Float);
+            self.convert_reg_vec(es, evaluated[0].regs[0], target_s, tmp, 1, span)?;
+            self.free_val(&evaluated[0]);
+            if let Ty::Mat { rows, cols, .. } = ty {
+                let mut mregs = Vec::new();
+                for _ in 0..*rows {
+                    let mr = self.alloc_temp();
+                    let mask = ((1u32 << u32::from(*cols)) - 1) as u8;
+                    self.sm5.emit_body(
+                        OP_MOV,
+                        false,
+                        false,
+                        &[Op::dst_r(mr, mask), Op::src_r(tmp, [0, 0, 0, 0])],
+                    );
+                    mregs.push(mr);
+                }
+                self.free_regs(&[tmp]);
+                return Ok(Val {
+                    ty: ty.clone(),
+                    regs: mregs,
+                });
+            }
+            let dst = self.alloc_temp();
+            let mask = ((1u32 << needed) - 1) as u8;
+            self.sm5.emit_body(
+                OP_MOV,
+                false,
+                false,
+                &[Op::dst_r(dst, mask), Op::src_r(tmp, [0, 0, 0, 0])],
+            );
+            self.free_regs(&[tmp]);
+            return Ok(Val {
+                ty: ty.clone(),
+                regs: vec![dst],
+            });
+        }
+
+        // Flatten all arguments into scalar regs converted to target_s
+        for v in &evaluated {
+            let es = v
+                .ty
+                .scalar_kind()
+                .ok_or_else(|| self.err(span, "X3017", "non-numeric argument in constructor"))?;
+            match &v.ty {
+                Ty::Scalar(_) => {
+                    let tr = self.alloc_temp();
+                    self.convert_reg_vec(es, v.regs[0], target_s, tr, 1, span)?;
+                    flat_regs.push((tr, 0u8));
+                }
+                Ty::Vec(_, n) => {
+                    let tr = self.alloc_temp();
+                    self.convert_reg_vec(es, v.regs[0], target_s, tr, *n, span)?;
+                    for c in 0..*n {
+                        flat_regs.push((tr, c));
+                    }
+                }
+                Ty::Mat { rows, cols, .. } => {
+                    for &v_reg in v.regs.iter().take(usize::from(*rows)) {
+                        let tr = self.alloc_temp();
+                        self.convert_reg_vec(es, v_reg, target_s, tr, *cols, span)?;
+                        for c in 0..*cols {
+                            flat_regs.push((tr, c));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for v in &evaluated {
+            self.free_val(v);
+        }
+
+        if flat_regs.len() == 1 && matches!(ty, Ty::Scalar(_)) {
+            let dst = self.alloc_temp();
+            let (sr, sc) = flat_regs[0];
+            self.sm5.emit_body(
+                OP_MOV,
+                false,
+                false,
+                &[Op::dst_r(dst, 0x1), Op::src_r(sr, [sc; 4])],
+            );
+            for (r, c) in flat_regs {
+                if c == 0 {
+                    self.free_regs(&[r]);
+                }
+            }
+            return Ok(Val {
+                ty: ty.clone(),
+                regs: vec![dst],
+            });
+        }
+        if flat_regs.len() < needed {
+            return Err(self.err(
+                span,
+                "X3014",
+                format!(
+                    "constructor needs {needed} components, got {}",
+                    flat_regs.len()
+                ),
+            ));
+        }
+
+        match ty {
+            Ty::Vec(_, n) => {
+                let dst = self.alloc_temp();
+                for lane in 0..*n {
+                    let (sr, sc) = flat_regs[usize::from(lane)];
+                    self.sm5.emit_body(
+                        OP_MOV,
+                        false,
+                        false,
+                        &[Op::dst_r(dst, 1 << lane), Op::src_r(sr, [sc; 4])],
+                    );
+                }
+                let mut freed = BTreeSet::new();
+                for (r, _) in flat_regs {
+                    if freed.insert(r) {
+                        self.free_regs(&[r]);
+                    }
+                }
+                Ok(Val {
+                    ty: ty.clone(),
+                    regs: vec![dst],
+                })
+            }
+            Ty::Mat { rows, cols, .. } => {
+                let mut out_regs = Vec::with_capacity(usize::from(*rows));
+                let mut k = 0usize;
+                for _ in 0..*rows {
+                    let dst = self.alloc_temp();
+                    for c in 0..*cols {
+                        let (sr, sc) = flat_regs[k];
+                        k += 1;
+                        self.sm5.emit_body(
+                            OP_MOV,
+                            false,
+                            false,
+                            &[Op::dst_r(dst, 1 << c), Op::src_r(sr, [sc; 4])],
+                        );
+                    }
+                    out_regs.push(dst);
+                }
+                let mut freed = BTreeSet::new();
+                for (r, _) in flat_regs {
+                    if freed.insert(r) {
+                        self.free_regs(&[r]);
+                    }
+                }
+                Ok(Val {
+                    ty: ty.clone(),
+                    regs: out_regs,
+                })
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn eval_member(
+        &mut self,
+        base: &Expr,
+        field: &str,
+        span: Span,
+    ) -> Result<Val, HlslCompileError> {
+        // Fast path: `buf[idx].field` avoids loading unused fields of `Struct`
+        if let ExprKind::Index(arr_expr, idx_expr) = &base.kind {
+            if let ExprKind::Ident(rname) = &arr_expr.kind {
+                if let Some(res) = self.resources.get(rname).cloned() {
+                    if let Ty::StructuredBuffer(elem) | Ty::RwStructuredBuffer(elem) = &res.ty {
+                        if let Ty::Struct(sname) = elem.as_ref() {
+                            if let Some(fl) = self
+                                .struct_layouts
+                                .get(sname)
+                                .and_then(|l| l.fields.get(field))
+                                .cloned()
+                            {
+                                let iv = self.eval_expr(idx_expr)?;
+                                let iu = self.cast_val(&iv, &Ty::Scalar(ScalarTy::Uint), span)?;
+                                self.free_val(&iv);
+                                let loaded = self.load_from_structured(
+                                    matches!(res.ty, Ty::RwStructuredBuffer(_)),
+                                    false,
+                                    res.slot,
+                                    iu.regs[0],
+                                    fl.byte_offset,
+                                    &fl.ty,
+                                    span,
+                                )?;
+                                self.free_val(&iu);
+                                return Ok(loaded);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let bv = self.eval_expr(base)?;
+        match &bv.ty {
+            Ty::Struct(sname) => {
+                let ranges = self.struct_field_reg_ranges(sname);
+                let (fty, sr, er) = ranges.get(field).cloned().ok_or_else(|| {
+                    self.err(
+                        span,
+                        "X3018",
+                        format!("struct `{sname}` has no field `{field}`"),
+                    )
+                })?;
+                let sub = Val {
+                    ty: fty,
+                    regs: bv.regs[sr..er].to_vec(),
+                };
+                let res = self.copy_val(&sub);
+                self.free_val(&bv);
+                Ok(res)
+            }
+            Ty::Scalar(s) | Ty::Vec(s, _) => {
+                let lanes = parse_swizzle_str(field).ok_or_else(|| {
+                    self.err(span, "X3018", format!("invalid swizzle `.{field}`"))
+                })?;
+                let max_lane = match &bv.ty {
+                    Ty::Scalar(_) => 0,
+                    Ty::Vec(_, n) => n - 1,
+                    _ => 3,
+                };
+                if lanes.iter().any(|&l| l > max_lane) {
+                    return Err(self.err(
+                        span,
+                        "X3018",
+                        format!("swizzle `.{field}` component out of bounds"),
+                    ));
+                }
+                let out_ty = if lanes.len() == 1 {
+                    Ty::Scalar(*s)
+                } else {
+                    Ty::Vec(*s, lanes.len() as u8)
+                };
+                let dst = self.alloc_temp();
+                self.sm5.emit_body(
+                    OP_MOV,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(dst, ty_mask(&out_ty)),
+                        Op::src_r(bv.regs[0], swizzle_4(&lanes)),
+                    ],
+                );
+                self.free_val(&bv);
+                Ok(Val {
+                    ty: out_ty,
+                    regs: vec![dst],
+                })
+            }
+            _ => Err(self.err(
+                span,
+                "X3018",
+                format!("cannot access member `.{field}` on {:?}", bv.ty),
+            )),
+        }
+    }
+
+    fn eval_index(
+        &mut self,
+        base: &Expr,
+        idx_expr: &Expr,
+        span: Span,
+    ) -> Result<Val, HlslCompileError> {
+        if let ExprKind::Ident(name) = &base.kind {
+            if let Some(res) = self.resources.get(name).cloned() {
+                let iv = self.eval_expr(idx_expr)?;
+                let iu = self.cast_val(&iv, &Ty::Scalar(ScalarTy::Uint), span)?;
+                self.free_val(&iv);
+                let out = match &res.ty {
+                    Ty::StructuredBuffer(elem) => self
+                        .load_from_structured(false, false, res.slot, iu.regs[0], 0, elem, span)?,
+                    Ty::RwStructuredBuffer(elem) => {
+                        self.load_from_structured(true, false, res.slot, iu.regs[0], 0, elem, span)?
+                    }
+                    _ => {
+                        return Err(self.err(span, "X3000", "resource is not indexable"));
+                    }
+                };
+                self.free_val(&iu);
+                return Ok(out);
+            }
+            if let Some(tg) = self.tgsms.get(name).cloned() {
+                let iv = self.eval_expr(idx_expr)?;
+                let iu = self.cast_val(&iv, &Ty::Scalar(ScalarTy::Uint), span)?;
+                self.free_val(&iv);
+                let out = self.load_from_structured(
+                    false,
+                    true,
+                    tg.slot,
+                    iu.regs[0],
+                    0,
+                    &tg.elem_ty,
+                    span,
+                )?;
+                self.free_val(&iu);
+                return Ok(out);
+            }
+        }
+
+        let bv = self.eval_expr(base)?;
+        match &bv.ty {
+            Ty::Array(elem_ty, len) => {
+                let elem_regs = self.reg_count_for(elem_ty);
+                if let Some(const_i) = eval_const_i64(idx_expr) {
+                    let i = const_i.clamp(0, (*len as i64) - 1) as usize;
+                    let sub = Val {
+                        ty: (**elem_ty).clone(),
+                        regs: bv.regs[i * elem_regs..(i + 1) * elem_regs].to_vec(),
+                    };
+                    let copied = self.copy_val(&sub);
+                    self.free_val(&bv);
+                    return Ok(copied);
+                }
+                let iv = self.eval_expr(idx_expr)?;
+                let iu = self.cast_val(&iv, &Ty::Scalar(ScalarTy::Uint), span)?;
+                self.free_val(&iv);
+                let res = self.make_zero_val(elem_ty);
+                for i in 0..*len {
+                    let cond = self.alloc_temp();
+                    self.sm5.emit_body(
+                        OP_IEQ,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(cond, 0x1),
+                            Op::src_r(iu.regs[0], [0, 0, 0, 0]),
+                            Op::imm1(i as u32),
+                        ],
+                    );
+                    for (j, &dst_r) in res.regs.iter().enumerate() {
+                        let src_r = bv.regs[i * elem_regs + j];
+                        self.sm5.emit_body(
+                            OP_MOVC,
+                            false,
+                            false,
+                            &[
+                                Op::dst_r(dst_r, 0xF),
+                                Op::src_r(cond, [0, 0, 0, 0]),
+                                Op::src_r(src_r, [0, 1, 2, 3]),
+                                Op::src_r(dst_r, [0, 1, 2, 3]),
+                            ],
+                        );
+                    }
+                    self.free_regs(&[cond]);
+                }
+                self.free_val(&iu);
+                self.free_val(&bv);
+                Ok(res)
+            }
+            Ty::Mat {
+                elem, rows, cols, ..
+            } => {
+                let const_i = eval_const_i64(idx_expr)
+                    .unwrap_or(0)
+                    .clamp(0, i64::from(*rows) - 1) as usize;
+                let row_ty = Ty::Vec(*elem, *cols);
+                let sub = Val {
+                    ty: row_ty,
+                    regs: vec![bv.regs[const_i]],
+                };
+                let copied = self.copy_val(&sub);
+                self.free_val(&bv);
+                Ok(copied)
+            }
+            _ => Err(self.err(span, "X3000", format!("cannot index into {:?}", bv.ty))),
+        }
+    }
+
+    pub fn resolve_lvalue(&mut self, expr: &Expr) -> Result<LValue, HlslCompileError> {
+        match &expr.kind {
+            ExprKind::Ident(name) => {
+                if let Some(v) = self.lookup_var(name).cloned() {
+                    return Ok(LValue::Regs {
+                        ty: v.ty,
+                        regs: v.regs,
+                        mask: None,
+                    });
+                }
+                Err(self.err(
+                    expr.span,
+                    "X3025",
+                    format!("lvalue `{name}` not found or read-only"),
+                ))
+            }
+            ExprKind::Member(base, field) => {
+                if let ExprKind::Index(arr_expr, idx_expr) = &base.kind {
+                    if let ExprKind::Ident(rname) = &arr_expr.kind {
+                        if let Some(res) = self.resources.get(rname).cloned() {
+                            if let Ty::RwStructuredBuffer(elem) = &res.ty {
+                                if let Ty::Struct(sname) = elem.as_ref() {
+                                    if let Some(fl) = self
+                                        .struct_layouts
+                                        .get(sname)
+                                        .and_then(|l| l.fields.get(field))
+                                        .cloned()
+                                    {
+                                        let iv = self.eval_expr(idx_expr)?;
+                                        let iu = self.cast_val(
+                                            &iv,
+                                            &Ty::Scalar(ScalarTy::Uint),
+                                            expr.span,
+                                        )?;
+                                        self.free_val(&iv);
+                                        return Ok(LValue::StructBuf {
+                                            is_uav: true,
+                                            is_tgsm: false,
+                                            slot: res.slot,
+                                            idx_reg: iu.regs[0],
+                                            byte_off: fl.byte_offset,
+                                            ty: fl.ty,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                match self.resolve_lvalue(base)? {
+                    LValue::Regs {
+                        ty,
+                        regs,
+                        mask: None,
+                    } => match &ty {
+                        Ty::Struct(sname) => {
+                            let ranges = self.struct_field_reg_ranges(sname);
+                            let (fty, sr, er) = ranges.get(field).cloned().ok_or_else(|| {
+                                self.err(expr.span, "X3018", format!("unknown field `{field}`"))
+                            })?;
+                            Ok(LValue::Regs {
+                                ty: fty,
+                                regs: regs[sr..er].to_vec(),
+                                mask: None,
+                            })
+                        }
+                        Ty::Vec(s, _) | Ty::Scalar(s) => {
+                            let lanes = parse_swizzle_str(field).ok_or_else(|| {
+                                self.err(
+                                    expr.span,
+                                    "X3018",
+                                    format!("invalid write swizzle `.{field}`"),
+                                )
+                            })?;
+                            let sub_ty = if lanes.len() == 1 {
+                                Ty::Scalar(*s)
+                            } else {
+                                Ty::Vec(*s, lanes.len() as u8)
+                            };
+                            Ok(LValue::Regs {
+                                ty: sub_ty,
+                                regs,
+                                mask: Some(lanes),
+                            })
+                        }
+                        _ => Err(self.err(expr.span, "X3025", "invalid member lvalue")),
+                    },
+                    _ => Err(self.err(expr.span, "X3025", "nested write swizzle unsupported")),
+                }
+            }
+            ExprKind::Index(base, idx_expr) => {
+                if let ExprKind::Ident(rname) = &base.kind {
+                    if let Some(res) = self.resources.get(rname).cloned() {
+                        if let Ty::RwStructuredBuffer(elem) = &res.ty {
+                            let iv = self.eval_expr(idx_expr)?;
+                            let iu = self.cast_val(&iv, &Ty::Scalar(ScalarTy::Uint), expr.span)?;
+                            self.free_val(&iv);
+                            return Ok(LValue::StructBuf {
+                                is_uav: true,
+                                is_tgsm: false,
+                                slot: res.slot,
+                                idx_reg: iu.regs[0],
+                                byte_off: 0,
+                                ty: (**elem).clone(),
+                            });
+                        }
+                    }
+                    if let Some(tg) = self.tgsms.get(rname).cloned() {
+                        let iv = self.eval_expr(idx_expr)?;
+                        let iu = self.cast_val(&iv, &Ty::Scalar(ScalarTy::Uint), expr.span)?;
+                        self.free_val(&iv);
+                        return Ok(LValue::StructBuf {
+                            is_uav: false,
+                            is_tgsm: true,
+                            slot: tg.slot,
+                            idx_reg: iu.regs[0],
+                            byte_off: 0,
+                            ty: tg.elem_ty,
+                        });
+                    }
+                }
+                match self.resolve_lvalue(base)? {
+                    LValue::Regs {
+                        ty: Ty::Array(elem_ty, len),
+                        regs,
+                        mask: None,
+                    } => {
+                        let elem_regs = self.reg_count_for(&elem_ty);
+                        if let Some(ci) = eval_const_i64(idx_expr) {
+                            let i = ci.clamp(0, (len as i64) - 1) as usize;
+                            Ok(LValue::Regs {
+                                ty: (*elem_ty).clone(),
+                                regs: regs[i * elem_regs..(i + 1) * elem_regs].to_vec(),
+                                mask: None,
+                            })
+                        } else {
+                            let iv = self.eval_expr(idx_expr)?;
+                            let iu = self.cast_val(&iv, &Ty::Scalar(ScalarTy::Uint), expr.span)?;
+                            self.free_val(&iv);
+                            Ok(LValue::DynArray {
+                                elem_ty: (*elem_ty).clone(),
+                                elem_regs,
+                                all_regs: regs,
+                                idx_reg: iu.regs[0],
+                            })
+                        }
+                    }
+                    LValue::Regs {
+                        ty:
+                            Ty::Mat {
+                                elem, rows, cols, ..
+                            },
+                        regs,
+                        mask: None,
+                    } => {
+                        let i = eval_const_i64(idx_expr)
+                            .unwrap_or(0)
+                            .clamp(0, i64::from(rows) - 1) as usize;
+                        Ok(LValue::Regs {
+                            ty: Ty::Vec(elem, cols),
+                            regs: vec![regs[i]],
+                            mask: None,
+                        })
+                    }
+                    _ => Err(self.err(expr.span, "X3025", "invalid indexed lvalue")),
+                }
+            }
+            _ => Err(self.err(expr.span, "X3025", "expression is not assignable")),
+        }
+    }
+
+    pub fn read_lvalue(&mut self, lv: &LValue, span: Span) -> Result<Val, HlslCompileError> {
+        match lv {
+            LValue::Regs {
+                ty,
+                regs,
+                mask: None,
+            } => Ok(self.copy_val(&Val {
+                ty: ty.clone(),
+                regs: regs.clone(),
+            })),
+            LValue::Regs {
+                ty,
+                regs,
+                mask: Some(lanes),
+            } => {
+                let dst = self.alloc_temp();
+                self.sm5.emit_body(
+                    OP_MOV,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(dst, ty_mask(ty)),
+                        Op::src_r(regs[0], swizzle_4(lanes)),
+                    ],
+                );
+                Ok(Val {
+                    ty: ty.clone(),
+                    regs: vec![dst],
+                })
+            }
+            LValue::StructBuf {
+                is_uav,
+                is_tgsm,
+                slot,
+                idx_reg,
+                byte_off,
+                ty,
+            } => self.load_from_structured(*is_uav, *is_tgsm, *slot, *idx_reg, *byte_off, ty, span),
+            LValue::DynArray {
+                elem_ty,
+                elem_regs,
+                all_regs,
+                idx_reg,
+            } => {
+                let res = self.make_zero_val(elem_ty);
+                let len = all_regs.len() / (*elem_regs).max(1);
+                for i in 0..len {
+                    let cond = self.alloc_temp();
+                    self.sm5.emit_body(
+                        OP_IEQ,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(cond, 0x1),
+                            Op::src_r(*idx_reg, [0, 0, 0, 0]),
+                            Op::imm1(i as u32),
+                        ],
+                    );
+                    for (j, &dst_r) in res.regs.iter().enumerate() {
+                        let src_r = all_regs[i * elem_regs + j];
+                        self.sm5.emit_body(
+                            OP_MOVC,
+                            false,
+                            false,
+                            &[
+                                Op::dst_r(dst_r, 0xF),
+                                Op::src_r(cond, [0, 0, 0, 0]),
+                                Op::src_r(src_r, [0, 1, 2, 3]),
+                                Op::src_r(dst_r, [0, 1, 2, 3]),
+                            ],
+                        );
+                    }
+                    self.free_regs(&[cond]);
+                }
+                Ok(res)
+            }
+        }
+    }
+
+    pub fn write_lvalue(
+        &mut self,
+        lv: LValue,
+        val: &Val,
+        span: Span,
+    ) -> Result<(), HlslCompileError> {
+        match lv {
+            LValue::Regs {
+                ty,
+                regs,
+                mask: None,
+            } => {
+                let cv = self.cast_val(val, &ty, span)?;
+                for (&d, &s) in regs.iter().zip(cv.regs.iter()) {
+                    self.sm5.emit_body(
+                        OP_MOV,
+                        false,
+                        false,
+                        &[Op::dst_r(d, 0xF), Op::src_r(s, [0, 1, 2, 3])],
+                    );
+                }
+                self.free_val(&cv);
+                Ok(())
+            }
+            LValue::Regs {
+                ty,
+                regs,
+                mask: Some(lanes),
+            } => {
+                let cv = self.cast_val(val, &ty, span)?;
+                let dst_r = regs[0];
+                let src_r = cv.regs[0];
+                for (src_lane, &dst_lane) in lanes.iter().enumerate() {
+                    self.sm5.emit_body(
+                        OP_MOV,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(dst_r, 1 << dst_lane),
+                            Op::src_r(src_r, [src_lane as u8; 4]),
+                        ],
+                    );
+                }
+                self.free_val(&cv);
+                Ok(())
+            }
+            LValue::StructBuf {
+                is_tgsm,
+                slot,
+                idx_reg,
+                byte_off,
+                ty,
+                ..
+            } => {
+                let cv = self.cast_val(val, &ty, span)?;
+                self.store_to_structured(is_tgsm, slot, idx_reg, byte_off, &cv, span)?;
+                self.free_val(&cv);
+                self.free_regs(&[idx_reg]);
+                Ok(())
+            }
+            LValue::DynArray {
+                elem_ty,
+                elem_regs,
+                all_regs,
+                idx_reg,
+            } => {
+                let cv = self.cast_val(val, &elem_ty, span)?;
+                let len = all_regs.len() / elem_regs.max(1);
+                for i in 0..len {
+                    let cond = self.alloc_temp();
+                    self.sm5.emit_body(
+                        OP_IEQ,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(cond, 0x1),
+                            Op::src_r(idx_reg, [0, 0, 0, 0]),
+                            Op::imm1(i as u32),
+                        ],
+                    );
+                    for (j, &src_r) in cv.regs.iter().enumerate() {
+                        let dst_r = all_regs[i * elem_regs + j];
+                        self.sm5.emit_body(
+                            OP_MOVC,
+                            false,
+                            false,
+                            &[
+                                Op::dst_r(dst_r, 0xF),
+                                Op::src_r(cond, [0, 0, 0, 0]),
+                                Op::src_r(src_r, [0, 1, 2, 3]),
+                                Op::src_r(dst_r, [0, 1, 2, 3]),
+                            ],
+                        );
+                    }
+                    self.free_regs(&[cond]);
+                }
+                self.free_val(&cv);
+                self.free_regs(&[idx_reg]);
+                Ok(())
+            }
+        }
+    }
+
+    fn eval_user_call(
+        &mut self,
+        func: &FunctionDecl,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Val, HlslCompileError> {
+        if args.len() != func.params.len() {
+            return Err(self.err(
+                span,
+                "X3013",
+                format!(
+                    "`{}` expects {} argument(s), got {}",
+                    func.name,
+                    func.params.len(),
+                    args.len()
+                ),
+            ));
+        }
+
+        let mut arg_vals = Vec::with_capacity(args.len());
+        let mut out_bindings: Vec<(LValue, String)> = Vec::new();
+        for (p, a) in func.params.iter().zip(args.iter()) {
+            match p.dir {
+                ParamDir::In => {
+                    let av = self.eval_expr(a)?;
+                    let cv = self.cast_val(&av, &p.ty, a.span)?;
+                    self.free_val(&av);
+                    arg_vals.push((p.name.clone(), cv));
+                }
+                ParamDir::InOut => {
+                    let lv = self.resolve_lvalue(a)?;
+                    let av = self.read_lvalue(&lv, a.span)?;
+                    let cv = self.cast_val(&av, &p.ty, a.span)?;
+                    self.free_val(&av);
+                    arg_vals.push((p.name.clone(), cv));
+                    out_bindings.push((lv, p.name.clone()));
+                }
+                ParamDir::Out => {
+                    let lv = self.resolve_lvalue(a)?;
+                    let zv = self.make_zero_val(&p.ty);
+                    arg_vals.push((p.name.clone(), zv));
+                    out_bindings.push((lv, p.name.clone()));
+                }
+            }
+        }
+
+        let has_early = has_early_return_in_fn(&func.body);
+        let did_ret_reg = if has_early {
+            let r = self.alloc_temp();
+            self.sm5
+                .emit_body(OP_MOV, false, false, &[Op::dst_r(r, 0x1), Op::imm1(0)]);
+            Some(r)
+        } else {
+            None
+        };
+        let ret_val = if func.ret_ty.is_void() {
+            None
+        } else {
+            Some(self.make_zero_val(&func.ret_ty))
+        };
+
+        self.push_scope();
+        for (name, val) in arg_vals {
+            self.insert_var(name, val);
+        }
+        self.inline_stack.push(InlineFnCtx {
+            ret_val,
+            did_ret_reg,
+            in_loop_depth: 0,
+        });
+        self.lower_stmt_list(&func.body)?;
+        let ctx = self.inline_stack.pop().unwrap();
+
+        // Copy out/inout parameters back before popping scope
+        for (lv, pname) in out_bindings {
+            if let Some(pval) = self.lookup_var(&pname).cloned() {
+                self.write_lvalue(lv, &pval, span)?;
+            }
+        }
+        self.pop_scope();
+        if let Some(dr) = ctx.did_ret_reg {
+            self.free_regs(&[dr]);
+        }
+        Ok(ctx.ret_val.unwrap_or(Val {
+            ty: Ty::Scalar(ScalarTy::Void),
+            regs: Vec::new(),
+        }))
+    }
+
+    fn eval_unary(
+        &mut self,
+        op: UnaryOp,
+        inner: &Expr,
+        span: Span,
+    ) -> Result<Val, HlslCompileError> {
+        match op {
+            UnaryOp::PreInc | UnaryOp::PreDec | UnaryOp::PostInc | UnaryOp::PostDec => {
+                let lv = self.resolve_lvalue(inner)?;
+                let old = self.read_lvalue(&lv, span)?;
+                let s = old.ty.scalar_kind().unwrap_or(ScalarTy::Int);
+                let delta = if matches!(op, UnaryOp::PreInc | UnaryOp::PostInc) {
+                    1
+                } else {
+                    -1
+                };
+                let next = self.alloc_temp();
+                let mask = ty_mask(&old.ty);
+                match s {
+                    ScalarTy::Float => {
+                        self.sm5.emit_body(
+                            OP_ADD,
+                            false,
+                            false,
+                            &[
+                                Op::dst_r(next, mask),
+                                Op::src_r(old.regs[0], [0, 1, 2, 3]),
+                                Op::imm_f(delta as f32),
+                            ],
+                        );
+                    }
+                    _ => {
+                        self.sm5.emit_body(
+                            OP_IADD,
+                            false,
+                            false,
+                            &[
+                                Op::dst_r(next, mask),
+                                Op::src_r(old.regs[0], [0, 1, 2, 3]),
+                                Op::imm1(delta as u32),
+                            ],
+                        );
+                    }
+                }
+                let next_val = Val {
+                    ty: old.ty.clone(),
+                    regs: vec![next],
+                };
+                self.write_lvalue(lv, &next_val, span)?;
+                if matches!(op, UnaryOp::PreInc | UnaryOp::PreDec) {
+                    self.free_val(&old);
+                    Ok(next_val)
+                } else {
+                    self.free_val(&next_val);
+                    Ok(old)
+                }
+            }
+            UnaryOp::Pos => self.eval_expr(inner),
+            UnaryOp::Neg => {
+                let v = self.eval_expr(inner)?;
+                let s = v.ty.scalar_kind().unwrap_or(ScalarTy::Float);
+                let out_regs = self.alloc_temps_for(&v.ty);
+                let mask = ty_mask(&v.ty);
+                for (&d, &sr) in out_regs.iter().zip(v.regs.iter()) {
+                    match s {
+                        ScalarTy::Float => self.sm5.emit_body(
+                            OP_MOV,
+                            false,
+                            false,
+                            &[Op::dst_r(d, mask), Op::src_r(sr, [0, 1, 2, 3]).with_neg()],
+                        ),
+                        _ => self.sm5.emit_body(
+                            OP_INEG,
+                            false,
+                            false,
+                            &[Op::dst_r(d, mask), Op::src_r(sr, [0, 1, 2, 3])],
+                        ),
+                    }
+                }
+                let ty = v.ty.clone();
+                self.free_val(&v);
+                Ok(Val { ty, regs: out_regs })
+            }
+            UnaryOp::BitNot => {
+                let v = self.eval_expr(inner)?;
+                let dst = self.alloc_temp();
+                self.sm5.emit_body(
+                    OP_NOT,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(dst, ty_mask(&v.ty)),
+                        Op::src_r(v.regs[0], [0, 1, 2, 3]),
+                    ],
+                );
+                let ty = v.ty.clone();
+                self.free_val(&v);
+                Ok(Val {
+                    ty,
+                    regs: vec![dst],
+                })
+            }
+            UnaryOp::LogNot => {
+                let v = self.eval_expr(inner)?;
+                let bty = match &v.ty {
+                    Ty::Vec(_, n) => Ty::Vec(ScalarTy::Bool, *n),
+                    _ => Ty::Scalar(ScalarTy::Bool),
+                };
+                let cb = self.cast_val(&v, &bty, span)?;
+                self.free_val(&v);
+                let dst = self.alloc_temp();
+                self.sm5.emit_body(
+                    OP_IEQ,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(dst, ty_mask(&bty)),
+                        Op::src_r(cb.regs[0], [0, 1, 2, 3]),
+                        Op::imm1(0),
+                    ],
+                );
+                self.free_val(&cb);
+                Ok(Val {
+                    ty: bty,
+                    regs: vec![dst],
+                })
+            }
+        }
+    }
+
+    pub fn eval_binary(
+        &mut self,
+        op: BinaryOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        span: Span,
+    ) -> Result<Val, HlslCompileError> {
+        if matches!(op, BinaryOp::LogAnd | BinaryOp::LogOr) {
+            let lv = self.eval_expr(lhs)?;
+            let b_ty = Ty::Scalar(ScalarTy::Bool);
+            let lb = self.cast_val(&lv, &b_ty, span)?;
+            self.free_val(&lv);
+            let res = self.alloc_temp();
+            if op == BinaryOp::LogAnd {
+                self.sm5
+                    .emit_body(OP_MOV, false, false, &[Op::dst_r(res, 0x1), Op::imm1(0)]);
+                self.sm5
+                    .emit_body(OP_IF, false, true, &[Op::src_r(lb.regs[0], [0, 0, 0, 0])]);
+            } else {
+                self.sm5.emit_body(
+                    OP_MOV,
+                    false,
+                    false,
+                    &[Op::dst_r(res, 0x1), Op::imm1(0xFFFF_FFFF)],
+                );
+                self.sm5
+                    .emit_body(OP_IF, false, false, &[Op::src_r(lb.regs[0], [0, 0, 0, 0])]);
+            }
+            self.free_val(&lb);
+            let rv = self.eval_expr(rhs)?;
+            let rb = self.cast_val(&rv, &b_ty, span)?;
+            self.free_val(&rv);
+            self.sm5.emit_body(
+                OP_MOV,
+                false,
+                false,
+                &[Op::dst_r(res, 0x1), Op::src_r(rb.regs[0], [0, 0, 0, 0])],
+            );
+            self.free_val(&rb);
+            self.sm5.emit_body(OP_ENDIF, false, false, &[]);
+            return Ok(Val {
+                ty: b_ty,
+                regs: vec![res],
+            });
+        }
+
+        let lv = self.eval_expr(lhs)?;
+        let rv = self.eval_expr(rhs)?;
+        let unified = if matches!(op, BinaryOp::Shl | BinaryOp::Shr) {
+            lv.ty.clone()
+        } else {
+            self.unify_binary_types(&lv.ty, &rv.ty, span)?
+        };
+        let scalar = unified.scalar_kind().unwrap_or(ScalarTy::Float);
+        let a = self.cast_val(&lv, &unified, span)?;
+        let b = self.cast_val(&rv, &unified, span)?;
+        self.free_val(&lv);
+        self.free_val(&rv);
+
+        let is_cmp = matches!(
+            op,
+            BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge | BinaryOp::Eq | BinaryOp::Ne
+        );
+        let out_ty = if is_cmp {
+            match &unified {
+                Ty::Vec(_, n) => Ty::Vec(ScalarTy::Bool, *n),
+                _ => Ty::Scalar(ScalarTy::Bool),
+            }
+        } else {
+            unified.clone()
+        };
+        let mask = ty_mask(&out_ty);
+        let out_regs = self.alloc_temps_for(&out_ty);
+
+        for (idx, &d) in out_regs.iter().enumerate() {
+            let ra = a.regs[idx];
+            let rb = b.regs[idx];
+            let sa = Op::src_r(ra, [0, 1, 2, 3]);
+            let sb = Op::src_r(rb, [0, 1, 2, 3]);
+            let dst = Op::dst_r(d, mask);
+
+            match (op, scalar) {
+                (BinaryOp::Add, ScalarTy::Float) => {
+                    self.sm5.emit_body(OP_ADD, false, false, &[dst, sa, sb])
+                }
+                (BinaryOp::Add, _) => self.sm5.emit_body(OP_IADD, false, false, &[dst, sa, sb]),
+                (BinaryOp::Sub, ScalarTy::Float) => {
+                    self.sm5
+                        .emit_body(OP_ADD, false, false, &[dst, sa, sb.with_neg()]);
+                }
+                (BinaryOp::Sub, _) => {
+                    let nb = self.alloc_temp();
+                    self.sm5
+                        .emit_body(OP_INEG, false, false, &[Op::dst_r(nb, mask), sb]);
+                    self.sm5.emit_body(
+                        OP_IADD,
+                        false,
+                        false,
+                        &[dst, sa, Op::src_r(nb, [0, 1, 2, 3])],
+                    );
+                    self.free_regs(&[nb]);
+                }
+                (BinaryOp::Mul, ScalarTy::Float) => {
+                    self.sm5.emit_body(OP_MUL, false, false, &[dst, sa, sb])
+                }
+                (BinaryOp::Mul, ScalarTy::Int) => {
+                    self.sm5
+                        .emit_body(OP_IMUL, false, false, &[Op::null(), dst, sa, sb]);
+                }
+                (BinaryOp::Mul, _) => {
+                    self.sm5
+                        .emit_body(OP_UMUL, false, false, &[Op::null(), dst, sa, sb]);
+                }
+                (BinaryOp::Div, ScalarTy::Float) => {
+                    self.sm5.emit_body(OP_DIV, false, false, &[dst, sa, sb])
+                }
+                (BinaryOp::Div, ScalarTy::Uint) => {
+                    self.sm5
+                        .emit_body(OP_UDIV, false, false, &[dst, Op::null(), sa, sb]);
+                }
+                (BinaryOp::Rem, ScalarTy::Uint) => {
+                    self.sm5
+                        .emit_body(OP_UDIV, false, false, &[Op::null(), dst, sa, sb]);
+                }
+                (BinaryOp::Div | BinaryOp::Rem, ScalarTy::Int) => {
+                    self.emit_signed_idiv_irem(op == BinaryOp::Div, mask, d, ra, rb);
+                }
+                (BinaryOp::Rem, ScalarTy::Float) => {
+                    // a - b * trunc(a / b)
+                    let q = self.alloc_temp();
+                    self.sm5
+                        .emit_body(OP_DIV, false, false, &[Op::dst_r(q, mask), sa, sb]);
+                    self.sm5.emit_body(
+                        OP_ROUND_Z,
+                        false,
+                        false,
+                        &[Op::dst_r(q, mask), Op::src_r(q, [0, 1, 2, 3])],
+                    );
+                    self.sm5.emit_body(
+                        OP_MAD,
+                        false,
+                        false,
+                        &[dst, Op::src_r(q, [0, 1, 2, 3]).with_neg(), sb, sa],
+                    );
+                    self.free_regs(&[q]);
+                }
+                (BinaryOp::Shl, _) => self.sm5.emit_body(OP_ISHL, false, false, &[dst, sa, sb]),
+                (BinaryOp::Shr, ScalarTy::Int) => {
+                    self.sm5.emit_body(OP_ISHR, false, false, &[dst, sa, sb])
+                }
+                (BinaryOp::Shr, _) => self.sm5.emit_body(OP_USHR, false, false, &[dst, sa, sb]),
+                (BinaryOp::BitAnd, _) => self.sm5.emit_body(OP_AND, false, false, &[dst, sa, sb]),
+                (BinaryOp::BitOr, _) => self.sm5.emit_body(OP_OR, false, false, &[dst, sa, sb]),
+                (BinaryOp::BitXor, _) => self.sm5.emit_body(OP_XOR, false, false, &[dst, sa, sb]),
+                (BinaryOp::Lt, ScalarTy::Float) => {
+                    self.sm5.emit_body(OP_LT, false, false, &[dst, sa, sb])
+                }
+                (BinaryOp::Gt, ScalarTy::Float) => {
+                    self.sm5.emit_body(OP_LT, false, false, &[dst, sb, sa])
+                }
+                (BinaryOp::Ge, ScalarTy::Float) => {
+                    self.sm5.emit_body(OP_GE, false, false, &[dst, sa, sb])
+                }
+                (BinaryOp::Le, ScalarTy::Float) => {
+                    self.sm5.emit_body(OP_GE, false, false, &[dst, sb, sa])
+                }
+                (BinaryOp::Eq, ScalarTy::Float) => {
+                    self.sm5.emit_body(OP_EQ, false, false, &[dst, sa, sb])
+                }
+                (BinaryOp::Ne, ScalarTy::Float) => {
+                    self.sm5.emit_body(OP_NE, false, false, &[dst, sa, sb])
+                }
+                (BinaryOp::Lt, ScalarTy::Int) => {
+                    self.sm5.emit_body(OP_ILT, false, false, &[dst, sa, sb])
+                }
+                (BinaryOp::Gt, ScalarTy::Int) => {
+                    self.sm5.emit_body(OP_ILT, false, false, &[dst, sb, sa])
+                }
+                (BinaryOp::Ge, ScalarTy::Int) => {
+                    self.sm5.emit_body(OP_IGE, false, false, &[dst, sa, sb])
+                }
+                (BinaryOp::Le, ScalarTy::Int) => {
+                    self.sm5.emit_body(OP_IGE, false, false, &[dst, sb, sa])
+                }
+                (BinaryOp::Lt, _) => self.sm5.emit_body(OP_ULT, false, false, &[dst, sa, sb]),
+                (BinaryOp::Gt, _) => self.sm5.emit_body(OP_ULT, false, false, &[dst, sb, sa]),
+                (BinaryOp::Ge, _) => self.sm5.emit_body(OP_UGE, false, false, &[dst, sa, sb]),
+                (BinaryOp::Le, _) => self.sm5.emit_body(OP_UGE, false, false, &[dst, sb, sa]),
+                (BinaryOp::Eq, _) => self.sm5.emit_body(OP_IEQ, false, false, &[dst, sa, sb]),
+                (BinaryOp::Ne, _) => self.sm5.emit_body(OP_INE, false, false, &[dst, sa, sb]),
+                _ => {
+                    return Err(self.err(
+                        span,
+                        "X3000",
+                        format!("unsupported binary op {op:?} on {scalar:?}"),
+                    ));
+                }
+            }
+        }
+
+        self.free_val(&a);
+        self.free_val(&b);
+        Ok(Val {
+            ty: out_ty,
+            regs: out_regs,
+        })
+    }
+
+    fn emit_signed_idiv_irem(&mut self, is_div: bool, mask: u8, dst_r: u32, a_r: u32, b_r: u32) {
+        let neg_a = self.alloc_temp();
+        let neg_b = self.alloc_temp();
+        let lt_a = self.alloc_temp();
+        let lt_b = self.alloc_temp();
+        let abs_a = self.alloc_temp();
+        let abs_b = self.alloc_temp();
+        let q = self.alloc_temp();
+        let rem = self.alloc_temp();
+        let neg_res = self.alloc_temp();
+        let sign_chk = self.alloc_temp();
+
+        let sa = Op::src_r(a_r, [0, 1, 2, 3]);
+        let sb = Op::src_r(b_r, [0, 1, 2, 3]);
+        self.sm5
+            .emit_body(OP_INEG, false, false, &[Op::dst_r(neg_a, mask), sa]);
+        self.sm5
+            .emit_body(OP_INEG, false, false, &[Op::dst_r(neg_b, mask), sb]);
+        self.sm5.emit_body(
+            OP_ILT,
+            false,
+            false,
+            &[Op::dst_r(lt_a, mask), sa, Op::imm1(0)],
+        );
+        self.sm5.emit_body(
+            OP_ILT,
+            false,
+            false,
+            &[Op::dst_r(lt_b, mask), sb, Op::imm1(0)],
+        );
+        self.sm5.emit_body(
+            OP_MOVC,
+            false,
+            false,
+            &[
+                Op::dst_r(abs_a, mask),
+                Op::src_r(lt_a, [0, 1, 2, 3]),
+                Op::src_r(neg_a, [0, 1, 2, 3]),
+                sa,
+            ],
+        );
+        self.sm5.emit_body(
+            OP_MOVC,
+            false,
+            false,
+            &[
+                Op::dst_r(abs_b, mask),
+                Op::src_r(lt_b, [0, 1, 2, 3]),
+                Op::src_r(neg_b, [0, 1, 2, 3]),
+                sb,
+            ],
+        );
+        self.sm5.emit_body(
+            OP_UDIV,
+            false,
+            false,
+            &[
+                Op::dst_r(q, mask),
+                Op::dst_r(rem, mask),
+                Op::src_r(abs_a, [0, 1, 2, 3]),
+                Op::src_r(abs_b, [0, 1, 2, 3]),
+            ],
+        );
+        let raw_r = if is_div {
+            self.sm5.emit_body(
+                OP_XOR,
+                false,
+                false,
+                &[
+                    Op::dst_r(sign_chk, mask),
+                    Op::src_r(lt_a, [0, 1, 2, 3]),
+                    Op::src_r(lt_b, [0, 1, 2, 3]),
+                ],
+            );
+            q
+        } else {
+            self.sm5.emit_body(
+                OP_MOV,
+                false,
+                false,
+                &[Op::dst_r(sign_chk, mask), Op::src_r(lt_a, [0, 1, 2, 3])],
+            );
+            rem
+        };
+        self.sm5.emit_body(
+            OP_INEG,
+            false,
+            false,
+            &[Op::dst_r(neg_res, mask), Op::src_r(raw_r, [0, 1, 2, 3])],
+        );
+        self.sm5.emit_body(
+            OP_MOVC,
+            false,
+            false,
+            &[
+                Op::dst_r(dst_r, mask),
+                Op::src_r(sign_chk, [0, 1, 2, 3]),
+                Op::src_r(neg_res, [0, 1, 2, 3]),
+                Op::src_r(raw_r, [0, 1, 2, 3]),
+            ],
+        );
+        self.free_regs(&[
+            neg_a, neg_b, lt_a, lt_b, abs_a, abs_b, q, rem, neg_res, sign_chk,
+        ]);
+    }
+
+    fn eval_ternary(
+        &mut self,
+        cond: &Expr,
+        t: &Expr,
+        f: &Expr,
+        span: Span,
+    ) -> Result<Val, HlslCompileError> {
+        let cv = self.eval_expr(cond)?;
+        let cb = self.cast_val(&cv, &Ty::Scalar(ScalarTy::Bool), span)?;
+        self.free_val(&cv);
+
+        // Short-circuit via SM5 `if_nz` / `else` / `endif` whenever either branch has calls,
+        // buffer/texture ops, or matrices/structs (handles `out` params & OOB-safe selection).
+        let use_branch = expr_has_call_or_mem(t) || expr_has_call_or_mem(f);
+        if use_branch {
+            self.sm5
+                .emit_body(OP_IF, false, true, &[Op::src_r(cb.regs[0], [0, 0, 0, 0])]);
+            self.free_val(&cb);
+            let tv = self.eval_expr(t)?;
+            let out_ty = tv.ty.clone();
+            let out_regs = self.alloc_temps_for(&out_ty);
+            for (&d, &s) in out_regs.iter().zip(tv.regs.iter()) {
+                self.sm5.emit_body(
+                    OP_MOV,
+                    false,
+                    false,
+                    &[Op::dst_r(d, 0xF), Op::src_r(s, [0, 1, 2, 3])],
+                );
+            }
+            self.free_val(&tv);
+            self.sm5.emit_body(OP_ELSE, false, false, &[]);
+            let fv = self.eval_expr(f)?;
+            let f_cast = self.cast_val(&fv, &out_ty, span)?;
+            self.free_val(&fv);
+            for (&d, &s) in out_regs.iter().zip(f_cast.regs.iter()) {
+                self.sm5.emit_body(
+                    OP_MOV,
+                    false,
+                    false,
+                    &[Op::dst_r(d, 0xF), Op::src_r(s, [0, 1, 2, 3])],
+                );
+            }
+            self.free_val(&f_cast);
+            self.sm5.emit_body(OP_ENDIF, false, false, &[]);
+            return Ok(Val {
+                ty: out_ty,
+                regs: out_regs,
+            });
+        }
+
+        let tv = self.eval_expr(t)?;
+        let fv = self.eval_expr(f)?;
+        let out_ty = if tv.ty == fv.ty {
+            tv.ty.clone()
+        } else {
+            self.unify_binary_types(&tv.ty, &fv.ty, span)?
+        };
+        let tc = self.cast_val(&tv, &out_ty, span)?;
+        let fc = self.cast_val(&fv, &out_ty, span)?;
+        self.free_val(&tv);
+        self.free_val(&fv);
+        let out_regs = self.alloc_temps_for(&out_ty);
+        let mask = ty_mask(&out_ty);
+        for (i, &d) in out_regs.iter().enumerate() {
+            self.sm5.emit_body(
+                OP_MOVC,
+                false,
+                false,
+                &[
+                    Op::dst_r(d, mask),
+                    Op::src_r(cb.regs[0], [0, 0, 0, 0]),
+                    Op::src_r(tc.regs[i], [0, 1, 2, 3]),
+                    Op::src_r(fc.regs[i], [0, 1, 2, 3]),
+                ],
+            );
+        }
+        self.free_val(&cb);
+        self.free_val(&tc);
+        self.free_val(&fc);
+        Ok(Val {
+            ty: out_ty,
+            regs: out_regs,
+        })
+    }
+
+    fn eval_assign(
+        &mut self,
+        op: AssignOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        span: Span,
+    ) -> Result<Val, HlslCompileError> {
+        let lv = self.resolve_lvalue(lhs)?;
+        if op == AssignOp::Set {
+            let rv = self.eval_expr(rhs)?;
+            self.write_lvalue(lv, &rv, span)?;
+            return Ok(rv);
+        }
+        let bin_op = match op {
+            AssignOp::Add => BinaryOp::Add,
+            AssignOp::Sub => BinaryOp::Sub,
+            AssignOp::Mul => BinaryOp::Mul,
+            AssignOp::Div => BinaryOp::Div,
+            AssignOp::Rem => BinaryOp::Rem,
+            AssignOp::And => BinaryOp::BitAnd,
+            AssignOp::Or => BinaryOp::BitOr,
+            AssignOp::Xor => BinaryOp::BitXor,
+            AssignOp::Shl => BinaryOp::Shl,
+            AssignOp::Shr => BinaryOp::Shr,
+            AssignOp::Set => unreachable!(),
+        };
+        let old = self.read_lvalue(&lv, span)?;
+        let rv = self.eval_expr(rhs)?;
+        let unified = if matches!(bin_op, BinaryOp::Shl | BinaryOp::Shr) {
+            old.ty.clone()
+        } else {
+            self.unify_binary_types(&old.ty, &rv.ty, span)?
+        };
+        let a = self.cast_val(&old, &unified, span)?;
+        let b = self.cast_val(&rv, &unified, span)?;
+        self.free_val(&old);
+        self.free_val(&rv);
+        let scalar = unified.scalar_kind().unwrap_or(ScalarTy::Float);
+        let mask = ty_mask(&unified);
+        let res_regs = self.alloc_temps_for(&unified);
+        for (i, &res_reg) in res_regs.iter().enumerate() {
+            let dst = Op::dst_r(res_reg, mask);
+            let sa = Op::src_r(a.regs[i], [0, 1, 2, 3]);
+            let sb = Op::src_r(b.regs[i], [0, 1, 2, 3]);
+            match (bin_op, scalar) {
+                (BinaryOp::Add, ScalarTy::Float) => {
+                    self.sm5.emit_body(OP_ADD, false, false, &[dst, sa, sb])
+                }
+                (BinaryOp::Add, _) => self.sm5.emit_body(OP_IADD, false, false, &[dst, sa, sb]),
+                (BinaryOp::Sub, ScalarTy::Float) => {
+                    self.sm5
+                        .emit_body(OP_ADD, false, false, &[dst, sa, sb.with_neg()]);
+                }
+                (BinaryOp::Sub, _) => {
+                    let nb = self.alloc_temp();
+                    self.sm5
+                        .emit_body(OP_INEG, false, false, &[Op::dst_r(nb, mask), sb]);
+                    self.sm5.emit_body(
+                        OP_IADD,
+                        false,
+                        false,
+                        &[dst, sa, Op::src_r(nb, [0, 1, 2, 3])],
+                    );
+                    self.free_regs(&[nb]);
+                }
+                (BinaryOp::Mul, ScalarTy::Float) => {
+                    self.sm5.emit_body(OP_MUL, false, false, &[dst, sa, sb])
+                }
+                (BinaryOp::Mul, ScalarTy::Int) => {
+                    self.sm5
+                        .emit_body(OP_IMUL, false, false, &[Op::null(), dst, sa, sb]);
+                }
+                (BinaryOp::Mul, _) => {
+                    self.sm5
+                        .emit_body(OP_UMUL, false, false, &[Op::null(), dst, sa, sb]);
+                }
+                (BinaryOp::Div, ScalarTy::Float) => {
+                    self.sm5.emit_body(OP_DIV, false, false, &[dst, sa, sb])
+                }
+                (BinaryOp::Div, ScalarTy::Uint) => {
+                    self.sm5
+                        .emit_body(OP_UDIV, false, false, &[dst, Op::null(), sa, sb]);
+                }
+                (BinaryOp::Rem, ScalarTy::Uint) => {
+                    self.sm5
+                        .emit_body(OP_UDIV, false, false, &[Op::null(), dst, sa, sb]);
+                }
+                (BinaryOp::BitAnd, _) => self.sm5.emit_body(OP_AND, false, false, &[dst, sa, sb]),
+                (BinaryOp::BitOr, _) => self.sm5.emit_body(OP_OR, false, false, &[dst, sa, sb]),
+                (BinaryOp::BitXor, _) => self.sm5.emit_body(OP_XOR, false, false, &[dst, sa, sb]),
+                (BinaryOp::Shl, _) => self.sm5.emit_body(OP_ISHL, false, false, &[dst, sa, sb]),
+                (BinaryOp::Shr, ScalarTy::Int) => {
+                    self.sm5.emit_body(OP_ISHR, false, false, &[dst, sa, sb])
+                }
+                (BinaryOp::Shr, _) => self.sm5.emit_body(OP_USHR, false, false, &[dst, sa, sb]),
+                _ => {
+                    self.emit_signed_idiv_irem(
+                        bin_op == BinaryOp::Div,
+                        mask,
+                        res_reg,
+                        a.regs[i],
+                        b.regs[i],
+                    );
+                }
+            }
+        }
+        self.free_val(&a);
+        self.free_val(&b);
+        let new_val = Val {
+            ty: unified,
+            regs: res_regs,
+        };
+        self.write_lvalue(lv, &new_val, span)?;
+        Ok(new_val)
+    }
+
+    pub fn compile_entry(
+        tu: TranslationUnit,
+        source_name: &'a str,
+        entry_point: &str,
+        target: ShaderTarget,
+    ) -> Result<Vec<u8>, HlslCompileError> {
+        let mut l = Self::build_from_tu(tu, source_name, target)?;
+        let entry = l.functions.get(entry_point).cloned().ok_or_else(|| {
+            HlslCompileError::new(
+                source_name,
+                1,
+                1,
+                "X3501",
+                format!("entrypoint `{entry_point}` not found"),
+            )
+        })?;
+        l.collect_reachability(&entry);
+        l.emit_resource_decls();
+
+        let mut isgn_elems: Vec<SigField> = Vec::new();
+        let mut osgn_elems: Vec<SigField> = Vec::new();
+
+        match target.stage_code() {
+            5 => {
+                // Compute
+                let mut wg = [1u32, 1, 1];
+                if let Some(attr) = entry.attrs.iter().find(|a| a.name == "numthreads") {
+                    wg[0] = attr.args.first().copied().unwrap_or(1).max(1) as u32;
+                    wg[1] = attr.args.get(1).copied().unwrap_or(1).max(1) as u32;
+                    wg[2] = attr.args.get(2).copied().unwrap_or(1).max(1) as u32;
+                }
+                l.sm5
+                    .emit_decl_words(u32::from(OP_DCL_THREAD_GROUP), &[], &[wg[0], wg[1], wg[2]]);
+                for p in &entry.params {
+                    let Some(sem) = &p.semantic else {
+                        return Err(l.err(p.span, "X3502", "compute parameter missing semantic"));
+                    };
+                    let upper = sem.name.to_ascii_uppercase();
+                    let (sys_reg, mask) = match upper.as_str() {
+                        "SV_DISPATCHTHREADID" => (Reg::ThreadId, 0x7),
+                        "SV_GROUPTHREADID" => (Reg::ThreadIdInGroup, 0x7),
+                        "SV_GROUPID" => (Reg::ThreadGroupId, 0x7),
+                        "SV_GROUPINDEX" => (Reg::ThreadIdInGroupFlattened, 0x1),
+                        _ => {
+                            return Err(l.err(
+                                p.span,
+                                "X3502",
+                                format!("unsupported compute semantic `{}`", sem.name),
+                            ));
+                        }
+                    };
+                    let dcl_op = Op::sys_compute(sys_reg, [0, 1, 2, 3]);
+                    let mut op_copy = dcl_op;
+                    if !matches!(sys_reg, Reg::ThreadIdInGroupFlattened) {
+                        op_copy.sel_mode = 0;
+                        op_copy.mask = mask;
+                    }
+                    l.sm5
+                        .emit_decl_words(u32::from(OP_DCL_INPUT), &[op_copy], &[]);
+                    let r = l.alloc_temp();
+                    l.sm5.emit_body(
+                        OP_MOV,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(r, ty_mask(&p.ty)),
+                            Op::sys_compute(sys_reg, [0, 1, 2, 3]),
+                        ],
+                    );
+                    l.insert_var(
+                        p.name.clone(),
+                        Val {
+                            ty: p.ty.clone(),
+                            regs: vec![r],
+                        },
+                    );
+                }
+            }
+            prog_stage => {
+                let is_vs = prog_stage == 1;
+                let mut in_reg = 0u32;
+                let mut param_sigs = Vec::new();
+                for p in &entry.params {
+                    let mut fields = Vec::new();
+                    l.flatten_sig_type(
+                        &p.ty,
+                        p.semantic.as_ref(),
+                        p.interp,
+                        Vec::new(),
+                        is_vs,
+                        &mut in_reg,
+                        &mut fields,
+                        p.span,
+                    )?;
+                    param_sigs.push((p, fields.clone()));
+                    isgn_elems.extend(fields);
+                }
+                let mut out_reg = 0u32;
+                l.flatten_sig_type(
+                    &entry.ret_ty,
+                    entry.ret_semantic.as_ref(),
+                    InterpMode::Linear,
+                    Vec::new(),
+                    false,
+                    &mut out_reg,
+                    &mut osgn_elems,
+                    entry.span,
+                )?;
+                l.entry_outputs = osgn_elems.clone();
+
+                // Emit input declarations and copy into local parameter registers
+                for f in &isgn_elems {
+                    if is_vs {
+                        if f.sysval == 6 || f.sysval == 8 {
+                            l.sm5.emit_decl_words(
+                                u32::from(OP_DCL_INPUT_SGV),
+                                &[Op::dcl_v(f.reg, f.mask)],
+                                &[f.sysval],
+                            );
+                        } else {
+                            l.sm5.emit_decl_words(
+                                u32::from(OP_DCL_INPUT),
+                                &[Op::dcl_v(f.reg, f.mask)],
+                                &[],
+                            );
+                        }
+                    } else {
+                        let interp = if f.interp == InterpMode::NoInterpolation || f.comp_type != 3
+                        {
+                            1u32 << 11
+                        } else {
+                            2u32 << 11
+                        };
+                        if f.sysval == 1 {
+                            l.sm5.emit_decl_words(
+                                u32::from(OP_DCL_INPUT_PS_SIV) | interp,
+                                &[Op::dcl_v(f.reg, f.mask)],
+                                &[1],
+                            );
+                        } else {
+                            l.sm5.emit_decl_words(
+                                u32::from(OP_DCL_INPUT_PS) | interp,
+                                &[Op::dcl_v(f.reg, f.mask)],
+                                &[],
+                            );
+                        }
+                    }
+                }
+                for f in &osgn_elems {
+                    if f.sysval == 17 {
+                        l.sm5
+                            .emit_decl_words(u32::from(OP_DCL_OUTPUT), &[Op::dst_o_depth()], &[]);
+                    } else if f.sysval == 1 {
+                        l.sm5.emit_decl_words(
+                            u32::from(OP_DCL_OUTPUT_SIV),
+                            &[Op::dst_o(f.reg, f.mask)],
+                            &[1],
+                        );
+                    } else {
+                        l.sm5.emit_decl_words(
+                            u32::from(OP_DCL_OUTPUT),
+                            &[Op::dst_o(f.reg, f.mask)],
+                            &[],
+                        );
+                    }
+                }
+
+                for (p, fields) in param_sigs {
+                    let regs: Vec<u32> = fields
+                        .iter()
+                        .map(|f| {
+                            let r = l.alloc_temp();
+                            l.sm5.emit_body(
+                                OP_MOV,
+                                false,
+                                false,
+                                &[Op::dst_r(r, f.mask), Op::src_v(f.reg, [0, 1, 2, 3])],
+                            );
+                            r
+                        })
+                        .collect();
+                    l.insert_var(
+                        p.name.clone(),
+                        Val {
+                            ty: p.ty.clone(),
+                            regs,
+                        },
+                    );
+                }
+            }
+        }
+
+        l.lower_stmt_list(&entry.body)?;
+        // Always ensure a terminating `ret` instruction (e.g. void fallthrough or if/else returns)
+        let ret_tok = u32::from(OP_RET) | (1 << 24);
+        if entry.ret_ty.is_void() || l.sm5.body.last().copied() != Some(ret_tok) {
+            l.sm5.emit_body(OP_RET, false, false, &[]);
+        }
+
+        let num_temps = l.next_temp;
+        let prog_type = target.stage_code();
+        let shex = l.sm5.finish_shex(prog_type, num_temps);
+
+        // Build RDEF chunk
+        let mut rdef_cbs = Vec::new();
+        for &cb_idx in &l.used_cbs {
+            let cb = &l.cbuffers[cb_idx];
+            rdef_cbs.push(DxbcConstantBufferDesc {
+                name: cb.name.clone(),
+                buffer_type: 0,
+                variables: cb.fields.len() as u32,
+                size_bytes: cb.vec4_count * 16,
+                flags: 0,
+            });
+        }
+        let mut rdef_rbs = Vec::new();
+        for &cb_idx in &l.used_cbs {
+            let cb = &l.cbuffers[cb_idx];
+            rdef_rbs.push(DxbcResourceBindingDesc {
+                name: cb.name.clone(),
+                shader_input_type: 0,
+                return_type: 0,
+                dimension: 0,
+                num_samples: 0,
+                bind_point: cb.slot,
+                bind_count: 1,
+                flags: 0,
+            });
+        }
+        for rname in &l.used_resources {
+            let res = &l.resources[rname];
+            let (sit, ret, dim) = match &res.ty {
+                Ty::Texture2D(_) => (2, 5, 4),
+                Ty::SamplerState { .. } => (3, 0, 0),
+                Ty::StructuredBuffer(_) | Ty::ByteAddressBuffer { rw: false } => (5, 0, 9),
+                Ty::RwStructuredBuffer(_) | Ty::ByteAddressBuffer { rw: true } => (6, 0, 9),
+                _ => (2, 5, 4),
+            };
+            rdef_rbs.push(DxbcResourceBindingDesc {
+                name: res.name.clone(),
+                shader_input_type: sit,
+                return_type: ret,
+                dimension: dim,
+                num_samples: 0,
+                bind_point: res.slot,
+                bind_count: 1,
+                flags: 0,
+            });
+        }
+        let rdef = encode_dxbc_rdef_chunk(&rdef_cbs, &rdef_rbs, prog_type, "AnotherLayer HLSL 5.0");
+
+        let isgn_tuples: Vec<(&str, u32, u32, u32, u32, u8)> = isgn_elems
+            .iter()
+            .map(|f| {
+                let (_, canon_sv) = sysval_from_semantic(&f.semantic, prog_type == 1);
+                let name = if !canon_sv.is_empty() {
+                    canon_sv
+                } else {
+                    f.semantic.name.as_str()
+                };
+                (name, f.semantic.index, f.sysval, f.comp_type, f.reg, f.mask)
+            })
+            .collect();
+        let osgn_tuples: Vec<(&str, u32, u32, u32, u32, u8)> = osgn_elems
+            .iter()
+            .map(|f| {
+                let (_, canon_sv) = sysval_from_semantic(&f.semantic, false);
+                let name = if !canon_sv.is_empty() {
+                    canon_sv
+                } else {
+                    f.semantic.name.as_str()
+                };
+                (name, f.semantic.index, f.sysval, f.comp_type, f.reg, f.mask)
+            })
+            .collect();
+
+        let isgn = encode_dxbc_signature_chunk(&isgn_tuples);
+        let osgn = encode_dxbc_signature_chunk(&osgn_tuples);
+
+        if prog_type == 5 {
+            Ok(build_dxbc_container(&[(b"RDEF", &rdef), (b"SHEX", &shex)]))
+        } else {
+            Ok(build_dxbc_container(&[
+                (b"RDEF", &rdef),
+                (b"ISGN", &isgn),
+                (b"OSGN", &osgn),
+                (b"SHEX", &shex),
+            ]))
+        }
+    }
+}
+
+impl Op {
+    pub const fn with_swizzle_raw_0(mut self) -> Self {
+        self.swizzle = [0, 0, 0, 0];
+        self.sel_mode = 1;
+        self
+    }
+}
+
+fn compute_byte_size(ty: &Ty, layouts: &BTreeMap<String, StructLayout>) -> u32 {
+    match ty {
+        Ty::Scalar(ScalarTy::Void) => 0,
+        Ty::Scalar(_) => 4,
+        Ty::Vec(_, n) => u32::from(*n) * 4,
+        Ty::Mat { rows, cols, .. } => u32::from(*rows) * u32::from(*cols) * 4,
+        Ty::Struct(s) => layouts.get(s).map_or(4, |l| l.stride_bytes),
+        Ty::Array(elem, len) => compute_byte_size(elem, layouts) * (*len as u32),
+        _ => 4,
+    }
+}
+
+fn pack_cbuffer_ty(
+    ty: &Ty,
+    layouts: &BTreeMap<String, StructLayout>,
+    mut v: u32,
+    mut c: u8,
+) -> (u32, u8, u32, u8) {
+    match ty {
+        Ty::Scalar(_) => {
+            if c > 3 {
+                v += 1;
+                c = 0;
+            }
+            (v, c, v, c + 1)
+        }
+        Ty::Vec(_, n) => {
+            if c + n > 4 {
+                v += 1;
+                c = 0;
+            }
+            (v, c, v, c + *n)
+        }
+        Ty::Mat {
+            rows,
+            cols,
+            row_major,
+            ..
+        } => {
+            if c > 0 {
+                v += 1;
+            }
+            let slots = if *row_major {
+                u32::from(*rows)
+            } else {
+                u32::from(*cols)
+            };
+            (v, 0, v + slots, 0)
+        }
+        Ty::Array(elem, len) => {
+            if c > 0 {
+                v += 1;
+            }
+            let start_v = v;
+            let mut cur_v = v;
+            for _ in 0..*len {
+                let (_, _, nv, nc) = pack_cbuffer_ty(elem, layouts, cur_v, 0);
+                cur_v = if nc > 0 { nv + 1 } else { nv };
+            }
+            (start_v, 0, cur_v, 0)
+        }
+        Ty::Struct(s) => {
+            if c > 0 {
+                v += 1;
+            }
+            let sz_vecs = layouts.get(s).map_or(1, |l| l.stride_bytes.div_ceil(16));
+            (v, 0, v + sz_vecs, 0)
+        }
+        _ => (v, c, v + 1, 0),
+    }
+}
+
+fn stmt_contains_return(s: &Stmt) -> bool {
+    match s {
+        Stmt::Return(_, _) => true,
+        Stmt::Block(v) => v.iter().any(stmt_contains_return),
+        Stmt::If {
+            then_br, else_br, ..
+        } => stmt_contains_return(then_br) || else_br.as_deref().is_some_and(stmt_contains_return),
+        Stmt::For { body, .. } | Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => {
+            stmt_contains_return(body)
+        }
+        Stmt::Switch { cases, .. } => cases
+            .iter()
+            .any(|(_, v)| v.iter().any(stmt_contains_return)),
+        _ => false,
+    }
+}
+
+fn has_early_return_in_fn(body: &[Stmt]) -> bool {
+    for (i, s) in body.iter().enumerate() {
+        let is_last = i + 1 == body.len();
+        match s {
+            Stmt::Return(_, _) if !is_last => return true,
+            Stmt::Return(_, _) => {}
+            other if stmt_contains_return(other) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn expr_has_call_or_mem(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Call(_, _) | ExprKind::MethodCall(_, _, _) | ExprKind::Index(_, _) => true,
+        ExprKind::Cast(_, x) | ExprKind::Unary(_, x) | ExprKind::Member(x, _) => {
+            expr_has_call_or_mem(x)
+        }
+        ExprKind::Construct(_, args) | ExprKind::InitList(args) => {
+            args.iter().any(expr_has_call_or_mem)
+        }
+        ExprKind::Binary(_, a, b) | ExprKind::Assign(_, a, b) => {
+            expr_has_call_or_mem(a) || expr_has_call_or_mem(b)
+        }
+        ExprKind::Ternary(a, b, c) => {
+            expr_has_call_or_mem(a) || expr_has_call_or_mem(b) || expr_has_call_or_mem(c)
+        }
+        _ => false,
+    }
+}
+
+fn collect_expr_idents(e: &Expr, out: &mut BTreeSet<String>) {
+    match &e.kind {
+        ExprKind::Ident(s) => {
+            out.insert(s.clone());
+        }
+        ExprKind::Call(name, args) => {
+            out.insert(name.clone());
+            for a in args {
+                collect_expr_idents(a, out);
+            }
+        }
+        ExprKind::MethodCall(obj, _, args) => {
+            collect_expr_idents(obj, out);
+            for a in args {
+                collect_expr_idents(a, out);
+            }
+        }
+        ExprKind::Member(b, _) | ExprKind::Cast(_, b) | ExprKind::Unary(_, b) => {
+            collect_expr_idents(b, out)
+        }
+        ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) | ExprKind::Assign(_, a, b) => {
+            collect_expr_idents(a, out);
+            collect_expr_idents(b, out);
+        }
+        ExprKind::Ternary(a, b, c) => {
+            collect_expr_idents(a, out);
+            collect_expr_idents(b, out);
+            collect_expr_idents(c, out);
+        }
+        ExprKind::Construct(_, args) | ExprKind::InitList(args) => {
+            for a in args {
+                collect_expr_idents(a, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_stmt_idents(s: &Stmt, out: &mut BTreeSet<String>) {
+    match s {
+        Stmt::Block(v) => v.iter().for_each(|x| collect_stmt_idents(x, out)),
+        Stmt::VarDecl { items, .. } => {
+            for it in items {
+                if let Some(init) = &it.init {
+                    collect_expr_idents(init, out);
+                }
+            }
+        }
+        Stmt::Expr(e) | Stmt::Return(Some(e), _) => collect_expr_idents(e, out),
+        Stmt::If {
+            cond,
+            then_br,
+            else_br,
+            ..
+        } => {
+            collect_expr_idents(cond, out);
+            collect_stmt_idents(then_br, out);
+            if let Some(eb) = else_br {
+                collect_stmt_idents(eb, out);
+            }
+        }
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+            ..
+        } => {
+            match init {
+                ForInit::VarDecl { items, .. } => {
+                    for it in items {
+                        if let Some(i) = &it.init {
+                            collect_expr_idents(i, out);
+                        }
+                    }
+                }
+                ForInit::Expr(e) => collect_expr_idents(e, out),
+                ForInit::Empty => {}
+            }
+            if let Some(c) = cond {
+                collect_expr_idents(c, out);
+            }
+            if let Some(st) = step {
+                collect_expr_idents(st, out);
+            }
+            collect_stmt_idents(body, out);
+        }
+        Stmt::While { cond, body, .. } | Stmt::DoWhile { body, cond, .. } => {
+            collect_expr_idents(cond, out);
+            collect_stmt_idents(body, out);
+        }
+        Stmt::Switch { expr, cases, .. } => {
+            collect_expr_idents(expr, out);
+            for (_, v) in cases {
+                v.iter().for_each(|x| collect_stmt_idents(x, out));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn try_unroll_for(
+    init: &ForInit,
+    cond: Option<&Expr>,
+    step: Option<&Expr>,
+    body: &Stmt,
+) -> Option<Vec<Stmt>> {
+    let (var_name, start_val) = match init {
+        ForInit::VarDecl { items, .. } if items.len() == 1 => {
+            let init_v = eval_const_i64(items[0].init.as_ref()?)?;
+            (items[0].name.clone(), init_v)
+        }
+        _ => return None,
+    };
+    let cond = cond?;
+    let step = step?;
+    let step_delta: i64 = match &step.kind {
+        ExprKind::Unary(UnaryOp::PostInc | UnaryOp::PreInc, inner) => match &inner.kind {
+            ExprKind::Ident(n) if n == &var_name => 1,
+            _ => return None,
+        },
+        ExprKind::Unary(UnaryOp::PostDec | UnaryOp::PreDec, inner) => match &inner.kind {
+            ExprKind::Ident(n) if n == &var_name => -1,
+            _ => return None,
+        },
+        ExprKind::Assign(AssignOp::Add, lhs, rhs) => match &lhs.kind {
+            ExprKind::Ident(n) if n == &var_name => eval_const_i64(rhs)?,
+            _ => return None,
+        },
+        ExprKind::Assign(AssignOp::Sub, lhs, rhs) => match &lhs.kind {
+            ExprKind::Ident(n) if n == &var_name => -eval_const_i64(rhs)?,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if step_delta == 0 {
+        return None;
+    }
+    let (cmp_op, end_val) = match &cond.kind {
+        ExprKind::Binary(op, l, r) => match &l.kind {
+            ExprKind::Ident(n) if n == &var_name => (*op, eval_const_i64(r)?),
+            _ => return None,
+        },
+        _ => return None,
+    };
+
+    let mut out = Vec::new();
+    let mut cur = start_val;
+    let mut iters = 0usize;
+    loop {
+        let keep = match cmp_op {
+            BinaryOp::Lt => cur < end_val,
+            BinaryOp::Le => cur <= end_val,
+            BinaryOp::Gt => cur > end_val,
+            BinaryOp::Ge => cur >= end_val,
+            BinaryOp::Ne => cur != end_val,
+            _ => return None,
+        };
+        if !keep {
+            break;
+        }
+        if iters >= 128 {
+            return None;
+        }
+        out.push(subst_ident_stmt(body, &var_name, cur));
+        cur = cur.checked_add(step_delta)?;
+        iters += 1;
+    }
+    Some(out)
+}
+
+fn subst_ident_expr(e: &Expr, name: &str, val: i64) -> Expr {
+    let kind = match &e.kind {
+        ExprKind::Ident(s) if s == name => ExprKind::IntLit(val),
+        ExprKind::Cast(t, x) => ExprKind::Cast(t.clone(), Box::new(subst_ident_expr(x, name, val))),
+        ExprKind::Construct(t, args) => ExprKind::Construct(
+            t.clone(),
+            args.iter()
+                .map(|a| subst_ident_expr(a, name, val))
+                .collect(),
+        ),
+        ExprKind::InitList(args) => ExprKind::InitList(
+            args.iter()
+                .map(|a| subst_ident_expr(a, name, val))
+                .collect(),
+        ),
+        ExprKind::Call(c, args) => ExprKind::Call(
+            c.clone(),
+            args.iter()
+                .map(|a| subst_ident_expr(a, name, val))
+                .collect(),
+        ),
+        ExprKind::MethodCall(obj, m, args) => ExprKind::MethodCall(
+            Box::new(subst_ident_expr(obj, name, val)),
+            m.clone(),
+            args.iter()
+                .map(|a| subst_ident_expr(a, name, val))
+                .collect(),
+        ),
+        ExprKind::Member(b, m) => {
+            ExprKind::Member(Box::new(subst_ident_expr(b, name, val)), m.clone())
+        }
+        ExprKind::Index(a, b) => ExprKind::Index(
+            Box::new(subst_ident_expr(a, name, val)),
+            Box::new(subst_ident_expr(b, name, val)),
+        ),
+        ExprKind::Unary(op, x) => ExprKind::Unary(*op, Box::new(subst_ident_expr(x, name, val))),
+        ExprKind::Binary(op, a, b) => ExprKind::Binary(
+            *op,
+            Box::new(subst_ident_expr(a, name, val)),
+            Box::new(subst_ident_expr(b, name, val)),
+        ),
+        ExprKind::Ternary(a, b, c) => ExprKind::Ternary(
+            Box::new(subst_ident_expr(a, name, val)),
+            Box::new(subst_ident_expr(b, name, val)),
+            Box::new(subst_ident_expr(c, name, val)),
+        ),
+        ExprKind::Assign(op, a, b) => ExprKind::Assign(
+            *op,
+            Box::new(subst_ident_expr(a, name, val)),
+            Box::new(subst_ident_expr(b, name, val)),
+        ),
+        other => other.clone(),
+    };
+    Expr::new(kind, e.span)
+}
+
+fn subst_ident_stmt(s: &Stmt, name: &str, val: i64) -> Stmt {
+    match s {
+        Stmt::Block(v) => Stmt::Block(v.iter().map(|x| subst_ident_stmt(x, name, val)).collect()),
+        Stmt::VarDecl { ty, items } => Stmt::VarDecl {
+            ty: ty.clone(),
+            items: items
+                .iter()
+                .map(|it| VarInitItem {
+                    name: it.name.clone(),
+                    array_len: it.array_len,
+                    init: it.init.as_ref().map(|e| subst_ident_expr(e, name, val)),
+                    span: it.span,
+                })
+                .collect(),
+        },
+        Stmt::Expr(e) => Stmt::Expr(subst_ident_expr(e, name, val)),
+        Stmt::If {
+            cond,
+            then_br,
+            else_br,
+            span,
+        } => Stmt::If {
+            cond: subst_ident_expr(cond, name, val),
+            then_br: Box::new(subst_ident_stmt(then_br, name, val)),
+            else_br: else_br
+                .as_deref()
+                .map(|eb| Box::new(subst_ident_stmt(eb, name, val))),
+            span: *span,
+        },
+        Stmt::For {
+            unroll,
+            init,
+            cond,
+            step,
+            body,
+            span,
+        } => Stmt::For {
+            unroll: *unroll,
+            init: match init {
+                ForInit::Empty => ForInit::Empty,
+                ForInit::Expr(e) => ForInit::Expr(subst_ident_expr(e, name, val)),
+                ForInit::VarDecl { ty, items } => ForInit::VarDecl {
+                    ty: ty.clone(),
+                    items: items
+                        .iter()
+                        .map(|it| VarInitItem {
+                            name: it.name.clone(),
+                            array_len: it.array_len,
+                            init: it.init.as_ref().map(|e| subst_ident_expr(e, name, val)),
+                            span: it.span,
+                        })
+                        .collect(),
+                },
+            },
+            cond: cond.as_ref().map(|c| subst_ident_expr(c, name, val)),
+            step: step.as_ref().map(|st| subst_ident_expr(st, name, val)),
+            body: Box::new(subst_ident_stmt(body, name, val)),
+            span: *span,
+        },
+        Stmt::While {
+            unroll,
+            cond,
+            body,
+            span,
+        } => Stmt::While {
+            unroll: *unroll,
+            cond: subst_ident_expr(cond, name, val),
+            body: Box::new(subst_ident_stmt(body, name, val)),
+            span: *span,
+        },
+        Stmt::DoWhile { body, cond, span } => Stmt::DoWhile {
+            body: Box::new(subst_ident_stmt(body, name, val)),
+            cond: subst_ident_expr(cond, name, val),
+            span: *span,
+        },
+        Stmt::Switch { expr, cases, span } => Stmt::Switch {
+            expr: subst_ident_expr(expr, name, val),
+            cases: cases
+                .iter()
+                .map(|(k, stmts)| {
+                    (
+                        *k,
+                        stmts
+                            .iter()
+                            .map(|st| subst_ident_stmt(st, name, val))
+                            .collect(),
+                    )
+                })
+                .collect(),
+            span: *span,
+        },
+        Stmt::Return(e, sp) => {
+            Stmt::Return(e.as_ref().map(|x| subst_ident_expr(x, name, val)), *sp)
+        }
+        other => other.clone(),
+    }
+}

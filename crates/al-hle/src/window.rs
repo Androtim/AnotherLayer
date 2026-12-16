@@ -314,9 +314,24 @@ impl WindowRuntime {
             });
             let resize_dim = if n_cmd_show == SW_MINIMIZE || n_cmd_show == SW_SHOWMINIMIZED {
                 win.pending_resizes.push_back((0, 0));
+                win.messages.push_back(WindowMessage {
+                    hwnd,
+                    message: WM_SIZE,
+                    wparam: SIZE_MINIMIZED,
+                    lparam: 0,
+                    time_ms: now_ms,
+                });
                 Some((0, 0))
             } else if n_cmd_show == SW_RESTORE && win.width > 0 && win.height > 0 {
                 win.pending_resizes.push_back((win.width, win.height));
+                win.messages.push_back(WindowMessage {
+                    hwnd,
+                    message: WM_SIZE,
+                    wparam: SIZE_RESTORED,
+                    lparam: ((u64::from(win.height) & 0xFFFF) << 16)
+                        | (u64::from(win.width) & 0xFFFF),
+                    time_ms: now_ms,
+                });
                 Some((win.width, win.height))
             } else {
                 None

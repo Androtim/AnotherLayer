@@ -34,6 +34,8 @@ const SM5_OP_ADD: u16 = 0x00;
 const SM5_OP_AND: u16 = 0x01;
 const SM5_OP_BREAK: u16 = 0x02;
 const SM5_OP_BREAKC: u16 = 0x03;
+const SM5_OP_CONTINUE: u16 = 0x0B;
+const SM5_OP_CONTINUEC: u16 = 0x0C;
 const SM5_OP_DISCARD: u16 = 0x0D;
 const SM5_OP_DIV: u16 = 0x0E;
 const SM5_OP_DP2: u16 = 0x0F;
@@ -337,6 +339,8 @@ pub enum Sm5Opcode {
     DclThreadGroup,
     Break,
     Breakc,
+    Continue,
+    Continuec,
     Discard,
     Else,
     Endif,
@@ -877,6 +881,8 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_AND => Sm5Opcode::And,
         SM5_OP_BREAK => Sm5Opcode::Break,
         SM5_OP_BREAKC => Sm5Opcode::Breakc,
+        SM5_OP_CONTINUE => Sm5Opcode::Continue,
+        SM5_OP_CONTINUEC => Sm5Opcode::Continuec,
         SM5_OP_DISCARD => Sm5Opcode::Discard,
         SM5_OP_DIV => Sm5Opcode::Div,
         SM5_OP_DP2 => Sm5Opcode::Dp2,
@@ -1197,6 +1203,7 @@ pub fn parse_sm5_program(payload: &[u8]) -> Result<Sm5Program, AlError> {
             Sm5Opcode::DclGlobalFlags
             | Sm5Opcode::Ret
             | Sm5Opcode::Break
+            | Sm5Opcode::Continue
             | Sm5Opcode::Else
             | Sm5Opcode::Endif
             | Sm5Opcode::Endloop
@@ -1512,6 +1519,67 @@ pub fn encode_dxbc_signature_chunk(elements: &[(&str, u32, u32, u32, u32, u8)]) 
         out.push(mask);
         out.push(mask);
         out.extend_from_slice(&0u16.to_le_bytes());
+    }
+    out.extend_from_slice(&strings);
+    out
+}
+
+/// Encodes a standard `RDEF` chunk payload containing constant buffers, resource bindings, and creator string.
+#[must_use]
+pub fn encode_dxbc_rdef_chunk(
+    cbs: &[DxbcConstantBufferDesc],
+    rbs: &[DxbcResourceBindingDesc],
+    program_type: u16,
+    creator: &str,
+) -> Vec<u8> {
+    let header_len = 28usize;
+    let cb_offset = if cbs.is_empty() { 0 } else { header_len };
+    let rb_start = header_len + cbs.len() * 24;
+    let rb_offset = if rbs.is_empty() { 0 } else { rb_start };
+    let str_base = rb_start + rbs.len() * 32;
+
+    let mut strings = Vec::new();
+    let mut push_str = |s: &str| -> u32 {
+        let off = (str_base + strings.len()) as u32;
+        strings.extend_from_slice(s.as_bytes());
+        strings.push(0);
+        off
+    };
+
+    let cb_name_offs: Vec<u32> = cbs.iter().map(|c| push_str(&c.name)).collect();
+    let rb_name_offs: Vec<u32> = rbs.iter().map(|r| push_str(&r.name)).collect();
+    let creator_off = push_str(creator);
+    while (str_base + strings.len()) % 4 != 0 {
+        strings.push(0);
+    }
+
+    let mut out = Vec::with_capacity(str_base + strings.len());
+    out.extend_from_slice(&(cbs.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(cb_offset as u32).to_le_bytes());
+    out.extend_from_slice(&(rbs.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(rb_offset as u32).to_le_bytes());
+    let target_ver = (u32::from(program_type) << 16) | 0x0500;
+    out.extend_from_slice(&target_ver.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&creator_off.to_le_bytes());
+
+    for (i, cb) in cbs.iter().enumerate() {
+        out.extend_from_slice(&cb_name_offs[i].to_le_bytes());
+        out.extend_from_slice(&cb.buffer_type.to_le_bytes());
+        out.extend_from_slice(&cb.variables.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&cb.size_bytes.to_le_bytes());
+        out.extend_from_slice(&cb.flags.to_le_bytes());
+    }
+    for (i, rb) in rbs.iter().enumerate() {
+        out.extend_from_slice(&rb_name_offs[i].to_le_bytes());
+        out.extend_from_slice(&rb.shader_input_type.to_le_bytes());
+        out.extend_from_slice(&rb.return_type.to_le_bytes());
+        out.extend_from_slice(&rb.dimension.to_le_bytes());
+        out.extend_from_slice(&rb.num_samples.to_le_bytes());
+        out.extend_from_slice(&rb.bind_point.to_le_bytes());
+        out.extend_from_slice(&rb.bind_count.to_le_bytes());
+        out.extend_from_slice(&rb.flags.to_le_bytes());
     }
     out.extend_from_slice(&strings);
     out

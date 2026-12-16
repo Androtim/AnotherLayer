@@ -31,13 +31,17 @@ use al_core::{
     RunKind, SubsystemDomain, TelemetryValue,
 };
 use al_hle::{
+    d3dcompiler::{
+        hle_d3d_compile, hle_d3d_compile2, hle_d3d_create_blob, hle_d3d_reflect, D3dShaderMacro,
+    },
     dstorage_get_factory_com, resolve_ordinal_symbol, AsyncIoManager, AudioInputComBridge,
-    CreateWindowDesc, D3D12ComBridge, DStorageComBridge, InputRuntime, IoCompletionPortHandle,
-    LogicalProcessorRelation, SandboxSockAddr, SeekOrigin, SimulatedRhiDevice, SysServicesRuntime,
-    ThreadingRuntime, VfsRouter, WindowRuntime, WinsockSandbox, AF_INET, AF_INET6, ERROR_SUCCESS,
-    FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FLS_OUT_OF_INDEXES, INIT_ONCE_ASYNC,
-    INIT_ONCE_INIT_FAILED, INVALID_SOCKET, SOCKET_ERROR, SW_MINIMIZE, SW_SHOWMINIMIZED,
-    TLS_OUT_OF_INDEXES, WAIT_FAILED, WSAEINVAL,
+    CreateWindowDesc, D3D12ComBridge, DStorageComBridge, GuestComObject, InputRuntime,
+    IoCompletionPortHandle, LogicalProcessorRelation, SandboxSockAddr, SeekOrigin,
+    SimulatedRhiDevice, SysServicesRuntime, ThreadingRuntime, VfsRouter, WindowRuntime,
+    WinsockSandbox, AF_INET, AF_INET6, ERROR_SUCCESS, FILE_ATTRIBUTE_ARCHIVE,
+    FILE_ATTRIBUTE_DIRECTORY, FLS_OUT_OF_INDEXES, INIT_ONCE_ASYNC, INIT_ONCE_INIT_FAILED,
+    INVALID_SOCKET, SOCKET_ERROR, SW_MINIMIZE, SW_RESTORE, SW_SHOWMINIMIZED, TLS_OUT_OF_INDEXES,
+    WAIT_FAILED, WSAEINVAL,
 };
 use al_loader::{
     apply_base_relocations, canonical_module_name, parse_base_relocations, parse_static_tls,
@@ -6321,10 +6325,20 @@ unsafe extern "win64" fn hle_show_window(hwnd: *mut c_void, cmd_show: i32) -> i3
     let Some(env) = LinuxExecEnv::get_env() else {
         return 0;
     };
-    i32::from(
-        env.windows
-            .show_window(hwnd as usize as u64, cmd_show, &env.recorder),
-    )
+    let h = hwnd as usize as u64;
+    let ok = env.windows.show_window(h, cmd_show, &env.recorder);
+    if ok {
+        if cmd_show == SW_MINIMIZE || cmd_show == SW_SHOWMINIMIZED {
+            update_linux_virtual_hwnd_extent(h, 0, 0);
+        } else if cmd_show == SW_RESTORE {
+            if let Some(st) = env.windows.window_state(h) {
+                if st.width > 0 && st.height > 0 {
+                    update_linux_virtual_hwnd_extent(h, st.width, st.height);
+                }
+            }
+        }
+    }
+    i32::from(ok)
 }
 
 unsafe extern "win64" fn hle_update_window(_hwnd: *mut c_void) -> i32 {
@@ -6564,11 +6578,19 @@ unsafe extern "win64" fn hle_get_client_rect(hwnd: *mut c_void, rect: *mut [i32;
         return 0;
     };
     let h = hwnd as usize as u64;
+    let win_state = env.windows.window_state(h);
+    if win_state
+        .as_ref()
+        .is_some_and(|st| st.show_cmd == SW_MINIMIZE || st.show_cmd == SW_SHOWMINIMIZED)
+    {
+        *rect = [0, 0, 0, 0];
+        return 1;
+    }
     if let Some((w, h_px)) = al_rhi::query_external_hwnd_client_extent(h) {
         *rect = [0, 0, w as i32, h_px as i32];
         return 1;
     }
-    if let Some(st) = env.windows.window_state(h) {
+    if let Some(st) = win_state {
         *rect = [0, 0, st.width as i32, st.height as i32];
         return 1;
     }
@@ -7017,6 +7039,102 @@ unsafe extern "win64" fn hle_d3d12_serialize_versioned_root_signature(
         .serialize_versioned_root_signature_from_desc(p_desc)
         .cast::<c_void>();
     0
+}
+
+unsafe extern "win64" fn hle_d3d_compile_abi(
+    p_src_data: *const u8,
+    src_data_size: usize,
+    p_source_name: *const u8,
+    p_defines: *const D3dShaderMacro,
+    p_include: *const c_void,
+    p_entrypoint: *const u8,
+    p_target: *const u8,
+    flags1: u32,
+    flags2: u32,
+    pp_code: *mut *mut c_void,
+    pp_error_msgs: *mut *mut c_void,
+) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return al_hle::d3d12_com::E_FAIL;
+    };
+    hle_d3d_compile(
+        p_src_data,
+        src_data_size,
+        p_source_name,
+        p_defines,
+        p_include,
+        p_entrypoint,
+        p_target,
+        flags1,
+        flags2,
+        pp_code.cast::<*mut GuestComObject>(),
+        pp_error_msgs.cast::<*mut GuestComObject>(),
+        &env.d3d12_com,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "win64" fn hle_d3d_compile2_abi(
+    p_src_data: *const u8,
+    src_data_size: usize,
+    p_source_name: *const u8,
+    p_defines: *const D3dShaderMacro,
+    p_include: *const c_void,
+    p_entrypoint: *const u8,
+    p_target: *const u8,
+    flags1: u32,
+    flags2: u32,
+    secondary_data_flags: u32,
+    p_secondary_data: *const c_void,
+    secondary_data_size: usize,
+    pp_code: *mut *mut c_void,
+    pp_error_msgs: *mut *mut c_void,
+) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return al_hle::d3d12_com::E_FAIL;
+    };
+    hle_d3d_compile2(
+        p_src_data,
+        src_data_size,
+        p_source_name,
+        p_defines,
+        p_include,
+        p_entrypoint,
+        p_target,
+        flags1,
+        flags2,
+        secondary_data_flags,
+        p_secondary_data,
+        secondary_data_size,
+        pp_code.cast::<*mut GuestComObject>(),
+        pp_error_msgs.cast::<*mut GuestComObject>(),
+        &env.d3d12_com,
+    )
+}
+
+unsafe extern "win64" fn hle_d3d_create_blob_abi(size: usize, pp_blob: *mut *mut c_void) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return al_hle::d3d12_com::E_FAIL;
+    };
+    hle_d3d_create_blob(size, pp_blob.cast::<*mut GuestComObject>(), &env.d3d12_com)
+}
+
+unsafe extern "win64" fn hle_d3d_reflect_abi(
+    p_src_data: *const u8,
+    src_data_size: usize,
+    p_interface: *const c_void,
+    pp_reflector: *mut *mut c_void,
+) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return al_hle::d3d12_com::E_FAIL;
+    };
+    hle_d3d_reflect(
+        p_src_data,
+        src_data_size,
+        p_interface,
+        pp_reflector,
+        &env.d3d12_com,
+    )
 }
 
 unsafe extern "win64" fn hle_xaudio2_create(
@@ -9364,6 +9482,18 @@ fn hle_target_addr_for(_env: &LinuxExecEnv, canonical_dll: &str, sym_name: &str)
             "d3d12.dll" | "d3d12_x.dll" | "d3d12_xs.dll",
             "D3D12GetDebugInterface" | "D3D12EnableExperimentalFeatures",
         ) => hle_crt_ret_zero as *const () as usize,
+        ("d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll", "D3DCompile") => {
+            hle_d3d_compile_abi as *const () as usize
+        }
+        ("d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll", "D3DCompile2") => {
+            hle_d3d_compile2_abi as *const () as usize
+        }
+        ("d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll", "D3DCreateBlob") => {
+            hle_d3d_create_blob_abi as *const () as usize
+        }
+        ("d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll", "D3DReflect") => {
+            hle_d3d_reflect_abi as *const () as usize
+        }
         ("xaudio2_9.dll" | "xaudio2_9redist.dll", "XAudio2Create") => {
             hle_xaudio2_create as *const () as usize
         }
@@ -9697,6 +9827,10 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("dxgi.dll", "CreateDXGIFactory2"),
     ("d3d12.dll", "D3D12CreateDevice"),
     ("d3d12_x.dll", "D3D12XboxCreateDevice"),
+    ("d3dcompiler_47.dll", "D3DCompile"),
+    ("d3dcompiler_47.dll", "D3DCompile2"),
+    ("d3dcompiler_47.dll", "D3DCreateBlob"),
+    ("d3dcompiler_47.dll", "D3DReflect"),
     ("dstorage.dll", "DStorageGetFactory"),
     ("xaudio2_9.dll", "XAudio2Create"),
     ("gameinput.dll", "GameInputCreate"),
@@ -10058,6 +10192,9 @@ pub(super) fn run_native_linux64(
         "d3d12_x.dll",
         "d3d12_xs.dll",
         "dxgi.dll",
+        "d3dcompiler_47.dll",
+        "d3dcompiler_46.dll",
+        "d3dcompiler_43.dll",
         "dstorage.dll",
         "dstoragecore.dll",
         "dstorage_x.dll",
