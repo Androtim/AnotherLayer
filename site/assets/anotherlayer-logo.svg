@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <!-- Soft ambient drop shadow for the 3D layer stack (works on light & dark UIs) -->
+    <filter id="stack-shadow" x="-12%" y="-12%" width="124%" height="130%">
+      <feDropShadow dx="0" dy="10" stdDeviation="10" flood-color="#0F172A" flood-opacity="0.22" />
+    </filter>
+    <!-- Subtle inter-layer contact shadow -->
+    <filter id="layer-shadow" x="-10%" y="-10%" width="120%" height="128%">
+      <feDropShadow dx="0" dy="7" stdDeviation="6" flood-color="#0B1324" flood-opacity="0.24" />
+    </filter>
+
+    <!-- Subtle top-face sheen gradients anchored on the exact brand hexes -->
+    <linearGradient id="cobalt-top" x1="60" y1="240" x2="452" y2="436" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B82F6" />
+      <stop offset="45%" stop-color="#2563EB" />
+      <stop offset="100%" stop-color="#2563EB" />
+    </linearGradient>
+    <linearGradient id="cobalt-edge" x1="49.92" y1="336" x2="462.08" y2="336" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB" />
+      <stop offset="49%" stop-color="#1D4ED8" />
+      <stop offset="100%" stop-color="#1E40AF" />
+    </linearGradient>
+
+    <linearGradient id="cyan-top" x1="60" y1="148" x2="452" y2="344" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="45%" stop-color="#0EA5E9" />
+      <stop offset="100%" stop-color="#0EA5E9" />
+    </linearGradient>
+    <linearGradient id="cyan-edge" x1="49.92" y1="244" x2="462.08" y2="244" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0EA5E9" />
+      <stop offset="49%" stop-color="#0284C7" />
+      <stop offset="100%" stop-color="#0369A1" />
+    </linearGradient>
+
+    <linearGradient id="emerald-top" x1="60" y1="56" x2="452" y2="252" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399" />
+      <stop offset="45%" stop-color="#10B981" />
+      <stop offset="100%" stop-color="#10B981" />
+    </linearGradient>
+    <linearGradient id="emerald-edge" x1="49.92" y1="152" x2="462.08" y2="152" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10B981" />
+      <stop offset="49%" stop-color="#059669" />
+      <stop offset="100%" stop-color="#047857" />
+    </linearGradient>
+  </defs>
+
+  <!-- Bottom Layer: Deep Cobalt Blue (#2563EB top / #1D4ED8 extruded slab edge) -->
+  <g filter="url(#stack-shadow)">
+    <path d="M 49.92 335 Q 49.92 343 67.84 351 L 220.16 419 Q 256 435 291.84 419 L 444.16 351 Q 462.08 343 462.08 335 L 462.08 364 Q 462.08 372 444.16 380 L 291.84 448 Q 256 464 220.16 448 L 67.84 380 Q 49.92 372 49.92 364 Z" fill="url(#cobalt-edge)" />
+    <path d="M 220.16 252 Q 256 236 291.84 252 L 444.16 320 Q 480 336 444.16 352 L 291.84 420 Q 256 436 220.16 420 L 67.84 352 Q 32 336 67.84 320 Z" fill="#2563EB" />
+    <path d="M 220.16 252 Q 256 236 291.84 252 L 444.16 320 Q 480 336 444.16 352 L 291.84 420 Q 256 436 220.16 420 L 67.84 352 Q 32 336 67.84 320 Z" fill="url(#cobalt-top)" />
+    <path d="M 220.16 253 Q 256 237 291.84 253 L 444.16 321 Q 478 336 444.16 351 L 291.84 419 Q 256 435 220.16 419 L 67.84 351 Q 34 336 67.84 321 Z" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="2" />
+  </g>
+
+  <!-- Middle Layer: Sky Cyan (#0EA5E9 top / #0284C7 extruded slab edge) -->
+  <g filter="url(#layer-shadow)">
+    <path d="M 49.92 243 Q 49.92 251 67.84 259 L 220.16 327 Q 256 343 291.84 327 L 444.16 259 Q 462.08 251 462.08 243 L 462.08 272 Q 462.08 280 444.16 288 L 291.84 356 Q 256 372 220.16 356 L 67.84 288 Q 49.92 280 49.92 272 Z" fill="url(#cyan-edge)" />
+    <path d="M 220.16 160 Q 256 144 291.84 160 L 444.16 228 Q 480 244 444.16 260 L 291.84 328 Q 256 344 220.16 328 L 67.84 260 Q 32 244 67.84 228 Z" fill="#0EA5E9" />
+    <path d="M 220.16 160 Q 256 144 291.84 160 L 444.16 228 Q 480 244 444.16 260 L 291.84 328 Q 256 344 220.16 328 L 67.84 260 Q 32 244 67.84 228 Z" fill="url(#cyan-top)" />
+    <path d="M 220.16 161 Q 256 145 291.84 161 L 444.16 229 Q 478 244 444.16 259 L 291.84 327 Q 256 343 220.16 327 L 67.84 259 Q 34 244 67.84 229 Z" stroke="#FFFFFF" stroke-opacity="0.28" stroke-width="2" />
+  </g>
+
+  <!-- Top Layer: Emerald Teal (#10B981 top / #059669 extruded slab edge) -->
+  <g filter="url(#layer-shadow)">
+    <path d="M 49.92 151 Q 49.92 159 67.84 167 L 220.16 235 Q 256 251 291.84 235 L 444.16 167 Q 462.08 159 462.08 151 L 462.08 180 Q 462.08 188 444.16 196 L 291.84 264 Q 256 280 220.16 264 L 67.84 196 Q 49.92 188 49.92 180 Z" fill="url(#emerald-edge)" />
+    <path d="M 220.16 68 Q 256 52 291.84 68 L 444.16 136 Q 480 152 444.16 168 L 291.84 236 Q 256 252 220.16 236 L 67.84 168 Q 32 152 67.84 136 Z" fill="#10B981" />
+    <path d="M 220.16 68 Q 256 52 291.84 68 L 444.16 136 Q 480 152 444.16 168 L 291.84 236 Q 256 252 220.16 236 L 67.84 168 Q 32 152 67.84 136 Z" fill="url(#emerald-top)" />
+    <path d="M 220.16 69 Q 256 53 291.84 69 L 444.16 137 Q 478 152 444.16 167 L 291.84 235 Q 256 251 220.16 235 L 67.84 167 Q 34 152 67.84 137 Z" stroke="#FFFFFF" stroke-opacity="0.32" stroke-width="2" />
+  </g>
+</svg>

@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AnotherLayer Progress Tracker</title>
+  <meta name="description" content="Independent Windows &amp; Linux compatibility layer for 64-bit console software, built from scratch." />
+  <meta property="og:title" content="AnotherLayer Progress Tracker" />
+  <meta property="og:description" content="Independent Windows &amp; Linux compatibility layer for 64-bit console software, built from scratch." />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://anotherlayer.dev/progress/" />
+  <link rel="icon" type="image/svg+xml" href="../favicon.svg" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("al-theme");
+        var theme = saved === "dark" ? "dark" : "light";
+        document.documentElement.setAttribute("data-theme", theme);
+      } catch (e) {
+        document.documentElement.setAttribute("data-theme", "light");
+      }
+    })();
+  </script>
+  <link rel="stylesheet" href="./tracker.css?v=3" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a href="#updates" class="brand-lockup">
+        <img src="../anotherlayer-logo.svg" alt="" class="brand-logo" width="38" height="38" />
+        <span class="brand-wordmark">
+          <span class="brand-name" id="brand-name">AnotherLayer</span>
+          <span class="brand-sub" id="brand-sub">Progress Tracker</span>
+        </span>
+      </a>
+
+      <nav class="nav-tabs" aria-label="Primary sections">
+        <a href="#updates" class="nav-tab is-active" data-route="updates">Updates</a>
+        <a href="#roadmap" class="nav-tab" data-route="roadmap">Roadmap</a>
+        <a href="#telemetry" class="nav-tab" data-route="telemetry">Telemetry &amp; Benchmarks</a>
+      </nav>
+
+      <div class="topbar-actions">
+        <a href="../" class="topbar-back" aria-label="Back to AnotherLayer main site">&larr; Main Site</a>
+        <a href="https://fluxer.gg/MMCYhEF7" class="topbar-join" target="_blank" rel="noopener noreferrer" aria-label="Join the AnotherLayer community on Fluxer">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+          </svg>
+          <span>Join us</span>
+        </a>
+        <button type="button" class="theme-toggle" id="theme-toggle" aria-label="Switch color theme" aria-pressed="false">
+          <svg class="icon-moon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+          <svg class="icon-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+          </svg>
+          <span id="theme-toggle-label">Dark</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container main-shell">
+    <div id="load-error" class="info-banner is-error hidden" role="alert"></div>
+
+    <!-- VIEW 1: UPDATES -->
+    <section id="view-updates" class="view-panel" data-view="updates">
+      <section class="card summary-card" aria-labelledby="hero-title">
+        <div class="summary-banner">
+          <div class="summary-top">
+            <div>
+              <div class="eyebrow" id="hero-eyebrow">AnotherLayer &middot; Next beta: AnotherLayer Build 1 &middot; 7 of 10 stages done &middot; Stage 8 active</div>
+              <h1 class="hero-title" id="hero-title">Building AnotherLayer from scratch</h1>
+              <p class="hero-subtitle">An independent Windows &amp; Linux compatibility layer for 64-bit console software, built from scratch with zero copyrighted files (first beta: AnotherLayer Build 1).</p>
+            </div>
+            <div class="hero-actions">
+              <a href="https://fluxer.gg/MMCYhEF7" class="hero-cta hero-cta-primary" target="_blank" rel="noopener noreferrer">Join Community (Fluxer)</a>
+              <a href="https://github.com/Androtim/AnotherLayer" class="hero-cta" target="_blank" rel="noopener noreferrer">Source on GitHub</a>
+              <a href="#roadmap" class="hero-cta">View full roadmap &rarr;</a>
+            </div>
+          </div>
+        </div>
+
+        <div class="summary-body">
+          <div class="progress-rail" id="milestone-progress-rail" aria-label="Overall milestone progress"></div>
+          <p class="summary-sentence" id="hero-week-note">Loading this week’s update…</p>
+        </div>
+      </section>
+
+      <div class="section-heading">
+        <h2 class="section-title">Daily Updates</h2>
+        <p class="section-subtitle">Plain-English notes on what was finished, with full developer details tucked away below if you want to dig deeper.</p>
+      </div>
+
+      <div id="devlog-list" class="updates-list"></div>
+    </section>
+
+    <!-- VIEW 2: ROADMAP -->
+    <section id="view-roadmap" class="view-panel hidden" data-view="roadmap">
+      <div class="section-heading">
+        <h1 class="page-title" id="roadmap-title">Project Roadmap</h1>
+        <p class="section-subtitle">Ten clear steps taking AnotherLayer from a fresh codebase with zero copyrighted files to AnotherLayer Build 1 (with later betas named Build 2, Build 3, and beyond).</p>
+      </div>
+
+      <div class="timeline" id="roadmap-timeline"></div>
+    </section>
+
+    <!-- VIEW 3: TELEMETRY & BENCHMARKS -->
+    <section id="view-telemetry" class="view-panel hidden" data-view="telemetry">
+      <div class="section-heading">
+        <h1 class="page-title">Live Tests &amp; Benchmarks</h1>
+        <p class="section-subtitle">Choose a tested PC below to inspect its real hardware runs, charts, and system health checks; repeatable FPS benchmarks unlock in Stage 9 (M8).</p>
+      </div>
+
+      <div class="info-banner" id="trace-disclaimer">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="10"></circle>
+          <path d="M12 16v-4M12 8h.01"></path>
+        </svg>
+        <span id="trace-disclaimer-text">Verified across Windows NVIDIA RTX 4060 Ti (M0–M7 complete; Stage 9 / M8 active with 1080p/1440p/4K RT OFF/ON matrix, 1440p&rarr;4K EASU+RCAS upscaler, live Vulkan swapchain window, PE64 ASLR boot &amp; Win64 D3D12 COM bridge), Linux Wayland AMD RX 6600 Mesa RADV (@arthurvanl), Nobara Linux 44 NVIDIA RTX 4070 (@Duty188), Windows 11 x64 NVIDIA RTX 5090 32 GB (Community Tester 30-min soak), CachyOS Linux NVIDIA RTX 3060 12 GB (@chemoc 30-min soak), and Windows 11 Pro NVIDIA RTX 3070 8 GB + Ryzen 5 3600 (NERO 30-min soak, 600-frame live window &amp; compat report).</span>
+      </div>
+
+      <article class="card rig-selector-card" id="rig-selector-card">
+        <div class="card-head rig-selector-head">
+          <div>
+            <h2 class="card-title">Tested PCs &amp; Graphics Cards</h2>
+            <p class="card-desc">Click any PC below to switch all charts, test runs, and health metrics on this page.</p>
+          </div>
+          <span class="pill pill-pass" id="selected-rig-badge">Showing: NVIDIA RTX 4060 Ti 8 GB</span>
+        </div>
+        <div class="rig-selector-grid" id="hardware-matrix-list" role="radiogroup" aria-label="Choose a tested PC or target rig"></div>
+      </article>
+
+      <article class="card chart-card" id="telemetry-main-card">
+        <div class="card-head">
+          <div class="chart-head-main">
+            <div class="chart-title-row">
+              <h2 class="card-title" id="telemetry-card-title">Smart Video Memory Manager</h2>
+              <span class="pill pill-blue" id="telemetry-rig-os-pill">Windows · Vulkan 1.4.357</span>
+            </div>
+            <p class="card-desc" id="trace-card-desc">Live 120-second (7,241-frame) RTX 4060 Ti Async Compute + Mip Streamer endurance run — dynamic mip eviction and 2/2 full mip0 recoveries under +1,600 MiB external surges.</p>
+          </div>
+          <div class="trace-picker-bar" id="trace-picker-bar">
+            <div class="trace-toggle" id="trace-quick-buttons" role="group" aria-label="Quick test run selector"></div>
+            <label class="trace-select-wrap" for="trace-run-select">
+              <span class="trace-select-label">All runs</span>
+              <select id="trace-run-select" class="trace-select" aria-label="Select hardware test run"></select>
+            </label>
+          </div>
+        </div>
+
+        <div class="chart-legend" id="trace-chart-legend">
+          <span class="legend-item"><i class="swatch swatch-used"></i>Total Used</span>
+          <span class="legend-item"><i class="swatch swatch-al"></i>Runtime Workload</span>
+          <span class="legend-item"><i class="swatch swatch-ext"></i>Other App</span>
+          <span class="legend-item"><i class="swatch swatch-pressure"></i>Memory Pressure</span>
+          <span class="legend-item"><i class="swatch swatch-clamp"></i><span id="legend-clamp-label">Auto-Limit</span></span>
+        </div>
+
+        <div class="inline-stats" id="trace-inline-stats"></div>
+
+        <div class="chart-frame" id="trace-chart-frame">
+          <svg id="vram-trace-svg" viewBox="0 0 920 420" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Hardware test telemetry chart"></svg>
+        </div>
+
+        <div class="readout-strip" id="trace-readout"></div>
+
+        <div class="upcoming-rig-panel hidden" id="upcoming-rig-panel"></div>
+      </article>
+
+      <article class="card" id="health-check-card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title" id="health-card-title">System Health Check</h2>
+            <p class="card-desc" id="health-card-desc">Snapshot from the selected test run — checking program loading, memory pools, frame timing, and zero lost test logs.</p>
+          </div>
+          <span class="pill pill-pass" id="flight-health-pill">0 lost test logs</span>
+        </div>
+
+        <div class="health-grid" id="health-summary-grid"></div>
+
+        <details class="tech-disclosure raw-counters-disclosure" id="raw-counters-disclosure">
+          <summary>
+            <span>For developers: inspect raw counters</span>
+            <span class="disclosure-meta" id="raw-counters-meta">Detailed metrics &amp; event log</span>
+          </summary>
+          <div class="disclosure-body" id="raw-counters-body"></div>
+        </details>
+      </article>
+
+      <div class="card promise-card">
+        <div class="promise-title">Built from scratch &middot; Zero copyrighted files or modified assets &middot; Open progress log</div>
+        <p class="promise-copy">An independent Windows &amp; Linux compatibility layer for 64-bit console software, checked automatically on Windows and Linux for clean licensing and zero copyrighted files.</p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span id="footer-brand">AnotherLayer Progress Tracker</span>
+      <div class="footer-meta">
+        <span id="footer-tagline">An independent compatibility layer built from scratch</span>
+        <span class="footer-sep" aria-hidden="true">&middot;</span>
+        <a href="https://github.com/Androtim/AnotherLayer" class="footer-legal-link" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <span class="footer-sep" aria-hidden="true">&middot;</span>
+        <a href="https://fluxer.gg/MMCYhEF7" class="footer-legal-link" target="_blank" rel="noopener noreferrer">Community (Fluxer)</a>
+        <span class="footer-sep" aria-hidden="true">&middot;</span>
+        <button type="button" class="footer-legal-link" id="open-legal-modal">Legal, Privacy &amp; Contact</button>
+      </div>
+    </div>
+  </footer>
+
+  <div class="modal-backdrop hidden" id="legal-modal-backdrop" aria-hidden="true">
+    <div class="legal-modal card" id="legal-modal" role="dialog" aria-modal="true" aria-labelledby="legal-modal-title" tabindex="-1">
+      <div class="legal-modal-header">
+        <div>
+          <span class="legal-modal-eyebrow" id="legal-modal-domain">anotherlayer.dev</span>
+          <h2 class="legal-modal-title" id="legal-modal-title">Legal, Privacy &amp; Contact</h2>
+        </div>
+        <button type="button" class="legal-modal-close" id="close-legal-modal" aria-label="Close legal, privacy, and contact notice">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 6L6 18M6 6l12 12"></path>
+          </svg>
+        </button>
+      </div>
+
+      <div class="legal-modal-body">
+        <section class="legal-section">
+          <h3 class="legal-section-title">1. Contact &amp; Rights-Holder Notices</h3>
+          <p>
+            For copyright or DMCA inquiries, private security reports, contributor questions, or license inquiries, please contact the project maintainer directly at
+            <a class="legal-link mono" id="legal-contact-email" href="mailto:contact@anotherlayer.dev">contact@anotherlayer.dev</a>.
+          </p>
+          <p class="legal-note">
+            Good-faith rights-holder or security notices are reviewed promptly before any public disclosure or release.
+          </p>
+        </section>
+
+        <section class="legal-section">
+          <h3 class="legal-section-title">2. EU Privacy Notice (GDPR)</h3>
+          <p>
+            This tracker uses <strong>zero tracking cookies</strong>, <strong>zero analytics</strong>, <strong>zero user accounts</strong>, and collects <strong>zero personal data</strong>. As our hosting provider, Cloudflare processes transient IP headers strictly for network routing and DDoS protection.
+          </p>
+          <p>
+            The only value stored is your optional Light/Dark color theme choice (<code>al-theme</code>), saved locally in your own browser as a strictly necessary interface preference (no cookie banner required).
+          </p>
+          <p>
+            Any contributor listed in <code>CREDITS.md</code> may request a credit update or removal at any time by emailing
+            <a class="legal-link mono" id="legal-contact-email-privacy" href="mailto:contact@anotherlayer.dev">contact@anotherlayer.dev</a>.
+          </p>
+        </section>
+
+        <section class="legal-section">
+          <h3 class="legal-section-title">3. EU / French Legal Notice (<em>Mentions l&eacute;gales</em> &mdash; LCEN Art. 1-1 (formerly Art. 6-III-2))</h3>
+          <p>
+            AnotherLayer (public beta releases starting with AnotherLayer Build 1) is a non-commercial, independent personal and community software project built from scratch for software interoperability (EU Directive 2009/24/EC). It contains zero third-party copyrighted binaries, assets, or shaders, and zero copy-protection or security-check workarounds.
+          </p>
+          <dl class="legal-facts">
+            <div class="legal-fact-row">
+              <dt>Project &amp; Contact</dt>
+              <dd>Independent non-commercial publisher (<span id="legal-brand-label">AnotherLayer</span>) &middot; <a class="legal-link mono" id="legal-contact-email-lcen" href="mailto:contact@anotherlayer.dev">contact@anotherlayer.dev</a></dd>
+            </div>
+            <div class="legal-fact-row">
+              <dt>Planned Domain</dt>
+              <dd class="mono" id="legal-planned-domain">anotherlayer.dev</dd>
+            </div>
+            <div class="legal-fact-row">
+              <dt>Hosting Provider</dt>
+              <dd id="legal-hosting-provider">Cloudflare Pages (Cloudflare, Inc., 101 Townsend St, San Francisco, CA 94107, USA)</dd>
+            </div>
+          </dl>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <script src="./tracker.js?v=3" defer></script>
+</body>
+</html>

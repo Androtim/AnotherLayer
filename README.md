@@ -25,8 +25,19 @@
 - [`progress/milestones.json`](./progress/milestones.json) — 10-stage gate ledger from `M0` through `M9` (**`AnotherLayer Build 1`** beta, followed by `Build 2`, `Build 3`, ...).
 - [`progress/devlog/`](./progress/devlog/README.md) — Structured daily engineering logs (`YYYY-MM-DD.json`) + `index.json`.
 - [`progress/traces/`](./progress/traces/m0-adaptive-vram-trace.json) — Synthetic unit-harness telemetry traces emitted by `al-rhi` + `al-bench`.
-- Live Progress Tracker: **[`https://anotherlayer.dev/`](https://anotherlayer.dev/)** — published from [`site/`](./site/index.html) (static source reading from `progress/`, also previewable locally).
+- Main Website: **[`https://anotherlayer.dev/`](https://anotherlayer.dev/)** — published from [`site/`](./site/index.html) (product overview, LayerBench benchmarks, hardware matrix, and quick-start).
+- Live Progress Tracker: **[`https://anotherlayer.dev/progress/`](https://anotherlayer.dev/progress/)** — published from [`site/progress/`](./site/progress/index.html) (static source reading from `progress/`, also previewable locally).
 - Community & Updates: **[Fluxer Community](https://fluxer.gg/MMCYhEF7)** · **[GitHub Repository](https://github.com/Androtim/AnotherLayer)**
+
+## Conformance & Stress Workload (`LayerBench`)
+
+**[`LayerBench`](https://github.com/Androtim/LayerBench)** (dual-licensed **MIT / Apache-2.0**, pre-compiled binaries on **[LayerBench Releases](https://github.com/Androtim/LayerBench/releases)**) is our independent, 100% original 86-check, 720p–4K conformance and 3D stress workload used to verify AnotherLayer across PE64 loading, D3D12/DXGI COM bridges, SM5/SM6 shaders, hardware ray tracing, audio, input, and VRAM surge recovery.
+
+Run the automated conformance suite directly through AnotherLayer:
+
+```powershell
+al-run --exec LayerBench.exe --guest-args "--auto"
+```
 
 ## Build & Verification
 

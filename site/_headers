@@ -1,0 +1,41 @@
+/*
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+  X-Frame-Options: DENY
+  Permissions-Policy: interest-cohort=()
+
+/
+  Cache-Control: public, max-age=60, must-revalidate
+
+/index.html
+  Cache-Control: public, max-age=60, must-revalidate
+
+/styles.css
+  Cache-Control: public, max-age=60, must-revalidate
+
+/app.js
+  Cache-Control: public, max-age=60, must-revalidate
+
+/progress/
+  Cache-Control: public, max-age=60, must-revalidate
+
+/progress/index.html
+  Cache-Control: public, max-age=60, must-revalidate
+
+/progress/tracker.css
+  Cache-Control: public, max-age=60, must-revalidate
+
+/progress/tracker.js
+  Cache-Control: public, max-age=60, must-revalidate
+
+/progress/*
+  Cache-Control: public, max-age=60, must-revalidate
+
+/assets/*
+  Cache-Control: public, max-age=3600
+
+/anotherlayer-logo.svg
+  Cache-Control: public, max-age=3600
+
+/favicon.svg
+  Cache-Control: public, max-age=3600
