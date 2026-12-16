@@ -668,9 +668,10 @@ fn parse_signature_chunk(
             "ISGN/OSGN element offset out of bounds",
         ));
     }
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/dx-graphics-hlsl-sm5
+    // OSG5 (28 B): Stream(4) + 24 B base; ISG1/OSG1 (32 B): Stream(4) + 24 B base + MinPrecision(4).
     let extra_prefix = match default_stride {
-        28 => 4, // OSG5 prefixes 4-byte stream index
-        32 => 8, // ISG1/OSG1 prefixes stream + min_precision
+        28 | 32 => 4,
         _ => 0,
     };
     let table_bytes = elem_count
@@ -1029,18 +1030,20 @@ fn parse_operand(words: &[u32], cursor: &mut usize) -> Result<Sm5Operand, AlErro
                 *cursor += 1;
                 indices.push(idx);
             }
-            2 | 3 => {
-                // Relative indexing `[reg + imm]`
+            2 => {
+                // Relative indexing `[reg]`
                 let _rel = parse_operand(words, cursor)?;
-                if rep == 3 {
-                    let idx = *words.get(*cursor).ok_or_else(|| {
-                        AlError::parse("shader::dxbc", "truncated SM5 relative offset")
-                    })?;
-                    *cursor += 1;
-                    indices.push(idx);
-                } else {
-                    indices.push(0);
-                }
+                indices.push(0);
+            }
+            3 => {
+                // Spec: D3D10_SB_OPERAND_INDEX_IMMEDIATE32_PLUS_RELATIVE encodes imm32 FIRST,
+                // followed by the nested relative operand token.
+                let idx = *words.get(*cursor).ok_or_else(|| {
+                    AlError::parse("shader::dxbc", "truncated SM5 relative offset")
+                })?;
+                *cursor += 1;
+                let _rel = parse_operand(words, cursor)?;
+                indices.push(idx);
             }
             _ => {
                 return Err(AlError::parse(
@@ -1120,7 +1123,32 @@ pub fn parse_sm5_program(payload: &[u8]) -> Result<Sm5Program, AlError> {
         let raw_opcode = (op_tok & 0x7FF) as u16;
         let opcode = decode_opcode(raw_opcode);
         let saturate = ((op_tok >> 13) & 0x1) != 0;
-        let inst_len = ((op_tok >> 24) & 0x7F) as usize;
+        let mut inst_len = ((op_tok >> 24) & 0x7F) as usize;
+        // Spec: D3D10_SB_OPCODE_CUSTOMDATA (0x6B) stores its DWORD length in `words[pc + 1]`
+        // (bits [30:24] of `op_tok` are 0).
+        if raw_opcode == 0x6B && inst_len == 0 {
+            inst_len = *words
+                .get(pc + 1)
+                .ok_or_else(|| AlError::parse("shader::dxbc", "truncated SM5 CUSTOMDATA length"))?
+                as usize;
+            if inst_len < 2 || pc + inst_len > declared_len {
+                return Err(AlError::parse(
+                    "shader::dxbc",
+                    format!(
+                        "SM5 CUSTOMDATA at dword {pc} has invalid length {inst_len} (program len {declared_len})"
+                    ),
+                ));
+            }
+            instructions.push(Sm5Instruction {
+                opcode,
+                saturate: false,
+                raw_words: words[pc..pc + inst_len].to_vec(),
+                operands: Vec::new(),
+                scalar_args: Vec::new(),
+            });
+            pc += inst_len;
+            continue;
+        }
         if inst_len == 0 || pc + inst_len > declared_len {
             return Err(AlError::parse(
                 "shader::dxbc",
@@ -1856,5 +1884,72 @@ mod tests {
         let mut truncated = vs_dxbc;
         truncated.truncate(truncated.len() - 8);
         assert!(parse_dxbc_container(&truncated).is_err());
+    }
+
+    #[test]
+    fn dxbc_isg1_customdata_and_imm32_plus_relative_parse_per_spec() {
+        // 1. 32-byte ISG1 chunk: Stream(0), NameOffset(4), SemanticIndex(8), SystemValue(12),
+        //    CompType(16), Register(20), Mask(24), RWMask(25), Pad(26), MinPrecision(28).
+        let mut isg1 = Vec::new();
+        isg1.extend_from_slice(&1u32.to_le_bytes()); // elem_count = 1
+        isg1.extend_from_slice(&8u32.to_le_bytes()); // header_off = 8
+        let name_off = 8u32 + 32u32;
+        isg1.extend_from_slice(&0u32.to_le_bytes()); // Stream = 0
+        isg1.extend_from_slice(&name_off.to_le_bytes()); // NameOffset
+        isg1.extend_from_slice(&2u32.to_le_bytes()); // SemanticIndex = 2
+        isg1.extend_from_slice(&0u32.to_le_bytes()); // SystemValue = 0
+        isg1.extend_from_slice(&3u32.to_le_bytes()); // CompType = FLOAT32 (3)
+        isg1.extend_from_slice(&4u32.to_le_bytes()); // Register = 4
+        isg1.extend_from_slice(&[0x0F, 0x0F, 0, 0]); // Mask, RWMask, Pad
+        isg1.extend_from_slice(&0u32.to_le_bytes()); // MinPrecision = 0
+        isg1.extend_from_slice(b"TEXCOORD\0\0\0\0");
+        let container_bytes = build_dxbc_container(&[(b"ISG1", &isg1)]);
+        let parsed = parse_dxbc_container(&container_bytes).expect("parse ISG1");
+        assert_eq!(parsed.input_signature.len(), 1);
+        assert_eq!(parsed.input_signature[0].semantic_name, "TEXCOORD");
+        assert_eq!(parsed.input_signature[0].semantic_index, 2);
+        assert_eq!(parsed.input_signature[0].component_type, 3);
+        assert_eq!(parsed.input_signature[0].register, 4);
+
+        // 2. SHEX with D3D10_SB_OPCODE_CUSTOMDATA (0x6B, len in word[1]) and
+        //    IMMEDIATE32_PLUS_RELATIVE (rep=3: imm32 BEFORE nested relative operand).
+        //    Encode: customdata (6 dwords) + mov r0.x, cb0[r1.x + 5].x + ret.
+        let mut shex_words: Vec<u32> = vec![
+            0x0001_0050, // VS 5.0
+            0,           // placeholder total dword len
+            // CUSTOMDATA (opcode 0x6B, bits [30:24]=0, word[1]=6 dwords total)
+            0x6B,
+            6,
+        ];
+        shex_words.extend_from_slice(&[0x3F80_0000, 0x4000_0000, 0x4040_0000, 0x4080_0000]);
+        // mov (opcode 0x36, len=6):
+        //   dst = r0.x (4-comp, mask=0x1, type=0 Temp, 1D imm32 -> 2 words)
+        //   src = cb0[r1.x + 5].x (4-comp, swizzle=0, type=8 CB, 2D: dim0=imm32(0), dim1=imm32+rel(3) ->
+        //         token, imm32(0), imm32(5), rel_token(r1.x), rel_idx(1) -> 5 words? Total 1+2+5=8 dwords)
+        let mov_op = 0x36u32 | (8u32 << 24);
+        let dst_r0_x = 2u32 | (0x1u32 << 4) | (1u32 << 20); // 4-comp, mask, r, 1D imm32
+        let src_cb_rel = 2u32
+            | (1u32 << 2) // swizzle mode
+            | (8u32 << 12) // ConstantBuffer
+            | (2u32 << 20) // 2D
+            | (3u32 << 25); // dim1 rep = 3 (IMMEDIATE32_PLUS_RELATIVE)
+        let rel_r1_x = 2u32 | (2u32 << 2) | (1u32 << 20); // 4-comp, select1(x=0), Temp, 1D imm32
+        shex_words.extend_from_slice(&[mov_op, dst_r0_x, 0, src_cb_rel, 0, 5, rel_r1_x, 1]);
+        // ret (opcode 0x3E, len=1)
+        shex_words.push(0x3Eu32 | (1u32 << 24));
+        let total = shex_words.len() as u32;
+        shex_words[1] = total;
+
+        let mut shex_bytes = Vec::with_capacity(shex_words.len() * 4);
+        for w in &shex_words {
+            shex_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let prog = parse_sm5_program(&shex_bytes).expect("parse CUSTOMDATA + imm32+rel");
+        assert_eq!(prog.instructions.len(), 3);
+        assert_eq!(prog.instructions[0].opcode, Sm5Opcode::Unknown(0x6B));
+        assert_eq!(prog.instructions[0].raw_words.len(), 6);
+        assert_eq!(prog.instructions[1].opcode, Sm5Opcode::Mov);
+        assert_eq!(prog.instructions[1].operands[1].indices, vec![0, 5]);
+        assert_eq!(prog.instructions[2].opcode, Sm5Opcode::Ret);
     }
 }
