@@ -35,6 +35,9 @@
 - [Entry #18 — 2026-12-15: Stage 7 (`M6`) Graphics & Shader Readiness — Deferred MRT G-Buffer, Extended RDNA2 Ops & Dynamic Vertex Ring (`--m6-mrt-deferred`, Block K)](#entry-18--2026-12-15-stage-7-m6-graphics--shader-readiness--deferred-mrt-g-buffer-extended-rdna2-ops--dynamic-vertex-ring---m6-mrt-deferred-block-k)
 - [Entry #19 — 2026-12-15: Stage 7 (`M6`) Multi-Queue Async Compute Overlap, Dynamic Mip-Chain VRAM Streaming & 120-Second Continuous Endurance Run (`--m6-async-endurance`, Block L)](#entry-19--2026-12-15-stage-7-m6-multi-queue-async-compute-overlap-dynamic-mip-chain-vram-streaming--120-second-continuous-endurance-run---m6-async-endurance-block-l)
 - [Entry #20 — 2026-12-16: Stage 7 (`M6`) Stutter-Free Shader Pipeline — Multi-Threaded Compiler Pool, Async PSO Pre-Warming & Sanitized Crash Diagnostics (`--m6-async-shader-pool`, Block M)](#entry-20--2026-12-16-stage-7-m6-stutter-free-shader-pipeline--multi-threaded-compiler-pool-async-pso-pre-warming--sanitized-crash-diagnostics---m6-async-shader-pool-block-m)
+- [Entry #21 — 2026-12-16: Stage 7 (`M6`) HDR Post-Processing & Closed-Loop Dynamic Resolution Scaling (`--m6-hdr-drs`, Block N)](#entry-21--2026-12-16-stage-7-m6-hdr-post-processing--closed-loop-dynamic-resolution-scaling---m6-hdr-drs-block-n)
+- [Entry #22 — 2026-12-16: Stage 7 (`M6`) Guest Virtual Memory & Win64 Heap (`W^X`), RDNA2 Subgroup Ballot / Wave Reductions & Unified `rexs-run` CLI (Block O)](#entry-22--2026-12-16-stage-7-m6-guest-virtual-memory--win64-heap-wx-rdna2-subgroup-ballot--wave-reductions--unified-rexs-run-cli-block-o)
+- [Entry #23 — 2026-12-16: Stage 7 (`M6`) 2-Cascade Directional Soft Shadow Maps (`CSM + 3×3 PCF`), `vkCmdDispatchIndirect` Pre-Clamping & Hardened `xtask policy` (Block P)](#entry-23--2026-12-16-stage-7-m6-2-cascade-directional-soft-shadow-maps-csm--33-pcf-vkcmddispatchindirect-pre-clamping--hardened-xtask-policy-block-p)
 - [Specifications, Citations & Credits](#specifications-citations--credits)
 
 ---
@@ -1479,7 +1482,68 @@ Real Windows and console executables expect to allocate and reshape memory dynam
 | **8-Thread VMem &amp; Heap Stress** | **`4,400` concurrent cycles** across **`8` OS threads** · **`0` leaks**, **`0` overlapping VA ranges**, **`8,808 / 8,808` RWX blocked (`100%`)**, `rows_lost = 0` |
 | **RDNA2 Subgroup Ballot (`--m6-wave-ballot`)** | **`20` RDNA2 insns → `408` SPIR-V 1.5 words** (`64` lanes, `sg=32`) · `sg0=0xcf9f3e7c` (`22` active), `sg1=0x7cf9f3e7` (`23` active) · **`0` ballot &amp; bit-count mismatches** |
 | **Wave Float Reduction (`OpGroupNonUniformFAdd`)** | `sg0_sum = 44.0000`, `sg1_sum = 47.6000` · **`max_abs_diff = 0.000004`** (`<= 1e-4`), **SHA-256 exact** (`fdafe8c3...`) · `progress/traces/m6-wave-ballot-hardware.json` [10] |
-| **`rexs-run --doctor` &amp; `--self-test`** | `external_crates=0`, Vulkan `1.4.357` (`7181.00 MiB` budget) + D3D12 `SM 6.7` DXR `Tier 3`; `--self-test` 4/4 gates green (`6,809 B` sanitized crash bundle, `rows_lost = 0`) |
+| **`rexs-run --doctor` & `--self-test`** | `external_crates=0`, Vulkan `1.4.357` (`7181.00 MiB` budget) + D3D12 `SM 6.7` DXR `Tier 3`; `--self-test` 4/4 gates green (`6,809 B` sanitized crash bundle, `rows_lost = 0`) |
+
+---
+
+## Entry #23 — 2026-12-16: Stage 7 (`M6`) 2-Cascade Directional Soft Shadow Maps (`CSM + 3×3 PCF`), `vkCmdDispatchIndirect` Pre-Clamping & Hardened `xtask policy` (Block P)
+
+### Why Cascaded Soft Shadows, Safe Indirect Compute & Hardened Policy Guards Matter (In Plain English)
+A single shadow map stretched across an entire outdoor courtyard looks blocky up close, GPU-driven engines launch compute work indirectly from GPU buffers (where a bad number could hang the driver), and a public repository needs automated checks that catch risky wording before it ever lands:
+
+1. **2-Cascade Directional Soft Shadow Maps (`CSM` + `3×3 PCF`, `crates/rexs-rhi/src/csm_indirect.rs`):** Instead of stretching one `512×512` depth map over the whole scene, Pass 1 renders a tight high-detail **Near Cascade** (`512×512 D32_SFLOAT`) around foreground objects (`view_z <= 4.10`), while Pass 2 renders a wide **Far Cascade** (`512×512 D32_SFLOAT`) covering distant monolith pillars (`view_z > 4.10`). Pass 3 selects the active cascade per pixel and averages a `3×3` (`9`-tap) Percentage-Closer Filtering (PCF) neighborhood for smooth soft shadow edges instead of jagged pixel stairs.
+2. **GPU Indirect Compute Dispatch (`vkCmdDispatchIndirect`) + Hardware Pre-Clamping (`cmd_translate.rs`, `pm4.rs`, `vulkan.rs`):** Guest command streams and binary PM4 packets (`PM4_IT_DISPATCH_INDIRECT = 0x16`) can now launch compute work whose `(groupCountX, groupCountY, groupCountZ)` dimensions live in GPU memory. Before `vkCmdDispatchIndirect` executes, a compute pre-clamp pass bounds every indirect entry against `VkPhysicalDeviceLimits.maxComputeWorkGroupCount` intersected with a safe ceiling (`[64, 64, 64]`), neutralizing a hostile `{999,999,999, 1, 1}` dispatch while preserving valid `{4, 1, 1}` work (`256` threads) that writes Pass 3's cascade parameters.
+3. **Hardened `xtask policy` Guard (`xtask/src/main.rs`):** Added `concat!`-constructed blocklist checks catching newly observed 2026-12-15 DMCA copy phrases and removed third-party author/project tokens across all tracked files and contributor PRs (`0` false positives across the repository, zero literal trigger strings stored in source).
+
+### 23.1 GPU Indirect Compute Pre-Clamping & `PM4_IT_DISPATCH_INDIRECT`
+- **Hardware Limits & PM4 Support (`vulkan.rs`, `pm4.rs`, `cmd_translate.rs`):** `VulkanAdapterInfo` now reads `max_compute_work_group_count: [u32; 3]` directly from `VkPhysicalDeviceProperties2` (`[2147483647, 65535, 65535]` on RTX 4060 Ti). `GuestCommandList` adds `GuestCommand::DispatchIndirect { indirect_buffer, offset }` (validating `IndirectBuffer` barrier state, 4-byte alignment, and 12-byte bounds) and `Pm4Opcode::DispatchIndirect` (`0x16`) decodes binary PM4 streams into both `GuestCommandList` and `RenderGraph`.
+- **Pass 0a → Pass 0b Live Proof (`--m6-csm-indirect`, Vulkan-only Windows + Linux):** Pass 0a clamps `raw_indirect[0] = {4, 1, 1}` (passed untouched) and `raw_indirect[1] = {999,999,999, 1, 1}` → `{64, 1, 1}` (`clamped = 1`, `passed = 1`). Pass 0b submits both via **`vkCmdDispatchIndirect`**, verifying `indirect_compute_dispatches = 2`, `256/256` per-invocation proof flags, `canary = 0x43534d32`, and live cascade parameters (`split_view_z = 4.10`, `near_bias = 0.0045`, `far_bias = 0.0075`, `ambient = 0.28`) read directly by Pass 3's fragment shader with `0` TDRs.
+
+<svg viewBox="0 0 820 232" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Stage 7 M6 4-Pass 2-Cascade CSM PCF and vkCmdDispatchIndirect Pipeline">
+  <rect x="0" y="0" width="820" height="232" rx="8" fill="#fff" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="18" y="21" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#0f172a">Stage 7 (M6): 4-Pass Vulkan 1.4 2-Cascade CSM (3x3 PCF) &amp; vkCmdDispatchIndirect Pipeline</text>
+  <rect x="16" y="34" width="184" height="114" rx="5" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.2"/>
+  <text x="108" y="50" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#1e3a8a">Pass 0: Indirect Compute</text>
+  <text x="108" y="67" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#1e40af">0a: Pre-Clamp vs maxWG</text>
+  <text x="108" y="81" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#1e40af">{999999999,1,1} -&gt; {64,1,1}</text>
+  <text x="108" y="95" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#1e40af">0b: vkCmdDispatchIndirect</text>
+  <text x="108" y="109" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#1d4ed8">{4,1,1} -&gt; 256/256 proof</text>
+  <text x="108" y="124" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#15803d">canary=0x43534d32 · 0 TDR</text>
+  <rect x="212" y="34" width="184" height="114" rx="5" fill="#fff7ed" stroke="#ea580c" stroke-width="1.2"/>
+  <text x="304" y="50" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#7c2d12">Pass 1: Near Cascade</text>
+  <text x="304" y="67" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#9a3412">512x512 D32_SFLOAT</text>
+  <text x="304" y="81" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#9a3412">Tight Ortho (half=2.15)</text>
+  <text x="304" y="95" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#9a3412">view_z &lt;= 4.10</text>
+  <text x="304" y="109" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#c2410c">Crystal + Coral Obelisk</text>
+  <text x="304" y="124" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#15803d">near_shadow = 23,994 px</text>
+  <rect x="408" y="34" width="184" height="114" rx="5" fill="#fefce8" stroke="#ca8a04" stroke-width="1.2"/>
+  <text x="500" y="50" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#713f12">Pass 2: Far Cascade</text>
+  <text x="500" y="67" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#854d0e">512x512 D32_SFLOAT</text>
+  <text x="500" y="81" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#854d0e">Wide Ortho (half=4.85)</text>
+  <text x="500" y="95" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#854d0e">view_z &gt; 4.10</text>
+  <text x="500" y="109" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#a16207">3 Distant Monoliths</text>
+  <text x="500" y="124" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#15803d">far_shadow = 12,285 px</text>
+  <rect x="604" y="34" width="200" height="114" rx="5" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.2"/>
+  <text x="704" y="50" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#14532d">Pass 3: 1280x720 3x3 PCF</text>
+  <text x="704" y="67" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#166534">Sync2 Barrier -&gt; ShaderRead</text>
+  <text x="704" y="81" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#166534">Cascade Select (split=4.10)</text>
+  <text x="704" y="95" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#166534">9-Tap (3x3) PCF Penumbra</text>
+  <text x="704" y="109" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#15803d">soft_pcf_edges = 3,993 px</text>
+  <text x="704" y="124" text-anchor="middle" font-family="monospace" font-size="8.4" fill="#15803d">3.22x shadow contrast</text>
+  <rect x="16" y="160" width="788" height="58" rx="5" fill="#fef2f2" stroke="#dc2626" stroke-width="1.2"/>
+  <text x="410" y="178" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#7f1d1d">Live RTX 4060 Ti Proof (--m6-csm-indirect -&gt; progress/traces/m6-csm-indirect-hardware.json)</text>
+  <text x="410" y="195" text-anchor="middle" font-family="monospace" font-size="9" fill="#991b1b">SSIM = 0.999991 vs CPU CSM+PCF ref | 0 depth inversions | gpu = 1,382 us | fb_fnv1a_64 = 0x221b1802ae84dcdf</text>
+  <text x="410" y="208" text-anchor="middle" font-family="monospace" font-size="9" fill="#991b1b">indirect_dispatches = 2 | clamped = 1 | passed = 1 | xtask policy: 0 violations | rows_lost = 0</text>
+</svg>
+
+### 23.2 Live Verification Results (`RTX 4060 Ti`, Vulkan `1.4.357`)
+
+| Verification Check / Metric | Observed Result (`RTX 4060 Ti` / `i7-13700F`) |
+| :--- | :--- |
+| **`vkCmdDispatchIndirect` &amp; Pre-Clamp** | `dev_max=[2147483647,65535,65535]` capped `[64,64,64]` · `{999999999,1,1} → {64,1,1}` (`clamped=1, passed=1`) · `indirect_dispatches=2`, `256/256` proof, `canary=0x43534d32`, `0` TDRs |
+| **2-Cascade CSM + `3×3` PCF Coverage** | Near (`<=4.10`): **`23,994` shadow px** (`260,494` cascade px) · Far (`>4.10`): **`12,285` shadow px** (`157,924` cascade px) · **`3,993` soft PCF edge px** · **`3.22×` shadow contrast** |
+| **CPU Reference Parity &amp; Timings** | **`SSIM = 0.999991`** (`0` depth inversions, `567,722` covered px, `fb_fnv1a_64 = 0x221b1802ae84dcdf`) · **`1,382 µs` GPU** · `rows_lost = 0` (`progress/traces/m6-csm-indirect-hardware.json`) [10] |
+| **Hardened `xtask policy` &amp; PDF Budget** | `0` violations across workspace (`concat!`-protected DMCA + origin rules) · compact-optimized `docs/ENGINEERING_NOTEBOOK.pdf` well under `3.0 MiB` |
 
 ---
 
@@ -1496,7 +1560,7 @@ Real Windows and console executables expect to allocate and reshape memory dynam
 - **[7] Microsoft Corporation.** *Microsoft GDK & Win32 Public Developer Documentation* — Xbox Graphics Texture Layout (`XG` / `XGCreateTextureComputer`), Audio Hardware Acceleration (`AcpHal` / `xapu` / `chad`), `XAudio2`, `XInput` (`XInputGetState`, `XInputSetState`, `XInputGetCapabilities`), `GameInput`, and console media lifecycle interfaces.
 - **[8] Advanced Micro Devices (AMD).** *AMD FidelityFX SDK Open-Source Loader Contract* — `ffxCreateContext`, `ffxDestroyContext`, `ffxQuery`, `ffxDispatch`, quality modes, and Halton jitter guidance. `gpuopen.com/manuals/fidelityfx_sdk/`
 - **[9] European Union & French Republic.** *EU Directive 2009/24/EC (Article 6 — Software Interoperability)*; *French Law No. 2004-575 (LCEN Art. 6-III-2)*; and *General Data Protection Regulation (GDPR)*.
-- **[10] ReXS Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #18, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, `m6-async-endurance-hardware.json`, `m6-async-shader-pool-hardware.json`, `m6-hdr-drs-hardware.json`, and `m6-wave-ballot-hardware.json`).
+- **[10] ReXS Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #18, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, `m6-async-endurance-hardware.json`, `m6-async-shader-pool-hardware.json`, `m6-hdr-drs-hardware.json`, `m6-wave-ballot-hardware.json`, and `m6-csm-indirect-hardware.json`).
 
 ### Credits & Acknowledgments
 

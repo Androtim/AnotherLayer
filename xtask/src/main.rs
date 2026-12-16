@@ -293,6 +293,14 @@ fn banned_substring_tokens() -> Vec<(&'static str, &'static str)> {
         ("banned-origin", concat!("mini", "vi")),
         ("banned-origin", concat!("mini", "xs")),
         ("banned-origin", concat!("dar", "ner")),
+        ("banned-origin", concat!("mar", "visak")),
+        ("banned-origin", concat!("fx", "celess")),
+        ("banned-origin", concat!("dex", "nom")),
+        ("banned-origin", concat!("belo", "bug")),
+        ("banned-origin", concat!("trust", "no1")),
+        ("banned-origin", concat!("kel", "varoq")),
+        ("banned-origin", concat!("la", "rp", "city")),
+        ("banned-origin", concat!("re", "vic", "tory")),
         ("banned-origin", concat!("vic", "tory")),
         ("banned-origin", concat!("rift", "layer")),
         ("banned-origin", concat!("vod", "ka")),
@@ -386,6 +394,8 @@ fn banned_substring_tokens() -> Vec<(&'static str, &'static str)> {
         ("banned-dmca-phrase", concat!("legal ", "copy")),
         ("banned-dmca-phrase", concat!("own ", "copy")),
         ("banned-dmca-phrase", concat!("bring ", "your own")),
+        ("banned-dmca-phrase", concat!("files the ", "user supplies")),
+        ("banned-dmca-phrase", concat!("an xbox ", "series title")),
         ("banned-backup-slug", concat!("rexs", "-group")),
         ("banned-backup-host", concat!("git", "lab.com")),
     ]
@@ -1119,6 +1129,24 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
         validate_m6_wave_ballot_trace(
             &val,
             "progress/traces/m6-wave-ballot-hardware.json",
+            &mut violations,
+        );
+    }
+
+    if let Some(val) = load_json(
+        root,
+        "progress/traces/m6-csm-indirect-hardware.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_live_hardware_trace(
+            &val,
+            "progress/traces/m6-csm-indirect-hardware.json",
+            &mut violations,
+        );
+        validate_m6_csm_indirect_trace(
+            &val,
+            "progress/traces/m6-csm-indirect-hardware.json",
             &mut violations,
         );
     }
@@ -2355,6 +2383,48 @@ fn validate_m6_wave_ballot_trace(val: &JsonVal, path: &str, violations: &mut Vec
     }
 }
 
+fn validate_m6_csm_indirect_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
+    let Some(obj) = val.as_obj() else {
+        return;
+    };
+    let Some(m6) = obj.get("m6_csm_indirect").and_then(JsonVal::as_obj) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M6 CSM+Indirect trace missing `m6_csm_indirect` object".to_owned(),
+        });
+        return;
+    };
+    for (key, min_val) in [
+        ("cascade_count", 2.0),
+        ("pcf_tap_count", 9.0),
+        ("indirect_compute_dispatches", 1.0),
+        ("clamped_dispatches", 1.0),
+        ("proof_threads_verified", 256.0),
+        ("near_shadow_px", 1.0),
+        ("far_shadow_px", 1.0),
+        ("soft_pcf_edge_px", 1.0),
+        ("ssim", 0.999),
+    ] {
+        match m6.get(key) {
+            Some(JsonVal::Num(n)) if *n >= min_val => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M6 CSM+Indirect trace requires `{key} >= {min_val}`"),
+            }),
+        }
+    }
+    match m6.get("depth_occlusion_inversions") {
+        Some(JsonVal::Num(n)) if *n == 0.0 => {}
+        _ => violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M6 CSM+Indirect trace requires `depth_occlusion_inversions == 0`".to_owned(),
+        }),
+    }
+}
+
 fn is_valid_iso_date(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 10
@@ -2703,6 +2773,42 @@ mod tests {
         v.clear();
         scan_text_content("bad.rs", concat!("forked from ", "mini", "xs"), &mut v);
         assert!(v.iter().any(|x| x.rule == "banned-origin"));
+
+        v.clear();
+        scan_text_content(
+            "CONTRIBUTING.md",
+            concat!(
+                "uses ",
+                "files the ",
+                "user supplies from ",
+                "an xbox ",
+                "series title by ",
+                "mar",
+                "visak ",
+                "fx",
+                "celess ",
+                "dex",
+                "nom ",
+                "belo",
+                "bug ",
+                "trust",
+                "no1 ",
+                "kel",
+                "varoq ",
+                "la",
+                "rp",
+                "city ",
+                "re",
+                "vic",
+                "tory"
+            ),
+            &mut v,
+        );
+        assert_eq!(
+            v.iter().filter(|x| x.rule == "banned-dmca-phrase").count(),
+            2
+        );
+        assert_eq!(v.iter().filter(|x| x.rule == "banned-origin").count(), 9);
 
         v.clear();
         scan_manifest_licenses(

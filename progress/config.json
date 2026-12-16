@@ -7,8 +7,8 @@
   "first_beta_release": "XBuild Build 1",
   "beta_milestone": "M9",
   "current_stage": "Stage 7 (M6) First-Boot & Graphics Readiness Active (6 of 10 Stages Complete — M0–M5 Done!)",
-  "status_note": "6 of 10 stages complete (M0–M5 100% done after @arthurvanl's pure-std Linux evdev stack in PRs #20–#22 completed Stage 5 / M4!) and Stage 7 (M6) active: Entry #22 added a W^X-enforcing VirtualAlloc/VirtualProtect/VirtualFree/VirtualQuery + Win64 HeapAlloc/HeapReAlloc/HeapFree manager (8-thread 4,400-cycle stress: 0 leaks, 0 overlaps, 8,808/8,808 RWX blocked), RDNA2 Subgroup Ballot (v_cmp_gt_f32 -> OpGroupNonUniformBallot + OpGroupNonUniformBallotBitCount) & Wave Reductions (OpGroupNonUniformFAdd) verified live on RTX 4060 Ti (--m6-wave-ballot: 0 ballot mismatches, 0 bit_count mismatches, max_abs_diff=0.000004, sha256 exact), and unified rexs-run CLI (--doctor, --self-test, --inspect), rows_lost == 0.",
-  "plain_status_note": "6 of 10 stages complete (Stages 1–6 all done!) and Stage 7 (First Boot & Early Rendering) is advancing fast! Entry #22 shipped our W^X-safe VirtualAlloc & Win64 Heap manager (4,400 stress cycles across 8 threads with zero leaks and 100% RWX rejection), RDNA2 GPU subgroup ballot & wave-sum reductions verified bit-exact across 64 lanes on our RTX 4060 Ti, and our unified rexs-run command-line launcher (--doctor, --self-test, --inspect).",
+  "status_note": "6 of 10 stages complete (M0–M5 100% done after @arthurvanl's pure-std Linux evdev stack in PRs #20–#22 completed Stage 5 / M4!) and Stage 7 (M6) active: Entry #23 hardened xtask policy against newly observed 2026-12-15 DMCA triggers, added DispatchIndirect + maxComputeWorkGroupCount safety pre-clamping to GuestCommandList & PM4, and verified a live 4-pass Vulkan 1.4 2-Cascade Directional Soft Shadow Map (CSM + 3x3 PCF) + vkCmdDispatchIndirect pipeline on RTX 4060 Ti (--m6-csm-indirect, Vulkan-only Windows+Linux: indirect=2, clamped=1 [999,999,999->64], proof=256/256, near_sh=23,994 px, far_sh=12,285 px, soft_pcf_edges=3,993 px, contrast=3.22x, SSIM=0.999991, 0 inversions, 1,382 us GPU, rows_lost == 0).",
+  "plain_status_note": "6 of 10 stages complete (Stages 1–6 all done!) and Stage 7 (First Boot & Early Rendering) is moving fast! Entry #23 hardened our automated policy guard against newly observed DMCA phrases, added GPU indirect compute dispatch (vkCmdDispatchIndirect) with hardware bounds pre-clamping, and verified 2-cascade soft directional shadow maps (CSM + 3x3 PCF) on our RTX 4060 Ti (SSIM = 0.999991, 3,993 smooth penumbra pixels, zero crashes).",
   "repo_visibility": "public",
   "contact_email": "contact@minixs.dev",
   "planned_public_domain": "progress.minixs.dev",
@@ -21,11 +21,20 @@
       "os": "Windows (64-bit)",
       "backends": ["Vulkan 1.4.357", "DirectX 12"],
       "m2_bringup_status": "pass",
-      "m2_bringup_label": "VERIFIED: M0–M3, M5 + M6 Wave Ballot, HDR/DRS, Shader Pool & 120s Async",
+      "m2_bringup_label": "VERIFIED: M0–M3, M5 + M6 CSM+PCF Indirect, Wave Ballot, HDR/DRS & 120s Async",
       "m4_4k_parity_status": "pass",
       "m4_4k_parity_label": "4K RT OFF/ON: Passed (SSIM 1.000000)",
-      "m4_rayquery_note": "Verified across M0–M6: 4K RT OFF/ON (8.29M rays, SSIM 1.000000), M5 3-pass RenderGraph + PSO matrix (99.17%) + PM4/BDA/PreClamp (SSIM 0.999907), Entry #17 rexs-m6-boot 60-frame 8-crate boot (SSIM 0.999971), Entry #18 --m6-mrt-deferred 30-frame MRT G-Buffer + 2-Light PBR (SSIM 0.999873), Entry #19 --m6-async-endurance 120s 7,241-frame Async Compute QF=2 + MipStreamManager 2/2 recoveries (SSIM 0.999869, p50=184 us, +0.0000 MiB/min Healthy), Entry #20 --m6-async-shader-pool 180-frame 4-thread async shader pool + RXSC 10.55x warm speedup + crash bundle (p50=92 us, p99=264 us, SSIM 0.999871), Entry #21 --m6-hdr-drs 60-frame RGBA16F HDR + 2-pass Bloom + ACES Filmic + zero-realloc DRS 100%->50%->100% (peak_luma=6.506, 7,334x halo, SSIM=0.999990, p50=122 us), Entry #22 --m6-wave-ballot 64-lane RDNA2 Subgroup Ballot + FAdd (0 mismatches, max_abs_diff=0.000004, sha256 exact) + W^X VirtualAlloc/HeapAlloc + rexs-run CLI, 30-min 6-cycle soak (6/6 recoveries, +0.0000 MiB/min)",
+      "m4_rayquery_note": "Verified across M0–M6: 4K RT OFF/ON (8.29M rays, SSIM 1.000000), M5 3-pass RenderGraph + PSO matrix (99.17%) + PM4/BDA/PreClamp (SSIM 0.999907), Entry #17 rexs-m6-boot 60-frame 8-crate boot (SSIM 0.999971), Entry #18 --m6-mrt-deferred 30-frame MRT G-Buffer + 2-Light PBR (SSIM 0.999873), Entry #19 --m6-async-endurance 120s 7,241-frame Async Compute QF=2 + MipStreamManager 2/2 recoveries (SSIM 0.999869, p50=184 us, +0.0000 MiB/min Healthy), Entry #20 --m6-async-shader-pool 180-frame 4-thread async shader pool + RXSC 10.55x warm speedup + crash bundle (p50=92 us, p99=264 us, SSIM 0.999871), Entry #21 --m6-hdr-drs 60-frame RGBA16F HDR + 2-pass Bloom + ACES Filmic + zero-realloc DRS 100%->50%->100% (peak_luma=6.506, 7,334x halo, SSIM=0.999990, p50=122 us), Entry #22 --m6-wave-ballot 64-lane RDNA2 Subgroup Ballot + FAdd (0 mismatches, max_abs_diff=0.000004, sha256 exact) + W^X VirtualAlloc/HeapAlloc + rexs-run CLI, Entry #23 --m6-csm-indirect 2-Cascade CSM + 3x3 PCF + vkCmdDispatchIndirect (indirect=2, clamped=1, proof=256/256, near_sh=23,994 px, far_sh=12,285 px, soft_pcf_edges=3,993 px, SSIM=0.999991, 0 inversions, 1,382 us GPU), 30-min 6-cycle soak (6/6 recoveries, +0.0000 MiB/min)",
       "test_runs": [
+        {
+          "id": "m6_csm_indirect",
+          "label": "M6 2-Cascade Soft CSM Shadows (3x3 PCF) & Indirect Compute",
+          "quickLabel": "M6 CSM + Indirect",
+          "quick": true,
+          "stage": "Stage 7 (M6)",
+          "path": "traces/m6-csm-indirect-hardware.json",
+          "desc": "4-pass Vulkan 1.4 pipeline on RTX 4060 Ti: Compute Pre-Clamp ([999,999,999,1,1] -> [64,1,1]) + vkCmdDispatchIndirect ({4,1,1}, proof=256/256, canary=0x43534d32) -> 512x512 Near & Far D32_SFLOAT Shadow Cascades -> 1280x720 3x3 PCF Lit Scene (near_sh=23,994 px, far_sh=12,285 px, 3,993 soft edges, 3.22x contrast, SSIM 0.999991, 0 inversions, 1,382 us GPU)."
+        },
         {
           "id": "m6_wave_ballot",
           "label": "M6 RDNA2 Subgroup Ballot & Wave Reductions",

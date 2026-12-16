@@ -293,8 +293,12 @@ pub(crate) struct VkPhysicalDevicePropertiesHeader {
     max_push_constants_size: u32,
     max_memory_allocation_count: u32,
     max_sampler_allocation_count: u32,
+    // Offset 44..220 inside VkPhysicalDeviceLimits:
+    // 4-byte align pad + 2x VkDeviceSize (16 B) + 39x u32 (156 B) = 176 bytes.
+    _limits_mid: [u32; 44],
+    max_compute_work_group_count: [u32; 3],
     // Remaining VkPhysicalDeviceLimits + VkPhysicalDeviceSparseProperties bytes (824 total).
-    _rest: [u8; 824 - 296 - 44],
+    _rest: [u8; 824 - 296 - 44 - 176 - 12],
 }
 
 const _: () = assert!(size_of::<VkPhysicalDevicePropertiesHeader>() == 824);
@@ -1364,6 +1368,7 @@ pub struct VulkanAdapterInfo {
     pub async_compute_selection: QueueSelection,
     pub device_local_heap_bytes: u64,
     pub max_image_dimension_2d: u32,
+    pub max_compute_work_group_count: [u32; 3],
     pub ray_tracing_supported: bool,
     pub vk_khr_swapchain: bool,
     pub vk_ext_hdr_metadata: bool,
@@ -1742,6 +1747,7 @@ pub(crate) fn inspect_physical_device(
         async_compute_selection,
         device_local_heap_bytes,
         max_image_dimension_2d: props2.properties.max_image_dimension_2d,
+        max_compute_work_group_count: props2.properties.max_compute_work_group_count,
         ray_tracing_supported,
         vk_khr_swapchain,
         vk_ext_hdr_metadata,

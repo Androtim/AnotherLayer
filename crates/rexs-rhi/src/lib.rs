@@ -6,6 +6,7 @@
 pub mod allocator;
 pub mod async_compute;
 pub mod cmd_translate;
+pub mod csm_indirect;
 pub mod d3d12;
 pub mod deferred_mrt;
 pub mod drs;
@@ -40,13 +41,22 @@ pub use async_compute::{
 };
 pub use cmd_translate::{
     build_m5_pm4_bda_frag_spv, build_m5_pm4_preclamp_and_bda_comp_spv, execute_m5_pm4_live,
-    execute_translated_guest_command_list, preclamp_indirect_draw_args_cpu,
-    reference_m5_pm4_scene_rgba8, validate_and_lower_command_list, CmdTranslateRunResult,
-    GuestBarrier, GuestBufferDesc, GuestBufferId, GuestBufferRole, GuestCommand, GuestCommandList,
-    GuestExecutionAssets, GuestImageDesc, GuestImageId, GuestImageRole, GuestPipelineDesc,
-    GuestPipelineId, GuestPipelineKind, GuestResourceState, GuestResourceTarget,
+    execute_translated_guest_command_list, preclamp_indirect_compute_args_cpu,
+    preclamp_indirect_draw_args_cpu, reference_m5_pm4_scene_rgba8, validate_and_lower_command_list,
+    CmdTranslateRunResult, DispatchIndirectArgs, GuestBarrier, GuestBufferDesc, GuestBufferId,
+    GuestBufferRole, GuestCommand, GuestCommandList, GuestExecutionAssets, GuestImageDesc,
+    GuestImageId, GuestImageRole, GuestPipelineDesc, GuestPipelineId, GuestPipelineKind,
+    GuestResourceState, GuestResourceTarget, IndirectComputeBounds, IndirectComputePreClampReport,
     IndirectDrawBounds, IndirectPreClampReport, LoweredCommand, M5Pm4LiveResult,
     ValidatedCommandSchedule,
+};
+pub use csm_indirect::{
+    build_m6_csm_indirect_params_comp_spv, build_m6_csm_main_vert_spv, build_m6_csm_pcf_frag_spv,
+    build_m6_csm_preclamp_comp_spv, build_m6_csm_scene_mesh, build_m6_csm_shadow_vert_spv,
+    execute_m6_csm_indirect, reference_m6_csm_pcf_scene_rgba8, CsmCpuReferenceOutput, CsmSceneData,
+    M6CsmIndirectRunResult, VertexCsm3d, M6_CSM_CANARY_TAG, M6_CSM_FAR_BIAS,
+    M6_CSM_HOSTILE_DISPATCH_X, M6_CSM_NEAR_BIAS, M6_CSM_PROOF_THREADS, M6_CSM_SAFETY_CAP,
+    M6_CSM_SHADOW_AMBIENT, M6_CSM_SHADOW_SIZE, M6_CSM_SPLIT_VIEW_Z, M6_CSM_VALID_DISPATCH_X,
 };
 pub use d3d12::{
     enumerate_d3d12_adapters, probe_dxgi_display_capabilities, D3D12AdapterInfo, D3D12Device,
@@ -94,18 +104,18 @@ pub use oracle::{
 };
 pub use pm4::{
     decode_pm4_stream, decode_resource_state_tag, decode_type3_header, encode_resource_state_tag,
-    encode_type3_header, Pm4DecodeOutput, Pm4EventKind, Pm4IndexType, Pm4IndirectDrawRecord,
-    Pm4Opcode, Pm4PacketHeader, Pm4ResourceTable, Pm4StreamEncoder, CTX_REG_BLEND_STATE,
-    CTX_REG_CLEAR_COLOR_A, CTX_REG_CLEAR_COLOR_B, CTX_REG_CLEAR_COLOR_G, CTX_REG_CLEAR_COLOR_R,
-    CTX_REG_CLEAR_DEPTH, CTX_REG_COLOR_TARGET_ID, CTX_REG_DEPTH_STATE, CTX_REG_DEPTH_TARGET_ID,
-    CTX_REG_PASS_CONTROL, CTX_REG_TARGET_HEIGHT, CTX_REG_TARGET_WIDTH,
+    encode_type3_header, Pm4DecodeOutput, Pm4EventKind, Pm4IndexType, Pm4IndirectDispatchRecord,
+    Pm4IndirectDrawRecord, Pm4Opcode, Pm4PacketHeader, Pm4ResourceTable, Pm4StreamEncoder,
+    CTX_REG_BLEND_STATE, CTX_REG_CLEAR_COLOR_A, CTX_REG_CLEAR_COLOR_B, CTX_REG_CLEAR_COLOR_G,
+    CTX_REG_CLEAR_COLOR_R, CTX_REG_CLEAR_DEPTH, CTX_REG_COLOR_TARGET_ID, CTX_REG_DEPTH_STATE,
+    CTX_REG_DEPTH_TARGET_ID, CTX_REG_PASS_CONTROL, CTX_REG_TARGET_HEIGHT, CTX_REG_TARGET_WIDTH,
     CTX_REG_VIEWPORT_SCISSOR_BASE, INDIRECT_COMMAND_MIN_STRIDE_BYTES, PM4_IT_ACQUIRE_MEM,
-    PM4_IT_DISPATCH_DIRECT, PM4_IT_DRAW_INDEX_2, PM4_IT_DRAW_INDEX_INDIRECT,
-    PM4_IT_DRAW_INDEX_INDIRECT_MULTI, PM4_IT_EVENT_WRITE, PM4_IT_INDEX_BASE, PM4_IT_INDEX_TYPE,
-    PM4_IT_NOP, PM4_IT_SET_CONTEXT_REG, PM4_IT_SET_SH_REG, PM4_MAX_USER_DATA_DWORDS,
-    PM4_PACKET_TYPE_3, PM4_SHADER_TYPE_COMPUTE, PM4_SHADER_TYPE_GRAPHICS, SH_REG_PIPELINE_ID,
-    SH_REG_STORAGE_BASE, SH_REG_TEXTURE_BASE, SH_REG_UBO_BASE, SH_REG_USER_DATA_BASE,
-    SH_REG_VERTEX_BUFFER_BASE,
+    PM4_IT_DISPATCH_DIRECT, PM4_IT_DISPATCH_INDIRECT, PM4_IT_DRAW_INDEX_2,
+    PM4_IT_DRAW_INDEX_INDIRECT, PM4_IT_DRAW_INDEX_INDIRECT_MULTI, PM4_IT_EVENT_WRITE,
+    PM4_IT_INDEX_BASE, PM4_IT_INDEX_TYPE, PM4_IT_NOP, PM4_IT_SET_CONTEXT_REG, PM4_IT_SET_SH_REG,
+    PM4_MAX_USER_DATA_DWORDS, PM4_PACKET_TYPE_3, PM4_SHADER_TYPE_COMPUTE, PM4_SHADER_TYPE_GRAPHICS,
+    SH_REG_PIPELINE_ID, SH_REG_STORAGE_BASE, SH_REG_TEXTURE_BASE, SH_REG_UBO_BASE,
+    SH_REG_USER_DATA_BASE, SH_REG_VERTEX_BUFFER_BASE,
 };
 pub use pso_cache::{
     build_m5_pso_matrix_scene, execute_m5_pso_blend_matrix, reference_m5_pso_matrix_rgba8,

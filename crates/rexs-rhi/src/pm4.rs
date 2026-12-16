@@ -34,6 +34,7 @@ pub const PM4_SHADER_TYPE_COMPUTE: u8 = 1;
 /// Public AMD GCN/RDNA PM4 Type-3 opcodes (`IT_*`).
 pub const PM4_IT_NOP: u8 = 0x10;
 pub const PM4_IT_DISPATCH_DIRECT: u8 = 0x15;
+pub const PM4_IT_DISPATCH_INDIRECT: u8 = 0x16;
 pub const PM4_IT_DRAW_INDEX_INDIRECT: u8 = 0x24;
 pub const PM4_IT_INDEX_BASE: u8 = 0x26;
 pub const PM4_IT_DRAW_INDEX_2: u8 = 0x27;
@@ -87,6 +88,7 @@ pub const INDIRECT_COMMAND_MIN_STRIDE_BYTES: u32 = 20;
 pub enum Pm4Opcode {
     Nop,
     DispatchDirect,
+    DispatchIndirect,
     DrawIndexIndirect,
     IndexBase,
     DrawIndex2,
@@ -104,6 +106,7 @@ impl Pm4Opcode {
         match raw {
             PM4_IT_NOP => Some(Self::Nop),
             PM4_IT_DISPATCH_DIRECT => Some(Self::DispatchDirect),
+            PM4_IT_DISPATCH_INDIRECT => Some(Self::DispatchIndirect),
             PM4_IT_DRAW_INDEX_INDIRECT => Some(Self::DrawIndexIndirect),
             PM4_IT_INDEX_BASE => Some(Self::IndexBase),
             PM4_IT_DRAW_INDEX_2 => Some(Self::DrawIndex2),
@@ -122,6 +125,7 @@ impl Pm4Opcode {
         match self {
             Self::Nop => PM4_IT_NOP,
             Self::DispatchDirect => PM4_IT_DISPATCH_DIRECT,
+            Self::DispatchIndirect => PM4_IT_DISPATCH_INDIRECT,
             Self::DrawIndexIndirect => PM4_IT_DRAW_INDEX_INDIRECT,
             Self::IndexBase => PM4_IT_INDEX_BASE,
             Self::DrawIndex2 => PM4_IT_DRAW_INDEX_2,
@@ -502,6 +506,18 @@ impl Pm4StreamEncoder {
         )
     }
 
+    pub fn dispatch_indirect(
+        &mut self,
+        indirect_buffer: GuestBufferId,
+        offset: u64,
+    ) -> Result<(), RexsError> {
+        self.push_packet(
+            Pm4Opcode::DispatchIndirect,
+            PM4_SHADER_TYPE_COMPUTE,
+            &[indirect_buffer.0, offset as u32, (offset >> 32) as u32],
+        )
+    }
+
     /// Convenience helper emitting a contiguous `SET_CONTEXT_REG` viewport+scissor packet.
     #[allow(clippy::too_many_arguments)]
     pub fn set_viewport_scissor(
@@ -544,6 +560,13 @@ pub struct Pm4IndirectDrawRecord {
     pub stride: u32,
 }
 
+/// Decoded PM4 indirect compute dispatch reference captured from `DISPATCH_INDIRECT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pm4IndirectDispatchRecord {
+    pub buffer: GuestBufferId,
+    pub offset: u64,
+}
+
 /// Output of decoding a binary `&[u32]` PM4 command stream into both [`GuestCommandList`]
 /// and [`RenderGraph`].
 #[derive(Debug)]
@@ -564,6 +587,7 @@ pub struct Pm4DecodeOutput {
     pub active_blend_state: u32,
     pub active_depth_state: u32,
     pub indirect_draws: Vec<Pm4IndirectDrawRecord>,
+    pub indirect_dispatches: Vec<Pm4IndirectDispatchRecord>,
 }
 
 fn guest_state_to_graph_access(
@@ -672,6 +696,7 @@ pub fn decode_pm4_stream(
     let mut barriers_decoded = 0usize;
     let mut events_decoded = 0usize;
     let mut indirect_draws = Vec::new();
+    let mut indirect_dispatches = Vec::new();
 
     let mut cursor = 0usize;
     while cursor < stream.len() {
@@ -1368,6 +1393,57 @@ pub fn decode_pm4_stream(
                     accesses,
                 });
             }
+            Pm4Opcode::DispatchIndirect => {
+                if payload.len() != 3 {
+                    return Err(RexsError::invalid_input(
+                        "rhi::pm4",
+                        "DISPATCH_INDIRECT requires 3 payload dwords",
+                    ));
+                }
+                let buf = GuestBufferId(payload[0]);
+                let desc = resources.buffers.get(&buf).ok_or_else(|| {
+                    RexsError::invalid_input(
+                        "rhi::pm4",
+                        format!("DISPATCH_INDIRECT references unregistered buffer {}", buf.0),
+                    )
+                })?;
+                let offset = u64::from(payload[1]) | (u64::from(payload[2]) << 32);
+                if (offset % 4) != 0 {
+                    return Err(RexsError::invalid_input(
+                        "rhi::pm4",
+                        format!("DISPATCH_INDIRECT offset {offset} must be 4-byte aligned"),
+                    ));
+                }
+                if !matches!(offset.checked_add(12), Some(end) if end <= desc.size_bytes) {
+                    return Err(RexsError::invalid_input(
+                        "rhi::pm4",
+                        format!(
+                            "DISPATCH_INDIRECT buffer {} range [{}..+12] exceeds buffer size {}",
+                            buf.0, offset, desc.size_bytes
+                        ),
+                    ));
+                }
+                indirect_dispatches.push(Pm4IndirectDispatchRecord {
+                    buffer: buf,
+                    offset,
+                });
+                cmd_list.push(GuestCommand::DispatchIndirect {
+                    indirect_buffer: buf,
+                    offset,
+                });
+                let mut accesses = std::mem::take(&mut pending_compute_accesses);
+                if let Some(&gid) = graph_buffers.get(&buf) {
+                    accesses.push(PassResourceAccess {
+                        resource: gid,
+                        access: GraphAccessState::IndirectRead,
+                    });
+                }
+                completed_passes.push(PassBuilder {
+                    name: format!("pm4_compute_indirect_pass_{}", completed_passes.len()),
+                    kind: PassKind::Compute,
+                    accesses,
+                });
+            }
         }
 
         cursor = next_cursor;
@@ -1433,6 +1509,7 @@ pub fn decode_pm4_stream(
         active_blend_state,
         active_depth_state,
         indirect_draws,
+        indirect_dispatches,
     })
 }
 
@@ -1681,5 +1758,32 @@ mod tests {
             .draw_index_indirect(GuestBufferId(4), 0, 12)
             .unwrap();
         assert!(decode_pm4_stream(enc_bad_stride.words(), &res).is_err());
+
+        // 7. DISPATCH_INDIRECT round-trip + bounds check
+        let mut enc_disp_ind = Pm4StreamEncoder::new();
+        enc_disp_ind
+            .set_sh_reg(PM4_SHADER_TYPE_COMPUTE, SH_REG_PIPELINE_ID, &[1])
+            .unwrap();
+        enc_disp_ind
+            .acquire_mem_buffer(
+                GuestBufferId(4),
+                0,
+                256,
+                GuestResourceState::StorageReadWrite,
+                GuestResourceState::IndirectBuffer,
+            )
+            .unwrap();
+        enc_disp_ind.dispatch_indirect(GuestBufferId(4), 0).unwrap();
+        let dec_ind =
+            decode_pm4_stream(enc_disp_ind.words(), &res).expect("DISPATCH_INDIRECT valid");
+        assert_eq!(dec_ind.indirect_dispatches.len(), 1);
+        assert_eq!(dec_ind.indirect_dispatches[0].buffer, GuestBufferId(4));
+        assert_eq!(dec_ind.schedule.compute_dispatch_count, 1);
+
+        let mut enc_disp_oob = Pm4StreamEncoder::new();
+        enc_disp_oob
+            .dispatch_indirect(GuestBufferId(4), 252)
+            .unwrap();
+        assert!(decode_pm4_stream(enc_disp_oob.words(), &res).is_err());
     }
 }

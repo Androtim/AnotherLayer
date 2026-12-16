@@ -282,6 +282,7 @@ type FnCreateComputePipelines = unsafe extern "system" fn(
     *mut VkPipeline,
 ) -> VkResult;
 type FnCmdDispatch = unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32);
+type FnCmdDispatchIndirect = unsafe extern "system" fn(VkCommandBuffer, VkBuffer, VkDeviceSize);
 type FnCmdDrawIndexedIndirect =
     unsafe extern "system" fn(VkCommandBuffer, VkBuffer, VkDeviceSize, u32, u32);
 
@@ -297,6 +298,7 @@ struct TranslateVkFns {
     cmd_bind_descriptor_sets: FnCmdBindDescriptorSets,
     create_compute_pipelines: FnCreateComputePipelines,
     cmd_dispatch: FnCmdDispatch,
+    cmd_dispatch_indirect: FnCmdDispatchIndirect,
     cmd_draw_indexed_indirect: FnCmdDrawIndexedIndirect,
 }
 
@@ -320,6 +322,7 @@ impl TranslateVkFns {
             cmd_bind_descriptor_sets: device_proc(gdpa, dev, b"vkCmdBindDescriptorSets\0")?,
             create_compute_pipelines: device_proc(gdpa, dev, b"vkCreateComputePipelines\0")?,
             cmd_dispatch: device_proc(gdpa, dev, b"vkCmdDispatch\0")?,
+            cmd_dispatch_indirect: device_proc(gdpa, dev, b"vkCmdDispatchIndirect\0")?,
             cmd_draw_indexed_indirect: device_proc(gdpa, dev, b"vkCmdDrawIndexedIndirect\0")?,
         })
     }
@@ -582,6 +585,10 @@ pub enum GuestCommand {
         group_count_y: u32,
         group_count_z: u32,
     },
+    DispatchIndirect {
+        indirect_buffer: GuestBufferId,
+        offset: u64,
+    },
     EndRenderPass,
 }
 
@@ -710,6 +717,10 @@ pub enum LoweredCommand {
         group_count_y: u32,
         group_count_z: u32,
     },
+    DispatchIndirect {
+        indirect_buffer: GuestBufferId,
+        offset: u64,
+    },
     EndRenderPass,
 }
 
@@ -766,7 +777,7 @@ pub fn validate_and_lower_command_list(
     let mut bound_vb: Option<(GuestBufferId, u32)> = None;
     let mut bound_ib: Option<(GuestBufferId, u32)> = None;
     let mut bound_ubo: Option<GuestBufferId> = None;
-    let mut bound_storage: Vec<(GuestBufferId, bool)> = Vec::new();
+    let mut bound_storage: BTreeMap<u32, (GuestBufferId, bool)> = BTreeMap::new();
     let mut bound_tex: Option<GuestImageId> = None;
     let mut viewport_set = false;
 
@@ -1138,7 +1149,7 @@ pub fn validate_and_lower_command_list(
                         format!("BindStorageBuffer out of range for buffer {}", buffer.0),
                     ));
                 }
-                bound_storage.push((*buffer, *writable));
+                bound_storage.insert(*binding, (*buffer, *writable));
                 lowered_ops.push(LoweredCommand::BindStorageBuffer {
                     binding: *binding,
                     buffer: *buffer,
@@ -1431,65 +1442,86 @@ pub fn validate_and_lower_command_list(
                     &mut coalesced_barrier_count,
                     &mut barrier_batches_emitted,
                 );
-                if in_render_pass {
-                    return Err(RexsError::invalid_input(
-                        "rhi::cmd_translate",
-                        "DispatchCompute cannot be issued inside a render pass",
-                    ));
-                }
-                if bound_cmp_pipeline.is_none() {
-                    return Err(RexsError::invalid_input(
-                        "rhi::cmd_translate",
-                        "DispatchCompute requires a bound compute pipeline",
-                    ));
-                }
+                validate_bound_compute_resources(
+                    in_render_pass,
+                    bound_cmp_pipeline,
+                    bound_ubo,
+                    &bound_storage,
+                    &buffer_states,
+                    "DispatchCompute",
+                )?;
                 if *group_count_x == 0 || *group_count_y == 0 || *group_count_z == 0 {
                     return Err(RexsError::invalid_input(
                         "rhi::cmd_translate",
                         "DispatchCompute group dimensions must be non-zero",
                     ));
                 }
-                if let Some(ubo_id) = bound_ubo {
-                    if buffer_states.get(&ubo_id).copied()
-                        != Some(GuestResourceState::UniformBuffer)
-                    {
-                        return Err(RexsError::invalid_input(
-                            "rhi::cmd_translate",
-                            format!(
-                                "DispatchCompute missing UniformBuffer barrier on buffer {}",
-                                ubo_id.0
-                            ),
-                        ));
-                    }
-                }
-                for &(sb_id, writable) in &bound_storage {
-                    let st = buffer_states.get(&sb_id).copied();
-                    let ok = if writable {
-                        st == Some(GuestResourceState::StorageReadWrite)
-                    } else {
-                        matches!(
-                            st,
-                            Some(
-                                GuestResourceState::ShaderRead
-                                    | GuestResourceState::StorageReadWrite
-                            )
-                        )
-                    };
-                    if !ok {
-                        return Err(RexsError::invalid_input(
-                            "rhi::cmd_translate",
-                            format!(
-                                "DispatchCompute missing barrier on storage buffer {} (state={:?})",
-                                sb_id.0, st
-                            ),
-                        ));
-                    }
-                }
                 compute_dispatch_count += 1;
                 lowered_ops.push(LoweredCommand::DispatchCompute {
                     group_count_x: *group_count_x,
                     group_count_y: *group_count_y,
                     group_count_z: *group_count_z,
+                });
+            }
+            GuestCommand::DispatchIndirect {
+                indirect_buffer,
+                offset,
+            } => {
+                flush_barriers(
+                    &mut pending_barriers,
+                    &mut lowered_ops,
+                    &mut emitted_barrier_count,
+                    &mut coalesced_barrier_count,
+                    &mut barrier_batches_emitted,
+                );
+                validate_bound_compute_resources(
+                    in_render_pass,
+                    bound_cmp_pipeline,
+                    bound_ubo,
+                    &bound_storage,
+                    &buffer_states,
+                    "DispatchIndirect",
+                )?;
+                let ind_desc = cmd_list.buffers.get(indirect_buffer).ok_or_else(|| {
+                    RexsError::invalid_input(
+                        "rhi::cmd_translate",
+                        format!(
+                            "DispatchIndirect references unknown buffer {}",
+                            indirect_buffer.0
+                        ),
+                    )
+                })?;
+                if buffer_states.get(indirect_buffer).copied()
+                    != Some(GuestResourceState::IndirectBuffer)
+                {
+                    return Err(RexsError::invalid_input(
+                        "rhi::cmd_translate",
+                        format!(
+                            "missing IndirectBuffer barrier on buffer {}",
+                            indirect_buffer.0
+                        ),
+                    ));
+                }
+                if (*offset % 4) != 0 {
+                    return Err(RexsError::invalid_input(
+                        "rhi::cmd_translate",
+                        format!("DispatchIndirect offset {offset} must be 4-byte aligned"),
+                    ));
+                }
+                let required_end = offset.saturating_add(12);
+                if required_end > ind_desc.size_bytes {
+                    return Err(RexsError::invalid_input(
+                        "rhi::cmd_translate",
+                        format!(
+                            "DispatchIndirect range end {required_end} exceeds buffer {} size {}",
+                            indirect_buffer.0, ind_desc.size_bytes
+                        ),
+                    ));
+                }
+                compute_dispatch_count += 1;
+                lowered_ops.push(LoweredCommand::DispatchIndirect {
+                    indirect_buffer: *indirect_buffer,
+                    offset: *offset,
                 });
             }
         }
@@ -1520,6 +1552,60 @@ pub fn validate_and_lower_command_list(
         compute_dispatch_count,
         render_pass_count,
     })
+}
+
+fn validate_bound_compute_resources(
+    in_render_pass: bool,
+    bound_cmp_pipeline: Option<GuestPipelineId>,
+    bound_ubo: Option<GuestBufferId>,
+    bound_storage: &BTreeMap<u32, (GuestBufferId, bool)>,
+    buffer_states: &BTreeMap<GuestBufferId, GuestResourceState>,
+    op_name: &str,
+) -> Result<(), RexsError> {
+    if in_render_pass {
+        return Err(RexsError::invalid_input(
+            "rhi::cmd_translate",
+            format!("{op_name} cannot be issued inside a render pass"),
+        ));
+    }
+    if bound_cmp_pipeline.is_none() {
+        return Err(RexsError::invalid_input(
+            "rhi::cmd_translate",
+            format!("{op_name} requires a bound compute pipeline"),
+        ));
+    }
+    if let Some(ubo_id) = bound_ubo {
+        if buffer_states.get(&ubo_id).copied() != Some(GuestResourceState::UniformBuffer) {
+            return Err(RexsError::invalid_input(
+                "rhi::cmd_translate",
+                format!(
+                    "{op_name} missing UniformBuffer barrier on buffer {}",
+                    ubo_id.0
+                ),
+            ));
+        }
+    }
+    for &(sb_id, writable) in bound_storage.values() {
+        let st = buffer_states.get(&sb_id).copied();
+        let ok = if writable {
+            st == Some(GuestResourceState::StorageReadWrite)
+        } else {
+            matches!(
+                st,
+                Some(GuestResourceState::ShaderRead | GuestResourceState::StorageReadWrite)
+            )
+        };
+        if !ok {
+            return Err(RexsError::invalid_input(
+                "rhi::cmd_translate",
+                format!(
+                    "{op_name} missing barrier on storage buffer {} (state={st:?})",
+                    sb_id.0
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Concrete GPU payload & SPIR-V shaders bound when translating a [`GuestCommandList`]
@@ -2683,6 +2769,15 @@ pub fn execute_translated_guest_command_list(
                 } => unsafe {
                     (vk_fns.cmd_dispatch)(cmd, *group_count_x, *group_count_y, *group_count_z);
                 },
+                LoweredCommand::DispatchIndirect {
+                    indirect_buffer,
+                    offset,
+                } => {
+                    let vk_buf = map_vk_buffer(*indirect_buffer);
+                    unsafe {
+                        (vk_fns.cmd_dispatch_indirect)(cmd, vk_buf, *offset as VkDeviceSize);
+                    }
+                }
                 LoweredCommand::EndRenderPass => unsafe {
                     (dfns.cmd_end_rendering)(cmd);
                 },
@@ -3122,6 +3217,90 @@ pub fn preclamp_indirect_draw_args_cpu(
         clamped_entries,
         passed_entries,
         clamped_draw_count,
+    };
+    (out, report)
+}
+
+/// Binary layout matching `VkDispatchIndirectCommand` (`12` bytes: `x, y, z`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DispatchIndirectArgs {
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
+}
+
+const _: () = assert!(size_of::<DispatchIndirectArgs>() == 12);
+
+/// Per-axis `maxComputeWorkGroupCount` safety bounds enforced before `vkCmdDispatchIndirect`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndirectComputeBounds {
+    pub max_work_group_count: [u32; 3],
+}
+
+impl IndirectComputeBounds {
+    /// Intersects hardware `VkPhysicalDeviceLimits.maxComputeWorkGroupCount` with a workload
+    /// safety cap so neither hardware limits nor hostile giant dispatches can trigger a TDR.
+    #[must_use]
+    pub const fn from_device_and_cap(device_max: [u32; 3], safety_cap: [u32; 3]) -> Self {
+        const fn min_u32(a: u32, b: u32) -> u32 {
+            if a < b {
+                a
+            } else {
+                b
+            }
+        }
+        Self {
+            max_work_group_count: [
+                min_u32(device_max[0], safety_cap[0]),
+                min_u32(device_max[1], safety_cap[1]),
+                min_u32(device_max[2], safety_cap[2]),
+            ],
+        }
+    }
+}
+
+/// Telemetry counters produced by CPU or GPU indirect-compute pre-clamping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndirectComputePreClampReport {
+    pub total_dispatches: u32,
+    pub clamped_dispatches: u32,
+    pub passed_dispatches: u32,
+}
+
+/// Pure-Rust reference indirect-compute safety pre-clamp matching the GPU compute
+/// pre-clamp pass: clamps `(groupCountX, groupCountY, groupCountZ)` against
+/// `maxComputeWorkGroupCount` before `vkCmdDispatchIndirect` submission.
+#[must_use]
+pub fn preclamp_indirect_compute_args_cpu(
+    raw_args: &[DispatchIndirectArgs],
+    bounds: IndirectComputeBounds,
+) -> (Vec<DispatchIndirectArgs>, IndirectComputePreClampReport) {
+    let mut out = Vec::with_capacity(raw_args.len());
+    let mut clamped_dispatches = 0u32;
+    let mut passed_dispatches = 0u32;
+
+    for &arg in raw_args {
+        let cx = arg.x.min(bounds.max_work_group_count[0]);
+        let cy = arg.y.min(bounds.max_work_group_count[1]);
+        let cz = arg.z.min(bounds.max_work_group_count[2]);
+        let clamped = DispatchIndirectArgs {
+            x: cx,
+            y: cy,
+            z: cz,
+        };
+        if clamped != arg {
+            clamped_dispatches += 1;
+        } else {
+            passed_dispatches += 1;
+        }
+        out.push(clamped);
+    }
+
+    let report = IndirectComputePreClampReport {
+        total_dispatches: raw_args.len() as u32,
+        clamped_dispatches,
+        passed_dispatches,
     };
     (out, report)
 }
@@ -6149,5 +6328,87 @@ mod tests {
         let frag = build_m5_pm4_bda_frag_spv();
         let frag_rep = rexs_shader::validate_spirv(&frag).expect("fragment SPIR-V 1.5 valid");
         assert_eq!(frag_rep.execution_model, rexs_shader::EXEC_MODEL_FRAGMENT);
+    }
+
+    #[test]
+    fn validates_dispatch_indirect_and_preclamps_hostile_compute_args() {
+        let mut list = sample_valid_list();
+        list.register_buffer(
+            GuestBufferId(4),
+            GuestBufferDesc {
+                size_bytes: 32,
+                element_count: 2,
+                stride_bytes: 16,
+                role: GuestBufferRole::IndirectArgs,
+                initial_state: GuestResourceState::Undefined,
+            },
+        );
+        list.register_pipeline(
+            GuestPipelineId(2),
+            GuestPipelineDesc {
+                kind: GuestPipelineKind::Compute,
+            },
+        );
+        list.push(GuestCommand::ResourceBarrier(vec![GuestBarrier {
+            target: GuestResourceTarget::Buffer {
+                id: GuestBufferId(4),
+                offset: 0,
+                size: 32,
+            },
+            before: GuestResourceState::Undefined,
+            after: GuestResourceState::IndirectBuffer,
+        }]));
+        list.push(GuestCommand::BindComputePipeline(GuestPipelineId(2)));
+        list.push(GuestCommand::DispatchIndirect {
+            indirect_buffer: GuestBufferId(4),
+            offset: 0,
+        });
+        let sched = validate_and_lower_command_list(&list).expect("DispatchIndirect valid");
+        assert_eq!(sched.compute_dispatch_count, 1);
+
+        // Missing IndirectBuffer barrier must fail.
+        let mut bad = sample_valid_list();
+        bad.register_buffer(
+            GuestBufferId(4),
+            GuestBufferDesc {
+                size_bytes: 32,
+                element_count: 2,
+                stride_bytes: 16,
+                role: GuestBufferRole::IndirectArgs,
+                initial_state: GuestResourceState::Undefined,
+            },
+        );
+        bad.register_pipeline(
+            GuestPipelineId(2),
+            GuestPipelineDesc {
+                kind: GuestPipelineKind::Compute,
+            },
+        );
+        bad.push(GuestCommand::BindComputePipeline(GuestPipelineId(2)));
+        bad.push(GuestCommand::DispatchIndirect {
+            indirect_buffer: GuestBufferId(4),
+            offset: 0,
+        });
+        assert!(validate_and_lower_command_list(&bad).is_err());
+
+        // Pre-clamp bounds must preserve {4, 1, 1} and clamp {999_999_999, 1, 1}.
+        let raw = [
+            DispatchIndirectArgs { x: 4, y: 1, z: 1 },
+            DispatchIndirectArgs {
+                x: 999_999_999,
+                y: 1,
+                z: 1,
+            },
+        ];
+        let bounds = IndirectComputeBounds::from_device_and_cap(
+            [2_147_483_647, 65_535, 65_535],
+            [64, 64, 64],
+        );
+        let (clamped, rep) = preclamp_indirect_compute_args_cpu(&raw, bounds);
+        assert_eq!(rep.total_dispatches, 2);
+        assert_eq!(rep.passed_dispatches, 1);
+        assert_eq!(rep.clamped_dispatches, 1);
+        assert_eq!(clamped[0], DispatchIndirectArgs { x: 4, y: 1, z: 1 });
+        assert_eq!(clamped[1], DispatchIndirectArgs { x: 64, y: 1, z: 1 });
     }
 }
