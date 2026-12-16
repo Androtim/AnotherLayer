@@ -330,6 +330,7 @@ struct LinuxExecEnv {
     next_class_atom: AtomicU32,
     suspended_threads: Mutex<BTreeMap<u64, SuspendedResumeSignal>>,
     thread_os_tids: Mutex<BTreeMap<u64, u32>>,
+    active_workers: (Mutex<usize>, Condvar),
     pinned_pdata: Mutex<BTreeMap<u64, Pin<Box<RuntimeFunctionEntry>>>>,
     hle_thunks: Mutex<BTreeMap<(String, String), u64>>,
     synthetic_hmods: Mutex<BTreeMap<String, u64>>,
@@ -907,12 +908,11 @@ unsafe extern "win64" fn hle_terminate_process(h_process: *mut c_void, exit_code
 }
 
 unsafe extern "win64" fn hle_exit_thread(exit_code: u32) -> ! {
-    if let Some(env) = LinuxExecEnv::get_env() {
+    if let Some((base, cbs)) = LinuxExecEnv::get_env().map(|env| {
         env.recorder
             .record_hle_call("KERNEL32.dll", "ExitThread", HleCallDisposition::Handled);
-        let cbs = env.tls_callback_vas.clone();
-        let base = env.guest_base;
-        drop(env);
+        (env.guest_base, env.tls_callback_vas.clone())
+    }) {
         run_tls_callbacks(&cbs, base, 3);
     }
     exit_current_guest_thread(exit_code)
@@ -1808,6 +1808,25 @@ unsafe extern "win64" fn hle_global_unlock(_h_mem: *mut c_void) -> i32 {
 
 // ---- Threading, Sync, TLS/FLS, Fibers, CriticalSection ----
 
+struct WorkerActiveGuard {
+    env: Arc<LinuxExecEnv>,
+}
+
+impl Drop for WorkerActiveGuard {
+    fn drop(&mut self) {
+        let mut count = self
+            .env
+            .active_workers
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.env.active_workers.1.notify_all();
+        }
+    }
+}
+
 struct LinuxWorkerThreadArgs {
     env: Arc<LinuxExecEnv>,
     start_addr: u64,
@@ -1831,9 +1850,22 @@ unsafe extern "win64" fn hle_create_thread(
     let Some(env) = LinuxExecEnv::get_env() else {
         return ptr::null_mut();
     };
+    if env.guest_exited.load(Ordering::Acquire) {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return ptr::null_mut();
+    }
     let suspended = (creation_flags & 0x0000_0004) != 0;
     let gate = suspended.then(|| Arc::new((Mutex::new(true), Condvar::new())));
     let tid_tx = Arc::new((Mutex::new(None), Condvar::new()));
+
+    {
+        let mut count = env
+            .active_workers
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *count += 1;
+    }
 
     let worker_args = LinuxWorkerThreadArgs {
         env: Arc::clone(&env),
@@ -1846,6 +1878,9 @@ unsafe extern "win64" fn hle_create_thread(
     let Ok((handle, fallback_tid)) = env.threading.spawn_thread(
         "al-guest-worker",
         Box::new(move || {
+            let _worker_guard = WorkerActiveGuard {
+                env: Arc::clone(&worker_args.env),
+            };
             let teb = GuestTeb::install_with_context(
                 Some(Arc::clone(&worker_args.env.peb)),
                 worker_args.env.tls_template.as_ref(),
@@ -1872,6 +1907,9 @@ unsafe extern "win64" fn hle_create_thread(
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
             }
+            if worker_args.env.guest_exited.load(Ordering::Acquire) {
+                return 0;
+            }
             let Ok(_teb) = teb else {
                 return 1;
             };
@@ -1891,6 +1929,15 @@ unsafe extern "win64" fn hle_create_thread(
         }),
         &env.recorder,
     ) else {
+        let mut count = env
+            .active_workers
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            env.active_workers.1.notify_all();
+        }
         set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return ptr::null_mut();
     };
@@ -7221,6 +7268,7 @@ pub(super) fn run_native_linux64(
         next_class_atom: AtomicU32::new(0xC001),
         suspended_threads: Mutex::new(BTreeMap::new()),
         thread_os_tids: Mutex::new(BTreeMap::new()),
+        active_workers: (Mutex::new(0), Condvar::new()),
         pinned_pdata: Mutex::new(BTreeMap::new()),
         hle_thunks: Mutex::new(BTreeMap::new()),
         synthetic_hmods: Mutex::new(synthetic_hmods),
@@ -7424,6 +7472,49 @@ pub(super) fn run_native_linux64(
             format!("failed spawning Linux guest main thread: {err}"),
         )),
     };
+
+    env.guest_exited.store(true, Ordering::Release);
+    {
+        let gates: Vec<_> = std::mem::take(
+            &mut *env
+                .suspended_threads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+        .into_values()
+        .collect();
+        for gate in gates {
+            let mut paused = gate
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *paused = false;
+            gate.1.notify_all();
+        }
+    }
+    {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let mut count = env
+            .active_workers
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *count > 0 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let (next, tr) = env
+                .active_workers
+                .1
+                .wait_timeout(count, rem)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            count = next;
+            if tr.timed_out() {
+                break;
+            }
+        }
+    }
 
     {
         let mut active = ACTIVE_ENV

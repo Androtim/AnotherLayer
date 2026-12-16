@@ -5055,30 +5055,22 @@ mod tests {
     mod linux_e2e_tests {
         use super::*;
 
-        fn emit_prolog(asm: &mut X64Asm<'_>, stack_alloc: u8) {
-            // push rbp; mov rbp, rsp; push rbx; push rsi; push rdi; sub rsp, imm8
-            asm.emit(&[
-                0x55,
-                0x48,
-                0x89,
-                0xE5,
-                0x53,
-                0x56,
-                0x57,
-                0x48,
-                0x83,
-                0xEC,
-                stack_alloc,
-            ]);
+        fn emit_prolog(asm: &mut X64Asm<'_>, stack_alloc: u32) {
+            // push rbp; mov rbp, rsp; push rbx; push rsi; push rdi; sub rsp, imm32
+            // (imm32 avoids the imm8 sign-extension trap when stack_alloc > 127).
+            asm.emit(&[0x55, 0x48, 0x89, 0xE5, 0x53, 0x56, 0x57, 0x48, 0x81, 0xEC]);
+            asm.emit(&stack_alloc.to_le_bytes());
         }
 
-        fn emit_ret_code(asm: &mut X64Asm<'_>, stack_alloc: u8, code: u32) {
+        fn emit_ret_code(asm: &mut X64Asm<'_>, stack_alloc: u32, code: u32) {
             asm.emit(&[0xB8]);
             asm.emit(&code.to_le_bytes());
-            asm.emit(&[0x48, 0x83, 0xC4, stack_alloc, 0x5F, 0x5E, 0x5B, 0x5D, 0xC3]);
+            asm.emit(&[0x48, 0x81, 0xC4]);
+            asm.emit(&stack_alloc.to_le_bytes());
+            asm.emit(&[0x5F, 0x5E, 0x5B, 0x5D, 0xC3]);
         }
 
-        fn emit_fail_blocks(asm: &mut X64Asm<'_>, stack_alloc: u8) {
+        fn emit_fail_blocks(asm: &mut X64Asm<'_>, stack_alloc: u32) {
             let jumps = std::mem::take(&mut asm.fail_jumps);
             for (imm_off, code) in jumps {
                 let target_rva = asm.cur_rva();
@@ -5252,7 +5244,7 @@ mod tests {
             // EntryPoint at RVA 0x1000
             let code_len = {
                 let mut asm = X64Asm::new(&mut img, 0x1000, 0x1000);
-                let frame = 0x48u8; // 4 pushes (32B) + 8B retaddr + 0x48 = 112B (aligned % 16 == 0)
+                let frame = 0x48u32; // 4 pushes (32B) + 8B retaddr + 0x48 = 112B (aligned % 16 == 0)
                 emit_prolog(&mut asm, frame);
 
                 // 1. Verify .tls callback executed during attach (0x3080 == 0xCAFE_BABE_1234_5678)
@@ -5425,15 +5417,19 @@ mod tests {
             write_utf16_z(&mut img, 0x2300, &io_path_str);
             img[0x2500..0x2504].copy_from_slice(b"AL64");
 
-            // WndProc at RVA 0x1600 -> tail jump to DefWindowProcW
+            const WORKER_RVA: u32 = 0x1800;
+            const WNDPROC_RVA: u32 = 0x1A00;
+
+            // WndProc at RVA 0x1A00 -> tail jump to DefWindowProcW
             {
-                let mut wp = X64Asm::new(&mut img, 0x1600, 0x1600);
+                let mut wp = X64Asm::new(&mut img, WNDPROC_RVA as usize, WNDPROC_RVA);
                 wp.emit_rip_disp32(&[0xFF, 0x25], uiat("DefWindowProcW")); // jmp qword ptr [iat]
+                assert!(wp.cur_rva() <= 0x2000, "WndProc overflowed .text");
             }
 
-            // Worker thread proc at RVA 0x1480(param = rcx = h_event)
+            // Worker thread proc at RVA 0x1800(param = rcx = h_event)
             {
-                let mut wa = X64Asm::new(&mut img, 0x1480, 0x1480);
+                let mut wa = X64Asm::new(&mut img, WORKER_RVA as usize, WORKER_RVA);
                 wa.emit(&[0x55, 0x48, 0x89, 0xE5, 0x53, 0x48, 0x83, 0xEC, 0x28]); // 2 pushes + 8B + 0x28 = 64 (aligned!)
                 wa.emit(&[0x48, 0x89, 0xCB]); // mov rbx, rcx (h_event)
 
@@ -5458,12 +5454,16 @@ mod tests {
                 wa.emit_rip_disp32(&[0xFF, 0x15], kiat("SetEvent"));
                 wa.emit(&[0xB9, 7, 0, 0, 0]);
                 wa.emit_rip_disp32(&[0xFF, 0x15], kiat("ExitThread"));
+                assert!(
+                    wa.cur_rva() <= WNDPROC_RVA,
+                    "worker proc overflowed into WndProc"
+                );
             }
 
             // Main EntryPoint at RVA 0x1000
             let code_len = {
                 let mut asm = X64Asm::new(&mut img, 0x1000, 0x1000);
-                let frame = 0xC8u8; // 4 pushes + 8B + 200 = 240 (15*16)
+                let frame = 0xC8u32; // 4 pushes + 8B + 200 = 240 (15*16)
                 emit_prolog(&mut asm, frame);
 
                 // Record main TID in [rsp+0xB4]
@@ -5504,12 +5504,12 @@ mod tests {
                 asm.emit(&[0x48, 0x89, 0xC6, 0x48, 0x85, 0xF6]);
                 asm.jcc_fail(0x84, 34);
 
-                // 3. CreateThread(NULL, 0, 0x1480, rsi, 0, &worker_tid) -> rbx = h_thread
+                // 3. CreateThread(NULL, 0, WORKER_RVA, rsi, 0, &worker_tid) -> rbx = h_thread
                 asm.emit(&[0x48, 0xC7, 0x44, 0x24, 0x20, 0, 0, 0, 0]); // arg5 = 0
                 asm.emit(&[0x48, 0x8D, 0x84, 0x24, 0xB8, 0x00, 0x00, 0x00]); // lea rax, [rsp+0xB8]
                 asm.emit(&[0x48, 0x89, 0x44, 0x24, 0x28]); // arg6 = &tid
                 asm.emit(&[0x31, 0xC9, 0x31, 0xD2]);
-                asm.emit_rip_disp32(&[0x4C, 0x8D, 0x05], 0x1480); // lea r8, [rip->worker]
+                asm.emit_rip_disp32(&[0x4C, 0x8D, 0x05], WORKER_RVA); // lea r8, [rip->worker]
                 asm.emit(&[0x49, 0x89, 0xF1]); // mov r9, rsi (param = h_event)
                 asm.emit_rip_disp32(&[0xFF, 0x15], kiat("CreateThread"));
                 asm.emit(&[0x48, 0x89, 0xC3, 0x48, 0x85, 0xDB]);
@@ -5613,7 +5613,7 @@ mod tests {
                     asm.emit(&0u32.to_le_bytes());
                 }
                 asm.emit(&[0xC7, 0x44, 0x24, 0x60, 80, 0, 0, 0]); // cbSize = 80
-                asm.emit_rip_disp32(&[0x48, 0x8D, 0x05], 0x1600); // WndProc
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x05], WNDPROC_RVA); // WndProc
                 asm.emit(&[0x48, 0x89, 0x44, 0x24, 0x68]); // lpfnWndProc (+0x08)
                 asm.emit_rip_disp32(&[0x48, 0x8D, 0x05], 0x2200); // lpszClassName
                 asm.emit(&[0x48, 0x89, 0x84, 0x24, 0xA0, 0x00, 0x00, 0x00]); // +0x40 -> +0xA0
@@ -5672,6 +5672,12 @@ mod tests {
                 // Return 77 cleanly via EntryReturn
                 emit_ret_code(&mut asm, frame, 77);
                 emit_fail_blocks(&mut asm, frame);
+                assert!(
+                    asm.cur_rva() <= WORKER_RVA,
+                    "main entry code (0x{:x}) overflowed into worker (0x{:x})",
+                    asm.cur_rva(),
+                    WORKER_RVA
+                );
                 asm.cursor as u32
             };
             write_u32(&mut img, 0x5004, 0x1000 + code_len);

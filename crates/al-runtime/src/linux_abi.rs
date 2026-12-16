@@ -1500,13 +1500,13 @@ impl Drop for GuestSignalBridge {
             if guard.ref_count == 0 {
                 let old_segv = guard.old_segv;
                 let old_bus = guard.old_bus;
-                OLD_SIGSEGV_PTR.store(0, Ordering::Release);
-                OLD_SIGBUS_PTR.store(0, Ordering::Release);
-                // SAFETY: restores the original handlers captured on `install`.
+                // SAFETY: restore original handlers before clearing fallback pointers.
                 unsafe {
                     let _ = sigaction(SIGSEGV, &raw const old_segv, ptr::null_mut());
                     let _ = sigaction(SIGBUS, &raw const old_bus, ptr::null_mut());
                 }
+                OLD_SIGSEGV_PTR.store(0, Ordering::Release);
+                OLD_SIGBUS_PTR.store(0, Ordering::Release);
             }
         }
     }
