@@ -1613,10 +1613,20 @@ mod win64_exec {
             != 0
     }
 
-    fn is_direct_unwind_intrinsic(sym_name: &str) -> bool {
+    // Spec: https://learn.microsoft.com/en-us/cpp/build/prolog-and-epilog#chkstk
+    // Unwind intrinsics and stack-probe helpers (`__chkstk` takes probe size in RAX and must
+    // preserve all registers and RFLAGS) must never be wrapped in `emit_counter_tail_jump`.
+    pub(super) fn is_direct_unwind_intrinsic(sym_name: &str) -> bool {
         matches!(
             sym_name,
-            "RtlCaptureContext" | "RtlUnwindEx" | "RtlVirtualUnwind" | "__C_specific_handler"
+            "RtlCaptureContext"
+                | "RtlRestoreContext"
+                | "RtlUnwindEx"
+                | "RtlVirtualUnwind"
+                | "__C_specific_handler"
+                | "__chkstk"
+                | "_chkstk"
+                | "___chkstk_ms"
         )
     }
 
@@ -1818,6 +1828,7 @@ mod win64_exec {
         GetModuleHandleExW(flags, name, out_mod)
     }
 
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-getmodulefilenamea
     unsafe extern "win64" fn hle_get_module_file_name_a(
         h_module: *mut c_void,
         buf: *mut u8,
@@ -1825,13 +1836,23 @@ mod win64_exec {
     ) -> u32 {
         if let Some(env) = ExternalExecEnv::get_env() {
             if h_module.is_null() || (h_module as usize as u64) == env.guest_base {
+                if size == 0 || buf.is_null() {
+                    SetLastError(122); // ERROR_INSUFFICIENT_BUFFER
+                    return 0;
+                }
+                let written = write_cstr_buf(buf, size as usize, &env.guest_exe_path);
+                if env.guest_exe_path.len() >= size as usize {
+                    SetLastError(122); // ERROR_INSUFFICIENT_BUFFER
+                    return size;
+                }
                 SetLastError(0);
-                return write_cstr_buf(buf, size as usize, &env.guest_exe_path);
+                return written;
             }
         }
         GetModuleFileNameA(h_module, buf, size)
     }
 
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-getmodulefilenamew
     unsafe extern "win64" fn hle_get_module_file_name_w(
         h_module: *mut c_void,
         buf: *mut u16,
@@ -1839,8 +1860,18 @@ mod win64_exec {
     ) -> u32 {
         if let Some(env) = ExternalExecEnv::get_env() {
             if h_module.is_null() || (h_module as usize as u64) == env.guest_base {
+                if size == 0 || buf.is_null() {
+                    SetLastError(122); // ERROR_INSUFFICIENT_BUFFER
+                    return 0;
+                }
+                let needed = env.guest_exe_path.encode_utf16().count();
+                let written = write_wstr_buf(buf, size as usize, &env.guest_exe_path);
+                if needed >= size as usize {
+                    SetLastError(122); // ERROR_INSUFFICIENT_BUFFER
+                    return size;
+                }
                 SetLastError(0);
-                return write_wstr_buf(buf, size as usize, &env.guest_exe_path);
+                return written;
             }
         }
         GetModuleFileNameW(h_module, buf, size)
@@ -4526,20 +4557,29 @@ mod win64_exec {
         if !mapped.is_wx_finalized() || !arena.is_finalized() {
             violations += 1;
         }
+        let check_addr_rwx = |addr: u64| -> bool {
+            let mut mbi = MemoryBasicInformation::default();
+            let ok = unsafe {
+                VirtualQuery(
+                    addr as usize as *const c_void,
+                    &mut mbi,
+                    std::mem::size_of::<MemoryBasicInformation>(),
+                )
+            };
+            ok > 0 && (mbi.protect & PAGE_EXECUTE_READWRITE) != 0
+        };
+        if check_addr_rwx(mapped.base_addr()) {
+            violations += 1;
+        }
         for sec in mapped.section_protections() {
             if sec.protection == PageProtection::ExecuteRead && sec.mapped_bytes == 0 {
                 violations += 1;
             }
+            if sec.mapped_bytes > 0 && check_addr_rwx(mapped.base_addr() + u64::from(sec.rva)) {
+                violations += 1;
+            }
         }
-        let mut mbi = MemoryBasicInformation::default();
-        let ok = unsafe {
-            VirtualQuery(
-                mapped.base_addr() as usize as *const c_void,
-                &mut mbi,
-                std::mem::size_of::<MemoryBasicInformation>(),
-            )
-        };
-        if ok > 0 && mbi.protect == PAGE_EXECUTE_READWRITE {
+        if check_addr_rwx(arena.base_addr()) {
             violations += 1;
         }
         violations
@@ -4921,5 +4961,26 @@ mod tests {
                 "expected HleIntercepted for {dll}!{sym}"
             );
         }
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn chkstk_and_unwind_intrinsics_bypass_counter_tail_jump() {
+        for sym in [
+            "__chkstk",
+            "_chkstk",
+            "___chkstk_ms",
+            "RtlRestoreContext",
+            "RtlCaptureContext",
+            "RtlUnwindEx",
+            "RtlVirtualUnwind",
+            "__C_specific_handler",
+        ] {
+            assert!(
+                win64_exec::is_direct_unwind_intrinsic(sym),
+                "{sym} must bypass RAX-clobbering counter tail-jump"
+            );
+        }
+        assert!(!win64_exec::is_direct_unwind_intrinsic("GetTickCount64"));
     }
 }
