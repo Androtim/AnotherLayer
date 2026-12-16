@@ -9,6 +9,19 @@
 // Spec: https://microsoft.github.io/DirectX-Specs/d3d/ResourceBinding.html
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_4/nn-dxgi1_4-idxgiadapter3
 
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_feature_data_shader_model
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d_shader_model
+// Spec: https://learn.microsoft.com/en-us/windows/win32/seccrypto/common-hresult-values
+#[cfg(any(windows, test))]
+fn shader_model(mut query: impl FnMut(u32) -> Result<u32, i32>) -> Result<(u8, u8), i32> {
+    // Older runtimes can reject an unknown maximum instead of capping it.
+    let model = match query(0x67) {
+        Err(hr) if hr == 0x8007_0057u32 as i32 => query(0x66)?,
+        result => result?,
+    };
+    Ok((((model >> 4) & 0xF) as u8, (model & 0xF) as u8))
+}
+
 #[cfg(any(windows, test))]
 fn unpack_rgba8(src: &[u8], width: usize, height: usize, pitch: usize) -> Option<Vec<u8>> {
     let row = width.checked_mul(4)?;
@@ -1014,30 +1027,44 @@ mod imp {
                 }
             }
 
+            // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-checkfeaturesupport
+            // Spec: https://github.com/microsoft/DirectX-Headers/blob/bd514ce9b0c3504610e27a5d51a2f9c31063c281/include/directx/d3d12.idl#L4049-L4092
             // Query D3D12 capabilities via ID3D12Device::CheckFeatureSupport (slot 13).
             type FnCheckFeatureSupport =
                 unsafe extern "system" fn(*mut ComObj, u32, *mut c_void, u32) -> Hresult;
             let check_feat: FnCheckFeatureSupport = unsafe { vtbl_slot(device, 13) };
 
-            let mut sm_data = D3d12FeatureDataShaderModel {
-                highest_shader_model: 0x67,
-            };
-            let (sm_major, sm_minor) = if unsafe {
-                check_feat(
-                    device,
-                    D3D12_FEATURE_SHADER_MODEL,
-                    (&raw mut sm_data).cast(),
-                    std::mem::size_of::<D3d12FeatureDataShaderModel>() as u32,
+            let (sm_major, sm_minor) = super::shader_model(|highest_shader_model| {
+                let mut data = D3d12FeatureDataShaderModel {
+                    highest_shader_model,
+                };
+                // SAFETY: live device, matching writable feature structure and byte count.
+                let hr = unsafe {
+                    check_feat(
+                        device,
+                        D3D12_FEATURE_SHADER_MODEL,
+                        (&raw mut data).cast(),
+                        std::mem::size_of_val(&data) as u32,
+                    )
+                };
+                if hr == S_OK {
+                    Ok(data.highest_shader_model)
+                } else {
+                    Err(hr)
+                }
+            })
+            .map_err(|hr| {
+                // SAFETY: both owned references are live, with no child queues yet.
+                unsafe {
+                    com_release(device);
+                    com_release(adapter3);
+                }
+                AlError::new(
+                    ErrorKind::Unsupported,
+                    "rhi::d3d12",
+                    format!("CheckFeatureSupport(SHADER_MODEL) failed: 0x{hr:08x}"),
                 )
-            } == S_OK
-            {
-                (
-                    ((sm_data.highest_shader_model >> 4) & 0xF) as u8,
-                    (sm_data.highest_shader_model & 0xF) as u8,
-                )
-            } else {
-                (6, 0)
-            };
+            })?;
 
             let mut opts: D3d12FeatureDataOptions = unsafe { zeroed() };
             let binding_tier = if unsafe {
@@ -1405,6 +1432,29 @@ pub use imp::{
 mod tests {
     use super::*;
     use al_core::ErrorKind;
+
+    #[test]
+    fn retries_only_unknown_shader_models() {
+        let mut attempted = Vec::new();
+        let model = shader_model(|max| {
+            attempted.push(max);
+            if max == 0x67 {
+                Err(0x8007_0057u32 as i32)
+            } else {
+                Ok(max)
+            }
+        });
+        assert_eq!(model, Ok((6, 6)));
+        assert_eq!(attempted, [0x67, 0x66]);
+        assert_eq!(shader_model(|_| Ok(0x65)), Ok((6, 5)));
+        assert_eq!(
+            shader_model(|max| {
+                assert_eq!(max, 0x67);
+                Err(-1)
+            }),
+            Err(-1)
+        );
+    }
 
     #[test]
     fn readback_ignores_padding_and_rejects_malformed_footprints() {

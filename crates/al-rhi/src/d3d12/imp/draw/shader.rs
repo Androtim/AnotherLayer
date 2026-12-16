@@ -1,5 +1,5 @@
 //! Runtime-only dependency: d3dcompiler_47.dll with D3DCompile support for
-//! rootsig_1_0 and Shader Model 5.0. No offline SDK, headers or shader blobs.
+//! rootsig_1_0 and Shader Model 5.1. No offline SDK, headers or shader blobs.
 use super::*;
 use std::ffi::CStr;
 
@@ -154,11 +154,12 @@ impl Shaders {
     pub(super) fn build(extra: &str, pixel: &str) -> Result<Self, AlError> {
         // Spec: https://learn.microsoft.com/en-us/windows/win32/direct3d12/specifying-root-signatures-in-hlsl
         let definition = format!("#define Layout \"RootConstants(num32BitConstants=48, b0, visibility=SHADER_VISIBILITY_VERTEX){extra}\"\n");
+        // Spec: https://learn.microsoft.com/en-us/windows/win32/direct3d12/porting-from-direct3d-11-to-direct3d-12
         let compiler = Compiler::open()?;
         Ok(Self {
             root: compiler.compile(&definition, c"Layout", c"rootsig_1_0")?,
-            vs: compiler.compile(VERTEX, c"vs", c"vs_5_0")?,
-            ps: compiler.compile(pixel, c"ps", c"ps_5_0")?,
+            vs: compiler.compile(VERTEX, c"vs", c"vs_5_1")?,
+            ps: compiler.compile(pixel, c"ps", c"ps_5_1")?,
         })
     }
 }
@@ -169,6 +170,6 @@ fn system_compiler_accepts_gradient_and_rejects_bad_source() {
     assert!(!shaders.root.is_empty() && !shaders.vs.is_empty() && !shaders.ps.is_empty());
     assert!(Compiler::open()
         .unwrap()
-        .compile("", c"ps", c"ps_5_0")
+        .compile("", c"ps", c"ps_5_1")
         .is_err());
 }
