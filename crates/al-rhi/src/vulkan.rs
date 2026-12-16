@@ -4034,7 +4034,9 @@ impl Drop for VulkanDevice {
         // A timed-out driver may still be using the device. If a final poll
         // fails, leave it to process teardown rather than freeing live objects
         // or turning a bounded draw into an unbounded vkDeviceWaitIdle.
-        if self.retire_pending_draw().is_err() {
+        // A lost device still requires destruction once the draw has retired.
+        let _ = self.retire_pending_draw();
+        if self.pending_draw.is_some() {
             return;
         }
         unsafe {

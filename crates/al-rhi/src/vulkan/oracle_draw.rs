@@ -57,6 +57,15 @@ pub(super) fn check(op: &str, result: VkResult) -> Result<(), AlError> {
     }
 }
 
+// Spec: https://docs.vulkan.org/spec/latest/chapters/devsandqueues.html#devsandqueues-lost-device
+// Device loss ends resource use, but never makes a wait successful.
+fn finish_wait(result: VkResult, retire: impl FnOnce()) -> Result<(), AlError> {
+    if matches!(result, VK_SUCCESS | VK_ERROR_DEVICE_LOST) {
+        retire();
+    }
+    check("vkWaitForFences(oracle)", result)
+}
+
 impl OracleDraw {
     pub(super) fn image(
         &mut self,
@@ -223,21 +232,7 @@ impl OracleDraw {
         }
         with_readback_budget(allocator, recorder, FRAME_BYTES, || {
             self.pending = dev.submit_with_fence(self.cmd)?;
-            // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/vkWaitForFences.html
-            // SAFETY: pending refers to the fence from this command's submission.
-            let result = unsafe {
-                (dev.device_fns.wait_for_fences)(
-                    dev.device,
-                    1,
-                    &self.pending,
-                    VK_TRUE,
-                    DRAW_TIMEOUT_NS,
-                )
-            };
-            if result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST {
-                self.retire_fence(dev);
-            }
-            check("vkWaitForFences(oracle)", result)?;
+            self.wait(dev, DRAW_TIMEOUT_NS)?;
 
             let mut ptr = ptr::null_mut();
             // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkStructureType.html
@@ -282,11 +277,17 @@ impl OracleDraw {
         })
     }
 
-    fn retire_fence(&mut self, dev: &VulkanDevice) {
-        // Spec: https://docs.vulkan.org/spec/latest/chapters/devsandqueues.html#devsandqueues-lost-device
-        // SAFETY: only called on completion or device loss (equivalent for retirement).
-        unsafe { (dev.device_fns.destroy_fence)(dev.device, self.pending, ptr::null()) };
-        self.pending = VK_NULL_HANDLE;
+    fn wait(&mut self, dev: &VulkanDevice, timeout_ns: u64) -> Result<(), AlError> {
+        // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/vkWaitForFences.html
+        // SAFETY: pending refers to the fence from this command's submission.
+        let result = unsafe {
+            (dev.device_fns.wait_for_fences)(dev.device, 1, &self.pending, VK_TRUE, timeout_ns)
+        };
+        finish_wait(result, || {
+            // SAFETY: execution is complete or the device was lost.
+            unsafe { (dev.device_fns.destroy_fence)(dev.device, self.pending, ptr::null()) };
+            self.pending = VK_NULL_HANDLE;
+        })
     }
 
     pub(super) fn finish(self, dev: &mut VulkanDevice) -> OracleStats {
@@ -378,16 +379,9 @@ impl VulkanDevice {
 
     pub(super) fn retire_pending_draw(&mut self) -> Result<(), AlError> {
         if let Some(mut draw) = self.pending_draw.take() {
-            // SAFETY: this fence and all submitted resources were retained on timeout.
-            let result = unsafe {
-                (self.device_fns.wait_for_fences)(self.device, 1, &draw.pending, VK_TRUE, 0)
-            };
-            if result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST {
-                self.pending_draw = Some(draw);
-                return check("oracle still pending", result);
-            }
-            draw.retire_fence(self);
-            draw.destroy(self);
+            let result = draw.wait(self, 0);
+            draw.finish(self);
+            return result;
         }
         Ok(())
     }
@@ -554,6 +548,22 @@ pub(super) fn geometry(texture: Option<VkImage>) -> Result<Geometry, AlError> {
 mod tests {
     use super::*;
     use crate::allocator::AllocatorConfig;
+
+    #[test]
+    fn oracle_wait_preserves_timeouts_and_propagates_device_loss() {
+        // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkResult.html
+        const VK_TIMEOUT: VkResult = 2;
+        for (result, complete, success) in [
+            (VK_TIMEOUT, false, false),
+            (VK_ERROR_DEVICE_LOST, true, false),
+            (VK_SUCCESS, true, true),
+        ] {
+            let mut retired = false;
+            let status = finish_wait(result, || retired = true);
+            assert_eq!(retired, complete);
+            assert_eq!(status.is_ok(), success);
+        }
+    }
 
     #[test]
     fn m2_records_clear_triangle_and_quad_uploads_and_host_latency() {
