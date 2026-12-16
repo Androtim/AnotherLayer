@@ -236,7 +236,7 @@ mod imp {
     use std::mem::zeroed;
     use std::ptr;
     use std::sync::OnceLock;
-    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+    use std::time::Instant;
 
     type Hresult = i32;
     mod draw;
@@ -1330,16 +1330,7 @@ mod imp {
         }
 
         fn query_memory_budget(&self) -> Result<MemoryBudgetSnapshot, AlError> {
-            let (budget_bytes, used_bytes, _, _) = self.query_video_memory_details()?;
-            let timestamp_ns = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(1, |d| d.as_nanos() as u64);
-            Ok(MemoryBudgetSnapshot {
-                used_bytes,
-                budget_bytes,
-                external_process_bytes: 0,
-                timestamp_ns,
-            })
+            Ok(self.query_budget_with_reservations()?.0)
         }
 
         fn create_command_queue(
@@ -1454,10 +1445,43 @@ pub use imp::{
     DxgiDisplayProbe,
 };
 
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_4/ns-dxgi1_4-dxgi_query_video_memory_info
+fn dxgi_budget_sample(
+    (budget_bytes, used_bytes, available, reserved): (u64, u64, u64, u64),
+) -> (crate::MemoryBudgetSnapshot, u64, u64) {
+    let timestamp_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| d.as_nanos() as u64);
+    let snapshot = crate::MemoryBudgetSnapshot {
+        used_bytes,
+        budget_bytes,
+        external_process_bytes: 0,
+        timestamp_ns,
+    };
+    (snapshot, available, reserved)
+}
+
+impl D3D12Device {
+    /// Returns one DXGI budget sample, bytes available for reservation and bytes reserved.
+    pub fn query_budget_with_reservations(
+        &self,
+    ) -> Result<(crate::MemoryBudgetSnapshot, u64, u64), al_core::AlError> {
+        self.query_video_memory_details().map(dxgi_budget_sample)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use al_core::ErrorKind;
+
+    #[test]
+    fn dxgi_sample_preserves_budget_usage_and_reservations_together() {
+        let (snapshot, available, reserved) = dxgi_budget_sample((4096, 1024, 512, 64));
+        assert_eq!((snapshot.budget_bytes, snapshot.used_bytes), (4096, 1024));
+        assert_eq!((available, reserved), (512, 64));
+        assert!(!dxgi_budget_sample((0, 1024, 512, 64)).0.is_valid());
+    }
 
     #[test]
     fn oracle_fence_accepts_late_completion_only_after_successful_signal() {

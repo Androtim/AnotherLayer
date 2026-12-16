@@ -1001,9 +1001,7 @@ fn run_m2_d3d(
     let d3d_fence = d3d_dev.create_fence(0)?;
     d3d_dev.signal_fence(d3d_fence, 1)?;
 
-    let (d3d_budget_b, d3d_usage_b, d3d_avail_res_b, d3d_cur_res_b) =
-        d3d_dev.query_video_memory_details()?;
-    let d3d_budget = d3d_dev.query_memory_budget()?;
+    let (d3d_budget, d3d_avail_res_b, d3d_cur_res_b) = d3d_dev.query_budget_with_reservations()?;
     let d3d_actuators = alloc.update_adaptive_budget(ctrl, &d3d_budget, Some(recorder))?;
     let d3d_caps = d3d_dev
         .capabilities()
@@ -1017,8 +1015,8 @@ fn run_m2_d3d(
         d3d_caps.resource_binding_tier,
         d3d_caps.dxr_tier,
         format_luid_hex(&d3d_dev.capabilities().adapter_luid),
-        d3d_budget_b / (1024 * 1024),
-        d3d_usage_b / (1024 * 1024),
+        d3d_budget.budget_bytes / (1024 * 1024),
+        d3d_budget.used_bytes / (1024 * 1024),
         d3d_avail_res_b / (1024 * 1024),
         d3d_actuators.pressure_level
     );
@@ -1092,9 +1090,13 @@ fn run_m2_d3d(
     let _ = writeln!(
         full_json,
         "      \"memory_budget_bytes\": {},",
-        d3d_budget_b
+        d3d_budget.budget_bytes
     );
-    let _ = writeln!(full_json, "      \"memory_used_bytes\": {},", d3d_usage_b);
+    let _ = writeln!(
+        full_json,
+        "      \"memory_used_bytes\": {},",
+        d3d_budget.used_bytes
+    );
     let _ = writeln!(
         full_json,
         "      \"available_for_reservation_bytes\": {},",
