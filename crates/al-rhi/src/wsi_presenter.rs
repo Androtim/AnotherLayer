@@ -72,7 +72,9 @@ use al_core::{AlError, ErrorKind, FlightRecorder, SubsystemDomain, TelemetryValu
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::fs;
-use std::mem::{size_of, zeroed};
+use std::mem::size_of;
+#[cfg(windows)]
+use std::mem::zeroed;
 use std::path::PathBuf;
 use std::ptr;
 use std::time::Instant;
