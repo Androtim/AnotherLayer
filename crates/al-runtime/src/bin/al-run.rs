@@ -591,6 +591,7 @@ fn build_compat_report() -> CompatReportOutput {
         }
     }
 
+    #[allow(unused_mut)]
     let mut d3d_json = String::from("null");
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     match D3D12Device::new_best_hardware(Some(&recorder)) {
