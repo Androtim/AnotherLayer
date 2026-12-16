@@ -21,9 +21,7 @@ use crate::{
     BackendKind, CommandQueueDesc, CommandQueueHandle, CommandQueueKind, FenceHandle,
     GraphicsDevice, MemoryBudgetSnapshot, RhiCapabilities, VulkanCapabilities,
 };
-use al_core::{
-    AlError, ErrorKind, FlightRecorder, SubsystemDomain, TelemetryMemoryClass, TelemetryValue,
-};
+use al_core::{AlError, ErrorKind, FlightRecorder, SubsystemDomain, TelemetryValue};
 use oracle_draw::{geometry, GpuVertex, OracleDraw};
 use std::collections::BTreeMap;
 use std::ffi::{c_void, CStr, CString};

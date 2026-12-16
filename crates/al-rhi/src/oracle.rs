@@ -31,6 +31,36 @@ const SUBPIXEL_BITS: i64 = 4;
 const SUBPIXEL_ONE: i64 = 1 << SUBPIXEL_BITS;
 const SUBPIXEL_HALF: i64 = SUBPIXEL_ONE / 2;
 
+/// Account for a single hardware oracle readback on either backend.
+/// These handles only track the budget. The backend owns all actual GPU
+/// resources and retains them separately if a submission times out.
+pub(crate) fn with_readback_budget(
+    allocator: &mut GpuResourceAllocator,
+    recorder: Option<&FlightRecorder>,
+    bytes: u64,
+    submit: impl FnOnce() -> Result<Vec<u8>, AlError>,
+) -> Result<Vec<u8>, AlError> {
+    let src = allocator.alloc_placed(
+        TelemetryMemoryClass::DeviceLocal,
+        bytes,
+        crate::allocator::STANDARD_TEXTURE_PLACEMENT_BYTES,
+        recorder,
+    )?;
+    let charge = allocator
+        .alloc_readback_buffer(bytes, recorder)
+        .and_then(|dst| {
+            let result = allocator
+                .submit_readback(&src, &dst, bytes, recorder)
+                .and_then(|_| submit());
+            allocator.free_dma_buffer(dst.id, recorder)?;
+            result
+        });
+    // No queue references the accounting handle. Recycle it immediately
+    // without advancing the fence epoch of unrelated GPU work.
+    allocator.release_placed(src.id, allocator.completed_fence_epoch(), recorder)?;
+    charge
+}
+
 /// Resource synchronization state used in `CommandOp::Barrier`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResourceState {
@@ -1450,6 +1480,30 @@ mod tests {
             false,
             RunKind::SyntheticUnitHarness,
         ))
+    }
+
+    #[test]
+    fn readback_reuses_accounting_after_success_rejection_and_failure() {
+        let bytes = u64::from(ORACLE_TARGET_SIZE).pow(2) * 4;
+        let mut alloc = GpuResourceAllocator::new(AllocatorConfig {
+            per_frame_readback_cap_bytes: bytes,
+            reuse_cache_ceiling_bytes: crate::allocator::STANDARD_TEXTURE_PLACEMENT_BYTES,
+            ..AllocatorConfig::default()
+        });
+        with_readback_budget(&mut alloc, None, bytes, || Ok(Vec::new())).unwrap();
+        let err =
+            with_readback_budget(&mut alloc, None, bytes, || panic!("over budget")).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::BudgetExhausted);
+        alloc.begin_frame();
+        let err = with_readback_budget(&mut alloc, None, bytes, || {
+            Err(AlError::invalid_input("test", "injected failure"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(alloc.completed_fence_epoch(), 0);
+        assert_eq!(alloc.cached_reuse_count(), 1);
+        assert!(alloc.cached_reuse_bytes() <= alloc.effective_reuse_cap_bytes());
+        assert_eq!(alloc.placed_reuse_hits(), 2);
     }
 
     #[test]

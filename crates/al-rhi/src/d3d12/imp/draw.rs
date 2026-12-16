@@ -536,24 +536,10 @@ impl D3D12Device {
             check(close(list), "CommandList::Close")?;
         }
 
-        // Bookkeeping handles are distinct from the committed D3D12 resources above.
-        let placed = allocator.alloc_placed(
-            TelemetryMemoryClass::DeviceLocal,
-            bytes,
-            64 * 1024,
-            recorder,
-        )?;
-        let result = (|| {
-            let staging = allocator.alloc_readback_buffer(bytes, recorder)?;
-            let result = allocator
-                .submit_readback(&placed, &staging, bytes, recorder)
-                .and_then(|_| self.submit(objects, list))
-                .and_then(|_submission| readback(buffer, w));
-            allocator.free_dma_buffer(staging.id, recorder)?;
-            result
-        })();
-        allocator.release_placed(placed.id, 1, recorder)?;
-        let fb = result?;
+        let fb = crate::oracle::with_readback_budget(allocator, recorder, bytes, || {
+            let _submission = self.submit(objects, list)?;
+            readback(buffer, w)
+        })?;
         let hash = fnv1a_64(&fb);
         let hash_hex = format!("0x{hash:016x}");
         let sha_hex = sha256_hex(&fb);

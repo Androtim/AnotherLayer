@@ -230,9 +230,7 @@ mod imp {
         BackendKind, CommandQueueDesc, CommandQueueHandle, CommandQueueKind, D3D12Capabilities,
         FenceHandle, GraphicsDevice, MemoryBudgetSnapshot, RhiCapabilities,
     };
-    use al_core::{
-        AlError, ErrorKind, FlightRecorder, SubsystemDomain, TelemetryMemoryClass, TelemetryValue,
-    };
+    use al_core::{AlError, ErrorKind, FlightRecorder, SubsystemDomain, TelemetryValue};
     use std::collections::BTreeMap;
     use std::ffi::c_void;
     use std::mem::zeroed;

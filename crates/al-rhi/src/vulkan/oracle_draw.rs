@@ -2,8 +2,8 @@
 use super::oracle_texture::Texture;
 use super::*;
 use crate::oracle::{
-    build_oracle_gradient_triangle, build_oracle_textured_quad, CommandOp, CullMode,
-    OracleTextureHandle, ResourceState, ViewportRect, WindingOrder,
+    build_oracle_gradient_triangle, build_oracle_textured_quad, with_readback_budget, CommandOp,
+    CullMode, OracleTextureHandle, ResourceState, ViewportRect, WindingOrder,
 };
 
 // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkResult.html
@@ -221,7 +221,7 @@ impl OracleDraw {
                 ptr::null(),
             );
         }
-        with_readback_budget(allocator, recorder, || {
+        with_readback_budget(allocator, recorder, FRAME_BYTES, || {
             self.pending = dev.submit_with_fence(self.cmd)?;
             // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/vkWaitForFences.html
             // SAFETY: pending refers to the fence from this command's submission.
@@ -409,32 +409,6 @@ pub(super) fn copy_region(side: u32) -> VkBufferImageCopy {
         image_offset: [0, 0, 0],
         image_extent: [side, side, 1],
     }
-}
-
-// The allocator's accounting handles are independent of the Vulkan objects.
-// Release them after each attempt, including cap, submit and mapping failures.
-fn with_readback_budget(
-    allocator: &mut GpuResourceAllocator,
-    recorder: Option<&FlightRecorder>,
-    submit: impl FnOnce() -> Result<Vec<u8>, AlError>,
-) -> Result<Vec<u8>, AlError> {
-    let src = allocator.alloc_placed(
-        TelemetryMemoryClass::DeviceLocal,
-        FRAME_BYTES,
-        64 * 1024,
-        recorder,
-    )?;
-    let charge = allocator
-        .alloc_readback_buffer(FRAME_BYTES, recorder)
-        .and_then(|dst| {
-            let result = allocator
-                .submit_readback(&src, &dst, FRAME_BYTES, recorder)
-                .and_then(|_| submit());
-            allocator.free_dma_buffer(dst.id, recorder)?;
-            result
-        });
-    allocator.release_placed(src.id, 1, recorder)?;
-    charge
 }
 
 // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkVertexInputAttributeDescription.html
@@ -667,10 +641,12 @@ mod tests {
         let copy = copy_region(ORACLE_TARGET_SIZE);
         assert_eq!(copy.image_extent, [64, 64, 1]);
         assert_eq!((copy.buffer_row_length, copy.buffer_image_height), (0, 0));
-        with_readback_budget(&mut alloc, None, || Ok(Vec::new())).unwrap();
+        with_readback_budget(&mut alloc, None, FRAME_BYTES, || Ok(Vec::new())).unwrap();
         assert_eq!(alloc.frame_readback_bytes(), 64 * 64 * 4);
-        let err =
-            with_readback_budget(&mut alloc, None, || panic!("submitted over budget")).unwrap_err();
+        let err = with_readback_budget(&mut alloc, None, FRAME_BYTES, || {
+            panic!("submitted over budget")
+        })
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::BudgetExhausted);
         assert_eq!(alloc.readback_cap_hits(), 1);
     }
