@@ -1268,145 +1268,126 @@ fn drive_d3d12_com_sequence_cross_platform(
         std::mem::transmute_copy(&fp)
     }
 
-    type FnQI =
-        unsafe extern "system" fn(*mut GuestComObject, *const Guid, *mut *mut c_void) -> i32;
-    type FnRel = unsafe extern "system" fn(*mut GuestComObject) -> u32;
-    type FnEnum =
-        unsafe extern "system" fn(*mut GuestComObject, u32, *mut *mut GuestComObject) -> i32;
-    type FnDesc1 = unsafe extern "system" fn(*mut GuestComObject, *mut DxgiAdapterDesc1) -> i32;
-    type FnVram = unsafe extern "system" fn(
-        *mut GuestComObject,
-        u32,
-        u32,
-        *mut DxgiQueryVideoMemoryInfo,
-    ) -> i32;
-    type FnScHwnd = unsafe extern "system" fn(
-        *mut GuestComObject,
-        *mut GuestComObject,
-        u64,
-        *const DxgiSwapChainDesc1,
-        *const c_void,
-        *mut c_void,
-        *mut *mut GuestComObject,
-    ) -> i32;
-    type FnResize = unsafe extern "system" fn(*mut GuestComObject, u32, u32, u32, u32, u32) -> i32;
-    type FnGetBb = unsafe extern "system" fn(*mut GuestComObject) -> u32;
-    type FnGetBuf = unsafe extern "system" fn(
-        *mut GuestComObject,
-        u32,
-        *const Guid,
-        *mut *mut GuestComObject,
-    ) -> i32;
-    type FnPresent = unsafe extern "system" fn(*mut GuestComObject, u32, u32) -> i32;
-    type FnCq = unsafe extern "system" fn(
-        *mut GuestComObject,
-        *const D3d12CommandQueueDesc,
-        *const Guid,
-        *mut *mut GuestComObject,
-    ) -> i32;
-    type FnCa = unsafe extern "system" fn(
-        *mut GuestComObject,
-        u32,
-        *const Guid,
-        *mut *mut GuestComObject,
-    ) -> i32;
-    type FnPso = unsafe extern "system" fn(
-        *mut GuestComObject,
-        *const D3d12GraphicsPipelineStateDesc,
-        *const Guid,
-        *mut *mut GuestComObject,
-    ) -> i32;
-    type FnCl = unsafe extern "system" fn(
-        *mut GuestComObject,
-        u32,
-        u32,
-        *mut GuestComObject,
-        *mut GuestComObject,
-        *const Guid,
-        *mut *mut GuestComObject,
-    ) -> i32;
-    type FnHeap = unsafe extern "system" fn(
-        *mut GuestComObject,
-        *const D3d12DescriptorHeapDesc,
-        *const Guid,
-        *mut *mut GuestComObject,
-    ) -> i32;
-    type FnCpu = unsafe extern "system" fn(
-        *mut GuestComObject,
-        *mut D3d12CpuDescriptorHandle,
-    ) -> *mut D3d12CpuDescriptorHandle;
-    type FnRs = unsafe extern "system" fn(
-        *mut GuestComObject,
-        u32,
-        *const u8,
-        usize,
-        *const Guid,
-        *mut *mut GuestComObject,
-    ) -> i32;
-    type FnRtv = unsafe extern "system" fn(
-        *mut GuestComObject,
-        *mut GuestComObject,
-        *const c_void,
-        D3d12CpuDescriptorHandle,
-    );
-    type FnRes = unsafe extern "system" fn(
-        *mut GuestComObject,
-        *const D3d12HeapProperties,
-        u32,
-        *const D3d12ResourceDesc,
-        u32,
-        *const c_void,
-        *const Guid,
-        *mut *mut GuestComObject,
-    ) -> i32;
-    type FnMap = unsafe extern "system" fn(
-        *mut GuestComObject,
-        u32,
-        *const D3d12Range,
-        *mut *mut c_void,
-    ) -> i32;
-    type FnUnmap = unsafe extern "system" fn(*mut GuestComObject, u32, *const D3d12Range);
-    type FnGpuVa = unsafe extern "system" fn(*mut GuestComObject) -> u64;
-    type FnFence = unsafe extern "system" fn(
-        *mut GuestComObject,
-        u64,
-        u32,
-        *const Guid,
-        *mut *mut GuestComObject,
-    ) -> i32;
-    type FnBlobPtr = unsafe extern "system" fn(*mut GuestComObject) -> *mut c_void;
-    type FnBlobSize = unsafe extern "system" fn(*mut GuestComObject) -> usize;
-    type FnExec = unsafe extern "system" fn(*mut GuestComObject, u32, *const *mut GuestComObject);
-    type FnSig = unsafe extern "system" fn(*mut GuestComObject, *mut GuestComObject, u64) -> i32;
-    type FnClose = unsafe extern "system" fn(*mut GuestComObject) -> i32;
-    type FnBar = unsafe extern "system" fn(*mut GuestComObject, u32, *const D3d12ResourceBarrier);
-    type FnVp = unsafe extern "system" fn(*mut GuestComObject, u32, *const D3d12Viewport);
-    type FnSc = unsafe extern "system" fn(*mut GuestComObject, u32, *const D3d12Rect);
-    type FnOm = unsafe extern "system" fn(
-        *mut GuestComObject,
-        u32,
-        *const D3d12CpuDescriptorHandle,
-        i32,
-        *const D3d12CpuDescriptorHandle,
-    );
-    type FnClr = unsafe extern "system" fn(
-        *mut GuestComObject,
-        D3d12CpuDescriptorHandle,
-        *const [f32; 4],
-        u32,
-        *const D3d12Rect,
-    );
-    type FnSetObj = unsafe extern "system" fn(*mut GuestComObject, *mut GuestComObject);
-    type FnTopo = unsafe extern "system" fn(*mut GuestComObject, u32);
-    type FnVb =
-        unsafe extern "system" fn(*mut GuestComObject, u32, u32, *const D3d12VertexBufferView);
-    type FnDraw = unsafe extern "system" fn(*mut GuestComObject, u32, u32, u32, u32);
-    type FnEv = unsafe extern "system" fn(*mut GuestComObject, u64, *mut c_void) -> i32;
+    macro_rules! def_com_fn {
+        ($($name:ident => ($($arg:ty),* $(,)?) $(-> $ret:ty)?;)+) => {
+            $(
+                #[cfg(target_arch = "x86_64")]
+                type $name = unsafe extern "win64" fn($($arg),*) $(-> $ret)?;
+                #[cfg(not(target_arch = "x86_64"))]
+                type $name = unsafe extern "system" fn($($arg),*) $(-> $ret)?;
+            )+
+        };
+    }
+
+    def_com_fn! {
+        FnQI => (*mut GuestComObject, *const Guid, *mut *mut c_void) -> i32;
+        FnRel => (*mut GuestComObject) -> u32;
+        FnEnum => (*mut GuestComObject, u32, *mut *mut GuestComObject) -> i32;
+        FnDesc1 => (*mut GuestComObject, *mut DxgiAdapterDesc1) -> i32;
+        FnVram => (*mut GuestComObject, u32, u32, *mut DxgiQueryVideoMemoryInfo) -> i32;
+        FnScHwnd => (
+            *mut GuestComObject,
+            *mut GuestComObject,
+            u64,
+            *const DxgiSwapChainDesc1,
+            *const c_void,
+            *mut c_void,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        FnResize => (*mut GuestComObject, u32, u32, u32, u32, u32) -> i32;
+        FnGetBb => (*mut GuestComObject) -> u32;
+        FnGetBuf => (*mut GuestComObject, u32, *const Guid, *mut *mut GuestComObject) -> i32;
+        FnPresent => (*mut GuestComObject, u32, u32) -> i32;
+        FnCq => (
+            *mut GuestComObject,
+            *const D3d12CommandQueueDesc,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        FnCa => (*mut GuestComObject, u32, *const Guid, *mut *mut GuestComObject) -> i32;
+        FnPso => (
+            *mut GuestComObject,
+            *const D3d12GraphicsPipelineStateDesc,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        FnCl => (
+            *mut GuestComObject,
+            u32,
+            u32,
+            *mut GuestComObject,
+            *mut GuestComObject,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        FnHeap => (
+            *mut GuestComObject,
+            *const D3d12DescriptorHeapDesc,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        FnCpu => (*mut GuestComObject, *mut D3d12CpuDescriptorHandle) -> *mut D3d12CpuDescriptorHandle;
+        FnRs => (
+            *mut GuestComObject,
+            u32,
+            *const u8,
+            usize,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        FnRtv => (
+            *mut GuestComObject,
+            *mut GuestComObject,
+            *const c_void,
+            D3d12CpuDescriptorHandle,
+        );
+        FnRes => (
+            *mut GuestComObject,
+            *const D3d12HeapProperties,
+            u32,
+            *const D3d12ResourceDesc,
+            u32,
+            *const c_void,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        FnMap => (*mut GuestComObject, u32, *const D3d12Range, *mut *mut c_void) -> i32;
+        FnUnmap => (*mut GuestComObject, u32, *const D3d12Range);
+        FnGpuVa => (*mut GuestComObject) -> u64;
+        FnFence => (*mut GuestComObject, u64, u32, *const Guid, *mut *mut GuestComObject) -> i32;
+        FnBlobPtr => (*mut GuestComObject) -> *mut c_void;
+        FnBlobSize => (*mut GuestComObject) -> usize;
+        FnExec => (*mut GuestComObject, u32, *const *mut GuestComObject);
+        FnSig => (*mut GuestComObject, *mut GuestComObject, u64) -> i32;
+        FnClose => (*mut GuestComObject) -> i32;
+        FnBar => (*mut GuestComObject, u32, *const D3d12ResourceBarrier);
+        FnVp => (*mut GuestComObject, u32, *const D3d12Viewport);
+        FnSc => (*mut GuestComObject, u32, *const D3d12Rect);
+        FnOm => (
+            *mut GuestComObject,
+            u32,
+            *const D3d12CpuDescriptorHandle,
+            i32,
+            *const D3d12CpuDescriptorHandle,
+        );
+        FnClr => (
+            *mut GuestComObject,
+            D3d12CpuDescriptorHandle,
+            *const [f32; 4],
+            u32,
+            *const D3d12Rect,
+        );
+        FnSetObj => (*mut GuestComObject, *mut GuestComObject);
+        FnTopo => (*mut GuestComObject, u32);
+        FnVb => (*mut GuestComObject, u32, u32, *const D3d12VertexBufferView);
+        FnDraw => (*mut GuestComObject, u32, u32, u32, u32);
+        FnEv => (*mut GuestComObject, u64, *mut c_void) -> i32;
+    }
 
     let bridge = runtime.d3d12_com_bridge();
     let rec = runtime.recorder();
     let thr = runtime.threading();
-    let hwnd = runtime.invoke_iat("user32.dll", "CreateWindowExA", 0, 0, 0, 0)?;
+    let hwnd = runtime.invoke_iat_symbol("CreateWindowExA", 0, 0, 0, 0)?;
 
     let (base_v, base_i) = build_m4_3d_scene_mesh(1280, 720);
     let expanded_v: Vec<Vertex3d> = base_i.iter().map(|&idx| base_v[idx as usize]).collect();
@@ -1521,21 +1502,14 @@ fn drive_d3d12_com_sequence_cross_platform(
             &mut rs,
         );
 
-        let pso_desc = D3d12GraphicsPipelineStateDesc {
-            p_root_signature: rs,
-            vs: Default::default(),
-            ps: Default::default(),
-            ds: Default::default(),
-            hs: Default::default(),
-            gs: Default::default(),
-            sample_mask: u32::MAX,
-            num_render_targets: 1,
-            rtv_formats: [DXGI_FORMAT_R8G8B8A8_UNORM, 0, 0, 0, 0, 0, 0, 0],
-            dsv_format: 0,
-            sample_desc: DxgiSampleDesc {
-                count: 1,
-                quality: 0,
-            },
+        let mut pso_desc: D3d12GraphicsPipelineStateDesc = std::mem::zeroed();
+        pso_desc.p_root_signature = rs;
+        pso_desc.sample_mask = u32::MAX;
+        pso_desc.num_render_targets = 1;
+        pso_desc.rtv_formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        pso_desc.sample_desc = DxgiSampleDesc {
+            count: 1,
+            quality: 0,
         };
         let mut pso: *mut GuestComObject = ptr::null_mut();
         let f_pso: FnPso = vslot(dev, 10);
@@ -1673,10 +1647,10 @@ fn drive_d3d12_com_sequence_cross_platform(
         let f_pr: FnPresent = vslot(sc, 8);
         f_pr(sc, 1, 0);
 
-        let f_rel: FnRel = vslot(factory, 2);
         for o in [
             fn_obj, cl, vb, pso, rs, blob, ca, heap, rt, sc, q, dev, ad3, ad1, factory,
         ] {
+            let f_rel: FnRel = vslot(o, 2);
             f_rel(o);
         }
 
