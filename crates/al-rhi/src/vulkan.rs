@@ -3461,7 +3461,6 @@ impl VulkanDevice {
         } else {
             ("oracle_gradient_triangle", 1)
         };
-        let indices: [u16; 6] = [0, 1, 2, 3, 4, 5];
 
         let vert_spv = build_oracle_triangle_vert_spv();
         let frag_spv = build_oracle_fragment_spv(textured);
@@ -3478,40 +3477,15 @@ impl VulkanDevice {
                 draw.prepare_texture(self)?;
             }
             let scene = geometry(draw.texture.as_ref().map(|t| t.image))?;
-            let vertices = scene.vertices;
-            let vb_bytes = size_of::<[GpuVertex; 6]>() as u64;
-            let ib_bytes = size_of::<[u16; 6]>() as u64;
-            const _: () = assert!(size_of::<GpuVertex>() == 24);
-            // SAFETY: both arrays are initialized without padding and remain
-            // live through the synchronous host copies to coherent staging.
-            let (vb_upload, ib_upload) = unsafe {
-                (
-                    draw.upload(
-                        self,
-                        std::slice::from_raw_parts(
-                            vertices.as_ptr().cast::<u8>(),
-                            vb_bytes as usize,
-                        ),
-                    )?,
-                    draw.upload(
-                        self,
-                        std::slice::from_raw_parts(
-                            indices.as_ptr().cast::<u8>(),
-                            ib_bytes as usize,
-                        ),
-                    )?,
-                )
-            };
-            let (vb_gpu, _) = draw.buffer(
+            let packed = scene.packed();
+            let bytes = packed.len() as VkDeviceSize;
+            let staging = draw.upload(self, &packed)?;
+            let (mesh, _) = draw.buffer(
                 self,
-                vb_bytes,
-                VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-            )?;
-            let (ib_gpu, _) = draw.buffer(
-                self,
-                ib_bytes,
-                VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                bytes,
+                VK_BUFFER_USAGE_TRANSFER_DST_BIT
+                    | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT
+                    | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
             )?;
             let vert_mod = draw.shader(self, &vert_spv)?;
@@ -3726,35 +3700,24 @@ impl VulkanDevice {
                 texture.record(self, cmd, pipe_layout);
             }
 
-            // SAFETY: each staging buffer exactly matches its device-local destination.
+            // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdCopyBuffer.html
+            // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkBufferCopy.html
+            // SAFETY: distinct live transfer buffers, both sized to the full packed range.
             unsafe {
-                (self.device_fns.cmd_copy_buffer)(cmd, vb_upload, vb_gpu, 1, &[0, 0, vb_bytes]);
-                (self.device_fns.cmd_copy_buffer)(cmd, ib_upload, ib_gpu, 1, &[0, 0, ib_bytes]);
+                (self.device_fns.cmd_copy_buffer)(cmd, staging, mesh, 1, &[0, 0, bytes]);
             }
-            let buf_barriers = [
-                VkBufferMemoryBarrier {
-                    s_type: VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-                    p_next: ptr::null(),
-                    src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
-                    dst_access_mask: VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT,
-                    src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                    dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                    buffer: vb_gpu,
-                    offset: 0,
-                    size: VK_WHOLE_SIZE,
-                },
-                VkBufferMemoryBarrier {
-                    s_type: VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-                    p_next: ptr::null(),
-                    src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
-                    dst_access_mask: VK_ACCESS_INDEX_READ_BIT,
-                    src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                    dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                    buffer: ib_gpu,
-                    offset: 0,
-                    size: VK_WHOLE_SIZE,
-                },
-            ];
+            // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkBufferMemoryBarrier.html
+            let mesh_barrier = VkBufferMemoryBarrier {
+                s_type: VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                p_next: ptr::null(),
+                src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                dst_access_mask: VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT,
+                src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                buffer: mesh,
+                offset: 0,
+                size: bytes,
+            };
             let to_color = VkImageMemoryBarrier {
                 s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                 p_next: ptr::null(),
@@ -3773,7 +3736,8 @@ impl VulkanDevice {
                     layer_count: 1,
                 },
             };
-            // SAFETY: two buffer ranges and one image, all on the same queue.
+            // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdPipelineBarrier.html
+            // SAFETY: one buffer and one image on this queue. Vertex input covers both reads.
             unsafe {
                 (self.device_fns.cmd_pipeline_barrier)(
                     cmd,
@@ -3783,8 +3747,8 @@ impl VulkanDevice {
                     0,
                     0,
                     ptr::null(),
-                    2,
-                    buf_barriers.as_ptr(),
+                    1,
+                    &mesh_barrier,
                     1,
                     &to_color,
                 );
@@ -3830,7 +3794,9 @@ impl VulkanDevice {
                 max_depth: 1.0,
             };
             let scissor = scene.scissor;
-            let vb_offset: VkDeviceSize = 0;
+            // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdBindVertexBuffers.html
+            // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdBindIndexBuffer.html
+            let ib_offset = oracle_draw::Geometry::INDEX_OFFSET as VkDeviceSize;
 
             // SAFETY: the bound pipeline matches the attachment and descriptors.
             // Both draw patterns stay within the six uploaded indices and vertices.
@@ -3839,8 +3805,8 @@ impl VulkanDevice {
                 (self.device_fns.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
                 (self.device_fns.cmd_set_viewport)(cmd, 0, 1, &vp);
                 (self.device_fns.cmd_set_scissor)(cmd, 0, 1, &scissor);
-                (self.device_fns.cmd_bind_vertex_buffers)(cmd, 0, 1, &vb_gpu, &vb_offset);
-                (self.device_fns.cmd_bind_index_buffer)(cmd, ib_gpu, 0, VK_INDEX_TYPE_UINT16);
+                (self.device_fns.cmd_bind_vertex_buffers)(cmd, 0, 1, &mesh, &0);
+                (self.device_fns.cmd_bind_index_buffer)(cmd, mesh, ib_offset, VK_INDEX_TYPE_UINT16);
                 if textured {
                     (self.device_fns.cmd_draw_indexed)(cmd, 6, 1, 0, 0, 0);
                 } else {

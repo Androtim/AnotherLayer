@@ -461,6 +461,31 @@ pub(super) struct Geometry {
     pub vertices: [GpuVertex; 6],
 }
 
+impl Geometry {
+    // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdBindIndexBuffer.html
+    // Memory is bound at zero. The six vertices end on a UINT16 boundary.
+    pub(super) const INDEX_OFFSET: usize = size_of::<[GpuVertex; 6]>();
+
+    const BYTES: usize = Self::INDEX_OFFSET + size_of::<[u16; 6]>();
+
+    pub(super) fn packed(&self) -> [u8; Self::BYTES] {
+        const _: () = assert!(size_of::<GpuVertex>() == 24);
+        const _: () = assert!(Geometry::INDEX_OFFSET % size_of::<u16>() == 0);
+        let mut bytes = [0; Self::BYTES];
+        let (vertices, indices) = bytes.split_at_mut(Self::INDEX_OFFSET);
+        for (dst, v) in vertices.chunks_exact_mut(24).zip(self.vertices) {
+            let values = v.pos_ndc.into_iter().chain(v.varying);
+            for (field, value) in dst.chunks_exact_mut(4).zip(values) {
+                field.copy_from_slice(&value.to_ne_bytes());
+            }
+        }
+        for (dst, i) in indices.chunks_exact_mut(2).zip(0_u16..6) {
+            dst.copy_from_slice(&i.to_ne_bytes());
+        }
+        bytes
+    }
+}
+
 // Expand the two canonical triangles in index order. Reject unsupported
 // scene changes instead of silently drawing obsolete hard-coded values.
 pub(super) fn geometry(texture: Option<VkImage>) -> Result<Geometry, AlError> {
@@ -573,8 +598,7 @@ mod tests {
             let mut stats = OracleStats::default();
             if frame != 0 {
                 let scene = geometry((frame == 2).then_some(42)).unwrap();
-                stats.stage(std::mem::size_of_val(&scene.vertices) as u64);
-                stats.stage(size_of::<[u16; 6]>() as u64);
+                stats.stage(scene.packed().len() as u64);
                 if frame == 2 {
                     stats.stage(crate::oracle::oracle_quad_texels().len() as u64);
                 }
@@ -589,6 +613,22 @@ mod tests {
             assert_eq!(snap.rhi.mean_ms, 1.25);
             assert_eq!(snap.rhi.cpu_time_us, 1250 * (frame + 1));
             assert_eq!(snap.rhi.gpu_time_us, 0);
+        }
+    }
+
+    #[test]
+    fn packed_geometry_preserves_vertex_attributes_and_index_order() {
+        assert_eq!(Geometry::INDEX_OFFSET, 144);
+        for texture in [None, Some(42)] {
+            let scene = geometry(texture).unwrap();
+            let packed = scene.packed();
+            let (vertices, indices) = packed.split_at(Geometry::INDEX_OFFSET);
+            for (record, vertex) in vertices.chunks_exact(24).zip(scene.vertices) {
+                assert_eq!(record[..8], vertex.pos_ndc.map(f32::to_ne_bytes).concat());
+                assert_eq!(record[8..], vertex.varying.map(f32::to_ne_bytes).concat());
+            }
+            let expected = [0u16, 1, 2, 3, 4, 5].map(u16::to_ne_bytes);
+            assert_eq!(indices, expected.concat());
         }
     }
 
