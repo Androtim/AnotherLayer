@@ -979,6 +979,78 @@ struct CompiledPsoSetLayout {
     set_layout: VkDescriptorSetLayout,
     pipe_layout: VkPipelineLayout,
     binding_defs: Vec<(u32, u32, u32)>, // (binding, vk_desc_type, stage_flags)
+    descriptor_counts: [u32; 4],        // [ubo, ssbo, sampled_image, sampler]
+    uses_update_after_bind: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct BatchDescriptorPoolBudget {
+    set_count: u32,
+    ubo_cnt: u32,
+    ssbo_cnt: u32,
+    img_cnt: u32,
+    samp_cnt: u32,
+    needs_update_after_bind: bool,
+}
+
+impl BatchDescriptorPoolBudget {
+    fn add_layout(&mut self, descriptor_counts: [u32; 4], uses_update_after_bind: bool) {
+        if descriptor_counts.iter().any(|&c| c > 0) {
+            self.set_count = self.set_count.saturating_add(1);
+            self.ubo_cnt = self.ubo_cnt.saturating_add(descriptor_counts[0]);
+            self.ssbo_cnt = self.ssbo_cnt.saturating_add(descriptor_counts[1]);
+            self.img_cnt = self.img_cnt.saturating_add(descriptor_counts[2]);
+            self.samp_cnt = self.samp_cnt.saturating_add(descriptor_counts[3]);
+            self.needs_update_after_bind |= uses_update_after_bind;
+        }
+    }
+
+    fn add_fallback_slots(&mut self, slots: &[D3d12ExecBoundSlot]) {
+        self.set_count = self.set_count.saturating_add(1);
+        for s in slots {
+            match s.kind {
+                0 => self.ubo_cnt = self.ubo_cnt.saturating_add(1),
+                1 => self.img_cnt = self.img_cnt.saturating_add(1),
+                2 | 4 => self.ssbo_cnt = self.ssbo_cnt.saturating_add(1),
+                5 => {
+                    self.needs_update_after_bind = true;
+                    self.img_cnt = self
+                        .img_cnt
+                        .saturating_add(BINDLESS_DESCRIPTOR_ARRAY_CAPACITY);
+                }
+                6 => {
+                    self.needs_update_after_bind = true;
+                    self.ssbo_cnt = self
+                        .ssbo_cnt
+                        .saturating_add(BINDLESS_DESCRIPTOR_ARRAY_CAPACITY);
+                }
+                7 => {
+                    self.needs_update_after_bind = true;
+                    self.samp_cnt = self
+                        .samp_cnt
+                        .saturating_add(BINDLESS_DESCRIPTOR_ARRAY_CAPACITY);
+                }
+                _ => self.samp_cnt = self.samp_cnt.saturating_add(1),
+            }
+        }
+    }
+}
+
+fn for_each_srv_texture_id(bindings: &[D3d12ExecBoundSlot], mut f: impl FnMut(u64)) {
+    fn visit(payload: &D3d12ExecResolvedBinding, f: &mut impl FnMut(u64)) {
+        match payload {
+            D3d12ExecResolvedBinding::TextureSrv { resource_id, .. } => f(*resource_id),
+            D3d12ExecResolvedBinding::DescriptorArray(items) => {
+                for (_, sub) in items {
+                    visit(sub, f);
+                }
+            }
+            _ => {}
+        }
+    }
+    for slot in bindings {
+        visit(&slot.payload, &mut f);
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -2578,6 +2650,29 @@ impl D3d12VkExecutor {
                 "vkCreatePipelineLayout failed",
             ));
         }
+        let uses_update_after_bind = use_update_after_bind_flags
+            && self.vk_dev.adapter_info().capabilities.update_after_bind;
+        let mut descriptor_counts = [0u32; 4];
+        for &(_, ty, _, count) in &seen
+            .iter()
+            .map(|(&b, &(ty, st, c))| (b, ty, st, c))
+            .collect::<Vec<_>>()
+        {
+            match ty {
+                VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER => {
+                    descriptor_counts[0] = descriptor_counts[0].saturating_add(count);
+                }
+                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER => {
+                    descriptor_counts[1] = descriptor_counts[1].saturating_add(count);
+                }
+                VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE => {
+                    descriptor_counts[2] = descriptor_counts[2].saturating_add(count);
+                }
+                _ => {
+                    descriptor_counts[3] = descriptor_counts[3].saturating_add(count);
+                }
+            }
+        }
         let binding_defs = seen
             .into_iter()
             .map(|(b, (ty, st, _))| (b, ty, st))
@@ -2586,6 +2681,8 @@ impl D3d12VkExecutor {
             set_layout,
             pipe_layout,
             binding_defs,
+            descriptor_counts,
+            uses_update_after_bind,
         })
     }
 
@@ -3094,90 +3191,71 @@ impl D3d12VkExecutor {
             self.ensure_compute_pso(p)?;
         }
 
-        // Pre-size transient descriptor pool for all draws/dispatches in this batch.
-        let mut set_count = 0u32;
-        let mut ubo_cnt = 0u32;
-        let mut ssbo_cnt = 0u32;
-        let mut img_cnt = 0u32;
-        let mut samp_cnt = 0u32;
-        let mut has_bindless_slots = false;
+        // Pre-size transient descriptor pool from the exact PSO layouts referenced in this batch.
+        let mut budget = BatchDescriptorPoolBudget::default();
         for cmd in commands {
-            let slots = match cmd {
-                D3d12ExecCommand::DrawInstanced { bindings, .. }
-                | D3d12ExecCommand::DrawIndexedInstanced { bindings, .. }
-                | D3d12ExecCommand::DrawIndirect { bindings, .. }
-                | D3d12ExecCommand::DrawIndexedIndirect { bindings, .. }
-                | D3d12ExecCommand::Dispatch { bindings, .. }
-                | D3d12ExecCommand::DispatchIndirect { bindings, .. } => bindings.as_slice(),
-                _ => &[],
-            };
-            if !slots.is_empty() {
-                set_count += 1;
-                for s in slots {
-                    match s.kind {
-                        0 => ubo_cnt += 1,
-                        1 => img_cnt += 1,
-                        2 | 4 => ssbo_cnt += 1,
-                        5 => {
-                            has_bindless_slots = true;
-                            img_cnt += BINDLESS_DESCRIPTOR_ARRAY_CAPACITY;
-                        }
-                        6 => {
-                            has_bindless_slots = true;
-                            ssbo_cnt += BINDLESS_DESCRIPTOR_ARRAY_CAPACITY;
-                        }
-                        7 => {
-                            has_bindless_slots = true;
-                            samp_cnt += BINDLESS_DESCRIPTOR_ARRAY_CAPACITY;
-                        }
-                        _ => samp_cnt += 1,
+            match cmd {
+                D3d12ExecCommand::DrawInstanced {
+                    pso_id, bindings, ..
+                }
+                | D3d12ExecCommand::DrawIndexedInstanced {
+                    pso_id, bindings, ..
+                }
+                | D3d12ExecCommand::DrawIndirect {
+                    pso_id, bindings, ..
+                }
+                | D3d12ExecCommand::DrawIndexedIndirect {
+                    pso_id, bindings, ..
+                } => {
+                    if let Some(pso) = self.gfx_pso_data.get(pso_id) {
+                        budget.add_layout(
+                            pso.layout.descriptor_counts,
+                            pso.layout.uses_update_after_bind,
+                        );
+                    } else {
+                        budget.add_fallback_slots(bindings);
                     }
                 }
-            } else if matches!(
-                cmd,
-                D3d12ExecCommand::DrawInstanced { .. }
-                    | D3d12ExecCommand::DrawIndexedInstanced { .. }
-                    | D3d12ExecCommand::DrawIndirect { .. }
-                    | D3d12ExecCommand::DrawIndexedIndirect { .. }
-                    | D3d12ExecCommand::Dispatch { .. }
-                    | D3d12ExecCommand::DispatchIndirect { .. }
-            ) {
-                set_count += 1;
+                D3d12ExecCommand::Dispatch {
+                    pso_id, bindings, ..
+                }
+                | D3d12ExecCommand::DispatchIndirect {
+                    pso_id, bindings, ..
+                } => {
+                    if let Some(cp) = self.cmp_pipelines.get(pso_id) {
+                        budget.add_layout(
+                            cp.layout.descriptor_counts,
+                            cp.layout.uses_update_after_bind,
+                        );
+                    } else {
+                        budget.add_fallback_slots(bindings);
+                    }
+                }
+                _ => {}
             }
         }
-        if self
-            .gfx_pso_data
-            .values()
-            .any(|p| p.spec.bindings.iter().any(|b| b.kind >= 5))
-        {
-            has_bindless_slots = true;
-            img_cnt = img_cnt.max(BINDLESS_DESCRIPTOR_ARRAY_CAPACITY);
-            ssbo_cnt = ssbo_cnt.max(BINDLESS_DESCRIPTOR_ARRAY_CAPACITY);
-            samp_cnt = samp_cnt.max(BINDLESS_DESCRIPTOR_ARRAY_CAPACITY);
-        }
-        set_count = set_count.max(1);
         let pool_sizes = [
             VkDescriptorPoolSize {
                 ty: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                descriptor_count: ubo_cnt.max(16) + set_count * 2,
+                descriptor_count: budget.ubo_cnt.max(16),
             },
             VkDescriptorPoolSize {
                 ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                descriptor_count: ssbo_cnt.max(16) + set_count * 4,
+                descriptor_count: budget.ssbo_cnt.max(16),
             },
             VkDescriptorPoolSize {
                 ty: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-                descriptor_count: img_cnt.max(16) + set_count * 6,
+                descriptor_count: budget.img_cnt.max(16),
             },
             VkDescriptorPoolSize {
                 ty: VK_DESCRIPTOR_TYPE_SAMPLER,
-                descriptor_count: samp_cnt.max(16) + set_count * 4,
+                descriptor_count: budget.samp_cnt.max(16),
             },
         ];
         let dp_ci = VkDescriptorPoolCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
             p_next: ptr::null(),
-            flags: if has_bindless_slots
+            flags: if budget.needs_update_after_bind
                 && self.vk_dev.adapter_info().capabilities.descriptor_indexing
                 && self.vk_dev.adapter_info().capabilities.update_after_bind
             {
@@ -3185,7 +3263,7 @@ impl D3d12VkExecutor {
             } else {
                 0
             },
-            max_sets: set_count + 4,
+            max_sets: budget.set_count.max(1).saturating_add(4),
             pool_size_count: pool_sizes.len() as u32,
             p_pool_sizes: pool_sizes.as_ptr(),
         };
@@ -3309,7 +3387,74 @@ impl D3d12VkExecutor {
         }
 
         let vk_cmd = self.vk_dev.alloc_and_begin_cmd_in_pool(pool)?;
+        let (draw_calls, compute_dispatches, vk_barriers) =
+            match self.record_commands(vk_cmd, queue_kind, batch_pool, commands) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.vk_dev.free_cmd_in_pool(pool, vk_cmd);
+                    return Err(e);
+                }
+            };
+        let end_res = unsafe { (self.vk_dev.device_fns().end_command_buffer)(vk_cmd) };
+        if end_res != VK_SUCCESS {
+            self.vk_dev.free_cmd_in_pool(pool, vk_cmd);
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::d3d12_vk_exec",
+                format!("vkEndCommandBuffer failed: {end_res}"),
+            ));
+        }
 
+        let tracker_val = self.exec_tracker_seqs[queue_slot] + 1;
+        let mut signal_pairs = vec![(self.exec_tracker_sems[queue_slot], tracker_val)];
+        let mut signaled_user_fences: Vec<(u64, u64)> = Vec::new();
+        for &(fid, val) in signal_fences {
+            let &(sem, last_submitted) = self.fences.get(&fid).ok_or_else(|| {
+                self.vk_dev.free_cmd_in_pool(pool, vk_cmd);
+                AlError::invalid_input("rhi::d3d12_vk_exec", format!("unknown signal fence {fid}"))
+            })?;
+            let cur = self
+                .vk_dev
+                .timeline_semaphore_value(sem)
+                .unwrap_or(0)
+                .max(last_submitted);
+            if val > cur {
+                signal_pairs.push((sem, val));
+                signaled_user_fences.push((fid, val));
+            }
+        }
+        if let Err(e) =
+            self.vk_dev
+                .submit_queue_timeline(vk_queue, vk_cmd, &wait_pairs, &signal_pairs)
+        {
+            self.vk_dev.free_cmd_in_pool(pool, vk_cmd);
+            return Err(e);
+        }
+        self.exec_tracker_seqs[queue_slot] = tracker_val;
+        for (fid, val) in signaled_user_fences {
+            if let Some(entry) = self.fences.get_mut(&fid) {
+                entry.1 = entry.1.max(val);
+            }
+        }
+        let inline_ubos = std::mem::take(&mut self.inline_ubo_bufs);
+        self.pending_submits.push(PendingTimelineSubmit {
+            queue_slot,
+            pool,
+            cmd: vk_cmd,
+            desc_pool: batch_pool,
+            inline_ubos,
+            completion_val: tracker_val,
+        });
+        Ok((draw_calls, compute_dispatches, vk_barriers))
+    }
+
+    fn record_commands(
+        &mut self,
+        vk_cmd: VkCommandBuffer,
+        queue_kind: D3d12ExecQueueKind,
+        batch_pool: VkDescriptorPool,
+        commands: &[D3d12ExecCommand],
+    ) -> Result<(usize, usize, usize), AlError> {
         let mut vk_barriers = 0usize;
         let mut draw_calls = 0usize;
         let mut compute_dispatches = 0usize;
@@ -4035,83 +4180,26 @@ impl D3d12VkExecutor {
                 | D3d12ExecCommand::DrawIndexedIndirect {
                     pso_id, bindings, ..
                 } => {
-                    // Check if any TextureSrv needs layout transition -> must end active render pass before barriers
-                    let need_srv_transition = bindings.iter().any(|s| {
-                        if let D3d12ExecResolvedBinding::TextureSrv { resource_id, .. } = s.payload
-                        {
-                            self.images.get(&resource_id).is_some_and(|i| {
-                                i.current_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                            })
-                        } else {
-                            false
-                        }
+                    // Check if any top-level or bindless DescriptorArray TextureSrv needs layout transition -> must end active render pass before barriers.
+                    let mut srv_ids = Vec::new();
+                    for_each_srv_texture_id(bindings, |id| srv_ids.push(id));
+                    let need_srv_transition = srv_ids.iter().any(|id| {
+                        self.images.get(id).is_some_and(|i| {
+                            i.current_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                        })
                     });
                     if need_srv_transition && in_render_pass {
                         unsafe { (self.vk_dev.device_fns().cmd_end_rendering)(vk_cmd) };
                         in_render_pass = false;
                     }
                     if !in_render_pass {
-                        // Transition all TextureSrvs for this draw BEFORE vkCmdBeginRendering
-                        for slot in bindings {
-                            if let D3d12ExecResolvedBinding::TextureSrv { resource_id, .. } =
-                                slot.payload
-                            {
-                                if let Some(img) = self.images.get_mut(&resource_id) {
-                                    let ih = img.image;
-                                    if img.current_layout
-                                        != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                                    {
-                                        let (ss, sa) = layout_stage_access_for_queue(
-                                            img.current_layout,
-                                            queue_kind,
-                                        );
-                                        let (ds, da) = layout_stage_access_for_queue(
-                                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                            queue_kind,
-                                        );
-                                        let b = VkImageMemoryBarrier {
-                                            s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                                            p_next: ptr::null(),
-                                            src_access_mask: sa,
-                                            dst_access_mask: da,
-                                            old_layout: img.current_layout,
-                                            new_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                            src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                                            dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                                            image: ih,
-                                            subresource_range: VkImageSubresourceRange {
-                                                aspect_mask: if img.is_depth {
-                                                    VK_IMAGE_ASPECT_DEPTH_BIT
-                                                } else {
-                                                    VK_IMAGE_ASPECT_COLOR_BIT
-                                                },
-                                                base_mip_level: 0,
-                                                level_count: img.mip_levels,
-                                                base_array_layer: 0,
-                                                layer_count: 1,
-                                            },
-                                        };
-                                        unsafe {
-                                            (self.vk_dev.device_fns().cmd_pipeline_barrier)(
-                                                vk_cmd,
-                                                ss,
-                                                ds,
-                                                0,
-                                                0,
-                                                ptr::null(),
-                                                0,
-                                                ptr::null(),
-                                                1,
-                                                &b,
-                                            );
-                                        }
-                                        img.current_layout =
-                                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                                        vk_barriers += 1;
-                                    }
-                                }
-                            }
-                        }
+                        // Transition all TextureSrvs (including bindless DescriptorArray entries) BEFORE vkCmdBeginRendering.
+                        self.transition_srv_textures_to_shader_read(
+                            vk_cmd,
+                            queue_kind,
+                            &srv_ids,
+                            &mut vk_barriers,
+                        );
                     }
 
                     // Resolve current RT/DS formats, views, and area
@@ -4566,57 +4654,66 @@ impl D3d12VkExecutor {
         if in_render_pass {
             unsafe { (self.vk_dev.device_fns().cmd_end_rendering)(vk_cmd) };
         }
-        let end_res = unsafe { (self.vk_dev.device_fns().end_command_buffer)(vk_cmd) };
-        if end_res != VK_SUCCESS {
-            self.vk_dev.free_cmd_in_pool(pool, vk_cmd);
-            return Err(AlError::new(
-                ErrorKind::BackendFailure,
-                "rhi::d3d12_vk_exec",
-                format!("vkEndCommandBuffer failed: {end_res}"),
-            ));
-        }
-
-        let tracker_val = self.exec_tracker_seqs[queue_slot] + 1;
-        let mut signal_pairs = vec![(self.exec_tracker_sems[queue_slot], tracker_val)];
-        let mut signaled_user_fences: Vec<(u64, u64)> = Vec::new();
-        for &(fid, val) in signal_fences {
-            let &(sem, last_submitted) = self.fences.get(&fid).ok_or_else(|| {
-                self.vk_dev.free_cmd_in_pool(pool, vk_cmd);
-                AlError::invalid_input("rhi::d3d12_vk_exec", format!("unknown signal fence {fid}"))
-            })?;
-            let cur = self
-                .vk_dev
-                .timeline_semaphore_value(sem)
-                .unwrap_or(0)
-                .max(last_submitted);
-            if val > cur {
-                signal_pairs.push((sem, val));
-                signaled_user_fences.push((fid, val));
-            }
-        }
-        if let Err(e) =
-            self.vk_dev
-                .submit_queue_timeline(vk_queue, vk_cmd, &wait_pairs, &signal_pairs)
-        {
-            self.vk_dev.free_cmd_in_pool(pool, vk_cmd);
-            return Err(e);
-        }
-        self.exec_tracker_seqs[queue_slot] = tracker_val;
-        for (fid, val) in signaled_user_fences {
-            if let Some(entry) = self.fences.get_mut(&fid) {
-                entry.1 = entry.1.max(val);
-            }
-        }
-        let inline_ubos = std::mem::take(&mut self.inline_ubo_bufs);
-        self.pending_submits.push(PendingTimelineSubmit {
-            queue_slot,
-            pool,
-            cmd: vk_cmd,
-            desc_pool: batch_pool,
-            inline_ubos,
-            completion_val: tracker_val,
-        });
         Ok((draw_calls, compute_dispatches, vk_barriers))
+    }
+
+    fn transition_srv_textures_to_shader_read(
+        &mut self,
+        vk_cmd: VkCommandBuffer,
+        queue_kind: D3d12ExecQueueKind,
+        resource_ids: &[u64],
+        vk_barriers: &mut usize,
+    ) {
+        for &resource_id in resource_ids {
+            if let Some(img) = self.images.get_mut(&resource_id) {
+                let ih = img.image;
+                if img.current_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL {
+                    let (ss, sa) = layout_stage_access_for_queue(img.current_layout, queue_kind);
+                    let (ds, da) = layout_stage_access_for_queue(
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        queue_kind,
+                    );
+                    let b = VkImageMemoryBarrier {
+                        s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                        p_next: ptr::null(),
+                        src_access_mask: sa,
+                        dst_access_mask: da,
+                        old_layout: img.current_layout,
+                        new_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                        dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                        image: ih,
+                        subresource_range: VkImageSubresourceRange {
+                            aspect_mask: if img.is_depth {
+                                VK_IMAGE_ASPECT_DEPTH_BIT
+                            } else {
+                                VK_IMAGE_ASPECT_COLOR_BIT
+                            },
+                            base_mip_level: 0,
+                            level_count: img.mip_levels,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        },
+                    };
+                    unsafe {
+                        (self.vk_dev.device_fns().cmd_pipeline_barrier)(
+                            vk_cmd,
+                            ss,
+                            ds,
+                            0,
+                            0,
+                            ptr::null(),
+                            0,
+                            ptr::null(),
+                            1,
+                            &b,
+                        );
+                    }
+                    img.current_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                    *vk_barriers += 1;
+                }
+            }
+        }
     }
 
     fn bind_compute_pso_and_descriptors(
@@ -4628,59 +4725,9 @@ impl D3d12VkExecutor {
         bindings: &[D3d12ExecBoundSlot],
         vk_barriers: &mut usize,
     ) -> Result<(), AlError> {
-        for slot in bindings {
-            if let D3d12ExecResolvedBinding::TextureSrv { resource_id, .. } = slot.payload {
-                if let Some(img) = self.images.get_mut(&resource_id) {
-                    let ih = img.image;
-                    if img.current_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL {
-                        let (ss, sa) =
-                            layout_stage_access_for_queue(img.current_layout, queue_kind);
-                        let (ds, da) = layout_stage_access_for_queue(
-                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                            queue_kind,
-                        );
-                        let b = VkImageMemoryBarrier {
-                            s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                            p_next: ptr::null(),
-                            src_access_mask: sa,
-                            dst_access_mask: da,
-                            old_layout: img.current_layout,
-                            new_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                            src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                            dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                            image: ih,
-                            subresource_range: VkImageSubresourceRange {
-                                aspect_mask: if img.is_depth {
-                                    VK_IMAGE_ASPECT_DEPTH_BIT
-                                } else {
-                                    VK_IMAGE_ASPECT_COLOR_BIT
-                                },
-                                base_mip_level: 0,
-                                level_count: img.mip_levels,
-                                base_array_layer: 0,
-                                layer_count: 1,
-                            },
-                        };
-                        unsafe {
-                            (self.vk_dev.device_fns().cmd_pipeline_barrier)(
-                                vk_cmd,
-                                ss,
-                                ds,
-                                0,
-                                0,
-                                ptr::null(),
-                                0,
-                                ptr::null(),
-                                1,
-                                &b,
-                            );
-                        }
-                        img.current_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                        *vk_barriers += 1;
-                    }
-                }
-            }
-        }
+        let mut srv_ids = Vec::new();
+        for_each_srv_texture_id(bindings, |id| srv_ids.push(id));
+        self.transition_srv_textures_to_shader_read(vk_cmd, queue_kind, &srv_ids, vk_barriers);
         self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, vk_barriers);
         let (pipe, pipe_layout, set_layout, binding_defs) = {
             let cp = self.cmp_pipelines.get(&pso_id).ok_or_else(|| {
@@ -4805,14 +4852,14 @@ impl D3d12VkExecutor {
             p_set_layouts: &set_layout,
         };
         let mut dset: VkDescriptorSet = VK_NULL_HANDLE;
-        if unsafe {
+        let alloc_res = unsafe {
             (self.fns.allocate_descriptor_sets)(self.vk_dev.vk_device(), &alloc_ci, &mut dset)
-        } != VK_SUCCESS
-        {
+        };
+        if alloc_res != VK_SUCCESS {
             return Err(AlError::new(
                 ErrorKind::BackendFailure,
                 "rhi::d3d12_vk_exec",
-                "vkAllocateDescriptorSets failed",
+                format!("vkAllocateDescriptorSets failed: {alloc_res}"),
             ));
         }
 
@@ -6152,5 +6199,93 @@ mod tests {
         assert_eq!(exec.exec_tracker_seqs, [1, 0, 1]);
         assert!(exec.fence_completed_value(10).expect("val") >= 5);
         exec.destroy_fence(10);
+    }
+
+    #[test]
+    fn batch_descriptor_pool_budget_accounts_for_bindless_compute_graphics_and_multi_binding_psos()
+    {
+        // 64 bindless compute dispatches (e.g., 1 CBV, 2 SSBO, 1 bindless sampled-image array = 128)
+        let mut cmp_budget = BatchDescriptorPoolBudget::default();
+        for _ in 0..64 {
+            cmp_budget.add_layout([1, 2, BINDLESS_DESCRIPTOR_ARRAY_CAPACITY, 0], true);
+        }
+        assert_eq!(cmp_budget.set_count, 64);
+        assert_eq!(cmp_budget.ubo_cnt, 64);
+        assert_eq!(cmp_budget.ssbo_cnt, 128);
+        assert_eq!(cmp_budget.img_cnt, 64 * BINDLESS_DESCRIPTOR_ARRAY_CAPACITY);
+        assert_eq!(cmp_budget.samp_cnt, 0);
+        assert!(cmp_budget.needs_update_after_bind);
+
+        // 64 multi-binding PBR graphics draws (8 CBVs, 12 Texture SRVs, 4 Samplers)
+        let mut gfx_budget = BatchDescriptorPoolBudget::default();
+        for _ in 0..64 {
+            gfx_budget.add_layout([8, 0, 12, 4], false);
+        }
+        assert_eq!(gfx_budget.set_count, 64);
+        assert_eq!(gfx_budget.ubo_cnt, 512);
+        assert_eq!(gfx_budget.img_cnt, 768);
+        assert_eq!(gfx_budget.samp_cnt, 256);
+        assert!(!gfx_budget.needs_update_after_bind);
+    }
+
+    #[test]
+    fn for_each_srv_texture_id_visits_top_level_and_nested_descriptor_arrays() {
+        let slots = vec![
+            D3d12ExecBoundSlot {
+                spirv_binding: 0,
+                kind: 0,
+                stages: 0x11,
+                payload: D3d12ExecResolvedBinding::UniformBuffer {
+                    resource_id: 99,
+                    offset: 0,
+                    size: 256,
+                },
+            },
+            D3d12ExecBoundSlot {
+                spirv_binding: 16,
+                kind: 1,
+                stages: 0x10,
+                payload: D3d12ExecResolvedBinding::TextureSrv {
+                    resource_id: 3,
+                    most_detailed_mip: 0,
+                    mip_levels: 1,
+                },
+            },
+            D3d12ExecBoundSlot {
+                spirv_binding: 48,
+                kind: 5,
+                stages: 0x10,
+                payload: D3d12ExecResolvedBinding::DescriptorArray(vec![
+                    (
+                        0,
+                        D3d12ExecResolvedBinding::TextureSrv {
+                            resource_id: 7,
+                            most_detailed_mip: 0,
+                            mip_levels: 1,
+                        },
+                    ),
+                    (
+                        1,
+                        D3d12ExecResolvedBinding::StorageBuffer {
+                            resource_id: 88,
+                            offset: 0,
+                            size: 64,
+                        },
+                    ),
+                    (
+                        2,
+                        D3d12ExecResolvedBinding::TextureSrv {
+                            resource_id: 11,
+                            most_detailed_mip: 0,
+                            mip_levels: 1,
+                        },
+                    ),
+                ]),
+            },
+        ];
+
+        let mut visited = Vec::new();
+        for_each_srv_texture_id(&slots, |id| visited.push(id));
+        assert_eq!(visited, vec![3, 7, 11]);
     }
 }
