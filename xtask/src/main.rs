@@ -3947,6 +3947,9 @@ fn package_beta(opts: &PackageBetaOpts) -> Result<(PathBuf, usize), String> {
     ];
     if cfg!(target_os = "linux") {
         staged_files.push(("al-evdev-probe".to_owned(), bin_dir.join("al-evdev-probe")));
+        for doc in ["docs/evdev.md", "specs/linux-evdev-045e-0b12.md"] {
+            staged_files.push((doc.to_owned(), opts.root.join(doc)));
+        }
     }
     for doc in ["LICENSE", "README.md", "CREDITS.md"] {
         staged_files.push((doc.to_owned(), opts.root.join(doc)));
@@ -3959,6 +3962,10 @@ fn package_beta(opts: &PackageBetaOpts) -> Result<(PathBuf, usize), String> {
             return Err(format!("missing artifact to stage: {}", src.display()));
         }
         let dst = out_dir.join(name);
+        if let Some(parent) = dst.parent().filter(|dir| *dir != out_dir) {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        }
         fs::copy(src, &dst)
             .map_err(|e| format!("failed to copy {} -> {}: {e}", src.display(), dst.display()))?;
         let bytes = fs::read(&dst).map_err(|e| format!("failed to read {}: {e}", dst.display()))?;
@@ -4390,8 +4397,14 @@ mod tests {
         for bin in ["al-run", "al-gpu-probe", "al-m6-boot"] {
             fs::write(bin_dir.join(format!("{bin}{exe}")), format!("bin:{bin}")).unwrap();
         }
+        let probe_docs = ["docs/evdev.md", "specs/linux-evdev-045e-0b12.md"];
         if cfg!(target_os = "linux") {
             fs::write(bin_dir.join("al-evdev-probe"), "bin:al-evdev-probe").unwrap();
+            for doc in probe_docs {
+                let path = tmp.join(doc);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, format!("AnotherLayer {doc}\n")).unwrap();
+            }
         }
 
         let opts = PackageBetaOpts {
@@ -4401,7 +4414,7 @@ mod tests {
             target_dir: Some(tmp.join("target")),
         };
         let (out_dir, count) = package_beta(&opts).expect("package_beta succeeds");
-        let expected_count = if cfg!(target_os = "linux") { 7 } else { 6 };
+        let expected_count = if cfg!(target_os = "linux") { 9 } else { 6 };
         assert_eq!(count, expected_count);
         assert!(out_dir.join("SHA256SUMS.txt").is_file());
         let sums_first = fs::read_to_string(out_dir.join("SHA256SUMS.txt")).unwrap();
@@ -4410,6 +4423,15 @@ mod tests {
         assert!(sums_first.contains("README.md"));
         assert!(sums_first.contains("CREDITS.md"));
         assert!(sums_first.contains(&format!("al-run{exe}")));
+
+        if cfg!(target_os = "linux") {
+            for doc in probe_docs {
+                let bytes = fs::read(tmp.join(doc)).unwrap();
+                assert_eq!(fs::read(out_dir.join(doc)).unwrap(), bytes);
+                let entry = format!("{}  {doc}", sha256_hex(&bytes));
+                assert!(sums_first.lines().any(|line| line == entry));
+            }
+        }
 
         // Second run must produce byte-identical deterministic SHA256SUMS.txt
         let (_, _) = package_beta(&opts).expect("second package_beta succeeds");

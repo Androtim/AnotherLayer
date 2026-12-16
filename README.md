@@ -41,7 +41,7 @@ al-run --exec LayerBench.exe --guest-args "--auto"
 
 ## Quick Testing (1-Command Hardware Verification)
 
-Every diagnostic command automatically saves its output into a gitignored `reports/` folder (override with `--out <path>` / `--capture <path>`, or skip writing files with `--no-save`):
+The following diagnostic commands automatically save their output into a gitignored `reports/` folder (override with `--out <path>` / `--capture <path>`, or skip writing files with `--no-save`):
 
 ```powershell
 # 1. Fast ~10-second check: system readiness + 300-frame live Vulkan window
@@ -57,6 +57,8 @@ Individual commands also auto-save into `reports/` by default:
 - `al-run --compat-report` -> `reports/compat-report.txt`
 - `al-run --demo-window` -> `reports/demo-window.txt` + `reports/demo-capture.png`
 - `al-gpu-probe --m5-30min-soak` -> `reports/gpu-soak.json`
+
+The [Linux input probe](./docs/evdev.md) prints gamepad diagnostics and optional keyboard test results to the terminal. Run `cargo run -p al-hle --bin al-evdev-probe` for the self-test and gamepad list.
 
 ## Build & Verification
 
