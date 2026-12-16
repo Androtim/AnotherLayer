@@ -166,6 +166,7 @@ jobs:
           cp target/release/al-run target/release/al-gpu-probe target/release/al-e2e target/release/al-evdev-probe "${STAGE_DIR}/"
           chmod +x "${STAGE_DIR}/al-run" "${STAGE_DIR}/al-gpu-probe" "${STAGE_DIR}/al-e2e" "${STAGE_DIR}/al-evdev-probe"
           cp LICENSE CREDITS.md README.md "${STAGE_DIR}/"
+          cp --parents docs/evdev.md specs/linux-evdev-045e-0b12.md "${STAGE_DIR}/"
 
           cat > "${STAGE_DIR}/QUICKSTART.txt" <<EOF
           AnotherLayer (${TAG}) - Linux x86_64 Quickstart
