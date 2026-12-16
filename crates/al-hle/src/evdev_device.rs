@@ -1,10 +1,19 @@
 //! Linux gamepad discovery (`/sys/class/input`) and non-blocking `/dev/input/event*` reading.
 //!
 //! Discovery and framing are pure `std` and testable against a fake sysfs tree and synthetic
-//! byte chunks. Only [`EvdevReader::open`] touches a real device node, and only on Linux.
+//! byte chunks. Live gamepad snapshots use Linux evdev ioctls.
+
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod snapshot;
 
 use crate::evdev::{
-    parse_input_events, LinuxInputEvent, ABS_X, ABS_Y, BTN_SOUTH, LINUX_INPUT_EVENT_BYTES,
+    parse_input_events, LinuxInputEvent, ABS_HAT0X, ABS_HAT0Y, ABS_X, ABS_Y, BTN_DPAD_RIGHT,
+    BTN_DPAD_UP, BTN_SOUTH, LINUX_INPUT_EVENT_BYTES,
 };
 use al_core::AlError;
 use std::fs::File;
@@ -59,13 +68,35 @@ pub fn capability_has_bit(words: &[u64], bit: u16) -> bool {
 }
 
 /// A device is treated as a gamepad when it reports `BTN_SOUTH` (the `BTN_GAMEPAD` alias) and
-/// both left-stick axes.
+/// a left stick, a two-axis hat or all four digital D-pad buttons. Discovery and
+/// [`EvdevReader::gamepad_snapshot`] use this check to exclude mixed keyboard nodes.
+/// [`EvdevReader::open`] and [`EvdevReader::poll`] alone do not validate device capabilities.
 // Spec: https://www.kernel.org/doc/html/latest/input/gamepad.html#detection
 #[must_use]
 pub fn is_gamepad(key_bits: &[u64], abs_bits: &[u64]) -> bool {
+    // Spec: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/uapi/linux/input-event-codes.h
+    // Fail closed on the legacy key range, except these audio, navigation and capture controls.
+    const KEY_ESC: u16 = 1;
+    const KEY_MUTE: u16 = 113;
+    const KEY_VOLUMEDOWN: u16 = 114;
+    const KEY_VOLUMEUP: u16 = 115;
+    const KEY_BACK: u16 = 158;
+    const KEY_RECORD: u16 = 167;
+    const KEY_HOMEPAGE: u16 = 172;
+    const BTN_MISC: u16 = 0x100;
+    if (KEY_ESC..BTN_MISC).any(|code| {
+        !matches!(
+            code,
+            KEY_MUTE | KEY_VOLUMEDOWN | KEY_VOLUMEUP | KEY_BACK | KEY_RECORD | KEY_HOMEPAGE
+        ) && capability_has_bit(key_bits, code)
+    }) {
+        return false;
+    }
+    let axis_pair = |x, y| capability_has_bit(abs_bits, x) && capability_has_bit(abs_bits, y);
     capability_has_bit(key_bits, BTN_SOUTH)
-        && capability_has_bit(abs_bits, ABS_X)
-        && capability_has_bit(abs_bits, ABS_Y)
+        && (axis_pair(ABS_X, ABS_Y)
+            || axis_pair(ABS_HAT0X, ABS_HAT0Y)
+            || (BTN_DPAD_UP..=BTN_DPAD_RIGHT).all(|key| capability_has_bit(key_bits, key)))
 }
 
 /// Scans `sys_class_input` for gamepads and maps each to `dev_input/eventN`.
@@ -87,9 +118,10 @@ pub fn discover_gamepads_in(sys_class_input: &Path, dev_input: &Path) -> Vec<Evd
         };
         let device = entry.path().join("device");
         let read = |rel: &str| std::fs::read_to_string(device.join(rel)).ok();
-        let (Some(key), Some(abs)) = (read("capabilities/key"), read("capabilities/abs")) else {
+        let Some(key) = read("capabilities/key") else {
             continue;
         };
+        let abs = read("capabilities/abs").unwrap_or_default();
         let (Ok(key), Ok(abs)) = (parse_capability_bitmap(&key), parse_capability_bitmap(&abs))
         else {
             continue;
@@ -178,11 +210,33 @@ impl EvdevReader {
         ))
     }
 
-    /// Reads whatever is available right now; an empty vector means nothing was pending.
+    /// Snapshot queries require a supported Linux evdev ABI.
+    #[cfg(not(all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        target_endian = "little",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    pub fn gamepad_snapshot(
+        &self,
+    ) -> Result<
+        (
+            crate::evdev::EvdevGamepadTracker,
+            crate::evdev_map::EvdevCalibration,
+        ),
+        AlError,
+    > {
+        Err(AlError::invalid_input(
+            "hle::evdev_device",
+            "evdev snapshots require little-endian 64-bit x86_64 or aarch64 Linux",
+        ))
+    }
+
+    /// Read up to 16 batches so continuously active devices cannot starve the caller.
     pub fn poll(&mut self) -> Result<Vec<LinuxInputEvent>, AlError> {
         let mut buf = [0u8; LINUX_INPUT_EVENT_BYTES * 64];
         let mut events = Vec::new();
-        loop {
+        for _ in 0..16 {
             match self.file.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => events.extend(self.decoder.push(&buf[..n])),
@@ -266,6 +320,83 @@ mod tests {
     }
 
     #[test]
+    fn mixed_keyboard_nodes_are_rejected_even_with_gamepad_controls() {
+        let sys = temp_dir("mixed");
+        // KEY_A, KEY_SPACE and KEY_ENTER, with and without BTN_SOUTH + ABS_X/Y.
+        let typing = (1u64 << 30) | (1 << 57) | (1 << 28);
+        fake_device(&sys, "event1", "Keyboard", &format!("{typing:x}"), "0");
+        fake_device(
+            &sys,
+            "event2",
+            "Mixed",
+            &format!("1000000000000 0 0 0 {typing:x}"),
+            "3",
+        );
+        // KEY_RECORD (word 2, bit 39) accompanies the Xbox capture button.
+        let capture = "1000000000000 0 8000000000 0 0";
+        fake_device(&sys, "event3", "Pad", capture, "3");
+        let found = discover_gamepads_in(&sys, Path::new("/dev/input"));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].event_number, 3);
+
+        let mut pad = parse_capability_bitmap(capture).unwrap();
+        for code in [113, 114, 115] {
+            pad[code / 64] |= 1 << (code % 64);
+            assert!(is_gamepad(&pad, &[3]));
+        }
+        for code in [1, 28, 30, 57, 103, 105, 106, 108] {
+            let mut mixed = pad.clone();
+            mixed[code / 64] |= 1 << (code % 64);
+            assert!(!is_gamepad(&mixed, &[3]), "accepted key {code}");
+        }
+        let _ = fs::remove_dir_all(&sys);
+    }
+
+    #[test]
+    fn back_and_homepage_are_allowed_only_on_gamepads_without_typing_keys() {
+        for controls in [&[158][..], &[172], &[158, 172]] {
+            let mut keys = [0u64; 5];
+            for &code in controls {
+                keys[code / 64] |= 1 << (code % 64);
+            }
+            assert!(!is_gamepad(&keys, &[3]), "missing BTN_SOUTH");
+            let south = usize::from(BTN_SOUTH);
+            keys[south / 64] |= 1 << (south % 64);
+            assert!(!is_gamepad(&keys, &[]), "missing stick and D-pad");
+            assert!(is_gamepad(&keys, &[3]), "rejected controls {controls:?}");
+            for code in [1, 28, 30, 57, 103, 159, 173] {
+                let mut mixed = keys;
+                mixed[code / 64] |= 1 << (code % 64);
+                assert!(!is_gamepad(&mixed, &[3]), "accepted key {code}");
+            }
+        }
+    }
+
+    #[test]
+    fn discovery_accepts_stickless_dpad_devices_but_requires_btn_south() {
+        let sys = temp_dir("dpad");
+        let face = "1000000000000 0 0 0 0";
+        let digital = format!("f00000000 0 0 0 {face}");
+        fake_device(&sys, "event1", "Hat", face, "30000");
+        fake_device(&sys, "event2", "Digital", &digital, "0");
+        fs::remove_file(sys.join("event2/device/capabilities/abs")).unwrap();
+        fake_device(
+            &sys,
+            "event3",
+            "Keyboard",
+            "f00000000 0 0 0 0 0 0 0 1",
+            "30000",
+        );
+        fake_device(&sys, "event4", "Incomplete", face, "10000");
+        let found = discover_gamepads_in(&sys, Path::new("/dev/input"));
+        assert_eq!(
+            found.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+            ["Hat", "Digital"]
+        );
+        let _ = fs::remove_dir_all(&sys);
+    }
+
+    #[test]
     fn decoder_reassembles_records_split_across_chunks() {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&record(EV_KEY, BTN_SOUTH, 1));
@@ -293,6 +424,7 @@ mod tests {
         bytes.extend_from_slice(&record(EV_SYN, SYN_REPORT, 0));
         fs::write(&node, &bytes).unwrap();
         let mut reader = EvdevReader::open(&node).unwrap();
+        assert!(reader.gamepad_snapshot().is_err(), "regular file");
         let events = reader.poll().unwrap();
         assert_eq!(events.len(), 2);
         assert!(
