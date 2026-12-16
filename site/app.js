@@ -1514,8 +1514,8 @@
 
   function applyLegalMetadata() {
     const cfg = STATE.config || {};
-    const email = cfg.contact_email || "contact@minixs.dev";
-    const domain = cfg.planned_public_domain || "progress.minixs.dev";
+    const email = cfg.contact_email || "contact@anotherlayer.dev";
+    const domain = cfg.planned_public_domain || "anotherlayer.dev";
     const hosting =
       cfg.hosting_provider ||
       "Cloudflare Pages (Cloudflare, Inc., 101 Townsend St, San Francisco, CA 94107, USA)";

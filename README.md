@@ -25,7 +25,7 @@
 - [`progress/milestones.json`](./progress/milestones.json) — 10-stage gate ledger from `M0` through `M9` (**`AnotherLayer Build 1`** beta, followed by `Build 2`, `Build 3`, ...).
 - [`progress/devlog/`](./progress/devlog/README.md) — Structured daily engineering logs (`YYYY-MM-DD.json`) + `index.json`.
 - [`progress/traces/`](./progress/traces/m0-adaptive-vram-trace.json) — Synthetic unit-harness telemetry traces emitted by `rexs-rhi` + `rexs-bench`.
-- Live Progress Tracker: **[`https://progress.minixs.dev/`](https://progress.minixs.dev/)** — published from [`site/`](./site/index.html) (static source reading from `progress/`, also previewable locally).
+- Live Progress Tracker: **[`https://anotherlayer.dev/`](https://anotherlayer.dev/)** — published from [`site/`](./site/index.html) (static source reading from `progress/`, also previewable locally).
 - Community & Updates: **[Fluxer Community](https://fluxer.gg/ZHNO0Lmx)** · **[GitHub Repository](https://github.com/Androtim/AnotherLayer)**
 
 ## Build & Verification

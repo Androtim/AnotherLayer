@@ -35,8 +35,8 @@
           "id": "M0-G4",
           "label": "Public Progress Tracker & Legal Disclosures",
           "status": "pass",
-          "acceptance_criteria": "Static progress tracker (site/ -> dist-site via xtask build-site) with EU/French legal, zero-cookie GDPR privacy, and contact@minixs.dev modal.",
-          "evidence": "Published at progress.minixs.dev with Light/Dark theme toggle, interactive VRAM charts, and full roadmap."
+          "acceptance_criteria": "Static progress tracker (site/ -> dist-site via xtask build-site) with EU/French legal, zero-cookie GDPR privacy, and contact@anotherlayer.dev modal.",
+          "evidence": "Published at anotherlayer.dev with Light/Dark theme toggle, interactive VRAM charts, and full roadmap."
         }
       ]
     },

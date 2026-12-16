@@ -355,7 +355,11 @@ impl ThreadingRuntime {
     }
 
     /// `TryAcquireSRWLockExclusive` shim.
-    pub fn try_acquire_srw_lock_exclusive(&self, lock_addr: u64, recorder: &FlightRecorder) -> bool {
+    pub fn try_acquire_srw_lock_exclusive(
+        &self,
+        lock_addr: u64,
+        recorder: &FlightRecorder,
+    ) -> bool {
         let srw = self.get_or_create_srw(lock_addr);
         let mut guard = srw
             .inner

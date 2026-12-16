@@ -1454,7 +1454,9 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(10));
         {
             let g = ctx.lock().unwrap();
-            g.vmem.write_guest_bytes(addr, &20u32.to_le_bytes()).unwrap();
+            g.vmem
+                .write_guest_bytes(addr, &20u32.to_le_bytes())
+                .unwrap();
         }
         HleDispatchTable::dispatch_shared(
             &ctx,

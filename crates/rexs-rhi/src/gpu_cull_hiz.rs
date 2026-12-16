@@ -88,9 +88,7 @@ use crate::vulkan::{
 use crate::vulkan_3d::{
     check_depth_occlusion_inversions, M4_3D_HEIGHT, M4_3D_READBACK_CHUNK_ROWS, M4_3D_WIDTH,
 };
-use rexs_core::{
-    ErrorKind, FlightRecorder, RexsError, SubsystemDomain, TelemetryValue,
-};
+use rexs_core::{ErrorKind, FlightRecorder, RexsError, SubsystemDomain, TelemetryValue};
 use std::mem::size_of;
 use std::ptr;
 use std::time::Instant;
@@ -568,13 +566,7 @@ pub fn build_m6_hiz_scene() -> HizCullSceneData {
     }
 }
 
-fn emit_vp_mul(
-    s: &mut SpirvBuilder,
-    t_f32: u32,
-    t_v4: u32,
-    cols: [u32; 4],
-    world_pos: u32,
-) -> u32 {
+fn emit_vp_mul(s: &mut SpirvBuilder, t_f32: u32, t_v4: u32, cols: [u32; 4], world_pos: u32) -> u32 {
     let [col0, col1, col2, col3] = cols;
     let x = s.id();
     let y = s.id();
@@ -1777,7 +1769,10 @@ pub fn build_m6_hiz_cull_comp_spv() -> Vec<u32> {
     s.emit(110, &[t_i32, lod_i_raw, lod_f]); // ConvertFToS
     s.emit(124, &[t_i32, mips_i, mips_u]);
     s.emit(130, &[t_i32, max_lod_i, mips_i, ci1]);
-    s.emit(12, &[t_i32, lod_i, glsl, GLSL_SCLAMP, lod_i_raw, ci0, max_lod_i]);
+    s.emit(
+        12,
+        &[t_i32, lod_i, glsl, GLSL_SCLAMP, lod_i_raw, ci0, max_lod_i],
+    );
 
     // mip_w = max(int(width) >> lod_i, 1), mip_h = max(int(height) >> lod_i, 1)
     let wi = s.id();
@@ -1868,7 +1863,17 @@ pub fn build_m6_hiz_cull_comp_spv() -> Vec<u32> {
 
     s.emit(248, &[hiz_merge_lbl]);
     let occ_phi = s.id();
-    s.emit(245, &[t_bool, occ_phi, hiz_occ, do_hiz_lbl, c_false, not_frustum_lbl]);
+    s.emit(
+        245,
+        &[
+            t_bool,
+            occ_phi,
+            hiz_occ,
+            do_hiz_lbl,
+            c_false,
+            not_frustum_lbl,
+        ],
+    );
     s.emit(247, &[inner_done_lbl, 0]);
     s.emit(250, &[occ_phi, hiz_occ_lbl, survive_lbl]);
 
@@ -1948,7 +1953,10 @@ unsafe fn create_view_2d_mip(
     Ok(view)
 }
 
-unsafe fn create_shader_mod(vk_dev: &VulkanDevice, words: &[u32]) -> Result<VkShaderModule, RexsError> {
+unsafe fn create_shader_mod(
+    vk_dev: &VulkanDevice,
+    words: &[u32],
+) -> Result<VkShaderModule, RexsError> {
     let info = VkShaderModuleCreateInfo {
         s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO_VAL,
         p_next: ptr::null(),
@@ -2458,7 +2466,10 @@ pub fn execute_m6_gpu_cull_hiz(
             Ok(dsl)
         };
 
-        let make_pl = |dsl: VkDescriptorSetLayout, pc_bytes: u32, pc_stage: VkFlags| -> Result<VkPipelineLayout, RexsError> {
+        let make_pl = |dsl: VkDescriptorSetLayout,
+                       pc_bytes: u32,
+                       pc_stage: VkFlags|
+         -> Result<VkPipelineLayout, RexsError> {
             let pc_range = VkPushConstantRange {
                 stage_flags: pc_stage,
                 offset: 0,
@@ -2814,7 +2825,9 @@ pub fn execute_m6_gpu_cull_hiz(
         (gfns.update_descriptor_sets)(dev, writes.len() as u32, writes.as_ptr(), 0, ptr::null());
 
         let entry = b"main\0";
-        let make_cp = |module: VkShaderModule, layout: VkPipelineLayout| -> Result<VkPipeline, RexsError> {
+        let make_cp = |module: VkShaderModule,
+                       layout: VkPipelineLayout|
+         -> Result<VkPipeline, RexsError> {
             let info = VkComputePipelineCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
                 p_next: ptr::null(),
@@ -3992,7 +4005,8 @@ pub fn execute_m6_gpu_cull_hiz(
 
     let ssim_vs_unculled = compute_ssim_rgba8(&culled_fb, &ref_fb, width, height);
     let (diff_pixels, max_channel_diff) = diff_rgba8(&culled_fb, &ref_fb);
-    let depth_occlusion_inversions = check_depth_occlusion_inversions(&culled_fb, &ref_fb, width, height);
+    let depth_occlusion_inversions =
+        check_depth_occlusion_inversions(&culled_fb, &ref_fb, width, height);
     let zero_visual_pop = diff_pixels == 0 && ssim_vs_unculled >= 0.9995;
 
     let total_wall_time_us = wall_start.elapsed().as_micros() as u64;

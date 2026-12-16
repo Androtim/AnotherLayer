@@ -10,8 +10,8 @@
   "status_note": "6 of 10 stages complete (M0–M5 100% done after @arthurvanl's pure-std Linux evdev stack in PRs #20–#22 completed Stage 5 / M4!) and Stage 7 (M6) active: Entry #24 shipped a 4-pass Vulkan 1.4 GPU-Driven Frustum + Hi-Z Depth Pyramid Occlusion Culling pipeline verified live on RTX 4060 Ti (--m6-gpu-cull-hiz: 288 instances -> 103 frustum culled + 89 Hi-Z occluded + 96 surviving via vkCmdDrawIndexedIndirect, SSIM = 1.000000, diff_pixels = 0, zero_visual_pop = true, 613 us GPU, rows_lost == 0) plus race-free HLE SRWLock shared/exclusive, ConditionVariableSRW, and WaitOnAddress guest sync primitives (8-thread 4,800-handoff stress PASS, 0 lost wakeups).",
   "plain_status_note": "6 of 10 stages complete (Stages 1–6 all done!) and Stage 7 (First Boot & Early Rendering) just took another big leap! Entry #24 built a GPU-driven Frustum + Hi-Z Depth Pyramid culling pipeline (skipping 192 out of 288 3D objects that are off-screen or hidden behind walls with pixel-identical SSIM = 1.000000 in 613 us on RTX 4060 Ti) and added race-free multi-threaded reader/writer locks, condition variables, and WaitOnAddress synchronization (4,800 concurrent handoffs across 8 threads with zero lost wakeups).",
   "repo_visibility": "public",
-  "contact_email": "contact@minixs.dev",
-  "planned_public_domain": "progress.minixs.dev",
+  "contact_email": "contact@anotherlayer.dev",
+  "planned_public_domain": "anotherlayer.dev",
   "hosting_provider": "Cloudflare Pages (Cloudflare, Inc., 101 Townsend St, San Francisco, CA 94107, USA)",
   "brand_transition_rule": "Official project name is AnotherLayer; public beta releases are named AnotherLayer Build 1, Build 2, Build 3, etc. starting at M9.",
   "verification_rigs": [
