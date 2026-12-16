@@ -916,7 +916,7 @@ mod os_window {
                     .vk_loader()
                     .instance_proc(vk_dev.vk_instance(), b"vkCreateWin32SurfaceKHR\0")?
             };
-            let info = VkWin32SurfaceCreateInfoKHR {
+            let mut info = VkWin32SurfaceCreateInfoKHR {
                 s_type: VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR,
                 p_next: ptr::null(),
                 flags: 0,
@@ -924,8 +924,19 @@ mod os_window {
                 hwnd: self.hwnd,
             };
             let mut surface: VkSurfaceKHR = VK_NULL_HANDLE;
-            let res =
+            let mut res =
                 unsafe { create_surface(vk_dev.vk_instance(), &info, ptr::null(), &mut surface) };
+            if res != VK_SUCCESS || surface == VK_NULL_HANDLE {
+                // Retry once with the host process HINSTANCE in case the ICD requires an OS module handle.
+                let host_hinst = unsafe { GetModuleHandleW(ptr::null()) };
+                if !host_hinst.is_null() && host_hinst != self.hinstance {
+                    info.hinstance = host_hinst;
+                    surface = VK_NULL_HANDLE;
+                    res = unsafe {
+                        create_surface(vk_dev.vk_instance(), &info, ptr::null(), &mut surface)
+                    };
+                }
+            }
             if res != VK_SUCCESS || surface == VK_NULL_HANDLE {
                 return Err(AlError::new(
                     ErrorKind::BackendFailure,
@@ -1038,7 +1049,7 @@ mod os_window {
                     .vk_loader()
                     .instance_proc(vk_dev.vk_instance(), b"vkCreateWin32SurfaceKHR\0")?
             };
-            let info = VkWin32SurfaceCreateInfoKHR {
+            let mut info = VkWin32SurfaceCreateInfoKHR {
                 s_type: VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR,
                 p_next: ptr::null(),
                 flags: 0,
@@ -1046,8 +1057,19 @@ mod os_window {
                 hwnd: self.hwnd,
             };
             let mut surface: VkSurfaceKHR = VK_NULL_HANDLE;
-            let res =
+            let mut res =
                 unsafe { create_surface(vk_dev.vk_instance(), &info, ptr::null(), &mut surface) };
+            if res != VK_SUCCESS || surface == VK_NULL_HANDLE {
+                // Retry once with the host process HINSTANCE in case the ICD requires an OS module handle.
+                let host_hinst = unsafe { GetModuleHandleW(ptr::null()) };
+                if !host_hinst.is_null() && host_hinst != self.hinstance {
+                    info.hinstance = host_hinst;
+                    surface = VK_NULL_HANDLE;
+                    res = unsafe {
+                        create_surface(vk_dev.vk_instance(), &info, ptr::null(), &mut surface)
+                    };
+                }
+            }
             if res != VK_SUCCESS || surface == VK_NULL_HANDLE {
                 return Err(AlError::new(
                     ErrorKind::BackendFailure,
@@ -5253,20 +5275,30 @@ impl LiveVkSwapchain {
         capture_rgba8: bool,
     ) -> Result<(SwapchainPresentOutcome, Option<CapturedSwapchainRgba8>), AlError> {
         let _ = self.poll_window_events();
-        if self.minimized || self.logical_w == 0 || self.logical_h == 0 {
-            return Ok((SwapchainPresentOutcome::Minimized, None));
-        }
-
-        if let Some(ref win) = self.native_win {
-            let (cw, ch) = win.client_extent();
-            if cw == 0 || ch == 0 {
-                self.minimized = true;
+        if self.is_headless_fallback {
+            if self.minimized || self.logical_w == 0 || self.logical_h == 0 {
                 return Ok((SwapchainPresentOutcome::Minimized, None));
             }
-            if let Some(ref sc) = self.active_sc {
-                if sc.extent != (cw, ch) {
+        } else {
+            if self.active_sc.is_none() || self.logical_w == 0 || self.logical_h == 0 {
+                return Ok((SwapchainPresentOutcome::Minimized, None));
+            }
+            if let Some(ref win) = self.native_win {
+                let (cw, ch) = win.client_extent();
+                if cw == 0 || ch == 0 {
+                    self.minimized = true;
+                    return Ok((SwapchainPresentOutcome::Minimized, None));
+                }
+                self.minimized = false;
+                if self
+                    .active_sc
+                    .as_ref()
+                    .is_some_and(|sc| sc.extent != (cw, ch))
+                {
                     let _ = self.resize(vk_dev, cw, ch)?;
                 }
+            } else if self.minimized {
+                return Ok((SwapchainPresentOutcome::Minimized, None));
             }
         }
 

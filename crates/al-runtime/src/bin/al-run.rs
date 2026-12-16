@@ -66,7 +66,7 @@ Usage:
   al-run --self-test-dxgi-window [--out <p>] [--png <p>] [--no-gpu]
                                                Execute 68+ live OS windowed DXGI->Vulkan 1.4 swapchain frames (SM6 DXIL + placed heap + ResizeBuffers)
   al-run --inspect <pe64-path>                 Read-only PE64 header, section, import, .reloc & .pdata ISA audit
-  al-run --exec <path.exe> [--inspect-only] [--guest-args \"...\"] [--trace-out <json>] [--no-gpu] [--host-dx]
+  al-run --exec <path.exe> [--inspect-only] [--guest-args \"...\"] [--trace-out <json>] [--capture <png>] [--max-frames <N>] [--no-gpu] [--host-dx]
                                                Inspect or execute a real compiled external PE64 binary
   al-run --help | -h                           Print this help message";
 
@@ -138,6 +138,8 @@ enum CliCommand {
         host_dx: bool,
         json_only: bool,
         out_path: Option<PathBuf>,
+        capture_path: Option<PathBuf>,
+        max_frames: Option<u64>,
     },
 }
 
@@ -161,13 +163,14 @@ where
     let mut demo_height: u32 = 720;
     let mut demo_present_mode = PresentMode::Mailbox;
     let mut demo_fps: Option<u32> = Some(60);
-    let mut demo_capture: Option<PathBuf> = None;
+    let mut capture_path: Option<PathBuf> = None;
     let mut has_demo_opts = false;
     let mut live_gpu = true;
     let mut no_save = false;
     let mut inspect_only = false;
     let mut guest_args: Option<String> = None;
     let mut host_dx = false;
+    let mut max_frames: Option<u64> = None;
 
     while i < collected.len() {
         match collected[i].as_str() {
@@ -312,8 +315,7 @@ where
                 if p.starts_with('-') {
                     return Err(format!("--capture expected a file path, got `{p}`"));
                 }
-                demo_capture = Some(PathBuf::from(p));
-                has_demo_opts = true;
+                capture_path = Some(PathBuf::from(p));
                 i += 2;
             }
             "--json" => {
@@ -425,6 +427,8 @@ where
                     host_dx: false,
                     json_only: false,
                     out_path: None,
+                    capture_path: None,
+                    max_frames: None,
                 });
                 i += 2;
             }
@@ -443,18 +447,31 @@ where
                 host_dx = true;
                 i += 1;
             }
+            "--max-frames" => {
+                let v = collected
+                    .get(i + 1)
+                    .ok_or_else(|| "--max-frames requires a <u64> argument".to_owned())?;
+                let parsed = v
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --max-frames `{v}`: {e}"))?;
+                max_frames = Some(parsed.max(1));
+                i += 2;
+            }
             other => return Err(format!("unknown argument `{other}`\n\n{HELP_TEXT}")),
         }
     }
 
-    let has_exec_opts = inspect_only || guest_args.is_some() || host_dx;
+    let has_exec_opts = inspect_only || guest_args.is_some() || host_dx || max_frames.is_some();
 
     match cmd {
         Some(CliCommand::CompatReport { .. }) => {
-            if has_demo_opts {
+            if has_demo_opts || capture_path.is_some() {
                 Err("--demo-frames/--width/--height/--present-mode/--fps/--capture require --demo-window".to_owned())
             } else if has_exec_opts {
-                Err("--inspect-only, --guest-args, and --host-dx require --exec".to_owned())
+                Err(
+                    "--inspect-only, --guest-args, --host-dx, and --max-frames require --exec"
+                        .to_owned(),
+                )
             } else {
                 Ok(CliCommand::CompatReport {
                     json_only,
@@ -470,7 +487,10 @@ where
                         .to_owned(),
                 )
             } else if has_exec_opts {
-                Err("--inspect-only, --guest-args, and --host-dx require --exec".to_owned())
+                Err(
+                    "--inspect-only, --guest-args, --host-dx, and --max-frames require --exec"
+                        .to_owned(),
+                )
             } else {
                 Ok(CliCommand::DemoWindow {
                     demo_frames,
@@ -478,7 +498,7 @@ where
                     height: demo_height,
                     present_mode: demo_present_mode,
                     fps: demo_fps,
-                    capture_path: demo_capture,
+                    capture_path,
                     out_path,
                     no_save,
                 })
@@ -488,7 +508,10 @@ where
             if json_only || png_path.is_some() {
                 Err("--json and --png are not valid with --quick-test".to_owned())
             } else if has_exec_opts {
-                Err("--inspect-only, --guest-args, and --host-dx require --exec".to_owned())
+                Err(
+                    "--inspect-only, --guest-args, --host-dx, and --max-frames require --exec"
+                        .to_owned(),
+                )
             } else {
                 Ok(CliCommand::QuickTest {
                     demo_frames: demo_frames.unwrap_or(300),
@@ -496,7 +519,7 @@ where
                     height: demo_height,
                     present_mode: demo_present_mode,
                     fps: demo_fps,
-                    capture_path: demo_capture,
+                    capture_path,
                     out_path,
                     no_save,
                 })
@@ -506,7 +529,10 @@ where
             if json_only || png_path.is_some() {
                 Err("--json and --png are not valid with --full-test".to_owned())
             } else if has_exec_opts {
-                Err("--inspect-only, --guest-args, and --host-dx require --exec".to_owned())
+                Err(
+                    "--inspect-only, --guest-args, --host-dx, and --max-frames require --exec"
+                        .to_owned(),
+                )
             } else {
                 Ok(CliCommand::FullTest {
                     demo_frames: demo_frames.unwrap_or(300),
@@ -514,7 +540,7 @@ where
                     height: demo_height,
                     present_mode: demo_present_mode,
                     fps: demo_fps,
-                    capture_path: demo_capture,
+                    capture_path,
                     out_path,
                     no_save,
                 })
@@ -531,10 +557,13 @@ where
                     "--png is only supported with --self-test-d3d12-com, --self-test-full-com, or --self-test-dxgi-window"
                         .to_owned(),
                 )
-            } else if has_demo_opts {
+            } else if has_demo_opts || capture_path.is_some() {
                 Err("--demo-frames/--width/--height/--present-mode/--fps/--capture require --demo-window".to_owned())
             } else if has_exec_opts {
-                Err("--inspect-only, --guest-args, and --host-dx require --exec".to_owned())
+                Err(
+                    "--inspect-only, --guest-args, --host-dx, and --max-frames require --exec"
+                        .to_owned(),
+                )
             } else {
                 Ok(CliCommand::SelfTestPe64 { live_gpu, out_path })
             }
@@ -545,10 +574,13 @@ where
                     "--json is only supported with --compat-report or --exec --inspect-only"
                         .to_owned(),
                 )
-            } else if has_demo_opts {
+            } else if has_demo_opts || capture_path.is_some() {
                 Err("--demo-frames/--width/--height/--present-mode/--fps/--capture require --demo-window".to_owned())
             } else if has_exec_opts {
-                Err("--inspect-only, --guest-args, and --host-dx require --exec".to_owned())
+                Err(
+                    "--inspect-only, --guest-args, --host-dx, and --max-frames require --exec"
+                        .to_owned(),
+                )
             } else {
                 Ok(CliCommand::SelfTestD3d12Com {
                     live_gpu,
@@ -563,10 +595,13 @@ where
                     "--json is only supported with --compat-report or --exec --inspect-only"
                         .to_owned(),
                 )
-            } else if has_demo_opts {
+            } else if has_demo_opts || capture_path.is_some() {
                 Err("--demo-frames/--width/--height/--present-mode/--fps/--capture require --demo-window".to_owned())
             } else if has_exec_opts {
-                Err("--inspect-only, --guest-args, and --host-dx require --exec".to_owned())
+                Err(
+                    "--inspect-only, --guest-args, --host-dx, and --max-frames require --exec"
+                        .to_owned(),
+                )
             } else {
                 Ok(CliCommand::SelfTestFullCom {
                     live_gpu,
@@ -581,10 +616,13 @@ where
                     "--json is only supported with --compat-report or --exec --inspect-only"
                         .to_owned(),
                 )
-            } else if has_demo_opts {
+            } else if has_demo_opts || capture_path.is_some() {
                 Err("--demo-frames/--width/--height/--present-mode/--fps/--capture require --demo-window".to_owned())
             } else if has_exec_opts {
-                Err("--inspect-only, --guest-args, and --host-dx require --exec".to_owned())
+                Err(
+                    "--inspect-only, --guest-args, --host-dx, and --max-frames require --exec"
+                        .to_owned(),
+                )
             } else {
                 Ok(CliCommand::SelfTestDxgiWindow {
                     live_gpu,
@@ -596,11 +634,16 @@ where
         Some(CliCommand::Exec { path, .. }) => {
             if png_path.is_some() {
                 Err(
-                    "--png is only supported with --self-test-d3d12-com, --self-test-full-com, or --self-test-dxgi-window"
+                    "--png is only supported with --self-test-d3d12-com, --self-test-full-com, or --self-test-dxgi-window (use --capture with --exec)"
                         .to_owned(),
                 )
             } else if has_demo_opts {
-                Err("--demo-frames/--width/--height/--present-mode/--fps/--capture require --demo-window".to_owned())
+                Err(
+                    "--demo-frames/--width/--height/--present-mode/--fps require --demo-window"
+                        .to_owned(),
+                )
+            } else if inspect_only && (capture_path.is_some() || max_frames.is_some()) {
+                Err("--capture and --max-frames cannot be combined with --inspect-only".to_owned())
             } else if json_only && !inspect_only {
                 Err("--json with --exec requires --inspect-only (use --trace-out for execution JSON)".to_owned())
             } else {
@@ -612,6 +655,8 @@ where
                     host_dx,
                     json_only,
                     out_path,
+                    capture_path,
+                    max_frames,
                 })
             }
         }
@@ -621,10 +666,13 @@ where
                     "--json, --out, --png, --no-gpu, and --no-save are not valid with this command"
                         .to_owned(),
                 )
-            } else if has_demo_opts {
+            } else if has_demo_opts || capture_path.is_some() {
                 Err("--demo-frames/--width/--height/--present-mode/--fps/--capture require --demo-window".to_owned())
             } else if has_exec_opts {
-                Err("--inspect-only, --guest-args, and --host-dx require --exec".to_owned())
+                Err(
+                    "--inspect-only, --guest-args, --host-dx, and --max-frames require --exec"
+                        .to_owned(),
+                )
             } else {
                 Ok(other)
             }
@@ -2672,6 +2720,7 @@ fn run_self_test_dxgi_window(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_exec(
     path: &Path,
     inspect_only: bool,
@@ -2680,6 +2729,8 @@ fn run_exec(
     host_dx: bool,
     json_only: bool,
     out_path: Option<&Path>,
+    capture_path: Option<&Path>,
+    max_frames: Option<u64>,
 ) -> ExitCode {
     if inspect_only {
         match inspect_external_pe64_file(path, host_dx) {
@@ -2724,13 +2775,16 @@ fn run_exec(
             guest_args,
             live_gpu,
             host_dx_passthrough: host_dx,
+            max_present_frames: max_frames,
+            capture_present_png: capture_path.map(Path::to_path_buf),
         };
         match execute_external_pe64_file(path, &config) {
             Ok(report) => {
                 let i = &report.inspection;
                 println!(
-                    "[exec] {} | exit_code={} ({}) | base=0x{:016x} (pref=0x{:016x}, delta={}) | relocs={} | wx_violations={}",
+                    "[exec] {} | host_dx_passthrough={} | exit_code={} ({}) | base=0x{:016x} (pref=0x{:016x}, delta={}) | relocs={} | wx_violations={}",
                     i.binary_name,
+                    report.host_dx_passthrough,
                     report.guest_exit_code,
                     report.exit_intercepted_via,
                     report.actual_base,
@@ -2752,8 +2806,9 @@ fn run_exec(
                     i.unresolved_imports
                 );
                 println!(
-                    "  Telemetry: hle_calls={} host_calls={} dyn_load={} dyn_proc={} | GPU={} ({}) | rows_lost={} wall={:.2}ms",
+                    "  Telemetry: hle_calls={} hle_errors={} host_calls={} dyn_load={} dyn_proc={} | GPU={} ({}) | rows_lost={} wall={:.2}ms",
                     report.hle_calls_recorded,
+                    report.snapshot.hle.error_count,
                     report.host_forwarded_calls_recorded,
                     report.dynamic_load_library_calls,
                     report.dynamic_get_proc_address_calls,
@@ -2762,6 +2817,38 @@ fn run_exec(
                     report.rows_lost,
                     report.wall_time_us as f64 / 1000.0
                 );
+                if let Some(ref sc) = report.swapchain_metrics {
+                    println!(
+                        "  Windowed Swapchain: wsi={:?} headless_fallback={} {}x{} fmt=VK_FORMAT_{} mode={:?} images={} presented={} (com_presents={}) recreates={} blits={} quad_fallbacks={} live_com_leaked={}",
+                        sc.wsi_platform,
+                        sc.is_headless_fallback,
+                        sc.width,
+                        sc.height,
+                        sc.swapchain_format,
+                        sc.present_mode,
+                        sc.swapchain_image_count,
+                        sc.frames_presented,
+                        report.total_com_presents,
+                        sc.swapchain_recreate_count,
+                        sc.blit_count,
+                        sc.graphics_fallback_count,
+                        report.live_com_objects_leaked
+                    );
+                }
+                if let (Some(cap_p), Some((cw, ch)), Some(ref sha)) = (
+                    capture_path,
+                    report.captured_png_dimensions,
+                    &report.captured_png_sha256,
+                ) {
+                    println!(
+                        "  Capture PNG written: {} ({}x{}, non_black_px={}, sha256={})",
+                        cap_p.display(),
+                        cw,
+                        ch,
+                        report.captured_non_black_pixels,
+                        sha
+                    );
+                }
                 if !report.per_dll_call_counts.is_empty() {
                     let breakdown = report
                         .per_dll_call_counts
@@ -2901,6 +2988,8 @@ fn main() -> ExitCode {
             host_dx,
             json_only,
             out_path,
+            capture_path,
+            max_frames,
         }) => run_exec(
             &path,
             inspect_only,
@@ -2909,6 +2998,8 @@ fn main() -> ExitCode {
             host_dx,
             json_only,
             out_path.as_deref(),
+            capture_path.as_deref(),
+            max_frames,
         ),
         Err(msg) => {
             eprintln!("{msg}");
@@ -3084,6 +3175,10 @@ mod tests {
                 "--auto --out r.json",
                 "--trace-out",
                 "trace.json",
+                "--capture",
+                "frame.png",
+                "--max-frames",
+                "60",
                 "--no-gpu",
                 "--host-dx"
             ])
@@ -3096,6 +3191,8 @@ mod tests {
                 host_dx: true,
                 json_only: false,
                 out_path: Some(PathBuf::from("trace.json")),
+                capture_path: Some(PathBuf::from("frame.png")),
+                max_frames: Some(60),
             }
         );
         assert_eq!(
@@ -3108,6 +3205,8 @@ mod tests {
                 host_dx: false,
                 json_only: true,
                 out_path: None,
+                capture_path: None,
+                max_frames: None,
             }
         );
         assert!(parse_cli_args_from(["--exec"]).is_err());

@@ -1170,6 +1170,8 @@ pub struct D3D12ComBridge {
     shader_cache: Mutex<Option<Arc<LocalShaderCache>>>,
     prefer_managed_window: Mutex<Option<(String, bool)>>,
     capture_next_present: Mutex<bool>,
+    capture_from_present: Mutex<Option<u64>>,
+    auto_close_after_presents: Mutex<Option<u64>>,
     last_present_capture: Mutex<Option<CapturedSwapchainRgba8>>,
     last_swapchain_metrics: Mutex<Option<LiveSwapchainMetrics>>,
     recorder: FlightRecorder,
@@ -1220,6 +1222,8 @@ impl D3D12ComBridge {
             shader_cache: Mutex::new(None),
             prefer_managed_window: Mutex::new(None),
             capture_next_present: Mutex::new(false),
+            capture_from_present: Mutex::new(None),
+            auto_close_after_presents: Mutex::new(None),
             last_present_capture: Mutex::new(None),
             last_swapchain_metrics: Mutex::new(None),
             recorder,
@@ -1461,6 +1465,33 @@ impl D3D12ComBridge {
             .capture_next_present
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = capture;
+    }
+
+    /// Captures RGBA8 pixel readback on frame 1 (fallback) and every `Present` from `min_present`
+    /// onward (`None` disables automatic capture).
+    pub fn set_capture_presents_from(&self, min_present: Option<u64>) {
+        *self
+            .capture_from_present
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = min_present;
+    }
+
+    /// Posts `WM_CLOSE` once to a guest-owned Win32 swapchain `HWND` after `max_presents` calls
+    /// to `IDXGISwapChain::Present` so interactive windowed guests can exit cleanly on frame limit.
+    pub fn set_auto_close_after_presents(&self, max_presents: Option<u64>) {
+        *self
+            .auto_close_after_presents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = max_presents;
+    }
+
+    /// Total `IDXGISwapChain::Present` calls recorded on this bridge.
+    #[must_use]
+    pub fn total_present_count(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .present_count
     }
 
     /// Takes any captured RGBA8 frame bytes from the latest `Present`.
@@ -4620,13 +4651,23 @@ unsafe fn dxgi_swapchain_present_impl(
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    let (present_idx, presented_bb_res_id, next_bb_idx, width, height) = {
+    let (
+        global_present_idx,
+        present_idx,
+        presented_bb_res_id,
+        next_bb_idx,
+        width,
+        height,
+        hwnd,
+        is_managed_os_window,
+    ) = {
         let mut st = obj
             .bridge
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         st.present_count += 1;
+        let global_idx = st.present_count;
         let sc = match st.swapchains.get_mut(&obj.id) {
             Some(s) => s,
             None => return E_INVALIDARG,
@@ -4641,15 +4682,18 @@ unsafe fn dxgi_swapchain_present_impl(
         sc.present_count += 1;
         sc.current_backbuffer = (sc.current_backbuffer + 1) % sc.buffer_count.max(1);
         (
+            global_idx,
             sc.present_count,
             bb_res_id,
             sc.current_backbuffer,
             sc.width,
             sc.height,
+            sc.hwnd,
+            sc.is_managed_os_window,
         )
     };
 
-    let want_capture = {
+    let want_next = {
         let mut cap_flag = obj
             .bridge
             .capture_next_present
@@ -4659,6 +4703,13 @@ unsafe fn dxgi_swapchain_present_impl(
         *cap_flag = false;
         v
     };
+    let want_from = obj
+        .bridge
+        .capture_from_present
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some_and(|min_p| global_present_idx == 1 || global_present_idx >= min_p);
+    let want_capture = want_next || want_from;
 
     let live_res = {
         let mut vk_guard = obj
@@ -4756,6 +4807,17 @@ unsafe fn dxgi_swapchain_present_impl(
         ),
         fields,
     );
+    let should_auto_close = !is_managed_os_window
+        && hwnd != 0
+        && obj
+            .bridge
+            .auto_close_after_presents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some_and(|max_p| global_present_idx == max_p);
+    if should_auto_close {
+        post_wm_close_to_hwnd(hwnd);
+    }
     S_OK
 }
 
@@ -4921,6 +4983,7 @@ unsafe fn dxgi_swapchain_resize_buffers_impl(
     let is_zero_minimized = target_w == 0 || target_h == 0;
 
     let mut dropped_bb_ids = Vec::<u64>::new();
+    let mut resized_bb_ids = Vec::<u64>::new();
     let (sc_w, sc_h) = {
         let mut st = obj
             .bridge
@@ -4996,6 +5059,7 @@ unsafe fn dxgi_swapchain_resize_buffers_impl(
             }
         }
         let res_dims = (sc.width, sc.height);
+        resized_bb_ids.extend(sc.backbuffer_resource_ids.iter().copied());
         st.swapchains.insert(obj.id, sc);
         res_dims
     };
@@ -5013,6 +5077,9 @@ unsafe fn dxgi_swapchain_resize_buffers_impl(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(exec) = vk_guard.as_mut() {
             for rid in dropped_bb_ids {
+                exec.0.destroy_resource(rid);
+            }
+            for rid in resized_bb_ids {
                 exec.0.destroy_resource(rid);
             }
             let r = if is_managed && !is_zero_minimized {
@@ -5083,11 +5150,53 @@ unsafe fn dxgi_swapchain_get_last_present_count_impl(
     S_OK
 }
 
+unsafe fn dxgi_swapchain_get_hwnd_impl(this: *mut GuestComObject, p_hwnd: *mut u64) -> i32 {
+    if p_hwnd.is_null() {
+        return E_POINTER;
+    }
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    let hwnd = obj
+        .bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .swapchains
+        .get(&obj.id)
+        .map_or(0, |s| s.hwnd);
+    ptr::write_unaligned(p_hwnd, hwnd);
+    S_OK
+}
+
+fn post_wm_close_to_hwnd(hwnd_u64: u64) {
+    #[cfg(windows)]
+    {
+        const WM_CLOSE_MSG: u32 = 0x0010;
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn IsWindow(hwnd: *mut c_void) -> i32;
+            fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
+        }
+        let hwnd = hwnd_u64 as usize as *mut c_void;
+        if !hwnd.is_null() && unsafe { IsWindow(hwnd) } != 0 {
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_CLOSE_MSG, 0, 0);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd_u64;
+    }
+}
+
 com_fn!(dxgi_sc_present(this: *mut GuestComObject, sync: u32, flags: u32) -> i32 => dxgi_swapchain_present_impl);
 com_fn!(dxgi_sc_present1(this: *mut GuestComObject, sync: u32, flags: u32, p: *const c_void) -> i32 => dxgi_swapchain_present1_impl);
 com_fn!(dxgi_sc_get_buffer(this: *mut GuestComObject, buf: u32, riid: *const Guid, pp: *mut *mut GuestComObject) -> i32 => dxgi_swapchain_get_buffer_impl);
 com_fn!(dxgi_sc_get_desc(this: *mut GuestComObject, p: *mut DxgiSwapChainDesc) -> i32 => dxgi_swapchain_get_desc_impl);
 com_fn!(dxgi_sc_get_desc1(this: *mut GuestComObject, p: *mut DxgiSwapChainDesc1) -> i32 => dxgi_swapchain_get_desc1_impl);
+com_fn!(dxgi_sc_get_hwnd(this: *mut GuestComObject, p: *mut u64) -> i32 => dxgi_swapchain_get_hwnd_impl);
 com_fn!(dxgi_sc_resize_buffers(this: *mut GuestComObject, cnt: u32, w: u32, h: u32, fmt: u32, fl: u32) -> i32 => dxgi_swapchain_resize_buffers_impl);
 com_fn!(dxgi_sc_get_bb_index(this: *mut GuestComObject) -> u32 => dxgi_swapchain_get_current_backbuffer_index_impl);
 com_fn!(dxgi_sc_get_last_present(this: *mut GuestComObject, p: *mut u32) -> i32 => dxgi_swapchain_get_last_present_count_impl);
@@ -7980,7 +8089,7 @@ static VTBL_DXGI_SWAPCHAIN3: ComVTable<40> = ComVTable([
     dxgi_sc_get_last_present as *const () as *const c_void, // 17: GetLastPresentCount
     dxgi_sc_get_desc1 as *const () as *const c_void,        // 18: GetDesc1
     s_hr(),                                                 // 19: GetFullscreenDesc
-    s_hr(),                                                 // 20: GetHwnd
+    dxgi_sc_get_hwnd as *const () as *const c_void,         // 20: GetHwnd
     s_hr(),                                                 // 21: GetCoreWindow
     dxgi_sc_present1 as *const () as *const c_void,         // 22: Present1
     s_hr(),                                                 // 23: IsTemporaryMonoSupported

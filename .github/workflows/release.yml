@@ -1,0 +1,252 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "build-*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag label for archive naming (e.g. build-1-alpha)"
+        required: false
+        default: "build-1-alpha"
+      publish_release:
+        description: "Create or update a GitHub Release on manual dispatch"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  gate:
+    name: Policy & Devlog Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run xtask policy check
+        run: cargo run --locked -p xtask -- policy
+
+      - name: Run xtask devlog schema check
+        run: cargo run --locked -p xtask -- devlog-check
+
+  package-windows:
+    name: Build & Package Windows x86_64
+    needs: gate
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-release-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Resolve release tag
+        shell: pwsh
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") {
+            "RELEASE_TAG=${{ github.ref_name }}" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          } else {
+            $tag = "${{ inputs.tag }}"
+            if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "build-1-alpha" }
+            "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+
+      - name: Build release binaries
+        run: cargo build --release --locked -p al-runtime --bin al-run --bin al-e2e -p al-rhi --bin al-gpu-probe
+
+      - name: Stage and zip Windows archive
+        shell: pwsh
+        run: |
+          $tag = $env:RELEASE_TAG
+          $stageName = "AnotherLayer-$tag-windows-x86_64"
+          $stageDir = Join-Path "dist-stage" $stageName
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          New-Item -ItemType Directory -Force -Path "dist-release" | Out-Null
+
+          Copy-Item "target/release/al-run.exe" $stageDir
+          Copy-Item "target/release/al-gpu-probe.exe" $stageDir
+          Copy-Item "target/release/al-e2e.exe" $stageDir
+          Copy-Item "LICENSE" $stageDir
+          Copy-Item "CREDITS.md" $stageDir
+          Copy-Item "README.md" $stageDir
+
+          $quickstart = @"
+          AnotherLayer ($tag) - Windows x86_64 Quickstart
+          ================================================
+
+          AnotherLayer is a clean-slate Direct3D 12 / DXGI / Win64 compatibility
+          runtime translating PE64 3D workloads onto Vulkan 1.4.
+
+          Included Binaries:
+            - al-gpu-probe.exe : Enumerate Vulkan 1.4 physical devices and features.
+            - al-run.exe       : Execute built-in demos or external Win64 PE64 binaries.
+            - al-e2e.exe       : Run end-to-end runtime verification checks.
+
+          Quick Commands (PowerShell / cmd):
+            1. Check Vulkan 1.4 GPU support:
+               .\al-gpu-probe.exe
+
+            2. Launch an external Win64 Direct3D 12 application inside AnotherLayer:
+               .\al-run.exe --exec path\to\App.exe --guest-args "--your-flags"
+
+            3. Capture a final Vulkan swapchain frame screenshot after N presents:
+               .\al-run.exe --exec path\to\App.exe --max-frames 60 --capture frame.png
+
+          Requirements:
+            - Windows 10/11 x64 with a Vulkan 1.4 capable GPU driver installed.
+            - Review README.md and LICENSE for scope, diagnostics, and terms.
+          "@
+          $quickstart | Set-Content -Path (Join-Path $stageDir "QUICKSTART.txt") -Encoding utf8
+
+          $zipPath = "dist-release/$stageName.zip"
+          Compress-Archive -Path $stageDir -DestinationPath $zipPath -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist-release/*.zip
+          if-no-files-found: error
+
+  package-linux:
+    name: Build & Package Linux x86_64
+    needs: gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-release-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Resolve release tag
+        shell: bash
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            echo "RELEASE_TAG=${{ github.ref_name }}" >> "$GITHUB_ENV"
+          else
+            TAG="${{ inputs.tag }}"
+            echo "RELEASE_TAG=${TAG:-build-1-alpha}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build release binaries
+        run: cargo build --release --locked -p al-runtime --bin al-run --bin al-e2e -p al-rhi --bin al-gpu-probe -p al-hle --bin al-evdev-probe
+
+      - name: Stage and archive Linux tarball
+        shell: bash
+        run: |
+          TAG="$RELEASE_TAG"
+          STAGE_NAME="AnotherLayer-${TAG}-linux-x86_64"
+          STAGE_DIR="dist-stage/${STAGE_NAME}"
+          mkdir -p "${STAGE_DIR}" dist-release
+
+          cp target/release/al-run target/release/al-gpu-probe target/release/al-e2e target/release/al-evdev-probe "${STAGE_DIR}/"
+          chmod +x "${STAGE_DIR}/al-run" "${STAGE_DIR}/al-gpu-probe" "${STAGE_DIR}/al-e2e" "${STAGE_DIR}/al-evdev-probe"
+          cp LICENSE CREDITS.md README.md "${STAGE_DIR}/"
+
+          cat > "${STAGE_DIR}/QUICKSTART.txt" <<EOF
+          AnotherLayer (${TAG}) - Linux x86_64 Quickstart
+          ==============================================
+
+          AnotherLayer is a clean-slate Direct3D 12 / DXGI / Win64 compatibility
+          runtime translating PE64 3D workloads onto Vulkan 1.4.
+
+          Included Binaries:
+            - al-gpu-probe   : Enumerate Vulkan 1.4 physical devices and features.
+            - al-run         : Execute built-in workloads or external Win64 PE64 binaries.
+            - al-e2e         : Run end-to-end runtime verification checks.
+            - al-evdev-probe : Inspect Linux evdev controller / input devices.
+
+          Quick Commands:
+            1. Check Vulkan 1.4 GPU support:
+               ./al-gpu-probe
+
+            2. Inspect connected controller devices:
+               ./al-evdev-probe
+
+            3. Run a Win64 PE64 application via AnotherLayer:
+               ./al-run --exec path/to/App.exe --guest-args "--your-flags"
+
+          Requirements:
+            - Linux x86_64 with libvulkan.so.1 and a Vulkan 1.4 capable driver.
+            - Review README.md and LICENSE for scope, diagnostics, and terms.
+          EOF
+
+          tar -C dist-stage -czf "dist-release/${STAGE_NAME}.tar.gz" "${STAGE_NAME}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist-release/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Checksums & GitHub Release
+    needs: [package-windows, package-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve release tag
+        shell: bash
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            echo "RELEASE_TAG=${{ github.ref_name }}" >> "$GITHUB_ENV"
+          else
+            TAG="${{ inputs.tag }}"
+            echo "RELEASE_TAG=${TAG:-build-1-alpha}" >> "$GITHUB_ENV"
+          fi
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-windows
+          path: release-assets
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-linux
+          path: release-assets
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd release-assets
+          sha256sum *.zip *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: release-assets/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/') || inputs.publish_release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: AnotherLayer ${{ env.RELEASE_TAG }}
+          prerelease: ${{ contains(env.RELEASE_TAG, 'alpha') || contains(env.RELEASE_TAG, 'beta') || contains(env.RELEASE_TAG, 'rc') || contains(env.RELEASE_TAG, 'build-') }}
+          generate_release_notes: true
+          files: release-assets/*

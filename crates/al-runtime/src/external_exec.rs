@@ -26,10 +26,11 @@ use al_loader::{
     canonical_module_name, is_api_set_name, parse_base_relocations, parse_static_tls,
     scan_pdata_amd_isa, ImportSymbol, Pe64Image,
 };
+use al_rhi::LiveSwapchainMetrics;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Execution configuration for loading and running an external PE64 binary.
 #[derive(Debug, Clone)]
@@ -40,6 +41,11 @@ pub struct ExternalExecConfig {
     pub live_gpu: bool,
     /// Diagnostic flag: pass `d3d12.dll`/`dxgi.dll` straight to host OS instead of `D3D12ComBridge`.
     pub host_dx_passthrough: bool,
+    /// Optional present-frame cap: posts `WM_CLOSE` to a guest Win32 swapchain window after `N`
+    /// `IDXGISwapChain::Present` calls so interactive windowed apps exit cleanly.
+    pub max_present_frames: Option<u64>,
+    /// Optional PNG capture path written from the final presented Vulkan swapchain frame.
+    pub capture_present_png: Option<PathBuf>,
 }
 
 impl Default for ExternalExecConfig {
@@ -48,6 +54,8 @@ impl Default for ExternalExecConfig {
             guest_args: Vec::new(),
             live_gpu: true,
             host_dx_passthrough: false,
+            max_present_frames: None,
+            capture_present_png: None,
         }
     }
 }
@@ -352,6 +360,12 @@ pub struct ExternalExecReport {
     pub d3d12_dxr_tier: Option<u32>,
     pub d3d12_budget_bytes: u64,
     pub d3d12_usage_bytes: u64,
+    pub swapchain_metrics: Option<LiveSwapchainMetrics>,
+    pub total_com_presents: u64,
+    pub live_com_objects_leaked: u64,
+    pub captured_png_dimensions: Option<(u32, u32)>,
+    pub captured_non_black_pixels: usize,
+    pub captured_png_sha256: Option<String>,
     pub rows_lost: u64,
     pub wall_time_us: u64,
     pub snapshot: TelemetrySnapshot,
@@ -462,6 +476,72 @@ impl ExternalExecReport {
         let _ = writeln!(out, "    \"rows_lost\": {},", self.rows_lost);
         let _ = writeln!(out, "    \"wall_time_us\": {}", self.wall_time_us);
         out.push_str("  },\n");
+
+        if let Some(ref sc) = self.swapchain_metrics {
+            out.push_str("  \"m8_windowed_exec\": {\n");
+            let _ = writeln!(out, "    \"wsi_platform\": \"{:?}\",", sc.wsi_platform);
+            let _ = writeln!(
+                out,
+                "    \"is_headless_fallback\": {},",
+                sc.is_headless_fallback
+            );
+            let _ = writeln!(out, "    \"width\": {},", sc.width);
+            let _ = writeln!(out, "    \"height\": {},", sc.height);
+            let _ = writeln!(
+                out,
+                "    \"swapchain_format\": \"VK_FORMAT_{}\",",
+                sc.swapchain_format
+            );
+            let _ = writeln!(out, "    \"present_mode\": \"{:?}\",", sc.present_mode);
+            let _ = writeln!(
+                out,
+                "    \"swapchain_image_count\": {},",
+                sc.swapchain_image_count
+            );
+            let _ = writeln!(out, "    \"frames_presented\": {},", sc.frames_presented);
+            let _ = writeln!(
+                out,
+                "    \"total_com_presents\": {},",
+                self.total_com_presents
+            );
+            let _ = writeln!(
+                out,
+                "    \"swapchain_recreate_count\": {},",
+                sc.swapchain_recreate_count
+            );
+            let _ = writeln!(out, "    \"blit_count\": {},", sc.blit_count);
+            let _ = writeln!(
+                out,
+                "    \"graphics_fallback_count\": {},",
+                sc.graphics_fallback_count
+            );
+            let _ = writeln!(
+                out,
+                "    \"live_com_objects_leaked\": {},",
+                self.live_com_objects_leaked
+            );
+            let _ = writeln!(
+                out,
+                "    \"capture_width\": {},",
+                self.captured_png_dimensions.map_or(0, |d| d.0)
+            );
+            let _ = writeln!(
+                out,
+                "    \"capture_height\": {},",
+                self.captured_png_dimensions.map_or(0, |d| d.1)
+            );
+            let _ = writeln!(
+                out,
+                "    \"capture_non_black_pixels\": {},",
+                self.captured_non_black_pixels
+            );
+            let _ = writeln!(
+                out,
+                "    \"capture_sha256\": \"{}\"",
+                escape_json(self.captured_png_sha256.as_deref().unwrap_or(""))
+            );
+            out.push_str("  },\n");
+        }
 
         out.push_str("  \"hardware_probe\": {\n");
         out.push_str("    \"vulkan\": {\n");
@@ -959,13 +1039,13 @@ mod win64_exec {
     use crate::binder::PerThreadStaticTls;
     use crate::mapper::{ExecutableThunkArena, MappedPe64Image};
     use crate::seh::{RuntimeFunctionEntry, SehUnwindTable};
-    use al_core::{HleCallDisposition, SubsystemDomain, TelemetryValue};
+    use al_core::{sha256_hex, HleCallDisposition, SubsystemDomain, TelemetryValue};
     use al_hle::{
         AudioInputComBridge, D3D12ComBridge, InputRuntime, SimulatedRhiDevice, SysServicesRuntime,
         Win32XInputPoller,
     };
     use al_loader::{apply_base_relocations, rewrite_amd_isa_in_mapped_image, TlsSlotManager};
-    use al_rhi::{D3D12Device, GraphicsDevice, VulkanDevice};
+    use al_rhi::{encode_png_rgba8, D3D12Device, GraphicsDevice, VulkanDevice};
     use al_shader::LocalShaderCache;
     use std::ffi::c_void;
     use std::pin::Pin;
@@ -3257,6 +3337,19 @@ mod win64_exec {
         let shader_cache = Arc::new(LocalShaderCache::new(&cache_dir)?);
         let d3d12_com = D3D12ComBridge::new(caps, budget, vk_dev, None, recorder.clone())?;
         d3d12_com.attach_shader_cache(shader_cache);
+        if config.capture_present_png.is_some() {
+            if config.host_dx_passthrough {
+                return Err(AlError::invalid_input(
+                    "runtime::external_exec",
+                    "--capture requires AnotherLayer Vulkan translation (cannot be combined with --host-dx)",
+                ));
+            }
+            let min_p = config.max_present_frames.unwrap_or(1).max(1);
+            d3d12_com.set_capture_presents_from(Some(min_p));
+        }
+        if let Some(max_f) = config.max_present_frames {
+            d3d12_com.set_auto_close_after_presents(Some(max_f.max(1)));
+        }
 
         let input_runtime = Arc::new(InputRuntime::new());
         let audio_input_com =
@@ -3748,6 +3841,55 @@ mod win64_exec {
             summary_fields,
         );
 
+        let swapchain_metrics = env.d3d12_com.last_swapchain_metrics();
+        let total_com_presents = env.d3d12_com.total_present_count();
+        let live_com_objects_leaked = env.d3d12_com.leaked_com_object_count();
+        let mut captured_png_dimensions = None;
+        let mut captured_non_black_pixels = 0usize;
+        let mut captured_png_sha256 = None;
+        if let Some(ref png_path) = config.capture_present_png {
+            let Some((rgba, cw, ch)) = env.d3d12_com.take_last_present_rgba8() else {
+                let _ = fs::remove_dir_all(&cache_dir);
+                env.cleanup_host_registrations();
+                drop(env);
+                drop(seh_table);
+                drop(mapped);
+                drop(thunk_arena);
+                return Err(AlError::invalid_input(
+                    "runtime::external_exec",
+                    "--capture requested, but the guest never presented a DXGI swapchain frame",
+                ));
+            };
+            captured_non_black_pixels = rgba
+                .chunks_exact(4)
+                .filter(|px| px[0] > 0 || px[1] > 0 || px[2] > 0)
+                .count();
+            let png_bytes = encode_png_rgba8(&rgba, cw, ch);
+            captured_png_sha256 = Some(sha256_hex(&png_bytes));
+            captured_png_dimensions = Some((cw, ch));
+            if let Some(parent) = png_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent).map_err(|err| {
+                        AlError::new(
+                            ErrorKind::Io,
+                            "runtime::external_exec",
+                            format!(
+                                "failed creating capture directory `{}`: {err}",
+                                parent.display()
+                            ),
+                        )
+                    })?;
+                }
+            }
+            fs::write(png_path, &png_bytes).map_err(|err| {
+                AlError::new(
+                    ErrorKind::Io,
+                    "runtime::external_exec",
+                    format!("failed writing capture PNG `{}`: {err}", png_path.display()),
+                )
+            })?;
+        }
+
         let snap = recorder.snapshot(128);
         let hle_calls_recorded = snap.hle.import_calls_handled + snap.hle.import_calls_stubbed;
         let rows_lost = snap.rows_lost;
@@ -3795,6 +3937,12 @@ mod win64_exec {
             d3d12_dxr_tier,
             d3d12_budget_bytes,
             d3d12_usage_bytes,
+            swapchain_metrics,
+            total_com_presents,
+            live_com_objects_leaked,
+            captured_png_dimensions,
+            captured_non_black_pixels,
+            captured_png_sha256,
             rows_lost,
             wall_time_us: wall_start.elapsed().as_micros() as u64,
             snapshot: snap,
@@ -4058,6 +4206,7 @@ mod tests {
             guest_args: vec!["--suite".to_owned(), "01".to_owned()],
             live_gpu: false,
             host_dx_passthrough: false,
+            ..ExternalExecConfig::default()
         };
         let res = execute_external_pe64_bytes(
             &pe,
@@ -4108,6 +4257,7 @@ mod tests {
             guest_args: Vec::new(),
             live_gpu: false,
             host_dx_passthrough: false,
+            ..ExternalExecConfig::default()
         };
         let res = execute_external_pe64_bytes(
             &pe,
