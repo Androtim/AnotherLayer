@@ -22,6 +22,10 @@ pub trait AudioSink: Send {
     fn underrun_count(&self) -> u64;
     /// Total stereo frames accepted by the sink.
     fn frames_written(&self) -> u64;
+    /// Active audio backend identifier (`"wasapi"` or `"capture_ring"`).
+    fn backend_name(&self) -> &'static str {
+        "capture_ring"
+    }
 }
 
 /// Deterministic cross-platform ring sink used on Linux, headless CI, and unit tests.
@@ -506,6 +510,10 @@ mod win32_wasapi {
 
         fn channels(&self) -> usize {
             WASAPI_CHANNELS
+        }
+
+        fn backend_name(&self) -> &'static str {
+            "wasapi"
         }
 
         fn write_stereo_f32(&mut self, samples: &[f32]) -> Result<usize, String> {

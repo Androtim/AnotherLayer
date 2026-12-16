@@ -31,6 +31,7 @@ pub mod skinning_particles;
 pub mod swapchain;
 pub mod taa_ibl;
 pub mod tiled_ssao;
+pub mod upscaler;
 pub mod volumetric_ssr;
 pub mod vulkan;
 pub mod vulkan_3d;
@@ -216,6 +217,13 @@ pub use tiled_ssao::{
     TiledSsaoSceneData, VertexTiled3d, M6_SSAO_KERNEL_SAMPLES, M6_TILED_HEIGHT,
     M6_TILED_LIGHT_COUNT, M6_TILED_TILES_X, M6_TILED_TILES_Y, M6_TILED_TILE_SIZE,
     M6_TILED_TOTAL_TILES, M6_TILED_WIDTH,
+};
+pub use upscaler::{
+    build_easu_upscale_comp_spv, build_rcas_sharpen_comp_spv, build_upscaler_comparison_1280x720,
+    execute_m8_upscaler, hash_rgba8_pair, upscale_easu_rcas_cpu_reference, M8UpscalerPathMetrics,
+    M8UpscalerReport, UpscalerUniforms, M8_UPSCALER_DEFAULT_RCAS_SHARPNESS, M8_UPSCALER_DST_HEIGHT,
+    M8_UPSCALER_DST_WIDTH, M8_UPSCALER_MEASURED_FRAMES, M8_UPSCALER_SRC_HEIGHT,
+    M8_UPSCALER_SRC_WIDTH, M8_UPSCALER_WARMUP_FRAMES,
 };
 pub use volumetric_ssr::{
     build_m7_ssr_comp_spv, build_m7_vol_fog_comp_spv, build_m7_vol_ssr_geom_frag_spv,

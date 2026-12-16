@@ -2842,6 +2842,7 @@ pub struct M7FullStackGpuSession<'a> {
     frames_rendered: usize,
     last_stats: [u32; 4],
     gpu_placed_handle: crate::allocator::PlacedResourceHandle,
+    upscaler: Option<crate::upscaler::ComputeSpatialUpscaler>,
 }
 
 impl<'a> M7FullStackGpuSession<'a> {
@@ -3318,7 +3319,9 @@ impl<'a> M7FullStackGpuSession<'a> {
                 config.width,
                 config.height,
                 VK_FORMAT_R8G8B8A8_UNORM,
-                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                VK_IMAGE_USAGE_STORAGE_BIT
+                    | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                    | VK_IMAGE_USAGE_SAMPLED_BIT,
                 VK_IMAGE_ASPECT_COLOR_BIT,
             )?
         };
@@ -4386,7 +4389,36 @@ impl<'a> M7FullStackGpuSession<'a> {
             frames_rendered: 0,
             last_stats: [0; 4],
             gpu_placed_handle,
+            upscaler: None,
         })
+    }
+
+    /// Attaches the Stage 9 2-pass compute spatial upscaler (`EASU` + `RCAS`) to run
+    /// directly after Pass 4 (`TAA + ACES`) inside every frame's Vulkan command buffer.
+    pub fn attach_upscaler(
+        &mut self,
+        dst_width: u32,
+        dst_height: u32,
+        rcas_sharpness: f32,
+    ) -> Result<(), AlError> {
+        let up = crate::upscaler::ComputeSpatialUpscaler::new(
+            self.vk_dev,
+            &self.gfns,
+            (self.config.width, self.config.height),
+            (dst_width, dst_height),
+            rcas_sharpness,
+            self.img_out_ldr.view,
+        )?;
+        self.upscaler = Some(up);
+        Ok(())
+    }
+
+    /// Returns `(easu_mean_ms, rcas_mean_ms)` from hardware GPU timestamps after `warmup` frames.
+    #[must_use]
+    pub fn upscaler_mean_pass_ms(&self, warmup: usize) -> (f64, f64) {
+        self.upscaler
+            .as_ref()
+            .map_or((0.0, 0.0), |u| u.mean_pass_ms(warmup))
     }
 
     /// Executes one full synchronized Stage 8 GPU frame (`Shadow -> G-Buffer -> Hybrid RT +
@@ -4970,7 +5002,17 @@ impl<'a> M7FullStackGpuSession<'a> {
             );
             (dfns.cmd_copy_buffer)(cmd, self.stats_buf, self.stats_rb, 1, &[0, 0, 16]);
 
-            if self.config.readback_final_frame && frame_idx + 1 == self.config.total_frames {
+            let copy_final =
+                self.config.readback_final_frame && frame_idx + 1 == self.config.total_frames;
+            if let Some(ref up) = self.upscaler {
+                up.record_passes(
+                    self.vk_dev,
+                    &self.gfns,
+                    cmd,
+                    self.img_out_ldr.image,
+                    copy_final,
+                );
+            } else if copy_final {
                 emit_img_barrier(
                     self.vk_dev,
                     &self.gfns,
@@ -5037,6 +5079,9 @@ impl<'a> M7FullStackGpuSession<'a> {
         sub?;
 
         let gpu_exec_us = gpu_t0.elapsed().as_micros();
+        if let Some(ref mut up) = self.upscaler {
+            up.collect_frame_timestamps(self.vk_dev);
+        }
         self.gpu_times_us.push(gpu_exec_us);
         self.frames_rendered += 1;
 
@@ -5083,10 +5128,20 @@ impl<'a> M7FullStackGpuSession<'a> {
                 (0, 0)
             };
 
-        let pixel_count = (self.config.width as usize) * (self.config.height as usize);
+        let (out_w, out_h) = self
+            .upscaler
+            .as_ref()
+            .map_or((self.config.width, self.config.height), |u| {
+                (u.dst_width, u.dst_height)
+            });
+        let pixel_count = (out_w as usize) * (out_h as usize);
         let fb_len = pixel_count * 4;
         let final_fb_rgba8: Vec<u8> = if self.config.readback_final_frame {
-            unsafe { readback_host_vec(self.vk_dev, self.out_rb_mem, fb_len)? }
+            if let Some(ref up) = self.upscaler {
+                up.readback_output(self.vk_dev)?
+            } else {
+                unsafe { readback_host_vec(self.vk_dev, self.out_rb_mem, fb_len)? }
+            }
         } else {
             Vec::new()
         };
@@ -5234,6 +5289,9 @@ impl<'a> M7FullStackGpuSession<'a> {
         let dev = self.vk_dev.vk_device();
         unsafe {
             let _ = (dfns.device_wait_idle)(dev);
+            if let Some(mut up) = self.upscaler.take() {
+                up.destroy(self.vk_dev, &self.gfns);
+            }
             for p in [self.sh_pipe, self.gb_pipe, self.rt_pipe, self.taa_pipe] {
                 if p != VK_NULL_HANDLE {
                     (dfns.destroy_pipeline)(dev, p, ptr::null());

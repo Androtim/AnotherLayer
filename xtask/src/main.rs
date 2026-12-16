@@ -1325,6 +1325,24 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
         );
     }
 
+    if let Some(val) = load_json(
+        root,
+        "progress/traces/m8-upscaler-hardware.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_live_hardware_trace(
+            &val,
+            "progress/traces/m8-upscaler-hardware.json",
+            &mut violations,
+        );
+        validate_m8_upscaler_trace(
+            &val,
+            "progress/traces/m8-upscaler-hardware.json",
+            &mut violations,
+        );
+    }
+
     if violations.is_empty() {
         Ok(checked)
     } else {
@@ -3100,6 +3118,58 @@ fn validate_m8_perf_matrix_trace(val: &JsonVal, path: &str, violations: &mut Vec
                 path: path.to_owned(),
                 rule: "devlog-schema",
                 detail: format!("M8 Perf Matrix cells[{idx}] requires `nan_inf_pixels == 0`"),
+            });
+        }
+    }
+}
+
+fn validate_m8_upscaler_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
+    let Some(obj) = val.as_obj() else {
+        return;
+    };
+    let Some(up) = obj.get("m8_upscaler").and_then(JsonVal::as_obj) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M8 Upscaler trace missing `m8_upscaler` object".to_owned(),
+        });
+        return;
+    };
+    if !matches!(up.get("speedup_vs_native_4k"), Some(JsonVal::Num(n)) if *n >= 1.5) {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M8 Upscaler requires `speedup_vs_native_4k >= 1.5`".to_owned(),
+        });
+    }
+    if !matches!(up.get("ssim_vs_native_4k"), Some(JsonVal::Num(n)) if *n >= 0.985) {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M8 Upscaler requires `ssim_vs_native_4k >= 0.985`".to_owned(),
+        });
+    }
+    for sub in ["native_4k", "quality_upscaled"] {
+        let Some(p) = up.get(sub).and_then(JsonVal::as_obj) else {
+            violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M8 Upscaler trace missing `{sub}` object"),
+            });
+            continue;
+        };
+        if !matches!(p.get("nan_inf_pixels"), Some(JsonVal::Num(n)) if *n == 0.0) {
+            violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M8 Upscaler `{sub}` requires `nan_inf_pixels == 0`"),
+            });
+        }
+        if !matches!(p.get("non_zero_pixels"), Some(JsonVal::Num(n)) if *n == 8_294_400.0) {
+            violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M8 Upscaler `{sub}` requires 4K `non_zero_pixels == 8294400`"),
             });
         }
     }

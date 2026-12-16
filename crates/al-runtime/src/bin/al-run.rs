@@ -6,14 +6,19 @@
 //!   Wave32/Wave64 subgroup support, live VRAM budget, and zero-external-crate health.
 //! - `al-run --self-test`: runs PE64 W^X + 8-thread VMem/Heap stress + sandboxed VFS +
 //!   CrashDiagnosticBundle sanity verification.
+//! - `al-run --compat-report`: outputs a path-sanitized JSON + plain-English
+//!   hardware/driver/Vulkan/WaveSize/VRAM/audio/input readiness report for community testing.
 //! - `al-run --inspect <pe64-path>`: strictly read-only inspection of PE64 sections,
 //!   imports, `.reloc`, static TLS, and `.pdata` AMD-only ISA sites without executing.
 
 use al_core::{
-    build_info, sanitize_label, CrashDiagnosticBundle, FaultContext, FlightRecorder,
-    HostCpuFeatures, ProvenanceMetadata, RunKind,
+    build_info, sanitize_crash_text, sanitize_label, CrashDiagnosticBundle, FaultContext,
+    FlightRecorder, HostCpuFeatures, ProvenanceMetadata, RunKind,
 };
-use al_hle::{audit_imports, run_vmem_concurrent_stress, SeekOrigin, VfsRouter};
+use al_hle::{
+    audit_imports, discover_gamepads, open_default_audio_sink, run_vmem_concurrent_stress,
+    InputRuntime, SeekOrigin, VfsRouter, Win32XInputPoller,
+};
 use al_loader::{
     parse_base_relocations, parse_static_tls, rewrite_amd_isa_in_mapped_image, scan_pdata_amd_isa,
     Pe64Image, IMAGE_DIRECTORY_ENTRY_BASERELOC, IMAGE_DIRECTORY_ENTRY_EXCEPTION,
@@ -22,9 +27,11 @@ use al_loader::{
 };
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 use al_rhi::D3D12Device;
-use al_rhi::{GraphicsDevice, VulkanDevice};
+use al_rhi::{AdaptivePipelinePlan, DeviceCapabilityProfile, GraphicsDevice, VulkanDevice};
 use al_runtime::{bind_and_prepare_pe64, PageProtection, RuntimeBindConfig};
+use al_shader::{WaveTarget, SHADER_CACHE_VERSION};
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -34,15 +41,20 @@ const HELP_TEXT: &str = "\
 AnotherLayer Unified Runtime CLI (al-run)
 
 Usage:
-  al-run --doctor              Inspect host CPU, Vulkan/D3D12, Wave32/Wave64 & VRAM budget
-  al-run --self-test           Run PE64 W^X + 8-thread VMem stress + VFS + crash-bundle checks
-  al-run --inspect <pe64-path> Read-only PE64 header, section, import, .reloc & .pdata ISA audit
-  al-run --help | -h           Print this help message";
+  al-run --doctor                              Inspect host CPU, Vulkan/D3D12, Wave32/Wave64 & VRAM budget
+  al-run --compat-report [--json] [--out <p>]  Print path-sanitized JSON + plain-English readiness summary
+  al-run --self-test                           Run PE64 W^X + 8-thread VMem stress + VFS + crash-bundle checks
+  al-run --inspect <pe64-path>                 Read-only PE64 header, section, import, .reloc & .pdata ISA audit
+  al-run --help | -h                           Print this help message";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CliCommand {
     Help,
     Doctor,
+    CompatReport {
+        json_only: bool,
+        out_path: Option<PathBuf>,
+    },
     SelfTest,
     Inspect(PathBuf),
 }
@@ -59,6 +71,8 @@ where
 
     let mut i = 0usize;
     let mut cmd: Option<CliCommand> = None;
+    let mut json_only = false;
+    let mut out_path: Option<PathBuf> = None;
     while i < collected.len() {
         match collected[i].as_str() {
             "--doctor" => {
@@ -67,6 +81,30 @@ where
                 }
                 cmd = Some(CliCommand::Doctor);
                 i += 1;
+            }
+            "--compat-report" => {
+                if cmd.is_some() {
+                    return Err("specify only one command mode".to_owned());
+                }
+                cmd = Some(CliCommand::CompatReport {
+                    json_only: false,
+                    out_path: None,
+                });
+                i += 1;
+            }
+            "--json" => {
+                json_only = true;
+                i += 1;
+            }
+            "--out" | "--output" => {
+                let p = collected
+                    .get(i + 1)
+                    .ok_or_else(|| "--out requires a <path> argument".to_owned())?;
+                if p.starts_with('-') {
+                    return Err(format!("--out expected a file path, got `{p}`"));
+                }
+                out_path = Some(PathBuf::from(p));
+                i += 2;
             }
             "--self-test" => {
                 if cmd.is_some() {
@@ -92,7 +130,20 @@ where
         }
     }
 
-    cmd.ok_or_else(|| HELP_TEXT.to_owned())
+    match cmd {
+        Some(CliCommand::CompatReport { .. }) => Ok(CliCommand::CompatReport {
+            json_only,
+            out_path,
+        }),
+        Some(other) => {
+            if json_only || out_path.is_some() {
+                Err("--json and --out are only supported with --compat-report".to_owned())
+            } else {
+                Ok(other)
+            }
+        }
+        None => Err(HELP_TEXT.to_owned()),
+    }
 }
 
 fn detect_host_cpu_features() -> HostCpuFeatures {
@@ -266,6 +317,468 @@ fn run_doctor() -> ExitCode {
     let snap = recorder.snapshot(16);
     println!("  Telemetry: rows_lost={}", snap.rows_lost);
     if snap.rows_lost == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn escape_json_str(s: &str) -> String {
+    let clean = sanitize_crash_text(s);
+    let mut out = String::with_capacity(clean.len() + 8);
+    for ch in clean.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+struct CompatReportOutput {
+    plain_english: String,
+    json: String,
+    rows_lost: u64,
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_compat_report() -> CompatReportOutput {
+    let info = build_info();
+    let cpu = detect_host_cpu_features();
+    let ext_crates = count_external_crates_in_lockfile();
+    let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+        "al-run-compat-report",
+        "AnotherLayer",
+        "compat-report",
+        cpu,
+        false,
+        RunKind::SyntheticUnitHarness,
+    ));
+
+    // Audio readiness (48 kHz stereo WASAPI on Windows or CaptureAudioSink fallback)
+    let mut audio_sink = open_default_audio_sink();
+    let silence = [0.0f32; 960]; // 480 stereo frames (10 ms)
+    let audio_write_ok = audio_sink.write_stereo_f32(&silence).is_ok();
+    let audio_backend = audio_sink.backend_name();
+    let audio_rate_hz = audio_sink.sample_rate_hz();
+    let audio_channels = audio_sink.channels();
+
+    // Input readiness (Win32 XInput + Linux evdev sysfs discovery)
+    let input_rt = InputRuntime::new();
+    let xinput_poller = Win32XInputPoller::open_or_stub();
+    let xinput_summary = xinput_poller.poll_into(&input_rt);
+    let evdev_pads = discover_gamepads();
+    let evdev_names: Vec<String> = evdev_pads
+        .iter()
+        .map(|p| sanitize_crash_text(&p.name))
+        .collect();
+
+    let mut plain = String::with_capacity(2048);
+    let _ = writeln!(plain, "AnotherLayer Compatibility & Readiness Report");
+    let _ = writeln!(
+        plain,
+        "  Build: {} v{} ({}/{}, {}) | External Crates: {}",
+        info.crate_name,
+        info.crate_version,
+        info.target_os,
+        info.target_arch,
+        info.profile,
+        ext_crates.map_or_else(|| "0 (stdlib-only)".to_owned(), |c| c.to_string())
+    );
+    let _ = writeln!(
+        plain,
+        "  CPU: sse4.2={} avx={} avx2={} xsave={} | AMD ISA rewrite needed: {}",
+        cpu.sse4_2,
+        cpu.avx,
+        cpu.avx2,
+        cpu.xsave,
+        if cpu.needs_isa_rewrite() {
+            "yes (automatic .pdata rewrite active)"
+        } else {
+            "no (native AMD ISA)"
+        }
+    );
+
+    let mut vk_json = String::from("    \"available\": false,\n");
+    let mut readiness_status = "DEGRADED_HEADLESS";
+    let mut readiness_note =
+        "No live Vulkan 1.4 hardware GPU detected; running headless/CPU subsystems only."
+            .to_owned();
+
+    match VulkanDevice::new_best_hardware(Some(&recorder)) {
+        Ok(vk_dev) => {
+            let adapter = vk_dev.adapter_info();
+            let vk_caps = vk_dev.capabilities().vulkan;
+            let profile = DeviceCapabilityProfile::probe_live(&vk_dev).ok();
+            let plan = profile.as_ref().map(AdaptivePipelinePlan::derive);
+            let budget = vk_dev.query_memory_budget().ok();
+
+            let baseline_ok = vk_caps.is_some_and(|c| c.meets_baseline());
+            let ray_query_ok = vk_caps.is_some_and(|c| c.ray_query);
+            let wave_label = plan.as_ref().map_or("unknown", |p| {
+                if matches!(p.wave_target, WaveTarget::Wave64) {
+                    "Wave64"
+                } else {
+                    "Wave32"
+                }
+            });
+
+            if baseline_ok {
+                readiness_status = "READY";
+                readiness_note = format!(
+                    "GPU `{}` passes Vulkan {} baseline ({}, {} RT) with {} audio and {} input ready.",
+                    sanitize_crash_text(&adapter.device_name),
+                    adapter.api_version_string(),
+                    wave_label,
+                    if ray_query_ok { "hardware ray_query" } else { "compute/PCF fallback" },
+                    audio_backend,
+                    if cfg!(windows) { xinput_summary.library_name } else { "evdev" }
+                );
+            } else {
+                readiness_status = "UNSUPPORTED_GPU";
+                readiness_note = format!(
+                    "GPU `{}` does not meet Vulkan 1.3/1.4 bindless+timeline baseline.",
+                    sanitize_crash_text(&adapter.device_name)
+                );
+            }
+
+            let _ = writeln!(
+                plain,
+                "  GPU (Vulkan {}): `{}` (vendor=0x{:04x} device=0x{:04x} driver={})",
+                adapter.api_version_string(),
+                sanitize_crash_text(&adapter.device_name),
+                adapter.vendor_id,
+                adapter.device_id,
+                adapter.driver_version
+            );
+            if let Some(c) = vk_caps {
+                let _ = writeln!(
+                    plain,
+                    "  Wave & Limits: subgroup={} (range {}..{}, size_control={}, wave64={}) | baseline={} | ray_query={}",
+                    c.subgroup_size,
+                    c.min_subgroup_size,
+                    c.max_subgroup_size,
+                    c.subgroup_size_control,
+                    c.supports_wave64(),
+                    c.meets_baseline(),
+                    c.ray_query
+                );
+            }
+            if let (Some(prof), Some(pl)) = (&profile, &plan) {
+                let _ = writeln!(
+                    plain,
+                    "  Adaptive Plan: {} (pref_sg={}) | ubo_align={}B | push={}B | queue={} | tex={} | rt={}",
+                    wave_label,
+                    pl.preferred_subgroup_size,
+                    pl.ubo_offset_alignment_bytes,
+                    pl.inline_push_constant_budget_bytes,
+                    pl.async_compute_policy.as_str(),
+                    pl.small_texture_pool_mode.as_str(),
+                    pl.rt_execution_mode.as_str()
+                );
+                let _ = prof;
+            }
+            if let Some(b) = budget {
+                let used_mib = b.used_bytes as f64 / (1024.0 * 1024.0);
+                let budget_mib = b.budget_bytes as f64 / (1024.0 * 1024.0);
+                let headroom_mib =
+                    b.budget_bytes.saturating_sub(b.used_bytes) as f64 / (1024.0 * 1024.0);
+                let _ = writeln!(
+                    plain,
+                    "  VRAM Budget: used={used_mib:.1} MiB / budget={budget_mib:.1} MiB (headroom={headroom_mib:.1} MiB)"
+                );
+            }
+
+            vk_json.clear();
+            vk_json.push_str("    \"available\": true,\n");
+            let _ = writeln!(
+                vk_json,
+                "    \"device_name\": \"{}\",",
+                escape_json_str(&adapter.device_name)
+            );
+            let _ = writeln!(
+                vk_json,
+                "    \"vendor_id\": \"0x{:04x}\",",
+                adapter.vendor_id
+            );
+            let _ = writeln!(
+                vk_json,
+                "    \"device_id\": \"0x{:04x}\",",
+                adapter.device_id
+            );
+            let _ = writeln!(
+                vk_json,
+                "    \"driver_version\": {},",
+                adapter.driver_version
+            );
+            let _ = writeln!(
+                vk_json,
+                "    \"api_version\": \"{}\",",
+                escape_json_str(&adapter.api_version_string())
+            );
+            if let Some(c) = vk_caps {
+                let _ = writeln!(vk_json, "    \"subgroup_size\": {},", c.subgroup_size);
+                let _ = writeln!(
+                    vk_json,
+                    "    \"min_subgroup_size\": {},",
+                    c.min_subgroup_size
+                );
+                let _ = writeln!(
+                    vk_json,
+                    "    \"max_subgroup_size\": {},",
+                    c.max_subgroup_size
+                );
+                let _ = writeln!(
+                    vk_json,
+                    "    \"subgroup_size_control\": {},",
+                    c.subgroup_size_control
+                );
+                let _ = writeln!(vk_json, "    \"supports_wave64\": {},", c.supports_wave64());
+                let _ = writeln!(vk_json, "    \"meets_baseline\": {},", c.meets_baseline());
+                let _ = writeln!(vk_json, "    \"ray_query\": {},", c.ray_query);
+            }
+            if let Some(pl) = plan {
+                let _ = writeln!(vk_json, "    \"wave_target\": \"{wave_label}\",");
+                let _ = writeln!(
+                    vk_json,
+                    "    \"ubo_offset_alignment_bytes\": {},",
+                    pl.ubo_offset_alignment_bytes
+                );
+                let _ = writeln!(
+                    vk_json,
+                    "    \"inline_push_constant_budget_bytes\": {},",
+                    pl.inline_push_constant_budget_bytes
+                );
+                let _ = writeln!(
+                    vk_json,
+                    "    \"async_compute_policy\": \"{}\",",
+                    pl.async_compute_policy.as_str()
+                );
+                let _ = writeln!(
+                    vk_json,
+                    "    \"small_texture_pool_mode\": \"{}\",",
+                    pl.small_texture_pool_mode.as_str()
+                );
+                let _ = writeln!(
+                    vk_json,
+                    "    \"rt_execution_mode\": \"{}\",",
+                    pl.rt_execution_mode.as_str()
+                );
+            }
+            if let Some(b) = budget {
+                let used_mib = b.used_bytes as f64 / (1024.0 * 1024.0);
+                let budget_mib = b.budget_bytes as f64 / (1024.0 * 1024.0);
+                let headroom_mib =
+                    b.budget_bytes.saturating_sub(b.used_bytes) as f64 / (1024.0 * 1024.0);
+                let _ = writeln!(vk_json, "    \"vram_used_mib\": {used_mib:.2},");
+                let _ = writeln!(vk_json, "    \"vram_budget_mib\": {budget_mib:.2},");
+                let _ = writeln!(vk_json, "    \"vram_headroom_mib\": {headroom_mib:.2}");
+            } else {
+                let _ = writeln!(vk_json, "    \"vram_budget_mib\": null");
+            }
+        }
+        Err(err) => {
+            let clean_err = escape_json_str(&format!("{err}"));
+            let _ = writeln!(plain, "  GPU (Vulkan): unavailable ({clean_err})");
+            let _ = writeln!(vk_json, "    \"error\": \"{clean_err}\"");
+        }
+    }
+
+    let mut d3d_json = String::from("null");
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    match D3D12Device::new_best_hardware(Some(&recorder)) {
+        Ok(d3d_dev) => {
+            let d_info = d3d_dev.adapter_info();
+            let d_caps = d3d_dev.capabilities().d3d12;
+            let (budget_b, used_b, _, _) =
+                d3d_dev.query_video_memory_details().unwrap_or((0, 0, 0, 0));
+            let sm = d_caps.map_or_else(
+                || "unknown".to_owned(),
+                |c| format!("{}.{}", c.shader_model_major, c.shader_model_minor),
+            );
+            let dxr = d_caps.map_or(0, |c| c.dxr_tier);
+            let _ = writeln!(
+                plain,
+                "  DirectX 12: `{}` (SM {sm}, DXR Tier {dxr}, DXGI {:.1}/{:.1} MiB)",
+                sanitize_crash_text(&d_info.description),
+                used_b as f64 / (1024.0 * 1024.0),
+                budget_b as f64 / (1024.0 * 1024.0)
+            );
+            d3d_json = format!(
+                "{{\"device_name\":\"{}\",\"shader_model\":\"{sm}\",\"dxr_tier\":{dxr},\"dxgi_used_mib\":{:.2},\"dxgi_budget_mib\":{:.2}}}",
+                escape_json_str(&d_info.description),
+                used_b as f64 / (1024.0 * 1024.0),
+                budget_b as f64 / (1024.0 * 1024.0)
+            );
+        }
+        Err(err) => {
+            let _ = writeln!(
+                plain,
+                "  DirectX 12: unavailable ({})",
+                sanitize_crash_text(&format!("{err}"))
+            );
+        }
+    }
+    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+    {
+        let _ = writeln!(
+            plain,
+            "  DirectX 12: skipped (Vulkan-only non-Windows target)"
+        );
+    }
+
+    let _ = writeln!(
+        plain,
+        "  Audio: backend={audio_backend} | {audio_rate_hz} Hz {audio_channels}ch | smoke_write_ok={audio_write_ok}"
+    );
+    let _ = writeln!(
+        plain,
+        "  Input: xinput_dll={} connected_slots={} | linux_evdev_gamepads={}",
+        xinput_summary.library_name,
+        xinput_summary.connected_slots,
+        evdev_names.len()
+    );
+    let _ = writeln!(
+        plain,
+        "  Shader Cache: ALSC v{SHADER_CACHE_VERSION} (ALZ1 pure-std compression + CRC32 + SHA-256)"
+    );
+    let _ = writeln!(plain, "  Verdict: {readiness_status} -- {readiness_note}");
+
+    let snap = recorder.snapshot(32);
+    let mut json = String::with_capacity(2048);
+    json.push_str("{\n");
+    json.push_str("  \"schema_version\": 1,\n");
+    json.push_str("  \"report_kind\": \"anotherlayer_compat_report\",\n");
+    let _ = writeln!(json, "  \"readiness_status\": \"{readiness_status}\",");
+    let _ = writeln!(
+        json,
+        "  \"readiness_summary\": \"{}\",",
+        escape_json_str(&readiness_note)
+    );
+    json.push_str("  \"build\": {\n");
+    let _ = writeln!(
+        json,
+        "    \"crate_name\": \"{}\",",
+        escape_json_str(info.crate_name)
+    );
+    let _ = writeln!(
+        json,
+        "    \"crate_version\": \"{}\",",
+        escape_json_str(info.crate_version)
+    );
+    let _ = writeln!(
+        json,
+        "    \"target_os\": \"{}\",",
+        escape_json_str(info.target_os)
+    );
+    let _ = writeln!(
+        json,
+        "    \"target_arch\": \"{}\",",
+        escape_json_str(info.target_arch)
+    );
+    let _ = writeln!(
+        json,
+        "    \"profile\": \"{}\",",
+        escape_json_str(info.profile)
+    );
+    let _ = writeln!(json, "    \"external_crates\": {}", ext_crates.unwrap_or(0));
+    json.push_str("  },\n");
+    json.push_str("  \"cpu\": {\n");
+    let _ = writeln!(json, "    \"sse4_2\": {},", cpu.sse4_2);
+    let _ = writeln!(json, "    \"avx\": {},", cpu.avx);
+    let _ = writeln!(json, "    \"avx2\": {},", cpu.avx2);
+    let _ = writeln!(json, "    \"xsave\": {},", cpu.xsave);
+    let _ = writeln!(json, "    \"sse4a\": {},", cpu.sse4a_supported);
+    let _ = writeln!(json, "    \"clzero\": {},", cpu.clzero_supported);
+    let _ = writeln!(
+        json,
+        "    \"needs_isa_rewrite\": {}",
+        cpu.needs_isa_rewrite()
+    );
+    json.push_str("  },\n");
+    json.push_str("  \"vulkan\": {\n");
+    json.push_str(&vk_json);
+    json.push_str("  },\n");
+    let _ = writeln!(json, "  \"d3d12\": {d3d_json},");
+    json.push_str("  \"audio\": {\n");
+    let _ = writeln!(json, "    \"backend\": \"{audio_backend}\",");
+    let _ = writeln!(json, "    \"sample_rate_hz\": {audio_rate_hz},");
+    let _ = writeln!(json, "    \"channels\": {audio_channels},");
+    let _ = writeln!(json, "    \"smoke_write_ok\": {audio_write_ok}");
+    json.push_str("  },\n");
+    json.push_str("  \"input\": {\n");
+    let _ = writeln!(
+        json,
+        "    \"xinput_library\": \"{}\",",
+        xinput_summary.library_name
+    );
+    let _ = writeln!(
+        json,
+        "    \"xinput_connected_slots\": {},",
+        xinput_summary.connected_slots
+    );
+    let _ = writeln!(
+        json,
+        "    \"xinput_connected_mask\": {},",
+        xinput_summary.connected_mask
+    );
+    let evdev_json: Vec<String> = evdev_names
+        .iter()
+        .map(|n| format!("\"{}\"", escape_json_str(n)))
+        .collect();
+    let _ = writeln!(
+        json,
+        "    \"linux_evdev_gamepads\": [{}]",
+        evdev_json.join(", ")
+    );
+    json.push_str("  },\n");
+    json.push_str("  \"shader_cache\": {\n");
+    let _ = writeln!(json, "    \"alsc_version\": {SHADER_CACHE_VERSION},");
+    let _ = writeln!(json, "    \"compression\": \"ALZ1_lane4\",");
+    let _ = writeln!(json, "    \"integrity\": \"CRC32+SHA256\"");
+    json.push_str("  },\n");
+    let _ = writeln!(json, "  \"telemetry_rows_lost\": {}", snap.rows_lost);
+    json.push_str("}\n");
+
+    CompatReportOutput {
+        plain_english: plain,
+        json,
+        rows_lost: snap.rows_lost,
+    }
+}
+
+fn run_compat_report(json_only: bool, out_path: Option<&Path>) -> ExitCode {
+    let report = build_compat_report();
+    if let Some(p) = out_path {
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        if let Err(err) = fs::write(p, &report.json) {
+            eprintln!(
+                "al-run --compat-report: failed writing {}: {err}",
+                p.display()
+            );
+            return ExitCode::FAILURE;
+        }
+    }
+    if json_only {
+        print!("{}", report.json);
+    } else {
+        print!("{}", report.plain_english);
+        println!("--- COMPAT REPORT JSON ---");
+        print!("{}", report.json);
+        println!("--- END COMPAT REPORT JSON ---");
+    }
+    if report.rows_lost == 0 {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -768,6 +1281,10 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(CliCommand::Doctor) => run_doctor(),
+        Ok(CliCommand::CompatReport {
+            json_only,
+            out_path,
+        }) => run_compat_report(json_only, out_path.as_deref()),
         Ok(CliCommand::SelfTest) => run_self_test(),
         Ok(CliCommand::Inspect(path)) => run_inspect(&path),
         Err(msg) => {
@@ -794,6 +1311,21 @@ mod tests {
             CliCommand::Doctor
         );
         assert_eq!(
+            parse_cli_args_from(["--compat-report"]).unwrap(),
+            CliCommand::CompatReport {
+                json_only: false,
+                out_path: None
+            }
+        );
+        assert_eq!(
+            parse_cli_args_from(["--compat-report", "--json", "--out", "compat.json"]).unwrap(),
+            CliCommand::CompatReport {
+                json_only: true,
+                out_path: Some(PathBuf::from("compat.json"))
+            }
+        );
+        assert!(parse_cli_args_from(["--doctor", "--json"]).is_err());
+        assert_eq!(
             parse_cli_args_from(["--self-test"]).unwrap(),
             CliCommand::SelfTest
         );
@@ -804,6 +1336,25 @@ mod tests {
         assert!(parse_cli_args_from(["--inspect"]).is_err());
         assert!(parse_cli_args_from(["--unknown-flag"]).is_err());
         assert!(parse_cli_args_from(["--doctor", "--self-test"]).is_err());
+    }
+
+    #[test]
+    fn compat_report_generates_sanitized_json_and_plain_english_summary() {
+        let escaped = escape_json_str(r"Driver error in C:\Users\PrivatePerson\AppData\foo.dll");
+        assert!(!escaped.contains("PrivatePerson"));
+        assert!(!escaped.contains(r"C:\Users"));
+
+        let report = build_compat_report();
+        assert_eq!(report.rows_lost, 0);
+        assert!(report
+            .plain_english
+            .contains("AnotherLayer Compatibility & Readiness Report"));
+        assert!(report
+            .json
+            .contains("\"report_kind\": \"anotherlayer_compat_report\""));
+        assert!(report.json.contains("\"alsc_version\": 2"));
+        assert!(!report.json.contains(r"C:\Users"));
+        assert!(!report.json.contains("/home/"));
     }
 
     #[test]

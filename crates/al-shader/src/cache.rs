@@ -23,12 +23,16 @@ use std::time::Instant;
 
 /// Four-byte file magic identifying AnotherLayer local SPIR-V cache entries.
 pub const SHADER_CACHE_MAGIC: [u8; 4] = *b"ALSC";
-/// Binary cache format version.
-pub const SHADER_CACHE_VERSION: u32 = 1;
+/// Binary cache format version (`v2`: LZ-compressed payload + CRC32 + SHA-256 verification).
+pub const SHADER_CACHE_VERSION: u32 = 2;
+/// Payload codec tag: uncompressed raw SPIR-V bytes.
+pub const ALSC_CODEC_RAW: u32 = 0;
+/// Payload codec tag: pure-`std` LZ77 byte-token compression (`ALZ1`).
+pub const ALSC_CODEC_LZ: u32 = 1;
 /// Default compiler version tag included in the cache key hash.
 pub const DEFAULT_COMPILER_VERSION: &str = concat!("al-shader-", env!("CARGO_PKG_VERSION"));
 
-const HEADER_BYTES: usize = 4 + 4 + 32 + 4 + 8 + 4; // magic + ver + key + insn_cnt + compile_us + word_cnt = 56
+const HEADER_BYTES: usize = 4 + 4 + 32 + 4 + 8 + 4 + 4 + 4 + 4 + 4; // 72 bytes
 const TRAILER_BYTES: usize = 32; // trailing SHA-256 over [0..len-32]
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -57,6 +61,7 @@ pub struct ShaderCacheStats {
     pub compile_time_saved_us: u64,
     pub last_compile_us: u64,
     pub last_load_us: u64,
+    pub disk_bytes_saved: u64,
 }
 
 /// Cache lookup outcome returned by [`LocalShaderCache::load_or_compile`].
@@ -72,6 +77,11 @@ pub struct CachedShaderArtifact {
     pub validation: SpirvValidationReport,
     pub elapsed_us: u64,
     pub baseline_compile_us: u64,
+    pub raw_spirv_bytes: usize,
+    pub compressed_payload_bytes: usize,
+    pub on_disk_bytes: usize,
+    pub compression_codec: u32,
+    pub crc32_u32: u32,
 }
 
 /// Thread-safe, atomic, machine-local on-disk SPIR-V shader cache.
@@ -181,10 +191,10 @@ impl LocalShaderCache {
         let load_start = Instant::now();
         if entry_path.exists() {
             match Self::read_verified_entry(&entry_path, &key_digest) {
-                Ok((rdna2_insn_count, baseline_compile_us, spirv_words, validation)) => {
+                Ok(entry) => {
                     let load_us = load_start.elapsed().as_micros().max(1) as u64;
-                    let saved_us = baseline_compile_us.saturating_sub(load_us);
-                    let spirv_sha256_hex = sha256_words_hex(&spirv_words);
+                    let saved_us = entry.compile_us.saturating_sub(load_us);
+                    let spirv_sha256_hex = sha256_words_hex(&entry.spirv_words);
 
                     let stats_snap = {
                         let mut st = self
@@ -195,6 +205,12 @@ impl LocalShaderCache {
                         st.last_load_us = load_us;
                         st.compile_time_saved_us =
                             st.compile_time_saved_us.saturating_add(saved_us);
+                        st.disk_bytes_saved = st.disk_bytes_saved.saturating_add(
+                            entry
+                                .raw_spirv_bytes
+                                .saturating_sub(entry.compressed_payload_bytes)
+                                as u64,
+                        );
                         *st
                     };
 
@@ -229,16 +245,30 @@ impl LocalShaderCache {
                             "compile_time_saved_us".to_owned(),
                             TelemetryValue::U64(stats_snap.compile_time_saved_us),
                         );
+                        fields.insert(
+                            "raw_spirv_bytes".to_owned(),
+                            TelemetryValue::U64(entry.raw_spirv_bytes as u64),
+                        );
+                        fields.insert(
+                            "on_disk_bytes".to_owned(),
+                            TelemetryValue::U64(entry.on_disk_bytes as u64),
+                        );
+                        fields.insert(
+                            "crc32".to_owned(),
+                            TelemetryValue::U64(u64::from(entry.uncompressed_crc32)),
+                        );
                         fields.insert("load_us".to_owned(), TelemetryValue::U64(load_us));
                         rec.emit_event(
                             SubsystemDomain::Rhi,
                             "shader.cache_hit",
                             Some(load_us),
                             format!(
-                                "LocalShaderCache HIT `{shader_name}` key={}... load={} us saved={} us",
+                                "LocalShaderCache HIT `{shader_name}` key={}... load={} us saved={} us ({}->{})",
                                 &key_hex[..12],
                                 load_us,
-                                saved_us
+                                saved_us,
+                                entry.raw_spirv_bytes,
+                                entry.on_disk_bytes
                             ),
                             fields,
                         );
@@ -249,12 +279,17 @@ impl LocalShaderCache {
                         evicted_corrupt: false,
                         key_hex,
                         entry_path,
-                        rdna2_instruction_count: rdna2_insn_count,
-                        spirv_words,
+                        rdna2_instruction_count: entry.rdna2_insn_count,
+                        spirv_words: entry.spirv_words,
                         spirv_sha256_hex,
-                        validation,
+                        validation: entry.validation,
                         elapsed_us: load_us,
-                        baseline_compile_us,
+                        baseline_compile_us: entry.compile_us,
+                        raw_spirv_bytes: entry.raw_spirv_bytes,
+                        compressed_payload_bytes: entry.compressed_payload_bytes,
+                        on_disk_bytes: entry.on_disk_bytes,
+                        compression_codec: entry.compression_codec,
+                        crc32_u32: entry.uncompressed_crc32,
                     });
                 }
                 Err(reason) => {
@@ -324,7 +359,7 @@ impl LocalShaderCache {
         };
         let compile_us = compile_start.elapsed().as_micros().max(1) as u64;
 
-        Self::write_atomic_entry(
+        let written = Self::write_atomic_entry(
             &self.cache_dir,
             &entry_path,
             &key_hex,
@@ -342,6 +377,11 @@ impl LocalShaderCache {
                 .expect("shader cache stats mutex poisoned");
             st.cache_misses += 1;
             st.last_compile_us = compile_us;
+            st.disk_bytes_saved = st.disk_bytes_saved.saturating_add(
+                written
+                    .raw_spirv_bytes
+                    .saturating_sub(written.compressed_payload_bytes) as u64,
+            );
             *st
         };
 
@@ -379,15 +419,25 @@ impl LocalShaderCache {
                 "compile_time_saved_us".to_owned(),
                 TelemetryValue::U64(stats_snap.compile_time_saved_us),
             );
+            fields.insert(
+                "raw_spirv_bytes".to_owned(),
+                TelemetryValue::U64(written.raw_spirv_bytes as u64),
+            );
+            fields.insert(
+                "on_disk_bytes".to_owned(),
+                TelemetryValue::U64(written.on_disk_bytes as u64),
+            );
             fields.insert("compile_us".to_owned(), TelemetryValue::U64(compile_us));
             rec.emit_event(
                 SubsystemDomain::Rhi,
                 "shader.cache_miss",
                 Some(compile_us),
                 format!(
-                    "LocalShaderCache MISS `{shader_name}` key={}... compiled in {} us (evicted_corrupt={evicted_corrupt})",
+                    "LocalShaderCache MISS `{shader_name}` key={}... compiled in {} us (evicted_corrupt={evicted_corrupt}, {}->{} B)",
                     &key_hex[..12],
-                    compile_us
+                    compile_us,
+                    written.raw_spirv_bytes,
+                    written.on_disk_bytes
                 ),
                 fields,
             );
@@ -404,15 +454,20 @@ impl LocalShaderCache {
             validation: compiled.spirv.validation,
             elapsed_us: compile_us,
             baseline_compile_us: compile_us,
+            raw_spirv_bytes: written.raw_spirv_bytes,
+            compressed_payload_bytes: written.compressed_payload_bytes,
+            on_disk_bytes: written.on_disk_bytes,
+            compression_codec: written.compression_codec,
+            crc32_u32: written.uncompressed_crc32,
         })
     }
 
     fn read_verified_entry(
         entry_path: &Path,
         expected_key: &[u8; 32],
-    ) -> Result<(usize, u64, Vec<u32>, SpirvValidationReport), String> {
+    ) -> Result<VerifiedAlscEntry, String> {
         let bytes = fs::read(entry_path).map_err(|e| format!("read error: {e}"))?;
-        if bytes.len() < HEADER_BYTES + TRAILER_BYTES + 24 {
+        if bytes.len() < HEADER_BYTES + TRAILER_BYTES + 1 {
             return Err(format!("truncated cache entry ({} bytes)", bytes.len()));
         }
         if bytes[0..4] != SHADER_CACHE_MAGIC {
@@ -431,8 +486,20 @@ impl LocalShaderCache {
             bytes[44], bytes[45], bytes[46], bytes[47], bytes[48], bytes[49], bytes[50], bytes[51],
         ]);
         let word_count = u32::from_le_bytes([bytes[52], bytes[53], bytes[54], bytes[55]]) as usize;
+        let stored_len = u32::from_le_bytes([bytes[56], bytes[57], bytes[58], bytes[59]]) as usize;
+        let compression_codec = u32::from_le_bytes([bytes[60], bytes[61], bytes[62], bytes[63]]);
+        let uncompressed_crc32 = u32::from_le_bytes([bytes[64], bytes[65], bytes[66], bytes[67]]);
+        let payload_crc32 = u32::from_le_bytes([bytes[68], bytes[69], bytes[70], bytes[71]]);
+
+        let raw_spirv_bytes = word_count
+            .checked_mul(4)
+            .ok_or_else(|| "cache word_count overflow".to_owned())?;
+        if raw_spirv_bytes < 20 {
+            return Err("cached SPIR-V header shorter than 5 words".to_owned());
+        }
+
         let expected_len = HEADER_BYTES
-            .checked_add(word_count.saturating_mul(4))
+            .checked_add(stored_len)
             .and_then(|v| v.checked_add(TRAILER_BYTES))
             .ok_or_else(|| "cache payload size overflow".to_owned())?;
         if bytes.len() != expected_len {
@@ -448,13 +515,46 @@ impl LocalShaderCache {
             return Err("SHA-256 integrity checksum mismatch".to_owned());
         }
 
+        let stored_payload = &bytes[HEADER_BYTES..payload_end];
+        if crc32_ieee(stored_payload) != payload_crc32 {
+            return Err("compressed payload CRC32 mismatch".to_owned());
+        }
+
+        let raw_bytes = match compression_codec {
+            ALSC_CODEC_RAW => {
+                if stored_payload.len() != raw_spirv_bytes {
+                    return Err("raw payload length mismatch".to_owned());
+                }
+                stored_payload.to_vec()
+            }
+            ALSC_CODEC_LZ => {
+                let transposed = decompress_lz_bytes(stored_payload, raw_spirv_bytes)?;
+                untranspose_u32_lanes(&transposed)
+            }
+            other => return Err(format!("unsupported ALSC codec tag {other}")),
+        };
+
+        if crc32_ieee(&raw_bytes) != uncompressed_crc32 {
+            return Err("uncompressed SPIR-V CRC32 mismatch".to_owned());
+        }
+
         let mut words = Vec::with_capacity(word_count);
-        for chunk in bytes[HEADER_BYTES..payload_end].chunks_exact(4) {
+        for chunk in raw_bytes.chunks_exact(4) {
             words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
         }
         let validation =
             validate_spirv(&words).map_err(|e| format!("cached SPIR-V failed validation: {e}"))?;
-        Ok((rdna2_insn_count, compile_us, words, validation))
+        Ok(VerifiedAlscEntry {
+            rdna2_insn_count,
+            compile_us,
+            spirv_words: words,
+            validation,
+            raw_spirv_bytes,
+            compressed_payload_bytes: stored_len,
+            on_disk_bytes: bytes.len(),
+            compression_codec,
+            uncompressed_crc32,
+        })
     }
 
     fn write_atomic_entry(
@@ -465,7 +565,7 @@ impl LocalShaderCache {
         rdna2_insn_count: u32,
         compile_us: u64,
         spirv_words: &[u32],
-    ) -> Result<(), AlError> {
+    ) -> Result<WrittenAlscMeta, AlError> {
         fs::create_dir_all(cache_dir).map_err(|err| {
             AlError::new(
                 ErrorKind::Io,
@@ -474,16 +574,32 @@ impl LocalShaderCache {
             )
         })?;
 
-        let mut payload = Vec::with_capacity(HEADER_BYTES + spirv_words.len() * 4 + TRAILER_BYTES);
+        let mut raw_bytes = Vec::with_capacity(spirv_words.len() * 4);
+        for &w in spirv_words {
+            raw_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let uncompressed_crc32 = crc32_ieee(&raw_bytes);
+        let transposed = transpose_u32_lanes(&raw_bytes);
+        let compressed = compress_lz_bytes(&transposed);
+        let (codec, stored_payload): (u32, &[u8]) = if compressed.len() < raw_bytes.len() {
+            (ALSC_CODEC_LZ, &compressed)
+        } else {
+            (ALSC_CODEC_RAW, &raw_bytes)
+        };
+        let payload_crc32 = crc32_ieee(stored_payload);
+
+        let mut payload = Vec::with_capacity(HEADER_BYTES + stored_payload.len() + TRAILER_BYTES);
         payload.extend_from_slice(&SHADER_CACHE_MAGIC);
         payload.extend_from_slice(&SHADER_CACHE_VERSION.to_le_bytes());
         payload.extend_from_slice(key_digest);
         payload.extend_from_slice(&rdna2_insn_count.to_le_bytes());
         payload.extend_from_slice(&compile_us.to_le_bytes());
         payload.extend_from_slice(&(spirv_words.len() as u32).to_le_bytes());
-        for &w in spirv_words {
-            payload.extend_from_slice(&w.to_le_bytes());
-        }
+        payload.extend_from_slice(&(stored_payload.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&codec.to_le_bytes());
+        payload.extend_from_slice(&uncompressed_crc32.to_le_bytes());
+        payload.extend_from_slice(&payload_crc32.to_le_bytes());
+        payload.extend_from_slice(stored_payload);
         let digest = sha256(&payload);
         payload.extend_from_slice(&digest);
 
@@ -522,8 +638,212 @@ impl LocalShaderCache {
             ));
         }
 
-        Ok(())
+        Ok(WrittenAlscMeta {
+            raw_spirv_bytes: raw_bytes.len(),
+            compressed_payload_bytes: stored_payload.len(),
+            on_disk_bytes: payload.len(),
+            compression_codec: codec,
+            uncompressed_crc32,
+        })
     }
+}
+
+struct VerifiedAlscEntry {
+    rdna2_insn_count: usize,
+    compile_us: u64,
+    spirv_words: Vec<u32>,
+    validation: SpirvValidationReport,
+    raw_spirv_bytes: usize,
+    compressed_payload_bytes: usize,
+    on_disk_bytes: usize,
+    compression_codec: u32,
+    uncompressed_crc32: u32,
+}
+
+struct WrittenAlscMeta {
+    raw_spirv_bytes: usize,
+    compressed_payload_bytes: usize,
+    on_disk_bytes: usize,
+    compression_codec: u32,
+    uncompressed_crc32: u32,
+}
+
+/// Computes the standard IEEE 802.3 CRC-32 checksum over `data`.
+#[must_use]
+pub fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Reorders 4-byte aligned SPIR-V words into 4 byte-lanes `[b0...][b1...][b2...][b3...]`
+/// so common zero/opcode high bytes coalesce into long runs for LZ compression.
+fn transpose_u32_lanes(raw: &[u8]) -> Vec<u8> {
+    let words = raw.len() / 4;
+    let mut out = vec![0u8; raw.len()];
+    for (i, chunk) in raw.chunks_exact(4).enumerate() {
+        out[i] = chunk[0];
+        out[words + i] = chunk[1];
+        out[2 * words + i] = chunk[2];
+        out[3 * words + i] = chunk[3];
+    }
+    out
+}
+
+/// Inverse of [`transpose_u32_lanes`].
+fn untranspose_u32_lanes(transposed: &[u8]) -> Vec<u8> {
+    let words = transposed.len() / 4;
+    let mut out = vec![0u8; transposed.len()];
+    for i in 0..words {
+        let base = i * 4;
+        out[base] = transposed[i];
+        out[base + 1] = transposed[words + i];
+        out[base + 2] = transposed[2 * words + i];
+        out[base + 3] = transposed[3 * words + i];
+    }
+    out
+}
+
+/// Compresses raw bytes using a deterministic, pure-`std` LZ77 byte-token codec (`ALZ1`).
+///
+/// Format:
+/// - `tag` in `0x00..=0x7F`: literal run of `(tag + 1)` bytes (`1..=128`), followed by raw bytes.
+/// - `tag` in `0x80..=0xFF`: back-reference match of `((tag & 0x7F) + 4)` bytes (`4..=131`)
+///   followed by a `u16` little-endian backward offset (`1..=65535`).
+#[must_use]
+pub fn compress_lz_bytes(input: &[u8]) -> Vec<u8> {
+    const HASH_BITS: usize = 12;
+    const HASH_SIZE: usize = 1 << HASH_BITS;
+    const MAX_DIST: usize = 65_535;
+    const MIN_MATCH: usize = 4;
+    const MAX_MATCH: usize = 131;
+
+    let mut out = Vec::with_capacity(input.len());
+    let mut head = vec![u32::MAX; HASH_SIZE];
+    let mut pos = 0usize;
+    let mut lit_start = 0usize;
+
+    let flush_literals = |out: &mut Vec<u8>, input: &[u8], start: usize, end: usize| {
+        let mut cur = start;
+        while cur < end {
+            let chunk = (end - cur).min(128);
+            out.push((chunk - 1) as u8);
+            out.extend_from_slice(&input[cur..cur + chunk]);
+            cur += chunk;
+        }
+    };
+
+    while pos + MIN_MATCH <= input.len() {
+        let h = ((usize::from(input[pos]) << 9)
+            ^ (usize::from(input[pos + 1]) << 6)
+            ^ (usize::from(input[pos + 2]) << 3)
+            ^ usize::from(input[pos + 3]))
+            & (HASH_SIZE - 1);
+        let cand = head[h];
+        head[h] = pos as u32;
+
+        let mut best_len = 0usize;
+        let mut best_off = 0usize;
+        if cand != u32::MAX {
+            let cand_idx = cand as usize;
+            let dist = pos - cand_idx;
+            if (1..=MAX_DIST).contains(&dist)
+                && input[cand_idx..cand_idx + 4] == input[pos..pos + 4]
+            {
+                let max_len = (input.len() - pos).min(MAX_MATCH);
+                let mut len = 4usize;
+                while len < max_len && input[cand_idx + len] == input[pos + len] {
+                    len += 1;
+                }
+                best_len = len;
+                best_off = dist;
+            }
+        }
+
+        if best_len >= MIN_MATCH {
+            if lit_start < pos {
+                flush_literals(&mut out, input, lit_start, pos);
+            }
+            out.push(0x80 | ((best_len - MIN_MATCH) as u8));
+            out.extend_from_slice(&(best_off as u16).to_le_bytes());
+
+            let end_match = pos + best_len;
+            pos += 1;
+            while pos < end_match && pos + MIN_MATCH <= input.len() {
+                let hh = ((usize::from(input[pos]) << 9)
+                    ^ (usize::from(input[pos + 1]) << 6)
+                    ^ (usize::from(input[pos + 2]) << 3)
+                    ^ usize::from(input[pos + 3]))
+                    & (HASH_SIZE - 1);
+                head[hh] = pos as u32;
+                pos += 1;
+            }
+            pos = end_match;
+            lit_start = pos;
+        } else {
+            pos += 1;
+        }
+    }
+
+    if lit_start < input.len() {
+        flush_literals(&mut out, input, lit_start, input.len());
+    }
+    out
+}
+
+/// Decompresses an `ALZ1` byte stream produced by [`compress_lz_bytes`], strictly validating
+/// offsets, bounds, and exact `expected_len`.
+pub fn decompress_lz_bytes(compressed: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(expected_len);
+    let mut i = 0usize;
+    while i < compressed.len() {
+        let tag = compressed[i];
+        i += 1;
+        if tag < 0x80 {
+            let lit_len = usize::from(tag) + 1;
+            if i + lit_len > compressed.len() {
+                return Err("ALZ1 truncated literal run".to_owned());
+            }
+            if out.len() + lit_len > expected_len {
+                return Err("ALZ1 decompressed literal exceeds expected length".to_owned());
+            }
+            out.extend_from_slice(&compressed[i..i + lit_len]);
+            i += lit_len;
+        } else {
+            if i + 2 > compressed.len() {
+                return Err("ALZ1 truncated match offset".to_owned());
+            }
+            let match_len = usize::from(tag & 0x7F) + 4;
+            let offset = usize::from(u16::from_le_bytes([compressed[i], compressed[i + 1]]));
+            i += 2;
+            if offset == 0 || offset > out.len() {
+                return Err(format!(
+                    "ALZ1 invalid match offset {offset} at out_len={}",
+                    out.len()
+                ));
+            }
+            if out.len() + match_len > expected_len {
+                return Err("ALZ1 decompressed match exceeds expected length".to_owned());
+            }
+            for _ in 0..match_len {
+                let b = out[out.len() - offset];
+                out.push(b);
+            }
+        }
+    }
+    if out.len() != expected_len {
+        return Err(format!(
+            "ALZ1 decompressed length mismatch: got {} bytes, expected {expected_len}",
+            out.len()
+        ));
+    }
+    Ok(out)
 }
 
 fn sha256_words_hex(words: &[u32]) -> String {
@@ -707,5 +1027,118 @@ mod tests {
         assert_ne!(k_base, k_drv);
         assert_ne!(k_base, k_wave);
         assert_ne!(k_drv, k_wave);
+    }
+
+    #[test]
+    fn alsc_v2_lz_compression_reduces_spirv_disk_size_and_roundtrips_bit_exact() {
+        use crate::async_pool::build_m6_shader_pool_corpus;
+
+        let dir = test_temp_dir("lz_corpus");
+        let cache = LocalShaderCache::new(&dir).expect("cache dir created");
+        let corpus = build_m6_shader_pool_corpus(WaveTarget::Wave32, 0x10DE, 0x2803, 566_000);
+        assert_eq!(corpus.len(), 32);
+
+        let mut total_raw = 0usize;
+        let mut total_compressed_payload = 0usize;
+        let mut total_disk = 0usize;
+        let mut lz_used = 0usize;
+
+        for req in &corpus {
+            let key_in = ShaderCacheKeyInput {
+                rdna2_words: &req.rdna2_words,
+                stage: req.stage,
+                wave_target: req.wave_target,
+                workgroup_size: req.workgroup_size,
+                bindings: &req.bindings,
+                stage_inputs: &req.stage_inputs,
+                compiler_version: DEFAULT_COMPILER_VERSION,
+                device_vendor_id: 0x10DE,
+                device_id: 0x2803,
+                driver_version: 566_000,
+            };
+            let cold = cache
+                .load_or_compile(&req.shader_name, &key_in, None)
+                .expect("cold compile");
+            assert!(!cold.cache_hit);
+            total_raw += cold.raw_spirv_bytes;
+            total_compressed_payload += cold.compressed_payload_bytes;
+            total_disk += cold.on_disk_bytes;
+            if cold.compression_codec == ALSC_CODEC_LZ {
+                lz_used += 1;
+            }
+
+            let warm = cache
+                .load_or_compile(&req.shader_name, &key_in, None)
+                .expect("warm reload");
+            assert!(warm.cache_hit);
+            assert_eq!(warm.spirv_words, cold.spirv_words);
+            assert_eq!(warm.spirv_sha256_hex, cold.spirv_sha256_hex);
+            assert_eq!(warm.crc32_u32, cold.crc32_u32);
+        }
+
+        assert!(lz_used >= 24, "expected most SPIR-V binaries to compress");
+        assert!(
+            total_compressed_payload * 100 < total_raw * 75,
+            "expected >=25% SPIR-V compression savings: raw={total_raw} compressed={total_compressed_payload}"
+        );
+        assert!(
+            total_disk < total_raw,
+            "expected total ALSC v2 files ({total_disk} B) < raw SPIR-V ({total_raw} B)"
+        );
+        eprintln!(
+            "[alsc_v2_lz_compression] corpus=32 lz_used={lz_used}/32 raw_spirv={total_raw}B compressed_payload={total_compressed_payload}B on_disk_total={total_disk}B"
+        );
+        assert!(cache.stats().disk_bytes_saved > 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alsc_v2_rejects_tampered_crc_truncated_and_malformed_lz_streams() {
+        let dir = test_temp_dir("tamper");
+        let cache = LocalShaderCache::new(&dir).expect("cache dir created");
+        let words = build_rdna2_ubo_compute_program();
+        let bindings = m4_ubo_compute_bindings();
+        let key_in = ShaderCacheKeyInput {
+            rdna2_words: &words,
+            stage: ShaderStage::Compute,
+            wave_target: WaveTarget::Wave32,
+            workgroup_size: [64, 1, 1],
+            bindings: &bindings,
+            stage_inputs: &[],
+            compiler_version: DEFAULT_COMPILER_VERSION,
+            device_vendor_id: 0x10DE,
+            device_id: 0x2803,
+            driver_version: 566_000,
+        };
+        let (key_digest, _) = LocalShaderCache::compute_key(&key_in);
+
+        let cold = cache
+            .load_or_compile("tamper_test", &key_in, None)
+            .expect("cold");
+
+        // 1. Truncated file is cleanly rejected
+        let orig = fs::read(&cold.entry_path).expect("read alsc");
+        fs::write(&cold.entry_path, &orig[..orig.len() / 2]).expect("write truncated");
+        assert!(LocalShaderCache::read_verified_entry(&cold.entry_path, &key_digest).is_err());
+
+        // 2. Forged SHA-256 trailer with tampered uncompressed CRC32 is caught by CRC32 check
+        let mut forged = orig.clone();
+        forged[64] ^= 0x55; // flip bit in uncompressed_crc32
+        let body_end = forged.len() - TRAILER_BYTES;
+        let new_sha = sha256(&forged[..body_end]);
+        forged[body_end..].copy_from_slice(&new_sha);
+        fs::write(&cold.entry_path, &forged).expect("write forged crc");
+        let err = LocalShaderCache::read_verified_entry(&cold.entry_path, &key_digest)
+            .err()
+            .expect("CRC32 mismatch must reject");
+        assert!(err.contains("CRC32"), "unexpected error: {err}");
+
+        // 3. Direct LZ stream corruption guards
+        assert!(decompress_lz_bytes(&[0x80, 0x00, 0x00], 10).is_err()); // zero offset
+        assert!(decompress_lz_bytes(&[0x01, b'A', b'B', 0x80, 0x05, 0x00], 10).is_err()); // OOB offset
+        assert!(decompress_lz_bytes(&[0x03, b'A', b'B', b'C', b'D'], 2).is_err()); // overflow
+        assert!(decompress_lz_bytes(&[0x01, b'A', b'B'], 10).is_err()); // short output
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

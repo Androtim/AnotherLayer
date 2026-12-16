@@ -7,8 +7,8 @@
   "first_beta_release": "AnotherLayer Build 1",
   "beta_milestone": "M9",
   "current_stage": "Stage 9 (M8) Multi-Vendor Parity & Performance Tuning Active (8 of 10 Stages Complete — M0–M7 Done!)",
-  "status_note": "Stage 9 (M8: Multi-Vendor Parity & Performance Tuning) kicked off (Entry #32)! Signal-driven DeviceCapabilityProfile + AdaptivePipelinePlan (zero vendor/model tables), cross-wave Wave32/Wave64 SPIR-V parity tests, lock-free 3-slot FrameArena (0 heap allocations across 5,000 x 500-draw frames at 4.04 us/frame), and live 6-cell 1080p/1440p/4K RT OFF/ON benchmark (--m8-perf-matrix on RTX 4060 Ti: 4K RT ON 319.94 AVG FPS / 1% Low 175.47 / 3.126 ms GPU / 7,120 MiB VRAM headroom, 1080p RT ON 1,167.07 FPS) -> progress/traces/m8-perf-matrix-hardware.json.",
-  "plain_status_note": "Stage 9 (Multi-Vendor Parity & Performance Tuning) is underway after finishing Stages 1–8! Entry #32 added automatic per-GPU hardware tuning from live device signals (supporting NVIDIA, AMD, and Intel Arc cleanly), cross-wave Wave32/Wave64 shader parity checks, zero-allocation FrameArena command recycling (0 memory allocations across 5,000 heavy frames at 4.04 us/frame), and a live 1080p/1440p/4K Ray-Tracing OFF/ON benchmark matrix on RTX 4060 Ti (319.94 FPS at 4K RT ON, 1,167.07 FPS at 1080p RT ON).",
+  "status_note": "Stage 9 (M8: Multi-Vendor Parity & Performance Tuning) advancing (Entries #32–#33)! Entry #33 shipped a zero-dependency Vulkan 1.4 2-pass compute 1440p->4K Quality upscaler + RCAS sharpening (--m8-upscaler on RTX 4060 Ti: 512.46 AVG FPS / 1.951 ms vs Native 4K 320.25 FPS / 3.123 ms = 1.60x speedup, +60.0% FPS, EASU 0.318 ms + RCAS 0.162 ms, SSIM 0.997150, PSNR 43.34 dB, 0 NaN/Inf -> progress/traces/m8-upscaler-hardware.json), ALSC v2 lane-transposed LZ77 + CRC32 + SHA-256 shader cache (-58.55% SPIR-V payload / -51.02% total disk footprint across 32 shaders), and unified al-run --compat-report readiness CLI.",
+  "plain_status_note": "Stage 9 (Multi-Vendor Parity & Performance Tuning) is progressing fast! Entry #33 added a 2-pass GPU compute upscaler (rendering at 1440p and upscaling+sharpening cleanly to 4K for 512.46 FPS — 1.60x faster than native 4K at SSIM 0.997150), compressed integrity-checked shader caching (-51% smaller on disk), and a one-command al-run --compat-report tester diagnostic tool.",
   "repo_visibility": "public",
   "contact_email": "contact@anotherlayer.dev",
   "planned_public_domain": "anotherlayer.dev",
@@ -21,11 +21,20 @@
       "os": "Windows (64-bit)",
       "backends": ["Vulkan 1.4.357", "DirectX 12"],
       "m2_bringup_status": "pass",
-      "m2_bringup_label": "VERIFIED: M0–M7 Complete + M8 Kickoff (1080p/1440p/4K RT Matrix 319.94 FPS 4K RT ON, 0-Alloc FrameArena, Full-Stack)",
+      "m2_bringup_label": "VERIFIED: M0–M7 Complete + M8 (1440p->4K Upscaler 512.46 FPS / 1.60x SSIM 0.997150, 4K RT Matrix 319.94 FPS)",
       "m4_4k_parity_status": "pass",
       "m4_4k_parity_label": "4K RT OFF/ON: Passed (SSIM 1.000000)",
-      "m4_rayquery_note": "Verified across M0–M7 Complete + M8 Kickoff: Entry #32 --m8-perf-matrix 1080p/1440p/4K RT OFF/ON (4K RT ON 319.94 FPS / 1% Low 175.47 / 3.126 ms GPU / 1.27M refl + 15.7k arch hits, 1440p RT ON 711.90 FPS, 1080p RT ON 1,167.07 FPS) + Signal-Driven DeviceCapabilityProfile/AdaptivePipelinePlan + FrameArena 0-alloc 5,000f x 500 draws (4.04 us/frame), Entry #31 --m7-full-stack 120f Capstone (60.00 FPS, 0.26% jitter, 96k/96k audio frames 0 underruns, gpu p50=560 us, Watchdog Healthy +0.0000 MiB/min), Entry #30 --m7-meshlet-lod (-75.58% tris, SSIM=1.000000), Entry #29 --m7-rt-hybrid (SSIM=0.999950), Entry #28 --m7-volumetric-ssr (SSIM=0.999825), all M6 gates (#17–#27), and 30-min 6-cycle soak (+0.0000 MiB/min)",
+      "m4_rayquery_note": "Verified across M0–M7 Complete + M8: Entry #33 --m8-upscaler 1440p->4K EASU+RCAS (512.46 FPS / 1.951 ms vs Native 4K 320.25 FPS / 3.123 ms = 1.60x speedup, SSIM=0.997150, PSNR=43.34 dB) + ALSC v2 LZ+CRC32+SHA-256 (-51% disk) + al-run --compat-report, Entry #32 --m8-perf-matrix 1080p/1440p/4K RT OFF/ON (4K RT ON 319.94 FPS / 1% Low 175.47 / 3.126 ms GPU / 1.27M refl + 15.7k arch hits, 1440p RT ON 711.90 FPS, 1080p RT ON 1,167.07 FPS) + Signal-Driven DeviceCapabilityProfile/AdaptivePipelinePlan + FrameArena 0-alloc 5,000f x 500 draws (4.04 us/frame), Entry #31 --m7-full-stack 120f Capstone (60.00 FPS, 0.26% jitter, 96k/96k audio frames 0 underruns, gpu p50=560 us, Watchdog Healthy +0.0000 MiB/min), Entry #30 --m7-meshlet-lod (-75.58% tris, SSIM=1.000000), Entry #29 --m7-rt-hybrid (SSIM=0.999950), Entry #28 --m7-volumetric-ssr (SSIM=0.999825), all M6 gates (#17–#27), and 30-min 6-cycle soak (+0.0000 MiB/min)",
       "test_runs": [
+        {
+          "id": "m8_upscaler",
+          "label": "M8 2-Pass Compute 1440p->4K Quality Upscaler + RCAS Sharpening",
+          "quickLabel": "M8 4K Upscaler",
+          "quick": true,
+          "stage": "Stage 9 (M8)",
+          "path": "traces/m8-upscaler-hardware.json",
+          "desc": "Stage 9 (M8) zero-dependency Vulkan 1.4 2-pass compute spatial upscaler on RTX 4060 Ti: renders the full 4-pass RT ON PBR+Volumetric+TAA scene at 2560x1440 (67% Quality) and runs Pass 1 (12-tap EASU Edge-Aware Lanczos-2 with [min4, max4] anti-ringing clamp, 0.318 ms) + Pass 2 (5-tap RCAS contrast-adaptive sharpening at 0.25 with [min5, max5] clamp, 0.162 ms) to 3840x2160 4K. Achieves 512.46 AVG FPS (1.951 ms, 1% Low 224.27) vs Native 4K 320.25 AVG FPS (3.123 ms, 1% Low 179.63) = 1.60x speedup (+60.0% FPS) at SSIM=0.997150, PSNR=43.34 dB, MAD=0.11, and 0 NaN/Inf."
+        },
         {
           "id": "m8_perf_matrix",
           "label": "M8 1080p / 1440p / 4K RT OFF & RT ON Performance Matrix + Zero-Alloc FrameArena",

@@ -18,8 +18,9 @@ pub use async_pool::{
     ShaderCompileRequest, ShaderSubmitOutcome,
 };
 pub use cache::{
-    CachedShaderArtifact, LocalShaderCache, ShaderCacheKeyInput, ShaderCacheStats,
-    DEFAULT_COMPILER_VERSION, SHADER_CACHE_MAGIC, SHADER_CACHE_VERSION,
+    compress_lz_bytes, crc32_ieee, decompress_lz_bytes, CachedShaderArtifact, LocalShaderCache,
+    ShaderCacheKeyInput, ShaderCacheStats, ALSC_CODEC_LZ, ALSC_CODEC_RAW, DEFAULT_COMPILER_VERSION,
+    SHADER_CACHE_MAGIC, SHADER_CACHE_VERSION,
 };
 
 pub use ir::{

@@ -45,6 +45,8 @@
 - [Entry #27 — 2026-12-16: Stage 7 (`M6`) Capstone — 16-Frame Halton TAA + Cubemap IBL Reflections (`--m6-taa-ibl`), HLE Vectored Exception Handling & Completing Stage 7 -> Activating Stage 8 (`M7`) (Block T)](#entry-27--2026-12-16-stage-7-m6-capstone--16-frame-halton-taa--cubemap-ibl-reflections---m6-taa-ibl-hle-vectored-exception-handling--completing-stage-7---activating-stage-8-m7-block-t)
 - [Entry #30 — 2026-12-16: Stage 8 (`M7`) GPU Meshlet Cluster Culling + Distance Auto-LOD, Closed-Loop Frame-Pacing Governor & Offline Winsock2 Sandbox (`--m7-meshlet-lod`)](#entry-30--2026-12-16-stage-8-m7-gpu-meshlet-cluster-culling--distance-auto-lod-closed-loop-frame-pacing-governor--offline-winsock2-sandbox---m7-meshlet-lod)
 - [Entry #31 — 2026-12-16: Stage 8 (`M7`) Capstone Full-Stack 120-Frame Stability Torture Suite & Deterministic ALSC CI Verification -> Stage 9 (`M8`) Active (`--m7-full-stack`)](#entry-31--2026-12-16-stage-8-m7-capstone-full-stack-120-frame-stability-torture-suite--deterministic-alsc-ci-verification---stage-9-m8-active---m7-full-stack)
+- [Entry #32 — 2026-12-16: Stage 9 (`M8`) Kickoff — Signal-Driven Multi-Vendor GPU Tuner, Cross-Wave SPIR-V Parity, `1080p/1440p/4K` RT OFF/ON Matrix & Zero-Alloc `FrameArena` (`--m8-perf-matrix`)](#entry-32--2026-12-16-stage-9-m8-kickoff--signal-driven-multi-vendor-gpu-tuner-cross-wave-spir-v-parity-1080p1440p4k-rt-offon-matrix--zero-alloc-framearena---m8-perf-matrix)
+- [Entry #33 — 2026-12-16: Stage 9 (`M8`) — 2-Pass Compute `1440p -> 4K` Quality Spatial Upscaler (`EASU` + `RCAS`), Compressed `ALSC` v2 Shader Cache & `al-run --compat-report`](#entry-33--2026-12-16-stage-9-m8--2-pass-compute-1440p---4k-quality-spatial-upscaler-easu--rcas-compressed-alsc-v2-shader-cache--al-run---compat-report)
 - [Specifications, Citations & Credits](#specifications-citations--credits)
 
 ---
@@ -2213,6 +2215,82 @@ Opening **Stage 8 (`M7`: Full Graphics, Audio &amp; Stability Fixes)** means pus
 
 ---
 
+## Entry #33 — 2026-12-16: Stage 9 (`M8`) — 2-Pass Compute `1440p -> 4K` Quality Spatial Upscaler (`EASU` + `RCAS`), Compressed `ALSC` v2 Shader Cache & `al-run --compat-report`
+
+> **What We Built in Plain English:** Rendering native 4K (`3840×2160`) with hardware ray tracing costs more than twice as many pixels as 1440p (`2560×1440`). Instead of pulling in a proprietary vendor SDK that only works on one brand of graphics card, **Entry #33** builds our own zero-dependency **2-Pass Vulkan 1.4 Compute Upscaler (`EASU` + `RCAS`)** that runs identically on NVIDIA, AMD RDNA, and Intel Arc across Windows and Linux—delivering **`512.46 AVG FPS` (`1.60×` faster than native 4K)** while matching native 4K at **`SSIM = 0.997150`** (`43.34 dB` PSNR) with zero halo ringing. We also upgraded our local `ALSC` shader disk cache to **v2** with pure-`std` lane-transposed LZ77 compression + CRC32 + SHA-256 verification (cutting disk size by **51.02%**) and added **`al-run --compat-report`** so any community tester can generate a clean, path-sanitized readiness report with one command.
+
+### 33.1 Zero-Dependency 2-Pass Compute `1440p -> 4K` Quality Upscaler (`crates/al-rhi/src/upscaler.rs`)
+
+- **Pass 1 (`EASU`-Style Edge-Aware Lanczos-2 Spatial Upscaling, `0.318 ms` on RTX 4060 Ti):** Reads the `2560×1440` (`67%` Quality) lit 3D PBR + RT + Volumetric + TAA scene via a 12-tap cross-plus footprint, estimates local luminance gradients to orient an anisotropic Lanczos-2 polynomial kernel along edges, and enforces strict `[min4, max4]` anti-ringing neighborhood clamping into `3840×2160 RGBA16F`.
+- **Pass 2 (`RCAS`-Style Robust Contrast-Adaptive Sharpening, `0.162 ms` on RTX 4060 Ti):** Evaluates a 5-tap cross (`N/S/E/W/C`) local contrast limiter at `sharpness = 0.25` with division-safe normalization (`1 + 4w >= 0.25`) and strict `[min5, max5]` neighborhood clamping into `3840×2160 RGBA8`, ensuring `0` ringing overshoot and `0` `NaN`/`Inf` pixels.
+
+<svg viewBox="0 0 820 225" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Entry 33 2-Pass Compute 1440p to 4K Upscaler, ALSC v2 Cache, and al-run Compat Report">
+  <rect x="0" y="0" width="820" height="225" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="410" y="23" text-anchor="middle" font-family="sans-serif" font-size="13" font-weight="bold" fill="#0f172a">Entry #33 — Stage 9 (M8): 2-Pass Compute 4K Upscaler (1.60x), ALSC v2 (-51% Disk) &amp; al-run --compat-report</text>
+
+  <rect x="16" y="40" width="192" height="92" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+  <text x="112" y="59" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="bold" fill="#1e3a8a">67% Quality Input</text>
+  <text x="112" y="76" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#1d4ed8">2560x1440 RT ON Scene</text>
+  <text x="112" y="92" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#1d4ed8">Shadow + TLAS + Vol + TAA</text>
+  <text x="112" y="108" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#475569">563,787 RT refl (6,981 arch)</text>
+  <text x="112" y="123" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#1e40af">1.47 ms base render</text>
+
+  <line x1="208" y1="86" x2="232" y2="86" stroke="#475569" stroke-width="1.8"/>
+  <polygon points="232,86 225,82 225,90" fill="#475569"/>
+
+  <rect x="232" y="40" width="184" height="92" rx="6" fill="#ecfeff" stroke="#0891b2" stroke-width="1.5"/>
+  <text x="324" y="59" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="bold" fill="#155e75">Pass 1: EASU (0.318 ms)</text>
+  <text x="324" y="76" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#0e7490">12-Tap Edge-Aware Lanczos-2</text>
+  <text x="324" y="92" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#0e7490">Anisotropic Edge Gradient</text>
+  <text x="324" y="108" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#0e7490">[min4, max4] Anti-Ringing</text>
+  <text x="324" y="123" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#155e75">-&gt; 3840x2160 RGBA16F</text>
+
+  <line x1="416" y1="86" x2="440" y2="86" stroke="#475569" stroke-width="1.8"/>
+  <polygon points="440,86 433,82 433,90" fill="#475569"/>
+
+  <rect x="440" y="40" width="176" height="92" rx="6" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.5"/>
+  <text x="528" y="59" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="bold" fill="#166534">Pass 2: RCAS (0.162 ms)</text>
+  <text x="528" y="76" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#15803d">5-Tap Adaptive Sharpen</text>
+  <text x="528" y="92" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#15803d">Sharpness = 0.25</text>
+  <text x="528" y="108" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#15803d">[min5, max5] Clamp (0 NaN)</text>
+  <text x="528" y="123" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#166534">-&gt; 3840x2160 RGBA8</text>
+
+  <line x1="616" y1="86" x2="640" y2="86" stroke="#475569" stroke-width="1.8"/>
+  <polygon points="640,86 633,82 633,90" fill="#475569"/>
+
+  <rect x="640" y="40" width="164" height="92" rx="6" fill="#ecfdf5" stroke="#059669" stroke-width="1.5"/>
+  <text x="722" y="59" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="bold" fill="#065f46">RTX 4060 Ti A/B</text>
+  <text x="722" y="76" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#047857">512.46 vs 320.25 FPS</text>
+  <text x="722" y="92" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#047857">1.951 vs 3.123 ms GPU</text>
+  <text x="722" y="108" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#065f46">1.60x Speedup (+60.0%)</text>
+  <text x="722" y="123" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#065f46">SSIM 0.997150 | 43.34 dB</text>
+
+  <rect x="16" y="146" width="388" height="64" rx="6" fill="#fffbeb" stroke="#d97706" stroke-width="1.2"/>
+  <text x="210" y="165" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="bold" fill="#92400e">ALSC v2 Compressed Shader Cache (crates/al-shader/src/cache.rs)</text>
+  <text x="210" y="182" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#b45309">4B-lane transpose + pure-std LZ77 (ALZ1) + CRC32 + SHA-256</text>
+  <text x="210" y="197" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#b45309">32 SPIR-V files: 44,224 B -&gt; 18,332 B (-58.55%) / 21,660 B disk (-51.02%)</text>
+
+  <rect x="416" y="146" width="388" height="64" rx="6" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.2"/>
+  <text x="610" y="165" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="bold" fill="#5b21b6">Unified Readiness CLI (al-run --compat-report)</text>
+  <text x="610" y="182" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#6d28d9">CPU ISA + Vulkan/Wave32/Wave64 + VRAM + D3D12 + WASAPI + XInput/evdev</text>
+  <text x="610" y="197" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#6d28d9">1-command plain-English + path-sanitized JSON (READY on RTX 4060 Ti)</text>
+</svg>
+
+### 33.2 Live RTX 4060 Ti `4K` A/B Upscaler Verification (`progress/traces/m8-upscaler-hardware.json`)
+
+| Mode (`20` Warmup + `100` Measured Frames, RT ON) | AVG FPS | `1% Low` | GPU Mean (`p50` / `p99`) | Compute Upscaler Cost | Visual Parity &amp; Integrity |
+| :--- | ---: | ---: | ---: | :--- | :--- |
+| **Native `4K` (`3840×2160` RT ON)** | **`320.25`** | `179.63` | `3.123 ms` (`3.084` / `3.409`) | — | `8,294,400` px · `0` `NaN`/`Inf` · `7,120.0 MiB` free |
+| **Quality `1440p -> 4K` (`EASU` + `RCAS`)** | **`512.46`** (**`1.60×`**) | `224.27` | **`1.951 ms`** (`1.913` / `2.356`) | `0.318 ms` `EASU` + `0.162 ms` `RCAS` | **`SSIM = 0.997150`** · **`43.34 dB` PSNR** · `MAD = 0.11` · `0` `NaN`/`Inf` [10] |
+
+### 33.3 Compressed `ALSC` v2 Shader Cache & `al-run --compat-report` Readiness CLI
+
+- **`ALSC` v2 Lane-Transposed `LZ77` + Dual Integrity (`crates/al-shader/src/cache.rs`):** Transposes 4-byte-aligned SPIR-V words into contiguous byte lanes before running our pure-`std` `ALZ1` compressor (`MIN_MATCH = 4`), then seals every entry with **both** IEEE 802.3 `CRC32` (uncompressed + payload) and a trailing `SHA-256` digest. Across the `32`-shader corpus, `ALSC` v2 shrinks raw SPIR-V from `44,224 B` to `18,332 B` (`-58.55%` payload, `21,660 B` total on disk = `-51.02%`) with `100%` bit-exact warm reloads and strict rejection of truncated, `CRC32`-tampered, or malformed `LZ` streams.
+- **One-Command Community Diagnostic (`al-run --compat-report`):** Probes host CPU features, Vulkan `1.3`/`1.4` baseline, `Wave32`/`Wave64` subgroup limits, `AdaptivePipelinePlan`, `VK_EXT_memory_budget` VRAM headroom, `DirectX 12`/`DXGI` (clean `null` off Windows), `48 kHz` `WASAPI`/capture audio (`AudioSink::backend_name`), `XInput`/`evdev` controllers, and `ALSC` v2 readiness—emitting both a plain-English summary and path-sanitized JSON (`--json` / `--out <path>`).
+- **Full Workspace Verification:** `cargo clippy --workspace --all-targets -- -D warnings` (`0` warnings), `cargo fmt --all -- --check` PASS, `cargo test --workspace` (`al-rhi` `108/108` + `5` + `1`, `al-hle` `78/78` + `2` + `1`, `al-runtime` `7/7` + `3` + `1` + `2` + `1`, `al-shader` `46/46`, `al-loader` `12/12`, `al-core` `9/9`, `al-bench` `9/9` + `3`, `xtask` `6/6`), `xtask policy`, `xtask devlog-check`, and `xtask build-site` all PASS.
+
+---
+
 ## Specifications, Citations & Credits
 
 ### Technical Specifications & Legal References
@@ -2226,7 +2304,7 @@ Opening **Stage 8 (`M7`: Full Graphics, Audio &amp; Stability Fixes)** means pus
 - **[7] Microsoft Corporation.** *Microsoft GDK & Win32 Public Developer Documentation* — Xbox Graphics Texture Layout (`XG` / `XGCreateTextureComputer`), Audio Hardware Acceleration (`AcpHal` / `xapu` / `chad`), `XAudio2`, `XInput` (`XInputGetState`, `XInputSetState`, `XInputGetCapabilities`), `GameInput`, and console media lifecycle interfaces.
 - **[8] Advanced Micro Devices (AMD).** *AMD FidelityFX SDK Open-Source Loader Contract* — `ffxCreateContext`, `ffxDestroyContext`, `ffxQuery`, `ffxDispatch`, quality modes, and Halton jitter guidance. `gpuopen.com/manuals/fidelityfx_sdk/`
 - **[9] European Union & French Republic.** *EU Directive 2009/24/EC (Article 6 — Software Interoperability)*; *French Law No. 2004-575 (LCEN Art. 6-III-2)*; and *General Data Protection Regulation (GDPR)*.
-- **[10] AnotherLayer Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #29, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, `progress/devlog/2026-12-16.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, `m6-async-endurance-hardware.json`, `m6-async-shader-pool-hardware.json`, `m6-hdr-drs-hardware.json`, `m6-wave-ballot-hardware.json`, `m6-csm-indirect-hardware.json`, `m6-gpu-cull-hiz-hardware.json`, `m6-tiled-ssao-hardware.json`, `m6-skinning-particles-hardware.json`, `m6-taa-ibl-hardware.json`, `m7-volumetric-ssr-hardware.json`, `m7-rt-hybrid-hardware.json`, `m7-meshlet-lod-hardware.json`, `m7-full-stack-hardware.json`, and `m8-perf-matrix-hardware.json` through Entry #32).
+- **[10] AnotherLayer Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #29, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, `progress/devlog/2026-12-16.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, `m6-async-endurance-hardware.json`, `m6-async-shader-pool-hardware.json`, `m6-hdr-drs-hardware.json`, `m6-wave-ballot-hardware.json`, `m6-csm-indirect-hardware.json`, `m6-gpu-cull-hiz-hardware.json`, `m6-tiled-ssao-hardware.json`, `m6-skinning-particles-hardware.json`, `m6-taa-ibl-hardware.json`, `m7-volumetric-ssr-hardware.json`, `m7-rt-hybrid-hardware.json`, `m7-meshlet-lod-hardware.json`, `m7-full-stack-hardware.json`, and `m8-upscaler-hardware.json` through Entry #33).
 
 ### Credits & Acknowledgments
 

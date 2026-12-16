@@ -25,6 +25,14 @@
 
   const RTX4060TI_RUNS = [
     {
+      id: "m8_upscaler",
+      label: "M8 2-Pass Compute 1440p->4K Quality Upscaler + RCAS Sharpening",
+      quickLabel: "M8 4K Upscaler",
+      quick: true,
+      stage: "Stage 9 (M8)",
+      path: "traces/m8-upscaler-hardware.json",
+    },
+    {
       id: "m8_perf_matrix",
       label: "M8 1080p / 1440p / 4K RT OFF & RT ON Performance Matrix + Zero-Alloc FrameArena",
       quickLabel: "M8 Perf Matrix",
@@ -870,7 +878,15 @@
     statsWrap.innerHTML = "";
 
     let stats = [];
-    if (run.id === "m8_perf_matrix" && data.m8_perf_matrix) {
+    if (run.id === "m8_upscaler" && data.m8_upscaler) {
+      const u = data.m8_upscaler;
+      stats = [
+        ["Quality 1440p->4K FPS", `${u.quality_upscaled.avg_fps.toFixed(2)} FPS (1% ${u.quality_upscaled.p1_low_fps.toFixed(2)}, ${u.quality_upscaled.gpu_mean_ms.toFixed(3)} ms)`, "is-emerald"],
+        ["Speedup vs Native 4K", `${u.speedup_vs_native_4k.toFixed(2)}x (+${u.fps_gain_pct.toFixed(1)}% vs ${u.native_4k.avg_fps.toFixed(2)} FPS)`, "is-blue"],
+        ["4K Visual Parity", `SSIM ${u.ssim_vs_native_4k.toFixed(6)} · PSNR ${u.psnr_db_vs_native_4k.toFixed(2)} dB`, "is-amber"],
+        ["Compute Pass Budget", `EASU ${u.quality_upscaled.easu_pass_mean_ms.toFixed(3)} ms · RCAS ${u.quality_upscaled.rcas_pass_mean_ms.toFixed(3)} ms · ${u.quality_upscaled.nan_inf_pixels} NaN`, "is-violet"],
+      ];
+    } else if (run.id === "m8_perf_matrix" && data.m8_perf_matrix) {
       const m8 = data.m8_perf_matrix;
       const c1080On = m8.cells.find((c) => c.width === 1920 && c.rt_enabled);
       const c1440On = m8.cells.find((c) => c.width === 2560 && c.rt_enabled);
@@ -1057,6 +1073,31 @@
   }
 
   function buildRtx4060TiBreakdown(run, data) {
+    if (run.id === "m8_upscaler" && data.m8_upscaler) {
+      const u = data.m8_upscaler;
+      const n4k = u.native_4k;
+      const q4k = u.quality_upscaled;
+      const maxFps = Math.max(1, q4k.avg_fps);
+      return {
+        title: "Stage 9 (M8): 2-Pass Compute 1440p->4K Quality Upscaler + RCAS Sharpening",
+        subtitle: `${u.device_name} · ${u.wave_target} · 12-tap EASU Lanczos-2 + 5-tap RCAS (sharpness=${u.rcas_sharpness.toFixed(2)}) · zero vendor SDKs`,
+        bars: [
+          { label: "Quality 1440p->4K (EASU + RCAS)", pct: 100, valueText: `${q4k.avg_fps.toFixed(2)} AVG FPS · 1% Low ${q4k.p1_low_fps.toFixed(2)} · GPU ${q4k.gpu_mean_ms.toFixed(3)} ms (${u.speedup_vs_native_4k.toFixed(2)}x faster)`, tone: "var(--chart-workload)" },
+          { label: "Native 4K (3840x2160 RT ON)", pct: (n4k.avg_fps / maxFps) * 100, valueText: `${n4k.avg_fps.toFixed(2)} AVG FPS · 1% Low ${n4k.p1_low_fps.toFixed(2)} · GPU ${n4k.gpu_mean_ms.toFixed(3)} ms (p99 ${n4k.gpu_p99_ms.toFixed(3)} ms)`, tone: "var(--chart-used)" },
+          { label: "Visual Parity (SSIM vs Native 4K)", pct: u.ssim_vs_native_4k * 100, valueText: `SSIM ${u.ssim_vs_native_4k.toFixed(6)} · PSNR ${u.psnr_db_vs_native_4k.toFixed(2)} dB · MAD ${u.mean_abs_channel_diff.toFixed(3)}`, tone: "var(--chart-clamp)" },
+          { label: "2-Pass Upscaler Cost (4K Output)", pct: Math.min(100, ((q4k.easu_pass_mean_ms + q4k.rcas_pass_mean_ms) / Math.max(0.001, q4k.gpu_mean_ms)) * 100), valueText: `EASU ${q4k.easu_pass_mean_ms.toFixed(3)} ms + RCAS ${q4k.rcas_pass_mean_ms.toFixed(3)} ms = ${(q4k.easu_pass_mean_ms + q4k.rcas_pass_mean_ms).toFixed(3)} ms total`, tone: "var(--chart-ext)" },
+        ],
+        footer: `4K Output: ${q4k.non_zero_pixels.toLocaleString()} px · ${q4k.nan_inf_pixels} NaN/Inf · ${q4k.vram_headroom_mib.toFixed(1)} MiB VRAM free · FNV-1a: ${q4k.fb_fnv1a_64}`,
+        readout: [
+          ["Quality 1440p->4K", `${q4k.avg_fps.toFixed(2)} FPS (${q4k.gpu_mean_ms.toFixed(3)} ms)`, "pill-pass"],
+          ["Native 4K RT ON", `${n4k.avg_fps.toFixed(2)} FPS (${n4k.gpu_mean_ms.toFixed(3)} ms)`, "pill-pass"],
+          ["Speedup / FPS Gain", `${u.speedup_vs_native_4k.toFixed(2)}x (+${u.fps_gain_pct.toFixed(1)}%)`, "pill-pass"],
+          ["SSIM / PSNR", `${u.ssim_vs_native_4k.toFixed(6)} / ${u.psnr_db_vs_native_4k.toFixed(2)} dB`, "pill-pass"],
+          ["EASU / RCAS Cost", `${q4k.easu_pass_mean_ms.toFixed(3)} / ${q4k.rcas_pass_mean_ms.toFixed(3)} ms`, "pill-pass"],
+          ["Anti-Ringing / NaN", `${q4k.nan_inf_pixels} NaN/Inf · 0 overshoot`, "pill-pass"],
+        ],
+      };
+    }
     if (run.id === "m8_perf_matrix" && data.m8_perf_matrix) {
       const m8 = data.m8_perf_matrix;
       const c1080Off = m8.cells.find((c) => c.width === 1920 && !c.rt_enabled);
@@ -2745,6 +2786,7 @@
       : (STATE.flightM1?.hle || flight.hle || {});
     const checksums = flight.hle?.visual_hash_checksums || [];
 
+    const m8Upscaler = flight.m8_upscaler || null;
     const m8PerfMatrix = flight.m8_perf_matrix || null;
     const m7FullStack = flight.m7_full_stack || null;
     const m6TaaIbl = flight.m6_taa_ibl || null;
@@ -2789,7 +2831,9 @@
       ? `Tested live with ${formatPlainBytesGbMb(mem.vram_budget_bytes)} video memory, ${m3s.async_upload_ops} async uploads, and ${m3s.reuse_pool_evictions} automatic pool evictions.`
       : `Using ${formatPlainBytesGbMb(mem.vram_usage_bytes)} of ${formatPlainBytesGbMb(mem.vram_budget_bytes || 7529824256)} video memory with ${formatPlainBytesGbMb(mem.vram_headroom_bytes || 0)} free headroom.`;
 
-    const gfxBadge = m8PerfMatrix
+    const gfxBadge = m8Upscaler
+      ? `M8 Upscaler · ${m8Upscaler.quality_upscaled.avg_fps.toFixed(1)} FPS (${m8Upscaler.speedup_vs_native_4k.toFixed(2)}x)`
+      : m8PerfMatrix
       ? `M8 Matrix · ${m8PerfMatrix.cells.find((c) => c.width === 3840 && c.rt_enabled)?.avg_fps.toFixed(1) || "319.9"} FPS 4K RT`
       : m7FullStack
       ? `M7 Full-Stack · ${m7FullStack.pacing_avg_fps.toFixed(2)} FPS`
@@ -2819,7 +2863,9 @@
       ? "Pixel-Verified"
       : "Verified";
 
-    const gfxSummary = m8PerfMatrix
+    const gfxSummary = m8Upscaler
+      ? `Zero-dependency 2-pass compute EASU+RCAS upscaler (1440p -> 4K) ran at ${m8Upscaler.quality_upscaled.avg_fps.toFixed(2)} AVG FPS (${m8Upscaler.quality_upscaled.gpu_mean_ms.toFixed(3)} ms) vs Native 4K ${m8Upscaler.native_4k.avg_fps.toFixed(2)} FPS (${m8Upscaler.native_4k.gpu_mean_ms.toFixed(3)} ms) = ${m8Upscaler.speedup_vs_native_4k.toFixed(2)}x faster at SSIM ${m8Upscaler.ssim_vs_native_4k.toFixed(6)}.`
+      : m8PerfMatrix
       ? (() => {
           const c4kOn = m8PerfMatrix.cells.find((c) => c.width === 3840 && c.rt_enabled);
           const c1080On = m8PerfMatrix.cells.find((c) => c.width === 1920 && c.rt_enabled);

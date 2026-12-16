@@ -6,28 +6,29 @@ use al_core::{
     FlightRecorder, HostCpuFeatures, ProvenanceMetadata, RunKind, SubsystemDomain, TelemetryValue,
 };
 use al_rhi::{
-    build_oracle_clear_color, build_oracle_gradient_triangle, compute_ssim_rgba8,
-    detect_host_session_hint, diff_rgba8, downscale_rgba8_box_4x, encode_png_rgba8,
-    enumerate_d3d12_adapters, enumerate_vulkan_adapters, enumerate_vulkan_instance_extensions,
-    execute_m5_pm4_live, execute_m5_pso_blend_matrix, execute_m5_render_graph,
-    execute_m6_async_shader_pool, execute_m6_csm_indirect, execute_m6_gpu_cull_hiz,
-    execute_m6_hdr_drs, execute_m6_mrt_deferred, execute_m6_skinning_particles, execute_m6_taa_ibl,
-    execute_m6_tiled_ssao, execute_m6_wave_ballot, execute_m7_meshlet_lod, execute_m7_rt_hybrid,
+    build_oracle_clear_color, build_oracle_gradient_triangle, build_upscaler_comparison_1280x720,
+    compute_ssim_rgba8, detect_host_session_hint, diff_rgba8, downscale_rgba8_box_4x,
+    encode_png_rgba8, enumerate_d3d12_adapters, enumerate_vulkan_adapters,
+    enumerate_vulkan_instance_extensions, execute_m5_pm4_live, execute_m5_pso_blend_matrix,
+    execute_m5_render_graph, execute_m6_async_shader_pool, execute_m6_csm_indirect,
+    execute_m6_gpu_cull_hiz, execute_m6_hdr_drs, execute_m6_mrt_deferred,
+    execute_m6_skinning_particles, execute_m6_taa_ibl, execute_m6_tiled_ssao,
+    execute_m6_wave_ballot, execute_m7_meshlet_lod, execute_m7_rt_hybrid,
     execute_m7_shader_isa_parity, execute_m7_volumetric_ssr, execute_m8_perf_matrix,
-    execute_rdna2_3d_graphics, execute_rdna2_4k_rtoff, execute_rdna2_4k_rton,
+    execute_m8_upscaler, execute_rdna2_3d_graphics, execute_rdna2_4k_rtoff, execute_rdna2_4k_rton,
     execute_rdna2_compute_alu, execute_rdna2_compute_loop, execute_rdna2_expanded_tex_branch,
     execute_rdna2_pkrtz, execute_rdna2_rayquery_triangle, execute_rdna2_ubo_compute,
     execute_rdna2_valu, negotiate_wsi_extensions, probe_display_capabilities, probe_host_wsi,
     run_resize_smoke, AdaptiveBudgetConfig, AdaptiveVramController, AllocatorConfig,
     AsyncComputeEnduranceEngine, AsyncComputeShaders, CommandQueueDesc, CommandQueueKind,
     D3D12Device, ExternalVulkanPressure, GpuResourceAllocator, GraphicsDevice,
-    M5RenderGraphShaders, M6MrtDeferredShaders, MemoryGrowthWatchdog, MemorySample,
-    MipStreamConfig, Parity4kRunResult, PresentMode, PressureLevel, ReferenceRhiDevice,
-    SwapchainBridge, SwapchainColorFormat, SwapchainConfig, SwapchainState, VendorDriverProfile,
-    VulkanDevice, VulkanMipStreamPool, VulkanPlacedBlock, VulkanStreamingConfig,
-    VulkanStreamingEngine, WatchdogConfig, WatchdogVerdict, WsiPlatform, WsiSessionHint,
-    DEFAULT_REUSE_CACHE_CEILING_BYTES, M4_3D_HEIGHT, M4_3D_WIDTH, M4_4K_HEIGHT, M4_4K_WIDTH,
-    M5_PSO_MATRIX_FRAMES, ORACLE_TARGET_SIZE, VALU_MAX_ULP,
+    M5RenderGraphShaders, M6MrtDeferredShaders, M8UpscalerPathMetrics, MemoryGrowthWatchdog,
+    MemorySample, MipStreamConfig, Parity4kRunResult, PresentMode, PressureLevel,
+    ReferenceRhiDevice, SwapchainBridge, SwapchainColorFormat, SwapchainConfig, SwapchainState,
+    VendorDriverProfile, VulkanDevice, VulkanMipStreamPool, VulkanPlacedBlock,
+    VulkanStreamingConfig, VulkanStreamingEngine, WatchdogConfig, WatchdogVerdict, WsiPlatform,
+    WsiSessionHint, DEFAULT_REUSE_CACHE_CEILING_BYTES, M4_3D_HEIGHT, M4_3D_WIDTH, M4_4K_HEIGHT,
+    M4_4K_WIDTH, M5_PSO_MATRIX_FRAMES, ORACLE_TARGET_SIZE, VALU_MAX_ULP,
 };
 use al_shader::{
     build_rdna2_ubo_compute_program, compile_m4_3d_fragment_shader, compile_m4_3d_vertex_shader,
@@ -81,6 +82,7 @@ enum ProbeMode {
     M7MeshletLod,
     M7FullStack,
     M8PerfMatrix,
+    M8Upscaler,
     Wsi,
     M4ValuParity,
     M4PkrtzParity,
@@ -117,6 +119,7 @@ fn default_trace_path(mode: ProbeMode) -> PathBuf {
         ProbeMode::M7MeshletLod => "progress/traces/m7-meshlet-lod-hardware.json",
         ProbeMode::M7FullStack => "progress/traces/m7-full-stack-hardware.json",
         ProbeMode::M8PerfMatrix => "progress/traces/m8-perf-matrix-hardware.json",
+        ProbeMode::M8Upscaler => "progress/traces/m8-upscaler-hardware.json",
         ProbeMode::M4ValuParity => "progress/traces/m4-valu-parity-hardware.json",
         ProbeMode::M4PkrtzParity => "progress/traces/m4-pkrtz-parity-hardware.json",
         ProbeMode::Wsi => "progress/traces/wsi-probe.json",
@@ -286,6 +289,10 @@ fn main() -> ExitCode {
                 mode = ProbeMode::M8PerfMatrix;
                 i += 1;
             }
+            "--m8-upscaler" => {
+                mode = ProbeMode::M8Upscaler;
+                i += 1;
+            }
             "--wsi-probe" => {
                 mode = ProbeMode::Wsi;
                 i += 1;
@@ -330,7 +337,7 @@ fn main() -> ExitCode {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: al-gpu-probe [--m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m4-valu-parity | --m5-soak | --m5-30min-soak | --m5-render-graph | --m5-pso-matrix | --m5-pm4-live | --m6-mrt-deferred | --m6-async-endurance | --m6-async-shader-pool | --m6-hdr-drs | --m6-wave-ballot | --m6-csm-indirect | --m6-gpu-cull-hiz | --m6-tiled-ssao | --m6-skinning-particles | --m6-taa-ibl | --m7-volumetric-ssr | --m7-rt-hybrid | --m7-shader-isa | --m7-meshlet-lod | --m7-full-stack | --m8-perf-matrix | --wsi-probe] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]"
+                    "Usage: al-gpu-probe [--m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m4-valu-parity | --m5-soak | --m5-30min-soak | --m5-render-graph | --m5-pso-matrix | --m5-pm4-live | --m6-mrt-deferred | --m6-async-endurance | --m6-async-shader-pool | --m6-hdr-drs | --m6-wave-ballot | --m6-csm-indirect | --m6-gpu-cull-hiz | --m6-tiled-ssao | --m6-skinning-particles | --m6-taa-ibl | --m7-volumetric-ssr | --m7-rt-hybrid | --m7-shader-isa | --m7-meshlet-lod | --m7-full-stack | --m8-perf-matrix | --m8-upscaler | --wsi-probe] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -419,6 +426,9 @@ fn main() -> ExitCode {
         }
         ProbeMode::M8PerfMatrix => {
             return run_m8_perf_matrix_probe(out_path, capture_dir);
+        }
+        ProbeMode::M8Upscaler => {
+            return run_m8_upscaler_probe(out_path, capture_dir);
         }
         ProbeMode::Wsi => return run_wsi_probe(out_path),
         ProbeMode::M4ValuParity => return run_m4_valu_parity_probe(out_path),
@@ -13433,6 +13443,355 @@ fn run_m8_perf_matrix_probe(out_path: PathBuf, capture_dir: Option<PathBuf>) -> 
     }
     println!(
         "[trace] wrote M8 Perf Matrix hardware telemetry to {} ({} B, rows_lost={})",
+        out_path.display(),
+        full_json.len(),
+        snap.rows_lost
+    );
+    ExitCode::SUCCESS
+}
+
+fn write_m8_upscaler_path_json(full_json: &mut String, name: &str, m: &M8UpscalerPathMetrics) {
+    let _ = writeln!(full_json, "    \"{name}\": {{");
+    let _ = writeln!(full_json, "      \"label\": \"{}\",", escape_json(&m.label));
+    let _ = writeln!(full_json, "      \"render_width\": {},", m.render_width);
+    let _ = writeln!(full_json, "      \"render_height\": {},", m.render_height);
+    let _ = writeln!(full_json, "      \"output_width\": {},", m.output_width);
+    let _ = writeln!(full_json, "      \"output_height\": {},", m.output_height);
+    let _ = writeln!(full_json, "      \"warmup_frames\": {},", m.warmup_frames);
+    let _ = writeln!(
+        full_json,
+        "      \"measured_frames\": {},",
+        m.measured_frames
+    );
+    let _ = writeln!(full_json, "      \"avg_fps\": {:.2},", m.avg_fps);
+    let _ = writeln!(full_json, "      \"p1_low_fps\": {:.2},", m.p1_low_fps);
+    let _ = writeln!(full_json, "      \"p01_low_fps\": {:.2},", m.p01_low_fps);
+    let _ = writeln!(full_json, "      \"jitter_pct\": {:.3},", m.jitter_pct);
+    let _ = writeln!(full_json, "      \"gpu_mean_ms\": {:.4},", m.gpu_mean_ms);
+    let _ = writeln!(full_json, "      \"gpu_p50_ms\": {:.4},", m.gpu_p50_ms);
+    let _ = writeln!(full_json, "      \"gpu_p95_ms\": {:.4},", m.gpu_p95_ms);
+    let _ = writeln!(full_json, "      \"gpu_p99_ms\": {:.4},", m.gpu_p99_ms);
+    let _ = writeln!(
+        full_json,
+        "      \"easu_pass_mean_ms\": {:.4},",
+        m.easu_pass_mean_ms
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"rcas_pass_mean_ms\": {:.4},",
+        m.rcas_pass_mean_ms
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"vram_used_mib\": {:.2},",
+        m.vram_used_mib
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"vram_budget_mib\": {:.2},",
+        m.vram_budget_mib
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"vram_headroom_mib\": {:.2},",
+        m.vram_headroom_mib
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"shadowed_pixels\": {},",
+        m.shadowed_pixels
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"rt_reflection_hits\": {},",
+        m.rt_reflection_hits
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"offscreen_arch_rt_hits\": {},",
+        m.offscreen_arch_rt_hits
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"non_zero_pixels\": {},",
+        m.non_zero_pixels
+    );
+    let _ = writeln!(full_json, "      \"luma_mean\": {:.6},", m.luma_mean);
+    let _ = writeln!(full_json, "      \"nan_inf_pixels\": {},", m.nan_inf_pixels);
+    let _ = writeln!(
+        full_json,
+        "      \"fb_fnv1a_64\": \"{}\",",
+        m.fb_fnv1a_64_hex
+    );
+    let _ = writeln!(full_json, "      \"fb_sha256\": \"{}\"", m.fb_sha256_hex);
+    full_json.push_str("    },\n");
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_m8_upscaler_probe(out_path: PathBuf, capture_dir: Option<PathBuf>) -> ExitCode {
+    let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+        "m8-upscaler-hardware",
+        "AnotherLayer",
+        "m8-upscaler",
+        HostCpuFeatures {
+            sse4_2: true,
+            avx: true,
+            avx2: true,
+            xsave: true,
+            sse4a_supported: false,
+            clzero_supported: false,
+        },
+        false,
+        RunKind::LiveHardware,
+    ));
+
+    let mut vk_dev = match VulkanDevice::new_best_hardware(Some(&recorder)) {
+        Ok(dev) => dev,
+        Err(err) => {
+            eprintln!("VulkanDevice bring-up failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    let d3d_dev = D3D12Device::new_best_hardware(Some(&recorder)).ok();
+    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+    let d3d_dev: Option<D3D12Device> = None;
+
+    let vk_budget = match vk_dev.query_memory_budget() {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("VK_EXT_memory_budget query failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut alloc = GpuResourceAllocator::new(AllocatorConfig::default());
+    let mut ctrl = AdaptiveVramController::new(AdaptiveBudgetConfig::default())
+        .expect("default adaptive config valid");
+    let _ = alloc.update_adaptive_budget(&mut ctrl, &vk_budget, Some(&recorder));
+
+    let report = match execute_m8_upscaler(&mut vk_dev, &mut alloc, Some(&recorder)) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("M8 Upscaler execution failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    println!(
+        "[m8-upscaler] Native 4K (3840x2160 RT ON): AVG={:.2} FPS | 1%={:.2} | GPU={:.3} ms (p50={:.3} p99={:.3}) | Headroom={:.1} MiB",
+        report.native_4k.avg_fps,
+        report.native_4k.p1_low_fps,
+        report.native_4k.gpu_mean_ms,
+        report.native_4k.gpu_p50_ms,
+        report.native_4k.gpu_p99_ms,
+        report.native_4k.vram_headroom_mib,
+    );
+    println!(
+        "[m8-upscaler] Quality 1440p->4K (EASU+RCAS): AVG={:.2} FPS | 1%={:.2} | GPU={:.3} ms (EASU={:.3}ms RCAS={:.3}ms) | Speedup={:.2}x (+{:.1}%) | SSIM={:.6} | PSNR={:.2} dB | MAD={:.2}",
+        report.quality_upscaled.avg_fps,
+        report.quality_upscaled.p1_low_fps,
+        report.quality_upscaled.gpu_mean_ms,
+        report.quality_upscaled.easu_pass_mean_ms,
+        report.quality_upscaled.rcas_pass_mean_ms,
+        report.speedup_vs_native_4k,
+        report.fps_gain_pct,
+        report.ssim_vs_native_4k,
+        report.psnr_db_vs_native_4k,
+        report.mean_abs_channel_diff,
+    );
+
+    if report.native_4k.nan_inf_pixels != 0
+        || report.quality_upscaled.nan_inf_pixels != 0
+        || report.quality_upscaled.non_zero_pixels == 0
+        || report.speedup_vs_native_4k < 1.5
+        || report.ssim_vs_native_4k < 0.985
+    {
+        eprintln!(
+            "FAIL: M8 Upscaler gates failed (speedup={:.3}x req>=1.5x, ssim={:.6} req>=0.985)",
+            report.speedup_vs_native_4k, report.ssim_vs_native_4k
+        );
+        return ExitCode::FAILURE;
+    }
+
+    if let Some(dir) = &capture_dir {
+        if let Err(err) = fs::create_dir_all(dir) {
+            eprintln!("Failed to create capture dir {}: {err}", dir.display());
+            return ExitCode::FAILURE;
+        }
+        let side_by_side = build_upscaler_comparison_1280x720(
+            &report.native_4k_rgba8,
+            &report.upscaled_4k_rgba8,
+            3840,
+            2160,
+        );
+        let png_bytes = encode_png_rgba8(&side_by_side, 1280, 720);
+        let png_path = dir.join("m8_upscaler_4k_rtx4060ti.png");
+        if let Err(err) = fs::write(&png_path, &png_bytes) {
+            eprintln!("Failed to write {}: {err}", png_path.display());
+            return ExitCode::FAILURE;
+        }
+        println!(
+            "[capture] wrote 1280x720 side-by-side 4K upscaler PNG: {} ({} B)",
+            png_path.display(),
+            png_bytes.len()
+        );
+    }
+
+    let snap = recorder.snapshot(64);
+    assert!(
+        snap.is_lossless(),
+        "FlightRecorder must have rows_lost == 0"
+    );
+
+    let base_json = snap.to_summary_json();
+    let without_brace = base_json
+        .trim_end()
+        .strip_suffix('}')
+        .expect("TelemetrySnapshot ends with brace")
+        .trim_end();
+
+    let vk_info = vk_dev.adapter_info();
+    let vk_budget_bytes = vk_dev
+        .query_memory_budget()
+        .map(|b| b.budget_bytes)
+        .unwrap_or(0);
+
+    let mut full_json = String::with_capacity(base_json.len() + 8192);
+    full_json.push_str(without_brace);
+    full_json.push_str(",\n");
+    full_json.push_str("  \"m8_upscaler\": {\n");
+    let _ = writeln!(
+        full_json,
+        "    \"device_name\": \"{}\",",
+        escape_json(&report.profile.device_name)
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"wave_target\": \"{}\",",
+        if matches!(report.plan.wave_target, WaveTarget::Wave64) {
+            "wave64"
+        } else {
+            "wave32"
+        }
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"rcas_sharpness\": {:.3},",
+        report.rcas_sharpness
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"speedup_vs_native_4k\": {:.4},",
+        report.speedup_vs_native_4k
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"fps_gain_pct\": {:.2},",
+        report.fps_gain_pct
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"ssim_vs_native_4k\": {:.6},",
+        report.ssim_vs_native_4k
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"psnr_db_vs_native_4k\": {:.2},",
+        report.psnr_db_vs_native_4k
+    );
+    let _ = writeln!(
+        full_json,
+        "    \"mean_abs_channel_diff\": {:.4},",
+        report.mean_abs_channel_diff
+    );
+    write_m8_upscaler_path_json(&mut full_json, "native_4k", &report.native_4k);
+    write_m8_upscaler_path_json(&mut full_json, "quality_upscaled", &report.quality_upscaled);
+    if full_json.ends_with(",\n") {
+        full_json.truncate(full_json.len() - 2);
+        full_json.push('\n');
+    }
+    full_json.push_str("  },\n");
+
+    full_json.push_str("  \"hardware_probe\": {\n");
+    full_json.push_str("    \"vulkan\": {\n");
+    let _ = writeln!(
+        full_json,
+        "      \"device_name\": \"{}\",",
+        escape_json(&vk_info.device_name)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"vendor_id\": \"0x{:04x}\",",
+        vk_info.vendor_id
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"device_id\": \"0x{:04x}\",",
+        vk_info.device_id
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"api_version\": \"{}\",",
+        vk_info.api_version_string()
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"luid_hex\": \"{}\",",
+        format_luid_hex(&vk_info.adapter_luid)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"memory_budget_bytes\": {}",
+        vk_budget_bytes
+    );
+    full_json.push_str("    },\n");
+    if let Some(d3d_dev) = d3d_dev.as_ref() {
+        let d3d_info = d3d_dev.adapter_info();
+        let d3d_caps = d3d_dev.capabilities().d3d12.expect("d3d12 caps");
+        let (d3d_budget_b, d3d_usage_b, _, _) =
+            d3d_dev.query_video_memory_details().unwrap_or((0, 0, 0, 0));
+        full_json.push_str("    \"d3d12\": {\n");
+        let _ = writeln!(
+            full_json,
+            "      \"device_name\": \"{}\",",
+            escape_json(&d3d_info.description)
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"luid_hex\": \"{}\",",
+            format_luid_hex(&d3d_dev.capabilities().adapter_luid)
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"shader_model\": \"{}.{}\",",
+            d3d_caps.shader_model_major, d3d_caps.shader_model_minor
+        );
+        let _ = writeln!(full_json, "      \"dxr_tier\": {},", d3d_caps.dxr_tier);
+        let _ = writeln!(
+            full_json,
+            "      \"memory_budget_bytes\": {},",
+            d3d_budget_b
+        );
+        let _ = writeln!(full_json, "      \"memory_used_bytes\": {}", d3d_usage_b);
+        full_json.push_str("    }\n");
+    } else {
+        full_json.push_str("    \"d3d12\": null\n");
+    }
+    full_json.push_str("  }\n");
+    full_json.push_str("}\n");
+
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    if let Err(err) = fs::write(&out_path, &full_json) {
+        eprintln!("Failed to write {}: {err}", out_path.display());
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "[trace] wrote M8 Upscaler hardware telemetry to {} ({} B, rows_lost={})",
         out_path.display(),
         full_json.len(),
         snap.rows_lost
