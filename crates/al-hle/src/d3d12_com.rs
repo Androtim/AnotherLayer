@@ -12,14 +12,17 @@ use crate::threading::ThreadingRuntime;
 use al_core::{AlError, FlightRecorder, HleCallDisposition, SubsystemDomain, TelemetryValue};
 use al_rhi::{
     build_m4_3d_texture_rgba8, execute_d3d12_translated_command_list,
-    reference_3d_scene_with_clear_and_mesh_rgba8, validate_and_lower_command_list,
-    AdaptiveBudgetConfig, AdaptiveVramController, D3d12ExecBoundSlot, D3d12ExecCommand,
-    D3d12ExecComputePsoSpec, D3d12ExecGraphicsPsoSpec, D3d12ExecInputElement,
+    query_external_hwnd_client_extent, reference_3d_scene_with_clear_and_mesh_rgba8,
+    validate_and_lower_command_list, AdaptiveBudgetConfig, AdaptiveVramController,
+    CapturedSwapchainRgba8, D3d12ExecBoundSlot, D3d12ExecCommand, D3d12ExecComputePsoSpec,
+    D3d12ExecGraphicsPsoSpec, D3d12ExecHeapSpec, D3d12ExecInputElement, D3d12ExecQueueKind,
     D3d12ExecResolvedBinding, D3d12ExecResourceKind, D3d12ExecResourceSpec,
     D3d12ExecShaderBindingSpec, D3d12VkExecutor, GraphicsDevice, GuestBarrier, GuestBufferDesc,
     GuestBufferId, GuestBufferRole, GuestCommand, GuestCommandList, GuestImageDesc, GuestImageId,
     GuestImageRole, GuestPipelineDesc, GuestPipelineId, GuestPipelineKind, GuestResourceState,
-    GuestResourceTarget, MemoryBudgetSnapshot, RhiCapabilities, Vertex3d, VulkanDevice,
+    GuestResourceTarget, LiveSwapchainConfig, LiveSwapchainMetrics, MemoryBudgetSnapshot,
+    PresentMode, RhiCapabilities, SwapchainPresentOutcome, SwapchainSurfaceTarget, Vertex3d,
+    VulkanDevice,
 };
 use al_shader::{
     compile_dxbc_to_spirv, spirv_binding_for_cbv, spirv_binding_for_sampler, spirv_binding_for_srv,
@@ -690,7 +693,10 @@ pub struct GuestComObject {
 
 impl Drop for GuestComObject {
     fn drop(&mut self) {
-        let mut dropped_vk_res_id = None;
+        let mut dropped_vk_res_ids: Vec<u64> = Vec::new();
+        let mut dropped_vk_heap_id: Option<u64> = None;
+        let mut dropped_vk_fence_id: Option<u64> = None;
+        let mut dropped_vk_sc_id: Option<u64> = None;
         {
             let mut st = self
                 .bridge
@@ -708,7 +714,7 @@ impl Drop for GuestComObject {
                             st.tracked_vram_used_bytes = st
                                 .tracked_vram_used_bytes
                                 .saturating_sub(removed.vram_charged_bytes);
-                            dropped_vk_res_id = Some(self.id);
+                            dropped_vk_res_ids.push(self.id);
                         }
                     }
                 }
@@ -717,15 +723,46 @@ impl Drop for GuestComObject {
                         st.tracked_vram_used_bytes = st
                             .tracked_vram_used_bytes
                             .saturating_sub(removed.vram_charged_bytes);
+                        dropped_vk_heap_id = Some(self.id);
+                    }
+                }
+                ComObjectKind::D3d12Fence => {
+                    if st.fences.remove(&self.id).is_some() {
+                        dropped_vk_fence_id = Some(self.id);
+                    }
+                }
+                ComObjectKind::DxgiSwapChain3 => {
+                    if let Some(sc) = st.swapchains.remove(&self.id) {
+                        dropped_vk_sc_id = Some(self.id);
+                        for bb_id in sc.backbuffer_resource_ids {
+                            if st.resources.remove(&bb_id).is_some() {
+                                dropped_vk_res_ids.push(bb_id);
+                            }
+                        }
                     }
                 }
                 _ => {}
             }
         }
-        if let Some(res_id) = dropped_vk_res_id {
+        if dropped_vk_sc_id.is_some()
+            || !dropped_vk_res_ids.is_empty()
+            || dropped_vk_heap_id.is_some()
+            || dropped_vk_fence_id.is_some()
+        {
             if let Ok(mut guard) = self.bridge.vk_exec.lock() {
                 if let Some(exec) = guard.as_mut() {
-                    exec.0.destroy_resource(res_id);
+                    if let Some(sc_id) = dropped_vk_sc_id {
+                        exec.0.destroy_swapchain(sc_id);
+                    }
+                    for res_id in dropped_vk_res_ids {
+                        exec.0.destroy_resource(res_id);
+                    }
+                    if let Some(heap_id) = dropped_vk_heap_id {
+                        exec.0.destroy_heap(heap_id);
+                    }
+                    if let Some(fence_id) = dropped_vk_fence_id {
+                        exec.0.destroy_fence(fence_id);
+                    }
                 }
             }
         }
@@ -834,7 +871,10 @@ enum RecordedD3d12Op {
         before: u32,
         after: u32,
     },
-    AliasingBarrier,
+    AliasingBarrier {
+        before_id: u64,
+        after_id: u64,
+    },
     SetDescriptorHeaps,
     SetViewports(Vec<D3d12Viewport>),
     SetScissors(Vec<D3d12Rect>),
@@ -952,6 +992,8 @@ struct SwapChainEntry {
     current_backbuffer: u32,
     backbuffer_resource_ids: Vec<u64>,
     hwnd: u64,
+    is_managed_os_window: bool,
+    minimized: bool,
     present_count: u64,
 }
 
@@ -1024,6 +1066,8 @@ struct PipelineStateEntry {
 #[derive(Debug, Clone)]
 struct FenceEntry {
     completed_value: u64,
+    queued_value: u64,
+    pending_events: Vec<(u64, u64)>,
 }
 
 /// Live or CPU-reference execution summary captured when a guest submits D3D12 COM work.
@@ -1076,6 +1120,7 @@ struct BridgeState {
     vram_ctrl: AdaptiveVramController,
     swapchains: BTreeMap<u64, SwapChainEntry>,
     queues: BTreeMap<u64, D3d12CommandQueueDesc>,
+    pending_queue_waits: BTreeMap<u64, Vec<(u64, u64)>>,
     allocators: BTreeMap<u64, u32>,
     cmd_lists: BTreeMap<u64, CommandListEntry>,
     descriptor_heaps: BTreeMap<u64, DescriptorHeapEntry>,
@@ -1123,6 +1168,10 @@ pub struct D3D12ComBridge {
     vk_exec: Mutex<Option<SendD3d12VkExecutor>>,
     threading: Mutex<Option<Arc<ThreadingRuntime>>>,
     shader_cache: Mutex<Option<Arc<LocalShaderCache>>>,
+    prefer_managed_window: Mutex<Option<(String, bool)>>,
+    capture_next_present: Mutex<bool>,
+    last_present_capture: Mutex<Option<CapturedSwapchainRgba8>>,
+    last_swapchain_metrics: Mutex<Option<LiveSwapchainMetrics>>,
     recorder: FlightRecorder,
     live_com_objects: AtomicU64,
     total_com_created: AtomicU64,
@@ -1169,6 +1218,10 @@ impl D3D12ComBridge {
             vk_exec: Mutex::new(vk_exec),
             threading: Mutex::new(threading),
             shader_cache: Mutex::new(None),
+            prefer_managed_window: Mutex::new(None),
+            capture_next_present: Mutex::new(false),
+            last_present_capture: Mutex::new(None),
+            last_swapchain_metrics: Mutex::new(None),
             recorder,
             live_com_objects: AtomicU64::new(0),
             total_com_created: AtomicU64::new(0),
@@ -1180,6 +1233,7 @@ impl D3D12ComBridge {
                 vram_ctrl,
                 swapchains: BTreeMap::new(),
                 queues: BTreeMap::new(),
+                pending_queue_waits: BTreeMap::new(),
                 allocators: BTreeMap::new(),
                 cmd_lists: BTreeMap::new(),
                 descriptor_heaps: BTreeMap::new(),
@@ -1392,6 +1446,82 @@ impl D3D12ComBridge {
         self.live_com_objects.load(Ordering::Relaxed)
     }
 
+    /// Configures `CreateSwapChainForHwnd` to open a managed OS window (Win32/XCB or headless CI fallback).
+    pub fn configure_managed_swapchain_target(&self, title: &str, force_headless: bool) {
+        *self
+            .prefer_managed_window
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((title.to_owned(), force_headless));
+    }
+
+    /// Requests RGBA8 pixel readback capture from the next `IDXGISwapChain::Present` call.
+    pub fn set_capture_next_present(&self, capture: bool) {
+        *self
+            .capture_next_present
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = capture;
+    }
+
+    /// Takes any captured RGBA8 frame bytes from the latest `Present`.
+    #[must_use]
+    pub fn take_last_present_rgba8(&self) -> Option<CapturedSwapchainRgba8> {
+        self.last_present_capture
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// Latest live Vulkan swapchain metrics updated during `CreateSwapChain`/`Present`/`ResizeBuffers`.
+    #[must_use]
+    pub fn last_swapchain_metrics(&self) -> Option<LiveSwapchainMetrics> {
+        self.last_swapchain_metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Placed-resource suballocation counters `(bound_count, fallback_count)` from `D3d12VkExecutor`.
+    #[must_use]
+    pub fn placed_heap_stats(&self) -> Option<(u64, u64)> {
+        self.vk_exec
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|e| e.0.placed_stats())
+    }
+
+    fn signal_event_handles(&self, events: &[u64]) {
+        for &ev_val in events {
+            if ev_val == 0 {
+                continue;
+            }
+            let mut handled_synthetic = false;
+            let thr_opt = self
+                .threading
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(thr) = thr_opt {
+                if thr.set_event(ev_val, &self.recorder) {
+                    handled_synthetic = true;
+                }
+            }
+            #[cfg(windows)]
+            if !handled_synthetic {
+                #[link(name = "kernel32")]
+                unsafe extern "system" {
+                    fn SetEvent(h_event: *mut c_void) -> i32;
+                }
+                unsafe {
+                    let _ = SetEvent(ev_val as usize as *mut c_void);
+                }
+            }
+            #[cfg(not(windows))]
+            let _ = handled_synthetic;
+        }
+    }
+
     /// Latest live or CPU-reference frame execution output produced via `ExecuteCommandLists`.
     #[must_use]
     pub fn last_frame(&self) -> Option<D3D12FrameExecutionResult> {
@@ -1445,13 +1575,22 @@ impl D3D12ComBridge {
         Ok((live_snap, effective_budget))
     }
 
-    fn execute_recorded_lists(&self, list_ids: &[u64]) -> Result<(), AlError> {
+    fn execute_recorded_lists(&self, queue_id: u64, list_ids: &[u64]) -> Result<(), AlError> {
         let mut ops_all = Vec::new();
-        {
-            let st = self
+        let (queue_kind, wait_fences) = {
+            let mut st = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let qkind = st
+                .queues
+                .get(&queue_id)
+                .map_or(D3d12ExecQueueKind::Direct, |q| match q.kind {
+                    2 => D3d12ExecQueueKind::Compute,
+                    3 => D3d12ExecQueueKind::Copy,
+                    _ => D3d12ExecQueueKind::Direct,
+                });
+            let waits = st.pending_queue_waits.remove(&queue_id).unwrap_or_default();
             for &cid in list_ids {
                 let entry = st.cmd_lists.get(&cid).ok_or_else(|| {
                     AlError::invalid_input(
@@ -1467,7 +1606,8 @@ impl D3D12ComBridge {
                 }
                 ops_all.extend(entry.ops.iter().cloned());
             }
-        }
+            (qkind, waits)
+        };
 
         let has_live_exec = self
             .vk_exec
@@ -1531,7 +1671,7 @@ impl D3D12ComBridge {
                             res.current_state = *after;
                         }
                     }
-                    RecordedD3d12Op::AliasingBarrier => raw_d3d12_barriers += 1,
+                    RecordedD3d12Op::AliasingBarrier { .. } => raw_d3d12_barriers += 1,
                     RecordedD3d12Op::SetPipelineState(pso) => bound_pso_id = Some(*pso),
                     RecordedD3d12Op::SetVertexBuffers { views, .. } => {
                         if let Some(v) = views.first() {
@@ -1585,7 +1725,7 @@ impl D3D12ComBridge {
                                 });
                             }
                         }
-                        RecordedD3d12Op::AliasingBarrier => raw_d3d12_barriers += 1,
+                        RecordedD3d12Op::AliasingBarrier { .. } => raw_d3d12_barriers += 1,
                         RecordedD3d12Op::SetViewports(vps) => {
                             if let Some(vp) = vps.first() {
                                 vp_width = (vp.width.max(1.0)) as u32;
@@ -1766,7 +1906,12 @@ impl D3D12ComBridge {
         }
 
         if !legacy_m8_oracle {
-            return self.execute_real_d3d12_batch(&ops_all, raw_d3d12_barriers);
+            return self.execute_real_d3d12_batch(
+                queue_kind,
+                &wait_fences,
+                &ops_all,
+                raw_d3d12_barriers,
+            );
         }
 
         if draw_calls > 0 {
@@ -2083,6 +2228,8 @@ impl D3D12ComBridge {
 
     fn execute_real_d3d12_batch(
         &self,
+        queue_kind: D3d12ExecQueueKind,
+        wait_fences: &[(u64, u64)],
         ops_all: &[RecordedD3d12Op],
         raw_d3d12_barriers: usize,
     ) -> Result<(), AlError> {
@@ -2116,6 +2263,7 @@ impl D3D12ComBridge {
                                 || (res.heap_kind != 3 && res.dirty_from_cpu),
                             is_readback: res.heap_kind == 3 || res.heap_kind == 4,
                         },
+                        placed_heap: res.placed_heap.map(|(hid, off)| (hid, off as u64)),
                     });
                 } else {
                     let is_depth =
@@ -2131,6 +2279,7 @@ impl D3D12ComBridge {
                             is_depth,
                             is_rtv,
                         },
+                        placed_heap: res.placed_heap.map(|(hid, off)| (hid, off as u64)),
                     });
                 }
             }
@@ -2242,6 +2391,21 @@ impl D3D12ComBridge {
                     } => {
                         cmp_views.insert(*param_idx, (*kind, *gpu_va));
                     }
+                    RecordedD3d12Op::AliasingBarrier {
+                        before_id,
+                        after_id,
+                    } => {
+                        if *before_id != 0 {
+                            referenced_ids.push(*before_id);
+                        }
+                        if *after_id != 0 {
+                            referenced_ids.push(*after_id);
+                        }
+                        exec_commands.push(D3d12ExecCommand::AliasingBarrier {
+                            before_id: *before_id,
+                            after_id: *after_id,
+                        });
+                    }
                     RecordedD3d12Op::SetViewports(vps) => {
                         if let Some(vp) = vps.first() {
                             last_vp_size =
@@ -2346,6 +2510,7 @@ impl D3D12ComBridge {
                         src_offset,
                         num_bytes,
                     } => {
+                        referenced_ids.push(*dst_id);
                         referenced_ids.push(*src_id);
                         maybe_queue_readback(
                             &st.resources,
@@ -2373,6 +2538,7 @@ impl D3D12ComBridge {
                         src_is_footprint,
                         src_footprint,
                     } => {
+                        referenced_ids.push(*dst_id);
                         referenced_ids.push(*src_id);
                         maybe_queue_readback(
                             &st.resources,
@@ -2468,6 +2634,7 @@ impl D3D12ComBridge {
                         }
                     }
                     RecordedD3d12Op::CopyResource { dst_id, src_id } => {
+                        referenced_ids.push(*dst_id);
                         referenced_ids.push(*src_id);
                         maybe_queue_readback(
                             &st.resources,
@@ -2661,13 +2828,18 @@ impl D3D12ComBridge {
                     "Missing D3d12VkExecutor during live GPU batch",
                 ));
             };
-            exec.0.execute_batch(
+            let sync_wait = !readback_targets.is_empty();
+            exec.0.execute_batch_on_queue(
+                queue_kind,
                 &resources_spec,
                 &upload_slices,
                 &readback_targets,
                 &gfx_psos,
                 &cmp_psos,
                 &exec_commands,
+                wait_fences,
+                &[],
+                sync_wait,
                 Some(&self.recorder),
             )?
         };
@@ -4077,6 +4249,29 @@ unsafe fn create_swapchain_common(
     };
     let count = buffer_count.clamp(2, 4);
 
+    let prefer_managed = factory
+        .bridge
+        .prefer_managed_window
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let is_managed_os_window = prefer_managed.is_some();
+    let target = match prefer_managed {
+        Some((title, force_headless)) => SwapchainSurfaceTarget::ManagedOsOrHeadless {
+            title,
+            force_headless,
+        },
+        None => SwapchainSurfaceTarget::ExternalWin32Hwnd(hwnd),
+    };
+
+    let (eff_w, eff_h) = if !is_managed_os_window {
+        query_external_hwnd_client_extent(hwnd)
+            .filter(|&(cw, ch)| cw > 0 && ch > 0)
+            .unwrap_or((w, h))
+    } else {
+        (w, h)
+    };
+
     let mut st = factory
         .bridge
         .state
@@ -4096,8 +4291,8 @@ unsafe fn create_swapchain_common(
                 desc: D3d12ResourceDesc {
                     dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                     alignment: 65536,
-                    width: u64::from(w),
-                    height: h,
+                    width: u64::from(eff_w),
+                    height: eff_h,
                     depth_or_array_size: 1,
                     mip_levels: 1,
                     format: fmt,
@@ -4123,17 +4318,81 @@ unsafe fn create_swapchain_common(
     st.swapchains.insert(
         sc_id,
         SwapChainEntry {
-            width: w,
-            height: h,
+            width: eff_w,
+            height: eff_h,
             format: fmt,
             buffer_count: count,
             current_backbuffer: 0,
-            backbuffer_resource_ids: bb_ids,
+            backbuffer_resource_ids: bb_ids.clone(),
             hwnd,
+            is_managed_os_window,
+            minimized: false,
             present_count: 0,
         },
     );
     drop(st);
+
+    let live_metrics = {
+        let mut vk_guard = factory
+            .bridge
+            .vk_exec
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(exec) = vk_guard.as_mut() {
+            match exec.0.create_swapchain(
+                sc_id,
+                &LiveSwapchainConfig {
+                    target,
+                    width: eff_w,
+                    height: eff_h,
+                    buffer_count: count,
+                    preferred_present_mode: PresentMode::Mailbox,
+                },
+            ) {
+                Ok(m) => Some(m),
+                Err(err) => {
+                    factory.bridge.recorder.record_runtime_error(
+                        false,
+                        "hle::d3d12_com",
+                        &format!("LiveVkSwapchain create failed: {err}"),
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(m) = live_metrics {
+        let mut st = factory
+            .bridge
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bb_ids = if let Some(sc) = st.swapchains.get_mut(&sc_id) {
+            if m.width > 0 && m.height > 0 {
+                sc.width = m.width;
+                sc.height = m.height;
+                sc.backbuffer_resource_ids.clone()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        for rid in bb_ids {
+            if let Some(res) = st.resources.get_mut(&rid) {
+                res.desc.width = u64::from(m.width);
+                res.desc.height = m.height;
+            }
+        }
+        drop(st);
+        *factory
+            .bridge
+            .last_swapchain_metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(m);
+    }
 
     factory.bridge.recorder.record_hle_call(
         "dxgi.dll",
@@ -4361,7 +4620,7 @@ unsafe fn dxgi_swapchain_present_impl(
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    let (present_idx, bb_idx, width, height) = {
+    let (present_idx, presented_bb_res_id, next_bb_idx, width, height) = {
         let mut st = obj
             .bridge
             .state
@@ -4372,10 +4631,106 @@ unsafe fn dxgi_swapchain_present_impl(
             Some(s) => s,
             None => return E_INVALIDARG,
         };
+        let cur_idx = (sc.current_backbuffer as usize)
+            .min(sc.backbuffer_resource_ids.len().saturating_sub(1));
+        let bb_res_id = sc
+            .backbuffer_resource_ids
+            .get(cur_idx)
+            .copied()
+            .unwrap_or(0);
         sc.present_count += 1;
         sc.current_backbuffer = (sc.current_backbuffer + 1) % sc.buffer_count.max(1);
-        (sc.present_count, sc.current_backbuffer, sc.width, sc.height)
+        (
+            sc.present_count,
+            bb_res_id,
+            sc.current_backbuffer,
+            sc.width,
+            sc.height,
+        )
     };
+
+    let want_capture = {
+        let mut cap_flag = obj
+            .bridge
+            .capture_next_present
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let v = *cap_flag;
+        *cap_flag = false;
+        v
+    };
+
+    let live_res = {
+        let mut vk_guard = obj
+            .bridge
+            .vk_exec
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(exec) = vk_guard.as_mut() {
+            Some(
+                exec.0
+                    .present_swapchain(obj.id, presented_bb_res_id, want_capture),
+            )
+        } else {
+            None
+        }
+    };
+    match live_res {
+        Some(Ok((outcome, cap, metrics))) => {
+            if let Some(pixels) = cap {
+                *obj.bridge
+                    .last_present_capture
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pixels);
+            }
+            if metrics.is_minimized || outcome == SwapchainPresentOutcome::Minimized {
+                let mut st = obj
+                    .bridge
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(sc) = st.swapchains.get_mut(&obj.id) {
+                    sc.minimized = true;
+                }
+            } else if metrics.width > 0
+                && metrics.height > 0
+                && (metrics.width != width || metrics.height != height)
+            {
+                let mut st = obj
+                    .bridge
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let bb_ids = if let Some(sc) = st.swapchains.get_mut(&obj.id) {
+                    sc.minimized = false;
+                    sc.width = metrics.width;
+                    sc.height = metrics.height;
+                    sc.backbuffer_resource_ids.clone()
+                } else {
+                    Vec::new()
+                };
+                for rid in bb_ids {
+                    if let Some(res) = st.resources.get_mut(&rid) {
+                        res.desc.width = u64::from(metrics.width);
+                        res.desc.height = metrics.height;
+                    }
+                }
+            }
+            *obj.bridge
+                .last_swapchain_metrics
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(metrics);
+        }
+        Some(Err(err)) => {
+            obj.bridge.recorder.record_runtime_error(
+                false,
+                "hle::d3d12_com",
+                &format!("IDXGISwapChain3::Present Vulkan error: {err}"),
+            );
+        }
+        None => {}
+    }
+
     obj.bridge.recorder.record_hle_call(
         "dxgi.dll",
         "IDXGISwapChain3::Present",
@@ -4385,7 +4740,7 @@ unsafe fn dxgi_swapchain_present_impl(
     fields.insert("present_count".to_owned(), TelemetryValue::U64(present_idx));
     fields.insert(
         "backbuffer_index".to_owned(),
-        TelemetryValue::U64(u64::from(bb_idx)),
+        TelemetryValue::U64(u64::from(next_bb_idx)),
     );
     fields.insert(
         "sync_interval".to_owned(),
@@ -4396,7 +4751,9 @@ unsafe fn dxgi_swapchain_present_impl(
         SubsystemDomain::Hle,
         "hle.dxgi_present",
         None,
-        format!("IDXGISwapChain3::Present #{present_idx} ({width}x{height}, next_bb={bb_idx})"),
+        format!(
+            "IDXGISwapChain3::Present #{present_idx} ({width}x{height}, next_bb={next_bb_idx})"
+        ),
         fields,
     );
     S_OK
@@ -4540,78 +4897,149 @@ unsafe fn dxgi_swapchain_resize_buffers_impl(
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    let mut st = obj
-        .bridge
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    st.resize_count += 1;
-    let sc_snapshot = st.swapchains.get(&obj.id).cloned();
-    let Some(mut sc) = sc_snapshot else {
-        return E_INVALIDARG;
+    let (hwnd, is_managed) = {
+        let st = obj
+            .bridge
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(sc) = st.swapchains.get(&obj.id) else {
+            return E_INVALIDARG;
+        };
+        (sc.hwnd, sc.is_managed_os_window)
     };
-    if buffer_count > 0 {
-        sc.buffer_count = buffer_count.clamp(2, 4);
-    }
-    if width > 0 {
-        sc.width = width.max(64);
-    }
-    if height > 0 {
-        sc.height = height.max(64);
-    }
-    if new_format != 0 {
-        sc.format = new_format;
-    }
-    sc.current_backbuffer = 0;
+    let hwnd_ext = if !is_managed && (width == 0 || height == 0) {
+        query_external_hwnd_client_extent(hwnd)
+    } else {
+        None
+    };
+    let (target_w, target_h) = match (width, height, hwnd_ext) {
+        (0, 0, Some((cw, ch))) => (cw, ch),
+        (w, h, Some((cw, ch))) => (if w == 0 { cw } else { w }, if h == 0 { ch } else { h }),
+        (w, h, None) => (w, h),
+    };
+    let is_zero_minimized = target_w == 0 || target_h == 0;
 
-    // Resize/recreate backing resource records while keeping existing IDs valid if count matches.
-    let target_len = sc.buffer_count as usize;
-    while sc.backbuffer_resource_ids.len() < target_len {
-        let rid = st.next_id;
-        st.next_id += 1;
-        let gpu_va = st.next_gpu_va;
-        st.next_gpu_va += 0x10_0000;
-        st.resources.insert(
-            rid,
-            ResourceEntry {
-                desc: D3d12ResourceDesc {
-                    dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                    alignment: 65536,
-                    width: u64::from(sc.width),
-                    height: sc.height,
-                    depth_or_array_size: 1,
-                    mip_levels: 1,
-                    format: sc.format,
-                    sample_desc: DxgiSampleDesc {
-                        count: 1,
-                        quality: 0,
-                    },
-                    layout: 0,
-                    flags: 1,
-                },
-                current_state: D3D12_RESOURCE_STATE_PRESENT,
-                heap_kind: 1,
-                dirty_from_cpu: false,
-                gpu_va,
-                cpu_backing: None,
-                placed_heap: None,
-                vram_charged_bytes: 0,
-                is_swapchain_backbuffer: true,
-            },
-        );
-        sc.backbuffer_resource_ids.push(rid);
-    }
-    sc.backbuffer_resource_ids.truncate(target_len);
-    for &rid in &sc.backbuffer_resource_ids {
-        if let Some(res) = st.resources.get_mut(&rid) {
-            res.desc.width = u64::from(sc.width);
-            res.desc.height = sc.height;
-            res.desc.format = sc.format;
-            res.current_state = D3D12_RESOURCE_STATE_PRESENT;
+    let mut dropped_bb_ids = Vec::<u64>::new();
+    let (sc_w, sc_h) = {
+        let mut st = obj
+            .bridge
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.resize_count += 1;
+        let sc_snapshot = st.swapchains.get(&obj.id).cloned();
+        let Some(mut sc) = sc_snapshot else {
+            return E_INVALIDARG;
+        };
+        if buffer_count > 0 {
+            sc.buffer_count = buffer_count.clamp(2, 4);
         }
+        sc.minimized = is_zero_minimized;
+        if !is_zero_minimized {
+            sc.width = target_w.max(64);
+            sc.height = target_h.max(64);
+        }
+        if new_format != 0 {
+            sc.format = new_format;
+        }
+        sc.current_backbuffer = 0;
+
+        let target_len = sc.buffer_count as usize;
+        while sc.backbuffer_resource_ids.len() < target_len {
+            let rid = st.next_id;
+            st.next_id += 1;
+            let gpu_va = st.next_gpu_va;
+            st.next_gpu_va += 0x10_0000;
+            st.resources.insert(
+                rid,
+                ResourceEntry {
+                    desc: D3d12ResourceDesc {
+                        dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        alignment: 65536,
+                        width: u64::from(sc.width),
+                        height: sc.height,
+                        depth_or_array_size: 1,
+                        mip_levels: 1,
+                        format: sc.format,
+                        sample_desc: DxgiSampleDesc {
+                            count: 1,
+                            quality: 0,
+                        },
+                        layout: 0,
+                        flags: 1,
+                    },
+                    current_state: D3D12_RESOURCE_STATE_PRESENT,
+                    heap_kind: 1,
+                    dirty_from_cpu: false,
+                    gpu_va,
+                    cpu_backing: None,
+                    placed_heap: None,
+                    vram_charged_bytes: 0,
+                    is_swapchain_backbuffer: true,
+                },
+            );
+            sc.backbuffer_resource_ids.push(rid);
+        }
+        if sc.backbuffer_resource_ids.len() > target_len {
+            dropped_bb_ids.extend(sc.backbuffer_resource_ids.drain(target_len..));
+        }
+        for &rid in &dropped_bb_ids {
+            st.resources.remove(&rid);
+        }
+        for &rid in &sc.backbuffer_resource_ids {
+            if let Some(res) = st.resources.get_mut(&rid) {
+                res.desc.width = u64::from(sc.width);
+                res.desc.height = sc.height;
+                res.desc.format = sc.format;
+                res.current_state = D3D12_RESOURCE_STATE_PRESENT;
+            }
+        }
+        let res_dims = (sc.width, sc.height);
+        st.swapchains.insert(obj.id, sc);
+        res_dims
+    };
+
+    let vk_dims = if is_zero_minimized {
+        (0, 0)
+    } else {
+        (sc_w, sc_h)
+    };
+    let updated_metrics = {
+        let mut vk_guard = obj
+            .bridge
+            .vk_exec
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(exec) = vk_guard.as_mut() {
+            for rid in dropped_bb_ids {
+                exec.0.destroy_resource(rid);
+            }
+            let r = if is_managed && !is_zero_minimized {
+                exec.0
+                    .request_swapchain_os_window_resize(obj.id, vk_dims.0, vk_dims.1)
+            } else {
+                exec.0.resize_swapchain(obj.id, vk_dims.0, vk_dims.1)
+            };
+            if let Err(err) = r {
+                obj.bridge.recorder.record_runtime_error(
+                    false,
+                    "hle::d3d12_com",
+                    &format!("IDXGISwapChain3::ResizeBuffers Vulkan error: {err}"),
+                );
+            }
+            exec.0.swapchain_metrics(obj.id)
+        } else {
+            None
+        }
+    };
+    if let Some(m) = updated_metrics {
+        *obj.bridge
+            .last_swapchain_metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(m);
     }
-    st.swapchains.insert(obj.id, sc);
-    drop(st);
+
     obj.bridge.recorder.record_hle_call(
         "dxgi.dll",
         "IDXGISwapChain3::ResizeBuffers",
@@ -5703,9 +6131,22 @@ unsafe fn d3d12_dev_create_fence_impl(
         id,
         FenceEntry {
             completed_value: initial_value,
+            queued_value: initial_value,
+            pending_events: Vec::new(),
         },
     );
     drop(st);
+    if let Ok(mut vk_guard) = obj.bridge.vk_exec.lock() {
+        if let Some(exec) = vk_guard.as_mut() {
+            if let Err(err) = exec.0.create_fence(id, initial_value) {
+                obj.bridge.recorder.record_runtime_error(
+                    false,
+                    "hle::d3d12_com",
+                    &format!("CreateFence timeline semaphore failed: {err}"),
+                );
+            }
+        }
+    }
     obj.bridge.recorder.record_hle_call(
         "d3d12.dll",
         "ID3D12Device::CreateFence",
@@ -5834,35 +6275,76 @@ unsafe fn d3d12_dev_get_resource_allocation_info_impl(
     num_resource_descs: u32,
     p_resource_descs: *const D3d12ResourceDesc,
 ) -> *mut D3d12ResourceAllocationInfo {
-    let _ = valid_obj(this);
+    let obj_opt = valid_obj(this);
     let mut info = D3d12ResourceAllocationInfo {
         size_in_bytes: 65536,
         alignment: 65536,
     };
     if !p_resource_descs.is_null() && num_resource_descs > 0 {
         let mut total = 0u64;
-        let mut align = 65536u64;
+        let mut align = 0u64;
         for i in 0..(num_resource_descs as usize).min(32) {
             let desc = ptr::read_unaligned(p_resource_descs.add(i));
-            let raw_bytes = resource_backing_len(&desc) as u64;
-            if desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER
-                && desc.alignment == 4096
-                && raw_bytes <= 65536
-            {
-                align = 4096;
-                total = total.saturating_add(raw_bytes.next_multiple_of(4096).max(4096));
-            } else {
-                let sz = if desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-                    desc.width.next_multiple_of(65536).max(65536)
+            let live_vk = obj_opt.as_ref().and_then(|obj| {
+                let guard = obj.bridge.vk_exec.lock().ok()?;
+                let exec = guard.as_ref()?;
+                let kind = if desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+                    D3d12ExecResourceKind::Buffer {
+                        size_bytes: desc.width.max(256),
+                        is_upload: false,
+                        is_readback: false,
+                    }
                 } else {
-                    raw_bytes.next_multiple_of(65536).max(65536)
+                    D3d12ExecResourceKind::Texture2D {
+                        width: (desc.width as u32).max(1),
+                        height: desc.height.max(1),
+                        mip_levels: u32::from(desc.mip_levels.max(1)),
+                        dxgi_format: desc.format,
+                        is_depth: (desc.flags & 0x2) != 0 || matches!(desc.format, 40 | 45 | 55),
+                        is_rtv: (desc.flags & 0x1) != 0,
+                    }
                 };
-                total = total.saturating_add(sz);
+                exec.0.query_resource_allocation_info(&kind).ok()
+            });
+            let raw_bytes = resource_backing_len(&desc) as u64;
+            let small_4k_requested = desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+                && desc.alignment == 4096
+                && raw_bytes <= 65536;
+            if let Some((vk_sz, vk_align)) = live_vk {
+                let is_small_4k = small_4k_requested && vk_align <= 4096;
+                let eff_align = if is_small_4k {
+                    4096
+                } else {
+                    vk_align.max(65536)
+                };
+                let eff_sz = if is_small_4k {
+                    raw_bytes.next_multiple_of(4096).max(4096)
+                } else {
+                    vk_sz.max(raw_bytes).next_multiple_of(eff_align).max(65536)
+                };
+                align = align.max(eff_align);
+                let aligned_total = total.next_multiple_of(eff_align);
+                total = aligned_total.saturating_add(eff_sz);
+            } else {
+                if small_4k_requested {
+                    align = align.max(4096);
+                    total = total
+                        .next_multiple_of(4096)
+                        .saturating_add(raw_bytes.next_multiple_of(4096).max(4096));
+                } else {
+                    align = align.max(65536);
+                    let sz = if desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+                        desc.width.next_multiple_of(65536).max(65536)
+                    } else {
+                        raw_bytes.next_multiple_of(65536).max(65536)
+                    };
+                    total = total.next_multiple_of(65536).saturating_add(sz);
+                }
             }
         }
         info = D3d12ResourceAllocationInfo {
-            size_in_bytes: total,
-            alignment: align,
+            size_in_bytes: total.max(4096),
+            alignment: align.max(4096),
         };
     }
     if !out_info.is_null() {
@@ -5919,6 +6401,21 @@ unsafe fn d3d12_dev_create_heap_impl(
         },
     );
     drop(st);
+    if let Ok(mut vk_guard) = obj.bridge.vk_exec.lock() {
+        if let Some(exec) = vk_guard.as_mut() {
+            if let Err(err) = exec.0.create_heap(D3d12ExecHeapSpec {
+                id,
+                size_bytes: desc.size_in_bytes.max(65_536),
+                host_visible: matches!(desc.properties.kind, 2..=4),
+            }) {
+                obj.bridge.recorder.record_runtime_error(
+                    false,
+                    "hle::d3d12_com",
+                    &format!("CreateHeap Vulkan memory failed: {err}"),
+                );
+            }
+        }
+    }
     *pp_heap = obj.bridge.alloc_com(ComObjectKind::D3d12Heap, id);
     S_OK
 }
@@ -6211,7 +6708,7 @@ unsafe fn d3d12_queue_execute_command_lists_impl(
         }
     }
     if !ids.is_empty() {
-        if let Err(err) = obj.bridge.execute_recorded_lists(&ids) {
+        if let Err(err) = obj.bridge.execute_recorded_lists(obj.id, &ids) {
             obj.bridge.recorder.record_runtime_error(
                 false,
                 "hle::d3d12_com",
@@ -6232,17 +6729,55 @@ unsafe fn d3d12_queue_signal_impl(
     let Some(fence_obj) = valid_obj(p_fence) else {
         return E_INVALIDARG;
     };
-    let mut st = obj
-        .bridge
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(entry) = st.fences.get_mut(&fence_obj.id) else {
-        return E_INVALIDARG;
+    let (queue_kind, wait_fences, ready_events) = {
+        let mut st = obj
+            .bridge
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let qkind = st
+            .queues
+            .get(&obj.id)
+            .map_or(D3d12ExecQueueKind::Direct, |q| match q.kind {
+                2 => D3d12ExecQueueKind::Compute,
+                3 => D3d12ExecQueueKind::Copy,
+                _ => D3d12ExecQueueKind::Direct,
+            });
+        let waits = st.pending_queue_waits.remove(&obj.id).unwrap_or_default();
+        let Some(entry) = st.fences.get_mut(&fence_obj.id) else {
+            return E_INVALIDARG;
+        };
+        entry.queued_value = entry.queued_value.max(value);
+        entry.completed_value = entry.completed_value.max(value);
+        let mut evs = Vec::new();
+        entry.pending_events.retain(|&(thr, ev)| {
+            if value >= thr {
+                evs.push(ev);
+                false
+            } else {
+                true
+            }
+        });
+        st.fence_signals += 1;
+        (qkind, waits, evs)
     };
-    entry.completed_value = entry.completed_value.max(value);
-    st.fence_signals += 1;
-    drop(st);
+    if let Ok(mut vk_guard) = obj.bridge.vk_exec.lock() {
+        if let Some(exec) = vk_guard.as_mut() {
+            if let Err(err) = exec
+                .0
+                .queue_signal(queue_kind, &wait_fences, fence_obj.id, value)
+            {
+                obj.bridge.recorder.record_runtime_error(
+                    false,
+                    "hle::d3d12_com",
+                    &format!("ID3D12CommandQueue::Signal Vulkan error: {err}"),
+                );
+            } else if !ready_events.is_empty() {
+                let _ = exec.0.fence_wait_cpu(fence_obj.id, value);
+            }
+        }
+    }
+    obj.bridge.signal_event_handles(&ready_events);
     obj.bridge.recorder.record_hle_call(
         "d3d12.dll",
         "ID3D12CommandQueue::Signal",
@@ -6252,10 +6787,32 @@ unsafe fn d3d12_queue_signal_impl(
 }
 
 unsafe fn d3d12_queue_wait_impl(
-    _this: *mut GuestComObject,
-    _p_fence: *mut GuestComObject,
-    _value: u64,
+    this: *mut GuestComObject,
+    p_fence: *mut GuestComObject,
+    value: u64,
 ) -> i32 {
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    let Some(fence_obj) = valid_obj(p_fence) else {
+        return E_INVALIDARG;
+    };
+    {
+        let mut st = obj
+            .bridge
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.pending_queue_waits
+            .entry(obj.id)
+            .or_default()
+            .push((fence_obj.id, value));
+    }
+    obj.bridge.recorder.record_hle_call(
+        "d3d12.dll",
+        "ID3D12CommandQueue::Wait",
+        HleCallDisposition::Handled,
+    );
     S_OK
 }
 
@@ -6508,7 +7065,20 @@ unsafe fn d3d12_cl_resource_barrier_impl(
                 );
             }
         } else if b.kind == 1 {
-            record_cmd_op(this, RecordedD3d12Op::AliasingBarrier);
+            let before_id = valid_obj(b.transition.p_resource).map_or(0, |r| r.id);
+            let after_ptr = ptr::read_unaligned(
+                ptr::addr_of!(b.transition)
+                    .cast::<*mut GuestComObject>()
+                    .add(1),
+            );
+            let after_id = valid_obj(after_ptr).map_or(0, |r| r.id);
+            record_cmd_op(
+                this,
+                RecordedD3d12Op::AliasingBarrier {
+                    before_id,
+                    after_id,
+                },
+            );
         }
     }
 }
@@ -7088,6 +7658,11 @@ unsafe fn d3d12_res_map_impl(
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
+    if let Ok(mut vk_guard) = obj.bridge.vk_exec.lock() {
+        if let Some(exec) = vk_guard.as_mut() {
+            let _ = exec.0.wait_all_pending_submissions();
+        }
+    }
     let mut st = obj
         .bridge
         .state
@@ -7174,17 +7749,23 @@ com_fn!(d3d12_res_get_gpu_va(this: *mut GuestComObject) -> u64 => d3d12_res_get_
 // ---- ID3D12Fence ----
 
 unsafe fn d3d12_fence_get_completed_value_impl(this: *mut GuestComObject) -> u64 {
-    valid_obj(this)
-        .and_then(|o| {
-            o.bridge
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .fences
-                .get(&o.id)
-                .map(|f| f.completed_value)
-        })
-        .unwrap_or(0)
+    let Some(obj) = valid_obj(this) else {
+        return 0;
+    };
+    if let Ok(vk_guard) = obj.bridge.vk_exec.lock() {
+        if let Some(exec) = vk_guard.as_ref() {
+            if let Ok(val) = exec.0.fence_completed_value(obj.id) {
+                return val;
+            }
+        }
+    }
+    obj.bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .fences
+        .get(&obj.id)
+        .map_or(0, |f| f.completed_value)
 }
 
 unsafe fn d3d12_fence_set_event_on_completion_impl(
@@ -7195,30 +7776,32 @@ unsafe fn d3d12_fence_set_event_on_completion_impl(
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    let completed = d3d12_fence_get_completed_value_impl(this);
-    if completed >= value && !h_event.is_null() {
-        let mut handled_synthetic = false;
-        let thr_opt = obj
+    let (queued, cpu_completed) = {
+        let mut st = obj
             .bridge
-            .threading
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(thr) = thr_opt {
-            if thr.set_event(h_event as usize as u64, &obj.bridge.recorder) {
-                handled_synthetic = true;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(f) = st.fences.get_mut(&obj.id) else {
+            return E_INVALIDARG;
+        };
+        if f.queued_value < value && !h_event.is_null() {
+            f.pending_events.push((value, h_event as usize as u64));
+        }
+        (f.queued_value, f.completed_value)
+    };
+    let mut reached = cpu_completed >= value;
+    if queued >= value {
+        if let Ok(mut vk_guard) = obj.bridge.vk_exec.lock() {
+            if let Some(exec) = vk_guard.as_mut() {
+                if exec.0.fence_wait_cpu(obj.id, value).is_ok() {
+                    reached = true;
+                }
             }
         }
-        #[cfg(windows)]
-        if !handled_synthetic {
-            #[link(name = "kernel32")]
-            unsafe extern "system" {
-                fn SetEvent(h_event: *mut c_void) -> i32;
-            }
-            let _ = SetEvent(h_event);
-        }
-        #[cfg(not(windows))]
-        let _ = handled_synthetic;
+    }
+    if reached && !h_event.is_null() {
+        obj.bridge.signal_event_handles(&[h_event as usize as u64]);
     }
     obj.bridge.recorder.record_hle_call(
         "d3d12.dll",
@@ -7232,17 +7815,35 @@ unsafe fn d3d12_fence_signal_impl(this: *mut GuestComObject, value: u64) -> i32 
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    let mut st = obj
-        .bridge
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(f) = st.fences.get_mut(&obj.id) {
+    let ready_events = {
+        let mut st = obj
+            .bridge
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(f) = st.fences.get_mut(&obj.id) else {
+            return E_INVALIDARG;
+        };
+        f.queued_value = f.queued_value.max(value);
         f.completed_value = f.completed_value.max(value);
-        S_OK
-    } else {
-        E_INVALIDARG
+        let mut evs = Vec::new();
+        f.pending_events.retain(|&(thr, ev)| {
+            if value >= thr {
+                evs.push(ev);
+                false
+            } else {
+                true
+            }
+        });
+        evs
+    };
+    if let Ok(mut vk_guard) = obj.bridge.vk_exec.lock() {
+        if let Some(exec) = vk_guard.as_mut() {
+            let _ = exec.0.fence_signal_cpu(obj.id, value);
+        }
     }
+    obj.bridge.signal_event_handles(&ready_events);
+    S_OK
 }
 
 com_fn!(d3d12_fence_get_completed(this: *mut GuestComObject) -> u64 => d3d12_fence_get_completed_value_impl);
@@ -8698,5 +9299,216 @@ mod tests {
         assert_eq!(st.dxbc_cache_hits, 2);
 
         let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn com_dxil_pso_placed_heap_cross_queue_fences_and_swapchain_resize_zero_leak() {
+        use al_shader::{build_m8_dxil_pixel_dxbc, build_m8_dxil_vertex_dxbc};
+        let rec = FlightRecorder::new(ProvenanceMetadata::new(
+            "hle-entry40-com-test",
+            "AnotherLayer",
+            "test",
+            HostCpuFeatures::default(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+        let sim = SimulatedRhiDevice::vulkan_baseline(
+            "AnotherLayer Simulated Adapter",
+            8 * 1024 * 1024 * 1024,
+        );
+        let vk_dev = VulkanDevice::new_best_hardware_wsi(None).ok();
+        let bridge = D3D12ComBridge::new(
+            sim.capabilities().clone(),
+            sim.query_memory_budget().unwrap(),
+            vk_dev,
+            None,
+            rec,
+        )
+        .expect("bridge");
+        bridge.configure_managed_swapchain_target("HLE Entry40 Swapchain Test", true);
+
+        let vs_dxbc = build_m8_dxil_vertex_dxbc();
+        let ps_dxbc = build_m8_dxil_pixel_dxbc();
+
+        unsafe {
+            let dev = bridge.create_d3d12_device();
+            let f_create_q: AbiFnCreateQueue = vslot(dev, 8);
+            let f_create_alloc: AbiFnCreateAlloc = vslot(dev, 9);
+            let f_create_pso: AbiFnCreateGfxPso = vslot(dev, 10);
+            let f_create_cl: AbiFnCreateCmdList = vslot(dev, 12);
+            let f_create_rtv_heap: AbiFnCreateDescHeap = vslot(dev, 14);
+            let f_cpu_start: AbiFnHeapCpuStart = vslot(dev, 18);
+            let f_create_rtv: AbiFnCreateRtv = vslot(dev, 20);
+            let f_create_fence: AbiFnCreateFence = vslot(dev, 36);
+            let f_rel: AbiFnAddRef = vslot(dev, 2);
+
+            let q_direct = {
+                let mut q = ptr::null_mut();
+                assert_eq!(
+                    f_create_q(
+                        dev,
+                        &D3d12CommandQueueDesc {
+                            kind: 0,
+                            priority: 0,
+                            flags: 0,
+                            node_mask: 0,
+                        },
+                        ptr::null(),
+                        &mut q,
+                    ),
+                    S_OK
+                );
+                q
+            };
+            let q_copy = {
+                let mut q = ptr::null_mut();
+                assert_eq!(
+                    f_create_q(
+                        dev,
+                        &D3d12CommandQueueDesc {
+                            kind: 3,
+                            priority: 0,
+                            flags: 0,
+                            node_mask: 0,
+                        },
+                        ptr::null(),
+                        &mut q,
+                    ),
+                    S_OK
+                );
+                q
+            };
+            let fence = {
+                let mut f = ptr::null_mut();
+                assert_eq!(f_create_fence(dev, 0, 0, ptr::null(), &mut f), S_OK);
+                f
+            };
+            let rtv_heap = {
+                let mut h = ptr::null_mut();
+                assert_eq!(
+                    f_create_rtv_heap(
+                        dev,
+                        &D3d12DescriptorHeapDesc {
+                            kind: 2,
+                            num_descriptors: 4,
+                            flags: 0,
+                            node_mask: 0,
+                        },
+                        ptr::null(),
+                        &mut h,
+                    ),
+                    S_OK
+                );
+                h
+            };
+
+            let mut pso_desc: D3d12GraphicsPipelineStateDesc = std::mem::zeroed();
+            pso_desc.vs = D3d12ShaderBytecode {
+                p_shader_bytecode: vs_dxbc.as_ptr() as usize as u64,
+                bytecode_length: vs_dxbc.len() as u64,
+            };
+            pso_desc.ps = D3d12ShaderBytecode {
+                p_shader_bytecode: ps_dxbc.as_ptr() as usize as u64,
+                bytecode_length: ps_dxbc.len() as u64,
+            };
+            pso_desc.num_render_targets = 1;
+            pso_desc.rtv_formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+            pso_desc.sample_desc = DxgiSampleDesc {
+                count: 1,
+                quality: 0,
+            };
+            let mut pso_dxil: *mut GuestComObject = ptr::null_mut();
+            assert_eq!(
+                f_create_pso(dev, &pso_desc, ptr::null(), &mut pso_dxil),
+                S_OK
+            );
+            assert!(!pso_dxil.is_null());
+
+            let factory = bridge.create_dxgi_factory4();
+            let sc_desc = DxgiSwapChainDesc1 {
+                width: 320,
+                height: 180,
+                format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                buffer_count: 3,
+                ..std::mem::zeroed()
+            };
+            let mut sc: *mut GuestComObject = ptr::null_mut();
+            let f_create_sc_hwnd: AbiFnCreateScHwnd = vslot(factory, 15);
+            assert_eq!(
+                f_create_sc_hwnd(
+                    factory,
+                    q_direct,
+                    0x10001,
+                    &sc_desc,
+                    ptr::null(),
+                    ptr::null_mut(),
+                    &mut sc,
+                ),
+                S_OK
+            );
+            let f_get_bb: AbiFnGetBbIdx = vslot(sc, 36);
+            assert_eq!(f_get_bb(sc), 0);
+
+            let f_get_buf: AbiFnGetBuffer = vslot(sc, 9);
+            let mut bb0 = ptr::null_mut();
+            assert_eq!(f_get_buf(sc, 0, ptr::null(), &mut bb0), S_OK);
+
+            let mut rtv_h = D3d12CpuDescriptorHandle { ptr: 0 };
+            f_cpu_start(rtv_heap, &mut rtv_h);
+            f_create_rtv(dev, bb0, ptr::null(), rtv_h);
+
+            let mut alloc = ptr::null_mut();
+            assert_eq!(f_create_alloc(dev, 0, ptr::null(), &mut alloc), S_OK);
+            let mut cl = ptr::null_mut();
+            assert_eq!(
+                f_create_cl(dev, 0, 0, alloc, ptr::null_mut(), ptr::null(), &mut cl),
+                S_OK
+            );
+
+            let f_clear_rtv: AbiFnClearRtv = vslot(cl, 48);
+            let f_close: AbiFnClose = vslot(cl, 9);
+            f_clear_rtv(cl, rtv_h, &[0.15, 0.45, 0.85, 1.0], 0, ptr::null());
+            assert_eq!(f_close(cl), S_OK);
+
+            let f_exec: AbiFnQueueExec = vslot(q_direct, 10);
+            let f_q_sig: AbiFnQueueSignal = vslot(q_direct, 14);
+            let f_q_wait: AbiFnQueueSignal = vslot(q_copy, 15);
+            let lists = [cl];
+            f_exec(q_direct, 1, lists.as_ptr());
+            assert_eq!(f_q_sig(q_direct, fence, 1), S_OK);
+            assert_eq!(f_q_wait(q_copy, fence, 1), S_OK);
+            assert_eq!(f_q_sig(q_copy, fence, 2), S_OK);
+
+            let f_get_val: AbiFnFenceCompleted = vslot(fence, 8);
+            let f_set_ev: AbiFnFenceEvent = vslot(fence, 9);
+            assert_eq!(f_set_ev(fence, 2, ptr::null_mut()), S_OK);
+            assert!(f_get_val(fence) >= 2);
+
+            bridge.set_capture_next_present(true);
+            let f_present: AbiFnPresent = vslot(sc, 8);
+            assert_eq!(f_present(sc, 0, 0), S_OK);
+            assert_eq!(f_get_bb(sc), 1);
+
+            let f_resize: AbiFnResizeBuffers = vslot(sc, 13);
+            assert_eq!(f_resize(sc, 3, 0, 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0), S_OK);
+            assert_eq!(f_present(sc, 0, 0), S_OK);
+            assert_eq!(
+                f_resize(sc, 3, 240, 135, DXGI_FORMAT_R8G8B8A8_UNORM, 0),
+                S_OK
+            );
+            bridge.set_capture_next_present(true);
+            assert_eq!(f_present(sc, 0, 0), S_OK);
+            if let Some((rgba, cw, ch)) = bridge.take_last_present_rgba8() {
+                assert_eq!((cw, ch), (240, 135));
+                assert!(!rgba.is_empty());
+            }
+
+            for obj in [
+                cl, alloc, bb0, sc, factory, pso_dxil, rtv_heap, fence, q_copy, q_direct, dev,
+            ] {
+                f_rel(obj);
+            }
+        }
+        assert_eq!(bridge.leaked_com_object_count(), 0);
     }
 }

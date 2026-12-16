@@ -1438,6 +1438,24 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
         );
     }
 
+    if let Some(val) = load_json(
+        root,
+        "progress/traces/m8-dxgi-vk-window-hardware.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_live_hardware_trace(
+            &val,
+            "progress/traces/m8-dxgi-vk-window-hardware.json",
+            &mut violations,
+        );
+        validate_m8_dxgi_vk_window_trace(
+            &val,
+            "progress/traces/m8-dxgi-vk-window-hardware.json",
+            &mut violations,
+        );
+    }
+
     if violations.is_empty() {
         Ok(checked)
     } else {
@@ -3445,6 +3463,61 @@ fn validate_m8_external_pe64_exec_trace(
                 path: path.to_owned(),
                 rule: "devlog-schema",
                 detail: format!("M8 External PE64 Exec requires `{key} >= {min_val}`"),
+            });
+        }
+    }
+}
+
+fn validate_m8_dxgi_vk_window_trace(val: &JsonVal, path: &str, violations: &mut Vec<Violation>) {
+    let Some(obj) = val.as_obj() else {
+        return;
+    };
+    let Some(win) = obj.get("m8_dxgi_vk_window").and_then(JsonVal::as_obj) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M8 DXGI Window trace missing `m8_dxgi_vk_window` object".to_owned(),
+        });
+        return;
+    };
+    if !matches!(win.get("live_gpu"), Some(JsonVal::Bool)) {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M8 DXGI Window requires `live_gpu` boolean".to_owned(),
+        });
+    }
+    for key in [
+        "validation_errors",
+        "runtime_errors",
+        "live_com_objects",
+        "placed_heap_fallback_count",
+    ] {
+        if !matches!(win.get(key), Some(JsonVal::Num(n)) if *n == 0.0) {
+            violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M8 DXGI Window requires `{key} == 0`"),
+            });
+        }
+    }
+    for (key, min_val) in [
+        ("frames_presented", 64.0),
+        ("resize_events", 3.0),
+        ("zero_extent_resize_survivals", 1.0),
+        ("swapchain_recreate_count", 2.0),
+        ("dxil_shaders_lowered", 4.0),
+        ("dxil_cache_hits", 2.0),
+        ("placed_heap_bound_count", 1.0),
+        ("cross_queue_fence_signals", 69.0),
+        ("cross_queue_fence_completed", 69.0),
+        ("capture_foreground_pixels", 10_000.0),
+    ] {
+        if !matches!(win.get(key), Some(JsonVal::Num(n)) if *n >= min_val) {
+            violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M8 DXGI Window requires `{key} >= {min_val}`"),
             });
         }
     }

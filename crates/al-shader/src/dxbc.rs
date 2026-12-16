@@ -1229,7 +1229,7 @@ pub fn parse_sm5_program(payload: &[u8]) -> Result<Sm5Program, AlError> {
     })
 }
 
-/// Lowers a parsed [`DxbcContainer`] (with `SHEX`/`SHDR`) into `al-shader` SSA IR and emits
+/// Lowers a parsed [`DxbcContainer`] (with `SHEX`/`SHDR` SM5 or `DXIL` SM6 bitcode) into
 /// a validated SPIR-V 1.5 binary for `wave_target`.
 pub fn lower_dxbc_to_spirv(
     container: &DxbcContainer,
@@ -1237,24 +1237,47 @@ pub fn lower_dxbc_to_spirv(
     wave_target: WaveTarget,
     recorder: Option<&FlightRecorder>,
 ) -> Result<CompiledDxbcShader, AlError> {
-    let lowered =
-        crate::sm5_spirv::lower_sm5_dxbc_to_spirv(container, name, wave_target, recorder)?;
-    Ok(CompiledDxbcShader {
-        name: name.to_owned(),
-        stage: lowered.stage,
-        wave_target,
-        decoded_instruction_count: container
-            .sm5_program
-            .as_ref()
-            .map_or(0, |p| p.instructions.len()),
-        lowered_ir_ops: lowered.lowered_ops,
-        has_dxil: container.dxil_info.is_some(),
-        bindings: lowered.bindings,
-        workgroup_size: lowered.workgroup_size,
-        input_signature: container.input_signature.clone(),
-        output_signature: container.output_signature.clone(),
-        spirv: lowered.spirv,
-    })
+    if container.sm5_program.is_some() {
+        let lowered =
+            crate::sm5_spirv::lower_sm5_dxbc_to_spirv(container, name, wave_target, recorder)?;
+        return Ok(CompiledDxbcShader {
+            name: name.to_owned(),
+            stage: lowered.stage,
+            wave_target,
+            decoded_instruction_count: container
+                .sm5_program
+                .as_ref()
+                .map_or(0, |p| p.instructions.len()),
+            lowered_ir_ops: lowered.lowered_ops,
+            has_dxil: container.dxil_info.is_some(),
+            bindings: lowered.bindings,
+            workgroup_size: lowered.workgroup_size,
+            input_signature: container.input_signature.clone(),
+            output_signature: container.output_signature.clone(),
+            spirv: lowered.spirv,
+        });
+    }
+    if container.dxil_info.is_some() {
+        let lowered =
+            crate::dxil::lower_dxil_container_to_spirv(container, name, wave_target, recorder)?;
+        return Ok(CompiledDxbcShader {
+            name: name.to_owned(),
+            stage: lowered.stage,
+            wave_target,
+            decoded_instruction_count: lowered.decoded_instructions,
+            lowered_ir_ops: lowered.lowered_ops,
+            has_dxil: true,
+            bindings: lowered.bindings,
+            workgroup_size: lowered.workgroup_size,
+            input_signature: container.input_signature.clone(),
+            output_signature: container.output_signature.clone(),
+            spirv: lowered.spirv,
+        });
+    }
+    Err(AlError::parse(
+        "shader::dxbc",
+        "DXBC container missing SHEX/SHDR and DXIL chunks",
+    ))
 }
 
 /// Parses raw DXBC container bytes, lowers to SPIR-V 1.5, and caches/reloads the
@@ -1268,28 +1291,41 @@ pub fn compile_dxbc_to_spirv(
     recorder: Option<&FlightRecorder>,
 ) -> Result<(CompiledDxbcShader, Option<CachedShaderArtifact>), AlError> {
     let container = parse_dxbc_container(dxbc_bytes)?;
-    let decoded_instruction_count = container
+    let is_sm5 = container.sm5_program.is_some();
+    let has_dxil = container.dxil_info.is_some();
+    let mut decoded_instruction_count = container
         .sm5_program
         .as_ref()
         .map_or(0, |p| p.instructions.len());
-    let has_dxil = container.dxil_info.is_some();
-    let stage = container
-        .sm5_program
-        .as_ref()
-        .map(|p| p.stage.to_shader_stage())
-        .transpose()
-        .map_err(|msg| {
-            AlError::new(
-                al_core::ErrorKind::Unsupported,
-                "shader::dxbc",
-                format!("unsupported DXBC stage `{msg}`"),
-            )
-        })?
-        .ok_or_else(|| AlError::parse("shader::dxbc", "DXBC container missing SHEX/SHDR chunk"))?;
+    let (stage, source_tag) = if is_sm5 {
+        let st = container
+            .sm5_program
+            .as_ref()
+            .unwrap()
+            .stage
+            .to_shader_stage()
+            .map_err(|msg| {
+                AlError::new(
+                    al_core::ErrorKind::Unsupported,
+                    "shader::dxbc",
+                    format!("unsupported DXBC stage `{msg}`"),
+                )
+            })?;
+        (st, "DXBC-SM5-V2")
+    } else if has_dxil {
+        let (dxil_stage, _wg, _bindings) =
+            crate::dxil::extract_dxil_spirv_bindings_and_wg(&container)?;
+        (dxil_stage, "DXBC-DXIL-V1")
+    } else {
+        return Err(AlError::parse(
+            "shader::dxbc",
+            "DXBC container missing SHEX/SHDR and DXIL chunks",
+        ));
+    };
 
     if let Some(cache_ref) = cache {
         let key_in = ShaderCacheBytesKeyInput {
-            source_tag: "DXBC-SM5-V2",
+            source_tag,
             source_bytes: dxbc_bytes,
             wave_target,
             compiler_version: DEFAULT_COMPILER_VERSION,
@@ -1308,8 +1344,18 @@ pub fn compile_dxbc_to_spirv(
             ))
         })?;
         let validation = validate_spirv(&artifact.spirv_words)?;
-        let bindings = extract_dxbc_spirv_bindings(&container);
-        let workgroup_size = extract_dxbc_workgroup_size(&container);
+        if !is_sm5 {
+            decoded_instruction_count = artifact.rdna2_instruction_count;
+        }
+        let (bindings, workgroup_size) = if is_sm5 {
+            (
+                extract_dxbc_spirv_bindings(&container),
+                extract_dxbc_workgroup_size(&container),
+            )
+        } else {
+            let (_st, wg, b) = crate::dxil::extract_dxil_spirv_bindings_and_wg(&container)?;
+            (b, wg)
+        };
         let compiled = CompiledDxbcShader {
             name: shader_name.to_owned(),
             stage,

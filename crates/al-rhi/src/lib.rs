@@ -79,8 +79,9 @@ pub use d3d12::{
 };
 pub use d3d12_vk_exec::{
     D3d12ExecBatchResult, D3d12ExecBoundSlot, D3d12ExecCommand, D3d12ExecComputePsoSpec,
-    D3d12ExecGraphicsPsoSpec, D3d12ExecInputElement, D3d12ExecResolvedBinding,
-    D3d12ExecResourceKind, D3d12ExecResourceSpec, D3d12ExecShaderBindingSpec, D3d12VkExecutor,
+    D3d12ExecGraphicsPsoSpec, D3d12ExecHeapSpec, D3d12ExecInputElement, D3d12ExecQueueKind,
+    D3d12ExecResolvedBinding, D3d12ExecResourceKind, D3d12ExecResourceSpec,
+    D3d12ExecShaderBindingSpec, D3d12VkExecutor, SwapchainEventTuple,
 };
 pub use deferred_mrt::{
     build_m6_deferred_scene_frame, build_m6_mipmapped_albedo_rgba8, deferred_lighting_ubo_vec4s,
@@ -273,8 +274,11 @@ pub use wsi::{
     WsiResizeAction, WsiResizeSmokeReport, WsiSessionHint, WsiSurfaceController,
 };
 pub use wsi_presenter::{
-    build_swapchain_demo_frag_spv, build_swapchain_demo_vert_spv, run_swapchain_demo,
-    SwapchainDemoConfig, SwapchainDemoReport, SWAPCHAIN_FRAMES_IN_FLIGHT,
+    build_swapchain_demo_frag_spv, build_swapchain_demo_vert_spv,
+    query_external_hwnd_client_extent, run_swapchain_demo, CapturedSwapchainRgba8,
+    LiveSwapchainConfig, LiveSwapchainMetrics, LiveSwapchainSourceImage, LiveVkSwapchain,
+    SwapchainDemoConfig, SwapchainDemoReport, SwapchainPresentOutcome, SwapchainSurfaceTarget,
+    SWAPCHAIN_FRAMES_IN_FLIGHT,
 };
 
 use al_core::{AlError, ErrorKind};

@@ -7,6 +7,7 @@
 
 pub mod binder;
 pub mod d3d12_com_boot;
+pub mod dxgi_window_boot;
 pub mod e2e_pipeline;
 pub mod external_exec;
 pub mod frame_pacer;
@@ -26,6 +27,9 @@ pub use binder::{
 };
 pub use d3d12_com_boot::{
     build_d3d12_com_guest_pe64, run_d3d12_com_pipeline, D3d12ComReport, D3d12ComRunOutput,
+};
+pub use dxgi_window_boot::{
+    run_dxgi_window_self_test, DxgiWindowSelfTestOutput, DxgiWindowSelfTestReport,
 };
 pub use external_exec::{
     execute_external_pe64_bytes, execute_external_pe64_file, inspect_external_pe64_bytes,

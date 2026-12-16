@@ -6,40 +6,46 @@
 //! pipeline caching, indirect indexed draws, and timestamp query readback.
 
 use crate::vulkan::{
-    device_proc, VkBuffer, VkBufferImageCopy, VkClearColorValue, VkClearValue, VkCommandBuffer,
-    VkDevice, VkDeviceMemory, VkDeviceSize, VkFlags, VkGraphicsPipelineCreateInfo, VkImage,
+    device_proc, VkBuffer, VkBufferCreateInfo, VkBufferImageCopy, VkClearColorValue, VkClearValue,
+    VkCommandBuffer, VkCommandPool, VkCommandPoolCreateInfo, VkDevice, VkDeviceMemory,
+    VkDeviceSize, VkFlags, VkGraphicsPipelineCreateInfo, VkImage, VkImageCreateInfo,
     VkImageMemoryBarrier, VkImageSubresourceLayers, VkImageSubresourceRange, VkImageView,
-    VkImageViewCreateInfo, VkPipeline, VkPipelineColorBlendAttachmentState,
-    VkPipelineColorBlendStateCreateInfo, VkPipelineDepthStencilStateCreateInfo,
-    VkPipelineDynamicStateCreateInfo, VkPipelineInputAssemblyStateCreateInfo, VkPipelineLayout,
-    VkPipelineLayoutCreateInfo, VkPipelineMultisampleStateCreateInfo,
-    VkPipelineRasterizationStateCreateInfo, VkPipelineRenderingCreateInfo,
-    VkPipelineShaderStageCreateInfo, VkPipelineVertexInputStateCreateInfo,
-    VkPipelineViewportStateCreateInfo, VkRect2D, VkRenderingAttachmentInfo, VkRenderingInfo,
-    VkResult, VkShaderModule, VkShaderModuleCreateInfo, VkStencilOpState,
-    VkVertexInputAttributeDescription, VkVertexInputBindingDescription, VkViewport, VulkanDevice,
+    VkImageViewCreateInfo, VkMemoryAllocateInfo, VkMemoryRequirements, VkPipeline,
+    VkPipelineColorBlendAttachmentState, VkPipelineColorBlendStateCreateInfo,
+    VkPipelineDepthStencilStateCreateInfo, VkPipelineDynamicStateCreateInfo,
+    VkPipelineInputAssemblyStateCreateInfo, VkPipelineLayout, VkPipelineLayoutCreateInfo,
+    VkPipelineMultisampleStateCreateInfo, VkPipelineRasterizationStateCreateInfo,
+    VkPipelineRenderingCreateInfo, VkPipelineShaderStageCreateInfo,
+    VkPipelineVertexInputStateCreateInfo, VkPipelineViewportStateCreateInfo, VkRect2D,
+    VkRenderingAttachmentInfo, VkRenderingInfo, VkResult, VkSemaphore, VkShaderModule,
+    VkShaderModuleCreateInfo, VkStencilOpState, VkVertexInputAttributeDescription,
+    VkVertexInputBindingDescription, VkViewport, VulkanDevice,
     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT,
     VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
     VK_ACCESS_TRANSFER_WRITE_BIT, VK_ATTACHMENT_STORE_OP_STORE, VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-    VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_DYNAMIC_STATE_SCISSOR,
+    VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+    VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, VK_DYNAMIC_STATE_SCISSOR,
     VK_DYNAMIC_STATE_VIEWPORT, VK_FORMAT_D32_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
     VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R8G8B8A8_UNORM,
     VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
     VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_UNDEFINED,
-    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
-    VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-    VK_IMAGE_VIEW_TYPE_2D, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_NULL_HANDLE,
-    VK_PIPELINE_BIND_POINT_GRAPHICS, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
-    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-    VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_QUEUE_FAMILY_IGNORED, VK_SAMPLE_COUNT_1_BIT,
-    VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_VERTEX_BIT,
-    VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO_VAL, VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-    VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_TILING_OPTIMAL,
+    VK_IMAGE_TYPE_2D, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_USAGE_SAMPLED_BIT,
+    VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_VIEW_TYPE_2D,
+    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_NULL_HANDLE, VK_PIPELINE_BIND_POINT_GRAPHICS,
+    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+    VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+    VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_QUEUE_FAMILY_IGNORED,
+    VK_SAMPLE_COUNT_1_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_VERTEX_BIT,
+    VK_SHARING_MODE_CONCURRENT, VK_SHARING_MODE_EXCLUSIVE, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+    VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+    VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO_VAL, VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+    VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+    VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
     VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO_VAL,
     VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO_VAL,
     VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO_VAL,
@@ -54,6 +60,10 @@ use crate::vulkan::{
     VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_VAL, VK_STRUCTURE_TYPE_RENDERING_INFO_VAL,
     VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO_VAL, VK_SUCCESS, VK_VERTEX_INPUT_RATE_VERTEX,
     VK_WHOLE_SIZE,
+};
+use crate::wsi_presenter::{
+    CapturedSwapchainRgba8, LiveSwapchainConfig, LiveSwapchainMetrics, LiveSwapchainSourceImage,
+    LiveVkSwapchain, SwapchainPresentOutcome,
 };
 use al_core::{AlError, ErrorKind, FlightRecorder, SubsystemDomain, TelemetryValue};
 use std::collections::{BTreeMap, BTreeSet};
@@ -362,11 +372,33 @@ pub enum D3d12ExecResourceKind {
     },
 }
 
+/// `(should_close, resized_to, minimized)` tuple returned by swapchain event polling.
+pub type SwapchainEventTuple = (bool, Option<(u32, u32)>, bool);
+
+/// Execution queue family selection matching D3D12 `D3D12_COMMAND_LIST_TYPE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum D3d12ExecQueueKind {
+    #[default]
+    Direct = 0,
+    Compute = 2,
+    Copy = 3,
+}
+
+/// D3D12 placed-resource heap specification (`ID3D12Device::CreateHeap`).
+#[derive(Debug, Clone, Copy)]
+pub struct D3d12ExecHeapSpec {
+    pub id: u64,
+    pub size_bytes: u64,
+    pub host_visible: bool,
+}
+
 /// Resource metadata record paired with a guest D3D12 resource ID.
 #[derive(Debug, Clone)]
 pub struct D3d12ExecResourceSpec {
     pub id: u64,
     pub kind: D3d12ExecResourceKind,
+    /// Optional placed-heap backing `(heap_id, heap_offset)` from `CreatePlacedResource`.
+    pub placed_heap: Option<(u64, u64)>,
 }
 
 /// Set 0 SPIR-V binding declaration extracted from compiled DXBC.
@@ -559,6 +591,10 @@ pub enum D3d12ExecCommand {
         y: u32,
         z: u32,
     },
+    AliasingBarrier {
+        before_id: u64,
+        after_id: u64,
+    },
 }
 
 /// Readback result returned after GPU batch completion.
@@ -574,6 +610,8 @@ pub struct D3d12ExecBatchResult {
 struct GpuBufferRes {
     buffer: VkBuffer,
     memory: VkDeviceMemory,
+    memory_offset: u64,
+    owns_memory: bool,
     size_bytes: u64,
     host_visible: bool,
 }
@@ -581,6 +619,7 @@ struct GpuBufferRes {
 struct GpuImageRes {
     image: VkImage,
     memory: VkDeviceMemory,
+    owns_memory: bool,
     vk_format: u32,
     dxgi_format: u32,
     width: u32,
@@ -589,6 +628,21 @@ struct GpuImageRes {
     is_depth: bool,
     current_layout: u32,
     views: BTreeMap<(u32, u32), VkImageView>, // (base_mip, level_count) -> VkImageView
+}
+
+struct GpuHeapRes {
+    memory: VkDeviceMemory,
+    size_bytes: u64,
+    memory_type_index: u32,
+    host_visible: bool,
+}
+
+struct PendingTimelineSubmit {
+    pool: VkCommandPool,
+    cmd: VkCommandBuffer,
+    desc_pool: VkDescriptorPool,
+    inline_ubos: Vec<GpuBufferRes>,
+    completion_val: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -636,6 +690,16 @@ struct CachedGraphicsPsoData {
 pub struct D3d12VkExecutor {
     vk_dev: VulkanDevice,
     fns: D3d12VkFns,
+    queue_family_indices: Vec<u32>,
+    transfer_command_pool: VkCommandPool,
+    exec_tracker_sem: VkSemaphore,
+    exec_tracker_seq: u64,
+    pending_submits: Vec<PendingTimelineSubmit>,
+    heaps: BTreeMap<u64, GpuHeapRes>,
+    fences: BTreeMap<u64, VkSemaphore>,
+    swapchains: BTreeMap<u64, LiveVkSwapchain>,
+    placed_bound_count: u64,
+    placed_fallback_count: u64,
     buffers: BTreeMap<u64, GpuBufferRes>,
     images: BTreeMap<u64, GpuImageRes>,
     samplers: BTreeMap<SamplerKey, VkSampler>,
@@ -663,9 +727,54 @@ impl D3d12VkExecutor {
     /// Initializes the Vulkan executor using an existing live [`VulkanDevice`].
     pub fn new(vk_dev: VulkanDevice) -> Result<Self, AlError> {
         let fns = unsafe { D3d12VkFns::load(&vk_dev)? };
+        let mut queue_family_indices = vec![vk_dev.graphics_queue_family()];
+        let cqf = vk_dev.async_compute_queue_family();
+        if !queue_family_indices.contains(&cqf) {
+            queue_family_indices.push(cqf);
+        }
+        let tqf = vk_dev.transfer_queue_family();
+        let transfer_command_pool = if !queue_family_indices.contains(&tqf) {
+            queue_family_indices.push(tqf);
+            let cp_info = VkCommandPoolCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                p_next: ptr::null(),
+                flags: VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+                queue_family_index: tqf,
+            };
+            let mut pool: VkCommandPool = 0;
+            let res = unsafe {
+                (vk_dev.device_fns().create_command_pool)(
+                    vk_dev.vk_device(),
+                    &cp_info,
+                    ptr::null(),
+                    &mut pool,
+                )
+            };
+            if res != VK_SUCCESS {
+                return Err(AlError::new(
+                    ErrorKind::BackendFailure,
+                    "rhi::d3d12_vk_exec",
+                    format!("vkCreateCommandPool(transfer) failed: {res}"),
+                ));
+            }
+            pool
+        } else {
+            0
+        };
+        let exec_tracker_sem = vk_dev.create_timeline_semaphore(0)?;
         let mut exec = Self {
             vk_dev,
             fns,
+            queue_family_indices,
+            transfer_command_pool,
+            exec_tracker_sem,
+            exec_tracker_seq: 0,
+            pending_submits: Vec::new(),
+            heaps: BTreeMap::new(),
+            fences: BTreeMap::new(),
+            swapchains: BTreeMap::new(),
+            placed_bound_count: 0,
+            placed_fallback_count: 0,
             buffers: BTreeMap::new(),
             images: BTreeMap::new(),
             samplers: BTreeMap::new(),
@@ -685,6 +794,11 @@ impl D3d12VkExecutor {
         &self.vk_dev
     }
 
+    #[must_use]
+    pub fn placed_stats(&self) -> (u64, u64) {
+        (self.placed_bound_count, self.placed_fallback_count)
+    }
+
     fn init_fallbacks(&mut self) -> Result<(), AlError> {
         let usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT
             | VK_BUFFER_USAGE_TRANSFER_DST_BIT
@@ -700,6 +814,8 @@ impl D3d12VkExecutor {
         self.dummy_buf = Some(GpuBufferRes {
             buffer: buf,
             memory: mem,
+            memory_offset: 0,
+            owns_memory: true,
             size_bytes: 256,
             host_visible: true,
         });
@@ -715,6 +831,7 @@ impl D3d12VkExecutor {
         let mut img_res = GpuImageRes {
             image: img,
             memory: img_mem,
+            owns_memory: true,
             vk_format: VK_FORMAT_R8G8B8A8_UNORM,
             dxgi_format: 28,
             width: 1,
@@ -750,8 +867,536 @@ impl D3d12VkExecutor {
         Ok(())
     }
 
+    fn resolve_queue(
+        &self,
+        kind: D3d12ExecQueueKind,
+    ) -> (crate::vulkan::VkQueue, VkCommandPool, VkFlags) {
+        match kind {
+            D3d12ExecQueueKind::Direct => (
+                self.vk_dev.graphics_queue(),
+                self.vk_dev.command_pool(),
+                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            ),
+            D3d12ExecQueueKind::Compute => (
+                self.vk_dev.async_compute_queue(),
+                self.vk_dev.compute_command_pool(),
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+            ),
+            D3d12ExecQueueKind::Copy => {
+                let tq = self.vk_dev.async_transfer_queue();
+                let tqf = self.vk_dev.transfer_queue_family();
+                if !tq.is_null() {
+                    let pool = if tqf == self.vk_dev.graphics_queue_family() {
+                        self.vk_dev.command_pool()
+                    } else if tqf == self.vk_dev.async_compute_queue_family() {
+                        self.vk_dev.compute_command_pool()
+                    } else if self.transfer_command_pool != 0 {
+                        self.transfer_command_pool
+                    } else {
+                        self.vk_dev.command_pool()
+                    };
+                    (tq, pool, VK_PIPELINE_STAGE_TRANSFER_BIT)
+                } else {
+                    (
+                        self.vk_dev.graphics_queue(),
+                        self.vk_dev.command_pool(),
+                        VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    )
+                }
+            }
+        }
+    }
+
+    fn sharing_mode_params(&self) -> (u32, u32, *const u32) {
+        if self.queue_family_indices.len() >= 2 {
+            (
+                VK_SHARING_MODE_CONCURRENT,
+                self.queue_family_indices.len() as u32,
+                self.queue_family_indices.as_ptr(),
+            )
+        } else {
+            (VK_SHARING_MODE_EXCLUSIVE, 0, ptr::null())
+        }
+    }
+
+    fn retire_completed_submissions(&mut self) {
+        if self.pending_submits.is_empty() {
+            return;
+        }
+        let completed = self
+            .vk_dev
+            .timeline_semaphore_value(self.exec_tracker_sem)
+            .unwrap_or(0);
+        let dfns = self.vk_dev.device_fns();
+        let dev = self.vk_dev.vk_device();
+        let mut remaining = Vec::with_capacity(self.pending_submits.len());
+        for sub in self.pending_submits.drain(..) {
+            if sub.completion_val <= completed {
+                self.vk_dev.free_cmd_in_pool(sub.pool, sub.cmd);
+                if sub.desc_pool != VK_NULL_HANDLE {
+                    unsafe {
+                        (self.fns.destroy_descriptor_pool)(dev, sub.desc_pool, ptr::null());
+                    }
+                }
+                for b in sub.inline_ubos {
+                    unsafe {
+                        (dfns.destroy_buffer)(dev, b.buffer, ptr::null());
+                        if b.owns_memory {
+                            (dfns.free_memory)(dev, b.memory, ptr::null());
+                        }
+                    }
+                }
+            } else {
+                remaining.push(sub);
+            }
+        }
+        self.pending_submits = remaining;
+    }
+
+    pub fn wait_all_pending_submissions(&mut self) -> Result<(), AlError> {
+        if !self.pending_submits.is_empty() {
+            self.vk_dev
+                .wait_timeline_semaphore(self.exec_tracker_sem, self.exec_tracker_seq)?;
+            self.retire_completed_submissions();
+        }
+        Ok(())
+    }
+
+    fn alloc_raw_buffer(
+        &self,
+        size_bytes: u64,
+    ) -> Result<(VkBuffer, VkMemoryRequirements), AlError> {
+        let usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+            | VK_BUFFER_USAGE_TRANSFER_DST_BIT
+            | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT
+            | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+            | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT
+            | VK_BUFFER_USAGE_INDEX_BUFFER_BIT
+            | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+        let (sharing_mode, qf_count, qf_ptr) = self.sharing_mode_params();
+        let ci = VkBufferCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            size: size_bytes.max(256),
+            usage,
+            sharing_mode,
+            queue_family_index_count: qf_count,
+            p_queue_family_indices: qf_ptr,
+        };
+        let dfns = self.vk_dev.device_fns();
+        let dev = self.vk_dev.vk_device();
+        let mut buf: VkBuffer = VK_NULL_HANDLE;
+        let res = unsafe { (dfns.create_buffer)(dev, &ci, ptr::null(), &mut buf) };
+        if res != VK_SUCCESS {
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::d3d12_vk_exec",
+                format!("vkCreateBuffer failed: {res}"),
+            ));
+        }
+        let mut reqs = VkMemoryRequirements {
+            size: 0,
+            alignment: 1,
+            memory_type_bits: 0,
+        };
+        unsafe {
+            (dfns.get_buffer_memory_requirements)(dev, buf, &mut reqs);
+        }
+        Ok((buf, reqs))
+    }
+
+    fn alloc_raw_image(
+        &self,
+        width: u32,
+        height: u32,
+        mip_levels: u32,
+        dxgi_format: u32,
+        is_depth: bool,
+        is_rtv: bool,
+    ) -> Result<(VkImage, u32, bool, VkMemoryRequirements), AlError> {
+        let vk_format = dxgi_to_vk_image_format(dxgi_format, is_depth);
+        let effective_depth = is_depth || vk_format == VK_FORMAT_D32_SFLOAT;
+        let mut usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+            | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+            | VK_IMAGE_USAGE_SAMPLED_BIT;
+        if effective_depth {
+            usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        } else if is_rtv || matches!(vk_format, 37 | 43 | 44 | 97 | 100 | 109) {
+            usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        }
+        let (sharing_mode, qf_count, qf_ptr) = self.sharing_mode_params();
+        let ci = VkImageCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            image_type: VK_IMAGE_TYPE_2D,
+            format: vk_format,
+            extent: [width.max(1), height.max(1), 1],
+            mip_levels: mip_levels.max(1),
+            array_layers: 1,
+            samples: VK_SAMPLE_COUNT_1_BIT,
+            tiling: VK_IMAGE_TILING_OPTIMAL,
+            usage,
+            sharing_mode,
+            queue_family_index_count: qf_count,
+            p_queue_family_indices: qf_ptr,
+            initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+        };
+        let dfns = self.vk_dev.device_fns();
+        let dev = self.vk_dev.vk_device();
+        let mut img: VkImage = VK_NULL_HANDLE;
+        let res = unsafe { (dfns.create_image)(dev, &ci, ptr::null(), &mut img) };
+        if res != VK_SUCCESS {
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::d3d12_vk_exec",
+                format!("vkCreateImage failed: {res}"),
+            ));
+        }
+        let mut reqs = VkMemoryRequirements {
+            size: 0,
+            alignment: 1,
+            memory_type_bits: 0,
+        };
+        unsafe {
+            (dfns.get_image_memory_requirements)(dev, img, &mut reqs);
+        }
+        Ok((img, vk_format, effective_depth, reqs))
+    }
+
+    /// Queries real Vulkan memory requirements (`(size_bytes, alignment)`) for a resource descriptor.
+    pub fn query_resource_allocation_info(
+        &self,
+        kind: &D3d12ExecResourceKind,
+    ) -> Result<(u64, u64), AlError> {
+        let dfns = self.vk_dev.device_fns();
+        let dev = self.vk_dev.vk_device();
+        match kind {
+            D3d12ExecResourceKind::Buffer { size_bytes, .. } => {
+                let (buf, reqs) = self.alloc_raw_buffer(*size_bytes)?;
+                unsafe {
+                    (dfns.destroy_buffer)(dev, buf, ptr::null());
+                }
+                Ok((
+                    reqs.size.max((*size_bytes).max(65_536)),
+                    reqs.alignment.max(65_536),
+                ))
+            }
+            D3d12ExecResourceKind::Texture2D {
+                width,
+                height,
+                mip_levels,
+                dxgi_format,
+                is_depth,
+                is_rtv,
+            } => {
+                let (img, _, _, reqs) = self.alloc_raw_image(
+                    *width,
+                    *height,
+                    *mip_levels,
+                    *dxgi_format,
+                    *is_depth,
+                    *is_rtv,
+                )?;
+                unsafe {
+                    (dfns.destroy_image)(dev, img, ptr::null());
+                }
+                Ok((reqs.size.max(4096), reqs.alignment.max(4096)))
+            }
+        }
+    }
+
+    /// Creates a real Vulkan `VkDeviceMemory` heap backing `ID3D12Device::CreateHeap` + placed resources.
+    pub fn create_heap(&mut self, spec: D3d12ExecHeapSpec) -> Result<(), AlError> {
+        if self.heaps.contains_key(&spec.id) {
+            return Ok(());
+        }
+        let dfns = self.vk_dev.device_fns();
+        let dev = self.vk_dev.vk_device();
+        let (probe_buf, buf_reqs) = self.alloc_raw_buffer(4096)?;
+        let (probe_img, _, _, img_reqs) = self.alloc_raw_image(64, 64, 1, 28, false, true)?;
+        unsafe {
+            (dfns.destroy_buffer)(dev, probe_buf, ptr::null());
+            (dfns.destroy_image)(dev, probe_img, ptr::null());
+        }
+        let (type_mask, req_flags, pref_flags) = if spec.host_visible {
+            let f = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            (buf_reqs.memory_type_bits, f, f)
+        } else {
+            let both = buf_reqs.memory_type_bits & img_reqs.memory_type_bits;
+            let mask = if both != 0 {
+                both
+            } else {
+                img_reqs.memory_type_bits | buf_reqs.memory_type_bits
+            };
+            (
+                mask,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            )
+        };
+        let memory_type_index = self
+            .vk_dev
+            .find_memory_type(type_mask, pref_flags, req_flags)
+            .ok_or_else(|| {
+                AlError::new(
+                    ErrorKind::Unsupported,
+                    "rhi::d3d12_vk_exec",
+                    "no compatible Vulkan memory type for D3D12 heap",
+                )
+            })?;
+        let alloc_size = spec.size_bytes.max(65_536);
+        let ai = VkMemoryAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            p_next: ptr::null(),
+            allocation_size: alloc_size,
+            memory_type_index,
+        };
+        let mut memory: VkDeviceMemory = 0;
+        let res = unsafe { (dfns.allocate_memory)(dev, &ai, ptr::null(), &mut memory) };
+        if res != VK_SUCCESS {
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::d3d12_vk_exec",
+                format!("vkAllocateMemory(heap) failed: {res}"),
+            ));
+        }
+        self.heaps.insert(
+            spec.id,
+            GpuHeapRes {
+                memory,
+                size_bytes: alloc_size,
+                memory_type_index,
+                host_visible: spec.host_visible,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn destroy_heap(&mut self, heap_id: u64) {
+        let _ = self.wait_all_pending_submissions();
+        if let Some(h) = self.heaps.remove(&heap_id) {
+            unsafe {
+                (self.vk_dev.device_fns().free_memory)(
+                    self.vk_dev.vk_device(),
+                    h.memory,
+                    ptr::null(),
+                );
+            }
+        }
+    }
+
+    pub fn create_fence(&mut self, fence_id: u64, initial_value: u64) -> Result<(), AlError> {
+        if self.fences.contains_key(&fence_id) {
+            return Ok(());
+        }
+        let sem = self.vk_dev.create_timeline_semaphore(initial_value)?;
+        self.fences.insert(fence_id, sem);
+        Ok(())
+    }
+
+    pub fn destroy_fence(&mut self, fence_id: u64) {
+        let _ = self.wait_all_pending_submissions();
+        if let Some(sem) = self.fences.remove(&fence_id) {
+            self.vk_dev.destroy_semaphore_raw(sem);
+        }
+    }
+
+    pub fn fence_completed_value(&self, fence_id: u64) -> Result<u64, AlError> {
+        let sem = *self.fences.get(&fence_id).ok_or_else(|| {
+            AlError::invalid_input("rhi::d3d12_vk_exec", format!("unknown fence {fence_id}"))
+        })?;
+        self.vk_dev.timeline_semaphore_value(sem)
+    }
+
+    pub fn fence_signal_cpu(&mut self, fence_id: u64, value: u64) -> Result<(), AlError> {
+        let sem = *self.fences.get(&fence_id).ok_or_else(|| {
+            AlError::invalid_input("rhi::d3d12_vk_exec", format!("unknown fence {fence_id}"))
+        })?;
+        let cur = self.vk_dev.timeline_semaphore_value(sem)?;
+        if value > cur {
+            self.vk_dev.signal_timeline_semaphore(sem, value)?;
+        }
+        self.retire_completed_submissions();
+        Ok(())
+    }
+
+    pub fn fence_wait_cpu(&mut self, fence_id: u64, value: u64) -> Result<(), AlError> {
+        let sem = *self.fences.get(&fence_id).ok_or_else(|| {
+            AlError::invalid_input("rhi::d3d12_vk_exec", format!("unknown fence {fence_id}"))
+        })?;
+        self.vk_dev.wait_timeline_semaphore(sem, value)?;
+        self.retire_completed_submissions();
+        Ok(())
+    }
+
+    pub fn queue_signal(
+        &mut self,
+        queue: D3d12ExecQueueKind,
+        wait_fences: &[(u64, u64)],
+        signal_fence_id: u64,
+        signal_value: u64,
+    ) -> Result<(), AlError> {
+        self.retire_completed_submissions();
+        let (vk_queue, pool, wait_stage) = self.resolve_queue(queue);
+        let sig_sem = *self.fences.get(&signal_fence_id).ok_or_else(|| {
+            AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                format!("unknown signal fence {signal_fence_id}"),
+            )
+        })?;
+        let mut wait_pairs = Vec::with_capacity(wait_fences.len());
+        for &(fid, val) in wait_fences {
+            let sem = *self.fences.get(&fid).ok_or_else(|| {
+                AlError::invalid_input("rhi::d3d12_vk_exec", format!("unknown wait fence {fid}"))
+            })?;
+            wait_pairs.push((sem, val, wait_stage));
+        }
+
+        let cmd = self.vk_dev.alloc_and_begin_cmd_in_pool(pool)?;
+        let res = unsafe { (self.vk_dev.device_fns().end_command_buffer)(cmd) };
+        if res != VK_SUCCESS {
+            self.vk_dev.free_cmd_in_pool(pool, cmd);
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::d3d12_vk_exec",
+                format!("vkEndCommandBuffer(queue_signal) failed: {res}"),
+            ));
+        }
+
+        self.exec_tracker_seq += 1;
+        let tracker_val = self.exec_tracker_seq;
+        let mut signal_pairs = vec![(self.exec_tracker_sem, tracker_val)];
+        let cur_fence = self.vk_dev.timeline_semaphore_value(sig_sem).unwrap_or(0);
+        if signal_value > cur_fence {
+            signal_pairs.push((sig_sem, signal_value));
+        }
+
+        self.vk_dev
+            .submit_queue_timeline(vk_queue, cmd, &wait_pairs, &signal_pairs)?;
+        self.pending_submits.push(PendingTimelineSubmit {
+            pool,
+            cmd,
+            desc_pool: VK_NULL_HANDLE,
+            inline_ubos: Vec::new(),
+            completion_val: tracker_val,
+        });
+        Ok(())
+    }
+
+    pub fn create_swapchain(
+        &mut self,
+        swapchain_id: u64,
+        cfg: &LiveSwapchainConfig,
+    ) -> Result<LiveSwapchainMetrics, AlError> {
+        let sc = LiveVkSwapchain::create(&self.vk_dev, cfg)?;
+        let metrics = sc.metrics();
+        self.swapchains.insert(swapchain_id, sc);
+        Ok(metrics)
+    }
+
+    pub fn resize_swapchain(
+        &mut self,
+        swapchain_id: u64,
+        width: u32,
+        height: u32,
+    ) -> Result<bool, AlError> {
+        let _ = self.wait_all_pending_submissions();
+        let sc = self.swapchains.get_mut(&swapchain_id).ok_or_else(|| {
+            AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                format!("unknown swapchain {swapchain_id}"),
+            )
+        })?;
+        sc.resize(&self.vk_dev, width, height)
+    }
+
+    pub fn request_swapchain_os_window_resize(
+        &mut self,
+        swapchain_id: u64,
+        width: u32,
+        height: u32,
+    ) -> Result<bool, AlError> {
+        let _ = self.wait_all_pending_submissions();
+        let sc = self.swapchains.get_mut(&swapchain_id).ok_or_else(|| {
+            AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                format!("unknown swapchain {swapchain_id}"),
+            )
+        })?;
+        sc.request_os_window_resize(&self.vk_dev, width, height)
+    }
+
+    pub fn poll_swapchain_events(&mut self, swapchain_id: u64) -> Option<SwapchainEventTuple> {
+        self.swapchains
+            .get_mut(&swapchain_id)
+            .map(LiveVkSwapchain::poll_window_events)
+    }
+
+    #[must_use]
+    pub fn swapchain_client_extent(&self, swapchain_id: u64) -> Option<(u32, u32)> {
+        self.swapchains
+            .get(&swapchain_id)
+            .map(LiveVkSwapchain::client_extent)
+    }
+
+    pub fn present_swapchain(
+        &mut self,
+        swapchain_id: u64,
+        backbuffer_res_id: u64,
+        capture_rgba8: bool,
+    ) -> Result<
+        (
+            SwapchainPresentOutcome,
+            Option<CapturedSwapchainRgba8>,
+            LiveSwapchainMetrics,
+        ),
+        AlError,
+    > {
+        self.wait_all_pending_submissions()?;
+        let src = if backbuffer_res_id != 0 && self.images.contains_key(&backbuffer_res_id) {
+            let view = self.get_or_create_view_for_id(backbuffer_res_id, 0, 1)?;
+            let img = self.images.get(&backbuffer_res_id).expect("image present");
+            Some(LiveSwapchainSourceImage {
+                image: img.image,
+                view,
+                width: img.width,
+                height: img.height,
+                vk_format: img.vk_format,
+                current_layout: img.current_layout,
+            })
+        } else {
+            None
+        };
+        let sc = self.swapchains.get_mut(&swapchain_id).ok_or_else(|| {
+            AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                format!("unknown swapchain {swapchain_id}"),
+            )
+        })?;
+        let (outcome, cap) = sc.present_vk_image(&self.vk_dev, src, capture_rgba8)?;
+        let metrics = sc.metrics();
+        Ok((outcome, cap, metrics))
+    }
+
+    #[must_use]
+    pub fn swapchain_metrics(&self, swapchain_id: u64) -> Option<LiveSwapchainMetrics> {
+        self.swapchains
+            .get(&swapchain_id)
+            .map(LiveVkSwapchain::metrics)
+    }
+
+    pub fn destroy_swapchain(&mut self, swapchain_id: u64) {
+        let _ = self.wait_all_pending_submissions();
+        if let Some(mut sc) = self.swapchains.remove(&swapchain_id) {
+            sc.destroy();
+        }
+    }
+
     /// Frees Vulkan handles owned by a destroyed D3D12 resource ID.
     pub fn destroy_resource(&mut self, res_id: u64) {
+        let _ = self.wait_all_pending_submissions();
         let dfns = self.vk_dev.device_fns();
         let dev = self.vk_dev.vk_device();
         if self.buffers.contains_key(&res_id) || self.images.contains_key(&res_id) {
@@ -762,7 +1407,9 @@ impl D3d12VkExecutor {
         if let Some(b) = self.buffers.remove(&res_id) {
             unsafe {
                 (dfns.destroy_buffer)(dev, b.buffer, ptr::null());
-                (dfns.free_memory)(dev, b.memory, ptr::null());
+                if b.owns_memory {
+                    (dfns.free_memory)(dev, b.memory, ptr::null());
+                }
             }
         }
         if let Some(img) = self.images.remove(&res_id) {
@@ -771,7 +1418,9 @@ impl D3d12VkExecutor {
                     (dfns.destroy_image_view)(dev, v, ptr::null());
                 }
                 (dfns.destroy_image)(dev, img.image, ptr::null());
-                (dfns.free_memory)(dev, img.memory, ptr::null());
+                if img.owns_memory {
+                    (dfns.free_memory)(dev, img.memory, ptr::null());
+                }
             }
         }
     }
@@ -787,30 +1436,98 @@ impl D3d12VkExecutor {
                     return Ok(());
                 }
                 let alloc_bytes = (*size_bytes).max(256);
-                let usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT
-                    | VK_BUFFER_USAGE_TRANSFER_DST_BIT
-                    | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT
-                    | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
-                    | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT
-                    | VK_BUFFER_USAGE_INDEX_BUFFER_BIT
-                    | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
-                let host_visible = *is_upload || *is_readback;
+                let mut host_visible = *is_upload || *is_readback;
+                let dfns = self.vk_dev.device_fns();
+                let dev = self.vk_dev.vk_device();
+                if let Some((heap_id, heap_offset)) = spec.placed_heap {
+                    if let Some(heap) = self.heaps.get(&heap_id) {
+                        let (buf, reqs) = self.alloc_raw_buffer(alloc_bytes)?;
+                        let compat = (reqs.memory_type_bits & (1u32 << heap.memory_type_index))
+                            != 0
+                            && (heap_offset % reqs.alignment.max(1) == 0)
+                            && heap_offset.saturating_add(reqs.size) <= heap.size_bytes;
+                        if compat
+                            && unsafe {
+                                (dfns.bind_buffer_memory)(dev, buf, heap.memory, heap_offset)
+                            } == VK_SUCCESS
+                        {
+                            host_visible = heap.host_visible;
+                            self.placed_bound_count += 1;
+                            self.buffers.insert(
+                                spec.id,
+                                GpuBufferRes {
+                                    buffer: buf,
+                                    memory: heap.memory,
+                                    memory_offset: heap_offset,
+                                    owns_memory: false,
+                                    size_bytes: alloc_bytes,
+                                    host_visible,
+                                },
+                            );
+                            return Ok(());
+                        }
+                        unsafe {
+                            (dfns.destroy_buffer)(dev, buf, ptr::null());
+                        }
+                        self.placed_fallback_count += 1;
+                    }
+                }
+                let (buf, reqs) = self.alloc_raw_buffer(alloc_bytes)?;
                 let props = if host_visible {
                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
                 } else {
                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
                 };
-                let (buffer, memory) = self.vk_dev.create_buffer_with_memory(
-                    alloc_bytes,
-                    usage,
-                    props,
+                let mem_idx = match self.vk_dev.find_memory_type(
+                    reqs.memory_type_bits,
                     if host_visible { props } else { 0 },
-                )?;
+                    props,
+                ) {
+                    Some(idx) => idx,
+                    None => {
+                        unsafe { (dfns.destroy_buffer)(dev, buf, ptr::null()) };
+                        return Err(AlError::new(
+                            ErrorKind::Unsupported,
+                            "rhi::d3d12_vk_exec",
+                            "no compatible Vulkan memory type for buffer",
+                        ));
+                    }
+                };
+                let ai = VkMemoryAllocateInfo {
+                    s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                    p_next: ptr::null(),
+                    allocation_size: reqs.size.max(alloc_bytes),
+                    memory_type_index: mem_idx,
+                };
+                let mut memory: VkDeviceMemory = 0;
+                if unsafe { (dfns.allocate_memory)(dev, &ai, ptr::null(), &mut memory) }
+                    != VK_SUCCESS
+                {
+                    unsafe { (dfns.destroy_buffer)(dev, buf, ptr::null()) };
+                    return Err(AlError::new(
+                        ErrorKind::BackendFailure,
+                        "rhi::d3d12_vk_exec",
+                        "vkAllocateMemory(buffer) failed",
+                    ));
+                }
+                if unsafe { (dfns.bind_buffer_memory)(dev, buf, memory, 0) } != VK_SUCCESS {
+                    unsafe {
+                        (dfns.destroy_buffer)(dev, buf, ptr::null());
+                        (dfns.free_memory)(dev, memory, ptr::null());
+                    }
+                    return Err(AlError::new(
+                        ErrorKind::BackendFailure,
+                        "rhi::d3d12_vk_exec",
+                        "vkBindBufferMemory failed",
+                    ));
+                }
                 self.buffers.insert(
                     spec.id,
                     GpuBufferRes {
-                        buffer,
+                        buffer: buf,
                         memory,
+                        memory_offset: 0,
+                        owns_memory: true,
                         size_bytes: alloc_bytes,
                         host_visible,
                     },
@@ -824,38 +1541,115 @@ impl D3d12VkExecutor {
                 is_depth,
                 is_rtv,
             } => {
+                let w = (*width).max(1);
+                let h = (*height).max(1);
+                let mips = (*mip_levels).max(1);
                 if let Some(existing) = self.images.get(&spec.id) {
-                    if existing.width == *width && existing.height == *height {
+                    if existing.width == w
+                        && existing.height == h
+                        && existing.dxgi_format == *dxgi_format
+                    {
                         return Ok(());
                     }
                     self.destroy_resource(spec.id);
                 }
-                let vk_format = dxgi_to_vk_image_format(*dxgi_format, *is_depth);
-                let mut usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT
-                    | VK_IMAGE_USAGE_TRANSFER_DST_BIT
-                    | VK_IMAGE_USAGE_SAMPLED_BIT;
-                if *is_depth || vk_format == VK_FORMAT_D32_SFLOAT {
-                    usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-                } else if *is_rtv || matches!(vk_format, 37 | 43 | 44 | 97 | 100 | 109) {
-                    usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+                let dfns = self.vk_dev.device_fns();
+                let dev = self.vk_dev.vk_device();
+                if let Some((heap_id, heap_offset)) = spec.placed_heap {
+                    if let Some(heap) = self.heaps.get(&heap_id) {
+                        let (img, vk_format, eff_depth, reqs) =
+                            self.alloc_raw_image(w, h, mips, *dxgi_format, *is_depth, *is_rtv)?;
+                        let compat = (reqs.memory_type_bits & (1u32 << heap.memory_type_index))
+                            != 0
+                            && (heap_offset % reqs.alignment.max(1) == 0)
+                            && heap_offset.saturating_add(reqs.size) <= heap.size_bytes;
+                        if compat
+                            && unsafe {
+                                (dfns.bind_image_memory)(dev, img, heap.memory, heap_offset)
+                            } == VK_SUCCESS
+                        {
+                            self.placed_bound_count += 1;
+                            self.images.insert(
+                                spec.id,
+                                GpuImageRes {
+                                    image: img,
+                                    memory: heap.memory,
+                                    owns_memory: false,
+                                    vk_format,
+                                    dxgi_format: *dxgi_format,
+                                    width: w,
+                                    height: h,
+                                    mip_levels: mips,
+                                    is_depth: eff_depth,
+                                    current_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+                                    views: BTreeMap::new(),
+                                },
+                            );
+                            return Ok(());
+                        }
+                        unsafe {
+                            (dfns.destroy_image)(dev, img, ptr::null());
+                        }
+                        self.placed_fallback_count += 1;
+                    }
                 }
-                let w = (*width).max(1);
-                let h = (*height).max(1);
-                let mips = (*mip_levels).max(1);
-                let (image, memory) = self
-                    .vk_dev
-                    .create_image_2d_with_mips_and_format(w, h, mips, vk_format, usage)?;
+                let (img, vk_format, eff_depth, reqs) =
+                    self.alloc_raw_image(w, h, mips, *dxgi_format, *is_depth, *is_rtv)?;
+                let mem_idx = match self.vk_dev.find_memory_type(
+                    reqs.memory_type_bits,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                ) {
+                    Some(idx) => idx,
+                    None => {
+                        unsafe { (dfns.destroy_image)(dev, img, ptr::null()) };
+                        return Err(AlError::new(
+                            ErrorKind::Unsupported,
+                            "rhi::d3d12_vk_exec",
+                            "no compatible Vulkan memory type for image",
+                        ));
+                    }
+                };
+                let ai = VkMemoryAllocateInfo {
+                    s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                    p_next: ptr::null(),
+                    allocation_size: reqs.size,
+                    memory_type_index: mem_idx,
+                };
+                let mut memory: VkDeviceMemory = 0;
+                if unsafe { (dfns.allocate_memory)(dev, &ai, ptr::null(), &mut memory) }
+                    != VK_SUCCESS
+                {
+                    unsafe { (dfns.destroy_image)(dev, img, ptr::null()) };
+                    return Err(AlError::new(
+                        ErrorKind::BackendFailure,
+                        "rhi::d3d12_vk_exec",
+                        "vkAllocateMemory(image) failed",
+                    ));
+                }
+                if unsafe { (dfns.bind_image_memory)(dev, img, memory, 0) } != VK_SUCCESS {
+                    unsafe {
+                        (dfns.destroy_image)(dev, img, ptr::null());
+                        (dfns.free_memory)(dev, memory, ptr::null());
+                    }
+                    return Err(AlError::new(
+                        ErrorKind::BackendFailure,
+                        "rhi::d3d12_vk_exec",
+                        "vkBindImageMemory failed",
+                    ));
+                }
                 self.images.insert(
                     spec.id,
                     GpuImageRes {
-                        image,
+                        image: img,
                         memory,
+                        owns_memory: true,
                         vk_format,
                         dxgi_format: *dxgi_format,
                         width: w,
                         height: h,
                         mip_levels: mips,
-                        is_depth: *is_depth || vk_format == VK_FORMAT_D32_SFLOAT,
+                        is_depth: eff_depth,
                         current_layout: VK_IMAGE_LAYOUT_UNDEFINED,
                         views: BTreeMap::new(),
                     },
@@ -1046,7 +1840,12 @@ impl D3d12VkExecutor {
         *vk_barriers += 1;
     }
 
-    fn emit_global_rw_barrier(&self, cmd: VkCommandBuffer, vk_barriers: &mut usize) {
+    fn emit_global_rw_barrier_for_queue(
+        &self,
+        cmd: VkCommandBuffer,
+        queue_kind: D3d12ExecQueueKind,
+        vk_barriers: &mut usize,
+    ) {
         #[repr(C)]
         struct VkMemoryBarrierRaw {
             s_type: u32,
@@ -1054,26 +1853,50 @@ impl D3d12VkExecutor {
             src_access: VkFlags,
             dst_access: VkFlags,
         }
+        let (stage, src_access, dst_access) = match queue_kind {
+            D3d12ExecQueueKind::Copy => (
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+            ),
+            D3d12ExecQueueKind::Compute => (
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_ACCESS_MEMORY_WRITE_BIT
+                    | VK_ACCESS_SHADER_WRITE_BIT
+                    | VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_MEMORY_READ_BIT
+                    | VK_ACCESS_MEMORY_WRITE_BIT
+                    | VK_ACCESS_SHADER_READ_BIT
+                    | VK_ACCESS_UNIFORM_READ_BIT
+                    | VK_ACCESS_TRANSFER_READ_BIT
+                    | VK_ACCESS_TRANSFER_WRITE_BIT,
+            ),
+            D3d12ExecQueueKind::Direct => (
+                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                VK_ACCESS_MEMORY_WRITE_BIT
+                    | VK_ACCESS_SHADER_WRITE_BIT
+                    | VK_ACCESS_TRANSFER_WRITE_BIT
+                    | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+                    | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                VK_ACCESS_MEMORY_READ_BIT
+                    | VK_ACCESS_MEMORY_WRITE_BIT
+                    | VK_ACCESS_SHADER_READ_BIT
+                    | VK_ACCESS_UNIFORM_READ_BIT
+                    | VK_ACCESS_TRANSFER_READ_BIT
+                    | VK_ACCESS_TRANSFER_WRITE_BIT,
+            ),
+        };
         let mb = VkMemoryBarrierRaw {
             s_type: 46, // VK_STRUCTURE_TYPE_MEMORY_BARRIER
             p_next: ptr::null(),
-            src_access: VK_ACCESS_MEMORY_WRITE_BIT
-                | VK_ACCESS_SHADER_WRITE_BIT
-                | VK_ACCESS_TRANSFER_WRITE_BIT
-                | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
-                | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-            dst_access: VK_ACCESS_MEMORY_READ_BIT
-                | VK_ACCESS_MEMORY_WRITE_BIT
-                | VK_ACCESS_SHADER_READ_BIT
-                | VK_ACCESS_UNIFORM_READ_BIT
-                | VK_ACCESS_TRANSFER_READ_BIT
-                | VK_ACCESS_TRANSFER_WRITE_BIT,
+            src_access,
+            dst_access,
         };
         unsafe {
             (self.vk_dev.device_fns().cmd_pipeline_barrier)(
                 cmd,
-                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                stage,
+                stage,
                 0,
                 1,
                 (&mb as *const VkMemoryBarrierRaw).cast::<c_void>(),
@@ -1577,8 +2400,16 @@ impl D3d12VkExecutor {
         let dfns = self.vk_dev.device_fns();
         let dev = self.vk_dev.vk_device();
         let mut mapped: *mut c_void = ptr::null_mut();
-        if unsafe { (dfns.map_memory)(dev, buf.memory, 0, copy_len as u64, 0, &mut mapped) }
-            != VK_SUCCESS
+        if unsafe {
+            (dfns.map_memory)(
+                dev,
+                buf.memory,
+                buf.memory_offset,
+                copy_len as u64,
+                0,
+                &mut mapped,
+            )
+        } != VK_SUCCESS
         {
             return Err(AlError::new(
                 ErrorKind::BackendFailure,
@@ -1593,6 +2424,15 @@ impl D3d12VkExecutor {
         Ok(())
     }
 
+    pub fn readback_buffer_bytes_wait(
+        &mut self,
+        res_id: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, AlError> {
+        self.wait_all_pending_submissions()?;
+        self.readback_buffer_bytes(res_id, len)
+    }
+
     fn readback_buffer_bytes(&self, res_id: u64, len: usize) -> Result<Vec<u8>, AlError> {
         let Some(buf) = self.buffers.get(&res_id) else {
             return Ok(Vec::new());
@@ -1604,8 +2444,16 @@ impl D3d12VkExecutor {
         let dfns = self.vk_dev.device_fns();
         let dev = self.vk_dev.vk_device();
         let mut mapped: *mut c_void = ptr::null_mut();
-        if unsafe { (dfns.map_memory)(dev, buf.memory, 0, read_len as u64, 0, &mut mapped) }
-            != VK_SUCCESS
+        if unsafe {
+            (dfns.map_memory)(
+                dev,
+                buf.memory,
+                buf.memory_offset,
+                read_len as u64,
+                0,
+                &mut mapped,
+            )
+        } != VK_SUCCESS
         {
             return Err(AlError::new(
                 ErrorKind::BackendFailure,
@@ -1647,13 +2495,15 @@ impl D3d12VkExecutor {
         self.inline_ubo_bufs.push(GpuBufferRes {
             buffer: buf,
             memory: mem,
+            memory_offset: 0,
+            owns_memory: true,
             size_bytes: needed,
             host_visible: true,
         });
         Ok(buf)
     }
 
-    /// Executes an entire batch of lowered D3D12 COM commands synchronously on live Vulkan 1.4.
+    /// Executes an entire batch of lowered D3D12 COM commands synchronously on the DIRECT queue.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_batch(
         &mut self,
@@ -1665,12 +2515,48 @@ impl D3d12VkExecutor {
         commands: &[D3d12ExecCommand],
         recorder: Option<&FlightRecorder>,
     ) -> Result<D3d12ExecBatchResult, AlError> {
+        self.execute_batch_on_queue(
+            D3d12ExecQueueKind::Direct,
+            resources,
+            upload_data,
+            readback_targets,
+            gfx_psos,
+            cmp_psos,
+            commands,
+            &[],
+            &[],
+            true,
+            recorder,
+        )
+    }
+
+    /// Executes a batch on `queue_kind` (`Direct` / `Compute` / `Copy`) with explicit Vulkan
+    /// timeline semaphore waits/signals and optional synchronous completion (`sync_wait`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_batch_on_queue(
+        &mut self,
+        queue_kind: D3d12ExecQueueKind,
+        resources: &[D3d12ExecResourceSpec],
+        upload_data: &[(u64, &[u8])],
+        readback_targets: &[(u64, usize)],
+        gfx_psos: &[D3d12ExecGraphicsPsoSpec],
+        cmp_psos: &[D3d12ExecComputePsoSpec],
+        commands: &[D3d12ExecCommand],
+        wait_fences: &[(u64, u64)],
+        signal_fences: &[(u64, u64)],
+        sync_wait: bool,
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<D3d12ExecBatchResult, AlError> {
         let t0 = Instant::now();
+        self.retire_completed_submissions();
         for res in resources {
             self.ensure_resource(res)?;
         }
-        for &(res_id, bytes) in upload_data {
-            self.upload_bytes_to_buffer(res_id, bytes)?;
+        if !upload_data.is_empty() {
+            self.wait_all_pending_submissions()?;
+            for &(res_id, bytes) in upload_data {
+                self.upload_bytes_to_buffer(res_id, bytes)?;
+            }
         }
         for p in gfx_psos {
             self.ensure_graphics_pso_data(p)?;
@@ -1713,7 +2599,6 @@ impl D3d12VkExecutor {
                 set_count += 1;
             }
         }
-        // Add small headroom in case a shader has a binding slot filled by fallback.
         set_count = set_count.max(1);
         let pool_sizes = [
             VkDescriptorPoolSize {
@@ -1758,14 +2643,26 @@ impl D3d12VkExecutor {
             ));
         }
 
-        let exec_result = self.record_and_submit(batch_pool, commands);
+        let exec_result =
+            self.record_and_submit(queue_kind, batch_pool, commands, wait_fences, signal_fences);
+        let (draw_calls, compute_dispatches, vk_barriers) = match exec_result {
+            Ok(v) => v,
+            Err(e) => {
+                unsafe {
+                    (self.fns.destroy_descriptor_pool)(
+                        self.vk_dev.vk_device(),
+                        batch_pool,
+                        ptr::null(),
+                    );
+                }
+                self.clear_inline_ubos();
+                return Err(e);
+            }
+        };
 
-        unsafe {
-            (self.fns.destroy_descriptor_pool)(self.vk_dev.vk_device(), batch_pool, ptr::null());
+        if sync_wait || !readback_targets.is_empty() {
+            self.wait_all_pending_submissions()?;
         }
-        self.clear_inline_ubos();
-
-        let (draw_calls, compute_dispatches, vk_barriers) = exec_result?;
 
         let mut readback_buffers = Vec::with_capacity(readback_targets.len());
         for &(res_id, len) in readback_targets {
@@ -1785,12 +2682,16 @@ impl D3d12VkExecutor {
                 "vk_barriers".to_owned(),
                 TelemetryValue::U64(vk_barriers as u64),
             );
+            fields.insert(
+                "queue".to_owned(),
+                TelemetryValue::Str(format!("{queue_kind:?}")),
+            );
             rec.emit_event(
                 SubsystemDomain::Rhi,
                 "rhi.d3d12_vk_exec_batch",
                 Some(exec_time_us),
                 format!(
-                    "D3d12VkExecutor batch: draws={draw_calls} dispatches={compute_dispatches} vk_barriers={vk_barriers}"
+                    "D3d12VkExecutor({queue_kind:?}) batch: draws={draw_calls} dispatches={compute_dispatches} vk_barriers={vk_barriers}"
                 ),
                 fields,
             );
@@ -1811,17 +2712,31 @@ impl D3d12VkExecutor {
         for b in self.inline_ubo_bufs.drain(..) {
             unsafe {
                 (dfns.destroy_buffer)(dev, b.buffer, ptr::null());
-                (dfns.free_memory)(dev, b.memory, ptr::null());
+                if b.owns_memory {
+                    (dfns.free_memory)(dev, b.memory, ptr::null());
+                }
             }
         }
     }
 
     fn record_and_submit(
         &mut self,
+        queue_kind: D3d12ExecQueueKind,
         batch_pool: VkDescriptorPool,
         commands: &[D3d12ExecCommand],
+        wait_fences: &[(u64, u64)],
+        signal_fences: &[(u64, u64)],
     ) -> Result<(usize, usize, usize), AlError> {
-        let vk_cmd = self.vk_dev.alloc_and_begin_cmd()?;
+        let (vk_queue, pool, wait_stage) = self.resolve_queue(queue_kind);
+        let mut wait_pairs = Vec::with_capacity(wait_fences.len());
+        for &(fid, val) in wait_fences {
+            let sem = *self.fences.get(&fid).ok_or_else(|| {
+                AlError::invalid_input("rhi::d3d12_vk_exec", format!("unknown wait fence {fid}"))
+            })?;
+            wait_pairs.push((sem, val, wait_stage));
+        }
+
+        let vk_cmd = self.vk_dev.alloc_and_begin_cmd_in_pool(pool)?;
 
         let mut vk_barriers = 0usize;
         let mut draw_calls = 0usize;
@@ -1863,6 +2778,18 @@ impl D3d12VkExecutor {
                 D3d12ExecCommand::SetIndexBuffer(ib) => {
                     cur_ib = *ib;
                 }
+                D3d12ExecCommand::AliasingBarrier { after_id, .. } => {
+                    if in_render_pass {
+                        unsafe { (self.vk_dev.device_fns().cmd_end_rendering)(vk_cmd) };
+                        in_render_pass = false;
+                    }
+                    self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, &mut vk_barriers);
+                    if *after_id != 0 {
+                        if let Some(after_img) = self.images.get_mut(after_id) {
+                            after_img.current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+                        }
+                    }
+                }
                 D3d12ExecCommand::ClearRtv {
                     resource_id,
                     mip_slice,
@@ -1879,8 +2806,9 @@ impl D3d12VkExecutor {
                         let new_layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
                         // inline transition since `self` is borrowed mutably on `images`:
                         if img.current_layout != new_layout {
-                            let (ss, sa) = layout_stage_access(img.current_layout);
-                            let (ds, da) = layout_stage_access(new_layout);
+                            let (ss, sa) =
+                                layout_stage_access_for_queue(img.current_layout, queue_kind);
+                            let (ds, da) = layout_stage_access_for_queue(new_layout, queue_kind);
                             let b = VkImageMemoryBarrier {
                                 s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                                 p_next: ptr::null(),
@@ -1936,7 +2864,7 @@ impl D3d12VkExecutor {
                             );
                         }
                     }
-                    self.emit_global_rw_barrier(vk_cmd, &mut vk_barriers);
+                    self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, &mut vk_barriers);
                 }
                 D3d12ExecCommand::ClearDsv {
                     resource_id,
@@ -1953,8 +2881,9 @@ impl D3d12VkExecutor {
                         let img_handle = img.image;
                         let new_layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
                         if img.current_layout != new_layout {
-                            let (ss, sa) = layout_stage_access(img.current_layout);
-                            let (ds, da) = layout_stage_access(new_layout);
+                            let (ss, sa) =
+                                layout_stage_access_for_queue(img.current_layout, queue_kind);
+                            let (ds, da) = layout_stage_access_for_queue(new_layout, queue_kind);
                             let b = VkImageMemoryBarrier {
                                 s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                                 p_next: ptr::null(),
@@ -2012,7 +2941,7 @@ impl D3d12VkExecutor {
                             );
                         }
                     }
-                    self.emit_global_rw_barrier(vk_cmd, &mut vk_barriers);
+                    self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, &mut vk_barriers);
                 }
                 D3d12ExecCommand::CopyBufferRegion {
                     dst_id,
@@ -2025,7 +2954,7 @@ impl D3d12VkExecutor {
                         unsafe { (self.vk_dev.device_fns().cmd_end_rendering)(vk_cmd) };
                         in_render_pass = false;
                     }
-                    self.emit_global_rw_barrier(vk_cmd, &mut vk_barriers);
+                    self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, &mut vk_barriers);
                     if let (Some(dst), Some(src)) =
                         (self.buffers.get(dst_id), self.buffers.get(src_id))
                     {
@@ -2039,7 +2968,11 @@ impl D3d12VkExecutor {
                                     vk_cmd, src.buffer, dst.buffer, 1, &region,
                                 );
                             }
-                            self.emit_global_rw_barrier(vk_cmd, &mut vk_barriers);
+                            self.emit_global_rw_barrier_for_queue(
+                                vk_cmd,
+                                queue_kind,
+                                &mut vk_barriers,
+                            );
                         }
                     }
                 }
@@ -2058,7 +2991,7 @@ impl D3d12VkExecutor {
                         unsafe { (self.vk_dev.device_fns().cmd_end_rendering)(vk_cmd) };
                         in_render_pass = false;
                     }
-                    self.emit_global_rw_barrier(vk_cmd, &mut vk_barriers);
+                    self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, &mut vk_barriers);
                     let src_buf = self
                         .buffers
                         .get(src_buf_id)
@@ -2078,9 +3011,12 @@ impl D3d12VkExecutor {
                     {
                         let img_ref = self.images.get_mut(dst_tex_id).unwrap();
                         if img_ref.current_layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL {
-                            let (ss, sa) = layout_stage_access(img_ref.current_layout);
-                            let (ds, da) =
-                                layout_stage_access(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                            let (ss, sa) =
+                                layout_stage_access_for_queue(img_ref.current_layout, queue_kind);
+                            let (ds, da) = layout_stage_access_for_queue(
+                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                queue_kind,
+                            );
                             let b = VkImageMemoryBarrier {
                                 s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                                 p_next: ptr::null(),
@@ -2159,7 +3095,11 @@ impl D3d12VkExecutor {
                                     &bic,
                                 );
                             }
-                            self.emit_global_rw_barrier(vk_cmd, &mut vk_barriers);
+                            self.emit_global_rw_barrier_for_queue(
+                                vk_cmd,
+                                queue_kind,
+                                &mut vk_barriers,
+                            );
                         }
                     }
                 }
@@ -2176,7 +3116,7 @@ impl D3d12VkExecutor {
                         unsafe { (self.vk_dev.device_fns().cmd_end_rendering)(vk_cmd) };
                         in_render_pass = false;
                     }
-                    self.emit_global_rw_barrier(vk_cmd, &mut vk_barriers);
+                    self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, &mut vk_barriers);
                     let dst_buf = self
                         .buffers
                         .get(dst_buf_id)
@@ -2196,9 +3136,12 @@ impl D3d12VkExecutor {
                     {
                         let img_ref = self.images.get_mut(src_tex_id).unwrap();
                         if img_ref.current_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL {
-                            let (ss, sa) = layout_stage_access(img_ref.current_layout);
-                            let (ds, da) =
-                                layout_stage_access(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                            let (ss, sa) =
+                                layout_stage_access_for_queue(img_ref.current_layout, queue_kind);
+                            let (ds, da) = layout_stage_access_for_queue(
+                                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                queue_kind,
+                            );
                             let b = VkImageMemoryBarrier {
                                 s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                                 p_next: ptr::null(),
@@ -2277,7 +3220,11 @@ impl D3d12VkExecutor {
                                     &bic,
                                 );
                             }
-                            self.emit_global_rw_barrier(vk_cmd, &mut vk_barriers);
+                            self.emit_global_rw_barrier_for_queue(
+                                vk_cmd,
+                                queue_kind,
+                                &mut vk_barriers,
+                            );
                         }
                     }
                 }
@@ -2291,7 +3238,7 @@ impl D3d12VkExecutor {
                         unsafe { (self.vk_dev.device_fns().cmd_end_rendering)(vk_cmd) };
                         in_render_pass = false;
                     }
-                    self.emit_global_rw_barrier(vk_cmd, &mut vk_barriers);
+                    self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, &mut vk_barriers);
                     if dst_id != src_id
                         && self.images.contains_key(dst_id)
                         && self.images.contains_key(src_id)
@@ -2301,9 +3248,11 @@ impl D3d12VkExecutor {
                             let h = s.image;
                             let layout = s.current_layout;
                             if layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL {
-                                let (ss, sa) = layout_stage_access(layout);
-                                let (ds, da) =
-                                    layout_stage_access(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                                let (ss, sa) = layout_stage_access_for_queue(layout, queue_kind);
+                                let (ds, da) = layout_stage_access_for_queue(
+                                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    queue_kind,
+                                );
                                 let b = VkImageMemoryBarrier {
                                     s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                                     p_next: ptr::null(),
@@ -2350,9 +3299,11 @@ impl D3d12VkExecutor {
                             let h = d.image;
                             let layout = d.current_layout;
                             if layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL {
-                                let (ss, sa) = layout_stage_access(layout);
-                                let (ds, da) =
-                                    layout_stage_access(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                                let (ss, sa) = layout_stage_access_for_queue(layout, queue_kind);
+                                let (ds, da) = layout_stage_access_for_queue(
+                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    queue_kind,
+                                );
                                 let b = VkImageMemoryBarrier {
                                     s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                                     p_next: ptr::null(),
@@ -2434,7 +3385,7 @@ impl D3d12VkExecutor {
                                 &ic,
                             );
                         }
-                        self.emit_global_rw_barrier(vk_cmd, &mut vk_barriers);
+                        self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, &mut vk_barriers);
                     }
                 }
                 D3d12ExecCommand::Dispatch {
@@ -2456,9 +3407,13 @@ impl D3d12VkExecutor {
                             if let Some(img) = self.images.get_mut(&resource_id) {
                                 let ih = img.image;
                                 if img.current_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL {
-                                    let (ss, sa) = layout_stage_access(img.current_layout);
-                                    let (ds, da) = layout_stage_access(
+                                    let (ss, sa) = layout_stage_access_for_queue(
+                                        img.current_layout,
+                                        queue_kind,
+                                    );
+                                    let (ds, da) = layout_stage_access_for_queue(
                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                        queue_kind,
                                     );
                                     let b = VkImageMemoryBarrier {
                                         s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -2502,7 +3457,7 @@ impl D3d12VkExecutor {
                             }
                         }
                     }
-                    self.emit_global_rw_barrier(vk_cmd, &mut vk_barriers);
+                    self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, &mut vk_barriers);
                     let (pipe, pipe_layout, set_layout, binding_defs) = {
                         let cp = self.cmp_pipelines.get(pso_id).ok_or_else(|| {
                             AlError::invalid_input(
@@ -2543,7 +3498,7 @@ impl D3d12VkExecutor {
                         }
                         (self.fns.cmd_dispatch)(vk_cmd, (*x).max(1), (*y).max(1), (*z).max(1));
                     }
-                    self.emit_global_rw_barrier(vk_cmd, &mut vk_barriers);
+                    self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, &mut vk_barriers);
                     compute_dispatches += 1;
                 }
                 D3d12ExecCommand::DrawInstanced {
@@ -2581,9 +3536,13 @@ impl D3d12VkExecutor {
                                     if img.current_layout
                                         != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
                                     {
-                                        let (ss, sa) = layout_stage_access(img.current_layout);
-                                        let (ds, da) = layout_stage_access(
+                                        let (ss, sa) = layout_stage_access_for_queue(
+                                            img.current_layout,
+                                            queue_kind,
+                                        );
+                                        let (ds, da) = layout_stage_access_for_queue(
                                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                            queue_kind,
                                         );
                                         let b = VkImageMemoryBarrier {
                                             s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -2646,9 +3605,12 @@ impl D3d12VkExecutor {
                             if !in_render_pass
                                 && img.current_layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
                             {
-                                let (ss, sa) = layout_stage_access(img.current_layout);
-                                let (ds, da) =
-                                    layout_stage_access(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                                let (ss, sa) =
+                                    layout_stage_access_for_queue(img.current_layout, queue_kind);
+                                let (ds, da) = layout_stage_access_for_queue(
+                                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                    queue_kind,
+                                );
                                 let b = VkImageMemoryBarrier {
                                     s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                                     p_next: ptr::null(),
@@ -2722,9 +3684,11 @@ impl D3d12VkExecutor {
                                 && img.current_layout
                                     != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
                             {
-                                let (ss, sa) = layout_stage_access(img.current_layout);
-                                let (ds, da) = layout_stage_access(
+                                let (ss, sa) =
+                                    layout_stage_access_for_queue(img.current_layout, queue_kind);
+                                let (ds, da) = layout_stage_access_for_queue(
                                     VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                    queue_kind,
                                 );
                                 let b = VkImageMemoryBarrier {
                                     s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -2994,7 +3958,43 @@ impl D3d12VkExecutor {
         if in_render_pass {
             unsafe { (self.vk_dev.device_fns().cmd_end_rendering)(vk_cmd) };
         }
-        self.vk_dev.submit_and_wait(vk_cmd)?;
+        let end_res = unsafe { (self.vk_dev.device_fns().end_command_buffer)(vk_cmd) };
+        if end_res != VK_SUCCESS {
+            self.vk_dev.free_cmd_in_pool(pool, vk_cmd);
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::d3d12_vk_exec",
+                format!("vkEndCommandBuffer failed: {end_res}"),
+            ));
+        }
+
+        self.exec_tracker_seq += 1;
+        let tracker_val = self.exec_tracker_seq;
+        let mut signal_pairs = vec![(self.exec_tracker_sem, tracker_val)];
+        for &(fid, val) in signal_fences {
+            let sem = *self.fences.get(&fid).ok_or_else(|| {
+                AlError::invalid_input("rhi::d3d12_vk_exec", format!("unknown signal fence {fid}"))
+            })?;
+            let cur = self.vk_dev.timeline_semaphore_value(sem).unwrap_or(0);
+            if val > cur {
+                signal_pairs.push((sem, val));
+            }
+        }
+        if let Err(e) =
+            self.vk_dev
+                .submit_queue_timeline(vk_queue, vk_cmd, &wait_pairs, &signal_pairs)
+        {
+            self.vk_dev.free_cmd_in_pool(pool, vk_cmd);
+            return Err(e);
+        }
+        let inline_ubos = std::mem::take(&mut self.inline_ubo_bufs);
+        self.pending_submits.push(PendingTimelineSubmit {
+            pool,
+            cmd: vk_cmd,
+            desc_pool: batch_pool,
+            inline_ubos,
+            completion_val: tracker_val,
+        });
         Ok((draw_calls, compute_dispatches, vk_barriers))
     }
 
@@ -3275,10 +4275,29 @@ impl D3d12VkExecutor {
 
 impl Drop for D3d12VkExecutor {
     fn drop(&mut self) {
+        let _ = self.wait_all_pending_submissions();
+        let sc_ids: Vec<u64> = self.swapchains.keys().copied().collect();
+        for sc_id in sc_ids {
+            if let Some(mut sc) = self.swapchains.remove(&sc_id) {
+                sc.destroy();
+            }
+        }
         let dfns = self.vk_dev.device_fns();
         let dev = self.vk_dev.vk_device();
         unsafe {
             (dfns.device_wait_idle)(dev);
+            for sub in self.pending_submits.drain(..) {
+                self.vk_dev.free_cmd_in_pool(sub.pool, sub.cmd);
+                if sub.desc_pool != VK_NULL_HANDLE {
+                    (self.fns.destroy_descriptor_pool)(dev, sub.desc_pool, ptr::null());
+                }
+                for b in sub.inline_ubos {
+                    (dfns.destroy_buffer)(dev, b.buffer, ptr::null());
+                    if b.owns_memory {
+                        (dfns.free_memory)(dev, b.memory, ptr::null());
+                    }
+                }
+            }
             for &p in self.gfx_pipelines.values() {
                 (dfns.destroy_pipeline)(dev, p, ptr::null());
             }
@@ -3312,41 +4331,82 @@ impl Drop for D3d12VkExecutor {
             }
             for b in self.buffers.values() {
                 (dfns.destroy_buffer)(dev, b.buffer, ptr::null());
-                (dfns.free_memory)(dev, b.memory, ptr::null());
+                if b.owns_memory {
+                    (dfns.free_memory)(dev, b.memory, ptr::null());
+                }
             }
             for img in self.images.values() {
                 for &v in img.views.values() {
                     (dfns.destroy_image_view)(dev, v, ptr::null());
                 }
                 (dfns.destroy_image)(dev, img.image, ptr::null());
-                (dfns.free_memory)(dev, img.memory, ptr::null());
+                if img.owns_memory {
+                    (dfns.free_memory)(dev, img.memory, ptr::null());
+                }
+            }
+            for h in self.heaps.values() {
+                (dfns.free_memory)(dev, h.memory, ptr::null());
+            }
+            for &sem in self.fences.values() {
+                self.vk_dev.destroy_semaphore_raw(sem);
+            }
+            if self.exec_tracker_sem != VK_NULL_HANDLE {
+                self.vk_dev.destroy_semaphore_raw(self.exec_tracker_sem);
+            }
+            if self.transfer_command_pool != 0 {
+                (dfns.destroy_command_pool)(dev, self.transfer_command_pool, ptr::null());
             }
         }
     }
 }
 
 fn layout_stage_access(layout: u32) -> (VkFlags, VkFlags) {
-    match layout {
-        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL => {
+    layout_stage_access_for_queue(layout, D3d12ExecQueueKind::Direct)
+}
+
+fn layout_stage_access_for_queue(
+    layout: u32,
+    queue_kind: D3d12ExecQueueKind,
+) -> (VkFlags, VkFlags) {
+    match (queue_kind, layout) {
+        (D3d12ExecQueueKind::Copy, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) => {
             (VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT)
         }
-        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL => {
+        (D3d12ExecQueueKind::Copy, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) => {
             (VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT)
         }
-        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL => (
+        (D3d12ExecQueueKind::Copy, _) => (VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0),
+        (D3d12ExecQueueKind::Compute, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) => {
+            (VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT)
+        }
+        (D3d12ExecQueueKind::Compute, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) => {
+            (VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT)
+        }
+        (D3d12ExecQueueKind::Compute, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) => (
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_ACCESS_SHADER_READ_BIT,
+        ),
+        (D3d12ExecQueueKind::Compute, _) => (VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0),
+        (D3d12ExecQueueKind::Direct, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) => {
+            (VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT)
+        }
+        (D3d12ExecQueueKind::Direct, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) => {
+            (VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT)
+        }
+        (D3d12ExecQueueKind::Direct, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) => (
             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
             VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
         ),
-        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL => (
+        (D3d12ExecQueueKind::Direct, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) => (
             VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT
                 | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
         ),
-        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL => (
+        (D3d12ExecQueueKind::Direct, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) => (
             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             VK_ACCESS_SHADER_READ_BIT,
         ),
-        _ => (VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0),
+        (D3d12ExecQueueKind::Direct, _) => (VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0),
     }
 }
 
@@ -3431,5 +4491,627 @@ fn d3d12_topology_to_vk(topo: u32) -> u32 {
         3 => VK_PRIMITIVE_TOPOLOGY_LINE_STRIP,
         5 => VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
         _ => VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::swapchain::PresentMode;
+    use crate::wsi_presenter::SwapchainSurfaceTarget;
+    use al_shader::{
+        build_m8_dxil_compute_dxbc, build_m8_dxil_pixel_dxbc, build_m8_dxil_vertex_dxbc,
+        compile_dxbc_to_spirv, WaveTarget,
+    };
+
+    #[test]
+    fn dxil_sm6_vertex_pixel_and_compute_execute_on_live_vulkan_1_4() {
+        let _gpu_guard = crate::gpu_test_lock();
+        let Ok(vk_dev) = VulkanDevice::new_best_hardware_wsi(None) else {
+            return;
+        };
+        let mut exec = D3d12VkExecutor::new(vk_dev).expect("executor");
+
+        let (vs, _) = compile_dxbc_to_spirv(
+            &build_m8_dxil_vertex_dxbc(),
+            "dxil_vs_live",
+            WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("compile DXIL VS");
+        let (ps, _) = compile_dxbc_to_spirv(
+            &build_m8_dxil_pixel_dxbc(),
+            "dxil_ps_live",
+            WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("compile DXIL PS");
+        let (cs, _) = compile_dxbc_to_spirv(
+            &build_m8_dxil_compute_dxbc(),
+            "dxil_cs_live",
+            WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("compile DXIL CS");
+
+        let to_spec = |b: &al_shader::DxbcSpirvBinding| D3d12ExecShaderBindingSpec {
+            kind: match b.kind {
+                al_shader::DxbcBindingKind::ConstantBuffer => 0,
+                al_shader::DxbcBindingKind::TextureSrv => 1,
+                al_shader::DxbcBindingKind::StructuredSrv => 2,
+                al_shader::DxbcBindingKind::Sampler => 3,
+                al_shader::DxbcBindingKind::StructuredUav => 4,
+            },
+            register: b.register,
+            spirv_binding: b.spirv_binding,
+        };
+        let mut gfx_bindings: Vec<D3d12ExecShaderBindingSpec> = vs
+            .bindings
+            .iter()
+            .chain(ps.bindings.iter())
+            .map(to_spec)
+            .collect();
+        gfx_bindings.sort_by_key(|b| b.spirv_binding);
+        gfx_bindings.dedup_by_key(|b| b.spirv_binding);
+
+        let cmp_bindings: Vec<D3d12ExecShaderBindingSpec> =
+            cs.bindings.iter().map(to_spec).collect();
+
+        // Prepare buffers/textures:
+        // 1: CBV (scale=1.0), 2: VB (triangle), 3: SRV tex (4x4 orange), 4: RTV (64x64), 5: RB tex buf
+        // 10: compute SRV in, 11: compute UAV out, 12: compute RB, 13: compute CBV (mul=3.0)
+        let mut vb_bytes = Vec::new();
+        for (px, py, u, v) in [
+            (-0.8f32, -0.8f32, 0.25f32, 0.25f32),
+            (0.8, -0.8, 0.75, 0.25),
+            (0.0, 0.8, 0.5, 0.75),
+        ] {
+            for f in [px, py, 0.0, 1.0, u, v] {
+                vb_bytes.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let mut cbv_bytes = Vec::new();
+        for f in [1.0f32, 0.0, 0.0, 0.0] {
+            cbv_bytes.extend_from_slice(&f.to_le_bytes());
+        }
+        let mut tex_src = Vec::new();
+        for _ in 0..16 {
+            tex_src.extend_from_slice(&[220u8, 120, 48, 255]);
+        }
+        let mut cmp_cbv = Vec::new();
+        for f in [3.0f32, 0.0, 0.0, 0.0] {
+            cmp_cbv.extend_from_slice(&f.to_le_bytes());
+        }
+        let mut cmp_in = Vec::new();
+        for i in 0..8u32 {
+            cmp_in.extend_from_slice(&(i as f32 + 2.0).to_le_bytes());
+        }
+
+        let resources = vec![
+            D3d12ExecResourceSpec {
+                id: 1,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256,
+                    is_upload: true,
+                    is_readback: false,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 2,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256,
+                    is_upload: true,
+                    is_readback: false,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 6,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256,
+                    is_upload: true,
+                    is_readback: false,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 3,
+                kind: D3d12ExecResourceKind::Texture2D {
+                    width: 4,
+                    height: 4,
+                    mip_levels: 1,
+                    dxgi_format: 28,
+                    is_depth: false,
+                    is_rtv: false,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 4,
+                kind: D3d12ExecResourceKind::Texture2D {
+                    width: 64,
+                    height: 64,
+                    mip_levels: 1,
+                    dxgi_format: 28,
+                    is_depth: false,
+                    is_rtv: true,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 5,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 64 * 64 * 4,
+                    is_upload: false,
+                    is_readback: true,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 10,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256,
+                    is_upload: true,
+                    is_readback: false,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 11,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256,
+                    is_upload: false,
+                    is_readback: false,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 12,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256,
+                    is_upload: false,
+                    is_readback: true,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 13,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256,
+                    is_upload: true,
+                    is_readback: false,
+                },
+                placed_heap: None,
+            },
+        ];
+
+        let mut rtfs = [0u32; 8];
+        rtfs[0] = 28;
+        let gfx_pso = D3d12ExecGraphicsPsoSpec {
+            id: 100,
+            vs_spirv: vs.spirv.words,
+            ps_spirv: Some(ps.spirv.words),
+            bindings: gfx_bindings,
+            vs_inputs: vec![("POSITION".to_owned(), 0, 0), ("TEXCOORD".to_owned(), 0, 1)],
+            input_elements: vec![
+                D3d12ExecInputElement {
+                    semantic_name: "POSITION".to_owned(),
+                    semantic_index: 0,
+                    dxgi_format: 2,
+                    input_slot: 0,
+                    aligned_byte_offset: 0,
+                },
+                D3d12ExecInputElement {
+                    semantic_name: "TEXCOORD".to_owned(),
+                    semantic_index: 0,
+                    dxgi_format: 16,
+                    input_slot: 0,
+                    aligned_byte_offset: 16,
+                },
+            ],
+            fill_mode: 3,
+            cull_mode: 1,
+            front_ccw: false,
+            depth_bias: 0,
+            slope_scaled_depth_bias: 0.0,
+            depth_enable: false,
+            depth_write: false,
+            depth_func: 2,
+            blend_enable: [false; 8],
+            src_blend: [2; 8],
+            dst_blend: [1; 8],
+            blend_op: [1; 8],
+            src_blend_alpha: [2; 8],
+            dst_blend_alpha: [1; 8],
+            blend_op_alpha: [1; 8],
+            write_mask: [0xF; 8],
+            num_rts: 1,
+            rtv_formats: rtfs,
+            dsv_format: 0,
+        };
+        let cmp_pso = D3d12ExecComputePsoSpec {
+            id: 200,
+            cs_spirv: cs.spirv.words,
+            bindings: cmp_bindings,
+        };
+
+        let cmds = vec![
+            D3d12ExecCommand::CopyBufferToTexture {
+                dst_tex_id: 3,
+                dst_mip: 0,
+                dst_x: 0,
+                dst_y: 0,
+                src_buf_id: 6,
+                src_offset: 0,
+                row_pitch: 16,
+                width: 4,
+                height: 4,
+            },
+            D3d12ExecCommand::ClearRtv {
+                resource_id: 4,
+                mip_slice: 0,
+                color: [0.02, 0.02, 0.04, 1.0],
+            },
+            D3d12ExecCommand::SetRenderTargets {
+                rtvs: vec![(4, 0)],
+                dsv: None,
+            },
+            D3d12ExecCommand::SetViewports(vec![[0.0, 0.0, 64.0, 64.0, 0.0, 1.0]]),
+            D3d12ExecCommand::SetScissors(vec![[0, 0, 64, 64]]),
+            D3d12ExecCommand::SetTopology(4),
+            D3d12ExecCommand::SetVertexBuffers {
+                start_slot: 0,
+                views: vec![(2, 0, 24)],
+            },
+            D3d12ExecCommand::DrawInstanced {
+                pso_id: 100,
+                bindings: vec![
+                    D3d12ExecBoundSlot {
+                        spirv_binding: 0,
+                        kind: 0,
+                        stages: VK_SHADER_STAGE_VERTEX_BIT,
+                        payload: D3d12ExecResolvedBinding::UniformBuffer {
+                            resource_id: 1,
+                            offset: 0,
+                            size: 256,
+                        },
+                    },
+                    D3d12ExecBoundSlot {
+                        spirv_binding: 16,
+                        kind: 1,
+                        stages: VK_SHADER_STAGE_FRAGMENT_BIT,
+                        payload: D3d12ExecResolvedBinding::TextureSrv {
+                            resource_id: 3,
+                            most_detailed_mip: 0,
+                            mip_levels: 1,
+                        },
+                    },
+                    D3d12ExecBoundSlot {
+                        spirv_binding: 48,
+                        kind: 3,
+                        stages: VK_SHADER_STAGE_FRAGMENT_BIT,
+                        payload: D3d12ExecResolvedBinding::Sampler {
+                            filter: 0x15,
+                            address_u: 3,
+                            address_v: 3,
+                            address_w: 3,
+                            mip_lod_bias: 0.0,
+                            max_anisotropy: 1,
+                            comparison_func: 1,
+                            min_lod: 0.0,
+                            max_lod: 1.0,
+                        },
+                    },
+                ],
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            D3d12ExecCommand::CopyTextureToBuffer {
+                dst_buf_id: 5,
+                dst_offset: 0,
+                row_pitch: 64 * 4,
+                width: 64,
+                height: 64,
+                src_tex_id: 4,
+                src_mip: 0,
+            },
+            D3d12ExecCommand::Dispatch {
+                pso_id: 200,
+                bindings: vec![
+                    D3d12ExecBoundSlot {
+                        spirv_binding: 0,
+                        kind: 0,
+                        stages: VK_SHADER_STAGE_COMPUTE_BIT,
+                        payload: D3d12ExecResolvedBinding::UniformBuffer {
+                            resource_id: 13,
+                            offset: 0,
+                            size: 256,
+                        },
+                    },
+                    D3d12ExecBoundSlot {
+                        spirv_binding: 16,
+                        kind: 2,
+                        stages: VK_SHADER_STAGE_COMPUTE_BIT,
+                        payload: D3d12ExecResolvedBinding::StorageBuffer {
+                            resource_id: 10,
+                            offset: 0,
+                            size: 256,
+                        },
+                    },
+                    D3d12ExecBoundSlot {
+                        spirv_binding: 64,
+                        kind: 4,
+                        stages: VK_SHADER_STAGE_COMPUTE_BIT,
+                        payload: D3d12ExecResolvedBinding::StorageBuffer {
+                            resource_id: 11,
+                            offset: 0,
+                            size: 256,
+                        },
+                    },
+                ],
+                x: 1,
+                y: 1,
+                z: 1,
+            },
+            D3d12ExecCommand::CopyBufferRegion {
+                dst_id: 12,
+                dst_offset: 0,
+                src_id: 11,
+                src_offset: 0,
+                num_bytes: 32,
+            },
+        ];
+
+        let out = exec
+            .execute_batch(
+                &resources,
+                &[
+                    (1, &cbv_bytes),
+                    (2, &vb_bytes),
+                    (6, &tex_src),
+                    (10, &cmp_in),
+                    (13, &cmp_cbv),
+                ],
+                &[(5, 64 * 64 * 4), (12, 32)],
+                &[gfx_pso],
+                &[cmp_pso],
+                &cmds,
+                None,
+            )
+            .expect("live DXIL batch");
+        assert_eq!(out.draw_calls, 1);
+        assert_eq!(out.compute_dispatches, 1);
+        let rt_bytes = &out.readback_buffers[0].1;
+        let bright_pixels = rt_bytes
+            .chunks_exact(4)
+            .filter(|px| px[0] > 100 && px[1] > 50)
+            .count();
+        assert!(
+            bright_pixels > 50,
+            "expected DXIL VS+PS pixels, got {bright_pixels}"
+        );
+
+        let cmp_bytes = &out.readback_buffers[1].1;
+        for i in 0..8usize {
+            let got = f32::from_le_bytes(cmp_bytes[i * 4..i * 4 + 4].try_into().unwrap());
+            let expected = (i as f32 + 2.0) * 3.0 + 1.0;
+            assert!(
+                (got - expected).abs() < 1e-4,
+                "DXIL compute lane {i}: got {got}, expected {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn placed_aliased_heap_and_cross_queue_timeline_fences_and_swapchain_work_live() {
+        let _gpu_guard = crate::gpu_test_lock();
+        let Ok(vk_dev) = VulkanDevice::new_best_hardware_wsi(None) else {
+            return;
+        };
+        let mut exec = D3d12VkExecutor::new(vk_dev).expect("executor");
+
+        exec.create_fence(1, 0).expect("fence");
+        exec.create_heap(D3d12ExecHeapSpec {
+            id: 50,
+            size_bytes: 4 * 1024 * 1024,
+            host_visible: false,
+        })
+        .expect("default heap");
+
+        let (tex_sz, tex_align) = exec
+            .query_resource_allocation_info(&D3d12ExecResourceKind::Texture2D {
+                width: 64,
+                height: 64,
+                mip_levels: 1,
+                dxgi_format: 28,
+                is_depth: false,
+                is_rtv: true,
+            })
+            .expect("query tex alloc info");
+        assert!(tex_sz >= 4096 && tex_align >= 4096);
+
+        let rt_offset = tex_align;
+        let src_data: Vec<u8> = (0..64u8).cycle().take(256).collect();
+        let copy_resources = vec![
+            D3d12ExecResourceSpec {
+                id: 1,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256,
+                    is_upload: true,
+                    is_readback: false,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 2,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256,
+                    is_upload: false,
+                    is_readback: false,
+                },
+                placed_heap: Some((50, 0)),
+            },
+        ];
+        // Step 1 on COPY queue: copy src upload -> placed GPU buffer @ offset 0, signal fence=1.
+        exec.execute_batch_on_queue(
+            D3d12ExecQueueKind::Copy,
+            &copy_resources,
+            &[(1, &src_data)],
+            &[],
+            &[],
+            &[],
+            &[D3d12ExecCommand::CopyBufferRegion {
+                dst_id: 2,
+                dst_offset: 0,
+                src_id: 1,
+                src_offset: 0,
+                num_bytes: 256,
+            }],
+            &[],
+            &[(1, 1)],
+            false,
+            None,
+        )
+        .expect("COPY queue batch");
+
+        // Step 2 on COMPUTE queue: wait fence=1, copy placed buffer -> placed alias buffer/rb, signal fence=2.
+        let cmp_resources = vec![D3d12ExecResourceSpec {
+            id: 3,
+            kind: D3d12ExecResourceKind::Buffer {
+                size_bytes: 256,
+                is_upload: false,
+                is_readback: true,
+            },
+            placed_heap: None,
+        }];
+        exec.execute_batch_on_queue(
+            D3d12ExecQueueKind::Compute,
+            &cmp_resources,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[D3d12ExecCommand::CopyBufferRegion {
+                dst_id: 3,
+                dst_offset: 0,
+                src_id: 2,
+                src_offset: 0,
+                num_bytes: 256,
+            }],
+            &[(1, 1)],
+            &[(1, 2)],
+            false,
+            None,
+        )
+        .expect("COMPUTE queue batch");
+
+        // Step 3 on DIRECT queue: aliased RT1 & RT2 at exact same `rt_offset`, wait fence=2, signal fence=3.
+        let direct_resources = vec![
+            D3d12ExecResourceSpec {
+                id: 4,
+                kind: D3d12ExecResourceKind::Texture2D {
+                    width: 64,
+                    height: 64,
+                    mip_levels: 1,
+                    dxgi_format: 28,
+                    is_depth: false,
+                    is_rtv: true,
+                },
+                placed_heap: Some((50, rt_offset)),
+            },
+            D3d12ExecResourceSpec {
+                id: 5,
+                kind: D3d12ExecResourceKind::Texture2D {
+                    width: 64,
+                    height: 64,
+                    mip_levels: 1,
+                    dxgi_format: 28,
+                    is_depth: false,
+                    is_rtv: true,
+                },
+                placed_heap: Some((50, rt_offset)),
+            },
+        ];
+        exec.execute_batch_on_queue(
+            D3d12ExecQueueKind::Direct,
+            &direct_resources,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[
+                D3d12ExecCommand::ClearRtv {
+                    resource_id: 4,
+                    mip_slice: 0,
+                    color: [0.1, 0.2, 0.8, 1.0],
+                },
+                D3d12ExecCommand::AliasingBarrier {
+                    before_id: 4,
+                    after_id: 5,
+                },
+                D3d12ExecCommand::ClearRtv {
+                    resource_id: 5,
+                    mip_slice: 0,
+                    color: [0.25, 0.85, 0.35, 1.0],
+                },
+            ],
+            &[(1, 2)],
+            &[(1, 3)],
+            false,
+            None,
+        )
+        .expect("DIRECT queue batch");
+
+        exec.fence_wait_cpu(1, 3).expect("wait timeline fence=3");
+        assert!(exec.fence_completed_value(1).expect("val") >= 3);
+        let rb = exec
+            .readback_buffer_bytes_wait(3, 256)
+            .expect("readback copied placed bytes");
+        assert_eq!(rb, src_data);
+        let (bound, fallback) = exec.placed_stats();
+        assert!(
+            bound >= 3 && fallback == 0,
+            "bound={bound} fallback={fallback}"
+        );
+
+        // LiveSwapchain integration inside D3d12VkExecutor presenting placed RT 5:
+        exec.create_swapchain(
+            900,
+            &LiveSwapchainConfig {
+                target: SwapchainSurfaceTarget::ManagedOsOrHeadless {
+                    title: "Executor Swapchain Test".to_owned(),
+                    force_headless: true,
+                },
+                width: 64,
+                height: 64,
+                buffer_count: 3,
+                preferred_present_mode: PresentMode::Fifo,
+            },
+        )
+        .expect("create executor swapchain");
+        let (outcome, cap, metrics) = exec
+            .present_swapchain(900, 5, true)
+            .expect("present placed RT5");
+        assert_eq!(outcome, SwapchainPresentOutcome::Presented);
+        assert_eq!(metrics.frames_presented, 1);
+        let (rgba, cw, ch) = cap.expect("captured rgba8");
+        assert_eq!((cw, ch), (64, 64));
+        assert!(
+            rgba[1] > 180 && rgba[0] < 100,
+            "expected green RT5 blit, got {:?}",
+            &rgba[..4]
+        );
+        exec.destroy_swapchain(900);
+        exec.destroy_heap(50);
+        exec.destroy_fence(1);
     }
 }

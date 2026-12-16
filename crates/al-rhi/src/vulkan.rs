@@ -2952,6 +2952,42 @@ impl VulkanDevice {
         Ok(())
     }
 
+    pub(crate) fn signal_timeline_semaphore(
+        &self,
+        sem: VkSemaphore,
+        value: u64,
+    ) -> Result<(), AlError> {
+        let info = VkSemaphoreSignalInfo {
+            s_type: VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+            p_next: ptr::null(),
+            semaphore: sem,
+            value,
+        };
+        let res = unsafe { (self.device_fns.signal_semaphore)(self.device, &info) };
+        if res != VK_SUCCESS {
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::vulkan",
+                format!("vkSignalSemaphore({value}) failed: {res}"),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn timeline_semaphore_value(&self, sem: VkSemaphore) -> Result<u64, AlError> {
+        let mut val = 0u64;
+        let res =
+            unsafe { (self.device_fns.get_semaphore_counter_value)(self.device, sem, &mut val) };
+        if res != VK_SUCCESS {
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::vulkan",
+                format!("vkGetSemaphoreCounterValue failed: {res}"),
+            ));
+        }
+        Ok(val)
+    }
+
     pub(crate) fn submit_queue_timeline(
         &self,
         queue: VkQueue,

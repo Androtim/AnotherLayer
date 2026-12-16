@@ -4,7 +4,7 @@
     {
       "date": "2026-12-16",
       "file": "2026-12-16.json",
-      "title": "Day 2: AnotherLayer Rebrand, RTX 5090 & RTX 3060 30-Min Soaks PASS, Stage 7 & Stage 8 COMPLETE -> Stage 9 (M8) Upscaler, Swapchain, PE64 Boot-to-GPU & Packaging (Entries #20–#35)",
+      "title": "Day 2: AnotherLayer Rebrand, RTX 5090 & RTX 3060 30-Min Soaks PASS, Stage 7 & Stage 8 COMPLETE -> Stage 9 (M8) Live Windowed External Execution, SM6 DXIL, DXBC & Packaging (Entries #20–#40)",
       "stage": "9 (M8) Active — 8 of 10 Stages Complete (M0–M7 Done!)",
       "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"]
     },

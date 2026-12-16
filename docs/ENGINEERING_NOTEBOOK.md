@@ -2727,6 +2727,75 @@ Entry #39 eliminates every one of those translation gaps inside `al-shader`, `al
 
 ---
 
+## Entry #40 — 2026-12-16: Stage 9 (`M8`) — Live OS Windowed Swapchain Bridge (`DXGI 1.4 -> Vulkan 1.4`), General-Purpose SM6 DXIL LLVM Bitcode -> SPIR-V 1.5 Lowering & Placed/Aliased Heaps + Cross-Queue Timeline Fences
+
+### Why We Built This Next
+Entry #39 proved unmodified compiled Win64 binaries (`LayerBench.exe`) pass `8/8` suites and `86/86` checks offscreen under full HLE translation using `SM5` (`FXC`) shaders. Closing the gap to `AnotherLayer Build 1` Alpha for arbitrary modern compiled Win64 / D3D12 binaries required three general-purpose capabilities:
+1. **Live OS Windowed Presentation for External Binaries:** Forwarding `IDXGIFactory4::CreateSwapChainForHwnd`, `IDXGISwapChain3::GetBuffer`, `GetCurrentBackBufferIndex`, `ResizeBuffers` (including `0x0` minimized survival and window restore), and `Present` onto a real live Vulkan 1.4 OS swapchain (`VK_KHR_win32_surface` on Windows, `VK_KHR_xcb_surface` / headless fallback on Linux CI).
+2. **Shader Model 6 (`DXIL`) Bitcode Support:** Parsing LLVM 3.7 bitcode containers inside `DXIL` DXBC chunks and lowering `SM6.x` vertex, pixel, and compute programs directly into `SPIR-V 1.5` persisted inside `ALSC v2`.
+3. **Genuine Sub-Allocated Placed/Aliased Heaps & Cross-Queue Timeline Sync:** Backing `ID3D12Device::CreateHeap` + `CreatePlacedResource` + `AliasingBarrier` with sub-allocated `VkDeviceMemory` offsets (honoring `vkGetImageMemoryRequirements` while preserving `4 KiB` small-texture alignment rules) and synchronizing `DIRECT`, `COMPUTE`, and `COPY` queues with `VK_KHR_timeline_semaphore`.
+
+### 40.1 Pure-Rust SM6 DXIL LLVM Bitcode -> SPIR-V 1.5 Lowerer (`crates/al-shader/src/dxil.rs`)
+
+- **Zero-Dependency Bitstream Reader:** Implemented a complete pure-`std` LLVM 3.7 bitcode parser handling `DXIL` chunks embedded in `DXBC` containers (`BC\xc0\xde` bitcode magic, variable-width VBR, Fixed, Char6, and Blob abbreviations, `BLOCKINFO_BLOCK`, `TYPE_BLOCK`, `CONSTANTS_BLOCK`, `FUNCTION_BLOCK`, and `METADATA_BLOCK`) with strict bounds and malformed-bitstream rejection tests.
+- **Standard `dx.op.*` Lowering & `ALSC v2` Integration:** Lowers `loadInput`, `storeOutput`, `cbufferLoadLegacy`, `dot2`/`dot3`/`dot4`, unary/binary/tertiary float and integer math, `sample`/`sampleLevel`, `threadId`/`groupId`, and `bufferLoad`/`bufferStore` into Set `0` `SPIR-V 1.5` words seamlessly compiled on live Vulkan 1.4 and cached on disk via `ALSC v2` (`59/59` `al-shader` unit tests PASS across valid SM6 VS/PS/CS modules and malformed bitcode inputs).
+
+### 40.2 Live OS Windowed Swapchain, Placed Heaps & Timeline Fences (`wsi_presenter.rs`, `d3d12_vk_exec.rs`, `d3d12_com.rs`)
+
+- **Reusable `LiveVkSwapchain` Presenter (`wsi_presenter.rs`):** Supports external host `HWND` handles (`GetClientRect`/`AdjustWindowRectEx`/`SetWindowPos`) and managed OS windows (`VK_KHR_win32_surface` / Linux XCB / headless CI fallback), automatic `VK_IMAGE_USAGE_TRANSFER_DST_BIT` blit vs fullscreen textured quad fallback, clean `0x0` minimize survival without device loss, and multi-frame backbuffer rotation across live `ResizeBuffers` transitions (`crates/al-rhi/src/d3d12.rs` left untouched for `@Duty188` on Issue `#3`).
+- **Sub-Allocated `VkDeviceMemory` Heaps & `VK_KHR_timeline_semaphore` (`d3d12_vk_exec.rs` + `d3d12_com.rs`):** `CreateHeap` + `CreatePlacedResource` + `AliasingBarrier` sub-allocate real `VkDeviceMemory` offsets (preserving `4 KiB` small-texture alignment reporting in `GetResourceAllocationInfo` on RTX 4060 Ti), while `DIRECT`, `COMPUTE`, and `COPY` `ID3D12CommandQueue::Signal` / `Wait` + `ID3D12Fence::SetEventOnCompletion` drive real Vulkan timeline semaphores with `0` validation errors and `0` leaks.
+
+### 40.3 Live RTX 4060 Ti Windowed Swapchain, SM6 DXIL & External PE64 Proof
+
+<svg viewBox="0 0 820 190" xmlns="http://www.w3.org/2000/svg" width="100%" style="max-width:820px;margin:10px 0;">
+  <rect x="0" y="0" width="820" height="190" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="410" y="22" text-anchor="middle" font-family="sans-serif" font-size="12.5" font-weight="bold" fill="#0f172a">Entry #40 — Stage 9 (M8): Live OS Windowed DXGI -&gt; Vulkan 1.4 + SM6 DXIL + Cross-Queue Timeline Sync</text>
+
+  <rect x="16" y="38" width="188" height="86" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+  <text x="110" y="57" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="bold" fill="#1e3a8a">1. SM6 DXIL Bitcode</text>
+  <text x="110" y="75" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">LLVM 3.7 Bitstream</text>
+  <text x="110" y="90" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">dx.op.* -&gt; SPIR-V 1.5</text>
+  <text x="110" y="105" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">4 lowered · 2 ALSC hits</text>
+
+  <path d="M 204 81 L 222 81" stroke="#475569" stroke-width="1.8" fill="none"/>
+  <polygon points="222,76 232,81 222,86" fill="#475569"/>
+
+  <rect x="232" y="38" width="188" height="86" rx="6" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.5"/>
+  <text x="326" y="57" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="bold" fill="#14532d">2. Placed Heap + Copy Q</text>
+  <text x="326" y="75" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">VkDeviceMemory Aliasing</text>
+  <text x="326" y="90" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">4 KiB Small-Tex Align</text>
+  <text x="326" y="105" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">69/69 Timeline Fences</text>
+
+  <path d="M 420 81 L 438 81" stroke="#475569" stroke-width="1.8" fill="none"/>
+  <polygon points="438,76 448,81 438,86" fill="#475569"/>
+
+  <rect x="448" y="38" width="188" height="86" rx="6" fill="#fffbeb" stroke="#d97706" stroke-width="1.5"/>
+  <text x="542" y="57" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="bold" fill="#78350f">3. Win32 VkSwapchain</text>
+  <text x="542" y="75" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">68 Live Frames (Mailbox)</text>
+  <text x="542" y="90" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">0x0 Minimize Survival</text>
+  <text x="542" y="105" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">720p-&gt;540p-&gt;720p OK</text>
+
+  <path d="M 636 81 L 654 81" stroke="#475569" stroke-width="1.8" fill="none"/>
+  <polygon points="654,76 664,81 654,86" fill="#475569"/>
+
+  <rect x="664" y="38" width="140" height="86" rx="6" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"/>
+  <text x="734" y="57" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="bold" fill="#4c1d95">4. Live Verdict</text>
+  <text x="734" y="75" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">217,026 FG Pixels</text>
+  <text x="734" y="90" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">LayerBench 86/86</text>
+  <text x="734" y="105" text-anchor="middle" font-family="monospace" font-size="9.2" fill="#1e293b">0 Errors · 0 Leaks</text>
+
+  <rect x="16" y="138" width="788" height="36" rx="5" fill="#e2e8f0" stroke="#94a3b8" stroke-width="1"/>
+  <text x="410" y="160" text-anchor="middle" font-family="sans-serif" font-size="10.2" font-weight="bold" fill="#0f172a">RTX 4060 Ti Verified: 68 Live Window Frames (VK_KHR_win32_surface) + 86/86 External Full-HLE Checks + PR #24 Merged</text>
+</svg>
+
+| Verification Gate | Verified Entry #40 Result |
+| :--- | :--- |
+| **Live OS Windowed DXGI -&gt; Vulkan 1.4** | `al-run --self-test-dxgi-window` on RTX 4060 Ti (`WindowsWin32`, `is_headless_fallback = false`, `VK_FORMAT_44`, `Mailbox`, `wall = 437.98 ms`): **`68` live frames / `70` COM `Present`s**, `3` `ResizeBuffers` (`0x0` minimize survival + `1280x720 -> 960x540 -> 1280x720` recreates), `4` SM6 DXIL shaders lowered (`2` cold + `2` `ALSC v2` hits), `2` aliased placed-heap bindings (`0` fallbacks), `69/69` cross-queue timeline fences completed, **`217,026` textured foreground pixels** visually verified in [`m8_dxgi_vk_window_rtx4060ti.png`](../progress/renders/m8_dxgi_vk_window_rtx4060ti.png), `0` validation/runtime errors, `0` leaks, `rows_lost = 0` (`progress/traces/m8-dxgi-vk-window-hardware.json`) |
+| **External PE64 Re-Verification (`LayerBench.exe`)** | `al-run --exec LayerBench.exe` (`host_dx_passthrough = false`): **`8/8` Suites &amp; `86/86` Checks PASS**, `exit_code = 0`, `1,357` HLE + `1,369,407` host calls, `0` unresolved imports, `0` `W^X` violations, `0` HLE errors, `1280x720` `SSIM = 0.9996`, `4K = 348.6 FPS` / `SSIM = 0.9819` |
+| **Community PR `#24` &amp; Attribution** | Merged PR `#24` (`02dd898` by [`@PEVsufferer`](https://github.com/PEVsufferer): RDNA2 ISA opcode/field fixes verified on Win11 RTX 3060 Ti + synthetic input isolation), dual-OS CI `49780298017` &amp; backup `49781831934` **PASS** |
+
+---
+
 ## Specifications, Citations & Credits
 
 ### Technical Specifications & Legal References
@@ -2740,7 +2809,7 @@ Entry #39 eliminates every one of those translation gaps inside `al-shader`, `al
 - **[7] Microsoft Corporation.** *Microsoft GDK & Win32 Public Developer Documentation* — Xbox Graphics Texture Layout (`XG` / `XGCreateTextureComputer`), Audio Hardware Acceleration (`AcpHal` / `xapu` / `chad`), `XAudio2`, `XInput` (`XInputGetState`, `XInputSetState`, `XInputGetCapabilities`), `GameInput`, and console media lifecycle interfaces.
 - **[8] Advanced Micro Devices (AMD).** *AMD FidelityFX SDK Open-Source Loader Contract* — `ffxCreateContext`, `ffxDestroyContext`, `ffxQuery`, `ffxDispatch`, quality modes, and Halton jitter guidance. `gpuopen.com/manuals/fidelityfx_sdk/`
 - **[9] European Union & French Republic.** *EU Directive 2009/24/EC (Article 6 — Software Interoperability)*; *French Law No. 2004-575 (LCEN Art. 6-III-2)*; and *General Data Protection Regulation (GDPR)*.
-- **[10] AnotherLayer Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #29, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, `progress/devlog/2026-12-16.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, `m6-async-endurance-hardware.json`, `m6-async-shader-pool-hardware.json`, `m6-hdr-drs-hardware.json`, `m6-wave-ballot-hardware.json`, `m6-csm-indirect-hardware.json`, `m6-gpu-cull-hiz-hardware.json`, `m6-tiled-ssao-hardware.json`, `m6-skinning-particles-hardware.json`, `m6-taa-ibl-hardware.json`, `m7-volumetric-ssr-hardware.json`, `m7-rt-hybrid-hardware.json`, `m7-meshlet-lod-hardware.json`, `m7-full-stack-hardware.json`, `m8-upscaler-hardware.json`, `m8-swapchain-present-hardware.json`, `m8-pe64-boot-hardware.json`, and `m8-d3d12-com-hardware.json`, `m8-full-com-dxbc-hardware.json`, `m8-external-pe64-exec-hardware.json`, and `m5-soak-nero-rtx3070.json` through Entry #39).
+- **[10] AnotherLayer Engineering Ledger.** *Verified Workspace Commits & Live Hardware Telemetry Traces* (`206de9a` through Entry #29, `progress/milestones.json`, `progress/devlog/2026-12-15.json`, `progress/devlog/2026-12-16.json`, and `progress/traces/*.json` including `m4-shader-loops-hardware.json`, `m5-30min-soak-hardware.json`, `m4-3d-graphics-hardware.json`, `m5-mt-vfs-runtime.json`, `m4-shader-expanded-hardware.json`, `m4-shader-cache-ubo-hardware.json`, `m5-e2e-vertical-slice-hardware.json`, `m5-cmd-translate-hardware.json`, `m4-valu-parity-hardware.json`, `m5-render-graph-hardware.json`, `m5-pso-matrix-hardware.json`, `m5-pm4-live-hardware.json`, `m6-first-boot-hardware.json`, `m6-mrt-deferred-hardware.json`, `m6-async-endurance-hardware.json`, `m6-async-shader-pool-hardware.json`, `m6-hdr-drs-hardware.json`, `m6-wave-ballot-hardware.json`, `m6-csm-indirect-hardware.json`, `m6-gpu-cull-hiz-hardware.json`, `m6-tiled-ssao-hardware.json`, `m6-skinning-particles-hardware.json`, `m6-taa-ibl-hardware.json`, `m7-volumetric-ssr-hardware.json`, `m7-rt-hybrid-hardware.json`, `m7-meshlet-lod-hardware.json`, `m7-full-stack-hardware.json`, `m8-upscaler-hardware.json`, `m8-swapchain-present-hardware.json`, `m8-pe64-boot-hardware.json`, and `m8-d3d12-com-hardware.json`, `m8-full-com-dxbc-hardware.json`, `m8-external-pe64-exec-hardware.json`, and `m8-external-pe64-exec-hardware.json`, `m8-dxgi-vk-window-hardware.json`, and `m5-soak-nero-rtx3070.json` through Entry #40).
 
 ### Credits & Acknowledgments
 
@@ -2748,6 +2817,7 @@ Entry #39 eliminates every one of those translation gaps inside `al-shader`, `al
 - **[@arthurvanl](https://github.com/arthurvanl) (Arthur)** — Linux Wayland + Mesa RADV (`AMD Radeon RX 6600`, Vulkan `1.4.363`) hardware verification (`4K RT ON SSIM = 1.000000`, `30`-min soak `6/6` recoveries), `spirv-val` audit ([#7](https://github.com/Androtim/AnotherLayer/issues/7)), and PRs `#8–#14` &amp; `#16–#18` (optional non-Windows D3D12 probes, `OpGroupNonUniformQuadBroadcast`/`QuadSwap` fix, `xg_layout` `BC5`/`BC7`/`3D` mip tests, `--wsi-probe` rapid-resize test, RDNA2 math opcode fixes, Wave64 subgroup size range reporting, `--m4-valu-parity`, and `v_cvt_pkrtz_f16_f32` / `--m4-pkrtz-parity`).
 - **[@Duty188](https://github.com/Duty188)** — Nobara Linux 44 (`NVIDIA RTX 4070`, Vulkan) hardware verification (`30`-min soak `6/6` recoveries, `+0.0000 MiB/min` Healthy), PR `#19` (adaptive live-budget external surge scaling), and diagnosing the parallel `al-rhi --lib` Vulkan test race.
 - **@chemoc** — CachyOS Linux (`NVIDIA GeForce RTX 3060 12 GB`, driver `620.85.02`, Vulkan `1.4.357`) `30`-minute endurance soak verification (`6/6` recoveries, peak `8,106.31 MiB`, `100` evictions, `steady_ols=+0.0000 MiB/min`, `watchdog=Healthy`, `rows_lost=0`) and Linux `M2` GPU bring-up (`al-gpu-probe`) D3D12 fallback fix.
+- **[@PEVsufferer](https://github.com/PEVsufferer)** — RDNA2 `SOP1`/`SOP2`/`MUBUF`/`GLOBAL`/`MIMG` opcode and field-layout fixes checked against AMD's ISA specification with raw-word regression tests, synthetic input unit-test isolation, and Windows 11 + NVIDIA GeForce RTX 3060 Ti `8 GB` shader &amp; ray-query verification ([#24](https://github.com/Androtim/AnotherLayer/pull/24)).
 - **NERO** — Windows 11 Pro 25H2 (`AMD Ryzen 5 3600` + `NVIDIA GeForce RTX 3070 8 GB`, driver `621.47`, Vulkan `1.4.357`, D3D12 `SM 6.7` / `DXR Tier 3`) full verification: `--compat-report` (`READY`), `--demo-window` `600` frames (`60.00 FPS`, `1% Low 56.41`, `1.89%` jitter), and `30`-minute soak PASS (`1,800.00s`, `6/6` recoveries, `+0.0000 MiB/min` Healthy, `0` OOM, `rows_lost=0`).
 - **Traktool** — Independent Compatibility Researcher (hardware/memory forensics on PCIe WC readback cliffs & descriptor pinning, plus `OrviaKnowledge` benchmark schema discussions).
 - **Contributors & Hardware Testers** — Permanently recorded in [`CREDITS.md`](../CREDITS.md).

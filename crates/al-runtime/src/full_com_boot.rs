@@ -1164,11 +1164,6 @@ fn assemble_full_com_code(
     emit_vcall_from(&mut a, DATA_OUT_QUEUE, 14);
     emit_require_s_ok(&mut a, 0xF017);
 
-    emit_vcall_from(&mut a, DATA_OUT_FENCE, 8);
-    a.emit_rip_disp32(&[0x48, 0x89, 0x05], DATA_OUT_FENCE_DONE);
-    a.emit(&[0x48, 0x85, 0xC0]);
-    a.jcc_fail(0x84, 0xF018);
-
     a.emit(&[0x31, 0xC9]);
     emit_mov_edx_u32(&mut a, 1);
     a.emit(&[0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9]);
@@ -1186,6 +1181,11 @@ fn assemble_full_com_code(
 
     a.emit_rip_disp32(&[0x48, 0x8B, 0x0D], DATA_OUT_EVENT);
     a.emit_rip_disp32(&[0xFF, 0x15], iat["CloseHandle"]);
+
+    emit_vcall_from(&mut a, DATA_OUT_FENCE, 8);
+    a.emit_rip_disp32(&[0x48, 0x89, 0x05], DATA_OUT_FENCE_DONE);
+    a.emit(&[0x48, 0x85, 0xC0]);
+    a.jcc_fail(0x84, 0xF018);
 
     emit_mov_edx_u32(&mut a, 1);
     a.emit(&[0x45, 0x31, 0xC0]);

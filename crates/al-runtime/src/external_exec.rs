@@ -3035,7 +3035,7 @@ mod win64_exec {
 
         let (caps, budget, vk_dev, vk_api_version, vk_vendor_id, vk_device_id) = if config.live_gpu
         {
-            let dev = VulkanDevice::new_best_hardware(Some(&recorder))?;
+            let dev = VulkanDevice::new_best_hardware_wsi(Some(&recorder))?;
             let info = dev.adapter_info();
             let ver = info.api_version_string();
             let (vid, did) = (info.vendor_id, info.device_id);

@@ -1125,16 +1125,11 @@ fn assemble_d3d12_com_code(
     emit_vcall_from(&mut a, DATA_OUT_DEVICE, 36);
     emit_require_s_ok(&mut a, 0xE018);
 
-    // 28. queue->Signal(fence, 1) [slot 14], CreateEventW, SetEventOnCompletion [slot 9], WaitForSingleObject
+    // 28. queue->Signal(fence, 1) [slot 14], CreateEventW, SetEventOnCompletion [slot 9], WaitForSingleObject, then verify GetCompletedValue [slot 8]
     a.emit_rip_disp32(&[0x48, 0x8B, 0x15], DATA_OUT_FENCE);
     emit_mov_r8d_u32(&mut a, 1);
     emit_vcall_from(&mut a, DATA_OUT_QUEUE, 14);
     emit_require_s_ok(&mut a, 0xE019);
-
-    emit_vcall_from(&mut a, DATA_OUT_FENCE, 8); // GetCompletedValue
-    a.emit_rip_disp32(&[0x48, 0x89, 0x05], DATA_OUT_FENCE_DONE);
-    a.emit(&[0x48, 0x85, 0xC0]);
-    a.jcc_fail(0x84, 0xE01A);
 
     a.emit(&[0x31, 0xC9]); // xor ecx, ecx
     emit_mov_edx_u32(&mut a, 1);
@@ -1153,6 +1148,11 @@ fn assemble_d3d12_com_code(
 
     a.emit_rip_disp32(&[0x48, 0x8B, 0x0D], DATA_OUT_EVENT);
     a.emit_rip_disp32(&[0xFF, 0x15], iat["CloseHandle"]);
+
+    emit_vcall_from(&mut a, DATA_OUT_FENCE, 8); // GetCompletedValue
+    a.emit_rip_disp32(&[0x48, 0x89, 0x05], DATA_OUT_FENCE_DONE);
+    a.emit(&[0x48, 0x85, 0xC0]);
+    a.jcc_fail(0x84, 0xE01A);
 
     // 29. swapchain->Present(1, 0) [slot 8]
     emit_mov_edx_u32(&mut a, 1);

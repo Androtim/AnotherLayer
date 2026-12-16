@@ -9,6 +9,7 @@
 pub mod async_pool;
 pub mod cache;
 pub mod dxbc;
+pub mod dxil;
 pub mod ir;
 pub mod passes;
 pub mod rdna2;
@@ -32,6 +33,11 @@ pub use dxbc::{
     DxbcResourceBindingDesc, DxbcSignatureElement, DxbcSpirvBinding, DxilHeaderInfo,
     Sm5Instruction, Sm5Opcode, Sm5Operand, Sm5Program, Sm5RegType, DXBC_MAGIC,
     DXIL_LLVM_BITCODE_MAGIC, DXIL_PROGRAM_MAGIC,
+};
+pub use dxil::{
+    build_m8_dxil_compute_dxbc, build_m8_dxil_pixel_dxbc, build_m8_dxil_vertex_dxbc,
+    extract_dxil_spirv_bindings_and_wg, lower_dxil_container_to_spirv, wrap_bitcode_as_dxil_chunk,
+    BitcodeWriter, LoweredDxilShader,
 };
 pub use sm5_spirv::{
     extract_dxbc_spirv_bindings, extract_dxbc_workgroup_size, spirv_binding_for_cbv,

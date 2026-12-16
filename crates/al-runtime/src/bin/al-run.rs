@@ -33,8 +33,9 @@ use al_rhi::{
 };
 use al_runtime::{
     bind_and_prepare_pe64, execute_external_pe64_file, inspect_external_pe64_file,
-    parse_guest_args_string, run_d3d12_com_pipeline, run_full_com_pipeline, run_pe64_boot_pipeline,
-    ExternalExecConfig, PageProtection, RuntimeBindConfig,
+    parse_guest_args_string, run_d3d12_com_pipeline, run_dxgi_window_self_test,
+    run_full_com_pipeline, run_pe64_boot_pipeline, ExternalExecConfig, PageProtection,
+    RuntimeBindConfig,
 };
 use al_shader::{WaveTarget, SHADER_CACHE_VERSION};
 use std::env;
@@ -58,6 +59,8 @@ Usage:
                                                Execute PE64 binary calling real D3D12/DXGI COM vtables -> Vulkan 1.4
   al-run --self-test-full-com [--out <p>] [--png <p>] [--no-gpu]
                                                Execute PE64 binary calling D3D12 (DXBC->SPIR-V+ALSC v2) + XAudio2 + GameInput COM vtables
+  al-run --self-test-dxgi-window [--out <p>] [--png <p>] [--no-gpu]
+                                               Execute 68+ live OS windowed DXGI->Vulkan 1.4 swapchain frames (SM6 DXIL + placed heap + ResizeBuffers)
   al-run --inspect <pe64-path>                 Read-only PE64 header, section, import, .reloc & .pdata ISA audit
   al-run --exec <path.exe> [--inspect-only] [--guest-args \"...\"] [--trace-out <json>] [--no-gpu] [--host-dx]
                                                Inspect or execute a real compiled external PE64 binary
@@ -90,6 +93,11 @@ enum CliCommand {
         png_path: Option<PathBuf>,
     },
     SelfTestFullCom {
+        live_gpu: bool,
+        out_path: Option<PathBuf>,
+        png_path: Option<PathBuf>,
+    },
+    SelfTestDxgiWindow {
         live_gpu: bool,
         out_path: Option<PathBuf>,
         png_path: Option<PathBuf>,
@@ -308,6 +316,17 @@ where
                 });
                 i += 1;
             }
+            "--self-test-dxgi-window" => {
+                if cmd.is_some() {
+                    return Err("specify only one command mode".to_owned());
+                }
+                cmd = Some(CliCommand::SelfTestDxgiWindow {
+                    live_gpu: true,
+                    out_path: None,
+                    png_path: None,
+                });
+                i += 1;
+            }
             "--inspect" => {
                 if cmd.is_some() {
                     return Err("specify only one command mode".to_owned());
@@ -400,7 +419,7 @@ where
                 )
             } else if png_path.is_some() {
                 Err(
-                    "--png is only supported with --self-test-d3d12-com or --self-test-full-com"
+                    "--png is only supported with --self-test-d3d12-com, --self-test-full-com, or --self-test-dxgi-window"
                         .to_owned(),
                 )
             } else if has_demo_opts {
@@ -447,10 +466,28 @@ where
                 })
             }
         }
+        Some(CliCommand::SelfTestDxgiWindow { .. }) => {
+            if json_only {
+                Err(
+                    "--json is only supported with --compat-report or --exec --inspect-only"
+                        .to_owned(),
+                )
+            } else if has_demo_opts {
+                Err("--demo-frames/--width/--height/--present-mode/--fps/--capture require --demo-window".to_owned())
+            } else if has_exec_opts {
+                Err("--inspect-only, --guest-args, and --host-dx require --exec".to_owned())
+            } else {
+                Ok(CliCommand::SelfTestDxgiWindow {
+                    live_gpu,
+                    out_path,
+                    png_path,
+                })
+            }
+        }
         Some(CliCommand::Exec { path, .. }) => {
             if png_path.is_some() {
                 Err(
-                    "--png is only supported with --self-test-d3d12-com or --self-test-full-com"
+                    "--png is only supported with --self-test-d3d12-com, --self-test-full-com, or --self-test-dxgi-window"
                         .to_owned(),
                 )
             } else if has_demo_opts {
@@ -1930,6 +1967,107 @@ fn run_self_test_full_com(
     }
 }
 
+fn run_self_test_dxgi_window(
+    live_gpu: bool,
+    out_path: Option<&Path>,
+    png_path: Option<&Path>,
+) -> ExitCode {
+    match run_dxgi_window_self_test(live_gpu) {
+        Ok(out) => {
+            let r = &out.report;
+            println!(
+                "[self-test-dxgi-window] PASS | {} (Vk {}) | wsi={} headless={} | {}x{} ({}, {})",
+                r.gpu_device_name,
+                r.vulkan_api_version,
+                r.wsi_platform,
+                r.is_headless_fallback,
+                r.width,
+                r.height,
+                r.swapchain_format,
+                r.present_mode,
+            );
+            println!(
+                "  Frames: presented={} com_presents={} | resizes={} zero_min_survivals={} recreates={} | blits={} gfx_fallback={}",
+                r.frames_presented,
+                r.total_com_presents,
+                r.resize_events,
+                r.zero_extent_resize_survivals,
+                r.swapchain_recreate_count,
+                r.blit_count,
+                r.graphics_fallback_count,
+            );
+            println!(
+                "  SM6 DXIL: lowered={} alsc_miss={} alsc_hit={} | placed_bound={} fallback={} | cross_queue_signals={} completed={} | val_err={} runtime_err={} live_com={} | fg_px={} non_black={} wall={} us",
+                r.dxil_shaders_lowered,
+                r.dxil_cache_misses,
+                r.dxil_cache_hits,
+                r.placed_heap_bound_count,
+                r.placed_heap_fallback_count,
+                r.cross_queue_fence_signals,
+                r.cross_queue_fence_completed,
+                r.validation_errors,
+                r.runtime_errors,
+                r.live_com_objects,
+                r.capture_foreground_pixels,
+                r.capture_non_black_pixels,
+                r.wall_time_us,
+            );
+            if let Some(path) = png_path {
+                if let Err(err) = out.write_png(path) {
+                    eprintln!("[self-test-dxgi-window] failed to write PNG: {err}");
+                    return ExitCode::FAILURE;
+                }
+                println!("  PNG render written: {}", path.display());
+            }
+            if let Some(path) = out_path {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        if let Err(err) = fs::create_dir_all(parent) {
+                            eprintln!(
+                                "[self-test-dxgi-window] failed to create parent directory: {err}"
+                            );
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+                if let Err(err) = fs::write(path, out.to_trace_json()) {
+                    eprintln!("[self-test-dxgi-window] failed to write trace file: {err}");
+                    return ExitCode::FAILURE;
+                }
+                println!("  Trace JSON written: {}", path.display());
+            }
+            let live_ok = if r.live_gpu {
+                r.frames_presented >= 64
+                    && r.zero_extent_resize_survivals >= 1
+                    && r.swapchain_recreate_count >= 2
+                    && r.placed_heap_bound_count > 0
+                    && r.placed_heap_fallback_count == 0
+                    && r.capture_foreground_pixels >= 10_000
+                    && r.capture_non_black_pixels > 0
+            } else {
+                true
+            };
+            if live_ok
+                && r.dxil_shaders_lowered >= 4
+                && r.dxil_cache_hits >= 2
+                && r.cross_queue_fence_signals >= 69
+                && r.validation_errors == 0
+                && r.runtime_errors == 0
+                && r.live_com_objects == 0
+            {
+                ExitCode::SUCCESS
+            } else {
+                eprintln!("[self-test-dxgi-window] post-condition assertion failed");
+                ExitCode::FAILURE
+            }
+        }
+        Err(err) => {
+            eprintln!("[self-test-dxgi-window] FAIL: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn run_exec(
     path: &Path,
     inspect_only: bool,
@@ -2093,6 +2231,11 @@ fn main() -> ExitCode {
             out_path,
             png_path,
         }) => run_self_test_full_com(live_gpu, out_path.as_deref(), png_path.as_deref()),
+        Ok(CliCommand::SelfTestDxgiWindow {
+            live_gpu,
+            out_path,
+            png_path,
+        }) => run_self_test_dxgi_window(live_gpu, out_path.as_deref(), png_path.as_deref()),
         Ok(CliCommand::Inspect(path)) => run_inspect(&path),
         Ok(CliCommand::Exec {
             path,
@@ -2215,6 +2358,22 @@ mod tests {
                 live_gpu: false,
                 out_path: Some(PathBuf::from("full.json")),
                 png_path: Some(PathBuf::from("full.png")),
+            }
+        );
+        assert_eq!(
+            parse_cli_args_from([
+                "--self-test-dxgi-window",
+                "--no-gpu",
+                "--out",
+                "win.json",
+                "--png",
+                "win.png",
+            ])
+            .unwrap(),
+            CliCommand::SelfTestDxgiWindow {
+                live_gpu: false,
+                out_path: Some(PathBuf::from("win.json")),
+                png_path: Some(PathBuf::from("win.png")),
             }
         );
         assert!(parse_cli_args_from(["--self-test-pe64", "--png", "bad.png"]).is_err());
