@@ -2637,11 +2637,11 @@ mod os_window {
 
         fn cleanup_proxies(&mut self) {
             unsafe {
-                let destroy = |proxy: &mut *mut c_void, ver: u32| {
+                let destroy = |proxy: &mut *mut c_void, opcode: u32, ver: u32| {
                     if !proxy.is_null() {
                         let _ = (self.state.fns.proxy_marshal_array_flags)(
                             *proxy,
-                            0,
+                            opcode,
                             ptr::null(),
                             ver,
                             WL_MARSHAL_FLAG_DESTROY,
@@ -2650,16 +2650,18 @@ mod os_window {
                         *proxy = ptr::null_mut();
                     }
                 };
-                destroy(&mut self.xdg_toplevel, self.state.xdg_wm_base_ver);
-                destroy(&mut self.xdg_surface, self.state.xdg_wm_base_ver);
-                destroy(&mut self.surface, 4);
+                destroy(&mut self.xdg_toplevel, 0, self.state.xdg_wm_base_ver);
+                destroy(&mut self.xdg_surface, 0, self.state.xdg_wm_base_ver);
+                destroy(&mut self.surface, 0, 4);
                 if !self.state.keyboard.is_null() && self.state.seat_ver >= 3 {
-                    destroy(&mut self.state.keyboard, self.state.seat_ver);
+                    destroy(&mut self.state.keyboard, 0, self.state.seat_ver);
                 }
                 if !self.state.seat.is_null() && self.state.seat_ver >= 5 {
-                    destroy(&mut self.state.seat, self.state.seat_ver);
+                    // wl_seat.release is opcode 3; opcode 0 is get_pointer.
+                    // Spec: https://wayland.app/protocols/wayland#wl_seat:request:release
+                    destroy(&mut self.state.seat, 3, self.state.seat_ver);
                 }
-                destroy(&mut self.state.xdg_wm_base, self.state.xdg_wm_base_ver);
+                destroy(&mut self.state.xdg_wm_base, 0, self.state.xdg_wm_base_ver);
                 if !self.display.is_null() {
                     let _ = (self.state.fns.display_flush)(self.display);
                     (self.state.fns.display_disconnect)(self.display);
