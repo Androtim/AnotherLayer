@@ -807,7 +807,8 @@ mod imp {
         type FnGetDesc1 = unsafe extern "system" fn(*mut ComObj, *mut DxgiAdapterDesc1) -> Hresult;
         let enum_adapters1: FnEnumAdapters1 = unsafe { vtbl_slot(factory, 12) };
 
-        for idx in 0..16u32 {
+        // Spec: https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgifactory1-enumadapters1
+        for idx in 0..=u32::MAX {
             let mut adapter1: *mut ComObj = ptr::null_mut();
             let hr = unsafe { enum_adapters1(factory, idx, &mut adapter1) };
             if hr == DXGI_ERROR_NOT_FOUND || hr != S_OK || adapter1.is_null() {
@@ -896,7 +897,8 @@ mod imp {
             let enum_adapters1: FnEnumAdapters1 = unsafe { vtbl_slot(factory, 12) };
 
             let mut best: Option<(D3D12AdapterInfo, *mut ComObj)> = None;
-            for idx in 0..16u32 {
+            // Spec: https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgifactory1-enumadapters1
+            for idx in 0..=u32::MAX {
                 let mut adapter1: *mut ComObj = ptr::null_mut();
                 let hr = unsafe { enum_adapters1(factory, idx, &mut adapter1) };
                 if hr == DXGI_ERROR_NOT_FOUND || hr != S_OK || adapter1.is_null() {

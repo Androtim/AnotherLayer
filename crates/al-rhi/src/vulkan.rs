@@ -2070,16 +2070,22 @@ impl VulkanDevice {
     /// Opens the best available Vulkan 1.3/1.4 hardware adapter (preferring discrete GPU
     /// meeting `VulkanCapabilities::meets_baseline()`).
     pub fn new_best_hardware(recorder: Option<&FlightRecorder>) -> Result<Self, AlError> {
-        Self::new_best_hardware_inner(false, recorder)
+        Self::open(None, false, recorder)
+    }
+
+    /// Require a physical, dynamically renderable GPU on the first node of this adapter.
+    pub fn new_for_luid(luid: [u8; 8], recorder: Option<&FlightRecorder>) -> Result<Self, AlError> {
+        Self::open(Some(luid), false, recorder)
     }
 
     /// Opens the best available Vulkan 1.3/1.4 hardware adapter with WSI surface and
     /// `VK_KHR_swapchain` extensions enabled whenever supported by the host ICD/driver.
     pub fn new_best_hardware_wsi(recorder: Option<&FlightRecorder>) -> Result<Self, AlError> {
-        Self::new_best_hardware_inner(true, recorder)
+        Self::open(None, true, recorder)
     }
 
-    fn new_best_hardware_inner(
+    fn open(
+        target: Option<[u8; 8]>,
         enable_wsi: bool,
         recorder: Option<&FlightRecorder>,
     ) -> Result<Self, AlError> {
@@ -2128,6 +2134,19 @@ impl VulkanDevice {
             if let Ok((info, dyn_ren, has_push_desc_ext)) =
                 inspect_physical_device(&instance_fns, phys, idx)
             {
+                // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceIDProperties.html
+                // Recheck identity on the new instance, independent of enumeration order.
+                if target.is_some_and(|id| {
+                    id == [0; 8]
+                        || !info.is_hardware_gpu
+                        || !info.luid_valid
+                        || info.adapter_luid != id
+                        || info.device_node_mask != 1
+                        || !dyn_ren
+                        || !info.capabilities.meets_baseline()
+                }) {
+                    continue;
+                }
                 candidates.push((phys, info, dyn_ren, has_push_desc_ext));
             }
         }
