@@ -1115,6 +1115,26 @@ mod win64_abi_mem {
         copy_chars as u32
     }
 
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/minwinbase/ns-minwinbase-win32_find_dataa
+    pub fn write_win32_find_data_a(ptr_val: u64, data: &VfsFindData) -> bool {
+        // WIN32_FIND_DATAA is 320 bytes on Win64 (`CHAR cFileName[260]` + `CHAR cAlternateFileName[14]`).
+        let Some(buf) = guest_mut_slice(ptr_val, 320) else {
+            return false;
+        };
+        buf.fill(0);
+        buf[0..4].copy_from_slice(&data.file_attributes.to_le_bytes());
+        buf[4..12].copy_from_slice(&data.creation_time_100ns.to_le_bytes());
+        buf[12..20].copy_from_slice(&data.last_write_time_100ns.to_le_bytes());
+        buf[20..28].copy_from_slice(&data.last_write_time_100ns.to_le_bytes());
+        let hi = (data.file_size >> 32) as u32;
+        let lo = data.file_size as u32;
+        buf[28..32].copy_from_slice(&hi.to_le_bytes());
+        buf[32..36].copy_from_slice(&lo.to_le_bytes());
+        // cFileName starts at offset 44 (`[u8; 260]`)
+        write_c_str_nul(ptr_val + 44, 260, &data.file_name);
+        true
+    }
+
     pub fn write_win32_find_data_w(ptr_val: u64, data: &VfsFindData) -> bool {
         // WIN32_FIND_DATAW is 592 bytes on Win64.
         let Some(buf) = guest_mut_slice(ptr_val, 592) else {
@@ -1430,10 +1450,21 @@ fn dispatch_iat_call(
                 let Some(val) = sys.get_environment_variable(&var_name, wide, &env.recorder) else {
                     return Ok(0);
                 };
-                let written = if wide {
-                    win64_abi_mem::write_utf16_str_nul(arg1, arg2 as usize, &val)
+                // Spec: https://learn.microsoft.com/en-us/windows/win32/api/processenv/nf-processenv-getenvironmentvariablew
+                // When buffer is NULL or too small, return required length including terminating NUL.
+                let needed = if wide {
+                    val.encode_utf16().count() + 1
                 } else {
-                    win64_abi_mem::write_c_str_nul(arg1, arg2 as usize, &val)
+                    val.len() + 1
+                };
+                let cap = arg2 as usize;
+                if arg1 < 0x10000 || cap < needed {
+                    return Ok(needed as u64);
+                }
+                let written = if wide {
+                    win64_abi_mem::write_utf16_str_nul(arg1, cap, &val)
+                } else {
+                    win64_abi_mem::write_c_str_nul(arg1, cap, &val)
                 };
                 return Ok(u64::from(written));
             }
@@ -1473,7 +1504,12 @@ fn dispatch_iat_call(
                     .vfs_handle();
                 return match vfs.find_first_file(&pat, wide, &env.recorder) {
                     Ok(Some((handle, data))) => {
-                        if win64_abi_mem::write_win32_find_data_w(arg1, &data) {
+                        let ok = if wide {
+                            win64_abi_mem::write_win32_find_data_w(arg1, &data)
+                        } else {
+                            win64_abi_mem::write_win32_find_data_a(arg1, &data)
+                        };
+                        if ok {
                             Ok(handle.0)
                         } else {
                             let _ = vfs.find_close(handle, &env.recorder);
@@ -1499,9 +1535,14 @@ fn dispatch_iat_call(
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .vfs_handle();
                 return match vfs.find_next_file(VfsFindHandle(arg0), wide, &env.recorder) {
-                    Ok(Some(data)) => Ok(u64::from(win64_abi_mem::write_win32_find_data_w(
-                        arg1, &data,
-                    ))),
+                    Ok(Some(data)) => {
+                        let ok = if wide {
+                            win64_abi_mem::write_win32_find_data_w(arg1, &data)
+                        } else {
+                            win64_abi_mem::write_win32_find_data_a(arg1, &data)
+                        };
+                        Ok(u64::from(ok))
+                    }
                     _ => Ok(0),
                 };
             }
@@ -2052,11 +2093,48 @@ fn dispatch_iat_call(
                 }
             }
         }
-        "VirtualProtect" => HleCallArgs::VirtualProtect {
-            addr: arg0,
-            size: arg1,
-            new_protect: arg2 as u32,
-        },
+        "VirtualProtect" => {
+            // Spec: https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualprotect
+            // `lpflOldProtect` (arg3) is required; writes previous protection and returns BOOL.
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            {
+                if arg3 < 0x10000 {
+                    return Ok(0);
+                }
+                let outcome = HleDispatchTable::dispatch_shared(
+                    &env.hle,
+                    Some(&env.rhi),
+                    dll_name,
+                    symbol_name,
+                    HleCallArgs::VirtualProtect {
+                        addr: arg0,
+                        size: arg1,
+                        new_protect: arg2 as u32,
+                    },
+                    &env.recorder,
+                );
+                return match outcome {
+                    Ok(out) => {
+                        let old_prot = match out.value {
+                            HleCallValue::U32(v) => v,
+                            _ => 0,
+                        };
+                        let _ = win64_abi_mem::copy_to_guest(arg3, &old_prot.to_le_bytes());
+                        Ok(1)
+                    }
+                    Err(_) => Ok(0),
+                };
+            }
+            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            {
+                let _ = arg3;
+                HleCallArgs::VirtualProtect {
+                    addr: arg0,
+                    size: arg1,
+                    new_protect: arg2 as u32,
+                }
+            }
+        }
         "VirtualFree" => {
             if arg1 == 0 && arg2 == 0 {
                 HleCallArgs::Free { addr: arg0 }
@@ -2105,11 +2183,23 @@ fn dispatch_iat_call(
             flags: u32::from(arg1 != 0),
         },
         "CreateWaitableTimerExW" => HleCallArgs::CreateWaitableTimer { flags: arg2 as u32 },
-        "SetWaitableTimer" => HleCallArgs::SetWaitableTimer {
-            handle: arg0,
-            due_time_100ns: arg1 as i64,
-            period_ms: arg2 as i32,
-        },
+        "SetWaitableTimer" => {
+            // Spec: https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-setwaitabletimer
+            // `lpDueTime` (arg1) is `const LARGE_INTEGER*`, not a by-value i64.
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            let due_time_100ns = if arg1 >= 0x10000 {
+                unsafe { std::ptr::read_unaligned(arg1 as usize as *const i64) }
+            } else {
+                return Ok(0);
+            };
+            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            let due_time_100ns = arg1 as i64;
+            HleCallArgs::SetWaitableTimer {
+                handle: arg0,
+                due_time_100ns,
+                period_ms: arg2 as i32,
+            }
+        }
         "CancelWaitableTimer" => HleCallArgs::Handle(arg0),
         "AddVectoredExceptionHandler" => HleCallArgs::AddVectoredExceptionHandler {
             first: arg0 as u32,
@@ -2223,4 +2313,32 @@ fn dispatch_iat_call(
         HleCallValue::DStorageQueue(q) => q.0,
         _ => 0,
     })
+}
+
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+mod tests {
+    use super::win64_abi_mem;
+    use al_hle::VfsFindData;
+
+    #[test]
+    fn write_win32_find_data_a_is_320_bytes_and_does_not_overflow() {
+        let mut buf = [0xAAu8; 640];
+        let data = VfsFindData {
+            file_name: "shader.dxil".to_owned(),
+            file_size: 0x0000_0001_0000_1234,
+            file_attributes: 0x20,
+            creation_time_100ns: 100,
+            last_write_time_100ns: 200,
+        };
+        assert!(win64_abi_mem::write_win32_find_data_a(
+            buf.as_mut_ptr() as usize as u64,
+            &data,
+        ));
+        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 0x20);
+        assert_eq!(u32::from_le_bytes(buf[28..32].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(buf[32..36].try_into().unwrap()), 0x1234);
+        assert_eq!(&buf[44..56], b"shader.dxil\0");
+        // Canary bytes past the 320-byte WIN32_FIND_DATAA struct must remain untouched.
+        assert!(buf[320..].iter().all(|&b| b == 0xAA));
+    }
 }

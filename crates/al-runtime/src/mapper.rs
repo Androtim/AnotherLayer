@@ -669,6 +669,11 @@ impl ExecutableThunkArena {
     pub const fn is_finalized(&self) -> bool {
         self.finalized
     }
+
+    #[must_use]
+    pub fn base_addr(&self) -> u64 {
+        self.base.as_ptr() as usize as u64
+    }
 }
 
 impl Drop for ExecutableThunkArena {
