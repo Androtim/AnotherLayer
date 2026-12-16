@@ -21,6 +21,7 @@ pub mod pm4;
 pub mod pso_cache;
 pub mod render_graph;
 pub mod root_spill;
+pub mod skinning_particles;
 pub mod swapchain;
 pub mod tiled_ssao;
 pub mod vulkan;
@@ -144,6 +145,16 @@ pub use root_spill::{
     INLINE_SPILL_PREFIX_BYTES, INLINE_SPILL_PREFIX_DWORDS, PUSH_CONSTANT_BUDGET_BYTES,
     PUSH_CONSTANT_BUDGET_DWORDS, ROOT_SPILL_ALIGN_BYTES, ROOT_SPILL_FLAG_ACTIVE,
     SPILL_TRAILER_BYTES,
+};
+pub use skinning_particles::{
+    build_m6_particle_frag_spv, build_m6_particle_reset_comp_spv, build_m6_particle_sim_comp_spv,
+    build_m6_particle_vert_spv, build_m6_skin_mesh_frag_spv, build_m6_skin_mesh_vert_spv,
+    build_m6_skinning_comp_spv, build_m6_skinning_particles_scene, compute_skeleton_frame_palette,
+    cpu_skin_vertices, cpu_step_particles, execute_m6_skinning_particles,
+    M6SkinningParticlesRunResult, ParticleGpu, ParticleIndirectAndStats, ParticleSimUniforms,
+    SkinPaletteUniforms, SkinSceneUniforms, SkinningParticlesSceneData, VertexRestSkinned,
+    VertexSkinnedOut, M6_PARTICLE_COUNT, M6_SKIN_BONE_COUNT, M6_SKIN_FRAME_COUNT, M6_SKIN_HEIGHT,
+    M6_SKIN_WIDTH,
 };
 pub use swapchain::{
     probe_display_capabilities, DisplayProbeReport, PresentMode, SwapchainBackbufferView,

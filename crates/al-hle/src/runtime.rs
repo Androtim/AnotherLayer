@@ -1419,6 +1419,19 @@ pub enum HleCallArgs {
         slot: u32,
         value: u64,
     },
+    FlsSlot(u32),
+    FlsSet {
+        slot: u32,
+        value: u64,
+    },
+    CreateWaitableTimer {
+        flags: u32,
+    },
+    SetWaitableTimer {
+        handle: u64,
+        due_time_100ns: i64,
+        period_ms: i32,
+    },
     SrwLock(u64),
     ConditionVariable(u64),
     SleepConditionVariableSrw {
@@ -2066,6 +2079,92 @@ impl HleDispatchTable {
                 Ok(HleCallOutcome {
                     disposition: HleCallDisposition::Handled,
                     value: HleCallValue::Bool(ctx.threading.tls_free(slot, recorder)),
+                })
+            }
+            "FlsAlloc" => Ok(HleCallOutcome {
+                disposition: HleCallDisposition::Handled,
+                value: HleCallValue::U32(ctx.threading.fls_alloc(None, recorder)),
+            }),
+            "FlsSetValue" => {
+                let HleCallArgs::FlsSet { slot, value } = args else {
+                    return Err(AlError::invalid_input(
+                        "hle::dispatch",
+                        "FlsSetValue requires HleCallArgs::FlsSet",
+                    ));
+                };
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Bool(ctx.threading.fls_set_value(slot, value, recorder)),
+                })
+            }
+            "FlsGetValue" => {
+                let HleCallArgs::FlsSlot(slot) = args else {
+                    return Err(AlError::invalid_input(
+                        "hle::dispatch",
+                        "FlsGetValue requires HleCallArgs::FlsSlot",
+                    ));
+                };
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::U64(ctx.threading.fls_get_value(slot, recorder)),
+                })
+            }
+            "FlsFree" => {
+                let HleCallArgs::FlsSlot(slot) = args else {
+                    return Err(AlError::invalid_input(
+                        "hle::dispatch",
+                        "FlsFree requires HleCallArgs::FlsSlot",
+                    ));
+                };
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Bool(ctx.threading.fls_free(slot, recorder)),
+                })
+            }
+            "CreateWaitableTimerW" | "CreateWaitableTimerExW" => {
+                let flags = match args {
+                    HleCallArgs::CreateWaitableTimer { flags } => flags,
+                    _ => 0,
+                };
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::U64(
+                        ctx.threading.create_waitable_timer_ex(flags, recorder),
+                    ),
+                })
+            }
+            "SetWaitableTimer" => {
+                let HleCallArgs::SetWaitableTimer {
+                    handle,
+                    due_time_100ns,
+                    period_ms,
+                } = args
+                else {
+                    return Err(AlError::invalid_input(
+                        "hle::dispatch",
+                        "SetWaitableTimer requires HleCallArgs::SetWaitableTimer",
+                    ));
+                };
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Bool(ctx.threading.set_waitable_timer(
+                        handle,
+                        due_time_100ns,
+                        period_ms,
+                        recorder,
+                    )?),
+                })
+            }
+            "CancelWaitableTimer" => {
+                let HleCallArgs::Handle(h) = args else {
+                    return Err(AlError::invalid_input(
+                        "hle::dispatch",
+                        "CancelWaitableTimer requires HleCallArgs::Handle",
+                    ));
+                };
+                Ok(HleCallOutcome {
+                    disposition: HleCallDisposition::Handled,
+                    value: HleCallValue::Bool(ctx.threading.cancel_waitable_timer(h, recorder)),
                 })
             }
             "GetCurrentThreadId" => Ok(HleCallOutcome {
@@ -2776,6 +2875,14 @@ impl HleDispatchTable {
             | "TlsSetValue"
             | "TlsGetValue"
             | "TlsFree"
+            | "FlsAlloc"
+            | "FlsSetValue"
+            | "FlsGetValue"
+            | "FlsFree"
+            | "CreateWaitableTimerW"
+            | "CreateWaitableTimerExW"
+            | "SetWaitableTimer"
+            | "CancelWaitableTimer"
             | "GetCurrentThreadId"
             | "InitializeSRWLock"
             | "AcquireSRWLockExclusive"
@@ -2842,6 +2949,94 @@ impl HleDispatchTable {
                         Ok(HleCallOutcome {
                             disposition: HleCallDisposition::Handled,
                             value: HleCallValue::Bool(threading.tls_free(slot, recorder)),
+                        })
+                    }
+                    "FlsAlloc" => Ok(HleCallOutcome {
+                        disposition: HleCallDisposition::Handled,
+                        value: HleCallValue::U32(threading.fls_alloc(None, recorder)),
+                    }),
+                    "FlsSetValue" => {
+                        let HleCallArgs::FlsSet { slot, value } = args else {
+                            return Err(AlError::invalid_input(
+                                "hle::dispatch_shared",
+                                "FlsSetValue requires HleCallArgs::FlsSet",
+                            ));
+                        };
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::Bool(
+                                threading.fls_set_value(slot, value, recorder),
+                            ),
+                        })
+                    }
+                    "FlsGetValue" => {
+                        let HleCallArgs::FlsSlot(slot) = args else {
+                            return Err(AlError::invalid_input(
+                                "hle::dispatch_shared",
+                                "FlsGetValue requires HleCallArgs::FlsSlot",
+                            ));
+                        };
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::U64(threading.fls_get_value(slot, recorder)),
+                        })
+                    }
+                    "FlsFree" => {
+                        let HleCallArgs::FlsSlot(slot) = args else {
+                            return Err(AlError::invalid_input(
+                                "hle::dispatch_shared",
+                                "FlsFree requires HleCallArgs::TlsSlot",
+                            ));
+                        };
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::Bool(threading.fls_free(slot, recorder)),
+                        })
+                    }
+                    "CreateWaitableTimerW" | "CreateWaitableTimerExW" => {
+                        let flags = match args {
+                            HleCallArgs::CreateWaitableTimer { flags } => flags,
+                            _ => 0,
+                        };
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::U64(
+                                threading.create_waitable_timer_ex(flags, recorder),
+                            ),
+                        })
+                    }
+                    "SetWaitableTimer" => {
+                        let HleCallArgs::SetWaitableTimer {
+                            handle,
+                            due_time_100ns,
+                            period_ms,
+                        } = args
+                        else {
+                            return Err(AlError::invalid_input(
+                                "hle::dispatch_shared",
+                                "SetWaitableTimer requires HleCallArgs::SetWaitableTimer",
+                            ));
+                        };
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::Bool(threading.set_waitable_timer(
+                                handle,
+                                due_time_100ns,
+                                period_ms,
+                                recorder,
+                            )?),
+                        })
+                    }
+                    "CancelWaitableTimer" => {
+                        let HleCallArgs::Handle(h) = args else {
+                            return Err(AlError::invalid_input(
+                                "hle::dispatch_shared",
+                                "CancelWaitableTimer requires HleCallArgs::Handle",
+                            ));
+                        };
+                        Ok(HleCallOutcome {
+                            disposition: HleCallDisposition::Handled,
+                            value: HleCallValue::Bool(threading.cancel_waitable_timer(h, recorder)),
                         })
                     }
                     "GetCurrentThreadId" => Ok(HleCallOutcome {

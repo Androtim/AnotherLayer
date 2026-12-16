@@ -1199,6 +1199,24 @@ fn check_devlog(root: &Path) -> Result<usize, Vec<Violation>> {
         );
     }
 
+    if let Some(val) = load_json(
+        root,
+        "progress/traces/m6-skinning-particles-hardware.json",
+        &mut violations,
+    ) {
+        checked += 1;
+        validate_live_hardware_trace(
+            &val,
+            "progress/traces/m6-skinning-particles-hardware.json",
+            &mut violations,
+        );
+        validate_m6_skinning_particles_trace(
+            &val,
+            "progress/traces/m6-skinning-particles-hardware.json",
+            &mut violations,
+        );
+    }
+
     if violations.is_empty() {
         Ok(checked)
     } else {
@@ -2561,6 +2579,69 @@ fn validate_m6_tiled_ssao_trace(val: &JsonVal, path: &str, violations: &mut Vec<
                 path: path.to_owned(),
                 rule: "devlog-schema",
                 detail: format!("M6 Tiled+SSAO trace requires `{zero_key} == 0`"),
+            }),
+        }
+    }
+}
+
+fn validate_m6_skinning_particles_trace(
+    val: &JsonVal,
+    path: &str,
+    violations: &mut Vec<Violation>,
+) {
+    let Some(obj) = val.as_obj() else {
+        return;
+    };
+    let Some(m6) = obj.get("m6_skinning_particles").and_then(JsonVal::as_obj) else {
+        violations.push(Violation {
+            path: path.to_owned(),
+            rule: "devlog-schema",
+            detail: "M6 Skinning+Particles trace missing `m6_skinning_particles` object".to_owned(),
+        });
+        return;
+    };
+    for (key, min_val) in [
+        ("bone_count", 16.0),
+        ("vertex_count", 2000.0),
+        ("frames_simulated", 30.0),
+        ("particle_count", 4096.0),
+        ("live_particles_drawn", 1.0),
+        ("indirect_vertex_count", 6.0),
+        ("particle_bounces", 1.0),
+        ("particle_respawns", 1.0),
+        ("ssim_vs_cpu_ref", 0.9995),
+    ] {
+        match m6.get(key) {
+            Some(JsonVal::Num(n)) if *n >= min_val => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M6 Skinning+Particles trace requires `{key} >= {min_val}`"),
+            }),
+        }
+    }
+    for (key, max_val) in [("max_pos_error", 1e-4), ("max_normal_error", 1e-4)] {
+        match m6.get(key) {
+            Some(JsonVal::Num(n)) if *n < max_val => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M6 Skinning+Particles trace requires `{key} < {max_val}`"),
+            }),
+        }
+    }
+    for zero_key in [
+        "oob_bone_indices",
+        "skin_nan_inf_count",
+        "nan_inf_pixels",
+        "depth_occlusion_inversions",
+    ] {
+        match m6.get(zero_key) {
+            Some(JsonVal::Num(n)) if *n == 0.0 => {}
+            _ => violations.push(Violation {
+                path: path.to_owned(),
+                rule: "devlog-schema",
+                detail: format!("M6 Skinning+Particles trace requires `{zero_key} == 0`"),
             }),
         }
     }

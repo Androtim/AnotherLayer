@@ -2,6 +2,8 @@
 //!
 //! Implements `CreateThread`, `WaitForSingleObject`, `WaitForMultipleObjects`,
 //! `GetCurrentThreadId`, `TlsAlloc`/`TlsGetValue`/`TlsSetValue`/`TlsFree`,
+//! `FlsAlloc`/`FlsGetValue`/`FlsSetValue`/`FlsFree`,
+//! `CreateWaitableTimerExW`/`SetWaitableTimer`/`CancelWaitableTimer`,
 //! `InitializeSRWLock`/`AcquireSRWLockExclusive`/`ReleaseSRWLockExclusive`,
 //! `CreateEventW`/`SetEvent`/`ResetEvent`, and a pure-stdlib `AsyncWorkerPool`
 //! for concurrent `XTaskQueue` / `XAsync` execution.
@@ -11,20 +13,30 @@
 use al_core::{
     AlError, ErrorKind, FlightRecorder, HleCallDisposition, SubsystemDomain, TelemetryValue,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::cell::RefCell;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle, ThreadId};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const WAIT_OBJECT_0: u32 = 0x0000_0000;
 pub const WAIT_TIMEOUT: u32 = 0x0000_0102;
 pub const WAIT_FAILED: u32 = 0xFFFF_FFFF;
 pub const INFINITE: u32 = 0xFFFF_FFFF;
 pub const TLS_OUT_OF_INDEXES: u32 = 0xFFFF_FFFF;
+pub const FLS_OUT_OF_INDEXES: u32 = 0xFFFF_FFFF;
 pub const CONDITION_VARIABLE_LOCKMODE_SHARED: u32 = 0x0000_0001;
-const MAX_TLS_SLOTS: u32 = 1088;
+pub const CREATE_WAITABLE_TIMER_MANUAL_RESET: u32 = 0x0000_0001;
+pub const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+pub const MAX_TLS_SLOTS: u32 = 1088;
+pub const MAX_FLS_SLOTS: u32 = 4096;
 const ADDRESS_WAIT_SHARDS: usize = 64;
+const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
+
+/// Callback invoked when an FLS slot is freed or when a thread/fiber exits with a non-zero slot value.
+pub type FlsCallback = Arc<dyn Fn(u64) + Send + Sync>;
 
 #[derive(Debug, Default)]
 struct TlsTable {
@@ -32,6 +44,113 @@ struct TlsTable {
     free_slots: Vec<u32>,
     active_slots: BTreeSet<u32>,
     values: HashMap<(ThreadId, u32), u64>,
+}
+
+#[derive(Default)]
+struct FlsTable {
+    next_slot: u32,
+    free_slots: Vec<u32>,
+    callbacks: BTreeMap<u32, Option<FlsCallback>>,
+    values: HashMap<(ThreadId, u32), u64>,
+}
+
+impl std::fmt::Debug for FlsTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FlsTable")
+            .field("next_slot", &self.next_slot)
+            .field("free_slots_len", &self.free_slots.len())
+            .field("active_slots_len", &self.callbacks.len())
+            .field("values_len", &self.values.len())
+            .finish()
+    }
+}
+
+struct ThreadExitCleanupEntry {
+    tls: Weak<Mutex<TlsTable>>,
+    fls: Weak<Mutex<FlsTable>>,
+}
+
+struct ThreadExitRegistry {
+    tid: ThreadId,
+    entries: Vec<ThreadExitCleanupEntry>,
+}
+
+impl Drop for ThreadExitRegistry {
+    fn drop(&mut self) {
+        for entry in &self.entries {
+            if let (Some(tls), Some(fls)) = (entry.tls.upgrade(), entry.fls.upgrade()) {
+                cleanup_thread_tls_fls(self.tid, &tls, &fls);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static THREAD_EXIT_REGISTRY: RefCell<Option<ThreadExitRegistry>> = const { RefCell::new(None) };
+}
+
+fn register_current_thread_cleanup(tls: &Arc<Mutex<TlsTable>>, fls: &Arc<Mutex<FlsTable>>) {
+    let tid = thread::current().id();
+    let tls_ptr = Arc::as_ptr(tls) as usize;
+    let _ = THREAD_EXIT_REGISTRY.try_with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let reg = guard.get_or_insert_with(|| ThreadExitRegistry {
+            tid,
+            entries: Vec::new(),
+        });
+        let already = reg.entries.iter().any(|e| {
+            e.tls
+                .upgrade()
+                .is_some_and(|arc| (Arc::as_ptr(&arc) as usize) == tls_ptr)
+        });
+        if !already {
+            reg.entries.push(ThreadExitCleanupEntry {
+                tls: Arc::downgrade(tls),
+                fls: Arc::downgrade(fls),
+            });
+        }
+    });
+}
+
+fn cleanup_thread_tls_fls(tid: ThreadId, tls: &Mutex<TlsTable>, fls: &Mutex<FlsTable>) {
+    {
+        let mut tbl = tls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tbl.values.retain(|&(t, _), _| t != tid);
+    }
+
+    // Iterate up to 4 passes in case an FLS destructor stores into another FLS slot.
+    for _ in 0..4 {
+        let mut pending: Vec<(FlsCallback, u64)> = Vec::new();
+        {
+            let mut tbl = fls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let matching_slots: Vec<(u32, u64)> = tbl
+                .values
+                .iter()
+                .filter_map(|(&(t, slot), &val)| if t == tid { Some((slot, val)) } else { None })
+                .collect();
+            if matching_slots.is_empty() {
+                break;
+            }
+            for (slot, val) in matching_slots {
+                tbl.values.remove(&(tid, slot));
+                if val != 0 {
+                    if let Some(Some(cb)) = tbl.callbacks.get(&slot) {
+                        pending.push((Arc::clone(cb), val));
+                    }
+                }
+            }
+        }
+        if pending.is_empty() {
+            break;
+        }
+        for (cb, val) in pending {
+            cb(val);
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -142,25 +261,268 @@ struct SemaphoreState {
     cv: Condvar,
 }
 
+#[derive(Debug)]
+struct TimerInner {
+    manual_reset: bool,
+    high_resolution: bool,
+    signaled: bool,
+    generation: u64,
+    period: Option<Duration>,
+}
+
+#[derive(Debug)]
+struct TimerState {
+    inner: Mutex<TimerInner>,
+    cv: Condvar,
+}
+
+#[derive(Clone)]
+struct ScheduledTimerEntry {
+    due: Instant,
+    seq: u64,
+    generation: u64,
+    timer: Weak<TimerState>,
+    any_signal: Weak<(Mutex<u64>, Condvar)>,
+}
+
+impl PartialEq for ScheduledTimerEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.due == other.due && self.seq == other.seq
+    }
+}
+
+impl Eq for ScheduledTimerEntry {}
+
+impl PartialOrd for ScheduledTimerEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ScheduledTimerEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.due
+            .cmp(&other.due)
+            .then_with(|| self.seq.cmp(&other.seq))
+    }
+}
+
+#[derive(Default)]
+struct TimerSchedulerQueue {
+    shutdown: bool,
+    next_seq: u64,
+    heap: BinaryHeap<Reverse<ScheduledTimerEntry>>,
+}
+
+struct TimerScheduler {
+    shared: Arc<(Mutex<TimerSchedulerQueue>, Condvar)>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl std::fmt::Debug for TimerScheduler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TimerScheduler").finish()
+    }
+}
+
+impl TimerScheduler {
+    fn new() -> Self {
+        Self {
+            shared: Arc::new((Mutex::new(TimerSchedulerQueue::default()), Condvar::new())),
+            worker: Mutex::new(None),
+        }
+    }
+
+    fn ensure_started(&self) {
+        let mut worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if worker.is_some() {
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        let handle = thread::Builder::new()
+            .name("al-waitable-timer".to_owned())
+            .spawn(move || Self::worker_loop(shared))
+            .expect("spawn al-waitable-timer thread");
+        *worker = Some(handle);
+    }
+
+    fn worker_loop(shared: Arc<(Mutex<TimerSchedulerQueue>, Condvar)>) {
+        let (lock, cv) = &*shared;
+        loop {
+            let mut due_entries = Vec::new();
+            {
+                let mut q = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                loop {
+                    if q.shutdown {
+                        return;
+                    }
+                    let now = Instant::now();
+                    while let Some(Reverse(top)) = q.heap.peek() {
+                        if top.due <= now {
+                            if let Some(Reverse(entry)) = q.heap.pop() {
+                                due_entries.push(entry);
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    if !due_entries.is_empty() {
+                        break;
+                    }
+                    match q.heap.peek() {
+                        None => {
+                            q = cv
+                                .wait(q)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        }
+                        Some(Reverse(top)) => {
+                            let wait_dur = top.due.saturating_duration_since(Instant::now());
+                            if wait_dur.is_zero() {
+                                continue;
+                            }
+                            let (next_q, _) = cv
+                                .wait_timeout(q, wait_dur)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            q = next_q;
+                        }
+                    }
+                }
+            }
+
+            let mut rearm = Vec::new();
+            for entry in due_entries {
+                let Some(timer) = entry.timer.upgrade() else {
+                    continue;
+                };
+                let fired = {
+                    let mut g = timer
+                        .inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if g.generation != entry.generation {
+                        false
+                    } else {
+                        g.signaled = true;
+                        if g.manual_reset {
+                            timer.cv.notify_all();
+                        } else {
+                            timer.cv.notify_one();
+                        }
+                        if let Some(period) = g.period {
+                            let now = Instant::now();
+                            let next_due = (entry.due + period).max(now);
+                            rearm.push(ScheduledTimerEntry {
+                                due: next_due,
+                                seq: 0,
+                                generation: entry.generation,
+                                timer: entry.timer.clone(),
+                                any_signal: entry.any_signal.clone(),
+                            });
+                        }
+                        true
+                    }
+                };
+                if fired {
+                    if let Some(any_sig) = entry.any_signal.upgrade() {
+                        let (alock, acv) = &*any_sig;
+                        let mut gen = alock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        *gen = gen.wrapping_add(1);
+                        acv.notify_all();
+                    }
+                }
+            }
+
+            if !rearm.is_empty() {
+                let mut q = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !q.shutdown {
+                    for mut item in rearm {
+                        let seq = q.next_seq;
+                        q.next_seq = q.next_seq.wrapping_add(1);
+                        item.seq = seq;
+                        q.heap.push(Reverse(item));
+                    }
+                }
+            }
+        }
+    }
+
+    fn schedule(
+        &self,
+        due: Instant,
+        generation: u64,
+        timer: &Arc<TimerState>,
+        any_signal: &Arc<(Mutex<u64>, Condvar)>,
+    ) {
+        self.ensure_started();
+        let (lock, cv) = &*self.shared;
+        let mut q = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let seq = q.next_seq;
+        q.next_seq = q.next_seq.wrapping_add(1);
+        q.heap.push(Reverse(ScheduledTimerEntry {
+            due,
+            seq,
+            generation,
+            timer: Arc::downgrade(timer),
+            any_signal: Arc::downgrade(any_signal),
+        }));
+        cv.notify_one();
+    }
+}
+
+impl Drop for TimerScheduler {
+    fn drop(&mut self) {
+        {
+            let (lock, cv) = &*self.shared;
+            let mut q = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            q.shutdown = true;
+            cv.notify_all();
+        }
+        let handle = self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(jh) = handle {
+            let _ = jh.join();
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum SyncObject {
     Event(Arc<EventState>),
     Semaphore(Arc<SemaphoreState>),
     Thread(Arc<ThreadState>),
+    Timer(Arc<TimerState>),
 }
 
-/// Thread-safe Win64 thread, synchronization, and dynamic TLS runtime.
+/// Thread-safe Win64 thread, synchronization, dynamic TLS/FLS, and waitable timer runtime.
 #[derive(Debug)]
 pub struct ThreadingRuntime {
     next_handle: Arc<AtomicU64>,
     next_win_tid: AtomicU32,
     tid_map: Mutex<HashMap<ThreadId, u32>>,
-    tls: Mutex<TlsTable>,
+    tls: Arc<Mutex<TlsTable>>,
+    fls: Arc<Mutex<FlsTable>>,
     srw_locks: Mutex<BTreeMap<u64, Arc<SrwLockState>>>,
     cond_vars: Mutex<BTreeMap<u64, Arc<ConditionVariableState>>>,
     addr_wait_shards: Vec<Mutex<BTreeMap<u64, VecDeque<Arc<WaiterNode>>>>>,
     sync_objects: Mutex<BTreeMap<u64, SyncObject>>,
     any_signal: Arc<(Mutex<u64>, Condvar)>,
+    timer_scheduler: TimerScheduler,
 }
 
 impl Default for ThreadingRuntime {
@@ -181,15 +543,20 @@ impl ThreadingRuntime {
             next_handle,
             next_win_tid: AtomicU32::new(1),
             tid_map: Mutex::new(HashMap::new()),
-            tls: Mutex::new(TlsTable {
-                next_slot: 1,
+            tls: Arc::new(Mutex::new(TlsTable {
+                next_slot: 0,
                 ..TlsTable::default()
-            }),
+            })),
+            fls: Arc::new(Mutex::new(FlsTable {
+                next_slot: 0,
+                ..FlsTable::default()
+            })),
             srw_locks: Mutex::new(BTreeMap::new()),
             cond_vars: Mutex::new(BTreeMap::new()),
             addr_wait_shards,
             sync_objects: Mutex::new(BTreeMap::new()),
             any_signal: Arc::new((Mutex::new(0), Condvar::new())),
+            timer_scheduler: TimerScheduler::new(),
         }
     }
 
@@ -246,6 +613,7 @@ impl ThreadingRuntime {
 
     /// Sets the calling thread's value for `slot` (`TlsSetValue`).
     pub fn tls_set_value(&self, slot: u32, value: u64, recorder: &FlightRecorder) -> bool {
+        register_current_thread_cleanup(&self.tls, &self.fls);
         let os_tid = thread::current().id();
         let ok = {
             let mut tbl = self
@@ -298,6 +666,140 @@ impl ThreadingRuntime {
         };
         recorder.record_hle_call("KERNEL32.dll", "TlsFree", HleCallDisposition::Handled);
         ok
+    }
+
+    /// Allocates a Fiber Local Storage slot (`FlsAlloc`) with an optional exit destructor callback.
+    pub fn fls_alloc(&self, callback: Option<FlsCallback>, recorder: &FlightRecorder) -> u32 {
+        let slot = {
+            let mut tbl = self
+                .fls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(reused) = tbl.free_slots.pop() {
+                tbl.callbacks.insert(reused, callback);
+                reused
+            } else if tbl.next_slot < MAX_FLS_SLOTS {
+                let s = tbl.next_slot;
+                tbl.next_slot += 1;
+                tbl.callbacks.insert(s, callback);
+                s
+            } else {
+                FLS_OUT_OF_INDEXES
+            }
+        };
+        recorder.record_hle_call("KERNEL32.dll", "FlsAlloc", HleCallDisposition::Handled);
+        slot
+    }
+
+    /// Sets the calling thread/fiber's value for FLS `slot` (`FlsSetValue`).
+    pub fn fls_set_value(&self, slot: u32, value: u64, recorder: &FlightRecorder) -> bool {
+        register_current_thread_cleanup(&self.tls, &self.fls);
+        let os_tid = thread::current().id();
+        let ok = {
+            let mut tbl = self
+                .fls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if tbl.callbacks.contains_key(&slot) {
+                if value == 0 {
+                    tbl.values.remove(&(os_tid, slot));
+                } else {
+                    tbl.values.insert((os_tid, slot), value);
+                }
+                true
+            } else {
+                false
+            }
+        };
+        recorder.record_hle_call("KERNEL32.dll", "FlsSetValue", HleCallDisposition::Handled);
+        ok
+    }
+
+    /// Reads the calling thread/fiber's value for FLS `slot` (`FlsGetValue`), defaulting to `0`.
+    pub fn fls_get_value(&self, slot: u32, recorder: &FlightRecorder) -> u64 {
+        let os_tid = thread::current().id();
+        let val = {
+            let tbl = self
+                .fls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if tbl.callbacks.contains_key(&slot) {
+                tbl.values.get(&(os_tid, slot)).copied().unwrap_or(0)
+            } else {
+                0
+            }
+        };
+        recorder.record_hle_call("KERNEL32.dll", "FlsGetValue", HleCallDisposition::Handled);
+        val
+    }
+
+    /// Frees an FLS slot (`FlsFree`), invoking its destructor for every thread/fiber holding a non-zero value.
+    pub fn fls_free(&self, slot: u32, recorder: &FlightRecorder) -> bool {
+        let (ok, callback, values_to_destroy) = {
+            let mut tbl = self
+                .fls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cb_opt) = tbl.callbacks.remove(&slot) {
+                let mut vals = Vec::new();
+                tbl.values.retain(|&(_, s), &mut v| {
+                    if s == slot {
+                        if v != 0 {
+                            vals.push(v);
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                });
+                tbl.free_slots.push(slot);
+                (true, cb_opt, vals)
+            } else {
+                (false, None, Vec::new())
+            }
+        };
+        if let Some(cb) = callback {
+            for val in values_to_destroy {
+                cb(val);
+            }
+        }
+        recorder.record_hle_call("KERNEL32.dll", "FlsFree", HleCallDisposition::Handled);
+        ok
+    }
+
+    /// Explicitly runs TLS cleanup and FLS destructors for the calling thread.
+    pub fn notify_current_thread_exit(&self) {
+        cleanup_thread_tls_fls(thread::current().id(), &self.tls, &self.fls);
+    }
+
+    /// Returns the number of currently allocated TLS slots.
+    #[must_use]
+    pub fn active_tls_slot_count(&self) -> usize {
+        self.tls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_slots
+            .len()
+    }
+
+    /// Returns the number of live `(ThreadId, slot)` entries in the dynamic TLS value table.
+    #[must_use]
+    pub fn tls_value_entry_count(&self) -> usize {
+        self.tls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values
+            .len()
+    }
+
+    /// Returns the number of live `(ThreadId, slot)` entries in the FLS value table.
+    #[must_use]
+    pub fn fls_value_entry_count(&self) -> usize {
+        self.fls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values
+            .len()
     }
 
     fn get_or_create_srw(&self, lock_addr: u64) -> Arc<SrwLockState> {
@@ -804,6 +1306,141 @@ impl ThreadingRuntime {
         ok
     }
 
+    /// `CreateWaitableTimerExW` / `CreateWaitableTimerW` shim returning an opaque waitable timer handle.
+    pub fn create_waitable_timer_ex(&self, flags: u32, recorder: &FlightRecorder) -> u64 {
+        let id = self.next_handle.fetch_add(1, Ordering::Relaxed);
+        let manual_reset = (flags & CREATE_WAITABLE_TIMER_MANUAL_RESET) != 0;
+        let high_resolution = (flags & CREATE_WAITABLE_TIMER_HIGH_RESOLUTION) != 0;
+        let timer = Arc::new(TimerState {
+            inner: Mutex::new(TimerInner {
+                manual_reset,
+                high_resolution,
+                signaled: false,
+                generation: 0,
+                period: None,
+            }),
+            cv: Condvar::new(),
+        });
+        self.sync_objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, SyncObject::Timer(timer));
+        recorder.record_hle_call(
+            "KERNEL32.dll",
+            "CreateWaitableTimerExW",
+            HleCallDisposition::Handled,
+        );
+        id
+    }
+
+    /// `SetWaitableTimer` shim supporting relative 100-ns due times (`< 0`), immediate (`0`),
+    /// absolute Win32 FILETIME due times (`> 0`), and optional periodic firing (`period_ms > 0`).
+    pub fn set_waitable_timer(
+        &self,
+        handle: u64,
+        due_time_100ns: i64,
+        period_ms: i32,
+        recorder: &FlightRecorder,
+    ) -> Result<bool, AlError> {
+        if period_ms < 0 {
+            return Err(AlError::invalid_input(
+                "hle::threading",
+                format!("SetWaitableTimer invalid negative period_ms={period_ms}"),
+            ));
+        }
+        let obj = self
+            .sync_objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&handle)
+            .cloned();
+        let Some(SyncObject::Timer(timer)) = obj else {
+            recorder.record_hle_call(
+                "KERNEL32.dll",
+                "SetWaitableTimer",
+                HleCallDisposition::Handled,
+            );
+            return Ok(false);
+        };
+
+        let now = Instant::now();
+        let due = if due_time_100ns == 0 {
+            now
+        } else if due_time_100ns < 0 {
+            let rel_ns = due_time_100ns.unsigned_abs().saturating_mul(100);
+            now + Duration::from_nanos(rel_ns)
+        } else {
+            let target_ft = due_time_100ns as u64;
+            let now_unix_100ns = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| (d.as_nanos() / 100) as u64)
+                .unwrap_or(0);
+            let now_ft = WINDOWS_TO_UNIX_EPOCH_100NS.saturating_add(now_unix_100ns);
+            if target_ft <= now_ft {
+                now
+            } else {
+                now + Duration::from_nanos((target_ft - now_ft).saturating_mul(100))
+            }
+        };
+
+        let generation = {
+            let mut g = timer
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.signaled = false;
+            g.generation = g.generation.wrapping_add(1);
+            g.period = if period_ms > 0 {
+                Some(Duration::from_millis(period_ms as u64))
+            } else {
+                None
+            };
+            g.generation
+        };
+        let _high_res = timer
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .high_resolution;
+
+        self.timer_scheduler
+            .schedule(due, generation, &timer, &self.any_signal);
+
+        recorder.record_hle_call(
+            "KERNEL32.dll",
+            "SetWaitableTimer",
+            HleCallDisposition::Handled,
+        );
+        Ok(true)
+    }
+
+    /// `CancelWaitableTimer` shim halting future expirations while leaving the current signaled state intact.
+    pub fn cancel_waitable_timer(&self, handle: u64, recorder: &FlightRecorder) -> bool {
+        let obj = self
+            .sync_objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&handle)
+            .cloned();
+        let ok = if let Some(SyncObject::Timer(timer)) = obj {
+            let mut g = timer
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.generation = g.generation.wrapping_add(1);
+            g.period = None;
+            true
+        } else {
+            false
+        };
+        recorder.record_hle_call(
+            "KERNEL32.dll",
+            "CancelWaitableTimer",
+            HleCallDisposition::Handled,
+        );
+        ok
+    }
+
     /// `CreateSemaphoreW` shim returning an opaque handle.
     pub fn create_semaphore(
         &self,
@@ -933,6 +1570,7 @@ impl ThreadingRuntime {
                     map.insert(thread::current().id(), win_tid);
                 }
                 let exit_code = entry();
+                cleanup_thread_tls_fls(thread::current().id(), &runtime_ref.tls, &runtime_ref.fls);
                 {
                     let mut g = state_ref
                         .inner
@@ -1014,6 +1652,20 @@ impl ThreadingRuntime {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .completed
+            }
+            SyncObject::Timer(timer) => {
+                let mut g = timer
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if g.signaled {
+                    if !g.manual_reset {
+                        g.signaled = false;
+                    }
+                    true
+                } else {
+                    false
+                }
             }
         }
     }
@@ -1239,6 +1891,13 @@ impl ThreadingRuntime {
                 if let Some(jh) = join {
                     let _ = jh.join();
                 }
+            } else if let SyncObject::Timer(timer) = obj {
+                let mut g = timer
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                g.generation = g.generation.wrapping_add(1);
+                g.period = None;
             }
             recorder.record_hle_call("KERNEL32.dll", "CloseHandle", HleCallDisposition::Handled);
             true
@@ -1359,6 +2018,43 @@ fn wait_single_obj(obj: &SyncObject, timeout_ms: u32) -> u32 {
                         }
                     }
                 }
+            }
+            WAIT_OBJECT_0
+        }
+        SyncObject::Timer(timer) => {
+            let mut g = timer
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !g.signaled {
+                if timeout_ms == 0 {
+                    return WAIT_TIMEOUT;
+                }
+                match deadline {
+                    None => {
+                        g = timer
+                            .cv
+                            .wait(g)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    Some(dl) => {
+                        let rem = dl.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            return WAIT_TIMEOUT;
+                        }
+                        let (next_g, tr) = timer
+                            .cv
+                            .wait_timeout(g, rem)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        g = next_g;
+                        if tr.timed_out() && !g.signaled {
+                            return WAIT_TIMEOUT;
+                        }
+                    }
+                }
+            }
+            if !g.manual_reset {
+                g.signaled = false;
             }
             WAIT_OBJECT_0
         }
@@ -1890,5 +2586,290 @@ mod tests {
             "8-thread 4,800-handoff stress exceeded bounded latency: {elapsed:?}"
         );
         assert_eq!(rec.snapshot(256).rows_lost, 0);
+    }
+
+    #[test]
+    fn tls_1088_slot_limit_and_reuse_semantics() {
+        let rt = Arc::new(ThreadingRuntime::default());
+        let rec = test_recorder();
+
+        let mut slots = Vec::with_capacity(MAX_TLS_SLOTS as usize);
+        for i in 0..MAX_TLS_SLOTS {
+            let s = rt.tls_alloc(&rec);
+            assert_ne!(s, TLS_OUT_OF_INDEXES, "slot {i} should succeed");
+            assert!(rt.tls_set_value(s, u64::from(i) + 1000, &rec));
+            slots.push(s);
+        }
+        assert_eq!(rt.active_tls_slot_count(), MAX_TLS_SLOTS as usize);
+
+        // 1,089th slot must fail cleanly with TLS_OUT_OF_INDEXES.
+        assert_eq!(rt.tls_alloc(&rec), TLS_OUT_OF_INDEXES);
+
+        // Free one slot and verify reuse initializes to 0.
+        let freed = slots[42];
+        assert!(rt.tls_free(freed, &rec));
+        assert!(!rt.tls_free(freed, &rec));
+        assert_eq!(rt.tls_get_value(freed, &rec), 0);
+
+        let reused = rt.tls_alloc(&rec);
+        assert_eq!(reused, freed);
+        assert_eq!(rt.tls_get_value(reused, &rec), 0);
+        assert_eq!(rt.tls_alloc(&rec), TLS_OUT_OF_INDEXES);
+
+        for s in slots {
+            assert!(rt.tls_free(s, &rec));
+        }
+        assert_eq!(rt.active_tls_slot_count(), 0);
+        assert_eq!(rt.tls_value_entry_count(), 0);
+        assert_eq!(rec.snapshot(4096).rows_lost, 0);
+    }
+
+    #[test]
+    fn fls_destructors_fire_on_fls_free_and_thread_exit() {
+        let rt = Arc::new(ThreadingRuntime::default());
+        let rec = test_recorder();
+
+        let destroyed_free = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let df_c = Arc::clone(&destroyed_free);
+        let slot_free = rt.fls_alloc(
+            Some(Arc::new(move |val| {
+                df_c.lock().unwrap().push(val);
+            })),
+            &rec,
+        );
+        assert_ne!(slot_free, FLS_OUT_OF_INDEXES);
+
+        // Null values (0) must NOT trigger destructor on FlsFree.
+        let slot_zero = rt.fls_alloc(
+            Some(Arc::new(|val| {
+                panic!("zero FLS slot should not invoke destructor, got {val}");
+            })),
+            &rec,
+        );
+        assert!(rt.fls_set_value(slot_zero, 0, &rec));
+        assert!(rt.fls_free(slot_zero, &rec));
+
+        // Non-zero value on main thread fires destructor during FlsFree.
+        assert!(rt.fls_set_value(slot_free, 0xCAFE_BABE_0001, &rec));
+        assert_eq!(rt.fls_get_value(slot_free, &rec), 0xCAFE_BABE_0001);
+        assert!(rt.fls_free(slot_free, &rec));
+        assert_eq!(*destroyed_free.lock().unwrap(), vec![0xCAFE_BABE_0001]);
+
+        // Test destructor invocation on both CreateThread and raw std::thread::spawn exit.
+        let destroyed_exit = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let de_c = Arc::clone(&destroyed_exit);
+        let slot_exit = rt.fls_alloc(
+            Some(Arc::new(move |val| {
+                de_c.lock().unwrap().push(val);
+            })),
+            &rec,
+        );
+
+        let rt_c1 = Arc::clone(&rt);
+        let rec_c1 = rec.clone();
+        let (th, _) = rt
+            .spawn_thread(
+                "fls-createthread",
+                Box::new(move || {
+                    assert!(rt_c1.fls_set_value(slot_exit, 0x1111_2222, &rec_c1));
+                    assert_eq!(rt_c1.fls_get_value(slot_exit, &rec_c1), 0x1111_2222);
+                    0
+                }),
+                &rec,
+            )
+            .unwrap();
+        assert_eq!(rt.wait_for_single_object(th, INFINITE, &rec), WAIT_OBJECT_0);
+        assert!(rt.close_handle(th, &rec));
+
+        let rt_c2 = Arc::clone(&rt);
+        let rec_c2 = rec.clone();
+        let raw_jh = thread::spawn(move || {
+            assert!(rt_c2.fls_set_value(slot_exit, 0x3333_4444, &rec_c2));
+            assert_eq!(rt_c2.fls_get_value(slot_exit, &rec_c2), 0x3333_4444);
+        });
+        raw_jh.join().unwrap();
+
+        let mut got = destroyed_exit.lock().unwrap().clone();
+        got.sort_unstable();
+        assert_eq!(got, vec![0x1111_2222, 0x3333_4444]);
+        assert!(rt.fls_free(slot_exit, &rec));
+        assert_eq!(rt.fls_value_entry_count(), 0);
+        assert_eq!(rec.snapshot(128).rows_lost, 0);
+    }
+
+    #[test]
+    fn eight_thread_tls_fls_isolation_and_destructor_stress() {
+        const THREADS: usize = 8;
+        const SLOTS_PER_KIND: usize = 16;
+
+        let rt = Arc::new(ThreadingRuntime::default());
+        let rec = test_recorder();
+
+        let mut tls_slots = Vec::with_capacity(SLOTS_PER_KIND);
+        let mut fls_slots = Vec::with_capacity(SLOTS_PER_KIND);
+        let dtor_calls = Arc::new(AtomicU64::new(0));
+        let dtor_checksum = Arc::new(AtomicU64::new(0));
+
+        for _ in 0..SLOTS_PER_KIND {
+            let ts = rt.tls_alloc(&rec);
+            assert_ne!(ts, TLS_OUT_OF_INDEXES);
+            tls_slots.push(ts);
+
+            let calls_c = Arc::clone(&dtor_calls);
+            let sum_c = Arc::clone(&dtor_checksum);
+            let fs = rt.fls_alloc(
+                Some(Arc::new(move |v| {
+                    calls_c.fetch_add(1, Ordering::Relaxed);
+                    sum_c.fetch_add(v, Ordering::Relaxed);
+                })),
+                &rec,
+            );
+            assert_ne!(fs, FLS_OUT_OF_INDEXES);
+            fls_slots.push(fs);
+        }
+
+        let start_gate = rt.create_event(true, false, &rec);
+        let mut expected_sum = 0u64;
+        let mut thread_handles = Vec::with_capacity(THREADS);
+
+        for t_idx in 0..THREADS as u64 {
+            let rt_c = Arc::clone(&rt);
+            let rec_c = rec.clone();
+            let tls_c = tls_slots.clone();
+            let fls_c = fls_slots.clone();
+            for s_idx in 0..SLOTS_PER_KIND as u64 {
+                expected_sum = expected_sum.wrapping_add((t_idx + 1) * 10_000 + s_idx + 1);
+            }
+            let (h, _) = rt
+                .spawn_thread(
+                    &format!("tls-fls-stress-{t_idx}"),
+                    Box::new(move || {
+                        assert_eq!(
+                            rt_c.wait_for_single_object(start_gate, INFINITE, &rec_c),
+                            WAIT_OBJECT_0
+                        );
+                        // Verify fresh thread sees 0 across all TLS & FLS slots (zero cross-thread leaks).
+                        for &ts in &tls_c {
+                            assert_eq!(rt_c.tls_get_value(ts, &rec_c), 0);
+                        }
+                        for &fs in &fls_c {
+                            assert_eq!(rt_c.fls_get_value(fs, &rec_c), 0);
+                        }
+
+                        // Write unique per-(thread, slot) values across multiple rounds.
+                        for round in 0..4u64 {
+                            for (s_idx, (&ts, &fs)) in tls_c.iter().zip(fls_c.iter()).enumerate() {
+                                let tval = ((t_idx + 1) << 32) | (round << 16) | (s_idx as u64 + 1);
+                                let fval = if round == 3 {
+                                    (t_idx + 1) * 10_000 + (s_idx as u64) + 1
+                                } else {
+                                    ((t_idx + 1) << 24) | (round << 8) | (s_idx as u64 + 1)
+                                };
+                                assert!(rt_c.tls_set_value(ts, tval, &rec_c));
+                                assert!(rt_c.fls_set_value(fs, fval, &rec_c));
+                            }
+                            thread::yield_now();
+                            for (s_idx, (&ts, &fs)) in tls_c.iter().zip(fls_c.iter()).enumerate() {
+                                let tval = ((t_idx + 1) << 32) | (round << 16) | (s_idx as u64 + 1);
+                                let fval = if round == 3 {
+                                    (t_idx + 1) * 10_000 + (s_idx as u64) + 1
+                                } else {
+                                    ((t_idx + 1) << 24) | (round << 8) | (s_idx as u64 + 1)
+                                };
+                                assert_eq!(rt_c.tls_get_value(ts, &rec_c), tval);
+                                assert_eq!(rt_c.fls_get_value(fs, &rec_c), fval);
+                            }
+                        }
+                        0
+                    }),
+                    &rec,
+                )
+                .unwrap();
+            thread_handles.push(h);
+        }
+
+        assert!(rt.set_event(start_gate, &rec));
+        assert_eq!(
+            rt.wait_for_multiple_objects(&thread_handles, true, INFINITE, &rec),
+            WAIT_OBJECT_0
+        );
+        for h in thread_handles {
+            assert!(rt.close_handle(h, &rec));
+        }
+        assert!(rt.close_handle(start_gate, &rec));
+
+        // 100% destructor invocation on thread exit (8 threads * 16 slots = 128 calls).
+        assert_eq!(
+            dtor_calls.load(Ordering::SeqCst),
+            (THREADS * SLOTS_PER_KIND) as u64
+        );
+        assert_eq!(dtor_checksum.load(Ordering::SeqCst), expected_sum);
+        // Zero leaked per-thread values after threads exit.
+        assert_eq!(rt.tls_value_entry_count(), 0);
+        assert_eq!(rt.fls_value_entry_count(), 0);
+
+        for ts in tls_slots {
+            assert!(rt.tls_free(ts, &rec));
+        }
+        for fs in fls_slots {
+            assert!(rt.fls_free(fs, &rec));
+        }
+        assert_eq!(rec.snapshot(4096).rows_lost, 0);
+    }
+
+    #[test]
+    fn waitable_timer_oneshot_periodic_cancel_and_wait_multiple() {
+        let rt = Arc::new(ThreadingRuntime::default());
+        let rec = test_recorder();
+
+        // 1) High-res one-shot auto-reset timer (15 ms = -150_000 * 100ns).
+        let t_oneshot = rt.create_waitable_timer_ex(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, &rec);
+        assert_eq!(rt.wait_for_single_object(t_oneshot, 0, &rec), WAIT_TIMEOUT);
+        assert!(rt.set_waitable_timer(t_oneshot, -150_000, 0, &rec).unwrap());
+        assert_eq!(
+            rt.wait_for_single_object(t_oneshot, 2_000, &rec),
+            WAIT_OBJECT_0
+        );
+        // Auto-reset must consume signal after first WaitForSingleObject.
+        assert_eq!(rt.wait_for_single_object(t_oneshot, 0, &rec), WAIT_TIMEOUT);
+
+        // 2) Manual-reset periodic timer (immediate due = 0, period = 15 ms).
+        let t_manual = rt.create_waitable_timer_ex(
+            CREATE_WAITABLE_TIMER_MANUAL_RESET | CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            &rec,
+        );
+        assert!(rt.set_waitable_timer(t_manual, 0, 15, &rec).unwrap());
+        assert_eq!(
+            rt.wait_for_single_object(t_manual, 1_000, &rec),
+            WAIT_OBJECT_0
+        );
+        // Manual-reset stays signaled across repeated waits until Cancel/Set.
+        assert_eq!(rt.wait_for_single_object(t_manual, 0, &rec), WAIT_OBJECT_0);
+        assert!(rt.cancel_waitable_timer(t_manual, &rec));
+
+        // 3) Auto-reset periodic timer fires multiple ticks and WaitForMultipleObjects picks it up.
+        let t_periodic = rt.create_waitable_timer_ex(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, &rec);
+        let ev_never = rt.create_event(true, false, &rec);
+        assert!(rt
+            .set_waitable_timer(t_periodic, -100_000, 15, &rec)
+            .unwrap());
+        for _ in 0..3 {
+            let w = rt.wait_for_multiple_objects(&[ev_never, t_periodic], false, 2_000, &rec);
+            assert_eq!(w, WAIT_OBJECT_0 + 1);
+        }
+        assert!(rt.cancel_waitable_timer(t_periodic, &rec));
+
+        // 4) Cancelled future timer does not fire.
+        let t_cancel = rt.create_waitable_timer_ex(0, &rec);
+        assert!(rt.set_waitable_timer(t_cancel, -300_000, 0, &rec).unwrap());
+        assert!(rt.cancel_waitable_timer(t_cancel, &rec));
+        assert_eq!(rt.wait_for_single_object(t_cancel, 45, &rec), WAIT_TIMEOUT);
+
+        assert!(rt.close_handle(t_oneshot, &rec));
+        assert!(rt.close_handle(t_manual, &rec));
+        assert!(rt.close_handle(t_periodic, &rec));
+        assert!(rt.close_handle(t_cancel, &rec));
+        assert!(rt.close_handle(ev_never, &rec));
+        assert_eq!(rec.snapshot(128).rows_lost, 0);
     }
 }

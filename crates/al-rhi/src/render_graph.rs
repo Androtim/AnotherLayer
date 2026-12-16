@@ -342,6 +342,8 @@ type FnCreateComputePipelines = unsafe extern "system" fn(
     *mut VkPipeline,
 ) -> VkResult;
 type FnCmdDispatch = unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32);
+type FnCmdDrawIndirect =
+    unsafe extern "system" fn(VkCommandBuffer, VkBuffer, VkDeviceSize, u32, u32);
 type FnCmdDrawIndexedIndirect =
     unsafe extern "system" fn(VkCommandBuffer, VkBuffer, VkDeviceSize, u32, u32);
 pub(crate) type FnCmdPipelineBarrier2 =
@@ -360,6 +362,7 @@ pub(crate) struct GraphVkFns {
     pub cmd_bind_descriptor_sets: FnCmdBindDescriptorSets,
     pub create_compute_pipelines: FnCreateComputePipelines,
     pub cmd_dispatch: FnCmdDispatch,
+    pub cmd_draw_indirect: FnCmdDrawIndirect,
     pub cmd_draw_indexed_indirect: FnCmdDrawIndexedIndirect,
     pub cmd_pipeline_barrier2: FnCmdPipelineBarrier2,
 }
@@ -385,6 +388,7 @@ impl GraphVkFns {
             cmd_bind_descriptor_sets: device_proc(gdpa, dev, b"vkCmdBindDescriptorSets\0")?,
             create_compute_pipelines: device_proc(gdpa, dev, b"vkCreateComputePipelines\0")?,
             cmd_dispatch: device_proc(gdpa, dev, b"vkCmdDispatch\0")?,
+            cmd_draw_indirect: device_proc(gdpa, dev, b"vkCmdDrawIndirect\0")?,
             cmd_draw_indexed_indirect: device_proc(gdpa, dev, b"vkCmdDrawIndexedIndirect\0")?,
             cmd_pipeline_barrier2: device_proc(gdpa, dev, b"vkCmdPipelineBarrier2\0")?,
         })

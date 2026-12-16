@@ -818,7 +818,15 @@
     statsWrap.innerHTML = "";
 
     let stats = [];
-    if (run.id === "m6_tiled_ssao" && data.m6_tiled_ssao) {
+    if (run.id === "m6_skinning_particles" && data.m6_skinning_particles) {
+      const sp = data.m6_skinning_particles;
+      stats = [
+        ["16-Bone Compute Skinning", `${sp.vertex_count.toLocaleString()} verts · ${sp.frames_simulated} frames · pos err ${sp.max_pos_error.toExponential(2)}`, "is-blue"],
+        ["GPU Particle Compaction", `${sp.live_particles_drawn.toLocaleString()}/${sp.particle_count.toLocaleString()} live · ${sp.particle_bounces} bounces · ${sp.particle_respawns} respawns`, "is-emerald"],
+        ["CPU Reference Parity", `SSIM ${sp.ssim_vs_cpu_ref.toFixed(6)} (${sp.diff_pixels} diff px · ${sp.oob_bone_indices} OOB)`, "is-amber"],
+        ["GPU Time & Integrity", `${sp.gpu_us} µs · ${sp.nan_inf_pixels} NaN · ${sp.depth_occlusion_inversions} inv`, "is-violet"],
+      ];
+    } else if (run.id === "m6_tiled_ssao" && data.m6_tiled_ssao) {
       const ts = data.m6_tiled_ssao;
       stats = [
         ["16x16 Tiled Light Cull", `${ts.avg_lights_per_tile.toFixed(2)}/${ts.light_count} avg (max ${ts.max_lights_per_tile})`, "is-blue"],
@@ -945,6 +953,29 @@
   }
 
   function buildRtx4060TiBreakdown(run, data) {
+    if (run.id === "m6_skinning_particles" && data.m6_skinning_particles) {
+      const sp = data.m6_skinning_particles;
+      const livePct = (sp.live_particles_drawn / Math.max(1, sp.particle_count)) * 100;
+      return {
+        title: "M6 Compute Skeletal Skinning & GPU Particle Indirect Draw",
+        subtitle: `${sp.width}x${sp.height} · ${sp.bone_count} bones (${sp.vertex_count.toLocaleString()} verts, ${sp.frames_simulated} frames) · ${sp.particle_count.toLocaleString()} physics particles -> vkCmdDrawIndirect`,
+        bars: [
+          { label: "16-Bone Compute Skinning Accuracy", pct: 100, valueText: `pos err ${sp.max_pos_error.toFixed(8)} · normal err ${sp.max_normal_error.toFixed(8)} · ${sp.oob_bone_indices} OOB`, tone: "var(--chart-workload)" },
+          { label: "GPU Particle Atomic Compaction", pct: livePct, valueText: `${sp.live_particles_drawn.toLocaleString()}/${sp.particle_count.toLocaleString()} compacted (${sp.particle_bounces} bounces, ${sp.particle_respawns} respawns)`, tone: "var(--chart-used)" },
+          { label: "CPU-Skinned Reference Parity", pct: sp.ssim_vs_cpu_ref * 100, valueText: `SSIM ${sp.ssim_vs_cpu_ref.toFixed(6)} · ${sp.diff_pixels} diff px (max ch ${sp.max_channel_diff})`, tone: "var(--chart-clamp)" },
+          { label: "Pipeline Execution & Depth Safety", pct: 100, valueText: `${sp.gpu_us} µs GPU · ${sp.nan_inf_pixels} NaN/Inf · ${sp.depth_occlusion_inversions} inv`, tone: "var(--chart-ext)" },
+        ],
+        footer: `Indirect cmd: vertexCount=${sp.indirect_vertex_count}, instanceCount=${sp.indirect_instance_count} · Particle pos err: ${sp.particle_max_pos_error.toFixed(8)} · Barriers: ${sp.emitted_barriers}/${sp.raw_barriers}`,
+        readout: [
+          ["Skeleton & Mesh", `${sp.bone_count} bones · ${sp.vertex_count.toLocaleString()} verts (${sp.triangle_count.toLocaleString()} tris)`, null],
+          ["Skinning Max Error", `pos ${sp.max_pos_error.toFixed(8)} / nrm ${sp.max_normal_error.toFixed(8)}`, "pill-pass"],
+          ["Live Indirect Particles", `${sp.live_particles_drawn.toLocaleString()} / ${sp.particle_count.toLocaleString()} (cmd ${sp.indirect_vertex_count}:${sp.indirect_instance_count})`, "pill-pass"],
+          ["Physics Events (30f)", `${sp.particle_bounces} bounces · ${sp.particle_respawns} respawns`, "pill-pass"],
+          ["CPU Reference Parity", `SSIM ${sp.ssim_vs_cpu_ref.toFixed(6)} (${sp.diff_pixels} diff)`, "pill-pass"],
+          ["GPU Time & Integrity", `${sp.gpu_us} µs · 0 NaN/Inf · 0 inv`, "pill-pass"],
+        ],
+      };
+    }
     if (run.id === "m6_tiled_ssao" && data.m6_tiled_ssao) {
       const ts = data.m6_tiled_ssao;
       const cullingSavingsPct = (1 - ts.avg_lights_per_tile / Math.max(1, ts.light_count)) * 100;

@@ -83,8 +83,10 @@ pub use sys_services::{
     DEFAULT_LOCAL_USER_ID, WIN32_QPC_FREQUENCY_HZ,
 };
 pub use threading::{
-    AsyncWorkerPool, ThreadingRuntime, CONDITION_VARIABLE_LOCKMODE_SHARED, INFINITE,
-    TLS_OUT_OF_INDEXES, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    AsyncWorkerPool, FlsCallback, ThreadingRuntime, CONDITION_VARIABLE_LOCKMODE_SHARED,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CREATE_WAITABLE_TIMER_MANUAL_RESET, FLS_OUT_OF_INDEXES,
+    INFINITE, MAX_FLS_SLOTS, MAX_TLS_SLOTS, TLS_OUT_OF_INDEXES, WAIT_FAILED, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 pub use vfs::{SeekOrigin, VfsHandle, VfsMount, VfsRouter};
 pub use video_bridge::{
@@ -1656,5 +1658,133 @@ mod tests {
         assert_eq!(aio.open_port_count(), 0);
         assert_eq!(rec.snapshot(64).rows_lost, 0);
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn hle_dispatch_shared_fls_and_waitable_timer() {
+        use std::sync::{Arc, Mutex};
+        let rec = test_recorder();
+        let ctx = Arc::new(Mutex::new(
+            HleRuntimeContext::new(HleRuntimeConfig::default()).unwrap(),
+        ));
+
+        let HleCallValue::U32(fls_slot) = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "KERNEL32.dll",
+            "FlsAlloc",
+            HleCallArgs::None,
+            &rec,
+        )
+        .unwrap()
+        .value
+        else {
+            panic!("expected u32 fls slot");
+        };
+        assert_ne!(fls_slot, FLS_OUT_OF_INDEXES);
+
+        let set_ok = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "KERNEL32.dll",
+            "FlsSetValue",
+            HleCallArgs::FlsSet {
+                slot: fls_slot,
+                value: 0xDEAD_BEEF_1234,
+            },
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(set_ok.value, HleCallValue::Bool(true));
+
+        let get_val = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "KERNEL32.dll",
+            "FlsGetValue",
+            HleCallArgs::FlsSlot(fls_slot),
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(get_val.value, HleCallValue::U64(0xDEAD_BEEF_1234));
+
+        let free_ok = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "KERNEL32.dll",
+            "FlsFree",
+            HleCallArgs::FlsSlot(fls_slot),
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(free_ok.value, HleCallValue::Bool(true));
+
+        let HleCallValue::U64(timer_h) = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "KERNEL32.dll",
+            "CreateWaitableTimerExW",
+            HleCallArgs::CreateWaitableTimer {
+                flags: CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            },
+            &rec,
+        )
+        .unwrap()
+        .value
+        else {
+            panic!("expected u64 timer handle");
+        };
+
+        let set_timer = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "KERNEL32.dll",
+            "SetWaitableTimer",
+            HleCallArgs::SetWaitableTimer {
+                handle: timer_h,
+                due_time_100ns: -50_000, // 5 ms relative
+                period_ms: 0,
+            },
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(set_timer.value, HleCallValue::Bool(true));
+
+        let wait_res = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "KERNEL32.dll",
+            "WaitForSingleObject",
+            HleCallArgs::WaitSingle {
+                handle: timer_h,
+                timeout_ms: 2_000,
+            },
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(wait_res.value, HleCallValue::U32(WAIT_OBJECT_0));
+
+        let cancel_res = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "KERNEL32.dll",
+            "CancelWaitableTimer",
+            HleCallArgs::Handle(timer_h),
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(cancel_res.value, HleCallValue::Bool(true));
+
+        let close_res = HleDispatchTable::dispatch_shared(
+            &ctx,
+            None,
+            "KERNEL32.dll",
+            "CloseHandle",
+            HleCallArgs::Handle(timer_h),
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(close_res.value, HleCallValue::Bool(true));
+        assert_eq!(rec.snapshot(64).rows_lost, 0);
     }
 }

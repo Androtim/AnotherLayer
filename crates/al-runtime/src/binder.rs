@@ -1103,6 +1103,21 @@ fn dispatch_iat_call(
             value: arg1,
         },
         "TlsGetValue" | "TlsFree" => HleCallArgs::TlsSlot(arg0 as u32),
+        "FlsSetValue" => HleCallArgs::FlsSet {
+            slot: arg0 as u32,
+            value: arg1,
+        },
+        "FlsGetValue" | "FlsFree" => HleCallArgs::FlsSlot(arg0 as u32),
+        "CreateWaitableTimerW" => HleCallArgs::CreateWaitableTimer {
+            flags: u32::from(arg1 != 0),
+        },
+        "CreateWaitableTimerExW" => HleCallArgs::CreateWaitableTimer { flags: arg2 as u32 },
+        "SetWaitableTimer" => HleCallArgs::SetWaitableTimer {
+            handle: arg0,
+            due_time_100ns: arg1 as i64,
+            period_ms: arg2 as i32,
+        },
+        "CancelWaitableTimer" => HleCallArgs::Handle(arg0),
         "InitializeSRWLock"
         | "AcquireSRWLockExclusive"
         | "ReleaseSRWLockExclusive"
