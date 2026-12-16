@@ -560,6 +560,22 @@ fn build_sm66_bindless_heap_cs_dxbc() -> Vec<u8> {
     build_dxbc_container(&[(b"DXIL", &dxil_chunk)])
 }
 
+// Spec: https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/wavegetlanecount
+// Spec: https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/waveallsum
+fn expected_wave_active_sum(lane_count: u32, group_threads: u32) -> u32 {
+    // With lane = tid % lane_count, this 32-thread group fills each smaller
+    // wave. On Wave64 only lanes 0..31 contribute to WaveActiveSum.
+    let active_lanes = lane_count.min(group_threads);
+    active_lanes * (active_lanes - 1) / 2
+}
+
+#[test]
+fn wave_active_sum_for_32_threads() {
+    for (width, expected) in [(4, 6), (8, 28), (16, 120), (32, 496), (64, 496)] {
+        assert_eq!(expected_wave_active_sum(width, 32), expected, "Wave{width}");
+    }
+}
+
 #[test]
 fn sm66_dxil_wave_intrinsics_execute_live_on_vulkan_gpu() {
     let Ok(vk_dev) = VulkanDevice::new_best_hardware_wsi(None) else {
@@ -664,7 +680,7 @@ fn sm66_dxil_wave_intrinsics_execute_live_on_vulkan_gpu() {
         (4..=64).contains(&lane0_cnt) && lane0_cnt.is_power_of_two(),
         "unexpected WaveGetLaneCount: {lane0_cnt}"
     );
-    let expected_active_sum = lane0_cnt * (lane0_cnt - 1) / 2;
+    let expected_active_sum = expected_wave_active_sum(lane0_cnt, cs.workgroup_size[0]);
     for tid in 0..32u32 {
         let base = (tid as usize) * 16;
         let lane_idx = u32::from_le_bytes(raw[base..base + 4].try_into().unwrap());
