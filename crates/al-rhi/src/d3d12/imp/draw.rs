@@ -4,10 +4,13 @@
 // Spec: https://github.com/microsoft/DirectX-Headers/blob/bd514ce9b0c3504610e27a5d51a2f9c31063c281/include/directx/d3d12.idl#L3425-L3577
 
 use super::*;
+use crate::oracle::{
+    build_oracle_clear_color, build_oracle_gradient_triangle, CommandList, CommandOp,
+};
 use std::time::Duration;
-#[cfg(test)]
+
+mod graphics;
 mod pso;
-#[cfg(test)]
 mod shader;
 
 fn failure(message: impl Into<String>) -> AlError {
@@ -397,13 +400,24 @@ impl D3D12Device {
         allocator: &mut GpuResourceAllocator,
         recorder: Option<&FlightRecorder>,
     ) -> Result<OracleFrameOutput, AlError> {
-        self.oracle(allocator, recorder)
+        self.oracle(allocator, recorder, build_oracle_clear_color(), 0)
+    }
+
+    /// Records both the front and back triangles in a single hardware draw.
+    pub fn execute_oracle_gradient_triangle(
+        &mut self,
+        allocator: &mut GpuResourceAllocator,
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<OracleFrameOutput, AlError> {
+        self.oracle(allocator, recorder, build_oracle_gradient_triangle(), 1)
     }
 
     fn oracle(
         &mut self,
         allocator: &mut GpuResourceAllocator,
         recorder: Option<&FlightRecorder>,
+        commands: CommandList,
+        frame_index: u64,
     ) -> Result<OracleFrameOutput, AlError> {
         if self.pending.is_some() {
             return Err(failure(
@@ -437,7 +451,18 @@ impl D3D12Device {
             D3D12_RESOURCE_STATE_COMMON,
             D3D12_RESOURCE_STATE_RENDER_TARGET,
         );
-        let clear_rgba = [0.2f32, 0.4, 0.8, 1.0];
+        let (clear_rgba, pipeline, draws) = match commands.ops.as_slice() {
+            [CommandOp::SetPipeline { pipeline }, CommandOp::ClearColor { rgba }] => {
+                (rgba, pipeline, &[][..])
+            }
+            [CommandOp::ClearColor { rgba }, CommandOp::SetPipeline { pipeline }, draws @ ..]
+                if !draws.is_empty() =>
+            {
+                (rgba, pipeline, draws)
+            }
+            _ => return Err(failure("Unexpected oracle command sequence")),
+        };
+        let scene = &pipeline.label;
         // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-createrendertargetview
         // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-clearrendertargetview
         // Spec: https://github.com/microsoft/DirectX-Headers/blob/bd514ce9b0c3504610e27a5d51a2f9c31063c281/include/directx/d3d12.idl#L4049-L4128
@@ -460,6 +485,9 @@ impl D3D12Device {
             ) = vtbl_slot(list, 48);
             view(device, target, ptr::null(), rtv);
             clear(list, rtv, clear_rgba.as_ptr(), 0, ptr::null());
+        }
+        if !draws.is_empty() {
+            graphics::record(&mut objects, device, list, rtv, pipeline, draws)?;
         }
         transition(
             list,
@@ -502,7 +530,7 @@ impl D3D12Device {
             let wall_us = start.elapsed().as_micros().max(1) as u64;
             let frame_ms = (wall_us as f64 / 1000.0).max(0.05);
             rec.record_frame_sample(frame_ms, wall_us, wall_us, 1, 0);
-            rec.record_visual_hash("d3d12_oracle_clear_color", 0, &hash_hex);
+            rec.record_visual_hash(&format!("d3d12_{scene}"), frame_index, &hash_hex);
             let mut fields = BTreeMap::new();
             fields.insert(
                 "backend".to_owned(),
@@ -521,7 +549,7 @@ impl D3D12Device {
                 "d3d12.oracle_frame",
                 Some(wall_us),
                 format!(
-                    "Live D3D12 GPU `oracle_clear_color` (64x64) hash={hash_hex} sha256={}",
+                    "Live D3D12 GPU `{scene}` (64x64) hash={hash_hex} sha256={}",
                     &sha_hex[..16]
                 ),
                 fields,
@@ -529,15 +557,15 @@ impl D3D12Device {
         }
 
         Ok(OracleFrameOutput {
-            scene: "oracle_clear_color".to_owned(),
-            frame_index: 0,
+            scene: scene.clone(),
+            frame_index,
             width: w,
             height: h,
             framebuffer_rgba8: fb,
             fnv1a_64: hash,
             fnv1a_64_hex: hash_hex,
             sha256_hex: sha_hex,
-            draw_calls: 0,
+            draw_calls: u64::from(!draws.is_empty()),
             barriers: 2,
         })
     }
