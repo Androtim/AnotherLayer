@@ -2892,7 +2892,10 @@ impl VulkanDevice {
                 .find(|(i, mt)| type_filter & (1u32 << i) != 0 && mt.property_flags & mask == mask)
                 .map(|(i, mt)| (i as u32, mt.property_flags))
         };
-        find(preferred).or_else(|| find(required))
+        // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceMemoryProperties.html
+        // Every returned memory type must satisfy all `required` property flags, even on the
+        // preferred pass (e.g. when `preferred == 0` or omits `required` bits).
+        find(preferred | required).or_else(|| find(required))
     }
 
     pub(crate) fn find_memory_type(
@@ -4670,5 +4673,69 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn select_memory_type_always_enforces_required_flags_on_preferred_pass() {
+        let types = [
+            VkMemoryType {
+                property_flags: 0, // System RAM (neither device-local nor host-visible)
+                heap_index: 0,
+            },
+            VkMemoryType {
+                property_flags: VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                heap_index: 1,
+            },
+            VkMemoryType {
+                property_flags: VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                    | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                heap_index: 0,
+            },
+            VkMemoryType {
+                property_flags: VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                    | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+                    | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                heap_index: 0,
+            },
+        ];
+        // preferred == 0 with required == DEVICE_LOCAL must select VRAM (1), never type 0.
+        let (idx, flags) = VulkanDevice::select_memory_type(
+            &types,
+            0b1111,
+            0,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        )
+        .expect("device-local type");
+        assert_eq!(idx, 1);
+        assert_ne!(flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+
+        // preferred omitting required bits must still require `preferred | required`.
+        let (idx2, _) = VulkanDevice::select_memory_type(
+            &types,
+            0b1111,
+            VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        )
+        .expect("host-cached visible type");
+        assert_eq!(idx2, 3);
+
+        // If preferred | required is unavailable, fall back to required only.
+        let (idx3, _) = VulkanDevice::select_memory_type(
+            &types,
+            0b0111, // exclude type 3
+            VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        )
+        .expect("host-visible fallback");
+        assert_eq!(idx3, 2);
+
+        // If no type satisfies required, return None.
+        assert!(VulkanDevice::select_memory_type(
+            &types,
+            0b0001,
+            0,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        )
+        .is_none());
     }
 }
