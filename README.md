@@ -61,7 +61,7 @@ cargo deny check licenses
 ## Engineering Notebook & Collaborator Starter Issues
 
 - [`docs/ENGINEERING_NOTEBOOK.md`](./docs/ENGINEERING_NOTEBOOK.md) — Chronological, append-only low-level developer lab notebook covering early bring-up (`M0`–`M4`) with verified RTX 4060 Ti telemetry, citations, and credits.
-- [`docs/ENGINEERING_NOTEBOOK.pdf`](./docs/ENGINEERING_NOTEBOOK.pdf) — Print-ready PDF edition with crisp inline vector SVG diagrams (`< 800 KB`).
+- [`docs/ENGINEERING_NOTEBOOK.pdf`](./docs/ENGINEERING_NOTEBOOK.pdf) — Print-ready PDF edition with crisp inline vector SVG diagrams.
 - [`docs/STARTER_ISSUES.md`](./docs/STARTER_ISSUES.md) — Scoped collaborator starter issues ready for public opening (Linux AMD RX 7900 XTX, RDNA2 loops, D3D12 parity, endurance soak, XG BC5/BC7 tests, Wayland/X11 WSI).
 
 ## Documentation & Governance
