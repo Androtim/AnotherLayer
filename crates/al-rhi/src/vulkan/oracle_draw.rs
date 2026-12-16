@@ -1,5 +1,10 @@
 //! Resources owned by one synchronous M2 submission, including partial setup.
+use super::oracle_texture::Texture;
 use super::*;
+use crate::oracle::{
+    build_oracle_gradient_triangle, build_oracle_textured_quad, CommandOp, CullMode,
+    OracleTextureHandle, ResourceState, ViewportRect, WindingOrder,
+};
 
 // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkResult.html
 const VK_ERROR_DEVICE_LOST: VkResult = -4;
@@ -11,6 +16,7 @@ pub(super) struct OracleDraw {
     buffers: Vec<(VkBuffer, VkDeviceMemory)>,
     images: Vec<(VkImage, VkDeviceMemory)>,
     views: Vec<VkImageView>,
+    pub(super) texture: Option<Texture>,
     shaders: Vec<VkShaderModule>,
     pub(super) layout: VkPipelineLayout,
     pub(super) pipeline: VkPipeline,
@@ -18,7 +24,7 @@ pub(super) struct OracleDraw {
     pending: VkFence,
 }
 
-fn check(op: &str, result: VkResult) -> Result<(), AlError> {
+pub(super) fn check(op: &str, result: VkResult) -> Result<(), AlError> {
     if result == VK_SUCCESS {
         Ok(())
     } else {
@@ -259,6 +265,9 @@ impl OracleDraw {
             }
             (f.destroy_pipeline)(d, self.pipeline, ptr::null());
             (f.destroy_pipeline_layout)(d, self.layout, ptr::null());
+            if let Some(texture) = self.texture {
+                texture.destroy(d);
+            }
             for shader in self.shaders {
                 (f.destroy_shader_module)(d, shader, ptr::null());
             }
@@ -339,10 +348,150 @@ fn with_readback_budget(
     charge
 }
 
+// Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkVertexInputAttributeDescription.html
+// vec2 and vec4 fetched at byte offsets 0 and 8 with stride 24.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct GpuVertex {
+    pos_ndc: [f32; 2],
+    varying: [f32; 4],
+}
+
+impl GpuVertex {
+    fn new(pos: [f32; 2], varying: [f32; 4]) -> Self {
+        Self {
+            pos_ndc: pos.map(|v| 2.0 * v / ORACLE_TARGET_SIZE as f32 - 1.0),
+            varying,
+        }
+    }
+}
+
+pub(super) struct Geometry {
+    pub clear: [f32; 4],
+    pub scissor: VkRect2D,
+    pub vertices: [GpuVertex; 6],
+}
+
+// Expand the two canonical triangles in index order. Reject unsupported
+// scene changes instead of silently drawing obsolete hard-coded values.
+pub(super) fn geometry(texture: Option<VkImage>) -> Result<Geometry, AlError> {
+    let list = match texture {
+        Some(image) => build_oracle_textured_quad(OracleTextureHandle(image)),
+        None => build_oracle_gradient_triangle(),
+    };
+    let invalid = || AlError::invalid_input("rhi::vulkan", "unsupported oracle geometry");
+    let [CommandOp::ClearColor { rgba }, CommandOp::SetPipeline { pipeline }, first, second] =
+        list.ops.as_slice()
+    else {
+        return Err(invalid());
+    };
+    let viewport = ViewportRect {
+        x: 0,
+        y: 0,
+        width: ORACLE_TARGET_SIZE,
+        height: ORACLE_TARGET_SIZE,
+    };
+    let cull_mode = if texture.is_some() {
+        CullMode::None
+    } else {
+        CullMode::Back
+    };
+    if pipeline.viewport != viewport
+        || pipeline.front_face != WindingOrder::CounterClockwise
+        || pipeline.cull_mode != cull_mode
+    {
+        return Err(invalid());
+    }
+    let clip = pipeline.scissor.ok_or_else(invalid)?;
+    let mut vertices = [GpuVertex::new([0.0; 2], [0.0; 4]); 6];
+    if let Some(image) = texture {
+        let CommandOp::Barrier {
+            resource_id,
+            before: ResourceState::CopyDest,
+            after: ResourceState::ShaderResource,
+        } = first
+        else {
+            return Err(invalid());
+        };
+        let CommandOp::DrawTexturedQuad {
+            rect,
+            texture,
+            uv_min,
+            uv_max,
+            tint,
+        } = second
+        else {
+            return Err(invalid());
+        };
+        if *resource_id != image || texture.0 != image || *tint != [1.0; 4] {
+            return Err(invalid());
+        }
+        let x = [rect.x, rect.x + rect.width];
+        let y = [rect.y, rect.y + rect.height];
+        let u = [uv_min[0], uv_max[0]];
+        let v = [uv_min[1], uv_max[1]];
+        // The triangle vertex shader passes location 1 through unchanged.
+        // For this scene the first two lanes carry normalized UVs.
+        vertices = [(0, 0), (0, 1), (1, 0), (1, 0), (0, 1), (1, 1)]
+            .map(|(i, j)| GpuVertex::new([x[i] as f32, y[j] as f32], [u[i], v[j], 0.0, 1.0]));
+    } else {
+        for (op, triangle) in [first, second]
+            .into_iter()
+            .zip(vertices.chunks_exact_mut(3))
+        {
+            let CommandOp::DrawIndexedTriangle {
+                vertices: source,
+                indices,
+            } = op
+            else {
+                return Err(invalid());
+            };
+            for (out, &index) in triangle.iter_mut().zip(indices) {
+                let v = source.get(index as usize).ok_or_else(invalid)?;
+                *out = GpuVertex::new(v.position_px, v.color_rgba8.map(|b| f32::from(b) / 255.0));
+            }
+        }
+    }
+    Ok(Geometry {
+        clear: *rgba,
+        scissor: VkRect2D {
+            offset: [clip.x as i32, clip.y as i32],
+            extent: [clip.width, clip.height],
+        },
+        vertices,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::allocator::AllocatorConfig;
+
+    #[test]
+    fn quad_maps_normalized_uv_to_the_scissored_rectangle() {
+        let scene = geometry(Some(42)).unwrap();
+        assert_eq!(scene.scissor.offset, [8, 8]);
+        assert_eq!(scene.scissor.extent, [48, 48]);
+        for v in scene.vertices {
+            for axis in 0..2 {
+                let t = v.varying[axis];
+                assert!(t == 0.0 || t == 1.0);
+                assert_eq!(v.pos_ndc[axis], t * 1.5 - 0.75);
+            }
+        }
+    }
+
+    #[test]
+    fn gradient_preserves_screen_space_winding_and_scissor() {
+        let scene = geometry(None).unwrap();
+        assert_eq!(scene.scissor.offset, [4, 4]);
+        assert_eq!(scene.scissor.extent, [56, 56]);
+        let v = scene.vertices;
+        assert_eq!(v[0].pos_ndc, [0.0, -0.8125]);
+        assert_eq!(v[1].pos_ndc, [-0.75, 0.8125]);
+        assert_eq!(v[2].pos_ndc, [0.75, 0.8125]);
+        assert_eq!(v[3].varying, [1.0; 4]);
+    }
 
     #[test]
     fn readback_charges_one_tight_frame_and_rejects_excess_before_submit() {

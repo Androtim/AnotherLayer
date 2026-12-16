@@ -10,6 +10,7 @@
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html
 
 mod oracle_draw;
+mod oracle_texture;
 
 use crate::allocator::GpuResourceAllocator;
 use crate::async_compute::{
@@ -23,7 +24,7 @@ use crate::{
 use al_core::{
     AlError, ErrorKind, FlightRecorder, SubsystemDomain, TelemetryMemoryClass, TelemetryValue,
 };
-use oracle_draw::OracleDraw;
+use oracle_draw::{geometry, GpuVertex, OracleDraw};
 use std::collections::BTreeMap;
 use std::ffi::{c_void, CStr, CString};
 use std::mem::{size_of, zeroed};
@@ -212,6 +213,8 @@ pub(crate) const VK_SHADER_STAGE_COMPUTE_BIT: VkFlags = 0x20;
 pub(crate) const VK_VERTEX_INPUT_RATE_VERTEX: u32 = 0;
 pub(crate) const VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: u32 = 3;
 pub(crate) const VK_POLYGON_MODE_FILL: u32 = 0;
+// Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkCullModeFlagBits.html
+const VK_CULL_MODE_NONE: VkFlags = 0;
 pub(crate) const VK_CULL_MODE_BACK_BIT: VkFlags = 0x2;
 pub(crate) const VK_FRONT_FACE_COUNTER_CLOCKWISE: u32 = 0;
 pub(crate) const VK_COMPARE_OP_LESS: u32 = 1;
@@ -3081,6 +3084,7 @@ impl VulkanDevice {
     }
 
     fn submit_with_fence(&self, cmd: VkCommandBuffer) -> Result<VkFence, AlError> {
+        // SAFETY: cmd is recording outside rendering and belongs to this queue family.
         let res = unsafe { (self.device_fns.end_command_buffer)(cmd) };
         if res != VK_SUCCESS {
             return Err(AlError::new(
@@ -3095,6 +3099,7 @@ impl VulkanDevice {
             flags: 0,
         };
         let mut fence: VkFence = VK_NULL_HANDLE;
+        // SAFETY: valid unsignaled fence description and writable output.
         let res = unsafe {
             (self.device_fns.create_fence)(self.device, &fence_info, ptr::null(), &mut fence)
         };
@@ -3117,6 +3122,7 @@ impl VulkanDevice {
             signal_semaphore_count: 0,
             p_signal_semaphores: ptr::null(),
         };
+        // SAFETY: one executable buffer, an unused fence and serialized queue access.
         let sub_res =
             unsafe { (self.device_fns.queue_submit)(self.graphics_queue, 1, &submit, fence) };
         if sub_res != VK_SUCCESS {
@@ -3136,6 +3142,7 @@ impl VulkanDevice {
         // SAFETY: synchronously retire this submission before releasing the fence.
         let wait_res =
             unsafe { (self.device_fns.wait_for_fences)(self.device, 1, &fence, VK_TRUE, u64::MAX) };
+        // SAFETY: the blocking wait retired the fence or the device was lost.
         unsafe { (self.device_fns.destroy_fence)(self.device, fence, ptr::null()) };
         if wait_res != VK_SUCCESS {
             return Err(AlError::new(
@@ -3189,6 +3196,7 @@ impl VulkanDevice {
                 image,
                 subresource_range: range,
             };
+            // SAFETY: the new color image covers this single mip and layer.
             unsafe {
                 (self.device_fns.cmd_pipeline_barrier)(
                     cmd,
@@ -3207,6 +3215,7 @@ impl VulkanDevice {
             let clear = VkClearColorValue {
                 float32: [0.2, 0.4, 0.8, 1.0],
             };
+            // SAFETY: the image now has the transfer destination layout and usage.
             unsafe {
                 (self.device_fns.cmd_clear_color_image)(
                     cmd,
@@ -3236,6 +3245,7 @@ impl VulkanDevice {
                     layer_count: 1,
                 },
             };
+            // SAFETY: make the clear visible to the following transfer on this queue.
             unsafe {
                 (self.device_fns.cmd_pipeline_barrier)(
                     cmd,
@@ -3312,6 +3322,24 @@ impl VulkanDevice {
         allocator: &mut GpuResourceAllocator,
         recorder: Option<&FlightRecorder>,
     ) -> Result<OracleFrameOutput, AlError> {
+        self.execute_oracle_draw(false, allocator, recorder)
+    }
+
+    /// Upload and sample the canonical RGBA8 checkerboard in a live indexed draw.
+    pub fn execute_oracle_textured_quad(
+        &mut self,
+        allocator: &mut GpuResourceAllocator,
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<OracleFrameOutput, AlError> {
+        self.execute_oracle_draw(true, allocator, recorder)
+    }
+
+    fn execute_oracle_draw(
+        &mut self,
+        textured: bool,
+        allocator: &mut GpuResourceAllocator,
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<OracleFrameOutput, AlError> {
         if !self.dynamic_rendering_enabled {
             return Err(AlError::new(
                 ErrorKind::Unsupported,
@@ -3325,57 +3353,15 @@ impl VulkanDevice {
         let h = ORACLE_TARGET_SIZE;
         self.retire_pending_draw()?;
 
-        // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkVertexInputAttributeDescription.html
-        // vec2 and vec4 fetched at byte offsets 0 and 8 with stride 24.
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct GpuVertex {
-            pos_ndc: [f32; 2],
-            color: [f32; 4],
-        }
-
-        let px_to_ndc = |x: f32, y: f32| -> [f32; 2] { [(x / 32.0) - 1.0, (y / 32.0) - 1.0] };
-        let u8_to_f32 = |c: [u8; 4]| -> [f32; 4] {
-            [
-                f32::from(c[0]) / 255.0,
-                f32::from(c[1]) / 255.0,
-                f32::from(c[2]) / 255.0,
-                f32::from(c[3]) / 255.0,
-            ]
+        let (label, frame_index) = if textured {
+            ("oracle_textured_quad", 2)
+        } else {
+            ("oracle_gradient_triangle", 1)
         };
-
-        let vertices = [
-            // Front-facing CCW gradient triangle in Y-down screen space.
-            GpuVertex {
-                pos_ndc: px_to_ndc(32.0, 6.0),
-                color: u8_to_f32([255, 64, 64, 255]),
-            },
-            GpuVertex {
-                pos_ndc: px_to_ndc(8.0, 58.0),
-                color: u8_to_f32([64, 255, 96, 255]),
-            },
-            GpuVertex {
-                pos_ndc: px_to_ndc(56.0, 58.0),
-                color: u8_to_f32([64, 128, 255, 255]),
-            },
-            // Back-facing CW triangle (hardware backface cull must discard).
-            GpuVertex {
-                pos_ndc: px_to_ndc(12.0, 12.0),
-                color: [1.0, 1.0, 1.0, 1.0],
-            },
-            GpuVertex {
-                pos_ndc: px_to_ndc(52.0, 12.0),
-                color: [1.0, 1.0, 1.0, 1.0],
-            },
-            GpuVertex {
-                pos_ndc: px_to_ndc(32.0, 48.0),
-                color: [1.0, 1.0, 1.0, 1.0],
-            },
-        ];
         let indices: [u16; 6] = [0, 1, 2, 3, 4, 5];
 
         let vert_spv = build_oracle_triangle_vert_spv();
-        let frag_spv = build_oracle_triangle_frag_spv();
+        let frag_spv = build_oracle_fragment_spv(textured);
 
         let mut draw = OracleDraw::default();
         let exec_res = (|| -> Result<Vec<u8>, AlError> {
@@ -3385,6 +3371,11 @@ impl VulkanDevice {
                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
             )?;
             let image_view = draw.view(self, image)?;
+            if textured {
+                draw.prepare_texture(self)?;
+            }
+            let scene = geometry(draw.texture.as_ref().map(|t| t.image))?;
+            let vertices = scene.vertices;
             let vb_bytes = size_of::<[GpuVertex; 6]>() as u64;
             let ib_bytes = size_of::<[u16; 6]>() as u64;
             const _: () = assert!(size_of::<GpuVertex>() == 24);
@@ -3428,11 +3419,12 @@ impl VulkanDevice {
                 s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
                 p_next: ptr::null(),
                 flags: 0,
-                set_layout_count: 0,
-                p_set_layouts: ptr::null(),
+                set_layout_count: u32::from(textured),
+                p_set_layouts: draw.texture.as_ref().map_or(ptr::null(), |t| &t.layout),
                 push_constant_range_count: 0,
                 p_push_constant_ranges: ptr::null(),
             };
+            // SAFETY: the optional set layout is live and stable through this call.
             if unsafe {
                 (self.device_fns.create_pipeline_layout)(
                     self.device,
@@ -3522,7 +3514,11 @@ impl VulkanDevice {
                 depth_clamp_enable: VK_FALSE,
                 rasterizer_discard_enable: VK_FALSE,
                 polygon_mode: VK_POLYGON_MODE_FILL,
-                cull_mode: VK_CULL_MODE_BACK_BIT,
+                cull_mode: if textured {
+                    VK_CULL_MODE_NONE
+                } else {
+                    VK_CULL_MODE_BACK_BIT
+                },
                 front_face: VK_FRONT_FACE_COUNTER_CLOCKWISE,
                 depth_bias_enable: VK_FALSE,
                 depth_bias_constant_factor: 0.0,
@@ -3601,6 +3597,7 @@ impl VulkanDevice {
                 base_pipeline_index: -1,
             };
             let mut pipeline = VK_NULL_HANDLE;
+            // SAFETY: shader modules, layout and all pointed-to state live through creation.
             let p_res = unsafe {
                 (self.device_fns.create_graphics_pipelines)(
                     self.device,
@@ -3622,7 +3619,11 @@ impl VulkanDevice {
             draw.pipeline = pipeline;
             let cmd = draw.begin(self)?;
 
-            // Upload vertex & index buffers to DeviceLocal memory.
+            if let Some(texture) = &draw.texture {
+                texture.record(self, cmd, pipe_layout);
+            }
+
+            // SAFETY: each staging buffer exactly matches its device-local destination.
             unsafe {
                 (self.device_fns.cmd_copy_buffer)(cmd, vb_upload, vb_gpu, 1, &[0, 0, vb_bytes]);
                 (self.device_fns.cmd_copy_buffer)(cmd, ib_upload, ib_gpu, 1, &[0, 0, ib_bytes]);
@@ -3669,6 +3670,7 @@ impl VulkanDevice {
                     layer_count: 1,
                 },
             };
+            // SAFETY: two buffer ranges and one image, all on the same queue.
             unsafe {
                 (self.device_fns.cmd_pipeline_barrier)(
                     cmd,
@@ -3697,7 +3699,7 @@ impl VulkanDevice {
                 store_op: VK_ATTACHMENT_STORE_OP_STORE,
                 clear_value: VkClearValue {
                     color: VkClearColorValue {
-                        float32: [0.05, 0.06, 0.09, 1.0],
+                        float32: scene.clear,
                     },
                 },
             };
@@ -3724,12 +3726,11 @@ impl VulkanDevice {
                 min_depth: 0.0,
                 max_depth: 1.0,
             };
-            let scissor = VkRect2D {
-                offset: [4, 4],
-                extent: [56, 56],
-            };
+            let scissor = scene.scissor;
             let vb_offset: VkDeviceSize = 0;
 
+            // SAFETY: the bound pipeline matches the attachment and descriptors.
+            // Both draw patterns stay within the six uploaded indices and vertices.
             unsafe {
                 (self.device_fns.cmd_begin_rendering)(cmd, &ren_info);
                 (self.device_fns.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
@@ -3737,8 +3738,12 @@ impl VulkanDevice {
                 (self.device_fns.cmd_set_scissor)(cmd, 0, 1, &scissor);
                 (self.device_fns.cmd_bind_vertex_buffers)(cmd, 0, 1, &vb_gpu, &vb_offset);
                 (self.device_fns.cmd_bind_index_buffer)(cmd, ib_gpu, 0, VK_INDEX_TYPE_UINT16);
-                (self.device_fns.cmd_draw_indexed)(cmd, 3, 1, 0, 0, 0);
-                (self.device_fns.cmd_draw_indexed)(cmd, 3, 1, 3, 0, 0);
+                if textured {
+                    (self.device_fns.cmd_draw_indexed)(cmd, 6, 1, 0, 0, 0);
+                } else {
+                    (self.device_fns.cmd_draw_indexed)(cmd, 3, 1, 0, 0, 0);
+                    (self.device_fns.cmd_draw_indexed)(cmd, 3, 1, 3, 0, 0);
+                }
                 (self.device_fns.cmd_end_rendering)(cmd);
             }
 
@@ -3760,6 +3765,7 @@ impl VulkanDevice {
                     layer_count: 1,
                 },
             };
+            // SAFETY: rendering ended and this barrier covers the full target.
             unsafe {
                 (self.device_fns.cmd_pipeline_barrier)(
                     cmd,
@@ -3788,7 +3794,7 @@ impl VulkanDevice {
             let frame_ms = (wall_us as f64 / 1000.0).max(0.05);
             rec.record_frame_sample(frame_ms, wall_us, wall_us, 1, 0);
             rec.record_pso_activity(1, 0, 1);
-            rec.record_visual_hash("vulkan_oracle_gradient_triangle", 1, &hash_hex);
+            rec.record_visual_hash(&format!("vulkan_{label}"), frame_index, &hash_hex);
             let mut fields = BTreeMap::new();
             fields.insert(
                 "backend".to_owned(),
@@ -3807,7 +3813,7 @@ impl VulkanDevice {
                 "vulkan.oracle_frame",
                 Some(wall_us),
                 format!(
-                    "Live Vulkan GPU `oracle_gradient_triangle` (64x64) hash={hash_hex} sha256={}",
+                    "Live Vulkan GPU `{label}` (64x64) hash={hash_hex} sha256={}",
                     &sha_hex[..16]
                 ),
                 fields,
@@ -3815,16 +3821,16 @@ impl VulkanDevice {
         }
 
         Ok(OracleFrameOutput {
-            scene: "oracle_gradient_triangle".to_owned(),
-            frame_index: 1,
+            scene: label.to_owned(),
+            frame_index,
             width: w,
             height: h,
             framebuffer_rgba8: fb,
             fnv1a_64: hash,
             fnv1a_64_hex: hash_hex,
             sha256_hex: sha_hex,
-            draw_calls: 2,
-            barriers: 2,
+            draw_calls: if textured { 1 } else { 2 },
+            barriers: if textured { 4 } else { 2 },
         })
     }
 }
@@ -4132,6 +4138,12 @@ pub fn build_oracle_triangle_vert_spv() -> Vec<u32> {
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html
 #[must_use]
 pub fn build_oracle_triangle_frag_spv() -> Vec<u32> {
+    build_oracle_fragment_spv(false)
+}
+
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html
+// With a texture, sample set 0 binding 0 at the interpolated location 0 xy.
+fn build_oracle_fragment_spv(textured: bool) -> Vec<u32> {
     let mut s = SpirvEmitter::new();
     let main_id = s.id();
     let in_col_var = s.id();
@@ -4167,6 +4179,12 @@ pub fn build_oracle_triangle_frag_spv() -> Vec<u32> {
     s.emit(71, &[in_col_var, 30, 0]);
     s.emit(71, &[out_col_var, 30, 0]);
 
+    let texture = textured.then(|| s.id());
+    if let Some(var) = texture {
+        s.emit(71, &[var, 34, 0]); // DescriptorSet 0
+        s.emit(71, &[var, 33, 0]); // Binding 0
+    }
+
     s.emit(19, &[t_void]);
     s.emit(33, &[t_fn, t_void]);
     s.emit(22, &[t_f32, 32]);
@@ -4174,13 +4192,36 @@ pub fn build_oracle_triangle_frag_spv() -> Vec<u32> {
     s.emit(32, &[t_ptr_in_v4, 1, t_v4f32]);
     s.emit(32, &[t_ptr_out_v4, 3, t_v4f32]);
 
+    let sample = texture.map(|var| {
+        let vec2 = s.id();
+        let image = s.id();
+        let sampled = s.id();
+        let uniform = s.id();
+        s.emit(23, &[vec2, t_f32, 2]);
+        s.emit(25, &[image, t_f32, 1, 0, 0, 0, 1, 0]); // OpTypeImage 2D
+        s.emit(27, &[sampled, image]); // OpTypeSampledImage
+        s.emit(32, &[uniform, 0, sampled]); // UniformConstant
+        s.emit(59, &[uniform, var, 0]);
+        (var, vec2, sampled)
+    });
     s.emit(59, &[t_ptr_in_v4, in_col_var, 1]);
     s.emit(59, &[t_ptr_out_v4, out_col_var, 3]);
 
     s.emit(54, &[t_void, main_id, 0, t_fn]);
     s.emit(248, &[label_id]);
     s.emit(61, &[t_v4f32, load_col, in_col_var]);
-    s.emit(62, &[out_col_var, load_col]);
+    let value = if let Some((var, vec2, sampled)) = sample {
+        let uv = s.id();
+        let sampler = s.id();
+        let color = s.id();
+        s.emit(79, &[vec2, uv, load_col, load_col, 0, 1]); // OpVectorShuffle
+        s.emit(61, &[sampled, sampler, var]);
+        s.emit(87, &[t_v4f32, color, sampler, uv]); // OpImageSampleImplicitLod
+        color
+    } else {
+        load_col
+    };
+    s.emit(62, &[out_col_var, value]);
     s.emit(253, &[]);
     s.emit(56, &[]);
     s.finish()
@@ -4209,6 +4250,9 @@ mod tests {
     fn original_spirv_oracle_modules_have_valid_framing() {
         validate_spirv_stream(&build_oracle_triangle_vert_spv());
         validate_spirv_stream(&build_oracle_triangle_frag_spv());
+        let quad = build_oracle_fragment_spv(true);
+        validate_spirv_stream(&quad);
+        assert!(quad.contains(&((5 << 16) | 87))); // OpImageSampleImplicitLod
     }
 
     #[test]
