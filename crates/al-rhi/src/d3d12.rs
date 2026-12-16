@@ -9,6 +9,61 @@
 // Spec: https://microsoft.github.io/DirectX-Specs/d3d/ResourceBinding.html
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_4/nn-dxgi1_4-idxgiadapter3
 
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_feature_data_shader_model
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d_shader_model
+// Spec: https://learn.microsoft.com/en-us/windows/win32/seccrypto/common-hresult-values
+#[cfg(any(windows, test))]
+fn shader_model(mut query: impl FnMut(u32) -> Result<u32, i32>) -> Result<(u8, u8), i32> {
+    // Older runtimes can reject an unknown maximum instead of capping it.
+    const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
+    for maximum in (0x60..=0x67).rev().chain([0x51]) {
+        match query(maximum) {
+            Err(E_INVALIDARG) => continue,
+            Err(hr) => return Err(hr),
+            Ok(model) => return Ok((((model >> 4) & 0xF) as u8, (model & 0xF) as u8)),
+        }
+    }
+    Err(E_INVALIDARG)
+}
+
+#[cfg(any(windows, test))]
+fn unpack_rgba8(src: &[u8], width: usize, height: usize, pitch: usize) -> Option<Vec<u8>> {
+    let row = width.checked_mul(4)?;
+    if row == 0 || pitch < row || height == 0 {
+        return None;
+    }
+    let bytes = (height - 1).checked_mul(pitch)?.checked_add(row)?;
+    let mut result = Vec::with_capacity(row.checked_mul(height).filter(|_| bytes <= src.len())?);
+    for line in src[..bytes].chunks(pitch) {
+        result.extend_from_slice(&line[..row]);
+    }
+    Some(result)
+}
+
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12commandqueue-signal
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12fence-getcompletedvalue
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OracleFence {
+    Unsignaled,
+    Queued,
+    Complete,
+    Removed,
+}
+
+#[cfg(any(windows, test))]
+impl OracleFence {
+    // A timeout leaves the private signal queued. Removal is terminal.
+    fn observe(&mut self, value: u64) -> Self {
+        match value {
+            u64::MAX => *self = Self::Removed,
+            1 if *self == Self::Queued => *self = Self::Complete,
+            _ => {}
+        }
+        *self
+    }
+}
+
 #[cfg(not(windows))]
 mod imp {
     use crate::allocator::GpuResourceAllocator;
@@ -70,6 +125,13 @@ mod imp {
             ))
         }
 
+        pub fn new_for_luid(
+            _luid: [u8; 8],
+            recorder: Option<&FlightRecorder>,
+        ) -> Result<Self, AlError> {
+            Self::new_best_hardware(recorder)
+        }
+
         pub fn adapter_info(&self) -> &D3D12AdapterInfo {
             unreachable!("D3D12Device cannot be constructed on non-Windows")
         }
@@ -83,6 +145,30 @@ mod imp {
         }
 
         pub fn execute_oracle_clear_color(
+            &mut self,
+            _allocator: &mut GpuResourceAllocator,
+            _recorder: Option<&FlightRecorder>,
+        ) -> Result<OracleFrameOutput, AlError> {
+            Err(AlError::new(
+                ErrorKind::Unsupported,
+                "rhi::d3d12",
+                "D3D12/DXGI backend unavailable on non-Windows host",
+            ))
+        }
+
+        pub fn execute_oracle_gradient_triangle(
+            &mut self,
+            _allocator: &mut GpuResourceAllocator,
+            _recorder: Option<&FlightRecorder>,
+        ) -> Result<OracleFrameOutput, AlError> {
+            Err(AlError::new(
+                ErrorKind::Unsupported,
+                "rhi::d3d12",
+                "D3D12/DXGI backend unavailable on non-Windows host",
+            ))
+        }
+
+        pub fn execute_oracle_textured_quad(
             &mut self,
             _allocator: &mut GpuResourceAllocator,
             _recorder: Option<&FlightRecorder>,
@@ -144,35 +230,24 @@ mod imp {
         BackendKind, CommandQueueDesc, CommandQueueHandle, CommandQueueKind, D3D12Capabilities,
         FenceHandle, GraphicsDevice, MemoryBudgetSnapshot, RhiCapabilities,
     };
-    use al_core::{
-        AlError, ErrorKind, FlightRecorder, SubsystemDomain, TelemetryMemoryClass, TelemetryValue,
-    };
+    use al_core::{AlError, ErrorKind, FlightRecorder, SubsystemDomain, TelemetryValue};
     use std::collections::BTreeMap;
     use std::ffi::c_void;
     use std::mem::zeroed;
     use std::ptr;
     use std::sync::OnceLock;
-    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+    use std::time::Instant;
 
     type Hresult = i32;
-    type Handle = *mut c_void;
+    mod draw;
 
     #[link(name = "kernel32")]
     extern "system" {
         fn LoadLibraryA(lp_lib_file_name: *const u8) -> *mut c_void;
         fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
         fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
-        fn CreateEventW(
-            lp_event_attributes: *const c_void,
-            b_manual_reset: i32,
-            b_initial_state: i32,
-            lp_name: *const u16,
-        ) -> Handle;
-        fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: u32) -> u32;
-        fn CloseHandle(h_object: Handle) -> i32;
     }
 
-    const INFINITE: u32 = u32::MAX;
     const S_OK: Hresult = 0;
 
     #[repr(C)]
@@ -261,6 +336,7 @@ mod imp {
         [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
     );
 
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-luid
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct Luid {
@@ -277,6 +353,7 @@ mod imp {
         }
     }
 
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/dxgi/ns-dxgi-dxgi_adapter_desc1
     #[repr(C)]
     struct DxgiAdapterDesc1 {
         description: [u16; 128],
@@ -384,6 +461,7 @@ mod imp {
         node_mask: u32,
     }
 
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_heap_properties
     #[repr(C)]
     struct D3d12HeapProperties {
         kind: u32,
@@ -399,6 +477,7 @@ mod imp {
         quality: u32,
     }
 
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_resource_desc
     #[repr(C)]
     struct D3d12ResourceDesc {
         dimension: u32,
@@ -413,6 +492,7 @@ mod imp {
         flags: u32,
     }
 
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_descriptor_heap_desc
     #[repr(C)]
     struct D3d12DescriptorHeapDesc {
         kind: u32,
@@ -421,18 +501,21 @@ mod imp {
         node_mask: u32,
     }
 
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_cpu_descriptor_handle
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct D3d12CpuDescriptorHandle {
         ptr: usize,
     }
 
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_range
     #[repr(C)]
     struct D3d12Range {
         begin: usize,
         end: usize,
     }
 
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_resource_transition_barrier
     #[repr(C)]
     struct D3d12ResourceTransitionBarrier {
         p_resource: *mut ComObj,
@@ -441,6 +524,7 @@ mod imp {
         state_after: u32,
     }
 
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_resource_barrier
     #[repr(C)]
     struct D3d12ResourceBarrier {
         kind: u32,
@@ -448,6 +532,7 @@ mod imp {
         transition: D3d12ResourceTransitionBarrier,
     }
 
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_subresource_footprint
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct D3d12SubresourceFootprint {
@@ -458,6 +543,7 @@ mod imp {
         row_pitch: u32,
     }
 
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_placed_subresource_footprint
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct D3d12PlacedSubresourceFootprint {
@@ -465,18 +551,31 @@ mod imp {
         footprint: D3d12SubresourceFootprint,
     }
 
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_texture_copy_location
     #[repr(C)]
     union D3d12TextureCopyUnion {
         placed_footprint: D3d12PlacedSubresourceFootprint,
         subresource_index: u32,
     }
 
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_texture_copy_location
     #[repr(C)]
     struct D3d12TextureCopyLocation {
         p_resource: *mut ComObj,
         kind: u32,
         u: D3d12TextureCopyUnion,
     }
+
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_texture_copy_location
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_resource_barrier
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_resource_desc
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        assert!(std::mem::size_of::<D3d12TextureCopyLocation>() == 48);
+        assert!(std::mem::offset_of!(D3d12TextureCopyLocation, u) == 16);
+        assert!(std::mem::size_of::<D3d12ResourceBarrier>() == 32);
+        assert!(std::mem::size_of::<D3d12ResourceDesc>() == 56);
+    };
 
     #[repr(C)]
     struct ComObj {
@@ -747,7 +846,8 @@ mod imp {
         type FnGetDesc1 = unsafe extern "system" fn(*mut ComObj, *mut DxgiAdapterDesc1) -> Hresult;
         let enum_adapters1: FnEnumAdapters1 = unsafe { vtbl_slot(factory, 12) };
 
-        for idx in 0..16u32 {
+        // Spec: https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgifactory1-enumadapters1
+        for idx in 0..=u32::MAX {
             let mut adapter1: *mut ComObj = ptr::null_mut();
             let hr = unsafe { enum_adapters1(factory, idx, &mut adapter1) };
             if hr == DXGI_ERROR_NOT_FOUND || hr != S_OK || adapter1.is_null() {
@@ -792,6 +892,7 @@ mod imp {
         next_queue_id: u64,
         fences: BTreeMap<u64, *mut ComObj>,
         next_fence_id: u64,
+        pending: Option<draw::Submission>,
         _libs: DxLibraries,
     }
 
@@ -799,6 +900,24 @@ mod imp {
         /// Opens the best available hardware DXGI/D3D12 adapter and initializes
         /// `ID3D12Device`, a Direct command queue, and an async Copy command queue.
         pub fn new_best_hardware(recorder: Option<&FlightRecorder>) -> Result<Self, AlError> {
+            Self::open(None, recorder)
+        }
+
+        /// Open only the hardware DXGI adapter identified by the caller.
+        pub fn new_for_luid(
+            luid: [u8; 8],
+            recorder: Option<&FlightRecorder>,
+        ) -> Result<Self, AlError> {
+            if luid == [0; 8] {
+                return Err(AlError::invalid_input("rhi::d3d12", "empty adapter LUID"));
+            }
+            Self::open(Some(luid), recorder)
+        }
+
+        fn open(
+            target: Option<[u8; 8]>,
+            recorder: Option<&FlightRecorder>,
+        ) -> Result<Self, AlError> {
             let libs = DxLibraries::open()?;
             let mut factory: *mut ComObj = ptr::null_mut();
             let hr = unsafe { (libs.create_dxgi_factory2)(0, &IID_IDXGIFACTORY4, &mut factory) };
@@ -817,7 +936,8 @@ mod imp {
             let enum_adapters1: FnEnumAdapters1 = unsafe { vtbl_slot(factory, 12) };
 
             let mut best: Option<(D3D12AdapterInfo, *mut ComObj)> = None;
-            for idx in 0..16u32 {
+            // Spec: https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgifactory1-enumadapters1
+            for idx in 0..=u32::MAX {
                 let mut adapter1: *mut ComObj = ptr::null_mut();
                 let hr = unsafe { enum_adapters1(factory, idx, &mut adapter1) };
                 if hr == DXGI_ERROR_NOT_FOUND || hr != S_OK || adapter1.is_null() {
@@ -839,6 +959,13 @@ mod imp {
                     adapter_luid: desc.adapter_luid.to_bytes(),
                     is_software: is_sw,
                 };
+                // Spec: https://learn.microsoft.com/en-us/windows/win32/api/dxgi/ns-dxgi-dxgi_adapter_desc1
+                // Spec: https://learn.microsoft.com/en-us/windows/win32/api/dxgi/ne-dxgi-dxgi_adapter_flag
+                if target.is_some_and(|id| is_sw || id != info.adapter_luid) {
+                    // SAFETY: EnumAdapters1 supplied one owned reference, not retained in best.
+                    unsafe { com_release(adapter1) };
+                    continue;
+                }
                 let replace = match &best {
                     None => true,
                     Some((cur, _)) => {
@@ -906,30 +1033,64 @@ mod imp {
                 ));
             }
 
+            // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-getnodecount
+            // Spec: https://github.com/microsoft/DirectX-Headers/blob/bd514ce9b0c3504610e27a5d51a2f9c31063c281/include/directx/d3d12.idl#L4049-L4053
+            // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_command_queue_desc
+            // The M2 queues use zero node masks, valid for a single physical node only.
+            if target.is_some() {
+                // SAFETY: D3D12CreateDevice returned a live ID3D12Device. No queues exist yet.
+                unsafe {
+                    let count: unsafe extern "system" fn(*mut ComObj) -> u32 = vtbl_slot(device, 7);
+                    if count(device) != 1 {
+                        com_release(device);
+                        com_release(adapter3);
+                        return Err(AlError::new(
+                            ErrorKind::Unsupported,
+                            "rhi::d3d12",
+                            "parity requires a single-node D3D12 adapter",
+                        ));
+                    }
+                }
+            }
+
+            // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-checkfeaturesupport
+            // Spec: https://github.com/microsoft/DirectX-Headers/blob/bd514ce9b0c3504610e27a5d51a2f9c31063c281/include/directx/d3d12.idl#L4049-L4092
             // Query D3D12 capabilities via ID3D12Device::CheckFeatureSupport (slot 13).
             type FnCheckFeatureSupport =
                 unsafe extern "system" fn(*mut ComObj, u32, *mut c_void, u32) -> Hresult;
             let check_feat: FnCheckFeatureSupport = unsafe { vtbl_slot(device, 13) };
 
-            let mut sm_data = D3d12FeatureDataShaderModel {
-                highest_shader_model: 0x67,
-            };
-            let (sm_major, sm_minor) = if unsafe {
-                check_feat(
-                    device,
-                    D3D12_FEATURE_SHADER_MODEL,
-                    (&raw mut sm_data).cast(),
-                    std::mem::size_of::<D3d12FeatureDataShaderModel>() as u32,
+            let (sm_major, sm_minor) = super::shader_model(|highest_shader_model| {
+                let mut data = D3d12FeatureDataShaderModel {
+                    highest_shader_model,
+                };
+                // SAFETY: live device, matching writable feature structure and byte count.
+                let hr = unsafe {
+                    check_feat(
+                        device,
+                        D3D12_FEATURE_SHADER_MODEL,
+                        (&raw mut data).cast(),
+                        std::mem::size_of_val(&data) as u32,
+                    )
+                };
+                if hr == S_OK {
+                    Ok(data.highest_shader_model)
+                } else {
+                    Err(hr)
+                }
+            })
+            .map_err(|hr| {
+                // SAFETY: both owned references are live, with no child queues yet.
+                unsafe {
+                    com_release(device);
+                    com_release(adapter3);
+                }
+                AlError::new(
+                    ErrorKind::Unsupported,
+                    "rhi::d3d12",
+                    format!("CheckFeatureSupport(SHADER_MODEL) failed: 0x{hr:08x}"),
                 )
-            } == S_OK
-            {
-                (
-                    ((sm_data.highest_shader_model >> 4) & 0xF) as u8,
-                    (sm_data.highest_shader_model & 0xF) as u8,
-                )
-            } else {
-                (6, 0)
-            };
+            })?;
 
             let mut opts: D3d12FeatureDataOptions = unsafe { zeroed() };
             let binding_tier = if unsafe {
@@ -1048,6 +1209,9 @@ mod imp {
                 ));
             }
 
+            // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-getadapterluid
+            // Spec: https://github.com/microsoft/DirectX-Headers/blob/bd514ce9b0c3504610e27a5d51a2f9c31063c281/include/directx/d3d12.idl#L4049-L4261
+            // Spec: https://learn.microsoft.com/en-us/windows/win32/midl/-cstruct-out
             // Read GetAdapterLuid (slot 43, hidden RetVal per MSVC C++ COM ABI).
             type FnGetAdapterLuid = unsafe extern "system" fn(*mut ComObj, *mut Luid) -> *mut Luid;
             let get_luid: FnGetAdapterLuid = unsafe { vtbl_slot(device, 43) };
@@ -1118,6 +1282,7 @@ mod imp {
                 next_queue_id: 1,
                 fences: BTreeMap::new(),
                 next_fence_id: 1,
+                pending: None,
                 _libs: libs,
             })
         }
@@ -1153,478 +1318,6 @@ mod imp {
                 info.current_reservation,
             ))
         }
-
-        /// Executes `oracle_clear_color` genuinely on the physical GPU via D3D12
-        /// (`ClearRenderTargetView` + `CopyTextureRegion` into `D3D12_HEAP_TYPE_READBACK`),
-        /// enforcing `GpuResourceAllocator`'s readback cap, and hashes the resulting pixels.
-        pub fn execute_oracle_clear_color(
-            &mut self,
-            allocator: &mut GpuResourceAllocator,
-            recorder: Option<&FlightRecorder>,
-        ) -> Result<OracleFrameOutput, AlError> {
-            let start = Instant::now();
-            let w = ORACLE_TARGET_SIZE;
-            let h = ORACLE_TARGET_SIZE;
-            // D3D12_TEXTURE_DATA_PITCH_ALIGNMENT = 256; 64 * 4 = 256 bytes per row!
-            let row_pitch = w * 4;
-            let byte_len = u64::from(row_pitch) * u64::from(h);
-
-            let gpu_placed = allocator.alloc_placed(
-                TelemetryMemoryClass::DeviceLocal,
-                byte_len,
-                64 * 1024,
-                recorder,
-            )?;
-            let readback_handle = allocator.alloc_readback_buffer(byte_len, recorder)?;
-
-            type FnCreateCommittedResource = unsafe extern "system" fn(
-                *mut ComObj,
-                *const D3d12HeapProperties,
-                u32,
-                *const D3d12ResourceDesc,
-                u32,
-                *const c_void,
-                *const Guid,
-                *mut *mut ComObj,
-            ) -> Hresult;
-            type FnCreateDescriptorHeap = unsafe extern "system" fn(
-                *mut ComObj,
-                *const D3d12DescriptorHeapDesc,
-                *const Guid,
-                *mut *mut ComObj,
-            ) -> Hresult;
-            type FnGetCpuHandle = unsafe extern "system" fn(
-                *mut ComObj,
-                *mut D3d12CpuDescriptorHandle,
-            )
-                -> *mut D3d12CpuDescriptorHandle;
-            type FnCreateRtv = unsafe extern "system" fn(
-                *mut ComObj,
-                *mut ComObj,
-                *const c_void,
-                D3d12CpuDescriptorHandle,
-            );
-            type FnCreateCommandAllocator = unsafe extern "system" fn(
-                *mut ComObj,
-                u32,
-                *const Guid,
-                *mut *mut ComObj,
-            ) -> Hresult;
-            type FnCreateCommandList = unsafe extern "system" fn(
-                *mut ComObj,
-                u32,
-                u32,
-                *mut ComObj,
-                *mut ComObj,
-                *const Guid,
-                *mut *mut ComObj,
-            ) -> Hresult;
-            type FnCreateFence = unsafe extern "system" fn(
-                *mut ComObj,
-                u64,
-                u32,
-                *const Guid,
-                *mut *mut ComObj,
-            ) -> Hresult;
-
-            let create_res: FnCreateCommittedResource = unsafe { vtbl_slot(self.device, 27) };
-            let create_heap: FnCreateDescriptorHeap = unsafe { vtbl_slot(self.device, 14) };
-            let create_rtv: FnCreateRtv = unsafe { vtbl_slot(self.device, 20) };
-            let create_alloc: FnCreateCommandAllocator = unsafe { vtbl_slot(self.device, 9) };
-            let create_list: FnCreateCommandList = unsafe { vtbl_slot(self.device, 12) };
-            let create_fence: FnCreateFence = unsafe { vtbl_slot(self.device, 36) };
-
-            let default_heap = D3d12HeapProperties {
-                kind: D3D12_HEAP_TYPE_DEFAULT,
-                cpu_page_property: 0,
-                memory_pool_preference: 0,
-                creation_node_mask: 1,
-                visible_node_mask: 1,
-            };
-            let rt_desc = D3d12ResourceDesc {
-                dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                alignment: 0,
-                width: u64::from(w),
-                height: h,
-                depth_or_array_size: 1,
-                mip_levels: 1,
-                format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                sample_desc: DxgiSampleDesc {
-                    count: 1,
-                    quality: 0,
-                },
-                layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-                flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-            };
-
-            let readback_heap = D3d12HeapProperties {
-                kind: D3D12_HEAP_TYPE_READBACK,
-                cpu_page_property: 0,
-                memory_pool_preference: 0,
-                creation_node_mask: 1,
-                visible_node_mask: 1,
-            };
-            let rb_desc = D3d12ResourceDesc {
-                dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                alignment: 0,
-                width: byte_len,
-                height: 1,
-                depth_or_array_size: 1,
-                mip_levels: 1,
-                format: DXGI_FORMAT_UNKNOWN,
-                sample_desc: DxgiSampleDesc {
-                    count: 1,
-                    quality: 0,
-                },
-                layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                flags: 0,
-            };
-
-            let mut rt_res: *mut ComObj = ptr::null_mut();
-            let mut rb_res: *mut ComObj = ptr::null_mut();
-            let mut rtv_heap: *mut ComObj = ptr::null_mut();
-            let mut cmd_alloc: *mut ComObj = ptr::null_mut();
-            let mut cmd_list: *mut ComObj = ptr::null_mut();
-            let mut fence: *mut ComObj = ptr::null_mut();
-
-            let exec_res = (|| -> Result<Vec<u8>, AlError> {
-                let hr1 = unsafe {
-                    create_res(
-                        self.device,
-                        &default_heap,
-                        0,
-                        &rt_desc,
-                        D3D12_RESOURCE_STATE_COMMON,
-                        ptr::null(),
-                        &IID_ID3D12RESOURCE,
-                        &mut rt_res,
-                    )
-                };
-                if hr1 != S_OK {
-                    return Err(AlError::new(
-                        ErrorKind::BackendFailure,
-                        "rhi::d3d12",
-                        format!("CreateCommittedResource(RT) failed: 0x{hr1:08x}"),
-                    ));
-                }
-
-                let hr2 = unsafe {
-                    create_res(
-                        self.device,
-                        &readback_heap,
-                        0,
-                        &rb_desc,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                        ptr::null(),
-                        &IID_ID3D12RESOURCE,
-                        &mut rb_res,
-                    )
-                };
-                if hr2 != S_OK {
-                    return Err(AlError::new(
-                        ErrorKind::BackendFailure,
-                        "rhi::d3d12",
-                        format!("CreateCommittedResource(Readback) failed: 0x{hr2:08x}"),
-                    ));
-                }
-
-                let heap_desc = D3d12DescriptorHeapDesc {
-                    kind: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-                    num_descriptors: 1,
-                    flags: 0,
-                    node_mask: 0,
-                };
-                let hr3 = unsafe {
-                    create_heap(
-                        self.device,
-                        &heap_desc,
-                        &IID_ID3D12DESCRIPTORHEAP,
-                        &mut rtv_heap,
-                    )
-                };
-                if hr3 != S_OK {
-                    return Err(AlError::new(
-                        ErrorKind::BackendFailure,
-                        "rhi::d3d12",
-                        format!("CreateDescriptorHeap(RTV) failed: 0x{hr3:08x}"),
-                    ));
-                }
-
-                let get_cpu: FnGetCpuHandle = unsafe { vtbl_slot(rtv_heap, 9) };
-                let mut rtv_handle = D3d12CpuDescriptorHandle { ptr: 0 };
-                unsafe { get_cpu(rtv_heap, &mut rtv_handle) };
-                unsafe { create_rtv(self.device, rt_res, ptr::null(), rtv_handle) };
-
-                let hr4 = unsafe {
-                    create_alloc(
-                        self.device,
-                        D3D12_COMMAND_LIST_TYPE_DIRECT,
-                        &IID_ID3D12COMMANDALLOCATOR,
-                        &mut cmd_alloc,
-                    )
-                };
-                if hr4 != S_OK {
-                    return Err(AlError::new(
-                        ErrorKind::BackendFailure,
-                        "rhi::d3d12",
-                        format!("CreateCommandAllocator failed: 0x{hr4:08x}"),
-                    ));
-                }
-
-                let hr5 = unsafe {
-                    create_list(
-                        self.device,
-                        0,
-                        D3D12_COMMAND_LIST_TYPE_DIRECT,
-                        cmd_alloc,
-                        ptr::null_mut(),
-                        &IID_ID3D12GRAPHICSCOMMANDLIST,
-                        &mut cmd_list,
-                    )
-                };
-                if hr5 != S_OK {
-                    return Err(AlError::new(
-                        ErrorKind::BackendFailure,
-                        "rhi::d3d12",
-                        format!("CreateCommandList failed: 0x{hr5:08x}"),
-                    ));
-                }
-
-                let hr6 = unsafe { create_fence(self.device, 0, 0, &IID_ID3D12FENCE, &mut fence) };
-                if hr6 != S_OK {
-                    return Err(AlError::new(
-                        ErrorKind::BackendFailure,
-                        "rhi::d3d12",
-                        format!("CreateFence failed: 0x{hr6:08x}"),
-                    ));
-                }
-
-                // ID3D12GraphicsCommandList slots (verified against um/d3d12.h lines 5986-6390):
-                // 9: Close, 16: CopyTextureRegion, 26: ResourceBarrier, 48: ClearRenderTargetView
-                type FnClose = unsafe extern "system" fn(*mut ComObj) -> Hresult;
-                type FnResourceBarrier =
-                    unsafe extern "system" fn(*mut ComObj, u32, *const D3d12ResourceBarrier);
-                type FnClearRtv = unsafe extern "system" fn(
-                    *mut ComObj,
-                    D3d12CpuDescriptorHandle,
-                    *const f32,
-                    u32,
-                    *const c_void,
-                );
-                type FnCopyTex = unsafe extern "system" fn(
-                    *mut ComObj,
-                    *const D3d12TextureCopyLocation,
-                    u32,
-                    u32,
-                    u32,
-                    *const D3d12TextureCopyLocation,
-                    *const c_void,
-                );
-
-                let cmd_close: FnClose = unsafe { vtbl_slot(cmd_list, 9) };
-                let cmd_barrier: FnResourceBarrier = unsafe { vtbl_slot(cmd_list, 26) };
-                let cmd_clear_rtv: FnClearRtv = unsafe { vtbl_slot(cmd_list, 48) };
-                let cmd_copy_tex: FnCopyTex = unsafe { vtbl_slot(cmd_list, 16) };
-
-                let barrier_to_rt = D3d12ResourceBarrier {
-                    kind: 0,
-                    flags: 0,
-                    transition: D3d12ResourceTransitionBarrier {
-                        p_resource: rt_res,
-                        subresource: u32::MAX,
-                        state_before: D3D12_RESOURCE_STATE_COMMON,
-                        state_after: D3D12_RESOURCE_STATE_RENDER_TARGET,
-                    },
-                };
-                unsafe { cmd_barrier(cmd_list, 1, &barrier_to_rt) };
-
-                let clear_rgba = [0.2f32, 0.4, 0.8, 1.0];
-                unsafe { cmd_clear_rtv(cmd_list, rtv_handle, clear_rgba.as_ptr(), 0, ptr::null()) };
-
-                let barrier_to_copy = D3d12ResourceBarrier {
-                    kind: 0,
-                    flags: 0,
-                    transition: D3d12ResourceTransitionBarrier {
-                        p_resource: rt_res,
-                        subresource: u32::MAX,
-                        state_before: D3D12_RESOURCE_STATE_RENDER_TARGET,
-                        state_after: D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    },
-                };
-                unsafe { cmd_barrier(cmd_list, 1, &barrier_to_copy) };
-
-                let dst_loc = D3d12TextureCopyLocation {
-                    p_resource: rb_res,
-                    kind: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                    u: D3d12TextureCopyUnion {
-                        placed_footprint: D3d12PlacedSubresourceFootprint {
-                            offset: 0,
-                            footprint: D3d12SubresourceFootprint {
-                                format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                                width: w,
-                                height: h,
-                                depth: 1,
-                                row_pitch,
-                            },
-                        },
-                    },
-                };
-                let src_loc = D3d12TextureCopyLocation {
-                    p_resource: rt_res,
-                    kind: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    u: D3d12TextureCopyUnion {
-                        subresource_index: 0,
-                    },
-                };
-                unsafe { cmd_copy_tex(cmd_list, &dst_loc, 0, 0, 0, &src_loc, ptr::null()) };
-
-                let close_hr = unsafe { cmd_close(cmd_list) };
-                if close_hr != S_OK {
-                    return Err(AlError::new(
-                        ErrorKind::BackendFailure,
-                        "rhi::d3d12",
-                        format!("CommandList::Close failed: 0x{close_hr:08x}"),
-                    ));
-                }
-
-                allocator.submit_readback(&gpu_placed, &readback_handle, byte_len, recorder)?;
-
-                // Execute on direct queue and wait on fence.
-                type FnExec = unsafe extern "system" fn(*mut ComObj, u32, *const *mut ComObj);
-                type FnQueueSignal =
-                    unsafe extern "system" fn(*mut ComObj, *mut ComObj, u64) -> Hresult;
-                type FnFenceCompleted = unsafe extern "system" fn(*mut ComObj) -> u64;
-                type FnFenceSetEvent =
-                    unsafe extern "system" fn(*mut ComObj, u64, Handle) -> Hresult;
-
-                let q_exec: FnExec = unsafe { vtbl_slot(self.direct_queue, 10) };
-                let q_signal: FnQueueSignal = unsafe { vtbl_slot(self.direct_queue, 14) };
-                let f_completed: FnFenceCompleted = unsafe { vtbl_slot(fence, 8) };
-                let f_set_event: FnFenceSetEvent = unsafe { vtbl_slot(fence, 9) };
-
-                unsafe { q_exec(self.direct_queue, 1, &cmd_list) };
-                let sig_hr = unsafe { q_signal(self.direct_queue, fence, 1) };
-                if sig_hr != S_OK {
-                    return Err(AlError::new(
-                        ErrorKind::BackendFailure,
-                        "rhi::d3d12",
-                        format!("CommandQueue::Signal failed: 0x{sig_hr:08x}"),
-                    ));
-                }
-
-                if unsafe { f_completed(fence) } < 1 {
-                    let ev = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
-                    if ev.is_null() {
-                        return Err(AlError::new(
-                            ErrorKind::BackendFailure,
-                            "rhi::d3d12",
-                            "CreateEventW failed",
-                        ));
-                    }
-                    let ev_hr = unsafe { f_set_event(fence, 1, ev) };
-                    if ev_hr == S_OK {
-                        unsafe { WaitForSingleObject(ev, INFINITE) };
-                    }
-                    unsafe { CloseHandle(ev) };
-                    if ev_hr != S_OK {
-                        return Err(AlError::new(
-                            ErrorKind::BackendFailure,
-                            "rhi::d3d12",
-                            format!("ID3D12Fence::SetEventOnCompletion failed: 0x{ev_hr:08x}"),
-                        ));
-                    }
-                }
-
-                type FnMap = unsafe extern "system" fn(
-                    *mut ComObj,
-                    u32,
-                    *const D3d12Range,
-                    *mut *mut c_void,
-                ) -> Hresult;
-                type FnUnmap = unsafe extern "system" fn(*mut ComObj, u32, *const D3d12Range);
-                let res_map: FnMap = unsafe { vtbl_slot(rb_res, 8) };
-                let res_unmap: FnUnmap = unsafe { vtbl_slot(rb_res, 9) };
-
-                let read_range = D3d12Range {
-                    begin: 0,
-                    end: byte_len as usize,
-                };
-                let empty_range = D3d12Range { begin: 0, end: 0 };
-                let mut mapped: *mut c_void = ptr::null_mut();
-                let map_hr = unsafe { res_map(rb_res, 0, &read_range, &mut mapped) };
-                if map_hr != S_OK || mapped.is_null() {
-                    return Err(AlError::new(
-                        ErrorKind::BackendFailure,
-                        "rhi::d3d12",
-                        format!("ID3D12Resource::Map(Readback) failed: 0x{map_hr:08x}"),
-                    ));
-                }
-                let bytes =
-                    unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), byte_len as usize) }
-                        .to_vec();
-                unsafe { res_unmap(rb_res, 0, &empty_range) };
-                Ok(bytes)
-            })();
-
-            unsafe {
-                com_release(fence);
-                com_release(cmd_list);
-                com_release(cmd_alloc);
-                com_release(rtv_heap);
-                com_release(rb_res);
-                com_release(rt_res);
-            }
-            let _ = allocator.free_dma_buffer(readback_handle.id, recorder);
-            let _ = allocator.release_placed(gpu_placed.id, 1, recorder);
-
-            let fb = exec_res?;
-            let hash = fnv1a_64(&fb);
-            let hash_hex = format!("0x{hash:016x}");
-            let sha_hex = sha256_hex(&fb);
-
-            if let Some(rec) = recorder {
-                let wall_us = start.elapsed().as_micros().max(1) as u64;
-                let frame_ms = (wall_us as f64 / 1000.0).max(0.05);
-                rec.record_frame_sample(frame_ms, wall_us, wall_us, 1, 0);
-                rec.record_visual_hash("d3d12_oracle_clear_color", 0, &hash_hex);
-                let mut fields = BTreeMap::new();
-                fields.insert(
-                    "backend".to_owned(),
-                    TelemetryValue::Str("d3d12".to_owned()),
-                );
-                fields.insert(
-                    "fnv1a_64_hex".to_owned(),
-                    TelemetryValue::Str(hash_hex.clone()),
-                );
-                fields.insert(
-                    "sha256_hex".to_owned(),
-                    TelemetryValue::Str(sha_hex.clone()),
-                );
-                rec.emit_event(
-                    SubsystemDomain::Rhi,
-                    "d3d12.oracle_frame",
-                    Some(wall_us),
-                    format!(
-                        "Live D3D12 GPU `oracle_clear_color` (64x64) hash={hash_hex} sha256={}",
-                        &sha_hex[..16]
-                    ),
-                    fields,
-                );
-            }
-
-            Ok(OracleFrameOutput {
-                scene: "oracle_clear_color".to_owned(),
-                frame_index: 0,
-                width: w,
-                height: h,
-                framebuffer_rgba8: fb,
-                fnv1a_64: hash,
-                fnv1a_64_hex: hash_hex,
-                sha256_hex: sha_hex,
-                draw_calls: 0,
-                barriers: 2,
-            })
-        }
     }
 
     impl GraphicsDevice for D3D12Device {
@@ -1637,16 +1330,7 @@ mod imp {
         }
 
         fn query_memory_budget(&self) -> Result<MemoryBudgetSnapshot, AlError> {
-            let (budget_bytes, used_bytes, _, _) = self.query_video_memory_details()?;
-            let timestamp_ns = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(1, |d| d.as_nanos() as u64);
-            Ok(MemoryBudgetSnapshot {
-                used_bytes,
-                budget_bytes,
-                external_process_bytes: 0,
-                timestamp_ns,
-            })
+            Ok(self.query_budget_with_reservations()?.0)
         }
 
         fn create_command_queue(
@@ -1739,9 +1423,18 @@ mod imp {
                     com_release(*q);
                 }
                 com_release(self.copy_queue);
+                com_release(self.adapter3);
+                if let Some(mut submission) = self.pending.take() {
+                    if !submission.retired() {
+                        // An unhealthy queue can still touch its submission. Keep this single
+                        // batch, its direct queue and device alive until process exit.
+                        // DX_LIBRARIES already keeps both DLLs loaded for the process.
+                        std::mem::forget(submission);
+                        return;
+                    }
+                }
                 com_release(self.direct_queue);
                 com_release(self.device);
-                com_release(self.adapter3);
             }
         }
     }
@@ -1752,10 +1445,118 @@ pub use imp::{
     DxgiDisplayProbe,
 };
 
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_4/ns-dxgi1_4-dxgi_query_video_memory_info
+fn dxgi_budget_sample(
+    (budget_bytes, used_bytes, available, reserved): (u64, u64, u64, u64),
+) -> (crate::MemoryBudgetSnapshot, u64, u64) {
+    let timestamp_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| d.as_nanos() as u64);
+    let snapshot = crate::MemoryBudgetSnapshot {
+        used_bytes,
+        budget_bytes,
+        external_process_bytes: 0,
+        timestamp_ns,
+    };
+    (snapshot, available, reserved)
+}
+
+impl D3D12Device {
+    /// Returns one DXGI budget sample, bytes available for reservation and bytes reserved.
+    pub fn query_budget_with_reservations(
+        &self,
+    ) -> Result<(crate::MemoryBudgetSnapshot, u64, u64), al_core::AlError> {
+        self.query_video_memory_details().map(dxgi_budget_sample)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use al_core::ErrorKind;
+
+    #[test]
+    fn dxgi_sample_preserves_budget_usage_and_reservations_together() {
+        let (snapshot, available, reserved) = dxgi_budget_sample((4096, 1024, 512, 64));
+        assert_eq!((snapshot.budget_bytes, snapshot.used_bytes), (4096, 1024));
+        assert_eq!((available, reserved), (512, 64));
+        assert!(!dxgi_budget_sample((0, 1024, 512, 64)).0.is_valid());
+    }
+
+    #[test]
+    fn oracle_fence_accepts_late_completion_only_after_successful_signal() {
+        use OracleFence::*;
+        let mut timed_out = Queued;
+        assert_eq!(timed_out.observe(0), Queued); // Deadline reached.
+        assert_eq!(timed_out.observe(0), Queued); // Next call still blocked.
+        assert_eq!(timed_out.observe(1), Complete);
+
+        let mut failed = Unsignaled;
+        assert_eq!(failed.observe(1), Unsignaled);
+        let mut removed = Queued;
+        assert_eq!(removed.observe(u64::MAX), Removed);
+        assert_eq!(removed.observe(1), Removed);
+    }
+
+    #[test]
+    fn shader_model_retries_until_runtime_recognizes_maximum() {
+        // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d_shader_model
+        let maxima = [0x67, 0x66, 0x65, 0x64, 0x63, 0x62, 0x61, 0x60, 0x51];
+        // Spec: https://learn.microsoft.com/en-us/windows/win32/seccrypto/common-hresult-values
+        let invalid_arg = 0x8007_0057u32 as i32;
+        for (limit, expected, count) in [
+            (0x65, Ok((6, 5)), 3),
+            (0x51, Ok((5, 1)), 9),
+            (0, Err(invalid_arg), 9),
+        ] {
+            let mut attempted = Vec::new();
+            let result = shader_model(|max| {
+                attempted.push(max);
+                if max > limit {
+                    Err(invalid_arg)
+                } else {
+                    Ok(max)
+                }
+            });
+            assert_eq!(result, expected);
+            assert_eq!(attempted, maxima[..count]);
+        }
+    }
+
+    #[test]
+    fn retries_only_unknown_shader_models() {
+        let mut attempted = Vec::new();
+        let model = shader_model(|max| {
+            attempted.push(max);
+            if max == 0x67 {
+                Err(0x8007_0057u32 as i32)
+            } else {
+                Ok(max)
+            }
+        });
+        assert_eq!(model, Ok((6, 6)));
+        assert_eq!(attempted, [0x67, 0x66]);
+        assert_eq!(shader_model(|_| Ok(0x65)), Ok((6, 5)));
+        assert_eq!(
+            shader_model(|max| {
+                assert_eq!(max, 0x67);
+                Err(-1)
+            }),
+            Err(-1)
+        );
+    }
+
+    #[test]
+    fn readback_ignores_padding_and_rejects_malformed_footprints() {
+        let padded = [1, 2, 3, 4, 99, 99, 99, 99, 5, 6, 7, 8];
+        assert_eq!(unpack_rgba8(&padded, 1, 2, 8), Some((1..=8).collect()));
+        assert_eq!(unpack_rgba8(&padded, 1, 3, 4), Some(padded.to_vec()));
+        assert_eq!(unpack_rgba8(&padded[..11], 1, 2, 8), None);
+        assert_eq!(unpack_rgba8(&padded, 2, 2, 4), None);
+        assert_eq!(unpack_rgba8(&padded, usize::MAX, 1, 4), None);
+        assert_eq!(unpack_rgba8(&padded, 1, 2, usize::MAX), None);
+        assert_eq!(unpack_rgba8(&padded, 1, 0, 4), None);
+    }
 
     #[test]
     fn d3d12_probe_handles_windows_hardware_or_headless_gracefully() {

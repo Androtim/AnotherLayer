@@ -9,6 +9,9 @@
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/html/vkspec.html
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html
 
+mod oracle_draw;
+mod oracle_texture;
+
 use crate::allocator::GpuResourceAllocator;
 use crate::async_compute::{
     select_async_compute_queue, AsyncComputeTopology, QueueFamilyProps, QueueSelection,
@@ -18,9 +21,8 @@ use crate::{
     BackendKind, CommandQueueDesc, CommandQueueHandle, CommandQueueKind, FenceHandle,
     GraphicsDevice, MemoryBudgetSnapshot, RhiCapabilities, VulkanCapabilities,
 };
-use al_core::{
-    AlError, ErrorKind, FlightRecorder, SubsystemDomain, TelemetryMemoryClass, TelemetryValue,
-};
+use al_core::{AlError, ErrorKind, FlightRecorder, SubsystemDomain, TelemetryValue};
+use oracle_draw::{geometry, GpuVertex, OracleDraw};
 use std::collections::BTreeMap;
 use std::ffi::{c_void, CStr, CString};
 use std::mem::{size_of, zeroed};
@@ -134,6 +136,8 @@ const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR: u32
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceRayQueryFeaturesKHR.html
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR: u32 = 1_000_348_013;
 
+// Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceType.html
+const VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: u32 = 1;
 const VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: u32 = 2;
 
 pub(crate) const VK_QUEUE_GRAPHICS_BIT: VkFlags = 0x1;
@@ -207,6 +211,8 @@ pub(crate) const VK_SHADER_STAGE_COMPUTE_BIT: VkFlags = 0x20;
 pub(crate) const VK_VERTEX_INPUT_RATE_VERTEX: u32 = 0;
 pub(crate) const VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: u32 = 3;
 pub(crate) const VK_POLYGON_MODE_FILL: u32 = 0;
+// Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkCullModeFlagBits.html
+const VK_CULL_MODE_NONE: VkFlags = 0;
 pub(crate) const VK_CULL_MODE_BACK_BIT: VkFlags = 0x2;
 pub(crate) const VK_FRONT_FACE_COUNTER_CLOCKWISE: u32 = 0;
 pub(crate) const VK_COMPARE_OP_LESS: u32 = 1;
@@ -376,6 +382,7 @@ struct VkPhysicalDeviceSubgroupSizeControlProperties {
     required_subgroup_size_stages: u32,
 }
 
+// Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceIDProperties.html
 #[repr(C)]
 struct VkPhysicalDeviceIDProperties {
     s_type: u32,
@@ -400,7 +407,7 @@ pub(crate) struct VkPhysicalDeviceFeatures2 {
     features: VkPhysicalDeviceFeatures,
 }
 
-// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceVulkan12Features.html
+// Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceVulkan12Features.html
 #[repr(C)]
 pub(crate) struct VkPhysicalDeviceVulkan12Features {
     pub(crate) s_type: u32,
@@ -423,6 +430,8 @@ pub(crate) struct VkPhysicalDeviceVulkan12Features {
     shader_storage_buffer_array_non_uniform_indexing: VkBool32,
     shader_storage_image_array_non_uniform_indexing: VkBool32,
     shader_input_attachment_array_non_uniform_indexing: VkBool32,
+    shader_uniform_texel_buffer_array_non_uniform_indexing: VkBool32,
+    shader_storage_texel_buffer_array_non_uniform_indexing: VkBool32,
     descriptor_binding_uniform_buffer_update_after_bind: VkBool32,
     descriptor_binding_sampled_image_update_after_bind: VkBool32,
     descriptor_binding_storage_image_update_after_bind: VkBool32,
@@ -1408,6 +1417,10 @@ pub struct VulkanAdapterInfo {
     pub driver_version: u32,
     pub adapter_luid: [u8; 8],
     pub luid_valid: bool,
+    /// Single-node mask within the DXGI adapter, zero when the LUID is invalid.
+    pub device_node_mask: u32,
+    /// True only for drivers reporting a discrete or integrated GPU.
+    pub is_hardware_gpu: bool,
     pub graphics_queue_family: u32,
     pub async_transfer_queue_family: Option<u32>,
     pub async_compute_queue_family: Option<u32>,
@@ -1447,6 +1460,7 @@ impl VulkanAdapterInfo {
 
 pub(crate) struct InstanceFns {
     pub(crate) destroy_instance: FnDestroyInstance,
+    destroy_device: FnDestroyDevice,
     pub(crate) enumerate_physical_devices: FnEnumeratePhysicalDevices,
     pub(crate) get_physical_device_properties2: FnGetPhysicalDeviceProperties2,
     pub(crate) get_physical_device_features2: FnGetPhysicalDeviceFeatures2,
@@ -1604,6 +1618,21 @@ pub(crate) fn create_instance_and_fns_with_extensions(
         },
     };
 
+    // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/vkDestroyInstance.html
+    // Resolve the loader export before creation. A null instance cannot query this command.
+    // SAFETY: the loader stays resident and the symbol name is NUL-terminated.
+    let destroy = unsafe { dynlib::symbol(loader._handle, b"vkDestroyInstance\0") };
+    if destroy.is_null() {
+        return Err(AlError::new(
+            ErrorKind::Unsupported,
+            "rhi::vulkan",
+            "vkDestroyInstance missing from Vulkan loader",
+        ));
+    }
+    // SAFETY: this non-null core export has the vkDestroyInstance signature.
+    let destroy_instance =
+        unsafe { std::mem::transmute::<*const c_void, FnDestroyInstance>(destroy) };
+
     let mut instance: VkInstance = ptr::null_mut();
     let res = unsafe { create_instance(&inst_info, ptr::null(), &mut instance) };
     if res != VK_SUCCESS || instance.is_null() {
@@ -1614,9 +1643,14 @@ pub(crate) fn create_instance_and_fns_with_extensions(
         ));
     }
 
-    let fns = unsafe {
-        InstanceFns {
-            destroy_instance: loader.instance_proc(instance, b"vkDestroyInstance\0")?,
+    // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/vkGetInstanceProcAddr.html
+    // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/vkDestroyDevice.html
+    // SAFETY: these core commands match the field signatures and may dispatch
+    // on this live instance or its children, including a future logical device.
+    let fns = (|| unsafe {
+        Ok(InstanceFns {
+            destroy_instance,
+            destroy_device: loader.instance_proc(instance, b"vkDestroyDevice\0")?,
             enumerate_physical_devices: loader
                 .instance_proc(instance, b"vkEnumeratePhysicalDevices\0")?,
             get_physical_device_properties2: loader
@@ -1631,8 +1665,12 @@ pub(crate) fn create_instance_and_fns_with_extensions(
                 .instance_proc(instance, b"vkGetPhysicalDeviceMemoryProperties2\0")?,
             create_device: loader.instance_proc(instance, b"vkCreateDevice\0")?,
             get_device_proc_addr: loader.instance_proc(instance, b"vkGetDeviceProcAddr\0")?,
-        }
-    };
+        })
+    })()
+    .inspect_err(|_: &AlError| {
+        // SAFETY: no children exist yet and creation used the default allocator.
+        unsafe { destroy_instance(instance, ptr::null()) };
+    })?;
 
     Ok((loader, instance, fns, instance_api, enabled_ext_names))
 }
@@ -1716,6 +1754,7 @@ pub(crate) fn inspect_physical_device(
     let patch = vk_version_patch(api_ver);
     let is_vk14_or_newer = major > 1 || (major == 1 && minor >= 4);
 
+    // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VK_EXT_memory_budget.html
     let memory_budget = has_ext("VK_EXT_memory_budget");
     let push_descriptor = has_ext("VK_KHR_push_descriptor") || is_vk14_or_newer;
     let memory_priority = has_ext("VK_EXT_memory_priority");
@@ -1820,6 +1859,14 @@ pub(crate) fn inspect_physical_device(
         }
     }
 
+    // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceIDProperties.html
+    // Invalid LUID and node mask fields are poison. Never use them as identifiers.
+    let luid_valid = id_props.device_luid_valid == VK_TRUE;
+    let (adapter_luid, device_node_mask) = if luid_valid {
+        (id_props.device_luid, id_props.device_node_mask)
+    } else {
+        ([0; VK_LUID_SIZE], 0)
+    };
     let info = VulkanAdapterInfo {
         index,
         device_name: cstr_from_fixed(&props2.properties.device_name),
@@ -1830,8 +1877,13 @@ pub(crate) fn inspect_physical_device(
         api_version_minor: minor,
         api_version_patch: patch,
         driver_version: props2.properties.driver_version,
-        adapter_luid: id_props.device_luid,
-        luid_valid: id_props.device_luid_valid == VK_TRUE,
+        adapter_luid,
+        luid_valid,
+        device_node_mask,
+        is_hardware_gpu: matches!(
+            props2.properties.device_type,
+            VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU | VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+        ),
         graphics_queue_family,
         async_transfer_queue_family,
         async_compute_queue_family,
@@ -1937,12 +1989,32 @@ pub fn enumerate_vulkan_adapters() -> Result<Vec<VulkanAdapterInfo>, AlError> {
 }
 
 impl DeviceFns {
+    /// On failure releases both handles. Call only for a newly created device
+    /// that is the instance's sole explicitly owned child, with default allocators.
     pub(crate) unsafe fn load(
-        gdpa: FnGetDeviceProcAddr,
+        instance: VkInstance,
+        fns: &InstanceFns,
         device: VkDevice,
     ) -> Result<Self, AlError> {
+        // SAFETY: the caller owns both handles. No child survives a load error.
+        unsafe { Self::load_device(fns, device) }.inspect_err(|_| unsafe {
+            (fns.destroy_instance)(instance, ptr::null());
+        })
+    }
+
+    /// The caller retains the instance for other physical devices.
+    unsafe fn load_device(fns: &InstanceFns, device: VkDevice) -> Result<Self, AlError> {
+        // SAFETY: dispatch lookup creates no resources. The fresh logical device
+        // has no children and can be destroyed on failure.
+        unsafe { Self::resolve(fns, device) }.inspect_err(|_| unsafe {
+            (fns.destroy_device)(device, ptr::null());
+        })
+    }
+
+    unsafe fn resolve(fns: &InstanceFns, device: VkDevice) -> Result<Self, AlError> {
+        let gdpa = fns.get_device_proc_addr;
         Ok(Self {
-            destroy_device: device_proc(gdpa, device, b"vkDestroyDevice\0")?,
+            destroy_device: fns.destroy_device,
             get_device_queue: device_proc(gdpa, device, b"vkGetDeviceQueue\0")?,
             device_wait_idle: device_proc(gdpa, device, b"vkDeviceWaitIdle\0")?,
             create_semaphore: device_proc(gdpa, device, b"vkCreateSemaphore\0")?,
@@ -2035,24 +2107,110 @@ pub struct VulkanDevice {
     next_fence_id: u64,
     instance_fns: InstanceFns,
     device_fns: DeviceFns,
+    pending_draw: Option<OracleDraw>,
     // Keep loader last so Drop destroys VkDevice & VkInstance before unloading the DLL/SO.
     _loader: VulkanLoader,
+}
+
+#[derive(Clone, Copy)]
+enum AdapterTarget {
+    Best,
+    Luid([u8; 8]),
+    M2,
+}
+
+#[derive(Clone, Copy)]
+struct AdapterFeatures {
+    hardware: bool,
+    baseline: bool,
+    dynamic_rendering: bool,
+    memory_budget: bool,
+    discrete: bool,
+    api_version_minor: u16,
+    local_bytes: u64,
+}
+
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VK_EXT_memory_budget.html
+fn initialize_adapter<T>(
+    target: AdapterTarget,
+    adapters: impl Iterator<Item = AdapterFeatures>,
+    mut initialize: impl FnMut(usize) -> Result<T, AlError>,
+) -> Result<T, AlError> {
+    let mut ranked: Vec<_> = adapters
+        .enumerate()
+        .filter(|(_, a)| {
+            !matches!(target, AdapterTarget::M2)
+                || (a.hardware && a.baseline && a.dynamic_rendering && a.memory_budget)
+        })
+        .collect();
+    if ranked.is_empty() {
+        let reason = match target {
+            AdapterTarget::M2 => "M2 requires a physical Vulkan GPU with baseline capabilities, dynamic rendering and VK_EXT_memory_budget",
+            _ => "no compatible Vulkan graphics device found",
+        };
+        return Err(AlError::new(ErrorKind::Unsupported, "rhi::vulkan", reason));
+    }
+    // A stable sort followed by reverse iteration preserves max_by_key's last tie.
+    ranked.sort_by_key(|(_, a)| {
+        (
+            a.baseline && a.dynamic_rendering,
+            a.discrete,
+            a.api_version_minor >= 3,
+            a.local_bytes,
+        )
+    });
+    let mut errors = Vec::new();
+    for (index, _) in ranked.into_iter().rev() {
+        match initialize(index) {
+            Err(err) if matches!(target, AdapterTarget::M2) => {
+                errors.push(err.message().to_owned());
+            }
+            result => return result,
+        }
+    }
+    Err(AlError::new(
+        ErrorKind::BackendFailure,
+        "rhi::vulkan",
+        errors.join("\n"),
+    ))
+}
+
+struct InitializedDevice {
+    device: VkDevice,
+    device_fns: DeviceFns,
+    graphics_queue: VkQueue,
+    async_transfer_queue: VkQueue,
+    async_compute_queue: VkQueue,
+    command_pool: VkCommandPool,
+    compute_command_pool: VkCommandPool,
+    swapchain_extension_enabled: bool,
 }
 
 impl VulkanDevice {
     /// Opens the best available Vulkan 1.3/1.4 hardware adapter (preferring discrete GPU
     /// meeting `VulkanCapabilities::meets_baseline()`).
     pub fn new_best_hardware(recorder: Option<&FlightRecorder>) -> Result<Self, AlError> {
-        Self::new_best_hardware_inner(false, recorder)
+        Self::open(AdapterTarget::Best, false, recorder)
+    }
+
+    /// Require all Vulkan-only M2 capabilities before preferring discrete hardware.
+    pub fn new_for_m2(recorder: Option<&FlightRecorder>) -> Result<Self, AlError> {
+        Self::open(AdapterTarget::M2, false, recorder)
+    }
+
+    /// Require a physical, dynamically renderable GPU on the first node of this adapter.
+    pub fn new_for_luid(luid: [u8; 8], recorder: Option<&FlightRecorder>) -> Result<Self, AlError> {
+        Self::open(AdapterTarget::Luid(luid), false, recorder)
     }
 
     /// Opens the best available Vulkan 1.3/1.4 hardware adapter with WSI surface and
     /// `VK_KHR_swapchain` extensions enabled whenever supported by the host ICD/driver.
     pub fn new_best_hardware_wsi(recorder: Option<&FlightRecorder>) -> Result<Self, AlError> {
-        Self::new_best_hardware_inner(true, recorder)
+        Self::open(AdapterTarget::Best, true, recorder)
     }
 
-    fn new_best_hardware_inner(
+    fn open(
+        target: AdapterTarget,
         enable_wsi: bool,
         recorder: Option<&FlightRecorder>,
     ) -> Result<Self, AlError> {
@@ -2101,33 +2259,175 @@ impl VulkanDevice {
             if let Ok((info, dyn_ren, has_push_desc_ext)) =
                 inspect_physical_device(&instance_fns, phys, idx)
             {
+                // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceIDProperties.html
+                // Recheck identity on the new instance, independent of enumeration order.
+                if let AdapterTarget::Luid(id) = target {
+                    if id == [0; 8]
+                        || !info.is_hardware_gpu
+                        || !info.luid_valid
+                        || info.adapter_luid != id
+                        || info.device_node_mask != 1
+                        || !dyn_ren
+                        || !info.capabilities.meets_baseline()
+                    {
+                        continue;
+                    }
+                }
                 candidates.push((phys, info, dyn_ren, has_push_desc_ext));
             }
         }
-        if candidates.is_empty() {
+        let features = candidates
+            .iter()
+            .map(|(_, info, dyn_ren, _)| AdapterFeatures {
+                hardware: info.is_hardware_gpu,
+                baseline: info.capabilities.meets_baseline(),
+                dynamic_rendering: *dyn_ren,
+                memory_budget: info.capabilities.memory_budget,
+                discrete: info.is_discrete,
+                api_version_minor: info.capabilities.api_version_minor,
+                local_bytes: info.device_local_heap_bytes,
+            });
+        let surface_enabled = enable_wsi
+            && enabled_instance_extensions
+                .iter()
+                .any(|e| e == "VK_KHR_surface");
+        let (best_idx, initialized) = initialize_adapter(target, features, |index| {
+            let (phys, info, dynamic, push_desc) = &candidates[index];
+            let device = Self::create_logical_device(
+                &instance_fns,
+                *phys,
+                info,
+                *dynamic,
+                *push_desc,
+                surface_enabled,
+            )
+            .map_err(|err| {
+                if matches!(target, AdapterTarget::M2) {
+                    AlError::new(
+                        err.kind(),
+                        "rhi::vulkan",
+                        format!(
+                            "adapter #{} `{}`: {}",
+                            info.index,
+                            info.device_name,
+                            err.message()
+                        ),
+                    )
+                } else {
+                    err
+                }
+            })?;
+            Ok((index, device))
+        })
+        .inspect_err(|_| {
+            // SAFETY: failed attempts release all child objects. The instance is
+            // shared by candidates and belongs to the first successful device.
             unsafe { (instance_fns.destroy_instance)(instance, ptr::null()) };
-            return Err(AlError::new(
-                ErrorKind::Unsupported,
-                "rhi::vulkan",
-                "no compatible Vulkan graphics device found",
-            ));
+        })?;
+        let (physical_device, adapter_info, dynamic_rendering, _) =
+            candidates.swap_remove(best_idx);
+        let InitializedDevice {
+            device,
+            device_fns,
+            graphics_queue,
+            async_transfer_queue,
+            async_compute_queue,
+            command_pool,
+            compute_command_pool,
+            swapchain_extension_enabled,
+        } = initialized;
+
+        let caps = RhiCapabilities {
+            backend: BackendKind::Vulkan,
+            device_name: adapter_info.device_name.clone(),
+            adapter_luid: adapter_info.adapter_luid,
+            vulkan: Some(adapter_info.capabilities),
+            d3d12: None,
+        };
+
+        if let Some(rec) = recorder {
+            let mut fields = BTreeMap::new();
+            fields.insert(
+                "device_name".to_owned(),
+                TelemetryValue::Str(adapter_info.device_name.clone()),
+            );
+            fields.insert(
+                "api_version".to_owned(),
+                TelemetryValue::Str(adapter_info.api_version_string()),
+            );
+            fields.insert(
+                "instance_api".to_owned(),
+                TelemetryValue::Str(format!(
+                    "{}.{}.{}",
+                    vk_version_major(instance_api),
+                    vk_version_minor(instance_api),
+                    vk_version_patch(instance_api)
+                )),
+            );
+            fields.insert(
+                "vendor_id".to_owned(),
+                TelemetryValue::U64(u64::from(adapter_info.vendor_id)),
+            );
+            fields.insert(
+                "device_id".to_owned(),
+                TelemetryValue::U64(u64::from(adapter_info.device_id)),
+            );
+            fields.insert(
+                "baseline_bindless".to_owned(),
+                TelemetryValue::Bool(caps.supports_baseline_bindless()),
+            );
+            fields.insert(
+                "async_transfer_queue".to_owned(),
+                TelemetryValue::Bool(adapter_info.async_transfer_queue_family.is_some()),
+            );
+            rec.emit_event(
+                SubsystemDomain::Rhi,
+                "vulkan.device_init",
+                None,
+                format!(
+                    "Vulkan {} initialized on `{}` (baseline={}, memory_budget={})",
+                    adapter_info.api_version_string(),
+                    adapter_info.device_name,
+                    caps.supports_baseline_bindless(),
+                    adapter_info.capabilities.memory_budget
+                ),
+                fields,
+            );
         }
 
-        let best_idx = candidates
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, (_, info, dyn_ren, _))| {
-                let baseline = u8::from(info.capabilities.meets_baseline() && *dyn_ren);
-                let discrete = u8::from(info.is_discrete);
-                let integrated = u8::from(info.capabilities.api_version_minor >= 3);
-                (baseline, discrete, integrated, info.device_local_heap_bytes)
-            })
-            .map(|(i, _)| i)
-            .unwrap_or(0);
+        Ok(Self {
+            instance,
+            physical_device,
+            device,
+            graphics_queue,
+            async_transfer_queue,
+            async_compute_queue,
+            command_pool,
+            compute_command_pool,
+            adapter_info,
+            caps,
+            dynamic_rendering_enabled: dynamic_rendering,
+            enabled_instance_extensions,
+            swapchain_extension_enabled,
+            queues: BTreeMap::new(),
+            next_queue_id: 1,
+            fences: BTreeMap::new(),
+            next_fence_id: 1,
+            instance_fns,
+            device_fns,
+            pending_draw: None,
+            _loader: loader,
+        })
+    }
 
-        let (physical_device, adapter_info, dynamic_rendering, has_push_desc_ext) =
-            candidates.swap_remove(best_idx);
-
+    fn create_logical_device(
+        instance_fns: &InstanceFns,
+        physical_device: VkPhysicalDevice,
+        adapter_info: &VulkanAdapterInfo,
+        dynamic_rendering: bool,
+        has_push_desc_ext: bool,
+        surface_enabled: bool,
+    ) -> Result<InitializedDevice, AlError> {
         let priorities_two = [1.0f32, 1.0f32];
         let gfx_queue_count = if adapter_info.async_compute_topology
             == AsyncComputeTopology::SecondaryInGraphicsFamily
@@ -2170,6 +2470,7 @@ impl VulkanDevice {
         }
 
         let mut ext_names: Vec<*const u8> = Vec::new();
+        // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VK_EXT_memory_budget.html
         if adapter_info.capabilities.memory_budget {
             ext_names.push(c"VK_EXT_memory_budget".as_ptr().cast());
         }
@@ -2182,11 +2483,7 @@ impl VulkanDevice {
         if adapter_info.capabilities.pageable_device_local_memory {
             ext_names.push(c"VK_EXT_pageable_device_local_memory".as_ptr().cast());
         }
-        let swapchain_extension_enabled = enable_wsi
-            && enabled_instance_extensions
-                .iter()
-                .any(|e| e == "VK_KHR_surface")
-            && adapter_info.vk_khr_swapchain;
+        let swapchain_extension_enabled = surface_enabled && adapter_info.vk_khr_swapchain;
         if swapchain_extension_enabled {
             ext_names.push(c"VK_KHR_swapchain".as_ptr().cast());
         }
@@ -2287,7 +2584,6 @@ impl VulkanDevice {
             (instance_fns.create_device)(physical_device, &dev_info, ptr::null(), &mut device)
         };
         if res != VK_SUCCESS || device.is_null() {
-            unsafe { (instance_fns.destroy_instance)(instance, ptr::null()) };
             return Err(AlError::new(
                 ErrorKind::BackendFailure,
                 "rhi::vulkan",
@@ -2295,8 +2591,8 @@ impl VulkanDevice {
             ));
         }
 
-        let gdpa = instance_fns.get_device_proc_addr;
-        let device_fns = unsafe { DeviceFns::load(gdpa, device) }?;
+        // SAFETY: this logical device has no children or custom allocator.
+        let device_fns = unsafe { DeviceFns::load_device(instance_fns, device) }?;
 
         let mut graphics_queue: VkQueue = ptr::null_mut();
         unsafe {
@@ -2343,7 +2639,6 @@ impl VulkanDevice {
         if res != VK_SUCCESS {
             unsafe {
                 (device_fns.destroy_device)(device, ptr::null());
-                (instance_fns.destroy_instance)(instance, ptr::null());
             }
             return Err(AlError::new(
                 ErrorKind::BackendFailure,
@@ -2369,7 +2664,6 @@ impl VulkanDevice {
             unsafe {
                 (device_fns.destroy_command_pool)(device, command_pool, ptr::null());
                 (device_fns.destroy_device)(device, ptr::null());
-                (instance_fns.destroy_instance)(instance, ptr::null());
             }
             return Err(AlError::new(
                 ErrorKind::BackendFailure,
@@ -2378,85 +2672,15 @@ impl VulkanDevice {
             ));
         }
 
-        let caps = RhiCapabilities {
-            backend: BackendKind::Vulkan,
-            device_name: adapter_info.device_name.clone(),
-            adapter_luid: adapter_info.adapter_luid,
-            vulkan: Some(adapter_info.capabilities),
-            d3d12: None,
-        };
-
-        if let Some(rec) = recorder {
-            let mut fields = BTreeMap::new();
-            fields.insert(
-                "device_name".to_owned(),
-                TelemetryValue::Str(adapter_info.device_name.clone()),
-            );
-            fields.insert(
-                "api_version".to_owned(),
-                TelemetryValue::Str(adapter_info.api_version_string()),
-            );
-            fields.insert(
-                "instance_api".to_owned(),
-                TelemetryValue::Str(format!(
-                    "{}.{}.{}",
-                    vk_version_major(instance_api),
-                    vk_version_minor(instance_api),
-                    vk_version_patch(instance_api)
-                )),
-            );
-            fields.insert(
-                "vendor_id".to_owned(),
-                TelemetryValue::U64(u64::from(adapter_info.vendor_id)),
-            );
-            fields.insert(
-                "device_id".to_owned(),
-                TelemetryValue::U64(u64::from(adapter_info.device_id)),
-            );
-            fields.insert(
-                "baseline_bindless".to_owned(),
-                TelemetryValue::Bool(caps.supports_baseline_bindless()),
-            );
-            fields.insert(
-                "async_transfer_queue".to_owned(),
-                TelemetryValue::Bool(adapter_info.async_transfer_queue_family.is_some()),
-            );
-            rec.emit_event(
-                SubsystemDomain::Rhi,
-                "vulkan.device_init",
-                None,
-                format!(
-                    "Vulkan {} initialized on `{}` (baseline={}, memory_budget={})",
-                    adapter_info.api_version_string(),
-                    adapter_info.device_name,
-                    caps.supports_baseline_bindless(),
-                    adapter_info.capabilities.memory_budget
-                ),
-                fields,
-            );
-        }
-
-        Ok(Self {
-            instance,
-            physical_device,
+        Ok(InitializedDevice {
             device,
+            device_fns,
             graphics_queue,
             async_transfer_queue,
             async_compute_queue,
             command_pool,
             compute_command_pool,
-            adapter_info,
-            caps,
-            dynamic_rendering_enabled: dynamic_rendering,
-            enabled_instance_extensions,
             swapchain_extension_enabled,
-            queues: BTreeMap::new(),
-            next_queue_id: 1,
-            fences: BTreeMap::new(),
-            next_fence_id: 1,
-            instance_fns,
-            device_fns,
-            _loader: loader,
         })
     }
 
@@ -2598,23 +2822,28 @@ impl VulkanDevice {
         }
         let count =
             (mem_props2.memory_properties.memory_type_count as usize).min(VK_MAX_MEMORY_TYPES);
-        for (i, mt) in mem_props2.memory_properties.memory_types[..count]
-            .iter()
-            .enumerate()
-        {
-            if (type_filter & (1u32 << i)) != 0 && (mt.property_flags & preferred) == preferred {
-                return Some((i as u32, mt.property_flags));
-            }
-        }
-        for (i, mt) in mem_props2.memory_properties.memory_types[..count]
-            .iter()
-            .enumerate()
-        {
-            if (type_filter & (1u32 << i)) != 0 && (mt.property_flags & required) == required {
-                return Some((i as u32, mt.property_flags));
-            }
-        }
-        None
+        Self::select_memory_type(
+            &mem_props2.memory_properties.memory_types[..count],
+            type_filter,
+            preferred,
+            required,
+        )
+    }
+
+    fn select_memory_type(
+        types: &[VkMemoryType],
+        type_filter: u32,
+        preferred: VkFlags,
+        required: VkFlags,
+    ) -> Option<(u32, VkFlags)> {
+        let find = |mask| {
+            types
+                .iter()
+                .enumerate()
+                .find(|(i, mt)| type_filter & (1u32 << i) != 0 && mt.property_flags & mask == mask)
+                .map(|(i, mt)| (i as u32, mt.property_flags))
+        };
+        find(preferred).or_else(|| find(required))
     }
 
     pub(crate) fn find_memory_type(
@@ -3117,34 +3346,17 @@ impl VulkanDevice {
         let start = Instant::now();
         let w = ORACLE_TARGET_SIZE;
         let h = ORACLE_TARGET_SIZE;
-        let byte_len = u64::from(w) * u64::from(h) * 4;
-
-        let gpu_placed = allocator.alloc_placed(
-            TelemetryMemoryClass::DeviceLocal,
-            byte_len,
-            64 * 1024,
-            recorder,
-        )?;
-        let readback_handle = allocator.alloc_readback_buffer(byte_len, recorder)?;
-
-        let (image, image_mem) = self.create_image_2d_with_memory(
-            w,
-            h,
-            VK_IMAGE_USAGE_TRANSFER_DST_BIT
-                | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
-                | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-        )?;
-        let (rb_buf, rb_mem) = self.create_buffer_with_memory(
-            byte_len,
-            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-                | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
-                | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-        )?;
-
+        self.retire_pending_draw()?;
+        let mut draw = OracleDraw::default();
         let exec_res = (|| -> Result<Vec<u8>, AlError> {
-            let cmd = self.alloc_and_begin_cmd()?;
+            let image = draw.image(
+                self,
+                w,
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                    | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                    | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+            )?;
+            let cmd = draw.begin(self)?;
             let range = VkImageSubresourceRange {
                 aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
                 base_mip_level: 0,
@@ -3165,6 +3377,7 @@ impl VulkanDevice {
                 image,
                 subresource_range: range,
             };
+            // SAFETY: the new color image covers this single mip and layer.
             unsafe {
                 (self.device_fns.cmd_pipeline_barrier)(
                     cmd,
@@ -3183,6 +3396,7 @@ impl VulkanDevice {
             let clear = VkClearColorValue {
                 float32: [0.2, 0.4, 0.8, 1.0],
             };
+            // SAFETY: the image now has the transfer destination layout and usage.
             unsafe {
                 (self.device_fns.cmd_clear_color_image)(
                     cmd,
@@ -3212,6 +3426,7 @@ impl VulkanDevice {
                     layer_count: 1,
                 },
             };
+            // SAFETY: make the clear visible to the following transfer on this queue.
             unsafe {
                 (self.device_fns.cmd_pipeline_barrier)(
                     cmd,
@@ -3227,90 +3442,9 @@ impl VulkanDevice {
                 );
             }
 
-            let copy_region = VkBufferImageCopy {
-                buffer_offset: 0,
-                buffer_row_length: 0,
-                buffer_image_height: 0,
-                image_subresource: VkImageSubresourceLayers {
-                    aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                },
-                image_offset: [0, 0, 0],
-                image_extent: [w, h, 1],
-            };
-            unsafe {
-                (self.device_fns.cmd_copy_image_to_buffer)(
-                    cmd,
-                    image,
-                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    rb_buf,
-                    1,
-                    &copy_region,
-                );
-            }
-
-            let to_host = VkBufferMemoryBarrier {
-                s_type: VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-                p_next: ptr::null(),
-                src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
-                dst_access_mask: VK_ACCESS_HOST_READ_BIT,
-                src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                buffer: rb_buf,
-                offset: 0,
-                size: VK_WHOLE_SIZE,
-            };
-            unsafe {
-                (self.device_fns.cmd_pipeline_barrier)(
-                    cmd,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    VK_PIPELINE_STAGE_HOST_BIT,
-                    0,
-                    0,
-                    ptr::null(),
-                    1,
-                    &to_host,
-                    0,
-                    ptr::null(),
-                );
-            }
-
-            allocator.submit_readback(&gpu_placed, &readback_handle, byte_len, recorder)?;
-            let submit_res = self.submit_and_wait(cmd);
-            unsafe {
-                (self.device_fns.free_command_buffers)(self.device, self.command_pool, 1, &cmd);
-            }
-            submit_res?;
-
-            let mut mapped: *mut c_void = ptr::null_mut();
-            let res = unsafe {
-                (self.device_fns.map_memory)(self.device, rb_mem, 0, byte_len, 0, &mut mapped)
-            };
-            if res != VK_SUCCESS || mapped.is_null() {
-                return Err(AlError::new(
-                    ErrorKind::BackendFailure,
-                    "rhi::vulkan",
-                    format!("vkMapMemory readback failed: {res}"),
-                ));
-            }
-            let bytes =
-                unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), byte_len as usize) }
-                    .to_vec();
-            unsafe { (self.device_fns.unmap_memory)(self.device, rb_mem) };
-            Ok(bytes)
+            draw.readback(self, image, allocator, recorder)
         })();
-
-        unsafe {
-            (self.device_fns.destroy_buffer)(self.device, rb_buf, ptr::null());
-            (self.device_fns.free_memory)(self.device, rb_mem, ptr::null());
-            (self.device_fns.destroy_image)(self.device, image, ptr::null());
-            (self.device_fns.free_memory)(self.device, image_mem, ptr::null());
-        }
-        let _ = allocator.free_dma_buffer(readback_handle.id, recorder);
-        let _ = allocator.release_placed(gpu_placed.id, 1, recorder);
-
+        let stats = draw.finish(self);
         let fb = exec_res?;
         let hash = fnv1a_64(&fb);
         let hash_hex = format!("0x{hash:016x}");
@@ -3318,8 +3452,7 @@ impl VulkanDevice {
 
         if let Some(rec) = recorder {
             let wall_us = start.elapsed().as_micros().max(1) as u64;
-            let frame_ms = (wall_us as f64 / 1000.0).max(0.05);
-            rec.record_frame_sample(frame_ms, wall_us, wall_us, 1, 0);
+            stats.record(rec, wall_us);
             rec.record_visual_hash("vulkan_oracle_clear_color", 0, &hash_hex);
             let mut fields = BTreeMap::new();
             fields.insert(
@@ -3369,6 +3502,24 @@ impl VulkanDevice {
         allocator: &mut GpuResourceAllocator,
         recorder: Option<&FlightRecorder>,
     ) -> Result<OracleFrameOutput, AlError> {
+        self.execute_oracle_draw(false, allocator, recorder)
+    }
+
+    /// Upload and sample the canonical RGBA8 checkerboard in a live indexed draw.
+    pub fn execute_oracle_textured_quad(
+        &mut self,
+        allocator: &mut GpuResourceAllocator,
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<OracleFrameOutput, AlError> {
+        self.execute_oracle_draw(true, allocator, recorder)
+    }
+
+    fn execute_oracle_draw(
+        &mut self,
+        textured: bool,
+        allocator: &mut GpuResourceAllocator,
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<OracleFrameOutput, AlError> {
         if !self.dynamic_rendering_enabled {
             return Err(AlError::new(
                 ErrorKind::Unsupported,
@@ -3380,240 +3531,54 @@ impl VulkanDevice {
         let start = Instant::now();
         let w = ORACLE_TARGET_SIZE;
         let h = ORACLE_TARGET_SIZE;
-        let fb_bytes = u64::from(w) * u64::from(h) * 4;
+        self.retire_pending_draw()?;
 
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct GpuVertex {
-            pos_ndc: [f32; 2],
-            color: [f32; 4],
-        }
-
-        let px_to_ndc = |x: f32, y: f32| -> [f32; 2] { [(x / 32.0) - 1.0, (y / 32.0) - 1.0] };
-        let u8_to_f32 = |c: [u8; 4]| -> [f32; 4] {
-            [
-                f32::from(c[0]) / 255.0,
-                f32::from(c[1]) / 255.0,
-                f32::from(c[2]) / 255.0,
-                f32::from(c[3]) / 255.0,
-            ]
+        let (label, frame_index) = if textured {
+            ("oracle_textured_quad", 2)
+        } else {
+            ("oracle_gradient_triangle", 1)
         };
-
-        let vertices = [
-            // Front-facing CCW gradient triangle in Y-down screen space.
-            GpuVertex {
-                pos_ndc: px_to_ndc(32.0, 6.0),
-                color: u8_to_f32([255, 64, 64, 255]),
-            },
-            GpuVertex {
-                pos_ndc: px_to_ndc(8.0, 58.0),
-                color: u8_to_f32([64, 255, 96, 255]),
-            },
-            GpuVertex {
-                pos_ndc: px_to_ndc(56.0, 58.0),
-                color: u8_to_f32([64, 128, 255, 255]),
-            },
-            // Back-facing CW triangle (hardware backface cull must discard).
-            GpuVertex {
-                pos_ndc: px_to_ndc(12.0, 12.0),
-                color: [1.0, 1.0, 1.0, 1.0],
-            },
-            GpuVertex {
-                pos_ndc: px_to_ndc(52.0, 12.0),
-                color: [1.0, 1.0, 1.0, 1.0],
-            },
-            GpuVertex {
-                pos_ndc: px_to_ndc(32.0, 48.0),
-                color: [1.0, 1.0, 1.0, 1.0],
-            },
-        ];
-        let indices: [u16; 6] = [0, 1, 2, 3, 4, 5];
 
         let vert_spv = build_oracle_triangle_vert_spv();
-        let frag_spv = build_oracle_triangle_frag_spv();
+        let frag_spv = build_oracle_fragment_spv(textured);
 
-        let gpu_placed = allocator.alloc_placed(
-            TelemetryMemoryClass::DeviceLocal,
-            fb_bytes,
-            64 * 1024,
-            recorder,
-        )?;
-        let readback_handle = allocator.alloc_readback_buffer(fb_bytes, recorder)?;
-
-        let (image, image_mem) = self.create_image_2d_with_memory(
-            w,
-            h,
-            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-        )?;
-
-        let view_info = VkImageViewCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-            p_next: ptr::null(),
-            flags: 0,
-            image,
-            view_type: VK_IMAGE_VIEW_TYPE_2D,
-            format: VK_FORMAT_R8G8B8A8_UNORM,
-            components: [0, 0, 0, 0],
-            subresource_range: VkImageSubresourceRange {
-                aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
-                base_mip_level: 0,
-                level_count: 1,
-                base_array_layer: 0,
-                layer_count: 1,
-            },
-        };
-        let mut image_view: VkImageView = VK_NULL_HANDLE;
-        let view_res = unsafe {
-            (self.device_fns.create_image_view)(
-                self.device,
-                &view_info,
-                ptr::null(),
-                &mut image_view,
-            )
-        };
-        if view_res != VK_SUCCESS {
-            unsafe {
-                (self.device_fns.destroy_image)(self.device, image, ptr::null());
-                (self.device_fns.free_memory)(self.device, image_mem, ptr::null());
-            }
-            return Err(AlError::new(
-                ErrorKind::BackendFailure,
-                "rhi::vulkan",
-                format!("vkCreateImageView failed: {view_res}"),
-            ));
-        }
-
-        let vb_bytes = size_of::<[GpuVertex; 6]>() as u64;
-        let ib_bytes = size_of::<[u16; 6]>() as u64;
-        let (vb_upload, vb_upload_mem) = self.create_buffer_with_memory(
-            vb_bytes,
-            VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-        )?;
-        let (vb_gpu, vb_gpu_mem) = self.create_buffer_with_memory(
-            vb_bytes,
-            VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-        )?;
-        let (ib_upload, ib_upload_mem) = self.create_buffer_with_memory(
-            ib_bytes,
-            VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-        )?;
-        let (ib_gpu, ib_gpu_mem) = self.create_buffer_with_memory(
-            ib_bytes,
-            VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-        )?;
-        let (rb_buf, rb_mem) = self.create_buffer_with_memory(
-            fb_bytes,
-            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-                | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
-                | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-        )?;
-
-        let mut vert_mod: VkShaderModule = VK_NULL_HANDLE;
-        let mut frag_mod: VkShaderModule = VK_NULL_HANDLE;
-        let mut pipe_layout: VkPipelineLayout = VK_NULL_HANDLE;
-        let mut pipeline: VkPipeline = VK_NULL_HANDLE;
-
+        let mut draw = OracleDraw::default();
         let exec_res = (|| -> Result<Vec<u8>, AlError> {
-            // Upload vertex & index bytes into Upload staging buffers.
-            unsafe {
-                let mut p: *mut c_void = ptr::null_mut();
-                if (self.device_fns.map_memory)(self.device, vb_upload_mem, 0, vb_bytes, 0, &mut p)
-                    != VK_SUCCESS
-                {
-                    return Err(AlError::new(
-                        ErrorKind::BackendFailure,
-                        "rhi::vulkan",
-                        "failed to map vertex upload buffer",
-                    ));
-                }
-                ptr::copy_nonoverlapping(
-                    vertices.as_ptr().cast::<u8>(),
-                    p.cast(),
-                    vb_bytes as usize,
-                );
-                (self.device_fns.unmap_memory)(self.device, vb_upload_mem);
-
-                let mut p_ib: *mut c_void = ptr::null_mut();
-                if (self.device_fns.map_memory)(
-                    self.device,
-                    ib_upload_mem,
-                    0,
-                    ib_bytes,
-                    0,
-                    &mut p_ib,
-                ) != VK_SUCCESS
-                {
-                    return Err(AlError::new(
-                        ErrorKind::BackendFailure,
-                        "rhi::vulkan",
-                        "failed to map index upload buffer",
-                    ));
-                }
-                ptr::copy_nonoverlapping(
-                    indices.as_ptr().cast::<u8>(),
-                    p_ib.cast(),
-                    ib_bytes as usize,
-                );
-                (self.device_fns.unmap_memory)(self.device, ib_upload_mem);
+            let image = draw.image(
+                self,
+                w,
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            )?;
+            let image_view = draw.view(self, image)?;
+            if textured {
+                draw.prepare_texture(self)?;
             }
+            let scene = geometry(draw.texture.as_ref().map(|t| t.image))?;
+            let packed = scene.packed();
+            let bytes = packed.len() as VkDeviceSize;
+            let staging = draw.upload(self, &packed)?;
+            let (mesh, _) = draw.buffer(
+                self,
+                bytes,
+                VK_BUFFER_USAGE_TRANSFER_DST_BIT
+                    | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT
+                    | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            )?;
+            let vert_mod = draw.shader(self, &vert_spv)?;
+            let frag_mod = draw.shader(self, &frag_spv)?;
 
-            let vs_info = VkShaderModuleCreateInfo {
-                s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-                p_next: ptr::null(),
-                flags: 0,
-                code_size: vert_spv.len() * 4,
-                p_code: vert_spv.as_ptr(),
-            };
-            let fs_info = VkShaderModuleCreateInfo {
-                s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-                p_next: ptr::null(),
-                flags: 0,
-                code_size: frag_spv.len() * 4,
-                p_code: frag_spv.as_ptr(),
-            };
-            if unsafe {
-                (self.device_fns.create_shader_module)(
-                    self.device,
-                    &vs_info,
-                    ptr::null(),
-                    &mut vert_mod,
-                )
-            } != VK_SUCCESS
-                || unsafe {
-                    (self.device_fns.create_shader_module)(
-                        self.device,
-                        &fs_info,
-                        ptr::null(),
-                        &mut frag_mod,
-                    )
-                } != VK_SUCCESS
-            {
-                return Err(AlError::new(
-                    ErrorKind::BackendFailure,
-                    "rhi::vulkan",
-                    "vkCreateShaderModule failed for original SPIR-V oracle",
-                ));
-            }
-
+            let mut pipe_layout = VK_NULL_HANDLE;
             let layout_info = VkPipelineLayoutCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
                 p_next: ptr::null(),
                 flags: 0,
-                set_layout_count: 0,
-                p_set_layouts: ptr::null(),
+                set_layout_count: u32::from(textured),
+                p_set_layouts: draw.texture.as_ref().map_or(ptr::null(), |t| &t.layout),
                 push_constant_range_count: 0,
                 p_push_constant_ranges: ptr::null(),
             };
+            // SAFETY: the optional set layout is live and stable through this call.
             if unsafe {
                 (self.device_fns.create_pipeline_layout)(
                     self.device,
@@ -3630,6 +3595,7 @@ impl VulkanDevice {
                 ));
             }
 
+            draw.layout = pipe_layout;
             let entry = b"main\0";
             let stages = [
                 VkPipelineShaderStageCreateInfo {
@@ -3702,7 +3668,11 @@ impl VulkanDevice {
                 depth_clamp_enable: VK_FALSE,
                 rasterizer_discard_enable: VK_FALSE,
                 polygon_mode: VK_POLYGON_MODE_FILL,
-                cull_mode: VK_CULL_MODE_BACK_BIT,
+                cull_mode: if textured {
+                    VK_CULL_MODE_NONE
+                } else {
+                    VK_CULL_MODE_BACK_BIT
+                },
                 front_face: VK_FRONT_FACE_COUNTER_CLOCKWISE,
                 depth_bias_enable: VK_FALSE,
                 depth_bias_constant_factor: 0.0,
@@ -3780,6 +3750,8 @@ impl VulkanDevice {
                 base_pipeline_handle: VK_NULL_HANDLE,
                 base_pipeline_index: -1,
             };
+            let mut pipeline = VK_NULL_HANDLE;
+            // SAFETY: shader modules, layout and all pointed-to state live through creation.
             let p_res = unsafe {
                 (self.device_fns.create_graphics_pipelines)(
                     self.device,
@@ -3798,37 +3770,31 @@ impl VulkanDevice {
                 ));
             }
 
-            let cmd = self.alloc_and_begin_cmd()?;
+            draw.pipeline = pipeline;
+            let cmd = draw.begin(self)?;
 
-            // Upload vertex & index buffers to DeviceLocal memory.
-            unsafe {
-                (self.device_fns.cmd_copy_buffer)(cmd, vb_upload, vb_gpu, 1, &[0, 0, vb_bytes]);
-                (self.device_fns.cmd_copy_buffer)(cmd, ib_upload, ib_gpu, 1, &[0, 0, ib_bytes]);
+            if let Some(texture) = &draw.texture {
+                texture.record(self, cmd, pipe_layout);
             }
-            let buf_barriers = [
-                VkBufferMemoryBarrier {
-                    s_type: VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-                    p_next: ptr::null(),
-                    src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
-                    dst_access_mask: VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT,
-                    src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                    dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                    buffer: vb_gpu,
-                    offset: 0,
-                    size: VK_WHOLE_SIZE,
-                },
-                VkBufferMemoryBarrier {
-                    s_type: VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-                    p_next: ptr::null(),
-                    src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
-                    dst_access_mask: VK_ACCESS_INDEX_READ_BIT,
-                    src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                    dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                    buffer: ib_gpu,
-                    offset: 0,
-                    size: VK_WHOLE_SIZE,
-                },
-            ];
+
+            // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdCopyBuffer.html
+            // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkBufferCopy.html
+            // SAFETY: distinct live transfer buffers, both sized to the full packed range.
+            unsafe {
+                (self.device_fns.cmd_copy_buffer)(cmd, staging, mesh, 1, &[0, 0, bytes]);
+            }
+            // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkBufferMemoryBarrier.html
+            let mesh_barrier = VkBufferMemoryBarrier {
+                s_type: VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                p_next: ptr::null(),
+                src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                dst_access_mask: VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT,
+                src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                buffer: mesh,
+                offset: 0,
+                size: bytes,
+            };
             let to_color = VkImageMemoryBarrier {
                 s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                 p_next: ptr::null(),
@@ -3847,6 +3813,8 @@ impl VulkanDevice {
                     layer_count: 1,
                 },
             };
+            // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdPipelineBarrier.html
+            // SAFETY: one buffer and one image on this queue. Vertex input covers both reads.
             unsafe {
                 (self.device_fns.cmd_pipeline_barrier)(
                     cmd,
@@ -3856,8 +3824,8 @@ impl VulkanDevice {
                     0,
                     0,
                     ptr::null(),
-                    2,
-                    buf_barriers.as_ptr(),
+                    1,
+                    &mesh_barrier,
                     1,
                     &to_color,
                 );
@@ -3875,7 +3843,7 @@ impl VulkanDevice {
                 store_op: VK_ATTACHMENT_STORE_OP_STORE,
                 clear_value: VkClearValue {
                     color: VkClearColorValue {
-                        float32: [0.05, 0.06, 0.09, 1.0],
+                        float32: scene.clear,
                     },
                 },
             };
@@ -3902,21 +3870,26 @@ impl VulkanDevice {
                 min_depth: 0.0,
                 max_depth: 1.0,
             };
-            let scissor = VkRect2D {
-                offset: [4, 4],
-                extent: [56, 56],
-            };
-            let vb_offset: VkDeviceSize = 0;
+            let scissor = scene.scissor;
+            // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdBindVertexBuffers.html
+            // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdBindIndexBuffer.html
+            let ib_offset = oracle_draw::Geometry::INDEX_OFFSET as VkDeviceSize;
 
+            // SAFETY: the bound pipeline matches the attachment and descriptors.
+            // Both draw patterns stay within the six uploaded indices and vertices.
             unsafe {
                 (self.device_fns.cmd_begin_rendering)(cmd, &ren_info);
                 (self.device_fns.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
                 (self.device_fns.cmd_set_viewport)(cmd, 0, 1, &vp);
                 (self.device_fns.cmd_set_scissor)(cmd, 0, 1, &scissor);
-                (self.device_fns.cmd_bind_vertex_buffers)(cmd, 0, 1, &vb_gpu, &vb_offset);
-                (self.device_fns.cmd_bind_index_buffer)(cmd, ib_gpu, 0, VK_INDEX_TYPE_UINT16);
-                (self.device_fns.cmd_draw_indexed)(cmd, 3, 1, 0, 0, 0);
-                (self.device_fns.cmd_draw_indexed)(cmd, 3, 1, 3, 0, 0);
+                (self.device_fns.cmd_bind_vertex_buffers)(cmd, 0, 1, &mesh, &0);
+                (self.device_fns.cmd_bind_index_buffer)(cmd, mesh, ib_offset, VK_INDEX_TYPE_UINT16);
+                if textured {
+                    (self.device_fns.cmd_draw_indexed)(cmd, 6, 1, 0, 0, 0);
+                } else {
+                    (self.device_fns.cmd_draw_indexed)(cmd, 3, 1, 0, 0, 0);
+                    (self.device_fns.cmd_draw_indexed)(cmd, 3, 1, 3, 0, 0);
+                }
                 (self.device_fns.cmd_end_rendering)(cmd);
             }
 
@@ -3938,6 +3911,7 @@ impl VulkanDevice {
                     layer_count: 1,
                 },
             };
+            // SAFETY: rendering ended and this barrier covers the full target.
             unsafe {
                 (self.device_fns.cmd_pipeline_barrier)(
                     cmd,
@@ -3953,111 +3927,9 @@ impl VulkanDevice {
                 );
             }
 
-            let copy_region = VkBufferImageCopy {
-                buffer_offset: 0,
-                buffer_row_length: 0,
-                buffer_image_height: 0,
-                image_subresource: VkImageSubresourceLayers {
-                    aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                },
-                image_offset: [0, 0, 0],
-                image_extent: [w, h, 1],
-            };
-            unsafe {
-                (self.device_fns.cmd_copy_image_to_buffer)(
-                    cmd,
-                    image,
-                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    rb_buf,
-                    1,
-                    &copy_region,
-                );
-            }
-
-            let to_host = VkBufferMemoryBarrier {
-                s_type: VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-                p_next: ptr::null(),
-                src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
-                dst_access_mask: VK_ACCESS_HOST_READ_BIT,
-                src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                buffer: rb_buf,
-                offset: 0,
-                size: VK_WHOLE_SIZE,
-            };
-            unsafe {
-                (self.device_fns.cmd_pipeline_barrier)(
-                    cmd,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    VK_PIPELINE_STAGE_HOST_BIT,
-                    0,
-                    0,
-                    ptr::null(),
-                    1,
-                    &to_host,
-                    0,
-                    ptr::null(),
-                );
-            }
-
-            allocator.submit_readback(&gpu_placed, &readback_handle, fb_bytes, recorder)?;
-            let submit_res = self.submit_and_wait(cmd);
-            unsafe {
-                (self.device_fns.free_command_buffers)(self.device, self.command_pool, 1, &cmd);
-            }
-            submit_res?;
-
-            let mut mapped: *mut c_void = ptr::null_mut();
-            let res = unsafe {
-                (self.device_fns.map_memory)(self.device, rb_mem, 0, fb_bytes, 0, &mut mapped)
-            };
-            if res != VK_SUCCESS || mapped.is_null() {
-                return Err(AlError::new(
-                    ErrorKind::BackendFailure,
-                    "rhi::vulkan",
-                    format!("vkMapMemory readback failed: {res}"),
-                ));
-            }
-            let bytes =
-                unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), fb_bytes as usize) }
-                    .to_vec();
-            unsafe { (self.device_fns.unmap_memory)(self.device, rb_mem) };
-            Ok(bytes)
+            draw.readback(self, image, allocator, recorder)
         })();
-
-        unsafe {
-            if pipeline != VK_NULL_HANDLE {
-                (self.device_fns.destroy_pipeline)(self.device, pipeline, ptr::null());
-            }
-            if pipe_layout != VK_NULL_HANDLE {
-                (self.device_fns.destroy_pipeline_layout)(self.device, pipe_layout, ptr::null());
-            }
-            if frag_mod != VK_NULL_HANDLE {
-                (self.device_fns.destroy_shader_module)(self.device, frag_mod, ptr::null());
-            }
-            if vert_mod != VK_NULL_HANDLE {
-                (self.device_fns.destroy_shader_module)(self.device, vert_mod, ptr::null());
-            }
-            (self.device_fns.destroy_buffer)(self.device, rb_buf, ptr::null());
-            (self.device_fns.free_memory)(self.device, rb_mem, ptr::null());
-            (self.device_fns.destroy_buffer)(self.device, ib_gpu, ptr::null());
-            (self.device_fns.free_memory)(self.device, ib_gpu_mem, ptr::null());
-            (self.device_fns.destroy_buffer)(self.device, ib_upload, ptr::null());
-            (self.device_fns.free_memory)(self.device, ib_upload_mem, ptr::null());
-            (self.device_fns.destroy_buffer)(self.device, vb_gpu, ptr::null());
-            (self.device_fns.free_memory)(self.device, vb_gpu_mem, ptr::null());
-            (self.device_fns.destroy_buffer)(self.device, vb_upload, ptr::null());
-            (self.device_fns.free_memory)(self.device, vb_upload_mem, ptr::null());
-            (self.device_fns.destroy_image_view)(self.device, image_view, ptr::null());
-            (self.device_fns.destroy_image)(self.device, image, ptr::null());
-            (self.device_fns.free_memory)(self.device, image_mem, ptr::null());
-        }
-        let _ = allocator.free_dma_buffer(readback_handle.id, recorder);
-        let _ = allocator.release_placed(gpu_placed.id, 1, recorder);
-
+        let stats = draw.finish(self);
         let fb = exec_res?;
         let hash = fnv1a_64(&fb);
         let hash_hex = format!("0x{hash:016x}");
@@ -4065,10 +3937,9 @@ impl VulkanDevice {
 
         if let Some(rec) = recorder {
             let wall_us = start.elapsed().as_micros().max(1) as u64;
-            let frame_ms = (wall_us as f64 / 1000.0).max(0.05);
-            rec.record_frame_sample(frame_ms, wall_us, wall_us, 1, 0);
+            stats.record(rec, wall_us);
             rec.record_pso_activity(1, 0, 1);
-            rec.record_visual_hash("vulkan_oracle_gradient_triangle", 1, &hash_hex);
+            rec.record_visual_hash(&format!("vulkan_{label}"), frame_index, &hash_hex);
             let mut fields = BTreeMap::new();
             fields.insert(
                 "backend".to_owned(),
@@ -4087,7 +3958,7 @@ impl VulkanDevice {
                 "vulkan.oracle_frame",
                 Some(wall_us),
                 format!(
-                    "Live Vulkan GPU `oracle_gradient_triangle` (64x64) hash={hash_hex} sha256={}",
+                    "Live Vulkan GPU `{label}` (64x64) hash={hash_hex} sha256={}",
                     &sha_hex[..16]
                 ),
                 fields,
@@ -4095,16 +3966,16 @@ impl VulkanDevice {
         }
 
         Ok(OracleFrameOutput {
-            scene: "oracle_gradient_triangle".to_owned(),
-            frame_index: 1,
+            scene: label.to_owned(),
+            frame_index,
             width: w,
             height: h,
             framebuffer_rgba8: fb,
             fnv1a_64: hash,
             fnv1a_64_hex: hash_hex,
             sha256_hex: sha_hex,
-            draw_calls: 2,
-            barriers: 2,
+            draw_calls: if textured { 1 } else { 2 },
+            barriers: if textured { 4 } else { 2 },
         })
     }
 }
@@ -4239,6 +4110,14 @@ impl GraphicsDevice for VulkanDevice {
 
 impl Drop for VulkanDevice {
     fn drop(&mut self) {
+        // A timed-out driver may still be using the device. If a final poll
+        // fails, leave it to process teardown rather than freeing live objects
+        // or turning a bounded draw into an unbounded vkDeviceWaitIdle.
+        // A lost device still requires destruction once the draw has retired.
+        let _ = self.retire_pending_draw();
+        if self.pending_draw.is_some() {
+            return;
+        }
         unsafe {
             let _ = (self.device_fns.device_wait_idle)(self.device);
             let _ = (self.device_fns.queue_wait_idle)(self.graphics_queue);
@@ -4406,6 +4285,12 @@ pub fn build_oracle_triangle_vert_spv() -> Vec<u32> {
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html
 #[must_use]
 pub fn build_oracle_triangle_frag_spv() -> Vec<u32> {
+    build_oracle_fragment_spv(false)
+}
+
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html
+// With a texture, sample set 0 binding 0 at the interpolated location 0 xy.
+fn build_oracle_fragment_spv(textured: bool) -> Vec<u32> {
     let mut s = SpirvEmitter::new();
     let main_id = s.id();
     let in_col_var = s.id();
@@ -4441,6 +4326,12 @@ pub fn build_oracle_triangle_frag_spv() -> Vec<u32> {
     s.emit(71, &[in_col_var, 30, 0]);
     s.emit(71, &[out_col_var, 30, 0]);
 
+    let texture = textured.then(|| s.id());
+    if let Some(var) = texture {
+        s.emit(71, &[var, 34, 0]); // DescriptorSet 0
+        s.emit(71, &[var, 33, 0]); // Binding 0
+    }
+
     s.emit(19, &[t_void]);
     s.emit(33, &[t_fn, t_void]);
     s.emit(22, &[t_f32, 32]);
@@ -4448,13 +4339,36 @@ pub fn build_oracle_triangle_frag_spv() -> Vec<u32> {
     s.emit(32, &[t_ptr_in_v4, 1, t_v4f32]);
     s.emit(32, &[t_ptr_out_v4, 3, t_v4f32]);
 
+    let sample = texture.map(|var| {
+        let vec2 = s.id();
+        let image = s.id();
+        let sampled = s.id();
+        let uniform = s.id();
+        s.emit(23, &[vec2, t_f32, 2]);
+        s.emit(25, &[image, t_f32, 1, 0, 0, 0, 1, 0]); // OpTypeImage 2D
+        s.emit(27, &[sampled, image]); // OpTypeSampledImage
+        s.emit(32, &[uniform, 0, sampled]); // UniformConstant
+        s.emit(59, &[uniform, var, 0]);
+        (var, vec2, sampled)
+    });
     s.emit(59, &[t_ptr_in_v4, in_col_var, 1]);
     s.emit(59, &[t_ptr_out_v4, out_col_var, 3]);
 
     s.emit(54, &[t_void, main_id, 0, t_fn]);
     s.emit(248, &[label_id]);
     s.emit(61, &[t_v4f32, load_col, in_col_var]);
-    s.emit(62, &[out_col_var, load_col]);
+    let value = if let Some((var, vec2, sampled)) = sample {
+        let uv = s.id();
+        let sampler = s.id();
+        let color = s.id();
+        s.emit(79, &[vec2, uv, load_col, load_col, 0, 1]); // OpVectorShuffle
+        s.emit(61, &[sampled, sampler, var]);
+        s.emit(87, &[t_v4f32, color, sampler, uv]); // OpImageSampleImplicitLod
+        color
+    } else {
+        load_col
+    };
+    s.emit(62, &[out_col_var, value]);
     s.emit(253, &[]);
     s.emit(56, &[]);
     s.finish()
@@ -4463,6 +4377,210 @@ pub fn build_oracle_triangle_frag_spv() -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceVulkan12Features.html
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn vulkan12_features_abi_64() {
+        use std::mem::{offset_of, size_of};
+        type Features = VkPhysicalDeviceVulkan12Features;
+
+        // The 16-byte header precedes 47 VkBool32 fields and 4 bytes of tail padding.
+        assert_eq!(size_of::<Features>(), 208);
+        assert_eq!(offset_of!(Features, descriptor_indexing), 52);
+        assert_eq!(
+            offset_of!(
+                Features,
+                shader_uniform_texel_buffer_array_non_uniform_indexing
+            ),
+            88
+        );
+        assert_eq!(
+            offset_of!(
+                Features,
+                shader_storage_texel_buffer_array_non_uniform_indexing
+            ),
+            92
+        );
+        assert_eq!(
+            offset_of!(Features, descriptor_binding_sampled_image_update_after_bind),
+            100
+        );
+        assert_eq!(
+            offset_of!(Features, descriptor_binding_partially_bound),
+            124
+        );
+        assert_eq!(offset_of!(Features, runtime_descriptor_array), 132);
+        assert_eq!(offset_of!(Features, timeline_semaphore), 164);
+        assert_eq!(offset_of!(Features, buffer_device_address), 168);
+        assert_eq!(offset_of!(Features, subgroup_broadcast_dynamic_id), 200);
+    }
+
+    fn select_adapter(
+        target: AdapterTarget,
+        adapters: impl Iterator<Item = AdapterFeatures>,
+    ) -> Option<usize> {
+        initialize_adapter(target, adapters, Ok).ok()
+    }
+
+    const INTEGRATED: AdapterFeatures = AdapterFeatures {
+        hardware: true,
+        baseline: true,
+        dynamic_rendering: true,
+        memory_budget: true,
+        discrete: false,
+        api_version_minor: 3,
+        local_bytes: 4096,
+    };
+
+    #[test]
+    fn m2_retries_initialization_only_and_stops_at_first_success() {
+        let discrete = AdapterFeatures {
+            discrete: true,
+            ..INTEGRATED
+        };
+        let second = AdapterFeatures {
+            local_bytes: 8192,
+            ..INTEGRATED
+        };
+        let unsuitable = AdapterFeatures {
+            memory_budget: false,
+            local_bytes: 16384,
+            ..discrete
+        };
+        let adapters = [INTEGRATED, second, discrete, unsuitable];
+        let mut tried = Vec::new();
+        let chosen = initialize_adapter(AdapterTarget::M2, adapters.into_iter(), |i| {
+            tried.push(i);
+            if i == 2 {
+                return Err(AlError::invalid_input("test", "device creation failed"));
+            }
+            Ok(i)
+        })
+        .unwrap();
+        assert_eq!(chosen, 1);
+        assert_eq!(tried, [2, 1]);
+        tried.clear();
+        let err = initialize_adapter(AdapterTarget::M2, adapters.into_iter(), |i| {
+            tried.push(i);
+            Err::<(), _>(AlError::invalid_input("test", format!("failure {i}")))
+        })
+        .unwrap_err()
+        .to_string();
+        assert_eq!(tried, [2, 1, 0]);
+        for i in tried.drain(..) {
+            assert!(err.contains(&format!("failure {i}")));
+        }
+        let result = initialize_adapter(AdapterTarget::Best, adapters.into_iter(), |i| {
+            tried.push(i);
+            Err::<(), _>(AlError::invalid_input("test", "unchanged non-M2 failure"))
+        });
+        assert!(result.is_err());
+        assert_eq!(tried, [3]);
+    }
+
+    #[test]
+    fn best_adapter_keeps_api_priority_before_heap_size() {
+        let modern = AdapterFeatures {
+            discrete: true,
+            baseline: false,
+            ..INTEGRATED
+        };
+        let legacy = AdapterFeatures {
+            api_version_minor: 2,
+            local_bytes: 8192,
+            ..modern
+        };
+        assert_eq!(
+            select_adapter(AdapterTarget::Best, [modern, legacy].into_iter()),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn best_adapter_keeps_baseline_priority_outside_m2() {
+        let incompatible = AdapterFeatures {
+            discrete: true,
+            dynamic_rendering: false,
+            ..INTEGRATED
+        };
+        let compatible = AdapterFeatures {
+            hardware: false,
+            ..INTEGRATED
+        };
+        let adapters = [incompatible, compatible];
+        assert_eq!(
+            select_adapter(AdapterTarget::Best, adapters.into_iter()),
+            Some(1)
+        );
+        assert_eq!(
+            select_adapter(AdapterTarget::M2, adapters.into_iter()),
+            None
+        );
+    }
+
+    #[test]
+    fn m2_selection_skips_discrete_without_budget_only_for_m2() {
+        let discrete = AdapterFeatures {
+            discrete: true,
+            memory_budget: false,
+            ..INTEGRATED
+        };
+        let adapters = [discrete, INTEGRATED];
+        assert_eq!(
+            select_adapter(AdapterTarget::M2, adapters.into_iter()),
+            Some(1)
+        );
+        assert_eq!(
+            select_adapter(AdapterTarget::Best, adapters.into_iter()),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn m2_selection_rejects_missing_requirements() {
+        let adapters = [
+            AdapterFeatures {
+                hardware: false,
+                ..INTEGRATED
+            },
+            AdapterFeatures {
+                baseline: false,
+                ..INTEGRATED
+            },
+            AdapterFeatures {
+                dynamic_rendering: false,
+                ..INTEGRATED
+            },
+            AdapterFeatures {
+                memory_budget: false,
+                ..INTEGRATED
+            },
+        ];
+        assert_eq!(
+            select_adapter(AdapterTarget::M2, adapters.into_iter()),
+            None
+        );
+        assert_eq!(select_adapter(AdapterTarget::M2, std::iter::empty()), None);
+    }
+
+    #[test]
+    fn m2_selection_prefers_discrete_then_larger_heap() {
+        let discrete = AdapterFeatures {
+            discrete: true,
+            local_bytes: 2048,
+            ..INTEGRATED
+        };
+        let smaller = AdapterFeatures {
+            local_bytes: 1024,
+            ..discrete
+        };
+        let adapters = [discrete, smaller, INTEGRATED];
+        assert_eq!(
+            select_adapter(AdapterTarget::M2, adapters.into_iter()),
+            Some(0)
+        );
+    }
 
     fn validate_spirv_stream(words: &[u32]) {
         assert!(words.len() > 5);
@@ -4483,6 +4601,9 @@ mod tests {
     fn original_spirv_oracle_modules_have_valid_framing() {
         validate_spirv_stream(&build_oracle_triangle_vert_spv());
         validate_spirv_stream(&build_oracle_triangle_frag_spv());
+        let quad = build_oracle_fragment_spv(true);
+        validate_spirv_stream(&quad);
+        assert!(quad.contains(&((5 << 16) | 87))); // OpImageSampleImplicitLod
     }
 
     #[test]

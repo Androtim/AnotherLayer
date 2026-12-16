@@ -1,13 +1,15 @@
 //! Live hardware Vulkan 1.3/1.4 + D3D12 GPU bring-up, live VRAM budget probe,
 //! and pixel-hash / SSIM oracle verification CLI (`al-gpu-probe`).
 
+#[path = "m2/parity.rs"]
+mod parity;
+
 use al_bench::{evaluate_abba_pairs, run_abba_benchmark, AbbaConfig, AbbaPairObservation};
 use al_core::{
     FlightRecorder, HostCpuFeatures, ProvenanceMetadata, RunKind, SubsystemDomain, TelemetryValue,
 };
 use al_rhi::{
-    build_oracle_clear_color, build_oracle_gradient_triangle, build_upscaler_comparison_1280x720,
-    compute_ssim_rgba8, detect_host_session_hint, diff_rgba8, downscale_rgba8_box_4x,
+    build_upscaler_comparison_1280x720, detect_host_session_hint, downscale_rgba8_box_4x,
     encode_png_rgba8, enumerate_d3d12_adapters, enumerate_vulkan_adapters,
     enumerate_vulkan_instance_extensions, execute_m5_pm4_live, execute_m5_pso_blend_matrix,
     execute_m5_render_graph, execute_m6_async_shader_pool, execute_m6_csm_indirect,
@@ -19,16 +21,17 @@ use al_rhi::{
     execute_rdna2_compute_alu, execute_rdna2_compute_loop, execute_rdna2_expanded_tex_branch,
     execute_rdna2_pkrtz, execute_rdna2_rayquery_triangle, execute_rdna2_ubo_compute,
     execute_rdna2_valu, negotiate_wsi_extensions, probe_display_capabilities, probe_host_wsi,
-    run_resize_smoke, run_swapchain_demo, AdaptiveBudgetConfig, AdaptiveVramController,
-    AllocatorConfig, AsyncComputeEnduranceEngine, AsyncComputeShaders, CommandQueueDesc,
-    CommandQueueKind, D3D12Device, ExternalVulkanPressure, GpuResourceAllocator, GraphicsDevice,
-    M5RenderGraphShaders, M6MrtDeferredShaders, M8UpscalerPathMetrics, MemoryGrowthWatchdog,
-    MemorySample, MipStreamConfig, Parity4kRunResult, PresentMode, PressureLevel,
-    ReferenceRhiDevice, SwapchainBridge, SwapchainColorFormat, SwapchainConfig,
-    SwapchainDemoConfig, SwapchainState, VendorDriverProfile, VulkanDevice, VulkanMipStreamPool,
-    VulkanPlacedBlock, VulkanStreamingConfig, VulkanStreamingEngine, WatchdogConfig,
-    WatchdogVerdict, WsiPlatform, WsiSessionHint, DEFAULT_REUSE_CACHE_CEILING_BYTES, M4_3D_HEIGHT,
-    M4_3D_WIDTH, M4_4K_HEIGHT, M4_4K_WIDTH, M5_PSO_MATRIX_FRAMES, ORACLE_TARGET_SIZE, VALU_MAX_ULP,
+    run_all_m2_oracles, run_resize_smoke, run_swapchain_demo, AdaptiveBudgetConfig,
+    AdaptiveVramController, AllocatorConfig, AsyncComputeEnduranceEngine, AsyncComputeShaders,
+    CommandQueueDesc, CommandQueueKind, D3D12Device, ExternalVulkanPressure, GpuResourceAllocator,
+    GraphicsDevice, M5RenderGraphShaders, M6MrtDeferredShaders, M8UpscalerPathMetrics,
+    MemoryGrowthWatchdog, MemorySample, MipStreamConfig, OracleFrameOutput, Parity4kRunResult,
+    PresentMode, PressureLevel, ReferenceRhiDevice, SwapchainBridge, SwapchainColorFormat,
+    SwapchainConfig, SwapchainDemoConfig, SwapchainState, VendorDriverProfile, VulkanDevice,
+    VulkanMipStreamPool, VulkanPlacedBlock, VulkanStreamingConfig, VulkanStreamingEngine,
+    WatchdogConfig, WatchdogVerdict, WsiPlatform, WsiSessionHint,
+    DEFAULT_REUSE_CACHE_CEILING_BYTES, M4_3D_HEIGHT, M4_3D_WIDTH, M4_4K_HEIGHT, M4_4K_WIDTH,
+    M5_PSO_MATRIX_FRAMES, VALU_MAX_ULP,
 };
 use al_shader::{
     build_rdna2_ubo_compute_program, compile_m4_3d_fragment_shader, compile_m4_3d_vertex_shader,
@@ -117,7 +120,7 @@ fn default_trace_path(mode: ProbeMode) -> PathBuf {
         return resolve_soak_30min_out_path(None);
     }
     let rel = match mode {
-        ProbeMode::M2Bringup => "progress/traces/m2-live-gpu-bringup.json",
+        ProbeMode::M2Bringup => return m2_trace_path(cfg!(windows), true),
         ProbeMode::M3Pressure => "progress/traces/m3-live-vram-pressure.json",
         ProbeMode::M4RayQuery => "progress/traces/m4-shader-rayquery-hardware.json",
         ProbeMode::M4ShaderExpanded => "progress/traces/m4-shader-expanded-hardware.json",
@@ -152,6 +155,19 @@ fn default_trace_path(mode: ProbeMode) -> PathBuf {
         ProbeMode::M4PkrtzParity => "progress/traces/m4-pkrtz-parity-hardware.json",
         ProbeMode::Wsi => "progress/traces/wsi-probe.json",
     };
+    workspace_path(rel)
+}
+
+// Only a successful dual-backend run may replace the tracked default trace.
+fn m2_trace_path(full: bool, passed: bool) -> PathBuf {
+    workspace_path(match (full, passed) {
+        (true, true) => "progress/traces/m2-live-gpu-bringup.json",
+        (true, false) => "target/m2-live-failed.json",
+        (false, _) => "target/m2-live-vulkan-only.json",
+    })
+}
+
+fn workspace_path(rel: &str) -> PathBuf {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     manifest_dir
         .parent()
@@ -186,6 +202,13 @@ fn escape_json(s: &str) -> String {
     out
 }
 
+fn option_path(option: &str, value: Option<&str>) -> Result<PathBuf, String> {
+    value
+        .filter(|path| !path.is_empty() && !path.starts_with("--") && *path != "-h")
+        .map(PathBuf::from)
+        .ok_or_else(|| format!("Missing path for {option}: expected {option} <path>"))
+}
+
 fn main() -> ExitCode {
     let mut custom_out: Option<PathBuf> = None;
     let mut capture_dir: Option<PathBuf> = None;
@@ -193,10 +216,15 @@ fn main() -> ExitCode {
     let mut sample_interval_secs: u64 = 60;
     let mut cycles: u32 = 6;
     let mut mode = ProbeMode::M2Bringup;
+    let mut require_full = false;
     let args: Vec<String> = env::args().skip(1).collect();
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
+            "--full-parity" => {
+                require_full = true;
+                i += 1;
+            }
             "--m3-pressure" | "--m3-vram-stress" => {
                 mode = ProbeMode::M3Pressure;
                 i += 1;
@@ -359,17 +387,28 @@ fn main() -> ExitCode {
                 }
                 i += 2;
             }
-            "--capture-dir" if i + 1 < args.len() => {
-                capture_dir = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--out" | "--output" if i + 1 < args.len() => {
-                custom_out = Some(PathBuf::from(&args[i + 1]));
+            option @ ("--capture-dir" | "--out" | "--output") => {
+                match option_path(option, args.get(i + 1).map(String::as_str)) {
+                    Ok(path) if option == "--capture-dir" => capture_dir = Some(path),
+                    Ok(path) => custom_out = Some(path),
+                    Err(err) => {
+                        eprintln!("{err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
                 i += 2;
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: al-gpu-probe [--m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m4-valu-parity | --m5-soak | --m5-30min-soak | --m5-render-graph | --m5-pso-matrix | --m5-pm4-live | --m6-mrt-deferred | --m6-async-endurance | --m6-async-shader-pool | --m6-hdr-drs | --m6-wave-ballot | --m6-csm-indirect | --m6-gpu-cull-hiz | --m6-tiled-ssao | --m6-skinning-particles | --m6-taa-ibl | --m7-volumetric-ssr | --m7-rt-hybrid | --m7-shader-isa | --m7-meshlet-lod | --m7-full-stack | --m8-perf-matrix | --m8-upscaler | --m8-swapchain-present | --wsi-probe] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]"
+                    "M2 uses Vulkan on this platform and also requires D3D12 on Windows.\n\
+                     Windows full check on one GPU: al-gpu-probe --full-parity --out m2-result.json\n\
+                     Default M2 trace on success: {}\n\
+                     Completed Windows draw comparisons that fail SSIM, RGB or alpha write target/m2-live-failed.json.\n\
+                     Earlier failures, including clear mismatch, leave the default trace untouched.\n\
+                     Use --out to save the result or an error report to a specific path. Check the exit code first.\n\
+                     \n\
+                     Usage: al-gpu-probe [--full-parity | --m3-pressure | --m4-rayquery | --m4-shader-expanded | --m4-shader-loops | --m4-shader-cache-ubo | --m4-3d-graphics | --m4-4k-parity | --m4-valu-parity | --m4-pkrtz-parity | --m5-soak | --m5-30min-soak | --m5-render-graph | --m5-pso-matrix | --m5-pm4-live | --m6-mrt-deferred | --m6-async-endurance | --m6-async-shader-pool | --m6-hdr-drs | --m6-wave-ballot | --m6-csm-indirect | --m6-gpu-cull-hiz | --m6-tiled-ssao | --m6-skinning-particles | --m6-taa-ibl | --m7-volumetric-ssr | --m7-rt-hybrid | --m7-shader-isa | --m7-meshlet-lod | --m7-full-stack | --m8-perf-matrix | --m8-upscaler | --m8-swapchain-present | --wsi-probe] [--duration-secs <u64>] [--sample-interval-secs <u64>] [--cycles <u32>] [--capture-dir <dir>] [--out|--output <path>]",
+                    default_trace_path(ProbeMode::M2Bringup).display()
                 );
                 return ExitCode::SUCCESS;
             }
@@ -380,6 +419,11 @@ fn main() -> ExitCode {
         }
     }
 
+    if require_full && mode != ProbeMode::M2Bringup {
+        eprintln!("FAIL: --full-parity requires Windows M2 with live D3D12 and Vulkan");
+        return ExitCode::FAILURE;
+    }
+    let explicit_out = custom_out.is_some();
     let out_path = custom_out.unwrap_or_else(|| default_trace_path(mode));
     match mode {
         ProbeMode::M3Pressure => return run_m3_pressure_soak(out_path),
@@ -471,6 +515,31 @@ fn main() -> ExitCode {
         ProbeMode::M2Bringup => {}
     }
 
+    match save_m2_report(explicit_out.then_some(out_path), run_m2(require_full)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("FAIL: M2 probe: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+type ProbeResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+fn scene_error(label: &'static str) -> impl FnOnce(al_core::AlError) -> String {
+    move |err| format!("{label}: {err}")
+}
+
+struct M2Report {
+    json: String,
+    passed: bool,
+    events: u64,
+}
+
+fn run_m2(require_full: bool) -> ProbeResult<M2Report> {
+    if require_full && !cfg!(windows) {
+        return Err("--full-parity requires Windows M2 with live D3D12 and Vulkan".into());
+    }
     let recorder = FlightRecorder::new(ProvenanceMetadata::new(
         "m2-live-gpu-bringup",
         "AnotherLayer",
@@ -492,99 +561,110 @@ fn main() -> ExitCode {
         "AnotherLayer Reference Software Oracle",
         8 * 1024 * 1024 * 1024,
     );
-    let ref_clear = ref_dev
-        .execute_command_list(
-            "oracle_clear_color",
-            0,
-            ORACLE_TARGET_SIZE,
-            ORACLE_TARGET_SIZE,
-            &build_oracle_clear_color(),
-            None,
-        )
-        .expect("reference oracle_clear_color succeeds");
-    let ref_tri = ref_dev
-        .execute_command_list(
-            "oracle_gradient_triangle",
-            1,
-            ORACLE_TARGET_SIZE,
-            ORACLE_TARGET_SIZE,
-            &build_oracle_gradient_triangle(),
-            None,
-        )
-        .expect("reference oracle_gradient_triangle succeeds");
-
-    println!(
-        "[ref] oracle_clear_color       fnv1a={} sha256={}",
-        ref_clear.fnv1a_64_hex, ref_clear.sha256_hex
-    );
-    println!(
-        "[ref] oracle_gradient_triangle fnv1a={} sha256={}",
-        ref_tri.fnv1a_64_hex, ref_tri.sha256_hex
-    );
+    let [ref_clear, ref_tri, ref_quad]: [OracleFrameOutput; 3] =
+        run_all_m2_oracles(&mut ref_dev, None)?
+            .try_into()
+            .map_err(|_| "expected three reference frames")?;
+    for frame in [&ref_clear, &ref_tri, &ref_quad] {
+        println!(
+            "[ref] {} fnv1a={} sha256={}",
+            frame.scene, frame.fnv1a_64_hex, frame.sha256_hex
+        );
+    }
+    let reference = [ref_tri, ref_quad];
 
     let mut alloc = GpuResourceAllocator::new(AllocatorConfig::default());
-    let mut ctrl = AdaptiveVramController::new(AdaptiveBudgetConfig::default())
-        .expect("default adaptive config valid");
+    let mut ctrl = AdaptiveVramController::new(AdaptiveBudgetConfig::default())?;
 
     // 2. Live Vulkan 1.3/1.4 Bring-Up + Budget + GPU Oracles
-    let vk_adapters = match enumerate_vulkan_adapters() {
-        Ok(list) => list,
-        Err(err) => {
-            eprintln!("Vulkan adapter enumeration failed: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    println!("[vulkan] enumerated {} adapter(s):", vk_adapters.len());
+    let mut vk_adapters = enumerate_vulkan_adapters()?;
+    // Keep adapter details in the diagnostic even if the caller only shares the JSON.
+    let mut inventory = format!("[vulkan] enumerated {} adapter(s):\n", vk_adapters.len());
     for a in &vk_adapters {
-        println!(
-            "  #{}: `{}` (vendor=0x{:04x} device=0x{:04x} api={} discrete={} baseline={})",
+        let _ = writeln!(
+            inventory,
+            "  #{}: `{}` (vendor=0x{:04x} device=0x{:04x} api={} discrete={} baseline={} luid={} valid={} node_mask={} memory_budget={}){}",
             a.index,
             a.device_name,
             a.vendor_id,
             a.device_id,
             a.api_version_string(),
             a.is_discrete,
-            a.capabilities.meets_baseline()
+            a.capabilities.meets_baseline(), format_luid_hex(&a.adapter_luid), a.luid_valid, a.device_node_mask,
+            a.capabilities.memory_budget,
+            if a.is_hardware_gpu { "" } else { " excluded: M2 requires a physical GPU" }
         );
     }
 
-    let mut vk_dev = match VulkanDevice::new_best_hardware(Some(&recorder)) {
-        Ok(dev) => dev,
-        Err(err) => {
-            eprintln!("VulkanDevice bring-up failed: {err}");
-            return ExitCode::FAILURE;
+    let (mut vk_dev, d3d) = if cfg!(windows) {
+        let adapters = enumerate_d3d12_adapters().map_err(|err| format!("{inventory}{err}"))?;
+        for a in &adapters {
+            let _ = writeln!(
+                inventory,
+                "[dxgi] #{} `{}` luid={} software={}",
+                a.index,
+                a.description,
+                format_luid_hex(&a.adapter_luid),
+                a.is_software
+            );
         }
+        vk_adapters.sort_by_key(|a| std::cmp::Reverse((a.is_discrete, a.device_local_heap_bytes)));
+        let candidates = vk_adapters
+            .iter()
+            .filter(|a| a.is_hardware_gpu && a.capabilities.meets_baseline())
+            .filter_map(|a| {
+                parity::target_luid(a.luid_valid, a.adapter_luid, a.device_node_mask).ok()
+            })
+            .filter(|id| {
+                adapters
+                    .iter()
+                    .any(|d| !d.is_software && d.adapter_luid == *id)
+            });
+        let (vk, dx) = parity::open_pair(candidates, |luid| {
+            let vk = VulkanDevice::new_for_luid(luid, Some(&recorder))?;
+            parity::require_budget(vk.adapter_info().capabilities.memory_budget)?;
+            let dx = D3D12Device::new_for_luid(luid, Some(&recorder))?;
+            parity::check_device(
+                vk.adapter_info().adapter_luid,
+                dx.adapter_info().adapter_luid,
+                dx.capabilities().adapter_luid,
+                dx.adapter_info().is_software,
+            )?;
+            if !dx.capabilities().supports_baseline_bindless() {
+                return Err("D3D12 requires SM 6.6 and Tier 3".into());
+            }
+            Ok((vk, dx))
+        })
+        .map_err(|err| format!("{inventory}{err}"))?;
+        (vk, Some(dx))
+    } else {
+        let vk =
+            VulkanDevice::new_for_m2(Some(&recorder)).map_err(|err| format!("{inventory}{err}"))?;
+        (vk, None)
     };
-    if !vk_dev.capabilities().supports_baseline_bindless() {
-        eprintln!("Vulkan device does not meet AnotherLayer baseline bindless/sync capabilities");
-        return ExitCode::FAILURE;
+    print!("{inventory}");
+    if !vk_dev.adapter_info().is_hardware_gpu || !vk_dev.capabilities().supports_baseline_bindless()
+    {
+        return Err(
+            "Vulkan requires a physical GPU with baseline bindless/sync capabilities".into(),
+        );
     }
 
-    let _vk_q_direct = vk_dev
-        .create_command_queue(CommandQueueDesc {
-            kind: CommandQueueKind::Direct,
-            priority: 0,
-            label: "vk-direct".to_owned(),
-        })
-        .expect("vk direct queue");
-    let _vk_q_copy = vk_dev
-        .create_command_queue(CommandQueueDesc {
-            kind: CommandQueueKind::Copy,
-            priority: 0,
-            label: "vk-async-transfer".to_owned(),
-        })
-        .expect("vk transfer queue");
-    let vk_fence = vk_dev.create_fence(0).expect("vk timeline semaphore");
-    vk_dev
-        .signal_fence(vk_fence, 1)
-        .expect("vk timeline semaphore signal");
+    let _vk_q_direct = vk_dev.create_command_queue(CommandQueueDesc {
+        kind: CommandQueueKind::Direct,
+        priority: 0,
+        label: "vk-direct".to_owned(),
+    })?;
+    let _vk_q_copy = vk_dev.create_command_queue(CommandQueueDesc {
+        kind: CommandQueueKind::Copy,
+        priority: 0,
+        label: "vk-async-transfer".to_owned(),
+    })?;
+    let vk_fence = vk_dev.create_fence(0)?;
+    vk_dev.signal_fence(vk_fence, 1)?;
 
-    let vk_budget = vk_dev
-        .query_memory_budget()
-        .expect("VK_EXT_memory_budget query");
-    let vk_actuators = alloc
-        .update_adaptive_budget(&mut ctrl, &vk_budget, Some(&recorder))
-        .expect("adaptive controller accepts live Vulkan budget");
+    let vk_budget = vk_dev.query_memory_budget()?;
+    let vk_actuators = alloc.update_adaptive_budget(&mut ctrl, &vk_budget, Some(&recorder))?;
     println!(
         "[vulkan] `{}` api={} luid={} async_xfer={} budget={} MiB used={} MiB headroom={} MiB pressure={:?}",
         vk_dev.adapter_info().device_name,
@@ -610,17 +690,8 @@ fn main() -> ExitCode {
     alloc.begin_frame();
     let vk_clear = vk_dev
         .execute_oracle_clear_color(&mut alloc, Some(&recorder))
-        .expect("live Vulkan oracle_clear_color succeeds");
-    if vk_clear.framebuffer_rgba8 != ref_clear.framebuffer_rgba8
-        || vk_clear.fnv1a_64 != ref_clear.fnv1a_64
-        || vk_clear.sha256_hex != ref_clear.sha256_hex
-    {
-        eprintln!(
-            "FAIL: Vulkan oracle_clear_color mismatch! got {} vs ref {}",
-            vk_clear.fnv1a_64_hex, ref_clear.fnv1a_64_hex
-        );
-        return ExitCode::FAILURE;
-    }
+        .map_err(scene_error("Vulkan oracle_clear_color"))?;
+    parity::check_clear("Vulkan", &vk_clear, &ref_clear)?;
     println!(
         "[vulkan] PASS oracle_clear_color PIXEL-EXACT match fnv1a={} sha256={}",
         vk_clear.fnv1a_64_hex, vk_clear.sha256_hex
@@ -629,176 +700,64 @@ fn main() -> ExitCode {
     alloc.begin_frame();
     let vk_tri = vk_dev
         .execute_oracle_gradient_triangle(&mut alloc, Some(&recorder))
-        .expect("live Vulkan oracle_gradient_triangle succeeds");
-    let tri_ssim = compute_ssim_rgba8(
-        &vk_tri.framebuffer_rgba8,
-        &ref_tri.framebuffer_rgba8,
-        ORACLE_TARGET_SIZE,
-        ORACLE_TARGET_SIZE,
-    );
-    let (tri_diff_px, tri_max_ch_diff) =
-        diff_rgba8(&vk_tri.framebuffer_rgba8, &ref_tri.framebuffer_rgba8);
-    println!(
-        "[vulkan] PASS oracle_gradient_triangle fnv1a={} SSIM={:.6} diff_px={}/4096 max_ch_diff={}",
-        vk_tri.fnv1a_64_hex, tri_ssim, tri_diff_px, tri_max_ch_diff
-    );
-    if tri_ssim < 0.995 {
-        eprintln!("FAIL: Vulkan oracle_gradient_triangle SSIM {tri_ssim:.6} < 0.995");
-        return ExitCode::FAILURE;
-    }
-
-    // Record triangle parity telemetry event cleanly.
-    {
+        .map_err(scene_error("Vulkan oracle_gradient_triangle"))?;
+    alloc.begin_frame();
+    let vk_quad = vk_dev
+        .execute_oracle_textured_quad(&mut alloc, Some(&recorder))
+        .map_err(scene_error("Vulkan oracle_textured_quad"))?;
+    let vk = [vk_tri, vk_quad];
+    let (dx, dx_json) = if let Some(device) = d3d {
+        let (draws, json) = run_m2_d3d(device, &ref_clear, &recorder, &mut alloc, &mut ctrl)?;
+        (Some(draws), json)
+    } else {
+        println!("[m2] Vulkan only: D3D12 unavailable on this platform");
+        (None, "null".to_owned())
+    };
+    let scores = parity::compare(&reference, &vk, dx.as_ref(), cfg!(windows))?;
+    for c in &scores {
+        let status = if c.passed() { "PASS" } else { "FAIL" };
+        let message = format!(
+            "{status} {} {} SSIM={:.9} min_rgb_ssim={:.9} diff_px={} alpha_diff_pixels={} max_ch_diff={}",
+            c.scene, c.pair, c.ssim, c.min_rgb_ssim, c.diff, c.alpha_diff_pixels, c.max
+        );
+        println!("[m2] {message}");
         let mut fields = BTreeMap::new();
-        fields.insert("ssim".to_owned(), TelemetryValue::F64(tri_ssim));
+        fields.insert("ssim".to_owned(), TelemetryValue::F64(c.ssim));
         fields.insert(
-            "diff_pixels".to_owned(),
-            TelemetryValue::U64(tri_diff_px as u64),
+            "min_rgb_ssim".to_owned(),
+            TelemetryValue::F64(c.min_rgb_ssim),
+        );
+        fields.insert("diff_pixels".to_owned(), TelemetryValue::U64(c.diff as u64));
+        fields.insert(
+            "alpha_diff_pixels".to_owned(),
+            TelemetryValue::U64(c.alpha_diff_pixels as u64),
         );
         fields.insert(
             "max_channel_diff".to_owned(),
-            TelemetryValue::U64(u64::from(tri_max_ch_diff)),
+            TelemetryValue::U64(u64::from(c.max)),
         );
         recorder.emit_event(
             SubsystemDomain::Rhi,
             "rhi.oracle_ssim_gate",
             None,
-            format!(
-                "Vulkan gradient triangle vs ReferenceRhiDevice: SSIM={tri_ssim:.6} (diff_px={tri_diff_px}, max_ch_diff={tri_max_ch_diff})"
-            ),
+            message,
             fields,
         );
     }
-
-    // 3. Live Windows D3D12 / DXGI Bring-Up + Budget + GPU Clear Oracle (optional off Windows)
-    let mut d3d_dev = match enumerate_d3d12_adapters() {
-        Ok(d3d_adapters) => {
-            println!("[d3d12] enumerated {} adapter(s):", d3d_adapters.len());
-            for a in &d3d_adapters {
-                println!(
-                    "  #{}: `{}` (vendor=0x{:04x} device=0x{:04x} vram={} MiB software={})",
-                    a.index,
-                    a.description,
-                    a.vendor_id,
-                    a.device_id,
-                    a.dedicated_video_memory_bytes / (1024 * 1024),
-                    a.is_software
-                );
-            }
-            match D3D12Device::new_best_hardware(Some(&recorder)) {
-                Ok(dev) => Some(dev),
-                Err(err) if !cfg!(windows) => {
-                    eprintln!("D3D12 unavailable, continuing Vulkan-only: {err}");
-                    None
-                }
-                Err(err) => {
-                    eprintln!("D3D12Device bring-up failed: {err}");
-                    return ExitCode::FAILURE;
-                }
-            }
-        }
-        Err(err) if !cfg!(windows) => {
-            eprintln!("D3D12 unavailable, continuing Vulkan-only: {err}");
-            None
-        }
-        Err(err) => {
-            eprintln!("D3D12 adapter enumeration failed: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let d3d_metrics = if let Some(d3d_dev) = d3d_dev.as_mut() {
-        if !d3d_dev.capabilities().supports_baseline_bindless() {
-            eprintln!("D3D12 device does not meet AnotherLayer SM 6.6 + Tier 3 baseline");
-            return ExitCode::FAILURE;
-        }
-
-        let _d3d_q_direct = d3d_dev
-            .create_command_queue(CommandQueueDesc {
-                kind: CommandQueueKind::Direct,
-                priority: 0,
-                label: "d3d12-direct".to_owned(),
-            })
-            .expect("d3d12 direct queue");
-        let _d3d_q_copy = d3d_dev
-            .create_command_queue(CommandQueueDesc {
-                kind: CommandQueueKind::Copy,
-                priority: 0,
-                label: "d3d12-copy".to_owned(),
-            })
-            .expect("d3d12 copy queue");
-        let d3d_fence = d3d_dev.create_fence(0).expect("d3d12 fence");
-        d3d_dev
-            .signal_fence(d3d_fence, 1)
-            .expect("d3d12 fence signal");
-
-        let (d3d_budget_b, d3d_usage_b, d3d_avail_res_b, d3d_cur_res_b) = d3d_dev
-            .query_video_memory_details()
-            .expect("DXGI QueryVideoMemoryInfo");
-        let d3d_budget = d3d_dev
-            .query_memory_budget()
-            .expect("D3D12 query_memory_budget");
-        let d3d_actuators = alloc
-            .update_adaptive_budget(&mut ctrl, &d3d_budget, Some(&recorder))
-            .expect("adaptive controller accepts live DXGI budget");
-        let d3d_caps = d3d_dev.capabilities().d3d12.expect("d3d12 caps");
-        println!(
-            "[d3d12] `{}` SM {}.{} Tier={} DXR={} luid={} budget={} MiB used={} MiB avail_res={} MiB pressure={:?}",
-            d3d_dev.adapter_info().description,
-            d3d_caps.shader_model_major,
-            d3d_caps.shader_model_minor,
-            d3d_caps.resource_binding_tier,
-            d3d_caps.dxr_tier,
-            format_luid_hex(&d3d_dev.capabilities().adapter_luid),
-            d3d_budget_b / (1024 * 1024),
-            d3d_usage_b / (1024 * 1024),
-            d3d_avail_res_b / (1024 * 1024),
-            d3d_actuators.pressure_level
-        );
-
-        alloc.begin_frame();
-        let d3d_clear = d3d_dev
-            .execute_oracle_clear_color(&mut alloc, Some(&recorder))
-            .expect("live D3D12 oracle_clear_color succeeds");
-        if d3d_clear.framebuffer_rgba8 != ref_clear.framebuffer_rgba8
-            || d3d_clear.fnv1a_64 != ref_clear.fnv1a_64
-            || d3d_clear.sha256_hex != ref_clear.sha256_hex
-        {
-            eprintln!(
-                "FAIL: D3D12 oracle_clear_color mismatch! got {} vs ref {}",
-                d3d_clear.fnv1a_64_hex, ref_clear.fnv1a_64_hex
-            );
-            return ExitCode::FAILURE;
-        }
-        println!(
-            "[d3d12] PASS oracle_clear_color PIXEL-EXACT match fnv1a={} sha256={}",
-            d3d_clear.fnv1a_64_hex, d3d_clear.sha256_hex
-        );
-
-        Some((
-            d3d_caps,
-            d3d_budget_b,
-            d3d_usage_b,
-            d3d_avail_res_b,
-            d3d_cur_res_b,
-            d3d_clear,
-        ))
-    } else {
-        None
-    };
+    let vk_tri = &vk[0];
+    let (tri_ssim, tri_diff_px, tri_max_ch_diff) = (scores[0].ssim, scores[0].diff, scores[0].max);
 
     // 4. Write sanitized live-hardware telemetry trace
     let snap = recorder.snapshot(64);
-    assert!(
-        snap.is_lossless(),
-        "FlightRecorder must have rows_lost == 0"
-    );
+    if !snap.is_lossless() {
+        return Err("M2 telemetry lost events".into());
+    }
 
     let base_json = snap.to_summary_json();
     let trimmed = base_json.trim_end();
     let without_brace = trimmed
         .strip_suffix('}')
-        .expect("TelemetrySnapshot::to_summary_json ends with brace")
+        .ok_or("invalid telemetry JSON")?
         .trim_end();
 
     let vk_info = vk_dev.adapter_info();
@@ -808,7 +767,18 @@ fn main() -> ExitCode {
     full_json.push_str(without_brace);
     full_json.push_str(",\n");
     full_json.push_str("  \"hardware_probe\": {\n");
+    full_json.push_str("    \"memory_accounting\": \"DeviceLocal and placed_reuse counters track logical allocator records only\",\n");
+    full_json.push_str(
+        r#"    "timing": {"source":"host wall time including fence waits","gpu_timestamps":false,"fps_mean":"1000 / mean host sample in ms (0.05 ms floor per sample)"},"#,
+    );
+    full_json.push('\n');
     full_json.push_str("    \"vulkan\": {\n");
+    let _ = writeln!(full_json, "      \"luid_valid\": {},", vk_info.luid_valid);
+    let _ = writeln!(
+        full_json,
+        "      \"device_node_mask\": {},",
+        vk_info.device_node_mask
+    );
     let _ = writeln!(
         full_json,
         "      \"device_name\": \"{}\",",
@@ -907,111 +877,256 @@ fn main() -> ExitCode {
         tri_max_ch_diff
     );
     full_json.push_str("    },\n");
-    if let (
-        Some(d3d_dev),
-        Some((d3d_caps, d3d_budget_b, d3d_usage_b, d3d_avail_res_b, d3d_cur_res_b, d3d_clear)),
-    ) = (d3d_dev.as_ref(), d3d_metrics.as_ref())
-    {
-        let d3d_info = d3d_dev.adapter_info();
-        full_json.push_str("    \"d3d12\": {\n");
-        let _ = writeln!(
-            full_json,
-            "      \"device_name\": \"{}\",",
-            escape_json(&d3d_info.description)
-        );
-        let _ = writeln!(
-            full_json,
-            "      \"vendor_id\": \"0x{:04x}\",",
-            d3d_info.vendor_id
-        );
-        let _ = writeln!(
-            full_json,
-            "      \"device_id\": \"0x{:04x}\",",
-            d3d_info.device_id
-        );
-        let _ = writeln!(
-            full_json,
-            "      \"luid_hex\": \"{}\",",
-            format_luid_hex(&d3d_dev.capabilities().adapter_luid)
-        );
-        let _ = writeln!(
-            full_json,
-            "      \"shader_model\": \"{}.{}\",",
-            d3d_caps.shader_model_major, d3d_caps.shader_model_minor
-        );
-        let _ = writeln!(
-            full_json,
-            "      \"resource_binding_tier\": {},",
-            d3d_caps.resource_binding_tier
-        );
-        let _ = writeln!(full_json, "      \"dxr_tier\": {},", d3d_caps.dxr_tier);
-        let _ = writeln!(
-            full_json,
-            "      \"enhanced_barriers\": {},",
-            d3d_caps.enhanced_barriers
-        );
-        let _ = writeln!(
-            full_json,
-            "      \"gpu_upload_heap_supported\": {},",
-            d3d_caps.gpu_upload_heap_supported
-        );
-        let _ = writeln!(
-            full_json,
-            "      \"dedicated_video_memory_bytes\": {},",
-            d3d_info.dedicated_video_memory_bytes
-        );
-        let _ = writeln!(
-            full_json,
-            "      \"memory_budget_bytes\": {},",
-            d3d_budget_b
-        );
-        let _ = writeln!(full_json, "      \"memory_used_bytes\": {},", d3d_usage_b);
-        let _ = writeln!(
-            full_json,
-            "      \"available_for_reservation_bytes\": {},",
-            d3d_avail_res_b
-        );
-        let _ = writeln!(
-            full_json,
-            "      \"current_reservation_bytes\": {},",
-            d3d_cur_res_b
-        );
-        let _ = writeln!(
-            full_json,
-            "      \"oracle_clear_color_fnv1a\": \"{}\",",
-            d3d_clear.fnv1a_64_hex
-        );
-        let _ = writeln!(
-            full_json,
-            "      \"oracle_clear_color_sha256\": \"{}\",",
-            d3d_clear.sha256_hex
-        );
-        let _ = writeln!(full_json, "      \"oracle_clear_color_pixel_exact\": true");
-        full_json.push_str("    }\n");
-    } else {
-        full_json.push_str("    \"d3d12\": null\n");
-    }
+    let _ = writeln!(full_json, "    \"d3d12\": {dx_json},");
+    let parity = parity::report(&scores, cfg!(windows), &reference, &vk, dx.as_ref());
+    let _ = writeln!(full_json, "    \"parity\": {parity}");
     full_json.push_str("  }\n");
     full_json.push_str("}\n");
 
-    if let Some(parent) = out_path.parent() {
-        if let Err(err) = fs::create_dir_all(parent) {
-            eprintln!("Failed to create trace directory: {err}");
-            return ExitCode::FAILURE;
-        }
-    }
-    if let Err(err) = fs::write(&out_path, &full_json) {
-        eprintln!("Failed to write {}: {err}", out_path.display());
-        return ExitCode::FAILURE;
-    }
+    Ok(M2Report {
+        json: full_json,
+        passed: parity::accepted(&scores, cfg!(windows)),
+        events: snap.event_count,
+    })
+}
 
+// Keep the previous trace intact on short writes, sync errors or failed replacement.
+// The temporary file must be on the destination filesystem for rename.
+fn replace_m2_file(
+    path: &std::path::Path,
+    write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let previous = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Some(meta.permissions()),
+        Ok(_) => return Err(std::io::Error::other("expected a regular M2 report file")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = path.with_file_name(format!(".al-m2-{}-{suffix}.tmp", std::process::id()));
+    let mut file = fs::File::create_new(&tmp)?;
+    let result = (|| {
+        if let Some(permissions) = previous {
+            if permissions.readonly() {
+                return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+            }
+            file.set_permissions(permissions)?;
+        }
+        write(&mut file)?;
+        file.sync_all()
+    })();
+    drop(file);
+    let result = result.and_then(|_| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+fn write_m2_trace(path: &std::path::Path, json: &str) -> ProbeResult<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|err| {
+            format!(
+                "Failed to create M2 trace directory {}: {err}",
+                parent.display()
+            )
+        })?;
+    }
+    // Pipes such as /dev/stdout cannot be replaced. Never rename over special files.
+    let result = if fs::metadata(path).is_ok_and(|meta| !meta.is_file()) {
+        fs::write(path, json)
+    } else {
+        replace_m2_file(path, |file| file.write_all(json.as_bytes()))
+    };
+    result.map_err(|err| format!("Failed to write M2 trace {}: {err}", path.display()))?;
+    Ok(())
+}
+
+fn save_m2_report(requested: Option<PathBuf>, result: ProbeResult<M2Report>) -> ProbeResult<()> {
+    let report = match result {
+        Ok(report) => report,
+        Err(err) => {
+            let Some(path) = requested else {
+                let path = default_trace_path(ProbeMode::M2Bringup);
+                return Err(format!(
+                    "{err}. No new M2 trace at {}. Ignore any previous file.",
+                    path.display()
+                )
+                .into());
+            };
+            // Distinguish an aborted attempt from both live telemetry and a failed comparison.
+            let diagnostic = format!(
+                r#"{{"error":"{}","hardware_probe":{{"parity":{{"scope":"incomplete","full_parity_passed":false}}}}}}"#,
+                escape_json(&err.to_string())
+            );
+            if let Err(write_err) = write_m2_trace(&path, &diagnostic) {
+                return Err(format!("{err}. {write_err}. Ignore any previous file.").into());
+            }
+            return Err(format!("{err}. Wrote error report to {}", path.display()).into());
+        }
+    };
+    let path = requested.unwrap_or_else(|| m2_trace_path(cfg!(windows), report.passed));
+    write_m2_trace(&path, &report.json)?;
     println!(
-        "[trace] wrote live hardware telemetry to {} (rows_lost={}, events={})",
-        out_path.display(),
-        snap.rows_lost,
-        snap.event_count
+        "[trace] wrote live hardware telemetry to {} (rows_lost=0, events={})",
+        path.display(),
+        report.events
     );
-    ExitCode::SUCCESS
+    if !report.passed {
+        return Err(format!(
+            "M2 comparisons require SSIM and min_rgb_ssim >= {} and exact alpha",
+            parity::MIN_SSIM
+        )
+        .into());
+    }
+    if cfg!(windows) {
+        println!("[m2] PASS full parity: six comparisons on the same GPU");
+    }
+    Ok(())
+}
+
+fn run_m2_d3d(
+    mut d3d_dev: D3D12Device,
+    ref_clear: &OracleFrameOutput,
+    recorder: &FlightRecorder,
+    alloc: &mut GpuResourceAllocator,
+    ctrl: &mut AdaptiveVramController,
+) -> ProbeResult<(parity::Draws, String)> {
+    let _d3d_q_direct = d3d_dev.create_command_queue(CommandQueueDesc {
+        kind: CommandQueueKind::Direct,
+        priority: 0,
+        label: "d3d12-direct".to_owned(),
+    })?;
+    let _d3d_q_copy = d3d_dev.create_command_queue(CommandQueueDesc {
+        kind: CommandQueueKind::Copy,
+        priority: 0,
+        label: "d3d12-copy".to_owned(),
+    })?;
+    let d3d_fence = d3d_dev.create_fence(0)?;
+    d3d_dev.signal_fence(d3d_fence, 1)?;
+
+    let (d3d_budget, d3d_avail_res_b, d3d_cur_res_b) = d3d_dev.query_budget_with_reservations()?;
+    let d3d_actuators = alloc.update_adaptive_budget(ctrl, &d3d_budget, Some(recorder))?;
+    let d3d_caps = d3d_dev
+        .capabilities()
+        .d3d12
+        .ok_or("missing D3D12 capabilities")?;
+    println!(
+        "[d3d12] `{}` SM {}.{} Tier={} DXR={} luid={} budget={} MiB used={} MiB avail_res={} MiB pressure={:?}",
+        d3d_dev.adapter_info().description,
+        d3d_caps.shader_model_major,
+        d3d_caps.shader_model_minor,
+        d3d_caps.resource_binding_tier,
+        d3d_caps.dxr_tier,
+        format_luid_hex(&d3d_dev.capabilities().adapter_luid),
+        d3d_budget.budget_bytes / (1024 * 1024),
+        d3d_budget.used_bytes / (1024 * 1024),
+        d3d_avail_res_b / (1024 * 1024),
+        d3d_actuators.pressure_level
+    );
+
+    alloc.begin_frame();
+    let d3d_clear = d3d_dev
+        .execute_oracle_clear_color(alloc, Some(recorder))
+        .map_err(scene_error("D3D12 oracle_clear_color"))?;
+    parity::check_clear("D3D12", &d3d_clear, ref_clear)?;
+    println!(
+        "[d3d12] PASS oracle_clear_color PIXEL-EXACT match fnv1a={} sha256={}",
+        d3d_clear.fnv1a_64_hex, d3d_clear.sha256_hex
+    );
+
+    alloc.begin_frame();
+    let tri = d3d_dev
+        .execute_oracle_gradient_triangle(alloc, Some(recorder))
+        .map_err(scene_error("D3D12 oracle_gradient_triangle"))?;
+    alloc.begin_frame();
+    let quad = d3d_dev
+        .execute_oracle_textured_quad(alloc, Some(recorder))
+        .map_err(scene_error("D3D12 oracle_textured_quad"))?;
+    let d3d_info = d3d_dev.adapter_info();
+    let mut full_json = String::from("{\n      \"luid_valid\": true,\n");
+    let _ = writeln!(
+        full_json,
+        "      \"device_name\": \"{}\",",
+        escape_json(&d3d_info.description)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"vendor_id\": \"0x{:04x}\",",
+        d3d_info.vendor_id
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"device_id\": \"0x{:04x}\",",
+        d3d_info.device_id
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"luid_hex\": \"{}\",",
+        format_luid_hex(&d3d_dev.capabilities().adapter_luid)
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"shader_model\": \"{}.{}\",",
+        d3d_caps.shader_model_major, d3d_caps.shader_model_minor
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"resource_binding_tier\": {},",
+        d3d_caps.resource_binding_tier
+    );
+    let _ = writeln!(full_json, "      \"dxr_tier\": {},", d3d_caps.dxr_tier);
+    let _ = writeln!(
+        full_json,
+        "      \"enhanced_barriers\": {},",
+        d3d_caps.enhanced_barriers
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"gpu_upload_heap_supported\": {},",
+        d3d_caps.gpu_upload_heap_supported
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"dedicated_video_memory_bytes\": {},",
+        d3d_info.dedicated_video_memory_bytes
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"memory_budget_bytes\": {},",
+        d3d_budget.budget_bytes
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"memory_used_bytes\": {},",
+        d3d_budget.used_bytes
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"available_for_reservation_bytes\": {},",
+        d3d_avail_res_b
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"current_reservation_bytes\": {},",
+        d3d_cur_res_b
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"oracle_clear_color_fnv1a\": \"{}\",",
+        d3d_clear.fnv1a_64_hex
+    );
+    let _ = writeln!(
+        full_json,
+        "      \"oracle_clear_color_sha256\": \"{}\",",
+        d3d_clear.sha256_hex
+    );
+    let _ = writeln!(full_json, "      \"oracle_clear_color_pixel_exact\": true");
+    full_json.push_str("    }");
+    Ok(([tri, quad], full_json))
 }
 
 struct M3TickSample {
@@ -14197,6 +14312,105 @@ fn run_m8_swapchain_present_probe(out_path: PathBuf, capture_dir: Option<PathBuf
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_full_m2_runs_default_to_the_tracked_trace() {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let root = manifest.parent().unwrap().parent().unwrap();
+        assert_eq!(
+            m2_trace_path(true, true),
+            root.join("progress/traces/m2-live-gpu-bringup.json")
+        );
+        assert_eq!(
+            m2_trace_path(true, false),
+            root.join("target/m2-live-failed.json")
+        );
+        for passed in [true, false] {
+            assert_eq!(
+                m2_trace_path(false, passed),
+                root.join("target/m2-live-vulkan-only.json")
+            );
+        }
+        assert_eq!(
+            default_trace_path(ProbeMode::M2Bringup),
+            m2_trace_path(cfg!(windows), true)
+        );
+        assert_eq!(
+            default_trace_path(ProbeMode::M6HdrDrs),
+            root.join("progress/traces/m6-hdr-drs-hardware.json")
+        );
+    }
+
+    #[test]
+    fn aborted_m2_marks_an_explicit_report_as_incomplete() {
+        let path = env::temp_dir().join(format!(
+            "al-m2-report-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let previous = r#"{"full_parity_passed":true}"#;
+        fs::write(&path, previous).unwrap();
+        let short = replace_m2_file(&path, |file| {
+            file.write_all(b"partial")?;
+            Err(std::io::Error::other("injected write failure"))
+        });
+        assert!(short.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), previous);
+        let err = save_m2_report(Some(path.clone()), Err("shader \"error\"\n".into())).unwrap_err();
+        let diagnostic = fs::read_to_string(&path).unwrap();
+        let failed = M2Report {
+            json: "{\"measured\":true}".into(),
+            passed: false,
+            events: 3,
+        };
+        let rejected = save_m2_report(Some(path.clone()), Ok(failed));
+        let measured = fs::read_to_string(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(rejected.is_err());
+        assert_eq!(measured, r#"{"measured":true}"#);
+        assert!(err.to_string().contains(&path.display().to_string()));
+        assert!(diagnostic.contains(r#""scope":"incomplete""#));
+        assert!(diagnostic.contains(r#""full_parity_passed":false"#));
+        assert!(diagnostic.contains(r#""error":"shader \"error\"\n""#));
+        let err = save_m2_report(None, Err("no suitable GPU".into())).unwrap_err();
+        assert!(err.to_string().contains("No new M2 trace"));
+    }
+
+    #[test]
+    fn path_options_require_a_value_and_leave_flags_unconsumed() {
+        for option in ["--out", "--output", "--capture-dir"] {
+            for value in [
+                None,
+                Some(""),
+                Some("--full-parity"),
+                Some("--out"),
+                Some("-h"),
+            ] {
+                let err = option_path(option, value).unwrap_err();
+                assert!(err.contains(&format!("{option} <path>")));
+            }
+            let path = "./--my trace.json";
+            assert_eq!(
+                option_path(option, Some(path)).unwrap(),
+                PathBuf::from(path)
+            );
+        }
+    }
+
+    #[test]
+    fn scene_failures_keep_the_backend_scene_and_original_diagnostic() {
+        for label in [
+            "D3D12 oracle_textured_quad",
+            "Vulkan oracle_gradient_triangle",
+        ] {
+            let err = al_core::AlError::invalid_input("readback", "missing pixels");
+            let expected = format!("{label}: {err}");
+            assert_eq!(scene_error(label)(err), expected);
+        }
+    }
 
     const MIB: u64 = 1024 * 1024;
 

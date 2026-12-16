@@ -24,9 +24,42 @@ pub use al_core::{sha256, sha256_hex};
 /// Canonical M2 oracle framebuffer dimension (`64x64`).
 pub const ORACLE_TARGET_SIZE: u32 = 64;
 
+/// Width and height of the canonical textured quad's RGBA8 upload.
+pub const ORACLE_TEXTURE_SIZE: u32 = 16;
+
 const SUBPIXEL_BITS: i64 = 4;
 const SUBPIXEL_ONE: i64 = 1 << SUBPIXEL_BITS;
 const SUBPIXEL_HALF: i64 = SUBPIXEL_ONE / 2;
+
+/// Account for a single hardware oracle readback on either backend.
+/// These handles only track the budget. The backend owns all actual GPU
+/// resources and retains them separately if a submission times out.
+pub(crate) fn with_readback_budget(
+    allocator: &mut GpuResourceAllocator,
+    recorder: Option<&FlightRecorder>,
+    bytes: u64,
+    submit: impl FnOnce() -> Result<Vec<u8>, AlError>,
+) -> Result<Vec<u8>, AlError> {
+    let src = allocator.alloc_placed(
+        TelemetryMemoryClass::DeviceLocal,
+        bytes,
+        crate::allocator::STANDARD_TEXTURE_PLACEMENT_BYTES,
+        recorder,
+    )?;
+    let charge = allocator
+        .alloc_readback_buffer(bytes, recorder)
+        .and_then(|dst| {
+            let result = allocator
+                .submit_readback(&src, &dst, bytes, recorder)
+                .and_then(|_| submit());
+            allocator.free_dma_buffer(dst.id, recorder)?;
+            result
+        });
+    // No queue references the accounting handle. Recycle it immediately
+    // without advancing the fence epoch of unrelated GPU work.
+    allocator.release_placed(src.id, allocator.completed_fence_epoch(), recorder)?;
+    charge
+}
 
 /// Resource synchronization state used in `CommandOp::Barrier`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -672,6 +705,69 @@ pub fn build_oracle_gradient_triangle() -> CommandList {
     cmd
 }
 
+/// Row-major, tightly packed RGBA8 texels shared by the software and GPU oracles.
+#[must_use]
+pub fn oracle_quad_texels() -> Vec<u8> {
+    let side = ORACLE_TEXTURE_SIZE;
+    let mut texels = Vec::with_capacity((side * side * 4) as usize);
+    for y in 0..side {
+        for x in 0..side {
+            let checker = ((x / 2 + y / 2) & 1) == 0;
+            let r = (x * 16).min(255) as u8;
+            let g = (y * 16).min(255) as u8;
+            let b = if checker { 220 } else { 64 };
+            texels.extend_from_slice(&[r, g, b, 255]);
+        }
+    }
+    texels
+}
+
+/// Canonical Scene 3: transition the uploaded texture and draw a point-sampled quad.
+#[must_use]
+pub fn build_oracle_textured_quad(texture: OracleTextureHandle) -> CommandList {
+    let mut cmd = CommandList::new();
+    cmd.push(CommandOp::ClearColor {
+        rgba: [0.08, 0.09, 0.12, 1.0],
+    });
+    cmd.push(CommandOp::SetPipeline {
+        pipeline: OraclePipelineDesc {
+            label: "oracle_textured_quad".to_owned(),
+            viewport: ViewportRect {
+                x: 0,
+                y: 0,
+                width: ORACLE_TARGET_SIZE,
+                height: ORACLE_TARGET_SIZE,
+            },
+            scissor: Some(ScissorRect {
+                x: 8,
+                y: 8,
+                width: 48,
+                height: 48,
+            }),
+            cull_mode: CullMode::None,
+            front_face: WindingOrder::CounterClockwise,
+        },
+    });
+    cmd.push(CommandOp::Barrier {
+        resource_id: texture.0,
+        before: ResourceState::CopyDest,
+        after: ResourceState::ShaderResource,
+    });
+    cmd.push(CommandOp::DrawTexturedQuad {
+        rect: ViewportRect {
+            x: 8,
+            y: 8,
+            width: 48,
+            height: 48,
+        },
+        texture,
+        uv_min: [0.0, 0.0],
+        uv_max: [1.0, 1.0],
+        tint: [1.0, 1.0, 1.0, 1.0],
+    });
+    cmd
+}
+
 /// Runs all 3 canonical M2 `64x64 RGBA8` visual oracle scenes on `device`
 /// (`oracle_clear_color`, `oracle_gradient_triangle`, `oracle_textured_quad`).
 pub fn run_all_m2_oracles(
@@ -698,67 +794,21 @@ pub fn run_all_m2_oracles(
         recorder,
     )?;
 
-    // Scene 3: 16x16 RGBA8 texture (1024 B -> 4 KiB pooled!) uploaded via DMA + GPU VA mapped.
-    let mut texels = Vec::with_capacity(16 * 16 * 4);
-    for y in 0..16u32 {
-        for x in 0..16u32 {
-            let checker = ((x / 2 + y / 2) & 1) == 0;
-            let r = (x * 16).min(255) as u8;
-            let g = (y * 16).min(255) as u8;
-            let b = if checker { 220 } else { 64 };
-            texels.extend_from_slice(&[r, g, b, 255]);
-        }
-    }
-    let tex_va = 0x0000_4000_0010_0000u64;
-    let tex_handle = device.create_pooled_texture_rgba8(16, 16, &texels, tex_va, recorder)?;
-
-    let mut cmd2 = CommandList::new();
-    cmd2.push(CommandOp::ClearColor {
-        rgba: [0.08, 0.09, 0.12, 1.0],
-    });
-    cmd2.push(CommandOp::SetPipeline {
-        pipeline: OraclePipelineDesc {
-            label: "oracle_textured_quad".to_owned(),
-            viewport: ViewportRect {
-                x: 0,
-                y: 0,
-                width: ORACLE_TARGET_SIZE,
-                height: ORACLE_TARGET_SIZE,
-            },
-            scissor: Some(ScissorRect {
-                x: 8,
-                y: 8,
-                width: 48,
-                height: 48,
-            }),
-            cull_mode: CullMode::None,
-            front_face: WindingOrder::CounterClockwise,
-        },
-    });
-    cmd2.push(CommandOp::Barrier {
-        resource_id: tex_handle.0,
-        before: ResourceState::CopyDest,
-        after: ResourceState::ShaderResource,
-    });
-    cmd2.push(CommandOp::DrawTexturedQuad {
-        rect: ViewportRect {
-            x: 8,
-            y: 8,
-            width: 48,
-            height: 48,
-        },
-        texture: tex_handle,
-        uv_min: [0.0, 0.0],
-        uv_max: [1.0, 1.0],
-        tint: [1.0, 1.0, 1.0, 1.0],
-    });
+    // Scene 3: upload via DMA into the small-texture pool and map the GPU VA.
+    let tex_handle = device.create_pooled_texture_rgba8(
+        ORACLE_TEXTURE_SIZE,
+        ORACLE_TEXTURE_SIZE,
+        &oracle_quad_texels(),
+        0x0000_4000_0010_0000,
+        recorder,
+    )?;
 
     let out2 = device.execute_command_list(
         "oracle_textured_quad",
         2,
         ORACLE_TARGET_SIZE,
         ORACLE_TARGET_SIZE,
-        &cmd2,
+        &build_oracle_textured_quad(tex_handle),
         recorder,
     )?;
 
@@ -1433,6 +1483,30 @@ mod tests {
     }
 
     #[test]
+    fn readback_reuses_accounting_after_success_rejection_and_failure() {
+        let bytes = u64::from(ORACLE_TARGET_SIZE).pow(2) * 4;
+        let mut alloc = GpuResourceAllocator::new(AllocatorConfig {
+            per_frame_readback_cap_bytes: bytes,
+            reuse_cache_ceiling_bytes: crate::allocator::STANDARD_TEXTURE_PLACEMENT_BYTES,
+            ..AllocatorConfig::default()
+        });
+        with_readback_budget(&mut alloc, None, bytes, || Ok(Vec::new())).unwrap();
+        let err =
+            with_readback_budget(&mut alloc, None, bytes, || panic!("over budget")).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::BudgetExhausted);
+        alloc.begin_frame();
+        let err = with_readback_budget(&mut alloc, None, bytes, || {
+            Err(AlError::invalid_input("test", "injected failure"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(alloc.completed_fence_epoch(), 0);
+        assert_eq!(alloc.cached_reuse_count(), 1);
+        assert!(alloc.cached_reuse_bytes() <= alloc.effective_reuse_cap_bytes());
+        assert_eq!(alloc.placed_reuse_hits(), 2);
+    }
+
+    #[test]
     fn sha256_matches_nist_abc_vector() {
         assert_eq!(
             sha256_hex(b"abc"),
@@ -1487,11 +1561,27 @@ mod tests {
         // Verify Scene 3 (textured quad) used the 4 KiB pool and GPU VA page table.
         assert_eq!(dev_a.allocator.small_pool().hits(), 1);
         assert_eq!(dev_a.va_table.mapped_page_count(), 1);
-        let tex_center = (32 * 64 + 32) * 4;
-        assert_ne!(
-            &outs_a[2].framebuffer_rgba8[tex_center..tex_center + 4],
-            &[20, 23, 31, 255]
+        let quad = &outs_a[2];
+        assert_eq!(
+            (quad.frame_index, quad.draw_calls, quad.barriers),
+            (2, 1, 1)
         );
+        // Check the archived reference output in progress/traces/m2-rhi-oracle-telemetry.json.
+        assert_eq!(quad.fnv1a_64, 0x2c75_4b82_4efe_2b25);
+        assert_eq!(
+            quad.sha256_hex,
+            "90eba54c5248fb1542bc238bd3b755afa6564c6909c00c9541061e03f035f0ef"
+        );
+        let pixel = |x: usize, y: usize| {
+            let i = (y * 64 + x) * 4;
+            &quad.framebuffer_rgba8[i..i + 4]
+        };
+        assert_eq!(pixel(7, 8), [20, 23, 31, 255]);
+        assert_eq!(pixel(8, 8), [0, 0, 220, 255]);
+        assert_eq!(pixel(10, 10), [0, 0, 220, 255]);
+        assert_eq!(pixel(11, 14), [16, 32, 64, 255]);
+        assert_eq!(pixel(55, 55), [240, 240, 220, 255]);
+        assert_eq!(pixel(55, 56), [20, 23, 31, 255]);
 
         let snap = rec_a.snapshot(16);
         assert_eq!(snap.rows_lost, 0);
@@ -1499,6 +1589,31 @@ mod tests {
         assert_eq!(snap.hle.visual_hash_checksums.len(), 3);
         assert_eq!(snap.memory.small_tex_pool_hits, 1);
         assert_eq!(snap.memory.small_tex_saved_alignment_bytes, 61_440);
+    }
+
+    #[test]
+    fn quad_builder_transitions_and_samples_the_supplied_texture() {
+        let mut dev = ReferenceRhiDevice::new_reference_oracle("Oracle", 1024 * 1024 * 1024);
+        // A previous allocation prevents an accidental hard-coded first handle from working.
+        let first = dev
+            .create_pooled_texture_rgba8(1, 1, &[0; 4], GPU_PAGE_SIZE, None)
+            .unwrap();
+        let color = [13, 61, 93, 255];
+        let second = dev
+            .create_pooled_texture_rgba8(1, 1, &color, 2 * GPU_PAGE_SIZE, None)
+            .unwrap();
+        let cmd = build_oracle_textured_quad(second);
+        let frame = dev
+            .execute_command_list("quad", 2, 64, 64, &cmd, None)
+            .unwrap();
+        let center = (32 * 64 + 32) * 4;
+        assert_eq!(&frame.framebuffer_rgba8[center..center + 4], color);
+        assert_eq!(dev.textures[&first.0].state, ResourceState::CopyDest);
+        assert_eq!(dev.textures[&second.0].state, ResourceState::ShaderResource);
+        // A second transition from CopyDest would violate the texture's current state.
+        assert!(dev
+            .execute_command_list("quad", 2, 64, 64, &cmd, None)
+            .is_err());
     }
 
     #[test]

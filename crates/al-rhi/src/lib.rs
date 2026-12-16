@@ -149,11 +149,12 @@ pub use mip_streamer::{
     MipStreamStep, MipTextureSlot, MipTransition, VulkanMipStreamPool,
 };
 pub use oracle::{
-    build_oracle_clear_color, build_oracle_gradient_triangle, compute_ssim_rgba8, diff_rgba8,
-    downscale_rgba8_box_4x, encode_png_rgba8, fnv1a_64, init_reference_queue_and_fence,
-    run_all_m2_oracles, sha256, sha256_hex, CommandList, CommandOp, CullMode, OracleFrameOutput,
-    OraclePipelineDesc, OracleTextureHandle, OracleVertex, ReferenceRhiDevice, ResourceState,
-    ScissorRect, ViewportRect, WindingOrder, ORACLE_TARGET_SIZE,
+    build_oracle_clear_color, build_oracle_gradient_triangle, build_oracle_textured_quad,
+    compute_ssim_rgba8, diff_rgba8, downscale_rgba8_box_4x, encode_png_rgba8, fnv1a_64,
+    init_reference_queue_and_fence, oracle_quad_texels, run_all_m2_oracles, sha256, sha256_hex,
+    CommandList, CommandOp, CullMode, OracleFrameOutput, OraclePipelineDesc, OracleTextureHandle,
+    OracleVertex, ReferenceRhiDevice, ResourceState, ScissorRect, ViewportRect, WindingOrder,
+    ORACLE_TARGET_SIZE, ORACLE_TEXTURE_SIZE,
 };
 pub use pm4::{
     decode_pm4_stream, decode_resource_state_tag, decode_type3_header, encode_resource_state_tag,
