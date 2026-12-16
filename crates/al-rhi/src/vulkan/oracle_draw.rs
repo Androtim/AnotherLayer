@@ -154,14 +154,14 @@ impl OracleDraw {
         recorder: Option<&FlightRecorder>,
     ) -> Result<Vec<u8>, AlError> {
         // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkMemoryPropertyFlagBits.html
-        let (buffer, memory) = self.buffer(
-            dev,
+        let cached = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        let (buffer, memory) = dev.create_buffer_with_memory(
             FRAME_BYTES,
             VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-                | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
-                | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+            cached | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            cached,
         )?;
+        self.buffers.push((buffer, memory));
         let copy = copy_region(ORACLE_TARGET_SIZE);
         let to_host = VkBufferMemoryBarrier {
             s_type: VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
@@ -217,14 +217,34 @@ impl OracleDraw {
             check("vkWaitForFences(oracle)", result)?;
 
             let mut ptr = ptr::null_mut();
-            // SAFETY: after the transfer-to-host dependency and fence, coherent memory
-            // contains the full RGBA8 copy and remains mapped until the CPU copy ends.
+            // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkStructureType.html
+            const VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE: u32 = 6;
+            // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkMappedMemoryRange.html
+            // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/vkInvalidateMappedMemoryRanges.html
+            // Map the whole dedicated allocation so the invalidate range ends at
+            // the allocation boundary even for a non-coherent atom larger than a frame.
+            let range = VkMappedMemoryRange {
+                s_type: VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+                p_next: ptr::null(),
+                memory,
+                offset: 0,
+                size: VK_WHOLE_SIZE,
+            };
+            // SAFETY: transfer-to-host barrier and fence completed. No CPU writes.
+            // Invalidation is redundant on coherent memory. Only the copied pixels
+            // are read, and the mapping is released even on invalidation failure.
             unsafe {
                 check(
                     "vkMapMemory(readback)",
-                    (dev.device_fns.map_memory)(dev.device, memory, 0, FRAME_BYTES, 0, &mut ptr),
+                    (dev.device_fns.map_memory)(dev.device, memory, 0, VK_WHOLE_SIZE, 0, &mut ptr),
                 )?;
-                let bytes = if ptr.is_null() {
+                let ready = check(
+                    "vkInvalidateMappedMemoryRanges",
+                    (dev.device_fns.invalidate_mapped_memory_ranges)(dev.device, 1, &range),
+                );
+                let bytes = if let Err(err) = ready {
+                    Err(err)
+                } else if ptr.is_null() {
                     Err(AlError::new(
                         ErrorKind::BackendFailure,
                         "rhi::vulkan",

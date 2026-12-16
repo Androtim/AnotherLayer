@@ -1168,6 +1168,20 @@ type FnAllocateMemory = unsafe extern "system" fn(
     *mut VkDeviceMemory,
 ) -> VkResult;
 type FnFreeMemory = unsafe extern "system" fn(VkDevice, VkDeviceMemory, *const c_void);
+// Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkMappedMemoryRange.html
+#[repr(C)]
+struct VkMappedMemoryRange {
+    s_type: u32,
+    p_next: *const c_void,
+    memory: VkDeviceMemory,
+    offset: VkDeviceSize,
+    size: VkDeviceSize,
+}
+
+// Spec: https://docs.vulkan.org/refpages/latest/refpages/source/vkInvalidateMappedMemoryRanges.html
+type FnInvalidateMappedMemoryRanges =
+    unsafe extern "system" fn(VkDevice, u32, *const VkMappedMemoryRange) -> VkResult;
+
 type FnMapMemory = unsafe extern "system" fn(
     VkDevice,
     VkDeviceMemory,
@@ -1505,6 +1519,7 @@ pub(crate) struct DeviceFns {
     pub(crate) destroy_image_view: FnDestroyImageView,
     pub(crate) allocate_memory: FnAllocateMemory,
     pub(crate) free_memory: FnFreeMemory,
+    invalidate_mapped_memory_ranges: FnInvalidateMappedMemoryRanges,
     pub(crate) map_memory: FnMapMemory,
     pub(crate) unmap_memory: FnUnmapMemory,
     pub(crate) cmd_pipeline_barrier: FnCmdPipelineBarrier,
@@ -2013,6 +2028,11 @@ impl DeviceFns {
             destroy_image_view: device_proc(gdpa, device, b"vkDestroyImageView\0")?,
             allocate_memory: device_proc(gdpa, device, b"vkAllocateMemory\0")?,
             free_memory: device_proc(gdpa, device, b"vkFreeMemory\0")?,
+            invalidate_mapped_memory_ranges: device_proc(
+                gdpa,
+                device,
+                b"vkInvalidateMappedMemoryRanges\0",
+            )?,
             map_memory: device_proc(gdpa, device, b"vkMapMemory\0")?,
             unmap_memory: device_proc(gdpa, device, b"vkUnmapMemory\0")?,
             cmd_pipeline_barrier: device_proc(gdpa, device, b"vkCmdPipelineBarrier\0")?,
