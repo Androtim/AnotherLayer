@@ -551,100 +551,122 @@ fn main() -> ExitCode {
         );
     }
 
-    // 3. Live Windows D3D12 / DXGI Bring-Up + Budget + GPU Clear Oracle
-    let d3d_adapters = match enumerate_d3d12_adapters() {
-        Ok(list) => list,
+    // 3. Live Windows D3D12 / DXGI Bring-Up + Budget + GPU Clear Oracle (optional off Windows)
+    let mut d3d_dev = match enumerate_d3d12_adapters() {
+        Ok(d3d_adapters) => {
+            println!("[d3d12] enumerated {} adapter(s):", d3d_adapters.len());
+            for a in &d3d_adapters {
+                println!(
+                    "  #{}: `{}` (vendor=0x{:04x} device=0x{:04x} vram={} MiB software={})",
+                    a.index,
+                    a.description,
+                    a.vendor_id,
+                    a.device_id,
+                    a.dedicated_video_memory_bytes / (1024 * 1024),
+                    a.is_software
+                );
+            }
+            match D3D12Device::new_best_hardware(Some(&recorder)) {
+                Ok(dev) => Some(dev),
+                Err(err) if !cfg!(windows) => {
+                    eprintln!("D3D12 unavailable, continuing Vulkan-only: {err}");
+                    None
+                }
+                Err(err) => {
+                    eprintln!("D3D12Device bring-up failed: {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        Err(err) if !cfg!(windows) => {
+            eprintln!("D3D12 unavailable, continuing Vulkan-only: {err}");
+            None
+        }
         Err(err) => {
             eprintln!("D3D12 adapter enumeration failed: {err}");
             return ExitCode::FAILURE;
         }
     };
-    println!("[d3d12] enumerated {} adapter(s):", d3d_adapters.len());
-    for a in &d3d_adapters {
-        println!(
-            "  #{}: `{}` (vendor=0x{:04x} device=0x{:04x} vram={} MiB software={})",
-            a.index,
-            a.description,
-            a.vendor_id,
-            a.device_id,
-            a.dedicated_video_memory_bytes / (1024 * 1024),
-            a.is_software
-        );
-    }
 
-    let mut d3d_dev = match D3D12Device::new_best_hardware(Some(&recorder)) {
-        Ok(dev) => dev,
-        Err(err) => {
-            eprintln!("D3D12Device bring-up failed: {err}");
+    let d3d_metrics = if let Some(d3d_dev) = d3d_dev.as_mut() {
+        if !d3d_dev.capabilities().supports_baseline_bindless() {
+            eprintln!("D3D12 device does not meet AnotherLayer SM 6.6 + Tier 3 baseline");
             return ExitCode::FAILURE;
         }
-    };
-    if !d3d_dev.capabilities().supports_baseline_bindless() {
-        eprintln!("D3D12 device does not meet AnotherLayer SM 6.6 + Tier 3 baseline");
-        return ExitCode::FAILURE;
-    }
 
-    let _d3d_q_direct = d3d_dev
-        .create_command_queue(CommandQueueDesc {
-            kind: CommandQueueKind::Direct,
-            priority: 0,
-            label: "d3d12-direct".to_owned(),
-        })
-        .expect("d3d12 direct queue");
-    let _d3d_q_copy = d3d_dev
-        .create_command_queue(CommandQueueDesc {
-            kind: CommandQueueKind::Copy,
-            priority: 0,
-            label: "d3d12-copy".to_owned(),
-        })
-        .expect("d3d12 copy queue");
-    let d3d_fence = d3d_dev.create_fence(0).expect("d3d12 fence");
-    d3d_dev
-        .signal_fence(d3d_fence, 1)
-        .expect("d3d12 fence signal");
+        let _d3d_q_direct = d3d_dev
+            .create_command_queue(CommandQueueDesc {
+                kind: CommandQueueKind::Direct,
+                priority: 0,
+                label: "d3d12-direct".to_owned(),
+            })
+            .expect("d3d12 direct queue");
+        let _d3d_q_copy = d3d_dev
+            .create_command_queue(CommandQueueDesc {
+                kind: CommandQueueKind::Copy,
+                priority: 0,
+                label: "d3d12-copy".to_owned(),
+            })
+            .expect("d3d12 copy queue");
+        let d3d_fence = d3d_dev.create_fence(0).expect("d3d12 fence");
+        d3d_dev
+            .signal_fence(d3d_fence, 1)
+            .expect("d3d12 fence signal");
 
-    let (d3d_budget_b, d3d_usage_b, d3d_avail_res_b, d3d_cur_res_b) = d3d_dev
-        .query_video_memory_details()
-        .expect("DXGI QueryVideoMemoryInfo");
-    let d3d_budget = d3d_dev
-        .query_memory_budget()
-        .expect("D3D12 query_memory_budget");
-    let d3d_actuators = alloc
-        .update_adaptive_budget(&mut ctrl, &d3d_budget, Some(&recorder))
-        .expect("adaptive controller accepts live DXGI budget");
-    let d3d_caps = d3d_dev.capabilities().d3d12.expect("d3d12 caps");
-    println!(
-        "[d3d12] `{}` SM {}.{} Tier={} DXR={} luid={} budget={} MiB used={} MiB avail_res={} MiB pressure={:?}",
-        d3d_dev.adapter_info().description,
-        d3d_caps.shader_model_major,
-        d3d_caps.shader_model_minor,
-        d3d_caps.resource_binding_tier,
-        d3d_caps.dxr_tier,
-        format_luid_hex(&d3d_dev.capabilities().adapter_luid),
-        d3d_budget_b / (1024 * 1024),
-        d3d_usage_b / (1024 * 1024),
-        d3d_avail_res_b / (1024 * 1024),
-        d3d_actuators.pressure_level
-    );
-
-    alloc.begin_frame();
-    let d3d_clear = d3d_dev
-        .execute_oracle_clear_color(&mut alloc, Some(&recorder))
-        .expect("live D3D12 oracle_clear_color succeeds");
-    if d3d_clear.framebuffer_rgba8 != ref_clear.framebuffer_rgba8
-        || d3d_clear.fnv1a_64 != ref_clear.fnv1a_64
-        || d3d_clear.sha256_hex != ref_clear.sha256_hex
-    {
-        eprintln!(
-            "FAIL: D3D12 oracle_clear_color mismatch! got {} vs ref {}",
-            d3d_clear.fnv1a_64_hex, ref_clear.fnv1a_64_hex
+        let (d3d_budget_b, d3d_usage_b, d3d_avail_res_b, d3d_cur_res_b) = d3d_dev
+            .query_video_memory_details()
+            .expect("DXGI QueryVideoMemoryInfo");
+        let d3d_budget = d3d_dev
+            .query_memory_budget()
+            .expect("D3D12 query_memory_budget");
+        let d3d_actuators = alloc
+            .update_adaptive_budget(&mut ctrl, &d3d_budget, Some(&recorder))
+            .expect("adaptive controller accepts live DXGI budget");
+        let d3d_caps = d3d_dev.capabilities().d3d12.expect("d3d12 caps");
+        println!(
+            "[d3d12] `{}` SM {}.{} Tier={} DXR={} luid={} budget={} MiB used={} MiB avail_res={} MiB pressure={:?}",
+            d3d_dev.adapter_info().description,
+            d3d_caps.shader_model_major,
+            d3d_caps.shader_model_minor,
+            d3d_caps.resource_binding_tier,
+            d3d_caps.dxr_tier,
+            format_luid_hex(&d3d_dev.capabilities().adapter_luid),
+            d3d_budget_b / (1024 * 1024),
+            d3d_usage_b / (1024 * 1024),
+            d3d_avail_res_b / (1024 * 1024),
+            d3d_actuators.pressure_level
         );
-        return ExitCode::FAILURE;
-    }
-    println!(
-        "[d3d12] PASS oracle_clear_color PIXEL-EXACT match fnv1a={} sha256={}",
-        d3d_clear.fnv1a_64_hex, d3d_clear.sha256_hex
-    );
+
+        alloc.begin_frame();
+        let d3d_clear = d3d_dev
+            .execute_oracle_clear_color(&mut alloc, Some(&recorder))
+            .expect("live D3D12 oracle_clear_color succeeds");
+        if d3d_clear.framebuffer_rgba8 != ref_clear.framebuffer_rgba8
+            || d3d_clear.fnv1a_64 != ref_clear.fnv1a_64
+            || d3d_clear.sha256_hex != ref_clear.sha256_hex
+        {
+            eprintln!(
+                "FAIL: D3D12 oracle_clear_color mismatch! got {} vs ref {}",
+                d3d_clear.fnv1a_64_hex, ref_clear.fnv1a_64_hex
+            );
+            return ExitCode::FAILURE;
+        }
+        println!(
+            "[d3d12] PASS oracle_clear_color PIXEL-EXACT match fnv1a={} sha256={}",
+            d3d_clear.fnv1a_64_hex, d3d_clear.sha256_hex
+        );
+
+        Some((
+            d3d_caps,
+            d3d_budget_b,
+            d3d_usage_b,
+            d3d_avail_res_b,
+            d3d_cur_res_b,
+            d3d_clear,
+        ))
+    } else {
+        None
+    };
 
     // 4. Write sanitized live-hardware telemetry trace
     let snap = recorder.snapshot(64);
@@ -662,7 +684,6 @@ fn main() -> ExitCode {
 
     let vk_info = vk_dev.adapter_info();
     let vk_caps = vk_info.capabilities;
-    let d3d_info = d3d_dev.adapter_info();
 
     let mut full_json = String::with_capacity(base_json.len() + 2048);
     full_json.push_str(without_brace);
@@ -767,81 +788,90 @@ fn main() -> ExitCode {
         tri_max_ch_diff
     );
     full_json.push_str("    },\n");
-    full_json.push_str("    \"d3d12\": {\n");
-    let _ = writeln!(
-        full_json,
-        "      \"device_name\": \"{}\",",
-        escape_json(&d3d_info.description)
-    );
-    let _ = writeln!(
-        full_json,
-        "      \"vendor_id\": \"0x{:04x}\",",
-        d3d_info.vendor_id
-    );
-    let _ = writeln!(
-        full_json,
-        "      \"device_id\": \"0x{:04x}\",",
-        d3d_info.device_id
-    );
-    let _ = writeln!(
-        full_json,
-        "      \"luid_hex\": \"{}\",",
-        format_luid_hex(&d3d_dev.capabilities().adapter_luid)
-    );
-    let _ = writeln!(
-        full_json,
-        "      \"shader_model\": \"{}.{}\",",
-        d3d_caps.shader_model_major, d3d_caps.shader_model_minor
-    );
-    let _ = writeln!(
-        full_json,
-        "      \"resource_binding_tier\": {},",
-        d3d_caps.resource_binding_tier
-    );
-    let _ = writeln!(full_json, "      \"dxr_tier\": {},", d3d_caps.dxr_tier);
-    let _ = writeln!(
-        full_json,
-        "      \"enhanced_barriers\": {},",
-        d3d_caps.enhanced_barriers
-    );
-    let _ = writeln!(
-        full_json,
-        "      \"gpu_upload_heap_supported\": {},",
-        d3d_caps.gpu_upload_heap_supported
-    );
-    let _ = writeln!(
-        full_json,
-        "      \"dedicated_video_memory_bytes\": {},",
-        d3d_info.dedicated_video_memory_bytes
-    );
-    let _ = writeln!(
-        full_json,
-        "      \"memory_budget_bytes\": {},",
-        d3d_budget_b
-    );
-    let _ = writeln!(full_json, "      \"memory_used_bytes\": {},", d3d_usage_b);
-    let _ = writeln!(
-        full_json,
-        "      \"available_for_reservation_bytes\": {},",
-        d3d_avail_res_b
-    );
-    let _ = writeln!(
-        full_json,
-        "      \"current_reservation_bytes\": {},",
-        d3d_cur_res_b
-    );
-    let _ = writeln!(
-        full_json,
-        "      \"oracle_clear_color_fnv1a\": \"{}\",",
-        d3d_clear.fnv1a_64_hex
-    );
-    let _ = writeln!(
-        full_json,
-        "      \"oracle_clear_color_sha256\": \"{}\",",
-        d3d_clear.sha256_hex
-    );
-    let _ = writeln!(full_json, "      \"oracle_clear_color_pixel_exact\": true");
-    full_json.push_str("    }\n");
+    if let (
+        Some(d3d_dev),
+        Some((d3d_caps, d3d_budget_b, d3d_usage_b, d3d_avail_res_b, d3d_cur_res_b, d3d_clear)),
+    ) = (d3d_dev.as_ref(), d3d_metrics.as_ref())
+    {
+        let d3d_info = d3d_dev.adapter_info();
+        full_json.push_str("    \"d3d12\": {\n");
+        let _ = writeln!(
+            full_json,
+            "      \"device_name\": \"{}\",",
+            escape_json(&d3d_info.description)
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"vendor_id\": \"0x{:04x}\",",
+            d3d_info.vendor_id
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"device_id\": \"0x{:04x}\",",
+            d3d_info.device_id
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"luid_hex\": \"{}\",",
+            format_luid_hex(&d3d_dev.capabilities().adapter_luid)
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"shader_model\": \"{}.{}\",",
+            d3d_caps.shader_model_major, d3d_caps.shader_model_minor
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"resource_binding_tier\": {},",
+            d3d_caps.resource_binding_tier
+        );
+        let _ = writeln!(full_json, "      \"dxr_tier\": {},", d3d_caps.dxr_tier);
+        let _ = writeln!(
+            full_json,
+            "      \"enhanced_barriers\": {},",
+            d3d_caps.enhanced_barriers
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"gpu_upload_heap_supported\": {},",
+            d3d_caps.gpu_upload_heap_supported
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"dedicated_video_memory_bytes\": {},",
+            d3d_info.dedicated_video_memory_bytes
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"memory_budget_bytes\": {},",
+            d3d_budget_b
+        );
+        let _ = writeln!(full_json, "      \"memory_used_bytes\": {},", d3d_usage_b);
+        let _ = writeln!(
+            full_json,
+            "      \"available_for_reservation_bytes\": {},",
+            d3d_avail_res_b
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"current_reservation_bytes\": {},",
+            d3d_cur_res_b
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"oracle_clear_color_fnv1a\": \"{}\",",
+            d3d_clear.fnv1a_64_hex
+        );
+        let _ = writeln!(
+            full_json,
+            "      \"oracle_clear_color_sha256\": \"{}\",",
+            d3d_clear.sha256_hex
+        );
+        let _ = writeln!(full_json, "      \"oracle_clear_color_pixel_exact\": true");
+        full_json.push_str("    }\n");
+    } else {
+        full_json.push_str("    \"d3d12\": null\n");
+    }
     full_json.push_str("  }\n");
     full_json.push_str("}\n");
 

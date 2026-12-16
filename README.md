@@ -26,7 +26,7 @@
 - [`progress/devlog/`](./progress/devlog/README.md) — Structured daily engineering logs (`YYYY-MM-DD.json`) + `index.json`.
 - [`progress/traces/`](./progress/traces/m0-adaptive-vram-trace.json) — Synthetic unit-harness telemetry traces emitted by `al-rhi` + `al-bench`.
 - Live Progress Tracker: **[`https://anotherlayer.dev/`](https://anotherlayer.dev/)** — published from [`site/`](./site/index.html) (static source reading from `progress/`, also previewable locally).
-- Community & Updates: **[Fluxer Community](https://fluxer.gg/ZHNO0Lmx)** · **[GitHub Repository](https://github.com/Androtim/AnotherLayer)**
+- Community & Updates: **[Fluxer Community](https://fluxer.gg/MMCYhEF7)** · **[GitHub Repository](https://github.com/Androtim/AnotherLayer)**
 
 ## Build & Verification
 

@@ -149,10 +149,10 @@ fn build_site(root: &Path) -> Result<(PathBuf, usize), String> {
   Cache-Control: public, max-age=60, must-revalidate
 
 /styles.css
-  Cache-Control: public, max-age=3600
+  Cache-Control: public, max-age=60, must-revalidate
 
 /app.js
-  Cache-Control: public, max-age=3600
+  Cache-Control: public, max-age=60, must-revalidate
 
 /anotherlayer-logo.svg
   Cache-Control: public, max-age=3600

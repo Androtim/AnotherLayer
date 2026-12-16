@@ -15,7 +15,8 @@
     "Entry #23 (f1d1162 — 2-Cascade Soft CSM Shadows, vkCmdDispatchIndirect & Hardened Policy): verified 2-cascade directional soft shadow maps (512x512 Near & Far D32_SFLOAT + 3x3 PCF, 3,993 soft edges, 3.22x contrast, SSIM=0.999991) with hardware-clamped vkCmdDispatchIndirect, hardened xtask policy checks, and compacted ENGINEERING_NOTEBOOK.pdf under 3.0 MiB.",
     "RTX 5090 30-Min Soak PASS & AnotherLayer Rebrand (4a718b0): an anonymous Community Tester passed the 30-minute endurance soak on Windows 11 x64 + NVIDIA RTX 5090 32 GB (driver 621.47, commit 516c98c: 6/6 recoveries, +0.0000 MiB/min Healthy, rows_lost = 0), and the project officially rebranded to AnotherLayer with a hand-coded scalable SVG logo.",
     "Entry #24 (GPU Frustum + Hi-Z Depth Pyramid Occlusion Culling & HLE Guest Sync): built a 4-pass Vulkan 1.4 GPU-driven instanced culling pipeline (1280x720 D32_SFLOAT occluders -> 11-mip R32_SFLOAT conservative max Hi-Z pyramid -> 6-plane frustum + Hi-Z occlusion compute compaction -> vkCmdDrawIndexedIndirect) skipping 192 of 288 instances with pixel-identical parity (SSIM=1.000000, diff_pixels=0, 613 us GPU), and implemented race-free HLE SRWLock shared/exclusive, SleepConditionVariableSRW, and sharded WaitOnAddress guest sync primitives (8-thread 4,800-handoff stress PASS, 0 lost wakeups).",
-    "Entry #25 (Compute 16x16 Tiled 64-Light Culling, Bilateral SSAO & HLE Async Overlapped I/O): verified a 7-pass Vulkan 1.4 Tiled Forward+/Deferred + SSAO pipeline on RTX 4060 Ti (--m6-tiled-ssao: 80x45 16x16 tiles culling 64 dynamic colored lights down to avg 4.185 lights/tile with 236 culled to zero, plus 16-sample hemisphere SSAO + separable H/V bilateral blur achieving 2.59x crevice contrast with 0.0000 edge bleed, SSIM=1.000000 vs brute-force 64-light oracle, 0 diff px, 0 NaN/Inf, 1,957 us GPU) and implemented thread-pooled HLE Async Overlapped File I/O & IOCP over jailed VfsRouter (CreateIoCompletionPort, GetQueuedCompletionStatus, ReadFileOverlapped, CancelIoEx, GetOverlappedResult — 64-concurrent-read SHA-256 stress PASS, 0 leaked handles/threads)."
+    "Entry #25 (Compute 16x16 Tiled 64-Light Culling, Bilateral SSAO & HLE Async Overlapped I/O): verified a 7-pass Vulkan 1.4 Tiled Forward+/Deferred + SSAO pipeline on RTX 4060 Ti (--m6-tiled-ssao: 80x45 16x16 tiles culling 64 dynamic colored lights down to avg 4.185 lights/tile with 236 culled to zero, plus 16-sample hemisphere SSAO + separable H/V bilateral blur achieving 2.59x crevice contrast with 0.0000 edge bleed, SSIM=1.000000 vs brute-force 64-light oracle, 0 diff px, 0 NaN/Inf, 1,957 us GPU) and implemented thread-pooled HLE Async Overlapped File I/O & IOCP over jailed VfsRouter (CreateIoCompletionPort, GetQueuedCompletionStatus, ReadFileOverlapped, CancelIoEx, GetOverlappedResult — 64-concurrent-read SHA-256 stress PASS, 0 leaked handles/threads).",
+    "CachyOS Linux + RTX 3060 12 GB 30-Min Soak PASS & M2 Linux D3D12 Fallback (@chemoc): @chemoc passed the 30-minute endurance soak on CachyOS Linux with NVIDIA GeForce RTX 3060 12 GB (driver 620.85.02, Vulkan 1.4.357: 6/6 recoveries, peak 8,106.31 MiB, 100 evictions, steady_ols=+0.0000 MiB/min, watchdog=Healthy, rows_lost=0) and diagnosed the M2 GPU bring-up Linux D3D12 fallback fix (continuing Vulkan-only off Windows and emitting \"d3d12\": null)."
   ],
   "plain_next_focus": [
     "Advance Stage 7 (M6) from synthetic 60-frame boot + HDR/CSM post-processing toward booting unmodified external 64-bit workloads."
@@ -129,6 +130,12 @@
       "title": "Entry #25 (M6 Async Overlapped I/O & IOCP): Thread-Pooled CreateIoCompletionPort & Sandboxed ReadFileOverlapped",
       "detail": "Implemented crates/al-hle/src/async_io.rs and wired it into VfsRouter, resolver.rs, runtime.rs, and CloseHandle lifecycle tracking: CreateIoCompletionPort, PostQueuedCompletionStatus, GetQueuedCompletionStatus, GetQueuedCompletionStatusEx, ReadFileOverlapped/ReadFileEx, CancelIoEx/CancelIo, and GetOverlappedResult executed by a pure-std worker pool reading exclusively through canonicalized VfsRouter paths (zero host escapes). Verified with a 64-concurrent-read async streaming stress test (exact SHA-256 integrity across 64 parallel offset reads, clean CancelIoEx abort + CloseHandle automatic request reap, and 0 leaked ports/requests/threads on shutdown).",
       "artifact": "crates/al-hle/src/async_io.rs"
+    },
+    {
+      "subsystem": "RHI",
+      "title": "CachyOS Linux + RTX 3060 12 GB 30-Min Soak PASS & M2 Linux D3D12 Fallback Fix (@chemoc)",
+      "detail": "Added the !cfg!(windows) D3D12 fallback guard to M2Bringup in crates/al-rhi/src/bin/al-gpu-probe.rs (logging 'D3D12 unavailable, continuing Vulkan-only', setting d3d_dev = None, gating D3D12 queries/oracle/JSON, and emitting \"d3d12\": null off Windows while keeping Windows identical), credited @chemoc in CREDITS.md, and registered @chemoc's CachyOS Linux NVIDIA GeForce RTX 3060 12 GB (driver 620.85.02, Vulkan 1.4.357) 30-minute soak PASS (6/6 recoveries, peak 8,106.31 MiB, 100 evictions, steady_ols=+0.0000 MiB/min, watchdog=Healthy, rows_lost=0) in progress/config.json and #telemetry.",
+      "artifact": "crates/al-rhi/src/bin/al-gpu-probe.rs"
     }
   ],
   "verified": [
@@ -167,6 +174,10 @@
     {
       "command": "al-gpu-probe --m5-30min-soak (Windows 11 x64, NVIDIA RTX 5090 32 GB, Driver 621.47, Commit 516c98c — Community Tester)",
       "result": "PASS on NVIDIA GeForce RTX 5090 32 GB (6/6 recoveries, steady_ols=+0.0000 MiB/min, watchdog=Healthy, rows_lost == 0)"
+    },
+    {
+      "command": "al-gpu-probe --m5-30min-soak (CachyOS Linux, NVIDIA GeForce RTX 3060 12 GB, Driver 620.85.02, Vulkan 1.4.357 — @chemoc)",
+      "result": "PASS on NVIDIA GeForce RTX 3060 12 GB (6/6 recoveries, peak 8,106.31 MiB, 100 evictions, steady_ols=+0.0000 MiB/min, watchdog=Healthy, rows_lost == 0)"
     },
     {
       "command": "cargo +1.98.1-x86_64-pc-windows-gnu run -p al-hle --bin al-evdev-probe",

@@ -1,7 +1,7 @@
 # AnotherLayer — Append-Only Engineering Lab Notebook
 
 **Project:** **AnotherLayer** (public beta series starting with **`AnotherLayer Build 1`**, followed by `Build 2`, `Build 3`, etc.)  
-**Repository & Community:** [`https://github.com/Androtim/AnotherLayer`](https://github.com/Androtim/AnotherLayer) · [Fluxer Community](https://fluxer.gg/ZHNO0Lmx)  
+**Repository & Community:** [`https://github.com/Androtim/AnotherLayer`](https://github.com/Androtim/AnotherLayer) · [Fluxer Community](https://fluxer.gg/MMCYhEF7)  
 **Maintainer:** Androtim  
 **Target Platforms:** Windows (x86-64) & Linux (x86-64)  
 **Verified Reference Hardware:** Intel Core i7-13700F · NVIDIA GeForce RTX 4060 Ti (8 GB, `7,181 MiB` live budget) · Vulkan `1.4.357` & DirectX 12 (`SM 6.7`, Tier 3, `DXR 1.2`)
@@ -1694,5 +1694,6 @@ Modern scenes regularly scatter dozens of colored lamps and moving light sources
 - **Androtim** — Project Founder, Lead Architect & Maintainer (**AnotherLayer**; beta series `Build 1`, `Build 2`, ...).
 - **[@arthurvanl](https://github.com/arthurvanl) (Arthur)** — Linux Wayland + Mesa RADV (`AMD Radeon RX 6600`, Vulkan `1.4.363`) hardware verification (`4K RT ON SSIM = 1.000000`, `30`-min soak `6/6` recoveries), `spirv-val` audit ([#7](https://github.com/Androtim/AnotherLayer/issues/7)), and PRs `#8–#14` &amp; `#16–#18` (optional non-Windows D3D12 probes, `OpGroupNonUniformQuadBroadcast`/`QuadSwap` fix, `xg_layout` `BC5`/`BC7`/`3D` mip tests, `--wsi-probe` rapid-resize test, RDNA2 math opcode fixes, Wave64 subgroup size range reporting, `--m4-valu-parity`, and `v_cvt_pkrtz_f16_f32` / `--m4-pkrtz-parity`).
 - **[@Duty188](https://github.com/Duty188)** — Nobara Linux 44 (`NVIDIA RTX 4070`, Vulkan) hardware verification (`30`-min soak `6/6` recoveries, `+0.0000 MiB/min` Healthy), PR `#19` (adaptive live-budget external surge scaling), and diagnosing the parallel `al-rhi --lib` Vulkan test race.
+- **@chemoc** — CachyOS Linux (`NVIDIA GeForce RTX 3060 12 GB`, driver `620.85.02`, Vulkan `1.4.357`) `30`-minute endurance soak verification (`6/6` recoveries, peak `8,106.31 MiB`, `100` evictions, `steady_ols=+0.0000 MiB/min`, `watchdog=Healthy`, `rows_lost=0`) and Linux `M2` GPU bring-up (`al-gpu-probe`) D3D12 fallback fix.
 - **Traktool** — Independent Compatibility Researcher (hardware/memory forensics on PCIe WC readback cliffs & descriptor pinning, plus `OrviaKnowledge` benchmark schema discussions).
 - **Contributors & Hardware Testers** — Permanently recorded in [`CREDITS.md`](../CREDITS.md).

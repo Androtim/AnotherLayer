@@ -564,6 +564,68 @@
         },
       ],
     },
+    "rig5-nvidia-rtx3060-linux": {
+      shortTitle: "NVIDIA RTX 3060 12 GB (@chemoc)",
+      osBadge: "CachyOS Linux · Driver 620.85.02 · Vulkan 1.4.357",
+      summaryLine: "30-Min Soak PASS (6/6 Recoveries) · Peak 8,106.31 MiB · 100 Evictions · +0.0000 MiB/min · M2 Linux Fix",
+      runs: [
+        {
+          id: "rtx3060_30min",
+          label: "30-Min Endurance Soak PASS (6/6 Recoveries, CachyOS Linux)",
+          quickLabel: "30-Min Soak (6/6)",
+          desc: "Verified by @chemoc on CachyOS Linux (NVIDIA GeForce RTX 3060 12 GB, driver 620.85.02, Vulkan 1.4.357): 30-minute endurance soak passed with 6/6 recoveries, peak 8,106.31 MiB, 100 pool evictions, steady_ols=+0.0000 MiB/min, watchdog=Healthy, and rows_lost=0, alongside the Linux M2 GPU bring-up D3D12 fallback fix.",
+          stats: [
+            ["Recoveries", "6 / 6", "is-emerald"],
+            ["Peak VRAM Used", "8,106.31 MiB", "is-blue"],
+            ["Pool Evictions", "100 evictions", "is-amber"],
+            ["OLS & Watchdog", "+0.0000 MiB/min · Healthy", "is-violet"],
+          ],
+          chartTitle: "NVIDIA RTX 3060 12 GB — 30-Min Endurance Soak (CachyOS Linux)",
+          chartSubtitle: "Verified by @chemoc · Driver 620.85.02 · Vulkan 1.4.357",
+          bars: [
+            { label: "Peak VRAM Used (of 12 GB class)", pct: 66.0, valueText: "8,106.31 MiB peak", tone: "var(--chart-used)" },
+            { label: "Pool Evictions Handled", pct: 100, valueText: "100 evictions · Clean", tone: "var(--chart-ext)" },
+            { label: "Recovery Cycles Completed", pct: 100, valueText: "6 / 6 recoveries · PASS", tone: "var(--chart-workload)" },
+            { label: "Leak Watchdog & Telemetry", pct: 100, valueText: "+0.0000 MiB/min · Healthy · rows_lost = 0", tone: "var(--chart-clamp)" },
+          ],
+          chartFooter: "CachyOS Linux · Driver 620.85.02 · Vulkan 1.4.357 · rows_lost = 0",
+          readout: [
+            ["GPU", "NVIDIA GeForce RTX 3060 (12 GB)", null],
+            ["OS / Driver", "CachyOS Linux · 620.85.02", null],
+            ["Vulkan API", "1.4.357", null],
+            ["Peak VRAM", "8,106.31 MiB", null],
+            ["Pool Evictions", "100", null],
+            ["Recoveries", "6 / 6", "pill-pass"],
+            ["Steady OLS", "+0.0000 MiB/min", "pill-pass"],
+            ["Watchdog / Rows Lost", "Healthy · 0 lost", "pill-pass"],
+          ],
+          health: [
+            {
+              title: "30-Min Linux Endurance Soak",
+              badge: "6 / 6 PASS",
+              badgeClass: "pill-pass",
+              summary: "Completed all 6 external pressure-and-recovery cycles on CachyOS Linux with NVIDIA GeForce RTX 3060 12 GB (driver 620.85.02, Vulkan 1.4.357), peaking at 8,106.31 MiB across 100 clean evictions.",
+              metrics: [["Recoveries", "6 / 6"], ["Peak VRAM", "8,106.31 MiB"]],
+            },
+            {
+              title: "Leak Watchdog & M2 Linux Fix",
+              badge: "Healthy",
+              badgeClass: "pill-pass",
+              summary: "Watchdog reported Healthy with steady_ols = +0.0000 MiB/min and lossless FlightRecorder telemetry (rows_lost = 0), plus @chemoc's M2 Vulkan-only D3D12 fallback fix for Linux.",
+              metrics: [["steady_ols", "+0.0000 MiB/min"], ["Evictions", "100"]],
+            },
+          ],
+          rawRows: [
+            ["GPU & VRAM", "NVIDIA GeForce RTX 3060 (12 GB)", "CachyOS Linux"],
+            ["Driver & Vulkan", "620.85.02 · Vulkan 1.4.357", "Contributor: @chemoc"],
+            ["30-Min Soak Cycles", "6 / 6 recoveries", "PASS"],
+            ["Peak VRAM & Evictions", "8,106.31 MiB", "100 pool evictions"],
+            ["Steady-State OLS", "+0.0000 MiB/min", "watchdog = Healthy"],
+            ["Telemetry Rows Lost", "0", "Lossless FlightRecorder"],
+          ],
+        },
+      ],
+    },
   };
 
   function getRigMeta(rigId) {
@@ -1460,7 +1522,13 @@
   }
 
   function initThemeToggle() {
-    const current = document.documentElement.getAttribute("data-theme") || "light";
+    let saved = null;
+    try {
+      saved = localStorage.getItem("al-theme");
+    } catch (_) {
+      // Ignore storage restrictions in private modes
+    }
+    const current = saved || document.documentElement.getAttribute("data-theme") || "light";
     applyTheme(current);
     const btn = document.getElementById("theme-toggle");
     if (btn) {

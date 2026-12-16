@@ -130,6 +130,17 @@
       "runtime_fps_label": "Full FPS Benchmarks: Planned in Stage 9 (M8)"
     },
     {
+      "id": "rig5-nvidia-rtx3060-linux",
+      "label": "NVIDIA RTX 3060 12 GB (@chemoc)",
+      "os": "CachyOS Linux (Driver 620.85.02)",
+      "backends": ["Vulkan 1.4.357"],
+      "m2_bringup_status": "pass",
+      "m2_bringup_label": "VERIFIED: 30-Min Soak (6/6 Recoveries, +0.0000 MiB/min Healthy)",
+      "m4_rayquery_note": "Contributed by @chemoc on CachyOS Linux (NVIDIA GeForce RTX 3060 12 GB, driver 620.85.02, Vulkan 1.4.357): 30-min soak PASS (6/6 recoveries, peak 8,106.31 MiB, 100 evictions, steady_ols=+0.0000 MiB/min, watchdog=Healthy, rows_lost=0) plus Linux M2 GPU bring-up D3D12 fallback fix",
+      "runtime_fps_status": "pending",
+      "runtime_fps_label": "Full FPS Benchmarks: Planned in Stage 9 (M8)"
+    },
+    {
       "id": "rig3-amd-rx7900xtx",
       "label": "AMD RX 7900 XTX 24 GB / i7-10700K",
       "os": "Windows + Linux (64-bit)",
