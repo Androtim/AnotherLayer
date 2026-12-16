@@ -1,0 +1,802 @@
+//! Vulkan descriptor set layouts, per-batch transient descriptor pool sizing,
+//! sampler deduplication, fallback dummy resources, and descriptor writes.
+
+use super::ffi::{
+    d3d12_address_to_vk, d3d12_cmp_to_vk, VkDescriptorBufferInfo, VkDescriptorImageInfo,
+    VkDescriptorPool, VkDescriptorSet, VkDescriptorSetAllocateInfo, VkDescriptorSetLayout,
+    VkDescriptorSetLayoutBinding, VkDescriptorSetLayoutBindingFlagsCreateInfo,
+    VkDescriptorSetLayoutCreateInfo, VkSampler, VkSamplerCreateInfo, VkWriteDescriptorSet,
+    BINDLESS_DESCRIPTOR_ARRAY_CAPACITY, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,
+    VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+    VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+    VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+    VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+    VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+    VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+    VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+};
+use super::memory::{GpuBufferRes, GpuImageRes};
+use super::types::{D3d12ExecBoundSlot, D3d12ExecResolvedBinding, D3d12ExecShaderBindingSpec};
+use super::D3d12VkExecutor;
+use crate::vulkan::{
+    VkPipelineLayout, VkPipelineLayoutCreateInfo, VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_FORMAT_R8G8B8A8_UNORM,
+    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_NULL_HANDLE,
+    VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO_VAL, VK_SUCCESS, VK_WHOLE_SIZE,
+};
+use al_core::{AlError, ErrorKind};
+use std::collections::BTreeMap;
+use std::ptr;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct SamplerKey {
+    pub filter: u32,
+    pub address_u: u32,
+    pub address_v: u32,
+    pub address_w: u32,
+    pub mip_lod_bias_bits: u32,
+    pub max_anisotropy: u32,
+    pub comparison_func: u32,
+    pub min_lod_bits: u32,
+    pub max_lod_bits: u32,
+}
+
+pub(super) struct CompiledPsoSetLayout {
+    pub set_layout: VkDescriptorSetLayout,
+    pub pipe_layout: VkPipelineLayout,
+    pub binding_defs: Vec<(u32, u32, u32)>, // (binding, vk_desc_type, stage_flags)
+    pub descriptor_counts: [u32; 4],        // [ubo, ssbo, sampled_image, sampler]
+    pub uses_update_after_bind: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct BatchDescriptorPoolBudget {
+    pub set_count: u32,
+    pub ubo_cnt: u32,
+    pub ssbo_cnt: u32,
+    pub img_cnt: u32,
+    pub samp_cnt: u32,
+    pub needs_update_after_bind: bool,
+}
+
+impl BatchDescriptorPoolBudget {
+    pub(super) fn add_layout(&mut self, descriptor_counts: [u32; 4], uses_update_after_bind: bool) {
+        if descriptor_counts.iter().any(|&c| c > 0) {
+            self.set_count = self.set_count.saturating_add(1);
+            self.ubo_cnt = self.ubo_cnt.saturating_add(descriptor_counts[0]);
+            self.ssbo_cnt = self.ssbo_cnt.saturating_add(descriptor_counts[1]);
+            self.img_cnt = self.img_cnt.saturating_add(descriptor_counts[2]);
+            self.samp_cnt = self.samp_cnt.saturating_add(descriptor_counts[3]);
+            self.needs_update_after_bind |= uses_update_after_bind;
+        }
+    }
+
+    pub(super) fn add_fallback_slots(&mut self, slots: &[D3d12ExecBoundSlot]) {
+        self.set_count = self.set_count.saturating_add(1);
+        for s in slots {
+            match s.kind {
+                0 => self.ubo_cnt = self.ubo_cnt.saturating_add(1),
+                1 => self.img_cnt = self.img_cnt.saturating_add(1),
+                2 | 4 => self.ssbo_cnt = self.ssbo_cnt.saturating_add(1),
+                5 => {
+                    self.needs_update_after_bind = true;
+                    self.img_cnt = self
+                        .img_cnt
+                        .saturating_add(BINDLESS_DESCRIPTOR_ARRAY_CAPACITY);
+                }
+                6 => {
+                    self.needs_update_after_bind = true;
+                    self.ssbo_cnt = self
+                        .ssbo_cnt
+                        .saturating_add(BINDLESS_DESCRIPTOR_ARRAY_CAPACITY);
+                }
+                7 => {
+                    self.needs_update_after_bind = true;
+                    self.samp_cnt = self
+                        .samp_cnt
+                        .saturating_add(BINDLESS_DESCRIPTOR_ARRAY_CAPACITY);
+                }
+                _ => self.samp_cnt = self.samp_cnt.saturating_add(1),
+            }
+        }
+    }
+}
+
+pub(super) fn for_each_srv_texture_id(bindings: &[D3d12ExecBoundSlot], mut f: impl FnMut(u64)) {
+    fn visit(payload: &D3d12ExecResolvedBinding, f: &mut impl FnMut(u64)) {
+        match payload {
+            D3d12ExecResolvedBinding::TextureSrv { resource_id, .. } => f(*resource_id),
+            D3d12ExecResolvedBinding::DescriptorArray(items) => {
+                for (_, sub) in items {
+                    visit(sub, f);
+                }
+            }
+            _ => {}
+        }
+    }
+    for slot in bindings {
+        visit(&slot.payload, &mut f);
+    }
+}
+
+impl D3d12VkExecutor {
+    pub(super) fn init_fallbacks(&mut self) -> Result<(), AlError> {
+        let usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+            | VK_BUFFER_USAGE_TRANSFER_DST_BIT
+            | super::ffi::VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT
+            | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+            | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT
+            | VK_BUFFER_USAGE_INDEX_BUFFER_BIT
+            | super::ffi::VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+        let props = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        let (buf, mem) = self
+            .vk_dev
+            .create_buffer_with_memory(256, usage, props, props)?;
+        self.dummy_buf = Some(GpuBufferRes {
+            buffer: buf,
+            memory: mem,
+            memory_offset: 0,
+            owns_memory: true,
+            size_bytes: 256,
+            host_visible: true,
+        });
+
+        let img_usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        let (img, img_mem) = self.vk_dev.create_image_2d_with_mips_and_format(
+            1,
+            1,
+            1,
+            VK_FORMAT_R8G8B8A8_UNORM,
+            img_usage,
+        )?;
+        let mut img_res = GpuImageRes {
+            image: img,
+            memory: img_mem,
+            owns_memory: true,
+            vk_format: VK_FORMAT_R8G8B8A8_UNORM,
+            dxgi_format: 28,
+            width: 1,
+            height: 1,
+            mip_levels: 1,
+            is_depth: false,
+            current_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+            views: BTreeMap::new(),
+        };
+        self.get_or_create_view(&mut img_res, 0, 1)?;
+        let cmd = self.vk_dev.alloc_and_begin_cmd()?;
+        let mut vb = 0usize;
+        self.transition_image_layout(
+            cmd,
+            &mut img_res,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            &mut vb,
+        );
+        self.vk_dev.submit_and_wait(cmd)?;
+        self.dummy_tex = Some(img_res);
+
+        self.default_sampler = self.get_or_create_sampler(&D3d12ExecResolvedBinding::Sampler {
+            filter: 0x15,
+            address_u: 3,
+            address_v: 3,
+            address_w: 3,
+            mip_lod_bias: 0.0,
+            max_anisotropy: 1,
+            comparison_func: 1,
+            min_lod: 0.0,
+            max_lod: 1000.0,
+        })?;
+        Ok(())
+    }
+
+    pub(super) fn get_or_create_sampler(
+        &mut self,
+        samp: &D3d12ExecResolvedBinding,
+    ) -> Result<VkSampler, AlError> {
+        let D3d12ExecResolvedBinding::Sampler {
+            filter,
+            address_u,
+            address_v,
+            address_w,
+            mip_lod_bias,
+            max_anisotropy,
+            comparison_func,
+            min_lod,
+            max_lod,
+        } = *samp
+        else {
+            return Ok(self.default_sampler);
+        };
+        let key = SamplerKey {
+            filter,
+            address_u,
+            address_v,
+            address_w,
+            mip_lod_bias_bits: mip_lod_bias.to_bits(),
+            max_anisotropy,
+            comparison_func,
+            min_lod_bits: min_lod.to_bits(),
+            max_lod_bits: max_lod.to_bits(),
+        };
+        if let Some(&s) = self.samplers.get(&key) {
+            return Ok(s);
+        }
+        let mipmap_mode = u32::from((filter & 0x1) != 0);
+        let mag_filter = u32::from(((filter >> 2) & 0x3) != 0);
+        let min_filter = u32::from(((filter >> 4) & 0x3) != 0);
+        let compare_enable = u32::from((filter & 0x80) != 0);
+        let aniso_enable = u32::from((filter & 0x40) != 0 && max_anisotropy > 1);
+        let ci = VkSamplerCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            mag_filter,
+            min_filter,
+            mipmap_mode,
+            address_mode_u: d3d12_address_to_vk(address_u),
+            address_mode_v: d3d12_address_to_vk(address_v),
+            address_mode_w: d3d12_address_to_vk(address_w),
+            mip_lod_bias,
+            anisotropy_enable: aniso_enable,
+            max_anisotropy: (max_anisotropy as f32).clamp(1.0, 16.0),
+            compare_enable,
+            compare_op: d3d12_cmp_to_vk(comparison_func),
+            min_lod: min_lod.clamp(0.0, 1000.0),
+            max_lod: max_lod.clamp(min_lod.clamp(0.0, 1000.0), 1000.0),
+            border_color: 0,
+            unnormalized_coordinates: 0,
+        };
+        let mut handle: VkSampler = VK_NULL_HANDLE;
+        if unsafe {
+            (self.fns.create_sampler)(self.vk_dev.vk_device(), &ci, ptr::null(), &mut handle)
+        } != VK_SUCCESS
+        {
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::d3d12_vk_exec",
+                "vkCreateSampler failed",
+            ));
+        }
+        self.samplers.insert(key, handle);
+        Ok(handle)
+    }
+
+    pub(super) fn build_layout_for_bindings(
+        &self,
+        bindings: &[D3d12ExecShaderBindingSpec],
+        default_stages: u32,
+    ) -> Result<CompiledPsoSetLayout, AlError> {
+        let mut seen: BTreeMap<u32, (u32, u32, u32)> = BTreeMap::new();
+        let mut any_bindless = false;
+        let allow_bindless = self.vk_dev.adapter_info().capabilities.descriptor_indexing;
+        for b in bindings {
+            let (vk_ty, count) = match b.kind {
+                0 => (VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1),
+                1 => (VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1),
+                2 | 4 => (VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1),
+                3 => (VK_DESCRIPTOR_TYPE_SAMPLER, 1),
+                5 => {
+                    any_bindless = true;
+                    (
+                        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                        if allow_bindless {
+                            BINDLESS_DESCRIPTOR_ARRAY_CAPACITY
+                        } else {
+                            1
+                        },
+                    )
+                }
+                6 => {
+                    any_bindless = true;
+                    (
+                        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                        if allow_bindless {
+                            BINDLESS_DESCRIPTOR_ARRAY_CAPACITY
+                        } else {
+                            1
+                        },
+                    )
+                }
+                7 => {
+                    any_bindless = true;
+                    (
+                        VK_DESCRIPTOR_TYPE_SAMPLER,
+                        if allow_bindless {
+                            BINDLESS_DESCRIPTOR_ARRAY_CAPACITY
+                        } else {
+                            1
+                        },
+                    )
+                }
+                _ => (VK_DESCRIPTOR_TYPE_SAMPLER, 1),
+            };
+            let entry = seen
+                .entry(b.spirv_binding)
+                .or_insert((vk_ty, default_stages, count));
+            entry.1 |= default_stages;
+            entry.2 = entry.2.max(count);
+        }
+        let dsl_bindings: Vec<VkDescriptorSetLayoutBinding> = seen
+            .iter()
+            .map(
+                |(&binding, &(ty, stages, count))| VkDescriptorSetLayoutBinding {
+                    binding,
+                    descriptor_type: ty,
+                    descriptor_count: count,
+                    stage_flags: stages,
+                    p_immutable_samplers: ptr::null(),
+                },
+            )
+            .collect();
+        let bind_flags: Vec<crate::vulkan::VkFlags> = seen
+            .values()
+            .map(|&(_, _, count)| {
+                if count > 1 && allow_bindless {
+                    let mut f = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
+                    if self.vk_dev.adapter_info().capabilities.update_after_bind {
+                        f |= VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+                    }
+                    f
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let use_update_after_bind_flags = any_bindless
+            && allow_bindless
+            && !bind_flags.is_empty()
+            && self.vk_dev.adapter_info().capabilities.partially_bound;
+        let flags_ci = VkDescriptorSetLayoutBindingFlagsCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+            p_next: ptr::null(),
+            binding_count: bind_flags.len() as u32,
+            p_binding_flags: bind_flags.as_ptr(),
+        };
+        let dsl_ci = VkDescriptorSetLayoutCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            p_next: if use_update_after_bind_flags {
+                (&raw const flags_ci).cast()
+            } else {
+                ptr::null()
+            },
+            flags: if use_update_after_bind_flags
+                && self.vk_dev.adapter_info().capabilities.update_after_bind
+            {
+                VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT
+            } else {
+                0
+            },
+            binding_count: dsl_bindings.len() as u32,
+            p_bindings: if dsl_bindings.is_empty() {
+                ptr::null()
+            } else {
+                dsl_bindings.as_ptr()
+            },
+        };
+        let mut set_layout: VkDescriptorSetLayout = VK_NULL_HANDLE;
+        if unsafe {
+            (self.fns.create_descriptor_set_layout)(
+                self.vk_dev.vk_device(),
+                &dsl_ci,
+                ptr::null(),
+                &mut set_layout,
+            )
+        } != VK_SUCCESS
+        {
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::d3d12_vk_exec",
+                "vkCreateDescriptorSetLayout failed",
+            ));
+        }
+        let pl_ci = VkPipelineLayoutCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO_VAL,
+            p_next: ptr::null(),
+            flags: 0,
+            set_layout_count: 1,
+            p_set_layouts: &set_layout,
+            push_constant_range_count: 0,
+            p_push_constant_ranges: ptr::null(),
+        };
+        let mut pipe_layout: VkPipelineLayout = VK_NULL_HANDLE;
+        if unsafe {
+            (self.vk_dev.device_fns().create_pipeline_layout)(
+                self.vk_dev.vk_device(),
+                &pl_ci,
+                ptr::null(),
+                &mut pipe_layout,
+            )
+        } != VK_SUCCESS
+        {
+            unsafe {
+                (self.fns.destroy_descriptor_set_layout)(
+                    self.vk_dev.vk_device(),
+                    set_layout,
+                    ptr::null(),
+                );
+            }
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::d3d12_vk_exec",
+                "vkCreatePipelineLayout failed",
+            ));
+        }
+        let uses_update_after_bind = use_update_after_bind_flags
+            && self.vk_dev.adapter_info().capabilities.update_after_bind;
+        let mut descriptor_counts = [0u32; 4];
+        for &(_, ty, _, count) in &seen
+            .iter()
+            .map(|(&b, &(ty, st, c))| (b, ty, st, c))
+            .collect::<Vec<_>>()
+        {
+            match ty {
+                VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER => {
+                    descriptor_counts[0] = descriptor_counts[0].saturating_add(count);
+                }
+                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER => {
+                    descriptor_counts[1] = descriptor_counts[1].saturating_add(count);
+                }
+                VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE => {
+                    descriptor_counts[2] = descriptor_counts[2].saturating_add(count);
+                }
+                _ => {
+                    descriptor_counts[3] = descriptor_counts[3].saturating_add(count);
+                }
+            }
+        }
+        let binding_defs = seen
+            .into_iter()
+            .map(|(b, (ty, st, _))| (b, ty, st))
+            .collect();
+        Ok(CompiledPsoSetLayout {
+            set_layout,
+            pipe_layout,
+            binding_defs,
+            descriptor_counts,
+            uses_update_after_bind,
+        })
+    }
+
+    pub(super) fn allocate_and_write_descriptor_set(
+        &mut self,
+        pool: VkDescriptorPool,
+        set_layout: VkDescriptorSetLayout,
+        binding_defs: &[(u32, u32, u32)],
+        provided: &[D3d12ExecBoundSlot],
+    ) -> Result<VkDescriptorSet, AlError> {
+        if binding_defs.is_empty() {
+            return Ok(VK_NULL_HANDLE);
+        }
+        let alloc_ci = VkDescriptorSetAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            p_next: ptr::null(),
+            descriptor_pool: pool,
+            descriptor_set_count: 1,
+            p_set_layouts: &set_layout,
+        };
+        let mut dset: VkDescriptorSet = VK_NULL_HANDLE;
+        let alloc_res = unsafe {
+            (self.fns.allocate_descriptor_sets)(self.vk_dev.vk_device(), &alloc_ci, &mut dset)
+        };
+        if alloc_res != VK_SUCCESS {
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::d3d12_vk_exec",
+                format!("vkAllocateDescriptorSets failed: {alloc_res}"),
+            ));
+        }
+
+        // Pre-allocate storage so pointers in VkWriteDescriptorSet stay valid until update_descriptor_sets.
+        enum InfoKind {
+            Buf(VkDescriptorBufferInfo),
+            Img(VkDescriptorImageInfo),
+        }
+        let mut infos: Vec<(u32, u32, u32, InfoKind)> = Vec::with_capacity(binding_defs.len());
+
+        for &(binding, vk_ty, _) in binding_defs {
+            let matched = provided.iter().find(|p| p.spirv_binding == binding);
+            if let Some(D3d12ExecResolvedBinding::DescriptorArray(items)) =
+                matched.map(|m| &m.payload)
+            {
+                let entries: &[(u32, D3d12ExecResolvedBinding)] = items.as_slice();
+                if entries.is_empty() {
+                    match vk_ty {
+                        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER => {
+                            let db = self.dummy_buf.as_ref().unwrap();
+                            infos.push((
+                                binding,
+                                0,
+                                vk_ty,
+                                InfoKind::Buf(VkDescriptorBufferInfo {
+                                    buffer: db.buffer,
+                                    offset: 0,
+                                    range: VK_WHOLE_SIZE,
+                                }),
+                            ));
+                        }
+                        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE => {
+                            let dt = self.dummy_tex.as_ref().unwrap();
+                            let view = *dt.views.values().next().unwrap();
+                            infos.push((
+                                binding,
+                                0,
+                                vk_ty,
+                                InfoKind::Img(VkDescriptorImageInfo {
+                                    sampler: 0,
+                                    image_view: view,
+                                    image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                }),
+                            ));
+                        }
+                        _ => {
+                            infos.push((
+                                binding,
+                                0,
+                                VK_DESCRIPTOR_TYPE_SAMPLER,
+                                InfoKind::Img(VkDescriptorImageInfo {
+                                    sampler: self.default_sampler,
+                                    image_view: 0,
+                                    image_layout: 0,
+                                }),
+                            ));
+                        }
+                    }
+                } else {
+                    for (arr_idx, sub) in entries {
+                        let dst_idx = (*arr_idx).min(BINDLESS_DESCRIPTOR_ARRAY_CAPACITY - 1);
+                        match (vk_ty, sub) {
+                            (
+                                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                D3d12ExecResolvedBinding::StorageBuffer {
+                                    resource_id,
+                                    offset,
+                                    size,
+                                },
+                            ) => {
+                                let info = if let Some(b) = self.buffers.get(resource_id) {
+                                    let off = (*offset).min(b.size_bytes.saturating_sub(4));
+                                    let rng = if *size == 0 {
+                                        VK_WHOLE_SIZE
+                                    } else {
+                                        (*size).min(b.size_bytes - off).max(4)
+                                    };
+                                    VkDescriptorBufferInfo {
+                                        buffer: b.buffer,
+                                        offset: off,
+                                        range: rng,
+                                    }
+                                } else {
+                                    let db = self.dummy_buf.as_ref().unwrap();
+                                    VkDescriptorBufferInfo {
+                                        buffer: db.buffer,
+                                        offset: 0,
+                                        range: VK_WHOLE_SIZE,
+                                    }
+                                };
+                                infos.push((binding, dst_idx, vk_ty, InfoKind::Buf(info)));
+                            }
+                            (
+                                VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                                D3d12ExecResolvedBinding::TextureSrv {
+                                    resource_id,
+                                    most_detailed_mip,
+                                    mip_levels,
+                                },
+                            ) => {
+                                let view = if self.images.contains_key(resource_id) {
+                                    self.get_or_create_view_for_id(
+                                        *resource_id,
+                                        *most_detailed_mip,
+                                        *mip_levels,
+                                    )?
+                                } else {
+                                    let dt = self.dummy_tex.as_ref().unwrap();
+                                    *dt.views.values().next().unwrap()
+                                };
+                                infos.push((
+                                    binding,
+                                    dst_idx,
+                                    vk_ty,
+                                    InfoKind::Img(VkDescriptorImageInfo {
+                                        sampler: 0,
+                                        image_view: view,
+                                        image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                    }),
+                                ));
+                            }
+                            (VK_DESCRIPTOR_TYPE_SAMPLER, samp_binding) => {
+                                let samp = self.get_or_create_sampler(samp_binding)?;
+                                infos.push((
+                                    binding,
+                                    dst_idx,
+                                    VK_DESCRIPTOR_TYPE_SAMPLER,
+                                    InfoKind::Img(VkDescriptorImageInfo {
+                                        sampler: samp,
+                                        image_view: 0,
+                                        image_layout: 0,
+                                    }),
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                continue;
+            }
+            match vk_ty {
+                VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER => {
+                    let info = match matched.map(|m| &m.payload) {
+                        Some(D3d12ExecResolvedBinding::UniformBuffer {
+                            resource_id,
+                            offset,
+                            size,
+                        }) => {
+                            if let Some(b) = self.buffers.get(resource_id) {
+                                let off = (*offset).min(b.size_bytes.saturating_sub(16));
+                                let rng = if *size == 0 {
+                                    b.size_bytes - off
+                                } else {
+                                    (*size).min(b.size_bytes - off).max(16)
+                                };
+                                VkDescriptorBufferInfo {
+                                    buffer: b.buffer,
+                                    offset: off,
+                                    range: rng,
+                                }
+                            } else {
+                                let db = self.dummy_buf.as_ref().unwrap();
+                                VkDescriptorBufferInfo {
+                                    buffer: db.buffer,
+                                    offset: 0,
+                                    range: db.size_bytes,
+                                }
+                            }
+                        }
+                        Some(D3d12ExecResolvedBinding::InlineConstants { words }) => {
+                            let buf = self.alloc_inline_ubo(words)?;
+                            VkDescriptorBufferInfo {
+                                buffer: buf,
+                                offset: 0,
+                                range: (words.len() * 4).max(256) as u64,
+                            }
+                        }
+                        _ => {
+                            let db = self.dummy_buf.as_ref().unwrap();
+                            VkDescriptorBufferInfo {
+                                buffer: db.buffer,
+                                offset: 0,
+                                range: db.size_bytes,
+                            }
+                        }
+                    };
+                    infos.push((binding, 0, vk_ty, InfoKind::Buf(info)));
+                }
+                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER => {
+                    let info = match matched.map(|m| &m.payload) {
+                        Some(D3d12ExecResolvedBinding::StorageBuffer {
+                            resource_id,
+                            offset,
+                            size,
+                        }) => {
+                            if let Some(b) = self.buffers.get(resource_id) {
+                                let off = (*offset).min(b.size_bytes.saturating_sub(4));
+                                let rng = if *size == 0 {
+                                    VK_WHOLE_SIZE
+                                } else {
+                                    (*size).min(b.size_bytes - off).max(4)
+                                };
+                                VkDescriptorBufferInfo {
+                                    buffer: b.buffer,
+                                    offset: off,
+                                    range: rng,
+                                }
+                            } else {
+                                let db = self.dummy_buf.as_ref().unwrap();
+                                VkDescriptorBufferInfo {
+                                    buffer: db.buffer,
+                                    offset: 0,
+                                    range: VK_WHOLE_SIZE,
+                                }
+                            }
+                        }
+                        _ => {
+                            let db = self.dummy_buf.as_ref().unwrap();
+                            VkDescriptorBufferInfo {
+                                buffer: db.buffer,
+                                offset: 0,
+                                range: VK_WHOLE_SIZE,
+                            }
+                        }
+                    };
+                    infos.push((binding, 0, vk_ty, InfoKind::Buf(info)));
+                }
+                VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE => {
+                    let view = match matched.map(|m| &m.payload) {
+                        Some(D3d12ExecResolvedBinding::TextureSrv {
+                            resource_id,
+                            most_detailed_mip,
+                            mip_levels,
+                        }) if self.images.contains_key(resource_id) => self
+                            .get_or_create_view_for_id(
+                                *resource_id,
+                                *most_detailed_mip,
+                                *mip_levels,
+                            )?,
+                        _ => {
+                            let dt = self.dummy_tex.as_ref().unwrap();
+                            *dt.views.values().next().unwrap()
+                        }
+                    };
+                    infos.push((
+                        binding,
+                        0,
+                        vk_ty,
+                        InfoKind::Img(VkDescriptorImageInfo {
+                            sampler: 0,
+                            image_view: view,
+                            image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        }),
+                    ));
+                }
+                _ => {
+                    let samp = match matched {
+                        Some(slot) => self.get_or_create_sampler(&slot.payload)?,
+                        None => self.default_sampler,
+                    };
+                    infos.push((
+                        binding,
+                        0,
+                        VK_DESCRIPTOR_TYPE_SAMPLER,
+                        InfoKind::Img(VkDescriptorImageInfo {
+                            sampler: samp,
+                            image_view: 0,
+                            image_layout: 0,
+                        }),
+                    ));
+                }
+            }
+        }
+
+        let mut writes = Vec::with_capacity(infos.len());
+        for (binding, arr_idx, vk_ty, info) in &infos {
+            match info {
+                InfoKind::Buf(bi) => writes.push(VkWriteDescriptorSet {
+                    s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    p_next: ptr::null(),
+                    dst_set: dset,
+                    dst_binding: *binding,
+                    dst_array_element: *arr_idx,
+                    descriptor_count: 1,
+                    descriptor_type: *vk_ty,
+                    p_image_info: ptr::null(),
+                    p_buffer_info: bi,
+                    p_texel_buffer_view: ptr::null(),
+                }),
+                InfoKind::Img(ii) => writes.push(VkWriteDescriptorSet {
+                    s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    p_next: ptr::null(),
+                    dst_set: dset,
+                    dst_binding: *binding,
+                    dst_array_element: *arr_idx,
+                    descriptor_count: 1,
+                    descriptor_type: *vk_ty,
+                    p_image_info: ii,
+                    p_buffer_info: ptr::null(),
+                    p_texel_buffer_view: ptr::null(),
+                }),
+            }
+        }
+        unsafe {
+            (self.fns.update_descriptor_sets)(
+                self.vk_dev.vk_device(),
+                writes.len() as u32,
+                writes.as_ptr(),
+                0,
+                ptr::null(),
+            );
+        }
+        Ok(dset)
+    }
+}

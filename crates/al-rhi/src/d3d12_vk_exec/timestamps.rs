@@ -1,0 +1,680 @@
+//! Real Vulkan `VkQueryPool` (`VK_QUERY_TYPE_TIMESTAMP`) implementation backing
+//! D3D12 `CreateQueryHeap`, `EndQuery`, `ResolveQueryData`, and `GetTimestampFrequency`.
+
+use super::ffi::{
+    VkQueryPool, VkQueryPoolCreateInfo, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+    VK_QUERY_RESULT_64_BIT, VK_QUERY_RESULT_WAIT_BIT, VK_QUERY_TYPE_TIMESTAMP,
+    VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+};
+use super::types::{D3d12ExecCommand, D3d12ExecQueueKind, D3d12ExecResolvedQuery};
+use super::D3d12VkExecutor;
+use crate::vulkan::{
+    VkCommandBuffer, VK_NULL_HANDLE, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_SUCCESS,
+};
+use al_core::{AlError, ErrorKind};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::c_void;
+use std::ptr;
+
+/// D3D12 `D3D12_QUERY_HEAP_TYPE_OCCLUSION`.
+pub const D3D12_QUERY_HEAP_TYPE_OCCLUSION: u32 = 0;
+/// D3D12 `D3D12_QUERY_HEAP_TYPE_TIMESTAMP`.
+pub const D3D12_QUERY_HEAP_TYPE_TIMESTAMP: u32 = 1;
+/// D3D12 `D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP`.
+pub const D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP: u32 = 5;
+
+/// D3D12 `D3D12_QUERY_TYPE_OCCLUSION`.
+pub const D3D12_QUERY_TYPE_OCCLUSION: u32 = 0;
+/// D3D12 `D3D12_QUERY_TYPE_BINARY_OCCLUSION`.
+pub const D3D12_QUERY_TYPE_BINARY_OCCLUSION: u32 = 1;
+/// D3D12 `D3D12_QUERY_TYPE_TIMESTAMP`.
+pub const D3D12_QUERY_TYPE_TIMESTAMP: u32 = 2;
+
+pub(super) struct GpuQueryHeapRes {
+    pub pool: VkQueryPool,
+    pub heap_type: u32,
+    pub count: u32,
+    pub written: Vec<bool>,
+    pub fallback_ns: Vec<u64>,
+}
+
+pub(super) struct PendingQueryResolve {
+    pub query_heap_id: u64,
+    pub query_type: u32,
+    pub start_index: u32,
+    pub num_queries: u32,
+    pub dst_res_id: u64,
+    pub aligned_dst_offset: u64,
+    pub valid_bits: u32,
+}
+
+/// Returns the bitmask covering `valid_bits` of a Vulkan GPU timestamp counter.
+#[must_use]
+pub const fn valid_timestamp_mask(valid_bits: u32) -> u64 {
+    if valid_bits == 0 {
+        0
+    } else if valid_bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << valid_bits) - 1
+    }
+}
+
+/// Computes the D3D12 `ID3D12CommandQueue::GetTimestampFrequency` tick rate (Hz)
+/// matching raw Vulkan ticks (`round(1e9 / timestampPeriod)`), or `1_000_000_000` Hz
+/// when timestamps are unavailable (`valid_bits == 0` or invalid `timestamp_period_ns`).
+#[must_use]
+pub fn timestamp_frequency_hz(timestamp_period_ns: f32, valid_bits: u32) -> u64 {
+    if valid_bits == 0 || !timestamp_period_ns.is_finite() || timestamp_period_ns <= 0.0 {
+        return 1_000_000_000;
+    }
+    let hz = (1_000_000_000.0_f64 / f64::from(timestamp_period_ns)).round();
+    if !hz.is_finite() || hz < 1.0 {
+        1
+    } else {
+        hz as u64
+    }
+}
+
+/// Computes wrap-safe masked tick delta `(t1 - t0) & mask`.
+#[must_use]
+pub const fn timestamp_delta_ticks(t0: u64, t1: u64, valid_bits: u32) -> u64 {
+    t1.wrapping_sub(t0) & valid_timestamp_mask(valid_bits)
+}
+
+/// Converts a pair of raw timestamps `(t0, t1)` into elapsed GPU seconds given `frequency_hz`.
+#[must_use]
+pub fn ticks_to_seconds(t0: u64, t1: u64, frequency_hz: u64, valid_bits: u32) -> f64 {
+    if frequency_hz == 0 || valid_bits == 0 {
+        return 0.0;
+    }
+    (timestamp_delta_ticks(t0, t1, valid_bits) as f64) / (frequency_hz as f64)
+}
+
+/// Converts a pair of raw timestamps `(t0, t1)` into elapsed GPU nanoseconds using `timestamp_period_ns`.
+#[must_use]
+pub fn ticks_to_ns(t0: u64, t1: u64, timestamp_period_ns: f32, valid_bits: u32) -> f64 {
+    if valid_bits == 0 || !timestamp_period_ns.is_finite() || timestamp_period_ns <= 0.0 {
+        return 0.0;
+    }
+    (timestamp_delta_ticks(t0, t1, valid_bits) as f64) * f64::from(timestamp_period_ns)
+}
+
+/// Converts a pair of raw timestamps `(t0, t1)` into elapsed GPU milliseconds.
+#[must_use]
+pub fn ticks_to_ms(t0: u64, t1: u64, frequency_hz: u64, valid_bits: u32) -> f64 {
+    ticks_to_seconds(t0, t1, frequency_hz, valid_bits) * 1000.0
+}
+
+fn is_timestamp_heap_type(heap_type: u32) -> bool {
+    matches!(
+        heap_type,
+        D3D12_QUERY_HEAP_TYPE_TIMESTAMP | D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP
+    )
+}
+
+impl D3d12VkExecutor {
+    /// Returns the number of valid GPU timestamp bits for `queue_kind` (`0` if unsupported).
+    #[must_use]
+    pub fn queue_timestamp_valid_bits(&self, queue_kind: D3d12ExecQueueKind) -> u32 {
+        let info = self.vk_dev.adapter_info();
+        if !info.timestamp_period_ns().is_finite() || info.timestamp_period_ns() <= 0.0 {
+            return 0;
+        }
+        match queue_kind {
+            D3d12ExecQueueKind::Direct => info.graphics_timestamp_valid_bits,
+            D3d12ExecQueueKind::Compute => info.compute_timestamp_valid_bits,
+            D3d12ExecQueueKind::Copy => {
+                if !self.vk_dev.async_transfer_queue().is_null() {
+                    info.transfer_timestamp_valid_bits
+                } else {
+                    info.graphics_timestamp_valid_bits
+                }
+            }
+        }
+    }
+
+    /// Returns the GPU timestamp tick frequency (Hz) matching `ResolveQueryData` on `queue_kind`.
+    #[must_use]
+    pub fn timestamp_frequency(&self, queue_kind: D3d12ExecQueueKind) -> u64 {
+        let info = self.vk_dev.adapter_info();
+        let valid_bits = self.queue_timestamp_valid_bits(queue_kind);
+        timestamp_frequency_hz(info.timestamp_period_ns(), valid_bits)
+    }
+
+    /// Creates a Vulkan timestamp `VkQueryPool` backing `ID3D12Device::CreateQueryHeap`.
+    pub fn create_query_heap(
+        &mut self,
+        heap_id: u64,
+        heap_type: u32,
+        count: u32,
+    ) -> Result<(), AlError> {
+        let eff_count = count.max(1);
+        if let Some(existing) = self.query_heaps.get(&heap_id) {
+            if existing.count >= eff_count {
+                return Ok(());
+            }
+        }
+        self.ensure_query_heap_capacity(heap_id, heap_type, eff_count)
+    }
+
+    /// Destroys a Vulkan `VkQueryPool` backing a released `ID3D12QueryHeap`.
+    pub fn destroy_query_heap(&mut self, heap_id: u64) {
+        let _ = self.wait_all_pending_submissions();
+        if let Some(qh) = self.query_heaps.remove(&heap_id) {
+            if qh.pool != VK_NULL_HANDLE {
+                unsafe {
+                    (self.fns.destroy_query_pool)(self.vk_dev.vk_device(), qh.pool, ptr::null());
+                }
+            }
+        }
+    }
+
+    pub(super) fn ensure_query_heap_capacity(
+        &mut self,
+        heap_id: u64,
+        heap_type: u32,
+        min_count: u32,
+    ) -> Result<(), AlError> {
+        let needed = min_count.max(1);
+        if let Some(existing) = self.query_heaps.get(&heap_id) {
+            if existing.count >= needed {
+                return Ok(());
+            }
+        }
+        let _ = self.wait_all_pending_submissions();
+        if let Some(old) = self.query_heaps.remove(&heap_id) {
+            if old.pool != VK_NULL_HANDLE {
+                unsafe {
+                    (self.fns.destroy_query_pool)(self.vk_dev.vk_device(), old.pool, ptr::null());
+                }
+            }
+        }
+
+        let graphics_bits = self.vk_dev.adapter_info().graphics_timestamp_valid_bits;
+        let ts_period = self.vk_dev.adapter_info().timestamp_period_ns();
+        let can_create_vk_pool = is_timestamp_heap_type(heap_type)
+            && graphics_bits > 0
+            && ts_period.is_finite()
+            && ts_period > 0.0;
+
+        let pool = if can_create_vk_pool {
+            let ci = VkQueryPoolCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                p_next: ptr::null(),
+                flags: 0,
+                query_type: VK_QUERY_TYPE_TIMESTAMP,
+                query_count: needed,
+                pipeline_statistics: 0,
+            };
+            let mut handle: VkQueryPool = VK_NULL_HANDLE;
+            let res = unsafe {
+                (self.fns.create_query_pool)(self.vk_dev.vk_device(), &ci, ptr::null(), &mut handle)
+            };
+            if res != VK_SUCCESS {
+                return Err(AlError::new(
+                    ErrorKind::BackendFailure,
+                    "rhi::d3d12_vk_exec::timestamps",
+                    format!("vkCreateQueryPool failed: {res}"),
+                ));
+            }
+            handle
+        } else {
+            VK_NULL_HANDLE
+        };
+
+        self.query_heaps.insert(
+            heap_id,
+            GpuQueryHeapRes {
+                pool,
+                heap_type,
+                count: needed,
+                written: vec![false; needed as usize],
+                fallback_ns: vec![0; needed as usize],
+            },
+        );
+        Ok(())
+    }
+
+    pub(super) fn reset_batch_queries_before_pass(
+        &mut self,
+        vk_cmd: VkCommandBuffer,
+        commands: &[D3d12ExecCommand],
+        valid_bits: u32,
+    ) -> Result<BTreeSet<(u64, u32)>, AlError> {
+        let mut per_heap_indices: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
+        for cmd in commands {
+            match cmd {
+                D3d12ExecCommand::EndQuery {
+                    query_heap_id,
+                    query_type,
+                    index,
+                } if *query_type == D3D12_QUERY_TYPE_TIMESTAMP => {
+                    per_heap_indices
+                        .entry(*query_heap_id)
+                        .or_default()
+                        .push(*index);
+                }
+                D3d12ExecCommand::ResolveQueryData {
+                    query_heap_id,
+                    query_type,
+                    start_index,
+                    num_queries,
+                    ..
+                } if *query_type == D3D12_QUERY_TYPE_TIMESTAMP && *num_queries > 0 => {
+                    let end = start_index.saturating_add(*num_queries);
+                    if !self.query_heaps.contains_key(query_heap_id) {
+                        self.ensure_query_heap_capacity(
+                            *query_heap_id,
+                            D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                            end,
+                        )?;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut reset_slots = BTreeSet::new();
+        for (heap_id, mut indices) in per_heap_indices {
+            indices.sort_unstable();
+            indices.dedup();
+            let max_plus_one = indices.last().copied().unwrap_or(0).saturating_add(1);
+            let heap_type = self
+                .query_heaps
+                .get(&heap_id)
+                .map_or(D3D12_QUERY_HEAP_TYPE_TIMESTAMP, |h| h.heap_type);
+            self.ensure_query_heap_capacity(heap_id, heap_type, max_plus_one)?;
+            let pool = self
+                .query_heaps
+                .get(&heap_id)
+                .map_or(VK_NULL_HANDLE, |h| h.pool);
+            if valid_bits > 0 && pool != VK_NULL_HANDLE && !indices.is_empty() {
+                // Coalesce contiguous indices into minimal vkCmdResetQueryPool calls outside any render pass.
+                let mut run_start = indices[0];
+                let mut run_len = 1u32;
+                for &idx in &indices[1..] {
+                    if idx == run_start.saturating_add(run_len) {
+                        run_len += 1;
+                    } else {
+                        unsafe {
+                            (self.fns.cmd_reset_query_pool)(vk_cmd, pool, run_start, run_len);
+                        }
+                        run_start = idx;
+                        run_len = 1;
+                    }
+                }
+                unsafe {
+                    (self.fns.cmd_reset_query_pool)(vk_cmd, pool, run_start, run_len);
+                }
+                for idx in indices {
+                    reset_slots.insert((heap_id, idx));
+                }
+            }
+        }
+        Ok(reset_slots)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_end_query(
+        &mut self,
+        vk_cmd: VkCommandBuffer,
+        in_render_pass: &mut bool,
+        wrote_gpu_work: bool,
+        pre_reset_unused: &mut BTreeSet<(u64, u32)>,
+        query_heap_id: u64,
+        query_type: u32,
+        index: u32,
+        valid_bits: u32,
+    ) {
+        if query_type != D3D12_QUERY_TYPE_TIMESTAMP {
+            return;
+        }
+        let fallback_ns = self.start_instant.elapsed().as_nanos().max(1) as u64;
+        let Some(qh) = self.query_heaps.get_mut(&query_heap_id) else {
+            return;
+        };
+        let slot = index as usize;
+        if slot >= qh.count as usize {
+            return;
+        }
+        if valid_bits == 0 || qh.pool == VK_NULL_HANDLE {
+            qh.fallback_ns[slot] = fallback_ns;
+            qh.written[slot] = true;
+            return;
+        }
+        if *in_render_pass {
+            unsafe { (self.vk_dev.device_fns().cmd_end_rendering)(vk_cmd) };
+            *in_render_pass = false;
+        }
+        // If the same query index is reused multiple times within one batch, reset it outside
+        // any render pass before writing the next timestamp.
+        if !pre_reset_unused.remove(&(query_heap_id, index)) {
+            unsafe {
+                (self.fns.cmd_reset_query_pool)(vk_cmd, qh.pool, index, 1);
+            }
+        }
+        let stage = if wrote_gpu_work {
+            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT
+        } else {
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+        };
+        unsafe {
+            (self.fns.cmd_write_timestamp)(vk_cmd, stage, qh.pool, index);
+        }
+        qh.written[slot] = true;
+    }
+
+    pub(super) fn resolve_pending_queries(
+        &self,
+        pending: &[PendingQueryResolve],
+    ) -> Result<Vec<D3d12ExecResolvedQuery>, AlError> {
+        let mut out = Vec::with_capacity(pending.len());
+        let dev = self.vk_dev.vk_device();
+        for req in pending {
+            let count = req.num_queries as usize;
+            let mut timestamps = vec![0u64; count];
+            if req.query_type == D3D12_QUERY_TYPE_TIMESTAMP && count > 0 {
+                if let Some(qh) = self.query_heaps.get(&req.query_heap_id) {
+                    let mask = valid_timestamp_mask(req.valid_bits);
+                    if req.valid_bits > 0 && qh.pool != VK_NULL_HANDLE {
+                        // Read only contiguous sub-ranges that have actually been written with
+                        // vkCmdWriteTimestamp so VK_QUERY_RESULT_WAIT_BIT can never hang on an
+                        // unwritten query slot.
+                        let mut offset = 0usize;
+                        while offset < count {
+                            let q_idx = (req.start_index as usize).saturating_add(offset);
+                            let written = qh.written.get(q_idx).copied().unwrap_or(false);
+                            if !written {
+                                offset += 1;
+                                continue;
+                            }
+                            let run_start_off = offset;
+                            while offset < count {
+                                let qi = (req.start_index as usize).saturating_add(offset);
+                                if qh.written.get(qi).copied().unwrap_or(false) {
+                                    offset += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            let run_len = offset - run_start_off;
+                            let first_query = req.start_index + run_start_off as u32;
+                            let dst_slice = &mut timestamps[run_start_off..offset];
+                            let res = unsafe {
+                                (self.fns.get_query_pool_results)(
+                                    dev,
+                                    qh.pool,
+                                    first_query,
+                                    run_len as u32,
+                                    std::mem::size_of_val(dst_slice),
+                                    dst_slice.as_mut_ptr().cast::<c_void>(),
+                                    std::mem::size_of::<u64>() as u64,
+                                    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT,
+                                )
+                            };
+                            if res == VK_SUCCESS {
+                                for ts in dst_slice.iter_mut() {
+                                    *ts &= mask;
+                                }
+                            }
+                        }
+                    } else {
+                        for (i, ts) in timestamps.iter_mut().enumerate() {
+                            let qi = (req.start_index as usize).saturating_add(i);
+                            *ts = qh.fallback_ns.get(qi).copied().unwrap_or(0);
+                        }
+                    }
+                }
+            }
+
+            let mut bytes = Vec::with_capacity(timestamps.len() * 8);
+            for &ts in &timestamps {
+                bytes.extend_from_slice(&ts.to_le_bytes());
+            }
+            if !bytes.is_empty() {
+                self.write_bytes_to_buffer(req.dst_res_id, req.aligned_dst_offset, &bytes)?;
+            }
+            out.push(D3d12ExecResolvedQuery {
+                dst_res_id: req.dst_res_id,
+                aligned_dst_offset: req.aligned_dst_offset,
+                timestamps,
+            });
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::d3d12_vk_exec::types::{
+        D3d12ExecBoundSlot, D3d12ExecComputePsoSpec, D3d12ExecResolvedBinding,
+        D3d12ExecResourceKind, D3d12ExecResourceSpec, D3d12ExecShaderBindingSpec,
+    };
+    use crate::vulkan::VulkanDevice;
+    use al_shader::{build_m8_dxil_compute_dxbc, compile_dxbc_to_spirv, WaveTarget};
+
+    #[test]
+    fn timestamp_math_and_frequency_conversion_are_exact() {
+        // NVIDIA-style 1.0 ns period -> 1 GHz frequency
+        assert_eq!(timestamp_frequency_hz(1.0, 64), 1_000_000_000);
+        let sec = ticks_to_seconds(1_000_000, 3_500_000, 1_000_000_000, 64);
+        assert!((sec - 0.0025).abs() < 1e-12);
+        assert!((ticks_to_ms(1_000_000, 3_500_000, 1_000_000_000, 64) - 2.5).abs() < 1e-9);
+
+        // AMD-style 10.0 ns period -> 100 MHz frequency
+        let freq_amd = timestamp_frequency_hz(10.0, 64);
+        assert_eq!(freq_amd, 100_000_000);
+        let sec_amd = ticks_to_seconds(50_000, 200_000, freq_amd, 64);
+        assert!((sec_amd - 0.0015).abs() < 1e-12);
+        assert!((ticks_to_ns(50_000, 200_000, 10.0, 64) - 1_500_000.0).abs() < 1e-6);
+
+        // Intel-style 83.333336 ns period -> 12 MHz frequency & 36-bit wraparound mask
+        let freq_intel = timestamp_frequency_hz(83.333_336, 36);
+        assert_eq!(freq_intel, 12_000_000);
+        let mask36 = valid_timestamp_mask(36);
+        assert_eq!(mask36, (1u64 << 36) - 1);
+        let t0 = mask36 - 99;
+        let t1 = 200;
+        assert_eq!(timestamp_delta_ticks(t0, t1, 36), 300);
+        assert!((ticks_to_seconds(t0, t1, freq_intel, 36) - 0.000_025).abs() < 1e-12);
+
+        // Unsupported / headless fallback (`valid_bits == 0` or NaN/zero period) must never panic or divide by zero
+        assert_eq!(timestamp_frequency_hz(1.0, 0), 1_000_000_000);
+        assert_eq!(timestamp_frequency_hz(0.0, 64), 1_000_000_000);
+        assert_eq!(timestamp_frequency_hz(f32::NAN, 64), 1_000_000_000);
+        assert_eq!(ticks_to_seconds(10, 20, 0, 64), 0.0);
+        assert_eq!(ticks_to_seconds(10, 20, 1_000_000_000, 0), 0.0);
+        assert_eq!(ticks_to_ns(10, 20, 0.0, 64), 0.0);
+    }
+
+    #[test]
+    fn live_vulkan_gpu_timestamps_measure_real_non_synthetic_gpu_work() {
+        let _gpu_guard = crate::gpu_test_lock();
+        let Ok(vk_dev) = VulkanDevice::new_best_hardware_wsi(None) else {
+            return;
+        };
+        let mut exec = D3d12VkExecutor::new(vk_dev).expect("executor");
+        let freq = exec.timestamp_frequency(D3d12ExecQueueKind::Direct);
+        let valid_bits = exec.queue_timestamp_valid_bits(D3d12ExecQueueKind::Direct);
+        assert!(freq > 0);
+        if valid_bits == 0 {
+            // Headless device without hardware timestamps must still execute cleanly without panicking.
+            return;
+        }
+
+        let (cs, _) = compile_dxbc_to_spirv(
+            &build_m8_dxil_compute_dxbc(),
+            "ts_live_cs",
+            WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("compile compute");
+        let cmp_bindings: Vec<D3d12ExecShaderBindingSpec> = cs
+            .bindings
+            .iter()
+            .map(|b| D3d12ExecShaderBindingSpec {
+                kind: super::super::types::binding_kind_to_exec_code(b.kind),
+                register: b.register,
+                spirv_binding: b.spirv_binding,
+            })
+            .collect();
+
+        let mut cmp_cbv = Vec::new();
+        for f in [2.0f32, 0.0, 0.0, 0.0] {
+            cmp_cbv.extend_from_slice(&f.to_le_bytes());
+        }
+        let elem_count = 16_384usize;
+        let buf_bytes = (elem_count * 4) as u64;
+        let mut cmp_in = Vec::with_capacity(elem_count * 4);
+        for i in 0..elem_count {
+            cmp_in.extend_from_slice(&(i as f32).to_le_bytes());
+        }
+
+        let resources = vec![
+            D3d12ExecResourceSpec {
+                id: 10,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: buf_bytes,
+                    is_upload: true,
+                    is_readback: false,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 11,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: buf_bytes,
+                    is_upload: false,
+                    is_readback: false,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 13,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256,
+                    is_upload: true,
+                    is_readback: false,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 99,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256,
+                    is_upload: false,
+                    is_readback: true,
+                },
+                placed_heap: None,
+            },
+        ];
+        let cmp_pso = D3d12ExecComputePsoSpec {
+            id: 500,
+            cs_spirv: cs.spirv.words,
+            bindings: cmp_bindings,
+        };
+
+        exec.create_query_heap(77, D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 4)
+            .expect("create query heap");
+
+        let dispatch_slot_bindings = vec![
+            D3d12ExecBoundSlot {
+                spirv_binding: 0,
+                kind: 0,
+                stages: super::super::ffi::VK_SHADER_STAGE_COMPUTE_BIT,
+                payload: D3d12ExecResolvedBinding::UniformBuffer {
+                    resource_id: 13,
+                    offset: 0,
+                    size: 256,
+                },
+            },
+            D3d12ExecBoundSlot {
+                spirv_binding: 16,
+                kind: 2,
+                stages: super::super::ffi::VK_SHADER_STAGE_COMPUTE_BIT,
+                payload: D3d12ExecResolvedBinding::StorageBuffer {
+                    resource_id: 10,
+                    offset: 0,
+                    size: buf_bytes,
+                },
+            },
+            D3d12ExecBoundSlot {
+                spirv_binding: 64,
+                kind: 4,
+                stages: super::super::ffi::VK_SHADER_STAGE_COMPUTE_BIT,
+                payload: D3d12ExecResolvedBinding::StorageBuffer {
+                    resource_id: 11,
+                    offset: 0,
+                    size: buf_bytes,
+                },
+            },
+        ];
+
+        // Submit substantial GPU compute work bracketed by real timestamp queries!
+        let mut cmds = Vec::new();
+        cmds.push(D3d12ExecCommand::EndQuery {
+            query_heap_id: 77,
+            query_type: D3D12_QUERY_TYPE_TIMESTAMP,
+            index: 0,
+        });
+        for _ in 0..32 {
+            cmds.push(D3d12ExecCommand::Dispatch {
+                pso_id: 500,
+                bindings: dispatch_slot_bindings.clone(),
+                x: (elem_count as u32) / 8,
+                y: 1,
+                z: 1,
+            });
+        }
+        cmds.push(D3d12ExecCommand::EndQuery {
+            query_heap_id: 77,
+            query_type: D3D12_QUERY_TYPE_TIMESTAMP,
+            index: 1,
+        });
+        cmds.push(D3d12ExecCommand::ResolveQueryData {
+            query_heap_id: 77,
+            query_type: D3D12_QUERY_TYPE_TIMESTAMP,
+            start_index: 0,
+            num_queries: 2,
+            dst_res_id: 99,
+            aligned_dst_offset: 0,
+        });
+
+        let out = exec
+            .execute_batch(
+                &resources,
+                &[(10, &cmp_in), (13, &cmp_cbv)],
+                &[(99, 16)],
+                &[],
+                &[cmp_pso],
+                &cmds,
+                None,
+            )
+            .expect("live timestamp batch");
+        assert_eq!(out.resolved_queries.len(), 1);
+        let stamps = &out.resolved_queries[0].timestamps;
+        assert_eq!(stamps.len(), 2);
+        assert!(stamps[1] > stamps[0], "expected t1 > t0, got {stamps:?}");
+
+        // Also confirm the D3D12 destination readback buffer contains the exact same little-endian u64s!
+        let rb = &out.readback_buffers[0].1;
+        let rb_t0 = u64::from_le_bytes(rb[0..8].try_into().unwrap());
+        let rb_t1 = u64::from_le_bytes(rb[8..16].try_into().unwrap());
+        assert_eq!((rb_t0, rb_t1), (stamps[0], stamps[1]));
+
+        let gpu_ms = ticks_to_ms(rb_t0, rb_t1, freq, valid_bits);
+        assert!(
+            gpu_ms > 0.001,
+            "expected realistic non-zero GPU timing > 0.001 ms, got {gpu_ms:.6} ms"
+        );
+        assert!(
+            (gpu_ms - 0.12).abs() > 1e-6 && (gpu_ms - 0.125).abs() > 1e-6,
+            "GPU timing must not be stuck at synthetic 0.12/0.125 ms, got {gpu_ms:.6} ms"
+        );
+        exec.destroy_query_heap(77);
+    }
+}

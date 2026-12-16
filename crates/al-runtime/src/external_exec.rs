@@ -26,7 +26,7 @@ use al_loader::{
     canonical_module_name, is_api_set_name, parse_base_relocations, parse_static_tls,
     scan_pdata_amd_isa, ImportSymbol, Pe64Image,
 };
-use al_rhi::LiveSwapchainMetrics;
+use al_rhi::{ExecCacheStats, LiveSwapchainMetrics};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
@@ -366,6 +366,9 @@ pub struct ExternalExecReport {
     pub captured_png_dimensions: Option<(u32, u32)>,
     pub captured_non_black_pixels: usize,
     pub captured_png_sha256: Option<String>,
+    pub dxbc_cache_hits: u64,
+    pub dxbc_cache_misses: u64,
+    pub exec_cache_stats: Option<ExecCacheStats>,
     pub rows_lost: u64,
     pub wall_time_us: u64,
     pub snapshot: TelemetrySnapshot,
@@ -473,6 +476,56 @@ impl ExternalExecReport {
             let _ = writeln!(out, "      \"{}\": {}{comma}", escape_json(dll), count);
         }
         out.push_str("    },\n");
+        let _ = writeln!(out, "    \"dxbc_cache_hits\": {},", self.dxbc_cache_hits);
+        let _ = writeln!(
+            out,
+            "    \"dxbc_cache_misses\": {},",
+            self.dxbc_cache_misses
+        );
+        if let Some(ref cache) = self.exec_cache_stats {
+            out.push_str("    \"exec_cache\": {\n");
+            let _ = writeln!(
+                out,
+                "      \"pipeline_cache_loaded_from_disk\": {},",
+                cache.pipeline_cache_loaded_from_disk
+            );
+            let _ = writeln!(
+                out,
+                "      \"pipeline_cache_disk_misses\": {},",
+                cache.pipeline_cache_disk_misses
+            );
+            let _ = writeln!(
+                out,
+                "      \"pipeline_cache_loaded_bytes\": {},",
+                cache.pipeline_cache_loaded_bytes
+            );
+            let _ = writeln!(
+                out,
+                "      \"pipeline_cache_flushed_bytes\": {},",
+                cache.pipeline_cache_flushed_bytes
+            );
+            let _ = writeln!(
+                out,
+                "      \"pipelines_compiled\": {},",
+                cache.pipelines_compiled
+            );
+            let _ = writeln!(
+                out,
+                "      \"spirv_cache_hits\": {},",
+                cache.spirv_cache_hits
+            );
+            let _ = writeln!(
+                out,
+                "      \"spirv_cache_misses\": {},",
+                cache.spirv_cache_misses
+            );
+            let _ = writeln!(
+                out,
+                "      \"corrupt_evictions\": {}",
+                cache.corrupt_evictions
+            );
+            out.push_str("    },\n");
+        }
         let _ = writeln!(out, "    \"rows_lost\": {},", self.rows_lost);
         let _ = writeln!(out, "    \"wall_time_us\": {}", self.wall_time_us);
         out.push_str("  },\n");
@@ -1389,14 +1442,14 @@ mod win64_exec {
         Win32XInputPoller,
     };
     use al_loader::{apply_base_relocations, rewrite_amd_isa_in_mapped_image, TlsSlotManager};
-    use al_rhi::{D3D12Device, GraphicsDevice, VulkanDevice};
+    use al_rhi::{resolve_cache_root, D3D12Device, GraphicsDevice, VulkanDevice};
     use al_shader::LocalShaderCache;
     use std::ffi::c_void;
     use std::pin::Pin;
     use std::ptr;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+    use std::time::Instant;
 
     const PAGE_EXECUTE: u32 = 0x10;
     const PAGE_EXECUTE_READ: u32 = 0x20;
@@ -4017,9 +4070,6 @@ mod win64_exec {
             .collect();
         let vk_budget_bytes = budget.budget_bytes;
 
-        let uniq = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
         let next_handle = Arc::new(AtomicU64::new(0x5000_0000));
         let threading = Arc::new(ThreadingRuntime::new(Arc::clone(&next_handle)));
         let vfs = Arc::new(VfsRouter::new(Arc::new(AtomicU64::new(0x6000_0000))));
@@ -4028,7 +4078,7 @@ mod win64_exec {
                 let _ = vfs.mount_root("T:\\", exe_dir);
             }
         }
-        let cache_dir = std::env::temp_dir().join(format!("al_ext_exec_alsc_{uniq}"));
+        let cache_dir = resolve_cache_root().join("alsc");
         let shader_cache = Arc::new(LocalShaderCache::new(&cache_dir)?);
         let d3d12_com = D3D12ComBridge::new(
             caps,
@@ -4532,7 +4582,7 @@ mod win64_exec {
                 match capture_present_png(&env.d3d12_com, png_path) {
                     Ok(v) => v,
                     Err(err) => {
-                        let _ = fs::remove_dir_all(&cache_dir);
+                        let _ = env.d3d12_com.flush_pipeline_cache();
                         env.cleanup_host_registrations();
                         drop(env);
                         drop(seh_table);
@@ -4553,7 +4603,9 @@ mod win64_exec {
         let tls_callbacks_executed = env.tls_callback_vas.len();
         let seh_unwind_entries = seh_table.unwind_entry_count();
 
-        let _ = fs::remove_dir_all(&cache_dir);
+        let _ = env.d3d12_com.flush_pipeline_cache();
+        let d3d12_stats = env.d3d12_com.stats();
+        let exec_cache_stats = env.d3d12_com.cache_stats();
         env.cleanup_host_registrations();
         drop(env);
         drop(seh_table);
@@ -4598,6 +4650,9 @@ mod win64_exec {
             captured_png_dimensions,
             captured_non_black_pixels,
             captured_png_sha256,
+            dxbc_cache_hits: d3d12_stats.dxbc_cache_hits,
+            dxbc_cache_misses: d3d12_stats.dxbc_cache_misses,
+            exec_cache_stats,
             rows_lost,
             wall_time_us: wall_start.elapsed().as_micros() as u64,
             snapshot: snap,

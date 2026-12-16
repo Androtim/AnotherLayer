@@ -1,0 +1,511 @@
+//! Low-level Vulkan FFI definitions, device function table, and D3D12/DXGI format conversions
+//! used internally by [`super::D3d12VkExecutor`].
+
+use crate::vulkan::{
+    device_proc, VkBuffer, VkCommandBuffer, VkDevice, VkDeviceSize, VkFlags, VkImage,
+    VkImageSubresourceLayers, VkImageSubresourceRange, VkImageView, VkPipeline, VkPipelineLayout,
+    VkPipelineShaderStageCreateInfo, VkResult, VulkanDevice, VK_FORMAT_D32_SFLOAT,
+    VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32G32_SFLOAT,
+    VK_FORMAT_R8G8B8A8_UNORM, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+};
+use al_core::AlError;
+use std::ffi::c_void;
+
+pub(super) type VkDescriptorSetLayout = u64;
+pub(super) type VkDescriptorPool = u64;
+pub(super) type VkDescriptorSet = u64;
+pub(super) type VkSampler = u64;
+pub(super) type VkPipelineCache = u64;
+pub(super) type VkQueryPool = u64;
+
+pub(super) const VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO: u32 = 11;
+pub(super) const VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO: u32 = 17;
+pub(super) const VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO: u32 = 29;
+pub(super) const VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO: u32 = 31;
+pub(super) const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO: u32 = 32;
+pub(super) const VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO: u32 = 33;
+pub(super) const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO: u32 = 34;
+pub(super) const VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET: u32 = 35;
+pub(super) const VK_STRUCTURE_TYPE_MEMORY_BARRIER: u32 = 46;
+pub(super) const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO: u32 =
+    1_000_161_000;
+
+pub(super) const VK_INCOMPLETE: i32 = 5;
+
+pub(super) const VK_QUERY_TYPE_TIMESTAMP: u32 = 2;
+pub(super) const VK_QUERY_RESULT_64_BIT: u32 = 0x0000_0001;
+pub(super) const VK_QUERY_RESULT_WAIT_BIT: u32 = 0x0000_0002;
+
+pub(super) const VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT: VkFlags = 0x0000_0002;
+pub(super) const VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT: VkFlags = 0x0000_0002;
+pub(super) const VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT: VkFlags = 0x0000_0001;
+pub(super) const VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT: VkFlags = 0x0000_0008;
+pub(super) const BINDLESS_DESCRIPTOR_ARRAY_CAPACITY: u32 = 128;
+
+pub(super) const VK_DESCRIPTOR_TYPE_SAMPLER: u32 = 0;
+pub(super) const VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: u32 = 2;
+pub(super) const VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: u32 = 6;
+pub(super) const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: u32 = 7;
+
+pub(super) const VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: u32 = 5;
+pub(super) const VK_ATTACHMENT_LOAD_OP_LOAD: u32 = 0;
+pub(super) const VK_PIPELINE_BIND_POINT_COMPUTE: u32 = 1;
+pub(super) const VK_SHADER_STAGE_COMPUTE_BIT: VkFlags = 0x0000_0020;
+pub(super) const VK_SHADER_STAGE_ALL_GRAPHICS: VkFlags = 0x0000_001F;
+pub(super) const VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT: VkFlags = 0x0000_2000;
+pub(super) const VK_PIPELINE_STAGE_ALL_COMMANDS_BIT: VkFlags = 0x0001_0000;
+pub(super) const VK_ACCESS_MEMORY_READ_BIT: VkFlags = 0x0000_8000;
+pub(super) const VK_ACCESS_MEMORY_WRITE_BIT: VkFlags = 0x0001_0000;
+pub(super) const VK_ACCESS_UNIFORM_READ_BIT: VkFlags = 0x0000_0008;
+pub(super) const VK_ACCESS_SHADER_READ_BIT: VkFlags = 0x0000_0020;
+pub(super) const VK_ACCESS_SHADER_WRITE_BIT: VkFlags = 0x0000_0040;
+pub(super) const VK_ACCESS_COLOR_ATTACHMENT_READ_BIT: VkFlags = 0x0000_0080;
+pub(super) const VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT: VkFlags = 0x0000_0010;
+pub(super) const VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT: VkFlags = 0x0000_0100;
+
+pub(super) const VK_FORMAT_R32_UINT: u32 = 98;
+pub(super) const VK_FORMAT_R32_SFLOAT: u32 = 100;
+pub(super) const VK_FORMAT_R32G32B32_SFLOAT: u32 = 106;
+pub(super) const VK_FORMAT_R8G8B8A8_SRGB: u32 = 43;
+pub(super) const VK_FORMAT_B8G8R8A8_UNORM: u32 = 44;
+
+pub(super) const VK_INDEX_TYPE_UINT16: u32 = 0;
+pub(super) const VK_INDEX_TYPE_UINT32: u32 = 1;
+
+pub(super) const VK_POLYGON_MODE_FILL: u32 = 0;
+pub(super) const VK_POLYGON_MODE_LINE: u32 = 1;
+pub(super) const VK_CULL_MODE_NONE: VkFlags = 0;
+pub(super) const VK_CULL_MODE_FRONT_BIT: VkFlags = 1;
+pub(super) const VK_CULL_MODE_BACK_BIT: VkFlags = 2;
+pub(super) const VK_FRONT_FACE_COUNTER_CLOCKWISE: u32 = 0;
+pub(super) const VK_FRONT_FACE_CLOCKWISE: u32 = 1;
+
+pub(super) const VK_PRIMITIVE_TOPOLOGY_LINE_LIST: u32 = 1;
+pub(super) const VK_PRIMITIVE_TOPOLOGY_LINE_STRIP: u32 = 2;
+pub(super) const VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP: u32 = 4;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct VkDescriptorSetLayoutBinding {
+    pub binding: u32,
+    pub descriptor_type: u32,
+    pub descriptor_count: u32,
+    pub stage_flags: VkFlags,
+    pub p_immutable_samplers: *const u64,
+}
+
+#[repr(C)]
+pub(super) struct VkDescriptorSetLayoutCreateInfo {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub flags: VkFlags,
+    pub binding_count: u32,
+    pub p_bindings: *const VkDescriptorSetLayoutBinding,
+}
+
+#[repr(C)]
+pub(super) struct VkDescriptorSetLayoutBindingFlagsCreateInfo {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub binding_count: u32,
+    pub p_binding_flags: *const VkFlags,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct VkDescriptorPoolSize {
+    pub ty: u32,
+    pub descriptor_count: u32,
+}
+
+#[repr(C)]
+pub(super) struct VkDescriptorPoolCreateInfo {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub flags: VkFlags,
+    pub max_sets: u32,
+    pub pool_size_count: u32,
+    pub p_pool_sizes: *const VkDescriptorPoolSize,
+}
+
+#[repr(C)]
+pub(super) struct VkDescriptorSetAllocateInfo {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub descriptor_pool: VkDescriptorPool,
+    pub descriptor_set_count: u32,
+    pub p_set_layouts: *const VkDescriptorSetLayout,
+}
+
+#[repr(C)]
+pub(super) struct VkDescriptorImageInfo {
+    pub sampler: VkSampler,
+    pub image_view: VkImageView,
+    pub image_layout: u32,
+}
+
+#[repr(C)]
+pub(super) struct VkDescriptorBufferInfo {
+    pub buffer: VkBuffer,
+    pub offset: VkDeviceSize,
+    pub range: VkDeviceSize,
+}
+
+#[repr(C)]
+pub(super) struct VkWriteDescriptorSet {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub dst_set: VkDescriptorSet,
+    pub dst_binding: u32,
+    pub dst_array_element: u32,
+    pub descriptor_count: u32,
+    pub descriptor_type: u32,
+    pub p_image_info: *const VkDescriptorImageInfo,
+    pub p_buffer_info: *const VkDescriptorBufferInfo,
+    pub p_texel_buffer_view: *const u64,
+}
+
+#[repr(C)]
+pub(super) struct VkSamplerCreateInfo {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub flags: VkFlags,
+    pub mag_filter: u32,
+    pub min_filter: u32,
+    pub mipmap_mode: u32,
+    pub address_mode_u: u32,
+    pub address_mode_v: u32,
+    pub address_mode_w: u32,
+    pub mip_lod_bias: f32,
+    pub anisotropy_enable: u32,
+    pub max_anisotropy: f32,
+    pub compare_enable: u32,
+    pub compare_op: u32,
+    pub min_lod: f32,
+    pub max_lod: f32,
+    pub border_color: u32,
+    pub unnormalized_coordinates: u32,
+}
+
+#[repr(C)]
+pub(super) struct VkComputePipelineCreateInfo {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub flags: VkFlags,
+    pub stage: VkPipelineShaderStageCreateInfo,
+    pub layout: VkPipelineLayout,
+    pub base_pipeline_handle: VkPipeline,
+    pub base_pipeline_index: i32,
+}
+
+#[repr(C)]
+pub(super) struct VkPipelineCacheCreateInfo {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub flags: VkFlags,
+    pub initial_data_size: usize,
+    pub p_initial_data: *const c_void,
+}
+
+#[repr(C)]
+pub(super) struct VkQueryPoolCreateInfo {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub flags: VkFlags,
+    pub query_type: u32,
+    pub query_count: u32,
+    pub pipeline_statistics: VkFlags,
+}
+
+#[repr(C)]
+pub(super) struct VkImageCopy {
+    pub src_subresource: VkImageSubresourceLayers,
+    pub src_offset: [i32; 3],
+    pub dst_subresource: VkImageSubresourceLayers,
+    pub dst_offset: [i32; 3],
+    pub extent: [u32; 3],
+}
+
+#[repr(C)]
+pub(super) struct VkClearDepthStencilValue {
+    pub depth: f32,
+    pub stencil: u32,
+}
+
+#[repr(C)]
+pub(super) struct VkMemoryBarrierRaw {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub src_access: VkFlags,
+    pub dst_access: VkFlags,
+}
+
+pub(super) type FnCreateSampler = unsafe extern "system" fn(
+    VkDevice,
+    *const VkSamplerCreateInfo,
+    *const c_void,
+    *mut VkSampler,
+) -> VkResult;
+pub(super) type FnDestroySampler = unsafe extern "system" fn(VkDevice, VkSampler, *const c_void);
+pub(super) type FnCreateDescriptorSetLayout = unsafe extern "system" fn(
+    VkDevice,
+    *const VkDescriptorSetLayoutCreateInfo,
+    *const c_void,
+    *mut VkDescriptorSetLayout,
+) -> VkResult;
+pub(super) type FnDestroyDescriptorSetLayout =
+    unsafe extern "system" fn(VkDevice, VkDescriptorSetLayout, *const c_void);
+pub(super) type FnCreateDescriptorPool = unsafe extern "system" fn(
+    VkDevice,
+    *const VkDescriptorPoolCreateInfo,
+    *const c_void,
+    *mut VkDescriptorPool,
+) -> VkResult;
+pub(super) type FnDestroyDescriptorPool =
+    unsafe extern "system" fn(VkDevice, VkDescriptorPool, *const c_void);
+pub(super) type FnAllocateDescriptorSets = unsafe extern "system" fn(
+    VkDevice,
+    *const VkDescriptorSetAllocateInfo,
+    *mut VkDescriptorSet,
+) -> VkResult;
+pub(super) type FnUpdateDescriptorSets =
+    unsafe extern "system" fn(VkDevice, u32, *const VkWriteDescriptorSet, u32, *const c_void);
+pub(super) type FnCmdBindDescriptorSets = unsafe extern "system" fn(
+    VkCommandBuffer,
+    u32,
+    VkPipelineLayout,
+    u32,
+    u32,
+    *const VkDescriptorSet,
+    u32,
+    *const u32,
+);
+pub(super) type FnCreateComputePipelines = unsafe extern "system" fn(
+    VkDevice,
+    VkPipelineCache,
+    u32,
+    *const VkComputePipelineCreateInfo,
+    *const c_void,
+    *mut VkPipeline,
+) -> VkResult;
+pub(super) type FnCreatePipelineCache = unsafe extern "system" fn(
+    VkDevice,
+    *const VkPipelineCacheCreateInfo,
+    *const c_void,
+    *mut VkPipelineCache,
+) -> VkResult;
+pub(super) type FnDestroyPipelineCache =
+    unsafe extern "system" fn(VkDevice, VkPipelineCache, *const c_void);
+pub(super) type FnGetPipelineCacheData =
+    unsafe extern "system" fn(VkDevice, VkPipelineCache, *mut usize, *mut c_void) -> VkResult;
+pub(super) type FnCreateQueryPool = unsafe extern "system" fn(
+    VkDevice,
+    *const VkQueryPoolCreateInfo,
+    *const c_void,
+    *mut VkQueryPool,
+) -> VkResult;
+pub(super) type FnDestroyQueryPool =
+    unsafe extern "system" fn(VkDevice, VkQueryPool, *const c_void);
+pub(super) type FnCmdResetQueryPool =
+    unsafe extern "system" fn(VkCommandBuffer, VkQueryPool, u32, u32);
+pub(super) type FnCmdWriteTimestamp =
+    unsafe extern "system" fn(VkCommandBuffer, VkFlags, VkQueryPool, u32);
+pub(super) type FnGetQueryPoolResults = unsafe extern "system" fn(
+    VkDevice,
+    VkQueryPool,
+    u32,
+    u32,
+    usize,
+    *mut c_void,
+    VkDeviceSize,
+    VkFlags,
+) -> VkResult;
+pub(super) type FnCmdDispatch = unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32);
+pub(super) type FnCmdCopyImage =
+    unsafe extern "system" fn(VkCommandBuffer, VkImage, u32, VkImage, u32, u32, *const VkImageCopy);
+pub(super) type FnCmdClearDepthStencilImage = unsafe extern "system" fn(
+    VkCommandBuffer,
+    VkImage,
+    u32,
+    *const VkClearDepthStencilValue,
+    u32,
+    *const VkImageSubresourceRange,
+);
+pub(super) type FnCmdDrawIndexedIndirect =
+    unsafe extern "system" fn(VkCommandBuffer, VkBuffer, VkDeviceSize, u32, u32);
+pub(super) type FnCmdDrawIndirectCount = unsafe extern "system" fn(
+    VkCommandBuffer,
+    VkBuffer,
+    VkDeviceSize,
+    VkBuffer,
+    VkDeviceSize,
+    u32,
+    u32,
+);
+pub(super) type FnCmdDispatchIndirect =
+    unsafe extern "system" fn(VkCommandBuffer, VkBuffer, VkDeviceSize);
+
+pub(super) struct D3d12VkFns {
+    pub create_sampler: FnCreateSampler,
+    pub destroy_sampler: FnDestroySampler,
+    pub create_descriptor_set_layout: FnCreateDescriptorSetLayout,
+    pub destroy_descriptor_set_layout: FnDestroyDescriptorSetLayout,
+    pub create_descriptor_pool: FnCreateDescriptorPool,
+    pub destroy_descriptor_pool: FnDestroyDescriptorPool,
+    pub allocate_descriptor_sets: FnAllocateDescriptorSets,
+    pub update_descriptor_sets: FnUpdateDescriptorSets,
+    pub cmd_bind_descriptor_sets: FnCmdBindDescriptorSets,
+    pub create_compute_pipelines: FnCreateComputePipelines,
+    pub create_pipeline_cache: FnCreatePipelineCache,
+    pub destroy_pipeline_cache: FnDestroyPipelineCache,
+    pub get_pipeline_cache_data: FnGetPipelineCacheData,
+    pub create_query_pool: FnCreateQueryPool,
+    pub destroy_query_pool: FnDestroyQueryPool,
+    pub cmd_reset_query_pool: FnCmdResetQueryPool,
+    pub cmd_write_timestamp: FnCmdWriteTimestamp,
+    pub get_query_pool_results: FnGetQueryPoolResults,
+    pub cmd_dispatch: FnCmdDispatch,
+    pub cmd_dispatch_indirect: FnCmdDispatchIndirect,
+    pub cmd_copy_image: FnCmdCopyImage,
+    pub cmd_clear_depth_stencil_image: FnCmdClearDepthStencilImage,
+    pub cmd_draw_indirect: FnCmdDrawIndexedIndirect,
+    pub cmd_draw_indexed_indirect: FnCmdDrawIndexedIndirect,
+    pub cmd_draw_indirect_count: Option<FnCmdDrawIndirectCount>,
+    pub cmd_draw_indexed_indirect_count: Option<FnCmdDrawIndirectCount>,
+}
+
+impl D3d12VkFns {
+    pub(super) unsafe fn load(vk_dev: &VulkanDevice) -> Result<Self, AlError> {
+        let gdpa = vk_dev.instance_fns().get_device_proc_addr;
+        let dev = vk_dev.vk_device();
+        let allow_count = vk_dev.supports_draw_indirect_count();
+        Ok(Self {
+            create_sampler: device_proc(gdpa, dev, b"vkCreateSampler\0")?,
+            destroy_sampler: device_proc(gdpa, dev, b"vkDestroySampler\0")?,
+            create_descriptor_set_layout: device_proc(gdpa, dev, b"vkCreateDescriptorSetLayout\0")?,
+            destroy_descriptor_set_layout: device_proc(
+                gdpa,
+                dev,
+                b"vkDestroyDescriptorSetLayout\0",
+            )?,
+            create_descriptor_pool: device_proc(gdpa, dev, b"vkCreateDescriptorPool\0")?,
+            destroy_descriptor_pool: device_proc(gdpa, dev, b"vkDestroyDescriptorPool\0")?,
+            allocate_descriptor_sets: device_proc(gdpa, dev, b"vkAllocateDescriptorSets\0")?,
+            update_descriptor_sets: device_proc(gdpa, dev, b"vkUpdateDescriptorSets\0")?,
+            cmd_bind_descriptor_sets: device_proc(gdpa, dev, b"vkCmdBindDescriptorSets\0")?,
+            create_compute_pipelines: device_proc(gdpa, dev, b"vkCreateComputePipelines\0")?,
+            create_pipeline_cache: device_proc(gdpa, dev, b"vkCreatePipelineCache\0")?,
+            destroy_pipeline_cache: device_proc(gdpa, dev, b"vkDestroyPipelineCache\0")?,
+            get_pipeline_cache_data: device_proc(gdpa, dev, b"vkGetPipelineCacheData\0")?,
+            create_query_pool: device_proc(gdpa, dev, b"vkCreateQueryPool\0")?,
+            destroy_query_pool: device_proc(gdpa, dev, b"vkDestroyQueryPool\0")?,
+            cmd_reset_query_pool: device_proc(gdpa, dev, b"vkCmdResetQueryPool\0")?,
+            cmd_write_timestamp: device_proc(gdpa, dev, b"vkCmdWriteTimestamp\0")?,
+            get_query_pool_results: device_proc(gdpa, dev, b"vkGetQueryPoolResults\0")?,
+            cmd_dispatch: device_proc(gdpa, dev, b"vkCmdDispatch\0")?,
+            cmd_dispatch_indirect: device_proc(gdpa, dev, b"vkCmdDispatchIndirect\0")?,
+            cmd_copy_image: device_proc(gdpa, dev, b"vkCmdCopyImage\0")?,
+            cmd_clear_depth_stencil_image: device_proc(
+                gdpa,
+                dev,
+                b"vkCmdClearDepthStencilImage\0",
+            )?,
+            cmd_draw_indirect: device_proc(gdpa, dev, b"vkCmdDrawIndirect\0")?,
+            cmd_draw_indexed_indirect: device_proc(gdpa, dev, b"vkCmdDrawIndexedIndirect\0")?,
+            cmd_draw_indirect_count: if allow_count {
+                device_proc(gdpa, dev, b"vkCmdDrawIndirectCount\0").ok()
+            } else {
+                None
+            },
+            cmd_draw_indexed_indirect_count: if allow_count {
+                device_proc(gdpa, dev, b"vkCmdDrawIndexedIndirectCount\0").ok()
+            } else {
+                None
+            },
+        })
+    }
+}
+
+pub(super) fn dxgi_to_vk_image_format(dxgi_format: u32, is_depth: bool) -> u32 {
+    if is_depth && (dxgi_format == 39 || dxgi_format == 40) {
+        return VK_FORMAT_D32_SFLOAT;
+    }
+    match dxgi_format {
+        28 => VK_FORMAT_R8G8B8A8_UNORM,
+        29 => VK_FORMAT_R8G8B8A8_SRGB,
+        87 => VK_FORMAT_B8G8R8A8_UNORM,
+        10 => VK_FORMAT_R16G16B16A16_SFLOAT,
+        2 => VK_FORMAT_R32G32B32A32_SFLOAT,
+        39 | 41 => VK_FORMAT_R32_SFLOAT,
+        40 => VK_FORMAT_D32_SFLOAT,
+        42 => VK_FORMAT_R32_UINT,
+        _ => VK_FORMAT_R8G8B8A8_UNORM,
+    }
+}
+
+pub(super) fn dxgi_to_vk_vertex_format(dxgi_format: u32) -> u32 {
+    match dxgi_format {
+        2 => VK_FORMAT_R32G32B32A32_SFLOAT,
+        6 => VK_FORMAT_R32G32B32_SFLOAT,
+        16 => VK_FORMAT_R32G32_SFLOAT,
+        41 => VK_FORMAT_R32_SFLOAT,
+        42 => VK_FORMAT_R32_UINT,
+        _ => VK_FORMAT_R32G32B32A32_SFLOAT,
+    }
+}
+
+pub(super) fn dxgi_format_byte_size(dxgi_format: u32) -> u32 {
+    match dxgi_format {
+        2 => 16,
+        6 => 12,
+        10 | 16 => 8,
+        28 | 29 | 39 | 40 | 41 | 42 | 87 => 4,
+        57 => 2,
+        _ => 4,
+    }
+}
+
+pub(super) fn d3d12_address_to_vk(addr: u32) -> u32 {
+    match addr {
+        1 => 0, // WRAP -> REPEAT
+        2 => 1, // MIRROR -> MIRRORED_REPEAT
+        3 => 2, // CLAMP -> CLAMP_TO_EDGE
+        4 => 3, // BORDER -> CLAMP_TO_BORDER
+        5 => 4, // MIRROR_ONCE -> MIRROR_CLAMP_TO_EDGE
+        _ => 2,
+    }
+}
+
+pub(super) fn d3d12_cmp_to_vk(func: u32) -> u32 {
+    func.saturating_sub(1).min(7)
+}
+
+pub(super) fn d3d12_blend_to_vk(blend: u32) -> u32 {
+    match blend {
+        1 => 0,   // ZERO
+        2 => 1,   // ONE
+        3 => 2,   // SRC_COLOR
+        4 => 3,   // INV_SRC_COLOR
+        5 => 6,   // SRC_ALPHA
+        6 => 7,   // INV_SRC_ALPHA
+        7 => 8,   // DEST_ALPHA
+        8 => 9,   // INV_DEST_ALPHA
+        9 => 4,   // DEST_COLOR
+        10 => 5,  // INV_DEST_COLOR
+        11 => 14, // SRC_ALPHA_SAT
+        _ => 1,
+    }
+}
+
+pub(super) fn d3d12_blend_op_to_vk(op: u32) -> u32 {
+    op.saturating_sub(1).min(4)
+}
+
+pub(super) fn d3d12_topology_to_vk(topo: u32) -> u32 {
+    match topo {
+        2 => VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
+        3 => VK_PRIMITIVE_TOPOLOGY_LINE_STRIP,
+        5 => VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
+        _ => VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+    }
+}

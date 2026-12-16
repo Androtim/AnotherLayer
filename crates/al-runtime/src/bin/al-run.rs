@@ -2889,6 +2889,20 @@ fn run_exec(
                     report.rows_lost,
                     report.wall_time_us as f64 / 1000.0
                 );
+                if let Some(ref cache) = report.exec_cache_stats {
+                    println!(
+                        "  Cache:     alsc_hits={} alsc_misses={} spirv_hits={} spirv_misses={} | pso_compiled={} vk_pipe_cache_loaded={} ({} B) vk_pipe_cache_flushed={} B corrupt_evictions={}",
+                        report.dxbc_cache_hits,
+                        report.dxbc_cache_misses,
+                        cache.spirv_cache_hits,
+                        cache.spirv_cache_misses,
+                        cache.pipelines_compiled,
+                        cache.pipeline_cache_loaded_from_disk,
+                        cache.pipeline_cache_loaded_bytes,
+                        cache.pipeline_cache_flushed_bytes,
+                        cache.corrupt_evictions,
+                    );
+                }
                 if let Some(ref sc) = report.swapchain_metrics {
                     println!(
                         "  Windowed Swapchain: wsi={:?} headless_fallback={} {}x{} fmt=VK_FORMAT_{} mode={:?} images={} presented={} (com_presents={}) recreates={} blits={} quad_fallbacks={} live_com_leaked={}",

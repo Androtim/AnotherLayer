@@ -1,0 +1,1606 @@
+//! Persistent multi-pass Vulkan 1.4 execution backend for D3D12 COM guests (`al-hle`).
+//!
+//! Manages persistent GPU-resident `VkBuffer` and `VkImage` resources, per-image live
+//! `VkImageLayout` tracking, multi-mip uploads/readbacks, dynamic RTV/DSV `vkCmdBeginRendering`
+//! passes, SM5->SPIR-V 1.5 descriptor set binding (`b#`/`t#`/`s#`/`u#`), persistent on-disk
+//! `VkPipelineCache` + SPIR-V caching, indirect indexed draws, and real `VkQueryPool` GPU
+//! timestamp readback.
+
+mod barriers;
+pub mod cache;
+mod descriptors;
+mod ffi;
+mod indirect;
+mod memory;
+mod pipelines;
+mod submit;
+pub mod timestamps;
+mod types;
+
+pub use cache::{
+    resolve_cache_root, ExecCacheStats, ExecDiskCache, PipelineCacheDeviceKey,
+    DEFAULT_EXEC_SHADER_COMPILER_TAG,
+};
+pub use timestamps::{
+    ticks_to_ms, ticks_to_ns, ticks_to_seconds, timestamp_delta_ticks, timestamp_frequency_hz,
+    valid_timestamp_mask, D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP,
+    D3D12_QUERY_HEAP_TYPE_OCCLUSION, D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+    D3D12_QUERY_TYPE_BINARY_OCCLUSION, D3D12_QUERY_TYPE_OCCLUSION, D3D12_QUERY_TYPE_TIMESTAMP,
+};
+pub use types::{
+    compile_shader_container_to_spirv, detect_shader_container_kind, D3d12ExecBatchResult,
+    D3d12ExecBoundSlot, D3d12ExecCommand, D3d12ExecComputePsoSpec, D3d12ExecGraphicsPsoSpec,
+    D3d12ExecHeapSpec, D3d12ExecInputElement, D3d12ExecQueueKind, D3d12ExecResolvedBinding,
+    D3d12ExecResolvedQuery, D3d12ExecResourceKind, D3d12ExecResourceSpec,
+    D3d12ExecShaderBindingSpec, D3d12ShaderContainerKind, SwapchainEventTuple,
+};
+
+use cache::{
+    compile_shader_with_exec_cache, create_vk_pipeline_cache, extract_vk_pipeline_cache_data,
+    ExecShaderTarget,
+};
+use descriptors::{BatchDescriptorPoolBudget, SamplerKey};
+use ffi::{
+    D3d12VkFns, VkDescriptorPool, VkDescriptorPoolCreateInfo, VkDescriptorPoolSize,
+    VkPipelineCache, VkSampler, VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
+    VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLER,
+    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+    VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+};
+use memory::{GpuBufferRes, GpuHeapRes, GpuImageRes};
+use pipelines::{CachedComputePipe, CachedGraphicsPsoData, GfxPipelineKey};
+use submit::PendingTimelineSubmit;
+use timestamps::GpuQueryHeapRes;
+
+use crate::vulkan::{
+    VkCommandPool, VkCommandPoolCreateInfo, VkPipeline, VkSemaphore, VulkanDevice,
+    VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, VK_NULL_HANDLE, VK_SUCCESS,
+};
+use crate::wsi_presenter::{
+    CapturedSwapchainRgba8, LiveSwapchainConfig, LiveSwapchainMetrics, LiveSwapchainSourceImage,
+    LiveVkSwapchain, SwapchainPresentOutcome,
+};
+use al_core::{AlError, ErrorKind, FlightRecorder, SubsystemDomain, TelemetryValue};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::ptr;
+use std::sync::Mutex;
+use std::time::Instant;
+
+/// Persistent Vulkan 1.4 backend executing real multi-pass D3D12 command lists.
+pub struct D3d12VkExecutor {
+    vk_dev: VulkanDevice,
+    fns: D3d12VkFns,
+    queue_family_indices: Vec<u32>,
+    transfer_command_pool: VkCommandPool,
+    // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkTimelineSemaphoreSubmitInfo.html
+    // One timeline semaphore per queue kind (Direct=0, Compute=1, Copy=2) so out-of-order
+    // cross-queue completions never retire in-flight resources from another queue or violate
+    // VUID-vkQueueSubmit-pSignalSemaphores-03262.
+    exec_tracker_sems: [VkSemaphore; 3],
+    exec_tracker_seqs: [u64; 3],
+    pending_submits: Vec<PendingTimelineSubmit>,
+    heaps: BTreeMap<u64, GpuHeapRes>,
+    /// Fence ID -> (VkSemaphore, highest submitted/signaled timeline value).
+    fences: BTreeMap<u64, (VkSemaphore, u64)>,
+    query_heaps: BTreeMap<u64, GpuQueryHeapRes>,
+    swapchains: BTreeMap<u64, LiveVkSwapchain>,
+    placed_bound_count: u64,
+    placed_fallback_count: u64,
+    buffers: BTreeMap<u64, GpuBufferRes>,
+    images: BTreeMap<u64, GpuImageRes>,
+    samplers: BTreeMap<SamplerKey, VkSampler>,
+    gfx_pso_data: BTreeMap<u64, CachedGraphicsPsoData>,
+    gfx_pipelines: BTreeMap<GfxPipelineKey, VkPipeline>,
+    cmp_pipelines: BTreeMap<u64, CachedComputePipe>,
+    inline_ubo_bufs: Vec<GpuBufferRes>,
+    dummy_buf: Option<GpuBufferRes>,
+    dummy_tex: Option<GpuImageRes>,
+    default_sampler: VkSampler,
+    pipeline_cache: VkPipelineCache,
+    pipeline_cache_key: PipelineCacheDeviceKey,
+    disk_cache: ExecDiskCache,
+    cache_stats: Mutex<ExecCacheStats>,
+    pipelines_compiled_since_flush: usize,
+    start_instant: Instant,
+}
+
+// SAFETY: Managed strictly behind `Mutex` in `D3D12ComBridge`.
+unsafe impl Send for D3d12VkExecutor {}
+unsafe impl Sync for D3d12VkExecutor {}
+
+impl D3d12VkExecutor {
+    /// Initializes the Vulkan executor using an existing live [`VulkanDevice`]
+    /// and the default OS/env cache directory ([`resolve_cache_root`]).
+    pub fn new(vk_dev: VulkanDevice) -> Result<Self, AlError> {
+        Self::new_with_cache_dir(vk_dev, resolve_cache_root())
+    }
+
+    /// Initializes the Vulkan executor using an explicit persistent cache root directory.
+    pub fn new_with_cache_dir(
+        vk_dev: VulkanDevice,
+        cache_dir: impl AsRef<Path>,
+    ) -> Result<Self, AlError> {
+        let fns = unsafe { D3d12VkFns::load(&vk_dev)? };
+        let mut queue_family_indices = vec![vk_dev.graphics_queue_family()];
+        let cqf = vk_dev.async_compute_queue_family();
+        if !queue_family_indices.contains(&cqf) {
+            queue_family_indices.push(cqf);
+        }
+        let tqf = vk_dev.transfer_queue_family();
+        let transfer_command_pool = if !queue_family_indices.contains(&tqf) {
+            queue_family_indices.push(tqf);
+            let cp_info = VkCommandPoolCreateInfo {
+                s_type: crate::vulkan::VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                p_next: ptr::null(),
+                flags: VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+                queue_family_index: tqf,
+            };
+            let mut pool: VkCommandPool = 0;
+            let res = unsafe {
+                (vk_dev.device_fns().create_command_pool)(
+                    vk_dev.vk_device(),
+                    &cp_info,
+                    ptr::null(),
+                    &mut pool,
+                )
+            };
+            if res != VK_SUCCESS {
+                return Err(AlError::new(
+                    ErrorKind::BackendFailure,
+                    "rhi::d3d12_vk_exec",
+                    format!("vkCreateCommandPool(transfer) failed: {res}"),
+                ));
+            }
+            pool
+        } else {
+            0
+        };
+        let mut exec_tracker_sems = [VK_NULL_HANDLE; 3];
+        for slot in &mut exec_tracker_sems {
+            match vk_dev.create_timeline_semaphore(0) {
+                Ok(sem) => *slot = sem,
+                Err(e) => {
+                    for &s in &exec_tracker_sems {
+                        if s != VK_NULL_HANDLE {
+                            vk_dev.destroy_semaphore_raw(s);
+                        }
+                    }
+                    if transfer_command_pool != 0 {
+                        unsafe {
+                            (vk_dev.device_fns().destroy_command_pool)(
+                                vk_dev.vk_device(),
+                                transfer_command_pool,
+                                ptr::null(),
+                            );
+                        }
+                    }
+                    return Err(e);
+                }
+            }
+        }
+
+        let disk_cache = ExecDiskCache::new(cache_dir.as_ref().to_path_buf());
+        let pipeline_cache_key = PipelineCacheDeviceKey::from_vulkan_device(&vk_dev);
+        let mut stats = ExecCacheStats::default();
+        let pipeline_cache =
+            create_vk_pipeline_cache(&vk_dev, &fns, &disk_cache, &pipeline_cache_key, &mut stats);
+
+        let mut exec = Self {
+            vk_dev,
+            fns,
+            queue_family_indices,
+            transfer_command_pool,
+            exec_tracker_sems,
+            exec_tracker_seqs: [0; 3],
+            pending_submits: Vec::new(),
+            heaps: BTreeMap::new(),
+            fences: BTreeMap::new(),
+            query_heaps: BTreeMap::new(),
+            swapchains: BTreeMap::new(),
+            placed_bound_count: 0,
+            placed_fallback_count: 0,
+            buffers: BTreeMap::new(),
+            images: BTreeMap::new(),
+            samplers: BTreeMap::new(),
+            gfx_pso_data: BTreeMap::new(),
+            gfx_pipelines: BTreeMap::new(),
+            cmp_pipelines: BTreeMap::new(),
+            inline_ubo_bufs: Vec::new(),
+            dummy_buf: None,
+            dummy_tex: None,
+            default_sampler: VK_NULL_HANDLE,
+            pipeline_cache,
+            pipeline_cache_key,
+            disk_cache,
+            cache_stats: Mutex::new(stats),
+            pipelines_compiled_since_flush: 0,
+            start_instant: Instant::now(),
+        };
+        exec.init_fallbacks()?;
+        Ok(exec)
+    }
+
+    #[must_use]
+    pub fn vulkan_device(&self) -> &VulkanDevice {
+        &self.vk_dev
+    }
+
+    /// Returns a snapshot of persistent `VkPipelineCache` and SPIR-V cache counters.
+    #[must_use]
+    pub fn cache_stats(&self) -> ExecCacheStats {
+        *self
+            .cache_stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Atomically flushes the live Vulkan `VkPipelineCache` blob to disk when new
+    /// pipelines were compiled (or when no valid cache existed on disk yet).
+    pub fn flush_pipeline_cache(&mut self) -> Result<usize, AlError> {
+        if self.pipeline_cache == VK_NULL_HANDLE {
+            return Ok(0);
+        }
+        let data = extract_vk_pipeline_cache_data(&self.vk_dev, &self.fns, self.pipeline_cache)?;
+        if data.is_empty() {
+            return Ok(0);
+        }
+        self.disk_cache
+            .save_pipeline_cache_atomic(&self.pipeline_cache_key, &data)?;
+        self.pipelines_compiled_since_flush = 0;
+        if let Ok(mut st) = self.cache_stats.lock() {
+            st.pipeline_cache_flushed_bytes = data.len() as u64;
+        }
+        Ok(data.len())
+    }
+
+    /// Compiles raw DXBC (`SM5`) or `DXIL` (`SM6`) bytecode using this adapter's wave target,
+    /// device IDs, and persistent on-disk cache (`ALSC` when provided or `ExecDiskCache` `ALSP`).
+    pub fn compile_shader_bytecode_to_spirv(
+        &self,
+        bytes: &[u8],
+        shader_name: &str,
+        cache: Option<&al_shader::LocalShaderCache>,
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<(D3d12ShaderContainerKind, al_shader::CompiledDxbcShader), AlError> {
+        let info = self.vk_dev.adapter_info();
+        let wave_target = if info.capabilities.supports_wave64() {
+            al_shader::WaveTarget::Wave64
+        } else {
+            al_shader::WaveTarget::Wave32
+        };
+        let mut stats = self
+            .cache_stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (kind, compiled, _) = compile_shader_with_exec_cache(
+            &self.disk_cache,
+            &mut stats,
+            bytes,
+            shader_name,
+            ExecShaderTarget {
+                wave_target,
+                local_cache: cache,
+                device_ids: (info.vendor_id, info.device_id, info.driver_version),
+                recorder,
+            },
+        )?;
+        Ok((kind, compiled))
+    }
+
+    #[must_use]
+    pub fn placed_stats(&self) -> (u64, u64) {
+        (self.placed_bound_count, self.placed_fallback_count)
+    }
+
+    pub fn create_swapchain(
+        &mut self,
+        swapchain_id: u64,
+        cfg: &LiveSwapchainConfig,
+    ) -> Result<LiveSwapchainMetrics, AlError> {
+        let sc = LiveVkSwapchain::create(&self.vk_dev, cfg)?;
+        let metrics = sc.metrics();
+        self.swapchains.insert(swapchain_id, sc);
+        Ok(metrics)
+    }
+
+    pub fn resize_swapchain(
+        &mut self,
+        swapchain_id: u64,
+        width: u32,
+        height: u32,
+    ) -> Result<bool, AlError> {
+        let _ = self.wait_all_pending_submissions();
+        let sc = self.swapchains.get_mut(&swapchain_id).ok_or_else(|| {
+            AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                format!("unknown swapchain {swapchain_id}"),
+            )
+        })?;
+        sc.resize(&self.vk_dev, width, height)
+    }
+
+    pub fn request_swapchain_os_window_resize(
+        &mut self,
+        swapchain_id: u64,
+        width: u32,
+        height: u32,
+    ) -> Result<bool, AlError> {
+        let _ = self.wait_all_pending_submissions();
+        let sc = self.swapchains.get_mut(&swapchain_id).ok_or_else(|| {
+            AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                format!("unknown swapchain {swapchain_id}"),
+            )
+        })?;
+        sc.request_os_window_resize(&self.vk_dev, width, height)
+    }
+
+    pub fn poll_swapchain_events(&mut self, swapchain_id: u64) -> Option<SwapchainEventTuple> {
+        self.swapchains
+            .get_mut(&swapchain_id)
+            .map(LiveVkSwapchain::poll_window_events)
+    }
+
+    #[must_use]
+    pub fn swapchain_client_extent(&self, swapchain_id: u64) -> Option<(u32, u32)> {
+        self.swapchains
+            .get(&swapchain_id)
+            .map(LiveVkSwapchain::client_extent)
+    }
+
+    pub fn present_swapchain(
+        &mut self,
+        swapchain_id: u64,
+        backbuffer_res_id: u64,
+        capture_rgba8: bool,
+    ) -> Result<
+        (
+            SwapchainPresentOutcome,
+            Option<CapturedSwapchainRgba8>,
+            LiveSwapchainMetrics,
+        ),
+        AlError,
+    > {
+        self.wait_all_pending_submissions()?;
+        let src = if backbuffer_res_id != 0 && self.images.contains_key(&backbuffer_res_id) {
+            let view = self.get_or_create_view_for_id(backbuffer_res_id, 0, 1)?;
+            let img = self.images.get(&backbuffer_res_id).expect("image present");
+            Some(LiveSwapchainSourceImage {
+                image: img.image,
+                view,
+                width: img.width,
+                height: img.height,
+                vk_format: img.vk_format,
+                current_layout: img.current_layout,
+            })
+        } else {
+            None
+        };
+        let sc = self.swapchains.get_mut(&swapchain_id).ok_or_else(|| {
+            AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                format!("unknown swapchain {swapchain_id}"),
+            )
+        })?;
+        let (outcome, cap) = sc.present_vk_image(&self.vk_dev, src, capture_rgba8)?;
+        let metrics = sc.metrics();
+        Ok((outcome, cap, metrics))
+    }
+
+    #[must_use]
+    pub fn swapchain_metrics(&self, swapchain_id: u64) -> Option<LiveSwapchainMetrics> {
+        self.swapchains
+            .get(&swapchain_id)
+            .map(LiveVkSwapchain::metrics)
+    }
+
+    pub fn destroy_swapchain(&mut self, swapchain_id: u64) {
+        let _ = self.wait_all_pending_submissions();
+        if let Some(mut sc) = self.swapchains.remove(&swapchain_id) {
+            sc.destroy();
+        }
+    }
+
+    /// Executes an entire batch of lowered D3D12 COM commands synchronously on the DIRECT queue.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_batch(
+        &mut self,
+        resources: &[D3d12ExecResourceSpec],
+        upload_data: &[(u64, &[u8])],
+        readback_targets: &[(u64, usize)],
+        gfx_psos: &[D3d12ExecGraphicsPsoSpec],
+        cmp_psos: &[D3d12ExecComputePsoSpec],
+        commands: &[D3d12ExecCommand],
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<D3d12ExecBatchResult, AlError> {
+        self.execute_batch_on_queue(
+            D3d12ExecQueueKind::Direct,
+            resources,
+            upload_data,
+            readback_targets,
+            gfx_psos,
+            cmp_psos,
+            commands,
+            &[],
+            &[],
+            true,
+            recorder,
+        )
+    }
+
+    /// Executes a batch on `queue_kind` (`Direct` / `Compute` / `Copy`) with explicit Vulkan
+    /// timeline semaphore waits/signals and optional synchronous completion (`sync_wait`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_batch_on_queue(
+        &mut self,
+        queue_kind: D3d12ExecQueueKind,
+        resources: &[D3d12ExecResourceSpec],
+        upload_data: &[(u64, &[u8])],
+        readback_targets: &[(u64, usize)],
+        gfx_psos: &[D3d12ExecGraphicsPsoSpec],
+        cmp_psos: &[D3d12ExecComputePsoSpec],
+        commands: &[D3d12ExecCommand],
+        wait_fences: &[(u64, u64)],
+        signal_fences: &[(u64, u64)],
+        sync_wait: bool,
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<D3d12ExecBatchResult, AlError> {
+        let t0 = Instant::now();
+        self.retire_completed_submissions();
+        for res in resources {
+            self.ensure_resource(res)?;
+        }
+        if !upload_data.is_empty() {
+            self.wait_all_pending_submissions()?;
+            for &(res_id, bytes) in upload_data {
+                self.upload_bytes_to_buffer(res_id, bytes)?;
+            }
+        }
+        for p in gfx_psos {
+            self.ensure_graphics_pso_data(p)?;
+        }
+        for p in cmp_psos {
+            self.ensure_compute_pso(p)?;
+        }
+
+        let mut budget = BatchDescriptorPoolBudget::default();
+        for cmd in commands {
+            match cmd {
+                D3d12ExecCommand::DrawInstanced {
+                    pso_id, bindings, ..
+                }
+                | D3d12ExecCommand::DrawIndexedInstanced {
+                    pso_id, bindings, ..
+                }
+                | D3d12ExecCommand::DrawIndirect {
+                    pso_id, bindings, ..
+                }
+                | D3d12ExecCommand::DrawIndexedIndirect {
+                    pso_id, bindings, ..
+                } => {
+                    if let Some(pso) = self.gfx_pso_data.get(pso_id) {
+                        budget.add_layout(
+                            pso.layout.descriptor_counts,
+                            pso.layout.uses_update_after_bind,
+                        );
+                    } else {
+                        budget.add_fallback_slots(bindings);
+                    }
+                }
+                D3d12ExecCommand::Dispatch {
+                    pso_id, bindings, ..
+                }
+                | D3d12ExecCommand::DispatchIndirect {
+                    pso_id, bindings, ..
+                } => {
+                    if let Some(cp) = self.cmp_pipelines.get(pso_id) {
+                        budget.add_layout(
+                            cp.layout.descriptor_counts,
+                            cp.layout.uses_update_after_bind,
+                        );
+                    } else {
+                        budget.add_fallback_slots(bindings);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let pool_sizes = [
+            VkDescriptorPoolSize {
+                ty: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                descriptor_count: budget.ubo_cnt.max(16),
+            },
+            VkDescriptorPoolSize {
+                ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptor_count: budget.ssbo_cnt.max(16),
+            },
+            VkDescriptorPoolSize {
+                ty: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                descriptor_count: budget.img_cnt.max(16),
+            },
+            VkDescriptorPoolSize {
+                ty: VK_DESCRIPTOR_TYPE_SAMPLER,
+                descriptor_count: budget.samp_cnt.max(16),
+            },
+        ];
+        let dp_ci = VkDescriptorPoolCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: if budget.needs_update_after_bind
+                && self.vk_dev.adapter_info().capabilities.descriptor_indexing
+                && self.vk_dev.adapter_info().capabilities.update_after_bind
+            {
+                VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT
+            } else {
+                0
+            },
+            max_sets: budget.set_count.max(1).saturating_add(4),
+            pool_size_count: pool_sizes.len() as u32,
+            p_pool_sizes: pool_sizes.as_ptr(),
+        };
+        let mut batch_pool: VkDescriptorPool = VK_NULL_HANDLE;
+        if unsafe {
+            (self.fns.create_descriptor_pool)(
+                self.vk_dev.vk_device(),
+                &dp_ci,
+                ptr::null(),
+                &mut batch_pool,
+            )
+        } != VK_SUCCESS
+        {
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::d3d12_vk_exec",
+                "vkCreateDescriptorPool failed",
+            ));
+        }
+
+        let exec_result =
+            self.record_and_submit(queue_kind, batch_pool, commands, wait_fences, signal_fences);
+        let (draw_calls, compute_dispatches, vk_barriers, pending_queries) = match exec_result {
+            Ok(v) => v,
+            Err(e) => {
+                unsafe {
+                    (self.fns.destroy_descriptor_pool)(
+                        self.vk_dev.vk_device(),
+                        batch_pool,
+                        ptr::null(),
+                    );
+                }
+                self.clear_inline_ubos();
+                return Err(e);
+            }
+        };
+
+        if sync_wait || !readback_targets.is_empty() || !pending_queries.is_empty() {
+            self.wait_all_pending_submissions()?;
+        }
+
+        let resolved_queries = if pending_queries.is_empty() {
+            Vec::new()
+        } else {
+            self.resolve_pending_queries(&pending_queries)?
+        };
+
+        let mut readback_buffers = Vec::with_capacity(readback_targets.len());
+        for &(res_id, len) in readback_targets {
+            let bytes = self.readback_buffer_bytes(res_id, len)?;
+            readback_buffers.push((res_id, bytes));
+        }
+
+        let exec_time_us = t0.elapsed().as_micros() as u64;
+        if let Some(rec) = recorder {
+            let mut fields = BTreeMap::new();
+            fields.insert("draws".to_owned(), TelemetryValue::U64(draw_calls as u64));
+            fields.insert(
+                "dispatches".to_owned(),
+                TelemetryValue::U64(compute_dispatches as u64),
+            );
+            fields.insert(
+                "vk_barriers".to_owned(),
+                TelemetryValue::U64(vk_barriers as u64),
+            );
+            fields.insert(
+                "queue".to_owned(),
+                TelemetryValue::Str(format!("{queue_kind:?}")),
+            );
+            rec.emit_event(
+                SubsystemDomain::Rhi,
+                "rhi.d3d12_vk_exec_batch",
+                Some(exec_time_us),
+                format!(
+                    "D3d12VkExecutor({queue_kind:?}) batch: draws={draw_calls} dispatches={compute_dispatches} vk_barriers={vk_barriers}"
+                ),
+                fields,
+            );
+        }
+
+        Ok(D3d12ExecBatchResult {
+            readback_buffers,
+            resolved_queries,
+            draw_calls,
+            compute_dispatches,
+            vk_barriers,
+            exec_time_us,
+        })
+    }
+}
+
+impl Drop for D3d12VkExecutor {
+    fn drop(&mut self) {
+        let _ = self.wait_all_pending_submissions();
+        if self.pipelines_compiled_since_flush > 0 {
+            let _ = self.flush_pipeline_cache();
+        }
+        let sc_ids: Vec<u64> = self.swapchains.keys().copied().collect();
+        for sc_id in sc_ids {
+            if let Some(mut sc) = self.swapchains.remove(&sc_id) {
+                sc.destroy();
+            }
+        }
+        let dfns = self.vk_dev.device_fns();
+        let dev = self.vk_dev.vk_device();
+        unsafe {
+            (dfns.device_wait_idle)(dev);
+            for sub in self.pending_submits.drain(..) {
+                self.vk_dev.free_cmd_in_pool(sub.pool, sub.cmd);
+                if sub.desc_pool != VK_NULL_HANDLE {
+                    (self.fns.destroy_descriptor_pool)(dev, sub.desc_pool, ptr::null());
+                }
+                for b in sub.inline_ubos {
+                    (dfns.destroy_buffer)(dev, b.buffer, ptr::null());
+                    if b.owns_memory {
+                        (dfns.free_memory)(dev, b.memory, ptr::null());
+                    }
+                }
+            }
+            for &p in self.gfx_pipelines.values() {
+                (dfns.destroy_pipeline)(dev, p, ptr::null());
+            }
+            for pso in self.gfx_pso_data.values() {
+                (dfns.destroy_shader_module)(dev, pso.vs_mod, ptr::null());
+                if let Some(ps) = pso.ps_mod {
+                    (dfns.destroy_shader_module)(dev, ps, ptr::null());
+                }
+                (dfns.destroy_pipeline_layout)(dev, pso.layout.pipe_layout, ptr::null());
+                (self.fns.destroy_descriptor_set_layout)(dev, pso.layout.set_layout, ptr::null());
+            }
+            for cp in self.cmp_pipelines.values() {
+                (dfns.destroy_pipeline)(dev, cp.pipeline, ptr::null());
+                (dfns.destroy_shader_module)(dev, cp.shader, ptr::null());
+                (dfns.destroy_pipeline_layout)(dev, cp.layout.pipe_layout, ptr::null());
+                (self.fns.destroy_descriptor_set_layout)(dev, cp.layout.set_layout, ptr::null());
+            }
+            if self.pipeline_cache != VK_NULL_HANDLE {
+                (self.fns.destroy_pipeline_cache)(dev, self.pipeline_cache, ptr::null());
+                self.pipeline_cache = VK_NULL_HANDLE;
+            }
+            for qh in self.query_heaps.values() {
+                if qh.pool != VK_NULL_HANDLE {
+                    (self.fns.destroy_query_pool)(dev, qh.pool, ptr::null());
+                }
+            }
+            for &s in self.samplers.values() {
+                (self.fns.destroy_sampler)(dev, s, ptr::null());
+            }
+            if let Some(dt) = self.dummy_tex.take() {
+                for &v in dt.views.values() {
+                    (dfns.destroy_image_view)(dev, v, ptr::null());
+                }
+                (dfns.destroy_image)(dev, dt.image, ptr::null());
+                (dfns.free_memory)(dev, dt.memory, ptr::null());
+            }
+            if let Some(db) = self.dummy_buf.take() {
+                (dfns.destroy_buffer)(dev, db.buffer, ptr::null());
+                (dfns.free_memory)(dev, db.memory, ptr::null());
+            }
+            for b in self.buffers.values() {
+                (dfns.destroy_buffer)(dev, b.buffer, ptr::null());
+                if b.owns_memory {
+                    (dfns.free_memory)(dev, b.memory, ptr::null());
+                }
+            }
+            for img in self.images.values() {
+                for &v in img.views.values() {
+                    (dfns.destroy_image_view)(dev, v, ptr::null());
+                }
+                (dfns.destroy_image)(dev, img.image, ptr::null());
+                if img.owns_memory {
+                    (dfns.free_memory)(dev, img.memory, ptr::null());
+                }
+            }
+            for h in self.heaps.values() {
+                (dfns.free_memory)(dev, h.memory, ptr::null());
+            }
+            for &(sem, _) in self.fences.values() {
+                self.vk_dev.destroy_semaphore_raw(sem);
+            }
+            for &sem in &self.exec_tracker_sems {
+                if sem != VK_NULL_HANDLE {
+                    self.vk_dev.destroy_semaphore_raw(sem);
+                }
+            }
+            if self.transfer_command_pool != 0 {
+                (dfns.destroy_command_pool)(dev, self.transfer_command_pool, ptr::null());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::descriptors::for_each_srv_texture_id;
+    use super::ffi::{BINDLESS_DESCRIPTOR_ARRAY_CAPACITY, VK_SHADER_STAGE_COMPUTE_BIT};
+    use super::pipelines::build_vertex_input_descs;
+    use super::submit::queue_kind_slot;
+    use super::types::binding_kind_to_exec_code;
+    use super::*;
+    use crate::swapchain::PresentMode;
+    use crate::vulkan::{
+        VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_VERTEX_BIT, VK_VERTEX_INPUT_RATE_INSTANCE,
+        VK_VERTEX_INPUT_RATE_VERTEX,
+    };
+    use crate::wsi_presenter::SwapchainSurfaceTarget;
+    use al_shader::{
+        build_m8_dxil_compute_dxbc, build_m8_dxil_pixel_dxbc, build_m8_dxil_vertex_dxbc,
+        compile_dxbc_to_spirv, WaveTarget,
+    };
+
+    #[test]
+    fn dxil_sm6_vertex_pixel_and_compute_execute_on_live_vulkan_1_4() {
+        let _gpu_guard = crate::gpu_test_lock();
+        let Ok(vk_dev) = VulkanDevice::new_best_hardware_wsi(None) else {
+            return;
+        };
+        let mut exec = D3d12VkExecutor::new(vk_dev).expect("executor");
+
+        let (vs, _) = compile_dxbc_to_spirv(
+            &build_m8_dxil_vertex_dxbc(),
+            "dxil_vs_live",
+            WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("compile DXIL VS");
+        let (ps, _) = compile_dxbc_to_spirv(
+            &build_m8_dxil_pixel_dxbc(),
+            "dxil_ps_live",
+            WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("compile DXIL PS");
+        let (cs, _) = compile_dxbc_to_spirv(
+            &build_m8_dxil_compute_dxbc(),
+            "dxil_cs_live",
+            WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("compile DXIL CS");
+
+        let to_spec = |b: &al_shader::DxbcSpirvBinding| D3d12ExecShaderBindingSpec {
+            kind: binding_kind_to_exec_code(b.kind),
+            register: b.register,
+            spirv_binding: b.spirv_binding,
+        };
+        let mut gfx_bindings: Vec<D3d12ExecShaderBindingSpec> = vs
+            .bindings
+            .iter()
+            .chain(ps.bindings.iter())
+            .map(to_spec)
+            .collect();
+        gfx_bindings.sort_by_key(|b| b.spirv_binding);
+        gfx_bindings.dedup_by_key(|b| b.spirv_binding);
+
+        let cmp_bindings: Vec<D3d12ExecShaderBindingSpec> =
+            cs.bindings.iter().map(to_spec).collect();
+
+        let mut vb_bytes = Vec::new();
+        for (px, py, u, v) in [
+            (-0.8f32, -0.8f32, 0.25f32, 0.25f32),
+            (0.8, -0.8, 0.75, 0.25),
+            (0.0, 0.8, 0.5, 0.75),
+        ] {
+            for f in [px, py, 0.0, 1.0, u, v] {
+                vb_bytes.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let mut cbv_bytes = Vec::new();
+        for f in [1.0f32, 0.0, 0.0, 0.0] {
+            cbv_bytes.extend_from_slice(&f.to_le_bytes());
+        }
+        let mut tex_src = Vec::new();
+        for _ in 0..16 {
+            tex_src.extend_from_slice(&[220u8, 120, 48, 255]);
+        }
+        let mut cmp_cbv = Vec::new();
+        for f in [3.0f32, 0.0, 0.0, 0.0] {
+            cmp_cbv.extend_from_slice(&f.to_le_bytes());
+        }
+        let mut cmp_in = Vec::new();
+        for i in 0..8u32 {
+            cmp_in.extend_from_slice(&(i as f32 + 2.0).to_le_bytes());
+        }
+
+        let resources = vec![
+            D3d12ExecResourceSpec {
+                id: 1,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256,
+                    is_upload: true,
+                    is_readback: false,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 2,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256,
+                    is_upload: true,
+                    is_readback: false,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 6,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256,
+                    is_upload: true,
+                    is_readback: false,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 3,
+                kind: D3d12ExecResourceKind::Texture2D {
+                    width: 4,
+                    height: 4,
+                    mip_levels: 1,
+                    dxgi_format: 28,
+                    is_depth: false,
+                    is_rtv: false,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 4,
+                kind: D3d12ExecResourceKind::Texture2D {
+                    width: 64,
+                    height: 64,
+                    mip_levels: 1,
+                    dxgi_format: 28,
+                    is_depth: false,
+                    is_rtv: true,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 5,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 64 * 64 * 4,
+                    is_upload: false,
+                    is_readback: true,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 10,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256,
+                    is_upload: true,
+                    is_readback: false,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 11,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256,
+                    is_upload: false,
+                    is_readback: false,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 12,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256,
+                    is_upload: false,
+                    is_readback: true,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 13,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256,
+                    is_upload: true,
+                    is_readback: false,
+                },
+                placed_heap: None,
+            },
+        ];
+
+        let mut rtfs = [0u32; 8];
+        rtfs[0] = 28;
+        let gfx_pso = D3d12ExecGraphicsPsoSpec {
+            id: 100,
+            vs_spirv: vs.spirv.words,
+            ps_spirv: Some(ps.spirv.words),
+            bindings: gfx_bindings,
+            vs_inputs: vec![("POSITION".to_owned(), 0, 0), ("TEXCOORD".to_owned(), 0, 1)],
+            input_elements: vec![
+                D3d12ExecInputElement {
+                    semantic_name: "POSITION".to_owned(),
+                    semantic_index: 0,
+                    dxgi_format: 2,
+                    input_slot: 0,
+                    aligned_byte_offset: 0,
+                    input_slot_class: 0,
+                    instance_data_step_rate: 0,
+                },
+                D3d12ExecInputElement {
+                    semantic_name: "TEXCOORD".to_owned(),
+                    semantic_index: 0,
+                    dxgi_format: 16,
+                    input_slot: 0,
+                    aligned_byte_offset: 16,
+                    input_slot_class: 0,
+                    instance_data_step_rate: 0,
+                },
+            ],
+            fill_mode: 3,
+            cull_mode: 1,
+            front_ccw: false,
+            depth_bias: 0,
+            slope_scaled_depth_bias: 0.0,
+            depth_enable: false,
+            depth_write: false,
+            depth_func: 2,
+            blend_enable: [false; 8],
+            src_blend: [2; 8],
+            dst_blend: [1; 8],
+            blend_op: [1; 8],
+            src_blend_alpha: [2; 8],
+            dst_blend_alpha: [1; 8],
+            blend_op_alpha: [1; 8],
+            write_mask: [0xF; 8],
+            num_rts: 1,
+            rtv_formats: rtfs,
+            dsv_format: 0,
+        };
+        let cmp_pso = D3d12ExecComputePsoSpec {
+            id: 200,
+            cs_spirv: cs.spirv.words,
+            bindings: cmp_bindings,
+        };
+
+        let cmds = vec![
+            D3d12ExecCommand::CopyBufferToTexture {
+                dst_tex_id: 3,
+                dst_mip: 0,
+                dst_x: 0,
+                dst_y: 0,
+                src_buf_id: 6,
+                src_offset: 0,
+                row_pitch: 16,
+                width: 4,
+                height: 4,
+            },
+            D3d12ExecCommand::ClearRtv {
+                resource_id: 4,
+                mip_slice: 0,
+                color: [0.02, 0.02, 0.04, 1.0],
+            },
+            D3d12ExecCommand::SetRenderTargets {
+                rtvs: vec![(4, 0)],
+                dsv: None,
+            },
+            D3d12ExecCommand::SetViewports(vec![[0.0, 0.0, 64.0, 64.0, 0.0, 1.0]]),
+            D3d12ExecCommand::SetScissors(vec![[0, 0, 64, 64]]),
+            D3d12ExecCommand::SetTopology(4),
+            D3d12ExecCommand::SetVertexBuffers {
+                start_slot: 0,
+                views: vec![(2, 0, 24)],
+            },
+            D3d12ExecCommand::DrawInstanced {
+                pso_id: 100,
+                bindings: vec![
+                    D3d12ExecBoundSlot {
+                        spirv_binding: 0,
+                        kind: 0,
+                        stages: VK_SHADER_STAGE_VERTEX_BIT,
+                        payload: D3d12ExecResolvedBinding::UniformBuffer {
+                            resource_id: 1,
+                            offset: 0,
+                            size: 256,
+                        },
+                    },
+                    D3d12ExecBoundSlot {
+                        spirv_binding: 16,
+                        kind: 1,
+                        stages: VK_SHADER_STAGE_FRAGMENT_BIT,
+                        payload: D3d12ExecResolvedBinding::TextureSrv {
+                            resource_id: 3,
+                            most_detailed_mip: 0,
+                            mip_levels: 1,
+                        },
+                    },
+                    D3d12ExecBoundSlot {
+                        spirv_binding: 48,
+                        kind: 3,
+                        stages: VK_SHADER_STAGE_FRAGMENT_BIT,
+                        payload: D3d12ExecResolvedBinding::Sampler {
+                            filter: 0x15,
+                            address_u: 3,
+                            address_v: 3,
+                            address_w: 3,
+                            mip_lod_bias: 0.0,
+                            max_anisotropy: 1,
+                            comparison_func: 1,
+                            min_lod: 0.0,
+                            max_lod: 1.0,
+                        },
+                    },
+                ],
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            D3d12ExecCommand::CopyTextureToBuffer {
+                dst_buf_id: 5,
+                dst_offset: 0,
+                row_pitch: 64 * 4,
+                width: 64,
+                height: 64,
+                src_tex_id: 4,
+                src_mip: 0,
+            },
+            D3d12ExecCommand::Dispatch {
+                pso_id: 200,
+                bindings: vec![
+                    D3d12ExecBoundSlot {
+                        spirv_binding: 0,
+                        kind: 0,
+                        stages: VK_SHADER_STAGE_COMPUTE_BIT,
+                        payload: D3d12ExecResolvedBinding::UniformBuffer {
+                            resource_id: 13,
+                            offset: 0,
+                            size: 256,
+                        },
+                    },
+                    D3d12ExecBoundSlot {
+                        spirv_binding: 16,
+                        kind: 2,
+                        stages: VK_SHADER_STAGE_COMPUTE_BIT,
+                        payload: D3d12ExecResolvedBinding::StorageBuffer {
+                            resource_id: 10,
+                            offset: 0,
+                            size: 256,
+                        },
+                    },
+                    D3d12ExecBoundSlot {
+                        spirv_binding: 64,
+                        kind: 4,
+                        stages: VK_SHADER_STAGE_COMPUTE_BIT,
+                        payload: D3d12ExecResolvedBinding::StorageBuffer {
+                            resource_id: 11,
+                            offset: 0,
+                            size: 256,
+                        },
+                    },
+                ],
+                x: 1,
+                y: 1,
+                z: 1,
+            },
+            D3d12ExecCommand::CopyBufferRegion {
+                dst_id: 12,
+                dst_offset: 0,
+                src_id: 11,
+                src_offset: 0,
+                num_bytes: 32,
+            },
+        ];
+
+        let out = exec
+            .execute_batch(
+                &resources,
+                &[
+                    (1, &cbv_bytes),
+                    (2, &vb_bytes),
+                    (6, &tex_src),
+                    (10, &cmp_in),
+                    (13, &cmp_cbv),
+                ],
+                &[(5, 64 * 64 * 4), (12, 32)],
+                &[gfx_pso],
+                &[cmp_pso],
+                &cmds,
+                None,
+            )
+            .expect("live DXIL batch");
+        assert_eq!(out.draw_calls, 1);
+        assert_eq!(out.compute_dispatches, 1);
+        let rt_bytes = &out.readback_buffers[0].1;
+        let bright_pixels = rt_bytes
+            .chunks_exact(4)
+            .filter(|px| px[0] > 100 && px[1] > 50)
+            .count();
+        assert!(
+            bright_pixels > 50,
+            "expected DXIL VS+PS pixels, got {bright_pixels}"
+        );
+
+        let cmp_bytes = &out.readback_buffers[1].1;
+        for i in 0..8usize {
+            let got = f32::from_le_bytes(cmp_bytes[i * 4..i * 4 + 4].try_into().unwrap());
+            let expected = (i as f32 + 2.0) * 3.0 + 1.0;
+            assert!(
+                (got - expected).abs() < 1e-4,
+                "DXIL compute lane {i}: got {got}, expected {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn placed_aliased_heap_and_cross_queue_timeline_fences_and_swapchain_work_live() {
+        let _gpu_guard = crate::gpu_test_lock();
+        let Ok(vk_dev) = VulkanDevice::new_best_hardware_wsi(None) else {
+            return;
+        };
+        let mut exec = D3d12VkExecutor::new(vk_dev).expect("executor");
+
+        exec.create_fence(1, 0).expect("fence");
+        exec.create_heap(D3d12ExecHeapSpec {
+            id: 50,
+            size_bytes: 4 * 1024 * 1024,
+            host_visible: false,
+        })
+        .expect("default heap");
+
+        let (tex_sz, tex_align) = exec
+            .query_resource_allocation_info(&D3d12ExecResourceKind::Texture2D {
+                width: 64,
+                height: 64,
+                mip_levels: 1,
+                dxgi_format: 28,
+                is_depth: false,
+                is_rtv: true,
+            })
+            .expect("query tex alloc info");
+        assert!(tex_sz >= 4096 && tex_align >= 4096);
+
+        let rt_offset = tex_align;
+        let src_data: Vec<u8> = (0..64u8).cycle().take(256).collect();
+        let copy_resources = vec![
+            D3d12ExecResourceSpec {
+                id: 1,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256,
+                    is_upload: true,
+                    is_readback: false,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 2,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256,
+                    is_upload: false,
+                    is_readback: false,
+                },
+                placed_heap: Some((50, 0)),
+            },
+        ];
+        exec.execute_batch_on_queue(
+            D3d12ExecQueueKind::Copy,
+            &copy_resources,
+            &[(1, &src_data)],
+            &[],
+            &[],
+            &[],
+            &[D3d12ExecCommand::CopyBufferRegion {
+                dst_id: 2,
+                dst_offset: 0,
+                src_id: 1,
+                src_offset: 0,
+                num_bytes: 256,
+            }],
+            &[],
+            &[(1, 1)],
+            false,
+            None,
+        )
+        .expect("COPY queue batch");
+
+        let cmp_resources = vec![D3d12ExecResourceSpec {
+            id: 3,
+            kind: D3d12ExecResourceKind::Buffer {
+                size_bytes: 256,
+                is_upload: false,
+                is_readback: true,
+            },
+            placed_heap: None,
+        }];
+        exec.execute_batch_on_queue(
+            D3d12ExecQueueKind::Compute,
+            &cmp_resources,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[D3d12ExecCommand::CopyBufferRegion {
+                dst_id: 3,
+                dst_offset: 0,
+                src_id: 2,
+                src_offset: 0,
+                num_bytes: 256,
+            }],
+            &[(1, 1)],
+            &[(1, 2)],
+            false,
+            None,
+        )
+        .expect("COMPUTE queue batch");
+
+        let direct_resources = vec![
+            D3d12ExecResourceSpec {
+                id: 4,
+                kind: D3d12ExecResourceKind::Texture2D {
+                    width: 64,
+                    height: 64,
+                    mip_levels: 1,
+                    dxgi_format: 28,
+                    is_depth: false,
+                    is_rtv: true,
+                },
+                placed_heap: Some((50, rt_offset)),
+            },
+            D3d12ExecResourceSpec {
+                id: 5,
+                kind: D3d12ExecResourceKind::Texture2D {
+                    width: 64,
+                    height: 64,
+                    mip_levels: 1,
+                    dxgi_format: 28,
+                    is_depth: false,
+                    is_rtv: true,
+                },
+                placed_heap: Some((50, rt_offset)),
+            },
+        ];
+        exec.execute_batch_on_queue(
+            D3d12ExecQueueKind::Direct,
+            &direct_resources,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[
+                D3d12ExecCommand::ClearRtv {
+                    resource_id: 4,
+                    mip_slice: 0,
+                    color: [0.1, 0.2, 0.8, 1.0],
+                },
+                D3d12ExecCommand::AliasingBarrier {
+                    before_id: 4,
+                    after_id: 5,
+                },
+                D3d12ExecCommand::ClearRtv {
+                    resource_id: 5,
+                    mip_slice: 0,
+                    color: [0.25, 0.85, 0.35, 1.0],
+                },
+            ],
+            &[(1, 2)],
+            &[(1, 3)],
+            false,
+            None,
+        )
+        .expect("DIRECT queue batch");
+
+        exec.fence_wait_cpu(1, 3).expect("wait timeline fence=3");
+        assert!(exec.fence_completed_value(1).expect("val") >= 3);
+        let rb = exec
+            .readback_buffer_bytes_wait(3, 256)
+            .expect("readback copied placed bytes");
+        assert_eq!(rb, src_data);
+        let (bound, fallback) = exec.placed_stats();
+        assert!(
+            bound >= 3 && fallback == 0,
+            "bound={bound} fallback={fallback}"
+        );
+
+        exec.create_swapchain(
+            900,
+            &LiveSwapchainConfig {
+                target: SwapchainSurfaceTarget::ManagedOsOrHeadless {
+                    title: "Executor Swapchain Test".to_owned(),
+                    force_headless: true,
+                },
+                width: 64,
+                height: 64,
+                buffer_count: 3,
+                preferred_present_mode: PresentMode::Fifo,
+            },
+        )
+        .expect("create executor swapchain");
+        let (outcome, cap, metrics) = exec
+            .present_swapchain(900, 5, true)
+            .expect("present placed RT5");
+        assert_eq!(outcome, SwapchainPresentOutcome::Presented);
+        assert_eq!(metrics.frames_presented, 1);
+        let (rgba, cw, ch) = cap.expect("captured rgba8");
+        assert_eq!((cw, ch), (64, 64));
+        assert!(
+            rgba[1] > 180 && rgba[0] < 100,
+            "expected green RT5 blit, got {:?}",
+            &rgba[..4]
+        );
+        exec.destroy_swapchain(900);
+        exec.destroy_heap(50);
+        exec.destroy_fence(1);
+    }
+
+    #[test]
+    fn cpu_auto_routes_dxbc_vs_dxil_containers_into_pso_specs() {
+        let sm5_vs = al_shader::build_m8_3d_vertex_dxbc();
+        let sm5_ps = al_shader::build_m8_3d_pixel_dxbc();
+        let dxil_vs = build_m8_dxil_vertex_dxbc();
+        let dxil_ps = build_m8_dxil_pixel_dxbc();
+        let dxil_cs = build_m8_dxil_compute_dxbc();
+
+        let (gfx_sm5, vk_sm5, pk_sm5) = D3d12ExecGraphicsPsoSpec::from_shader_containers(
+            1,
+            &sm5_vs,
+            Some(&sm5_ps),
+            WaveTarget::Wave32,
+            Vec::new(),
+            3,
+            3,
+            false,
+            0,
+            0.0,
+            true,
+            true,
+            2,
+            [false; 8],
+            [2; 8],
+            [1; 8],
+            [1; 8],
+            [2; 8],
+            [1; 8],
+            [1; 8],
+            [0xF; 8],
+            1,
+            [28; 8],
+            0,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("auto-route SM5 graphics PSO");
+        assert_eq!(vk_sm5, D3d12ShaderContainerKind::DxbcSm5);
+        assert_eq!(pk_sm5, Some(D3d12ShaderContainerKind::DxbcSm5));
+        assert_eq!(gfx_sm5.vs_spirv.first().copied(), Some(0x0723_0203));
+
+        let (gfx_dxil, vk_dxil, pk_dxil) = D3d12ExecGraphicsPsoSpec::from_shader_containers(
+            2,
+            &dxil_vs,
+            Some(&dxil_ps),
+            WaveTarget::Wave32,
+            Vec::new(),
+            3,
+            3,
+            false,
+            0,
+            0.0,
+            true,
+            true,
+            2,
+            [false; 8],
+            [2; 8],
+            [1; 8],
+            [1; 8],
+            [2; 8],
+            [1; 8],
+            [1; 8],
+            [0xF; 8],
+            1,
+            [28; 8],
+            0,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("auto-route DXIL graphics PSO");
+        assert_eq!(vk_dxil, D3d12ShaderContainerKind::DxilContainer);
+        assert_eq!(pk_dxil, Some(D3d12ShaderContainerKind::DxilContainer));
+        assert_eq!(gfx_dxil.vs_spirv.first().copied(), Some(0x0723_0203));
+
+        let (cmp_dxil, ck) = D3d12ExecComputePsoSpec::from_shader_container(
+            3,
+            &dxil_cs,
+            WaveTarget::Wave64,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("auto-route DXIL compute PSO");
+        assert_eq!(ck, D3d12ShaderContainerKind::DxilContainer);
+        assert_eq!(cmp_dxil.cs_spirv.first().copied(), Some(0x0723_0203));
+        assert!(detect_shader_container_kind(b"BAD!").is_err());
+    }
+
+    #[test]
+    fn vertex_input_respects_per_instance_slot_class() {
+        let elements = vec![
+            D3d12ExecInputElement {
+                semantic_name: "POSITION".to_owned(),
+                semantic_index: 0,
+                dxgi_format: 6,
+                input_slot: 0,
+                aligned_byte_offset: 0,
+                input_slot_class: 0,
+                instance_data_step_rate: 0,
+            },
+            D3d12ExecInputElement {
+                semantic_name: "TEXCOORD".to_owned(),
+                semantic_index: 2,
+                dxgi_format: 42,
+                input_slot: 1,
+                aligned_byte_offset: 0,
+                input_slot_class: 1,
+                instance_data_step_rate: 1,
+            },
+        ];
+        let vs_inputs = vec![("POSITION".to_owned(), 0, 0), ("TEXCOORD".to_owned(), 2, 1)];
+        let mut vb_strides = BTreeMap::new();
+        vb_strides.insert(0, 64);
+        vb_strides.insert(1, 4);
+        let (bindings, attrs) = build_vertex_input_descs(&elements, &vs_inputs, &vb_strides);
+        assert_eq!(bindings.len(), 2);
+        assert_eq!(bindings[0].binding, 0);
+        assert_eq!(bindings[0].stride, 64);
+        assert_eq!(bindings[0].input_rate, VK_VERTEX_INPUT_RATE_VERTEX);
+        assert_eq!(bindings[1].binding, 1);
+        assert_eq!(bindings[1].stride, 4);
+        assert_eq!(bindings[1].input_rate, VK_VERTEX_INPUT_RATE_INSTANCE);
+        assert_eq!(attrs.len(), 2);
+        assert_eq!(attrs[1].location, 1);
+        assert_eq!(attrs[1].binding, 1);
+    }
+
+    #[test]
+    fn per_queue_timeline_trackers_and_failed_submit_do_not_deadlock() {
+        assert_eq!(queue_kind_slot(D3d12ExecQueueKind::Direct), 0);
+        assert_eq!(queue_kind_slot(D3d12ExecQueueKind::Compute), 1);
+        assert_eq!(queue_kind_slot(D3d12ExecQueueKind::Copy), 2);
+
+        let _gpu_guard = crate::gpu_test_lock();
+        let Ok(vk_dev) = VulkanDevice::new_best_hardware_wsi(None) else {
+            return;
+        };
+        let mut exec = D3d12VkExecutor::new(vk_dev).expect("executor");
+        exec.create_fence(10, 0).expect("fence 10");
+
+        let err = exec.execute_batch_on_queue(
+            D3d12ExecQueueKind::Direct,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[(9999, 1)],
+            false,
+            None,
+        );
+        assert!(err.is_err());
+        assert_eq!(exec.exec_tracker_seqs, [0, 0, 0]);
+
+        exec.queue_signal(D3d12ExecQueueKind::Direct, &[], 10, 5)
+            .expect("signal 5 on direct");
+        exec.queue_signal(D3d12ExecQueueKind::Copy, &[], 10, 5)
+            .expect("duplicate signal 5 on copy");
+        exec.wait_all_pending_submissions()
+            .expect("wait all 3 queue trackers");
+        assert_eq!(exec.exec_tracker_seqs, [1, 0, 1]);
+        assert!(exec.fence_completed_value(10).expect("val") >= 5);
+        exec.destroy_fence(10);
+    }
+
+    #[test]
+    fn batch_descriptor_pool_budget_accounts_for_bindless_compute_graphics_and_multi_binding_psos()
+    {
+        let mut cmp_budget = BatchDescriptorPoolBudget::default();
+        for _ in 0..64 {
+            cmp_budget.add_layout([1, 2, BINDLESS_DESCRIPTOR_ARRAY_CAPACITY, 0], true);
+        }
+        assert_eq!(cmp_budget.set_count, 64);
+        assert_eq!(cmp_budget.ubo_cnt, 64);
+        assert_eq!(cmp_budget.ssbo_cnt, 128);
+        assert_eq!(cmp_budget.img_cnt, 64 * BINDLESS_DESCRIPTOR_ARRAY_CAPACITY);
+        assert_eq!(cmp_budget.samp_cnt, 0);
+        assert!(cmp_budget.needs_update_after_bind);
+
+        let mut gfx_budget = BatchDescriptorPoolBudget::default();
+        for _ in 0..64 {
+            gfx_budget.add_layout([8, 0, 12, 4], false);
+        }
+        assert_eq!(gfx_budget.set_count, 64);
+        assert_eq!(gfx_budget.ubo_cnt, 512);
+        assert_eq!(gfx_budget.img_cnt, 768);
+        assert_eq!(gfx_budget.samp_cnt, 256);
+        assert!(!gfx_budget.needs_update_after_bind);
+    }
+
+    #[test]
+    fn for_each_srv_texture_id_visits_top_level_and_nested_descriptor_arrays() {
+        let slots = vec![
+            D3d12ExecBoundSlot {
+                spirv_binding: 0,
+                kind: 0,
+                stages: 0x11,
+                payload: D3d12ExecResolvedBinding::UniformBuffer {
+                    resource_id: 99,
+                    offset: 0,
+                    size: 256,
+                },
+            },
+            D3d12ExecBoundSlot {
+                spirv_binding: 16,
+                kind: 1,
+                stages: 0x10,
+                payload: D3d12ExecResolvedBinding::TextureSrv {
+                    resource_id: 3,
+                    most_detailed_mip: 0,
+                    mip_levels: 1,
+                },
+            },
+            D3d12ExecBoundSlot {
+                spirv_binding: 48,
+                kind: 5,
+                stages: 0x10,
+                payload: D3d12ExecResolvedBinding::DescriptorArray(vec![
+                    (
+                        0,
+                        D3d12ExecResolvedBinding::TextureSrv {
+                            resource_id: 7,
+                            most_detailed_mip: 0,
+                            mip_levels: 1,
+                        },
+                    ),
+                    (
+                        1,
+                        D3d12ExecResolvedBinding::StorageBuffer {
+                            resource_id: 88,
+                            offset: 0,
+                            size: 64,
+                        },
+                    ),
+                    (
+                        2,
+                        D3d12ExecResolvedBinding::TextureSrv {
+                            resource_id: 11,
+                            most_detailed_mip: 0,
+                            mip_levels: 1,
+                        },
+                    ),
+                ]),
+            },
+        ];
+
+        let mut visited = Vec::new();
+        for_each_srv_texture_id(&slots, |id| visited.push(id));
+        assert_eq!(visited, vec![3, 7, 11]);
+    }
+}

@@ -1437,6 +1437,10 @@ pub struct VulkanAdapterInfo {
     pub min_storage_buffer_offset_alignment: u64,
     pub timestamp_compute_and_graphics: bool,
     pub timestamp_period_ns_bits: u32,
+    pub pipeline_cache_uuid: [u8; 16],
+    pub graphics_timestamp_valid_bits: u32,
+    pub compute_timestamp_valid_bits: u32,
+    pub transfer_timestamp_valid_bits: u32,
     pub ray_tracing_supported: bool,
     pub vk_khr_swapchain: bool,
     pub vk_ext_hdr_metadata: bool,
@@ -1847,6 +1851,16 @@ pub(crate) fn inspect_physical_device(
         == AsyncComputeTopology::DedicatedFamily)
         .then_some(async_compute_selection.compute_family);
 
+    let graphics_timestamp_valid_bits = qfs
+        .get(graphics_queue_family as usize)
+        .map_or(0, |q| q.timestamp_valid_bits);
+    let compute_timestamp_valid_bits = qfs
+        .get(async_compute_selection.compute_family as usize)
+        .map_or(0, |q| q.timestamp_valid_bits);
+    let transfer_timestamp_valid_bits = async_transfer_queue_family
+        .and_then(|idx| qfs.get(idx as usize))
+        .map_or(graphics_timestamp_valid_bits, |q| q.timestamp_valid_bits);
+
     let mut mem_props2: VkPhysicalDeviceMemoryProperties2 = unsafe { zeroed() };
     mem_props2.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
     unsafe { (fns.get_physical_device_memory_properties2)(phys, &mut mem_props2) };
@@ -1900,6 +1914,10 @@ pub(crate) fn inspect_physical_device(
         min_storage_buffer_offset_alignment: props2.properties.min_storage_buffer_offset_alignment,
         timestamp_compute_and_graphics: props2.properties.timestamp_compute_and_graphics == VK_TRUE,
         timestamp_period_ns_bits: props2.properties.timestamp_period.to_bits(),
+        pipeline_cache_uuid: props2.properties.pipeline_cache_uuid,
+        graphics_timestamp_valid_bits,
+        compute_timestamp_valid_bits,
+        transfer_timestamp_valid_bits,
         ray_tracing_supported,
         vk_khr_swapchain,
         vk_ext_hdr_metadata,

@@ -42,7 +42,7 @@ use al_loader::{
 };
 use al_rhi::{
     drain_linux_virtual_hwnd_events, linux_virtual_hwnd_key_down, register_linux_virtual_hwnd,
-    unregister_linux_virtual_hwnd, update_linux_virtual_hwnd_extent,
+    resolve_cache_root, unregister_linux_virtual_hwnd, update_linux_virtual_hwnd_extent,
     update_linux_virtual_hwnd_title, GraphicsDevice, VirtualWindowEvent, VulkanDevice,
 };
 use al_shader::LocalShaderCache;
@@ -7015,9 +7015,6 @@ pub(super) fn run_native_linux64(
         .collect();
     let vk_budget_bytes = budget.budget_bytes;
 
-    let uniq = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
     let next_handle = Arc::new(AtomicU64::new(0x5000_0000));
     let threading = Arc::new(ThreadingRuntime::new(Arc::clone(&next_handle)));
     let vfs = Arc::new(VfsRouter::new(Arc::new(AtomicU64::new(0x6000_0000))));
@@ -7026,7 +7023,7 @@ pub(super) fn run_native_linux64(
             let _ = vfs.mount_root("T:\\", exe_dir);
         }
     }
-    let cache_dir = std::env::temp_dir().join(format!("al_ext_exec_linux_alsc_{uniq}"));
+    let cache_dir = resolve_cache_root().join("alsc");
     let shader_cache = Arc::new(LocalShaderCache::new(&cache_dir)?);
     let d3d12_com = D3D12ComBridge::new(
         caps,
@@ -7582,7 +7579,7 @@ pub(super) fn run_native_linux64(
     let (captured_png_dimensions, captured_non_black_pixels, captured_png_sha256) = match cap_res {
         Ok(v) => v,
         Err(err) => {
-            let _ = fs::remove_dir_all(&cache_dir);
+            let _ = env.d3d12_com.flush_pipeline_cache();
             drop(env);
             drop(seh_table);
             drop(mapped);
@@ -7599,7 +7596,9 @@ pub(super) fn run_native_linux64(
     let tls_callbacks_executed = env.tls_callback_vas.len();
     let seh_unwind_entries = seh_table.unwind_entry_count();
 
-    let _ = fs::remove_dir_all(&cache_dir);
+    let _ = env.d3d12_com.flush_pipeline_cache();
+    let d3d12_stats = env.d3d12_com.stats();
+    let exec_cache_stats = env.d3d12_com.cache_stats();
     drop(env);
     drop(seh_table);
     drop(mapped);
@@ -7643,6 +7642,9 @@ pub(super) fn run_native_linux64(
         captured_png_dimensions,
         captured_non_black_pixels,
         captured_png_sha256,
+        dxbc_cache_hits: d3d12_stats.dxbc_cache_hits,
+        dxbc_cache_misses: d3d12_stats.dxbc_cache_misses,
+        exec_cache_stats,
         rows_lost,
         wall_time_us: wall_start.elapsed().as_micros() as u64,
         snapshot: snap,
