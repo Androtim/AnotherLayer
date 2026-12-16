@@ -300,6 +300,17 @@
       "runtime_fps_label": "RTX 4060 Ti 1080p/1440p/4K Matrix Verified (Multi-Vendor Queued)"
     },
     {
+      "id": "rig9-nvidia-rtx3070-laptop-praisser",
+      "label": "NVIDIA RTX 3070 Laptop GPU 8 GB (Praisser) / Ryzen 7 6800H",
+      "os": "Windows 11 (16 GB RAM)",
+      "backends": ["Vulkan 1.4.357", "DirectX 12 (SM 6.7 / DXR 3)"],
+      "m2_bringup_status": "pass",
+      "m2_bringup_label": "VERIFIED: 30-Min Soak (6/6, +0.0000 MiB/min Healthy) + Compat READY",
+      "m4_rayquery_note": "Verified by Praisser on Windows 11 + AMD Ryzen 7 6800H (16 GB RAM) + NVIDIA GeForce RTX 3070 Laptop GPU 8 GB (vendor=0x10de, device=0x24dd, Vulkan 1.4.357, D3D12 SM 6.7 / DXR Tier 3): --compat-report READY (Wave32, hardware_ray_query, 7,250.0 MiB VRAM budget, WASAPI 48 kHz, xinput1_4.dll 1 slot) and full 30-min --m5-30min-soak PASS (1,800.0s, 31 samples, 6/6 recoveries, live_budget=7,250.0 MiB, baseline=4,366.61 MiB, peak=6,268.40 MiB under +1,920.0 MiB surges, min_headroom=864.68 MiB, peak_pressure=0.465, 106 evictions, 181 4 KiB pool hits saving 11.12 MiB, 1,311 timeline fences, steady_ols=+0.0000 MiB/min Healthy, 0 OOM, 0 device-lost, rows_lost=0 -> progress/traces/m5-soak-praisser-rtx3070-laptop.json)",
+      "runtime_fps_status": "in_progress",
+      "runtime_fps_label": "RTX 4060 Ti 1080p/1440p/4K Matrix Verified (Multi-Vendor Queued)"
+    },
+    {
       "id": "rig3-amd-rx7900xtx",
       "label": "AMD RX 7900 XTX 24 GB / i7-10700K",
       "os": "Windows + Linux (64-bit)",
