@@ -1,0 +1,12 @@
+[package]
+name = "al-rhi"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+al-core = { path = "../al-core" }
+al-bench = { path = "../al-bench" }
+al-shader = { path = "../al-shader" }

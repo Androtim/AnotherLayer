@@ -2,13 +2,13 @@
 resolver = "2"
 members = [
     "xtask",
-    "crates/rexs-core",
-    "crates/rexs-loader",
-    "crates/rexs-shader",
-    "crates/rexs-rhi",
-    "crates/rexs-hle",
-    "crates/rexs-runtime",
-    "crates/rexs-bench",
+    "crates/al-core",
+    "crates/al-loader",
+    "crates/al-shader",
+    "crates/al-rhi",
+    "crates/al-hle",
+    "crates/al-runtime",
+    "crates/al-bench",
 ]
 
 [workspace.package]

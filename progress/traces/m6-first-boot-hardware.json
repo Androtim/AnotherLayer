@@ -7,7 +7,7 @@
   "event_count": 186,
   "provenance": {
     "brand": "AnotherLayer",
-    "build_commit": "rexs-m6-boot",
+    "build_commit": "al-m6-boot",
     "crate_version": "0.1.0",
     "target_os": "windows",
     "target_arch": "x86_64",

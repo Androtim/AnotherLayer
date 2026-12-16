@@ -1,0 +1,15 @@
+[package]
+name = "al-runtime"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+al-bench = { path = "../al-bench" }
+al-core = { path = "../al-core" }
+al-hle = { path = "../al-hle" }
+al-loader = { path = "../al-loader" }
+al-rhi = { path = "../al-rhi" }
+al-shader = { path = "../al-shader" }

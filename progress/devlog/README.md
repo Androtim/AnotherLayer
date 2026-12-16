@@ -47,7 +47,7 @@ This directory stores structured daily engineering logs (`YYYY-MM-DD.json`) rend
       "subsystem": "Loader",
       "title": "Short item title",
       "detail": "Factual description of implementation and test coverage.",
-      "artifact": "crates/rexs-loader/src/lib.rs"
+      "artifact": "crates/al-loader/src/lib.rs"
     }
   ],
   "verified": [

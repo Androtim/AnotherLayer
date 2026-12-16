@@ -32,12 +32,12 @@
 - [Entry #14 — 2026-12-15: Stage 5/6 Dynamic PSO Cache, Descriptor Pool Ring, 120-Frame Blend/Depth Matrix, `GameInput#1` / Window Shims & Parallel Test Race Fix (`M4`/`M5`, Block G)](#entry-14--2026-12-15-stage-56-dynamic-pso-cache-descriptor-pool-ring-120-frame-blenddepth-matrix-gameinput1--window-shims--parallel-test-race-fix-m4m5-block-g)
 - [Entry #15 — 2026-12-15: Stage 6 (`M5`) Complete — Binary PM4 Command-Packet Decoder, 128 B + BDA Root-Argument Spilling & GPU Indirect-Draw Safety Pre-Clamping (`M5`, Block H)](#entry-15--2026-12-15-stage-6-m5-complete--binary-pm4-command-packet-decoder-128-b--bda-root-argument-spilling--gpu-indirect-draw-safety-pre-clamping-m5-block-h)
 - [Entry #16 — 2026-12-15: Stage 5 (`M4`) Core Backends — `WASAPI` Live Audio Sink, Win32 `XInput` Poller, Studio BT.709 `NV12`/`YUV420p` Decoder, Kernel Sync/Timers, Sandboxed Storage & `32 GB` Soak Warmup Fix (`M4-G1`/`M4-G2`, Block I)](#entry-16--2026-12-15-stage-5-m4-core-backends--wasapi-live-audio-sink-win32-xinput-poller-studio-bt709-nv12yuv420p-decoder-kernel-synctimers-sandboxed-storage--32-gb-soak-warmup-fix-m4-g1m4-g2-block-i)
-- [Entry #17 — 2026-12-15: Stage 7 (`M6`) First-Boot Bring-Up — Full Multi-Threaded 60-Frame All-8-Crates Boot Harness (`rexs-m6-boot`, Block J)](#entry-17--2026-12-15-stage-7-m6-first-boot-bring-up--full-multi-threaded-60-frame-all-8-crates-boot-harness-rexs-m6-boot-block-j)
+- [Entry #17 — 2026-12-15: Stage 7 (`M6`) First-Boot Bring-Up — Full Multi-Threaded 60-Frame All-8-Crates Boot Harness (`al-m6-boot`, Block J)](#entry-17--2026-12-15-stage-7-m6-first-boot-bring-up--full-multi-threaded-60-frame-all-8-crates-boot-harness-al-m6-boot-block-j)
 - [Entry #18 — 2026-12-15: Stage 7 (`M6`) Graphics & Shader Readiness — Deferred MRT G-Buffer, Extended RDNA2 Ops & Dynamic Vertex Ring (`--m6-mrt-deferred`, Block K)](#entry-18--2026-12-15-stage-7-m6-graphics--shader-readiness--deferred-mrt-g-buffer-extended-rdna2-ops--dynamic-vertex-ring---m6-mrt-deferred-block-k)
 - [Entry #19 — 2026-12-15: Stage 7 (`M6`) Multi-Queue Async Compute Overlap, Dynamic Mip-Chain VRAM Streaming & 120-Second Continuous Endurance Run (`--m6-async-endurance`, Block L)](#entry-19--2026-12-15-stage-7-m6-multi-queue-async-compute-overlap-dynamic-mip-chain-vram-streaming--120-second-continuous-endurance-run---m6-async-endurance-block-l)
 - [Entry #20 — 2026-12-16: Stage 7 (`M6`) Stutter-Free Shader Pipeline — Multi-Threaded Compiler Pool, Async PSO Pre-Warming & Sanitized Crash Diagnostics (`--m6-async-shader-pool`, Block M)](#entry-20--2026-12-16-stage-7-m6-stutter-free-shader-pipeline--multi-threaded-compiler-pool-async-pso-pre-warming--sanitized-crash-diagnostics---m6-async-shader-pool-block-m)
 - [Entry #21 — 2026-12-16: Stage 7 (`M6`) HDR Post-Processing & Closed-Loop Dynamic Resolution Scaling (`--m6-hdr-drs`, Block N)](#entry-21--2026-12-16-stage-7-m6-hdr-post-processing--closed-loop-dynamic-resolution-scaling---m6-hdr-drs-block-n)
-- [Entry #22 — 2026-12-16: Stage 7 (`M6`) Guest Virtual Memory & Win64 Heap (`W^X`), RDNA2 Subgroup Ballot / Wave Reductions & Unified `rexs-run` CLI (Block O)](#entry-22--2026-12-16-stage-7-m6-guest-virtual-memory--win64-heap-wx-rdna2-subgroup-ballot--wave-reductions--unified-rexs-run-cli-block-o)
+- [Entry #22 — 2026-12-16: Stage 7 (`M6`) Guest Virtual Memory & Win64 Heap (`W^X`), RDNA2 Subgroup Ballot / Wave Reductions & Unified `al-run` CLI (Block O)](#entry-22--2026-12-16-stage-7-m6-guest-virtual-memory--win64-heap-wx-rdna2-subgroup-ballot--wave-reductions--unified-al-run-cli-block-o)
 - [Entry #23 — 2026-12-16: Stage 7 (`M6`) 2-Cascade Directional Soft Shadow Maps (`CSM + 3×3 PCF`), `vkCmdDispatchIndirect` Pre-Clamping & Hardened `xtask policy` (Block P)](#entry-23--2026-12-16-stage-7-m6-2-cascade-directional-soft-shadow-maps-csm--33-pcf-vkcmddispatchindirect-pre-clamping--hardened-xtask-policy-block-p)
 - [Entry #24 — 2026-12-16: Stage 7 (`M6`) GPU-Driven Frustum + Hi-Z Depth Pyramid Occlusion Culling & Multi-Threaded Guest Sync (`SRWLock`, `ConditionVariableSRW`, `WaitOnAddress`) (Block Q)](#entry-24--2026-12-16-stage-7-m6-gpu-driven-frustum--hi-z-depth-pyramid-occlusion-culling--multi-threaded-guest-sync-srwlock-conditionvariablesrw-waitonaddress-block-q)
 - [Specifications, Citations & Credits](#specifications-citations--credits)
@@ -54,12 +54,12 @@ Instead of placing all code inside one giant crate (which slows down compiles an
 
 ```mermaid
 flowchart LR
-    CORE["rexs-core (Leaf: Errors, CPU Flags, FlightRecorder)"]
-    LDR["rexs-loader (PE32+, .reloc, TLS, .pdata ISA)"]
-    RHI["rexs-rhi (Vulkan 1.4 + D3D12, GPU VA, Streaming, WSI)"]
-    SHD["rexs-shader (RDNA2 Decoder, SSA IR, SPIR-V 1.5)"]
-    HLE["rexs-hle (Win64 API-Sets + General GDK Runtime)"]
-    BENCH["rexs-bench (Telemetry Schema + Paired ABBA Stats)"]
+    CORE["al-core (Leaf: Errors, CPU Flags, FlightRecorder)"]
+    LDR["al-loader (PE32+, .reloc, TLS, .pdata ISA)"]
+    RHI["al-rhi (Vulkan 1.4 + D3D12, GPU VA, Streaming, WSI)"]
+    SHD["al-shader (RDNA2 Decoder, SSA IR, SPIR-V 1.5)"]
+    HLE["al-hle (Win64 API-Sets + General GDK Runtime)"]
+    BENCH["al-bench (Telemetry Schema + Paired ABBA Stats)"]
     XT["xtask (policy + devlog-check)"]
 
     CORE --> LDR
@@ -72,12 +72,12 @@ flowchart LR
 
 | Crate | Purpose | Core Files |
 | :--- | :--- | :--- |
-| **`rexs-core`** | Shared build info, structured `RexsError`, host CPU capability summary, and lossless 5-domain `FlightRecorder` (`rows_lost == 0`). | [`crates/rexs-core/src/telemetry.rs`](../crates/rexs-core/src/telemetry.rs) |
-| **`rexs-loader`** | From-scratch PE32+ parser, section/RVA mapper, `.reloc` applier, static TLS slot allocator, and eager `.pdata` AMD-ISA rewriter. | [`crates/rexs-loader/src/pdata_isa.rs`](../crates/rexs-loader/src/pdata_isa.rs) |
-| **`rexs-rhi`** | Thin backend seam (`Vulkan 1.3/1.4` + Windows `D3D12`), 2-level `64 KiB` GPU VA page table, `4 KiB` small-texture pool, async streaming, closed-loop VRAM recovery, HDR10/VRR swapchain, WSI, and OLS leak watchdog. | [`crates/rexs-rhi/src/lib.rs`](../crates/rexs-rhi/src/lib.rs) |
-| **`rexs-shader`** | RDNA2 (`GFX10.3`) machine-word decoder, typed SSA IR, stage de-merger, pre-CFG `Wave64 -> Wave32` / WWM lowering, inline `RayQuery`, structured CFG, and SPIR-V 1.5 emitter. | [`crates/rexs-shader/src/spirv.rs`](../crates/rexs-shader/src/spirv.rs) |
-| **`rexs-hle`** | Win64 API-Set / GDK import classifier (hundreds of public symbols across dozens of DLLs) and stateful runtime shims (`XMem`, `XAsync`, `XboxBvhBuilder`, `xg_xs`, `FidelityFX`, `AcpHal`/`xapu`, `Bink2`). | [`crates/rexs-hle/src/lib.rs`](../crates/rexs-hle/src/lib.rs) |
-| **`rexs-bench`** | Out-of-process JSON report generator (`schema_version: 1`), `FrameStats`, and paired `N >= 3` `A-B-B-A` evaluator. | [`crates/rexs-bench/src/abba.rs`](../crates/rexs-bench/src/abba.rs) |
+| **`al-core`** | Shared build info, structured `AlError`, host CPU capability summary, and lossless 5-domain `FlightRecorder` (`rows_lost == 0`). | [`crates/al-core/src/telemetry.rs`](../crates/al-core/src/telemetry.rs) |
+| **`al-loader`** | From-scratch PE32+ parser, section/RVA mapper, `.reloc` applier, static TLS slot allocator, and eager `.pdata` AMD-ISA rewriter. | [`crates/al-loader/src/pdata_isa.rs`](../crates/al-loader/src/pdata_isa.rs) |
+| **`al-rhi`** | Thin backend seam (`Vulkan 1.3/1.4` + Windows `D3D12`), 2-level `64 KiB` GPU VA page table, `4 KiB` small-texture pool, async streaming, closed-loop VRAM recovery, HDR10/VRR swapchain, WSI, and OLS leak watchdog. | [`crates/al-rhi/src/lib.rs`](../crates/al-rhi/src/lib.rs) |
+| **`al-shader`** | RDNA2 (`GFX10.3`) machine-word decoder, typed SSA IR, stage de-merger, pre-CFG `Wave64 -> Wave32` / WWM lowering, inline `RayQuery`, structured CFG, and SPIR-V 1.5 emitter. | [`crates/al-shader/src/spirv.rs`](../crates/al-shader/src/spirv.rs) |
+| **`al-hle`** | Win64 API-Set / GDK import classifier (hundreds of public symbols across dozens of DLLs) and stateful runtime shims (`XMem`, `XAsync`, `XboxBvhBuilder`, `xg_xs`, `FidelityFX`, `AcpHal`/`xapu`, `Bink2`). | [`crates/al-hle/src/lib.rs`](../crates/al-hle/src/lib.rs) |
+| **`al-bench`** | Out-of-process JSON report generator (`schema_version: 1`), `FrameStats`, and paired `N >= 3` `A-B-B-A` evaluator. | [`crates/al-bench/src/abba.rs`](../crates/al-bench/src/abba.rs) |
 | **`xtask`** | Zero-dependency policy scanner (`policy`) and progress/trace JSON validator (`devlog-check`). | [`xtask/src/main.rs`](../xtask/src/main.rs) |
 
 ### 1.2 Automated Guardrails (`xtask` + `cargo-deny` + Dual-OS CI)
@@ -98,9 +98,9 @@ flowchart LR
 ### The Problem in Plain Terms
 Both 64-bit Windows and 9th-generation Xbox Series software use Microsoft's **PE32+ (64-bit Portable Executable)** format [1]. Most x86-64 machine instructions inside a console binary are identical to standard Windows PC instructions—except for a small group of **AMD-only instructions** present on the console's Zen 2 processor (`CLZERO`, `EXTRQ`, `INSERTQ`, `MONITORX`, `MWAITX`) [2] that do **not** exist on Intel CPUs. When an Intel CPU hits those bytes, it triggers a **`#UD` (Undefined Instruction)** hardware fault. Catching `#UD` at runtime with a Windows Vectored Exception Handler (`VEH`) forces an expensive kernel round-trip on every single call.
 
-Instead, `crates/rexs-loader` parses the executable cleanly from byte zero, relocates pointers, sets up thread-local storage, and walks the entire function table **before execution starts** so those AMD-only sites are rewritten once upfront—leaving `99.9999%` of native code untouched at `100%` CPU speed and producing **`0` runtime `#UD` traps**.
+Instead, `crates/al-loader` parses the executable cleanly from byte zero, relocates pointers, sets up thread-local storage, and walks the entire function table **before execution starts** so those AMD-only sites are rewritten once upfront—leaving `99.9999%` of native code untouched at `100%` CPU speed and producing **`0` runtime `#UD` traps**.
 
-### 2.1 Exact PE32+ Header & RVA-to-File-Offset Math (`crates/rexs-loader/src/lib.rs`)
+### 2.1 Exact PE32+ Header & RVA-to-File-Offset Math (`crates/al-loader/src/lib.rs`)
 Every byte offset in `Pe64Image::parse` is bounds-checked against the raw file slice [1]:
 1. **DOS Header (`64` bytes):** Check magic `u16` at offset `0x00` == `0x5A4D` (`"MZ"`), then read `e_lfanew` (`u32`) at offset **`0x3C`**.
 2. **NT Signature + COFF Header (`4 + 20` bytes at `e_lfanew`):** Verify `"PE\0\0"` (`0x0000_4550`), then read `CoffHeader` (`machine = 0x8664` for AMD64, `number_of_sections`, `size_of_optional_header`).
@@ -112,12 +112,12 @@ Every byte offset in `Pe64Image::parse` is bounds-checked against the raw file s
    - Return `pointer_to_raw_data + delta` (checked against integer overflow).
 
 ### 2.2 Base Relocations (`DataDirectory[5]`) & Static TLS (`DataDirectory[9]`)
-- **`.reloc` (`crates/rexs-loader/src/reloc.rs`):** If an image cannot load at its preferred `ImageBase`, we compute `delta: i64 = actual_base.wrapping_sub(preferred_image_base) as i64`. `DataDirectory[5]` holds sequential `IMAGE_BASE_RELOCATION` blocks: an `8`-byte header (`page_rva: u32`, `block_size: u32`) followed by `(block_size - 8) / 2` packed `u16` entries:
+- **`.reloc` (`crates/al-loader/src/reloc.rs`):** If an image cannot load at its preferred `ImageBase`, we compute `delta: i64 = actual_base.wrapping_sub(preferred_image_base) as i64`. `DataDirectory[5]` holds sequential `IMAGE_BASE_RELOCATION` blocks: an `8`-byte header (`page_rva: u32`, `block_size: u32`) followed by `(block_size - 8) / 2` packed `u16` entries:
   - Bits `[15:12]` = `kind` (`0 = ABSOLUTE` padding, `3 = HIGHLOW` 32-bit patch with strict `i32` overflow check, `10 = DIR64` 64-bit pointer patch).
   - Bits `[11:0]` = `offset` inside the `4 KiB` page (`target_rva = page_rva + offset`).
-- **Static TLS (`crates/rexs-loader/src/tls.rs`):** Reads the `40`-byte `IMAGE_TLS_DIRECTORY64` (`StartAddressOfRawData`, `EndAddressOfRawData`, `AddressOfIndex`, `AddressOfCallBacks`, `SizeOfZeroFill`, and `Characteristics` where bits `[23:20]` encode alignment `1usize << (code - 1)`). `TlsSlotManager` writes the assigned `tls_index` (`u32`) into `AddressOfIndex` and materializes `[template_data | zero_fill_bytes]` per thread so worker threads never corrupt each other's thread-local variables [1].
+- **Static TLS (`crates/al-loader/src/tls.rs`):** Reads the `40`-byte `IMAGE_TLS_DIRECTORY64` (`StartAddressOfRawData`, `EndAddressOfRawData`, `AddressOfIndex`, `AddressOfCallBacks`, `SizeOfZeroFill`, and `Characteristics` where bits `[23:20]` encode alignment `1usize << (code - 1)`). `TlsSlotManager` writes the assigned `tls_index` (`u32`) into `AddressOfIndex` and materializes `[template_data | zero_fill_bytes]` per thread so worker threads never corrupt each other's thread-local variables [1].
 
-### 2.3 Eager `.pdata` Disassembly & Exact AMD-ISA Patch Bytes (`crates/rexs-loader/src/pdata_isa.rs`)
+### 2.3 Eager `.pdata` Disassembly & Exact AMD-ISA Patch Bytes (`crates/al-loader/src/pdata_isa.rs`)
 The `.pdata` exception directory (`DataDirectory[3]`) is a packed array of `12`-byte `RUNTIME_FUNCTION` structs (`begin_rva: u32`, `end_rva: u32`, `unwind_info_rva: u32`) [1]. Instead of using a small hardcoded cap (earlier prototypes stopped at `262,144` entries), `parse_runtime_functions` validates directly against the `.pdata` section bounds with a `4,000,000`-entry (`~48 MiB`) OOM guard.
 
 Our x86-64 length/opcode decoder scans each `[begin_rva..end_rva)` body for AMD-only encodings [2]:
@@ -132,12 +132,12 @@ Our x86-64 length/opcode decoder scans each `[begin_rva..end_rva)` body for AMD-
 | **`MONITORX`** | `0F 01 FA` | Arms low-power memory write-back watch. | **`InlineNop`:** overwrites all 3 bytes directly with `0F 1F 00` (zero branch penalty). |
 | **`MWAITX`** | `0F 01 FB` | Hints CPU core to wait on armed cache line. | **`InlinePauseNop`:** overwrites directly with `F3 90 90` (`PAUSE; NOP`). |
 
-**Verified Local Binary Inspection (`rexs-inspect`, large 100+ MB 64-bit executable) [10]:**
+**Verified Local Binary Inspection (`al-inspect`, large 100+ MB 64-bit executable) [10]:**
 - **`.pdata` functions walked:** **hundreds of thousands of functions** containing **tens of millions of decoded x86-64 instructions**.
 - **AMD-only sites discovered & patched:** **a small handful of AMD-only instructions (`INSERTQ`, `MONITORX`, `MWAITX`)** rewritten upfront in **microseconds** after a sub-second scan.
 - **Runtime `#UD` traps:** **`0` unhandled `#UD` traps**.
 
-### 2.4 Lossless 5-Domain `FlightRecorder` (`crates/rexs-core/src/telemetry.rs`)
+### 2.4 Lossless 5-Domain `FlightRecorder` (`crates/al-core/src/telemetry.rs`)
 Every loader, memory, RHI, and HLE action emits events into a mutex-protected, monotonically sequenced `FlightRecorder` organized across 5 domains (`loader`, `memory`, `rhi`, `hle`, `provenance`). Unlike ring buffers that silently drop events under burst load, `FlightRecorder` never discards telemetry (`rows_lost == 0` strictly enforced), strips host user paths (`sanitize_label`), separates `RunKind` (`SyntheticUnitHarness`, `LocalBinaryRecon`, `LiveHardware`), and exports both `flight_log.jsonl` and sanitized `OrviaKnowledge v0.1` JSON summaries.
 
 ---
@@ -151,8 +151,8 @@ Mixing CPU reads and GPU writes in the wrong memory heap causes a catastrophic p
 - **The Write-Combined (WC) ReBAR Readback Cliff:** Resizable BAR (`DEVICE_LOCAL | HOST_VISIBLE`) combines sequential CPU *writes* nicely, but CPU *reads* from WC memory bypass CPU L1/L2/L3 caches and stall across PCIe at **`~10–100 MB/s` (`500–1000 ns` per read)**—roughly **`12x` slower** (`26.3 vs. 313 GB/s`) than local cached memory.
 - **Naive RAM↔VRAM Mirroring:** Keeping a full RAM shadow of every GPU buffer doubles total memory footprint.
 
-### 3.1 Strict 5-Class Directional Ownership (`crates/rexs-rhi/src/lib.rs`)
-To eliminate both traps permanently, `rexs-rhi` assigns every GPU allocation to one of 5 strict directional classes:
+### 3.1 Strict 5-Class Directional Ownership (`crates/al-rhi/src/lib.rs`)
+To eliminate both traps permanently, `al-rhi` assigns every GPU allocation to one of 5 strict directional classes:
 
 | `MemoryClass` | Telemetry Lane | Physical Backing | Directional Contract |
 | :--- | :--- | :--- | :--- |
@@ -162,7 +162,7 @@ To eliminate both traps permanently, `rexs-rhi` assigns every GPU allocation to 
 | **`CoherentAliased`** | `HostMappedDynamic` | Discrete `DEVICE_LOCAL` + host shadow (or zero-copy on UMA APUs) | Tracks CPU writes via `64 KiB` dirty-page tracking (`MEM_WRITE_WATCH` / `PAGEMAP_SCAN`). |
 | **`CpuPrivate`** | `TransientAliased` | Host cached RAM / timeline-fenced transient scratch | Loader metadata, heap shadows, and frame-aliased transient targets. |
 
-### 3.2 Bit-Level 48-Bit 2-Level `64 KiB` GPU VA Page Table (`crates/rexs-rhi/src/gpu_va.rs`)
+### 3.2 Bit-Level 48-Bit 2-Level `64 KiB` GPU VA Page Table (`crates/al-rhi/src/gpu_va.rs`)
 Console shaders embed raw `48`-bit/`64`-bit GPU virtual addresses inside constant buffers and ray-tracing instance descriptors. `GpuVaPageTable` translates any guest `48`-bit GPU VA (`GPU_VA_LIMIT = 256 TiB`) to a host resource + byte offset in **`O(1)` time** by splitting the 48 bits into three exact fields [4][6]:
 
 ```mermaid
@@ -179,11 +179,11 @@ flowchart TB
 - **Bit `[15:0]` (`GPU_PAGE_SHIFT = 16`, `GPU_PAGE_MASK = 0xFFFF`):** Byte offset inside the `64 KiB` (`0x10000`) page.
 - **Dirty-Page Guard:** `PageMapping::supports_dirty_tracking()` explicitly returns `false` for `DeviceLocal` pages and only tracks contiguous dirty spans for `HostMappedDynamic` / `HOST_SHARED` pages.
 
-### 3.3 `4 KiB` Small-Texture Packing (`crates/rexs-rhi/src/allocator.rs`)
+### 3.3 `4 KiB` Small-Texture Packing (`crates/al-rhi/src/allocator.rs`)
 Standard placed textures on PC GPUs align to **`64 KiB` (`65,536 B`)** boundaries [6]. Streaming thousands of tiny `4–16 KiB` UI icons, lookup tables, or mip tails at `64 KiB` alignment wastes up to **15x** the actual texture bytes. `SmallTexturePool` packs up to **`16 × 4 KiB` textures into one `64 KiB` slab** (or `512` blocks inside a `2 MiB` device slab), cutting alignment waste by **`84.38%`** (`5,591,040 B` saved across `100` small textures in M2 unit checks) and **`93.75%`** (`3,686,400 B` saved across `60` textures on live GPU hardware) [10].
 
 ### 3.4 Zero-Dependency Dynamic FFI & Live Hardware Bring-Up (`vulkan.rs` & `d3d12.rs`)
-To avoid MSVC SDK/CRT bloat and compile identically under `x86_64-pc-windows-gnu` and Linux, `rexs-rhi` loads `vulkan-1.dll` / `libvulkan.so.1` and `dxgi.dll` + `d3d12.dll` directly at runtime via `LoadLibraryA` / `GetProcAddress` (and `dlopen` / `dlsym` on Linux) using raw C/COM vtable dispatch. On non-Windows targets, `d3d12.rs` compiles as an explicit `ErrorKind::Unsupported` (`BackendUnavailable`) stub so Linux builds stay 100% clean.
+To avoid MSVC SDK/CRT bloat and compile identically under `x86_64-pc-windows-gnu` and Linux, `al-rhi` loads `vulkan-1.dll` / `libvulkan.so.1` and `dxgi.dll` + `d3d12.dll` directly at runtime via `LoadLibraryA` / `GetProcAddress` (and `dlopen` / `dlsym` on Linux) using raw C/COM vtable dispatch. On non-Windows targets, `d3d12.rs` compiles as an explicit `ErrorKind::Unsupported` (`BackendUnavailable`) stub so Linux builds stay 100% clean.
 
 **Verified Live Hardware Bring-Up (`NVIDIA GeForce RTX 4060 Ti`, `LUID f716010000000000`, `7,181 MiB` live budget) [10]:**
 - **Live Budget Probing:** Both `VK_EXT_memory_budget` and `IDXGIAdapter3::QueryVideoMemoryInfo` reported matching adapter LUID `f716010000000000` and live `7,181 MiB` VRAM budget.
@@ -234,8 +234,8 @@ Running native Vulkan directly (removing `vkd3d-proton`), bounding reuse slabs a
 ### 4.4 Live RTX 4060 Ti Pressure Soaks, `MemoryGrowthWatchdog` & Paired `A-B-B-A` Harness
 - **M3 Single-Surge Soak (`--m3-pressure`, `60` ticks) [10]:** An independent secondary Vulkan allocator allocated **`1,920 MiB` (`+1.92 GB`)** of live `DeviceLocal` VRAM. Total VRAM peaked at **`6,127.22 / 7,181 MiB`** (`min headroom 912.66 MiB`, `pressure = 0.5528`, `clamp = 0.8065`). `VulkanStreamingEngine` evicted **`14` idle `2 MiB` slabs (`28 MiB`)** and recovered symmetrically back to `Nominal` (`32 MiB` reuse cap) at **Tick `47`** with `0` OOMs and `0` device-lost errors.
 - **M5 3-Cycle Soak + OLS Leak Watchdog (`--m5-soak`, `180` ticks) [10]:** Repeated the `+1,920 MiB` external VRAM spike **3 times back-to-back**. Peak VRAM reached **`6,259.66 / 7,181 MiB`** (`min headroom 630.17 MiB`, `peak pressure = 0.6720`, `17` reuse slabs evicted), with **3/3 full recoveries** at **Ticks `42`, `102`, and `162`**.
-- **Rolling OLS `MemoryGrowthWatchdog` (`crates/rexs-rhi/src/watchdog.rs`):** Filters single-tick workload step-jumps (`> 64 MiB`) and intentional cache trims (`> 16 MiB`), fits an Ordinary Least-Squares linear regression slope (`MiB/min`) across up to `32` steady-state samples, and only raises `LeakDetected` if slope exceeds `1.0 MiB/min` with `>= 12.0 MiB` net window growth for `4` consecutive windows. In the 180-tick RTX 4060 Ti soak, the watchdog reported **`Healthy`** with **`0.0000 MiB/min`** tail slope and `0` alerts (`rows_lost == 0`).
-- **Paired `N >= 3` `A-B-B-A` Evaluator (`crates/rexs-bench/src/abba.rs`):** Running "all A then all B" is distorted by GPU boost temperature and background OS drift. Executing symmetric **`A -> B -> B -> A`** pairs cancels temporal drift and computes exact **median**, **IQR**, **1% low**, and a noise-aware verdict. On live RTX 4060 Ti (`N = 3` pairs, `64 × 32×32` textures per run):
+- **Rolling OLS `MemoryGrowthWatchdog` (`crates/al-rhi/src/watchdog.rs`):** Filters single-tick workload step-jumps (`> 64 MiB`) and intentional cache trims (`> 16 MiB`), fits an Ordinary Least-Squares linear regression slope (`MiB/min`) across up to `32` steady-state samples, and only raises `LeakDetected` if slope exceeds `1.0 MiB/min` with `>= 12.0 MiB` net window growth for `4` consecutive windows. In the 180-tick RTX 4060 Ti soak, the watchdog reported **`Healthy`** with **`0.0000 MiB/min`** tail slope and `0` alerts (`rows_lost == 0`).
+- **Paired `N >= 3` `A-B-B-A` Evaluator (`crates/al-bench/src/abba.rs`):** Running "all A then all B" is distorted by GPU boost temperature and background OS drift. Executing symmetric **`A -> B -> B -> A`** pairs cancels temporal drift and computes exact **median**, **IQR**, **1% low**, and a noise-aware verdict. On live RTX 4060 Ti (`N = 3` pairs, `64 × 32×32` textures per run):
   - **Aligned VRAM (`64 KiB unpooled` vs. `4 KiB SmallTexturePool`):** `4,194,304 B -> 262,144 B` (**`-93.75%`**, `SignificantGain`).
   - **Upload Time:** `12.9932 ms -> 1.1621 ms` (**`-91.06%` / `11.18x` faster**, `SignificantGain`).
 
@@ -243,7 +243,7 @@ Running native Vulkan directly (removing `vkd3d-proton`), bounding reuse slabs a
 
 ## Entry #5 — 2026-12-15: Inside the RDNA2-to-SPIR-V Shader Compiler, Wave64→32 / WWM Lowering, Hardware RayQuery, 4K HDR/VRR & General Runtime Shims (`M4` + Block 4, `d660d12`, `70b044f`, `ddad2ef`)
 
-### 5.1 RDNA2 (`GFX10.3`) Decoding, SSA IR & Mandatory Pass Ordering (`crates/rexs-shader`)
+### 5.1 RDNA2 (`GFX10.3`) Decoding, SSA IR & Mandatory Pass Ordering (`crates/al-shader`)
 Console GPU shaders arrive as **AMD RDNA2 (`GFX10.3`)** machine words [3]. Earlier compatibility forks shipped `174` modified HLSL/DXIL shader files (`~638k` lines) to work around tricky console idioms—creating copyright exposure and brittle per-title hacks. AnotherLayer ships **zero** modified shaders and compiles RDNA2 bytecode on the fly:
 
 ```mermaid
@@ -265,7 +265,7 @@ flowchart LR
 ### 5.2 Hardware `RayQuery`, 4K Parity & Expanded Texture+Branch Verification (`vulkan_rt.rs`)
 Console inline ray tracing uses `IMAGE_BVH64_INTERSECT_RAY` (opcode `0xE6`) [3]. `lower_bvh_to_ray_query` expands each `0xE6` instruction into **5 `SPV_KHR_ray_query` ops** (`OpRayQueryInitializeKHR`, `OpRayQueryProceedKHR`, `OpRayQueryGetIntersectionTypeKHR`, etc.) [5], while `vulkan_rt.rs` builds real hardware **BLAS**, **TLAS**, and fence-serialized AS copies directly on GPU RT cores [4][5].
 
-**All Verified RTX 4060 Ti Shader & Ray-Tracing Hardware Runs (`rexs-gpu-probe`) [10]:**
+**All Verified RTX 4060 Ti Shader & Ray-Tracing Hardware Runs (`al-gpu-probe`) [10]:**
 
 | Run Mode / Trace | Compiler Pipeline Output | Live RTX 4060 Ti Execution | Accuracy & GPU Timing |
 | :--- | :--- | :--- | :--- |
@@ -278,16 +278,16 @@ Console inline ray tracing uses `IMAGE_BVH64_INTERSECT_RAY` (opcode `0xE6`) [3].
 *(Note on 4K timing: 4K RT ON finishes in `0.783 ms` vs. `1.546 ms` for RT OFF because RT ON offloads ray-triangle traversal to the RTX 4060 Ti's dedicated fixed-function RT cores instead of running ALU ray-intersection loops per pixel.)*
 
 ### 5.3 HDR10 / VRR Swapchain Bridge & Cross-Platform WSI (`swapchain.rs` & `wsi.rs`)
-- **`crates/rexs-rhi/src/swapchain.rs`:** Implements `SDR sRGB`, `HDR10` (`A2B10G10R10_UNORM_ST2084`), and `scRGB Linear FP16` swapchains with `Fifo`, `Mailbox`, and `ImmediateAllowTearing` (VRR) plus a fence-drained `0×0`-safe resize state machine. Probed live on Windows: `DXGI allow_tearing = true`, **`HDR10` active (`10 bpc`, `400 nits`)**, `VK_KHR_swapchain + VK_EXT_swapchain_colorspace = true` [4][6][10].
-- **`crates/rexs-rhi/src/wsi.rs`:** Implements cross-platform Vulkan surface negotiation across `VK_KHR_win32_surface` (Windows), `VK_KHR_wayland_surface` (Linux Wayland with fractional DPI scale + `0×0` resize coalescing), and `VK_KHR_xcb_surface` (Linux X11 fallback), plus `VendorDriverProfile::mesa_radv()` and `nvidia()` profiles.
+- **`crates/al-rhi/src/swapchain.rs`:** Implements `SDR sRGB`, `HDR10` (`A2B10G10R10_UNORM_ST2084`), and `scRGB Linear FP16` swapchains with `Fifo`, `Mailbox`, and `ImmediateAllowTearing` (VRR) plus a fence-drained `0×0`-safe resize state machine. Probed live on Windows: `DXGI allow_tearing = true`, **`HDR10` active (`10 bpc`, `400 nits`)**, `VK_KHR_swapchain + VK_EXT_swapchain_colorspace = true` [4][6][10].
+- **`crates/al-rhi/src/wsi.rs`:** Implements cross-platform Vulkan surface negotiation across `VK_KHR_win32_surface` (Windows), `VK_KHR_wayland_surface` (Linux Wayland with fractional DPI scale + `0×0` resize coalescing), and `VK_KHR_xcb_surface` (Linux X11 fallback), plus `VendorDriverProfile::mesa_radv()` and `nvidia()` profiles.
 
 ### 5.4 Five General Runtime Shim Modules (`100.0%` Import Coverage, `ddad2ef`)
-In `M1`, our initial audited import scan left **a few dozen GDK and runtime symbols** unimplemented across **dozens of system libraries**. Block 4 added five general runtime modules inside `crates/rexs-hle/src/` built strictly from public specs [5][6][7][8]:
+In `M1`, our initial audited import scan left **a few dozen GDK and runtime symbols** unimplemented across **dozens of system libraries**. Block 4 added five general runtime modules inside `crates/al-hle/src/` built strictly from public specs [5][6][7][8]:
 
-| Module (`crates/rexs-hle/src/`) | Surface Modeled | Bridge & Hardware Link |
+| Module (`crates/al-hle/src/`) | Surface Modeled | Bridge & Hardware Link |
 | :--- | :--- | :--- |
-| **`bvh_builder.rs`** | `XboxBvhBuilder` (`compute_prebuild_sizes`, `BvhBatchedBuildDesc`, AS copies/rehydration, 64-bit Morton prep) | Aligns scratch/dest buffers to `256 B` and enforces `rexs-rhi::GraphicsDevice` fence/RT capability checks [5][6]. |
-| **`xg_layout.rs`** | `xg_xs` (`XGCreateTextureComputer`, `XGSuggestSwizzleMode`) | Computes `256 B` D3D12 row pitches and mip chains (`2D`/`3D`, `RGBA8`/`RGBA16F`/`RGBA32F`/`D32F`/`BC1`/`BC3`/`BC5`/`BC7`) and routes `<= 64 KiB` textures directly into `rexs_rhi::SmallTexturePool` `4 KiB` packing [6][7]. |
+| **`bvh_builder.rs`** | `XboxBvhBuilder` (`compute_prebuild_sizes`, `BvhBatchedBuildDesc`, AS copies/rehydration, 64-bit Morton prep) | Aligns scratch/dest buffers to `256 B` and enforces `al-rhi::GraphicsDevice` fence/RT capability checks [5][6]. |
+| **`xg_layout.rs`** | `xg_xs` (`XGCreateTextureComputer`, `XGSuggestSwizzleMode`) | Computes `256 B` D3D12 row pitches and mip chains (`2D`/`3D`, `RGBA8`/`RGBA16F`/`RGBA32F`/`D32F`/`BC1`/`BC3`/`BC5`/`BC7`) and routes `<= 64 KiB` textures directly into `al_rhi::SmallTexturePool` `4 KiB` packing [6][7]. |
 | **`fidelityfx.rs`** | `amd_fidelityfx_loader` (`ffxCreateContext`, `ffxQuery`, `ffxDispatch`) | Models upscaler/frame-gen/denoiser contexts, quality scaling ratios (`1.0x`–`3.0x`), Halton jitter offsets, and `FlightRecorder` dispatch spans [8]. |
 | **`audio_apu.rs`** | `AcpHal`, `xapu`, `chad` | Implements APU virtual heap (`ApuCreateHeap`/`ApuAlloc`), shape-context pools, `XApu` command/result queues, and `chad` DSP stream lifecycle [7]. |
 | **`video_bridge.rs`** | `Bink2` video lifecycle | Models planar YUVA `BinkFrameBuffersInfo`, async thread control, seek/keyframe queries, and loop/volume state without proprietary codecs [7]. |
@@ -298,8 +298,8 @@ In `M1`, our initial audited import scan left **a few dozen GDK and runtime symb
 
 ## Entry #6 — 2026-12-15: Live PE64 Memory Mapping (W^X), Native IAT Trampolines & Shader Loop Compilation (`OpLoopMerge`)
 
-### 6.1 End-to-End PE64 Runtime Execution (`crates/rexs-runtime`)
-Parsing a PE64 binary on disk (`rexs-loader`) proves our static decoder works, but running real x86-64 machine code requires putting those sections into live OS virtual memory, fixing pointers for ASLR, patching AMD-only instructions before the CPU sees them, wiring imported functions into our Rust runtime shims, and locking down page permissions so code is never simultaneously writable and executable (**`W^X`**).
+### 6.1 End-to-End PE64 Runtime Execution (`crates/al-runtime`)
+Parsing a PE64 binary on disk (`al-loader`) proves our static decoder works, but running real x86-64 machine code requires putting those sections into live OS virtual memory, fixing pointers for ASLR, patching AMD-only instructions before the CPU sees them, wiring imported functions into our Rust runtime shims, and locking down page permissions so code is never simultaneously writable and executable (**`W^X`**).
 
 ```mermaid
 flowchart LR
@@ -312,10 +312,10 @@ flowchart LR
     WX --> EXEC["7. Native Win64 Entry Execution -> Rust HLE Shims"]
 ```
 
-1. **Aligned `W^X` Image Mapping (`crates/rexs-runtime/src/mapper.rs`):**
+1. **Aligned `W^X` Image Mapping (`crates/al-runtime/src/mapper.rs`):**
    - `MappedPe64Image::map_from_pe` allocates page-aligned virtual memory via Win32 `VirtualAlloc(..., MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)` on Windows (and POSIX `mmap(..., PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS)` on Linux), copies headers and sections to their exact virtual addresses, and leaves the buffer writable only during binding [1].
    - Once binding finishes, `finalize_wx_protections` invokes `VirtualProtect` / `mprotect` per section (`4 KiB` page granularity): executable `.text` becomes **`PAGE_EXECUTE_READ` (`RX`)**, read-only `.rdata`/`.pdata`/`.reloc`/headers become **`PAGE_READONLY` (`R`)**, and `.data` stays **`PAGE_READWRITE` (`RW`)**. `RWX` is never allocated; even sections marked both `MEM_EXECUTE` and `MEM_WRITE` are clamped strictly to `RX`, and `as_mut_slice()` rejects writes once locked.
-2. **Relocation, Static TLS & Eager `.pdata` Patching (`crates/rexs-runtime/src/binder.rs`):**
+2. **Relocation, Static TLS & Eager `.pdata` Patching (`crates/al-runtime/src/binder.rs`):**
    - Applies `.reloc` (`DIR64` / `HIGHLOW`) against the live OS ASLR delta `actual_base - preferred_image_base`.
    - Installs `tls_index` at `AddressOfIndex`, materializes the initial `[template_data | zero_fill]` thread slot, and records rebased TLS callback addresses.
    - Walks `.pdata` `RUNTIME_FUNCTION` records and patches AMD-only sites directly in `.text` while `.text` is still `RW`. For 3-byte `CLZERO` (`0F 01 FC`), it installs a 2-byte `EB rel8` jump to a 7-byte relay (`E8 rel32` + `EB rel8`) in nearby `0xCC` slack that calls our generated `REP STOSQ` cache-line-zeroing stub [2].
@@ -325,18 +325,18 @@ flowchart LR
      48 B8 <slot_ctx_ptr>   ; mov rax, slot_ctx
      48 83 EC 38            ; sub rsp, 0x38          (keep 16 B stack alignment + 32 B shadow)
      48 89 44 24 20         ; mov [rsp + 0x20], rax  (5th Win64 arg: *mut IatSlotContext)
-     48 B8 <trampoline_fn>  ; mov rax, rexs_iat_trampoline
+     48 B8 <trampoline_fn>  ; mov rax, al_iat_trampoline
      FF D0                  ; call rax               (RCX, RDX, R8, R9 preserved intact)
      48 83 C4 38            ; add rsp, 0x38
      C3                     ; ret
      ```
-   - The 8-byte host address of each stub is written into its IAT slot (`first_thunk_rva + i * 8`). When mapped x86-64 code executes `CALL qword ptr [rip + disp32]`, control enters `extern "win64" fn rexs_iat_trampoline(arg0, arg1, arg2, arg3, slot_ctx)`, which routes directly into `HleDispatchTable::dispatch` and returns the result in `RAX` [1].
-4. **Verified End-to-End Execution (`crates/rexs-runtime/tests/live_pe64_exec.rs`):**
+   - The 8-byte host address of each stub is written into its IAT slot (`first_thunk_rva + i * 8`). When mapped x86-64 code executes `CALL qword ptr [rip + disp32]`, control enters `extern "win64" fn al_iat_trampoline(arg0, arg1, arg2, arg3, slot_ctx)`, which routes directly into `HleDispatchTable::dispatch` and returns the result in `RAX` [1].
+4. **Verified End-to-End Execution (`crates/al-runtime/tests/live_pe64_exec.rs`):**
    - Synthesizes a 5-section PE64 executable (`.text`, `.rdata`, `.pdata`, `.reloc`, `.data`) containing a `DIR64`-relocated `.data` pointer (`RVA 0x5040`), static TLS (`16 B` template + `32 B` zero-fill + `2` callbacks), `CLZERO` (`0F 01 FC`) at `0x100C`, and two `CALL [rip + disp32]` IAT calls (`XSystemGetDeviceType`, `XMemAlloc`).
    - On Windows x86-64 (`i7-13700F`), `Pe64Runtime::execute_entry_point()` runs the mapped entry point natively after `W^X` locking: the patched `CLZERO` stub zeroes the `0xAA`-filled 64-byte cache line in `.data` (`0x5000..0x5040`) with **`0` `#UD` traps**, `XSystemGetDeviceType` returns `6` (`XboxScarlettAnaconda`), `XMemAlloc(0x2000, 0x1000, 0x42)` allocates `8,192 B` at `0x0000_0100_0000_0000`, and the entry function returns exact **`0x0000_0100_0000_0006`** with **`rows_lost == 0`**.
 
 ### 6.2 Shader Compiler Loop Control Flow (`OpLoopMerge`) & Graphics Stages (`Vertex` / `Fragment`)
-Previously, `rexs-shader` handled forward `if/else` selection merges (`OpSelectionMerge`), which could not express iterative GPU loops. We extended `rdna2.rs`, `ir.rs`, `passes.rs`, and `spirv.rs` to lift backward RDNA2 branches into full structured SPIR-V 1.5 loops and graphics vertex/fragment stages [3][5]:
+Previously, `al-shader` handled forward `if/else` selection merges (`OpSelectionMerge`), which could not express iterative GPU loops. We extended `rdna2.rs`, `ir.rs`, `passes.rs`, and `spirv.rs` to lift backward RDNA2 branches into full structured SPIR-V 1.5 loops and graphics vertex/fragment stages [3][5]:
 
 1. **Back-Edge Detection, Pre-Allocated `OpPhi` & `OpLoopMerge` (`ir.rs` + `spirv.rs`):**
    - Before lifting basic blocks, `lift_rdna2_to_ir` scans `s_branch` and `s_cbranch_*` instructions for backward targets (`target_block <= current_block`) and records `(header, latch)` pairs.
@@ -346,7 +346,7 @@ Previously, `rexs-shader` handled forward `if/else` selection merges (`OpSelecti
 2. **Vertex & Fragment SPIR-V 1.5 Emitters (`rdna2.rs` + `ir.rs` + `spirv.rs`):**
    - Added RDNA2 `EXP` (`0b111110`) instruction decoding/encoding (`POS0` target `12`, `PARAM0` target `32`, `MRT0` target `0`) and IR ops `LoadInput`, `StoreBuiltInPosition`, and `StoreOutput`.
    - `emit_spirv` now emits valid **`OpExecutionModel Vertex`** (with `Block`-decorated `PerVertex` `BuiltIn Position` + `Location 0` color output) and **`OpExecutionModel Fragment`** (with `OpExecutionMode OriginUpperLeft` + `Location 0` input -> `Location 0` RGBA output) SPIR-V 1.5 modules alongside `GLCompute` [5].
-3. **Live RTX 4060 Ti Hardware Verification (`rexs-gpu-probe --m4-shader-loops`):**
+3. **Live RTX 4060 Ti Hardware Verification (`al-gpu-probe --m4-shader-loops`):**
    - Compiled an **`11`-instruction RDNA2 compute shader** containing an **8-iteration counted `v_fma_f32` loop** (`acc = fma(acc, 1.125, in[gid.x])`, `s_cmp_lt_u32`, `s_cbranch_scc0`, `s_add_u32`, backward `s_branch`) into **`274` SPIR-V 1.5 words** (`4` IR blocks, `loop_merge_count = 1`, `2` `OpPhi` nodes).
    - Executed across `64` threads on live **`NVIDIA GeForce RTX 4060 Ti`** (`Vulkan 1.4.357`) and read back via `HOST_CACHED` staging (`256 B`, `0` cap hits, `12,276 µs` incl. pipeline setup):
      - **`diff_elements = 0 / 64`**, **`bit_exact_match = true`**, **`sha256_match = true`** (`SHA-256 2941438c313e31ac91832c38287af1b6518e225d02b8eca35311dee274cee68a`, `FNV-1a 0x351970b52ce1f1ac`), **`rows_lost = 0`** (`progress/traces/m4-shader-loops-hardware.json`) [10].
@@ -358,7 +358,7 @@ Previously, `rexs-shader` handled forward `if/else` selection merges (`OpSelecti
 ### Why a Real 30-Minute Unattended Soak Matters
 Fast synthetic runs only prove that a memory allocator works for a few seconds. Real graphics workloads run for half an hour or longer while other desktop applications open, allocate video memory, and close again. Slow leaks—even `1 MiB` per minute—or slab fragmentation that fails to return memory after repeated pressure spikes only surface when real Vulkan allocations, background DMA transfers, timeline fences, and driver budget queries run continuously over real wall-clock minutes.
 
-To prove long-run stability on live hardware, we added `--m5-30min-soak` to `rexs-gpu-probe` (`crates/rexs-rhi/src/bin/rexs-gpu-probe.rs`) and executed an unattended **`1,800.00`-second (`30.0`-minute)** endurance soak on our local **`NVIDIA GeForce RTX 4060 Ti`** (`8,188 MiB` total VRAM, `7,181.00 MiB` live `VK_EXT_memory_budget` baseline) [4][10].
+To prove long-run stability on live hardware, we added `--m5-30min-soak` to `al-gpu-probe` (`crates/al-rhi/src/bin/al-gpu-probe.rs`) and executed an unattended **`1,800.00`-second (`30.0`-minute)** endurance soak on our local **`NVIDIA GeForce RTX 4060 Ti`** (`8,188 MiB` total VRAM, `7,181.00 MiB` live `VK_EXT_memory_budget` baseline) [4][10].
 
 ### 7.1 Real-Time 30-Minute Schedule, External Pressure Cycles & Live `VK_EXT_memory_budget` Loop
 The soak loop runs **`180` sub-ticks** paced strictly by `Instant::now()` wall-clock targets every **`10` seconds**, aggregated into **`31` minute-level telemetry samples (`M00` baseline + `M01`–`M30`)** spanning **`6` consecutive 5-minute stress/recovery cycles**:
@@ -367,7 +367,7 @@ The soak loop runs **`180` sub-ticks** paced strictly by `Instant::now()` wall-c
 2. **Minutes `2–3` (`ExternalSurge`):** An independent `ExternalVulkanPressure` `VkInstance`/`VkDevice` opens and steps real `DEVICE_LOCAL` `vkAllocateMemory` chunks (`320 MiB/sub-tick`) up to **`+1,920.00 MiB` (`+1.875 GiB`)** while honoring a safety guard (`max_safe_total_util = 0.885`, `min_safe_headroom = 800 MiB`) [4]. Simultaneously, Windows/NVIDIA `VK_EXT_memory_budget` tightens our process `heapBudget` from **`7,181.00 MiB` down to `6,920.10 MiB` (`6,919.48 MiB` min)**—pushing raw utilization past `85.98%` and dropping headroom to **`969.82 MiB`**.
 3. **Smooth Closed-Loop Slab Shedding (Zero Hardcoded `if/else` Cliffs):** `AdaptiveVramController` filters live `VK_EXT_memory_budget` utilization through an exponential moving average (`ema_alpha = 0.40`) and enters `Elevated` above `0.82`. Smoothstep actuators (`throttle_factor` peaking at **`0.4000`**, `reported_budget_clamp_ratio` dropping to **`0.8600`**) drive two automatic responses without any VRAM-tier special cases:
    - `VulkanStreamingEngine::apply_adaptive_actuators` multiplies headroom smoothstep (`0.05..0.25`), throttle scaling, and clamp ratio to lower `effective_reuse_cap_bytes` from **`32.00 MiB` down to `12.77 MiB`** and immediately frees only fence-retired (`completed_fence >= retired_fence`) LRU `2 MiB` `VkDeviceMemory` slabs (**`105` slabs evicted** across the 6 cycles, **`0` fence stalls**).
-   - `sync_streaming_cache` sheds `64 MiB` streaming slabs smoothly, pulling our own `rexs_workload_mib` down from **`4,365.99 MiB` to `3,705.66 MiB`**, keeping total GPU usage safely at `5,625.66 MiB` (`1,294.44 MiB` headroom) even with `+1,920.00 MiB` of external load active.
+   - `sync_streaming_cache` sheds `64 MiB` streaming slabs smoothly, pulling our own `al_workload_mib` down from **`4,365.99 MiB` to `3,705.66 MiB`**, keeping total GPU usage safely at `5,625.66 MiB` (`1,294.44 MiB` headroom) even with `+1,920.00 MiB` of external load active.
 4. **Minute `4` (`Recovery`):** `ExternalVulkanPressure::release_all()` calls `vkFreeMemory` on all external chunks. Within `3` consecutive `10`-second sub-ticks below `exit_elevated_ratio = 0.74` (`30`s hysteresis dwell), `AdaptiveVramController` returns cleanly to `Nominal` (`throttle_factor = 0.0`, `clamp_ratio = 1.0`), `effective_reuse_cap_bytes` returns to **`32.00 MiB`**, and `sync_streaming_cache` + reuse bursts restore our exact **`4,365.99 MiB`** baseline footprint in every single cycle (**`6/6` recoveries at minutes `5, 10, 15, 20, 25, 30`**).
 
 ### 7.2 Continuous GPU Work & Rolling Least-Squares Leak Watchdog (`+0.0000 MiB/min`)
@@ -376,7 +376,7 @@ Every `10`-second sub-tick executes real GPU work rather than sleeping idly:
 - **Suballocation & Placed Reuse:** **`181` `4 KiB` small-texture allocations** saving **`11,120,640 B`** (`10.61 MiB`) vs. unpooled `64 KiB` alignment, plus **`687` placed-block reuse hits** (`267` misses from pressure-evicted slabs).
 - **Bounded `HOST_CACHED` Readback:** **`180` byte-exact `4 KiB` readback verifications** (`741,376 B` total) plus **`1` verified `4 MiB` cap enforcement hit** (`5 MiB` readback rejected with `ErrorKind::BudgetExhausted`).
 
-Every sample feeds `MemoryGrowthWatchdog` (`crates/rexs-rhi/src/watchdog.rs`), which fits an ordinary least-squares (OLS) linear regression slope in **`MiB/min`** over the rolling steady-state window (`t_i` in minutes, `y_i` in `MiB`):
+Every sample feeds `MemoryGrowthWatchdog` (`crates/al-rhi/src/watchdog.rs`), which fits an ordinary least-squares (OLS) linear regression slope in **`MiB/min`** over the rolling steady-state window (`t_i` in minutes, `y_i` in `MiB`):
 
 ```text
   slope_mib_per_min = sum((t_i - mean_t) * (y_i - mean_y)) / sum((t_i - mean_t)^2)
@@ -456,8 +456,8 @@ Up through Entry #7, our live hardware shaders ran either compute kernels (inclu
 
 Painter's algorithm (sorting whole triangles back-to-front on the CPU) breaks down whenever two surfaces physically cross through each other in 3D space. Only a real hardware depth buffer (`VK_FORMAT_D32_SFLOAT` with `VK_COMPARE_OP_LESS` and depth writes enabled) can draw both halves of two intersecting planes cleanly [4].
 
-### 8.1 Extending `rexs-shader` for Paired 3D Vertex & Textured Fragment Stages
-In `crates/rexs-shader`, we added explicit `StageInputAttr` VGPR bindings (`lift_rdna2_to_ir_with_inputs`, `compile_rdna2_to_spirv_with_inputs`) and channel-mask-aware `EXP` (`0b111110`) lifting (`en_mask = 0x3` -> `Vec2F32`, `0xF` -> `Vec4F32`) so RDNA2 graphics stages bind arbitrary vertex inputs and interpolants cleanly [3][5]:
+### 8.1 Extending `al-shader` for Paired 3D Vertex & Textured Fragment Stages
+In `crates/al-shader`, we added explicit `StageInputAttr` VGPR bindings (`lift_rdna2_to_ir_with_inputs`, `compile_rdna2_to_spirv_with_inputs`) and channel-mask-aware `EXP` (`0b111110`) lifting (`en_mask = 0x3` -> `Vec2F32`, `0xF` -> `Vec4F32`) so RDNA2 graphics stages bind arbitrary vertex inputs and interpolants cleanly [3][5]:
 
 1. **RDNA2 3D Vertex Shader (`m4_rdna2_3d_vertex`, `4` RDNA2 instructions -> `268` SPIR-V 1.5 words):**
    - Receives `Location 0` clip-space `vec4` position `(x, y, z, w)` in `v[0..3]`, `Location 1` `vec2` UV `(u, v)` in `v[4..5]`, and `Location 2` `vec4` lighting color `(r, g, b, a)` in `v[8..11]`.
@@ -468,7 +468,7 @@ In `crates/rexs-shader`, we added explicit `StageInputAttr` VGPR bindings (`lift
    - Modulates every channel by the interpolated vertex lighting via `v_mul_f32` (`v[16..19] = v[12..15] * v[4..7]`) and exports `MRT0` (`target 0` -> `Location 0` `vec4` RGBA).
 
 ### 8.2 Live Vulkan 1.4 Dynamic Rendering, `D32_SFLOAT` Depth Buffer & Bounded Chunked Readback
-In `crates/rexs-rhi/src/vulkan_3d.rs`, `execute_rdna2_3d_graphics` builds a full `1280x720` (`HD 720p`) Vulkan graphics pipeline (`VK_KHR_dynamic_rendering`, zero external crates) [4]:
+In `crates/al-rhi/src/vulkan_3d.rs`, `execute_rdna2_3d_graphics` builds a full `1280x720` (`HD 720p`) Vulkan graphics pipeline (`VK_KHR_dynamic_rendering`, zero external crates) [4]:
 
 <svg viewBox="0 0 820 220" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="AnotherLayer Live 3D Vulkan Graphics Pipeline Architecture">
   <rect x="0" y="0" width="820" height="220" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
@@ -528,16 +528,16 @@ In `crates/rexs-rhi/src/vulkan_3d.rs`, `execute_rdna2_3d_graphics` builds a full
 ## Entry #9 — 2026-12-15: Multi-Threaded PE64 Execution, Per-Thread TLS, SEH Unwind Registration & Async VFS Streaming (`M5`, Block B)
 
 ### Why Multi-Threading, Per-Thread TLS, SEH Unwinding, and Async File Streaming Matter
-Up through Entry #8, our PE64 execution runner (`rexs-runtime`) ran machine code on a single OS thread, and our HLE layer (`rexs-hle`) queued `XAsync` work items synchronously without a live sandboxed filesystem. Real workloads behave nothing like that:
+Up through Entry #8, our PE64 execution runner (`al-runtime`) ran machine code on a single OS thread, and our HLE layer (`al-hle`) queued `XAsync` work items synchronously without a live sandboxed filesystem. Real workloads behave nothing like that:
 1. **Multiple CPU threads run simultaneously:** Worker threads spin up via `CreateThread`, share resources under `SRWLOCK` locks and `Event` handles, allocate memory with `XMemAlloc`, and expect their own private thread-local variables (`TlsAlloc`/`TlsSetValue`/`TlsGetValue` and static `.tls` sections) never to collide with sibling threads.
 2. **Dynamically mapped code must unwind cleanly:** When our loader maps x86-64 machine code into fresh `VirtualAlloc` pages (`W^X` `PAGE_EXECUTE_READ`), Windows does not automatically know where functions start, end, or save registers on the stack unless we register `.pdata` `RUNTIME_FUNCTION` descriptors with the OS unwinder (`RtlAddFunctionTable`) [1].
 3. **Disk reads cannot stall rendering or CPU threads:** Streaming texture and geometry chunks from storage must happen concurrently in the background (`XAsyncBegin` + `XTaskQueue` worker pool) while strictly locking guest file paths (`T:\`, `D:\`, `/content`) inside an explicit host sandbox directory so no `..` traversal or UNC path can ever escape onto the host filesystem.
 
-### 9.1 Thread-Safe IAT Trampolines, Isolated Per-Thread Static TLS & `.pdata` SEH Registration (`crates/rexs-runtime`)
+### 9.1 Thread-Safe IAT Trampolines, Isolated Per-Thread Static TLS & `.pdata` SEH Registration (`crates/al-runtime`)
 To let 4 or more OS threads execute mapped `W^X` PE64 machine code at the exact same moment without data races or aliasing UB:
-- **Zero-`&mut` Shared Runtime Environment (`crates/rexs-runtime/src/binder.rs`):** Each bound IAT trampoline (`IatSlotContext`) now holds an `Arc<RuntimeEnv>` accessed strictly via shared `&RuntimeEnv` inside `rexs_iat_trampoline`. `RuntimeEnv` coordinates `Arc<Mutex<HleRuntimeContext>>` alongside fine-grained `Arc<VfsRouter>` and `Arc<ThreadingRuntime>` handles. Crucially, `HleDispatchTable::dispatch_shared` clones those inner `Arc`s and **drops** the outer `HleRuntimeContext` mutex *before* performing any blocking wait (`WaitForSingleObject`, `WaitForMultipleObjects`, `AcquireSRWLockExclusive`, `XAsyncWait`) or disk I/O—eliminating cross-thread deadlocks.
-- **Per-Thread Static TLS Isolation (`PerThreadStaticTls`):** Each worker thread entering `Pe64Runtime` materializes its own pinned `Box<[u8]>` block initialized with `[template_data | zero_fill]` (`16 B` `"REXS_TLS_INIT\0\0\0"` + `32 B` zero-fill) keyed by OS `ThreadId`. Writing to one thread's static TLS block leaves every sibling thread's block untouched, while `ThreadingRuntime` (`crates/rexs-hle/src/threading.rs`) isolates dynamic Win32 `TlsAlloc`/`TlsSetValue`/`TlsGetValue` slots per `(ThreadId, slot)`.
-- **`.pdata` SEH Unwind Registration (`crates/rexs-runtime/src/seh.rs`):** `SehUnwindTable::register` converts PE32+ `.pdata` entries into sorted `#[repr(C)]` `RuntimeFunctionEntry` (`begin_address`, `end_address`, `unwind_info_address`) structs. On Windows `x86_64`, it calls `RtlAddFunctionTable` against the mapped image base (`actual_base`) and unregisters via `RtlDeleteFunctionTable` in `Drop` (declared *before* `MappedPe64Image` so `RtlDeleteFunctionTable` always executes before `VirtualFree`). On Linux, the same sorted table backs deterministic cross-platform binary-search lookup (`lookup_function_entry`).
+- **Zero-`&mut` Shared Runtime Environment (`crates/al-runtime/src/binder.rs`):** Each bound IAT trampoline (`IatSlotContext`) now holds an `Arc<RuntimeEnv>` accessed strictly via shared `&RuntimeEnv` inside `al_iat_trampoline`. `RuntimeEnv` coordinates `Arc<Mutex<HleRuntimeContext>>` alongside fine-grained `Arc<VfsRouter>` and `Arc<ThreadingRuntime>` handles. Crucially, `HleDispatchTable::dispatch_shared` clones those inner `Arc`s and **drops** the outer `HleRuntimeContext` mutex *before* performing any blocking wait (`WaitForSingleObject`, `WaitForMultipleObjects`, `AcquireSRWLockExclusive`, `XAsyncWait`) or disk I/O—eliminating cross-thread deadlocks.
+- **Per-Thread Static TLS Isolation (`PerThreadStaticTls`):** Each worker thread entering `Pe64Runtime` materializes its own pinned `Box<[u8]>` block initialized with `[template_data | zero_fill]` (`16 B` `"AL_TLS_INIT\0\0\0\0\0"` + `32 B` zero-fill) keyed by OS `ThreadId`. Writing to one thread's static TLS block leaves every sibling thread's block untouched, while `ThreadingRuntime` (`crates/al-hle/src/threading.rs`) isolates dynamic Win32 `TlsAlloc`/`TlsSetValue`/`TlsGetValue` slots per `(ThreadId, slot)`.
+- **`.pdata` SEH Unwind Registration (`crates/al-runtime/src/seh.rs`):** `SehUnwindTable::register` converts PE32+ `.pdata` entries into sorted `#[repr(C)]` `RuntimeFunctionEntry` (`begin_address`, `end_address`, `unwind_info_address`) structs. On Windows `x86_64`, it calls `RtlAddFunctionTable` against the mapped image base (`actual_base`) and unregisters via `RtlDeleteFunctionTable` in `Drop` (declared *before* `MappedPe64Image` so `RtlDeleteFunctionTable` always executes before `VirtualFree`). On Linux, the same sorted table backs deterministic cross-platform binary-search lookup (`lookup_function_entry`).
 
 <svg viewBox="0 0 820 250" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="AnotherLayer Multi-Threaded PE64, Per-Thread TLS, SEH and Async VFS Architecture">
   <rect x="0" y="0" width="820" height="250" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
@@ -589,8 +589,8 @@ To let 4 or more OS threads execute mapped `W^X` PE64 machine code at the exact 
   <text x="688" y="218" text-anchor="middle" font-family="monospace" font-size="10" fill="#059669">m5-mt-vfs-runtime.json</text>
 </svg>
 
-### 9.2 Sandboxed `VfsRouter`, Win64 Sync Shims & Concurrent `XAsync` File Streaming (`crates/rexs-hle`)
-In `crates/rexs-hle/src/vfs.rs` and `crates/rexs-hle/src/threading.rs`, we implemented:
+### 9.2 Sandboxed `VfsRouter`, Win64 Sync Shims & Concurrent `XAsync` File Streaming (`crates/al-hle`)
+In `crates/al-hle/src/vfs.rs` and `crates/al-hle/src/threading.rs`, we implemented:
 - **`VfsRouter` & Win64 File Shims (`CreateFileW`/`A`, `ReadFile`, `GetFileSizeEx`, `SetFilePointerEx`, `CloseHandle`):** Explicit mount mapping (`T:\`, `D:\`, `/content`) to canonicalized host directories, rejecting `..` parent segments, UNC/device prefixes (`\\server\...`), alternate data stream colons, unmounted drives, and symlink escapes before touching `std::fs::File`. Each open handle holds its own `Arc<Mutex<VfsOpenFile>>`, allowing concurrent reads across distinct handles without global lock contention.
 - **Win64 Thread & Sync Shims (`CreateThread`, `WaitForSingleObject`, `WaitForMultipleObjects`, `GetCurrentThreadId`, `InitializeSRWLock`, `AcquireSRWLockExclusive`, `ReleaseSRWLockExclusive`, `CreateEventW`, `SetEvent`, `ResetEvent`):** Pure-stdlib `Mutex` + `Condvar` implementations wired into `HleDispatchTable` and `Pe64Runtime` IAT trampolines.
 - **Overlapping Disk Reads with GPU Uploads (`AsyncWorkerPool`):** `XAsyncBegin` (`AsyncReadFile`) and `XTaskQueueSubmitCallback` dispatch real background reads onto a 4-thread `AsyncWorkerPool`, immediately returning `XAsyncStatus::Pending` while worker threads read into guest buffers and signal completion via `Condvar`. Because disk reads run off the render/dispatch thread, texture and geometry streaming overlap cleanly with `VulkanStreamingEngine` queue uploads (Entry #4).
@@ -613,12 +613,12 @@ In `crates/rexs-hle/src/vfs.rs` and `crates/rexs-hle/src/threading.rs`, we imple
 ### Why We Built This
 Earlier shaders baked numbers directly into instructions or read every input from general storage buffers. In real 3D workloads, camera matrices, lighting colors, and material settings change every frame—so a shader needs to read uniform constant buffers dynamically without ever being recompiled. At the same time, modern scenes reference hundreds of textures per pass, which requires bindless descriptor arrays instead of rebinding pipelines between draws, and storing compiled SPIR-V binaries locally on disk avoids repeating translation work across launches. Finally, external Linux/AMD (`RX 6600` Mesa RADV) testing by `@arthurvanl` in PR `#8` and PR `#9` proved why every SPIR-V opcode constant must be verified automatically against the Khronos Unified Spec.
 
-### 10.1 SMEM Uniform Buffer Loads (`s_buffer_load_dword` / `s_buffer_load_dwordx4`) & Bindless Descriptor Arrays (`crates/rexs-shader`)
-1. **RDNA2 `SMEM` Constant Buffer Decoding & Encoding (`crates/rexs-shader/src/rdna2.rs`):**
+### 10.1 SMEM Uniform Buffer Loads (`s_buffer_load_dword` / `s_buffer_load_dwordx4`) & Bindless Descriptor Arrays (`crates/al-shader`)
+1. **RDNA2 `SMEM` Constant Buffer Decoding & Encoding (`crates/al-shader/src/rdna2.rs`):**
    - AMD RDNA2 Scalar Memory (`SMEM`, primary encoding `0b111101` / `0x3D`) reads uniform constants once per wave into scalar registers (`SGPR`s) using a 4-`SGPR` buffer descriptor (`SBASE = w0[5:0] * 2`), destination `SDATA = w0[12:6]`, `DLC = w0[14]`, `SOFFSET = w1[31:25]` (`0x7D` = `NULL`), and 21-bit byte `OFFSET = w1[20:0]` [3].
    - `S_BUFFER_LOAD_DWORD` (`OP = 0x08`) loads one 32-bit float/word (`dword_index = offset / 4`) into `s[SDATA]`; `S_BUFFER_LOAD_DWORDX4` (`OP = 0x0A`) loads an aligned 16-byte `vec4` (`vec4_index = offset / 16`) into `s[SDATA..SDATA+3]`.
    - `lift_rdna2_to_ir_with_inputs` lowers these into typed SSA `IrOp::UniformLoadScalar` and `IrOp::UniformLoadVec4` nodes, extracting scalar components into `state.sgpr_val` so downstream vector FMA/ALU instructions (`v_fma_f32`) read dynamic UBO uniforms natively [3].
-2. **SPIR-V 1.5 `Uniform` (`Block`) UBOs & `OpTypeArray` Layout (`crates/rexs-shader/src/spirv.rs`):**
+2. **SPIR-V 1.5 `Uniform` (`Block`) UBOs & `OpTypeArray` Layout (`crates/al-shader/src/spirv.rs`):**
    - `BindingKind::UniformBuffer { vec4_count }` emits a `std140`-compatible `OpTypeArray %v4f32 %const_N` (`ArrayStride = 16`), wrapped in a `Block`-decorated `OpTypeStruct` (`Offset = 0`) in `StorageClass::Uniform` (`2`), bound to `VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER` (`6`) [4, 5].
    - Because SPIR-V forbids forward references from `OpTypeArray` to `OpConstant` lengths, `emit_spirv` emits scalar types and integer constants *before* descriptor compound types.
 3. **Bindless Descriptor Arrays (`SPV_EXT_descriptor_indexing`):**
@@ -628,9 +628,9 @@ Earlier shaders baked numbers directly into instructions or read every input fro
    - `@arthurvanl` tested `--m4-shader-loops` and `--m4-shader-expanded` on Linux + `AMD Radeon RX 6600` (Mesa RADV `Vulkan 1.4.363`), contributing PR `#8` (making `D3D12` optional off Windows) and PR `#9` (fixing `OpGroupNonUniformQuadBroadcast = 365` and `OpGroupNonUniformQuadSwap = 366`, which had been off by one at `364`/`365` and failed `spirv-val`) [5, 10].
    - To make sure an off-by-one SPIR-V opcode can never slip through again, `audit_all_spirv_opcodes_against_khronos_unified_spec` now verifies every single `OP_*`, `CAP_*`, `SC_*`, `DEC_*`, and `EXEC_MODEL_*` constant in `spirv.rs` against the Khronos SPIR-V Unified Spec numeric IDs and asserts zero duplicate opcodes.
 
-<svg viewBox="0 0 820 245" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="AnotherLayer SMEM Uniform Buffers, Bindless Descriptor Indexing, and Atomic RXSC Shader Cache">
+<svg viewBox="0 0 820 245" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="AnotherLayer SMEM Uniform Buffers, Bindless Descriptor Indexing, and Atomic ALSC Shader Cache">
   <rect x="0" y="0" width="820" height="245" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
-  <text x="20" y="24" font-family="sans-serif" font-size="13" font-weight="700" fill="#0f172a">RDNA2 SMEM UBOs, Bindless Descriptor Indexing &amp; Atomic Local SPIR-V Cache (`RXSC`)</text>
+  <text x="20" y="24" font-family="sans-serif" font-size="13" font-weight="700" fill="#0f172a">RDNA2 SMEM UBOs, Bindless Descriptor Indexing &amp; Atomic Local SPIR-V Cache (`ALSC`)</text>
   <rect x="20" y="42" width="184" height="84" rx="6" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.5"/>
   <text x="112" y="61" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#1e3a8a">RDNA2 SMEM &amp; MIMG</text>
   <text x="112" y="78" text-anchor="middle" font-family="monospace" font-size="10" fill="#1e40af">s_buffer_load_dword(x4)</text>
@@ -646,7 +646,7 @@ Earlier shaders baked numbers directly into instructions or read every input fro
   <line x1="428" y1="84" x2="456" y2="84" stroke="#475569" stroke-width="1.8"/>
   <polygon points="456,80 464,84 456,88" fill="#475569"/>
   <rect x="464" y="42" width="166" height="84" rx="6" fill="#fefce8" stroke="#ca8a04" stroke-width="1.5"/>
-  <text x="547" y="61" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#713f12">Atomic .rxsc Store</text>
+  <text x="547" y="61" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#713f12">Atomic .alsc Store</text>
   <text x="547" y="78" text-anchor="middle" font-family="monospace" font-size="10" fill="#854d0e">Temp Write -&gt; Rename</text>
   <text x="547" y="93" text-anchor="middle" font-family="monospace" font-size="10" fill="#854d0e">Trailing SHA-256 Check</text>
   <text x="547" y="108" text-anchor="middle" font-family="monospace" font-size="10" fill="#854d0e">Corrupt -&gt; Evict+Heal</text>
@@ -678,10 +678,10 @@ Earlier shaders baked numbers directly into instructions or read every input fro
   <text x="688" y="211" text-anchor="middle" font-family="monospace" font-size="10" fill="#059669">m4-shader-cache-ubo-hw</text>
 </svg>
 
-### 10.2 Machine-Local Atomic On-Disk SPIR-V Shader Cache (`crates/rexs-shader/src/cache.rs`)
+### 10.2 Machine-Local Atomic On-Disk SPIR-V Shader Cache (`crates/al-shader/src/cache.rs`)
 - **Strict Local-Only Design:** `LocalShaderCache` reads and writes strictly on the user's own local filesystem—zero network fetches or shared shader downloads.
-- **Deterministic SHA-256 Key (`rexs_core::sha256`):** Hashes `(rdna2_words, stage, wave_target, workgroup_size, bindings, stage_inputs, compiler_version, device_vendor_id, device_id, driver_version)` so any driver update, GPU swap, wave-width switch, or binding layout change produces a distinct `<key_sha256>.rxsc` file.
-- **Binary Format (`RXSC` v1) & Atomic Write-Rename:** Each `.rxsc` file stores `[magic="RXSC" (4 B) | version=1 (4 B) | key_sha256 (32 B) | rdna2_insn_count (4 B) | compile_us (8 B) | spirv_word_count (4 B) | spirv_words | trailing_sha256 (32 B)]`. New entries write to `<key>.rxsc.tmp.<pid>.<seq>`, flush, and atomically `rename` into place so concurrent threads never observe a half-written cache file.
+- **Deterministic SHA-256 Key (`al_core::sha256`):** Hashes `(rdna2_words, stage, wave_target, workgroup_size, bindings, stage_inputs, compiler_version, device_vendor_id, device_id, driver_version)` so any driver update, GPU swap, wave-width switch, or binding layout change produces a distinct `<key_sha256>.alsc` file.
+- **Binary Format (`ALSC` v1) & Atomic Write-Rename:** Each `.alsc` file stores `[magic="ALSC" (4 B) | version=1 (4 B) | key_sha256 (32 B) | rdna2_insn_count (4 B) | compile_us (8 B) | spirv_word_count (4 B) | spirv_words | trailing_sha256 (32 B)]`. New entries write to `<key>.alsc.tmp.<pid>.<seq>`, flush, and atomically `rename` into place so concurrent threads never observe a half-written cache file.
 - **Self-Healing Corruption Guard:** On cache lookup, any truncated payload, magic/version/key mismatch, SHA-256 digest failure, or `validate_spirv` rejection removes the damaged file, increments `corrupt_evictions`, emits `shader.cache_corrupt_eviction` to `FlightRecorder`, and cleanly recompiles from RDNA2.
 
 ### 10.3 Live RTX 4060 Ti Verification (`--m4-shader-cache-ubo` & `--m4-shader-expanded`)
@@ -701,53 +701,53 @@ Earlier shaders baked numbers directly into instructions or read every input fro
 ## Entry #11 — 2026-12-15: Full All-Crates End-to-End Integration Slice (PE64 `W^X` Guest → Async VFS → Cached RDNA2 Shaders → Live Multi-Frame 3D Render on RTX 4060 Ti) (`M5`, Block D)
 
 ### Why We Built This
-Up through Entry #10, each piece of the workspace had been proven individually on real hardware—our PE64 `W^X` loader and multi-threaded HLE shims (`rexs-loader`, `rexs-runtime`, `rexs-hle`), our RDNA2-to-SPIR-V compiler and `RXSC` on-disk cache (`rexs-shader`), our Vulkan 1.4 3D renderer and adaptive VRAM watchdog (`rexs-rhi`), our benchmark reporter (`rexs-bench`), our lossless flight recorder (`rexs-core`), and our repository validator (`xtask`). Before moving toward our `AnotherLayer Build 1` beta cutover, we needed proof that **all 8 crates work together seamlessly as one continuous multi-frame pipeline**—starting from raw PE64 machine code on CPU worker threads, streaming assets asynchronously off a sandboxed disk mount, compiling and caching shaders locally, and rendering 3 distinct `1280x720` depth-tested 3D frames on the RTX 4060 Ti with zero lost telemetry rows (`rows_lost == 0`).
+Up through Entry #10, each piece of the workspace had been proven individually on real hardware—our PE64 `W^X` loader and multi-threaded HLE shims (`al-loader`, `al-runtime`, `al-hle`), our RDNA2-to-SPIR-V compiler and `ALSC` on-disk cache (`al-shader`), our Vulkan 1.4 3D renderer and adaptive VRAM watchdog (`al-rhi`), our benchmark reporter (`al-bench`), our lossless flight recorder (`al-core`), and our repository validator (`xtask`). Before moving toward our `AnotherLayer Build 1` beta cutover, we needed proof that **all 8 crates work together seamlessly as one continuous multi-frame pipeline**—starting from raw PE64 machine code on CPU worker threads, streaming assets asynchronously off a sandboxed disk mount, compiling and caching shaders locally, and rendering 3 distinct `1280x720` depth-tested 3D frames on the RTX 4060 Ti with zero lost telemetry rows (`rows_lost == 0`).
 
-### 11.1 Four-Stage All-Crates Pipeline (`crates/rexs-runtime/src/bin/rexs-e2e.rs`)
-To avoid any merge conflicts with open community PRs (`#1`–`#7`), the integration logic lives cleanly in [`crates/rexs-runtime/src/e2e_pipeline.rs`](../crates/rexs-runtime/src/e2e_pipeline.rs) (plus its binary [`rexs-e2e.rs`](../crates/rexs-runtime/src/bin/rexs-e2e.rs)) and executes four real stages back-to-back:
+### 11.1 Four-Stage All-Crates Pipeline (`crates/al-runtime/src/bin/al-e2e.rs`)
+To avoid any merge conflicts with open community PRs (`#1`–`#7`), the integration logic lives cleanly in [`crates/al-runtime/src/e2e_pipeline.rs`](../crates/al-runtime/src/e2e_pipeline.rs) (plus its binary [`al-e2e.rs`](../crates/al-runtime/src/bin/al-e2e.rs)) and executes four real stages back-to-back:
 
-1. **Stage 1 — 5-Section PE64 Load, `W^X` Bind, SEH & Multi-Threaded Guest Execution (`rexs-loader` + `rexs-runtime`):**
+1. **Stage 1 — 5-Section PE64 Load, `W^X` Bind, SEH & Multi-Threaded Guest Execution (`al-loader` + `al-runtime`):**
    - Synthesizes a valid 5-section PE64 image (`.text`, `.rdata`, `.pdata`, `.reloc`, `.data`) containing a `.reloc` `DIR64` pointer fixup, an `IMAGE_TLS_DIRECTORY64` block (`16 B` template + `32 B` zero-fill + `2` callbacks), an AMD-only `CLZERO` (`0F 01 FC`) instruction inside `.pdata`, and `12` Win64 IAT imports across `KERNEL32.dll` and `xgameruntime.dll` (`XSystemGetDeviceType`, `XMemAlloc`, `TlsAlloc`/`TlsSetValue`/`TlsGetValue`, `AcquireSRWLockExclusive`/`ReleaseSRWLockExclusive`, `GetCurrentThreadId`, `CreateFileA`/`ReadFile`/`CloseHandle`, `XAsyncBegin`) [1, 2].
    - Maps sections into OS virtual memory, rewrites `CLZERO` via a short-jump relay trampoline before locking strict `W^X` (`PAGE_EXECUTE_READ` / `PAGE_READONLY` / `PAGE_READWRITE`), registers `.pdata` SEH unwind (`RtlAddFunctionTable` on Windows / `SehUnwindTable` cross-platform), and executes `4` barrier-synced worker threads with isolated `PerThreadStaticTls` blocks.
-2. **Stage 2 — Sandboxed Async VFS Asset Streaming (`rexs-hle`):**
+2. **Stage 2 — Sandboxed Async VFS Asset Streaming (`al-hle`):**
    - Mounts a temporary sandbox directory at `T:\` on `VfsRouter`, confirms path-traversal escapes (`..`, UNC `\\server\...`) are rejected, packs `5` synthetic 3D assets (`32x32` RGBA8 checkerboard texture, `15`-vertex `Vertex3d` buffer, `21`-index `u16` buffer, and RDNA2 Vertex + Fragment binary blobs = `4,802 B`), and streams all `5` concurrently via `XTaskQueueCreate` + `CreateFileA` + `XAsyncBegin` (`4`-thread `AsyncWorkerPool`) with `5/5` SHA-256 verification.
-3. **Stage 3 — RDNA2 Shader Compilation & Local `RXSC` Disk Cache (`rexs-shader`):**
-   - Feeds the streamed RDNA2 Vertex (`4` insns → `268` SPIR-V 1.5 words) and Fragment (`7` insns → `295` SPIR-V 1.5 words) programs through `LocalShaderCache` across `3` frames: Frame 0 records `2` cold compile misses + atomic `.rxsc` writes, and Frames 1–2 reload verified SPIR-V straight from disk (`4` warm cache hits, `0` corrupt evictions) [3, 5].
-4. **Stage 4 — Live Multi-Frame Vulkan 3D Rendering & Watchdog (`rexs-rhi` + `rexs-bench` + `rexs-core` + `xtask`):**
+3. **Stage 3 — RDNA2 Shader Compilation & Local `ALSC` Disk Cache (`al-shader`):**
+   - Feeds the streamed RDNA2 Vertex (`4` insns → `268` SPIR-V 1.5 words) and Fragment (`7` insns → `295` SPIR-V 1.5 words) programs through `LocalShaderCache` across `3` frames: Frame 0 records `2` cold compile misses + atomic `.alsc` writes, and Frames 1–2 reload verified SPIR-V straight from disk (`4` warm cache hits, `0` corrupt evictions) [3, 5].
+4. **Stage 4 — Live Multi-Frame Vulkan 3D Rendering & Watchdog (`al-rhi` + `al-bench` + `al-core` + `xtask`):**
    - Boots live Vulkan (`1.4.357`, plus optional Windows D3D12 `SM 6.7` / `DXR Tier 3`), uploads the streamed `32x32` texture into the `4 KiB` small-texture pool (`61,440 B` saved per frame), queries `VK_EXT_memory_budget` + `AdaptiveVramController` + `MemoryGrowthWatchdog` on every frame, and renders `3` distinct `1280x720` `VK_FORMAT_D32_SFLOAT` frames (shifting the foreground emerald diamond and lighting smoothly per frame) with bounded `<= 4 MiB` `HOST_CACHED` chunked readback and `SwapchainBridge` `HDR10` + `ImmediateAllowTearing` VRR pacing [4, 6].
-   - Summarizes frame durations via `rexs_bench::BenchmarkReport` + `OrviaKnowledge` export (`2,301 B`), exports `progress/traces/m5-e2e-vertical-slice-hardware.json` (`rows_lost == 0`), and validates schema + policy via `xtask`.
+   - Summarizes frame durations via `al_bench::BenchmarkReport` + `OrviaKnowledge` export (`2,301 B`), exports `progress/traces/m5-e2e-vertical-slice-hardware.json` (`rows_lost == 0`), and validates schema + policy via `xtask`.
 
-<svg viewBox="0 0 820 198" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="All 8 crates united in the rexs-e2e multi-frame hardware pipeline">
+<svg viewBox="0 0 820 198" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="All 8 crates united in the al-e2e multi-frame hardware pipeline">
   <rect x="0" y="0" width="820" height="198" rx="8" fill="#fff" stroke="#cbd5e1" stroke-width="1"/>
-  <text x="18" y="22" font-family="sans-serif" font-size="12" font-weight="700" fill="#0f172a">All-Crates End-to-End Dataflow (rexs-e2e on NVIDIA GeForce RTX 4060 Ti)</text>
+  <text x="18" y="22" font-family="sans-serif" font-size="12" font-weight="700" fill="#0f172a">All-Crates End-to-End Dataflow (al-e2e on NVIDIA GeForce RTX 4060 Ti)</text>
   <rect x="18" y="36" width="182" height="70" rx="5" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.3"/>
   <text x="109" y="53" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#1e3a8a">1. Loader &amp; W^X Guest</text>
-  <text x="109" y="69" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#1e40af">rexs-loader + rexs-runtime</text>
+  <text x="109" y="69" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#1e40af">al-loader + al-runtime</text>
   <text x="109" y="83" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#1e40af">5 sec | SEH | CLZERO=1</text>
   <text x="109" y="97" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#1e40af">4 threads | 12 IAT | W^X</text>
   <line x1="200" y1="71" x2="220" y2="71" stroke="#475569" stroke-width="1.5"/>
   <polygon points="220,67 227,71 220,75" fill="#475569"/>
   <rect x="227" y="36" width="182" height="70" rx="5" fill="#fff7ed" stroke="#ea580c" stroke-width="1.3"/>
   <text x="318" y="53" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#7c2d12">2. Sandboxed Async VFS</text>
-  <text x="318" y="69" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#9a3412">rexs-hle (VfsRouter)</text>
+  <text x="318" y="69" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#9a3412">al-hle (VfsRouter)</text>
   <text x="318" y="83" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#9a3412">5/5 assets (4,802 B)</text>
   <text x="318" y="97" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#9a3412">SHA-256 | 2 denied</text>
   <line x1="409" y1="71" x2="429" y2="71" stroke="#475569" stroke-width="1.5"/>
   <polygon points="429,67 436,71 429,75" fill="#475569"/>
   <rect x="436" y="36" width="182" height="70" rx="5" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.3"/>
-  <text x="527" y="53" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#14532d">3. Shader Cache (RXSC)</text>
-  <text x="527" y="69" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#166534">rexs-shader</text>
+  <text x="527" y="53" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#14532d">3. Shader Cache (ALSC)</text>
+  <text x="527" y="69" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#166534">al-shader</text>
   <text x="527" y="83" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#166534">VS 268w | FS 295w</text>
   <text x="527" y="97" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#166534">2 misses -&gt; 4 warm hits</text>
   <line x1="618" y1="71" x2="638" y2="71" stroke="#475569" stroke-width="1.5"/>
   <polygon points="638,67 645,71 638,75" fill="#475569"/>
   <rect x="645" y="36" width="157" height="70" rx="5" fill="#ecfeff" stroke="#0891b2" stroke-width="1.3"/>
   <text x="723" y="53" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#164e63">4. Vulkan 3D (3 Frames)</text>
-  <text x="723" y="69" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#155e75">rexs-rhi (1280x720)</text>
+  <text x="723" y="69" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#155e75">al-rhi (1280x720)</text>
   <text x="723" y="83" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#155e75">D32_SFLOAT | 4 KiB tex</text>
   <text x="723" y="97" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#155e75">SSIM &gt;= 0.999908</text>
   <rect x="18" y="120" width="784" height="62" rx="5" fill="#faf5ff" stroke="#9333ea" stroke-width="1.2"/>
-  <text x="410" y="139" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#581c87">Telemetry, Watchdog, Benchmark &amp; Policy Verification (rexs-core + rexs-bench + xtask)</text>
+  <text x="410" y="139" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#581c87">Telemetry, Watchdog, Benchmark &amp; Policy Verification (al-core + al-bench + xtask)</text>
   <text x="410" y="156" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#6b21a8">FlightRecorder: 64 events, 67 HLE calls, rows_lost=0 | Watchdog: Healthy (+0.0000 MiB/min) | 45.99 / 7,181 MiB VRAM</text>
   <text x="410" y="171" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#6b21a8">3 distinct SHA-256 frames (228/200/198 us GPU) | 0 depth inversions | 0 readback cap hits | xtask policy &amp; devlog PASS</text>
 </svg>
@@ -758,7 +758,7 @@ To avoid any merge conflicts with open community PRs (`#1`–`#7`), the integrat
 | :--- | :--- |
 | **Stage 1: PE64 `W^X` + SEH + `CLZERO` + 4 Threads** | **`5` sections** · **`12` IAT slots** · **`1` `DIR64` reloc** · **`1` `CLZERO` rewritten & verified zeroed** · **`1` OS-registered `.pdata` SEH entry** · **`4` threads / `5` TLS slots / `16,384 B` `XMemAlloc`** |
 | **Stage 2: Sandboxed `XAsync` VFS Streaming** | **`5 / 5` scene assets (`4,802 B`)** across **`4` async worker threads** · **`5 / 5` SHA-256 exact** · **`2` traversal probes denied** |
-| **Stage 3: `LocalShaderCache` (`RXSC` v1)** | **`2` cold misses** (Frame 0: VS `268` words, FS `295` words) → **`4` warm disk hits** (Frames 1 & 2) · **`0` corrupt evictions** |
+| **Stage 3: `LocalShaderCache` (`ALSC` v1)** | **`2` cold misses** (Frame 0: VS `268` words, FS `295` words) → **`4` warm disk hits** (Frames 1 & 2) · **`0` corrupt evictions** |
 | **Stage 4 — Frame 0 (`Cold Compile`)** | **`1280x720` `D32_SFLOAT`**: **`SSIM = 0.999908`** · `0` inversions · **`228 µs` GPU** · SHA-256 `3a608f6a...1c89` |
 | **Stage 4 — Frame 1 (`Warm Disk Hit`)** | **`1280x720` `D32_SFLOAT`**: **`SSIM = 0.999908`** · `0` inversions · **`200 µs` GPU** · SHA-256 `1f8b8bfc...96163` |
 | **Stage 4 — Frame 2 (`Warm Disk Hit` + PNG)** | **`1280x720` `D32_SFLOAT`**: **`SSIM = 0.999910`** · `0` inversions · **`198 µs` GPU** · SHA-256 `d589cfa8...6dd6` |
@@ -773,7 +773,7 @@ Two essential pieces bridge the gap between an engine that renders scripted test
 
 In parallel, contributor **@arthurvanl** verified the Linux Wayland + **AMD Radeon RX 6600** (`Mesa RADV`, Vulkan `1.4.363`) path across PRs `#10–#14`—confirming `4K RT ON` (`SSIM = 1.000000`), the `30`-minute endurance soak (`6/6` recoveries, `+0.0285 MiB/min` Healthy OLS slope), `4096 B` RADV image alignment, `v_lshlrev_b32` / `v_sqrt_f32` / `v_rsq_f32` / `min`/`max` RDNA2 fixes, `WSI` rapid-resize smoke testing, optional non-Windows D3D12 handling in `--m4-3d-graphics`, and `BC5`/`BC7` + `3D` mip tests [3, 4, 10].
 
-### 12.1 Controller Input (`crates/rexs-hle/src/input.rs`) & `48 kHz` Stereo Audio Mixer (`crates/rexs-hle/src/audio_apu.rs`)
+### 12.1 Controller Input (`crates/al-hle/src/input.rs`) & `48 kHz` Stereo Audio Mixer (`crates/al-hle/src/audio_apu.rs`)
 1. **Thread-Safe 4-Slot Controller Runtime (`InputRuntime`):**
    - Implements `XInputGetState`, `XInputSetState`, `XInputGetCapabilities`, and `GameInputGetCurrentReading` across `4` virtual slots (`0..4`), wired directly into `classify_import` (`ImportResolution::HleImplemented` for `xinput1_3.dll` / `xinput1_4.dll` / `xinput9_1_0.dll` / `gameinput.dll`), `HleDispatchTable::dispatch`, and lock-split `HleDispatchTable::dispatch_shared` [7].
    - **Circular Thumbstick Deadzone & Trigger Scaling:** Applies radial Euclidean deadzones (`7849` left, `8689` right) in `f64` (`hypot`) so small stick drift inside the dead circle zeroes cleanly to `(0.0, 0.0, 0.0)` while deflections outside scale smoothly across `[0.0, 1.0]` without directional snapping, and scales `0..=255` analog triggers past threshold `30` into `[0.0, 1.0]`.
@@ -783,8 +783,8 @@ In parallel, contributor **@arthurvanl** verified the Linux Wayland + **AMD Rade
    - Mixes multiple mono or stereo voices additively with per-voice `gain` and stereo `pan` (`[-1.0, 1.0]`), sanitizes any non-finite inputs, and passes every sample through a `C1`-continuous **soft-clipping knee limiter**: bit-exact identity within `[-0.85, 0.85]` and smooth `tanh` compression into `[-1.0, 1.0]` above `0.85`.
    - Tracks `underrun_count` (zero-filling any short reads) and `overrun_count` (dropping excess frames safely without corrupting buffered audio), verified via deterministic `500 Hz + 1000 Hz` orthogonal sine RMS tests, hard-pan bit-exact impulse tests, and saturation/overflow tests (`0` `NaN`/`Inf`, `rows_lost == 0`).
 
-### 12.2 Guest GPU Command List Validator, Barrier Coalescer & Vulkan 1.4 Translator (`crates/rexs-rhi/src/cmd_translate.rs`)
-Raw console GPU command streams issue explicit transitions, render passes, pipeline binds, and draws. Sending unvalidated state straight to Vulkan risks silent data hazards or driver faults, while emitting every redundant guest barrier wastes GPU synchronization cycles. Our translator in [`crates/rexs-rhi/src/cmd_translate.rs`](../crates/rexs-rhi/src/cmd_translate.rs) splits execution into two clean stages:
+### 12.2 Guest GPU Command List Validator, Barrier Coalescer & Vulkan 1.4 Translator (`crates/al-rhi/src/cmd_translate.rs`)
+Raw console GPU command streams issue explicit transitions, render passes, pipeline binds, and draws. Sending unvalidated state straight to Vulkan risks silent data hazards or driver faults, while emitting every redundant guest barrier wastes GPU synchronization cycles. Our translator in [`crates/al-rhi/src/cmd_translate.rs`](../crates/al-rhi/src/cmd_translate.rs) splits execution into two clean stages:
 
 <svg viewBox="0 0 820 198" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="GuestCommandList validation, barrier state tracking, coalescing, and Vulkan 1.4 execution">
   <rect x="0" y="0" width="820" height="198" rx="8" fill="#fff" stroke="#cbd5e1" stroke-width="1"/>
@@ -816,14 +816,14 @@ Raw console GPU command streams issue explicit transitions, render passes, pipel
   <text x="732" y="85" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#155e75">SSIM = 0.999908 (280 us)</text>
   <text x="732" y="99" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#155e75">0 inversions | cmp 0/64</text>
   <rect x="18" y="126" width="784" height="56" rx="5" fill="#faf5ff" stroke="#9333ea" stroke-width="1.2"/>
-  <text x="410" y="145" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#581c87">Live Hardware Verification (rexs-e2e --cmd-translate -&gt; progress/traces/m5-cmd-translate-hardware.json)</text>
+  <text x="410" y="145" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#581c87">Live Hardware Verification (al-e2e --cmd-translate -&gt; progress/traces/m5-cmd-translate-hardware.json)</text>
   <text x="410" y="164" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#6b21a8">RDNA2 VS (268w) + FS (295w) + UBO Compute (317w) | 4 KiB pool saved 61,440 B | SHA-256 3a608f6a...1c89 | rows_lost = 0</text>
 </svg>
 
-- **Pre-GPU Validation (`validate_and_lower_command_list`):** Tracks exact `GuestResourceState` for every registered buffer and image (`Undefined`, `CopySrc`, `CopyDst`, `VertexBuffer`, `IndexBuffer`, `UniformBuffer`, `ShaderRead`, `StorageReadWrite`, `ColorAttachment`, `DepthAttachment`) and rejects missing barriers, mismatched `before` states, barriers inside active render passes, unclosed render passes, zero-sized dispatches, and out-of-bounds `DrawIndexed` index/vertex ranges with `RexsError` before touching Vulkan.
+- **Pre-GPU Validation (`validate_and_lower_command_list`):** Tracks exact `GuestResourceState` for every registered buffer and image (`Undefined`, `CopySrc`, `CopyDst`, `VertexBuffer`, `IndexBuffer`, `UniformBuffer`, `ShaderRead`, `StorageReadWrite`, `ColorAttachment`, `DepthAttachment`) and rejects missing barriers, mismatched `before` states, barriers inside active render passes, unclosed render passes, zero-sized dispatches, and out-of-bounds `DrawIndexed` index/vertex ranges with `AlError` before touching Vulkan.
 - **Redundant Barrier Coalescing:** Merges back-to-back `ResourceBarrier` packets into a single `vkCmdPipelineBarrier`, folds chained transitions (`A -> B` then `B -> C`) on the same resource into `A -> C`, and drops same-state read no-ops (`A -> A`), reducing `10` raw guest barriers to `8` emitted barriers across `2` pipeline-barrier batches.
 
-### 12.3 Live RTX 4060 Ti Results (`rexs-e2e --cmd-translate`)
+### 12.3 Live RTX 4060 Ti Results (`al-e2e --cmd-translate`)
 
 | Check / Subsystem | Observed Live Hardware Result (`RTX 4060 Ti`, Vulkan `1.4.357`) |
 | :--- | :--- |
@@ -840,13 +840,13 @@ Raw console GPU command streams issue explicit transitions, render passes, pipel
 ### Why We Built This
 Real 3D scenes do not render in a single isolated pass. Lighting a scene with cast shadows requires the GPU to run **multiple connected passes in strict dependency order**: first generating draw commands in a compute pass, then rendering the scene from the light's viewpoint into a depth-only **shadow map**, and finally rendering the main camera view while sampling that shadow map and reading the GPU-generated indirect draw arguments. If even one pipeline barrier or image layout transition is missing or misordered, the main pass reads stale or uninitialized memory—producing corrupted geometry or missing shadows.
 
-In plain terms, our new **Render Graph** (`crates/rexs-rhi/src/render_graph.rs`) acts like an automatic air-traffic controller for GPU passes: each pass declares which buffers or textures it reads and writes, the graph automatically sorts passes into a safe execution order (rejecting circular loops), merges redundant transitions, and emits exact **Vulkan 1.4 Synchronization2** barriers (`VkDependencyInfo`, `VkBufferMemoryBarrier2`, `VkImageMemoryBarrier2`) before every pass [4]. Meanwhile, **@arthurvanl** also landed Wave64 subgroup size range reporting (`PR #16`) and `--m4-valu-parity` (`rsq`/`sqrt`/`min`/`max`/`fma`, `PR #17`) on Linux AMD RX 6600 (`Mesa RADV`, Vulkan `1.4.363`) [3, 10].
+In plain terms, our new **Render Graph** (`crates/al-rhi/src/render_graph.rs`) acts like an automatic air-traffic controller for GPU passes: each pass declares which buffers or textures it reads and writes, the graph automatically sorts passes into a safe execution order (rejecting circular loops), merges redundant transitions, and emits exact **Vulkan 1.4 Synchronization2** barriers (`VkDependencyInfo`, `VkBufferMemoryBarrier2`, `VkImageMemoryBarrier2`) before every pass [4]. Meanwhile, **@arthurvanl** also landed Wave64 subgroup size range reporting (`PR #16`) and `--m4-valu-parity` (`rsq`/`sqrt`/`min`/`max`/`fma`, `PR #17`) on Linux AMD RX 6600 (`Mesa RADV`, Vulkan `1.4.363`) [3, 10].
 
 ### 13.1 Declarative Render Graph & `DrawIndexedIndirect` Command Translation
-1. **Typed Transient Resources & Topological Planner (`crates/rexs-rhi/src/render_graph.rs`):**
+1. **Typed Transient Resources & Topological Planner (`crates/al-rhi/src/render_graph.rs`):**
    - Models typed transient GPU resources (`Buffer`, `DepthImage`, `ColorImage`) with fine-grained `GraphAccessState` states (`Undefined`, `ComputeWrite`, `IndirectRead`, `DepthAttachmentWrite`, `FragmentShaderRead`, `ColorAttachmentWrite`, `TransferSrc`).
    - Infers Read-After-Write (`RAW`), Write-After-Write (`WAW`), and Write-After-Read (`WAR`) hazards plus explicit pass dependencies, sorts passes deterministically via Kahn's topological sort (even when passes are registered out of order), rejects dependency cycles and incompatible resource/access pairings, and coalesces duplicate or redundant read-only transitions before emitting exact `VkDependencyInfo` Synchronization2 barriers (`ComputeWrite → IndirectRead`, `DepthAttachmentWrite → FragmentShaderRead`, `ColorAttachmentWrite → TransferSrc`).
-2. **Command-Buffer Indirect Draw Support (`crates/rexs-rhi/src/cmd_translate.rs`):**
+2. **Command-Buffer Indirect Draw Support (`crates/al-rhi/src/cmd_translate.rs`):**
    - Extended `GuestCommandList` and `LoweredCommand` with `GuestBufferRole::IndirectArgs`, `GuestResourceState::IndirectBuffer` (`VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT` / `VK_ACCESS_INDIRECT_COMMAND_READ_BIT`), and `GuestCommand::DrawIndexedIndirect` (`vkCmdDrawIndexedIndirect`), enforcing active render-pass state, indirect barrier checks, 4-byte alignment, and buffer-size bounds before Vulkan emission.
 
 <svg viewBox="0 0 820 220" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="M5 3-pass RenderGraph: Compute indirect args, Shadow-map depth pass, and Lit 3D indirect pass">
@@ -883,12 +883,12 @@ In plain terms, our new **Render Graph** (`crates/rexs-rhi/src/render_graph.rs`)
   <text x="721" y="99" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#155e75">FS Samples Shadow (309w)</text>
   <text x="721" y="113" text-anchor="middle" font-family="monospace" font-size="9" fill="#0e7490">ColorWrite -&gt; TransferSrc</text>
   <rect x="18" y="134" width="784" height="70" rx="5" fill="#faf5ff" stroke="#9333ea" stroke-width="1.2"/>
-  <text x="410" y="153" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#581c87">Live RTX 4060 Ti Verification (rexs-gpu-probe --m5-render-graph -&gt; progress/traces/m5-render-graph-hardware.json)</text>
+  <text x="410" y="153" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#581c87">Live RTX 4060 Ti Verification (al-gpu-probe --m5-render-graph -&gt; progress/traces/m5-render-graph-hardware.json)</text>
   <text x="410" y="171" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#6b21a8">SSIM = 0.999971 | max_ch = 1 | 0 depth inversions | 9,173 shadow px (46.2 luma) vs 257,132 lit px (210.8 luma) = 4.56x contrast</text>
   <text x="410" y="189" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#6b21a8">2x 1.76 MiB HOST_CACHED readbacks (0 cap hits) | 408 us GPU | GPU FNV-1a 0x4f07fad8420bb64b | rows_lost = 0</text>
 </svg>
 
-### 13.2 Live 3-Pass RTX 4060 Ti Results (`rexs-gpu-probe --m5-render-graph`)
+### 13.2 Live 3-Pass RTX 4060 Ti Results (`al-gpu-probe --m5-render-graph`)
 
 | Pass / Verification Metric | Observed Live Hardware Result (`RTX 4060 Ti`, Vulkan `1.4.357`) |
 | :--- | :--- |
@@ -910,9 +910,9 @@ In plain terms, **Block G** builds the runtime's automatic pipeline wardrobe and
 1. **Dynamic PSO Cache (`PsoCache`):** Compiles each unique combination of shaders, face culling, depth testing/writing, blend mode, and attachment formats **once**, then hands back the warm GPU pipeline handle in nanoseconds on every subsequent frame (`3` cold compiles on Frame 0 → **`357` warm cache hits** across Frames 1–119, a **`99.17%` hit rate**), with deterministic LRU eviction and full `vkDestroyPipeline` teardown.
 2. **Rotating Descriptor Pool Ring (`DescriptorPoolRing`):** Cycles across `3` multi-frame-in-flight descriptor pools and automatically resets each slot (`vkResetDescriptorPool`) on wraparound so 120+ continuous frames allocate `360` descriptor sets with **`0` leaks and `0` pool exhaustion**.
 3. **Stage 5 Boot-Critical HLE Wiring (`GameInput.dll#1` & Win32 Window Lifecycle):** Resolves `GameInput.dll` ordinal `#1` directly to `GameInputCreate` inside `InputRuntime`, and adds stateful `CreateWindowExA` / `CreateWindowExW` / `ShowWindow` / `DestroyWindow` / `PeekMessageA` window handles and message queues wired to `SwapchainBridge` resize and `0×0` minimize events.
-4. **Parallel `rexs-rhi --lib` Driver Race Fix (`@Duty188` on PR #19):** Eliminated repeated `dlclose` / `FreeLibrary` ICD unloading in `VulkanLoader` via a process-wide `OnceLock` and serialized live GPU/DXGI unit tests under a shared `gpu_test_lock()` mutex so parallel `cargo test -p rexs-rhi --lib` passes 5× in a row with zero driver `SIGSEGV`.
+4. **Parallel `al-rhi --lib` Driver Race Fix (`@Duty188` on PR #19):** Eliminated repeated `dlclose` / `FreeLibrary` ICD unloading in `VulkanLoader` via a process-wide `OnceLock` and serialized live GPU/DXGI unit tests under a shared `gpu_test_lock()` mutex so parallel `cargo test -p al-rhi --lib` passes 5× in a row with zero driver `SIGSEGV`.
 
-### 14.1 `PsoKey`, Blend/Depth State Matrix & `DescriptorPoolRing` (`crates/rexs-rhi/src/pso_cache.rs`)
+### 14.1 `PsoKey`, Blend/Depth State Matrix & `DescriptorPoolRing` (`crates/al-rhi/src/pso_cache.rs`)
 1. **Collision-Safe `PsoKey` (28-byte FNV-1a digest + total ordering):** Captures `(vs_hash, fs_hash, cull_mode, depth_test, depth_write, blend_mode, color_format, depth_format)`. Modifying any single field produces a distinct `PsoKey` and distinct 64-bit digest.
 2. **Three Live Vulkan 1.4 Blend/Depth States Exercised Per Frame (`1280×720`):**
    - **PSO 0 (`BlendMode::Opaque`, `depth_test = true`, `depth_write = true`, `CullMode::Back`):** Draws a deep cobalt backdrop (`z = 0.72`), a slanted terracotta/coral slab (`z = 0.62 → 0.46`), and a foreground emerald pillar (`z = 0.22`).
@@ -954,17 +954,17 @@ In plain terms, **Block G** builds the runtime's automatic pipeline wardrobe and
   <text x="723" y="99" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#155e75">0 depth inversions</text>
   <text x="723" y="113" text-anchor="middle" font-family="monospace" font-size="9" fill="#0e7490">3 distinct zones + occluder</text>
   <rect x="18" y="136" width="784" height="72" rx="5" fill="#faf5ff" stroke="#9333ea" stroke-width="1.2"/>
-  <text x="410" y="155" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#581c87">Live RTX 4060 Ti 120-Frame Pacing (rexs-gpu-probe --m5-pso-matrix -&gt; progress/traces/m5-pso-matrix-hardware.json)</text>
+  <text x="410" y="155" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#581c87">Live RTX 4060 Ti 120-Frame Pacing (al-gpu-probe --m5-pso-matrix -&gt; progress/traces/m5-pso-matrix-hardware.json)</text>
   <text x="410" y="173" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#6b21a8">GPU p50 = 55 us | p95 = 66 us | p99 = 86 us (mean 57.6 us) | 2x 1.76 MiB HOST_CACHED readback (0 cap hits)</text>
   <text x="410" y="191" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#6b21a8">Zones: Opaque [41,102,219] | Alpha [41,166,233] | Additive [255,255,188] | Emerald [31,199,117] | rows_lost = 0</text>
 </svg>
 
-### 14.2 Stage 5 `GameInput.dll#1`, Window Shims & Parallel `rexs-rhi` Fix
-- **`GameInput.dll` Ordinal `#1` (`crates/rexs-hle/src/resolver.rs`, `input.rs`, `runtime.rs`):** `resolve_ordinal_symbol("GameInput.dll", 1)` and `resolve_import_symbol_name` map `#1` and `GameInput.dll#1` straight to `GameInputCreate`, returning unique non-zero `IGameInput` handles from `InputRuntime` (`0x4749_0001+`) with lossless `FlightRecorder` events (`HleCallDisposition::Handled`).
-- **Window Lifecycle Shims (`crates/rexs-hle/src/window.rs`):** Implements `WindowRuntime` tracking unique non-zero `HWND` handles (`0x0001_0001+`), dimensions, visibility, and a per-window message queue (`WM_CREATE`, `WM_SIZE`, `WM_SHOWWINDOW`, `WM_DESTROY`, `WM_QUIT`) across `CreateWindowExA`, `CreateWindowExW`, `ShowWindow`, `DestroyWindow`, `PeekMessageA`, and `ResizeWindow`, forwarding window creations, resizes, and `0×0` minimizes into `SwapchainBridge`.
-- **Parallel `rexs-rhi --lib` Race Fix (`crates/rexs-rhi/src/vulkan.rs` & `lib.rs`):** Kept the OS Vulkan ICD loader handle resident for process lifetime via `OnceLock` (eliminating concurrent `dlclose` / `FreeLibrary` unloading races) and added a process-wide `gpu_test_lock()` mutex across all live GPU/DXGI/WSI unit tests; verified with `5` consecutive parallel `cargo test -p rexs-rhi --lib` runs (`50/50` tests passing per run).
+### 14.2 Stage 5 `GameInput.dll#1`, Window Shims & Parallel `al-rhi` Fix
+- **`GameInput.dll` Ordinal `#1` (`crates/al-hle/src/resolver.rs`, `input.rs`, `runtime.rs`):** `resolve_ordinal_symbol("GameInput.dll", 1)` and `resolve_import_symbol_name` map `#1` and `GameInput.dll#1` straight to `GameInputCreate`, returning unique non-zero `IGameInput` handles from `InputRuntime` (`0x4749_0001+`) with lossless `FlightRecorder` events (`HleCallDisposition::Handled`).
+- **Window Lifecycle Shims (`crates/al-hle/src/window.rs`):** Implements `WindowRuntime` tracking unique non-zero `HWND` handles (`0x0001_0001+`), dimensions, visibility, and a per-window message queue (`WM_CREATE`, `WM_SIZE`, `WM_SHOWWINDOW`, `WM_DESTROY`, `WM_QUIT`) across `CreateWindowExA`, `CreateWindowExW`, `ShowWindow`, `DestroyWindow`, `PeekMessageA`, and `ResizeWindow`, forwarding window creations, resizes, and `0×0` minimizes into `SwapchainBridge`.
+- **Parallel `al-rhi --lib` Race Fix (`crates/al-rhi/src/vulkan.rs` & `lib.rs`):** Kept the OS Vulkan ICD loader handle resident for process lifetime via `OnceLock` (eliminating concurrent `dlclose` / `FreeLibrary` unloading races) and added a process-wide `gpu_test_lock()` mutex across all live GPU/DXGI/WSI unit tests; verified with `5` consecutive parallel `cargo test -p al-rhi --lib` runs (`50/50` tests passing per run).
 
-### 14.3 Live RTX 4060 Ti Results (`rexs-gpu-probe --m5-pso-matrix`)
+### 14.3 Live RTX 4060 Ti Results (`al-gpu-probe --m5-pso-matrix`)
 
 | Check / Subsystem | Observed Live Hardware Result (`RTX 4060 Ti`, Vulkan `1.4.357`) |
 | :--- | :--- |
@@ -984,9 +984,9 @@ Console GPUs do not call high-level Vulkan or Direct3D functions one by one—th
 2. **Untrusted Indirect Draw Arguments:** When a GPU compute pass or guest ring writes `DrawIndexedIndirect` buffers directly, a single corrupted or hostile entry (such as `indexCount = 0xFFFF_FFFF` or `instanceCount = 500,000`) passed straight to `vkCmdDrawIndexedIndirect` can stall the GPU for seconds and trigger an OS Timeout Detection and Recovery (TDR) reset.
 
 In **Block H**, we closed out **Stage 6 (`M5`)** (`5` of `10` roadmap stages now complete: `M0`, `M1`, `M2`, `M3`, `M5`) with three tightly integrated layers:
-1. **From-Scratch Binary PM4 Command-Packet Decoder (`crates/rexs-rhi/src/pm4.rs`):** Decodes raw `&[u32]` Type-3 PM4 streams directly into `GuestCommandList` (`cmd_translate.rs`) and `RenderGraph` (`render_graph.rs`), validating every header, opcode, packet count, and buffer byte span before touching the GPU.
-2. **`128 B` Push-Constant + `VK_KHR_buffer_device_address` Root-Argument Spilling (`crates/rexs-rhi/src/root_spill.rs`):** Keeps `<= 128 B` guest root data on the zero-allocation inline fast path (`spill_bda_addr == 0`), and when root data exceeds `128 B` (such as `256 B` / `64` dwords), keeps the hot `112 B` (`28` dwords) inline, packs `(u64 spill_bda_addr, u32 spill_dword_count, u32 flags)` into bytes `112..128`, and writes overflow dwords into a bounded `16`-byte-aligned `VK_KHR_buffer_device_address` staging ring.
-3. **GPU Indirect-Draw Safety Pre-Clamping (`crates/rexs-rhi/src/cmd_translate.rs`):** Inserts a compute pre-clamp pass before `vkCmdDrawIndexedIndirect` that validates every indirect command against live index, vertex, instance, and draw-count limits—zeroing out hostile entries (`indexCount = 0xFFFF_FFFF`) cleanly without dropping valid scene geometry.
+1. **From-Scratch Binary PM4 Command-Packet Decoder (`crates/al-rhi/src/pm4.rs`):** Decodes raw `&[u32]` Type-3 PM4 streams directly into `GuestCommandList` (`cmd_translate.rs`) and `RenderGraph` (`render_graph.rs`), validating every header, opcode, packet count, and buffer byte span before touching the GPU.
+2. **`128 B` Push-Constant + `VK_KHR_buffer_device_address` Root-Argument Spilling (`crates/al-rhi/src/root_spill.rs`):** Keeps `<= 128 B` guest root data on the zero-allocation inline fast path (`spill_bda_addr == 0`), and when root data exceeds `128 B` (such as `256 B` / `64` dwords), keeps the hot `112 B` (`28` dwords) inline, packs `(u64 spill_bda_addr, u32 spill_dword_count, u32 flags)` into bytes `112..128`, and writes overflow dwords into a bounded `16`-byte-aligned `VK_KHR_buffer_device_address` staging ring.
+3. **GPU Indirect-Draw Safety Pre-Clamping (`crates/al-rhi/src/cmd_translate.rs`):** Inserts a compute pre-clamp pass before `vkCmdDrawIndexedIndirect` that validates every indirect command against live index, vertex, instance, and draw-count limits—zeroing out hostile entries (`indexCount = 0xFFFF_FFFF`) cleanly without dropping valid scene geometry.
 
 ### 15.1 Binary PM4 Packet Format, BDA Spilling & Compute Pre-Clamp Architecture
 
@@ -1024,15 +1024,15 @@ In **Block H**, we closed out **Stage 6 (`M5`)** (`5` of `10` roadmap stages now
   <text x="727" y="99" text-anchor="middle" font-family="monospace" font-size="9" fill="#166534">1280x720 + D32_SFLOAT</text>
   <text x="727" y="113" text-anchor="middle" font-family="monospace" font-size="9" fill="#15803d">SSIM = 0.999907 (0 inv)</text>
   <rect x="18" y="144" width="784" height="74" rx="5" fill="#faf5ff" stroke="#9333ea" stroke-width="1.2"/>
-  <text x="410" y="163" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#581c87">Live RTX 4060 Ti Verification (rexs-gpu-probe --m5-pm4-live -&gt; progress/traces/m5-pm4-live-hardware.json)</text>
+  <text x="410" y="163" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#581c87">Live RTX 4060 Ti Verification (al-gpu-probe --m5-pm4-live -&gt; progress/traces/m5-pm4-live-hardware.json)</text>
   <text x="410" y="181" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#6b21a8">27 PM4 packets (255 dwords, 3 barriers, 2 passes) | 256 B root -&gt; 112 B inline + 144 B BDA@0x000000000eaa0000 (diff_dwords = 0)</text>
   <text x="410" y="199" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#6b21a8">Indirect raw=3 clamped=1 passed=2 (0 TDRs) | max_ch_diff=1 | gpu=261 us | 61,440 B saved by 4 KiB pool | rows_lost = 0</text>
 </svg>
 
-- **Supported PM4 Type-3 Opcodes (`crates/rexs-rhi/src/pm4.rs`):** `NOP` (`0x10`), `DISPATCH_DIRECT` (`0x15`), `DRAW_INDEX_INDIRECT` (`0x24`), `INDEX_BASE` (`0x26`), `DRAW_INDEX_2` (`0x27`), `INDEX_TYPE` (`0x2A`), `DRAW_INDEX_INDIRECT_MULTI` (`0x2C`), `EVENT_WRITE` (`0x46`), `ACQUIRE_MEM` (`0x58`), `SET_CONTEXT_REG` (`0x69`), and `SET_SH_REG` (`0x76`). Every packet enforces `type == 3`, reserved-bit masking, stream bounds, and buffer offset/stride validation with zero panics or UB.
+- **Supported PM4 Type-3 Opcodes (`crates/al-rhi/src/pm4.rs`):** `NOP` (`0x10`), `DISPATCH_DIRECT` (`0x15`), `DRAW_INDEX_INDIRECT` (`0x24`), `INDEX_BASE` (`0x26`), `DRAW_INDEX_2` (`0x27`), `INDEX_TYPE` (`0x2A`), `DRAW_INDEX_INDIRECT_MULTI` (`0x2C`), `EVENT_WRITE` (`0x46`), `ACQUIRE_MEM` (`0x58`), `SET_CONTEXT_REG` (`0x69`), and `SET_SH_REG` (`0x76`). Every packet enforces `type == 3`, reserved-bit masking, stream bounds, and buffer offset/stride validation with zero panics or UB.
 - **Cross-Platform Vulkan-Only Probe (`--m5-pm4-live`):** Uses `PhysicalStorageBuffer64` (`VK_KHR_buffer_device_address`) and `vkCmdDrawIndexedIndirect` purely on Vulkan 1.4 (D3D12 adapter probing optional on Windows) so Linux contributors (`@arthurvanl` and `@Duty188`) can run the exact same verification natively.
 
-### 15.2 Live RTX 4060 Ti Results (`rexs-gpu-probe --m5-pm4-live`)
+### 15.2 Live RTX 4060 Ti Results (`al-gpu-probe --m5-pm4-live`)
 
 | Check / Subsystem | Observed Live Hardware Result (`RTX 4060 Ti`, Vulkan `1.4.357`) |
 | :--- | :--- |
@@ -1047,20 +1047,20 @@ In **Block H**, we closed out **Stage 6 (`M5`)** (`5` of `10` roadmap stages now
 ## Entry #16 — 2026-12-15: Stage 5 (`M4`) Core Backends — `WASAPI` Live Audio Sink, Win32 `XInput` Poller, Studio BT.709 `NV12`/`YUV420p` Decoder, Kernel Sync/Timers, Sandboxed Storage & `32 GB` Soak Warmup Fix (`M4-G1`/`M4-G2`, Block I)
 
 ### Why We Built This
-With Stage 6 (`M5`) GPU command translation complete, Stage 5 (`M4`) needed its live OS-facing backends connected with **zero external crate dependencies**: real Windows audio output from our `48 kHz` mixer, physical Windows `XInput` controller polling, pixel-accurate `NV12`/`YUV420p` → `RGBA8` video decoding, real multi-thread kernel waitables and monotonic wall-clock timers, and strictly jailed persistent user storage. At the same time, testers running `32 GB` GPUs uncovered a subtle `128`-slab (`8 GiB`) warmup cap in `--m5-30min-soak` plus missing JSON diagnostics on failed gate exits—so we fixed both in `rexs-gpu-probe`.
+With Stage 6 (`M5`) GPU command translation complete, Stage 5 (`M4`) needed its live OS-facing backends connected with **zero external crate dependencies**: real Windows audio output from our `48 kHz` mixer, physical Windows `XInput` controller polling, pixel-accurate `NV12`/`YUV420p` → `RGBA8` video decoding, real multi-thread kernel waitables and monotonic wall-clock timers, and strictly jailed persistent user storage. At the same time, testers running `32 GB` GPUs uncovered a subtle `128`-slab (`8 GiB`) warmup cap in `--m5-30min-soak` plus missing JSON diagnostics on failed gate exits—so we fixed both in `al-gpu-probe`.
 
 ### 16.1 Stage 5 (`M4`) Core Backends & `32 GB` Soak Fix
 
-1. **Cross-Platform `AudioSink` & Windows `WASAPI` Shared-Mode `48 kHz` Output (`crates/rexs-hle/src/audio_wasapi.rs` + `audio_apu.rs`):**
+1. **Cross-Platform `AudioSink` & Windows `WASAPI` Shared-Mode `48 kHz` Output (`crates/al-hle/src/audio_wasapi.rs` + `audio_apu.rs`):**
    - Defined `AudioSink` (`sample_rate_hz`, `channels`, `write_stereo_f32`, `underrun_count`, `frames_written`) backed by deterministic `CaptureAudioSink` on Linux/CI and `WasapiAudioSink` on `x86_64` Windows via pure-Rust COM vtable FFI against dynamically loaded `ole32.dll` (`CoInitializeEx` → `CoCreateInstance(CLSID_MMDeviceEnumerator)` → `GetDefaultAudioEndpoint` → `IAudioClient::Initialize` shared-mode `48 kHz` stereo IEEE `f32` with `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM` → `IAudioRenderClient::GetBuffer`/`ReleaseBuffer`), falling back gracefully via `open_default_audio_sink()` when headless CI has no audio endpoint.
    - Connected `AudioMixerEngine::pump_to_sink` directly to `AudioSink`, verified pumping `1,920` `48 kHz` stereo frames (`1 kHz` tone) with **`0` underruns**, exact Parseval RMS, and `rows_lost == 0`.
-2. **Physical Windows `XInput` Controller Poller (`crates/rexs-hle/src/input_win32.rs`):**
+2. **Physical Windows `XInput` Controller Poller (`crates/al-hle/src/input_win32.rs`):**
    - Implemented `Win32XInputPoller` with dynamic `LoadLibraryW("xinput1_4.dll")` → `"xinput9_1_0.dll"` fallback (zero link-time imports, safe no-op stub on Linux) polling slots `0..4` into `InputRuntime` (`set_connected` + `push_input`) and forwarding changed `XInputSetState` rumble motor speeds.
-3. **Studio-Range BT.709 `NV12` / `YUV420p` → `RGBA8` Video Decoder (`crates/rexs-hle/src/video_bridge.rs`):**
-   - Upgraded `VideoBridgeRuntime` with exact 16-bit fixed-point studio-range BT.709 (`Y ∈ [16, 235]`, `Cb/Cr ∈ [16, 240]`) `NV12` and `YUV420p` decoding with strict `[0, 255]` clamping, arbitrary row-stride support, a PTS-ordered presentation queue (`submit_nv12_frame`, `submit_yuv420p_frame`, `pop_ready_frame`), and `rexs_core::sha256_hex` verification across synthetic 8-bar SMPTE color bars and gradients (`max_channel_diff <= 2` across `4:2:0` subsampling, `rows_lost == 0`).
-4. **Monotonic Timers, Kernel Waitables & Sandboxed Storage (`crates/rexs-hle/src/sys_services.rs` + `threading.rs`):**
+3. **Studio-Range BT.709 `NV12` / `YUV420p` → `RGBA8` Video Decoder (`crates/al-hle/src/video_bridge.rs`):**
+   - Upgraded `VideoBridgeRuntime` with exact 16-bit fixed-point studio-range BT.709 (`Y ∈ [16, 235]`, `Cb/Cr ∈ [16, 240]`) `NV12` and `YUV420p` decoding with strict `[0, 255]` clamping, arbitrary row-stride support, a PTS-ordered presentation queue (`submit_nv12_frame`, `submit_yuv420p_frame`, `pop_ready_frame`), and `al_core::sha256_hex` verification across synthetic 8-bar SMPTE color bars and gradients (`max_channel_diff <= 2` across `4:2:0` subsampling, `rows_lost == 0`).
+4. **Monotonic Timers, Kernel Waitables & Sandboxed Storage (`crates/al-hle/src/sys_services.rs` + `threading.rs`):**
    - Replaced synthetic tick stepping with `MonotonicClock` (`10 MHz` `QueryPerformanceFrequency`/`QueryPerformanceCounter` + `GetTickCount64` anchored to `std::time::Instant`), added `CreateSemaphoreW`/`ReleaseSemaphore` to `ThreadingRuntime` alongside `CreateEventW`/`SetEvent`/`ResetEvent`/`WaitForSingleObject`/`CloseHandle` (`Mutex` + `Condvar`, `WAIT_OBJECT_0` / `WAIT_TIMEOUT` / `WAIT_FAILED`), and implemented `XUserGetId` plus strictly jailed `XGameSave*` container storage blocking all `..`, separator, drive-letter, UNC, and symlink escapes—all wired into `HleDispatchTable::dispatch` & `dispatch_shared`.
-5. **32 GB+ GPU Soak Warmup Cap & Always-Write-Trace Fix (`crates/rexs-rhi/src/bin/rexs-gpu-probe.rs`):**
+5. **32 GB+ GPU Soak Warmup Cap & Always-Write-Trace Fix (`crates/al-rhi/src/bin/al-gpu-probe.rs`):**
    - Replaced the hardcoded `128`-slab warmup cap in `run_m5_30min_soak_probe` with dynamic `compute_soak_warmup_slabs(budget_bytes, 64 MiB)` (`8 GiB → 76 slabs`, `12 GiB → 115 slabs`, `32 GiB → 307 slabs = 19,648 MiB`), scaled `Recovery` step speed (`base_slab_count.div_ceil(4).max(10)`), and routed `--out` trace writing through `finalize_soak_30min_trace` so diagnostic JSON is **always** written to disk before returning any gate error.
 
 <svg viewBox="0 0 820 220" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Stage 5 M4 Core Backends and 32 GB Soak Warmup Architecture">
@@ -1093,7 +1093,7 @@ With Stage 6 (`M5`) GPU command translation complete, Stage 5 (`M4`) needed its 
   <rect x="18" y="148" width="784" height="58" rx="5" fill="#fef2f2" stroke="#dc2626" stroke-width="1.2"/>
   <text x="410" y="167" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#7f1d1d">32 GB+ Soak Warmup Fix &amp; Workspace Verification (0 External Crates)</text>
   <text x="410" y="185" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#991b1b">--m5-30min-soak warmup: 8 GB=76 slabs | 12 GB=115 slabs | 32 GB=307 slabs (19,648 MiB) + Always-Write-Trace</text>
-  <text x="410" y="199" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#991b1b">40/40 rexs-hle + 63/63 rexs-rhi + 178/178 total workspace tests PASS | 0 clippy warnings | rows_lost = 0</text>
+  <text x="410" y="199" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#991b1b">40/40 al-hle + 63/63 al-rhi + 178/178 total workspace tests PASS | 0 clippy warnings | rows_lost = 0</text>
 </svg>
 
 ### 16.2 Verification Summary (Zero External Crates)
@@ -1105,37 +1105,37 @@ With Stage 6 (`M5`) GPU command translation complete, Stage 5 (`M4`) needed its 
 | **Studio BT.709 `NV12` / `YUV420p` Decoder** | Exact `[0, 255]` clamping, padded-stride `NV12` ↔ `YUV420p` bit-exact SHA-256 parity, SMPTE 8-bar roundtrip, out-of-order PTS queue pacing (`rows_lost == 0`) |
 | **Kernel Sync, Timers & Storage** | `10 MHz` `QueryPerformanceCounter`/`Frequency`, `GetTickCount64`, 4-thread `CreateSemaphoreW`/`ReleaseSemaphore` + `CreateEventW`/`WaitForSingleObject`, `XUserGetId`, and `11` traversal-escape payloads blocked |
 | **`32 GB` Soak Warmup & Trace Writer** | Dynamic `base_slab_count` verified for `8 GiB` (`76`), `12 GiB` (`115`), and `32 GiB` (`307`), plus `finalize_soak_30min_trace` writing JSON on disk before gate errors |
-| **Full Workspace Suite** | **`178/178` tests PASS** (`rexs-hle` 40, `rexs-rhi` 63, `rexs-shader` 31, `rexs-loader` 12, `rexs-bench` 12, `rexs-core` 7, `rexs-runtime` 7, `xtask` 6) · `clippy -D warnings` = **0** · `Cargo.lock` = **0 external crates** |
+| **Full Workspace Suite** | **`178/178` tests PASS** (`al-hle` 40, `al-rhi` 63, `al-shader` 31, `al-loader` 12, `al-bench` 12, `al-core` 7, `al-runtime` 7, `xtask` 6) · `clippy -D warnings` = **0** · `Cargo.lock` = **0 external crates** |
 
 ---
 
-## Entry #17 — 2026-12-15: Stage 7 (`M6`) First-Boot Bring-Up — Full Multi-Threaded 60-Frame All-8-Crates Boot Harness (`rexs-m6-boot`, Block J)
+## Entry #17 — 2026-12-15: Stage 7 (`M6`) First-Boot Bring-Up — Full Multi-Threaded 60-Frame All-8-Crates Boot Harness (`al-m6-boot`, Block J)
 
 ### Why We Built This
-With CPU binary loading (`M1`), smart VRAM management (`M2`), RDNA2-to-SPIR-V shader compilation (`M3`), core OS audio/video/timers/storage (`M4-G1`/`M4-G2`), and binary PM4 GPU command translation (`M5`) all verified individually, **Stage 7 (`M6`)** requires proving that **every single layer works together continuously** across a real boot → asset streaming → interactive 3D presentation + synchronized `48 kHz` audio lifecycle. We built **`rexs-m6-boot`** (`crates/rexs-runtime/src/bin/rexs-m6-boot.rs` backed by `crates/rexs-rhi/src/m6_boot.rs`) as a Vulkan-only cross-platform harness (D3D12 probe optional on Windows) so both Windows and Linux contributors (`@arthurvanl`, `@Duty188`) can run the identical 60-frame boot sequence natively.
+With CPU binary loading (`M1`), smart VRAM management (`M2`), RDNA2-to-SPIR-V shader compilation (`M3`), core OS audio/video/timers/storage (`M4-G1`/`M4-G2`), and binary PM4 GPU command translation (`M5`) all verified individually, **Stage 7 (`M6`)** requires proving that **every single layer works together continuously** across a real boot → asset streaming → interactive 3D presentation + synchronized `48 kHz` audio lifecycle. We built **`al-m6-boot`** (`crates/al-runtime/src/bin/al-m6-boot.rs` backed by `crates/al-rhi/src/m6_boot.rs`) as a Vulkan-only cross-platform harness (D3D12 probe optional on Windows) so both Windows and Linux contributors (`@arthurvanl`, `@Duty188`) can run the identical 60-frame boot sequence natively.
 
 ### 17.1 Four-Phase Full-Stack Boot Architecture
 
-1. **Phase 1 — PE64 `W^X` Loader, Kernel Event/QPC Sync & System Services (`rexs-loader` + `rexs-runtime` + `rexs-hle`):**
+1. **Phase 1 — PE64 `W^X` Loader, Kernel Event/QPC Sync & System Services (`al-loader` + `al-runtime` + `al-hle`):**
    - Maps a 5-section `W^X` PE64 binary (`.reloc` `DIR64`, eager `.pdata` `CLZERO` rewrite, `12` Win64 IAT trampolines, OS `RtlAddFunctionTable` SEH registration on Windows, isolated per-thread static TLS across `4` barrier-synced threads).
    - Launches **`4` concurrent OS worker threads** synchronized by real `CreateEventW` / `SetEvent` / `WaitForSingleObject` waitables and monotonic `10 MHz` `QueryPerformanceCounter` timestamps (`sys_services.rs`).
    - Creates a `CreateWindowExA` (`1280×720`) window bridged directly into `SwapchainBridge`, resolves `GameInput.dll` ordinal `#1` (`GameInputCreate` → `0x47490001`), and writes/reads a SHA-256-verified persistent storage blob inside a jailed container while blocking all `3` traversal attacks (`../`, `..\`, `C:\`).
 2. **Phase 2 — Async VFS 6-Asset Streaming & `NV12` BT.709 Splash Decode (`vfs.rs` + `video_bridge.rs`):**
    - Streams **`6` synthetic workload assets** (`54,208 B` total: `32×32` texture, 3D vertices/indices, binary PM4 Frame 0 stream, RDNA2 shadow VS, and a packed `128×72` `NV12` splash sequence) concurrently via the `4`-thread `AsyncWorkerPool` (`XTaskQueueCreate` / `XAsyncBegin` / `XAsyncWait`), verifying `6/6` SHA-256 digests and blocking `2` VFS path-traversal probes.
    - Submits the `3` streamed `128×72` `NV12` splash frames out-of-order (`[2, 0, 1]`) into `VideoBridgeRuntime` and decodes them in exact PTS order (`[0, 16667, 33333] µs`) through the studio-range BT.709 `NV12 → RGBA8` decoder with deterministic SHA-256 verification.
-3. **Phase 3 — Live 60-Frame Interactive 3D Presentation (`rexs-shader` + `rexs-rhi` on RTX 4060 Ti):**
+3. **Phase 3 — Live 60-Frame Interactive 3D Presentation (`al-shader` + `al-rhi` on RTX 4060 Ti):**
    - Drives **`60` continuous paced `1280×720` `RGBA8` + `D32_SFLOAT` frames** on the RTX 4060 Ti from **live per-frame binary PM4 Type-3 streams** (`2,460` packets / `19,920` dwords total):
      - Smooth interactive steering via `Win32XInputPoller` + `InputRuntime` (`GameInputGetCurrentReading`) animating the 3D octahedron occluder and its cast shadow across all `60` frames.
      - `256 B` (`64` dwords) guest root arguments staged through `VulkanRootSpillRing` (`112 B` inline push constants + `144 B` at `VK_KHR_buffer_device_address` `0x000000000eeb2130`, verified bit-exact `root_diff_dwords == 0` across all `60` frames).
      - Pass 0 GPU compute **indirect-draw safety pre-clamping** catching `1` hostile `0xFFFF_FFFF / 500,000` draw slot per frame (`60` clamped, `120` valid scene draws passed, `0` TDRs).
      - Pass 1 (`512×512` `D32_SFLOAT` directional shadow map) and Pass 2 (`1280×720` lit 3D via `vkCmdDrawIndexedIndirect`) scheduled through declarative `RenderGraph` (`8 → 7` coalesced Sync2 barriers), bounded **`PsoCache`** (`2` cold compiles → `118` warm hits = **`98.33%`** hit rate), and 3-slot **`DescriptorPoolRing`** (`120` sets allocated, `57` resets, `0` exhaustions).
-4. **Phase 4 — Synchronized `48 kHz` Audio Mixing, Visual Motion & VRAM Watchdog (`audio_apu.rs` + `audio_wasapi.rs` + `rexs-bench`):**
+4. **Phase 4 — Synchronized `48 kHz` Audio Mixing, Visual Motion & VRAM Watchdog (`audio_apu.rs` + `audio_wasapi.rs` + `al-bench`):**
    - Mixes `2` harmonic voices (`800` stereo frames/video frame × `60` = **`48,000` stereo frames** = `1.000 s` at `48 kHz`) through `AudioMixerEngine` → `AudioSink` with **`0` underruns** and **`0` overruns**, plus exercises `open_default_audio_sink()` (`800` frames, `0` underruns).
    - Monitors live `VK_EXT_memory_budget` + `MemoryGrowthWatchdog` across all `60` frames (**`Healthy`**, `+0.0000 MiB/min` slope, `0` OOM, `rows_lost == 0`).
 
 <svg viewBox="0 0 820 226" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Stage 7 M6 First-Boot 4-Phase All-8-Crates Pipeline">
   <rect x="0" y="0" width="820" height="226" rx="8" fill="#fff" stroke="#cbd5e1" stroke-width="1"/>
-  <text x="18" y="22" font-family="sans-serif" font-size="12" font-weight="700" fill="#0f172a">Stage 7 (M6 Bring-Up): 60-Frame Interactive All-8-Crates Boot Pipeline (rexs-m6-boot)</text>
+  <text x="18" y="22" font-family="sans-serif" font-size="12" font-weight="700" fill="#0f172a">Stage 7 (M6 Bring-Up): 60-Frame Interactive All-8-Crates Boot Pipeline (al-m6-boot)</text>
   <rect x="18" y="38" width="186" height="98" rx="5" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.3"/>
   <text x="111" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#1e3a8a">Phase 1: PE64 + HLE Init</text>
   <text x="111" y="72" text-anchor="middle" font-family="monospace" font-size="9" fill="#1e40af">5-sec W^X + CLZERO + SEH</text>
@@ -1161,12 +1161,12 @@ With CPU binary loading (`M1`), smart VRAM management (`M2`), RDNA2-to-SPIR-V sh
   <text x="710" y="100" text-anchor="middle" font-family="monospace" font-size="9" fill="#6b21a8">Motion delta: 44773 / 46779</text>
   <text x="710" y="114" text-anchor="middle" font-family="monospace" font-size="9" fill="#7e22ce">Watchdog: Healthy +0.0000</text>
   <rect x="18" y="150" width="784" height="62" rx="5" fill="#fef2f2" stroke="#dc2626" stroke-width="1.2"/>
-  <text x="410" y="169" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#7f1d1d">Live RTX 4060 Ti Verification (rexs-m6-boot -&gt; progress/traces/m6-first-boot-hardware.json)</text>
+  <text x="410" y="169" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#7f1d1d">Live RTX 4060 Ti Verification (al-m6-boot -&gt; progress/traces/m6-first-boot-hardware.json)</text>
   <text x="410" y="187" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#991b1b">Keyframes 0/30/59: SSIM = 0.999971 / 0.999960 / 0.999971 | 0 depth inversions | 4.47x-4.60x shadow contrast</text>
   <text x="410" y="201" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#991b1b">GPU p50 = 69 us, p95 = 232 us, p99 = 401 us (max 996 us) | 61,440 B saved | rows_lost = 0</text>
 </svg>
 
-### 17.2 Live RTX 4060 Ti 60-Frame Results (`rexs-m6-boot`)
+### 17.2 Live RTX 4060 Ti 60-Frame Results (`al-m6-boot`)
 
 | Boot Phase / Metric | Observed Live Hardware Result (`RTX 4060 Ti`, Vulkan `1.4.357`) |
 | :--- | :--- |
@@ -1187,14 +1187,14 @@ Modern 3D engines almost never draw every object directly with full lighting in 
 
 Alongside MRT deferred shading, real workloads also stream freshly deformed 3D vertices every frame without triggering GPU stalls or memory leaks, sample explicit mipmap levels (`image_sample_l`), load larger 256-bit uniform blocks (`s_load_dwordx8`), clamp values without branches (`v_med3_f32`), and tally GPU-side visibility counters using hardware atomic adds (`buffer_atomic_add`). Entry #18 implements and verifies all of these live on our RTX 4060 Ti via Vulkan 1.4 (`--m6-mrt-deferred`, Windows + Linux compatible), and fixes the `site/app.js` hero eyebrow so active stages display accurately (`Stages 5 & 7 active (M4, M6)`).
 
-### 18.1 Extended RDNA2 Shader Instructions (`crates/rexs-shader`)
+### 18.1 Extended RDNA2 Shader Instructions (`crates/al-shader`)
 Authored from scratch against the public AMD RDNA 2 (`GFX10.3`) ISA specification and Khronos SPIR-V 1.5 Unified Specification [3][5]:
 - **`v_med3_f32` (`VOP3` opcode `0x157` / `343`):** Computes the branchless median of three `f32` values (`clamp(x, lo, hi)` when `lo <= hi`), lifted to `IrOp::Med3F32(a, b, c)` and lowered to 4 `GLSL.std.450` `FMin`/`FMax` (`37`/`40`) instructions (`max(min(a, b), min(max(a, b), c))`).
 - **`s_load_dwordx8` (`SMEM` opcode `0x03`):** Loads a `256`-bit (`8`-dword / `32`-byte) aligned scalar block into `8` consecutive SGPRs (`s[sdata..sdata+7]`), lowered to two `UniformLoadVec4` operations (`vec4_index` and `vec4_index + 1`).
 - **`buffer_atomic_add` (`MUBUF` opcode `0x32` / `50`):** Performs a 32-bit atomic integer addition on a storage buffer counter (`OpAtomicIAdd` opcode `234`, `Device` scope = `1`, `Relaxed` semantics = `0`), returning the pre-atomic ticket into `vdata` when `GLC = 1`. Audited in `audit_all_spirv_opcodes_against_khronos_unified_spec()`.
 - **`image_sample_l` (`MIMG` opcode `0x24`):** Samples a 2D texture at explicit mip-level LOD `vaddr+2` via `OpImageSampleExplicitLod` (`88`, `Lod = 0x2`), verified on a 2-mip `64×64` + `32×32` texture (`mip0 != mip1`).
 
-### 18.2 Dynamic Per-Frame `VertexStreamRing` &amp; 3-Pass Deferred MRT Pipeline (`crates/rexs-rhi/src/deferred_mrt.rs`)
+### 18.2 Dynamic Per-Frame `VertexStreamRing` &amp; 3-Pass Deferred MRT Pipeline (`crates/al-rhi/src/deferred_mrt.rs`)
 1. **`VertexStreamRing` (`3` slots, `256`-byte aligned):** Allocates a single persistently mapped host-visible coherent Vulkan vertex buffer (`49,920 B` total, `allocation_count = 1`) and streams `414` animated `VertexMrt3d` vertices (`40 B/vertex`) per frame across `30` frames (`496,800 B` streamed total, `9` ring wraps, `0` per-frame allocations).
 2. **Pass 0 — Compute Visibility &amp; Explicit-LOD Probe (`buffer_atomic_add` + `v_med3_f32` + `s_load_dwordx8` + `image_sample_l`):** `64` threads increment a shared GPU counter (`64/64`, `64` unique pre-atomic tickets `0..63`) and evaluate `v_med3_f32` against `s_load_dwordx8` constants (`max_abs_diff = 0.000000`); a 2-thread probe samples `mip0` vs `mip1` via `image_sample_l` (`[76, 66, 60, 165]` vs `[92, 112, 148, 110]`, `distinct = true`).
 3. **Pass 1 — MRT G-Buffer (`1280×720`, 2 Color Attachments + `D32_SFLOAT`):** Renders the animated faceted geodesic sphere &amp; prism (`lod = 0.0`) and tilted architectural pedestal (`lod = 1.0`) simultaneously into **`RT0` (`VK_FORMAT_R8G8B8A8_UNORM` Albedo + Roughness)**, **`RT1` (`VK_FORMAT_R16G16B16A16_SFLOAT` World Normals)**, and **`Depth` (`VK_FORMAT_D32_SFLOAT`)**.
@@ -1250,9 +1250,9 @@ Modern GPUs are not single-lane roads—they contain separate hardware engines t
 1. **Multi-Queue Async Compute + Graphics Overlap:** While the Graphics Queue is busy drawing 3D triangles and lighting pixels for frame `N`, a dedicated **Async Compute Queue** can already start preparing visibility and simulation data for frame `N + 1`. Instead of stopping the CPU between every step, lightweight GPU timeline counters (`VK_KHR_timeline_semaphore`) let both hardware queues hand off work directly on the GPU up to `3` frames deep.
 2. **Closed-Loop Dynamic Mip-Chain Texture Streaming (`MipStreamManager`):** High-resolution textures store a pyramid of detail levels (`mip0` sharpest down to `mip3` smallest), where `mip0` alone uses **75% of a texture's video memory**. When another app opens on the system and squeezes free VRAM, our streamer automatically drops top `mip0`/`mip1` levels on lower-priority textures first to free real GPU memory—and once that external load closes, smoothly restores crisp `mip0` detail across every texture without stuttering or oscillating.
 
-Entry #19 implements both subsystems from scratch in pure Rust + Vulkan 1.4 (`crates/rexs-rhi/src/async_compute.rs` and `crates/rexs-rhi/src/mip_streamer.rs`) and proves them together in a real **120-second (2-minute) continuous 60 Hz Vulkan endurance run** (`rexs-gpu-probe --m6-async-endurance`, Windows + Linux compatible) on our RTX 4060 Ti.
+Entry #19 implements both subsystems from scratch in pure Rust + Vulkan 1.4 (`crates/al-rhi/src/async_compute.rs` and `crates/al-rhi/src/mip_streamer.rs`) and proves them together in a real **120-second (2-minute) continuous 60 Hz Vulkan endurance run** (`al-gpu-probe --m6-async-endurance`, Windows + Linux compatible) on our RTX 4060 Ti.
 
-### 19.1 Multi-Queue Async Compute + `VK_KHR_timeline_semaphore` Architecture (`crates/rexs-rhi/src/async_compute.rs`)
+### 19.1 Multi-Queue Async Compute + `VK_KHR_timeline_semaphore` Architecture (`crates/al-rhi/src/async_compute.rs`)
 - **Hardware Queue Topology Selection (`select_async_compute_queue`):** Inspects all Vulkan `VkQueueFamilyProperties` and selects:
   1. `DedicatedFamily`: a separate queue family advertising `VK_QUEUE_COMPUTE_BIT` (`0x2`) without `VK_QUEUE_GRAPHICS_BIT` (`0x1`)—on our RTX 4060 Ti, **Queue Family `2`** (`graphics_qf = 0`, `async_compute_qf = 2`).
   2. `SecondaryInGraphicsFamily`: cleanly falls back to `queue_index = 1` inside the graphics+compute family if no dedicated compute family exists.
@@ -1263,7 +1263,7 @@ Entry #19 implements both subsystems from scratch in pure Rust + Vulkan 1.4 (`cr
     - **Async Compute Queue** waits on `graphics_timeline >= v - 3` (when `f >= 3`) at `VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT`, runs the compiled RDNA2 compute visibility shader (`s_load_dwordx8` + `v_med3_f32` + `buffer_atomic_add`), and signals `compute_timeline = v`.
     - **Graphics Queue** waits on `compute_timeline >= v` at `VERTEX_INPUT | FRAGMENT_SHADER`, streams animated `VertexMrt3d` frames via the 3-slot `VertexStreamRing`, renders `1280×720` MRT Deferred G-Buffer (`RT0 RGBA8` + `RT1 RGBA16F` + `D32_SFLOAT`) + 2-Light PBR Lighting, and signals `graphics_timeline = v`.
 
-### 19.2 Closed-Loop Dynamic Mip-Chain VRAM Streamer (`crates/rexs-rhi/src/mip_streamer.rs`)
+### 19.2 Closed-Loop Dynamic Mip-Chain VRAM Streamer (`crates/al-rhi/src/mip_streamer.rs`)
 - **`MipStreamManager` + `VulkanMipStreamPool` (`16` textures × `1024×1024` RGBA8 × `mip0..mip3` = `85.00 MiB` full footprint):**
   - Driven directly by `AdaptiveVramController`'s live `BudgetActuators` (`pressure_level`, `throttle_factor`) polled from `VK_EXT_memory_budget` (`Nominal`: `target_min_mip = 0`; `Elevated`: `1` or `2` by priority tier; `Critical`: `2`/`3`).
   - **Hysteresis & Pacing Guards:** Demotions act promptly (`max_demotions_per_step = 4`, lowest priority first) to free real `DEVICE_LOCAL` `VkDeviceMemory`, while promotions back to `mip0` require `PressureLevel::Nominal`, an `8`-tick dwell window (`promotion_dwell_frames`), and `max_promotions_per_step = 2` (highest priority first) so borderline VRAM jitter never causes texture ping-pong.
@@ -1312,17 +1312,17 @@ Entry #19 implements both subsystems from scratch in pure Rust + Vulkan 1.4 (`cr
 ### Why Shader Compilation Stutter &amp; Crash Diagnostics Matter (In Plain English)
 Whenever a compatibility layer sees a new console shader for the first time, compiling that shader into GPU-ready SPIR-V and building a driver Pipeline State Object (PSO) directly on the draw thread freezes the screen for milliseconds—producing classic "shader compilation stutter." Entry #20 eliminates draw-thread shader stalls in two coordinated layers, and adds safe crash reporting:
 
-1. **Background Shader Compiler Pool (`AsyncShaderCompilerPool`):** Four background CPU worker threads translate RDNA2 shaders into SPIR-V 1.5 and save them atomically into our machine-local `RXSC` disk cache (`LocalShaderCache`). Duplicate requests arriving concurrently share a single compile, urgent visible shaders jump ahead of speculative pre-warms, and the render loop checks readiness with a microsecond-fast non-blocking `poll_ready` call.
+1. **Background Shader Compiler Pool (`AsyncShaderCompilerPool`):** Four background CPU worker threads translate RDNA2 shaders into SPIR-V 1.5 and save them atomically into our machine-local `ALSC` disk cache (`LocalShaderCache`). Duplicate requests arriving concurrently share a single compile, urgent visible shaders jump ahead of speculative pre-warms, and the render loop checks readiness with a microsecond-fast non-blocking `poll_ready` call.
 2. **Async Vulkan PSO Pre-Warming (Zero Draw-Thread Hitching):** A dedicated background PSO pre-warmer thread creates `VkShaderModule` and `VkPipeline` (`vkCreateGraphicsPipelines` / `vkCreateComputePipelines`) off the render thread and hands finished pipelines into `PsoCache` without stalling frame pacing.
-3. **Privacy-Safe Crash Diagnostic Bundles (`CrashDiagnosticBundle`):** When a fault or trap occurs, `rexs-core` builds a structured JSON diagnostic report containing build metadata, live GPU probe info, 5-class VRAM peaks, recent shader SHA-256 hashes, lossless `FlightRecorder` events (`rows_lost == 0`), and fault addresses—automatically scrubbing all local usernames and host folder paths (`C:\Users\...`, `/home/...`, `/Users/...`) so users can safely attach reports to GitHub issues.
+3. **Privacy-Safe Crash Diagnostic Bundles (`CrashDiagnosticBundle`):** When a fault or trap occurs, `al-core` builds a structured JSON diagnostic report containing build metadata, live GPU probe info, 5-class VRAM peaks, recent shader SHA-256 hashes, lossless `FlightRecorder` events (`rows_lost == 0`), and fault addresses—automatically scrubbing all local usernames and host folder paths (`C:\Users\...`, `/home/...`, `/Users/...`) so users can safely attach reports to GitHub issues.
 
-### 20.1 Multi-Threaded `AsyncShaderCompilerPool` (`crates/rexs-shader/src/async_pool.rs`)
+### 20.1 Multi-Threaded `AsyncShaderCompilerPool` (`crates/al-shader/src/async_pool.rs`)
 - **Zero-Dependency Priority Pool (`std::thread` + `Mutex`/`Condvar`):**
-  - Spawns `N` OS worker threads (`4` in `--m6-async-shader-pool`) draining two FIFO queues: `High` (blocking/visible draw demands) before `Background` (speculative loading-screen or `RXSC` disk pre-warming).
-  - **Concurrent Request Deduplication (`in_flight` + `completed` maps):** Computes the deterministic SHA-256 `RXSC` key before queuing. If `16` threads request the same shader concurrently, `1` worker compiles it while `15` share the result (`dedup_hits = 15`). If a `High` request matches a shader still queued as `Background`, `enqueue_locked` promotes that job directly into `High`.
+  - Spawns `N` OS worker threads (`4` in `--m6-async-shader-pool`) draining two FIFO queues: `High` (blocking/visible draw demands) before `Background` (speculative loading-screen or `ALSC` disk pre-warming).
+  - **Concurrent Request Deduplication (`in_flight` + `completed` maps):** Computes the deterministic SHA-256 `ALSC` key before queuing. If `16` threads request the same shader concurrently, `1` worker compiles it while `15` share the result (`dedup_hits = 15`). If a `High` request matches a shader still queued as `Background`, `enqueue_locked` promotes that job directly into `High`.
   - **Non-Blocking Render-Thread Poll:** `poll_ready(key_hex)` performs a quick map lookup and returns `None` while still compiling so the draw thread never stalls (`poll_max = 14 µs`, `draw_thread_compile_stalls = 0`).
 
-### 20.2 Sanitized `CrashDiagnosticBundle` Exporter (`crates/rexs-core/src/crash_report.rs`)
+### 20.2 Sanitized `CrashDiagnosticBundle` Exporter (`crates/al-core/src/crash_report.rs`)
 - **Structured Fault &amp; Telemetry Retention:** Captures `BuildInfo`, `HardwareProbeSummary`, `FaultContext` (`code`, `fault_addr`, `module_rva`, `instruction_pointer`, `module_name`, `thread_id`), all `5` `TelemetryMemoryClass` live/peak counters, `last_compiled_shaders`, and the trailing `FlightRecorder` events (`rows_lost`).
 - **Automatic Host-Path Redaction (`sanitize_crash_text` &amp; `sanitize_path_or_label`):** Rewrites Windows drive paths (`X:\...`), UNC paths (`\\...`), and POSIX home/absolute paths (`/home/...`, `/Users/...`, `/opt/...`) inside fault fields, shader names, event messages, and string fields down to `<redacted>/<basename>`, verified by unit tests and live self-tests.
 
@@ -1333,7 +1333,7 @@ Whenever a compatibility layer sees a new console shader for the first time, com
   <text x="142" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#1e3a8a">AsyncShaderCompilerPool (4T)</text>
   <text x="142" y="72" text-anchor="middle" font-family="monospace" font-size="9" fill="#1e40af">Dedup: 48 submits -&gt; 32 compiles (16 hits)</text>
   <text x="142" y="86" text-anchor="middle" font-family="monospace" font-size="9" fill="#1e40af">Priority: High &gt; Background + Promote</text>
-  <text x="142" y="100" text-anchor="middle" font-family="monospace" font-size="9" fill="#1e40af">Cold: 21,764 us -&gt; Warm RXSC: 2,063 us</text>
+  <text x="142" y="100" text-anchor="middle" font-family="monospace" font-size="9" fill="#1e40af">Cold: 21,764 us -&gt; Warm ALSC: 2,063 us</text>
   <text x="142" y="116" text-anchor="middle" font-family="monospace" font-size="9" fill="#2563eb">10.55x disk speedup (32/32 hits)</text>
   <rect x="286" y="38" width="248" height="102" rx="5" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.3"/>
   <text x="410" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#14532d">Background PSO Pre-Warmer</text>
@@ -1350,7 +1350,7 @@ Whenever a compatibility layer sees a new console shader for the first time, com
   <rect x="18" y="152" width="784" height="60" rx="5" fill="#fef2f2" stroke="#dc2626" stroke-width="1.2"/>
   <text x="410" y="171" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#7f1d1d">Live RTX 4060 Ti Verification (--m6-async-shader-pool -&gt; progress/traces/m6-async-shader-pool-hardware.json)</text>
   <text x="410" y="188" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#991b1b">180 continuous frames | SSIM = 0.999871 | 0 depth inversions | atomic = 64/64 | med3_diff = 0.000000</text>
-  <text x="410" y="202" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#991b1b">poll_max = 14 us | 0 stalls | 10.55x RXSC speedup (32/32 hits) | rows_lost = 0</text>
+  <text x="410" y="202" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#991b1b">poll_max = 14 us | 0 stalls | 10.55x ALSC speedup (32/32 hits) | rows_lost = 0</text>
 </svg>
 
 ### 20.3 Live RTX 4060 Ti Verification (`--m6-async-shader-pool`, Windows + Linux Vulkan)
@@ -1358,7 +1358,7 @@ Whenever a compatibility layer sees a new console shader for the first time, com
 | Verification Check / Metric | Observed Live Hardware Result (`RTX 4060 Ti`, Vulkan `1.4.357`) |
 | :--- | :--- |
 | **Multi-Threaded Shader Pool** | **`4` OS worker threads** · **`32` distinct RDNA2 shaders** (`10` VS + `12` FS + `10` CS) · **`48` submissions → `16` deduplication hits** (`0` duplicate compiles) |
-| **Cold Compile vs. Warm `RXSC`** | Cold 4-thread compile + atomic `RXSC` write: **`21,764 µs`** · Warm `RXSC` disk pre-warm reload: **`2,063 µs`** (**`10.55×` speedup**, **`32/32` cache hits**, `0` misses, bit-exact SPIR-V SHA-256) |
+| **Cold Compile vs. Warm `ALSC`** | Cold 4-thread compile + atomic `ALSC` write: **`21,764 µs`** · Warm `ALSC` disk pre-warm reload: **`2,063 µs`** (**`10.55×` speedup**, **`32/32` cache hits**, `0` misses, bit-exact SPIR-V SHA-256) |
 | **Off-Thread PSO Pre-Warming** | **`32/32` `VkShaderModule`s** + **`12` Graphics PSOs** + **`10` Compute PSOs** pre-warmed off the draw thread · non-blocking `poll_ready` max **`14 µs`** · **`0` draw-thread stalls** |
 | **180-Frame Pacing &amp; Parity** | **`180` continuous `1280×720` frames**: **`p50 = 92 µs`**, **`p95 = 197 µs`**, **`p99 = 264 µs`** · **`SSIM = 0.999871`**, `max_channel_diff = 1`, **`0` depth inversions**, `atomic = 64/64` (`64` unique), `med3_max_abs_diff = 0.000000` (`fb_fnv1a_64 = 0x78d15a51e01a64ca`) |
 | **Sanitized Crash Bundle** | **`27,718 B`** structured JSON bundle (`32` shader hashes, `5` memory classes, fault `0xc0000005`, `rows_lost = 0`) · **`crash_bundle_sanitized = true`** (`0` host paths leaked, `progress/traces/m6-async-shader-pool-hardware.json`) [10] |
@@ -1374,11 +1374,11 @@ Standard 8-bit color targets (`RGBA8`) cap every pixel channel at `1.0`, meaning
 2. **ACES Filmic Tone Mapping:** Before writing to the final `1280×720 RGBA8` display buffer, the ACES Filmic curve smoothly compresses bright highlights (`> 1.0`) toward `1.0` while preserving rich color saturation and midtone contrast, followed by `1/2.2` sRGB gamma encoding.
 3. **Closed-Loop Zero-Reallocation Dynamic Resolution Scaling:** Instead of destroying and recreating Vulkan images or swapchains whenever GPU frame time spikes, our `DynamicResolutionController` allocates a single `1280×720 RGBA16F` backing set once and smoothly adjusts the active `VkViewport`, `VkRect2D` scissor, and half-texel-clamped sampling UVs across `[0.50 ..= 1.00]` (`640×360` ↔ `932×524` ↔ `1280×720`) with `0` reallocations.
 
-### 21.1 Closed-Loop `DynamicResolutionController` (`crates/rexs-rhi/src/drs.rs`)
+### 21.1 Closed-Loop `DynamicResolutionController` (`crates/al-rhi/src/drs.rs`)
 - **Headroom-Driven EMA + Hysteresis + Dwell:** Smooths live GPU frame times via exponential moving average (`ema_alpha = 0.35`) against the frame-time budget (`16.667 ms` @ `60 Hz`). When utilization exceeds `0.90` (`< 10%` headroom), scale steps smoothly down by `<= 0.05` per adjustment toward `0.50`; inside the `[0.72, 0.90]` hysteresis deadband, resolution holds rock-steady without chatter; once utilization stays below `0.72` for `upscale_dwell_frames = 3`, scale smoothly recovers back to `1.00`.
 - **Half-Texel UV Clamp Safety (`DrsViewport`):** Computes even-aligned `(active_width, active_height)`, `uv_scale = [aw/bw, ah/bh]`, and `uv_max = [(aw - 0.5)/bw, (ah - 0.5)/bh]` so `VK_FILTER_LINEAR` bilinear sampling in Passes 2–4 never bleeds into unused texels of the fixed `1280×720` backing image.
 
-### 21.2 Live 4-Pass Vulkan 1.4 HDR + Bloom + ACES Chain (`crates/rexs-rhi/src/hdr_post.rs`)
+### 21.2 Live 4-Pass Vulkan 1.4 HDR + Bloom + ACES Chain (`crates/al-rhi/src/hdr_post.rs`)
 - **Pass 1 (`RGBA16F` HDR 3D Scene + `D32_SFLOAT`):** Streams animated 3D geometry (metallic geodesic core, tilted slate pedestal, and 3 emissive solar/neon/ruby crystals with linear luminance `> 2.5`) via a 3-slot persistent `HdrVertexRing` inside the active DRS sub-viewport.
 - **Pass 2 (Bright-Pass `> 1.0` + Horizontal 9-Tap Gaussian Blur, `RGBA16F`):** Isolates highlights above `1.0` (`luma = 0.2126 R + 0.7152 G + 0.0722 B`) and runs a `9`-tap (`±8` texel span) separable horizontal Gaussian filter.
 - **Pass 3 (Vertical 9-Tap Gaussian Blur, `RGBA16F`):** Completes the separable 2D bloom halo cleanly inside `[uv_min, uv_max]`.
@@ -1429,27 +1429,27 @@ Standard 8-bit color targets (`RGBA8`) cap every pixel channel at `1.0`, meaning
 
 ---
 
-## Entry #22 — 2026-12-16: Stage 7 (`M6`) Guest Virtual Memory & Win64 Heap (`W^X`), RDNA2 Subgroup Ballot / Wave Reductions & Unified `rexs-run` CLI (Block O)
+## Entry #22 — 2026-12-16: Stage 7 (`M6`) Guest Virtual Memory & Win64 Heap (`W^X`), RDNA2 Subgroup Ballot / Wave Reductions & Unified `al-run` CLI (Block O)
 
 ### Why Guest Virtual Memory (`W^X`), Subgroup Ballots & One-Command CLI Tooling Matter (In Plain English)
 Real Windows and console executables expect to allocate and reshape memory dynamically (`VirtualAlloc`, `VirtualProtect`, `HeapAlloc`), modern GPU shaders need lanes inside a wave to compare notes and combine sums without slow round-trips to main memory, and contributors need one simple command to check hardware health or inspect binaries:
 
-1. **Thread-Safe `W^X` Virtual Memory & Win64 Heap Manager (`crates/rexs-hle/src/vmem.rs`):** Instead of a flat bump allocator, guest programs now receive full `VirtualAlloc` (`MEM_RESERVE` / `MEM_COMMIT`), `VirtualProtect`, `VirtualFree` (`MEM_DECOMMIT` / `MEM_RELEASE`), `VirtualQuery`, and `HeapCreate` / `HeapAlloc` / `HeapReAlloc` / `HeapFree` support — while **strictly blocking** writable+executable (`PAGE_EXECUTE_READWRITE` / `HEAP_CREATE_ENABLE_EXECUTE`) memory at every entry point (`100%` `W^X` enforcement).
+1. **Thread-Safe `W^X` Virtual Memory & Win64 Heap Manager (`crates/al-hle/src/vmem.rs`):** Instead of a flat bump allocator, guest programs now receive full `VirtualAlloc` (`MEM_RESERVE` / `MEM_COMMIT`), `VirtualProtect`, `VirtualFree` (`MEM_DECOMMIT` / `MEM_RELEASE`), `VirtualQuery`, and `HeapCreate` / `HeapAlloc` / `HeapReAlloc` / `HeapFree` support — while **strictly blocking** writable+executable (`PAGE_EXECUTE_READWRITE` / `HEAP_CREATE_ENABLE_EXECUTE`) memory at every entry point (`100%` `W^X` enforcement).
 2. **RDNA2 Subgroup Ballot & Wave Reductions (`--m6-wave-ballot`, Vulkan-only for Windows + Linux):** GPU threads ("lanes") can now pack per-lane pass/fail tests (`v_cmp_gt_f32`) into a shared wave bitmask (`OpGroupNonUniformBallot`), count matching lanes (`OpGroupNonUniformBallotBitCount`), and compute wave-wide float sums (`OpGroupNonUniformFAdd`) across both 32-lane NVIDIA waves (`RTX 4060 Ti`) and 64-lane AMD RADV waves.
-3. **Unified `rexs-run` CLI (`crates/rexs-runtime/src/bin/rexs-run.rs`):** Gives developers and testers a single command for `--doctor` (CPU, Vulkan/D3D12, Wave32/Wave64, live VRAM budget, `0` external crates check), `--self-test` (PE64 `W^X` + 8-thread VMem stress + VFS + crash bundle), and strictly read-only `--inspect <pe64-path>`.
+3. **Unified `al-run` CLI (`crates/al-runtime/src/bin/al-run.rs`):** Gives developers and testers a single command for `--doctor` (CPU, Vulkan/D3D12, Wave32/Wave64, live VRAM budget, `0` external crates check), `--self-test` (PE64 `W^X` + 8-thread VMem stress + VFS + crash bundle), and strictly read-only `--inspect <pe64-path>`.
 
-### 22.1 Thread-Safe `GuestVmemManager` (`crates/rexs-hle/src/vmem.rs`)
+### 22.1 Thread-Safe `GuestVmemManager` (`crates/al-hle/src/vmem.rs`)
 - **Strict `W^X` Gate & Region Coalescing:** Reserves `64 KiB`-aligned virtual address spans (`GUEST_ALLOC_GRANULARITY = 65_536`) with `4 KiB` page-state tracking (`MEM_FREE`, `MEM_RESERVE`, `MEM_COMMIT`) and coalesces released spans in sorted `BTreeMap` free lists. Any `VirtualAlloc`, `VirtualProtect`, or `HeapCreate` requesting `PAGE_EXECUTE_READWRITE` (`0x40`), `PAGE_EXECUTE_WRITECOPY` (`0x80`), or `HEAP_CREATE_ENABLE_EXECUTE` (`0x40000`) immediately fails with `ErrorKind::PolicyViolation` [1].
 - **Win64 Heap Sub-Allocator:** Implements `GetProcessHeap`, `HeapCreate`, `HeapAlloc` (`HEAP_ZERO_MEMORY`, 16-byte aligned), `HeapReAlloc` (in-place shrink/extend or copy-reallocate), `HeapFree` (block coalescing + automatic empty secondary slab release), and `HeapDestroy`, wired directly into `HleRuntimeContext` and `HleDispatchTable` (`dispatch` + lock-free `dispatch_shared`).
 - **8-Thread Stress Proof:** `8` concurrent OS threads executed `4,400` full reserve/commit/protect/RWX-probe/heap-alloc/realloc/free cycles (`550` per thread) with **`0` memory leaks**, **`0` overlapping VA ranges**, **`8,808 / 8,808` (`100%`) RWX attempts blocked**, and **`rows_lost == 0`**.
 
-### 22.2 RDNA2 Subgroup Ballot (`339`/`342`) & Wave Sum Reduction (`350`) (`crates/rexs-shader`, `rexs-gpu-probe --m6-wave-ballot`)
+### 22.2 RDNA2 Subgroup Ballot (`339`/`342`) & Wave Sum Reduction (`350`) (`crates/al-shader`, `al-gpu-probe --m6-wave-ballot`)
 - **RDNA2 ISA Lifting (`rdna2.rs` → `ir.rs` → `passes.rs` → `spirv.rs`):** Added `SOP1` `s_mov_b64` (`4`) + `s_bcnt1_i32_b64` (`15`) and `VOP2` `DPP16` (`SRC0 = 0xFA`) decoding/encoding (`v_add_f32_dpp` butterfly `row_shr:1/2/4/8`, `row_bcast:15/31`). Lifted `v_cmp_gt_f32` + `s_mov_b64` → `OpGroupNonUniformBallot` (`339`), `s_bcnt1_i32_b64` → `OpGroupNonUniformBallotBitCount` (`342`), and DPP16 sum butterfly → `OpGroupNonUniformFAdd` (`350`, `Capability GroupNonUniformArithmetic = 63`), audited in our Khronos Unified Spec test [3][5].
 - **Portable Wave32 / Wave64 Execution:** Queries live `VulkanCapabilities::subgroup_size` (`32` on RTX 4060 Ti; `64`-ready on AMD RADV) and runs Vulkan-only (`D3D12` optional off Windows) so Linux testers (`@arthurvanl`, `@Duty188`) can run `--m6-wave-ballot` natively.
 
-<svg viewBox="0 0 820 236" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Stage 7 M6 VMem W^X, RDNA2 Subgroup Ballot/Reduction, and rexs-run CLI Architecture">
+<svg viewBox="0 0 820 236" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Stage 7 M6 VMem W^X, RDNA2 Subgroup Ballot/Reduction, and al-run CLI Architecture">
   <rect x="0" y="0" width="820" height="236" rx="8" fill="#fff" stroke="#cbd5e1" stroke-width="1"/>
-  <text x="18" y="22" font-family="sans-serif" font-size="12" font-weight="700" fill="#0f172a">Stage 7 (M6): Guest VMem/Heap (W^X), RDNA2 Subgroup Ballot &amp; FAdd Reduction, and rexs-run CLI</text>
+  <text x="18" y="22" font-family="sans-serif" font-size="12" font-weight="700" fill="#0f172a">Stage 7 (M6): Guest VMem/Heap (W^X), RDNA2 Subgroup Ballot &amp; FAdd Reduction, and al-run CLI</text>
   <rect x="18" y="38" width="252" height="114" rx="5" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.3"/>
   <text x="144" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#1e3a8a">1. GuestVmemManager (vmem.rs)</text>
   <text x="144" y="73" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#1e40af">VirtualAlloc / Protect / Free / Query</text>
@@ -1465,7 +1465,7 @@ Real Windows and console executables expect to allocate and reshape memory dynam
   <text x="410" y="118" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#c2410c">sg0=0xcf9f3e7c (22) · sg1=0x7cf9f3e7 (23)</text>
   <text x="410" y="134" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#15803d">0 mismatches · max_diff=0.000004</text>
   <rect x="550" y="38" width="252" height="114" rx="5" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.3"/>
-  <text x="676" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#14532d">3. Unified rexs-run CLI</text>
+  <text x="676" y="55" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#14532d">3. Unified al-run CLI</text>
   <text x="676" y="73" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#166534">--doctor: CPU + Vulkan + D3D12 + VRAM</text>
   <text x="676" y="88" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#166534">--self-test: PE64 W^X + VMem + VFS</text>
   <text x="676" y="103" text-anchor="middle" font-family="monospace" font-size="8.8" fill="#166534">--inspect &lt;pe64&gt;: read-only audit</text>
@@ -1484,7 +1484,7 @@ Real Windows and console executables expect to allocate and reshape memory dynam
 | **8-Thread VMem &amp; Heap Stress** | **`4,400` concurrent cycles** across **`8` OS threads** · **`0` leaks**, **`0` overlapping VA ranges**, **`8,808 / 8,808` RWX blocked (`100%`)**, `rows_lost = 0` |
 | **RDNA2 Subgroup Ballot (`--m6-wave-ballot`)** | **`20` RDNA2 insns → `408` SPIR-V 1.5 words** (`64` lanes, `sg=32`) · `sg0=0xcf9f3e7c` (`22` active), `sg1=0x7cf9f3e7` (`23` active) · **`0` ballot &amp; bit-count mismatches** |
 | **Wave Float Reduction (`OpGroupNonUniformFAdd`)** | `sg0_sum = 44.0000`, `sg1_sum = 47.6000` · **`max_abs_diff = 0.000004`** (`<= 1e-4`), **SHA-256 exact** (`fdafe8c3...`) · `progress/traces/m6-wave-ballot-hardware.json` [10] |
-| **`rexs-run --doctor` & `--self-test`** | `external_crates=0`, Vulkan `1.4.357` (`7181.00 MiB` budget) + D3D12 `SM 6.7` DXR `Tier 3`; `--self-test` 4/4 gates green (`6,809 B` sanitized crash bundle, `rows_lost = 0`) |
+| **`al-run --doctor` & `--self-test`** | `external_crates=0`, Vulkan `1.4.357` (`7181.00 MiB` budget) + D3D12 `SM 6.7` DXR `Tier 3`; `--self-test` 4/4 gates green (`6,809 B` sanitized crash bundle, `rows_lost = 0`) |
 
 ---
 
@@ -1493,7 +1493,7 @@ Real Windows and console executables expect to allocate and reshape memory dynam
 ### Why Cascaded Soft Shadows, Safe Indirect Compute & Hardened Policy Guards Matter (In Plain English)
 A single shadow map stretched across an entire outdoor courtyard looks blocky up close, GPU-driven engines launch compute work indirectly from GPU buffers (where a bad number could hang the driver), and a public repository needs automated checks that catch risky wording before it ever lands:
 
-1. **2-Cascade Directional Soft Shadow Maps (`CSM` + `3×3 PCF`, `crates/rexs-rhi/src/csm_indirect.rs`):** Instead of stretching one `512×512` depth map over the whole scene, Pass 1 renders a tight high-detail **Near Cascade** (`512×512 D32_SFLOAT`) around foreground objects (`view_z <= 4.10`), while Pass 2 renders a wide **Far Cascade** (`512×512 D32_SFLOAT`) covering distant monolith pillars (`view_z > 4.10`). Pass 3 selects the active cascade per pixel and averages a `3×3` (`9`-tap) Percentage-Closer Filtering (PCF) neighborhood for smooth soft shadow edges instead of jagged pixel stairs.
+1. **2-Cascade Directional Soft Shadow Maps (`CSM` + `3×3 PCF`, `crates/al-rhi/src/csm_indirect.rs`):** Instead of stretching one `512×512` depth map over the whole scene, Pass 1 renders a tight high-detail **Near Cascade** (`512×512 D32_SFLOAT`) around foreground objects (`view_z <= 4.10`), while Pass 2 renders a wide **Far Cascade** (`512×512 D32_SFLOAT`) covering distant monolith pillars (`view_z > 4.10`). Pass 3 selects the active cascade per pixel and averages a `3×3` (`9`-tap) Percentage-Closer Filtering (PCF) neighborhood for smooth soft shadow edges instead of jagged pixel stairs.
 2. **GPU Indirect Compute Dispatch (`vkCmdDispatchIndirect`) + Hardware Pre-Clamping (`cmd_translate.rs`, `pm4.rs`, `vulkan.rs`):** Guest command streams and binary PM4 packets (`PM4_IT_DISPATCH_INDIRECT = 0x16`) can now launch compute work whose `(groupCountX, groupCountY, groupCountZ)` dimensions live in GPU memory. Before `vkCmdDispatchIndirect` executes, a compute pre-clamp pass bounds every indirect entry against `VkPhysicalDeviceLimits.maxComputeWorkGroupCount` intersected with a safe ceiling (`[64, 64, 64]`), neutralizing a hostile `{999,999,999, 1, 1}` dispatch while preserving valid `{4, 1, 1}` work (`256` threads) that writes Pass 3's cascade parameters.
 3. **Hardened `xtask policy` Guard (`xtask/src/main.rs`):** Added `concat!`-constructed blocklist checks catching newly observed 2026-12-15 DMCA copy phrases and removed third-party author/project tokens across all tracked files and contributor PRs (`0` false positives across the repository, zero literal trigger strings stored in source).
 
@@ -1554,8 +1554,8 @@ A single shadow map stretched across an entire outdoor courtyard looks blocky up
 ### Why GPU Occlusion Culling & Race-Free Guest Sync Matter (In Plain English)
 Drawing hundreds of hidden objects behind solid walls wastes GPU vertex and pixel time, while modern multi-threaded engines rely on lightweight reader/writer locks, condition variables, and address waits that spin up dozens of worker threads without burning CPU cores:
 
-1. **4-Pass GPU-Driven Frustum + Hi-Z Occlusion Culling (`crates/rexs-rhi/src/gpu_cull_hiz.rs`):** Instead of sending every 3D object in the world to the rasterizer, Pass 1 draws foreground occluder walls and pillars into a `1280×720 D32_SFLOAT` depth buffer. Pass 2 downsamples that depth map through an **11-level `R32_SFLOAT` Hi-Z depth pyramid** (`1280×720` down to `1×1`) using a conservative `max` compute reduction for standard `[0, 1]` Vulkan depth. Pass 3 tests all **288 instanced 3D objects** against the 6 view-frustum planes and the Hi-Z mip covering each object's projected screen box, compacting only visible objects into an output buffer and writing the exact `VkDrawIndexedIndirectCommand.instanceCount`. Pass 4 draws the surviving objects via **`vkCmdDrawIndexedIndirect`** and matches an unculled 288-object reference draw **pixel for pixel (`SSIM = 1.000000`, `0` differing pixels, `0` visual pop)**.
-2. **Multi-Threaded Guest Synchronization (`crates/rexs-hle/src/threading.rs`, `resolver.rs`, `runtime.rs`, `binder.rs`):** Added writer-preferring shared/exclusive `SRWLock` (`AcquireSRWLockShared`/`ReleaseSRWLockShared`/`TryAcquireSRWLock*`), enqueue-before-unlock `SleepConditionVariableSRW`/`WakeConditionVariable`/`WakeAllConditionVariable` (supporting both exclusive and `CONDITION_VARIABLE_LOCKMODE_SHARED` modes plus timeouts), and a 64-shard address-keyed `WaitOnAddress`/`WakeByAddressSingle`/`WakeByAddressAll` wait table with zero busy-wait spinlocks.
+1. **4-Pass GPU-Driven Frustum + Hi-Z Occlusion Culling (`crates/al-rhi/src/gpu_cull_hiz.rs`):** Instead of sending every 3D object in the world to the rasterizer, Pass 1 draws foreground occluder walls and pillars into a `1280×720 D32_SFLOAT` depth buffer. Pass 2 downsamples that depth map through an **11-level `R32_SFLOAT` Hi-Z depth pyramid** (`1280×720` down to `1×1`) using a conservative `max` compute reduction for standard `[0, 1]` Vulkan depth. Pass 3 tests all **288 instanced 3D objects** against the 6 view-frustum planes and the Hi-Z mip covering each object's projected screen box, compacting only visible objects into an output buffer and writing the exact `VkDrawIndexedIndirectCommand.instanceCount`. Pass 4 draws the surviving objects via **`vkCmdDrawIndexedIndirect`** and matches an unculled 288-object reference draw **pixel for pixel (`SSIM = 1.000000`, `0` differing pixels, `0` visual pop)**.
+2. **Multi-Threaded Guest Synchronization (`crates/al-hle/src/threading.rs`, `resolver.rs`, `runtime.rs`, `binder.rs`):** Added writer-preferring shared/exclusive `SRWLock` (`AcquireSRWLockShared`/`ReleaseSRWLockShared`/`TryAcquireSRWLock*`), enqueue-before-unlock `SleepConditionVariableSRW`/`WakeConditionVariable`/`WakeAllConditionVariable` (supporting both exclusive and `CONDITION_VARIABLE_LOCKMODE_SHARED` modes plus timeouts), and a 64-shard address-keyed `WaitOnAddress`/`WakeByAddressSingle`/`WakeByAddressAll` wait table with zero busy-wait spinlocks.
 
 ### 24.1 4-Pass GPU Frustum + Hi-Z Pyramid Pipeline (`--m6-gpu-cull-hiz`)
 - **Pass 1 (`1280×720 D32_SFLOAT` Occluder Depth Pre-Pass):** Renders 3 foreground monolith walls (slate left wall, sandstone center obelisk, terracotta right wall) plus ground floor slab into `D32_SFLOAT`.
@@ -1606,7 +1606,7 @@ Drawing hundreds of hidden objects behind solid walls wastes GPU vertex and pixe
 | :--- | :--- |
 | **GPU Frustum + Hi-Z Culling (`--m6-gpu-cull-hiz`)** | `288` total instances (`11`-mip `R32_SFLOAT` Hi-Z `1280×720 → 1×1`) · **`103` frustum culled**, **`89` Hi-Z occluded**, **`96` surviving drawn** (`indirect_instance_count = 96`) |
 | **Pixel-Exact Parity &amp; Timings** | **`SSIM = 1.000000`** vs unculled `288`-instance draw · **`0` differing pixels**, **`max_channel_diff = 0`**, **`0` depth inversions**, **`zero_visual_pop = true`** · **`613 µs` GPU** · `rows_lost = 0` (`progress/traces/m6-gpu-cull-hiz-hardware.json`) [10] |
-| **8-Thread Guest Sync Stress (`rexs-hle`)** | **`4,800` concurrent handoffs** (`2,400` `SRWLock`/`SleepConditionVariableSRW` + `2,400` `WaitOnAddress`/`WakeByAddressAll` across `8` OS threads) · **`0` lost wakeups**, **`0` deadlocks**, bounded latency (`0.14 s` total suite), `rows_lost = 0` |
+| **8-Thread Guest Sync Stress (`al-hle`)** | **`4,800` concurrent handoffs** (`2,400` `SRWLock`/`SleepConditionVariableSRW` + `2,400` `WaitOnAddress`/`WakeByAddressAll` across `8` OS threads) · **`0` lost wakeups**, **`0` deadlocks**, bounded latency (`0.14 s` total suite), `rows_lost = 0` |
 | **Workspace Verification** | `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `xtask policy`, `xtask devlog-check`, and `xtask build-site` all PASS (`0` external crates) |
 
 ---
@@ -1630,6 +1630,6 @@ Drawing hundreds of hidden objects behind solid walls wastes GPU vertex and pixe
 
 - **Androtim** — Project Founder, Lead Architect & Maintainer (**AnotherLayer**; beta series `Build 1`, `Build 2`, ...).
 - **[@arthurvanl](https://github.com/arthurvanl) (Arthur)** — Linux Wayland + Mesa RADV (`AMD Radeon RX 6600`, Vulkan `1.4.363`) hardware verification (`4K RT ON SSIM = 1.000000`, `30`-min soak `6/6` recoveries), `spirv-val` audit ([#7](https://github.com/Androtim/AnotherLayer/issues/7)), and PRs `#8–#14` &amp; `#16–#18` (optional non-Windows D3D12 probes, `OpGroupNonUniformQuadBroadcast`/`QuadSwap` fix, `xg_layout` `BC5`/`BC7`/`3D` mip tests, `--wsi-probe` rapid-resize test, RDNA2 math opcode fixes, Wave64 subgroup size range reporting, `--m4-valu-parity`, and `v_cvt_pkrtz_f16_f32` / `--m4-pkrtz-parity`).
-- **[@Duty188](https://github.com/Duty188)** — Nobara Linux 44 (`NVIDIA RTX 4070`, Vulkan) hardware verification (`30`-min soak `6/6` recoveries, `+0.0000 MiB/min` Healthy), PR `#19` (adaptive live-budget external surge scaling), and diagnosing the parallel `rexs-rhi --lib` Vulkan test race.
+- **[@Duty188](https://github.com/Duty188)** — Nobara Linux 44 (`NVIDIA RTX 4070`, Vulkan) hardware verification (`30`-min soak `6/6` recoveries, `+0.0000 MiB/min` Healthy), PR `#19` (adaptive live-budget external surge scaling), and diagnosing the parallel `al-rhi --lib` Vulkan test race.
 - **Traktool** — Independent Compatibility Researcher (hardware/memory forensics on PCIe WC readback cliffs & descriptor pinning, plus `OrviaKnowledge` benchmark schema discussions).
 - **Contributors & Hardware Testers** — Permanently recorded in [`CREDITS.md`](../CREDITS.md).

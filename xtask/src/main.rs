@@ -2736,9 +2736,9 @@ mod tests {
     #[test]
     fn clean_text_and_manifest_pass() {
         let mut v = Vec::new();
-        scan_path("crates/rexs-core/src/lib.rs", &mut v);
+        scan_path("crates/al-core/src/lib.rs", &mut v);
         scan_text_content(
-            "crates/rexs-core/src/lib.rs",
+            "crates/al-core/src/lib.rs",
             "pub fn compact_stats() { /* Spec: public docs */ }",
             &mut v,
         );
@@ -2815,7 +2815,7 @@ mod tests {
 
         v.clear();
         scan_text_content(
-            "crates/rexs-loader/src/lib.rs",
+            "crates/al-loader/src/lib.rs",
             concat!("helper to ", "bypass ", "drm and ", "extract_", "key"),
             &mut v,
         );
@@ -2949,7 +2949,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let tmp =
-            std::env::temp_dir().join(format!("rexs_xtask_blob_{}_{}", std::process::id(), nanos));
+            std::env::temp_dir().join(format!("al_xtask_blob_{}_{}", std::process::id(), nanos));
         fs::create_dir_all(tmp.join("docs")).unwrap();
         fs::create_dir_all(tmp.join("assets")).unwrap();
 

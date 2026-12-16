@@ -22,17 +22,17 @@
 
 AnotherLayer targets **Windows x86-64** and **Linux x86-64** with a strict acyclic workspace dependency DAG:
 
-- `crates/rexs-core` — Leaf shared crate: build metadata, structured `RexsError`, platform/ISA capability summaries, and lossless telemetry records.
-- `crates/rexs-loader` — From-scratch PE32+ parser, RVA mapper, import/exception directory inspection, and (M1+) static TLS + eager `.pdata` AMD-ISA rewriter (`clzero`, `insertq`, `extrq`, `wait` -> native x86-64/SSE2 thunks).
-- `crates/rexs-rhi` — Thin graphics abstraction (`rexs-rhi`) unifying a **Vulkan 1.3/1.4** cross-platform backend (Windows + Linux `winevulkan`/WSI) and a **D3D12** Windows reference oracle, plus live memory-budget telemetry and closed-loop adaptive VRAM control.
-- `crates/rexs-bench` — From-scratch JSON benchmark & telemetry schema (`schema_version: 1`) and statistical summary engine (`mean`, `p50`, `p95`, `p99`, `1% low`, `0.1% low`, frame-time stability). Runs strictly out-of-process from any runtime binary.
+- `crates/al-core` — Leaf shared crate: build metadata, structured `AlError`, platform/ISA capability summaries, and lossless telemetry records.
+- `crates/al-loader` — From-scratch PE32+ parser, RVA mapper, import/exception directory inspection, and (M1+) static TLS + eager `.pdata` AMD-ISA rewriter (`clzero`, `insertq`, `extrq`, `wait` -> native x86-64/SSE2 thunks).
+- `crates/al-rhi` — Thin graphics abstraction (`al-rhi`) unifying a **Vulkan 1.3/1.4** cross-platform backend (Windows + Linux `winevulkan`/WSI) and a **D3D12** Windows reference oracle, plus live memory-budget telemetry and closed-loop adaptive VRAM control.
+- `crates/al-bench` — From-scratch JSON benchmark & telemetry schema (`schema_version: 1`) and statistical summary engine (`mean`, `p50`, `p95`, `p99`, `1% low`, `0.1% low`, frame-time stability). Runs strictly out-of-process from any runtime binary.
 - `xtask` — Repository policy verification (`policy`) and automation tasks.
 
 *(Additional runtime crates — `abi`, `mem`, `shader`, `formats`, `d3d12x`, `hle`, `app` — are introduced only when milestone gates unlock them, with zero orphaned workspace crates.)*
 
 ---
 
-## 3. Thin `rexs-rhi` Seam (Vulkan 1.3/1.4 + D3D12)
+## 3. Thin `al-rhi` Seam (Vulkan 1.3/1.4 + D3D12)
 
 | Capability | `D3D12` (Windows Reference Oracle) | `Vulkan 1.3/1.4` (Primary Cross-Platform: Windows + Linux) |
 | :--- | :--- | :--- |

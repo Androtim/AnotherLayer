@@ -1,0 +1,18 @@
+//! Built-from-scratch PE64 runtime image mapper, binder, W^X memory protector,
+//! IAT trampoline dispatcher, and native x86-64 execution runner (`al-runtime`).
+//!
+//! Written strictly from public Microsoft PE/COFF, Windows x64 ABI, and AMD64 specifications.
+// Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format
+// Spec: https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention
+
+pub mod binder;
+pub mod e2e_pipeline;
+pub mod mapper;
+pub mod seh;
+
+pub use binder::{
+    bind_and_prepare_pe64, BoundIatEntry, BoundPe64Image, BoundTlsState, Pe64Runtime,
+    PerThreadStaticTls, RuntimeBindConfig, RuntimeExecutionReport,
+};
+pub use mapper::{ExecutableThunkArena, MappedPe64Image, MappedSectionProtection, PageProtection};
+pub use seh::{RuntimeFunctionEntry, SehUnwindTable};

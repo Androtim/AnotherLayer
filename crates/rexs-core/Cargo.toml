@@ -1,9 +1,0 @@
-[package]
-name = "rexs-core"
-version.workspace = true
-edition.workspace = true
-license-file.workspace = true
-publish.workspace = true
-rust-version.workspace = true
-
-[dependencies]

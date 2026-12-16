@@ -1,0 +1,305 @@
+//! Linux gamepad discovery (`/sys/class/input`) and non-blocking `/dev/input/event*` reading.
+//!
+//! Discovery and framing are pure `std` and testable against a fake sysfs tree and synthetic
+//! byte chunks. Only [`EvdevReader::open`] touches a real device node, and only on Linux.
+
+use crate::evdev::{
+    parse_input_events, LinuxInputEvent, ABS_X, ABS_Y, BTN_SOUTH, LINUX_INPUT_EVENT_BYTES,
+};
+use al_core::AlError;
+use std::fs::File;
+use std::io::{ErrorKind as IoErrorKind, Read};
+use std::path::{Path, PathBuf};
+
+/// Default sysfs directory listing input devices.
+// Spec: https://www.kernel.org/doc/html/latest/input/input.html#evdev
+pub const SYS_CLASS_INPUT: &str = "/sys/class/input";
+/// Default directory holding the `event*` character devices.
+pub const DEV_INPUT: &str = "/dev/input";
+
+/// A gamepad found in sysfs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvdevDeviceInfo {
+    /// Human readable device name (`device/name`).
+    pub name: String,
+    /// Event number, e.g. `5` for `event5`.
+    pub event_number: u32,
+    /// Path of the character device to open, e.g. `/dev/input/event5`.
+    pub node: PathBuf,
+}
+
+/// Parses a sysfs capability bitmap (`device/capabilities/key`, `.../abs`).
+///
+/// The file holds space-separated hexadecimal words, most significant word first, each word
+/// being one native `unsigned long` (64 bits on the supported hosts). Returns the words
+/// least-significant first, so bit `n` lives in `words[n / 64]`.
+// Spec: https://www.kernel.org/doc/html/latest/input/input.html#evdev (capabilities files)
+pub fn parse_capability_bitmap(text: &str) -> Result<Vec<u64>, AlError> {
+    let mut words = Vec::new();
+    for token in text.split_whitespace() {
+        let word = u64::from_str_radix(token, 16).map_err(|e| {
+            AlError::parse(
+                "hle::evdev_device",
+                format!("bad capability word {token:?}: {e}"),
+            )
+        })?;
+        words.push(word);
+    }
+    words.reverse();
+    Ok(words)
+}
+
+/// Returns whether `bit` is set in a bitmap produced by [`parse_capability_bitmap`].
+#[must_use]
+pub fn capability_has_bit(words: &[u64], bit: u16) -> bool {
+    let idx = usize::from(bit) / 64;
+    words
+        .get(idx)
+        .is_some_and(|w| w & (1u64 << (u32::from(bit) % 64)) != 0)
+}
+
+/// A device is treated as a gamepad when it reports `BTN_SOUTH` (the `BTN_GAMEPAD` alias) and
+/// both left-stick axes.
+// Spec: https://www.kernel.org/doc/html/latest/input/gamepad.html#detection
+#[must_use]
+pub fn is_gamepad(key_bits: &[u64], abs_bits: &[u64]) -> bool {
+    capability_has_bit(key_bits, BTN_SOUTH)
+        && capability_has_bit(abs_bits, ABS_X)
+        && capability_has_bit(abs_bits, ABS_Y)
+}
+
+/// Scans `sys_class_input` for gamepads and maps each to `dev_input/eventN`.
+/// Missing or unreadable directories simply yield an empty list (no gamepad, or not Linux).
+#[must_use]
+pub fn discover_gamepads_in(sys_class_input: &Path, dev_input: &Path) -> Vec<EvdevDeviceInfo> {
+    let Ok(entries) = std::fs::read_dir(sys_class_input) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(number) = file_name
+            .to_str()
+            .and_then(|n| n.strip_prefix("event"))
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let device = entry.path().join("device");
+        let read = |rel: &str| std::fs::read_to_string(device.join(rel)).ok();
+        let (Some(key), Some(abs)) = (read("capabilities/key"), read("capabilities/abs")) else {
+            continue;
+        };
+        let (Ok(key), Ok(abs)) = (parse_capability_bitmap(&key), parse_capability_bitmap(&abs))
+        else {
+            continue;
+        };
+        if !is_gamepad(&key, &abs) {
+            continue;
+        }
+        found.push(EvdevDeviceInfo {
+            name: read("name")
+                .map(|n| n.trim().to_owned())
+                .unwrap_or_default(),
+            event_number: number,
+            node: dev_input.join(format!("event{number}")),
+        });
+    }
+    found.sort_by_key(|d| d.event_number);
+    found
+}
+
+/// [`discover_gamepads_in`] on the real `/sys/class/input` and `/dev/input`.
+#[must_use]
+pub fn discover_gamepads() -> Vec<EvdevDeviceInfo> {
+    discover_gamepads_in(Path::new(SYS_CLASS_INPUT), Path::new(DEV_INPUT))
+}
+
+/// Re-frames an arbitrary byte stream into whole `struct input_event` records, keeping a
+/// partial trailing record until the next chunk completes it.
+#[derive(Debug, Default)]
+pub struct EvdevStreamDecoder {
+    pending: Vec<u8>,
+}
+
+impl EvdevStreamDecoder {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Appends `chunk` and returns every event completed by it.
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<LinuxInputEvent> {
+        self.pending.extend_from_slice(chunk);
+        let whole = self.pending.len() - self.pending.len() % LINUX_INPUT_EVENT_BYTES;
+        let events = parse_input_events(&self.pending[..whole]).unwrap_or_default();
+        self.pending.drain(..whole);
+        events
+    }
+
+    /// Bytes of an incomplete record still waiting for more data.
+    #[must_use]
+    pub fn pending_bytes(&self) -> usize {
+        self.pending.len()
+    }
+}
+
+/// A non-blocking reader over one `/dev/input/event*` node.
+#[derive(Debug)]
+pub struct EvdevReader {
+    file: File,
+    decoder: EvdevStreamDecoder,
+}
+
+impl EvdevReader {
+    /// Opens `node` read-only and non-blocking (needs read access to `/dev/input`, normally the
+    /// `input` group).
+    #[cfg(target_os = "linux")]
+    pub fn open(node: &Path) -> Result<Self, AlError> {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Spec: Linux `O_NONBLOCK` is 0o4000 on x86_64 and aarch64 (asm-generic/fcntl.h).
+        const O_NONBLOCK: i32 = 0o4000;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NONBLOCK)
+            .open(node)?;
+        Ok(Self {
+            file,
+            decoder: EvdevStreamDecoder::new(),
+        })
+    }
+
+    /// Evdev is Linux-only.
+    #[cfg(not(target_os = "linux"))]
+    pub fn open(_node: &Path) -> Result<Self, AlError> {
+        Err(AlError::invalid_input(
+            "hle::evdev_device",
+            "evdev input is only available on Linux",
+        ))
+    }
+
+    /// Reads whatever is available right now; an empty vector means nothing was pending.
+    pub fn poll(&mut self) -> Result<Vec<LinuxInputEvent>, AlError> {
+        let mut buf = [0u8; LINUX_INPUT_EVENT_BYTES * 64];
+        let mut events = Vec::new();
+        loop {
+            match self.file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => events.extend(self.decoder.push(&buf[..n])),
+                Err(e) if e.kind() == IoErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == IoErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(events)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evdev::{EV_KEY, EV_SYN, SYN_REPORT};
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir =
+            std::env::temp_dir().join(format!("al_evdev_{tag}_{}_{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn fake_device(root: &Path, event: &str, name: &str, key: &str, abs: &str) {
+        let caps = root.join(event).join("device/capabilities");
+        fs::create_dir_all(&caps).unwrap();
+        fs::write(root.join(event).join("device/name"), format!("{name}\n")).unwrap();
+        fs::write(caps.join("key"), format!("{key}\n")).unwrap();
+        fs::write(caps.join("abs"), format!("{abs}\n")).unwrap();
+    }
+
+    fn record(event_type: u16, code: u16, value: i32) -> [u8; LINUX_INPUT_EVENT_BYTES] {
+        let mut r = [0u8; LINUX_INPUT_EVENT_BYTES];
+        r[16..18].copy_from_slice(&event_type.to_le_bytes());
+        r[18..20].copy_from_slice(&code.to_le_bytes());
+        r[20..24].copy_from_slice(&value.to_le_bytes());
+        r
+    }
+
+    #[test]
+    fn capability_bitmap_is_most_significant_word_first() {
+        // Three words, most significant first: word 2 = 0x8000, word 1 = 1 << 52, word 0 = 0.
+        let words = parse_capability_bitmap("8000 10000000000000 0").unwrap();
+        assert_eq!(words, vec![0, 0x10_0000_0000_0000, 0x8000]);
+        assert!(capability_has_bit(&words, 64 + 52));
+        assert!(capability_has_bit(&words, 128 + 15));
+        assert!(!capability_has_bit(&words, 3));
+        assert!(!capability_has_bit(&words, 4000), "out of range is false");
+        assert!(parse_capability_bitmap("zz").is_err());
+    }
+
+    #[test]
+    fn discovery_accepts_gamepads_and_rejects_mice_and_keyboards() {
+        let sys = temp_dir("sys");
+        let dev = Path::new("/dev/input");
+        // BTN_SOUTH = 0x130 = 304 -> word 4, bit 48; words are listed most significant first.
+        let pad_key = "0 0 0 1000000000000 0 0 0 0";
+        fake_device(&sys, "event7", "Test Pad", pad_key, "3"); // ABS_X | ABS_Y
+        fake_device(&sys, "event2", "Test Pad Two", pad_key, "3");
+        fake_device(&sys, "event3", "Mouse", pad_key, "100000000"); // button only, no sticks
+        fake_device(&sys, "event4", "Keyboard", "0 0 0 0 0", "0");
+        fs::create_dir_all(sys.join("input9")).unwrap(); // not an eventN entry
+
+        let found = discover_gamepads_in(&sys, dev);
+        let names: Vec<_> = found.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Test Pad Two", "Test Pad"],
+            "sorted by event number"
+        );
+        assert_eq!(found[0].node, dev.join("event2"));
+        assert_eq!(found[1].event_number, 7);
+        assert!(discover_gamepads_in(&sys.join("missing"), dev).is_empty());
+        let _ = fs::remove_dir_all(&sys);
+    }
+
+    #[test]
+    fn decoder_reassembles_records_split_across_chunks() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&record(EV_KEY, BTN_SOUTH, 1));
+        bytes.extend_from_slice(&record(EV_SYN, SYN_REPORT, 0));
+        let mut dec = EvdevStreamDecoder::new();
+        assert!(dec.push(&bytes[..10]).is_empty());
+        assert_eq!(dec.pending_bytes(), 10);
+        let first = dec.push(&bytes[10..30]);
+        assert_eq!(first.len(), 1);
+        assert_eq!((first[0].event_type, first[0].code), (EV_KEY, BTN_SOUTH));
+        assert_eq!(dec.pending_bytes(), 6);
+        let rest = dec.push(&bytes[30..]);
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].event_type, EV_SYN);
+        assert_eq!(dec.pending_bytes(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reader_polls_a_node_without_blocking() {
+        let dir = temp_dir("node");
+        let node = dir.join("event0");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&record(EV_KEY, BTN_SOUTH, 1));
+        bytes.extend_from_slice(&record(EV_SYN, SYN_REPORT, 0));
+        fs::write(&node, &bytes).unwrap();
+        let mut reader = EvdevReader::open(&node).unwrap();
+        let events = reader.poll().unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(
+            reader.poll().unwrap().is_empty(),
+            "drained: nothing pending"
+        );
+        assert!(EvdevReader::open(&dir.join("absent")).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

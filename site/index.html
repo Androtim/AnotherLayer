@@ -13,7 +13,7 @@
   <script>
     (function () {
       try {
-        var saved = localStorage.getItem("rexs-theme");
+        var saved = localStorage.getItem("al-theme");
         var theme = saved === "dark" ? "dark" : "light";
         document.documentElement.setAttribute("data-theme", theme);
       } catch (e) {
@@ -152,7 +152,7 @@
 
         <div class="chart-legend" id="trace-chart-legend">
           <span class="legend-item"><i class="swatch swatch-used"></i>Total Used</span>
-          <span class="legend-item"><i class="swatch swatch-rexs"></i>Runtime Workload</span>
+          <span class="legend-item"><i class="swatch swatch-al"></i>Runtime Workload</span>
           <span class="legend-item"><i class="swatch swatch-ext"></i>Other App</span>
           <span class="legend-item"><i class="swatch swatch-pressure"></i>Memory Pressure</span>
           <span class="legend-item"><i class="swatch swatch-clamp"></i><span id="legend-clamp-label">Auto-Limit</span></span>
@@ -243,7 +243,7 @@
             This tracker uses <strong>zero tracking cookies</strong>, <strong>zero analytics</strong>, <strong>zero user accounts</strong>, and collects <strong>zero personal data</strong>. As our hosting provider, Cloudflare processes transient IP headers strictly for network routing and DDoS protection.
           </p>
           <p>
-            The only value stored is your optional Light/Dark color theme choice (<code>rexs-theme</code>), saved locally in your own browser as a strictly necessary interface preference (no cookie banner required).
+            The only value stored is your optional Light/Dark color theme choice (<code>al-theme</code>), saved locally in your own browser as a strictly necessary interface preference (no cookie banner required).
           </p>
           <p>
             Any contributor listed in <code>CREDITS.md</code> may request a credit update or removal at any time by emailing

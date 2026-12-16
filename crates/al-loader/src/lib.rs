@@ -1,0 +1,1051 @@
+//! From-scratch PE32+ (PE64) header, section, import, relocation, static TLS,
+//! and `.pdata` AMD-ISA scanner/rewriter.
+//!
+//! Written strictly from the public Microsoft PE/COFF and AMD64 ISA specifications.
+// Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format
+
+pub mod pdata_isa;
+pub mod reloc;
+pub mod tls;
+
+pub use pdata_isa::{
+    build_lowering_stub, emulate_clzero, emulate_extrq_imm, emulate_extrq_reg, emulate_insertq_imm,
+    emulate_insertq_reg, parse_runtime_functions, rewrite_amd_isa_in_mapped_image,
+    scan_code_buffer_amd_isa, scan_pdata_amd_isa, AmdIsaDetail, DetectedAmdInsn, IsaRewritePlan,
+    PdataIsaScanReport, RewriteSite, RewriteStrategy, RuntimeFunction,
+};
+pub use reloc::{
+    apply_base_relocations, parse_base_relocations, BaseRelocationBlock, BaseRelocationEntry,
+    BaseRelocationTable, RelocationApplyReport, RelocationType,
+};
+pub use tls::{parse_static_tls, ImageTlsDirectory64, StaticTlsPlan, TlsSlotManager};
+
+use al_core::{AlError, FlightRecorder};
+
+/// DOS header magic `"MZ"` (`0x5A4D`).
+// Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#ms-dos-stub-image-only
+pub const IMAGE_DOS_SIGNATURE: u16 = 0x5A4D;
+
+/// NT PE signature `"PE\0\0"` (`0x00004550`).
+// Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#signature-image-only
+pub const IMAGE_NT_SIGNATURE: u32 = 0x0000_4550;
+
+/// COFF machine constant for x86-64 / AMD64 (`0x8664`).
+// Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#machine-types
+pub const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+
+/// Optional Header magic for PE32+ (`0x020B`).
+// Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#optional-header-image-only
+pub const IMAGE_NT_OPTIONAL_HDR64_MAGIC: u16 = 0x020B;
+
+/// Bit 63 ordinal import flag in PE32+ Import Lookup Tables (`0x8000_0000_0000_0000`).
+// Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#import-lookup-table
+pub const IMAGE_ORDINAL_FLAG64: u64 = 0x8000_0000_0000_0000;
+
+/// Well-known data directory indices.
+// Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#optional-header-data-directories-image-only
+pub const IMAGE_DIRECTORY_ENTRY_EXPORT: usize = 0;
+pub const IMAGE_DIRECTORY_ENTRY_IMPORT: usize = 1;
+pub const IMAGE_DIRECTORY_ENTRY_EXCEPTION: usize = 3;
+pub const IMAGE_DIRECTORY_ENTRY_BASERELOC: usize = 5;
+pub const IMAGE_DIRECTORY_ENTRY_TLS: usize = 9;
+
+const DOS_HEADER_SIZE: usize = 64;
+const DOS_LFANEW_OFFSET: usize = 0x3C;
+const COFF_HEADER_SIZE: usize = 20;
+const PE64_OPTIONAL_HEADER_MIN_SIZE: usize = 112;
+const DATA_DIRECTORY_ENTRY_SIZE: usize = 8;
+const SECTION_HEADER_SIZE: usize = 40;
+const IMPORT_DESCRIPTOR_SIZE: usize = 20;
+const MAX_DATA_DIRECTORIES: usize = 16;
+const MAX_IMPORT_DESCRIPTORS: usize = 4096;
+const MAX_THUNKS_PER_DLL: usize = 65_536;
+
+/// Parsed COFF file header (`IMAGE_FILE_HEADER`).
+// Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#coff-file-header-object-and-image
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoffHeader {
+    pub machine: u16,
+    pub number_of_sections: u16,
+    pub time_date_stamp: u32,
+    pub pointer_to_symbol_table: u32,
+    pub number_of_symbols: u32,
+    pub size_of_optional_header: u16,
+    pub characteristics: u16,
+}
+
+/// RVA + byte size pair from the PE Optional Header Data Directory array.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DataDirectory {
+    pub virtual_address: u32,
+    pub size: u32,
+}
+
+impl DataDirectory {
+    /// Returns `true` when the directory entry is non-empty.
+    #[must_use]
+    pub const fn is_present(&self) -> bool {
+        self.virtual_address != 0 && self.size != 0
+    }
+}
+
+/// Parsed PE32+ Optional Header (`IMAGE_OPTIONAL_HEADER64`).
+// Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#optional-header-image-only
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OptionalHeader64 {
+    pub magic: u16,
+    pub major_linker_version: u8,
+    pub minor_linker_version: u8,
+    pub size_of_code: u32,
+    pub address_of_entry_point: u32,
+    pub image_base: u64,
+    pub section_alignment: u32,
+    pub file_alignment: u32,
+    pub size_of_image: u32,
+    pub size_of_headers: u32,
+    pub subsystem: u16,
+    pub dll_characteristics: u16,
+    pub number_of_rva_and_sizes: u32,
+    pub data_directories: Vec<DataDirectory>,
+}
+
+/// Parsed PE Section Header (`IMAGE_SECTION_HEADER`).
+// Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#section-table-section-headers
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SectionHeader {
+    pub name: String,
+    pub virtual_size: u32,
+    pub virtual_address: u32,
+    pub size_of_raw_data: u32,
+    pub pointer_to_raw_data: u32,
+    pub characteristics: u32,
+}
+
+impl SectionHeader {
+    /// Effective mapped span of the section in virtual memory.
+    #[must_use]
+    pub fn mapped_span(&self) -> u32 {
+        self.virtual_size.max(self.size_of_raw_data)
+    }
+
+    /// Translates an RVA within this section to a raw file offset if backed by file bytes.
+    #[must_use]
+    pub fn rva_to_file_offset(&self, rva: u32) -> Option<usize> {
+        let span = self.mapped_span();
+        if rva < self.virtual_address {
+            return None;
+        }
+        let delta = rva - self.virtual_address;
+        if delta >= span || delta >= self.size_of_raw_data {
+            return None;
+        }
+        self.pointer_to_raw_data
+            .checked_add(delta)
+            .map(|off| off as usize)
+    }
+}
+
+/// Single imported symbol inside an import descriptor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportSymbol {
+    ByName { hint: u16, name: String },
+    ByOrdinal(u16),
+}
+
+/// Parsed entry from the PE Import Directory (`IMAGE_IMPORT_DESCRIPTOR`).
+// Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#import-directory-table
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportDescriptorEntry {
+    pub dll_name: String,
+    pub original_first_thunk_rva: u32,
+    pub time_date_stamp: u32,
+    pub forwarder_chain: u32,
+    pub first_thunk_rva: u32,
+    pub symbols: Vec<ImportSymbol>,
+}
+
+/// Parsed from-scratch representation of a PE32+ executable/DLL image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pe64Image {
+    pub e_lfanew: u32,
+    pub coff: CoffHeader,
+    pub optional: OptionalHeader64,
+    pub sections: Vec<SectionHeader>,
+    pub imports: Vec<ImportDescriptorEntry>,
+}
+
+impl Pe64Image {
+    /// Parses a PE32+ image buffer from raw bytes without executing or mapping it.
+    pub fn parse(bytes: &[u8]) -> Result<Self, AlError> {
+        if bytes.len() < DOS_HEADER_SIZE {
+            return Err(AlError::parse(
+                "pe64",
+                "buffer smaller than 64-byte DOS header",
+            ));
+        }
+
+        let dos_magic = read_u16(bytes, 0)?;
+        if dos_magic != IMAGE_DOS_SIGNATURE {
+            return Err(AlError::parse(
+                "pe64",
+                format!("invalid DOS signature: 0x{dos_magic:04x}"),
+            ));
+        }
+
+        let e_lfanew = read_u32(bytes, DOS_LFANEW_OFFSET)?;
+        let nt_offset = e_lfanew as usize;
+        if nt_offset < DOS_HEADER_SIZE
+            || nt_offset.saturating_add(4 + COFF_HEADER_SIZE) > bytes.len()
+        {
+            return Err(AlError::parse(
+                "pe64",
+                format!("e_lfanew out of bounds: 0x{e_lfanew:08x}"),
+            ));
+        }
+
+        let nt_sig = read_u32(bytes, nt_offset)?;
+        if nt_sig != IMAGE_NT_SIGNATURE {
+            return Err(AlError::parse(
+                "pe64",
+                format!("invalid NT PE signature: 0x{nt_sig:08x}"),
+            ));
+        }
+
+        let coff_offset = nt_offset + 4;
+        let coff = CoffHeader {
+            machine: read_u16(bytes, coff_offset)?,
+            number_of_sections: read_u16(bytes, coff_offset + 2)?,
+            time_date_stamp: read_u32(bytes, coff_offset + 4)?,
+            pointer_to_symbol_table: read_u32(bytes, coff_offset + 8)?,
+            number_of_symbols: read_u32(bytes, coff_offset + 12)?,
+            size_of_optional_header: read_u16(bytes, coff_offset + 16)?,
+            characteristics: read_u16(bytes, coff_offset + 18)?,
+        };
+
+        let opt_offset = coff_offset + COFF_HEADER_SIZE;
+        let opt_size = coff.size_of_optional_header as usize;
+        if opt_size < PE64_OPTIONAL_HEADER_MIN_SIZE {
+            return Err(AlError::parse(
+                "pe64",
+                format!("optional header too small for PE32+: {opt_size} bytes"),
+            ));
+        }
+        if opt_offset.saturating_add(opt_size) > bytes.len() {
+            return Err(AlError::parse(
+                "pe64",
+                "optional header extends past end of buffer",
+            ));
+        }
+
+        let magic = read_u16(bytes, opt_offset)?;
+        if magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC {
+            return Err(AlError::parse(
+                "pe64",
+                format!("expected PE32+ optional magic 0x020b, got 0x{magic:04x}"),
+            ));
+        }
+
+        let number_of_rva_and_sizes = read_u32(bytes, opt_offset + 108)?;
+        let dir_count = (number_of_rva_and_sizes as usize).min(MAX_DATA_DIRECTORIES);
+        let needed_opt = PE64_OPTIONAL_HEADER_MIN_SIZE + dir_count * DATA_DIRECTORY_ENTRY_SIZE;
+        if opt_size < needed_opt {
+            return Err(AlError::parse(
+                "pe64",
+                "optional header size smaller than declared data directories",
+            ));
+        }
+
+        let mut data_directories = Vec::with_capacity(dir_count);
+        for idx in 0..dir_count {
+            let dir_off =
+                opt_offset + PE64_OPTIONAL_HEADER_MIN_SIZE + idx * DATA_DIRECTORY_ENTRY_SIZE;
+            data_directories.push(DataDirectory {
+                virtual_address: read_u32(bytes, dir_off)?,
+                size: read_u32(bytes, dir_off + 4)?,
+            });
+        }
+
+        let optional = OptionalHeader64 {
+            magic,
+            major_linker_version: bytes[opt_offset + 2],
+            minor_linker_version: bytes[opt_offset + 3],
+            size_of_code: read_u32(bytes, opt_offset + 4)?,
+            address_of_entry_point: read_u32(bytes, opt_offset + 16)?,
+            image_base: read_u64(bytes, opt_offset + 24)?,
+            section_alignment: read_u32(bytes, opt_offset + 32)?,
+            file_alignment: read_u32(bytes, opt_offset + 36)?,
+            size_of_image: read_u32(bytes, opt_offset + 56)?,
+            size_of_headers: read_u32(bytes, opt_offset + 60)?,
+            subsystem: read_u16(bytes, opt_offset + 68)?,
+            dll_characteristics: read_u16(bytes, opt_offset + 70)?,
+            number_of_rva_and_sizes,
+            data_directories,
+        };
+
+        let sec_table_offset = opt_offset + opt_size;
+        let sec_count = coff.number_of_sections as usize;
+        let sec_table_bytes = sec_count
+            .checked_mul(SECTION_HEADER_SIZE)
+            .ok_or_else(|| AlError::parse("pe64", "section table size overflow"))?;
+        if sec_table_offset.saturating_add(sec_table_bytes) > bytes.len() {
+            return Err(AlError::parse(
+                "pe64",
+                "section table extends past end of buffer",
+            ));
+        }
+
+        let mut sections = Vec::with_capacity(sec_count);
+        for idx in 0..sec_count {
+            let off = sec_table_offset + idx * SECTION_HEADER_SIZE;
+            let raw_name = &bytes[off..off + 8];
+            let end = raw_name.iter().position(|&b| b == 0).unwrap_or(8);
+            let name = String::from_utf8_lossy(&raw_name[..end]).into_owned();
+            sections.push(SectionHeader {
+                name,
+                virtual_size: read_u32(bytes, off + 8)?,
+                virtual_address: read_u32(bytes, off + 12)?,
+                size_of_raw_data: read_u32(bytes, off + 16)?,
+                pointer_to_raw_data: read_u32(bytes, off + 20)?,
+                characteristics: read_u32(bytes, off + 36)?,
+            });
+        }
+
+        let imports = parse_imports(bytes, &optional, &sections)?;
+
+        Ok(Self {
+            e_lfanew,
+            coff,
+            optional,
+            sections,
+            imports,
+        })
+    }
+
+    /// Translates an image RVA into a raw byte offset inside the source buffer.
+    #[must_use]
+    pub fn rva_to_file_offset(&self, rva: u32) -> Option<usize> {
+        rva_to_offset(&self.sections, rva)
+    }
+
+    /// Returns the `.pdata` exception directory entry if present.
+    #[must_use]
+    pub fn exception_directory(&self) -> Option<DataDirectory> {
+        self.optional
+            .data_directories
+            .get(IMAGE_DIRECTORY_ENTRY_EXCEPTION)
+            .copied()
+            .filter(DataDirectory::is_present)
+    }
+
+    /// Returns the `.reloc` base relocation directory entry if present.
+    #[must_use]
+    pub fn reloc_directory(&self) -> Option<DataDirectory> {
+        self.optional
+            .data_directories
+            .get(IMAGE_DIRECTORY_ENTRY_BASERELOC)
+            .copied()
+            .filter(DataDirectory::is_present)
+    }
+
+    /// Returns the `.tls` static TLS directory entry if present.
+    #[must_use]
+    pub fn tls_directory(&self) -> Option<DataDirectory> {
+        self.optional
+            .data_directories
+            .get(IMAGE_DIRECTORY_ENTRY_TLS)
+            .copied()
+            .filter(DataDirectory::is_present)
+    }
+
+    /// Materializes a flat virtual image buffer of `size_of_image` bytes with headers
+    /// and section raw data copied to their virtual addresses.
+    pub fn map_image_buffer(
+        &self,
+        bytes: &[u8],
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<Vec<u8>, AlError> {
+        let image_len = self.optional.size_of_image as usize;
+        if image_len == 0 || image_len > 512 * 1024 * 1024 {
+            return Err(AlError::parse(
+                "pe64",
+                format!("unreasonable size_of_image: {image_len} bytes"),
+            ));
+        }
+        let mut mapped = vec![0u8; image_len];
+        let hdr_copy = (self.optional.size_of_headers as usize)
+            .min(bytes.len())
+            .min(image_len);
+        mapped[..hdr_copy].copy_from_slice(&bytes[..hdr_copy]);
+
+        for sec in &self.sections {
+            if sec.size_of_raw_data == 0 {
+                continue;
+            }
+            let raw_start = sec.pointer_to_raw_data as usize;
+            let raw_len = sec.size_of_raw_data as usize;
+            let raw_end = raw_start.checked_add(raw_len).ok_or_else(|| {
+                AlError::parse("pe64", format!("section {} raw offset overflow", sec.name))
+            })?;
+            let va_start = sec.virtual_address as usize;
+            let copy_len = raw_len.min(sec.mapped_span() as usize);
+            let va_end = va_start.checked_add(copy_len).ok_or_else(|| {
+                AlError::parse(
+                    "pe64",
+                    format!("section {} virtual span overflow", sec.name),
+                )
+            })?;
+            let src = bytes.get(raw_start..raw_end).ok_or_else(|| {
+                AlError::parse(
+                    "pe64",
+                    format!("section {} raw bytes out of bounds", sec.name),
+                )
+            })?;
+            let dst = mapped.get_mut(va_start..va_end).ok_or_else(|| {
+                AlError::parse(
+                    "pe64",
+                    format!("section {} exceeds size_of_image bounds", sec.name),
+                )
+            })?;
+            dst.copy_from_slice(&src[..copy_len]);
+        }
+
+        if let Some(rec) = recorder {
+            rec.record_pe_sections_mapped(self.sections.len() as u64, image_len as u64);
+        }
+        Ok(mapped)
+    }
+}
+
+/// Complete M1 loader & `.pdata` AMD-ISA audit bundle for a parsed PE32+ image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pe64M1Audit {
+    pub reloc_table: BaseRelocationTable,
+    pub reloc_report: RelocationApplyReport,
+    pub tls_plan: Option<StaticTlsPlan>,
+    pub pdata_scan: PdataIsaScanReport,
+    pub isa_rewrite_plan: IsaRewritePlan,
+}
+
+/// Runs the full M1 PE32+ loader pipeline (map -> reloc -> TLS -> `.pdata` scan -> ISA rewrite)
+/// on a raw PE32+ buffer while recording lossless spans to `FlightRecorder`.
+pub fn run_m1_loader_pipeline(
+    bytes: &[u8],
+    rebased_image_base: Option<u64>,
+    trampoline_cursor_rva: Option<u32>,
+    recorder: Option<&FlightRecorder>,
+) -> Result<(Pe64Image, Vec<u8>, Pe64M1Audit), AlError> {
+    let pe = Pe64Image::parse(bytes)?;
+    let mut mapped = pe.map_image_buffer(bytes, recorder)?;
+
+    let reloc_table = parse_base_relocations(bytes, &pe)?;
+    let target_base = rebased_image_base.unwrap_or(pe.optional.image_base);
+    let reloc_report = apply_base_relocations(
+        &mut mapped,
+        &reloc_table,
+        pe.optional.image_base,
+        target_base,
+        recorder,
+    )?;
+
+    let tls_plan = parse_static_tls(bytes, &pe, recorder)?;
+    if let Some(plan) = &tls_plan {
+        let mgr = TlsSlotManager::new(plan.clone(), 0);
+        mgr.install_index_in_image(&mut mapped)?;
+    }
+
+    let pdata_scan = scan_pdata_amd_isa(bytes, &pe, recorder)?;
+    let isa_rewrite_plan =
+        rewrite_amd_isa_in_mapped_image(&mut mapped, &pdata_scan, trampoline_cursor_rva, recorder)?;
+
+    Ok((
+        pe,
+        mapped,
+        Pe64M1Audit {
+            reloc_table,
+            reloc_report,
+            tls_plan,
+            pdata_scan,
+            isa_rewrite_plan,
+        },
+    ))
+}
+
+fn rva_to_offset(sections: &[SectionHeader], rva: u32) -> Option<usize> {
+    sections.iter().find_map(|s| s.rva_to_file_offset(rva))
+}
+
+fn parse_imports(
+    bytes: &[u8],
+    optional: &OptionalHeader64,
+    sections: &[SectionHeader],
+) -> Result<Vec<ImportDescriptorEntry>, AlError> {
+    let Some(import_dir) = optional
+        .data_directories
+        .get(IMAGE_DIRECTORY_ENTRY_IMPORT)
+        .copied()
+        .filter(DataDirectory::is_present)
+    else {
+        return Ok(Vec::new());
+    };
+
+    let mut desc_off = rva_to_offset(sections, import_dir.virtual_address).ok_or_else(|| {
+        AlError::parse("pe64", "import directory RVA does not map to any section")
+    })?;
+
+    let mut entries = Vec::new();
+    for _ in 0..MAX_IMPORT_DESCRIPTORS {
+        if desc_off.saturating_add(IMPORT_DESCRIPTOR_SIZE) > bytes.len() {
+            return Err(AlError::parse(
+                "pe64",
+                "import descriptor extends past end of buffer",
+            ));
+        }
+
+        let original_first_thunk_rva = read_u32(bytes, desc_off)?;
+        let time_date_stamp = read_u32(bytes, desc_off + 4)?;
+        let forwarder_chain = read_u32(bytes, desc_off + 8)?;
+        let name_rva = read_u32(bytes, desc_off + 12)?;
+        let first_thunk_rva = read_u32(bytes, desc_off + 16)?;
+
+        if original_first_thunk_rva == 0
+            && time_date_stamp == 0
+            && forwarder_chain == 0
+            && name_rva == 0
+            && first_thunk_rva == 0
+        {
+            break;
+        }
+
+        let dll_name_off = rva_to_offset(sections, name_rva).ok_or_else(|| {
+            AlError::parse(
+                "pe64",
+                format!("import DLL name RVA 0x{name_rva:08x} unmapped"),
+            )
+        })?;
+        let dll_name = read_c_string(bytes, dll_name_off)?;
+
+        let thunk_table_rva = if original_first_thunk_rva != 0 {
+            original_first_thunk_rva
+        } else {
+            first_thunk_rva
+        };
+
+        let symbols = if thunk_table_rva != 0 {
+            parse_thunk_table64(bytes, sections, thunk_table_rva)?
+        } else {
+            Vec::new()
+        };
+
+        entries.push(ImportDescriptorEntry {
+            dll_name,
+            original_first_thunk_rva,
+            time_date_stamp,
+            forwarder_chain,
+            first_thunk_rva,
+            symbols,
+        });
+
+        desc_off += IMPORT_DESCRIPTOR_SIZE;
+    }
+
+    Ok(entries)
+}
+
+fn parse_thunk_table64(
+    bytes: &[u8],
+    sections: &[SectionHeader],
+    table_rva: u32,
+) -> Result<Vec<ImportSymbol>, AlError> {
+    let mut thunk_off = rva_to_offset(sections, table_rva).ok_or_else(|| {
+        AlError::parse(
+            "pe64",
+            format!("import thunk table RVA 0x{table_rva:08x} unmapped"),
+        )
+    })?;
+
+    let mut symbols = Vec::new();
+    for _ in 0..MAX_THUNKS_PER_DLL {
+        let entry = read_u64(bytes, thunk_off)?;
+        if entry == 0 {
+            break;
+        }
+        if (entry & IMAGE_ORDINAL_FLAG64) != 0 {
+            let ordinal = (entry & 0xFFFF) as u16;
+            symbols.push(ImportSymbol::ByOrdinal(ordinal));
+        } else {
+            let hint_name_rva = u32::try_from(entry & 0x7FFF_FFFF)
+                .map_err(|_| AlError::parse("pe64", "import hint/name RVA exceeds 32-bit range"))?;
+            let hint_name_off = rva_to_offset(sections, hint_name_rva).ok_or_else(|| {
+                AlError::parse(
+                    "pe64",
+                    format!("import hint/name RVA 0x{hint_name_rva:08x} unmapped"),
+                )
+            })?;
+            let hint = read_u16(bytes, hint_name_off)?;
+            let name = read_c_string(bytes, hint_name_off + 2)?;
+            symbols.push(ImportSymbol::ByName { hint, name });
+        }
+        thunk_off += 8;
+    }
+
+    Ok(symbols)
+}
+
+pub(crate) fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, AlError> {
+    let slice = bytes
+        .get(offset..offset + 2)
+        .ok_or_else(|| AlError::parse("pe64", "unexpected EOF reading u16"))?;
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+pub(crate) fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, AlError> {
+    let slice = bytes
+        .get(offset..offset + 4)
+        .ok_or_else(|| AlError::parse("pe64", "unexpected EOF reading u32"))?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+pub(crate) fn read_u64(bytes: &[u8], offset: usize) -> Result<u64, AlError> {
+    let slice = bytes
+        .get(offset..offset + 8)
+        .ok_or_else(|| AlError::parse("pe64", "unexpected EOF reading u64"))?;
+    Ok(u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
+}
+
+fn read_c_string(bytes: &[u8], offset: usize) -> Result<String, AlError> {
+    let tail = bytes
+        .get(offset..)
+        .ok_or_else(|| AlError::parse("pe64", "C-string offset out of bounds"))?;
+    let nul_pos = tail
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or_else(|| AlError::parse("pe64", "unterminated C-string in PE64 image"))?;
+    Ok(String::from_utf8_lossy(&tail[..nul_pos]).into_owned())
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) fn write_u16(buf: &mut [u8], off: usize, val: u16) {
+        buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
+    }
+
+    pub(crate) fn write_u32(buf: &mut [u8], off: usize, val: u32) {
+        buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    }
+
+    pub(crate) fn write_u64(buf: &mut [u8], off: usize, val: u64) {
+        buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+    }
+
+    /// Rich synthetic PE32+ fixture with `.text` (AMD-ISA instructions + reloc targets + slack),
+    /// `.rdata` (imports + IMAGE_TLS_DIRECTORY64 + TLS template + callbacks),
+    /// `.pdata` (2 RUNTIME_FUNCTION entries), and `.reloc` (DIR64/HIGHLOW/ABSOLUTE).
+    pub(crate) fn build_synthetic_pe64_with_extras() -> Vec<u8> {
+        // Layout:
+        // - Headers: 0x000..0x400
+        // - .text : VA 0x1000, Raw 0x400, Size 0x200
+        // - .rdata: VA 0x2000, Raw 0x600, Size 0x200
+        // - .pdata: VA 0x3000, Raw 0x800, Size 0x200
+        // - .reloc: VA 0x4000, Raw 0xA00, Size 0x200
+        let mut img = vec![0u8; 0xC00];
+
+        write_u16(&mut img, 0, IMAGE_DOS_SIGNATURE);
+        let e_lfanew = 0x80usize;
+        write_u32(&mut img, DOS_LFANEW_OFFSET, e_lfanew as u32);
+        write_u32(&mut img, e_lfanew, IMAGE_NT_SIGNATURE);
+
+        let coff_off = e_lfanew + 4;
+        write_u16(&mut img, coff_off, IMAGE_FILE_MACHINE_AMD64);
+        write_u16(&mut img, coff_off + 2, 4);
+        write_u16(&mut img, coff_off + 16, 240);
+        write_u16(&mut img, coff_off + 18, 0x0022);
+
+        let opt_off = coff_off + COFF_HEADER_SIZE;
+        write_u16(&mut img, opt_off, IMAGE_NT_OPTIONAL_HDR64_MAGIC);
+        img[opt_off + 2] = 14;
+        write_u32(&mut img, opt_off + 4, 0x200);
+        write_u32(&mut img, opt_off + 16, 0x1000);
+        write_u64(&mut img, opt_off + 24, 0x0000_0001_4000_0000);
+        write_u32(&mut img, opt_off + 32, 0x1000);
+        write_u32(&mut img, opt_off + 36, 0x200);
+        write_u32(&mut img, opt_off + 56, 0x5000); // SizeOfImage
+        write_u32(&mut img, opt_off + 60, 0x400);
+        write_u16(&mut img, opt_off + 68, 3);
+        write_u32(&mut img, opt_off + 108, 16);
+
+        let dir_base = opt_off + PE64_OPTIONAL_HEADER_MIN_SIZE;
+        // [1] Import Table: VA 0x2000, size 40
+        write_u32(
+            &mut img,
+            dir_base + IMAGE_DIRECTORY_ENTRY_IMPORT * 8,
+            0x2000,
+        );
+        write_u32(
+            &mut img,
+            dir_base + IMAGE_DIRECTORY_ENTRY_IMPORT * 8 + 4,
+            40,
+        );
+        // [3] Exception Table (.pdata): VA 0x3000, size 24 (2 entries)
+        write_u32(
+            &mut img,
+            dir_base + IMAGE_DIRECTORY_ENTRY_EXCEPTION * 8,
+            0x3000,
+        );
+        write_u32(
+            &mut img,
+            dir_base + IMAGE_DIRECTORY_ENTRY_EXCEPTION * 8 + 4,
+            24,
+        );
+        // [5] Base Relocation Table (.reloc): VA 0x4000, size 16
+        write_u32(
+            &mut img,
+            dir_base + IMAGE_DIRECTORY_ENTRY_BASERELOC * 8,
+            0x4000,
+        );
+        write_u32(
+            &mut img,
+            dir_base + IMAGE_DIRECTORY_ENTRY_BASERELOC * 8 + 4,
+            16,
+        );
+        // [9] TLS Table: VA 0x2100, size 40
+        write_u32(&mut img, dir_base + IMAGE_DIRECTORY_ENTRY_TLS * 8, 0x2100);
+        write_u32(&mut img, dir_base + IMAGE_DIRECTORY_ENTRY_TLS * 8 + 4, 40);
+
+        let sec_base = opt_off + 240;
+        let sections_spec = [
+            (
+                *b".text\0\0\0",
+                0x180u32,
+                0x1000u32,
+                0x200u32,
+                0x400u32,
+                0x6000_0020u32,
+            ),
+            (*b".rdata\0\0", 0x200, 0x2000, 0x200, 0x600, 0x4000_0040),
+            (*b".pdata\0\0", 0x018, 0x3000, 0x200, 0x800, 0x4000_0040),
+            (*b".reloc\0\0", 0x010, 0x4000, 0x200, 0xA00, 0x4200_0040),
+        ];
+        for (i, (name, vsize, va, rsize, ptr, chars)) in sections_spec.iter().enumerate() {
+            let s_off = sec_base + i * SECTION_HEADER_SIZE;
+            img[s_off..s_off + 8].copy_from_slice(name);
+            write_u32(&mut img, s_off + 8, *vsize);
+            write_u32(&mut img, s_off + 12, *va);
+            write_u32(&mut img, s_off + 16, *rsize);
+            write_u32(&mut img, s_off + 20, *ptr);
+            write_u32(&mut img, s_off + 36, *chars);
+        }
+
+        // .text raw 0x400 (VA 0x1000):
+        // Fill 0x400..0x4C0 with 0xCC (INT3 slack for short-jump relays)
+        img[0x400..0x4C0].fill(0xCC);
+        // Function 0 at VA 0x1000..0x1030 (raw 0x400..0x430):
+        //   0x1000: 48 89 C8 (mov rax, rcx) [3 B]
+        //   0x1003: 0F 01 FC (CLZERO) [3 B]
+        //   0x1006: 66 0F 78 C0 08 04 (EXTRQ xmm0, 8, 4) [6 B]
+        //   0x100C: 66 0F 79 C1 (EXTRQ xmm0, xmm1) [4 B]
+        //   0x1010: F2 0F 78 D3 0C 10 (INSERTQ xmm2, xmm3, 12, 16) [6 B]
+        //   0x1016: F2 0F 79 D4 (INSERTQ xmm2, xmm4) [4 B]
+        //   0x101A: C3 (ret) [1 B]
+        let fn0 = [
+            0x48, 0x89, 0xC8, 0x0F, 0x01, 0xFC, 0x66, 0x0F, 0x78, 0xC0, 0x08, 0x04, 0x66, 0x0F,
+            0x79, 0xC1, 0xF2, 0x0F, 0x78, 0xD3, 0x0C, 0x10, 0xF2, 0x0F, 0x79, 0xD4, 0xC3,
+        ];
+        img[0x400..0x400 + fn0.len()].copy_from_slice(&fn0);
+
+        // Reloc data slots in .text:
+        // RVA 0x1040 (raw 0x440): 64-bit pointer 0x0000_0001_4000_2000
+        write_u64(&mut img, 0x440, 0x0000_0001_4000_2000);
+        // RVA 0x1050 (raw 0x450): 32-bit pointer 0x4000_2010
+        write_u32(&mut img, 0x450, 0x4000_2010);
+
+        // Function 1 at VA 0x1060..0x1070 (raw 0x460..0x470):
+        //   0x1060: 0F 01 FA (MONITORX) [3 B]
+        //   0x1063: 0F 01 FB (MWAITX) [3 B]
+        //   0x1066: C3 (ret) [1 B]
+        let fn1 = [0x0F, 0x01, 0xFA, 0x0F, 0x01, 0xFB, 0xC3];
+        img[0x460..0x460 + fn1.len()].copy_from_slice(&fn1);
+
+        // .rdata raw 0x600 (VA 0x2000):
+        // 1 import descriptor + terminator (40 B)
+        write_u32(&mut img, 0x600, 0x2040);
+        write_u32(&mut img, 0x600 + 12, 0x2060);
+        write_u32(&mut img, 0x600 + 16, 0x2070);
+        write_u64(&mut img, 0x640, 0x2080);
+        write_u64(&mut img, 0x648, 0);
+        img[0x660..0x66D].copy_from_slice(b"KERNEL32.dll\0");
+        write_u16(&mut img, 0x680, 1);
+        img[0x682..0x68A].copy_from_slice(b"TlsAlloc");
+
+        // IMAGE_TLS_DIRECTORY64 at VA 0x2100 (raw 0x700):
+        // template data at VA 0x2150..0x2160 (raw 0x750..0x760)
+        // index at VA 0x2140 (raw 0x740)
+        // callbacks at VA 0x2170 (raw 0x770): [0x140001010, 0x140001020, 0]
+        write_u64(&mut img, 0x700, 0x0000_0001_4000_2150);
+        write_u64(&mut img, 0x708, 0x0000_0001_4000_2160);
+        write_u64(&mut img, 0x710, 0x0000_0001_4000_2140);
+        write_u64(&mut img, 0x718, 0x0000_0001_4000_2170);
+        write_u32(&mut img, 0x720, 32); // SizeOfZeroFill
+        write_u32(&mut img, 0x724, 0x0050_0000); // 16-byte alignment (code 5)
+
+        img[0x750..0x760].copy_from_slice(b"AL_TLS_INIT\0\0\0\0\0");
+        write_u64(&mut img, 0x770, 0x0000_0001_4000_1010);
+        write_u64(&mut img, 0x778, 0x0000_0001_4000_1020);
+        write_u64(&mut img, 0x780, 0);
+
+        // .pdata raw 0x800 (VA 0x3000): 2 RUNTIME_FUNCTION entries
+        // [0]: 0x1000..0x101B
+        write_u32(&mut img, 0x800, 0x1000);
+        write_u32(&mut img, 0x804, 0x101B);
+        write_u32(&mut img, 0x808, 0x21A0);
+        // [1]: 0x1060..0x1067
+        write_u32(&mut img, 0x80C, 0x1060);
+        write_u32(&mut img, 0x810, 0x1067);
+        write_u32(&mut img, 0x814, 0x21B0);
+
+        // .reloc raw 0xA00 (VA 0x4000): 1 block (page 0x1000, size 16 = 8 + 4*2)
+        write_u32(&mut img, 0xA00, 0x1000);
+        write_u32(&mut img, 0xA04, 16);
+        // Entry 0: DIR64 (10) at offset 0x040
+        write_u16(&mut img, 0xA08, (10u16 << 12) | 0x040);
+        // Entry 1: HIGHLOW (3) at offset 0x050
+        write_u16(&mut img, 0xA0A, (3u16 << 12) | 0x050);
+        // Entry 2 & 3: ABSOLUTE (0) padding
+        write_u16(&mut img, 0xA0C, 0);
+        write_u16(&mut img, 0xA0E, 0);
+
+        img
+    }
+
+    fn build_synthetic_pe64() -> Vec<u8> {
+        // Synthetic PE32+ image:
+        // - Headers: 0x000..0x400
+        // - .text : VA 0x1000, Raw 0x400, Size 0x200
+        // - .rdata: VA 0x2000, Raw 0x600, Size 0x200 (contains Import Directory + thunks + strings)
+        // - .pdata: VA 0x3000, Raw 0x800, Size 0x200
+        let mut img = vec![0u8; 0xA00];
+
+        // DOS header
+        write_u16(&mut img, 0, IMAGE_DOS_SIGNATURE);
+        let e_lfanew = 0x80usize;
+        write_u32(&mut img, DOS_LFANEW_OFFSET, e_lfanew as u32);
+
+        // PE signature
+        write_u32(&mut img, e_lfanew, IMAGE_NT_SIGNATURE);
+
+        // COFF header (3 sections, 240-byte PE32+ optional header)
+        let coff_off = e_lfanew + 4;
+        write_u16(&mut img, coff_off, IMAGE_FILE_MACHINE_AMD64);
+        write_u16(&mut img, coff_off + 2, 3);
+        write_u16(&mut img, coff_off + 16, 240);
+        write_u16(&mut img, coff_off + 18, 0x0022);
+
+        // Optional header (PE32+)
+        let opt_off = coff_off + COFF_HEADER_SIZE;
+        write_u16(&mut img, opt_off, IMAGE_NT_OPTIONAL_HDR64_MAGIC);
+        img[opt_off + 2] = 14;
+        img[opt_off + 3] = 0;
+        write_u32(&mut img, opt_off + 4, 0x200); // size_of_code
+        write_u32(&mut img, opt_off + 16, 0x1000); // entry point
+        write_u64(&mut img, opt_off + 24, 0x0000_0001_4000_0000); // image base
+        write_u32(&mut img, opt_off + 32, 0x1000); // section alignment
+        write_u32(&mut img, opt_off + 36, 0x200); // file alignment
+        write_u32(&mut img, opt_off + 56, 0x4000); // size_of_image
+        write_u32(&mut img, opt_off + 60, 0x400); // size_of_headers
+        write_u16(&mut img, opt_off + 68, 3); // CUI subsystem
+        write_u32(&mut img, opt_off + 108, 16); // NumberOfRvaAndSizes
+
+        // Data directory [1]: Import Table at VA 0x2000, size 60 (2 entries + null terminator)
+        let dir_base = opt_off + PE64_OPTIONAL_HEADER_MIN_SIZE;
+        write_u32(
+            &mut img,
+            dir_base + IMAGE_DIRECTORY_ENTRY_IMPORT * 8,
+            0x2000,
+        );
+        write_u32(
+            &mut img,
+            dir_base + IMAGE_DIRECTORY_ENTRY_IMPORT * 8 + 4,
+            60,
+        );
+
+        // Data directory [3]: Exception Table (.pdata) at VA 0x3000, size 24
+        write_u32(
+            &mut img,
+            dir_base + IMAGE_DIRECTORY_ENTRY_EXCEPTION * 8,
+            0x3000,
+        );
+        write_u32(
+            &mut img,
+            dir_base + IMAGE_DIRECTORY_ENTRY_EXCEPTION * 8 + 4,
+            24,
+        );
+
+        // Section headers
+        let sec_base = opt_off + 240;
+        let sections_spec = [
+            (
+                *b".text\0\0\0",
+                0x100u32,
+                0x1000u32,
+                0x200u32,
+                0x400u32,
+                0x6000_0020u32,
+            ),
+            (*b".rdata\0\0", 0x200, 0x2000, 0x200, 0x600, 0x4000_0040),
+            (*b".pdata\0\0", 0x018, 0x3000, 0x200, 0x800, 0x4000_0040),
+        ];
+        for (i, (name, vsize, va, rsize, ptr, chars)) in sections_spec.iter().enumerate() {
+            let s_off = sec_base + i * SECTION_HEADER_SIZE;
+            img[s_off..s_off + 8].copy_from_slice(name);
+            write_u32(&mut img, s_off + 8, *vsize);
+            write_u32(&mut img, s_off + 12, *va);
+            write_u32(&mut img, s_off + 16, *rsize);
+            write_u32(&mut img, s_off + 20, *ptr);
+            write_u32(&mut img, s_off + 36, *chars);
+        }
+
+        // Populate .rdata at raw 0x600 (VA 0x2000):
+        // 0x2000..0x203C: 2 IMAGE_IMPORT_DESCRIPTOR + 20-byte null terminator
+        // Descriptor 0: KERNEL32.dll -> ILT at 0x2040, name at 0x2080, IAT at 0x20A0
+        write_u32(&mut img, 0x600, 0x2040);
+        write_u32(&mut img, 0x600 + 12, 0x2080);
+        write_u32(&mut img, 0x600 + 16, 0x20A0);
+
+        // Descriptor 1: SYNTH.dll -> ILT at 0x2060, name at 0x2090, IAT at 0x20C0
+        write_u32(&mut img, 0x600 + 20, 0x2060);
+        write_u32(&mut img, 0x600 + 20 + 12, 0x2090);
+        write_u32(&mut img, 0x600 + 20 + 16, 0x20C0);
+
+        // ILT 0 at VA 0x2040 (raw 0x640): [by name 0x20E0, by ordinal 42, 0]
+        write_u64(&mut img, 0x640, 0x20E0);
+        write_u64(&mut img, 0x648, IMAGE_ORDINAL_FLAG64 | 42);
+        write_u64(&mut img, 0x650, 0);
+
+        // ILT 1 at VA 0x2060 (raw 0x660): [by name 0x20F4, 0]
+        write_u64(&mut img, 0x660, 0x20F4);
+        write_u64(&mut img, 0x668, 0);
+
+        // DLL names
+        img[0x680..0x68D].copy_from_slice(b"KERNEL32.dll\0");
+        img[0x690..0x69A].copy_from_slice(b"SYNTH.dll\0");
+
+        // Hint/Name entries
+        write_u16(&mut img, 0x6E0, 7);
+        img[0x6E2..0x6EE].copy_from_slice(b"VirtualAlloc"); // leaves trailing 0 at 0x6EE
+
+        write_u16(&mut img, 0x6F4, 1);
+        img[0x6F6..0x6FF].copy_from_slice(b"SynthInit"); // leaves trailing 0 at 0x6FF
+
+        img
+    }
+
+    #[test]
+    fn parses_synthetic_pe64_headers_sections_and_imports() {
+        let bytes = build_synthetic_pe64();
+        let pe = Pe64Image::parse(&bytes).expect("synthetic PE64 should parse");
+
+        assert_eq!(pe.coff.machine, IMAGE_FILE_MACHINE_AMD64);
+        assert_eq!(pe.optional.magic, IMAGE_NT_OPTIONAL_HDR64_MAGIC);
+        assert_eq!(pe.optional.image_base, 0x0000_0001_4000_0000);
+        assert_eq!(pe.sections.len(), 3);
+        assert_eq!(pe.sections[0].name, ".text");
+        assert_eq!(pe.sections[1].name, ".rdata");
+        assert_eq!(pe.sections[2].name, ".pdata");
+
+        assert_eq!(pe.rva_to_file_offset(0x1010), Some(0x410));
+        assert_eq!(pe.rva_to_file_offset(0x9000), None);
+        assert_eq!(
+            pe.exception_directory(),
+            Some(DataDirectory {
+                virtual_address: 0x3000,
+                size: 24
+            })
+        );
+
+        assert_eq!(pe.imports.len(), 2);
+        assert_eq!(pe.imports[0].dll_name, "KERNEL32.dll");
+        assert_eq!(
+            pe.imports[0].symbols,
+            vec![
+                ImportSymbol::ByName {
+                    hint: 7,
+                    name: "VirtualAlloc".to_owned(),
+                },
+                ImportSymbol::ByOrdinal(42),
+            ]
+        );
+        assert_eq!(pe.imports[1].dll_name, "SYNTH.dll");
+        assert_eq!(
+            pe.imports[1].symbols,
+            vec![ImportSymbol::ByName {
+                hint: 1,
+                name: "SynthInit".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_and_truncated_buffers() {
+        assert!(Pe64Image::parse(&[0u8; 16]).is_err());
+
+        let mut bad_dos = build_synthetic_pe64();
+        bad_dos[0] = b'X';
+        assert!(Pe64Image::parse(&bad_dos).is_err());
+
+        let mut bad_lfanew = build_synthetic_pe64();
+        write_u32(&mut bad_lfanew, DOS_LFANEW_OFFSET, 0xFFFF_0000);
+        assert!(Pe64Image::parse(&bad_lfanew).is_err());
+
+        let mut bad_pe = build_synthetic_pe64();
+        write_u32(&mut bad_pe, 0x80, 0x1234_5678);
+        assert!(Pe64Image::parse(&bad_pe).is_err());
+
+        let mut pe32_magic = build_synthetic_pe64();
+        let opt_off = 0x80 + 4 + COFF_HEADER_SIZE;
+        write_u16(&mut pe32_magic, opt_off, 0x010B);
+        assert!(Pe64Image::parse(&pe32_magic).is_err());
+    }
+
+    #[test]
+    fn runs_end_to_end_m1_loader_pipeline_with_lossless_telemetry() {
+        let bytes = build_synthetic_pe64_with_extras();
+        let rec = FlightRecorder::new(al_core::ProvenanceMetadata::new(
+            "m1-e2e",
+            "AnotherLayer",
+            "local",
+            al_core::HostCpuFeatures::default(),
+            false,
+            al_core::RunKind::SyntheticUnitHarness,
+        ));
+
+        let (pe, mapped, audit) = run_m1_loader_pipeline(
+            &bytes,
+            Some(0x0000_0001_4010_0000),
+            Some(0x1100),
+            Some(&rec),
+        )
+        .expect("end-to-end M1 pipeline succeeds");
+
+        assert_eq!(pe.sections.len(), 4);
+        assert_eq!(mapped.len(), 0x5000);
+        assert_eq!(audit.reloc_report.applied_total, 4);
+        assert!(audit.tls_plan.is_some());
+        assert_eq!(audit.pdata_scan.runtime_functions.len(), 2);
+        assert_eq!(audit.isa_rewrite_plan.rewritten_inline_or_trampoline, 7);
+
+        let snap = rec.snapshot(32);
+        assert_eq!(snap.rows_lost, 0);
+        assert_eq!(snap.loader.pe_sections_mapped, 4);
+        assert_eq!(snap.loader.base_relocs_applied, 4);
+        assert_eq!(snap.loader.static_tls_template_bytes, 16);
+        assert_eq!(snap.loader.static_tls_zero_fill_bytes, 32);
+        assert_eq!(snap.loader.static_tls_callbacks_count, 2);
+        assert_eq!(snap.loader.pdata_runtime_functions_scanned, 2);
+        assert_eq!(snap.loader.amd_isa_detected_total, 7);
+        assert_eq!(snap.loader.amd_isa_rewritten_total, 7);
+        assert_eq!(snap.loader.ud_traps_unhandled, 0);
+    }
+}

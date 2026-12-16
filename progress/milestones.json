@@ -54,28 +54,28 @@
           "label": "PE32+ Header, Section & Relocation Parser",
           "status": "pass",
           "acceptance_criteria": "Parses DOS/COFF/Optional64 headers, section tables, RVA-to-offset mapping, Import Lookup Tables, and DataDirectory[5] (.reloc DIR64/HIGHLOW/ABSOLUTE).",
-          "evidence": "Implemented in crates/rexs-loader/src/{lib,reloc}.rs with bounds validation and synthetic PE64 parser tests."
+          "evidence": "Implemented in crates/al-loader/src/{lib,reloc}.rs with bounds validation and synthetic PE64 parser tests."
         },
         {
           "id": "M1-G2",
           "label": "Eager .pdata AMD-ISA Rewriter",
           "status": "pass",
           "acceptance_criteria": "Walks .pdata runtime functions and lowers clzero, extrq, insertq, monitorx, and mwaitx to native x86-64/SSE2 thunks with 0 unhandled #UD traps.",
-          "evidence": "Implemented in crates/rexs-loader/src/pdata_isa.rs with section-bounds + 4M OOM guard; verified on 100+ MB 64-bit executables rewriting INSERTQ, MONITORX, and MWAITX upfront in microseconds with 0 unhandled #UD traps."
+          "evidence": "Implemented in crates/al-loader/src/pdata_isa.rs with section-bounds + 4M OOM guard; verified on 100+ MB 64-bit executables rewriting INSERTQ, MONITORX, and MWAITX upfront in microseconds with 0 unhandled #UD traps."
         },
         {
           "id": "M1-G3",
           "label": "Live W^X PE64 Execution & Win64 IAT Trampolines",
           "status": "pass",
           "acceptance_criteria": "Maps PE64 sections into memory, applies relocations/rewrites before locking strict W^X permissions (never RWX), and routes IAT calls through 36-byte Win64 ABI trampolines.",
-          "evidence": "Implemented in crates/rexs-runtime/src/{mapper,binder}.rs; verified native Win64 entry execution returning 0x0000_0100_0000_0006 with 0 #UD traps and rows_lost == 0."
+          "evidence": "Implemented in crates/al-runtime/src/{mapper,binder}.rs; verified native Win64 entry execution returning 0x0000_0100_0000_0006 with 0 #UD traps and rows_lost == 0."
         },
         {
           "id": "M1-G4",
           "label": "Multi-Threading, Per-Thread TLS & Windows SEH Unwind",
           "status": "pass",
           "acceptance_criteria": "Supports concurrent Win64 worker threads with isolated per-thread static TLS slots, SRWLOCK/Event sync, and RtlAddFunctionTable SEH stack-unwind registration.",
-          "evidence": "Verified in crates/rexs-runtime/tests/live_mt_vfs_exec.rs: 4 barrier-synced Win64 W^X threads, 5 isolated static TLS slots, SRWLOCK=4, 1 OS-registered RtlAddFunctionTable SEH entry (verified via RtlLookupFunctionEntry), 0 data races, rows_lost == 0."
+          "evidence": "Verified in crates/al-runtime/tests/live_mt_vfs_exec.rs: 4 barrier-synced Win64 W^X threads, 5 isolated static TLS slots, SRWLOCK=4, 1 OS-registered RtlAddFunctionTable SEH entry (verified via RtlLookupFunctionEntry), 0 data races, rows_lost == 0."
         }
       ]
     },
@@ -93,7 +93,7 @@
           "label": "Thin RHI Seam, 64 KiB VA Page Table & Draw Oracles",
           "status": "pass",
           "acceptance_criteria": "GraphicsDevice trait, 5-class MemoryClass ownership, sparse 48-bit 2-level 64 KiB GPU VA page table, and deterministic ReferenceRhiDevice hash gates.",
-          "evidence": "Implemented in crates/rexs-rhi/src/{lib,gpu_va,allocator,oracle}.rs; 3 canonical 64x64 RGBA8 FNV-1a & SHA-256 hash gates verified with rows_lost == 0."
+          "evidence": "Implemented in crates/al-rhi/src/{lib,gpu_va,allocator,oracle}.rs; 3 canonical 64x64 RGBA8 FNV-1a & SHA-256 hash gates verified with rows_lost == 0."
         },
         {
           "id": "M2-G2",
@@ -124,7 +124,7 @@
       "target_brand": "AnotherLayer",
       "status": "pass",
       "plain_description": "RDNA2 -> SPIR-V 1.5 (loops, RayQuery, UBOs, bindless, official Khronos opcode self-audit, local on-disk shader cache, live 3D depth render & all-crates 3-frame E2E run).",
-      "summary": "From-scratch RDNA2-to-SPIR-V 1.5 compiler (branches, OpLoopMerge loops, inline RayQuery, SMEM UBOs, bindless arrays, official Khronos opcode self-audit, atomic on-disk RXSC cache), HDR10/VRR swapchain bridge, 4K RT parity, live 3D depth render, and all-8-crates 3-frame E2E run.",
+      "summary": "From-scratch RDNA2-to-SPIR-V 1.5 compiler (branches, OpLoopMerge loops, inline RayQuery, SMEM UBOs, bindless arrays, official Khronos opcode self-audit, atomic on-disk ALSC cache), HDR10/VRR swapchain bridge, 4K RT parity, live 3D depth render, and all-8-crates 3-frame E2E run.",
       "exit_criteria": "RDNA2 -> SPIR-V 1.5 compiler passing Khronos opcode self-audit and spirv-val, supporting loops, RayQuery, UBOs, bindless descriptors, local on-disk shader cache, 4K RT OFF/ON parity (SSIM >= 0.990) on NVIDIA & AMD RADV, live 1280x720 D32_SFLOAT 3D depth render, and all-8-crates 3-frame E2E run.",
       "gates": [
         {
@@ -132,7 +132,7 @@
           "label": "RDNA2 -> SPIR-V 1.5 Compiler, Loops, UBOs, Bindless & Opcode Audit",
           "status": "pass",
           "acceptance_criteria": "Decodes RDNA2/GFX10.3 ALU, branches, loops (OpLoopMerge), SMEM uniform buffers (s_buffer_load_dword/dwordx4), texture sampling, and bindless arrays (SPV_EXT_descriptor_indexing), validated by official Khronos Unified Spec opcode self-audit.",
-          "evidence": "Implemented in crates/rexs-shader; verified bit-exact on RTX 4060 Ti (64/64 ALU, --m4-shader-expanded SSIM=1.000000 with @arthurvanl PR #9 quad-opcode fix, --m4-shader-loops 0/64 diff, --m4-shader-cache-ubo 2 UBO param sets 0 diff, rows_lost == 0)."
+          "evidence": "Implemented in crates/al-shader; verified bit-exact on RTX 4060 Ti (64/64 ALU, --m4-shader-expanded SSIM=1.000000 with @arthurvanl PR #9 quad-opcode fix, --m4-shader-loops 0/64 diff, --m4-shader-cache-ubo 2 UBO param sets 0 diff, rows_lost == 0)."
         },
         {
           "id": "M3-G2",
@@ -143,7 +143,7 @@
         },
         {
           "id": "M3-G3",
-          "label": "Local On-Disk Shader Cache (RXSC) & HDR/VRR Swapchain Bridge",
+          "label": "Local On-Disk Shader Cache (ALSC) & HDR/VRR Swapchain Bridge",
           "status": "pass",
           "acceptance_criteria": "Atomic SHA-256 disk shader cache with corrupt self-healing plus SDR/HDR10/scRGB & VRR (AllowTearing/Mailbox/Fifo) 0x0-safe swapchain bridge.",
           "evidence": "LocalShaderCache verified on RTX 4060 Ti (--m4-shader-cache-ubo: cold 137 us vs warm 65 us = 2.11x speedup, 1 corrupt entry healed); SwapchainBridge verified with live DXGI tearing VRR=true and HDR10 10-bpc."
@@ -153,7 +153,7 @@
           "label": "Live 3D Depth Render & All-8-Crates 3-Frame E2E Slice (Entry #11)",
           "status": "pass",
           "acceptance_criteria": "Renders live 1280x720 D32_SFLOAT depth-tested 3D frames from RDNA2 VS+FS shaders and unites all 8 workspace crates in a continuous multi-frame hardware E2E run.",
-          "evidence": "Verified via --m4-3d-graphics (SSIM=0.999908, 0 depth inversions) and Entry #11 rexs-e2e (progress/traces/m5-e2e-vertical-slice-hardware.json): all 8 crates united across 4 W^X PE64 threads -> 5/5 XAsync VFS assets -> RXSC cache (2 misses / 4 hits) -> 3 distinct 1280x720 D32_SFLOAT frames at SSIM 0.999908–0.999910, 0 depth inversions, Watchdog Healthy, rows_lost == 0."
+          "evidence": "Verified via --m4-3d-graphics (SSIM=0.999908, 0 depth inversions) and Entry #11 al-e2e (progress/traces/m5-e2e-vertical-slice-hardware.json): all 8 crates united across 4 W^X PE64 threads -> 5/5 XAsync VFS assets -> ALSC cache (2 misses / 4 hits) -> 3 distinct 1280x720 D32_SFLOAT frames at SSIM 0.999908–0.999910, 0 depth inversions, Watchdog Healthy, rows_lost == 0."
         }
       ]
     },
@@ -171,14 +171,14 @@
           "label": "Sandboxed Async VFS & Win64/GDK Shims",
           "status": "pass",
           "acceptance_criteria": "Sandboxed VfsRouter + AsyncWorkerPool + DirectStorage streaming and full Win64/GDK runtime shim implementations (monotonic timers, kernel waitable sync, user ID, and jailed storage).",
-          "evidence": "Sandboxed VfsRouter (8/8 SHA-256 reads, 4/4 traversal denials), 4-thread AsyncWorkerPool, @arthurvanl PR #11 xg_layout BC5/BC7 & 3D mip tests, and Entry #16 SysServicesRuntime (crates/rexs-hle/src/sys_services.rs: 10 MHz monotonic QueryPerformanceCounter/Frequency + GetTickCount64, multi-thread CreateEventW/CreateSemaphoreW/ReleaseSemaphore/WaitForSingleObject/CloseHandle, XUserGetId, and jailed container storage blocking all traversal escapes) wired into HleDispatchTable with rows_lost == 0."
+          "evidence": "Sandboxed VfsRouter (8/8 SHA-256 reads, 4/4 traversal denials), 4-thread AsyncWorkerPool, @arthurvanl PR #11 xg_layout BC5/BC7 & 3D mip tests, and Entry #16 SysServicesRuntime (crates/al-hle/src/sys_services.rs: 10 MHz monotonic QueryPerformanceCounter/Frequency + GetTickCount64, multi-thread CreateEventW/CreateSemaphoreW/ReleaseSemaphore/WaitForSingleObject/CloseHandle, XUserGetId, and jailed container storage blocking all traversal escapes) wired into HleDispatchTable with rows_lost == 0."
         },
         {
           "id": "M4-G2",
           "label": "Audio Mixing & Video Frame Decode",
           "status": "pass",
           "acceptance_criteria": "Audio coprocessor mixing feeds real OS audio output without underruns, and video decode bridge outputs synchronized RGBA8/NV12 frames.",
-          "evidence": "Entry #16 connected 48 kHz stereo AudioMixerEngine directly to cross-platform AudioSink / CaptureAudioSink and live Windows WASAPI shared-mode WasapiAudioSink (crates/rexs-hle/src/audio_wasapi.rs via ole32.dll COM vtable FFI with headless CI fallback, pumping 1,920 48 kHz stereo frames with 0 underruns and rows_lost == 0), and upgraded VideoBridgeRuntime (video_bridge.rs) with real studio-range BT.709 NV12 & YUV420p -> RGBA8 pixel decoding, [0, 255] clamping, PTS pacing queue, and deterministic SHA-256 color-bar verification."
+          "evidence": "Entry #16 connected 48 kHz stereo AudioMixerEngine directly to cross-platform AudioSink / CaptureAudioSink and live Windows WASAPI shared-mode WasapiAudioSink (crates/al-hle/src/audio_wasapi.rs via ole32.dll COM vtable FFI with headless CI fallback, pumping 1,920 48 kHz stereo frames with 0 underruns and rows_lost == 0), and upgraded VideoBridgeRuntime (video_bridge.rs) with real studio-range BT.709 NV12 & YUV420p -> RGBA8 pixel decoding, [0, 255] clamping, PTS pacing queue, and deterministic SHA-256 color-bar verification."
         },
         {
           "id": "M4-G3",
@@ -202,15 +202,15 @@
           "id": "M5-G1",
           "label": "Console GPU Command List, Binary PM4 Decoder & Barrier Translator",
           "status": "pass",
-          "acceptance_criteria": "Parses real console binary PM4 packets into rexs-rhi GuestCommandList + RenderGraph render passes, pipeline binds, and hazard-free Vulkan/D3D12 barriers.",
-          "evidence": "Implemented binary AMD GCN/RDNA PM4 Type-3 packet decoder (crates/rexs-rhi/src/pm4.rs: NOP, SET_SH_REG, SET_CONTEXT_REG, ACQUIRE_MEM, EVENT_WRITE, INDEX_TYPE, INDEX_BASE, DRAW_INDEX_2, DRAW_INDEX_INDIRECT, DRAW_INDEX_INDIRECT_MULTI, DISPATCH_DIRECT -> GuestCommandList + RenderGraph with strict bounds/malformed-stream rejection) and GuestCommandList barrier coalescer (cmd_translate.rs); verified live on RTX 4060 Ti via rexs-e2e --cmd-translate (10->8 barriers, SSIM=0.999908) and rexs-gpu-probe --m5-pm4-live (27 PM4 packets / 255 dwords, 3 barriers, 2 RenderGraph passes, SSIM=0.999907, 0 depth inversions, rows_lost == 0 -> progress/traces/m5-pm4-live-hardware.json)."
+          "acceptance_criteria": "Parses real console binary PM4 packets into al-rhi GuestCommandList + RenderGraph render passes, pipeline binds, and hazard-free Vulkan/D3D12 barriers.",
+          "evidence": "Implemented binary AMD GCN/RDNA PM4 Type-3 packet decoder (crates/al-rhi/src/pm4.rs: NOP, SET_SH_REG, SET_CONTEXT_REG, ACQUIRE_MEM, EVENT_WRITE, INDEX_TYPE, INDEX_BASE, DRAW_INDEX_2, DRAW_INDEX_INDIRECT, DRAW_INDEX_INDIRECT_MULTI, DISPATCH_DIRECT -> GuestCommandList + RenderGraph with strict bounds/malformed-stream rejection) and GuestCommandList barrier coalescer (cmd_translate.rs); verified live on RTX 4060 Ti via al-e2e --cmd-translate (10->8 barriers, SSIM=0.999908) and al-gpu-probe --m5-pm4-live (27 PM4 packets / 255 dwords, 3 barriers, 2 RenderGraph passes, SSIM=0.999907, 0 depth inversions, rows_lost == 0 -> progress/traces/m5-pm4-live-hardware.json)."
         },
         {
           "id": "M5-G2",
           "label": "Indirect Draws, Pre-Clamping, 128 B + BDA Spilling & Multi-Pass RenderGraph",
           "status": "pass",
           "acceptance_criteria": "Translates multi-pass render graphs, indirect draw/dispatch arguments with GPU pre-clamping, 128 B push-constant + BDA spilling, and dynamic PSO/descriptor ring cleanly.",
-          "evidence": "Implemented declarative RenderGraph + Vulkan 1.4 Sync2 barriers (render_graph.rs: --m5-render-graph SSIM=0.999971, 4.56x shadow contrast), bounded PsoCache + 3-slot DescriptorPoolRing (pso_cache.rs: --m5-pso-matrix 120 frames, 99.17% PSO hit rate, p50=55 us, SSIM=0.999988), 128 B push-constant + 16-byte-aligned VK_KHR_buffer_device_address root spilling (root_spill.rs), and GPU compute indirect-draw safety pre-clamping (cmd_translate.rs); verified live on RTX 4060 Ti via rexs-gpu-probe --m5-pm4-live (256 B root args -> 112 B inline + 144 B BDA@0x000000000eaa0000 read back bit-exact diff_dwords=0; hostile indexCount=0xFFFF_FFFF / instanceCount=500,000 safely clamped clamped_draws=1 passed_draws=2 with 0 GPU hangs/TDRs; 1280x720 D32_SFLOAT SSIM=0.999907, max_ch=1, 0 inversions, 261 us GPU, rows_lost == 0 -> progress/traces/m5-pm4-live-hardware.json)."
+          "evidence": "Implemented declarative RenderGraph + Vulkan 1.4 Sync2 barriers (render_graph.rs: --m5-render-graph SSIM=0.999971, 4.56x shadow contrast), bounded PsoCache + 3-slot DescriptorPoolRing (pso_cache.rs: --m5-pso-matrix 120 frames, 99.17% PSO hit rate, p50=55 us, SSIM=0.999988), 128 B push-constant + 16-byte-aligned VK_KHR_buffer_device_address root spilling (root_spill.rs), and GPU compute indirect-draw safety pre-clamping (cmd_translate.rs); verified live on RTX 4060 Ti via al-gpu-probe --m5-pm4-live (256 B root args -> 112 B inline + 144 B BDA@0x000000000eaa0000 read back bit-exact diff_dwords=0; hostile indexCount=0xFFFF_FFFF / instanceCount=500,000 safely clamped clamped_draws=1 passed_draws=2 with 0 GPU hangs/TDRs; 1280x720 D32_SFLOAT SSIM=0.999907, max_ch=1, 0 inversions, 261 us GPU, rows_lost == 0 -> progress/traces/m5-pm4-live-hardware.json)."
         }
       ]
     },
@@ -220,7 +220,7 @@
       "target_brand": "AnotherLayer",
       "status": "in_progress",
       "plain_description": "Booting complex 64-bit workloads through init, loading screens, and first live 3D frames without crashing.",
-      "summary": "Booting complex 64-bit workloads past OS/runtime initialization, async streaming, loading screens, and first live 3D rendered frames without crashing (rexs-m6-boot 60-frame full-stack showcase verified on RTX 4060 Ti; M6 remains in_progress until real external unmodified workloads boot).",
+      "summary": "Booting complex 64-bit workloads past OS/runtime initialization, async streaming, loading screens, and first live 3D rendered frames without crashing (al-m6-boot 60-frame full-stack showcase verified on RTX 4060 Ti; M6 remains in_progress until real external unmodified workloads boot).",
       "exit_criteria": "Complex 64-bit workloads pass startup initialization, stream initial assets via sandboxed VFS, advance through loading screens, and present first live 3D frames cleanly.",
       "gates": [
         {
@@ -228,14 +228,14 @@
           "label": "Complex Workload Init & Loading Screen Progression",
           "status": "in_progress",
           "acceptance_criteria": "Target 64-bit executables initialize threads, memory heaps, VFS mounts, and loading screens with 0 unhandled #UD traps or unimplemented-import crashes.",
-          "evidence": "Entry #17 rexs-m6-boot verified end-to-end synthetic 64-bit boot init on RTX 4060 Ti: 5-section W^X PE64 + DIR64 reloc + CLZERO rewrite + RtlAddFunctionTable OS SEH + 4 static TLS threads + 4 OS CreateEventW/WaitForSingleObject + 10 MHz QPC workers + CreateWindowExA->SwapchainBridge (1280x720) + GameInput.dll#1 + jailed storage (3 traversal attacks blocked) + 6/6 XAsync VFS assets (54,208 B, 2 traversal denials) + 3x 128x72 NV12->RGBA8 BT.709 splash frames decoded at PTS [0, 16667, 33333] us (rows_lost == 0 -> progress/traces/m6-first-boot-hardware.json). Remains in_progress until real external unmodified workloads boot."
+          "evidence": "Entry #17 al-m6-boot verified end-to-end synthetic 64-bit boot init on RTX 4060 Ti: 5-section W^X PE64 + DIR64 reloc + CLZERO rewrite + RtlAddFunctionTable OS SEH + 4 static TLS threads + 4 OS CreateEventW/WaitForSingleObject + 10 MHz QPC workers + CreateWindowExA->SwapchainBridge (1280x720) + GameInput.dll#1 + jailed storage (3 traversal attacks blocked) + 6/6 XAsync VFS assets (54,208 B, 2 traversal denials) + 3x 128x72 NV12->RGBA8 BT.709 splash frames decoded at PTS [0, 16667, 33333] us (rows_lost == 0 -> progress/traces/m6-first-boot-hardware.json). Remains in_progress until real external unmodified workloads boot."
         },
         {
           "id": "M6-G2",
           "label": "First Live 3D Frames Presented",
           "status": "in_progress",
           "acceptance_criteria": "First live 3D swapchain frames presented cleanly on Windows and Linux without device-lost or validation errors.",
-          "evidence": "Entry #17 rexs-m6-boot presented 60 continuous paced 1280x720 RGBA8 + D32_SFLOAT frames on RTX 4060 Ti driven by live binary PM4 streams (2,460 packets, 3-pass RenderGraph, BDA diff_dwords=0, PsoCache 98.33%, p50=69 us, Keyframes 0/30/59 SSIM=0.999971/0.999960/0.999971, 48,000 synced audio frames, rows_lost == 0 -> progress/traces/m6-first-boot-hardware.json). Entry #18 added extended RDNA2 shader ops (v_med3_f32, s_load_dwordx8, buffer_atomic_add, image_sample_l), a 3-slot VertexStreamRing streaming 30 animated frames (496,800 B streamed, 1 allocation), and live Vulkan 1.4 3-pass Deferred MRT G-Buffer (RT0 RGBA8 + RT1 R16G16B16A16_SFLOAT + D32_SFLOAT) + 2-Light PBR Lighting via --m6-mrt-deferred on RTX 4060 Ti (atomic=64/64 unique=64, med3_max_abs_diff=0.000000, mip0/mip1 distinct, SSIM=0.999873, max_ch=1, 0 depth inversions, motion_px=144,964, p50=93 us, rows_lost == 0 -> progress/traces/m6-mrt-deferred-hardware.json). Entry #19 added dedicated Vulkan 1.4 Async Compute + Graphics multi-queue timeline overlap (crates/rexs-rhi/src/async_compute.rs, QF 2 + QF 0, 3-deep VK_KHR_timeline_semaphore) and closed-loop dynamic mip-chain VRAM streaming (crates/rexs-rhi/src/mip_streamer.rs, 16x 1024x1024 mip0..mip3 = 85.0 MiB), verified live in a continuous 120s (7,241-frame) RTX 4060 Ti endurance run (--m6-async-endurance: 7,241 compute->gfx waits, 7,238 gfx->compute waits, 2/2 full mip0 recoveries under +1,600 MiB external surges freeing 72.0 MiB, atomic=64/64, med3_diff=0.000000, SSIM=0.999869, 0 depth inversions, p50=184 us / p95=531 us / p99=912 us, steady OLS=+0.0000 MiB/min Healthy, rows_lost == 0 -> progress/traces/m6-async-endurance-hardware.json). Entry #20 added AsyncShaderCompilerPool (crates/rexs-shader/src/async_pool.rs, 4 OS worker threads, concurrent deduplication, High/Background priority queue, atomic RXSC cache), background Vulkan PSO pre-warming (crates/rexs-rhi/src/m6_shader_pool.rs), and sanitized CrashDiagnosticBundle (crates/rexs-core/src/crash_report.rs), verified live across 180 continuous 1280x720 frames on RTX 4060 Ti (--m6-async-shader-pool: 32 distinct shaders, 16 dedup hits, cold=21,764 us vs warm=2,063 us = 10.55x speedup with 32/32 RXSC hits, 32 VkShaderModules, 12 graphics + 10 compute PSOs, 0 draw-thread stalls, p50=92 us / p95=197 us / p99=264 us, SSIM=0.999871, 0 depth inversions, crash_bundle=27,718 B sanitized, rows_lost == 0 -> progress/traces/m6-async-shader-pool-hardware.json). Remains in_progress until real external unmodified workloads present live frames on Windows and Linux."
+          "evidence": "Entry #17 al-m6-boot presented 60 continuous paced 1280x720 RGBA8 + D32_SFLOAT frames on RTX 4060 Ti driven by live binary PM4 streams (2,460 packets, 3-pass RenderGraph, BDA diff_dwords=0, PsoCache 98.33%, p50=69 us, Keyframes 0/30/59 SSIM=0.999971/0.999960/0.999971, 48,000 synced audio frames, rows_lost == 0 -> progress/traces/m6-first-boot-hardware.json). Entry #18 added extended RDNA2 shader ops (v_med3_f32, s_load_dwordx8, buffer_atomic_add, image_sample_l), a 3-slot VertexStreamRing streaming 30 animated frames (496,800 B streamed, 1 allocation), and live Vulkan 1.4 3-pass Deferred MRT G-Buffer (RT0 RGBA8 + RT1 R16G16B16A16_SFLOAT + D32_SFLOAT) + 2-Light PBR Lighting via --m6-mrt-deferred on RTX 4060 Ti (atomic=64/64 unique=64, med3_max_abs_diff=0.000000, mip0/mip1 distinct, SSIM=0.999873, max_ch=1, 0 depth inversions, motion_px=144,964, p50=93 us, rows_lost == 0 -> progress/traces/m6-mrt-deferred-hardware.json). Entry #19 added dedicated Vulkan 1.4 Async Compute + Graphics multi-queue timeline overlap (crates/al-rhi/src/async_compute.rs, QF 2 + QF 0, 3-deep VK_KHR_timeline_semaphore) and closed-loop dynamic mip-chain VRAM streaming (crates/al-rhi/src/mip_streamer.rs, 16x 1024x1024 mip0..mip3 = 85.0 MiB), verified live in a continuous 120s (7,241-frame) RTX 4060 Ti endurance run (--m6-async-endurance: 7,241 compute->gfx waits, 7,238 gfx->compute waits, 2/2 full mip0 recoveries under +1,600 MiB external surges freeing 72.0 MiB, atomic=64/64, med3_diff=0.000000, SSIM=0.999869, 0 depth inversions, p50=184 us / p95=531 us / p99=912 us, steady OLS=+0.0000 MiB/min Healthy, rows_lost == 0 -> progress/traces/m6-async-endurance-hardware.json). Entry #20 added AsyncShaderCompilerPool (crates/al-shader/src/async_pool.rs, 4 OS worker threads, concurrent deduplication, High/Background priority queue, atomic ALSC cache), background Vulkan PSO pre-warming (crates/al-rhi/src/m6_shader_pool.rs), and sanitized CrashDiagnosticBundle (crates/al-core/src/crash_report.rs), verified live across 180 continuous 1280x720 frames on RTX 4060 Ti (--m6-async-shader-pool: 32 distinct shaders, 16 dedup hits, cold=21,764 us vs warm=2,063 us = 10.55x speedup with 32/32 ALSC hits, 32 VkShaderModules, 12 graphics + 10 compute PSOs, 0 draw-thread stalls, p50=92 us / p95=197 us / p99=264 us, SSIM=0.999871, 0 depth inversions, crash_bundle=27,718 B sanitized, rows_lost == 0 -> progress/traces/m6-async-shader-pool-hardware.json). Remains in_progress until real external unmodified workloads present live frames on Windows and Linux."
         }
       ]
     },

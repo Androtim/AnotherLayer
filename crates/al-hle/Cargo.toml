@@ -1,0 +1,12 @@
+[package]
+name = "al-hle"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+al-core = { path = "../al-core" }
+al-loader = { path = "../al-loader" }
+al-rhi = { path = "../al-rhi" }

@@ -24,7 +24,7 @@
       "m2_bringup_label": "VERIFIED: M0–M3, M5 + M6 GPU Cull+Hi-Z, CSM+PCF, Wave Ballot, HDR/DRS & 120s Async",
       "m4_4k_parity_status": "pass",
       "m4_4k_parity_label": "4K RT OFF/ON: Passed (SSIM 1.000000)",
-      "m4_rayquery_note": "Verified across M0–M6: 4K RT OFF/ON (8.29M rays, SSIM 1.000000), M5 3-pass RenderGraph + PSO matrix (99.17%) + PM4/BDA/PreClamp (SSIM 0.999907), Entry #17 rexs-m6-boot 60-frame 8-crate boot (SSIM 0.999971), Entry #18 --m6-mrt-deferred 30-frame MRT G-Buffer + 2-Light PBR (SSIM 0.999873), Entry #19 --m6-async-endurance 120s 7,241-frame Async Compute QF=2 + MipStreamManager 2/2 recoveries (SSIM 0.999869, p50=184 us, +0.0000 MiB/min Healthy), Entry #20 --m6-async-shader-pool 180-frame 4-thread async shader pool + RXSC 10.55x warm speedup + crash bundle (p50=92 us, p99=264 us, SSIM 0.999871), Entry #21 --m6-hdr-drs 60-frame RGBA16F HDR + 2-pass Bloom + ACES Filmic + zero-realloc DRS 100%->50%->100% (peak_luma=6.506, 7,334x halo, SSIM=0.999990, p50=122 us), Entry #22 --m6-wave-ballot 64-lane RDNA2 Subgroup Ballot + FAdd (0 mismatches, max_abs_diff=0.000004, sha256 exact) + W^X VirtualAlloc/HeapAlloc + rexs-run CLI, Entry #23 --m6-csm-indirect 2-Cascade CSM + 3x3 PCF + vkCmdDispatchIndirect (indirect=2, clamped=1, proof=256/256, near_sh=23,994 px, far_sh=12,285 px, soft_pcf_edges=3,993 px, SSIM=0.999991, 0 inversions, 1,382 us GPU), Entry #24 --m6-gpu-cull-hiz 11-mip R32_SFLOAT Hi-Z + 6-plane Frustum Culling + vkCmdDrawIndexedIndirect (288 -> 96 drawn, 103 frustum, 89 Hi-Z occluded, SSIM=1.000000, 0 diff px, 613 us GPU), 30-min 6-cycle soak (6/6 recoveries, +0.0000 MiB/min)",
+      "m4_rayquery_note": "Verified across M0–M6: 4K RT OFF/ON (8.29M rays, SSIM 1.000000), M5 3-pass RenderGraph + PSO matrix (99.17%) + PM4/BDA/PreClamp (SSIM 0.999907), Entry #17 al-m6-boot 60-frame 8-crate boot (SSIM 0.999971), Entry #18 --m6-mrt-deferred 30-frame MRT G-Buffer + 2-Light PBR (SSIM 0.999873), Entry #19 --m6-async-endurance 120s 7,241-frame Async Compute QF=2 + MipStreamManager 2/2 recoveries (SSIM 0.999869, p50=184 us, +0.0000 MiB/min Healthy), Entry #20 --m6-async-shader-pool 180-frame 4-thread async shader pool + ALSC 10.55x warm speedup + crash bundle (p50=92 us, p99=264 us, SSIM 0.999871), Entry #21 --m6-hdr-drs 60-frame RGBA16F HDR + 2-pass Bloom + ACES Filmic + zero-realloc DRS 100%->50%->100% (peak_luma=6.506, 7,334x halo, SSIM=0.999990, p50=122 us), Entry #22 --m6-wave-ballot 64-lane RDNA2 Subgroup Ballot + FAdd (0 mismatches, max_abs_diff=0.000004, sha256 exact) + W^X VirtualAlloc/HeapAlloc + al-run CLI, Entry #23 --m6-csm-indirect 2-Cascade CSM + 3x3 PCF + vkCmdDispatchIndirect (indirect=2, clamped=1, proof=256/256, near_sh=23,994 px, far_sh=12,285 px, soft_pcf_edges=3,993 px, SSIM=0.999991, 0 inversions, 1,382 us GPU), Entry #24 --m6-gpu-cull-hiz 11-mip R32_SFLOAT Hi-Z + 6-plane Frustum Culling + vkCmdDrawIndexedIndirect (288 -> 96 drawn, 103 frustum, 89 Hi-Z occluded, SSIM=1.000000, 0 diff px, 613 us GPU), 30-min 6-cycle soak (6/6 recoveries, +0.0000 MiB/min)",
       "test_runs": [
         {
           "id": "m6_gpu_cull_hiz",
@@ -69,7 +69,7 @@
           "quick": true,
           "stage": "Stage 7 (M6)",
           "path": "traces/m6-async-shader-pool-hardware.json",
-          "desc": "180 continuous 1280x720 frames while 32 distinct RDNA2 shaders compile across 4 background worker threads (16 dedup hits, 10.55x RXSC warm speedup, 22 live PSOs, p99=264 us, SSIM 0.999871, sanitized crash bundle)."
+          "desc": "180 continuous 1280x720 frames while 32 distinct RDNA2 shaders compile across 4 background worker threads (16 dedup hits, 10.55x ALSC warm speedup, 22 live PSOs, p99=264 us, SSIM 0.999871, sanitized crash bundle)."
         },
         {
           "id": "m6_async",
@@ -94,7 +94,7 @@
       "m2_bringup_label": "VERIFIED: 30-Min Soak (6/6 Recoveries, Healthy)",
       "m4_4k_parity_status": "pass",
       "m4_4k_parity_label": "4K RT ON: Passed (SSIM 1.000000)",
-      "m4_rayquery_note": "Contributed by @arthurvanl on Linux Wayland Mesa RADV (Vulkan 1.4.363): 4K RT ON SSIM 1.000000, 3D depth pipeline SSIM 0.999866, --m5-render-graph SSIM 0.999995 (4.56x shadow contrast), all-crates rexs-e2e 3-frame pass, Wave64 subgroup_size_control=true, VALU ULP<=1, 30-min soak 6/6 recoveries (+0.0285 MiB/min OLS Healthy), vendor_align=4096 B, PRs #8–#14, #16–#18, #20–#23",
+      "m4_rayquery_note": "Contributed by @arthurvanl on Linux Wayland Mesa RADV (Vulkan 1.4.363): 4K RT ON SSIM 1.000000, 3D depth pipeline SSIM 0.999866, --m5-render-graph SSIM 0.999995 (4.56x shadow contrast), all-crates al-e2e 3-frame pass, Wave64 subgroup_size_control=true, VALU ULP<=1, 30-min soak 6/6 recoveries (+0.0285 MiB/min OLS Healthy), vendor_align=4096 B, PRs #8–#14, #16–#18, #20–#23",
       "runtime_fps_status": "pending",
       "runtime_fps_label": "Full FPS Benchmarks: Planned in Stage 9 (M8)"
     },
@@ -105,7 +105,7 @@
       "backends": ["Vulkan"],
       "m2_bringup_status": "pass",
       "m2_bringup_label": "VERIFIED: 30-Min Soak (6/6 Recoveries, +0.0000 MiB/min Healthy, PR #19)",
-      "m4_rayquery_note": "Contributed by @Duty188 on Nobara Linux 44 (NVIDIA RTX 4070 12 GB, Vulkan): adaptive live-budget external surge scaling for --m5-30min-soak (PR #19), verified across 5-min & 30-min endurance soaks (6/6 recoveries, +0.0000 MiB/min OLS Healthy) and parallel rexs-rhi Vulkan test diagnosis",
+      "m4_rayquery_note": "Contributed by @Duty188 on Nobara Linux 44 (NVIDIA RTX 4070 12 GB, Vulkan): adaptive live-budget external surge scaling for --m5-30min-soak (PR #19), verified across 5-min & 30-min endurance soaks (6/6 recoveries, +0.0000 MiB/min OLS Healthy) and parallel al-rhi Vulkan test diagnosis",
       "runtime_fps_status": "pending",
       "runtime_fps_label": "Full FPS Benchmarks: Planned in Stage 9 (M8)"
     },

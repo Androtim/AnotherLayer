@@ -1393,7 +1393,7 @@ html[data-theme="dark"] .icon-moon {
 }
 
 .swatch-used { background: var(--chart-used); }
-.swatch-rexs { background: var(--chart-workload); }
+.swatch-al { background: var(--chart-workload); }
 .swatch-ext { background: var(--chart-ext); }
 .swatch-pressure { background: var(--chart-pressure); }
 .swatch-clamp { background: var(--chart-clamp); }

@@ -3,61 +3,61 @@
 version = 3
 
 [[package]]
-name = "rexs-bench"
+name = "al-bench"
 version = "0.1.0"
 dependencies = [
- "rexs-core",
- "rexs-hle",
- "rexs-loader",
- "rexs-rhi",
+ "al-core",
+ "al-hle",
+ "al-loader",
+ "al-rhi",
 ]
 
 [[package]]
-name = "rexs-core"
+name = "al-core"
 version = "0.1.0"
 
 [[package]]
-name = "rexs-hle"
+name = "al-hle"
 version = "0.1.0"
 dependencies = [
- "rexs-core",
- "rexs-loader",
- "rexs-rhi",
+ "al-core",
+ "al-loader",
+ "al-rhi",
 ]
 
 [[package]]
-name = "rexs-loader"
+name = "al-loader"
 version = "0.1.0"
 dependencies = [
- "rexs-core",
+ "al-core",
 ]
 
 [[package]]
-name = "rexs-rhi"
+name = "al-rhi"
 version = "0.1.0"
 dependencies = [
- "rexs-bench",
- "rexs-core",
- "rexs-shader",
+ "al-bench",
+ "al-core",
+ "al-shader",
 ]
 
 [[package]]
-name = "rexs-runtime"
+name = "al-runtime"
 version = "0.1.0"
 dependencies = [
- "rexs-bench",
- "rexs-core",
- "rexs-hle",
- "rexs-loader",
- "rexs-rhi",
- "rexs-shader",
+ "al-bench",
+ "al-core",
+ "al-hle",
+ "al-loader",
+ "al-rhi",
+ "al-shader",
 ]
 
 [[package]]
-name = "rexs-shader"
+name = "al-shader"
 version = "0.1.0"
 dependencies = [
- "rexs-core",
+ "al-core",
 ]
 
 [[package]]

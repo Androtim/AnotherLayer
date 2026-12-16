@@ -4,27 +4,27 @@
 
 **AnotherLayer** is an independent Windows and Linux compatibility layer built from scratch against public hardware and API specifications.
 
-> **Naming & Beta Releases:** The project name is **AnotherLayer**, with public beta releases named **`AnotherLayer Build 1`**, **`Build 2`**, **`Build 3`**, and so on via [`progress/config.json`](./progress/config.json). Internal Rust workspace crate names (`rexs-*`) and CLI binaries (`rexs-*`) stay unchanged so contributor forks, Cargo commands, and CI workflows keep working smoothly.
+> **Naming & Beta Releases:** The project name is **AnotherLayer**, with public beta releases named **`AnotherLayer Build 1`**, **`Build 2`**, **`Build 3`**, and so on via [`progress/config.json`](./progress/config.json). Workspace crates and CLI binaries use the `al-*` prefix (`al-core`, `al-run`, etc.).
 
 ## Workspace Layout
 
 | Crate | Purpose |
 | :--- | :--- |
 | [`xtask`](./xtask) | Repository policy enforcement (`policy`), progress/devlog schema validation (`devlog-check`), and repo tooling. |
-| [`crates/rexs-core`](./crates/rexs-core) | Shared build metadata, structured `RexsError` types, platform capability summaries, and telemetry records. |
-| [`crates/rexs-loader`](./crates/rexs-loader) | From-scratch PE32+ (PE64) header, section, exception directory, and import table parser. |
-| [`crates/rexs-rhi`](./crates/rexs-rhi) | Thin graphics backend traits (Vulkan 1.3/1.4 + D3D12), memory ownership classes, and closed-loop adaptive VRAM controller. |
-| [`crates/rexs-shader`](./crates/rexs-shader) | RDNA2 (`GFX10.3`) decoder, SSA IR, pre-CFG `Wave64 -> Wave32` / WWM lowering, RayQuery, loops, and SPIR-V 1.5 emitter. |
-| [`crates/rexs-hle`](./crates/rexs-hle) | Win64 API-Set & GDK runtime shims (full non-security symbol coverage across dozens of system libraries), XG layout, FidelityFX, audio APU, and BVH builder. |
-| [`crates/rexs-runtime`](./crates/rexs-runtime) | Live `W^X` PE64 virtual memory mapper, `.reloc`/TLS/`.pdata` binder, and Win64 ABI IAT trampolines. |
-| [`crates/rexs-bench`](./crates/rexs-bench) | Independent JSON benchmark/telemetry report schema (`schema_version: 1`) and paired `A-B-B-A` statistics calculator. |
+| [`crates/al-core`](./crates/al-core) | Shared build metadata, structured `AlError` types, platform capability summaries, and telemetry records. |
+| [`crates/al-loader`](./crates/al-loader) | From-scratch PE32+ (PE64) header, section, exception directory, and import table parser. |
+| [`crates/al-rhi`](./crates/al-rhi) | Thin graphics backend traits (Vulkan 1.3/1.4 + D3D12), memory ownership classes, and closed-loop adaptive VRAM controller. |
+| [`crates/al-shader`](./crates/al-shader) | RDNA2 (`GFX10.3`) decoder, SSA IR, pre-CFG `Wave64 -> Wave32` / WWM lowering, RayQuery, loops, and SPIR-V 1.5 emitter. |
+| [`crates/al-hle`](./crates/al-hle) | Win64 API-Set & GDK runtime shims (full non-security symbol coverage across dozens of system libraries), XG layout, FidelityFX, audio APU, and BVH builder. |
+| [`crates/al-runtime`](./crates/al-runtime) | Live `W^X` PE64 virtual memory mapper, `.reloc`/TLS/`.pdata` binder, and Win64 ABI IAT trampolines. |
+| [`crates/al-bench`](./crates/al-bench) | Independent JSON benchmark/telemetry report schema (`schema_version: 1`) and paired `A-B-B-A` statistics calculator. |
 
 ## Progress Tracking & Live Dashboard (`progress/` & `site/`)
 
 - [`progress/config.json`](./progress/config.json) — Display branding (`display_name`, `release_name: "AnotherLayer"`, `first_beta_release: "AnotherLayer Build 1"`), current milestone stage, and hardware rig definitions.
 - [`progress/milestones.json`](./progress/milestones.json) — 10-stage gate ledger from `M0` through `M9` (**`AnotherLayer Build 1`** beta, followed by `Build 2`, `Build 3`, ...).
 - [`progress/devlog/`](./progress/devlog/README.md) — Structured daily engineering logs (`YYYY-MM-DD.json`) + `index.json`.
-- [`progress/traces/`](./progress/traces/m0-adaptive-vram-trace.json) — Synthetic unit-harness telemetry traces emitted by `rexs-rhi` + `rexs-bench`.
+- [`progress/traces/`](./progress/traces/m0-adaptive-vram-trace.json) — Synthetic unit-harness telemetry traces emitted by `al-rhi` + `al-bench`.
 - Live Progress Tracker: **[`https://anotherlayer.dev/`](https://anotherlayer.dev/)** — published from [`site/`](./site/index.html) (static source reading from `progress/`, also previewable locally).
 - Community & Updates: **[Fluxer Community](https://fluxer.gg/ZHNO0Lmx)** · **[GitHub Repository](https://github.com/Androtim/AnotherLayer)**
 

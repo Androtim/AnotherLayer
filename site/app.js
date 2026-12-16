@@ -49,7 +49,7 @@
       quick: true,
       stage: "Stage 7 (M6)",
       path: "traces/m6-async-shader-pool-hardware.json",
-      desc: "180 continuous 1280x720 frames while 32 distinct RDNA2 shaders compile across 4 background worker threads (16 dedup hits, 10.55x RXSC warm reload, 22 live PSOs, p99=264 us, SSIM 0.999871, sanitized crash bundle).",
+      desc: "180 continuous 1280x720 frames while 32 distinct RDNA2 shaders compile across 4 background worker threads (16 dedup hits, 10.55x ALSC warm reload, 22 live PSOs, p99=264 us, SSIM 0.999871, sanitized crash bundle).",
     },
     {
       id: "m6_async",
@@ -183,7 +183,7 @@
             { label: "M5 2-Pass Shadow RenderGraph", pct: 99.999, valueText: "SSIM 0.999995 · 4.56x contrast", tone: "var(--chart-used)" },
             { label: "3D Depth Graphics Pipeline", pct: 99.987, valueText: "SSIM 0.999866 · Pass", tone: "var(--chart-used)" },
             { label: "30-Min Endurance Soak Recoveries", pct: 100, valueText: "6 / 6 cycles · +0.0285 MiB/min", tone: "var(--chart-clamp)" },
-            { label: "All-Crates rexs-e2e (3 Frames)", pct: 100, valueText: "3 / 3 frames · Pass", tone: "var(--chart-workload)" },
+            { label: "All-Crates al-e2e (3 Frames)", pct: 100, valueText: "3 / 3 frames · Pass", tone: "var(--chart-workload)" },
             { label: "RDNA2 Wave64, VALU & evdev Input", pct: 100, valueText: "Wave64=true · ULP<=1 · PRs #20–#23", tone: "var(--chart-ext)" },
           ],
           chartFooter: "Vulkan 1.4.363 · vendor_align = 4096 B · subgroup_size_control = true · 0 lost logs",
@@ -216,14 +216,14 @@
               title: "M5 RenderGraph & E2E",
               badge: "4.56x Contrast",
               badgeClass: "pill-pass",
-              summary: "Passed --m5-render-graph (SSIM 0.999995, 4.56x shadow contrast) and the full all-crates 3-frame rexs-e2e vertical slice on Mesa RADV.",
-              metrics: [["RenderGraph SSIM", "0.999995"], ["rexs-e2e", "3-frame pass"]],
+              summary: "Passed --m5-render-graph (SSIM 0.999995, 4.56x shadow contrast) and the full all-crates 3-frame al-e2e vertical slice on Mesa RADV.",
+              metrics: [["RenderGraph SSIM", "0.999995"], ["al-e2e", "3-frame pass"]],
             },
             {
               title: "RDNA2 ISA & Linux evdev Input",
               badge: "PRs #8–#23",
               badgeClass: "pill-pass",
-              summary: "Fixed RDNA2 opcodes + PKRTZ lowering (#13, #18), Wave64 subgroup detection (#16), VALU ULP<=1 (#17), and pure-std Linux evdev gamepad input & rexs-evdev-probe (#20–#23).",
+              summary: "Fixed RDNA2 opcodes + PKRTZ lowering (#13, #18), Wave64 subgroup detection (#16), VALU ULP<=1 (#17), and pure-std Linux evdev gamepad input & al-evdev-probe (#20–#23).",
               metrics: [["Wave64", "true"], ["Vendor Align", "4096 B"]],
             },
           ],
@@ -231,11 +231,11 @@
             ["4K RT ON Parity", "SSIM 1.000000", "Vulkan 1.4.363 (Mesa RADV)"],
             ["3D Depth Graphics", "SSIM 0.999866", "Linux Wayland"],
             ["--m5-render-graph", "SSIM 0.999995", "4.56x shadow contrast"],
-            ["rexs-e2e Vertical Slice", "3-frame pass", "All crates united"],
+            ["al-e2e Vertical Slice", "3-frame pass", "All crates united"],
             ["--m5-30min-soak", "6/6 recoveries", "+0.0285 MiB/min (Healthy)"],
             ["Wave64 & Alignment", "Wave64 = true", "vendor_align = 4096 B"],
             ["RDNA2 Shader & VALU", "ULP <= 1 + PKRTZ", "PRs #9, #13, #16, #17, #18"],
-            ["Linux evdev & WSI", "rexs-evdev-probe + WSI", "PRs #12, #20, #21, #22, #23"],
+            ["Linux evdev & WSI", "al-evdev-probe + WSI", "PRs #12, #20, #21, #22, #23"],
           ],
         },
         {
@@ -342,13 +342,13 @@
         },
         {
           id: "rx6600_rg_e2e",
-          label: "M5 Shadow RenderGraph (0.999995) & rexs-e2e",
+          label: "M5 Shadow RenderGraph (0.999995) & al-e2e",
           quickLabel: "RenderGraph & E2E",
-          desc: "M5 multi-pass shadow RenderGraph, all-crates 3-frame rexs-e2e run, and pure-std Linux evdev input probes on @arthurvanl's RX 6600.",
+          desc: "M5 multi-pass shadow RenderGraph, all-crates 3-frame al-e2e run, and pure-std Linux evdev input probes on @arthurvanl's RX 6600.",
           stats: [
             ["RenderGraph SSIM", "0.999995", "is-emerald"],
             ["Shadow Contrast", "4.56x", "is-blue"],
-            ["rexs-e2e Frames", "3 / 3 Pass", "is-violet"],
+            ["al-e2e Frames", "3 / 3 Pass", "is-violet"],
             ["Linux evdev Stack", "PRs #20–#23", "is-amber"],
           ],
           chartTitle: "RX 6600 — M5 RenderGraph, E2E & Input Verification",
@@ -356,14 +356,14 @@
           bars: [
             { label: "--m5-render-graph Visual Parity", pct: 99.9995, valueText: "SSIM 0.999995", tone: "var(--chart-workload)" },
             { label: "Shadow Contrast Ratio", pct: 91, valueText: "4.56x shadowed vs lit", tone: "var(--chart-used)" },
-            { label: "rexs-e2e All-Crates Run", pct: 100, valueText: "3-frame pass", tone: "var(--chart-clamp)" },
-            { label: "Linux evdev & rexs-evdev-probe", pct: 100, valueText: "PRs #20–#23 merged", tone: "var(--chart-ext)" },
+            { label: "al-e2e All-Crates Run", pct: 100, valueText: "3-frame pass", tone: "var(--chart-clamp)" },
+            { label: "Linux evdev & al-evdev-probe", pct: 100, valueText: "PRs #20–#23 merged", tone: "var(--chart-ext)" },
           ],
           chartFooter: "Stage 5 (M4) Linux input completed by PRs #20–#23 · Stage 6 (M5) graphics verified",
           readout: [
             ["RenderGraph SSIM", "0.999995", "pill-pass"],
             ["Shadow Contrast", "4.56x", null],
-            ["rexs-e2e", "3-frame pass", "pill-pass"],
+            ["al-e2e", "3-frame pass", "pill-pass"],
             ["WSI Probe", "Wayland resize pass (#12)", null],
             ["evdev Input", "PRs #20–#23 merged", "pill-pass"],
             ["Contributor", "@arthurvanl", null],
@@ -380,13 +380,13 @@
               title: "E2E & Linux Input",
               badge: "PRs #20–#23",
               badgeClass: "pill-pass",
-              summary: "All-crates rexs-e2e 3-frame pass plus pure-std evdev parser, sysfs discovery, XInput mapping, and rexs-evdev-probe.",
-              metrics: [["rexs-e2e", "3-frame pass"], ["PRs", "#20–#23"]],
+              summary: "All-crates al-e2e 3-frame pass plus pure-std evdev parser, sysfs discovery, XInput mapping, and al-evdev-probe.",
+              metrics: [["al-e2e", "3-frame pass"], ["PRs", "#20–#23"]],
             },
           ],
           rawRows: [
             ["--m5-render-graph", "SSIM 0.999995", "4.56x shadow contrast"],
-            ["rexs-e2e", "3-frame pass", "All crates united"],
+            ["al-e2e", "3-frame pass", "All crates united"],
             ["--wsi-probe", "Pass", "Wayland/X11 resize (#12)"],
             ["Linux evdev + probe", "Pass", "PRs #20–#23"],
           ],
@@ -417,7 +417,7 @@
             { label: "Lowest Free Headroom Retained", pct: 11.1, valueText: "1,356 MiB min headroom", tone: "var(--chart-workload)" },
             { label: "Recovery Cycles Completed", pct: 100, valueText: "6 / 6 recoveries · Healthy", tone: "var(--chart-clamp)" },
           ],
-          chartFooter: "OLS steady-state slope: +0.0000 MiB/min (Healthy) · Parallel rexs-rhi Vulkan tests diagnosed",
+          chartFooter: "OLS steady-state slope: +0.0000 MiB/min (Healthy) · Parallel al-rhi Vulkan tests diagnosed",
           readout: [
             ["GPU", "NVIDIA RTX 4070 (12 GB)", null],
             ["OS / API", "Nobara Linux 44 · Vulkan", null],
@@ -492,7 +492,7 @@
               title: "Parallel RHI Test Diagnosis",
               badge: "Verified",
               badgeClass: "pill-pass",
-              summary: "@Duty188 also diagnosed parallel rexs-rhi Vulkan test behavior alongside multi-GPU VRAM surge scaling.",
+              summary: "@Duty188 also diagnosed parallel al-rhi Vulkan test behavior alongside multi-GPU VRAM surge scaling.",
               metrics: [["OS", "Nobara Linux 44"], ["API", "Vulkan"]],
             },
           ],
@@ -776,7 +776,7 @@
       const sp = data.m6_async_shader_pool;
       stats = [
         ["Frames & Shader Pool", `${sp.frames_rendered} frames · ${sp.distinct_shaders} shaders (${sp.worker_threads}T)`, "is-blue"],
-        ["Warm RXSC Speedup", `${sp.warm_speedup_x.toFixed(2)}x (${sp.warm_cache_hits}/${sp.distinct_shaders} hits)`, "is-emerald"],
+        ["Warm ALSC Speedup", `${sp.warm_speedup_x.toFixed(2)}x (${sp.warm_cache_hits}/${sp.distinct_shaders} hits)`, "is-emerald"],
         ["Frame Latency (p50 / p99)", `${sp.frame_p50_us} µs / ${sp.frame_p99_us} µs`, "is-amber"],
         ["Parity & Stalls", `SSIM ${sp.ssim.toFixed(6)} · ${sp.draw_thread_compile_stalls} stalls`, "is-violet"],
       ];
@@ -914,11 +914,11 @@
     if (run.id === "m6_shader_pool" && data.m6_async_shader_pool) {
       const sp = data.m6_async_shader_pool;
       return {
-        title: "M6 180-Frame Async Shader Pool, RXSC Pre-Warm & Crash Bundle",
+        title: "M6 180-Frame Async Shader Pool, ALSC Pre-Warm & Crash Bundle",
         subtitle: `${sp.frames_rendered} frames (${sp.width}x${sp.height}) · ${sp.worker_threads} background threads · ${sp.distinct_shaders} distinct RDNA2 shaders (${sp.dedup_hits} dedup hits)`,
         bars: [
           { label: "Render Visual Parity", pct: sp.ssim * 100, valueText: `SSIM ${sp.ssim.toFixed(6)} · ${sp.depth_occlusion_inversions} inversions`, tone: "var(--chart-workload)" },
-          { label: "Warm RXSC Disk Cache Hits", pct: (sp.warm_cache_hits / Math.max(1, sp.distinct_shaders)) * 100, valueText: `${sp.warm_cache_hits}/${sp.distinct_shaders} hits · ${sp.warm_speedup_x.toFixed(2)}x (${sp.cold_pool_wall_us} -> ${sp.warm_pool_wall_us} µs)`, tone: "var(--chart-used)" },
+          { label: "Warm ALSC Disk Cache Hits", pct: (sp.warm_cache_hits / Math.max(1, sp.distinct_shaders)) * 100, valueText: `${sp.warm_cache_hits}/${sp.distinct_shaders} hits · ${sp.warm_speedup_x.toFixed(2)}x (${sp.cold_pool_wall_us} -> ${sp.warm_pool_wall_us} µs)`, tone: "var(--chart-used)" },
           { label: "Frame Pacing (p50 vs p99)", pct: (sp.frame_p50_us / Math.max(1, sp.frame_p99_us)) * 100, valueText: `p50=${sp.frame_p50_us} µs · p95=${sp.frame_p95_us} µs · p99=${sp.frame_p99_us} µs`, tone: "var(--chart-clamp)" },
           { label: "Live Vulkan Modules & PSOs", pct: 100, valueText: `${sp.vk_shader_modules_created} modules · ${sp.graphics_psos_promoted} gfx + ${sp.compute_psos_promoted} compute PSOs`, tone: "var(--chart-ext)" },
         ],
@@ -1415,7 +1415,7 @@
     const next = theme === "dark" ? "dark" : "light";
     document.documentElement.setAttribute("data-theme", next);
     try {
-      localStorage.setItem("rexs-theme", next);
+      localStorage.setItem("al-theme", next);
     } catch (_) {
       // Ignore storage restrictions in private modes
     }
@@ -1898,8 +1898,8 @@
     const yBotOf = (val) => botY0 + botH - Math.min(1, Math.max(0, val)) * botH;
 
     const getWorkloadMib = (s) =>
-      s.rexs_workload_mib !== undefined
-        ? s.rexs_workload_mib
+      s.al_workload_mib !== undefined
+        ? s.al_workload_mib
         : Math.max(0, Number(s.used_mib || 0) - Number(s.external_load_mib || 0));
 
     const getClampRatio = (s) => {
@@ -2229,8 +2229,8 @@
         : ["Selected Step", `Step ${s.tick} (${Number(s.time_ms || 0).toFixed(0)} ms)`, null];
 
     const workloadMib =
-      s.rexs_workload_mib !== undefined
-        ? s.rexs_workload_mib
+      s.al_workload_mib !== undefined
+        ? s.al_workload_mib
         : Math.max(0, Number(s.used_mib || 0) - Number(s.external_load_mib || 0));
 
     const lastCell =
@@ -2402,7 +2402,7 @@
     const gfxBadge = m6HdrDrs
       ? `DRS 0 Reallocs · SSIM ${m6HdrDrs.ssim_final_100.toFixed(6)}`
       : m6ShaderPool
-      ? `${m6ShaderPool.warm_speedup_x.toFixed(2)}x RXSC · SSIM ${m6ShaderPool.ssim.toFixed(6)}`
+      ? `${m6ShaderPool.warm_speedup_x.toFixed(2)}x ALSC · SSIM ${m6ShaderPool.ssim.toFixed(6)}`
       : m6Async
       ? `SSIM ${m6Async.ssim.toFixed(6)}`
       : m44k
