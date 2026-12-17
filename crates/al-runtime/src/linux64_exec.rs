@@ -2583,28 +2583,74 @@ unsafe extern "win64" fn hle_virtual_protect(
     let span = (page_end - page_start) as usize;
 
     let mut old_prot = PAGE_READWRITE;
-    let mut regions = env
-        .vmem_regions
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((&base, reg)) = regions.range_mut(..=page_start).next_back() {
-        let reg_end = base.saturating_add(reg.mapping.size() as u64);
-        if page_end <= reg_end {
-            let start_idx = ((page_start - base) as usize) / PAGE_SIZE;
-            let end_idx = ((page_end - base) as usize) / PAGE_SIZE;
-            old_prot = reg.per_page_prot[start_idx].to_win32()
-                | if reg.per_page_guard[start_idx] && is_guard_page_armed(page_start) {
-                    PAGE_GUARD
-                } else {
-                    0
-                };
-            for idx in start_idx..end_idx {
-                reg.per_page_prot[idx] = wx_prot;
-                reg.per_page_guard[idx] = has_guard;
+    let mut owned_by_guest = false;
+    {
+        let mut regions = env
+            .vmem_regions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((&base, reg)) = regions.range_mut(..=page_start).next_back() {
+            let reg_end = base.saturating_add(reg.mapping.size() as u64);
+            if page_end <= reg_end {
+                owned_by_guest = true;
+                let start_idx = ((page_start - base) as usize) / PAGE_SIZE;
+                let end_idx = ((page_end - base) as usize) / PAGE_SIZE;
+                old_prot = reg.per_page_prot[start_idx].to_win32()
+                    | if reg.per_page_guard[start_idx] && is_guard_page_armed(page_start) {
+                        PAGE_GUARD
+                    } else {
+                        0
+                    };
+                for idx in start_idx..end_idx {
+                    reg.per_page_prot[idx] = wx_prot;
+                    reg.per_page_guard[idx] = has_guard;
+                }
             }
         }
     }
-    drop(regions);
+
+    if !owned_by_guest {
+        let mut views = env
+            .mapped_views
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((&base, view)) = views.range_mut(..=page_start).next_back() {
+            let view_end = base.saturating_add(view.mapping.size() as u64);
+            if page_end <= view_end {
+                owned_by_guest = true;
+                old_prot = if view.writable { PAGE_READWRITE } else { 0x02 };
+                view.writable = wx_prot == LinuxVmProt::ReadWrite;
+            }
+        }
+    }
+
+    if !owned_by_guest {
+        let primary_end = env
+            .guest_base
+            .saturating_add(env.guest_size.next_multiple_of(PAGE_SIZE as u64));
+        if page_start >= env.guest_base && page_end <= primary_end {
+            owned_by_guest = true;
+        }
+    }
+
+    if !owned_by_guest {
+        owned_by_guest = env
+            .loaded_guest_modules
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .any(|m| {
+                let m_end = m
+                    .base_addr
+                    .saturating_add(m.image_size.next_multiple_of(PAGE_SIZE as u64));
+                page_start >= m.base_addr && page_end <= m_end
+            });
+    }
+
+    if !owned_by_guest {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
 
     unregister_guard_pages(page_start, span);
     let rc = if has_guard {
@@ -2944,9 +2990,10 @@ unsafe extern "win64" fn hle_map_view_of_file3(
     } else {
         protect
     });
-    let Ok(vm) = LinuxVmMapping::map_with_prot(
+    let Ok(vm) = LinuxVmMapping::map_with_prot_aligned(
         (!base_addr.is_null()).then_some(base_addr as usize as u64),
         req_sz,
+        65_536,
         if backing_file.is_some() {
             LinuxVmProt::ReadWrite
         } else {
@@ -14606,7 +14653,9 @@ fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) -> Option<u64
         ("msvcrt.dll" | "ucrtbase.dll", "_endthreadex") => {
             hle_crt_endthreadex as *const () as usize
         }
-        ("msvcrt.dll" | "ucrtbase.dll", "_setjmp") => hle_crt_setjmp as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_setjmp" | "__intrinsic_setjmp") => {
+            hle_crt_setjmp as *const () as usize
+        }
         ("msvcrt.dll" | "ucrtbase.dll", "longjmp") => hle_crt_longjmp as *const () as usize,
         ("vcruntime140.dll" | "vcruntime140_1.dll", "__current_exception") => {
             hle_vcrt_current_exception as *const () as usize
@@ -15626,6 +15675,57 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("imagehlp.dll", "CheckSumMappedFile"),
     ("imagehlp.dll", "ImageNtHeader"),
     ("imagehlp.dll", "MakeSureDirectoryPathExists"),
+    // Entry #129: ripgrep + jq 100% standalone Linux HLE coverage
+    ("kernel32.dll", "GetComputerNameExW"),
+    ("ntdll.dll", "NtQueryVolumeInformationFile"),
+    ("shlwapi.dll", "PathIsRelativeA"),
+    ("ucrtbase.dll", "mbrtowc"),
+    ("ucrtbase.dll", "mbsrtowcs"),
+    ("ucrtbase.dll", "wcrtomb"),
+    ("ucrtbase.dll", "__p__environ"),
+    ("ucrtbase.dll", "__p__wenviron"),
+    ("ucrtbase.dll", "_fullpath"),
+    ("ucrtbase.dll", "_lock_file"),
+    ("ucrtbase.dll", "_stat64"),
+    ("ucrtbase.dll", "_unlock_file"),
+    ("ucrtbase.dll", "_j0"),
+    ("ucrtbase.dll", "_j1"),
+    ("ucrtbase.dll", "_jn"),
+    ("ucrtbase.dll", "_y0"),
+    ("ucrtbase.dll", "_y1"),
+    ("ucrtbase.dll", "_yn"),
+    ("ucrtbase.dll", "acosh"),
+    ("ucrtbase.dll", "asinh"),
+    ("ucrtbase.dll", "atanh"),
+    ("ucrtbase.dll", "erf"),
+    ("ucrtbase.dll", "erfc"),
+    ("ucrtbase.dll", "expm1"),
+    ("ucrtbase.dll", "fdim"),
+    ("ucrtbase.dll", "fmax"),
+    ("ucrtbase.dll", "fmin"),
+    ("ucrtbase.dll", "frexp"),
+    ("ucrtbase.dll", "logb"),
+    ("ucrtbase.dll", "modf"),
+    ("ucrtbase.dll", "nearbyint"),
+    ("ucrtbase.dll", "nextafter"),
+    ("ucrtbase.dll", "remainder"),
+    ("ucrtbase.dll", "tgamma"),
+    ("ucrtbase.dll", "__intrinsic_setjmp"),
+    ("ucrtbase.dll", "raise"),
+    ("ucrtbase.dll", "__stdio_common_vfprintf"),
+    ("ucrtbase.dll", "__stdio_common_vsprintf"),
+    ("ucrtbase.dll", "_isatty"),
+    ("ucrtbase.dll", "_setmode"),
+    ("ucrtbase.dll", "clearerr"),
+    ("ucrtbase.dll", "strspn"),
+    ("ucrtbase.dll", "wcsnlen"),
+    ("ucrtbase.dll", "__daylight"),
+    ("ucrtbase.dll", "__timezone"),
+    ("ucrtbase.dll", "__tzname"),
+    ("ucrtbase.dll", "_localtime64_s"),
+    ("ucrtbase.dll", "_mkgmtime64"),
+    ("ucrtbase.dll", "_mktime64"),
+    ("ucrtbase.dll", "rand_s"),
 ];
 
 fn count_linux_wx_violations(mapped: &MappedPe64Image, arena: &ExecutableThunkArena) -> u64 {
@@ -16969,6 +17069,107 @@ impl Drop for LinuxAlacrittyExtHooksGuard {
     }
 }
 
+fn ucrt_hook_get_environ_ptr() -> *mut *const *const u8 {
+    LinuxExecEnv::get_env().map_or(ptr::null_mut(), |e| {
+        (&raw const *e.crt_data.environ).cast_mut()
+    })
+}
+
+fn ucrt_hook_get_wenviron_ptr() -> *mut *const *const u16 {
+    LinuxExecEnv::get_env().map_or(ptr::null_mut(), |e| {
+        (&raw const *e.crt_data.wenviron).cast_mut()
+    })
+}
+
+fn ucrt_hook_get_daylight_ptr() -> *mut i32 {
+    LinuxExecEnv::get_env().map_or(ptr::null_mut(), |e| {
+        (&raw const *e.crt_data.daylight).cast_mut()
+    })
+}
+
+fn ucrt_hook_get_timezone_ptr() -> *mut i32 {
+    LinuxExecEnv::get_env().map_or(ptr::null_mut(), |e| {
+        (&raw const *e.crt_data.timezone).cast_mut()
+    })
+}
+
+fn ucrt_hook_get_tzname_ptr() -> *mut *const u8 {
+    LinuxExecEnv::get_env().map_or(ptr::null_mut(), |e| e.crt_data.tzname.as_ptr().cast_mut())
+}
+
+fn ucrt_hook_clearerr_stream(stream: *mut c_void) {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return;
+    };
+    if let Some(st) = env
+        .crt_streams
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_mut(&(stream as usize))
+    {
+        st.eof = false;
+        st.err = false;
+    };
+}
+
+fn ucrt_hook_is_valid_fd(fd: i32) -> bool {
+    if matches!(fd, 0..=2) {
+        return true;
+    }
+    LinuxExecEnv::get_env().is_some_and(|env| {
+        env.crt_fds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&fd)
+    })
+}
+
+fn ucrt_hook_take_signal_handler(sig: i32) -> Option<usize> {
+    let env = LinuxExecEnv::get_env()?;
+    let prev = env
+        .guest_signal_handlers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(sig, 0);
+    prev
+}
+
+fn ucrt_hook_exit_on_signal(code: u32) -> ! {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.recorder
+            .record_hle_call("ucrtbase.dll", "raise", HleCallDisposition::Handled);
+        LinuxExecEnv::record_exit_and_clean_env(env, code, "crt_raise");
+    }
+    // SAFETY: Terminates active guest thread cleanly after uncaught fatal signal.
+    unsafe { exit_current_guest_thread(code) }
+}
+
+static LINUX_UCRT_CLI_HOOKS: al_hle::win64_os_ext::ucrt_cli_ext::UcrtCliRuntimeHooks =
+    al_hle::win64_os_ext::ucrt_cli_ext::UcrtCliRuntimeHooks {
+        get_environ_ptr: ucrt_hook_get_environ_ptr,
+        get_wenviron_ptr: ucrt_hook_get_wenviron_ptr,
+        get_daylight_ptr: ucrt_hook_get_daylight_ptr,
+        get_timezone_ptr: ucrt_hook_get_timezone_ptr,
+        get_tzname_ptr: ucrt_hook_get_tzname_ptr,
+        write_crt_stream: gfinal_hook_stream_write,
+        clearerr_stream: ucrt_hook_clearerr_stream,
+        is_valid_fd: ucrt_hook_is_valid_fd,
+        resolve_host_path: crt_hook_resolve_host_path,
+        getcwd_w: crt_hook_getcwd_w,
+        crt_malloc: crt_hook_malloc,
+        set_errno: crt_hook_set_errno,
+        set_last_error,
+        take_signal_handler: ucrt_hook_take_signal_handler,
+        exit_on_signal: ucrt_hook_exit_on_signal,
+    };
+
+struct LinuxUcrtCliHooksGuard;
+impl Drop for LinuxUcrtCliHooksGuard {
+    fn drop(&mut self) {
+        al_hle::win64_os_ext::ucrt_cli_ext::set_runtime_hooks(None);
+    }
+}
+
 fn build_default_synthetic_hmods() -> (BTreeMap<String, u64>, BTreeMap<u64, String>) {
     let mut synthetic_hmods = BTreeMap::new();
     let mut hmod_to_canonical = BTreeMap::new();
@@ -17639,6 +17840,8 @@ pub(super) fn run_native_linux64(
     let _srw_hooks_guard = LinuxSdl3RaylibWgpuHooksGuard;
     al_hle::win64_os_ext::alacritty_ext::set_runtime_hooks(Some(&LINUX_ALACRITTY_EXT_HOOKS));
     let _al_hooks_guard = LinuxAlacrittyExtHooksGuard;
+    al_hle::win64_os_ext::ucrt_cli_ext::set_runtime_hooks(Some(&LINUX_UCRT_CLI_HOOKS));
+    let _ucrt_cli_hooks_guard = LinuxUcrtCliHooksGuard;
     let _signal_bridge = GuestSignalBridge::install()?;
 
     let run_env = Arc::clone(&env);
@@ -23677,5 +23880,80 @@ mod tests {
             unsafe { std::mem::transmute(pid_addr as usize) };
         let pid = unsafe { f_get_pid((-1isize) as *mut c_void) };
         assert!(pid > 0, "expected non-zero GetProcessId(-1), got {pid}");
+    }
+
+    #[test]
+    fn ucrt_cli_ext_ripgrep_jq_100_catalog_has_zero_duplicates_and_resolves_all_exports() {
+        let mut seen = BTreeSet::new();
+        for &(dll, sym) in PRE_EMIT_HLE_CATALOG {
+            assert!(
+                seen.insert((dll, sym)),
+                "duplicate PRE_EMIT_HLE_CATALOG entry: {dll}!{sym}"
+            );
+        }
+
+        let required: &[(&str, &str)] = &[
+            ("kernel32.dll", "GetComputerNameExW"),
+            ("ntdll.dll", "NtQueryVolumeInformationFile"),
+            ("shlwapi.dll", "PathIsRelativeA"),
+            ("ucrtbase.dll", "mbrtowc"),
+            ("ucrtbase.dll", "mbsrtowcs"),
+            ("ucrtbase.dll", "wcrtomb"),
+            ("ucrtbase.dll", "__p__environ"),
+            ("ucrtbase.dll", "__p__wenviron"),
+            ("ucrtbase.dll", "_fullpath"),
+            ("ucrtbase.dll", "_lock_file"),
+            ("ucrtbase.dll", "_stat64"),
+            ("ucrtbase.dll", "_unlock_file"),
+            ("ucrtbase.dll", "_j0"),
+            ("ucrtbase.dll", "_j1"),
+            ("ucrtbase.dll", "_jn"),
+            ("ucrtbase.dll", "_y0"),
+            ("ucrtbase.dll", "_y1"),
+            ("ucrtbase.dll", "_yn"),
+            ("ucrtbase.dll", "acosh"),
+            ("ucrtbase.dll", "asinh"),
+            ("ucrtbase.dll", "atanh"),
+            ("ucrtbase.dll", "erf"),
+            ("ucrtbase.dll", "erfc"),
+            ("ucrtbase.dll", "expm1"),
+            ("ucrtbase.dll", "fdim"),
+            ("ucrtbase.dll", "fmax"),
+            ("ucrtbase.dll", "fmin"),
+            ("ucrtbase.dll", "frexp"),
+            ("ucrtbase.dll", "logb"),
+            ("ucrtbase.dll", "modf"),
+            ("ucrtbase.dll", "nearbyint"),
+            ("ucrtbase.dll", "nextafter"),
+            ("ucrtbase.dll", "remainder"),
+            ("ucrtbase.dll", "tgamma"),
+            ("ucrtbase.dll", "__intrinsic_setjmp"),
+            ("ucrtbase.dll", "raise"),
+            ("ucrtbase.dll", "__stdio_common_vfprintf"),
+            ("ucrtbase.dll", "__stdio_common_vsprintf"),
+            ("ucrtbase.dll", "_isatty"),
+            ("ucrtbase.dll", "_setmode"),
+            ("ucrtbase.dll", "clearerr"),
+            ("ucrtbase.dll", "strspn"),
+            ("ucrtbase.dll", "wcsnlen"),
+            ("ucrtbase.dll", "__daylight"),
+            ("ucrtbase.dll", "__timezone"),
+            ("ucrtbase.dll", "__tzname"),
+            ("ucrtbase.dll", "_localtime64_s"),
+            ("ucrtbase.dll", "_mkgmtime64"),
+            ("ucrtbase.dll", "_mktime64"),
+            ("ucrtbase.dll", "rand_s"),
+        ];
+        assert_eq!(required.len(), 50);
+        for &(dll, sym) in required {
+            assert!(
+                seen.contains(&(dll, sym)),
+                "missing ({dll}, {sym}) in PRE_EMIT_HLE_CATALOG"
+            );
+            assert!(
+                hle_target_addr_for_symbol(dll, sym).is_some(),
+                "missing hle_target_addr_for_symbol({dll}, {sym})"
+            );
+        }
     }
 }
