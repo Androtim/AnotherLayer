@@ -97,6 +97,16 @@ pub struct RumbleDevice {
 }
 
 impl RumbleDevice {
+    /// Rebind the same open device without copying ownership of an old effect.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn fresh_owner(&self) -> Self {
+        Self {
+            output: self.output.clone(),
+            capacity: self.capacity,
+            id: None,
+        }
+    }
+
     /// Require a writable gamepad with FF_RUMBLE. Does not upload an effect.
     pub fn open(node: &Path) -> io::Result<Self> {
         Self::bind(open_binding(node, false)?.output?)

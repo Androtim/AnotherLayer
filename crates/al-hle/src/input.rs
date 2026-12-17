@@ -201,10 +201,17 @@ pub fn normalize_trigger(raw: u8, threshold: u8) -> f32 {
 struct ControllerSlotState {
     connected: bool,
     packet_number: u32,
+    // XInputEnable changes visible state without publishing a GameInput report.
+    #[cfg(target_os = "linux")]
+    xinput_offset: u32,
     timestamp_us: u64,
     gamepad: XInputGamepad,
     vibration: XInputVibration,
     capabilities: XInputCapabilities,
+    #[cfg(target_os = "linux")]
+    generation: Option<u64>,
+    #[cfg(target_os = "linux")]
+    virtual_reported: bool,
 }
 
 /// Thread-safe Win64 `XInput` + `GameInput` virtual controller subsystem supporting
@@ -216,11 +223,112 @@ pub struct InputRuntime {
     next_gameinput_handle: AtomicU64,
     created_instances: AtomicU64,
     slots: Mutex<[ControllerSlotState; XINPUT_MAX_SLOTS]>,
+    #[cfg(target_os = "linux")]
+    output: crate::evdev_output::Output,
+    #[cfg(target_os = "linux")]
+    pub(crate) trace_rumble: bool,
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) test_diagnostics: Option<std::sync::mpsc::SyncSender<String>>,
 }
 
 impl Default for InputRuntime {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl InputRuntime {
+    // Lock order: poller -> slots -> output mailbox. The worker never takes the
+    // first two locks. Flush only after releasing both of them.
+    fn detach(&self, index: usize, slot: &mut ControllerSlotState) -> bool {
+        if let Some(generation) = slot.generation.take() {
+            self.output.unbind(index, generation);
+            slot.virtual_reported = false;
+            slot.vibration = XInputVibration::default();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn publish_evdev(
+        &self,
+        index: usize,
+        gamepad: XInputGamepad,
+        owner: &mut Option<u64>,
+        motor: impl FnOnce() -> Option<Box<dyn crate::evdev_output::Motor>>,
+    ) -> u32 {
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot = &mut slots[index];
+        if owner.is_none() || slot.generation != *owner {
+            self.detach(index, slot);
+            *owner = Some(self.output.bind(index, motor()));
+            slot.generation = *owner;
+            slot.vibration = XInputVibration::default();
+        }
+        slot.connected = true;
+        slot.gamepad = gamepad;
+        slot.packet_number = slot.packet_number.wrapping_add(1);
+        slot.timestamp_us = self.monotonic_timestamp_us();
+        slot.packet_number
+    }
+
+    pub(crate) fn evdev_generation(&self, user_index: u32) -> Option<u64> {
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(user_index as usize)
+            .and_then(|s| s.generation)
+    }
+
+    pub(crate) fn rumble_diagnostic(&self, message: std::fmt::Arguments<'_>) {
+        #[cfg(test)]
+        if let Some(tx) = &self.test_diagnostics {
+            let _ = tx.try_send(message.to_string());
+            return;
+        }
+        crate::evdev_output::diagnostic(message);
+    }
+
+    pub(crate) fn flush_output(&self) {
+        self.output.flush();
+    }
+
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/xinput/nf-xinput-xinputenable
+    pub fn xinput_enable(&self, enabled: bool) {
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = self.output.enabled();
+        self.output.enable(enabled);
+        if self.output.enabled() != before {
+            for slot in slots.iter_mut() {
+                if slot.connected && slot.gamepad != XInputGamepad::default() {
+                    slot.xinput_offset = slot.xinput_offset.wrapping_add(1);
+                }
+            }
+        }
+        drop(slots);
+        self.output.flush();
+    }
+
+    #[must_use]
+    pub fn xinput_enabled(&self) -> bool {
+        self.output.enabled()
+    }
+
+    pub fn shutdown_output(&self) {
+        self.output.shutdown();
+    }
+
+    #[must_use]
+    pub fn output_closed(&self) -> bool {
+        self.output.closed()
     }
 }
 
@@ -238,6 +346,12 @@ impl InputRuntime {
             next_gameinput_handle: AtomicU64::new(0x4749_0001),
             created_instances: AtomicU64::new(0),
             slots: Mutex::new(slots),
+            #[cfg(target_os = "linux")]
+            output: Default::default(),
+            #[cfg(target_os = "linux")]
+            trace_rumble: std::env::var_os("AL_RUMBLE_TRACE").is_some_and(|v| v == "1"),
+            #[cfg(all(test, target_os = "linux"))]
+            test_diagnostics: None,
         }
     }
 
@@ -293,7 +407,10 @@ impl InputRuntime {
     /// Connects or disconnects a virtual controller slot (`0..4`).
     /// Returns `true` if `user_index < 4`, `false` otherwise.
     pub fn set_connected(&self, user_index: u32, connected: bool) -> bool {
-        self.set_connected_if_packet(user_index, connected, None)
+        let changed = self.set_connected_if_packet(user_index, connected, None);
+        #[cfg(target_os = "linux")]
+        self.output.flush();
+        changed
     }
 
     /// With an expected packet, leave newer input (e.g. a synthetic override) intact.
@@ -317,10 +434,16 @@ impl InputRuntime {
             return false;
         }
         let ts = self.monotonic_timestamp_us().max(guard[idx].timestamp_us);
+        #[cfg(target_os = "linux")]
+        self.detach(idx, &mut guard[idx]);
         guard[idx].connected = connected;
         guard[idx].packet_number = guard[idx].packet_number.wrapping_add(1);
         guard[idx].timestamp_us = ts;
         if !connected {
+            #[cfg(target_os = "linux")]
+            {
+                guard[idx].virtual_reported = false;
+            }
             guard[idx].gamepad = XInputGamepad::default();
             guard[idx].vibration = XInputVibration::default();
         }
@@ -358,10 +481,18 @@ impl InputRuntime {
             return Err(ERROR_DEVICE_NOT_CONNECTED);
         }
         let ts = self.monotonic_timestamp_us().max(guard[idx].timestamp_us);
+        #[cfg(target_os = "linux")]
+        let detached = self.detach(idx, &mut guard[idx]);
         guard[idx].gamepad = gamepad;
         guard[idx].packet_number = guard[idx].packet_number.wrapping_add(1);
         guard[idx].timestamp_us = ts;
-        Ok(guard[idx].packet_number)
+        let packet = guard[idx].packet_number;
+        drop(guard);
+        #[cfg(target_os = "linux")]
+        if detached {
+            self.output.flush();
+        }
+        Ok(packet)
     }
 
     /// Reads the last applied vibration setting for slot `user_index`.
@@ -398,7 +529,17 @@ impl InputRuntime {
                     let s = guard[i];
                     if s.connected {
                         Some(XInputState {
+                            #[cfg(target_os = "linux")]
+                            packet_number: s.packet_number.wrapping_add(s.xinput_offset),
+                            #[cfg(not(target_os = "linux"))]
                             packet_number: s.packet_number,
+                            #[cfg(target_os = "linux")]
+                            gamepad: if self.output.enabled() {
+                                s.gamepad
+                            } else {
+                                XInputGamepad::default()
+                            },
+                            #[cfg(not(target_os = "linux"))]
                             gamepad: s.gamepad,
                         })
                     } else {
@@ -463,7 +604,24 @@ impl InputRuntime {
         right_motor: u32,
         recorder: &FlightRecorder,
     ) -> Result<XInputVibration, u32> {
+        #[cfg(target_os = "linux")]
+        let generation = self.evdev_generation(user_index);
+        #[cfg(not(target_os = "linux"))]
+        let generation = None;
+        self.set_for_generation(user_index, generation, left_motor, right_motor, recorder)
+    }
+
+    pub(crate) fn set_for_generation(
+        &self,
+        user_index: u32,
+        _expected: Option<u64>,
+        left_motor: u32,
+        right_motor: u32,
+        recorder: &FlightRecorder,
+    ) -> Result<XInputVibration, u32> {
         let clamped = XInputVibration::from_u32_clamped(left_motor, right_motor);
+        #[cfg(target_os = "linux")]
+        let mut report_virtual = false;
         let result = {
             let mut guard = self
                 .slots
@@ -474,7 +632,21 @@ impl InputRuntime {
                 .filter(|&i| i < XINPUT_MAX_SLOTS)
                 .and_then(|i| {
                     if guard[i].connected {
+                        #[cfg(target_os = "linux")]
+                        if guard[i].generation != _expected || self.output.closed() {
+                            return None;
+                        }
                         guard[i].vibration = clamped;
+                        #[cfg(target_os = "linux")]
+                        if let Some(generation) = guard[i].generation {
+                            self.output.request(i, generation, clamped);
+                        } else if self.trace_rumble
+                            && clamped != XInputVibration::default()
+                            && !guard[i].virtual_reported
+                        {
+                            guard[i].virtual_reported = true;
+                            report_virtual = true;
+                        }
                         Some(clamped)
                     } else {
                         None
@@ -483,6 +655,15 @@ impl InputRuntime {
                 .ok_or(ERROR_DEVICE_NOT_CONNECTED)
         };
 
+        #[cfg(target_os = "linux")]
+        {
+            self.output.flush();
+            if report_virtual {
+                self.rumble_diagnostic(format_args!(
+                    "evdev slot={user_index}: virtual slot, no physical output"
+                ));
+            }
+        }
         recorder.record_hle_call(XINPUT_DLL, "XInputSetState", HleCallDisposition::Handled);
         let mut fields = BTreeMap::new();
         fields.insert(
@@ -549,6 +730,15 @@ impl InputRuntime {
                 .filter(|&i| i < XINPUT_MAX_SLOTS)
                 .and_then(|i| {
                     if guard[i].connected {
+                        #[cfg(target_os = "linux")]
+                        if let Some(generation) = guard[i].generation {
+                            if !self.output.available(i, generation) {
+                                return Some(XInputCapabilities {
+                                    vibration: XInputVibration::default(),
+                                    ..guard[i].capabilities
+                                });
+                            }
+                        }
                         Some(guard[i].capabilities)
                     } else {
                         None
