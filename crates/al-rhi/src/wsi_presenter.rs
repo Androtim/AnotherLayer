@@ -564,6 +564,11 @@ trait NativeOsWindow {
     fn take_key_events(&mut self) -> Vec<(u16, u16, bool)> {
         Vec::new()
     }
+    /// Pending mouse input as `(window message, wParam, x, y)` in client coordinates.
+    #[cfg(target_os = "linux")]
+    fn take_mouse_events(&mut self) -> Vec<(u32, u32, i32, i32)> {
+        Vec::new()
+    }
     fn request_resize(&mut self, width: u32, height: u32);
     fn create_vk_surface(&self, vk_dev: &VulkanDevice) -> Result<VkSurfaceKHR, AlError>;
 }
@@ -1345,6 +1350,7 @@ mod os_window {
         allow_live_window: bool,
         events: VecDeque<VirtualWindowEvent>,
         key_down: [bool; 256],
+        cursor: (i32, i32),
     }
 
     static LINUX_VIRTUAL_HWNDS: OnceLock<Mutex<BTreeMap<u64, LinuxVirtualHwndEntry>>> =
@@ -1373,6 +1379,7 @@ mod os_window {
                 allow_live_window,
                 events: VecDeque::new(),
                 key_down: [false; 256],
+                cursor: (0, 0),
             },
         );
     }
@@ -1434,6 +1441,37 @@ mod os_window {
             map.get(&h).is_some_and(|e| e.key_down[idx])
         } else {
             map.values().any(|e| e.key_down[idx])
+        }
+    }
+
+    pub(super) fn virtual_hwnd_cursor_pos() -> (i32, i32) {
+        virtual_hwnds()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .find(|e| e.allow_live_window)
+            .map_or((0, 0), |e| e.cursor)
+    }
+
+    fn push_virtual_hwnd_mouse(hwnd: u64, events: &[(u32, u32, i32, i32)]) {
+        let mut map = virtual_hwnds()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = map.get_mut(&hwnd) else {
+            return;
+        };
+        for &(message, wparam, x, y) in events {
+            entry.cursor = (x, y);
+            // VK_LBUTTON, VK_RBUTTON, VK_MBUTTON for `GetAsyncKeyState`.
+            entry.key_down[1] = wparam & super::MK_LBUTTON != 0;
+            entry.key_down[2] = wparam & super::MK_RBUTTON != 0;
+            entry.key_down[4] = wparam & super::MK_MBUTTON != 0;
+            entry.events.push_back(VirtualWindowEvent::Mouse {
+                message,
+                wparam,
+                x,
+                y,
+            });
         }
     }
 
@@ -1828,6 +1866,7 @@ mod os_window {
     // ---- Wayland (`libwayland-client.so.0` + `xdg-shell` + `VK_KHR_wayland_surface`) ----
 
     const WL_MARSHAL_FLAG_DESTROY: u32 = 1;
+    const WL_SEAT_CAPABILITY_POINTER: u32 = 1;
     const WL_SEAT_CAPABILITY_KEYBOARD: u32 = 2;
 
     #[repr(C)]
@@ -1870,6 +1909,20 @@ mod os_window {
     struct WlSeatListener {
         capabilities: unsafe extern "C" fn(*mut c_void, *mut c_void, u32),
         name: unsafe extern "C" fn(*mut c_void, *mut c_void, *const u8),
+    }
+
+    // Spec: https://wayland.app/protocols/wayland#wl_pointer (events up to version 5)
+    #[repr(C)]
+    struct WlPointerListener {
+        enter: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *mut c_void, i32, i32),
+        leave: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *mut c_void),
+        motion: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, i32, i32),
+        button: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, u32, u32, u32),
+        axis: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, u32, i32),
+        frame: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        axis_source: unsafe extern "C" fn(*mut c_void, *mut c_void, u32),
+        axis_stop: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, u32),
+        axis_discrete: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, i32),
     }
 
     #[repr(C)]
@@ -1938,6 +1991,7 @@ mod os_window {
         wl_surface_interface: *const WlInterface,
         wl_seat_interface: *const WlInterface,
         wl_keyboard_interface: *const WlInterface,
+        wl_pointer_interface: *const WlInterface,
     }
 
     impl WaylandFns {
@@ -1970,6 +2024,7 @@ mod os_window {
                         wl_surface_interface: iface_ptr(c"wl_surface_interface")?,
                         wl_seat_interface: iface_ptr(c"wl_seat_interface")?,
                         wl_keyboard_interface: iface_ptr(c"wl_keyboard_interface")?,
+                        wl_pointer_interface: iface_ptr(c"wl_pointer_interface")?,
                     })
                 })();
                 if loaded.is_none() {
@@ -2160,6 +2215,8 @@ mod os_window {
         seat: *mut c_void,
         seat_ver: u32,
         keyboard: *mut c_void,
+        pointer: *mut c_void,
+        mouse: super::MouseState,
         width: u32,
         height: u32,
         resized: bool,
@@ -2176,6 +2233,17 @@ mod os_window {
     static WL_SEAT_LISTENER: WlSeatListener = WlSeatListener {
         capabilities: wl_on_seat_caps,
         name: wl_on_seat_name,
+    };
+    static WL_POINTER_LISTENER: WlPointerListener = WlPointerListener {
+        enter: wl_on_ptr_enter,
+        leave: wl_on_ptr_leave,
+        motion: wl_on_ptr_motion,
+        button: wl_on_ptr_button,
+        axis: wl_on_ptr_axis,
+        frame: wl_on_ptr_frame,
+        axis_source: wl_on_ptr_axis_source,
+        axis_stop: wl_on_ptr_axis_stop,
+        axis_discrete: wl_on_ptr_axis_discrete,
     };
     static WL_KEYBOARD_LISTENER: WlKeyboardListener = WlKeyboardListener {
         keymap: wl_on_keymap,
@@ -2295,6 +2363,26 @@ mod os_window {
             return;
         }
         let st = &mut *(data.cast::<WaylandState>());
+        if (caps & WL_SEAT_CAPABILITY_POINTER) != 0 && st.pointer.is_null() {
+            // wl_seat.get_pointer is opcode 0.
+            let mut args = [WlArgument { n: 0 }];
+            let pointer = (st.fns.proxy_marshal_array_flags)(
+                seat,
+                0,
+                st.fns.wl_pointer_interface,
+                st.seat_ver.max(1),
+                0,
+                args.as_mut_ptr(),
+            );
+            if !pointer.is_null() {
+                let _ = (st.fns.proxy_add_listener)(
+                    pointer,
+                    (&raw const WL_POINTER_LISTENER).cast(),
+                    data,
+                );
+                st.pointer = pointer;
+            }
+        }
         if (caps & WL_SEAT_CAPABILITY_KEYBOARD) != 0 && st.keyboard.is_null() {
             let mut args = [WlArgument { n: 0 }];
             let kb = (st.fns.proxy_marshal_array_flags)(
@@ -2314,6 +2402,79 @@ mod os_window {
     }
 
     unsafe extern "C" fn wl_on_seat_name(_: *mut c_void, _: *mut c_void, _: *const u8) {}
+
+    unsafe fn mouse_state<'a>(data: *mut c_void) -> Option<&'a mut super::MouseState> {
+        data.cast::<WaylandState>().as_mut().map(|st| &mut st.mouse)
+    }
+
+    unsafe extern "C" fn wl_on_ptr_enter(
+        data: *mut c_void,
+        _: *mut c_void,
+        _: u32,
+        _: *mut c_void,
+        x: i32,
+        y: i32,
+    ) {
+        if let Some(m) = mouse_state(data) {
+            m.motion(x, y);
+        }
+    }
+
+    unsafe extern "C" fn wl_on_ptr_leave(_: *mut c_void, _: *mut c_void, _: u32, _: *mut c_void) {}
+
+    unsafe extern "C" fn wl_on_ptr_motion(
+        data: *mut c_void,
+        _: *mut c_void,
+        _: u32,
+        x: i32,
+        y: i32,
+    ) {
+        if let Some(m) = mouse_state(data) {
+            m.motion(x, y);
+        }
+    }
+
+    unsafe extern "C" fn wl_on_ptr_button(
+        data: *mut c_void,
+        _: *mut c_void,
+        _: u32,
+        _: u32,
+        button: u32,
+        state: u32,
+    ) {
+        if let Some(m) = mouse_state(data) {
+            m.button(button, state != 0);
+        }
+    }
+
+    unsafe extern "C" fn wl_on_ptr_axis(
+        data: *mut c_void,
+        _: *mut c_void,
+        _: u32,
+        axis: u32,
+        value: i32,
+    ) {
+        if let Some(m) = mouse_state(data) {
+            m.axis(axis, value);
+        }
+    }
+
+    unsafe extern "C" fn wl_on_ptr_frame(_: *mut c_void, _: *mut c_void) {}
+
+    unsafe extern "C" fn wl_on_ptr_axis_source(_: *mut c_void, _: *mut c_void, _: u32) {}
+
+    unsafe extern "C" fn wl_on_ptr_axis_stop(_: *mut c_void, _: *mut c_void, _: u32, _: u32) {}
+
+    unsafe extern "C" fn wl_on_ptr_axis_discrete(
+        data: *mut c_void,
+        _: *mut c_void,
+        axis: u32,
+        discrete: i32,
+    ) {
+        if let Some(m) = mouse_state(data) {
+            m.axis_discrete(axis, discrete);
+        }
+    }
 
     unsafe extern "C" fn wl_on_keymap(_: *mut c_void, _: *mut c_void, _: u32, fd: i32, _: u32) {
         if fd >= 0 {
@@ -2478,6 +2639,8 @@ mod os_window {
                 seat: ptr::null_mut(),
                 seat_ver: 1,
                 keyboard: ptr::null_mut(),
+                pointer: ptr::null_mut(),
+                mouse: super::MouseState::default(),
                 width: width.max(64),
                 height: height.max(64),
                 resized: false,
@@ -2653,6 +2816,10 @@ mod os_window {
                 destroy(&mut self.xdg_toplevel, 0, self.state.xdg_wm_base_ver);
                 destroy(&mut self.xdg_surface, 0, self.state.xdg_wm_base_ver);
                 destroy(&mut self.surface, 0, 4);
+                if !self.state.pointer.is_null() && self.state.seat_ver >= 3 {
+                    // wl_pointer.release is opcode 1; opcode 0 is set_cursor.
+                    destroy(&mut self.state.pointer, 1, self.state.seat_ver);
+                }
                 if !self.state.keyboard.is_null() && self.state.seat_ver >= 3 {
                     destroy(&mut self.state.keyboard, 0, self.state.seat_ver);
                 }
@@ -2716,6 +2883,10 @@ mod os_window {
             std::mem::take(&mut self.state.pending_keys)
         }
 
+        fn take_mouse_events(&mut self) -> Vec<(u32, u32, i32, i32)> {
+            std::mem::take(&mut self.state.mouse.pending)
+        }
+
         fn request_resize(&mut self, width: u32, height: u32) {
             self.state.width = width.max(64);
             self.state.height = height.max(64);
@@ -2772,6 +2943,10 @@ mod os_window {
         fn poll_events(&mut self) -> WindowEventSnapshot {
             let ev = self.inner.poll_events();
             let keys = self.inner.take_key_events();
+            let mouse = self.inner.take_mouse_events();
+            if !mouse.is_empty() {
+                push_virtual_hwnd_mouse(self.hwnd, &mouse);
+            }
             if !keys.is_empty() || ev.resized_to.is_some() || ev.should_close {
                 push_virtual_hwnd_events(self.hwnd, &keys, ev.resized_to, ev.should_close);
             }
@@ -5112,6 +5287,83 @@ pub enum VirtualWindowEvent {
         scan_code: u16,
         down: bool,
     },
+    /// A ready-made mouse window message with client coordinates.
+    Mouse {
+        message: u32,
+        wparam: u32,
+        x: i32,
+        y: i32,
+    },
+}
+
+// Spec: https://learn.microsoft.com/en-us/windows/win32/inputdev/about-mouse-input
+#[cfg(any(target_os = "linux", test))]
+const MK_LBUTTON: u32 = 0x1;
+#[cfg(any(target_os = "linux", test))]
+const MK_RBUTTON: u32 = 0x2;
+#[cfg(any(target_os = "linux", test))]
+const MK_MBUTTON: u32 = 0x10;
+
+/// Turns Wayland pointer events into Win32 mouse messages `(message, wParam, x, y)`.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Default)]
+struct MouseState {
+    x: i32,
+    y: i32,
+    buttons: u32,
+    wheel_was_discrete: bool,
+    pending: Vec<(u32, u32, i32, i32)>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl MouseState {
+    fn push(&mut self, message: u32, wparam: u32) {
+        self.pending.push((message, wparam, self.x, self.y));
+    }
+
+    /// `x` / `y` are `wl_fixed_t` (24.8) surface coordinates.
+    fn motion(&mut self, x: i32, y: i32) {
+        self.x = x >> 8;
+        self.y = y >> 8;
+        self.push(0x0200, self.buttons); // WM_MOUSEMOVE
+    }
+
+    /// `button` is an evdev code (`BTN_LEFT` = 0x110).
+    fn button(&mut self, button: u32, down: bool) {
+        let (mask, down_msg) = match button {
+            0x110 => (MK_LBUTTON, 0x0201),
+            0x111 => (MK_RBUTTON, 0x0204),
+            0x112 => (MK_MBUTTON, 0x0207),
+            _ => return,
+        };
+        if down {
+            self.buttons |= mask;
+        } else {
+            self.buttons &= !mask;
+        }
+        self.push(down_msg + u32::from(!down), self.buttons);
+    }
+
+    fn wheel(&mut self, delta: i32) {
+        // WM_MOUSEWHEEL: signed delta in the high word, positive away from the user.
+        let delta = delta.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as u16;
+        self.push(0x020A, (u32::from(delta) << 16) | self.buttons);
+    }
+
+    fn axis_discrete(&mut self, axis: u32, discrete: i32) {
+        if axis == 0 {
+            self.wheel_was_discrete = true;
+            self.wheel(discrete.saturating_mul(-120));
+        }
+    }
+
+    /// Continuous scrolling (10 units per notch); skipped when a discrete event covered it.
+    fn axis(&mut self, axis: u32, value: i32) {
+        if axis != 0 || std::mem::take(&mut self.wheel_was_discrete) {
+            return;
+        }
+        self.wheel(value.saturating_mul(-12) >> 8);
+    }
 }
 
 /// Registers a guest virtual `HWND` on Linux so `CreateSwapChainForHwnd` can back it with a live
@@ -5159,6 +5411,19 @@ pub fn post_close_to_linux_virtual_hwnd(hwnd: u64) {
     os_window::post_close_to_virtual_hwnd(hwnd);
     #[cfg(not(target_os = "linux"))]
     let _ = hwnd;
+}
+
+/// Last pointer position over the live Linux virtual window, in client coordinates.
+#[must_use]
+pub fn linux_virtual_hwnd_cursor_pos() -> (i32, i32) {
+    #[cfg(target_os = "linux")]
+    {
+        os_window::virtual_hwnd_cursor_pos()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        (0, 0)
+    }
 }
 
 /// Drains pending OS surface events (close, resize, key transitions) for a Linux virtual `HWND`.
@@ -7129,6 +7394,28 @@ impl Drop for LiveVkSwapchain {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pointer_events_become_win32_mouse_messages() {
+        let mut m = super::MouseState::default();
+        m.motion(100 << 8, (50 << 8) + 128);
+        m.button(0x111, true);
+        m.button(0x111, false);
+        m.axis_discrete(0, -1);
+        m.axis(0, -10 << 8);
+        m.axis(0, 10 << 8);
+        m.button(0x999, true);
+        assert_eq!(
+            m.pending,
+            vec![
+                (0x0200, 0, 100, 50),
+                (0x0204, 2, 100, 50),
+                (0x0205, 0, 100, 50),
+                (0x020A, 120 << 16, 100, 50),
+                (0x020A, 0xFF88 << 16, 100, 50),
+            ]
+        );
+    }
+
     use super::*;
 
     fn validate_spirv(words: &[u32]) {

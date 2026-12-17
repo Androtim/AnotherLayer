@@ -50,9 +50,10 @@ use al_loader::{
     rewrite_amd_isa_in_mapped_image, scan_pdata_amd_isa, ImportSymbol, Pe64Image, TlsSlotManager,
 };
 use al_rhi::{
-    drain_linux_virtual_hwnd_events, linux_virtual_hwnd_key_down, register_linux_virtual_hwnd,
-    resolve_cache_root, unregister_linux_virtual_hwnd, update_linux_virtual_hwnd_extent,
-    update_linux_virtual_hwnd_title, GraphicsDevice, VirtualWindowEvent, VulkanDevice,
+    drain_linux_virtual_hwnd_events, linux_virtual_hwnd_cursor_pos, linux_virtual_hwnd_key_down,
+    register_linux_virtual_hwnd, resolve_cache_root, unregister_linux_virtual_hwnd,
+    update_linux_virtual_hwnd_extent, update_linux_virtual_hwnd_title, GraphicsDevice,
+    VirtualWindowEvent, VulkanDevice,
 };
 use al_shader::LocalShaderCache;
 use std::alloc::{alloc, alloc_zeroed, dealloc, Layout};
@@ -6263,6 +6264,17 @@ fn pump_virtual_hwnd_events(env: &LinuxExecEnv) {
                         .windows
                         .resize_window(hwnd, width, height, &env.recorder);
                 }
+                VirtualWindowEvent::Mouse {
+                    message,
+                    wparam,
+                    x,
+                    y,
+                } => {
+                    let lparam = u64::from(x as u16) | (u64::from(y as u16) << 16);
+                    let _ = env
+                        .windows
+                        .post_message(hwnd, message, u64::from(wparam), lparam);
+                }
                 VirtualWindowEvent::Key {
                     vkey,
                     scan_code,
@@ -7048,7 +7060,9 @@ unsafe extern "win64" fn hle_get_key_state(vkey: i32) -> i16 {
 
 unsafe extern "win64" fn hle_get_cursor_pos(pt: *mut [i32; 2]) -> i32 {
     if !pt.is_null() {
-        *pt = [0, 0];
+        // Screen and client coordinates coincide here (`ScreenToClient` is a no-op).
+        let (x, y) = linux_virtual_hwnd_cursor_pos();
+        *pt = [x, y];
     }
     1
 }
