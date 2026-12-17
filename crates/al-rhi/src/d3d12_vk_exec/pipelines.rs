@@ -8,7 +8,7 @@ use super::ffi::{
     VkDescriptorSetLayout, VK_CULL_MODE_BACK_BIT, VK_CULL_MODE_FRONT_BIT, VK_CULL_MODE_NONE,
     VK_FRONT_FACE_CLOCKWISE, VK_FRONT_FACE_COUNTER_CLOCKWISE, VK_POLYGON_MODE_FILL,
     VK_POLYGON_MODE_LINE, VK_SHADER_STAGE_ALL_GRAPHICS, VK_SHADER_STAGE_COMPUTE_BIT,
-    VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+    VK_SHADER_STAGE_GEOMETRY_BIT, VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
 };
 use super::types::{D3d12ExecComputePsoSpec, D3d12ExecGraphicsPsoSpec, D3d12ExecInputElement};
 use super::D3d12VkExecutor;
@@ -60,6 +60,7 @@ pub(super) struct CachedGraphicsPsoData {
     pub spec: D3d12ExecGraphicsPsoSpec,
     pub layout: CompiledPsoSetLayout,
     pub vs_mod: VkShaderModule,
+    pub gs_mod: Option<VkShaderModule>,
     pub ps_mod: Option<VkShaderModule>,
 }
 
@@ -263,6 +264,10 @@ impl D3d12VkExecutor {
         let layout =
             self.build_layout_for_bindings(&spec.bindings, VK_SHADER_STAGE_ALL_GRAPHICS)?;
         let vs_mod = self.create_shader_module(&spec.vs_spirv)?;
+        let gs_mod = match &spec.gs_spirv {
+            Some(words) => Some(self.create_shader_module(words)?),
+            None => None,
+        };
         let ps_mod = match &spec.ps_spirv {
             Some(words) => Some(self.create_shader_module(words)?),
             None => None,
@@ -273,6 +278,7 @@ impl D3d12VkExecutor {
                 spec: spec.clone(),
                 layout,
                 vs_mod,
+                gs_mod,
                 ps_mod,
             },
         );
@@ -320,6 +326,17 @@ impl D3d12VkExecutor {
             p_name: entry.as_ptr(),
             p_specialization_info: ptr::null(),
         }];
+        if let Some(gs) = pso_data.gs_mod {
+            stages.push(VkPipelineShaderStageCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL,
+                p_next: ptr::null(),
+                flags: 0,
+                stage: VK_SHADER_STAGE_GEOMETRY_BIT,
+                module: gs,
+                p_name: entry.as_ptr(),
+                p_specialization_info: ptr::null(),
+            });
+        }
         if let Some(ps) = pso_data.ps_mod {
             stages.push(VkPipelineShaderStageCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL,
@@ -427,11 +444,7 @@ impl D3d12VkExecutor {
         let mut blend_atts = Vec::with_capacity(rt_formats.len());
         for i in 0..rt_formats.len() {
             let slot = i.min(7);
-            let wm = if spec.write_mask[slot] == 0 && !spec.blend_enable[slot] {
-                0xF
-            } else {
-                u32::from(spec.write_mask[slot] & 0xF)
-            };
+            let wm = u32::from(spec.write_mask[slot] & 0xF);
             blend_atts.push(VkPipelineColorBlendAttachmentState {
                 blend_enable: u32::from(spec.blend_enable[slot]),
                 src_color_blend_factor: d3d12_blend_to_vk(spec.src_blend[slot]),

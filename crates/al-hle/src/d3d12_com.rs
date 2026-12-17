@@ -824,6 +824,44 @@ pub struct D3d12HeapDesc {
 const _: () = assert!(size_of::<D3d12HeapDesc>() == 48);
 
 #[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3d12TextureBarrier {
+    pub sync_before: u32,
+    pub sync_after: u32,
+    pub access_before: u32,
+    pub access_after: u32,
+    pub layout_before: u32,
+    pub layout_after: u32,
+    pub p_resource: *mut GuestComObject,
+    pub subresources: [u32; 6],
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3d12BufferBarrier {
+    pub sync_before: u32,
+    pub sync_after: u32,
+    pub access_before: u32,
+    pub access_after: u32,
+    pub p_resource: *mut GuestComObject,
+    pub offset: u64,
+    pub size: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3d12BarrierGroup {
+    pub kind: u32,
+    pub num_barriers: u32,
+    pub p_barriers: *const c_void,
+}
+
+const _: () = assert!(size_of::<D3d12TextureBarrier>() == 64);
+const _: () = assert!(size_of::<D3d12BufferBarrier>() == 40);
+const _: () = assert!(size_of::<D3d12BarrierGroup>() == 16);
+
+#[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct D3d12SubresourceFootprint {
     pub format: u32,
@@ -969,6 +1007,7 @@ impl Drop for GuestComObject {
         let mut dropped_vk_fence_id: Option<u64> = None;
         let mut dropped_vk_query_heap_id: Option<u64> = None;
         let mut dropped_vk_sc_id: Option<u64> = None;
+        let mut dropped_waitable_ev: Option<u64> = None;
         {
             let mut st = self
                 .bridge
@@ -1011,6 +1050,7 @@ impl Drop for GuestComObject {
                 ComObjectKind::DxgiSwapChain3 => {
                     if let Some(sc) = st.swapchains.remove(&self.id) {
                         dropped_vk_sc_id = Some(self.id);
+                        dropped_waitable_ev = sc.waitable_event;
                         for bb_id in sc.backbuffer_resource_ids {
                             if st.resources.remove(&bb_id).is_some() {
                                 dropped_vk_res_ids.push(bb_id);
@@ -1050,6 +1090,20 @@ impl Drop for GuestComObject {
                 }
             }
         }
+        #[cfg(windows)]
+        if let Some(ev) = dropped_waitable_ev {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn CloseHandle(h_object: *mut c_void) -> i32;
+            }
+            if ev != 0 {
+                unsafe {
+                    let _ = CloseHandle(ev as usize as *mut c_void);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = dropped_waitable_ev;
         self.bridge.live_com_objects.fetch_sub(1, Ordering::Relaxed);
         self.bridge
             .total_com_released
@@ -1266,6 +1320,11 @@ enum RecordedD3d12Op {
         y: u32,
         z: u32,
     },
+    BeginQuery {
+        query_heap_id: u64,
+        query_type: u32,
+        index: u32,
+    },
     EndQuery {
         query_heap_id: u64,
         query_type: u32,
@@ -1278,6 +1337,11 @@ enum RecordedD3d12Op {
         num_queries: u32,
         dst_res_id: u64,
         aligned_dst_offset: u64,
+    },
+    SetPredication {
+        buffer_res_id: u64,
+        offset: u64,
+        op: u32,
     },
 }
 
@@ -1293,6 +1357,7 @@ struct SwapChainEntry {
     is_managed_os_window: bool,
     minimized: bool,
     present_count: u64,
+    waitable_event: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -1336,6 +1401,7 @@ struct PipelineStateEntry {
     is_compute: bool,
     root_signature_id: u64,
     vs_spirv: Option<Vec<u32>>,
+    gs_spirv: Option<Vec<u32>>,
     ps_spirv: Option<Vec<u32>>,
     cs_spirv: Option<Vec<u32>>,
     bindings: Vec<D3d12ExecShaderBindingSpec>,
@@ -2203,8 +2269,10 @@ impl D3D12ComBridge {
                     | RecordedD3d12Op::SetGraphicsRootDescriptorView { .. }
                     | RecordedD3d12Op::SetComputeRootDescriptorView { .. }
                     | RecordedD3d12Op::ClearDepthStencil { .. }
+                    | RecordedD3d12Op::BeginQuery { .. }
                     | RecordedD3d12Op::EndQuery { .. }
                     | RecordedD3d12Op::ResolveQueryData { .. }
+                    | RecordedD3d12Op::SetPredication { .. }
                     | RecordedD3d12Op::ExecuteIndirect { .. }
                     | RecordedD3d12Op::CopyBufferRegion { .. }
                     | RecordedD3d12Op::CopyTextureRegion { .. }
@@ -3535,6 +3603,17 @@ impl D3D12ComBridge {
                                 });
                             }
                         }
+                        RecordedD3d12Op::BeginQuery {
+                            query_heap_id,
+                            query_type,
+                            index,
+                        } => {
+                            exec_commands.push(D3d12ExecCommand::BeginQuery {
+                                query_heap_id: *query_heap_id,
+                                query_type: *query_type,
+                                index: *index,
+                            });
+                        }
                         RecordedD3d12Op::EndQuery {
                             query_heap_id,
                             query_type,
@@ -3563,6 +3642,20 @@ impl D3D12ComBridge {
                                 num_queries: *num_queries,
                                 dst_res_id: *dst_res_id,
                                 aligned_dst_offset: *aligned_dst_offset,
+                            });
+                        }
+                        RecordedD3d12Op::SetPredication {
+                            buffer_res_id,
+                            offset,
+                            op,
+                        } => {
+                            if *buffer_res_id != 0 {
+                                referenced_ids.push(*buffer_res_id);
+                            }
+                            exec_commands.push(D3d12ExecCommand::SetPredication {
+                                buffer_res_id: *buffer_res_id,
+                                offset: *offset,
+                                op: *op,
                             });
                         }
                         _ => {}
@@ -3699,6 +3792,9 @@ impl D3D12ComBridge {
             .map(|(rid, v)| (*rid, v.as_slice()))
             .collect();
 
+        if !upload_slices.is_empty() {
+            wait_exec_queue_lockfree(self, queue_kind);
+        }
         let batch_res = {
             let mut vk_guard = self
                 .vk_exec
@@ -3857,6 +3953,7 @@ fn record_pso_spec(
             gfx_out.push(D3d12ExecGraphicsPsoSpec {
                 id: pid,
                 vs_spirv: vs_spirv.clone(),
+                gs_spirv: p.gs_spirv.clone(),
                 ps_spirv: p.ps_spirv.clone(),
                 bindings: p.bindings.clone(),
                 vs_inputs: p.vs_inputs.clone(),
@@ -4053,13 +4150,15 @@ fn build_bound_slots_for_pso(
             }
 
             if resolved.is_none() {
-                let has_shifted_ps = pso
+                let has_shifted_stages = pso
                     .bindings
                     .iter()
                     .any(|b| b.spirv_binding >= al_rhi::d3d12_vk_exec::PS_SPIRV_BINDING_OFFSET);
                 let matches_vis = |vis: u32| -> bool {
-                    if pso.is_compute || !has_shifted_ps {
-                        vis == 0 || vis == 1 || vis == 5
+                    if pso.is_compute || !has_shifted_stages {
+                        vis == 0 || vis == 1 || vis == 4 || vis == 5
+                    } else if sb.spirv_binding >= al_rhi::d3d12_vk_exec::GS_SPIRV_BINDING_OFFSET {
+                        vis == 0 || vis == 4
                     } else if sb.spirv_binding >= al_rhi::d3d12_vk_exec::PS_SPIRV_BINDING_OFFSET {
                         vis == 0 || vis == 5
                     } else {
@@ -6124,6 +6223,7 @@ unsafe fn create_swapchain_common(
             is_managed_os_window,
             minimized: false,
             present_count: 0,
+            waitable_event: None,
         },
     );
     drop(st);
@@ -6476,6 +6576,9 @@ unsafe fn dxgi_swapchain_present_impl(
         .is_some_and(|min_p| global_present_idx == 1 || global_present_idx >= min_p);
     let want_capture = want_next || want_from;
 
+    // Wait for prior Direct queue submissions outside `vk_exec.lock()` so a concurrent
+    // async-compute thread calling `CommandQueue::Signal` cannot deadlock on `vk_exec.lock()`.
+    wait_exec_queue_lockfree(&obj.bridge, D3d12ExecQueueKind::Direct);
     let live_res = {
         let mut vk_guard = obj
             .bridge
@@ -6934,6 +7037,77 @@ unsafe fn dxgi_swapchain_get_hwnd_impl(this: *mut GuestComObject, p_hwnd: *mut u
     S_OK
 }
 
+unsafe fn dxgi_swapchain_get_frame_latency_waitable_object_impl(
+    this: *mut GuestComObject,
+) -> *mut c_void {
+    let Some(obj) = valid_obj(this) else {
+        return ptr::null_mut();
+    };
+    {
+        let st = obj
+            .bridge
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(Some(ev)) = st.swapchains.get(&obj.id).map(|s| s.waitable_event) {
+            return ev as usize as *mut c_void;
+        }
+    }
+    #[cfg(windows)]
+    let new_ev: u64 = {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateEventW(
+                lp_event_attributes: *const c_void,
+                b_manual_reset: i32,
+                b_initial_state: i32,
+                lp_name: *const u16,
+            ) -> *mut c_void;
+        }
+        unsafe { CreateEventW(ptr::null(), 1, 1, ptr::null()) as usize as u64 }
+    };
+    #[cfg(not(windows))]
+    let new_ev: u64 = {
+        let thr_opt = obj
+            .bridge
+            .threading
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(thr) = thr_opt {
+            thr.create_event(true, true, &obj.bridge.recorder)
+        } else {
+            0x0000_7D12_F1A7_0001u64 ^ obj.id
+        }
+    };
+    let mut st = obj
+        .bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let stored = if let Some(sc) = st.swapchains.get_mut(&obj.id) {
+        if let Some(existing) = sc.waitable_event {
+            existing
+        } else {
+            sc.waitable_event = Some(new_ev);
+            new_ev
+        }
+    } else {
+        new_ev
+    };
+    #[cfg(windows)]
+    if stored != new_ev && new_ev != 0 {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CloseHandle(h_object: *mut c_void) -> i32;
+        }
+        unsafe {
+            let _ = CloseHandle(new_ev as usize as *mut c_void);
+        }
+    }
+    stored as usize as *mut c_void
+}
+
 fn post_wm_close_to_hwnd(hwnd_u64: u64) {
     #[cfg(windows)]
     {
@@ -6965,6 +7139,7 @@ com_fn!(dxgi_sc_get_hwnd(this: *mut GuestComObject, p: *mut u64) -> i32 => dxgi_
 com_fn!(dxgi_sc_resize_buffers(this: *mut GuestComObject, cnt: u32, w: u32, h: u32, fmt: u32, fl: u32) -> i32 => dxgi_swapchain_resize_buffers_impl);
 com_fn!(dxgi_sc_get_bb_index(this: *mut GuestComObject) -> u32 => dxgi_swapchain_get_current_backbuffer_index_impl);
 com_fn!(dxgi_sc_get_last_present(this: *mut GuestComObject, p: *mut u32) -> i32 => dxgi_swapchain_get_last_present_count_impl);
+com_fn!(dxgi_sc_get_waitable_object(this: *mut GuestComObject) -> *mut c_void => dxgi_swapchain_get_frame_latency_waitable_object_impl);
 
 // ---- ID3D12Device ----
 
@@ -7083,10 +7258,10 @@ fn dxgi_format_element_bytes(fmt: u32) -> u32 {
 fn collect_dedup_exec_bindings(lists: [&[DxbcSpirvBinding]; 3]) -> Vec<D3d12ExecShaderBindingSpec> {
     let mut out = Vec::<D3d12ExecShaderBindingSpec>::new();
     for (stage_idx, list) in lists.iter().enumerate() {
-        let delta = if stage_idx == 1 {
-            al_rhi::d3d12_vk_exec::PS_SPIRV_BINDING_OFFSET
-        } else {
-            0
+        let delta = match stage_idx {
+            1 => al_rhi::d3d12_vk_exec::PS_SPIRV_BINDING_OFFSET,
+            2 => al_rhi::d3d12_vk_exec::GS_SPIRV_BINDING_OFFSET,
+            _ => 0,
         };
         for b in *list {
             let spv_b =
@@ -7111,6 +7286,13 @@ fn collect_dedup_exec_bindings(lists: [&[DxbcSpirvBinding]; 3]) -> Vec<D3d12Exec
 fn shift_ps_spirv_words(ps_words: Option<Vec<u32>>) -> Option<Vec<u32>> {
     ps_words.map(|mut words| {
         al_shader::shift_spirv_bindings(&mut words, al_rhi::d3d12_vk_exec::PS_SPIRV_BINDING_OFFSET);
+        words
+    })
+}
+
+fn shift_gs_spirv_words(gs_words: Option<Vec<u32>>) -> Option<Vec<u32>> {
+    gs_words.map(|mut words| {
+        al_shader::shift_spirv_bindings(&mut words, al_rhi::d3d12_vk_exec::GS_SPIRV_BINDING_OFFSET);
         words
     })
 }
@@ -7192,6 +7374,12 @@ unsafe fn d3d12_dev_create_graphics_pso_impl(
         desc.vs.p_shader_bytecode,
         desc.vs.bytecode_length,
     );
+    let gs_info = decode_shader_bytecode_or_dxbc(
+        &obj.bridge,
+        "d3d12_com_gs_dxbc",
+        desc.gs.p_shader_bytecode,
+        desc.gs.bytecode_length,
+    );
     let ps_info = decode_shader_bytecode_or_dxbc(
         &obj.bridge,
         "d3d12_com_ps_dxbc",
@@ -7200,10 +7388,12 @@ unsafe fn d3d12_dev_create_graphics_pso_impl(
     );
 
     let vs_bindings = vs_info.as_ref().map_or(&[][..], |v| v.bindings.as_slice());
+    let gs_bindings = gs_info.as_ref().map_or(&[][..], |g| g.bindings.as_slice());
     let ps_bindings = ps_info.as_ref().map_or(&[][..], |p| p.bindings.as_slice());
-    let bindings = collect_dedup_exec_bindings([vs_bindings, ps_bindings, &[]]);
+    let bindings = collect_dedup_exec_bindings([vs_bindings, ps_bindings, gs_bindings]);
     let vs_inputs = vs_info.as_ref().map_or_else(Vec::new, |v| v.inputs.clone());
     let vs_spirv = vs_info.map(|v| v.words);
+    let gs_spirv = shift_gs_spirv_words(gs_info.map(|g| g.words));
     let ps_spirv = shift_ps_spirv_words(ps_info.map(|p| p.words));
 
     let input_elements = unsafe {
@@ -7273,6 +7463,7 @@ unsafe fn d3d12_dev_create_graphics_pso_impl(
             is_compute: false,
             root_signature_id: rs_id,
             vs_spirv,
+            gs_spirv,
             ps_spirv,
             cs_spirv: None,
             bindings,
@@ -7356,6 +7547,7 @@ unsafe fn d3d12_dev_create_compute_pso_impl(
             is_compute: true,
             root_signature_id: rs_id,
             vs_spirv: None,
+            gs_spirv: None,
             ps_spirv: None,
             cs_spirv,
             bindings,
@@ -7421,6 +7613,7 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
 
     let mut rs_id = 0u64;
     let mut vs_bc = D3d12ShaderBytecode::default();
+    let mut gs_bc = D3d12ShaderBytecode::default();
     let mut ps_bc = D3d12ShaderBytecode::default();
     let mut cs_bc = D3d12ShaderBytecode::default();
     let mut input_elements_ptr = 0u64;
@@ -7464,7 +7657,11 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
                 ps_bc = ptr::read_unaligned(base.add(off + 8).cast::<D3d12ShaderBytecode>());
                 24
             }
-            3..=5 | 27 | 28 => 24,
+            5 => {
+                gs_bc = ptr::read_unaligned(base.add(off + 8).cast::<D3d12ShaderBytecode>());
+                24
+            }
+            3 | 4 | 27 | 28 => 24,
             21 => {
                 cs_bc = ptr::read_unaligned(base.add(off + 8).cast::<D3d12ShaderBytecode>());
                 24
@@ -7556,7 +7753,7 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
     }
 
     let is_compute = cs_bc.p_shader_bytecode != 0 && vs_bc.p_shader_bytecode == 0;
-    let (vs_spirv, ps_spirv, cs_spirv, bindings, vs_inputs) = if is_compute {
+    let (vs_spirv, gs_spirv, ps_spirv, cs_spirv, bindings, vs_inputs) = if is_compute {
         let cs_info = decode_shader_bytecode_or_dxbc(
             &obj.bridge,
             "d3d12_stream_cs",
@@ -7567,13 +7764,26 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
             let cs_b = cs_info.as_ref().map_or(&[][..], |c| c.bindings.as_slice());
             collect_dedup_exec_bindings([cs_b, &[], &[]])
         };
-        (None, None, cs_info.map(|c| c.words), bindings, Vec::new())
+        (
+            None,
+            None,
+            None,
+            cs_info.map(|c| c.words),
+            bindings,
+            Vec::new(),
+        )
     } else {
         let vs_info = decode_shader_bytecode_or_dxbc(
             &obj.bridge,
             "d3d12_stream_vs",
             vs_bc.p_shader_bytecode,
             vs_bc.bytecode_length,
+        );
+        let gs_info = decode_shader_bytecode_or_dxbc(
+            &obj.bridge,
+            "d3d12_stream_gs",
+            gs_bc.p_shader_bytecode,
+            gs_bc.bytecode_length,
         );
         let ps_info = decode_shader_bytecode_or_dxbc(
             &obj.bridge,
@@ -7583,14 +7793,16 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
         );
         let (bindings, vs_in) = {
             let vs_b = vs_info.as_ref().map_or(&[][..], |v| v.bindings.as_slice());
+            let gs_b = gs_info.as_ref().map_or(&[][..], |g| g.bindings.as_slice());
             let ps_b = ps_info.as_ref().map_or(&[][..], |p| p.bindings.as_slice());
             (
-                collect_dedup_exec_bindings([vs_b, ps_b, &[]]),
+                collect_dedup_exec_bindings([vs_b, ps_b, gs_b]),
                 vs_info.as_ref().map_or_else(Vec::new, |v| v.inputs.clone()),
             )
         };
         (
             vs_info.map(|v| v.words),
+            shift_gs_spirv_words(gs_info.map(|g| g.words)),
             shift_ps_spirv_words(ps_info.map(|p| p.words)),
             None,
             bindings,
@@ -7614,6 +7826,7 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
             is_compute,
             root_signature_id: rs_id,
             vs_spirv,
+            gs_spirv,
             ps_spirv,
             cs_spirv,
             bindings,
@@ -8718,7 +8931,7 @@ unsafe fn d3d12_dev_get_resource_allocation_info_impl(
                     vk_align.max(65536)
                 };
                 let eff_sz = if is_small_4k {
-                    raw_bytes.next_multiple_of(4096).max(4096)
+                    vk_sz.max(raw_bytes).next_multiple_of(4096).max(4096)
                 } else {
                     vk_sz.max(raw_bytes).next_multiple_of(eff_align).max(65536)
                 };
@@ -9420,6 +9633,28 @@ unsafe fn d3d12_queue_execute_command_lists_impl(
     }
 }
 
+fn wait_exec_queue_lockfree(bridge: &D3D12ComBridge, queue: D3d12ExecQueueKind) {
+    loop {
+        let waiter = {
+            let mut vk_guard = bridge
+                .vk_exec
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(exec) = vk_guard.as_mut() else {
+                break;
+            };
+            exec.0.retire_completed();
+            exec.0.queue_waiter(queue)
+        };
+        let Some(w) = waiter else {
+            break;
+        };
+        if w.wait().is_err() {
+            break;
+        }
+    }
+}
+
 unsafe fn d3d12_queue_signal_impl(
     this: *mut GuestComObject,
     p_fence: *mut GuestComObject,
@@ -9463,7 +9698,12 @@ unsafe fn d3d12_queue_signal_impl(
         st.fence_signals += 1;
         (qkind, waits, evs)
     };
-    if let Ok(mut vk_guard) = obj.bridge.vk_exec.lock() {
+    let waiter = {
+        let mut vk_guard = obj
+            .bridge
+            .vk_exec
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(exec) = vk_guard.as_mut() {
             if let Err(err) = exec
                 .0
@@ -9474,10 +9714,18 @@ unsafe fn d3d12_queue_signal_impl(
                     "hle::d3d12_com",
                     &format!("ID3D12CommandQueue::Signal Vulkan error: {err}"),
                 );
+                None
             } else if !ready_events.is_empty() {
-                let _ = exec.0.fence_wait_cpu(fence_obj.id, value);
+                exec.0.fence_waiter(fence_obj.id, value).ok()
+            } else {
+                None
             }
+        } else {
+            None
         }
+    };
+    if let Some(w) = waiter {
+        let _ = w.wait();
     }
     obj.bridge.signal_event_handles(&ready_events);
     obj.bridge.recorder.record_hle_call(
@@ -9851,6 +10099,82 @@ unsafe fn d3d12_cl_resource_barrier_impl(
                     after_id,
                 },
             );
+        }
+    }
+}
+
+fn map_barrier_layout_to_state(layout: u32) -> u32 {
+    match layout {
+        1 => 0,                    // COMMON
+        2 | 6 | 7 | 8 | 9 => 0xC0, // SHADER_RESOURCE (NON_PIXEL | PIXEL)
+        3 | 10 => 4,               // RENDER_TARGET
+        4 | 11 => 8,               // UNORDERED_ACCESS
+        5 => 0x10,                 // DEPTH_STENCIL_WRITE
+        12 | 14 => 0x800,          // COPY_SOURCE
+        13 | 15 => 0x400,          // COPY_DEST
+        _ => 0,                    // PRESENT / GENERIC / UNDEFINED
+    }
+}
+
+unsafe fn d3d12_cl7_barrier_impl(
+    this: *mut GuestComObject,
+    num_barrier_groups: u32,
+    p_barrier_groups: *const D3d12BarrierGroup,
+) {
+    if num_barrier_groups == 0 || p_barrier_groups.is_null() {
+        return;
+    }
+    let groups = (num_barrier_groups as usize).min(16);
+    for gi in 0..groups {
+        let g = ptr::read_unaligned(p_barrier_groups.add(gi));
+        if g.num_barriers == 0 || g.p_barriers.is_null() {
+            continue;
+        }
+        let count = (g.num_barriers as usize).min(64);
+        match g.kind {
+            0 => {
+                // Global barrier -> emit full ordering barrier
+                record_cmd_op(
+                    this,
+                    RecordedD3d12Op::AliasingBarrier {
+                        before_id: 0,
+                        after_id: 0,
+                    },
+                );
+            }
+            1 => {
+                let ptr_tb = g.p_barriers.cast::<D3d12TextureBarrier>();
+                for bi in 0..count {
+                    let tb = ptr::read_unaligned(ptr_tb.add(bi));
+                    if let Some(res) = valid_obj(tb.p_resource) {
+                        record_cmd_op(
+                            this,
+                            RecordedD3d12Op::Barrier {
+                                resource_id: res.id,
+                                before: map_barrier_layout_to_state(tb.layout_before),
+                                after: map_barrier_layout_to_state(tb.layout_after),
+                            },
+                        );
+                    }
+                }
+            }
+            2 => {
+                let ptr_bb = g.p_barriers.cast::<D3d12BufferBarrier>();
+                for bi in 0..count {
+                    let bb = ptr::read_unaligned(ptr_bb.add(bi));
+                    if let Some(res) = valid_obj(bb.p_resource) {
+                        record_cmd_op(
+                            this,
+                            RecordedD3d12Op::Barrier {
+                                resource_id: res.id,
+                                before: 0,
+                                after: 0,
+                            },
+                        );
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -10254,6 +10578,42 @@ unsafe fn d3d12_cl_copy_resource_impl(
     );
 }
 
+unsafe fn d3d12_cl_begin_query_impl(
+    this: *mut GuestComObject,
+    p_query_heap: *mut GuestComObject,
+    query_type: u32,
+    index: u32,
+) {
+    let Some(qh) = valid_obj(p_query_heap) else {
+        return;
+    };
+    record_cmd_op(
+        this,
+        RecordedD3d12Op::BeginQuery {
+            query_heap_id: qh.id,
+            query_type,
+            index,
+        },
+    );
+}
+
+unsafe fn d3d12_cl_set_predication_impl(
+    this: *mut GuestComObject,
+    p_buffer: *mut GuestComObject,
+    aligned_buffer_offset: u64,
+    operation: u32,
+) {
+    let buffer_res_id = valid_obj(p_buffer).map_or(0, |b| b.id);
+    record_cmd_op(
+        this,
+        RecordedD3d12Op::SetPredication {
+            buffer_res_id,
+            offset: aligned_buffer_offset,
+            op: operation,
+        },
+    );
+}
+
 unsafe fn d3d12_cl_end_query_impl(
     this: *mut GuestComObject,
     p_query_heap: *mut GuestComObject,
@@ -10340,9 +10700,12 @@ com_fn!(d3d12_cl_set_gfx_root_srv(this: *mut GuestComObject, i: u32, va: u64) =>
 com_fn!(d3d12_cl_set_cmp_root_uav(this: *mut GuestComObject, i: u32, va: u64) => d3d12_cl_set_cmp_root_uav_impl);
 com_fn!(d3d12_cl_set_gfx_root_uav(this: *mut GuestComObject, i: u32, va: u64) => d3d12_cl_set_gfx_root_uav_impl);
 com_fn!(d3d12_cl_clear_dsv(this: *mut GuestComObject, dsv: D3d12CpuDescriptorHandle, f: u32, d: f32, s: u8, nr: u32, pr: *const D3d12Rect) => d3d12_cl_clear_dsv_impl);
+com_fn!(d3d12_cl_begin_query(this: *mut GuestComObject, qh: *mut GuestComObject, ty: u32, i: u32) => d3d12_cl_begin_query_impl);
 com_fn!(d3d12_cl_end_query(this: *mut GuestComObject, qh: *mut GuestComObject, ty: u32, i: u32) => d3d12_cl_end_query_impl);
 com_fn!(d3d12_cl_resolve_query(this: *mut GuestComObject, qh: *mut GuestComObject, ty: u32, s: u32, n: u32, dst: *mut GuestComObject, off: u64) => d3d12_cl_resolve_query_data_impl);
+com_fn!(d3d12_cl_set_predication(this: *mut GuestComObject, buf: *mut GuestComObject, off: u64, op: u32) => d3d12_cl_set_predication_impl);
 com_fn!(d3d12_cl_execute_indirect(this: *mut GuestComObject, sig: *mut GuestComObject, max: u32, arg: *mut GuestComObject, aoff: u64, cnt: *mut GuestComObject, coff: u64) => d3d12_cl_execute_indirect_impl);
+com_fn!(d3d12_cl7_barrier(this: *mut GuestComObject, num: u32, groups: *const D3d12BarrierGroup) => d3d12_cl7_barrier_impl);
 
 com_fn!(d3d12_cl_get_type(this: *mut GuestComObject) -> u32 => d3d12_cl_get_type_impl);
 com_fn!(d3d12_cl_close(this: *mut GuestComObject) -> i32 => d3d12_cl_close_impl);
@@ -10588,11 +10951,13 @@ unsafe fn d3d12_fence_set_event_on_completion_impl(
     };
     let mut reached = cpu_completed >= value;
     if queued >= value {
-        if let Ok(mut vk_guard) = obj.bridge.vk_exec.lock() {
-            if let Some(exec) = vk_guard.as_mut() {
-                if exec.0.fence_wait_cpu(obj.id, value).is_ok() {
-                    reached = true;
-                }
+        let waiter = obj.bridge.vk_exec.lock().ok().and_then(|g| {
+            g.as_ref()
+                .and_then(|exec| exec.0.fence_waiter(obj.id, value).ok())
+        });
+        if let Some(w) = waiter {
+            if w.wait().is_ok() {
+                reached = true;
             }
         }
     }
@@ -10765,46 +11130,46 @@ static VTBL_DXGI_ADAPTER3: ComVTable<18> = ComVTable([
 ]);
 
 static VTBL_DXGI_SWAPCHAIN3: ComVTable<40> = ComVTable([
-    qi(),                                                   // 0: QueryInterface
-    ar(),                                                   // 1: AddRef
-    rl(),                                                   // 2: Release
-    s_hr(),                                                 // 3: SetPrivateData
-    s_hr(),                                                 // 4: SetPrivateDataInterface
-    s_hr(),                                                 // 5: GetPrivateData
-    s_hr(),                                                 // 6: GetParent
-    gd(),                                                   // 7: GetDevice
-    dxgi_sc_present as *const () as *const c_void,          // 8: Present
-    dxgi_sc_get_buffer as *const () as *const c_void,       // 9: GetBuffer
-    s_hr(),                                                 // 10: SetFullscreenState
-    s_hr(),                                                 // 11: GetFullscreenState
-    dxgi_sc_get_desc as *const () as *const c_void,         // 12: GetDesc
-    dxgi_sc_resize_buffers as *const () as *const c_void,   // 13: ResizeBuffers
-    s_hr(),                                                 // 14: ResizeTarget
-    s_hr(),                                                 // 15: GetContainingOutput
-    s_hr(),                                                 // 16: GetFrameStatistics
-    dxgi_sc_get_last_present as *const () as *const c_void, // 17: GetLastPresentCount
-    dxgi_sc_get_desc1 as *const () as *const c_void,        // 18: GetDesc1
-    s_hr(),                                                 // 19: GetFullscreenDesc
-    dxgi_sc_get_hwnd as *const () as *const c_void,         // 20: GetHwnd
-    s_hr(),                                                 // 21: GetCoreWindow
-    dxgi_sc_present1 as *const () as *const c_void,         // 22: Present1
-    s_hr(),                                                 // 23: IsTemporaryMonoSupported
-    s_hr(),                                                 // 24: GetRestrictToOutput
-    s_hr(),                                                 // 25: SetBackgroundColor
-    s_hr(),                                                 // 26: GetBackgroundColor
-    s_hr(),                                                 // 27: SetRotation
-    s_hr(),                                                 // 28: GetRotation
-    s_hr(),                                                 // 29: SetSourceSize
-    s_hr(),                                                 // 30: GetSourceSize
-    s_hr(),                                                 // 31: SetMaximumFrameLatency
-    s_hr(),                                                 // 32: GetMaximumFrameLatency
-    s_hr(),                                                 // 33: GetFrameLatencyWaitableObject
-    s_hr(),                                                 // 34: SetMatrixTransform
-    s_hr(),                                                 // 35: GetMatrixTransform
-    dxgi_sc_get_bb_index as *const () as *const c_void,     // 36: GetCurrentBackBufferIndex
-    s_hr(),                                                 // 37: CheckColorSpaceSupport
-    s_hr(),                                                 // 38: SetColorSpace1
-    dxgi_sc_resize_buffers as *const () as *const c_void,   // 39: ResizeBuffers1
+    qi(),                                                      // 0: QueryInterface
+    ar(),                                                      // 1: AddRef
+    rl(),                                                      // 2: Release
+    s_hr(),                                                    // 3: SetPrivateData
+    s_hr(),                                                    // 4: SetPrivateDataInterface
+    s_hr(),                                                    // 5: GetPrivateData
+    s_hr(),                                                    // 6: GetParent
+    gd(),                                                      // 7: GetDevice
+    dxgi_sc_present as *const () as *const c_void,             // 8: Present
+    dxgi_sc_get_buffer as *const () as *const c_void,          // 9: GetBuffer
+    s_hr(),                                                    // 10: SetFullscreenState
+    s_hr(),                                                    // 11: GetFullscreenState
+    dxgi_sc_get_desc as *const () as *const c_void,            // 12: GetDesc
+    dxgi_sc_resize_buffers as *const () as *const c_void,      // 13: ResizeBuffers
+    s_hr(),                                                    // 14: ResizeTarget
+    s_hr(),                                                    // 15: GetContainingOutput
+    s_hr(),                                                    // 16: GetFrameStatistics
+    dxgi_sc_get_last_present as *const () as *const c_void,    // 17: GetLastPresentCount
+    dxgi_sc_get_desc1 as *const () as *const c_void,           // 18: GetDesc1
+    s_hr(),                                                    // 19: GetFullscreenDesc
+    dxgi_sc_get_hwnd as *const () as *const c_void,            // 20: GetHwnd
+    s_hr(),                                                    // 21: GetCoreWindow
+    dxgi_sc_present1 as *const () as *const c_void,            // 22: Present1
+    s_hr(),                                                    // 23: IsTemporaryMonoSupported
+    s_hr(),                                                    // 24: GetRestrictToOutput
+    s_hr(),                                                    // 25: SetBackgroundColor
+    s_hr(),                                                    // 26: GetBackgroundColor
+    s_hr(),                                                    // 27: SetRotation
+    s_hr(),                                                    // 28: GetRotation
+    s_hr(),                                                    // 29: SetSourceSize
+    s_hr(),                                                    // 30: GetSourceSize
+    s_hr(),                                                    // 31: SetMaximumFrameLatency
+    s_hr(),                                                    // 32: GetMaximumFrameLatency
+    dxgi_sc_get_waitable_object as *const () as *const c_void, // 33: GetFrameLatencyWaitableObject
+    s_hr(),                                                    // 34: SetMatrixTransform
+    s_hr(),                                                    // 35: GetMatrixTransform
+    dxgi_sc_get_bb_index as *const () as *const c_void,        // 36: GetCurrentBackBufferIndex
+    s_hr(),                                                    // 37: CheckColorSpaceSupport
+    s_hr(),                                                    // 38: SetColorSpace1
+    dxgi_sc_resize_buffers as *const () as *const c_void,      // 39: ResizeBuffers1
 ]);
 
 static VTBL_D3D12_DEVICE: ComVTable<79> = ComVTable([
@@ -10924,7 +11289,7 @@ static VTBL_D3D12_COMMAND_ALLOCATOR: ComVTable<9> = ComVTable([
     d3d12_alloc_reset as *const () as *const c_void, // 8: Reset
 ]);
 
-static VTBL_D3D12_GRAPHICS_COMMAND_LIST: ComVTable<60> = ComVTable([
+static VTBL_D3D12_GRAPHICS_COMMAND_LIST: ComVTable<86> = ComVTable([
     qi(),                                                          // 0
     ar(),                                                          // 1
     rl(),                                                          // 2
@@ -10974,17 +11339,43 @@ static VTBL_D3D12_GRAPHICS_COMMAND_LIST: ComVTable<60> = ComVTable([
     d3d12_cl_om_set_rts as *const () as *const c_void,       // 46: OMSetRenderTargets
     d3d12_cl_clear_dsv as *const () as *const c_void,        // 47: ClearDepthStencilView
     d3d12_cl_clear_rtv as *const () as *const c_void,        // 48: ClearRenderTargetView
-    s_vd(),                                                  // 49
+    s_vd(),                                                  // 49: DiscardResource? / UAV clear
     s_vd(),                                                  // 50
-    s_vd(),                                                  // 51
-    s_vd(),                                                  // 52
+    s_vd(),                                                  // 51: DiscardResource
+    d3d12_cl_begin_query as *const () as *const c_void,      // 52: BeginQuery
     d3d12_cl_end_query as *const () as *const c_void,        // 53: EndQuery
     d3d12_cl_resolve_query as *const () as *const c_void,    // 54: ResolveQueryData
-    s_vd(),                                                  // 55
-    s_vd(),                                                  // 56
-    s_vd(),                                                  // 57
-    s_vd(),                                                  // 58
+    d3d12_cl_set_predication as *const () as *const c_void,  // 55: SetPredication
+    s_vd(),                                                  // 56: SetMarker
+    s_vd(),                                                  // 57: BeginEvent
+    s_vd(),                                                  // 58: EndEvent
     d3d12_cl_execute_indirect as *const () as *const c_void, // 59: ExecuteIndirect
+    s_vd(),                                                  // 60: AtomicCopyBufferUINT
+    s_vd(),                                                  // 61: AtomicCopyBufferUINT64
+    s_vd(),                                                  // 62: OMSetDepthBounds
+    s_vd(),                                                  // 63: SetSamplePositions
+    s_vd(),                                                  // 64: ResolveSubresourceRegion
+    s_vd(),                                                  // 65: SetViewInstanceMask
+    s_vd(),                                                  // 66: WriteBufferImmediate
+    s_vd(),                                                  // 67: SetProtectedResourceSession
+    s_vd(),                                                  // 68: BeginRenderPass
+    s_vd(),                                                  // 69: EndRenderPass
+    s_vd(),                                                  // 70: InitializeMetaCommand
+    s_vd(),                                                  // 71: ExecuteMetaCommand
+    s_vd(), // 72: BuildRaytracingAccelerationStructure
+    s_vd(), // 73: EmitRaytracingAccelerationStructurePostbuildInfo
+    s_vd(), // 74: CopyRaytracingAccelerationStructure
+    s_vd(), // 75: SetPipelineState1
+    s_vd(), // 76: DispatchRays
+    s_vd(), // 77: RSSetShadingRate
+    s_vd(), // 78: RSSetShadingRateImage
+    s_vd(), // 79: DispatchMesh
+    d3d12_cl7_barrier as *const () as *const c_void, // 80: ID3D12GraphicsCommandList7::Barrier
+    s_vd(), // 81: OMSetFrontAndBackStencilRef
+    s_vd(), // 82: SetDepthBounds / List9
+    s_vd(), // 83: List9
+    s_vd(), // 84: List10
+    s_vd(), // 85: List10
 ]);
 
 static VTBL_D3D12_DESCRIPTOR_HEAP: ComVTable<11> = ComVTable([
@@ -14079,6 +14470,329 @@ mod tests {
             }
 
             for o in [heap, cnt_buf, data_buf, cl8, alloc, dev] {
+                f_rel(o);
+            }
+        }
+        assert_eq!(bridge.leaked_com_object_count(), 0);
+    }
+
+    #[test]
+    fn command_list7_barrier_begin_query_predication_waitable_swapchain_and_gs_pso_work() {
+        let sim = SimulatedRhiDevice::vulkan_baseline("AnotherLayer Sim", 4 * 1024 * 1024 * 1024);
+        let caps = sim.capabilities().clone();
+        let rec = FlightRecorder::new(ProvenanceMetadata::new(
+            "d3d12-entry51-test",
+            "AnotherLayer",
+            "0.1.0",
+            HostCpuFeatures::default(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+        let budget = sim.query_memory_budget().unwrap();
+        let bridge = D3D12ComBridge::new(caps, budget, None, None, rec).unwrap();
+        bridge.attach_threading(Arc::new(ThreadingRuntime::new(Arc::new(
+            std::sync::atomic::AtomicU64::new(0x1000),
+        ))));
+
+        unsafe {
+            #[cfg(target_arch = "x86_64")]
+            type AbiRel = unsafe extern "win64" fn(*mut GuestComObject) -> u32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiRel = unsafe extern "system" fn(*mut GuestComObject) -> u32;
+            #[cfg(target_arch = "x86_64")]
+            type AbiCq = unsafe extern "win64" fn(
+                *mut GuestComObject,
+                *const D3d12CommandQueueDesc,
+                *const Guid,
+                *mut *mut GuestComObject,
+            ) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiCq = unsafe extern "system" fn(
+                *mut GuestComObject,
+                *const D3d12CommandQueueDesc,
+                *const Guid,
+                *mut *mut GuestComObject,
+            ) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type AbiCa = unsafe extern "win64" fn(
+                *mut GuestComObject,
+                u32,
+                *const Guid,
+                *mut *mut GuestComObject,
+            ) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiCa = unsafe extern "system" fn(
+                *mut GuestComObject,
+                u32,
+                *const Guid,
+                *mut *mut GuestComObject,
+            ) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type AbiCl = unsafe extern "win64" fn(
+                *mut GuestComObject,
+                u32,
+                u32,
+                *mut GuestComObject,
+                *mut GuestComObject,
+                *const Guid,
+                *mut *mut GuestComObject,
+            ) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiCl = unsafe extern "system" fn(
+                *mut GuestComObject,
+                u32,
+                u32,
+                *mut GuestComObject,
+                *mut GuestComObject,
+                *const Guid,
+                *mut *mut GuestComObject,
+            ) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type AbiBeginEndQuery =
+                unsafe extern "win64" fn(*mut GuestComObject, *mut GuestComObject, u32, u32);
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiBeginEndQuery =
+                unsafe extern "system" fn(*mut GuestComObject, *mut GuestComObject, u32, u32);
+            #[cfg(target_arch = "x86_64")]
+            type AbiSetPred =
+                unsafe extern "win64" fn(*mut GuestComObject, *mut GuestComObject, u64, u32);
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiSetPred =
+                unsafe extern "system" fn(*mut GuestComObject, *mut GuestComObject, u64, u32);
+            #[cfg(target_arch = "x86_64")]
+            type AbiBarrier =
+                unsafe extern "win64" fn(*mut GuestComObject, u32, *const D3d12BarrierGroup);
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiBarrier =
+                unsafe extern "system" fn(*mut GuestComObject, u32, *const D3d12BarrierGroup);
+            #[cfg(target_arch = "x86_64")]
+            type AbiCreateQh = unsafe extern "win64" fn(
+                *mut GuestComObject,
+                *const D3d12QueryHeapDesc,
+                *const Guid,
+                *mut *mut GuestComObject,
+            ) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiCreateQh = unsafe extern "system" fn(
+                *mut GuestComObject,
+                *const D3d12QueryHeapDesc,
+                *const Guid,
+                *mut *mut GuestComObject,
+            ) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type AbiComm = unsafe extern "win64" fn(
+                *mut GuestComObject,
+                *const D3d12HeapProperties,
+                u32,
+                *const D3d12ResourceDesc,
+                u32,
+                *const c_void,
+                *const Guid,
+                *mut *mut GuestComObject,
+            ) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiComm = unsafe extern "system" fn(
+                *mut GuestComObject,
+                *const D3d12HeapProperties,
+                u32,
+                *const D3d12ResourceDesc,
+                u32,
+                *const c_void,
+                *const Guid,
+                *mut *mut GuestComObject,
+            ) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type AbiGetWaitable = unsafe extern "win64" fn(*mut GuestComObject) -> *mut c_void;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiGetWaitable = unsafe extern "system" fn(*mut GuestComObject) -> *mut c_void;
+            #[cfg(target_arch = "x86_64")]
+            type AbiCreateScHwnd = unsafe extern "win64" fn(
+                *mut GuestComObject,
+                *mut GuestComObject,
+                u64,
+                *const DxgiSwapChainDesc1,
+                *const c_void,
+                *mut c_void,
+                *mut *mut GuestComObject,
+            ) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiCreateScHwnd = unsafe extern "system" fn(
+                *mut GuestComObject,
+                *mut GuestComObject,
+                u64,
+                *const DxgiSwapChainDesc1,
+                *const c_void,
+                *mut c_void,
+                *mut *mut GuestComObject,
+            ) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type AbiClose = unsafe extern "win64" fn(*mut GuestComObject) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiClose = unsafe extern "system" fn(*mut GuestComObject) -> i32;
+
+            let fac = bridge.create_dxgi_factory4();
+            let dev = bridge.create_d3d12_device();
+            let f_rel: AbiRel = vslot(dev, 2);
+
+            let f_cq: AbiCq = vslot(dev, 8);
+            let mut queue = ptr::null_mut();
+            let qdesc = D3d12CommandQueueDesc::default();
+            assert_eq!(f_cq(dev, &qdesc, ptr::null(), &mut queue), S_OK);
+
+            let f_sc: AbiCreateScHwnd = vslot(fac, 15);
+            let mut sc = ptr::null_mut();
+            let sc_desc = DxgiSwapChainDesc1 {
+                width: 64,
+                height: 64,
+                format: 28,
+                buffer_usage: 0x20,
+                buffer_count: 2,
+                sample_desc: DxgiSampleDesc {
+                    count: 1,
+                    quality: 0,
+                },
+                ..Default::default()
+            };
+            assert_eq!(
+                f_sc(
+                    fac,
+                    queue,
+                    0x2001,
+                    &sc_desc,
+                    ptr::null(),
+                    ptr::null_mut(),
+                    &mut sc
+                ),
+                S_OK
+            );
+            let f_waitable: AbiGetWaitable = vslot(sc, 33);
+            let ev0 = f_waitable(sc);
+            let ev1 = f_waitable(sc);
+            assert!(!ev0.is_null());
+            assert_eq!(ev0, ev1);
+
+            let f_ca: AbiCa = vslot(dev, 9);
+            let mut alloc = ptr::null_mut();
+            assert_eq!(f_ca(dev, 0, ptr::null(), &mut alloc), S_OK);
+
+            let f_cl: AbiCl = vslot(dev, 12);
+            let mut cl = ptr::null_mut();
+            assert_eq!(
+                f_cl(
+                    dev,
+                    0,
+                    0,
+                    alloc,
+                    ptr::null_mut(),
+                    &IID_ID3D12_GRAPHICS_COMMAND_LIST7,
+                    &mut cl
+                ),
+                S_OK
+            );
+
+            let f_qh: AbiCreateQh = vslot(dev, 39);
+            let mut qh = ptr::null_mut();
+            let qhd = D3d12QueryHeapDesc {
+                ty: 0,
+                count: 2,
+                node_mask: 0,
+            };
+            assert_eq!(f_qh(dev, &qhd, ptr::null(), &mut qh), S_OK);
+
+            let f_comm: AbiComm = vslot(dev, 27);
+            let mut tex = ptr::null_mut();
+            let hp = D3d12HeapProperties {
+                kind: 1,
+                ..Default::default()
+            };
+            let tdesc = D3d12ResourceDesc {
+                dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                width: 16,
+                height: 16,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format: 28,
+                sample_desc: DxgiSampleDesc {
+                    count: 1,
+                    quality: 0,
+                },
+                ..Default::default()
+            };
+            assert_eq!(
+                f_comm(dev, &hp, 0, &tdesc, 0, ptr::null(), ptr::null(), &mut tex),
+                S_OK
+            );
+
+            let f_bq: AbiBeginEndQuery = vslot(cl, 52);
+            let f_eq: AbiBeginEndQuery = vslot(cl, 53);
+            let f_sp: AbiSetPred = vslot(cl, 55);
+            let f_bar: AbiBarrier = vslot(cl, 80);
+            let f_close: AbiClose = vslot(cl, 9);
+
+            f_bq(cl, qh, 1, 0);
+            f_eq(cl, qh, 1, 0);
+            f_sp(cl, ptr::null_mut(), 0, 0);
+
+            let tb = D3d12TextureBarrier {
+                sync_before: 0,
+                sync_after: 1,
+                access_before: 0,
+                access_after: 0x80,
+                layout_before: 1,
+                layout_after: 6,
+                p_resource: tex,
+                subresources: [0, 1, 0, 1, 0, 1],
+                flags: 0,
+            };
+            let grp = D3d12BarrierGroup {
+                kind: 1,
+                num_barriers: 1,
+                p_barriers: (&raw const tb).cast(),
+            };
+            f_bar(cl, 1, &grp);
+            assert_eq!(f_close(cl), S_OK);
+
+            {
+                let st = bridge.state.lock().unwrap();
+                let ops = &st.cmd_lists[&(*cl).id].ops;
+                let tex_id = (*tex).id;
+                assert!(ops
+                    .iter()
+                    .any(|op| matches!(op, RecordedD3d12Op::BeginQuery { query_type: 1, .. })));
+                assert!(ops.iter().any(|op| matches!(
+                    op,
+                    RecordedD3d12Op::SetPredication {
+                        buffer_res_id: 0,
+                        ..
+                    }
+                )));
+                assert!(ops.iter().any(|op| {
+                    matches!(
+                        *op,
+                        RecordedD3d12Op::Barrier {
+                            resource_id,
+                            after: 0xC0,
+                            ..
+                        } if resource_id == tex_id
+                    )
+                }));
+            }
+
+            // Test collect_dedup_exec_bindings GS binding shift (+200)
+            let gs_bind = vec![al_shader::DxbcSpirvBinding {
+                kind: al_shader::DxbcBindingKind::ConstantBuffer,
+                register: 0,
+                spirv_binding: 0,
+                vec4_count_or_stride: 4,
+            }];
+            let merged = collect_dedup_exec_bindings([&[], &[], &gs_bind]);
+            assert_eq!(merged.len(), 1);
+            assert_eq!(
+                merged[0].spirv_binding,
+                al_rhi::d3d12_vk_exec::GS_SPIRV_BINDING_OFFSET
+            );
+
+            for o in [tex, qh, cl, alloc, sc, queue, dev, fac] {
                 f_rel(o);
             }
         }

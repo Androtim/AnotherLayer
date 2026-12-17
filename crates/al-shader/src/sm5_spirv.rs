@@ -103,6 +103,8 @@ const OP_BIT_FIELD_U_EXTRACT: u16 = 203;
 const OP_BIT_REVERSE: u16 = 204;
 const OP_BIT_COUNT: u16 = 205;
 const OP_CONTROL_BARRIER: u16 = 224;
+const OP_EMIT_VERTEX: u16 = 218;
+const OP_END_PRIMITIVE: u16 = 219;
 const OP_LOOP_MERGE: u16 = 246;
 const OP_SELECTION_MERGE: u16 = 247;
 const OP_LABEL: u16 = 248;
@@ -135,12 +137,24 @@ const GLSL_FIND_I_LSB: u32 = 73;
 const GLSL_FIND_U_MSB: u32 = 75;
 
 const CAP_SHADER: u32 = 1;
+const CAP_GEOMETRY: u32 = 2;
 const EXEC_MODEL_VERTEX: u32 = 0;
+const EXEC_MODEL_GEOMETRY: u32 = 3;
 const EXEC_MODEL_FRAGMENT: u32 = 4;
 const EXEC_MODEL_GL_COMPUTE: u32 = 5;
+const EXEC_MODE_INVOCATIONS: u32 = 0;
 const EXEC_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
 const EXEC_MODE_DEPTH_REPLACING: u32 = 12;
 const EXEC_MODE_LOCAL_SIZE: u32 = 17;
+const EXEC_MODE_INPUT_POINTS: u32 = 19;
+const EXEC_MODE_INPUT_LINES: u32 = 20;
+const EXEC_MODE_INPUT_LINES_ADJACENCY: u32 = 21;
+const EXEC_MODE_TRIANGLES: u32 = 22;
+const EXEC_MODE_INPUT_TRIANGLES_ADJACENCY: u32 = 23;
+const EXEC_MODE_OUTPUT_VERTICES: u32 = 26;
+const EXEC_MODE_OUTPUT_POINTS: u32 = 27;
+const EXEC_MODE_OUTPUT_LINE_STRIP: u32 = 28;
+const EXEC_MODE_OUTPUT_TRIANGLE_STRIP: u32 = 29;
 
 const SC_UNIFORM_CONSTANT: u32 = 0;
 const SC_INPUT: u32 = 1;
@@ -226,6 +240,9 @@ struct ProgramDecls {
     uses_group_id: bool,
     uses_local_id: bool,
     uses_local_index: bool,
+    gs_input_primitive: u32,
+    gs_output_topology: u32,
+    gs_max_vertex_count: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -283,6 +300,9 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
     let mut uses_group_id = false;
     let mut uses_local_id = false;
     let mut uses_local_index = false;
+    let mut gs_input_primitive = 1u32;
+    let mut gs_output_topology = 5u32;
+    let mut gs_max_vertex_count = 4u32;
 
     for sig in &container.input_signature {
         let e = input_regs.entry(sig.register).or_default();
@@ -323,6 +343,23 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                     insn.scalar_args[1].max(1),
                     insn.scalar_args[2].max(1),
                 ];
+            }
+            Sm5Opcode::DclGsInputPrimitive => {
+                let prim = (insn.raw_words.first().copied().unwrap_or(0) >> 11) & 0x3F;
+                if prim != 0 {
+                    gs_input_primitive = prim;
+                }
+            }
+            Sm5Opcode::DclOutputTopology => {
+                let topo = (insn.raw_words.first().copied().unwrap_or(0) >> 11) & 0x3F;
+                if topo != 0 {
+                    gs_output_topology = topo;
+                }
+            }
+            Sm5Opcode::DclMaxOutputVertexCount => {
+                if let Some(&n) = insn.scalar_args.first() {
+                    gs_max_vertex_count = n.max(1);
+                }
             }
             Sm5Opcode::DclConstantBuffer => {
                 if let Some(op) = insn.operands.first() {
@@ -375,7 +412,11 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                         Sm5RegType::ThreadIdInGroup => uses_local_id = true,
                         Sm5RegType::ThreadIdInGroupFlattened => uses_local_index = true,
                         Sm5RegType::Input => {
-                            let reg = op.indices.first().copied().unwrap_or(0);
+                            let reg = if stage == ShaderStage::Geometry && op.indices.len() >= 2 {
+                                op.indices[1]
+                            } else {
+                                op.indices.first().copied().unwrap_or(0)
+                            };
                             let e = input_regs.entry(reg).or_default();
                             e.mask |= op.write_mask.max(1);
                             if insn.opcode == Sm5Opcode::DclInputPs {
@@ -393,7 +434,11 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
             Sm5Opcode::DclInputSgv | Sm5Opcode::DclInputPsSgv => {
                 if let Some(op) = insn.operands.first() {
                     if op.reg_type == Sm5RegType::Input {
-                        let reg = op.indices.first().copied().unwrap_or(0);
+                        let reg = if stage == ShaderStage::Geometry && op.indices.len() >= 2 {
+                            op.indices[1]
+                        } else {
+                            op.indices.first().copied().unwrap_or(0)
+                        };
                         let sv = insn.scalar_args.first().copied().unwrap_or(0);
                         let e = input_regs.entry(reg).or_default();
                         e.mask |= op.write_mask.max(1);
@@ -410,7 +455,11 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
             Sm5Opcode::DclInputSiv | Sm5Opcode::DclInputPsSiv => {
                 if let Some(op) = insn.operands.first() {
                     if op.reg_type == Sm5RegType::Input {
-                        let reg = op.indices.first().copied().unwrap_or(0);
+                        let reg = if stage == ShaderStage::Geometry && op.indices.len() >= 2 {
+                            op.indices[1]
+                        } else {
+                            op.indices.first().copied().unwrap_or(0)
+                        };
                         let sv = insn.scalar_args.first().copied().unwrap_or(0);
                         let e = input_regs.entry(reg).or_default();
                         e.mask |= op.write_mask.max(1);
@@ -493,6 +542,9 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
         uses_group_id,
         uses_local_id,
         uses_local_index,
+        gs_input_primitive,
+        gs_output_topology,
+        gs_max_vertex_count,
     })
 }
 
@@ -739,6 +791,9 @@ impl<'a> LowerCtx<'a> {
     fn new(stage: ShaderStage, decls: &'a ProgramDecls) -> Self {
         let mut b = SpvBuilder::new();
         SpvBuilder::push_inst(&mut b.caps, OP_CAPABILITY, &[CAP_SHADER]);
+        if stage == ShaderStage::Geometry {
+            SpvBuilder::push_inst(&mut b.caps, OP_CAPABILITY, &[CAP_GEOMETRY]);
+        }
         let glsl_id = b.alloc();
         let mut ext_ops = vec![glsl_id];
         ext_ops.extend_from_slice(&encode_str("GLSL.std.450"));
@@ -1118,6 +1173,20 @@ impl<'a> LowerCtx<'a> {
         }
 
         // Stage inputs v#
+        let is_gs = self.stage == ShaderStage::Geometry;
+        let gs_in_verts = match self.decls.gs_input_primitive {
+            1 => 1u32,
+            2 => 2,
+            3 => 3,
+            6 => 4,
+            7 => 6,
+            _ => 1,
+        };
+        let gs_len_id = if is_gs {
+            Some(self.const_u32(gs_in_verts))
+        } else {
+            None
+        };
         let in_regs: Vec<(u32, InRegInfo)> = self
             .decls
             .input_regs
@@ -1139,6 +1208,23 @@ impl<'a> LowerCtx<'a> {
                     self.b.dec(v, DEC_BUILTIN, &[BUILTIN_FRAG_COORD]);
                     self.in_pos_var = Some(v);
                     iface_vars.push(v);
+                } else if is_gs {
+                    let arr_ty = self.b.alloc();
+                    SpvBuilder::push_inst(
+                        &mut self.b.types_globals,
+                        OP_TYPE_ARRAY,
+                        &[arr_ty, self.t_v4f32, gs_len_id.unwrap()],
+                    );
+                    let ptr_arr = self.ptr_type(SC_INPUT, arr_ty);
+                    let v = self.b.alloc();
+                    SpvBuilder::push_inst(
+                        &mut self.b.types_globals,
+                        OP_VARIABLE,
+                        &[ptr_arr, v, SC_INPUT],
+                    );
+                    self.b.dec(v, DEC_BUILTIN, &[BUILTIN_POSITION]);
+                    self.in_pos_var = Some(v);
+                    iface_vars.push(v);
                 }
                 continue;
             }
@@ -1147,10 +1233,25 @@ impl<'a> LowerCtx<'a> {
             } else {
                 3
             };
-            let ptr_in_ty = match comp_ty {
-                1 => ptr_in_v4u32,
-                2 => ptr_in_v4i32,
-                _ => ptr_in_v4f32,
+            let base_vec_ty = match comp_ty {
+                1 => self.t_v4u32,
+                2 => self.t_v4i32,
+                _ => self.t_v4f32,
+            };
+            let ptr_in_ty = if let Some(len_id) = gs_len_id {
+                let arr_ty = self.b.alloc();
+                SpvBuilder::push_inst(
+                    &mut self.b.types_globals,
+                    OP_TYPE_ARRAY,
+                    &[arr_ty, base_vec_ty, len_id],
+                );
+                self.ptr_type(SC_INPUT, arr_ty)
+            } else {
+                match comp_ty {
+                    1 => ptr_in_v4u32,
+                    2 => ptr_in_v4i32,
+                    _ => ptr_in_v4f32,
+                }
             };
             let v = self.b.alloc();
             SpvBuilder::push_inst(
@@ -1174,7 +1275,8 @@ impl<'a> LowerCtx<'a> {
             .map(|(&k, v)| (k, v.clone()))
             .collect();
         for (reg, info) in out_regs {
-            if info.is_sys_pos && self.stage == ShaderStage::Vertex {
+            if info.is_sys_pos && matches!(self.stage, ShaderStage::Vertex | ShaderStage::Geometry)
+            {
                 let v = self.b.alloc();
                 SpvBuilder::push_inst(
                     &mut self.b.types_globals,
@@ -1212,6 +1314,7 @@ impl<'a> LowerCtx<'a> {
         // EntryPoint & ExecutionMode
         let em = match self.stage {
             ShaderStage::Vertex => EXEC_MODEL_VERTEX,
+            ShaderStage::Geometry => EXEC_MODEL_GEOMETRY,
             ShaderStage::Fragment => EXEC_MODEL_FRAGMENT,
             _ => EXEC_MODEL_GL_COMPUTE,
         };
@@ -1221,6 +1324,45 @@ impl<'a> LowerCtx<'a> {
         SpvBuilder::push_inst(&mut self.b.entry_points, OP_ENTRY_POINT, &ep);
 
         match self.stage {
+            ShaderStage::Geometry => {
+                let in_mode = match self.decls.gs_input_primitive {
+                    1 => EXEC_MODE_INPUT_POINTS,
+                    2 => EXEC_MODE_INPUT_LINES,
+                    3 => EXEC_MODE_TRIANGLES,
+                    6 => EXEC_MODE_INPUT_LINES_ADJACENCY,
+                    7 => EXEC_MODE_INPUT_TRIANGLES_ADJACENCY,
+                    _ => EXEC_MODE_INPUT_POINTS,
+                };
+                let out_mode = match self.decls.gs_output_topology {
+                    1 => EXEC_MODE_OUTPUT_POINTS,
+                    3 => EXEC_MODE_OUTPUT_LINE_STRIP,
+                    _ => EXEC_MODE_OUTPUT_TRIANGLE_STRIP,
+                };
+                SpvBuilder::push_inst(
+                    &mut self.b.exec_modes,
+                    OP_EXECUTION_MODE,
+                    &[main_id, EXEC_MODE_INVOCATIONS, 1],
+                );
+                SpvBuilder::push_inst(
+                    &mut self.b.exec_modes,
+                    OP_EXECUTION_MODE,
+                    &[main_id, in_mode],
+                );
+                SpvBuilder::push_inst(
+                    &mut self.b.exec_modes,
+                    OP_EXECUTION_MODE,
+                    &[
+                        main_id,
+                        EXEC_MODE_OUTPUT_VERTICES,
+                        self.decls.gs_max_vertex_count.max(1),
+                    ],
+                );
+                SpvBuilder::push_inst(
+                    &mut self.b.exec_modes,
+                    OP_EXECUTION_MODE,
+                    &[main_id, out_mode],
+                );
+            }
             ShaderStage::Compute => {
                 SpvBuilder::push_inst(
                     &mut self.b.exec_modes,
@@ -1381,6 +1523,9 @@ impl<'a> LowerCtx<'a> {
                 }
             }
         }
+        if self.stage == ShaderStage::Geometry {
+            return self.load_gs_input_u32x4(0, reg);
+        }
         if let Some(&(loc_var, comp_ty)) = self.in_loc_vars.get(&reg) {
             let uv = match comp_ty {
                 1 => self.load(self.t_v4u32, loc_var),
@@ -1405,6 +1550,47 @@ impl<'a> LowerCtx<'a> {
         Ok([c0; 4])
     }
 
+    fn load_gs_input_u32x4(&mut self, vtx: u32, reg: u32) -> Result<[u32; 4], AlError> {
+        let c0 = self.const_u32(0);
+        let c_vtx = self.const_u32(vtx);
+        if self
+            .decls
+            .input_regs
+            .get(&reg)
+            .is_some_and(|i| i.is_sys_pos)
+        {
+            if let Some(pos_var) = self.in_pos_var {
+                let ptr_v4 = self.ptr_type(SC_INPUT, self.t_v4f32);
+                let elem = self.emit(OP_ACCESS_CHAIN, ptr_v4, &[pos_var, c_vtx]);
+                let fv = self.load(self.t_v4f32, elem);
+                let uv = self.bitcast(self.t_v4u32, fv);
+                return Ok(self.extract_4(self.t_u32, uv));
+            }
+        }
+        if let Some(&(loc_var, comp_ty)) = self.in_loc_vars.get(&reg) {
+            let vec_ty = match comp_ty {
+                1 => self.t_v4u32,
+                2 => self.t_v4i32,
+                _ => self.t_v4f32,
+            };
+            let ptr_v4 = self.ptr_type(SC_INPUT, vec_ty);
+            let elem = self.emit(OP_ACCESS_CHAIN, ptr_v4, &[loc_var, c_vtx]);
+            let uv = match comp_ty {
+                1 => self.load(self.t_v4u32, elem),
+                2 => {
+                    let iv = self.load(self.t_v4i32, elem);
+                    self.bitcast(self.t_v4u32, iv)
+                }
+                _ => {
+                    let fv = self.load(self.t_v4f32, elem);
+                    self.bitcast(self.t_v4u32, fv)
+                }
+            };
+            return Ok(self.extract_4(self.t_u32, uv));
+        }
+        Ok([c0; 4])
+    }
+
     fn eval_src_raw_u32x4(&mut self, op: &Sm5Operand) -> Result<[u32; 4], AlError> {
         let c0 = self.const_u32(0);
         let raw: [u32; 4] = match op.reg_type {
@@ -1420,8 +1606,12 @@ impl<'a> LowerCtx<'a> {
                 self.extract_4(self.t_u32, v)
             }
             Sm5RegType::Input => {
-                let reg = op.indices.first().copied().unwrap_or(0);
-                self.load_input_u32x4(reg)?
+                if self.stage == ShaderStage::Geometry && op.indices.len() >= 2 {
+                    self.load_gs_input_u32x4(op.indices[0], op.indices[1])?
+                } else {
+                    let reg = op.indices.first().copied().unwrap_or(0);
+                    self.load_input_u32x4(reg)?
+                }
             }
             Sm5RegType::Output => {
                 let reg = op.indices.first().copied().unwrap_or(0);
@@ -1691,7 +1881,11 @@ impl<'a> LowerCtx<'a> {
                 | Sm5Opcode::DclOutputSgv
                 | Sm5Opcode::DclOutputSiv
                 | Sm5Opcode::DclTemps
-                | Sm5Opcode::DclThreadGroup => continue,
+                | Sm5Opcode::DclThreadGroup
+                | Sm5Opcode::DclGsInputPrimitive
+                | Sm5Opcode::DclOutputTopology
+                | Sm5Opcode::DclMaxOutputVertexCount
+                | Sm5Opcode::DclStream => continue,
 
                 Sm5Opcode::Else => {
                     let scope = cf_stack
@@ -1790,7 +1984,9 @@ impl<'a> LowerCtx<'a> {
         }
 
         if !self.cur_terminated {
-            self.emit_epilogue_writes()?;
+            if self.stage != ShaderStage::Geometry {
+                self.emit_epilogue_writes()?;
+            }
             self.emit_void(OP_RETURN, &[]);
         }
         self.emit_void(OP_FUNCTION_END, &[]);
@@ -1933,9 +2129,26 @@ impl<'a> LowerCtx<'a> {
             Sm5Opcode::Ret => {
                 // Emit epilogue writes and `OpReturn` directly so early returns inside
                 // `if`/`loop` remain valid structured SPIR-V without jumping past merges.
-                self.emit_epilogue_writes()?;
+                if self.stage != ShaderStage::Geometry {
+                    self.emit_epilogue_writes()?;
+                }
                 self.emit_void(OP_RETURN, &[]);
                 self.cur_terminated = true;
+            }
+
+            Sm5Opcode::Emit | Sm5Opcode::EmitStream => {
+                self.emit_epilogue_writes()?;
+                self.emit_void(OP_EMIT_VERTEX, &[]);
+            }
+
+            Sm5Opcode::Cut | Sm5Opcode::CutStream => {
+                self.emit_void(OP_END_PRIMITIVE, &[]);
+            }
+
+            Sm5Opcode::EmitThenCutStream => {
+                self.emit_epilogue_writes()?;
+                self.emit_void(OP_EMIT_VERTEX, &[]);
+                self.emit_void(OP_END_PRIMITIVE, &[]);
             }
 
             Sm5Opcode::Sync => {
@@ -2853,7 +3066,7 @@ impl<'a> LowerCtx<'a> {
             let shadow_ptr = self.o_vars[&reg];
             let uv = self.load(self.t_v4u32, shadow_ptr);
             let fv = self.bitcast(self.t_v4f32, uv);
-            if self.stage == ShaderStage::Vertex
+            if matches!(self.stage, ShaderStage::Vertex | ShaderStage::Geometry)
                 && self
                     .decls
                     .output_regs
@@ -3431,5 +3644,106 @@ mod tests {
             .expect("lower imul VS");
         assert_eq!(spv.stage, ShaderStage::Vertex);
         assert!(spv.lowered_ir_ops >= 6);
+    }
+
+    #[test]
+    fn lowers_sm5_gs50_point_to_triangle_strip_with_emit_cut() {
+        let isgn = encode_dxbc_signature_chunk(&[
+            ("POSITION", 0, 0, 3, 0, 0xF),
+            ("COLOR", 0, 0, 3, 1, 0xF),
+        ]);
+        let osgn = encode_dxbc_signature_chunk(&[
+            ("COLOR", 0, 0, 3, 0, 0xF),
+            ("SV_POSITION", 0, 1, 3, 1, 0xF),
+        ]);
+        // gs_5_0 (type = 2, sm = 5.0 -> 0x0002_0050)
+        // Stream operand `m0`: reg_raw = 14 (0xE << 12 = 0xE000), index_dim = 1 (1 << 20), rep = 0 -> 0x0010_E000, idx 0
+        let shex = pack_shex(
+            0x0002_0050,
+            &[
+                // dcl_input v[1][0].xyzw (dim=2: [1, 0])
+                0x0400_005F,
+                0x0020_10F2,
+                1,
+                0,
+                // dcl_input v[1][1].xyzw (dim=2: [1, 1])
+                0x0400_005F,
+                0x0020_10F2,
+                1,
+                1,
+                // dcl_inputprimitive point (prim=1 -> 1 << 11 = 0x800)
+                0x0100_085D,
+                // dcl_stream m0
+                0x0300_008F,
+                0x0010_E000,
+                0,
+                // dcl_outputtopology trianglestrip (topo=5 -> 5 << 11 = 0x2800)
+                0x0100_285C,
+                // dcl_output o0.xyzw
+                0x0300_0065,
+                0x0010_20F2,
+                0,
+                // dcl_output_siv o1.xyzw, position (sv=1)
+                0x0400_0067,
+                0x0010_20F2,
+                1,
+                1,
+                // dcl_maxout 4
+                0x0200_005E,
+                4,
+                // mov o0.xyzw, v[0][1].xyzw
+                0x0600_0036,
+                0x0010_20F2,
+                0,
+                0x0020_1E46,
+                0,
+                1,
+                // mov o1.xyzw, v[0][0].xyzw
+                0x0600_0036,
+                0x0010_20F2,
+                1,
+                0x0020_1E46,
+                0,
+                0,
+                // emit_stream m0
+                0x0300_0075,
+                0x0010_E000,
+                0,
+                // cut_stream m0
+                0x0300_0076,
+                0x0010_E000,
+                0,
+                // ret
+                0x0100_003E,
+            ],
+        );
+        let dxbc = build_dxbc_container(&[(b"ISGN", &isgn), (b"OSGN", &osgn), (b"SHEX", &shex)]);
+        let container = parse_dxbc_container(&dxbc).expect("parse gs_5_0 DXBC");
+        let spv = lower_dxbc_to_spirv(&container, "gs_50_test", WaveTarget::Wave32, None)
+            .expect("lower gs_5_0 to SPIR-V");
+        assert_eq!(spv.stage, ShaderStage::Geometry);
+        let _report = crate::spirv::validate_spirv(&spv.spirv.words).expect("valid GS SPIR-V");
+        let mut insts: Vec<(u16, Vec<u32>)> = Vec::new();
+        let words = &spv.spirv.words;
+        let mut idx = 5usize;
+        while idx < words.len() {
+            let wc = ((words[idx] >> 16) as usize).max(1);
+            let op = (words[idx] & 0xFFFF) as u16;
+            insts.push((op, words[idx + 1..idx + wc].to_vec()));
+            idx += wc;
+        }
+        assert!(insts
+            .iter()
+            .any(|(op, ops)| *op == OP_CAPABILITY && ops == &[CAP_GEOMETRY]));
+        assert!(insts
+            .iter()
+            .any(|(op, ops)| *op == OP_ENTRY_POINT && ops.first() == Some(&EXEC_MODEL_GEOMETRY)));
+        assert!(insts.iter().any(|(op, ops)| {
+            *op == OP_EXECUTION_MODE
+                && ops.get(1) == Some(&EXEC_MODE_OUTPUT_VERTICES)
+                && ops.get(2) == Some(&4)
+        }));
+        assert!(insts.iter().any(|(op, _)| *op == OP_EMIT_VERTEX));
+        assert!(insts.iter().any(|(op, _)| *op == OP_END_PRIMITIVE));
     }
 }

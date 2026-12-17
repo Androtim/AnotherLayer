@@ -2,14 +2,19 @@
 //! D3D12 `CreateQueryHeap`, `EndQuery`, `ResolveQueryData`, and `GetTimestampFrequency`.
 
 use super::ffi::{
-    VkQueryPool, VkQueryPoolCreateInfo, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-    VK_QUERY_RESULT_64_BIT, VK_QUERY_RESULT_WAIT_BIT, VK_QUERY_TYPE_TIMESTAMP,
+    VkMemoryBarrierRaw, VkQueryPool, VkQueryPoolCreateInfo,
+    VK_ACCESS_CONDITIONAL_RENDERING_READ_BIT_EXT, VK_ACCESS_MEMORY_READ_BIT,
+    VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_PIPELINE_STAGE_CONDITIONAL_RENDERING_BIT_EXT,
+    VK_QUERY_CONTROL_PRECISE_BIT, VK_QUERY_RESULT_64_BIT, VK_QUERY_RESULT_WAIT_BIT,
+    VK_QUERY_TYPE_OCCLUSION, VK_QUERY_TYPE_TIMESTAMP, VK_STRUCTURE_TYPE_MEMORY_BARRIER,
     VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
 };
 use super::types::{D3d12ExecCommand, D3d12ExecQueueKind, D3d12ExecResolvedQuery};
 use super::D3d12VkExecutor;
 use crate::vulkan::{
-    VkCommandBuffer, VK_NULL_HANDLE, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_SUCCESS,
+    VkCommandBuffer, VK_ACCESS_TRANSFER_WRITE_BIT, VK_NULL_HANDLE,
+    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_SUCCESS,
 };
 use al_core::{AlError, ErrorKind};
 use std::collections::{BTreeMap, BTreeSet};
@@ -113,6 +118,17 @@ fn is_timestamp_heap_type(heap_type: u32) -> bool {
     )
 }
 
+fn is_occlusion_heap_type(heap_type: u32) -> bool {
+    heap_type == D3D12_QUERY_HEAP_TYPE_OCCLUSION
+}
+
+fn is_occlusion_query_type(query_type: u32) -> bool {
+    matches!(
+        query_type,
+        D3D12_QUERY_TYPE_OCCLUSION | D3D12_QUERY_TYPE_BINARY_OCCLUSION
+    )
+}
+
 impl D3d12VkExecutor {
     /// Returns the number of valid GPU timestamp bits for `queue_kind` (`0` if unsupported).
     #[must_use]
@@ -193,17 +209,22 @@ impl D3d12VkExecutor {
 
         let graphics_bits = self.vk_dev.adapter_info().graphics_timestamp_valid_bits;
         let ts_period = self.vk_dev.adapter_info().timestamp_period_ns();
-        let can_create_vk_pool = is_timestamp_heap_type(heap_type)
-            && graphics_bits > 0
-            && ts_period.is_finite()
-            && ts_period > 0.0;
+        let is_occ = is_occlusion_heap_type(heap_type);
+        let is_ts = is_timestamp_heap_type(heap_type);
+        let vk_query_type = if is_occ {
+            VK_QUERY_TYPE_OCCLUSION
+        } else {
+            VK_QUERY_TYPE_TIMESTAMP
+        };
+        let can_create_vk_pool =
+            is_occ || (is_ts && graphics_bits > 0 && ts_period.is_finite() && ts_period > 0.0);
 
         let pool = if can_create_vk_pool {
             let ci = VkQueryPoolCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
                 p_next: ptr::null(),
                 flags: 0,
-                query_type: VK_QUERY_TYPE_TIMESTAMP,
+                query_type: vk_query_type,
                 query_count: needed,
                 pipeline_statistics: 0,
             };
@@ -245,11 +266,30 @@ impl D3d12VkExecutor {
         let mut per_heap_indices: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
         for cmd in commands {
             match cmd {
-                D3d12ExecCommand::EndQuery {
+                D3d12ExecCommand::BeginQuery {
                     query_heap_id,
                     query_type,
                     index,
-                } if *query_type == D3D12_QUERY_TYPE_TIMESTAMP => {
+                }
+                | D3d12ExecCommand::EndQuery {
+                    query_heap_id,
+                    query_type,
+                    index,
+                } if *query_type == D3D12_QUERY_TYPE_TIMESTAMP
+                    || is_occlusion_query_type(*query_type) =>
+                {
+                    if !self.query_heaps.contains_key(query_heap_id) {
+                        let ht = if is_occlusion_query_type(*query_type) {
+                            D3D12_QUERY_HEAP_TYPE_OCCLUSION
+                        } else {
+                            D3D12_QUERY_HEAP_TYPE_TIMESTAMP
+                        };
+                        self.ensure_query_heap_capacity(
+                            *query_heap_id,
+                            ht,
+                            index.saturating_add(1),
+                        )?;
+                    }
                     per_heap_indices
                         .entry(*query_heap_id)
                         .or_default()
@@ -261,14 +301,18 @@ impl D3d12VkExecutor {
                     start_index,
                     num_queries,
                     ..
-                } if *query_type == D3D12_QUERY_TYPE_TIMESTAMP && *num_queries > 0 => {
+                } if (*query_type == D3D12_QUERY_TYPE_TIMESTAMP
+                    || is_occlusion_query_type(*query_type))
+                    && *num_queries > 0 =>
+                {
                     let end = start_index.saturating_add(*num_queries);
                     if !self.query_heaps.contains_key(query_heap_id) {
-                        self.ensure_query_heap_capacity(
-                            *query_heap_id,
-                            D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
-                            end,
-                        )?;
+                        let ht = if is_occlusion_query_type(*query_type) {
+                            D3D12_QUERY_HEAP_TYPE_OCCLUSION
+                        } else {
+                            D3D12_QUERY_HEAP_TYPE_TIMESTAMP
+                        };
+                        self.ensure_query_heap_capacity(*query_heap_id, ht, end)?;
                     }
                 }
                 _ => {}
@@ -289,7 +333,9 @@ impl D3d12VkExecutor {
                 .query_heaps
                 .get(&heap_id)
                 .map_or(VK_NULL_HANDLE, |h| h.pool);
-            if valid_bits > 0 && pool != VK_NULL_HANDLE && !indices.is_empty() {
+            let can_reset =
+                pool != VK_NULL_HANDLE && (is_occlusion_heap_type(heap_type) || valid_bits > 0);
+            if can_reset && !indices.is_empty() {
                 // Coalesce contiguous indices into minimal vkCmdResetQueryPool calls outside any render pass.
                 let mut run_start = indices[0];
                 let mut run_len = 1u32;
@@ -315,6 +361,98 @@ impl D3d12VkExecutor {
         Ok(reset_slots)
     }
 
+    pub(super) fn end_render_pass_with_queries(
+        &mut self,
+        vk_cmd: VkCommandBuffer,
+        in_render_pass: &mut bool,
+        active_occlusion_queries: &mut Vec<(u64, u32, u32)>,
+    ) {
+        if !*in_render_pass {
+            return;
+        }
+        for (hid, _qt, idx) in active_occlusion_queries.drain(..) {
+            if let Some(qh) = self.query_heaps.get_mut(&hid) {
+                let slot = idx as usize;
+                if qh.pool != VK_NULL_HANDLE && slot < qh.count as usize {
+                    unsafe { (self.fns.cmd_end_query)(vk_cmd, qh.pool, idx) };
+                    qh.written[slot] = true;
+                }
+            }
+        }
+        unsafe { (self.vk_dev.device_fns().cmd_end_rendering)(vk_cmd) };
+        *in_render_pass = false;
+    }
+
+    pub(super) fn flush_deferred_occlusion_queries_in_pass(
+        &mut self,
+        vk_cmd: VkCommandBuffer,
+        pre_reset_unused: &mut BTreeSet<(u64, u32)>,
+        deferred: &mut Vec<(u64, u32, u32)>,
+        active: &mut Vec<(u64, u32, u32)>,
+    ) {
+        for (hid, qtype, idx) in deferred.drain(..) {
+            if let Some(qh) = self.query_heaps.get(&hid) {
+                let slot = idx as usize;
+                if qh.pool != VK_NULL_HANDLE && slot < qh.count as usize {
+                    pre_reset_unused.remove(&(hid, idx));
+                    let flags = if qtype == D3D12_QUERY_TYPE_OCCLUSION {
+                        VK_QUERY_CONTROL_PRECISE_BIT
+                    } else {
+                        0
+                    };
+                    unsafe { (self.fns.cmd_begin_query)(vk_cmd, qh.pool, idx, flags) };
+                    active.push((hid, qtype, idx));
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_begin_query(
+        &mut self,
+        vk_cmd: VkCommandBuffer,
+        in_render_pass: &mut bool,
+        pre_reset_unused: &mut BTreeSet<(u64, u32)>,
+        deferred: &mut Vec<(u64, u32, u32)>,
+        active: &mut Vec<(u64, u32, u32)>,
+        query_heap_id: u64,
+        query_type: u32,
+        index: u32,
+    ) {
+        if !is_occlusion_query_type(query_type) {
+            return;
+        }
+        let Some(qh) = self.query_heaps.get(&query_heap_id) else {
+            return;
+        };
+        let slot = index as usize;
+        if qh.pool == VK_NULL_HANDLE || slot >= qh.count as usize {
+            return;
+        }
+        if *in_render_pass {
+            if !pre_reset_unused.remove(&(query_heap_id, index)) {
+                self.end_render_pass_with_queries(vk_cmd, in_render_pass, active);
+                if let Some(qh) = self.query_heaps.get(&query_heap_id) {
+                    unsafe { (self.fns.cmd_reset_query_pool)(vk_cmd, qh.pool, index, 1) };
+                }
+                deferred.push((query_heap_id, query_type, index));
+                return;
+            }
+            let flags = if query_type == D3D12_QUERY_TYPE_OCCLUSION {
+                VK_QUERY_CONTROL_PRECISE_BIT
+            } else {
+                0
+            };
+            unsafe { (self.fns.cmd_begin_query)(vk_cmd, qh.pool, index, flags) };
+            active.push((query_heap_id, query_type, index));
+        } else {
+            if !pre_reset_unused.remove(&(query_heap_id, index)) {
+                unsafe { (self.fns.cmd_reset_query_pool)(vk_cmd, qh.pool, index, 1) };
+            }
+            deferred.push((query_heap_id, query_type, index));
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record_end_query(
         &mut self,
@@ -322,31 +460,77 @@ impl D3d12VkExecutor {
         in_render_pass: &mut bool,
         wrote_gpu_work: bool,
         pre_reset_unused: &mut BTreeSet<(u64, u32)>,
+        deferred: &mut Vec<(u64, u32, u32)>,
+        active: &mut Vec<(u64, u32, u32)>,
         query_heap_id: u64,
         query_type: u32,
         index: u32,
         valid_bits: u32,
     ) {
+        if is_occlusion_query_type(query_type) {
+            let slot = index as usize;
+            if let Some(pos) = deferred
+                .iter()
+                .rposition(|&(h, _, i)| h == query_heap_id && i == index)
+            {
+                let (_, qt, _) = deferred.remove(pos);
+                if let Some(qh) = self.query_heaps.get_mut(&query_heap_id) {
+                    if qh.pool != VK_NULL_HANDLE && slot < qh.count as usize {
+                        let flags = if qt == D3D12_QUERY_TYPE_OCCLUSION {
+                            VK_QUERY_CONTROL_PRECISE_BIT
+                        } else {
+                            0
+                        };
+                        unsafe {
+                            (self.fns.cmd_begin_query)(vk_cmd, qh.pool, index, flags);
+                            (self.fns.cmd_end_query)(vk_cmd, qh.pool, index);
+                        }
+                        qh.written[slot] = true;
+                    }
+                }
+                return;
+            }
+            if let Some(pos) = active
+                .iter()
+                .rposition(|&(h, _, i)| h == query_heap_id && i == index)
+            {
+                active.remove(pos);
+                if let Some(qh) = self.query_heaps.get_mut(&query_heap_id) {
+                    if qh.pool != VK_NULL_HANDLE && slot < qh.count as usize {
+                        unsafe { (self.fns.cmd_end_query)(vk_cmd, qh.pool, index) };
+                        qh.written[slot] = true;
+                    }
+                }
+            }
+            return;
+        }
         if query_type != D3D12_QUERY_TYPE_TIMESTAMP {
             return;
         }
         let fallback_ns = self.start_instant.elapsed().as_nanos().max(1) as u64;
+        let slot = index as usize;
+        let should_fallback = {
+            let Some(qh) = self.query_heaps.get_mut(&query_heap_id) else {
+                return;
+            };
+            if slot >= qh.count as usize {
+                return;
+            }
+            if valid_bits == 0 || qh.pool == VK_NULL_HANDLE {
+                qh.fallback_ns[slot] = fallback_ns;
+                qh.written[slot] = true;
+                true
+            } else {
+                false
+            }
+        };
+        if should_fallback {
+            return;
+        }
+        self.end_render_pass_with_queries(vk_cmd, in_render_pass, active);
         let Some(qh) = self.query_heaps.get_mut(&query_heap_id) else {
             return;
         };
-        let slot = index as usize;
-        if slot >= qh.count as usize {
-            return;
-        }
-        if valid_bits == 0 || qh.pool == VK_NULL_HANDLE {
-            qh.fallback_ns[slot] = fallback_ns;
-            qh.written[slot] = true;
-            return;
-        }
-        if *in_render_pass {
-            unsafe { (self.vk_dev.device_fns().cmd_end_rendering)(vk_cmd) };
-            *in_render_pass = false;
-        }
         // If the same query index is reused multiple times within one batch, reset it outside
         // any render pass before writing the next timestamp.
         if !pre_reset_unused.remove(&(query_heap_id, index)) {
@@ -363,6 +547,76 @@ impl D3d12VkExecutor {
             (self.fns.cmd_write_timestamp)(vk_cmd, stage, qh.pool, index);
         }
         qh.written[slot] = true;
+    }
+
+    pub(super) fn record_resolve_occlusion_queries(
+        &self,
+        vk_cmd: VkCommandBuffer,
+        query_heap_id: u64,
+        (start_index, num_queries): (u32, u32),
+        dst_res_id: u64,
+        aligned_dst_offset: u64,
+        vk_barriers: &mut usize,
+    ) {
+        if num_queries == 0 {
+            return;
+        }
+        let Some(qh) = self.query_heaps.get(&query_heap_id) else {
+            return;
+        };
+        if qh.pool == VK_NULL_HANDLE {
+            return;
+        }
+        let Some(dst_buf) = self.buffers.get(&dst_res_id) else {
+            return;
+        };
+        let end = (start_index as usize).saturating_add(num_queries as usize);
+        if end > qh.count as usize {
+            return;
+        }
+        let all_written = qh.written[start_index as usize..end].iter().all(|&w| w);
+        if !all_written {
+            return;
+        }
+        unsafe {
+            (self.fns.cmd_copy_query_pool_results)(
+                vk_cmd,
+                qh.pool,
+                start_index,
+                num_queries,
+                dst_buf.buffer,
+                aligned_dst_offset,
+                std::mem::size_of::<u64>() as u64,
+                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT,
+            );
+        }
+        let mut dst_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        let mut dst_access = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+        if self.vk_dev.supports_conditional_rendering() {
+            dst_stage |= VK_PIPELINE_STAGE_CONDITIONAL_RENDERING_BIT_EXT;
+            dst_access |= VK_ACCESS_CONDITIONAL_RENDERING_READ_BIT_EXT;
+        }
+        let mb = VkMemoryBarrierRaw {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            p_next: ptr::null(),
+            src_access: VK_ACCESS_TRANSFER_WRITE_BIT,
+            dst_access,
+        };
+        unsafe {
+            (self.vk_dev.device_fns().cmd_pipeline_barrier)(
+                vk_cmd,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                dst_stage,
+                0,
+                1,
+                (&raw const mb).cast(),
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+            );
+        }
+        *vk_barriers += 1;
     }
 
     pub(super) fn resolve_pending_queries(

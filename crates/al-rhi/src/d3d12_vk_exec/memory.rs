@@ -62,13 +62,16 @@ impl D3d12VkExecutor {
         &self,
         size_bytes: u64,
     ) -> Result<(VkBuffer, VkMemoryRequirements), AlError> {
-        let usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+        let mut usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT
             | VK_BUFFER_USAGE_TRANSFER_DST_BIT
             | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT
             | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
             | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT
             | VK_BUFFER_USAGE_INDEX_BUFFER_BIT
             | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+        if self.vk_dev.supports_conditional_rendering() {
+            usage |= super::ffi::VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT;
+        }
         let (sharing_mode, qf_count, qf_ptr) = self.sharing_mode_params();
         let ci = VkBufferCreateInfo {
             s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,

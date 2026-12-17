@@ -24,6 +24,7 @@ pub const SPIRV_MAGIC: u32 = 0x0723_0203;
 pub const SPIRV_VERSION_1_5: u32 = 0x0001_0500;
 
 // SPIR-V opcodes
+const OP_UNDEF: u16 = 1;
 const OP_EXTENSION: u16 = 10;
 const OP_EXT_INST_IMPORT: u16 = 11;
 const OP_EXT_INST: u16 = 12;
@@ -47,6 +48,8 @@ const OP_TYPE_FUNCTION: u16 = 33;
 const OP_CONSTANT_TRUE: u16 = 41;
 const OP_CONSTANT_FALSE: u16 = 42;
 const OP_CONSTANT: u16 = 43;
+const OP_CONSTANT_COMPOSITE: u16 = 44;
+const OP_CONSTANT_NULL: u16 = 46;
 const OP_FUNCTION: u16 = 54;
 const OP_FUNCTION_END: u16 = 56;
 const OP_VARIABLE: u16 = 59;
@@ -98,6 +101,8 @@ const OP_BITWISE_AND: u16 = 199;
 const OP_NOT: u16 = 200;
 const OP_BIT_FIELD_S_EXTRACT: u16 = 202;
 const OP_BIT_FIELD_U_EXTRACT: u16 = 203;
+const OP_EMIT_VERTEX: u16 = 218;
+const OP_END_PRIMITIVE: u16 = 219;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpAtomicIAdd
 const OP_ATOMIC_I_ADD: u16 = 234;
 const OP_PHI: u16 = 245;
@@ -167,6 +172,7 @@ const OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR: u16 = 6025;
 
 // Capabilities & Storage Classes & Execution Models
 const CAP_SHADER: u32 = 1;
+const CAP_GEOMETRY: u32 = 2;
 const CAP_INT64: u32 = 11;
 const CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 29;
 const CAP_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 30;
@@ -190,11 +196,13 @@ const SC_FUNCTION: u32 = 7;
 const SC_STORAGE_BUFFER: u32 = 12;
 
 pub const EXEC_MODEL_VERTEX: u32 = 0;
+pub const EXEC_MODEL_GEOMETRY: u32 = 3;
 pub const EXEC_MODEL_FRAGMENT: u32 = 4;
 pub const EXEC_MODEL_GL_COMPUTE: u32 = 5;
 
 const EXEC_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
 const EXEC_MODE_LOCAL_SIZE: u32 = 17;
+const EXEC_MODE_OUTPUT_VERTICES: u32 = 26;
 
 const DEC_BLOCK: u32 = 2;
 const DEC_ARRAY_STRIDE: u32 = 6;
@@ -2878,6 +2886,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut instruction_count = 0usize;
     let mut defined_ids = BTreeSet::new();
     let mut has_shader_cap = false;
+    let mut has_geometry_cap = false;
     let mut has_ray_query_cap = false;
     let mut has_ray_query_ext = false;
     let mut has_non_uniform_cap = false;
@@ -2886,6 +2895,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut execution_model = EXEC_MODEL_GL_COMPUTE;
     let mut has_entry_point = false;
     let mut has_origin_upper_left = false;
+    let mut has_output_vertices = false;
+    let mut uses_geometry_ops = false;
     let mut uses_ray_query = false;
     let mut uses_subgroup_ops = false;
     let mut uses_image_sampling = false;
@@ -2928,6 +2939,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 if let Some(&cap) = ops.first() {
                     if cap == CAP_SHADER {
                         has_shader_cap = true;
+                    } else if cap == CAP_GEOMETRY {
+                        has_geometry_cap = true;
                     } else if cap == CAP_RAY_QUERY_KHR {
                         has_ray_query_cap = true;
                     } else if cap == CAP_GROUP_NON_UNIFORM
@@ -2985,7 +2998,12 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             OP_EXECUTION_MODE => {
                 if ops.get(1).copied() == Some(EXEC_MODE_ORIGIN_UPPER_LEFT) {
                     has_origin_upper_left = true;
+                } else if ops.get(1).copied() == Some(EXEC_MODE_OUTPUT_VERTICES) {
+                    has_output_vertices = true;
                 }
+            }
+            OP_EMIT_VERTEX | OP_END_PRIMITIVE => {
+                uses_geometry_ops = true;
             }
             OP_TYPE_RAY_QUERY_KHR
             | OP_RAY_QUERY_INITIALIZE_KHR
@@ -3074,9 +3092,12 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_TYPE_RAY_QUERY_KHR
             | OP_TYPE_ACCELERATION_STRUCTURE_KHR
             | OP_LABEL => ops.first().copied(),
-            OP_CONSTANT_TRUE
+            OP_UNDEF
+            | OP_CONSTANT_TRUE
             | OP_CONSTANT_FALSE
             | OP_CONSTANT
+            | OP_CONSTANT_COMPOSITE
+            | OP_CONSTANT_NULL
             | OP_FUNCTION
             | OP_VARIABLE
             | OP_LOAD
@@ -3254,6 +3275,14 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         return Err(AlError::parse(
             "shader::spirv",
             "Fragment OpEntryPoint requires OpExecutionMode OriginUpperLeft",
+        ));
+    }
+    if (uses_geometry_ops || (has_entry_point && execution_model == EXEC_MODEL_GEOMETRY))
+        && (!has_geometry_cap || (execution_model == EXEC_MODEL_GEOMETRY && !has_output_vertices))
+    {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "Geometry OpEntryPoint requires OpCapability Geometry and OpExecutionMode OutputVertices",
         ));
     }
 

@@ -1395,6 +1395,8 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "_stricmp"
                 | "_vscprintf"
                 | "_vsnprintf"
+                | "_vsnwprintf_s"
+                | "_wassert"
                 | "_wcsnicmp"
                 | "_write"
                 | "abort"
@@ -1476,6 +1478,7 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "truncf"
                 | "vfprintf"
                 | "vsnprintf"
+                | "vswprintf_s"
                 | "wcscmp"
                 | "wcslen"
                 | "wcsnicmp"
@@ -2152,7 +2155,7 @@ mod x64_shared {
         d3d12_com: &D3D12ComBridge,
         png_path: &Path,
     ) -> Result<CapturedPngMeta, AlError> {
-        let Some((rgba, cw, ch)) = d3d12_com.take_last_present_rgba8() else {
+        let Some((mut rgba, cw, ch)) = d3d12_com.take_last_present_rgba8() else {
             return Err(AlError::invalid_input(
                 "runtime::external_exec",
                 "--capture requested, but the guest never presented a DXGI swapchain frame",
@@ -2162,6 +2165,11 @@ mod x64_shared {
             .chunks_exact(4)
             .filter(|px| px[0] > 0 || px[1] > 0 || px[2] > 0)
             .count();
+        // Opaque DXGI swapchains ignore destination alpha (e.g., ClearColor/blend alpha = 0);
+        // force alpha=255 so saved PNG captures match what appears on screen.
+        for px in rgba.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
         let png_bytes = encode_png_rgba8(&rgba, cw, ch);
         let sha = sha256_hex(&png_bytes);
         if let Some(parent) = png_path.parent() {

@@ -4,30 +4,68 @@
 use super::barriers::transition_image_layout_for_queue;
 use super::descriptors::for_each_srv_texture_id;
 use super::ffi::{
-    VkClearDepthStencilValue, VkDescriptorPool, VkImageCopy, VK_ATTACHMENT_LOAD_OP_LOAD,
+    VkClearDepthStencilValue, VkConditionalRenderingBeginInfoEXT, VkDescriptorPool, VkImageCopy,
+    VK_ATTACHMENT_LOAD_OP_LOAD, VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT,
     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_INDEX_TYPE_UINT16, VK_INDEX_TYPE_UINT32,
     VK_PIPELINE_BIND_POINT_COMPUTE, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+    VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT,
 };
 use super::memory::GpuBufferRes;
-use super::timestamps::PendingQueryResolve;
+use super::timestamps::{
+    PendingQueryResolve, D3D12_QUERY_TYPE_BINARY_OCCLUSION, D3D12_QUERY_TYPE_OCCLUSION,
+    D3D12_QUERY_TYPE_TIMESTAMP,
+};
 use super::types::{D3d12ExecBoundSlot, D3d12ExecCommand, D3d12ExecQueueKind};
 use super::D3d12VkExecutor;
 use crate::vulkan::{
-    VkClearColorValue, VkClearValue, VkCommandBuffer, VkCommandPool, VkFlags,
+    FnWaitSemaphores, VkClearColorValue, VkClearValue, VkCommandBuffer, VkCommandPool, VkFlags,
     VkImageSubresourceLayers, VkImageSubresourceRange, VkQueue, VkRect2D,
-    VkRenderingAttachmentInfo, VkRenderingInfo, VkViewport, VK_ATTACHMENT_STORE_OP_STORE,
-    VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-    VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_UNDEFINED, VK_NULL_HANDLE,
-    VK_PIPELINE_BIND_POINT_GRAPHICS, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_SHARING_MODE_CONCURRENT, VK_SHARING_MODE_EXCLUSIVE,
+    VkRenderingAttachmentInfo, VkRenderingInfo, VkSemaphore, VkSemaphoreWaitInfo, VkViewport,
+    VK_ATTACHMENT_STORE_OP_STORE, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_DEPTH_BIT,
+    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    VK_IMAGE_LAYOUT_UNDEFINED, VK_NULL_HANDLE, VK_PIPELINE_BIND_POINT_GRAPHICS,
+    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+    VK_SHARING_MODE_CONCURRENT, VK_SHARING_MODE_EXCLUSIVE,
     VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_VAL, VK_STRUCTURE_TYPE_RENDERING_INFO_VAL,
-    VK_SUCCESS,
+    VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, VK_SUCCESS,
 };
 use al_core::{AlError, ErrorKind};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ptr;
+
+#[derive(Clone, Copy)]
+pub struct D3d12ExecFenceWaiter {
+    device: usize,
+    wait_fn: FnWaitSemaphores,
+    semaphore: VkSemaphore,
+    target_value: u64,
+}
+
+impl D3d12ExecFenceWaiter {
+    /// Blocks on the Vulkan timeline semaphore without holding any `D3d12VkExecutor` lock.
+    pub fn wait(&self) -> Result<(), AlError> {
+        let wait_info = VkSemaphoreWaitInfo {
+            s_type: VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            semaphore_count: 1,
+            p_semaphores: &self.semaphore,
+            p_values: &self.target_value,
+        };
+        let res =
+            unsafe { (self.wait_fn)(self.device as crate::vulkan::VkDevice, &wait_info, u64::MAX) };
+        if res != VK_SUCCESS {
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::d3d12_vk_exec",
+                format!("vkWaitSemaphores({}) failed: {res}", self.target_value),
+            ));
+        }
+        Ok(())
+    }
+}
 
 pub(super) struct PendingTimelineSubmit {
     pub queue_slot: usize,
@@ -36,6 +74,19 @@ pub(super) struct PendingTimelineSubmit {
     pub desc_pool: VkDescriptorPool,
     pub inline_ubos: Vec<GpuBufferRes>,
     pub completion_val: u64,
+}
+
+/// A Vulkan submission held briefly when multiple D3D12 queues share a single `VkQueue`
+/// (e.g., Mesa `llvmpipe`) and a wait fence has not yet been submitted on another D3D12 queue,
+/// preventing FIFO deadlock on the shared `VkQueue`.
+pub(super) struct DeferredQueueOp {
+    pub queue: D3d12ExecQueueKind,
+    pub pool: VkCommandPool,
+    pub cmd: VkCommandBuffer,
+    pub desc_pool: VkDescriptorPool,
+    pub inline_ubos: Vec<GpuBufferRes>,
+    pub wait_fences: Vec<(u64, u64)>,
+    pub signal_fences: Vec<(u64, u64)>,
 }
 
 pub(super) fn queue_kind_slot(kind: D3d12ExecQueueKind) -> usize {
@@ -140,6 +191,66 @@ impl D3d12VkExecutor {
         self.pending_submits = remaining;
     }
 
+    pub fn retire_completed(&mut self) {
+        self.retire_completed_submissions();
+    }
+
+    pub fn wait_queue_submissions(&mut self, queue_slot: usize) -> Result<(), AlError> {
+        if queue_slot < 3
+            && self.exec_tracker_seqs[queue_slot] > 0
+            && self
+                .pending_submits
+                .iter()
+                .any(|s| s.queue_slot == queue_slot)
+        {
+            self.vk_dev.wait_timeline_semaphore(
+                self.exec_tracker_sems[queue_slot],
+                self.exec_tracker_seqs[queue_slot],
+            )?;
+            self.retire_completed_submissions();
+        }
+        Ok(())
+    }
+
+    /// Returns a lock-free waiter for the latest pending submission on `queue`, if any remain
+    /// unretired on that specific queue slot, so callers can wait outside `vk_exec.lock()` without
+    /// blocking on other queues or risking cross-queue deadlocks.
+    pub fn queue_waiter(&self, queue: D3d12ExecQueueKind) -> Option<D3d12ExecFenceWaiter> {
+        let queue_slot = queue_kind_slot(queue);
+        if queue_slot < 3
+            && self.exec_tracker_seqs[queue_slot] > 0
+            && self
+                .pending_submits
+                .iter()
+                .any(|s| s.queue_slot == queue_slot)
+        {
+            Some(D3d12ExecFenceWaiter {
+                device: self.vk_dev.vk_device() as usize,
+                wait_fn: self.vk_dev.device_fns().wait_semaphores,
+                semaphore: self.exec_tracker_sems[queue_slot],
+                target_value: self.exec_tracker_seqs[queue_slot],
+            })
+        } else {
+            None
+        }
+    }
+
+    pub fn fence_waiter(
+        &self,
+        fence_id: u64,
+        target_value: u64,
+    ) -> Result<D3d12ExecFenceWaiter, AlError> {
+        let &(sem, _) = self.fences.get(&fence_id).ok_or_else(|| {
+            AlError::invalid_input("rhi::d3d12_vk_exec", format!("unknown fence {fence_id}"))
+        })?;
+        Ok(D3d12ExecFenceWaiter {
+            device: self.vk_dev.vk_device() as usize,
+            wait_fn: self.vk_dev.device_fns().wait_semaphores,
+            semaphore: sem,
+            target_value,
+        })
+    }
+
     pub fn wait_all_pending_submissions(&mut self) -> Result<(), AlError> {
         if !self.pending_submits.is_empty() {
             for slot in 0..3 {
@@ -192,6 +303,7 @@ impl D3d12VkExecutor {
                 entry.1 = value;
             }
         }
+        self.flush_ready_deferred_submits()?;
         self.retire_completed_submissions();
         Ok(())
     }
@@ -205,6 +317,125 @@ impl D3d12VkExecutor {
         Ok(())
     }
 
+    pub(super) fn vk_queue_is_shared(&self, queue: D3d12ExecQueueKind) -> bool {
+        let target = self.resolve_queue(queue).0;
+        [
+            D3d12ExecQueueKind::Direct,
+            D3d12ExecQueueKind::Compute,
+            D3d12ExecQueueKind::Copy,
+        ]
+        .into_iter()
+        .any(|other| other != queue && self.resolve_queue(other).0 == target)
+    }
+
+    fn deferred_wait_fences_ready(&self, wait_fences: &[(u64, u64)]) -> bool {
+        wait_fences.iter().all(|&(fid, val)| {
+            self.fences.get(&fid).is_some_and(|&(sem, last_sub)| {
+                last_sub >= val
+                    || self
+                        .vk_dev
+                        .timeline_semaphore_value(sem)
+                        .is_ok_and(|cur| cur >= val)
+            })
+        })
+    }
+
+    fn submit_ready_op(&mut self, op: DeferredQueueOp) -> Result<(), AlError> {
+        let queue_slot = queue_kind_slot(op.queue);
+        let (vk_queue, pool, wait_stage) = self.resolve_queue(op.queue);
+        let mut wait_pairs = Vec::with_capacity(op.wait_fences.len());
+        for &(fid, val) in &op.wait_fences {
+            let &(sem, _) = self.fences.get(&fid).ok_or_else(|| {
+                AlError::invalid_input("rhi::d3d12_vk_exec", format!("unknown wait fence {fid}"))
+            })?;
+            wait_pairs.push((sem, val, wait_stage));
+        }
+
+        let tracker_val = self.exec_tracker_seqs[queue_slot] + 1;
+        let mut signal_pairs = vec![(self.exec_tracker_sems[queue_slot], tracker_val)];
+        let mut signaled_user_fences: Vec<(u64, u64)> = Vec::new();
+        for &(fid, val) in &op.signal_fences {
+            let &(sem, last_submitted) = self.fences.get(&fid).ok_or_else(|| {
+                AlError::invalid_input("rhi::d3d12_vk_exec", format!("unknown signal fence {fid}"))
+            })?;
+            let cur = self
+                .vk_dev
+                .timeline_semaphore_value(sem)
+                .unwrap_or(0)
+                .max(last_submitted);
+            if val > cur {
+                signal_pairs.push((sem, val));
+                signaled_user_fences.push((fid, val));
+            }
+        }
+
+        if let Err(e) =
+            self.vk_dev
+                .submit_queue_timeline(vk_queue, op.cmd, &wait_pairs, &signal_pairs)
+        {
+            self.vk_dev.free_cmd_in_pool(pool, op.cmd);
+            return Err(e);
+        }
+        self.exec_tracker_seqs[queue_slot] = tracker_val;
+        for (fid, val) in signaled_user_fences {
+            if let Some(entry) = self.fences.get_mut(&fid) {
+                entry.1 = entry.1.max(val);
+            }
+        }
+        self.pending_submits.push(PendingTimelineSubmit {
+            queue_slot,
+            pool,
+            cmd: op.cmd,
+            desc_pool: op.desc_pool,
+            inline_ubos: op.inline_ubos,
+            completion_val: tracker_val,
+        });
+        Ok(())
+    }
+
+    fn flush_ready_deferred_submits(&mut self) -> Result<(), AlError> {
+        loop {
+            let mut progressed = false;
+            let mut idx = 0usize;
+            while idx < self.deferred_shared_submits.len() {
+                let q = self.deferred_shared_submits[idx].queue;
+                let is_head_for_q = !self.deferred_shared_submits[..idx]
+                    .iter()
+                    .any(|prior| prior.queue == q);
+                if is_head_for_q
+                    && self
+                        .deferred_wait_fences_ready(&self.deferred_shared_submits[idx].wait_fences)
+                {
+                    let op = self.deferred_shared_submits.remove(idx);
+                    self.submit_ready_op(op)?;
+                    progressed = true;
+                    continue;
+                }
+                idx += 1;
+            }
+            if !progressed {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn submit_or_defer_op(&mut self, op: DeferredQueueOp) -> Result<(), AlError> {
+        let queue_has_deferred = self
+            .deferred_shared_submits
+            .iter()
+            .any(|d| d.queue == op.queue);
+        let must_defer = self.vk_queue_is_shared(op.queue)
+            && (queue_has_deferred || !self.deferred_wait_fences_ready(&op.wait_fences));
+        if must_defer {
+            self.deferred_shared_submits.push(op);
+            return Ok(());
+        }
+        self.submit_ready_op(op)?;
+        self.flush_ready_deferred_submits()?;
+        Ok(())
+    }
+
     pub fn queue_signal(
         &mut self,
         queue: D3d12ExecQueueKind,
@@ -213,21 +444,20 @@ impl D3d12VkExecutor {
         signal_value: u64,
     ) -> Result<(), AlError> {
         self.retire_completed_submissions();
-        let queue_slot = queue_kind_slot(queue);
-        let (vk_queue, pool, wait_stage) = self.resolve_queue(queue);
-        let &(sig_sem, sig_last_submitted) =
-            self.fences.get(&signal_fence_id).ok_or_else(|| {
-                AlError::invalid_input(
+        let (_, pool, _) = self.resolve_queue(queue);
+        if !self.fences.contains_key(&signal_fence_id) {
+            return Err(AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                format!("unknown signal fence {signal_fence_id}"),
+            ));
+        }
+        for &(fid, _) in wait_fences {
+            if !self.fences.contains_key(&fid) {
+                return Err(AlError::invalid_input(
                     "rhi::d3d12_vk_exec",
-                    format!("unknown signal fence {signal_fence_id}"),
-                )
-            })?;
-        let mut wait_pairs = Vec::with_capacity(wait_fences.len());
-        for &(fid, val) in wait_fences {
-            let &(sem, _) = self.fences.get(&fid).ok_or_else(|| {
-                AlError::invalid_input("rhi::d3d12_vk_exec", format!("unknown wait fence {fid}"))
-            })?;
-            wait_pairs.push((sem, val, wait_stage));
+                    format!("unknown wait fence {fid}"),
+                ));
+            }
         }
 
         let cmd = self.vk_dev.alloc_and_begin_cmd_in_pool(pool)?;
@@ -240,41 +470,15 @@ impl D3d12VkExecutor {
                 format!("vkEndCommandBuffer(queue_signal) failed: {res}"),
             ));
         }
-
-        let tracker_val = self.exec_tracker_seqs[queue_slot] + 1;
-        let mut signal_pairs = vec![(self.exec_tracker_sems[queue_slot], tracker_val)];
-        let cur_fence = self
-            .vk_dev
-            .timeline_semaphore_value(sig_sem)
-            .unwrap_or(0)
-            .max(sig_last_submitted);
-        let will_signal_user_fence = signal_value > cur_fence;
-        if will_signal_user_fence {
-            signal_pairs.push((sig_sem, signal_value));
-        }
-
-        if let Err(e) = self
-            .vk_dev
-            .submit_queue_timeline(vk_queue, cmd, &wait_pairs, &signal_pairs)
-        {
-            self.vk_dev.free_cmd_in_pool(pool, cmd);
-            return Err(e);
-        }
-        self.exec_tracker_seqs[queue_slot] = tracker_val;
-        if will_signal_user_fence {
-            if let Some(entry) = self.fences.get_mut(&signal_fence_id) {
-                entry.1 = signal_value;
-            }
-        }
-        self.pending_submits.push(PendingTimelineSubmit {
-            queue_slot,
+        self.submit_or_defer_op(DeferredQueueOp {
+            queue,
             pool,
             cmd,
             desc_pool: VK_NULL_HANDLE,
             inline_ubos: Vec::new(),
-            completion_val: tracker_val,
-        });
-        Ok(())
+            wait_fences: wait_fences.to_vec(),
+            signal_fences: vec![(signal_fence_id, signal_value)],
+        })
     }
 
     pub(super) fn record_and_submit(
@@ -285,14 +489,14 @@ impl D3d12VkExecutor {
         wait_fences: &[(u64, u64)],
         signal_fences: &[(u64, u64)],
     ) -> Result<(usize, usize, usize, Vec<PendingQueryResolve>), AlError> {
-        let queue_slot = queue_kind_slot(queue_kind);
-        let (vk_queue, pool, wait_stage) = self.resolve_queue(queue_kind);
-        let mut wait_pairs = Vec::with_capacity(wait_fences.len());
-        for &(fid, val) in wait_fences {
-            let &(sem, _) = self.fences.get(&fid).ok_or_else(|| {
-                AlError::invalid_input("rhi::d3d12_vk_exec", format!("unknown wait fence {fid}"))
-            })?;
-            wait_pairs.push((sem, val, wait_stage));
+        let (_, pool, _) = self.resolve_queue(queue_kind);
+        for &(fid, _) in wait_fences {
+            if !self.fences.contains_key(&fid) {
+                return Err(AlError::invalid_input(
+                    "rhi::d3d12_vk_exec",
+                    format!("unknown wait fence {fid}"),
+                ));
+            }
         }
         for &(fid, _) in signal_fences {
             if !self.fences.contains_key(&fid) {
@@ -322,46 +526,16 @@ impl D3d12VkExecutor {
             ));
         }
 
-        let tracker_val = self.exec_tracker_seqs[queue_slot] + 1;
-        let mut signal_pairs = vec![(self.exec_tracker_sems[queue_slot], tracker_val)];
-        let mut signaled_user_fences: Vec<(u64, u64)> = Vec::new();
-        for &(fid, val) in signal_fences {
-            let &(sem, last_submitted) = self.fences.get(&fid).ok_or_else(|| {
-                self.vk_dev.free_cmd_in_pool(pool, vk_cmd);
-                AlError::invalid_input("rhi::d3d12_vk_exec", format!("unknown signal fence {fid}"))
-            })?;
-            let cur = self
-                .vk_dev
-                .timeline_semaphore_value(sem)
-                .unwrap_or(0)
-                .max(last_submitted);
-            if val > cur {
-                signal_pairs.push((sem, val));
-                signaled_user_fences.push((fid, val));
-            }
-        }
-        if let Err(e) =
-            self.vk_dev
-                .submit_queue_timeline(vk_queue, vk_cmd, &wait_pairs, &signal_pairs)
-        {
-            self.vk_dev.free_cmd_in_pool(pool, vk_cmd);
-            return Err(e);
-        }
-        self.exec_tracker_seqs[queue_slot] = tracker_val;
-        for (fid, val) in signaled_user_fences {
-            if let Some(entry) = self.fences.get_mut(&fid) {
-                entry.1 = entry.1.max(val);
-            }
-        }
         let inline_ubos = std::mem::take(&mut self.inline_ubo_bufs);
-        self.pending_submits.push(PendingTimelineSubmit {
-            queue_slot,
+        self.submit_or_defer_op(DeferredQueueOp {
+            queue: queue_kind,
             pool,
             cmd: vk_cmd,
             desc_pool: batch_pool,
             inline_ubos,
-            completion_val: tracker_val,
-        });
+            wait_fences: wait_fences.to_vec(),
+            signal_fences: signal_fences.to_vec(),
+        })?;
         Ok((draw_calls, compute_dispatches, vk_barriers, pending_queries))
     }
 
@@ -385,6 +559,9 @@ impl D3d12VkExecutor {
         let mut cur_rtvs: Vec<(u64, u32)> = Vec::new();
         let mut cur_dsv: Option<(u64, u32)> = None;
         let mut in_render_pass = false;
+        let mut deferred_occlusion_begins: Vec<(u64, u32, u32)> = Vec::new();
+        let mut active_occlusion_queries: Vec<(u64, u32, u32)> = Vec::new();
+        let mut cur_predication: Option<(u64, u64, u32)> = None;
         let mut cur_viewports: Vec<[f32; 6]> = Vec::new();
         let mut cur_scissors: Vec<[i32; 4]> = Vec::new();
         let mut cur_topology: u32 = 4; // TRIANGLELIST
@@ -395,8 +572,11 @@ impl D3d12VkExecutor {
             match command {
                 D3d12ExecCommand::SetRenderTargets { rtvs, dsv } => {
                     if in_render_pass {
-                        unsafe { (self.vk_dev.device_fns().cmd_end_rendering)(vk_cmd) };
-                        in_render_pass = false;
+                        self.end_render_pass_with_queries(
+                            vk_cmd,
+                            &mut in_render_pass,
+                            &mut active_occlusion_queries,
+                        );
                     }
                     cur_rtvs = rtvs.clone();
                     cur_dsv = *dsv;
@@ -420,8 +600,11 @@ impl D3d12VkExecutor {
                 }
                 D3d12ExecCommand::AliasingBarrier { after_id, .. } => {
                     if in_render_pass {
-                        unsafe { (self.vk_dev.device_fns().cmd_end_rendering)(vk_cmd) };
-                        in_render_pass = false;
+                        self.end_render_pass_with_queries(
+                            vk_cmd,
+                            &mut in_render_pass,
+                            &mut active_occlusion_queries,
+                        );
                     }
                     self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, &mut vk_barriers);
                     if *after_id != 0 {
@@ -429,6 +612,22 @@ impl D3d12VkExecutor {
                             after_img.current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
                         }
                     }
+                }
+                D3d12ExecCommand::BeginQuery {
+                    query_heap_id,
+                    query_type,
+                    index,
+                } => {
+                    self.record_begin_query(
+                        vk_cmd,
+                        &mut in_render_pass,
+                        &mut pre_reset_unused,
+                        &mut deferred_occlusion_begins,
+                        &mut active_occlusion_queries,
+                        *query_heap_id,
+                        *query_type,
+                        *index,
+                    );
                 }
                 D3d12ExecCommand::EndQuery {
                     query_heap_id,
@@ -440,6 +639,8 @@ impl D3d12VkExecutor {
                         &mut in_render_pass,
                         wrote_gpu_work,
                         &mut pre_reset_unused,
+                        &mut deferred_occlusion_begins,
+                        &mut active_occlusion_queries,
                         *query_heap_id,
                         *query_type,
                         *index,
@@ -454,15 +655,45 @@ impl D3d12VkExecutor {
                     dst_res_id,
                     aligned_dst_offset,
                 } => {
-                    pending_query_resolves.push(PendingQueryResolve {
-                        query_heap_id: *query_heap_id,
-                        query_type: *query_type,
-                        start_index: *start_index,
-                        num_queries: *num_queries,
-                        dst_res_id: *dst_res_id,
-                        aligned_dst_offset: *aligned_dst_offset,
-                        valid_bits: ts_valid_bits,
-                    });
+                    if *query_type == D3D12_QUERY_TYPE_OCCLUSION
+                        || *query_type == D3D12_QUERY_TYPE_BINARY_OCCLUSION
+                    {
+                        self.end_render_pass_with_queries(
+                            vk_cmd,
+                            &mut in_render_pass,
+                            &mut active_occlusion_queries,
+                        );
+                        self.record_resolve_occlusion_queries(
+                            vk_cmd,
+                            *query_heap_id,
+                            (*start_index, *num_queries),
+                            *dst_res_id,
+                            *aligned_dst_offset,
+                            &mut vk_barriers,
+                        );
+                        wrote_gpu_work = true;
+                    } else if *query_type == D3D12_QUERY_TYPE_TIMESTAMP {
+                        pending_query_resolves.push(PendingQueryResolve {
+                            query_heap_id: *query_heap_id,
+                            query_type: *query_type,
+                            start_index: *start_index,
+                            num_queries: *num_queries,
+                            dst_res_id: *dst_res_id,
+                            aligned_dst_offset: *aligned_dst_offset,
+                            valid_bits: ts_valid_bits,
+                        });
+                    }
+                }
+                D3d12ExecCommand::SetPredication {
+                    buffer_res_id,
+                    offset,
+                    op,
+                } => {
+                    cur_predication = if *buffer_res_id != 0 {
+                        Some((*buffer_res_id, *offset, *op))
+                    } else {
+                        None
+                    };
                 }
                 D3d12ExecCommand::ClearRtv {
                     resource_id,
@@ -470,8 +701,11 @@ impl D3d12VkExecutor {
                     color,
                 } => {
                     if in_render_pass {
-                        unsafe { (self.vk_dev.device_fns().cmd_end_rendering)(vk_cmd) };
-                        in_render_pass = false;
+                        self.end_render_pass_with_queries(
+                            vk_cmd,
+                            &mut in_render_pass,
+                            &mut active_occlusion_queries,
+                        );
                     }
                     if let Some(img) = self.images.get_mut(resource_id) {
                         let base = (*mip_slice).min(img.mip_levels.saturating_sub(1));
@@ -513,8 +747,11 @@ impl D3d12VkExecutor {
                     stencil,
                 } => {
                     if in_render_pass {
-                        unsafe { (self.vk_dev.device_fns().cmd_end_rendering)(vk_cmd) };
-                        in_render_pass = false;
+                        self.end_render_pass_with_queries(
+                            vk_cmd,
+                            &mut in_render_pass,
+                            &mut active_occlusion_queries,
+                        );
                     }
                     if let Some(img) = self.images.get_mut(resource_id) {
                         let base = (*mip_slice).min(img.mip_levels.saturating_sub(1));
@@ -560,8 +797,11 @@ impl D3d12VkExecutor {
                     num_bytes,
                 } => {
                     if in_render_pass {
-                        unsafe { (self.vk_dev.device_fns().cmd_end_rendering)(vk_cmd) };
-                        in_render_pass = false;
+                        self.end_render_pass_with_queries(
+                            vk_cmd,
+                            &mut in_render_pass,
+                            &mut active_occlusion_queries,
+                        );
                     }
                     self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, &mut vk_barriers);
                     if let (Some(dst), Some(src)) =
@@ -598,8 +838,11 @@ impl D3d12VkExecutor {
                     height,
                 } => {
                     if in_render_pass {
-                        unsafe { (self.vk_dev.device_fns().cmd_end_rendering)(vk_cmd) };
-                        in_render_pass = false;
+                        self.end_render_pass_with_queries(
+                            vk_cmd,
+                            &mut in_render_pass,
+                            &mut active_occlusion_queries,
+                        );
                     }
                     self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, &mut vk_barriers);
                     let src_buf = self
@@ -722,8 +965,11 @@ impl D3d12VkExecutor {
                     src_mip,
                 } => {
                     if in_render_pass {
-                        unsafe { (self.vk_dev.device_fns().cmd_end_rendering)(vk_cmd) };
-                        in_render_pass = false;
+                        self.end_render_pass_with_queries(
+                            vk_cmd,
+                            &mut in_render_pass,
+                            &mut active_occlusion_queries,
+                        );
                     }
                     self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, &mut vk_barriers);
                     let dst_buf = self
@@ -822,8 +1068,11 @@ impl D3d12VkExecutor {
                     src_mip,
                 } => {
                     if in_render_pass {
-                        unsafe { (self.vk_dev.device_fns().cmd_end_rendering)(vk_cmd) };
-                        in_render_pass = false;
+                        self.end_render_pass_with_queries(
+                            vk_cmd,
+                            &mut in_render_pass,
+                            &mut active_occlusion_queries,
+                        );
                     }
                     self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, &mut vk_barriers);
                     if dst_id != src_id
@@ -906,8 +1155,11 @@ impl D3d12VkExecutor {
                     z,
                 } => {
                     if in_render_pass {
-                        unsafe { (self.vk_dev.device_fns().cmd_end_rendering)(vk_cmd) };
-                        in_render_pass = false;
+                        self.end_render_pass_with_queries(
+                            vk_cmd,
+                            &mut in_render_pass,
+                            &mut active_occlusion_queries,
+                        );
                     }
                     self.bind_compute_pso_and_descriptors(
                         vk_cmd,
@@ -931,8 +1183,11 @@ impl D3d12VkExecutor {
                     arg_offset,
                 } => {
                     if in_render_pass {
-                        unsafe { (self.vk_dev.device_fns().cmd_end_rendering)(vk_cmd) };
-                        in_render_pass = false;
+                        self.end_render_pass_with_queries(
+                            vk_cmd,
+                            &mut in_render_pass,
+                            &mut active_occlusion_queries,
+                        );
                     }
                     self.bind_compute_pso_and_descriptors(
                         vk_cmd,
@@ -968,8 +1223,11 @@ impl D3d12VkExecutor {
                         })
                     });
                     if need_srv_transition && in_render_pass {
-                        unsafe { (self.vk_dev.device_fns().cmd_end_rendering)(vk_cmd) };
-                        in_render_pass = false;
+                        self.end_render_pass_with_queries(
+                            vk_cmd,
+                            &mut in_render_pass,
+                            &mut active_occlusion_queries,
+                        );
                     }
                     if !in_render_pass {
                         self.transition_srv_textures_to_shader_read(
@@ -1102,6 +1360,12 @@ impl D3d12VkExecutor {
                         };
                         unsafe { (self.vk_dev.device_fns().cmd_begin_rendering)(vk_cmd, &ri) };
                         in_render_pass = true;
+                        self.flush_deferred_occlusion_queries_in_pass(
+                            vk_cmd,
+                            &mut pre_reset_unused,
+                            &mut deferred_occlusion_begins,
+                            &mut active_occlusion_queries,
+                        );
                     }
 
                     let mut vb_strides = BTreeMap::new();
@@ -1187,6 +1451,36 @@ impl D3d12VkExecutor {
                             }
                         }
                     }
+
+                    let pred_active = if let (
+                        Some((pred_buf_id, pred_off, pred_op)),
+                        Some(begin_cr),
+                        Some(end_cr),
+                    ) = (
+                        cur_predication,
+                        self.fns.cmd_begin_conditional_rendering_ext,
+                        self.fns.cmd_end_conditional_rendering_ext,
+                    ) {
+                        if let Some(pred_buf) = self.buffers.get(&pred_buf_id) {
+                            let info = VkConditionalRenderingBeginInfoEXT {
+                                s_type: VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT,
+                                p_next: ptr::null(),
+                                buffer: pred_buf.buffer,
+                                offset: pred_off,
+                                flags: if pred_op != 0 {
+                                    VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT
+                                } else {
+                                    0
+                                },
+                            };
+                            unsafe { begin_cr(vk_cmd, &info) };
+                            Some(end_cr)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
 
                     match command {
                         D3d12ExecCommand::DrawInstanced {
@@ -1277,15 +1571,20 @@ impl D3d12VkExecutor {
                         }
                         _ => unreachable!(),
                     }
+                    if let Some(end_cr) = pred_active {
+                        unsafe { end_cr(vk_cmd) };
+                    }
                     draw_calls += 1;
                     wrote_gpu_work = true;
                 }
             }
         }
 
-        if in_render_pass {
-            unsafe { (self.vk_dev.device_fns().cmd_end_rendering)(vk_cmd) };
-        }
+        self.end_render_pass_with_queries(
+            vk_cmd,
+            &mut in_render_pass,
+            &mut active_occlusion_queries,
+        );
         Ok((
             draw_calls,
             compute_dispatches,

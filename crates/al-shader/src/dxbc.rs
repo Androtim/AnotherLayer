@@ -35,6 +35,7 @@ const SM5_OP_AND: u16 = 0x01;
 const SM5_OP_BREAK: u16 = 0x02;
 const SM5_OP_BREAKC: u16 = 0x03;
 const SM5_OP_CONTINUE: u16 = 0x0B;
+const SM5_OP_CUT: u16 = 0x09;
 const SM5_OP_CONTINUEC: u16 = 0x0C;
 const SM5_OP_DISCARD: u16 = 0x0D;
 const SM5_OP_DIV: u16 = 0x0E;
@@ -42,6 +43,7 @@ const SM5_OP_DP2: u16 = 0x0F;
 const SM5_OP_DP3: u16 = 0x10;
 const SM5_OP_DP4: u16 = 0x11;
 const SM5_OP_ELSE: u16 = 0x12;
+const SM5_OP_EMIT: u16 = 0x13;
 const SM5_OP_EQ: u16 = 0x14;
 const SM5_OP_ENDIF: u16 = 0x15;
 const SM5_OP_ENDLOOP: u16 = 0x16;
@@ -102,6 +104,9 @@ const SM5_OP_XOR: u16 = 0x57;
 const SM5_OP_DCL_RESOURCE: u16 = 0x58;
 const SM5_OP_DCL_CONSTANT_BUFFER: u16 = 0x59;
 const SM5_OP_DCL_SAMPLER: u16 = 0x5A;
+const SM5_OP_DCL_OUTPUT_TOPOLOGY: u16 = 0x5C;
+const SM5_OP_DCL_INPUT_PRIMITIVE: u16 = 0x5D;
+const SM5_OP_DCL_MAX_OUTPUT_VERTEX_COUNT: u16 = 0x5E;
 const SM5_OP_DCL_INPUT: u16 = 0x5F;
 const SM5_OP_DCL_INPUT_SGV: u16 = 0x60;
 const SM5_OP_DCL_INPUT_SIV: u16 = 0x61;
@@ -113,6 +118,9 @@ const SM5_OP_DCL_OUTPUT_SGV: u16 = 0x66;
 const SM5_OP_DCL_OUTPUT_SIV: u16 = 0x67;
 const SM5_OP_DCL_TEMPS: u16 = 0x68;
 const SM5_OP_DCL_GLOBAL_FLAGS: u16 = 0x6A;
+const SM5_OP_EMIT_STREAM: u16 = 0x75;
+const SM5_OP_CUT_STREAM: u16 = 0x76;
+const SM5_OP_EMIT_THEN_CUT_STREAM: u16 = 0x77;
 const SM5_OP_RCP: u16 = 0x81;
 const SM5_OP_COUNTBITS: u16 = 0x86;
 const SM5_OP_FIRSTBIT_HI: u16 = 0x87;
@@ -121,6 +129,7 @@ const SM5_OP_UBFE: u16 = 0x8A;
 const SM5_OP_IBFE: u16 = 0x8B;
 const SM5_OP_BFI: u16 = 0x8C;
 const SM5_OP_BFREV: u16 = 0x8D;
+const SM5_OP_DCL_STREAM: u16 = 0x8F;
 const SM5_OP_DCL_THREAD_GROUP: u16 = 0x9B;
 const SM5_OP_DCL_UAV_STRUCTURED: u16 = 0x9E;
 const SM5_OP_DCL_TGSM_STRUCTURED: u16 = 0xA0;
@@ -337,6 +346,15 @@ pub enum Sm5Opcode {
     DclOutputSiv,
     DclTemps,
     DclThreadGroup,
+    DclGsInputPrimitive,
+    DclOutputTopology,
+    DclMaxOutputVertexCount,
+    DclStream,
+    Emit,
+    Cut,
+    EmitStream,
+    CutStream,
+    EmitThenCutStream,
     Break,
     Breakc,
     Continue,
@@ -950,9 +968,18 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_USHR => Sm5Opcode::Ushr,
         SM5_OP_UTOF => Sm5Opcode::Utof,
         SM5_OP_XOR => Sm5Opcode::Xor,
+        SM5_OP_CUT => Sm5Opcode::Cut,
+        SM5_OP_EMIT => Sm5Opcode::Emit,
         SM5_OP_DCL_RESOURCE => Sm5Opcode::DclResource,
         SM5_OP_DCL_CONSTANT_BUFFER => Sm5Opcode::DclConstantBuffer,
         SM5_OP_DCL_SAMPLER => Sm5Opcode::DclSampler,
+        SM5_OP_DCL_OUTPUT_TOPOLOGY => Sm5Opcode::DclOutputTopology,
+        SM5_OP_DCL_INPUT_PRIMITIVE => Sm5Opcode::DclGsInputPrimitive,
+        SM5_OP_DCL_MAX_OUTPUT_VERTEX_COUNT => Sm5Opcode::DclMaxOutputVertexCount,
+        SM5_OP_DCL_STREAM => Sm5Opcode::DclStream,
+        SM5_OP_EMIT_STREAM => Sm5Opcode::EmitStream,
+        SM5_OP_CUT_STREAM => Sm5Opcode::CutStream,
+        SM5_OP_EMIT_THEN_CUT_STREAM => Sm5Opcode::EmitThenCutStream,
         SM5_OP_DCL_INPUT => Sm5Opcode::DclInput,
         SM5_OP_DCL_INPUT_SGV => Sm5Opcode::DclInputSgv,
         SM5_OP_DCL_INPUT_SIV => Sm5Opcode::DclInputSiv,
@@ -1206,6 +1233,8 @@ pub fn parse_sm5_program(payload: &[u8]) -> Result<Sm5Program, AlError> {
         match opcode {
             Sm5Opcode::DclGlobalFlags
             | Sm5Opcode::Ret
+            | Sm5Opcode::Emit
+            | Sm5Opcode::Cut
             | Sm5Opcode::Break
             | Sm5Opcode::Continue
             | Sm5Opcode::Else
@@ -1213,7 +1242,11 @@ pub fn parse_sm5_program(payload: &[u8]) -> Result<Sm5Program, AlError> {
             | Sm5Opcode::Endloop
             | Sm5Opcode::Loop
             | Sm5Opcode::Sync => {}
-            Sm5Opcode::DclTemps | Sm5Opcode::DclThreadGroup => {
+            Sm5Opcode::DclTemps
+            | Sm5Opcode::DclThreadGroup
+            | Sm5Opcode::DclGsInputPrimitive
+            | Sm5Opcode::DclOutputTopology
+            | Sm5Opcode::DclMaxOutputVertexCount => {
                 while cursor < inst_end {
                     scalar_args.push(words[cursor]);
                     cursor += 1;

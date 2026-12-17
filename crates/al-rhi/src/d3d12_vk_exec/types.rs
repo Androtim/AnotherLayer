@@ -129,6 +129,8 @@ pub fn compile_shader_container_to_spirv(
 /// Offset applied to pixel-shader SPIR-V Set 0 bindings so VS/CS (`0..99`) and PS (`100..199`)
 /// bindings never collide at identical HLSL register indices.
 pub const PS_SPIRV_BINDING_OFFSET: u32 = 100;
+/// Offset applied to geometry-shader SPIR-V Set 0 bindings (`200..299`).
+pub const GS_SPIRV_BINDING_OFFSET: u32 = 200;
 
 pub(super) fn binding_kind_to_exec_code(kind: al_shader::DxbcBindingKind) -> u32 {
     match kind {
@@ -172,6 +174,7 @@ pub struct D3d12ExecInputElement {
 pub struct D3d12ExecGraphicsPsoSpec {
     pub id: u64,
     pub vs_spirv: Vec<u32>,
+    pub gs_spirv: Option<Vec<u32>>,
     pub ps_spirv: Option<Vec<u32>>,
     pub bindings: Vec<D3d12ExecShaderBindingSpec>,
     pub vs_inputs: Vec<(String, u32, u32)>,
@@ -293,6 +296,7 @@ impl D3d12ExecGraphicsPsoSpec {
             Self {
                 id,
                 vs_spirv: vs.spirv.words,
+                gs_spirv: None,
                 ps_spirv,
                 bindings,
                 vs_inputs,
@@ -518,6 +522,11 @@ pub enum D3d12ExecCommand {
         before_id: u64,
         after_id: u64,
     },
+    BeginQuery {
+        query_heap_id: u64,
+        query_type: u32,
+        index: u32,
+    },
     EndQuery {
         query_heap_id: u64,
         query_type: u32,
@@ -530,6 +539,11 @@ pub enum D3d12ExecCommand {
         num_queries: u32,
         dst_res_id: u64,
         aligned_dst_offset: u64,
+    },
+    SetPredication {
+        buffer_res_id: u64,
+        offset: u64,
+        op: u32,
     },
 }
 

@@ -135,6 +135,8 @@ const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT: u32 = 1_00
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR: u32 = 1_000_150_013;
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceRayQueryFeaturesKHR.html
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR: u32 = 1_000_348_013;
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceConditionalRenderingFeaturesEXT.html
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT: u32 = 1_000_081_001;
 
 // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceType.html
 const VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: u32 = 1;
@@ -500,6 +502,14 @@ pub(crate) struct VkPhysicalDeviceRayQueryFeaturesKHR {
     pub(crate) s_type: u32,
     pub(crate) p_next: *mut c_void,
     pub(crate) ray_query: VkBool32,
+}
+
+#[repr(C)]
+pub(crate) struct VkPhysicalDeviceConditionalRenderingFeaturesEXT {
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *mut c_void,
+    pub(crate) conditional_rendering: VkBool32,
+    pub(crate) inherited_conditional_rendering: VkBool32,
 }
 
 #[repr(C)]
@@ -1100,7 +1110,7 @@ type FnSignalSemaphore =
     unsafe extern "system" fn(VkDevice, *const VkSemaphoreSignalInfo) -> VkResult;
 type FnGetSemaphoreCounterValue =
     unsafe extern "system" fn(VkDevice, VkSemaphore, *mut u64) -> VkResult;
-type FnWaitSemaphores =
+pub(crate) type FnWaitSemaphores =
     unsafe extern "system" fn(VkDevice, *const VkSemaphoreWaitInfo, u64) -> VkResult;
 type FnCreateFence = unsafe extern "system" fn(
     VkDevice,
@@ -1445,6 +1455,7 @@ pub struct VulkanAdapterInfo {
     pub vk_khr_swapchain: bool,
     pub vk_ext_hdr_metadata: bool,
     pub draw_indirect_count: bool,
+    pub conditional_rendering: bool,
     pub capabilities: VulkanCapabilities,
 }
 
@@ -1707,8 +1718,12 @@ pub(crate) fn inspect_physical_device(
     props2.p_next = (&raw mut id_props).cast();
     unsafe { (fns.get_physical_device_properties2)(phys, &mut props2) };
 
+    let mut cond_feats: VkPhysicalDeviceConditionalRenderingFeaturesEXT = unsafe { zeroed() };
+    cond_feats.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT;
+
     let mut rq_feats: VkPhysicalDeviceRayQueryFeaturesKHR = unsafe { zeroed() };
     rq_feats.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+    rq_feats.p_next = (&raw mut cond_feats).cast();
 
     let mut accel_feats: VkPhysicalDeviceAccelerationStructureFeaturesKHR = unsafe { zeroed() };
     accel_feats.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
@@ -1774,6 +1789,8 @@ pub(crate) fn inspect_physical_device(
         && rq_feats.ray_query == VK_TRUE;
     let subgroup_size_control =
         vk13.subgroup_size_control == VK_TRUE || has_ext("VK_EXT_subgroup_size_control");
+    let conditional_rendering =
+        has_ext("VK_EXT_conditional_rendering") && cond_feats.conditional_rendering == VK_TRUE;
 
     let caps = VulkanCapabilities {
         api_version_major: major,
@@ -1922,6 +1939,7 @@ pub(crate) fn inspect_physical_device(
         vk_khr_swapchain,
         vk_ext_hdr_metadata,
         draw_indirect_count: vk12.draw_indirect_count == VK_TRUE,
+        conditional_rendering,
         capabilities: caps,
     };
     let dynamic_rendering = vk13.dynamic_rendering == VK_TRUE;
@@ -2507,6 +2525,13 @@ impl VulkanDevice {
             ext_names.push(c"VK_KHR_swapchain".as_ptr().cast());
         }
 
+        let mut cond_enable: VkPhysicalDeviceConditionalRenderingFeaturesEXT = unsafe { zeroed() };
+        cond_enable.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT;
+        cond_enable.conditional_rendering = VkBool32::from(adapter_info.conditional_rendering);
+        if adapter_info.conditional_rendering {
+            ext_names.push(c"VK_EXT_conditional_rendering".as_ptr().cast());
+        }
+
         let ray_tracing_enabled = adapter_info.ray_tracing_supported;
         if ray_tracing_enabled {
             ext_names.push(c"VK_KHR_acceleration_structure".as_ptr().cast());
@@ -2558,9 +2583,17 @@ impl VulkanDevice {
 
         let mut vk13_enable: VkPhysicalDeviceVulkan13Features = unsafe { zeroed() };
         vk13_enable.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
-        if ray_tracing_enabled {
-            vk13_enable.p_next = (&raw mut accel_enable).cast();
+        let mut vk13_next: *mut c_void = ptr::null_mut();
+        if adapter_info.conditional_rendering {
+            cond_enable.p_next = vk13_next;
+            vk13_next = (&raw mut cond_enable).cast();
         }
+        if ray_tracing_enabled {
+            rq_enable.p_next = vk13_next;
+            accel_enable.p_next = (&raw mut rq_enable).cast();
+            vk13_next = (&raw mut accel_enable).cast();
+        }
+        vk13_enable.p_next = vk13_next;
         vk13_enable.dynamic_rendering = if dynamic_rendering { VK_TRUE } else { VK_FALSE };
         vk13_enable.synchronization2 = VK_TRUE;
 
@@ -2603,6 +2636,7 @@ impl VulkanDevice {
             0,  // robustBufferAccess
             1,  // fullDrawIndexUint32
             3,  // independentBlend
+            4,  // geometryShader
             9,  // multiDrawIndirect
             10, // drawIndirectFirstInstance
             11, // depthClamp
@@ -2794,6 +2828,11 @@ impl VulkanDevice {
     #[must_use]
     pub const fn supports_draw_indirect_count(&self) -> bool {
         self.adapter_info.draw_indirect_count
+    }
+
+    #[must_use]
+    pub const fn supports_conditional_rendering(&self) -> bool {
+        self.adapter_info.conditional_rendering
     }
 
     #[must_use]

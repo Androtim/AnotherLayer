@@ -27,12 +27,15 @@ pub(super) const VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO: u32 = 33;
 pub(super) const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO: u32 = 34;
 pub(super) const VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET: u32 = 35;
 pub(super) const VK_STRUCTURE_TYPE_MEMORY_BARRIER: u32 = 46;
+pub(super) const VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT: u32 = 1_000_081_002;
 pub(super) const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO: u32 =
     1_000_161_000;
 
 pub(super) const VK_INCOMPLETE: i32 = 5;
 
+pub(super) const VK_QUERY_TYPE_OCCLUSION: u32 = 0;
 pub(super) const VK_QUERY_TYPE_TIMESTAMP: u32 = 2;
+pub(super) const VK_QUERY_CONTROL_PRECISE_BIT: VkFlags = 0x0000_0001;
 pub(super) const VK_QUERY_RESULT_64_BIT: u32 = 0x0000_0001;
 pub(super) const VK_QUERY_RESULT_WAIT_BIT: u32 = 0x0000_0002;
 
@@ -51,18 +54,23 @@ pub(super) const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: u32 = 7;
 pub(super) const VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: u32 = 5;
 pub(super) const VK_ATTACHMENT_LOAD_OP_LOAD: u32 = 0;
 pub(super) const VK_PIPELINE_BIND_POINT_COMPUTE: u32 = 1;
+pub(super) const VK_SHADER_STAGE_GEOMETRY_BIT: VkFlags = 0x0000_0008;
 pub(super) const VK_SHADER_STAGE_COMPUTE_BIT: VkFlags = 0x0000_0020;
 pub(super) const VK_SHADER_STAGE_ALL_GRAPHICS: VkFlags = 0x0000_001F;
 pub(super) const VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT: VkFlags = 0x0000_2000;
 pub(super) const VK_PIPELINE_STAGE_ALL_COMMANDS_BIT: VkFlags = 0x0001_0000;
+pub(super) const VK_PIPELINE_STAGE_CONDITIONAL_RENDERING_BIT_EXT: VkFlags = 0x0004_0000;
 pub(super) const VK_ACCESS_MEMORY_READ_BIT: VkFlags = 0x0000_8000;
 pub(super) const VK_ACCESS_MEMORY_WRITE_BIT: VkFlags = 0x0001_0000;
+pub(super) const VK_ACCESS_CONDITIONAL_RENDERING_READ_BIT_EXT: VkFlags = 0x0010_0000;
 pub(super) const VK_ACCESS_UNIFORM_READ_BIT: VkFlags = 0x0000_0008;
 pub(super) const VK_ACCESS_SHADER_READ_BIT: VkFlags = 0x0000_0020;
 pub(super) const VK_ACCESS_SHADER_WRITE_BIT: VkFlags = 0x0000_0040;
 pub(super) const VK_ACCESS_COLOR_ATTACHMENT_READ_BIT: VkFlags = 0x0000_0080;
 pub(super) const VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT: VkFlags = 0x0000_0010;
 pub(super) const VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT: VkFlags = 0x0000_0100;
+pub(super) const VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT: VkFlags = 0x0000_0200;
+pub(super) const VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT: VkFlags = 0x0000_0001;
 
 pub(super) const VK_FORMAT_R32_UINT: u32 = 98;
 pub(super) const VK_FORMAT_R32_SFLOAT: u32 = 100;
@@ -81,9 +89,19 @@ pub(super) const VK_CULL_MODE_BACK_BIT: VkFlags = 2;
 pub(super) const VK_FRONT_FACE_COUNTER_CLOCKWISE: u32 = 0;
 pub(super) const VK_FRONT_FACE_CLOCKWISE: u32 = 1;
 
+pub(super) const VK_PRIMITIVE_TOPOLOGY_POINT_LIST: u32 = 0;
 pub(super) const VK_PRIMITIVE_TOPOLOGY_LINE_LIST: u32 = 1;
 pub(super) const VK_PRIMITIVE_TOPOLOGY_LINE_STRIP: u32 = 2;
 pub(super) const VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP: u32 = 4;
+
+#[repr(C)]
+pub(super) struct VkConditionalRenderingBeginInfoEXT {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub buffer: VkBuffer,
+    pub offset: VkDeviceSize,
+    pub flags: VkFlags,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -309,6 +327,22 @@ pub(super) type FnDestroyQueryPool =
     unsafe extern "system" fn(VkDevice, VkQueryPool, *const c_void);
 pub(super) type FnCmdResetQueryPool =
     unsafe extern "system" fn(VkCommandBuffer, VkQueryPool, u32, u32);
+pub(super) type FnCmdBeginQuery =
+    unsafe extern "system" fn(VkCommandBuffer, VkQueryPool, u32, VkFlags);
+pub(super) type FnCmdEndQuery = unsafe extern "system" fn(VkCommandBuffer, VkQueryPool, u32);
+pub(super) type FnCmdCopyQueryPoolResults = unsafe extern "system" fn(
+    VkCommandBuffer,
+    VkQueryPool,
+    u32,
+    u32,
+    VkBuffer,
+    VkDeviceSize,
+    VkDeviceSize,
+    VkFlags,
+);
+pub(super) type FnCmdBeginConditionalRenderingEXT =
+    unsafe extern "system" fn(VkCommandBuffer, *const VkConditionalRenderingBeginInfoEXT);
+pub(super) type FnCmdEndConditionalRenderingEXT = unsafe extern "system" fn(VkCommandBuffer);
 pub(super) type FnCmdWriteTimestamp =
     unsafe extern "system" fn(VkCommandBuffer, VkFlags, VkQueryPool, u32);
 pub(super) type FnGetQueryPoolResults = unsafe extern "system" fn(
@@ -363,6 +397,11 @@ pub(super) struct D3d12VkFns {
     pub create_query_pool: FnCreateQueryPool,
     pub destroy_query_pool: FnDestroyQueryPool,
     pub cmd_reset_query_pool: FnCmdResetQueryPool,
+    pub cmd_begin_query: FnCmdBeginQuery,
+    pub cmd_end_query: FnCmdEndQuery,
+    pub cmd_copy_query_pool_results: FnCmdCopyQueryPoolResults,
+    pub cmd_begin_conditional_rendering_ext: Option<FnCmdBeginConditionalRenderingEXT>,
+    pub cmd_end_conditional_rendering_ext: Option<FnCmdEndConditionalRenderingEXT>,
     pub cmd_write_timestamp: FnCmdWriteTimestamp,
     pub get_query_pool_results: FnGetQueryPoolResults,
     pub cmd_dispatch: FnCmdDispatch,
@@ -380,6 +419,7 @@ impl D3d12VkFns {
         let gdpa = vk_dev.instance_fns().get_device_proc_addr;
         let dev = vk_dev.vk_device();
         let allow_count = vk_dev.supports_draw_indirect_count();
+        let allow_cond = vk_dev.supports_conditional_rendering();
         Ok(Self {
             create_sampler: device_proc(gdpa, dev, b"vkCreateSampler\0")?,
             destroy_sampler: device_proc(gdpa, dev, b"vkDestroySampler\0")?,
@@ -401,6 +441,19 @@ impl D3d12VkFns {
             create_query_pool: device_proc(gdpa, dev, b"vkCreateQueryPool\0")?,
             destroy_query_pool: device_proc(gdpa, dev, b"vkDestroyQueryPool\0")?,
             cmd_reset_query_pool: device_proc(gdpa, dev, b"vkCmdResetQueryPool\0")?,
+            cmd_begin_query: device_proc(gdpa, dev, b"vkCmdBeginQuery\0")?,
+            cmd_end_query: device_proc(gdpa, dev, b"vkCmdEndQuery\0")?,
+            cmd_copy_query_pool_results: device_proc(gdpa, dev, b"vkCmdCopyQueryPoolResults\0")?,
+            cmd_begin_conditional_rendering_ext: if allow_cond {
+                device_proc(gdpa, dev, b"vkCmdBeginConditionalRenderingEXT\0").ok()
+            } else {
+                None
+            },
+            cmd_end_conditional_rendering_ext: if allow_cond {
+                device_proc(gdpa, dev, b"vkCmdEndConditionalRenderingEXT\0").ok()
+            } else {
+                None
+            },
             cmd_write_timestamp: device_proc(gdpa, dev, b"vkCmdWriteTimestamp\0")?,
             get_query_pool_results: device_proc(gdpa, dev, b"vkGetQueryPoolResults\0")?,
             cmd_dispatch: device_proc(gdpa, dev, b"vkCmdDispatch\0")?,
@@ -526,6 +579,7 @@ pub(super) fn d3d12_blend_op_to_vk(op: u32) -> u32 {
 
 pub(super) fn d3d12_topology_to_vk(topo: u32) -> u32 {
     match topo {
+        1 => VK_PRIMITIVE_TOPOLOGY_POINT_LIST,
         2 => VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
         3 => VK_PRIMITIVE_TOPOLOGY_LINE_STRIP,
         5 => VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,

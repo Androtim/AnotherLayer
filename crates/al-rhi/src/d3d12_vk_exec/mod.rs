@@ -21,6 +21,7 @@ pub use cache::{
     resolve_cache_root, ExecCacheStats, ExecDiskCache, PipelineCacheDeviceKey,
     DEFAULT_EXEC_SHADER_COMPILER_TAG,
 };
+pub use submit::D3d12ExecFenceWaiter;
 pub use timestamps::{
     ticks_to_ms, ticks_to_ns, ticks_to_seconds, timestamp_delta_ticks, timestamp_frequency_hz,
     valid_timestamp_mask, D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP,
@@ -33,7 +34,7 @@ pub use types::{
     D3d12ExecHeapSpec, D3d12ExecInputElement, D3d12ExecQueueKind, D3d12ExecResolvedBinding,
     D3d12ExecResolvedQuery, D3d12ExecResourceKind, D3d12ExecResourceSpec,
     D3d12ExecShaderBindingSpec, D3d12ShaderContainerKind, SwapchainEventTuple,
-    PS_SPIRV_BINDING_OFFSET,
+    GS_SPIRV_BINDING_OFFSET, PS_SPIRV_BINDING_OFFSET,
 };
 
 use cache::{
@@ -50,7 +51,7 @@ use ffi::{
 };
 use memory::{GpuBufferRes, GpuHeapRes, GpuImageRes};
 use pipelines::{CachedComputePipe, CachedGraphicsPsoData, GfxPipelineKey};
-use submit::PendingTimelineSubmit;
+use submit::{DeferredQueueOp, PendingTimelineSubmit};
 use timestamps::GpuQueryHeapRes;
 
 use crate::vulkan::{
@@ -81,6 +82,7 @@ pub struct D3d12VkExecutor {
     exec_tracker_sems: [VkSemaphore; 3],
     exec_tracker_seqs: [u64; 3],
     pending_submits: Vec<PendingTimelineSubmit>,
+    deferred_shared_submits: Vec<DeferredQueueOp>,
     heaps: BTreeMap<u64, GpuHeapRes>,
     /// Fence ID -> (VkSemaphore, highest submitted/signaled timeline value).
     fences: BTreeMap<u64, (VkSemaphore, u64)>,
@@ -195,6 +197,7 @@ impl D3d12VkExecutor {
             exec_tracker_sems,
             exec_tracker_seqs: [0; 3],
             pending_submits: Vec::new(),
+            deferred_shared_submits: Vec::new(),
             heaps: BTreeMap::new(),
             fences: BTreeMap::new(),
             query_heaps: BTreeMap::new(),
@@ -363,7 +366,7 @@ impl D3d12VkExecutor {
         ),
         AlError,
     > {
-        self.wait_all_pending_submissions()?;
+        self.wait_queue_submissions(0)?;
         let src = if backbuffer_res_id != 0 && self.images.contains_key(&backbuffer_res_id) {
             let view = self.get_or_create_view_for_id(backbuffer_res_id, 0, 1)?;
             let img = self.images.get(&backbuffer_res_id).expect("image present");
@@ -453,7 +456,7 @@ impl D3d12VkExecutor {
             self.ensure_resource(res)?;
         }
         if !upload_data.is_empty() {
-            self.wait_all_pending_submissions()?;
+            self.wait_queue_submissions(submit::queue_kind_slot(queue_kind))?;
             for &(res_id, bytes) in upload_data {
                 self.upload_bytes_to_buffer(res_id, bytes)?;
             }
@@ -575,7 +578,7 @@ impl D3d12VkExecutor {
         };
 
         if sync_wait || !readback_targets.is_empty() || !pending_queries.is_empty() {
-            self.wait_all_pending_submissions()?;
+            self.wait_queue_submissions(submit::queue_kind_slot(queue_kind))?;
         }
 
         let resolved_queries = if pending_queries.is_empty() {
@@ -656,11 +659,26 @@ impl Drop for D3d12VkExecutor {
                     }
                 }
             }
+            for sub in self.deferred_shared_submits.drain(..) {
+                self.vk_dev.free_cmd_in_pool(sub.pool, sub.cmd);
+                if sub.desc_pool != VK_NULL_HANDLE {
+                    (self.fns.destroy_descriptor_pool)(dev, sub.desc_pool, ptr::null());
+                }
+                for b in sub.inline_ubos {
+                    (dfns.destroy_buffer)(dev, b.buffer, ptr::null());
+                    if b.owns_memory {
+                        (dfns.free_memory)(dev, b.memory, ptr::null());
+                    }
+                }
+            }
             for &p in self.gfx_pipelines.values() {
                 (dfns.destroy_pipeline)(dev, p, ptr::null());
             }
             for pso in self.gfx_pso_data.values() {
                 (dfns.destroy_shader_module)(dev, pso.vs_mod, ptr::null());
+                if let Some(gs) = pso.gs_mod {
+                    (dfns.destroy_shader_module)(dev, gs, ptr::null());
+                }
                 if let Some(ps) = pso.ps_mod {
                     (dfns.destroy_shader_module)(dev, ps, ptr::null());
                 }
@@ -932,6 +950,7 @@ mod tests {
         let gfx_pso = D3d12ExecGraphicsPsoSpec {
             id: 100,
             vs_spirv: vs.spirv.words,
+            gs_spirv: None,
             ps_spirv: Some(ps.spirv.words),
             bindings: gfx_bindings,
             vs_inputs: vec![("POSITION".to_owned(), 0, 0), ("TEXCOORD".to_owned(), 0, 1)],
@@ -1751,6 +1770,7 @@ float4 PS_UpscaleEasuRcas(QuadOut i) : SV_TARGET {
         let spec = D3d12ExecGraphicsPsoSpec {
             id: 9001,
             vs_spirv: vs.spirv.words,
+            gs_spirv: None,
             ps_spirv: Some(ps.spirv.words),
             bindings: gfx_bindings,
             input_elements: Vec::new(),
@@ -1877,5 +1897,330 @@ float4 PSMain() : SV_TARGET { return tint; }
             exec.get_or_create_graphics_pipeline(9002, &BTreeMap::new(), 4, &[28], 0)
                 .expect("compile split-visibility b0 pipeline");
         }
+    }
+
+    #[test]
+    fn geometry_shader_point_list_and_cross_queue_waiter_and_occlusion_work() {
+        assert_eq!(
+            ffi::d3d12_topology_to_vk(1),
+            ffi::VK_PRIMITIVE_TOPOLOGY_POINT_LIST
+        );
+        assert_eq!(GS_SPIRV_BINDING_OFFSET, 200);
+
+        let _gpu_guard = crate::gpu_test_lock();
+        let Ok(vk_dev) = VulkanDevice::new_best_hardware_wsi(None) else {
+            return;
+        };
+        let exec_mtx =
+            std::sync::Arc::new(Mutex::new(D3d12VkExecutor::new(vk_dev).expect("executor")));
+
+        // 1. Cross-queue lock-free waiter test: Compute waits on Direct fence 1001->1,
+        // Compute signals 1002->1; background thread waits via `fence_waiter` without holding lock.
+        let waiter = {
+            let mut exec = exec_mtx.lock().unwrap();
+            exec.create_fence(1001, 0).expect("fence 1001");
+            exec.create_fence(1002, 0).expect("fence 1002");
+            exec.queue_signal(D3d12ExecQueueKind::Compute, &[(1001, 1)], 1002, 1)
+                .expect("compute waits on 1001 and signals 1002");
+            exec.fence_waiter(1002, 1).expect("extract fence waiter")
+        };
+        let wait_thread = std::thread::spawn(move || waiter.wait());
+        {
+            let mut exec = exec_mtx.lock().unwrap();
+            exec.queue_signal(D3d12ExecQueueKind::Direct, &[], 1001, 1)
+                .expect("direct signals 1001");
+        }
+        wait_thread
+            .join()
+            .expect("join waiter thread")
+            .expect("cross-queue timeline waiter succeeded");
+
+        // 2. Occlusion query + predication + GS pipeline compilation on live GPU.
+        let mut exec = exec_mtx.lock().unwrap();
+        let vs_dxbc = al_shader::compile_hlsl_to_dxbc(
+            "float4 VSMain(uint id : SV_VERTEXID) : SV_POSITION { return float4(0.0, 0.0, 0.5, 1.0); }",
+            &al_shader::HlslCompileOptions {
+                source_name: "vs_occ.hlsl",
+                entry_point: "VSMain",
+                target: "vs_5_0",
+                defines: &[],
+                flags: 0,
+            },
+        )
+        .expect("VSMain");
+        let ps_dxbc = al_shader::compile_hlsl_to_dxbc(
+            "float4 PSMain() : SV_TARGET { return float4(1.0, 0.0, 0.0, 1.0); }",
+            &al_shader::HlslCompileOptions {
+                source_name: "ps_occ.hlsl",
+                entry_point: "PSMain",
+                target: "ps_5_0",
+                defines: &[],
+                flags: 0,
+            },
+        )
+        .expect("PSMain");
+        let (mut spec, _, _) = D3d12ExecGraphicsPsoSpec::from_shader_containers(
+            9010,
+            &vs_dxbc,
+            Some(&ps_dxbc),
+            al_shader::WaveTarget::Wave32,
+            Vec::new(),
+            3,
+            1,
+            false,
+            0,
+            0.0,
+            false,
+            false,
+            2,
+            [false; 8],
+            [2; 8],
+            [1; 8],
+            [1; 8],
+            [2; 8],
+            [1; 8],
+            [1; 8],
+            [0; 8], // explicit zero write mask must be preserved
+            1,
+            [28, 0, 0, 0, 0, 0, 0, 0],
+            0,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("build graphics PSO spec");
+        assert_eq!(spec.write_mask[0], 0);
+        exec.ensure_graphics_pso_data(&spec)
+            .expect("ensure graphics PSO");
+        exec.get_or_create_graphics_pipeline(9010, &BTreeMap::new(), 1, &[28], 0)
+            .expect("compile point-list pipeline");
+
+        // Minimal valid gs_5_0 point -> triangle_strip geometry shader compiled through al_shader.
+        let gs_isgn = al_shader::encode_dxbc_signature_chunk(&[("SV_POSITION", 0, 1, 3, 0, 0xF)]);
+        let gs_osgn = al_shader::encode_dxbc_signature_chunk(&[("SV_POSITION", 0, 1, 3, 0, 0xF)]);
+        let gs_body: Vec<u32> = vec![
+            0x0002_0050, // gs_5_0
+            0,           // patched length
+            0x0400_0061,
+            0x0020_10F2,
+            1,
+            0, // dcl_input_siv v[1][0].xyzw (len=4? wait sv=1)
+        ];
+        let _ = gs_body;
+        let mut shex_words: Vec<u32> = vec![
+            0x0002_0050,
+            0,
+            0x0500_0061,
+            0x0020_10F2,
+            1,
+            0,
+            1,           // dcl_input_siv v[1][0].xyzw, position
+            0x0100_085D, // dcl_inputprimitive point
+            0x0300_008F,
+            0x0010_E000,
+            0,           // dcl_stream m0
+            0x0100_285C, // dcl_outputtopology trianglestrip
+            0x0400_0067,
+            0x0010_20F2,
+            0,
+            1, // dcl_output_siv o0.xyzw, position
+            0x0200_005E,
+            3, // dcl_maxout 3
+            0x0600_0036,
+            0x0010_20F2,
+            0,
+            0x0020_1E46,
+            0,
+            0, // mov o0.xyzw, v[0][0].xyzw
+            0x0300_0075,
+            0x0010_E000,
+            0, // emit_stream m0
+            0x0300_0075,
+            0x0010_E000,
+            0, // emit_stream m0
+            0x0300_0075,
+            0x0010_E000,
+            0, // emit_stream m0
+            0x0300_0076,
+            0x0010_E000,
+            0,           // cut_stream m0
+            0x0100_003E, // ret
+        ];
+        shex_words[1] = shex_words.len() as u32;
+        let mut shex_bytes = Vec::with_capacity(shex_words.len() * 4);
+        for w in shex_words {
+            shex_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let gs_dxbc = al_shader::build_dxbc_container(&[
+            (b"ISGN", &gs_isgn),
+            (b"OSGN", &gs_osgn),
+            (b"SHEX", &shex_bytes),
+        ]);
+        let gs_compiled = al_shader::compile_dxbc_to_spirv(
+            &gs_dxbc,
+            "gs_pt_test",
+            al_shader::WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("compile gs_5_0 DXBC to SPIR-V");
+        spec.id = 9011;
+        spec.gs_spirv = Some(gs_compiled.0.spirv.words);
+        exec.ensure_graphics_pso_data(&spec)
+            .expect("ensure GS graphics PSO");
+        exec.get_or_create_graphics_pipeline(9011, &BTreeMap::new(), 1, &[28], 0)
+            .expect("compile live Vulkan GS+PointList pipeline");
+
+        // 3. Occlusion query pool + SetPredication batch.
+        exec.create_query_heap(7001, D3D12_QUERY_HEAP_TYPE_OCCLUSION, 2)
+            .expect("create occlusion query heap");
+        let resources = vec![
+            D3d12ExecResourceSpec {
+                id: 7100,
+                kind: D3d12ExecResourceKind::Texture2D {
+                    width: 32,
+                    height: 32,
+                    mip_levels: 1,
+                    dxgi_format: 28,
+                    is_depth: false,
+                    is_rtv: true,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 7101,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256,
+                    is_upload: false,
+                    is_readback: false,
+                },
+                placed_heap: None,
+            },
+        ];
+        let cmds = vec![
+            D3d12ExecCommand::SetRenderTargets {
+                rtvs: vec![(7100, 0)],
+                dsv: None,
+            },
+            D3d12ExecCommand::ClearRtv {
+                resource_id: 7100,
+                mip_slice: 0,
+                color: [0.0, 0.0, 0.0, 1.0],
+            },
+            D3d12ExecCommand::BeginQuery {
+                query_heap_id: 7001,
+                query_type: D3D12_QUERY_TYPE_BINARY_OCCLUSION,
+                index: 0,
+            },
+            D3d12ExecCommand::DrawInstanced {
+                pso_id: 9010,
+                bindings: Vec::new(),
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            D3d12ExecCommand::EndQuery {
+                query_heap_id: 7001,
+                query_type: D3D12_QUERY_TYPE_BINARY_OCCLUSION,
+                index: 0,
+            },
+            D3d12ExecCommand::ResolveQueryData {
+                query_heap_id: 7001,
+                query_type: D3D12_QUERY_TYPE_BINARY_OCCLUSION,
+                start_index: 0,
+                num_queries: 1,
+                dst_res_id: 7101,
+                aligned_dst_offset: 0,
+            },
+            D3d12ExecCommand::SetPredication {
+                buffer_res_id: 7101,
+                offset: 0,
+                op: 0,
+            },
+            D3d12ExecCommand::DrawInstanced {
+                pso_id: 9010,
+                bindings: Vec::new(),
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            D3d12ExecCommand::SetPredication {
+                buffer_res_id: 0,
+                offset: 0,
+                op: 0,
+            },
+        ];
+        exec.execute_batch_on_queue(
+            D3d12ExecQueueKind::Direct,
+            &resources,
+            &[],
+            &[],
+            &[spec],
+            &[],
+            &cmds,
+            &[],
+            &[],
+            true,
+            None,
+        )
+        .expect("execute occlusion query + predication batch");
+    }
+
+    #[test]
+    fn shared_queue_deferred_submit_and_per_queue_waiter_isolation() {
+        let _gpu_guard = crate::gpu_test_lock();
+        let Ok(vk_dev) = VulkanDevice::new_best_hardware_wsi(None) else {
+            return;
+        };
+        let mut exec = D3d12VkExecutor::new(vk_dev).expect("executor");
+        exec.create_fence(2001, 0).expect("fence 2001");
+        exec.create_fence(2002, 0).expect("fence 2002");
+        exec.create_fence(2003, 0).expect("fence 2003");
+
+        // Compute waits on unsubmitted Direct fence 2001->1, then queues a second Compute signal
+        // (2003->1 without an explicit wait) behind it to verify strict per-queue FIFO ordering
+        // when VkQueues are shared (e.g. Mesa llvmpipe).
+        exec.queue_signal(D3d12ExecQueueKind::Compute, &[(2001, 1)], 2002, 1)
+            .expect("compute op 1");
+        exec.queue_signal(D3d12ExecQueueKind::Compute, &[], 2003, 1)
+            .expect("compute op 2");
+
+        if exec.vk_queue_is_shared(D3d12ExecQueueKind::Compute) {
+            assert_eq!(
+                exec.deferred_shared_submits.len(),
+                2,
+                "both Compute ops must stay queued in FIFO order until Direct fence 2001 is submitted"
+            );
+            assert_eq!(
+                exec.fence_completed_value(2003).expect("read 2003"),
+                0,
+                "queued op 2 must not overtake blocked op 1 on the same D3D12 queue"
+            );
+        }
+
+        // Direct has zero submitted work yet, so queue_waiter(Direct) must be isolated from Compute.
+        assert!(
+            exec.queue_waiter(D3d12ExecQueueKind::Direct).is_none(),
+            "queue_waiter(Direct) must stay None when only Compute has pending/deferred work"
+        );
+
+        // Direct submits 2001->1, automatically flushing both deferred Compute ops.
+        exec.queue_signal(D3d12ExecQueueKind::Direct, &[], 2001, 1)
+            .expect("direct signals 2001");
+        assert!(
+            exec.deferred_shared_submits.is_empty(),
+            "flushing ready deferred submits must drain the queue once 2001 is submitted"
+        );
+
+        if let Some(waiter) = exec.queue_waiter(D3d12ExecQueueKind::Direct) {
+            waiter.wait().expect("direct waiter must finish cleanly");
+        }
+        exec.fence_wait_cpu(2002, 1).expect("wait compute op 1");
+        exec.fence_wait_cpu(2003, 1).expect("wait compute op 2");
+        assert!(exec.fence_completed_value(2002).expect("val 2002") >= 1);
+        assert!(exec.fence_completed_value(2003).expect("val 2003") >= 1);
     }
 }

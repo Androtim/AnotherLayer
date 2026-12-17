@@ -34,7 +34,7 @@ const TRAILER_SHA256_BYTES: usize = 32;
 
 /// Default compiler version tag embedded in persistent DXBC/DXIL -> SPIR-V cache keys.
 pub const DEFAULT_EXEC_SHADER_COMPILER_TAG: &str =
-    concat!("al-rhi-exec-", env!("CARGO_PKG_VERSION"), "-m8.51");
+    concat!("al-rhi-exec-", env!("CARGO_PKG_VERSION"), "-m8.53");
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 

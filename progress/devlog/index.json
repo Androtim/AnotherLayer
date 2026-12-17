@@ -4,8 +4,8 @@
     {
       "date": "2026-12-17",
       "file": "2026-12-17.json",
-      "title": "Day 3: Build 2 Milestone — Heavy Real-World 3D MIT Microsoft DirectX 12 Apps (DynamicIndexing, ExecuteIndirect & Multithreading) Live Over Vulkan 1.4 on Windows & Linux (Entries #49–#50)",
-      "stage": "Build 2 Heavy 3D External DirectX 12 Applications Verified (Entries #49–#50)",
+      "title": "Day 3: Build 2 Real Engine Frontier — Heavy 3D & Async-Compute Microsoft DX12 Apps (nBodyGravity, PredicationQueries & SmallResources) Live Over Vulkan 1.4 on Windows & Linux (Entries #49–#51)",
+      "stage": "Build 2 Real Engine & Async-Compute DirectX 12 Frontier Verified (Entries #49–#51)",
       "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"]
     },
     {
