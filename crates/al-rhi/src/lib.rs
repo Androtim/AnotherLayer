@@ -25,6 +25,7 @@ pub mod mip_streamer;
 pub mod oracle;
 pub mod pm4;
 pub mod pso_cache;
+pub mod pso_prewarm;
 pub mod render_graph;
 pub mod root_spill;
 pub mod rt_hybrid;
