@@ -3414,6 +3414,27 @@ fn resolve_const_u32_in_values(val_id: usize, func_values: &[LlvmValue]) -> Opti
     }
 }
 
+// Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/DXIL.rst#bufferupdatecounter
+fn decode_counter_update(args: &[usize], values: &[LlvmValue]) -> Result<(usize, u32), AlError> {
+    let &[_, handle, increment] = args else {
+        return Err(AlError::parse(
+            "shader::dxil",
+            "invalid bufferUpdateCounter operands",
+        ));
+    };
+    let delta = match resolve_const_u32_in_values(increment, values) {
+        Some(1) => 1,
+        Some(255 | u32::MAX) => u32::MAX, // i8 -1, with or without sign extension
+        _ => {
+            return Err(AlError::parse(
+                "shader::dxil",
+                "expected counter increment +1 or -1",
+            ))
+        }
+    };
+    Ok((handle, delta))
+}
+
 // Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/DXIL.rst#createhandlefrombinding
 // Reflection and lowering must agree on both the absolute index and the NonUniform flag.
 fn decode_register_handle(
@@ -3422,6 +3443,15 @@ fn decode_register_handle(
     values: &[LlvmValue],
     resources: &[DxilResDesc],
 ) -> Result<DxilLoweredVal, AlError> {
+    decode_register_handle_and_resource(opcode, args, values, resources).map(|(handle, _)| handle)
+}
+
+fn decode_register_handle_and_resource<'a>(
+    opcode: u32,
+    args: &[usize],
+    values: &[LlvmValue],
+    resources: &'a [DxilResDesc],
+) -> Result<(DxilLoweredVal, Option<&'a DxilResDesc>), AlError> {
     let constant = |id| resolve_const_u32_in_values(id, values);
     let class_of = |raw| match raw {
         0 => Ok(DxilResClass::Srv),
@@ -3493,19 +3523,22 @@ fn decode_register_handle(
     let mut reg = constant(index_val_id).unwrap_or(base);
     if let Some(r) = resource {
         if class == DxilResClass::Srv && !matches!(r.shape, 10..=12 | 16) && r.range_size > 1 {
-            return Ok(DxilLoweredVal::TextureArrayHandle {
-                space,
-                base_reg: r.reg,
-                index_val_id,
-                non_uniform,
-            });
+            return Ok((
+                DxilLoweredVal::TextureArrayHandle {
+                    space,
+                    base_reg: r.reg,
+                    index_val_id,
+                    non_uniform,
+                },
+                resource,
+            ));
         }
         // The exclusive upper bound can overflow for unbounded ranges starting above zero.
         if reg < r.reg || reg - r.reg >= r.range_size.max(1) {
             reg = r.reg;
         }
     }
-    Ok(DxilLoweredVal::Handle { class, space, reg })
+    Ok((DxilLoweredVal::Handle { class, space, reg }, resource))
 }
 
 #[derive(Default)]
@@ -3617,6 +3650,8 @@ fn resolve_dxil_resource_slots_scoped(
     if let Some(func) = func {
         // Index definitions once, independent of block order, instead of rescanning for each use.
         let mut handles = BTreeMap::new();
+        let mut annotations = BTreeMap::new();
+        let mut image_members = BTreeSet::new();
         for inst in func.blocks.iter().flatten() {
             let IrInstruction::Call {
                 res_id: Some(id),
@@ -3627,17 +3662,29 @@ fn resolve_dxil_resource_slots_scoped(
             else {
                 continue;
             };
-            if !callee_name.starts_with("dx.op.createHandle") {
+            if !callee_name.starts_with("dx.op.createHandle")
+                && !callee_name.starts_with("dx.op.annotateHandle")
+            {
                 continue;
             }
             let opcode = args
                 .first()
                 .and_then(|&id| resolve_const_u32_in_values(id, &func.values))
                 .unwrap_or_else(|| infer_dxop_from_name(callee_name));
+            // Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/DXIL.rst#operations-via-external-functions
+            // An annotation adds properties without changing the source binding.
+            if opcode == DXOP_ANNOTATE_HANDLE {
+                if let &[_, source, _] = args.as_slice() {
+                    annotations.insert(*id, source);
+                }
+                continue;
+            }
             if !matches!(opcode, DXOP_CREATE_HANDLE | DXOP_CREATE_HANDLE_FROM_BINDING) {
                 continue;
             }
-            match decode_register_handle(opcode, args, &func.values, resources)? {
+            let (handle, resource) =
+                decode_register_handle_and_resource(opcode, args, &func.values, resources)?;
+            match handle {
                 DxilLoweredVal::TextureArrayHandle {
                     space,
                     base_reg,
@@ -3658,7 +3705,18 @@ fn resolve_dxil_resource_slots_scoped(
                             slots.tex_slots.entry(key).or_insert((2, 9));
                         }
                         DxilResClass::Uav if !slots.uav_img_slots.contains_key(&key) => {
-                            slots.uav_buf_slots.entry(key).or_insert((4, 11));
+                            // Only the base image slot is materialized. Keep its declared
+                            // kind for counter validation on other members of the range.
+                            if resource.is_some_and(|r| matches!(r.shape, 1..=9)) {
+                                image_members.insert(key);
+                            }
+                            // Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/DXIL.rst#rawbufferstore
+                            // An append index counts elements of the declared buffer, even
+                            // when this handle selects a non-base register in the range.
+                            let layout = resource
+                                .filter(|r| matches!(r.shape, 10..=12))
+                                .map_or((4, 11), |r| (r.stride_bytes, r.shape));
+                            slots.uav_buf_slots.entry(key).or_insert(layout);
                         }
                         DxilResClass::Cbv
                             if space != 0 || !local_cbv_byte_offsets.contains_key(&reg) =>
@@ -3681,22 +3739,50 @@ fn resolve_dxil_resource_slots_scoped(
             else {
                 continue;
             };
-            let Some(&(class, space, reg)) = args.get(1).and_then(|id| handles.get(id)) else {
-                continue;
-            };
-            let key = (space, reg);
-            match class {
-                DxilResClass::Srv
-                    if callee_name.starts_with("dx.op.bufferLoad")
-                        || callee_name.starts_with("dx.op.rawBufferLoad") =>
+            if callee_name.starts_with("dx.op.bufferUpdateCounter") {
+                let (operand, _) = decode_counter_update(args, &func.values)?;
+                let mut source = operand;
+                // Consume each edge once, so cycles end at an unresolved handle.
+                // Cache resolved aliases for other updates sharing the same chain.
+                let mut aliases = Vec::new();
+                while let Some(parent) = annotations.remove(&source) {
+                    aliases.push(source);
+                    source = parent;
+                }
+                let Some(&(class, space, reg)) = handles.get(&source) else {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!("bufferUpdateCounter: unresolved handle %{operand}"),
+                    ));
+                };
+                if class != DxilResClass::Uav {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!("bufferUpdateCounter: expected UAV, got {class:?} space {space} register {reg}"),
+                    ));
+                }
+                if image_members.contains(&(space, reg))
+                    || !slots.uav_buf_slots.contains_key(&(space, reg))
                 {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!("expected buffer UAV for bufferUpdateCounter at space {space} register u{reg}"),
+                    ));
+                }
+                for alias in aliases {
+                    handles.insert(alias, (DxilResClass::Uav, space, reg));
+                }
+                slots.uav_counter_slots.insert((space, reg));
+            } else if callee_name.starts_with("dx.op.bufferLoad")
+                || callee_name.starts_with("dx.op.rawBufferLoad")
+            {
+                if let Some(&(DxilResClass::Srv, space, reg)) =
+                    args.get(1).and_then(|id| handles.get(id))
+                {
+                    let key = (space, reg);
                     slots.tex_slots.remove(&key);
                     slots.srv_buf_slots.entry(key).or_insert((4, 11));
                 }
-                DxilResClass::Uav if callee_name.starts_with("dx.op.bufferUpdateCounter") => {
-                    slots.uav_counter_slots.insert(key);
-                }
-                _ => {}
             }
         }
     }
@@ -10056,55 +10142,56 @@ impl<'a> DxilSpirvCtx<'a> {
                 }
             }
             DXOP_BUFFER_UPDATE_COUNTER => {
+                let (handle, increment) = decode_counter_update(args, func_values)?;
+                let Some(DxilLoweredVal::Handle {
+                    class: DxilResClass::Uav,
+                    space,
+                    reg,
+                }) = self.lookup_val(handle, func_values)
+                else {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        "unresolved UAV counter handle",
+                    ));
+                };
+                let &counter_var = self
+                    .uav_counter_vars
+                    .get(&(space, reg))
+                    .ok_or_else(|| AlError::parse("shader::dxil", "missing UAV counter binding"))?;
+                let delta = self.const_u32(increment);
+                let scope = self.const_u32(SCOPE_DEVICE);
+                let sem = self.const_u32(0);
+                let c0 = self.const_u32(0);
+                let ptr_u32 = self.ptr_type(SC_STORAGE_BUFFER, self.t_u32);
+                let ptr = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_ACCESS_CHAIN,
+                    &[ptr_u32, ptr, counter_var, c0, c0],
+                );
+                let old = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_ATOMIC_I_ADD,
+                    &[self.t_u32, old, ptr, scope, sem, delta],
+                );
+                self.body_ops += 1;
                 if let Some(rid) = res_id {
-                    let handle_val = args.get(1).copied().unwrap_or(0);
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
-                    let out_u = if let Some(DxilLoweredVal::Handle { space, reg, .. }) =
-                        self.lookup_val(handle_val, func_values)
-                    {
-                        if let Some(&counter_var) = self.uav_counter_vars.get(&(space, reg)) {
-                            let inc_raw = args
-                                .get(2)
-                                .and_then(|&a| self.resolve_const_u32(a, func_values))
-                                .unwrap_or(1);
-                            let is_dec = (inc_raw as i8) < 0;
-                            let delta = self.const_u32(if is_dec { u32::MAX } else { 1 });
-                            let scope = self.const_u32(SCOPE_DEVICE);
-                            let sem = self.const_u32(0);
-                            let c0 = self.const_u32(0);
-                            let ptr_u32 = self.ptr_type(SC_STORAGE_BUFFER, self.t_u32);
-                            let ptr = self.spv.alloc();
-                            SpvEmitter::inst(
-                                &mut self.spv.body,
-                                OP_ACCESS_CHAIN,
-                                &[ptr_u32, ptr, counter_var, c0, c0],
-                            );
-                            let old = self.spv.alloc();
-                            SpvEmitter::inst(
-                                &mut self.spv.body,
-                                OP_ATOMIC_I_ADD,
-                                &[self.t_u32, old, ptr, scope, sem, delta],
-                            );
-                            if is_dec {
-                                let c1 = self.const_u32(1);
-                                let post = self.spv.alloc();
-                                SpvEmitter::inst(
-                                    &mut self.spv.body,
-                                    OP_I_SUB,
-                                    &[self.t_u32, post, old, c1],
-                                );
-                                post
-                            } else {
-                                old
-                            }
-                        } else {
-                            self.const_u32(0)
-                        }
+                    // Spec: https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/sm5-object-rwstructuredbuffer-decrementcounter
+                    let out_u = if increment == u32::MAX {
+                        let c1 = self.const_u32(1);
+                        let post = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.body,
+                            OP_I_SUB,
+                            &[self.t_u32, post, old, c1],
+                        );
+                        post
                     } else {
-                        self.const_u32(0)
+                        old
                     };
+                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
                     let out = self.bitcast_to(spv_ty, out_u, self.t_u32);
-                    self.body_ops += 1;
                     self.val_map.insert(
                         rid,
                         DxilLoweredVal::Scalar {
@@ -15061,6 +15148,439 @@ mod tests {
             .any(|b| b.kind == DxbcBindingKind::StructuredUav && b.register == 0));
         let insts = decode_spv_insts(&compiled.spirv.words);
         assert!(insts.iter().any(|(op, _)| *op == OP_ATOMIC_I_ADD));
+    }
+
+    // Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/DXIL.rst#operations-via-external-functions
+    // Two counter UAVs at u1 in different spaces. Store the returned indices in u2.
+    fn counter_bitcode(annotated: bool) -> Vec<u8> {
+        let mut w = BitcodeWriter::new();
+        let mb = w.enter_subblock(2, MODULE_BLOCK_ID, 4);
+        w.write_unabbrev(4, MODULE_CODE_VERSION, &[1]);
+        let tb = w.enter_subblock(4, TYPE_BLOCK_ID_NEW, 4);
+        w.write_unabbrev(4, TYPE_CODE_NUMENTRY, &[13]);
+        w.write_unabbrev(4, TYPE_CODE_VOID, &[]);
+        for bits in [32, 8, 1] {
+            w.write_unabbrev(4, TYPE_CODE_INTEGER, &[bits]);
+        }
+        w.write_unabbrev(4, TYPE_CODE_POINTER, &[2, 0]);
+        for (name, fields) in [
+            ("dx.types.Handle", &[0, 4][..]),
+            ("dx.types.ResBind", &[0, 1, 1, 1, 2]),
+            ("dx.types.ResourceProperties", &[0, 1, 1]),
+        ] {
+            write_str_rec(&mut w, 4, TYPE_CODE_STRUCT_NAME, name);
+            w.write_unabbrev(4, TYPE_CODE_STRUCT_NAMED, fields);
+        }
+        let funcs: [(&str, &[u64]); 5] = [
+            ("main", &[0, 0]),
+            ("dx.op.createHandleFromBinding", &[0, 5, 1, 6, 1, 3]),
+            ("dx.op.annotateHandle", &[0, 5, 1, 5, 7]),
+            ("dx.op.bufferUpdateCounter", &[0, 1, 1, 5, 2]),
+            (
+                "dx.op.rawBufferStore.i32",
+                &[0, 0, 1, 5, 1, 1, 1, 1, 1, 1, 2, 1],
+            ),
+        ];
+        for (_, sig) in funcs {
+            w.write_unabbrev(4, TYPE_CODE_FUNCTION, sig);
+        }
+        w.end_subblock(4, tb);
+        for id in 0..5 {
+            w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[8 + id, 0, u64::from(id != 0), 0]);
+        }
+        let cb = w.enter_subblock(4, CONSTANTS_BLOCK_ID, 4);
+        for (ty, ints) in [
+            (1, &[0i64, 1, 2, 4, 12, 217, 216, 70, 140, 36876][..]), // IDs 5..14
+            (2, &[1, -1]),                                           // IDs 15, 16
+            (3, &[0]),                                               // ID 17
+        ] {
+            w.write_unabbrev(4, CST_CODE_SETTYPE, &[ty]);
+            for &v in ints {
+                w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(v)]);
+            }
+        }
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[6]);
+        for binding in [[6, 6, 5, 15], [6, 6, 6, 15], [7, 7, 5, 15]] {
+            w.write_unabbrev(4, CST_CODE_AGGREGATE, &binding); // 18..20
+        }
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[7]);
+        w.write_unabbrev(4, CST_CODE_AGGREGATE, &[14, 8]); // 21: UAV counter, stride 4
+        w.end_subblock(4, cb);
+        let vst = w.enter_subblock(4, VALUE_SYMTAB_BLOCK_ID, 4);
+        for (id, (name, _)) in funcs.iter().enumerate() {
+            let mut fields = vec![id as u64];
+            fields.extend(name.bytes().map(u64::from));
+            w.write_unabbrev(4, VST_CODE_ENTRY, &fields);
+        }
+        w.end_subblock(4, vst);
+        let fb = w.enter_subblock(4, FUNCTION_BLOCK_ID, 4);
+        w.write_unabbrev(4, FUNC_CODE_DECLAREBLOCKS, &[1]);
+        let mut next = 22;
+        let mut call = |fields: &[u64]| {
+            let mut data = vec![0, 0];
+            data.extend(fields.iter().map(|operand| next - operand));
+            w.write_unabbrev(4, FUNC_CODE_INST_CALL, &data);
+            let id = next;
+            if fields[0] != 4 {
+                next += 1;
+            }
+            id
+        };
+        let out = call(&[1, 10, 20, 7, 17]);
+        for (binding, delta, index) in [(18, 15, 5), (19, 16, 6)] {
+            let raw = call(&[1, 10, binding, 6, 17]);
+            let handle = if annotated {
+                call(&[2, 11, raw, 21])
+            } else {
+                raw
+            };
+            let result = call(&[3, 12, handle, delta]);
+            call(&[4, 13, out, index, 5, result, 5, 5, 5, 15, 8]);
+        }
+        w.write_unabbrev(4, FUNC_CODE_INST_RET, &[]);
+        w.end_subblock(4, fb);
+        let md = w.enter_subblock(4, METADATA_BLOCK_ID, 4);
+        for v in [5, 6, 7, 8, 9] {
+            w.write_unabbrev(4, METADATA_VALUE, &[1, v]);
+        }
+        w.write_unabbrev(4, METADATA_NODE, &[2, 4]); // stride 4
+        for (range, space, reg, counter) in [(1, 1, 2, 2), (2, 2, 2, 2), (3, 1, 3, 1)] {
+            w.write_unabbrev(
+                4,
+                METADATA_NODE,
+                &[range, 0, 0, space, reg, 2, 5, 1, counter, 1, 6],
+            );
+        }
+        w.write_unabbrev(4, METADATA_NODE, &[7, 8, 9]);
+        w.write_unabbrev(4, METADATA_NODE, &[0, 10, 0, 0]);
+        write_str_rec(&mut w, 4, METADATA_NAME, "dx.resources");
+        w.write_unabbrev(4, METADATA_NAMED_NODE, &[10]);
+        w.end_subblock(4, md);
+        w.end_subblock(2, mb);
+        w.finish()
+    }
+
+    #[test]
+    fn dxil_counter_updates_follow_annotated_registers_and_return_indices() {
+        for annotated in [false, true] {
+            let bc = counter_bitcode(annotated);
+            let chunk = wrap_bitcode_as_dxil_chunk(DxbcProgramStage::Compute, 6, 6, &bc);
+            let bytes = crate::dxbc::build_dxbc_container(&[(b"DXIL", &chunk)]);
+            let container = parse_dxbc_container(&bytes).unwrap();
+            let (_, _, reflection) = extract_dxil_spirv_bindings_and_wg(&container).unwrap();
+            let (compiled, _) =
+                compile_dxil_to_spirv(&bytes, "counter", WaveTarget::Wave32, None, (0, 0, 0), None)
+                    .unwrap();
+            assert_eq!(reflection, compiled.bindings);
+            let counters: Vec<_> = reflection
+                .iter()
+                .filter(|b| b.kind == DxbcBindingKind::UavCounter)
+                .collect();
+            assert_eq!(counters.len(), 2, "annotated={annotated}");
+            assert_ne!(counters[0].spirv_binding, counters[1].spirv_binding);
+            let insts = decode_spv_insts(&compiled.spirv.words);
+            let definition = |op, id| {
+                &insts
+                    .iter()
+                    .find(|(code, a)| *code == op && a[1] == id)
+                    .unwrap()
+                    .1
+            };
+            let atomics: Vec<_> = insts
+                .iter()
+                .filter(|(op, _)| *op == OP_ATOMIC_I_ADD)
+                .collect();
+            let stores: Vec<_> = insts.iter().filter(|(op, _)| *op == OP_STORE).collect();
+            assert_eq!((atomics.len(), stores.len()), (2, 2));
+            for (i, counter) in counters.iter().enumerate() {
+                assert_eq!((counter.space, counter.register), (i as u32, 1));
+                let atomic = &atomics[i].1;
+                let ptr = definition(OP_ACCESS_CHAIN, atomic[2]);
+                assert_eq!(ptr.len(), 5);
+                assert_eq!(definition(OP_CONSTANT, ptr[3])[2], 0);
+                assert_eq!(definition(OP_CONSTANT, ptr[4])[2], 0);
+                assert_eq!(definition(OP_CONSTANT, atomic[3])[2], SCOPE_DEVICE);
+                let var = ptr[2];
+                assert!(insts
+                    .iter()
+                    .any(|(op, a)| *op == OP_DECORATE
+                        && a == &[var, DEC_BINDING, counter.spirv_binding]));
+                assert_eq!(definition(OP_CONSTANT, atomic[5])[2], [1, u32::MAX][i]);
+                let mut value = stores[i].1[1];
+                while let Some((_, cast)) = insts
+                    .iter()
+                    .find(|(op, a)| *op == OP_BITCAST && a[1] == value)
+                {
+                    value = cast[2];
+                }
+                // Increment returns the old value, decrement returns the new value.
+                if i == 1 {
+                    let sub = definition(OP_I_SUB, value);
+                    assert_eq!(definition(OP_CONSTANT, sub[3])[2], 1);
+                    value = sub[2];
+                }
+                assert_eq!(value, atomic[1]);
+            }
+        }
+    }
+
+    fn counter_array_module(index: u32) -> ParsedDxilModule {
+        let mut module = parse_dxil_module(
+            &counter_bitcode(true),
+            Some((ShaderStage::Compute, 6, 6)),
+            &[],
+            &[],
+        )
+        .unwrap();
+        // Shift the second UAV declaration to u0..u1 in space 1.
+        let range = &mut module.resources[1];
+        range.reg = 0;
+        range.range_size = 2;
+        range.stride_bytes = 16;
+        let f = module.entry_function.as_mut().unwrap();
+        let mut constant = |ty, val| {
+            let id = f.values.len();
+            f.values.push(LlvmValue {
+                ty,
+                name: None,
+                kind: LlvmValueKind::Constant { ty, val },
+            });
+            id
+        };
+        let index = constant(1, LlvmConstant::Int(index.into()));
+        let stride = constant(1, LlvmConstant::Int(16));
+        let mask = constant(2, LlvmConstant::Int(15));
+        let props = constant(7, LlvmConstant::Aggregate(vec![14, stride]));
+        let bind = constant(6, LlvmConstant::Aggregate(vec![5, 6, 6, 15]));
+        let h = f.values.len();
+        let call = |res_id, ret_ty, name: &str, args: &[usize]| IrInstruction::Call {
+            res_id,
+            ret_ty,
+            callee_id: 0,
+            callee_name: format!("dx.op.{name}"),
+            args: args.to_vec(),
+        };
+        f.blocks = vec![vec![
+            call(
+                Some(h),
+                5,
+                "createHandleFromBinding",
+                &[10, bind, index, 17],
+            ),
+            call(Some(h + 1), 5, "annotateHandle", &[11, h, props]),
+            call(Some(h + 2), 1, "bufferUpdateCounter", &[12, h + 1, 15]),
+            call(
+                None,
+                0,
+                "rawBufferStore.i32",
+                &[13, h + 1, h + 2, 5, 6, 7, 8, 9, mask, 8],
+            ),
+            IrInstruction::Ret { val: None },
+        ]];
+        module
+    }
+
+    #[test]
+    fn dxil_counter_rejects_both_members_of_a_uav_image_array() {
+        for reg in [0, 1] {
+            let mut module = counter_array_module(reg);
+            assert!(collect_dxil_bindings(&module).unwrap().iter().any(|b| {
+                b.kind == DxbcBindingKind::UavCounter && b.space == 1 && b.register == reg
+            }));
+            // A buffer annotation cannot turn a declared Texture2D into a counter UAV.
+            module.resources[1].shape = 2;
+            let err = collect_dxil_bindings(&module).expect_err("image cannot have a counter");
+            assert!(
+                err.message().contains("expected buffer UAV")
+                    && err.message().contains(&format!("space 1 register u{reg}")),
+                "u{reg}: {err}"
+            );
+            let mut ctx = DxilSpirvCtx::new(&module);
+            assert!(ctx
+                .lower_function(module.entry_function.as_ref().unwrap())
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn dxil_counter_append_uses_selected_uav_stride_for_payload() {
+        let module = counter_array_module(1);
+        let bindings = collect_dxil_bindings(&module).unwrap();
+        let member = |kind| {
+            bindings
+                .iter()
+                .find(|b| b.kind == kind && b.space == 1 && b.register == 1)
+                .unwrap()
+        };
+        let payload = member(DxbcBindingKind::StructuredUav);
+        let counter = member(DxbcBindingKind::UavCounter);
+        assert_eq!(payload.vec4_count_or_stride, 16);
+        let mut ctx = DxilSpirvCtx::new(&module);
+        ctx.lower_function(module.entry_function.as_ref().unwrap())
+            .unwrap();
+        let words = ctx.spv.finish();
+        validate_spirv(&words).unwrap();
+        let insts = decode_spv_insts(&words);
+        // Execute the address arithmetic for the first two counter values.
+        for old in [0u32, 1] {
+            let mut slots = BTreeMap::new();
+            let mut pointers = BTreeMap::new();
+            let mut values = BTreeMap::<u32, u32>::new();
+            let mut written = vec![];
+            for (op, a) in &insts {
+                let v = match *op {
+                    OP_CONSTANT => a[2],
+                    OP_BITCAST => values[&a[2]],
+                    OP_ATOMIC_I_ADD => {
+                        assert_eq!(pointers[&a[2]], (counter.spirv_binding, 0));
+                        old
+                    }
+                    OP_I_MUL => values[&a[2]] * values[&a[3]],
+                    OP_I_ADD => values[&a[2]] + values[&a[3]],
+                    OP_SHIFT_RIGHT_LOGICAL => values[&a[2]] >> values[&a[3]],
+                    OP_ACCESS_CHAIN => {
+                        pointers.insert(a[1], (slots[&a[2]], values[&a[4]]));
+                        continue;
+                    }
+                    OP_DECORATE if a[1] == DEC_BINDING => {
+                        slots.insert(a[0], a[2]);
+                        continue;
+                    }
+                    OP_STORE => {
+                        written.push(pointers[&a[0]]);
+                        continue;
+                    }
+                    _ => continue,
+                };
+                values.insert(a[1], v);
+            }
+            assert_eq!(
+                written,
+                [0, 1, 2, 3].map(|lane| (payload.spirv_binding, 4 * old + lane))
+            );
+        }
+    }
+
+    #[test]
+    fn dxil_counter_scan_resolves_legacy_aliases_out_of_order_and_rejects_bad_handles() {
+        let mut module = parse_dxil_module(
+            &counter_bitcode(true),
+            Some((ShaderStage::Compute, 6, 6)),
+            &[],
+            &[],
+        )
+        .unwrap();
+        let f = module.entry_function.as_mut().unwrap();
+        let create = f.values.len();
+        f.values.push(LlvmValue {
+            ty: 1,
+            name: None,
+            kind: LlvmValueKind::Constant {
+                ty: 1,
+                val: LlvmConstant::Int(u64::from(DXOP_CREATE_HANDLE)),
+            },
+        });
+        let call = |id, name: &str, args: &[usize]| IrInstruction::Call {
+            res_id: Some(id),
+            ret_ty: 1,
+            callee_id: 0,
+            callee_name: format!("dx.op.{name}"),
+            args: args.to_vec(),
+        };
+        let h = create + 1;
+        let scan = |handle: usize, delta: usize, class: usize| {
+            let mut func = f.clone();
+            func.blocks = vec![
+                vec![
+                    call(h + 4, "bufferUpdateCounter", &[12, handle, delta]),
+                    call(h + 5, "bufferUpdateCounter", &[12, handle, 16]),
+                ],
+                vec![
+                    call(h + 2, "annotateHandle", &[11, h + 1, 21]),
+                    call(h + 3, "annotateHandle", &[11, h + 3, 21]),
+                    call(h + 7, "annotateHandle", &[11, h + 6, 21]),
+                ],
+                vec![
+                    call(h + 1, "annotateHandle", &[11, h, 21]),
+                    call(h, "createHandle", &[create, class, 6, 6, 17]),
+                ],
+            ];
+            resolve_dxil_resource_slots_scoped(
+                &module.resources,
+                Some(&func),
+                false,
+                &BTreeMap::new(),
+            )
+        };
+        assert_eq!(
+            scan(h + 2, 15, 15).unwrap().uav_counter_slots,
+            BTreeSet::from([(1, 1)])
+        );
+        let wrong_class = scan(h + 2, 15, 5).err().unwrap();
+        assert!(
+            wrong_class.message().contains("Srv space 0 register 1"),
+            "{wrong_class}"
+        );
+        // Cycle, missing definition, and an annotation pointing to a missing source.
+        // Report the original operand even if the alias chain ends at a different ID.
+        for operand in [h + 3, h + 6, h + 7] {
+            let missing = scan(operand, 15, 15).err().unwrap();
+            assert!(
+                missing
+                    .message()
+                    .contains(&format!("unresolved handle %{operand}")),
+                "{missing}"
+            );
+        }
+        assert!(scan(h + 2, 17, 15).is_err()); // invalid delta
+
+        // Removing the uses leaves counter-capable UAV declarations and annotations only.
+        f.blocks[0].retain(|inst| {
+            !matches!(inst, IrInstruction::Call { callee_name, .. }
+                if matches!(callee_name.as_str(), "dx.op.bufferUpdateCounter" | "dx.op.rawBufferStore.i32"))
+        });
+        assert!(collect_dxil_bindings(&module)
+            .unwrap()
+            .iter()
+            .all(|b| b.kind != DxbcBindingKind::UavCounter));
+    }
+
+    #[test]
+    fn dxil_counter_updates_keep_the_side_effect_without_a_result() {
+        let mut module = parse_dxil_module(
+            &counter_bitcode(true),
+            Some((ShaderStage::Compute, 6, 6)),
+            &[],
+            &[],
+        )
+        .unwrap();
+        let f = module.entry_function.as_mut().unwrap();
+        f.blocks[0].retain_mut(|inst| {
+            if let IrInstruction::Call {
+                res_id,
+                callee_name,
+                ..
+            } = inst
+            {
+                if callee_name == "dx.op.bufferUpdateCounter" {
+                    *res_id = None;
+                }
+                return callee_name != "dx.op.rawBufferStore.i32";
+            }
+            true
+        });
+        let mut ctx = DxilSpirvCtx::new(&module);
+        ctx.lower_function(module.entry_function.as_ref().unwrap())
+            .unwrap();
+        let words = ctx.spv.finish();
+        validate_spirv(&words).unwrap();
+        assert_eq!(
+            decode_spv_insts(&words)
+                .iter()
+                .filter(|(op, _)| *op == OP_ATOMIC_I_ADD)
+                .count(),
+            2
+        );
     }
 
     #[test]
