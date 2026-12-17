@@ -7,6 +7,8 @@
 
 #[path = "al-evdev-probe/keyboard.rs"]
 mod keyboard;
+#[path = "al-evdev-probe/rumble.rs"]
+mod rumble;
 
 use al_core::{FlightRecorder, HostCpuFeatures, ProvenanceMetadata, RunKind};
 use al_hle::{
@@ -21,6 +23,7 @@ use std::time::{Duration, Instant};
 
 const USAGE: &str = "Usage: al-evdev-probe [--live <seconds> [--device /dev/input/eventN]]
        al-evdev-probe --keyboard --device /dev/input/eventN --live <seconds>
+       al-evdev-probe --rumble --device /dev/input/eventN
        al-evdev-probe -h | --help
 
 Run the portable synthetic self-test and list gamepads with no arguments.
@@ -29,6 +32,9 @@ Use --live with positive whole seconds to test the first or specified gamepad.
 Example: ./al-evdev-probe --live 10
 Exit status: 0 success (including idle), 1 test or device failure, 2 usage error.
 
+Rumble requires read/write access and interactive confirmation in a terminal.
+It pulses left, right and both at 25% for 250 ms each. Cancellation returns 1.
+
 Keyboard mode reads system-wide input from one explicit device, even without focus.
 Start with controls released. Only arrows, Space, Escape and Enter map to buttons.
 Avoid sensitive input during the test. See docs/evdev.md for details.";
@@ -36,6 +42,9 @@ Avoid sensitive input during the test. See docs/evdev.md for details.";
 #[derive(Debug)]
 enum Options {
     Help,
+    Rumble {
+        node: PathBuf,
+    },
     Gamepad {
         live_seconds: Option<u64>,
         device: Option<PathBuf>,
@@ -52,14 +61,22 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Options, Strin
             .map_err(|_| "arguments must be valid UTF-8")
     });
     let (mut live_seconds, mut device, mut keyboard) = (None, None, false);
+    let mut rumble = false;
     while let Some(arg) = args.next() {
         match arg?.as_str() {
             "-h" | "--help" => {
-                if keyboard || live_seconds.is_some() || device.is_some() || args.next().is_some() {
+                if rumble
+                    || keyboard
+                    || live_seconds.is_some()
+                    || device.is_some()
+                    || args.next().is_some()
+                {
                     return Err("use --help on its own".into());
                 }
                 return Ok(Options::Help);
             }
+            "--rumble" if rumble => return Err("duplicate --rumble".into()),
+            "--rumble" => rumble = true,
             "--keyboard" if keyboard => return Err("duplicate --keyboard".into()),
             "--keyboard" => keyboard = true,
             "--live" if live_seconds.is_some() => return Err("duplicate --live".into()),
@@ -86,10 +103,23 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Options, Strin
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
+    if rumble {
+        if keyboard || live_seconds.is_some() {
+            return Err("--rumble cannot be combined with --keyboard or --live".into());
+        }
+        let node = device
+            .filter(|path| {
+                path.to_str()
+                    .and_then(|s| s.strip_prefix("/dev/input/event"))
+                    .is_some_and(|n| n.parse::<u32>().is_ok_and(|v| v.to_string() == n))
+            })
+            .ok_or("--rumble requires --device /dev/input/eventN with a numeric event number")?;
+        return Ok(Options::Rumble { node });
+    }
     match (keyboard, live_seconds, device) {
         (true, Some(seconds), Some(node)) => Ok(Options::Keyboard { seconds, node }),
         (true, _, _) => Err("--keyboard requires both --device and --live".into()),
-        (false, None, Some(_)) => Err("--device requires --live <seconds>".into()),
+        (false, None, Some(_)) => Err("--device requires --live <seconds> or --rumble".into()),
         (false, live_seconds, device) => Ok(Options::Gamepad {
             live_seconds,
             device,
@@ -366,6 +396,7 @@ fn main() -> ExitCode {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
         }
+        Options::Rumble { node } => return rumble::run(&node),
         Options::Gamepad {
             live_seconds,
             device,

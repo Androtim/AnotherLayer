@@ -11,6 +11,9 @@
 ))]
 mod snapshot;
 
+mod rumble;
+pub use rumble::RumbleDevice;
+
 use crate::evdev::{
     parse_input_events, LinuxInputEvent, ABS_HAT0X, ABS_HAT0Y, ABS_X, ABS_Y, BTN_DPAD_RIGHT,
     BTN_DPAD_UP, BTN_SOUTH, LINUX_INPUT_EVENT_BYTES,
@@ -179,7 +182,7 @@ impl EvdevStreamDecoder {
 /// A non-blocking reader over one `/dev/input/event*` node.
 #[derive(Debug)]
 pub struct EvdevReader {
-    file: File,
+    file: std::sync::Arc<File>,
     decoder: EvdevStreamDecoder,
 }
 
@@ -196,7 +199,7 @@ impl EvdevReader {
             .custom_flags(O_NONBLOCK)
             .open(node)?;
         Ok(Self {
-            file,
+            file: file.into(),
             decoder: EvdevStreamDecoder::new(),
         })
     }
@@ -237,7 +240,7 @@ impl EvdevReader {
         let mut buf = [0u8; LINUX_INPUT_EVENT_BYTES * 64];
         let mut events = Vec::new();
         for _ in 0..16 {
-            match self.file.read(&mut buf) {
+            match self.file.as_ref().read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => events.extend(self.decoder.push(&buf[..n])),
                 Err(e) if e.kind() == IoErrorKind::WouldBlock => break,
