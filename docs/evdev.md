@@ -46,8 +46,17 @@ node. Capacity is the total number of slots. An upload can still fail if
 all slots are in use.
 
 1. Connect just the pad you want to test. Run discovery again before each
-   attempt. Check for virtual duplicates. Resolve any ambiguity first, since
-   identical pads can share a name and VID/PID.
+   attempt. Substitute the listed event number for `N` in this read-only
+   check for each candidate.
+
+   ```sh
+   readlink -f /sys/class/input/eventN/device
+   ```
+
+   If the path contains `/devices/virtual/input/`, the node is virtual.
+   Stop if you see a virtual copy, cannot resolve the path or cannot identify
+   a single physical pad. Resolve the mapping before continuing. Identical
+   pads can share a name and VID/PID. Keep the resolved paths private.
 2. Replace `eventN` below with the current number. The probe never picks a
    default pad for rumble. Run this separately from `--live` and `--keyboard`.
 
