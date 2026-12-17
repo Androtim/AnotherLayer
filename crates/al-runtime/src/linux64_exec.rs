@@ -15384,6 +15384,27 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("sspicli.dll", "QuerySecurityPackageInfoA"),
     ("sspicli.dll", "QuerySecurityPackageInfoW"),
     ("sspicli.dll", "FreeContextBuffer"),
+    ("userenv.dll", "GetUserProfileDirectoryA"),
+    ("userenv.dll", "GetUserProfileDirectoryW"),
+    ("userenv.dll", "GetDefaultUserProfileDirectoryA"),
+    ("userenv.dll", "GetDefaultUserProfileDirectoryW"),
+    ("userenv.dll", "GetProfilesDirectoryA"),
+    ("userenv.dll", "GetProfilesDirectoryW"),
+    ("userenv.dll", "GetAllUsersProfileDirectoryA"),
+    ("userenv.dll", "GetAllUsersProfileDirectoryW"),
+    ("userenv.dll", "CreateEnvironmentBlock"),
+    ("userenv.dll", "DestroyEnvironmentBlock"),
+    ("netapi32.dll", "NetApiBufferAllocate"),
+    ("netapi32.dll", "NetApiBufferFree"),
+    ("netapi32.dll", "NetGetJoinInformation"),
+    ("netapi32.dll", "NetWkstaGetInfo"),
+    ("netapi32.dll", "NetUserGetInfo"),
+    ("dnsapi.dll", "DnsQuery_A"),
+    ("dnsapi.dll", "DnsQuery_W"),
+    ("dnsapi.dll", "DnsQuery_UTF8"),
+    ("dnsapi.dll", "DnsRecordListFree"),
+    ("dnsapi.dll", "DnsFree"),
+    ("dnsapi.dll", "DnsFlushResolverCache"),
 ];
 
 fn count_linux_wx_violations(mapped: &MappedPe64Image, arena: &ExecutableThunkArena) -> u64 {
@@ -16557,6 +16578,9 @@ fn build_default_synthetic_hmods() -> (BTreeMap<String, u64>, BTreeMap<u64, Stri
         "wininet.dll",
         "secur32.dll",
         "sspicli.dll",
+        "userenv.dll",
+        "netapi32.dll",
+        "dnsapi.dll",
     ] {
         let h = next_syn;
         next_syn += 0x10000;
@@ -17096,6 +17120,7 @@ pub(super) fn run_native_linux64(
     os_ext.winhttp_ext.reset();
     os_ext.wininet_ext.reset();
     os_ext.secur32_ext.reset();
+    os_ext.userenv_net_ext.reset();
     os_ext.attach_vfs(Arc::clone(&env.vfs));
     os_ext.attach_recorder(Arc::new(env.recorder.clone()));
     os_ext.attach_threading(Arc::clone(&env.threading));
@@ -21795,5 +21820,450 @@ mod tests {
         drop(active_guard);
         assert_eq!(os_ext.secur32_ext.open_cred_count(), 0);
         assert_eq!(os_ext.secur32_ext.last_error(), 0);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn linux64_userenv_netapi32_and_dnsapi_resolve_thunks_and_invoke_offline_lifecycle() {
+        use al_hle::win64_os_ext::userenv_net_ext::{
+            DNS_ERROR_RCODE_NAME_ERROR, NERR_SUCCESS, NET_SETUP_WORKGROUP_NAME,
+            SANDBOX_USER_PROFILE_DIR, SANDBOX_WORKGROUP_NAME,
+        };
+
+        let _serial = EXEC_SERIAL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct ActiveEnvGuard;
+        impl Drop for ActiveEnvGuard {
+            fn drop(&mut self) {
+                al_hle::win64_os_ext::default_os_ext().detach_runtime_hooks();
+                *ACTIVE_ENV
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            }
+        }
+
+        let userenv_syms = [
+            "GetUserProfileDirectoryA",
+            "GetUserProfileDirectoryW",
+            "GetDefaultUserProfileDirectoryA",
+            "GetDefaultUserProfileDirectoryW",
+            "GetProfilesDirectoryA",
+            "GetProfilesDirectoryW",
+            "GetAllUsersProfileDirectoryA",
+            "GetAllUsersProfileDirectoryW",
+            "CreateEnvironmentBlock",
+            "DestroyEnvironmentBlock",
+        ];
+        let netapi32_syms = [
+            "NetApiBufferAllocate",
+            "NetApiBufferFree",
+            "NetGetJoinInformation",
+            "NetWkstaGetInfo",
+            "NetUserGetInfo",
+        ];
+        let dnsapi_syms = [
+            "DnsQuery_A",
+            "DnsQuery_W",
+            "DnsQuery_UTF8",
+            "DnsRecordListFree",
+            "DnsFree",
+            "DnsFlushResolverCache",
+        ];
+
+        // 1. Verify PRE_EMIT_HLE_CATALOG has zero duplicates and resolves all userenv/netapi32/dnsapi exports.
+        let mut seen = BTreeSet::new();
+        for &(dll, sym) in PRE_EMIT_HLE_CATALOG {
+            assert!(
+                seen.insert((dll, sym)),
+                "duplicate PRE_EMIT_HLE_CATALOG entry: {dll}!{sym}"
+            );
+        }
+        for (dll, syms) in [
+            ("userenv.dll", &userenv_syms[..]),
+            ("netapi32.dll", &netapi32_syms[..]),
+            ("dnsapi.dll", &dnsapi_syms[..]),
+        ] {
+            for &sym in syms {
+                assert!(
+                    seen.contains(&(dll, sym)),
+                    "missing ({dll}, {sym}) in PRE_EMIT_HLE_CATALOG"
+                );
+                assert_ne!(
+                    hle_target_addr_for_symbol(dll, sym).unwrap_or(0),
+                    0,
+                    "expected non-null target for {dll}!{sym}"
+                );
+            }
+        }
+
+        let (synthetic_hmods, hmod_to_canonical) = build_default_synthetic_hmods();
+        for dll in ["userenv.dll", "netapi32.dll", "dnsapi.dll"] {
+            assert!(
+                synthetic_hmods.contains_key(dll),
+                "missing {dll} in build_default_synthetic_hmods()"
+            );
+        }
+
+        let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+            "entry120-linux64-userenv-net-unit",
+            "AnotherLayer",
+            build_info().crate_version,
+            detect_host_cpu_features(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+        let next_handle = Arc::new(AtomicU64::new(0x5000_0000));
+        let threading = Arc::new(ThreadingRuntime::new(Arc::clone(&next_handle)));
+        let async_io = Arc::new(AsyncIoManager::new(
+            Arc::clone(&next_handle),
+            Arc::clone(&threading),
+        ));
+        let vfs = Arc::new(VfsRouter::new(Arc::new(AtomicU64::new(0x6000_0000))));
+        let sim = SimulatedRhiDevice::vulkan_baseline("Sim", 1024 * 1024 * 1024);
+        let caps = sim.capabilities().clone();
+        let budget = sim.query_memory_budget().expect("budget");
+        let d3d12_com = D3D12ComBridge::new(
+            caps,
+            budget,
+            None,
+            Some(Arc::clone(&threading)),
+            recorder.clone(),
+        )
+        .expect("d3d12 bridge");
+        let dstorage_com = DStorageComBridge::new(
+            Arc::clone(&vfs),
+            Some(Arc::clone(&threading)),
+            Some(Arc::clone(&d3d12_com)),
+            recorder.clone(),
+        );
+        let input_runtime = Arc::new(InputRuntime::new());
+        let audio_input_com = AudioInputComBridge::with_hardware_polling(
+            recorder.clone(),
+            Arc::clone(&input_runtime),
+            false,
+        );
+        let peb = GuestPeb::new(
+            0x1_4000_0000,
+            r"T:\userenv_net_probe.exe",
+            "userenv_net_probe.exe",
+            PROCESS_HEAP_HANDLE,
+        );
+        let cmdline_a = Pin::new(b"userenv_net_probe.exe\0".to_vec().into_boxed_slice());
+        let cmdline_w = Pin::new(to_wide_z("userenv_net_probe.exe").into_boxed_slice());
+        let exe_c = Pin::new(b"userenv_net_probe.exe\0".to_vec().into_boxed_slice());
+        let exe_w = Pin::new(to_wide_z("userenv_net_probe.exe").into_boxed_slice());
+        let argv_ptrs = Pin::new(vec![exe_c.as_ptr() as usize, 0].into_boxed_slice());
+        let argv_w_ptrs = Pin::new(vec![exe_w.as_ptr() as usize, 0].into_boxed_slice());
+        let env_ptrs_a = Pin::new(vec![0usize].into_boxed_slice());
+        let env_ptrs_w = Pin::new(vec![0usize].into_boxed_slice());
+        let crt_data = build_crt_data(&CrtDataInit {
+            cmdline_a: &cmdline_a,
+            cmdline_w: &cmdline_w,
+            exe_cstr: &exe_c,
+            exe_wstr: &exe_w,
+            argc: 1,
+            argv_ptrs: &argv_ptrs,
+            argv_w_ptrs: &argv_w_ptrs,
+            env_ptrs_a: &env_ptrs_a,
+            env_ptrs_w: &env_ptrs_w,
+        });
+
+        let env = Arc::new(LinuxExecEnv {
+            recorder,
+            live_gpu: false,
+            guest_base: 0x1_4000_0000,
+            guest_size: 0x4000,
+            guest_entry_va: 0x1_4000_1000,
+            guest_sections: Vec::new(),
+            guest_exe_path: r"T:\userenv_net_probe.exe".to_owned(),
+            peb,
+            tls_template: None,
+            tls_callback_vas: Vec::new(),
+            cmdline_a,
+            cmdline_w,
+            _exe_w: exe_w,
+            argv_cstrs: vec![exe_c],
+            _argv_wstrs: Vec::new(),
+            argv_ptrs: Mutex::new(argv_ptrs),
+            argv_w_ptrs: Mutex::new(argv_w_ptrs),
+            _env_cstrs: Vec::new(),
+            _env_wstrs: Vec::new(),
+            _env_ptrs_a: env_ptrs_a,
+            _env_ptrs_w: env_ptrs_w,
+            env_block_a: Pin::new(vec![0u8].into_boxed_slice()),
+            env_block_w: Pin::new(vec![0u16].into_boxed_slice()),
+            crt_data,
+            next_handle,
+            sys_services: Arc::new(SysServicesRuntime::new(
+                Arc::new(AtomicU64::new(0x8000_0000)),
+                Arc::clone(&threading),
+            )),
+            threading,
+            async_io,
+            vfs,
+            sandbox_c_root: None,
+            guest_cwd: Mutex::new("T:\\".to_owned()),
+            windows: Arc::new(WindowRuntime::new()),
+            winsock: Arc::new(WinsockSandbox::new()),
+            d3d12_com,
+            dstorage_com,
+            audio_input_com,
+            input_runtime,
+            vmem_regions: Mutex::new(BTreeMap::new()),
+            file_mappings: Mutex::new(BTreeMap::new()),
+            mapped_views: Mutex::new(BTreeMap::new()),
+            crt_fds: Mutex::new(BTreeMap::new()),
+            crt_streams: Mutex::new(BTreeMap::new()),
+            next_crt_fd: AtomicI32::new(3),
+            next_luid_seq: AtomicU64::new(1),
+            heap_allocs: (0..HEAP_ALLOC_SHARDS)
+                .map(|_| Mutex::new(BTreeMap::new()))
+                .collect(),
+            custom_heaps: Mutex::new(BTreeSet::new()),
+            files: Mutex::new(BTreeMap::new()),
+            named_pipes: Mutex::new(BTreeMap::new()),
+            named_pipe_names: Mutex::new(BTreeMap::new()),
+            iocp_file_keys: Mutex::new(BTreeMap::new()),
+            toolhelp_snapshots: Mutex::new(BTreeMap::new()),
+            stack_guarantee: AtomicU32::new(0x2000),
+            find_handles: Mutex::new(BTreeMap::new()),
+            crit_secs: Mutex::new(BTreeMap::new()),
+            window_classes: Mutex::new(BTreeMap::new()),
+            atom_to_wndproc: Mutex::new(BTreeMap::new()),
+            hwnd_procs: Mutex::new(BTreeMap::new()),
+            window_long_ptrs: Mutex::new(BTreeMap::new()),
+            dirty_paint_hwnds: Mutex::new(BTreeSet::new()),
+            getenv_cache: Mutex::new(BTreeMap::new()),
+            tracked_hwnds: Mutex::new(Vec::new()),
+            next_class_atom: AtomicU32::new(0xC001),
+            suspended_threads: Mutex::new(BTreeMap::new()),
+            thread_os_tids: Mutex::new(BTreeMap::new()),
+            terminated_thread_exit_codes: Mutex::new(BTreeMap::new()),
+            active_workers: (Mutex::new(0), Condvar::new()),
+            seh_dispatch: Arc::new(SehDispatcher::new()),
+            hle_thunks: Mutex::new(BTreeMap::new()),
+            synthetic_hmods: Mutex::new(synthetic_hmods),
+            hmod_to_canonical: Mutex::new(hmod_to_canonical),
+            loaded_guest_modules: Mutex::new(BTreeMap::new()),
+            loading_guest_dlls: Mutex::new(BTreeSet::new()),
+            guest_veh_handles: Mutex::new(Vec::new()),
+            guest_onexit_callbacks: Mutex::new(Vec::new()),
+            thread_local_atexit_cb: Mutex::new(0),
+            guest_signal_handlers: Mutex::new(BTreeMap::new()),
+            counters: Mutex::new(Vec::new()),
+            rand_seed: AtomicU32::new(1),
+            dynamic_load_library_calls: AtomicU64::new(0),
+            dynamic_get_proc_address_calls: AtomicU64::new(0),
+            guest_exited: AtomicBool::new(false),
+            guest_exit_code: AtomicU32::new(0),
+            exit_via: Mutex::new("EntryReturn".to_owned()),
+        });
+
+        let mut arena =
+            ExecutableThunkArena::new((PRE_EMIT_HLE_CATALOG.len() + 8) * 48).expect("thunk arena");
+        {
+            let mut thunks = env
+                .hle_thunks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for &(dll, sym) in PRE_EMIT_HLE_CATALOG {
+                let target = hle_target_addr_for(&env, dll, sym)
+                    .unwrap_or_else(|| panic!("missing hle_target_addr_for({dll}, {sym})"));
+                let ctr = env.alloc_counter(dll, sym, ExternalSymbolBindingKind::HleIntercepted);
+                let addr = emit_counter_tail_jump(&mut arena, ctr, target).expect("emit");
+                thunks.insert((dll.to_owned(), sym.to_owned()), addr);
+            }
+        }
+        arena.finalize_rx().expect("finalize RX");
+
+        let os_ext = al_hle::win64_os_ext::default_os_ext();
+        os_ext.userenv_net_ext.reset();
+        os_ext.attach_vfs(Arc::clone(&env.vfs));
+        os_ext.attach_recorder(Arc::new(env.recorder.clone()));
+        os_ext.attach_threading(Arc::clone(&env.threading));
+        os_ext.attach_windows(Arc::clone(&env.windows));
+        os_ext.attach_input(Arc::clone(&env.input_runtime));
+        os_ext.attach_last_error_setter(Some(set_last_error));
+
+        *ACTIVE_ENV
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&env));
+        let active_guard = ActiveEnvGuard;
+
+        // 2. Verify resolve_runtime_export resolves every userenv/netapi32/dnsapi export to a non-null RX thunk.
+        let hle_lookup = LinuxHleLookup { env: &env };
+        let guests = env.snapshot_guest_export_records();
+        for (dll, syms) in [
+            ("userenv.dll", &userenv_syms[..]),
+            ("netapi32.dll", &netapi32_syms[..]),
+            ("dnsapi.dll", &dnsapi_syms[..]),
+        ] {
+            for &sym in syms {
+                let resolved = resolve_runtime_export(
+                    ExportLookupStart::SyntheticHle(dll),
+                    &ForwardedSymbol::Name(sym.to_owned()),
+                    &guests,
+                    synthetic_hle_forwarders(),
+                    &hle_lookup,
+                )
+                .unwrap_or_else(|e| panic!("resolve_runtime_export({dll}!{sym}) failed: {e:?}"));
+                assert_eq!(resolved.hops(), 0);
+                assert_ne!(resolved.address(), 0);
+                assert_eq!(
+                    Some(resolved.address()),
+                    env.hle_thunk_exact_for(dll, sym),
+                    "{dll}!{sym} should resolve to pre-emitted RX thunk"
+                );
+            }
+        }
+
+        // 3. LoadLibrary/GetModuleHandle/GetProcAddress and invoke GetUserProfileDirectoryW, NetGetJoinInformation + NetApiBufferFree, and DnsQuery_W.
+        unsafe {
+            let h_userenv_load = hle_load_library_a(c"userenv.dll".as_ptr().cast());
+            let h_userenv_get = hle_get_module_handle_a(c"userenv.dll".as_ptr().cast());
+            assert!(!h_userenv_load.is_null());
+            assert_eq!(h_userenv_load, h_userenv_get);
+
+            let h_netapi32_load = hle_load_library_a(c"netapi32.dll".as_ptr().cast());
+            let h_netapi32_get = hle_get_module_handle_a(c"netapi32.dll".as_ptr().cast());
+            assert!(!h_netapi32_load.is_null());
+            assert_eq!(h_netapi32_load, h_netapi32_get);
+
+            let h_dnsapi_load = hle_load_library_a(c"dnsapi.dll".as_ptr().cast());
+            let h_dnsapi_get = hle_get_module_handle_a(c"dnsapi.dll".as_ptr().cast());
+            assert!(!h_dnsapi_load.is_null());
+            assert_eq!(h_dnsapi_load, h_dnsapi_get);
+
+            assert_ne!(h_userenv_load, h_netapi32_load);
+            assert_ne!(h_userenv_load, h_dnsapi_load);
+            assert_ne!(h_netapi32_load, h_dnsapi_load);
+
+            for (dll, h_mod, syms) in [
+                ("userenv.dll", h_userenv_load, &userenv_syms[..]),
+                ("netapi32.dll", h_netapi32_load, &netapi32_syms[..]),
+                ("dnsapi.dll", h_dnsapi_load, &dnsapi_syms[..]),
+            ] {
+                for &sym in syms {
+                    let sym_c = std::ffi::CString::new(sym).expect("CString");
+                    let proc_ptr = hle_get_proc_address(h_mod, sym_c.as_ptr().cast());
+                    assert!(
+                        !proc_ptr.is_null(),
+                        "GetProcAddress({dll}, {sym}) returned null"
+                    );
+                    assert_eq!(
+                        Some(proc_ptr as usize as u64),
+                        env.hle_thunk_exact_for(dll, sym)
+                    );
+                }
+            }
+
+            let p_get_prof_w =
+                hle_get_proc_address(h_userenv_load, c"GetUserProfileDirectoryW".as_ptr().cast());
+            let p_net_join =
+                hle_get_proc_address(h_netapi32_load, c"NetGetJoinInformation".as_ptr().cast());
+            let p_net_free =
+                hle_get_proc_address(h_netapi32_load, c"NetApiBufferFree".as_ptr().cast());
+            let p_dns_query_w = hle_get_proc_address(h_dnsapi_load, c"DnsQuery_W".as_ptr().cast());
+
+            let f_get_prof_w: unsafe extern "win64" fn(usize, *mut u16, *mut u32) -> i32 =
+                std::mem::transmute(p_get_prof_w);
+            let f_net_join: unsafe extern "win64" fn(*const u16, *mut *mut u16, *mut u32) -> u32 =
+                std::mem::transmute(p_net_join);
+            let f_net_free: unsafe extern "win64" fn(*mut c_void) -> u32 =
+                std::mem::transmute(p_net_free);
+            let f_dns_query_w: unsafe extern "win64" fn(
+                *const u16,
+                u16,
+                u32,
+                *mut c_void,
+                *mut *mut c_void,
+                *mut *mut c_void,
+            ) -> i32 = std::mem::transmute(p_dns_query_w);
+
+            // userenv.dll!GetUserProfileDirectoryW
+            let mut dir_buf = [0u16; 64];
+            let mut dir_len = dir_buf.len() as u32;
+            assert_eq!(f_get_prof_w(0, dir_buf.as_mut_ptr(), &raw mut dir_len), 1);
+            assert_eq!(hle_get_last_error(), 0);
+            let expected_len = SANDBOX_USER_PROFILE_DIR.encode_utf16().count() + 1;
+            assert_eq!(dir_len as usize, expected_len);
+            assert_eq!(dir_buf[expected_len - 1], 0);
+            let profile_dir = String::from_utf16_lossy(&dir_buf[..expected_len - 1]);
+            assert_eq!(profile_dir, SANDBOX_USER_PROFILE_DIR);
+
+            // netapi32.dll!NetGetJoinInformation + NetApiBufferFree
+            let mut join_name_ptr: *mut u16 = ptr::null_mut();
+            let mut join_type = 0u32;
+            assert_eq!(
+                f_net_join(ptr::null(), &raw mut join_name_ptr, &raw mut join_type),
+                NERR_SUCCESS
+            );
+            assert_eq!(join_type, NET_SETUP_WORKGROUP_NAME);
+            assert!(!join_name_ptr.is_null());
+            assert_eq!(os_ext.userenv_net_ext.tracked_net_buffer_count(), 1);
+            let mut join_units = Vec::new();
+            let mut idx = 0usize;
+            loop {
+                let u = ptr::read_unaligned(join_name_ptr.add(idx));
+                if u == 0 {
+                    break;
+                }
+                join_units.push(u);
+                idx += 1;
+            }
+            assert_eq!(
+                String::from_utf16_lossy(&join_units),
+                SANDBOX_WORKGROUP_NAME
+            );
+            assert_eq!(f_net_free(join_name_ptr.cast()), NERR_SUCCESS);
+            assert_eq!(os_ext.userenv_net_ext.tracked_net_buffer_count(), 0);
+
+            // dnsapi.dll!DnsQuery_W (strictly offline failure + null results)
+            let host_w = to_wide_z("example.com");
+            let mut dns_results: *mut c_void = 0x1234usize as *mut c_void;
+            assert_eq!(
+                f_dns_query_w(
+                    host_w.as_ptr(),
+                    1, // DNS_TYPE_A
+                    0,
+                    ptr::null_mut(),
+                    &raw mut dns_results,
+                    ptr::null_mut(),
+                ),
+                DNS_ERROR_RCODE_NAME_ERROR
+            );
+            assert!(dns_results.is_null());
+
+            // Allocate one join buffer without freeing to confirm guard cleanup resets userenv_net_ext.
+            let mut leaked_join_ptr: *mut u16 = ptr::null_mut();
+            assert_eq!(
+                f_net_join(ptr::null(), &raw mut leaked_join_ptr, ptr::null_mut()),
+                NERR_SUCCESS
+            );
+            assert!(!leaked_join_ptr.is_null());
+            assert_eq!(os_ext.userenv_net_ext.tracked_net_buffer_count(), 1);
+        }
+
+        let counters = env
+            .counters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count_for = |dll: &str, sym: &str| -> u64 {
+            counters
+                .iter()
+                .find(|c| c.dll_name == dll && c.symbol_name == sym)
+                .map_or(0, |c| c.counter.load(Ordering::Relaxed))
+        };
+        assert_eq!(count_for("userenv.dll", "GetUserProfileDirectoryW"), 1);
+        assert_eq!(count_for("netapi32.dll", "NetGetJoinInformation"), 2);
+        assert_eq!(count_for("netapi32.dll", "NetApiBufferFree"), 1);
+        assert_eq!(count_for("dnsapi.dll", "DnsQuery_W"), 1);
+
+        drop(active_guard);
+        assert_eq!(os_ext.userenv_net_ext.tracked_env_block_count(), 0);
+        assert_eq!(os_ext.userenv_net_ext.tracked_net_buffer_count(), 0);
+        assert_eq!(os_ext.userenv_net_ext.tracked_dns_buffer_count(), 0);
+        assert_eq!(os_ext.userenv_net_ext.last_error(), 0);
     }
 }
