@@ -1056,7 +1056,7 @@ impl D3d12VkExecutor {
                             };
                             (row_blocks * 4, blocks_y * 4, min_b)
                         } else {
-                            let bpp = super::ffi::dxgi_format_byte_size(dxgi).max(4);
+                            let bpp = super::ffi::dxgi_format_byte_size(dxgi).max(1);
                             let row_len = if *row_pitch >= cw * bpp && (*row_pitch % bpp) == 0 {
                                 *row_pitch / bpp
                             } else {

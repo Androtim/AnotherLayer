@@ -3051,4 +3051,43 @@ float4 PSMain() : SV_TARGET { return tint; }
         let t1 = u64::from_le_bytes(ts_bytes[8..16].try_into().unwrap());
         assert!(t1 >= t0 && (t0 > 0 || t1 > 0));
     }
+
+    #[test]
+    fn typeless_format_mapping_and_sparse_binding_compaction_keep_vk_layouts_valid() {
+        // Typeless + D16 depth formats must never misclassify R8G8B8A8_UNORM as depth.
+        assert_eq!(ffi::dxgi_to_vk_image_format(53, true), 124); // R16_TYPELESS depth -> D16_UNORM
+        assert_eq!(ffi::dxgi_to_vk_image_format(55, false), 124); // D16_UNORM
+        assert_eq!(ffi::dxgi_to_vk_image_format(53, false), 76); // R16_SFLOAT
+        assert_eq!(ffi::dxgi_to_vk_image_format(60, false), 9); // R8_TYPELESS -> R8_UNORM
+        assert_eq!(ffi::dxgi_to_vk_image_format(33, false), 83); // R16G16_TYPELESS -> R16G16_SFLOAT
+        assert_eq!(ffi::dxgi_format_byte_size(53), 2);
+        assert_eq!(ffi::dxgi_format_byte_size(60), 1);
+        assert_eq!(ffi::dxgi_format_byte_size(33), 4);
+        assert_eq!(ffi::dxgi_format_byte_size(19), 8);
+
+        let _gpu_guard = crate::gpu_test_lock();
+        let Ok(vk_dev) = VulkanDevice::new_best_hardware_wsi(None) else {
+            return;
+        };
+        let exec = D3d12VkExecutor::new(vk_dev).expect("executor");
+        let specs = [
+            D3d12ExecShaderBindingSpec {
+                kind: 2,
+                register: 300_000,
+                spirv_binding: 300_016,
+            },
+            D3d12ExecShaderBindingSpec {
+                kind: 0,
+                register: 1_700_000_000,
+                spirv_binding: 1_700_000_000,
+            },
+        ];
+        let layout = exec
+            .build_layout_for_bindings(&specs, ffi::VK_SHADER_STAGE_ALL_GRAPHICS)
+            .expect("sparse virtual bindings compact cleanly below hardware limit");
+        assert_eq!(layout.binding_remap.get(&300_016), Some(&0));
+        assert_eq!(layout.binding_remap.get(&1_700_000_000), Some(&1));
+        assert_eq!(layout.binding_defs[0], (300_016, 7, 0));
+        assert_eq!(layout.binding_defs[1], (1_700_000_000, 6, 1));
+    }
 }

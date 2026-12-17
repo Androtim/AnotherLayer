@@ -2259,6 +2259,7 @@ mod win64_exec {
     use crate::seh::{RuntimeFunctionEntry, SehUnwindTable};
     use al_core::{HleCallDisposition, SubsystemDomain, TelemetryValue};
     use al_hle::{
+        d3d12_agility::lookup_d3d12_agility_export,
         d3dcompiler::{
             hle_d3d_compile, hle_d3d_compile2, hle_d3d_compile_from_file, hle_d3d_create_blob,
             hle_d3d_reflect, D3dShaderMacro,
@@ -3164,6 +3165,19 @@ mod win64_exec {
             .any(|&v| v == (h_module as usize as u64));
 
         if let Some(canon) = identify_hmod_canonical(&env, h_module) {
+            if matches!(
+                canon.as_str(),
+                "d3d12.dll" | "d3d12_x.dll" | "d3d12_xs.dll" | "d3d12core.dll"
+            ) && sym_label == "D3D12SDKVersion"
+                && is_syn
+            {
+                if let Some(data_addr) = lookup_d3d12_agility_export("D3D12SDKVersion") {
+                    env.recorder
+                        .record_hle_call(&canon, &sym_label, HleCallDisposition::Handled);
+                    SetLastError(0);
+                    return data_addr as usize as *const c_void;
+                }
+            }
             if let Some(hle_addr) = env.hle_thunk_for(&canon, &sym_label) {
                 env.recorder
                     .record_hle_call(&canon, &sym_label, HleCallDisposition::Handled);
@@ -4847,7 +4861,7 @@ mod win64_exec {
         }
     }
 
-    fn hle_target_addr_for(
+    pub(super) fn hle_target_addr_for(
         canonical_dll: &str,
         sym_name: &str,
         host_dx_passthrough: bool,
@@ -5047,11 +5061,19 @@ mod win64_exec {
                 hle_d3d12_serialize_root_signature as *const () as usize
             }
             (
-                "d3d12.dll" | "d3d12_x.dll" | "d3d12_xs.dll",
+                "d3d12.dll" | "d3d12_x.dll" | "d3d12_xs.dll" | "d3d12core.dll",
                 "D3D12SerializeVersionedRootSignature",
             ) if !host_dx_passthrough => {
                 hle_d3d12_serialize_versioned_root_signature as *const () as usize
             }
+            (
+                "d3d12.dll" | "d3d12_x.dll" | "d3d12_xs.dll" | "d3d12core.dll",
+                "D3D12GetInterface"
+                | "D3D12GetDebugInterface"
+                | "D3D12EnableExperimentalFeatures"
+                | "D3D12CreateRootSignatureDeserializer"
+                | "D3D12CreateVersionedRootSignatureDeserializer",
+            ) if !host_dx_passthrough => lookup_d3d12_agility_export(sym_name)? as usize,
             ("d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll", "D3DCompile")
                 if !host_dx_passthrough =>
             {
@@ -5204,6 +5226,11 @@ mod win64_exec {
         ("d3d12.dll", "D3D12XboxCreateDevice"),
         ("d3d12.dll", "D3D12SerializeRootSignature"),
         ("d3d12.dll", "D3D12SerializeVersionedRootSignature"),
+        ("d3d12.dll", "D3D12GetInterface"),
+        ("d3d12.dll", "D3D12GetDebugInterface"),
+        ("d3d12.dll", "D3D12EnableExperimentalFeatures"),
+        ("d3d12.dll", "D3D12CreateRootSignatureDeserializer"),
+        ("d3d12.dll", "D3D12CreateVersionedRootSignatureDeserializer"),
         ("d3dcompiler_47.dll", "D3DCompile"),
         ("d3dcompiler_47.dll", "D3DCompile2"),
         ("d3dcompiler_47.dll", "D3DCompileFromFile"),
@@ -8426,5 +8453,29 @@ mod tests {
             assert_eq!(rep.inspection.linux_unresolved_imports, 0);
             let _ = std::fs::remove_dir_all(&shader_dir);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win64_d3d12_agility_exports_resolve_when_hle_active() {
+        for dll in ["d3d12.dll", "d3d12core.dll"] {
+            for sym in [
+                "D3D12GetInterface",
+                "D3D12GetDebugInterface",
+                "D3D12EnableExperimentalFeatures",
+                "D3D12CreateRootSignatureDeserializer",
+                "D3D12CreateVersionedRootSignatureDeserializer",
+            ] {
+                assert!(
+                    win64_exec::hle_target_addr_for(dll, sym, false).is_some(),
+                    "{dll}!{sym} must resolve in HLE mode"
+                );
+                assert!(
+                    win64_exec::hle_target_addr_for(dll, sym, true).is_none(),
+                    "{dll}!{sym} must bypass HLE in passthrough mode"
+                );
+            }
+        }
+        assert!(al_hle::d3d12_agility::lookup_d3d12_agility_export("D3D12SDKVersion").is_some());
     }
 }

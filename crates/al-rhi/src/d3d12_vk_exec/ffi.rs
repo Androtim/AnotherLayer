@@ -693,26 +693,34 @@ pub(super) fn bc_block_bytes(dxgi_format: u32) -> Option<u32> {
 }
 
 pub(super) fn dxgi_to_vk_image_format(dxgi_format: u32, is_depth: bool) -> u32 {
-    if is_depth && matches!(dxgi_format, 39 | 40 | 44 | 45) {
-        return VK_FORMAT_D32_SFLOAT;
+    if is_depth {
+        match dxgi_format {
+            53 | 55 => return 124, // VK_FORMAT_D16_UNORM
+            19 | 20 | 39 | 40 | 44 | 45 => return VK_FORMAT_D32_SFLOAT,
+            _ => {}
+        }
     }
     match dxgi_format {
-        28 => VK_FORMAT_R8G8B8A8_UNORM,
+        27 | 28 => VK_FORMAT_R8G8B8A8_UNORM,
         29 => VK_FORMAT_R8G8B8A8_SRGB,
         30 => 41, // VK_FORMAT_R8G8B8A8_UINT
-        87 => VK_FORMAT_B8G8R8A8_UNORM,
+        87 | 90 => VK_FORMAT_B8G8R8A8_UNORM,
         91 => 50, // VK_FORMAT_B8G8R8A8_SRGB
-        10 => VK_FORMAT_R16G16B16A16_SFLOAT,
-        16 => 103, // VK_FORMAT_R32G32_SFLOAT
-        24 => 64,  // VK_FORMAT_A2B10G10R10_UNORM_PACK32
-        25 => 68,  // VK_FORMAT_A2B10G10R10_UINT_PACK32
-        26 => 122, // VK_FORMAT_B10G11R11_UFLOAT_PACK32
-        34 => 83,  // VK_FORMAT_R16G16_SFLOAT
-        49 => 16,  // VK_FORMAT_R8G8_UNORM
-        54 => 76,  // VK_FORMAT_R16_SFLOAT
-        61 => 9,   // VK_FORMAT_R8_UNORM
-        62 => 13,  // VK_FORMAT_R8_UINT
-        2 => VK_FORMAT_R32G32B32A32_SFLOAT,
+        9 | 10 => VK_FORMAT_R16G16B16A16_SFLOAT,
+        15 | 16 => 103, // VK_FORMAT_R32G32_SFLOAT
+        24 => 64,       // VK_FORMAT_A2B10G10R10_UNORM_PACK32
+        25 => 68,       // VK_FORMAT_A2B10G10R10_UINT_PACK32
+        26 => 122,      // VK_FORMAT_B10G11R11_UFLOAT_PACK32
+        33 | 34 => 83,  // VK_FORMAT_R16G16_SFLOAT
+        35 => 77,       // VK_FORMAT_R16G16_UNORM
+        36 => 81,       // VK_FORMAT_R16G16_UINT
+        48 | 49 => 16,  // VK_FORMAT_R8G8_UNORM
+        53 | 54 => 76,  // VK_FORMAT_R16_SFLOAT
+        55 => 124,      // VK_FORMAT_D16_UNORM
+        56 => 70,       // VK_FORMAT_R16_UNORM
+        60 | 61 => 9,   // VK_FORMAT_R8_UNORM
+        62 => 13,       // VK_FORMAT_R8_UINT
+        1 | 2 => VK_FORMAT_R32G32B32A32_SFLOAT,
         3 => 107, // VK_FORMAT_R32G32B32A32_UINT
         4 => 108, // VK_FORMAT_R32G32B32A32_SINT
         39 | 41 => VK_FORMAT_R32_SFLOAT,
@@ -843,12 +851,12 @@ pub(super) fn dxgi_to_vk_vertex_format(dxgi_format: u32) -> u32 {
 
 pub(super) fn dxgi_format_byte_size(dxgi_format: u32) -> u32 {
     match dxgi_format {
-        2..=4 => 16,
+        1..=4 => 16,
         6..=8 => 12,
-        10..=18 => 8,
-        24..=31 | 34..=45 | 87 | 91 => 4,
-        49 | 54..=59 => 2,
-        61..=65 => 1,
+        9..=22 => 8,
+        24..=45 | 87..=91 => 4,
+        48..=59 => 2,
+        60..=65 => 1,
         _ => 4,
     }
 }

@@ -20,8 +20,8 @@ use crate::vulkan::{
     VkMemoryRequirements, VkSemaphore, VK_BUFFER_CREATE_SPARSE_BINDING_BIT,
     VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT, VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-    VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_FORMAT_D32_SFLOAT,
-    VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_CREATE_SPARSE_BINDING_BIT,
+    VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
+    VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_CREATE_SPARSE_BINDING_BIT,
     VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_TILING_OPTIMAL,
     VK_IMAGE_TYPE_2D, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_USAGE_SAMPLED_BIT,
@@ -324,7 +324,7 @@ impl D3d12VkExecutor {
         create_flags: VkFlags,
     ) -> Result<(VkImage, u32, bool, VkMemoryRequirements), AlError> {
         let vk_format = dxgi_to_vk_image_format(dxgi_format, is_depth);
-        let effective_depth = is_depth || vk_format == VK_FORMAT_D32_SFLOAT;
+        let effective_depth = matches!(vk_format, 124..=130);
         let is_sparse = (create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) != 0;
         let sc = sample_count.max(1);
         let is_msaa = sc > 1;
@@ -344,11 +344,51 @@ impl D3d12VkExecutor {
             if is_rtv
                 || is_msaa
                 || (!is_sparse
-                    && matches!(vk_format, 37 | 43 | 44 | 50 | 64 | 97 | 100 | 109 | 122))
+                    && matches!(
+                        vk_format,
+                        9 | 16
+                            | 37
+                            | 43
+                            | 44
+                            | 50
+                            | 64
+                            | 70
+                            | 76
+                            | 77
+                            | 83
+                            | 97
+                            | 100
+                            | 103
+                            | 109
+                            | 122
+                    ))
             {
                 usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
             }
-            if !is_sparse && !is_msaa && matches!(vk_format, 37 | 97 | 98 | 100 | 109) {
+            if !is_sparse
+                && !is_msaa
+                && matches!(
+                    vk_format,
+                    9 | 13
+                        | 16
+                        | 37
+                        | 41
+                        | 70
+                        | 76
+                        | 77
+                        | 81
+                        | 83
+                        | 97
+                        | 98
+                        | 99
+                        | 100
+                        | 103
+                        | 104
+                        | 107
+                        | 108
+                        | 109
+                )
+            {
                 usage |= crate::vulkan::VK_IMAGE_USAGE_STORAGE_BIT;
             }
         }

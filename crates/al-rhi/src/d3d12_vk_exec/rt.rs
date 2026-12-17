@@ -764,12 +764,13 @@ impl D3d12VkExecutor {
         let mut export_stage_idx: BTreeMap<String, u32> = BTreeMap::new();
 
         for s in &spec.shaders {
+            let remapped = layout.remap_spirv(&s.spirv);
             let sm_ci = VkShaderModuleCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO_VAL,
                 p_next: ptr::null(),
                 flags: 0,
-                code_size: s.spirv.len() * 4,
-                p_code: s.spirv.as_ptr(),
+                code_size: remapped.len() * 4,
+                p_code: remapped.as_ptr(),
             };
             let mut sm: VkShaderModule = 0;
             let sm_res = unsafe { (dfns.create_shader_module)(dev, &sm_ci, ptr::null(), &mut sm) };

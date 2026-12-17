@@ -3403,9 +3403,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     })
 }
 
-/// Shifts every Set 0 `OpDecorate <id> Binding <n>` instruction in `spirv` by `delta`.
-pub fn shift_spirv_bindings(spirv: &mut [u32], delta: u32) {
-    if delta == 0 || spirv.len() < 5 || spirv[0] != SPIRV_MAGIC {
+/// Rewrites every Set 0 `OpDecorate <id> Binding <n>` instruction in `spirv` using `map_binding`.
+pub fn transform_spirv_bindings(spirv: &mut [u32], mut map_binding: impl FnMut(u32) -> u32) {
+    if spirv.len() < 5 || spirv[0] != SPIRV_MAGIC {
         return;
     }
     let mut idx = 5usize;
@@ -3417,9 +3417,16 @@ pub fn shift_spirv_bindings(spirv: &mut [u32], delta: u32) {
             break;
         }
         if op == OP_DECORATE && wc >= 4 && spirv[idx + 2] == DEC_BINDING {
-            spirv[idx + 3] = spirv[idx + 3].saturating_add(delta);
+            spirv[idx + 3] = map_binding(spirv[idx + 3]);
         }
         idx += wc;
+    }
+}
+
+/// Shifts every Set 0 `OpDecorate <id> Binding <n>` instruction in `spirv` by `delta`.
+pub fn shift_spirv_bindings(spirv: &mut [u32], delta: u32) {
+    if delta != 0 {
+        transform_spirv_bindings(spirv, |b| b.saturating_add(delta));
     }
 }
 
@@ -7609,5 +7616,57 @@ mod tests {
         let sw_rep =
             validate_spirv(&sw_words).expect("OP_SWITCH after OpSelectionMerge must validate");
         assert!(sw_rep.selection_merge_count >= 1);
+    }
+
+    #[test]
+    fn transform_spirv_bindings_rewrites_sparse_bindings() {
+        let mut sw = SpirvWriter::new();
+        sw.emit(OP_CAPABILITY, &[CAP_SHADER]);
+        sw.emit(OP_MEMORY_MODEL, &[0, 1]);
+        let fn_id = sw.alloc_id();
+        sw.emit(OP_ENTRY_POINT, &{
+            let mut ops = vec![EXEC_MODEL_GL_COMPUTE, fn_id];
+            ops.extend(encode_spirv_string("main"));
+            ops
+        });
+        sw.emit(OP_EXECUTION_MODE, &[fn_id, EXEC_MODE_LOCAL_SIZE, 1, 1, 1]);
+        let void_t = sw.alloc_id();
+        let u32_t = sw.alloc_id();
+        let ptr_t = sw.alloc_id();
+        let var_a = sw.alloc_id();
+        let var_b = sw.alloc_id();
+        let fn_t = sw.alloc_id();
+        let lbl = sw.alloc_id();
+        sw.emit(OP_DECORATE, &[var_a, DEC_DESCRIPTOR_SET, 0]);
+        sw.emit(OP_DECORATE, &[var_a, DEC_BINDING, 300_016]);
+        sw.emit(OP_DECORATE, &[var_b, DEC_DESCRIPTOR_SET, 0]);
+        sw.emit(OP_DECORATE, &[var_b, DEC_BINDING, 1_700_000_000]);
+        sw.emit(OP_TYPE_VOID, &[void_t]);
+        sw.emit(OP_TYPE_INT, &[u32_t, 32, 0]);
+        sw.emit(OP_TYPE_POINTER, &[ptr_t, 12, u32_t]);
+        sw.emit(OP_TYPE_FUNCTION, &[fn_t, void_t]);
+        sw.emit(OP_VARIABLE, &[ptr_t, var_a, 12]);
+        sw.emit(OP_VARIABLE, &[ptr_t, var_b, 12]);
+        sw.emit(OP_FUNCTION, &[void_t, fn_id, 0, fn_t]);
+        sw.emit(OP_LABEL, &[lbl]);
+        sw.emit(OP_RETURN, &[]);
+        sw.emit(OP_FUNCTION_END, &[]);
+        let mut words = sw.finish_with_header();
+        transform_spirv_bindings(&mut words, |b| match b {
+            300_016 => 0,
+            1_700_000_000 => 1,
+            other => other,
+        });
+        let rewritten: Vec<u32> = iter_spirv_instructions(&words)
+            .into_iter()
+            .filter_map(|(op, ops)| {
+                if op == OP_DECORATE && ops.get(1) == Some(&DEC_BINDING) {
+                    ops.get(2).copied()
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(rewritten, vec![0, 1]);
     }
 }

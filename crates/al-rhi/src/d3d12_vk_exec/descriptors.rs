@@ -82,9 +82,26 @@ pub(super) struct SamplerKey {
 pub(super) struct CompiledPsoSetLayout {
     pub set_layout: VkDescriptorSetLayout,
     pub pipe_layout: VkPipelineLayout,
-    pub binding_defs: Vec<(u32, u32, u32)>, // (binding, vk_desc_type, stage_flags)
+    /// `(logical_spirv_binding, vk_desc_type, vulkan_binding)` entries.
+    pub binding_defs: Vec<(u32, u32, u32)>,
     pub descriptor_counts: [u32; 6], // [ubo, ssbo, sampled_image, sampler, storage_image, accel_struct]
     pub uses_update_after_bind: bool,
+    /// Present only when sparse/high virtual SPIR-V bindings (`>= 1024`) were compacted to `0..N`.
+    pub binding_remap: BTreeMap<u32, u32>,
+}
+
+impl CompiledPsoSetLayout {
+    pub(super) fn remap_spirv<'a>(&self, words: &'a [u32]) -> std::borrow::Cow<'a, [u32]> {
+        if self.binding_remap.is_empty() {
+            std::borrow::Cow::Borrowed(words)
+        } else {
+            let mut out = words.to_vec();
+            al_shader::transform_spirv_bindings(&mut out, |b| {
+                self.binding_remap.get(&b).copied().unwrap_or(b)
+            });
+            std::borrow::Cow::Owned(out)
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -391,11 +408,17 @@ impl D3d12VkExecutor {
             entry.1 |= default_stages;
             entry.2 = entry.2.max(count);
         }
+        let mut binding_remap = BTreeMap::new();
+        if seen.keys().any(|&b| b >= 1024) {
+            for (dense, &logical) in seen.keys().enumerate() {
+                binding_remap.insert(logical, dense as u32);
+            }
+        }
         let dsl_bindings: Vec<VkDescriptorSetLayoutBinding> = seen
             .iter()
             .map(
                 |(&binding, &(ty, stages, count))| VkDescriptorSetLayoutBinding {
-                    binding,
+                    binding: binding_remap.get(&binding).copied().unwrap_or(binding),
                     descriptor_type: ty,
                     descriptor_count: count,
                     stage_flags: stages,
@@ -445,19 +468,28 @@ impl D3d12VkExecutor {
             },
         };
         let mut set_layout: VkDescriptorSetLayout = VK_NULL_HANDLE;
-        if unsafe {
+        let dsl_res = unsafe {
             (self.fns.create_descriptor_set_layout)(
                 self.vk_dev.vk_device(),
                 &dsl_ci,
                 ptr::null(),
                 &mut set_layout,
             )
-        } != VK_SUCCESS
-        {
+        };
+        if dsl_res != VK_SUCCESS {
             return Err(AlError::new(
                 ErrorKind::BackendFailure,
                 "rhi::d3d12_vk_exec",
-                "vkCreateDescriptorSetLayout failed",
+                format!(
+                    "vkCreateDescriptorSetLayout failed ({dsl_res}): flags=0x{:x} count={} uab={any_uab_flag} bindings={:?} bind_flags={:?}",
+                    dsl_ci.flags,
+                    dsl_bindings.len(),
+                    dsl_bindings
+                        .iter()
+                        .map(|b| (b.binding, b.descriptor_type, b.descriptor_count, b.stage_flags))
+                        .collect::<Vec<_>>(),
+                    bind_flags,
+                ),
             ));
         }
         let pl_ci = VkPipelineLayoutCreateInfo {
@@ -523,7 +555,10 @@ impl D3d12VkExecutor {
         }
         let binding_defs = seen
             .into_iter()
-            .map(|(b, (ty, st, _))| (b, ty, st))
+            .map(|(b, (ty, _, _))| {
+                let vk_b = binding_remap.get(&b).copied().unwrap_or(b);
+                (b, ty, vk_b)
+            })
             .collect();
         Ok(CompiledPsoSetLayout {
             set_layout,
@@ -531,6 +566,7 @@ impl D3d12VkExecutor {
             binding_defs,
             descriptor_counts,
             uses_update_after_bind,
+            binding_remap,
         })
     }
 
@@ -611,8 +647,8 @@ impl D3d12VkExecutor {
         }
         let mut infos: Vec<(u32, u32, u32, InfoKind)> = Vec::with_capacity(binding_defs.len());
 
-        for &(binding, vk_ty, _) in binding_defs {
-            let matched = provided.iter().find(|p| p.spirv_binding == binding);
+        for &(logical_binding, vk_ty, binding) in binding_defs {
+            let matched = provided.iter().find(|p| p.spirv_binding == logical_binding);
             if let Some(D3d12ExecResolvedBinding::DescriptorArray(items)) =
                 matched.map(|m| &m.payload)
             {

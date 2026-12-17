@@ -547,6 +547,22 @@ pub struct DxgiLuid {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+pub struct DxgiAdapterDesc {
+    pub description: [u16; 128],
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub sub_sys_id: u32,
+    pub revision: u32,
+    pub dedicated_video_memory: u64,
+    pub dedicated_system_memory: u64,
+    pub shared_system_memory: u64,
+    pub adapter_luid: DxgiLuid,
+}
+
+const _: () = assert!(size_of::<DxgiAdapterDesc>() == 304);
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub struct DxgiAdapterDesc1 {
     pub description: [u16; 128],
     pub vendor_id: u32,
@@ -561,6 +577,25 @@ pub struct DxgiAdapterDesc1 {
 }
 
 const _: () = assert!(size_of::<DxgiAdapterDesc1>() == 312);
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DxgiAdapterDesc2 {
+    pub description: [u16; 128],
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub sub_sys_id: u32,
+    pub revision: u32,
+    pub dedicated_video_memory: u64,
+    pub dedicated_system_memory: u64,
+    pub shared_system_memory: u64,
+    pub adapter_luid: DxgiLuid,
+    pub flags: u32,
+    pub graphics_preemption_granularity: u32,
+    pub compute_preemption_granularity: u32,
+}
+
+const _: () = assert!(size_of::<DxgiAdapterDesc2>() == 320);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -8341,16 +8376,7 @@ com_fn!(dxgi_factory6_enum_adapter_by_gpu_pref(this: *mut GuestComObject, idx: u
 
 // ---- IDXGIAdapter3 ----
 
-unsafe fn dxgi_adapter_get_desc1_impl(
-    this: *mut GuestComObject,
-    p_desc: *mut DxgiAdapterDesc1,
-) -> i32 {
-    if p_desc.is_null() {
-        return E_POINTER;
-    }
-    let Some(obj) = valid_obj(this) else {
-        return E_INVALIDARG;
-    };
+fn build_dxgi_adapter_desc1(obj: &GuestComObject) -> DxgiAdapterDesc1 {
     let (vendor_id, device_id, budget_bytes, luid) = {
         let vk_guard = obj
             .bridge
@@ -8398,7 +8424,7 @@ unsafe fn dxgi_adapter_get_desc1_impl(
     {
         desc_utf16[idx] = u;
     }
-    let out = DxgiAdapterDesc1 {
+    DxgiAdapterDesc1 {
         description: desc_utf16,
         vendor_id,
         device_id,
@@ -8412,11 +8438,89 @@ unsafe fn dxgi_adapter_get_desc1_impl(
             high_part: i32::from_le_bytes(luid[4..8].try_into().unwrap()),
         },
         flags: 0,
+    }
+}
+
+unsafe fn dxgi_adapter_get_desc_impl(
+    this: *mut GuestComObject,
+    p_desc: *mut DxgiAdapterDesc,
+) -> i32 {
+    if p_desc.is_null() {
+        return E_POINTER;
+    }
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    let d1 = build_dxgi_adapter_desc1(obj);
+    let out = DxgiAdapterDesc {
+        description: d1.description,
+        vendor_id: d1.vendor_id,
+        device_id: d1.device_id,
+        sub_sys_id: d1.sub_sys_id,
+        revision: d1.revision,
+        dedicated_video_memory: d1.dedicated_video_memory,
+        dedicated_system_memory: d1.dedicated_system_memory,
+        shared_system_memory: d1.shared_system_memory,
+        adapter_luid: d1.adapter_luid,
     };
     ptr::write_unaligned(p_desc, out);
     obj.bridge.recorder.record_hle_call(
         "dxgi.dll",
+        "IDXGIAdapter::GetDesc",
+        HleCallDisposition::Handled,
+    );
+    S_OK
+}
+
+unsafe fn dxgi_adapter_get_desc1_impl(
+    this: *mut GuestComObject,
+    p_desc: *mut DxgiAdapterDesc1,
+) -> i32 {
+    if p_desc.is_null() {
+        return E_POINTER;
+    }
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    let out = build_dxgi_adapter_desc1(obj);
+    ptr::write_unaligned(p_desc, out);
+    obj.bridge.recorder.record_hle_call(
+        "dxgi.dll",
         "IDXGIAdapter3::GetDesc1",
+        HleCallDisposition::Handled,
+    );
+    S_OK
+}
+
+unsafe fn dxgi_adapter_get_desc2_impl(
+    this: *mut GuestComObject,
+    p_desc: *mut DxgiAdapterDesc2,
+) -> i32 {
+    if p_desc.is_null() {
+        return E_POINTER;
+    }
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    let d1 = build_dxgi_adapter_desc1(obj);
+    let out = DxgiAdapterDesc2 {
+        description: d1.description,
+        vendor_id: d1.vendor_id,
+        device_id: d1.device_id,
+        sub_sys_id: d1.sub_sys_id,
+        revision: d1.revision,
+        dedicated_video_memory: d1.dedicated_video_memory,
+        dedicated_system_memory: d1.dedicated_system_memory,
+        shared_system_memory: d1.shared_system_memory,
+        adapter_luid: d1.adapter_luid,
+        flags: d1.flags,
+        graphics_preemption_granularity: 1, // D3D12 / DXGI_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY
+        compute_preemption_granularity: 1,  // DXGI_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY
+    };
+    ptr::write_unaligned(p_desc, out);
+    obj.bridge.recorder.record_hle_call(
+        "dxgi.dll",
+        "IDXGIAdapter2::GetDesc2",
         HleCallDisposition::Handled,
     );
     S_OK
@@ -8635,7 +8739,9 @@ unsafe fn dxgi_adapter3_unregister_budget_notification_impl(
 }
 
 com_fn!(dxgi_adapter_enum_outputs(this: *mut GuestComObject, idx: u32, pp: *mut *mut GuestComObject) -> i32 => dxgi_adapter_enum_outputs_impl);
+com_fn!(dxgi_adapter_get_desc(this: *mut GuestComObject, p_desc: *mut DxgiAdapterDesc) -> i32 => dxgi_adapter_get_desc_impl);
 com_fn!(dxgi_adapter_get_desc1(this: *mut GuestComObject, p_desc: *mut DxgiAdapterDesc1) -> i32 => dxgi_adapter_get_desc1_impl);
+com_fn!(dxgi_adapter_get_desc2(this: *mut GuestComObject, p_desc: *mut DxgiAdapterDesc2) -> i32 => dxgi_adapter_get_desc2_impl);
 com_fn!(dxgi_adapter_query_vram(this: *mut GuestComObject, node: u32, seg: u32, p_info: *mut DxgiQueryVideoMemoryInfo) -> i32 => dxgi_adapter_query_video_memory_info_impl);
 com_fn!(dxgi_adapter3_register_budget_notification(this: *mut GuestComObject, ev: *mut c_void, p_cookie: *mut u32) -> i32 => dxgi_adapter3_register_budget_notification_impl);
 com_fn!(dxgi_adapter3_unregister_budget_notification(this: *mut GuestComObject, cookie: u32) => dxgi_adapter3_unregister_budget_notification_impl);
@@ -11798,6 +11904,27 @@ unsafe fn d3d12_dev_create_committed_resource_impl(
     )
 }
 
+/// Maps `D3D12_HEAP_PROPERTIES` (including `D3D12_HEAP_TYPE_CUSTOM` = 4 and
+/// `D3D12_HEAP_TYPE_GPU_UPLOAD` = 5) to canonical heap kind: 1=DEFAULT, 2=UPLOAD, 3=READBACK.
+fn effective_heap_kind(props: &D3d12HeapProperties) -> u32 {
+    match props.kind {
+        1..=3 => props.kind,
+        5 => 2, // D3D12_HEAP_TYPE_GPU_UPLOAD
+        4 => match props.cpu_page_property {
+            2 => 2, // D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE -> UPLOAD
+            3 => {
+                if props.memory_pool_preference == 2 {
+                    2 // UMA L1 + WRITE_BACK -> CPU+GPU writable
+                } else {
+                    3 // L0 + WRITE_BACK -> READBACK
+                }
+            }
+            _ => 1, // D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE / UNKNOWN -> DEFAULT
+        },
+        _ => 1,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn d3d12_dev_create_committed_resource_core(
     this: *mut GuestComObject,
@@ -11827,6 +11954,7 @@ unsafe fn d3d12_dev_create_committed_resource_core(
         }
     }
     let heap = ptr::read_unaligned(p_heap_props);
+    let eff_heap_kind = effective_heap_kind(&heap);
     let desc = ptr::read_unaligned(p_desc);
     let backing_len = resource_backing_len(&desc);
     let has_live_vk = obj
@@ -11837,12 +11965,12 @@ unsafe fn d3d12_dev_create_committed_resource_core(
         .is_some();
     // DEFAULT heap (kind == 1) resources live in GPU VRAM when Vulkan is active; avoid
     // eagerly allocating multi-GiB mirror buffers in system RAM unless mapped or in CPU fallback.
-    let cpu_backing = if (heap.kind != 1 || !has_live_vk) && backing_len > 0 {
+    let cpu_backing = if (eff_heap_kind != 1 || !has_live_vk) && backing_len > 0 {
         Some(Pin::new(vec![0u8; backing_len].into_boxed_slice()))
     } else {
         None
     };
-    let vram_charged_bytes = if heap.kind == 1 {
+    let vram_charged_bytes = if eff_heap_kind == 1 {
         if desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
             desc.width
         } else {
@@ -11872,7 +12000,7 @@ unsafe fn d3d12_dev_create_committed_resource_core(
         id,
         ResourceEntry {
             desc,
-            heap_kind: heap.kind,
+            heap_kind: eff_heap_kind,
             dirty_from_cpu: false,
             current_state: initial_state,
             gpu_va,
@@ -12160,6 +12288,194 @@ unsafe fn d3d12_dev_get_adapter_luid_impl(
     out_luid
 }
 
+/// Returns `(D3D12_FORMAT_SUPPORT1, D3D12_FORMAT_SUPPORT2)` for a `DXGI_FORMAT` enum value.
+fn d3d12_format_support_for_dxgi(fmt: u32) -> (u32, u32) {
+    const BUFFER: u32 = 0x0000_0001;
+    const IA_VB: u32 = 0x0000_0002;
+    const IA_IB: u32 = 0x0000_0004;
+    const TEX1D: u32 = 0x0000_0010;
+    const TEX2D: u32 = 0x0000_0020;
+    const TEX3D: u32 = 0x0000_0040;
+    const TEXCUBE: u32 = 0x0000_0080;
+    const SHADER_LOAD: u32 = 0x0000_0100;
+    const SHADER_SAMPLE: u32 = 0x0000_0200;
+    const SHADER_SAMPLE_CMP: u32 = 0x0000_0400;
+    const MIP: u32 = 0x0000_1000;
+    const RENDER_TARGET: u32 = 0x0000_4000;
+    const BLENDABLE: u32 = 0x0000_8000;
+    const DEPTH_STENCIL: u32 = 0x0001_0000;
+    const MS_RESOLVE: u32 = 0x0004_0000;
+    const DISPLAY: u32 = 0x0008_0000;
+    const CAST_LAYOUT: u32 = 0x0010_0000;
+    const MS_RT: u32 = 0x0020_0000;
+    const MS_LOAD: u32 = 0x0040_0000;
+    const SHADER_GATHER: u32 = 0x0080_0000;
+    const TYPED_UAV: u32 = 0x0200_0000;
+    const SHADER_GATHER_CMP: u32 = 0x0400_0000;
+
+    const UAV_TYPED_LOAD: u32 = 0x0000_0040;
+    const UAV_TYPED_STORE: u32 = 0x0000_0080;
+    const UAV_ATOMICS: u32 = 0x0000_003F;
+
+    match fmt {
+        0 => (0, 0),
+        // Depth-stencil formats (D32_FLOAT_S8X24_UINT, D32_FLOAT, D24_UNORM_S8_UINT, D16_UNORM)
+        20 | 40 | 45 | 55 => (
+            TEX1D
+                | TEX2D
+                | TEXCUBE
+                | SHADER_LOAD
+                | SHADER_SAMPLE
+                | SHADER_SAMPLE_CMP
+                | SHADER_GATHER
+                | SHADER_GATHER_CMP
+                | DEPTH_STENCIL
+                | CAST_LAYOUT
+                | MS_RT
+                | MS_LOAD,
+            0,
+        ),
+        // Depth-stencil typeless/plane SRV views
+        19 | 21 | 22 | 44 | 46 | 47 => (
+            TEX1D
+                | TEX2D
+                | TEXCUBE
+                | SHADER_LOAD
+                | SHADER_SAMPLE
+                | SHADER_SAMPLE_CMP
+                | SHADER_GATHER
+                | SHADER_GATHER_CMP
+                | CAST_LAYOUT
+                | MS_LOAD,
+            0,
+        ),
+        // BCn compressed sRGB
+        72 | 75 | 78 | 99 => (
+            TEX1D
+                | TEX2D
+                | TEX3D
+                | TEXCUBE
+                | MIP
+                | SHADER_LOAD
+                | SHADER_SAMPLE
+                | SHADER_GATHER
+                | CAST_LAYOUT,
+            0,
+        ),
+        // BCn compressed linear
+        70..=84 | 94..=98 => (
+            TEX1D
+                | TEX2D
+                | TEX3D
+                | TEXCUBE
+                | MIP
+                | SHADER_LOAD
+                | SHADER_SAMPLE
+                | SHADER_GATHER
+                | CAST_LAYOUT,
+            0,
+        ),
+        // sRGB color formats
+        29 | 91 | 93 => (
+            TEX1D
+                | TEX2D
+                | TEX3D
+                | TEXCUBE
+                | MIP
+                | SHADER_LOAD
+                | SHADER_SAMPLE
+                | SHADER_GATHER
+                | RENDER_TARGET
+                | BLENDABLE
+                | MS_RESOLVE
+                | DISPLAY
+                | CAST_LAYOUT
+                | MS_RT
+                | MS_LOAD,
+            0,
+        ),
+        // 32-bit scalar int formats (support UAV atomics + IB)
+        42 | 43 => (
+            BUFFER
+                | IA_VB
+                | IA_IB
+                | TEX1D
+                | TEX2D
+                | TEX3D
+                | TEXCUBE
+                | MIP
+                | SHADER_LOAD
+                | SHADER_SAMPLE
+                | SHADER_GATHER
+                | RENDER_TARGET
+                | MS_RESOLVE
+                | CAST_LAYOUT
+                | MS_RT
+                | MS_LOAD
+                | TYPED_UAV,
+            UAV_TYPED_LOAD | UAV_TYPED_STORE | UAV_ATOMICS,
+        ),
+        // Integer formats (non-blendable)
+        3 | 4 | 12 | 14 | 17 | 18 | 30 | 32 | 36 | 38 | 50 | 52 | 57 | 59 | 62 | 64 => (
+            BUFFER
+                | IA_VB
+                | IA_IB
+                | TEX1D
+                | TEX2D
+                | TEX3D
+                | TEXCUBE
+                | MIP
+                | SHADER_LOAD
+                | SHADER_SAMPLE
+                | SHADER_GATHER
+                | RENDER_TARGET
+                | MS_RESOLVE
+                | CAST_LAYOUT
+                | MS_RT
+                | MS_LOAD
+                | TYPED_UAV,
+            UAV_TYPED_LOAD | UAV_TYPED_STORE,
+        ),
+        // Typeless color formats
+        1 | 5 | 9 | 15 | 23 | 27 | 33 | 39 | 48 | 53 | 60 => (
+            BUFFER
+                | TEX1D
+                | TEX2D
+                | TEX3D
+                | TEXCUBE
+                | MIP
+                | SHADER_LOAD
+                | SHADER_SAMPLE
+                | SHADER_GATHER
+                | CAST_LAYOUT,
+            0,
+        ),
+        // Standard UNORM / SNORM / FLOAT formats
+        1..=132 => (
+            BUFFER
+                | IA_VB
+                | TEX1D
+                | TEX2D
+                | TEX3D
+                | TEXCUBE
+                | MIP
+                | SHADER_LOAD
+                | SHADER_SAMPLE
+                | SHADER_GATHER
+                | RENDER_TARGET
+                | BLENDABLE
+                | MS_RESOLVE
+                | DISPLAY
+                | CAST_LAYOUT
+                | MS_RT
+                | MS_LOAD
+                | TYPED_UAV,
+            UAV_TYPED_LOAD | UAV_TYPED_STORE,
+        ),
+        _ => (0, 0),
+    }
+}
+
 unsafe fn d3d12_dev_check_feature_support_impl(
     this: *mut GuestComObject,
     feature: u32,
@@ -12241,6 +12557,45 @@ unsafe fn d3d12_dev_check_feature_support_impl(
                 programmable_sample_positions_tier: 0,
             };
             ptr::write_unaligned(p_feature_support_data.cast(), opts2);
+            S_OK
+        }
+        // D3D12_FEATURE_FORMAT_SUPPORT (3)
+        3 if feature_support_data_size >= 12 => {
+            let fmt = ptr::read_unaligned(p_feature_support_data.cast::<u32>());
+            let (s1, s2) = d3d12_format_support_for_dxgi(fmt);
+            ptr::write_unaligned(p_feature_support_data.cast::<u32>().add(1), s1);
+            ptr::write_unaligned(p_feature_support_data.cast::<u32>().add(2), s2);
+            S_OK
+        }
+        // D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS (4)
+        4 if feature_support_data_size >= 16 => {
+            let fmt = ptr::read_unaligned(p_feature_support_data.cast::<u32>());
+            let samples = ptr::read_unaligned(p_feature_support_data.cast::<u32>().add(1));
+            let levels = if fmt != 0 && matches!(samples, 1 | 2 | 4 | 8) {
+                1u32
+            } else {
+                0u32
+            };
+            ptr::write_unaligned(p_feature_support_data.cast::<u32>().add(3), levels);
+            S_OK
+        }
+        // D3D12_FEATURE_FORMAT_INFO (5)
+        5 if feature_support_data_size >= 8 => {
+            let fmt = ptr::read_unaligned(p_feature_support_data.cast::<u32>());
+            let planes: u8 = if fmt == 0 {
+                0
+            } else if matches!(fmt, 19..=22 | 44..=47) {
+                2
+            } else {
+                1
+            };
+            ptr::write_unaligned(p_feature_support_data.cast::<u8>().add(4), planes);
+            S_OK
+        }
+        // D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT (19)
+        19 if feature_support_data_size >= 8 => {
+            ptr::write_unaligned(p_feature_support_data.cast::<u32>(), 40);
+            ptr::write_unaligned(p_feature_support_data.cast::<u32>().add(1), 40);
             S_OK
         }
         // D3D12_FEATURE_FEATURE_LEVELS
@@ -12649,8 +13004,9 @@ unsafe fn d3d12_dev_create_heap_impl(
         }
     }
     let desc = ptr::read_unaligned(p_desc);
+    let eff_heap_kind = effective_heap_kind(&desc.properties);
     let len = (desc.size_in_bytes as usize).clamp(4096, 128 * 1024 * 1024);
-    let vram_charged_bytes = if desc.properties.kind == 1 {
+    let vram_charged_bytes = if eff_heap_kind == 1 {
         desc.size_in_bytes
     } else {
         0
@@ -12669,7 +13025,7 @@ unsafe fn d3d12_dev_create_heap_impl(
         id,
         HeapEntry {
             desc,
-            heap_kind: desc.properties.kind,
+            heap_kind: eff_heap_kind,
             data: Pin::new(vec![0u8; len].into_boxed_slice()),
             vram_charged_bytes,
             placed_ref_count: 0,
@@ -12685,7 +13041,7 @@ unsafe fn d3d12_dev_create_heap_impl(
             if let Err(err) = exec.0.create_heap(D3d12ExecHeapSpec {
                 id,
                 size_bytes: desc.size_in_bytes.max(65_536),
-                host_visible: matches!(desc.properties.kind, 2..=4),
+                host_visible: matches!(eff_heap_kind, 2..=4),
             }) {
                 obj.bridge.recorder.record_runtime_error(
                     false,
@@ -16820,7 +17176,13 @@ unsafe fn d3d12_fence_set_event_on_completion_impl(
                 .and_then(|exec| exec.0.fence_waiter(obj.id, value).ok())
         });
         if let Some(w) = waiter {
-            if w.wait().is_ok() {
+            if let Err(err) = w.wait() {
+                obj.bridge.recorder.record_runtime_error(
+                    false,
+                    "hle::d3d12_com",
+                    &format!("ID3D12Fence::SetEventOnCompletion wait error: {err}"),
+                );
+            } else {
                 reached = true;
                 let mut st = obj
                     .bridge
@@ -17001,10 +17363,10 @@ static VTBL_DXGI_ADAPTER3: ComVTable<18> = ComVTable([
     pd_get(),       // 5: GetPrivateData
     s_ni(),         // 6: GetParent
     dxgi_adapter_enum_outputs as *const () as *const c_void, // 7: EnumOutputs
-    s_hr(),         // 8: GetDesc
+    dxgi_adapter_get_desc as *const () as *const c_void, // 8: GetDesc
     s_hr(),         // 9: CheckInterfaceSupport
     dxgi_adapter_get_desc1 as *const () as *const c_void, // 10: GetDesc1
-    s_hr(),         // 11: GetDesc2
+    dxgi_adapter_get_desc2 as *const () as *const c_void, // 11: GetDesc2
     s_hr(),         // 12: RegisterHardwareContentProtectionTeardownStatusEvent
     s_vd(),         // 13: UnregisterHardwareContentProtectionTeardownStatus
     dxgi_adapter_query_vram as *const () as *const c_void, // 14: QueryVideoMemoryInfo
@@ -23680,6 +24042,119 @@ mod tests {
             ] {
                 f_rel(o);
             }
+        }
+        assert_eq!(bridge.leaked_com_object_count(), 0);
+    }
+
+    #[test]
+    fn custom_heap_adapter_descs_and_format_support_match_d3d12_spec() {
+        assert_eq!(
+            effective_heap_kind(&D3d12HeapProperties {
+                kind: 4,
+                cpu_page_property: 2,
+                memory_pool_preference: 1,
+                ..Default::default()
+            }),
+            2
+        );
+        assert_eq!(
+            effective_heap_kind(&D3d12HeapProperties {
+                kind: 4,
+                cpu_page_property: 3,
+                memory_pool_preference: 1,
+                ..Default::default()
+            }),
+            3
+        );
+        assert_eq!(
+            effective_heap_kind(&D3d12HeapProperties {
+                kind: 5,
+                ..Default::default()
+            }),
+            2
+        );
+
+        // Verify exact D3D12_FORMAT_SUPPORT1 bits (MIP=0x1000, TYPED_UAV=0x2000000).
+        let (r8_s1, r8_s2) = d3d12_format_support_for_dxgi(61);
+        assert_ne!(r8_s1 & 0x0000_1000, 0);
+        assert_ne!(r8_s1 & 0x0200_0000, 0);
+        assert_ne!(r8_s2 & 0x0000_00C0, 0);
+        let (bc7_s1, _) = d3d12_format_support_for_dxgi(98);
+        assert_eq!(bc7_s1 & 0x0200_0000, 0);
+
+        #[cfg(target_arch = "x86_64")]
+        type AbiRel = unsafe extern "win64" fn(*mut GuestComObject) -> u32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiRel = unsafe extern "system" fn(*mut GuestComObject) -> u32;
+        #[cfg(target_arch = "x86_64")]
+        type AbiEnumAdapters1 =
+            unsafe extern "win64" fn(*mut GuestComObject, u32, *mut *mut GuestComObject) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiEnumAdapters1 =
+            unsafe extern "system" fn(*mut GuestComObject, u32, *mut *mut GuestComObject) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type AbiAdapterDesc = unsafe extern "win64" fn(*mut GuestComObject, *mut c_void) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiAdapterDesc = unsafe extern "system" fn(*mut GuestComObject, *mut c_void) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type AbiCheckFeat =
+            unsafe extern "win64" fn(*mut GuestComObject, u32, *mut c_void, u32) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiCheckFeat =
+            unsafe extern "system" fn(*mut GuestComObject, u32, *mut c_void, u32) -> i32;
+
+        let rec = FlightRecorder::new(ProvenanceMetadata::new(
+            "d3d12-entry63-test",
+            "AnotherLayer",
+            "test",
+            HostCpuFeatures::default(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+        let sim = SimulatedRhiDevice::vulkan_baseline(
+            "NVIDIA GeForce RTX 4060 Ti",
+            8 * 1024 * 1024 * 1024,
+        );
+        let caps = sim.capabilities().clone();
+        let budget = sim.query_memory_budget().unwrap();
+        let bridge = D3D12ComBridge::new(caps, budget, None, None, rec).expect("bridge");
+
+        unsafe {
+            let factory = bridge.create_dxgi_factory4();
+            let mut adapter = ptr::null_mut();
+            let f_enum: AbiEnumAdapters1 = vslot(factory, 12);
+            assert_eq!(f_enum(factory, 0, &mut adapter), S_OK);
+            let mut desc0: DxgiAdapterDesc = std::mem::zeroed();
+            let mut desc2: DxgiAdapterDesc2 = std::mem::zeroed();
+            let f_desc0: AbiAdapterDesc = vslot(adapter, 8);
+            let f_desc2: AbiAdapterDesc = vslot(adapter, 11);
+            assert_eq!(f_desc0(adapter, (&raw mut desc0).cast()), S_OK);
+            assert_eq!(f_desc2(adapter, (&raw mut desc2).cast()), S_OK);
+            assert_eq!(desc0.vendor_id, desc2.vendor_id);
+            assert_eq!(desc2.graphics_preemption_granularity, 1);
+
+            let dev = bridge.create_d3d12_device();
+            let f_chk: AbiCheckFeat = vslot(dev, 13);
+            let mut fmt_sup = [62u32, 0u32, 0u32];
+            assert_eq!(f_chk(dev, 3, fmt_sup.as_mut_ptr().cast(), 12), S_OK);
+            assert_ne!(fmt_sup[1] & 0x0200_0000, 0);
+
+            let mut msaa = [28u32, 4u32, 0u32, 0u32];
+            assert_eq!(f_chk(dev, 4, msaa.as_mut_ptr().cast(), 16), S_OK);
+            assert_eq!(msaa[3], 1);
+
+            let mut info = [28u32, 0u32];
+            assert_eq!(f_chk(dev, 5, info.as_mut_ptr().cast(), 8), S_OK);
+            assert_eq!(info[1], 1);
+
+            let mut va = [0u32; 2];
+            assert_eq!(f_chk(dev, 19, va.as_mut_ptr().cast(), 8), S_OK);
+            assert_eq!(va, [40, 40]);
+
+            let f_rel: AbiRel = vslot(dev, 2);
+            f_rel(dev);
+            f_rel(adapter);
+            f_rel(factory);
         }
         assert_eq!(bridge.leaked_com_object_count(), 0);
     }

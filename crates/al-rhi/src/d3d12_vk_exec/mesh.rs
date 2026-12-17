@@ -27,6 +27,7 @@ pub(super) fn create_mesh_modules(
     exec: &D3d12VkExecutor,
     spec: &D3d12ExecGraphicsPsoSpec,
     ms_spirv: &[u32],
+    layout: &super::descriptors::CompiledPsoSetLayout,
 ) -> Result<(Option<VkShaderModule>, VkShaderModule), AlError> {
     if !exec.vk_dev.supports_mesh_shader() {
         return Err(AlError::new(
@@ -43,11 +44,13 @@ pub(super) fn create_mesh_modules(
                 "Vulkan device does not expose VK_EXT_mesh_shader taskShader feature",
             ));
         }
-        Some(exec.create_shader_module(as_words)?)
+        let remapped = layout.remap_spirv(as_words);
+        Some(exec.create_shader_module(&remapped)?)
     } else {
         None
     };
-    let ms_mod = match exec.create_shader_module(ms_spirv) {
+    let remapped_ms = layout.remap_spirv(ms_spirv);
+    let ms_mod = match exec.create_shader_module(&remapped_ms) {
         Ok(m) => m,
         Err(err) => {
             if let Some(am) = as_mod {

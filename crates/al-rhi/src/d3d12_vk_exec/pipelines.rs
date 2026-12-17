@@ -172,7 +172,8 @@ impl D3d12VkExecutor {
             return Ok(());
         }
         let layout = self.build_layout_for_bindings(&spec.bindings, VK_SHADER_STAGE_COMPUTE_BIT)?;
-        let shader = match self.create_shader_module(&spec.cs_spirv) {
+        let cs_words = layout.remap_spirv(&spec.cs_spirv);
+        let shader = match self.create_shader_module(&cs_words) {
             Ok(s) => s,
             Err(e) => {
                 unsafe {
@@ -276,18 +277,25 @@ impl D3d12VkExecutor {
         };
         let layout = self.build_layout_for_bindings(&spec.bindings, stage_flags)?;
         let (vs_mod, gs_mod, as_mod, ms_mod) = if let Some(ms_words) = &spec.ms_spirv {
-            let (as_m, ms_m) = mesh::create_mesh_modules(self, spec, ms_words)?;
+            let (as_m, ms_m) = mesh::create_mesh_modules(self, spec, ms_words, &layout)?;
             (None, None, as_m, Some(ms_m))
         } else {
-            let vs = self.create_shader_module(&spec.vs_spirv)?;
+            let vs_words = layout.remap_spirv(&spec.vs_spirv);
+            let vs = self.create_shader_module(&vs_words)?;
             let gs = match &spec.gs_spirv {
-                Some(words) => Some(self.create_shader_module(words)?),
+                Some(words) => {
+                    let gs_words = layout.remap_spirv(words);
+                    Some(self.create_shader_module(&gs_words)?)
+                }
                 None => None,
             };
             (Some(vs), gs, None, None)
         };
         let ps_mod = match &spec.ps_spirv {
-            Some(words) => Some(self.create_shader_module(words)?),
+            Some(words) => {
+                let ps_words = layout.remap_spirv(words);
+                Some(self.create_shader_module(&ps_words)?)
+            }
             None => None,
         };
         self.gfx_pso_data.insert(
