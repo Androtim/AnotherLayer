@@ -11,7 +11,7 @@ use crate::d3d12_com::{
     Guid, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_OUTOFMEMORY, E_POINTER, IID_IUNKNOWN, S_OK,
 };
 use crate::win64_os_ext::default_os_ext;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::{self, NonNull};
@@ -1186,6 +1186,17 @@ impl MfAttributesStore {
         S_OK
     }
 
+    pub(crate) fn delete_all_forced(&self) {
+        let old = {
+            let mut map = self
+                .items
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *map)
+        };
+        drop(old);
+    }
+
     /// Copies all items into `dest`, overwriting all existing attributes in `dest`.
     pub fn copy_all_items(&self, dest: &Self) -> i32 {
         if ptr::eq(self, dest) {
@@ -1568,9 +1579,125 @@ impl MfSampleState {
             .buffers
             .clone()
     }
+
+    pub(crate) fn clear_all_forced(&self) {
+        self.attrs.delete_all_forced();
+        let old_bufs = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut guard.buffers)
+        };
+        drop(old_bufs);
+    }
 }
 
 // ---- Platform Lifecycle State (`MFStartup` / `MFShutdown` / `MFLockPlatform`) ----
+
+#[derive(Debug, Default)]
+struct MfComTracker {
+    live_objects: Mutex<BTreeSet<usize>>,
+}
+
+impl MfComTracker {
+    fn insert(&self, addr: usize) {
+        self.live_objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(addr);
+    }
+
+    fn remove(&self, addr: usize) {
+        self.live_objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&addr);
+    }
+
+    fn len(&self) -> usize {
+        self.live_objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    fn reset_all(&self) {
+        // Pass 1: break nested `ComUnknownRef` edges (including cycles) while holding
+        // temporary refcounts so child releases never observe dangling parent/child boxes.
+        let mut visited = BTreeSet::new();
+        loop {
+            let candidate = {
+                let guard = self
+                    .live_objects
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut found = None;
+                for &addr in &*guard {
+                    if !visited.insert(addr) {
+                        continue;
+                    }
+                    // SAFETY: `addr` is registered in `live_objects` under lock, so its
+                    // `Drop` cannot finish deallocation until this lock is released.
+                    let obj = unsafe { &*(addr as *const MfComObject) };
+                    if obj.try_bump_ref() {
+                        found = Some(addr);
+                        break;
+                    }
+                }
+                found
+            };
+            let Some(addr) = candidate else {
+                break;
+            };
+            let ptr = addr as *mut MfComObject;
+            // SAFETY: Temporary refcount bump above keeps `ptr` alive across clearing.
+            unsafe {
+                match &(*ptr).payload {
+                    MfComPayload::Attributes(store) | MfComPayload::MediaType(store) => {
+                        store.delete_all_forced();
+                    }
+                    MfComPayload::Sample(sample) => sample.clear_all_forced(),
+                    MfComPayload::MediaBuffer(_) => {}
+                }
+                mf_release_impl(ptr);
+            }
+        }
+
+        // Pass 2: drop any remaining leaked objects whose guest refcounts never reached zero.
+        loop {
+            enum PopAction {
+                Yield,
+                DropPtr(usize),
+            }
+            let action = {
+                let mut guard = self
+                    .live_objects
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(&addr) = guard.iter().next() else {
+                    break;
+                };
+                // SAFETY: `addr` is still in `live_objects` under lock.
+                let obj = unsafe { &*(addr as *const MfComObject) };
+                if obj.ref_count.load(Ordering::Acquire) == 0 {
+                    PopAction::Yield
+                } else {
+                    guard.remove(&addr);
+                    PopAction::DropPtr(addr)
+                }
+            };
+            match action {
+                PopAction::Yield => std::thread::yield_now(),
+                PopAction::DropPtr(addr) => {
+                    // SAFETY: All nested `ComUnknownRef` edges were cleared in Pass 1 and
+                    // `addr` has not been dropped yet.
+                    unsafe { drop(Box::from_raw(addr as *mut MfComObject)) };
+                }
+            }
+        }
+    }
+}
 
 /// Thread-safe Media Foundation platform startup and lock reference counter.
 #[derive(Debug, Default)]
@@ -1578,6 +1705,13 @@ pub struct MfPlatformState {
     startup_refs: AtomicU32,
     platform_locks: AtomicU32,
     last_version: AtomicU32,
+    tracker: OnceLock<Arc<MfComTracker>>,
+}
+
+impl Drop for MfPlatformState {
+    fn drop(&mut self) {
+        self.reset();
+    }
 }
 
 impl MfPlatformState {
@@ -1588,6 +1722,30 @@ impl MfPlatformState {
             startup_refs: AtomicU32::new(0),
             platform_locks: AtomicU32::new(0),
             last_version: AtomicU32::new(0),
+            tracker: OnceLock::new(),
+        }
+    }
+
+    fn tracker_arc(&self) -> Arc<MfComTracker> {
+        Arc::clone(
+            self.tracker
+                .get_or_init(|| Arc::new(MfComTracker::default())),
+        )
+    }
+
+    /// Number of currently live Media Foundation COM objects allocated through this platform state.
+    #[must_use]
+    pub fn active_object_count(&self) -> usize {
+        self.tracker.get().map_or(0, |t| t.len())
+    }
+
+    /// Resets lifecycle counters and deterministically drops any remaining tracked COM objects.
+    pub fn reset(&self) {
+        self.startup_refs.store(0, Ordering::Release);
+        self.platform_locks.store(0, Ordering::Release);
+        self.last_version.store(0, Ordering::Release);
+        if let Some(tracker) = self.tracker.get() {
+            tracker.reset_all();
         }
     }
 
@@ -1639,6 +1797,104 @@ impl MfPlatformState {
         saturating_dec(&self.platform_locks);
         S_OK
     }
+
+    /// Allocates a standalone `IMFAttributes` COM object tracked by this platform state.
+    ///
+    /// # Safety
+    /// `pp_mf_attributes` must be a valid writable pointer (`E_POINTER` if null).
+    pub unsafe fn create_attributes(
+        &self,
+        pp_mf_attributes: *mut *mut MfComObject,
+        _c_initial_size: u32,
+    ) -> i32 {
+        if unsafe { init_out_ptr(pp_mf_attributes) }.is_err() {
+            return E_POINTER;
+        }
+        let obj = alloc_mf_com(
+            MfComPayload::Attributes(Arc::new(MfAttributesStore::new())),
+            Some(self.tracker_arc()),
+        );
+        // SAFETY: `pp_mf_attributes` was verified writable above.
+        unsafe { ptr::write_unaligned(pp_mf_attributes, obj) };
+        S_OK
+    }
+
+    /// Allocates an `IMFMediaType` COM object tracked by this platform state.
+    ///
+    /// # Safety
+    /// `pp_mf_type` must be a valid writable pointer (`E_POINTER` if null).
+    pub unsafe fn create_media_type(&self, pp_mf_type: *mut *mut MfComObject) -> i32 {
+        if unsafe { init_out_ptr(pp_mf_type) }.is_err() {
+            return E_POINTER;
+        }
+        let obj = alloc_mf_com(
+            MfComPayload::MediaType(Arc::new(MfAttributesStore::new())),
+            Some(self.tracker_arc()),
+        );
+        // SAFETY: `pp_mf_type` was verified writable above.
+        unsafe { ptr::write_unaligned(pp_mf_type, obj) };
+        S_OK
+    }
+
+    /// Allocates an aligned bounded `IMFMediaBuffer` COM object tracked by this platform state.
+    ///
+    /// # Safety
+    /// `pp_buffer` must be a valid writable pointer (`E_POINTER` if null).
+    pub unsafe fn create_aligned_memory_buffer(
+        &self,
+        cb_max_length: u32,
+        cb_alignment: u32,
+        pp_buffer: *mut *mut MfComObject,
+    ) -> i32 {
+        if unsafe { init_out_ptr(pp_buffer) }.is_err() {
+            return E_POINTER;
+        }
+        let align = match parse_mf_alignment(cb_alignment) {
+            Ok(a) => a,
+            Err(hr) => return hr,
+        };
+        let state = match MfMediaBufferState::new(cb_max_length as usize, align) {
+            Ok(s) => s,
+            Err(hr) => return hr,
+        };
+        let obj = alloc_mf_com(
+            MfComPayload::MediaBuffer(Arc::new(state)),
+            Some(self.tracker_arc()),
+        );
+        // SAFETY: `pp_buffer` was verified writable above.
+        unsafe { ptr::write_unaligned(pp_buffer, obj) };
+        S_OK
+    }
+
+    /// Allocates a bounded `IMFMediaBuffer` COM object tracked by this platform state.
+    ///
+    /// # Safety
+    /// `pp_buffer` must be a valid writable pointer (`E_POINTER` if null).
+    pub unsafe fn create_memory_buffer(
+        &self,
+        cb_max_length: u32,
+        pp_buffer: *mut *mut MfComObject,
+    ) -> i32 {
+        // SAFETY: Forwards validated pointers to `create_aligned_memory_buffer`.
+        unsafe { self.create_aligned_memory_buffer(cb_max_length, 0, pp_buffer) }
+    }
+
+    /// Allocates an `IMFSample` COM object tracked by this platform state.
+    ///
+    /// # Safety
+    /// `pp_sample` must be a valid writable pointer (`E_POINTER` if null).
+    pub unsafe fn create_sample(&self, pp_sample: *mut *mut MfComObject) -> i32 {
+        if unsafe { init_out_ptr(pp_sample) }.is_err() {
+            return E_POINTER;
+        }
+        let obj = alloc_mf_com(
+            MfComPayload::Sample(Arc::new(MfSampleState::new())),
+            Some(self.tracker_arc()),
+        );
+        // SAFETY: `pp_sample` was verified writable above.
+        unsafe { ptr::write_unaligned(pp_sample, obj) };
+        S_OK
+    }
 }
 
 fn saturating_dec(counter: &AtomicU32) -> u32 {
@@ -1652,12 +1908,10 @@ fn saturating_dec(counter: &AtomicU32) -> u32 {
     }
 }
 
-static DEFAULT_MF_PLATFORM: OnceLock<MfPlatformState> = OnceLock::new();
-
 /// Process-wide Media Foundation lifecycle state used by Win64 ABI exports.
 #[must_use]
 pub fn default_mf_platform() -> &'static MfPlatformState {
-    DEFAULT_MF_PLATFORM.get_or_init(MfPlatformState::new)
+    default_os_ext().mfplat.platform()
 }
 
 // ---- Win64 COM Object Wrapper ----
@@ -1677,6 +1931,7 @@ pub struct MfComObject {
     magic: u64,
     ref_count: AtomicU32,
     payload: MfComPayload,
+    tracker: Option<Arc<MfComTracker>>,
 }
 
 impl std::fmt::Debug for MfComObject {
@@ -1721,11 +1976,30 @@ impl MfComObject {
             _ => None,
         }
     }
+
+    fn try_bump_ref(&self) -> bool {
+        let mut cur = self.ref_count.load(Ordering::Acquire);
+        while cur > 0 {
+            match self.ref_count.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+        false
+    }
 }
 
 impl Drop for MfComObject {
     fn drop(&mut self) {
         self.magic = 0;
+        if let Some(reg) = self.tracker.take() {
+            reg.remove(self as *const Self as usize);
+        }
     }
 }
 
@@ -1738,14 +2012,19 @@ fn vtable_for_payload(payload: &MfComPayload) -> *const *const c_void {
     }
 }
 
-fn alloc_mf_com(payload: MfComPayload) -> *mut MfComObject {
+fn alloc_mf_com(payload: MfComPayload, tracker: Option<Arc<MfComTracker>>) -> *mut MfComObject {
     let lp_vtbl = vtable_for_payload(&payload);
-    Box::into_raw(Box::new(MfComObject {
+    let ptr = Box::into_raw(Box::new(MfComObject {
         lp_vtbl,
         magic: MF_COM_MAGIC,
         ref_count: AtomicU32::new(1),
         payload,
-    }))
+        tracker: tracker.clone(),
+    }));
+    if let Some(reg) = tracker {
+        reg.insert(ptr as usize);
+    }
+    ptr
 }
 
 unsafe fn valid_mf_obj<'a>(ptr: *mut MfComObject) -> Option<&'a MfComObject> {
@@ -2991,7 +3270,8 @@ unsafe fn mf_sample_convert_to_contiguous_buffer_impl(
     if hr != S_OK {
         return hr;
     }
-    let new_obj = alloc_mf_com(MfComPayload::MediaBuffer(Arc::new(state)));
+    let obj_tracker = unsafe { valid_mf_obj(this) }.and_then(|o| o.tracker.clone());
+    let new_obj = alloc_mf_com(MfComPayload::MediaBuffer(Arc::new(state)), obj_tracker);
     let Ok(stored_ref) = ComUnknownRef::from_owned(new_obj.cast()) else {
         return E_FAIL;
     };
@@ -3324,15 +3604,10 @@ mf_pub_abi_fn!(
     /// `pp_mf_attributes` must be a valid writable pointer (`E_POINTER` if null).
     mf_create_attributes(
         pp_mf_attributes: *mut *mut MfComObject,
-        _c_initial_size: u32,
+        c_initial_size: u32,
     ) -> i32 {
-        if unsafe { init_out_ptr(pp_mf_attributes) }.is_err() {
-            return E_POINTER;
-        }
-        let obj = alloc_mf_com(MfComPayload::Attributes(Arc::new(MfAttributesStore::new())));
-        // SAFETY: `pp_mf_attributes` was verified writable above.
-        unsafe { ptr::write_unaligned(pp_mf_attributes, obj) };
-        S_OK
+        // SAFETY: Caller satisfies `pp_mf_attributes` validity contract.
+        unsafe { default_mf_platform().create_attributes(pp_mf_attributes, c_initial_size) }
     }
 );
 
@@ -3342,13 +3617,8 @@ mf_pub_abi_fn!(
     /// # Safety
     /// `pp_mf_type` must be a valid writable pointer (`E_POINTER` if null).
     mf_create_media_type(pp_mf_type: *mut *mut MfComObject) -> i32 {
-        if unsafe { init_out_ptr(pp_mf_type) }.is_err() {
-            return E_POINTER;
-        }
-        let obj = alloc_mf_com(MfComPayload::MediaType(Arc::new(MfAttributesStore::new())));
-        // SAFETY: `pp_mf_type` was verified writable above.
-        unsafe { ptr::write_unaligned(pp_mf_type, obj) };
-        S_OK
+        // SAFETY: Caller satisfies `pp_mf_type` validity contract.
+        unsafe { default_mf_platform().create_media_type(pp_mf_type) }
     }
 );
 
@@ -3378,21 +3648,10 @@ mf_pub_abi_fn!(
         cb_alignment: u32,
         pp_buffer: *mut *mut MfComObject,
     ) -> i32 {
-        if unsafe { init_out_ptr(pp_buffer) }.is_err() {
-            return E_POINTER;
+        // SAFETY: Caller satisfies `pp_buffer` validity contract.
+        unsafe {
+            default_mf_platform().create_aligned_memory_buffer(cb_max_length, cb_alignment, pp_buffer)
         }
-        let align = match parse_mf_alignment(cb_alignment) {
-            Ok(a) => a,
-            Err(hr) => return hr,
-        };
-        let state = match MfMediaBufferState::new(cb_max_length as usize, align) {
-            Ok(s) => s,
-            Err(hr) => return hr,
-        };
-        let obj = alloc_mf_com(MfComPayload::MediaBuffer(Arc::new(state)));
-        // SAFETY: `pp_buffer` was verified writable above.
-        unsafe { ptr::write_unaligned(pp_buffer, obj) };
-        S_OK
     }
 );
 
@@ -3402,8 +3661,8 @@ mf_pub_abi_fn!(
     /// # Safety
     /// `pp_buffer` must be a valid writable pointer (`E_POINTER` if null).
     mf_create_memory_buffer(cb_max_length: u32, pp_buffer: *mut *mut MfComObject) -> i32 {
-        // SAFETY: Forwards validated pointers to `mf_create_aligned_memory_buffer`.
-        unsafe { mf_create_aligned_memory_buffer(cb_max_length, 0, pp_buffer) }
+        // SAFETY: Caller satisfies `pp_buffer` validity contract.
+        unsafe { default_mf_platform().create_memory_buffer(cb_max_length, pp_buffer) }
     }
 );
 
@@ -3413,13 +3672,8 @@ mf_pub_abi_fn!(
     /// # Safety
     /// `pp_sample` must be a valid writable pointer (`E_POINTER` if null).
     mf_create_sample(pp_sample: *mut *mut MfComObject) -> i32 {
-        if unsafe { init_out_ptr(pp_sample) }.is_err() {
-            return E_POINTER;
-        }
-        let obj = alloc_mf_com(MfComPayload::Sample(Arc::new(MfSampleState::new())));
-        // SAFETY: `pp_sample` was verified writable above.
-        unsafe { ptr::write_unaligned(pp_sample, obj) };
-        S_OK
+        // SAFETY: Caller satisfies `pp_sample` validity contract.
+        unsafe { default_mf_platform().create_sample(pp_sample) }
     }
 );
 
@@ -3499,6 +3753,9 @@ pub fn lookup_mfreadwrite_export(sym: &str) -> Option<u64> {
     };
     Some(addr as u64)
 }
+
+#[cfg(test)]
+pub(crate) static MF_GLOBAL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -3634,6 +3891,9 @@ mod tests {
         assert!(lookup_mfreadwrite_export("MFCreateSourceReaderFromURL").is_some());
         assert!(lookup_mfreadwrite_export("MFCreateSourceReaderFromByteStream").is_some());
 
+        let _global_guard = MF_GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         unsafe {
             assert_eq!(mf_startup(MF_VERSION, MFSTARTUP_FULL), S_OK);
             assert_eq!(mf_lock_platform(), S_OK);
@@ -3676,6 +3936,9 @@ mod tests {
 
     #[test]
     fn com_iunknown_qi_and_refcounting_across_interfaces() {
+        let _global_guard = MF_GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         unsafe {
             let mut attrs = ptr::null_mut();
             assert_eq!(mf_create_attributes(&mut attrs, 4), S_OK);
@@ -3735,6 +3998,9 @@ mod tests {
 
     #[test]
     fn attributes_all_seven_types_compare_lock_and_copy() {
+        let _global_guard = MF_GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         unsafe {
             let mut attrs = ptr::null_mut();
             assert_eq!(mf_create_attributes(&mut attrs, 8), S_OK);
@@ -4013,6 +4279,9 @@ mod tests {
 
     #[test]
     fn media_type_major_type_compression_equality_and_representation() {
+        let _global_guard = MF_GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         unsafe {
             let mut mt1 = ptr::null_mut();
             let mut mt2 = ptr::null_mut();
@@ -4114,6 +4383,9 @@ mod tests {
 
     #[test]
     fn media_buffer_lock_unlock_bounds_and_alignment() {
+        let _global_guard = MF_GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         unsafe {
             // Bounded max size enforcement (> 64 MiB rejected cleanly).
             let mut huge = 1usize as *mut MfComObject;
@@ -4179,6 +4451,9 @@ mod tests {
 
     #[test]
     fn sample_metadata_buffers_contiguous_merge_and_copy_to_buffer() {
+        let _global_guard = MF_GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         unsafe {
             let mut smp = ptr::null_mut();
             assert_eq!(mf_create_sample(&mut smp), S_OK);

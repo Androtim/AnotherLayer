@@ -13286,6 +13286,18 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("user32.dll", "UnregisterDeviceNotification"),
     ("user32.dll", "WindowFromDC"),
     ("user32.dll", "WindowFromPoint"),
+    ("mfplat.dll", "MFStartup"),
+    ("mfplat.dll", "MFShutdown"),
+    ("mfplat.dll", "MFLockPlatform"),
+    ("mfplat.dll", "MFUnlockPlatform"),
+    ("mfplat.dll", "MFCreateAttributes"),
+    ("mfplat.dll", "MFCreateMediaType"),
+    ("mfplat.dll", "MFCreateMemoryBuffer"),
+    ("mfplat.dll", "MFCreateAlignedMemoryBuffer"),
+    ("mfplat.dll", "MFCreateSample"),
+    ("mfplat.dll", "MFCreateAsyncResult"),
+    ("mfreadwrite.dll", "MFCreateSourceReaderFromURL"),
+    ("mfreadwrite.dll", "MFCreateSourceReaderFromByteStream"),
 ];
 
 fn count_linux_wx_violations(mapped: &MappedPe64Image, arena: &ExecutableThunkArena) -> u64 {
@@ -14655,6 +14667,8 @@ pub(super) fn run_native_linux64(
         "xaudio2_9.dll",
         "xaudio2_9redist.dll",
         "gameinput.dll",
+        "mfplat.dll",
+        "mfreadwrite.dll",
     ] {
         let h = next_syn;
         next_syn += 0x10000;

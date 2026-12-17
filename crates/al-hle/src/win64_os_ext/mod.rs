@@ -154,6 +154,7 @@ impl Win64OsExtContext {
 
     /// Attaches an optional [`FlightRecorder`] for HLE call telemetry.
     pub fn attach_recorder(&self, recorder: Arc<FlightRecorder>) {
+        self.mfplat.attach_recorder(Arc::clone(&recorder));
         self.engine_ui.attach_recorder(Arc::clone(&recorder));
         self.godot_batch2.attach_recorder(Arc::clone(&recorder));
         self.godot_batch3.attach_recorder(Arc::clone(&recorder));
@@ -229,6 +230,7 @@ impl Win64OsExtContext {
 
     /// Detaches runtime-scoped hooks when guest execution exits.
     pub fn detach_runtime_hooks(&self) {
+        self.mfplat.detach_runtime_hooks();
         self.engine_ui.detach_runtime_hooks();
         self.godot_batch2.detach_runtime_hooks();
         self.godot_batch3.detach_runtime_hooks();
@@ -336,12 +338,23 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
         ("shlwapi.dll", "PathFileExistsW" | "PathRemoveFileSpecW" | "PathFindExtensionW") => {
             Some(ImportResolution::HleImplemented)
         }
-        ("mfplat.dll", "MFStartup" | "MFShutdown" | "MFLockPlatform" | "MFUnlockPlatform") => {
-            Some(ImportResolution::HleImplemented)
-        }
-        ("mfplat.dll", "MFCreateAttributes" | "MFCreateMediaType" | "MFCreateAsyncResult") => {
-            Some(ImportResolution::HleStubbed)
-        }
+        (
+            "mfplat.dll",
+            "MFStartup"
+            | "MFShutdown"
+            | "MFLockPlatform"
+            | "MFUnlockPlatform"
+            | "MFCreateAttributes"
+            | "MFCreateMediaType"
+            | "MFCreateMemoryBuffer"
+            | "MFCreateAlignedMemoryBuffer"
+            | "MFCreateSample",
+        ) => Some(ImportResolution::HleImplemented),
+        ("mfplat.dll", "MFCreateAsyncResult") => Some(ImportResolution::HleStubbed),
+        (
+            "mfreadwrite.dll",
+            "MFCreateSourceReaderFromURL" | "MFCreateSourceReaderFromByteStream",
+        ) => Some(ImportResolution::HleStubbed),
         ("comdlg32.dll", "GetOpenFileNameA" | "GetSaveFileNameA") => {
             Some(ImportResolution::HleStubbed)
         }
@@ -855,6 +868,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| godot_msvcrt_gdi_final::lookup_export(&canonical, sym_name)),
         "ntdll.dll" => godot_batch4::lookup_export(&canonical, sym_name),
         "mfplat.dll" => mfplat::lookup_export(sym_name),
+        "mfreadwrite.dll" => mfplat::lookup_mfreadwrite_export(sym_name),
         "comdlg32.dll" | "uiautomationcore.dll" | "shcore.dll" => {
             engine_ui_sys::lookup_export(&canonical, sym_name)
         }
@@ -1814,6 +1828,9 @@ mod tests {
 
     #[test]
     fn mfplat_lifecycle_stubs_and_resolver_coverage() {
+        let _mf_guard = crate::mfplat_com::MF_GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mf_startup: abi_fn!(fn(u32, u32) -> i32) = unsafe {
             std::mem::transmute(lookup_win64_os_export("mfplat.dll", "MFStartup").unwrap() as usize)
         };
@@ -1847,15 +1864,28 @@ mod tests {
         };
 
         let ctx = default_os_ext();
+        let initial_objects = ctx.mfplat.active_object_count();
         unsafe {
             assert_eq!(mf_startup(0x0002_0070, 0), S_OK);
             assert_eq!(mf_lock(), S_OK);
-            let mut out = 1usize as *mut c_void;
-            assert_eq!(mf_attrs(&mut out, 4), E_NOTIMPL);
-            assert!(out.is_null());
-            out = 1usize as *mut c_void;
-            assert_eq!(mf_media(&mut out), E_NOTIMPL);
-            assert!(out.is_null());
+            let mut out = std::ptr::null_mut();
+            assert_eq!(mf_attrs(&mut out, 4), S_OK);
+            assert!(!out.is_null());
+            let attrs_rel: abi_fn!(fn(*mut c_void) -> u32) = {
+                let vtbl = *out.cast::<*const *const c_void>();
+                std::mem::transmute_copy(&*vtbl.add(2))
+            };
+            assert_eq!(attrs_rel(out), 0);
+
+            out = std::ptr::null_mut();
+            assert_eq!(mf_media(&mut out), S_OK);
+            assert!(!out.is_null());
+            let media_rel: abi_fn!(fn(*mut c_void) -> u32) = {
+                let vtbl = *out.cast::<*const *const c_void>();
+                std::mem::transmute_copy(&*vtbl.add(2))
+            };
+            assert_eq!(media_rel(out), 0);
+
             out = 1usize as *mut c_void;
             assert_eq!(
                 mf_async(
@@ -1872,6 +1902,7 @@ mod tests {
         }
         assert_eq!(ctx.mfplat.startup_ref_count(), 0);
         assert_eq!(ctx.mfplat.platform_lock_count(), 0);
+        assert_eq!(ctx.mfplat.active_object_count(), initial_objects);
         assert!(!ctx.mfplat.recent_logs().is_empty());
 
         // Resolver classification checks (direct DLLs + API-Sets)
@@ -1924,7 +1955,42 @@ mod tests {
             ("mfplat.dll", "MFStartup", ImportResolution::HleImplemented),
             (
                 "mfplat.dll",
+                "MFCreateAttributes",
+                ImportResolution::HleImplemented,
+            ),
+            (
+                "mfplat.dll",
                 "MFCreateMediaType",
+                ImportResolution::HleImplemented,
+            ),
+            (
+                "mfplat.dll",
+                "MFCreateMemoryBuffer",
+                ImportResolution::HleImplemented,
+            ),
+            (
+                "mfplat.dll",
+                "MFCreateAlignedMemoryBuffer",
+                ImportResolution::HleImplemented,
+            ),
+            (
+                "mfplat.dll",
+                "MFCreateSample",
+                ImportResolution::HleImplemented,
+            ),
+            (
+                "mfplat.dll",
+                "MFCreateAsyncResult",
+                ImportResolution::HleStubbed,
+            ),
+            (
+                "mfreadwrite.dll",
+                "MFCreateSourceReaderFromURL",
+                ImportResolution::HleStubbed,
+            ),
+            (
+                "mfreadwrite.dll",
+                "MFCreateSourceReaderFromByteStream",
                 ImportResolution::HleStubbed,
             ),
         ] {
@@ -2044,7 +2110,17 @@ mod tests {
                     "MFUnlockPlatform",
                     "MFCreateAttributes",
                     "MFCreateMediaType",
+                    "MFCreateMemoryBuffer",
+                    "MFCreateAlignedMemoryBuffer",
+                    "MFCreateSample",
                     "MFCreateAsyncResult",
+                ],
+            ),
+            (
+                "mfreadwrite.dll",
+                &[
+                    "MFCreateSourceReaderFromURL",
+                    "MFCreateSourceReaderFromByteStream",
                 ],
             ),
         ];
