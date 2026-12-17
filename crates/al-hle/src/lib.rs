@@ -17,6 +17,8 @@ pub mod dstorage_com;
 pub mod evdev;
 pub mod evdev_device;
 pub mod evdev_map;
+#[cfg(all(target_os = "linux", test))]
+mod evdev_output;
 pub mod evdev_poll;
 pub mod fidelityfx;
 pub mod input;
