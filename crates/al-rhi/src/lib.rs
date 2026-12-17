@@ -12,6 +12,7 @@ pub mod d3d12_vk_exec;
 pub mod deferred_mrt;
 pub mod device_tuner;
 pub mod drs;
+pub mod enhanced_barriers;
 pub mod frame_arena;
 pub mod gpu_cull_hiz;
 pub mod gpu_va;
