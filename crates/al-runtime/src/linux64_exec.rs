@@ -15772,6 +15772,7 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("advapi32.dll", "MapGenericMask"),
     ("advapi32.dll", "GetNamedSecurityInfoW"),
     ("advapi32.dll", "AccessCheck"),
+    ("advapi32.dll", "SystemFunction036"),
     ("kernel32.dll", "GetConsoleCP"),
     ("kernel32.dll", "GetNumberOfConsoleInputEvents"),
     ("kernel32.dll", "ReadConsoleInputW"),
@@ -24283,5 +24284,32 @@ mod tests {
             hmod_to_canonical.get(&rm_hmod).map(String::as_str),
             Some("rstrtmgr.dll")
         );
+    }
+
+    #[test]
+    fn ucrt_rtl_gen_random_systemfunction036_resolves_via_apiset_and_advapi32() {
+        let target = hle_target_addr_for_symbol("advapi32.dll", "SystemFunction036")
+            .expect("SystemFunction036 must resolve in advapi32.dll");
+        assert!(
+            PRE_EMIT_HLE_CATALOG.contains(&("advapi32.dll", "SystemFunction036")),
+            "SystemFunction036 must be in PRE_EMIT_HLE_CATALOG"
+        );
+        let (synthetic_hmods, _) = build_default_synthetic_hmods();
+        assert!(synthetic_hmods.contains_key("advapi32.dll"));
+        assert_eq!(
+            canonical_module_name("api-ms-win-security-systemfunctions-l1-1-0.dll"),
+            "advapi32.dll"
+        );
+
+        let rtl_gen_random: unsafe extern "win64" fn(*mut u8, u32) -> u8 =
+            unsafe { std::mem::transmute(target as usize) };
+        let mut buf_a = [0u8; 16];
+        let mut buf_b = [0u8; 16];
+        unsafe {
+            assert_eq!(rtl_gen_random(buf_a.as_mut_ptr(), 16), 1);
+            assert_eq!(rtl_gen_random(buf_b.as_mut_ptr(), 16), 1);
+        }
+        assert!(buf_a.iter().any(|&b| b != 0));
+        assert_ne!(buf_a, buf_b);
     }
 }

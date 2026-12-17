@@ -33,9 +33,9 @@ use al_rhi::{
 };
 use al_runtime::{
     bind_and_prepare_pe64, execute_external_pe64_file, inspect_external_pe64_file,
-    inspect_prewarm_manifest, parse_guest_args_string, run_d3d12_com_pipeline,
-    run_dxgi_window_self_test, run_full_com_pipeline, run_pe64_boot_pipeline, ExternalExecConfig,
-    PageProtection, RuntimeBindConfig, RuntimeHostOptions, RuntimeHostSession,
+    inspect_prewarm_manifest, run_d3d12_com_pipeline, run_dxgi_window_self_test,
+    run_full_com_pipeline, run_pe64_boot_pipeline, ExternalExecConfig, PageProtection,
+    RuntimeBindConfig, RuntimeHostOptions, RuntimeHostSession,
 };
 use al_shader::{WaveTarget, SHADER_CACHE_VERSION};
 use std::env;
@@ -2901,6 +2901,94 @@ fn run_self_test_dxgi_window(
     }
 }
 
+/// Splits a `--guest-args` string into argument tokens, supporting shell-style
+/// single/double quotes and Windows/shell backslash escapes before quotes.
+fn split_guest_args(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut has_token = false;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            } else {
+                cur.push(c);
+            }
+            has_token = true;
+            continue;
+        }
+
+        match c {
+            '\\' => {
+                let mut slashes = 1usize;
+                while chars.peek() == Some(&'\\') {
+                    let _ = chars.next();
+                    slashes += 1;
+                }
+                match chars.peek().copied() {
+                    Some('"') => {
+                        for _ in 0..(slashes / 2) {
+                            cur.push('\\');
+                        }
+                        if slashes % 2 == 1 {
+                            cur.push('"');
+                        } else {
+                            in_double = !in_double;
+                        }
+                        let _ = chars.next();
+                        has_token = true;
+                    }
+                    Some('\'') if !in_double => {
+                        for _ in 0..(slashes / 2) {
+                            cur.push('\\');
+                        }
+                        if slashes % 2 == 1 {
+                            cur.push('\'');
+                        } else {
+                            in_single = true;
+                        }
+                        let _ = chars.next();
+                        has_token = true;
+                    }
+                    _ => {
+                        for _ in 0..slashes {
+                            cur.push('\\');
+                        }
+                        has_token = true;
+                    }
+                }
+            }
+            '"' => {
+                in_double = !in_double;
+                has_token = true;
+            }
+            '\'' if !in_double => {
+                in_single = true;
+                has_token = true;
+            }
+            c if c.is_whitespace() && !in_double => {
+                if has_token {
+                    out.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+            }
+            other => {
+                cur.push(other);
+                has_token = true;
+            }
+        }
+    }
+
+    if has_token {
+        out.push(cur);
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_exec(
     path: &Path,
@@ -2949,9 +3037,7 @@ fn run_exec(
             }
         }
     } else {
-        let guest_args = guest_args_raw
-            .map(parse_guest_args_string)
-            .unwrap_or_default();
+        let guest_args = guest_args_raw.map(split_guest_args).unwrap_or_default();
         let config = ExternalExecConfig {
             guest_args,
             live_gpu,
@@ -3708,5 +3794,49 @@ mod tests {
         assert!(soak_md.contains("| Trace File | `reports/gpu-soak.json` |"));
         assert!(!soak_md.contains("/home/"));
         assert!(!soak_md.contains(r"C:\Users\"));
+    }
+
+    #[test]
+    fn guest_args_splitter_preserves_quotes_escapes_and_unquoted_args() {
+        assert!(split_guest_args("").is_empty());
+        assert!(split_guest_args("   \t\n ").is_empty());
+        assert_eq!(
+            split_guest_args("--auto --out r.json"),
+            vec!["--auto", "--out", "r.json"]
+        );
+        assert_eq!(
+            split_guest_args(r#"-csv -c "SELECT 40 + 2 AS answer""#),
+            vec!["-csv", "-c", "SELECT 40 + 2 AS answer"]
+        );
+        assert_eq!(
+            split_guest_args(r#"-csv -c 'SELECT 40 + 2 AS answer'"#),
+            vec!["-csv", "-c", "SELECT 40 + 2 AS answer"]
+        );
+        assert_eq!(
+            split_guest_args(r#"-c "SELECT 'hello world' AS s""#),
+            vec!["-c", "SELECT 'hello world' AS s"]
+        );
+        assert_eq!(
+            split_guest_args(r#"-c 'SELECT "col" FROM t'"#),
+            vec!["-c", r#"SELECT "col" FROM t"#]
+        );
+        assert_eq!(
+            split_guest_args(r#"-c "SELECT \"hi\" AS s""#),
+            vec!["-c", r#"SELECT "hi" AS s"#]
+        );
+        assert_eq!(
+            split_guest_args(r#"--out "D:\Out Dir\report.json" --dir "D:\Out Dir\\" --no-gpu"#),
+            vec![
+                "--out",
+                r"D:\Out Dir\report.json",
+                "--dir",
+                r"D:\Out Dir\",
+                "--no-gpu",
+            ]
+        );
+        assert_eq!(
+            split_guest_args(r#"--empty "" --next '' --flag="a b""#),
+            vec!["--empty", "", "--next", "", "--flag=a b"]
+        );
     }
 }

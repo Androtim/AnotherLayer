@@ -388,7 +388,8 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             | "RegGetValueW"
             | "CryptAcquireContextW"
             | "CryptGenRandom"
-            | "CryptReleaseContext",
+            | "CryptReleaseContext"
+            | "SystemFunction036",
         ) => Some(ImportResolution::HleImplemented),
         ("advapi32.dll", "EventRegister" | "EventUnregister" | "EventWrite") => {
             Some(ImportResolution::HleStubbed)
@@ -1689,6 +1690,29 @@ mod tests {
         }
         assert!(r1.iter().any(|&b| b != 0));
         assert_ne!(r1, r2);
+
+        let rtl_gen_random: abi_fn!(fn(*mut u8, u32) -> u8) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("advapi32.dll", "SystemFunction036").unwrap() as usize,
+            )
+        };
+        assert_eq!(
+            classify_win64_os_symbol(
+                "api-ms-win-security-systemfunctions-l1-1-0.dll",
+                "SystemFunction036"
+            ),
+            Some(ImportResolution::HleImplemented)
+        );
+        let mut s1 = [0u8; 32];
+        let mut s2 = [0u8; 32];
+        unsafe {
+            assert_eq!(rtl_gen_random(std::ptr::null_mut(), 16), 0);
+            assert_eq!(rtl_gen_random(std::ptr::null_mut(), 0), 1);
+            assert_eq!(rtl_gen_random(s1.as_mut_ptr(), 32), 1);
+            assert_eq!(rtl_gen_random(s2.as_mut_ptr(), 32), 1);
+        }
+        assert!(s1.iter().any(|&b| b != 0));
+        assert_ne!(s1, s2);
     }
 
     #[test]
@@ -2364,6 +2388,7 @@ mod tests {
                     "CryptAcquireContextW",
                     "CryptGenRandom",
                     "CryptReleaseContext",
+                    "SystemFunction036",
                 ],
             ),
             (

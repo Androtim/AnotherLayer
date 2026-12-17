@@ -841,6 +841,21 @@ impl Advapi32State {
         }
         removed
     }
+
+    /// `SystemFunction036` (`RtlGenRandom`) backed by host OS CSPRNG.
+    pub fn system_function_036(&self, buf: &mut [u8], recorder: Option<&FlightRecorder>) -> bool {
+        if fill_os_csprng(buf).is_err() {
+            return false;
+        }
+        if let Some(rec) = recorder {
+            rec.record_hle_call(
+                ADVAPI32_DLL,
+                "SystemFunction036",
+                HleCallDisposition::Handled,
+            );
+        }
+        true
+    }
 }
 
 unsafe fn write_query_result(
@@ -1323,6 +1338,20 @@ win64_abi_fn!(hle_crypt_release_context(h_prov: usize, _dw_flags: u32) -> i32 {
     i32::from(ctx.advapi32.crypt_release_context(h_prov, ctx.recorder()))
 });
 
+win64_abi_fn!(hle_system_function_036(random_buffer: *mut u8, random_buffer_len: u32) -> u8 {
+    if random_buffer_len > 0 && (random_buffer.is_null() || (random_buffer as usize) < 0x10000) {
+        return 0;
+    }
+    let slice = if random_buffer_len == 0 {
+        &mut [][..]
+    } else {
+        // SAFETY: caller guarantees `random_buffer` is valid for `random_buffer_len` writable bytes.
+        unsafe { std::slice::from_raw_parts_mut(random_buffer, random_buffer_len as usize) }
+    };
+    let ctx = default_os_ext();
+    u8::from(ctx.advapi32.system_function_036(slice, ctx.recorder()))
+});
+
 pub(super) fn lookup_export(sym: &str) -> Option<u64> {
     let addr: usize = match sym {
         "RegOpenKeyExW" => hle_reg_open_key_ex_w as *const () as usize,
@@ -1344,6 +1373,7 @@ pub(super) fn lookup_export(sym: &str) -> Option<u64> {
         "CryptAcquireContextW" => hle_crypt_acquire_context_w as *const () as usize,
         "CryptGenRandom" => hle_crypt_gen_random as *const () as usize,
         "CryptReleaseContext" => hle_crypt_release_context as *const () as usize,
+        "SystemFunction036" => hle_system_function_036 as *const () as usize,
         _ => return None,
     };
     Some(addr as u64)
