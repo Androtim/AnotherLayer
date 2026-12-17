@@ -14,8 +14,14 @@ const MAX_RELOC_BLOCKS: usize = 65_536;
 pub enum RelocationType {
     /// `IMAGE_REL_BASED_ABSOLUTE` (0) — skipped padding entry.
     Absolute,
+    /// `IMAGE_REL_BASED_HIGH` (1) — adds high 16 bits of 32-bit delta to 16-bit field.
+    High,
+    /// `IMAGE_REL_BASED_LOW` (2) — adds low 16 bits of 32-bit delta to 16-bit field.
+    Low,
     /// `IMAGE_REL_BASED_HIGHLOW` (3) — adds 32-bit delta to 32-bit field at RVA.
     HighLow,
+    /// `IMAGE_REL_BASED_HIGHADJ` (4) — 2-slot entry: high 16 bits adjusted with trailing signed 16-bit low part.
+    HighAdj(i16),
     /// `IMAGE_REL_BASED_DIR64` (10) — adds 64-bit delta to 64-bit field at RVA.
     Dir64,
     /// Unhandled or architecture-specific relocation type code.
@@ -27,7 +33,10 @@ impl RelocationType {
     pub const fn from_raw(raw: u16) -> Self {
         match raw {
             0 => Self::Absolute,
+            1 => Self::High,
+            2 => Self::Low,
             3 => Self::HighLow,
+            4 => Self::HighAdj(0),
             10 => Self::Dir64,
             other => Self::Unknown(other),
         }
@@ -143,14 +152,30 @@ pub fn parse_base_relocations(
 
         let entry_count = (block_bytes - RELOC_BLOCK_HEADER_SIZE) / 2;
         let mut entries = Vec::with_capacity(entry_count);
-        for idx in 0..entry_count {
+        let mut idx = 0usize;
+        while idx < entry_count {
             let raw_entry = read_u16(bytes, cursor + RELOC_BLOCK_HEADER_SIZE + idx * 2)?;
-            let kind = RelocationType::from_raw(raw_entry >> 12);
+            let raw_kind = raw_entry >> 12;
             let offset = raw_entry & 0x0FFF;
+            let kind = if raw_kind == 4 {
+                // Spec: IMAGE_REL_BASED_HIGHADJ consumes a second 16-bit parameter slot.
+                idx += 1;
+                if idx >= entry_count {
+                    return Err(AlError::parse(
+                        "pe64::reloc",
+                        "IMAGE_REL_BASED_HIGHADJ missing trailing 16-bit parameter slot",
+                    ));
+                }
+                let param = read_u16(bytes, cursor + RELOC_BLOCK_HEADER_SIZE + idx * 2)? as i16;
+                RelocationType::HighAdj(param)
+            } else {
+                RelocationType::from_raw(raw_kind)
+            };
             let rva = page_rva
                 .checked_add(u32::from(offset))
                 .ok_or_else(|| AlError::parse("pe64::reloc", "relocation entry RVA overflow"))?;
             entries.push(BaseRelocationEntry { kind, offset, rva });
+            idx += 1;
         }
 
         total_entries = total_entries.saturating_add(entries.len());
@@ -160,6 +185,18 @@ pub fn parse_base_relocations(
             entries,
         });
         cursor = block_end;
+    }
+
+    if cursor < dir_end {
+        let trailing_zero = cursor + RELOC_BLOCK_HEADER_SIZE <= dir_end
+            && read_u32(bytes, cursor)? == 0
+            && read_u32(bytes, cursor + 4)? == 0;
+        if !trailing_zero {
+            return Err(AlError::parse(
+                "pe64::reloc",
+                format!("base relocation directory exceeded {MAX_RELOC_BLOCKS} block safety limit"),
+            ));
+        }
     }
 
     Ok(BaseRelocationTable {
@@ -202,6 +239,74 @@ pub fn apply_base_relocations(
                     if let Some(rec) = recorder {
                         rec.record_base_reloc(RelocKindMetric::Absolute, 0);
                     }
+                }
+                RelocationType::High => {
+                    let delta_i32 = i32::try_from(delta_i64).map_err(|_| {
+                        AlError::invalid_input(
+                            "pe64::reloc",
+                            format!(
+                                "16-bit HIGH relocation delta 0x{delta_u64:016x} overflows signed 32-bit range"
+                            ),
+                        )
+                    })?;
+                    let slice = mapped_image.get_mut(rva..rva + 2).ok_or_else(|| {
+                        AlError::parse(
+                            "pe64::reloc",
+                            format!(
+                                "HIGH relocation RVA 0x{:08x} out of mapped image bounds",
+                                entry.rva
+                            ),
+                        )
+                    })?;
+                    let cur = u16::from_le_bytes([slice[0], slice[1]]);
+                    let hi = ((delta_i32 as u32) >> 16) as u16;
+                    slice.copy_from_slice(&cur.wrapping_add(hi).to_le_bytes());
+                    report.highlow_count += 1;
+                    report.applied_total += 1;
+                }
+                RelocationType::Low => {
+                    let slice = mapped_image.get_mut(rva..rva + 2).ok_or_else(|| {
+                        AlError::parse(
+                            "pe64::reloc",
+                            format!(
+                                "LOW relocation RVA 0x{:08x} out of mapped image bounds",
+                                entry.rva
+                            ),
+                        )
+                    })?;
+                    let cur = u16::from_le_bytes([slice[0], slice[1]]);
+                    let lo = (delta_u64 & 0xFFFF) as u16;
+                    slice.copy_from_slice(&cur.wrapping_add(lo).to_le_bytes());
+                    report.highlow_count += 1;
+                    report.applied_total += 1;
+                }
+                RelocationType::HighAdj(low_adj) => {
+                    let delta_i32 = i32::try_from(delta_i64).map_err(|_| {
+                        AlError::invalid_input(
+                            "pe64::reloc",
+                            format!(
+                                "HIGHADJ relocation delta 0x{delta_u64:016x} overflows signed 32-bit range"
+                            ),
+                        )
+                    })?;
+                    let slice = mapped_image.get_mut(rva..rva + 2).ok_or_else(|| {
+                        AlError::parse(
+                            "pe64::reloc",
+                            format!(
+                                "HIGHADJ relocation RVA 0x{:08x} out of mapped image bounds",
+                                entry.rva
+                            ),
+                        )
+                    })?;
+                    let cur = u16::from_le_bytes([slice[0], slice[1]]);
+                    let combined = (i32::from(cur) << 16)
+                        .wrapping_add(i32::from(low_adj))
+                        .wrapping_add(delta_i32)
+                        .wrapping_add(0x8000);
+                    let patched = ((combined as u32) >> 16) as u16;
+                    slice.copy_from_slice(&patched.to_le_bytes());
+                    report.highlow_count += 1;
+                    report.applied_total += 1;
                 }
                 RelocationType::HighLow => {
                     let delta_i32 = i32::try_from(delta_i64).map_err(|_| {
@@ -409,5 +514,46 @@ mod tests {
             u32::from_le_bytes(mapped[0x1050..0x1054].try_into().unwrap()),
             0x3FF0_2010
         );
+    }
+
+    #[test]
+    fn applies_high_low_and_highadj_relocations_cleanly() {
+        let mut mapped = vec![0u8; 0x2000];
+        mapped[0x1000..0x1002].copy_from_slice(&0x1000u16.to_le_bytes()); // HIGH
+        mapped[0x1002..0x1004].copy_from_slice(&0x0004u16.to_le_bytes()); // LOW
+        mapped[0x1004..0x1006].copy_from_slice(&0x1000u16.to_le_bytes()); // HIGHADJ
+
+        let table = BaseRelocationTable {
+            blocks: vec![BaseRelocationBlock {
+                page_rva: 0x1000,
+                block_size: 16,
+                entries: vec![
+                    BaseRelocationEntry {
+                        kind: RelocationType::High,
+                        offset: 0x000,
+                        rva: 0x1000,
+                    },
+                    BaseRelocationEntry {
+                        kind: RelocationType::Low,
+                        offset: 0x002,
+                        rva: 0x1002,
+                    },
+                    BaseRelocationEntry {
+                        kind: RelocationType::HighAdj(-0x1000),
+                        offset: 0x004,
+                        rva: 0x1004,
+                    },
+                ],
+            }],
+            total_entries: 3,
+        };
+        // Delta = +0x0002_0008
+        let report = apply_base_relocations(&mut mapped, &table, 0x0001_0000, 0x0003_0008, None)
+            .expect("HIGH/LOW/HIGHADJ should apply cleanly");
+        assert_eq!(report.applied_total, 3);
+        assert_eq!(u16::from_le_bytes([mapped[0x1000], mapped[0x1001]]), 0x1002);
+        assert_eq!(u16::from_le_bytes([mapped[0x1002], mapped[0x1003]]), 0x000C);
+        // HIGHADJ: ((0x1000 << 16) + (-0x1000) + 0x0002_0008 + 0x8000) >> 16 = 0x1002
+        assert_eq!(u16::from_le_bytes([mapped[0x1004], mapped[0x1005]]), 0x1002);
     }
 }

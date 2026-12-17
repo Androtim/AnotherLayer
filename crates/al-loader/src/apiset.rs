@@ -57,7 +57,19 @@ impl ApiSetResolver {
         let is_api_set = is_api_set_name(&normalized);
         let version_tag = extract_version_tag(&normalized);
 
-        if let Some(custom_target) = self.overrides.get(&normalized) {
+        if let Some(custom_target) = self.overrides.get(&normalized).or_else(|| {
+            if is_api_set {
+                let req_stem = strip_api_set_patch_revision(&normalized)?;
+                self.overrides
+                    .iter()
+                    .find(|(k, _)| {
+                        strip_api_set_patch_revision(k).as_deref() == Some(req_stem.as_str())
+                    })
+                    .map(|(_, v)| v)
+            } else {
+                None
+            }
+        }) {
             return ApiSetResolution {
                 requested,
                 normalized,
@@ -84,10 +96,11 @@ impl ApiSetResolver {
 }
 
 /// Returns `true` when `dll_name` belongs to a Windows API-Set virtual DLL namespace.
+// Spec: Microsoft API Set Schema v6 (`api-` and `ext-` virtual DLL prefixes).
 #[must_use]
 pub fn is_api_set_name(dll_name: &str) -> bool {
     let lower = dll_name.trim().to_ascii_lowercase();
-    lower.starts_with("api-ms-win-") || lower.starts_with("ext-ms-win-")
+    lower.starts_with("api-") || lower.starts_with("ext-")
 }
 
 /// Resolves a DLL import name through the built-in Windows API-Set schema table.
@@ -127,13 +140,29 @@ fn extract_version_tag(normalized_dll: &str) -> Option<String> {
     let parts: Vec<&str> = stem.rsplitn(4, '-').collect();
     if parts.len() == 4
         && parts[2].starts_with('l')
+        && !parts[2][1..].is_empty()
         && parts[2][1..].bytes().all(|b| b.is_ascii_digit())
+        && !parts[1].is_empty()
         && parts[1].bytes().all(|b| b.is_ascii_digit())
+        && !parts[0].is_empty()
         && parts[0].bytes().all(|b| b.is_ascii_digit())
     {
         return Some(format!("{}-{}-{}", parts[2], parts[1], parts[0]));
     }
     None
+}
+
+/// Strips the trailing `-<patch>` revision and `.dll` suffix per API Set v6 lookup rules.
+fn strip_api_set_patch_revision(normalized_dll: &str) -> Option<String> {
+    let stem = normalized_dll
+        .strip_suffix(".dll")
+        .unwrap_or(normalized_dll);
+    let (prefix, last) = stem.rsplit_once('-')?;
+    if !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()) {
+        Some(prefix.to_string())
+    } else {
+        None
+    }
 }
 
 /// Ordered prefix rules from most-specific to most-general.
@@ -164,7 +193,7 @@ const APISET_PREFIX_TABLE: &[(&str, &str)] = &[
     ("api-ms-win-ntuser-", "user32.dll"),
     ("api-ms-win-gdi-", "gdi32.dll"),
     ("api-ms-win-mm-", "winmm.dll"),
-    ("api-ms-win-shcore-", "shell32.dll"),
+    ("api-ms-win-shcore-", "shcore.dll"),
     ("api-ms-win-shell-", "shell32.dll"),
     // Extension API-Set contracts
     ("ext-ms-win-rtcore-ntuser-", "user32.dll"),
@@ -249,5 +278,19 @@ mod tests {
         let res = resolver.resolve("API-MS-WIN-CORE-LOCALIZATION-L1-2-0.DLL");
         assert_eq!(res.canonical_module, "kernelbase.dll");
         assert!(res.is_api_set);
+
+        // Patch-revision-insensitive override matching per API Set v6 schema
+        let res_patch = resolver.resolve("api-ms-win-core-localization-l1-2-1.dll");
+        assert_eq!(res_patch.canonical_module, "kernelbase.dll");
+
+        // Broad `api-`/`ext-` namespaces, `shcore.dll` routing, and strict version-tag digits
+        assert!(is_api_set_name("api-ms-onecoreuap-test-l1-1-0.dll"));
+        assert!(is_api_set_name("ext-ms-onecore-test-l1-1-0.dll"));
+        assert_eq!(
+            canonical_module_name("api-ms-win-shcore-scaling-l1-1-1.dll"),
+            "shcore.dll"
+        );
+        let bad_ver = resolve_api_set("api-ms-win-core-test-l--0.dll").unwrap();
+        assert_eq!(bad_ver.version_tag, None);
     }
 }

@@ -92,6 +92,7 @@ pub fn parse_delay_imports(
     })?;
 
     let mut descriptors = Vec::new();
+    let mut terminated = false;
     for _ in 0..MAX_DELAY_IMPORT_DESCRIPTORS {
         if desc_off.saturating_add(DELAY_IMPORT_DESCRIPTOR_SIZE) > bytes.len() {
             return Err(AlError::parse(
@@ -109,18 +110,17 @@ pub fn parse_delay_imports(
         let raw_unload_iat = read_u32(bytes, desc_off + 24)?;
         let timestamp = read_u32(bytes, desc_off + 28)?;
 
-        if attributes == 0
+        if (attributes == 0
             && raw_name == 0
             && raw_hmod == 0
             && raw_iat == 0
             && raw_int == 0
             && raw_bound_iat == 0
             && raw_unload_iat == 0
-            && timestamp == 0
+            && timestamp == 0)
+            || raw_name == 0
         {
-            break;
-        }
-        if raw_name == 0 {
+            terminated = true;
             break;
         }
 
@@ -141,9 +141,11 @@ pub fn parse_delay_imports(
         let dll_name = read_c_string(bytes, dll_name_off)?;
         let canonical_dll_name = canonical_module_name(&dll_name);
 
-        let thunk_rva = if int_rva != 0 { int_rva } else { iat_rva };
-        let symbols = if thunk_rva != 0 {
-            parse_thunk_table64(bytes, sections, thunk_rva)?
+        // Spec: Delay-load `pIAT` holds helper-thunk VAs, never Hint/Name RVAs, so only
+        // parse the Import Name Table (`int_rva`). Legacy VA descriptors (`!uses_rva`)
+        // store 64-bit VAs in the INT that must be rebased by subtracting `image_base`.
+        let symbols = if int_rva != 0 {
+            parse_delay_int_table64(bytes, sections, int_rva, uses_rva, optional.image_base)?
         } else {
             Vec::new()
         };
@@ -165,7 +167,75 @@ pub fn parse_delay_imports(
         desc_off += DELAY_IMPORT_DESCRIPTOR_SIZE;
     }
 
+    if !terminated {
+        return Err(AlError::parse(
+            "pe64.delay_import",
+            "delay-import descriptor table exceeded safety limit without terminator",
+        ));
+    }
+
     Ok(descriptors)
+}
+
+fn parse_delay_int_table64(
+    bytes: &[u8],
+    sections: &[SectionHeader],
+    table_rva: u32,
+    uses_rva: bool,
+    image_base: u64,
+) -> Result<Vec<ImportSymbol>, AlError> {
+    if uses_rva {
+        return parse_thunk_table64(bytes, sections, table_rva);
+    }
+    let mut thunk_off = rva_to_offset(sections, table_rva).ok_or_else(|| {
+        AlError::parse(
+            "pe64.delay_import",
+            format!("delay-import INT RVA 0x{table_rva:08x} unmapped"),
+        )
+    })?;
+    let mut symbols = Vec::new();
+    const MAX_DELAY_THUNKS: usize = 16_384;
+    let mut terminated = false;
+    for _ in 0..MAX_DELAY_THUNKS {
+        let entry = crate::read_u64(bytes, thunk_off)?;
+        if entry == 0 {
+            terminated = true;
+            break;
+        }
+        if (entry & (1u64 << 63)) != 0 {
+            symbols.push(ImportSymbol::ByOrdinal((entry & 0xFFFF) as u16));
+        } else {
+            let delta = entry.checked_sub(image_base).ok_or_else(|| {
+                AlError::parse(
+                    "pe64.delay_import",
+                    format!("legacy delay-import INT VA 0x{entry:016x} below image base"),
+                )
+            })?;
+            let hint_name_rva = u32::try_from(delta).map_err(|_| {
+                AlError::parse(
+                    "pe64.delay_import",
+                    "legacy delay-import INT RVA exceeds 32-bit range",
+                )
+            })?;
+            let hint_name_off = rva_to_offset(sections, hint_name_rva).ok_or_else(|| {
+                AlError::parse(
+                    "pe64.delay_import",
+                    format!("delay-import hint/name RVA 0x{hint_name_rva:08x} unmapped"),
+                )
+            })?;
+            let hint = crate::read_u16(bytes, hint_name_off)?;
+            let name = read_c_string(bytes, hint_name_off + 2)?;
+            symbols.push(ImportSymbol::ByName { hint, name });
+        }
+        thunk_off += 8;
+    }
+    if !terminated {
+        return Err(AlError::parse(
+            "pe64.delay_import",
+            "delay-import INT exceeded safety limit without terminator",
+        ));
+    }
+    Ok(symbols)
 }
 
 /// Looks up the descriptor, slot index, and symbol corresponding to a delay-IAT slot RVA.

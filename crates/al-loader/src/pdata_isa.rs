@@ -255,12 +255,15 @@ pub fn normalize_runtime_functions(functions: &mut [RuntimeFunction]) {
     functions.sort_by_key(|f| (f.begin_rva, f.end_rva));
 }
 
-/// Single 2-byte x86-64 `UNWIND_CODE` record inside `.xdata`.
+/// Single parsed x86-64 `UNWIND_CODE` operation inside `.xdata` (including any
+/// trailing 16-bit/32-bit operand slots consumed by multi-slot opcodes).
+// Spec: https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64#struct-unwind_code
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnwindCode {
     pub code_offset: u8,
     pub unwind_op: u8,
     pub op_info: u8,
+    pub operand: u32,
 }
 
 /// Parsed x86-64 `.xdata` `UNWIND_INFO` header referenced by `RuntimeFunction::unwind_info_rva`.
@@ -274,17 +277,81 @@ pub struct UnwindInfoHeader {
     pub frame_offset: u8,
     pub unwind_codes: Vec<UnwindCode>,
     pub exception_handler_rva: Option<u32>,
+    pub chained_function: Option<RuntimeFunction>,
+}
+
+/// Returns the total number of 2-byte `UNWIND_CODE` slots consumed by `(unwind_op, op_info)`.
+// Spec: https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64#unwind-operation-code
+const fn unwind_code_slot_count(unwind_op: u8, op_info: u8) -> usize {
+    match unwind_op {
+        1 => {
+            // UWOP_ALLOC_LARGE: op_info == 0 -> 1 extra u16 slot; op_info == 1 -> 2 extra u16 slots (u32).
+            if op_info == 0 {
+                2
+            } else {
+                3
+            }
+        }
+        4 | 8 => 2,     // UWOP_SAVE_NONVOL, UWOP_SAVE_XMM128 (1 extra u16 slot)
+        5 | 7 | 9 => 3, // UWOP_SAVE_NONVOL_FAR, UWOP_SPARE_CODE, UWOP_SAVE_XMM128_FAR (2 extra u16 slots)
+        _ => 1,
+    }
+}
+
+/// Resolves a `RUNTIME_FUNCTION`'s `UNWIND_INFO` inside a flat mapped PE buffer, following
+/// `UnwindData` bit-0 indirection (`UNW_FLAG_CHAININFO` primary entry) with a cycle guard.
+// Spec: https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64#struct-runtime_function
+pub fn resolve_unwind_info(
+    mapped_image: &[u8],
+    mut rf: RuntimeFunction,
+) -> Result<UnwindInfoHeader, AlError> {
+    const MAX_INDIRECTION_DEPTH: usize = 16;
+    for _ in 0..MAX_INDIRECTION_DEPTH {
+        if (rf.unwind_info_rva & 1) == 0 {
+            return parse_unwind_info(mapped_image, rf.unwind_info_rva as usize);
+        }
+        let target_off = (rf.unwind_info_rva & !1) as usize;
+        let target_end = target_off
+            .checked_add(RUNTIME_FUNCTION_SIZE)
+            .ok_or_else(|| {
+                AlError::parse("pe64::pdata", "indirect RUNTIME_FUNCTION offset overflow")
+            })?;
+        if target_end > mapped_image.len() {
+            return Err(AlError::parse(
+                "pe64::pdata",
+                format!("indirect RUNTIME_FUNCTION at 0x{target_off:x} out of bounds"),
+            ));
+        }
+        rf = RuntimeFunction {
+            begin_rva: read_u32(mapped_image, target_off)?,
+            end_rva: read_u32(mapped_image, target_off + 4)?,
+            unwind_info_rva: read_u32(mapped_image, target_off + 8)?,
+        };
+    }
+    Err(AlError::parse(
+        "pe64::pdata",
+        "indirect RUNTIME_FUNCTION chain exceeded depth limit",
+    ))
 }
 
 /// Parses an x86-64 `UNWIND_INFO` record at byte `offset` inside a mapped or raw PE buffer.
 pub fn parse_unwind_info(bytes: &[u8], offset: usize) -> Result<UnwindInfoHeader, AlError> {
-    let hdr = bytes.get(offset..offset + 4).ok_or_else(|| {
+    let hdr_end = offset
+        .checked_add(4)
+        .ok_or_else(|| AlError::parse("pe64::pdata", "UNWIND_INFO offset overflow"))?;
+    let hdr = bytes.get(offset..hdr_end).ok_or_else(|| {
         AlError::parse(
             "pe64::pdata",
             format!("UNWIND_INFO header at 0x{offset:x} out of bounds"),
         )
     })?;
     let version = hdr[0] & 0x07;
+    if version != 1 && version != 2 {
+        return Err(AlError::parse(
+            "pe64::pdata",
+            format!("unsupported UNWIND_INFO version {version} at 0x{offset:x}"),
+        ));
+    }
     let flags = hdr[0] >> 3;
     let size_of_prolog = hdr[1];
     let count_of_codes = hdr[2];
@@ -292,8 +359,10 @@ pub fn parse_unwind_info(bytes: &[u8], offset: usize) -> Result<UnwindInfoHeader
     let frame_offset = hdr[3] >> 4;
 
     let code_count = usize::from(count_of_codes);
-    let codes_start = offset + 4;
-    let codes_end = codes_start + code_count * 2;
+    let codes_start = hdr_end;
+    let codes_end = codes_start
+        .checked_add(code_count * 2)
+        .ok_or_else(|| AlError::parse("pe64::pdata", "UNWIND_INFO code array offset overflow"))?;
     let codes_bytes = bytes.get(codes_start..codes_end).ok_or_else(|| {
         AlError::parse(
             "pe64::pdata",
@@ -301,19 +370,73 @@ pub fn parse_unwind_info(bytes: &[u8], offset: usize) -> Result<UnwindInfoHeader
         )
     })?;
     let mut unwind_codes = Vec::with_capacity(code_count);
-    for chunk in codes_bytes.chunks_exact(2) {
+    let mut idx = 0usize;
+    while idx < code_count {
+        let off = idx * 2;
+        let code_offset = codes_bytes[off];
+        let unwind_op = codes_bytes[off + 1] & 0x0F;
+        let op_info = codes_bytes[off + 1] >> 4;
+        let slots = unwind_code_slot_count(unwind_op, op_info);
+        if idx + slots > code_count {
+            return Err(AlError::parse(
+                "pe64::pdata",
+                format!(
+                    "UNWIND_CODE op {unwind_op} at slot {idx} needs {slots} slots, only {} remain",
+                    code_count - idx
+                ),
+            ));
+        }
+        let operand = match slots {
+            2 => u32::from(u16::from_le_bytes([
+                codes_bytes[off + 2],
+                codes_bytes[off + 3],
+            ])),
+            3 => u32::from_le_bytes([
+                codes_bytes[off + 2],
+                codes_bytes[off + 3],
+                codes_bytes[off + 4],
+                codes_bytes[off + 5],
+            ]),
+            _ => 0,
+        };
         unwind_codes.push(UnwindCode {
-            code_offset: chunk[0],
-            unwind_op: chunk[1] & 0x0F,
-            op_info: chunk[1] >> 4,
+            code_offset,
+            unwind_op,
+            op_info,
+            operand,
         });
+        idx += slots;
     }
 
-    // Handler RVA follows the 4-byte-aligned UNWIND_CODE array when EHANDLER (0x1) or UHANDLER (0x2) is set.
-    let aligned_after_codes = codes_start + code_count.div_ceil(2) * 4;
-    let has_handler = (flags & 0x03) != 0 && (flags & 0x04) == 0;
+    // Spec: ExceptionHandler RVA (4 B) or Chained RUNTIME_FUNCTION (12 B) follows the
+    // 4-byte-aligned UNWIND_CODE array depending on UNW_FLAG_EHANDLER/UHANDLER/CHAININFO.
+    let aligned_after_codes = codes_start
+        .checked_add(code_count.div_ceil(2) * 4)
+        .ok_or_else(|| AlError::parse("pe64::pdata", "UNWIND_INFO trailing offset overflow"))?;
+    let is_chained = (flags & 0x04) != 0;
+    let has_handler = (flags & 0x03) != 0 && !is_chained;
     let exception_handler_rva = if has_handler {
         Some(read_u32(bytes, aligned_after_codes)?)
+    } else {
+        None
+    };
+    let chained_function = if is_chained {
+        let chain_end = aligned_after_codes
+            .checked_add(RUNTIME_FUNCTION_SIZE)
+            .ok_or_else(|| {
+                AlError::parse("pe64::pdata", "UNWIND_INFO chained entry offset overflow")
+            })?;
+        if chain_end > bytes.len() {
+            return Err(AlError::parse(
+                "pe64::pdata",
+                "UNWIND_INFO chained RUNTIME_FUNCTION extends past buffer bounds",
+            ));
+        }
+        Some(RuntimeFunction {
+            begin_rva: read_u32(bytes, aligned_after_codes)?,
+            end_rva: read_u32(bytes, aligned_after_codes + 4)?,
+            unwind_info_rva: read_u32(bytes, aligned_after_codes + 8)?,
+        })
     } else {
         None
     };
@@ -327,6 +450,7 @@ pub fn parse_unwind_info(bytes: &[u8], offset: usize) -> Result<UnwindInfoHeader
         frame_offset,
         unwind_codes,
         exception_handler_rva,
+        chained_function,
     })
 }
 
@@ -344,12 +468,42 @@ pub fn scan_pdata_amd_isa(
         ..PdataIsaScanReport::default()
     };
 
-    for rf in &runtime_functions {
-        let len = rf.byte_len() as usize;
+    // Merge overlapping/duplicate `.pdata` code ranges (e.g. chained unwind info) so
+    // instructions are never double-scanned or double-patched, and clamp each slice to
+    // its containing section's raw file bounds.
+    let mut merged_ranges: Vec<(u32, u32)> = runtime_functions
+        .iter()
+        .filter(|rf| rf.end_rva > rf.begin_rva)
+        .map(|rf| (rf.begin_rva, rf.end_rva))
+        .collect();
+    merged_ranges.sort_unstable();
+    let mut deduped: Vec<(u32, u32)> = Vec::with_capacity(merged_ranges.len());
+    for (b, e) in merged_ranges {
+        if let Some(last) = deduped.last_mut() {
+            if b <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        deduped.push((b, e));
+    }
+
+    for (begin_rva, end_rva) in deduped {
+        let Some(sec) = pe.sections.iter().find(|s| {
+            s.pointer_to_raw_data != 0
+                && s.size_of_raw_data != 0
+                && begin_rva >= s.virtual_address
+                && begin_rva < s.virtual_address.saturating_add(s.size_of_raw_data)
+        }) else {
+            continue;
+        };
+        let sec_raw_end_rva = sec.virtual_address.saturating_add(sec.size_of_raw_data);
+        let clamped_end_rva = end_rva.min(sec_raw_end_rva);
+        let len = (clamped_end_rva - begin_rva) as usize;
         if len == 0 {
             continue;
         }
-        let Some(file_off) = pe.rva_to_file_offset(rf.begin_rva) else {
+        let Some(file_off) = sec.rva_to_file_offset(begin_rva) else {
             continue;
         };
         let Some(end_off) = file_off.checked_add(len) else {
@@ -358,7 +512,7 @@ pub fn scan_pdata_amd_isa(
         let Some(code_slice) = bytes.get(file_off..end_off) else {
             continue;
         };
-        scan_x64_code_range(code_slice, rf.begin_rva, &mut report);
+        scan_x64_code_range(code_slice, begin_rva, &mut report);
     }
 
     report.scan_wall_us = start.elapsed().as_micros() as u64;
@@ -1481,5 +1635,54 @@ mod tests {
         assert_eq!(info.unwind_codes[0].unwind_op, 2);
         assert_eq!(info.unwind_codes[1].op_info, 5);
         assert_eq!(info.exception_handler_rva, Some(0x1234));
+    }
+
+    #[test]
+    fn parse_unwind_info_handles_multislot_codes_chaininfo_and_indirection() {
+        // Version=1, Flags=4 (UNW_FLAG_CHAININFO => (4 << 3) | 1 = 0x21)
+        // CountOfCodes=5 (10 bytes + 2 bytes alignment pad = 12 bytes before chained RUNTIME_FUNCTION):
+        //   slot 0..2: UWOP_ALLOC_LARGE (op=1, info=0) + 16-bit operand 0x0040
+        //   slot 2..4: UWOP_SAVE_NONVOL (op=4, info=3 RBX) + 16-bit operand 0x0012
+        //   slot 4:    UWOP_PUSH_NONVOL (op=0, info=5 RBP)
+        let mut buf = vec![0u8; 0x60];
+        let xdata: [u8; 28] = [
+            0x21, 0x10, 0x05, 0x00, // header (v1, CHAININFO, prolog=16, codes=5)
+            0x0E, 0x01, 0x40, 0x00, // UWOP_ALLOC_LARGE (op=1, info=0), operand=0x0040
+            0x08, 0x34, 0x12, 0x00, // UWOP_SAVE_NONVOL (op=4, info=3), operand=0x0012
+            0x01, 0x50, // UWOP_PUSH_NONVOL (op=0, info=5)
+            0x00, 0x00, // 4-byte alignment padding
+            0x00, 0x10, 0x00, 0x00, // chained begin_rva = 0x1000
+            0x80, 0x10, 0x00, 0x00, // chained end_rva   = 0x1080
+            0x40, 0x20, 0x00, 0x00, // chained unwind_info_rva = 0x2040
+        ];
+        buf[0x20..0x20 + xdata.len()].copy_from_slice(&xdata);
+        let info = parse_unwind_info(&buf, 0x20).expect("chained UNWIND_INFO should parse");
+        assert_eq!(info.unwind_codes.len(), 3);
+        assert_eq!(info.unwind_codes[0].unwind_op, 1);
+        assert_eq!(info.unwind_codes[0].operand, 0x0040);
+        assert_eq!(info.unwind_codes[1].unwind_op, 4);
+        assert_eq!(info.unwind_codes[1].operand, 0x0012);
+        assert_eq!(info.unwind_codes[2].unwind_op, 0);
+        assert_eq!(info.exception_handler_rva, None);
+        assert_eq!(
+            info.chained_function,
+            Some(RuntimeFunction {
+                begin_rva: 0x1000,
+                end_rva: 0x1080,
+                unwind_info_rva: 0x2040,
+            })
+        );
+
+        // Indirect RUNTIME_FUNCTION at offset 0x08 pointing to UNWIND_INFO at 0x20
+        buf[0x08..0x0C].copy_from_slice(&0x1000u32.to_le_bytes());
+        buf[0x0C..0x10].copy_from_slice(&0x1080u32.to_le_bytes());
+        buf[0x10..0x14].copy_from_slice(&0x0020u32.to_le_bytes());
+        let indirect_rf = RuntimeFunction {
+            begin_rva: 0x1080,
+            end_rva: 0x10A0,
+            unwind_info_rva: 0x0008 | 1, // bit 0 set -> indirect RUNTIME_FUNCTION at 0x08
+        };
+        let resolved = resolve_unwind_info(&buf, indirect_rf).expect("bit-0 indirection resolves");
+        assert_eq!(resolved, info);
     }
 }

@@ -201,19 +201,46 @@ pub fn parse_static_tls(
             Vec::new()
         } else {
             let start_rva = va_to_rva(directory.start_address_of_raw_data, image_base, image_size)?;
-            let start_off = pe.rva_to_file_offset(start_rva).ok_or_else(|| {
-                AlError::parse(
+            let end_rva = start_rva
+                .checked_add(u32::try_from(template_len).map_err(|_| {
+                    AlError::parse("pe64::tls", "TLS raw template length exceeds u32")
+                })?)
+                .ok_or_else(|| AlError::parse("pe64::tls", "TLS raw template RVA overflow"))?;
+            if end_rva > image_size {
+                return Err(AlError::parse(
                     "pe64::tls",
-                    format!("TLS raw template start RVA 0x{start_rva:08x} unmapped"),
-                )
-            })?;
-            let end_off = start_off.checked_add(template_len).ok_or_else(|| {
-                AlError::parse("pe64::tls", "TLS raw template file offset overflow")
-            })?;
-            let slice = bytes.get(start_off..end_off).ok_or_else(|| {
-                AlError::parse("pe64::tls", "TLS raw template extends past end of buffer")
-            })?;
-            slice.to_vec()
+                    "TLS raw template extends past SizeOfImage",
+                ));
+            }
+            let sec = pe
+                .sections
+                .iter()
+                .find(|s| {
+                    start_rva >= s.virtual_address
+                        && start_rva < s.virtual_address.saturating_add(s.mapped_span())
+                })
+                .ok_or_else(|| {
+                    AlError::parse(
+                        "pe64::tls",
+                        format!("TLS raw template start RVA 0x{start_rva:08x} unmapped"),
+                    )
+                })?;
+            // Spec: PE/COFF `.tls` virtual tail beyond `SizeOfRawData` is zero-initialized.
+            let mut buf = vec![0u8; template_len];
+            let delta = start_rva - sec.virtual_address;
+            if sec.pointer_to_raw_data != 0 && delta < sec.size_of_raw_data {
+                let avail_raw = (sec.size_of_raw_data - delta) as usize;
+                let copy_len = template_len.min(avail_raw);
+                let start_off = (sec.pointer_to_raw_data + delta) as usize;
+                let end_off = start_off.checked_add(copy_len).ok_or_else(|| {
+                    AlError::parse("pe64::tls", "TLS raw template file offset overflow")
+                })?;
+                let slice = bytes.get(start_off..end_off).ok_or_else(|| {
+                    AlError::parse("pe64::tls", "TLS raw template extends past end of buffer")
+                })?;
+                buf[..copy_len].copy_from_slice(slice);
+            }
+            buf
         }
     };
 
@@ -244,6 +271,132 @@ pub fn parse_static_tls(
             }
             let cb_rva = va_to_rva(cb_va, image_base, image_size)?;
             callback_vas.push(cb_va);
+            callback_rvas.push(cb_rva);
+            cb_off += 8;
+        }
+    }
+
+    let plan = StaticTlsPlan {
+        directory,
+        template_data,
+        zero_fill_bytes: directory.size_of_zero_fill,
+        index_rva,
+        callback_vas,
+        callback_rvas,
+    };
+
+    if let Some(rec) = recorder {
+        rec.record_static_tls(
+            plan.template_data.len() as u64,
+            u64::from(plan.zero_fill_bytes),
+            plan.callback_rvas.len() as u64,
+        );
+    }
+
+    Ok(Some(plan))
+}
+
+/// Parses `DataDirectory[9]` (`IMAGE_DIRECTORY_ENTRY_TLS`) from a **relocated** flat
+/// `SizeOfImage`-sized mapped PE buffer loaded at `actual_base`.
+///
+/// Unlike [`parse_static_tls`], reading post-relocation from `mapped` preserves pointers
+/// inside the TLS template and `AddressOfCallBacks` that were patched by `.reloc`.
+// Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-tls-section
+pub fn parse_static_tls_from_mapped(
+    mapped: &[u8],
+    pe: &Pe64Image,
+    actual_base: u64,
+    recorder: Option<&FlightRecorder>,
+) -> Result<Option<StaticTlsPlan>, AlError> {
+    let Some(dir) = pe
+        .optional
+        .data_directories
+        .get(IMAGE_DIRECTORY_ENTRY_TLS)
+        .copied()
+        .filter(|d| d.is_present())
+    else {
+        return Ok(None);
+    };
+
+    let off = dir.virtual_address as usize;
+    let dir_end = off
+        .checked_add(TLS_DIRECTORY64_SIZE)
+        .ok_or_else(|| AlError::parse("pe64::tls", "TLS directory RVA overflow"))?;
+    if dir_end > mapped.len() {
+        return Err(AlError::parse(
+            "pe64::tls",
+            "IMAGE_TLS_DIRECTORY64 extends past mapped image bounds",
+        ));
+    }
+
+    let directory = ImageTlsDirectory64 {
+        start_address_of_raw_data: read_u64(mapped, off)?,
+        end_address_of_raw_data: read_u64(mapped, off + 8)?,
+        address_of_index: read_u64(mapped, off + 16)?,
+        address_of_callbacks: read_u64(mapped, off + 24)?,
+        size_of_zero_fill: read_u32(mapped, off + 32)?,
+        characteristics: read_u32(mapped, off + 36)?,
+    };
+
+    let image_size = pe.optional.size_of_image;
+    let va_to_mapped_rva = |va: u64| -> Result<u32, AlError> {
+        va_to_rva(va, actual_base, image_size)
+            .or_else(|_| va_to_rva(va, pe.optional.image_base, image_size))
+    };
+
+    let template_data = if directory.start_address_of_raw_data == 0
+        && directory.end_address_of_raw_data == 0
+    {
+        Vec::new()
+    } else {
+        if directory.end_address_of_raw_data < directory.start_address_of_raw_data {
+            return Err(AlError::parse(
+                "pe64::tls",
+                "TLS EndAddressOfRawData precedes StartAddressOfRawData",
+            ));
+        }
+        let template_len_u64 = directory
+            .end_address_of_raw_data
+            .saturating_sub(directory.start_address_of_raw_data);
+        let template_len = usize::try_from(template_len_u64)
+            .map_err(|_| AlError::parse("pe64::tls", "TLS raw template size overflows usize"))?;
+        if template_len > MAX_TLS_TEMPLATE_BYTES {
+            return Err(AlError::parse(
+                "pe64::tls",
+                format!("TLS raw template size {template_len} exceeds 16 MiB safety cap"),
+            ));
+        }
+        if template_len == 0 {
+            Vec::new()
+        } else {
+            let start_rva = va_to_mapped_rva(directory.start_address_of_raw_data)? as usize;
+            let end_rva = start_rva
+                .checked_add(template_len)
+                .ok_or_else(|| AlError::parse("pe64::tls", "TLS raw template RVA overflow"))?;
+            let slice = mapped.get(start_rva..end_rva).ok_or_else(|| {
+                AlError::parse("pe64::tls", "TLS raw template extends past mapped image")
+            })?;
+            slice.to_vec()
+        }
+    };
+
+    let index_rva = if directory.address_of_index == 0 {
+        None
+    } else {
+        Some(va_to_mapped_rva(directory.address_of_index)?)
+    };
+
+    let mut callback_vas = Vec::new();
+    let mut callback_rvas = Vec::new();
+    if directory.address_of_callbacks != 0 {
+        let mut cb_off = va_to_mapped_rva(directory.address_of_callbacks)? as usize;
+        for _ in 0..MAX_TLS_CALLBACKS {
+            let cb_va = read_u64(mapped, cb_off)?;
+            if cb_va == 0 {
+                break;
+            }
+            let cb_rva = va_to_mapped_rva(cb_va)?;
+            callback_vas.push(actual_base.wrapping_add(u64::from(cb_rva)));
             callback_rvas.push(cb_rva);
             cb_off += 8;
         }
