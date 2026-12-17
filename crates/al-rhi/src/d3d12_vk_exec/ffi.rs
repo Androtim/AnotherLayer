@@ -427,6 +427,14 @@ impl D3d12VkFns {
     }
 }
 
+pub(super) fn bc_block_bytes(dxgi_format: u32) -> Option<u32> {
+    match dxgi_format {
+        70..=72 | 79..=81 => Some(8),
+        73..=78 | 82..=84 | 94..=99 => Some(16),
+        _ => None,
+    }
+}
+
 pub(super) fn dxgi_to_vk_image_format(dxgi_format: u32, is_depth: bool) -> u32 {
     if is_depth && (dxgi_format == 39 || dxgi_format == 40) {
         return VK_FORMAT_D32_SFLOAT;
@@ -440,6 +448,20 @@ pub(super) fn dxgi_to_vk_image_format(dxgi_format: u32, is_depth: bool) -> u32 {
         39 | 41 => VK_FORMAT_R32_SFLOAT,
         40 => VK_FORMAT_D32_SFLOAT,
         42 => VK_FORMAT_R32_UINT,
+        70 | 71 => 133, // VK_FORMAT_BC1_RGBA_UNORM_BLOCK
+        72 => 134,      // VK_FORMAT_BC1_RGBA_SRGB_BLOCK
+        73 | 74 => 135, // VK_FORMAT_BC2_UNORM_BLOCK
+        75 => 136,      // VK_FORMAT_BC2_SRGB_BLOCK
+        76 | 77 => 137, // VK_FORMAT_BC3_UNORM_BLOCK
+        78 => 138,      // VK_FORMAT_BC3_SRGB_BLOCK
+        79 | 80 => 139, // VK_FORMAT_BC4_UNORM_BLOCK
+        81 => 140,      // VK_FORMAT_BC4_SNORM_BLOCK
+        82 | 83 => 141, // VK_FORMAT_BC5_UNORM_BLOCK
+        84 => 142,      // VK_FORMAT_BC5_SNORM_BLOCK
+        94 | 95 => 143, // VK_FORMAT_BC6H_UFLOAT_BLOCK
+        96 => 144,      // VK_FORMAT_BC6H_SFLOAT_BLOCK
+        97 | 98 => 145, // VK_FORMAT_BC7_UNORM_BLOCK
+        99 => 146,      // VK_FORMAT_BC7_SRGB_BLOCK
         _ => VK_FORMAT_R8G8B8A8_UNORM,
     }
 }

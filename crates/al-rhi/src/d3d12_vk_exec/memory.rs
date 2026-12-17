@@ -730,8 +730,92 @@ impl D3d12VkExecutor {
         res_id: u64,
         len: usize,
     ) -> Result<Vec<u8>, AlError> {
+        self.readback_buffer_slice_wait(res_id, 0, len)
+    }
+
+    pub fn readback_buffer_slice_wait(
+        &mut self,
+        res_id: u64,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, AlError> {
         self.wait_all_pending_submissions()?;
-        self.readback_buffer_bytes(res_id, len)
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(buf) = self.buffers.get(&res_id) else {
+            return Ok(Vec::new());
+        };
+        let off = offset.min(buf.size_bytes);
+        let read_len = len.min((buf.size_bytes - off) as usize);
+        if read_len == 0 {
+            return Ok(Vec::new());
+        }
+        if buf.host_visible {
+            return self.map_and_read_memory(buf.memory, buf.memory_offset + off, read_len);
+        }
+        let src_buf = buf.buffer;
+        let props = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        let (stg_buf, stg_mem) = self.vk_dev.create_buffer_with_memory(
+            read_len as u64,
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            props,
+            props,
+        )?;
+        let dfns = self.vk_dev.device_fns();
+        let dev = self.vk_dev.vk_device();
+        let cmd = match self.vk_dev.alloc_and_begin_cmd() {
+            Ok(c) => c,
+            Err(e) => {
+                unsafe {
+                    (dfns.destroy_buffer)(dev, stg_buf, ptr::null());
+                    (dfns.free_memory)(dev, stg_mem, ptr::null());
+                }
+                return Err(e);
+            }
+        };
+        let region = [off, 0u64, read_len as u64];
+        unsafe {
+            (dfns.cmd_copy_buffer)(cmd, src_buf, stg_buf, 1, &region);
+        }
+        let sub_res = self.vk_dev.submit_and_wait(cmd);
+        self.vk_dev
+            .free_cmd_in_pool(self.vk_dev.command_pool(), cmd);
+        let out = match sub_res {
+            Ok(()) => self.map_and_read_memory(stg_mem, 0, read_len),
+            Err(e) => Err(e),
+        };
+        unsafe {
+            (dfns.destroy_buffer)(dev, stg_buf, ptr::null());
+            (dfns.free_memory)(dev, stg_mem, ptr::null());
+        }
+        out
+    }
+
+    fn map_and_read_memory(
+        &self,
+        memory: VkDeviceMemory,
+        offset: u64,
+        read_len: usize,
+    ) -> Result<Vec<u8>, AlError> {
+        let dfns = self.vk_dev.device_fns();
+        let dev = self.vk_dev.vk_device();
+        let mut mapped: *mut c_void = ptr::null_mut();
+        if unsafe { (dfns.map_memory)(dev, memory, offset, read_len as u64, 0, &mut mapped) }
+            != VK_SUCCESS
+        {
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::d3d12_vk_exec",
+                "vkMapMemory(readback) failed",
+            ));
+        }
+        let mut out = vec![0u8; read_len];
+        unsafe {
+            ptr::copy_nonoverlapping(mapped.cast::<u8>(), out.as_mut_ptr(), read_len);
+            (dfns.unmap_memory)(dev, memory);
+        }
+        Ok(out)
     }
 
     pub(super) fn readback_buffer_bytes(
@@ -746,32 +830,7 @@ impl D3d12VkExecutor {
             return Ok(Vec::new());
         }
         let read_len = len.min(buf.size_bytes as usize);
-        let dfns = self.vk_dev.device_fns();
-        let dev = self.vk_dev.vk_device();
-        let mut mapped: *mut c_void = ptr::null_mut();
-        if unsafe {
-            (dfns.map_memory)(
-                dev,
-                buf.memory,
-                buf.memory_offset,
-                read_len as u64,
-                0,
-                &mut mapped,
-            )
-        } != VK_SUCCESS
-        {
-            return Err(AlError::new(
-                ErrorKind::BackendFailure,
-                "rhi::d3d12_vk_exec",
-                "vkMapMemory(readback) failed",
-            ));
-        }
-        let mut out = vec![0u8; read_len];
-        unsafe {
-            ptr::copy_nonoverlapping(mapped.cast::<u8>(), out.as_mut_ptr(), read_len);
-            (dfns.unmap_memory)(dev, buf.memory);
-        }
-        Ok(out)
+        self.map_and_read_memory(buf.memory, buf.memory_offset, read_len)
     }
 
     pub(super) fn alloc_inline_ubo(&mut self, words: &[u32]) -> Result<VkBuffer, AlError> {

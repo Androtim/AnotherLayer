@@ -34,7 +34,7 @@ const TRAILER_SHA256_BYTES: usize = 32;
 
 /// Default compiler version tag embedded in persistent DXBC/DXIL -> SPIR-V cache keys.
 pub const DEFAULT_EXEC_SHADER_COMPILER_TAG: &str =
-    concat!("al-rhi-exec-", env!("CARGO_PKG_VERSION"));
+    concat!("al-rhi-exec-", env!("CARGO_PKG_VERSION"), "-m8.51");
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -672,6 +672,8 @@ fn binding_kind_to_u8(kind: DxbcBindingKind) -> u8 {
         DxbcBindingKind::BindlessTextureArray => 5,
         DxbcBindingKind::BindlessStorageBufferArray => 6,
         DxbcBindingKind::BindlessSamplerArray => 7,
+        DxbcBindingKind::TextureSrvArray => 8,
+        DxbcBindingKind::UavCounter => 9,
     }
 }
 
@@ -685,6 +687,8 @@ fn u8_to_binding_kind(code: u8) -> Option<DxbcBindingKind> {
         5 => Some(DxbcBindingKind::BindlessTextureArray),
         6 => Some(DxbcBindingKind::BindlessStorageBufferArray),
         7 => Some(DxbcBindingKind::BindlessSamplerArray),
+        8 => Some(DxbcBindingKind::TextureSrvArray),
+        9 => Some(DxbcBindingKind::UavCounter),
         _ => None,
     }
 }

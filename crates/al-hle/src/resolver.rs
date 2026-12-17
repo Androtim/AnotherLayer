@@ -416,6 +416,7 @@ fn classify_known_symbol(module_stem: &str, name: &str) -> Option<ImportResoluti
             "CreateDXGIFactory"
             | "CreateDXGIFactory1"
             | "CreateDXGIFactory2"
+            | "DXGIDeclareAdapterRemovalSupport"
             | "DXGIGetDebugInterface1" => ImportResolution::HleImplemented,
             _ if name.starts_with("DXGI") => ImportResolution::HleStubbed,
             _ => ImportResolution::Unsupported,
@@ -945,6 +946,16 @@ mod tests {
         assert_eq!(
             resolve_ordinal_symbol("GameInput.dll", 1),
             Some("GameInputCreate")
+        );
+        assert_eq!(
+            classify_import(
+                "dxgi.dll",
+                &ImportSymbol::ByName {
+                    hint: 0,
+                    name: "DXGIDeclareAdapterRemovalSupport".to_owned(),
+                },
+            ),
+            ImportResolution::HleImplemented
         );
     }
 }

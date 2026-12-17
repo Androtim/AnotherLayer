@@ -7336,6 +7336,17 @@ unsafe extern "win64" fn hle_create_dxgi_factory2(
     hle_create_dxgi_factory(riid, pp_factory)
 }
 
+unsafe extern "win64" fn hle_dxgi_declare_adapter_removal_support() -> i32 {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.recorder.record_hle_call(
+            "dxgi.dll",
+            "DXGIDeclareAdapterRemovalSupport",
+            HleCallDisposition::Handled,
+        );
+    }
+    0
+}
+
 unsafe extern "win64" fn hle_d3d12_create_device(
     _p_adapter: *mut c_void,
     _min_fl: u32,
@@ -8146,6 +8157,15 @@ unsafe extern "win64" fn hle_crt_abort() -> ! {
         env.recorder
             .record_hle_call("ucrtbase.dll", "abort", HleCallDisposition::Handled);
         LinuxExecEnv::record_exit_and_clean_env(env, 3, "crt_abort");
+    }
+    exit_current_guest_thread(3)
+}
+
+unsafe extern "win64" fn hle_crt_wassert(_msg: *const u16, _file: *const u16, _line: u32) -> ! {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.recorder
+            .record_hle_call("msvcrt.dll", "_wassert", HleCallDisposition::Handled);
+        LinuxExecEnv::record_exit_and_clean_env(env, 3, "crt_wassert");
     }
     exit_current_guest_thread(3)
 }
@@ -9057,6 +9077,40 @@ unsafe extern "win64" fn hle_crt_vscprintf(fmt: *const u8, ap: *const u64) -> i3
         Some(val)
     });
     formatted.len() as i32
+}
+
+unsafe extern "win64" fn hle_crt_vswprintf_s(
+    buf: *mut u16,
+    count: usize,
+    fmt: *const u16,
+    ap: *const u64,
+) -> i32 {
+    if buf.is_null() || count == 0 || fmt.is_null() {
+        return -1;
+    }
+    let Some(fmt_str) = read_wstr(fmt) else {
+        *buf = 0;
+        return -1;
+    };
+    let mut idx = 0usize;
+    let formatted = format_crt_printf_with_reader(&fmt_str, || {
+        if ap.is_null() || (ap as usize) < 0x10000 {
+            return None;
+        }
+        let val = *ap.add(idx);
+        idx += 1;
+        Some(val)
+    });
+    let units: Vec<u16> = formatted.encode_utf16().collect();
+    if units.len() >= count {
+        let copy_len = count.saturating_sub(1);
+        ptr::copy_nonoverlapping(units.as_ptr(), buf, copy_len);
+        *buf.add(copy_len) = 0;
+        return -1;
+    }
+    ptr::copy_nonoverlapping(units.as_ptr(), buf, units.len());
+    *buf.add(units.len()) = 0;
+    units.len() as i32
 }
 
 unsafe extern "win64" fn hle_crt_fputc(ch: i32, stream: *mut c_void) -> i32 {
@@ -10352,6 +10406,9 @@ fn hle_target_addr_for(_env: &LinuxExecEnv, canonical_dll: &str, sym_name: &str)
             hle_create_dxgi_factory as *const () as usize
         }
         ("dxgi.dll", "CreateDXGIFactory2") => hle_create_dxgi_factory2 as *const () as usize,
+        ("dxgi.dll", "DXGIDeclareAdapterRemovalSupport") => {
+            hle_dxgi_declare_adapter_removal_support as *const () as usize
+        }
         (
             "d3d12.dll" | "d3d12_x.dll" | "d3d12_xs.dll",
             "D3D12CreateDevice" | "D3D12CreateDeviceX",
@@ -10451,6 +10508,7 @@ fn hle_target_addr_for(_env: &LinuxExecEnv, canonical_dll: &str, sym_name: &str)
         ("msvcrt.dll" | "ucrtbase.dll", "abort" | "terminate") => {
             hle_crt_abort as *const () as usize
         }
+        ("msvcrt.dll" | "ucrtbase.dll", "_wassert") => hle_crt_wassert as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll", "_amsg_exit") => hle_crt_amsg_exit as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll", "_onexit") => hle_crt_onexit as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll", "atexit" | "_crt_atexit" | "_crt_at_quick_exit") => {
@@ -10602,6 +10660,9 @@ fn hle_target_addr_for(_env: &LinuxExecEnv, canonical_dll: &str, sym_name: &str)
         ("msvcrt.dll" | "ucrtbase.dll", "vfprintf") => hle_crt_vfprintf as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll", "_vsnprintf" | "vsnprintf") => {
             hle_crt_vsnprintf as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "vswprintf_s" | "_vsnwprintf_s") => {
+            hle_crt_vswprintf_s as *const () as usize
         }
         ("msvcrt.dll" | "ucrtbase.dll", "_vscprintf") => hle_crt_vscprintf as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll", "fwrite") => hle_crt_fwrite as *const () as usize,
@@ -10757,6 +10818,9 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("dxgi.dll", "CreateDXGIFactory"),
     ("dxgi.dll", "CreateDXGIFactory1"),
     ("dxgi.dll", "CreateDXGIFactory2"),
+    ("dxgi.dll", "DXGIDeclareAdapterRemovalSupport"),
+    ("msvcrt.dll", "_wassert"),
+    ("msvcrt.dll", "vswprintf_s"),
     ("d3d12.dll", "D3D12CreateDevice"),
     ("d3d12_x.dll", "D3D12XboxCreateDevice"),
     ("d3dcompiler_47.dll", "D3DCompile"),
@@ -12026,6 +12090,30 @@ mod tests {
             );
             assert_eq!(*hle_vcrt_current_exception() as usize, 0x1234_5678);
             *hle_vcrt_current_exception() = std::ptr::null_mut();
+        }
+    }
+
+    #[test]
+    fn dxgi_declare_adapter_removal_support_and_vswprintf_s_work() {
+        unsafe {
+            assert_eq!(hle_dxgi_declare_adapter_removal_support(), 0);
+            assert_ne!(hle_crt_wassert as *const () as usize, 0);
+
+            let fmt: Vec<u16> = "f=%d s=%s\0".encode_utf16().collect();
+            let msg = b"al50\0";
+            let ap = [50u64, msg.as_ptr() as usize as u64];
+            let mut out = [0u16; 32];
+            let written =
+                hle_crt_vswprintf_s(out.as_mut_ptr(), out.len(), fmt.as_ptr(), ap.as_ptr());
+            assert_eq!(written, 11);
+            assert_eq!(read_wstr(out.as_ptr()).as_deref(), Some("f=50 s=al50"));
+
+            let mut small = [0u16; 6];
+            assert_eq!(
+                hle_crt_vswprintf_s(small.as_mut_ptr(), small.len(), fmt.as_ptr(), ap.as_ptr()),
+                -1
+            );
+            assert_eq!(small[5], 0);
         }
     }
 }

@@ -33,6 +33,7 @@ pub use types::{
     D3d12ExecHeapSpec, D3d12ExecInputElement, D3d12ExecQueueKind, D3d12ExecResolvedBinding,
     D3d12ExecResolvedQuery, D3d12ExecResourceKind, D3d12ExecResourceSpec,
     D3d12ExecShaderBindingSpec, D3d12ShaderContainerKind, SwapchainEventTuple,
+    PS_SPIRV_BINDING_OFFSET,
 };
 
 use cache::{
@@ -1778,5 +1779,103 @@ float4 PS_UpscaleEasuRcas(QuadOut i) : SV_TARGET {
             .expect("ensure_graphics_pso_data");
         exec.get_or_create_graphics_pipeline(9001, &BTreeMap::new(), 4, &[37], 0)
             .expect("get_or_create_graphics_pipeline for PS_UpscaleEasuRcas");
+    }
+
+    #[test]
+    fn bc_block_formats_and_ps_binding_shift_disambiguate_shared_b0_registers() {
+        assert_eq!(ffi::bc_block_bytes(71), Some(8)); // BC1_UNORM
+        assert_eq!(ffi::bc_block_bytes(74), Some(16)); // BC2_UNORM
+        assert_eq!(ffi::bc_block_bytes(98), Some(16)); // BC7_UNORM
+        assert_eq!(ffi::bc_block_bytes(28), None); // R8G8B8A8_UNORM
+        assert_eq!(ffi::dxgi_to_vk_image_format(71, false), 133);
+        assert_eq!(ffi::dxgi_to_vk_image_format(98, false), 145);
+
+        let vs_hlsl = r#"
+cbuffer VsCB : register(b0) { float4x4 mvp; };
+float4 VSMain(float4 pos : POSITION) : SV_POSITION { return mul(pos, mvp); }
+"#;
+        let ps_hlsl = r#"
+cbuffer PsCB : register(b0) { float4 tint; };
+float4 PSMain() : SV_TARGET { return tint; }
+"#;
+        let vs_dxbc = al_shader::compile_hlsl_to_dxbc(
+            vs_hlsl,
+            &al_shader::HlslCompileOptions {
+                source_name: "vs.hlsl",
+                entry_point: "VSMain",
+                target: "vs_5_0",
+                defines: &[],
+                flags: 0,
+            },
+        )
+        .expect("VSMain");
+        let ps_dxbc = al_shader::compile_hlsl_to_dxbc(
+            ps_hlsl,
+            &al_shader::HlslCompileOptions {
+                source_name: "ps.hlsl",
+                entry_point: "PSMain",
+                target: "ps_5_0",
+                defines: &[],
+                flags: 0,
+            },
+        )
+        .expect("PSMain");
+
+        let (spec, _, _) = D3d12ExecGraphicsPsoSpec::from_shader_containers(
+            9002,
+            &vs_dxbc,
+            Some(&ps_dxbc),
+            al_shader::WaveTarget::Wave32,
+            vec![D3d12ExecInputElement {
+                semantic_name: "POSITION".to_owned(),
+                semantic_index: 0,
+                dxgi_format: 2,
+                input_slot: 0,
+                aligned_byte_offset: 0,
+                input_slot_class: 0,
+                instance_data_step_rate: 0,
+            }],
+            3,
+            1,
+            false,
+            0,
+            0.0,
+            false,
+            false,
+            4,
+            [false; 8],
+            [2; 8],
+            [1; 8],
+            [1; 8],
+            [2; 8],
+            [1; 8],
+            [1; 8],
+            [0xF; 8],
+            1,
+            [28, 0, 0, 0, 0, 0, 0, 0],
+            0,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("from_shader_containers with shared b0 across VS and PS");
+
+        assert!(spec
+            .bindings
+            .iter()
+            .any(|b| b.kind == 0 && b.register == 0 && b.spirv_binding == 0));
+        assert!(spec
+            .bindings
+            .iter()
+            .any(|b| b.kind == 0 && b.register == 0 && b.spirv_binding == PS_SPIRV_BINDING_OFFSET));
+
+        let _gpu_guard = crate::gpu_test_lock();
+        if let Ok(vk_dev) = VulkanDevice::new_best_hardware_wsi(None) {
+            let mut exec = D3d12VkExecutor::new(vk_dev).expect("executor");
+            exec.ensure_graphics_pso_data(&spec)
+                .expect("ensure_graphics_pso_data");
+            exec.get_or_create_graphics_pipeline(9002, &BTreeMap::new(), 4, &[28], 0)
+                .expect("compile split-visibility b0 pipeline");
+        }
     }
 }

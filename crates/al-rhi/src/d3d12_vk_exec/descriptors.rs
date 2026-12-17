@@ -99,8 +99,8 @@ impl BatchDescriptorPoolBudget {
             match s.kind {
                 0 => self.ubo_cnt = self.ubo_cnt.saturating_add(1),
                 1 => self.img_cnt = self.img_cnt.saturating_add(1),
-                2 | 4 => self.ssbo_cnt = self.ssbo_cnt.saturating_add(1),
-                5 => {
+                2 | 4 | 9 => self.ssbo_cnt = self.ssbo_cnt.saturating_add(1),
+                5 | 8 => {
                     self.needs_update_after_bind = true;
                     self.img_cnt = self
                         .img_cnt
@@ -294,9 +294,9 @@ impl D3d12VkExecutor {
             let (vk_ty, count) = match b.kind {
                 0 => (VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1),
                 1 => (VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1),
-                2 | 4 => (VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1),
+                2 | 4 | 9 => (VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1),
                 3 => (VK_DESCRIPTOR_TYPE_SAMPLER, 1),
-                5 => {
+                5 | 8 => {
                     any_bindless = true;
                     (
                         VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,

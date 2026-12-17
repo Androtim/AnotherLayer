@@ -106,6 +106,7 @@ const OP_SELECTION_MERGE: u16 = 247;
 const OP_LABEL: u16 = 248;
 const OP_BRANCH: u16 = 249;
 const OP_BRANCH_CONDITIONAL: u16 = 250;
+const OP_SWITCH: u16 = 251;
 const OP_KILL: u16 = 252;
 const OP_RETURN: u16 = 253;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformElect (opcode 333)
@@ -2911,11 +2912,11 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         instruction_count += 1;
 
         if expect_merge_terminator {
-            if !matches!(op, OP_BRANCH | OP_BRANCH_CONDITIONAL) {
+            if !matches!(op, OP_BRANCH | OP_BRANCH_CONDITIONAL | OP_SWITCH) {
                 return Err(AlError::parse(
                     "shader::spirv",
                     format!(
-                        "OpSelectionMerge / OpLoopMerge must be immediately followed by OpBranch or OpBranchConditional (got opcode {op})"
+                        "OpSelectionMerge / OpLoopMerge must be immediately followed by OpBranch, OpBranchConditional, or OpSwitch (got opcode {op})"
                     ),
                 ));
             }
@@ -3196,7 +3197,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 }
                 in_block = true;
             }
-            OP_BRANCH | OP_BRANCH_CONDITIONAL | OP_KILL | OP_RETURN => {
+            OP_BRANCH | OP_BRANCH_CONDITIONAL | OP_SWITCH | OP_KILL | OP_RETURN => {
                 if !in_block {
                     return Err(AlError::parse("shader::spirv", "terminator outside block"));
                 }
@@ -3269,6 +3270,26 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         selection_merge_count,
         loop_merge_count,
     })
+}
+
+/// Shifts every Set 0 `OpDecorate <id> Binding <n>` instruction in `spirv` by `delta`.
+pub fn shift_spirv_bindings(spirv: &mut [u32], delta: u32) {
+    if delta == 0 || spirv.len() < 5 || spirv[0] != SPIRV_MAGIC {
+        return;
+    }
+    let mut idx = 5usize;
+    while idx < spirv.len() {
+        let word0 = spirv[idx];
+        let wc = (word0 >> 16) as usize;
+        let op = (word0 & 0xFFFF) as u16;
+        if wc == 0 || idx + wc > spirv.len() {
+            break;
+        }
+        if op == OP_DECORATE && wc >= 4 && spirv[idx + 2] == DEC_BINDING {
+            spirv[idx + 3] = spirv[idx + 3].saturating_add(delta);
+        }
+        idx += wc;
+    }
 }
 
 /// Builds a genuine AMD RDNA2 machine-word compute ALU kernel:
@@ -7386,5 +7407,76 @@ mod tests {
                 && ops.get(1) == Some(&DEC_BUILTIN)
                 && ops.get(2) == Some(&BUILTIN_SUBGROUP_SIZE)
         }));
+
+        // Entry #50: shift_spirv_bindings shifts OpDecorate Binding values cleanly and preserves validation.
+        let orig_bindings: Vec<u32> = iter_spirv_instructions(&wave_spv.words)
+            .into_iter()
+            .filter_map(|(op, ops)| {
+                if op == OP_DECORATE && ops.get(1) == Some(&DEC_BINDING) {
+                    ops.get(2).copied()
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(!orig_bindings.is_empty());
+        let mut shifted_words = wave_spv.words.clone();
+        shift_spirv_bindings(&mut shifted_words, 100);
+        validate_spirv(&shifted_words).expect("shifted SPIR-V stays valid");
+        let shifted_bindings: Vec<u32> = iter_spirv_instructions(&shifted_words)
+            .into_iter()
+            .filter_map(|(op, ops)| {
+                if op == OP_DECORATE && ops.get(1) == Some(&DEC_BINDING) {
+                    ops.get(2).copied()
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(
+            shifted_bindings,
+            orig_bindings.iter().map(|b| b + 100).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn validate_spirv_accepts_selection_merge_followed_by_op_switch() {
+        let mut sw = SpirvWriter::new();
+        sw.emit(OP_CAPABILITY, &[CAP_SHADER]);
+        sw.emit(OP_MEMORY_MODEL, &[0, 1]);
+        let fn_id = sw.alloc_id();
+        sw.emit(OP_ENTRY_POINT, &{
+            let mut ops = vec![EXEC_MODEL_GL_COMPUTE, fn_id];
+            ops.extend(encode_spirv_string("main"));
+            ops
+        });
+        sw.emit(OP_EXECUTION_MODE, &[fn_id, EXEC_MODE_LOCAL_SIZE, 1, 1, 1]);
+        let void_t = sw.alloc_id();
+        let u32_t = sw.alloc_id();
+        let fn_t = sw.alloc_id();
+        let sel_c = sw.alloc_id();
+        let entry_lbl = sw.alloc_id();
+        let def_lbl = sw.alloc_id();
+        let case_lbl = sw.alloc_id();
+        let merge_lbl = sw.alloc_id();
+        sw.emit(OP_TYPE_VOID, &[void_t]);
+        sw.emit(OP_TYPE_INT, &[u32_t, 32, 0]);
+        sw.emit(OP_TYPE_FUNCTION, &[fn_t, void_t]);
+        sw.emit(OP_CONSTANT, &[u32_t, sel_c, 0]);
+        sw.emit(OP_FUNCTION, &[void_t, fn_id, 0, fn_t]);
+        sw.emit(OP_LABEL, &[entry_lbl]);
+        sw.emit(OP_SELECTION_MERGE, &[merge_lbl, 0]);
+        sw.emit(OP_SWITCH, &[sel_c, def_lbl, 0, case_lbl]);
+        sw.emit(OP_LABEL, &[case_lbl]);
+        sw.emit(OP_BRANCH, &[merge_lbl]);
+        sw.emit(OP_LABEL, &[def_lbl]);
+        sw.emit(OP_BRANCH, &[merge_lbl]);
+        sw.emit(OP_LABEL, &[merge_lbl]);
+        sw.emit(OP_RETURN, &[]);
+        sw.emit(OP_FUNCTION_END, &[]);
+        let sw_words = sw.finish_with_header();
+        let sw_rep =
+            validate_spirv(&sw_words).expect("OP_SWITCH after OpSelectionMerge must validate");
+        assert!(sw_rep.selection_merge_count >= 1);
     }
 }

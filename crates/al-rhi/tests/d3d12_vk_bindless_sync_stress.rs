@@ -23,6 +23,8 @@ fn binding_kind_code(kind: al_shader::DxbcBindingKind) -> u32 {
         al_shader::DxbcBindingKind::BindlessTextureArray => 5,
         al_shader::DxbcBindingKind::BindlessStorageBufferArray => 6,
         al_shader::DxbcBindingKind::BindlessSamplerArray => 7,
+        al_shader::DxbcBindingKind::TextureSrvArray => 8,
+        al_shader::DxbcBindingKind::UavCounter => 9,
     }
 }
 

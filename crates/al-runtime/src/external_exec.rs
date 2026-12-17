@@ -1558,7 +1558,10 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
         ),
         "dxgi.dll" => matches!(
             sym_name,
-            "CreateDXGIFactory" | "CreateDXGIFactory1" | "CreateDXGIFactory2"
+            "CreateDXGIFactory"
+                | "CreateDXGIFactory1"
+                | "CreateDXGIFactory2"
+                | "DXGIDeclareAdapterRemovalSupport"
         ),
         "d3d12.dll" | "d3d12_x.dll" | "d3d12_xs.dll" => matches!(
             sym_name,
@@ -3594,6 +3597,17 @@ mod win64_exec {
         hle_create_dxgi_factory(_riid, pp_factory)
     }
 
+    unsafe extern "win64" fn hle_dxgi_declare_adapter_removal_support() -> i32 {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            env.d3d12_com.recorder().record_hle_call(
+                "dxgi.dll",
+                "DXGIDeclareAdapterRemovalSupport",
+                HleCallDisposition::Handled,
+            );
+        }
+        0
+    }
+
     unsafe extern "win64" fn hle_d3d12_create_device(
         _p_adapter: *mut c_void,
         _minimum_feature_level: u32,
@@ -4783,6 +4797,9 @@ mod win64_exec {
             ("dxgi.dll", "CreateDXGIFactory2") if !host_dx_passthrough => {
                 hle_create_dxgi_factory2 as *const () as usize
             }
+            ("dxgi.dll", "DXGIDeclareAdapterRemovalSupport") if !host_dx_passthrough => {
+                hle_dxgi_declare_adapter_removal_support as *const () as usize
+            }
             ("d3d12.dll" | "d3d12_x.dll" | "d3d12_xs.dll", "D3D12CreateDevice")
                 if !host_dx_passthrough =>
             {
@@ -4936,6 +4953,7 @@ mod win64_exec {
         ("dxgi.dll", "CreateDXGIFactory"),
         ("dxgi.dll", "CreateDXGIFactory1"),
         ("dxgi.dll", "CreateDXGIFactory2"),
+        ("dxgi.dll", "DXGIDeclareAdapterRemovalSupport"),
         ("d3d12.dll", "D3D12CreateDevice"),
         ("d3d12.dll", "D3D12XboxCreateDevice"),
         ("d3d12.dll", "D3D12SerializeRootSignature"),

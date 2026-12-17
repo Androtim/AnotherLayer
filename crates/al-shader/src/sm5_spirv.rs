@@ -195,6 +195,11 @@ pub const fn spirv_binding_for_uav(slot: u32) -> u32 {
     64 + slot
 }
 
+/// Converts a DXBC `u#` UAV hidden atomic counter into its fixed Set 0 SPIR-V binding index.
+pub const fn spirv_binding_for_uav_counter(slot: u32) -> u32 {
+    84 + slot
+}
+
 /// Set 0 SPIR-V binding index for SM 6.6 `ResourceDescriptorHeap[]` sampled 2D images.
 pub const SPIRV_BINDING_BINDLESS_TEX_ARRAY: u32 = 80;
 /// Set 0 SPIR-V binding index for SM 6.6 `ResourceDescriptorHeap[]` byte-address / structured buffers.

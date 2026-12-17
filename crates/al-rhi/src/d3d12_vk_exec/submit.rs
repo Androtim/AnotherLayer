@@ -633,19 +633,43 @@ impl D3d12VkExecutor {
                         let mh = (ih >> mip).max(1);
                         let cw = (*width).max(1).min(mw.saturating_sub(*dst_x));
                         let ch = (*height).max(1).min(mh.saturating_sub(*dst_y));
-                        let bpp = super::ffi::dxgi_format_byte_size(dxgi).max(4);
-                        let row_len_texels = if *row_pitch >= cw * bpp && (*row_pitch % bpp) == 0 {
-                            *row_pitch / bpp
+                        let (row_len_texels, buf_img_h, min_copy_bytes) = if let Some(block_bytes) =
+                            super::ffi::bc_block_bytes(dxgi)
+                        {
+                            let blocks_x = cw.div_ceil(4);
+                            let blocks_y = ch.div_ceil(4);
+                            let row_blocks = if *row_pitch >= blocks_x * block_bytes
+                                && (*row_pitch % block_bytes) == 0
+                            {
+                                *row_pitch / block_bytes
+                            } else {
+                                blocks_x
+                            };
+                            let row_stride_bytes = u64::from(row_blocks) * u64::from(block_bytes);
+                            let min_b = if blocks_y == 0 {
+                                0
+                            } else {
+                                u64::from(blocks_y - 1)
+                                    .saturating_mul(row_stride_bytes)
+                                    .saturating_add(u64::from(blocks_x) * u64::from(block_bytes))
+                            };
+                            (row_blocks * 4, blocks_y * 4, min_b)
                         } else {
-                            cw
-                        };
-                        let row_stride_bytes = u64::from(row_len_texels) * u64::from(bpp);
-                        let min_copy_bytes = if ch == 0 {
-                            0
-                        } else {
-                            u64::from(ch - 1)
-                                .saturating_mul(row_stride_bytes)
-                                .saturating_add(u64::from(cw) * u64::from(bpp))
+                            let bpp = super::ffi::dxgi_format_byte_size(dxgi).max(4);
+                            let row_len = if *row_pitch >= cw * bpp && (*row_pitch % bpp) == 0 {
+                                *row_pitch / bpp
+                            } else {
+                                cw
+                            };
+                            let row_stride_bytes = u64::from(row_len) * u64::from(bpp);
+                            let min_b = if ch == 0 {
+                                0
+                            } else {
+                                u64::from(ch - 1)
+                                    .saturating_mul(row_stride_bytes)
+                                    .saturating_add(u64::from(cw) * u64::from(bpp))
+                            };
+                            (row_len, ch, min_b)
                         };
                         if cw > 0
                             && ch > 0
@@ -655,7 +679,7 @@ impl D3d12VkExecutor {
                             let bic = crate::vulkan::VkBufferImageCopy {
                                 buffer_offset: *src_offset,
                                 buffer_row_length: row_len_texels,
-                                buffer_image_height: ch,
+                                buffer_image_height: buf_img_h,
                                 image_subresource: VkImageSubresourceLayers {
                                     aspect_mask: if is_d {
                                         VK_IMAGE_ASPECT_DEPTH_BIT
@@ -733,17 +757,32 @@ impl D3d12VkExecutor {
                         let mh = (ih >> mip).max(1);
                         let cw = (*width).max(1).min(mw);
                         let ch = (*height).max(1).min(mh);
-                        let bpp = super::ffi::dxgi_format_byte_size(dxgi).max(4);
-                        let row_len_texels = if *row_pitch >= cw * bpp && (*row_pitch % bpp) == 0 {
-                            *row_pitch / bpp
-                        } else {
-                            cw
-                        };
+                        let (row_len_texels, buf_img_h) =
+                            if let Some(block_bytes) = super::ffi::bc_block_bytes(dxgi) {
+                                let blocks_x = cw.div_ceil(4);
+                                let blocks_y = ch.div_ceil(4);
+                                let row_blocks = if *row_pitch >= blocks_x * block_bytes
+                                    && (*row_pitch % block_bytes) == 0
+                                {
+                                    *row_pitch / block_bytes
+                                } else {
+                                    blocks_x
+                                };
+                                (row_blocks * 4, blocks_y * 4)
+                            } else {
+                                let bpp = super::ffi::dxgi_format_byte_size(dxgi).max(4);
+                                let row_len = if *row_pitch >= cw * bpp && (*row_pitch % bpp) == 0 {
+                                    *row_pitch / bpp
+                                } else {
+                                    cw
+                                };
+                                (row_len, ch)
+                            };
                         if *dst_offset < d_sz {
                             let bic = crate::vulkan::VkBufferImageCopy {
                                 buffer_offset: *dst_offset,
                                 buffer_row_length: row_len_texels,
-                                buffer_image_height: ch,
+                                buffer_image_height: buf_img_h,
                                 image_subresource: VkImageSubresourceLayers {
                                     aspect_mask: if is_d {
                                         VK_IMAGE_ASPECT_DEPTH_BIT

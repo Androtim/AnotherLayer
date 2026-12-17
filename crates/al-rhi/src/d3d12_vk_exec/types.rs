@@ -126,6 +126,10 @@ pub fn compile_shader_container_to_spirv(
     Ok((kind, compiled, cached))
 }
 
+/// Offset applied to pixel-shader SPIR-V Set 0 bindings so VS/CS (`0..99`) and PS (`100..199`)
+/// bindings never collide at identical HLSL register indices.
+pub const PS_SPIRV_BINDING_OFFSET: u32 = 100;
+
 pub(super) fn binding_kind_to_exec_code(kind: al_shader::DxbcBindingKind) -> u32 {
     match kind {
         al_shader::DxbcBindingKind::ConstantBuffer => 0,
@@ -136,13 +140,15 @@ pub(super) fn binding_kind_to_exec_code(kind: al_shader::DxbcBindingKind) -> u32
         al_shader::DxbcBindingKind::BindlessTextureArray => 5,
         al_shader::DxbcBindingKind::BindlessStorageBufferArray => 6,
         al_shader::DxbcBindingKind::BindlessSamplerArray => 7,
+        al_shader::DxbcBindingKind::TextureSrvArray => 8,
+        al_shader::DxbcBindingKind::UavCounter => 9,
     }
 }
 
 /// Set 0 SPIR-V binding declaration extracted from compiled DXBC/DXIL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct D3d12ExecShaderBindingSpec {
-    pub kind: u32, // 0=CBV, 1=TexSRV, 2=StructSRV, 3=Sampler, 4=StructUAV, 5=BindlessTexArr, 6=BindlessBufArr, 7=BindlessSamplerArr
+    pub kind: u32, // 0=CBV, 1=TexSRV, 2=StructSRV, 3=Sampler, 4=StructUAV, 5=BindlessTexArr, 6=BindlessBufArr, 7=BindlessSamplerArr, 8=TexSRVArray, 9=UavCounter
     pub register: u32,
     pub spirv_binding: u32,
 }
@@ -268,9 +274,11 @@ impl D3d12ExecGraphicsPsoSpec {
             bindings.extend(ps.bindings.iter().map(|b| D3d12ExecShaderBindingSpec {
                 kind: binding_kind_to_exec_code(b.kind),
                 register: b.register,
-                spirv_binding: b.spirv_binding,
+                spirv_binding: b.spirv_binding.saturating_add(PS_SPIRV_BINDING_OFFSET),
             }));
-            (Some(ps.spirv.words), Some(pk))
+            let mut ps_words = ps.spirv.words;
+            al_shader::shift_spirv_bindings(&mut ps_words, PS_SPIRV_BINDING_OFFSET);
+            (Some(ps_words), Some(pk))
         } else {
             (None, None)
         };

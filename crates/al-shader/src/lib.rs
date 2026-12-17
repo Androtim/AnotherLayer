@@ -44,8 +44,8 @@ pub use hlsl::{compile_hlsl_to_dxbc, HlslCompileError, HlslCompileOptions, HlslD
 pub use sm5_spirv::{
     extract_dxbc_spirv_bindings, extract_dxbc_workgroup_size, spirv_binding_for_cbv,
     spirv_binding_for_sampler, spirv_binding_for_srv, spirv_binding_for_uav,
-    SPIRV_BINDING_BINDLESS_BUF_ARRAY, SPIRV_BINDING_BINDLESS_SAMPLER_ARRAY,
-    SPIRV_BINDING_BINDLESS_TEX_ARRAY,
+    spirv_binding_for_uav_counter, SPIRV_BINDING_BINDLESS_BUF_ARRAY,
+    SPIRV_BINDING_BINDLESS_SAMPLER_ARRAY, SPIRV_BINDING_BINDLESS_TEX_ARRAY,
 };
 
 pub use ir::{
@@ -92,10 +92,11 @@ pub use spirv::{
     reference_f32_to_f16_rtz, reference_m6_visibility_med3, reference_m6_wave_ballot,
     reference_m7_bitfield_frexp_ldexp, reference_m7_depth_gather, reference_pkrtz_f16x2,
     reference_rayquery_triangle_rgba8, reference_ubo_compute_f32, reference_valu_f32,
-    validate_spirv, CompiledRdna2Shader, M6WaveBallotReference, M7BitfieldFrexpLdexpReference,
-    M7DepthGatherReference, SpirvCompileResult, SpirvValidationReport, EXEC_MODEL_FRAGMENT,
-    EXEC_MODEL_GL_COMPUTE, EXEC_MODEL_VERTEX, M4_4K_RT_TRIANGLE_VERTICES, M4_LOOP_ITERATIONS,
-    M4_TRIANGLE_VERTICES, M6_WAVE_BALLOT_THRESHOLD, SPIRV_MAGIC, SPIRV_VERSION_1_5,
+    shift_spirv_bindings, validate_spirv, CompiledRdna2Shader, M6WaveBallotReference,
+    M7BitfieldFrexpLdexpReference, M7DepthGatherReference, SpirvCompileResult,
+    SpirvValidationReport, EXEC_MODEL_FRAGMENT, EXEC_MODEL_GL_COMPUTE, EXEC_MODEL_VERTEX,
+    M4_4K_RT_TRIANGLE_VERTICES, M4_LOOP_ITERATIONS, M4_TRIANGLE_VERTICES, M6_WAVE_BALLOT_THRESHOLD,
+    SPIRV_MAGIC, SPIRV_VERSION_1_5,
 };
 
 #[cfg(test)]

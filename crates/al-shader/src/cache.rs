@@ -30,7 +30,8 @@ pub const ALSC_CODEC_RAW: u32 = 0;
 /// Payload codec tag: pure-`std` LZ77 byte-token compression (`ALZ1`).
 pub const ALSC_CODEC_LZ: u32 = 1;
 /// Default compiler version tag included in the cache key hash.
-pub const DEFAULT_COMPILER_VERSION: &str = concat!("al-shader-", env!("CARGO_PKG_VERSION"));
+pub const DEFAULT_COMPILER_VERSION: &str =
+    concat!("al-shader-", env!("CARGO_PKG_VERSION"), "-m8.51");
 
 const HEADER_BYTES: usize = 4 + 4 + 32 + 4 + 8 + 4 + 4 + 4 + 4 + 4; // 72 bytes
 const TRAILER_BYTES: usize = 32; // trailing SHA-256 over [0..len-32]

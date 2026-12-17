@@ -434,6 +434,10 @@ pub enum DxbcBindingKind {
     BindlessStorageBufferArray,
     /// SM 6.6 dynamic `SamplerDescriptorHeap[]` unbounded sampler array (`OpTypeRuntimeArray`).
     BindlessSamplerArray,
+    /// Dynamic descriptor-table `Texture2D[]` array at `t#` (`OpTypeRuntimeArray`).
+    TextureSrvArray,
+    /// Hidden 32-bit atomic counter buffer associated with an `AppendStructuredBuffer`/`ConsumeStructuredBuffer` UAV (`u#`).
+    UavCounter,
 }
 
 /// Single Set 0 SPIR-V binding entry extracted from a DXBC shader.
