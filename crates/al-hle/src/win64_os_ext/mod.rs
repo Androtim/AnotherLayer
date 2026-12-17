@@ -28,6 +28,7 @@ pub mod api_set_ext;
 pub mod bcrypt;
 pub mod bgfx_wgpu_100;
 pub mod crt_gdi_ext;
+pub mod crypt32_ext;
 pub mod d3dcompiler_ext;
 pub mod engine_ui_sys;
 pub mod godot_batch2;
@@ -130,6 +131,7 @@ pub struct Win64OsExtContext {
     pub wininet_ext: wininet_ext::WinInetState,
     pub secur32_ext: secur32_ext::Secur32State,
     pub userenv_net_ext: userenv_net_ext::UserEnvNetState,
+    pub crypt32_ext: crypt32_ext::Crypt32ExtState,
     pub xinput_ext: xinput_ext::XInputExtState,
     recorder: RwLock<Option<Arc<FlightRecorder>>>,
 }
@@ -171,6 +173,7 @@ impl Win64OsExtContext {
             wininet_ext: wininet_ext::WinInetState::new(),
             secur32_ext: secur32_ext::Secur32State::new(),
             userenv_net_ext: userenv_net_ext::UserEnvNetState::new(),
+            crypt32_ext: crypt32_ext::Crypt32ExtState::new(),
             xinput_ext: xinput_ext::XInputExtState::new(),
             recorder: RwLock::new(None),
         }
@@ -186,6 +189,7 @@ impl Win64OsExtContext {
         self.wininet_ext.attach_recorder(Arc::clone(&recorder));
         self.secur32_ext.attach_recorder(Arc::clone(&recorder));
         self.userenv_net_ext.attach_recorder(Arc::clone(&recorder));
+        self.crypt32_ext.attach_recorder(Arc::clone(&recorder));
         self.xinput_ext.attach_recorder(Arc::clone(&recorder));
         self.engine_ui.attach_recorder(Arc::clone(&recorder));
         self.godot_batch2.attach_recorder(Arc::clone(&recorder));
@@ -270,6 +274,7 @@ impl Win64OsExtContext {
         self.wininet_ext.attach_last_error_setter(setter);
         self.secur32_ext.attach_last_error_setter(setter);
         self.userenv_net_ext.attach_last_error_setter(setter);
+        self.crypt32_ext.attach_last_error_setter(setter);
     }
 
     /// Detaches runtime-scoped hooks when guest execution exits.
@@ -282,6 +287,7 @@ impl Win64OsExtContext {
         self.wininet_ext.detach_runtime_hooks();
         self.secur32_ext.detach_runtime_hooks();
         self.userenv_net_ext.detach_runtime_hooks();
+        self.crypt32_ext.detach_runtime_hooks();
         self.xinput_ext.detach_runtime_hooks();
         self.engine_ui.detach_runtime_hooks();
         self.godot_batch2.detach_runtime_hooks();
@@ -527,6 +533,20 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             | "ImmNotifyIME",
         ) => Some(ImportResolution::HleStubbed),
         ("crypt32.dll", "CryptBinaryToStringA") => Some(ImportResolution::HleImplemented),
+        (
+            "crypt32.dll",
+            "CryptStringToBinaryA"
+            | "CryptStringToBinaryW"
+            | "CryptBinaryToStringW"
+            | "CertGetCertificateChain"
+            | "CertFreeCertificateChain"
+            | "CertVerifyCertificateChainPolicy"
+            | "CertGetNameStringA"
+            | "CertGetNameStringW"
+            | "CertFindCertificateInStore"
+            | "CertDuplicateCertificateContext"
+            | "CertCreateCertificateContext",
+        ) => Some(ImportResolution::HleImplemented),
         (
             "crypt32.dll",
             "CertOpenSystemStoreA"
@@ -1095,8 +1115,10 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
         "setupapi.dll" | "vcruntime140.dll" | "vcruntime140_1.dll" => {
             bgfx_wgpu_100::lookup_export(&canonical, sym_name)
         }
-        "winmm.dll" | "dbghelp.dll" | "imm32.dll" | "crypt32.dll" | "hid.dll" | "avrt.dll"
-        | "iphlpapi.dll" | "uxtheme.dll" => godot_batch2::lookup_export(&canonical, sym_name),
+        "winmm.dll" | "dbghelp.dll" | "imm32.dll" | "hid.dll" | "avrt.dll" | "iphlpapi.dll"
+        | "uxtheme.dll" => godot_batch2::lookup_export(&canonical, sym_name),
+        "crypt32.dll" => godot_batch2::lookup_export(&canonical, sym_name)
+            .or_else(|| crypt32_ext::lookup_export(sym_name)),
         "opengl32.dll" => api_set_ext::lookup_export(&canonical, sym_name),
         "d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll" | "d3dcompiler.dll" => {
             d3dcompiler_ext::lookup_export(sym_name)

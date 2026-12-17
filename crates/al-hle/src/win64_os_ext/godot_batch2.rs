@@ -91,17 +91,8 @@ const IMM_ERROR_GENERAL: i32 = -2;
 pub const CRYPT_E_NOT_FOUND: u32 = 0x8009_2004;
 const CERT_STORE_HANDLE_BASE: usize = 0x4352_0001;
 
-const CRYPT_STRING_BASE64HEADER: u32 = 0x0000_0000;
-const CRYPT_STRING_BASE64: u32 = 0x0000_0001;
-const CRYPT_STRING_BINARY: u32 = 0x0000_0002;
-const CRYPT_STRING_BASE64REQUESTHEADER: u32 = 0x0000_0003;
-const CRYPT_STRING_HEX: u32 = 0x0000_0004;
-const CRYPT_STRING_HEXASCII: u32 = 0x0000_0005;
-const CRYPT_STRING_BASE64X509CRLHEADER: u32 = 0x0000_0009;
-const CRYPT_STRING_HEXADDR: u32 = 0x0000_000A;
-const CRYPT_STRING_HEXASCIIADDR: u32 = 0x0000_000B;
-const CRYPT_STRING_NOCRLF: u32 = 0x4000_0000;
-const CRYPT_STRING_NOCR: u32 = 0x8000_0000;
+#[cfg(test)]
+use super::crypt32_ext::{CRYPT_STRING_BASE64, CRYPT_STRING_NOCRLF};
 
 // ---- HID constants ----
 
@@ -296,6 +287,13 @@ impl GodotBatch2State {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .len()
+    }
+
+    pub(super) fn has_cert_store(&self, handle: usize) -> bool {
+        self.cert_stores
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&handle)
     }
 
     /// Returns the count of active AVRT multimedia thread handles.
@@ -1423,112 +1421,6 @@ win64_abi_fn!(hle_crypt_protect_data(
     0
 });
 
-fn encode_base64_bytes(bytes: &[u8]) -> String {
-    const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = *chunk.get(1).unwrap_or(&0);
-        let b2 = *chunk.get(2).unwrap_or(&0);
-        let v = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
-        out.push(TBL[((v >> 18) & 0x3F) as usize] as char);
-        out.push(TBL[((v >> 12) & 0x3F) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TBL[((v >> 6) & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TBL[(v & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-fn format_crypt_binary(bytes: &[u8], dw_flags: u32) -> Option<Vec<u8>> {
-    let eol = if (dw_flags & CRYPT_STRING_NOCRLF) != 0 {
-        ""
-    } else if (dw_flags & CRYPT_STRING_NOCR) != 0 {
-        "\n"
-    } else {
-        "\r\n"
-    };
-    let mode = dw_flags & 0x0FFF_FFFF;
-    let mut out = String::new();
-    match mode {
-        CRYPT_STRING_BASE64HEADER
-        | CRYPT_STRING_BASE64
-        | CRYPT_STRING_BASE64REQUESTHEADER
-        | CRYPT_STRING_BASE64X509CRLHEADER => {
-            let b64 = encode_base64_bytes(bytes);
-            if mode == CRYPT_STRING_BASE64HEADER {
-                out.push_str("-----BEGIN CERTIFICATE-----");
-                out.push_str(if eol.is_empty() { "\r\n" } else { eol });
-            } else if mode == CRYPT_STRING_BASE64REQUESTHEADER {
-                out.push_str("-----BEGIN NEW CERTIFICATE REQUEST-----");
-                out.push_str(if eol.is_empty() { "\r\n" } else { eol });
-            } else if mode == CRYPT_STRING_BASE64X509CRLHEADER {
-                out.push_str("-----BEGIN X509 CRL-----");
-                out.push_str(if eol.is_empty() { "\r\n" } else { eol });
-            }
-            if eol.is_empty() {
-                out.push_str(&b64);
-            } else {
-                for line in b64.as_bytes().chunks(64) {
-                    out.push_str(std::str::from_utf8(line).unwrap_or_default());
-                    out.push_str(eol);
-                }
-            }
-            if mode == CRYPT_STRING_BASE64HEADER {
-                out.push_str("-----END CERTIFICATE-----");
-                out.push_str(eol);
-            } else if mode == CRYPT_STRING_BASE64REQUESTHEADER {
-                out.push_str("-----END NEW CERTIFICATE REQUEST-----");
-                out.push_str(eol);
-            } else if mode == CRYPT_STRING_BASE64X509CRLHEADER {
-                out.push_str("-----END X509 CRL-----");
-                out.push_str(eol);
-            }
-        }
-        CRYPT_STRING_BINARY => {
-            out.push_str(&String::from_utf8_lossy(bytes));
-        }
-        CRYPT_STRING_HEX
-        | CRYPT_STRING_HEXASCII
-        | CRYPT_STRING_HEXADDR
-        | CRYPT_STRING_HEXASCIIADDR => {
-            use std::fmt::Write;
-            for (idx, chunk) in bytes.chunks(16).enumerate() {
-                if matches!(mode, CRYPT_STRING_HEXADDR | CRYPT_STRING_HEXASCIIADDR) {
-                    let _ = write!(out, "{:04x}  ", idx * 16);
-                }
-                for (i, b) in chunk.iter().enumerate() {
-                    if i > 0 {
-                        out.push(' ');
-                    }
-                    let _ = write!(out, "{b:02x}");
-                }
-                if matches!(mode, CRYPT_STRING_HEXASCII | CRYPT_STRING_HEXASCIIADDR) {
-                    out.push_str("  ");
-                    for &b in chunk {
-                        let ch = if b.is_ascii_graphic() || b == b' ' {
-                            b as char
-                        } else {
-                            '.'
-                        };
-                        out.push(ch);
-                    }
-                }
-                out.push_str(eol);
-            }
-        }
-        _ => return None,
-    }
-    Some(out.into_bytes())
-}
-
 win64_abi_fn!(hle_crypt_binary_to_string_a(
     pb_binary: *const u8,
     cb_binary: u32,
@@ -1552,7 +1444,7 @@ win64_abi_fn!(hle_crypt_binary_to_string_a(
         // SAFETY: `pb_binary` validated non-null and `cb_binary > 0`.
         unsafe { std::slice::from_raw_parts(pb_binary, cb_binary as usize) }
     };
-    let Some(formatted) = format_crypt_binary(slice, dw_flags) else {
+    let Some(formatted) = super::crypt32_ext::format_crypt_binary(slice, dw_flags) else {
         st.set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     };
