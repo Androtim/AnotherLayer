@@ -442,7 +442,12 @@ impl CrashDiagnosticBundle {
             "    \"vram_headroom_bytes\": {},",
             self.vram_headroom_bytes
         );
-        let _ = writeln!(out, "    \"pressure_0_1\": {:.4},", self.pressure_0_1);
+        let pressure = if self.pressure_0_1.is_finite() {
+            self.pressure_0_1
+        } else {
+            0.0
+        };
+        let _ = writeln!(out, "    \"pressure_0_1\": {pressure:.4},");
         out.push_str("    \"classes\": {\n");
         for (idx, entry) in self.memory_peaks.iter().enumerate() {
             let comma = if idx + 1 == self.memory_peaks.len() {

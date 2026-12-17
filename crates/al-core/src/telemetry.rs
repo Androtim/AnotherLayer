@@ -729,28 +729,52 @@ impl TelemetrySnapshot {
         let _ = writeln!(
             out,
             "    \"pressure_0_1\": {:.4},",
-            self.memory.pressure_0_1
+            finite_or_zero(self.memory.pressure_0_1)
         );
         let _ = writeln!(
             out,
             "    \"reported_budget_clamp_ratio\": {:.4}",
-            self.memory.reported_budget_clamp_ratio
+            finite_or_zero(self.memory.reported_budget_clamp_ratio)
         );
         out.push_str("  },\n");
 
         // RHI & Frame Pacing
         out.push_str("  \"rhi\": {\n");
         let _ = writeln!(out, "    \"frame_count\": {},", self.rhi.frame_count);
-        let _ = writeln!(out, "    \"mean_ms\": {:.4},", self.rhi.mean_ms);
-        let _ = writeln!(out, "    \"p50_ms\": {:.4},", self.rhi.p50_ms);
-        let _ = writeln!(out, "    \"p95_ms\": {:.4},", self.rhi.p95_ms);
-        let _ = writeln!(out, "    \"p99_ms\": {:.4},", self.rhi.p99_ms);
-        let _ = writeln!(out, "    \"fps_mean\": {:.4},", self.rhi.fps_mean);
-        let _ = writeln!(out, "    \"fps_1pct_low\": {:.4},", self.rhi.fps_1pct_low);
+        let _ = writeln!(
+            out,
+            "    \"mean_ms\": {:.4},",
+            finite_or_zero(self.rhi.mean_ms)
+        );
+        let _ = writeln!(
+            out,
+            "    \"p50_ms\": {:.4},",
+            finite_or_zero(self.rhi.p50_ms)
+        );
+        let _ = writeln!(
+            out,
+            "    \"p95_ms\": {:.4},",
+            finite_or_zero(self.rhi.p95_ms)
+        );
+        let _ = writeln!(
+            out,
+            "    \"p99_ms\": {:.4},",
+            finite_or_zero(self.rhi.p99_ms)
+        );
+        let _ = writeln!(
+            out,
+            "    \"fps_mean\": {:.4},",
+            finite_or_zero(self.rhi.fps_mean)
+        );
+        let _ = writeln!(
+            out,
+            "    \"fps_1pct_low\": {:.4},",
+            finite_or_zero(self.rhi.fps_1pct_low)
+        );
         let _ = writeln!(
             out,
             "    \"fps_0_1pct_low\": {:.4},",
-            self.rhi.fps_0_1pct_low
+            finite_or_zero(self.rhi.fps_0_1pct_low)
         );
         let _ = writeln!(out, "    \"cpu_time_us\": {},", self.rhi.cpu_time_us);
         let _ = writeln!(out, "    \"gpu_time_us\": {},", self.rhi.gpu_time_us);
@@ -1489,8 +1513,8 @@ impl FlightRecorder {
         state.memory.vram_budget_bytes = budget_bytes;
         state.memory.vram_usage_bytes = usage_bytes;
         state.memory.vram_headroom_bytes = budget_bytes.saturating_sub(usage_bytes);
-        state.memory.pressure_0_1 = pressure_0_1.clamp(0.0, 1.0);
-        state.memory.reported_budget_clamp_ratio = clamp_ratio.clamp(0.0, 1.0);
+        state.memory.pressure_0_1 = clamp_finite_0_1(pressure_0_1, 0.0);
+        state.memory.reported_budget_clamp_ratio = clamp_finite_0_1(clamp_ratio, 1.0);
     }
 
     /// Records a 2-level 64 KiB GPU VA page-table map operation and span.
@@ -1759,9 +1783,9 @@ impl FlightRecorder {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for (sym, cnt) in guard.iter() {
                 let dst = hle.per_symbol_calls.entry(sym.clone()).or_default();
-                dst.handled += cnt.handled;
-                dst.stubbed += cnt.stubbed;
-                dst.unhandled += cnt.unhandled;
+                dst.handled = dst.handled.saturating_add(cnt.handled);
+                dst.stubbed = dst.stubbed.saturating_add(cnt.stubbed);
+                dst.unhandled = dst.unhandled.saturating_add(cnt.unhandled);
             }
         }
         TelemetrySnapshot {
@@ -1824,13 +1848,35 @@ impl FlightRecorder {
     }
 }
 
+#[inline]
+fn clamp_finite_0_1(val: f64, nan_fallback: f64) -> f64 {
+    if val.is_nan() {
+        nan_fallback
+    } else {
+        val.clamp(0.0, 1.0)
+    }
+}
+
+#[inline]
+fn finite_or_zero(val: f64) -> f64 {
+    if val.is_finite() {
+        val
+    } else {
+        0.0
+    }
+}
+
 fn recompute_rhi_pacing(samples: &[f64], out: &mut RhiTelemetry) {
     if samples.is_empty() {
         return;
     }
     let n = samples.len();
     let sum: f64 = samples.iter().sum();
-    let mean_ms = sum / (n as f64);
+    let mean_ms = if sum.is_finite() {
+        sum / (n as f64)
+    } else {
+        samples.iter().map(|&x| x / (n as f64)).sum()
+    };
     let mut sorted = samples.to_vec();
     sorted.sort_by(f64::total_cmp);
 
@@ -1868,9 +1914,9 @@ pub fn sanitize_label(input: &str) -> String {
 #[inline]
 fn record_symbol_disposition(entry: &mut ImportCallCounts, disposition: HleCallDisposition) {
     match disposition {
-        HleCallDisposition::Handled => entry.handled += 1,
-        HleCallDisposition::Stubbed => entry.stubbed += 1,
-        HleCallDisposition::Unhandled => entry.unhandled += 1,
+        HleCallDisposition::Handled => entry.handled = entry.handled.saturating_add(1),
+        HleCallDisposition::Stubbed => entry.stubbed = entry.stubbed.saturating_add(1),
+        HleCallDisposition::Unhandled => entry.unhandled = entry.unhandled.saturating_add(1),
     }
 }
 
@@ -1889,7 +1935,11 @@ fn sanitize_identifier_cow(input: &str) -> Cow<'_, str> {
     if trimmed.is_empty() {
         return Cow::Borrowed("unnamed");
     }
-    if trimmed.contains(":\\") || trimmed.starts_with('/') || trimmed.contains(":/") {
+    if trimmed.contains(":\\")
+        || trimmed.starts_with('/')
+        || trimmed.starts_with("\\\\")
+        || trimmed.contains(":/")
+    {
         return Cow::Owned(sanitize_label(trimmed));
     }
     Cow::Borrowed(trimmed)
@@ -1900,12 +1950,26 @@ fn sanitize_identifier(input: &str) -> String {
 }
 
 fn sanitize_message(input: &str) -> String {
-    // Redact Windows drive paths or POSIX home prefixes if accidentally passed in messages.
-    if input.contains(":\\") || input.contains("/Users/") || input.contains("/home/") {
+    // Redact Windows drive/UNC/NT paths or POSIX home prefixes if accidentally passed in messages.
+    if input.contains(":\\")
+        || input.contains(":/")
+        || input.contains("\\\\")
+        || input.contains("/Users/")
+        || input.contains("/home/")
+        || input.contains("\\Users\\")
+        || input.contains("\\home\\")
+    {
         return input
             .split_whitespace()
             .map(|tok| {
-                if tok.contains(":\\") || tok.starts_with("/Users/") || tok.starts_with("/home/") {
+                if tok.contains(":\\")
+                    || tok.contains(":/")
+                    || tok.contains("\\\\")
+                    || tok.contains("/Users/")
+                    || tok.contains("/home/")
+                    || tok.contains("\\Users\\")
+                    || tok.contains("\\home\\")
+                {
                     sanitize_label(tok)
                 } else {
                     tok.to_owned()

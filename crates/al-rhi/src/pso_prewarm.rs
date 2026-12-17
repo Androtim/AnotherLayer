@@ -247,9 +247,12 @@ impl PrewarmConfig {
     #[must_use]
     pub fn worker_pool_size(&self, hardware_threads: usize) -> usize {
         let hw = hardware_threads.max(1);
-        let reserved = ((hw as f64) * f64::from(self.headroom_fraction.clamp(0.05, 0.90)))
-            .ceil()
-            .max(1.0) as usize;
+        let headroom = if self.headroom_fraction.is_finite() {
+            self.headroom_fraction.clamp(0.05, 0.90)
+        } else {
+            0.25
+        };
+        let reserved = ((hw as f64) * f64::from(headroom)).ceil().max(1.0) as usize;
         let mut target = hw.saturating_sub(reserved).max(1);
         if let Some(cap) = self.max_workers_cap {
             target = target.min(cap.max(1));
@@ -262,7 +265,7 @@ impl PrewarmConfig {
     #[must_use]
     pub fn active_background_budget(&self, max_workers: usize, pressure_ema: f32) -> usize {
         let max_w = max_workers.max(1);
-        if max_w == 1 {
+        if max_w == 1 || pressure_ema.is_nan() {
             return 1;
         }
         let span = (self.throttle_full_ratio - self.throttle_start_ratio).max(1e-4);

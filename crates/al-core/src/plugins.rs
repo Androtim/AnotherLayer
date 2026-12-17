@@ -1027,8 +1027,10 @@ fn decode_fixed_utf8(bytes: &[u8], field: &'static str) -> Result<String, AlErro
 }
 
 fn has_parent_dir_traversal(path: &Path) -> bool {
-    path.components()
-        .any(|component| matches!(component, Component::ParentDir))
+    path.components().any(|component| {
+        matches!(component, Component::ParentDir)
+            || matches!(component, Component::Normal(seg) if seg == "..")
+    })
 }
 
 fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
