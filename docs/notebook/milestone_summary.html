@@ -548,7 +548,7 @@
 
       <div class="title-block">
         <h1>Build 1 &amp; Build 2 At a Glance</h1>
-        <p class="takeaway">From our first 10-stage Public Alpha release (Build 1) to 26 unmodified external MIT Microsoft DirectX 12 apps (incl. Procedural DXR), Mesh Shaders, Win64 OS/UI/Agility shims, ALPW pre-warming, and native Linux ALSA/Wayland execution (Build 2).</p>
+        <p class="takeaway">From our first 10-stage Public Alpha release (Build 1) to 26 unmodified MIT Microsoft DirectX 12 apps, 3 bgfx apps, Godot 4.8 (first live frame), Enhanced Barriers, SM5 tessellation, Win64 Godot HLE, and Linux ALSA/X11 execution (Build 2).</p>
       </div>
     </div>
 
@@ -600,31 +600,31 @@
           </div>
           <ul class="ms-list">
             <li>
-              <strong>4 Hardware DXR 1.0/1.1 &amp; 2 Mesh Shader Apps</strong>
-              Runs <code>RaytracingProceduralGeometry</code> (AABB BLAS + intersection), <code>LibrarySubobjects</code>, <code>HelloWorld</code>, <code>SimpleLighting</code> &amp; <code>MeshletRender</code>/<code>Cull</code>.
+              <strong>4 Hardware DXR 1.0/1.1, 2 Mesh Shader &amp; Tessellation</strong>
+              Runs <code>RaytracingProceduralGeometry</code>, <code>LibrarySubobjects</code>, <code>HelloWorld</code>, <code>SimpleLighting</code>, <code>MeshletRender</code>/<code>Cull</code>, and SM5 HS/DS tessellation.
             </li>
             <li>
-              <strong>20 Raster, Compute, Fullscreen &amp; Async Apps</strong>
-              Includes 18 verified across both Windows &amp; Linux plus <code>D3D12Fullscreen</code>, <code>D3D12AsyncCommands</code>, Trio (VRS/HDR/Wave) &amp; Quartet.
+              <strong>26 MS DX12 Apps + 3 bgfx + Godot 4.8 (1st Frame)</strong>
+              20 raster/compute/async/fullscreen MS DX12 apps, <code>bgfx</code> (<code>00-helloworld</code>, <code>01-cubes</code>, <code>04-mesh</code>), and <code>Godot 4.8</code> (minor R8 tint queued).
             </li>
             <li>
-              <strong>Sandboxed Win64 OS/UI/Agility Shims &amp; ALPW</strong>
-              Pure-Rust registry, CSPRNG, Top-20 UI/DPI/UIA, <code>D3D12GetInterface</code>, CRT/GDI shims, and adaptive <code>ALPW</code> shader pre-warming.
+              <strong>Enhanced Barriers, Win64 Godot HLE &amp; Opt-In Plugins</strong>
+              Enhanced Barriers to Vulkan Sync2, 81+ Godot Win64 HLE symbols across 10 DLLs, Agility/UI/DPI shims, <code>ALPW</code> pre-warming, and C-ABI plugins.
             </li>
             <li>
-              <strong>Real GPU Timers, ALSA Audio &amp; Linux AMD RADV</strong>
-              Hardware Vulkan timestamps, live Linux ALSA audio (#59), and <code>LayerBench v0.4.0</code> 102/102 on Windows &amp; Linux AMD RX 6600.
+              <strong>Real GPU Timers, ALSA/X11 &amp; Linux AMD RADV</strong>
+              Hardware Vulkan timestamps, live Linux ALSA audio (#59), X11/XCB mouse fallback, and <code>LayerBench v0.4.0</code> 102/102 on Windows &amp; Linux RX 6600.
             </li>
             <li>
-              <strong>Zero External Crates &amp; 47 Community PRs</strong>
+              <strong>Zero External Crates &amp; 49 Community PRs</strong>
               Strictly 8 workspace crates in <code>Cargo.lock</code> with 523+ Windows &amp; 545+ Linux tests and zero external dependencies.
             </li>
           </ul>
         </div>
         <div class="ms-kpi-row">
           <div class="kpi-box blue">
-            <div class="kpi-val">26 Apps</div>
-            <div class="kpi-lbl">MS DX12 (4 DXR + 2 Mesh)</div>
+            <div class="kpi-val">30 Apps</div>
+            <div class="kpi-lbl">26 MS + 3 bgfx + Godot</div>
           </div>
           <div class="kpi-box blue">
             <div class="kpi-val">102 / 102</div>
@@ -644,7 +644,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 2.3 (Entries #57-#62) · Updated Dec 17, 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 2.4 (Entries #63-#71) · Updated Dec 17, 2026</span>
       <span>Source-Available (AnotherLayer LICENSE v1.0) · LayerBench: MIT / Apache-2.0</span>
     </div>
   </section>
@@ -690,7 +690,7 @@
               <td><strong>NVIDIA RTX 4060 Ti 8 GB</strong></td>
               <td>Windows 11 (x64)</td>
               <td>Androtim</td>
-              <td><span class="tag-pass">PASS</span>26 MS DX12 apps (4 DXR, 2 Mesh), v0.4 102/102, 4K 351.6/297.0</td>
+              <td><span class="tag-pass">PASS</span>26 MS DX12 + 3 bgfx + Godot 4.8, v0.4 102/102, 4K 351.6/297.0</td>
             </tr>
             <tr>
               <td><strong>NVIDIA RTX 5090 FE 32 GB</strong></td>
@@ -817,7 +817,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 2.3 (Entries #57-#62) · Updated Dec 17, 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 2.4 (Entries #63-#71) · Updated Dec 17, 2026</span>
       <span>Targets: Windows &amp; Linux x86-64 · Vulkan 1.4</span>
     </div>
   </section>
@@ -869,7 +869,7 @@
             <span class="comm-name">@Duty188</span>
             <span class="comm-role">Parity &amp; Linux GPU</span>
           </div>
-          <p class="comm-desc">Delivered bit-exact D3D12-to-Vulkan parity, adaptive VRAM surge scaling, Linux gamepad calibration, and Nobara RTX 4070 validation checks.</p>
+          <p class="comm-desc">Delivered D3D12-to-Vulkan parity, SM5 GS instancing (#60) &amp; DXIL ResBind non-uniform indexing (#61), surge scaling, gamepad, and Nobara RTX 4070 checks.</p>
         </div>
       </div>
 
@@ -929,7 +929,7 @@
             <span class="comm-name">Traktool, brat48 &amp; Testers</span>
             <span class="comm-role">Research &amp; QA</span>
           </div>
-          <p class="comm-desc">Shared telemetry research, repository policy hygiene feedback, and independent RTX 5090 verification runs.</p>
+          <p class="comm-desc">Shared telemetry research, <code>xtask policy</code> hygiene feedback, and Community Tester RTX 5090 verification runs.</p>
         </div>
       </div>
     </div>
@@ -954,7 +954,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 2.3 (Entries #57-#62) · Updated Dec 17, 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 2.4 (Entries #63-#71) · Updated Dec 17, 2026</span>
       <span>anotherlayer.dev · github.com/Androtim/AnotherLayer</span>
     </div>
   </section>

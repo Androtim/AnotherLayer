@@ -4,8 +4,8 @@
     {
       "date": "2026-12-17",
       "file": "2026-12-17.json",
-      "title": "Day 3: Build 2 Landmarks - 26 Microsoft DirectX 12 Apps (incl. Procedural DXR), Sandboxed Win64 OS HLE, Adaptive PSO Pre-Warming & Real 3D Engine Shims (Entries #49-#62)",
-      "stage": "Build 2 Real Hardware 26 MS DX12 Apps, Procedural DXR, Sandboxed Win64 OS HLE & Real 3D Engine Bring-Up Shims (Entries #49-#62)",
+      "title": "Day 3: Build 2 Progress - 26 MS DirectX 12 Apps, 3 bgfx Apps, Godot 4.8 First Live Frame, Enhanced Barriers, Tessellation & Plugin Contract (Entries #49-#71)",
+      "stage": "Build 2 Real Hardware: 26 MS DX12 Apps + 3 bgfx Apps + Godot 4.8 First Live Frame, Enhanced Barriers, Tessellation & Win64 HLE (Entries #49-#71)",
       "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"]
     },
     {

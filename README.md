@@ -11,7 +11,7 @@
 | Crate | Purpose |
 | :--- | :--- |
 | [`xtask`](./xtask) | Repository policy enforcement (`policy`), progress/devlog schema validation (`devlog-check`), and repo tooling. |
-| [`crates/al-core`](./crates/al-core) | Shared build metadata, structured `AlError` types, platform capability summaries, and telemetry records. |
+| [`crates/al-core`](./crates/al-core) | Shared build metadata, structured `AlError` types, platform capability summaries, opt-in C-ABI plugin loader, and telemetry records. |
 | [`crates/al-loader`](./crates/al-loader) | PE32+ (PE64) header, section, exception directory, and import table parser. |
 | [`crates/al-rhi`](./crates/al-rhi) | Graphics backend traits (Vulkan 1.3/1.4, Hardware DXR 1.0/1.1, Mesh Shaders, D3D12), memory ownership classes, and adaptive VRAM controller. |
 | [`crates/al-shader`](./crates/al-shader) | HLSL (`d3dcompiler_47`), SM5 DXBC, SM6 DXIL (`lib_6_3` DXR, `as`/`ms_6_5` Mesh &amp; GS), and RDNA2 (`GFX10.3`) to SPIR-V 1.5 compiler with ALSC disk caching. |
@@ -31,7 +31,7 @@
 
 ## Conformance & Stress Workload (`LayerBench`)
 
-**[LayerBench](https://github.com/Androtim/LayerBench)** (dual-licensed **MIT / Apache-2.0**, binaries on **[LayerBench Releases](https://github.com/Androtim/LayerBench/releases)**) is a standalone 720p-4K test and 3D stress suite (`86` checks in `v0.3.0`, `102` checks in `v0.4.0` across Windows and Linux AMD RADV). Alongside LayerBench, we test **26 unmodified MIT Microsoft DirectX-Graphics-Samples apps** (13 raster/compute/async-compute/GS/fullscreen, 4 Hardware DXR 1.0/1.1 incl. Procedural Geometry and Library Subobjects, 2 DX12 Ultimate Mesh/Amplification Shaders, 3 VRS/HDR/Wave, and 4 Memory/Streaming/Depth-Bounds apps, with `D3D11On12`/`Direct2D`/`DirectWrite` UI overlays), plus Win64 OS, Agility SDK, UI/DPI, and `ALPW` PSO pre-warming shims across PE64 loading, D3D12/DXGI, SM5/SM6 shaders, ray tracing, audio, input, and VRAM surge recovery.
+**[LayerBench](https://github.com/Androtim/LayerBench)** (dual-licensed **MIT / Apache-2.0**, binaries on **[LayerBench Releases](https://github.com/Androtim/LayerBench/releases)**) is a standalone 720p-4K test and 3D stress suite (`86` checks in `v0.3.0`, `102` checks in `v0.4.0` across Windows and Linux AMD RADV). Alongside LayerBench, we test **26 unmodified MIT Microsoft DirectX-Graphics-Samples apps** (13 raster/compute/async-compute/GS/fullscreen, 4 Hardware DXR 1.0/1.1 incl. Procedural Geometry and Library Subobjects, 2 DX12 Ultimate Mesh/Amplification Shaders, 3 VRS/HDR/Wave, and 4 Memory/Streaming/Depth-Bounds apps, with `D3D11On12`/`Direct2D`/`DirectWrite` UI overlays), **3 `bgfx` apps** (`00-helloworld`, `01-cubes`, `04-mesh`), and **`Godot Engine 4.8-stable`** (first live frame on a 2D Control scene over `--rendering-driver d3d12 --rendering-method mobile`, with a minor R8 font atlas tint queued for #72), plus Win64 OS/Godot HLE, SM5 tessellation, Enhanced Barriers to Vulkan Synchronization2, Linux X11/XCB pointer fallback, Agility SDK, UI/DPI, and `ALPW` PSO pre-warming across PE64 loading, D3D12/DXGI, SM5/SM6 shaders, ray tracing, audio, input, and VRAM surge recovery.
 
 Run the automated conformance suite directly through AnotherLayer:
 
@@ -92,8 +92,8 @@ cargo deny check licenses
 
 ## Architecture, Documentation & Starter Issues
 
-- **[Architecture & Engineering Handbook (`docs/ENGINEERING_NOTEBOOK.pdf`)](./docs/ENGINEERING_NOTEBOOK.pdf)**: 12-page guide with architecture diagrams, Windows vs. Linux notes, and design trade-offs (`AL-ARCH-001`, Rev 2.3).
-- **[Milestone & Hardware Summary (`docs/MILESTONE_SUMMARY.pdf`)](./docs/MILESTONE_SUMMARY.pdf)**: 3-page summary across 10 Windows & Linux GPUs, 26 MS DX12 apps (incl. 4 DXR 1.0/1.1 w/ Procedural Geometry, 2 Mesh Shaders, VRS/HDR & Quartet), 523+ Win / 545+ Linux tests, 0 external crates, and 47 community PRs (`AL-SUM-002`, Rev 2.3).
+- **[Architecture & Engineering Handbook (`docs/ENGINEERING_NOTEBOOK.pdf`)](./docs/ENGINEERING_NOTEBOOK.pdf)**: 12-page guide with architecture diagrams, Windows vs. Linux notes, and design trade-offs (`AL-ARCH-001`, Rev 2.4).
+- **[Milestone & Hardware Summary (`docs/MILESTONE_SUMMARY.pdf`)](./docs/MILESTONE_SUMMARY.pdf)**: 3-page summary across 10 Windows & Linux GPUs, 26 MS DX12 apps + 3 `bgfx` apps + Godot 4.8 (first live frame), 523+ Win / 545+ Linux tests, 0 external crates, and 49 community PRs (`AL-SUM-002`, Rev 2.4).
 - **[Architecture Decision Records (`docs/decisions/`)](./docs/decisions/README.md)**: Notes on core design choices (zero dependencies, shared Vulkan 1.4 core, adaptive VRAM, native PE64 loader).
 - **[Chronological Progress Log (`progress/devlog/` & `https://anotherlayer.dev/progress/`)](./progress/devlog/README.md)**: Daily engineering updates and milestone tracker (also indexed in [`docs/ENGINEERING_NOTEBOOK.md`](./docs/ENGINEERING_NOTEBOOK.md)).
 - **[`docs/STARTER_ISSUES.md`](./docs/STARTER_ISSUES.md)**: Scoped starter issues for contributors (Linux AMD RX 7900 XTX, RDNA2 loops, D3D12 parity, endurance soak, XG BC5/BC7 tests, Wayland/X11 WSI).
