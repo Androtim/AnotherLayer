@@ -243,6 +243,7 @@ struct ProgramDecls {
     gs_input_primitive: u32,
     gs_output_topology: u32,
     gs_max_vertex_count: u32,
+    gs_instance_count: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -303,6 +304,7 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
     let mut gs_input_primitive = 1u32;
     let mut gs_output_topology = 5u32;
     let mut gs_max_vertex_count = 4u32;
+    let mut gs_instance_count = 1u32;
 
     for sig in &container.input_signature {
         let e = input_regs.entry(sig.register).or_default();
@@ -359,6 +361,11 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
             Sm5Opcode::DclMaxOutputVertexCount => {
                 if let Some(&n) = insn.scalar_args.first() {
                     gs_max_vertex_count = n.max(1);
+                }
+            }
+            Sm5Opcode::DclGsInstanceCount => {
+                if let Some(&n) = insn.scalar_args.first() {
+                    gs_instance_count = n.max(1);
                 }
             }
             Sm5Opcode::DclConstantBuffer => {
@@ -545,6 +552,7 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
         gs_input_primitive,
         gs_output_topology,
         gs_max_vertex_count,
+        gs_instance_count,
     })
 }
 
@@ -1209,11 +1217,23 @@ impl<'a> LowerCtx<'a> {
                     self.in_pos_var = Some(v);
                     iface_vars.push(v);
                 } else if is_gs {
+                    // Spec: Vulkan VUID-Position-Position-04321 requires GS Input BuiltIn Position
+                    // to be a member of a Block-decorated OpTypeStruct (`gl_PerVertex`), arrayed
+                    // by the input primitive vertex count.
+                    let t_per_vtx = self.b.alloc();
+                    SpvBuilder::push_inst(
+                        &mut self.b.types_globals,
+                        OP_TYPE_STRUCT,
+                        &[t_per_vtx, self.t_v4f32],
+                    );
+                    self.b.dec(t_per_vtx, DEC_BLOCK, &[]);
+                    self.b
+                        .member_dec(t_per_vtx, 0, DEC_BUILTIN, &[BUILTIN_POSITION]);
                     let arr_ty = self.b.alloc();
                     SpvBuilder::push_inst(
                         &mut self.b.types_globals,
                         OP_TYPE_ARRAY,
-                        &[arr_ty, self.t_v4f32, gs_len_id.unwrap()],
+                        &[arr_ty, t_per_vtx, gs_len_id.unwrap()],
                     );
                     let ptr_arr = self.ptr_type(SC_INPUT, arr_ty);
                     let v = self.b.alloc();
@@ -1222,7 +1242,6 @@ impl<'a> LowerCtx<'a> {
                         OP_VARIABLE,
                         &[ptr_arr, v, SC_INPUT],
                     );
-                    self.b.dec(v, DEC_BUILTIN, &[BUILTIN_POSITION]);
                     self.in_pos_var = Some(v);
                     iface_vars.push(v);
                 }
@@ -1341,7 +1360,11 @@ impl<'a> LowerCtx<'a> {
                 SpvBuilder::push_inst(
                     &mut self.b.exec_modes,
                     OP_EXECUTION_MODE,
-                    &[main_id, EXEC_MODE_INVOCATIONS, 1],
+                    &[
+                        main_id,
+                        EXEC_MODE_INVOCATIONS,
+                        self.decls.gs_instance_count.max(1),
+                    ],
                 );
                 SpvBuilder::push_inst(
                     &mut self.b.exec_modes,
@@ -1560,8 +1583,9 @@ impl<'a> LowerCtx<'a> {
             .is_some_and(|i| i.is_sys_pos)
         {
             if let Some(pos_var) = self.in_pos_var {
+                let c0 = self.const_u32(0);
                 let ptr_v4 = self.ptr_type(SC_INPUT, self.t_v4f32);
-                let elem = self.emit(OP_ACCESS_CHAIN, ptr_v4, &[pos_var, c_vtx]);
+                let elem = self.emit(OP_ACCESS_CHAIN, ptr_v4, &[pos_var, c_vtx, c0]);
                 let fv = self.load(self.t_v4f32, elem);
                 let uv = self.bitcast(self.t_v4u32, fv);
                 return Ok(self.extract_4(self.t_u32, uv));
@@ -1885,6 +1909,7 @@ impl<'a> LowerCtx<'a> {
                 | Sm5Opcode::DclGsInputPrimitive
                 | Sm5Opcode::DclOutputTopology
                 | Sm5Opcode::DclMaxOutputVertexCount
+                | Sm5Opcode::DclGsInstanceCount
                 | Sm5Opcode::DclStream => continue,
 
                 Sm5Opcode::Else => {
@@ -2145,7 +2170,7 @@ impl<'a> LowerCtx<'a> {
                 self.emit_void(OP_END_PRIMITIVE, &[]);
             }
 
-            Sm5Opcode::EmitThenCutStream => {
+            Sm5Opcode::EmitThenCut | Sm5Opcode::EmitThenCutStream => {
                 self.emit_epilogue_writes()?;
                 self.emit_void(OP_EMIT_VERTEX, &[]);
                 self.emit_void(OP_END_PRIMITIVE, &[]);
@@ -3745,5 +3770,90 @@ mod tests {
         }));
         assert!(insts.iter().any(|(op, _)| *op == OP_EMIT_VERTEX));
         assert!(insts.iter().any(|(op, _)| *op == OP_END_PRIMITIVE));
+    }
+
+    #[test]
+    fn sm5_gs_sv_position_uses_block_struct_and_supports_invocations_and_emit_then_cut() {
+        let isgn = encode_dxbc_signature_chunk(&[("SV_POSITION", 0, 1, 3, 0, 0xF)]);
+        let osgn = encode_dxbc_signature_chunk(&[("SV_POSITION", 0, 1, 3, 0, 0xF)]);
+        let shex = pack_shex(
+            0x0002_0050,
+            &[
+                // dcl_inputprimitive point (1)
+                0x0100_085D,
+                // dcl_outputtopology trianglestrip (5)
+                0x0100_285C,
+                // dcl_maxout 3
+                0x0200_005E,
+                3,
+                // dcl_gs_instance_count 2 (0x90)
+                0x0200_0090,
+                2,
+                // dcl_input_siv v[1][0].xyzw, position (1)
+                0x0500_0061,
+                0x0020_10F2,
+                1,
+                0,
+                1,
+                // dcl_output_siv o0.xyzw, position (1)
+                0x0400_0067,
+                0x0010_20F2,
+                0,
+                1,
+                // mov o0.xyzw, v[0][0].xyzw
+                0x0600_0036,
+                0x0010_20F2,
+                0,
+                0x0020_1E46,
+                0,
+                0,
+                // emitThenCut (0x14)
+                0x0100_0014,
+                // ret
+                0x0100_003E,
+            ],
+        );
+        let dxbc = build_dxbc_container(&[(b"ISGN", &isgn), (b"OSGN", &osgn), (b"SHEX", &shex)]);
+        let container = parse_dxbc_container(&dxbc).expect("parse instanced gs_5_0 DXBC");
+        let spv = lower_dxbc_to_spirv(&container, "gs_inst_test", WaveTarget::Wave32, None)
+            .expect("lower instanced GS");
+        crate::spirv::validate_spirv(&spv.spirv.words).expect("valid instanced GS SPIR-V");
+        let words = &spv.spirv.words;
+        let mut saw_invocations_2 = false;
+        let mut saw_member_pos = false;
+        let mut saw_emit = false;
+        let mut saw_cut = false;
+        let mut idx = 5usize;
+        while idx < words.len() {
+            let wc = ((words[idx] >> 16) as usize).max(1);
+            let op = (words[idx] & 0xFFFF) as u16;
+            if op == OP_EXECUTION_MODE
+                && wc >= 4
+                && words[idx + 2] == EXEC_MODE_INVOCATIONS
+                && words[idx + 3] == 2
+            {
+                saw_invocations_2 = true;
+            } else if op == OP_MEMBER_DECORATE
+                && wc >= 5
+                && words[idx + 3] == DEC_BUILTIN
+                && words[idx + 4] == BUILTIN_POSITION
+            {
+                saw_member_pos = true;
+            } else if op == OP_EMIT_VERTEX {
+                saw_emit = true;
+            } else if op == OP_END_PRIMITIVE {
+                saw_cut = true;
+            }
+            idx += wc;
+        }
+        assert!(saw_invocations_2, "expected OpExecutionMode Invocations 2");
+        assert!(
+            saw_member_pos,
+            "GS Input BuiltIn Position must use OpMemberDecorate on Block struct"
+        );
+        assert!(
+            saw_emit && saw_cut,
+            "emitThenCut must emit OpEmitVertex + OpEndPrimitive"
+        );
     }
 }

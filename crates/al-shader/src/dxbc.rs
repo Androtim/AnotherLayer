@@ -43,10 +43,12 @@ const SM5_OP_DP2: u16 = 0x0F;
 const SM5_OP_DP3: u16 = 0x10;
 const SM5_OP_DP4: u16 = 0x11;
 const SM5_OP_ELSE: u16 = 0x12;
+// Spec: d3d10TokenizedProgramFormat.hpp: EMIT=0x13, EMITTHENCUT=0x14, ENDIF=0x15, ENDLOOP=0x16, ENDSWITCH=0x17, EQ=0x18
 const SM5_OP_EMIT: u16 = 0x13;
-const SM5_OP_EQ: u16 = 0x14;
+const SM5_OP_EMIT_THEN_CUT: u16 = 0x14;
 const SM5_OP_ENDIF: u16 = 0x15;
 const SM5_OP_ENDLOOP: u16 = 0x16;
+const SM5_OP_EQ: u16 = 0x18;
 const SM5_OP_EXP: u16 = 0x19;
 const SM5_OP_FRC: u16 = 0x1A;
 const SM5_OP_FTOI: u16 = 0x1B;
@@ -106,6 +108,8 @@ const SM5_OP_DCL_CONSTANT_BUFFER: u16 = 0x59;
 const SM5_OP_DCL_SAMPLER: u16 = 0x5A;
 const SM5_OP_DCL_OUTPUT_TOPOLOGY: u16 = 0x5C;
 const SM5_OP_DCL_INPUT_PRIMITIVE: u16 = 0x5D;
+// Spec: d3d11TokenizedProgramFormat.hpp
+const SM5_OP_DCL_GS_INSTANCE_COUNT: u16 = 0x90;
 const SM5_OP_DCL_MAX_OUTPUT_VERTEX_COUNT: u16 = 0x5E;
 const SM5_OP_DCL_INPUT: u16 = 0x5F;
 const SM5_OP_DCL_INPUT_SGV: u16 = 0x60;
@@ -349,6 +353,8 @@ pub enum Sm5Opcode {
     DclGsInputPrimitive,
     DclOutputTopology,
     DclMaxOutputVertexCount,
+    DclGsInstanceCount,
+    EmitThenCut,
     DclStream,
     Emit,
     Cut,
@@ -970,12 +976,14 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_XOR => Sm5Opcode::Xor,
         SM5_OP_CUT => Sm5Opcode::Cut,
         SM5_OP_EMIT => Sm5Opcode::Emit,
+        SM5_OP_EMIT_THEN_CUT => Sm5Opcode::EmitThenCut,
         SM5_OP_DCL_RESOURCE => Sm5Opcode::DclResource,
         SM5_OP_DCL_CONSTANT_BUFFER => Sm5Opcode::DclConstantBuffer,
         SM5_OP_DCL_SAMPLER => Sm5Opcode::DclSampler,
         SM5_OP_DCL_OUTPUT_TOPOLOGY => Sm5Opcode::DclOutputTopology,
         SM5_OP_DCL_INPUT_PRIMITIVE => Sm5Opcode::DclGsInputPrimitive,
         SM5_OP_DCL_MAX_OUTPUT_VERTEX_COUNT => Sm5Opcode::DclMaxOutputVertexCount,
+        SM5_OP_DCL_GS_INSTANCE_COUNT => Sm5Opcode::DclGsInstanceCount,
         SM5_OP_DCL_STREAM => Sm5Opcode::DclStream,
         SM5_OP_EMIT_STREAM => Sm5Opcode::EmitStream,
         SM5_OP_CUT_STREAM => Sm5Opcode::CutStream,
@@ -1246,7 +1254,8 @@ pub fn parse_sm5_program(payload: &[u8]) -> Result<Sm5Program, AlError> {
             | Sm5Opcode::DclThreadGroup
             | Sm5Opcode::DclGsInputPrimitive
             | Sm5Opcode::DclOutputTopology
-            | Sm5Opcode::DclMaxOutputVertexCount => {
+            | Sm5Opcode::DclMaxOutputVertexCount
+            | Sm5Opcode::DclGsInstanceCount => {
                 while cursor < inst_end {
                     scalar_args.push(words[cursor]);
                     cursor += 1;
