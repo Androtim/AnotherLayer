@@ -44,6 +44,7 @@ pub mod mfplat;
 pub mod ole32;
 pub mod shell32;
 pub mod version_rsrc;
+pub mod xinput_ext;
 
 use crate::d3d12_com::Guid;
 use crate::resolver::ImportResolution;
@@ -119,6 +120,7 @@ pub struct Win64OsExtContext {
     pub godot_msvcrt_gdi_final: godot_msvcrt_gdi_final::GodotMsvcrtGdiFinalState,
     pub d3dcompiler_ext: d3dcompiler_ext::D3dCompilerExtState,
     pub version_rsrc: version_rsrc::VersionRsrcState,
+    pub xinput_ext: xinput_ext::XInputExtState,
     recorder: RwLock<Option<Arc<FlightRecorder>>>,
 }
 
@@ -154,6 +156,7 @@ impl Win64OsExtContext {
             godot_msvcrt_gdi_final: godot_msvcrt_gdi_final::GodotMsvcrtGdiFinalState::new(),
             d3dcompiler_ext: d3dcompiler_ext::D3dCompilerExtState::new(),
             version_rsrc: version_rsrc::VersionRsrcState::new(),
+            xinput_ext: xinput_ext::XInputExtState::new(),
             recorder: RwLock::new(None),
         }
     }
@@ -163,6 +166,7 @@ impl Win64OsExtContext {
         self.mfplat.attach_recorder(Arc::clone(&recorder));
         self.d3dcompiler_ext.attach_recorder(Arc::clone(&recorder));
         self.version_rsrc.attach_recorder(Arc::clone(&recorder));
+        self.xinput_ext.attach_recorder(Arc::clone(&recorder));
         self.engine_ui.attach_recorder(Arc::clone(&recorder));
         self.godot_batch2.attach_recorder(Arc::clone(&recorder));
         self.godot_batch3.attach_recorder(Arc::clone(&recorder));
@@ -220,6 +224,11 @@ impl Win64OsExtContext {
         self.godot_user32_final_n_z.attach_windows(windows);
     }
 
+    /// Attaches an optional [`crate::input::InputRuntime`] for XInput controller delegation.
+    pub fn attach_input(&self, input: Arc<crate::input::InputRuntime>) {
+        self.xinput_ext.attach_input(input);
+    }
+
     /// Attaches an optional guest `SetLastError` callback.
     pub fn attach_last_error_setter(&self, setter: Option<fn(u32)>) {
         self.engine_ui.attach_last_error_setter(setter);
@@ -243,6 +252,7 @@ impl Win64OsExtContext {
         self.mfplat.detach_runtime_hooks();
         self.d3dcompiler_ext.detach_runtime_hooks();
         self.version_rsrc.detach_runtime_hooks();
+        self.xinput_ext.detach_runtime_hooks();
         self.engine_ui.detach_runtime_hooks();
         self.godot_batch2.detach_runtime_hooks();
         self.godot_batch3.detach_runtime_hooks();
@@ -888,6 +898,16 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             | "GetFileVersionInfoExW"
             | "VerQueryValueW",
         ) => Some(ImportResolution::HleImplemented),
+        (
+            "xinput1_4.dll" | "xinput1_3.dll" | "xinput9_1_0.dll",
+            "XInputGetState"
+            | "XInputSetState"
+            | "XInputGetCapabilities"
+            | "XInputEnable"
+            | "XInputGetBatteryInformation"
+            | "XInputGetKeystroke"
+            | "XInputGetAudioDeviceIds",
+        ) => Some(ImportResolution::HleImplemented),
         _ => None,
     }
 }
@@ -946,6 +966,9 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             d3dcompiler_ext::lookup_export(sym_name)
         }
         "version.dll" => version_rsrc::lookup_export(sym_name),
+        "xinput1_4.dll" | "xinput1_3.dll" | "xinput9_1_0.dll" => {
+            xinput_ext::lookup_export(sym_name)
+        }
         _ => None,
     }
 }
