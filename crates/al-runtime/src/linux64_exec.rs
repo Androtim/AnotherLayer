@@ -59,6 +59,7 @@ use al_hle::{
     WAIT_FAILED, WSAEINVAL,
 };
 use al_loader::debug_exports::{parse_export_directory, ExportDirectory, ForwardedSymbol};
+use al_loader::load_config::{parse_load_config, LoadConfig64, DEFAULT_SECURITY_COOKIE_64};
 use al_loader::{
     apply_base_relocations, canonical_module_name, normalize_dll_name, parse_base_relocations,
     parse_static_tls, rewrite_amd_isa_in_mapped_image, scan_pdata_amd_isa, ImportSymbol, Pe64Image,
@@ -1445,6 +1446,87 @@ fn bind_guest_dll_imports(
     Ok(Some(thunk_arena))
 }
 
+const SECURITY_COOKIE_MASK_48: u64 = 0x0000_FFFF_FFFF_FFFF;
+
+fn generate_security_cookie_64(seed: u64) -> u64 {
+    let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    let mut cookie = z & SECURITY_COOKIE_MASK_48;
+    if cookie == 0 || cookie == DEFAULT_SECURITY_COOKIE_64 {
+        cookie = (cookie ^ 0x0000_5A5A_A5A5_1337) & SECURITY_COOKIE_MASK_48;
+    }
+    cookie
+}
+
+/// Initializes a PE64 image's MSVC `/GS` `SecurityCookie` slot when present, writable,
+/// within bounds, and currently holding `0` or `DEFAULT_SECURITY_COOKIE_64`.
+///
+/// Matches Windows `LdrpInitSecurityCookie`: writes only the 8-byte cookie slot itself
+/// (preserving top 16 zero bits per MSVC x64 convention) and respects
+/// `IMAGE_GUARD_SECURITY_COOKIE_UNUSED`.
+fn init_security_cookie_if_default(
+    pe: &Pe64Image,
+    lc: &LoadConfig64,
+    mapped_image: &mut [u8],
+    actual_base: u64,
+) -> Option<u64> {
+    if !lc.uses_security_cookie() {
+        return None;
+    }
+    let cookie_rva_u64 = lc.security_cookie_rva(pe.optional.image_base)?;
+    let cookie_rva = usize::try_from(cookie_rva_u64).ok()?;
+    let cookie_end = cookie_rva.checked_add(8)?;
+    if cookie_end > mapped_image.len() {
+        return None;
+    }
+    let in_writable_section = pe.sections.iter().any(|sec| {
+        let sec_start = sec.virtual_address as usize;
+        let sec_end = sec_start.saturating_add(sec.mapped_span() as usize);
+        PageProtection::from_section_characteristics(sec.characteristics)
+            == PageProtection::ReadWrite
+            && cookie_rva >= sec_start
+            && cookie_end <= sec_end
+    });
+    if !in_writable_section {
+        return None;
+    }
+
+    let slot = mapped_image.get_mut(cookie_rva..cookie_end)?;
+    let current = u64::from_le_bytes(slot.try_into().ok()?);
+    if current != 0 && current != DEFAULT_SECURITY_COOKIE_64 {
+        return None;
+    }
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u64, |d| d.as_nanos() as u64);
+    let seed = actual_base
+        ^ cookie_rva_u64.rotate_left(17)
+        ^ u64::from(pe.coff.time_date_stamp).rotate_left(33)
+        ^ u64::from(std::process::id()).rotate_left(45)
+        ^ nanos;
+    let new_cookie = generate_security_cookie_64(seed);
+    slot.copy_from_slice(&new_cookie.to_le_bytes());
+    Some(new_cookie)
+}
+
+fn init_pe64_security_cookie(
+    pe: &Pe64Image,
+    pe_bytes: &[u8],
+    mapped: &mut MappedPe64Image,
+) -> Option<u64> {
+    let Ok(Some(lc)) = parse_load_config(pe, pe_bytes) else {
+        return None;
+    };
+    let actual_base = mapped.base_addr();
+    let Ok(slice) = mapped.as_mut_slice() else {
+        return None;
+    };
+    init_security_cookie_if_default(pe, &lc, slice, actual_base)
+}
+
 fn load_guest_pe64_module(
     env: &LinuxExecEnv,
     pe_bytes: &[u8],
@@ -1473,6 +1555,10 @@ fn load_guest_pe64_module(
             Some(&env.recorder),
         )
         .map_err(|_| ERROR_BAD_EXE_FORMAT)?;
+    }
+
+    if !is_datafile {
+        let _ = init_pe64_security_cookie(&pe, pe_bytes, &mut mapped);
     }
 
     let thunk_arena = if !is_datafile && !dont_resolve {
@@ -14915,6 +15001,17 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("crypt32.dll", "CertFreeCertificateContext"),
     ("crypt32.dll", "CryptProtectData"),
     ("crypt32.dll", "CryptBinaryToStringA"),
+    ("crypt32.dll", "CryptStringToBinaryA"),
+    ("crypt32.dll", "CryptStringToBinaryW"),
+    ("crypt32.dll", "CryptBinaryToStringW"),
+    ("crypt32.dll", "CertGetCertificateChain"),
+    ("crypt32.dll", "CertFreeCertificateChain"),
+    ("crypt32.dll", "CertVerifyCertificateChainPolicy"),
+    ("crypt32.dll", "CertGetNameStringA"),
+    ("crypt32.dll", "CertGetNameStringW"),
+    ("crypt32.dll", "CertFindCertificateInStore"),
+    ("crypt32.dll", "CertDuplicateCertificateContext"),
+    ("crypt32.dll", "CertCreateCertificateContext"),
     ("hid.dll", "HidD_GetHidGuid"),
     ("hid.dll", "HidD_GetAttributes"),
     ("hid.dll", "HidD_GetPreparsedData"),
@@ -16728,6 +16825,7 @@ pub(super) fn run_native_linux64(
             Some(&recorder),
         )?
     };
+    let _ = init_pe64_security_cookie(&pe, pe_bytes, &mut mapped);
 
     let tls_plan = parse_static_tls(pe_bytes, &pe, Some(&recorder))?;
     let (tls_template, tls_callback_vas) = if let Some(plan) = tls_plan {
@@ -22265,5 +22363,713 @@ mod tests {
         assert_eq!(os_ext.userenv_net_ext.tracked_net_buffer_count(), 0);
         assert_eq!(os_ext.userenv_net_ext.tracked_dns_buffer_count(), 0);
         assert_eq!(os_ext.userenv_net_ext.last_error(), 0);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn linux64_catalog_resolves_and_invokes_crypt32_ext_thunks() {
+        use al_hle::win64_os_ext::crypt32_ext::{CRYPT_STRING_BASE64, CRYPT_STRING_NOCRLF};
+
+        let _serial = EXEC_SERIAL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct ActiveEnvGuard;
+        impl Drop for ActiveEnvGuard {
+            fn drop(&mut self) {
+                al_hle::win64_os_ext::default_os_ext().detach_runtime_hooks();
+                *ACTIVE_ENV
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            }
+        }
+
+        let crypt32_ext_syms = [
+            "CryptStringToBinaryA",
+            "CryptStringToBinaryW",
+            "CryptBinaryToStringW",
+            "CertGetCertificateChain",
+            "CertFreeCertificateChain",
+            "CertVerifyCertificateChainPolicy",
+            "CertGetNameStringA",
+            "CertGetNameStringW",
+            "CertFindCertificateInStore",
+            "CertDuplicateCertificateContext",
+            "CertCreateCertificateContext",
+        ];
+        let crypt32_all_syms = [
+            "CertOpenSystemStoreA",
+            "CertOpenSystemStoreW",
+            "CertEnumCertificatesInStore",
+            "CertGetCertificateContextProperty",
+            "CertCloseStore",
+            "CertFreeCertificateContext",
+            "CryptProtectData",
+            "CryptBinaryToStringA",
+            "CryptStringToBinaryA",
+            "CryptStringToBinaryW",
+            "CryptBinaryToStringW",
+            "CertGetCertificateChain",
+            "CertFreeCertificateChain",
+            "CertVerifyCertificateChainPolicy",
+            "CertGetNameStringA",
+            "CertGetNameStringW",
+            "CertFindCertificateInStore",
+            "CertDuplicateCertificateContext",
+            "CertCreateCertificateContext",
+        ];
+
+        // 1. Verify PRE_EMIT_HLE_CATALOG has zero duplicates and resolves all crypt32 exports.
+        let mut seen = BTreeSet::new();
+        for &(dll, sym) in PRE_EMIT_HLE_CATALOG {
+            assert!(
+                seen.insert((dll, sym)),
+                "duplicate PRE_EMIT_HLE_CATALOG entry: {dll}!{sym}"
+            );
+        }
+        for sym in crypt32_all_syms {
+            assert!(
+                seen.contains(&("crypt32.dll", sym)),
+                "missing (crypt32.dll, {sym}) in PRE_EMIT_HLE_CATALOG"
+            );
+            assert_ne!(
+                hle_target_addr_for_symbol("crypt32.dll", sym).unwrap_or(0),
+                0,
+                "expected non-null target for crypt32.dll!{sym}"
+            );
+        }
+
+        let (synthetic_hmods, hmod_to_canonical) = build_default_synthetic_hmods();
+        assert!(
+            synthetic_hmods.contains_key("crypt32.dll"),
+            "missing crypt32.dll in build_default_synthetic_hmods()"
+        );
+
+        let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+            "entry125-linux64-crypt32-unit",
+            "AnotherLayer",
+            build_info().crate_version,
+            detect_host_cpu_features(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+        let next_handle = Arc::new(AtomicU64::new(0x5000_0000));
+        let threading = Arc::new(ThreadingRuntime::new(Arc::clone(&next_handle)));
+        let async_io = Arc::new(AsyncIoManager::new(
+            Arc::clone(&next_handle),
+            Arc::clone(&threading),
+        ));
+        let vfs = Arc::new(VfsRouter::new(Arc::new(AtomicU64::new(0x6000_0000))));
+        let sim = SimulatedRhiDevice::vulkan_baseline("Sim", 1024 * 1024 * 1024);
+        let caps = sim.capabilities().clone();
+        let budget = sim.query_memory_budget().expect("budget");
+        let d3d12_com = D3D12ComBridge::new(
+            caps,
+            budget,
+            None,
+            Some(Arc::clone(&threading)),
+            recorder.clone(),
+        )
+        .expect("d3d12 bridge");
+        let dstorage_com = DStorageComBridge::new(
+            Arc::clone(&vfs),
+            Some(Arc::clone(&threading)),
+            Some(Arc::clone(&d3d12_com)),
+            recorder.clone(),
+        );
+        let input_runtime = Arc::new(InputRuntime::new());
+        let audio_input_com = AudioInputComBridge::with_hardware_polling(
+            recorder.clone(),
+            Arc::clone(&input_runtime),
+            false,
+        );
+        let peb = GuestPeb::new(
+            0x1_4000_0000,
+            r"T:\crypt32_probe.exe",
+            "crypt32_probe.exe",
+            PROCESS_HEAP_HANDLE,
+        );
+        let cmdline_a = Pin::new(b"crypt32_probe.exe\0".to_vec().into_boxed_slice());
+        let cmdline_w = Pin::new(to_wide_z("crypt32_probe.exe").into_boxed_slice());
+        let exe_c = Pin::new(b"crypt32_probe.exe\0".to_vec().into_boxed_slice());
+        let exe_w = Pin::new(to_wide_z("crypt32_probe.exe").into_boxed_slice());
+        let argv_ptrs = Pin::new(vec![exe_c.as_ptr() as usize, 0].into_boxed_slice());
+        let argv_w_ptrs = Pin::new(vec![exe_w.as_ptr() as usize, 0].into_boxed_slice());
+        let env_ptrs_a = Pin::new(vec![0usize].into_boxed_slice());
+        let env_ptrs_w = Pin::new(vec![0usize].into_boxed_slice());
+        let crt_data = build_crt_data(&CrtDataInit {
+            cmdline_a: &cmdline_a,
+            cmdline_w: &cmdline_w,
+            exe_cstr: &exe_c,
+            exe_wstr: &exe_w,
+            argc: 1,
+            argv_ptrs: &argv_ptrs,
+            argv_w_ptrs: &argv_w_ptrs,
+            env_ptrs_a: &env_ptrs_a,
+            env_ptrs_w: &env_ptrs_w,
+        });
+
+        let env = Arc::new(LinuxExecEnv {
+            recorder,
+            live_gpu: false,
+            guest_base: 0x1_4000_0000,
+            guest_size: 0x4000,
+            guest_entry_va: 0x1_4000_1000,
+            guest_sections: Vec::new(),
+            guest_exe_path: r"T:\crypt32_probe.exe".to_owned(),
+            peb,
+            tls_template: None,
+            tls_callback_vas: Vec::new(),
+            cmdline_a,
+            cmdline_w,
+            _exe_w: exe_w,
+            argv_cstrs: vec![exe_c],
+            _argv_wstrs: Vec::new(),
+            argv_ptrs: Mutex::new(argv_ptrs),
+            argv_w_ptrs: Mutex::new(argv_w_ptrs),
+            _env_cstrs: Vec::new(),
+            _env_wstrs: Vec::new(),
+            _env_ptrs_a: env_ptrs_a,
+            _env_ptrs_w: env_ptrs_w,
+            env_block_a: Pin::new(vec![0u8].into_boxed_slice()),
+            env_block_w: Pin::new(vec![0u16].into_boxed_slice()),
+            crt_data,
+            next_handle,
+            sys_services: Arc::new(SysServicesRuntime::new(
+                Arc::new(AtomicU64::new(0x8000_0000)),
+                Arc::clone(&threading),
+            )),
+            threading,
+            async_io,
+            vfs,
+            sandbox_c_root: None,
+            guest_cwd: Mutex::new("T:\\".to_owned()),
+            windows: Arc::new(WindowRuntime::new()),
+            winsock: Arc::new(WinsockSandbox::new()),
+            d3d12_com,
+            dstorage_com,
+            audio_input_com,
+            input_runtime,
+            vmem_regions: Mutex::new(BTreeMap::new()),
+            file_mappings: Mutex::new(BTreeMap::new()),
+            mapped_views: Mutex::new(BTreeMap::new()),
+            crt_fds: Mutex::new(BTreeMap::new()),
+            crt_streams: Mutex::new(BTreeMap::new()),
+            next_crt_fd: AtomicI32::new(3),
+            next_luid_seq: AtomicU64::new(1),
+            heap_allocs: (0..HEAP_ALLOC_SHARDS)
+                .map(|_| Mutex::new(BTreeMap::new()))
+                .collect(),
+            custom_heaps: Mutex::new(BTreeSet::new()),
+            files: Mutex::new(BTreeMap::new()),
+            named_pipes: Mutex::new(BTreeMap::new()),
+            named_pipe_names: Mutex::new(BTreeMap::new()),
+            iocp_file_keys: Mutex::new(BTreeMap::new()),
+            toolhelp_snapshots: Mutex::new(BTreeMap::new()),
+            stack_guarantee: AtomicU32::new(0x2000),
+            find_handles: Mutex::new(BTreeMap::new()),
+            crit_secs: Mutex::new(BTreeMap::new()),
+            window_classes: Mutex::new(BTreeMap::new()),
+            atom_to_wndproc: Mutex::new(BTreeMap::new()),
+            hwnd_procs: Mutex::new(BTreeMap::new()),
+            window_long_ptrs: Mutex::new(BTreeMap::new()),
+            dirty_paint_hwnds: Mutex::new(BTreeSet::new()),
+            getenv_cache: Mutex::new(BTreeMap::new()),
+            tracked_hwnds: Mutex::new(Vec::new()),
+            next_class_atom: AtomicU32::new(0xC001),
+            suspended_threads: Mutex::new(BTreeMap::new()),
+            thread_os_tids: Mutex::new(BTreeMap::new()),
+            terminated_thread_exit_codes: Mutex::new(BTreeMap::new()),
+            active_workers: (Mutex::new(0), Condvar::new()),
+            seh_dispatch: Arc::new(SehDispatcher::new()),
+            hle_thunks: Mutex::new(BTreeMap::new()),
+            synthetic_hmods: Mutex::new(synthetic_hmods),
+            hmod_to_canonical: Mutex::new(hmod_to_canonical),
+            loaded_guest_modules: Mutex::new(BTreeMap::new()),
+            loading_guest_dlls: Mutex::new(BTreeSet::new()),
+            guest_veh_handles: Mutex::new(Vec::new()),
+            guest_onexit_callbacks: Mutex::new(Vec::new()),
+            thread_local_atexit_cb: Mutex::new(0),
+            guest_signal_handlers: Mutex::new(BTreeMap::new()),
+            counters: Mutex::new(Vec::new()),
+            rand_seed: AtomicU32::new(1),
+            dynamic_load_library_calls: AtomicU64::new(0),
+            dynamic_get_proc_address_calls: AtomicU64::new(0),
+            guest_exited: AtomicBool::new(false),
+            guest_exit_code: AtomicU32::new(0),
+            exit_via: Mutex::new("EntryReturn".to_owned()),
+        });
+
+        let mut arena =
+            ExecutableThunkArena::new((PRE_EMIT_HLE_CATALOG.len() + 8) * 48).expect("thunk arena");
+        {
+            let mut thunks = env
+                .hle_thunks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for &(dll, sym) in PRE_EMIT_HLE_CATALOG {
+                let target = hle_target_addr_for(&env, dll, sym)
+                    .unwrap_or_else(|| panic!("missing hle_target_addr_for({dll}, {sym})"));
+                let ctr = env.alloc_counter(dll, sym, ExternalSymbolBindingKind::HleIntercepted);
+                let addr = emit_counter_tail_jump(&mut arena, ctr, target).expect("emit");
+                thunks.insert((dll.to_owned(), sym.to_owned()), addr);
+            }
+        }
+        arena.finalize_rx().expect("finalize RX");
+
+        let os_ext = al_hle::win64_os_ext::default_os_ext();
+        os_ext.attach_vfs(Arc::clone(&env.vfs));
+        os_ext.attach_recorder(Arc::new(env.recorder.clone()));
+        os_ext.attach_threading(Arc::clone(&env.threading));
+        os_ext.attach_windows(Arc::clone(&env.windows));
+        os_ext.attach_input(Arc::clone(&env.input_runtime));
+        os_ext.attach_last_error_setter(Some(set_last_error));
+
+        *ACTIVE_ENV
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&env));
+        let active_guard = ActiveEnvGuard;
+
+        // 2. Verify resolve_runtime_export resolves every crypt32_ext export to a non-null RX thunk.
+        let hle_lookup = LinuxHleLookup { env: &env };
+        let guests = env.snapshot_guest_export_records();
+        for sym in crypt32_ext_syms {
+            let resolved = resolve_runtime_export(
+                ExportLookupStart::SyntheticHle("crypt32.dll"),
+                &ForwardedSymbol::Name(sym.to_owned()),
+                &guests,
+                synthetic_hle_forwarders(),
+                &hle_lookup,
+            )
+            .unwrap_or_else(|e| panic!("resolve_runtime_export(crypt32.dll!{sym}) failed: {e:?}"));
+            assert_eq!(resolved.hops(), 0);
+            assert_ne!(resolved.address(), 0);
+            assert_eq!(
+                Some(resolved.address()),
+                env.hle_thunk_exact_for("crypt32.dll", sym),
+                "crypt32.dll!{sym} should resolve to pre-emitted RX thunk"
+            );
+        }
+
+        // 3. LoadLibrary/GetProcAddress and invoke CryptBinaryToStringA / CryptStringToBinaryA Base64 roundtrip.
+        unsafe {
+            let h_crypt32 = hle_load_library_a(c"crypt32.dll".as_ptr().cast());
+            assert!(!h_crypt32.is_null());
+            assert_eq!(
+                hle_get_module_handle_a(c"crypt32.dll".as_ptr().cast()),
+                h_crypt32
+            );
+
+            for sym in crypt32_all_syms {
+                let sym_c = std::ffi::CString::new(sym).expect("CString");
+                let proc_ptr = hle_get_proc_address(h_crypt32, sym_c.as_ptr().cast());
+                assert!(
+                    !proc_ptr.is_null(),
+                    "GetProcAddress(crypt32.dll, {sym}) returned null"
+                );
+                assert_eq!(
+                    Some(proc_ptr as usize as u64),
+                    env.hle_thunk_exact_for("crypt32.dll", sym)
+                );
+            }
+
+            let p_bin_to_str_a =
+                hle_get_proc_address(h_crypt32, c"CryptBinaryToStringA".as_ptr().cast());
+            let p_str_to_bin_a =
+                hle_get_proc_address(h_crypt32, c"CryptStringToBinaryA".as_ptr().cast());
+
+            let f_bin_to_str_a: unsafe extern "win64" fn(
+                *const u8,
+                u32,
+                u32,
+                *mut u8,
+                *mut u32,
+            ) -> i32 = std::mem::transmute(p_bin_to_str_a);
+            let f_str_to_bin_a: unsafe extern "win64" fn(
+                *const u8,
+                u32,
+                u32,
+                *mut u8,
+                *mut u32,
+                *mut u32,
+                *mut u32,
+            ) -> i32 = std::mem::transmute(p_str_to_bin_a);
+
+            let payload = b"AnotherLayer-Entry125-Crypt32-Roundtrip!";
+            let mut encoded_cap = 0u32;
+            assert_eq!(
+                f_bin_to_str_a(
+                    payload.as_ptr(),
+                    payload.len() as u32,
+                    CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF,
+                    ptr::null_mut(),
+                    &raw mut encoded_cap,
+                ),
+                1
+            );
+            assert!(encoded_cap > 1);
+
+            let mut encoded_buf = vec![0u8; encoded_cap as usize];
+            let mut encoded_len = encoded_cap;
+            assert_eq!(
+                f_bin_to_str_a(
+                    payload.as_ptr(),
+                    payload.len() as u32,
+                    CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF,
+                    encoded_buf.as_mut_ptr(),
+                    &raw mut encoded_len,
+                ),
+                1
+            );
+            assert_eq!(encoded_len + 1, encoded_cap);
+            assert_eq!(encoded_buf[encoded_len as usize], 0);
+
+            let mut decoded_len = 0u32;
+            assert_eq!(
+                f_str_to_bin_a(
+                    encoded_buf.as_ptr(),
+                    encoded_len,
+                    CRYPT_STRING_BASE64,
+                    ptr::null_mut(),
+                    &raw mut decoded_len,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                ),
+                1
+            );
+            assert_eq!(decoded_len as usize, payload.len());
+
+            let mut decoded_buf = vec![0u8; decoded_len as usize];
+            assert_eq!(
+                f_str_to_bin_a(
+                    encoded_buf.as_ptr(),
+                    encoded_len,
+                    CRYPT_STRING_BASE64,
+                    decoded_buf.as_mut_ptr(),
+                    &raw mut decoded_len,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                ),
+                1
+            );
+            assert_eq!(decoded_buf.as_slice(), payload);
+        }
+
+        let counters = env
+            .counters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count_for = |sym: &str| -> u64 {
+            counters
+                .iter()
+                .find(|c| c.dll_name == "crypt32.dll" && c.symbol_name == sym)
+                .map_or(0, |c| c.counter.load(Ordering::Relaxed))
+        };
+        assert_eq!(count_for("CryptBinaryToStringA"), 2);
+        assert_eq!(count_for("CryptStringToBinaryA"), 2);
+        drop(active_guard);
+    }
+
+    #[test]
+    fn init_security_cookie_if_default_handles_default_custom_unused_readonly_and_oob() {
+        use al_loader::load_config::{
+            IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG, IMAGE_GUARD_SECURITY_COOKIE_UNUSED,
+        };
+        use al_loader::{
+            CoffHeader, DataDirectory, OptionalHeader64, SectionHeader, IMAGE_DOS_SIGNATURE,
+            IMAGE_FILE_MACHINE_AMD64, IMAGE_NT_OPTIONAL_HDR64_MAGIC, IMAGE_NT_SIGNATURE,
+        };
+
+        const IMG_BASE: u64 = 0x0000_0001_4000_0000;
+        const RDATA_RVA: u32 = 0x1000;
+        const DATA_RVA: u32 = 0x2000;
+        const COMPLEMENT_SENTINEL: u64 = 0xFFFF_D466_D220_5DCD;
+
+        let make_pe = |data_characteristics: u32| Pe64Image {
+            e_lfanew: 0x80,
+            coff: CoffHeader {
+                machine: IMAGE_FILE_MACHINE_AMD64,
+                number_of_sections: 2,
+                time_date_stamp: 0x1234_5678,
+                pointer_to_symbol_table: 0,
+                number_of_symbols: 0,
+                size_of_optional_header: 240,
+                characteristics: 0x0022,
+            },
+            optional: OptionalHeader64 {
+                magic: IMAGE_NT_OPTIONAL_HDR64_MAGIC,
+                major_linker_version: 14,
+                minor_linker_version: 0,
+                size_of_code: 0x200,
+                address_of_entry_point: 0x1000,
+                image_base: IMG_BASE,
+                section_alignment: 0x1000,
+                file_alignment: 0x200,
+                size_of_image: 0x3000,
+                size_of_headers: 0x400,
+                subsystem: 3,
+                dll_characteristics: 0,
+                number_of_rva_and_sizes: 16,
+                data_directories: vec![DataDirectory::default(); 16],
+            },
+            sections: vec![
+                SectionHeader {
+                    name: ".rdata".to_owned(),
+                    virtual_size: 0x200,
+                    virtual_address: RDATA_RVA,
+                    size_of_raw_data: 0x200,
+                    pointer_to_raw_data: 0x400,
+                    characteristics: 0x4000_0040, // MEM_READ
+                },
+                SectionHeader {
+                    name: ".data".to_owned(),
+                    virtual_size: 0x200,
+                    virtual_address: DATA_RVA,
+                    size_of_raw_data: 0x200,
+                    pointer_to_raw_data: 0x600,
+                    characteristics: data_characteristics,
+                },
+            ],
+            imports: Vec::new(),
+            delay_imports: Vec::new(),
+        };
+
+        let make_lc = |cookie_rva: u64, guard_flags: Option<u32>| LoadConfig64 {
+            size: 152,
+            time_date_stamp: 0,
+            major_version: 0,
+            minor_version: 0,
+            global_flags_clear: 0,
+            global_flags_set: 0,
+            critical_section_default_timeout: 0,
+            decommit_free_block_threshold: 0,
+            decommit_total_free_threshold: 0,
+            lock_prefix_table: 0,
+            maximum_allocation_size: 0,
+            virtual_memory_threshold: 0,
+            process_affinity_mask: 0,
+            process_heap_flags: None,
+            csd_version: None,
+            dependent_load_flags: None,
+            edit_list: None,
+            security_cookie: Some(IMG_BASE + cookie_rva),
+            se_handler_table: None,
+            se_handler_count: None,
+            guard_cf_check_function_pointer: None,
+            guard_cf_dispatch_function_pointer: None,
+            guard_cf_function_table: None,
+            guard_cf_function_count: None,
+            guard_flags,
+            code_integrity: None,
+            guard_address_taken_iat_entry_table: None,
+            guard_address_taken_iat_entry_count: None,
+            guard_long_jump_target_table: None,
+            guard_long_jump_target_count: None,
+            dynamic_value_reloc_table: None,
+            chpe_metadata_pointer: None,
+            guard_rf_failure_routine: None,
+            guard_rf_failure_routine_function_pointer: None,
+            dynamic_value_reloc_table_offset: None,
+            dynamic_value_reloc_table_section: None,
+            reserved2: None,
+            guard_rf_verify_stack_pointer_function_pointer: None,
+            hot_patch_table_offset: None,
+            reserved3: None,
+            enclave_configuration_pointer: None,
+            volatile_metadata_pointer: None,
+            guard_eh_continuation_table: None,
+            guard_eh_continuation_count: None,
+            guard_xfg_check_function_pointer: None,
+            guard_xfg_dispatch_function_pointer: None,
+            guard_xfg_table_dispatch_function_pointer: None,
+            cast_guard_os_determined_failure_mode: None,
+            guard_memcpy_function_pointer: None,
+            uma_function_pointers: None,
+        };
+
+        let read_slot = |buf: &[u8], rva: usize| -> u64 {
+            u64::from_le_bytes(buf[rva..rva + 8].try_into().unwrap())
+        };
+        let write_slot = |buf: &mut [u8], rva: usize, val: u64| {
+            buf[rva..rva + 8].copy_from_slice(&val.to_le_bytes());
+        };
+
+        let pe_rw = make_pe(0xC000_0040); // MEM_READ | MEM_WRITE
+        let lc_rw = make_lc(u64::from(DATA_RVA + 0x20), Some(0));
+
+        // 1. Replaces DEFAULT_SECURITY_COOKIE_64 with non-zero, non-default, 48-bit masked cookie
+        //    and leaves adjacent complement slot untouched.
+        let mut mapped = vec![0u8; 0x3000];
+        write_slot(
+            &mut mapped,
+            (DATA_RVA + 0x20) as usize,
+            DEFAULT_SECURITY_COOKIE_64,
+        );
+        write_slot(&mut mapped, (DATA_RVA + 0x28) as usize, COMPLEMENT_SENTINEL);
+        let written =
+            init_security_cookie_if_default(&pe_rw, &lc_rw, &mut mapped, 0x7FFF_0000_0000)
+                .expect("default cookie should be initialized");
+        assert_ne!(written, 0);
+        assert_ne!(written, DEFAULT_SECURITY_COOKIE_64);
+        assert_eq!(written & !SECURITY_COOKIE_MASK_48, 0);
+        assert_eq!(read_slot(&mapped, (DATA_RVA + 0x20) as usize), written);
+        assert_eq!(
+            read_slot(&mapped, (DATA_RVA + 0x28) as usize),
+            COMPLEMENT_SENTINEL
+        );
+
+        // 2. Replaces 0 sentinel in writable section as well.
+        let mut mapped_zero = vec![0u8; 0x3000];
+        let written_zero =
+            init_security_cookie_if_default(&pe_rw, &lc_rw, &mut mapped_zero, 0x7FFF_0000_0000)
+                .expect("zero cookie should be initialized");
+        assert_ne!(written_zero, 0);
+        assert_ne!(written_zero, DEFAULT_SECURITY_COOKIE_64);
+        assert_eq!(written_zero & !SECURITY_COOKIE_MASK_48, 0);
+        assert_eq!(
+            read_slot(&mapped_zero, (DATA_RVA + 0x20) as usize),
+            written_zero
+        );
+
+        // 3. Leaves already-customized cookie untouched.
+        const CUSTOM_COOKIE: u64 = 0x0000_1234_5678_9ABC;
+        let mut mapped_custom = vec![0u8; 0x3000];
+        write_slot(
+            &mut mapped_custom,
+            (DATA_RVA + 0x20) as usize,
+            CUSTOM_COOKIE,
+        );
+        assert_eq!(
+            init_security_cookie_if_default(&pe_rw, &lc_rw, &mut mapped_custom, 0x7FFF_0000_0000),
+            None
+        );
+        assert_eq!(
+            read_slot(&mapped_custom, (DATA_RVA + 0x20) as usize),
+            CUSTOM_COOKIE
+        );
+
+        // 4. Respects IMAGE_GUARD_SECURITY_COOKIE_UNUSED.
+        let lc_unused = make_lc(
+            u64::from(DATA_RVA + 0x20),
+            Some(IMAGE_GUARD_SECURITY_COOKIE_UNUSED),
+        );
+        let mut mapped_unused = vec![0u8; 0x3000];
+        write_slot(
+            &mut mapped_unused,
+            (DATA_RVA + 0x20) as usize,
+            DEFAULT_SECURITY_COOKIE_64,
+        );
+        assert_eq!(
+            init_security_cookie_if_default(
+                &pe_rw,
+                &lc_unused,
+                &mut mapped_unused,
+                0x7FFF_0000_0000
+            ),
+            None
+        );
+        assert_eq!(
+            read_slot(&mapped_unused, (DATA_RVA + 0x20) as usize),
+            DEFAULT_SECURITY_COOKIE_64
+        );
+
+        // 5. Skips safely if slot is in a read-only section.
+        let lc_ro = make_lc(u64::from(RDATA_RVA + 0x40), Some(0));
+        let mut mapped_ro = vec![0u8; 0x3000];
+        write_slot(
+            &mut mapped_ro,
+            (RDATA_RVA + 0x40) as usize,
+            DEFAULT_SECURITY_COOKIE_64,
+        );
+        assert_eq!(
+            init_security_cookie_if_default(&pe_rw, &lc_ro, &mut mapped_ro, 0x7FFF_0000_0000),
+            None
+        );
+        assert_eq!(
+            read_slot(&mapped_ro, (RDATA_RVA + 0x40) as usize),
+            DEFAULT_SECURITY_COOKIE_64
+        );
+
+        // 6. Skips safely if slot is out of bounds.
+        let lc_oob = make_lc(0x4000, Some(0));
+        assert_eq!(
+            init_security_cookie_if_default(&pe_rw, &lc_oob, &mut mapped_ro, 0x7FFF_0000_0000),
+            None
+        );
+
+        // 7. End-to-end MappedPe64Image + parse_load_config via init_pe64_security_cookie.
+        let mut raw_pe = vec![0u8; 0x800];
+        let write_u16 = |buf: &mut [u8], off: usize, v: u16| {
+            buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+        };
+        let write_u32 = |buf: &mut [u8], off: usize, v: u32| {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let write_u64 = |buf: &mut [u8], off: usize, v: u64| {
+            buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        };
+        write_u16(&mut raw_pe, 0, IMAGE_DOS_SIGNATURE);
+        write_u32(&mut raw_pe, 0x3C, 0x80);
+        write_u32(&mut raw_pe, 0x80, IMAGE_NT_SIGNATURE);
+        let coff = 0x84;
+        write_u16(&mut raw_pe, coff, IMAGE_FILE_MACHINE_AMD64);
+        write_u16(&mut raw_pe, coff + 2, 2);
+        write_u16(&mut raw_pe, coff + 16, 240);
+        write_u16(&mut raw_pe, coff + 18, 0x0022);
+        let opt = coff + 20;
+        write_u16(&mut raw_pe, opt, IMAGE_NT_OPTIONAL_HDR64_MAGIC);
+        write_u32(&mut raw_pe, opt + 16, 0x1000);
+        write_u64(&mut raw_pe, opt + 24, IMG_BASE);
+        write_u32(&mut raw_pe, opt + 32, 0x1000);
+        write_u32(&mut raw_pe, opt + 36, 0x200);
+        write_u32(&mut raw_pe, opt + 56, 0x3000);
+        write_u32(&mut raw_pe, opt + 60, 0x400);
+        write_u16(&mut raw_pe, opt + 68, 3);
+        write_u32(&mut raw_pe, opt + 108, 16);
+        let dd_off = opt + 112 + IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG * 8;
+        write_u32(&mut raw_pe, dd_off, RDATA_RVA);
+        write_u32(&mut raw_pe, dd_off + 4, 152);
+        let sec0 = opt + 240;
+        raw_pe[sec0..sec0 + 6].copy_from_slice(b".rdata");
+        write_u32(&mut raw_pe, sec0 + 8, 0x200);
+        write_u32(&mut raw_pe, sec0 + 12, RDATA_RVA);
+        write_u32(&mut raw_pe, sec0 + 16, 0x200);
+        write_u32(&mut raw_pe, sec0 + 20, 0x400);
+        write_u32(&mut raw_pe, sec0 + 36, 0x4000_0040);
+        let sec1 = sec0 + 40;
+        raw_pe[sec1..sec1 + 5].copy_from_slice(b".data");
+        write_u32(&mut raw_pe, sec1 + 8, 0x200);
+        write_u32(&mut raw_pe, sec1 + 12, DATA_RVA);
+        write_u32(&mut raw_pe, sec1 + 16, 0x200);
+        write_u32(&mut raw_pe, sec1 + 20, 0x600);
+        write_u32(&mut raw_pe, sec1 + 36, 0xC000_0040);
+        // LoadConfig64 in .rdata (file offset 0x400)
+        write_u32(&mut raw_pe, 0x400, 152);
+        write_u64(
+            &mut raw_pe,
+            0x400 + 88,
+            IMG_BASE + u64::from(DATA_RVA + 0x20),
+        );
+        write_u32(&mut raw_pe, 0x400 + 144, 0);
+        // Cookie + complement in .data (file offset 0x600)
+        write_u64(&mut raw_pe, 0x620, DEFAULT_SECURITY_COOKIE_64);
+        write_u64(&mut raw_pe, 0x628, COMPLEMENT_SENTINEL);
+
+        let pe_parsed = Pe64Image::parse(&raw_pe).expect("parse synthetic PE");
+        let mut mapped_pe =
+            MappedPe64Image::map_from_pe(&raw_pe, &pe_parsed, None).expect("map synthetic PE");
+        let mapped_cookie =
+            init_pe64_security_cookie(&pe_parsed, &raw_pe, &mut mapped_pe).expect("cookie init");
+        assert_ne!(mapped_cookie, 0);
+        assert_ne!(mapped_cookie, DEFAULT_SECURITY_COOKIE_64);
+        assert_eq!(mapped_cookie & !SECURITY_COOKIE_MASK_48, 0);
+        let mapped_slice = mapped_pe.as_slice();
+        assert_eq!(
+            read_slot(mapped_slice, (DATA_RVA + 0x20) as usize),
+            mapped_cookie
+        );
+        assert_eq!(
+            read_slot(mapped_slice, (DATA_RVA + 0x28) as usize),
+            COMPLEMENT_SENTINEL
+        );
     }
 }
