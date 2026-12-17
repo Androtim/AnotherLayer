@@ -303,6 +303,20 @@ impl std::fmt::Debug for AudioInputComBridge {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl Drop for AudioInputComBridge {
+    fn drop(&mut self) {
+        // InputRuntime may outlive its bridge. Retire only this poller's bindings.
+        if let Some(poller) = &mut self.evdev_poller {
+            poller
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .detach_all(&self.input);
+            self.input.flush_output();
+        }
+    }
+}
+
 impl AudioInputComBridge {
     /// Creates a new audio + input COM bridge backed by `input` and `AudioMixerEngine`.
     #[must_use]
@@ -355,6 +369,65 @@ impl AudioInputComBridge {
             #[cfg(target_os = "linux")]
             evdev_poller: poll_hardware.then(Mutex::default),
         })
+    }
+
+    /// Opt in before the first guest scan. Existing read-only bindings are never reopened.
+    #[cfg(target_os = "linux")]
+    pub fn enable_guest_output(&self) {
+        if let Some(poller) = &self.evdev_poller {
+            poller
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .guest_output = true;
+        }
+    }
+
+    /// Keep a setter tied to the pad addressed before polling. A first call can
+    /// discover a pad, but a hotplug during refresh must not redirect a command.
+    #[cfg(target_os = "linux")]
+    pub fn xinput_set_state(
+        &self,
+        user_index: u32,
+        left_motor: u32,
+        right_motor: u32,
+        recorder: &FlightRecorder,
+    ) -> Result<crate::XInputVibration, u32> {
+        if user_index >= crate::XINPUT_MAX_SLOTS as u32 || self.input.output_closed() {
+            return Err(crate::input::ERROR_DEVICE_NOT_CONNECTED);
+        }
+        let expected = self.evdev_poller.as_ref().and_then(|poller| {
+            let previous = self.input.evdev_generation(user_index);
+            let mut poller = poller
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            poller.poll_into(&self.input);
+            previous.or_else(|| self.input.evdev_generation(user_index))
+        });
+        // set_for_generation also flushes the poller's pending stops outside its lock.
+        self.input
+            .set_for_generation(user_index, expected, left_motor, right_motor, recorder)
+    }
+
+    /// Exercise the Linux poller without discovery or access to host devices.
+    /// The first sync publishes the pad. A missing channel models read-only input.
+    #[cfg(target_os = "linux")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_simulated_gamepad(
+        recorder: FlightRecorder,
+        input: Arc<InputRuntime>,
+        state: XInputGamepad,
+        output: Option<std::sync::mpsc::Sender<crate::XInputVibration>>,
+    ) -> Arc<Self> {
+        let bridge = Self::with_hardware_polling(recorder, input, true);
+        bridge
+            .evdev_poller
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .simulate(state, output);
+        bridge
     }
 
     /// Returns a shared handle to the underlying [`InputRuntime`].
@@ -1091,6 +1164,7 @@ impl AudioInputComBridge {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .poll_into(&self.input);
+            self.input.flush_output();
         }
         #[cfg(all(windows, target_arch = "x86_64"))]
         if let Some(poller) = &self.xinput_poller {
@@ -1891,6 +1965,100 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn evdev_gameinput_stays_live_during_disable_and_bridge_drop_stops_output() {
+        use std::time::Duration;
+        let input = Arc::new(InputRuntime::new());
+        let rec = test_recorder();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pad = XInputGamepad {
+            buttons: XINPUT_GAMEPAD_A,
+            ..Default::default()
+        };
+        let bridge =
+            AudioInputComBridge::with_simulated_gamepad(rec.clone(), input.clone(), pad, Some(tx));
+        let read = || {
+            let id = bridge
+                .game_input_get_current_reading_handle(GAMEINPUT_KIND_GAMEPAD)
+                .unwrap();
+            assert_eq!(
+                bridge.reading_get_gamepad_state(id).unwrap().buttons,
+                GAMEINPUT_GAMEPAD_A
+            );
+            bridge.reading_get_sequence_number(id)
+        };
+        let set = |l, r| bridge.xinput_set_state(0, l, r, &rec).unwrap();
+        let recv = || rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let off = crate::XInputVibration::default();
+        let state = || input.xinput_get_state(0, &rec).unwrap();
+        assert_eq!(state().gamepad, XInputGamepad::default());
+        let value = set(0, 65535); // First call discovers and starts the simulated pad.
+        let initial = state();
+        assert_eq!(initial.gamepad, pad);
+        assert_eq!(recv(), value);
+        let sequence = read();
+        assert_eq!(state(), initial);
+        input.xinput_enable(false);
+        assert_eq!(recv(), off);
+        let neutral = state();
+        assert_eq!(neutral.gamepad, XInputGamepad::default());
+        assert_ne!(neutral.packet_number, initial.packet_number);
+        assert_eq!(read(), sequence);
+        input.xinput_enable(false);
+        set(32, 0);
+        set(0, 0);
+        assert_eq!(state(), neutral);
+        assert!(rx.try_recv().is_err());
+        input.xinput_enable(true);
+        assert_eq!(input.current_vibration(0), Ok(off));
+        let restored = state();
+        assert_eq!(restored.gamepad, pad);
+        assert_ne!(restored.packet_number, neutral.packet_number);
+        assert_eq!(read(), sequence);
+        input.xinput_enable(true);
+        assert!(rx.try_recv().is_err());
+        let again = set(1, 0);
+        assert_eq!(recv(), again);
+        assert_eq!(state(), restored);
+        input.xinput_enable(false);
+        assert_eq!(recv(), off);
+        set(0, 0);
+        let next = set(1, 2);
+        assert!(rx.try_recv().is_err());
+        input.xinput_enable(true);
+        assert_eq!(recv(), next);
+        drop(bridge);
+        assert_eq!(recv(), off);
+        assert!(!input.is_connected(0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn evdev_read_only_pad_has_input_and_compatibility_setter_without_motor_caps() {
+        let rec = test_recorder();
+        let input = Arc::new(InputRuntime::new());
+        let pad = XInputGamepad {
+            buttons: XINPUT_GAMEPAD_B,
+            ..Default::default()
+        };
+        let bridge =
+            AudioInputComBridge::with_simulated_gamepad(rec.clone(), input.clone(), pad, None);
+        let caps = || input.xinput_get_capabilities(0, 0, &rec).unwrap().vibration;
+        let virtual_caps = caps();
+        bridge.sync_live_hardware_non_clobbering();
+        assert_eq!(caps(), crate::XInputVibration::default());
+        assert!(input.xinput_set_state(0, 1, 2, &rec).is_ok());
+        assert_eq!(input.xinput_get_state(0, &rec).unwrap().gamepad, pad);
+        input.push_input(0, XInputGamepad::default()).unwrap();
+        drop(bridge);
+        assert_eq!(caps(), virtual_caps);
+        assert_eq!(
+            input.current_vibration(0),
+            Ok(crate::XInputVibration::default())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn evdev_gameinput_follows_first_connected_slot_only_with_polling_enabled() {
         let input = Arc::new(InputRuntime::new());
         let live = AudioInputComBridge::new(test_recorder(), Arc::clone(&input));
@@ -1919,6 +2087,8 @@ mod tests {
         assert!(live.game_input_current_timestamp() >= before);
         assert!(!input.is_connected(0));
         let synthetic = AudioInputComBridge::with_hardware_polling(test_recorder(), input, false);
+        synthetic.enable_guest_output();
+        assert!(synthetic.evdev_poller.is_none());
         assert_eq!(
             synthetic.game_input_get_current_reading_handle(GAMEINPUT_KIND_GAMEPAD),
             Err(E_FAIL)
