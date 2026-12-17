@@ -549,6 +549,30 @@ pub struct SwapchainDemoReport {
     pub clean_shutdown: bool,
 }
 
+// Wayland can interleave key and pointer callbacks in one dispatch. Keep
+// the two existing queues and record only the boundaries between runs.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct InputOrder(Vec<(usize, usize)>);
+
+#[cfg(target_os = "linux")]
+impl InputOrder {
+    fn before_pointer(&mut self, keys: usize, mouse: usize) {
+        if keys > self.0.last().map_or(0, |&(n, _)| n) {
+            self.0.push((keys, mouse));
+        }
+    }
+
+    fn dispatch<K, M>(self, keys: &[K], mouse: &[M], mut emit: impl FnMut(&[M], &[K])) {
+        let (mut k, mut m) = (0, 0);
+        for (next_k, next_m) in self.0 {
+            emit(&mouse[m..next_m], &keys[k..next_k]);
+            (k, m) = (next_k, next_m);
+        }
+        emit(&mouse[m..], &keys[k..]);
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct WindowEventSnapshot {
     should_close: bool,
@@ -575,6 +599,10 @@ trait NativeOsWindow {
     #[cfg(target_os = "linux")]
     fn take_key_events(&mut self) -> Vec<KeyUpdate> {
         Vec::new()
+    }
+    #[cfg(target_os = "linux")]
+    fn take_input_order(&mut self) -> InputOrder {
+        InputOrder::default()
     }
     /// Pending mouse input as `(window message, wParam, x, y)` in client coordinates.
     #[cfg(target_os = "linux")]
@@ -2315,6 +2343,7 @@ mod os_window {
         seat_ver: u32,
         keyboard: *mut c_void,
         pointer: *mut c_void,
+        input_order: InputOrder,
         mouse: super::MouseState,
         width: u32,
         height: u32,
@@ -2502,7 +2531,10 @@ mod os_window {
     unsafe extern "C" fn wl_on_seat_name(_: *mut c_void, _: *mut c_void, _: *const u8) {}
 
     unsafe fn mouse_state<'a>(data: *mut c_void) -> Option<&'a mut super::MouseState> {
-        data.cast::<WaylandState>().as_mut().map(|st| &mut st.mouse)
+        let st = data.cast::<WaylandState>().as_mut()?;
+        st.input_order
+            .before_pointer(st.keys.pending.len(), st.mouse.pending.len());
+        Some(&mut st.mouse)
     }
 
     unsafe extern "C" fn wl_on_ptr_enter(
@@ -2651,6 +2683,7 @@ mod os_window {
     unsafe extern "C" fn wl_on_kb_leave(data: *mut c_void, _: *mut c_void, _: u32, _: *mut c_void) {
         if let Some(st) = data.cast::<WaylandState>().as_mut() {
             st.keys.leave();
+            st.mouse.set_wayland_modifiers(0, 0, 0);
         }
     }
 
@@ -2779,15 +2812,19 @@ mod os_window {
         }
     }
 
+    // Spec: https://wayland.freedesktop.org/docs/html/apa.html (wl_keyboard.modifiers)
     unsafe extern "C" fn wl_on_kb_mods(
+        data: *mut c_void,
         _: *mut c_void,
-        _: *mut c_void,
         _: u32,
-        _: u32,
-        _: u32,
-        _: u32,
+        depressed: u32,
+        latched: u32,
+        locked: u32,
         _: u32,
     ) {
+        if let Some(mouse) = mouse_state(data) {
+            mouse.set_wayland_modifiers(depressed, latched, locked);
+        }
     }
 
     unsafe extern "C" fn wl_on_kb_repeat(_: *mut c_void, _: *mut c_void, _: i32, _: i32) {}
@@ -2905,6 +2942,7 @@ mod os_window {
                 seat_ver: 1,
                 keyboard: ptr::null_mut(),
                 pointer: ptr::null_mut(),
+                input_order: InputOrder::default(),
                 mouse: super::MouseState::default(),
                 width: width.max(64),
                 height: height.max(64),
@@ -3154,6 +3192,10 @@ mod os_window {
             std::mem::take(&mut self.state.mouse.pending)
         }
 
+        fn take_input_order(&mut self) -> InputOrder {
+            std::mem::take(&mut self.state.input_order)
+        }
+
         fn request_resize(&mut self, width: u32, height: u32) {
             self.state.width = width.max(64);
             self.state.height = height.max(64);
@@ -3211,11 +3253,18 @@ mod os_window {
             let ev = self.inner.poll_events();
             let keys = self.inner.take_key_events();
             let mouse = self.inner.take_mouse_events();
-            if !mouse.is_empty() {
-                push_virtual_hwnd_mouse(self.hwnd, &mouse);
-            }
-            if !keys.is_empty() || ev.resized_to.is_some() || ev.should_close {
-                push_virtual_hwnd_events(self.hwnd, &keys, ev.resized_to, ev.should_close);
+            self.inner
+                .take_input_order()
+                .dispatch(&keys, &mouse, |mouse, keys| {
+                    if !mouse.is_empty() {
+                        push_virtual_hwnd_mouse(self.hwnd, mouse);
+                    }
+                    if !keys.is_empty() {
+                        push_virtual_hwnd_events(self.hwnd, keys, None, false);
+                    }
+                });
+            if ev.resized_to.is_some() || ev.should_close {
+                push_virtual_hwnd_events(self.hwnd, &[], ev.resized_to, ev.should_close);
             }
             ev
         }
@@ -5577,7 +5626,11 @@ pub struct MouseState {
     y: i32,
     buttons: u32,
     #[cfg(any(target_os = "linux", test))]
-    wheel_was_discrete: bool,
+    wheel_was_discrete: [bool; 2],
+    #[cfg(any(target_os = "linux", test))]
+    hwheel_remainder: i64,
+    #[cfg(any(target_os = "linux", test))]
+    hwheel_modifiers: u32,
     pub(crate) pending: Vec<(u32, u32, i32, i32)>,
 }
 
@@ -5684,21 +5737,78 @@ impl MouseState {
         self.push_wheel_message(0x020E, delta, extra_wparam);
     }
 
+    // Spec: https://xkbcommon.org/doc/1.13.0/keymap-text-format-v1-v2.html (real modifiers)
+    #[cfg(any(target_os = "linux", test))]
+    fn set_wayland_modifiers(&mut self, depressed: u32, latched: u32, locked: u32) {
+        const XKB_SHIFT: u32 = 0x01;
+        const XKB_CONTROL: u32 = 0x04;
+        let effective = depressed | latched | locked;
+        self.hwheel_modifiers = 0;
+        if effective & XKB_SHIFT != 0 {
+            self.hwheel_modifiers |= MK_SHIFT;
+        }
+        if effective & XKB_CONTROL != 0 {
+            self.hwheel_modifiers |= MK_CONTROL;
+        }
+    }
+
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-mousehwheel
+    #[cfg(any(target_os = "linux", test))]
+    fn wayland_hwheel(&mut self, mut delta: i32) {
+        // Keep full notches together when splitting the signed high word.
+        // Limit one compositor event to 16 messages (at least 4,368 notches)
+        // so an extreme input cannot flood the guest queue.
+        const FULL_NOTCH_CHUNK: i32 = i16::MAX as i32 / 120 * 120;
+        for _ in 0..16 {
+            if delta == 0 {
+                break;
+            }
+            let part = if i16::try_from(delta).is_ok() {
+                delta
+            } else {
+                delta.signum() * FULL_NOTCH_CHUNK
+            };
+            self.hwheel_with_wparam_flags(part, self.hwheel_modifiers);
+            delta -= part;
+        }
+    }
+
+    // Spec: https://wayland.freedesktop.org/docs/html/apa.html (wl_pointer.axis_discrete)
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-mousehwheel
+    // Each discrete step count is followed by a matching axis event in the
+    // same frame. Vertical (0) and horizontal (1) events can interleave.
     #[cfg(any(target_os = "linux", test))]
     fn axis_discrete(&mut self, axis: u32, discrete: i32) {
+        let Some(paired) = self.wheel_was_discrete.get_mut(axis as usize) else {
+            return;
+        };
+        *paired = true;
         if axis == 0 {
-            self.wheel_was_discrete = true;
             self.wheel(discrete.saturating_mul(-120));
+        } else {
+            self.wayland_hwheel(discrete.saturating_mul(120));
         }
     }
 
     /// Continuous scrolling (10 units per notch); skipped when a discrete event covered it.
     #[cfg(any(target_os = "linux", test))]
     fn axis(&mut self, axis: u32, value: i32) {
-        if axis != 0 || std::mem::take(&mut self.wheel_was_discrete) {
+        let Some(paired) = self.wheel_was_discrete.get_mut(axis as usize) else {
+            return;
+        };
+        if std::mem::take(paired) {
             return;
         }
-        self.wheel(value.saturating_mul(-12) >> 8);
+        if axis == 0 {
+            self.wheel(value.saturating_mul(-12) >> 8);
+        } else {
+            // Both Wayland and Win32 use positive horizontal deltas for right.
+            // Carry the 24.8 fraction so fine touchpad motion isn't lost or
+            // rounded asymmetrically when the direction changes.
+            let scaled = i64::from(value) * 12 + self.hwheel_remainder;
+            self.hwheel_remainder = scaled % 256;
+            self.wayland_hwheel((scaled / 256) as i32);
+        }
     }
 }
 
@@ -7765,6 +7875,150 @@ mod tests {
                 (0x020A, 0xFF88 << 16, 100, 50),
             ]
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_scroll_preserves_key_and_pointer_order_in_one_dispatch() {
+        let mut order = InputOrder::default();
+        order.before_pointer(0, 0); // motion
+        order.before_pointer(1, 1); // wheel after Ctrl-down
+        order.before_pointer(1, 2); // paired axis, no new message
+        order.before_pointer(2, 2); // wheel after Ctrl-up
+        let mut delivered = Vec::new();
+        order.dispatch(
+            &["down", "up", "next"],
+            &["motion", "wheel", "smooth"],
+            |mouse, keys| {
+                delivered.extend_from_slice(mouse);
+                delivered.extend_from_slice(keys);
+            },
+        );
+        assert_eq!(
+            delivered,
+            ["motion", "down", "wheel", "up", "smooth", "next"]
+        );
+    }
+
+    #[test]
+    fn wayland_scroll_pairs_discrete_events_on_each_axis() {
+        let mut m = MouseState::default();
+        m.set_position_px(37, 26);
+        m.sync_buttons(MK_LBUTTON);
+        m.axis_discrete(1, 2);
+        m.axis_discrete(0, 1);
+        m.axis(0, 10 << 8);
+        m.axis(1, 20 << 8);
+        m.axis_discrete(1, -1);
+        m.axis(0, -5 << 8);
+        m.axis(1, -10 << 8);
+        assert_eq!(
+            m.pending,
+            [
+                (0x020E, (240 << 16) | MK_LBUTTON, 37, 26),
+                (0x020A, (0xFF88 << 16) | MK_LBUTTON, 37, 26),
+                (0x020E, (0xFF88 << 16) | MK_LBUTTON, 37, 26),
+                (0x020A, (60 << 16) | MK_LBUTTON, 37, 26),
+            ]
+        );
+    }
+
+    #[test]
+    fn wayland_scroll_preserves_small_horizontal_deltas_and_ignores_unknown_axes() {
+        let mut m = MouseState::default();
+        m.axis_discrete(u32::MAX, 1);
+        m.axis(u32::MAX, 10 << 8);
+        m.axis_discrete(0, -1);
+        m.axis(1, 5 << 8);
+        m.axis(0, -10 << 8);
+        for value in [16, 16, 16, 16, -16, -16, -16, -16] {
+            m.axis(1, value);
+        }
+        let deltas: Vec<_> = m
+            .pending()
+            .iter()
+            .map(|&(msg, wparam, _, _)| (msg, (wparam >> 16) as i16))
+            .collect();
+        assert_eq!(
+            deltas,
+            [
+                (0x020A, 120),
+                (0x020E, 60),
+                (0x020E, 1),
+                (0x020E, 1),
+                (0x020E, 1),
+                (0x020E, -1),
+                (0x020E, -1),
+                (0x020E, -1)
+            ]
+        );
+    }
+
+    #[test]
+    fn wayland_scroll_combines_effective_modifiers_with_held_buttons() {
+        let mut m = MouseState::default();
+        m.sync_buttons(MK_LBUTTON);
+        m.set_wayland_modifiers(4, 0, 0);
+        m.axis_discrete(1, 1);
+        m.axis(1, 10 << 8);
+        m.set_wayland_modifiers(0, 1, 0);
+        m.axis(1, -5 << 8);
+        m.set_wayland_modifiers(2, 1, 4);
+        m.axis(1, 5 << 8);
+        m.set_wayland_modifiers(0, 0, 0);
+        m.axis(1, 5 << 8);
+        assert_eq!(
+            m.pending,
+            [
+                (0x020E, (120 << 16) | MK_LBUTTON | MK_CONTROL, 0, 0),
+                (0x020E, (0xFFC4 << 16) | MK_LBUTTON | MK_SHIFT, 0, 0),
+                (
+                    0x020E,
+                    (60 << 16) | MK_LBUTTON | MK_SHIFT | MK_CONTROL,
+                    0,
+                    0
+                ),
+                (0x020E, (60 << 16) | MK_LBUTTON, 0, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn wayland_scroll_splits_large_horizontal_motion_without_losing_notches() {
+        for sign in [1, -1] {
+            let mut m = MouseState::default();
+            m.axis_discrete(1, sign * 274);
+            m.axis(1, (sign * 2740) << 8);
+            let deltas = |m: &mut MouseState| {
+                m.take_pending()
+                    .into_iter()
+                    .map(|(message, wparam, _, _)| {
+                        assert_eq!(message, 0x020E);
+                        i32::from((wparam >> 16) as i16)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let steps = deltas(&mut m);
+            assert_eq!(steps.len(), 2);
+            assert!(steps.iter().all(|d| d % 120 == 0));
+            assert_eq!(steps.iter().sum::<i32>(), sign * 274 * 120);
+            m.axis(1, (sign * 2731) << 8);
+            let motion = deltas(&mut m);
+            assert_eq!(motion.len(), 2);
+            assert_eq!(motion.iter().sum::<i32>(), sign * 2731 * 12);
+        }
+    }
+
+    #[test]
+    fn wayland_scroll_bounds_messages_for_extreme_horizontal_input() {
+        for value in [i32::MIN, i32::MAX] {
+            let mut m = MouseState::default();
+            m.axis_discrete(1, value);
+            m.axis(1, value);
+            assert!((1..=16).contains(&m.take_pending().len()));
+            m.axis(1, value);
+            assert!((1..=16).contains(&m.take_pending().len()));
+        }
     }
 
     use super::*;
