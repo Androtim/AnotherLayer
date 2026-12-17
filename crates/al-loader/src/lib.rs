@@ -8,6 +8,7 @@ pub mod apiset;
 pub mod debug_exports;
 pub mod delay_import;
 pub mod delay_imports;
+pub mod load_config;
 pub mod pdata_isa;
 pub mod reloc;
 pub mod resources;
@@ -20,6 +21,10 @@ pub use apiset::{
 pub use delay_import::{
     find_delay_import_slot, parse_delay_imports, patch_delay_slot_in_image, resolve_delay_import,
     DelayImportDescriptor, DelayImportResolution,
+};
+pub use load_config::{
+    load_config_directory, parse_load_config, parse_load_config_from_mapped, CodeIntegrityInfo,
+    GuardFlags, LoadConfig64, DEFAULT_SECURITY_COOKIE_64,
 };
 pub use pdata_isa::{
     build_lowering_stub, emulate_clzero, emulate_extrq_imm, emulate_extrq_reg, emulate_insertq_imm,
@@ -67,6 +72,7 @@ pub const IMAGE_DIRECTORY_ENTRY_IMPORT: usize = 1;
 pub const IMAGE_DIRECTORY_ENTRY_EXCEPTION: usize = 3;
 pub const IMAGE_DIRECTORY_ENTRY_BASERELOC: usize = 5;
 pub const IMAGE_DIRECTORY_ENTRY_TLS: usize = 9;
+pub const IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG: usize = 10;
 pub const IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT: usize = 13;
 
 /// OptionalHeader `DllCharacteristics`: image can be relocated at load time (ASLR).
@@ -385,6 +391,16 @@ impl Pe64Image {
         self.optional
             .data_directories
             .get(IMAGE_DIRECTORY_ENTRY_TLS)
+            .copied()
+            .filter(DataDirectory::is_present)
+    }
+
+    /// Returns the load configuration directory entry (`DataDirectory[10]`) if present.
+    #[must_use]
+    pub fn load_config_directory(&self) -> Option<DataDirectory> {
+        self.optional
+            .data_directories
+            .get(IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG)
             .copied()
             .filter(DataDirectory::is_present)
     }
