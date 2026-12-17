@@ -194,7 +194,10 @@ pub(crate) const VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT: VkFlags = 0x0000_0080;
 pub(crate) const VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT: VkFlags = 0x0000_0100;
 pub(crate) const VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT: VkFlags = 0x0000_0200;
 pub(crate) const VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT: VkFlags = 0x0000_0400;
+pub(crate) const VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT: VkFlags = 0x0000_0002;
+pub(crate) const VK_PIPELINE_STAGE_VERTEX_SHADER_BIT: VkFlags = 0x0000_0008;
 pub(crate) const VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT: VkFlags = 0x0000_0800;
+pub(crate) const VK_ACCESS_INDIRECT_COMMAND_READ_BIT: VkFlags = 0x0000_0001;
 pub(crate) const VK_PIPELINE_STAGE_TRANSFER_BIT: VkFlags = 0x0000_1000;
 pub(crate) const VK_PIPELINE_STAGE_HOST_BIT: VkFlags = 0x0000_4000;
 
@@ -2136,6 +2139,8 @@ pub struct VulkanDevice {
     adapter_info: VulkanAdapterInfo,
     caps: RhiCapabilities,
     dynamic_rendering_enabled: bool,
+    occlusion_query_precise_enabled: bool,
+    storage_buffer_update_after_bind_enabled: bool,
     enabled_instance_extensions: Vec<String>,
     swapchain_extension_enabled: bool,
     queues: BTreeMap<u64, CommandQueueDesc>,
@@ -2221,6 +2226,8 @@ struct InitializedDevice {
     command_pool: VkCommandPool,
     compute_command_pool: VkCommandPool,
     swapchain_extension_enabled: bool,
+    occlusion_query_precise_enabled: bool,
+    storage_buffer_update_after_bind_enabled: bool,
 }
 
 impl VulkanDevice {
@@ -2372,6 +2379,8 @@ impl VulkanDevice {
             command_pool,
             compute_command_pool,
             swapchain_extension_enabled,
+            occlusion_query_precise_enabled,
+            storage_buffer_update_after_bind_enabled,
         } = initialized;
 
         let caps = RhiCapabilities {
@@ -2444,6 +2453,8 @@ impl VulkanDevice {
             adapter_info,
             caps,
             dynamic_rendering_enabled: dynamic_rendering,
+            occlusion_query_precise_enabled,
+            storage_buffer_update_after_bind_enabled,
             enabled_instance_extensions,
             swapchain_extension_enabled,
             queues: BTreeMap::new(),
@@ -2628,10 +2639,13 @@ impl VulkanDevice {
         vk12_enable.buffer_device_address =
             VkBool32::from(adapter_info.capabilities.buffer_device_address);
         vk12_enable.draw_indirect_count = VkBool32::from(adapter_info.draw_indirect_count);
+        // Spec: VUID-VkSamplerCreateInfo-addressModeU-01079 requires samplerMirrorClampToEdge.
+        vk12_enable.sampler_mirror_clamp_to_edge = vk12_avail.sampler_mirror_clamp_to_edge;
 
         // Enable core D3D12-baseline physical device features (notably robustBufferAccess so
         // speculative out-of-bounds buffer reads hoisted by HLSL/DXBC compilers return zero rather
         // than faulting the GPU).
+        // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceFeatures.html
         const CORE_D3D12_FEATURE_INDICES: &[usize] = &[
             0,  // robustBufferAccess
             1,  // fullDrawIndexUint32
@@ -2643,6 +2657,8 @@ impl VulkanDevice {
             12, // depthBiasClamp
             13, // fillModeNonSolid
             19, // samplerAnisotropy
+            22, // textureCompressionBC
+            23, // occlusionQueryPrecise (VUID-vkCmdBeginQuery-queryType-00800)
             25, // vertexPipelineStoresAndAtomics
             26, // fragmentStoresAndAtomics
             28, // shaderImageGatherExtended
@@ -2657,6 +2673,9 @@ impl VulkanDevice {
         for &idx in CORE_D3D12_FEATURE_INDICES {
             feats2_enable.features.features[idx] = feats2_avail.features.features[idx];
         }
+        let occlusion_query_precise_enabled = feats2_enable.features.features[23] != 0;
+        let storage_buffer_update_after_bind_enabled =
+            vk12_enable.descriptor_binding_storage_buffer_update_after_bind != 0;
 
         let dev_info = VkDeviceCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
@@ -2777,6 +2796,8 @@ impl VulkanDevice {
             command_pool,
             compute_command_pool,
             swapchain_extension_enabled,
+            occlusion_query_precise_enabled,
+            storage_buffer_update_after_bind_enabled,
         })
     }
 
@@ -2910,6 +2931,14 @@ impl VulkanDevice {
         self.adapter_info
             .async_transfer_queue_family
             .unwrap_or(self.adapter_info.graphics_queue_family)
+    }
+
+    pub(crate) const fn supports_occlusion_query_precise(&self) -> bool {
+        self.occlusion_query_precise_enabled
+    }
+
+    pub(crate) const fn supports_storage_buffer_update_after_bind(&self) -> bool {
+        self.storage_buffer_update_after_bind_enabled
     }
 
     pub(crate) fn find_memory_type_with_flags(

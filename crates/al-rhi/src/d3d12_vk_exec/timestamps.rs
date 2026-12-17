@@ -395,7 +395,9 @@ impl D3d12VkExecutor {
                 let slot = idx as usize;
                 if qh.pool != VK_NULL_HANDLE && slot < qh.count as usize {
                     pre_reset_unused.remove(&(hid, idx));
-                    let flags = if qtype == D3D12_QUERY_TYPE_OCCLUSION {
+                    let flags = if qtype == D3D12_QUERY_TYPE_OCCLUSION
+                        && self.vk_dev.supports_occlusion_query_precise()
+                    {
                         VK_QUERY_CONTROL_PRECISE_BIT
                     } else {
                         0
@@ -438,7 +440,9 @@ impl D3d12VkExecutor {
                 deferred.push((query_heap_id, query_type, index));
                 return;
             }
-            let flags = if query_type == D3D12_QUERY_TYPE_OCCLUSION {
+            let flags = if query_type == D3D12_QUERY_TYPE_OCCLUSION
+                && self.vk_dev.supports_occlusion_query_precise()
+            {
                 VK_QUERY_CONTROL_PRECISE_BIT
             } else {
                 0
@@ -476,7 +480,9 @@ impl D3d12VkExecutor {
                 let (_, qt, _) = deferred.remove(pos);
                 if let Some(qh) = self.query_heaps.get_mut(&query_heap_id) {
                     if qh.pool != VK_NULL_HANDLE && slot < qh.count as usize {
-                        let flags = if qt == D3D12_QUERY_TYPE_OCCLUSION {
+                        let flags = if qt == D3D12_QUERY_TYPE_OCCLUSION
+                            && self.vk_dev.supports_occlusion_query_precise()
+                        {
                             VK_QUERY_CONTROL_PRECISE_BIT
                         } else {
                             0

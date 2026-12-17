@@ -25,8 +25,8 @@ use crate::vulkan::{
     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
     VK_IMAGE_LAYOUT_UNDEFINED, VK_NULL_HANDLE, VK_PIPELINE_BIND_POINT_GRAPHICS,
-    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-    VK_SHARING_MODE_CONCURRENT, VK_SHARING_MODE_EXCLUSIVE,
+    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_SHARING_MODE_CONCURRENT, VK_SHARING_MODE_EXCLUSIVE,
     VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_VAL, VK_STRUCTURE_TYPE_RENDERING_INFO_VAL,
     VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, VK_SUCCESS,
 };
@@ -111,7 +111,9 @@ impl D3d12VkExecutor {
             D3d12ExecQueueKind::Compute => (
                 self.vk_dev.async_compute_queue(),
                 self.vk_dev.compute_command_pool(),
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                    | VK_PIPELINE_STAGE_TRANSFER_BIT
+                    | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
             ),
             D3d12ExecQueueKind::Copy => {
                 let tq = self.vk_dev.async_transfer_queue();
@@ -352,12 +354,35 @@ impl D3d12VkExecutor {
         }
 
         let tracker_val = self.exec_tracker_seqs[queue_slot] + 1;
+        let cleanup_op = |this: &Self, op: DeferredQueueOp| {
+            let dfns = this.vk_dev.device_fns();
+            let dev = this.vk_dev.vk_device();
+            this.vk_dev.free_cmd_in_pool(op.pool, op.cmd);
+            if op.desc_pool != VK_NULL_HANDLE {
+                unsafe {
+                    (this.fns.destroy_descriptor_pool)(dev, op.desc_pool, ptr::null());
+                }
+            }
+            for b in op.inline_ubos {
+                unsafe {
+                    (dfns.destroy_buffer)(dev, b.buffer, ptr::null());
+                    if b.owns_memory {
+                        (dfns.free_memory)(dev, b.memory, ptr::null());
+                    }
+                }
+            }
+        };
+
         let mut signal_pairs = vec![(self.exec_tracker_sems[queue_slot], tracker_val)];
         let mut signaled_user_fences: Vec<(u64, u64)> = Vec::new();
         for &(fid, val) in &op.signal_fences {
-            let &(sem, last_submitted) = self.fences.get(&fid).ok_or_else(|| {
-                AlError::invalid_input("rhi::d3d12_vk_exec", format!("unknown signal fence {fid}"))
-            })?;
+            let Some(&(sem, last_submitted)) = self.fences.get(&fid) else {
+                cleanup_op(self, op);
+                return Err(AlError::invalid_input(
+                    "rhi::d3d12_vk_exec",
+                    format!("unknown signal fence {fid}"),
+                ));
+            };
             let cur = self
                 .vk_dev
                 .timeline_semaphore_value(sem)
@@ -373,7 +398,7 @@ impl D3d12VkExecutor {
             self.vk_dev
                 .submit_queue_timeline(vk_queue, op.cmd, &wait_pairs, &signal_pairs)
         {
-            self.vk_dev.free_cmd_in_pool(pool, op.cmd);
+            cleanup_op(self, op);
             return Err(e);
         }
         self.exec_tracker_seqs[queue_slot] = tracker_val;
@@ -484,7 +509,7 @@ impl D3d12VkExecutor {
     pub(super) fn record_and_submit(
         &mut self,
         queue_kind: D3d12ExecQueueKind,
-        batch_pool: VkDescriptorPool,
+        batch_pool: &mut VkDescriptorPool,
         commands: &[D3d12ExecCommand],
         wait_fences: &[(u64, u64)],
         signal_fences: &[(u64, u64)],
@@ -509,7 +534,7 @@ impl D3d12VkExecutor {
 
         let vk_cmd = self.vk_dev.alloc_and_begin_cmd_in_pool(pool)?;
         let (draw_calls, compute_dispatches, vk_barriers, pending_queries) =
-            match self.record_commands(vk_cmd, queue_kind, batch_pool, commands) {
+            match self.record_commands(vk_cmd, queue_kind, *batch_pool, commands) {
                 Ok(v) => v,
                 Err(e) => {
                     self.vk_dev.free_cmd_in_pool(pool, vk_cmd);
@@ -527,11 +552,14 @@ impl D3d12VkExecutor {
         }
 
         let inline_ubos = std::mem::take(&mut self.inline_ubo_bufs);
+        // Transfer descriptor pool ownership to DeferredQueueOp before submission so a
+        // subsequent flush_ready_deferred_submits error cannot double-free an in-flight pool.
+        let owned_pool = std::mem::replace(batch_pool, VK_NULL_HANDLE);
         self.submit_or_defer_op(DeferredQueueOp {
             queue: queue_kind,
             pool,
             cmd: vk_cmd,
-            desc_pool: batch_pool,
+            desc_pool: owned_pool,
             inline_ubos,
             wait_fences: wait_fences.to_vec(),
             signal_fences: signal_fences.to_vec(),

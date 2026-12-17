@@ -16,22 +16,36 @@ impl D3d12VkExecutor {
         max_count: u32,
         stride: u32,
     ) {
+        if max_count == 0 || (arg_offset & 3) != 0 {
+            return;
+        }
         let Some(arg_b) = self.buffers.get(&arg_buf_id) else {
             return;
         };
         let eff_stride = stride.max(16);
+        if (eff_stride & 3) != 0 {
+            return;
+        }
+        let needed_bytes = u64::from(max_count - 1)
+            .saturating_mul(u64::from(eff_stride))
+            .saturating_add(16);
+        if arg_offset.saturating_add(needed_bytes) > arg_b.size_bytes {
+            return;
+        }
         if let (Some(cnt_id), Some(count_fn)) = (count_buf_id, self.fns.cmd_draw_indirect_count) {
             if let Some(cnt_b) = self.buffers.get(&cnt_id) {
-                unsafe {
-                    count_fn(
-                        vk_cmd,
-                        arg_b.buffer,
-                        arg_offset,
-                        cnt_b.buffer,
-                        count_offset,
-                        max_count.max(1),
-                        eff_stride,
-                    );
+                if (count_offset & 3) == 0 && count_offset.saturating_add(4) <= cnt_b.size_bytes {
+                    unsafe {
+                        count_fn(
+                            vk_cmd,
+                            arg_b.buffer,
+                            arg_offset,
+                            cnt_b.buffer,
+                            count_offset,
+                            max_count,
+                            eff_stride,
+                        );
+                    }
                 }
                 return;
             }
@@ -53,6 +67,9 @@ impl D3d12VkExecutor {
         max_count: u32,
         stride: u32,
     ) {
+        if max_count == 0 || (arg_offset & 3) != 0 {
+            return;
+        }
         let (Some((ib_id, ib_off, ib_fmt)), Some(arg_b)) = (cur_ib, self.buffers.get(&arg_buf_id))
         else {
             return;
@@ -60,12 +77,21 @@ impl D3d12VkExecutor {
         let Some(ib) = self.buffers.get(&ib_id) else {
             return;
         };
+        let eff_stride = stride.max(20);
+        if (eff_stride & 3) != 0 {
+            return;
+        }
+        let needed_bytes = u64::from(max_count - 1)
+            .saturating_mul(u64::from(eff_stride))
+            .saturating_add(20);
+        if arg_offset.saturating_add(needed_bytes) > arg_b.size_bytes {
+            return;
+        }
         let idx_ty = if ib_fmt == 42 {
             VK_INDEX_TYPE_UINT32
         } else {
             VK_INDEX_TYPE_UINT16
         };
-        let eff_stride = stride.max(20);
         unsafe {
             (self.vk_dev.device_fns().cmd_bind_index_buffer)(vk_cmd, ib.buffer, ib_off, idx_ty);
         }
@@ -73,16 +99,18 @@ impl D3d12VkExecutor {
             (count_buf_id, self.fns.cmd_draw_indexed_indirect_count)
         {
             if let Some(cnt_b) = self.buffers.get(&cnt_id) {
-                unsafe {
-                    count_fn(
-                        vk_cmd,
-                        arg_b.buffer,
-                        arg_offset,
-                        cnt_b.buffer,
-                        count_offset,
-                        max_count.max(1),
-                        eff_stride,
-                    );
+                if (count_offset & 3) == 0 && count_offset.saturating_add(4) <= cnt_b.size_bytes {
+                    unsafe {
+                        count_fn(
+                            vk_cmd,
+                            arg_b.buffer,
+                            arg_offset,
+                            cnt_b.buffer,
+                            count_offset,
+                            max_count,
+                            eff_stride,
+                        );
+                    }
                 }
                 return;
             }
@@ -104,9 +132,14 @@ impl D3d12VkExecutor {
         arg_buf_id: u64,
         arg_offset: u64,
     ) {
+        if (arg_offset & 3) != 0 {
+            return;
+        }
         if let Some(arg_b) = self.buffers.get(&arg_buf_id) {
-            unsafe {
-                (self.fns.cmd_dispatch_indirect)(vk_cmd, arg_b.buffer, arg_offset);
+            if arg_offset.saturating_add(12) <= arg_b.size_bytes {
+                unsafe {
+                    (self.fns.cmd_dispatch_indirect)(vk_cmd, arg_b.buffer, arg_offset);
+                }
             }
         }
     }
