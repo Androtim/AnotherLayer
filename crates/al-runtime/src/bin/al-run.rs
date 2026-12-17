@@ -33,9 +33,9 @@ use al_rhi::{
 };
 use al_runtime::{
     bind_and_prepare_pe64, execute_external_pe64_file, inspect_external_pe64_file,
-    parse_guest_args_string, run_d3d12_com_pipeline, run_dxgi_window_self_test,
-    run_full_com_pipeline, run_pe64_boot_pipeline, ExternalExecConfig, PageProtection,
-    RuntimeBindConfig,
+    inspect_prewarm_manifest, parse_guest_args_string, run_d3d12_com_pipeline,
+    run_dxgi_window_self_test, run_full_com_pipeline, run_pe64_boot_pipeline, ExternalExecConfig,
+    PageProtection, RuntimeBindConfig, RuntimeHostOptions, RuntimeHostSession,
 };
 use al_shader::{WaveTarget, SHADER_CACHE_VERSION};
 use std::env;
@@ -66,9 +66,18 @@ Usage:
   al-run --self-test-dxgi-window [--out <p>] [--png <p>] [--no-gpu]
                                                Execute 68+ live OS windowed DXGI->Vulkan 1.4 swapchain frames (SM6 DXIL + placed heap + ResizeBuffers)
   al-run --inspect <pe64-path>                 Read-only PE64 header, section, import, .reloc & .pdata ISA audit
+  al-run --prewarm-info <path.alpw>            Validate and inspect an ALPW pipeline warm-up manifest (read-only)
+  al-run --enable-plugins [--plugins-dir <dir>]
+                                               Scan optional plugins dir (upscalers, overlays, input, diagnostics; disabled by default)
+  al-run --prewarm-manifest <path.alpw>        Load and queue cached pipeline keys from an ALPW warm-up manifest at startup
   al-run --exec <path.exe> [--inspect-only] [--guest-args \"...\"] [--trace-out <json>] [--capture <png>] [--max-frames <N>] [--no-gpu] [--host-dx]
                                                Inspect or execute a real compiled external PE64 binary
-  al-run --help | -h                           Print this help message";
+  al-run --help | -h                           Print this help message
+
+Optional Host Modifiers (standalone or combined with --exec / --self-test* / --doctor):
+  --enable-plugins                             Enable opt-in plugin directory scan (default dir: ./plugins; does not auto-execute binaries)
+  --plugins-dir <dir>                          Override plugin scan directory (requires --enable-plugins)
+  --prewarm-manifest <path.alpw>               Load and validate an ALPW pipeline warm-up manifest at startup";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CliCommand {
@@ -130,6 +139,8 @@ enum CliCommand {
         png_path: Option<PathBuf>,
     },
     Inspect(PathBuf),
+    PrewarmInfo(PathBuf),
+    HostTools,
     Exec {
         path: PathBuf,
         inspect_only: bool,
@@ -143,14 +154,32 @@ enum CliCommand {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedCli {
+    command: CliCommand,
+    host_options: RuntimeHostOptions,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn parse_cli_args_from<I, S>(args: I) -> Result<CliCommand, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    parse_cli_with_host_options_from(args).map(|parsed| parsed.command)
+}
+
+fn parse_cli_with_host_options_from<I, S>(args: I) -> Result<ParsedCli, String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
     let collected: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
     if collected.is_empty() {
-        return Ok(CliCommand::Help);
+        return Ok(ParsedCli {
+            command: CliCommand::Help,
+            host_options: RuntimeHostOptions::default(),
+        });
     }
 
     let mut i = 0usize;
@@ -171,11 +200,17 @@ where
     let mut guest_args: Option<String> = None;
     let mut host_dx = false;
     let mut max_frames: Option<u64> = None;
+    let mut enable_plugins = false;
+    let mut plugins_dir: Option<PathBuf> = None;
+    let mut prewarm_manifest: Option<PathBuf> = None;
 
     while i < collected.len() {
         match collected[i].as_str() {
             "-h" | "--help" => {
-                return Ok(CliCommand::Help);
+                return Ok(ParsedCli {
+                    command: CliCommand::Help,
+                    host_options: RuntimeHostOptions::default(),
+                });
             }
             "--doctor" => {
                 if cmd.is_some() {
@@ -457,13 +492,82 @@ where
                 max_frames = Some(parsed.max(1));
                 i += 2;
             }
+            "--enable-plugins" => {
+                enable_plugins = true;
+                i += 1;
+            }
+            "--plugins-dir" => {
+                let p = collected
+                    .get(i + 1)
+                    .ok_or_else(|| "--plugins-dir requires a <dir> argument".to_owned())?;
+                if p.starts_with('-') {
+                    return Err(format!(
+                        "--plugins-dir expected a directory path, got `{p}`"
+                    ));
+                }
+                plugins_dir = Some(PathBuf::from(p));
+                i += 2;
+            }
+            "--prewarm-manifest" => {
+                let p = collected
+                    .get(i + 1)
+                    .ok_or_else(|| "--prewarm-manifest requires a <path> argument".to_owned())?;
+                if p.starts_with('-') {
+                    return Err(format!(
+                        "--prewarm-manifest expected a file path, got `{p}`"
+                    ));
+                }
+                prewarm_manifest = Some(PathBuf::from(p));
+                i += 2;
+            }
+            "--prewarm-info" => {
+                if cmd.is_some() {
+                    return Err("specify only one command mode".to_owned());
+                }
+                let p = collected
+                    .get(i + 1)
+                    .ok_or_else(|| "--prewarm-info requires a <path> argument".to_owned())?;
+                if p.starts_with('-') {
+                    return Err(format!("--prewarm-info expected a file path, got `{p}`"));
+                }
+                cmd = Some(CliCommand::PrewarmInfo(PathBuf::from(p)));
+                i += 2;
+            }
             other => return Err(format!("unknown argument `{other}`\n\n{HELP_TEXT}")),
         }
     }
 
+    if !enable_plugins && plugins_dir.is_some() {
+        return Err(
+            "--plugins-dir requires --enable-plugins (plugins are disabled by default)".to_owned(),
+        );
+    }
+
+    let host_options = RuntimeHostOptions {
+        enable_plugins,
+        plugins_dir,
+        prewarm_manifest,
+        prewarm_save_on_shutdown: false,
+    };
+
+    if cmd.is_none() && host_options.any_active() {
+        cmd = Some(CliCommand::HostTools);
+    }
+
+    if matches!(
+        cmd,
+        Some(CliCommand::Inspect(_)) | Some(CliCommand::PrewarmInfo(_))
+    ) && host_options.any_active()
+    {
+        return Err(
+            "--enable-plugins and --prewarm-manifest cannot be combined with --inspect or --prewarm-info"
+                .to_owned(),
+        );
+    }
+
     let has_exec_opts = inspect_only || guest_args.is_some() || host_dx || max_frames.is_some();
 
-    match cmd {
+    let resolved_cmd = match cmd {
         Some(CliCommand::CompatReport { .. }) => {
             if has_demo_opts || capture_path.is_some() {
                 Err("--demo-frames/--width/--height/--present-mode/--fps/--capture require --demo-window".to_owned())
@@ -678,7 +782,12 @@ where
             }
         }
         None => Err(HELP_TEXT.to_owned()),
-    }
+    }?;
+
+    Ok(ParsedCli {
+        command: resolved_cmd,
+        host_options,
+    })
 }
 
 fn detect_host_cpu_features() -> HostCpuFeatures {
@@ -2975,19 +3084,79 @@ fn run_exec(
     }
 }
 
-fn main() -> ExitCode {
-    match parse_cli_args_from(env::args().skip(1)) {
-        Ok(CliCommand::Help) => {
-            println!("{HELP_TEXT}");
+fn run_prewarm_info(path: &Path) -> ExitCode {
+    match inspect_prewarm_manifest(path) {
+        Ok(summary) => {
+            println!("{}", summary.format_summary());
             ExitCode::SUCCESS
         }
-        Ok(CliCommand::Doctor) => run_doctor(),
-        Ok(CliCommand::CompatReport {
+        Err(err) => {
+            eprintln!("al-run --prewarm-info: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let parsed = match parse_cli_with_host_options_from(env::args().skip(1)) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match parsed.command {
+        CliCommand::Help => {
+            println!("{HELP_TEXT}");
+            return ExitCode::SUCCESS;
+        }
+        CliCommand::PrewarmInfo(ref path) => {
+            return run_prewarm_info(path);
+        }
+        _ => {}
+    }
+
+    let json_stdout = matches!(
+        parsed.command,
+        CliCommand::CompatReport {
+            json_only: true,
+            ..
+        } | CliCommand::Exec {
+            inspect_only: true,
+            json_only: true,
+            ..
+        }
+    );
+
+    let host_session = match RuntimeHostSession::start(&parsed.host_options) {
+        Ok(session) => session,
+        Err(err) => {
+            eprintln!("al-run host startup failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if parsed.host_options.any_active() {
+        let banner = host_session.format_startup_banner();
+        if !banner.is_empty() {
+            if json_stdout {
+                eprintln!("{banner}");
+            } else {
+                println!("{banner}");
+            }
+        }
+    }
+
+    let exit_code = match parsed.command {
+        CliCommand::Help | CliCommand::PrewarmInfo(_) => unreachable!(),
+        CliCommand::HostTools => ExitCode::SUCCESS,
+        CliCommand::Doctor => run_doctor(),
+        CliCommand::CompatReport {
             json_only,
             out_path,
             no_save,
-        }) => run_compat_report(json_only, out_path.as_deref(), no_save),
-        Ok(CliCommand::DemoWindow {
+        } => run_compat_report(json_only, out_path.as_deref(), no_save),
+        CliCommand::DemoWindow {
             demo_frames,
             width,
             height,
@@ -2996,7 +3165,7 @@ fn main() -> ExitCode {
             capture_path,
             out_path,
             no_save,
-        }) => run_demo_window(
+        } => run_demo_window(
             demo_frames,
             width,
             height,
@@ -3006,7 +3175,7 @@ fn main() -> ExitCode {
             out_path,
             no_save,
         ),
-        Ok(CliCommand::QuickTest {
+        CliCommand::QuickTest {
             demo_frames,
             width,
             height,
@@ -3015,7 +3184,7 @@ fn main() -> ExitCode {
             capture_path,
             out_path,
             no_save,
-        }) => run_quick_or_full_test(
+        } => run_quick_or_full_test(
             false,
             demo_frames,
             width,
@@ -3026,7 +3195,7 @@ fn main() -> ExitCode {
             out_path,
             no_save,
         ),
-        Ok(CliCommand::FullTest {
+        CliCommand::FullTest {
             demo_frames,
             width,
             height,
@@ -3035,7 +3204,7 @@ fn main() -> ExitCode {
             capture_path,
             out_path,
             no_save,
-        }) => run_quick_or_full_test(
+        } => run_quick_or_full_test(
             true,
             demo_frames,
             width,
@@ -3046,27 +3215,27 @@ fn main() -> ExitCode {
             out_path,
             no_save,
         ),
-        Ok(CliCommand::SelfTest) => run_self_test(),
-        Ok(CliCommand::SelfTestPe64 { live_gpu, out_path }) => {
+        CliCommand::SelfTest => run_self_test(),
+        CliCommand::SelfTestPe64 { live_gpu, out_path } => {
             run_self_test_pe64(live_gpu, out_path.as_deref())
         }
-        Ok(CliCommand::SelfTestD3d12Com {
+        CliCommand::SelfTestD3d12Com {
             live_gpu,
             out_path,
             png_path,
-        }) => run_self_test_d3d12_com(live_gpu, out_path.as_deref(), png_path.as_deref()),
-        Ok(CliCommand::SelfTestFullCom {
+        } => run_self_test_d3d12_com(live_gpu, out_path.as_deref(), png_path.as_deref()),
+        CliCommand::SelfTestFullCom {
             live_gpu,
             out_path,
             png_path,
-        }) => run_self_test_full_com(live_gpu, out_path.as_deref(), png_path.as_deref()),
-        Ok(CliCommand::SelfTestDxgiWindow {
+        } => run_self_test_full_com(live_gpu, out_path.as_deref(), png_path.as_deref()),
+        CliCommand::SelfTestDxgiWindow {
             live_gpu,
             out_path,
             png_path,
-        }) => run_self_test_dxgi_window(live_gpu, out_path.as_deref(), png_path.as_deref()),
-        Ok(CliCommand::Inspect(path)) => run_inspect(&path),
-        Ok(CliCommand::Exec {
+        } => run_self_test_dxgi_window(live_gpu, out_path.as_deref(), png_path.as_deref()),
+        CliCommand::Inspect(path) => run_inspect(&path),
+        CliCommand::Exec {
             path,
             inspect_only,
             guest_args,
@@ -3076,7 +3245,7 @@ fn main() -> ExitCode {
             out_path,
             capture_path,
             max_frames,
-        }) => run_exec(
+        } => run_exec(
             &path,
             inspect_only,
             guest_args.as_deref(),
@@ -3087,8 +3256,21 @@ fn main() -> ExitCode {
             capture_path.as_deref(),
             max_frames,
         ),
-        Err(msg) => {
-            eprintln!("{msg}");
+    };
+
+    match host_session.finish() {
+        Ok(shutdown) => {
+            if let Some(summary) = shutdown.format_summary() {
+                if json_stdout {
+                    eprintln!("{summary}");
+                } else {
+                    println!("{summary}");
+                }
+            }
+            exit_code
+        }
+        Err(err) => {
+            eprintln!("al-run host shutdown failed: {err}");
             ExitCode::FAILURE
         }
     }
@@ -3300,6 +3482,87 @@ mod tests {
         assert!(parse_cli_args_from(["--exec", "app.exe", "--json"]).is_err());
         assert!(parse_cli_args_from(["--unknown-flag"]).is_err());
         assert!(parse_cli_args_from(["--doctor", "--self-test"]).is_err());
+    }
+
+    #[test]
+    fn parses_opt_in_plugin_and_prewarm_manifest_cli_flags() {
+        let default_doctor = parse_cli_with_host_options_from(["--doctor"]).unwrap();
+        assert_eq!(default_doctor.command, CliCommand::Doctor);
+        assert_eq!(default_doctor.host_options, RuntimeHostOptions::default());
+        assert!(!default_doctor.host_options.enable_plugins);
+
+        let plugins_only = parse_cli_with_host_options_from(["--enable-plugins"]).unwrap();
+        assert_eq!(plugins_only.command, CliCommand::HostTools);
+        assert!(plugins_only.host_options.enable_plugins);
+        assert_eq!(plugins_only.host_options.plugins_dir, None);
+        assert_eq!(plugins_only.host_options.prewarm_manifest, None);
+
+        let plugins_custom = parse_cli_with_host_options_from([
+            "--enable-plugins",
+            "--plugins-dir",
+            "custom_plugins",
+            "--prewarm-manifest",
+            "cache.alpw",
+        ])
+        .unwrap();
+        assert_eq!(plugins_custom.command, CliCommand::HostTools);
+        assert_eq!(
+            plugins_custom.host_options,
+            RuntimeHostOptions {
+                enable_plugins: true,
+                plugins_dir: Some(PathBuf::from("custom_plugins")),
+                prewarm_manifest: Some(PathBuf::from("cache.alpw")),
+                prewarm_save_on_shutdown: false,
+            }
+        );
+
+        let exec_with_host = parse_cli_with_host_options_from([
+            "--exec",
+            "app.exe",
+            "--no-gpu",
+            "--enable-plugins",
+            "--plugins-dir",
+            "ext_plugins",
+            "--prewarm-manifest",
+            "app.alpw",
+        ])
+        .unwrap();
+        assert!(matches!(exec_with_host.command, CliCommand::Exec { .. }));
+        assert!(exec_with_host.host_options.enable_plugins);
+        assert_eq!(
+            exec_with_host.host_options.plugins_dir,
+            Some(PathBuf::from("ext_plugins"))
+        );
+        assert_eq!(
+            exec_with_host.host_options.prewarm_manifest,
+            Some(PathBuf::from("app.alpw"))
+        );
+
+        let prewarm_info =
+            parse_cli_with_host_options_from(["--prewarm-info", "app.alpw"]).unwrap();
+        assert_eq!(
+            prewarm_info.command,
+            CliCommand::PrewarmInfo(PathBuf::from("app.alpw"))
+        );
+
+        assert!(parse_cli_with_host_options_from(["--plugins-dir", "p"]).is_err());
+        assert!(parse_cli_with_host_options_from(["--enable-plugins", "--plugins-dir"]).is_err());
+        assert!(parse_cli_with_host_options_from(["--prewarm-manifest"]).is_err());
+        assert!(parse_cli_with_host_options_from(["--prewarm-info"]).is_err());
+        assert!(parse_cli_with_host_options_from(["--prewarm-info", "--doctor"]).is_err());
+        assert!(
+            parse_cli_with_host_options_from(["--inspect", "a.exe", "--enable-plugins"]).is_err()
+        );
+        assert!(
+            parse_cli_with_host_options_from(["--prewarm-info", "a.alpw", "--enable-plugins"])
+                .is_err()
+        );
+
+        assert!(HELP_TEXT.contains("--enable-plugins"));
+        assert!(HELP_TEXT.contains("--plugins-dir"));
+        assert!(HELP_TEXT.contains("--prewarm-manifest"));
+        assert!(HELP_TEXT.contains("--prewarm-info"));
+        assert!(HELP_TEXT.contains("upscalers, overlays, input, diagnostics"));
     }
 
     #[test]

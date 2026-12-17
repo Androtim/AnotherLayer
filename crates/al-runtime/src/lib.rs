@@ -19,6 +19,7 @@ pub mod linux_abi;
 pub mod m7_full_stack;
 pub mod mapper;
 pub mod pe64_boot;
+pub mod plugin_host;
 pub mod seh;
 
 pub use al_rhi::{
@@ -52,5 +53,11 @@ pub use m7_full_stack::{
 pub use mapper::{ExecutableThunkArena, MappedPe64Image, MappedSectionProtection, PageProtection};
 pub use pe64_boot::{
     build_realistic_boot_pe64, run_pe64_boot_pipeline, Pe64BootReport, Pe64BootRunOutput,
+};
+pub use plugin_host::{
+    format_rejection_reason, inspect_prewarm_manifest, PluginHost, PluginHostConfig,
+    PluginStartupSummary, PrewarmEntryPreview, PrewarmHost, PrewarmManifestSummary,
+    PrewarmStartupReport, RuntimeHostOptions, RuntimeHostSession, RuntimeHostShutdownSummary,
+    DEFAULT_PLUGINS_DIR,
 };
 pub use seh::{RuntimeFunctionEntry, SehUnwindTable};
