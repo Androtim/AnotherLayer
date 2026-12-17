@@ -395,6 +395,10 @@ fn classify_known_symbol(module_stem: &str, name: &str) -> Option<ImportResoluti
         }
     }
 
+    if let Some(res) = crate::win64_os_ext::classify_win64_os_symbol(module_stem, name) {
+        return Some(res);
+    }
+
     // D3DCompiler HLSL -> DXBC HLE symbols
     if matches!(
         module_stem,

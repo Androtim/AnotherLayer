@@ -6605,6 +6605,9 @@ unsafe fn create_window_common(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(hwnd);
     register_linux_virtual_hwnd(hwnd, &title, eff_w, eff_h, env.live_gpu);
+    al_hle::win64_os_ext::default_os_ext()
+        .engine_ui
+        .note_window_created(hwnd);
 
     if wndproc != 0 {
         let mut cs = Win64CreateStruct {
@@ -6759,6 +6762,9 @@ unsafe extern "win64" fn hle_destroy_window(hwnd: *mut c_void) -> i32 {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .retain(|&x| x != h);
     unregister_linux_virtual_hwnd(h);
+    al_hle::win64_os_ext::default_os_ext()
+        .engine_ui
+        .note_window_destroyed(h);
     i32::from(env.windows.destroy_window(h, &env.recorder))
 }
 
@@ -12577,6 +12583,56 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("user32.dll", "MessageBoxW"),
     ("user32.dll", "MessageBoxA"),
     ("advapi32.dll", "AllocateLocallyUniqueId"),
+    ("comdlg32.dll", "GetOpenFileNameA"),
+    ("comdlg32.dll", "GetSaveFileNameA"),
+    ("uiautomationcore.dll", "UiaHostProviderFromHwnd"),
+    ("uiautomationcore.dll", "UiaLookupId"),
+    ("uiautomationcore.dll", "UiaRaiseAutomationEvent"),
+    (
+        "uiautomationcore.dll",
+        "UiaRaiseAutomationPropertyChangedEvent",
+    ),
+    ("uiautomationcore.dll", "UiaReturnRawElementProvider"),
+    ("uiautomationcore.dll", "UiaGetReservedMixedAttributeValue"),
+    ("uiautomationcore.dll", "UiaGetReservedNotSupportedValue"),
+    ("user32.dll", "MonitorFromWindow"),
+    ("user32.dll", "GetMonitorInfoW"),
+    ("user32.dll", "GetMonitorInfoA"),
+    ("user32.dll", "EnumDisplayMonitors"),
+    ("user32.dll", "GetForegroundWindow"),
+    ("user32.dll", "MsgWaitForMultipleObjects"),
+    ("user32.dll", "SetTimer"),
+    ("user32.dll", "KillTimer"),
+    ("user32.dll", "RegisterRawInputDevices"),
+    ("user32.dll", "GetRawInputData"),
+    ("user32.dll", "ClientToScreen"),
+    ("user32.dll", "GetWindow"),
+    ("user32.dll", "SetCapture"),
+    ("user32.dll", "ReleaseCapture"),
+    ("user32.dll", "SetCursorPos"),
+    ("user32.dll", "WaitForInputIdle"),
+    ("user32.dll", "FillRect"),
+    ("shcore.dll", "GetDpiForMonitor"),
+    ("shcore.dll", "SetProcessDpiAwareness"),
+    ("dwmapi.dll", "DwmGetWindowAttribute"),
+    ("dwmapi.dll", "DwmSetWindowAttribute"),
+    ("kernel32.dll", "CreateEventExA"),
+    ("kernel32.dll", "VerifyVersionInfoW"),
+    ("kernel32.dll", "VerSetConditionMask"),
+    ("kernel32.dll", "GetEnvironmentStringsW"),
+    ("kernel32.dll", "FreeEnvironmentStringsW"),
+    ("kernel32.dll", "GetTimeZoneInformation"),
+    ("kernel32.dll", "GetDynamicTimeZoneInformation"),
+    ("kernel32.dll", "GlobalMemoryStatusEx"),
+    ("kernel32.dll", "GetSystemDirectoryA"),
+    ("kernel32.dll", "GetSystemDirectoryW"),
+    ("kernel32.dll", "GetThreadGroupAffinity"),
+    ("kernel32.dll", "VirtualUnlock"),
+    ("oleaut32.dll", "SysAllocString"),
+    ("oleaut32.dll", "SysFreeString"),
+    ("oleaut32.dll", "SysStringLen"),
+    ("oleaut32.dll", "VariantInit"),
+    ("oleaut32.dll", "VariantClear"),
 ];
 
 fn count_linux_wx_violations(mapped: &MappedPe64Image, arena: &ExecutableThunkArena) -> u64 {
@@ -12900,7 +12956,12 @@ pub(super) fn run_native_linux64(
         "advapi32.dll",
         "ole32.dll",
         "combase.dll",
+        "oleaut32.dll",
         "shell32.dll",
+        "shcore.dll",
+        "dwmapi.dll",
+        "comdlg32.dll",
+        "uiautomationcore.dll",
         "d3d12.dll",
         "d3d12_x.dll",
         "d3d12_xs.dll",
@@ -13133,7 +13194,21 @@ pub(super) fn run_native_linux64(
         )
     })?;
 
-    // 5. Install ACTIVE_ENV + SIGSEGV/SIGBUS bridge + execute guest main thread with GuestTeb
+    // 5. Install ACTIVE_ENV + OS extension hooks + SIGSEGV/SIGBUS bridge + execute guest main thread
+    struct OsExtRuntimeGuard;
+    impl Drop for OsExtRuntimeGuard {
+        fn drop(&mut self) {
+            al_hle::win64_os_ext::default_os_ext().detach_runtime_hooks();
+        }
+    }
+    let os_ext = al_hle::win64_os_ext::default_os_ext();
+    os_ext.attach_vfs(Arc::clone(&env.vfs));
+    os_ext.attach_recorder(Arc::new(env.recorder.clone()));
+    os_ext.attach_threading(Arc::clone(&env.threading));
+    os_ext.attach_windows(Arc::clone(&env.windows));
+    os_ext.attach_last_error_setter(Some(set_last_error));
+    let _os_ext_guard = OsExtRuntimeGuard;
+
     {
         let mut active = ACTIVE_ENV
             .lock()
@@ -13251,6 +13326,7 @@ pub(super) fn run_native_linux64(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *active = None;
     }
+    drop(_os_ext_guard);
 
     let thread_exit_code = thread_ret?;
     let guest_exit_code = if env.guest_exited.load(Ordering::Acquire) {

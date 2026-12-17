@@ -25,6 +25,7 @@ macro_rules! win64_abi_fn {
 
 pub mod advapi32;
 pub mod bcrypt;
+pub mod engine_ui_sys;
 pub mod mfplat;
 pub mod ole32;
 pub mod shell32;
@@ -71,7 +72,7 @@ pub const NTSTATUS_NOT_SUPPORTED: i32 = 0xC000_00BBu32 as i32;
 pub const NTSTATUS_NOT_FOUND: i32 = 0xC000_0225u32 as i32;
 
 /// Combined per-instance Win64 OS HLE context covering `advapi32`, `bcrypt`, `ole32`/`combase`,
-/// `shell32`/`shlwapi`, and `mfplat`.
+/// `shell32`/`shlwapi`, `mfplat`, and Win64 engine UI/system extensions.
 #[derive(Debug)]
 pub struct Win64OsExtContext {
     pub advapi32: advapi32::Advapi32State,
@@ -79,6 +80,7 @@ pub struct Win64OsExtContext {
     pub com: ole32::ComRuntimeState,
     pub shell: shell32::ShellSandboxState,
     pub mfplat: mfplat::MfPlatState,
+    pub engine_ui: engine_ui_sys::EngineUiSysState,
     recorder: RwLock<Option<Arc<FlightRecorder>>>,
 }
 
@@ -98,12 +100,14 @@ impl Win64OsExtContext {
             com: ole32::ComRuntimeState::new(),
             shell: shell32::ShellSandboxState::new(),
             mfplat: mfplat::MfPlatState::new(),
+            engine_ui: engine_ui_sys::EngineUiSysState::new(),
             recorder: RwLock::new(None),
         }
     }
 
     /// Attaches an optional [`FlightRecorder`] for HLE call telemetry.
     pub fn attach_recorder(&self, recorder: Arc<FlightRecorder>) {
+        self.engine_ui.attach_recorder(Arc::clone(&recorder));
         *self
             .recorder
             .write()
@@ -113,6 +117,30 @@ impl Win64OsExtContext {
     /// Attaches a sandboxed [`VfsRouter`] for `PathFileExistsW`.
     pub fn attach_vfs(&self, vfs: Arc<VfsRouter>) {
         self.shell.attach_vfs(vfs);
+    }
+
+    /// Attaches a [`crate::threading::ThreadingRuntime`] for `CreateEventExA` / `MsgWaitForMultipleObjects`.
+    pub fn attach_threading(&self, threading: Arc<crate::threading::ThreadingRuntime>) {
+        self.engine_ui.attach_threading(threading);
+    }
+
+    /// Attaches a [`crate::window::WindowRuntime`] for monitor/focus/DWM/timer integration.
+    pub fn attach_windows(&self, windows: Arc<crate::window::WindowRuntime>) {
+        self.engine_ui.attach_windows(windows);
+    }
+
+    /// Attaches an optional guest `SetLastError` callback.
+    pub fn attach_last_error_setter(&self, setter: Option<fn(u32)>) {
+        self.engine_ui.attach_last_error_setter(setter);
+    }
+
+    /// Detaches runtime-scoped hooks when guest execution exits.
+    pub fn detach_runtime_hooks(&self) {
+        self.engine_ui.detach_runtime_hooks();
+        *self
+            .recorder
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     pub(crate) fn recorder(&self) -> Option<&FlightRecorder> {
@@ -188,6 +216,66 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
         ("mfplat.dll", "MFCreateAttributes" | "MFCreateMediaType" | "MFCreateAsyncResult") => {
             Some(ImportResolution::HleStubbed)
         }
+        ("comdlg32.dll", "GetOpenFileNameA" | "GetSaveFileNameA") => {
+            Some(ImportResolution::HleStubbed)
+        }
+        (
+            "uiautomationcore.dll",
+            "UiaHostProviderFromHwnd"
+            | "UiaLookupId"
+            | "UiaRaiseAutomationEvent"
+            | "UiaRaiseAutomationPropertyChangedEvent"
+            | "UiaReturnRawElementProvider"
+            | "UiaGetReservedMixedAttributeValue"
+            | "UiaGetReservedNotSupportedValue",
+        ) => Some(ImportResolution::HleStubbed),
+        (
+            "user32.dll",
+            "MonitorFromWindow"
+            | "GetMonitorInfoW"
+            | "GetMonitorInfoA"
+            | "EnumDisplayMonitors"
+            | "GetForegroundWindow"
+            | "MsgWaitForMultipleObjects"
+            | "SetTimer"
+            | "KillTimer"
+            | "RegisterRawInputDevices"
+            | "GetRawInputData"
+            | "ClientToScreen"
+            | "GetWindow"
+            | "SetCapture"
+            | "ReleaseCapture"
+            | "SetCursorPos"
+            | "FillRect",
+        ) => Some(ImportResolution::HleImplemented),
+        ("user32.dll", "WaitForInputIdle") => Some(ImportResolution::HleStubbed),
+        ("shcore.dll", "GetDpiForMonitor" | "SetProcessDpiAwareness") => {
+            Some(ImportResolution::HleImplemented)
+        }
+        ("dwmapi.dll", "DwmGetWindowAttribute" | "DwmSetWindowAttribute") => {
+            Some(ImportResolution::HleImplemented)
+        }
+        (
+            "kernel32.dll" | "kernelbase.dll",
+            "GetModuleHandleExW"
+            | "GetModuleHandleExA"
+            | "CreateEventExA"
+            | "VerifyVersionInfoW"
+            | "VerSetConditionMask"
+            | "GetEnvironmentStringsW"
+            | "FreeEnvironmentStringsW"
+            | "GetTimeZoneInformation"
+            | "GetDynamicTimeZoneInformation"
+            | "GlobalMemoryStatusEx"
+            | "GetSystemDirectoryA"
+            | "GetSystemDirectoryW"
+            | "GetThreadGroupAffinity"
+            | "VirtualUnlock",
+        ) => Some(ImportResolution::HleImplemented),
+        (
+            "oleaut32.dll",
+            "SysAllocString" | "SysFreeString" | "SysStringLen" | "VariantInit" | "VariantClear",
+        ) => Some(ImportResolution::HleImplemented),
         _ => None,
     }
 }
@@ -202,6 +290,14 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
         "ole32.dll" | "combase.dll" => ole32::lookup_export(&canonical, sym_name),
         "shell32.dll" | "shlwapi.dll" => shell32::lookup_export(&canonical, sym_name),
         "mfplat.dll" => mfplat::lookup_export(sym_name),
+        "comdlg32.dll"
+        | "uiautomationcore.dll"
+        | "user32.dll"
+        | "shcore.dll"
+        | "dwmapi.dll"
+        | "kernel32.dll"
+        | "kernelbase.dll"
+        | "oleaut32.dll" => engine_ui_sys::lookup_export(&canonical, sym_name),
         _ => None,
     }
 }
