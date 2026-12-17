@@ -21,16 +21,19 @@ pub use delay_import::{
 pub use pdata_isa::{
     build_lowering_stub, emulate_clzero, emulate_extrq_imm, emulate_extrq_reg, emulate_insertq_imm,
     emulate_insertq_reg, lookup_runtime_function, normalize_runtime_functions,
-    parse_runtime_functions, parse_unwind_info, rewrite_amd_isa_in_mapped_image,
-    scan_code_buffer_amd_isa, scan_pdata_amd_isa, AmdIsaDetail, DetectedAmdInsn, IsaRewritePlan,
-    PdataIsaScanReport, RewriteSite, RewriteStrategy, RuntimeFunction, UnwindCode,
-    UnwindInfoHeader,
+    parse_runtime_functions, parse_unwind_info, resolve_unwind_info,
+    rewrite_amd_isa_in_mapped_image, scan_code_buffer_amd_isa, scan_pdata_amd_isa, AmdIsaDetail,
+    DetectedAmdInsn, IsaRewritePlan, PdataIsaScanReport, RewriteSite, RewriteStrategy,
+    RuntimeFunction, UnwindCode, UnwindInfoHeader,
 };
 pub use reloc::{
     apply_base_relocations, choose_aslr_base, parse_base_relocations, BaseRelocationBlock,
     BaseRelocationEntry, BaseRelocationTable, RelocationApplyReport, RelocationType,
 };
-pub use tls::{parse_static_tls, ImageTlsDirectory64, StaticTlsPlan, TlsSlotManager};
+pub use tls::{
+    parse_static_tls, parse_static_tls_from_mapped, ImageTlsDirectory64, StaticTlsPlan,
+    TlsSlotManager,
+};
 
 use al_core::{AlError, FlightRecorder};
 
@@ -149,6 +152,11 @@ impl SectionHeader {
     /// Translates an RVA within this section to a raw file offset if backed by file bytes.
     #[must_use]
     pub fn rva_to_file_offset(&self, rva: u32) -> Option<usize> {
+        // Spec: PE/COFF Section Table — `PointerToRawData == 0` means the section contains
+        // only uninitialized data (no file backing).
+        if self.pointer_to_raw_data == 0 || self.size_of_raw_data == 0 {
+            return None;
+        }
         let span = self.mapped_span();
         if rva < self.virtual_address {
             return None;
@@ -434,16 +442,37 @@ impl Pe64Image {
         mapped[..hdr_copy].copy_from_slice(&bytes[..hdr_copy]);
 
         for sec in &self.sections {
-            if sec.size_of_raw_data == 0 {
+            let va_start = sec.virtual_address as usize;
+            let virt_len = sec.virtual_size as usize;
+            if virt_len > 0 {
+                let va_virt_end = va_start.checked_add(virt_len).ok_or_else(|| {
+                    AlError::parse(
+                        "pe64",
+                        format!("section {} virtual span overflow", sec.name),
+                    )
+                })?;
+                if va_virt_end > image_len {
+                    return Err(AlError::parse(
+                        "pe64",
+                        format!("section {} exceeds size_of_image bounds", sec.name),
+                    ));
+                }
+            }
+            if sec.size_of_raw_data == 0 || sec.pointer_to_raw_data == 0 {
                 continue;
             }
             let raw_start = sec.pointer_to_raw_data as usize;
             let raw_len = sec.size_of_raw_data as usize;
-            let raw_end = raw_start.checked_add(raw_len).ok_or_else(|| {
+            // Spec: PE/COFF Section Table — when VirtualSize > 0 and VirtualSize < SizeOfRawData
+            // (FileAlignment padding), only copy up to VirtualSize bytes into the mapped image.
+            let copy_len = if virt_len > 0 {
+                raw_len.min(virt_len)
+            } else {
+                raw_len
+            };
+            let raw_end = raw_start.checked_add(copy_len).ok_or_else(|| {
                 AlError::parse("pe64", format!("section {} raw offset overflow", sec.name))
             })?;
-            let va_start = sec.virtual_address as usize;
-            let copy_len = raw_len.min(sec.mapped_span() as usize);
             let va_end = va_start.checked_add(copy_len).ok_or_else(|| {
                 AlError::parse(
                     "pe64",
@@ -462,7 +491,7 @@ impl Pe64Image {
                     format!("section {} exceeds size_of_image bounds", sec.name),
                 )
             })?;
-            dst.copy_from_slice(&src[..copy_len]);
+            dst.copy_from_slice(src);
         }
 
         if let Some(rec) = recorder {
@@ -503,7 +532,7 @@ pub fn run_m1_loader_pipeline(
         recorder,
     )?;
 
-    let tls_plan = parse_static_tls(bytes, &pe, recorder)?;
+    let tls_plan = parse_static_tls_from_mapped(&mapped, &pe, target_base, recorder)?;
     if let Some(plan) = &tls_plan {
         let mgr = TlsSlotManager::new(plan.clone(), 0);
         mgr.install_index_in_image(&mut mapped)?;
@@ -549,6 +578,7 @@ fn parse_imports(
     })?;
 
     let mut entries = Vec::new();
+    let mut terminated = false;
     for _ in 0..MAX_IMPORT_DESCRIPTORS {
         if desc_off.saturating_add(IMPORT_DESCRIPTOR_SIZE) > bytes.len() {
             return Err(AlError::parse(
@@ -563,12 +593,10 @@ fn parse_imports(
         let name_rva = read_u32(bytes, desc_off + 12)?;
         let first_thunk_rva = read_u32(bytes, desc_off + 16)?;
 
-        if original_first_thunk_rva == 0
-            && time_date_stamp == 0
-            && forwarder_chain == 0
-            && name_rva == 0
-            && first_thunk_rva == 0
-        {
+        // Spec: PE/COFF Import Directory / Windows LdrpSnapModule terminates on Name == 0
+        // or when both OriginalFirstThunk and FirstThunk are 0.
+        if name_rva == 0 || (original_first_thunk_rva == 0 && first_thunk_rva == 0) {
+            terminated = true;
             break;
         }
 
@@ -604,6 +632,13 @@ fn parse_imports(
         desc_off += IMPORT_DESCRIPTOR_SIZE;
     }
 
+    if !terminated {
+        return Err(AlError::parse(
+            "pe64",
+            "import descriptor table exceeded safety limit without terminator",
+        ));
+    }
+
     Ok(entries)
 }
 
@@ -620,9 +655,11 @@ pub(crate) fn parse_thunk_table64(
     })?;
 
     let mut symbols = Vec::new();
+    let mut terminated = false;
     for _ in 0..MAX_THUNKS_PER_DLL {
         let entry = read_u64(bytes, thunk_off)?;
         if entry == 0 {
+            terminated = true;
             break;
         }
         if (entry & IMAGE_ORDINAL_FLAG64) != 0 {
@@ -642,6 +679,13 @@ pub(crate) fn parse_thunk_table64(
             symbols.push(ImportSymbol::ByName { hint, name });
         }
         thunk_off += 8;
+    }
+
+    if !terminated {
+        return Err(AlError::parse(
+            "pe64",
+            "import thunk table exceeded safety limit without terminator",
+        ));
     }
 
     Ok(symbols)
