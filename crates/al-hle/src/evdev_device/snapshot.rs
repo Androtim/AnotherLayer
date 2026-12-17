@@ -12,7 +12,7 @@ use std::os::fd::AsRawFd;
 
 // Spec: https://docs.kernel.org/userspace-api/ioctl/ioctl-decoding.html
 // Spec: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/uapi/linux/input.h
-fn query<const N: usize>(file: &File, number: u16) -> io::Result<[u8; N]> {
+pub(super) fn query<const N: usize>(file: &File, number: u16) -> io::Result<[u8; N]> {
     use std::ffi::{c_int, c_ulong};
     extern "C" {
         fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
@@ -22,17 +22,14 @@ fn query<const N: usize>(file: &File, number: u16) -> io::Result<[u8; N]> {
     assert!(number < 256 && N < 1 << 14);
     let request =
         (2 << 30) | ((N as c_ulong) << 16) | (c_ulong::from(b'E') << 8) | c_ulong::from(number);
-    loop {
+    super::rumble::retry(|| {
         // SAFETY: File owns the fd throughout. These output-only evdev
         // requests encode the exact capacity of the live writable buffer.
         if unsafe { ioctl(file.as_raw_fd(), request, bytes.as_mut_ptr()) } >= 0 {
             return Ok(bytes);
         }
-        let err = io::Error::last_os_error();
-        if err.kind() != io::ErrorKind::Interrupted {
-            return Err(err);
-        }
-    }
+        Err(io::Error::last_os_error())
+    })
 }
 
 // Nine 64-bit words include BTN_DPAD_RIGHT.
@@ -70,22 +67,31 @@ fn xbox_letters(id: [u8; 8]) -> bool {
         || (bus, vendor, product) == (0x03, 0x045e, 0x028e)
 }
 
+pub(super) fn gamepad_axes(file: &File) -> io::Result<u64> {
+    // Spec: https://docs.kernel.org/input/event-codes.html (EVIOCGBIT, EVIOCGKEY)
+    let supported = keys(file, 0x20 + EV_KEY)?;
+    let abs = match query(file, 0x20 + EV_ABS) {
+        Ok(bits) => u64::from_ne_bytes(bits),
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => 0,
+        Err(e) => return Err(e),
+    };
+    validate_gamepad(&supported, abs)
+}
+
+pub(super) fn validate_gamepad(supported: &[u64], abs: u64) -> io::Result<u64> {
+    if !is_gamepad(supported, &[abs]) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a gamepad without keyboard controls",
+        ));
+    }
+    Ok(abs)
+}
+
 impl EvdevReader {
     /// Validate capabilities and seed a fresh tracker at startup or after SYN_DROPPED.
     pub fn gamepad_snapshot(&self) -> Result<(EvdevGamepadTracker, EvdevCalibration), AlError> {
-        // Spec: https://docs.kernel.org/input/event-codes.html (EVIOCGBIT, EVIOCGKEY)
-        let supported = keys(&self.file, 0x20 + EV_KEY)?;
-        let abs = match query(&self.file, 0x20 + EV_ABS) {
-            Ok(bits) => u64::from_ne_bytes(bits),
-            Err(e) if e.kind() == io::ErrorKind::InvalidInput => 0,
-            Err(e) => return Err(e.into()),
-        };
-        if !is_gamepad(&supported, &[abs]) {
-            return Err(AlError::invalid_input(
-                "hle::evdev_device",
-                "expected a gamepad without keyboard controls",
-            ));
-        }
+        let abs = gamepad_axes(&self.file)?;
         let held = keys(&self.file, 0x18)?;
         let (tracker, mut calibration) = snapshot(&held, abs, |code| axis(&self.file, code))?;
         calibration.xbox_letters = xbox_letters(query(&self.file, 0x02)?);

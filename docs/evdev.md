@@ -37,6 +37,38 @@ or a live session with an idle device. It returns **1** for a test failure,
 a requested live check with no accessible gamepad, or a device error.
 Invalid arguments return **2**.
 
+## Optional rumble test
+
+Only `--rumble` can start the motors in this probe. It requires a terminal
+for both input and output and read/write access to the gamepad. The driver
+must expose `EV_FF`, `FF_RUMBLE` and a positive effect capacity on that same
+node. Capacity is the total number of slots. An upload can still fail if
+all slots are in use.
+
+1. Connect just the pad you want to test. Run discovery again before each
+   attempt. Check for virtual duplicates. Resolve any ambiguity first, since
+   identical pads can share a name and VID/PID.
+2. Replace `eventN` below with the current number. The probe never picks a
+   default pad for rumble. Run this separately from `--live` and `--keyboard`.
+
+   ```sh
+   cargo run -p al-hle --bin al-evdev-probe -- --rumble --device /dev/input/eventN
+   ```
+
+3. Check the name, bus and VID/PID read from the opened node. Hold the pad.
+   Type `yes` and press Enter only if the identity matches. Any other reply
+   or EOF cancels before upload (exit 1). A noninteractive run exits with 2.
+4. Expect left (strong), right (weak), then both at 25% for 250 ms each.
+   The probe sends an explicit stop after each pulse and waits at least
+   500 ms between pulses. If vibration persists, interrupt with Ctrl+C,
+   disconnect or power off the pad if necessary, and investigate before
+   retrying.
+
+Exit 0 means the commands succeeded. Times show when the start and stop
+calls returned, in milliseconds since confirmation. Record what you felt
+for each pulse, whether the channels differed and whether vibration stopped.
+Check USB and Bluetooth separately. Driver support can vary by connection.
+
 ## Reading the calibration line
 
 Discovery requires `BTN_SOUTH` and either a left stick, a two-axis D-pad hat
