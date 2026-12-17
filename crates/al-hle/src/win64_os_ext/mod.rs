@@ -28,6 +28,7 @@ pub mod api_set_ext;
 pub mod bcrypt;
 pub mod bgfx_wgpu_100;
 pub mod crt_gdi_ext;
+pub mod d3dcompiler_ext;
 pub mod engine_ui_sys;
 pub mod godot_batch2;
 pub mod godot_batch3;
@@ -42,6 +43,7 @@ pub mod godot_user32_final_n_z;
 pub mod mfplat;
 pub mod ole32;
 pub mod shell32;
+pub mod version_rsrc;
 
 use crate::d3d12_com::Guid;
 use crate::resolver::ImportResolution;
@@ -115,6 +117,8 @@ pub struct Win64OsExtContext {
     pub godot_batch5: godot_batch5::GodotBatch5State,
     pub godot_kernel32_final: godot_kernel32_final::GodotKernel32FinalState,
     pub godot_msvcrt_gdi_final: godot_msvcrt_gdi_final::GodotMsvcrtGdiFinalState,
+    pub d3dcompiler_ext: d3dcompiler_ext::D3dCompilerExtState,
+    pub version_rsrc: version_rsrc::VersionRsrcState,
     recorder: RwLock<Option<Arc<FlightRecorder>>>,
 }
 
@@ -148,6 +152,8 @@ impl Win64OsExtContext {
             godot_batch5: godot_batch5::GodotBatch5State::new(),
             godot_kernel32_final: godot_kernel32_final::GodotKernel32FinalState::new(),
             godot_msvcrt_gdi_final: godot_msvcrt_gdi_final::GodotMsvcrtGdiFinalState::new(),
+            d3dcompiler_ext: d3dcompiler_ext::D3dCompilerExtState::new(),
+            version_rsrc: version_rsrc::VersionRsrcState::new(),
             recorder: RwLock::new(None),
         }
     }
@@ -155,6 +161,8 @@ impl Win64OsExtContext {
     /// Attaches an optional [`FlightRecorder`] for HLE call telemetry.
     pub fn attach_recorder(&self, recorder: Arc<FlightRecorder>) {
         self.mfplat.attach_recorder(Arc::clone(&recorder));
+        self.d3dcompiler_ext.attach_recorder(Arc::clone(&recorder));
+        self.version_rsrc.attach_recorder(Arc::clone(&recorder));
         self.engine_ui.attach_recorder(Arc::clone(&recorder));
         self.godot_batch2.attach_recorder(Arc::clone(&recorder));
         self.godot_batch3.attach_recorder(Arc::clone(&recorder));
@@ -189,7 +197,8 @@ impl Win64OsExtContext {
         self.bgfx_wgpu.attach_vfs(Arc::clone(&vfs));
         self.godot_kernel32_batch6.attach_vfs(Arc::clone(&vfs));
         self.godot_kernel32_final.attach_vfs(Arc::clone(&vfs));
-        self.godot_msvcrt_gdi_final.attach_vfs(vfs);
+        self.godot_msvcrt_gdi_final.attach_vfs(Arc::clone(&vfs));
+        self.version_rsrc.attach_vfs(vfs);
     }
 
     /// Attaches a [`crate::threading::ThreadingRuntime`] for `CreateEventExA` / `MsgWaitForMultipleObjects`.
@@ -226,11 +235,14 @@ impl Win64OsExtContext {
         self.godot_batch5.attach_last_error_setter(setter);
         self.godot_kernel32_final.attach_last_error_setter(setter);
         self.godot_msvcrt_gdi_final.attach_last_error_setter(setter);
+        self.version_rsrc.attach_last_error_setter(setter);
     }
 
     /// Detaches runtime-scoped hooks when guest execution exits.
     pub fn detach_runtime_hooks(&self) {
         self.mfplat.detach_runtime_hooks();
+        self.d3dcompiler_ext.detach_runtime_hooks();
+        self.version_rsrc.detach_runtime_hooks();
         self.engine_ui.detach_runtime_hooks();
         self.godot_batch2.detach_runtime_hooks();
         self.godot_batch3.detach_runtime_hooks();
@@ -852,6 +864,24 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
         ("ws2_32.dll" | "wsock32.dll", "getaddrinfo" | "freeaddrinfo") => {
             Some(ImportResolution::HleImplemented)
         }
+        (
+            "d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll" | "d3dcompiler.dll",
+            "D3DCreateBlob"
+            | "D3DGetBlobPart"
+            | "D3DGetInputSignatureBlob"
+            | "D3DGetOutputSignatureBlob"
+            | "D3DGetInputAndOutputSignatureBlob"
+            | "D3DStripShader"
+            | "D3DReflect",
+        ) => Some(ImportResolution::HleImplemented),
+        (
+            "version.dll",
+            "GetFileVersionInfoSizeW"
+            | "GetFileVersionInfoW"
+            | "GetFileVersionInfoSizeExW"
+            | "GetFileVersionInfoExW"
+            | "VerQueryValueW",
+        ) => Some(ImportResolution::HleImplemented),
         _ => None,
     }
 }
@@ -906,6 +936,10 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
         "winmm.dll" | "dbghelp.dll" | "imm32.dll" | "crypt32.dll" | "hid.dll" | "avrt.dll"
         | "iphlpapi.dll" | "uxtheme.dll" => godot_batch2::lookup_export(&canonical, sym_name),
         "opengl32.dll" => api_set_ext::lookup_export(&canonical, sym_name),
+        "d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll" | "d3dcompiler.dll" => {
+            d3dcompiler_ext::lookup_export(sym_name)
+        }
+        "version.dll" => version_rsrc::lookup_export(sym_name),
         _ => None,
     }
 }

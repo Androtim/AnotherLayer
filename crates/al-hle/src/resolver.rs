@@ -396,7 +396,12 @@ fn classify_known_symbol(module_stem: &str, name: &str) -> Option<ImportResoluti
             | "__WSAFDIsSet"
             | "getaddrinfo"
             | "freeaddrinfo" => return Some(ImportResolution::HleImplemented),
-            _ => return crate::win64_os_ext::classify_win64_os_symbol(module_stem, name),
+            _ => {
+                if let Some(res) = crate::win64_os_ext::classify_win64_os_symbol(module_stem, name)
+                {
+                    return Some(res);
+                }
+            }
         }
     }
 
@@ -410,10 +415,16 @@ fn classify_known_symbol(module_stem: &str, name: &str) -> Option<ImportResoluti
         "d3dcompiler_47" | "d3dcompiler_46" | "d3dcompiler_43" | "d3dcompiler"
     ) {
         return Some(match name {
-            "D3DCompile" | "D3DCompile2" | "D3DCompileFromFile" | "D3DCreateBlob" => {
-                ImportResolution::HleImplemented
-            }
-            "D3DReflect" => ImportResolution::HleStubbed,
+            "D3DCompile"
+            | "D3DCompile2"
+            | "D3DCompileFromFile"
+            | "D3DCreateBlob"
+            | "D3DGetBlobPart"
+            | "D3DGetInputSignatureBlob"
+            | "D3DGetOutputSignatureBlob"
+            | "D3DGetInputAndOutputSignatureBlob"
+            | "D3DStripShader"
+            | "D3DReflect" => ImportResolution::HleImplemented,
             _ if name.starts_with("D3D") => ImportResolution::HleStubbed,
             _ => ImportResolution::Unsupported,
         });
