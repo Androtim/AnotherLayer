@@ -6702,6 +6702,11 @@ unsafe fn create_window_common(
     al_hle::win64_os_ext::default_os_ext()
         .engine_ui
         .note_window_created(hwnd);
+    if !h_parent.is_null() {
+        al_hle::win64_os_ext::default_os_ext()
+            .godot_user32_batch6
+            .note_window_parent(hwnd, h_parent as usize as u64);
+    }
 
     if wndproc != 0 {
         let mut cs = Win64CreateStruct {
@@ -6862,6 +6867,9 @@ unsafe extern "win64" fn hle_destroy_window(hwnd: *mut c_void) -> i32 {
     al_hle::win64_os_ext::default_os_ext()
         .godot_batch3
         .note_window_destroyed(h);
+    al_hle::win64_os_ext::default_os_ext()
+        .godot_user32_batch6
+        .note_window_destroyed(h);
     i32::from(env.windows.destroy_window(h, &env.recorder))
 }
 
@@ -6920,14 +6928,22 @@ unsafe extern "win64" fn hle_update_window(_hwnd: *mut c_void) -> i32 {
 
 unsafe extern "win64" fn hle_set_window_text_w(hwnd: *mut c_void, text: *const u16) -> i32 {
     if let Some(title) = read_wstr(text) {
-        update_linux_virtual_hwnd_title(hwnd as usize as u64, &title);
+        let h = hwnd as usize as u64;
+        update_linux_virtual_hwnd_title(h, &title);
+        al_hle::win64_os_ext::default_os_ext()
+            .godot_user32_batch6
+            .note_window_text(h, &title);
     }
     1
 }
 
 unsafe extern "win64" fn hle_set_window_text_a(hwnd: *mut c_void, text: *const u8) -> i32 {
     if let Some(title) = read_cstr(text) {
-        update_linux_virtual_hwnd_title(hwnd as usize as u64, &title);
+        let h = hwnd as usize as u64;
+        update_linux_virtual_hwnd_title(h, &title);
+        al_hle::win64_os_ext::default_os_ext()
+            .godot_user32_batch6
+            .note_window_text(h, &title);
     }
     1
 }
@@ -6954,6 +6970,9 @@ unsafe extern "win64" fn hle_peek_message_w(
         remove_msg,
         &env.recorder,
     ) {
+        al_hle::win64_os_ext::default_os_ext()
+            .godot_user32_batch6
+            .note_message_time(Some(msg.time_ms as i32));
         *lp_msg = Win64Msg {
             hwnd: msg.hwnd,
             message: msg.message,
@@ -7429,10 +7448,16 @@ unsafe extern "win64" fn hle_message_box_a(
 }
 
 unsafe extern "win64" fn hle_set_process_dpi_aware() -> i32 {
+    al_hle::win64_os_ext::default_os_ext()
+        .godot_user32_batch6
+        .set_process_dpi_aware(true);
     1
 }
 
 unsafe extern "win64" fn hle_set_process_dpi_awareness_context(_ctx: isize) -> i32 {
+    al_hle::win64_os_ext::default_os_ext()
+        .godot_user32_batch6
+        .set_process_dpi_aware(true);
     1
 }
 
@@ -13004,6 +13029,36 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("kernel32.dll", "GlobalSize"),
     ("kernel32.dll", "SetFileAttributesW"),
     ("kernel32.dll", "GetUserDefaultUILanguage"),
+    ("user32.dll", "CallWindowProcW"),
+    ("user32.dll", "GetPropW"),
+    ("user32.dll", "SetPropW"),
+    ("user32.dll", "RemovePropW"),
+    ("user32.dll", "GetMessageTime"),
+    ("user32.dll", "GetMessageExtraInfo"),
+    ("user32.dll", "GetDoubleClickTime"),
+    ("user32.dll", "TrackMouseEvent"),
+    ("user32.dll", "GetDisplayConfigBufferSizes"),
+    ("user32.dll", "QueryDisplayConfig"),
+    ("user32.dll", "DisplayConfigGetDeviceInfo"),
+    ("user32.dll", "GetRawInputDeviceList"),
+    ("user32.dll", "GetRawInputDeviceInfoA"),
+    ("user32.dll", "GetRawInputDeviceInfoW"),
+    ("user32.dll", "GetRawInputBuffer"),
+    ("user32.dll", "DisableProcessWindowsGhosting"),
+    ("user32.dll", "IsProcessDPIAware"),
+    ("user32.dll", "GetWindowThreadProcessId"),
+    ("user32.dll", "GetWindowTextLengthW"),
+    ("user32.dll", "GetWindowTextW"),
+    ("user32.dll", "IsWindowVisible"),
+    ("user32.dll", "IsZoomed"),
+    ("user32.dll", "SetFocus"),
+    ("user32.dll", "SetForegroundWindow"),
+    ("user32.dll", "GetParent"),
+    ("user32.dll", "CreateCaret"),
+    ("user32.dll", "SetCaretPos"),
+    ("user32.dll", "DestroyCaret"),
+    ("user32.dll", "CreateIconIndirect"),
+    ("user32.dll", "DestroyIcon"),
 ];
 
 fn count_linux_wx_violations(mapped: &MappedPe64Image, arena: &ExecutableThunkArena) -> u64 {
@@ -13612,6 +13667,18 @@ impl Drop for LinuxGodotKernel32Batch6HooksGuard {
     }
 }
 
+static LINUX_GODOT_USER32_BATCH6_HOOKS: al_hle::win64_os_ext::godot_user32_batch6::GodotUser32Batch6RuntimeHooks =
+    al_hle::win64_os_ext::godot_user32_batch6::GodotUser32Batch6RuntimeHooks {
+        current_thread_id: GuestTeb::current_thread_id,
+    };
+
+struct LinuxGodotUser32Batch6HooksGuard;
+impl Drop for LinuxGodotUser32Batch6HooksGuard {
+    fn drop(&mut self) {
+        al_hle::win64_os_ext::godot_user32_batch6::set_runtime_hooks(None);
+    }
+}
+
 pub(super) fn run_native_linux64(
     pe_bytes: &[u8],
     mut inspection: ExternalPe64Inspection,
@@ -14144,6 +14211,10 @@ pub(super) fn run_native_linux64(
         &LINUX_GODOT_KERNEL32_BATCH6_HOOKS,
     ));
     let _k32_b6_hooks_guard = LinuxGodotKernel32Batch6HooksGuard;
+    al_hle::win64_os_ext::godot_user32_batch6::set_runtime_hooks(Some(
+        &LINUX_GODOT_USER32_BATCH6_HOOKS,
+    ));
+    let _gu6_hooks_guard = LinuxGodotUser32Batch6HooksGuard;
     let _signal_bridge = GuestSignalBridge::install()?;
 
     let run_env = Arc::clone(&env);

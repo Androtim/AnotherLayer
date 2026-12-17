@@ -34,6 +34,7 @@ pub mod godot_batch3;
 pub mod godot_batch4;
 pub mod godot_batch5;
 pub mod godot_kernel32_batch6;
+pub mod godot_user32_batch6;
 pub mod mfplat;
 pub mod ole32;
 pub mod shell32;
@@ -84,7 +85,8 @@ pub const NTSTATUS_NOT_FOUND: i32 = 0xC000_0225u32 as i32;
 /// Godot batch-2 OS extensions (`winmm`, `dbghelp`, `imm32`, `crypt32`, `hid`, `avrt`, `iphlpapi`, `uxtheme`),
 /// Godot batch-3 `kernel32`/`user32` extensions, Godot batch-4 `msvcrt`/`gdi32`/`ws2_32`/`ole32`/`ntdll` extensions,
 /// `bgfx`/`wgpu-native` non-WGL standalone HLE extensions,
-/// and Godot batch-5 `dwmapi`/`shell32`/`shlwapi`/`oleaut32` extensions.
+/// Godot batch-5 `dwmapi`/`shell32`/`shlwapi`/`oleaut32` extensions,
+/// and Godot `kernel32`/`user32` batch-6 extensions.
 #[derive(Debug)]
 pub struct Win64OsExtContext {
     pub advapi32: advapi32::Advapi32State,
@@ -98,6 +100,7 @@ pub struct Win64OsExtContext {
     pub godot_batch3: godot_batch3::GodotBatch3State,
     pub godot_batch4: godot_batch4::GodotBatch4State,
     pub godot_kernel32_batch6: godot_kernel32_batch6::GodotKernel32Batch6State,
+    pub godot_user32_batch6: godot_user32_batch6::GodotUser32Batch6State,
     pub api_set_ext: api_set_ext::ApiSetExtState,
     pub bgfx_wgpu: bgfx_wgpu_100::BgfxWgpu100State,
     pub godot_batch5: godot_batch5::GodotBatch5State,
@@ -126,6 +129,7 @@ impl Win64OsExtContext {
             godot_batch3: godot_batch3::GodotBatch3State::new(),
             godot_batch4: godot_batch4::GodotBatch4State::new(),
             godot_kernel32_batch6: godot_kernel32_batch6::GodotKernel32Batch6State::new(),
+            godot_user32_batch6: godot_user32_batch6::GodotUser32Batch6State::new(),
             api_set_ext: api_set_ext::ApiSetExtState::new(),
             bgfx_wgpu: bgfx_wgpu_100::BgfxWgpu100State::new(),
             godot_batch5: godot_batch5::GodotBatch5State::new(),
@@ -140,6 +144,8 @@ impl Win64OsExtContext {
         self.godot_batch3.attach_recorder(Arc::clone(&recorder));
         self.godot_batch4.attach_recorder(Arc::clone(&recorder));
         self.godot_kernel32_batch6
+            .attach_recorder(Arc::clone(&recorder));
+        self.godot_user32_batch6
             .attach_recorder(Arc::clone(&recorder));
         self.api_set_ext.attach_recorder(Arc::clone(&recorder));
         self.bgfx_wgpu.attach_recorder(Arc::clone(&recorder));
@@ -170,7 +176,8 @@ impl Win64OsExtContext {
         self.engine_ui.attach_windows(Arc::clone(&windows));
         self.godot_batch3.attach_windows(Arc::clone(&windows));
         self.godot_batch5.attach_windows(Arc::clone(&windows));
-        self.bgfx_wgpu.attach_windows(windows);
+        self.bgfx_wgpu.attach_windows(Arc::clone(&windows));
+        self.godot_user32_batch6.attach_windows(windows);
     }
 
     /// Attaches an optional guest `SetLastError` callback.
@@ -180,6 +187,7 @@ impl Win64OsExtContext {
         self.godot_batch3.attach_last_error_setter(setter);
         self.godot_batch4.attach_last_error_setter(setter);
         self.godot_kernel32_batch6.attach_last_error_setter(setter);
+        self.godot_user32_batch6.attach_last_error_setter(setter);
         self.api_set_ext.attach_last_error_setter(setter);
         self.bgfx_wgpu.attach_last_error_setter(setter);
         self.godot_batch5.attach_last_error_setter(setter);
@@ -192,6 +200,7 @@ impl Win64OsExtContext {
         self.godot_batch3.detach_runtime_hooks();
         self.godot_batch4.detach_runtime_hooks();
         self.godot_kernel32_batch6.detach_runtime_hooks();
+        self.godot_user32_batch6.detach_runtime_hooks();
         self.api_set_ext.detach_runtime_hooks();
         self.bgfx_wgpu.detach_runtime_hooks();
         self.godot_batch5.detach_runtime_hooks();
@@ -493,6 +502,39 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             | "GetSystemMetricsForDpi",
         ) => Some(ImportResolution::HleImplemented),
         (
+            "user32.dll",
+            "CallWindowProcW"
+            | "GetPropW"
+            | "SetPropW"
+            | "RemovePropW"
+            | "GetMessageTime"
+            | "GetMessageExtraInfo"
+            | "GetDoubleClickTime"
+            | "TrackMouseEvent"
+            | "GetDisplayConfigBufferSizes"
+            | "QueryDisplayConfig"
+            | "DisplayConfigGetDeviceInfo"
+            | "GetRawInputDeviceList"
+            | "GetRawInputDeviceInfoA"
+            | "GetRawInputDeviceInfoW"
+            | "GetRawInputBuffer"
+            | "DisableProcessWindowsGhosting"
+            | "IsProcessDPIAware"
+            | "GetWindowThreadProcessId"
+            | "GetWindowTextLengthW"
+            | "GetWindowTextW"
+            | "IsWindowVisible"
+            | "IsZoomed"
+            | "SetFocus"
+            | "SetForegroundWindow"
+            | "GetParent"
+            | "CreateCaret"
+            | "SetCaretPos"
+            | "DestroyCaret"
+            | "CreateIconIndirect"
+            | "DestroyIcon",
+        ) => Some(ImportResolution::HleImplemented),
+        (
             "msvcrt.dll" | "ucrtbase.dll",
             "strtod" | "strtoull" | "strtoll" | "atoi" | "atol" | "atof" | "sscanf" | "toupper"
             | "isspace" | "isdigit" | "isalpha" | "isalnum" | "strrchr" | "strstr" | "_strnicmp"
@@ -686,6 +728,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
         "user32.dll" | "kernel32.dll" | "kernelbase.dll" => {
             engine_ui_sys::lookup_export(&canonical, sym_name)
                 .or_else(|| godot_batch3::lookup_export(&canonical, sym_name))
+                .or_else(|| godot_user32_batch6::lookup_export(&canonical, sym_name))
                 .or_else(|| api_set_ext::lookup_export(&canonical, sym_name))
                 .or_else(|| bgfx_wgpu_100::lookup_export(&canonical, sym_name))
                 .or_else(|| godot_kernel32_batch6::lookup_export(&canonical, sym_name))
