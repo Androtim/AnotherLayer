@@ -40,6 +40,7 @@ pub mod godot_msvcrt_gdi_final;
 pub mod godot_user32_batch6;
 pub mod godot_user32_final_a_m;
 pub mod godot_user32_final_n_z;
+pub mod kernel32_rsrc;
 pub mod mfplat;
 pub mod ole32;
 pub mod shell32;
@@ -119,6 +120,7 @@ pub struct Win64OsExtContext {
     pub godot_kernel32_final: godot_kernel32_final::GodotKernel32FinalState,
     pub godot_msvcrt_gdi_final: godot_msvcrt_gdi_final::GodotMsvcrtGdiFinalState,
     pub d3dcompiler_ext: d3dcompiler_ext::D3dCompilerExtState,
+    pub kernel32_rsrc: kernel32_rsrc::Kernel32RsrcState,
     pub version_rsrc: version_rsrc::VersionRsrcState,
     pub xinput_ext: xinput_ext::XInputExtState,
     recorder: RwLock<Option<Arc<FlightRecorder>>>,
@@ -155,6 +157,7 @@ impl Win64OsExtContext {
             godot_kernel32_final: godot_kernel32_final::GodotKernel32FinalState::new(),
             godot_msvcrt_gdi_final: godot_msvcrt_gdi_final::GodotMsvcrtGdiFinalState::new(),
             d3dcompiler_ext: d3dcompiler_ext::D3dCompilerExtState::new(),
+            kernel32_rsrc: kernel32_rsrc::Kernel32RsrcState::new(),
             version_rsrc: version_rsrc::VersionRsrcState::new(),
             xinput_ext: xinput_ext::XInputExtState::new(),
             recorder: RwLock::new(None),
@@ -165,6 +168,7 @@ impl Win64OsExtContext {
     pub fn attach_recorder(&self, recorder: Arc<FlightRecorder>) {
         self.mfplat.attach_recorder(Arc::clone(&recorder));
         self.d3dcompiler_ext.attach_recorder(Arc::clone(&recorder));
+        self.kernel32_rsrc.attach_recorder(Arc::clone(&recorder));
         self.version_rsrc.attach_recorder(Arc::clone(&recorder));
         self.xinput_ext.attach_recorder(Arc::clone(&recorder));
         self.engine_ui.attach_recorder(Arc::clone(&recorder));
@@ -244,6 +248,7 @@ impl Win64OsExtContext {
         self.godot_batch5.attach_last_error_setter(setter);
         self.godot_kernel32_final.attach_last_error_setter(setter);
         self.godot_msvcrt_gdi_final.attach_last_error_setter(setter);
+        self.kernel32_rsrc.attach_last_error_setter(setter);
         self.version_rsrc.attach_last_error_setter(setter);
     }
 
@@ -251,6 +256,7 @@ impl Win64OsExtContext {
     pub fn detach_runtime_hooks(&self) {
         self.mfplat.detach_runtime_hooks();
         self.d3dcompiler_ext.detach_runtime_hooks();
+        self.kernel32_rsrc.detach_runtime_hooks();
         self.version_rsrc.detach_runtime_hooks();
         self.xinput_ext.detach_runtime_hooks();
         self.engine_ui.detach_runtime_hooks();
@@ -899,6 +905,12 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             | "VerQueryValueW",
         ) => Some(ImportResolution::HleImplemented),
         (
+            "kernel32.dll" | "kernelbase.dll",
+            "FindResourceA" | "FindResourceW" | "FindResourceExA" | "FindResourceExW"
+            | "LoadResource" | "SizeofResource" | "LockResource" | "FreeResource"
+            | "EnumResourceNamesW",
+        ) => Some(ImportResolution::HleImplemented),
+        (
             "xinput1_4.dll" | "xinput1_3.dll" | "xinput9_1_0.dll",
             "XInputGetState"
             | "XInputSetState"
@@ -955,6 +967,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| bgfx_wgpu_100::lookup_export(&canonical, sym_name))
                 .or_else(|| godot_kernel32_batch6::lookup_export(&canonical, sym_name))
                 .or_else(|| godot_kernel32_final::lookup_export(&canonical, sym_name))
+                .or_else(|| kernel32_rsrc::lookup_export(&canonical, sym_name))
         }
         "setupapi.dll" | "vcruntime140.dll" | "vcruntime140_1.dll" => {
             bgfx_wgpu_100::lookup_export(&canonical, sym_name)
