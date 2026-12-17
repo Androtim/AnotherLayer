@@ -66,10 +66,10 @@ use al_loader::{
     TlsSlotManager,
 };
 use al_rhi::{
-    drain_linux_virtual_hwnd_events, linux_virtual_hwnd_cursor_pos, linux_virtual_hwnd_key_down,
-    register_linux_virtual_hwnd, resolve_cache_root, unregister_linux_virtual_hwnd,
-    update_linux_virtual_hwnd_extent, update_linux_virtual_hwnd_title, GraphicsDevice,
-    VirtualWindowEvent, VulkanDevice,
+    drain_linux_virtual_hwnd_events, linux_virtual_hwnd_async_key_state,
+    linux_virtual_hwnd_cursor_pos, linux_virtual_hwnd_key_down, register_linux_virtual_hwnd,
+    resolve_cache_root, unregister_linux_virtual_hwnd, update_linux_virtual_hwnd_extent,
+    update_linux_virtual_hwnd_title, GraphicsDevice, VirtualWindowEvent, VulkanDevice,
 };
 use al_shader::LocalShaderCache;
 use std::alloc::{alloc, alloc_zeroed, dealloc, Layout};
@@ -9446,16 +9446,20 @@ unsafe extern "win64" fn hle_get_async_key_state(vkey: i32) -> i16 {
     if let Some(env) = LinuxExecEnv::get_env() {
         pump_virtual_hwnd_events(&env);
     }
-    let vk = u16::try_from(vkey).unwrap_or(0);
-    if linux_virtual_hwnd_key_down(None, vk) {
-        0x8001u16 as i16
+    u16::try_from(vkey).map_or(0, |vk| linux_virtual_hwnd_async_key_state(None, vk))
+}
+
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getkeystate
+unsafe extern "win64" fn hle_get_key_state(vkey: i32) -> i16 {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        pump_virtual_hwnd_events(&env);
+    }
+    // The low bit is for toggle state, not the async recent-press bit.
+    if u16::try_from(vkey).is_ok_and(|vk| linux_virtual_hwnd_key_down(None, vk)) {
+        i16::MIN
     } else {
         0
     }
-}
-
-unsafe extern "win64" fn hle_get_key_state(vkey: i32) -> i16 {
-    hle_get_async_key_state(vkey)
 }
 
 unsafe extern "win64" fn hle_get_cursor_pos(pt: *mut [i32; 2]) -> i32 {
