@@ -1915,6 +1915,7 @@ mod x64_shared {
     use super::*;
     use crate::mapper::ExecutableThunkArena;
     use al_core::sha256_hex;
+    pub(super) use al_hle::win64_os_ext::xinput_ext::XINPUT_CAPABILITIES as RawXInputCapabilities;
     use al_hle::D3D12ComBridge;
     use al_rhi::encode_png_rgba8;
     use std::pin::Pin;
@@ -3801,7 +3802,7 @@ mod win64_exec {
     unsafe extern "win64" fn hle_xinput_get_capabilities(
         user_index: u32,
         flags: u32,
-        p_caps: *mut [u8; 20],
+        p_caps: *mut RawXInputCapabilities,
     ) -> u32 {
         if p_caps.is_null() {
             return 87;
@@ -3814,11 +3815,8 @@ mod win64_exec {
             .xinput_get_capabilities(user_index, flags, &env.recorder)
         {
             Ok(caps) => {
-                let mut raw = [0u8; 20];
-                raw[0] = caps.dev_type;
-                raw[1] = caps.sub_type;
-                raw[2..4].copy_from_slice(&caps.flags.to_le_bytes());
-                ptr::write_unaligned(p_caps, raw);
+                // Spec: https://learn.microsoft.com/en-us/windows/win32/api/xinput/ns-xinput-xinput_capabilities
+                ptr::write_unaligned(p_caps, RawXInputCapabilities::from_input(caps));
                 0
             }
             Err(code) => code,
