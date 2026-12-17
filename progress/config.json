@@ -24,7 +24,7 @@
       "m2_bringup_label": "VERIFIED: Build 1 Done + Build 2 Stage 2 Live (102/102 Checks + Heavy Citadel 2.28M Tris / 33 ExecuteIndirect / 80% Live VRAM)",
       "m4_4k_parity_status": "pass",
       "m4_4k_parity_label": "4K RT OFF/ON: Passed (SSIM 1.000000)",
-      "m4_rayquery_note": "Verified across M0–M9 + Build 2 Entry #42 on RTX 4060 Ti (host_dx_passthrough=false): LayerBench v0.4.0 --auto passes 9/9 suites & 102/102 checks (exit_code=0, SSIM=0.9996, 0 HLE errors, rows_lost=0), live windowed Heavy mode (--interactive --heavy --res 1080p --max-frames 45: 1920x1080 Win32 Mailbox, 5569/6965 MiB = 80.0% adaptive VRAM, 2.28M tris/frame across 33 ExecuteIndirect batches, 2,073,600 non-black px, 0 leaks), and Native vs AnotherLayer Heavy matrix (1080p 173.6 vs 151.3 FPS, 1440p 126.0 vs 100.0 FPS, 4K 62.3 vs 51.7 FPS = 79–87% of native DX12 with 4-decimal SSIM match -> progress/traces/m8-entry42-heavy-v04-hardware.json); plus Entry #41 Build 1 finale (86/86 checks, 60f 720p windowed, 351.6 FPS 4K RT OFF / 297.0 FPS 4K RT ON), Entry #40 DXGI->Vulkan 1.4 windowed swapchain + SM6 DXIL + placed heaps, Entry #39 SM5->SPIR-V 1.5, Entries #35–#38 PE64/COM/DXBC, Entries #20–#34, and 30-min 6-cycle soak (+0.0000 MiB/min).",
+      "m4_rayquery_note": "Verified across M0-M9 + Build 2 on RTX 4060 Ti (host_dx_passthrough=false): LayerBench v0.4.0 --auto passes 9/9 suites & 102/102 checks (exit_code=0, SSIM=0.9996, 0 HLE errors, rows_lost=0), live windowed Heavy mode (1920x1080 Win32 Mailbox, 5569/6965 MiB = 80.0% adaptive VRAM, 2.28M tris/frame, 0 leaks), Native vs AnotherLayer Heavy matrix (1080p 151.3 vs 173.6 FPS, 1440p 100.0 vs 126.0 FPS, 4K 51.7 vs 62.3 FPS), Entry #41 v0.3.0 baseline (86/86 checks, 351.6 FPS 4K RT OFF / 297.0 FPS 4K RT ON), 26 unmodified MIT MS DX12 apps, Godot 4.8 3D PBR & Project Manager 1440x1000, plus 17 verified bgfx Wave 2 & Entry #107 captures (15-shadowmaps-simple 528.1 FPS, 16-shadowmaps 328.7 FPS InvZ spotlight shadows, 21-deferred 512 lights 536.8 FPS, 31-rsm 314.7 FPS, 33-pom 669.0 FPS, 36-sky 602.4 FPS, 38-bloom 624.0 FPS, 19-oit 727.9 FPS, 20-nanovg 432.1 FPS, 24-nbody 554.6 FPS, 32-particles 733.8 FPS; minor 09-hdr bunny reflection & 21-deferred depth quad polish remaining -> progress/traces/entry100_gpu_fidelity.json, progress/traces/entry107_depth_shadows.json), and 30-min 6-cycle soak (+0.0000 MiB/min).",
       "test_runs": [
         {
           "id": "m8_entry42_heavy_v04",
@@ -258,7 +258,7 @@
       "backends": ["Vulkan"],
       "m2_bringup_status": "pass",
       "m2_bringup_label": "VERIFIED: 30-Min Soak (6/6 Recoveries, +0.0000 MiB/min Healthy, PR #19)",
-      "m4_rayquery_note": "Contributed by @Duty188 on Nobara Linux 44 (NVIDIA RTX 4070 12 GB, Vulkan): adaptive live-budget external surge scaling for --m5-30min-soak (PR #19), verified across 5-min & 30-min endurance soaks (6/6 recoveries, +0.0000 MiB/min OLS Healthy) and parallel al-rhi Vulkan test diagnosis",
+      "m4_rayquery_note": "Contributed by @Duty188 on Nobara Linux 44 (NVIDIA RTX 4070 12 GB, Vulkan): adaptive live-budget external surge scaling for --m5-30min-soak (PR #19), D3D12-to-Vulkan parity (PR #26), SM5 GS instancing & DXIL ResBind/UAV counter/RDNA2 do-while loop fixes (PRs #60-#62, #64), verified across 5-min & 30-min endurance soaks (6/6 recoveries, +0.0000 MiB/min OLS Healthy) and parallel al-rhi Vulkan test diagnosis",
       "runtime_fps_status": "in_progress",
       "runtime_fps_label": "RTX 4060 Ti 1080p/1440p/4K Matrix Verified (Multi-Vendor Queued)"
     },

@@ -816,6 +816,10 @@ html[data-theme="dark"] .icon-moon {
   gap: 16px;
 }
 
+.engine-gallery-grid-2x2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
 .engine-gallery-item {
   margin: 0;
   min-width: 0;
@@ -2446,7 +2450,8 @@ body.modal-open {
   .health-grid,
   .raw-grid,
   .status-compare-grid,
-  .engine-gallery-grid {
+  .engine-gallery-grid,
+  .engine-gallery-grid-2x2 {
     grid-template-columns: minmax(0, 1fr);
   }
 

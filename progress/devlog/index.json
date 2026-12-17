@@ -4,8 +4,8 @@
     {
       "date": "2026-12-17",
       "file": "2026-12-17.json",
-      "title": "Day 3: Build 2 Progress - 26 MS DirectX 12 Apps, Expanded bgfx, Godot 4.8 Richer 3D + Native Linux Headless/--import/GDScript, Media COM, d3dcompiler/version, x64 SEH & PE64 Parsers (Entries #49-#102)",
-      "stage": "Build 2 Real Hardware & Linux Runtime: 26 MS DX12 + Expanded bgfx + Godot 4.8 (Richer 3D + Native Linux Headless/GDScript), mfplat COM, d3dcompiler/version, x64 SEH Thunks & PE64 Parsers (Entries #49-#102)",
+      "title": "Day 3: Build 2 Progress - bgfx Wave 2 & Shadow Maps, Enhanced Barriers, ALPW Prewarm, Offline Win64 OS/Resource/Network Modules, Godot 4.8 & PRs #62/#64 (Entries #49-#115)",
+      "stage": "Build 2 Real Hardware & Linux Runtime: 26 MS DX12 + 17 bgfx Captures (Shadow Maps/OIT/POM/RSM) + Godot 4.8, Enhanced Barriers, ALPW Prewarm, Offline Win64 Modules & 51 PRs (Entries #49-#115)",
       "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"]
     },
     {

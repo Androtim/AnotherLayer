@@ -22,7 +22,7 @@
       }
     })();
   </script>
-  <link rel="stylesheet" href="./tracker.css?v=104" />
+  <link rel="stylesheet" href="./tracker.css?v=118" />
 </head>
 <body>
   <header class="topbar">
@@ -116,9 +116,10 @@
           </div>
           <ul class="status-box-list">
             <li><code>LayerBench v0.4.0</code> (102/102 checks on Windows and Linux AMD RX 6600)</li>
-            <li>26 unmodified Microsoft DX12 samples (DXR, mesh shaders, VRS, HDR, sparse textures)</li>
-            <li>Expanded <code>bgfx</code> rendering suite (<code>05-instancing</code>, <code>06-bump</code>, <code>18-ibl</code>, <code>09-hdr</code>, <code>14-shadowvolumes</code>, <code>13-stencil</code> &amp; more running live)</li>
+            <li>26 unmodified Microsoft DX12 samples (DXR, mesh shaders, VRS, HDR, sparse textures, Enhanced Barriers)</li>
+            <li>17 verified <code>bgfx</code> captures (<code>15-shadowmaps-simple</code> 528.1 FPS, <code>16-shadowmaps</code> 328.7 FPS InvZ spotlight shadows, <code>21-deferred</code> 512 lights, <code>31-rsm</code> GI, <code>33-pom</code>, <code>36-sky</code>, <code>38-bloom</code>, <code>19-oit</code>, <code>20-nanovg</code>, <code>24-nbody</code>, <code>32-particles</code>, <code>18-ibl</code>, <code>14-shadowvolumes</code>)</li>
             <li><code>Godot 4.8</code> (richer 3D <code>mobile</code> &amp; <code>forward_plus</code> PBR + Project Manager 1440x1000 on Windows; native Linux <code>--version</code>, <code>--headless --quit</code>, <code>--import</code> &amp; GDScript scene execution)</li>
+            <li>Sandboxed Win64 OS &amp; PE64 runtime modules (<code>xinput</code>, cycle-guarded forwarded exports, stripped CodeView IDs, PE <code>.rsrc</code> loading, offline <code>winhttp</code>/<code>wininet</code>/<code>secur32</code>, <code>d3dcompiler_47</code>, <code>version.dll</code>, <code>bcrypt</code>)</li>
           </ul>
         </article>
 
@@ -128,6 +129,7 @@
             <span class="pill pill-amber">Phase 2 Gaps</span>
           </div>
           <ul class="status-box-list">
+            <li>Minor visual polish on <code>bgfx</code> (<code>09-hdr</code> bunny reflection and <code>21-deferred</code> 3rd depth G-buffer debug quad)</li>
             <li>Full GUI Linux Vulkan rendering for complex 3D engines (headless Godot runs natively on Linux; GUI Linux Vulkan rendering is next)</li>
             <li>Most complex desktop and 3D Windows apps (many crash on missing Win32, COM, or shader calls)</li>
             <li>Video codec decoding (Media Foundation COM objects wired in <code>mfplat_com</code>; codec decoding is still ahead)</li>
@@ -136,6 +138,65 @@
           </ul>
         </article>
       </section>
+
+      <article class="card engine-gallery-card" aria-label="Entries #100, #107, #105-#115, and PRs #62 &amp; #64 highlights">
+        <div class="status-box-head">
+          <h2 class="status-box-title">Entries #100 &amp; #107: bgfx Wave 2, Shadow Maps, Enhanced Barriers &amp; PSO Prewarm</h2>
+          <span class="pill pill-pass">17 bgfx Captures + Offline Win64 OS</span>
+        </div>
+
+        <div class="engine-gallery-grid engine-gallery-grid-2x2">
+          <figure class="engine-gallery-item">
+            <img
+              src="../assets/bgfx-15-shadowmaps-simple.jpg"
+              alt="Unmodified bgfx example 15-shadowmaps-simple rendering shadow comparison sampler silhouettes at 528.1 FPS inside AnotherLayer"
+              width="1280"
+              height="720"
+              loading="lazy"
+            />
+            <figcaption><strong><code>bgfx</code> <code>15-shadowmaps-simple</code> (528.1 FPS)</strong>: Shared depth/color SPIR-V images (<code>Depth = 2</code>), depth SRV layouts &amp; comparison samplers.</figcaption>
+          </figure>
+          <figure class="engine-gallery-item">
+            <img
+              src="../assets/bgfx-16-shadowmaps.jpg"
+              alt="Unmodified bgfx example 16-shadowmaps rendering 1024x1024 InvZ spotlight shadows at 328.7 FPS inside AnotherLayer"
+              width="1280"
+              height="720"
+              loading="lazy"
+            />
+            <figcaption><strong><code>bgfx</code> <code>16-shadowmaps</code> (328.7 FPS)</strong>: 1024x1024 InvZ spotlight hard shadow map &amp; DXIL 1-bit boolean logical ops.</figcaption>
+          </figure>
+          <figure class="engine-gallery-item">
+            <img
+              src="../assets/bgfx-33-pom.jpg"
+              alt="Unmodified bgfx example 33-pom rendering parallax occlusion mapping relief at 669.0 FPS inside AnotherLayer"
+              width="1280"
+              height="720"
+              loading="lazy"
+            />
+            <figcaption><strong><code>bgfx</code> <code>33-pom</code> (669.0 FPS)</strong>: Parallax occlusion mapping &amp; SM5 math/non-2D lowering over Vulkan 1.4.</figcaption>
+          </figure>
+          <figure class="engine-gallery-item">
+            <img
+              src="../assets/bgfx-38-bloom.jpg"
+              alt="Unmodified bgfx example 38-bloom rendering HDR bloom halo around pastel cubes at 624.0 FPS inside AnotherLayer"
+              width="1280"
+              height="720"
+              loading="lazy"
+            />
+            <figcaption><strong><code>bgfx</code> <code>38-bloom</code> (624.0 FPS)</strong>: Multi-pass HDR bloom with Enhanced Barriers &amp; <code>PsoPrewarmer</code> (<code>ALPW</code>).</figcaption>
+          </figure>
+        </div>
+
+        <div class="engine-capture-copy">
+          <p class="engine-capture-desc">
+            <strong>Entries #100 &amp; #107 (RTX 4060 Ti, <code>host_dx_passthrough=false</code>):</strong> Lowered DXIL 1-bit bool ops, SM5 non-2D/UAV/math ops, <code>TexelBuffer</code> views, graphics UAV barriers, shared depth/color SPIR-V image types (<code>Depth = 2</code>), depth/stencil aspect masks &amp; layouts, comparison samplers, <code>ID3D12GraphicsCommandList7::Barrier</code> -&gt; <code>vkCmdPipelineBarrier2</code>, and <code>PsoPrewarmer</code> (<code>ALPW</code>). Verified 17 <code>bgfx</code> captures including <code>15-shadowmaps-simple</code> (528.1 FPS), <code>16-shadowmaps</code> (328.7 FPS), <code>19-oit</code> (727.9 FPS), <code>38-bloom</code> (624.0 FPS), <code>24-nbody</code> (554.6 FPS), <code>32-particles</code> (733.8 FPS), <code>21-deferred</code> (512 lights, 536.8 FPS), <code>31-rsm</code> (314.7 FPS), <code>33-pom</code> (669.0 FPS), <code>36-sky</code> (602.4 FPS), and <code>20-nanovg</code> (432.1 FPS); <code>09-hdr</code> bunny reflection and <code>21-deferred</code> 3rd depth G-buffer debug quad remain minor open visual polish items.
+          </p>
+          <p class="engine-capture-meta">
+            <strong>Entries #105-#115 &amp; PRs #62/#64 (51 Merged PRs):</strong> Wired <code>xinput1_4</code>/<code>1_3</code>/<code>9_1_0</code> Win64 ABI controller exports, cycle-guarded PE64 forwarded exports (max depth 16, API-Set canonicalization, dynamic <code>LoadLibrary</code>/<code>FreeLibrary</code>/<code>GetModuleHandle</code>), stripped CodeView PDB debug IDs, <code>kernel32</code> PE <code>.rsrc</code> resource loading, offline sandboxed <code>winhttp</code>/<code>wininet</code> and privacy-safe <code>secur32</code>/<code>sspicli</code> (zero host network or credential access), plus <code>d3dcompiler_47</code>/<code>version.dll</code>/<code>bcrypt</code> into the Linux64 catalog, alongside <code>@Duty188</code> PRs #62 &amp; #64 (annotated DXIL UAV counters &amp; RDNA2 do-while loop structurization).
+          </p>
+        </div>
+      </article>
 
       <article class="card engine-gallery-card" aria-label="Entries #89, #91, and #97 Godot 4.8 and bgfx highlights">
         <div class="status-box-head">
@@ -235,7 +296,7 @@
           <circle cx="12" cy="12" r="10"></circle>
           <path d="M12 16v-4M12 8h.01"></path>
         </svg>
-        <span id="trace-disclaimer-text">Verified across 10 Windows &amp; Linux GPUs: NVIDIA RTX 4060 Ti (26 unmodified external MIT MS DX12 apps + expanded bgfx suite + Godot 4.8 richer 3D mobile/forward_plus PBR &amp; Project Manager 1440x1000, LayerBench v0.4.0 102/102, 720p-4K matrix), Linux Wayland/CachyOS AMD RX 6600 Mesa RADV (@arthurvanl, LayerBench v0.4.0 102/102 &amp; PRs #57-#59), Nobara Linux 44 NVIDIA RTX 4070 (@Duty188, PRs #60-#61), Windows 11 x64 NVIDIA RTX 5090 (smkog &amp; Community Tester), CachyOS Linux NVIDIA RTX 3060 (@chemoc), Windows 11 RTX 3070 (NERO), RTX 3070 Laptop (@Praisser), RTX 3060 Ti (@PEVsufferer), RTX 2060 Laptop (RogueAnubis), and Windows AMD RX 6800 (vl4d).</span>
+        <span id="trace-disclaimer-text">Verified across 10 Windows &amp; Linux GPUs: NVIDIA RTX 4060 Ti (26 unmodified external MIT MS DX12 apps + 17 bgfx Wave 2/shadow captures + Godot 4.8 richer 3D mobile/forward_plus PBR &amp; Project Manager 1440x1000, LayerBench v0.4.0 102/102, 720p-4K matrix), Linux Wayland/CachyOS AMD RX 6600 Mesa RADV (@arthurvanl, LayerBench v0.4.0 102/102 &amp; PRs #57-#59), Nobara Linux 44 NVIDIA RTX 4070 (@Duty188, PRs #60-#62, #64), Windows 11 x64 NVIDIA RTX 5090 (smkog &amp; Community Tester), CachyOS Linux NVIDIA RTX 3060 (@chemoc), Windows 11 RTX 3070 (NERO), RTX 3070 Laptop (@Praisser), RTX 3060 Ti (@PEVsufferer), RTX 2060 Laptop (RogueAnubis), and Windows AMD RX 6800 (vl4d).</span>
       </div>
 
       <article class="card rig-selector-card" id="rig-selector-card">
@@ -392,6 +453,6 @@
     </div>
   </div>
 
-  <script src="./tracker.js?v=104" defer></script>
+  <script src="./tracker.js?v=118" defer></script>
 </body>
 </html>

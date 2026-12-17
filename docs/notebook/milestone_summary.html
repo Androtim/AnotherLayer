@@ -548,7 +548,7 @@
 
       <div class="title-block">
         <h1>Build 1 &amp; Build 2 At a Glance</h1>
-        <p class="takeaway">From our first 10-stage Public Alpha (Build 1) to 26 MS DirectX 12 apps, expanded bgfx, Godot 4.8 (richer 3D PBR + Project Manager 1440x1000 + native Linux headless/--import/GDScript), mfplat COM, d3dcompiler/version.dll, x64 SEH thunks, and PE64 .rsrc/RSDS/forwarder parsers (Build 2).</p>
+        <p class="takeaway">From our first 10-stage Public Alpha (Build 1) to 26 MS DX12 apps, 17 bgfx Wave 2 &amp; shadow-map captures, Godot 4.8 (3D PBR + native Linux headless), Enhanced Barriers, ALPW prewarm, and offline Win64 OS/resource/network modules (Build 2).</p>
       </div>
     </div>
 
@@ -600,23 +600,23 @@
           </div>
           <ul class="ms-list">
             <li>
-              <strong>4 Hardware DXR 1.0/1.1, 2 Mesh Shader &amp; Tessellation</strong>
-              Runs <code>RaytracingProceduralGeometry</code>, <code>LibrarySubobjects</code>, <code>HelloWorld</code>, <code>SimpleLighting</code>, <code>MeshletRender</code>/<code>Cull</code>, and SM5 HS/DS tessellation.
+              <strong>4 DXR 1.0/1.1, 2 Mesh, Sync2, Depth=2 &amp; ALPW Prewarm</strong>
+              Shared depth/color SPIR-V (<code>Depth=2</code>), comparison samplers, <code>Barrier</code> -&gt; <code>vkCmdPipelineBarrier2</code>, <code>TexelBuffer</code>, DXIL bool ops &amp; <code>PsoPrewarmer</code>.
             </li>
             <li>
-              <strong>26 MS DX12 + Expanded bgfx + Godot 4.8 (3D &amp; Linux)</strong>
-              Expanded <code>bgfx</code> (<code>05-instancing</code>, <code>06-bump</code>, <code>18-ibl</code>, <code>09-hdr</code>, <code>14-shadowvolumes</code>, <code>13-stencil</code>), Godot 4.8 richer 3D PBR &amp; Project Manager (<code>1440x1000</code>), plus native Linux <code>--headless</code>/<code>--import</code>/GDScript.
+              <strong>26 MS DX12 + 17 bgfx Captures + Godot 4.8 (3D &amp; Linux)</strong>
+              <code>bgfx</code> shadows (<code>15</code> 528 FPS, <code>16</code> 328.7 FPS), <code>21-deferred</code> (512 lights), <code>31-rsm</code>, <code>33-pom</code>, <code>36-sky</code>, <code>38-bloom</code>, <code>19-oit</code>, plus Godot 4.8 3D PBR &amp; Linux headless.
             </li>
             <li>
-              <strong>Media COM, d3dcompiler, SEH Thunks &amp; PE64 Parsers</strong>
-              Pure-Rust <code>mfplat_com</code>, <code>d3dcompiler_47</code> &amp; <code>version.dll</code> <code>RT_VERSION</code> shims, <code>RtlCaptureContext</code>/<code>RtlUnwindEx</code>/<code>__C_specific_handler</code> thunks, and PE64 <code>.rsrc</code>/<code>RSDS</code>/forwarders.
+              <strong>Offline Win64 OS, PE .rsrc, Forwarders &amp; SEH Thunks</strong>
+              <code>xinput</code>, cycle-guarded forwarders, stripped <code>RSDS</code>, <code>.rsrc</code> loading, offline <code>winhttp</code>/<code>wininet</code>/<code>secur32</code>, <code>mfplat_com</code>, <code>d3dcompiler</code>, <code>version.dll</code> &amp; <code>bcrypt</code>.
             </li>
             <li>
               <strong>Real GPU Timers, ALSA/X11 &amp; Linux AMD RADV</strong>
               Hardware Vulkan timestamps, live Linux ALSA audio (#59), X11/XCB mouse fallback, and <code>LayerBench v0.4.0</code> 102/102 on Windows &amp; Linux RX 6600.
             </li>
             <li>
-              <strong>Zero External Crates, 49 PRs &amp; 6 Green CI Runs</strong>
+              <strong>Zero External Crates, 51 PRs &amp; 6 Green CI Runs</strong>
               Strictly 8 workspace crates in <code>Cargo.lock</code> with 766+ Windows &amp; 793+ Linux tests, 6 consecutive first-try green CI runs, and zero external dependencies.
             </li>
           </ul>
@@ -644,7 +644,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 2.6 (Entries #89-#102) · Updated Dec 17, 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 2.7 (Entries #100-#115) · Updated Dec 17, 2026</span>
       <span>Source-Available (AnotherLayer LICENSE v1.0) · LayerBench: MIT / Apache-2.0</span>
     </div>
   </section>
@@ -690,7 +690,7 @@
               <td><strong>NVIDIA RTX 4060 Ti 8 GB</strong></td>
               <td>Windows 11 (x64)</td>
               <td>Androtim</td>
-              <td><span class="tag-pass">PASS</span>26 MS DX12 + bgfx + Godot 4.8 (3D+Linux), v0.4 102/102, 4K 351.6/297.0</td>
+              <td><span class="tag-pass">PASS</span>26 MS DX12 + 17 bgfx + Godot 4.8 (3D+Linux), v0.4 102/102, 4K 351.6/297.0</td>
             </tr>
             <tr>
               <td><strong>NVIDIA RTX 5090 FE 32 GB</strong></td>
@@ -817,7 +817,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 2.6 (Entries #89-#102) · Updated Dec 17, 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 2.7 (Entries #100-#115) · Updated Dec 17, 2026</span>
       <span>Targets: Windows &amp; Linux x86-64 · Vulkan 1.4</span>
     </div>
   </section>
@@ -869,7 +869,7 @@
             <span class="comm-name">@Duty188</span>
             <span class="comm-role">Parity &amp; Linux GPU</span>
           </div>
-          <p class="comm-desc">Delivered D3D12-to-Vulkan parity, SM5 GS instancing (#60) &amp; DXIL ResBind non-uniform indexing (#61), surge scaling, gamepad, and Nobara RTX 4070 checks.</p>
+          <p class="comm-desc">Delivered D3D12-to-Vulkan parity, SM5 GS instancing (#60), DXIL ResBind (#61), UAV counters (#62), RDNA2 do-while loops (#64), surge scaling &amp; RTX 4070 checks.</p>
         </div>
       </div>
 
@@ -954,7 +954,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 2.6 (Entries #89-#102) · Updated Dec 17, 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 2.7 (Entries #100-#115) · Updated Dec 17, 2026</span>
       <span>anotherlayer.dev · github.com/Androtim/AnotherLayer</span>
     </div>
   </section>
