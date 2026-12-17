@@ -32,7 +32,8 @@ use al_core::{
 };
 use al_hle::{
     d3dcompiler::{
-        hle_d3d_compile, hle_d3d_compile2, hle_d3d_create_blob, hle_d3d_reflect, D3dShaderMacro,
+        hle_d3d_compile, hle_d3d_compile2, hle_d3d_compile_from_file, hle_d3d_create_blob,
+        hle_d3d_reflect, D3dShaderMacro,
     },
     dstorage_get_factory_com, resolve_ordinal_symbol, AsyncIoManager, AudioInputComBridge,
     CreateWindowDesc, D3D12ComBridge, DStorageComBridge, GuestComObject, InputRuntime,
@@ -116,6 +117,7 @@ const WM_CLOSE: u32 = 0x0010;
 const WM_QUIT: u32 = 0x0012;
 const WM_NCCREATE: u32 = 0x0081;
 const WM_CREATE: u32 = 0x0001;
+const WM_PAINT: u32 = 0x000F;
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_KEYUP: u32 = 0x0101;
 const PM_REMOVE: u32 = 0x0001;
@@ -312,6 +314,9 @@ struct CrtDataExports {
     tzname: Box<[*const u8; 2]>,
     errno_val: Box<i32>,
     doserrno_val: Box<u32>,
+    _lconv_dot: Pin<Box<[u8]>>,
+    _lconv_empty: Pin<Box<[u8]>>,
+    lconv_buf: Pin<Box<[usize; 14]>>,
 }
 
 type SuspendedResumeSignal = Arc<(Mutex<bool>, Condvar)>;
@@ -370,6 +375,9 @@ struct LinuxExecEnv {
     window_classes: Mutex<BTreeMap<String, (u16, usize)>>,
     atom_to_wndproc: Mutex<BTreeMap<u16, usize>>,
     hwnd_procs: Mutex<BTreeMap<u64, usize>>,
+    window_long_ptrs: Mutex<BTreeMap<(u64, i32), isize>>,
+    dirty_paint_hwnds: Mutex<BTreeSet<u64>>,
+    getenv_cache: Mutex<BTreeMap<String, Pin<Box<[u8]>>>>,
     tracked_hwnds: Mutex<Vec<u64>>,
     next_class_atom: AtomicU32,
     suspended_threads: Mutex<BTreeMap<u64, SuspendedResumeSignal>>,
@@ -796,6 +804,29 @@ unsafe extern "win64" fn hle_get_module_handle_ex_w(
     i32::from(!h.is_null())
 }
 
+fn module_file_name_str(env: &LinuxExecEnv, h_module: *mut c_void) -> Option<String> {
+    if h_module.is_null() || (h_module as usize as u64) == env.guest_base {
+        if env.guest_exe_path.starts_with('/') {
+            let fname = Path::new(&env.guest_exe_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("guest.exe");
+            Some(format!("T:\\{fname}"))
+        } else if !env.guest_exe_path.contains('\\') && !env.guest_exe_path.contains(':') {
+            Some(format!("T:\\{}", env.guest_exe_path))
+        } else {
+            Some(env.guest_exe_path.clone())
+        }
+    } else {
+        env.hmod_to_canonical
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(h_module as usize as u64))
+            .cloned()
+            .map(|canon| format!("C:\\Windows\\System32\\{canon}"))
+    }
+}
+
 unsafe extern "win64" fn hle_get_module_file_name_a(
     h_module: *mut c_void,
     buf: *mut u8,
@@ -808,17 +839,7 @@ unsafe extern "win64" fn hle_get_module_file_name_a(
     let Some(env) = LinuxExecEnv::get_env() else {
         return 0;
     };
-    let text = if h_module.is_null() || (h_module as usize as u64) == env.guest_base {
-        env.guest_exe_path.clone()
-    } else if let Some(canon) = env
-        .hmod_to_canonical
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&(h_module as usize as u64))
-        .cloned()
-    {
-        format!("C:\\Windows\\System32\\{canon}")
-    } else {
+    let Some(text) = module_file_name_str(&env, h_module) else {
         set_last_error(ERROR_MOD_NOT_FOUND);
         return 0;
     };
@@ -843,17 +864,7 @@ unsafe extern "win64" fn hle_get_module_file_name_w(
     let Some(env) = LinuxExecEnv::get_env() else {
         return 0;
     };
-    let text = if h_module.is_null() || (h_module as usize as u64) == env.guest_base {
-        env.guest_exe_path.clone()
-    } else if let Some(canon) = env
-        .hmod_to_canonical
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&(h_module as usize as u64))
-        .cloned()
-    {
-        format!("C:\\Windows\\System32\\{canon}")
-    } else {
+    let Some(text) = module_file_name_str(&env, h_module) else {
         set_last_error(ERROR_MOD_NOT_FOUND);
         return 0;
     };
@@ -1063,6 +1074,93 @@ unsafe extern "win64" fn hle_exit_thread(exit_code: u32) -> ! {
         run_tls_callbacks(&cbs, base, 3);
     }
     exit_current_guest_thread(exit_code)
+}
+
+unsafe extern "win64" fn hle_open_process(
+    _desired_access: u32,
+    _inherit_handle: i32,
+    process_id: u32,
+) -> *mut c_void {
+    if process_id == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return ptr::null_mut();
+    }
+    set_last_error(0);
+    0x4000_0001usize as *mut c_void
+}
+
+unsafe extern "win64" fn hle_get_handle_information(
+    h_object: *mut c_void,
+    lpdw_flags: *mut u32,
+) -> i32 {
+    if h_object.is_null() || h_object == INVALID_HANDLE_VAL {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    if !lpdw_flags.is_null() {
+        *lpdw_flags = 0;
+    }
+    set_last_error(0);
+    1
+}
+
+unsafe extern "win64" fn hle_get_process_affinity_mask(
+    h_process: *mut c_void,
+    lp_process_affinity_mask: *mut usize,
+    lp_system_affinity_mask: *mut usize,
+) -> i32 {
+    if h_process.is_null()
+        || lp_process_affinity_mask.is_null()
+        || lp_system_affinity_mask.is_null()
+    {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(64) as u32;
+    let mask = if cpus >= 64 {
+        usize::MAX
+    } else {
+        (1usize << cpus).wrapping_sub(1).max(1)
+    };
+    *lp_process_affinity_mask = mask;
+    *lp_system_affinity_mask = mask;
+    set_last_error(0);
+    1
+}
+
+unsafe extern "win64" fn hle_set_process_affinity_mask(
+    _h_process: *mut c_void,
+    dw_process_affinity_mask: usize,
+) -> i32 {
+    if dw_process_affinity_mask == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    set_last_error(0);
+    1
+}
+
+unsafe fn fill_startup_info(lp_startup_info: *mut u8, wide: bool) {
+    if lp_startup_info.is_null() {
+        return;
+    }
+    let size = 104usize;
+    ptr::write_bytes(lp_startup_info, 0, size);
+    // Win64 STARTUPINFOA/W: cb (u32 @ 0x00) = 104, wShowWindow (u16 @ 0x40) = 1 (SW_SHOWNORMAL).
+    *lp_startup_info.cast::<u32>() = size as u32;
+    *lp_startup_info.add(0x40).cast::<u16>() = 1;
+    let _ = wide;
+}
+
+unsafe extern "win64" fn hle_get_startup_info_a(lp_startup_info: *mut u8) {
+    fill_startup_info(lp_startup_info, false);
+}
+
+unsafe extern "win64" fn hle_get_startup_info_w(lp_startup_info: *mut u8) {
+    fill_startup_info(lp_startup_info, true);
 }
 
 unsafe extern "win64" fn hle_get_environment_variable_a(
@@ -2134,6 +2232,49 @@ unsafe extern "win64" fn hle_create_thread(
     handle as usize as *mut c_void
 }
 
+unsafe extern "win64" fn hle_suspend_thread(_h_thread: *mut c_void) -> u32 {
+    set_last_error(0);
+    0
+}
+
+unsafe extern "win64" fn hle_get_thread_priority(_h_thread: *mut c_void) -> i32 {
+    set_last_error(0);
+    0 // THREAD_PRIORITY_NORMAL
+}
+
+unsafe extern "win64" fn hle_set_thread_priority(_h_thread: *mut c_void, _priority: i32) -> i32 {
+    set_last_error(0);
+    1
+}
+
+unsafe extern "win64" fn hle_get_thread_context(
+    _h_thread: *mut c_void,
+    lp_context: *mut u8,
+) -> i32 {
+    if lp_context.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    set_last_error(0);
+    1
+}
+
+unsafe extern "win64" fn hle_set_thread_context(
+    _h_thread: *mut c_void,
+    lp_context: *const u8,
+) -> i32 {
+    if lp_context.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    set_last_error(0);
+    1
+}
+
+unsafe extern "win64" fn hle_is_dbcs_lead_byte_ex(_code_page: u32, _test_char: u8) -> i32 {
+    0
+}
+
 unsafe extern "win64" fn hle_resume_thread(h_thread: *mut c_void) -> u32 {
     let Some(env) = LinuxExecEnv::get_env() else {
         return u32::MAX;
@@ -2513,6 +2654,15 @@ unsafe extern "win64" fn hle_create_semaphore_w(
             ptr::null_mut()
         }
     }
+}
+
+unsafe extern "win64" fn hle_create_semaphore_a(
+    attrs: *mut c_void,
+    initial_count: i32,
+    maximum_count: i32,
+    _name: *const u8,
+) -> *mut c_void {
+    hle_create_semaphore_w(attrs, initial_count, maximum_count, ptr::null())
 }
 
 unsafe extern "win64" fn hle_create_semaphore_ex_w(
@@ -3341,9 +3491,8 @@ fn create_file_common(
     raw_path: &str,
     desired_access: u32,
     creation_disposition: u32,
-    wide: bool,
+    sym: &str,
 ) -> *mut c_void {
-    let sym = if wide { "CreateFileW" } else { "CreateFileA" };
     env.recorder
         .record_hle_call("KERNEL32.dll", sym, HleCallDisposition::Handled);
     if let Some(pipe_key) = canonicalize_pipe_name(raw_path) {
@@ -3447,7 +3596,36 @@ unsafe extern "win64" fn hle_create_file_w(
         set_last_error(ERROR_INVALID_PARAMETER);
         return INVALID_HANDLE_VAL;
     };
-    create_file_common(&env, &path, desired_access, creation_disposition, true)
+    create_file_common(
+        &env,
+        &path,
+        desired_access,
+        creation_disposition,
+        "CreateFileW",
+    )
+}
+
+unsafe extern "win64" fn hle_create_file2(
+    file_name: *const u16,
+    desired_access: u32,
+    _share_mode: u32,
+    creation_disposition: u32,
+    _extended_params: *mut c_void,
+) -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return INVALID_HANDLE_VAL;
+    };
+    let Some(path) = read_wstr(file_name) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return INVALID_HANDLE_VAL;
+    };
+    create_file_common(
+        &env,
+        &path,
+        desired_access,
+        creation_disposition,
+        "CreateFile2",
+    )
 }
 
 unsafe extern "win64" fn hle_create_file_a(
@@ -3466,7 +3644,13 @@ unsafe extern "win64" fn hle_create_file_a(
         set_last_error(ERROR_INVALID_PARAMETER);
         return INVALID_HANDLE_VAL;
     };
-    create_file_common(&env, &path, desired_access, creation_disposition, false)
+    create_file_common(
+        &env,
+        &path,
+        desired_access,
+        creation_disposition,
+        "CreateFileA",
+    )
 }
 
 unsafe extern "win64" fn hle_read_file(
@@ -5475,20 +5659,8 @@ unsafe extern "win64" fn hle_set_thread_stack_guarantee(stack_size: *mut u32) ->
     1
 }
 
-unsafe extern "win64" fn hle_format_message_w(
-    flags: u32,
-    _source: *const c_void,
-    message_id: u32,
-    _language_id: u32,
-    buffer: *mut u16,
-    size: u32,
-    _arguments: *const c_void,
-) -> u32 {
-    if buffer.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    let msg = match message_id {
+fn format_message_text(message_id: u32) -> String {
+    match message_id {
         0 => "The operation completed successfully.".to_owned(),
         2 => "The system cannot find the file specified.".to_owned(),
         5 => "Access is denied.".to_owned(),
@@ -5505,7 +5677,23 @@ unsafe extern "win64" fn hle_format_message_w(
         258 => "The wait operation timed out.".to_owned(),
         997 => "Overlapped I/O operation is in progress.".to_owned(),
         _ => format!("Win32 error 0x{message_id:08X}."),
-    };
+    }
+}
+
+unsafe extern "win64" fn hle_format_message_w(
+    flags: u32,
+    _source: *const c_void,
+    message_id: u32,
+    _language_id: u32,
+    buffer: *mut u16,
+    size: u32,
+    _arguments: *const c_void,
+) -> u32 {
+    if buffer.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let msg = format_message_text(message_id);
     let wide = to_wide_z(&msg);
     let chars_no_nul = (wide.len() - 1) as u32;
     if (flags & 0x0100) != 0 {
@@ -5528,6 +5716,43 @@ unsafe extern "win64" fn hle_format_message_w(
     ptr::copy_nonoverlapping(wide.as_ptr(), buffer, wide.len());
     set_last_error(0);
     chars_no_nul
+}
+
+unsafe extern "win64" fn hle_format_message_a(
+    flags: u32,
+    _source: *const c_void,
+    message_id: u32,
+    _language_id: u32,
+    buffer: *mut u8,
+    size: u32,
+    _arguments: *const c_void,
+) -> u32 {
+    if buffer.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let msg = format_message_text(message_id);
+    let bytes = msg.as_bytes();
+    let chars_no_nul = bytes.len() as u32;
+    if (flags & 0x0100) != 0 {
+        let mem = hle_local_alloc(0x40, bytes.len() + 1).cast::<u8>();
+        if mem.is_null() {
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return 0;
+        }
+        ptr::copy_nonoverlapping(bytes.as_ptr(), mem, bytes.len());
+        *mem.add(bytes.len()) = 0;
+        *(buffer.cast::<u64>()) = mem as usize as u64;
+        set_last_error(0);
+        return chars_no_nul;
+    }
+    if size == 0 || (size as usize) < bytes.len() + 1 {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    let written = write_cstr_buf(buffer, size as usize, &msg);
+    set_last_error(0);
+    written
 }
 
 unsafe extern "win64" fn hle_create_toolhelp32_snapshot(
@@ -6195,6 +6420,18 @@ unsafe fn create_window_common(
             std::mem::transmute(wndproc);
         let _ = proc_fn(hwnd, WM_NCCREATE, 0, (&raw mut cs) as usize as i64);
         let _ = proc_fn(hwnd, WM_CREATE, 0, (&raw mut cs) as usize as i64);
+        // Drain synthetic `WM_CREATE` (`lParam == 0`) so guest loops never see a duplicate
+        // `WM_CREATE` with a null `CREATESTRUCT*` after synchronous delivery above.
+        let _ = env
+            .windows
+            .peek_message_a(hwnd, WM_CREATE, WM_CREATE, PM_REMOVE, &env.recorder);
+    }
+    if (style & 0x1000_0000) != 0 {
+        // WS_VISIBLE
+        env.dirty_paint_hwnds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(hwnd);
     }
     set_last_error(0);
     hwnd as usize as *mut c_void
@@ -6302,6 +6539,14 @@ unsafe extern "win64" fn hle_destroy_window(hwnd: *mut c_void) -> i32 {
             std::mem::transmute(wndproc);
         let _ = proc_fn(h, WM_DESTROY, 0, 0);
     }
+    env.window_long_ptrs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|&(win_h, _), _| win_h != h);
+    env.dirty_paint_hwnds
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&h);
     env.tracked_hwnds
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -6326,19 +6571,37 @@ unsafe extern "win64" fn hle_show_window(hwnd: *mut c_void, cmd_show: i32) -> i3
         return 0;
     };
     let h = hwnd as usize as u64;
-    let ok = env.windows.show_window(h, cmd_show, &env.recorder);
-    if ok {
+    let prev_visible = env.windows.show_window(h, cmd_show, &env.recorder);
+    if env.windows.window_state(h).is_some() {
         if cmd_show == SW_MINIMIZE || cmd_show == SW_SHOWMINIMIZED {
             update_linux_virtual_hwnd_extent(h, 0, 0);
-        } else if cmd_show == SW_RESTORE {
-            if let Some(st) = env.windows.window_state(h) {
-                if st.width > 0 && st.height > 0 {
-                    update_linux_virtual_hwnd_extent(h, st.width, st.height);
+            env.dirty_paint_hwnds
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&h);
+        } else {
+            if cmd_show == SW_RESTORE {
+                if let Some(st) = env.windows.window_state(h) {
+                    if st.width > 0 && st.height > 0 {
+                        update_linux_virtual_hwnd_extent(h, st.width, st.height);
+                    }
                 }
+            }
+            if cmd_show != 0 {
+                // SW_HIDE == 0; any show command makes the client update region dirty for WM_PAINT.
+                env.dirty_paint_hwnds
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(h);
+            } else {
+                env.dirty_paint_hwnds
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&h);
             }
         }
     }
-    i32::from(ok)
+    i32::from(prev_visible)
 }
 
 unsafe extern "win64" fn hle_update_window(_hwnd: *mut c_void) -> i32 {
@@ -6422,6 +6685,37 @@ unsafe extern "win64" fn hle_peek_message_w(
             return 1;
         }
     }
+    let range_max = if msg_filter_max == 0 {
+        u32::MAX
+    } else {
+        msg_filter_max
+    };
+    let paint_in_range = (msg_filter_min == 0 && msg_filter_max == 0)
+        || (WM_PAINT >= msg_filter_min && WM_PAINT <= range_max);
+    if paint_in_range && !env.guest_exited.load(Ordering::Acquire) {
+        let req_hwnd = hwnd as usize as u64;
+        let dirty_hwnd = env
+            .dirty_paint_hwnds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .copied()
+            .find(|&h| req_hwnd == 0 || req_hwnd == h);
+        if let Some(target_hwnd) = dirty_hwnd {
+            *lp_msg = Win64Msg {
+                hwnd: target_hwnd,
+                message: WM_PAINT,
+                _pad0: 0,
+                w_param: 0,
+                l_param: 0,
+                time: 0,
+                pt_x: 0,
+                pt_y: 0,
+                _pad1: 0,
+            };
+            return 1;
+        }
+    }
     0
 }
 
@@ -6474,6 +6768,14 @@ unsafe extern "win64" fn hle_def_window_proc_w(
     if msg == WM_CLOSE {
         let _ = hle_destroy_window(hwnd);
         return 0;
+    }
+    if msg == WM_PAINT {
+        if let Some(env) = LinuxExecEnv::get_env() {
+            env.dirty_paint_hwnds
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&(hwnd as usize as u64));
+        }
     }
     0
 }
@@ -6602,20 +6904,87 @@ unsafe extern "win64" fn hle_get_window_rect(hwnd: *mut c_void, rect: *mut [i32;
 }
 
 unsafe extern "win64" fn hle_adjust_window_rect(
-    _rect: *mut [i32; 4],
+    rect: *mut [i32; 4],
     _style: u32,
     _menu: i32,
 ) -> i32 {
+    if rect.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    set_last_error(0);
     1
 }
 
 unsafe extern "win64" fn hle_adjust_window_rect_ex(
-    _rect: *mut [i32; 4],
+    rect: *mut [i32; 4],
     _style: u32,
     _menu: i32,
     _ex_style: u32,
 ) -> i32 {
+    if rect.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    set_last_error(0);
     1
+}
+
+unsafe extern "win64" fn hle_set_window_long_ptr_w(
+    hwnd: *mut c_void,
+    index: i32,
+    new_val: isize,
+) -> isize {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let h = hwnd as usize as u64;
+    if env.windows.window_state(h).is_none() {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    env.recorder.record_hle_call(
+        "user32.dll",
+        "SetWindowLongPtrW",
+        HleCallDisposition::Handled,
+    );
+    let mut map = env
+        .window_long_ptrs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let prev = map.insert((h, index), new_val).unwrap_or(0);
+    set_last_error(0);
+    prev
+}
+
+unsafe extern "win64" fn hle_get_window_long_ptr_w(hwnd: *mut c_void, index: i32) -> isize {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let h = hwnd as usize as u64;
+    let Some(win_st) = env.windows.window_state(h) else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    env.recorder.record_hle_call(
+        "user32.dll",
+        "GetWindowLongPtrW",
+        HleCallDisposition::Handled,
+    );
+    let map = env
+        .window_long_ptrs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&v) = map.get(&(h, index)) {
+        set_last_error(0);
+        return v;
+    }
+    set_last_error(0);
+    match index {
+        -16 => win_st.style as isize,    // GWL_STYLE
+        -20 => win_st.ex_style as isize, // GWL_EXSTYLE
+        _ => 0,
+    }
 }
 
 unsafe extern "win64" fn hle_set_window_pos(
@@ -6788,7 +7157,13 @@ unsafe extern "win64" fn hle_release_dc(_hwnd: *mut c_void, _hdc: *mut c_void) -
     1
 }
 
-unsafe extern "win64" fn hle_begin_paint(_hwnd: *mut c_void, ps: *mut u8) -> *mut c_void {
+unsafe extern "win64" fn hle_begin_paint(hwnd: *mut c_void, ps: *mut u8) -> *mut c_void {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.dirty_paint_hwnds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&(hwnd as usize as u64));
+    }
     if !ps.is_null() {
         std::slice::from_raw_parts_mut(ps, 72).fill(0);
     }
@@ -6967,12 +7342,13 @@ unsafe extern "win64" fn hle_d3d12_create_device(
     _riid: *const c_void,
     pp_device: *mut *mut c_void,
 ) -> i32 {
-    if pp_device.is_null() {
-        return al_hle::d3d12_com::E_POINTER;
-    }
     let Some(env) = LinuxExecEnv::get_env() else {
         return al_hle::d3d12_com::E_FAIL;
     };
+    if pp_device.is_null() {
+        // Microsoft D3D12CreateDevice docs: NULL `ppDevice` probes device support -> `S_FALSE` (`1`).
+        return 1;
+    }
     *pp_device = env.d3d12_com.create_d3d12_device().cast::<c_void>();
     0
 }
@@ -7108,6 +7484,37 @@ unsafe extern "win64" fn hle_d3d_compile2_abi(
         secondary_data_size,
         pp_code.cast::<*mut GuestComObject>(),
         pp_error_msgs.cast::<*mut GuestComObject>(),
+        &env.d3d12_com,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "win64" fn hle_d3d_compile_from_file_abi(
+    p_file_name: *const u16,
+    p_defines: *const D3dShaderMacro,
+    p_include: *const c_void,
+    p_entrypoint: *const u8,
+    p_target: *const u8,
+    flags1: u32,
+    flags2: u32,
+    pp_code: *mut *mut c_void,
+    pp_error_msgs: *mut *mut c_void,
+) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return al_hle::d3d12_com::E_FAIL;
+    };
+    hle_d3d_compile_from_file(
+        p_file_name,
+        p_defines,
+        p_include,
+        p_entrypoint,
+        p_target,
+        flags1,
+        flags2,
+        pp_code.cast::<*mut GuestComObject>(),
+        pp_error_msgs.cast::<*mut GuestComObject>(),
+        Some(&env.vfs),
+        None,
         &env.d3d12_com,
     )
 }
@@ -8585,6 +8992,433 @@ unsafe extern "win64" fn hle_crt_fwrite(
     }
 }
 
+unsafe extern "win64" fn hle_crt_printf(fmt: *const u8, a1: u64, a2: u64, a3: u64) -> i32 {
+    let Some(fmt_str) = read_cstr(fmt) else {
+        return -1;
+    };
+    let args = [a1, a2, a3];
+    let mut idx = 0usize;
+    let formatted = format_crt_printf_with_reader(&fmt_str, || {
+        let v = args.get(idx).copied();
+        idx += 1;
+        v
+    });
+    if std::io::stdout().write_all(formatted.as_bytes()).is_ok() {
+        formatted.len() as i32
+    } else {
+        -1
+    }
+}
+
+unsafe extern "win64" fn hle_crt_vsnprintf(
+    buf: *mut u8,
+    count: usize,
+    fmt: *const u8,
+    ap: *const u64,
+) -> i32 {
+    let Some(fmt_str) = read_cstr(fmt) else {
+        return -1;
+    };
+    let mut idx = 0usize;
+    let formatted = format_crt_printf_with_reader(&fmt_str, || {
+        if ap.is_null() || (ap as usize) < 0x10000 {
+            return None;
+        }
+        let val = *ap.add(idx);
+        idx += 1;
+        Some(val)
+    });
+    let bytes = formatted.as_bytes();
+    if !buf.is_null() && count > 0 {
+        let copy_len = bytes.len().min(count);
+        ptr::copy_nonoverlapping(bytes.as_ptr(), buf, copy_len);
+        if copy_len < count {
+            *buf.add(copy_len) = 0;
+        }
+    }
+    if bytes.len() <= count {
+        bytes.len() as i32
+    } else {
+        -1
+    }
+}
+
+unsafe extern "win64" fn hle_crt_vscprintf(fmt: *const u8, ap: *const u64) -> i32 {
+    let Some(fmt_str) = read_cstr(fmt) else {
+        return -1;
+    };
+    let mut idx = 0usize;
+    let formatted = format_crt_printf_with_reader(&fmt_str, || {
+        if ap.is_null() || (ap as usize) < 0x10000 {
+            return None;
+        }
+        let val = *ap.add(idx);
+        idx += 1;
+        Some(val)
+    });
+    formatted.len() as i32
+}
+
+unsafe extern "win64" fn hle_crt_fputc(ch: i32, stream: *mut c_void) -> i32 {
+    let byte = [ch as u8];
+    if write_crt_stream(stream, &byte) {
+        ch & 0xFF
+    } else {
+        -1
+    }
+}
+
+unsafe extern "win64" fn hle_crt_fputs(s: *const u8, stream: *mut c_void) -> i32 {
+    let Some(txt) = read_cstr(s) else {
+        return -1;
+    };
+    if write_crt_stream(stream, txt.as_bytes()) {
+        0
+    } else {
+        -1
+    }
+}
+
+unsafe extern "win64" fn hle_crt_write(fd: i32, buf: *const u8, count: u32) -> i32 {
+    if buf.is_null() {
+        return -1;
+    }
+    let slice = std::slice::from_raw_parts(buf, count as usize);
+    let ok = match fd {
+        1 => std::io::stdout().write_all(slice).is_ok(),
+        2 => std::io::stderr().write_all(slice).is_ok(),
+        _ => return -1,
+    };
+    if ok {
+        count as i32
+    } else {
+        -1
+    }
+}
+
+unsafe extern "win64" fn hle_crt_read(fd: i32, _buf: *mut u8, _count: u32) -> i32 {
+    if fd == 0 {
+        0
+    } else {
+        -1
+    }
+}
+
+unsafe extern "win64" fn hle_crt_lc_codepage_func() -> u32 {
+    0 // "C" locale
+}
+
+unsafe extern "win64" fn hle_crt_mb_cur_max_func() -> i32 {
+    1
+}
+
+unsafe extern "win64" fn hle_crt_ismbblead(_c: u32) -> i32 {
+    0
+}
+
+unsafe extern "win64" fn hle_crt_localeconv() -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null_mut();
+    };
+    env.crt_data.lconv_buf.as_ptr() as *mut c_void
+}
+
+unsafe extern "win64" fn hle_crt_strdup(s: *const u8) -> *mut u8 {
+    if s.is_null() {
+        return ptr::null_mut();
+    }
+    let len = hle_crt_strlen(s);
+    let out = hle_crt_malloc(len + 1).cast::<u8>();
+    if !out.is_null() {
+        ptr::copy_nonoverlapping(s, out, len + 1);
+    }
+    out
+}
+
+unsafe extern "win64" fn hle_crt_memchr(s: *const u8, c: i32, n: usize) -> *mut u8 {
+    if s.is_null() || n == 0 {
+        return ptr::null_mut();
+    }
+    let target = c as u8;
+    for i in 0..n {
+        let p = s.add(i);
+        if *p == target {
+            return p.cast_mut();
+        }
+    }
+    ptr::null_mut()
+}
+
+unsafe extern "win64" fn hle_crt_strchr(s: *const u8, c: i32) -> *mut u8 {
+    if s.is_null() {
+        return ptr::null_mut();
+    }
+    let target = c as u8;
+    let mut i = 0usize;
+    loop {
+        let p = s.add(i);
+        let b = *p;
+        if b == target {
+            return p.cast_mut();
+        }
+        if b == 0 {
+            return ptr::null_mut();
+        }
+        i += 1;
+    }
+}
+
+unsafe extern "win64" fn hle_crt_wcsrchr(s: *const u16, c: u16) -> *mut u16 {
+    if s.is_null() {
+        return ptr::null_mut();
+    }
+    let mut last: *mut u16 = ptr::null_mut();
+    let mut i = 0usize;
+    loop {
+        let p = s.add(i);
+        let ch = *p;
+        if ch == c {
+            last = p.cast_mut();
+        }
+        if ch == 0 {
+            return last;
+        }
+        i += 1;
+    }
+}
+
+unsafe extern "win64" fn hle_crt_wcsnicmp(a: *const u16, b: *const u16, n: usize) -> i32 {
+    if n == 0 {
+        return 0;
+    }
+    let lower_w = |u: u16| -> u16 {
+        if (b'A' as u16..=b'Z' as u16).contains(&u) {
+            u + 32
+        } else {
+            u
+        }
+    };
+    for i in 0..n {
+        let ca = lower_w(*a.add(i));
+        let cb = lower_w(*b.add(i));
+        if ca != cb || ca == 0 {
+            return i32::from(ca != 0 && ca > cb) - i32::from(ca < cb);
+        }
+    }
+    0
+}
+
+unsafe extern "win64" fn hle_crt_strtoul(
+    nptr: *const u8,
+    endptr: *mut *const u8,
+    base: i32,
+) -> u32 {
+    if nptr.is_null() {
+        if !endptr.is_null() {
+            *endptr = nptr;
+        }
+        return 0;
+    }
+    let mut i = 0usize;
+    while matches!(*nptr.add(i), b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C) {
+        i += 1;
+    }
+    let mut neg = false;
+    if *nptr.add(i) == b'-' {
+        neg = true;
+        i += 1;
+    } else if *nptr.add(i) == b'+' {
+        i += 1;
+    }
+    let mut radix = base;
+    if radix == 0 {
+        if *nptr.add(i) == b'0' {
+            if matches!(*nptr.add(i + 1), b'x' | b'X') {
+                radix = 16;
+                i += 2;
+            } else {
+                radix = 8;
+            }
+        } else {
+            radix = 10;
+        }
+    } else if radix == 16 && *nptr.add(i) == b'0' && matches!(*nptr.add(i + 1), b'x' | b'X') {
+        i += 2;
+    }
+    if !(2..=36).contains(&radix) {
+        if !endptr.is_null() {
+            *endptr = nptr;
+        }
+        return 0;
+    }
+    let mut val = 0u64;
+    let mut any = false;
+    loop {
+        let ch = *nptr.add(i);
+        let d = match ch {
+            b'0'..=b'9' => i32::from(ch - b'0'),
+            b'a'..=b'z' => i32::from(ch - b'a') + 10,
+            b'A'..=b'Z' => i32::from(ch - b'A') + 10,
+            _ => break,
+        };
+        if d >= radix {
+            break;
+        }
+        any = true;
+        val = val
+            .saturating_mul(radix as u64)
+            .saturating_add(d as u64)
+            .min(u64::from(u32::MAX));
+        i += 1;
+    }
+    if !endptr.is_null() {
+        *endptr = if any { nptr.add(i) } else { nptr };
+    }
+    let res = val as u32;
+    if neg {
+        res.wrapping_neg()
+    } else {
+        res
+    }
+}
+
+unsafe extern "win64" fn hle_crt_strerror(errnum: i32) -> *const u8 {
+    let msg: &'static [u8] = match errnum {
+        0 => b"No error\0",
+        2 => b"No such file or directory\0",
+        12 => b"Not enough space\0",
+        13 => b"Permission denied\0",
+        22 => b"Invalid argument\0",
+        34 => b"Result too large\0",
+        _ => b"Unknown error\0",
+    };
+    msg.as_ptr()
+}
+
+unsafe extern "win64" fn hle_crt_getenv(name: *const u8) -> *const u8 {
+    let Some(key) = read_cstr(name) else {
+        return ptr::null();
+    };
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null();
+    };
+    let val = env
+        .sys_services
+        .get_environment_variable(&key, false, &env.recorder)
+        .or_else(|| std::env::var(&key).ok());
+    let Some(v) = val else {
+        return ptr::null();
+    };
+    let mut cache = env
+        .getenv_cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = cache.entry(key).or_insert_with(|| {
+        let mut bytes = v.into_bytes();
+        bytes.push(0);
+        Pin::new(bytes.into_boxed_slice())
+    });
+    entry.as_ptr()
+}
+
+unsafe extern "win64" fn hle_crt_beginthreadex(
+    security: *mut c_void,
+    stack_size: u32,
+    start_address: *const c_void,
+    arglist: *mut c_void,
+    initflag: u32,
+    thrdaddr: *mut u32,
+) -> usize {
+    hle_create_thread(
+        security,
+        stack_size as usize,
+        start_address,
+        arglist,
+        initflag,
+        thrdaddr,
+    ) as usize
+}
+
+unsafe extern "win64" fn hle_crt_endthreadex(retval: u32) -> ! {
+    hle_exit_thread(retval)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+unsafe extern "win64" fn hle_crt_setjmp(_buf: *mut u8, _frame: *mut c_void) -> i32 {
+    core::arch::naked_asm!(
+        "mov [rcx + 0x00], rdx",
+        "mov [rcx + 0x08], rbx",
+        "lea rax, [rsp + 8]",
+        "mov [rcx + 0x10], rax",
+        "mov [rcx + 0x18], rbp",
+        "mov [rcx + 0x20], rsi",
+        "mov [rcx + 0x28], rdi",
+        "mov [rcx + 0x30], r12",
+        "mov [rcx + 0x38], r13",
+        "mov [rcx + 0x40], r14",
+        "mov [rcx + 0x48], r15",
+        "mov rax, [rsp]",
+        "mov [rcx + 0x50], rax",
+        "stmxcsr dword ptr [rcx + 0x58]",
+        "movdqu [rcx + 0x60], xmm6",
+        "movdqu [rcx + 0x70], xmm7",
+        "movdqu [rcx + 0x80], xmm8",
+        "movdqu [rcx + 0x90], xmm9",
+        "movdqu [rcx + 0xA0], xmm10",
+        "movdqu [rcx + 0xB0], xmm11",
+        "movdqu [rcx + 0xC0], xmm12",
+        "movdqu [rcx + 0xD0], xmm13",
+        "movdqu [rcx + 0xE0], xmm14",
+        "movdqu [rcx + 0xF0], xmm15",
+        "xor eax, eax",
+        "ret",
+    );
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+unsafe extern "win64" fn hle_crt_setjmp(_buf: *mut u8, _frame: *mut c_void) -> i32 {
+    0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+unsafe extern "win64" fn hle_crt_longjmp(_buf: *const u8, _val: i32) -> ! {
+    core::arch::naked_asm!(
+        "mov rbx, [rcx + 0x08]",
+        "mov rsp, [rcx + 0x10]",
+        "mov rbp, [rcx + 0x18]",
+        "mov rsi, [rcx + 0x20]",
+        "mov rdi, [rcx + 0x28]",
+        "mov r12, [rcx + 0x30]",
+        "mov r13, [rcx + 0x38]",
+        "mov r14, [rcx + 0x40]",
+        "mov r15, [rcx + 0x48]",
+        "ldmxcsr dword ptr [rcx + 0x58]",
+        "movdqu xmm6, [rcx + 0x60]",
+        "movdqu xmm7, [rcx + 0x70]",
+        "movdqu xmm8, [rcx + 0x80]",
+        "movdqu xmm9, [rcx + 0x90]",
+        "movdqu xmm10, [rcx + 0xA0]",
+        "movdqu xmm11, [rcx + 0xB0]",
+        "movdqu xmm12, [rcx + 0xC0]",
+        "movdqu xmm13, [rcx + 0xD0]",
+        "movdqu xmm14, [rcx + 0xE0]",
+        "movdqu xmm15, [rcx + 0xF0]",
+        "mov eax, edx",
+        "test eax, eax",
+        "jnz 2f",
+        "mov eax, 1",
+        "2:",
+        "jmp qword ptr [rcx + 0x50]",
+    );
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+unsafe extern "win64" fn hle_crt_longjmp(_buf: *const u8, val: i32) -> ! {
+    exit_current_guest_thread(val.max(1) as u32)
+}
+
 unsafe extern "win64" fn hle_advapi_reg_open_not_found(
     _hkey: *mut c_void,
     _sub: *const c_void,
@@ -8804,11 +9638,47 @@ fn hle_target_addr_for(_env: &LinuxExecEnv, canonical_dll: &str, sym_name: &str)
             hle_terminate_process as *const () as usize
         }
         ("kernel32.dll" | "kernelbase.dll", "ExitThread") => hle_exit_thread as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "OpenProcess") => {
+            hle_open_process as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetHandleInformation") => {
+            hle_get_handle_information as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetProcessAffinityMask") => {
+            hle_get_process_affinity_mask as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetProcessAffinityMask") => {
+            hle_set_process_affinity_mask as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetStartupInfoA") => {
+            hle_get_startup_info_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetStartupInfoW") => {
+            hle_get_startup_info_w as *const () as usize
+        }
         ("kernel32.dll" | "kernelbase.dll", "CreateThread") => {
             hle_create_thread as *const () as usize
         }
+        ("kernel32.dll" | "kernelbase.dll", "SuspendThread") => {
+            hle_suspend_thread as *const () as usize
+        }
         ("kernel32.dll" | "kernelbase.dll", "ResumeThread") => {
             hle_resume_thread as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetThreadPriority") => {
+            hle_get_thread_priority as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetThreadPriority") => {
+            hle_set_thread_priority as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetThreadContext") => {
+            hle_get_thread_context as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetThreadContext") => {
+            hle_set_thread_context as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "IsDBCSLeadByteEx") => {
+            hle_is_dbcs_lead_byte_ex as *const () as usize
         }
         ("kernel32.dll" | "kernelbase.dll", "GetThreadId") => {
             hle_get_thread_id as *const () as usize
@@ -8863,6 +9733,9 @@ fn hle_target_addr_for(_env: &LinuxExecEnv, canonical_dll: &str, sym_name: &str)
         ("kernel32.dll" | "kernelbase.dll", "lstrlenA") => hle_lstrlen_a as *const () as usize,
         ("kernel32.dll" | "kernelbase.dll", "CreateSemaphoreW") => {
             hle_create_semaphore_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "CreateSemaphoreA") => {
+            hle_create_semaphore_a as *const () as usize
         }
         ("kernel32.dll" | "kernelbase.dll", "CreateSemaphoreExW") => {
             hle_create_semaphore_ex_w as *const () as usize
@@ -9187,6 +10060,9 @@ fn hle_target_addr_for(_env: &LinuxExecEnv, canonical_dll: &str, sym_name: &str)
         ("kernel32.dll" | "kernelbase.dll", "CreateFileW") => {
             hle_create_file_w as *const () as usize
         }
+        ("kernel32.dll" | "kernelbase.dll", "CreateFile2") => {
+            hle_create_file2 as *const () as usize
+        }
         ("kernel32.dll" | "kernelbase.dll", "CreateFileA") => {
             hle_create_file_a as *const () as usize
         }
@@ -9374,6 +10250,9 @@ fn hle_target_addr_for(_env: &LinuxExecEnv, canonical_dll: &str, sym_name: &str)
         ("kernel32.dll" | "kernelbase.dll", "RaiseException") => {
             hle_raise_exception as *const () as usize
         }
+        ("kernel32.dll" | "kernelbase.dll", "FormatMessageA") => {
+            hle_format_message_a as *const () as usize
+        }
         (
             "kernel32.dll" | "kernelbase.dll" | "ntdll.dll",
             "__chkstk" | "_chkstk" | "___chkstk_ms",
@@ -9419,6 +10298,14 @@ fn hle_target_addr_for(_env: &LinuxExecEnv, canonical_dll: &str, sym_name: &str)
         ("user32.dll", "GetWindowRect") => hle_get_window_rect as *const () as usize,
         ("user32.dll", "AdjustWindowRect") => hle_adjust_window_rect as *const () as usize,
         ("user32.dll", "AdjustWindowRectEx") => hle_adjust_window_rect_ex as *const () as usize,
+        (
+            "user32.dll",
+            "SetWindowLongPtrW" | "SetWindowLongPtrA" | "SetWindowLongW" | "SetWindowLongA",
+        ) => hle_set_window_long_ptr_w as *const () as usize,
+        (
+            "user32.dll",
+            "GetWindowLongPtrW" | "GetWindowLongPtrA" | "GetWindowLongW" | "GetWindowLongA",
+        ) => hle_get_window_long_ptr_w as *const () as usize,
         ("user32.dll", "SetWindowPos") => hle_set_window_pos as *const () as usize,
         ("user32.dll", "MoveWindow") => hle_move_window as *const () as usize,
         ("user32.dll", "GetAsyncKeyState") => hle_get_async_key_state as *const () as usize,
@@ -9488,6 +10375,10 @@ fn hle_target_addr_for(_env: &LinuxExecEnv, canonical_dll: &str, sym_name: &str)
         ("d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll", "D3DCompile2") => {
             hle_d3d_compile2_abi as *const () as usize
         }
+        (
+            "d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll",
+            "D3DCompileFromFile",
+        ) => hle_d3d_compile_from_file_abi as *const () as usize,
         ("d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll", "D3DCreateBlob") => {
             hle_d3d_create_blob_abi as *const () as usize
         }
@@ -9707,8 +10598,45 @@ fn hle_target_addr_for(_env: &LinuxExecEnv, canonical_dll: &str, sym_name: &str)
             hle_crt_configthreadlocale as *const () as usize
         }
         ("msvcrt.dll" | "ucrtbase.dll", "fprintf") => hle_crt_fprintf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "printf") => hle_crt_printf as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll", "vfprintf") => hle_crt_vfprintf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_vsnprintf" | "vsnprintf") => {
+            hle_crt_vsnprintf as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "_vscprintf") => hle_crt_vscprintf as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll", "fwrite") => hle_crt_fwrite as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "fputc") => hle_crt_fputc as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "fputs") => hle_crt_fputs as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_write") => hle_crt_write as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_read") => hle_crt_read as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "___lc_codepage_func") => {
+            hle_crt_lc_codepage_func as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "___mb_cur_max_func") => {
+            hle_crt_mb_cur_max_func as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "_ismbblead") => hle_crt_ismbblead as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "localeconv") => hle_crt_localeconv as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_strdup" | "strdup") => {
+            hle_crt_strdup as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "memchr") => hle_crt_memchr as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "strchr") => hle_crt_strchr as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "wcsrchr") => hle_crt_wcsrchr as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_wcsnicmp" | "wcsnicmp") => {
+            hle_crt_wcsnicmp as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "strtoul") => hle_crt_strtoul as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "strerror") => hle_crt_strerror as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "getenv") => hle_crt_getenv as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_beginthreadex") => {
+            hle_crt_beginthreadex as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "_endthreadex") => {
+            hle_crt_endthreadex as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "_setjmp") => hle_crt_setjmp as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "longjmp") => hle_crt_longjmp as *const () as usize,
         ("vcruntime140.dll" | "vcruntime140_1.dll", "__current_exception") => {
             hle_vcrt_current_exception as *const () as usize
         }
@@ -9818,7 +10746,11 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("user32.dll", "PeekMessageW"),
     ("user32.dll", "DispatchMessageW"),
     ("user32.dll", "GetClientRect"),
+    ("user32.dll", "GetWindowLongPtrW"),
+    ("user32.dll", "SetWindowLongPtrW"),
     ("user32.dll", "GetAsyncKeyState"),
+    ("kernel32.dll", "CreateFile2"),
+    ("kernel32.dll", "GetStartupInfoA"),
     ("ntdll.dll", "RtlLookupFunctionEntry"),
     ("bcrypt.dll", "BCryptGenRandom"),
     ("xinput1_4.dll", "XInputGetState"),
@@ -9829,6 +10761,7 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("d3d12_x.dll", "D3D12XboxCreateDevice"),
     ("d3dcompiler_47.dll", "D3DCompile"),
     ("d3dcompiler_47.dll", "D3DCompile2"),
+    ("d3dcompiler_47.dll", "D3DCompileFromFile"),
     ("d3dcompiler_47.dll", "D3DCreateBlob"),
     ("d3dcompiler_47.dll", "D3DReflect"),
     ("dstorage.dll", "DStorageGetFactory"),
@@ -9922,6 +10855,18 @@ fn build_crt_data(init: &CrtDataInit<'_>) -> CrtDataExports {
     let tz_std = Pin::new(b"UTC\0".to_vec().into_boxed_slice());
     let tz_dst = Pin::new(b"UTC\0".to_vec().into_boxed_slice());
     let tzname = Box::new([tz_std.as_ptr(), tz_dst.as_ptr()]);
+    let lconv_dot = Pin::new(b".\0".to_vec().into_boxed_slice());
+    let lconv_empty = Pin::new(b"\0".to_vec().into_boxed_slice());
+    let dot_ptr = lconv_dot.as_ptr() as usize;
+    let empty_ptr = lconv_empty.as_ptr() as usize;
+    // MSVCRT `struct lconv`: 10 `char*` pointers, then 8 `char` fields (= CHAR_MAX=127), zero-padded.
+    let mut lconv_words = [empty_ptr; 14];
+    lconv_words[0] = dot_ptr;
+    lconv_words[10] = 0x7F7F_7F7F_7F7F_7F7Fu64 as usize;
+    lconv_words[11] = 0;
+    lconv_words[12] = 0;
+    lconv_words[13] = 0;
+    let lconv_buf = Pin::new(Box::new(lconv_words));
     CrtDataExports {
         commode: Box::new(0),
         fmode: Box::new(0),
@@ -9943,6 +10888,9 @@ fn build_crt_data(init: &CrtDataInit<'_>) -> CrtDataExports {
         tzname,
         errno_val: Box::new(0),
         doserrno_val: Box::new(0),
+        _lconv_dot: lconv_dot,
+        _lconv_empty: lconv_empty,
+        lconv_buf,
     }
 }
 
@@ -10016,10 +10964,13 @@ pub(super) fn run_native_linux64(
         Arc::clone(&threading),
     ));
     let vfs = Arc::new(VfsRouter::new(Arc::new(AtomicU64::new(0x6000_0000))));
-    if let Some(exe_dir) = Path::new(guest_exe_path).parent() {
-        if exe_dir.is_dir() {
-            let _ = vfs.mount_root("T:\\", exe_dir);
-        }
+    let exe_dir = Path::new(guest_exe_path)
+        .parent()
+        .filter(|p| p.is_dir())
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok());
+    if let Some(ref dir) = exe_dir {
+        let _ = vfs.mount_root("T:\\", dir);
     }
     let cache_dir = resolve_cache_root().join("alsc");
     let shader_cache = Arc::new(LocalShaderCache::new(&cache_dir)?);
@@ -10269,6 +11220,9 @@ pub(super) fn run_native_linux64(
         window_classes: Mutex::new(BTreeMap::new()),
         atom_to_wndproc: Mutex::new(BTreeMap::new()),
         hwnd_procs: Mutex::new(BTreeMap::new()),
+        window_long_ptrs: Mutex::new(BTreeMap::new()),
+        dirty_paint_hwnds: Mutex::new(BTreeSet::new()),
+        getenv_cache: Mutex::new(BTreeMap::new()),
         tracked_hwnds: Mutex::new(Vec::new()),
         next_class_atom: AtomicU32::new(0xC001),
         suspended_threads: Mutex::new(BTreeMap::new()),
@@ -10984,6 +11938,74 @@ mod tests {
                 ),
                 1
             );
+        }
+    }
+
+    #[test]
+    fn win32_crt_window_and_setjmp_shims_work_correctly() {
+        unsafe {
+            let mut rect = [0i32, 0, 1280, 720];
+            assert_eq!(hle_adjust_window_rect(&mut rect, 0x00CF_0000, 0), 1);
+            assert_eq!(hle_adjust_window_rect(std::ptr::null_mut(), 0, 0), 0);
+
+            assert_eq!(hle_crt_lc_codepage_func(), 0);
+            assert_eq!(hle_crt_mb_cur_max_func(), 1);
+            assert_eq!(hle_crt_ismbblead(b'A' as u32), 0);
+            let msg = read_cstr(hle_crt_strerror(22)).expect("strerror(22)");
+            assert!(msg.contains("Invalid argument"));
+
+            let s = b"hello world\0";
+            assert_eq!(
+                hle_crt_memchr(s.as_ptr(), b'w' as i32, 11) as usize - s.as_ptr() as usize,
+                6
+            );
+            assert_eq!(
+                hle_crt_strchr(s.as_ptr(), b'o' as i32) as usize - s.as_ptr() as usize,
+                4
+            );
+            assert!(hle_crt_strdup(std::ptr::null()).is_null());
+            assert_eq!(
+                hle_crt_strcmp(s.as_ptr(), c"hello world".as_ptr().cast::<u8>()),
+                0
+            );
+
+            let wide_path: Vec<u16> = "T:\\assets\\shaders_VSMain.cso\0".encode_utf16().collect();
+            let slash = hle_crt_wcsrchr(wide_path.as_ptr(), b'\\' as u16);
+            assert!(!slash.is_null());
+            assert_eq!(slash as usize - wide_path.as_ptr() as usize, 9 * 2);
+
+            let wa: Vec<u16> = "ShaderModel\0".encode_utf16().collect();
+            let wb: Vec<u16> = "shadermodel\0".encode_utf16().collect();
+            assert_eq!(hle_crt_wcsnicmp(wa.as_ptr(), wb.as_ptr(), 11), 0);
+
+            let num = b"  -0x2a_tail\0";
+            let mut endp = std::ptr::null();
+            let parsed = hle_crt_strtoul(num.as_ptr(), &mut endp, 0);
+            assert_eq!(parsed, (-42i32) as u32);
+            assert_eq!(*endp, b'_');
+
+            let fmt = b"val=%d str=%s\0";
+            let arg_str = b"ok\0";
+            let ap = [49u64, arg_str.as_ptr() as usize as u64];
+            let mut buf = [0u8; 32];
+            assert_eq!(hle_crt_vscprintf(fmt.as_ptr(), ap.as_ptr()), 13);
+            let n = hle_crt_vsnprintf(buf.as_mut_ptr(), buf.len(), fmt.as_ptr(), ap.as_ptr());
+            assert_eq!(n, 13);
+            assert_eq!(read_cstr(buf.as_ptr()).as_deref(), Some("val=49 str=ok"));
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mut jmp_buf = [0u8; 256];
+                let mut visited = 0i32;
+                let r = hle_crt_setjmp(jmp_buf.as_mut_ptr(), std::ptr::null_mut());
+                if r == 0 {
+                    std::ptr::write_volatile(&mut visited, 1);
+                    hle_crt_longjmp(jmp_buf.as_ptr(), 99);
+                } else {
+                    assert_eq!(r, 99);
+                    assert_eq!(std::ptr::read_volatile(&visited), 1);
+                }
+            }
         }
     }
 

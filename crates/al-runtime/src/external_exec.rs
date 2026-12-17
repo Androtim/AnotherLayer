@@ -963,6 +963,7 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "CreateFiberEx"
                 | "CreateFileA"
                 | "CreateFileMapping2"
+                | "CreateFile2"
                 | "CreateFileMappingA"
                 | "CreateFileMappingW"
                 | "CreateFileW"
@@ -972,6 +973,7 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "CreateMutexExW"
                 | "CreateMutexW"
                 | "CreateNamedPipeW"
+                | "CreateSemaphoreA"
                 | "CreateSemaphoreExW"
                 | "CreateSemaphoreW"
                 | "CreateThread"
@@ -1002,6 +1004,7 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "FlsSetValue"
                 | "FlushFileBuffers"
                 | "FlushInstructionCache"
+                | "FormatMessageA"
                 | "FormatMessageW"
                 | "FreeEnvironmentStringsA"
                 | "FreeEnvironmentStringsW"
@@ -1047,20 +1050,26 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "GetModuleHandleExW"
                 | "GetModuleHandleW"
                 | "GetNativeSystemInfo"
+                | "GetHandleInformation"
                 | "GetOEMCP"
                 | "GetOverlappedResult"
                 | "GetProcAddress"
+                | "GetProcessAffinityMask"
                 | "GetProcessHeap"
                 | "GetQueuedCompletionStatus"
                 | "GetQueuedCompletionStatusEx"
+                | "GetStartupInfoA"
+                | "GetStartupInfoW"
                 | "GetStdHandle"
                 | "GetSystemInfo"
                 | "GetSystemTimeAsFileTime"
                 | "GetSystemTimePreciseAsFileTime"
                 | "GetTempPathA"
                 | "GetTempPathW"
+                | "GetThreadContext"
                 | "GetThreadDescription"
                 | "GetThreadId"
+                | "GetThreadPriority"
                 | "GetTickCount"
                 | "GetTickCount64"
                 | "GetVersionExA"
@@ -1093,6 +1102,7 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "IsDebuggerPresent"
                 | "IsProcessorFeaturePresent"
                 | "IsThreadAFiber"
+                | "IsDBCSLeadByteEx"
                 | "IsValidCodePage"
                 | "IsValidLocaleName"
                 | "LeaveCriticalSection"
@@ -1103,6 +1113,7 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "LocalAlloc"
                 | "LocalFree"
                 | "LocalReAlloc"
+                | "OpenProcess"
                 | "lstrlenA"
                 | "lstrlenW"
                 | "MapViewOfFile"
@@ -1149,7 +1160,10 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "SetFilePointerEx"
                 | "SetFileTime"
                 | "SetLastError"
+                | "SetProcessAffinityMask"
+                | "SetThreadContext"
                 | "SetThreadDescription"
+                | "SetThreadPriority"
                 | "SetThreadStackGuarantee"
                 | "SetUnhandledExceptionFilter"
                 | "SetWaitableTimer"
@@ -1158,6 +1172,7 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "SleepConditionVariableCS"
                 | "SleepConditionVariableSRW"
                 | "SleepEx"
+                | "SuspendThread"
                 | "SwitchToFiber"
                 | "SwitchToThread"
                 | "TerminateProcess"
@@ -1264,6 +1279,10 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "GetMessageA"
                 | "GetMessageW"
                 | "GetSystemMetrics"
+                | "GetWindowLongPtrA"
+                | "GetWindowLongPtrW"
+                | "GetWindowLongA"
+                | "GetWindowLongW"
                 | "GetWindowRect"
                 | "IsIconic"
                 | "IsWindow"
@@ -1288,6 +1307,10 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "SetCursor"
                 | "SetProcessDPIAware"
                 | "SetProcessDpiAwarenessContext"
+                | "SetWindowLongPtrA"
+                | "SetWindowLongPtrW"
+                | "SetWindowLongA"
+                | "SetWindowLongW"
                 | "SetWindowPos"
                 | "SetWindowTextA"
                 | "SetWindowTextW"
@@ -1311,6 +1334,8 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
         "msvcrt.dll" | "ucrtbase.dll" => matches!(
             sym_name,
             "___chkstk_ms"
+                | "___lc_codepage_func"
+                | "___mb_cur_max_func"
                 | "__acrt_iob_func"
                 | "__C_specific_handler"
                 | "__chkstk"
@@ -1330,12 +1355,14 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "_aligned_free"
                 | "_aligned_malloc"
                 | "_amsg_exit"
+                | "_beginthreadex"
                 | "_c_exit"
                 | "_cexit"
                 | "_chkstk"
                 | "_configthreadlocale"
                 | "_configure_narrow_argv"
                 | "_configure_wide_argv"
+                | "_endthreadex"
                 | "_crt_at_quick_exit"
                 | "_crt_atexit"
                 | "_errno"
@@ -1352,8 +1379,10 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "_initialize_wide_environment"
                 | "_initterm"
                 | "_initterm_e"
+                | "_ismbblead"
                 | "_onexit"
                 | "_purecall"
+                | "_read"
                 | "_register_onexit_function"
                 | "_register_thread_local_exe_atexit_callback"
                 | "_seh_filter_exe"
@@ -1361,7 +1390,13 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "_set_fmode"
                 | "_set_invalid_parameter_handler"
                 | "_set_new_mode"
+                | "_setjmp"
+                | "_strdup"
                 | "_stricmp"
+                | "_vscprintf"
+                | "_vsnprintf"
+                | "_wcsnicmp"
+                | "_write"
                 | "abort"
                 | "atan2"
                 | "atan2f"
@@ -1385,25 +1420,32 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "floorf"
                 | "fmod"
                 | "fmodf"
+                | "fputc"
+                | "fputs"
                 | "fprintf"
                 | "free"
                 | "fwrite"
+                | "getenv"
                 | "hypot"
                 | "hypotf"
                 | "ldexp"
+                | "localeconv"
                 | "log"
                 | "log10"
                 | "log10f"
                 | "log2"
                 | "log2f"
                 | "logf"
+                | "longjmp"
                 | "malloc"
+                | "memchr"
                 | "memcmp"
                 | "memcpy"
                 | "memmove"
                 | "memset"
                 | "pow"
                 | "powf"
+                | "printf"
                 | "putchar"
                 | "puts"
                 | "rand"
@@ -1416,11 +1458,15 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "sqrt"
                 | "sqrtf"
                 | "srand"
+                | "strchr"
                 | "strcmp"
+                | "strdup"
+                | "strerror"
                 | "stricmp"
                 | "strlen"
                 | "strncmp"
                 | "strnlen"
+                | "strtoul"
                 | "tan"
                 | "tanf"
                 | "tanh"
@@ -1429,8 +1475,11 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "trunc"
                 | "truncf"
                 | "vfprintf"
+                | "vsnprintf"
                 | "wcscmp"
                 | "wcslen"
+                | "wcsnicmp"
+                | "wcsrchr"
         ),
         "vcruntime140.dll" | "vcruntime140_1.dll" => matches!(
             sym_name,
@@ -1523,7 +1572,7 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
         ),
         "d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll" => matches!(
             sym_name,
-            "D3DCompile" | "D3DCompile2" | "D3DCreateBlob" | "D3DReflect"
+            "D3DCompile" | "D3DCompile2" | "D3DCompileFromFile" | "D3DCreateBlob" | "D3DReflect"
         ),
         "xaudio2_9.dll" | "xaudio2_9redist.dll" => sym_name == "XAudio2Create",
         "gameinput.dll" => sym_name == "GameInputCreate",
@@ -2151,7 +2200,8 @@ mod win64_exec {
     use al_core::{HleCallDisposition, SubsystemDomain, TelemetryValue};
     use al_hle::{
         d3dcompiler::{
-            hle_d3d_compile, hle_d3d_compile2, hle_d3d_create_blob, hle_d3d_reflect, D3dShaderMacro,
+            hle_d3d_compile, hle_d3d_compile2, hle_d3d_compile_from_file, hle_d3d_create_blob,
+            hle_d3d_reflect, D3dShaderMacro,
         },
         dstorage_get_factory_com, AudioInputComBridge, D3D12ComBridge, DStorageComBridge,
         GuestComObject, InputRuntime, SimulatedRhiDevice, SysServicesRuntime, ThreadingRuntime,
@@ -3550,12 +3600,14 @@ mod win64_exec {
         _riid: *const c_void,
         pp_device: *mut *mut c_void,
     ) -> i32 {
-        if pp_device.is_null() {
-            return al_hle::d3d12_com::E_POINTER;
-        }
         let Some(env) = ExternalExecEnv::get_env() else {
             return al_hle::d3d12_com::E_FAIL;
         };
+        if pp_device.is_null() {
+            // Microsoft D3D12CreateDevice docs: when `ppDevice` is NULL and device
+            // creation would succeed, return `S_FALSE` (`1`) instead of creating a device.
+            return 1;
+        }
         let ptr = env.d3d12_com.create_d3d12_device();
         *pp_device = ptr.cast::<c_void>();
         0
@@ -4170,6 +4222,37 @@ mod win64_exec {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    unsafe extern "win64" fn hle_d3d_compile_from_file_abi(
+        p_file_name: *const u16,
+        p_defines: *const D3dShaderMacro,
+        p_include: *const c_void,
+        p_entrypoint: *const u8,
+        p_target: *const u8,
+        flags1: u32,
+        flags2: u32,
+        pp_code: *mut *mut c_void,
+        pp_error_msgs: *mut *mut c_void,
+    ) -> i32 {
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return al_hle::d3d12_com::E_FAIL;
+        };
+        hle_d3d_compile_from_file(
+            p_file_name,
+            p_defines,
+            p_include,
+            p_entrypoint,
+            p_target,
+            flags1,
+            flags2,
+            pp_code.cast::<*mut GuestComObject>(),
+            pp_error_msgs.cast::<*mut GuestComObject>(),
+            None,
+            Some(&env.guest_exe_path),
+            &env.d3d12_com,
+        )
+    }
+
     unsafe extern "win64" fn hle_d3d_create_blob_abi(
         size: usize,
         pp_blob: *mut *mut c_void,
@@ -4733,6 +4816,10 @@ mod win64_exec {
             }
             (
                 "d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll",
+                "D3DCompileFromFile",
+            ) if !host_dx_passthrough => hle_d3d_compile_from_file_abi as *const () as usize,
+            (
+                "d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll",
                 "D3DCreateBlob",
             ) if !host_dx_passthrough => hle_d3d_create_blob_abi as *const () as usize,
             ("d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll", "D3DReflect")
@@ -4855,6 +4942,7 @@ mod win64_exec {
         ("d3d12.dll", "D3D12SerializeVersionedRootSignature"),
         ("d3dcompiler_47.dll", "D3DCompile"),
         ("d3dcompiler_47.dll", "D3DCompile2"),
+        ("d3dcompiler_47.dll", "D3DCompileFromFile"),
         ("d3dcompiler_47.dll", "D3DCreateBlob"),
         ("d3dcompiler_47.dll", "D3DReflect"),
         ("d3d12_x.dll", "D3D12XboxCreateDevice"),
@@ -6372,7 +6460,13 @@ mod tests {
             &[
                 (
                     "d3dcompiler_47.dll",
-                    &["D3DCompile", "D3DCompile2", "D3DCreateBlob", "D3DReflect"],
+                    &[
+                        "D3DCompile",
+                        "D3DCompile2",
+                        "D3DCompileFromFile",
+                        "D3DCreateBlob",
+                        "D3DReflect",
+                    ],
                 ),
                 ("d3dcompiler_46.dll", &["D3DCompile"]),
                 ("d3dcompiler_43.dll", &["D3DCompile", "D3DCreateBlob"]),
@@ -7823,6 +7917,189 @@ mod tests {
             assert_eq!(rep.guest_exit_code, 48);
             assert_eq!(rep.wx_violations, 0);
             assert_eq!(rep.inspection.linux_unresolved_imports, 0);
+        }
+
+        #[test]
+        fn linux_x86_64_pe64_d3d12_null_probe_window_long_ptr_and_create_file2_e2e() {
+            let shader_dir =
+                std::env::temp_dir().join(format!("al_e2e_entry49_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&shader_dir);
+            std::fs::create_dir_all(&shader_dir).expect("create temp e2e dir");
+            let exe_path = shader_dir.join("probe.exe");
+            let data_path = shader_dir.join("asset.bin");
+            std::fs::write(&data_path, b"AL49").expect("write asset.bin");
+
+            let (mut img, slots) = build_custom_pe64(
+                &[
+                    (
+                        "KERNEL32.dll",
+                        &[
+                            "CreateFile2",
+                            "ReadFile",
+                            "CloseHandle",
+                            "GetProcAddress",
+                            "GetModuleHandleW",
+                            "ExitProcess",
+                        ],
+                    ),
+                    (
+                        "USER32.dll",
+                        &[
+                            "RegisterClassExW",
+                            "CreateWindowExW",
+                            "AdjustWindowRect",
+                            "SetWindowLongPtrW",
+                            "GetWindowLongPtrW",
+                            "DefWindowProcW",
+                            "DestroyWindow",
+                        ],
+                    ),
+                    (
+                        "d3d12.dll",
+                        &["D3D12CreateDevice", "D3D12SerializeRootSignature"],
+                    ),
+                    ("d3dcompiler_47.dll", &["D3DCompileFromFile"]),
+                    ("msvcrt.dll", &["_strdup", "free"]),
+                ],
+                None,
+            );
+            let iat = |dll: &str, sym: &str| slots[&(dll.to_owned(), sym.to_owned())];
+            let kiat = |sym: &str| iat("KERNEL32.dll", sym);
+            let uiat = |sym: &str| iat("USER32.dll", sym);
+            let diat = |sym: &str| iat("d3d12.dll", sym);
+            let miat = |sym: &str| iat("msvcrt.dll", sym);
+
+            write_utf16_z(&mut img, 0x2200, "ALEntry49Class");
+            write_utf16_z(&mut img, 0x2260, "AL Entry49");
+            write_utf16_z(&mut img, 0x2300, "T:\\asset.bin");
+            write_cstr(&mut img, 0x2340, "AL49_DUP");
+
+            const WNDPROC_RVA: u32 = 0x1A00;
+            {
+                let mut wp = X64Asm::new(&mut img, WNDPROC_RVA as usize, WNDPROC_RVA);
+                wp.emit_rip_disp32(&[0xFF, 0x25], uiat("DefWindowProcW"));
+                assert!(wp.cur_rva() <= 0x2000);
+            }
+            // WNDCLASSEXW at 0x3100 (pointer fields filled dynamically via RIP-relative LEA below)
+            write_u32(&mut img, 0x3100, 80);
+
+            let code_len = {
+                let mut asm = X64Asm::new(&mut img, 0x1000, 0x1000);
+                let frame = 0x88u32;
+                emit_prolog(&mut asm, frame);
+
+                // Populate WNDCLASSEXW.lpfnWndProc and .lpszClassName position-independently.
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x05], WNDPROC_RVA);
+                asm.emit_rip_disp32(&[0x48, 0x89, 0x05], 0x3108);
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x05], 0x2200);
+                asm.emit_rip_disp32(&[0x48, 0x89, 0x05], 0x3140);
+
+                // 1. D3D12CreateDevice(NULL, 0xB000, NULL, NULL) == 1 (S_FALSE)
+                asm.emit(&[0x31, 0xC9]); // rcx = NULL
+                asm.emit(&[0xBA]);
+                asm.emit(&0xB000u32.to_le_bytes()); // edx = D3D_FEATURE_LEVEL_11_0
+                asm.emit(&[0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9]); // r8=NULL, r9=NULL
+                asm.emit_rip_disp32(&[0xFF, 0x15], diat("D3D12CreateDevice"));
+                asm.emit(&[0x83, 0xF8, 0x01]);
+                asm.jcc_fail(0x85, 1);
+
+                // 2. RegisterClassExW + CreateWindowExW + SetWindowLongPtrW(-21, 0x55AA) + GetWindowLongPtrW(-21)
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x3100);
+                asm.emit_rip_disp32(&[0xFF, 0x15], uiat("RegisterClassExW"));
+                asm.emit(&[0x66, 0x85, 0xC0]);
+                asm.jcc_fail(0x84, 2);
+
+                asm.emit(&[0x48, 0xC7, 0x44, 0x24, 0x20, 0, 0, 0, 0]);
+                asm.emit(&[0x48, 0xC7, 0x44, 0x24, 0x28, 0, 0, 0, 0]);
+                asm.emit(&[0xC7, 0x44, 0x24, 0x30, 64, 0, 0, 0]);
+                asm.emit(&[0xC7, 0x44, 0x24, 0x38, 64, 0, 0, 0]);
+                for slot_off in [0x40u8, 0x48, 0x50, 0x58] {
+                    asm.emit(&[0x48, 0xC7, 0x44, 0x24, slot_off, 0, 0, 0, 0]);
+                }
+                asm.emit(&[0x31, 0xC9]); // exStyle = 0
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x15], 0x2200);
+                asm.emit_rip_disp32(&[0x4C, 0x8D, 0x05], 0x2260);
+                asm.emit(&[0x41, 0xB9, 0x00, 0x00, 0xCF, 0x00]); // WS_OVERLAPPEDWINDOW
+                asm.emit_rip_disp32(&[0xFF, 0x15], uiat("CreateWindowExW"));
+                asm.emit(&[0x48, 0x89, 0xC3, 0x48, 0x85, 0xDB]); // rbx = hwnd
+                asm.jcc_fail(0x84, 3);
+
+                asm.emit(&[0x48, 0x89, 0xD9]);
+                asm.emit(&[0xBA]);
+                asm.emit(&(-21i32).to_le_bytes()); // edx = GWLP_USERDATA
+                asm.emit(&[0x49, 0xB8]);
+                asm.emit(&0x1234_5678u64.to_le_bytes());
+                asm.emit_rip_disp32(&[0xFF, 0x15], uiat("SetWindowLongPtrW"));
+
+                asm.emit(&[0x48, 0x89, 0xD9]);
+                asm.emit(&[0xBA]);
+                asm.emit(&(-21i32).to_le_bytes());
+                asm.emit_rip_disp32(&[0xFF, 0x15], uiat("GetWindowLongPtrW"));
+                asm.emit(&[0x48, 0x3D]);
+                asm.emit(&0x1234_5678u32.to_le_bytes());
+                asm.jcc_fail(0x85, 4);
+
+                asm.emit(&[0x48, 0x89, 0xD9]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], uiat("DestroyWindow"));
+
+                // 3. CreateFile2("T:\\asset.bin", GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, NULL) + ReadFile
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x2300); // rcx = T:\asset.bin
+                asm.emit(&[0xBA, 0x00, 0x00, 0x00, 0x80]); // GENERIC_READ
+                asm.emit(&[0x41, 0xB8, 0x01, 0x00, 0x00, 0x00]); // FILE_SHARE_READ
+                asm.emit(&[0x41, 0xB9, 0x03, 0x00, 0x00, 0x00]); // OPEN_EXISTING
+                asm.emit(&[0x48, 0xC7, 0x44, 0x24, 0x20, 0, 0, 0, 0]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("CreateFile2"));
+                asm.emit(&[0x48, 0x89, 0xC6, 0x48, 0x83, 0xFE, 0xFF]); // cmp rsi, -1
+                asm.jcc_fail(0x84, 5);
+
+                asm.emit(&[0x48, 0x89, 0xF1]);
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x15], 0x3400);
+                asm.emit(&[0x41, 0xB8, 4, 0, 0, 0]);
+                asm.emit_rip_disp32(&[0x4C, 0x8D, 0x0D], 0x3410);
+                asm.emit(&[0x48, 0xC7, 0x44, 0x24, 0x20, 0, 0, 0, 0]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("ReadFile"));
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x84, 6);
+
+                asm.emit_rip_disp32(&[0x8B, 0x05], 0x3400);
+                asm.emit(&[0x3D]);
+                asm.emit(&0x3934_4C41u32.to_le_bytes()); // "AL49"
+                asm.jcc_fail(0x85, 7);
+
+                asm.emit(&[0x48, 0x89, 0xF1]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("CloseHandle"));
+
+                // 4. msvcrt._strdup("AL49_DUP") + free inside live guest heap
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x2340);
+                asm.emit_rip_disp32(&[0xFF, 0x15], miat("_strdup"));
+                asm.emit(&[0x48, 0x85, 0xC0]);
+                asm.jcc_fail(0x84, 8);
+                asm.emit(&[0x80, 0x38, b'A']);
+                asm.jcc_fail(0x85, 9);
+                asm.emit(&[0x48, 0x89, 0xC1]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], miat("free"));
+
+                asm.emit(&[0xB9, 49, 0, 0, 0]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("ExitProcess"));
+                emit_ret_code(&mut asm, frame, 0);
+                emit_fail_blocks(&mut asm, frame);
+                asm.cursor as u32
+            };
+            write_u32(&mut img, 0x5004, 0x1000 + code_len);
+
+            let cfg = ExternalExecConfig {
+                live_gpu: false,
+                host_dx_passthrough: false,
+                ..ExternalExecConfig::default()
+            };
+            let exe_str = exe_path.to_string_lossy().to_string();
+            let rep = execute_external_pe64_bytes(&img, "probe.exe", &exe_str, &cfg)
+                .expect("Linux Entry49 D3D12 probe + WindowLongPtrW + CreateFile2 E2E succeeds");
+            assert!(rep.native_executed);
+            assert_eq!(rep.guest_exit_code, 49);
+            assert_eq!(rep.wx_violations, 0);
+            assert_eq!(rep.inspection.linux_unresolved_imports, 0);
+            let _ = std::fs::remove_dir_all(&shader_dir);
         }
     }
 }

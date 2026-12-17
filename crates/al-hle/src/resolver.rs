@@ -401,7 +401,9 @@ fn classify_known_symbol(module_stem: &str, name: &str) -> Option<ImportResoluti
         "d3dcompiler_47" | "d3dcompiler_46" | "d3dcompiler_43" | "d3dcompiler"
     ) {
         return Some(match name {
-            "D3DCompile" | "D3DCompile2" | "D3DCreateBlob" => ImportResolution::HleImplemented,
+            "D3DCompile" | "D3DCompile2" | "D3DCompileFromFile" | "D3DCreateBlob" => {
+                ImportResolution::HleImplemented
+            }
             "D3DReflect" => ImportResolution::HleStubbed,
             _ if name.starts_with("D3D") => ImportResolution::HleStubbed,
             _ => ImportResolution::Unsupported,

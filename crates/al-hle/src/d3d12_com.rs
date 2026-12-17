@@ -1388,6 +1388,15 @@ struct BridgeState {
     dxbc_cache_misses: u64,
 }
 
+impl BridgeState {
+    fn alloc_gpu_va(&mut self, byte_span: u64) -> u64 {
+        let gpu_va = self.next_gpu_va;
+        let stride = byte_span.max(65536).next_multiple_of(65536);
+        self.next_gpu_va = self.next_gpu_va.saturating_add(stride);
+        gpu_va
+    }
+}
+
 /// Serialized wrapper around [`D3d12VkExecutor`] ensuring strict single-thread queue/pool access.
 struct SendD3d12VkExecutor(D3d12VkExecutor);
 // SAFETY: `SendD3d12VkExecutor` is stored exclusively inside a `Mutex`, guaranteeing
@@ -3588,11 +3597,10 @@ fn resolve_gpu_va(resources: &BTreeMap<u64, ResourceEntry>, gpu_va: u64) -> Opti
         return None;
     }
     for (&rid, res) in resources {
-        let len = if res.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-            res.desc.width.max(64)
-        } else {
-            resource_backing_len(&res.desc) as u64
-        };
+        if res.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+            continue;
+        }
+        let len = res.desc.width.max(64);
         if gpu_va >= res.gpu_va && gpu_va < res.gpu_va.saturating_add(len) {
             return Some((rid, gpu_va - res.gpu_va));
         }
@@ -4989,6 +4997,9 @@ fn find_resource_slice(
     size_bytes: usize,
 ) -> Option<Vec<u8>> {
     for res in resources.values() {
+        if res.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+            continue;
+        }
         let backing_len = resource_backing_len(&res.desc);
         if gpu_va >= res.gpu_va && gpu_va < res.gpu_va.saturating_add(backing_len as u64) {
             let off = (gpu_va - res.gpu_va) as usize;
@@ -5526,26 +5537,26 @@ unsafe fn create_swapchain_common(
     for _ in 0..count {
         let rid = st.next_id;
         st.next_id += 1;
-        let gpu_va = st.next_gpu_va;
-        st.next_gpu_va += 0x10_0000;
+        let bb_desc = D3d12ResourceDesc {
+            dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            alignment: 65536,
+            width: u64::from(eff_w),
+            height: eff_h,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: fmt,
+            sample_desc: DxgiSampleDesc {
+                count: 1,
+                quality: 0,
+            },
+            layout: 0,
+            flags: 1,
+        };
+        let gpu_va = st.alloc_gpu_va(resource_backing_len(&bb_desc) as u64);
         st.resources.insert(
             rid,
             ResourceEntry {
-                desc: D3d12ResourceDesc {
-                    dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                    alignment: 65536,
-                    width: u64::from(eff_w),
-                    height: eff_h,
-                    depth_or_array_size: 1,
-                    mip_levels: 1,
-                    format: fmt,
-                    sample_desc: DxgiSampleDesc {
-                        count: 1,
-                        quality: 0,
-                    },
-                    layout: 0,
-                    flags: 1,
-                },
+                desc: bb_desc,
                 current_state: D3D12_RESOURCE_STATE_PRESENT,
                 heap_kind: 1,
                 dirty_from_cpu: false,
@@ -6224,26 +6235,26 @@ unsafe fn dxgi_swapchain_resize_buffers_impl(
         while sc.backbuffer_resource_ids.len() < target_len {
             let rid = st.next_id;
             st.next_id += 1;
-            let gpu_va = st.next_gpu_va;
-            st.next_gpu_va += 0x10_0000;
+            let bb_desc = D3d12ResourceDesc {
+                dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                alignment: 65536,
+                width: u64::from(sc.width),
+                height: sc.height,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format: sc.format,
+                sample_desc: DxgiSampleDesc {
+                    count: 1,
+                    quality: 0,
+                },
+                layout: 0,
+                flags: 1,
+            };
+            let gpu_va = st.alloc_gpu_va(resource_backing_len(&bb_desc) as u64);
             st.resources.insert(
                 rid,
                 ResourceEntry {
-                    desc: D3d12ResourceDesc {
-                        dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                        alignment: 65536,
-                        width: u64::from(sc.width),
-                        height: sc.height,
-                        depth_or_array_size: 1,
-                        mip_levels: 1,
-                        format: sc.format,
-                        sample_desc: DxgiSampleDesc {
-                            count: 1,
-                            quality: 0,
-                        },
-                        layout: 0,
-                        flags: 1,
-                    },
+                    desc: bb_desc,
                     current_state: D3D12_RESOURCE_STATE_PRESENT,
                     heap_kind: 1,
                     dirty_from_cpu: false,
@@ -7701,9 +7712,12 @@ unsafe fn d3d12_dev_create_committed_resource_core(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let id = st.next_id;
     st.next_id += 1;
-    let gpu_va = st.next_gpu_va;
-    let stride = (backing_len as u64).max(65536).next_multiple_of(65536);
-    st.next_gpu_va = st.next_gpu_va.saturating_add(stride);
+    let va_span = if desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        desc.width.max(backing_len as u64)
+    } else {
+        backing_len as u64
+    };
+    let gpu_va = st.alloc_gpu_va(va_span);
     st.tracked_vram_used_bytes = st
         .tracked_vram_used_bytes
         .saturating_add(vram_charged_bytes);
@@ -8414,9 +8428,12 @@ unsafe fn d3d12_dev_create_placed_resource_impl(
     }
     let id = st.next_id;
     st.next_id += 1;
-    let gpu_va = st.next_gpu_va;
-    let stride = (needed as u64).max(65536).next_multiple_of(65536);
-    st.next_gpu_va = st.next_gpu_va.saturating_add(stride);
+    let va_span = if desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        desc.width.max(needed as u64)
+    } else {
+        needed as u64
+    };
+    let gpu_va = st.alloc_gpu_va(va_span);
     st.resources.insert(
         id,
         ResourceEntry {
@@ -9173,6 +9190,52 @@ unsafe fn d3d12_cl_rs_set_scissor_rects_impl(
     record_cmd_op(this, RecordedD3d12Op::SetScissors(rects));
 }
 
+unsafe fn d3d12_cl_execute_bundle_impl(
+    this: *mut GuestComObject,
+    p_command_list: *mut GuestComObject,
+) {
+    let Some(target) = valid_obj(this) else {
+        return;
+    };
+    let Some(bundle) = valid_obj(p_command_list) else {
+        return;
+    };
+    if target.id == bundle.id {
+        return;
+    }
+    let mut st = target
+        .bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(bundle_entry) = st.cmd_lists.get(&bundle.id) else {
+        return;
+    };
+    // D3D12 spec: only closed BUNDLE (cmd_type == 1) command lists execute via ExecuteBundle.
+    if bundle_entry.kind != 1 || bundle_entry.is_open {
+        return;
+    }
+    let bundle_ops = bundle_entry.ops.clone();
+    let appended = if let Some(target_entry) = st.cmd_lists.get_mut(&target.id) {
+        if target_entry.is_open && target_entry.kind != 1 {
+            target_entry.ops.extend(bundle_ops);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    drop(st);
+    if appended {
+        target.bridge.recorder.record_hle_call(
+            "d3d12.dll",
+            "ID3D12GraphicsCommandList::ExecuteBundle",
+            HleCallDisposition::Handled,
+        );
+    }
+}
+
 unsafe fn d3d12_cl_set_pipeline_state_impl(this: *mut GuestComObject, p_pso: *mut GuestComObject) {
     if let Some(pso) = valid_obj(p_pso) {
         record_cmd_op(this, RecordedD3d12Op::SetPipelineState(pso.id));
@@ -9721,6 +9784,7 @@ com_fn!(d3d12_cl_copy_resource(this: *mut GuestComObject, dst: *mut GuestComObje
 com_fn!(d3d12_cl_ia_set_topology(this: *mut GuestComObject, topo: u32) => d3d12_cl_ia_set_topology_impl);
 com_fn!(d3d12_cl_rs_set_viewports(this: *mut GuestComObject, n: u32, p: *const D3d12Viewport) => d3d12_cl_rs_set_viewports_impl);
 com_fn!(d3d12_cl_rs_set_scissors(this: *mut GuestComObject, n: u32, p: *const D3d12Rect) => d3d12_cl_rs_set_scissor_rects_impl);
+com_fn!(d3d12_cl_execute_bundle(this: *mut GuestComObject, cl: *mut GuestComObject) => d3d12_cl_execute_bundle_impl);
 com_fn!(d3d12_cl_set_pso(this: *mut GuestComObject, pso: *mut GuestComObject) => d3d12_cl_set_pipeline_state_impl);
 com_fn!(d3d12_cl_resource_barrier(this: *mut GuestComObject, n: u32, p: *const D3d12ResourceBarrier) => d3d12_cl_resource_barrier_impl);
 com_fn!(d3d12_cl_set_gfx_root_sig(this: *mut GuestComObject, rs: *mut GuestComObject) => d3d12_cl_set_gfx_root_sig_impl);
@@ -10316,7 +10380,7 @@ static VTBL_D3D12_GRAPHICS_COMMAND_LIST: ComVTable<60> = ComVTable([
     s_vd(),                                                        // 24: OMSetStencilRef
     d3d12_cl_set_pso as *const () as *const c_void,                // 25: SetPipelineState
     d3d12_cl_resource_barrier as *const () as *const c_void,       // 26: ResourceBarrier
-    s_vd(),                                                        // 27: ExecuteBundle
+    d3d12_cl_execute_bundle as *const () as *const c_void,         // 27: ExecuteBundle
     d3d12_cl_set_descriptor_heaps as *const () as *const c_void,   // 28: SetDescriptorHeaps
     d3d12_cl_set_cmp_root_sig as *const () as *const c_void,       // 29: SetComputeRootSignature
     d3d12_cl_set_gfx_root_sig as *const () as *const c_void,       // 30: SetGraphicsRootSignature
@@ -12854,6 +12918,285 @@ mod tests {
             );
 
             for o in [cl, rb_res, rt_res, rtv_heap, pso, alloc, qh, queue, dev] {
+                f_rel(o);
+            }
+        }
+        assert_eq!(bridge.leaked_com_object_count(), 0);
+    }
+
+    #[test]
+    fn execute_bundle_replays_draws_and_disjoint_gpu_va_allocation() {
+        let sim = SimulatedRhiDevice::vulkan_baseline("AnotherLayer Sim", 4 * 1024 * 1024 * 1024);
+        let caps = sim.capabilities().clone();
+        let rec = FlightRecorder::new(ProvenanceMetadata::new(
+            "d3d12-bundle-va-test",
+            "AnotherLayer",
+            "0.1.0",
+            HostCpuFeatures::default(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+        let budget = sim.query_memory_budget().unwrap();
+        let bridge = D3D12ComBridge::new(caps, budget, None, None, rec).unwrap();
+
+        #[cfg(target_arch = "x86_64")]
+        type AbiFnRel = unsafe extern "win64" fn(*mut GuestComObject) -> u32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiFnRel = unsafe extern "system" fn(*mut GuestComObject) -> u32;
+        #[cfg(target_arch = "x86_64")]
+        type AbiFnAlloc = unsafe extern "win64" fn(
+            *mut GuestComObject,
+            u32,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiFnAlloc = unsafe extern "system" fn(
+            *mut GuestComObject,
+            u32,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type AbiFnCmdList = unsafe extern "win64" fn(
+            *mut GuestComObject,
+            u32,
+            u32,
+            *mut GuestComObject,
+            *mut GuestComObject,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiFnCmdList = unsafe extern "system" fn(
+            *mut GuestComObject,
+            u32,
+            u32,
+            *mut GuestComObject,
+            *mut GuestComObject,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type AbiFnCommitted = unsafe extern "win64" fn(
+            *mut GuestComObject,
+            *const D3d12HeapProperties,
+            u32,
+            *const D3d12ResourceDesc,
+            u32,
+            *const c_void,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiFnCommitted = unsafe extern "system" fn(
+            *mut GuestComObject,
+            *const D3d12HeapProperties,
+            u32,
+            *const D3d12ResourceDesc,
+            u32,
+            *const c_void,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type AbiFnGpuVa = unsafe extern "win64" fn(*mut GuestComObject) -> u64;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiFnGpuVa = unsafe extern "system" fn(*mut GuestComObject) -> u64;
+        #[cfg(target_arch = "x86_64")]
+        type AbiFnClose = unsafe extern "win64" fn(*mut GuestComObject) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiFnClose = unsafe extern "system" fn(*mut GuestComObject) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type AbiFnExecBundle = unsafe extern "win64" fn(*mut GuestComObject, *mut GuestComObject);
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiFnExecBundle = unsafe extern "system" fn(*mut GuestComObject, *mut GuestComObject);
+        #[cfg(target_arch = "x86_64")]
+        type AbiFnSetVbs =
+            unsafe extern "win64" fn(*mut GuestComObject, u32, u32, *const D3d12VertexBufferView);
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiFnSetVbs =
+            unsafe extern "system" fn(*mut GuestComObject, u32, u32, *const D3d12VertexBufferView);
+        #[cfg(target_arch = "x86_64")]
+        type AbiFnDraw = unsafe extern "win64" fn(*mut GuestComObject, u32, u32, u32, u32);
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiFnDraw = unsafe extern "system" fn(*mut GuestComObject, u32, u32, u32, u32);
+        #[cfg(target_arch = "x86_64")]
+        type AbiFnScGetBuf = unsafe extern "win64" fn(
+            *mut GuestComObject,
+            u32,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiFnScGetBuf = unsafe extern "system" fn(
+            *mut GuestComObject,
+            u32,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+
+        unsafe {
+            let fac = bridge.create_dxgi_factory4();
+            let dev = bridge.create_d3d12_device();
+            let f_rel: AbiFnRel = vslot(dev, 2);
+
+            let mut queue = ptr::null_mut();
+            let f_cq: AbiFnCreateQueue = vslot(dev, 8);
+            let qdesc = D3d12CommandQueueDesc::default();
+            assert_eq!(f_cq(dev, &qdesc, ptr::null(), &mut queue), S_OK);
+
+            // Create 1280x720 swapchain (>3.5 MB per backbuffer) BEFORE committing a vertex buffer.
+            let mut sc = ptr::null_mut();
+            let f_sc: AbiFnCreateScHwnd = vslot(fac, 15);
+            let sc_desc = DxgiSwapChainDesc1 {
+                width: 1280,
+                height: 720,
+                format: 28, // R8G8B8A8_UNORM
+                buffer_usage: 0x20,
+                buffer_count: 2,
+                sample_desc: DxgiSampleDesc {
+                    count: 1,
+                    quality: 0,
+                },
+                ..Default::default()
+            };
+            assert_eq!(
+                f_sc(
+                    fac,
+                    queue,
+                    0x1001,
+                    &sc_desc,
+                    ptr::null(),
+                    ptr::null_mut(),
+                    &mut sc
+                ),
+                S_OK
+            );
+            let mut bb0 = ptr::null_mut();
+            let f_gb: AbiFnScGetBuf = vslot(sc, 9);
+            assert_eq!(f_gb(sc, 0, ptr::null(), &mut bb0), S_OK);
+
+            let mut vb_res = ptr::null_mut();
+            let f_comm: AbiFnCommitted = vslot(dev, 27);
+            let hp = D3d12HeapProperties {
+                kind: 2,
+                ..Default::default()
+            };
+            let rdesc = D3d12ResourceDesc {
+                dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                width: 256,
+                height: 1,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                sample_desc: DxgiSampleDesc {
+                    count: 1,
+                    quality: 0,
+                },
+                layout: 1,
+                ..Default::default()
+            };
+            assert_eq!(
+                f_comm(
+                    dev,
+                    &hp,
+                    0,
+                    &rdesc,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    ptr::null(),
+                    ptr::null(),
+                    &mut vb_res,
+                ),
+                S_OK
+            );
+            let f_gpu_va: AbiFnGpuVa = vslot(vb_res, 11);
+            let vb_va = f_gpu_va(vb_res);
+            let vb_id = (*vb_res).id;
+            let bb0_id = (*bb0).id;
+            {
+                let st = bridge.state.lock().unwrap();
+                let resolved = resolve_gpu_va(&st.resources, vb_va);
+                assert_eq!(resolved, Some((vb_id, 0)));
+                assert_ne!(resolved.map(|(r, _)| r), Some(bb0_id));
+            }
+
+            let mut direct_alloc = ptr::null_mut();
+            let mut bundle_alloc = ptr::null_mut();
+            let f_ca: AbiFnAlloc = vslot(dev, 9);
+            assert_eq!(f_ca(dev, 0, ptr::null(), &mut direct_alloc), S_OK);
+            assert_eq!(f_ca(dev, 1, ptr::null(), &mut bundle_alloc), S_OK);
+
+            let mut direct_cl = ptr::null_mut();
+            let mut bundle_cl = ptr::null_mut();
+            let f_cl: AbiFnCmdList = vslot(dev, 12);
+            assert_eq!(
+                f_cl(
+                    dev,
+                    0,
+                    0,
+                    direct_alloc,
+                    ptr::null_mut(),
+                    ptr::null(),
+                    &mut direct_cl
+                ),
+                S_OK
+            );
+            assert_eq!(
+                f_cl(
+                    dev,
+                    0,
+                    1,
+                    bundle_alloc,
+                    ptr::null_mut(),
+                    ptr::null(),
+                    &mut bundle_cl
+                ),
+                S_OK
+            );
+
+            let f_vbs: AbiFnSetVbs = vslot(bundle_cl, 44);
+            let vbv = D3d12VertexBufferView {
+                buffer_location: vb_va,
+                size_in_bytes: 84,
+                stride_in_bytes: 28,
+            };
+            f_vbs(bundle_cl, 0, 1, &vbv);
+            let f_draw: AbiFnDraw = vslot(bundle_cl, 12);
+            f_draw(bundle_cl, 3, 1, 0, 0);
+            let f_close: AbiFnClose = vslot(bundle_cl, 9);
+            assert_eq!(f_close(bundle_cl), S_OK);
+
+            let f_exec_bundle: AbiFnExecBundle = vslot(direct_cl, 27);
+            f_exec_bundle(direct_cl, bundle_cl);
+            assert_eq!(f_close(direct_cl), S_OK);
+
+            {
+                let st = bridge.state.lock().unwrap();
+                let ops = &st.cmd_lists[&(*direct_cl).id].ops;
+                assert!(ops.iter().any(|op| matches!(
+                    op,
+                    RecordedD3d12Op::DrawInstanced {
+                        vertex_count: 3,
+                        ..
+                    }
+                )));
+                assert!(ops
+                    .iter()
+                    .any(|op| matches!(op, RecordedD3d12Op::SetVertexBuffers { .. })));
+            }
+
+            for o in [
+                direct_cl,
+                bundle_cl,
+                direct_alloc,
+                bundle_alloc,
+                vb_res,
+                bb0,
+                sc,
+                queue,
+                dev,
+                fac,
+            ] {
                 f_rel(o);
             }
         }

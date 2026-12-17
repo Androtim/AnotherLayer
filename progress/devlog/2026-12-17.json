@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-17",
+  "title": "Day 3: Build 2 Milestone — First Unmodified Third-Party MIT Microsoft DirectX 12 Samples Running Live Over Vulkan 1.4 on Windows & Linux + Credits Polish (Entry #49)",
+  "plain_title": "Day 3: Build 2 Milestone — Running Real Unmodified Microsoft DirectX 12 Apps on Windows & Linux Over Vulkan 1.4 (Entry #49)",
+  "stage": "Build 2 Third-Party MIT DirectX 12 App Bring-Up Verified (Entry #49)",
+  "brand": "AnotherLayer",
+  "summary": "Entry #49 achieves AnotherLayer's first unmodified third-party DirectX 12 C++ application bring-up using Microsoft's MIT-licensed DirectX-Graphics-Samples (built externally outside the repo, keeping zero third-party source files and zero external crates in Cargo.lock), running 5 unmodified sample executables live over Vulkan 1.4 (`host_dx_passthrough=false`) on both Windows (NVIDIA GeForce RTX 4060 Ti, Vulkan 1.4.357) and WSL Ubuntu Linux (Mesa llvmpipe LLVM 21.1.8, Vulkan 1.4.335, LinuxWayland), fixing every discovered Win32/DXGI/D3D12/HLSL/CRT compatibility gap cleanly in-house, and polishing CREDITS.md for @Duty188 (PR #46) and RogueAnubis (RTX 2060 Build 1 + LayerBench v0.4.0 --heavy).",
+  "plain_summary": "Entry #49 marks the first time real, unmodified third-party C++ DirectX 12 apps from Microsoft's MIT-licensed DirectX-Graphics-Samples collection run live inside AnotherLayer on both Windows and Linux over Vulkan 1.4, with zero third-party files inside the repository and zero external crates. Fixing real-world bugs along the way (GPU virtual address overlap between 1280x720 swapchain backbuffers and vertex buffers, command bundles, D3DCompileFromFile, null-device capability checks, Win32 window/file shims, and Linux CRT helpers), all 5 samples (HelloTriangle, HelloTexture, HelloConstBuffers, HelloBundles, and HelloFrameBuffering) start cleanly, draw real geometry and checkerboard textures, and exit with zero errors on both operating systems—matching bit-for-bit across Windows RTX 4060 Ti and Linux Vulkan on HelloTexture.",
+  "highlights": [
+    "Entry #49 (Build 2 Third-Party DirectX 12 Bring-Up — Microsoft/DirectX-Graphics-Samples Live on Windows RTX 4060 Ti & Ubuntu Linux): built 5 unmodified MIT-licensed samples externally in D:\\Temp (D3D12HelloTriangle, D3D12HelloTexture, D3D12HelloConstBuffers, D3D12HelloBundles, D3D12HelloFrameBuffering) and ran all 5 live via al-run --exec (host_dx_passthrough=false) with 0 unresolved imports, 0 HLE errors, 0 W^X violations, 0 leaked COM objects, and clean exit_code=0 on both WindowsWin32 RTX 4060 Ti and LinuxWayland Mesa llvmpipe Vulkan 1.4 (with D3D12HelloTexture producing identical non_black_px=896,000 SHA-256 ab2c724bddcb037b1afdad10a8dce97a0d6d38e0f85fa6345d37a64a18f4dc52 across Windows and Linux -> progress/traces/m8-entry49-ms-dx12-texture-hardware.json); fixed BridgeState::alloc_gpu_va byte-span sizing + buffer-only VA resolution and ID3D12GraphicsCommandList::ExecuteBundle in crates/al-hle/src/d3d12_com.rs, D3DCompileFromFile UTF-16LE path/#include compilation in crates/al-hle/src/d3dcompiler.rs, D3D12CreateDevice(..., nullptr) S_FALSE=1 probing, plus 39 Linux Win32/KERNEL32/USER32/MSVCRT HLE shims (incl. T:\\ exe-dir drive mount, Set/GetWindowLongPtrW, CreateFile2, synchronous WM_CREATE safety, WM_PAINT dirty-window dispatch, and x86_64 _setjmp/longjmp) across crates/al-runtime/src/{external_exec,linux64_exec}.rs; updated CREDITS.md for @Duty188 (#46) and RogueAnubis (RTX 2060)."
+  ],
+  "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"],
+  "commits": [],
+  "shipped": [
+    {
+      "subsystem": "RHI",
+      "title": "Disjoint Buffer GPU Virtual Addresses & Command List Bundle Replay",
+      "detail": "Replaced fixed 1 MiB swapchain VA stride with BridgeState::alloc_gpu_va(byte_span) across swapchain backbuffers, ResizeBuffers, committed resources, and placed resources, restricted resolve_gpu_va/find_resource_slice to D3D12_RESOURCE_DIMENSION_BUFFER so large 1280x720 swapchain textures never shadow vertex/constant buffer VAs, and implemented ID3D12GraphicsCommandList::ExecuteBundle (vtable slot 27) replaying closed BUNDLE command lists into DIRECT command lists; verified with execute_bundle_replays_draws_and_disjoint_gpu_va_allocation.",
+      "artifact": "crates/al-hle/src/d3d12_com.rs"
+    },
+    {
+      "subsystem": "Loader",
+      "title": "d3dcompiler_47.dll!D3DCompileFromFile + D3D12CreateDevice Null Probe",
+      "detail": "Refactored HLSL compilation around CompileHlslArgs and added hle_d3d_compile_from_file (UTF-16LE filename lookup via VFS/normalized/exe-dir resolution, recursive relative #include expansion up to depth 16, HRESULT_ERROR_FILE_NOT_FOUND + error blob reporting) wired across Windows and Linux HLE dispatchers; updated D3D12CreateDevice(..., nullptr) to return S_FALSE (1) instead of E_POINTER so standard capability-check probes succeed.",
+      "artifact": "crates/al-hle/src/d3dcompiler.rs"
+    },
+    {
+      "subsystem": "Loader",
+      "title": "Linux x86_64 Win32, CreateFile2 & MSVCRT Shim Expansion (39 Symbols + Windowing Fixes)",
+      "detail": "Added 39 Linux HLE shims across USER32 (Set/GetWindowLongPtrA/W + null-safe AdjustWindowRect*), KERNEL32 (CreateFile2, CreateSemaphoreA, FormatMessageA, GetHandleInformation, ProcessAffinityMask, GetStartupInfoA/W, OpenProcess, ThreadContext/Priority/Suspend, IsDBCSLeadByteEx), and MSVCRT (_setjmp/longjmp naked Win64 JUMP_BUFFER, _strdup, locale helpers, strtoul/wcsnicmp/vsnprintf/printf/write/read), plus T:\\ executable-dir VFS drive mapping for GetModuleFileNameW, synchronous WM_CREATE safety drain, and ShowWindow WM_PAINT redraw signaling.",
+      "artifact": "crates/al-runtime/src/linux64_exec.rs"
+    },
+    {
+      "subsystem": "Research",
+      "title": "Community Credits Update for @Duty188 (#46) & RogueAnubis (RTX 2060)",
+      "detail": "Credited @Duty188 for PR #46 (AMD Wave64 WaveActiveSum active-lane bound fix) and expanded RogueAnubis's RTX 2060 6 GB Windows 11 credits with Build 1 --quick-test (READY, 60.00 FPS live Win32 window, 0.373% jitter) and LayerBench v0.4.0 --heavy --auto (9/9 suites, 102/102 checks PASS, 80.5% adaptive VRAM 4.0/5.0 GB, 40.8 FPS 1080p Heavy).",
+      "artifact": "CREDITS.md"
+    }
+  ],
+  "verified": [
+    {
+      "command": "al-run --exec <MS DirectX-Graphics-Samples 5 EXEs> --max-frames 3 (Windows 11 RTX 4060 Ti, Vulkan 1.4.357, host_dx_passthrough=false)",
+      "result": "PASS 5/5 unmodified samples (0 unresolved imports, 0 HLE errors, 0 W^X violations, 0 COM leaks, exit_code=0 msvcrt_exit): HelloTriangle (865,220 B, 921,600 px, sha256=f860d50160f3f36aeddd65f16f91db75aa5db3ca65f0ad5db1e43b0af26c341d), HelloTexture (871,431 B, 896,000 px, sha256=ab2c724bddcb037b1afdad10a8dce97a0d6d38e0f85fa6345d37a64a18f4dc52 -> progress/traces/m8-entry49-ms-dx12-texture-hardware.json), HelloConstBuffers (870,367 B, 921,600 px, sha256=96c991b1bb19ed0b65a775bede190d085ad2d401b814273f6088ce427a5c86c0), HelloBundles (865,705 B, 921,600 px, sha256=f860d50160f3f36aeddd65f16f91db75aa5db3ca65f0ad5db1e43b0af26c341d), HelloFrameBuffering (866,163 B, 921,600 px, sha256=f860d50160f3f36aeddd65f16f91db75aa5db3ca65f0ad5db1e43b0af26c341d)"
+    },
+    {
+      "command": "al-run --exec <MS DirectX-Graphics-Samples 5 EXEs> --inspect-only & --max-frames 3 (WSL Ubuntu Linux, Mesa llvmpipe LLVM 21.1.8, Vulkan 1.4.335, LinuxWayland, host_dx_passthrough=false)",
+      "result": "PASS 5/5 unmodified samples (138/138 to 142/142 handled imports with 0 unresolved, 0 HLE errors, 0 W^X violations, 0 COM leaks, exit_code=0 crt_exit): HelloTexture sha256=ab2c724bddcb037b1afdad10a8dce97a0d6d38e0f85fa6345d37a64a18f4dc52 (bit-exact match with Windows RTX 4060 Ti); HelloTriangle, HelloBundles, HelloFrameBuffering sha256=154c6b5cb90a8166eee803021ee2fea65c3d13753a918fb4f6d9e9537520ad77; HelloConstBuffers sha256=98668ba89c3b807fb32a5fcbafff315aa5af4fc02ec949f9ffe32dfb2267640e"
+    },
+    {
+      "command": "cargo +1.98.1-x86_64-pc-windows-gnu fmt --all -- --check && clippy --workspace --all-targets -- -D warnings && test --workspace (Windows)",
+      "result": "PASS (476 passed, 0 failed, 0 ignored; 0 rustc/clippy warnings)"
+    },
+    {
+      "command": "cargo fmt --all -- --check && clippy --workspace --all-targets -- -D warnings && test --workspace (WSL Ubuntu Linux)",
+      "result": "PASS (494 passed, 0 failed, 0 ignored; 0 rustc/clippy warnings)"
+    }
+  ],
+  "open_blockers": [
+    "All 5 tested desktop Microsoft DirectX-Graphics-Samples (HelloTriangle, HelloTexture, HelloConstBuffers, HelloBundles, HelloFrameBuffering) pass live on Windows and Linux with 0 unresolved imports; continuing to expand compatibility toward larger multi-pass third-party apps (e.g. ExecuteIndirect samples, additional UCRT/C++ headers, and community Intel Arc / AMD RDNA3+ hardware traces)."
+  ],
+  "next_day_focus": [
+    "Expand real third-party DX12 application and real-time 3D sample bring-up (ExecuteIndirect/DynamicIndexing, UWP/Desktop Win32/DXGI edge cases) and gather community hardware reports for AnotherLayer Build 2."
+  ],
+  "plain_next_focus": "Test even richer third-party DirectX 12 apps and community demos on both Windows and Linux while collecting hardware verification across NVIDIA, AMD, and Intel GPUs for Build 2."
+}

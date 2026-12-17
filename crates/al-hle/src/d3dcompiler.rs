@@ -1,12 +1,14 @@
 //! High-Level Emulation for `d3dcompiler_47.dll` (`46`/`43`) (`D3DCompile`, `D3DCompile2`,
-//! `D3DCreateBlob`, `D3DReflect`) backed by `al-shader`'s pure-Rust HLSL -> SM5 DXBC compiler.
+//! `D3DCompileFromFile`, `D3DCreateBlob`, `D3DReflect`) backed by `al-shader`'s pure-Rust HLSL -> SM5 DXBC compiler.
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3dcompiler/nf-d3dcompiler-d3dcompile
 
 use crate::d3d12_com::{D3D12ComBridge, GuestComObject, E_FAIL, E_INVALIDARG, E_NOTIMPL, S_OK};
+use crate::vfs::VfsRouter;
 use al_core::{HleCallDisposition, SubsystemDomain, TelemetryValue};
 use al_shader::{compile_hlsl_to_dxbc, HlslCompileOptions, HlslDefine};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const D3DCOMPILER_DLL: &str = "d3dcompiler_47.dll";
@@ -16,6 +18,11 @@ const MAX_MACRO_COUNT: usize = 512;
 
 /// Win32 `HRESULT` for memory limit rejections in `D3DCreateBlob`.
 pub const E_OUTOFMEMORY: i32 = 0x8007_000Eu32 as i32;
+/// Win32 `HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)` for missing HLSL files in `D3DCompileFromFile`.
+pub const HRESULT_ERROR_FILE_NOT_FOUND: i32 = 0x8007_0002u32 as i32;
+
+const MAX_WIDE_PATH_UNITS: usize = 4096;
+const MAX_INCLUDE_DEPTH: usize = 16;
 
 /// C ABI `D3D_SHADER_MACRO` layout passed to `D3DCompile` / `D3DCompile2`.
 #[repr(C)]
@@ -94,6 +101,202 @@ unsafe fn alloc_error_blob(
     }
 }
 
+unsafe fn read_wide_cstr(ptr: *const u16, max_units: usize) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    let mut units = Vec::new();
+    for i in 0..max_units {
+        // SAFETY: Caller supplies a guest NUL-terminated UTF-16LE string pointer.
+        let u = unsafe { *ptr.add(i) };
+        if u == 0 {
+            return Some(String::from_utf16_lossy(&units));
+        }
+        units.push(u);
+    }
+    None
+}
+
+fn resolve_hlsl_source_path(
+    guest_path: &str,
+    vfs: Option<&VfsRouter>,
+    exe_path_hint: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(router) = vfs {
+        if let Ok((_, host)) = router.resolve_guest_path(guest_path) {
+            if host.is_file() {
+                return Some(host);
+            }
+        }
+    }
+    let normalized = guest_path.replace('\\', "/");
+    let direct = PathBuf::from(&normalized);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let raw = PathBuf::from(guest_path);
+    if raw.is_file() {
+        return Some(raw);
+    }
+    if let Some(exe) = exe_path_hint {
+        if let Some(dir) = Path::new(exe).parent() {
+            let trimmed = normalized.trim_start_matches("./");
+            let candidate = dir.join(trimmed);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn expand_hlsl_includes(
+    source: &str,
+    file_dir: &Path,
+    depth: usize,
+    visited: &mut BTreeSet<PathBuf>,
+) -> String {
+    if depth >= MAX_INCLUDE_DEPTH {
+        return source.to_owned();
+    }
+    let mut out = String::with_capacity(source.len());
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("#include") {
+            let rest = rest.trim();
+            if let Some(inner) = rest.strip_prefix('"').and_then(|s| s.split('"').next()) {
+                let inc_rel = inner.replace('\\', "/");
+                let inc_path = file_dir.join(inc_rel);
+                if inc_path.is_file() && visited.insert(inc_path.clone()) {
+                    if let Ok(inc_bytes) = std::fs::read(&inc_path) {
+                        if inc_bytes.len() <= MAX_HLSL_SOURCE_BYTES {
+                            let inc_text = String::from_utf8_lossy(&inc_bytes);
+                            let inc_dir = inc_path.parent().unwrap_or(file_dir);
+                            out.push_str(&expand_hlsl_includes(
+                                &inc_text,
+                                inc_dir,
+                                depth + 1,
+                                visited,
+                            ));
+                            out.push('\n');
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+struct CompileHlslArgs<'a> {
+    source: &'a str,
+    source_name: &'a str,
+    p_defines: *const D3dShaderMacro,
+    p_entrypoint: *const u8,
+    p_target: *const u8,
+    flags1: u32,
+    pp_code: *mut *mut GuestComObject,
+    pp_error_msgs: *mut *mut GuestComObject,
+    hle_symbol: &'a str,
+    bridge: &'a Arc<D3D12ComBridge>,
+}
+
+unsafe fn compile_hlsl_core(args: CompileHlslArgs<'_>) -> i32 {
+    let CompileHlslArgs {
+        source,
+        source_name,
+        p_defines,
+        p_entrypoint,
+        p_target,
+        flags1,
+        pp_code,
+        pp_error_msgs,
+        hle_symbol,
+        bridge,
+    } = args;
+    let Some(entry_point) = (unsafe { read_c_string(p_entrypoint, 256) }) else {
+        unsafe {
+            alloc_error_blob(
+                pp_error_msgs,
+                format!("{source_name}(1,1): error X3501: pEntrypoint is null"),
+                bridge,
+            );
+        }
+        return E_INVALIDARG;
+    };
+    let Some(target) = (unsafe { read_c_string(p_target, 64) }) else {
+        unsafe {
+            alloc_error_blob(
+                pp_error_msgs,
+                format!("{source_name}(1,1): error X3500: pTarget is null"),
+                bridge,
+            );
+        }
+        return E_INVALIDARG;
+    };
+    let defines = unsafe { read_defines(p_defines) };
+
+    let res = compile_hlsl_to_dxbc(
+        source,
+        &HlslCompileOptions {
+            source_name,
+            entry_point: &entry_point,
+            target: &target,
+            defines: &defines,
+            flags: flags1,
+        },
+    );
+
+    let recorder = bridge.recorder();
+    match res {
+        Ok(dxbc) => {
+            let byte_len = dxbc.len();
+            // SAFETY: `pp_code` verified non-null by caller.
+            unsafe {
+                *pp_code = bridge.create_blob_bytes(dxbc);
+            }
+            recorder.record_hle_call(D3DCOMPILER_DLL, hle_symbol, HleCallDisposition::Handled);
+            let mut fields = BTreeMap::new();
+            fields.insert("entry".to_owned(), TelemetryValue::Str(entry_point.clone()));
+            fields.insert("target".to_owned(), TelemetryValue::Str(target.clone()));
+            fields.insert(
+                "dxbc_bytes".to_owned(),
+                TelemetryValue::U64(byte_len as u64),
+            );
+            recorder.emit_event(
+                SubsystemDomain::Hle,
+                "hle.d3dcompile_ok",
+                None,
+                format!("{hle_symbol}({entry_point}, {target}) -> {byte_len} bytes"),
+                fields,
+            );
+            S_OK
+        }
+        Err(err) => {
+            let msg = err.message;
+            unsafe {
+                alloc_error_blob(pp_error_msgs, msg.clone(), bridge);
+            }
+            recorder.record_hle_call(D3DCOMPILER_DLL, hle_symbol, HleCallDisposition::Handled);
+            let mut fields = BTreeMap::new();
+            fields.insert("entry".to_owned(), TelemetryValue::Str(entry_point));
+            fields.insert("target".to_owned(), TelemetryValue::Str(target));
+            fields.insert("error".to_owned(), TelemetryValue::Str(msg.clone()));
+            recorder.emit_event(
+                SubsystemDomain::Hle,
+                "hle.d3dcompile_err",
+                None,
+                msg,
+                fields,
+            );
+            E_FAIL
+        }
+    }
+}
+
 /// Emulates `d3dcompiler_47.dll!D3DCompile`, producing a real SM5 DXBC `ID3DBlob` or NUL-terminated error `ID3DBlob`.
 ///
 /// # Safety
@@ -137,83 +340,122 @@ pub unsafe fn hle_d3d_compile(
     };
     let source_name =
         unsafe { read_c_string(p_source_name, 1024) }.unwrap_or_else(|| "<source>".to_owned());
-    let Some(entry_point) = (unsafe { read_c_string(p_entrypoint, 256) }) else {
-        unsafe {
-            alloc_error_blob(
-                pp_error_msgs,
-                format!("{source_name}(1,1): error X3501: pEntrypoint is null"),
-                bridge,
-            );
-        }
-        return E_INVALIDARG;
-    };
-    let Some(target) = (unsafe { read_c_string(p_target, 64) }) else {
-        unsafe {
-            alloc_error_blob(
-                pp_error_msgs,
-                format!("{source_name}(1,1): error X3500: pTarget is null"),
-                bridge,
-            );
-        }
-        return E_INVALIDARG;
-    };
-    let defines = unsafe { read_defines(p_defines) };
-
-    let res = compile_hlsl_to_dxbc(
-        &source,
-        &HlslCompileOptions {
+    unsafe {
+        compile_hlsl_core(CompileHlslArgs {
+            source: &source,
             source_name: &source_name,
-            entry_point: &entry_point,
-            target: &target,
-            defines: &defines,
-            flags: flags1,
-        },
-    );
+            p_defines,
+            p_entrypoint,
+            p_target,
+            flags1,
+            pp_code,
+            pp_error_msgs,
+            hle_symbol: "D3DCompile",
+            bridge,
+        })
+    }
+}
 
-    let recorder = bridge.recorder();
-    match res {
-        Ok(dxbc) => {
-            let byte_len = dxbc.len();
-            // SAFETY: `pp_code` verified non-null above.
-            unsafe {
-                *pp_code = bridge.create_blob_bytes(dxbc);
-            }
-            recorder.record_hle_call(D3DCOMPILER_DLL, "D3DCompile", HleCallDisposition::Handled);
-            let mut fields = BTreeMap::new();
-            fields.insert("entry".to_owned(), TelemetryValue::Str(entry_point.clone()));
-            fields.insert("target".to_owned(), TelemetryValue::Str(target.clone()));
-            fields.insert(
-                "dxbc_bytes".to_owned(),
-                TelemetryValue::U64(byte_len as u64),
+/// Emulates `d3dcompiler_47.dll!D3DCompileFromFile` (Win32 UTF-16LE file path + `#include` resolution).
+///
+/// # Safety
+/// Pointer arguments must obey Win32 `D3DCompileFromFile` nullability and validity contracts.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn hle_d3d_compile_from_file(
+    p_file_name: *const u16,
+    p_defines: *const D3dShaderMacro,
+    p_include: *const c_void,
+    p_entrypoint: *const u8,
+    p_target: *const u8,
+    flags1: u32,
+    _flags2: u32,
+    pp_code: *mut *mut GuestComObject,
+    pp_error_msgs: *mut *mut GuestComObject,
+    vfs: Option<&VfsRouter>,
+    exe_path_hint: Option<&str>,
+    bridge: &Arc<D3D12ComBridge>,
+) -> i32 {
+    if !pp_code.is_null() {
+        // SAFETY: Caller passed writable `pp_code`.
+        unsafe { *pp_code = std::ptr::null_mut() };
+    }
+    if !pp_error_msgs.is_null() {
+        // SAFETY: Caller passed writable `pp_error_msgs`.
+        unsafe { *pp_error_msgs = std::ptr::null_mut() };
+    }
+    if pp_code.is_null() {
+        return E_INVALIDARG;
+    }
+    let Some(file_name) = (unsafe { read_wide_cstr(p_file_name, MAX_WIDE_PATH_UNITS) }) else {
+        unsafe {
+            alloc_error_blob(
+                pp_error_msgs,
+                "<file>(1,1): error X3500: pFileName is null or invalid UTF-16".to_owned(),
+                bridge,
             );
-            recorder.emit_event(
-                SubsystemDomain::Hle,
-                "hle.d3dcompile_ok",
-                None,
-                format!("D3DCompile({entry_point}, {target}) -> {byte_len} bytes"),
-                fields,
-            );
-            S_OK
         }
-        Err(err) => {
-            let msg = err.message;
-            unsafe {
-                alloc_error_blob(pp_error_msgs, msg.clone(), bridge);
-            }
-            recorder.record_hle_call(D3DCOMPILER_DLL, "D3DCompile", HleCallDisposition::Handled);
-            let mut fields = BTreeMap::new();
-            fields.insert("entry".to_owned(), TelemetryValue::Str(entry_point.clone()));
-            fields.insert("target".to_owned(), TelemetryValue::Str(target));
-            fields.insert("error".to_owned(), TelemetryValue::Str(msg.clone()));
-            recorder.emit_event(
-                SubsystemDomain::Hle,
-                "hle.d3dcompile_err",
-                None,
-                msg,
-                fields,
+        return E_INVALIDARG;
+    };
+    let Some(host_path) = resolve_hlsl_source_path(&file_name, vfs, exe_path_hint) else {
+        let msg =
+            format!("{file_name}(1,1): error X1507: failed to open source file '{file_name}'");
+        unsafe { alloc_error_blob(pp_error_msgs, msg, bridge) };
+        bridge.recorder().record_hle_call(
+            D3DCOMPILER_DLL,
+            "D3DCompileFromFile",
+            HleCallDisposition::Handled,
+        );
+        return HRESULT_ERROR_FILE_NOT_FOUND;
+    };
+    let Ok(bytes) = std::fs::read(&host_path) else {
+        let msg =
+            format!("{file_name}(1,1): error X1507: failed to read source file '{file_name}'");
+        unsafe { alloc_error_blob(pp_error_msgs, msg, bridge) };
+        bridge.recorder().record_hle_call(
+            D3DCOMPILER_DLL,
+            "D3DCompileFromFile",
+            HleCallDisposition::Handled,
+        );
+        return HRESULT_ERROR_FILE_NOT_FOUND;
+    };
+    if bytes.len() > MAX_HLSL_SOURCE_BYTES {
+        unsafe {
+            alloc_error_blob(
+                pp_error_msgs,
+                format!(
+                    "{file_name}(1,1): error X3500: source exceeds {MAX_HLSL_SOURCE_BYTES} bytes"
+                ),
+                bridge,
             );
-            E_FAIL
         }
+        return E_OUTOFMEMORY;
+    }
+    let raw_source = String::from_utf8_lossy(&bytes);
+    let expanded = if !p_include.is_null() {
+        let mut visited = BTreeSet::new();
+        visited.insert(host_path.clone());
+        expand_hlsl_includes(
+            &raw_source,
+            host_path.parent().unwrap_or_else(|| Path::new(".")),
+            0,
+            &mut visited,
+        )
+    } else {
+        raw_source.into_owned()
+    };
+    unsafe {
+        compile_hlsl_core(CompileHlslArgs {
+            source: &expanded,
+            source_name: &file_name,
+            p_defines,
+            p_entrypoint,
+            p_target,
+            flags1,
+            pp_code,
+            pp_error_msgs,
+            hle_symbol: "D3DCompileFromFile",
+            bridge,
+        })
     }
 }
 
@@ -469,6 +711,93 @@ float4 PS_Main(float4 p : SV_Position) : SV_Target { return COL; }\n\0";
         assert_eq!(hr2, S_OK);
         assert_eq!(unsafe { call_blob_size(user_blob) }, 64);
         assert_eq!(unsafe { call_blob_release(user_blob) }, 0);
+        assert_eq!(bridge.stats().live_com_objects, 0);
+    }
+
+    #[test]
+    fn d3d_compile_from_file_resolves_utf16_path_includes_and_missing_file() {
+        let bridge = test_bridge();
+        let dir = std::env::temp_dir().join(format!("al_d3dc_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp hlsl dir");
+
+        let inc_path = dir.join("helper_color.hlsli");
+        std::fs::write(
+            &inc_path,
+            b"float4 HelperTint(float4 c) { return c * float4(0.5, 0.75, 1.0, 1.0); }\n",
+        )
+        .expect("write include hlsli");
+        let main_path = dir.join("entry.hlsl");
+        std::fs::write(
+            &main_path,
+            b"#include \"helper_color.hlsli\"\nfloat4 PSMain(float4 col : COLOR) : SV_Target { return HelperTint(col); }\n",
+        )
+        .expect("write main hlsl");
+
+        let wide_main: Vec<u16> = main_path
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let mut code_blob: *mut GuestComObject = std::ptr::null_mut();
+        let mut err_blob: *mut GuestComObject = std::ptr::null_mut();
+        let hr = unsafe {
+            hle_d3d_compile_from_file(
+                wide_main.as_ptr(),
+                std::ptr::null(),
+                1usize as *const c_void, // D3D_COMPILE_STANDARD_FILE_INCLUDE
+                c"PSMain".as_ptr().cast::<u8>(),
+                c"ps_5_0".as_ptr().cast::<u8>(),
+                0,
+                0,
+                &mut code_blob,
+                &mut err_blob,
+                None,
+                None,
+                &bridge,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        assert!(err_blob.is_null());
+        assert!(!code_blob.is_null());
+        let ptr = unsafe { call_blob_ptr(code_blob) };
+        let len = unsafe { call_blob_size(code_blob) };
+        let dxbc = unsafe { std::slice::from_raw_parts(ptr, len) };
+        let parsed =
+            parse_dxbc_container(dxbc).expect("D3DCompileFromFile must produce valid DXBC");
+        assert!(parsed.sm5_program.is_some());
+        assert_eq!(unsafe { call_blob_release(code_blob) }, 0);
+
+        let missing = dir.join("does_not_exist.hlsl");
+        let wide_missing: Vec<u16> = missing
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let mut missing_code: *mut GuestComObject = std::ptr::null_mut();
+        let mut missing_err: *mut GuestComObject = std::ptr::null_mut();
+        let hr_miss = unsafe {
+            hle_d3d_compile_from_file(
+                wide_missing.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                c"PSMain".as_ptr().cast::<u8>(),
+                c"ps_5_0".as_ptr().cast::<u8>(),
+                0,
+                0,
+                &mut missing_code,
+                &mut missing_err,
+                None,
+                None,
+                &bridge,
+            )
+        };
+        assert_eq!(hr_miss, HRESULT_ERROR_FILE_NOT_FOUND);
+        assert!(missing_code.is_null());
+        assert!(!missing_err.is_null());
+        assert_eq!(unsafe { call_blob_release(missing_err) }, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(bridge.stats().live_com_objects, 0);
     }
 }
