@@ -210,8 +210,12 @@ impl VfsRouter {
         let mut matched: Option<(&VfsMount, &str)> = None;
         for m in mounts.iter() {
             if m.is_drive_mount {
-                if normalized.len() >= m.guest_prefix.len()
-                    && normalized[..m.guest_prefix.len()].eq_ignore_ascii_case(&m.guest_prefix)
+                // Compare as ASCII bytes so multi-byte UTF-8 paths never panic on a
+                // non-char-boundary slice at `m.guest_prefix.len()`.
+                if normalized
+                    .as_bytes()
+                    .get(..m.guest_prefix.len())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(m.guest_prefix.as_bytes()))
                 {
                     let rest = &normalized[m.guest_prefix.len()..];
                     if rest.is_empty() || rest.starts_with('/') {
@@ -270,8 +274,17 @@ impl VfsRouter {
                 )
             })?
         } else {
+            // Reject dangling symlinks (symlink_metadata exists while target does not) so a
+            // symlink pointing outside the sandbox cannot slip past parent canonicalization.
             let mut probe = candidate.as_path();
             while !probe.exists() {
+                if probe.symlink_metadata().is_ok() {
+                    return Err(AlError::new(
+                        ErrorKind::PolicyViolation,
+                        "hle::vfs",
+                        format!("dangling symlink `{guest_path}` rejected by sandbox"),
+                    ));
+                }
                 match probe.parent() {
                     Some(p) => probe = p,
                     None => break,
@@ -434,17 +447,18 @@ impl VfsRouter {
     ) -> Result<Vec<u8>, AlError> {
         let start = Instant::now();
         let entry = self.lookup_entry(handle)?;
-        let host_path = {
-            let guard = entry
+        let mut buf = vec![0u8; max_bytes];
+        let n = {
+            let mut guard = entry
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _ = &guard.guest_path;
-            guard.host_path.clone()
+            let _ = (&guard.guest_path, &guard.host_path);
+            let saved_cursor = guard.cursor;
+            guard.file.seek(SeekFrom::Start(offset))?;
+            let read_res = read_exact_or_eof(&mut guard.file, &mut buf);
+            let _ = guard.file.seek(SeekFrom::Start(saved_cursor));
+            read_res?
         };
-        let mut f = File::open(&host_path)?;
-        f.seek(SeekFrom::Start(offset))?;
-        let mut buf = vec![0u8; max_bytes];
-        let n = read_exact_or_eof(&mut f, &mut buf)?;
         buf.truncate(n);
 
         recorder.record_hle_call("KERNEL32.dll", "ReadFile", HleCallDisposition::Handled);
@@ -929,5 +943,28 @@ mod tests {
 
         let _ = fs::remove_dir_all(&sandbox);
         assert_eq!(rec.snapshot(32).rows_lost, 0);
+    }
+
+    #[test]
+    fn multibyte_utf8_guest_path_does_not_panic_and_read_file_at_preserves_cursor() {
+        let sandbox = make_temp_sandbox("utf8_read_at");
+        fs::write(sandbox.join("data.bin"), b"0123456789ABCDEF").unwrap();
+        let vfs = VfsRouter::new(Arc::new(AtomicU64::new(200)));
+        vfs.mount_root("D:", &sandbox).unwrap();
+        let rec = test_recorder();
+
+        // Multi-byte UTF-8 prefix must return PolicyViolation instead of panicking on byte slice.
+        assert_eq!(
+            vfs.resolve_guest_path("あ/data.bin").unwrap_err().kind(),
+            ErrorKind::PolicyViolation
+        );
+
+        let h = vfs.create_file("D:\\data.bin", false, &rec).unwrap();
+        assert_eq!(vfs.read_file(h, 4, &rec).unwrap(), b"0123");
+        assert_eq!(vfs.read_file_at(h, 10, 4, &rec).unwrap(), b"ABCD");
+        // Sequential cursor must still be at offset 4.
+        assert_eq!(vfs.read_file(h, 4, &rec).unwrap(), b"4567");
+        assert!(vfs.close_handle(h, &rec));
+        let _ = fs::remove_dir_all(&sandbox);
     }
 }
