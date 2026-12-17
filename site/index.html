@@ -88,10 +88,10 @@
     <section id="overview" class="hero">
       <div class="container hero-grid">
         <div class="hero-copy">
-          <p class="hero-eyebrow">Build 1 Alpha</p>
+          <p class="hero-eyebrow">Build 1 Live · Build 2 DXR Active (Entry #52)</p>
           <h1>Run 64-bit apps across Windows &amp; Linux.</h1>
           <p class="hero-subtitle">
-            A source-available compatibility layer written from scratch in pure Rust, with zero external dependencies.
+            A source-available compatibility layer written from scratch in pure Rust, with zero external dependencies (LICENSE v1.0).
           </p>
 
           <div class="hero-cta">
@@ -101,8 +101,9 @@
 
           <ul class="hero-facts">
             <li>0 external crates</li>
-            <li>Win64 &amp; DX12 to Vulkan 1.4</li>
-            <li>89 to 94% native 4K speed</li>
+            <li>13 MS DX12 apps (incl. DXR 1.0/1.1)</li>
+            <li>10 verified GPUs · 89–94% 4K speed</li>
+            <li>500 Win / 521 Linux tests passing</li>
           </ul>
         </div>
 
@@ -142,22 +143,22 @@
         <div class="features-grid">
           <article class="feature-block accent-cobalt">
             <h3>Zero External Dependencies</h3>
-            <p>Pure Rust <code>std</code> across 8 workspace crates. Fast to build and free of third-party crate bloat.</p>
+            <p>Pure Rust <code>std</code> across all 8 workspace crates in <code>Cargo.lock</code>. Fast to build and free of third-party crate bloat.</p>
           </article>
 
           <article class="feature-block accent-cyan">
-            <h3>Vulkan 1.4 &amp; Live Memory</h3>
-            <p>Tracks live GPU memory pressure with <code>VK_EXT_memory_budget</code> to stay stable through 30-minute soak tests.</p>
+            <h3>Vulkan 1.4, DXR &amp; Live Memory</h3>
+            <p>Translates DirectX 12—including Async Compute, Geometry Shaders, and DXR 1.0/1.1 ray tracing—to Vulkan 1.4 with live <code>VK_EXT_memory_budget</code> control.</p>
           </article>
 
           <article class="feature-block accent-emerald">
-            <h3>PE64 Loader &amp; Shaders</h3>
-            <p>Built-in PE64 loader, DXBC-to-SPIR-V and RDNA2 shader compilers with disk caching, and live Win64 COM bridges.</p>
+            <h3>PE64 Loader &amp; Pure-Rust Shaders</h3>
+            <p>Built-in PE64 loader, HLSL (<code>d3dcompiler_47</code>), DXBC, DXIL, and RDNA2 shader compilers with disk caching, plus live Win64 and Linux bridges.</p>
           </article>
 
           <article class="feature-block accent-amber">
-            <h3>Open Test Suite</h3>
-            <p>Verified against <a href="https://github.com/Androtim/LayerBench" target="_blank" rel="noopener noreferrer">LayerBench</a>, an 86-check open-source 3D stress workload from 720p to 4K.</p>
+            <h3>Open Suite &amp; 13 MS DX12 Apps</h3>
+            <p>Verified against <a href="https://github.com/Androtim/LayerBench" target="_blank" rel="noopener noreferrer">LayerBench</a> (102/102 checks) plus 13 unmodified MIT Microsoft DirectX 12 apps across Windows and Linux.</p>
           </article>
         </div>
       </div>
@@ -282,13 +283,13 @@
             </div>
 
             <details class="tech-details">
-              <summary>What the 86 checks cover</summary>
+              <summary>What the 86 checks &amp; Build 2 (Entry #52) cover</summary>
               <div class="tech-details-body">
                 <ul>
-                  <li><strong>PE64 Execution:</strong> Maps W^X sections, applies 1,022 ASLR relocations, runs static TLS callbacks, and validates 1,389 unwind entries.</li>
-                  <li><strong>D3D12 &amp; DXGI Bridge:</strong> Drives live command queues, descriptor heaps, placed resources, fences, and swapchain resize recovery on Vulkan 1.4.</li>
-                  <li><strong>Shaders &amp; Rendering:</strong> SM5.0 DXBC to SPIR-V 1.5 with <code>ALSC v2</code> caching, 64-light culling, SSAO, soft shadows, ray-query reflections, TAA, and EASU+RCAS upscaling.</li>
-                  <li><strong>Audio, Input &amp; Soak:</strong> 48 kHz audio, GameInput and XInput polling, VEH guards, IOCP VFS bursts, and 30-minute memory surge recovery.</li>
+                  <li><strong>Build 2 Landmark (Entry #52):</strong> 13 unmodified MIT Microsoft DirectX 12 apps live on Vulkan 1.4—11 raster, Async Compute, Geometry Shader, and Predication apps on both Windows and Linux, plus 2 Hardware DXR 1.0/1.1 ray tracing apps (<code>D3D12RaytracingHelloWorld</code> &amp; <code>SimpleLighting</code>) on RTX 4060 Ti.</li>
+                  <li><strong>LayerBench v0.4.0 &amp; Heavy:</strong> 102/102 checks passing plus 2.28M-triangle Heavy Citadel (151.3 FPS 1080p / 51.7 FPS 4K) and native Linux MSVC execution.</li>
+                  <li><strong>PE64, D3D12 &amp; Shaders:</strong> Maps W^X sections, compiles HLSL/DXBC/DXIL/RDNA2 to SPIR-V 1.5 with persistent disk caching, and drives live Vulkan 1.4 queues and swapchains.</li>
+                  <li><strong>Test Suite &amp; Audio/Input:</strong> 500 Windows and 521 Linux tests passing, 39 merged community PRs, 48 kHz audio, GameInput/XInput/evdev, and 30-minute memory surge recovery.</li>
                 </ul>
               </div>
             </details>
@@ -301,8 +302,8 @@
       <div class="container">
         <div class="section-head">
           <p class="section-kicker">Verified Rigs</p>
-          <h2 id="hardware-heading">Community Hardware</h2>
-          <p>Live test runs across Windows and Linux. Full JSON traces live in the <a href="./progress/">Progress Tracker</a>.</p>
+          <h2 id="hardware-heading">Community Hardware (10 Verified GPUs)</h2>
+          <p>Live test runs across 10 verified GPUs on Windows and Linux. Full JSON traces live in the <a href="./progress/">Progress Tracker</a>.</p>
         </div>
 
         <div class="table-container">
@@ -320,7 +321,7 @@
                 <td class="hw-os">Windows 11 (64-bit)</td>
                 <td class="hw-gpu"><strong>NVIDIA RTX 4060 Ti 8 GB</strong><span class="hw-sub">Intel i7-13700F</span></td>
                 <td class="hw-tester">Androtim</td>
-                <td class="hw-result"><span class="status-tag status-pass">PASS</span>Build 1 (10/10), 86/86 PE64, 4K 351.6 / 297.0 FPS</td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>13 MS DX12 apps (2 DXR), v0.4 102/102, 4K 351.6 / 297.0 FPS</td>
               </tr>
               <tr>
                 <td class="hw-os">Linux Wayland (RADV)</td>
@@ -332,7 +333,7 @@
                 <td class="hw-os">Windows 11 Pro 25H2</td>
                 <td class="hw-gpu"><strong>NVIDIA RTX 3070 8 GB</strong><span class="hw-sub">AMD Ryzen 5 3600</span></td>
                 <td class="hw-tester">NERO</td>
-                <td class="hw-result"><span class="status-tag status-pass">PASS</span>Live window 60.00 FPS, 30-min soak (6/6 recoveries)</td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>Live window 60.00 FPS, 30-min soak, Build 2 Heavy (204/204)</td>
               </tr>
               <tr>
                 <td class="hw-os">CachyOS Linux</td>
@@ -373,8 +374,14 @@
               <tr>
                 <td class="hw-os">Windows 11 (64-bit)</td>
                 <td class="hw-gpu"><strong>NVIDIA RTX 3070 Laptop 8 GB</strong><span class="hw-sub">Ryzen 7 6800H, 16 GB RAM</span></td>
-                <td class="hw-tester">Praisser</td>
-                <td class="hw-result"><span class="status-tag status-pass">PASS</span>Compat READY, 30-min soak (6/6, +0.0000 MiB/min)</td>
+                <td class="hw-tester"><code>@Praisser</code></td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>Compat READY, 30-min soak (6/6), PRs #33–#35, #37, #48–#51</td>
+              </tr>
+              <tr>
+                <td class="hw-os">Windows 11 (64-bit)</td>
+                <td class="hw-gpu"><strong>NVIDIA RTX 2060 Laptop 6 GB</strong><span class="hw-sub">Turing · 5.19 GB VRAM budget</span></td>
+                <td class="hw-tester">RogueAnubis</td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>LayerBench v0.4 102/102, Heavy 40.8 FPS, 60.00 FPS window</td>
               </tr>
             </tbody>
           </table>
@@ -479,7 +486,8 @@ cargo run --release -p al-runtime --bin al-run -- --exec path\to\LayerBench.exe 
               <li><a href="https://github.com/Androtim/AnotherLayer" target="_blank" rel="noopener noreferrer">GitHub Repository</a></li>
               <li><a href="https://github.com/Androtim/LayerBench" target="_blank" rel="noopener noreferrer">LayerBench Suite</a></li>
               <li><a href="./progress/">Progress Tracker</a></li>
-              <li><a href="https://github.com/Androtim/AnotherLayer/blob/main/docs/ENGINEERING_NOTEBOOK.pdf" target="_blank" rel="noopener noreferrer">Engineering Notebook PDF</a></li>
+              <li><a href="https://github.com/Androtim/AnotherLayer/blob/main/docs/ENGINEERING_NOTEBOOK.pdf" target="_blank" rel="noopener noreferrer">Engineering Handbook PDF</a></li>
+              <li><a href="https://github.com/Androtim/AnotherLayer/blob/main/docs/MILESTONE_SUMMARY.pdf" target="_blank" rel="noopener noreferrer">Milestone Summary PDF</a></li>
             </ul>
           </div>
           <div>

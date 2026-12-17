@@ -344,13 +344,13 @@
     table.hw {
       width: 100%;
       border-collapse: collapse;
-      font-size: 11.4px;
+      font-size: 10.9px;
     }
 
     table.hw th {
       text-align: left;
-      padding: 6px 8px;
-      font-size: 10.5px;
+      padding: 5px 8px;
+      font-size: 10px;
       font-weight: 800;
       text-transform: uppercase;
       letter-spacing: 0.05em;
@@ -360,11 +360,11 @@
     }
 
     table.hw td {
-      padding: 6.5px 8px;
+      padding: 5px 8px;
       border-bottom: 1px solid var(--border);
       color: var(--ink-muted);
       vertical-align: middle;
-      line-height: 1.3;
+      line-height: 1.25;
     }
 
     table.hw tr:last-child td {
@@ -548,7 +548,7 @@
 
       <div class="title-block">
         <h1>Build 1 &amp; Build 2 At a Glance</h1>
-        <p class="takeaway">From our first 10-stage Public Alpha release (Build 1) to deep GPU timing, persistent caching, modern shaders, and native Linux execution (Build 2).</p>
+        <p class="takeaway">From our first 10-stage Public Alpha release (Build 1) to 13 unmodified Microsoft DirectX 12 apps, Hardware DXR 1.0/1.1 ray tracing, pure-Rust HLSL compilation, and native Linux execution (Build 2).</p>
       </div>
     </div>
 
@@ -600,39 +600,39 @@
           </div>
           <ul class="ms-list">
             <li>
-              <strong>Modular Vulkan 1.4 Execution Core</strong>
-              Split the graphics translator into 11 focused submodules for barriers, memory, descriptors, and pipelines.
+              <strong>Hardware DXR 1.0/1.1 Ray Tracing Live Over Vulkan</strong>
+              Runs <code>D3D12RaytracingHelloWorld</code> &amp; <code>SimpleLighting</code> on RTX 4060 Ti via <code>VK_KHR_ray_tracing_pipeline</code> &amp; <code>lib_6_3</code> DXIL.
             </li>
             <li>
-              <strong>Real Vulkan Hardware GPU Timers</strong>
-              Live hardware query timestamps replace synthetic estimates (0.36 ms at 720p to 2.91 ms at 4K; Heavy 1080p 5.60 ms).
+              <strong>11 Raster, Async Compute &amp; GS MS DX12 Apps</strong>
+              Unmodified MIT Microsoft samples (incl. <code>nBodyGravity</code>, <code>PredicationQueries</code>, <code>Multithreading</code>) live on Windows &amp; Linux.
             </li>
             <li>
-              <strong>Persistent On-Disk Shader &amp; Pipeline Cache</strong>
-              Saves translated SPIR-V shaders and compiled GPU pipelines to disk (156/156 warm hits, cutting repeat stutter).
+              <strong>Pure-Rust <code>d3dcompiler_47.dll</code> HLSL &amp; Persistent Cache</strong>
+              Compiles guest HLSL to SPIR-V on-the-fly and saves pipelines to disk (156/156 warm hits, zero external tools).
             </li>
             <li>
-              <strong>Shader Model 6.6 Bindless &amp; Wave Shaders on Live GPUs</strong>
-              Dynamic resource heaps and cross-lane Wave math verified live on RTX 4060 Ti (32-lane) and Linux Mesa (8-lane).
+              <strong>Real GPU Timers, SM6.6 &amp; Native Linux MSVC</strong>
+              Hardware Vulkan timestamps, 32/64-lane Wave shaders, and official MSVC <code>LayerBench.exe</code> native on Linux (101–102/102).
             </li>
             <li>
-              <strong>Official Windows MSVC LayerBench.exe Native on Linux</strong>
-              Runs the unmodified GitHub Release binary natively on Linux x86-64 (209/209 imports resolved, 0 crashes).
+              <strong>Zero External Dependencies &amp; 39 Community PRs</strong>
+              Strictly 8 workspace crates in <code>Cargo.lock</code> with 500 Windows &amp; 521 Linux tests passing and zero warnings.
             </li>
           </ul>
         </div>
         <div class="ms-kpi-row">
           <div class="kpi-box blue">
+            <div class="kpi-val">13 Apps</div>
+            <div class="kpi-lbl">MS DX12 (2 DXR)</div>
+          </div>
+          <div class="kpi-box blue">
             <div class="kpi-val">102 / 102</div>
-            <div class="kpi-lbl">LayerBench v0.4 Checks</div>
+            <div class="kpi-lbl">LayerBench v0.4</div>
           </div>
           <div class="kpi-box blue">
-            <div class="kpi-val">2.28M Tris</div>
-            <div class="kpi-lbl">Heavy Scene / Frame</div>
-          </div>
-          <div class="kpi-box blue">
-            <div class="kpi-val">209 / 209</div>
-            <div class="kpi-lbl">Linux MSVC Imports</div>
+            <div class="kpi-val">500 / 521</div>
+            <div class="kpi-lbl">Win / Linux Tests</div>
           </div>
         </div>
       </div>
@@ -644,7 +644,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 2.0 · Updated Dec 16, 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 2.1 (Entry #52) · Updated Dec 17, 2026</span>
       <span>Source-Available (AnotherLayer LICENSE v1.0) · LayerBench: MIT / Apache-2.0</span>
     </div>
   </section>
@@ -664,17 +664,17 @@
       </div>
 
       <div class="title-block">
-        <h1>Verified Real-Hardware Matrix (9 Community &amp; Dev GPUs)</h1>
-        <p class="takeaway teal">Independently tested across Windows and Linux desktop &amp; laptop GPUs from NVIDIA and AMD—delivering 80–94% of native DirectX 12 speed with zero memory leaks.</p>
+        <h1>Verified Real-Hardware Matrix (10 Community &amp; Dev GPUs)</h1>
+        <p class="takeaway teal">Independently tested across 10 Windows and Linux desktop &amp; laptop GPUs from NVIDIA and AMD—delivering 80–94% of native DirectX 12 speed with zero memory leaks.</p>
       </div>
     </div>
 
     <div class="hw-layout">
-      <!-- Left: 9 Verified GPUs Table -->
+      <!-- Left: 10 Verified GPUs Table -->
       <div class="table-card">
         <div class="card-title">
-          9 Verified GPUs Across Windows &amp; Linux
-          <span>7 NVIDIA · 2 AMD</span>
+          10 Verified GPUs Across Windows &amp; Linux
+          <span>8 NVIDIA · 2 AMD</span>
         </div>
         <table class="hw">
           <thead>
@@ -690,7 +690,7 @@
               <td><strong>NVIDIA RTX 4060 Ti 8 GB</strong></td>
               <td>Windows 11 (x64)</td>
               <td>Androtim</td>
-              <td><span class="tag-pass">PASS</span>Build 2 102/102, Heavy 80–87%, 4K 351.6/297.0 FPS</td>
+              <td><span class="tag-pass">PASS</span>13 MS DX12 apps (2 DXR), v0.4 102/102, 4K 351.6/297.0</td>
             </tr>
             <tr>
               <td><strong>NVIDIA RTX 5090 FE 32 GB</strong></td>
@@ -708,13 +708,13 @@
               <td><strong>NVIDIA RTX 3070 8 GB</strong></td>
               <td>Windows 11 Pro 25H2</td>
               <td>NERO</td>
-              <td><span class="tag-pass">PASS</span>60.00 FPS live window, 30-min soak, v0.4.0 Heavy</td>
+              <td><span class="tag-pass">PASS</span>60.00 FPS window, 30-min soak, Build 2 Heavy 204/204</td>
             </tr>
             <tr>
               <td><strong>NVIDIA RTX 3070 Laptop 8 GB</strong></td>
               <td>Windows 11 (x64)</td>
               <td>@Praisser</td>
-              <td><span class="tag-pass">PASS</span>Compat READY, 30-min soak (6/6, 0 leak)</td>
+              <td><span class="tag-pass">PASS</span>Compat READY, 30-min soak (6/6), PRs #48–#51</td>
             </tr>
             <tr>
               <td><strong>NVIDIA RTX 3060 12 GB</strong></td>
@@ -727,6 +727,12 @@
               <td>Windows 11 (x64)</td>
               <td>@PEVsufferer</td>
               <td><span class="tag-pass">PASS</span>10/10 GPU probes, ray-query &amp; bindless stress</td>
+            </tr>
+            <tr>
+              <td><strong>NVIDIA RTX 2060 Laptop 6 GB</strong></td>
+              <td>Windows 11 (x64)</td>
+              <td>RogueAnubis</td>
+              <td><span class="tag-pass">PASS</span>v0.4 102/102, Heavy 40.8 FPS, 60.00 FPS live window</td>
             </tr>
             <tr>
               <td><strong>AMD Radeon RX 6800 16 GB</strong></td>
@@ -811,7 +817,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 2.0 · Updated Dec 16, 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 2.1 (Entry #52) · Updated Dec 17, 2026</span>
       <span>Targets: Windows &amp; Linux x86-64 · Vulkan 1.4</span>
     </div>
   </section>
@@ -881,9 +887,9 @@
         <div>
           <div class="comm-top">
             <span class="comm-name">@Praisser</span>
-            <span class="comm-role">DXIL, VRAM &amp; Laptop</span>
+            <span class="comm-role">DXIL, HLSL, Vulkan &amp; ABI</span>
           </div>
-          <p class="comm-desc">Improved DXIL shader signedness, timeline semaphore sync, Win64 pipeline descriptors, and ran the first Laptop RTX 3070 30-min soak.</p>
+          <p class="comm-desc">Authored 8 PRs (#33–#35, #37, #48–#51) spanning DXIL/GS SPIR-V, Vulkan 1.4 VUIDs, pure-Rust HLSL, Linux64 ABI/TLS, plus Laptop RTX 3070 soak.</p>
         </div>
       </div>
 
@@ -900,10 +906,10 @@
       <div class="comm-card">
         <div>
           <div class="comm-top">
-            <span class="comm-name">NERO &amp; smkog</span>
-            <span class="comm-role">RTX 3070 &amp; 5090 FE</span>
+            <span class="comm-name">NERO, smkog &amp; RogueAnubis</span>
+            <span class="comm-role">RTX 3070, 5090 &amp; 2060</span>
           </div>
-          <p class="comm-desc">Verified 60.00 FPS live desktop windows, 30-min zero-leak soaks, and Heavy/Extreme sustained LayerBench stress on Windows 11.</p>
+          <p class="comm-desc">Verified 60.00 FPS windows, 30-min soaks, Heavy Build 2 RTX 3070 runs (204/204), and 6 GB RTX 2060 Laptop 102/102 stress on Windows 11.</p>
         </div>
       </div>
 
@@ -948,7 +954,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 2.0 · Updated Dec 16, 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 2.1 (Entry #52) · Updated Dec 17, 2026</span>
       <span>anotherlayer.dev · github.com/Androtim/AnotherLayer</span>
     </div>
   </section>
