@@ -1565,7 +1565,8 @@ fn civil_from_days(days_since_1970: i64) -> (i64, u16, u16) {
     (year, m as u16, d as u16)
 }
 
-fn systemtime_to_filetime_ticks(st: SystemTimeWin32) -> Option<u64> {
+#[must_use]
+pub fn systemtime_to_filetime_ticks(st: SystemTimeWin32) -> Option<u64> {
     if st.w_year < 1601 || st.w_year > MAX_SYSTEM_YEAR || st.w_month < 1 || st.w_month > 12 {
         return None;
     }
@@ -1590,7 +1591,8 @@ fn systemtime_to_filetime_ticks(st: SystemTimeWin32) -> Option<u64> {
     (ticks <= i64::MAX as u64).then_some(ticks)
 }
 
-fn filetime_ticks_to_systemtime(ticks: u64) -> Option<SystemTimeWin32> {
+#[must_use]
+pub fn filetime_ticks_to_systemtime(ticks: u64) -> Option<SystemTimeWin32> {
     if ticks > i64::MAX as u64 {
         return None;
     }
@@ -1639,7 +1641,8 @@ fn query_host_file_times(host_path: &Path) -> Option<(u64, u64, u64)> {
     Some((ct, at, wt))
 }
 
-fn has_traversal_or_unc(raw: &str) -> bool {
+#[must_use]
+pub fn has_traversal_or_unc(raw: &str) -> bool {
     let norm = raw.replace('\\', "/");
     if let Some(after) = norm.strip_prefix("//") {
         if !after.starts_with("?/") {
@@ -1656,7 +1659,8 @@ fn strip_dos_device_prefix(raw: &str) -> &str {
         .unwrap_or(raw)
 }
 
-fn normalize_slashes(raw: &str) -> String {
+#[must_use]
+pub fn normalize_slashes(raw: &str) -> String {
     let replaced = raw.replace('/', "\\");
     let mut out = String::with_capacity(replaced.len());
     let mut prev_sep = false;
@@ -1693,7 +1697,8 @@ fn extract_drive_letter(norm: &str) -> Option<u8> {
     }
 }
 
-fn parse_sandbox_drive_root(raw: &str, drive_mask: u32) -> Option<u8> {
+#[must_use]
+pub fn parse_sandbox_drive_root(raw: &str, drive_mask: u32) -> Option<u8> {
     if has_traversal_or_unc(raw) {
         return None;
     }
@@ -1717,7 +1722,8 @@ fn parse_sandbox_drive_root(raw: &str, drive_mask: u32) -> Option<u8> {
     None
 }
 
-fn is_valid_83_segment(seg: &str) -> bool {
+#[must_use]
+pub fn is_valid_83_segment(seg: &str) -> bool {
     if seg.is_empty() || seg == "." || seg == ".." {
         return true;
     }
@@ -1783,7 +1789,7 @@ fn shorten_segment(dir_key: &str, seg: &str, used: &mut BTreeMap<String, u32>) -
     }
 }
 
-fn build_short_path(norm_long: &str, used: &mut BTreeMap<String, u32>) -> String {
+pub fn build_short_path(norm_long: &str, used: &mut BTreeMap<String, u32>) -> String {
     let (prefix, body) = if let Some(rest) = norm_long.strip_prefix(r"\\?\") {
         (r"\\?\", rest)
     } else {

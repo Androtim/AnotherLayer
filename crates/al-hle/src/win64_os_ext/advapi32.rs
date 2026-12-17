@@ -297,7 +297,8 @@ impl RegistryInner {
     }
 }
 
-fn split_subkey_path(subkey: Option<&str>) -> Vec<String> {
+#[must_use]
+pub fn split_subkey_path(subkey: Option<&str>) -> Vec<String> {
     let Some(raw) = subkey else {
         return Vec::new();
     };
@@ -308,7 +309,8 @@ fn split_subkey_path(subkey: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-fn encode_wide_bytes(raw_bytes: &[u8], wide_input: bool, reg_type: u32) -> Vec<u8> {
+#[must_use]
+pub fn encode_wide_bytes(raw_bytes: &[u8], wide_input: bool, reg_type: u32) -> Vec<u8> {
     if !matches!(reg_type, REG_SZ | REG_EXPAND_SZ | REG_MULTI_SZ) {
         return raw_bytes.to_vec();
     }
@@ -355,7 +357,8 @@ fn encode_wide_bytes(raw_bytes: &[u8], wide_input: bool, reg_type: u32) -> Vec<u
     out
 }
 
-fn decode_value_bytes(entry: &RegistryValue, wide_output: bool) -> Vec<u8> {
+#[must_use]
+pub fn decode_value_bytes(entry: &RegistryValue, wide_output: bool) -> Vec<u8> {
     if wide_output || !matches!(entry.reg_type, REG_SZ | REG_EXPAND_SZ | REG_MULTI_SZ) {
         return entry.data.clone();
     }

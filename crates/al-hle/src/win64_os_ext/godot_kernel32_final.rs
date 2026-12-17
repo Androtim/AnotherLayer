@@ -2376,7 +2376,8 @@ impl GodotKernel32FinalState {
 
 // ---- Pure-Rust Helpers ----
 
-fn strip_dos_device_prefix(raw: &str) -> &str {
+#[must_use]
+pub fn strip_dos_device_prefix(raw: &str) -> &str {
     if let Some(rest) = raw.strip_prefix(r"\\?\") {
         let bytes = rest.as_bytes();
         if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
@@ -2440,7 +2441,8 @@ fn validate_symlink_target(
     Ok(PathBuf::from(norm))
 }
 
-fn normalize_guest_win32_path(raw: &str) -> String {
+#[must_use]
+pub fn normalize_guest_win32_path(raw: &str) -> String {
     let slash = raw.replace('/', "\\");
     let mut out = String::with_capacity(slash.len());
     let mut prev_sep = false;
@@ -2586,7 +2588,8 @@ unsafe fn write_wide_nul_query(text: &str, buf: *mut u16, cch: i32) -> Result<i3
     Ok(needed_with_nul)
 }
 
-fn guest_path_to_nt_device_path(guest_path: &str) -> String {
+#[must_use]
+pub fn guest_path_to_nt_device_path(guest_path: &str) -> String {
     let trimmed = strip_dos_device_prefix(guest_path.trim());
     let win_slashes = trimmed.replace('/', "\\");
     let bytes = win_slashes.as_bytes();
@@ -3058,7 +3061,8 @@ fn lookup_locale_by_lcid(lcid: u32, allow_neutral: bool) -> Option<&'static Loca
     Some(spec)
 }
 
-fn is_valid_bcp47_tag(tag: &str) -> bool {
+#[must_use]
+pub fn is_valid_bcp47_tag(tag: &str) -> bool {
     !tag.is_empty()
         && tag.len() <= 85
         && tag.split('-').all(|seg| {

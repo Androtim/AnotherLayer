@@ -2107,15 +2107,17 @@ macro_rules! impl_url_components {
 impl_url_components!(URL_COMPONENTSA, u8);
 impl_url_components!(URL_COMPONENTSW, u16);
 
-struct ParsedUrlRanges {
-    n_scheme: i32,
-    n_port: u16,
-    scheme: Range<usize>,
-    host: Range<usize>,
-    user: Range<usize>,
-    password: Range<usize>,
-    path: Range<usize>,
-    extra_info: Range<usize>,
+/// Component ranges parsed from a WinINet URL string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedUrlRanges {
+    pub n_scheme: i32,
+    pub n_port: u16,
+    pub scheme: Range<usize>,
+    pub host: Range<usize>,
+    pub user: Range<usize>,
+    pub password: Range<usize>,
+    pub path: Range<usize>,
+    pub extra_info: Range<usize>,
 }
 
 fn is_valid_guest_ptr<T>(ptr: *const T) -> bool {
@@ -2304,6 +2306,16 @@ fn is_valid_host_units<T: CharUnit>(units: &[T]) -> bool {
         }
     }
     true
+}
+
+/// Pure-Rust WinINet ASCII/UTF-8 URL parser (`InternetCrackUrlA`).
+pub fn parse_url_a(bytes: &[u8], dw_flags: u32) -> Result<ParsedUrlRanges, u32> {
+    parse_url_units(bytes, dw_flags)
+}
+
+/// Pure-Rust WinINet UTF-16 URL parser (`InternetCrackUrlW`).
+pub fn parse_url_w(units: &[u16], dw_flags: u32) -> Result<ParsedUrlRanges, u32> {
+    parse_url_units(units, dw_flags)
 }
 
 fn parse_url_units<T: CharUnit>(units: &[T], dw_flags: u32) -> Result<ParsedUrlRanges, u32> {

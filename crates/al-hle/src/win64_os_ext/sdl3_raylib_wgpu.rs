@@ -911,7 +911,8 @@ win64_abi_fn!(hle_imm_get_ime_file_name_a(
 
 // ---- 4. ole32.dll (1 symbol) ----
 
-fn parse_braced_guid(s: &str) -> Option<Guid> {
+#[must_use]
+pub fn parse_braced_guid(s: &str) -> Option<Guid> {
     let inner = s.strip_prefix('{')?.strip_suffix('}')?;
     let parts: Vec<&str> = inner.split('-').collect();
     if parts.len() != 5

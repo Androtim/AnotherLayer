@@ -1559,15 +1559,17 @@ impl WinHttpState {
     }
 }
 
-struct ParsedUrlRanges {
-    n_scheme: i32,
-    n_port: u16,
-    scheme: Range<usize>,
-    host: Range<usize>,
-    user: Range<usize>,
-    password: Range<usize>,
-    path: Range<usize>,
-    extra_info: Range<usize>,
+/// Component ranges parsed from a WinHTTP UTF-16 URL string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedUrlRanges {
+    pub n_scheme: i32,
+    pub n_port: u16,
+    pub scheme: Range<usize>,
+    pub host: Range<usize>,
+    pub user: Range<usize>,
+    pub password: Range<usize>,
+    pub path: Range<usize>,
+    pub extra_info: Range<usize>,
 }
 
 fn is_valid_guest_ptr<T>(ptr: *const T) -> bool {
@@ -1713,7 +1715,7 @@ fn eq_ascii_ignore_case(units: &[u16], ascii: &[u8]) -> bool {
         .all(|(&u, &a)| u8::try_from(u).is_ok_and(|b| b.eq_ignore_ascii_case(&a)))
 }
 
-fn parse_port_units(units: &[u16], default_port: u16) -> Result<u16, u32> {
+pub fn parse_port_units(units: &[u16], default_port: u16) -> Result<u16, u32> {
     if units.is_empty() {
         return Ok(default_port);
     }
@@ -1733,7 +1735,8 @@ fn parse_port_units(units: &[u16], default_port: u16) -> Result<u16, u32> {
     Ok(acc as u16)
 }
 
-fn is_valid_host_units(units: &[u16]) -> bool {
+#[must_use]
+pub fn is_valid_host_units(units: &[u16]) -> bool {
     if units.is_empty() {
         return false;
     }
@@ -1751,7 +1754,7 @@ fn is_valid_host_units(units: &[u16]) -> bool {
     true
 }
 
-fn parse_utf16_url(units: &[u16], dw_flags: u32) -> Result<ParsedUrlRanges, u32> {
+pub fn parse_utf16_url(units: &[u16], dw_flags: u32) -> Result<ParsedUrlRanges, u32> {
     let Some(sep_idx) = find_scheme_separator(units) else {
         return Err(ERROR_WINHTTP_INVALID_URL);
     };

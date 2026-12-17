@@ -412,7 +412,8 @@ impl ShellSandboxState {
     }
 }
 
-fn normalize_sandbox_key(path: &str) -> String {
+#[must_use]
+pub fn normalize_sandbox_key(path: &str) -> String {
     let mut s = path.trim().replace('/', "\\").to_ascii_lowercase();
     while s.ends_with('\\') && !(s.len() == 3 && s.as_bytes()[1] == b':') && s.len() > 1 {
         s.pop();

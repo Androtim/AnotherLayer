@@ -965,7 +965,8 @@ unsafe fn parse_resource_id_w(ptr: *const u16) -> Result<ResourceId, u32> {
     parse_resource_str_or_hash_id(&text)
 }
 
-fn parse_resource_str_or_hash_id(text: &str) -> Result<ResourceId, u32> {
+/// Parses a Win32 resource identifier string (including `#<decimal>` integer IDs).
+pub fn parse_resource_str_or_hash_id(text: &str) -> Result<ResourceId, u32> {
     if text.is_empty() {
         return Err(ERROR_INVALID_PARAMETER);
     }

@@ -717,7 +717,8 @@ fn metadata_to_attr_data(meta: &fs::Metadata) -> VfsFileAttributeData {
     }
 }
 
-fn split_guest_dir_and_pattern(raw_pattern: &str) -> Result<(String, String), AlError> {
+/// Splits a Win32 search pattern into `(guest_dir, wildcard_pattern)`.
+pub fn split_guest_dir_and_pattern(raw_pattern: &str) -> Result<(String, String), AlError> {
     let norm = raw_pattern.trim().replace('\\', "/");
     if norm.is_empty() || norm.contains('\0') {
         return Err(AlError::invalid_input(
@@ -747,7 +748,9 @@ fn split_guest_dir_and_pattern(raw_pattern: &str) -> Result<(String, String), Al
     Ok((clean_dir, clean_pat))
 }
 
-fn matches_win32_wildcard(pattern: &str, name: &str) -> bool {
+/// Evaluates case-insensitive Win32 `*` / `?` wildcard matching against `name`.
+#[must_use]
+pub fn matches_win32_wildcard(pattern: &str, name: &str) -> bool {
     if pattern == "*" || pattern == "*.*" {
         return true;
     }
@@ -794,7 +797,8 @@ fn read_exact_or_eof(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> 
     Ok(total)
 }
 
-fn normalize_mount_prefix(raw: &str) -> Result<(String, bool), AlError> {
+/// Normalizes a VFS mount prefix (`T:\` or `/content`) and reports whether it is a drive mount.
+pub fn normalize_mount_prefix(raw: &str) -> Result<(String, bool), AlError> {
     let trimmed = raw.trim().replace('\\', "/");
     let stripped = trimmed.trim_end_matches('/');
     if stripped.is_empty() {

@@ -821,16 +821,18 @@ unsafe fn read_crypt_string_input<T: CharUnit>(
     Ok(ascii)
 }
 
+/// Decoded CryptoAPI string output from `CryptStringToBinaryA`/`W`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct DecodedCryptString {
-    bytes: Vec<u8>,
-    skip: u32,
-    matched_flags: u32,
+pub struct DecodedCryptString {
+    pub bytes: Vec<u8>,
+    pub skip: u32,
+    pub matched_flags: u32,
 }
 
-fn encode_base64_bytes(bytes: &[u8]) -> String {
+#[must_use]
+pub fn encode_base64_bytes(bytes: &[u8]) -> String {
     const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut out = String::with_capacity(bytes.len().div_ceil(3).saturating_mul(4));
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0];
         let b1 = *chunk.get(1).unwrap_or(&0);
@@ -854,7 +856,7 @@ fn encode_base64_bytes(bytes: &[u8]) -> String {
 
 /// Formats raw bytes into a Windows CryptoAPI string representation (`CryptBinaryToStringA`/`W`).
 #[must_use]
-pub(super) fn format_crypt_binary(bytes: &[u8], dw_flags: u32) -> Option<Vec<u8>> {
+pub fn format_crypt_binary(bytes: &[u8], dw_flags: u32) -> Option<Vec<u8>> {
     let eol = if (dw_flags & CRYPT_STRING_NOCRLF) != 0 {
         ""
     } else if (dw_flags & CRYPT_STRING_NOCR) != 0 {
@@ -882,6 +884,9 @@ pub(super) fn format_crypt_binary(bytes: &[u8], dw_flags: u32) -> Option<Vec<u8>
             }
             if eol.is_empty() {
                 out.push_str(&b64);
+                if mode != CRYPT_STRING_BASE64 {
+                    out.push_str("\r\n");
+                }
             } else {
                 for line in b64.as_bytes().chunks(64) {
                     out.push_str(std::str::from_utf8(line).unwrap_or_default());
@@ -906,7 +911,17 @@ pub(super) fn format_crypt_binary(bytes: &[u8], dw_flags: u32) -> Option<Vec<u8>
         | CRYPT_STRING_HEXASCII
         | CRYPT_STRING_HEXADDR
         | CRYPT_STRING_HEXASCIIADDR => {
+            let chunk_sep = if !eol.is_empty() {
+                eol
+            } else if mode == CRYPT_STRING_HEX {
+                " "
+            } else {
+                "\r\n"
+            };
             for (idx, chunk) in bytes.chunks(16).enumerate() {
+                if idx > 0 && eol.is_empty() {
+                    out.push_str(chunk_sep);
+                }
                 if matches!(mode, CRYPT_STRING_HEXADDR | CRYPT_STRING_HEXASCIIADDR) {
                     let _ = write!(out, "{:04x}  ", idx * 16);
                 }
@@ -955,7 +970,7 @@ fn base64_val(b: u8) -> Option<u8> {
     }
 }
 
-fn decode_base64_str(input: &str) -> Result<Vec<u8>, u32> {
+pub fn decode_base64_str(input: &str) -> Result<Vec<u8>, u32> {
     let filtered: Vec<u8> = input
         .bytes()
         .filter(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
@@ -999,7 +1014,10 @@ fn decode_base64_str(input: &str) -> Result<Vec<u8>, u32> {
     Ok(out)
 }
 
-fn decode_base64_header_str(input: &str, matched_flags: u32) -> Result<DecodedCryptString, u32> {
+pub fn decode_base64_header_str(
+    input: &str,
+    matched_flags: u32,
+) -> Result<DecodedCryptString, u32> {
     let begin_marker = "-----BEGIN ";
     let mut search_from = 0usize;
     let (begin_idx, header_end_idx, label_owned) = loop {
@@ -1080,7 +1098,7 @@ fn decode_hex_pair(hi: u8, lo: u8) -> Result<u8, u32> {
     Ok((h << 4) | l)
 }
 
-fn decode_hex_spaced_tokens(text: &str) -> Result<Vec<u8>, u32> {
+pub fn decode_hex_spaced_tokens(text: &str) -> Result<Vec<u8>, u32> {
     let mut out = Vec::new();
     for tok in text.split_ascii_whitespace() {
         let bytes = tok.as_bytes();
@@ -1095,7 +1113,7 @@ fn decode_hex_spaced_tokens(text: &str) -> Result<Vec<u8>, u32> {
     Ok(out)
 }
 
-fn decode_hex_raw_str(input: &str) -> Result<Vec<u8>, u32> {
+pub fn decode_hex_raw_str(input: &str) -> Result<Vec<u8>, u32> {
     let digits: Vec<u8> = input
         .bytes()
         .filter(|b| !matches!(b, b'\r' | b'\n'))
@@ -1110,7 +1128,7 @@ fn decode_hex_raw_str(input: &str) -> Result<Vec<u8>, u32> {
     Ok(out)
 }
 
-fn decode_hex_ascii_str(input: &str) -> Result<Vec<u8>, u32> {
+pub fn decode_hex_ascii_str(input: &str) -> Result<Vec<u8>, u32> {
     let mut out = Vec::new();
     let mut saw_line = false;
     for raw_line in input.split('\n') {
@@ -1134,7 +1152,7 @@ fn decode_hex_ascii_str(input: &str) -> Result<Vec<u8>, u32> {
     Ok(out)
 }
 
-fn decode_crypt_string(input: &str, dw_flags: u32) -> Result<DecodedCryptString, u32> {
+pub fn decode_crypt_string(input: &str, dw_flags: u32) -> Result<DecodedCryptString, u32> {
     let mode = dw_flags & 0x0FFF_FFFF;
     match mode {
         CRYPT_STRING_BASE64HEADER

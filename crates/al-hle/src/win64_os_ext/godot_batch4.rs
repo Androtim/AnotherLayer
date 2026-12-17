@@ -605,7 +605,8 @@ fn scale_pow2(val: f64, exp2: i32) -> f64 {
     out * (2.0f64).powi(rem)
 }
 
-fn parse_strtod_bytes(bytes: &[u8]) -> Option<(f64, usize, bool)> {
+#[must_use]
+pub fn parse_strtod_bytes(bytes: &[u8]) -> Option<(f64, usize, bool)> {
     let mut i = 0usize;
     while i < bytes.len() && is_c_space(bytes[i]) {
         i += 1;
@@ -898,7 +899,8 @@ enum ScanLength {
     LongLong,
 }
 
-fn match_scanset(fmt_bytes: &[u8], mut fidx: usize) -> Option<(bool, [bool; 256], usize)> {
+#[must_use]
+pub fn match_scanset(fmt_bytes: &[u8], mut fidx: usize) -> Option<(bool, [bool; 256], usize)> {
     let mut table = [false; 256];
     let mut negate = false;
     if fidx < fmt_bytes.len() && fmt_bytes[fidx] == b'^' {
@@ -953,7 +955,8 @@ unsafe fn write_scan_int(out_ptr: *mut c_void, val: i64, unsigned: bool, len: Sc
     }
 }
 
-fn scan_integer_token(slice: &[u8], radix_req: u32) -> Option<(i64, usize)> {
+#[must_use]
+pub fn scan_integer_token(slice: &[u8], radix_req: u32) -> Option<(i64, usize)> {
     if slice.is_empty() {
         return None;
     }
@@ -1693,7 +1696,8 @@ unsafe fn parse_guest_sockaddr(addr: *const u8, addrlen: i32) -> Result<SandboxS
     SandboxSockAddr::from_sockaddr_bytes(bytes)
 }
 
-fn parse_ipv4_strict(s: &str) -> Option<[u8; 4]> {
+#[must_use]
+pub fn parse_ipv4_strict(s: &str) -> Option<[u8; 4]> {
     let mut out = [0u8; 4];
     let mut count = 0usize;
     for part in s.split('.') {
@@ -1747,7 +1751,8 @@ fn parse_ipv6_hextet_group(group: &str, out: &mut Vec<u16>) -> bool {
     true
 }
 
-fn parse_ipv6_strict(s: &str) -> Option<[u8; 16]> {
+#[must_use]
+pub fn parse_ipv6_strict(s: &str) -> Option<[u8; 16]> {
     if s.is_empty() || s.contains(":::") {
         return None;
     }
@@ -1786,11 +1791,13 @@ fn parse_ipv6_strict(s: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
-fn format_ipv4(bytes: [u8; 4]) -> String {
+#[must_use]
+pub fn format_ipv4(bytes: [u8; 4]) -> String {
     format!("{}.{}.{}.{}", bytes[0], bytes[1], bytes[2], bytes[3])
 }
 
-fn format_ipv6_rfc5952(bytes: [u8; 16]) -> String {
+#[must_use]
+pub fn format_ipv6_rfc5952(bytes: [u8; 16]) -> String {
     use std::fmt::Write as _;
     let mut words = [0u16; 8];
     for i in 0..8 {

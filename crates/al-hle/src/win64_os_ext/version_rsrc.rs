@@ -502,7 +502,7 @@ unsafe fn read_guest_wstr_z(ptr: *const u16, max_units: usize) -> Option<String>
 }
 
 const fn align4(off: usize) -> usize {
-    (off + 3) & !3
+    off.saturating_add(3) & !3
 }
 
 fn read_u16_le(slice: &[u8], off: usize) -> Option<u16> {
@@ -510,7 +510,10 @@ fn read_u16_le(slice: &[u8], off: usize) -> Option<u16> {
     Some(u16::from_le_bytes(bytes))
 }
 
-fn read_utf16_nul_key(slice: &[u8], start: usize, end: usize) -> Option<(String, usize)> {
+/// Reads a NUL-terminated UTF-16LE string key from `slice[start..end]`, returning `(key, next_off)`.
+#[must_use]
+pub fn read_utf16_nul_key(slice: &[u8], start: usize, end: usize) -> Option<(String, usize)> {
+    let end = end.min(slice.len());
     let mut off = start;
     let mut units = Vec::new();
     while off.checked_add(2)? <= end {
@@ -524,14 +527,16 @@ fn read_utf16_nul_key(slice: &[u8], start: usize, end: usize) -> Option<(String,
     None
 }
 
-fn inspect_version_node_layout(
+/// Validates and decodes a `VS_VERSIONINFO` node header, returning `(val_off, val_bytes, children_start)`.
+#[must_use]
+pub fn inspect_version_node_layout(
     slice: &[u8],
     node_off: usize,
     parent_end: usize,
 ) -> Option<(usize, usize, usize)> {
     let node_len = usize::from(read_u16_le(slice, node_off)?);
-    let val_len = usize::from(read_u16_le(slice, node_off + 2)?);
-    let val_type = read_u16_le(slice, node_off + 4)?;
+    let val_len = usize::from(read_u16_le(slice, node_off.checked_add(2)?)?);
+    let val_type = read_u16_le(slice, node_off.checked_add(4)?)?;
     if node_len < 6 || val_type > 1 {
         return None;
     }
@@ -554,7 +559,9 @@ fn inspect_version_node_layout(
     Some((val_off, val_bytes, children_start))
 }
 
-fn parse_sub_block_segments(sub_block: &str) -> Option<Vec<&str>> {
+/// Parses a `VerQueryValueW` sub-block path (such as `\StringFileInfo\040904B0\FileVersion`).
+#[must_use]
+pub fn parse_sub_block_segments(sub_block: &str) -> Option<Vec<&str>> {
     let trimmed = sub_block.strip_prefix('\\')?;
     if trimmed.is_empty() {
         return None;
@@ -566,7 +573,8 @@ fn parse_sub_block_segments(sub_block: &str) -> Option<Vec<&str>> {
     Some(segments)
 }
 
-fn find_version_child_value(
+/// Walks a bounded `VS_VERSIONINFO` node tree to find the value offset and length for `segments`.
+pub fn find_version_child_value(
     slice: &[u8],
     start: usize,
     parent_end: usize,
@@ -574,10 +582,11 @@ fn find_version_child_value(
     depth: usize,
     budget: &mut usize,
 ) -> Option<(usize, u16)> {
+    let parent_end = parent_end.min(slice.len());
     let target = *segments.get(depth)?;
     let mut cursor = align4(start);
-    while cursor + 6 <= parent_end {
-        *budget += 1;
+    while cursor.checked_add(6).is_some_and(|end| end <= parent_end) {
+        *budget = budget.saturating_add(1);
         if *budget > MAX_VERSION_TREE_NODES {
             return None;
         }

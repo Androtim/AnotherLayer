@@ -640,7 +640,7 @@ ucrt_abi_fn!(pub hle_path_is_relative_a(psz_path: *const u8) -> i32 {
 
 // ---- 4. UCRT Multibyte / Widechar Conversions (mbrtowc, mbsrtowcs, wcrtomb) ----
 
-fn utf8_seq_len(b0: u8) -> Option<usize> {
+pub fn utf8_seq_len(b0: u8) -> Option<usize> {
     if b0 < 0x80 {
         Some(1)
     } else if (0xC2..=0xDF).contains(&b0) {
@@ -959,7 +959,7 @@ ucrt_abi_fn!(pub hle_crt_p_wenviron() -> *mut *const *const u16 {
 
 // ---- 6. UCRT Filesystem & Locking (_fullpath, _stat64, _lock_file, _unlock_file) ----
 
-fn normalize_win_or_posix_fullpath(cwd: &str, rel: &str) -> String {
+pub fn normalize_win_or_posix_fullpath(cwd: &str, rel: &str) -> String {
     let trimmed = rel.trim();
     if trimmed.is_empty() {
         return cwd.to_owned();
@@ -2071,7 +2071,140 @@ unsafe fn read_va_arg(ap: *const u64, idx: &mut usize) -> u64 {
     val
 }
 
-fn pad_formatted(raw: String, width: usize, left_align: bool, zero_pad: bool) -> String {
+const MAX_PRINTF_WIDTH: usize = 65_536;
+const MAX_PRINTF_PRECISION: usize = 65_536;
+
+/// Pure-Rust argument representation for safe `format_ucrt_printf_safe` testing and formatting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SafePrintfArg {
+    Scalar(u64),
+    Str(String),
+    WStr(Vec<u16>),
+    Null,
+}
+
+trait PrintfArgSource {
+    fn next_scalar(&mut self) -> u64;
+    fn read_narrow_str(&mut self, max_bytes: usize) -> String;
+    fn read_wide_str(&mut self, max_units: usize) -> String;
+    fn write_written_count(&mut self, count: i32);
+}
+
+struct GuestVaListSource {
+    ap: *const u64,
+    idx: usize,
+}
+
+impl PrintfArgSource for GuestVaListSource {
+    fn next_scalar(&mut self) -> u64 {
+        // SAFETY: `self.ap` was supplied by the Win64 `va_list` caller and `read_va_arg`
+        // validates pointer alignment/bounds with `is_valid_guest_ptr`.
+        unsafe { read_va_arg(self.ap, &mut self.idx) }
+    }
+
+    fn read_narrow_str(&mut self, max_bytes: usize) -> String {
+        let p = self.next_scalar() as usize as *const u8;
+        if is_valid_guest_ptr(p) {
+            let mut raw_bytes = Vec::new();
+            for idx in 0..max_bytes {
+                // SAFETY: Bounded read until NUL or `max_bytes`.
+                let b = unsafe { ptr::read_unaligned(p.add(idx)) };
+                if b == 0 {
+                    break;
+                }
+                raw_bytes.push(b);
+            }
+            String::from_utf8_lossy(&raw_bytes).into_owned()
+        } else {
+            "(null)".to_owned()
+        }
+    }
+
+    fn read_wide_str(&mut self, max_units: usize) -> String {
+        let p = self.next_scalar() as usize as *const u16;
+        if is_valid_guest_ptr(p) {
+            let mut units = Vec::new();
+            for idx in 0..max_units {
+                // SAFETY: Bounded read until NUL or `max_units`.
+                let u = unsafe { ptr::read_unaligned(p.add(idx)) };
+                if u == 0 {
+                    break;
+                }
+                units.push(u);
+            }
+            String::from_utf16_lossy(&units)
+        } else {
+            "(null)".to_owned()
+        }
+    }
+
+    fn write_written_count(&mut self, count: i32) {
+        let ptr_val = self.next_scalar() as usize as *mut i32;
+        if is_valid_guest_mut_ptr(ptr_val) {
+            // SAFETY: Validated writable guest `int*` pointer for `%n`.
+            unsafe { ptr::write_unaligned(ptr_val, count) };
+        }
+    }
+}
+
+struct SafeSliceSource<'a> {
+    args: &'a [SafePrintfArg],
+    idx: usize,
+    written_counts: Vec<i32>,
+}
+
+impl<'a> SafeSliceSource<'a> {
+    fn next_arg(&mut self) -> Option<&'a SafePrintfArg> {
+        let arg = self.args.get(self.idx);
+        self.idx += 1;
+        arg
+    }
+}
+
+impl PrintfArgSource for SafeSliceSource<'_> {
+    fn next_scalar(&mut self) -> u64 {
+        match self.next_arg() {
+            Some(SafePrintfArg::Scalar(v)) => *v,
+            _ => 0,
+        }
+    }
+
+    fn read_narrow_str(&mut self, max_bytes: usize) -> String {
+        match self.next_arg() {
+            Some(SafePrintfArg::Str(s)) => {
+                let bytes = s.as_bytes();
+                let take = bytes.len().min(max_bytes);
+                String::from_utf8_lossy(&bytes[..take]).into_owned()
+            }
+            Some(SafePrintfArg::WStr(units)) => {
+                let take = units.len().min(max_bytes);
+                String::from_utf16_lossy(&units[..take])
+            }
+            _ => "(null)".to_owned(),
+        }
+    }
+
+    fn read_wide_str(&mut self, max_units: usize) -> String {
+        match self.next_arg() {
+            Some(SafePrintfArg::WStr(units)) => {
+                let take = units.len().min(max_units);
+                String::from_utf16_lossy(&units[..take])
+            }
+            Some(SafePrintfArg::Str(s)) => s.chars().take(max_units).collect(),
+            _ => "(null)".to_owned(),
+        }
+    }
+
+    fn write_written_count(&mut self, count: i32) {
+        let _ = self.next_arg();
+        self.written_counts.push(count);
+    }
+}
+
+/// Pads a formatted UCRT printf token up to `width` (clamped to [`MAX_PRINTF_WIDTH`]).
+#[must_use]
+pub fn pad_formatted(raw: String, width: usize, left_align: bool, zero_pad: bool) -> String {
+    let width = width.min(MAX_PRINTF_WIDTH);
     if raw.len() >= width {
         return raw;
     }
@@ -2105,12 +2238,27 @@ fn pad_formatted(raw: String, width: usize, left_align: bool, zero_pad: bool) ->
     out
 }
 
+/// Pure-Rust UCRT printf formatter over bounded safe [`SafePrintfArg`] values.
+#[must_use]
+pub fn format_ucrt_printf_safe(fmt: &str, args: &[SafePrintfArg]) -> String {
+    let mut src = SafeSliceSource {
+        args,
+        idx: 0,
+        written_counts: Vec::new(),
+    };
+    format_ucrt_printf_impl(fmt, &mut src)
+}
+
 unsafe fn format_ucrt_printf(fmt: &str, ap: *const u64) -> String {
+    let mut src = GuestVaListSource { ap, idx: 0 };
+    format_ucrt_printf_impl(fmt, &mut src)
+}
+
+fn format_ucrt_printf_impl<S: PrintfArgSource>(fmt: &str, src: &mut S) -> String {
     use std::fmt::Write as _;
     let bytes = fmt.as_bytes();
-    let mut out = String::with_capacity(fmt.len() + 32);
+    let mut out = String::with_capacity(fmt.len().saturating_add(32));
     let mut i = 0usize;
-    let mut arg_idx = 0usize;
 
     while i < bytes.len() {
         if bytes[i] != b'%' {
@@ -2150,19 +2298,20 @@ unsafe fn format_ucrt_printf(fmt: &str, ap: *const u64) -> String {
 
         let mut width = 0usize;
         if i < bytes.len() && bytes[i] == b'*' {
-            let w = unsafe { read_va_arg(ap, &mut arg_idx) } as i32;
+            let w = src.next_scalar() as i32;
             if w < 0 {
                 left_align = true;
-                width = w.unsigned_abs() as usize;
+                width = (w.unsigned_abs() as usize).min(MAX_PRINTF_WIDTH);
             } else {
-                width = w as usize;
+                width = (w as usize).min(MAX_PRINTF_WIDTH);
             }
             i += 1;
         } else {
             while i < bytes.len() && bytes[i].is_ascii_digit() {
                 width = width
                     .saturating_mul(10)
-                    .saturating_add(usize::from(bytes[i] - b'0'));
+                    .saturating_add(usize::from(bytes[i] - b'0'))
+                    .min(MAX_PRINTF_WIDTH);
                 i += 1;
             }
         }
@@ -2171,15 +2320,20 @@ unsafe fn format_ucrt_printf(fmt: &str, ap: *const u64) -> String {
         if i < bytes.len() && bytes[i] == b'.' {
             i += 1;
             if i < bytes.len() && bytes[i] == b'*' {
-                let p = unsafe { read_va_arg(ap, &mut arg_idx) } as i32;
-                precision = if p >= 0 { Some(p as usize) } else { None };
+                let p = src.next_scalar() as i32;
+                precision = if p >= 0 {
+                    Some((p as usize).min(MAX_PRINTF_PRECISION))
+                } else {
+                    None
+                };
                 i += 1;
             } else {
                 let mut p = 0usize;
                 while i < bytes.len() && bytes[i].is_ascii_digit() {
                     p = p
                         .saturating_mul(10)
-                        .saturating_add(usize::from(bytes[i] - b'0'));
+                        .saturating_add(usize::from(bytes[i] - b'0'))
+                        .min(MAX_PRINTF_PRECISION);
                     i += 1;
                 }
                 precision = Some(p);
@@ -2218,14 +2372,34 @@ unsafe fn format_ucrt_printf(fmt: &str, ap: *const u64) -> String {
         i += 1;
 
         if spec == b'n' {
-            let ptr_val = unsafe { read_va_arg(ap, &mut arg_idx) } as usize as *mut i32;
-            if is_valid_guest_mut_ptr(ptr_val) {
-                unsafe { ptr::write_unaligned(ptr_val, out.len() as i32) };
-            }
+            src.write_written_count(out.len() as i32);
             continue;
         }
 
-        let arg = unsafe { read_va_arg(ap, &mut arg_idx) };
+        if matches!(spec, b's' | b'S') {
+            let is_wide = (spec == b'S') || (spec == b's' && is_long);
+            let max_chars = precision
+                .unwrap_or(MAX_PRINTF_PRECISION)
+                .min(MAX_PRINTF_PRECISION);
+            let mut s = if is_wide {
+                src.read_wide_str(max_chars)
+            } else {
+                src.read_narrow_str(max_chars)
+            };
+            if let Some(prec) = precision {
+                if !is_wide && s.len() > prec && s != "(null)" {
+                    let mut cut = prec;
+                    while cut > 0 && !s.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    s.truncate(cut);
+                }
+            }
+            out.push_str(&pad_formatted(s, width, left_align, false));
+            continue;
+        }
+
+        let arg = src.next_scalar();
         match spec {
             b'd' | b'i' => {
                 let v = if is_64 {
@@ -2246,7 +2420,7 @@ unsafe fn format_ucrt_printf(fmt: &str, ap: *const u64) -> String {
                     let digits_start = usize::from(s.starts_with(['-', '+', ' ']));
                     let dlen = s.len() - digits_start;
                     if dlen < prec {
-                        let mut padded = String::with_capacity(digits_start + prec);
+                        let mut padded = String::with_capacity(digits_start.saturating_add(prec));
                         padded.push_str(&s[..digits_start]);
                         for _ in 0..(prec - dlen) {
                             padded.push('0');
@@ -2296,7 +2470,7 @@ unsafe fn format_ucrt_printf(fmt: &str, ap: *const u64) -> String {
                     };
                     let dlen = s.len() - prefix_len;
                     if dlen < prec {
-                        let mut padded = String::with_capacity(prefix_len + prec);
+                        let mut padded = String::with_capacity(prefix_len.saturating_add(prec));
                         padded.push_str(&s[..prefix_len]);
                         for _ in 0..(prec - dlen) {
                             padded.push('0');
@@ -2323,50 +2497,6 @@ unsafe fn format_ucrt_printf(fmt: &str, ap: *const u64) -> String {
                 } else {
                     ch.to_string()
                 };
-                out.push_str(&pad_formatted(s, width, left_align, false));
-            }
-            b's' | b'S' => {
-                let is_wide = (spec == b'S') || (spec == b's' && is_long);
-                let mut s = if is_wide {
-                    let p = arg as usize as *const u16;
-                    if is_valid_guest_ptr(p) {
-                        let max_units = precision.unwrap_or(65536).min(65536);
-                        let mut units = Vec::new();
-                        for idx in 0..max_units {
-                            // SAFETY: Bounded read until NUL or `max_units`.
-                            let u = unsafe { ptr::read_unaligned(p.add(idx)) };
-                            if u == 0 {
-                                break;
-                            }
-                            units.push(u);
-                        }
-                        String::from_utf16_lossy(&units)
-                    } else {
-                        "(null)".to_owned()
-                    }
-                } else {
-                    let p = arg as usize as *const u8;
-                    if is_valid_guest_ptr(p) {
-                        let max_bytes = precision.unwrap_or(65536).min(65536);
-                        let mut raw_bytes = Vec::new();
-                        for idx in 0..max_bytes {
-                            // SAFETY: Bounded read until NUL or `max_bytes`.
-                            let b = unsafe { ptr::read_unaligned(p.add(idx)) };
-                            if b == 0 {
-                                break;
-                            }
-                            raw_bytes.push(b);
-                        }
-                        String::from_utf8_lossy(&raw_bytes).into_owned()
-                    } else {
-                        "(null)".to_owned()
-                    }
-                };
-                if let Some(prec) = precision {
-                    if !is_wide && s.len() > prec && s != "(null)" {
-                        s.truncate(prec);
-                    }
-                }
                 out.push_str(&pad_formatted(s, width, left_align, false));
             }
             b'f' | b'F' | b'e' | b'E' | b'g' | b'G' => {
@@ -2399,7 +2529,7 @@ unsafe fn format_ucrt_printf(fmt: &str, ap: *const u64) -> String {
                     } else if space_sign {
                         s.push(' ');
                     }
-                    let prec = precision.unwrap_or(6);
+                    let prec = precision.unwrap_or(6).min(1_024);
                     match spec {
                         b'f' | b'F' => {
                             let _ = write!(s, "{v:.prec$}");
@@ -2663,7 +2793,7 @@ ucrt_abi_fn!(pub hle_crt_fn_tzname() -> *mut *const u8 {
     st.standalone_tzname.as_ptr().cast_mut()
 });
 
-fn unix_secs_to_utc_tm(secs: i64) -> Option<CrtTm> {
+pub fn unix_secs_to_utc_tm(secs: i64) -> Option<CrtTm> {
     if !(0..=MAX_TIME64_SECS).contains(&secs) {
         return None;
     }
@@ -2717,7 +2847,7 @@ fn days_from_civil(year: i64, month_1_12: i64, day_1_31: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-fn normalize_tm_to_unix_secs(tm: &mut CrtTm) -> Option<i64> {
+pub fn normalize_tm_to_unix_secs(tm: &mut CrtTm) -> Option<i64> {
     let total_months = i64::from(tm.tm_year)
         .checked_mul(12)?
         .checked_add(i64::from(tm.tm_mon))?;

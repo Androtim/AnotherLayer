@@ -768,11 +768,12 @@ impl WinTrustState {
 
 // ---- Pure-Rust PE/COFF Checksum Helpers ----
 
+/// Computed PE/COFF checksum summary (`CheckSumMappedFile`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PeChecksumResult {
-    header_sum: u32,
-    check_sum: u32,
-    nt_offset: Option<usize>,
+pub struct PeChecksumResult {
+    pub header_sum: u32,
+    pub check_sum: u32,
+    pub nt_offset: Option<usize>,
 }
 
 #[inline]
@@ -792,7 +793,9 @@ fn read_le_u32(bytes: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
-fn find_pe_checksum_location(bytes: &[u8]) -> Option<(usize, usize)> {
+/// Locates `(nt_offset, checksum_offset)` inside a PE32/PE32+ image buffer, if valid.
+#[must_use]
+pub fn find_pe_checksum_location(bytes: &[u8]) -> Option<(usize, usize)> {
     if bytes.len() < DOS_HEADER_SIZE {
         return None;
     }
@@ -834,7 +837,9 @@ fn accumulate_words_u16(bytes: &[u8], acc: &mut u64) {
     }
 }
 
-fn compute_pe_checksum(bytes: &[u8]) -> PeChecksumResult {
+/// Computes the standard PE/COFF 16-bit one's-complement checksum (`CheckSumMappedFile`).
+#[must_use]
+pub fn compute_pe_checksum(bytes: &[u8]) -> PeChecksumResult {
     let pe_loc = find_pe_checksum_location(bytes);
     let header_sum = pe_loc
         .and_then(|(_, cs_off)| read_le_u32(bytes, cs_off))

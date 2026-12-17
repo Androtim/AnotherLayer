@@ -18,6 +18,10 @@ use std::collections::BTreeMap;
 pub const XG_ROW_PITCH_ALIGNMENT: u64 = 256;
 /// Standard placed texture alignment without 4 KiB small-resource packing (64 KiB).
 pub const XG_STANDARD_TILE_BYTES: u64 = STANDARD_TEXTURE_PLACEMENT_BYTES;
+/// Maximum supported mipmap chain depth for 32-bit texture dimensions.
+const MAX_XG_MIP_LEVELS: u32 = 32;
+/// Maximum linear/tiled staging buffer size for pure-CPU swizzle conversion (256 MiB).
+const MAX_XG_SWIZZLE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Opaque handle to an `XGTextureAddressComputer` instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -309,17 +313,30 @@ pub fn compute_texture_layout(desc: &XgTextureDesc) -> Result<XgTextureLayout, A
             "texture dimensions and mip_levels must be > 0",
         ));
     }
+    if desc.mip_levels > MAX_XG_MIP_LEVELS {
+        return Err(AlError::invalid_input(
+            "hle::xg_layout",
+            format!(
+                "mip_levels {} exceeds max {MAX_XG_MIP_LEVELS}",
+                desc.mip_levels
+            ),
+        ));
+    }
 
     let (bw, bh, bpb) = desc.format.block_metrics();
     let mut mips = Vec::with_capacity(desc.mip_levels as usize);
     let mut running_offset = 0u64;
 
     for mip in 0..desc.mip_levels {
-        let mw = (desc.width >> mip).max(1);
-        let mh = (desc.height >> mip).max(1);
+        let mw = desc.width.checked_shr(mip).unwrap_or(0).max(1);
+        let mh = desc.height.checked_shr(mip).unwrap_or(0).max(1);
         let md = match desc.dimension {
             XgTextureDimension::Tex2D => 1,
-            XgTextureDimension::Tex3D => (desc.depth_or_array_size >> mip).max(1),
+            XgTextureDimension::Tex3D => desc
+                .depth_or_array_size
+                .checked_shr(mip)
+                .unwrap_or(0)
+                .max(1),
         };
         let blocks_x = u64::from(mw.div_ceil(bw));
         let blocks_y = u64::from(mh.div_ceil(bh));
@@ -420,20 +437,39 @@ fn xg_swizzle_copy(
         AlError::invalid_input("hle::xg_layout", format!("invalid mip {mip_level}"))
     })?;
     let (bw, bh, bpb) = desc.format.block_metrics();
-    let bpw = mip.width.div_ceil(bw).max(1) as usize;
-    let bph = mip.height.div_ceil(bh).max(1) as usize;
+    let bpw = usize::try_from(mip.width.div_ceil(bw).max(1))
+        .map_err(|_| AlError::invalid_input("hle::xg_layout", "block width overflow"))?;
+    let bph = usize::try_from(mip.height.div_ceil(bh).max(1))
+        .map_err(|_| AlError::invalid_input("hle::xg_layout", "block height overflow"))?;
     let elem = bpb as usize;
-    let linear_len = bpw * bph * elem;
-    let tiled_len = (mip.size_bytes as usize).max(linear_len);
+    let linear_len = bpw
+        .checked_mul(bph)
+        .and_then(|n| n.checked_mul(elem))
+        .ok_or_else(|| AlError::invalid_input("hle::xg_layout", "linear mip size overflow"))?;
+    let mip_size_usize = usize::try_from(mip.size_bytes)
+        .map_err(|_| AlError::invalid_input("hle::xg_layout", "tiled mip size overflow"))?;
+    let tiled_len = mip_size_usize.max(linear_len);
     let tile_w = 8usize;
     let tile_h = 8usize;
     let tiles_x = bpw.div_ceil(tile_w).max(1);
+    let tiles_y = bph.div_ceil(tile_h).max(1);
     let tile_bytes = tile_w * tile_h * elem;
-    let mut out = if encode_to_tiled {
-        vec![0u8; tiled_len]
+    let req_bytes = if encode_to_tiled {
+        let tiled_capacity = tiles_x
+            .checked_mul(tiles_y)
+            .and_then(|t| t.checked_mul(tile_bytes))
+            .ok_or_else(|| AlError::invalid_input("hle::xg_layout", "tiled capacity overflow"))?;
+        tiled_len.max(tiled_capacity).min(tiled_len)
     } else {
-        vec![0u8; linear_len]
+        linear_len
     };
+    if req_bytes > MAX_XG_SWIZZLE_BYTES {
+        return Err(AlError::invalid_input(
+            "hle::xg_layout",
+            format!("swizzle buffer {req_bytes} B exceeds max {MAX_XG_SWIZZLE_BYTES} B"),
+        ));
+    }
+    let mut out = vec![0u8; req_bytes];
     for by in 0..bph {
         for bx in 0..bpw {
             let lin_off = (by * bpw + bx) * elem;
@@ -442,7 +478,12 @@ fn xg_swizzle_copy(
             let lx = (bx % tile_w) as u32;
             let ly = (by % tile_h) as u32;
             let swiz_idx = morton_2d(lx, ly) as usize;
-            let tiled_off = (ty * tiles_x + tx) * tile_bytes + swiz_idx * elem;
+            let Some(tiled_off) = (ty * tiles_x + tx)
+                .checked_mul(tile_bytes)
+                .and_then(|base| base.checked_add(swiz_idx * elem))
+            else {
+                continue;
+            };
             if encode_to_tiled {
                 if lin_off + elem <= src.len() && tiled_off + elem <= out.len() {
                     out[tiled_off..tiled_off + elem].copy_from_slice(&src[lin_off..lin_off + elem]);
