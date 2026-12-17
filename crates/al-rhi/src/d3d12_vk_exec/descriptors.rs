@@ -323,6 +323,10 @@ impl D3d12VkExecutor {
             mip_levels: 1,
             sample_count: 1,
             is_depth: false,
+            is_rtv: false,
+            has_storage_usage: (img_usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0,
+            is_sparse: false,
+            is_mutable: false,
             current_layout: VK_IMAGE_LAYOUT_UNDEFINED,
             views: BTreeMap::new(),
         };
@@ -672,7 +676,11 @@ impl D3d12VkExecutor {
         array_size: u32,
         view_dimension: u32,
     ) -> Result<u64, AlError> {
-        if self.images.contains_key(&resource_id) {
+        if self
+            .images
+            .get(&resource_id)
+            .is_some_and(|i| i.has_storage_usage)
+        {
             let is_array_view = matches!(view_dimension, 3 | 5);
             let is_3d_view = view_dimension == 8;
             self.get_or_create_layered_view_for_id(

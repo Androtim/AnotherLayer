@@ -4,14 +4,15 @@
 use super::ffi::{
     bc_block_bytes, d3d12_srv_view_type, decode_d3d12_shader_4_component_mapping,
     dxgi_format_byte_size, dxgi_to_vk_image_format, VkBindSparseInfo, VkExtent3D,
-    VkImageSubresource, VkOffset3D, VkSparseBufferMemoryBindInfo, VkSparseImageMemoryBind,
-    VkSparseImageMemoryBindInfo, VkSparseImageMemoryRequirements,
+    VkImageFormatListCreateInfo, VkImageSubresource, VkOffset3D, VkSparseBufferMemoryBindInfo,
+    VkSparseImageMemoryBind, VkSparseImageMemoryBindInfo, VkSparseImageMemoryRequirements,
     VkSparseImageOpaqueMemoryBindInfo, VkSparseMemoryBind, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
-    VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_IMAGE_ASPECT_STENCIL_BIT,
-    VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
-    VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, VK_IMAGE_VIEW_TYPE_1D,
-    VK_IMAGE_VIEW_TYPE_1D_ARRAY, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_VIEW_TYPE_2D_VAL,
-    VK_IMAGE_VIEW_TYPE_3D,
+    VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT,
+    VK_IMAGE_ASPECT_STENCIL_BIT, VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT,
+    VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, VK_IMAGE_CREATE_EXTENDED_USAGE_BIT,
+    VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, VK_IMAGE_VIEW_TYPE_1D, VK_IMAGE_VIEW_TYPE_1D_ARRAY,
+    VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_VIEW_TYPE_2D_VAL, VK_IMAGE_VIEW_TYPE_3D,
+    VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
 };
 use super::types::{
     compute_resource_tiling, D3d12ExecHeapSpec, D3d12ExecResourceKind, D3d12ExecResourceSpec,
@@ -22,21 +23,22 @@ use super::types::{
 use super::D3d12VkExecutor;
 use crate::vulkan::{
     VkBuffer, VkBufferCreateInfo, VkDeviceMemory, VkFlags, VkImage, VkImageCreateInfo,
-    VkImageSubresourceRange, VkImageView, VkImageViewCreateInfo, VkMemoryAllocateInfo,
-    VkMemoryRequirements, VkSemaphore, VK_BUFFER_CREATE_SPARSE_BINDING_BIT,
+    VkImageSubresourceLayers, VkImageSubresourceRange, VkImageView, VkImageViewCreateInfo,
+    VkMemoryAllocateInfo, VkMemoryRequirements, VkSemaphore, VK_BUFFER_CREATE_SPARSE_BINDING_BIT,
     VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT, VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
     VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
     VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_CREATE_SPARSE_BINDING_BIT,
-    VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_TILING_OPTIMAL,
+    VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_TILING_OPTIMAL,
     VK_IMAGE_TYPE_1D, VK_IMAGE_TYPE_2D, VK_IMAGE_TYPE_3D, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_USAGE_SAMPLED_BIT,
     VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_NULL_HANDLE, VK_SAMPLE_COUNT_1_BIT,
-    VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-    VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-    VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, VK_SUCCESS,
+    VK_SHARING_MODE_CONCURRENT, VK_SHARING_MODE_EXCLUSIVE, VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
+    VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+    VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, VK_SUCCESS,
 };
 use al_core::{AlError, ErrorKind};
 use std::collections::{BTreeMap, BTreeSet};
@@ -57,6 +59,8 @@ pub(super) struct RawTextureAlloc {
     pub image: VkImage,
     pub vk_format: u32,
     pub is_depth: bool,
+    pub has_storage_usage: bool,
+    pub is_mutable: bool,
     pub image_type: u32,
     pub depth: u32,
     pub array_layers: u32,
@@ -89,8 +93,192 @@ pub(super) struct GpuImageRes {
     pub mip_levels: u32,
     pub sample_count: u32,
     pub is_depth: bool,
+    pub is_rtv: bool,
+    pub has_storage_usage: bool,
+    pub is_sparse: bool,
+    pub is_mutable: bool,
     pub current_layout: u32,
     pub views: BTreeMap<ImageViewKey, VkImageView>,
+}
+
+/// Returns `true` when `dxgi_format` is a `*_TYPELESS` format that D3D12 allows casting across
+/// compatible view formats.
+#[must_use]
+pub(super) const fn is_dxgi_typeless(dxgi_format: u32) -> bool {
+    matches!(
+        dxgi_format,
+        1 | 5
+            | 9
+            | 15
+            | 19
+            | 21
+            | 22
+            | 23
+            | 27
+            | 33
+            | 39
+            | 44
+            | 46
+            | 47
+            | 48
+            | 53
+            | 60
+            | 70
+            | 73
+            | 76
+            | 79
+            | 82
+            | 90
+            | 92
+            | 94
+            | 97
+    )
+}
+
+/// Returns the paired `[linear_vk_format, srgb_vk_format]` for DXGI formats that have an sRGB
+/// view pair (allowing sRGB/linear view aliasing via `VkImageFormatListCreateInfo` without
+/// disabling GPU Delta Color Compression).
+#[must_use]
+pub(super) const fn paired_srgb_linear_vk_formats(dxgi_format: u32) -> Option<[u32; 2]> {
+    match dxgi_format {
+        28 | 29 => Some([37, 43]),           // R8G8B8A8_UNORM / SRGB
+        87 | 88 | 91 | 93 => Some([44, 50]), // B8G8R8A8_UNORM / SRGB
+        71 | 72 => Some([133, 134]),         // BC1_RGBA_UNORM / SRGB
+        74 | 75 => Some([135, 136]),         // BC2_UNORM / SRGB
+        77 | 78 => Some([137, 138]),         // BC3_UNORM / SRGB
+        98 | 99 => Some([145, 146]),         // BC7_UNORM / SRGB
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ImageCreateSpec {
+    pub usage: VkFlags,
+    pub create_flags: VkFlags,
+    pub sharing_mode: u32,
+    pub has_storage_usage: bool,
+    pub is_mutable: bool,
+    pub format_list: Option<[u32; 2]>,
+}
+
+/// Computes spec-accurate Vulkan image usage, create flags, sharing mode, and optional format list
+/// for a D3D12 texture specification.
+#[must_use]
+pub(super) fn compute_image_create_spec(
+    params: D3d12ExecTextureParams,
+    base_create_flags: VkFlags,
+    vk_format: u32,
+    supports_storage_tiling: bool,
+    queue_family_count: usize,
+    has_ownership_transfers: bool,
+) -> ImageCreateSpec {
+    let effective_depth = matches!(vk_format, 124..=130);
+    let is_sparse = (base_create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) != 0;
+    let image_type = match params.dimension {
+        2 => VK_IMAGE_TYPE_1D,
+        4 => VK_IMAGE_TYPE_3D,
+        _ => VK_IMAGE_TYPE_2D,
+    };
+    let eff_w = params.width.max(1);
+    let eff_h = if image_type == VK_IMAGE_TYPE_1D {
+        1
+    } else {
+        params.height.max(1)
+    };
+    let eff_layers = if image_type == VK_IMAGE_TYPE_3D {
+        1
+    } else {
+        params.depth_or_array_size.max(1)
+    };
+    let sc = params.sample_count.max(1);
+    let is_msaa = sc > 1;
+
+    let mut usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+        | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+        | VK_IMAGE_USAGE_SAMPLED_BIT;
+    let mut has_storage_usage = false;
+    if effective_depth {
+        usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    } else {
+        if params.is_rtv
+            || is_msaa
+            || (!is_sparse
+                && matches!(
+                    vk_format,
+                    9 | 16
+                        | 37
+                        | 43
+                        | 44
+                        | 50
+                        | 64
+                        | 70
+                        | 76
+                        | 77
+                        | 83
+                        | 97
+                        | 100
+                        | 103
+                        | 109
+                        | 122
+                ))
+        {
+            usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        }
+        if params.is_uav && !is_sparse && !is_msaa && supports_storage_tiling {
+            usage |= crate::vulkan::VK_IMAGE_USAGE_STORAGE_BIT;
+            has_storage_usage = true;
+        }
+    }
+
+    let is_typeless = is_dxgi_typeless(params.dxgi_format);
+    let paired_formats = if is_typeless {
+        None
+    } else {
+        paired_srgb_linear_vk_formats(params.dxgi_format)
+    };
+    let mut eff_create_flags = base_create_flags;
+    let mut is_mutable = false;
+    let mut format_list = None;
+    if !is_sparse && !effective_depth {
+        if is_typeless || paired_formats.is_some() {
+            eff_create_flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+            is_mutable = true;
+            if is_typeless || has_storage_usage {
+                eff_create_flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+            }
+            if !is_typeless {
+                format_list = paired_formats;
+            }
+        }
+        if image_type == VK_IMAGE_TYPE_3D {
+            eff_create_flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
+        }
+    }
+    if !is_sparse && image_type == VK_IMAGE_TYPE_2D && eff_layers >= 6 && eff_w == eff_h && sc == 1
+    {
+        eff_create_flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+    }
+
+    let sharing_mode = if queue_family_count <= 1 {
+        VK_SHARING_MODE_EXCLUSIVE
+    } else if has_ownership_transfers {
+        if params.allow_simultaneous_access {
+            VK_SHARING_MODE_CONCURRENT
+        } else {
+            VK_SHARING_MODE_EXCLUSIVE
+        }
+    } else {
+        VK_SHARING_MODE_CONCURRENT
+    };
+
+    ImageCreateSpec {
+        usage,
+        create_flags: eff_create_flags,
+        sharing_mode,
+        has_storage_usage,
+        is_mutable,
+        format_list,
+    }
 }
 
 pub(super) struct GpuHeapRes {
@@ -368,6 +556,8 @@ impl D3d12VkExecutor {
                 dxgi_format,
                 is_depth,
                 is_rtv,
+                is_uav: false,
+                allow_simultaneous_access: false,
             },
             create_flags,
         )?;
@@ -388,7 +578,7 @@ impl D3d12VkExecutor {
             sample_count,
             dxgi_format,
             is_depth,
-            is_rtv,
+            ..
         } = params;
         let mut vk_format = dxgi_to_vk_image_format(dxgi_format, is_depth);
         if vk_format == 129
@@ -398,7 +588,6 @@ impl D3d12VkExecutor {
             vk_format = 130; // Fall back from D24_UNORM_S8_UINT to D32_SFLOAT_S8_UINT when unsupported.
         }
         let effective_depth = matches!(vk_format, 124..=130);
-        let is_sparse = (create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) != 0;
         let image_type = match dimension {
             2 => VK_IMAGE_TYPE_1D,
             4 => VK_IMAGE_TYPE_3D,
@@ -421,7 +610,6 @@ impl D3d12VkExecutor {
             depth_or_array_size.max(1)
         };
         let sc = sample_count.max(1);
-        let is_msaa = sc > 1;
         let vk_samples = match sc {
             2 => 2,
             4 => 4,
@@ -429,89 +617,39 @@ impl D3d12VkExecutor {
             16 => 16,
             _ => VK_SAMPLE_COUNT_1_BIT,
         };
-        let mut usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT
-            | VK_IMAGE_USAGE_TRANSFER_DST_BIT
-            | VK_IMAGE_USAGE_SAMPLED_BIT;
-        if effective_depth {
-            usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        let supports_storage_tiling = !effective_depth
+            && params.is_uav
+            && (self.vk_dev.optimal_tiling_features(vk_format)
+                & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)
+                != 0;
+        let spec = compute_image_create_spec(
+            params,
+            create_flags,
+            vk_format,
+            supports_storage_tiling,
+            self.queue_family_indices.len(),
+            false,
+        );
+        let (sharing_mode, qf_count, qf_ptr) = self.image_sharing_mode_params();
+        let info = self.vk_dev.adapter_info();
+        let supports_format_list = info.api_version_major > 1
+            || (info.api_version_major == 1 && info.api_version_minor >= 2);
+        let format_list_buf = spec.format_list.unwrap_or([vk_format, vk_format]);
+        let format_list_ci = VkImageFormatListCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+            p_next: ptr::null(),
+            view_format_count: format_list_buf.len() as u32,
+            p_view_formats: format_list_buf.as_ptr(),
+        };
+        let p_next = if spec.format_list.is_some() && supports_format_list {
+            (&raw const format_list_ci).cast()
         } else {
-            if is_rtv
-                || is_msaa
-                || (!is_sparse
-                    && matches!(
-                        vk_format,
-                        9 | 16
-                            | 37
-                            | 43
-                            | 44
-                            | 50
-                            | 64
-                            | 70
-                            | 76
-                            | 77
-                            | 83
-                            | 97
-                            | 100
-                            | 103
-                            | 109
-                            | 122
-                    ))
-            {
-                usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-            }
-            if !is_sparse
-                && !is_msaa
-                && matches!(
-                    vk_format,
-                    9 | 13
-                        | 16
-                        | 37
-                        | 41
-                        | 64
-                        | 68
-                        | 70
-                        | 76
-                        | 77
-                        | 81
-                        | 83
-                        | 97
-                        | 98
-                        | 99
-                        | 100
-                        | 101
-                        | 102
-                        | 103
-                        | 104
-                        | 107
-                        | 108
-                        | 109
-                        | 122
-                )
-            {
-                usage |= crate::vulkan::VK_IMAGE_USAGE_STORAGE_BIT;
-            }
-        }
-        let mut eff_create_flags = create_flags;
-        if !is_sparse && !effective_depth {
-            eff_create_flags |=
-                VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
-            if image_type == VK_IMAGE_TYPE_3D {
-                eff_create_flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
-            }
-        }
-        if !is_sparse
-            && image_type == VK_IMAGE_TYPE_2D
-            && eff_layers >= 6
-            && eff_w == eff_h
-            && sc == 1
-        {
-            eff_create_flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
-        }
-        let (sharing_mode, qf_count, qf_ptr) = self.sharing_mode_params();
+            ptr::null()
+        };
         let ci = VkImageCreateInfo {
             s_type: VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-            p_next: ptr::null(),
-            flags: eff_create_flags,
+            p_next,
+            flags: spec.create_flags,
             image_type,
             format: vk_format,
             extent: [eff_w, eff_h, eff_depth_dim],
@@ -519,7 +657,7 @@ impl D3d12VkExecutor {
             array_layers: eff_layers,
             samples: vk_samples,
             tiling: VK_IMAGE_TILING_OPTIMAL,
-            usage,
+            usage: spec.usage,
             sharing_mode,
             queue_family_index_count: qf_count,
             p_queue_family_indices: qf_ptr,
@@ -548,6 +686,8 @@ impl D3d12VkExecutor {
             image: img,
             vk_format,
             is_depth: effective_depth,
+            has_storage_usage: spec.has_storage_usage,
+            is_mutable: spec.is_mutable,
             image_type,
             depth: eff_depth_dim,
             array_layers: eff_layers,
@@ -984,6 +1124,8 @@ impl D3d12VkExecutor {
                         dxgi_format: 28,
                         is_depth: false,
                         is_rtv: false,
+                        is_uav: false,
+                        allow_simultaneous_access: false,
                     });
                 self.create_reserved_texture_2d_inner(
                     res_id,
@@ -1172,6 +1314,10 @@ impl D3d12VkExecutor {
                 mip_levels: mips,
                 sample_count: 1,
                 is_depth: eff_depth,
+                is_rtv,
+                has_storage_usage: false,
+                is_sparse: true,
+                is_mutable: false,
                 current_layout: VK_IMAGE_LAYOUT_UNDEFINED,
                 views: BTreeMap::new(),
             },
@@ -1510,7 +1656,381 @@ impl D3d12VkExecutor {
                 }
             }
         }
+        self.uav_image_ids.remove(&res_id);
         let _ = self.release_exec_resource_inner(res_id, true);
+    }
+
+    pub(super) fn promote_image_to_storage_usage(&mut self, res_id: u64) -> Result<(), AlError> {
+        let Some((
+            image_type,
+            vk_format,
+            dxgi_format,
+            width,
+            height,
+            depth,
+            array_layers,
+            mip_levels,
+            sample_count,
+            is_depth,
+            is_rtv,
+            has_storage_usage,
+            is_sparse,
+            old_layout,
+        )) = self.images.get(&res_id).map(|i| {
+            (
+                i.image_type,
+                i.vk_format,
+                i.dxgi_format,
+                i.width,
+                i.height,
+                i.depth,
+                i.array_layers,
+                i.mip_levels,
+                i.sample_count,
+                i.is_depth,
+                i.is_rtv,
+                i.has_storage_usage,
+                i.is_sparse,
+                i.current_layout,
+            )
+        })
+        else {
+            return Ok(());
+        };
+        if has_storage_usage || is_sparse || is_depth || sample_count > 1 {
+            return Ok(());
+        }
+        if (self.vk_dev.optimal_tiling_features(vk_format) & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)
+            == 0
+        {
+            return Ok(());
+        }
+        let _ = self.wait_all_pending_submissions();
+        let (dimension, depth_or_array_size) = match image_type {
+            VK_IMAGE_TYPE_1D => (2, array_layers),
+            VK_IMAGE_TYPE_3D => (4, depth),
+            _ => (3, array_layers),
+        };
+        let params = D3d12ExecTextureParams {
+            dimension,
+            width,
+            height,
+            depth_or_array_size,
+            mip_levels,
+            sample_count,
+            dxgi_format,
+            is_depth,
+            is_rtv,
+            is_uav: true,
+            allow_simultaneous_access: false,
+        };
+        if old_layout == VK_IMAGE_LAYOUT_UNDEFINED {
+            self.release_exec_resource_inner(res_id, false);
+            return self.create_committed_image_resource(res_id, params, None);
+        }
+
+        let alloc = self.alloc_raw_texture_with_flags(params, 0)?;
+        let dfns = self.vk_dev.device_fns();
+        let dev = self.vk_dev.vk_device();
+        let mem_idx = match self.vk_dev.find_memory_type(
+            alloc.reqs.memory_type_bits,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        ) {
+            Some(idx) => idx,
+            None => {
+                unsafe { (dfns.destroy_image)(dev, alloc.image, ptr::null()) };
+                return Err(AlError::new(
+                    ErrorKind::Unsupported,
+                    "rhi::d3d12_vk_exec",
+                    "no compatible Vulkan memory type for promoted UAV image",
+                ));
+            }
+        };
+        let ai = VkMemoryAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            p_next: ptr::null(),
+            allocation_size: alloc.reqs.size.max(alloc.reqs.alignment.max(1)),
+            memory_type_index: mem_idx,
+        };
+        let mut new_mem: VkDeviceMemory = 0;
+        if unsafe { (dfns.allocate_memory)(dev, &ai, ptr::null(), &mut new_mem) } != VK_SUCCESS {
+            unsafe { (dfns.destroy_image)(dev, alloc.image, ptr::null()) };
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::d3d12_vk_exec",
+                "vkAllocateMemory failed during UAV promotion",
+            ));
+        }
+        if unsafe { (dfns.bind_image_memory)(dev, alloc.image, new_mem, 0) } != VK_SUCCESS {
+            unsafe {
+                (dfns.destroy_image)(dev, alloc.image, ptr::null());
+                (dfns.free_memory)(dev, new_mem, ptr::null());
+            }
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::d3d12_vk_exec",
+                "vkBindImageMemory failed during UAV promotion",
+            ));
+        }
+
+        let old_img = self.images.get(&res_id).unwrap().image;
+        let cmd = match self.vk_dev.alloc_and_begin_cmd() {
+            Ok(c) => c,
+            Err(e) => {
+                unsafe {
+                    (dfns.destroy_image)(dev, alloc.image, ptr::null());
+                    (dfns.free_memory)(dev, new_mem, ptr::null());
+                }
+                return Err(e);
+            }
+        };
+        let (src_stage, src_access) = super::barriers::layout_stage_access(old_layout);
+        let barriers = [
+            crate::vulkan::VkImageMemoryBarrier {
+                s_type: crate::vulkan::VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                p_next: ptr::null(),
+                src_access_mask: src_access,
+                dst_access_mask: crate::vulkan::VK_ACCESS_TRANSFER_READ_BIT,
+                old_layout,
+                new_layout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                src_queue_family_index: crate::vulkan::VK_QUEUE_FAMILY_IGNORED,
+                dst_queue_family_index: crate::vulkan::VK_QUEUE_FAMILY_IGNORED,
+                image: old_img,
+                subresource_range: VkImageSubresourceRange {
+                    aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                    base_mip_level: 0,
+                    level_count: mip_levels,
+                    base_array_layer: 0,
+                    layer_count: array_layers.max(1),
+                },
+            },
+            crate::vulkan::VkImageMemoryBarrier {
+                s_type: crate::vulkan::VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                p_next: ptr::null(),
+                src_access_mask: 0,
+                dst_access_mask: crate::vulkan::VK_ACCESS_TRANSFER_WRITE_BIT,
+                old_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+                new_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                src_queue_family_index: crate::vulkan::VK_QUEUE_FAMILY_IGNORED,
+                dst_queue_family_index: crate::vulkan::VK_QUEUE_FAMILY_IGNORED,
+                image: alloc.image,
+                subresource_range: VkImageSubresourceRange {
+                    aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                    base_mip_level: 0,
+                    level_count: mip_levels,
+                    base_array_layer: 0,
+                    layer_count: array_layers.max(1),
+                },
+            },
+        ];
+        unsafe {
+            (dfns.cmd_pipeline_barrier)(
+                cmd,
+                src_stage,
+                crate::vulkan::VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                2,
+                barriers.as_ptr(),
+            );
+        }
+        let mut copies = Vec::with_capacity(mip_levels as usize);
+        let is_3d = image_type == VK_IMAGE_TYPE_3D;
+        let lc = if is_3d { 1 } else { array_layers.max(1) };
+        for mip in 0..mip_levels {
+            let mw = (width >> mip).max(1);
+            let mh = (height >> mip).max(1);
+            let md = if is_3d { (depth >> mip).max(1) } else { 1 };
+            copies.push(super::ffi::VkImageCopy {
+                src_subresource: VkImageSubresourceLayers {
+                    aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                    mip_level: mip,
+                    base_array_layer: 0,
+                    layer_count: lc,
+                },
+                src_offset: [0, 0, 0],
+                dst_subresource: VkImageSubresourceLayers {
+                    aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                    mip_level: mip,
+                    base_array_layer: 0,
+                    layer_count: lc,
+                },
+                dst_offset: [0, 0, 0],
+                extent: [mw, mh, md],
+            });
+        }
+        unsafe {
+            (self.fns.cmd_copy_image)(
+                cmd,
+                old_img,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                alloc.image,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                copies.len() as u32,
+                copies.as_ptr(),
+            );
+        }
+        let copy_res = self.vk_dev.submit_and_wait(cmd);
+        self.vk_dev
+            .free_cmd_in_pool(self.vk_dev.command_pool(), cmd);
+        if let Err(e) = copy_res {
+            unsafe {
+                (dfns.destroy_image)(dev, alloc.image, ptr::null());
+                (dfns.free_memory)(dev, new_mem, ptr::null());
+            }
+            return Err(e);
+        }
+        self.release_exec_resource_inner(res_id, false);
+        self.res_allocated_bytes.insert(res_id, ai.allocation_size);
+        self.images.insert(
+            res_id,
+            GpuImageRes {
+                image: alloc.image,
+                memory: new_mem,
+                owns_memory: true,
+                image_type: alloc.image_type,
+                vk_format: alloc.vk_format,
+                dxgi_format,
+                width,
+                height,
+                depth: alloc.depth,
+                array_layers: alloc.array_layers,
+                mip_levels,
+                sample_count,
+                is_depth: alloc.is_depth,
+                is_rtv,
+                has_storage_usage: alloc.has_storage_usage,
+                is_sparse: false,
+                is_mutable: alloc.is_mutable,
+                current_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                views: BTreeMap::new(),
+            },
+        );
+        Ok(())
+    }
+
+    fn create_committed_image_resource(
+        &mut self,
+        res_id: u64,
+        params: D3d12ExecTextureParams,
+        placed_heap: Option<(u64, u64)>,
+    ) -> Result<(), AlError> {
+        let dfns = self.vk_dev.device_fns();
+        let dev = self.vk_dev.vk_device();
+        if let Some((heap_id, heap_offset)) = placed_heap {
+            if let Some(heap) = self.heaps.get(&heap_id) {
+                let alloc = self.alloc_raw_texture_with_flags(params, 0)?;
+                let compat = (alloc.reqs.memory_type_bits & (1u32 << heap.memory_type_index)) != 0
+                    && (heap_offset % alloc.reqs.alignment.max(1) == 0)
+                    && heap_offset.saturating_add(alloc.reqs.size) <= heap.size_bytes;
+                if compat
+                    && unsafe {
+                        (dfns.bind_image_memory)(dev, alloc.image, heap.memory, heap_offset)
+                    } == VK_SUCCESS
+                {
+                    self.placed_bound_count += 1;
+                    self.images.insert(
+                        res_id,
+                        GpuImageRes {
+                            image: alloc.image,
+                            memory: heap.memory,
+                            owns_memory: false,
+                            image_type: alloc.image_type,
+                            vk_format: alloc.vk_format,
+                            dxgi_format: params.dxgi_format,
+                            width: params.width,
+                            height: params.height,
+                            depth: alloc.depth,
+                            array_layers: alloc.array_layers,
+                            mip_levels: params.mip_levels,
+                            sample_count: params.sample_count,
+                            is_depth: alloc.is_depth,
+                            is_rtv: params.is_rtv,
+                            has_storage_usage: alloc.has_storage_usage,
+                            is_sparse: false,
+                            is_mutable: alloc.is_mutable,
+                            current_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+                            views: BTreeMap::new(),
+                        },
+                    );
+                    return Ok(());
+                }
+                unsafe {
+                    (dfns.destroy_image)(dev, alloc.image, ptr::null());
+                }
+                self.placed_fallback_count += 1;
+            }
+        }
+        let alloc = self.alloc_raw_texture_with_flags(params, 0)?;
+        let img = alloc.image;
+        let mem_idx = match self.vk_dev.find_memory_type(
+            alloc.reqs.memory_type_bits,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        ) {
+            Some(idx) => idx,
+            None => {
+                unsafe { (dfns.destroy_image)(dev, img, ptr::null()) };
+                return Err(AlError::new(
+                    ErrorKind::Unsupported,
+                    "rhi::d3d12_vk_exec",
+                    "no compatible Vulkan memory type for image",
+                ));
+            }
+        };
+        let destroy_image_fn = self.vk_dev.device_fns().destroy_image;
+        let bind_image_fn = self.vk_dev.device_fns().bind_image_memory;
+        let (memory, memory_offset, owns_memory) = match self.alloc_committed_memory_or_slab(
+            res_id,
+            alloc.reqs,
+            mem_idx,
+            false,
+            ptr::null(),
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                unsafe { destroy_image_fn(dev, img, ptr::null()) };
+                return Err(err);
+            }
+        };
+        if unsafe { bind_image_fn(dev, img, memory, memory_offset) } != VK_SUCCESS {
+            unsafe { destroy_image_fn(dev, img, ptr::null()) };
+            self.release_exec_resource_inner(res_id, false);
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::d3d12_vk_exec",
+                "vkBindImageMemory failed",
+            ));
+        }
+        self.images.insert(
+            res_id,
+            GpuImageRes {
+                image: img,
+                memory,
+                owns_memory,
+                image_type: alloc.image_type,
+                vk_format: alloc.vk_format,
+                dxgi_format: params.dxgi_format,
+                width: params.width,
+                height: params.height,
+                depth: alloc.depth,
+                array_layers: alloc.array_layers,
+                mip_levels: params.mip_levels,
+                sample_count: params.sample_count,
+                is_depth: alloc.is_depth,
+                is_rtv: params.is_rtv,
+                has_storage_usage: alloc.has_storage_usage,
+                is_sparse: false,
+                is_mutable: alloc.is_mutable,
+                current_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+                views: BTreeMap::new(),
+            },
+        );
+        Ok(())
     }
 
     pub(super) fn ensure_resource(&mut self, spec: &D3d12ExecResourceSpec) -> Result<(), AlError> {
@@ -1664,6 +2184,9 @@ impl D3d12VkExecutor {
                 params.depth_or_array_size = d_eff;
                 params.sample_count = sc;
                 params.mip_levels = mips;
+                if self.uav_image_ids.contains(&spec.id) {
+                    params.is_uav = true;
+                }
                 let dxgi_format = params.dxgi_format;
                 let expected_type = match dim {
                     2 => VK_IMAGE_TYPE_1D,
@@ -1689,116 +2212,14 @@ impl D3d12VkExecutor {
                         && existing.sample_count == sc
                         && existing.dxgi_format == dxgi_format
                     {
+                        if params.is_uav && !existing.has_storage_usage {
+                            return self.promote_image_to_storage_usage(spec.id);
+                        }
                         return Ok(());
                     }
                     self.destroy_resource(spec.id);
                 }
-                let dfns = self.vk_dev.device_fns();
-                let dev = self.vk_dev.vk_device();
-                if let Some((heap_id, heap_offset)) = spec.placed_heap {
-                    if let Some(heap) = self.heaps.get(&heap_id) {
-                        let alloc = self.alloc_raw_texture_with_flags(params, 0)?;
-                        let compat =
-                            (alloc.reqs.memory_type_bits & (1u32 << heap.memory_type_index)) != 0
-                                && (heap_offset % alloc.reqs.alignment.max(1) == 0)
-                                && heap_offset.saturating_add(alloc.reqs.size) <= heap.size_bytes;
-                        if compat
-                            && unsafe {
-                                (dfns.bind_image_memory)(dev, alloc.image, heap.memory, heap_offset)
-                            } == VK_SUCCESS
-                        {
-                            self.placed_bound_count += 1;
-                            self.images.insert(
-                                spec.id,
-                                GpuImageRes {
-                                    image: alloc.image,
-                                    memory: heap.memory,
-                                    owns_memory: false,
-                                    image_type: alloc.image_type,
-                                    vk_format: alloc.vk_format,
-                                    dxgi_format,
-                                    width: w,
-                                    height: h,
-                                    depth: alloc.depth,
-                                    array_layers: alloc.array_layers,
-                                    mip_levels: mips,
-                                    sample_count: sc,
-                                    is_depth: alloc.is_depth,
-                                    current_layout: VK_IMAGE_LAYOUT_UNDEFINED,
-                                    views: BTreeMap::new(),
-                                },
-                            );
-                            return Ok(());
-                        }
-                        unsafe {
-                            (dfns.destroy_image)(dev, alloc.image, ptr::null());
-                        }
-                        self.placed_fallback_count += 1;
-                    }
-                }
-                let alloc = self.alloc_raw_texture_with_flags(params, 0)?;
-                let img = alloc.image;
-                let vk_format = alloc.vk_format;
-                let eff_depth = alloc.is_depth;
-                let image_type = alloc.image_type;
-                let eff_depth_dim = alloc.depth;
-                let eff_layers = alloc.array_layers;
-                let reqs = alloc.reqs;
-                let mem_idx = match self.vk_dev.find_memory_type(
-                    reqs.memory_type_bits,
-                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                ) {
-                    Some(idx) => idx,
-                    None => {
-                        unsafe { (dfns.destroy_image)(dev, img, ptr::null()) };
-                        return Err(AlError::new(
-                            ErrorKind::Unsupported,
-                            "rhi::d3d12_vk_exec",
-                            "no compatible Vulkan memory type for image",
-                        ));
-                    }
-                };
-                let destroy_image_fn = self.vk_dev.device_fns().destroy_image;
-                let bind_image_fn = self.vk_dev.device_fns().bind_image_memory;
-                let (memory, memory_offset, owns_memory) = match self
-                    .alloc_committed_memory_or_slab(spec.id, reqs, mem_idx, false, ptr::null())
-                {
-                    Ok(v) => v,
-                    Err(err) => {
-                        unsafe { destroy_image_fn(dev, img, ptr::null()) };
-                        return Err(err);
-                    }
-                };
-                if unsafe { bind_image_fn(dev, img, memory, memory_offset) } != VK_SUCCESS {
-                    unsafe { destroy_image_fn(dev, img, ptr::null()) };
-                    self.release_exec_resource_inner(spec.id, false);
-                    return Err(AlError::new(
-                        ErrorKind::BackendFailure,
-                        "rhi::d3d12_vk_exec",
-                        "vkBindImageMemory failed",
-                    ));
-                }
-                self.images.insert(
-                    spec.id,
-                    GpuImageRes {
-                        image: img,
-                        memory,
-                        owns_memory,
-                        image_type,
-                        vk_format,
-                        dxgi_format,
-                        width: w,
-                        height: h,
-                        depth: eff_depth_dim,
-                        array_layers: eff_layers,
-                        mip_levels: mips,
-                        sample_count: sc,
-                        is_depth: eff_depth,
-                        current_layout: VK_IMAGE_LAYOUT_UNDEFINED,
-                        views: BTreeMap::new(),
-                    },
-                );
+                self.create_committed_image_resource(spec.id, params, spec.placed_heap)?;
             }
         }
         Ok(())
@@ -2048,8 +2469,21 @@ impl D3d12VkExecutor {
                     && (bc_block_bytes(eff_dxgi).is_some()
                         || dxgi_format_byte_size(eff_dxgi)
                             == dxgi_format_byte_size(img.dxgi_format)));
-            let fmt = if same_class && eff_dxgi != 0 {
-                dxgi_to_vk_image_format(eff_dxgi, false)
+            let fmt = if img.is_mutable && same_class && eff_dxgi != 0 {
+                let candidate = dxgi_to_vk_image_format(eff_dxgi, false);
+                if !is_dxgi_typeless(img.dxgi_format) {
+                    if let Some([a, b]) = paired_srgb_linear_vk_formats(img.dxgi_format) {
+                        if candidate == a || candidate == b {
+                            candidate
+                        } else {
+                            img.vk_format
+                        }
+                    } else {
+                        img.vk_format
+                    }
+                } else {
+                    candidate
+                }
             } else {
                 img.vk_format
             };
@@ -2371,5 +2805,100 @@ impl D3d12VkExecutor {
     ) -> Result<(), AlError> {
         self.ensure_resource(spec)?;
         self.upload_bytes_to_buffer(spec.id, bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vulkan::VK_FORMAT_R8G8B8A8_UNORM;
+
+    fn base_params(dxgi_format: u32) -> D3d12ExecTextureParams {
+        D3d12ExecTextureParams {
+            dimension: 3,
+            width: 1920,
+            height: 1080,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            sample_count: 1,
+            dxgi_format,
+            is_depth: false,
+            is_rtv: true,
+            is_uav: false,
+            allow_simultaneous_access: false,
+        }
+    }
+
+    #[test]
+    fn plain_rgba8_unorm_non_uav_gets_exclusive_and_no_storage_bit() {
+        let params = base_params(28); // DXGI_FORMAT_R8G8B8A8_UNORM
+        let spec = compute_image_create_spec(params, 0, VK_FORMAT_R8G8B8A8_UNORM, true, 1, false);
+        assert_eq!(spec.sharing_mode, VK_SHARING_MODE_EXCLUSIVE);
+        assert_eq!(spec.usage & crate::vulkan::VK_IMAGE_USAGE_STORAGE_BIT, 0);
+        assert!(!spec.has_storage_usage);
+        assert_eq!(spec.create_flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, 0);
+        // Paired UNORM/SRGB uses a strict 2-format list so DCC stays intact.
+        assert_eq!(spec.format_list, Some([37, 43]));
+    }
+
+    #[test]
+    fn concrete_hdr_rtv_omits_mutable_extended_and_storage_flags() {
+        let params = base_params(10); // DXGI_FORMAT_R16G16B16A16_FLOAT
+        let spec = compute_image_create_spec(
+            params,
+            0,
+            crate::vulkan::VK_FORMAT_R16G16B16A16_SFLOAT,
+            true,
+            1,
+            false,
+        );
+        assert_eq!(spec.sharing_mode, VK_SHARING_MODE_EXCLUSIVE);
+        assert_eq!(spec.usage & crate::vulkan::VK_IMAGE_USAGE_STORAGE_BIT, 0);
+        assert_eq!(spec.create_flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, 0);
+        assert_eq!(spec.create_flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, 0);
+        assert!(!spec.is_mutable);
+        assert_eq!(spec.format_list, None);
+    }
+
+    #[test]
+    fn allow_uav_and_typeless_images_preserve_storage_and_mutable_bits() {
+        let mut uav_params = base_params(10); // R16G16B16A16_FLOAT
+        uav_params.is_uav = true;
+        let uav_spec = compute_image_create_spec(
+            uav_params,
+            0,
+            crate::vulkan::VK_FORMAT_R16G16B16A16_SFLOAT,
+            true,
+            1,
+            false,
+        );
+        assert_ne!(
+            uav_spec.usage & crate::vulkan::VK_IMAGE_USAGE_STORAGE_BIT,
+            0
+        );
+        assert!(uav_spec.has_storage_usage);
+
+        let typeless_params = base_params(27); // R8G8B8A8_TYPELESS
+        let typeless_spec =
+            compute_image_create_spec(typeless_params, 0, VK_FORMAT_R8G8B8A8_UNORM, true, 1, false);
+        assert_ne!(
+            typeless_spec.create_flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+            0
+        );
+        assert_ne!(
+            typeless_spec.create_flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT,
+            0
+        );
+        assert!(typeless_spec.is_mutable);
+        assert_eq!(typeless_spec.format_list, None);
+
+        // With ownership transfers enabled, only ALLOW_SIMULTANEOUS_ACCESS uses CONCURRENT.
+        let non_sim =
+            compute_image_create_spec(base_params(28), 0, VK_FORMAT_R8G8B8A8_UNORM, true, 3, true);
+        assert_eq!(non_sim.sharing_mode, VK_SHARING_MODE_EXCLUSIVE);
+        let mut sim_params = base_params(28);
+        sim_params.allow_simultaneous_access = true;
+        let sim = compute_image_create_spec(sim_params, 0, VK_FORMAT_R8G8B8A8_UNORM, true, 3, true);
+        assert_eq!(sim.sharing_mode, VK_SHARING_MODE_CONCURRENT);
     }
 }

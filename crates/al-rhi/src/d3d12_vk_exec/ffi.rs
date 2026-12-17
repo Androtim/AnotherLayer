@@ -101,7 +101,17 @@ pub(super) const VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT: VkFlags = 0x0000_0008;
 pub(super) const VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT: VkFlags = 0x0000_0010;
 pub(super) const VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT: VkFlags = 0x0000_0020;
 pub(super) const VK_IMAGE_CREATE_EXTENDED_USAGE_BIT: VkFlags = 0x0000_0100;
+pub(super) const VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO: u32 = 1_000_147_000;
+pub(super) const VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT: VkFlags = 0x0000_0002;
 pub(super) const VK_IMAGE_ASPECT_STENCIL_BIT: VkFlags = 0x0000_0004;
+
+#[repr(C)]
+pub(super) struct VkImageFormatListCreateInfo {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub view_format_count: u32,
+    pub p_view_formats: *const u32,
+}
 
 pub(super) const VK_IMAGE_VIEW_TYPE_1D: u32 = 0;
 pub(super) const VK_IMAGE_VIEW_TYPE_2D_VAL: u32 = 1;

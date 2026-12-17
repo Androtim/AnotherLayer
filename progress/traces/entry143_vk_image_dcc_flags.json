@@ -1,0 +1,99 @@
+{
+  "entry": 143,
+  "branch": "entry143-vk-image-dcc-flags",
+  "base_commit": "ac65493",
+  "gpu": "NVIDIA GeForce RTX 4060 Ti (8188 MiB)",
+  "vulkan_api": "1.4.357",
+  "host_dx_passthrough": false,
+  "changes": [
+    "Gated VK_IMAGE_USAGE_STORAGE_BIT on actual UAV demand (D3d12ExecTextureParams.is_uav, pre-scanned from StorageImage bindings and UNORDERED_ACCESS legacy/enhanced barriers in execute_batch_on_queue, with safe vkCmdCopyImage promotion if a previously created image is later bound as UAV) plus live VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT check.",
+    "Restricted VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT to *_TYPELESS formats and paired sRGB/linear families (using Vulkan 1.2+ VkImageFormatListCreateInfo with a strict 2-format [linear, srgb] list so GPU Delta Color Compression remains active); gated VK_IMAGE_CREATE_EXTENDED_USAGE_BIT on typeless or mutable-UAV images, and prevented non-mutable images from creating cross-format SRVs.",
+    "Retained VK_SHARING_MODE_EXCLUSIVE for single-queue-family devices and documented why VK_SHARING_MODE_CONCURRENT is preserved when Direct (qf 0), Compute (qf 2), and Copy (qf 1) use distinct Vulkan queue families without cross-queue ownership-transfer barriers."
+  ],
+  "verification_unit_tests": [
+    "d3d12_vk_exec::memory::tests::plain_rgba8_unorm_non_uav_gets_exclusive_and_no_storage_bit",
+    "d3d12_vk_exec::memory::tests::concrete_hdr_rtv_omits_mutable_extended_and_storage_flags",
+    "d3d12_vk_exec::memory::tests::allow_uav_and_typeless_images_preserve_storage_and_mutable_bits",
+    "d3d12_vk_exec::tests::non_uav_texture_omits_storage_bit_and_promotes_cleanly_on_later_uav_batch"
+  ],
+  "layerbench_v041_4k_heavy": {
+    "native_d3d12": {
+      "avg_fps": 72.9067,
+      "gpu_ms": 13.0967,
+      "vram_used_mb": 5833.6641
+    },
+    "before_entry141": {
+      "avg_fps": 56.2101,
+      "gpu_ms": 15.8265,
+      "vram_used_mb": 5857.8594,
+      "vram_target_off_4k_fps": 62.2,
+      "vram_target_off_4k_gpu_ms": 14.75
+    },
+    "after_entry143": {
+      "avg_fps": 57.0249,
+      "one_pct_low_fps": 49.6246,
+      "gpu_ms": 15.6714,
+      "vram_used_mb": 5857.8594,
+      "matrix_fps": {
+        "720p": 123.8060,
+        "1080p": 70.4313,
+        "1440p": 51.2136,
+        "4k": 57.0249
+      },
+      "matrix_gpu_ms": {
+        "720p": 6.7570,
+        "1080p": 12.4305,
+        "1440p": 18.1384,
+        "4k": 15.6714
+      },
+      "vram_target_off_matrix_fps": {
+        "720p": 290.6702,
+        "1080p": 177.6901,
+        "1440p": 118.0763,
+        "4k": 60.6384
+      },
+      "vram_target_off_matrix_gpu_ms": {
+        "720p": 2.4451,
+        "1080p": 4.5605,
+        "1440p": 7.3950,
+        "4k": 15.0874
+      },
+      "checks_passed": 15,
+      "checks_total": 15,
+      "ssim_1280x720": 0.9996,
+      "native_vs_al_mae_255": 0.0027,
+      "native_vs_al_psnr_db": 68.65
+    }
+  },
+  "layerbench_v041_full_standard_1080p": {
+    "overall_pass": true,
+    "suites_passed": 9,
+    "suites_total": 9,
+    "checks_passed": 102,
+    "checks_total": 102,
+    "total_duration_ms": 11709.9828
+  },
+  "godot4_forward_plus": {
+    "binary": "Godot_v4.8-stable_win64.exe",
+    "exit_code": 0,
+    "hle_errors": 0,
+    "wx_violations": 0,
+    "live_com_leaked": 0,
+    "rows_lost": 0,
+    "presented_frames": 32,
+    "non_black_px": 921600,
+    "native_vs_al_mae_255": 0.9254,
+    "native_vs_al_psnr_db": 39.86
+  },
+  "wgpu_native_smoke": {
+    "exit_code": 0,
+    "hle_errors": 0,
+    "wx_violations": 0,
+    "live_com_leaked": 0,
+    "compute_pass": true,
+    "compute_fnv1a64": "0x26fe10f3fdbb9f7e",
+    "render_pass": true,
+    "render_fnv1a64": "0x8d32a3c03bce25ed",
+    "bit_exact_vs_native": true
+  }
+}

@@ -53,6 +53,8 @@ pub struct D3d12ExecTextureParams {
     pub dxgi_format: u32,
     pub is_depth: bool,
     pub is_rtv: bool,
+    pub is_uav: bool,
+    pub allow_simultaneous_access: bool,
 }
 
 impl D3d12ExecResourceKind {
@@ -78,6 +80,8 @@ impl D3d12ExecResourceKind {
                 dxgi_format,
                 is_depth,
                 is_rtv,
+                is_uav: false,
+                allow_simultaneous_access: false,
             }),
             Self::Texture2DMsaa {
                 width,
@@ -97,6 +101,8 @@ impl D3d12ExecResourceKind {
                 dxgi_format,
                 is_depth,
                 is_rtv,
+                is_uav: false,
+                allow_simultaneous_access: false,
             }),
             Self::Texture {
                 dimension,
@@ -118,6 +124,8 @@ impl D3d12ExecResourceKind {
                 dxgi_format,
                 is_depth,
                 is_rtv,
+                is_uav: false,
+                allow_simultaneous_access: false,
             }),
         }
     }

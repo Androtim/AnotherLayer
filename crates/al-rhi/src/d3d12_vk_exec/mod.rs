@@ -112,6 +112,7 @@ pub struct D3d12VkExecutor {
     res_allocated_bytes: BTreeMap<u64, u64>,
     next_slab_id: u64,
     evicted_resources: BTreeSet<u64>,
+    uav_image_ids: BTreeSet<u64>,
     sparse_images: BTreeMap<u64, SparseImageState>,
     samplers: BTreeMap<SamplerKey, VkSampler>,
     custom_border_sampler_count: u32,
@@ -261,6 +262,7 @@ impl D3d12VkExecutor {
             res_allocated_bytes: BTreeMap::new(),
             next_slab_id: 1,
             evicted_resources: BTreeSet::new(),
+            uav_image_ids: BTreeSet::new(),
             sparse_images: BTreeMap::new(),
             samplers: BTreeMap::new(),
             custom_border_sampler_count: 0,
@@ -522,8 +524,72 @@ impl D3d12VkExecutor {
     ) -> Result<D3d12ExecBatchResult, AlError> {
         let t0 = Instant::now();
         self.retire_completed_submissions();
+        let mut batch_uav_ids = Vec::<u64>::new();
+        for cmd in commands {
+            match cmd {
+                D3d12ExecCommand::Dispatch { bindings, .. }
+                | D3d12ExecCommand::DispatchIndirect { bindings, .. }
+                | D3d12ExecCommand::DrawInstanced { bindings, .. }
+                | D3d12ExecCommand::DrawIndexedInstanced { bindings, .. }
+                | D3d12ExecCommand::DrawIndirect { bindings, .. }
+                | D3d12ExecCommand::DrawIndexedIndirect { bindings, .. }
+                | D3d12ExecCommand::DispatchMesh { bindings, .. }
+                | D3d12ExecCommand::TraceRays { bindings, .. } => {
+                    descriptors::for_each_storage_image_id(bindings, |id| {
+                        let newly_seen = self.uav_image_ids.insert(id);
+                        if newly_seen || self.images.get(&id).is_some_and(|i| !i.has_storage_usage)
+                        {
+                            batch_uav_ids.push(id);
+                        }
+                    });
+                }
+                D3d12ExecCommand::ResourceBarrier {
+                    resource_id,
+                    before,
+                    after,
+                } => {
+                    if ((*before | *after) & 0x8) != 0 {
+                        let newly_seen = self.uav_image_ids.insert(*resource_id);
+                        if newly_seen
+                            || self
+                                .images
+                                .get(resource_id)
+                                .is_some_and(|i| !i.has_storage_usage)
+                        {
+                            batch_uav_ids.push(*resource_id);
+                        }
+                    }
+                }
+                D3d12ExecCommand::EnhancedBarriers(barriers) => {
+                    for b in barriers {
+                        if let D3d12ExecEnhancedBarrier::Texture(tb) = b {
+                            let is_uav_barrier = matches!(tb.layout_before, 3 | 20 | 26)
+                                || matches!(tb.layout_after, 3 | 20 | 26)
+                                || ((tb.access_before | tb.access_after) & 0x10) != 0;
+                            if is_uav_barrier {
+                                let newly_seen = self.uav_image_ids.insert(tb.resource_id);
+                                if newly_seen
+                                    || self
+                                        .images
+                                        .get(&tb.resource_id)
+                                        .is_some_and(|i| !i.has_storage_usage)
+                                {
+                                    batch_uav_ids.push(tb.resource_id);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         for res in resources {
             self.ensure_resource(res)?;
+        }
+        for id in batch_uav_ids {
+            if self.images.get(&id).is_some_and(|i| !i.has_storage_usage) {
+                self.promote_image_to_storage_usage(id)?;
+            }
         }
         if !upload_data.is_empty() {
             self.wait_queue_submissions(submit::queue_kind_slot(queue_kind))?;
@@ -4543,6 +4609,128 @@ float4 PSMain() : SV_TARGET { return tint; }
                 && (31..=33).contains(&px[2])
                 && px[3] == 255,
             "expected custom border RGBA ~(64, 191, 32, 255), got {px:?}"
+        );
+    }
+
+    #[test]
+    fn non_uav_texture_omits_storage_bit_and_promotes_cleanly_on_later_uav_batch() {
+        let _gpu_guard = crate::gpu_test_lock();
+        let Ok(vk_dev) = VulkanDevice::new_best_hardware_wsi(None) else {
+            return;
+        };
+        let mut exec = D3d12VkExecutor::new(vk_dev).expect("executor");
+
+        let resources = vec![
+            D3d12ExecResourceSpec {
+                id: 7501,
+                kind: D3d12ExecResourceKind::Texture2D {
+                    width: 4,
+                    height: 4,
+                    mip_levels: 1,
+                    dxgi_format: 28, // R8G8B8A8_UNORM
+                    is_depth: false,
+                    is_rtv: true,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 7502,
+                kind: D3d12ExecResourceKind::Texture2D {
+                    width: 4,
+                    height: 4,
+                    mip_levels: 1,
+                    dxgi_format: 10, // R16G16B16A16_FLOAT
+                    is_depth: false,
+                    is_rtv: true,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 7503,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256 * 4,
+                    is_upload: false,
+                    is_readback: true,
+                },
+                placed_heap: None,
+            },
+        ];
+
+        // Batch 1: non-UAV textures must not receive VK_IMAGE_USAGE_STORAGE_BIT.
+        exec.execute_batch(
+            &resources,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[D3d12ExecCommand::ClearRtv {
+                resource_id: 7501,
+                mip_slice: 0,
+                first_array_slice: 0,
+                array_size: 1,
+                color: [0.25, 0.5, 0.75, 1.0],
+                rects: Vec::new(),
+            }],
+            None,
+        )
+        .expect("batch 1 non-uav clear");
+
+        let img_rgba8 = exec.images.get(&7501).expect("rgba8 image");
+        assert!(!img_rgba8.has_storage_usage);
+        assert!(img_rgba8.is_mutable);
+        let img_hdr = exec.images.get(&7502).expect("rgba16f image");
+        assert!(!img_hdr.has_storage_usage);
+        assert!(!img_hdr.is_mutable);
+
+        // Batch 2: transitioning 7501 to UNORDERED_ACCESS promotes it to STORAGE_BIT while
+        // preserving existing texel contents via vkCmdCopyImage.
+        let res2 = exec
+            .execute_batch(
+                &resources,
+                &[],
+                &[(7503, 256 * 4)],
+                &[],
+                &[],
+                &[
+                    D3d12ExecCommand::ResourceBarrier {
+                        resource_id: 7501,
+                        before: 0,
+                        after: 0x8, // D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                    },
+                    D3d12ExecCommand::CopyTextureToBuffer {
+                        dst_buf_id: 7503,
+                        dst_offset: 0,
+                        row_pitch: 256,
+                        width: 4,
+                        height: 4,
+                        src_tex_id: 7501,
+                        src_mip: 0,
+                        src_array_slice: 0,
+                    },
+                ],
+                None,
+            )
+            .expect("batch 2 uav promotion");
+
+        assert!(
+            exec.images
+                .get(&7501)
+                .expect("rgba8 promoted")
+                .has_storage_usage
+        );
+        let out = &res2
+            .readback_buffers
+            .iter()
+            .find(|(id, _)| *id == 7503)
+            .unwrap()
+            .1;
+        let px = &out[0..4];
+        assert!(
+            (63..=65).contains(&px[0])
+                && (127..=129).contains(&px[1])
+                && (190..=192).contains(&px[2])
+                && px[3] == 255,
+            "expected preserved RGBA ~(64, 128, 191, 255) after UAV promotion, got {px:?}"
         );
     }
 }

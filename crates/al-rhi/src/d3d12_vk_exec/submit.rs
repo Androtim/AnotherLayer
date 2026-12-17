@@ -157,6 +157,17 @@ impl D3d12VkExecutor {
         }
     }
 
+    /// Returns `(sharingMode, queueFamilyIndexCount, pQueueFamilyIndices)` for an image.
+    ///
+    /// When the executor only uses a single queue family, `VK_SHARING_MODE_EXCLUSIVE` is always
+    /// valid and avoids concurrent-sharing DCC overhead. When Direct, Compute, and Copy queues map
+    /// to distinct Vulkan queue families without cross-queue ownership-transfer barriers
+    /// (`barriers.rs` currently passes `VK_QUEUE_FAMILY_IGNORED`), `VK_SHARING_MODE_CONCURRENT` is
+    /// retained across `queue_family_indices` so cross-queue submissions remain spec-valid.
+    pub(super) fn image_sharing_mode_params(&self) -> (u32, u32, *const u32) {
+        self.sharing_mode_params()
+    }
+
     pub(super) fn retire_completed_submissions(&mut self) {
         if self.pending_submits.is_empty() {
             return;
