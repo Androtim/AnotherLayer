@@ -32,6 +32,8 @@ pub(super) const VK_STRUCTURE_TYPE_MEMORY_BARRIER: u32 = 46;
 pub(super) const VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT: u32 = 1_000_081_002;
 pub(super) const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO: u32 =
     1_000_161_000;
+pub(super) const VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT: u32 = 1_000_287_000;
+pub(super) const VK_BORDER_COLOR_FLOAT_CUSTOM_EXT: u32 = 1_000_287_003;
 
 pub(super) const VK_INCOMPLETE: i32 = 5;
 
@@ -249,6 +251,14 @@ pub(super) struct VkSamplerCreateInfo {
     pub max_lod: f32,
     pub border_color: u32,
     pub unnormalized_coordinates: u32,
+}
+
+#[repr(C)]
+pub(super) struct VkSamplerCustomBorderColorCreateInfoEXT {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub custom_border_color: [f32; 4],
+    pub format: u32,
 }
 
 #[repr(C)]

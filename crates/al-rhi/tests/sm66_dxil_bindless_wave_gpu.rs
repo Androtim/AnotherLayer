@@ -908,6 +908,7 @@ fn sm66_dxil_bindless_heap_textures_and_buffers_execute_live_on_vulkan_gpu() {
                         max_anisotropy: 1,
                         comparison_func: 1,
                         border_color: 0,
+                        custom_border_rgba: None,
                         min_lod: 0.0,
                         max_lod: 0.0,
                     },

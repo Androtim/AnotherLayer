@@ -6,10 +6,11 @@ use super::ffi::{
     VkBufferView, VkBufferViewCreateInfo, VkDescriptorBufferInfo, VkDescriptorImageInfo,
     VkDescriptorPool, VkDescriptorSet, VkDescriptorSetAllocateInfo, VkDescriptorSetLayout,
     VkDescriptorSetLayoutBinding, VkDescriptorSetLayoutBindingFlagsCreateInfo,
-    VkDescriptorSetLayoutCreateInfo, VkSampler, VkSamplerCreateInfo, VkWriteDescriptorSet,
-    BINDLESS_DESCRIPTOR_ARRAY_CAPACITY, VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT,
-    VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,
-    VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+    VkDescriptorSetLayoutCreateInfo, VkSampler, VkSamplerCreateInfo,
+    VkSamplerCustomBorderColorCreateInfoEXT, VkWriteDescriptorSet,
+    BINDLESS_DESCRIPTOR_ARRAY_CAPACITY, VK_BORDER_COLOR_FLOAT_CUSTOM_EXT,
+    VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT, VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT,
+    VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
     VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
     VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
     VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -19,6 +20,7 @@ use super::ffi::{
     VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
     VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
     VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+    VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT,
     VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
     VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
 };
@@ -36,6 +38,7 @@ use crate::vulkan::{
 };
 use al_core::{AlError, ErrorKind};
 use std::collections::BTreeMap;
+use std::ffi::c_void;
 use std::ptr;
 
 // Spec: VUID-VkDescriptorSetLayoutBindingFlagsCreateInfo-descriptorBindingStorageBufferUpdateAfterBind-03009
@@ -80,8 +83,38 @@ pub(super) struct SamplerKey {
     pub max_anisotropy: u32,
     pub comparison_func: u32,
     pub border_color: u32,
+    pub custom_border_bits: Option<[u32; 4]>,
     pub min_lod_bits: u32,
     pub max_lod_bits: u32,
+}
+
+#[inline]
+fn normalize_border_rgba(rgba: [f32; 4]) -> [f32; 4] {
+    rgba.map(|v| if v.is_nan() || v == 0.0 { 0.0 } else { v })
+}
+
+#[inline]
+fn resolve_sampler_border(
+    uses_border: bool,
+    border_color: u32,
+    custom_border_rgba: Option<[f32; 4]>,
+) -> (u32, Option<[u32; 4]>) {
+    let fallback = if border_color <= 5 { border_color } else { 0 };
+    let Some(raw) = custom_border_rgba else {
+        return (fallback, None);
+    };
+    let c = normalize_border_rgba(raw);
+    if c == [0.0, 0.0, 0.0, 0.0] {
+        (0, None)
+    } else if c == [0.0, 0.0, 0.0, 1.0] {
+        (2, None)
+    } else if c == [1.0, 1.0, 1.0, 1.0] {
+        (4, None)
+    } else if uses_border {
+        (fallback, Some(c.map(f32::to_bits)))
+    } else {
+        (fallback, None)
+    }
 }
 
 pub(super) struct CompiledPsoSetLayout {
@@ -261,6 +294,7 @@ impl D3d12VkExecutor {
             max_anisotropy: 1,
             comparison_func: 1,
             border_color: 0,
+            custom_border_rgba: None,
             min_lod: 0.0,
             max_lod: 1000.0,
         })?;
@@ -309,14 +343,18 @@ impl D3d12VkExecutor {
             max_anisotropy,
             comparison_func,
             border_color,
+            custom_border_rgba,
             min_lod,
             max_lod,
         } = *samp
         else {
             return Ok(self.default_sampler);
         };
-        let eff_border_color = if border_color <= 5 { border_color } else { 0 };
-        let key = SamplerKey {
+        let uses_border = address_u == 4 || address_v == 4 || address_w == 4;
+        let (eff_border_color, norm_custom_bits) =
+            resolve_sampler_border(uses_border, border_color, custom_border_rgba);
+        let can_custom = self.vk_dev.adapter_info().custom_border_color;
+        let mut key = SamplerKey {
             filter,
             address_u,
             address_v,
@@ -325,20 +363,45 @@ impl D3d12VkExecutor {
             max_anisotropy,
             comparison_func,
             border_color: eff_border_color,
+            custom_border_bits: if can_custom { norm_custom_bits } else { None },
             min_lod_bits: min_lod.to_bits(),
             max_lod_bits: max_lod.to_bits(),
         };
         if let Some(&s) = self.samplers.get(&key) {
             return Ok(s);
         }
+        if key.custom_border_bits.is_some()
+            && self.custom_border_sampler_count
+                >= self.vk_dev.adapter_info().max_custom_border_color_samplers
+        {
+            key.custom_border_bits = None;
+            if let Some(&s) = self.samplers.get(&key) {
+                return Ok(s);
+            }
+        }
         let mipmap_mode = u32::from((filter & 0x1) != 0);
         let mag_filter = u32::from(((filter >> 2) & 0x3) != 0);
         let min_filter = u32::from(((filter >> 4) & 0x3) != 0);
         let compare_enable = u32::from((filter & 0x80) != 0 && comparison_func != 0);
         let aniso_enable = u32::from((filter & 0x40) != 0 && max_anisotropy > 1);
+        let custom_info = key.custom_border_bits.map(|bits| {
+            VkSamplerCustomBorderColorCreateInfoEXT {
+                s_type: VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT,
+                p_next: ptr::null(),
+                custom_border_color: bits.map(f32::from_bits),
+                format: 0, // VK_FORMAT_UNDEFINED (enabled via customBorderColorWithoutFormat)
+            }
+        });
+        let (p_next, vk_border_color) = match custom_info.as_ref() {
+            Some(info) => (
+                std::ptr::from_ref(info).cast::<c_void>(),
+                VK_BORDER_COLOR_FLOAT_CUSTOM_EXT,
+            ),
+            None => (ptr::null(), eff_border_color),
+        };
         let ci = VkSamplerCreateInfo {
             s_type: VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-            p_next: ptr::null(),
+            p_next,
             flags: 0,
             mag_filter,
             min_filter,
@@ -353,7 +416,7 @@ impl D3d12VkExecutor {
             compare_op: d3d12_cmp_to_vk(comparison_func),
             min_lod: min_lod.clamp(0.0, 1000.0),
             max_lod: max_lod.clamp(min_lod.clamp(0.0, 1000.0), 1000.0),
-            border_color: eff_border_color,
+            border_color: vk_border_color,
             unnormalized_coordinates: 0,
         };
         let mut handle: VkSampler = VK_NULL_HANDLE;
@@ -366,6 +429,9 @@ impl D3d12VkExecutor {
                 "rhi::d3d12_vk_exec",
                 "vkCreateSampler failed",
             ));
+        }
+        if custom_info.is_some() {
+            self.custom_border_sampler_count = self.custom_border_sampler_count.saturating_add(1);
         }
         self.samplers.insert(key, handle);
         Ok(handle)

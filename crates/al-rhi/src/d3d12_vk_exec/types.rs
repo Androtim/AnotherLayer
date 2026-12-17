@@ -801,6 +801,7 @@ pub enum D3d12ExecResolvedBinding {
         max_anisotropy: u32,
         comparison_func: u32,
         border_color: u32,
+        custom_border_rgba: Option<[f32; 4]>,
         min_lod: f32,
         max_lod: f32,
     },

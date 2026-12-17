@@ -155,6 +155,9 @@ pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT: u32
 pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR: u32 =
     1_000_226_003;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_PROPERTIES_KHR: u32 = 1_000_226_002;
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceCustomBorderColorFeaturesEXT.html
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT: u32 = 1_000_287_001;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT: u32 = 1_000_287_002;
 
 // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceType.html
 const VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: u32 = 1;
@@ -597,6 +600,21 @@ pub(crate) struct VkPhysicalDeviceFragmentShadingRateFeaturesKHR {
     pub(crate) pipeline_fragment_shading_rate: VkBool32,
     pub(crate) primitive_fragment_shading_rate: VkBool32,
     pub(crate) attachment_fragment_shading_rate: VkBool32,
+}
+
+#[repr(C)]
+pub(crate) struct VkPhysicalDeviceCustomBorderColorFeaturesEXT {
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *mut c_void,
+    pub(crate) custom_border_colors: VkBool32,
+    pub(crate) custom_border_color_without_format: VkBool32,
+}
+
+#[repr(C)]
+pub(crate) struct VkPhysicalDeviceCustomBorderColorPropertiesEXT {
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *mut c_void,
+    pub(crate) max_custom_border_color_samplers: u32,
 }
 
 #[repr(C)]
@@ -1579,6 +1597,8 @@ pub struct VulkanAdapterInfo {
     pub fragment_shading_rate_attachment: bool,
     pub fragment_shading_rate_additional_rates: bool,
     pub fragment_shading_rate_max_size: [u32; 2],
+    pub custom_border_color: bool,
+    pub max_custom_border_color_samplers: u32,
     pub capabilities: VulkanCapabilities,
 }
 
@@ -1833,8 +1853,11 @@ pub(crate) fn inspect_physical_device(
 
     // Subgroup size properties are only filled in when the driver supports them; zero means
     // "not reported" (e.g. no VK_EXT_subgroup_size_control).
+    let mut border_props: VkPhysicalDeviceCustomBorderColorPropertiesEXT = unsafe { zeroed() };
+    border_props.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT;
     let mut fsr_props: VkPhysicalDeviceFragmentShadingRatePropertiesKHR = unsafe { zeroed() };
     fsr_props.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_PROPERTIES_KHR;
+    fsr_props.p_next = (&raw mut border_props).cast();
     let mut rt_pipe_props: VkPhysicalDeviceRayTracingPipelinePropertiesKHR = unsafe { zeroed() };
     rt_pipe_props.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR;
     rt_pipe_props.p_next = (&raw mut fsr_props).cast();
@@ -1851,8 +1874,12 @@ pub(crate) fn inspect_physical_device(
     props2.p_next = (&raw mut id_props).cast();
     unsafe { (fns.get_physical_device_properties2)(phys, &mut props2) };
 
+    let mut border_feats: VkPhysicalDeviceCustomBorderColorFeaturesEXT = unsafe { zeroed() };
+    border_feats.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT;
+
     let mut fsr_feats: VkPhysicalDeviceFragmentShadingRateFeaturesKHR = unsafe { zeroed() };
     fsr_feats.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR;
+    fsr_feats.p_next = (&raw mut border_feats).cast();
 
     let mut mesh_feats: VkPhysicalDeviceMeshShaderFeaturesEXT = unsafe { zeroed() };
     mesh_feats.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
@@ -1956,6 +1983,14 @@ pub(crate) fn inspect_physical_device(
     let fragment_shading_rate_additional_rates = fragment_shading_rate
         && fragment_shading_rate_max_size[0] >= 4
         && fragment_shading_rate_max_size[1] >= 4;
+    let custom_border_color = has_ext("VK_EXT_custom_border_color")
+        && border_feats.custom_border_colors == VK_TRUE
+        && border_feats.custom_border_color_without_format == VK_TRUE;
+    let max_custom_border_color_samplers = if custom_border_color {
+        border_props.max_custom_border_color_samplers
+    } else {
+        0
+    };
 
     let depth_bounds = feats2.features.features[14] == VK_TRUE;
     let sparse_binding = feats2.features.features[44] == VK_TRUE;
@@ -2149,6 +2184,8 @@ pub(crate) fn inspect_physical_device(
         fragment_shading_rate_attachment,
         fragment_shading_rate_additional_rates,
         fragment_shading_rate_max_size,
+        custom_border_color,
+        max_custom_border_color_samplers,
         capabilities: caps,
     };
     let dynamic_rendering = vk13.dynamic_rendering == VK_TRUE;
@@ -2766,6 +2803,14 @@ impl VulkanDevice {
             ext_names.push(c"VK_KHR_fragment_shading_rate".as_ptr().cast());
         }
 
+        let mut border_enable: VkPhysicalDeviceCustomBorderColorFeaturesEXT = unsafe { zeroed() };
+        border_enable.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT;
+        if adapter_info.custom_border_color {
+            border_enable.custom_border_colors = VK_TRUE;
+            border_enable.custom_border_color_without_format = VK_TRUE;
+            ext_names.push(c"VK_EXT_custom_border_color".as_ptr().cast());
+        }
+
         let mut cond_enable: VkPhysicalDeviceConditionalRenderingFeaturesEXT = unsafe { zeroed() };
         cond_enable.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT;
         cond_enable.conditional_rendering = VkBool32::from(adapter_info.conditional_rendering);
@@ -2834,6 +2879,10 @@ impl VulkanDevice {
         let mut vk13_enable: VkPhysicalDeviceVulkan13Features = unsafe { zeroed() };
         vk13_enable.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
         let mut vk13_next: *mut c_void = ptr::null_mut();
+        if adapter_info.custom_border_color {
+            border_enable.p_next = vk13_next;
+            vk13_next = (&raw mut border_enable).cast();
+        }
         if fsr_enabled {
             fsr_enable.p_next = vk13_next;
             vk13_next = (&raw mut fsr_enable).cast();

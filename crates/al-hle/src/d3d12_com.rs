@@ -1854,6 +1854,7 @@ enum D3d12DescriptorEntry {
         max_anisotropy: u32,
         comparison_func: u32,
         border_color: u32,
+        custom_border_rgba: Option<[f32; 4]>,
         min_lod: f32,
         max_lod: f32,
     },
@@ -5698,6 +5699,7 @@ fn build_bound_slots_for_bindings(
                                     max_anisotropy,
                                     comparison_func,
                                     border_color,
+                                    custom_border_rgba,
                                     min_lod,
                                     max_lod,
                                 },
@@ -5713,6 +5715,7 @@ fn build_bound_slots_for_bindings(
                                         max_anisotropy: *max_anisotropy,
                                         comparison_func: *comparison_func,
                                         border_color: *border_color,
+                                        custom_border_rgba: *custom_border_rgba,
                                         min_lod: *min_lod,
                                         max_lod: *max_lod,
                                     },
@@ -5747,6 +5750,7 @@ fn build_bound_slots_for_bindings(
                             max_anisotropy: ss.max_anisotropy,
                             comparison_func: ss.comparison_func,
                             border_color: ss.border_color,
+                            custom_border_rgba: None,
                             min_lod: ss.min_lod,
                             max_lod: ss.max_lod,
                         });
@@ -6131,6 +6135,7 @@ fn build_bound_slots_for_bindings(
                                                         max_anisotropy,
                                                         comparison_func,
                                                         border_color,
+                                                        custom_border_rgba,
                                                         min_lod,
                                                         max_lod,
                                                     },
@@ -6145,6 +6150,7 @@ fn build_bound_slots_for_bindings(
                                                             max_anisotropy: *max_anisotropy,
                                                             comparison_func: *comparison_func,
                                                             border_color: *border_color,
+                                                            custom_border_rgba: *custom_border_rgba,
                                                             min_lod: *min_lod,
                                                             max_lod: *max_lod,
                                                         });
@@ -12610,6 +12616,7 @@ unsafe fn d3d12_dev_create_sampler_impl(
             max_anisotropy: ptr::read_unaligned(base.add(20).cast::<u32>()),
             comparison_func: ptr::read_unaligned(base.add(24).cast::<u32>()),
             border_color: sampler_border_floats_to_vk(border_rgba),
+            custom_border_rgba: Some(border_rgba),
             min_lod: ptr::read_unaligned(base.add(44).cast::<f32>()),
             max_lod: ptr::read_unaligned(base.add(48).cast::<f32>()),
         }
@@ -12623,6 +12630,7 @@ unsafe fn d3d12_dev_create_sampler_impl(
             max_anisotropy: 1,
             comparison_func: 1,
             border_color: 0,
+            custom_border_rgba: None,
             min_lod: 0.0,
             max_lod: 1000.0,
         }
@@ -25428,19 +25436,50 @@ mod tests {
             assert_eq!(f_close(cl), S_OK);
 
             {
-                let st = bridge.state.lock().unwrap();
-                match st.descriptors.get(&h_cpu.ptr) {
-                    Some(D3d12DescriptorEntry::Sampler {
-                        comparison_func,
-                        border_color,
-                        ..
-                    }) => {
-                        assert_eq!(*comparison_func, 2);
-                        assert_eq!(*border_color, 4);
+                {
+                    let st = bridge.state.lock().unwrap();
+                    match st.descriptors.get(&h_cpu.ptr) {
+                        Some(D3d12DescriptorEntry::Sampler {
+                            comparison_func,
+                            border_color,
+                            custom_border_rgba,
+                            ..
+                        }) => {
+                            assert_eq!(*comparison_func, 2);
+                            assert_eq!(*border_color, 4);
+                            assert_eq!(*custom_border_rgba, Some([1.0, 1.0, 1.0, 1.0]));
+                        }
+                        other => panic!("expected sampler descriptor, got {other:?}"),
                     }
-                    other => panic!("expected sampler descriptor, got {other:?}"),
                 }
-                let ops = &st.cmd_lists[&(*cl).id].ops;
+
+                // Also verify arbitrary non-preset BorderColor[4] floats pass through unmodified.
+                let mut h_custom = h_cpu;
+                h_custom.ptr += u64::from(DESCRIPTOR_INCREMENT_SIZE);
+                let mut sdesc_custom = [0u8; 52];
+                sdesc_custom[0..4].copy_from_slice(&0x15u32.to_le_bytes());
+                sdesc_custom[4..8].copy_from_slice(&4u32.to_le_bytes());
+                sdesc_custom[8..12].copy_from_slice(&4u32.to_le_bytes());
+                sdesc_custom[12..16].copy_from_slice(&4u32.to_le_bytes());
+                sdesc_custom[20..24].copy_from_slice(&1u32.to_le_bytes());
+                sdesc_custom[24..28].copy_from_slice(&1u32.to_le_bytes());
+                let custom_rgba = [0.25f32, 0.75f32, 0.125f32, 1.0f32];
+                for (idx, val) in custom_rgba.iter().enumerate() {
+                    let off = 28 + idx * 4;
+                    sdesc_custom[off..off + 4].copy_from_slice(&val.to_le_bytes());
+                }
+                sdesc_custom[48..52].copy_from_slice(&1000.0f32.to_le_bytes());
+                f_sampler(dev, sdesc_custom.as_ptr().cast(), h_custom);
+                let st2 = bridge.state.lock().unwrap();
+                match st2.descriptors.get(&h_custom.ptr) {
+                    Some(D3d12DescriptorEntry::Sampler {
+                        custom_border_rgba, ..
+                    }) => {
+                        assert_eq!(*custom_border_rgba, Some(custom_rgba));
+                    }
+                    other => panic!("expected custom sampler descriptor, got {other:?}"),
+                }
+                let ops = &st2.cmd_lists[&(*cl).id].ops;
                 assert!(ops.iter().any(|op| {
                     matches!(op, RecordedD3d12Op::EnhancedBarriers(bs) if bs.len() == 3)
                 }));
