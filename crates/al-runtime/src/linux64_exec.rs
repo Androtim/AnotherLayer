@@ -24038,4 +24038,113 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn win64_f64_xmm0_return_and_xmm6_15_preserved_across_hle_thunks() {
+        #[unsafe(naked)]
+        unsafe extern "C" fn invoke_win64_f64_thunk(
+            _thunk_addr: u64,
+            _arg_bits: u64,
+            _expected_xmm6_15: *const u128,
+            _observed_xmm6_15: *mut u128,
+        ) -> u64 {
+            core::arch::naked_asm!(
+                "push r12",
+                "sub rsp, 0x20",
+                "mov r12, rcx",
+                "movdqu xmm6, [rdx + 0x00]",
+                "movdqu xmm7, [rdx + 0x10]",
+                "movdqu xmm8, [rdx + 0x20]",
+                "movdqu xmm9, [rdx + 0x30]",
+                "movdqu xmm10, [rdx + 0x40]",
+                "movdqu xmm11, [rdx + 0x50]",
+                "movdqu xmm12, [rdx + 0x60]",
+                "movdqu xmm13, [rdx + 0x70]",
+                "movdqu xmm14, [rdx + 0x80]",
+                "movdqu xmm15, [rdx + 0x90]",
+                "movq xmm0, rsi",
+                "call rdi",
+                "movdqu [r12 + 0x00], xmm6",
+                "movdqu [r12 + 0x10], xmm7",
+                "movdqu [r12 + 0x20], xmm8",
+                "movdqu [r12 + 0x30], xmm9",
+                "movdqu [r12 + 0x40], xmm10",
+                "movdqu [r12 + 0x50], xmm11",
+                "movdqu [r12 + 0x60], xmm12",
+                "movdqu [r12 + 0x70], xmm13",
+                "movdqu [r12 + 0x80], xmm14",
+                "movdqu [r12 + 0x90], xmm15",
+                "movq rax, xmm0",
+                "add rsp, 0x20",
+                "pop r12",
+                "ret",
+            );
+        }
+
+        let cases: &[(&str, f64, f64, f64)] = &[
+            ("_j0", 0.0, 1.0, 1e-15),
+            ("erf", 1.0, 0.842_700_792_949_714_9, 1e-12),
+            ("_j0", 0.0, 1.0, 1e-15),
+            ("_j1", 1.0, 0.440_050_585_744_933_55, 1e-12),
+            ("_y0", 1.0, 0.088_256_964_215_676_94, 1e-12),
+            ("erfc", 2.0, 0.004_677_734_981_047_266, 1e-12),
+        ];
+
+        let counters: Vec<AtomicU64> = (0..cases.len()).map(|_| AtomicU64::new(0)).collect();
+        let mut arena = ExecutableThunkArena::new(4096).expect("thunk arena");
+        let mut thunk_addrs = Vec::with_capacity(cases.len());
+        for (idx, &(sym, _, _, _)) in cases.iter().enumerate() {
+            let target = hle_target_addr_for_symbol("ucrtbase.dll", sym).unwrap_or_else(|| {
+                panic!("missing hle_target_addr_for_symbol(ucrtbase.dll, {sym})")
+            });
+            let addr = emit_counter_tail_jump(&mut arena, &raw const counters[idx], target)
+                .expect("emit counter tail jump");
+            thunk_addrs.push(addr);
+        }
+        arena.finalize_rx().expect("finalize RX");
+
+        let expected_xmm: [u128; 10] = [
+            0x1111_2222_3333_4444_5555_6666_7777_8886,
+            0x1111_2222_3333_4444_5555_6666_7777_8887,
+            0x1111_2222_3333_4444_5555_6666_7777_8888,
+            0x1111_2222_3333_4444_5555_6666_7777_8889,
+            0x1111_2222_3333_4444_5555_6666_7777_888A,
+            0x1111_2222_3333_4444_5555_6666_7777_888B,
+            0x1111_2222_3333_4444_5555_6666_7777_888C,
+            0x1111_2222_3333_4444_5555_6666_7777_888D,
+            0x1111_2222_3333_4444_5555_6666_7777_888E,
+            0x1111_2222_3333_4444_5555_6666_7777_888F,
+        ];
+
+        for (idx, &(sym, arg, want, tol)) in cases.iter().enumerate() {
+            let mut observed_xmm = [0u128; 10];
+            let ret_bits = unsafe {
+                invoke_win64_f64_thunk(
+                    thunk_addrs[idx],
+                    arg.to_bits(),
+                    expected_xmm.as_ptr(),
+                    observed_xmm.as_mut_ptr(),
+                )
+            };
+            let got = f64::from_bits(ret_bits);
+            assert!(
+                (got - want).abs() <= tol,
+                "{sym}({arg}) returned {got}, expected {want} (+/- {tol})"
+            );
+            assert_eq!(
+                observed_xmm, expected_xmm,
+                "XMM6..XMM15 clobbered across Win64 HLE thunk call to {sym}"
+            );
+            assert_eq!(counters[idx].load(Ordering::SeqCst), 1);
+
+            let win64_fn: unsafe extern "win64" fn(f64) -> f64 =
+                unsafe { std::mem::transmute(thunk_addrs[idx] as usize) };
+            let got_direct = unsafe { win64_fn(arg) };
+            assert!(
+                (got_direct - want).abs() <= tol,
+                "extern win64 {sym}({arg}) returned {got_direct}, expected {want}"
+            );
+            assert_eq!(counters[idx].load(Ordering::SeqCst), 2);
+        }
+    }
 }
