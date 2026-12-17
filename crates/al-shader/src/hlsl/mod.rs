@@ -623,10 +623,123 @@ mod tests {
         assert!(
             words
                 .iter()
+                .any(|&w| (w & 0x7FF) == u32::from(sm5_emit::OP_DERIV_RTX_COARSE)),
+            "ddx must emit SM5 deriv_rtx"
+        );
+        assert!(
+            words
+                .iter()
+                .any(|&w| (w & 0x7FF) == u32::from(sm5_emit::OP_DERIV_RTY_COARSE)),
+            "ddy must emit SM5 deriv_rty"
+        );
+        assert!(
+            words
+                .iter()
                 .any(|&w| (w & 0x7FF) == u32::from(sm5_emit::OP_SAMPLE_D)),
             "Texture2D.SampleGrad must emit SM5 sample_d"
         );
+        let compiled = compile_and_validate_spirv(hlsl, "PS_Main", "ps_5_0", &[]);
+        // SPIR-V OpDPdx (207) and OpDPdy (208) must be emitted rather than constant zero gradients.
+        assert!(
+            compiled
+                .spirv
+                .words
+                .windows(4)
+                .any(|w| (w[0] & 0xFFFF) == 207),
+            "SPIR-V must contain OpDPdx for ddx()"
+        );
+        assert!(
+            compiled
+                .spirv
+                .words
+                .windows(4)
+                .any(|w| (w[0] & 0xFFFF) == 208),
+            "SPIR-V must contain OpDPdy for ddy()"
+        );
+    }
+
+    #[test]
+    fn pixel_derivatives_ddx_ddy_fwidth_emit_sm5_and_spirv() {
+        let hlsl = r#"
+            struct PSIn {
+                float4 pos : SV_Position;
+                float3 uv : TEXCOORD0;
+            };
+            float4 PS_Main(PSIn i) : SV_TARGET0 {
+                float3 dx = ddx(i.uv) + ddx_fine(i.uv);
+                float3 dy = ddy(i.uv) + ddy_fine(i.uv);
+                float3 fw = fwidth(i.uv);
+                return float4(dx + dy + fw, 1.0f);
+            }
+        "#;
+        let dxbc = compile_hlsl_to_dxbc(
+            hlsl,
+            &HlslCompileOptions {
+                source_name: "derivs.hlsl",
+                entry_point: "PS_Main",
+                target: "ps_5_0",
+                defines: &[],
+                flags: 0,
+            },
+        )
+        .expect("compile derivative intrinsics");
+        let words = extract_shex_words(&dxbc);
+        for op in [
+            sm5_emit::OP_DERIV_RTX_COARSE,
+            sm5_emit::OP_DERIV_RTX_FINE,
+            sm5_emit::OP_DERIV_RTY_COARSE,
+            sm5_emit::OP_DERIV_RTY_FINE,
+        ] {
+            assert!(
+                words.iter().any(|&w| (w & 0x7FF) == u32::from(op)),
+                "expected SM5 derivative opcode 0x{op:02X}"
+            );
+        }
         compile_and_validate_spirv(hlsl, "PS_Main", "ps_5_0", &[]);
+    }
+
+    #[test]
+    fn pow_small_positive_integer_literal_lowers_to_mul_without_log_exp() {
+        let fast_hlsl = r#"
+            float4 PS_Main(float4 c : COLOR0) : SV_TARGET0 {
+                float3 a = pow(c.rgb, 5.0f);
+                float b = pow(c.a, 2.0f);
+                return float4(a, b);
+            }
+        "#;
+        let dxbc = compile_hlsl_to_dxbc(
+            fast_hlsl,
+            &HlslCompileOptions {
+                source_name: "pow_fast.hlsl",
+                entry_point: "PS_Main",
+                target: "ps_5_0",
+                defines: &[],
+                flags: 0,
+            },
+        )
+        .expect("compile fast pow");
+        let words = extract_shex_words(&dxbc);
+        assert!(
+            words
+                .iter()
+                .any(|&w| (w & 0x7FF) == u32::from(sm5_emit::OP_MUL)),
+            "expected SM5 mul for integer pow"
+        );
+        assert!(
+            !words
+                .iter()
+                .any(|&w| (w & 0x7FF) == u32::from(sm5_emit::OP_LOG)
+                    || (w & 0x7FF) == u32::from(sm5_emit::OP_EXP)),
+            "small integer pow must avoid transcendental log/exp"
+        );
+        compile_and_validate_spirv(fast_hlsl, "PS_Main", "ps_5_0", &[]);
+
+        let frac_hlsl = r#"
+            float4 PS_Main(float4 c : COLOR0) : SV_TARGET0 {
+                return float4(pow(max(c.rgb, 0.001f), 2.1f), 1.0f);
+            }
+        "#;
+        compile_and_validate_spirv(frac_hlsl, "PS_Main", "ps_5_0", &[]);
     }
 
     #[test]

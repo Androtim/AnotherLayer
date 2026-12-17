@@ -459,6 +459,106 @@ fn emit_atan2_approx(
     })
 }
 
+fn const_nonneg_float_expr(expr: &Expr) -> Option<f32> {
+    match &expr.kind {
+        ExprKind::FloatLit(v) if v.is_finite() && *v >= 0.0 => Some(*v),
+        ExprKind::IntLit(v) if *v >= 0 => Some(*v as f32),
+        ExprKind::UintLit(v) => Some(*v as f32),
+        ExprKind::Cast(Ty::Scalar(ScalarTy::Float), inner) => const_nonneg_float_expr(inner),
+        _ => None,
+    }
+}
+
+fn emit_pow_const_uint(
+    l: &mut Lowerer<'_>,
+    x: &Val,
+    exp: u32,
+    span: Span,
+) -> Result<Val, HlslCompileError> {
+    let (ft, _) =
+        float_or_vec_ty(x).ok_or_else(|| l.err(span, "X3017", "pow expects float/vector"))?;
+    let fx = l.cast_val(x, &ft, span)?;
+    let mask = ty_mask(&ft);
+    let ax = l.alloc_temp();
+    l.sm5.emit_body(
+        OP_MAX,
+        false,
+        false,
+        &[
+            Op::dst_r(ax, mask),
+            Op::src_r(fx.regs[0], [0, 1, 2, 3]),
+            Op::imm_f(0.0),
+        ],
+    );
+    l.free_val(&fx);
+
+    if exp == 1 {
+        return Ok(Val {
+            ty: ft,
+            regs: vec![ax],
+        });
+    }
+
+    // Exponentiation by squaring on clamped non-negative base (matches `emit_pow_safe` domain).
+    let base = ax;
+    let mut acc: Option<u32> = None;
+    let mut cur_pow = base;
+    let mut n = exp;
+    while n > 0 {
+        if (n & 1) != 0 {
+            acc = Some(match acc {
+                None => cur_pow,
+                Some(prev) => {
+                    let next = l.alloc_temp();
+                    l.sm5.emit_body(
+                        OP_MUL,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(next, mask),
+                            Op::src_r(prev, [0, 1, 2, 3]),
+                            Op::src_r(cur_pow, [0, 1, 2, 3]),
+                        ],
+                    );
+                    if prev != base {
+                        l.free_regs(&[prev]);
+                    }
+                    next
+                }
+            });
+        }
+        n >>= 1;
+        if n > 0 {
+            let sq = l.alloc_temp();
+            l.sm5.emit_body(
+                OP_MUL,
+                false,
+                false,
+                &[
+                    Op::dst_r(sq, mask),
+                    Op::src_r(cur_pow, [0, 1, 2, 3]),
+                    Op::src_r(cur_pow, [0, 1, 2, 3]),
+                ],
+            );
+            if cur_pow != base && acc != Some(cur_pow) {
+                l.free_regs(&[cur_pow]);
+            }
+            cur_pow = sq;
+        }
+    }
+    let res = acc.unwrap_or(base);
+    if cur_pow != base && cur_pow != res {
+        l.free_regs(&[cur_pow]);
+    }
+    if base != res {
+        l.free_regs(&[base]);
+    }
+    Ok(Val {
+        ty: ft,
+        regs: vec![res],
+    })
+}
+
 fn emit_pow_safe(
     l: &mut Lowerer<'_>,
     x: &Val,
@@ -1965,6 +2065,14 @@ pub(crate) fn eval_builtin_call(
         "pow" => {
             expect_arg_count(l, name, args, 2, span)?;
             let x = l.eval_expr(&args[0])?;
+            if let Some(c) = const_nonneg_float_expr(&args[1]) {
+                let rounded = c.round();
+                if (1.0..=16.0).contains(&rounded) && (c - rounded).abs() < 1e-6 {
+                    let res = emit_pow_const_uint(l, &x, rounded as u32, span)?;
+                    l.free_val(&x);
+                    return Ok(res);
+                }
+            }
             let y = l.eval_expr(&args[1])?;
             let res = emit_pow_safe(l, &x, &y, span)?;
             l.free_val(&x);
@@ -2924,8 +3032,41 @@ pub(crate) fn eval_builtin_call(
             let v = l.eval_expr(&args[0])?;
             let (ft, _) = float_or_vec_ty(&v)
                 .ok_or_else(|| l.err(span, "X3017", "derivative intrinsic expects float/vector"))?;
+            if l.target != super::ShaderTarget::Pixel {
+                l.free_val(&v);
+                return Ok(l.make_zero_val(&ft));
+            }
+            let out = match name {
+                "ddx" | "ddx_coarse" => emit_unary_f32_op(l, OP_DERIV_RTX_COARSE, false, &v, span)?,
+                "ddx_fine" => emit_unary_f32_op(l, OP_DERIV_RTX_FINE, false, &v, span)?,
+                "ddy" | "ddy_coarse" => emit_unary_f32_op(l, OP_DERIV_RTY_COARSE, false, &v, span)?,
+                "ddy_fine" => emit_unary_f32_op(l, OP_DERIV_RTY_FINE, false, &v, span)?,
+                "fwidth" => {
+                    let dx = emit_unary_f32_op(l, OP_DERIV_RTX_COARSE, false, &v, span)?;
+                    let dy = emit_unary_f32_op(l, OP_DERIV_RTY_COARSE, false, &v, span)?;
+                    let mask = ty_mask(&ft);
+                    let dst = l.alloc_temp();
+                    l.sm5.emit_body(
+                        OP_ADD,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(dst, mask),
+                            Op::src_r(dx.regs[0], [0, 1, 2, 3]).with_abs(),
+                            Op::src_r(dy.regs[0], [0, 1, 2, 3]).with_abs(),
+                        ],
+                    );
+                    l.free_val(&dx);
+                    l.free_val(&dy);
+                    Val {
+                        ty: ft,
+                        regs: vec![dst],
+                    }
+                }
+                _ => unreachable!(),
+            };
             l.free_val(&v);
-            Ok(l.make_zero_val(&ft))
+            Ok(out)
         }
         _ => Err(l.err(
             span,

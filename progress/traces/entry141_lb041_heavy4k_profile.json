@@ -1,0 +1,126 @@
+{
+  "entry": 141,
+  "branch": "entry141-lb041-heavy4k-gpu-profile",
+  "base_commit": "b6712e7",
+  "gpu": "NVIDIA GeForce RTX 4060 Ti (8188 MiB)",
+  "vulkan_api": "1.4.357",
+  "host_dx_passthrough": false,
+  "benchmark_command": "al-run.exe --exec LayerBench.exe --guest-args \"--auto --suite 06_3d_scene_rendering_shaders --preset heavy --res 4k\"",
+  "baseline_before": {
+    "native_d3d12_4k_heavy": {
+      "avg_fps": 72.9,
+      "one_pct_low_fps": 71.6,
+      "gpu_ms": 13.10,
+      "matrix_gpu_ms": {
+        "720p": 2.73,
+        "1080p": 5.05,
+        "1440p": 8.24,
+        "4k": 13.10
+      }
+    },
+    "anotherlayer_4k_heavy_warm": {
+      "avg_fps": 36.3,
+      "one_pct_low_fps": 34.7,
+      "gpu_ms": 25.56,
+      "matrix_gpu_ms": {
+        "720p": 29.72,
+        "1080p": 7.62,
+        "1440p": 12.54,
+        "4k": 25.56
+      },
+      "native_vs_al_mae_255": 0.9477,
+      "native_vs_al_psnr_db": 38.17
+    }
+  },
+  "isolation_breakdown_before": {
+    "al_standard_4k_gpu_ms": 1.17,
+    "al_std_plus_32_lights_4k_gpu_ms": 3.16,
+    "al_std_plus_postfx_and_32_lights_4k_gpu_ms": 4.00,
+    "al_heavy_rt_off_4k_gpu_ms": 23.95,
+    "native_heavy_rt_off_4k_gpu_ms": 11.94,
+    "al_heavy_vram_target_off_4k_gpu_ms": 14.99,
+    "native_heavy_vram_target_off_4k_gpu_ms": 12.85,
+    "al_heavy_vram_target_50pct_4k_gpu_ms": 25.13
+  },
+  "root_causes_identified": [
+    {
+      "id": "hlsl_ddx_ddy_zero_stub",
+      "severity": "primary (+10.16 ms at 4K Heavy)",
+      "location": "crates/al-shader/src/hlsl/intrinsics.rs & crates/al-shader/src/hlsl/sm5_emit.rs",
+      "detail": "Built-in HLSL intrinsics ddx, ddy, ddx_coarse, ddy_coarse, ddx_fine, ddy_fine, and fwidth returned constant 0.0 instead of emitting SM5 deriv_rtx/deriv_rty instructions. In PS_Scene_HDR, SampleStreamedTile passed ddx(i.uv) and ddy(i.uv) to SampleGrad (OpImageSampleExplicitLod Grad) across 8 rotating 4K/2K/1K streamed PBR textures; zero gradients forced mip-0 (4096x4096) fetches on every 4K pixel, thrashing the GPU L1/L2 texture cache and reducing visual mip fidelity (MAE 0.9477/255, PSNR 38.17 dB)."
+    },
+    {
+      "id": "hlsl_pow_const_int_sfu_pressure",
+      "severity": "secondary (~0.24 ms at 4K Heavy)",
+      "location": "crates/al-shader/src/hlsl/intrinsics.rs",
+      "detail": "Small positive integer literal powers such as pow(1.0 - hdotv, 5.0) in EvalPBR (34x/pixel with 32 point lights), pow(saturate(...), 2.0) attenuation, and pow(..., 4.0) fog phase lowered through emit_pow_safe using transcendental OP_LOG + OP_EXP + 3 OP_MOVC instructions instead of exponentiation by squaring via OP_MUL on max(x, 0.0)."
+    },
+    {
+      "id": "structural_remaining_gap",
+      "severity": "residual (~2.2-2.7 ms / 14-18% vs Native at 4K Heavy)",
+      "location": "crates/al-shader/src/sm5_spirv.rs & crates/al-rhi/src/d3d12_vk_exec/memory.rs",
+      "detail": "After fixing derivatives and integer pow, 4K Heavy with --vram-target off runs at 14.75 ms vs Native 12.85 ms (+1.90 ms, ~87% native across 720p..4K), and full 80% VRAM Heavy runs at 15.30-15.83 ms vs Native 13.10 ms. Remaining gap reflects: (1) per-instruction Function OpVariable v4u32 shadow-register loads/stores in sm5_spirv.rs (no SSA promotion pass), (2) unconditional VK_IMAGE_USAGE_STORAGE_BIT + VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT + VK_SHARING_MODE_CONCURRENT in memory.rs (D3d12ExecResourceKind does not carry ALLOW_UNORDERED_ACCESS/TYPELESS flags without touching out-of-scope al-hle), and (3) WDDM 80% VRAM residency pressure on an 8 GiB GPU (~5879 MiB bench + ~1467 MiB desktop)."
+    }
+  ],
+  "general_fixes_applied": [
+    "Emitted real SM5 OP_DERIV_RTX_COARSE (0x7A), OP_DERIV_RTX_FINE (0x7B), OP_DERIV_RTY_COARSE (0x7C), OP_DERIV_RTY_FINE (0x7D), and abs(ddx) + abs(ddy) for fwidth in crates/al-shader/src/hlsl/sm5_emit.rs and intrinsics.rs (Pixel target), lowering cleanly to SPIR-V OpDPdx/OpDPdy.",
+    "Added exponentiation-by-squaring lowering (emit_pow_const_uint) for pow(x, N) with constant integer literals N in 1..=16 on max(x, 0.0) in crates/al-shader/src/hlsl/intrinsics.rs."
+  ],
+  "verification_unit_tests": [
+    "al_shader::hlsl::tests::texture2d_sample_grad_emits_sample_d_and_valid_spirv",
+    "al_shader::hlsl::tests::pixel_derivatives_ddx_ddy_fwidth_emit_sm5_and_spirv",
+    "al_shader::hlsl::tests::pow_small_positive_integer_literal_lowers_to_mul_without_log_exp"
+  ],
+  "results_after": {
+    "anotherlayer_4k_heavy_warm": {
+      "avg_fps": 56.2,
+      "one_pct_low_fps": 46.1,
+      "gpu_ms": 15.83,
+      "best_warm_4k_fps": 58.1,
+      "best_warm_4k_gpu_ms": 15.40,
+      "best_pass1_4k_fps": 59.5,
+      "best_pass1_4k_gpu_ms": 15.30,
+      "vram_target_off_4k_fps": 62.2,
+      "vram_target_off_4k_gpu_ms": 14.75,
+      "matrix_gpu_ms_final": {
+        "720p": 6.48,
+        "1080p": 13.05,
+        "1440p": 16.10,
+        "4k": 15.83
+      },
+      "matrix_fps_final": {
+        "720p": 128.2,
+        "1080p": 59.4,
+        "1440p": 55.6,
+        "4k": 56.2
+      },
+      "native_vs_al_mae_255": 0.0027,
+      "native_vs_al_psnr_db": 68.65,
+      "ssim_4k": 0.2051,
+      "checks_passed": 15,
+      "checks_total": 15,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "live_com_leaked": 0,
+      "rows_lost": 0
+    },
+    "anotherlayer_full_standard_1080p": {
+      "suites_passed": 9,
+      "suites_total": 9,
+      "checks_passed": 102,
+      "checks_total": 102,
+      "total_ms": 11675.74,
+      "matrix_fps": {
+        "720p": 1512.7,
+        "1080p": 1189.7,
+        "1440p": 950.8,
+        "4k": 569.9
+      },
+      "ssim_1080p": 0.9827,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "live_com_leaked": 0,
+      "rows_lost": 0
+    }
+  }
+}
