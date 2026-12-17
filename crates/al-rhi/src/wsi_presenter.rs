@@ -1627,6 +1627,7 @@ mod os_window {
         should_close: bool,
         close_on_escape: bool,
         pending_keys: Vec<(u16, u16, bool)>,
+        mouse: super::MouseState,
     }
 
     impl XcbWindow {
@@ -1671,6 +1672,7 @@ mod os_window {
             let mask = XCB_CW_EVENT_MASK;
             let values = [XCB_EVENT_MASK_KEY_PRESS
                 | XCB_EVENT_MASK_KEY_RELEASE
+                | crate::x11_pointer::XCB_POINTER_EVENT_MASK
                 | XCB_EVENT_MASK_STRUCTURE_NOTIFY];
             let w = width.max(64);
             let h = height.max(64);
@@ -1714,6 +1716,7 @@ mod os_window {
                 should_close: false,
                 close_on_escape,
                 pending_keys: Vec::new(),
+                mouse: super::MouseState::default(),
             };
             unsafe {
                 let wm_protocols = win.intern_atom("WM_PROTOCOLS");
@@ -1778,6 +1781,17 @@ mod os_window {
                                 }
                             }
                         }
+                        crate::x11_pointer::XCB_BUTTON_PRESS
+                        | crate::x11_pointer::XCB_BUTTON_RELEASE
+                        | crate::x11_pointer::XCB_MOTION_NOTIFY
+                        | crate::x11_pointer::XCB_ENTER_NOTIFY
+                        | crate::x11_pointer::XCB_LEAVE_NOTIFY => {
+                            let bytes = &*(ev.cast::<[u8; 32]>());
+                            let _ = crate::x11_pointer::translate_xcb_pointer_event(
+                                bytes,
+                                &mut self.mouse,
+                            );
+                        }
                         XCB_CLIENT_MESSAGE => {
                             let cm = &*(ev.cast::<XcbClientMessageEvent>());
                             if self.wm_delete_atom != 0 && cm.data[0] == self.wm_delete_atom {
@@ -1804,6 +1818,10 @@ mod os_window {
 
         fn take_key_events(&mut self) -> Vec<(u16, u16, bool)> {
             std::mem::take(&mut self.pending_keys)
+        }
+
+        fn take_mouse_events(&mut self) -> Vec<(u32, u32, i32, i32)> {
+            self.mouse.take_pending()
         }
 
         fn request_resize(&mut self, width: u32, height: u32) {
@@ -5297,31 +5315,76 @@ pub enum VirtualWindowEvent {
 }
 
 // Spec: https://learn.microsoft.com/en-us/windows/win32/inputdev/about-mouse-input
-#[cfg(any(target_os = "linux", test))]
-const MK_LBUTTON: u32 = 0x1;
-#[cfg(any(target_os = "linux", test))]
-const MK_RBUTTON: u32 = 0x2;
-#[cfg(any(target_os = "linux", test))]
-const MK_MBUTTON: u32 = 0x10;
+pub(crate) const MK_LBUTTON: u32 = 0x1;
+pub(crate) const MK_RBUTTON: u32 = 0x2;
+pub(crate) const MK_SHIFT: u32 = 0x4;
+pub(crate) const MK_CONTROL: u32 = 0x8;
+pub(crate) const MK_MBUTTON: u32 = 0x10;
 
-/// Turns Wayland pointer events into Win32 mouse messages `(message, wParam, x, y)`.
-#[cfg(any(target_os = "linux", test))]
+/// Turns Wayland and X11/XCB pointer events into Win32 mouse messages `(message, wParam, x, y)`.
 #[derive(Debug, Default)]
-struct MouseState {
+pub struct MouseState {
     x: i32,
     y: i32,
     buttons: u32,
+    #[cfg(any(target_os = "linux", test))]
     wheel_was_discrete: bool,
-    pending: Vec<(u32, u32, i32, i32)>,
+    pub(crate) pending: Vec<(u32, u32, i32, i32)>,
 }
 
-#[cfg(any(target_os = "linux", test))]
 impl MouseState {
     fn push(&mut self, message: u32, wparam: u32) {
         self.pending.push((message, wparam, self.x, self.y));
     }
 
+    /// Returns the most recent pointer coordinates `(x, y)`.
+    #[must_use]
+    pub const fn position(&self) -> (i32, i32) {
+        (self.x, self.y)
+    }
+
+    /// Returns the currently held Win32 `MK_*BUTTON` bitmask.
+    #[must_use]
+    pub const fn buttons(&self) -> u32 {
+        self.buttons
+    }
+
+    /// Returns queued `(message, wParam, x, y)` events without draining them.
+    #[must_use]
+    pub fn pending(&self) -> &[(u32, u32, i32, i32)] {
+        &self.pending
+    }
+
+    /// Drains and returns all queued `(message, wParam, x, y)` mouse events.
+    pub fn take_pending(&mut self) -> Vec<(u32, u32, i32, i32)> {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// Clamps integer pixel coordinates to signed 16-bit Win32 client bounds.
+    pub fn set_position_px(&mut self, x: i32, y: i32) {
+        self.x = x.clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+        self.y = y.clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+    }
+
+    /// Replaces the held button mask (restricted to `MK_LBUTTON | MK_RBUTTON | MK_MBUTTON`).
+    pub fn sync_buttons(&mut self, buttons: u32) {
+        self.buttons = buttons & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON);
+    }
+
+    /// Updates cursor position from integer pixel coordinates and pushes `WM_MOUSEMOVE`.
+    pub fn motion_px(&mut self, x: i32, y: i32) {
+        self.motion_px_with_state(x, y, 0);
+    }
+
+    /// Updates cursor position from integer pixel coordinates and pushes `WM_MOUSEMOVE`
+    /// with extra `MK_*` state flags.
+    pub fn motion_px_with_state(&mut self, x: i32, y: i32, extra_wparam: u32) {
+        self.set_position_px(x, y);
+        self.push(0x0200, (self.buttons | extra_wparam) & 0xFFFF); // WM_MOUSEMOVE
+    }
+
     /// `x` / `y` are `wl_fixed_t` (24.8) surface coordinates.
+    #[cfg(any(target_os = "linux", test))]
     fn motion(&mut self, x: i32, y: i32) {
         self.x = x >> 8;
         self.y = y >> 8;
@@ -5329,7 +5392,12 @@ impl MouseState {
     }
 
     /// `button` is an evdev code (`BTN_LEFT` = 0x110).
-    fn button(&mut self, button: u32, down: bool) {
+    pub fn button(&mut self, button: u32, down: bool) {
+        self.button_with_modifiers(button, down, 0);
+    }
+
+    /// Handles an evdev button transition while preserving optional `MK_SHIFT` / `MK_CONTROL` flags.
+    pub fn button_with_modifiers(&mut self, button: u32, down: bool, modifiers: u32) {
         let (mask, down_msg) = match button {
             0x110 => (MK_LBUTTON, 0x0201),
             0x111 => (MK_RBUTTON, 0x0204),
@@ -5341,15 +5409,33 @@ impl MouseState {
         } else {
             self.buttons &= !mask;
         }
-        self.push(down_msg + u32::from(!down), self.buttons);
+        let mods = modifiers & (MK_SHIFT | MK_CONTROL);
+        self.push(down_msg + u32::from(!down), self.buttons | mods);
     }
 
-    fn wheel(&mut self, delta: i32) {
-        // WM_MOUSEWHEEL: signed delta in the high word, positive away from the user.
+    fn push_wheel_message(&mut self, message: u32, delta: i32, extra_wparam: u32) {
         let delta = delta.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as u16;
-        self.push(0x020A, (u32::from(delta) << 16) | self.buttons);
+        let low = (self.buttons | extra_wparam) & 0xFFFF;
+        self.push(message, (u32::from(delta) << 16) | low);
     }
 
+    /// Emits `WM_MOUSEWHEEL` (`delta > 0` scrolls up, away from user).
+    pub fn wheel(&mut self, delta: i32) {
+        self.wheel_with_wparam_flags(delta, 0);
+    }
+
+    /// Emits `WM_MOUSEWHEEL` with optional low-word `MK_*` state flags.
+    pub fn wheel_with_wparam_flags(&mut self, delta: i32, extra_wparam: u32) {
+        // WM_MOUSEWHEEL: signed delta in the high word, positive away from the user.
+        self.push_wheel_message(0x020A, delta, extra_wparam);
+    }
+
+    /// Emits `WM_MOUSEHWHEEL` (`delta > 0` scrolls right) with optional low-word `MK_*` state flags.
+    pub fn hwheel_with_wparam_flags(&mut self, delta: i32, extra_wparam: u32) {
+        self.push_wheel_message(0x020E, delta, extra_wparam);
+    }
+
+    #[cfg(any(target_os = "linux", test))]
     fn axis_discrete(&mut self, axis: u32, discrete: i32) {
         if axis == 0 {
             self.wheel_was_discrete = true;
@@ -5358,6 +5444,7 @@ impl MouseState {
     }
 
     /// Continuous scrolling (10 units per notch); skipped when a discrete event covered it.
+    #[cfg(any(target_os = "linux", test))]
     fn axis(&mut self, axis: u32, value: i32) {
         if axis != 0 || std::mem::take(&mut self.wheel_was_discrete) {
             return;

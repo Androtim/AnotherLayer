@@ -42,6 +42,7 @@ pub mod vulkan_streaming;
 pub mod watchdog;
 pub mod wsi;
 pub mod wsi_presenter;
+pub mod x11_pointer;
 
 pub use allocator::{
     AllocatorConfig, DmaBufferHandle, DmaTransferReceipt, GpuResourceAllocator,
@@ -289,9 +290,22 @@ pub use wsi_presenter::{
     query_external_hwnd_client_extent, register_linux_virtual_hwnd, run_swapchain_demo,
     unregister_linux_virtual_hwnd, update_linux_virtual_hwnd_extent,
     update_linux_virtual_hwnd_title, CapturedSwapchainRgba8, LiveSwapchainConfig,
-    LiveSwapchainMetrics, LiveSwapchainSourceImage, LiveVkSwapchain, SwapchainDemoConfig,
-    SwapchainDemoReport, SwapchainPresentOutcome, SwapchainSurfaceTarget, VirtualWindowEvent,
-    SWAPCHAIN_FRAMES_IN_FLIGHT,
+    LiveSwapchainMetrics, LiveSwapchainSourceImage, LiveVkSwapchain, MouseState,
+    SwapchainDemoConfig, SwapchainDemoReport, SwapchainPresentOutcome, SwapchainSurfaceTarget,
+    VirtualWindowEvent, SWAPCHAIN_FRAMES_IN_FLIGHT,
+};
+pub use x11_pointer::{
+    decode_xcb_pointer_event, translate_xcb_button_event, translate_xcb_crossing_event,
+    translate_xcb_motion_event, translate_xcb_pointer_event, translate_xcb_typed_pointer_event,
+    xcb_button_press_event_t, xcb_button_release_event_t, xcb_enter_notify_event_t,
+    xcb_leave_notify_event_t, xcb_motion_notify_event_t, XcbPointerEvent, XCB_BUTTON_INDEX_1,
+    XCB_BUTTON_INDEX_2, XCB_BUTTON_INDEX_3, XCB_BUTTON_INDEX_4, XCB_BUTTON_INDEX_5,
+    XCB_BUTTON_INDEX_6, XCB_BUTTON_INDEX_7, XCB_BUTTON_MASK_1, XCB_BUTTON_MASK_2,
+    XCB_BUTTON_MASK_3, XCB_BUTTON_PRESS, XCB_BUTTON_RELEASE, XCB_ENTER_NOTIFY,
+    XCB_EVENT_MASK_BUTTON_PRESS, XCB_EVENT_MASK_BUTTON_RELEASE, XCB_EVENT_MASK_ENTER_WINDOW,
+    XCB_EVENT_MASK_LEAVE_WINDOW, XCB_EVENT_MASK_POINTER_MOTION, XCB_LEAVE_NOTIFY,
+    XCB_MOD_MASK_CONTROL, XCB_MOD_MASK_SHIFT, XCB_MOTION_NOTIFY, XCB_POINTER_EVENT_MASK,
+    XCB_RESPONSE_TYPE_MASK, XCB_SEND_EVENT_BIT, XCB_WHEEL_DELTA,
 };
 
 use al_core::{AlError, ErrorKind};
