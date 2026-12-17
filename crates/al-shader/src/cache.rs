@@ -140,7 +140,8 @@ impl LocalShaderCache {
     #[must_use]
     pub fn compute_key(input: &ShaderCacheKeyInput<'_>) -> ([u8; 32], String) {
         let mut buf = Vec::with_capacity(256 + input.rdna2_words.len() * 4);
-        buf.extend_from_slice(b"ALSC-KEY-V1");
+        // Older RDNA2 entries can contain duplicate SPIR-V merge targets.
+        buf.extend_from_slice(b"ALSC-KEY-V7");
 
         buf.extend_from_slice(&(input.rdna2_words.len() as u32).to_le_bytes());
         for &w in input.rdna2_words {

@@ -442,6 +442,558 @@ mod tests {
         )
         .expect("bottom-tested RDNA2 do-while loop compiles cleanly");
         assert_eq!(compiled.spirv.validation.loop_merge_count, 1);
+        check_dowhile_cfg(&compiled, false, 1, 0, 1);
+    }
+
+    // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#StructuredControlFlow
+    // Check the emitted edges and predecessor labels, independent of ID assignment.
+    fn check_dowhile_cfg(
+        compiled: &CompiledRdna2Shader,
+        reversed: bool,
+        loops: usize,
+        selections: usize,
+        conditionals: usize,
+    ) {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let mut insts = &compiled.spirv.words[5..];
+        let mut block = 0;
+        let mut entry = None;
+        let mut order = BTreeMap::new();
+        let mut predecessors = BTreeMap::<_, BTreeSet<_>>::new();
+        let mut phi_parents = Vec::new();
+        let mut merges = BTreeSet::new();
+        let mut back_edges = Vec::new();
+        let mut branches = BTreeMap::new();
+        let mut jumps = BTreeMap::new();
+        let mut conditions = BTreeMap::new();
+        let mut compares = BTreeMap::new();
+        let mut phi_values = BTreeMap::new();
+        while !insts.is_empty() {
+            let (inst, rest) = insts.split_at((insts[0] >> 16) as usize);
+            insts = rest;
+            match inst[0] as u16 {
+                248 => {
+                    // OpLabel
+                    block = inst[1];
+                    entry.get_or_insert(block);
+                    order.insert(block, order.len());
+                }
+                245 => {
+                    // OpPhi
+                    let parents: BTreeSet<_> = inst[4..].iter().step_by(2).copied().collect();
+                    assert_eq!(parents.len() * 2 + 3, inst.len());
+                    phi_parents.push((block, parents));
+                    phi_values.insert(
+                        inst[2],
+                        inst[3..]
+                            .chunks_exact(2)
+                            .map(|pair| (pair[1], pair[0]))
+                            .collect::<BTreeMap<_, _>>(),
+                    );
+                }
+                170 | 176 => {
+                    // OpIEqual / OpULessThan
+                    compares.insert(block, inst[2]);
+                }
+                246 | 247 => {
+                    // OpLoopMerge / OpSelectionMerge
+                    assert!(merges.insert(inst[1]), "duplicate merge target {}", inst[1]);
+                    if inst[0] as u16 == 246 {
+                        back_edges.push((block, inst[1], inst[2]));
+                    }
+                }
+                249 => {
+                    // OpBranch
+                    jumps.insert(block, inst[1]);
+                    predecessors.entry(inst[1]).or_default().insert(block);
+                }
+                250 => {
+                    // OpBranchConditional
+                    conditions.insert(block, inst[1]);
+                    branches.insert(block, (inst[2], inst[3]));
+                    for target in &inst[2..4] {
+                        predecessors.entry(*target).or_default().insert(block);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let entry = entry.unwrap();
+        assert!(
+            !predecessors.contains_key(&entry),
+            "branch to function entry"
+        );
+        assert_eq!(back_edges.len(), loops);
+        assert_eq!(merges.len(), loops + selections);
+        assert_eq!(branches.len(), conditionals);
+        for (header, exit, cont) in back_edges {
+            assert_ne!(exit, cont);
+            assert_eq!(jumps[&cont], header);
+            let preds = &predecessors[&cont];
+            assert_eq!(preds.len(), 1);
+            let latch = preds.first().unwrap();
+            assert!(
+                order[latch] < order[&cont],
+                "latch must precede continue block"
+            );
+            assert_eq!(
+                branches[latch],
+                if reversed { (exit, cont) } else { (cont, exit) }
+            );
+            match compiled.name.as_str() {
+                "early_exit" => {
+                    // SCC0 exits when i < 2 is false. True must reach the add.
+                    assert_eq!(branches[&jumps[&header]], (*latch, exit));
+                }
+                "scc_join" | "vcc_join" | "scc_changed" | "vcc_changed" => {
+                    let body = jumps[&header];
+                    let (join, local) = branches[&body];
+                    assert_eq!(join, *latch);
+                    assert_eq!(jumps[&local], join);
+                    assert_eq!(conditions[&body], compares[&body]);
+                    if compiled.name.ends_with("_changed") {
+                        assert_eq!(phi_values.get(&conditions[latch]), Some(&compares));
+                    } else {
+                        assert_eq!(conditions[latch], conditions[&body]);
+                    }
+                }
+                "scc_carry" | "vcc_carry" => {
+                    let body = jumps[&header];
+                    assert_eq!(branches[&body].0, *latch);
+                    assert_eq!(conditions[latch], compares[latch]);
+                    let incoming =
+                        BTreeMap::from([(entry, compares[&entry]), (cont, compares[latch])]);
+                    assert_eq!(phi_values.get(&conditions[&body]), Some(&incoming));
+                }
+                "double_guard" => {
+                    let (inner, outer_merge) = branches[&entry];
+                    let (entered, inner_merge) = branches[&inner];
+                    assert_eq!(entered, header);
+                    assert_eq!(jumps[&exit], inner_merge);
+                    assert_eq!(jumps[&inner_merge], outer_merge);
+                }
+                "guarded" => {
+                    let (entered, skipped) = branches[&entry];
+                    assert_eq!(entered, header);
+                    assert_eq!(jumps[&exit], skipped);
+                    assert!(phi_parents.iter().any(|(id, _)| *id == skipped));
+                }
+                "forward_guards" | "forward_many" | "inside_one" | "inside_two" | "inside_many" => {
+                    let (mut guard, mut next, count) = if compiled.name.starts_with("inside_") {
+                        // The outermost guard rejoins at the latch itself.
+                        let (join, fallthrough) = branches[&jumps[&header]];
+                        assert_eq!(join, *latch);
+                        assert!(phi_parents.iter().any(|(id, _)| *id == join));
+                        (fallthrough, join, selections - 1)
+                    } else {
+                        (entry, header, selections)
+                    };
+                    for _ in 0..count {
+                        let (join, fallthrough) = branches[&guard];
+                        assert_eq!(jumps[&join], next);
+                        assert!(phi_parents.iter().any(|(id, _)| *id == join));
+                        guard = fallthrough;
+                        next = join;
+                    }
+                    assert_eq!(jumps[&guard], next);
+                }
+                "forward_join" => {
+                    let (assigned, preheader) = branches[&entry];
+                    assert_eq!(jumps[&assigned], preheader);
+                    assert_eq!(jumps[&preheader], header);
+                    assert!(phi_parents.iter().any(|(id, _)| *id == preheader));
+                }
+                "entry_loop" => {
+                    assert_eq!(jumps[&entry], header);
+                    continue; // s16 is reset on each iteration.
+                }
+                "entry_input" => {
+                    assert_eq!(jumps[&entry], header);
+                    assert!(phi_parents
+                        .iter()
+                        .any(|(b, parents)| *b == header && parents.contains(&entry)));
+                }
+                _ => {}
+            }
+            assert!(phi_parents
+                .iter()
+                .any(|(b, parents)| *b == header && parents.contains(&cont)));
+        }
+        match compiled.name.as_str() {
+            "entry_loop" => assert!(phi_parents.is_empty()),
+            "entry_input" | "scc_join" | "vcc_join" => assert_eq!(phi_parents.len(), 1),
+            _ => assert!(phi_parents.len() >= 2),
+        }
+        for (id, parents) in phi_parents {
+            assert_eq!(
+                parents, predecessors[&id],
+                "wrong Phi parents in block {id}"
+            );
+        }
+    }
+
+    fn check_scalar_dowhile(
+        name: &str,
+        mut enc: Rdna2Encoder,
+        header: usize,
+        guard: Option<usize>,
+        selections: usize,
+    ) {
+        enc.s_add_u32(16, Rdna2Operand::Sgpr(16), Rdna2Operand::InlineInt(1));
+        enc.s_cmp_lt_u32(Rdna2Operand::Sgpr(16), Rdna2Operand::InlineInt(4));
+        let back = enc.s_cbranch_scc1(0);
+        enc.patch_sopp_branch(back, header);
+        if let Some(branch) = guard {
+            enc.patch_sopp_branch(branch, enc.current_word_offset());
+        }
+        enc.s_endpgm();
+        let compiled = compile_rdna2_to_spirv(
+            name,
+            ShaderStage::Compute,
+            [64, 1, 1],
+            vec![],
+            &enc.finish(),
+            WaveTarget::Wave32,
+            None,
+        )
+        .unwrap();
+        check_dowhile_cfg(&compiled, false, 1, selections, 1 + selections);
+    }
+
+    #[test]
+    fn dowhile_guard_skips_loop_without_sharing_its_merge() {
+        let mut enc = Rdna2Encoder::new();
+        enc.s_mov_b32(16, Rdna2Operand::InlineInt(0));
+        enc.s_cmp_lt_u32(Rdna2Operand::Sgpr(16), Rdna2Operand::InlineInt(2));
+        let guard = enc.s_cbranch_scc0(0);
+        let header = enc.current_word_offset();
+        check_scalar_dowhile("guarded", enc, header, Some(guard), 1);
+    }
+
+    fn check_dowhile_output(name: &str, mut enc: Rdna2Encoder, selections: usize, output: u8) {
+        enc.v_mov_b32(2, Rdna2Operand::Sgpr(output));
+        enc.buffer_store_dword(2, 0, 0, 0);
+        enc.s_endpgm();
+        let compiled = compile_rdna2_to_spirv(
+            name,
+            ShaderStage::Compute,
+            [64, 1, 1],
+            vec![BindingDesc {
+                set: 0,
+                binding: 0,
+                kind: BindingKind::StorageBufferU32 { readonly: false },
+                name: "output".to_owned(),
+            }],
+            &enc.finish(),
+            WaveTarget::Wave32,
+            None,
+        )
+        .unwrap();
+        check_dowhile_cfg(&compiled, false, 1, selections, 1 + selections);
+    }
+
+    #[test]
+    fn dowhile_guards_skip_the_same_payload() {
+        use Rdna2Operand::{InlineInt, Sgpr};
+        for (name, count) in [("inside_one", 1), ("inside_two", 2), ("inside_many", 4)] {
+            let mut enc = Rdna2Encoder::new();
+            enc.s_mov_b32(16, InlineInt(0));
+            enc.s_mov_b32(17, InlineInt(0));
+            let header = enc.current_word_offset();
+            let mut guards = Vec::new();
+            for limit in 1..=count {
+                enc.s_cmp_lt_u32(Sgpr(16), InlineInt(limit));
+                guards.push(enc.s_cbranch_scc1(0));
+            }
+            // Only iterations with s16 >= count increment the output.
+            enc.s_add_u32(17, Sgpr(17), InlineInt(1));
+            for guard in guards {
+                enc.patch_sopp_branch(guard, enc.current_word_offset());
+            }
+            enc.s_add_u32(16, Sgpr(16), InlineInt(1));
+            enc.s_cmp_lt_u32(Sgpr(16), InlineInt(5));
+            let back = enc.s_cbranch_scc1(0);
+            enc.patch_sopp_branch(back, header);
+            check_dowhile_output(name, enc, count as usize, 17);
+        }
+    }
+
+    #[test]
+    fn dowhile_two_guards_skipping_the_same_loop() {
+        use Rdna2Operand::{InlineInt, Sgpr};
+        let mut enc = Rdna2Encoder::new();
+        enc.s_mov_b32(16, InlineInt(0));
+        enc.s_cmp_lt_u32(Sgpr(16), InlineInt(1));
+        let outer = enc.s_cbranch_scc0(0);
+        enc.s_cmp_lt_u32(Sgpr(16), InlineInt(2));
+        let inner = enc.s_cbranch_scc0(0);
+        let header = enc.current_word_offset();
+        enc.s_add_u32(16, Sgpr(16), InlineInt(1));
+        enc.s_cmp_lt_u32(Sgpr(16), InlineInt(4));
+        let back = enc.s_cbranch_scc1(0);
+        enc.patch_sopp_branch(back, header);
+        enc.patch_sopp_branch(inner, enc.current_word_offset());
+        enc.patch_sopp_branch(outer, enc.current_word_offset());
+        check_dowhile_output("double_guard", enc, 2, 16);
+    }
+
+    fn check_dowhile_flag(name: &str, vcc: bool, changed: bool) {
+        use Rdna2Operand::{InlineInt, Sgpr};
+        let mut enc = Rdna2Encoder::new();
+        enc.s_mov_b32(16, InlineInt(0));
+        if vcc {
+            enc.v_mov_b32(1, InlineInt(4));
+        }
+        let header = enc.current_word_offset();
+        enc.s_add_u32(16, Sgpr(16), InlineInt(1));
+        let skip = if vcc {
+            enc.v_cmp_lt_u32(Sgpr(16), 1);
+            enc.s_cbranch_vccnz(0)
+        } else {
+            enc.s_cmp_lt_u32(Sgpr(16), InlineInt(4));
+            enc.s_cbranch_scc1(0)
+        };
+        // Preserve the predicate (four iterations) or extend the loop to five.
+        if !changed {
+            enc.s_mov_b32(17, InlineInt(7));
+        } else if vcc {
+            enc.v_cmp_eq_u32(Sgpr(16), 1);
+        } else {
+            enc.s_cmp_lt_u32(Sgpr(16), InlineInt(5));
+        }
+        enc.patch_sopp_branch(skip, enc.current_word_offset());
+        let back = if vcc {
+            enc.s_cbranch_vccnz(0)
+        } else {
+            enc.s_cbranch_scc1(0)
+        };
+        enc.patch_sopp_branch(back, header);
+        check_dowhile_output(name, enc, 1, 16);
+    }
+
+    #[test]
+    fn dowhile_scc_preserved_at_latch() {
+        check_dowhile_flag("scc_join", false, false);
+    }
+
+    #[test]
+    fn dowhile_vcc_preserved_at_latch() {
+        check_dowhile_flag("vcc_join", true, false);
+    }
+
+    #[test]
+    fn dowhile_scc_changed_at_latch() {
+        check_dowhile_flag("scc_changed", false, true);
+    }
+
+    #[test]
+    fn dowhile_vcc_changed_at_latch() {
+        check_dowhile_flag("vcc_changed", true, true);
+    }
+
+    fn check_dowhile_carried_flag(name: &str, vcc: bool) {
+        use Rdna2Operand::{InlineInt, Sgpr};
+        let mut enc = Rdna2Encoder::new();
+        enc.s_mov_b32(16, InlineInt(0));
+        if vcc {
+            enc.v_mov_b32(1, InlineInt(5));
+            enc.v_cmp_eq_u32(Sgpr(16), 1);
+        } else {
+            enc.s_cmp_lt_u32(Sgpr(16), InlineInt(0));
+        }
+        // False on entry, true on every back edge. Count 2, 3, 4, 5.
+        let header = enc.current_word_offset();
+        let skip = if vcc {
+            enc.s_cbranch_vccnz(0)
+        } else {
+            enc.s_cbranch_scc1(0)
+        };
+        enc.s_add_u32(16, Sgpr(16), InlineInt(1));
+        enc.patch_sopp_branch(skip, enc.current_word_offset());
+        enc.s_add_u32(16, Sgpr(16), InlineInt(1));
+        let back = if vcc {
+            enc.v_cmp_lt_u32(Sgpr(16), 1);
+            enc.s_cbranch_vccnz(0)
+        } else {
+            enc.s_cmp_lt_u32(Sgpr(16), InlineInt(5));
+            enc.s_cbranch_scc1(0)
+        };
+        enc.patch_sopp_branch(back, header);
+        check_dowhile_output(name, enc, 1, 16);
+    }
+
+    #[test]
+    fn dowhile_scc_carried_to_header() {
+        check_dowhile_carried_flag("scc_carry", false);
+    }
+
+    #[test]
+    fn dowhile_vcc_carried_to_header() {
+        check_dowhile_carried_flag("vcc_carry", true);
+    }
+
+    #[test]
+    fn dowhile_joins_forward_values_before_loop_carried_phi() {
+        let mut enc = Rdna2Encoder::new();
+        enc.s_mov_b32(16, Rdna2Operand::InlineInt(0));
+        enc.s_cmp_lt_u32(Rdna2Operand::Sgpr(16), Rdna2Operand::InlineInt(2));
+        let skip = enc.s_cbranch_scc0(0);
+        enc.s_mov_b32(16, Rdna2Operand::InlineInt(2));
+        let header = enc.current_word_offset();
+        enc.patch_sopp_branch(skip, header);
+        check_scalar_dowhile("forward_join", enc, header, None, 1);
+    }
+
+    #[test]
+    fn dowhile_multiple_guards_enter_the_same_header() {
+        use Rdna2Operand::{InlineInt, Sgpr};
+        for (name, count) in [("forward_guards", 2), ("forward_many", 6)] {
+            let mut enc = Rdna2Encoder::new();
+            enc.s_mov_b32(16, InlineInt(0));
+            let mut guards = Vec::new();
+            for _ in 0..count {
+                enc.s_cmp_lt_u32(Sgpr(16), InlineInt(2));
+                guards.push(enc.s_cbranch_scc1(0));
+            }
+            enc.s_mov_b32(16, InlineInt(2));
+            let header = enc.current_word_offset();
+            for guard in guards {
+                enc.patch_sopp_branch(guard, header);
+            }
+            check_scalar_dowhile(name, enc, header, None, count);
+        }
+    }
+
+    #[test]
+    fn dowhile_nested_loops_share_the_first_instruction() {
+        use Rdna2Operand::{InlineInt, Sgpr};
+        let mut enc = Rdna2Encoder::new();
+        enc.s_mov_b32(16, InlineInt(0));
+        enc.s_mov_b32(17, InlineInt(0));
+        let header = enc.current_word_offset();
+        for (reg, limit) in [(16, 4), (17, 2)] {
+            enc.s_add_u32(reg, Sgpr(reg), InlineInt(1));
+            enc.s_cmp_lt_u32(Sgpr(reg), InlineInt(limit));
+            let back = enc.s_cbranch_scc1(0);
+            enc.patch_sopp_branch(back, header);
+        }
+        enc.s_endpgm();
+        let compiled = compile_rdna2_to_spirv(
+            "shared_start",
+            ShaderStage::Compute,
+            [64, 1, 1],
+            vec![],
+            &enc.finish(),
+            WaveTarget::Wave32,
+            None,
+        )
+        .unwrap();
+        check_dowhile_cfg(&compiled, false, 2, 0, 2);
+    }
+
+    #[test]
+    fn dowhile_first_instruction_has_a_separate_entry() {
+        let mut enc = Rdna2Encoder::new();
+        enc.s_mov_b32(16, Rdna2Operand::InlineInt(5));
+        check_scalar_dowhile("entry_loop", enc, 0, None, 0);
+
+        // Invocation input v0 must also be carried on the back edge when written.
+        let mut enc = Rdna2Encoder::new();
+        enc.v_add_nc_u32(0, Rdna2Operand::InlineInt(1), 0);
+        enc.s_mov_b32(16, Rdna2Operand::InlineInt(5));
+        check_scalar_dowhile("entry_input", enc, 0, None, 0);
+    }
+
+    #[test]
+    fn dowhile_reversed() {
+        check_dowhile_variant("reversed", 1, 0, 1);
+    }
+
+    #[test]
+    fn dowhile_nested() {
+        check_dowhile_variant("nested", 2, 0, 2);
+    }
+
+    #[test]
+    fn dowhile_early_exit() {
+        check_dowhile_variant("early_exit", 1, 0, 2);
+    }
+
+    #[test]
+    fn dowhile_skip_body() {
+        check_dowhile_variant("skip_body", 1, 1, 2);
+    }
+
+    // Spec: https://gpuopen.com/download/rdna2-shader-instruction-set-architecture.pdf (SOPP)
+    fn check_dowhile_variant(variant: &str, loops: usize, selections: usize, conditionals: usize) {
+        let mut enc = Rdna2Encoder::new();
+        enc.buffer_load_dword(1, 0, 0, 0);
+        enc.v_mov_b32(2, Rdna2Operand::InlineFloatBits(0));
+        enc.s_mov_b32(16, Rdna2Operand::InlineInt(0));
+        let outer = enc.current_word_offset();
+        let reversed = variant == "reversed";
+        let mut exit = None;
+        let mut skip = None;
+        match variant {
+            "early_exit" => {
+                enc.s_cmp_lt_u32(Rdna2Operand::Sgpr(16), Rdna2Operand::InlineInt(2));
+                exit = Some(enc.s_cbranch_scc0(0));
+            }
+            "skip_body" => {
+                enc.s_cmp_lt_u32(Rdna2Operand::Sgpr(16), Rdna2Operand::InlineInt(1));
+                skip = Some(enc.s_cbranch_scc1(0));
+            }
+            "nested" => enc.s_mov_b32(17, Rdna2Operand::InlineInt(0)),
+            _ => {}
+        }
+        let inner = enc.current_word_offset();
+        enc.v_add_f32(2, Rdna2Operand::Vgpr(2), 1);
+        if variant == "nested" {
+            enc.s_add_u32(17, Rdna2Operand::Sgpr(17), Rdna2Operand::InlineInt(1));
+            enc.s_cmp_lt_u32(Rdna2Operand::Sgpr(17), Rdna2Operand::InlineInt(2));
+            let branch = enc.s_cbranch_scc1(0);
+            enc.patch_sopp_branch(branch, inner);
+        }
+        if let Some(branch) = skip {
+            enc.patch_sopp_branch(branch, enc.current_word_offset());
+        }
+        enc.s_add_u32(16, Rdna2Operand::Sgpr(16), Rdna2Operand::InlineInt(1));
+        let branch = if reversed {
+            enc.s_cmp_ge_i32(Rdna2Operand::Sgpr(16), Rdna2Operand::InlineInt(4));
+            enc.s_cbranch_scc0(0)
+        } else {
+            enc.s_cmp_lt_u32(Rdna2Operand::Sgpr(16), Rdna2Operand::InlineInt(4));
+            enc.s_cbranch_scc1(0)
+        };
+        enc.patch_sopp_branch(branch, outer);
+        if let Some(branch) = exit {
+            enc.patch_sopp_branch(branch, enc.current_word_offset());
+        }
+        enc.buffer_store_dword(2, 0, 4, 0);
+        enc.s_endpgm();
+        let bindings = (0..2)
+            .map(|binding| BindingDesc {
+                set: 0,
+                binding,
+                kind: BindingKind::StorageBufferF32 {
+                    readonly: binding == 0,
+                },
+                name: format!("buf{binding}"),
+            })
+            .collect();
+        let compiled = compile_rdna2_to_spirv(
+            variant,
+            ShaderStage::Compute,
+            [64, 1, 1],
+            bindings,
+            &enc.finish(),
+            WaveTarget::Wave32,
+            None,
+        )
+        .unwrap();
+        check_dowhile_cfg(&compiled, reversed, loops, selections, conditionals);
     }
 
     #[test]
