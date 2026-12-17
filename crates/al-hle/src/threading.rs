@@ -222,10 +222,15 @@ struct ConditionVariableState {
 }
 
 #[inline]
-fn addr_wait_shard(addr: u64) -> usize {
-    // Mix high and low address bits across 64 buckets.
+fn addr_bucket_index(addr: u64, shards: usize) -> usize {
+    // Mix high and low address bits across power-of-two shards.
     let mixed = addr ^ (addr >> 12) ^ (addr >> 24);
-    (mixed as usize) & (ADDRESS_WAIT_SHARDS - 1)
+    (mixed as usize) & (shards - 1)
+}
+
+#[inline]
+fn addr_wait_shard(addr: u64) -> usize {
+    addr_bucket_index(addr, ADDRESS_WAIT_SHARDS)
 }
 
 #[derive(Debug)]
@@ -584,7 +589,7 @@ pub struct ThreadingRuntime {
     thread_current_fiber: Mutex<HashMap<ThreadId, u64>>,
     tls: Arc<Mutex<TlsTable>>,
     fls: Arc<Mutex<FlsTable>>,
-    srw_locks: Mutex<BTreeMap<u64, Arc<SrwLockState>>>,
+    srw_locks: Vec<Mutex<BTreeMap<u64, Arc<SrwLockState>>>>,
     cond_vars: Mutex<BTreeMap<u64, Arc<ConditionVariableState>>>,
     init_onces: Mutex<BTreeMap<u64, Arc<InitOnceState>>>,
     addr_wait_shards: Vec<Mutex<BTreeMap<u64, VecDeque<Arc<WaiterNode>>>>>,
@@ -605,8 +610,10 @@ impl ThreadingRuntime {
     #[must_use]
     pub fn new(next_handle: Arc<AtomicU64>) -> Self {
         let mut addr_wait_shards = Vec::with_capacity(ADDRESS_WAIT_SHARDS);
+        let mut srw_locks = Vec::with_capacity(ADDRESS_WAIT_SHARDS);
         for _ in 0..ADDRESS_WAIT_SHARDS {
             addr_wait_shards.push(Mutex::new(BTreeMap::new()));
+            srw_locks.push(Mutex::new(BTreeMap::new()));
         }
         Self {
             next_handle,
@@ -624,7 +631,7 @@ impl ThreadingRuntime {
                 next_slot: 0,
                 ..FlsTable::default()
             })),
-            srw_locks: Mutex::new(BTreeMap::new()),
+            srw_locks,
             cond_vars: Mutex::new(BTreeMap::new()),
             init_onces: Mutex::new(BTreeMap::new()),
             addr_wait_shards,
@@ -1150,8 +1157,8 @@ impl ThreadingRuntime {
     }
 
     fn get_or_create_srw(&self, lock_addr: u64) -> Arc<SrwLockState> {
-        let mut map = self
-            .srw_locks
+        let shard = addr_bucket_index(lock_addr, self.srw_locks.len());
+        let mut map = self.srw_locks[shard]
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         map.entry(lock_addr)

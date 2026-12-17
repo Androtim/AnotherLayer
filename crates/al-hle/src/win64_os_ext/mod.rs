@@ -307,9 +307,21 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
         ) => Some(ImportResolution::HleImplemented),
         (
             "ole32.dll" | "combase.dll",
-            "CoInitialize" | "CoInitializeEx" | "CoUninitialize" | "RoInitialize"
-            | "RoUninitialize" | "CoTaskMemAlloc" | "CoTaskMemRealloc" | "CoTaskMemFree"
-            | "CoCreateGuid" | "StringFromGUID2" | "PropVariantClear" | "CoCreateInstance",
+            "CoInitialize"
+            | "CoInitializeEx"
+            | "CoUninitialize"
+            | "RoInitialize"
+            | "RoUninitialize"
+            | "RoGetActivationFactory"
+            | "CoIncrementMTAUsage"
+            | "CoDecrementMTAUsage"
+            | "CoTaskMemAlloc"
+            | "CoTaskMemRealloc"
+            | "CoTaskMemFree"
+            | "CoCreateGuid"
+            | "StringFromGUID2"
+            | "PropVariantClear"
+            | "CoCreateInstance",
         ) => Some(ImportResolution::HleImplemented),
         ("shell32.dll", "SHGetKnownFolderPath" | "SHGetFolderPathW" | "CommandLineToArgvW") => {
             Some(ImportResolution::HleImplemented)
@@ -2376,5 +2388,78 @@ mod tests {
             assert_eq!(pv, [0u8; 24]);
         }
         assert_eq!(default_os_ext().com.active_alloc_count(), base_allocs);
+    }
+
+    #[test]
+    fn ro_get_activation_factory_handles_nulls_and_returns_classnotreg() {
+        assert_eq!(
+            classify_win64_os_symbol("combase.dll", "RoGetActivationFactory"),
+            Some(ImportResolution::HleImplemented)
+        );
+        assert_eq!(
+            classify_win64_os_symbol("ole32.dll", "RoGetActivationFactory"),
+            Some(ImportResolution::HleImplemented)
+        );
+        let addr_combase = lookup_win64_os_export("combase.dll", "RoGetActivationFactory")
+            .expect("combase!RoGetActivationFactory");
+        let addr_ole32 = lookup_win64_os_export("ole32.dll", "RoGetActivationFactory")
+            .expect("ole32!RoGetActivationFactory");
+        assert_eq!(addr_combase, addr_ole32);
+
+        let ro_get: abi_fn!(fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32) =
+            unsafe { std::mem::transmute(addr_combase as usize) };
+        let iid = Guid::new(0x0000_0035, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
+        let mut out: *mut c_void = 1usize as *mut c_void;
+        unsafe {
+            assert_eq!(
+                ro_get(std::ptr::null_mut(), &iid, std::ptr::null_mut()),
+                E_POINTER
+            );
+            assert_eq!(ro_get(std::ptr::null_mut(), &iid, &mut out), E_INVALIDARG);
+            assert!(out.is_null());
+
+            let class_name = wide_z("Windows.UI.ViewManagement.UISettings");
+            let mut hstr: *mut c_void = std::ptr::null_mut();
+            let create_str: abi_fn!(fn(*const u16, u32, *mut *mut c_void) -> i32) =
+                std::mem::transmute(
+                    lookup_win64_os_export("combase.dll", "WindowsCreateString").unwrap() as usize,
+                );
+            let del_str: abi_fn!(fn(*mut c_void) -> i32) = std::mem::transmute(
+                lookup_win64_os_export("combase.dll", "WindowsDeleteString").unwrap() as usize,
+            );
+            assert_eq!(
+                create_str(
+                    class_name.as_ptr(),
+                    (class_name.len() - 1) as u32,
+                    &mut hstr
+                ),
+                S_OK
+            );
+            out = 1usize as *mut c_void;
+            assert_eq!(ro_get(hstr, &iid, &mut out), REGDB_E_CLASSNOTREG);
+            assert!(out.is_null());
+            assert_eq!(del_str(hstr), S_OK);
+        }
+
+        let inc_mta: abi_fn!(fn(*mut *mut c_void) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("combase.dll", "CoIncrementMTAUsage")
+                    .expect("combase!CoIncrementMTAUsage") as usize,
+            )
+        };
+        let dec_mta: abi_fn!(fn(*mut c_void) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("ole32.dll", "CoDecrementMTAUsage")
+                    .expect("ole32!CoDecrementMTAUsage") as usize,
+            )
+        };
+        unsafe {
+            assert_eq!(inc_mta(std::ptr::null_mut()), E_INVALIDARG);
+            let mut cookie = std::ptr::null_mut();
+            assert_eq!(inc_mta(&mut cookie), S_OK);
+            assert!(!cookie.is_null());
+            assert_eq!(dec_mta(cookie), S_OK);
+            assert_eq!(dec_mta(cookie), E_INVALIDARG);
+        }
     }
 }

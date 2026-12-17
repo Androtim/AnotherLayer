@@ -937,6 +937,14 @@ fn is_known_crt_data_export(canonical_dll: &str, sym_name: &str) -> bool {
 /// an implementation for `(canonical_dll, sym_name)` (used by cross-platform `--inspect-only`).
 #[must_use]
 pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> bool {
+    if al_hle::win64_os_ext::lookup_win64_os_export(canonical_dll, sym_name).is_some()
+        || (canonical_dll == "kernelbase.dll"
+            && al_hle::win64_os_ext::lookup_win64_os_export("kernel32.dll", sym_name).is_some())
+        || (canonical_dll == "wsock32.dll"
+            && al_hle::win64_os_ext::lookup_win64_os_export("ws2_32.dll", sym_name).is_some())
+    {
+        return true;
+    }
     match canonical_dll {
         "kernel32.dll" | "kernelbase.dll" => matches!(
             sym_name,
@@ -1273,6 +1281,7 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "DispatchMessageA"
                 | "DispatchMessageW"
                 | "EndPaint"
+                | "EnumDisplaySettingsW"
                 | "GetAsyncKeyState"
                 | "GetClientRect"
                 | "GetCursorPos"
@@ -1585,11 +1594,17 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
         "ole32.dll" | "combase.dll" => matches!(
             sym_name,
             "CoCreateInstance"
+                | "CoDecrementMTAUsage"
+                | "CoIncrementMTAUsage"
                 | "CoInitialize"
                 | "CoInitializeEx"
                 | "CoTaskMemAlloc"
                 | "CoTaskMemFree"
+                | "CoTaskMemRealloc"
                 | "CoUninitialize"
+                | "RoGetActivationFactory"
+                | "RoInitialize"
+                | "RoUninitialize"
         ),
         "shell32.dll" => sym_name == "CommandLineToArgvW",
         "bcrypt.dll" => sym_name == "BCryptGenRandom",
@@ -6360,9 +6375,25 @@ mod tests {
                     "tanh",
                 ],
             ),
-            ("USER32.dll", &["IsIconic", "SystemParametersInfoW"]),
+            (
+                "USER32.dll",
+                &["IsIconic", "SystemParametersInfoW", "EnumDisplaySettingsW"],
+            ),
             ("GDI32.dll", &["StretchDIBits"]),
             ("ole32.dll", &["CoCreateInstance"]),
+            (
+                "combase.dll",
+                &[
+                    "RoGetActivationFactory",
+                    "CoTaskMemRealloc",
+                    "CoIncrementMTAUsage",
+                    "CoDecrementMTAUsage",
+                ],
+            ),
+            (
+                "api-ms-win-core-winrt-l1-1-0.dll",
+                &["RoInitialize", "RoGetActivationFactory"],
+            ),
         ];
         for &(dll, syms) in pairs {
             let canon = canonical_module_name(dll);
@@ -8452,6 +8483,178 @@ mod tests {
             assert_eq!(rep.wx_violations, 0);
             assert_eq!(rep.inspection.linux_unresolved_imports, 0);
             let _ = std::fs::remove_dir_all(&shader_dir);
+        }
+
+        #[test]
+        fn linux_x86_64_pe64_heap_preserves_lasterror_cwd_temp_appdata_and_winrt_e2e() {
+            let (mut img, slots) = build_custom_pe64(
+                &[
+                    (
+                        "KERNEL32.dll",
+                        &[
+                            "CreateDirectoryW",
+                            "GetLastError",
+                            "GetProcessHeap",
+                            "HeapAlloc",
+                            "HeapReAlloc",
+                            "HeapFree",
+                            "GetCurrentDirectoryW",
+                            "GetTempPathW",
+                            "GetEnvironmentVariableW",
+                            "LoadLibraryW",
+                            "GetProcAddress",
+                            "ExitProcess",
+                        ],
+                    ),
+                    ("SHELL32.dll", &["SHGetKnownFolderPath"]),
+                    ("ole32.dll", &["CoTaskMemFree"]),
+                ],
+                None,
+            );
+            let kiat = |sym: &str| slots[&("KERNEL32.dll".to_owned(), sym.to_owned())];
+            let siat = |sym: &str| slots[&("SHELL32.dll".to_owned(), sym.to_owned())];
+            let oiat = |sym: &str| slots[&("ole32.dll".to_owned(), sym.to_owned())];
+
+            write_utf16_z(&mut img, 0x2200, r"\\?\C:\Users");
+            write_utf16_z(&mut img, 0x2240, "APPDATA");
+            write_utf16_z(&mut img, 0x2260, "combase.dll");
+            write_cstr(&mut img, 0x2280, "CoIncrementMTAUsage");
+            write_cstr(&mut img, 0x22A0, "RoGetActivationFactory");
+            // FOLDERID_RoamingAppData ({3EB685DB-65F9-4CF6-A03A-E3EF65729F3D})
+            let folder_id_roaming: [u8; 16] = [
+                0xDB, 0x85, 0xB6, 0x3E, 0xF9, 0x65, 0xF6, 0x4C, 0xA0, 0x3A, 0xE3, 0xEF, 0x65, 0x72,
+                0x9F, 0x3D,
+            ];
+            img[0x22C0..0x22D0].copy_from_slice(&folder_id_roaming);
+
+            let code_len = {
+                let mut asm = X64Asm::new(&mut img, 0x1000, 0x1000);
+                let frame = 0x48u32;
+                emit_prolog(&mut asm, frame);
+
+                // 1. CreateDirectoryW("\\?\C:\Users") fails because pre-seeded -> LastError 183
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x2200);
+                asm.emit(&[0x31, 0xD2]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("CreateDirectoryW"));
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x85, 1);
+
+                // 2. HeapAlloc -> HeapReAlloc -> HeapFree must preserve LastError == 183
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("GetProcessHeap"));
+                asm.emit(&[0x48, 0x89, 0xC3, 0x48, 0x85, 0xDB]);
+                asm.jcc_fail(0x84, 2);
+
+                asm.emit(&[0x48, 0x89, 0xD9, 0xBA, 8, 0, 0, 0, 0x41, 0xB8, 64, 0, 0, 0]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("HeapAlloc"));
+                asm.emit(&[0x48, 0x89, 0xC6, 0x48, 0x85, 0xF6]);
+                asm.jcc_fail(0x84, 3);
+
+                asm.emit(&[
+                    0x48, 0x89, 0xD9, 0xBA, 8, 0, 0, 0, 0x49, 0x89, 0xF0, 0x41, 0xB9, 128, 0, 0, 0,
+                ]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("HeapReAlloc"));
+                asm.emit(&[0x48, 0x89, 0xC6, 0x48, 0x85, 0xF6]);
+                asm.jcc_fail(0x84, 4);
+
+                asm.emit(&[0x48, 0x89, 0xD9, 0x31, 0xD2, 0x49, 0x89, 0xF0]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("HeapFree"));
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x84, 5);
+
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("GetLastError"));
+                asm.emit(&[0x3D, 0xB7, 0, 0, 0]); // ERROR_ALREADY_EXISTS == 183
+                asm.jcc_fail(0x85, 6);
+
+                // 3. GetCurrentDirectoryW starts with "<drive>:", not POSIX '/'
+                asm.emit(&[0xB9, 0, 1, 0, 0]);
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x15], 0x3100);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("GetCurrentDirectoryW"));
+                asm.emit(&[0x83, 0xF8, 3]);
+                asm.jcc_fail(0x8C, 7);
+                asm.emit_rip_disp32(&[0x0F, 0xB7, 0x05], 0x3100);
+                asm.emit(&[0x3D, b'/', 0, 0, 0]);
+                asm.jcc_fail(0x84, 8);
+                asm.emit_rip_disp32(&[0x0F, 0xB7, 0x05], 0x3102);
+                asm.emit(&[0x3D, b':', 0, 0, 0]);
+                asm.jcc_fail(0x85, 9);
+
+                // 4. GetTempPathW returns "C:\..."
+                asm.emit(&[0xB9, 0, 1, 0, 0]);
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x15], 0x3100);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("GetTempPathW"));
+                asm.emit(&[0x83, 0xF8, 4]);
+                asm.jcc_fail(0x8C, 10);
+                asm.emit_rip_disp32(&[0x0F, 0xB7, 0x05], 0x3100);
+                asm.emit(&[0x3D, b'C', 0, 0, 0]);
+                asm.jcc_fail(0x85, 11);
+
+                // 5. GetEnvironmentVariableW("APPDATA") returns "C:\Users\AnotherLayer\AppData\Roaming"
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x2240);
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x15], 0x3100);
+                asm.emit(&[0x41, 0xB8, 0, 1, 0, 0]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("GetEnvironmentVariableW"));
+                asm.emit(&[0x83, 0xF8, 10]);
+                asm.jcc_fail(0x8C, 12);
+                asm.emit_rip_disp32(&[0x0F, 0xB7, 0x05], 0x3100);
+                asm.emit(&[0x3D, b'C', 0, 0, 0]);
+                asm.jcc_fail(0x85, 13);
+
+                // 6. LoadLibraryW("combase.dll") + CoIncrementMTAUsage + RoGetActivationFactory
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x2260);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("LoadLibraryW"));
+                asm.emit(&[0x48, 0x89, 0xC3, 0x48, 0x85, 0xDB]);
+                asm.jcc_fail(0x84, 14);
+
+                asm.emit(&[0x48, 0x89, 0xD9]);
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x15], 0x2280);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("GetProcAddress"));
+                asm.emit(&[0x48, 0x85, 0xC0]);
+                asm.jcc_fail(0x84, 15);
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x3400);
+                asm.emit(&[0xFF, 0xD0, 0x85, 0xC0]); // call CoIncrementMTAUsage; cmp 0
+                asm.jcc_fail(0x85, 16);
+                asm.emit_rip_disp32(&[0x48, 0x8B, 0x05], 0x3400);
+                asm.emit(&[0x48, 0x85, 0xC0]);
+                asm.jcc_fail(0x84, 17);
+
+                asm.emit(&[0x48, 0x89, 0xD9]);
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x15], 0x22A0);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("GetProcAddress"));
+                asm.emit(&[0x48, 0x85, 0xC0]);
+                asm.jcc_fail(0x84, 18);
+
+                // 7. SHGetKnownFolderPath -> CoTaskMemFree
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x22C0);
+                asm.emit(&[0x31, 0xD2, 0x45, 0x31, 0xC0]);
+                asm.emit_rip_disp32(&[0x4C, 0x8D, 0x0D], 0x3408);
+                asm.emit_rip_disp32(&[0xFF, 0x15], siat("SHGetKnownFolderPath"));
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x85, 19);
+                asm.emit_rip_disp32(&[0x48, 0x8B, 0x0D], 0x3408);
+                asm.emit(&[0x48, 0x85, 0xC9]);
+                asm.jcc_fail(0x84, 20);
+                asm.emit_rip_disp32(&[0xFF, 0x15], oiat("CoTaskMemFree"));
+
+                asm.emit(&[0xB9, 91, 0, 0, 0]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("ExitProcess"));
+                emit_ret_code(&mut asm, frame, 0);
+                emit_fail_blocks(&mut asm, frame);
+                asm.cursor as u32
+            };
+            write_u32(&mut img, 0x5004, 0x1000 + code_len);
+
+            let cfg = ExternalExecConfig {
+                live_gpu: false,
+                host_dx_passthrough: false,
+                ..ExternalExecConfig::default()
+            };
+            let rep =
+                execute_external_pe64_bytes(&img, "entry91_probe.exe", "entry91_probe.exe", &cfg)
+                    .expect("Linux Entry91 Win32 LastError/CWD/Temp/WinRT/CoTaskMem E2E succeeds");
+            assert!(rep.native_executed);
+            assert_eq!(rep.guest_exit_code, 91);
+            assert_eq!(rep.wx_violations, 0);
+            assert_eq!(rep.inspection.linux_unresolved_imports, 0);
         }
     }
 

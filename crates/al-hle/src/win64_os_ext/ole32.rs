@@ -11,7 +11,7 @@ use crate::d3d12_com::Guid;
 use al_core::{FlightRecorder, HleCallDisposition};
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -78,6 +78,8 @@ thread_local! {
 #[derive(Debug)]
 pub struct ComRuntimeState {
     allocations: Mutex<BTreeMap<usize, TaskMemAlloc>>,
+    mta_cookies: Mutex<BTreeSet<usize>>,
+    next_mta_cookie: AtomicU64,
     total_allocated_bytes: AtomicU64,
     init_calls: AtomicU64,
     uninit_calls: AtomicU64,
@@ -112,6 +114,8 @@ impl ComRuntimeState {
     pub fn new() -> Self {
         Self {
             allocations: Mutex::new(BTreeMap::new()),
+            mta_cookies: Mutex::new(BTreeSet::new()),
+            next_mta_cookie: AtomicU64::new(0x4D54_0001),
             total_allocated_bytes: AtomicU64::new(0),
             init_calls: AtomicU64::new(0),
             uninit_calls: AtomicU64::new(0),
@@ -482,6 +486,103 @@ impl ComRuntimeState {
         }
         REGDB_E_CLASSNOTREG
     }
+
+    /// Handles WinRT `RoGetActivationFactory`.
+    ///
+    /// # Safety
+    /// If non-null and in user address space (`>= 0x10000`), `factory` must be writable and `riid`
+    /// must point to 16 readable GUID bytes.
+    pub unsafe fn ro_get_activation_factory(
+        &self,
+        activatable_class_id: *mut c_void,
+        riid: *const Guid,
+        factory: *mut *mut c_void,
+        recorder: Option<&FlightRecorder>,
+    ) -> i32 {
+        if !factory.is_null() && (factory as usize) >= 0x10000 {
+            // SAFETY: Validated non-null writable guest pointer above.
+            unsafe { *factory = std::ptr::null_mut() };
+        }
+        if let Some(rec) = recorder {
+            rec.record_hle_call(
+                COMBASE_DLL,
+                "RoGetActivationFactory",
+                HleCallDisposition::Handled,
+            );
+        }
+        if factory.is_null() || (factory as usize) < 0x10000 {
+            return E_POINTER;
+        }
+        if activatable_class_id.is_null()
+            || (activatable_class_id as usize) < 0x10000
+            || riid.is_null()
+            || (riid as usize) < 0x10000
+        {
+            return E_INVALIDARG;
+        }
+        // SAFETY: Caller supplies a valid guest `IID` pointer checked above.
+        if unsafe { read_guid_unaligned(riid) }.is_none() {
+            return E_INVALIDARG;
+        }
+        REGDB_E_CLASSNOTREG
+    }
+
+    /// Handles `CoIncrementMTAUsage`.
+    ///
+    /// # Safety
+    /// If non-null and in user address space (`>= 0x10000`), `p_cookie` must be writable.
+    pub unsafe fn co_increment_mta_usage(
+        &self,
+        p_cookie: *mut *mut c_void,
+        recorder: Option<&FlightRecorder>,
+    ) -> i32 {
+        if let Some(rec) = recorder {
+            rec.record_hle_call(
+                COMBASE_DLL,
+                "CoIncrementMTAUsage",
+                HleCallDisposition::Handled,
+            );
+        }
+        if p_cookie.is_null() || (p_cookie as usize) < 0x10000 {
+            return E_INVALIDARG;
+        }
+        let cookie = self.next_mta_cookie.fetch_add(1, Ordering::Relaxed) as usize;
+        self.mta_cookies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(cookie);
+        // SAFETY: Validated non-null writable guest pointer above.
+        unsafe { *p_cookie = cookie as *mut c_void };
+        S_OK
+    }
+
+    /// Handles `CoDecrementMTAUsage`.
+    pub fn co_decrement_mta_usage(
+        &self,
+        cookie: *mut c_void,
+        recorder: Option<&FlightRecorder>,
+    ) -> i32 {
+        if let Some(rec) = recorder {
+            rec.record_hle_call(
+                COMBASE_DLL,
+                "CoDecrementMTAUsage",
+                HleCallDisposition::Handled,
+            );
+        }
+        if cookie.is_null() {
+            return E_INVALIDARG;
+        }
+        let removed = self
+            .mta_cookies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&(cookie as usize));
+        if removed {
+            S_OK
+        } else {
+            E_INVALIDARG
+        }
+    }
 }
 
 // ---- Win64 ABI Exports ----
@@ -510,6 +611,28 @@ win64_abi_fn!(hle_ro_initialize(init_type: u32) -> i32 {
 win64_abi_fn!(hle_ro_uninitialize() -> () {
     let ctx = default_os_ext();
     ctx.com.ro_uninitialize(ctx.recorder());
+});
+
+win64_abi_fn!(hle_ro_get_activation_factory(
+    activatable_class_id: *mut c_void,
+    riid: *const Guid,
+    factory: *mut *mut c_void,
+) -> i32 {
+    let ctx = default_os_ext();
+    unsafe {
+        ctx.com
+            .ro_get_activation_factory(activatable_class_id, riid, factory, ctx.recorder())
+    }
+});
+
+win64_abi_fn!(hle_co_increment_mta_usage(p_cookie: *mut *mut c_void) -> i32 {
+    let ctx = default_os_ext();
+    unsafe { ctx.com.co_increment_mta_usage(p_cookie, ctx.recorder()) }
+});
+
+win64_abi_fn!(hle_co_decrement_mta_usage(cookie: *mut c_void) -> i32 {
+    let ctx = default_os_ext();
+    ctx.com.co_decrement_mta_usage(cookie, ctx.recorder())
 });
 
 win64_abi_fn!(hle_co_task_mem_alloc(cb: usize) -> *mut c_void {
@@ -607,6 +730,15 @@ pub(super) fn lookup_export(dll: &str, sym: &str) -> Option<u64> {
         ("ole32.dll" | "combase.dll", "RoInitialize") => hle_ro_initialize as *const () as usize,
         ("ole32.dll" | "combase.dll", "RoUninitialize") => {
             hle_ro_uninitialize as *const () as usize
+        }
+        ("ole32.dll" | "combase.dll", "RoGetActivationFactory") => {
+            hle_ro_get_activation_factory as *const () as usize
+        }
+        ("ole32.dll" | "combase.dll", "CoIncrementMTAUsage") => {
+            hle_co_increment_mta_usage as *const () as usize
+        }
+        ("ole32.dll" | "combase.dll", "CoDecrementMTAUsage") => {
+            hle_co_decrement_mta_usage as *const () as usize
         }
         ("ole32.dll" | "combase.dll", "CoTaskMemAlloc") => {
             hle_co_task_mem_alloc as *const () as usize

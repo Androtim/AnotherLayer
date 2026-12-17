@@ -6,6 +6,7 @@
 //! - Sanitized OrviaKnowledge v0.1 JSON record (`knowledge-record.schema.json`)
 
 use crate::{build_info, AlError, HostCpuFeatures};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
@@ -16,6 +17,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Current telemetry summary schema version.
 pub const TELEMETRY_SCHEMA_VERSION: u32 = 1;
+
+const HLE_SYMBOL_SHARDS: usize = 64;
 
 /// Execution provenance classification — synthetic, local recon, and live hardware runs
 /// are explicitly separated and never conflated.
@@ -1075,6 +1078,10 @@ struct FlightRecorderInner {
     rows_lost: AtomicU64,
     start_ns: u64,
     state: Mutex<FlightRecorderState>,
+    hle_calls_handled: AtomicU64,
+    hle_calls_stubbed: AtomicU64,
+    hle_calls_unhandled: AtomicU64,
+    hle_symbol_shards: Vec<Mutex<BTreeMap<String, ImportCallCounts>>>,
 }
 
 /// Thread-safe, lossless flight recorder enforcing `rows_lost == 0`.
@@ -1087,6 +1094,10 @@ impl FlightRecorder {
     /// Creates a new lossless `FlightRecorder` initialized with verified provenance metadata.
     #[must_use]
     pub fn new(provenance: ProvenanceMetadata) -> Self {
+        let mut hle_symbol_shards = Vec::with_capacity(HLE_SYMBOL_SHARDS);
+        for _ in 0..HLE_SYMBOL_SHARDS {
+            hle_symbol_shards.push(Mutex::new(BTreeMap::new()));
+        }
         Self {
             inner: Arc::new(FlightRecorderInner {
                 next_seq: AtomicU64::new(1),
@@ -1101,6 +1112,10 @@ impl FlightRecorder {
                     frame_times_ms: Vec::new(),
                     events: Vec::new(),
                 }),
+                hle_calls_handled: AtomicU64::new(0),
+                hle_calls_stubbed: AtomicU64::new(0),
+                hle_calls_unhandled: AtomicU64::new(0),
+                hle_symbol_shards,
             }),
         }
     }
@@ -1625,22 +1640,54 @@ impl FlightRecorder {
 
     /// Records an import call disposition for `"dll!symbol"`.
     pub fn record_hle_call(&self, dll: &str, symbol: &str, disposition: HleCallDisposition) {
-        let mut state = self.lock_state();
         match disposition {
-            HleCallDisposition::Handled => state.hle.import_calls_handled += 1,
-            HleCallDisposition::Stubbed => state.hle.import_calls_stubbed += 1,
-            HleCallDisposition::Unhandled => state.hle.import_calls_unhandled += 1,
+            HleCallDisposition::Handled => {
+                self.inner.hle_calls_handled.fetch_add(1, Ordering::Relaxed);
+            }
+            HleCallDisposition::Stubbed => {
+                self.inner.hle_calls_stubbed.fetch_add(1, Ordering::Relaxed);
+            }
+            HleCallDisposition::Unhandled => {
+                self.inner
+                    .hle_calls_unhandled
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         }
-        let key = format!(
-            "{}!{}",
-            sanitize_identifier(dll),
-            sanitize_identifier(symbol)
-        );
-        let entry = state.hle.per_symbol_calls.entry(key).or_default();
-        match disposition {
-            HleCallDisposition::Handled => entry.handled += 1,
-            HleCallDisposition::Stubbed => entry.stubbed += 1,
-            HleCallDisposition::Unhandled => entry.unhandled += 1,
+        let dll_clean = sanitize_identifier_cow(dll);
+        let sym_clean = sanitize_identifier_cow(symbol);
+        let total_len = dll_clean.len() + 1 + sym_clean.len();
+        let mut stack_buf = [0u8; 256];
+        let mut heap_key = String::new();
+        let key_str: &str = if total_len <= stack_buf.len() {
+            let d = dll_clean.as_bytes();
+            let s = sym_clean.as_bytes();
+            stack_buf[..d.len()].copy_from_slice(d);
+            stack_buf[d.len()] = b'!';
+            stack_buf[d.len() + 1..total_len].copy_from_slice(s);
+            // SAFETY: `dll_clean`, `'!'`, and `sym_clean` are valid UTF-8 slices.
+            unsafe { std::str::from_utf8_unchecked(&stack_buf[..total_len]) }
+        } else {
+            heap_key.reserve(total_len);
+            heap_key.push_str(&dll_clean);
+            heap_key.push('!');
+            heap_key.push_str(&sym_clean);
+            &heap_key
+        };
+
+        let shard = hle_shard_index(key_str);
+        let mut map = self.inner.hle_symbol_shards[shard]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = map.get_mut(key_str) {
+            record_symbol_disposition(entry, disposition);
+        } else {
+            let owned = if heap_key.is_empty() {
+                key_str.to_owned()
+            } else {
+                heap_key
+            };
+            let entry = map.entry(owned).or_default();
+            record_symbol_disposition(entry, disposition);
         }
     }
 
@@ -1683,19 +1730,50 @@ impl FlightRecorder {
     /// tail events for summary dashboards.
     #[must_use]
     pub fn snapshot(&self, max_recent_events: usize) -> TelemetrySnapshot {
-        let state = self.lock_state();
-        let total = state.events.len();
-        let start = total.saturating_sub(max_recent_events);
+        let (provenance, loader, memory, rhi, mut hle, event_count, recent_events) = {
+            let state = self.lock_state();
+            let total = state.events.len();
+            let start = total.saturating_sub(max_recent_events);
+            (
+                state.provenance.clone(),
+                state.loader,
+                state.memory.clone(),
+                state.rhi,
+                state.hle.clone(),
+                total as u64,
+                state.events[start..].to_vec(),
+            )
+        };
+        hle.import_calls_handled = hle
+            .import_calls_handled
+            .saturating_add(self.inner.hle_calls_handled.load(Ordering::Relaxed));
+        hle.import_calls_stubbed = hle
+            .import_calls_stubbed
+            .saturating_add(self.inner.hle_calls_stubbed.load(Ordering::Relaxed));
+        hle.import_calls_unhandled = hle
+            .import_calls_unhandled
+            .saturating_add(self.inner.hle_calls_unhandled.load(Ordering::Relaxed));
+        for shard in &self.inner.hle_symbol_shards {
+            let guard = shard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (sym, cnt) in guard.iter() {
+                let dst = hle.per_symbol_calls.entry(sym.clone()).or_default();
+                dst.handled += cnt.handled;
+                dst.stubbed += cnt.stubbed;
+                dst.unhandled += cnt.unhandled;
+            }
+        }
         TelemetrySnapshot {
             schema_version: TELEMETRY_SCHEMA_VERSION,
             rows_lost: self.rows_lost(),
-            event_count: total as u64,
-            provenance: state.provenance.clone(),
-            loader: state.loader,
-            memory: state.memory.clone(),
-            rhi: state.rhi,
-            hle: state.hle.clone(),
-            recent_events: state.events[start..].to_vec(),
+            event_count,
+            provenance,
+            loader,
+            memory,
+            rhi,
+            hle,
+            recent_events,
         }
     }
 
@@ -1787,15 +1865,38 @@ pub fn sanitize_label(input: &str) -> String {
         .to_owned()
 }
 
-fn sanitize_identifier(input: &str) -> String {
+#[inline]
+fn record_symbol_disposition(entry: &mut ImportCallCounts, disposition: HleCallDisposition) {
+    match disposition {
+        HleCallDisposition::Handled => entry.handled += 1,
+        HleCallDisposition::Stubbed => entry.stubbed += 1,
+        HleCallDisposition::Unhandled => entry.unhandled += 1,
+    }
+}
+
+#[inline]
+fn hle_shard_index(key: &str) -> usize {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in key.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    ((hash ^ (hash >> 16)) as usize) & (HLE_SYMBOL_SHARDS - 1)
+}
+
+fn sanitize_identifier_cow(input: &str) -> Cow<'_, str> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
-        return "unnamed".to_owned();
+        return Cow::Borrowed("unnamed");
     }
     if trimmed.contains(":\\") || trimmed.starts_with('/') || trimmed.contains(":/") {
-        return sanitize_label(trimmed);
+        return Cow::Owned(sanitize_label(trimmed));
     }
-    trimmed.to_owned()
+    Cow::Borrowed(trimmed)
+}
+
+fn sanitize_identifier(input: &str) -> String {
+    sanitize_identifier_cow(input).into_owned()
 }
 
 fn sanitize_message(input: &str) -> String {
@@ -2032,5 +2133,36 @@ mod tests {
         let jsonl = rec.to_jsonl();
         assert!(!jsonl.contains("D:\\Private"));
         assert!(jsonl.contains("demo.exe"));
+    }
+
+    #[test]
+    fn sharded_hle_call_recorder_aggregates_counts_and_sanitizes_long_keys() {
+        let rec = FlightRecorder::new(ProvenanceMetadata::new(
+            "unit.exe",
+            "AnotherLayer",
+            "abc123",
+            HostCpuFeatures::default(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+        for _ in 0..32 {
+            rec.record_hle_call("KERNEL32.dll", "TlsGetValue", HleCallDisposition::Handled);
+        }
+        rec.record_hle_call(r"C:\secret\vendor.dll", "Init", HleCallDisposition::Stubbed);
+        let long_sym = "S".repeat(300);
+        rec.record_hle_call("USER32.dll", &long_sym, HleCallDisposition::Unhandled);
+        rec.record_hle_call("USER32.dll", &long_sym, HleCallDisposition::Unhandled);
+
+        let snap = rec.snapshot(8);
+        assert_eq!(snap.hle.import_calls_handled, 32);
+        assert_eq!(snap.hle.import_calls_stubbed, 1);
+        assert_eq!(snap.hle.import_calls_unhandled, 2);
+        assert_eq!(
+            snap.hle.per_symbol_calls["KERNEL32.dll!TlsGetValue"].handled,
+            32
+        );
+        assert_eq!(snap.hle.per_symbol_calls["vendor.dll!Init"].stubbed, 1);
+        let long_key = format!("USER32.dll!{long_sym}");
+        assert_eq!(snap.hle.per_symbol_calls[&long_key].unhandled, 2);
     }
 }

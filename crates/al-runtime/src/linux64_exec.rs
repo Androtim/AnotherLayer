@@ -363,6 +363,16 @@ struct CrtDataExports {
     lconv_buf: Pin<Box<[usize; 14]>>,
 }
 
+const HEAP_ALLOC_SHARDS: usize = 64;
+const INVALID_GUEST_HOST_PATH: &str = "/__al_invalid_guest_path__";
+static NEXT_SANDBOX_C_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn heap_shard_index(addr: usize) -> usize {
+    let mixed = addr ^ (addr >> 12) ^ (addr >> 20);
+    mixed & (HEAP_ALLOC_SHARDS - 1)
+}
+
 type SuspendedResumeSignal = Arc<(Mutex<bool>, Condvar)>;
 
 unsafe impl Send for CrtDataExports {}
@@ -398,6 +408,8 @@ struct LinuxExecEnv {
     threading: Arc<ThreadingRuntime>,
     async_io: Arc<AsyncIoManager>,
     vfs: Arc<VfsRouter>,
+    sandbox_c_root: Option<PathBuf>,
+    guest_cwd: Mutex<String>,
     windows: Arc<WindowRuntime>,
     winsock: Arc<WinsockSandbox>,
     d3d12_com: Arc<D3D12ComBridge>,
@@ -411,7 +423,7 @@ struct LinuxExecEnv {
     crt_streams: Mutex<BTreeMap<usize, CrtStreamState>>,
     next_crt_fd: AtomicI32,
     next_luid_seq: AtomicU64,
-    heap_allocs: Mutex<BTreeMap<usize, HeapAllocEntry>>,
+    heap_allocs: Vec<Mutex<BTreeMap<usize, HeapAllocEntry>>>,
     custom_heaps: Mutex<BTreeSet<u64>>,
     files: Mutex<BTreeMap<u64, Arc<Mutex<LinuxOpenFile>>>>,
     named_pipes: Mutex<BTreeMap<u64, Arc<LinuxPipeState>>>,
@@ -470,17 +482,21 @@ impl Drop for LinuxExecEnv {
         for (base, reg) in regions {
             unregister_guard_pages(base, reg.mapping.size());
         }
-        let allocs = std::mem::take(
-            &mut *self
-                .heap_allocs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        for (_, entry) in allocs {
-            // SAFETY: each entry was allocated with `std::alloc` using `entry.layout`.
-            unsafe {
-                dealloc(entry.ptr.as_ptr(), entry.layout);
+        for shard in &self.heap_allocs {
+            let allocs = std::mem::take(
+                &mut *shard
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            for (_, entry) in allocs {
+                // SAFETY: each entry was allocated with `std::alloc` using `entry.layout`.
+                unsafe {
+                    dealloc(entry.ptr.as_ptr(), entry.layout);
+                }
             }
+        }
+        if let Some(ref c_root) = self.sandbox_c_root {
+            let _ = fs::remove_dir_all(c_root);
         }
         clear_guest_veh_handlers();
     }
@@ -493,6 +509,15 @@ impl LinuxExecEnv {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .map(Arc::clone)
+    }
+
+    fn heap_shard(
+        &self,
+        addr: usize,
+    ) -> std::sync::MutexGuard<'_, BTreeMap<usize, HeapAllocEntry>> {
+        self.heap_allocs[heap_shard_index(addr)]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn alloc_counter(
@@ -682,15 +707,258 @@ fn resolve_case_insensitive_linux_path(candidate: PathBuf) -> PathBuf {
     cur
 }
 
-fn resolve_linux_path(env: &LinuxExecEnv, raw: &str) -> PathBuf {
-    let trimmed = raw.trim_start_matches(r"\\?\").trim_start_matches(r"\??\");
+enum NormalizedGuestPath {
+    DeviceNull,
+    Win32 {
+        canonical: String,
+        trailing_sep: bool,
+    },
+    Posix(String),
+}
+
+fn create_sandbox_c_root() -> std::io::Result<PathBuf> {
+    let seq = NEXT_SANDBOX_C_SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("al_win_c_{}_{}", std::process::id(), seq));
+    for rel in [
+        "Users/AnotherLayer/AppData/Roaming",
+        "Users/AnotherLayer/AppData/Local/Temp",
+        "Users/AnotherLayer/AppData/LocalLow",
+        "Users/AnotherLayer/Documents",
+        "Users/AnotherLayer/SavedData",
+        "Users/AnotherLayer/Desktop",
+        "Users/Public/Documents",
+        "ProgramData",
+        "Program Files",
+        "Windows/System32",
+        "Temp",
+    ] {
+        fs::create_dir_all(root.join(rel))?;
+    }
+    Ok(root)
+}
+
+fn split_win32_drive(path: &str) -> (char, Vec<&str>) {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = bytes[0].to_ascii_uppercase() as char;
+        let parts = path[2..]
+            .split(['\\', '/'])
+            .filter(|seg| !seg.is_empty() && *seg != ".")
+            .collect();
+        (drive, parts)
+    } else {
+        ('C', Vec::new())
+    }
+}
+
+fn normalize_guest_path(cwd: &str, raw: &str) -> Result<NormalizedGuestPath, ()> {
+    let trimmed = raw.trim_end_matches('\0').trim();
+    if trimmed.is_empty() {
+        return Ok(if cwd.starts_with('/') {
+            NormalizedGuestPath::Posix(cwd.to_owned())
+        } else {
+            NormalizedGuestPath::Win32 {
+                canonical: cwd.to_owned(),
+                trailing_sep: cwd.ends_with('\\'),
+            }
+        });
+    }
     if trimmed.eq_ignore_ascii_case("NUL") || trimmed.eq_ignore_ascii_case("nul:") {
-        return PathBuf::from("/dev/null");
+        return Ok(NormalizedGuestPath::DeviceNull);
     }
-    if let Ok((_root, host_path)) = env.vfs.resolve_guest_path(trimmed) {
-        return resolve_case_insensitive_linux_path(host_path);
+    let (had_nt_prefix, after_prefix) = if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        (true, rest)
+    } else if let Some(rest) = trimmed.strip_prefix(r"\??\") {
+        (true, rest)
+    } else {
+        (false, trimmed)
+    };
+    if !had_nt_prefix && (after_prefix.starts_with(r"\\") || after_prefix.starts_with("//")) {
+        return Err(());
     }
-    resolve_case_insensitive_linux_path(PathBuf::from(trimmed.replace('\\', "/")))
+    if had_nt_prefix && (after_prefix.starts_with("UNC\\") || after_prefix.starts_with("unc\\")) {
+        return Err(());
+    }
+    // Preserve explicit host POSIX paths (e.g., `--path /tmp/proj`) without `..` traversal.
+    if !had_nt_prefix && after_prefix.starts_with('/') {
+        let mut posix_parts: Vec<&str> = Vec::new();
+        for seg in after_prefix.split(['/', '\\']) {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    if posix_parts.pop().is_none() {
+                        return Err(());
+                    }
+                }
+                normal => posix_parts.push(normal),
+            }
+        }
+        return Ok(NormalizedGuestPath::Posix(format!(
+            "/{}",
+            posix_parts.join("/")
+        )));
+    }
+
+    let bytes = after_prefix.as_bytes();
+    let has_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if !has_drive
+        && !had_nt_prefix
+        && !after_prefix.starts_with(['\\', '/'])
+        && cwd.starts_with('/')
+    {
+        let mut posix_parts: Vec<&str> = cwd
+            .split('/')
+            .filter(|seg| !seg.is_empty() && *seg != ".")
+            .collect();
+        for seg in after_prefix.split(['/', '\\']) {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    if posix_parts.pop().is_none() {
+                        return Err(());
+                    }
+                }
+                normal => posix_parts.push(normal),
+            }
+        }
+        return Ok(NormalizedGuestPath::Posix(format!(
+            "/{}",
+            posix_parts.join("/")
+        )));
+    }
+
+    let (drive, mut parts, rest): (char, Vec<&str>, &str) = if has_drive {
+        let drv = bytes[0].to_ascii_uppercase() as char;
+        let tail = &after_prefix[2..];
+        if let Some(abs_tail) = tail.strip_prefix(['\\', '/']) {
+            (drv, Vec::new(), abs_tail)
+        } else if cwd.starts_with('/') {
+            (drv, Vec::new(), tail)
+        } else {
+            let (cwd_drv, cwd_parts) = split_win32_drive(cwd);
+            if cwd_drv == drv {
+                (drv, cwd_parts, tail)
+            } else {
+                (drv, Vec::new(), tail)
+            }
+        }
+    } else if let Some(abs_tail) = after_prefix.strip_prefix(['\\', '/']) {
+        let (cwd_drv, _) = split_win32_drive(cwd);
+        (cwd_drv, Vec::new(), abs_tail)
+    } else {
+        let (cwd_drv, cwd_parts) = split_win32_drive(cwd);
+        (cwd_drv, cwd_parts, after_prefix)
+    };
+
+    let trailing_sep = (after_prefix.ends_with('\\') || after_prefix.ends_with('/'))
+        && !matches!(
+            rest.rsplit(['\\', '/']).find(|s| !s.is_empty()),
+            Some("." | "..")
+        );
+    for seg in rest.split(['\\', '/']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(());
+                }
+            }
+            normal => parts.push(normal),
+        }
+    }
+    let canonical = if parts.is_empty() {
+        format!("{drive}:\\")
+    } else {
+        format!("{drive}:\\{}", parts.join("\\"))
+    };
+    Ok(NormalizedGuestPath::Win32 {
+        canonical,
+        trailing_sep,
+    })
+}
+
+fn current_guest_cwd(env: &LinuxExecEnv) -> String {
+    env.guest_cwd
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+fn resolve_normalized_to_host(env: &LinuxExecEnv, normalized: &NormalizedGuestPath) -> PathBuf {
+    match normalized {
+        NormalizedGuestPath::DeviceNull => PathBuf::from("/dev/null"),
+        NormalizedGuestPath::Posix(posix) => {
+            resolve_case_insensitive_linux_path(PathBuf::from(posix))
+        }
+        NormalizedGuestPath::Win32 { canonical, .. } => {
+            if let Ok((_root, host_path)) = env.vfs.resolve_guest_path(canonical) {
+                resolve_case_insensitive_linux_path(host_path)
+            } else {
+                PathBuf::from(INVALID_GUEST_HOST_PATH)
+            }
+        }
+    }
+}
+
+fn resolve_linux_path(env: &LinuxExecEnv, raw: &str) -> PathBuf {
+    let cwd = current_guest_cwd(env);
+    match normalize_guest_path(&cwd, raw) {
+        Ok(norm) => resolve_normalized_to_host(env, &norm),
+        Err(()) => PathBuf::from(INVALID_GUEST_HOST_PATH),
+    }
+}
+
+fn set_guest_cwd(env: &LinuxExecEnv, raw: &str) -> Result<(), u32> {
+    let cwd = current_guest_cwd(env);
+    let Ok(norm) = normalize_guest_path(&cwd, raw) else {
+        return Err(ERROR_FILE_NOT_FOUND);
+    };
+    let host = resolve_normalized_to_host(env, &norm);
+    if !host.is_dir() {
+        return Err(ERROR_FILE_NOT_FOUND);
+    }
+    let next_cwd = match norm {
+        NormalizedGuestPath::Win32 { canonical, .. } => canonical,
+        NormalizedGuestPath::Posix(posix) => posix,
+        NormalizedGuestPath::DeviceNull => return Err(ERROR_INVALID_PARAMETER),
+    };
+    *env.guest_cwd
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = next_cwd;
+    Ok(())
+}
+
+fn guest_temp_dir_str(env: Option<&LinuxExecEnv>) -> String {
+    let raw = env
+        .and_then(|e| {
+            e.sys_services
+                .peek_sandbox_env_var("TEMP")
+                .or_else(|| e.sys_services.peek_sandbox_env_var("TMP"))
+        })
+        .unwrap_or_else(|| r"C:\Users\AnotherLayer\AppData\Local\Temp".to_owned());
+    let mut normalized = raw.replace('/', "\\");
+    if !normalized.ends_with('\\') {
+        normalized.push('\\');
+    }
+    normalized
+}
+
+fn guest_full_path_str(env: &LinuxExecEnv, raw: &str) -> String {
+    let cwd = current_guest_cwd(env);
+    match normalize_guest_path(&cwd, raw) {
+        Ok(NormalizedGuestPath::Win32 {
+            mut canonical,
+            trailing_sep,
+        }) => {
+            if trailing_sep && !canonical.ends_with('\\') {
+                canonical.push('\\');
+            }
+            canonical
+        }
+        Ok(NormalizedGuestPath::Posix(posix)) => posix,
+        Ok(NormalizedGuestPath::DeviceNull) => r"\\.\NUL".to_owned(),
+        Err(()) => raw.to_owned(),
+    }
 }
 
 fn metadata_to_win32_attrs(meta: &fs::Metadata) -> u32 {
@@ -2066,18 +2334,15 @@ fn heap_alloc_impl(env: &LinuxExecEnv, flags: u32, bytes: usize) -> *mut c_void 
         set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return ptr::null_mut();
     };
-    env.heap_allocs
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(
-            raw as usize,
-            HeapAllocEntry {
-                ptr,
-                layout,
-                requested_size: bytes,
-            },
-        );
-    set_last_error(0);
+    env.heap_shard(raw as usize).insert(
+        raw as usize,
+        HeapAllocEntry {
+            ptr,
+            layout,
+            requested_size: bytes,
+        },
+    );
+    // Win32 HeapAlloc preserves LastError on success so destructors do not clobber it.
     raw.cast::<c_void>()
 }
 
@@ -2109,11 +2374,7 @@ unsafe extern "win64" fn hle_heap_realloc(
     };
     env.recorder
         .record_hle_call("KERNEL32.dll", "HeapReAlloc", HleCallDisposition::Handled);
-    let old_entry = env
-        .heap_allocs
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&(lp_mem as usize));
+    let old_entry = env.heap_shard(lp_mem as usize).remove(&(lp_mem as usize));
     let Some(old) = old_entry else {
         set_last_error(ERROR_INVALID_PARAMETER);
         return ptr::null_mut();
@@ -2121,9 +2382,7 @@ unsafe extern "win64" fn hle_heap_realloc(
     let new_ptr = heap_alloc_impl(&env, flags, bytes);
     if new_ptr.is_null() {
         // Put the old entry back if allocation failed.
-        env.heap_allocs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        env.heap_shard(old.ptr.as_ptr() as usize)
             .insert(old.ptr.as_ptr() as usize, old);
         return ptr::null_mut();
     }
@@ -2132,7 +2391,7 @@ unsafe extern "win64" fn hle_heap_realloc(
         ptr::copy_nonoverlapping(old.ptr.as_ptr(), new_ptr.cast::<u8>(), copy_len);
     }
     dealloc(old.ptr.as_ptr(), old.layout);
-    set_last_error(0);
+    // Win32 HeapReAlloc preserves LastError on success.
     new_ptr
 }
 
@@ -2149,17 +2408,14 @@ unsafe extern "win64" fn hle_heap_free(
     };
     env.recorder
         .record_hle_call("KERNEL32.dll", "HeapFree", HleCallDisposition::Handled);
-    let removed = env
-        .heap_allocs
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&(lp_mem as usize));
+    let removed = env.heap_shard(lp_mem as usize).remove(&(lp_mem as usize));
     let Some(entry) = removed else {
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     };
     dealloc(entry.ptr.as_ptr(), entry.layout);
-    set_last_error(0);
+    // Win32 HeapFree preserves LastError on success so C++ destructors between an API failure
+    // and GetLastError() do not clobber the error code (e.g., ERROR_ALREADY_EXISTS).
     1
 }
 
@@ -2177,10 +2433,7 @@ unsafe extern "win64" fn hle_heap_size(
     };
     env.recorder
         .record_hle_call("KERNEL32.dll", "HeapSize", HleCallDisposition::Handled);
-    let map = env
-        .heap_allocs
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let map = env.heap_shard(lp_mem as usize);
     if let Some(entry) = map.get(&(lp_mem as usize)) {
         set_last_error(0);
         entry.requested_size
@@ -2202,9 +2455,7 @@ unsafe extern "win64" fn hle_heap_validate(
         return 0;
     };
     let valid = env
-        .heap_allocs
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .heap_shard(lp_mem as usize)
         .contains_key(&(lp_mem as usize));
     i32::from(valid)
 }
@@ -5375,9 +5626,9 @@ unsafe extern "win64" fn hle_find_close(h_find: *mut c_void) -> i32 {
 }
 
 unsafe extern "win64" fn hle_get_current_directory_w(len: u32, buf: *mut u16) -> u32 {
-    let cwd = std::env::current_dir()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "/".to_owned());
+    let cwd = LinuxExecEnv::get_env()
+        .map(|env| current_guest_cwd(&env))
+        .unwrap_or_else(|| "D:\\".to_owned());
     let needed = cwd.encode_utf16().count();
     if len == 0 || buf.is_null() || (len as usize) <= needed {
         return (needed + 1) as u32;
@@ -5386,9 +5637,9 @@ unsafe extern "win64" fn hle_get_current_directory_w(len: u32, buf: *mut u16) ->
 }
 
 unsafe extern "win64" fn hle_get_current_directory_a(len: u32, buf: *mut u8) -> u32 {
-    let cwd = std::env::current_dir()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "/".to_owned());
+    let cwd = LinuxExecEnv::get_env()
+        .map(|env| current_guest_cwd(&env))
+        .unwrap_or_else(|| "D:\\".to_owned());
     if len == 0 || buf.is_null() || (len as usize) <= cwd.len() {
         return (cwd.len() + 1) as u32;
     }
@@ -5397,22 +5648,42 @@ unsafe extern "win64" fn hle_get_current_directory_a(len: u32, buf: *mut u8) -> 
 
 unsafe extern "win64" fn hle_set_current_directory_w(path: *const u16) -> i32 {
     let Some(raw) = read_wstr(path) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     };
     let Some(env) = LinuxExecEnv::get_env() else {
         return 0;
     };
-    i32::from(std::env::set_current_dir(resolve_linux_path(&env, &raw)).is_ok())
+    match set_guest_cwd(&env, &raw) {
+        Ok(()) => {
+            set_last_error(0);
+            1
+        }
+        Err(code) => {
+            set_last_error(code);
+            0
+        }
+    }
 }
 
 unsafe extern "win64" fn hle_set_current_directory_a(path: *const u8) -> i32 {
     let Some(raw) = read_cstr(path) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     };
     let Some(env) = LinuxExecEnv::get_env() else {
         return 0;
     };
-    i32::from(std::env::set_current_dir(resolve_linux_path(&env, &raw)).is_ok())
+    match set_guest_cwd(&env, &raw) {
+        Ok(()) => {
+            set_last_error(0);
+            1
+        }
+        Err(code) => {
+            set_last_error(code);
+            0
+        }
+    }
 }
 
 unsafe extern "win64" fn hle_get_full_path_name_w(
@@ -5427,9 +5698,7 @@ unsafe extern "win64" fn hle_get_full_path_name_w(
     let Some(env) = LinuxExecEnv::get_env() else {
         return 0;
     };
-    let p = resolve_linux_path(&env, &raw);
-    let abs = std::path::absolute(&p).unwrap_or(p);
-    let s = abs.to_string_lossy().into_owned();
+    let s = guest_full_path_str(&env, &raw);
     let needed = s.encode_utf16().count();
     if buf_len == 0 || buf.is_null() || (buf_len as usize) <= needed {
         return (needed + 1) as u32;
@@ -5440,7 +5709,9 @@ unsafe extern "win64" fn hle_get_full_path_name_w(
         for i in (0..written as usize).rev() {
             let ch = *buf.add(i);
             if ch == b'/' as u16 || ch == b'\\' as u16 {
-                *file_part = buf.add(i + 1);
+                if i + 1 < written as usize {
+                    *file_part = buf.add(i + 1);
+                }
                 break;
             }
         }
@@ -5460,9 +5731,7 @@ unsafe extern "win64" fn hle_get_full_path_name_a(
     let Some(env) = LinuxExecEnv::get_env() else {
         return 0;
     };
-    let p = resolve_linux_path(&env, &raw);
-    let abs = std::path::absolute(&p).unwrap_or(p);
-    let s = abs.to_string_lossy().into_owned();
+    let s = guest_full_path_str(&env, &raw);
     if buf_len == 0 || buf.is_null() || (buf_len as usize) <= s.len() {
         return (s.len() + 1) as u32;
     }
@@ -5472,7 +5741,9 @@ unsafe extern "win64" fn hle_get_full_path_name_a(
         for i in (0..written as usize).rev() {
             let ch = *buf.add(i);
             if ch == b'/' || ch == b'\\' {
-                *file_part = buf.add(i + 1);
+                if i + 1 < written as usize {
+                    *file_part = buf.add(i + 1);
+                }
                 break;
             }
         }
@@ -5481,10 +5752,8 @@ unsafe extern "win64" fn hle_get_full_path_name_a(
 }
 
 unsafe extern "win64" fn hle_get_temp_path_w(len: u32, buf: *mut u16) -> u32 {
-    let mut tmp = std::env::temp_dir().to_string_lossy().into_owned();
-    if !tmp.ends_with('/') {
-        tmp.push('/');
-    }
+    let env = LinuxExecEnv::get_env();
+    let tmp = guest_temp_dir_str(env.as_deref());
     let needed = tmp.encode_utf16().count();
     if len == 0 || buf.is_null() || (len as usize) <= needed {
         return (needed + 1) as u32;
@@ -5493,10 +5762,8 @@ unsafe extern "win64" fn hle_get_temp_path_w(len: u32, buf: *mut u16) -> u32 {
 }
 
 unsafe extern "win64" fn hle_get_temp_path_a(len: u32, buf: *mut u8) -> u32 {
-    let mut tmp = std::env::temp_dir().to_string_lossy().into_owned();
-    if !tmp.ends_with('/') {
-        tmp.push('/');
-    }
+    let env = LinuxExecEnv::get_env();
+    let tmp = guest_temp_dir_str(env.as_deref());
     if len == 0 || buf.is_null() || (len as usize) <= tmp.len() {
         return (tmp.len() + 1) as u32;
     }
@@ -8957,17 +9224,14 @@ unsafe extern "win64" fn hle_crt_aligned_malloc(size: usize, align: usize) -> *m
     let Some(ptr) = NonNull::new(raw) else {
         return ptr::null_mut();
     };
-    env.heap_allocs
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(
-            raw as usize,
-            HeapAllocEntry {
-                ptr,
-                layout,
-                requested_size: size,
-            },
-        );
+    env.heap_shard(raw as usize).insert(
+        raw as usize,
+        HeapAllocEntry {
+            ptr,
+            layout,
+            requested_size: size,
+        },
+    );
     raw.cast::<c_void>()
 }
 
@@ -11380,10 +11644,29 @@ unsafe extern "win64" fn hle_ole_co_init(_pv: *mut c_void) -> i32 {
 unsafe extern "win64" fn hle_ole_co_uninit() {}
 
 unsafe extern "win64" fn hle_ole_co_task_mem_alloc(cb: usize) -> *mut c_void {
-    hle_crt_malloc(cb)
+    let ctx = al_hle::win64_os_ext::default_os_ext();
+    let env = LinuxExecEnv::get_env();
+    ctx.com
+        .task_mem_alloc(cb, env.as_ref().map(|e| &e.recorder))
+}
+
+unsafe extern "win64" fn hle_ole_co_task_mem_realloc(pv: *mut c_void, cb: usize) -> *mut c_void {
+    let ctx = al_hle::win64_os_ext::default_os_ext();
+    let env = LinuxExecEnv::get_env();
+    ctx.com
+        .task_mem_realloc(pv, cb, env.as_ref().map(|e| &e.recorder))
 }
 
 unsafe extern "win64" fn hle_ole_co_task_mem_free(pv: *mut c_void) {
+    if pv.is_null() {
+        return;
+    }
+    let ctx = al_hle::win64_os_ext::default_os_ext();
+    if ctx.com.is_tracked_ptr(pv) {
+        let env = LinuxExecEnv::get_env();
+        ctx.com.task_mem_free(pv, env.as_ref().map(|e| &e.recorder));
+        return;
+    }
     hle_crt_free(pv);
 }
 
@@ -12663,6 +12946,9 @@ fn hle_target_addr_for(_env: &LinuxExecEnv, canonical_dll: &str, sym_name: &str)
         ("ole32.dll" | "combase.dll", "CoTaskMemAlloc") => {
             hle_ole_co_task_mem_alloc as *const () as usize
         }
+        ("ole32.dll" | "combase.dll", "CoTaskMemRealloc") => {
+            hle_ole_co_task_mem_realloc as *const () as usize
+        }
         ("ole32.dll" | "combase.dll", "CoTaskMemFree") => {
             hle_ole_co_task_mem_free as *const () as usize
         }
@@ -13019,6 +13305,13 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("ws2_32.dll", "inet_ntop"),
     ("ole32.dll", "OleInitialize"),
     ("ole32.dll", "OleUninitialize"),
+    ("ole32.dll", "CoTaskMemRealloc"),
+    ("combase.dll", "RoGetActivationFactory"),
+    ("ole32.dll", "RoGetActivationFactory"),
+    ("combase.dll", "CoIncrementMTAUsage"),
+    ("ole32.dll", "CoIncrementMTAUsage"),
+    ("combase.dll", "CoDecrementMTAUsage"),
+    ("ole32.dll", "CoDecrementMTAUsage"),
     ("ole32.dll", "RegisterDragDrop"),
     ("ole32.dll", "RevokeDragDrop"),
     ("ole32.dll", "ReleaseStgMedium"),
@@ -13513,17 +13806,11 @@ fn crt_hook_set_errno(code: i32) {
 
 fn crt_hook_chdir_w(raw: &str) -> Result<(), i32> {
     let env = LinuxExecEnv::get_env().ok_or(22)?;
-    let host = resolve_linux_path(&env, raw);
-    if !host.is_dir() {
-        return Err(2);
-    }
-    std::env::set_current_dir(&host).map_err(|_| 2)
+    set_guest_cwd(&env, raw).map_err(|_| 2)
 }
 
 fn crt_hook_getcwd_w() -> Option<String> {
-    std::env::current_dir()
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned())
+    LinuxExecEnv::get_env().map(|env| current_guest_cwd(&env))
 }
 
 static LINUX_CRT_HOOKS: al_hle::win64_os_ext::crt_gdi_ext::CrtRuntimeHooks =
@@ -13590,10 +13877,7 @@ fn gb3_hook_create_pipe_handles() -> Option<(u64, u64)> {
 
 fn gb3_hook_heap_alloc_size(ptr: *const c_void) -> Option<usize> {
     let env = LinuxExecEnv::get_env()?;
-    let allocs = env
-        .heap_allocs
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let allocs = env.heap_shard(ptr as usize);
     allocs.get(&(ptr as usize)).map(|entry| entry.layout.size())
 }
 
@@ -13873,10 +14157,7 @@ fn k32_b6_hook_query_file_times(handle: u64) -> Option<(u64, u64, u64)> {
 
 fn k32_b6_hook_heap_alloc_size(ptr: *const c_void) -> Option<usize> {
     let env = LinuxExecEnv::get_env()?;
-    let allocs = env
-        .heap_allocs
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let allocs = env.heap_shard(ptr as usize);
     allocs
         .get(&(ptr as usize))
         .map(|entry| entry.requested_size)
@@ -14460,6 +14741,24 @@ pub(super) fn run_native_linux64(
     if let Some(ref dir) = exe_dir {
         let _ = vfs.mount_root("T:\\", dir);
     }
+    let sandbox_c_root = create_sandbox_c_root().ok();
+    if let Some(ref c_root) = sandbox_c_root {
+        let _ = vfs.mount_root("C:\\", c_root);
+    }
+    let host_cwd = std::env::current_dir()
+        .ok()
+        .filter(|p| p.is_dir())
+        .or_else(|| exe_dir.clone());
+    if let Some(ref d_root) = host_cwd {
+        let _ = vfs.mount_root("D:\\", d_root);
+    }
+    let initial_guest_cwd = if host_cwd.is_some() {
+        "D:\\".to_owned()
+    } else if exe_dir.is_some() {
+        "T:\\".to_owned()
+    } else {
+        "C:\\".to_owned()
+    };
     let cache_dir = resolve_cache_root().join("alsc");
     let shader_cache = Arc::new(LocalShaderCache::new(&cache_dir)?);
     let d3d12_com = D3D12ComBridge::new(
@@ -14577,7 +14876,34 @@ pub(super) fn run_native_linux64(
     ptrs_w.push(0);
     let argv_w_ptrs = Pin::new(ptrs_w.into_boxed_slice());
 
-    let env_entries = ["PATH=C:\\Windows\\System32".to_owned()];
+    let num_procs = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .to_string();
+    let seeded_env: [(&str, &str); 19] = [
+        ("APPDATA", r"C:\Users\AnotherLayer\AppData\Roaming"),
+        ("LOCALAPPDATA", r"C:\Users\AnotherLayer\AppData\Local"),
+        ("USERPROFILE", r"C:\Users\AnotherLayer"),
+        ("HOMEDRIVE", "C:"),
+        ("HOMEPATH", r"\Users\AnotherLayer"),
+        ("TEMP", r"C:\Users\AnotherLayer\AppData\Local\Temp"),
+        ("TMP", r"C:\Users\AnotherLayer\AppData\Local\Temp"),
+        ("ProgramData", r"C:\ProgramData"),
+        ("ALLUSERSPROFILE", r"C:\ProgramData"),
+        ("ProgramFiles", r"C:\Program Files"),
+        ("SystemDrive", "C:"),
+        ("SystemRoot", r"C:\Windows"),
+        ("windir", r"C:\Windows"),
+        ("OS", "Windows_NT"),
+        ("USERNAME", "AnotherLayer"),
+        ("COMPUTERNAME", "ANOTHERLAYER"),
+        ("PROCESSOR_ARCHITECTURE", "AMD64"),
+        ("NUMBER_OF_PROCESSORS", &num_procs),
+        ("PATH", r"C:\Windows\System32;C:\Windows;T:\"),
+    ];
+    for (k, v) in seeded_env {
+        sys_services.set_sandbox_env_var(k, v);
+    }
+    let env_entries: Vec<String> = seeded_env.iter().map(|(k, v)| format!("{k}={v}")).collect();
     let mut env_cstrs = Vec::with_capacity(env_entries.len());
     let mut env_wstrs = Vec::with_capacity(env_entries.len());
     let mut block_a = Vec::new();
@@ -14712,6 +15038,8 @@ pub(super) fn run_native_linux64(
         threading,
         async_io,
         vfs,
+        sandbox_c_root,
+        guest_cwd: Mutex::new(initial_guest_cwd),
         windows: Arc::new(WindowRuntime::new()),
         winsock: Arc::new(WinsockSandbox::new()),
         d3d12_com,
@@ -14725,7 +15053,9 @@ pub(super) fn run_native_linux64(
         crt_streams: Mutex::new(BTreeMap::new()),
         next_crt_fd: AtomicI32::new(3),
         next_luid_seq: AtomicU64::new(1),
-        heap_allocs: Mutex::new(BTreeMap::new()),
+        heap_allocs: (0..HEAP_ALLOC_SHARDS)
+            .map(|_| Mutex::new(BTreeMap::new()))
+            .collect(),
         custom_heaps: Mutex::new(BTreeSet::new()),
         files: Mutex::new(BTreeMap::new()),
         named_pipes: Mutex::new(BTreeMap::new()),
@@ -15713,6 +16043,95 @@ mod tests {
             let wn = hle_crt_wcsftime(ws.as_mut_ptr(), ws.len(), fmt_w.as_ptr(), &tm);
             assert_eq!(wn, 16);
             assert_eq!(read_wstr(ws.as_ptr()).as_deref(), Some("2026-12-17 14:05"));
+        }
+    }
+
+    #[test]
+    fn guest_path_normalization_sandbox_c_root_and_traversal_guards() {
+        assert!(matches!(
+            normalize_guest_path("D:\\proj", r"\\?\C:\Users\AnotherLayer\AppData\Roaming\Godot"),
+            Ok(NormalizedGuestPath::Win32 { ref canonical, trailing_sep: false })
+                if canonical == r"C:\Users\AnotherLayer\AppData\Roaming\Godot"
+        ));
+        assert!(matches!(
+            normalize_guest_path(r"D:\proj\sub", r".\assets\..\data\cfg.json"),
+            Ok(NormalizedGuestPath::Win32 { ref canonical, trailing_sep: false })
+                if canonical == r"D:\proj\sub\data\cfg.json"
+        ));
+        assert!(matches!(
+            normalize_guest_path(r"C:\base", r"C:rel\file.bin"),
+            Ok(NormalizedGuestPath::Win32 { ref canonical, trailing_sep: false })
+                if canonical == r"C:\base\rel\file.bin"
+        ));
+        assert!(matches!(
+            normalize_guest_path(r"D:\", "/tmp/godot_proj"),
+            Ok(NormalizedGuestPath::Posix(ref p)) if p == "/tmp/godot_proj"
+        ));
+        assert!(matches!(
+            normalize_guest_path(r"D:\", "nul:"),
+            Ok(NormalizedGuestPath::DeviceNull)
+        ));
+        assert!(normalize_guest_path(r"D:\proj", r"..\..\etc\passwd").is_err());
+        assert!(normalize_guest_path(r"T:\", r"T:\..\outside").is_err());
+        assert!(normalize_guest_path(r"D:\", r"\\server\share\file").is_err());
+        assert!(normalize_guest_path(r"D:\", r"\\?\UNC\server\share").is_err());
+        assert!(normalize_guest_path(r"D:\", "/tmp/../../etc/passwd").is_err());
+
+        let c_root = create_sandbox_c_root().expect("create sandbox C root");
+        let vfs = VfsRouter::new(Arc::new(AtomicU64::new(0x7100_0000)));
+        vfs.mount_root("C:\\", &c_root).expect("mount C:\\");
+        let (_root, roaming_host) = vfs
+            .resolve_guest_path(r"C:\Users\AnotherLayer\AppData\Roaming")
+            .expect("resolve roaming dir");
+        assert!(roaming_host.is_dir());
+        let (_root_dir, root_host) = vfs.resolve_guest_path(r"C:\").expect("resolve C:\\");
+        assert!(root_host.is_dir());
+        assert!(vfs.resolve_guest_path(r"C:\Users\..\..\..\secret").is_err());
+        let _ = fs::remove_dir_all(&c_root);
+    }
+
+    #[test]
+    fn sharded_heap_and_co_task_mem_alloc_free_stay_consistent() {
+        let mut seen_shards = BTreeSet::new();
+        for idx in 0..256usize {
+            let synth_addr = 0x0000_7F00_0000_0000usize + idx * 0x1010;
+            seen_shards.insert(heap_shard_index(synth_addr));
+        }
+        assert!(seen_shards.len() > 16);
+
+        let sh_known: unsafe extern "win64" fn(*const u8, u32, *mut c_void, *mut *mut u16) -> i32 = unsafe {
+            std::mem::transmute(
+                al_hle::win64_os_ext::lookup_win64_os_export("shell32.dll", "SHGetKnownFolderPath")
+                    .expect("SHGetKnownFolderPath") as usize,
+            )
+        };
+        // FOLDERID_RoamingAppData ({3EB685DB-65F9-4CF6-A03A-E3EF65729F3D})
+        let folder_id_roaming: [u8; 16] = [
+            0xDB, 0x85, 0xB6, 0x3E, 0xF9, 0x65, 0xF6, 0x4C, 0xA0, 0x3A, 0xE3, 0xEF, 0x65, 0x72,
+            0x9F, 0x3D,
+        ];
+        unsafe {
+            let mut wide_ptr: *mut u16 = ptr::null_mut();
+            let hr = sh_known(
+                folder_id_roaming.as_ptr(),
+                0,
+                ptr::null_mut(),
+                &mut wide_ptr,
+            );
+            assert_eq!(hr, 0);
+            assert!(!wide_ptr.is_null());
+            assert!(al_hle::win64_os_ext::default_os_ext()
+                .com
+                .is_tracked_ptr(wide_ptr.cast()));
+            let p2 = hle_ole_co_task_mem_realloc(wide_ptr.cast(), 512);
+            assert!(!p2.is_null());
+            assert!(al_hle::win64_os_ext::default_os_ext()
+                .com
+                .is_tracked_ptr(p2));
+            hle_ole_co_task_mem_free(p2);
+            assert!(!al_hle::win64_os_ext::default_os_ext()
+                .com
+                .is_tracked_ptr(p2));
         }
     }
 }

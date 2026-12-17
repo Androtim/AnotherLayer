@@ -517,6 +517,18 @@ impl SysServicesRuntime {
             .insert(name.as_ref().trim().to_ascii_uppercase(), value.into());
     }
 
+    /// Reads an environment variable from the isolated guest environment map without
+    /// recording a synthetic HLE call event.
+    #[must_use]
+    pub fn peek_sandbox_env_var(&self, name: &str) -> Option<String> {
+        let key = name.trim().to_ascii_uppercase();
+        self.sandbox_env
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+    }
+
     /// `GetEnvironmentVariableW` / `GetEnvironmentVariableA` from the sandboxed environment map.
     pub fn get_environment_variable(
         &self,
