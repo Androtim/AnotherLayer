@@ -2841,6 +2841,12 @@ unsafe extern "win64" fn hle_virtual_query(
         return mbi_sz;
     }
 
+    if let Some(mbi) = query_proc_self_maps_mbi(page_addr) {
+        *lp_buffer = mbi;
+        set_last_error(0);
+        return mbi_sz;
+    }
+
     *lp_buffer = MemoryBasicInformation {
         base_address: page_addr,
         allocation_base: 0,
@@ -2853,6 +2859,52 @@ unsafe extern "win64" fn hle_virtual_query(
     };
     set_last_error(0);
     mbi_sz
+}
+
+fn query_proc_self_maps_mbi(page_addr: u64) -> Option<MemoryBasicInformation> {
+    let maps = fs::read_to_string("/proc/self/maps").ok()?;
+    for line in maps.lines() {
+        let mut parts = line.split_whitespace();
+        let range = parts.next()?;
+        let perms = parts.next()?;
+        let (start_s, end_s) = range.split_once('-')?;
+        let start = u64::from_str_radix(start_s, 16).ok()?;
+        let end = u64::from_str_radix(end_s, 16).ok()?;
+        if page_addr >= start && page_addr < end {
+            let r = perms.as_bytes().first() == Some(&b'r');
+            let w = perms.as_bytes().get(1) == Some(&b'w');
+            let x = perms.as_bytes().get(2) == Some(&b'x');
+            if !r && !w && !x {
+                return Some(MemoryBasicInformation {
+                    base_address: page_addr,
+                    allocation_base: start,
+                    allocation_protect: PAGE_NOACCESS,
+                    partition_id: 0,
+                    region_size: (end - page_addr) as usize,
+                    state: MEM_RESERVE,
+                    protect: PAGE_NOACCESS,
+                    type_: MEM_PRIVATE,
+                });
+            }
+            let protect = match (x, w) {
+                (true, true) => 0x40,  // PAGE_EXECUTE_READWRITE
+                (true, false) => 0x20, // PAGE_EXECUTE_READ
+                (false, true) => PAGE_READWRITE,
+                (false, false) => 0x02, // PAGE_READONLY
+            };
+            return Some(MemoryBasicInformation {
+                base_address: page_addr,
+                allocation_base: start,
+                allocation_protect: protect,
+                partition_id: 0,
+                region_size: (end - page_addr) as usize,
+                state: MEM_COMMIT,
+                protect,
+                type_: MEM_PRIVATE,
+            });
+        }
+    }
+    None
 }
 
 unsafe extern "win64" fn hle_create_file_mapping2(
@@ -5530,7 +5582,10 @@ unsafe extern "win64" fn hle_close_handle(h_obj: *mut c_void) -> i32 {
             .close_power_request_handle(h)
         || al_hle::win64_os_ext::default_os_ext()
             .api_set_ext
-            .close_token_handle(h);
+            .close_token_handle(h)
+        || al_hle::win64_os_ext::default_os_ext()
+            .cli_batch2_ext
+            .close_job_handle(h);
     set_last_error(if ok { 0 } else { ERROR_INVALID_HANDLE });
     if ok {
         set_last_error(0);
@@ -15828,6 +15883,33 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("crypt32.dll", "CertFreeCertificateChainEngine"),
     ("crypt32.dll", "CertSetCertificateContextProperty"),
     ("crypt32.dll", "CertAddEncodedCertificateToStore"),
+    // Entry #144: ruff, zstd, hyperfine, yq, esbuild 100% standalone Linux HLE batch
+    ("kernel32.dll", "ScrollConsoleScreenBufferW"),
+    ("kernel32.dll", "CreateJobObjectW"),
+    ("kernel32.dll", "AssignProcessToJobObject"),
+    ("kernel32.dll", "QueryInformationJobObject"),
+    ("kernel32.dll", "CreateWaitableTimerA"),
+    ("kernel32.dll", "GetErrorMode"),
+    ("kernel32.dll", "SetProcessPriorityBoost"),
+    ("kernel32.dll", "WerSetFlags"),
+    ("kernel32.dll", "WerGetFlags"),
+    ("kernel32.dll", "AddVectoredContinueHandler"),
+    ("kernel32.dll", "RemoveVectoredContinueHandler"),
+    ("kernel32.dll", "RaiseFailFastException"),
+    ("ntdll.dll", "RtlAddVectoredContinueHandler"),
+    ("ntdll.dll", "RtlRemoveVectoredContinueHandler"),
+    ("ntdll.dll", "RtlGetCurrentPeb"),
+    ("msvcrt.dll", "_XcptFilter"),
+    ("msvcrt.dll", "_chmod"),
+    ("msvcrt.dll", "_mkdir"),
+    ("msvcrt.dll", "_utime64"),
+    ("msvcrt.dll", "getchar"),
+    ("kernel32.dll", "Process32FirstW"),
+    ("kernel32.dll", "Process32NextW"),
+    ("kernel32.dll", "Process32First"),
+    ("kernel32.dll", "Process32Next"),
+    ("ws2_32.dll", "WSAEnumProtocolsW"),
+    ("ws2_32.dll", "WSAEnumProtocolsA"),
 ];
 
 fn count_linux_wx_violations(mapped: &MappedPe64Image, arena: &ExecutableThunkArena) -> u64 {
@@ -17361,6 +17443,121 @@ impl Drop for LinuxUvExtHooksGuard {
     }
 }
 
+fn cli2_hook_create_waitable_timer_a(manual_reset: bool) -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null_mut();
+    };
+    let flags = u32::from(manual_reset);
+    let h = env.threading.create_waitable_timer_ex(flags, &env.recorder);
+    h as usize as *mut c_void
+}
+
+fn cli2_hook_exit_fail_fast(code: u32) -> ! {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        LinuxExecEnv::record_exit_and_clean_env(env, code, "RaiseFailFastException");
+    }
+    // SAFETY: Terminates active guest thread cleanly after fail-fast exception.
+    unsafe { exit_current_guest_thread(code) }
+}
+
+fn cli2_hook_read_stdin_byte() -> i32 {
+    let mut byte = [0u8; 1];
+    match std::io::stdin().read(&mut byte) {
+        Ok(1) => i32::from(byte[0]),
+        _ => -1,
+    }
+}
+
+fn cli2_hook_get_current_peb() -> *mut c_void {
+    LinuxExecEnv::get_env().map_or(ptr::null_mut(), |env| {
+        env.peb.address() as usize as *mut c_void
+    })
+}
+
+fn cli2_hook_is_valid_toolhelp_snapshot(h: usize) -> Option<String> {
+    let env = LinuxExecEnv::get_env()?;
+    let snaps = env
+        .toolhelp_snapshots
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !snaps.contains_key(&(h as u64)) {
+        return None;
+    }
+    let name = Path::new(&env.guest_exe_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("guest.exe")
+        .to_owned();
+    Some(name)
+}
+
+static LINUX_CLI_BATCH2_EXT_HOOKS: al_hle::win64_os_ext::cli_batch2_ext::CliBatch2RuntimeHooks =
+    al_hle::win64_os_ext::cli_batch2_ext::CliBatch2RuntimeHooks {
+        resolve_host_path: crt_hook_resolve_host_path,
+        set_errno: crt_hook_set_errno,
+        set_last_error,
+        create_waitable_timer_a: cli2_hook_create_waitable_timer_a,
+        exit_fail_fast: cli2_hook_exit_fail_fast,
+        read_stdin_byte: cli2_hook_read_stdin_byte,
+        get_current_peb: cli2_hook_get_current_peb,
+        is_valid_toolhelp_snapshot: cli2_hook_is_valid_toolhelp_snapshot,
+    };
+
+struct LinuxCliBatch2ExtHooksGuard;
+impl Drop for LinuxCliBatch2ExtHooksGuard {
+    fn drop(&mut self) {
+        al_hle::win64_os_ext::cli_batch2_ext::set_runtime_hooks(None);
+    }
+}
+
+/// Maps a read-only `KUSER_SHARED_DATA` page at Windows fixed VA `0x7FFE0000`
+/// for runtimes (such as Go) that read `InterruptTime` / `SystemTime` directly.
+fn map_kuser_shared_data() -> Option<LinuxVmMapping> {
+    const KUSER_SHARED_DATA_VA: u64 = 0x7FFE_0000;
+    let mapping = LinuxVmMapping::map_with_prot(
+        Some(KUSER_SHARED_DATA_VA),
+        PAGE_SIZE,
+        LinuxVmProt::ReadWrite,
+    )
+    .ok()?;
+    if mapping.base_addr() != KUSER_SHARED_DATA_VA {
+        return None;
+    }
+    let base = mapping.base_addr() as usize as *mut u8;
+    let unix_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let filetime_100ns = ((unix_ns / 100) as u64).saturating_add(116_444_736_000_000_000);
+    let interrupt_100ns = 10_000_000u64; // 1s monotonic baseline
+                                         // SAFETY: `mapping` owns a `PAGE_SIZE` RW anonymous mapping at `0x7FFE0000`.
+    unsafe {
+        let write_ksystem_time = |offset: usize, val: u64| {
+            let low = val as u32;
+            let high = (val >> 32) as i32;
+            ptr::write_unaligned(base.add(offset).cast::<u32>(), low);
+            ptr::write_unaligned(base.add(offset + 4).cast::<i32>(), high);
+            ptr::write_unaligned(base.add(offset + 8).cast::<i32>(), high);
+        };
+        ptr::write_unaligned(base.add(0x0000).cast::<u32>(), 1000);
+        ptr::write_unaligned(base.add(0x0004).cast::<u32>(), 0x0FA0_0000);
+        write_ksystem_time(0x0008, interrupt_100ns);
+        write_ksystem_time(0x0014, filetime_100ns);
+        ptr::write_unaligned(base.add(0x0264).cast::<u32>(), 1); // NtProductWinNt
+        ptr::write_unaligned(base.add(0x0268), 1); // ProductTypeIsValid
+        ptr::write_unaligned(base.add(0x026C).cast::<u32>(), 10); // NtMajorVersion
+        ptr::write_unaligned(base.add(0x0270).cast::<u32>(), 0); // NtMinorVersion
+        for feat in [3usize, 6, 10, 12, 17, 18, 20, 21, 22, 23] {
+            ptr::write_unaligned(base.add(0x0274 + feat), 1);
+        }
+        ptr::write_unaligned(base.add(0x02D0).cast::<u32>(), 1); // ActiveProcessorCount
+        write_ksystem_time(0x0320, 1000);
+        ptr::write_unaligned(base.add(0x0368).cast::<u64>(), 10_000_000);
+    }
+    let _ = linux_mprotect_range(base as usize as u64, PAGE_SIZE, LinuxVmProt::ReadOnly);
+    Some(mapping)
+}
+
 fn build_default_synthetic_hmods() -> (BTreeMap<String, u64>, BTreeMap<u64, String>) {
     let mut synthetic_hmods = BTreeMap::new();
     let mut hmod_to_canonical = BTreeMap::new();
@@ -17977,6 +18174,7 @@ pub(super) fn run_native_linux64(
             os_ext.wintrust_ext.reset();
             os_ext.alacritty_ext.reset();
             os_ext.cli_batch_ext.reset();
+            os_ext.cli_batch2_ext.reset();
             os_ext.uv_ext.reset();
             os_ext.detach_runtime_hooks();
         }
@@ -17990,6 +18188,7 @@ pub(super) fn run_native_linux64(
     os_ext.wintrust_ext.reset();
     os_ext.alacritty_ext.reset();
     os_ext.cli_batch_ext.reset();
+    os_ext.cli_batch2_ext.reset();
     os_ext.uv_ext.reset();
     os_ext.attach_vfs(Arc::clone(&env.vfs));
     os_ext.attach_winsock(Arc::clone(&env.winsock));
@@ -18054,6 +18253,9 @@ pub(super) fn run_native_linux64(
     let _ucrt_cli_hooks_guard = LinuxUcrtCliHooksGuard;
     al_hle::win64_os_ext::uv_ext::set_runtime_hooks(Some(&LINUX_UV_EXT_HOOKS));
     let _uv_ext_hooks_guard = LinuxUvExtHooksGuard;
+    al_hle::win64_os_ext::cli_batch2_ext::set_runtime_hooks(Some(&LINUX_CLI_BATCH2_EXT_HOOKS));
+    let _cli_batch2_hooks_guard = LinuxCliBatch2ExtHooksGuard;
+    let _kuser_shared_guard = map_kuser_shared_data();
     let _signal_bridge = GuestSignalBridge::install()?;
 
     let run_env = Arc::clone(&env);
@@ -24511,5 +24713,61 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing {dll} in build_default_synthetic_hmods()"));
             assert_eq!(hmod_to_canonical.get(&h).map(String::as_str), Some(dll));
         }
+    }
+
+    #[test]
+    fn entry144_cli_batch2_hle_catalog_resolves_all_exports_and_thunks() {
+        let mut seen = BTreeSet::new();
+        for &(dll, sym) in PRE_EMIT_HLE_CATALOG {
+            assert!(
+                seen.insert((dll, sym)),
+                "duplicate PRE_EMIT_HLE_CATALOG entry: {dll}!{sym}"
+            );
+        }
+
+        let required: &[(&str, &str)] = &[
+            ("kernel32.dll", "ScrollConsoleScreenBufferW"),
+            ("kernel32.dll", "CreateJobObjectW"),
+            ("kernel32.dll", "AssignProcessToJobObject"),
+            ("kernel32.dll", "QueryInformationJobObject"),
+            ("kernel32.dll", "CreateWaitableTimerA"),
+            ("kernel32.dll", "GetErrorMode"),
+            ("kernel32.dll", "SetProcessPriorityBoost"),
+            ("kernel32.dll", "WerSetFlags"),
+            ("kernel32.dll", "WerGetFlags"),
+            ("kernel32.dll", "AddVectoredContinueHandler"),
+            ("kernel32.dll", "RemoveVectoredContinueHandler"),
+            ("kernel32.dll", "RaiseFailFastException"),
+            ("ntdll.dll", "RtlAddVectoredContinueHandler"),
+            ("ntdll.dll", "RtlRemoveVectoredContinueHandler"),
+            ("ntdll.dll", "RtlGetCurrentPeb"),
+            ("kernel32.dll", "Process32FirstW"),
+            ("kernel32.dll", "Process32NextW"),
+            ("kernel32.dll", "Process32First"),
+            ("kernel32.dll", "Process32Next"),
+            ("ws2_32.dll", "WSAEnumProtocolsW"),
+            ("ws2_32.dll", "WSAEnumProtocolsA"),
+            ("msvcrt.dll", "_XcptFilter"),
+            ("msvcrt.dll", "_chmod"),
+            ("msvcrt.dll", "_mkdir"),
+            ("msvcrt.dll", "_utime64"),
+            ("msvcrt.dll", "getchar"),
+        ];
+
+        let mut arena = ExecutableThunkArena::new(4096).expect("thunk arena");
+        let counter = AtomicU64::new(0);
+        for &(dll, sym) in required {
+            assert!(
+                seen.contains(&(dll, sym)),
+                "missing ({dll}, {sym}) in PRE_EMIT_HLE_CATALOG"
+            );
+            let target = hle_target_addr_for_symbol(dll, sym)
+                .unwrap_or_else(|| panic!("missing hle_target_addr_for_symbol({dll}, {sym})"));
+            assert!(
+                emit_counter_tail_jump(&mut arena, &raw const counter, target).is_ok(),
+                "failed to emit counter tail jump for {dll}!{sym}"
+            );
+        }
+        arena.finalize_rx().expect("finalize RX");
     }
 }

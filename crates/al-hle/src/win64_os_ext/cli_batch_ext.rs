@@ -474,6 +474,24 @@ impl CliBatchState {
         None
     }
 
+    pub(crate) fn is_console_output_handle(&self, h: *mut c_void) -> bool {
+        let key = h as usize;
+        if h.is_null() || key == INVALID_HANDLE_VAL {
+            return false;
+        }
+        if self
+            .screen_buffers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&key)
+        {
+            return true;
+        }
+        default_os_ext()
+            .godot_kernel32_batch6
+            .is_valid_console_output_handle(h)
+    }
+
     fn is_valid_console_input(&self, h: *mut c_void) -> bool {
         default_os_ext()
             .godot_kernel32_batch6
