@@ -154,7 +154,8 @@ fn expand_hlsl_includes(
     source: &str,
     file_dir: &Path,
     depth: usize,
-    visited: &mut BTreeSet<PathBuf>,
+    active_stack: &mut BTreeSet<PathBuf>,
+    pragma_once: &mut BTreeSet<PathBuf>,
 ) -> String {
     if depth >= MAX_INCLUDE_DEPTH {
         return source.to_owned();
@@ -167,17 +168,32 @@ fn expand_hlsl_includes(
             if let Some(inner) = rest.strip_prefix('"').and_then(|s| s.split('"').next()) {
                 let inc_rel = inner.replace('\\', "/");
                 let inc_path = file_dir.join(inc_rel);
-                if inc_path.is_file() && visited.insert(inc_path.clone()) {
+                let canonical = inc_path.canonicalize().unwrap_or_else(|_| inc_path.clone());
+                if pragma_once.contains(&canonical) || active_stack.contains(&canonical) {
+                    // Already guarded by `#pragma once` or currently on the include cycle stack:
+                    // omit the directive rather than emitting raw `#include` into HLSL source.
+                    continue;
+                }
+                if inc_path.is_file() {
                     if let Ok(inc_bytes) = std::fs::read(&inc_path) {
                         if inc_bytes.len() <= MAX_HLSL_SOURCE_BYTES {
                             let inc_text = String::from_utf8_lossy(&inc_bytes);
+                            if inc_text
+                                .lines()
+                                .any(|l| l.trim().starts_with("#pragma once"))
+                            {
+                                pragma_once.insert(canonical.clone());
+                            }
+                            active_stack.insert(canonical.clone());
                             let inc_dir = inc_path.parent().unwrap_or(file_dir);
                             out.push_str(&expand_hlsl_includes(
                                 &inc_text,
                                 inc_dir,
                                 depth + 1,
-                                visited,
+                                active_stack,
+                                pragma_once,
                             ));
+                            active_stack.remove(&canonical);
                             out.push('\n');
                             continue;
                         }
@@ -432,13 +448,19 @@ pub unsafe fn hle_d3d_compile_from_file(
     }
     let raw_source = String::from_utf8_lossy(&bytes);
     let expanded = if !p_include.is_null() {
-        let mut visited = BTreeSet::new();
-        visited.insert(host_path.clone());
+        let mut active_stack = BTreeSet::new();
+        let mut pragma_once = BTreeSet::new();
+        active_stack.insert(
+            host_path
+                .canonicalize()
+                .unwrap_or_else(|_| host_path.clone()),
+        );
         expand_hlsl_includes(
             &raw_source,
             host_path.parent().unwrap_or_else(|| Path::new(".")),
             0,
-            &mut visited,
+            &mut active_stack,
+            &mut pragma_once,
         )
     } else {
         raw_source.into_owned()
@@ -799,5 +821,43 @@ float4 PS_Main(float4 p : SV_Position) : SV_Target { return COL; }\n\0";
 
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(bridge.stats().live_com_objects, 0);
+    }
+
+    #[test]
+    fn expand_hlsl_includes_handles_diamond_and_pragma_once_without_raw_directives() {
+        let dir = std::env::temp_dir().join(format!("al_d3dc_diamond_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("common.hlsli"),
+            "#pragma once\nstatic const float K_COMMON = 1.0f;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("a.hlsli"),
+            "#include \"common.hlsli\"\nstatic const float K_A = K_COMMON;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("b.hlsli"),
+            "#include \"common.hlsli\"\nstatic const float K_B = K_COMMON;\n",
+        )
+        .unwrap();
+        let root_src = "#include \"a.hlsli\"\n#include \"b.hlsli\"\n";
+        let mut active = BTreeSet::new();
+        let mut once = BTreeSet::new();
+        let expanded = expand_hlsl_includes(root_src, &dir, 0, &mut active, &mut once);
+        assert!(
+            !expanded.contains("#include"),
+            "diamond #include must not leak raw #include directives: {expanded}"
+        );
+        assert_eq!(
+            expanded.matches("K_COMMON = 1.0f").count(),
+            1,
+            "#pragma once header must be emitted exactly once"
+        );
+        assert!(expanded.contains("K_A"));
+        assert!(expanded.contains("K_B"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
