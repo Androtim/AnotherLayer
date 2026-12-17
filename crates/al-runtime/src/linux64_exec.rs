@@ -17,6 +17,11 @@ use super::{
     detect_host_cpu_features, is_known_crt_data_export, ExternalExecConfig, ExternalExecReport,
     ExternalPe64Inspection, ExternalSymbolBindingKind,
 };
+use crate::export_forwarder::{
+    build_synthetic_hle_forward_dirs, get_module_debug_id as extract_module_debug_id,
+    resolve_runtime_export, ExportLookupStart, GuestModuleExportRecord, HleExportLookup,
+    ModuleDebugId, ResolvedRuntimeExport,
+};
 use crate::linux_abi::{
     call_win64_with_exit_guard, chkstk_stub_addr, clear_guest_veh_handlers,
     count_rwx_mappings_in_proc_maps, exit_current_guest_thread, is_guard_page_armed,
@@ -29,7 +34,7 @@ use crate::seh::{RuntimeFunctionEntry, SehUnwindTable};
 use crate::seh_dispatch::{
     c_specific_handler_dispatch, context_bytes_to_unwind, rtl_capture_context,
     CSpecificHandlerOutcome, CaptureContextSnapshot, ExceptionDisposition, GuestMemAccess,
-    HostCheckedMemory, ScopeFilterOutcome, ScopeTerminationOutcome, SehDispatcher,
+    HostCheckedMemory, ImagePdataGuard, ScopeFilterOutcome, ScopeTerminationOutcome, SehDispatcher,
     UnwindHandlerInvocation, Win64DispatcherContext, Win64ExceptionRecord, MAX_VALID_USER_ADDR,
     MIN_VALID_GUEST_ADDR, WIN64_CONTEXT_SIZE, WIN64_DISPATCHER_CONTEXT_SIZE,
 };
@@ -53,9 +58,11 @@ use al_hle::{
     INVALID_SOCKET, SOCKET_ERROR, SW_MINIMIZE, SW_RESTORE, SW_SHOWMINIMIZED, TLS_OUT_OF_INDEXES,
     WAIT_FAILED, WSAEINVAL,
 };
+use al_loader::debug_exports::{parse_export_directory, ExportDirectory, ForwardedSymbol};
 use al_loader::{
-    apply_base_relocations, canonical_module_name, parse_base_relocations, parse_static_tls,
-    rewrite_amd_isa_in_mapped_image, scan_pdata_amd_isa, ImportSymbol, Pe64Image, TlsSlotManager,
+    apply_base_relocations, canonical_module_name, normalize_dll_name, parse_base_relocations,
+    parse_static_tls, rewrite_amd_isa_in_mapped_image, scan_pdata_amd_isa, ImportSymbol, Pe64Image,
+    TlsSlotManager,
 };
 use al_rhi::{
     drain_linux_virtual_hwnd_events, linux_virtual_hwnd_cursor_pos, linux_virtual_hwnd_key_down,
@@ -75,7 +82,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const PAGE_SIZE: usize = 4096;
@@ -110,10 +117,18 @@ const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
 const ERROR_ALREADY_EXISTS: u32 = 183;
+const ERROR_BAD_EXE_FORMAT: u32 = 193;
 const ERROR_ENVVAR_NOT_FOUND: u32 = 203;
 const WAIT_TIMEOUT_ERR: u32 = 258;
 const STILL_ACTIVE: u32 = 259;
 const ERROR_IO_PENDING_ERR: u32 = 997;
+const ERROR_DLL_INIT_FAILED: u32 = 1114;
+
+const DONT_RESOLVE_DLL_REFERENCES: u32 = 0x0000_0001;
+const LOAD_LIBRARY_AS_DATAFILE: u32 = 0x0000_0002;
+const LOAD_LIBRARY_AS_IMAGE_RESOURCE: u32 = 0x0000_0020;
+const LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE: u32 = 0x0000_0040;
+const IMAGE_FILE_DLL: u16 = 0x2000;
 
 const FILE_TYPE_PIPE: u32 = 3;
 const STATUS_SUCCESS: i32 = 0;
@@ -207,6 +222,52 @@ struct LinuxMappedView {
     file_offset: u64,
     view_len: usize,
     writable: bool,
+}
+
+struct LoadedGuestModule {
+    base_addr: u64,
+    image_size: u64,
+    module_name: String,
+    guest_path: String,
+    sections: Vec<(u32, u32, PageProtection)>,
+    entry_point_addr: Option<u64>,
+    is_dll: bool,
+    is_primary_exe: bool,
+    dont_resolve: bool,
+    ref_count: u32,
+    export_record: Arc<GuestModuleExportRecord>,
+    debug_id: Option<ModuleDebugId>,
+    _mapped: Option<MappedPe64Image>,
+    _thunk_arena: Option<ExecutableThunkArena>,
+    _seh_table: Option<SehUnwindTable>,
+    _pdata_guard: Option<ImagePdataGuard>,
+}
+
+struct LinuxHleLookup<'a> {
+    env: &'a LinuxExecEnv,
+}
+
+impl HleExportLookup for LinuxHleLookup<'_> {
+    fn has_synthetic_dll(&self, canonical_dll: &str) -> bool {
+        self.env
+            .synthetic_hmods
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(canonical_dll)
+    }
+
+    fn lookup_pre_emitted_thunk(&self, canonical_dll: &str, symbol_name: &str) -> Option<u64> {
+        self.env.hle_thunk_exact_for(canonical_dll, symbol_name)
+    }
+
+    fn lookup_direct_export(&self, canonical_dll: &str, symbol_name: &str) -> Option<u64> {
+        hle_target_addr_for(self.env, canonical_dll, symbol_name)
+    }
+}
+
+fn synthetic_hle_forwarders() -> &'static BTreeMap<String, ExportDirectory> {
+    static FORWARDERS: OnceLock<BTreeMap<String, ExportDirectory>> = OnceLock::new();
+    FORWARDERS.get_or_init(build_synthetic_hle_forward_dirs)
 }
 
 struct CrtFdEntry {
@@ -457,6 +518,8 @@ struct LinuxExecEnv {
     hle_thunks: Mutex<BTreeMap<(String, String), u64>>,
     synthetic_hmods: Mutex<BTreeMap<String, u64>>,
     hmod_to_canonical: Mutex<BTreeMap<u64, String>>,
+    loaded_guest_modules: Mutex<BTreeMap<u64, LoadedGuestModule>>,
+    loading_guest_dlls: Mutex<BTreeSet<String>>,
     guest_veh_handles: Mutex<Vec<usize>>,
     guest_onexit_callbacks: Mutex<Vec<usize>>,
     thread_local_atexit_cb: Mutex<usize>,
@@ -602,6 +665,25 @@ impl LinuxExecEnv {
         unsafe {
             run_tls_callbacks(&cbs, base, 0);
         }
+    }
+
+    fn hle_thunk_exact_for(&self, canonical_dll: &str, symbol_name: &str) -> Option<u64> {
+        let resolved_sym = resolve_ordinal_symbol(canonical_dll, parse_ordinal_hint(symbol_name))
+            .unwrap_or(symbol_name);
+        self.hle_thunks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(canonical_dll.to_owned(), resolved_sym.to_owned()))
+            .copied()
+    }
+
+    fn snapshot_guest_export_records(&self) -> Vec<Arc<GuestModuleExportRecord>> {
+        self.loaded_guest_modules
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .map(|m| Arc::clone(&m.export_record))
+            .collect()
     }
 
     fn hle_thunk_for(&self, canonical_dll: &str, symbol_name: &str) -> Option<u64> {
@@ -1033,6 +1115,481 @@ fn wildcard_match(pattern: &str, name: &str) -> bool {
 
 // ---- Module / Loader / Process / Environment HLE Hooks ----
 
+fn split_module_query_name(raw_name: &str) -> (&str, bool, bool) {
+    let trimmed = raw_name.trim();
+    let has_dir = trimmed.contains('\\')
+        || trimmed.contains('/')
+        || (trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':');
+    let basename = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed).trim();
+    let lower = trimmed.replace('/', "\\").to_ascii_lowercase();
+    let is_sys_dir = lower.starts_with(r"c:\windows\system32\")
+        || lower.starts_with(r"c:\windows\syswow64\")
+        || lower.starts_with(r"\windows\system32\")
+        || lower.starts_with(r"windows\system32\");
+    (basename, has_dir, is_sys_dir)
+}
+
+fn format_primary_guest_exe_path(env: &LinuxExecEnv) -> String {
+    if env.guest_exe_path.starts_with('/') {
+        let fname = Path::new(&env.guest_exe_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("guest.exe");
+        format!("T:\\{fname}")
+    } else if !env.guest_exe_path.contains('\\') && !env.guest_exe_path.contains(':') {
+        format!("T:\\{}", env.guest_exe_path)
+    } else {
+        env.guest_exe_path.clone()
+    }
+}
+
+fn find_loaded_guest_handle(env: &LinuxExecEnv, raw_name: &str, bump_ref: bool) -> Option<u64> {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw_lower = trimmed.replace('/', "\\").to_ascii_lowercase();
+    let (basename, has_dir, is_sys_dir) = split_module_query_name(trimmed);
+    let base_lower = basename.to_ascii_lowercase();
+    let norm_base = normalize_dll_name(basename);
+
+    let mut mods = env
+        .loaded_guest_modules
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let matched_base = mods
+        .iter()
+        .find(|(_, m)| {
+            if m.guest_path.replace('/', "\\").to_ascii_lowercase() == raw_lower {
+                return true;
+            }
+            if !has_dir || is_sys_dir {
+                let m_lower = m.module_name.to_ascii_lowercase();
+                if m_lower == base_lower || normalize_dll_name(&m_lower) == norm_base {
+                    return true;
+                }
+                if let Some(ref exp) = m.export_record.exports {
+                    if !exp.dll_name.is_empty()
+                        && (exp.dll_name.to_ascii_lowercase() == base_lower
+                            || normalize_dll_name(&exp.dll_name) == norm_base)
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+        .map(|(&base, _)| base)?;
+    if bump_ref {
+        if let Some(m) = mods.get_mut(&matched_base) {
+            if !m.is_primary_exe {
+                m.ref_count = m.ref_count.saturating_add(1);
+            }
+        }
+    }
+    Some(matched_base)
+}
+
+fn find_synthetic_hmod_handle(env: &LinuxExecEnv, raw_name: &str) -> Option<u64> {
+    let (basename, has_dir, is_sys_dir) = split_module_query_name(raw_name);
+    if basename.is_empty() || (has_dir && !is_sys_dir) {
+        return None;
+    }
+    let canonical = canonical_module_name(basename);
+    env.synthetic_hmods
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&canonical)
+        .copied()
+}
+
+fn find_guest_module_by_address(env: &LinuxExecEnv, addr: u64, bump_ref: bool) -> Option<u64> {
+    if addr >= env.guest_base && addr < env.guest_base.saturating_add(env.guest_size) {
+        return Some(env.guest_base);
+    }
+    let mut mods = env
+        .loaded_guest_modules
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let matched = mods
+        .iter()
+        .find(|(_, m)| addr >= m.base_addr && addr < m.base_addr.saturating_add(m.image_size))
+        .map(|(&base, _)| base)?;
+    if bump_ref {
+        if let Some(m) = mods.get_mut(&matched) {
+            if !m.is_primary_exe {
+                m.ref_count = m.ref_count.saturating_add(1);
+            }
+        }
+    }
+    Some(matched)
+}
+
+/// Returns the privacy-safe CodeView [`ModuleDebugId`] (PDB basename only) for a loaded
+/// guest PE64 module handle (`NULL` targets the primary guest executable).
+#[allow(dead_code)]
+fn get_module_debug_id(env: &LinuxExecEnv, h_module: *mut c_void) -> Option<ModuleDebugId> {
+    let base = if h_module.is_null() {
+        env.guest_base
+    } else {
+        h_module as usize as u64
+    };
+    env.loaded_guest_modules
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&base)
+        .and_then(|m| m.debug_id.clone())
+}
+
+fn dll_file_candidates(raw_name: &str, basename: &str) -> Vec<String> {
+    let trimmed = raw_name.trim();
+    if let Some(stripped) = trimmed.strip_suffix('.') {
+        vec![stripped.to_owned()]
+    } else if !basename.contains('.') {
+        vec![format!("{trimmed}.dll"), trimmed.to_owned()]
+    } else {
+        vec![trimmed.to_owned()]
+    }
+}
+
+fn find_guest_dll_on_disk(env: &LinuxExecEnv, raw_name: &str) -> Option<(String, PathBuf)> {
+    let (basename, has_dir, _) = split_module_query_name(raw_name);
+    if basename.is_empty() {
+        return None;
+    }
+    let candidates = dll_file_candidates(raw_name, basename);
+    if has_dir {
+        for cand in candidates {
+            let host = resolve_linux_path(env, &cand);
+            if host.is_file() {
+                return Some((guest_full_path_str(env, &cand), host));
+            }
+        }
+        return None;
+    }
+
+    let exe_dir = Path::new(&env.guest_exe_path)
+        .parent()
+        .filter(|p| p.is_dir())
+        .map(PathBuf::from);
+    let dll_dir = al_hle::win64_os_ext::default_os_ext()
+        .bgfx_wgpu
+        .dll_directory();
+
+    for cand in candidates {
+        if let Some(ref dir) = exe_dir {
+            let host = resolve_case_insensitive_linux_path(dir.join(&cand));
+            if host.is_file() {
+                return Some((format!("T:\\{cand}"), host));
+            }
+        }
+        let t_guest = format!("T:\\{cand}");
+        let t_host = resolve_linux_path(env, &t_guest);
+        if t_host.is_file() {
+            return Some((guest_full_path_str(env, &t_guest), t_host));
+        }
+        if let Some(ref custom_dir) = dll_dir {
+            let sep = if custom_dir.ends_with(['\\', '/']) {
+                ""
+            } else {
+                "\\"
+            };
+            let guest = format!("{custom_dir}{sep}{cand}");
+            let host = resolve_linux_path(env, &guest);
+            if host.is_file() {
+                return Some((guest_full_path_str(env, &guest), host));
+            }
+        }
+        let cwd_host = resolve_linux_path(env, &cand);
+        if cwd_host.is_file() {
+            return Some((guest_full_path_str(env, &cand), cwd_host));
+        }
+        for prefix in ["D:\\", "C:\\Windows\\System32\\", "C:\\Windows\\"] {
+            let guest = format!("{prefix}{cand}");
+            let host = resolve_linux_path(env, &guest);
+            if host.is_file() {
+                return Some((guest_full_path_str(env, &guest), host));
+            }
+        }
+    }
+    None
+}
+
+fn resolve_import_address_for_linux(
+    env: &LinuxExecEnv,
+    desc_dll_name: &str,
+    sym_name: &str,
+    thunk_arena: &mut ExecutableThunkArena,
+    allow_guest_load: bool,
+) -> Result<(u64, bool), String> {
+    let canonical = canonical_module_name(desc_dll_name);
+    if is_known_crt_data_export(&canonical, sym_name) {
+        if let Some(data_addr) = hle_crt_data_addr_for(env, sym_name) {
+            return Ok((data_addr, true));
+        }
+    }
+    if let Some(hle_addr) = env.hle_thunk_for(&canonical, sym_name) {
+        return Ok((hle_addr, false));
+    }
+    if let Some(target) = hle_target_addr_for(env, &canonical, sym_name) {
+        if is_direct_unwind_intrinsic(sym_name) {
+            return Ok((target, false));
+        }
+        let ctr = env.alloc_counter(
+            desc_dll_name,
+            sym_name,
+            ExternalSymbolBindingKind::HleIntercepted,
+        );
+        let addr = emit_counter_tail_jump(thunk_arena, ctr, target)
+            .map_err(|e| format!("thunk emission failed for `{desc_dll_name}!{sym_name}`: {e}"))?;
+        env.hle_thunks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((canonical, sym_name.to_owned()), addr);
+        return Ok((addr, false));
+    }
+
+    let query = if let Some(ord_str) = sym_name.strip_prefix('#') {
+        if let Ok(ord) = ord_str.trim().parse::<u16>() {
+            ForwardedSymbol::Ordinal(ord)
+        } else {
+            ForwardedSymbol::Name(sym_name.to_owned())
+        }
+    } else {
+        ForwardedSymbol::Name(sym_name.to_owned())
+    };
+
+    let hle_lookup = LinuxHleLookup { env };
+    if hle_lookup.has_synthetic_dll(&canonical) {
+        if let Ok(resolved) = resolve_runtime_export(
+            ExportLookupStart::SyntheticHle(&canonical),
+            &query,
+            &env.snapshot_guest_export_records(),
+            synthetic_hle_forwarders(),
+            &hle_lookup,
+        ) {
+            return Ok((resolved.address(), false));
+        }
+    }
+
+    let mut guest_records = env.snapshot_guest_export_records();
+    let mut guest_rec = crate::export_forwarder::find_guest_module(&guest_records, desc_dll_name);
+    if guest_rec.is_none() && allow_guest_load {
+        let loaded = load_library_common(env, desc_dll_name, false, 0);
+        if !loaded.is_null() {
+            guest_records = env.snapshot_guest_export_records();
+            guest_rec = crate::export_forwarder::find_guest_module(&guest_records, desc_dll_name);
+        }
+    }
+    if let Some(rec) = guest_rec {
+        if let Ok(resolved) = resolve_runtime_export(
+            ExportLookupStart::Guest(rec),
+            &query,
+            &guest_records,
+            synthetic_hle_forwarders(),
+            &hle_lookup,
+        ) {
+            return Ok((resolved.address(), false));
+        }
+    }
+
+    Err(format!("{desc_dll_name}!{sym_name}"))
+}
+
+fn bind_guest_dll_imports(
+    env: &LinuxExecEnv,
+    pe: &Pe64Image,
+    mapped: &mut MappedPe64Image,
+) -> Result<Option<ExecutableThunkArena>, u32> {
+    if pe.imports.is_empty() {
+        return Ok(None);
+    }
+    let total_iat: usize = pe.imports.iter().map(|d| d.symbols.len()).sum();
+    if total_iat == 0 {
+        return Ok(None);
+    }
+    let mut thunk_arena = ExecutableThunkArena::new(((total_iat + 8) * 48).max(4096))
+        .map_err(|_| ERROR_NOT_ENOUGH_MEMORY)?;
+    {
+        let mapped_slice = mapped.as_mut_slice().map_err(|_| ERROR_INVALID_PARAMETER)?;
+        for desc in &pe.imports {
+            if desc.first_thunk_rva == 0 && !desc.symbols.is_empty() {
+                return Err(ERROR_BAD_EXE_FORMAT);
+            }
+            for (sym_idx, sym) in desc.symbols.iter().enumerate() {
+                let sym_name = match sym {
+                    ImportSymbol::ByName { name, .. } => name.clone(),
+                    ImportSymbol::ByOrdinal(ord) => resolve_ordinal_symbol(&desc.dll_name, *ord)
+                        .map_or_else(|| format!("#{ord}"), str::to_owned),
+                };
+                let slot_rva = desc.first_thunk_rva.saturating_add((sym_idx as u32) * 8);
+                let slot_off = slot_rva as usize;
+                let slot_dst = mapped_slice
+                    .get_mut(slot_off..slot_off + 8)
+                    .ok_or(ERROR_BAD_EXE_FORMAT)?;
+                let (addr, _) = resolve_import_address_for_linux(
+                    env,
+                    &desc.dll_name,
+                    &sym_name,
+                    &mut thunk_arena,
+                    true,
+                )
+                .map_err(|_| ERROR_PROC_NOT_FOUND)?;
+                slot_dst.copy_from_slice(&addr.to_le_bytes());
+            }
+        }
+    }
+    thunk_arena
+        .finalize_rx()
+        .map_err(|_| ERROR_NOT_ENOUGH_MEMORY)?;
+    Ok(Some(thunk_arena))
+}
+
+fn load_guest_pe64_module(
+    env: &LinuxExecEnv,
+    pe_bytes: &[u8],
+    guest_path: &str,
+    flags: u32,
+) -> Result<u64, u32> {
+    let pe = Pe64Image::parse(pe_bytes).map_err(|_| ERROR_BAD_EXE_FORMAT)?;
+    let mut mapped = MappedPe64Image::map_from_pe(pe_bytes, &pe, Some(&env.recorder))
+        .map_err(|_| ERROR_NOT_ENOUGH_MEMORY)?;
+    let actual_base = mapped.base_addr();
+    let is_datafile = (flags
+        & (LOAD_LIBRARY_AS_DATAFILE
+            | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE
+            | LOAD_LIBRARY_AS_IMAGE_RESOURCE))
+        != 0;
+    let dont_resolve = (flags & DONT_RESOLVE_DLL_REFERENCES) != 0;
+
+    let reloc_table = parse_base_relocations(pe_bytes, &pe).map_err(|_| ERROR_BAD_EXE_FORMAT)?;
+    {
+        let slice = mapped.as_mut_slice().map_err(|_| ERROR_INVALID_PARAMETER)?;
+        apply_base_relocations(
+            slice,
+            &reloc_table,
+            pe.optional.image_base,
+            actual_base,
+            Some(&env.recorder),
+        )
+        .map_err(|_| ERROR_BAD_EXE_FORMAT)?;
+    }
+
+    let thunk_arena = if !is_datafile && !dont_resolve {
+        bind_guest_dll_imports(env, &pe, &mut mapped)?
+    } else {
+        None
+    };
+
+    let (seh_table, pdata_guard) = if !is_datafile {
+        let pdata_scan = scan_pdata_amd_isa(pe_bytes, &pe, Some(&env.recorder))
+            .map_err(|_| ERROR_BAD_EXE_FORMAT)?;
+        if !pdata_scan.detected_sites.is_empty() {
+            let trampoline_cursor = find_exec_slack_rva(&pe, mapped.as_slice());
+            let slice = mapped.as_mut_slice().map_err(|_| ERROR_INVALID_PARAMETER)?;
+            rewrite_amd_isa_in_mapped_image(
+                slice,
+                &pdata_scan,
+                trampoline_cursor,
+                Some(&env.recorder),
+            )
+            .map_err(|_| ERROR_BAD_EXE_FORMAT)?;
+        }
+        if pdata_scan.runtime_functions.is_empty() {
+            (None, None)
+        } else {
+            let table = SehUnwindTable::register(
+                actual_base,
+                &pdata_scan.runtime_functions,
+                Some(&env.recorder),
+            )
+            .map_err(|_| ERROR_NOT_ENOUGH_MEMORY)?;
+            let guard = env.seh_dispatch.register_image_guard(
+                actual_base,
+                u64::from(pe.optional.size_of_image),
+                &pdata_scan.runtime_functions,
+            );
+            (Some(table), Some(guard))
+        }
+    } else {
+        (None, None)
+    };
+
+    let exports = parse_export_directory(pe_bytes, &pe).map_err(|_| ERROR_BAD_EXE_FORMAT)?;
+    let debug_id = extract_module_debug_id(pe_bytes, &pe);
+    let sections = mapped
+        .section_protections()
+        .iter()
+        .map(|s| (s.rva, s.mapped_bytes as u32, s.protection))
+        .collect();
+    mapped
+        .finalize_wx_protections(Some(&env.recorder))
+        .map_err(|_| ERROR_NOT_ENOUGH_MEMORY)?;
+
+    let is_dll = (pe.coff.characteristics & IMAGE_FILE_DLL) != 0;
+    let entry_point_addr = if !is_datafile && !dont_resolve && is_dll {
+        mapped.entry_point_addr()
+    } else {
+        None
+    };
+
+    let module_name = Path::new(&guest_path.replace('\\', "/"))
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("guest.dll")
+        .to_owned();
+    let image_size = u64::from(pe.optional.size_of_image);
+    let export_record = Arc::new(GuestModuleExportRecord {
+        base_addr: actual_base,
+        image_size,
+        module_name: module_name.clone(),
+        exports,
+    });
+
+    env.loaded_guest_modules
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            actual_base,
+            LoadedGuestModule {
+                base_addr: actual_base,
+                image_size,
+                module_name,
+                guest_path: guest_path.to_owned(),
+                sections,
+                entry_point_addr,
+                is_dll,
+                is_primary_exe: false,
+                dont_resolve: is_datafile || dont_resolve,
+                ref_count: 1,
+                export_record,
+                debug_id,
+                _mapped: Some(mapped),
+                _thunk_arena: thunk_arena,
+                _seh_table: seh_table,
+                _pdata_guard: pdata_guard,
+            },
+        );
+
+    if let Some(ep) = entry_point_addr {
+        // SAFETY: `ep` is the relocated, RX-finalized PE64 DLL entry point (`DllMain`).
+        let ok = unsafe {
+            let dll_main: unsafe extern "win64" fn(u64, u32, u64) -> i32 =
+                std::mem::transmute(ep as usize);
+            dll_main(actual_base, 1, 0)
+        };
+        if ok == 0 {
+            env.loaded_guest_modules
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&actual_base);
+            return Err(ERROR_DLL_INIT_FAILED);
+        }
+    }
+
+    Ok(actual_base)
+}
+
 unsafe extern "win64" fn hle_get_module_handle_a(name: *const u8) -> *mut c_void {
     let Some(env) = LinuxExecEnv::get_env() else {
         return ptr::null_mut();
@@ -1042,13 +1599,8 @@ unsafe extern "win64" fn hle_get_module_handle_a(name: *const u8) -> *mut c_void
         return env.guest_base as usize as *mut c_void;
     }
     if let Some(s) = read_cstr(name) {
-        let canonical = canonical_module_name(&s);
-        if let Some(h) = env
-            .synthetic_hmods
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&canonical)
-            .copied()
+        if let Some(h) = find_loaded_guest_handle(&env, &s, false)
+            .or_else(|| find_synthetic_hmod_handle(&env, &s))
         {
             set_last_error(0);
             return h as usize as *mut c_void;
@@ -1067,13 +1619,8 @@ unsafe extern "win64" fn hle_get_module_handle_w(name: *const u16) -> *mut c_voi
         return env.guest_base as usize as *mut c_void;
     }
     if let Some(s) = read_wstr(name) {
-        let canonical = canonical_module_name(&s);
-        if let Some(h) = env
-            .synthetic_hmods
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&canonical)
-            .copied()
+        if let Some(h) = find_loaded_guest_handle(&env, &s, false)
+            .or_else(|| find_synthetic_hmod_handle(&env, &s))
         {
             set_last_error(0);
             return h as usize as *mut c_void;
@@ -1096,10 +1643,11 @@ unsafe extern "win64" fn hle_get_module_handle_ex_a(
         *out_mod = ptr::null_mut();
         return 0;
     };
+    let bump_ref = (flags & 0x2) == 0;
     if (flags & 0x4) != 0 {
         let addr = name as usize as u64;
-        if addr >= env.guest_base && addr < env.guest_base.saturating_add(env.guest_size) {
-            *out_mod = env.guest_base as usize as *mut c_void;
+        if let Some(base) = find_guest_module_by_address(&env, addr, bump_ref) {
+            *out_mod = base as usize as *mut c_void;
             set_last_error(0);
             return 1;
         }
@@ -1107,9 +1655,23 @@ unsafe extern "win64" fn hle_get_module_handle_ex_a(
         set_last_error(ERROR_MOD_NOT_FOUND);
         return 0;
     }
-    let h = hle_get_module_handle_a(name);
-    *out_mod = h;
-    i32::from(!h.is_null())
+    if name.is_null() {
+        *out_mod = env.guest_base as usize as *mut c_void;
+        set_last_error(0);
+        return 1;
+    }
+    if let Some(s) = read_cstr(name) {
+        if let Some(h) = find_loaded_guest_handle(&env, &s, bump_ref)
+            .or_else(|| find_synthetic_hmod_handle(&env, &s))
+        {
+            *out_mod = h as usize as *mut c_void;
+            set_last_error(0);
+            return 1;
+        }
+    }
+    *out_mod = ptr::null_mut();
+    set_last_error(ERROR_MOD_NOT_FOUND);
+    0
 }
 
 unsafe extern "win64" fn hle_get_module_handle_ex_w(
@@ -1125,10 +1687,11 @@ unsafe extern "win64" fn hle_get_module_handle_ex_w(
         *out_mod = ptr::null_mut();
         return 0;
     };
+    let bump_ref = (flags & 0x2) == 0;
     if (flags & 0x4) != 0 {
         let addr = name as usize as u64;
-        if addr >= env.guest_base && addr < env.guest_base.saturating_add(env.guest_size) {
-            *out_mod = env.guest_base as usize as *mut c_void;
+        if let Some(base) = find_guest_module_by_address(&env, addr, bump_ref) {
+            *out_mod = base as usize as *mut c_void;
             set_last_error(0);
             return 1;
         }
@@ -1136,24 +1699,36 @@ unsafe extern "win64" fn hle_get_module_handle_ex_w(
         set_last_error(ERROR_MOD_NOT_FOUND);
         return 0;
     }
-    let h = hle_get_module_handle_w(name);
-    *out_mod = h;
-    i32::from(!h.is_null())
+    if name.is_null() {
+        *out_mod = env.guest_base as usize as *mut c_void;
+        set_last_error(0);
+        return 1;
+    }
+    if let Some(s) = read_wstr(name) {
+        if let Some(h) = find_loaded_guest_handle(&env, &s, bump_ref)
+            .or_else(|| find_synthetic_hmod_handle(&env, &s))
+        {
+            *out_mod = h as usize as *mut c_void;
+            set_last_error(0);
+            return 1;
+        }
+    }
+    *out_mod = ptr::null_mut();
+    set_last_error(ERROR_MOD_NOT_FOUND);
+    0
 }
 
 fn module_file_name_str(env: &LinuxExecEnv, h_module: *mut c_void) -> Option<String> {
     if h_module.is_null() || (h_module as usize as u64) == env.guest_base {
-        if env.guest_exe_path.starts_with('/') {
-            let fname = Path::new(&env.guest_exe_path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("guest.exe");
-            Some(format!("T:\\{fname}"))
-        } else if !env.guest_exe_path.contains('\\') && !env.guest_exe_path.contains(':') {
-            Some(format!("T:\\{}", env.guest_exe_path))
-        } else {
-            Some(env.guest_exe_path.clone())
-        }
+        Some(format_primary_guest_exe_path(env))
+    } else if let Some(guest_path) = env
+        .loaded_guest_modules
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(h_module as usize as u64))
+        .map(|m| m.guest_path.clone())
+    {
+        Some(guest_path)
     } else {
         env.hmod_to_canonical
             .lock()
@@ -1215,24 +1790,69 @@ unsafe extern "win64" fn hle_get_module_file_name_w(
     written
 }
 
-fn load_library_common(env: &LinuxExecEnv, raw_name: &str, wide: bool) -> *mut c_void {
+fn load_library_common(env: &LinuxExecEnv, raw_name: &str, wide: bool, flags: u32) -> *mut c_void {
     env.dynamic_load_library_calls
         .fetch_add(1, Ordering::Relaxed);
-    let canonical = canonical_module_name(raw_name);
-    if let Some(&syn) = env
-        .synthetic_hmods
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&canonical)
-    {
-        env.recorder.record_hle_call(
-            "KERNEL32.dll",
-            if wide { "LoadLibraryW" } else { "LoadLibraryA" },
-            HleCallDisposition::Handled,
-        );
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() {
+        set_last_error(ERROR_MOD_NOT_FOUND);
+        return ptr::null_mut();
+    }
+
+    let api_sym = match (wide, flags != 0) {
+        (true, true) => "LoadLibraryExW",
+        (true, false) => "LoadLibraryW",
+        (false, true) => "LoadLibraryExA",
+        (false, false) => "LoadLibraryA",
+    };
+
+    if let Some(existing) = find_loaded_guest_handle(env, trimmed, true) {
+        env.recorder
+            .record_hle_call("KERNEL32.dll", api_sym, HleCallDisposition::Handled);
+        set_last_error(0);
+        return existing as usize as *mut c_void;
+    }
+
+    if let Some(syn) = find_synthetic_hmod_handle(env, trimmed) {
+        env.recorder
+            .record_hle_call("KERNEL32.dll", api_sym, HleCallDisposition::Handled);
         set_last_error(0);
         return syn as usize as *mut c_void;
     }
+
+    if let Some((guest_path, host_path)) = find_guest_dll_on_disk(env, trimmed) {
+        let guard_key = host_path.to_string_lossy().into_owned();
+        {
+            let mut loading = env
+                .loading_guest_dlls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !loading.insert(guard_key.clone()) {
+                set_last_error(ERROR_MOD_NOT_FOUND);
+                return ptr::null_mut();
+            }
+        }
+        let load_res = fs::read(&host_path)
+            .map_err(|_| ERROR_MOD_NOT_FOUND)
+            .and_then(|bytes| load_guest_pe64_module(env, &bytes, &guest_path, flags));
+        env.loading_guest_dlls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&guard_key);
+        match load_res {
+            Ok(base_addr) => {
+                env.recorder
+                    .record_hle_call("KERNEL32.dll", api_sym, HleCallDisposition::Handled);
+                set_last_error(0);
+                return base_addr as usize as *mut c_void;
+            }
+            Err(err_code) => {
+                set_last_error(err_code);
+                return ptr::null_mut();
+            }
+        }
+    }
+
     set_last_error(ERROR_MOD_NOT_FOUND);
     ptr::null_mut()
 }
@@ -1245,7 +1865,7 @@ unsafe extern "win64" fn hle_load_library_a(name: *const u8) -> *mut c_void {
         set_last_error(ERROR_MOD_NOT_FOUND);
         return ptr::null_mut();
     };
-    load_library_common(&env, &s, false)
+    load_library_common(&env, &s, false, 0)
 }
 
 unsafe extern "win64" fn hle_load_library_w(name: *const u16) -> *mut c_void {
@@ -1256,29 +1876,80 @@ unsafe extern "win64" fn hle_load_library_w(name: *const u16) -> *mut c_void {
         set_last_error(ERROR_MOD_NOT_FOUND);
         return ptr::null_mut();
     };
-    load_library_common(&env, &s, true)
+    load_library_common(&env, &s, true, 0)
 }
 
 unsafe extern "win64" fn hle_load_library_ex_a(
     name: *const u8,
     _h_file: *mut c_void,
-    _flags: u32,
+    flags: u32,
 ) -> *mut c_void {
-    hle_load_library_a(name)
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null_mut();
+    };
+    let Some(s) = read_cstr(name) else {
+        set_last_error(ERROR_MOD_NOT_FOUND);
+        return ptr::null_mut();
+    };
+    load_library_common(&env, &s, false, flags)
 }
 
 unsafe extern "win64" fn hle_load_library_ex_w(
     name: *const u16,
     _h_file: *mut c_void,
-    _flags: u32,
+    flags: u32,
 ) -> *mut c_void {
-    hle_load_library_w(name)
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null_mut();
+    };
+    let Some(s) = read_wstr(name) else {
+        set_last_error(ERROR_MOD_NOT_FOUND);
+        return ptr::null_mut();
+    };
+    load_library_common(&env, &s, true, flags)
 }
 
 unsafe extern "win64" fn hle_free_library(h_module: *mut c_void) -> i32 {
     if h_module.is_null() {
         set_last_error(ERROR_INVALID_HANDLE);
         return 0;
+    }
+    if let Some(env) = LinuxExecEnv::get_env() {
+        let key = h_module as usize as u64;
+        let removed = {
+            let mut mods = env
+                .loaded_guest_modules
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = mods.get_mut(&key) {
+                if !entry.is_primary_exe {
+                    if entry.ref_count > 1 {
+                        entry.ref_count -= 1;
+                        None
+                    } else {
+                        mods.remove(&key)
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(mut mod_entry) = removed {
+            if mod_entry.is_dll && !mod_entry.dont_resolve {
+                if let Some(ep) = mod_entry.entry_point_addr {
+                    // SAFETY: `ep` is the relocated, RX-finalized PE64 DLL entry point (`DllMain`).
+                    let dll_main: unsafe extern "win64" fn(u64, u32, u64) -> i32 =
+                        std::mem::transmute(ep as usize);
+                    let _ = dll_main(mod_entry.base_addr, 0, 0);
+                }
+            }
+            mod_entry._pdata_guard = None;
+            mod_entry._seh_table = None;
+            mod_entry._thunk_arena = None;
+            mod_entry._mapped = None;
+        }
     }
     set_last_error(0);
     1
@@ -1297,39 +1968,73 @@ unsafe extern "win64" fn hle_get_proc_address(
         set_last_error(ERROR_PROC_NOT_FOUND);
         return ptr::null();
     }
-    let sym_label = if (proc_name as usize) <= 0xFFFF {
-        format!("#{}", proc_name as usize)
+    let query_sym = if (proc_name as usize) <= 0xFFFF {
+        ForwardedSymbol::Ordinal(proc_name as u16)
     } else if let Some(s) = read_cstr(proc_name) {
-        s
+        ForwardedSymbol::Name(s)
     } else {
         set_last_error(ERROR_PROC_NOT_FOUND);
         return ptr::null();
     };
 
-    let canon = env
-        .hmod_to_canonical
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&(h_module as usize as u64))
-        .cloned();
-    if let Some(canon) = canon {
-        if let Some(addr) = env.hle_thunk_for(&canon, &sym_label) {
-            env.recorder
-                .record_hle_call(&canon, &sym_label, HleCallDisposition::Handled);
+    let hmod_key = h_module as usize as u64;
+    let guest_records = env.snapshot_guest_export_records();
+    let start_guest = guest_records
+        .iter()
+        .map(Arc::as_ref)
+        .find(|rec| rec.base_addr == hmod_key);
+    let syn_canon = if start_guest.is_none() {
+        env.hmod_to_canonical
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&hmod_key)
+            .cloned()
+    } else {
+        None
+    };
+
+    let start = if let Some(rec) = start_guest {
+        ExportLookupStart::Guest(rec)
+    } else if let Some(ref canon) = syn_canon {
+        ExportLookupStart::SyntheticHle(canon)
+    } else {
+        set_last_error(ERROR_PROC_NOT_FOUND);
+        return ptr::null();
+    };
+
+    let hle_lookup = LinuxHleLookup { env: &env };
+    match resolve_runtime_export(
+        start,
+        &query_sym,
+        &guest_records,
+        synthetic_hle_forwarders(),
+        &hle_lookup,
+    ) {
+        Ok(ResolvedRuntimeExport::Guest { address, .. }) => {
+            env.recorder.record_hle_call(
+                "KERNEL32.dll",
+                "GetProcAddress",
+                HleCallDisposition::Handled,
+            );
             set_last_error(0);
-            return addr as usize as *const c_void;
+            address as usize as *const c_void
         }
-        let resolved_sym = resolve_ordinal_symbol(&canon, parse_ordinal_hint(&sym_label))
-            .unwrap_or(sym_label.as_str());
-        if let Some(addr) = hle_target_addr_for(&env, &canon, resolved_sym) {
+        Ok(ResolvedRuntimeExport::SyntheticHle {
+            canonical_dll,
+            symbol_name,
+            address,
+            ..
+        }) => {
             env.recorder
-                .record_hle_call(&canon, resolved_sym, HleCallDisposition::Handled);
+                .record_hle_call(&canonical_dll, &symbol_name, HleCallDisposition::Handled);
             set_last_error(0);
-            return addr as usize as *const c_void;
+            address as usize as *const c_void
+        }
+        Err(_) => {
+            set_last_error(ERROR_PROC_NOT_FOUND);
+            ptr::null()
         }
     }
-    set_last_error(ERROR_PROC_NOT_FOUND);
-    ptr::null()
 }
 
 unsafe extern "win64" fn hle_get_command_line_a() -> *const u8 {
@@ -1871,6 +2576,37 @@ unsafe extern "win64" fn hle_virtual_free(
     0
 }
 
+fn query_image_section_mbi(
+    base: u64,
+    sections: &[(u32, u32, PageProtection)],
+    page_addr: u64,
+) -> MemoryBasicInformation {
+    let rva = (page_addr - base) as u32;
+    let mut prot = 0x02u32;
+    let mut span = PAGE_SIZE;
+    for &(sec_rva, sec_span, sec_prot) in sections {
+        if rva >= sec_rva && rva < sec_rva.saturating_add(sec_span) {
+            prot = match sec_prot {
+                PageProtection::ReadOnly => 0x02,
+                PageProtection::ReadWrite => 0x04,
+                PageProtection::ExecuteRead => 0x20,
+            };
+            span = (sec_rva + sec_span - rva) as usize;
+            break;
+        }
+    }
+    MemoryBasicInformation {
+        base_address: page_addr,
+        allocation_base: base,
+        allocation_protect: 0x02,
+        partition_id: 0,
+        region_size: span.max(PAGE_SIZE),
+        state: MEM_COMMIT,
+        protect: prot,
+        type_: MEM_IMAGE,
+    }
+}
+
 unsafe extern "win64" fn hle_virtual_query(
     lp_address: *const c_void,
     lp_buffer: *mut MemoryBasicInformation,
@@ -1937,30 +2673,20 @@ unsafe extern "win64" fn hle_virtual_query(
     }
 
     if page_addr >= env.guest_base && page_addr < env.guest_base.saturating_add(env.guest_size) {
-        let rva = (page_addr - env.guest_base) as u32;
-        let mut prot = 0x02u32;
-        let mut span = PAGE_SIZE;
-        for &(sec_rva, sec_span, sec_prot) in &env.guest_sections {
-            if rva >= sec_rva && rva < sec_rva.saturating_add(sec_span) {
-                prot = match sec_prot {
-                    PageProtection::ReadOnly => 0x02,
-                    PageProtection::ReadWrite => 0x04,
-                    PageProtection::ExecuteRead => 0x20,
-                };
-                span = (sec_rva + sec_span - rva) as usize;
-                break;
-            }
-        }
-        *lp_buffer = MemoryBasicInformation {
-            base_address: page_addr,
-            allocation_base: env.guest_base,
-            allocation_protect: 0x02,
-            partition_id: 0,
-            region_size: span.max(PAGE_SIZE),
-            state: MEM_COMMIT,
-            protect: prot,
-            type_: MEM_IMAGE,
-        };
+        *lp_buffer = query_image_section_mbi(env.guest_base, &env.guest_sections, page_addr);
+        set_last_error(0);
+        return mbi_sz;
+    }
+
+    if let Some((base, sections)) = env
+        .loaded_guest_modules
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .values()
+        .find(|m| page_addr >= m.base_addr && page_addr < m.base_addr.saturating_add(m.image_size))
+        .map(|m| (m.base_addr, m.sections.clone()))
+    {
+        *lp_buffer = query_image_section_mbi(base, &sections, page_addr);
         set_last_error(0);
         return mbi_sz;
     }
@@ -6518,6 +7244,22 @@ unsafe extern "win64" fn hle_create_toolhelp32_snapshot(
         module_name: main_name,
         exe_path: env.guest_exe_path.clone(),
     });
+    {
+        let mods = env
+            .loaded_guest_modules
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for m in mods.values() {
+            if !m.is_primary_exe {
+                entries.push(LinuxToolhelpModuleEntry {
+                    base_addr: m.base_addr,
+                    base_size: m.image_size as u32,
+                    module_name: m.module_name.clone(),
+                    exe_path: m.guest_path.clone(),
+                });
+            }
+        }
+    }
     let syn = env
         .synthetic_hmods
         .lock()
@@ -14912,6 +15654,17 @@ fn bw_hook_enum_modules() -> Vec<usize> {
         return Vec::new();
     };
     let mut out = vec![env.guest_base as usize];
+    {
+        let mods = env
+            .loaded_guest_modules
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for &base in mods.keys() {
+            if base != env.guest_base {
+                out.push(base as usize);
+            }
+        }
+    }
     let hmods = env
         .hmod_to_canonical
         .lock()
@@ -14934,6 +15687,17 @@ fn bw_hook_mapped_file_guest_path(addr: usize) -> Option<String> {
     let a = addr as u64;
     if a >= env.guest_base && a < env.guest_base.saturating_add(env.guest_size) {
         return module_file_name_str(&env, ptr::null_mut());
+    }
+    {
+        let mods = env
+            .loaded_guest_modules
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for m in mods.values() {
+            if a >= m.base_addr && a < m.base_addr.saturating_add(m.image_size) {
+                return Some(m.guest_path.clone());
+            }
+        }
     }
     {
         let hmods = env
@@ -15141,6 +15905,21 @@ fn k32_final_hook_module_info(h_module: *mut c_void) -> Option<(usize, u32, usiz
             env.guest_size as u32,
             env.guest_entry_va as usize,
         ));
+    }
+    if let Some(info) = env
+        .loaded_guest_modules
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&h)
+        .map(|m| {
+            (
+                m.base_addr as usize,
+                m.image_size as u32,
+                m.entry_point_addr.unwrap_or(m.base_addr) as usize,
+            )
+        })
+    {
+        return Some(info);
     }
     let has_syn = env
         .hmod_to_canonical
@@ -15536,6 +16315,73 @@ impl Drop for LinuxGodotUser32FinalNZHooksGuard {
     }
 }
 
+fn build_default_synthetic_hmods() -> (BTreeMap<String, u64>, BTreeMap<u64, String>) {
+    let mut synthetic_hmods = BTreeMap::new();
+    let mut hmod_to_canonical = BTreeMap::new();
+    let mut next_syn = HLE_SYNTHETIC_HMOD_BASE;
+    for dll in [
+        "kernel32.dll",
+        "kernelbase.dll",
+        "ntdll.dll",
+        "user32.dll",
+        "gdi32.dll",
+        "msvcrt.dll",
+        "ucrtbase.dll",
+        "vcruntime140.dll",
+        "vcruntime140_1.dll",
+        "bcrypt.dll",
+        "bcryptprimitives.dll",
+        "ws2_32.dll",
+        "wsock32.dll",
+        "advapi32.dll",
+        "ole32.dll",
+        "combase.dll",
+        "oleaut32.dll",
+        "shell32.dll",
+        "shlwapi.dll",
+        "shcore.dll",
+        "dwmapi.dll",
+        "comdlg32.dll",
+        "uiautomationcore.dll",
+        "winmm.dll",
+        "dbghelp.dll",
+        "imm32.dll",
+        "crypt32.dll",
+        "hid.dll",
+        "avrt.dll",
+        "iphlpapi.dll",
+        "uxtheme.dll",
+        "opengl32.dll",
+        "setupapi.dll",
+        "d3d12.dll",
+        "d3d12core.dll",
+        "d3d12_x.dll",
+        "d3d12_xs.dll",
+        "dxgi.dll",
+        "d3dcompiler_47.dll",
+        "d3dcompiler_46.dll",
+        "d3dcompiler_43.dll",
+        "dstorage.dll",
+        "dstoragecore.dll",
+        "dstorage_x.dll",
+        "dstorage_xs.dll",
+        "xinput1_4.dll",
+        "xinput1_3.dll",
+        "xinput9_1_0.dll",
+        "xaudio2_9.dll",
+        "xaudio2_9redist.dll",
+        "gameinput.dll",
+        "mfplat.dll",
+        "mfreadwrite.dll",
+    ] {
+        let h = next_syn;
+        next_syn += 0x10000;
+        synthetic_hmods.insert(dll.to_owned(), h);
+        hmod_to_canonical.insert(h, dll.to_owned());
+    }
+    (synthetic_hmods, hmod_to_canonical)
+}
+
 pub(super) fn run_native_linux64(
     pe_bytes: &[u8],
     mut inspection: ExternalPe64Inspection,
@@ -15811,75 +16657,21 @@ pub(super) fn run_native_linux64(
         env_ptrs_w: &env_ptrs_w,
     });
 
-    let mut synthetic_hmods = BTreeMap::new();
-    let mut hmod_to_canonical = BTreeMap::new();
-    let mut next_syn = HLE_SYNTHETIC_HMOD_BASE;
-    for dll in [
-        "kernel32.dll",
-        "kernelbase.dll",
-        "ntdll.dll",
-        "user32.dll",
-        "gdi32.dll",
-        "msvcrt.dll",
-        "ucrtbase.dll",
-        "vcruntime140.dll",
-        "vcruntime140_1.dll",
-        "bcrypt.dll",
-        "bcryptprimitives.dll",
-        "ws2_32.dll",
-        "wsock32.dll",
-        "advapi32.dll",
-        "ole32.dll",
-        "combase.dll",
-        "oleaut32.dll",
-        "shell32.dll",
-        "shlwapi.dll",
-        "shcore.dll",
-        "dwmapi.dll",
-        "comdlg32.dll",
-        "uiautomationcore.dll",
-        "winmm.dll",
-        "dbghelp.dll",
-        "imm32.dll",
-        "crypt32.dll",
-        "hid.dll",
-        "avrt.dll",
-        "iphlpapi.dll",
-        "uxtheme.dll",
-        "opengl32.dll",
-        "setupapi.dll",
-        "d3d12.dll",
-        "d3d12core.dll",
-        "d3d12_x.dll",
-        "d3d12_xs.dll",
-        "dxgi.dll",
-        "d3dcompiler_47.dll",
-        "d3dcompiler_46.dll",
-        "d3dcompiler_43.dll",
-        "dstorage.dll",
-        "dstoragecore.dll",
-        "dstorage_x.dll",
-        "dstorage_xs.dll",
-        "xinput1_4.dll",
-        "xinput1_3.dll",
-        "xinput9_1_0.dll",
-        "xaudio2_9.dll",
-        "xaudio2_9redist.dll",
-        "gameinput.dll",
-        "mfplat.dll",
-        "mfreadwrite.dll",
-    ] {
-        let h = next_syn;
-        next_syn += 0x10000;
-        synthetic_hmods.insert(dll.to_owned(), h);
-        hmod_to_canonical.insert(h, dll.to_owned());
-    }
+    let (synthetic_hmods, hmod_to_canonical) = build_default_synthetic_hmods();
 
-    let guest_sections = mapped
+    let guest_sections: Vec<(u32, u32, PageProtection)> = mapped
         .section_protections()
         .iter()
         .map(|s| (s.rva, s.mapped_bytes as u32, s.protection))
         .collect();
+    let primary_exports = parse_export_directory(pe_bytes, &pe).ok().flatten();
+    let primary_debug_id = extract_module_debug_id(pe_bytes, &pe);
+    let primary_mod_name = guest_exe_path
+        .rsplit(['\\', '/'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("guest.exe")
+        .to_owned();
 
     let env = Arc::new(LinuxExecEnv {
         recorder: recorder.clone(),
@@ -15954,6 +16746,8 @@ pub(super) fn run_native_linux64(
         hle_thunks: Mutex::new(BTreeMap::new()),
         synthetic_hmods: Mutex::new(synthetic_hmods),
         hmod_to_canonical: Mutex::new(hmod_to_canonical),
+        loaded_guest_modules: Mutex::new(BTreeMap::new()),
+        loading_guest_dlls: Mutex::new(BTreeSet::new()),
         guest_veh_handles: Mutex::new(Vec::new()),
         guest_onexit_callbacks: Mutex::new(Vec::new()),
         thread_local_atexit_cb: Mutex::new(0),
@@ -15966,6 +16760,40 @@ pub(super) fn run_native_linux64(
         guest_exit_code: AtomicU32::new(0),
         exit_via: Mutex::new("EntryReturn".to_owned()),
     });
+
+    {
+        let primary_guest_path = format_primary_guest_exe_path(&env);
+        let primary_export_record = Arc::new(GuestModuleExportRecord {
+            base_addr: env.guest_base,
+            image_size: env.guest_size,
+            module_name: primary_mod_name.clone(),
+            exports: primary_exports,
+        });
+        env.loaded_guest_modules
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                env.guest_base,
+                LoadedGuestModule {
+                    base_addr: env.guest_base,
+                    image_size: env.guest_size,
+                    module_name: primary_mod_name,
+                    guest_path: primary_guest_path,
+                    sections: env.guest_sections.clone(),
+                    entry_point_addr: Some(env.guest_entry_va),
+                    is_dll: false,
+                    is_primary_exe: true,
+                    dont_resolve: false,
+                    ref_count: 1,
+                    export_record: primary_export_record,
+                    debug_id: primary_debug_id.clone(),
+                    _mapped: None,
+                    _thunk_arena: None,
+                    _seh_table: None,
+                    _pdata_guard: None,
+                },
+            );
+    }
 
     // 3. Emit RX counter thunks and bind EVERY PE64 IAT slot directly to `extern "win64"` HLE
     let total_iat: usize = pe.imports.iter().map(|d| d.symbols.len()).sum();
@@ -15996,7 +16824,6 @@ pub(super) fn run_native_linux64(
                     format!("import `{}` missing FirstThunk (IAT) RVA", desc.dll_name),
                 ));
             }
-            let canonical = canonical_module_name(&desc.dll_name);
             for (sym_idx, sym) in desc.symbols.iter().enumerate() {
                 let sym_name = match sym {
                     ImportSymbol::ByName { name, .. } => name.clone(),
@@ -16014,46 +16841,28 @@ pub(super) fn run_native_linux64(
                         )
                     })?;
 
-                if is_known_crt_data_export(&canonical, &sym_name) {
-                    if let Some(data_addr) = hle_crt_data_addr_for(&env, &sym_name) {
-                        if let Some(dll_audit) = inspection.per_dll.get_mut(desc_idx) {
-                            if let Some(sb) = dll_audit.symbols.get_mut(sym_idx) {
-                                sb.kind = ExternalSymbolBindingKind::HostForwardedData;
+                match resolve_import_address_for_linux(
+                    &env,
+                    &desc.dll_name,
+                    &sym_name,
+                    &mut thunk_arena,
+                    false,
+                ) {
+                    Ok((addr, is_data)) => {
+                        if is_data {
+                            if let Some(dll_audit) = inspection.per_dll.get_mut(desc_idx) {
+                                if let Some(sb) = dll_audit.symbols.get_mut(sym_idx) {
+                                    sb.kind = ExternalSymbolBindingKind::HostForwardedData;
+                                }
                             }
                         }
-                        slot_dst.copy_from_slice(&data_addr.to_le_bytes());
-                        resolved_total += 1;
-                        continue;
-                    }
-                }
-
-                if let Some(hle_addr) = env.hle_thunk_for(&canonical, &sym_name) {
-                    slot_dst.copy_from_slice(&hle_addr.to_le_bytes());
-                    resolved_total += 1;
-                    continue;
-                }
-
-                if let Some(target) = hle_target_addr_for(&env, &canonical, &sym_name) {
-                    if is_direct_unwind_intrinsic(&sym_name) {
-                        slot_dst.copy_from_slice(&target.to_le_bytes());
-                    } else {
-                        let ctr = env.alloc_counter(
-                            &desc.dll_name,
-                            &sym_name,
-                            ExternalSymbolBindingKind::HleIntercepted,
-                        );
-                        let addr = emit_counter_tail_jump(&mut thunk_arena, ctr, target)?;
-                        env.hle_thunks
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .insert((canonical.clone(), sym_name.clone()), addr);
                         slot_dst.copy_from_slice(&addr.to_le_bytes());
+                        resolved_total += 1;
                     }
-                    resolved_total += 1;
-                    continue;
+                    Err(missing) => {
+                        unresolved_list.push(missing);
+                    }
                 }
-
-                unresolved_list.push(format!("{}!{}", desc.dll_name, sym_name));
             }
         }
     }
@@ -16287,6 +17096,18 @@ pub(super) fn run_native_linux64(
         "host_forwarded_calls".to_owned(),
         TelemetryValue::U64(host_forwarded_calls_recorded),
     );
+    if let Some(ref debug_id) = primary_debug_id {
+        if !debug_id.pdb_basename.is_empty() {
+            summary_fields.insert(
+                "pdb_basename".to_owned(),
+                TelemetryValue::Str(debug_id.pdb_basename.clone()),
+            );
+        }
+        summary_fields.insert(
+            "debug_guid".to_owned(),
+            TelemetryValue::Str(debug_id.guid_string.clone()),
+        );
+    }
     recorder.emit_event(
         SubsystemDomain::Loader,
         "runtime.external_exec_complete",
@@ -17540,6 +18361,801 @@ mod tests {
         );
         assert_eq!(move_host_path(&dst, None, 0), Err(ERROR_INVALID_PARAMETER));
         move_host_path(&dst, None, MOVEFILE_DELAY_UNTIL_REBOOT_FLAG).expect("delay until reboot");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Clone, Copy)]
+    enum TestExportSpec<'a> {
+        Gap,
+        Rva(u32),
+        Forward(&'a str),
+    }
+
+    fn build_test_dll_pe64(
+        dll_name: &str,
+        text_code: &[u8],
+        ordinal_base: u32,
+        specs: &[(Option<&str>, TestExportSpec<'_>)],
+        pdb_path: Option<&[u8]>,
+    ) -> Vec<u8> {
+        use al_loader::debug_exports::{
+            CODEVIEW_RSDS_SIGNATURE, IMAGE_DEBUG_DIRECTORY_SIZE, IMAGE_DEBUG_TYPE_CODEVIEW,
+            IMAGE_EXPORT_DIRECTORY_SIZE,
+        };
+        use al_loader::{
+            IMAGE_DIRECTORY_ENTRY_EXPORT, IMAGE_DOS_SIGNATURE, IMAGE_FILE_MACHINE_AMD64,
+            IMAGE_NT_OPTIONAL_HDR64_MAGIC, IMAGE_NT_SIGNATURE,
+        };
+
+        let align_up = |v: usize, a: usize| if v == 0 { a } else { v.div_ceil(a) * a };
+        let mut rdata = Vec::new();
+        let rdata_va_base = 0x2000u32;
+        let rdata_file_base = 0x600u32;
+        let push_str = |buf: &mut Vec<u8>, s: &str| -> u32 {
+            let va = rdata_va_base + buf.len() as u32;
+            buf.extend_from_slice(s.as_bytes());
+            buf.push(0);
+            va
+        };
+        let align4 = |buf: &mut Vec<u8>| {
+            while buf.len() % 4 != 0 {
+                buf.push(0);
+            }
+        };
+        let write_u16 = |buf: &mut [u8], off: usize, v: u16| {
+            buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+        };
+        let write_u32 = |buf: &mut [u8], off: usize, v: u32| {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let write_u64 = |buf: &mut [u8], off: usize, v: u64| {
+            buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        };
+
+        let exp_dir_off = rdata.len();
+        let exp_dir_va = rdata_va_base + exp_dir_off as u32;
+        rdata.resize(exp_dir_off + IMAGE_EXPORT_DIRECTORY_SIZE, 0);
+        let dll_name_va = push_str(&mut rdata, dll_name);
+        align4(&mut rdata);
+
+        let eat_off = rdata.len();
+        let eat_va = rdata_va_base + eat_off as u32;
+        rdata.resize(eat_off + specs.len() * 4, 0);
+
+        let mut named = Vec::new();
+        for (idx, &(name_opt, target)) in specs.iter().enumerate() {
+            let rva = match target {
+                TestExportSpec::Gap => 0,
+                TestExportSpec::Rva(addr) => addr,
+                TestExportSpec::Forward(fwd) => push_str(&mut rdata, fwd),
+            };
+            write_u32(&mut rdata, eat_off + idx * 4, rva);
+            if let Some(name) = name_opt {
+                let sym_va = push_str(&mut rdata, name);
+                named.push((sym_va, idx as u16));
+            }
+        }
+        align4(&mut rdata);
+        let exp_dir_size = (rdata_va_base + rdata.len() as u32) - exp_dir_va;
+
+        let enpt_off = rdata.len();
+        let enpt_va = rdata_va_base + enpt_off as u32;
+        rdata.resize(enpt_off + named.len() * 4, 0);
+        let eot_off = rdata.len();
+        let eot_va = rdata_va_base + eot_off as u32;
+        rdata.resize(eot_off + named.len() * 2, 0);
+        for (pos, (sym_va, eat_idx)) in named.iter().enumerate() {
+            write_u32(&mut rdata, enpt_off + pos * 4, *sym_va);
+            write_u16(&mut rdata, eot_off + pos * 2, *eat_idx);
+        }
+        align4(&mut rdata);
+
+        write_u32(&mut rdata, exp_dir_off + 12, dll_name_va);
+        write_u32(&mut rdata, exp_dir_off + 16, ordinal_base);
+        write_u32(&mut rdata, exp_dir_off + 20, specs.len() as u32);
+        write_u32(&mut rdata, exp_dir_off + 24, named.len() as u32);
+        write_u32(&mut rdata, exp_dir_off + 28, eat_va);
+        write_u32(&mut rdata, exp_dir_off + 32, enpt_va);
+        write_u32(&mut rdata, exp_dir_off + 36, eot_va);
+
+        let dbg_dd = if let Some(pdb) = pdb_path {
+            let mut rsds = Vec::new();
+            rsds.extend_from_slice(&CODEVIEW_RSDS_SIGNATURE);
+            rsds.extend_from_slice(&[
+                0x81, 0x0F, 0x95, 0x63, 0xB0, 0x9A, 0x4D, 0x40, 0x85, 0xC9, 0xB5, 0xF1, 0x7E, 0x1E,
+                0xB5, 0x4E,
+            ]);
+            rsds.extend_from_slice(&3u32.to_le_bytes());
+            rsds.extend_from_slice(pdb);
+            rsds.push(0);
+
+            let rsds_va = rdata_va_base + rdata.len() as u32;
+            let rsds_file = rdata_file_base + rdata.len() as u32;
+            rdata.extend_from_slice(&rsds);
+            align4(&mut rdata);
+
+            let dbg_off = rdata.len();
+            let dbg_va = rdata_va_base + dbg_off as u32;
+            rdata.resize(dbg_off + IMAGE_DEBUG_DIRECTORY_SIZE, 0);
+            write_u32(&mut rdata, dbg_off + 12, IMAGE_DEBUG_TYPE_CODEVIEW);
+            write_u32(&mut rdata, dbg_off + 16, rsds.len() as u32);
+            write_u32(&mut rdata, dbg_off + 20, rsds_va);
+            write_u32(&mut rdata, dbg_off + 24, rsds_file);
+            Some((dbg_va, IMAGE_DEBUG_DIRECTORY_SIZE as u32))
+        } else {
+            None
+        };
+
+        let rdata_raw_size = align_up(rdata.len(), 0x200);
+        let size_of_image = align_up(0x2000 + rdata.len().max(0x200), 0x1000);
+        let mut pe = vec![0u8; 0x600 + rdata_raw_size];
+
+        write_u16(&mut pe, 0, IMAGE_DOS_SIGNATURE);
+        write_u32(&mut pe, 0x3C, 0x80);
+        write_u32(&mut pe, 0x80, IMAGE_NT_SIGNATURE);
+        let coff = 0x84;
+        write_u16(&mut pe, coff, IMAGE_FILE_MACHINE_AMD64);
+        write_u16(&mut pe, coff + 2, 2);
+        write_u16(&mut pe, coff + 16, 240);
+        write_u16(&mut pe, coff + 18, 0x2022); // IMAGE_FILE_DLL
+
+        let opt = coff + 20;
+        write_u16(&mut pe, opt, IMAGE_NT_OPTIONAL_HDR64_MAGIC);
+        write_u32(&mut pe, opt + 4, 0x200);
+        write_u64(&mut pe, opt + 24, 0x0001_8000_0000);
+        write_u32(&mut pe, opt + 32, 0x1000);
+        write_u32(&mut pe, opt + 36, 0x200);
+        write_u32(&mut pe, opt + 56, size_of_image as u32);
+        write_u32(&mut pe, opt + 60, 0x400);
+        write_u16(&mut pe, opt + 68, 3);
+        write_u16(&mut pe, opt + 70, 0x0140);
+        write_u32(&mut pe, opt + 108, 16);
+
+        let dd = opt + 112;
+        write_u32(&mut pe, dd + IMAGE_DIRECTORY_ENTRY_EXPORT * 8, exp_dir_va);
+        write_u32(
+            &mut pe,
+            dd + IMAGE_DIRECTORY_ENTRY_EXPORT * 8 + 4,
+            exp_dir_size,
+        );
+        if let Some((dbg_va, dbg_sz)) = dbg_dd {
+            write_u32(&mut pe, dd + 6 * 8, dbg_va);
+            write_u32(&mut pe, dd + 6 * 8 + 4, dbg_sz);
+        }
+
+        let sec0 = opt + 240;
+        pe[sec0..sec0 + 5].copy_from_slice(b".text");
+        write_u32(&mut pe, sec0 + 8, 0x200);
+        write_u32(&mut pe, sec0 + 12, 0x1000);
+        write_u32(&mut pe, sec0 + 16, 0x200);
+        write_u32(&mut pe, sec0 + 20, 0x400);
+        write_u32(&mut pe, sec0 + 36, 0x6000_0020);
+        let copy_code = text_code.len().min(0x200);
+        pe[0x400..0x400 + copy_code].copy_from_slice(&text_code[..copy_code]);
+
+        let sec1 = sec0 + 40;
+        pe[sec1..sec1 + 6].copy_from_slice(b".rdata");
+        write_u32(&mut pe, sec1 + 8, rdata.len().max(0x200) as u32);
+        write_u32(&mut pe, sec1 + 12, rdata_va_base);
+        write_u32(&mut pe, sec1 + 16, rdata_raw_size as u32);
+        write_u32(&mut pe, sec1 + 20, rdata_file_base);
+        write_u32(&mut pe, sec1 + 36, 0x4000_0040);
+        pe[0x600..0x600 + rdata.len()].copy_from_slice(&rdata);
+        pe
+    }
+
+    fn build_forwarder_probe_exe_pe64() -> Vec<u8> {
+        use al_loader::{
+            IMAGE_DIRECTORY_ENTRY_IMPORT, IMAGE_DOS_SIGNATURE, IMAGE_FILE_MACHINE_AMD64,
+            IMAGE_NT_OPTIONAL_HDR64_MAGIC, IMAGE_NT_SIGNATURE,
+        };
+
+        let mut img = vec![0u8; 0xA00];
+        let write_u16 = |buf: &mut [u8], off: usize, v: u16| {
+            buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+        };
+        let write_u32 = |buf: &mut [u8], off: usize, v: u32| {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let write_u64 = |buf: &mut [u8], off: usize, v: u64| {
+            buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        };
+
+        write_u16(&mut img, 0, IMAGE_DOS_SIGNATURE);
+        write_u32(&mut img, 0x3C, 0x80);
+        write_u32(&mut img, 0x80, IMAGE_NT_SIGNATURE);
+        let coff = 0x84;
+        write_u16(&mut img, coff, IMAGE_FILE_MACHINE_AMD64);
+        write_u16(&mut img, coff + 2, 2);
+        write_u16(&mut img, coff + 16, 240);
+        write_u16(&mut img, coff + 18, 0x0022);
+
+        let opt = coff + 20;
+        write_u16(&mut img, opt, IMAGE_NT_OPTIONAL_HDR64_MAGIC);
+        write_u32(&mut img, opt + 4, 0x200);
+        write_u32(&mut img, opt + 16, 0x1000);
+        write_u64(&mut img, opt + 24, 0x0001_4000_0000);
+        write_u32(&mut img, opt + 32, 0x1000);
+        write_u32(&mut img, opt + 36, 0x200);
+        write_u32(&mut img, opt + 56, 0x3000);
+        write_u32(&mut img, opt + 60, 0x400);
+        write_u16(&mut img, opt + 68, 3);
+        write_u16(&mut img, opt + 70, 0x0140);
+        write_u32(&mut img, opt + 108, 16);
+
+        let dd = opt + 112;
+        write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_IMPORT * 8, 0x2000);
+        write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_IMPORT * 8 + 4, 40);
+
+        let sec0 = opt + 240;
+        img[sec0..sec0 + 5].copy_from_slice(b".text");
+        write_u32(&mut img, sec0 + 8, 0x200);
+        write_u32(&mut img, sec0 + 12, 0x1000);
+        write_u32(&mut img, sec0 + 16, 0x200);
+        write_u32(&mut img, sec0 + 20, 0x400);
+        write_u32(&mut img, sec0 + 36, 0x6000_0020);
+
+        let sec1 = sec0 + 40;
+        img[sec1..sec1 + 6].copy_from_slice(b".rdata");
+        write_u32(&mut img, sec1 + 8, 0x400);
+        write_u32(&mut img, sec1 + 12, 0x2000);
+        write_u32(&mut img, sec1 + 16, 0x400);
+        write_u32(&mut img, sec1 + 20, 0x600);
+        write_u32(&mut img, sec1 + 36, 0x4000_0040);
+
+        // .rdata layout (file offset 0x600 -> RVA 0x2000)
+        let rdata_off = 0x600usize;
+        let rdata_va = 0x2000u32;
+        let syms = [
+            "LoadLibraryA",
+            "GetModuleHandleA",
+            "GetProcAddress",
+            "GetLastError",
+            "ExitProcess",
+        ];
+        let ilt_off = 0x40usize;
+        let iat_off = 0x80usize;
+        let mut cursor = 0xC0usize;
+        let dll_name_rva = rdata_va + cursor as u32;
+        img[rdata_off + cursor..rdata_off + cursor + 13].copy_from_slice(b"KERNEL32.dll\0");
+        cursor += 14;
+
+        write_u32(&mut img, rdata_off, rdata_va + ilt_off as u32);
+        write_u32(&mut img, rdata_off + 12, dll_name_rva);
+        write_u32(&mut img, rdata_off + 16, rdata_va + iat_off as u32);
+
+        let mut iat_rvas = BTreeMap::new();
+        for (idx, sym) in syms.iter().enumerate() {
+            if cursor % 2 != 0 {
+                cursor += 1;
+            }
+            let hint_name_rva = rdata_va + cursor as u32;
+            write_u16(&mut img, rdata_off + cursor, 0);
+            cursor += 2;
+            img[rdata_off + cursor..rdata_off + cursor + sym.len()].copy_from_slice(sym.as_bytes());
+            img[rdata_off + cursor + sym.len()] = 0;
+            cursor += sym.len() + 1;
+            write_u64(
+                &mut img,
+                rdata_off + ilt_off + idx * 8,
+                u64::from(hint_name_rva),
+            );
+            write_u64(
+                &mut img,
+                rdata_off + iat_off + idx * 8,
+                u64::from(hint_name_rva),
+            );
+            iat_rvas.insert(*sym, rdata_va + (iat_off + idx * 8) as u32);
+        }
+
+        let mut str_rvas = BTreeMap::new();
+        for s in [
+            "mod_a.dll",
+            "mod_b.dll",
+            "mod_c.dll",
+            "LocalAdd42",
+            "FwdToB",
+            "SelfCycle",
+            "MissingDll",
+            "kernel32.dll",
+            "EnterCriticalSection",
+        ] {
+            let va = rdata_va + cursor as u32;
+            img[rdata_off + cursor..rdata_off + cursor + s.len()].copy_from_slice(s.as_bytes());
+            img[rdata_off + cursor + s.len()] = 0;
+            cursor += s.len() + 1;
+            str_rvas.insert(s, va);
+        }
+
+        // Assemble .text at file offset 0x400, RVA 0x1000
+        let text_off = 0x400usize;
+        let text_va = 0x1000u32;
+        let mut code = Vec::new();
+        let mut fails: Vec<(usize, u32)> = Vec::new();
+        let emit_rip = |buf: &mut Vec<u8>, prefix: &[u8], target_rva: u32| {
+            buf.extend_from_slice(prefix);
+            let next_rip = text_va + buf.len() as u32 + 4;
+            let disp = (target_rva as i64 - next_rip as i64) as i32;
+            buf.extend_from_slice(&disp.to_le_bytes());
+        };
+        let emit_jcc_fail = |buf: &mut Vec<u8>, fails: &mut Vec<(usize, u32)>, cc: u8, err: u32| {
+            buf.extend_from_slice(&[0x0F, cc, 0, 0, 0, 0]);
+            fails.push((buf.len() - 4, err));
+        };
+
+        // push rbp; push rbx; push r12; push r13; sub rsp, 0x28
+        code.extend_from_slice(&[0x55, 0x53, 0x41, 0x54, 0x41, 0x55, 0x48, 0x83, 0xEC, 0x28]);
+
+        // LoadLibraryA("mod_a.dll") -> rbx
+        emit_rip(&mut code, &[0x48, 0x8D, 0x0D], str_rvas["mod_a.dll"]);
+        emit_rip(&mut code, &[0xFF, 0x15], iat_rvas["LoadLibraryA"]);
+        code.extend_from_slice(&[0x48, 0x89, 0xC3, 0x48, 0x85, 0xDB]);
+        emit_jcc_fail(&mut code, &mut fails, 0x84, 1);
+
+        // LoadLibraryA("mod_b.dll") and LoadLibraryA("mod_c.dll")
+        emit_rip(&mut code, &[0x48, 0x8D, 0x0D], str_rvas["mod_b.dll"]);
+        emit_rip(&mut code, &[0xFF, 0x15], iat_rvas["LoadLibraryA"]);
+        code.extend_from_slice(&[0x48, 0x85, 0xC0]);
+        emit_jcc_fail(&mut code, &mut fails, 0x84, 2);
+
+        emit_rip(&mut code, &[0x48, 0x8D, 0x0D], str_rvas["mod_c.dll"]);
+        emit_rip(&mut code, &[0xFF, 0x15], iat_rvas["LoadLibraryA"]);
+        code.extend_from_slice(&[0x48, 0x85, 0xC0]);
+        emit_jcc_fail(&mut code, &mut fails, 0x84, 3);
+
+        // GetProcAddress(mod_a, "LocalAdd42")(8) -> r12d = 50
+        code.extend_from_slice(&[0x48, 0x89, 0xD9]);
+        emit_rip(&mut code, &[0x48, 0x8D, 0x15], str_rvas["LocalAdd42"]);
+        emit_rip(&mut code, &[0xFF, 0x15], iat_rvas["GetProcAddress"]);
+        code.extend_from_slice(&[0x48, 0x85, 0xC0]);
+        emit_jcc_fail(&mut code, &mut fails, 0x84, 4);
+        code.extend_from_slice(&[0xB9, 8, 0, 0, 0, 0xFF, 0xD0, 0x41, 0x89, 0xC4]);
+
+        // GetProcAddress(mod_a, "FwdToB")(7) -> r13d = 21
+        code.extend_from_slice(&[0x48, 0x89, 0xD9]);
+        emit_rip(&mut code, &[0x48, 0x8D, 0x15], str_rvas["FwdToB"]);
+        emit_rip(&mut code, &[0xFF, 0x15], iat_rvas["GetProcAddress"]);
+        code.extend_from_slice(&[0x48, 0x85, 0xC0]);
+        emit_jcc_fail(&mut code, &mut fails, 0x84, 5);
+        code.extend_from_slice(&[0xB9, 7, 0, 0, 0, 0xFF, 0xD0, 0x41, 0x89, 0xC5]);
+
+        // GetProcAddress(mod_a, "SelfCycle") -> NULL + GetLastError() == 127
+        code.extend_from_slice(&[0x48, 0x89, 0xD9]);
+        emit_rip(&mut code, &[0x48, 0x8D, 0x15], str_rvas["SelfCycle"]);
+        emit_rip(&mut code, &[0xFF, 0x15], iat_rvas["GetProcAddress"]);
+        code.extend_from_slice(&[0x48, 0x85, 0xC0]);
+        emit_jcc_fail(&mut code, &mut fails, 0x85, 6);
+        emit_rip(&mut code, &[0xFF, 0x15], iat_rvas["GetLastError"]);
+        code.extend_from_slice(&[0x3D, 127, 0, 0, 0]);
+        emit_jcc_fail(&mut code, &mut fails, 0x85, 7);
+
+        // GetProcAddress(mod_a, "MissingDll") -> NULL + GetLastError() == 127
+        code.extend_from_slice(&[0x48, 0x89, 0xD9]);
+        emit_rip(&mut code, &[0x48, 0x8D, 0x15], str_rvas["MissingDll"]);
+        emit_rip(&mut code, &[0xFF, 0x15], iat_rvas["GetProcAddress"]);
+        code.extend_from_slice(&[0x48, 0x85, 0xC0]);
+        emit_jcc_fail(&mut code, &mut fails, 0x85, 8);
+        emit_rip(&mut code, &[0xFF, 0x15], iat_rvas["GetLastError"]);
+        code.extend_from_slice(&[0x3D, 127, 0, 0, 0]);
+        emit_jcc_fail(&mut code, &mut fails, 0x85, 9);
+
+        // GetModuleHandleA("kernel32.dll") -> GetProcAddress(..., "EnterCriticalSection") != NULL
+        emit_rip(&mut code, &[0x48, 0x8D, 0x0D], str_rvas["kernel32.dll"]);
+        emit_rip(&mut code, &[0xFF, 0x15], iat_rvas["GetModuleHandleA"]);
+        code.extend_from_slice(&[0x48, 0x85, 0xC0]);
+        emit_jcc_fail(&mut code, &mut fails, 0x84, 10);
+        code.extend_from_slice(&[0x48, 0x89, 0xC1]);
+        emit_rip(
+            &mut code,
+            &[0x48, 0x8D, 0x15],
+            str_rvas["EnterCriticalSection"],
+        );
+        emit_rip(&mut code, &[0xFF, 0x15], iat_rvas["GetProcAddress"]);
+        code.extend_from_slice(&[0x48, 0x85, 0xC0]);
+        emit_jcc_fail(&mut code, &mut fails, 0x84, 11);
+
+        // ExitProcess(r12d + r13d) == 71
+        code.extend_from_slice(&[0x44, 0x89, 0xE0, 0x44, 0x01, 0xE8, 0x89, 0xC1]);
+        emit_rip(&mut code, &[0xFF, 0x15], iat_rvas["ExitProcess"]);
+
+        for (imm_off, err_code) in fails {
+            let target_rva = text_va + code.len() as u32;
+            let next_rip = text_va + (imm_off as u32) + 4;
+            let disp = (target_rva as i64 - next_rip as i64) as i32;
+            code[imm_off..imm_off + 4].copy_from_slice(&disp.to_le_bytes());
+            code.push(0xB9);
+            code.extend_from_slice(&err_code.to_le_bytes());
+            emit_rip(&mut code, &[0xFF, 0x15], iat_rvas["ExitProcess"]);
+        }
+
+        assert!(code.len() <= 0x200);
+        img[text_off..text_off + code.len()].copy_from_slice(&code);
+        img
+    }
+
+    fn write_three_test_dlls(dir: &Path) {
+        // mod_a.dll: LocalAdd42 (x + 42), forwarders to mod_b, HLE, missing, and cycles + RSDS debug dir.
+        let code_a = [0x8D, 0x41, 0x2A, 0xC3]; // lea eax, [rcx + 42]; ret
+        let pe_a = build_test_dll_pe64(
+            "mod_a.dll",
+            &code_a,
+            1,
+            &[
+                (Some("LocalAdd42"), TestExportSpec::Rva(0x1000)),
+                (Some("FwdToB"), TestExportSpec::Forward("mod_b.MiddleToC")),
+                (
+                    Some("FwdToK32Crit"),
+                    TestExportSpec::Forward("KERNEL32.EnterCriticalSection"),
+                ),
+                (
+                    Some("FwdToOsExt"),
+                    TestExportSpec::Forward("SHELL32.SHGetKnownFolderPath"),
+                ),
+                (Some("FwdToWs2Ord"), TestExportSpec::Forward("WS2_32.#115")),
+                (
+                    Some("FwdToApiSet"),
+                    TestExportSpec::Forward("api-ms-win-core-heap-l1-1-0.HeapAlloc"),
+                ),
+                (
+                    Some("MissingDll"),
+                    TestExportSpec::Forward("missing_mod.NoFn"),
+                ),
+                (
+                    Some("MissingSym"),
+                    TestExportSpec::Forward("mod_b.NoSuchExport"),
+                ),
+                (
+                    Some("SelfCycle"),
+                    TestExportSpec::Forward("mod_a.SelfCycle"),
+                ),
+                (
+                    Some("TwoHopCycle"),
+                    TestExportSpec::Forward("mod_b.BackToA"),
+                ),
+            ],
+            Some(br"D:\private_build\secret_user\mod_a_symbols.pdb"),
+        );
+        // mod_b.dll: forwards MiddleToC -> mod_c.#22, BackToA -> mod_a.TwoHopCycle
+        let pe_b = build_test_dll_pe64(
+            "mod_b.dll",
+            &[0xC3],
+            10,
+            &[
+                (Some("MiddleToC"), TestExportSpec::Forward("mod_c.#22")),
+                (
+                    Some("BackToA"),
+                    TestExportSpec::Forward("mod_a.TwoHopCycle"),
+                ),
+            ],
+            None,
+        );
+        // mod_c.dll: ordinal_base = 20, slot 2 (#22) = LeafMul3 (x * 3)
+        let code_c = [0x8D, 0x04, 0x49, 0xC3]; // lea eax, [rcx + rcx*2]; ret
+        let pe_c = build_test_dll_pe64(
+            "mod_c.dll",
+            &code_c,
+            20,
+            &[
+                (None, TestExportSpec::Gap),
+                (None, TestExportSpec::Gap),
+                (Some("LeafMul3"), TestExportSpec::Rva(0x1000)),
+            ],
+            None,
+        );
+        fs::write(dir.join("mod_a.dll"), pe_a).expect("write mod_a.dll");
+        fs::write(dir.join("mod_b.dll"), pe_b).expect("write mod_b.dll");
+        fs::write(dir.join("mod_c.dll"), pe_c).expect("write mod_c.dll");
+    }
+
+    #[test]
+    fn forwarder_load_library_get_proc_address_and_debug_id() {
+        let _serial = EXEC_SERIAL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct ActiveEnvGuard;
+        impl Drop for ActiveEnvGuard {
+            fn drop(&mut self) {
+                *ACTIVE_ENV
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("al_entry106_fwd_unit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        write_three_test_dlls(&dir);
+
+        let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+            "entry106-forwarder-unit",
+            "AnotherLayer",
+            build_info().crate_version,
+            detect_host_cpu_features(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+        let next_handle = Arc::new(AtomicU64::new(0x5000_0000));
+        let threading = Arc::new(ThreadingRuntime::new(Arc::clone(&next_handle)));
+        let async_io = Arc::new(AsyncIoManager::new(
+            Arc::clone(&next_handle),
+            Arc::clone(&threading),
+        ));
+        let vfs = Arc::new(VfsRouter::new(Arc::new(AtomicU64::new(0x6000_0000))));
+        vfs.mount_root("T:\\", &dir).expect("mount T:\\");
+        let sim = SimulatedRhiDevice::vulkan_baseline("Sim", 1024 * 1024 * 1024);
+        let caps = sim.capabilities().clone();
+        let budget = sim.query_memory_budget().expect("budget");
+        let d3d12_com = D3D12ComBridge::new(
+            caps,
+            budget,
+            None,
+            Some(Arc::clone(&threading)),
+            recorder.clone(),
+        )
+        .expect("d3d12 bridge");
+        let dstorage_com = DStorageComBridge::new(
+            Arc::clone(&vfs),
+            Some(Arc::clone(&threading)),
+            Some(Arc::clone(&d3d12_com)),
+            recorder.clone(),
+        );
+        let input_runtime = Arc::new(InputRuntime::new());
+        let audio_input_com =
+            AudioInputComBridge::new(recorder.clone(), Arc::clone(&input_runtime));
+        let peb = GuestPeb::new(
+            0x1_4000_0000,
+            r"T:\host_probe.exe",
+            "host_probe.exe",
+            PROCESS_HEAP_HANDLE,
+        );
+        let cmdline_a = Pin::new(b"host_probe.exe\0".to_vec().into_boxed_slice());
+        let cmdline_w = Pin::new(to_wide_z("host_probe.exe").into_boxed_slice());
+        let exe_c = Pin::new(b"host_probe.exe\0".to_vec().into_boxed_slice());
+        let exe_w = Pin::new(to_wide_z("host_probe.exe").into_boxed_slice());
+        let argv_ptrs = Pin::new(vec![exe_c.as_ptr() as usize, 0].into_boxed_slice());
+        let argv_w_ptrs = Pin::new(vec![exe_w.as_ptr() as usize, 0].into_boxed_slice());
+        let env_ptrs_a = Pin::new(vec![0usize].into_boxed_slice());
+        let env_ptrs_w = Pin::new(vec![0usize].into_boxed_slice());
+        let crt_data = build_crt_data(&CrtDataInit {
+            cmdline_a: &cmdline_a,
+            cmdline_w: &cmdline_w,
+            exe_cstr: &exe_c,
+            exe_wstr: &exe_w,
+            argc: 1,
+            argv_ptrs: &argv_ptrs,
+            argv_w_ptrs: &argv_w_ptrs,
+            env_ptrs_a: &env_ptrs_a,
+            env_ptrs_w: &env_ptrs_w,
+        });
+        let (synthetic_hmods, hmod_to_canonical) = build_default_synthetic_hmods();
+
+        let env = Arc::new(LinuxExecEnv {
+            recorder,
+            live_gpu: false,
+            guest_base: 0x1_4000_0000,
+            guest_size: 0x4000,
+            guest_entry_va: 0x1_4000_1000,
+            guest_sections: Vec::new(),
+            guest_exe_path: dir.join("host_probe.exe").to_string_lossy().into_owned(),
+            peb,
+            tls_template: None,
+            tls_callback_vas: Vec::new(),
+            cmdline_a,
+            cmdline_w,
+            _exe_w: exe_w,
+            argv_cstrs: vec![exe_c],
+            _argv_wstrs: Vec::new(),
+            argv_ptrs: Mutex::new(argv_ptrs),
+            argv_w_ptrs: Mutex::new(argv_w_ptrs),
+            _env_cstrs: Vec::new(),
+            _env_wstrs: Vec::new(),
+            _env_ptrs_a: env_ptrs_a,
+            _env_ptrs_w: env_ptrs_w,
+            env_block_a: Pin::new(vec![0u8].into_boxed_slice()),
+            env_block_w: Pin::new(vec![0u16].into_boxed_slice()),
+            crt_data,
+            next_handle,
+            sys_services: Arc::new(SysServicesRuntime::new(
+                Arc::new(AtomicU64::new(0x8000_0000)),
+                Arc::clone(&threading),
+            )),
+            threading,
+            async_io,
+            vfs,
+            sandbox_c_root: None,
+            guest_cwd: Mutex::new("T:\\".to_owned()),
+            windows: Arc::new(WindowRuntime::new()),
+            winsock: Arc::new(WinsockSandbox::new()),
+            d3d12_com,
+            dstorage_com,
+            audio_input_com,
+            input_runtime,
+            vmem_regions: Mutex::new(BTreeMap::new()),
+            file_mappings: Mutex::new(BTreeMap::new()),
+            mapped_views: Mutex::new(BTreeMap::new()),
+            crt_fds: Mutex::new(BTreeMap::new()),
+            crt_streams: Mutex::new(BTreeMap::new()),
+            next_crt_fd: AtomicI32::new(3),
+            next_luid_seq: AtomicU64::new(1),
+            heap_allocs: (0..HEAP_ALLOC_SHARDS)
+                .map(|_| Mutex::new(BTreeMap::new()))
+                .collect(),
+            custom_heaps: Mutex::new(BTreeSet::new()),
+            files: Mutex::new(BTreeMap::new()),
+            named_pipes: Mutex::new(BTreeMap::new()),
+            named_pipe_names: Mutex::new(BTreeMap::new()),
+            iocp_file_keys: Mutex::new(BTreeMap::new()),
+            toolhelp_snapshots: Mutex::new(BTreeMap::new()),
+            stack_guarantee: AtomicU32::new(0x2000),
+            find_handles: Mutex::new(BTreeMap::new()),
+            crit_secs: Mutex::new(BTreeMap::new()),
+            window_classes: Mutex::new(BTreeMap::new()),
+            atom_to_wndproc: Mutex::new(BTreeMap::new()),
+            hwnd_procs: Mutex::new(BTreeMap::new()),
+            window_long_ptrs: Mutex::new(BTreeMap::new()),
+            dirty_paint_hwnds: Mutex::new(BTreeSet::new()),
+            getenv_cache: Mutex::new(BTreeMap::new()),
+            tracked_hwnds: Mutex::new(Vec::new()),
+            next_class_atom: AtomicU32::new(0xC001),
+            suspended_threads: Mutex::new(BTreeMap::new()),
+            thread_os_tids: Mutex::new(BTreeMap::new()),
+            terminated_thread_exit_codes: Mutex::new(BTreeMap::new()),
+            active_workers: (Mutex::new(0), Condvar::new()),
+            seh_dispatch: Arc::new(SehDispatcher::new()),
+            hle_thunks: Mutex::new(BTreeMap::new()),
+            synthetic_hmods: Mutex::new(synthetic_hmods),
+            hmod_to_canonical: Mutex::new(hmod_to_canonical),
+            loaded_guest_modules: Mutex::new(BTreeMap::new()),
+            loading_guest_dlls: Mutex::new(BTreeSet::new()),
+            guest_veh_handles: Mutex::new(Vec::new()),
+            guest_onexit_callbacks: Mutex::new(Vec::new()),
+            thread_local_atexit_cb: Mutex::new(0),
+            guest_signal_handlers: Mutex::new(BTreeMap::new()),
+            counters: Mutex::new(Vec::new()),
+            rand_seed: AtomicU32::new(1),
+            dynamic_load_library_calls: AtomicU64::new(0),
+            dynamic_get_proc_address_calls: AtomicU64::new(0),
+            guest_exited: AtomicBool::new(false),
+            guest_exit_code: AtomicU32::new(0),
+            exit_via: Mutex::new("EntryReturn".to_owned()),
+        });
+
+        let mut arena =
+            ExecutableThunkArena::new((PRE_EMIT_HLE_CATALOG.len() + 8) * 48).expect("thunk arena");
+        {
+            let mut thunks = env
+                .hle_thunks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for &(dll, sym) in PRE_EMIT_HLE_CATALOG {
+                if let Some(target) = hle_target_addr_for(&env, dll, sym) {
+                    let ctr =
+                        env.alloc_counter(dll, sym, ExternalSymbolBindingKind::HleIntercepted);
+                    let addr = emit_counter_tail_jump(&mut arena, ctr, target).expect("emit");
+                    thunks.insert((dll.to_owned(), sym.to_owned()), addr);
+                }
+            }
+        }
+        arena.finalize_rx().expect("finalize RX");
+
+        *ACTIVE_ENV
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&env));
+        let _active_guard = ActiveEnvGuard;
+
+        unsafe {
+            let h_a = hle_load_library_a(c"mod_a.dll".as_ptr().cast());
+            assert!(!h_a.is_null());
+            assert_eq!(get_last_error(), 0);
+            assert_eq!(hle_get_module_handle_a(c"mod_a.dll".as_ptr().cast()), h_a);
+
+            let mod_b_w = to_wide_z("mod_b.dll");
+            let h_b = hle_load_library_w(mod_b_w.as_ptr());
+            assert!(!h_b.is_null());
+
+            let h_c = hle_load_library_ex_a(c"mod_c.dll".as_ptr().cast(), ptr::null_mut(), 0);
+            assert!(!h_c.is_null());
+
+            let mut fname_buf = [0u8; 64];
+            let fn_len = hle_get_module_file_name_a(h_a, fname_buf.as_mut_ptr(), 64);
+            assert!(fn_len > 0);
+            assert_eq!(
+                read_cstr(fname_buf.as_ptr()).as_deref(),
+                Some("T:\\mod_a.dll")
+            );
+
+            // Stripped PDB basename only (never full directory path)
+            let dbg = get_module_debug_id(&env, h_a).expect("mod_a debug id");
+            assert_eq!(dbg.pdb_basename, "mod_a_symbols.pdb");
+            assert!(!dbg.pdb_basename.contains("secret_user"));
+
+            // Local export invocation
+            let p_local = hle_get_proc_address(h_a, c"LocalAdd42".as_ptr().cast());
+            assert!(!p_local.is_null());
+            let f_local: unsafe extern "win64" fn(u32) -> u32 = std::mem::transmute(p_local);
+            assert_eq!(f_local(8), 50);
+
+            // Multi-hop + ordinal forwarder (mod_a -> mod_b.MiddleToC -> mod_c.#22)
+            let p_fwd = hle_get_proc_address(h_a, c"FwdToB".as_ptr().cast());
+            assert!(!p_fwd.is_null());
+            let f_fwd: unsafe extern "win64" fn(u32) -> u32 = std::mem::transmute(p_fwd);
+            assert_eq!(f_fwd(7), 21);
+
+            // Direct ordinal lookup on mod_c (#22)
+            assert_eq!(hle_get_proc_address(h_c, 22usize as *const u8), p_fwd);
+
+            // Guest -> KERNEL32.EnterCriticalSection -> NTDLL.RtlEnterCriticalSection
+            let p_k32_crit = hle_get_proc_address(h_a, c"FwdToK32Crit".as_ptr().cast());
+            assert_eq!(
+                p_k32_crit as usize,
+                hle_enter_crit_sec as *const () as usize
+            );
+
+            let h_k32 = hle_get_module_handle_a(c"kernel32.dll".as_ptr().cast());
+            assert!(!h_k32.is_null());
+            assert_eq!(
+                hle_get_proc_address(h_k32, c"EnterCriticalSection".as_ptr().cast()) as usize,
+                hle_enter_crit_sec as *const () as usize
+            );
+
+            // Guest -> win64_os_ext (SHELL32.SHGetKnownFolderPath)
+            let p_os_ext = hle_get_proc_address(h_a, c"FwdToOsExt".as_ptr().cast());
+            assert_eq!(
+                p_os_ext as usize,
+                al_hle::win64_os_ext::lookup_win64_os_export("shell32.dll", "SHGetKnownFolderPath")
+                    .unwrap() as usize
+            );
+
+            // Guest -> HLE ordinal forwarder (WS2_32.#115) & API-Set (HeapAlloc)
+            assert!(!hle_get_proc_address(h_a, c"FwdToWs2Ord".as_ptr().cast()).is_null());
+            assert!(!hle_get_proc_address(h_a, c"FwdToApiSet".as_ptr().cast()).is_null());
+
+            // Missing target DLL, missing target symbol, and cycles -> NULL + ERROR_PROC_NOT_FOUND
+            for bad_sym in [c"MissingDll", c"MissingSym", c"SelfCycle", c"TwoHopCycle"] {
+                set_last_error(0);
+                assert!(
+                    hle_get_proc_address(h_a, bad_sym.as_ptr().cast()).is_null(),
+                    "expected NULL for {:?}",
+                    bad_sym
+                );
+                assert_eq!(get_last_error(), ERROR_PROC_NOT_FOUND);
+            }
+
+            assert_eq!(hle_free_library(h_a), 1);
+            assert!(hle_get_module_handle_a(c"mod_a.dll".as_ptr().cast()).is_null());
+            assert_eq!(hle_free_library(h_b), 1);
+            assert_eq!(hle_free_library(h_c), 1);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forwarder_end_to_end_guest_pe64_native_execution_with_dlls() {
+        let dir = std::env::temp_dir().join(format!("al_entry106_fwd_e2e_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp e2e dir");
+        write_three_test_dlls(&dir);
+
+        let exe_bytes = build_forwarder_probe_exe_pe64();
+        let exe_path = dir.join("fwd_probe.exe");
+        let exe_path_str = exe_path.to_string_lossy().into_owned();
+        let cfg = ExternalExecConfig {
+            live_gpu: false,
+            host_dx_passthrough: false,
+            ..ExternalExecConfig::default()
+        };
+
+        let rep =
+            crate::execute_external_pe64_bytes(&exe_bytes, "fwd_probe.exe", &exe_path_str, &cfg)
+                .expect("Linux PE64 E2E dynamic DLL forwarder execution succeeds");
+        assert!(rep.native_executed);
+        assert_eq!(rep.guest_exit_code, 71);
+        assert_eq!(rep.exit_intercepted_via, "ExitProcess");
+        assert_eq!(rep.wx_violations, 0);
+        assert!(rep.dynamic_load_library_calls >= 3);
+        assert!(rep.dynamic_get_proc_address_calls >= 5);
 
         let _ = fs::remove_dir_all(&dir);
     }

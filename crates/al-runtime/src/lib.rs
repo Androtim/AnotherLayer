@@ -9,6 +9,7 @@ pub mod binder;
 pub mod d3d12_com_boot;
 pub mod dxgi_window_boot;
 pub mod e2e_pipeline;
+pub mod export_forwarder;
 pub mod external_exec;
 pub mod frame_pacer;
 pub mod full_com_boot;
