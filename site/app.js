@@ -52,19 +52,31 @@
     });
   }
 
-  // Showcase View Switchers (Stress Lab vs 4K Scene)
+  // Showcase View Switchers (v0.4.0 Heavy / HUD & v0.3.0 Baseline)
   var views = {
+    'v04-heavy': {
+      src: './assets/layerbench-v04-heavy.jpg',
+      alt: 'LayerBench v0.4.0 Heavy Citadel scene at 1080p with 2.28M triangles, 32 point lights, ray-traced shadows and reflections, SSAO, SSR, volumetric fog, and TAA',
+      heroCaption: 'v0.4.0 Heavy Citadel (1080p): 2.28M tris, 32 point lights, RT shadows/reflections, SSAO, SSR, volumetric fog, TAA, and adaptive VRAM pressure.',
+      benchCaption: 'v0.4.0 Heavy Citadel (1080p): 2.28M tris, 32 point lights, RT shadows/reflections, SSAO, SSR, volumetric fog, and TAA (151.3 FPS 1080p / 51.7 FPS 4K on RTX 4060 Ti).'
+    },
+    'v04-hud': {
+      src: './assets/layerbench-v04-hud.jpg',
+      alt: 'LayerBench v0.4.0 Adaptive Stress Lab HUD running inside AnotherLayer with Heavy Citadel preset and telemetry',
+      heroCaption: 'v0.4.0 Stress Lab HUD inside AnotherLayer during a heavy VRAM-surge test (~26.6 FPS under 97% VRAM load, 2.28M tris).',
+      benchCaption: 'v0.4.0 Stress Lab HUD inside AnotherLayer during a heavy VRAM-surge run (~26.6 FPS during surge at 1661/1708 MiB VRAM, 2.28M tris).'
+    },
     hud: {
       src: './assets/layerbench-hud.png',
       alt: 'LayerBench v0.3.0 Stress Lab running at 1080p with ray-traced shadows and reflections',
-      heroCaption: '1080p Stress Lab with ray tracing, memory surge testing, and frame telemetry.',
-      benchCaption: 'Stress Lab (1080p) with toggles for ray tracing, SSAO, TAA, upscaling, and memory surges.'
+      heroCaption: 'v0.3.0 Stress Lab (1080p): lighter baseline with ray tracing, memory surge testing, and frame telemetry.',
+      benchCaption: 'v0.3.0 Stress Lab (1080p): baseline behind the 10-GPU parity table, with toggles for ray tracing, SSAO, TAA, and memory surges.'
     },
     '4k': {
       src: './assets/layerbench-4k.png',
       alt: 'LayerBench v0.3.0 4K 3840x2160 scene render with soft shadows and ray-traced lighting',
-      heroCaption: '4K (3840x2160) scene: 351.6 FPS RT OFF, 297.0 FPS RT ON on RTX 4060 Ti.',
-      benchCaption: '4K Scene (3840x2160): 351.6 FPS RT OFF, 297.0 FPS RT ON inside AnotherLayer (89 to 94% of native DX12).'
+      heroCaption: 'v0.3.0 Baseline 4K (3840x2160): 351.6 FPS RT OFF, 297.0 FPS RT ON on RTX 4060 Ti (89 to 94% of native DX12).',
+      benchCaption: 'v0.3.0 4K Scene (3840x2160): 351.6 FPS RT OFF, 297.0 FPS RT ON inside AnotherLayer (89 to 94% of native DX12).'
     }
   };
 

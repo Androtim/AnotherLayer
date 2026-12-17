@@ -1364,7 +1364,7 @@ pre code {
 
   .showcase-toolbar {
     padding: 10px 12px;
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
     gap: 8px;
   }
 
@@ -1374,8 +1374,19 @@ pre code {
   }
 
   .showcase-toolbar .view-tab {
+    font-size: 0.76rem;
+    padding: 6px 9px;
+    white-space: nowrap;
+  }
+
+  .view-tabs-lg {
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+
+  .view-tabs-lg .view-tab {
     font-size: 0.78rem;
-    padding: 6px 10px;
+    padding: 7px 10px;
     white-space: nowrap;
   }
 

@@ -10,7 +10,7 @@
   <meta property="og:description" content="Windows and Linux compatibility layer for 64-bit software, written in Rust with no external dependencies." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://anotherlayer.dev/" />
-  <meta property="og:image" content="https://anotherlayer.dev/assets/layerbench-4k.png" />
+  <meta property="og:image" content="https://anotherlayer.dev/assets/layerbench-v04-heavy.jpg" />
   <meta name="twitter:card" content="summary_large_image" />
   <script type="application/ld+json">
   {
@@ -131,23 +131,24 @@
         <div class="hero-showcase">
           <div class="showcase-frame">
             <div class="showcase-toolbar">
-              <div class="showcase-title">LayerBench v0.3.0</div>
+              <div class="showcase-title">LayerBench</div>
               <div class="view-tabs" role="tablist" aria-label="Hero showcase view">
-                <button type="button" class="view-tab is-active" role="tab" aria-selected="true" data-showcase-target="hero" data-view="hud">Stress Lab</button>
-                <button type="button" class="view-tab" role="tab" aria-selected="false" data-showcase-target="hero" data-view="4k">4K Scene</button>
+                <button type="button" class="view-tab is-active" role="tab" aria-selected="true" data-showcase-target="hero" data-view="v04-heavy">v0.4 Heavy</button>
+                <button type="button" class="view-tab" role="tab" aria-selected="false" data-showcase-target="hero" data-view="v04-hud">v0.4 HUD</button>
+                <button type="button" class="view-tab" role="tab" aria-selected="false" data-showcase-target="hero" data-view="4k">v0.3 Baseline</button>
               </div>
             </div>
             <div class="showcase-media">
               <img
                 id="hero-showcase-img"
-                src="./assets/layerbench-hud.png"
-                alt="LayerBench v0.3.0 Stress Lab running at 1080p with ray-traced shadows and reflections"
+                src="./assets/layerbench-v04-heavy.jpg"
+                alt="LayerBench v0.4.0 Heavy Citadel scene at 1080p with 2.28M triangles, 32 point lights, ray-traced shadows and reflections, SSAO, SSR, volumetric fog, and TAA"
                 width="1920"
                 height="1080"
               />
             </div>
             <div class="showcase-caption">
-              <span id="hero-showcase-caption">1080p Stress Lab with ray tracing, memory surge testing, and frame telemetry.</span>
+              <span id="hero-showcase-caption">v0.4.0 Heavy Citadel (1080p): 2.28M tris, 32 point lights, RT shadows/reflections, SSAO, SSR, volumetric fog, TAA, and adaptive VRAM pressure.</span>
             </div>
           </div>
         </div>
@@ -228,12 +229,14 @@
         <div class="section-head section-head-split">
           <div>
             <p class="section-kicker">Benchmarks</p>
-            <h2 id="layerbench-heading">LayerBench v0.3.0</h2>
-            <p>Unmodified <code>LayerBench.exe</code> translated to Vulkan 1.4 on an RTX 4060 Ti, passing 86 of 86 checks.</p>
+            <h2 id="layerbench-heading">LayerBench v0.4.0 &amp; v0.3.0</h2>
+            <p>Both the new <code>v0.4.0</code> Heavy Citadel stress lab (still collecting community GPU reports) and the lighter <code>v0.3.0</code> baseline behind the 10-GPU table run unmodified on Vulkan 1.4.</p>
           </div>
           <div class="view-tabs view-tabs-lg" role="tablist" aria-label="LayerBench render mode">
-            <button type="button" class="view-tab is-active" role="tab" aria-selected="true" data-showcase-target="bench" data-view="hud">Stress Lab</button>
-            <button type="button" class="view-tab" role="tab" aria-selected="false" data-showcase-target="bench" data-view="4k">4K Scene</button>
+            <button type="button" class="view-tab is-active" role="tab" aria-selected="true" data-showcase-target="bench" data-view="v04-hud">v0.4 HUD</button>
+            <button type="button" class="view-tab" role="tab" aria-selected="false" data-showcase-target="bench" data-view="v04-heavy">v0.4 Heavy</button>
+            <button type="button" class="view-tab" role="tab" aria-selected="false" data-showcase-target="bench" data-view="hud">v0.3 HUD</button>
+            <button type="button" class="view-tab" role="tab" aria-selected="false" data-showcase-target="bench" data-view="4k">v0.3 4K</button>
           </div>
         </div>
 
@@ -241,23 +244,23 @@
           <div class="bench-viewer">
             <img
               id="bench-showcase-img"
-              src="./assets/layerbench-hud.png"
-              alt="LayerBench v0.3.0 Stress Lab screenshot"
+              src="./assets/layerbench-v04-hud.jpg"
+              alt="LayerBench v0.4.0 Adaptive Stress Lab HUD running inside AnotherLayer with Heavy Citadel preset and telemetry"
               width="1920"
               height="1080"
               loading="lazy"
             />
             <p id="bench-showcase-caption" class="bench-viewer-note">
-              Stress Lab (1080p) with toggles for ray tracing, SSAO, TAA, upscaling, and memory surges.
+              v0.4.0 Stress Lab HUD inside AnotherLayer during a heavy VRAM-surge run (~26.6 FPS during surge at 1661/1708 MiB VRAM, 2.28M tris).
             </p>
           </div>
 
           <div class="bench-panel">
             <div class="bench-panel-header">
-              <h3>RTX 4060 Ti Scaling</h3>
-              <span class="bench-badge">Build 1, Entry #41</span>
+              <h3>RTX 4060 Ti Scaling (v0.3.0)</h3>
+              <span class="bench-badge">v0.3.0 Baseline, Entry #41</span>
             </div>
-            <p class="bench-panel-sub">351.6 FPS 4K RT OFF and 297.0 FPS 4K RT ON (89 to 94% of native DX12).</p>
+            <p class="bench-panel-sub">351.6 FPS 4K RT OFF and 297.0 FPS 4K RT ON (89 to 94% of native DX12) on v0.3.0. Community v0.4.0 Heavy Citadel reports are currently being collected.</p>
 
             <div class="fps-bars" role="table" aria-label="RTX 4060 Ti Native DX12 vs AnotherLayer Vulkan 1.4 FPS comparison">
               <div class="fps-row" role="row">
@@ -342,7 +345,7 @@
             </div>
 
             <details class="tech-details">
-              <summary>What the 86 checks &amp; Build 2 (Entries #63-#71) cover</summary>
+              <summary>What v0.4.0 (102 checks), v0.3.0 (86 checks) &amp; Build 2 cover</summary>
               <div class="tech-details-body">
                 <ul>
                   <li><strong>First Real 3D Engines (Entries #63-#71):</strong> 3 unmodified <code>bgfx</code> samples (<code>00-helloworld</code>, <code>01-cubes</code>, <code>04-mesh</code>) and unmodified <code>Godot Engine 4.8-stable</code> (first live frame on a 2D Control scene over <code>--rendering-driver d3d12 --rendering-method mobile</code>, minor R8 font tint queued for #72), backed by SM5 tessellation, Enhanced Barriers to Vulkan Sync2, X11/XCB pointer fallback, 81+ Godot Win64 HLE symbols, and opt-in C-ABI plugins in <code>al-core</code>.</li>
@@ -363,7 +366,7 @@
         <div class="section-head">
           <p class="section-kicker">Verified Rigs</p>
           <h2 id="hardware-heading">Community Hardware (10 Verified GPUs)</h2>
-          <p>Test runs across 10 GPUs on Windows and Linux. Full JSON traces are in the <a href="./progress/">Progress Tracker</a>.</p>
+          <p>Test runs across 10 GPUs on Windows and Linux. The 4K parity numbers below were measured on <code>LayerBench v0.3.0</code> while community <code>v0.4.0</code> Heavy Citadel reports are being collected. Full JSON traces are in the <a href="./progress/">Progress Tracker</a>.</p>
         </div>
 
         <div class="table-container">
@@ -477,7 +480,7 @@
             </div>
 
             <ol class="quickstart-steps">
-              <li>Download AnotherLayer Build 1 and LayerBench v0.3.0, then unzip both.</li>
+              <li>Download AnotherLayer Build 1 and LayerBench v0.4.0 (or v0.3.0 for the 10-GPU baseline), then unzip both.</li>
               <li>Run a system check or launch LayerBench:</li>
             </ol>
 
@@ -507,20 +510,21 @@ cargo run --release -p al-runtime --bin al-run -- --exec path\to\LayerBench.exe 
 
           <article class="download-card card-emerald">
             <div class="download-card-top">
-              <span class="release-tag tag-emerald">MIT / Apache-2.0, v0.3.0</span>
-              <h3>LayerBench v0.3.0</h3>
-              <p>Standalone 3D stress workload and 86-check test binary for AnotherLayer.</p>
+              <span class="release-tag tag-emerald">MIT / Apache-2.0, v0.4.0 &amp; v0.3.0</span>
+              <h3>LayerBench v0.4.0</h3>
+              <p>New Heavy Citadel stress test (2.28M tris, adaptive VRAM pressure, 102 checks), still collecting community GPU reports. Use v0.3.0 if comparing against the 10-GPU 4K parity table.</p>
             </div>
 
             <ul class="suite-highlights">
-              <li>Pre-compiled Win64 <code>.zip</code> and full source code</li>
-              <li>Interactive 1080p to 4K Stress Lab HUD (<code>Tab</code> to toggle)</li>
-              <li>Automated JSON pass/fail report for all 86 checks</li>
+              <li><strong>v0.4.0 Heavy Citadel:</strong> 32 point lights, RT shadows/reflections, SSAO, SSR, volumetric fog, and 102 checks</li>
+              <li><strong>v0.3.0 Baseline:</strong> lighter 86-check suite used for the 10-GPU 4K parity numbers</li>
+              <li>Pre-compiled Win64 <code>.zip</code>, Stress Lab HUD (<code>Tab</code> to toggle), and automated JSON reports</li>
             </ul>
 
             <div class="download-actions">
-              <a href="https://github.com/Androtim/LayerBench/releases/tag/v0.3.0" target="_blank" rel="noopener noreferrer" class="btn btn-emerald">Download LayerBench v0.3.0</a>
-              <a href="https://github.com/Androtim/LayerBench" target="_blank" rel="noopener noreferrer" class="btn btn-secondary">Source on GitHub</a>
+              <a href="https://github.com/Androtim/LayerBench/releases/tag/v0.4.0" target="_blank" rel="noopener noreferrer" class="btn btn-emerald">Download LayerBench v0.4.0</a>
+              <a href="https://github.com/Androtim/LayerBench/releases/tag/v0.3.0" target="_blank" rel="noopener noreferrer" class="btn btn-secondary">v0.3.0 Baseline</a>
+              <a href="https://github.com/Androtim/LayerBench" target="_blank" rel="noopener noreferrer" class="btn btn-ghost">Source on GitHub</a>
             </div>
           </article>
         </div>
