@@ -6324,6 +6324,9 @@ mod win64_exec {
 }
 
 #[cfg(test)]
+mod rumble_smoke;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::pe64_boot::{write_cstr, write_u16, write_u32, write_u64, X64Asm};
@@ -6909,7 +6912,7 @@ mod tests {
         );
     }
 
-    fn build_custom_pe64(
+    pub(super) fn build_custom_pe64(
         dlls: &[(&str, &[&str])],
         tls_callback_rva: Option<u32>,
     ) -> (Vec<u8>, BTreeMap<(String, String), u32>) {

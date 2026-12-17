@@ -115,6 +115,100 @@ the first connected slot. For synthetic tests, use
 `AudioInputComBridge::with_hardware_polling(recorder, input, false)` to
 read only the injected state. The probe runs independently of the bridge.
 
+## Win64 XInput rumble on Linux
+
+The runtime tries read/write access when it binds each of the four gamepad
+slots. If that fails, it tries read-only access for the lifetime of that
+binding. Input still works without rumble. The same opened gamepad must
+provide the capabilities listed under [Optional rumble test](#optional-rumble-test).
+A separate force feedback node or `FF_PERIODIC` alone cannot provide this
+output. The driver determines support regardless of the controller brand.
+
+`XInputSetState` maps left to strong and right to weak. The worker starts
+a one-second effect and renews it every 500 ms, even without input polling.
+Losing window focus does not automatically stop rumble. To stop it, the
+guest can set both motors to zero or call `XInputEnable(false)`. Disabling
+also makes XInput reads neutral. Enabling resumes the latest request for
+the same binding.
+A replacement pad starts silent. Guest exit stops and removes effects.
+GameInput reading stays independent. Trigger motors and GameInput device
+output are outside this path.
+
+For a physical pad, XInput 1.3 and 1.4 report `0xffff` for both motor fields
+when output is available and zero for both otherwise. These values describe
+the interface. Motor resolution and channel separation may vary. XInput
+9.1.0 keeps fixed capabilities. A virtual slot can advertise both motors,
+and a connected slot can accept a request without physical output.
+
+## Manual Win64 guest test
+
+First complete the [direct probe](#optional-rumble-test). From a Linux
+x86_64 checkout, build the local PE64 test guest without running it.
+
+```sh
+cargo test -p al-runtime --lib generate_rumble_smoke -- --ignored
+```
+
+Check that one test ran. **The following runs start motors without a
+confirmation prompt.** Before each run, repeat discovery and the
+[read-only sysfs check](#optional-rumble-test). Proceed only with one
+clearly identified physical pad and no virtual copies. The guest uses slot 0.
+Hold the pad and watch the terminal. Run one case at a time.
+If vibration persists, interrupt with Ctrl+C and disconnect or power off
+the pad as needed. Investigate before continuing.
+
+### Hold and change channels
+
+```sh
+AL_RUMBLE_TRACE=1 cargo run -p al-runtime --bin al-run -- --exec target/rumble-smoke.exe --no-gpu --guest-args hold
+```
+
+Expect both channels at 25% for three seconds without polling, then a stop.
+Check for left alone, one second of silence while disabled, then right alone.
+Release all controls for the two-second baseline. At the prompt, press
+and hold the button mapped to **XInput A** and tilt the left stick beyond
+its dead zone. Keep both in position through six seconds of silence and
+the two-second pulse that follows. At the stop prompt, release A and center
+the stick. The guest checks both again six seconds later.
+
+### Exit during playback
+
+```sh
+AL_RUMBLE_TRACE=1 cargo run -p al-runtime --bin al-run -- --exec target/rumble-smoke.exe --no-gpu --guest-args exit
+```
+
+The guest requests both channels at 25% and exits after 750 ms without
+sending zero. Match the physical binding, `start` and `stop + erase` at
+exit by slot and generation in the host trace. Feel for vibration and an
+immediate stop at exit. **Physical verification is incomplete if any of
+this evidence is missing**, even with exit code 0. Discovery alone cannot
+guarantee access. Check for open or snapshot failures and messages about
+a virtual slot without physical output.
+
+### Disconnect and reconnect
+
+```sh
+AL_RUMBLE_TRACE=1 cargo run -p al-runtime --bin al-run -- --exec target/rumble-smoke.exe --no-gpu --guest-args unplug
+```
+
+Disconnect during vibration within five seconds. Wait for the reconnect
+prompt, then reconnect within 30 seconds with A released and the stick
+centered. At the next prompt, hold **XInput A** and tilt the left stick
+beyond its dead zone for at least six seconds. The pad should stay silent
+until the announced 250 ms pulse, then stop. Expect a new generation
+on reconnect even if the slot and event numbers stay the same. A late
+cleanup message for the old generation belongs to the disconnected pad.
+
+Read the guest's `[exec]` exit code. **0** means the API and guest checks
+passed. **1** means an XInput call failed, **2** an invalid mode, **3**
+missing motor capabilities, **4** an unverified disconnect, reconnect or
+input change, and **5** a failed terminal write. Repeat unverified cases.
+Compare the host trace of starts, renewals and stops with what you felt.
+Diagnostics are asynchronous and best effort. A slow destination or process
+exit can drop lines. A missing line cannot tell you whether the pad vibrated.
+Report driver, connection, timing and stop behavior separately. Omit serial
+numbers, local paths and raw input data.
+
 ## Optional keyboard test
 
 **The selected keyboard delivers system-wide input even when the probe lacks
