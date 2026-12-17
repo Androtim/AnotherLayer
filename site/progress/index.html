@@ -22,7 +22,7 @@
       }
     })();
   </script>
-  <link rel="stylesheet" href="./tracker.css?v=3" />
+  <link rel="stylesheet" href="./tracker.css?v=4" />
 </head>
 <body>
   <header class="topbar">
@@ -72,9 +72,9 @@
         <div class="summary-banner">
           <div class="summary-top">
             <div>
-              <div class="eyebrow" id="hero-eyebrow">AnotherLayer &middot; Build 1 Live (10/10 Stages) &middot; Build 2 Active (Entry #71)</div>
-              <h1 class="hero-title" id="hero-title">Building AnotherLayer from scratch</h1>
-              <p class="hero-subtitle">Windows and Linux compatibility layer for 64-bit software, written in Rust with no external dependencies.</p>
+              <div class="eyebrow" id="hero-eyebrow">Early Alpha &middot; Build 1</div>
+              <h1 class="hero-title" id="hero-title">AnotherLayer - Early Alpha</h1>
+              <p class="hero-subtitle">Phase 1 core foundation is done (10/10). Phase 2 real-world app compatibility is in progress.</p>
             </div>
             <div class="hero-actions">
               <a href="https://fluxer.gg/MMCYhEF7" class="hero-cta hero-cta-primary" target="_blank" rel="noopener noreferrer">Join Community (Fluxer)</a>
@@ -85,9 +85,55 @@
         </div>
 
         <div class="summary-body">
-          <div class="progress-rail" id="milestone-progress-rail" aria-label="Overall milestone progress"></div>
-          <p class="summary-sentence" id="hero-week-note">Loading this week’s update…</p>
+          <div class="phase-header">
+            <div>
+              <h2 class="phase-title">Phase 2: Real-World App Compatibility (M10-M15)</h2>
+              <p class="phase-subtitle">Build 1 is an early developer alpha. Most everyday Windows apps still crash while these stages are built out.</p>
+            </div>
+            <span class="pill pill-amber mono">4 In Progress &middot; 2 Upcoming</span>
+          </div>
+          <div class="phase2-grid" id="phase2-progress-rail" aria-label="Phase 2 milestone roadmap"></div>
+
+          <details class="tech-disclosure phase1-disclosure">
+            <summary>
+              <span>Phase 1: Core Foundation (10/10 done) - click to expand</span>
+              <span class="disclosure-meta mono">M0-M9 &middot; Complete</span>
+            </summary>
+            <div class="disclosure-body">
+              <div class="progress-rail" id="milestone-progress-rail" aria-label="Phase 1 milestone progress"></div>
+            </div>
+          </details>
+
+          <p class="summary-sentence" id="hero-week-note">Loading this week's update...</p>
         </div>
+      </section>
+
+      <section class="status-compare-grid" aria-label="What works today and what does not work yet">
+        <article class="card status-box status-box-works">
+          <div class="status-box-head">
+            <h2 class="status-box-title">Works today</h2>
+            <span class="pill pill-pass">Verified</span>
+          </div>
+          <ul class="status-box-list">
+            <li><code>LayerBench v0.4.0</code> (102/102 checks on Windows and Linux AMD RX 6600)</li>
+            <li>26 unmodified Microsoft DX12 samples (DXR, mesh shaders, VRS, HDR, sparse textures)</li>
+            <li><code>bgfx</code> rendering library (3 examples running live)</li>
+            <li><code>Godot 4.8</code> early 2D frame (font color tint fix in progress)</li>
+          </ul>
+        </article>
+
+        <article class="card status-box status-box-gaps">
+          <div class="status-box-head">
+            <h2 class="status-box-title">Does not work yet</h2>
+            <span class="pill pill-amber">Phase 2 Gaps</span>
+          </div>
+          <ul class="status-box-list">
+            <li>Most complex desktop and 3D Windows apps (many crash on missing Win32, COM, or shader calls)</li>
+            <li>Video and media playback (<code>mfplat</code> is stubbed)</li>
+            <li>In-app Linux audio (ALSA backend exists, WASAPI bridge is not hooked up yet)</li>
+            <li>Intel Arc verification (only NVIDIA and AMD GPUs tested so far)</li>
+          </ul>
+        </article>
       </section>
 
       <div class="section-heading">
@@ -102,10 +148,29 @@
     <section id="view-roadmap" class="view-panel hidden" data-view="roadmap">
       <div class="section-heading">
         <h1 class="page-title" id="roadmap-title">Project Roadmap</h1>
-        <p class="section-subtitle">Ten steps from initial repository setup to Build 1 (later alpha releases are Build 2, Build 3, and so on).</p>
+        <p class="section-subtitle">Phase 1 (M0-M9) core foundation is complete. Phase 2 (M10-M15) tracks real-world app compatibility.</p>
       </div>
 
-      <div class="timeline" id="roadmap-timeline"></div>
+      <section class="card roadmap-phase2-card" aria-label="Phase 2 Roadmap">
+        <div class="phase-header">
+          <div>
+            <h2 class="phase-title">Phase 2: Real-World App Compatibility (M10-M15)</h2>
+            <p class="phase-subtitle">Current focus: expanding Win64 OS APIs, shaders, Linux audio parity, and 3D engine support.</p>
+          </div>
+          <span class="pill pill-amber mono">4 In Progress &middot; 2 Upcoming</span>
+        </div>
+        <div class="phase2-grid" id="roadmap-phase2-grid"></div>
+      </section>
+
+      <details class="tech-disclosure phase1-disclosure phase1-roadmap-disclosure">
+        <summary>
+          <span>Phase 1: Core Foundation (10/10 done) - click to expand detailed checklist</span>
+          <span class="disclosure-meta mono">M0-M9 &middot; Complete</span>
+        </summary>
+        <div class="disclosure-body">
+          <div class="timeline" id="roadmap-timeline"></div>
+        </div>
+      </details>
     </section>
 
     <!-- VIEW 3: TELEMETRY & BENCHMARKS -->
@@ -277,6 +342,6 @@
     </div>
   </div>
 
-  <script src="./tracker.js?v=3" defer></script>
+  <script src="./tracker.js?v=4" defer></script>
 </body>
 </html>

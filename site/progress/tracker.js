@@ -2515,9 +2515,7 @@
 
     document.title = `${brand} Progress Tracker`;
     document.getElementById("brand-name").textContent = brand;
-    document.getElementById("brand-sub").textContent = isBetaActive
-      ? "Build 1 Tracker"
-      : "Progress Tracker";
+    document.getElementById("brand-sub").textContent = "Early Alpha Tracker";
     document.getElementById("footer-brand").textContent = isLocal
       ? `${brand} Local Preview`
       : `${brand} Progress Tracker`;
@@ -2531,16 +2529,11 @@
 
     const eyebrow = document.getElementById("hero-eyebrow");
     const heroTitle = document.getElementById("hero-title");
-    if (isBetaActive) {
-      eyebrow.textContent = `${firstBeta} · ${doneStages} of ${totalStages} stages done · ${activeLabel}`;
-      heroTitle.textContent = `${firstBeta} - Public Alpha`;
-    } else {
-      eyebrow.textContent = `${brand} · Next alpha: ${firstBeta} · ${doneStages} of ${totalStages} stages done · ${activeLabel}`;
-      heroTitle.textContent = `Building ${brand} from scratch`;
-    }
+    eyebrow.textContent = "Early Alpha \u00B7 Build 1";
+    heroTitle.textContent = `${brand} - Early Alpha`;
 
     document.getElementById("hero-week-note").textContent =
-      cfg.plain_status_note || cfg.status_note || "";
+      "Phase 1 (M0-M9) is complete and Build 1 is out for early testing, though most everyday Windows apps will still crash. Phase 2 (M10-M15) tracks real-world app compatibility.";
 
     document.getElementById("roadmap-title").textContent = "Project Roadmap";
     applyLegalMetadata();
@@ -2656,6 +2649,69 @@
     ];
   }
 
+  const PHASE2_MILESTONES = [
+    {
+      id: "M10",
+      title: "DX12 Samples & DX12 Ultimate",
+      status: "in_progress",
+      badgeText: "In Progress",
+      desc: "26 Microsoft DX12 samples working, including DXR, mesh shaders, VRS, HDR, and sparse textures.",
+    },
+    {
+      id: "M11",
+      title: "Open-Source 3D Engines",
+      status: "in_progress",
+      badgeText: "In Progress",
+      desc: "bgfx (3 examples) runs live; Godot 4.8 draws its first 2D frame (font tint fix and 3D scene next).",
+    },
+    {
+      id: "M12",
+      title: "Linux Desktop Parity",
+      status: "in_progress",
+      badgeText: "In Progress",
+      desc: "Wayland and X11 mouse input plus the ALSA audio sink are done. In-app WASAPI-to-ALSA audio bridge is still pending.",
+    },
+    {
+      id: "M13",
+      title: "Broader Win64 OS & Media",
+      status: "in_progress",
+      badgeText: "In Progress",
+      desc: "Sandboxed registry, crypto, and Win32 coverage are growing. Video playback and deeper APIs are still stubbed.",
+    },
+    {
+      id: "M14",
+      title: "Heavy 3D Apps & Frame Pacing",
+      status: "pending",
+      badgeText: "Upcoming",
+      desc: "Complex multi-pass apps, live background shader warm-up, and 0.1% low tuning.",
+    },
+    {
+      id: "M15",
+      title: "First Public Beta",
+      status: "pending",
+      badgeText: "Upcoming",
+      desc: "First broadly usable release, opt-in plugins SDK, and Intel, AMD, and NVIDIA sign-off.",
+    },
+  ];
+
+  function renderPhase2Grid(targetId) {
+    const grid = document.getElementById(targetId);
+    if (!grid) return;
+    grid.innerHTML = "";
+
+    for (const item of PHASE2_MILESTONES) {
+      const card = el("article", `phase2-card is-${item.status}`);
+      const top = el("div", "phase2-card-top");
+      top.appendChild(el("span", "phase2-code mono", item.id));
+      const pillClass = item.status === "in_progress" ? "pill-amber" : "pill-pending";
+      top.appendChild(el("span", `pill ${pillClass}`, item.badgeText));
+      card.appendChild(top);
+      card.appendChild(el("h3", "phase2-card-title", `${item.id} - ${item.title}`));
+      card.appendChild(el("p", "phase2-card-desc", item.desc));
+      grid.appendChild(card);
+    }
+  }
+
   function renderProgressRail() {
     const rail = document.getElementById("milestone-progress-rail");
     if (!rail) return;
@@ -2680,6 +2736,7 @@
   }
 
   function renderUpdatesView() {
+    renderPhase2Grid("phase2-progress-rail");
     renderProgressRail();
 
     const list = document.getElementById("devlog-list");
@@ -2823,6 +2880,7 @@
   }
 
   function renderRoadmapView() {
+    renderPhase2Grid("roadmap-phase2-grid");
     const timeline = document.getElementById("roadmap-timeline");
     if (!timeline) return;
     timeline.innerHTML = "";

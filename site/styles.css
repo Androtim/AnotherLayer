@@ -450,11 +450,24 @@ pre code {
 }
 
 .hero-subtitle {
-  margin: 0 0 28px;
+  margin: 0 0 14px;
   font-size: 1.08rem;
   line-height: 1.55;
   color: var(--ink-muted);
   max-width: 48ch;
+}
+
+.hero-honest-note {
+  margin: 0 0 26px;
+  padding: 10px 14px;
+  border-left: 3px solid var(--amber);
+  background: var(--amber-tint);
+  color: var(--amber-ink);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  font-size: 0.94rem;
+  font-weight: 600;
+  line-height: 1.5;
+  max-width: 52ch;
 }
 
 .hero-cta {
@@ -607,6 +620,82 @@ pre code {
   margin: 0;
   color: var(--ink-muted);
   font-size: 1.02rem;
+}
+
+/* Status Section (Works Today / Does Not Work Yet) */
+.section-status {
+  border-top: 1px solid var(--border);
+  padding: 72px 0;
+}
+
+.status-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 24px;
+}
+
+.status-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-top-width: 4px;
+  border-radius: var(--radius-md);
+  padding: 26px 28px;
+  box-shadow: var(--shadow-sm);
+  min-width: 0;
+}
+
+.status-works {
+  border-top-color: var(--emerald);
+}
+
+.status-gaps {
+  border-top-color: var(--amber);
+}
+
+.status-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+
+.status-card-head h3 {
+  margin: 0;
+  font-size: 1.2rem;
+  font-weight: 800;
+  letter-spacing: -0.015em;
+}
+
+.status-pill {
+  display: inline-block;
+  font-size: 0.78rem;
+  font-weight: 800;
+  padding: 3px 10px;
+  border-radius: 6px;
+  white-space: nowrap;
+}
+
+.status-pill-works {
+  background: var(--emerald-tint);
+  color: var(--emerald-ink);
+}
+
+.status-pill-gaps {
+  background: var(--amber-tint);
+  color: var(--amber-ink);
+}
+
+.status-list {
+  margin: 0;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  color: var(--ink-muted);
+  font-size: 0.96rem;
+  line-height: 1.55;
 }
 
 /* 4 Feature Blocks */
@@ -967,6 +1056,11 @@ pre code {
   color: var(--emerald-ink);
 }
 
+.tag-amber {
+  background: var(--amber-tint);
+  color: var(--amber-ink);
+}
+
 .download-card h3 {
   margin: 0 0 8px;
   font-size: 1.32rem;
@@ -1173,6 +1267,7 @@ pre code {
   }
 
   .features-grid,
+  .status-grid,
   .footer-links-grid {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -1307,11 +1402,13 @@ pre code {
     font-size: 0.96rem;
   }
 
-  .features-grid {
+  .features-grid,
+  .status-grid {
     gap: 16px;
   }
 
   .feature-block,
+  .status-card,
   .bench-panel,
   .download-card,
   .hw-callout {

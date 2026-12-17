@@ -21,7 +21,7 @@
     "applicationCategory": "DeveloperApplication",
     "url": "https://anotherlayer.dev/",
     "codeRepository": "https://github.com/Androtim/AnotherLayer",
-    "softwareVersion": "Build 1 (Public Alpha)",
+    "softwareVersion": "Build 1 (Early Alpha)",
     "description": "Windows and Linux compatibility layer for 64-bit software, written in Rust with no external dependencies.",
     "offers": {
       "@type": "Offer",
@@ -106,10 +106,13 @@
     <section id="overview" class="hero">
       <div class="container hero-grid">
         <div class="hero-copy">
-          <p class="hero-eyebrow">Build 1 Public Alpha Live · Build 2 Active (Entries #63-#71)</p>
+          <p class="hero-eyebrow">Early Alpha &middot; Build 1</p>
           <h1>Run 64-bit apps across Windows &amp; Linux.</h1>
           <p class="hero-subtitle">
             Windows and Linux compatibility layer for 64-bit software, written in Rust with no external dependencies (LICENSE v1.0).
+          </p>
+          <p class="hero-honest-note">
+            Most complex Windows apps do not run yet. Expect crashes on missing Win32, COM, or media APIs while Phase 2 compatibility is in progress.
           </p>
 
           <div class="hero-cta">
@@ -147,6 +150,44 @@
               <span id="hero-showcase-caption">1080p Stress Lab with ray tracing, memory surge testing, and frame telemetry.</span>
             </div>
           </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="status" class="section section-status" aria-labelledby="status-heading">
+      <div class="container">
+        <div class="section-head">
+          <p class="section-kicker">Current Status</p>
+          <h2 id="status-heading">What works today and what does not yet</h2>
+          <p>Phase 1 core graphics and loading work on test suites and samples. Everyday Windows apps are the focus of Phase 2.</p>
+        </div>
+
+        <div class="status-grid">
+          <article class="status-card status-works">
+            <div class="status-card-head">
+              <h3>Works today</h3>
+              <span class="status-pill status-pill-works">Verified</span>
+            </div>
+            <ul class="status-list">
+              <li><code>LayerBench v0.4.0</code> (102/102 checks on Windows and Linux AMD RX 6600)</li>
+              <li>26 unmodified Microsoft DX12 samples (DXR, mesh shaders, VRS, HDR, sparse textures)</li>
+              <li><code>bgfx</code> rendering library (3 examples running live)</li>
+              <li><code>Godot 4.8</code> early 2D frame (font color tint fix in progress)</li>
+            </ul>
+          </article>
+
+          <article class="status-card status-gaps">
+            <div class="status-card-head">
+              <h3>Does not work yet</h3>
+              <span class="status-pill status-pill-gaps">Phase 2 Gaps</span>
+            </div>
+            <ul class="status-list">
+              <li>Most complex desktop and 3D Windows apps (many crash on missing Win32, COM, or shader calls)</li>
+              <li>Video and media playback (<code>mfplat</code> is stubbed)</li>
+              <li>In-app Linux audio (ALSA backend exists, WASAPI bridge is not hooked up yet)</li>
+              <li>Intel Arc verification (only NVIDIA and AMD GPUs tested so far)</li>
+            </ul>
+          </article>
         </div>
       </div>
     </section>
@@ -430,7 +471,7 @@
         <div class="download-grid">
           <article class="download-card card-cobalt">
             <div class="download-card-top">
-              <span class="release-tag tag-emerald">Build 1 Public Alpha Live</span>
+              <span class="release-tag tag-amber">Early Alpha &middot; Build 1</span>
               <h3>AnotherLayer Build 1</h3>
               <p>Pre-built Windows <code>.zip</code> and Linux <code>.tar.gz</code> releases with <code>SHA256SUMS.txt</code>.</p>
             </div>
