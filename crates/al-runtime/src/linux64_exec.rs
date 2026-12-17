@@ -1546,6 +1546,14 @@ fn load_guest_pe64_module(
         exports,
     });
 
+    let has_rsrc = al_loader::resources::resource_directory(&pe).is_some();
+    if has_rsrc {
+        al_hle::win64_os_ext::default_os_ext()
+            .kernel32_rsrc
+            .register_pe_bytes(actual_base as usize, pe_bytes)
+            .map_err(|_| ERROR_BAD_EXE_FORMAT)?;
+    }
+
     env.loaded_guest_modules
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1579,6 +1587,11 @@ fn load_guest_pe64_module(
             dll_main(actual_base, 1, 0)
         };
         if ok == 0 {
+            if has_rsrc {
+                al_hle::win64_os_ext::default_os_ext()
+                    .kernel32_rsrc
+                    .unregister_module(actual_base as usize);
+            }
             env.loaded_guest_modules
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1945,6 +1958,9 @@ unsafe extern "win64" fn hle_free_library(h_module: *mut c_void) -> i32 {
                     let _ = dll_main(mod_entry.base_addr, 0, 0);
                 }
             }
+            al_hle::win64_os_ext::default_os_ext()
+                .kernel32_rsrc
+                .unregister_module(mod_entry.base_addr as usize);
             mod_entry._pdata_guard = None;
             mod_entry._seh_table = None;
             mod_entry._thunk_arena = None;
@@ -15273,6 +15289,24 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("mfplat.dll", "MFCreateAsyncResult"),
     ("mfreadwrite.dll", "MFCreateSourceReaderFromURL"),
     ("mfreadwrite.dll", "MFCreateSourceReaderFromByteStream"),
+    ("kernel32.dll", "FindResourceA"),
+    ("kernel32.dll", "FindResourceW"),
+    ("kernel32.dll", "FindResourceExA"),
+    ("kernel32.dll", "FindResourceExW"),
+    ("kernel32.dll", "LoadResource"),
+    ("kernel32.dll", "SizeofResource"),
+    ("kernel32.dll", "LockResource"),
+    ("kernel32.dll", "FreeResource"),
+    ("kernel32.dll", "EnumResourceNamesW"),
+    ("kernelbase.dll", "FindResourceA"),
+    ("kernelbase.dll", "FindResourceW"),
+    ("kernelbase.dll", "FindResourceExA"),
+    ("kernelbase.dll", "FindResourceExW"),
+    ("kernelbase.dll", "LoadResource"),
+    ("kernelbase.dll", "SizeofResource"),
+    ("kernelbase.dll", "LockResource"),
+    ("kernelbase.dll", "FreeResource"),
+    ("kernelbase.dll", "EnumResourceNamesW"),
 ];
 
 fn count_linux_wx_violations(mapped: &MappedPe64Image, arena: &ExecutableThunkArena) -> u64 {
@@ -16971,10 +17005,13 @@ pub(super) fn run_native_linux64(
     struct OsExtRuntimeGuard;
     impl Drop for OsExtRuntimeGuard {
         fn drop(&mut self) {
-            al_hle::win64_os_ext::default_os_ext().detach_runtime_hooks();
+            let os_ext = al_hle::win64_os_ext::default_os_ext();
+            os_ext.kernel32_rsrc.clear();
+            os_ext.detach_runtime_hooks();
         }
     }
     let os_ext = al_hle::win64_os_ext::default_os_ext();
+    os_ext.kernel32_rsrc.clear();
     os_ext.attach_vfs(Arc::clone(&env.vfs));
     os_ext.attach_recorder(Arc::new(env.recorder.clone()));
     os_ext.attach_threading(Arc::clone(&env.threading));
@@ -16982,6 +17019,12 @@ pub(super) fn run_native_linux64(
     os_ext.attach_input(Arc::clone(&env.input_runtime));
     os_ext.attach_last_error_setter(Some(set_last_error));
     let _os_ext_guard = OsExtRuntimeGuard;
+    os_ext
+        .kernel32_rsrc
+        .register_pe_bytes(actual_base as usize, pe_bytes)?;
+    os_ext
+        .kernel32_rsrc
+        .set_primary_module(actual_base as usize);
     {
         let mut active = ACTIVE_ENV
             .lock()
@@ -19338,6 +19381,30 @@ mod tests {
             );
         }
 
+        for sym in [
+            "FindResourceA",
+            "FindResourceW",
+            "FindResourceExA",
+            "FindResourceExW",
+            "LoadResource",
+            "SizeofResource",
+            "LockResource",
+            "FreeResource",
+            "EnumResourceNamesW",
+        ] {
+            for dll in ["kernel32.dll", "kernelbase.dll"] {
+                assert!(
+                    seen.contains(&(dll, sym)),
+                    "missing ({dll}, {sym}) in PRE_EMIT_HLE_CATALOG"
+                );
+                assert_ne!(
+                    hle_target_addr_for_symbol(dll, sym).unwrap_or(0),
+                    0,
+                    "expected non-null target for {dll}!{sym}"
+                );
+            }
+        }
+
         let (syn_hmods, _) = build_default_synthetic_hmods();
         for dll in [
             "xinput1_4.dll",
@@ -19687,5 +19754,743 @@ mod tests {
         assert_eq!(count_for("version.dll", "GetFileVersionInfoSizeW"), 1);
         assert_eq!(count_for("bcrypt.dll", "BCryptOpenAlgorithmProvider"), 1);
         assert_eq!(count_for("bcrypt.dll", "BCryptCloseAlgorithmProvider"), 1);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn build_single_rcdata_rsrc_section(rsrc_rva: u32, res_id: u32, payload: &[u8]) -> Vec<u8> {
+        let mut rsrc = Vec::with_capacity(96 + payload.len());
+        let write_dir_hdr = |buf: &mut Vec<u8>| {
+            buf.extend_from_slice(&[0u8; 12]);
+            buf.extend_from_slice(&0u16.to_le_bytes()); // NumberOfNamedEntries
+            buf.extend_from_slice(&1u16.to_le_bytes()); // NumberOfIdEntries
+        };
+        let write_entry = |buf: &mut Vec<u8>, id: u32, offset: u32| {
+            buf.extend_from_slice(&id.to_le_bytes());
+            buf.extend_from_slice(&offset.to_le_bytes());
+        };
+        // Root dir (0..24) -> Name dir (24..48) -> Lang dir (48..72) -> Data entry (72..88) -> Payload (88..)
+        write_dir_hdr(&mut rsrc);
+        write_entry(&mut rsrc, 10, 0x8000_0000 | 24); // RT_RCDATA = 10
+        write_dir_hdr(&mut rsrc);
+        write_entry(&mut rsrc, res_id, 0x8000_0000 | 48);
+        write_dir_hdr(&mut rsrc);
+        write_entry(&mut rsrc, 0x0409, 72);
+        rsrc.extend_from_slice(&(rsrc_rva + 88).to_le_bytes());
+        rsrc.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        rsrc.extend_from_slice(&65001u32.to_le_bytes());
+        rsrc.extend_from_slice(&0u32.to_le_bytes());
+        rsrc.extend_from_slice(payload);
+        rsrc
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn build_minimal_dll_pe64(rsrc_payload: Option<(u32, &[u8])>) -> Vec<u8> {
+        use al_loader::resources::IMAGE_DIRECTORY_ENTRY_RESOURCE;
+        use al_loader::{
+            IMAGE_DOS_SIGNATURE, IMAGE_FILE_MACHINE_AMD64, IMAGE_NT_OPTIONAL_HDR64_MAGIC,
+            IMAGE_NT_SIGNATURE,
+        };
+
+        let write_u16 = |buf: &mut [u8], off: usize, v: u16| {
+            buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+        };
+        let write_u32 = |buf: &mut [u8], off: usize, v: u32| {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let write_u64 = |buf: &mut [u8], off: usize, v: u64| {
+            buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        };
+
+        let has_rsrc = rsrc_payload.is_some();
+        let num_sections: u16 = if has_rsrc { 2 } else { 1 };
+        let rsrc_bytes = rsrc_payload
+            .map(|(id, data)| build_single_rcdata_rsrc_section(0x2000, id, data))
+            .unwrap_or_default();
+        let rsrc_raw_size = if has_rsrc {
+            rsrc_bytes.len().div_ceil(0x200) * 0x200
+        } else {
+            0
+        };
+        let size_of_image = if has_rsrc { 0x3000u32 } else { 0x2000u32 };
+        let mut pe = vec![0u8; 0x600 + rsrc_raw_size];
+
+        write_u16(&mut pe, 0, IMAGE_DOS_SIGNATURE);
+        write_u32(&mut pe, 0x3C, 0x80);
+        write_u32(&mut pe, 0x80, IMAGE_NT_SIGNATURE);
+        let coff = 0x84;
+        write_u16(&mut pe, coff, IMAGE_FILE_MACHINE_AMD64);
+        write_u16(&mut pe, coff + 2, num_sections);
+        write_u16(&mut pe, coff + 16, 240);
+        write_u16(&mut pe, coff + 18, 0x2022); // IMAGE_FILE_DLL
+
+        let opt = coff + 20;
+        write_u16(&mut pe, opt, IMAGE_NT_OPTIONAL_HDR64_MAGIC);
+        write_u32(&mut pe, opt + 4, 0x200);
+        write_u32(&mut pe, opt + 16, 0x1000);
+        write_u64(&mut pe, opt + 24, 0x0001_8000_0000);
+        write_u32(&mut pe, opt + 32, 0x1000);
+        write_u32(&mut pe, opt + 36, 0x200);
+        write_u32(&mut pe, opt + 56, size_of_image);
+        write_u32(&mut pe, opt + 60, 0x400);
+        write_u16(&mut pe, opt + 68, 3);
+        write_u16(&mut pe, opt + 70, 0x0140);
+        write_u32(&mut pe, opt + 108, 16);
+
+        if has_rsrc {
+            let dd = opt + 112;
+            write_u32(&mut pe, dd + IMAGE_DIRECTORY_ENTRY_RESOURCE * 8, 0x2000);
+            write_u32(
+                &mut pe,
+                dd + IMAGE_DIRECTORY_ENTRY_RESOURCE * 8 + 4,
+                rsrc_bytes.len() as u32,
+            );
+        }
+
+        let sec0 = opt + 240;
+        pe[sec0..sec0 + 5].copy_from_slice(b".text");
+        write_u32(&mut pe, sec0 + 8, 0x200);
+        write_u32(&mut pe, sec0 + 12, 0x1000);
+        write_u32(&mut pe, sec0 + 16, 0x200);
+        write_u32(&mut pe, sec0 + 20, 0x400);
+        write_u32(&mut pe, sec0 + 36, 0x6000_0020);
+        // mov eax, 1; ret
+        pe[0x400..0x406].copy_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]);
+
+        if has_rsrc {
+            let sec1 = sec0 + 40;
+            pe[sec1..sec1 + 5].copy_from_slice(b".rsrc");
+            write_u32(&mut pe, sec1 + 8, rsrc_bytes.len().max(0x200) as u32);
+            write_u32(&mut pe, sec1 + 12, 0x2000);
+            write_u32(&mut pe, sec1 + 16, rsrc_raw_size as u32);
+            write_u32(&mut pe, sec1 + 20, 0x600);
+            write_u32(&mut pe, sec1 + 36, 0x4000_0040);
+            pe[0x600..0x600 + rsrc_bytes.len()].copy_from_slice(&rsrc_bytes);
+        }
+        pe
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn linux64_kernel32_rsrc_resolves_thunks_and_loads_primary_and_dll_resources() {
+        use al_hle::win64_os_ext::kernel32_rsrc::{ResourceDirectory, ResourceDirectoryItem};
+        use al_loader::resources::ResourceId;
+
+        let _serial = EXEC_SERIAL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct ActiveEnvGuard;
+        impl Drop for ActiveEnvGuard {
+            fn drop(&mut self) {
+                let os_ext = al_hle::win64_os_ext::default_os_ext();
+                os_ext.kernel32_rsrc.clear();
+                os_ext.detach_runtime_hooks();
+                *ACTIVE_ENV
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            }
+        }
+
+        let rsrc_syms = [
+            "FindResourceA",
+            "FindResourceW",
+            "FindResourceExA",
+            "FindResourceExW",
+            "LoadResource",
+            "SizeofResource",
+            "LockResource",
+            "FreeResource",
+            "EnumResourceNamesW",
+        ];
+
+        // 1. Verify PRE_EMIT_HLE_CATALOG has zero duplicates and includes all 9 resource symbols.
+        let mut seen = BTreeSet::new();
+        for &(dll, sym) in PRE_EMIT_HLE_CATALOG {
+            assert!(
+                seen.insert((dll, sym)),
+                "duplicate PRE_EMIT_HLE_CATALOG entry: {dll}!{sym}"
+            );
+        }
+        for sym in rsrc_syms {
+            assert!(
+                seen.contains(&("kernel32.dll", sym)),
+                "missing (kernel32.dll, {sym}) in PRE_EMIT_HLE_CATALOG"
+            );
+            assert!(
+                seen.contains(&("kernelbase.dll", sym)),
+                "missing (kernelbase.dll, {sym}) in PRE_EMIT_HLE_CATALOG"
+            );
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("al_entry110_rsrc_unit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        fs::write(
+            dir.join("rsrc_mod.dll"),
+            build_minimal_dll_pe64(Some((77, b"DLL_RSRC_OK"))),
+        )
+        .expect("write rsrc_mod.dll");
+        fs::write(dir.join("no_rsrc_mod.dll"), build_minimal_dll_pe64(None))
+            .expect("write no_rsrc_mod.dll");
+
+        let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+            "entry110-linux64-rsrc-unit",
+            "AnotherLayer",
+            build_info().crate_version,
+            detect_host_cpu_features(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+        let next_handle = Arc::new(AtomicU64::new(0x5000_0000));
+        let threading = Arc::new(ThreadingRuntime::new(Arc::clone(&next_handle)));
+        let async_io = Arc::new(AsyncIoManager::new(
+            Arc::clone(&next_handle),
+            Arc::clone(&threading),
+        ));
+        let vfs = Arc::new(VfsRouter::new(Arc::new(AtomicU64::new(0x6000_0000))));
+        vfs.mount_root("T:\\", &dir).expect("mount T:\\");
+        let sim = SimulatedRhiDevice::vulkan_baseline("Sim", 1024 * 1024 * 1024);
+        let caps = sim.capabilities().clone();
+        let budget = sim.query_memory_budget().expect("budget");
+        let d3d12_com = D3D12ComBridge::new(
+            caps,
+            budget,
+            None,
+            Some(Arc::clone(&threading)),
+            recorder.clone(),
+        )
+        .expect("d3d12 bridge");
+        let dstorage_com = DStorageComBridge::new(
+            Arc::clone(&vfs),
+            Some(Arc::clone(&threading)),
+            Some(Arc::clone(&d3d12_com)),
+            recorder.clone(),
+        );
+        let input_runtime = Arc::new(InputRuntime::new());
+        let audio_input_com = AudioInputComBridge::with_hardware_polling(
+            recorder.clone(),
+            Arc::clone(&input_runtime),
+            false,
+        );
+        let peb = GuestPeb::new(
+            0x1_4000_0000,
+            r"T:\rsrc_probe.exe",
+            "rsrc_probe.exe",
+            PROCESS_HEAP_HANDLE,
+        );
+        let cmdline_a = Pin::new(b"rsrc_probe.exe\0".to_vec().into_boxed_slice());
+        let cmdline_w = Pin::new(to_wide_z("rsrc_probe.exe").into_boxed_slice());
+        let exe_c = Pin::new(b"rsrc_probe.exe\0".to_vec().into_boxed_slice());
+        let exe_w = Pin::new(to_wide_z("rsrc_probe.exe").into_boxed_slice());
+        let argv_ptrs = Pin::new(vec![exe_c.as_ptr() as usize, 0].into_boxed_slice());
+        let argv_w_ptrs = Pin::new(vec![exe_w.as_ptr() as usize, 0].into_boxed_slice());
+        let env_ptrs_a = Pin::new(vec![0usize].into_boxed_slice());
+        let env_ptrs_w = Pin::new(vec![0usize].into_boxed_slice());
+        let crt_data = build_crt_data(&CrtDataInit {
+            cmdline_a: &cmdline_a,
+            cmdline_w: &cmdline_w,
+            exe_cstr: &exe_c,
+            exe_wstr: &exe_w,
+            argc: 1,
+            argv_ptrs: &argv_ptrs,
+            argv_w_ptrs: &argv_w_ptrs,
+            env_ptrs_a: &env_ptrs_a,
+            env_ptrs_w: &env_ptrs_w,
+        });
+        let (synthetic_hmods, hmod_to_canonical) = build_default_synthetic_hmods();
+
+        let env = Arc::new(LinuxExecEnv {
+            recorder,
+            live_gpu: false,
+            guest_base: 0x1_4000_0000,
+            guest_size: 0x4000,
+            guest_entry_va: 0x1_4000_1000,
+            guest_sections: Vec::new(),
+            guest_exe_path: dir.join("rsrc_probe.exe").to_string_lossy().into_owned(),
+            peb,
+            tls_template: None,
+            tls_callback_vas: Vec::new(),
+            cmdline_a,
+            cmdline_w,
+            _exe_w: exe_w,
+            argv_cstrs: vec![exe_c],
+            _argv_wstrs: Vec::new(),
+            argv_ptrs: Mutex::new(argv_ptrs),
+            argv_w_ptrs: Mutex::new(argv_w_ptrs),
+            _env_cstrs: Vec::new(),
+            _env_wstrs: Vec::new(),
+            _env_ptrs_a: env_ptrs_a,
+            _env_ptrs_w: env_ptrs_w,
+            env_block_a: Pin::new(vec![0u8].into_boxed_slice()),
+            env_block_w: Pin::new(vec![0u16].into_boxed_slice()),
+            crt_data,
+            next_handle,
+            sys_services: Arc::new(SysServicesRuntime::new(
+                Arc::new(AtomicU64::new(0x8000_0000)),
+                Arc::clone(&threading),
+            )),
+            threading,
+            async_io,
+            vfs,
+            sandbox_c_root: None,
+            guest_cwd: Mutex::new("T:\\".to_owned()),
+            windows: Arc::new(WindowRuntime::new()),
+            winsock: Arc::new(WinsockSandbox::new()),
+            d3d12_com,
+            dstorage_com,
+            audio_input_com,
+            input_runtime,
+            vmem_regions: Mutex::new(BTreeMap::new()),
+            file_mappings: Mutex::new(BTreeMap::new()),
+            mapped_views: Mutex::new(BTreeMap::new()),
+            crt_fds: Mutex::new(BTreeMap::new()),
+            crt_streams: Mutex::new(BTreeMap::new()),
+            next_crt_fd: AtomicI32::new(3),
+            next_luid_seq: AtomicU64::new(1),
+            heap_allocs: (0..HEAP_ALLOC_SHARDS)
+                .map(|_| Mutex::new(BTreeMap::new()))
+                .collect(),
+            custom_heaps: Mutex::new(BTreeSet::new()),
+            files: Mutex::new(BTreeMap::new()),
+            named_pipes: Mutex::new(BTreeMap::new()),
+            named_pipe_names: Mutex::new(BTreeMap::new()),
+            iocp_file_keys: Mutex::new(BTreeMap::new()),
+            toolhelp_snapshots: Mutex::new(BTreeMap::new()),
+            stack_guarantee: AtomicU32::new(0x2000),
+            find_handles: Mutex::new(BTreeMap::new()),
+            crit_secs: Mutex::new(BTreeMap::new()),
+            window_classes: Mutex::new(BTreeMap::new()),
+            atom_to_wndproc: Mutex::new(BTreeMap::new()),
+            hwnd_procs: Mutex::new(BTreeMap::new()),
+            window_long_ptrs: Mutex::new(BTreeMap::new()),
+            dirty_paint_hwnds: Mutex::new(BTreeSet::new()),
+            getenv_cache: Mutex::new(BTreeMap::new()),
+            tracked_hwnds: Mutex::new(Vec::new()),
+            next_class_atom: AtomicU32::new(0xC001),
+            suspended_threads: Mutex::new(BTreeMap::new()),
+            thread_os_tids: Mutex::new(BTreeMap::new()),
+            terminated_thread_exit_codes: Mutex::new(BTreeMap::new()),
+            active_workers: (Mutex::new(0), Condvar::new()),
+            seh_dispatch: Arc::new(SehDispatcher::new()),
+            hle_thunks: Mutex::new(BTreeMap::new()),
+            synthetic_hmods: Mutex::new(synthetic_hmods),
+            hmod_to_canonical: Mutex::new(hmod_to_canonical),
+            loaded_guest_modules: Mutex::new(BTreeMap::new()),
+            loading_guest_dlls: Mutex::new(BTreeSet::new()),
+            guest_veh_handles: Mutex::new(Vec::new()),
+            guest_onexit_callbacks: Mutex::new(Vec::new()),
+            thread_local_atexit_cb: Mutex::new(0),
+            guest_signal_handlers: Mutex::new(BTreeMap::new()),
+            counters: Mutex::new(Vec::new()),
+            rand_seed: AtomicU32::new(1),
+            dynamic_load_library_calls: AtomicU64::new(0),
+            dynamic_get_proc_address_calls: AtomicU64::new(0),
+            guest_exited: AtomicBool::new(false),
+            guest_exit_code: AtomicU32::new(0),
+            exit_via: Mutex::new("EntryReturn".to_owned()),
+        });
+
+        let mut arena =
+            ExecutableThunkArena::new((PRE_EMIT_HLE_CATALOG.len() + 8) * 48).expect("thunk arena");
+        {
+            let mut thunks = env
+                .hle_thunks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for &(dll, sym) in PRE_EMIT_HLE_CATALOG {
+                let target = hle_target_addr_for(&env, dll, sym)
+                    .unwrap_or_else(|| panic!("missing hle_target_addr_for({dll}, {sym})"));
+                let ctr = env.alloc_counter(dll, sym, ExternalSymbolBindingKind::HleIntercepted);
+                let addr = emit_counter_tail_jump(&mut arena, ctr, target).expect("emit");
+                thunks.insert((dll.to_owned(), sym.to_owned()), addr);
+            }
+        }
+        arena.finalize_rx().expect("finalize RX");
+
+        let os_ext = al_hle::win64_os_ext::default_os_ext();
+        os_ext.kernel32_rsrc.clear();
+        os_ext.attach_vfs(Arc::clone(&env.vfs));
+        os_ext.attach_recorder(Arc::new(env.recorder.clone()));
+        os_ext.attach_threading(Arc::clone(&env.threading));
+        os_ext.attach_windows(Arc::clone(&env.windows));
+        os_ext.attach_input(Arc::clone(&env.input_runtime));
+        os_ext.attach_last_error_setter(Some(set_last_error));
+
+        *ACTIVE_ENV
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&env));
+        let _active_guard = ActiveEnvGuard;
+
+        // 2. Verify all 9 kernel32.dll resource symbols resolve to non-null RX thunks.
+        let hle_lookup = LinuxHleLookup { env: &env };
+        let guests = env.snapshot_guest_export_records();
+        for sym in rsrc_syms {
+            let resolved = resolve_runtime_export(
+                ExportLookupStart::SyntheticHle("kernel32.dll"),
+                &ForwardedSymbol::Name(sym.to_owned()),
+                &guests,
+                synthetic_hle_forwarders(),
+                &hle_lookup,
+            )
+            .unwrap_or_else(|e| panic!("resolve_runtime_export(kernel32.dll!{sym}) failed: {e:?}"));
+            assert_eq!(resolved.hops(), 0);
+            assert_ne!(resolved.address(), 0);
+            assert_eq!(
+                Some(resolved.address()),
+                env.hle_thunk_exact_for("kernel32.dll", sym),
+                "kernel32.dll!{sym} should resolve to pre-emitted RX thunk"
+            );
+        }
+
+        // 3. Register primary `.rsrc` and verify FindResourceW(hModule=0)/Load/Sizeof/Lock/Free.
+        let primary_payload = b"HELLO_LINUX64_RSRC";
+        os_ext.kernel32_rsrc.register_directory(
+            env.guest_base as usize,
+            ResourceDirectory::from_entries(vec![ResourceDirectoryItem {
+                res_type: ResourceId::Id(10),
+                res_name: ResourceId::Id(42),
+                language: 0x0409,
+                code_page: 65001,
+                data: primary_payload.to_vec(),
+            }]),
+        );
+        os_ext
+            .kernel32_rsrc
+            .set_primary_module(env.guest_base as usize);
+
+        unsafe {
+            let h_k32 = hle_load_library_a(c"kernel32.dll".as_ptr().cast());
+            assert!(!h_k32.is_null());
+
+            let p_find_w = hle_get_proc_address(h_k32, c"FindResourceW".as_ptr().cast());
+            let p_load = hle_get_proc_address(h_k32, c"LoadResource".as_ptr().cast());
+            let p_sizeof = hle_get_proc_address(h_k32, c"SizeofResource".as_ptr().cast());
+            let p_lock = hle_get_proc_address(h_k32, c"LockResource".as_ptr().cast());
+            let p_free = hle_get_proc_address(h_k32, c"FreeResource".as_ptr().cast());
+            assert!(
+                !p_find_w.is_null()
+                    && !p_load.is_null()
+                    && !p_sizeof.is_null()
+                    && !p_lock.is_null()
+                    && !p_free.is_null()
+            );
+
+            let find_resource_w: unsafe extern "win64" fn(usize, *const u16, *const u16) -> usize =
+                std::mem::transmute(p_find_w);
+            let load_resource: unsafe extern "win64" fn(usize, usize) -> usize =
+                std::mem::transmute(p_load);
+            let sizeof_resource: unsafe extern "win64" fn(usize, usize) -> u32 =
+                std::mem::transmute(p_sizeof);
+            let lock_resource: unsafe extern "win64" fn(usize) -> *const u8 =
+                std::mem::transmute(p_lock);
+            let free_resource: unsafe extern "win64" fn(usize) -> i32 = std::mem::transmute(p_free);
+
+            let h_res = find_resource_w(0, 42usize as *const u16, 10usize as *const u16);
+            assert_ne!(h_res, 0);
+            let size = sizeof_resource(0, h_res);
+            assert_eq!(size as usize, primary_payload.len());
+            let h_global = load_resource(0, h_res);
+            assert_ne!(h_global, 0);
+            let ptr = lock_resource(h_global);
+            assert!(!ptr.is_null());
+            let actual = std::slice::from_raw_parts(ptr, size as usize);
+            assert_eq!(actual, primary_payload);
+            assert_eq!(free_resource(h_global), 0);
+
+            // Missing resource must return 0.
+            assert_eq!(
+                find_resource_w(0, 999usize as *const u16, 10usize as *const u16),
+                0
+            );
+
+            // 4. Dynamic guest DLL `.rsrc` registration, refcounting, and unregistration.
+            let h_dll_1 = hle_load_library_a(c"rsrc_mod.dll".as_ptr().cast());
+            let h_dll_2 = hle_load_library_a(c"rsrc_mod.dll".as_ptr().cast());
+            assert!(!h_dll_1.is_null());
+            assert_eq!(h_dll_1, h_dll_2);
+
+            let h_dll_res = find_resource_w(
+                h_dll_1 as usize,
+                77usize as *const u16,
+                10usize as *const u16,
+            );
+            assert_ne!(h_dll_res, 0);
+            let dll_size = sizeof_resource(h_dll_1 as usize, h_dll_res);
+            assert_eq!(dll_size as usize, b"DLL_RSRC_OK".len());
+            let h_dll_global = load_resource(h_dll_1 as usize, h_dll_res);
+            assert_ne!(h_dll_global, 0);
+            let dll_ptr = lock_resource(h_dll_global);
+            assert!(!dll_ptr.is_null());
+            assert_eq!(
+                std::slice::from_raw_parts(dll_ptr, dll_size as usize),
+                b"DLL_RSRC_OK"
+            );
+            assert_eq!(free_resource(h_dll_global), 0);
+
+            // First FreeLibrary decrements refcount from 2 to 1; .rsrc stays registered.
+            assert_eq!(hle_free_library(h_dll_1), 1);
+            assert_ne!(
+                find_resource_w(
+                    h_dll_1 as usize,
+                    77usize as *const u16,
+                    10usize as *const u16
+                ),
+                0
+            );
+
+            // Second FreeLibrary drops refcount to 0 and unregisters .rsrc.
+            assert_eq!(hle_free_library(h_dll_1), 1);
+            assert_eq!(
+                find_resource_w(
+                    h_dll_1 as usize,
+                    77usize as *const u16,
+                    10usize as *const u16
+                ),
+                0
+            );
+
+            // DLL without .rsrc loads, returns 0 for FindResourceW, and unloads cleanly.
+            let h_no_rsrc = hle_load_library_a(c"no_rsrc_mod.dll".as_ptr().cast());
+            assert!(!h_no_rsrc.is_null());
+            assert_eq!(
+                find_resource_w(
+                    h_no_rsrc as usize,
+                    77usize as *const u16,
+                    10usize as *const u16
+                ),
+                0
+            );
+            assert_eq!(hle_free_library(h_no_rsrc), 1);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn linux64_run_native_registers_primary_rsrc_and_clears_on_exit() {
+        use al_loader::resources::IMAGE_DIRECTORY_ENTRY_RESOURCE;
+        use al_loader::{
+            IMAGE_DIRECTORY_ENTRY_IMPORT, IMAGE_DOS_SIGNATURE, IMAGE_FILE_MACHINE_AMD64,
+            IMAGE_NT_OPTIONAL_HDR64_MAGIC, IMAGE_NT_SIGNATURE,
+        };
+
+        let write_u16 = |buf: &mut [u8], off: usize, v: u16| {
+            buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+        };
+        let write_u32 = |buf: &mut [u8], off: usize, v: u32| {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let write_u64 = |buf: &mut [u8], off: usize, v: u64| {
+            buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        };
+
+        let payload = b"\x11\x22\x33\x44RSRC_EXE_OK";
+        let rsrc_bytes = build_single_rcdata_rsrc_section(0x3000, 101, payload);
+        let rsrc_raw_size = rsrc_bytes.len().div_ceil(0x200) * 0x200;
+        let mut img = vec![0u8; 0xA00 + rsrc_raw_size];
+
+        write_u16(&mut img, 0, IMAGE_DOS_SIGNATURE);
+        write_u32(&mut img, 0x3C, 0x80);
+        write_u32(&mut img, 0x80, IMAGE_NT_SIGNATURE);
+        let coff = 0x84;
+        write_u16(&mut img, coff, IMAGE_FILE_MACHINE_AMD64);
+        write_u16(&mut img, coff + 2, 3);
+        write_u16(&mut img, coff + 16, 240);
+        write_u16(&mut img, coff + 18, 0x0022);
+
+        let opt = coff + 20;
+        write_u16(&mut img, opt, IMAGE_NT_OPTIONAL_HDR64_MAGIC);
+        write_u32(&mut img, opt + 4, 0x200);
+        write_u32(&mut img, opt + 16, 0x1000);
+        write_u64(&mut img, opt + 24, 0x0001_4000_0000);
+        write_u32(&mut img, opt + 32, 0x1000);
+        write_u32(&mut img, opt + 36, 0x200);
+        write_u32(&mut img, opt + 56, 0x4000);
+        write_u32(&mut img, opt + 60, 0x400);
+        write_u16(&mut img, opt + 68, 3);
+        write_u16(&mut img, opt + 70, 0x0140);
+        write_u32(&mut img, opt + 108, 16);
+
+        let dd = opt + 112;
+        write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_IMPORT * 8, 0x2000);
+        write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_IMPORT * 8 + 4, 40);
+        write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_RESOURCE * 8, 0x3000);
+        write_u32(
+            &mut img,
+            dd + IMAGE_DIRECTORY_ENTRY_RESOURCE * 8 + 4,
+            rsrc_bytes.len() as u32,
+        );
+
+        let sec0 = opt + 240;
+        img[sec0..sec0 + 5].copy_from_slice(b".text");
+        write_u32(&mut img, sec0 + 8, 0x200);
+        write_u32(&mut img, sec0 + 12, 0x1000);
+        write_u32(&mut img, sec0 + 16, 0x200);
+        write_u32(&mut img, sec0 + 20, 0x400);
+        write_u32(&mut img, sec0 + 36, 0x6000_0020);
+
+        let sec1 = sec0 + 40;
+        img[sec1..sec1 + 6].copy_from_slice(b".rdata");
+        write_u32(&mut img, sec1 + 8, 0x400);
+        write_u32(&mut img, sec1 + 12, 0x2000);
+        write_u32(&mut img, sec1 + 16, 0x400);
+        write_u32(&mut img, sec1 + 20, 0x600);
+        write_u32(&mut img, sec1 + 36, 0x4000_0040);
+
+        let sec2 = sec1 + 40;
+        img[sec2..sec2 + 5].copy_from_slice(b".rsrc");
+        write_u32(&mut img, sec2 + 8, rsrc_bytes.len().max(0x200) as u32);
+        write_u32(&mut img, sec2 + 12, 0x3000);
+        write_u32(&mut img, sec2 + 16, rsrc_raw_size as u32);
+        write_u32(&mut img, sec2 + 20, 0xA00);
+        write_u32(&mut img, sec2 + 36, 0x4000_0040);
+        img[0xA00..0xA00 + rsrc_bytes.len()].copy_from_slice(&rsrc_bytes);
+
+        let rdata_off = 0x600usize;
+        let rdata_va = 0x2000u32;
+        let syms = [
+            "FindResourceW",
+            "SizeofResource",
+            "LoadResource",
+            "LockResource",
+            "FreeResource",
+            "ExitProcess",
+        ];
+        let ilt_off = 0x40usize;
+        let iat_off = 0x80usize;
+        let mut cursor = 0xC0usize;
+        let dll_name_rva = rdata_va + cursor as u32;
+        img[rdata_off + cursor..rdata_off + cursor + 13].copy_from_slice(b"KERNEL32.dll\0");
+        cursor += 14;
+
+        write_u32(&mut img, rdata_off, rdata_va + ilt_off as u32);
+        write_u32(&mut img, rdata_off + 12, dll_name_rva);
+        write_u32(&mut img, rdata_off + 16, rdata_va + iat_off as u32);
+
+        let mut iat_rvas = BTreeMap::new();
+        for (idx, sym) in syms.iter().enumerate() {
+            if cursor % 2 != 0 {
+                cursor += 1;
+            }
+            let hint_name_rva = rdata_va + cursor as u32;
+            write_u16(&mut img, rdata_off + cursor, 0);
+            cursor += 2;
+            img[rdata_off + cursor..rdata_off + cursor + sym.len()].copy_from_slice(sym.as_bytes());
+            img[rdata_off + cursor + sym.len()] = 0;
+            cursor += sym.len() + 1;
+            write_u64(
+                &mut img,
+                rdata_off + ilt_off + idx * 8,
+                u64::from(hint_name_rva),
+            );
+            write_u64(
+                &mut img,
+                rdata_off + iat_off + idx * 8,
+                u64::from(hint_name_rva),
+            );
+            iat_rvas.insert(*sym, rdata_va + (iat_off + idx * 8) as u32);
+        }
+
+        let text_va = 0x1000u32;
+        let mut code = Vec::new();
+        let mut fails: Vec<(usize, u32)> = Vec::new();
+        let emit_rip = |buf: &mut Vec<u8>, prefix: &[u8], target_rva: u32| {
+            buf.extend_from_slice(prefix);
+            let next_rip = text_va + buf.len() as u32 + 4;
+            let disp = (target_rva as i64 - next_rip as i64) as i32;
+            buf.extend_from_slice(&disp.to_le_bytes());
+        };
+        let emit_jcc_fail = |buf: &mut Vec<u8>, fails: &mut Vec<(usize, u32)>, cc: u8, err: u32| {
+            buf.extend_from_slice(&[0x0F, cc, 0, 0, 0, 0]);
+            fails.push((buf.len() - 4, err));
+        };
+
+        // push rbp; push rbx; push r12; sub rsp, 0x20
+        code.extend_from_slice(&[0x55, 0x53, 0x41, 0x54, 0x48, 0x83, 0xEC, 0x20]);
+
+        // FindResourceW(0, 101, 10) -> rbx
+        code.extend_from_slice(&[0x31, 0xC9, 0xBA, 101, 0, 0, 0, 0x41, 0xB8, 10, 0, 0, 0]);
+        emit_rip(&mut code, &[0xFF, 0x15], iat_rvas["FindResourceW"]);
+        code.extend_from_slice(&[0x48, 0x89, 0xC3, 0x48, 0x85, 0xDB]);
+        emit_jcc_fail(&mut code, &mut fails, 0x84, 1);
+
+        // SizeofResource(0, rbx) -> r12d (expect 15)
+        code.extend_from_slice(&[0x31, 0xC9, 0x48, 0x89, 0xDA]);
+        emit_rip(&mut code, &[0xFF, 0x15], iat_rvas["SizeofResource"]);
+        code.extend_from_slice(&[0x41, 0x89, 0xC4, 0x83, 0xF8, payload.len() as u8]);
+        emit_jcc_fail(&mut code, &mut fails, 0x85, 2);
+
+        // LoadResource(0, rbx) -> rbx
+        code.extend_from_slice(&[0x31, 0xC9, 0x48, 0x89, 0xDA]);
+        emit_rip(&mut code, &[0xFF, 0x15], iat_rvas["LoadResource"]);
+        code.extend_from_slice(&[0x48, 0x89, 0xC3, 0x48, 0x85, 0xDB]);
+        emit_jcc_fail(&mut code, &mut fails, 0x84, 3);
+
+        // LockResource(rbx) -> check first 4 bytes == 0x44332211
+        code.extend_from_slice(&[0x48, 0x89, 0xD9]);
+        emit_rip(&mut code, &[0xFF, 0x15], iat_rvas["LockResource"]);
+        code.extend_from_slice(&[0x48, 0x85, 0xC0]);
+        emit_jcc_fail(&mut code, &mut fails, 0x84, 4);
+        code.extend_from_slice(&[0x81, 0x38, 0x11, 0x22, 0x33, 0x44]);
+        emit_jcc_fail(&mut code, &mut fails, 0x85, 5);
+
+        // FreeResource(rbx) -> expect 0
+        code.extend_from_slice(&[0x48, 0x89, 0xD9]);
+        emit_rip(&mut code, &[0xFF, 0x15], iat_rvas["FreeResource"]);
+        code.extend_from_slice(&[0x85, 0xC0]);
+        emit_jcc_fail(&mut code, &mut fails, 0x85, 6);
+
+        // FindResourceW(0, 999, 10) -> expect 0
+        code.extend_from_slice(&[
+            0x31, 0xC9, 0xBA, 0xE7, 0x03, 0x00, 0x00, 0x41, 0xB8, 10, 0, 0, 0,
+        ]);
+        emit_rip(&mut code, &[0xFF, 0x15], iat_rvas["FindResourceW"]);
+        code.extend_from_slice(&[0x48, 0x85, 0xC0]);
+        emit_jcc_fail(&mut code, &mut fails, 0x85, 7);
+
+        // ExitProcess(r12d)
+        code.extend_from_slice(&[0x44, 0x89, 0xE1]);
+        emit_rip(&mut code, &[0xFF, 0x15], iat_rvas["ExitProcess"]);
+
+        for (imm_off, err_code) in fails {
+            let target_rva = text_va + code.len() as u32;
+            let next_rip = text_va + (imm_off as u32) + 4;
+            let disp = (target_rva as i64 - next_rip as i64) as i32;
+            code[imm_off..imm_off + 4].copy_from_slice(&disp.to_le_bytes());
+            code.push(0xB9);
+            code.extend_from_slice(&err_code.to_le_bytes());
+            emit_rip(&mut code, &[0xFF, 0x15], iat_rvas["ExitProcess"]);
+        }
+
+        assert!(code.len() <= 0x200);
+        img[0x400..0x400 + code.len()].copy_from_slice(&code);
+
+        let cfg = ExternalExecConfig {
+            live_gpu: false,
+            host_dx_passthrough: false,
+            ..ExternalExecConfig::default()
+        };
+        let rep = crate::external_exec::execute_external_pe64_bytes(
+            &img,
+            "entry110_rsrc_e2e.exe",
+            "entry110_rsrc_e2e.exe",
+            &cfg,
+        )
+        .expect("Linux64 PE64 primary .rsrc execution succeeds");
+        assert!(rep.native_executed);
+        assert_eq!(rep.guest_exit_code, payload.len() as u32);
+        assert_eq!(rep.wx_violations, 0);
+        assert_eq!(rep.inspection.linux_unresolved_imports, 0);
+
+        // Verify kernel32_rsrc state is cleared after run_native_linux64 exits.
+        unsafe {
+            assert_eq!(
+                al_hle::win64_os_ext::default_os_ext()
+                    .kernel32_rsrc
+                    .find_resource_ex_w(0, 10usize as *const u16, 101usize as *const u16, 0),
+                0
+            );
+        }
     }
 }
