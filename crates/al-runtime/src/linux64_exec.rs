@@ -4357,7 +4357,10 @@ unsafe extern "win64" fn hle_close_handle(h_obj: *mut c_void) -> i32 {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&h);
-    let ok = env.threading.close_handle(h, &env.recorder);
+    let ok = env.threading.close_handle(h, &env.recorder)
+        || al_hle::win64_os_ext::default_os_ext()
+            .godot_batch3
+            .close_power_request_handle(h);
     set_last_error(if ok { 0 } else { ERROR_INVALID_HANDLE });
     if ok {
         set_last_error(0);
@@ -6770,6 +6773,9 @@ unsafe extern "win64" fn hle_destroy_window(hwnd: *mut c_void) -> i32 {
     al_hle::win64_os_ext::default_os_ext()
         .engine_ui
         .note_window_destroyed(h);
+    al_hle::win64_os_ext::default_os_ext()
+        .godot_batch3
+        .note_window_destroyed(h);
     i32::from(env.windows.destroy_window(h, &env.recorder))
 }
 
@@ -7118,7 +7124,22 @@ unsafe extern "win64" fn hle_get_client_rect(hwnd: *mut c_void, rect: *mut [i32;
 }
 
 unsafe extern "win64" fn hle_get_window_rect(hwnd: *mut c_void, rect: *mut [i32; 4]) -> i32 {
-    hle_get_client_rect(hwnd, rect)
+    if hle_get_client_rect(hwnd, rect) == 0 {
+        return 0;
+    }
+    if let Some(tracked) = al_hle::win64_os_ext::default_os_ext()
+        .godot_batch3
+        .window_rect_for(hwnd as usize as u64)
+    {
+        let client = *rect;
+        *rect = [
+            tracked[0],
+            tracked[1],
+            tracked[0].saturating_add(client[2]),
+            tracked[1].saturating_add(client[3]),
+        ];
+    }
+    1
 }
 
 unsafe extern "win64" fn hle_adjust_window_rect(
@@ -7208,14 +7229,17 @@ unsafe extern "win64" fn hle_get_window_long_ptr_w(hwnd: *mut c_void, index: i32
 unsafe extern "win64" fn hle_set_window_pos(
     hwnd: *mut c_void,
     _after: *mut c_void,
-    _x: i32,
-    _y: i32,
+    x: i32,
+    y: i32,
     cx: i32,
     cy: i32,
     flags: u32,
 ) -> i32 {
+    let h = hwnd as usize as u64;
+    al_hle::win64_os_ext::default_os_ext()
+        .godot_batch3
+        .note_window_pos(h, x, y, cx, cy, flags);
     if (flags & 0x0001) == 0 && cx > 0 && cy > 0 {
-        let h = hwnd as usize as u64;
         update_linux_virtual_hwnd_extent(h, cx as u32, cy as u32);
         if let Some(env) = LinuxExecEnv::get_env() {
             let _ = env
@@ -7262,24 +7286,24 @@ unsafe extern "win64" fn hle_get_cursor_pos(pt: *mut [i32; 2]) -> i32 {
     1
 }
 
-unsafe extern "win64" fn hle_screen_to_client(_hwnd: *mut c_void, _pt: *mut [i32; 2]) -> i32 {
-    1
+unsafe extern "win64" fn hle_screen_to_client(hwnd: *mut c_void, pt: *mut [i32; 2]) -> i32 {
+    al_hle::win64_os_ext::godot_batch3::hle_screen_to_client(hwnd, pt)
 }
 
 unsafe extern "win64" fn hle_set_cursor(h_cur: *mut c_void) -> *mut c_void {
-    h_cur
+    al_hle::win64_os_ext::godot_batch3::hle_set_cursor(h_cur)
 }
 
-unsafe extern "win64" fn hle_load_cursor_w(_inst: *mut c_void, _name: *const u16) -> *mut c_void {
-    0x0001_0001usize as *mut c_void
+unsafe extern "win64" fn hle_load_cursor_w(inst: *mut c_void, name: *const u16) -> *mut c_void {
+    al_hle::win64_os_ext::godot_batch3::hle_load_cursor_w(inst, name)
 }
 
 unsafe extern "win64" fn hle_load_icon_w(_inst: *mut c_void, _name: *const u16) -> *mut c_void {
     0x0001_0002usize as *mut c_void
 }
 
-unsafe extern "win64" fn hle_show_cursor(_show: i32) -> i32 {
-    1
+unsafe extern "win64" fn hle_show_cursor(show: i32) -> i32 {
+    al_hle::win64_os_ext::godot_batch3::hle_show_cursor(show)
 }
 
 unsafe extern "win64" fn hle_message_box_w(
@@ -7352,11 +7376,7 @@ struct WinDevModeW {
 }
 
 unsafe extern "win64" fn hle_get_system_metrics(index: i32) -> i32 {
-    match index {
-        0 => 1920,
-        1 => 1080,
-        _ => 0,
-    }
+    al_hle::win64_os_ext::godot_batch3::hle_get_system_metrics(index)
 }
 
 unsafe extern "win64" fn hle_enum_display_settings_w(
@@ -12724,6 +12744,30 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("uxtheme.dll", "FlushMenuThemes"),
     ("uxtheme.dll", "IsThemeActive"),
     ("uxtheme.dll", "IsAppThemed"),
+    ("kernel32.dll", "GetFinalPathNameByHandleW"),
+    ("kernel32.dll", "GetDiskFreeSpaceExW"),
+    ("kernel32.dll", "K32GetProcessMemoryInfo"),
+    ("kernel32.dll", "AddDllDirectory"),
+    ("kernel32.dll", "RemoveDllDirectory"),
+    ("kernel32.dll", "CreatePipe"),
+    ("kernel32.dll", "GetLocaleInfoEx"),
+    ("kernel32.dll", "GetUserDefaultLocaleName"),
+    ("kernel32.dll", "MoveFileExW"),
+    ("kernel32.dll", "PowerCreateRequest"),
+    ("kernel32.dll", "PowerSetRequest"),
+    ("kernel32.dll", "PowerClearRequest"),
+    ("user32.dll", "OpenClipboard"),
+    ("user32.dll", "CloseClipboard"),
+    ("user32.dll", "EmptyClipboard"),
+    ("user32.dll", "GetClipboardData"),
+    ("user32.dll", "SetClipboardData"),
+    ("user32.dll", "ClipCursor"),
+    ("user32.dll", "GetKeyNameTextW"),
+    ("user32.dll", "MapVirtualKeyW"),
+    ("user32.dll", "ToUnicode"),
+    ("user32.dll", "GetKeyboardState"),
+    ("user32.dll", "FlashWindowEx"),
+    ("user32.dll", "GetSystemMetricsForDpi"),
 ];
 
 fn count_linux_wx_violations(mapped: &MappedPe64Image, arena: &ExecutableThunkArena) -> u64 {
@@ -12972,6 +13016,76 @@ struct LinuxCrtHooksGuard;
 impl Drop for LinuxCrtHooksGuard {
     fn drop(&mut self) {
         al_hle::win64_os_ext::crt_gdi_ext::set_runtime_crt_hooks(None);
+    }
+}
+
+fn gb3_hook_resolve_open_file_path(handle: u64) -> Option<PathBuf> {
+    let env = LinuxExecEnv::get_env()?;
+    let entry = env
+        .files
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&handle)
+        .cloned()?;
+    let guard = entry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Some(guard.host_path.clone())
+}
+
+fn gb3_hook_is_open_pipe_handle(handle: u64) -> bool {
+    LinuxExecEnv::get_env().is_some_and(|env| {
+        env.named_pipes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&handle)
+    })
+}
+
+fn gb3_hook_create_pipe_handles() -> Option<(u64, u64)> {
+    let env = LinuxExecEnv::get_env()?;
+    let pipe = Arc::new(LinuxPipeState {
+        buffer: Mutex::new(VecDeque::new()),
+    });
+    let r = env.next_handle.fetch_add(1, Ordering::Relaxed);
+    let w = env.next_handle.fetch_add(1, Ordering::Relaxed);
+    let mut pipes = env
+        .named_pipes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    pipes.insert(r, Arc::clone(&pipe));
+    pipes.insert(w, pipe);
+    Some((r, w))
+}
+
+fn gb3_hook_heap_alloc_size(ptr: *const c_void) -> Option<usize> {
+    let env = LinuxExecEnv::get_env()?;
+    let allocs = env
+        .heap_allocs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    allocs.get(&(ptr as usize)).map(|entry| entry.layout.size())
+}
+
+fn gb3_hook_poll_window_input() {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        pump_virtual_hwnd_events(&env);
+    }
+}
+
+static LINUX_GODOT_BATCH3_HOOKS: al_hle::win64_os_ext::godot_batch3::GodotBatch3RuntimeHooks =
+    al_hle::win64_os_ext::godot_batch3::GodotBatch3RuntimeHooks {
+        resolve_open_file_path: gb3_hook_resolve_open_file_path,
+        is_open_pipe_handle: gb3_hook_is_open_pipe_handle,
+        create_pipe_handles: gb3_hook_create_pipe_handles,
+        heap_alloc_size: gb3_hook_heap_alloc_size,
+        poll_window_input: gb3_hook_poll_window_input,
+    };
+
+struct LinuxGodotBatch3HooksGuard;
+impl Drop for LinuxGodotBatch3HooksGuard {
+    fn drop(&mut self) {
+        al_hle::win64_os_ext::godot_batch3::set_runtime_hooks(None);
     }
 }
 
@@ -13488,6 +13602,8 @@ pub(super) fn run_native_linux64(
     }
     al_hle::win64_os_ext::crt_gdi_ext::set_runtime_crt_hooks(Some(&LINUX_CRT_HOOKS));
     let _crt_hooks_guard = LinuxCrtHooksGuard;
+    al_hle::win64_os_ext::godot_batch3::set_runtime_hooks(Some(&LINUX_GODOT_BATCH3_HOOKS));
+    let _gb3_hooks_guard = LinuxGodotBatch3HooksGuard;
     let _signal_bridge = GuestSignalBridge::install()?;
 
     let run_env = Arc::clone(&env);

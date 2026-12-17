@@ -28,6 +28,7 @@ pub mod bcrypt;
 pub mod crt_gdi_ext;
 pub mod engine_ui_sys;
 pub mod godot_batch2;
+pub mod godot_batch3;
 pub mod mfplat;
 pub mod ole32;
 pub mod shell32;
@@ -75,7 +76,8 @@ pub const NTSTATUS_NOT_FOUND: i32 = 0xC000_0225u32 as i32;
 
 /// Combined per-instance Win64 OS HLE context covering `advapi32`, `bcrypt`, `ole32`/`combase`,
 /// `shell32`/`shlwapi`, `mfplat`, Win64 engine UI/system extensions, standalone `msvcrt`/`gdi32`/`shell32` extensions,
-/// and Godot batch-2 OS extensions (`winmm`, `dbghelp`, `imm32`, `crypt32`, `hid`, `avrt`, `iphlpapi`, `uxtheme`).
+/// Godot batch-2 OS extensions (`winmm`, `dbghelp`, `imm32`, `crypt32`, `hid`, `avrt`, `iphlpapi`, `uxtheme`),
+/// and Godot batch-3 `kernel32`/`user32` extensions.
 #[derive(Debug)]
 pub struct Win64OsExtContext {
     pub advapi32: advapi32::Advapi32State,
@@ -86,6 +88,7 @@ pub struct Win64OsExtContext {
     pub engine_ui: engine_ui_sys::EngineUiSysState,
     pub crt_gdi: crt_gdi_ext::CrtGdiSandboxState,
     pub godot_batch2: godot_batch2::GodotBatch2State,
+    pub godot_batch3: godot_batch3::GodotBatch3State,
     recorder: RwLock<Option<Arc<FlightRecorder>>>,
 }
 
@@ -108,6 +111,7 @@ impl Win64OsExtContext {
             engine_ui: engine_ui_sys::EngineUiSysState::new(),
             crt_gdi: crt_gdi_ext::CrtGdiSandboxState::new(),
             godot_batch2: godot_batch2::GodotBatch2State::new(),
+            godot_batch3: godot_batch3::GodotBatch3State::new(),
             recorder: RwLock::new(None),
         }
     }
@@ -116,16 +120,18 @@ impl Win64OsExtContext {
     pub fn attach_recorder(&self, recorder: Arc<FlightRecorder>) {
         self.engine_ui.attach_recorder(Arc::clone(&recorder));
         self.godot_batch2.attach_recorder(Arc::clone(&recorder));
+        self.godot_batch3.attach_recorder(Arc::clone(&recorder));
         *self
             .recorder
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(recorder);
     }
 
-    /// Attaches a sandboxed [`VfsRouter`] for `PathFileExistsW` and standalone CRT stdio.
+    /// Attaches a sandboxed [`VfsRouter`] for `PathFileExistsW`, `MoveFileExW`, and standalone CRT stdio.
     pub fn attach_vfs(&self, vfs: Arc<VfsRouter>) {
         self.shell.attach_vfs(Arc::clone(&vfs));
-        self.crt_gdi.attach_vfs(vfs);
+        self.crt_gdi.attach_vfs(Arc::clone(&vfs));
+        self.godot_batch3.attach_vfs(vfs);
     }
 
     /// Attaches a [`crate::threading::ThreadingRuntime`] for `CreateEventExA` / `MsgWaitForMultipleObjects`.
@@ -135,19 +141,22 @@ impl Win64OsExtContext {
 
     /// Attaches a [`crate::window::WindowRuntime`] for monitor/focus/DWM/timer integration.
     pub fn attach_windows(&self, windows: Arc<crate::window::WindowRuntime>) {
-        self.engine_ui.attach_windows(windows);
+        self.engine_ui.attach_windows(Arc::clone(&windows));
+        self.godot_batch3.attach_windows(windows);
     }
 
     /// Attaches an optional guest `SetLastError` callback.
     pub fn attach_last_error_setter(&self, setter: Option<fn(u32)>) {
         self.engine_ui.attach_last_error_setter(setter);
         self.godot_batch2.attach_last_error_setter(setter);
+        self.godot_batch3.attach_last_error_setter(setter);
     }
 
     /// Detaches runtime-scoped hooks when guest execution exits.
     pub fn detach_runtime_hooks(&self) {
         self.engine_ui.detach_runtime_hooks();
         self.godot_batch2.detach_runtime_hooks();
+        self.godot_batch3.detach_runtime_hooks();
         *self
             .recorder
             .write()
@@ -405,6 +414,46 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             | "IsThemeActive"
             | "IsAppThemed",
         ) => Some(ImportResolution::HleStubbed),
+        (
+            "kernel32.dll" | "kernelbase.dll",
+            "GetFinalPathNameByHandleW"
+            | "GetDiskFreeSpaceExW"
+            | "K32GetProcessMemoryInfo"
+            | "AddDllDirectory"
+            | "RemoveDllDirectory"
+            | "CreatePipe"
+            | "GetLocaleInfoEx"
+            | "GetUserDefaultLocaleName"
+            | "MoveFileExW"
+            | "PowerCreateRequest"
+            | "PowerSetRequest"
+            | "PowerClearRequest",
+        ) => Some(ImportResolution::HleImplemented),
+        (
+            "user32.dll",
+            "OpenClipboard"
+            | "CloseClipboard"
+            | "EmptyClipboard"
+            | "GetClipboardData"
+            | "SetClipboardData"
+            | "LoadCursorW"
+            | "SetCursor"
+            | "ShowCursor"
+            | "ClipCursor"
+            | "GetKeyNameTextW"
+            | "MapVirtualKeyW"
+            | "ToUnicode"
+            | "GetKeyboardState"
+            | "GetWindowLongPtrW"
+            | "SetWindowLongPtrW"
+            | "SetWindowPos"
+            | "GetClientRect"
+            | "GetWindowRect"
+            | "ScreenToClient"
+            | "FlashWindowEx"
+            | "GetSystemMetrics"
+            | "GetSystemMetricsForDpi",
+        ) => Some(ImportResolution::HleImplemented),
         _ => None,
     }
 }
@@ -423,14 +472,13 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             crt_gdi_ext::lookup_export(&canonical, sym_name)
         }
         "mfplat.dll" => mfplat::lookup_export(sym_name),
-        "comdlg32.dll"
-        | "uiautomationcore.dll"
-        | "user32.dll"
-        | "shcore.dll"
-        | "dwmapi.dll"
-        | "kernel32.dll"
-        | "kernelbase.dll"
-        | "oleaut32.dll" => engine_ui_sys::lookup_export(&canonical, sym_name),
+        "comdlg32.dll" | "uiautomationcore.dll" | "shcore.dll" | "dwmapi.dll" | "oleaut32.dll" => {
+            engine_ui_sys::lookup_export(&canonical, sym_name)
+        }
+        "user32.dll" | "kernel32.dll" | "kernelbase.dll" => {
+            engine_ui_sys::lookup_export(&canonical, sym_name)
+                .or_else(|| godot_batch3::lookup_export(&canonical, sym_name))
+        }
         "winmm.dll" | "dbghelp.dll" | "imm32.dll" | "crypt32.dll" | "hid.dll" | "avrt.dll"
         | "iphlpapi.dll" | "uxtheme.dll" => godot_batch2::lookup_export(&canonical, sym_name),
         _ => None,
