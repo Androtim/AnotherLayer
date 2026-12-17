@@ -1,17 +1,23 @@
 //! Independent read-only PE32+ (PE64) static inspection, `.pdata` AMD-ISA audit,
-//! Win64/GDK HLE import coverage, and optional export/debug/resource CLI (`al-inspect`).
+//! Win64/GDK HLE import coverage, and optional export/debug/resource/load-config/
+//! delay-import CLI (`al-inspect`).
 //!
 //! Reads a local PE64 binary strictly read-only, inspects headers, imports, `.reloc`,
 //! static `.tls`, `.pdata` runtime functions, AMD-specific instructions
 //! (`clzero`, `extrq`, `insertq`, `monitorx`, `mwaitx`), HLE import coverage,
-//! and (when requested via `--exports`, `--debug`, `--resources`, or `--all-pe`)
-//! exports/forwarders, sanitized CodeView `RSDS` debug metadata, and `.rsrc`
-//! version/manifest resources. Optionally exports sanitized JSON / JSONL /
+//! and (when requested via `--exports`, `--debug`, `--resources`, `--load-config`,
+//! `--delay-imports`, or `--all-pe`) exports/forwarders, sanitized CodeView `RSDS`
+//! debug metadata, `.rsrc` version/manifest resources, Load Configuration metadata,
+//! and delay-load import tables. Optionally exports sanitized JSON / JSONL /
 //! OrviaKnowledge v0.1 telemetry without leaking local file paths.
 
 use al_core::{sanitize_label, FlightRecorder, HostCpuFeatures, ProvenanceMetadata, RunKind};
 use al_hle::audit_imports;
 use al_loader::debug_exports::{parse_debug_directory, parse_export_directory, ExportTarget};
+use al_loader::delay_imports::parse_delay_imports as parse_delay_import_directory;
+use al_loader::load_config::{
+    parse_load_config, GuardFlags, LoadConfig64, DEFAULT_SECURITY_COOKIE_64,
+};
 use al_loader::resources::{
     extract_manifest_utf8_in_pe, extract_version_info_in_pe, find_resource_in_pe,
     list_resources_in_pe, resource_directory, ResourceDataEntry, ResourceEntry, ResourceId,
@@ -23,7 +29,7 @@ use al_loader::resources::{
 };
 use al_loader::{
     parse_base_relocations, parse_static_tls, rewrite_amd_isa_in_mapped_image, scan_pdata_amd_isa,
-    Pe64Image,
+    ImportSymbol, Pe64Image,
 };
 use std::collections::BTreeMap;
 use std::env;
@@ -34,8 +40,46 @@ use std::process::ExitCode;
 
 const MAX_PRINTED_EXPORTS: usize = 32;
 const MAX_PRINTED_RESOURCE_TYPES: usize = 24;
+const MAX_PRINTED_DELAY_DLLS: usize = 32;
+const MAX_PRINTED_DELAY_SYMBOLS: usize = 5;
 
-const USAGE: &str = "Usage: al-inspect <pe64-file> [--exports] [--debug] [--resources] [--all-pe] [--json <summary.json>] [--jsonl <flight_log.jsonl>] [--orvia <record.json>]";
+const USAGE: &str = "Usage: al-inspect <pe64-file> [--exports] [--debug] [--resources] [--load-config] [--delay-imports] [--all-pe] [--json <summary.json>] [--jsonl <flight_log.jsonl>] [--orvia <record.json>]";
+
+const GUARD_FLAG_NAMES: &[(u32, &str)] = &[
+    (GuardFlags::CF_INSTRUMENTED, "CF_INSTRUMENTED"),
+    (GuardFlags::CFW_INSTRUMENTED, "CFW_INSTRUMENTED"),
+    (
+        GuardFlags::CF_FUNCTION_TABLE_PRESENT,
+        "CF_FUNCTION_TABLE_PRESENT",
+    ),
+    (GuardFlags::SECURITY_COOKIE_UNUSED, "SECURITY_COOKIE_UNUSED"),
+    (GuardFlags::PROTECT_DELAYLOAD_IAT, "PROTECT_DELAYLOAD_IAT"),
+    (
+        GuardFlags::DELAYLOAD_IAT_IN_ITS_OWN_SECTION,
+        "DELAYLOAD_IAT_IN_ITS_OWN_SECTION",
+    ),
+    (
+        GuardFlags::CF_EXPORT_SUPPRESSION_INFO_PRESENT,
+        "CF_EXPORT_SUPPRESSION_INFO_PRESENT",
+    ),
+    (
+        GuardFlags::CF_ENABLE_EXPORT_SUPPRESSION,
+        "CF_ENABLE_EXPORT_SUPPRESSION",
+    ),
+    (
+        GuardFlags::CF_LONGJUMP_TABLE_PRESENT,
+        "CF_LONGJUMP_TABLE_PRESENT",
+    ),
+    (GuardFlags::RF_INSTRUMENTED, "RF_INSTRUMENTED"),
+    (GuardFlags::RF_ENABLE, "RF_ENABLE"),
+    (GuardFlags::RF_STRICT, "RF_STRICT"),
+    (GuardFlags::RETPOLINE_PRESENT, "RETPOLINE_PRESENT"),
+    (
+        GuardFlags::EH_CONTINUATION_TABLE_PRESENT,
+        "EH_CONTINUATION_TABLE_PRESENT",
+    ),
+    (GuardFlags::XFG_ENABLED, "XFG_ENABLED"),
+];
 
 const RESOURCE_TYPE_LABELS: &[(u32, &str)] = &[
     (RT_CURSOR, "RT_CURSOR"),
@@ -70,6 +114,8 @@ struct CliOptions {
     show_exports: bool,
     show_debug: bool,
     show_resources: bool,
+    show_load_config: bool,
+    show_delay_imports: bool,
 }
 
 fn parse_args() -> Result<CliOptions, String> {
@@ -93,6 +139,8 @@ where
     let mut show_exports = false;
     let mut show_debug = false;
     let mut show_resources = false;
+    let mut show_load_config = false;
+    let mut show_delay_imports = false;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -100,10 +148,14 @@ where
             "--exports" => show_exports = true,
             "--debug" => show_debug = true,
             "--resources" => show_resources = true,
+            "--load-config" => show_load_config = true,
+            "--delay-imports" => show_delay_imports = true,
             "--all-pe" => {
                 show_exports = true;
                 show_debug = true;
                 show_resources = true;
+                show_load_config = true;
+                show_delay_imports = true;
             }
             "--json" => {
                 i += 1;
@@ -142,6 +194,8 @@ where
         show_exports,
         show_debug,
         show_resources,
+        show_load_config,
+        show_delay_imports,
     })
 }
 
@@ -374,6 +428,152 @@ fn append_resources_report(out: &mut String, bytes: &[u8], pe: &Pe64Image) -> Re
     Ok(())
 }
 
+fn format_guard_flags(flags: GuardFlags) -> String {
+    let mut parts: Vec<String> = GUARD_FLAG_NAMES
+        .iter()
+        .filter(|&&(mask, _)| flags.contains(mask))
+        .map(|&(_, label)| label.to_owned())
+        .collect();
+    let extra_stride = (flags.raw() & GuardFlags::CF_FUNCTION_TABLE_SIZE_MASK)
+        >> GuardFlags::CF_FUNCTION_TABLE_SIZE_SHIFT;
+    if extra_stride != 0 {
+        parts.push(format!("CF_FUNCTION_TABLE_EXTRA={extra_stride}"));
+    }
+    if parts.is_empty() {
+        format!("0x{:08x} (none)", flags.raw())
+    } else {
+        format!("0x{:08x} ({})", flags.raw(), parts.join(" | "))
+    }
+}
+
+fn format_security_cookie(bytes: &[u8], pe: &Pe64Image, lc: &LoadConfig64) -> String {
+    match lc.security_cookie {
+        None => "none".to_owned(),
+        Some(0) => "0x0000000000000000 (unused)".to_owned(),
+        Some(va) if !lc.uses_security_cookie() => format!("0x{va:016x} (unused)"),
+        Some(va) if va == DEFAULT_SECURITY_COOKIE_64 => format!("0x{va:016x} (default)"),
+        Some(va) => {
+            let slot_value = lc
+                .security_cookie_rva(pe.optional.image_base)
+                .and_then(|rva| u32::try_from(rva).ok())
+                .and_then(|rva| pe.rva_to_file_offset(rva))
+                .and_then(|off| bytes.get(off..off + 8))
+                .and_then(|slice| slice.try_into().ok())
+                .map(u64::from_le_bytes);
+            match slot_value {
+                Some(val) if val == DEFAULT_SECURITY_COOKIE_64 => {
+                    format!("0x{va:016x} (default=0x{val:016x})")
+                }
+                Some(0) => format!("0x{va:016x} (slot=0x0, unused)"),
+                _ => format!("0x{va:016x}"),
+            }
+        }
+    }
+}
+
+fn append_load_config_report(out: &mut String, bytes: &[u8], pe: &Pe64Image) -> Result<(), String> {
+    let lc = parse_load_config(pe, bytes)
+        .map_err(|err| format!("al-inspect: load config parse error: {err}"))?;
+    let Some(lc) = lc else {
+        let _ = writeln!(out, "  LoadConfig: none");
+        return Ok(());
+    };
+
+    let cookie_desc = format_security_cookie(bytes, pe, &lc);
+    let guard_flags_desc = lc
+        .parsed_guard_flags()
+        .map_or_else(|| "none".to_owned(), format_guard_flags);
+    let cf_count_desc = lc
+        .guard_cf_function_count
+        .map_or_else(|| "none".to_owned(), |c| c.to_string());
+    let dep_load_desc = lc
+        .dependent_load_flags
+        .map_or_else(|| "none".to_owned(), |f| format!("0x{f:04x}"));
+    let se_count_desc = lc
+        .se_handler_count
+        .map_or_else(|| "none".to_owned(), |c| c.to_string());
+
+    let _ = writeln!(
+        out,
+        "  LoadConfig: size={}  security_cookie={cookie_desc}  dependent_load_flags={dep_load_desc}  se_handler_count={se_count_desc}",
+        lc.size
+    );
+    let _ = writeln!(
+        out,
+        "    Guard: guard_flags={guard_flags_desc}  guard_cf_function_count={cf_count_desc}"
+    );
+
+    Ok(())
+}
+
+fn format_import_symbol(symbol: &ImportSymbol) -> String {
+    match symbol {
+        ImportSymbol::ByName { name, .. } => name.clone(),
+        ImportSymbol::ByOrdinal(ordinal) => format!("#{ordinal}"),
+    }
+}
+
+fn append_delay_imports_report(
+    out: &mut String,
+    bytes: &[u8],
+    pe: &Pe64Image,
+) -> Result<(), String> {
+    let descriptors = parse_delay_import_directory(pe, bytes)
+        .map_err(|err| format!("al-inspect: delay-import parse error: {err}"))?;
+    if descriptors.is_empty() {
+        let _ = writeln!(out, "  Delay Imports: none");
+        return Ok(());
+    }
+
+    let total_symbols: usize = descriptors.iter().map(|d| d.entries.len()).sum();
+    let _ = writeln!(
+        out,
+        "  Delay Imports: {} DLLs ({total_symbols} symbols)",
+        descriptors.len()
+    );
+
+    for desc in descriptors.iter().take(MAX_PRINTED_DELAY_DLLS) {
+        let dll_label = if desc.dll_name.is_empty() {
+            "<unnamed>".to_owned()
+        } else {
+            sanitize_label(&desc.dll_name)
+        };
+        let mode = if desc.uses_rva() { "RVA" } else { "VA" };
+        let sym_count = desc.entries.len();
+        let mut sample: Vec<String> = desc
+            .entries
+            .iter()
+            .take(MAX_PRINTED_DELAY_SYMBOLS)
+            .map(|entry| format_import_symbol(&entry.symbol))
+            .collect();
+        if sym_count > MAX_PRINTED_DELAY_SYMBOLS {
+            sample.push(format!(
+                "... +{} more",
+                sym_count - MAX_PRINTED_DELAY_SYMBOLS
+            ));
+        }
+        let sample_desc = if sample.is_empty() {
+            "none".to_owned()
+        } else {
+            sample.join(", ")
+        };
+        let _ = writeln!(
+            out,
+            "    {dll_label} [{mode}]: {sym_count} symbols ({sample_desc})"
+        );
+    }
+
+    if descriptors.len() > MAX_PRINTED_DELAY_DLLS {
+        let _ = writeln!(
+            out,
+            "    ... ({} more DLL(s) omitted; showing first {MAX_PRINTED_DELAY_DLLS})",
+            descriptors.len() - MAX_PRINTED_DELAY_DLLS
+        );
+    }
+
+    Ok(())
+}
+
 fn inspect_pe_bytes(
     bytes: &[u8],
     safe_name: &str,
@@ -490,6 +690,12 @@ fn inspect_pe_bytes(
     if opts.show_resources {
         append_resources_report(&mut out, bytes, &pe)?;
     }
+    if opts.show_load_config {
+        append_load_config_report(&mut out, bytes, &pe)?;
+    }
+    if opts.show_delay_imports {
+        append_delay_imports_report(&mut out, bytes, &pe)?;
+    }
 
     Ok((out, recorder))
 }
@@ -552,14 +758,21 @@ mod tests {
         IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS, IMAGE_DEBUG_TYPE_REPRO,
         IMAGE_DIRECTORY_ENTRY_DEBUG, IMAGE_EXPORT_DIRECTORY_SIZE,
     };
+    use al_loader::delay_imports::{DELAY_IMPORT_DESCRIPTOR_SIZE, DLATTR_RVA};
+    use al_loader::load_config::{
+        IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG, IMAGE_GUARD_CF_FUNCTION_TABLE_PRESENT,
+        IMAGE_GUARD_CF_INSTRUMENTED, IMAGE_GUARD_PROTECT_DELAYLOAD_IAT,
+        IMAGE_GUARD_SECURITY_COOKIE_UNUSED,
+    };
     use al_loader::resources::{
         IMAGE_DIRECTORY_ENTRY_RESOURCE, IMAGE_RESOURCE_DATA_IS_DIRECTORY,
         IMAGE_RESOURCE_NAME_IS_STRING, LANG_EN_US, VFT_DLL, VOS_NT_WINDOWS32, VS_FFI_SIGNATURE,
         VS_FF_PRERELEASE, VS_FIXEDFILEINFO_SIZE,
     };
     use al_loader::{
-        DataDirectory, IMAGE_DIRECTORY_ENTRY_EXPORT, IMAGE_DOS_SIGNATURE, IMAGE_FILE_MACHINE_AMD64,
-        IMAGE_NT_OPTIONAL_HDR64_MAGIC, IMAGE_NT_SIGNATURE,
+        DataDirectory, IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT, IMAGE_DIRECTORY_ENTRY_EXPORT,
+        IMAGE_DOS_SIGNATURE, IMAGE_FILE_MACHINE_AMD64, IMAGE_NT_OPTIONAL_HDR64_MAGIC,
+        IMAGE_NT_SIGNATURE, IMAGE_ORDINAL_FLAG64,
     };
 
     const DOS_LFANEW_OFF: usize = 0x3C;
@@ -630,6 +843,12 @@ mod tests {
             let va = self.cur_va();
             self.buf.extend_from_slice(text.as_bytes());
             self.buf.push(0);
+            va
+        }
+
+        fn push_u64(&mut self, val: u64) -> u32 {
+            let va = self.cur_va();
+            self.buf.extend_from_slice(&val.to_le_bytes());
             va
         }
 
@@ -931,13 +1150,132 @@ mod tests {
         (b.buf, man_blob.len(), manifest_xml.len())
     }
 
-    fn build_synthetic_pe64(
-        rdata: &[u8],
-        rsrc: Option<&[u8]>,
+    struct LoadConfigSpec {
+        size: u32,
+        dependent_load_flags: u16,
+        security_cookie: u64,
+        se_handler_count: u64,
+        guard_cf_function_count: u64,
+        guard_flags: u32,
+    }
+
+    fn append_load_config(b: &mut RdataBuilder, spec: &LoadConfigSpec) -> DataDirectory {
+        b.align4();
+        let (off, va) = b.push_zeroed(spec.size as usize);
+        write_u32(&mut b.buf, off, spec.size);
+        if spec.size >= 80 {
+            write_u16(&mut b.buf, off + 78, spec.dependent_load_flags);
+        }
+        if spec.size >= 96 {
+            write_u64(&mut b.buf, off + 88, spec.security_cookie);
+        }
+        if spec.size >= 112 {
+            write_u64(&mut b.buf, off + 104, spec.se_handler_count);
+        }
+        if spec.size >= 144 {
+            write_u64(&mut b.buf, off + 136, spec.guard_cf_function_count);
+        }
+        if spec.size >= 148 {
+            write_u32(&mut b.buf, off + 144, spec.guard_flags);
+        }
+        DataDirectory {
+            virtual_address: va,
+            size: spec.size,
+        }
+    }
+
+    enum SpecDelaySymbol {
+        Name(u16, &'static str),
+        Ordinal(u16),
+    }
+
+    struct SpecDelayDll {
+        dll_name: &'static str,
+        uses_rva: bool,
+        symbols: Vec<SpecDelaySymbol>,
+    }
+
+    fn append_delay_imports(
+        b: &mut RdataBuilder,
+        image_base: u64,
+        specs: &[SpecDelayDll],
+    ) -> DataDirectory {
+        b.align4();
+        let table_size = (specs.len() + 1) * DELAY_IMPORT_DESCRIPTOR_SIZE;
+        let (table_off, table_va) = b.push_zeroed(table_size);
+
+        for (idx, spec) in specs.iter().enumerate() {
+            let name_va = b.push_c_str(spec.dll_name);
+            b.align4();
+            let (_, hmod_va) = b.push_zeroed(8);
+            let (_, iat_va) = b.push_zeroed((spec.symbols.len() + 1) * 8);
+            let (int_off, int_va) = b.push_zeroed((spec.symbols.len() + 1) * 8);
+
+            for (slot, sym) in spec.symbols.iter().enumerate() {
+                let raw_thunk = match sym {
+                    SpecDelaySymbol::Ordinal(ord) => IMAGE_ORDINAL_FLAG64 | u64::from(*ord),
+                    SpecDelaySymbol::Name(hint, name) => {
+                        b.align4();
+                        let hn_va = b.cur_va();
+                        b.buf.extend_from_slice(&hint.to_le_bytes());
+                        b.buf.extend_from_slice(name.as_bytes());
+                        b.buf.push(0);
+                        if spec.uses_rva {
+                            u64::from(hn_va)
+                        } else {
+                            image_base + u64::from(hn_va)
+                        }
+                    }
+                };
+                write_u64(&mut b.buf, int_off + slot * 8, raw_thunk);
+            }
+
+            let desc_off = table_off + idx * DELAY_IMPORT_DESCRIPTOR_SIZE;
+            let encode_ptr = |rva: u32| -> u32 {
+                if spec.uses_rva {
+                    rva
+                } else {
+                    (image_base as u32).wrapping_add(rva)
+                }
+            };
+            write_u32(
+                &mut b.buf,
+                desc_off,
+                if spec.uses_rva { DLATTR_RVA } else { 0 },
+            );
+            write_u32(&mut b.buf, desc_off + 4, encode_ptr(name_va));
+            write_u32(&mut b.buf, desc_off + 8, encode_ptr(hmod_va));
+            write_u32(&mut b.buf, desc_off + 12, encode_ptr(iat_va));
+            write_u32(&mut b.buf, desc_off + 16, encode_ptr(int_va));
+        }
+
+        DataDirectory {
+            virtual_address: table_va,
+            size: table_size as u32,
+        }
+    }
+
+    #[derive(Default)]
+    struct SyntheticDirs {
+        image_base_opt: Option<u64>,
         export_dir: Option<DataDirectory>,
         debug_dir: Option<DataDirectory>,
+        load_config_dir: Option<DataDirectory>,
+        delay_import_dir: Option<DataDirectory>,
         rsrc_va_opt: Option<u32>,
+    }
+
+    fn build_synthetic_pe64_with_dirs(
+        rdata: &[u8],
+        rsrc: Option<&[u8]>,
+        dirs: SyntheticDirs,
     ) -> Vec<u8> {
+        let image_base = dirs.image_base_opt.unwrap_or(0x0000_0001_8000_0000);
+        let export_dir = dirs.export_dir;
+        let debug_dir = dirs.debug_dir;
+        let load_config_dir = dirs.load_config_dir;
+        let delay_import_dir = dirs.delay_import_dir;
+        let rsrc_va_opt = dirs.rsrc_va_opt;
         let rdata_va = 0x2000u32;
         let rdata_raw_ptr = 0x600u32;
         let rdata_raw_len = align_up(rdata.len(), 0x200);
@@ -978,7 +1316,7 @@ mod tests {
         let opt = coff + COFF_SIZE;
         write_u16(&mut img, opt, IMAGE_NT_OPTIONAL_HDR64_MAGIC);
         write_u32(&mut img, opt + 16, 0x1000);
-        write_u64(&mut img, opt + 24, 0x0000_0001_8000_0000);
+        write_u64(&mut img, opt + 24, image_base);
         write_u32(&mut img, opt + 32, 0x1000);
         write_u32(&mut img, opt + 36, 0x200);
         write_u32(&mut img, opt + 56, size_of_image);
@@ -991,6 +1329,8 @@ mod tests {
             (IMAGE_DIRECTORY_ENTRY_EXPORT, export_dir),
             (IMAGE_DIRECTORY_ENTRY_RESOURCE, rsrc_dir),
             (IMAGE_DIRECTORY_ENTRY_DEBUG, debug_dir),
+            (IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG, load_config_dir),
+            (IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT, delay_import_dir),
         ] {
             if let Some(dir) = dd {
                 write_u32(&mut img, dd_base + idx * 8, dir.virtual_address);
@@ -1030,6 +1370,25 @@ mod tests {
         }
 
         img
+    }
+
+    fn build_synthetic_pe64(
+        rdata: &[u8],
+        rsrc: Option<&[u8]>,
+        export_dir: Option<DataDirectory>,
+        debug_dir: Option<DataDirectory>,
+        rsrc_va_opt: Option<u32>,
+    ) -> Vec<u8> {
+        build_synthetic_pe64_with_dirs(
+            rdata,
+            rsrc,
+            SyntheticDirs {
+                export_dir,
+                debug_dir,
+                rsrc_va_opt,
+                ..SyntheticDirs::default()
+            },
+        )
     }
 
     fn build_rich_synthetic_pe(with_manifest_bom: bool) -> (Vec<u8>, usize, usize) {
@@ -1086,14 +1445,47 @@ mod tests {
             ],
         );
 
+        let image_base = 0x0000_0001_8000_0000u64;
+        let cookie_rva = rdata.push_u64(DEFAULT_SECURITY_COOKIE_64);
+        let load_config_dir = append_load_config(
+            &mut rdata,
+            &LoadConfigSpec {
+                size: 320,
+                dependent_load_flags: 0x0800,
+                security_cookie: image_base + u64::from(cookie_rva),
+                se_handler_count: 0,
+                guard_cf_function_count: 14,
+                guard_flags: IMAGE_GUARD_CF_INSTRUMENTED
+                    | IMAGE_GUARD_CF_FUNCTION_TABLE_PRESENT
+                    | IMAGE_GUARD_PROTECT_DELAYLOAD_IAT,
+            },
+        );
+        let delay_import_dir = append_delay_imports(
+            &mut rdata,
+            image_base,
+            &[SpecDelayDll {
+                dll_name: "dbghelp.dll",
+                uses_rva: true,
+                symbols: vec![
+                    SpecDelaySymbol::Name(0, "SymInitialize"),
+                    SpecDelaySymbol::Ordinal(12),
+                ],
+            }],
+        );
+
         let rsrc_va = 0x4000u32;
         let (rsrc, man_raw_len, man_utf8_len) = build_synthetic_rsrc(rsrc_va, with_manifest_bom);
-        let bytes = build_synthetic_pe64(
+        let bytes = build_synthetic_pe64_with_dirs(
             &rdata.buf,
             Some(&rsrc),
-            Some(export_dir),
-            Some(debug_dir),
-            Some(rsrc_va),
+            SyntheticDirs {
+                image_base_opt: Some(image_base),
+                export_dir: Some(export_dir),
+                debug_dir: Some(debug_dir),
+                load_config_dir: Some(load_config_dir),
+                delay_import_dir: Some(delay_import_dir),
+                rsrc_va_opt: Some(rsrc_va),
+            },
         );
         (bytes, man_raw_len, man_utf8_len)
     }
@@ -1107,6 +1499,8 @@ mod tests {
             show_exports: false,
             show_debug: false,
             show_resources: false,
+            show_load_config: false,
+            show_delay_imports: false,
         }
     }
 
@@ -1117,12 +1511,22 @@ mod tests {
         assert!(!default_opts.show_exports);
         assert!(!default_opts.show_debug);
         assert!(!default_opts.show_resources);
+        assert!(!default_opts.show_load_config);
+        assert!(!default_opts.show_delay_imports);
 
-        let single = parse_args_from(["bin.dll", "--exports", "--resources"])
-            .expect("exports + resources parse");
+        let single = parse_args_from([
+            "bin.dll",
+            "--exports",
+            "--resources",
+            "--load-config",
+            "--delay-imports",
+        ])
+        .expect("exports + resources + load-config + delay-imports parse");
         assert!(single.show_exports);
         assert!(!single.show_debug);
         assert!(single.show_resources);
+        assert!(single.show_load_config);
+        assert!(single.show_delay_imports);
 
         let all = parse_args_from([
             "--all-pe",
@@ -1138,6 +1542,8 @@ mod tests {
         assert!(all.show_exports);
         assert!(all.show_debug);
         assert!(all.show_resources);
+        assert!(all.show_load_config);
+        assert!(all.show_delay_imports);
         assert_eq!(all.json_out, Some(PathBuf::from("summary.json")));
         assert_eq!(all.jsonl_out, Some(PathBuf::from("flight.jsonl")));
         assert_eq!(all.orvia_out, Some(PathBuf::from("orvia.json")));
@@ -1146,6 +1552,8 @@ mod tests {
         assert!(help_err.contains("--exports"));
         assert!(help_err.contains("--debug"));
         assert!(help_err.contains("--resources"));
+        assert!(help_err.contains("--load-config"));
+        assert!(help_err.contains("--delay-imports"));
         assert!(help_err.contains("--all-pe"));
 
         let unknown = parse_args_from(["bin.dll", "--bogus"]).expect_err("unknown flag fails");
@@ -1170,6 +1578,8 @@ mod tests {
         assert!(!report.contains("Resources"));
         assert!(!report.contains("VS_FIXEDFILEINFO"));
         assert!(!report.contains("Manifest (RT_MANIFEST)"));
+        assert!(!report.contains("LoadConfig"));
+        assert!(!report.contains("Delay Imports"));
     }
 
     #[test]
@@ -1296,12 +1706,111 @@ mod tests {
     }
 
     #[test]
+    fn load_config_flag_prints_cookie_guard_flags_and_counts() {
+        let (pe_bytes, _, _) = build_rich_synthetic_pe(false);
+        let opts = CliOptions {
+            show_load_config: true,
+            ..base_opts()
+        };
+        let (report, _) = inspect_pe_bytes(&pe_bytes, "synth_mod.dll", &opts).expect("load_config");
+
+        assert!(report.contains("LoadConfig: size=320"));
+        assert!(report.contains("security_cookie=0x0000000180002"));
+        assert!(report.contains("(default=0x00002b992ddfa232)"));
+        assert!(report.contains("dependent_load_flags=0x0800"));
+        assert!(report.contains("se_handler_count=0"));
+        assert!(report.contains(
+            "guard_flags=0x00001500 (CF_INSTRUMENTED | CF_FUNCTION_TABLE_PRESENT | PROTECT_DELAYLOAD_IAT)"
+        ));
+        assert!(report.contains("guard_cf_function_count=14"));
+
+        let mut rdata = RdataBuilder::new(0x2000, 0x600);
+        let lc_unused = append_load_config(
+            &mut rdata,
+            &LoadConfigSpec {
+                size: 160,
+                dependent_load_flags: 0x0000,
+                security_cookie: 0x0000_0001_8000_9000,
+                se_handler_count: 3,
+                guard_cf_function_count: 0,
+                guard_flags: IMAGE_GUARD_SECURITY_COOKIE_UNUSED,
+            },
+        );
+        let unused_pe = build_synthetic_pe64_with_dirs(
+            &rdata.buf,
+            None,
+            SyntheticDirs {
+                load_config_dir: Some(lc_unused),
+                ..SyntheticDirs::default()
+            },
+        );
+        let (unused_report, _) =
+            inspect_pe_bytes(&unused_pe, "unused.dll", &opts).expect("unused cookie");
+        assert!(unused_report.contains("security_cookie=0x0000000180009000 (unused)"));
+        assert!(unused_report.contains("guard_flags=0x00000800 (SECURITY_COOKIE_UNUSED)"));
+        assert!(unused_report.contains("se_handler_count=3"));
+    }
+
+    #[test]
+    fn delay_imports_flag_prints_rva_va_modes_counts_and_bounded_symbols() {
+        let mut rdata = RdataBuilder::new(0x2000, 0x600);
+        let image_base = 0x0000_0000_1000_0000u64;
+        let delay_dir = append_delay_imports(
+            &mut rdata,
+            image_base,
+            &[
+                SpecDelayDll {
+                    dll_name: "winhttp.dll",
+                    uses_rva: true,
+                    symbols: vec![
+                        SpecDelaySymbol::Name(0, "WinHttpOpen"),
+                        SpecDelaySymbol::Name(1, "WinHttpConnect"),
+                        SpecDelaySymbol::Name(2, "WinHttpOpenRequest"),
+                        SpecDelaySymbol::Name(3, "WinHttpSendRequest"),
+                        SpecDelaySymbol::Name(4, "WinHttpReceiveResponse"),
+                        SpecDelaySymbol::Name(5, "WinHttpReadData"),
+                        SpecDelaySymbol::Ordinal(99),
+                    ],
+                },
+                SpecDelayDll {
+                    dll_name: "legacy.dll",
+                    uses_rva: false,
+                    symbols: vec![SpecDelaySymbol::Name(0, "LegacyDelayCall")],
+                },
+            ],
+        );
+        let pe_bytes = build_synthetic_pe64_with_dirs(
+            &rdata.buf,
+            None,
+            SyntheticDirs {
+                image_base_opt: Some(image_base),
+                delay_import_dir: Some(delay_dir),
+                ..SyntheticDirs::default()
+            },
+        );
+        let opts = CliOptions {
+            show_delay_imports: true,
+            ..base_opts()
+        };
+        let (report, _) = inspect_pe_bytes(&pe_bytes, "delay.dll", &opts).expect("delay_imports");
+
+        assert!(report.contains("Delay Imports: 2 DLLs (8 symbols)"));
+        assert!(report.contains(
+            "winhttp.dll [RVA]: 7 symbols (WinHttpOpen, WinHttpConnect, WinHttpOpenRequest, WinHttpSendRequest, WinHttpReceiveResponse, ... +2 more)"
+        ));
+        assert!(!report.contains("WinHttpReadData"));
+        assert!(report.contains("legacy.dll [VA]: 1 symbols (LegacyDelayCall)"));
+    }
+
+    #[test]
     fn all_pe_handles_absent_directories_and_end_to_end_file_output() {
         let minimal_pe = build_synthetic_pe64(&[0u8; 16], None, None, None, None);
         let all_opts = CliOptions {
             show_exports: true,
             show_debug: true,
             show_resources: true,
+            show_load_config: true,
+            show_delay_imports: true,
             ..base_opts()
         };
         let (minimal_report, _) =
@@ -1309,6 +1818,8 @@ mod tests {
         assert!(minimal_report.contains("Exports: none"));
         assert!(minimal_report.contains("Debug Directory: none"));
         assert!(minimal_report.contains("Resources: none"));
+        assert!(minimal_report.contains("LoadConfig: none"));
+        assert!(minimal_report.contains("Delay Imports: none"));
 
         // End-to-end file read + JSON / JSONL / Orvia export using a clean temp directory.
         let unique_dir =
@@ -1340,6 +1851,9 @@ mod tests {
         assert!(report.contains("pdb=engine_core.pdb"));
         assert!(!report.contains("PrivateDev"));
         assert!(report.contains("file_version=3.1.4.159"));
+        assert!(report.contains("LoadConfig: size=320"));
+        assert!(report.contains("Delay Imports: 1 DLLs (2 symbols)"));
+        assert!(report.contains("dbghelp.dll [RVA]: 2 symbols (SymInitialize, #12)"));
 
         let summary_json = fs::read_to_string(&json_path).expect("read summary json");
         let flight_jsonl = fs::read_to_string(&jsonl_path).expect("read flight jsonl");
