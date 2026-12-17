@@ -1500,8 +1500,11 @@ win64_abi_fn!(hle_read_console_w(
     1
 });
 
-win64_abi_fn!(hle_lc_map_string_w(
-    _locale: u32,
+/// Shared `LCMapStringW` / `LCMapStringEx` implementation.
+///
+/// # Safety
+/// `lp_src_str` and `lp_dest_str` must be valid guest buffers matching `cch_src` and `cch_dest`.
+pub(crate) unsafe fn lc_map_string_w_impl(
     dw_map_flags: u32,
     lp_src_str: *const u16,
     cch_src: i32,
@@ -1509,7 +1512,6 @@ win64_abi_fn!(hle_lc_map_string_w(
     cch_dest: i32,
 ) -> i32 {
     let st = &default_os_ext().sdl3_raylib_wgpu;
-    st.record_call(KERNEL32_DLL, "LCMapStringW", HleCallDisposition::Handled);
     if cch_src == 0 || cch_dest < 0 || !is_valid_guest_ptr(lp_src_str) {
         st.set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
@@ -1616,6 +1618,19 @@ win64_abi_fn!(hle_lc_map_string_w(
     unsafe { ptr::copy_nonoverlapping(out.as_ptr(), lp_dest_str, out.len()) };
     st.set_last_error(ERROR_SUCCESS);
     needed
+}
+
+win64_abi_fn!(hle_lc_map_string_w(
+    _locale: u32,
+    dw_map_flags: u32,
+    lp_src_str: *const u16,
+    cch_src: i32,
+    lp_dest_str: *mut u16,
+    cch_dest: i32,
+) -> i32 {
+    let st = &default_os_ext().sdl3_raylib_wgpu;
+    st.record_call(KERNEL32_DLL, "LCMapStringW", HleCallDisposition::Handled);
+    unsafe { lc_map_string_w_impl(dw_map_flags, lp_src_str, cch_src, lp_dest_str, cch_dest) }
 });
 
 fn compare_str_order(a: &str, b: &str, ignore_case: bool) -> i32 {
@@ -3439,6 +3454,7 @@ pub(super) fn classify_export(canonical_dll: &str, sym: &str) -> Option<ImportRe
             | "SetPixel",
         ) => Some(ImportResolution::HleImplemented),
         (GDI32_DLL, "GetICMProfileW") => Some(ImportResolution::HleStubbed),
+        ("ntdll.dll", "RtlPcToFileHeader") => Some(ImportResolution::HleImplemented),
         (
             KERNEL32_DLL | "kernelbase.dll",
             "SetThreadExecutionState"
@@ -3591,7 +3607,7 @@ pub(super) fn lookup_export(canonical_dll: &str, sym: &str) -> Option<u64> {
         (KERNEL32_DLL | "kernelbase.dll", "SystemTimeToTzSpecificLocalTime") => {
             hle_system_time_to_tz_specific_local_time as *const () as usize
         }
-        (KERNEL32_DLL | "kernelbase.dll", "RtlPcToFileHeader") => {
+        (KERNEL32_DLL | "kernelbase.dll" | "ntdll.dll", "RtlPcToFileHeader") => {
             hle_rtl_pc_to_file_header as *const () as usize
         }
         (KERNEL32_DLL | "kernelbase.dll", "GetLocaleInfoA") => {

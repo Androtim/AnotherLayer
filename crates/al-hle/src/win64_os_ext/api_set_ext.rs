@@ -138,7 +138,7 @@ struct SidAlloc {
 // SAFETY: SID blocks are allocated on the Rust heap and accessed exclusively under `Mutex`.
 unsafe impl Send for SidAlloc {}
 
-fn build_sid_bytes(authority: [u8; 6], sub_authorities: &[u32]) -> Vec<u8> {
+pub(crate) fn build_sid_bytes(authority: [u8; 6], sub_authorities: &[u32]) -> Vec<u8> {
     let count = sub_authorities.len().min(15);
     let mut out = Vec::with_capacity(8 + count * 4);
     out.push(1);
@@ -150,21 +150,21 @@ fn build_sid_bytes(authority: [u8; 6], sub_authorities: &[u32]) -> Vec<u8> {
     out
 }
 
-fn synthetic_user_sid() -> Vec<u8> {
+pub(crate) fn synthetic_user_sid() -> Vec<u8> {
     build_sid_bytes(
         [0, 0, 0, 0, 0, 5],
         &[21, 0x414C_0001, 0x414C_0002, 0x414C_0003, 1001],
     )
 }
 
-fn synthetic_primary_group_sid() -> Vec<u8> {
+pub(crate) fn synthetic_primary_group_sid() -> Vec<u8> {
     build_sid_bytes(
         [0, 0, 0, 0, 0, 5],
         &[21, 0x414C_0001, 0x414C_0002, 0x414C_0003, 513],
     )
 }
 
-fn synthetic_everyone_sid() -> Vec<u8> {
+pub(crate) fn synthetic_everyone_sid() -> Vec<u8> {
     build_sid_bytes([0, 0, 0, 0, 0, 1], &[0])
 }
 
@@ -180,7 +180,7 @@ fn synthetic_medium_integrity_sid() -> Vec<u8> {
     build_sid_bytes([0, 0, 0, 0, 0, 16], &[0x2000])
 }
 
-unsafe fn parse_guest_sid(p_sid: *const c_void) -> Option<([u8; 6], Vec<u32>)> {
+pub(crate) unsafe fn parse_guest_sid(p_sid: *const c_void) -> Option<([u8; 6], Vec<u32>)> {
     if !is_valid_guest_ptr(p_sid) {
         return None;
     }
@@ -816,6 +816,19 @@ impl ApiSetExtState {
             HleCallDisposition::Stubbed,
         );
         E_NOINTERFACE
+    }
+
+    /// Allocates a synthetic token handle tracked alongside `OpenProcessToken` handles.
+    pub(crate) fn alloc_synthetic_token(&self, desired_access: u32) -> *mut c_void {
+        let handle = self
+            .next_token_handle
+            .fetch_add(1, Ordering::Relaxed)
+            .max(TOKEN_HANDLE_BASE);
+        self.tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(handle, TokenEntry { desired_access });
+        handle as *mut c_void
     }
 
     /// `OpenProcessToken`.

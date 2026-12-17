@@ -1017,33 +1017,24 @@ pub fn scan_integer_token(slice: &[u8], radix_req: u32) -> Option<(i64, usize)> 
     Some((val, k))
 }
 
-batch4_abi_fn!(pub hle_crt_sscanf(
+/// Shared `sscanf` / `__stdio_common_vsscanf` core scanner.
+///
+/// # Safety
+/// `src` and `fmt` must be valid guest NUL-terminated strings, and `next_arg` must
+/// yield valid destination pointers corresponding to format specifiers.
+pub(crate) unsafe fn sscanf_impl(
     src: *const u8,
+    max_src_bytes: usize,
     fmt: *const u8,
-    a1: u64,
-    a2: u64,
-    a3: u64,
-    a4: u64,
-    a5: u64,
-    a6: u64,
-    a7: u64,
-    a8: u64,
+    mut next_ptr: impl FnMut() -> Option<*mut c_void>,
 ) -> i32 {
     let ctx = &default_os_ext().godot_batch4;
-    let (Some(src_str), Some(fmt_str)) = (
-        unsafe { read_cstr_bounded(src, 65_536) },
-        unsafe { read_cstr_bounded(fmt, 8_192) },
-    ) else {
+    let bounded_src = max_src_bytes.min(65_536);
+    let (Some(src_str), Some(fmt_str)) = (unsafe { read_cstr_bounded(src, bounded_src) }, unsafe {
+        read_cstr_bounded(fmt, 8_192)
+    }) else {
         ctx.set_errno(EINVAL);
         return -1;
-    };
-
-    let args = [a1, a2, a3, a4, a5, a6, a7, a8];
-    let mut arg_idx = 0usize;
-    let mut next_ptr = || -> Option<*mut c_void> {
-        let val = args.get(arg_idx).copied()?;
-        arg_idx += 1;
-        Some(val as usize as *mut c_void)
     };
 
     let s = src_str.as_bytes();
@@ -1108,7 +1099,10 @@ batch4_abi_fn!(pub hle_crt_sscanf(
         let mut width: Option<usize> = None;
         while fi < f.len() && f[fi].is_ascii_digit() {
             let cur = width.unwrap_or(0);
-            width = Some(cur.saturating_mul(10).saturating_add(usize::from(f[fi] - b'0')));
+            width = Some(
+                cur.saturating_mul(10)
+                    .saturating_add(usize::from(f[fi] - b'0')),
+            );
             fi += 1;
         }
 
@@ -1305,6 +1299,29 @@ batch4_abi_fn!(pub hle_crt_sscanf(
     }
 
     assigned
+}
+
+batch4_abi_fn!(pub hle_crt_sscanf(
+    src: *const u8,
+    fmt: *const u8,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+    a7: u64,
+    a8: u64,
+) -> i32 {
+    let args = [a1, a2, a3, a4, a5, a6, a7, a8];
+    let mut arg_idx = 0usize;
+    unsafe {
+        sscanf_impl(src, 65_536, fmt, || {
+            let val = args.get(arg_idx).copied()?;
+            arg_idx += 1;
+            Some(val as usize as *mut c_void)
+        })
+    }
 });
 
 batch4_abi_fn!(pub hle_crt_toupper(c: i32) -> i32 {
@@ -2288,7 +2305,9 @@ pub(super) fn lookup_export(dll: &str, sym: &str) -> Option<u64> {
         (MSVCRT_DLL | UCRTBASE_DLL, "isalpha") => hle_crt_isalpha as *const () as usize,
         (MSVCRT_DLL | UCRTBASE_DLL, "isalnum") => hle_crt_isalnum as *const () as usize,
         (MSVCRT_DLL | UCRTBASE_DLL, "strrchr") => hle_crt_strrchr as *const () as usize,
-        (MSVCRT_DLL | UCRTBASE_DLL, "strstr") => hle_crt_strstr as *const () as usize,
+        (MSVCRT_DLL | UCRTBASE_DLL | "vcruntime140.dll", "strstr") => {
+            hle_crt_strstr as *const () as usize
+        }
         (MSVCRT_DLL | UCRTBASE_DLL, "_strnicmp" | "strnicmp") => {
             hle_crt_strnicmp as *const () as usize
         }

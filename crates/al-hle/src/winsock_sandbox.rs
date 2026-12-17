@@ -56,6 +56,16 @@ pub const WSANOTINITIALISED: i32 = 10093;
 pub const FIONREAD: i32 = 0x4004_667F;
 pub const FIONBIO: i32 = 0x8004_667Eu32 as i32;
 
+/// `WSAPoll` event bitmask constants (WinSock2.h).
+pub const POLLRDNORM: i16 = 0x0100;
+pub const POLLRDBAND: i16 = 0x0200;
+pub const POLLIN: i16 = POLLRDNORM | POLLRDBAND;
+pub const POLLWRNORM: i16 = 0x0010;
+pub const POLLOUT: i16 = POLLWRNORM;
+pub const POLLERR: i16 = 0x0001;
+pub const POLLHUP: i16 = 0x0002;
+pub const POLLNVAL: i16 = 0x0004;
+
 /// `WSADATA` summary returned by `WSAStartup`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WsaDataInfo {
@@ -1013,32 +1023,13 @@ impl WinsockSandbox {
             let mut w_out = Vec::new();
             let mut e_out = Vec::new();
             for &s in read {
-                if let Some(st) = g.sockets.get(&s) {
-                    let ready = (st.listening && !st.accept_queue.is_empty())
-                        || !st.udp_inbox.is_empty()
-                        || st.rx_stream.as_ref().is_some_and(|rx| {
-                            rx.closed.load(Ordering::Acquire)
-                                || !rx
-                                    .buf
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .is_empty()
-                        });
-                    if ready {
-                        r_out.push(s);
-                    }
+                if g.sockets.get(&s).is_some_and(Self::is_socket_readable) {
+                    r_out.push(s);
                 }
             }
             for &s in write {
-                if let Some(st) = g.sockets.get(&s) {
-                    let ready = st.sock_type == SOCK_DGRAM
-                        || st
-                            .tx_stream
-                            .as_ref()
-                            .is_some_and(|tx| !tx.closed.load(Ordering::Acquire));
-                    if ready {
-                        w_out.push(s);
-                    }
+                if g.sockets.get(&s).is_some_and(Self::is_socket_writable) {
+                    w_out.push(s);
                 }
             }
             for &s in except {
@@ -1065,6 +1056,105 @@ impl WinsockSandbox {
                             write: w_out,
                             except: e_out,
                         });
+                    }
+                    r.min(Duration::from_millis(50))
+                }
+                None => Duration::from_millis(50),
+            };
+            let (next, _) = self
+                .cv
+                .wait_timeout(g, rem)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g = next;
+        }
+    }
+
+    fn is_socket_readable(st: &SandboxSocketState) -> bool {
+        (st.listening && !st.accept_queue.is_empty())
+            || !st.udp_inbox.is_empty()
+            || st.rx_stream.as_ref().is_some_and(|rx| {
+                rx.closed.load(Ordering::Acquire)
+                    || !rx
+                        .buf
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_empty()
+            })
+    }
+
+    fn is_socket_writable(st: &SandboxSocketState) -> bool {
+        st.sock_type == SOCK_DGRAM
+            || st
+                .tx_stream
+                .as_ref()
+                .is_some_and(|tx| !tx.closed.load(Ordering::Acquire))
+    }
+
+    /// `WSAPoll(...)` shim evaluating `(fd, events)` tuples and writing `revents`.
+    pub fn poll(
+        &self,
+        entries: &mut [(u64, i16, i16)],
+        timeout_ms: i32,
+        recorder: &FlightRecorder,
+    ) -> Result<i32, i32> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        recorder.record_hle_call(WS2_32_DLL, "WSAPoll", HleCallDisposition::Handled);
+        if g.wsa_refcount == 0 {
+            self.set_last_error(WSANOTINITIALISED);
+            return Err(WSANOTINITIALISED);
+        }
+        let deadline = if timeout_ms < 0 {
+            None
+        } else {
+            Some(Instant::now() + Duration::from_millis(timeout_ms as u64))
+        };
+        loop {
+            let mut ready_count = 0i32;
+            for (fd, events, revents) in entries.iter_mut() {
+                *revents = 0;
+                if *fd == INVALID_SOCKET {
+                    continue;
+                }
+                let Some(st) = g.sockets.get(fd) else {
+                    *revents = POLLNVAL;
+                    ready_count += 1;
+                    continue;
+                };
+                let mut ev = 0i16;
+                if (*events & POLLIN) != 0 && Self::is_socket_readable(st) {
+                    ev |= *events & POLLIN;
+                }
+                if (*events & POLLOUT) != 0 && Self::is_socket_writable(st) {
+                    ev |= *events & POLLOUT;
+                }
+                if st.connect_failed {
+                    ev |= POLLERR;
+                }
+                if st
+                    .rx_stream
+                    .as_ref()
+                    .is_some_and(|rx| rx.closed.load(Ordering::Acquire))
+                {
+                    ev |= POLLHUP;
+                }
+                *revents = ev;
+                if ev != 0 {
+                    ready_count += 1;
+                }
+            }
+            if ready_count > 0 || timeout_ms == 0 {
+                self.set_last_error(WSA_SUCCESS);
+                return Ok(ready_count);
+            }
+            let rem = match deadline {
+                Some(dl) => {
+                    let r = dl.saturating_duration_since(Instant::now());
+                    if r.is_zero() {
+                        self.set_last_error(WSA_SUCCESS);
+                        return Ok(0);
                     }
                     r.min(Duration::from_millis(50))
                 }

@@ -78,6 +78,7 @@ thread_local! {
     static TLS_ERRNO: Cell<i32> = const { Cell::new(0) };
     static TLS_LAST_ERROR: Cell<u32> = const { Cell::new(0) };
     static TLS_RAND_STATE: Cell<u64> = const { Cell::new(0) };
+    static TLS_STRTOK_NEXT: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1834,10 +1835,24 @@ ucrt_abi_fn!(pub hle_crt_fmax(x: f64, y: f64) -> f64 {
     x.max(y)
 });
 
+ucrt_abi_fn!(pub hle_crt_fmaxf(x: f32, y: f32) -> f32 {
+    default_os_ext()
+        .ucrt_cli_ext
+        .record_call(UCRTBASE_DLL, "fmaxf", HleCallDisposition::Handled);
+    x.max(y)
+});
+
 ucrt_abi_fn!(pub hle_crt_fmin(x: f64, y: f64) -> f64 {
     default_os_ext()
         .ucrt_cli_ext
         .record_call(UCRTBASE_DLL, "fmin", HleCallDisposition::Handled);
+    x.min(y)
+});
+
+ucrt_abi_fn!(pub hle_crt_fminf(x: f32, y: f32) -> f32 {
+    default_os_ext()
+        .ucrt_cli_ext
+        .record_call(UCRTBASE_DLL, "fminf", HleCallDisposition::Handled);
     x.min(y)
 });
 
@@ -2586,6 +2601,37 @@ ucrt_abi_fn!(pub hle_crt_stdio_common_vfprintf(
     }
 });
 
+ucrt_abi_fn!(pub hle_crt_stdio_common_vsscanf(
+    _options: u64,
+    buffer: *const u8,
+    buffer_count: usize,
+    format: *const u8,
+    _locale: *mut c_void,
+    arglist: *const u64,
+) -> i32 {
+    let st = &default_os_ext().ucrt_cli_ext;
+    st.record_call(
+        UCRTBASE_DLL,
+        "__stdio_common_vsscanf",
+        HleCallDisposition::Handled,
+    );
+    if !is_valid_guest_ptr(buffer) || !is_valid_guest_ptr(format) {
+        st.set_errno(EINVAL);
+        return -1;
+    }
+    let mut arg_idx = 0usize;
+    unsafe {
+        super::godot_batch4::sscanf_impl(buffer, buffer_count, format, || {
+            if !is_valid_guest_ptr(arglist) {
+                return None;
+            }
+            let val = ptr::read_unaligned(arglist.add(arg_idx));
+            arg_idx += 1;
+            Some(val as usize as *mut c_void)
+        })
+    }
+});
+
 ucrt_abi_fn!(pub hle_crt_stdio_common_vsprintf(
     options: u64,
     buffer: *mut u8,
@@ -2708,6 +2754,21 @@ ucrt_abi_fn!(pub hle_crt_clearerr(stream: *mut c_void) -> () {
 
 // ---- 10. UCRT String Functions (strspn, wcsnlen) ----
 
+unsafe fn build_delim_table(control_ptr: *const u8) -> [bool; 256] {
+    let mut table = [false; 256];
+    let mut idx = 0usize;
+    loop {
+        // SAFETY: `control_ptr` is NUL-terminated.
+        let b = unsafe { *control_ptr.add(idx) };
+        if b == 0 {
+            break;
+        }
+        table[usize::from(b)] = true;
+        idx += 1;
+    }
+    table
+}
+
 ucrt_abi_fn!(pub hle_crt_strspn(str_ptr: *const u8, control_ptr: *const u8) -> usize {
     default_os_ext()
         .ucrt_cli_ext
@@ -2715,17 +2776,7 @@ ucrt_abi_fn!(pub hle_crt_strspn(str_ptr: *const u8, control_ptr: *const u8) -> u
     if !is_valid_guest_ptr(str_ptr) || !is_valid_guest_ptr(control_ptr) {
         return 0;
     }
-    let mut table = [false; 256];
-    let mut c_idx = 0usize;
-    loop {
-        // SAFETY: `control_ptr` is NUL-terminated.
-        let b = unsafe { *control_ptr.add(c_idx) };
-        if b == 0 {
-            break;
-        }
-        table[usize::from(b)] = true;
-        c_idx += 1;
-    }
+    let table = unsafe { build_delim_table(control_ptr) };
     let mut s_idx = 0usize;
     loop {
         // SAFETY: `str_ptr` is NUL-terminated.
@@ -2734,6 +2785,56 @@ ucrt_abi_fn!(pub hle_crt_strspn(str_ptr: *const u8, control_ptr: *const u8) -> u
             return s_idx;
         }
         s_idx += 1;
+    }
+});
+
+ucrt_abi_fn!(pub hle_crt_strtok(str_ptr: *mut u8, delim_ptr: *const u8) -> *mut u8 {
+    let st = &default_os_ext().ucrt_cli_ext;
+    st.record_call(MSVCRT_DLL, "strtok", HleCallDisposition::Handled);
+    if !is_valid_guest_ptr(delim_ptr) {
+        st.set_errno(EINVAL);
+        return ptr::null_mut();
+    }
+    let mut cur = if !str_ptr.is_null() {
+        if !is_valid_guest_mut_ptr(str_ptr) {
+            st.set_errno(EINVAL);
+            return ptr::null_mut();
+        }
+        str_ptr
+    } else {
+        let saved = TLS_STRTOK_NEXT.with(Cell::get);
+        if saved == 0 {
+            return ptr::null_mut();
+        }
+        saved as *mut u8
+    };
+    let table = unsafe { build_delim_table(delim_ptr) };
+    loop {
+        // SAFETY: `cur` points within a valid NUL-terminated guest C string.
+        let b = unsafe { *cur };
+        if b == 0 {
+            TLS_STRTOK_NEXT.with(|c| c.set(0));
+            return ptr::null_mut();
+        }
+        if !table[usize::from(b)] {
+            break;
+        }
+        cur = unsafe { cur.add(1) };
+    }
+    let token_start = cur;
+    loop {
+        // SAFETY: `cur` advances within the same NUL-terminated buffer.
+        let b = unsafe { *cur };
+        if b == 0 {
+            TLS_STRTOK_NEXT.with(|c| c.set(0));
+            return token_start;
+        }
+        if table[usize::from(b)] {
+            unsafe { *cur = 0 };
+            TLS_STRTOK_NEXT.with(|c| c.set(unsafe { cur.add(1) } as usize));
+            return token_start;
+        }
+        cur = unsafe { cur.add(1) };
     }
 });
 
@@ -3017,7 +3118,9 @@ pub fn classify_export(canonical_dll: &str, sym: &str) -> Option<ImportResolutio
             | "expm1"
             | "fdim"
             | "fmax"
+            | "fmaxf"
             | "fmin"
+            | "fminf"
             | "frexp"
             | "logb"
             | "modf"
@@ -3029,10 +3132,12 @@ pub fn classify_export(canonical_dll: &str, sym: &str) -> Option<ImportResolutio
             | "raise"
             | "__stdio_common_vfprintf"
             | "__stdio_common_vsprintf"
+            | "__stdio_common_vsscanf"
             | "_isatty"
             | "_setmode"
             | "clearerr"
             | "strspn"
+            | "strtok"
             | "wcsnlen"
             | "__daylight"
             | "__timezone"
@@ -3080,7 +3185,9 @@ pub(super) fn lookup_export(canonical_dll: &str, sym: &str) -> Option<u64> {
         (UCRTBASE_DLL | MSVCRT_DLL, "expm1") => hle_crt_expm1 as *const () as usize,
         (UCRTBASE_DLL | MSVCRT_DLL, "fdim") => hle_crt_fdim as *const () as usize,
         (UCRTBASE_DLL | MSVCRT_DLL, "fmax") => hle_crt_fmax as *const () as usize,
+        (UCRTBASE_DLL | MSVCRT_DLL, "fmaxf") => hle_crt_fmaxf as *const () as usize,
         (UCRTBASE_DLL | MSVCRT_DLL, "fmin") => hle_crt_fmin as *const () as usize,
+        (UCRTBASE_DLL | MSVCRT_DLL, "fminf") => hle_crt_fminf as *const () as usize,
         (UCRTBASE_DLL | MSVCRT_DLL, "frexp") => hle_crt_frexp as *const () as usize,
         (UCRTBASE_DLL | MSVCRT_DLL, "logb") => hle_crt_logb as *const () as usize,
         (UCRTBASE_DLL | MSVCRT_DLL, "modf") => hle_crt_modf as *const () as usize,
@@ -3098,10 +3205,14 @@ pub(super) fn lookup_export(canonical_dll: &str, sym: &str) -> Option<u64> {
         (UCRTBASE_DLL | MSVCRT_DLL, "__stdio_common_vsprintf") => {
             hle_crt_stdio_common_vsprintf as *const () as usize
         }
+        (UCRTBASE_DLL | MSVCRT_DLL, "__stdio_common_vsscanf") => {
+            hle_crt_stdio_common_vsscanf as *const () as usize
+        }
         (UCRTBASE_DLL | MSVCRT_DLL, "_isatty") => hle_crt_isatty as *const () as usize,
         (UCRTBASE_DLL | MSVCRT_DLL, "_setmode") => hle_crt_setmode as *const () as usize,
         (UCRTBASE_DLL | MSVCRT_DLL, "clearerr") => hle_crt_clearerr as *const () as usize,
         (UCRTBASE_DLL | MSVCRT_DLL, "strspn") => hle_crt_strspn as *const () as usize,
+        (UCRTBASE_DLL | MSVCRT_DLL, "strtok") => hle_crt_strtok as *const () as usize,
         (UCRTBASE_DLL | MSVCRT_DLL, "wcsnlen") => hle_crt_wcsnlen as *const () as usize,
         (UCRTBASE_DLL | MSVCRT_DLL, "__daylight") => hle_crt_fn_daylight as *const () as usize,
         (UCRTBASE_DLL | MSVCRT_DLL, "__timezone") => hle_crt_fn_timezone as *const () as usize,
@@ -3416,5 +3527,41 @@ mod tests {
             .insert(SIG_INT, test_signal_cb as *const () as usize);
         assert_eq!(unsafe { hle_crt_raise(SIG_INT) }, 0);
         assert_eq!(SIGNAL_HIT.load(Ordering::SeqCst), SIG_INT);
+    }
+
+    #[test]
+    fn fmaxf_fminf_strtok_and_vsscanf_work() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        unsafe {
+            assert_eq!(hle_crt_fmaxf(1.5, 3.25), 3.25);
+            assert_eq!(hle_crt_fmaxf(f32::NAN, 2.0), 2.0);
+            assert_eq!(hle_crt_fminf(1.5, 3.25), 1.5);
+            assert_eq!(hle_crt_fminf(f32::NAN, 2.0), 2.0);
+
+            let mut buf = *b"alpha,beta,,gamma\0";
+            let t1 = hle_crt_strtok(buf.as_mut_ptr(), c",".as_ptr().cast());
+            assert_eq!(read_cstr_bounded(t1, 16).as_deref(), Some("alpha"));
+            let t2 = hle_crt_strtok(ptr::null_mut(), c",".as_ptr().cast());
+            assert_eq!(read_cstr_bounded(t2, 16).as_deref(), Some("beta"));
+            let t3 = hle_crt_strtok(ptr::null_mut(), c",".as_ptr().cast());
+            assert_eq!(read_cstr_bounded(t3, 16).as_deref(), Some("gamma"));
+            assert!(hle_crt_strtok(ptr::null_mut(), c",".as_ptr().cast()).is_null());
+
+            let mut maj = 0i32;
+            let mut min = 0i32;
+            let args = [&raw mut maj as usize as u64, &raw mut min as usize as u64];
+            let matched = hle_crt_stdio_common_vsscanf(
+                0,
+                c"3.5".as_ptr().cast(),
+                usize::MAX,
+                c"%d.%d".as_ptr().cast(),
+                ptr::null_mut(),
+                args.as_ptr(),
+            );
+            assert_eq!(matched, 2);
+            assert_eq!((maj, min), (3, 5));
+        }
     }
 }

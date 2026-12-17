@@ -15756,6 +15756,47 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("ucrtbase.dll", "_mkgmtime64"),
     ("ucrtbase.dll", "_mktime64"),
     ("ucrtbase.dll", "rand_s"),
+    // Entry #139: glfw3.dll, fd.exe, bat.exe, duckdb.exe 100% standalone Linux HLE coverage
+    ("vcruntime140.dll", "strstr"),
+    ("ucrtbase.dll", "__stdio_common_vsscanf"),
+    ("ucrtbase.dll", "fmaxf"),
+    ("ucrtbase.dll", "fminf"),
+    ("msvcrt.dll", "strtok"),
+    ("ntdll.dll", "RtlPcToFileHeader"),
+    ("advapi32.dll", "IsValidSid"),
+    ("advapi32.dll", "GetSidIdentifierAuthority"),
+    ("advapi32.dll", "EqualSid"),
+    ("advapi32.dll", "IsWellKnownSid"),
+    ("advapi32.dll", "ImpersonateSelf"),
+    ("advapi32.dll", "OpenThreadToken"),
+    ("advapi32.dll", "MapGenericMask"),
+    ("advapi32.dll", "GetNamedSecurityInfoW"),
+    ("advapi32.dll", "AccessCheck"),
+    ("kernel32.dll", "GetConsoleCP"),
+    ("kernel32.dll", "GetNumberOfConsoleInputEvents"),
+    ("kernel32.dll", "ReadConsoleInputW"),
+    ("kernel32.dll", "CreateConsoleScreenBuffer"),
+    ("kernel32.dll", "SetConsoleActiveScreenBuffer"),
+    ("kernel32.dll", "SetConsoleCursorPosition"),
+    ("kernel32.dll", "SetConsoleCursorInfo"),
+    ("kernel32.dll", "SetConsoleWindowInfo"),
+    ("kernel32.dll", "FillConsoleOutputCharacterA"),
+    ("kernel32.dll", "FillConsoleOutputAttribute"),
+    ("kernel32.dll", "CompareObjectHandles"),
+    ("kernel32.dll", "GetPhysicallyInstalledSystemMemory"),
+    ("kernel32.dll", "HeapQueryInformation"),
+    ("kernel32.dll", "VirtualLock"),
+    ("kernel32.dll", "GetVolumeInformationByHandleW"),
+    ("kernel32.dll", "GetUserDefaultLCID"),
+    ("kernel32.dll", "IsValidLocale"),
+    ("kernel32.dll", "EnumSystemLocalesW"),
+    ("kernel32.dll", "LCMapStringEx"),
+    ("rstrtmgr.dll", "RmStartSession"),
+    ("rstrtmgr.dll", "RmRegisterResources"),
+    ("rstrtmgr.dll", "RmGetList"),
+    ("rstrtmgr.dll", "RmEndSession"),
+    ("ws2_32.dll", "WSASocketW"),
+    ("ws2_32.dll", "WSAPoll"),
 ];
 
 fn count_linux_wx_violations(mapped: &MappedPe64Image, arena: &ExecutableThunkArena) -> u64 {
@@ -17200,6 +17241,15 @@ impl Drop for LinuxUcrtCliHooksGuard {
     }
 }
 
+fn cli_hook_local_alloc(bytes: usize) -> *mut u8 {
+    unsafe { hle_local_alloc(0x0040, bytes).cast::<u8>() }
+}
+
+static LINUX_CLI_BATCH_EXT_HOOKS: al_hle::win64_os_ext::cli_batch_ext::CliBatchRuntimeHooks =
+    al_hle::win64_os_ext::cli_batch_ext::CliBatchRuntimeHooks {
+        alloc_local: cli_hook_local_alloc,
+    };
+
 fn build_default_synthetic_hmods() -> (BTreeMap<String, u64>, BTreeMap<u64, String>) {
     let mut synthetic_hmods = BTreeMap::new();
     let mut hmod_to_canonical = BTreeMap::new();
@@ -17270,6 +17320,7 @@ fn build_default_synthetic_hmods() -> (BTreeMap<String, u64>, BTreeMap<u64, Stri
         "dnsapi.dll",
         "wintrust.dll",
         "imagehlp.dll",
+        "rstrtmgr.dll",
     ] {
         let h = next_syn;
         next_syn += 0x10000;
@@ -17804,6 +17855,7 @@ pub(super) fn run_native_linux64(
             os_ext.kernel32_rsrc.clear();
             os_ext.wintrust_ext.reset();
             os_ext.alacritty_ext.reset();
+            os_ext.cli_batch_ext.reset();
             os_ext.detach_runtime_hooks();
         }
     }
@@ -17815,12 +17867,17 @@ pub(super) fn run_native_linux64(
     os_ext.userenv_net_ext.reset();
     os_ext.wintrust_ext.reset();
     os_ext.alacritty_ext.reset();
+    os_ext.cli_batch_ext.reset();
     os_ext.attach_vfs(Arc::clone(&env.vfs));
+    os_ext.attach_winsock(Arc::clone(&env.winsock));
     os_ext.attach_recorder(Arc::new(env.recorder.clone()));
     os_ext.attach_threading(Arc::clone(&env.threading));
     os_ext.attach_windows(Arc::clone(&env.windows));
     os_ext.attach_input(Arc::clone(&env.input_runtime));
     os_ext.attach_last_error_setter(Some(set_last_error));
+    os_ext
+        .cli_batch_ext
+        .attach_runtime_hooks(LINUX_CLI_BATCH_EXT_HOOKS);
     let _os_ext_guard = OsExtRuntimeGuard;
     os_ext
         .kernel32_rsrc
@@ -24146,5 +24203,85 @@ mod tests {
             );
             assert_eq!(counters[idx].load(Ordering::SeqCst), 2);
         }
+    }
+
+    #[test]
+    fn entry139_cli_batch_hle_catalog_resolves_all_exports_and_thunks() {
+        let mut seen = BTreeSet::new();
+        for &(dll, sym) in PRE_EMIT_HLE_CATALOG {
+            assert!(
+                seen.insert((dll, sym)),
+                "duplicate PRE_EMIT_HLE_CATALOG entry: {dll}!{sym}"
+            );
+        }
+
+        let required: &[(&str, &str)] = &[
+            ("vcruntime140.dll", "strstr"),
+            ("ucrtbase.dll", "__stdio_common_vsscanf"),
+            ("ucrtbase.dll", "fmaxf"),
+            ("ucrtbase.dll", "fminf"),
+            ("msvcrt.dll", "strtok"),
+            ("ntdll.dll", "RtlPcToFileHeader"),
+            ("advapi32.dll", "IsValidSid"),
+            ("advapi32.dll", "GetSidIdentifierAuthority"),
+            ("advapi32.dll", "EqualSid"),
+            ("advapi32.dll", "IsWellKnownSid"),
+            ("advapi32.dll", "ImpersonateSelf"),
+            ("advapi32.dll", "OpenThreadToken"),
+            ("advapi32.dll", "MapGenericMask"),
+            ("advapi32.dll", "GetNamedSecurityInfoW"),
+            ("advapi32.dll", "AccessCheck"),
+            ("kernel32.dll", "GetConsoleCP"),
+            ("kernel32.dll", "GetNumberOfConsoleInputEvents"),
+            ("kernel32.dll", "ReadConsoleInputW"),
+            ("kernel32.dll", "CreateConsoleScreenBuffer"),
+            ("kernel32.dll", "SetConsoleActiveScreenBuffer"),
+            ("kernel32.dll", "SetConsoleCursorPosition"),
+            ("kernel32.dll", "SetConsoleCursorInfo"),
+            ("kernel32.dll", "SetConsoleWindowInfo"),
+            ("kernel32.dll", "FillConsoleOutputCharacterA"),
+            ("kernel32.dll", "FillConsoleOutputAttribute"),
+            ("kernel32.dll", "CompareObjectHandles"),
+            ("kernel32.dll", "GetPhysicallyInstalledSystemMemory"),
+            ("kernel32.dll", "HeapQueryInformation"),
+            ("kernel32.dll", "VirtualLock"),
+            ("kernel32.dll", "GetVolumeInformationByHandleW"),
+            ("kernel32.dll", "GetUserDefaultLCID"),
+            ("kernel32.dll", "IsValidLocale"),
+            ("kernel32.dll", "EnumSystemLocalesW"),
+            ("kernel32.dll", "LCMapStringEx"),
+            ("rstrtmgr.dll", "RmStartSession"),
+            ("rstrtmgr.dll", "RmRegisterResources"),
+            ("rstrtmgr.dll", "RmGetList"),
+            ("rstrtmgr.dll", "RmEndSession"),
+            ("ws2_32.dll", "WSASocketW"),
+            ("ws2_32.dll", "WSAPoll"),
+        ];
+
+        let mut arena = ExecutableThunkArena::new(4096).expect("thunk arena");
+        let counter = AtomicU64::new(0);
+        for &(dll, sym) in required {
+            assert!(
+                seen.contains(&(dll, sym)),
+                "missing ({dll}, {sym}) in PRE_EMIT_HLE_CATALOG"
+            );
+            let target = hle_target_addr_for_symbol(dll, sym)
+                .unwrap_or_else(|| panic!("missing hle_target_addr_for_symbol({dll}, {sym})"));
+            assert!(
+                emit_counter_tail_jump(&mut arena, &raw const counter, target).is_ok(),
+                "failed to emit counter tail jump for {dll}!{sym}"
+            );
+        }
+        arena.finalize_rx().expect("finalize RX");
+
+        let (synthetic_hmods, hmod_to_canonical) = build_default_synthetic_hmods();
+        let rm_hmod = synthetic_hmods
+            .get("rstrtmgr.dll")
+            .copied()
+            .expect("missing rstrtmgr.dll in build_default_synthetic_hmods()");
+        assert_eq!(
+            hmod_to_canonical.get(&rm_hmod).map(String::as_str),
+            Some("rstrtmgr.dll")
+        );
     }
 }

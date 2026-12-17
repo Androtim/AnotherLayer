@@ -28,6 +28,7 @@ pub mod alacritty_ext;
 pub mod api_set_ext;
 pub mod bcrypt;
 pub mod bgfx_wgpu_100;
+pub mod cli_batch_ext;
 pub mod crt_gdi_ext;
 pub mod crypt32_ext;
 pub mod d3dcompiler_ext;
@@ -141,6 +142,7 @@ pub struct Win64OsExtContext {
     pub sdl3_raylib_wgpu: sdl3_raylib_wgpu::Sdl3RaylibWgpuState,
     pub alacritty_ext: alacritty_ext::AlacrittyExtState,
     pub ucrt_cli_ext: ucrt_cli_ext::UcrtCliState,
+    pub cli_batch_ext: cli_batch_ext::CliBatchState,
     recorder: RwLock<Option<Arc<FlightRecorder>>>,
 }
 
@@ -187,6 +189,7 @@ impl Win64OsExtContext {
             sdl3_raylib_wgpu: sdl3_raylib_wgpu::Sdl3RaylibWgpuState::new(),
             alacritty_ext: alacritty_ext::AlacrittyExtState::new(),
             ucrt_cli_ext: ucrt_cli_ext::UcrtCliState::new(),
+            cli_batch_ext: cli_batch_ext::CliBatchState::new(),
             recorder: RwLock::new(None),
         }
     }
@@ -226,6 +229,7 @@ impl Win64OsExtContext {
         self.sdl3_raylib_wgpu.attach_recorder(Arc::clone(&recorder));
         self.alacritty_ext.attach_recorder(Arc::clone(&recorder));
         self.ucrt_cli_ext.attach_recorder(Arc::clone(&recorder));
+        self.cli_batch_ext.attach_recorder(Arc::clone(&recorder));
         *self
             .recorder
             .write()
@@ -245,7 +249,13 @@ impl Win64OsExtContext {
         self.sdl3_raylib_wgpu.attach_vfs(Arc::clone(&vfs));
         self.alacritty_ext.attach_vfs(Arc::clone(&vfs));
         self.ucrt_cli_ext.attach_vfs(Arc::clone(&vfs));
+        self.cli_batch_ext.attach_vfs(Arc::clone(&vfs));
         self.version_rsrc.attach_vfs(vfs);
+    }
+
+    /// Attaches a [`crate::winsock_sandbox::WinsockSandbox`] for `WSASocketW` / `WSAPoll`.
+    pub fn attach_winsock(&self, winsock: Arc<crate::winsock_sandbox::WinsockSandbox>) {
+        self.cli_batch_ext.attach_winsock(winsock);
     }
 
     /// Attaches a [`crate::threading::ThreadingRuntime`] for `CreateEventExA` / `MsgWaitForMultipleObjects`.
@@ -300,6 +310,7 @@ impl Win64OsExtContext {
         self.sdl3_raylib_wgpu.attach_last_error_setter(setter);
         self.alacritty_ext.attach_last_error_setter(setter);
         self.ucrt_cli_ext.attach_last_error_setter(setter);
+        self.cli_batch_ext.attach_last_error_setter(setter);
     }
 
     /// Detaches runtime-scoped hooks when guest execution exits.
@@ -331,6 +342,7 @@ impl Win64OsExtContext {
         self.sdl3_raylib_wgpu.detach_runtime_hooks();
         self.alacritty_ext.detach_runtime_hooks();
         self.ucrt_cli_ext.detach_runtime_hooks();
+        self.cli_batch_ext.detach_runtime_hooks();
         *self
             .recorder
             .write()
@@ -1112,7 +1124,8 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
         ) => Some(ImportResolution::HleImplemented),
         _ => sdl3_raylib_wgpu::classify_export(&canonical, name)
             .or_else(|| alacritty_ext::classify_export(&canonical, name))
-            .or_else(|| ucrt_cli_ext::classify_export(&canonical, name)),
+            .or_else(|| ucrt_cli_ext::classify_export(&canonical, name))
+            .or_else(|| cli_batch_ext::classify_export(&canonical, name)),
     }
 }
 
@@ -1123,7 +1136,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
     match canonical.as_str() {
         "advapi32.dll" => advapi32::lookup_export(sym_name)
             .or_else(|| api_set_ext::lookup_export(&canonical, sym_name))
-            .or_else(|| alacritty_ext::lookup_export(&canonical, sym_name)),
+            .or_else(|| alacritty_ext::lookup_export(&canonical, sym_name))
+            .or_else(|| cli_batch_ext::lookup_export(&canonical, sym_name)),
         "bcrypt.dll" => bcrypt::lookup_export(sym_name),
         "ole32.dll" | "combase.dll" => ole32::lookup_export(&canonical, sym_name)
             .or_else(|| godot_batch4::lookup_export(&canonical, sym_name))
@@ -1144,10 +1158,12 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| ucrt_cli_ext::lookup_export(&canonical, sym_name))
         }
         "ws2_32.dll" | "wsock32.dll" => godot_batch4::lookup_export(&canonical, sym_name)
-            .or_else(|| godot_msvcrt_gdi_final::lookup_export(&canonical, sym_name)),
+            .or_else(|| godot_msvcrt_gdi_final::lookup_export(&canonical, sym_name))
+            .or_else(|| cli_batch_ext::lookup_export(&canonical, sym_name)),
         "ntdll.dll" => godot_batch4::lookup_export(&canonical, sym_name)
             .or_else(|| alacritty_ext::lookup_export(&canonical, sym_name))
-            .or_else(|| ucrt_cli_ext::lookup_export(&canonical, sym_name)),
+            .or_else(|| ucrt_cli_ext::lookup_export(&canonical, sym_name))
+            .or_else(|| sdl3_raylib_wgpu::lookup_export(&canonical, sym_name)),
         "mfplat.dll" => mfplat::lookup_export(sym_name),
         "mfreadwrite.dll" => mfplat::lookup_mfreadwrite_export(sym_name),
         "comdlg32.dll" | "uiautomationcore.dll" | "shcore.dll" => {
@@ -1172,11 +1188,14 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| sdl3_raylib_wgpu::lookup_export(&canonical, sym_name))
                 .or_else(|| alacritty_ext::lookup_export(&canonical, sym_name))
                 .or_else(|| ucrt_cli_ext::lookup_export(&canonical, sym_name))
+                .or_else(|| cli_batch_ext::lookup_export(&canonical, sym_name))
         }
         "setupapi.dll" | "vcruntime140.dll" | "vcruntime140_1.dll" => {
             bgfx_wgpu_100::lookup_export(&canonical, sym_name)
                 .or_else(|| sdl3_raylib_wgpu::lookup_export(&canonical, sym_name))
+                .or_else(|| godot_batch4::lookup_export(&canonical, sym_name))
         }
+        "rstrtmgr.dll" => cli_batch_ext::lookup_export(&canonical, sym_name),
         "cfgmgr32.dll" => sdl3_raylib_wgpu::lookup_export(&canonical, sym_name),
         "winmm.dll" | "dbghelp.dll" | "imm32.dll" | "hid.dll" | "avrt.dll" | "iphlpapi.dll"
         | "uxtheme.dll" => godot_batch2::lookup_export(&canonical, sym_name)

@@ -1115,7 +1115,7 @@ impl GodotKernel32Batch6State {
         1
     }
 
-    fn is_valid_console_output_handle(&self, h: *mut c_void) -> bool {
+    pub(crate) fn is_valid_console_output_handle(&self, h: *mut c_void) -> bool {
         let val = h as usize;
         if h.is_null() || val == usize::MAX {
             return false;
@@ -1129,6 +1129,14 @@ impl GodotKernel32Batch6State {
             || val == DEFAULT_STD_ERROR_HANDLE
             || val == self.std_output.load(Ordering::Acquire)
             || val == self.std_error.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn is_valid_console_input_handle(&self, h: *mut c_void) -> bool {
+        let val = h as usize;
+        if h.is_null() || val == usize::MAX {
+            return false;
+        }
+        val == DEFAULT_STD_INPUT_HANDLE || val == self.std_input.load(Ordering::Acquire)
     }
 
     /// `GetConsoleScreenBufferInfo` returning virtual console buffer dimensions and text attributes.

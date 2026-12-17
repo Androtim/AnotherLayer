@@ -312,6 +312,10 @@ impl AlacrittyExtState {
         self.impersonating.load(Ordering::Acquire)
     }
 
+    pub(crate) fn set_impersonating(&self, active: bool) {
+        self.impersonating.store(active, Ordering::Release);
+    }
+
     /// Returns the number of currently active registered waits.
     #[must_use]
     pub fn active_wait_count(&self) -> usize {
