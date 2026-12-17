@@ -15307,6 +15307,23 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("kernelbase.dll", "LockResource"),
     ("kernelbase.dll", "FreeResource"),
     ("kernelbase.dll", "EnumResourceNamesW"),
+    ("winhttp.dll", "WinHttpCheckPlatform"),
+    ("winhttp.dll", "WinHttpOpen"),
+    ("winhttp.dll", "WinHttpConnect"),
+    ("winhttp.dll", "WinHttpOpenRequest"),
+    ("winhttp.dll", "WinHttpCloseHandle"),
+    ("winhttp.dll", "WinHttpSetTimeouts"),
+    ("winhttp.dll", "WinHttpSetOption"),
+    ("winhttp.dll", "WinHttpQueryOption"),
+    ("winhttp.dll", "WinHttpAddRequestHeaders"),
+    ("winhttp.dll", "WinHttpSendRequest"),
+    ("winhttp.dll", "WinHttpReceiveResponse"),
+    ("winhttp.dll", "WinHttpQueryHeaders"),
+    ("winhttp.dll", "WinHttpQueryDataAvailable"),
+    ("winhttp.dll", "WinHttpReadData"),
+    ("winhttp.dll", "WinHttpCrackUrl"),
+    ("winhttp.dll", "WinHttpGetIEProxyConfigForCurrentUser"),
+    ("winhttp.dll", "WinHttpGetDefaultProxyConfiguration"),
 ];
 
 fn count_linux_wx_violations(mapped: &MappedPe64Image, arena: &ExecutableThunkArena) -> u64 {
@@ -16476,6 +16493,7 @@ fn build_default_synthetic_hmods() -> (BTreeMap<String, u64>, BTreeMap<u64, Stri
         "gameinput.dll",
         "mfplat.dll",
         "mfreadwrite.dll",
+        "winhttp.dll",
     ] {
         let h = next_syn;
         next_syn += 0x10000;
@@ -17012,6 +17030,7 @@ pub(super) fn run_native_linux64(
     }
     let os_ext = al_hle::win64_os_ext::default_os_ext();
     os_ext.kernel32_rsrc.clear();
+    os_ext.winhttp_ext.reset();
     os_ext.attach_vfs(Arc::clone(&env.vfs));
     os_ext.attach_recorder(Arc::new(env.recorder.clone()));
     os_ext.attach_threading(Arc::clone(&env.threading));
@@ -20492,5 +20511,394 @@ mod tests {
                 0
             );
         }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn linux64_winhttp_resolves_thunks_and_invokes_offline_lifecycle() {
+        let _serial = EXEC_SERIAL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct ActiveEnvGuard;
+        impl Drop for ActiveEnvGuard {
+            fn drop(&mut self) {
+                al_hle::win64_os_ext::default_os_ext().detach_runtime_hooks();
+                *ACTIVE_ENV
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            }
+        }
+
+        let winhttp_syms = [
+            "WinHttpCheckPlatform",
+            "WinHttpOpen",
+            "WinHttpConnect",
+            "WinHttpOpenRequest",
+            "WinHttpCloseHandle",
+            "WinHttpSetTimeouts",
+            "WinHttpSetOption",
+            "WinHttpQueryOption",
+            "WinHttpAddRequestHeaders",
+            "WinHttpSendRequest",
+            "WinHttpReceiveResponse",
+            "WinHttpQueryHeaders",
+            "WinHttpQueryDataAvailable",
+            "WinHttpReadData",
+            "WinHttpCrackUrl",
+            "WinHttpGetIEProxyConfigForCurrentUser",
+            "WinHttpGetDefaultProxyConfiguration",
+        ];
+
+        // 1. Verify PRE_EMIT_HLE_CATALOG has zero duplicates and resolves all winhttp.dll exports.
+        let mut seen = BTreeSet::new();
+        for &(dll, sym) in PRE_EMIT_HLE_CATALOG {
+            assert!(
+                seen.insert((dll, sym)),
+                "duplicate PRE_EMIT_HLE_CATALOG entry: {dll}!{sym}"
+            );
+        }
+        for sym in winhttp_syms {
+            assert!(
+                seen.contains(&("winhttp.dll", sym)),
+                "missing (winhttp.dll, {sym}) in PRE_EMIT_HLE_CATALOG"
+            );
+            assert_ne!(
+                hle_target_addr_for_symbol("winhttp.dll", sym).unwrap_or(0),
+                0,
+                "expected non-null target for winhttp.dll!{sym}"
+            );
+        }
+
+        let (synthetic_hmods, hmod_to_canonical) = build_default_synthetic_hmods();
+        assert!(
+            synthetic_hmods.contains_key("winhttp.dll"),
+            "missing winhttp.dll in build_default_synthetic_hmods()"
+        );
+
+        let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+            "entry112-linux64-winhttp-unit",
+            "AnotherLayer",
+            build_info().crate_version,
+            detect_host_cpu_features(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+        let next_handle = Arc::new(AtomicU64::new(0x5000_0000));
+        let threading = Arc::new(ThreadingRuntime::new(Arc::clone(&next_handle)));
+        let async_io = Arc::new(AsyncIoManager::new(
+            Arc::clone(&next_handle),
+            Arc::clone(&threading),
+        ));
+        let vfs = Arc::new(VfsRouter::new(Arc::new(AtomicU64::new(0x6000_0000))));
+        let sim = SimulatedRhiDevice::vulkan_baseline("Sim", 1024 * 1024 * 1024);
+        let caps = sim.capabilities().clone();
+        let budget = sim.query_memory_budget().expect("budget");
+        let d3d12_com = D3D12ComBridge::new(
+            caps,
+            budget,
+            None,
+            Some(Arc::clone(&threading)),
+            recorder.clone(),
+        )
+        .expect("d3d12 bridge");
+        let dstorage_com = DStorageComBridge::new(
+            Arc::clone(&vfs),
+            Some(Arc::clone(&threading)),
+            Some(Arc::clone(&d3d12_com)),
+            recorder.clone(),
+        );
+        let input_runtime = Arc::new(InputRuntime::new());
+        let audio_input_com = AudioInputComBridge::with_hardware_polling(
+            recorder.clone(),
+            Arc::clone(&input_runtime),
+            false,
+        );
+        let peb = GuestPeb::new(
+            0x1_4000_0000,
+            r"T:\winhttp_probe.exe",
+            "winhttp_probe.exe",
+            PROCESS_HEAP_HANDLE,
+        );
+        let cmdline_a = Pin::new(b"winhttp_probe.exe\0".to_vec().into_boxed_slice());
+        let cmdline_w = Pin::new(to_wide_z("winhttp_probe.exe").into_boxed_slice());
+        let exe_c = Pin::new(b"winhttp_probe.exe\0".to_vec().into_boxed_slice());
+        let exe_w = Pin::new(to_wide_z("winhttp_probe.exe").into_boxed_slice());
+        let argv_ptrs = Pin::new(vec![exe_c.as_ptr() as usize, 0].into_boxed_slice());
+        let argv_w_ptrs = Pin::new(vec![exe_w.as_ptr() as usize, 0].into_boxed_slice());
+        let env_ptrs_a = Pin::new(vec![0usize].into_boxed_slice());
+        let env_ptrs_w = Pin::new(vec![0usize].into_boxed_slice());
+        let crt_data = build_crt_data(&CrtDataInit {
+            cmdline_a: &cmdline_a,
+            cmdline_w: &cmdline_w,
+            exe_cstr: &exe_c,
+            exe_wstr: &exe_w,
+            argc: 1,
+            argv_ptrs: &argv_ptrs,
+            argv_w_ptrs: &argv_w_ptrs,
+            env_ptrs_a: &env_ptrs_a,
+            env_ptrs_w: &env_ptrs_w,
+        });
+
+        let env = Arc::new(LinuxExecEnv {
+            recorder,
+            live_gpu: false,
+            guest_base: 0x1_4000_0000,
+            guest_size: 0x4000,
+            guest_entry_va: 0x1_4000_1000,
+            guest_sections: Vec::new(),
+            guest_exe_path: r"T:\winhttp_probe.exe".to_owned(),
+            peb,
+            tls_template: None,
+            tls_callback_vas: Vec::new(),
+            cmdline_a,
+            cmdline_w,
+            _exe_w: exe_w,
+            argv_cstrs: vec![exe_c],
+            _argv_wstrs: Vec::new(),
+            argv_ptrs: Mutex::new(argv_ptrs),
+            argv_w_ptrs: Mutex::new(argv_w_ptrs),
+            _env_cstrs: Vec::new(),
+            _env_wstrs: Vec::new(),
+            _env_ptrs_a: env_ptrs_a,
+            _env_ptrs_w: env_ptrs_w,
+            env_block_a: Pin::new(vec![0u8].into_boxed_slice()),
+            env_block_w: Pin::new(vec![0u16].into_boxed_slice()),
+            crt_data,
+            next_handle,
+            sys_services: Arc::new(SysServicesRuntime::new(
+                Arc::new(AtomicU64::new(0x8000_0000)),
+                Arc::clone(&threading),
+            )),
+            threading,
+            async_io,
+            vfs,
+            sandbox_c_root: None,
+            guest_cwd: Mutex::new("T:\\".to_owned()),
+            windows: Arc::new(WindowRuntime::new()),
+            winsock: Arc::new(WinsockSandbox::new()),
+            d3d12_com,
+            dstorage_com,
+            audio_input_com,
+            input_runtime,
+            vmem_regions: Mutex::new(BTreeMap::new()),
+            file_mappings: Mutex::new(BTreeMap::new()),
+            mapped_views: Mutex::new(BTreeMap::new()),
+            crt_fds: Mutex::new(BTreeMap::new()),
+            crt_streams: Mutex::new(BTreeMap::new()),
+            next_crt_fd: AtomicI32::new(3),
+            next_luid_seq: AtomicU64::new(1),
+            heap_allocs: (0..HEAP_ALLOC_SHARDS)
+                .map(|_| Mutex::new(BTreeMap::new()))
+                .collect(),
+            custom_heaps: Mutex::new(BTreeSet::new()),
+            files: Mutex::new(BTreeMap::new()),
+            named_pipes: Mutex::new(BTreeMap::new()),
+            named_pipe_names: Mutex::new(BTreeMap::new()),
+            iocp_file_keys: Mutex::new(BTreeMap::new()),
+            toolhelp_snapshots: Mutex::new(BTreeMap::new()),
+            stack_guarantee: AtomicU32::new(0x2000),
+            find_handles: Mutex::new(BTreeMap::new()),
+            crit_secs: Mutex::new(BTreeMap::new()),
+            window_classes: Mutex::new(BTreeMap::new()),
+            atom_to_wndproc: Mutex::new(BTreeMap::new()),
+            hwnd_procs: Mutex::new(BTreeMap::new()),
+            window_long_ptrs: Mutex::new(BTreeMap::new()),
+            dirty_paint_hwnds: Mutex::new(BTreeSet::new()),
+            getenv_cache: Mutex::new(BTreeMap::new()),
+            tracked_hwnds: Mutex::new(Vec::new()),
+            next_class_atom: AtomicU32::new(0xC001),
+            suspended_threads: Mutex::new(BTreeMap::new()),
+            thread_os_tids: Mutex::new(BTreeMap::new()),
+            terminated_thread_exit_codes: Mutex::new(BTreeMap::new()),
+            active_workers: (Mutex::new(0), Condvar::new()),
+            seh_dispatch: Arc::new(SehDispatcher::new()),
+            hle_thunks: Mutex::new(BTreeMap::new()),
+            synthetic_hmods: Mutex::new(synthetic_hmods),
+            hmod_to_canonical: Mutex::new(hmod_to_canonical),
+            loaded_guest_modules: Mutex::new(BTreeMap::new()),
+            loading_guest_dlls: Mutex::new(BTreeSet::new()),
+            guest_veh_handles: Mutex::new(Vec::new()),
+            guest_onexit_callbacks: Mutex::new(Vec::new()),
+            thread_local_atexit_cb: Mutex::new(0),
+            guest_signal_handlers: Mutex::new(BTreeMap::new()),
+            counters: Mutex::new(Vec::new()),
+            rand_seed: AtomicU32::new(1),
+            dynamic_load_library_calls: AtomicU64::new(0),
+            dynamic_get_proc_address_calls: AtomicU64::new(0),
+            guest_exited: AtomicBool::new(false),
+            guest_exit_code: AtomicU32::new(0),
+            exit_via: Mutex::new("EntryReturn".to_owned()),
+        });
+
+        let mut arena =
+            ExecutableThunkArena::new((PRE_EMIT_HLE_CATALOG.len() + 8) * 48).expect("thunk arena");
+        {
+            let mut thunks = env
+                .hle_thunks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for &(dll, sym) in PRE_EMIT_HLE_CATALOG {
+                let target = hle_target_addr_for(&env, dll, sym)
+                    .unwrap_or_else(|| panic!("missing hle_target_addr_for({dll}, {sym})"));
+                let ctr = env.alloc_counter(dll, sym, ExternalSymbolBindingKind::HleIntercepted);
+                let addr = emit_counter_tail_jump(&mut arena, ctr, target).expect("emit");
+                thunks.insert((dll.to_owned(), sym.to_owned()), addr);
+            }
+        }
+        arena.finalize_rx().expect("finalize RX");
+
+        let os_ext = al_hle::win64_os_ext::default_os_ext();
+        os_ext.winhttp_ext.reset();
+        os_ext.attach_vfs(Arc::clone(&env.vfs));
+        os_ext.attach_recorder(Arc::new(env.recorder.clone()));
+        os_ext.attach_threading(Arc::clone(&env.threading));
+        os_ext.attach_windows(Arc::clone(&env.windows));
+        os_ext.attach_input(Arc::clone(&env.input_runtime));
+        os_ext.attach_last_error_setter(Some(set_last_error));
+
+        *ACTIVE_ENV
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&env));
+        let active_guard = ActiveEnvGuard;
+
+        // 2. Verify resolve_runtime_export resolves every winhttp.dll export to a non-null RX thunk.
+        let hle_lookup = LinuxHleLookup { env: &env };
+        let guests = env.snapshot_guest_export_records();
+        for sym in winhttp_syms {
+            let resolved = resolve_runtime_export(
+                ExportLookupStart::SyntheticHle("winhttp.dll"),
+                &ForwardedSymbol::Name(sym.to_owned()),
+                &guests,
+                synthetic_hle_forwarders(),
+                &hle_lookup,
+            )
+            .unwrap_or_else(|e| panic!("resolve_runtime_export(winhttp.dll!{sym}) failed: {e:?}"));
+            assert_eq!(resolved.hops(), 0);
+            assert_ne!(resolved.address(), 0);
+            assert_eq!(
+                Some(resolved.address()),
+                env.hle_thunk_exact_for("winhttp.dll", sym),
+                "winhttp.dll!{sym} should resolve to pre-emitted RX thunk"
+            );
+        }
+
+        // 3. LoadLibrary/GetModuleHandle/GetProcAddress and invoke WinHTTP lifecycle through thunks.
+        unsafe {
+            let h_mod_load = hle_load_library_a(c"winhttp.dll".as_ptr().cast());
+            let h_mod_get = hle_get_module_handle_a(c"winhttp.dll".as_ptr().cast());
+            assert!(!h_mod_load.is_null());
+            assert_eq!(h_mod_load, h_mod_get);
+
+            for sym in winhttp_syms {
+                let sym_c = std::ffi::CString::new(sym).expect("CString");
+                let proc_ptr = hle_get_proc_address(h_mod_load, sym_c.as_ptr().cast());
+                assert!(
+                    !proc_ptr.is_null(),
+                    "GetProcAddress(winhttp.dll, {sym}) returned null"
+                );
+                assert_eq!(
+                    Some(proc_ptr as usize as u64),
+                    env.hle_thunk_exact_for("winhttp.dll", sym)
+                );
+            }
+
+            let p_check = hle_get_proc_address(h_mod_load, c"WinHttpCheckPlatform".as_ptr().cast());
+            let p_open = hle_get_proc_address(h_mod_load, c"WinHttpOpen".as_ptr().cast());
+            let p_connect = hle_get_proc_address(h_mod_load, c"WinHttpConnect".as_ptr().cast());
+            let p_open_req =
+                hle_get_proc_address(h_mod_load, c"WinHttpOpenRequest".as_ptr().cast());
+            let p_send_req =
+                hle_get_proc_address(h_mod_load, c"WinHttpSendRequest".as_ptr().cast());
+            let p_close = hle_get_proc_address(h_mod_load, c"WinHttpCloseHandle".as_ptr().cast());
+
+            let f_check: unsafe extern "win64" fn() -> i32 = std::mem::transmute(p_check);
+            let f_open: unsafe extern "win64" fn(
+                *const u16,
+                u32,
+                *const u16,
+                *const u16,
+                u32,
+            ) -> usize = std::mem::transmute(p_open);
+            let f_connect: unsafe extern "win64" fn(usize, *const u16, u16, u32) -> usize =
+                std::mem::transmute(p_connect);
+            let f_open_req: unsafe extern "win64" fn(
+                usize,
+                *const u16,
+                *const u16,
+                *const u16,
+                *const u16,
+                *const *const u16,
+                u32,
+            ) -> usize = std::mem::transmute(p_open_req);
+            let f_send_req: unsafe extern "win64" fn(
+                usize,
+                *const u16,
+                u32,
+                *const c_void,
+                u32,
+                u32,
+                usize,
+            ) -> i32 = std::mem::transmute(p_send_req);
+            let f_close: unsafe extern "win64" fn(usize) -> i32 = std::mem::transmute(p_close);
+
+            assert_eq!(f_check(), 1);
+
+            let agent_w = to_wide_z("AnotherLayerProbe/1.0");
+            let host_w = to_wide_z("example.invalid");
+            let verb_w = to_wide_z("GET");
+            let path_w = to_wide_z("/status");
+
+            let h_session = f_open(agent_w.as_ptr(), 1, ptr::null(), ptr::null(), 0);
+            assert_ne!(h_session, 0);
+            let h_connect = f_connect(h_session, host_w.as_ptr(), 443, 0);
+            assert_ne!(h_connect, 0);
+            let h_request = f_open_req(
+                h_connect,
+                verb_w.as_ptr(),
+                path_w.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                0,
+            );
+            assert_ne!(h_request, 0);
+
+            assert_eq!(
+                f_send_req(h_request, ptr::null(), 0, ptr::null(), 0, 0, 0),
+                0
+            );
+            assert_eq!(hle_get_last_error(), 12029);
+
+            assert_eq!(f_close(h_request), 1);
+            assert_eq!(f_close(h_connect), 1);
+            assert_eq!(f_close(h_session), 1);
+            assert_eq!(os_ext.winhttp_ext.open_handle_count(), 0);
+
+            // Open one handle without closing to confirm guard cleanup resets winhttp_ext.
+            let leaked = f_open(agent_w.as_ptr(), 1, ptr::null(), ptr::null(), 0);
+            assert_ne!(leaked, 0);
+            assert_eq!(os_ext.winhttp_ext.open_handle_count(), 1);
+        }
+
+        let counters = env
+            .counters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count_for = |sym: &str| -> u64 {
+            counters
+                .iter()
+                .find(|c| c.dll_name == "winhttp.dll" && c.symbol_name == sym)
+                .map_or(0, |c| c.counter.load(Ordering::Relaxed))
+        };
+        assert_eq!(count_for("WinHttpCheckPlatform"), 1);
+        assert_eq!(count_for("WinHttpOpen"), 2);
+        assert_eq!(count_for("WinHttpConnect"), 1);
+        assert_eq!(count_for("WinHttpOpenRequest"), 1);
+        assert_eq!(count_for("WinHttpSendRequest"), 1);
+        assert_eq!(count_for("WinHttpCloseHandle"), 3);
+
+        drop(active_guard);
+        assert_eq!(os_ext.winhttp_ext.open_handle_count(), 0);
+        assert_eq!(os_ext.winhttp_ext.last_error(), 0);
     }
 }
