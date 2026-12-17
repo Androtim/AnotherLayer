@@ -1275,4 +1275,54 @@ mod tests {
         let id_mapped = get_module_debug_id_from_mapped(&mapped, &pe).expect("mapped debug id");
         assert_eq!(id_mapped, id_raw);
     }
+
+    #[test]
+    fn resolve_runtime_export_covers_xinput_d3dcompiler_version_and_bcrypt_os_ext() {
+        let forwarders = build_synthetic_hle_forward_dirs();
+        let guests = Vec::new();
+        let mut hle = MockHleLookup::new();
+        for dll in [
+            "xinput1_4.dll",
+            "xinput1_3.dll",
+            "xinput9_1_0.dll",
+            "d3dcompiler_47.dll",
+            "d3dcompiler_46.dll",
+            "d3dcompiler_43.dll",
+            "version.dll",
+            "bcrypt.dll",
+        ] {
+            hle.synthetic_dlls.insert(dll.to_owned());
+        }
+
+        let cases = [
+            ("xinput1_4.dll", "XInputGetState"),
+            ("xinput1_3.dll", "XInputEnable"),
+            ("xinput9_1_0.dll", "XInputGetBatteryInformation"),
+            ("d3dcompiler_47.dll", "D3DReflect"),
+            ("d3dcompiler_46.dll", "D3DStripShader"),
+            ("d3dcompiler_43.dll", "D3DCreateBlob"),
+            ("version.dll", "GetFileVersionInfoSizeW"),
+            ("version.dll", "GetFileVersionInfoW"),
+            ("version.dll", "VerQueryValueW"),
+            ("bcrypt.dll", "BCryptOpenAlgorithmProvider"),
+            ("bcrypt.dll", "BCryptHashData"),
+            ("bcrypt.dll", "BCryptCloseAlgorithmProvider"),
+        ];
+
+        for (dll, sym) in cases {
+            let resolved = resolve_runtime_export(
+                ExportLookupStart::SyntheticHle(dll),
+                &ForwardedSymbol::Name(sym.to_owned()),
+                &guests,
+                &forwarders,
+                &hle,
+            )
+            .unwrap_or_else(|e| panic!("resolve_runtime_export({dll}!{sym}) failed: {e:?}"));
+            let expected = al_hle::win64_os_ext::lookup_win64_os_export(dll, sym)
+                .unwrap_or_else(|| panic!("lookup_win64_os_export({dll}!{sym}) returned None"));
+            assert_eq!(resolved.address(), expected);
+            assert_ne!(resolved.address(), 0);
+            assert_eq!(resolved.hops(), 0);
+        }
+    }
 }

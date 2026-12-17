@@ -14197,22 +14197,26 @@ fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) -> Option<u64
         ) => {
             return al_hle::d3d12_agility::lookup_d3d12_agility_export(sym_name);
         }
-        ("d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll", "D3DCompile") => {
-            hle_d3d_compile_abi as *const () as usize
-        }
-        ("d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll", "D3DCompile2") => {
-            hle_d3d_compile2_abi as *const () as usize
-        }
         (
-            "d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll",
+            "d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll" | "d3dcompiler.dll",
+            "D3DCompile",
+        ) => hle_d3d_compile_abi as *const () as usize,
+        (
+            "d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll" | "d3dcompiler.dll",
+            "D3DCompile2",
+        ) => hle_d3d_compile2_abi as *const () as usize,
+        (
+            "d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll" | "d3dcompiler.dll",
             "D3DCompileFromFile",
         ) => hle_d3d_compile_from_file_abi as *const () as usize,
-        ("d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll", "D3DCreateBlob") => {
-            hle_d3d_create_blob_abi as *const () as usize
-        }
-        ("d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll", "D3DReflect") => {
-            hle_d3d_reflect_abi as *const () as usize
-        }
+        (
+            "d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll" | "d3dcompiler.dll",
+            "D3DCreateBlob",
+        ) => hle_d3d_create_blob_abi as *const () as usize,
+        (
+            "d3dcompiler_47.dll" | "d3dcompiler_46.dll" | "d3dcompiler_43.dll" | "d3dcompiler.dll",
+            "D3DReflect",
+        ) => hle_d3d_reflect_abi as *const () as usize,
         ("d3d11.dll", "D3D11On12CreateDevice") => hle_d3d11on12_create_device as *const () as usize,
         ("d2d1.dll", "D2D1CreateFactory") => hle_d2d1_create_factory as *const () as usize,
         ("dwrite.dll", "DWriteCreateFactory") => hle_dwrite_create_factory as *const () as usize,
@@ -14644,7 +14648,45 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("ntdll.dll", "RtlUnwindEx"),
     ("ntdll.dll", "__C_specific_handler"),
     ("bcrypt.dll", "BCryptGenRandom"),
+    ("bcrypt.dll", "BCryptOpenAlgorithmProvider"),
+    ("bcrypt.dll", "BCryptCloseAlgorithmProvider"),
+    ("bcrypt.dll", "BCryptGetProperty"),
+    ("bcrypt.dll", "BCryptSetProperty"),
+    ("bcrypt.dll", "BCryptCreateHash"),
+    ("bcrypt.dll", "BCryptHashData"),
+    ("bcrypt.dll", "BCryptFinishHash"),
+    ("bcrypt.dll", "BCryptDestroyHash"),
+    ("bcrypt.dll", "BCryptGenerateSymmetricKey"),
+    ("bcrypt.dll", "BCryptDestroyKey"),
+    ("bcrypt.dll", "BCryptEncrypt"),
+    ("bcrypt.dll", "BCryptDecrypt"),
+    ("bcrypt.dll", "BCryptDeriveKeyPBKDF2"),
     ("xinput1_4.dll", "XInputGetState"),
+    ("xinput1_4.dll", "XInputSetState"),
+    ("xinput1_4.dll", "XInputGetCapabilities"),
+    ("xinput1_4.dll", "XInputEnable"),
+    ("xinput1_4.dll", "XInputGetBatteryInformation"),
+    ("xinput1_4.dll", "XInputGetKeystroke"),
+    ("xinput1_4.dll", "XInputGetAudioDeviceIds"),
+    ("xinput1_3.dll", "XInputGetState"),
+    ("xinput1_3.dll", "XInputSetState"),
+    ("xinput1_3.dll", "XInputGetCapabilities"),
+    ("xinput1_3.dll", "XInputEnable"),
+    ("xinput1_3.dll", "XInputGetBatteryInformation"),
+    ("xinput1_3.dll", "XInputGetKeystroke"),
+    ("xinput1_3.dll", "XInputGetAudioDeviceIds"),
+    ("xinput9_1_0.dll", "XInputGetState"),
+    ("xinput9_1_0.dll", "XInputSetState"),
+    ("xinput9_1_0.dll", "XInputGetCapabilities"),
+    ("xinput9_1_0.dll", "XInputEnable"),
+    ("xinput9_1_0.dll", "XInputGetBatteryInformation"),
+    ("xinput9_1_0.dll", "XInputGetKeystroke"),
+    ("xinput9_1_0.dll", "XInputGetAudioDeviceIds"),
+    ("version.dll", "GetFileVersionInfoSizeW"),
+    ("version.dll", "GetFileVersionInfoW"),
+    ("version.dll", "GetFileVersionInfoSizeExW"),
+    ("version.dll", "GetFileVersionInfoExW"),
+    ("version.dll", "VerQueryValueW"),
     ("msvcrt.dll", "setlocale"),
     ("msvcrt.dll", "iswctype"),
     ("msvcrt.dll", "towlower"),
@@ -14674,7 +14716,32 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("d3dcompiler_47.dll", "D3DCompile2"),
     ("d3dcompiler_47.dll", "D3DCompileFromFile"),
     ("d3dcompiler_47.dll", "D3DCreateBlob"),
+    ("d3dcompiler_47.dll", "D3DGetBlobPart"),
+    ("d3dcompiler_47.dll", "D3DGetInputSignatureBlob"),
+    ("d3dcompiler_47.dll", "D3DGetOutputSignatureBlob"),
+    ("d3dcompiler_47.dll", "D3DGetInputAndOutputSignatureBlob"),
+    ("d3dcompiler_47.dll", "D3DStripShader"),
     ("d3dcompiler_47.dll", "D3DReflect"),
+    ("d3dcompiler_46.dll", "D3DCompile"),
+    ("d3dcompiler_46.dll", "D3DCompile2"),
+    ("d3dcompiler_46.dll", "D3DCompileFromFile"),
+    ("d3dcompiler_46.dll", "D3DCreateBlob"),
+    ("d3dcompiler_46.dll", "D3DGetBlobPart"),
+    ("d3dcompiler_46.dll", "D3DGetInputSignatureBlob"),
+    ("d3dcompiler_46.dll", "D3DGetOutputSignatureBlob"),
+    ("d3dcompiler_46.dll", "D3DGetInputAndOutputSignatureBlob"),
+    ("d3dcompiler_46.dll", "D3DStripShader"),
+    ("d3dcompiler_46.dll", "D3DReflect"),
+    ("d3dcompiler_43.dll", "D3DCompile"),
+    ("d3dcompiler_43.dll", "D3DCompile2"),
+    ("d3dcompiler_43.dll", "D3DCompileFromFile"),
+    ("d3dcompiler_43.dll", "D3DCreateBlob"),
+    ("d3dcompiler_43.dll", "D3DGetBlobPart"),
+    ("d3dcompiler_43.dll", "D3DGetInputSignatureBlob"),
+    ("d3dcompiler_43.dll", "D3DGetOutputSignatureBlob"),
+    ("d3dcompiler_43.dll", "D3DGetInputAndOutputSignatureBlob"),
+    ("d3dcompiler_43.dll", "D3DStripShader"),
+    ("d3dcompiler_43.dll", "D3DReflect"),
     ("d3d11.dll", "D3D11On12CreateDevice"),
     ("d2d1.dll", "D2D1CreateFactory"),
     ("dwrite.dll", "DWriteCreateFactory"),
@@ -16361,6 +16428,8 @@ fn build_default_synthetic_hmods() -> (BTreeMap<String, u64>, BTreeMap<u64, Stri
         "d3dcompiler_47.dll",
         "d3dcompiler_46.dll",
         "d3dcompiler_43.dll",
+        "d3dcompiler.dll",
+        "version.dll",
         "dstorage.dll",
         "dstoragecore.dll",
         "dstorage_x.dll",
@@ -16910,6 +16979,7 @@ pub(super) fn run_native_linux64(
     os_ext.attach_recorder(Arc::new(env.recorder.clone()));
     os_ext.attach_threading(Arc::clone(&env.threading));
     os_ext.attach_windows(Arc::clone(&env.windows));
+    os_ext.attach_input(Arc::clone(&env.input_runtime));
     os_ext.attach_last_error_setter(Some(set_last_error));
     let _os_ext_guard = OsExtRuntimeGuard;
     {
@@ -19158,5 +19228,464 @@ mod tests {
         assert!(rep.dynamic_get_proc_address_calls >= 5);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pre_emit_hle_catalog_has_no_duplicates_and_wires_os_ext_groups() {
+        let mut seen = BTreeSet::new();
+        for &(dll, sym) in PRE_EMIT_HLE_CATALOG {
+            assert!(
+                seen.insert((dll, sym)),
+                "duplicate PRE_EMIT_HLE_CATALOG entry: {dll}!{sym}"
+            );
+        }
+
+        let xinput_syms = [
+            "XInputGetState",
+            "XInputSetState",
+            "XInputGetCapabilities",
+            "XInputEnable",
+            "XInputGetBatteryInformation",
+            "XInputGetKeystroke",
+            "XInputGetAudioDeviceIds",
+        ];
+        for dll in ["xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"] {
+            for sym in xinput_syms {
+                assert!(
+                    seen.contains(&(dll, sym)),
+                    "missing ({dll}, {sym}) in PRE_EMIT_HLE_CATALOG"
+                );
+                assert_ne!(
+                    hle_target_addr_for_symbol(dll, sym).unwrap_or(0),
+                    0,
+                    "expected non-null target for {dll}!{sym}"
+                );
+            }
+        }
+
+        let d3dc_syms = [
+            "D3DCompile",
+            "D3DCompile2",
+            "D3DCompileFromFile",
+            "D3DCreateBlob",
+            "D3DGetBlobPart",
+            "D3DGetInputSignatureBlob",
+            "D3DGetOutputSignatureBlob",
+            "D3DGetInputAndOutputSignatureBlob",
+            "D3DStripShader",
+            "D3DReflect",
+        ];
+        for dll in [
+            "d3dcompiler_47.dll",
+            "d3dcompiler_46.dll",
+            "d3dcompiler_43.dll",
+        ] {
+            for sym in d3dc_syms {
+                assert!(
+                    seen.contains(&(dll, sym)),
+                    "missing ({dll}, {sym}) in PRE_EMIT_HLE_CATALOG"
+                );
+                assert_ne!(
+                    hle_target_addr_for_symbol(dll, sym).unwrap_or(0),
+                    0,
+                    "expected non-null target for {dll}!{sym}"
+                );
+            }
+        }
+
+        for sym in [
+            "GetFileVersionInfoSizeW",
+            "GetFileVersionInfoW",
+            "GetFileVersionInfoSizeExW",
+            "GetFileVersionInfoExW",
+            "VerQueryValueW",
+        ] {
+            assert!(
+                seen.contains(&("version.dll", sym)),
+                "missing (version.dll, {sym}) in PRE_EMIT_HLE_CATALOG"
+            );
+            assert_ne!(
+                hle_target_addr_for_symbol("version.dll", sym).unwrap_or(0),
+                0,
+                "expected non-null target for version.dll!{sym}"
+            );
+        }
+
+        for sym in [
+            "BCryptGenRandom",
+            "BCryptOpenAlgorithmProvider",
+            "BCryptCloseAlgorithmProvider",
+            "BCryptGetProperty",
+            "BCryptSetProperty",
+            "BCryptCreateHash",
+            "BCryptHashData",
+            "BCryptFinishHash",
+            "BCryptDestroyHash",
+            "BCryptGenerateSymmetricKey",
+            "BCryptDestroyKey",
+            "BCryptEncrypt",
+            "BCryptDecrypt",
+            "BCryptDeriveKeyPBKDF2",
+        ] {
+            assert!(
+                seen.contains(&("bcrypt.dll", sym)),
+                "missing (bcrypt.dll, {sym}) in PRE_EMIT_HLE_CATALOG"
+            );
+            assert_ne!(
+                hle_target_addr_for_symbol("bcrypt.dll", sym).unwrap_or(0),
+                0,
+                "expected non-null target for bcrypt.dll!{sym}"
+            );
+        }
+
+        let (syn_hmods, _) = build_default_synthetic_hmods();
+        for dll in [
+            "xinput1_4.dll",
+            "xinput1_3.dll",
+            "xinput9_1_0.dll",
+            "d3dcompiler_47.dll",
+            "d3dcompiler_46.dll",
+            "d3dcompiler_43.dll",
+            "d3dcompiler.dll",
+            "version.dll",
+            "bcrypt.dll",
+        ] {
+            assert!(
+                syn_hmods.contains_key(dll),
+                "missing {dll} in build_default_synthetic_hmods()"
+            );
+        }
+    }
+
+    #[test]
+    fn linux64_catalog_resolves_and_invokes_xinput_d3dcompiler_version_and_bcrypt_thunks() {
+        let _serial = EXEC_SERIAL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct ActiveEnvGuard;
+        impl Drop for ActiveEnvGuard {
+            fn drop(&mut self) {
+                al_hle::win64_os_ext::default_os_ext().detach_runtime_hooks();
+                *ACTIVE_ENV
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            }
+        }
+
+        let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+            "entry109-linux64-catalog-unit",
+            "AnotherLayer",
+            build_info().crate_version,
+            detect_host_cpu_features(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+        let next_handle = Arc::new(AtomicU64::new(0x5000_0000));
+        let threading = Arc::new(ThreadingRuntime::new(Arc::clone(&next_handle)));
+        let async_io = Arc::new(AsyncIoManager::new(
+            Arc::clone(&next_handle),
+            Arc::clone(&threading),
+        ));
+        let vfs = Arc::new(VfsRouter::new(Arc::new(AtomicU64::new(0x6000_0000))));
+        let sim = SimulatedRhiDevice::vulkan_baseline("Sim", 1024 * 1024 * 1024);
+        let caps = sim.capabilities().clone();
+        let budget = sim.query_memory_budget().expect("budget");
+        let d3d12_com = D3D12ComBridge::new(
+            caps,
+            budget,
+            None,
+            Some(Arc::clone(&threading)),
+            recorder.clone(),
+        )
+        .expect("d3d12 bridge");
+        let dstorage_com = DStorageComBridge::new(
+            Arc::clone(&vfs),
+            Some(Arc::clone(&threading)),
+            Some(Arc::clone(&d3d12_com)),
+            recorder.clone(),
+        );
+        let input_runtime = Arc::new(InputRuntime::new());
+        assert!(input_runtime.set_connected(0, false));
+        let audio_input_com = AudioInputComBridge::with_hardware_polling(
+            recorder.clone(),
+            Arc::clone(&input_runtime),
+            false,
+        );
+        let peb = GuestPeb::new(
+            0x1_4000_0000,
+            r"T:\catalog_probe.exe",
+            "catalog_probe.exe",
+            PROCESS_HEAP_HANDLE,
+        );
+        let cmdline_a = Pin::new(b"catalog_probe.exe\0".to_vec().into_boxed_slice());
+        let cmdline_w = Pin::new(to_wide_z("catalog_probe.exe").into_boxed_slice());
+        let exe_c = Pin::new(b"catalog_probe.exe\0".to_vec().into_boxed_slice());
+        let exe_w = Pin::new(to_wide_z("catalog_probe.exe").into_boxed_slice());
+        let argv_ptrs = Pin::new(vec![exe_c.as_ptr() as usize, 0].into_boxed_slice());
+        let argv_w_ptrs = Pin::new(vec![exe_w.as_ptr() as usize, 0].into_boxed_slice());
+        let env_ptrs_a = Pin::new(vec![0usize].into_boxed_slice());
+        let env_ptrs_w = Pin::new(vec![0usize].into_boxed_slice());
+        let crt_data = build_crt_data(&CrtDataInit {
+            cmdline_a: &cmdline_a,
+            cmdline_w: &cmdline_w,
+            exe_cstr: &exe_c,
+            exe_wstr: &exe_w,
+            argc: 1,
+            argv_ptrs: &argv_ptrs,
+            argv_w_ptrs: &argv_w_ptrs,
+            env_ptrs_a: &env_ptrs_a,
+            env_ptrs_w: &env_ptrs_w,
+        });
+        let (synthetic_hmods, hmod_to_canonical) = build_default_synthetic_hmods();
+
+        let env = Arc::new(LinuxExecEnv {
+            recorder,
+            live_gpu: false,
+            guest_base: 0x1_4000_0000,
+            guest_size: 0x4000,
+            guest_entry_va: 0x1_4000_1000,
+            guest_sections: Vec::new(),
+            guest_exe_path: r"T:\catalog_probe.exe".to_owned(),
+            peb,
+            tls_template: None,
+            tls_callback_vas: Vec::new(),
+            cmdline_a,
+            cmdline_w,
+            _exe_w: exe_w,
+            argv_cstrs: vec![exe_c],
+            _argv_wstrs: Vec::new(),
+            argv_ptrs: Mutex::new(argv_ptrs),
+            argv_w_ptrs: Mutex::new(argv_w_ptrs),
+            _env_cstrs: Vec::new(),
+            _env_wstrs: Vec::new(),
+            _env_ptrs_a: env_ptrs_a,
+            _env_ptrs_w: env_ptrs_w,
+            env_block_a: Pin::new(vec![0u8].into_boxed_slice()),
+            env_block_w: Pin::new(vec![0u16].into_boxed_slice()),
+            crt_data,
+            next_handle,
+            sys_services: Arc::new(SysServicesRuntime::new(
+                Arc::new(AtomicU64::new(0x8000_0000)),
+                Arc::clone(&threading),
+            )),
+            threading,
+            async_io,
+            vfs,
+            sandbox_c_root: None,
+            guest_cwd: Mutex::new("T:\\".to_owned()),
+            windows: Arc::new(WindowRuntime::new()),
+            winsock: Arc::new(WinsockSandbox::new()),
+            d3d12_com,
+            dstorage_com,
+            audio_input_com,
+            input_runtime,
+            vmem_regions: Mutex::new(BTreeMap::new()),
+            file_mappings: Mutex::new(BTreeMap::new()),
+            mapped_views: Mutex::new(BTreeMap::new()),
+            crt_fds: Mutex::new(BTreeMap::new()),
+            crt_streams: Mutex::new(BTreeMap::new()),
+            next_crt_fd: AtomicI32::new(3),
+            next_luid_seq: AtomicU64::new(1),
+            heap_allocs: (0..HEAP_ALLOC_SHARDS)
+                .map(|_| Mutex::new(BTreeMap::new()))
+                .collect(),
+            custom_heaps: Mutex::new(BTreeSet::new()),
+            files: Mutex::new(BTreeMap::new()),
+            named_pipes: Mutex::new(BTreeMap::new()),
+            named_pipe_names: Mutex::new(BTreeMap::new()),
+            iocp_file_keys: Mutex::new(BTreeMap::new()),
+            toolhelp_snapshots: Mutex::new(BTreeMap::new()),
+            stack_guarantee: AtomicU32::new(0x2000),
+            find_handles: Mutex::new(BTreeMap::new()),
+            crit_secs: Mutex::new(BTreeMap::new()),
+            window_classes: Mutex::new(BTreeMap::new()),
+            atom_to_wndproc: Mutex::new(BTreeMap::new()),
+            hwnd_procs: Mutex::new(BTreeMap::new()),
+            window_long_ptrs: Mutex::new(BTreeMap::new()),
+            dirty_paint_hwnds: Mutex::new(BTreeSet::new()),
+            getenv_cache: Mutex::new(BTreeMap::new()),
+            tracked_hwnds: Mutex::new(Vec::new()),
+            next_class_atom: AtomicU32::new(0xC001),
+            suspended_threads: Mutex::new(BTreeMap::new()),
+            thread_os_tids: Mutex::new(BTreeMap::new()),
+            terminated_thread_exit_codes: Mutex::new(BTreeMap::new()),
+            active_workers: (Mutex::new(0), Condvar::new()),
+            seh_dispatch: Arc::new(SehDispatcher::new()),
+            hle_thunks: Mutex::new(BTreeMap::new()),
+            synthetic_hmods: Mutex::new(synthetic_hmods),
+            hmod_to_canonical: Mutex::new(hmod_to_canonical),
+            loaded_guest_modules: Mutex::new(BTreeMap::new()),
+            loading_guest_dlls: Mutex::new(BTreeSet::new()),
+            guest_veh_handles: Mutex::new(Vec::new()),
+            guest_onexit_callbacks: Mutex::new(Vec::new()),
+            thread_local_atexit_cb: Mutex::new(0),
+            guest_signal_handlers: Mutex::new(BTreeMap::new()),
+            counters: Mutex::new(Vec::new()),
+            rand_seed: AtomicU32::new(1),
+            dynamic_load_library_calls: AtomicU64::new(0),
+            dynamic_get_proc_address_calls: AtomicU64::new(0),
+            guest_exited: AtomicBool::new(false),
+            guest_exit_code: AtomicU32::new(0),
+            exit_via: Mutex::new("EntryReturn".to_owned()),
+        });
+
+        let mut arena =
+            ExecutableThunkArena::new((PRE_EMIT_HLE_CATALOG.len() + 8) * 48).expect("thunk arena");
+        {
+            let mut thunks = env
+                .hle_thunks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for &(dll, sym) in PRE_EMIT_HLE_CATALOG {
+                let target = hle_target_addr_for(&env, dll, sym)
+                    .unwrap_or_else(|| panic!("missing hle_target_addr_for({dll}, {sym})"));
+                let ctr = env.alloc_counter(dll, sym, ExternalSymbolBindingKind::HleIntercepted);
+                let addr = emit_counter_tail_jump(&mut arena, ctr, target).expect("emit");
+                thunks.insert((dll.to_owned(), sym.to_owned()), addr);
+            }
+        }
+        arena.finalize_rx().expect("finalize RX");
+
+        let os_ext = al_hle::win64_os_ext::default_os_ext();
+        os_ext.attach_vfs(Arc::clone(&env.vfs));
+        os_ext.attach_recorder(Arc::new(env.recorder.clone()));
+        os_ext.attach_threading(Arc::clone(&env.threading));
+        os_ext.attach_windows(Arc::clone(&env.windows));
+        os_ext.attach_input(Arc::clone(&env.input_runtime));
+        os_ext.attach_last_error_setter(Some(set_last_error));
+
+        *ACTIVE_ENV
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&env));
+        let _active_guard = ActiveEnvGuard;
+
+        let hle_lookup = LinuxHleLookup { env: &env };
+        let guests = env.snapshot_guest_export_records();
+        for (dll, sym) in [
+            ("xinput1_4.dll", "XInputGetState"),
+            ("xinput1_3.dll", "XInputEnable"),
+            ("xinput9_1_0.dll", "XInputGetState"),
+            ("d3dcompiler_47.dll", "D3DReflect"),
+            ("d3dcompiler_46.dll", "D3DStripShader"),
+            ("d3dcompiler_43.dll", "D3DCreateBlob"),
+            ("version.dll", "GetFileVersionInfoSizeW"),
+            ("version.dll", "GetFileVersionInfoW"),
+            ("version.dll", "VerQueryValueW"),
+            ("bcrypt.dll", "BCryptOpenAlgorithmProvider"),
+            ("bcrypt.dll", "BCryptHashData"),
+            ("bcrypt.dll", "BCryptCloseAlgorithmProvider"),
+        ] {
+            let resolved = resolve_runtime_export(
+                ExportLookupStart::SyntheticHle(dll),
+                &ForwardedSymbol::Name(sym.to_owned()),
+                &guests,
+                synthetic_hle_forwarders(),
+                &hle_lookup,
+            )
+            .unwrap_or_else(|e| panic!("resolve_runtime_export({dll}!{sym}) failed: {e:?}"));
+            assert_eq!(resolved.hops(), 0);
+            assert_ne!(resolved.address(), 0);
+            assert_eq!(
+                Some(resolved.address()),
+                env.hle_thunk_exact_for(dll, sym),
+                "{dll}!{sym} should resolve to pre-emitted RX thunk"
+            );
+        }
+
+        unsafe {
+            let h_xinput = hle_load_library_a(c"xinput1_4.dll".as_ptr().cast());
+            let h_xinput13 = hle_load_library_a(c"xinput1_3.dll".as_ptr().cast());
+            let h_d3dc = hle_load_library_a(c"d3dcompiler_46.dll".as_ptr().cast());
+            let h_d3dc43 = hle_load_library_a(c"d3dcompiler_43.dll".as_ptr().cast());
+            let h_ver = hle_load_library_a(c"version.dll".as_ptr().cast());
+            let h_bcrypt = hle_load_library_a(c"bcrypt.dll".as_ptr().cast());
+            assert!(
+                !h_xinput.is_null()
+                    && !h_xinput13.is_null()
+                    && !h_d3dc.is_null()
+                    && !h_d3dc43.is_null()
+                    && !h_ver.is_null()
+                    && !h_bcrypt.is_null()
+            );
+
+            let p_xinput_get_state =
+                hle_get_proc_address(h_xinput, c"XInputGetState".as_ptr().cast());
+            let p_xinput_enable = hle_get_proc_address(h_xinput13, c"XInputEnable".as_ptr().cast());
+            let p_d3d_create_blob =
+                hle_get_proc_address(h_d3dc43, c"D3DCreateBlob".as_ptr().cast());
+            let p_d3d_strip = hle_get_proc_address(h_d3dc, c"D3DStripShader".as_ptr().cast());
+            let p_ver_size =
+                hle_get_proc_address(h_ver, c"GetFileVersionInfoSizeW".as_ptr().cast());
+            let p_bcrypt_open =
+                hle_get_proc_address(h_bcrypt, c"BCryptOpenAlgorithmProvider".as_ptr().cast());
+            let p_bcrypt_close =
+                hle_get_proc_address(h_bcrypt, c"BCryptCloseAlgorithmProvider".as_ptr().cast());
+
+            assert!(!p_xinput_get_state.is_null());
+            assert!(!p_xinput_enable.is_null());
+            assert!(!p_d3d_create_blob.is_null());
+            assert!(!p_d3d_strip.is_null());
+            assert!(!p_ver_size.is_null());
+            assert!(!p_bcrypt_open.is_null());
+            assert!(!p_bcrypt_close.is_null());
+
+            let f_xinput_get_state: unsafe extern "win64" fn(u32, *mut RawXInputState) -> u32 =
+                std::mem::transmute(p_xinput_get_state);
+            let mut xstate = RawXInputState::default();
+            assert_eq!(f_xinput_get_state(0, &mut xstate), 1167);
+
+            let f_xinput_enable: unsafe extern "win64" fn(i32) =
+                std::mem::transmute(p_xinput_enable);
+            f_xinput_enable(1);
+
+            let f_bcrypt_open: unsafe extern "win64" fn(
+                *mut *mut c_void,
+                *const u16,
+                *const u16,
+                u32,
+            ) -> i32 = std::mem::transmute(p_bcrypt_open);
+            let f_bcrypt_close: unsafe extern "win64" fn(*mut c_void, u32) -> i32 =
+                std::mem::transmute(p_bcrypt_close);
+            let mut h_alg: *mut c_void = ptr::null_mut();
+            let sha256_w = to_wide_z("SHA256");
+            assert_eq!(
+                f_bcrypt_open(&mut h_alg, sha256_w.as_ptr(), ptr::null(), 0),
+                0
+            );
+            assert!(!h_alg.is_null());
+            assert_eq!(f_bcrypt_close(h_alg, 0), 0);
+
+            let f_create_blob: unsafe extern "win64" fn(usize, *mut *mut c_void) -> i32 =
+                std::mem::transmute(p_d3d_create_blob);
+            let mut blob: *mut c_void = ptr::null_mut();
+            assert_eq!(f_create_blob(32, &mut blob), 0);
+            assert!(!blob.is_null());
+            let vtbl = *(blob as *const *const *const c_void);
+            let release: unsafe extern "win64" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*vtbl.add(2));
+            assert_eq!(release(blob), 0);
+
+            let f_ver_size: unsafe extern "win64" fn(*const u16, *mut u32) -> u32 =
+                std::mem::transmute(p_ver_size);
+            let missing_w = to_wide_z(r"T:\missing.dll");
+            assert_eq!(f_ver_size(missing_w.as_ptr(), ptr::null_mut()), 0);
+        }
+
+        let counters = env
+            .counters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count_for = |dll: &str, sym: &str| -> u64 {
+            counters
+                .iter()
+                .find(|c| c.dll_name == dll && c.symbol_name == sym)
+                .map_or(0, |c| c.counter.load(Ordering::Relaxed))
+        };
+        assert_eq!(count_for("xinput1_4.dll", "XInputGetState"), 1);
+        assert_eq!(count_for("xinput1_3.dll", "XInputEnable"), 1);
+        assert_eq!(count_for("d3dcompiler_43.dll", "D3DCreateBlob"), 1);
+        assert_eq!(count_for("version.dll", "GetFileVersionInfoSizeW"), 1);
+        assert_eq!(count_for("bcrypt.dll", "BCryptOpenAlgorithmProvider"), 1);
+        assert_eq!(count_for("bcrypt.dll", "BCryptCloseAlgorithmProvider"), 1);
     }
 }
