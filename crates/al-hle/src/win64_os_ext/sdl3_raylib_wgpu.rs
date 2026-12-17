@@ -45,6 +45,7 @@ const ERROR_CLASS_DOES_NOT_EXIST: u32 = 1411;
 const CLR_INVALID: u32 = 0xFFFF_FFFF;
 const CO_E_CLASSSTRING: i32 = 0x8004_01F3u32 as i32;
 
+const CR_SUCCESS: u32 = 0x0000_0000;
 const CR_INVALID_POINTER: u32 = 0x0000_0003;
 const CR_INVALID_FLAG: u32 = 0x0000_0004;
 const CR_NO_SUCH_DEVNODE: u32 = 0x0000_000D;
@@ -831,6 +832,58 @@ win64_abi_fn!(hle_cm_get_device_id_a(
         return CR_INVALID_FLAG;
     }
     CR_NO_SUCH_DEVNODE
+});
+
+win64_abi_fn!(hle_cm_get_device_id_list_size_w(
+    pul_len: *mut u32,
+    psz_filter: *const u16,
+    _ul_flags: u32,
+) -> u32 {
+    let st = &default_os_ext().sdl3_raylib_wgpu;
+    st.record_call(
+        "cfgmgr32.dll",
+        "CM_Get_Device_ID_List_SizeW",
+        HleCallDisposition::Handled,
+    );
+    if !is_valid_guest_mut_ptr(pul_len) {
+        return CR_INVALID_POINTER;
+    }
+    if !psz_filter.is_null() && (psz_filter as usize) < MIN_VALID_GUEST_PTR {
+        return CR_INVALID_POINTER;
+    }
+    // Empty multi-sz list (`"\0\0"`): 2 WCHARs.
+    unsafe { ptr::write_unaligned(pul_len, 2) };
+    CR_SUCCESS
+});
+
+win64_abi_fn!(hle_cm_get_device_id_list_w(
+    psz_filter: *const u16,
+    buffer: *mut u16,
+    buffer_len: u32,
+    _ul_flags: u32,
+) -> u32 {
+    let st = &default_os_ext().sdl3_raylib_wgpu;
+    st.record_call(
+        "cfgmgr32.dll",
+        "CM_Get_Device_ID_ListW",
+        HleCallDisposition::Handled,
+    );
+    if !psz_filter.is_null() && (psz_filter as usize) < MIN_VALID_GUEST_PTR {
+        return CR_INVALID_POINTER;
+    }
+    if !is_valid_guest_mut_ptr(buffer) {
+        return CR_INVALID_POINTER;
+    }
+    if buffer_len == 0 {
+        return CR_BUFFER_SMALL;
+    }
+    unsafe {
+        ptr::write_unaligned(buffer, 0);
+        if buffer_len >= 2 {
+            ptr::write_unaligned(buffer.add(1), 0);
+        }
+    }
+    CR_SUCCESS
 });
 
 // ---- 3. imm32.dll (4 symbols) ----
@@ -3423,7 +3476,11 @@ pub(super) fn classify_export(canonical_dll: &str, sym: &str) -> Option<ImportRe
             Some(ImportResolution::HleImplemented)
         }
         (
-            SETUPAPI_DLL,
+            SETUPAPI_DLL | "cfgmgr32.dll",
+            "CM_Get_Device_ID_List_SizeW" | "CM_Get_Device_ID_ListW",
+        ) => Some(ImportResolution::HleImplemented),
+        (
+            SETUPAPI_DLL | "cfgmgr32.dll",
             "SetupDiGetClassDevsA"
             | "SetupDiGetDeviceInstanceIdA"
             | "CM_Locate_DevNodeA"
@@ -3550,6 +3607,12 @@ pub(super) fn lookup_export(canonical_dll: &str, sym: &str) -> Option<u64> {
         (SETUPAPI_DLL | "cfgmgr32.dll", "CM_Get_Parent") => hle_cm_get_parent as *const () as usize,
         (SETUPAPI_DLL | "cfgmgr32.dll", "CM_Get_Device_IDA") => {
             hle_cm_get_device_id_a as *const () as usize
+        }
+        (SETUPAPI_DLL | "cfgmgr32.dll", "CM_Get_Device_ID_List_SizeW") => {
+            hle_cm_get_device_id_list_size_w as *const () as usize
+        }
+        (SETUPAPI_DLL | "cfgmgr32.dll", "CM_Get_Device_ID_ListW") => {
+            hle_cm_get_device_id_list_w as *const () as usize
         }
 
         (IMM32_DLL, "ImmSetCompositionStringW") => {

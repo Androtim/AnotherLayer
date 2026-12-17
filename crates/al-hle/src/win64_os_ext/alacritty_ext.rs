@@ -636,9 +636,14 @@ win64_abi_fn!(hle_register_wait_for_single_object(
     1
 });
 
-win64_abi_fn!(hle_unregister_wait(wait_handle: *mut c_void) -> i32 {
+fn unregister_wait_common(
+    wait_handle: *mut c_void,
+    completion_event: *mut c_void,
+    sym: &str,
+) -> i32 {
+    let _ = completion_event;
     let st = &default_os_ext().alacritty_ext;
-    st.record_call(KERNEL32_DLL, "UnregisterWait", HleCallDisposition::Handled);
+    st.record_call(KERNEL32_DLL, sym, HleCallDisposition::Handled);
     if wait_handle.is_null() {
         st.set_last_error(ERROR_INVALID_HANDLE);
         return 0;
@@ -655,6 +660,17 @@ win64_abi_fn!(hle_unregister_wait(wait_handle: *mut c_void) -> i32 {
     }
     st.set_last_error(ERROR_SUCCESS);
     1
+}
+
+win64_abi_fn!(hle_unregister_wait(wait_handle: *mut c_void) -> i32 {
+    unregister_wait_common(wait_handle, ptr::null_mut(), "UnregisterWait")
+});
+
+win64_abi_fn!(hle_unregister_wait_ex(
+    wait_handle: *mut c_void,
+    completion_event: *mut c_void,
+) -> i32 {
+    unregister_wait_common(wait_handle, completion_event, "UnregisterWaitEx")
 });
 
 win64_abi_fn!(hle_read_directory_changes_w(
@@ -1295,6 +1311,7 @@ pub(super) fn classify_export(canonical_dll: &str, sym: &str) -> Option<ImportRe
             "GetProcessId"
             | "RegisterWaitForSingleObject"
             | "UnregisterWait"
+            | "UnregisterWaitEx"
             | "WriteFileEx"
             | "GetWindowsDirectoryW"
             | "CreatePseudoConsole"
@@ -1337,6 +1354,9 @@ pub(super) fn lookup_export(canonical_dll: &str, sym: &str) -> Option<u64> {
         }
         (KERNEL32_DLL | KERNELBASE_DLL, "UnregisterWait") => {
             hle_unregister_wait as *const () as usize
+        }
+        (KERNEL32_DLL | KERNELBASE_DLL, "UnregisterWaitEx") => {
+            hle_unregister_wait_ex as *const () as usize
         }
         (KERNEL32_DLL | KERNELBASE_DLL, "ReadDirectoryChangesW") => {
             hle_read_directory_changes_w as *const () as usize

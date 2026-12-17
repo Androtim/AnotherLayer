@@ -1285,6 +1285,12 @@ win64_abi_fn!(hle_imm_notify_ime(
 
 // ---- Win64 ABI Exports: 4. crypt32.dll ----
 
+impl GodotBatch2State {
+    pub(super) fn open_sandbox_cert_store_named(&self, store_name: String) -> *mut c_void {
+        open_sandbox_cert_store(self, Some(store_name))
+    }
+}
+
 fn open_sandbox_cert_store(st: &GodotBatch2State, store_name: Option<String>) -> *mut c_void {
     let Some(name) = store_name.filter(|s| !s.is_empty()) else {
         st.set_last_error(ERROR_INVALID_PARAMETER);
@@ -1391,13 +1397,16 @@ win64_abi_fn!(hle_cert_close_store(h_cert_store: *mut c_void, _dw_flags: u32) ->
     }
 });
 
-win64_abi_fn!(hle_cert_free_certificate_context(_p_cert_context: *const c_void) -> i32 {
+win64_abi_fn!(hle_cert_free_certificate_context(p_cert_context: *const c_void) -> i32 {
     let st = &default_os_ext().godot_batch2;
     st.record_call(
         CRYPT32_DLL,
         "CertFreeCertificateContext",
         HleCallDisposition::Stubbed,
     );
+    default_os_ext()
+        .crypt32_ext
+        .free_cert_context_if_owned(p_cert_context);
     st.set_last_error(ERROR_SUCCESS);
     1
 });

@@ -705,6 +705,53 @@ impl Advapi32State {
         }
     }
 
+    /// `RegDeleteTreeW` removing all subkeys and values of `hkey` (or `subkey` under `hkey`).
+    pub fn reg_delete_tree(
+        &self,
+        hkey: usize,
+        subkey: Option<&str>,
+        recorder: Option<&FlightRecorder>,
+    ) -> u32 {
+        let mut guard = self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some((hive, mut path)) = guard.resolve_handle(hkey) else {
+            return ERROR_INVALID_HANDLE;
+        };
+        let extra = split_subkey_path(subkey);
+        if extra.is_empty() {
+            let Some(node) = guard.get_node_mut(hive, &path) else {
+                return ERROR_INVALID_HANDLE;
+            };
+            if node.read_only {
+                return ERROR_ACCESS_DENIED;
+            }
+            node.subkeys.clear();
+            node.values.clear();
+        } else {
+            path.extend(extra);
+            let Some((leaf, parent_path)) = path.split_last() else {
+                return ERROR_INVALID_HANDLE;
+            };
+            let Some(parent) = guard.get_node_mut(hive, parent_path) else {
+                return ERROR_FILE_NOT_FOUND;
+            };
+            let leaf_key = leaf.to_ascii_lowercase();
+            let Some(target) = parent.subkeys.get(&leaf_key) else {
+                return ERROR_FILE_NOT_FOUND;
+            };
+            if parent.read_only || target.read_only {
+                return ERROR_ACCESS_DENIED;
+            }
+            parent.subkeys.remove(&leaf_key);
+        }
+        if let Some(rec) = recorder {
+            rec.record_hle_call(ADVAPI32_DLL, "RegDeleteTreeW", HleCallDisposition::Handled);
+        }
+        ERROR_SUCCESS
+    }
+
     /// `RegGetValueW` combining subkey traversal and `RRF_RT_*` type validation.
     pub fn reg_get_value(
         &self,
@@ -712,6 +759,19 @@ impl Advapi32State {
         subkey: Option<&str>,
         value_name: Option<&str>,
         flags: u32,
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<(u32, Vec<u8>), u32> {
+        self.reg_get_value_ex(hkey, subkey, value_name, flags, true, recorder)
+    }
+
+    /// `RegGetValueW` / `RegGetValueA` combining subkey traversal and `RRF_RT_*` validation.
+    pub fn reg_get_value_ex(
+        &self,
+        hkey: usize,
+        subkey: Option<&str>,
+        value_name: Option<&str>,
+        flags: u32,
+        wide: bool,
         recorder: Option<&FlightRecorder>,
     ) -> Result<(u32, Vec<u8>), u32> {
         let guard = self
@@ -753,10 +813,15 @@ impl Advapi32State {
             }
         }
 
+        let out_bytes = decode_value_bytes(val, wide);
         if let Some(rec) = recorder {
-            rec.record_hle_call(ADVAPI32_DLL, "RegGetValueW", HleCallDisposition::Handled);
+            rec.record_hle_call(
+                ADVAPI32_DLL,
+                if wide { "RegGetValueW" } else { "RegGetValueA" },
+                HleCallDisposition::Handled,
+            );
         }
-        Ok((reported_type, val.data.clone()))
+        Ok((reported_type, out_bytes))
     }
 
     /// `EventRegister` no-op ETW registration.
@@ -1228,26 +1293,23 @@ win64_abi_fn!(hle_reg_delete_value_w(h_key: usize, lp_value_name: *const u16) ->
         .reg_delete_value(h_key, name.as_deref(), ctx.recorder()) as i32
 });
 
-win64_abi_fn!(hle_reg_get_value_w(
+#[allow(clippy::too_many_arguments)]
+unsafe fn reg_get_value_common(
     h_key: usize,
-    lp_sub_key: *const u16,
-    lp_value: *const u16,
+    subkey: Option<&str>,
+    value: Option<&str>,
     dw_flags: u32,
     pdw_type: *mut u32,
     pv_data: *mut c_void,
     pcb_data: *mut u32,
+    wide: bool,
 ) -> i32 {
-    let subkey = unsafe { read_wstr_bounded(lp_sub_key, 4096) };
-    let value = unsafe { read_wstr_bounded(lp_value, 4096) };
     let zero_on_fail = (dw_flags & RRF_ZEROONFAILURE) != 0;
     let ctx = default_os_ext();
-    match ctx.advapi32.reg_get_value(
-        h_key,
-        subkey.as_deref(),
-        value.as_deref(),
-        dw_flags,
-        ctx.recorder(),
-    ) {
+    match ctx
+        .advapi32
+        .reg_get_value_ex(h_key, subkey, value, dw_flags, wide, ctx.recorder())
+    {
         Ok((ty, bytes)) => unsafe {
             write_query_result(
                 pdw_type,
@@ -1267,6 +1329,103 @@ win64_abi_fn!(hle_reg_get_value_w(
             }
             e as i32
         }
+    }
+}
+
+win64_abi_fn!(hle_reg_get_value_w(
+    h_key: usize,
+    lp_sub_key: *const u16,
+    lp_value: *const u16,
+    dw_flags: u32,
+    pdw_type: *mut u32,
+    pv_data: *mut c_void,
+    pcb_data: *mut u32,
+) -> i32 {
+    let subkey = unsafe { read_wstr_bounded(lp_sub_key, 4096) };
+    let value = unsafe { read_wstr_bounded(lp_value, 4096) };
+    unsafe {
+        reg_get_value_common(
+            h_key,
+            subkey.as_deref(),
+            value.as_deref(),
+            dw_flags,
+            pdw_type,
+            pv_data,
+            pcb_data,
+            true,
+        )
+    }
+});
+
+win64_abi_fn!(hle_reg_get_value_a(
+    h_key: usize,
+    lp_sub_key: *const u8,
+    lp_value: *const u8,
+    dw_flags: u32,
+    pdw_type: *mut u32,
+    pv_data: *mut c_void,
+    pcb_data: *mut u32,
+) -> i32 {
+    let subkey = unsafe { read_cstr_bounded(lp_sub_key, 4096) };
+    let value = unsafe { read_cstr_bounded(lp_value, 4096) };
+    unsafe {
+        reg_get_value_common(
+            h_key,
+            subkey.as_deref(),
+            value.as_deref(),
+            dw_flags,
+            pdw_type,
+            pv_data,
+            pcb_data,
+            false,
+        )
+    }
+});
+
+win64_abi_fn!(hle_reg_delete_tree_w(h_key: usize, lp_sub_key: *const u16) -> i32 {
+    let subkey = unsafe { read_wstr_bounded(lp_sub_key, 4096) };
+    let ctx = default_os_ext();
+    ctx.advapi32
+        .reg_delete_tree(h_key, subkey.as_deref(), ctx.recorder()) as i32
+});
+
+win64_abi_fn!(hle_reg_open_key_transacted_w(
+    h_key: usize,
+    lp_sub_key: *const u16,
+    ul_options: u32,
+    sam_desired: u32,
+    phk_result: *mut usize,
+    _h_transaction: *mut c_void,
+    _p_extended_parameter: *mut c_void,
+) -> i32 {
+    unsafe { hle_reg_open_key_ex_w(h_key, lp_sub_key, ul_options, sam_desired, phk_result) }
+});
+
+win64_abi_fn!(hle_reg_create_key_transacted_w(
+    h_key: usize,
+    lp_sub_key: *const u16,
+    reserved: u32,
+    lp_class: *mut u16,
+    dw_options: u32,
+    sam_desired: u32,
+    lp_security_attributes: *const c_void,
+    phk_result: *mut usize,
+    lpdw_disposition: *mut u32,
+    _h_transaction: *mut c_void,
+    _p_extended_parameter: *mut c_void,
+) -> i32 {
+    unsafe {
+        hle_reg_create_key_ex_w(
+            h_key,
+            lp_sub_key,
+            reserved,
+            lp_class,
+            dw_options,
+            sam_desired,
+            lp_security_attributes,
+            phk_result,
+            lpdw_disposition,
+        )
     }
 });
 
@@ -1366,7 +1525,11 @@ pub(super) fn lookup_export(sym: &str) -> Option<u64> {
         "RegEnumKeyExW" => hle_reg_enum_key_ex_w as *const () as usize,
         "RegEnumValueW" => hle_reg_enum_value_w as *const () as usize,
         "RegDeleteValueW" => hle_reg_delete_value_w as *const () as usize,
+        "RegDeleteTreeW" => hle_reg_delete_tree_w as *const () as usize,
         "RegGetValueW" => hle_reg_get_value_w as *const () as usize,
+        "RegGetValueA" => hle_reg_get_value_a as *const () as usize,
+        "RegCreateKeyTransactedW" => hle_reg_create_key_transacted_w as *const () as usize,
+        "RegOpenKeyTransactedW" => hle_reg_open_key_transacted_w as *const () as usize,
         "EventRegister" => hle_event_register as *const () as usize,
         "EventUnregister" => hle_event_unregister as *const () as usize,
         "EventWrite" => hle_event_write as *const () as usize,

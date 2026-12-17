@@ -9,9 +9,10 @@
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/wingdi/
 
 use super::{
-    default_os_ext, read_wstr_bounded, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER,
-    ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS,
-    ERROR_SUCCESS, E_INVALIDARG, E_NOINTERFACE, E_OUTOFMEMORY, E_POINTER, S_OK,
+    default_os_ext, read_cstr_bounded, read_wstr_bounded, ERROR_ACCESS_DENIED,
+    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA,
+    ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, E_INVALIDARG, E_NOINTERFACE, E_OUTOFMEMORY, E_POINTER,
+    S_OK,
 };
 use al_core::{FlightRecorder, HleCallDisposition, HostCpuFeatures, ProvenanceMetadata, RunKind};
 use std::alloc::{alloc_zeroed, dealloc, Layout};
@@ -1286,22 +1287,20 @@ impl ApiSetExtState {
         1
     }
 
-    /// `LookupPrivilegeValueW`.
-    ///
-    /// # Safety
-    /// `lp_name` must be a readable NUL-terminated UTF-16 string and `lp_luid` must be writable.
-    pub unsafe fn lookup_privilege_value_w(
+    unsafe fn lookup_privilege_value_common(
         &self,
-        lp_system_name: *const u16,
-        lp_name: *const u16,
+        sys_name: Option<String>,
+        sys_name_nonnull: bool,
+        name: Option<String>,
         lp_luid: *mut u64,
+        symbol: &str,
     ) -> i32 {
         if !is_valid_guest_ptr(lp_luid) {
             self.set_last_error(ERROR_INVALID_PARAMETER);
             return 0;
         }
-        if !lp_system_name.is_null() {
-            let Some(sys_name) = (unsafe { read_wstr_bounded(lp_system_name, 256) }) else {
+        if sys_name_nonnull {
+            let Some(sys_name) = sys_name else {
                 self.set_last_error(ERROR_INVALID_PARAMETER);
                 return 0;
             };
@@ -1311,8 +1310,7 @@ impl ApiSetExtState {
                 return 0;
             }
         }
-        // SAFETY: Caller supplies a NUL-terminated UTF-16 privilege name.
-        let Some(name) = (unsafe { read_wstr_bounded(lp_name, 256) }) else {
+        let Some(name) = name else {
             self.set_last_error(ERROR_INVALID_PARAMETER);
             return 0;
         };
@@ -1323,12 +1321,62 @@ impl ApiSetExtState {
         // SAFETY: Validated writable `lp_luid` above.
         unsafe { ptr::write_unaligned(lp_luid, luid) };
         self.set_last_error(ERROR_SUCCESS);
-        self.record(
-            ADVAPI32_DLL,
-            "LookupPrivilegeValueW",
-            HleCallDisposition::Handled,
-        );
+        self.record(ADVAPI32_DLL, symbol, HleCallDisposition::Handled);
         1
+    }
+
+    /// `LookupPrivilegeValueW`.
+    ///
+    /// # Safety
+    /// `lp_name` must be a readable NUL-terminated UTF-16 string and `lp_luid` must be writable.
+    pub unsafe fn lookup_privilege_value_w(
+        &self,
+        lp_system_name: *const u16,
+        lp_name: *const u16,
+        lp_luid: *mut u64,
+    ) -> i32 {
+        let sys_name = if lp_system_name.is_null() {
+            None
+        } else {
+            unsafe { read_wstr_bounded(lp_system_name, 256) }
+        };
+        let name = unsafe { read_wstr_bounded(lp_name, 256) };
+        unsafe {
+            self.lookup_privilege_value_common(
+                sys_name,
+                !lp_system_name.is_null(),
+                name,
+                lp_luid,
+                "LookupPrivilegeValueW",
+            )
+        }
+    }
+
+    /// `LookupPrivilegeValueA`.
+    ///
+    /// # Safety
+    /// `lp_name` must be a readable NUL-terminated ANSI string and `lp_luid` must be writable.
+    pub unsafe fn lookup_privilege_value_a(
+        &self,
+        lp_system_name: *const u8,
+        lp_name: *const u8,
+        lp_luid: *mut u64,
+    ) -> i32 {
+        let sys_name = if lp_system_name.is_null() {
+            None
+        } else {
+            unsafe { read_cstr_bounded(lp_system_name, 256) }
+        };
+        let name = unsafe { read_cstr_bounded(lp_name, 256) };
+        unsafe {
+            self.lookup_privilege_value_common(
+                sys_name,
+                !lp_system_name.is_null(),
+                name,
+                lp_luid,
+                "LookupPrivilegeValueA",
+            )
+        }
     }
 
     /// `RegQueryInfoKeyW` against the sandboxed `Advapi32State`.
@@ -1710,6 +1758,19 @@ win64_abi_fn!(hle_lookup_privilege_value_w(
     }
 });
 
+win64_abi_fn!(hle_lookup_privilege_value_a(
+    lp_system_name: *const u8,
+    lp_name: *const u8,
+    lp_luid: *mut u64,
+) -> i32 {
+    // SAFETY: String and output pointer checks run inside `lookup_privilege_value_a`.
+    unsafe {
+        default_os_ext()
+            .api_set_ext
+            .lookup_privilege_value_a(lp_system_name, lp_name, lp_luid)
+    }
+});
+
 win64_abi_fn!(hle_reg_query_info_key_w(
     h_key: usize,
     lp_class: *mut u16,
@@ -1850,6 +1911,9 @@ pub(super) fn lookup_export(canonical_dll: &str, sym: &str) -> Option<u64> {
         }
         ("advapi32.dll", "LookupPrivilegeValueW") => {
             hle_lookup_privilege_value_w as *const () as usize
+        }
+        ("advapi32.dll", "LookupPrivilegeValueA") => {
+            hle_lookup_privilege_value_a as *const () as usize
         }
         ("advapi32.dll", "RegQueryInfoKeyW") => hle_reg_query_info_key_w as *const () as usize,
         ("advapi32.dll", "RegOpenKeyW") => hle_reg_open_key_w as *const () as usize,

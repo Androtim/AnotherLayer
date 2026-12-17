@@ -8,18 +8,19 @@
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/wincrypt/
 
 use super::{
-    default_os_ext, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
-    ERROR_MORE_DATA, ERROR_SUCCESS,
+    default_os_ext, read_cstr_bounded, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE,
+    ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_SUCCESS,
 };
 use al_core::{FlightRecorder, HleCallDisposition, SubsystemDomain, TelemetryValue};
+use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::fmt::Write as _;
 use std::mem::size_of;
 use std::ptr;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 const CRYPT32_DLL: &str = "crypt32.dll";
 const MIN_VALID_GUEST_PTR: usize = 0x10000;
@@ -87,17 +88,49 @@ pub struct CertChainPolicyStatus {
     pub pvExtraPolicyStatus: *mut c_void,
 }
 
+/// C-ABI `CERT_CONTEXT` matching Win64 `wincrypt.h` (`40` bytes).
+#[allow(non_snake_case)]
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CertContext {
+    pub dwCertEncodingType: u32,
+    pub pbCertEncoded: *mut u8,
+    pub cbCertEncoded: u32,
+    pub pCertInfo: *mut c_void,
+    pub hCertStore: *mut c_void,
+}
+
+#[derive(Debug)]
+struct OwnedCertAlloc {
+    ptr: *mut u8,
+    layout: Layout,
+}
+
+// SAFETY: Tracked allocations are owned exclusively by `Crypt32ExtState` under a `Mutex`
+// and freed when explicitly released or when the state resets/drops.
+unsafe impl Send for OwnedCertAlloc {}
+
 /// Thread-safe, strictly offline `crypt32.dll` extension state.
 #[derive(Debug)]
 pub struct Crypt32ExtState {
     attached_recorder: RwLock<Option<Arc<FlightRecorder>>>,
     last_error_hook: RwLock<Option<fn(u32)>>,
     last_error_fallback: AtomicU32,
+    next_chain_engine: AtomicUsize,
+    chain_engines: Mutex<BTreeSet<usize>>,
+    cert_allocs: Mutex<BTreeMap<usize, OwnedCertAlloc>>,
+    cert_props: Mutex<BTreeMap<(usize, u32), Vec<u8>>>,
 }
 
 impl Default for Crypt32ExtState {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for Crypt32ExtState {
+    fn drop(&mut self) {
+        self.clear_cert_allocs();
     }
 }
 
@@ -109,6 +142,41 @@ impl Crypt32ExtState {
             attached_recorder: RwLock::new(None),
             last_error_hook: RwLock::new(None),
             last_error_fallback: AtomicU32::new(ERROR_SUCCESS),
+            next_chain_engine: AtomicUsize::new(0xC300_0001),
+            chain_engines: Mutex::new(BTreeSet::new()),
+            cert_allocs: Mutex::new(BTreeMap::new()),
+            cert_props: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn clear_cert_allocs(&self) {
+        let mut allocs = self
+            .cert_allocs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (_, item) in std::mem::take(&mut *allocs) {
+            // SAFETY: Allocated with `alloc_zeroed(item.layout)`.
+            unsafe { dealloc(item.ptr, item.layout) };
+        }
+    }
+
+    pub(super) fn free_cert_context_if_owned(&self, p_cert_context: *const c_void) {
+        if p_cert_context.is_null() {
+            return;
+        }
+        let key = p_cert_context as usize;
+        self.cert_props
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|&(ctx, _), _| ctx != key);
+        if let Some(item) = self
+            .cert_allocs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key)
+        {
+            // SAFETY: Allocated with `alloc_zeroed(item.layout)`.
+            unsafe { dealloc(item.ptr, item.layout) };
         }
     }
 
@@ -141,10 +209,19 @@ impl Crypt32ExtState {
         self.reset();
     }
 
-    /// Resets last-error tracking state.
+    /// Resets last-error tracking state and transient certificate/engine handles.
     pub fn reset(&self) {
         self.last_error_fallback
             .store(ERROR_SUCCESS, Ordering::Release);
+        self.chain_engines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.cert_props
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.clear_cert_allocs();
     }
 
     /// Returns the most recent Win32 error recorded by this state.
@@ -750,6 +827,230 @@ impl Crypt32ExtState {
             i64::from(ERROR_NOT_SUPPORTED),
         );
         ptr::null()
+    }
+
+    /// `crypt32.dll!CertOpenStore` (strictly offline sandboxed store).
+    ///
+    /// # Safety
+    /// `lpsz_store_provider` may be an integer atom (`<= 0xFFFF`) or a NUL-terminated C string.
+    pub unsafe fn cert_open_store(
+        &self,
+        lpsz_store_provider: *const u8,
+        _dw_encoding_type: u32,
+        _h_crypt_prov: usize,
+        _dw_flags: u32,
+        _pv_para: *const c_void,
+    ) -> *mut c_void {
+        let raw = lpsz_store_provider as usize;
+        let store_name = if raw <= 0xFFFF {
+            format!("store_prov#{raw:#x}")
+        } else {
+            let Some(s) = (unsafe { read_cstr_bounded(lpsz_store_provider, 256) }) else {
+                self.set_last_error(ERROR_INVALID_PARAMETER);
+                self.record_call(
+                    "CertOpenStore",
+                    HleCallDisposition::Handled,
+                    "CertOpenStore invalid provider pointer".to_owned(),
+                    i64::from(ERROR_INVALID_PARAMETER),
+                );
+                return ptr::null_mut();
+            };
+            if s.is_empty() {
+                "memory".to_owned()
+            } else {
+                s
+            }
+        };
+        let handle = default_os_ext()
+            .godot_batch2
+            .open_sandbox_cert_store_named(store_name);
+        self.set_last_error(ERROR_SUCCESS);
+        self.record_call(
+            "CertOpenStore",
+            HleCallDisposition::Handled,
+            format!("CertOpenStore -> 0x{:x}", handle as usize),
+            i64::from(ERROR_SUCCESS),
+        );
+        handle
+    }
+
+    /// `crypt32.dll!CertCreateCertificateChainEngine` (strictly offline).
+    ///
+    /// # Safety
+    /// `p_config` and `ph_chain_engine` must be valid guest pointers.
+    pub unsafe fn cert_create_certificate_chain_engine(
+        &self,
+        p_config: *const u32,
+        ph_chain_engine: *mut *mut c_void,
+    ) -> i32 {
+        if !is_valid_guest_ptr(p_config) || !is_valid_guest_ptr(ph_chain_engine) {
+            self.set_last_error(ERROR_INVALID_PARAMETER);
+            self.record_call(
+                "CertCreateCertificateChainEngine",
+                HleCallDisposition::Handled,
+                "CertCreateCertificateChainEngine invalid pointer".to_owned(),
+                i64::from(ERROR_INVALID_PARAMETER),
+            );
+            return 0;
+        }
+        // SAFETY: `p_config` passed `is_valid_guest_ptr`.
+        let cb_size = unsafe { ptr::read_unaligned(p_config) };
+        if cb_size < 4 {
+            self.set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let handle = self.next_chain_engine.fetch_add(1, Ordering::Relaxed);
+        self.chain_engines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(handle);
+        // SAFETY: `ph_chain_engine` passed `is_valid_guest_ptr`.
+        unsafe { ptr::write_unaligned(ph_chain_engine, handle as *mut c_void) };
+        self.set_last_error(ERROR_SUCCESS);
+        self.record_call(
+            "CertCreateCertificateChainEngine",
+            HleCallDisposition::Handled,
+            format!("CertCreateCertificateChainEngine -> 0x{handle:x}"),
+            i64::from(ERROR_SUCCESS),
+        );
+        1
+    }
+
+    /// `crypt32.dll!CertFreeCertificateChainEngine`.
+    pub fn cert_free_certificate_chain_engine(&self, h_chain_engine: *mut c_void) {
+        if !h_chain_engine.is_null() {
+            self.chain_engines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&(h_chain_engine as usize));
+        }
+        self.record_call(
+            "CertFreeCertificateChainEngine",
+            HleCallDisposition::Handled,
+            "CertFreeCertificateChainEngine".to_owned(),
+            i64::from(ERROR_SUCCESS),
+        );
+    }
+
+    /// `crypt32.dll!CertSetCertificateContextProperty`.
+    ///
+    /// # Safety
+    /// `p_cert_context` must be a valid readable guest pointer.
+    pub unsafe fn cert_set_certificate_context_property(
+        &self,
+        p_cert_context: *const c_void,
+        dw_prop_id: u32,
+        _dw_flags: u32,
+        pv_data: *const c_void,
+    ) -> i32 {
+        if !is_valid_guest_ptr(p_cert_context) {
+            self.set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let key = (p_cert_context as usize, dw_prop_id);
+        let mut props = self
+            .cert_props
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pv_data.is_null() {
+            props.remove(&key);
+        } else {
+            if !is_valid_guest_ptr(pv_data) {
+                self.set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            // Store up to 16 bytes for `CRYPT_DATA_BLOB` tracking in-memory.
+            let mut buf = [0u8; 16];
+            // SAFETY: `pv_data` passed `is_valid_guest_ptr`.
+            unsafe { ptr::copy_nonoverlapping(pv_data.cast::<u8>(), buf.as_mut_ptr(), buf.len()) };
+            props.insert(key, buf.to_vec());
+        }
+        self.set_last_error(ERROR_SUCCESS);
+        self.record_call(
+            "CertSetCertificateContextProperty",
+            HleCallDisposition::Handled,
+            format!("CertSetCertificateContextProperty(prop={dw_prop_id}) -> 1"),
+            i64::from(ERROR_SUCCESS),
+        );
+        1
+    }
+
+    /// `crypt32.dll!CertAddEncodedCertificateToStore` (strictly offline in-memory store).
+    ///
+    /// # Safety
+    /// Non-null `pb_cert_encoded` and `pp_cert_context` must point to valid guest memory.
+    pub unsafe fn cert_add_encoded_certificate_to_store(
+        &self,
+        h_cert_store: *mut c_void,
+        dw_cert_encoding_type: u32,
+        pb_cert_encoded: *const u8,
+        cb_cert_encoded: u32,
+        _dw_add_disposition: u32,
+        pp_cert_context: *mut *const c_void,
+    ) -> i32 {
+        let valid_store = !h_cert_store.is_null()
+            && default_os_ext()
+                .godot_batch2
+                .has_cert_store(h_cert_store as usize);
+        if !valid_store {
+            self.set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        if cb_cert_encoded == 0 || !is_valid_guest_ptr(pb_cert_encoded) {
+            self.set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        if !pp_cert_context.is_null() {
+            if !is_valid_guest_ptr(pp_cert_context) {
+                self.set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            let total_bytes = size_of::<CertContext>().saturating_add(cb_cert_encoded as usize);
+            let Ok(layout) = Layout::from_size_align(total_bytes, 8) else {
+                self.set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            };
+            // SAFETY: `total_bytes >= size_of::<CertContext>()` and alignment is 8.
+            let raw_mem = unsafe { alloc_zeroed(layout) };
+            if raw_mem.is_null() {
+                self.set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            // SAFETY: `raw_mem` has `size_of::<CertContext>() + cb_cert_encoded` writable bytes.
+            unsafe {
+                let blob_ptr = raw_mem.add(size_of::<CertContext>());
+                ptr::copy_nonoverlapping(pb_cert_encoded, blob_ptr, cb_cert_encoded as usize);
+                ptr::write_unaligned(
+                    raw_mem.cast::<CertContext>(),
+                    CertContext {
+                        dwCertEncodingType: dw_cert_encoding_type,
+                        pbCertEncoded: blob_ptr,
+                        cbCertEncoded: cb_cert_encoded,
+                        pCertInfo: ptr::null_mut(),
+                        hCertStore: h_cert_store,
+                    },
+                );
+                ptr::write_unaligned(pp_cert_context, raw_mem.cast::<c_void>());
+            }
+            self.cert_allocs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    raw_mem as usize,
+                    OwnedCertAlloc {
+                        ptr: raw_mem,
+                        layout,
+                    },
+                );
+        }
+        self.set_last_error(ERROR_SUCCESS);
+        self.record_call(
+            "CertAddEncodedCertificateToStore",
+            HleCallDisposition::Handled,
+            format!("CertAddEncodedCertificateToStore(bytes={cb_cert_encoded}) -> 1"),
+            i64::from(ERROR_SUCCESS),
+        );
+        1
     }
 }
 
@@ -1409,6 +1710,76 @@ win64_abi_fn!(hle_cert_create_certificate_context(
     )
 });
 
+win64_abi_fn!(hle_cert_open_store(
+    lpsz_store_provider: *const u8,
+    dw_encoding_type: u32,
+    h_crypt_prov: usize,
+    dw_flags: u32,
+    pv_para: *const c_void,
+) -> *mut c_void {
+    unsafe {
+        default_os_ext().crypt32_ext.cert_open_store(
+            lpsz_store_provider,
+            dw_encoding_type,
+            h_crypt_prov,
+            dw_flags,
+            pv_para,
+        )
+    }
+});
+
+win64_abi_fn!(hle_cert_create_certificate_chain_engine(
+    p_config: *const u32,
+    ph_chain_engine: *mut *mut c_void,
+) -> i32 {
+    unsafe {
+        default_os_ext()
+            .crypt32_ext
+            .cert_create_certificate_chain_engine(p_config, ph_chain_engine)
+    }
+});
+
+win64_abi_fn!(hle_cert_free_certificate_chain_engine(h_chain_engine: *mut c_void) -> () {
+    default_os_ext()
+        .crypt32_ext
+        .cert_free_certificate_chain_engine(h_chain_engine);
+});
+
+win64_abi_fn!(hle_cert_set_certificate_context_property(
+    p_cert_context: *const c_void,
+    dw_prop_id: u32,
+    dw_flags: u32,
+    pv_data: *const c_void,
+) -> i32 {
+    unsafe {
+        default_os_ext()
+            .crypt32_ext
+            .cert_set_certificate_context_property(p_cert_context, dw_prop_id, dw_flags, pv_data)
+    }
+});
+
+win64_abi_fn!(hle_cert_add_encoded_certificate_to_store(
+    h_cert_store: *mut c_void,
+    dw_cert_encoding_type: u32,
+    pb_cert_encoded: *const u8,
+    cb_cert_encoded: u32,
+    dw_add_disposition: u32,
+    pp_cert_context: *mut *const c_void,
+) -> i32 {
+    unsafe {
+        default_os_ext()
+            .crypt32_ext
+            .cert_add_encoded_certificate_to_store(
+                h_cert_store,
+                dw_cert_encoding_type,
+                pb_cert_encoded,
+                cb_cert_encoded,
+                dw_add_disposition,
+                pp_cert_context,
+            )
+    }
+});
+
 pub(super) fn lookup_export(sym: &str) -> Option<u64> {
     let addr: usize = match sym {
         "CryptStringToBinaryA" => hle_crypt_string_to_binary_a as *const () as usize,
@@ -1426,6 +1797,19 @@ pub(super) fn lookup_export(sym: &str) -> Option<u64> {
             hle_cert_duplicate_certificate_context as *const () as usize
         }
         "CertCreateCertificateContext" => hle_cert_create_certificate_context as *const () as usize,
+        "CertOpenStore" => hle_cert_open_store as *const () as usize,
+        "CertCreateCertificateChainEngine" => {
+            hle_cert_create_certificate_chain_engine as *const () as usize
+        }
+        "CertFreeCertificateChainEngine" => {
+            hle_cert_free_certificate_chain_engine as *const () as usize
+        }
+        "CertSetCertificateContextProperty" => {
+            hle_cert_set_certificate_context_property as *const () as usize
+        }
+        "CertAddEncodedCertificateToStore" => {
+            hle_cert_add_encoded_certificate_to_store as *const () as usize
+        }
         _ => return None,
     };
     Some(addr as u64)

@@ -1,0 +1,2047 @@
+//! Sandboxed pure-Rust Win64 HLE extensions closing remaining `ntdll`,
+//! `advapi32` credential, `kernel32`, `user32`, and `ws2_32` imports for
+//! `uv.exe` standalone Linux execution.
+//!
+//! Built with Rust `std` only: zero external crates, zero `std::net`, zero host
+//! keyring/username/hostname reads, and zero GPU/Vulkan dependencies.
+
+use super::{
+    default_os_ext, read_wstr_bounded, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND,
+    ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_SUCCESS, NTSTATUS_INVALID_HANDLE,
+    NTSTATUS_INVALID_PARAMETER, NTSTATUS_NOT_IMPLEMENTED, NTSTATUS_NOT_SUPPORTED, NTSTATUS_SUCCESS,
+    NTSTATUS_UNSUCCESSFUL,
+};
+use crate::resolver::ImportResolution;
+use crate::vfs::VfsRouter;
+use crate::winsock_sandbox::{
+    WinsockSandbox, FIONBIO, FIONREAD, SOCKET_ERROR, WSAEINVAL, WSA_SUCCESS,
+};
+use al_core::{FlightRecorder, HleCallDisposition, HostCpuFeatures, ProvenanceMetadata, RunKind};
+use std::alloc::{alloc_zeroed, dealloc, Layout};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::c_void;
+use std::fs::{self, File, OpenOptions};
+use std::io::Read;
+use std::mem::size_of;
+use std::path::{Path, PathBuf};
+use std::ptr;
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+const NTDLL_DLL: &str = "ntdll.dll";
+const ADVAPI32_DLL: &str = "advapi32.dll";
+const KERNEL32_DLL: &str = "kernel32.dll";
+const KERNELBASE_DLL: &str = "kernelbase.dll";
+const USER32_DLL: &str = "user32.dll";
+const WS2_32_DLL: &str = "ws2_32.dll";
+const WSOCK32_DLL: &str = "wsock32.dll";
+
+const MIN_VALID_GUEST_PTR: usize = 0x10000;
+const INVALID_HANDLE_VAL: usize = usize::MAX;
+const UV_HANDLE_BASE: usize = 0xC400_0001;
+
+const ERROR_PATH_NOT_FOUND: u32 = 3;
+const ERROR_LOCK_VIOLATION: u32 = 33;
+const ERROR_FILE_EXISTS: u32 = 80;
+const ERROR_NOT_LOCKED: u32 = 158;
+const ERROR_ALREADY_EXISTS: u32 = 183;
+const ERROR_BAD_EXE_FORMAT: u32 = 193;
+const ERROR_NOT_FOUND: u32 = 1168;
+
+const STATUS_ACCESS_DENIED_NT: i32 = 0xC000_0022u32 as i32;
+const STATUS_OBJECT_NAME_NOT_FOUND_NT: i32 = 0xC000_0034u32 as i32;
+const STATUS_OBJECT_NAME_COLLISION_NT: i32 = 0xC000_0035u32 as i32;
+const STATUS_OBJECT_PATH_NOT_FOUND_NT: i32 = 0xC000_003Au32 as i32;
+const STATUS_NOT_A_REPARSE_POINT_NT: i32 = 0xC000_0275u32 as i32;
+
+const FILE_OPENED_INFO: usize = 1;
+const FILE_CREATED_INFO: usize = 2;
+const FILE_OVERWRITTEN_INFO: usize = 3;
+
+const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
+const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+
+const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
+const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+const LOCKFILE_VALID_MASK: u32 = LOCKFILE_FAIL_IMMEDIATELY | LOCKFILE_EXCLUSIVE_LOCK;
+
+const FILE_SKIP_COMPLETION_PORT_ON_SUCCESS: u8 = 0x01;
+const FILE_SKIP_SET_EVENT_ON_HANDLE: u8 = 0x02;
+const FILE_COMPLETION_VALID_MASK: u8 =
+    FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE;
+
+const SCS_32BIT_BINARY: u32 = 0;
+const SCS_64BIT_BINARY: u32 = 6;
+
+const WSAEFAULT: i32 = 10014;
+const WSAEOPNOTSUPP: i32 = 10045;
+const SIO_BSP_HANDLE: u32 = 0x4800_001B;
+const SIO_BSP_HANDLE_SELECT: u32 = 0x4800_001C;
+const SIO_BSP_HANDLE_POLL: u32 = 0x4800_001D;
+const SIO_BASE_HANDLE: u32 = 0x4800_0022;
+const SIO_KEEPALIVE_VALS: u32 = 0x9800_0004;
+const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+const SIO_UDP_NETRESET: u32 = 0x9800_000F;
+
+const SOL_SOCKET: i32 = 0xFFFF;
+const SO_TYPE: i32 = 0x1008;
+
+#[cfg(target_arch = "x86_64")]
+macro_rules! uv_abi_fn {
+    ($(#[$meta:meta])* $vis:vis $name:ident($($arg:ident : $ty:ty),* $(,)?) -> $ret:ty $body:block) => {
+        /// Win64 ABI HLE export entrypoint.
+        ///
+        /// # Safety
+        /// Caller must pass valid Win64 ABI guest pointers conforming to Windows SDK contracts.
+        $(#[$meta])*
+        #[cfg(target_arch = "x86_64")]
+        #[allow(clippy::too_many_arguments)]
+        $vis unsafe extern "win64" fn $name($($arg: $ty),*) -> $ret $body
+    };
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+macro_rules! uv_abi_fn {
+    ($(#[$meta:meta])* $vis:vis $name:ident($($arg:ident : $ty:ty),* $(,)?) -> $ret:ty $body:block) => {
+        /// Win64 ABI HLE export entrypoint.
+        ///
+        /// # Safety
+        /// Caller must pass valid Win64 ABI guest pointers conforming to Windows SDK contracts.
+        $(#[$meta])*
+        #[cfg(not(target_arch = "x86_64"))]
+        #[allow(clippy::too_many_arguments)]
+        $vis unsafe extern "system" fn $name($($arg: $ty),*) -> $ret $body
+    };
+}
+
+/// Runtime hooks bridging `uv_ext` to an active `al-runtime` guest process.
+#[derive(Clone, Copy)]
+pub struct UvExtRuntimeHooks {
+    pub resolve_host_path: fn(&str) -> Option<PathBuf>,
+    pub open_file_handle: fn(&str, u32, u32) -> Result<usize, u32>,
+    pub open_afd_handle: fn() -> Result<usize, u32>,
+    pub is_known_file_handle: fn(usize) -> bool,
+    pub cancel_io_ex: fn(usize, *const c_void) -> Result<(), u32>,
+    pub send_message_w: fn(*mut c_void, u32, u64, i64) -> isize,
+    pub set_last_error: fn(u32),
+}
+
+static RUNTIME_HOOKS: AtomicPtr<UvExtRuntimeHooks> = AtomicPtr::new(ptr::null_mut());
+
+/// Installs or clears active runtime hooks for `uv_ext`.
+pub fn set_runtime_hooks(hooks: Option<&'static UvExtRuntimeHooks>) {
+    let ptr = hooks.map_or(ptr::null_mut(), |h| ptr::from_ref(h).cast_mut());
+    RUNTIME_HOOKS.store(ptr, Ordering::Release);
+}
+
+#[inline]
+fn active_hooks() -> Option<&'static UvExtRuntimeHooks> {
+    let ptr = RUNTIME_HOOKS.load(Ordering::Acquire);
+    if ptr.is_null() {
+        None
+    } else {
+        // SAFETY: Installed via `set_runtime_hooks` from a `'static` table.
+        Some(unsafe { &*ptr })
+    }
+}
+
+/// Win64 `UNICODE_STRING` (`16` bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct UnicodeString {
+    pub length: u16,
+    pub maximum_length: u16,
+    pub buffer: *const u16,
+}
+
+const _: () = assert!(size_of::<UnicodeString>() == 16);
+
+/// Win64 `OBJECT_ATTRIBUTES` (`48` bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ObjectAttributes {
+    pub length: u32,
+    pub root_directory: usize,
+    pub object_name: *const UnicodeString,
+    pub attributes: u32,
+    pub security_descriptor: usize,
+    pub security_quality_of_service: usize,
+}
+
+const _: () = assert!(size_of::<ObjectAttributes>() == 48);
+
+/// Win64 `IO_STATUS_BLOCK` (`16` bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IoStatusBlock {
+    pub status: usize,
+    pub information: usize,
+}
+
+const _: () = assert!(size_of::<IoStatusBlock>() == 16);
+
+/// Win64 `OVERLAPPED` (`32` bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Overlapped {
+    pub internal: usize,
+    pub internal_high: usize,
+    pub offset: u32,
+    pub offset_high: u32,
+    pub h_event: usize,
+}
+
+const _: () = assert!(size_of::<Overlapped>() == 32);
+
+/// Win64 `WSABUF` (`16` bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct WsaBuf {
+    pub len: u32,
+    pub buf: *mut u8,
+}
+
+const _: () = assert!(size_of::<WsaBuf>() == 16);
+
+/// Win64 `CREDENTIAL_ATTRIBUTEW` (`24` bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CredentialAttributeW {
+    pub keyword: *mut u16,
+    pub flags: u32,
+    pub value_size: u32,
+    pub value: *mut u8,
+}
+
+const _: () = assert!(size_of::<CredentialAttributeW>() == 24);
+
+/// Win64 `CREDENTIALW` (`80` bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CredentialW {
+    pub flags: u32,
+    pub cred_type: u32,
+    pub target_name: *mut u16,
+    pub comment: *mut u16,
+    pub last_written: u64,
+    pub credential_blob_size: u32,
+    pub credential_blob: *mut u8,
+    pub persist: u32,
+    pub attribute_count: u32,
+    pub attributes: *mut CredentialAttributeW,
+    pub target_alias: *mut u16,
+    pub user_name: *mut u16,
+}
+
+const _: () = assert!(size_of::<CredentialW>() == 80);
+
+#[derive(Debug, Clone)]
+struct StoredCredAttr {
+    keyword: String,
+    flags: u32,
+    value: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+struct StoredCredential {
+    flags: u32,
+    cred_type: u32,
+    target_name: String,
+    comment: Option<String>,
+    last_written: u64,
+    blob: Vec<u8>,
+    persist: u32,
+    attributes: Vec<StoredCredAttr>,
+    target_alias: Option<String>,
+    user_name: Option<String>,
+}
+
+#[derive(Debug)]
+struct OwnedAlloc {
+    ptr: *mut u8,
+    layout: Layout,
+}
+
+// SAFETY: Tracked allocations are owned exclusively by `UvExtState` under a `Mutex`
+// and freed by `CredFree` or when the state resets/drops.
+unsafe impl Send for OwnedAlloc {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileLockRange {
+    handle: usize,
+    start: u64,
+    end: u64,
+    exclusive: bool,
+}
+
+#[derive(Debug)]
+enum FallbackHandle {
+    File(#[allow(dead_code)] File),
+    Afd,
+}
+
+/// Stateful sandboxed HLE store for `uv_ext`.
+#[derive(Debug)]
+pub struct UvExtState {
+    attached_recorder: RwLock<Option<Arc<FlightRecorder>>>,
+    attached_vfs: RwLock<Option<Arc<VfsRouter>>>,
+    attached_winsock: RwLock<Option<Arc<WinsockSandbox>>>,
+    last_error_hook: RwLock<Option<fn(u32)>>,
+    last_error_fallback: AtomicU32,
+    fallback_winsock: WinsockSandbox,
+    credentials: Mutex<BTreeMap<(String, u32), StoredCredential>>,
+    cred_allocs: Mutex<BTreeMap<usize, OwnedAlloc>>,
+    next_handle: AtomicUsize,
+    fallback_handles: Mutex<BTreeMap<usize, FallbackHandle>>,
+    afd_handles: Mutex<BTreeSet<usize>>,
+    completion_modes: Mutex<BTreeMap<usize, u8>>,
+    file_locks: Mutex<Vec<FileLockRange>>,
+}
+
+impl Default for UvExtState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for UvExtState {
+    fn drop(&mut self) {
+        self.clear_cred_allocs();
+    }
+}
+
+impl UvExtState {
+    /// Creates an isolated `UvExtState`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            attached_recorder: RwLock::new(None),
+            attached_vfs: RwLock::new(None),
+            attached_winsock: RwLock::new(None),
+            last_error_hook: RwLock::new(None),
+            last_error_fallback: AtomicU32::new(ERROR_SUCCESS),
+            fallback_winsock: WinsockSandbox::new(),
+            credentials: Mutex::new(BTreeMap::new()),
+            cred_allocs: Mutex::new(BTreeMap::new()),
+            next_handle: AtomicUsize::new(UV_HANDLE_BASE),
+            fallback_handles: Mutex::new(BTreeMap::new()),
+            afd_handles: Mutex::new(BTreeSet::new()),
+            completion_modes: Mutex::new(BTreeMap::new()),
+            file_locks: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Attaches an optional [`FlightRecorder`] for HLE telemetry.
+    pub fn attach_recorder(&self, recorder: Arc<FlightRecorder>) {
+        *self
+            .attached_recorder
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(recorder);
+    }
+
+    /// Attaches an optional [`VfsRouter`] for sandboxed path resolution.
+    pub fn attach_vfs(&self, vfs: Arc<VfsRouter>) {
+        *self
+            .attached_vfs
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(vfs);
+    }
+
+    /// Attaches an optional [`WinsockSandbox`] for `WSAIoctl` / `WSASend`.
+    pub fn attach_winsock(&self, winsock: Arc<WinsockSandbox>) {
+        *self
+            .attached_winsock
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(winsock);
+    }
+
+    /// Attaches an optional guest `SetLastError` callback.
+    pub fn attach_last_error_setter(&self, setter: Option<fn(u32)>) {
+        *self
+            .last_error_hook
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = setter;
+    }
+
+    /// Detaches runtime-scoped hooks when guest execution exits.
+    pub fn detach_runtime_hooks(&self) {
+        *self
+            .attached_recorder
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .attached_vfs
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .attached_winsock
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .last_error_hook
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Resets transient credentials, handles, file locks, and allocations.
+    pub fn reset(&self) {
+        self.last_error_fallback
+            .store(ERROR_SUCCESS, Ordering::Release);
+        self.credentials
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.fallback_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.afd_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.completion_modes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.file_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.clear_cred_allocs();
+    }
+
+    /// Returns the most recent Win32 error recorded by this state.
+    #[must_use]
+    pub fn last_error(&self) -> u32 {
+        self.last_error_fallback.load(Ordering::Acquire)
+    }
+
+    /// Registers a synthetic or fallback handle for unit testing.
+    pub fn register_fallback_handle(&self, handle: usize) {
+        self.fallback_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(handle, FallbackHandle::Afd);
+    }
+
+    fn clear_cred_allocs(&self) {
+        let mut allocs = self
+            .cred_allocs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (_, item) in std::mem::take(&mut *allocs) {
+            // SAFETY: Allocated with `alloc_zeroed(item.layout)`.
+            unsafe { dealloc(item.ptr, item.layout) };
+        }
+    }
+
+    fn set_last_error(&self, err: u32) {
+        self.last_error_fallback.store(err, Ordering::Release);
+        if let Some(hooks) = active_hooks() {
+            (hooks.set_last_error)(err);
+        } else if let Some(hook) = *self
+            .last_error_hook
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            hook(err);
+        }
+    }
+
+    fn record_call(&self, dll: &str, sym: &str, disp: HleCallDisposition) {
+        if let Some(rec) = self
+            .attached_recorder
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            rec.record_hle_call(dll, sym, disp);
+        }
+    }
+
+    fn recorder_clone(&self) -> FlightRecorder {
+        if let Some(rec) = self
+            .attached_recorder
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            return (**rec).clone();
+        }
+        FlightRecorder::new(ProvenanceMetadata::new(
+            "uv-ext",
+            "AnotherLayer",
+            "dev",
+            HostCpuFeatures::default(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ))
+    }
+
+    fn is_known_handle(&self, h: usize) -> bool {
+        if h == 0 || h == INVALID_HANDLE_VAL {
+            return false;
+        }
+        if let Some(hooks) = active_hooks() {
+            if (hooks.is_known_file_handle)(h) {
+                return true;
+            }
+        }
+        if self
+            .afd_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&h)
+        {
+            return true;
+        }
+        self.fallback_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&h)
+    }
+
+    fn resolve_sandbox_path(&self, raw: &str) -> Result<PathBuf, u32> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+        if let Some(hooks) = active_hooks() {
+            if let Some(p) = (hooks.resolve_host_path)(trimmed) {
+                return Ok(p);
+            }
+        }
+        let vfs = self
+            .attached_vfs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(vfs) = vfs else {
+            return Err(ERROR_ACCESS_DENIED);
+        };
+        let stripped = strip_nt_or_dos_prefix(trimmed);
+        vfs.resolve_guest_path(stripped)
+            .map(|(_, host)| host)
+            .map_err(|_| ERROR_ACCESS_DENIED)
+    }
+}
+
+#[inline]
+fn is_valid_guest_ptr<T>(ptr: *const T) -> bool {
+    !ptr.is_null() && (ptr as usize) >= MIN_VALID_GUEST_PTR
+}
+
+#[inline]
+fn is_valid_guest_mut_ptr<T>(ptr: *mut T) -> bool {
+    !ptr.is_null() && (ptr as usize) >= MIN_VALID_GUEST_PTR
+}
+
+fn strip_nt_or_dos_prefix(raw: &str) -> &str {
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with(r"\??\") || lower.starts_with(r"\\?\") || lower.starts_with(r"\\.\") {
+        let rest = &raw[4..];
+        let rest_lower = rest.to_ascii_lowercase();
+        if rest_lower.starts_with("unc\\") {
+            return &rest[4..];
+        }
+        return rest;
+    }
+    if lower.starts_with(r"\dosdevices\") {
+        return &raw[12..];
+    }
+    raw
+}
+
+fn win32_err_to_ntstatus(err: u32) -> i32 {
+    match err {
+        ERROR_SUCCESS => NTSTATUS_SUCCESS,
+        ERROR_FILE_NOT_FOUND => STATUS_OBJECT_NAME_NOT_FOUND_NT,
+        ERROR_PATH_NOT_FOUND => STATUS_OBJECT_PATH_NOT_FOUND_NT,
+        ERROR_ACCESS_DENIED => STATUS_ACCESS_DENIED_NT,
+        ERROR_INVALID_HANDLE => NTSTATUS_INVALID_HANDLE,
+        ERROR_INVALID_PARAMETER => NTSTATUS_INVALID_PARAMETER,
+        ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS => STATUS_OBJECT_NAME_COLLISION_NT,
+        _ => NTSTATUS_UNSUCCESSFUL,
+    }
+}
+
+fn io_err_to_win32(err: &std::io::Error) -> u32 {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => ERROR_FILE_NOT_FOUND,
+        std::io::ErrorKind::PermissionDenied => ERROR_ACCESS_DENIED,
+        std::io::ErrorKind::AlreadyExists => ERROR_ALREADY_EXISTS,
+        std::io::ErrorKind::InvalidInput => ERROR_INVALID_PARAMETER,
+        _ => ERROR_ACCESS_DENIED,
+    }
+}
+
+fn nt_disp_to_win32(nt_disp: u32) -> Option<(u32, usize)> {
+    match nt_disp {
+        0 => Some((2, FILE_OVERWRITTEN_INFO)), // FILE_SUPERSEDE -> CREATE_ALWAYS
+        1 => Some((3, FILE_OPENED_INFO)),      // FILE_OPEN -> OPEN_EXISTING
+        2 => Some((1, FILE_CREATED_INFO)),     // FILE_CREATE -> CREATE_NEW
+        3 => Some((4, FILE_OPENED_INFO)),      // FILE_OPEN_IF -> OPEN_ALWAYS
+        4 => Some((5, FILE_OVERWRITTEN_INFO)), // FILE_OVERWRITE -> TRUNCATE_EXISTING
+        5 => Some((2, FILE_OVERWRITTEN_INFO)), // FILE_OVERWRITE_IF -> CREATE_ALWAYS
+        _ => None,
+    }
+}
+
+unsafe fn read_unicode_string(us_ptr: *const UnicodeString) -> Option<String> {
+    if !is_valid_guest_ptr(us_ptr) {
+        return None;
+    }
+    // SAFETY: Validated non-null aligned/unaligned readable `UNICODE_STRING`.
+    let us = unsafe { ptr::read_unaligned(us_ptr) };
+    if us.length == 0 {
+        return Some(String::new());
+    }
+    if us.length % 2 != 0 || !is_valid_guest_ptr(us.buffer) {
+        return None;
+    }
+    let count = (us.length / 2) as usize;
+    if count > 32768 {
+        return None;
+    }
+    // SAFETY: `us.buffer` is valid for `count` `u16` code units per NT contract.
+    let slice = unsafe { std::slice::from_raw_parts(us.buffer, count) };
+    Some(String::from_utf16_lossy(slice))
+}
+
+unsafe fn write_io_status_block(iosb: *mut IoStatusBlock, status: i32, info: usize) {
+    if is_valid_guest_mut_ptr(iosb) {
+        // SAFETY: Validated writable `IO_STATUS_BLOCK`.
+        unsafe {
+            ptr::write_unaligned(
+                iosb,
+                IoStatusBlock {
+                    status: status as isize as usize,
+                    information: info,
+                },
+            );
+        }
+    }
+}
+
+// ---- 1. ntdll.dll (3 symbols) ----
+
+uv_abi_fn!(pub hle_nt_create_file(
+    file_handle: *mut *mut c_void,
+    desired_access: u32,
+    object_attributes: *const ObjectAttributes,
+    io_status_block: *mut IoStatusBlock,
+    _allocation_size: *const i64,
+    _file_attributes: u32,
+    _share_access: u32,
+    create_disposition: u32,
+    create_options: u32,
+    _ea_buffer: *const c_void,
+    _ea_length: u32,
+) -> i32 {
+    let st = &default_os_ext().uv_ext;
+    st.record_call(NTDLL_DLL, "NtCreateFile", HleCallDisposition::Handled);
+    if !is_valid_guest_mut_ptr(file_handle)
+        || !is_valid_guest_ptr(object_attributes)
+        || !is_valid_guest_mut_ptr(io_status_block)
+    {
+        return NTSTATUS_INVALID_PARAMETER;
+    }
+    unsafe { ptr::write_unaligned(file_handle, ptr::null_mut()) };
+
+    let oa = unsafe { ptr::read_unaligned(object_attributes) };
+    if oa.length < size_of::<ObjectAttributes>() as u32 {
+        unsafe { write_io_status_block(io_status_block, NTSTATUS_INVALID_PARAMETER, 0) };
+        return NTSTATUS_INVALID_PARAMETER;
+    }
+    let Some(raw_name) = (unsafe { read_unicode_string(oa.object_name) }) else {
+        unsafe { write_io_status_block(io_status_block, NTSTATUS_INVALID_PARAMETER, 0) };
+        return NTSTATUS_INVALID_PARAMETER;
+    };
+    let Some((win32_disp, default_info)) = nt_disp_to_win32(create_disposition) else {
+        unsafe { write_io_status_block(io_status_block, NTSTATUS_INVALID_PARAMETER, 0) };
+        return NTSTATUS_INVALID_PARAMETER;
+    };
+    if oa.root_directory != 0 {
+        unsafe { write_io_status_block(io_status_block, NTSTATUS_NOT_IMPLEMENTED, 0) };
+        return NTSTATUS_NOT_IMPLEMENTED;
+    }
+
+    let lower = raw_name.replace('/', "\\").to_ascii_lowercase();
+    if lower.starts_with(r"\device\afd") || lower == r"\device\null" {
+        if let Some(hooks) = active_hooks() {
+            match (hooks.open_afd_handle)() {
+                Ok(h) => {
+                    st.afd_handles
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(h);
+                    unsafe {
+                        ptr::write_unaligned(file_handle, h as *mut c_void);
+                        write_io_status_block(io_status_block, NTSTATUS_SUCCESS, FILE_OPENED_INFO);
+                    }
+                    return NTSTATUS_SUCCESS;
+                }
+                Err(e) => {
+                    let nts = win32_err_to_ntstatus(e);
+                    unsafe { write_io_status_block(io_status_block, nts, 0) };
+                    return nts;
+                }
+            }
+        }
+        let h = st.next_handle.fetch_add(1, Ordering::Relaxed);
+        st.fallback_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(h, FallbackHandle::Afd);
+        st.afd_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(h);
+        unsafe {
+            ptr::write_unaligned(file_handle, h as *mut c_void);
+            write_io_status_block(io_status_block, NTSTATUS_SUCCESS, FILE_OPENED_INFO);
+        }
+        return NTSTATUS_SUCCESS;
+    }
+
+    let stripped = strip_nt_or_dos_prefix(&raw_name);
+    // Opening an existing directory via NtCreateFile on Linux must stay read-only.
+    let mut effective_access = desired_access;
+    let is_dir_flag = (create_options & 0x0000_0001) != 0;
+    if is_dir_flag || st.resolve_sandbox_path(stripped).is_ok_and(|p| p.is_dir()) {
+        effective_access = 0x8000_0000;
+    }
+
+    if let Some(hooks) = active_hooks() {
+        match (hooks.open_file_handle)(stripped, effective_access, win32_disp) {
+            Ok(h) => {
+                unsafe {
+                    ptr::write_unaligned(file_handle, h as *mut c_void);
+                    write_io_status_block(io_status_block, NTSTATUS_SUCCESS, default_info);
+                }
+                return NTSTATUS_SUCCESS;
+            }
+            Err(e) => {
+                let nts = win32_err_to_ntstatus(e);
+                unsafe { write_io_status_block(io_status_block, nts, 0) };
+                return nts;
+            }
+        }
+    }
+
+    let host_path = match st.resolve_sandbox_path(stripped) {
+        Ok(p) => p,
+        Err(e) => {
+            let nts = win32_err_to_ntstatus(e);
+            unsafe { write_io_status_block(io_status_block, nts, 0) };
+            return nts;
+        }
+    };
+    let mut opts = OpenOptions::new();
+    let want_write = (effective_access & 0x5000_0002) != 0;
+    opts.read(true).write(want_write);
+    match win32_disp {
+        1 => {
+            opts.write(true).create_new(true);
+        }
+        2 => {
+            opts.write(true).create(true).truncate(true);
+        }
+        3 => {}
+        4 => {
+            opts.write(true).create(true);
+        }
+        5 => {
+            opts.write(true).truncate(true);
+        }
+        _ => {}
+    }
+    match opts.open(&host_path) {
+        Ok(file) => {
+            let h = st.next_handle.fetch_add(1, Ordering::Relaxed);
+            st.fallback_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(h, FallbackHandle::File(file));
+            unsafe {
+                ptr::write_unaligned(file_handle, h as *mut c_void);
+                write_io_status_block(io_status_block, NTSTATUS_SUCCESS, default_info);
+            }
+            NTSTATUS_SUCCESS
+        }
+        Err(err) => {
+            let nts = win32_err_to_ntstatus(io_err_to_win32(&err));
+            unsafe { write_io_status_block(io_status_block, nts, 0) };
+            nts
+        }
+    }
+});
+
+uv_abi_fn!(pub hle_nt_device_io_control_file(
+    file_handle: *mut c_void,
+    _event: *mut c_void,
+    _apc_routine: *const c_void,
+    _apc_context: *mut c_void,
+    io_status_block: *mut IoStatusBlock,
+    io_control_code: u32,
+    input_buffer: *const c_void,
+    input_buffer_length: u32,
+    output_buffer: *mut c_void,
+    output_buffer_length: u32,
+) -> i32 {
+    let st = &default_os_ext().uv_ext;
+    st.record_call(
+        NTDLL_DLL,
+        "NtDeviceIoControlFile",
+        HleCallDisposition::Handled,
+    );
+    if !is_valid_guest_mut_ptr(io_status_block)
+        || (input_buffer_length > 0 && !is_valid_guest_ptr(input_buffer))
+        || (output_buffer_length > 0 && !is_valid_guest_mut_ptr(output_buffer))
+    {
+        return NTSTATUS_INVALID_PARAMETER;
+    }
+    let h = file_handle as usize;
+    if !st.is_known_handle(h) {
+        unsafe { write_io_status_block(io_status_block, NTSTATUS_INVALID_HANDLE, 0) };
+        return NTSTATUS_INVALID_HANDLE;
+    }
+
+    match io_control_code {
+        FSCTL_SET_SPARSE => {
+            unsafe { write_io_status_block(io_status_block, NTSTATUS_SUCCESS, 0) };
+            NTSTATUS_SUCCESS
+        }
+        FSCTL_GET_REPARSE_POINT => {
+            unsafe { write_io_status_block(io_status_block, STATUS_NOT_A_REPARSE_POINT_NT, 0) };
+            STATUS_NOT_A_REPARSE_POINT_NT
+        }
+        _ => {
+            unsafe { write_io_status_block(io_status_block, NTSTATUS_NOT_SUPPORTED, 0) };
+            NTSTATUS_NOT_SUPPORTED
+        }
+    }
+});
+
+uv_abi_fn!(pub hle_nt_cancel_io_file_ex(
+    file_handle: *mut c_void,
+    io_request_to_cancel: *const c_void,
+    io_status_block: *mut IoStatusBlock,
+) -> i32 {
+    let st = &default_os_ext().uv_ext;
+    st.record_call(NTDLL_DLL, "NtCancelIoFileEx", HleCallDisposition::Handled);
+    if !is_valid_guest_mut_ptr(io_status_block) {
+        return NTSTATUS_INVALID_PARAMETER;
+    }
+    if !io_request_to_cancel.is_null() && !is_valid_guest_ptr(io_request_to_cancel) {
+        unsafe { write_io_status_block(io_status_block, NTSTATUS_INVALID_PARAMETER, 0) };
+        return NTSTATUS_INVALID_PARAMETER;
+    }
+    let h = file_handle as usize;
+    if let Some(hooks) = active_hooks() {
+        if (hooks.is_known_file_handle)(h) {
+            match (hooks.cancel_io_ex)(h, io_request_to_cancel) {
+                Ok(()) => {
+                    unsafe { write_io_status_block(io_status_block, NTSTATUS_SUCCESS, 0) };
+                    return NTSTATUS_SUCCESS;
+                }
+                Err(e) => {
+                    let nts = win32_err_to_ntstatus(e);
+                    unsafe { write_io_status_block(io_status_block, nts, 0) };
+                    return nts;
+                }
+            }
+        }
+    }
+    if !st.is_known_handle(h) {
+        unsafe { write_io_status_block(io_status_block, NTSTATUS_INVALID_HANDLE, 0) };
+        return NTSTATUS_INVALID_HANDLE;
+    }
+    unsafe { write_io_status_block(io_status_block, NTSTATUS_SUCCESS, 0) };
+    NTSTATUS_SUCCESS
+});
+
+// ---- 2. advapi32.dll Credentials (4 symbols) ----
+
+fn align_up(v: usize, align: usize) -> usize {
+    (v + align - 1) & !(align - 1)
+}
+
+fn push_utf16_nul(buf: &mut Vec<u8>, s: &str) -> usize {
+    let off = buf.len();
+    for unit in s.encode_utf16().chain(std::iter::once(0)) {
+        buf.extend_from_slice(&unit.to_le_bytes());
+    }
+    off
+}
+
+uv_abi_fn!(pub hle_cred_write_w(credential: *const CredentialW, flags: u32) -> i32 {
+    let st = &default_os_ext().uv_ext;
+    st.record_call(ADVAPI32_DLL, "CredWriteW", HleCallDisposition::Handled);
+    if flags != 0 || !is_valid_guest_ptr(credential) {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let cred = unsafe { ptr::read_unaligned(credential) };
+    let Some(target_name) = (unsafe { read_wstr_bounded(cred.target_name, 4096) }) else {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    if target_name.is_empty() {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if cred.credential_blob_size > 0 && !is_valid_guest_ptr(cred.credential_blob) {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if cred.attribute_count > 64
+        || (cred.attribute_count > 0 && !is_valid_guest_ptr(cred.attributes))
+    {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+
+    let blob = if cred.credential_blob_size == 0 {
+        Vec::new()
+    } else {
+        unsafe {
+            std::slice::from_raw_parts(cred.credential_blob, cred.credential_blob_size as usize)
+        }
+        .to_vec()
+    };
+    let comment = if cred.comment.is_null() {
+        None
+    } else {
+        unsafe { read_wstr_bounded(cred.comment, 4096) }
+    };
+    let target_alias = if cred.target_alias.is_null() {
+        None
+    } else {
+        unsafe { read_wstr_bounded(cred.target_alias, 4096) }
+    };
+    let user_name = if cred.user_name.is_null() {
+        None
+    } else {
+        unsafe { read_wstr_bounded(cred.user_name, 4096) }
+    };
+
+    let mut attributes = Vec::with_capacity(cred.attribute_count as usize);
+    for i in 0..(cred.attribute_count as usize) {
+        let attr = unsafe { ptr::read_unaligned(cred.attributes.add(i)) };
+        let Some(keyword) = (unsafe { read_wstr_bounded(attr.keyword, 1024) }) else {
+            st.set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        if attr.value_size > 0 && !is_valid_guest_ptr(attr.value) {
+            st.set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let value = if attr.value_size == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(attr.value, attr.value_size as usize) }.to_vec()
+        };
+        attributes.push(StoredCredAttr {
+            keyword,
+            flags: attr.flags,
+            value,
+        });
+    }
+
+    let key = (target_name.to_ascii_lowercase(), cred.cred_type);
+    st.credentials
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            key,
+            StoredCredential {
+                flags: cred.flags,
+                cred_type: cred.cred_type,
+                target_name,
+                comment,
+                last_written: cred.last_written,
+                blob,
+                persist: cred.persist,
+                attributes,
+                target_alias,
+                user_name,
+            },
+        );
+    st.set_last_error(ERROR_SUCCESS);
+    1
+});
+
+uv_abi_fn!(pub hle_cred_read_w(
+    target_name: *const u16,
+    cred_type: u32,
+    flags: u32,
+    credential: *mut *mut CredentialW,
+) -> i32 {
+    let st = &default_os_ext().uv_ext;
+    st.record_call(ADVAPI32_DLL, "CredReadW", HleCallDisposition::Handled);
+    if !is_valid_guest_mut_ptr(credential) {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    unsafe { ptr::write_unaligned(credential, ptr::null_mut()) };
+    if flags != 0 {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(target) = (unsafe { read_wstr_bounded(target_name, 4096) }) else {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    if target.is_empty() {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+
+    let stored = st
+        .credentials
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(target.to_ascii_lowercase(), cred_type))
+        .cloned();
+    let Some(entry) = stored else {
+        st.set_last_error(ERROR_NOT_FOUND);
+        return 0;
+    };
+
+    // Pack CredentialW + attributes + strings + blobs into one buffer so CredFree releases all.
+    let attr_array_off = size_of::<CredentialW>();
+    let payload_start = attr_array_off + entry.attributes.len() * size_of::<CredentialAttributeW>();
+    let mut payload = vec![0u8; payload_start];
+
+    let target_off = push_utf16_nul(&mut payload, &entry.target_name);
+    let comment_off = entry
+        .comment
+        .as_deref()
+        .map(|s| push_utf16_nul(&mut payload, s));
+    let alias_off = entry
+        .target_alias
+        .as_deref()
+        .map(|s| push_utf16_nul(&mut payload, s));
+    let user_off = entry
+        .user_name
+        .as_deref()
+        .map(|s| push_utf16_nul(&mut payload, s));
+
+    let blob_off = if entry.blob.is_empty() {
+        None
+    } else {
+        let off = payload.len();
+        payload.extend_from_slice(&entry.blob);
+        Some(off)
+    };
+
+    let mut attr_offs = Vec::with_capacity(entry.attributes.len());
+    for attr in &entry.attributes {
+        let pad = align_up(payload.len(), 2) - payload.len();
+        payload.resize(payload.len() + pad, 0);
+        let kw_off = push_utf16_nul(&mut payload, &attr.keyword);
+        let val_off = if attr.value.is_empty() {
+            None
+        } else {
+            let off = payload.len();
+            payload.extend_from_slice(&attr.value);
+            Some(off)
+        };
+        attr_offs.push((kw_off, attr.flags, attr.value.len() as u32, val_off));
+    }
+
+    let Ok(layout) = Layout::from_size_align(payload.len(), 8) else {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let raw = unsafe { alloc_zeroed(layout) };
+    if raw.is_null() {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+
+    unsafe {
+        ptr::copy_nonoverlapping(payload.as_ptr(), raw, payload.len());
+        let attrs_ptr = if entry.attributes.is_empty() {
+            ptr::null_mut()
+        } else {
+            raw.add(attr_array_off).cast::<CredentialAttributeW>()
+        };
+        for (idx, (kw_off, attr_flags, val_len, val_off)) in attr_offs.into_iter().enumerate() {
+            ptr::write_unaligned(
+                attrs_ptr.add(idx),
+                CredentialAttributeW {
+                    keyword: raw.add(kw_off).cast::<u16>(),
+                    flags: attr_flags,
+                    value_size: val_len,
+                    value: val_off.map_or(ptr::null_mut(), |o| raw.add(o)),
+                },
+            );
+        }
+        let out = CredentialW {
+            flags: entry.flags,
+            cred_type: entry.cred_type,
+            target_name: raw.add(target_off).cast::<u16>(),
+            comment: comment_off.map_or(ptr::null_mut(), |o| raw.add(o).cast::<u16>()),
+            last_written: entry.last_written,
+            credential_blob_size: entry.blob.len() as u32,
+            credential_blob: blob_off.map_or(ptr::null_mut(), |o| raw.add(o)),
+            persist: entry.persist,
+            attribute_count: entry.attributes.len() as u32,
+            attributes: attrs_ptr,
+            target_alias: alias_off.map_or(ptr::null_mut(), |o| raw.add(o).cast::<u16>()),
+            user_name: user_off.map_or(ptr::null_mut(), |o| raw.add(o).cast::<u16>()),
+        };
+        ptr::write_unaligned(raw.cast::<CredentialW>(), out);
+        ptr::write_unaligned(credential, raw.cast::<CredentialW>());
+    }
+    st.cred_allocs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(raw as usize, OwnedAlloc { ptr: raw, layout });
+    st.set_last_error(ERROR_SUCCESS);
+    1
+});
+
+uv_abi_fn!(pub hle_cred_delete_w(target_name: *const u16, cred_type: u32, flags: u32) -> i32 {
+    let st = &default_os_ext().uv_ext;
+    st.record_call(ADVAPI32_DLL, "CredDeleteW", HleCallDisposition::Handled);
+    if flags != 0 {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(target) = (unsafe { read_wstr_bounded(target_name, 4096) }) else {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    if target.is_empty() {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let removed = st
+        .credentials
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&(target.to_ascii_lowercase(), cred_type))
+        .is_some();
+    if removed {
+        st.set_last_error(ERROR_SUCCESS);
+        1
+    } else {
+        st.set_last_error(ERROR_NOT_FOUND);
+        0
+    }
+});
+
+uv_abi_fn!(pub hle_cred_free(buffer: *mut c_void) -> () {
+    let st = &default_os_ext().uv_ext;
+    st.record_call(ADVAPI32_DLL, "CredFree", HleCallDisposition::Handled);
+    if buffer.is_null() {
+        return;
+    }
+    if let Some(item) = st
+        .cred_allocs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&(buffer as usize))
+    {
+        // SAFETY: Allocated by `hle_cred_read_w` via `alloc_zeroed(item.layout)`.
+        unsafe { dealloc(item.ptr, item.layout) };
+    }
+});
+
+// ---- 3. kernel32.dll (5 symbols) ----
+
+uv_abi_fn!(pub hle_lock_file_ex(
+    h_file: *mut c_void,
+    dw_flags: u32,
+    dw_reserved: u32,
+    n_bytes_low: u32,
+    n_bytes_high: u32,
+    lp_overlapped: *mut Overlapped,
+) -> i32 {
+    let st = &default_os_ext().uv_ext;
+    st.record_call(KERNEL32_DLL, "LockFileEx", HleCallDisposition::Handled);
+    if dw_reserved != 0
+        || (dw_flags & !LOCKFILE_VALID_MASK) != 0
+        || !is_valid_guest_mut_ptr(lp_overlapped)
+    {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let h = h_file as usize;
+    if !st.is_known_handle(h) {
+        st.set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    let ov = unsafe { ptr::read_unaligned(lp_overlapped) };
+    let start = (u64::from(ov.offset_high) << 32) | u64::from(ov.offset);
+    let len = (u64::from(n_bytes_high) << 32) | u64::from(n_bytes_low);
+    let end = start.saturating_add(len);
+    let exclusive = (dw_flags & LOCKFILE_EXCLUSIVE_LOCK) != 0;
+
+    let mut locks = st
+        .file_locks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if len > 0 {
+        let conflict = locks.iter().any(|existing| {
+            existing.handle != h
+                && existing.start < end
+                && start < existing.end
+                && (exclusive || existing.exclusive)
+        });
+        if conflict {
+            st.set_last_error(ERROR_LOCK_VIOLATION);
+            return 0;
+        }
+    }
+    locks.push(FileLockRange {
+        handle: h,
+        start,
+        end,
+        exclusive,
+    });
+    unsafe {
+        let mut updated = ov;
+        updated.internal = 0;
+        updated.internal_high = 0;
+        ptr::write_unaligned(lp_overlapped, updated);
+    }
+    st.set_last_error(ERROR_SUCCESS);
+    1
+});
+
+uv_abi_fn!(pub hle_unlock_file(
+    h_file: *mut c_void,
+    dw_offset_low: u32,
+    dw_offset_high: u32,
+    n_bytes_low: u32,
+    n_bytes_high: u32,
+) -> i32 {
+    let st = &default_os_ext().uv_ext;
+    st.record_call(KERNEL32_DLL, "UnlockFile", HleCallDisposition::Handled);
+    let h = h_file as usize;
+    if !st.is_known_handle(h) {
+        st.set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    let start = (u64::from(dw_offset_high) << 32) | u64::from(dw_offset_low);
+    let len = (u64::from(n_bytes_high) << 32) | u64::from(n_bytes_low);
+    let end = start.saturating_add(len);
+    let mut locks = st
+        .file_locks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(pos) = locks
+        .iter()
+        .position(|l| l.handle == h && l.start == start && l.end == end)
+    {
+        locks.remove(pos);
+        st.set_last_error(ERROR_SUCCESS);
+        1
+    } else {
+        st.set_last_error(ERROR_NOT_LOCKED);
+        0
+    }
+});
+
+uv_abi_fn!(pub hle_set_file_completion_notification_modes(
+    file_handle: *mut c_void,
+    flags: u8,
+) -> i32 {
+    let st = &default_os_ext().uv_ext;
+    st.record_call(
+        KERNEL32_DLL,
+        "SetFileCompletionNotificationModes",
+        HleCallDisposition::Handled,
+    );
+    if (flags & !FILE_COMPLETION_VALID_MASK) != 0 {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let h = file_handle as usize;
+    let known_socket = {
+        let rec = st.recorder_clone();
+        let ws_guard = st
+            .attached_winsock
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ws = ws_guard.as_deref().unwrap_or(&st.fallback_winsock);
+        ws.get_sock_opt(h as u64, SOL_SOCKET, SO_TYPE, &rec).is_ok()
+    };
+    if !st.is_known_handle(h) && !known_socket {
+        st.set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    st.completion_modes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(h, flags);
+    st.set_last_error(ERROR_SUCCESS);
+    1
+});
+
+uv_abi_fn!(pub hle_create_hard_link_w(
+    lp_file_name: *const u16,
+    lp_existing_file_name: *const u16,
+    _lp_security_attributes: *const c_void,
+) -> i32 {
+    let st = &default_os_ext().uv_ext;
+    st.record_call(
+        KERNEL32_DLL,
+        "CreateHardLinkW",
+        HleCallDisposition::Handled,
+    );
+    let Some(new_raw) = (unsafe { read_wstr_bounded(lp_file_name, 4096) }) else {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Some(existing_raw) = (unsafe { read_wstr_bounded(lp_existing_file_name, 4096) }) else {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let new_host = match st.resolve_sandbox_path(&new_raw) {
+        Ok(p) => p,
+        Err(e) => {
+            st.set_last_error(e);
+            return 0;
+        }
+    };
+    let existing_host = match st.resolve_sandbox_path(&existing_raw) {
+        Ok(p) => p,
+        Err(e) => {
+            st.set_last_error(e);
+            return 0;
+        }
+    };
+    let Ok(meta) = fs::metadata(&existing_host) else {
+        st.set_last_error(ERROR_FILE_NOT_FOUND);
+        return 0;
+    };
+    if meta.is_dir() {
+        st.set_last_error(ERROR_ACCESS_DENIED);
+        return 0;
+    }
+    match fs::hard_link(&existing_host, &new_host) {
+        Ok(()) => {
+            st.set_last_error(ERROR_SUCCESS);
+            1
+        }
+        Err(err) => {
+            st.set_last_error(io_err_to_win32(&err));
+            0
+        }
+    }
+});
+
+fn detect_pe_binary_type(path: &Path) -> Result<u32, u32> {
+    let mut f = File::open(path).map_err(|e| io_err_to_win32(&e))?;
+    let mut hdr = [0u8; 4096];
+    let n = f.read(&mut hdr).map_err(|e| io_err_to_win32(&e))?;
+    if n < 0x40 || hdr[0] != b'M' || hdr[1] != b'Z' {
+        return Err(ERROR_BAD_EXE_FORMAT);
+    }
+    let e_lfanew = u32::from_le_bytes([hdr[0x3C], hdr[0x3D], hdr[0x3E], hdr[0x3F]]) as usize;
+    if e_lfanew + 6 > n {
+        return Err(ERROR_BAD_EXE_FORMAT);
+    }
+    if &hdr[e_lfanew..e_lfanew + 4] != b"PE\0\0" {
+        return Err(ERROR_BAD_EXE_FORMAT);
+    }
+    let machine = u16::from_le_bytes([hdr[e_lfanew + 4], hdr[e_lfanew + 5]]);
+    match machine {
+        0x8664 => Ok(SCS_64BIT_BINARY),
+        0x014C => Ok(SCS_32BIT_BINARY),
+        _ => Err(ERROR_BAD_EXE_FORMAT),
+    }
+}
+
+uv_abi_fn!(pub hle_get_binary_type_w(
+    lp_application_name: *const u16,
+    lp_binary_type: *mut u32,
+) -> i32 {
+    let st = &default_os_ext().uv_ext;
+    st.record_call(KERNEL32_DLL, "GetBinaryTypeW", HleCallDisposition::Handled);
+    if !is_valid_guest_mut_ptr(lp_binary_type) {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(app_raw) = (unsafe { read_wstr_bounded(lp_application_name, 4096) }) else {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let host_path = match st.resolve_sandbox_path(&app_raw) {
+        Ok(p) => p,
+        Err(e) => {
+            st.set_last_error(e);
+            return 0;
+        }
+    };
+    match detect_pe_binary_type(&host_path) {
+        Ok(ty) => {
+            unsafe { ptr::write_unaligned(lp_binary_type, ty) };
+            st.set_last_error(ERROR_SUCCESS);
+            1
+        }
+        Err(e) => {
+            st.set_last_error(e);
+            0
+        }
+    }
+});
+
+// ---- 4. user32.dll (1 symbol) ----
+
+uv_abi_fn!(pub hle_send_message_timeout_w(
+    hwnd: *mut c_void,
+    msg: u32,
+    wparam: u64,
+    lparam: i64,
+    _fu_flags: u32,
+    _u_timeout: u32,
+    lpdw_result: *mut usize,
+) -> isize {
+    let st = &default_os_ext().uv_ext;
+    st.record_call(
+        USER32_DLL,
+        "SendMessageTimeoutW",
+        HleCallDisposition::Handled,
+    );
+    if !lpdw_result.is_null() && !is_valid_guest_mut_ptr(lpdw_result) {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let res = if hwnd as usize == 0xFFFF || hwnd.is_null() {
+        1
+    } else if let Some(hooks) = active_hooks() {
+        (hooks.send_message_w)(hwnd, msg, wparam, lparam)
+    } else {
+        0
+    };
+    if !lpdw_result.is_null() {
+        unsafe { ptr::write_unaligned(lpdw_result, res as usize) };
+    }
+    st.set_last_error(ERROR_SUCCESS);
+    1
+});
+
+// ---- 5. ws2_32.dll (2 symbols) ----
+
+uv_abi_fn!(pub hle_ws2_wsa_ioctl(
+    s: usize,
+    dw_io_control_code: u32,
+    lpv_in_buffer: *const c_void,
+    cb_in_buffer: u32,
+    lpv_out_buffer: *mut c_void,
+    cb_out_buffer: u32,
+    lpcb_bytes_returned: *mut u32,
+    lp_overlapped: *mut c_void,
+    _lp_completion_routine: *const c_void,
+) -> i32 {
+    let st = &default_os_ext().uv_ext;
+    let rec = st.recorder_clone();
+    rec.record_hle_call(WS2_32_DLL, "WSAIoctl", HleCallDisposition::Handled);
+    let ws_guard = st
+        .attached_winsock
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ws = ws_guard.as_deref().unwrap_or(&st.fallback_winsock);
+
+    if (lp_overlapped.is_null() && !is_valid_guest_mut_ptr(lpcb_bytes_returned))
+        || (!lpcb_bytes_returned.is_null() && !is_valid_guest_mut_ptr(lpcb_bytes_returned))
+        || (cb_in_buffer > 0 && !is_valid_guest_ptr(lpv_in_buffer))
+        || (cb_out_buffer > 0 && !is_valid_guest_mut_ptr(lpv_out_buffer))
+    {
+        ws.set_last_error(WSAEFAULT);
+        return SOCKET_ERROR;
+    }
+    if ws
+        .get_sock_opt(s as u64, SOL_SOCKET, SO_TYPE, &rec)
+        .is_err()
+    {
+        return SOCKET_ERROR;
+    }
+    if !lpcb_bytes_returned.is_null() {
+        unsafe { ptr::write_unaligned(lpcb_bytes_returned, 0) };
+    }
+
+    match dw_io_control_code {
+        SIO_BASE_HANDLE | SIO_BSP_HANDLE | SIO_BSP_HANDLE_SELECT | SIO_BSP_HANDLE_POLL => {
+            if !lpcb_bytes_returned.is_null() {
+                unsafe { ptr::write_unaligned(lpcb_bytes_returned, 8) };
+            }
+            if cb_out_buffer < 8 || !is_valid_guest_mut_ptr(lpv_out_buffer) {
+                ws.set_last_error(WSAEFAULT);
+                return SOCKET_ERROR;
+            }
+            unsafe { ptr::write_unaligned(lpv_out_buffer.cast::<u64>(), s as u64) };
+            ws.set_last_error(WSA_SUCCESS);
+            0
+        }
+        code if code == FIONBIO as u32 => {
+            if cb_in_buffer < 4 || !is_valid_guest_ptr(lpv_in_buffer) {
+                ws.set_last_error(WSAEFAULT);
+                return SOCKET_ERROR;
+            }
+            let val = unsafe { ptr::read_unaligned(lpv_in_buffer.cast::<u32>()) };
+            match ws.ioctlsocket(s as u64, FIONBIO, val, &rec) {
+                Ok(_) => 0,
+                Err(_) => SOCKET_ERROR,
+            }
+        }
+        code if code == FIONREAD as u32 => {
+            if cb_out_buffer < 4 || !is_valid_guest_mut_ptr(lpv_out_buffer) {
+                ws.set_last_error(WSAEFAULT);
+                return SOCKET_ERROR;
+            }
+            match ws.ioctlsocket(s as u64, FIONREAD, 0, &rec) {
+                Ok(val) => {
+                    unsafe {
+                        ptr::write_unaligned(lpv_out_buffer.cast::<u32>(), val);
+                        if !lpcb_bytes_returned.is_null() {
+                            ptr::write_unaligned(lpcb_bytes_returned, 4);
+                        }
+                    }
+                    0
+                }
+                Err(_) => SOCKET_ERROR,
+            }
+        }
+        SIO_UDP_CONNRESET | SIO_UDP_NETRESET => {
+            if cb_in_buffer < 4 || !is_valid_guest_ptr(lpv_in_buffer) {
+                ws.set_last_error(WSAEFAULT);
+                return SOCKET_ERROR;
+            }
+            ws.set_last_error(WSA_SUCCESS);
+            0
+        }
+        SIO_KEEPALIVE_VALS => {
+            if cb_in_buffer < 12 || !is_valid_guest_ptr(lpv_in_buffer) {
+                ws.set_last_error(WSAEFAULT);
+                return SOCKET_ERROR;
+            }
+            ws.set_last_error(WSA_SUCCESS);
+            0
+        }
+        _ => {
+            ws.set_last_error(WSAEOPNOTSUPP);
+            SOCKET_ERROR
+        }
+    }
+});
+
+uv_abi_fn!(pub hle_ws2_wsa_send(
+    s: usize,
+    lp_buffers: *const WsaBuf,
+    dw_buffer_count: u32,
+    lp_number_of_bytes_sent: *mut u32,
+    _dw_flags: u32,
+    lp_overlapped: *mut c_void,
+    _lp_completion_routine: *const c_void,
+) -> i32 {
+    let st = &default_os_ext().uv_ext;
+    let rec = st.recorder_clone();
+    rec.record_hle_call(WS2_32_DLL, "WSASend", HleCallDisposition::Handled);
+    let ws_guard = st
+        .attached_winsock
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ws = ws_guard.as_deref().unwrap_or(&st.fallback_winsock);
+
+    if lp_overlapped.is_null() && !is_valid_guest_mut_ptr(lp_number_of_bytes_sent) {
+        ws.set_last_error(WSAEFAULT);
+        return SOCKET_ERROR;
+    }
+    if dw_buffer_count > 1024 || (dw_buffer_count > 0 && !is_valid_guest_ptr(lp_buffers)) {
+        ws.set_last_error(WSAEINVAL);
+        return SOCKET_ERROR;
+    }
+
+    let mut gathered = Vec::new();
+    for i in 0..(dw_buffer_count as usize) {
+        let wb = unsafe { ptr::read_unaligned(lp_buffers.add(i)) };
+        if wb.len > 0 {
+            if !is_valid_guest_ptr(wb.buf) {
+                ws.set_last_error(WSAEFAULT);
+                return SOCKET_ERROR;
+            }
+            let chunk = unsafe { std::slice::from_raw_parts(wb.buf, wb.len as usize) };
+            gathered.extend_from_slice(chunk);
+        }
+    }
+
+    let sent = ws.send(s as u64, &gathered, &rec);
+    if sent < 0 {
+        return SOCKET_ERROR;
+    }
+    if is_valid_guest_mut_ptr(lp_number_of_bytes_sent) {
+        unsafe { ptr::write_unaligned(lp_number_of_bytes_sent, sent as u32) };
+    }
+    0
+});
+
+// ---- Classification & Export Lookup ----
+
+/// Classifies Win64 OS imports implemented by `uv_ext`.
+#[must_use]
+pub(super) fn classify_export(canonical_dll: &str, sym: &str) -> Option<ImportResolution> {
+    match (canonical_dll, sym) {
+        (NTDLL_DLL, "NtCreateFile" | "NtDeviceIoControlFile" | "NtCancelIoFileEx") => {
+            Some(ImportResolution::HleImplemented)
+        }
+        (ADVAPI32_DLL, "CredWriteW" | "CredReadW" | "CredDeleteW" | "CredFree") => {
+            Some(ImportResolution::HleImplemented)
+        }
+        (
+            KERNEL32_DLL | KERNELBASE_DLL,
+            "LockFileEx"
+            | "UnlockFile"
+            | "SetFileCompletionNotificationModes"
+            | "CreateHardLinkW"
+            | "GetBinaryTypeW",
+        ) => Some(ImportResolution::HleImplemented),
+        (USER32_DLL, "SendMessageTimeoutW") => Some(ImportResolution::HleImplemented),
+        (WS2_32_DLL | WSOCK32_DLL, "WSAIoctl" | "WSASend") => {
+            Some(ImportResolution::HleImplemented)
+        }
+        _ => None,
+    }
+}
+
+/// Resolves an `extern "win64"` export pointer (`u64`) for `(canonical_dll, sym)`.
+#[must_use]
+pub(super) fn lookup_export(canonical_dll: &str, sym: &str) -> Option<u64> {
+    let addr: usize = match (canonical_dll, sym) {
+        (NTDLL_DLL, "NtCreateFile") => hle_nt_create_file as *const () as usize,
+        (NTDLL_DLL, "NtDeviceIoControlFile") => hle_nt_device_io_control_file as *const () as usize,
+        (NTDLL_DLL, "NtCancelIoFileEx") => hle_nt_cancel_io_file_ex as *const () as usize,
+
+        (ADVAPI32_DLL, "CredWriteW") => hle_cred_write_w as *const () as usize,
+        (ADVAPI32_DLL, "CredReadW") => hle_cred_read_w as *const () as usize,
+        (ADVAPI32_DLL, "CredDeleteW") => hle_cred_delete_w as *const () as usize,
+        (ADVAPI32_DLL, "CredFree") => hle_cred_free as *const () as usize,
+
+        (KERNEL32_DLL | KERNELBASE_DLL, "LockFileEx") => hle_lock_file_ex as *const () as usize,
+        (KERNEL32_DLL | KERNELBASE_DLL, "UnlockFile") => hle_unlock_file as *const () as usize,
+        (KERNEL32_DLL | KERNELBASE_DLL, "SetFileCompletionNotificationModes") => {
+            hle_set_file_completion_notification_modes as *const () as usize
+        }
+        (KERNEL32_DLL | KERNELBASE_DLL, "CreateHardLinkW") => {
+            hle_create_hard_link_w as *const () as usize
+        }
+        (KERNEL32_DLL | KERNELBASE_DLL, "GetBinaryTypeW") => {
+            hle_get_binary_type_w as *const () as usize
+        }
+
+        (USER32_DLL, "SendMessageTimeoutW") => hle_send_message_timeout_w as *const () as usize,
+
+        (WS2_32_DLL | WSOCK32_DLL, "WSAIoctl") => hle_ws2_wsa_ioctl as *const () as usize,
+        (WS2_32_DLL | WSOCK32_DLL, "WSASend") => hle_ws2_wsa_send as *const () as usize,
+
+        _ => return None,
+    };
+    Some(addr as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resolver::classify_import;
+    use crate::win64_os_ext::lookup_win64_os_export;
+    use crate::winsock_sandbox::{
+        SandboxSockAddr, AF_INET, IPPROTO_TCP, SOCK_STREAM, WINSOCK_VERSION_2_2,
+    };
+    use al_loader::ImportSymbol;
+
+    static UV_EXT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn utf16z(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    #[test]
+    fn uv_ext_all_15_symbols_classify_and_lookup() {
+        let symbols = [
+            ("ntdll.dll", "NtCreateFile"),
+            ("ntdll.dll", "NtDeviceIoControlFile"),
+            ("ntdll.dll", "NtCancelIoFileEx"),
+            ("advapi32.dll", "CredWriteW"),
+            ("advapi32.dll", "CredReadW"),
+            ("advapi32.dll", "CredDeleteW"),
+            ("advapi32.dll", "CredFree"),
+            ("kernel32.dll", "LockFileEx"),
+            ("kernel32.dll", "UnlockFile"),
+            ("kernel32.dll", "SetFileCompletionNotificationModes"),
+            ("kernel32.dll", "CreateHardLinkW"),
+            ("kernel32.dll", "GetBinaryTypeW"),
+            ("user32.dll", "SendMessageTimeoutW"),
+            ("ws2_32.dll", "WSAIoctl"),
+            ("ws2_32.dll", "WSASend"),
+        ];
+        for (dll, sym) in symbols {
+            assert_eq!(
+                classify_import(
+                    dll,
+                    &ImportSymbol::ByName {
+                        hint: 0,
+                        name: sym.to_owned()
+                    }
+                ),
+                ImportResolution::HleImplemented,
+                "classification mismatch for {dll}!{sym}"
+            );
+            assert!(
+                lookup_win64_os_export(dll, sym).is_some(),
+                "lookup missing for {dll}!{sym}"
+            );
+        }
+    }
+
+    #[test]
+    fn uv_ext_credentials_roundtrip_and_free() {
+        let _guard = UV_EXT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let os_ext = default_os_ext();
+        os_ext.uv_ext.reset();
+
+        let target = utf16z("uv:https://pypi.org");
+        let user = utf16z("token-user");
+        let comment = utf16z("sandboxed");
+        let secret = b"secret-token-value".to_vec();
+        let kw = utf16z("scope");
+        let mut attr_val = b"read".to_vec();
+        let mut attr = CredentialAttributeW {
+            keyword: kw.as_ptr().cast_mut(),
+            flags: 1,
+            value_size: attr_val.len() as u32,
+            value: attr_val.as_mut_ptr(),
+        };
+        let cred = CredentialW {
+            flags: 0,
+            cred_type: 1,
+            target_name: target.as_ptr().cast_mut(),
+            comment: comment.as_ptr().cast_mut(),
+            last_written: 42,
+            credential_blob_size: secret.len() as u32,
+            credential_blob: secret.as_ptr().cast_mut(),
+            persist: 2,
+            attribute_count: 1,
+            attributes: &mut attr,
+            target_alias: ptr::null_mut(),
+            user_name: user.as_ptr().cast_mut(),
+        };
+
+        unsafe {
+            assert_eq!(hle_cred_write_w(&cred, 0), 1);
+            let mut out: *mut CredentialW = ptr::null_mut();
+            assert_eq!(hle_cred_read_w(target.as_ptr(), 1, 0, &mut out), 1);
+            assert!(!out.is_null());
+            let read_cred = ptr::read_unaligned(out);
+            assert_eq!(read_cred.credential_blob_size, secret.len() as u32);
+            let read_blob = std::slice::from_raw_parts(
+                read_cred.credential_blob,
+                read_cred.credential_blob_size as usize,
+            );
+            assert_eq!(read_blob, secret.as_slice());
+            assert_eq!(
+                read_wstr_bounded(read_cred.user_name, 64).as_deref(),
+                Some("token-user")
+            );
+            assert_eq!(read_cred.attribute_count, 1);
+            let read_attr = ptr::read_unaligned(read_cred.attributes);
+            assert_eq!(
+                read_wstr_bounded(read_attr.keyword, 64).as_deref(),
+                Some("scope")
+            );
+            hle_cred_free(out.cast());
+
+            assert_eq!(hle_cred_delete_w(target.as_ptr(), 1, 0), 1);
+            assert_eq!(hle_cred_read_w(target.as_ptr(), 1, 0, &mut out), 0);
+            assert!(out.is_null());
+            assert_eq!(os_ext.uv_ext.last_error(), ERROR_NOT_FOUND);
+        }
+    }
+
+    #[test]
+    fn uv_ext_nt_file_afd_locks_hardlink_and_binary_type() {
+        let _guard = UV_EXT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let os_ext = default_os_ext();
+        os_ext.uv_ext.reset();
+
+        let dir = std::env::temp_dir().join(format!("al_uv_ext_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp test dir");
+
+        let vfs = VfsRouter::new(Arc::new(std::sync::atomic::AtomicU64::new(1)));
+        vfs.mount_root("C:", &dir).expect("mount");
+        os_ext.uv_ext.attach_vfs(Arc::new(vfs));
+
+        // 1. NtCreateFile for \Device\Afd\Endpoint + SetFileCompletionNotificationModes + NtDeviceIoControlFile + NtCancelIoFileEx
+        let afd_units: Vec<u16> = r"\Device\Afd\Endpoint".encode_utf16().collect();
+        let afd_us = UnicodeString {
+            length: (afd_units.len() * 2) as u16,
+            maximum_length: (afd_units.len() * 2) as u16,
+            buffer: afd_units.as_ptr(),
+        };
+        let afd_oa = ObjectAttributes {
+            length: size_of::<ObjectAttributes>() as u32,
+            root_directory: 0,
+            object_name: &afd_us,
+            attributes: 0,
+            security_descriptor: 0,
+            security_quality_of_service: 0,
+        };
+        let mut afd_handle: *mut c_void = ptr::null_mut();
+        let mut iosb = IoStatusBlock::default();
+        unsafe {
+            assert_eq!(
+                hle_nt_create_file(
+                    &mut afd_handle,
+                    0x8000_0000,
+                    &afd_oa,
+                    &mut iosb,
+                    ptr::null(),
+                    0,
+                    0,
+                    1,
+                    0,
+                    ptr::null(),
+                    0,
+                ),
+                NTSTATUS_SUCCESS
+            );
+            assert!(!afd_handle.is_null());
+            assert_eq!(iosb.information, FILE_OPENED_INFO);
+            assert_eq!(
+                hle_set_file_completion_notification_modes(
+                    afd_handle,
+                    FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE
+                ),
+                1
+            );
+            assert_eq!(
+                hle_nt_device_io_control_file(
+                    afd_handle,
+                    ptr::null_mut(),
+                    ptr::null(),
+                    ptr::null_mut(),
+                    &mut iosb,
+                    FSCTL_SET_SPARSE,
+                    ptr::null(),
+                    0,
+                    ptr::null_mut(),
+                    0,
+                ),
+                NTSTATUS_SUCCESS
+            );
+            assert_eq!(
+                hle_nt_cancel_io_file_ex(afd_handle, ptr::null(), &mut iosb),
+                NTSTATUS_SUCCESS
+            );
+        }
+
+        // 2. NtCreateFile on VFS path + LockFileEx / UnlockFile + CreateHardLinkW + GetBinaryTypeW
+        let pe_path = dir.join("sample.exe");
+        let mut pe_stub = vec![0u8; 256];
+        pe_stub[0] = b'M';
+        pe_stub[1] = b'Z';
+        pe_stub[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe_stub[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe_stub[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        fs::write(&pe_path, &pe_stub).expect("write pe stub");
+
+        let file_units: Vec<u16> = r"\??\C:\sample.exe".encode_utf16().collect();
+        let file_us = UnicodeString {
+            length: (file_units.len() * 2) as u16,
+            maximum_length: (file_units.len() * 2) as u16,
+            buffer: file_units.as_ptr(),
+        };
+        let file_oa = ObjectAttributes {
+            length: size_of::<ObjectAttributes>() as u32,
+            root_directory: 0,
+            object_name: &file_us,
+            attributes: 0,
+            security_descriptor: 0,
+            security_quality_of_service: 0,
+        };
+        let mut fh1: *mut c_void = ptr::null_mut();
+        let mut fh2: *mut c_void = ptr::null_mut();
+        let mut ov = Overlapped::default();
+        unsafe {
+            assert_eq!(
+                hle_nt_create_file(
+                    &mut fh1,
+                    0xC000_0000,
+                    &file_oa,
+                    &mut iosb,
+                    ptr::null(),
+                    0,
+                    0,
+                    1,
+                    0,
+                    ptr::null(),
+                    0,
+                ),
+                NTSTATUS_SUCCESS
+            );
+            assert_eq!(
+                hle_nt_create_file(
+                    &mut fh2,
+                    0xC000_0000,
+                    &file_oa,
+                    &mut iosb,
+                    ptr::null(),
+                    0,
+                    0,
+                    1,
+                    0,
+                    ptr::null(),
+                    0,
+                ),
+                NTSTATUS_SUCCESS
+            );
+            assert_eq!(
+                hle_lock_file_ex(
+                    fh1,
+                    LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                    0,
+                    64,
+                    0,
+                    &mut ov
+                ),
+                1
+            );
+            assert_eq!(
+                hle_lock_file_ex(
+                    fh2,
+                    LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                    0,
+                    64,
+                    0,
+                    &mut ov
+                ),
+                0
+            );
+            assert_eq!(os_ext.uv_ext.last_error(), ERROR_LOCK_VIOLATION);
+            assert_eq!(hle_unlock_file(fh1, 0, 0, 64, 0), 1);
+
+            let link_w = utf16z(r"C:\linked.exe");
+            let orig_w = utf16z(r"C:\sample.exe");
+            assert_eq!(
+                hle_create_hard_link_w(link_w.as_ptr(), orig_w.as_ptr(), ptr::null()),
+                1
+            );
+
+            let mut bin_type = 0u32;
+            assert_eq!(hle_get_binary_type_w(link_w.as_ptr(), &mut bin_type), 1);
+            assert_eq!(bin_type, SCS_64BIT_BINARY);
+
+            let mut msg_res = 0usize;
+            assert_eq!(
+                hle_send_message_timeout_w(
+                    0xFFFFusize as *mut c_void,
+                    0x001A,
+                    0,
+                    0,
+                    0,
+                    100,
+                    &mut msg_res
+                ),
+                1
+            );
+            assert_eq!(msg_res, 1);
+        }
+
+        os_ext.uv_ext.reset();
+        os_ext.uv_ext.detach_runtime_hooks();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uv_ext_wsa_ioctl_and_wsa_send_on_sandbox() {
+        let _guard = UV_EXT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let os_ext = default_os_ext();
+        os_ext.uv_ext.reset();
+        let ws = Arc::new(WinsockSandbox::new());
+        let rec = FlightRecorder::new(ProvenanceMetadata::new(
+            "uv-ext-ws",
+            "AnotherLayer",
+            "dev",
+            HostCpuFeatures::default(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+        ws.wsa_startup(WINSOCK_VERSION_2_2, &rec)
+            .expect("wsa startup");
+
+        let listener = ws.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP, &rec);
+        assert_eq!(
+            ws.bind(listener, SandboxSockAddr::ipv4([127, 0, 0, 1], 0), &rec),
+            0
+        );
+        assert_eq!(ws.listen(listener, 4, &rec), 0);
+        let addr = ws.bound_addr(listener).expect("bound addr");
+        let client = ws.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP, &rec);
+        assert_eq!(ws.connect(client, addr, &rec), 0);
+        let (server, _) = ws.accept(listener, &rec).expect("accept");
+
+        os_ext.uv_ext.attach_winsock(Arc::clone(&ws));
+        unsafe {
+            let mut base_sock = 0u64;
+            let mut bytes = 0u32;
+            assert_eq!(
+                hle_ws2_wsa_ioctl(
+                    client as usize,
+                    SIO_BASE_HANDLE,
+                    ptr::null(),
+                    0,
+                    (&raw mut base_sock).cast(),
+                    8,
+                    &mut bytes,
+                    ptr::null_mut(),
+                    ptr::null(),
+                ),
+                0
+            );
+            assert_eq!(base_sock, client);
+            assert_eq!(bytes, 8);
+
+            let mut part1 = *b"hello ";
+            let mut part2 = *b"uv";
+            let bufs = [
+                WsaBuf {
+                    len: part1.len() as u32,
+                    buf: part1.as_mut_ptr(),
+                },
+                WsaBuf {
+                    len: part2.len() as u32,
+                    buf: part2.as_mut_ptr(),
+                },
+            ];
+            let mut sent = 0u32;
+            assert_eq!(
+                hle_ws2_wsa_send(
+                    client as usize,
+                    bufs.as_ptr(),
+                    2,
+                    &mut sent,
+                    0,
+                    ptr::null_mut(),
+                    ptr::null(),
+                ),
+                0
+            );
+            assert_eq!(sent, 8);
+            let received = ws.recv(server, 16, &rec).expect("recv");
+            assert_eq!(received, b"hello uv");
+        }
+        os_ext.uv_ext.detach_runtime_hooks();
+    }
+}

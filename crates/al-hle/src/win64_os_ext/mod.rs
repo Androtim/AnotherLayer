@@ -51,6 +51,7 @@ pub mod secur32_ext;
 pub mod shell32;
 pub mod ucrt_cli_ext;
 pub mod userenv_net_ext;
+pub mod uv_ext;
 pub mod version_rsrc;
 pub mod winhttp_ext;
 pub mod wininet_ext;
@@ -143,6 +144,7 @@ pub struct Win64OsExtContext {
     pub alacritty_ext: alacritty_ext::AlacrittyExtState,
     pub ucrt_cli_ext: ucrt_cli_ext::UcrtCliState,
     pub cli_batch_ext: cli_batch_ext::CliBatchState,
+    pub uv_ext: uv_ext::UvExtState,
     recorder: RwLock<Option<Arc<FlightRecorder>>>,
 }
 
@@ -190,6 +192,7 @@ impl Win64OsExtContext {
             alacritty_ext: alacritty_ext::AlacrittyExtState::new(),
             ucrt_cli_ext: ucrt_cli_ext::UcrtCliState::new(),
             cli_batch_ext: cli_batch_ext::CliBatchState::new(),
+            uv_ext: uv_ext::UvExtState::new(),
             recorder: RwLock::new(None),
         }
     }
@@ -230,6 +233,7 @@ impl Win64OsExtContext {
         self.alacritty_ext.attach_recorder(Arc::clone(&recorder));
         self.ucrt_cli_ext.attach_recorder(Arc::clone(&recorder));
         self.cli_batch_ext.attach_recorder(Arc::clone(&recorder));
+        self.uv_ext.attach_recorder(Arc::clone(&recorder));
         *self
             .recorder
             .write()
@@ -250,12 +254,14 @@ impl Win64OsExtContext {
         self.alacritty_ext.attach_vfs(Arc::clone(&vfs));
         self.ucrt_cli_ext.attach_vfs(Arc::clone(&vfs));
         self.cli_batch_ext.attach_vfs(Arc::clone(&vfs));
+        self.uv_ext.attach_vfs(Arc::clone(&vfs));
         self.version_rsrc.attach_vfs(vfs);
     }
 
-    /// Attaches a [`crate::winsock_sandbox::WinsockSandbox`] for `WSASocketW` / `WSAPoll`.
+    /// Attaches a [`crate::winsock_sandbox::WinsockSandbox`] for `WSASocketW` / `WSAPoll` / `WSAIoctl` / `WSASend`.
     pub fn attach_winsock(&self, winsock: Arc<crate::winsock_sandbox::WinsockSandbox>) {
-        self.cli_batch_ext.attach_winsock(winsock);
+        self.cli_batch_ext.attach_winsock(Arc::clone(&winsock));
+        self.uv_ext.attach_winsock(winsock);
     }
 
     /// Attaches a [`crate::threading::ThreadingRuntime`] for `CreateEventExA` / `MsgWaitForMultipleObjects`.
@@ -311,6 +317,7 @@ impl Win64OsExtContext {
         self.alacritty_ext.attach_last_error_setter(setter);
         self.ucrt_cli_ext.attach_last_error_setter(setter);
         self.cli_batch_ext.attach_last_error_setter(setter);
+        self.uv_ext.attach_last_error_setter(setter);
     }
 
     /// Detaches runtime-scoped hooks when guest execution exits.
@@ -343,6 +350,7 @@ impl Win64OsExtContext {
         self.alacritty_ext.detach_runtime_hooks();
         self.ucrt_cli_ext.detach_runtime_hooks();
         self.cli_batch_ext.detach_runtime_hooks();
+        self.uv_ext.detach_runtime_hooks();
         *self
             .recorder
             .write()
@@ -385,7 +393,11 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             | "RegEnumKeyExW"
             | "RegEnumValueW"
             | "RegDeleteValueW"
+            | "RegDeleteTreeW"
             | "RegGetValueW"
+            | "RegGetValueA"
+            | "RegCreateKeyTransactedW"
+            | "RegOpenKeyTransactedW"
             | "CryptAcquireContextW"
             | "CryptGenRandom"
             | "CryptReleaseContext"
@@ -587,7 +599,12 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             | "CertGetNameStringW"
             | "CertFindCertificateInStore"
             | "CertDuplicateCertificateContext"
-            | "CertCreateCertificateContext",
+            | "CertCreateCertificateContext"
+            | "CertOpenStore"
+            | "CertCreateCertificateChainEngine"
+            | "CertFreeCertificateChainEngine"
+            | "CertSetCertificateContextProperty"
+            | "CertAddEncodedCertificateToStore",
         ) => Some(ImportResolution::HleImplemented),
         (
             "crypt32.dll",
@@ -818,7 +835,8 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             | "AllocateAndInitializeSid"
             | "CheckTokenMembership"
             | "FreeSid"
-            | "LookupPrivilegeValueW",
+            | "LookupPrivilegeValueW"
+            | "LookupPrivilegeValueA",
         ) => Some(ImportResolution::HleImplemented),
         ("advapi32.dll", "AdjustTokenPrivileges" | "GetCurrentHwProfileA") => {
             Some(ImportResolution::HleStubbed)
@@ -1126,7 +1144,8 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
         _ => sdl3_raylib_wgpu::classify_export(&canonical, name)
             .or_else(|| alacritty_ext::classify_export(&canonical, name))
             .or_else(|| ucrt_cli_ext::classify_export(&canonical, name))
-            .or_else(|| cli_batch_ext::classify_export(&canonical, name)),
+            .or_else(|| cli_batch_ext::classify_export(&canonical, name))
+            .or_else(|| uv_ext::classify_export(&canonical, name)),
     }
 }
 
@@ -1138,7 +1157,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
         "advapi32.dll" => advapi32::lookup_export(sym_name)
             .or_else(|| api_set_ext::lookup_export(&canonical, sym_name))
             .or_else(|| alacritty_ext::lookup_export(&canonical, sym_name))
-            .or_else(|| cli_batch_ext::lookup_export(&canonical, sym_name)),
+            .or_else(|| cli_batch_ext::lookup_export(&canonical, sym_name))
+            .or_else(|| uv_ext::lookup_export(&canonical, sym_name)),
         "bcrypt.dll" => bcrypt::lookup_export(sym_name),
         "ole32.dll" | "combase.dll" => ole32::lookup_export(&canonical, sym_name)
             .or_else(|| godot_batch4::lookup_export(&canonical, sym_name))
@@ -1160,11 +1180,13 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
         }
         "ws2_32.dll" | "wsock32.dll" => godot_batch4::lookup_export(&canonical, sym_name)
             .or_else(|| godot_msvcrt_gdi_final::lookup_export(&canonical, sym_name))
-            .or_else(|| cli_batch_ext::lookup_export(&canonical, sym_name)),
+            .or_else(|| cli_batch_ext::lookup_export(&canonical, sym_name))
+            .or_else(|| uv_ext::lookup_export(&canonical, sym_name)),
         "ntdll.dll" => godot_batch4::lookup_export(&canonical, sym_name)
             .or_else(|| alacritty_ext::lookup_export(&canonical, sym_name))
             .or_else(|| ucrt_cli_ext::lookup_export(&canonical, sym_name))
-            .or_else(|| sdl3_raylib_wgpu::lookup_export(&canonical, sym_name)),
+            .or_else(|| sdl3_raylib_wgpu::lookup_export(&canonical, sym_name))
+            .or_else(|| uv_ext::lookup_export(&canonical, sym_name)),
         "mfplat.dll" => mfplat::lookup_export(sym_name),
         "mfreadwrite.dll" => mfplat::lookup_mfreadwrite_export(sym_name),
         "comdlg32.dll" | "uiautomationcore.dll" | "shcore.dll" => {
@@ -1190,6 +1212,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| alacritty_ext::lookup_export(&canonical, sym_name))
                 .or_else(|| ucrt_cli_ext::lookup_export(&canonical, sym_name))
                 .or_else(|| cli_batch_ext::lookup_export(&canonical, sym_name))
+                .or_else(|| uv_ext::lookup_export(&canonical, sym_name))
         }
         "setupapi.dll" | "vcruntime140.dll" | "vcruntime140_1.dll" => {
             bgfx_wgpu_100::lookup_export(&canonical, sym_name)
@@ -2799,6 +2822,339 @@ mod tests {
             assert!(!cookie.is_null());
             assert_eq!(dec_mta(cookie), S_OK);
             assert_eq!(dec_mta(cookie), E_INVALIDARG);
+        }
+    }
+
+    #[test]
+    fn entry142_existing_module_uv_exports_work_end_to_end() {
+        for (dll, sym) in [
+            ("advapi32.dll", "RegGetValueA"),
+            ("advapi32.dll", "RegDeleteTreeW"),
+            ("advapi32.dll", "RegCreateKeyTransactedW"),
+            ("advapi32.dll", "RegOpenKeyTransactedW"),
+            ("advapi32.dll", "LookupPrivilegeValueA"),
+            ("kernel32.dll", "GetConsoleCursorInfo"),
+            ("kernel32.dll", "UnregisterWaitEx"),
+            ("cfgmgr32.dll", "CM_Get_Device_ID_List_SizeW"),
+            ("cfgmgr32.dll", "CM_Get_Device_ID_ListW"),
+            ("crypt32.dll", "CertOpenStore"),
+            ("crypt32.dll", "CertCreateCertificateChainEngine"),
+            ("crypt32.dll", "CertFreeCertificateChainEngine"),
+            ("crypt32.dll", "CertSetCertificateContextProperty"),
+            ("crypt32.dll", "CertAddEncodedCertificateToStore"),
+        ] {
+            assert_eq!(
+                classify_win64_os_symbol(dll, sym),
+                Some(ImportResolution::HleImplemented),
+                "classification mismatch for {dll}!{sym}"
+            );
+            assert!(
+                lookup_win64_os_export(dll, sym).is_some(),
+                "missing lookup for {dll}!{sym}"
+            );
+        }
+
+        // 1. Advapi32 transacted registry + RegGetValueA + RegDeleteTreeW + LookupPrivilegeValueA
+        let reg_create_tx: abi_fn!(
+            fn(
+                usize,
+                *const u16,
+                u32,
+                *mut u16,
+                u32,
+                u32,
+                *const c_void,
+                *mut usize,
+                *mut u32,
+                *mut c_void,
+                *mut c_void,
+            ) -> i32
+        ) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("advapi32.dll", "RegCreateKeyTransactedW").unwrap() as usize,
+            )
+        };
+        let reg_open_tx: abi_fn!(
+            fn(usize, *const u16, u32, u32, *mut usize, *mut c_void, *mut c_void) -> i32
+        ) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("advapi32.dll", "RegOpenKeyTransactedW").unwrap() as usize,
+            )
+        };
+        let reg_set_a: abi_fn!(fn(usize, *const u8, u32, u32, *const u8, u32) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("advapi32.dll", "RegSetValueExA").unwrap() as usize,
+            )
+        };
+        let reg_get_a: abi_fn!(
+            fn(usize, *const u8, *const u8, u32, *mut u32, *mut c_void, *mut u32) -> i32
+        ) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("advapi32.dll", "RegGetValueA").unwrap() as usize,
+            )
+        };
+        let reg_del_tree: abi_fn!(fn(usize, *const u16) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("advapi32.dll", "RegDeleteTreeW").unwrap() as usize,
+            )
+        };
+        let reg_close: abi_fn!(fn(usize) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("advapi32.dll", "RegCloseKey").unwrap() as usize,
+            )
+        };
+        let lookup_priv_a: abi_fn!(fn(*const u8, *const u8, *mut u64) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("advapi32.dll", "LookupPrivilegeValueA").unwrap() as usize,
+            )
+        };
+
+        const HKEY_CURRENT_USER: usize = 0x8000_0001;
+        let sub_w = wide_z("Software\\AnotherLayerUvTest\\Leaf");
+        let root_w = wide_z("Software\\AnotherLayerUvTest");
+        unsafe {
+            let mut hk = 0usize;
+            let mut disp = 0u32;
+            assert_eq!(
+                reg_create_tx(
+                    HKEY_CURRENT_USER,
+                    sub_w.as_ptr(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    std::ptr::null(),
+                    &mut hk,
+                    &mut disp,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ),
+                ERROR_SUCCESS as i32
+            );
+            assert_eq!(
+                reg_set_a(
+                    hk,
+                    c"Mode".as_ptr().cast::<u8>(),
+                    0,
+                    1,
+                    c"offline".as_ptr().cast::<u8>(),
+                    8,
+                ),
+                ERROR_SUCCESS as i32
+            );
+            assert_eq!(reg_close(hk), ERROR_SUCCESS as i32);
+
+            let mut hk_open = 0usize;
+            assert_eq!(
+                reg_open_tx(
+                    HKEY_CURRENT_USER,
+                    sub_w.as_ptr(),
+                    0,
+                    0,
+                    &mut hk_open,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ),
+                ERROR_SUCCESS as i32
+            );
+            assert_eq!(reg_close(hk_open), ERROR_SUCCESS as i32);
+
+            let mut ty = 0u32;
+            let mut buf = [0u8; 32];
+            let mut cb = buf.len() as u32;
+            assert_eq!(
+                reg_get_a(
+                    HKEY_CURRENT_USER,
+                    c"Software\\AnotherLayerUvTest\\Leaf".as_ptr().cast::<u8>(),
+                    c"Mode".as_ptr().cast::<u8>(),
+                    0x0000_0002,
+                    &mut ty,
+                    buf.as_mut_ptr().cast(),
+                    &mut cb,
+                ),
+                ERROR_SUCCESS as i32
+            );
+            assert_eq!(ty, 1);
+            assert_eq!(&buf[..cb as usize], b"offline\0");
+
+            assert_eq!(
+                reg_del_tree(HKEY_CURRENT_USER, root_w.as_ptr()),
+                ERROR_SUCCESS as i32
+            );
+            assert_ne!(
+                reg_open_tx(
+                    HKEY_CURRENT_USER,
+                    sub_w.as_ptr(),
+                    0,
+                    0,
+                    &mut hk_open,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ),
+                ERROR_SUCCESS as i32
+            );
+
+            let mut luid = 0u64;
+            assert_eq!(
+                lookup_priv_a(
+                    std::ptr::null(),
+                    c"SeCreateSymbolicLinkPrivilege".as_ptr().cast::<u8>(),
+                    &mut luid
+                ),
+                1
+            );
+            assert_ne!(luid, 0);
+        }
+
+        // 2. GetConsoleCursorInfo + UnregisterWaitEx + cfgmgr32
+        let set_cursor: abi_fn!(fn(*mut c_void, *const cli_batch_ext::ConsoleCursorInfo) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("kernel32.dll", "SetConsoleCursorInfo").unwrap() as usize,
+            )
+        };
+        let get_cursor: abi_fn!(fn(*mut c_void, *mut cli_batch_ext::ConsoleCursorInfo) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("kernel32.dll", "GetConsoleCursorInfo").unwrap() as usize,
+            )
+        };
+        let create_buf: abi_fn!(fn(u32, u32, *const c_void, u32, *mut c_void) -> *mut c_void) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("kernel32.dll", "CreateConsoleScreenBuffer").unwrap()
+                    as usize,
+            )
+        };
+        let reg_wait: abi_fn!(
+            fn(*mut *mut c_void, *mut c_void, *const c_void, *mut c_void, u32, u32) -> i32
+        ) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("kernel32.dll", "RegisterWaitForSingleObject").unwrap()
+                    as usize,
+            )
+        };
+        let unreg_wait_ex: abi_fn!(fn(*mut c_void, *mut c_void) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("kernel32.dll", "UnregisterWaitEx").unwrap() as usize,
+            )
+        };
+        let cm_size: abi_fn!(fn(*mut u32, *const u16, u32) -> u32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("cfgmgr32.dll", "CM_Get_Device_ID_List_SizeW").unwrap()
+                    as usize,
+            )
+        };
+        let cm_list: abi_fn!(fn(*const u16, *mut u16, u32, u32) -> u32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("cfgmgr32.dll", "CM_Get_Device_ID_ListW").unwrap() as usize,
+            )
+        };
+        unsafe {
+            let con = create_buf(0, 0, std::ptr::null(), 1, std::ptr::null_mut());
+            assert!(!con.is_null());
+            let desired = cli_batch_ext::ConsoleCursorInfo {
+                dw_size: 50,
+                b_visible: 0,
+            };
+            assert_eq!(set_cursor(con, &desired), 1);
+            let mut read_back = cli_batch_ext::ConsoleCursorInfo {
+                dw_size: 0,
+                b_visible: 1,
+            };
+            assert_eq!(get_cursor(con, &mut read_back), 1);
+            assert_eq!(read_back, desired);
+
+            let mut wait_h = std::ptr::null_mut();
+            let cb_dummy = 0x1000_0000usize as *const c_void;
+            assert_eq!(
+                reg_wait(
+                    &mut wait_h,
+                    1usize as *mut c_void,
+                    cb_dummy,
+                    std::ptr::null_mut(),
+                    0,
+                    0
+                ),
+                1
+            );
+            assert_eq!(unreg_wait_ex(wait_h, usize::MAX as *mut c_void), 1);
+
+            let mut len = 0u32;
+            assert_eq!(cm_size(&mut len, std::ptr::null(), 0), 0);
+            assert_eq!(len, 2);
+            let mut list_buf = [0xFFFFu16; 4];
+            assert_eq!(cm_list(std::ptr::null(), list_buf.as_mut_ptr(), 4, 0), 0);
+            assert_eq!(&list_buf[..2], &[0u16, 0u16]);
+        }
+
+        // 3. crypt32 CertOpenStore + CertAddEncodedCertificateToStore + CertSetCertificateContextProperty + ChainEngine
+        let cert_open: abi_fn!(fn(*const u8, u32, usize, u32, *const c_void) -> *mut c_void) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("crypt32.dll", "CertOpenStore").unwrap() as usize,
+            )
+        };
+        let cert_add: abi_fn!(
+            fn(*mut c_void, u32, *const u8, u32, u32, *mut *const c_void) -> i32
+        ) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("crypt32.dll", "CertAddEncodedCertificateToStore").unwrap()
+                    as usize,
+            )
+        };
+        let cert_set_prop: abi_fn!(fn(*const c_void, u32, u32, *const c_void) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("crypt32.dll", "CertSetCertificateContextProperty").unwrap()
+                    as usize,
+            )
+        };
+        let cert_free_ctx: abi_fn!(fn(*const c_void) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("crypt32.dll", "CertFreeCertificateContext").unwrap()
+                    as usize,
+            )
+        };
+        let cert_close: abi_fn!(fn(*mut c_void, u32) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("crypt32.dll", "CertCloseStore").unwrap() as usize,
+            )
+        };
+        let engine_create: abi_fn!(fn(*const u32, *mut *mut c_void) -> i32) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("crypt32.dll", "CertCreateCertificateChainEngine").unwrap()
+                    as usize,
+            )
+        };
+        let engine_free: abi_fn!(fn(*mut c_void)) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export("crypt32.dll", "CertFreeCertificateChainEngine").unwrap()
+                    as usize,
+            )
+        };
+        unsafe {
+            let store = cert_open(2usize as *const u8, 1, 0, 0, std::ptr::null());
+            assert!(!store.is_null());
+            let fake_der = [0x30u8, 0x03, 0x01, 0x01, 0xFF];
+            let mut ctx_ptr: *const c_void = std::ptr::null();
+            assert_eq!(
+                cert_add(
+                    store,
+                    1,
+                    fake_der.as_ptr(),
+                    fake_der.len() as u32,
+                    3,
+                    &mut ctx_ptr
+                ),
+                1
+            );
+            assert!(!ctx_ptr.is_null());
+            let prop_val = [1u8; 16];
+            assert_eq!(cert_set_prop(ctx_ptr, 15, 0, prop_val.as_ptr().cast()), 1);
+            assert_eq!(cert_free_ctx(ctx_ptr), 1);
+            assert_eq!(cert_close(store, 0), 1);
+
+            let cfg = [64u32; 4];
+            let mut engine = std::ptr::null_mut();
+            assert_eq!(engine_create(cfg.as_ptr(), &mut engine), 1);
+            assert!(!engine.is_null());
+            engine_free(engine);
         }
     }
 }

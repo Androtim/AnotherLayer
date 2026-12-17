@@ -1067,6 +1067,29 @@ cli_abi_fn!(pub hle_set_console_cursor_position(
     1
 });
 
+cli_abi_fn!(pub hle_get_console_cursor_info(
+    h_console_output: *mut c_void,
+    lp_console_cursor_info: *mut ConsoleCursorInfo,
+) -> i32 {
+    let st = &default_os_ext().cli_batch_ext;
+    st.record_call(
+        KERNEL32_DLL,
+        "GetConsoleCursorInfo",
+        HleCallDisposition::Handled,
+    );
+    if !is_valid_guest_mut_ptr(lp_console_cursor_info) {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(info) = st.with_console_output_mut(h_console_output, |buf| buf.cursor_info) else {
+        st.set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    unsafe { ptr::write_unaligned(lp_console_cursor_info, info) };
+    st.set_last_error(ERROR_SUCCESS);
+    1
+});
+
 cli_abi_fn!(pub hle_set_console_cursor_info(
     h_console_output: *mut c_void,
     lp_console_cursor_info: *const ConsoleCursorInfo,
@@ -1631,6 +1654,7 @@ pub(super) fn classify_export(canonical_dll: &str, sym: &str) -> Option<ImportRe
             | "CreateConsoleScreenBuffer"
             | "SetConsoleActiveScreenBuffer"
             | "SetConsoleCursorPosition"
+            | "GetConsoleCursorInfo"
             | "SetConsoleCursorInfo"
             | "SetConsoleWindowInfo"
             | "FillConsoleOutputCharacterA"
@@ -1688,6 +1712,9 @@ pub(super) fn lookup_export(canonical_dll: &str, sym: &str) -> Option<u64> {
         }
         (KERNEL32_DLL | KERNELBASE_DLL, "SetConsoleCursorPosition") => {
             hle_set_console_cursor_position as *const () as usize
+        }
+        (KERNEL32_DLL | KERNELBASE_DLL, "GetConsoleCursorInfo") => {
+            hle_get_console_cursor_info as *const () as usize
         }
         (KERNEL32_DLL | KERNELBASE_DLL, "SetConsoleCursorInfo") => {
             hle_set_console_cursor_info as *const () as usize

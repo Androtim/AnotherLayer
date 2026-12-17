@@ -15798,6 +15798,36 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("rstrtmgr.dll", "RmEndSession"),
     ("ws2_32.dll", "WSASocketW"),
     ("ws2_32.dll", "WSAPoll"),
+    // Entry #142: uv.exe 100% standalone Linux HLE coverage (29 symbols)
+    ("ntdll.dll", "NtCreateFile"),
+    ("ntdll.dll", "NtDeviceIoControlFile"),
+    ("ntdll.dll", "NtCancelIoFileEx"),
+    ("advapi32.dll", "CredWriteW"),
+    ("advapi32.dll", "CredReadW"),
+    ("advapi32.dll", "CredDeleteW"),
+    ("advapi32.dll", "CredFree"),
+    ("advapi32.dll", "RegGetValueA"),
+    ("advapi32.dll", "RegDeleteTreeW"),
+    ("advapi32.dll", "RegCreateKeyTransactedW"),
+    ("advapi32.dll", "RegOpenKeyTransactedW"),
+    ("advapi32.dll", "LookupPrivilegeValueA"),
+    ("kernel32.dll", "GetConsoleCursorInfo"),
+    ("kernel32.dll", "LockFileEx"),
+    ("kernel32.dll", "UnlockFile"),
+    ("kernel32.dll", "SetFileCompletionNotificationModes"),
+    ("kernel32.dll", "CreateHardLinkW"),
+    ("kernel32.dll", "UnregisterWaitEx"),
+    ("kernel32.dll", "GetBinaryTypeW"),
+    ("user32.dll", "SendMessageTimeoutW"),
+    ("cfgmgr32.dll", "CM_Get_Device_ID_List_SizeW"),
+    ("cfgmgr32.dll", "CM_Get_Device_ID_ListW"),
+    ("ws2_32.dll", "WSAIoctl"),
+    ("ws2_32.dll", "WSASend"),
+    ("crypt32.dll", "CertOpenStore"),
+    ("crypt32.dll", "CertCreateCertificateChainEngine"),
+    ("crypt32.dll", "CertFreeCertificateChainEngine"),
+    ("crypt32.dll", "CertSetCertificateContextProperty"),
+    ("crypt32.dll", "CertAddEncodedCertificateToStore"),
 ];
 
 fn count_linux_wx_violations(mapped: &MappedPe64Image, arena: &ExecutableThunkArena) -> u64 {
@@ -17251,6 +17281,86 @@ static LINUX_CLI_BATCH_EXT_HOOKS: al_hle::win64_os_ext::cli_batch_ext::CliBatchR
         alloc_local: cli_hook_local_alloc,
     };
 
+fn uv_hook_open_file_handle(raw: &str, desired_access: u32, win32_disp: u32) -> Result<usize, u32> {
+    let env = LinuxExecEnv::get_env().ok_or(ERROR_ACCESS_DENIED)?;
+    let h = create_file_common(&env, raw, desired_access, win32_disp, "NtCreateFile");
+    if h == INVALID_HANDLE_VAL {
+        return Err(unsafe { hle_get_last_error() });
+    }
+    Ok(h as usize)
+}
+
+fn uv_hook_open_afd_handle() -> Result<usize, u32> {
+    let env = LinuxExecEnv::get_env().ok_or(ERROR_ACCESS_DENIED)?;
+    let host_path = PathBuf::from("/dev/null");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&host_path)
+        .map_err(|e| io_err_to_win32(&e))?;
+    let h = env.next_handle.fetch_add(1, Ordering::Relaxed);
+    env.files
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            h,
+            Arc::new(Mutex::new(LinuxOpenFile {
+                file,
+                cursor: 0,
+                host_path,
+                delete_on_close: false,
+            })),
+        );
+    Ok(h as usize)
+}
+
+fn uv_hook_is_known_file_handle(h: usize) -> bool {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return false;
+    };
+    let h_u64 = h as u64;
+    env.files
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&h_u64)
+        || env
+            .named_pipes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&h_u64)
+}
+
+fn uv_hook_cancel_io_ex(h: usize, overlapped: *const c_void) -> Result<(), u32> {
+    let ok = unsafe { hle_cancel_io_ex(h as *mut c_void, overlapped) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(unsafe { hle_get_last_error() })
+    }
+}
+
+fn uv_hook_send_message_w(hwnd: *mut c_void, msg: u32, wparam: u64, lparam: i64) -> isize {
+    unsafe { hle_send_message_w(hwnd, msg, wparam, lparam) }
+}
+
+static LINUX_UV_EXT_HOOKS: al_hle::win64_os_ext::uv_ext::UvExtRuntimeHooks =
+    al_hle::win64_os_ext::uv_ext::UvExtRuntimeHooks {
+        resolve_host_path: crt_hook_resolve_host_path,
+        open_file_handle: uv_hook_open_file_handle,
+        open_afd_handle: uv_hook_open_afd_handle,
+        is_known_file_handle: uv_hook_is_known_file_handle,
+        cancel_io_ex: uv_hook_cancel_io_ex,
+        send_message_w: uv_hook_send_message_w,
+        set_last_error,
+    };
+
+struct LinuxUvExtHooksGuard;
+impl Drop for LinuxUvExtHooksGuard {
+    fn drop(&mut self) {
+        al_hle::win64_os_ext::uv_ext::set_runtime_hooks(None);
+    }
+}
+
 fn build_default_synthetic_hmods() -> (BTreeMap<String, u64>, BTreeMap<u64, String>) {
     let mut synthetic_hmods = BTreeMap::new();
     let mut hmod_to_canonical = BTreeMap::new();
@@ -17478,7 +17588,17 @@ pub(super) fn run_native_linux64(
             .iter()
             .map(|&rva| actual_base.wrapping_add(u64::from(rva)))
             .collect();
-        let tmpl = GuestStaticTlsTemplate::from_plan(&plan, 0);
+        let mut tmpl = GuestStaticTlsTemplate::from_plan(&plan, 0);
+        let raw_start_rva = plan
+            .directory
+            .start_address_of_raw_data
+            .saturating_sub(pe.optional.image_base) as usize;
+        let raw_end = raw_start_rva.saturating_add(tmpl.template_data.len());
+        let mapped_slice = mapped.as_slice();
+        if raw_end <= mapped_slice.len() {
+            tmpl.template_data
+                .copy_from_slice(&mapped_slice[raw_start_rva..raw_end]);
+        }
         TlsSlotManager::new(plan, 0).install_index_in_image(mapped.as_mut_slice()?)?;
         (Some(tmpl), cb_vas)
     } else {
@@ -17857,6 +17977,7 @@ pub(super) fn run_native_linux64(
             os_ext.wintrust_ext.reset();
             os_ext.alacritty_ext.reset();
             os_ext.cli_batch_ext.reset();
+            os_ext.uv_ext.reset();
             os_ext.detach_runtime_hooks();
         }
     }
@@ -17869,6 +17990,7 @@ pub(super) fn run_native_linux64(
     os_ext.wintrust_ext.reset();
     os_ext.alacritty_ext.reset();
     os_ext.cli_batch_ext.reset();
+    os_ext.uv_ext.reset();
     os_ext.attach_vfs(Arc::clone(&env.vfs));
     os_ext.attach_winsock(Arc::clone(&env.winsock));
     os_ext.attach_recorder(Arc::new(env.recorder.clone()));
@@ -17930,6 +18052,8 @@ pub(super) fn run_native_linux64(
     let _al_hooks_guard = LinuxAlacrittyExtHooksGuard;
     al_hle::win64_os_ext::ucrt_cli_ext::set_runtime_hooks(Some(&LINUX_UCRT_CLI_HOOKS));
     let _ucrt_cli_hooks_guard = LinuxUcrtCliHooksGuard;
+    al_hle::win64_os_ext::uv_ext::set_runtime_hooks(Some(&LINUX_UV_EXT_HOOKS));
+    let _uv_ext_hooks_guard = LinuxUvExtHooksGuard;
     let _signal_bridge = GuestSignalBridge::install()?;
 
     let run_env = Arc::clone(&env);
@@ -24311,5 +24435,81 @@ mod tests {
         }
         assert!(buf_a.iter().any(|&b| b != 0));
         assert_ne!(buf_a, buf_b);
+    }
+
+    #[test]
+    fn entry142_uv_hle_batch_catalog_resolves_all_29_exports_and_thunks() {
+        let mut seen = BTreeSet::new();
+        for &(dll, sym) in PRE_EMIT_HLE_CATALOG {
+            assert!(
+                seen.insert((dll, sym)),
+                "duplicate PRE_EMIT_HLE_CATALOG entry: {dll}!{sym}"
+            );
+        }
+
+        let required: &[(&str, &str)] = &[
+            ("ntdll.dll", "NtCreateFile"),
+            ("ntdll.dll", "NtDeviceIoControlFile"),
+            ("ntdll.dll", "NtCancelIoFileEx"),
+            ("advapi32.dll", "CredWriteW"),
+            ("advapi32.dll", "CredReadW"),
+            ("advapi32.dll", "CredDeleteW"),
+            ("advapi32.dll", "CredFree"),
+            ("advapi32.dll", "RegGetValueA"),
+            ("advapi32.dll", "RegDeleteTreeW"),
+            ("advapi32.dll", "RegCreateKeyTransactedW"),
+            ("advapi32.dll", "RegOpenKeyTransactedW"),
+            ("advapi32.dll", "LookupPrivilegeValueA"),
+            ("kernel32.dll", "GetConsoleCursorInfo"),
+            ("kernel32.dll", "LockFileEx"),
+            ("kernel32.dll", "UnlockFile"),
+            ("kernel32.dll", "SetFileCompletionNotificationModes"),
+            ("kernel32.dll", "CreateHardLinkW"),
+            ("kernel32.dll", "UnregisterWaitEx"),
+            ("kernel32.dll", "GetBinaryTypeW"),
+            ("user32.dll", "SendMessageTimeoutW"),
+            ("cfgmgr32.dll", "CM_Get_Device_ID_List_SizeW"),
+            ("cfgmgr32.dll", "CM_Get_Device_ID_ListW"),
+            ("ws2_32.dll", "WSAIoctl"),
+            ("ws2_32.dll", "WSASend"),
+            ("crypt32.dll", "CertOpenStore"),
+            ("crypt32.dll", "CertCreateCertificateChainEngine"),
+            ("crypt32.dll", "CertFreeCertificateChainEngine"),
+            ("crypt32.dll", "CertSetCertificateContextProperty"),
+            ("crypt32.dll", "CertAddEncodedCertificateToStore"),
+        ];
+
+        let mut arena = ExecutableThunkArena::new(4096).expect("thunk arena");
+        let counter = AtomicU64::new(0);
+        for &(dll, sym) in required {
+            assert!(
+                seen.contains(&(dll, sym)),
+                "missing ({dll}, {sym}) in PRE_EMIT_HLE_CATALOG"
+            );
+            let target = hle_target_addr_for_symbol(dll, sym)
+                .unwrap_or_else(|| panic!("missing hle_target_addr_for_symbol({dll}, {sym})"));
+            assert!(
+                emit_counter_tail_jump(&mut arena, &raw const counter, target).is_ok(),
+                "failed to emit counter tail jump for {dll}!{sym}"
+            );
+        }
+        arena.finalize_rx().expect("finalize RX");
+
+        let (synthetic_hmods, hmod_to_canonical) = build_default_synthetic_hmods();
+        for dll in [
+            "ntdll.dll",
+            "advapi32.dll",
+            "kernel32.dll",
+            "user32.dll",
+            "cfgmgr32.dll",
+            "ws2_32.dll",
+            "crypt32.dll",
+        ] {
+            let h = synthetic_hmods
+                .get(dll)
+                .copied()
+                .unwrap_or_else(|| panic!("missing {dll} in build_default_synthetic_hmods()"));
+            assert_eq!(hmod_to_canonical.get(&h).map(String::as_str), Some(dll));
+        }
     }
 }
