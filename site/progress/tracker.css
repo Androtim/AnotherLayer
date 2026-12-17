@@ -802,6 +802,45 @@ html[data-theme="dark"] .icon-moon {
   line-height: 1.55;
 }
 
+.engine-capture-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+  gap: 24px;
+  align-items: center;
+  padding: 20px 24px;
+  margin-bottom: 32px;
+}
+
+.engine-capture-media {
+  min-width: 0;
+}
+
+.engine-capture-media img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 10px;
+  border: 1.5px solid var(--border);
+}
+
+.engine-capture-copy {
+  min-width: 0;
+}
+
+.engine-capture-desc {
+  margin: 0 0 10px;
+  font-size: 15px;
+  line-height: 1.58;
+  color: var(--text-secondary);
+}
+
+.engine-capture-meta {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
 /* Daily Updates */
 .updates-list {
   display: flex;
@@ -2385,8 +2424,15 @@ body.modal-open {
   .tech-two-col,
   .health-grid,
   .raw-grid,
-  .status-compare-grid {
+  .status-compare-grid,
+  .engine-capture-card {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .engine-capture-card {
+    padding: 18px;
+    gap: 16px;
+    margin-bottom: 26px;
   }
 
   .status-compare-grid {

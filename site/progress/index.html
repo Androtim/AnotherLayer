@@ -118,7 +118,7 @@
             <li><code>LayerBench v0.4.0</code> (102/102 checks on Windows and Linux AMD RX 6600)</li>
             <li>26 unmodified Microsoft DX12 samples (DXR, mesh shaders, VRS, HDR, sparse textures)</li>
             <li><code>bgfx</code> rendering library (3 examples running live)</li>
-            <li><code>Godot 4.8</code> early 2D frame (font color tint fix in progress)</li>
+            <li><code>Godot 4.8</code> (2D text + 3D <code>mobile</code> &amp; <code>forward_plus</code> PBR; 719/719 Linux HLE imports wired)</li>
           </ul>
         </article>
 
@@ -135,6 +135,30 @@
           </ul>
         </article>
       </section>
+
+      <article class="card engine-capture-card" aria-label="Godot 4.8 3D PBR capture inside AnotherLayer">
+        <div class="engine-capture-media">
+          <img
+            src="../assets/godot4-3d-pbr.jpg"
+            alt="Unmodified Godot Engine 4.8-stable rendering a 3D PBR scene with procedural sky, lit blue cube, glossy sphere with specular reflections, and cast shadows over Vulkan 1.4 inside AnotherLayer"
+            width="1152"
+            height="648"
+            loading="lazy"
+          />
+        </div>
+        <div class="engine-capture-copy">
+          <div class="status-box-head">
+            <h2 class="status-box-title">Godot 4.8 Live 3D PBR Capture (Entry #72)</h2>
+            <span class="pill pill-pass">Vulkan 1.4</span>
+          </div>
+          <p class="engine-capture-desc">
+            Unmodified <code>Godot Engine 4.8-stable</code> (<code>--rendering-driver d3d12</code>, <code>host_dx_passthrough=false</code>) now renders crisp 2D text (R8/<code>A8_UNORM</code> font swizzle fix) and full lit 3D PBR scenes in both <code>mobile</code> and <code>forward_plus</code> modes over Vulkan 1.4 (procedural sky, lit cube, glossy sphere specular reflections, and cast shadows).
+          </p>
+          <p class="engine-capture-meta">
+            Windows RTX 4060 Ti verified &middot; On Linux, <code>719/719</code> Godot Win64 imports across 32 DLLs and x64 SEH unwind are now wired (full live Linux Godot execution is next).
+          </p>
+        </div>
+      </article>
 
       <div class="section-heading">
         <h2 class="section-title">Daily Updates</h2>
@@ -185,7 +209,7 @@
           <circle cx="12" cy="12" r="10"></circle>
           <path d="M12 16v-4M12 8h.01"></path>
         </svg>
-        <span id="trace-disclaimer-text">Verified across 10 Windows &amp; Linux GPUs: NVIDIA RTX 4060 Ti (26 unmodified external MIT MS DX12 apps + 3 bgfx apps + Godot 4.8 first live frame, LayerBench v0.4.0 102/102, 720p-4K matrix), Linux Wayland/CachyOS AMD RX 6600 Mesa RADV (@arthurvanl, LayerBench v0.4.0 102/102 &amp; PRs #57-#59), Nobara Linux 44 NVIDIA RTX 4070 (@Duty188, PRs #60-#61), Windows 11 x64 NVIDIA RTX 5090 (smkog &amp; Community Tester), CachyOS Linux NVIDIA RTX 3060 (@chemoc), Windows 11 RTX 3070 (NERO), RTX 3070 Laptop (@Praisser), RTX 3060 Ti (@PEVsufferer), RTX 2060 Laptop (RogueAnubis), and Windows AMD RX 6800 (vl4d).</span>
+        <span id="trace-disclaimer-text">Verified across 10 Windows &amp; Linux GPUs: NVIDIA RTX 4060 Ti (26 unmodified external MIT MS DX12 apps + 3 bgfx apps + Godot 4.8 2D text &amp; 3D mobile/forward_plus PBR, LayerBench v0.4.0 102/102, 720p-4K matrix), Linux Wayland/CachyOS AMD RX 6600 Mesa RADV (@arthurvanl, LayerBench v0.4.0 102/102 &amp; PRs #57-#59), Nobara Linux 44 NVIDIA RTX 4070 (@Duty188, PRs #60-#61), Windows 11 x64 NVIDIA RTX 5090 (smkog &amp; Community Tester), CachyOS Linux NVIDIA RTX 3060 (@chemoc), Windows 11 RTX 3070 (NERO), RTX 3070 Laptop (@Praisser), RTX 3060 Ti (@PEVsufferer), RTX 2060 Laptop (RogueAnubis), and Windows AMD RX 6800 (vl4d).</span>
       </div>
 
       <article class="card rig-selector-card" id="rig-selector-card">

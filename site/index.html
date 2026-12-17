@@ -122,9 +122,9 @@
 
           <ul class="hero-facts">
             <li>0 external crates</li>
-            <li>26 MS DX12 apps + 3 bgfx + Godot 4.8 (first frame)</li>
-            <li>10 verified GPUs · 89-94% 4K speed</li>
-            <li>523+ Win / 545+ Linux tests · 49 PRs</li>
+            <li>26 MS DX12 apps + 3 bgfx + Godot 4.8 (2D text + 3D PBR)</li>
+            <li>10 verified GPUs &middot; 89-94% 4K speed</li>
+            <li>639+ Win / 660+ Linux tests &middot; 49 PRs</li>
           </ul>
         </div>
 
@@ -173,7 +173,7 @@
               <li><code>LayerBench v0.4.0</code> (102/102 checks on Windows and Linux AMD RX 6600)</li>
               <li>26 unmodified Microsoft DX12 samples (DXR, mesh shaders, VRS, HDR, sparse textures)</li>
               <li><code>bgfx</code> rendering library (3 examples running live)</li>
-              <li><code>Godot 4.8</code> early 2D frame (font color tint fix in progress)</li>
+              <li><code>Godot 4.8</code> (2D text + 3D <code>mobile</code> &amp; <code>forward_plus</code> PBR; 719/719 Linux HLE imports wired)</li>
             </ul>
           </article>
 
@@ -213,12 +213,12 @@
 
           <article class="feature-block accent-emerald">
             <h3>PE64 Loader, OS Shims &amp; Shaders</h3>
-            <p>Built-in PE64 loader, Win64 OS/Godot/UI/Agility shims, opt-in C-ABI plugins, X11/Wayland input, HLSL/DXBC/DXIL/RDNA2 compilers, <code>D3D11On12</code>/<code>D2D</code>/<code>DWrite</code> UI, and disk shader caching.</p>
+            <p>Built-in PE64 loader, pure-Rust x64 SEH unwind, Win64 OS/Godot/UI/Agility shims (719/719 Godot Linux HLE imports wired), opt-in C-ABI plugins, X11/Wayland input, HLSL/DXBC/DXIL/RDNA2 compilers, <code>D3D11On12</code>/<code>D2D</code>/<code>DWrite</code> UI, and disk shader caching.</p>
           </article>
 
           <article class="feature-block accent-amber">
             <h3>Open Suite, MS DX12 &amp; 3D Engines</h3>
-            <p>Tested against <a href="https://github.com/Androtim/LayerBench" target="_blank" rel="noopener noreferrer">LayerBench</a> (102/102 checks on Windows and Linux AMD RADV), 26 unmodified MIT Microsoft DirectX 12 apps, 3 <code>bgfx</code> apps, and <code>Godot 4.8</code> (first live frame).</p>
+            <p>Tested against <a href="https://github.com/Androtim/LayerBench" target="_blank" rel="noopener noreferrer">LayerBench</a> (102/102 checks on Windows and Linux AMD RADV), 26 unmodified MIT Microsoft DirectX 12 apps, 3 <code>bgfx</code> apps, and <code>Godot 4.8</code> (2D text + 3D <code>mobile</code> &amp; <code>forward_plus</code> PBR).</p>
           </article>
         </div>
       </div>
@@ -348,11 +348,11 @@
               <summary>What v0.4.0 (102 checks), v0.3.0 (86 checks) &amp; Build 2 cover</summary>
               <div class="tech-details-body">
                 <ul>
-                  <li><strong>First Real 3D Engines (Entries #63-#71):</strong> 3 unmodified <code>bgfx</code> samples (<code>00-helloworld</code>, <code>01-cubes</code>, <code>04-mesh</code>) and unmodified <code>Godot Engine 4.8-stable</code> (first live frame on a 2D Control scene over <code>--rendering-driver d3d12 --rendering-method mobile</code>, minor R8 font tint queued for #72), backed by SM5 tessellation, Enhanced Barriers to Vulkan Sync2, X11/XCB pointer fallback, 81+ Godot Win64 HLE symbols, and opt-in C-ABI plugins in <code>al-core</code>.</li>
+                  <li><strong>Real 3D Engines (Entries #63-#88):</strong> 3 unmodified <code>bgfx</code> samples (<code>00-helloworld</code>, <code>01-cubes</code>, <code>04-mesh</code>) and unmodified <code>Godot Engine 4.8-stable</code> (crisp 2D text via R8/<code>A8_UNORM</code> swizzle fix + full lit 3D PBR scenes in both <code>mobile</code> and <code>forward_plus</code> modes over Vulkan 1.4), backed by SM5 tessellation, Enhanced Barriers to Vulkan Sync2, X11/XCB pointer fallback, <code>719/719</code> Godot Linux Win64 HLE imports wired across 32 DLLs, 100% non-WGL <code>bgfx</code>/<code>wgpu-native</code> HLE coverage, pure-Rust x64 SEH virtual unwind, and opt-in <code>--enable-plugins</code> / <code>--prewarm-manifest</code> CLI flags.</li>
                   <li><strong>DirectX 12 Apps (Entry #58):</strong> 26 unmodified external MIT Microsoft DirectX 12 apps running on Vulkan 1.4: 20 raster/compute/async/fullscreen apps (18 tested on both Windows and Linux, plus <code>D3D12Fullscreen</code> and <code>D3D12AsyncCommands</code>), 4 Hardware DXR 1.0/1.1 apps (incl. <code>D3D12RaytracingLibrarySubobjects</code> and <code>D3D12RaytracingProceduralGeometry</code> with AABB BLAS and intersection shaders), and 2 DX12 Ultimate Mesh Shader apps, plus <code>D3D11On12</code>/<code>Direct2D</code>/<code>DirectWrite</code> UI overlays.</li>
                   <li><strong>Engine Bring-Up &amp; Pre-Warming (Entries #59-#62):</strong> Win64 OS HLE (<code>advapi32</code>, <code>bcrypt</code>, <code>ole32</code>, <code>shell32</code>, <code>mfplat</code>), UI/DPI/UIA/CRT/GDI shims, <code>D3D12GetInterface</code> Agility SDK and root-signature probes, and async <code>ALPW</code> PSO pre-warming.</li>
                   <li><strong>LayerBench v0.4.0 &amp; Heavy:</strong> 102/102 checks passing on Windows and Linux AMD RADV (CachyOS RX 6600) plus 2.28M-triangle Heavy Citadel (151.3 FPS 1080p / 51.7 FPS 4K).</li>
-                  <li><strong>Test Suite &amp; Audio/Input:</strong> 523+ Windows and 545+ Linux tests, 49 merged community PRs (incl. @Duty188 PRs #60-#61 for SM5 GS instancing and DXIL <code>ResBind</code> non-uniform indexing, and @arthurvanl PRs #57-#59 for &lt;0.2% Linux jitter, Wayland pointer, and Linux ALSA audio), 48 kHz WASAPI/ALSA audio, GameInput/XInput/evdev input, and 30-minute memory surge recovery.</li>
+                  <li><strong>Test Suite &amp; Audio/Input:</strong> 639+ Windows and 660+ Linux tests, 49 merged community PRs (incl. @Duty188 PRs #60-#61 for SM5 GS instancing and DXIL <code>ResBind</code> non-uniform indexing, and @arthurvanl PRs #57-#59 for &lt;0.2% Linux jitter, Wayland pointer, and Linux ALSA audio), 48 kHz WASAPI/ALSA audio, GameInput/XInput/evdev input, and 30-minute memory surge recovery.</li>
                 </ul>
               </div>
             </details>
@@ -384,7 +384,7 @@
                 <td class="hw-os">Windows 11 (64-bit)</td>
                 <td class="hw-gpu"><strong>NVIDIA RTX 4060 Ti 8 GB</strong><span class="hw-sub">Intel i7-13700F</span></td>
                 <td class="hw-tester">Androtim</td>
-                <td class="hw-result"><span class="status-tag status-pass">PASS</span>26 MS DX12 + 3 bgfx + Godot 4.8, v0.4 102/102, 4K 351.6 / 297.0 FPS</td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>26 MS DX12 + 3 bgfx + Godot 4.8 (2D+3D), v0.4 102/102, 4K 351.6 / 297.0 FPS</td>
               </tr>
               <tr>
                 <td class="hw-os">Linux Wayland (RADV)</td>

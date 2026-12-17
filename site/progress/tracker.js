@@ -2662,7 +2662,7 @@
       title: "Open-Source 3D Engines",
       status: "in_progress",
       badgeText: "In Progress",
-      desc: "bgfx (3 examples) runs live; Godot 4.8 draws its first 2D frame (font tint fix and 3D scene next).",
+      desc: "bgfx (3 examples) and Godot 4.8 (2D text + 3D mobile & forward_plus PBR) run live over Vulkan 1.4; opt-in plugin & ALPW CLI flags wired.",
     },
     {
       id: "M12",
@@ -2676,7 +2676,7 @@
       title: "Broader Win64 OS & Media",
       status: "in_progress",
       badgeText: "In Progress",
-      desc: "Sandboxed registry, crypto, and Win32 coverage are growing. Video playback and deeper APIs are still stubbed.",
+      desc: "719/719 Godot Linux HLE imports across 32 DLLs, 100% non-WGL bgfx/wgpu-native HLE, and pure-Rust x64 SEH unwind wired; live Linux engine execution & media playback next.",
     },
     {
       id: "M14",

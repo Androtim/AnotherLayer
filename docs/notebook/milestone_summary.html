@@ -548,7 +548,7 @@
 
       <div class="title-block">
         <h1>Build 1 &amp; Build 2 At a Glance</h1>
-        <p class="takeaway">From our first 10-stage Public Alpha release (Build 1) to 26 unmodified MIT Microsoft DirectX 12 apps, 3 bgfx apps, Godot 4.8 (first live frame), Enhanced Barriers, SM5 tessellation, Win64 Godot HLE, and Linux ALSA/X11 execution (Build 2).</p>
+        <p class="takeaway">From our first 10-stage Public Alpha release (Build 1) to 26 unmodified MIT Microsoft DirectX 12 apps, 3 bgfx apps, Godot 4.8 (2D text + 3D mobile &amp; forward_plus PBR), pure-Rust x64 SEH unwind, and 719/719 Godot Linux HLE imports wired (Build 2).</p>
       </div>
     </div>
 
@@ -604,12 +604,12 @@
               Runs <code>RaytracingProceduralGeometry</code>, <code>LibrarySubobjects</code>, <code>HelloWorld</code>, <code>SimpleLighting</code>, <code>MeshletRender</code>/<code>Cull</code>, and SM5 HS/DS tessellation.
             </li>
             <li>
-              <strong>26 MS DX12 Apps + 3 bgfx + Godot 4.8 (1st Frame)</strong>
-              20 raster/compute/async/fullscreen MS DX12 apps, <code>bgfx</code> (<code>00-helloworld</code>, <code>01-cubes</code>, <code>04-mesh</code>), and <code>Godot 4.8</code> (minor R8 tint queued).
+              <strong>26 MS DX12 Apps + 3 bgfx + Godot 4.8 (2D+3D PBR)</strong>
+              20 raster/compute/async/fullscreen MS DX12 apps, <code>bgfx</code> (3 apps), and <code>Godot 4.8</code> 2D text + 3D <code>mobile</code> &amp; <code>forward_plus</code> PBR over Vulkan 1.4.
             </li>
             <li>
-              <strong>Enhanced Barriers, Win64 Godot HLE &amp; Opt-In Plugins</strong>
-              Enhanced Barriers to Vulkan Sync2, 81+ Godot Win64 HLE symbols across 10 DLLs, Agility/UI/DPI shims, <code>ALPW</code> pre-warming, and C-ABI plugins.
+              <strong>x64 SEH Unwind, 719/719 Godot HLE &amp; Opt-In CLI</strong>
+              Pure-Rust x64 SEH unwind engine, 719/719 Godot Linux imports across 32 DLLs (100% non-WGL bgfx/wgpu HLE), Sync2 barriers, and <code>--enable-plugins</code> / <code>--prewarm-manifest</code>.
             </li>
             <li>
               <strong>Real GPU Timers, ALSA/X11 &amp; Linux AMD RADV</strong>
@@ -617,21 +617,21 @@
             </li>
             <li>
               <strong>Zero External Crates &amp; 49 Community PRs</strong>
-              Strictly 8 workspace crates in <code>Cargo.lock</code> with 523+ Windows &amp; 545+ Linux tests and zero external dependencies.
+              Strictly 8 workspace crates in <code>Cargo.lock</code> with 639+ Windows &amp; 660+ Linux tests and zero external dependencies.
             </li>
           </ul>
         </div>
         <div class="ms-kpi-row">
           <div class="kpi-box blue">
-            <div class="kpi-val">30 Apps</div>
-            <div class="kpi-lbl">26 MS + 3 bgfx + Godot</div>
+            <div class="kpi-val">719 / 719</div>
+            <div class="kpi-lbl">Godot Linux HLE Wired</div>
           </div>
           <div class="kpi-box blue">
             <div class="kpi-val">102 / 102</div>
             <div class="kpi-lbl">LayerBench v0.4</div>
           </div>
           <div class="kpi-box blue">
-            <div class="kpi-val">523+ / 545+</div>
+            <div class="kpi-val">639+ / 660+</div>
             <div class="kpi-lbl">Win / Linux Tests</div>
           </div>
         </div>
@@ -644,7 +644,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 2.4 (Entries #63-#71) · Updated Dec 17, 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 2.5 (Entries #72-#88) · Updated Dec 17, 2026</span>
       <span>Source-Available (AnotherLayer LICENSE v1.0) · LayerBench: MIT / Apache-2.0</span>
     </div>
   </section>
@@ -690,7 +690,7 @@
               <td><strong>NVIDIA RTX 4060 Ti 8 GB</strong></td>
               <td>Windows 11 (x64)</td>
               <td>Androtim</td>
-              <td><span class="tag-pass">PASS</span>26 MS DX12 + 3 bgfx + Godot 4.8, v0.4 102/102, 4K 351.6/297.0</td>
+              <td><span class="tag-pass">PASS</span>26 MS DX12 + 3 bgfx + Godot 4.8 (2D+3D), v0.4 102/102, 4K 351.6/297.0</td>
             </tr>
             <tr>
               <td><strong>NVIDIA RTX 5090 FE 32 GB</strong></td>
@@ -817,7 +817,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 2.4 (Entries #63-#71) · Updated Dec 17, 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 2.5 (Entries #72-#88) · Updated Dec 17, 2026</span>
       <span>Targets: Windows &amp; Linux x86-64 · Vulkan 1.4</span>
     </div>
   </section>
@@ -954,7 +954,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 2.4 (Entries #63-#71) · Updated Dec 17, 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 2.5 (Entries #72-#88) · Updated Dec 17, 2026</span>
       <span>anotherlayer.dev · github.com/Androtim/AnotherLayer</span>
     </div>
   </section>
