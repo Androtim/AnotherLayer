@@ -276,12 +276,37 @@ impl D3d12VkExecutor {
     pub fn destroy_heap(&mut self, heap_id: u64) {
         let _ = self.wait_all_pending_submissions();
         if let Some(h) = self.heaps.remove(&heap_id) {
+            // Spec: VUID-vkFreeMemory-memory-00677 — destroy any placed buffers/images still
+            // bound to `h.memory` before freeing it so they cannot be mapped or used after free.
+            let dev = self.vk_dev.vk_device();
+            let dfns = self.vk_dev.device_fns();
+            let bound_bufs: Vec<u64> = self
+                .buffers
+                .iter()
+                .filter_map(|(&id, b)| (!b.owns_memory && b.memory == h.memory).then_some(id))
+                .collect();
+            for id in bound_bufs {
+                if let Some(b) = self.buffers.remove(&id) {
+                    unsafe { (dfns.destroy_buffer)(dev, b.buffer, ptr::null()) };
+                }
+            }
+            let bound_imgs: Vec<u64> = self
+                .images
+                .iter()
+                .filter_map(|(&id, img)| (!img.owns_memory && img.memory == h.memory).then_some(id))
+                .collect();
+            for id in bound_imgs {
+                if let Some(img) = self.images.remove(&id) {
+                    unsafe {
+                        for v in img.views.into_values() {
+                            (dfns.destroy_image_view)(dev, v, ptr::null());
+                        }
+                        (dfns.destroy_image)(dev, img.image, ptr::null());
+                    }
+                }
+            }
             unsafe {
-                (self.vk_dev.device_fns().free_memory)(
-                    self.vk_dev.vk_device(),
-                    h.memory,
-                    ptr::null(),
-                );
+                (dfns.free_memory)(dev, h.memory, ptr::null());
             }
         }
     }

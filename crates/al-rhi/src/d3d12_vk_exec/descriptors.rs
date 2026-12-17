@@ -31,22 +31,35 @@ use al_core::{AlError, ErrorKind};
 use std::collections::BTreeMap;
 use std::ptr;
 
+// Spec: VUID-VkDescriptorSetLayoutBindingFlagsCreateInfo-descriptorBindingStorageBufferUpdateAfterBind-03009
 fn bindless_binding_flags(
-    counts: impl Iterator<Item = u32>,
+    bindings: impl Iterator<Item = (u32, u32)>,
     any_bindless: bool,
     descriptor_indexing: bool,
     partially_bound: bool,
-    update_after_bind: bool,
+    sampled_image_update_after_bind: bool,
+    storage_buffer_update_after_bind: bool,
 ) -> Vec<crate::vulkan::VkFlags> {
     if !any_bindless || !descriptor_indexing || !partially_bound {
         return Vec::new();
     }
-    let mut array_flags = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
-    if update_after_bind {
-        array_flags |= VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
-    }
-    counts
-        .map(|count| if count > 1 { array_flags } else { 0 })
+    bindings
+        .map(|(vk_ty, count)| {
+            if count <= 1 {
+                0
+            } else {
+                let mut f = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
+                let allow_uab = if vk_ty == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER {
+                    storage_buffer_update_after_bind
+                } else {
+                    sampled_image_update_after_bind
+                };
+                if allow_uab {
+                    f |= VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+                }
+                f
+            }
+        })
         .collect()
 }
 
@@ -350,14 +363,21 @@ impl D3d12VkExecutor {
             )
             .collect();
         let caps = &self.vk_dev.adapter_info().capabilities;
+        let ssbo_uab = self.vk_dev.supports_storage_buffer_update_after_bind();
         let bind_flags = bindless_binding_flags(
-            dsl_bindings.iter().map(|b| b.descriptor_count),
+            dsl_bindings
+                .iter()
+                .map(|b| (b.descriptor_type, b.descriptor_count)),
             any_bindless,
             allow_bindless,
             caps.partially_bound,
             caps.update_after_bind,
+            ssbo_uab,
         );
         let has_binding_flags = !bind_flags.is_empty();
+        let any_uab_flag = bind_flags
+            .iter()
+            .any(|&f| (f & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT) != 0);
         let flags_ci = VkDescriptorSetLayoutBindingFlagsCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
             p_next: ptr::null(),
@@ -371,8 +391,7 @@ impl D3d12VkExecutor {
             } else {
                 ptr::null()
             },
-            flags: if has_binding_flags && self.vk_dev.adapter_info().capabilities.update_after_bind
-            {
+            flags: if any_uab_flag {
                 VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT
             } else {
                 0
@@ -553,8 +572,17 @@ impl D3d12VkExecutor {
                         }
                     }
                 } else {
+                    let caps = &self.vk_dev.adapter_info().capabilities;
+                    let max_arr_idx = if caps.descriptor_indexing
+                        && caps.partially_bound
+                        && caps.runtime_descriptor_array
+                    {
+                        BINDLESS_DESCRIPTOR_ARRAY_CAPACITY - 1
+                    } else {
+                        0
+                    };
                     for (arr_idx, sub) in entries {
-                        let dst_idx = (*arr_idx).min(BINDLESS_DESCRIPTOR_ARRAY_CAPACITY - 1);
+                        let dst_idx = (*arr_idx).min(max_arr_idx);
                         match (vk_ty, sub) {
                             (
                                 VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -812,27 +840,65 @@ impl D3d12VkExecutor {
 
 #[cfg(test)]
 mod tests {
-    use super::{bindless_binding_flags, BINDLESS_DESCRIPTOR_ARRAY_CAPACITY};
+    use super::{
+        bindless_binding_flags, BINDLESS_DESCRIPTOR_ARRAY_CAPACITY,
+        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+    };
 
     #[test]
     fn bindless_binding_flags_fixed_arrays() {
         // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkDescriptorBindingFlagBits.html
         let n = BINDLESS_DESCRIPTOR_ARRAY_CAPACITY;
         let flags = |counts: &[u32], update| {
-            bindless_binding_flags(counts.iter().copied(), true, true, true, update)
+            bindless_binding_flags(
+                counts
+                    .iter()
+                    .copied()
+                    .map(|c| (VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, c)),
+                true,
+                true,
+                true,
+                update,
+                update,
+            )
         };
         assert_eq!(flags(&[1], false), [0x00]);
         assert_eq!(flags(&[n], false), [0x04]);
         assert_eq!(flags(&[n], true), [0x05]);
         assert_eq!(flags(&[n, 1, n], true), [0x05, 0x00, 0x05]);
         assert_eq!(flags(&[1, n], false), [0x00, 0x04]);
+
+        // StorageBuffer must not set UPDATE_AFTER_BIND_BIT when ssbo_uab is false.
+        let mixed = [
+            (VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, n),
+            (VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, n),
+        ];
+        assert_eq!(
+            bindless_binding_flags(mixed.into_iter(), true, true, true, true, false),
+            [0x05, 0x04]
+        );
     }
 
     #[test]
     fn bindless_binding_flags_omit_chain_without_required_features() {
-        let counts = [BINDLESS_DESCRIPTOR_ARRAY_CAPACITY];
-        assert!(bindless_binding_flags(counts.into_iter(), true, false, true, true).is_empty());
-        assert!(bindless_binding_flags(counts.into_iter(), true, true, false, true).is_empty());
-        assert!(bindless_binding_flags([1].into_iter(), false, true, true, true).is_empty());
+        let counts = [(
+            VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+            BINDLESS_DESCRIPTOR_ARRAY_CAPACITY,
+        )];
+        assert!(
+            bindless_binding_flags(counts.into_iter(), true, false, true, true, true).is_empty()
+        );
+        assert!(
+            bindless_binding_flags(counts.into_iter(), true, true, false, true, true).is_empty()
+        );
+        assert!(bindless_binding_flags(
+            [(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1)].into_iter(),
+            false,
+            true,
+            true,
+            true,
+            true
+        )
+        .is_empty());
     }
 }

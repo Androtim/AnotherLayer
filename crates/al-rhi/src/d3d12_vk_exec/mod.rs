@@ -560,17 +560,24 @@ impl D3d12VkExecutor {
             ));
         }
 
-        let exec_result =
-            self.record_and_submit(queue_kind, batch_pool, commands, wait_fences, signal_fences);
+        let exec_result = self.record_and_submit(
+            queue_kind,
+            &mut batch_pool,
+            commands,
+            wait_fences,
+            signal_fences,
+        );
         let (draw_calls, compute_dispatches, vk_barriers, pending_queries) = match exec_result {
             Ok(v) => v,
             Err(e) => {
-                unsafe {
-                    (self.fns.destroy_descriptor_pool)(
-                        self.vk_dev.vk_device(),
-                        batch_pool,
-                        ptr::null(),
-                    );
+                if batch_pool != VK_NULL_HANDLE {
+                    unsafe {
+                        (self.fns.destroy_descriptor_pool)(
+                            self.vk_dev.vk_device(),
+                            batch_pool,
+                            ptr::null(),
+                        );
+                    }
                 }
                 self.clear_inline_ubos();
                 return Err(e);
