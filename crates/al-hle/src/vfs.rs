@@ -20,6 +20,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 /// Win32 file attribute flags for VFS metadata queries.
 pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
 pub const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x0000_0020;
+pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+pub const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
 
 /// Opaque Win64-compatible virtual file handle.
@@ -38,6 +40,70 @@ pub struct VfsFindData {
     pub file_attributes: u32,
     pub creation_time_100ns: u64,
     pub last_write_time_100ns: u64,
+}
+
+/// Rich directory entry metadata used by `GetFileInformationByHandleEx` and `NtQueryDirectoryFile`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VfsDirEntry {
+    pub file_name: String,
+    pub file_size: u64,
+    pub allocation_size: u64,
+    pub file_attributes: u32,
+    pub creation_time_100ns: u64,
+    pub last_access_time_100ns: u64,
+    pub last_write_time_100ns: u64,
+    pub ea_size: u32,
+    pub file_id: u64,
+}
+
+/// Windows directory information struct layout shared by `GetFileInformationByHandleEx`
+/// and `NtQueryDirectoryFile`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirInfoLayout {
+    /// `FILE_DIRECTORY_INFORMATION` (`NtQueryDirectoryFile` class `1`).
+    Directory,
+    /// `FILE_FULL_DIR_INFO` / `FILE_FULL_DIRECTORY_INFORMATION` (`FileFullDirectoryInfo = 14`, NT `2`).
+    FullDirectory,
+    /// `FILE_BOTH_DIRECTORY_INFORMATION` (`NtQueryDirectoryFile` class `3`).
+    BothDirectory,
+    /// `FILE_NAMES_INFORMATION` (`NtQueryDirectoryFile` class `12`).
+    Names,
+    /// `FILE_ID_BOTH_DIR_INFO` / `FILE_ID_BOTH_DIRECTORY_INFORMATION` (`FileIdBothDirectoryInfo = 10`, NT `37`).
+    IdBothDirectory,
+    /// `FILE_ID_FULL_DIR_INFORMATION` (`NtQueryDirectoryFile` class `38`).
+    IdFullDirectory,
+    /// `FILE_ID_EXTD_DIR_INFO` / `FILE_ID_EXTD_DIRECTORY_INFORMATION` (`FileIdExtdDirectoryInfo = 19`, NT `60`).
+    IdExtdDirectory,
+}
+
+impl DirInfoLayout {
+    /// Fixed byte header size preceding the variable-length UTF-16LE `FileName` field.
+    #[must_use]
+    pub const fn header_size(self) -> usize {
+        match self {
+            Self::Names => 12,
+            Self::Directory => 64,
+            Self::FullDirectory => 68,
+            Self::IdFullDirectory => 80,
+            Self::IdExtdDirectory => 88,
+            Self::BothDirectory => 94,
+            Self::IdBothDirectory => 104,
+        }
+    }
+}
+
+/// Result of packing directory entries into a caller-supplied Win32/NT buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirPackResult {
+    /// Wrote `entries_consumed` entries totaling `bytes_written` bytes.
+    Written {
+        bytes_written: usize,
+        entries_consumed: usize,
+    },
+    /// Buffer was too small to hold even a single entry starting at `cursor`.
+    BufferTooSmall,
+    /// `cursor` has already reached the end of the directory listing.
+    NoMoreFiles,
 }
 
 /// File attribute block produced by `GetFileAttributesExW` / `GetFileAttributesW`.
@@ -820,6 +886,241 @@ pub fn normalize_mount_prefix(raw: &str) -> Result<(String, bool), AlError> {
     ))
 }
 
+fn dir_entry_from_metadata(
+    file_name: String,
+    meta: &fs::Metadata,
+    is_symlink: bool,
+    _fallback_id: u64,
+) -> VfsDirEntry {
+    let attr = metadata_to_attr_data(meta);
+    let mut file_attributes = attr.file_attributes;
+    let mut ea_size = 0u32;
+    if is_symlink {
+        file_attributes |= FILE_ATTRIBUTE_REPARSE_POINT;
+        ea_size = IO_REPARSE_TAG_SYMLINK;
+    }
+    #[cfg(unix)]
+    let file_id = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
+    #[cfg(not(unix))]
+    let file_id = _fallback_id;
+
+    let file_size = if meta.is_dir() { 0 } else { attr.file_size };
+    let allocation_size = file_size.div_ceil(4096).saturating_mul(4096);
+    let last_access_time_100ns = system_time_to_filetime(meta.accessed());
+    VfsDirEntry {
+        file_name,
+        file_size,
+        allocation_size,
+        file_attributes,
+        creation_time_100ns: attr.creation_time_100ns,
+        last_access_time_100ns,
+        last_write_time_100ns: attr.last_write_time_100ns,
+        ea_size,
+        file_id,
+    }
+}
+
+/// Enumerates a host directory (including `.` and `..`, plus sorted child entries),
+/// optionally filtered by a case-insensitive Win32 wildcard `pattern`.
+pub fn enumerate_host_dir_entries(
+    host_dir: &Path,
+    pattern: Option<&str>,
+) -> std::io::Result<Vec<VfsDirEntry>> {
+    let dir_meta = fs::metadata(host_dir)?;
+    if !dir_meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path is not a directory",
+        ));
+    }
+
+    let matches_pat = |name: &str| match pattern {
+        Some(pat) if !pat.is_empty() => matches_win32_wildcard(pat, name),
+        _ => true,
+    };
+
+    let mut entries = Vec::new();
+    if matches_pat(".") {
+        entries.push(dir_entry_from_metadata(".".to_owned(), &dir_meta, false, 1));
+    }
+    if matches_pat("..") {
+        let parent_meta = host_dir
+            .parent()
+            .and_then(|p| fs::metadata(p).ok())
+            .unwrap_or_else(|| dir_meta.clone());
+        entries.push(dir_entry_from_metadata(
+            "..".to_owned(),
+            &parent_meta,
+            false,
+            2,
+        ));
+    }
+
+    let mut children = Vec::new();
+    let rd = fs::read_dir(host_dir)?;
+    for (idx, item) in rd.enumerate() {
+        let Ok(entry) = item else {
+            continue;
+        };
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        if !matches_pat(&file_name) {
+            continue;
+        }
+        let is_symlink = entry.file_type().is_ok_and(|ft| ft.is_symlink());
+        let meta = if is_symlink {
+            fs::metadata(entry.path()).or_else(|_| fs::symlink_metadata(entry.path()))
+        } else {
+            entry.metadata()
+        };
+        let Ok(meta) = meta else {
+            continue;
+        };
+        children.push(dir_entry_from_metadata(
+            file_name,
+            &meta,
+            is_symlink,
+            (idx as u64) + 3,
+        ));
+    }
+    children.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+    entries.extend(children);
+    Ok(entries)
+}
+
+/// Packs directory entries starting at `cursor` into `out_buf` using the requested
+/// Win32/NT directory info struct layout (`FILE_ID_BOTH_DIR_INFO`, `FILE_FULL_DIR_INFO`, etc.).
+#[must_use]
+pub fn pack_dir_info_entries(
+    entries: &[VfsDirEntry],
+    cursor: usize,
+    layout: DirInfoLayout,
+    single_entry: bool,
+    out_buf: &mut [u8],
+) -> DirPackResult {
+    if cursor >= entries.len() {
+        return DirPackResult::NoMoreFiles;
+    }
+
+    let header_size = layout.header_size();
+    let mut offset = 0usize;
+    let mut written_count = 0usize;
+    let mut prev_offset = 0usize;
+    let mut prev_end = 0usize;
+
+    for (idx, entry) in entries.iter().enumerate().skip(cursor) {
+        let name_units: Vec<u16> = entry.file_name.encode_utf16().collect();
+        let name_bytes = name_units.len() * 2;
+        let entry_end = offset
+            .saturating_add(header_size)
+            .saturating_add(name_bytes);
+        if entry_end > out_buf.len() {
+            if written_count == 0 {
+                return DirPackResult::BufferTooSmall;
+            }
+            out_buf[prev_offset..prev_offset + 4].copy_from_slice(&0u32.to_le_bytes());
+            return DirPackResult::Written {
+                bytes_written: prev_end,
+                entries_consumed: written_count,
+            };
+        }
+
+        out_buf[offset..entry_end].fill(0);
+        let aligned_next = (entry_end + 7) & !7;
+        let next_off = (aligned_next - offset) as u32;
+        out_buf[offset..offset + 4].copy_from_slice(&next_off.to_le_bytes());
+        out_buf[offset + 4..offset + 8].copy_from_slice(&(idx as u32).to_le_bytes());
+
+        match layout {
+            DirInfoLayout::Names => {
+                out_buf[offset + 8..offset + 12]
+                    .copy_from_slice(&(name_bytes as u32).to_le_bytes());
+            }
+            DirInfoLayout::Directory
+            | DirInfoLayout::FullDirectory
+            | DirInfoLayout::BothDirectory
+            | DirInfoLayout::IdBothDirectory
+            | DirInfoLayout::IdFullDirectory
+            | DirInfoLayout::IdExtdDirectory => {
+                out_buf[offset + 8..offset + 16]
+                    .copy_from_slice(&entry.creation_time_100ns.to_le_bytes());
+                out_buf[offset + 16..offset + 24]
+                    .copy_from_slice(&entry.last_access_time_100ns.to_le_bytes());
+                out_buf[offset + 24..offset + 32]
+                    .copy_from_slice(&entry.last_write_time_100ns.to_le_bytes());
+                out_buf[offset + 32..offset + 40]
+                    .copy_from_slice(&entry.last_write_time_100ns.to_le_bytes());
+                out_buf[offset + 40..offset + 48].copy_from_slice(&entry.file_size.to_le_bytes());
+                out_buf[offset + 48..offset + 56]
+                    .copy_from_slice(&entry.allocation_size.to_le_bytes());
+                out_buf[offset + 56..offset + 60]
+                    .copy_from_slice(&entry.file_attributes.to_le_bytes());
+                out_buf[offset + 60..offset + 64]
+                    .copy_from_slice(&(name_bytes as u32).to_le_bytes());
+                match layout {
+                    DirInfoLayout::Directory => {}
+                    DirInfoLayout::FullDirectory | DirInfoLayout::BothDirectory => {
+                        out_buf[offset + 64..offset + 68]
+                            .copy_from_slice(&entry.ea_size.to_le_bytes());
+                    }
+                    DirInfoLayout::IdBothDirectory => {
+                        out_buf[offset + 64..offset + 68]
+                            .copy_from_slice(&entry.ea_size.to_le_bytes());
+                        out_buf[offset + 96..offset + 104]
+                            .copy_from_slice(&entry.file_id.to_le_bytes());
+                    }
+                    DirInfoLayout::IdFullDirectory => {
+                        out_buf[offset + 64..offset + 68]
+                            .copy_from_slice(&entry.ea_size.to_le_bytes());
+                        out_buf[offset + 72..offset + 80]
+                            .copy_from_slice(&entry.file_id.to_le_bytes());
+                    }
+                    DirInfoLayout::IdExtdDirectory => {
+                        out_buf[offset + 64..offset + 68]
+                            .copy_from_slice(&entry.ea_size.to_le_bytes());
+                        out_buf[offset + 68..offset + 72]
+                            .copy_from_slice(&entry.ea_size.to_le_bytes());
+                        out_buf[offset + 72..offset + 80]
+                            .copy_from_slice(&entry.file_id.to_le_bytes());
+                    }
+                    DirInfoLayout::Names => {}
+                }
+            }
+        }
+
+        let name_start = offset + header_size;
+        for (i, u) in name_units.iter().enumerate() {
+            out_buf[name_start + i * 2..name_start + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+        }
+
+        written_count += 1;
+        prev_offset = offset;
+        prev_end = entry_end;
+
+        if single_entry || idx + 1 == entries.len() {
+            out_buf[offset..offset + 4].copy_from_slice(&0u32.to_le_bytes());
+            return DirPackResult::Written {
+                bytes_written: entry_end,
+                entries_consumed: written_count,
+            };
+        }
+
+        let pad_end = aligned_next.min(out_buf.len());
+        if pad_end > entry_end {
+            out_buf[entry_end..pad_end].fill(0);
+        }
+        offset = aligned_next;
+    }
+
+    out_buf[prev_offset..prev_offset + 4].copy_from_slice(&0u32.to_le_bytes());
+    DirPackResult::Written {
+        bytes_written: prev_end,
+        entries_consumed: written_count,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -970,5 +1271,125 @@ mod tests {
         assert_eq!(vfs.read_file(h, 4, &rec).unwrap(), b"4567");
         assert!(vfs.close_handle(h, &rec));
         let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn dir_info_enumeration_and_packing_supports_all_win32_layouts_and_pagination() {
+        let dir = make_temp_sandbox("dir_pack");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("in.ts"), b"console.log(42);\n").unwrap();
+        fs::write(dir.join("math.ts"), b"export const x = 1;\n").unwrap();
+
+        let entries = enumerate_host_dir_entries(&dir, None).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.file_name.as_str()).collect();
+        assert_eq!(names, vec![".", "..", "in.ts", "math.ts", "sub"]);
+        assert_ne!(entries[0].file_attributes & FILE_ATTRIBUTE_DIRECTORY, 0);
+        assert_ne!(entries[4].file_attributes & FILE_ATTRIBUTE_DIRECTORY, 0);
+        assert_eq!(entries[2].file_size, 17);
+
+        // Filtered enumeration
+        let ts_only = enumerate_host_dir_entries(&dir, Some("*.ts")).unwrap();
+        let ts_names: Vec<&str> = ts_only.iter().map(|e| e.file_name.as_str()).collect();
+        assert_eq!(ts_names, vec!["in.ts", "math.ts"]);
+
+        // Test all directory layouts for valid alignment, FileNameLength, and NextEntryOffset chain
+        for layout in [
+            DirInfoLayout::IdBothDirectory,
+            DirInfoLayout::FullDirectory,
+            DirInfoLayout::IdExtdDirectory,
+            DirInfoLayout::BothDirectory,
+            DirInfoLayout::Directory,
+            DirInfoLayout::IdFullDirectory,
+            DirInfoLayout::Names,
+        ] {
+            let mut buf = vec![0xAAu8; 4096];
+            let DirPackResult::Written {
+                bytes_written,
+                entries_consumed,
+            } = pack_dir_info_entries(&entries, 0, layout, false, &mut buf)
+            else {
+                panic!("expected Written for {layout:?}");
+            };
+            assert_eq!(entries_consumed, entries.len());
+            assert!(bytes_written <= buf.len());
+
+            // Walk NextEntryOffset chain
+            let mut off = 0usize;
+            let mut decoded = Vec::new();
+            loop {
+                let next_off = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+                let name_len_off = if layout == DirInfoLayout::Names {
+                    8
+                } else {
+                    60
+                };
+                let name_len = u32::from_le_bytes(
+                    buf[off + name_len_off..off + name_len_off + 4]
+                        .try_into()
+                        .unwrap(),
+                ) as usize;
+                let name_start = off + layout.header_size();
+                let units: Vec<u16> = buf[name_start..name_start + name_len]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                decoded.push(String::from_utf16(&units).unwrap());
+                if next_off == 0 {
+                    break;
+                }
+                assert_eq!(next_off % 8, 0, "NextEntryOffset must be 8-byte aligned");
+                off += next_off;
+            }
+            assert_eq!(decoded, vec![".", "..", "in.ts", "math.ts", "sub"]);
+            assert_eq!(
+                pack_dir_info_entries(&entries, entries_consumed, layout, false, &mut buf),
+                DirPackResult::NoMoreFiles
+            );
+        }
+
+        // Test BufferTooSmall and multi-call pagination
+        let mut tiny = [0u8; 16];
+        assert_eq!(
+            pack_dir_info_entries(
+                &entries,
+                0,
+                DirInfoLayout::IdBothDirectory,
+                false,
+                &mut tiny
+            ),
+            DirPackResult::BufferTooSmall
+        );
+
+        let mut single_buf = vec![0u8; 130]; // fits 1 entry of IdBothDirectory (104 + 10 = 114), not 2
+        let mut cursor = 0usize;
+        let mut collected = Vec::new();
+        loop {
+            match pack_dir_info_entries(
+                &entries,
+                cursor,
+                DirInfoLayout::IdBothDirectory,
+                false,
+                &mut single_buf,
+            ) {
+                DirPackResult::Written {
+                    entries_consumed, ..
+                } => {
+                    assert_eq!(entries_consumed, 1);
+                    let name_len =
+                        u32::from_le_bytes(single_buf[60..64].try_into().unwrap()) as usize;
+                    let units: Vec<u16> = single_buf[104..104 + name_len]
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .collect();
+                    collected.push(String::from_utf16(&units).unwrap());
+                    cursor += entries_consumed;
+                }
+                DirPackResult::NoMoreFiles => break,
+                DirPackResult::BufferTooSmall => panic!("unexpected BufferTooSmall"),
+            }
+        }
+        assert_eq!(collected, vec![".", "..", "in.ts", "math.ts", "sub"]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

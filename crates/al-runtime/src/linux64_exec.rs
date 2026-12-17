@@ -120,10 +120,15 @@ const ERROR_PROC_NOT_FOUND: u32 = 127;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const ERROR_BAD_EXE_FORMAT: u32 = 193;
 const ERROR_ENVVAR_NOT_FOUND: u32 = 203;
+const ERROR_MORE_DATA: u32 = 234;
 const WAIT_TIMEOUT_ERR: u32 = 258;
 const STILL_ACTIVE: u32 = 259;
+const ERROR_DIRECTORY: u32 = 267;
 const ERROR_IO_PENDING_ERR: u32 = 997;
 const ERROR_DLL_INIT_FAILED: u32 = 1114;
+
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
 
 const DONT_RESOLVE_DLL_REFERENCES: u32 = 0x0000_0001;
 const LOAD_LIBRARY_AS_DATAFILE: u32 = 0x0000_0002;
@@ -134,9 +139,14 @@ const IMAGE_FILE_DLL: u16 = 0x2000;
 const FILE_TYPE_PIPE: u32 = 3;
 const STATUS_SUCCESS: i32 = 0;
 const STATUS_PENDING_NT: i32 = 0x0000_0103;
+const STATUS_BUFFER_OVERFLOW_NT: i32 = 0x8000_0005u32 as i32;
+const STATUS_NO_MORE_FILES_NT: i32 = 0x8000_0006u32 as i32;
 const STATUS_INVALID_HANDLE_NT: i32 = 0xC000_0008u32 as i32;
 const STATUS_INVALID_PARAMETER_NT: i32 = 0xC000_000Du32 as i32;
+const STATUS_NO_SUCH_FILE_NT: i32 = 0xC000_000Fu32 as i32;
 const STATUS_END_OF_FILE_NT: i32 = 0xC000_0011u32 as i32;
+const STATUS_NOT_SUPPORTED_NT: i32 = 0xC000_00BBu32 as i32;
+const STATUS_NOT_A_DIRECTORY_NT: i32 = 0xC000_0103u32 as i32;
 const STATUS_UNSUCCESSFUL_NT: i32 = 0xC000_0001u32 as i32;
 
 const WM_DESTROY: u32 = 0x0002;
@@ -326,11 +336,18 @@ struct HeapAllocEntry {
 unsafe impl Send for HeapAllocEntry {}
 unsafe impl Sync for HeapAllocEntry {}
 
+struct LinuxDirEnumState {
+    entries: Vec<al_hle::VfsDirEntry>,
+    cursor: usize,
+    pattern: Option<String>,
+}
+
 struct LinuxOpenFile {
     file: File,
     cursor: u64,
     host_path: PathBuf,
     delete_on_close: bool,
+    dir_enum: Option<LinuxDirEnumState>,
 }
 
 struct LinuxPipeState {
@@ -375,6 +392,26 @@ impl ReentrantCritSec {
         })
     }
 
+    fn enter_interruptible(&self, exiting: &AtomicBool) -> bool {
+        let tid = GuestTeb::current_thread_id().max(1);
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while g.owner_tid != 0 && g.owner_tid != tid {
+            if exiting.load(Ordering::Acquire) {
+                return false;
+            }
+            g = self
+                .cv
+                .wait(g)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        g.owner_tid = tid;
+        g.recursion = g.recursion.saturating_add(1);
+        true
+    }
+
     fn enter(&self) {
         let tid = GuestTeb::current_thread_id().max(1);
         let mut g = self
@@ -389,6 +426,14 @@ impl ReentrantCritSec {
         }
         g.owner_tid = tid;
         g.recursion = g.recursion.saturating_add(1);
+    }
+
+    fn wake_all(&self) {
+        let _g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.cv.notify_all();
     }
 
     fn try_enter(&self) -> bool {
@@ -665,8 +710,9 @@ impl LinuxExecEnv {
         }
     }
 
-    fn begin_exit(&self, code: u32, via: &str) {
-        if !self.guest_exited.swap(true, Ordering::AcqRel) {
+    fn begin_exit(&self, code: u32, via: &str) -> bool {
+        let is_first = !self.guest_exited.swap(true, Ordering::AcqRel);
+        if is_first {
             self.guest_exit_code.store(code, Ordering::Release);
             *self
                 .exit_via
@@ -675,21 +721,25 @@ impl LinuxExecEnv {
         }
         // Every caller must see a closed output gate before invoking callbacks.
         self.input_runtime.shutdown_output();
+        is_first
     }
 
     fn finish_main(&self, outcome: GuestCallOutcome) -> u32 {
         // Normal host context, including after a fault jump.
         let code = match outcome {
             GuestCallOutcome::Returned(code) => {
-                self.begin_exit(code, "EntryReturn");
-                self.run_guest_onexit_callbacks();
-                self.run_thread_local_atexit_callback();
-                // SAFETY: The PE and its validated TLS callbacks remain mapped.
-                unsafe { run_tls_callbacks(&self.tls_callback_vas, self.guest_base, 0) };
+                if self.begin_exit(code, "EntryReturn") {
+                    self.run_guest_onexit_callbacks();
+                    self.run_thread_local_atexit_callback();
+                    // SAFETY: The PE and its validated TLS callbacks remain mapped.
+                    unsafe { run_tls_callbacks(&self.tls_callback_vas, self.guest_base, 0) };
+                }
+                self.wake_all_for_process_exit();
                 code
             }
             GuestCallOutcome::ExitedViaJump(code) => {
                 self.begin_exit(code, "SignalFault");
+                self.wake_all_for_process_exit();
                 code
             }
         };
@@ -697,19 +747,51 @@ impl LinuxExecEnv {
         code
     }
 
+    fn wake_all_for_process_exit(&self) {
+        let gates: Vec<_> = std::mem::take(
+            &mut *self
+                .suspended_threads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+        .into_values()
+        .collect();
+        for gate in gates {
+            let mut paused = gate
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *paused = false;
+            gate.1.notify_all();
+        }
+        self.threading.signal_process_exit();
+        self.async_io.signal_process_exit();
+        let css: Vec<Arc<ReentrantCritSec>> = self
+            .crit_secs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        for cs in css {
+            cs.wake_all();
+        }
+    }
+
     fn record_exit_and_clean_env(env: Arc<Self>, code: u32, via: &str) {
         if !GuestThreadGuard::owns(&env.input_runtime) {
             return;
         }
-        env.begin_exit(code, via);
-        env.run_guest_onexit_callbacks();
-        env.run_thread_local_atexit_callback();
-        let cbs = env.tls_callback_vas.clone();
-        let base = env.guest_base;
-        drop(env);
-        // SAFETY: `cbs` are valid `PIMAGE_TLS_CALLBACK` addresses in the mapped PE64 image.
-        unsafe {
-            run_tls_callbacks(&cbs, base, 0);
+        if env.begin_exit(code, via) {
+            env.run_guest_onexit_callbacks();
+            env.run_thread_local_atexit_callback();
+            let cbs = env.tls_callback_vas.clone();
+            let base = env.guest_base;
+            // SAFETY: `cbs` are valid `PIMAGE_TLS_CALLBACK` addresses in the mapped PE64 image.
+            unsafe {
+                run_tls_callbacks(&cbs, base, 0);
+            }
+            env.wake_all_for_process_exit();
         }
     }
 
@@ -772,6 +854,15 @@ fn set_last_error(code: u32) {
 
 fn get_last_error() -> u32 {
     GuestTeb::current_last_error()
+}
+
+#[inline]
+fn process_exit_code_if_exited(env: &LinuxExecEnv) -> Option<u32> {
+    if env.guest_exited.load(Ordering::Acquire) {
+        Some(env.guest_exit_code.load(Ordering::Acquire))
+    } else {
+        None
+    }
 }
 
 fn io_err_to_win32(err: &std::io::Error) -> u32 {
@@ -2468,6 +2559,39 @@ unsafe extern "win64" fn hle_free_environment_strings_a(_block: *const u8) -> i3
 
 // ---- Virtual Memory (`VirtualAlloc`, `VirtualAlloc2`, `VirtualFree`, `VirtualProtect`, `VirtualQuery`) ----
 
+fn collect_contiguous_vmem_spans(
+    regions: &BTreeMap<u64, LinuxVmemRegion>,
+    req_start: u64,
+    req_end: u64,
+) -> Option<Vec<(u64, usize, usize)>> {
+    if req_start >= req_end {
+        return None;
+    }
+    let (&first_base, first_reg) = regions.range(..=req_start).next_back()?;
+    let first_end = first_base.saturating_add(first_reg.mapping.size() as u64);
+    if req_start >= first_end {
+        return None;
+    }
+
+    let mut spans = Vec::new();
+    let mut cursor = req_start;
+    for (&base, reg) in regions.range(first_base..) {
+        let reg_end = base.saturating_add(reg.mapping.size() as u64);
+        if base > cursor {
+            return None;
+        }
+        let seg_end = req_end.min(reg_end);
+        let start_idx = ((cursor - base) as usize) / PAGE_SIZE;
+        let end_idx = ((seg_end - base) as usize) / PAGE_SIZE;
+        spans.push((base, start_idx, end_idx));
+        cursor = seg_end;
+        if cursor >= req_end {
+            return Some(spans);
+        }
+    }
+    None
+}
+
 fn vmem_alloc_impl(
     env: &LinuxExecEnv,
     lp_address: *mut c_void,
@@ -2487,47 +2611,49 @@ fn vmem_alloc_impl(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    // Committing pages inside an existing reservation.
+    // Committing pages inside one or more contiguous existing reservations.
     if addr_u64 != 0
         && (fl_allocation_type & MEM_RESERVE) == 0
         && (fl_allocation_type & MEM_COMMIT) != 0
     {
-        if let Some((&base, reg)) = regions.range_mut(..=addr_u64).next_back() {
-            let end_base = base.saturating_add(reg.mapping.size() as u64);
-            let req_start = addr_u64 & !((PAGE_SIZE - 1) as u64);
-            let req_end = addr_u64
-                .saturating_add(dw_size as u64)
-                .next_multiple_of(PAGE_SIZE as u64);
-            if req_end <= end_base {
-                let eff_prot = if has_guard {
-                    LinuxVmProt::NoAccess
-                } else {
-                    wx_prot
-                };
-                if linux_mprotect_range(req_start, (req_end - req_start) as usize, eff_prot)
-                    .is_err()
-                {
-                    set_last_error(ERROR_INVALID_PARAMETER);
-                    return ptr::null_mut();
-                }
-                if has_guard
-                    && register_guard_pages(req_start, (req_end - req_start) as usize, wx_prot)
-                        .is_err()
-                {
-                    set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-                    return ptr::null_mut();
-                }
-                let start_idx = ((req_start - base) as usize) / PAGE_SIZE;
-                let end_idx = ((req_end - base) as usize) / PAGE_SIZE;
-                for idx in start_idx..end_idx {
-                    reg.per_page_committed[idx] = true;
-                    reg.per_page_prot[idx] = wx_prot;
-                    reg.per_page_guard[idx] = has_guard;
-                }
-                set_last_error(0);
-                return req_start as usize as *mut c_void;
+        let req_start = addr_u64 & !((PAGE_SIZE - 1) as u64);
+        let Some(req_end) = addr_u64
+            .checked_add(dw_size as u64)
+            .map(|end| end.next_multiple_of(PAGE_SIZE as u64))
+        else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return ptr::null_mut();
+        };
+        if let Some(spans) = collect_contiguous_vmem_spans(&regions, req_start, req_end) {
+            let eff_prot = if has_guard {
+                LinuxVmProt::NoAccess
+            } else {
+                wx_prot
+            };
+            if linux_mprotect_range(req_start, (req_end - req_start) as usize, eff_prot).is_err() {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return ptr::null_mut();
             }
+            if has_guard
+                && register_guard_pages(req_start, (req_end - req_start) as usize, wx_prot).is_err()
+            {
+                set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return ptr::null_mut();
+            }
+            for (base, start_idx, end_idx) in spans {
+                if let Some(reg) = regions.get_mut(&base) {
+                    for idx in start_idx..end_idx {
+                        reg.per_page_committed[idx] = true;
+                        reg.per_page_prot[idx] = wx_prot;
+                        reg.per_page_guard[idx] = has_guard;
+                    }
+                }
+            }
+            set_last_error(0);
+            return req_start as usize as *mut c_void;
         }
+        set_last_error(487); // ERROR_INVALID_ADDRESS
+        return ptr::null_mut();
     }
 
     let aligned_size = dw_size.next_multiple_of(PAGE_SIZE);
@@ -2638,21 +2764,25 @@ unsafe extern "win64" fn hle_virtual_protect(
             .vmem_regions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((&base, reg)) = regions.range_mut(..=page_start).next_back() {
-            let reg_end = base.saturating_add(reg.mapping.size() as u64);
-            if page_end <= reg_end {
-                owned_by_guest = true;
-                let start_idx = ((page_start - base) as usize) / PAGE_SIZE;
-                let end_idx = ((page_end - base) as usize) / PAGE_SIZE;
-                old_prot = reg.per_page_prot[start_idx].to_win32()
-                    | if reg.per_page_guard[start_idx] && is_guard_page_armed(page_start) {
-                        PAGE_GUARD
-                    } else {
-                        0
-                    };
-                for idx in start_idx..end_idx {
-                    reg.per_page_prot[idx] = wx_prot;
-                    reg.per_page_guard[idx] = has_guard;
+        if let Some(spans) = collect_contiguous_vmem_spans(&regions, page_start, page_end) {
+            owned_by_guest = true;
+            if let Some(&(first_base, first_start_idx, _)) = spans.first() {
+                if let Some(reg) = regions.get(&first_base) {
+                    old_prot = reg.per_page_prot[first_start_idx].to_win32()
+                        | if reg.per_page_guard[first_start_idx] && is_guard_page_armed(page_start)
+                        {
+                            PAGE_GUARD
+                        } else {
+                            0
+                        };
+                }
+            }
+            for (base, start_idx, end_idx) in spans {
+                if let Some(reg) = regions.get_mut(&base) {
+                    for idx in start_idx..end_idx {
+                        reg.per_page_prot[idx] = wx_prot;
+                        reg.per_page_guard[idx] = has_guard;
+                    }
                 }
             }
         }
@@ -2751,22 +2881,21 @@ unsafe extern "win64" fn hle_virtual_free(
         let page_end = addr
             .saturating_add(dw_size as u64)
             .next_multiple_of(PAGE_SIZE as u64);
-        if let Some((&base, reg)) = regions.range_mut(..=page_start).next_back() {
-            let reg_end = base.saturating_add(reg.mapping.size() as u64);
-            if page_end <= reg_end {
-                let span = (page_end - page_start) as usize;
-                unregister_guard_pages(page_start, span);
-                let _ = linux_mprotect_range(page_start, span, LinuxVmProt::NoAccess);
-                let start_idx = ((page_start - base) as usize) / PAGE_SIZE;
-                let end_idx = ((page_end - base) as usize) / PAGE_SIZE;
-                for idx in start_idx..end_idx {
-                    reg.per_page_committed[idx] = false;
-                    reg.per_page_prot[idx] = LinuxVmProt::NoAccess;
-                    reg.per_page_guard[idx] = false;
+        if let Some(spans) = collect_contiguous_vmem_spans(&regions, page_start, page_end) {
+            let span = (page_end - page_start) as usize;
+            unregister_guard_pages(page_start, span);
+            let _ = linux_mprotect_range(page_start, span, LinuxVmProt::NoAccess);
+            for (base, start_idx, end_idx) in spans {
+                if let Some(reg) = regions.get_mut(&base) {
+                    for idx in start_idx..end_idx {
+                        reg.per_page_committed[idx] = false;
+                        reg.per_page_prot[idx] = LinuxVmProt::NoAccess;
+                        reg.per_page_guard[idx] = false;
+                    }
                 }
-                set_last_error(0);
-                return 1;
             }
+            set_last_error(0);
+            return 1;
         }
     }
     set_last_error(ERROR_INVALID_PARAMETER);
@@ -4178,24 +4307,36 @@ unsafe extern "win64" fn hle_set_waitable_timer_ex(
     _wake_ctx: *mut c_void,
     tolerable_delay: u32,
 ) -> i32 {
-    let Some(env) = LinuxExecEnv::get_env() else {
-        return 0;
-    };
-    let due = if due_time.is_null() { 0 } else { *due_time };
-    match env.threading.set_waitable_timer_ex(
-        timer as usize as u64,
-        due,
-        period,
-        None,
-        tolerable_delay,
-        &env.recorder,
-    ) {
-        Ok(ok) => i32::from(ok),
-        Err(_) => {
-            set_last_error(6);
+    let mut exited_code = None;
+    let res = {
+        let Some(env) = LinuxExecEnv::get_env() else {
+            return 0;
+        };
+        if let Some(code) = process_exit_code_if_exited(&env) {
+            exited_code = Some(code);
             0
+        } else {
+            let due = if due_time.is_null() { 0 } else { *due_time };
+            match env.threading.set_waitable_timer_ex(
+                timer as usize as u64,
+                due,
+                period,
+                None,
+                tolerable_delay,
+                &env.recorder,
+            ) {
+                Ok(ok) => i32::from(ok),
+                Err(_) => {
+                    set_last_error(6);
+                    0
+                }
+            }
         }
+    };
+    if let Some(code) = exited_code {
+        exit_current_guest_thread(code);
     }
+    res
 }
 
 unsafe extern "win64" fn hle_set_waitable_timer(
@@ -4228,20 +4369,38 @@ unsafe extern "win64" fn hle_cancel_waitable_timer(timer: *mut c_void) -> i32 {
 }
 
 unsafe extern "win64" fn hle_wait_for_single_object(handle: *mut c_void, timeout_ms: u32) -> u32 {
-    let Some(env) = LinuxExecEnv::get_env() else {
-        return WAIT_FAILED;
+    let mut exited_code = None;
+    let res = {
+        let Some(env) = LinuxExecEnv::get_env() else {
+            return WAIT_FAILED;
+        };
+        if let Some(code) = process_exit_code_if_exited(&env) {
+            exited_code = Some(code);
+            WAIT_FAILED
+        } else {
+            let h = handle as usize as u64;
+            if env
+                .terminated_thread_exit_codes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&h)
+            {
+                0
+            } else {
+                let r = env
+                    .threading
+                    .wait_for_single_object(h, timeout_ms, &env.recorder);
+                if let Some(code) = process_exit_code_if_exited(&env) {
+                    exited_code = Some(code);
+                }
+                r
+            }
+        }
     };
-    let h = handle as usize as u64;
-    if env
-        .terminated_thread_exit_codes
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .contains_key(&h)
-    {
-        return 0;
+    if let Some(code) = exited_code {
+        exit_current_guest_thread(code);
     }
-    env.threading
-        .wait_for_single_object(h, timeout_ms, &env.recorder)
+    res
 }
 
 unsafe extern "win64" fn hle_wait_for_multiple_objects(
@@ -4254,15 +4413,35 @@ unsafe extern "win64" fn hle_wait_for_multiple_objects(
         set_last_error(ERROR_INVALID_PARAMETER);
         return WAIT_FAILED;
     }
-    let Some(env) = LinuxExecEnv::get_env() else {
-        return WAIT_FAILED;
+    let mut exited_code = None;
+    let res = {
+        let Some(env) = LinuxExecEnv::get_env() else {
+            return WAIT_FAILED;
+        };
+        if let Some(code) = process_exit_code_if_exited(&env) {
+            exited_code = Some(code);
+            WAIT_FAILED
+        } else {
+            let hs: Vec<u64> = std::slice::from_raw_parts(handles, count as usize)
+                .iter()
+                .map(|&p| p as usize as u64)
+                .collect();
+            let r = env.threading.wait_for_multiple_objects(
+                &hs,
+                wait_all != 0,
+                timeout_ms,
+                &env.recorder,
+            );
+            if let Some(code) = process_exit_code_if_exited(&env) {
+                exited_code = Some(code);
+            }
+            r
+        }
     };
-    let hs: Vec<u64> = std::slice::from_raw_parts(handles, count as usize)
-        .iter()
-        .map(|&p| p as usize as u64)
-        .collect();
-    env.threading
-        .wait_for_multiple_objects(&hs, wait_all != 0, timeout_ms, &env.recorder)
+    if let Some(code) = exited_code {
+        exit_current_guest_thread(code);
+    }
+    res
 }
 
 unsafe extern "win64" fn hle_initialize_srw_lock(lock: *mut c_void) {
@@ -4273,9 +4452,20 @@ unsafe extern "win64" fn hle_initialize_srw_lock(lock: *mut c_void) {
 }
 
 unsafe extern "win64" fn hle_acquire_srw_lock_exclusive(lock: *mut c_void) {
-    if let Some(env) = LinuxExecEnv::get_env() {
-        env.threading
-            .acquire_srw_lock_exclusive(lock as usize as u64, &env.recorder);
+    let exited_code = {
+        let Some(env) = LinuxExecEnv::get_env() else {
+            return;
+        };
+        if let Some(code) = process_exit_code_if_exited(&env) {
+            Some(code)
+        } else {
+            env.threading
+                .acquire_srw_lock_exclusive(lock as usize as u64, &env.recorder);
+            process_exit_code_if_exited(&env)
+        }
+    };
+    if let Some(code) = exited_code {
+        exit_current_guest_thread(code);
     }
 }
 
@@ -4297,9 +4487,20 @@ unsafe extern "win64" fn hle_release_srw_lock_exclusive(lock: *mut c_void) {
 }
 
 unsafe extern "win64" fn hle_acquire_srw_lock_shared(lock: *mut c_void) {
-    if let Some(env) = LinuxExecEnv::get_env() {
-        env.threading
-            .acquire_srw_lock_shared(lock as usize as u64, &env.recorder);
+    let exited_code = {
+        let Some(env) = LinuxExecEnv::get_env() else {
+            return;
+        };
+        if let Some(code) = process_exit_code_if_exited(&env) {
+            Some(code)
+        } else {
+            env.threading
+                .acquire_srw_lock_shared(lock as usize as u64, &env.recorder);
+            process_exit_code_if_exited(&env)
+        }
+    };
+    if let Some(code) = exited_code {
+        exit_current_guest_thread(code);
     }
 }
 
@@ -4333,16 +4534,32 @@ unsafe extern "win64" fn hle_sleep_condition_variable_srw(
     timeout_ms: u32,
     flags: u32,
 ) -> i32 {
-    let Some(env) = LinuxExecEnv::get_env() else {
-        return 0;
+    let mut exited_code = None;
+    let res = {
+        let Some(env) = LinuxExecEnv::get_env() else {
+            return 0;
+        };
+        if let Some(code) = process_exit_code_if_exited(&env) {
+            exited_code = Some(code);
+            0
+        } else {
+            let ok = env.threading.sleep_condition_variable_srw(
+                cv as usize as u64,
+                lock as usize as u64,
+                timeout_ms,
+                flags,
+                &env.recorder,
+            );
+            if let Some(code) = process_exit_code_if_exited(&env) {
+                exited_code = Some(code);
+            }
+            i32::from(ok)
+        }
     };
-    i32::from(env.threading.sleep_condition_variable_srw(
-        cv as usize as u64,
-        lock as usize as u64,
-        timeout_ms,
-        flags,
-        &env.recorder,
-    ))
+    if let Some(code) = exited_code {
+        exit_current_guest_thread(code);
+    }
+    res
 }
 
 unsafe extern "win64" fn hle_wake_condition_variable(cv: *mut c_void) {
@@ -4369,27 +4586,46 @@ unsafe extern "win64" fn hle_wait_on_address(
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let Some(env) = LinuxExecEnv::get_env() else {
-        return 0;
+    let mut exited_code = None;
+    let res = {
+        let Some(env) = LinuxExecEnv::get_env() else {
+            return 0;
+        };
+        if let Some(code) = process_exit_code_if_exited(&env) {
+            exited_code = Some(code);
+            0
+        } else {
+            let cmp_bytes = std::slice::from_raw_parts(compare_address.cast::<u8>(), address_size);
+            let ok = env.threading.wait_on_address_with_reader(
+                address as usize as u64,
+                cmp_bytes,
+                timeout_ms,
+                |addr, dst| {
+                    ptr::copy_nonoverlapping(
+                        addr as usize as *const u8,
+                        dst.as_mut_ptr(),
+                        dst.len(),
+                    );
+                    true
+                },
+                &env.recorder,
+            );
+            if let Some(code) = process_exit_code_if_exited(&env) {
+                exited_code = Some(code);
+            }
+            if ok {
+                set_last_error(0);
+                1
+            } else {
+                set_last_error(1460); // ERROR_TIMEOUT
+                0
+            }
+        }
     };
-    let cmp_bytes = std::slice::from_raw_parts(compare_address.cast::<u8>(), address_size);
-    let ok = env.threading.wait_on_address_with_reader(
-        address as usize as u64,
-        cmp_bytes,
-        timeout_ms,
-        |addr, dst| {
-            ptr::copy_nonoverlapping(addr as usize as *const u8, dst.as_mut_ptr(), dst.len());
-            true
-        },
-        &env.recorder,
-    );
-    if ok {
-        set_last_error(0);
-        1
-    } else {
-        set_last_error(1460); // ERROR_TIMEOUT
-        0
+    if let Some(code) = exited_code {
+        exit_current_guest_thread(code);
     }
+    res
 }
 
 unsafe extern "win64" fn hle_wake_by_address_single(address: *const c_void) {
@@ -4431,8 +4667,20 @@ unsafe extern "win64" fn hle_init_crit_sec_ex(cs: *mut c_void, _spin: u32, _flag
 }
 
 unsafe extern "win64" fn hle_enter_crit_sec(cs: *mut c_void) {
-    if let Some(env) = LinuxExecEnv::get_env() {
-        get_or_init_crit_sec(&env, cs as usize as u64).enter();
+    let exited_code = {
+        let Some(env) = LinuxExecEnv::get_env() else {
+            return;
+        };
+        if let Some(code) = process_exit_code_if_exited(&env) {
+            Some(code)
+        } else {
+            let cs_arc = get_or_init_crit_sec(&env, cs as usize as u64);
+            let _entered = cs_arc.enter_interruptible(&env.guest_exited);
+            process_exit_code_if_exited(&env)
+        }
+    };
+    if let Some(code) = exited_code {
+        exit_current_guest_thread(code);
     }
 }
 
@@ -4959,6 +5207,17 @@ fn create_file_common(
     creation_disposition: u32,
     sym: &str,
 ) -> *mut c_void {
+    create_file_common_with_flags(env, raw_path, desired_access, creation_disposition, 0, sym)
+}
+
+fn create_file_common_with_flags(
+    env: &LinuxExecEnv,
+    raw_path: &str,
+    desired_access: u32,
+    creation_disposition: u32,
+    flags: u32,
+    sym: &str,
+) -> *mut c_void {
     env.recorder
         .record_hle_call("KERNEL32.dll", sym, HleCallDisposition::Handled);
     if let Some(pipe_key) = canonicalize_pipe_name(raw_path) {
@@ -4981,17 +5240,24 @@ fn create_file_common(
         return INVALID_HANDLE_VAL;
     }
     let host_path = resolve_linux_path(env, raw_path);
+    let is_existing_dir = host_path.is_dir();
     let want_read = (desired_access & 0x8000_0000) != 0
         || (desired_access & 0x1000_0000) != 0
         || (desired_access & 0x0001) != 0
         || desired_access == 0;
-    let want_write = (desired_access & 0x4000_0000) != 0
+    let mut want_write = (desired_access & 0x4000_0000) != 0
         || (desired_access & 0x1000_0000) != 0
         || (desired_access & 0x0002) != 0;
-    let want_append = (desired_access & 0x0004) != 0 && !want_write;
+    let mut want_append = (desired_access & 0x0004) != 0 && !want_write;
+    if is_existing_dir && matches!(creation_disposition, 3 | 4) {
+        // Linux cannot open a directory fd with O_WRONLY/O_RDWR; keep directory handles read-only.
+        want_write = false;
+        want_append = false;
+    }
 
     let mut opts = OpenOptions::new();
-    opts.read(want_read || want_write)
+    let need_read = want_read || want_write || (!want_write && !want_append);
+    opts.read(need_read)
         .write(want_write || want_append)
         .append(want_append);
 
@@ -5009,7 +5275,9 @@ fn create_file_common(
         }
         4 => {
             // OPEN_ALWAYS
-            opts.write(true).create(true);
+            if !is_existing_dir {
+                opts.write(true).create(true);
+            }
         }
         5 => {
             // TRUNCATE_EXISTING
@@ -5021,6 +5289,8 @@ fn create_file_common(
         }
     }
 
+    let delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
+    let _backup_semantics = (flags & FILE_FLAG_BACKUP_SEMANTICS) != 0;
     match opts.open(&host_path) {
         Ok(file) => {
             let h = env.next_handle.fetch_add(1, Ordering::Relaxed);
@@ -5033,7 +5303,8 @@ fn create_file_common(
                         file,
                         cursor: 0,
                         host_path,
-                        delete_on_close: false,
+                        delete_on_close,
+                        dir_enum: None,
                     })),
                 );
             set_last_error(0);
@@ -5052,7 +5323,7 @@ unsafe extern "win64" fn hle_create_file_w(
     _share_mode: u32,
     _sec_attrs: *mut c_void,
     creation_disposition: u32,
-    _flags: u32,
+    flags: u32,
     _template: *mut c_void,
 ) -> *mut c_void {
     let Some(env) = LinuxExecEnv::get_env() else {
@@ -5062,11 +5333,12 @@ unsafe extern "win64" fn hle_create_file_w(
         set_last_error(ERROR_INVALID_PARAMETER);
         return INVALID_HANDLE_VAL;
     };
-    create_file_common(
+    create_file_common_with_flags(
         &env,
         &path,
         desired_access,
         creation_disposition,
+        flags,
         "CreateFileW",
     )
 }
@@ -5076,7 +5348,7 @@ unsafe extern "win64" fn hle_create_file2(
     desired_access: u32,
     _share_mode: u32,
     creation_disposition: u32,
-    _extended_params: *mut c_void,
+    extended_params: *mut c_void,
 ) -> *mut c_void {
     let Some(env) = LinuxExecEnv::get_env() else {
         return INVALID_HANDLE_VAL;
@@ -5085,11 +5357,22 @@ unsafe extern "win64" fn hle_create_file2(
         set_last_error(ERROR_INVALID_PARAMETER);
         return INVALID_HANDLE_VAL;
     };
-    create_file_common(
+    let flags = if !extended_params.is_null() {
+        let dw_size = ptr::read_unaligned(extended_params.cast::<u32>());
+        if dw_size >= 12 {
+            ptr::read_unaligned(extended_params.cast::<u32>().add(2))
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    create_file_common_with_flags(
         &env,
         &path,
         desired_access,
         creation_disposition,
+        flags,
         "CreateFile2",
     )
 }
@@ -5100,7 +5383,7 @@ unsafe extern "win64" fn hle_create_file_a(
     _share_mode: u32,
     _sec_attrs: *mut c_void,
     creation_disposition: u32,
-    _flags: u32,
+    flags: u32,
     _template: *mut c_void,
 ) -> *mut c_void {
     let Some(env) = LinuxExecEnv::get_env() else {
@@ -5110,11 +5393,12 @@ unsafe extern "win64" fn hle_create_file_a(
         set_last_error(ERROR_INVALID_PARAMETER);
         return INVALID_HANDLE_VAL;
     };
-    create_file_common(
+    create_file_common_with_flags(
         &env,
         &path,
         desired_access,
         creation_disposition,
+        flags,
         "CreateFileA",
     )
 }
@@ -5745,30 +6029,46 @@ unsafe extern "win64" fn hle_get_queued_completion_status(
         return 0;
     }
     *lp_overlapped = ptr::null_mut();
-    let Some(env) = LinuxExecEnv::get_env() else {
-        return 0;
+    let mut exited_code = None;
+    let res = {
+        let Some(env) = LinuxExecEnv::get_env() else {
+            return 0;
+        };
+        if let Some(code) = process_exit_code_if_exited(&env) {
+            exited_code = Some(code);
+            0
+        } else {
+            let h = IoCompletionPortHandle(port as usize as u64);
+            let r = match env
+                .async_io
+                .get_queued_completion_status(h, timeout_ms, &env.recorder)
+            {
+                Ok(Some(pkt)) => {
+                    *lp_bytes = pkt.bytes_transferred;
+                    *lp_key = pkt.completion_key as usize;
+                    *lp_overlapped = pkt.overlapped_ptr as usize as *mut c_void;
+                    set_last_error(pkt.error_code);
+                    i32::from(pkt.error_code == ERROR_SUCCESS)
+                }
+                Ok(None) => {
+                    set_last_error(WAIT_TIMEOUT_ERR);
+                    0
+                }
+                Err(_) => {
+                    set_last_error(ERROR_INVALID_HANDLE);
+                    0
+                }
+            };
+            if let Some(code) = process_exit_code_if_exited(&env) {
+                exited_code = Some(code);
+            }
+            r
+        }
     };
-    let h = IoCompletionPortHandle(port as usize as u64);
-    match env
-        .async_io
-        .get_queued_completion_status(h, timeout_ms, &env.recorder)
-    {
-        Ok(Some(pkt)) => {
-            *lp_bytes = pkt.bytes_transferred;
-            *lp_key = pkt.completion_key as usize;
-            *lp_overlapped = pkt.overlapped_ptr as usize as *mut c_void;
-            set_last_error(pkt.error_code);
-            i32::from(pkt.error_code == ERROR_SUCCESS)
-        }
-        Ok(None) => {
-            set_last_error(WAIT_TIMEOUT_ERR);
-            0
-        }
-        Err(_) => {
-            set_last_error(ERROR_INVALID_HANDLE);
-            0
-        }
+    if let Some(code) = exited_code {
+        exit_current_guest_thread(code);
     }
+    res
 }
 
 unsafe extern "win64" fn hle_get_queued_completion_status_ex(
@@ -5784,38 +6084,58 @@ unsafe extern "win64" fn hle_get_queued_completion_status_ex(
         return 0;
     }
     *num_entries_removed = 0;
-    let Some(env) = LinuxExecEnv::get_env() else {
-        return 0;
-    };
-    let h = IoCompletionPortHandle(port as usize as u64);
-    match env
-        .async_io
-        .get_queued_completion_status_ex(h, count as usize, timeout_ms, &env.recorder)
-    {
-        Ok(pkts) if !pkts.is_empty() => {
-            let out_slice = std::slice::from_raw_parts_mut(entries_ptr, pkts.len() * 32);
-            out_slice.fill(0);
-            for (idx, pkt) in pkts.iter().enumerate() {
-                let off = idx * 32;
-                out_slice[off..off + 8].copy_from_slice(&pkt.completion_key.to_le_bytes());
-                out_slice[off + 8..off + 16].copy_from_slice(&pkt.overlapped_ptr.to_le_bytes());
-                out_slice[off + 16..off + 24]
-                    .copy_from_slice(&u64::from(pkt.error_code).to_le_bytes());
-                out_slice[off + 24..off + 28].copy_from_slice(&pkt.bytes_transferred.to_le_bytes());
+    let mut exited_code = None;
+    let res = {
+        let Some(env) = LinuxExecEnv::get_env() else {
+            return 0;
+        };
+        if let Some(code) = process_exit_code_if_exited(&env) {
+            exited_code = Some(code);
+            0
+        } else {
+            let h = IoCompletionPortHandle(port as usize as u64);
+            let r = match env.async_io.get_queued_completion_status_ex(
+                h,
+                count as usize,
+                timeout_ms,
+                &env.recorder,
+            ) {
+                Ok(pkts) if !pkts.is_empty() => {
+                    let out_slice = std::slice::from_raw_parts_mut(entries_ptr, pkts.len() * 32);
+                    out_slice.fill(0);
+                    for (idx, pkt) in pkts.iter().enumerate() {
+                        let off = idx * 32;
+                        out_slice[off..off + 8].copy_from_slice(&pkt.completion_key.to_le_bytes());
+                        out_slice[off + 8..off + 16]
+                            .copy_from_slice(&pkt.overlapped_ptr.to_le_bytes());
+                        out_slice[off + 16..off + 24]
+                            .copy_from_slice(&u64::from(pkt.error_code).to_le_bytes());
+                        out_slice[off + 24..off + 28]
+                            .copy_from_slice(&pkt.bytes_transferred.to_le_bytes());
+                    }
+                    *num_entries_removed = pkts.len() as u32;
+                    set_last_error(0);
+                    1
+                }
+                Ok(_) => {
+                    set_last_error(WAIT_TIMEOUT_ERR);
+                    0
+                }
+                Err(_) => {
+                    set_last_error(ERROR_INVALID_HANDLE);
+                    0
+                }
+            };
+            if let Some(code) = process_exit_code_if_exited(&env) {
+                exited_code = Some(code);
             }
-            *num_entries_removed = pkts.len() as u32;
-            set_last_error(0);
-            1
+            r
         }
-        Ok(_) => {
-            set_last_error(WAIT_TIMEOUT_ERR);
-            0
-        }
-        Err(_) => {
-            set_last_error(ERROR_INVALID_HANDLE);
-            0
-        }
+    };
+    if let Some(code) = exited_code {
+        exit_current_guest_thread(code);
     }
+    res
 }
 
 unsafe extern "win64" fn hle_get_overlapped_result(
@@ -6074,6 +6394,76 @@ unsafe extern "win64" fn hle_get_file_information_by_handle(
     1
 }
 
+fn host_file_id_u64(meta: &fs::Metadata, fallback: u64) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = fallback;
+        meta.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        fallback
+    }
+}
+
+fn query_dir_handle_entries(
+    guard: &mut LinuxOpenFile,
+    layout: al_hle::DirInfoLayout,
+    restart: bool,
+    single_entry: bool,
+    pattern: Option<&str>,
+    out_buf: &mut [u8],
+) -> Result<(usize, bool), u32> {
+    let Ok(meta) = guard.file.metadata() else {
+        return Err(ERROR_INVALID_HANDLE);
+    };
+    if !meta.is_dir() {
+        return Err(ERROR_DIRECTORY);
+    }
+
+    let need_refresh = restart
+        || guard.dir_enum.is_none()
+        || pattern.is_some_and(|p| {
+            guard
+                .dir_enum
+                .as_ref()
+                .is_some_and(|st| st.pattern.as_deref() != Some(p))
+        });
+
+    let is_initial_scan = guard.dir_enum.is_none() || restart;
+    if need_refresh {
+        let entries = al_hle::enumerate_host_dir_entries(&guard.host_path, pattern)
+            .map_err(|e| io_err_to_win32(&e))?;
+        guard.dir_enum = Some(LinuxDirEnumState {
+            entries,
+            cursor: 0,
+            pattern: pattern.map(str::to_owned),
+        });
+    }
+
+    let state = guard.dir_enum.as_mut().ok_or(ERROR_INVALID_HANDLE)?;
+    match al_hle::pack_dir_info_entries(&state.entries, state.cursor, layout, single_entry, out_buf)
+    {
+        al_hle::DirPackResult::Written {
+            bytes_written,
+            entries_consumed,
+        } => {
+            state.cursor += entries_consumed;
+            Ok((bytes_written, is_initial_scan))
+        }
+        al_hle::DirPackResult::BufferTooSmall => Err(ERROR_MORE_DATA),
+        al_hle::DirPackResult::NoMoreFiles => {
+            if is_initial_scan && pattern.is_some() && state.entries.is_empty() {
+                Err(ERROR_FILE_NOT_FOUND)
+            } else {
+                Err(ERROR_NO_MORE_FILES)
+            }
+        }
+    }
+}
+
 unsafe extern "win64" fn hle_get_file_information_by_handle_ex(
     h_file: *mut c_void,
     info_class: u32,
@@ -6098,7 +6488,7 @@ unsafe extern "win64" fn hle_get_file_information_by_handle_ex(
         set_last_error(ERROR_INVALID_HANDLE);
         return 0;
     };
-    let guard = entry
+    let mut guard = entry
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Ok(meta) = guard.file.metadata() else {
@@ -6143,8 +6533,8 @@ unsafe extern "win64" fn hle_get_file_information_by_handle_ex(
             set_last_error(0);
             1
         }
-        2 => {
-            // FileNameInfo (4 + UTF-16LE bytes)
+        2 | 24 => {
+            // FileNameInfo / FileNormalizedNameInfo (4 + UTF-16LE bytes)
             let name = guard.host_path.to_string_lossy();
             let wide: Vec<u16> = name.encode_utf16().collect();
             let byte_len = wide.len() * 2;
@@ -6168,7 +6558,59 @@ unsafe extern "win64" fn hle_get_file_information_by_handle_ex(
             }
             let buf = std::slice::from_raw_parts_mut(out_info, 8);
             buf.fill(0);
-            buf[0..4].copy_from_slice(&metadata_to_win32_attrs(&meta).to_le_bytes());
+            let sym_meta = fs::symlink_metadata(&guard.host_path).ok();
+            let is_symlink = sym_meta
+                .as_ref()
+                .is_some_and(|m| m.file_type().is_symlink());
+            let mut attrs = metadata_to_win32_attrs(&meta);
+            if is_symlink {
+                attrs |= al_hle::FILE_ATTRIBUTE_REPARSE_POINT;
+                buf[4..8].copy_from_slice(&al_hle::IO_REPARSE_TAG_SYMLINK.to_le_bytes());
+            }
+            buf[0..4].copy_from_slice(&attrs.to_le_bytes());
+            set_last_error(0);
+            1
+        }
+        10 | 11 | 14 | 15 | 19 | 20 => {
+            // FileIdBothDirectoryInfo (10) / FileIdBothDirectoryRestartInfo (11)
+            // FileFullDirectoryInfo (14) / FileFullDirectoryRestartInfo (15)
+            // FileIdExtdDirectoryInfo (19) / FileIdExtdDirectoryRestartInfo (20)
+            let (layout, restart) = match info_class {
+                10 => (al_hle::DirInfoLayout::IdBothDirectory, false),
+                11 => (al_hle::DirInfoLayout::IdBothDirectory, true),
+                14 => (al_hle::DirInfoLayout::FullDirectory, false),
+                15 => (al_hle::DirInfoLayout::FullDirectory, true),
+                19 => (al_hle::DirInfoLayout::IdExtdDirectory, false),
+                20 => (al_hle::DirInfoLayout::IdExtdDirectory, true),
+                _ => unreachable!(),
+            };
+            let out_slice = std::slice::from_raw_parts_mut(out_info, buf_size as usize);
+            match query_dir_handle_entries(&mut guard, layout, restart, false, None, out_slice) {
+                Ok(_) => {
+                    set_last_error(0);
+                    1
+                }
+                Err(err) => {
+                    set_last_error(if err == ERROR_DIRECTORY {
+                        ERROR_INVALID_PARAMETER
+                    } else {
+                        err
+                    });
+                    0
+                }
+            }
+        }
+        18 => {
+            // FileIdInfo (24 bytes: VolumeSerialNumber u64 + FileId [u8; 16])
+            if (buf_size as usize) < 24 {
+                set_last_error(ERROR_INSUFFICIENT_BUFFER);
+                return 0;
+            }
+            let buf = std::slice::from_raw_parts_mut(out_info, 24);
+            buf.fill(0);
+            buf[0..8].copy_from_slice(&0x414C_4653u64.to_le_bytes());
+            let fid = host_file_id_u64(&meta, h);
+            buf[8..16].copy_from_slice(&fid.to_le_bytes());
             set_last_error(0);
             1
         }
@@ -6451,8 +6893,22 @@ fn enumerate_pattern_entries(
         None => (".".to_owned(), norm.as_str()),
     };
     let host_dir = resolve_linux_path(env, &dir_owned);
-    let rd = fs::read_dir(&host_dir).map_err(|e| io_err_to_win32(&e))?;
     let mut matches = Vec::new();
+    if file_pat == "." {
+        if let Ok(meta) = fs::metadata(&host_dir) {
+            if meta.is_dir() {
+                matches.push(al_hle::VfsFindData {
+                    file_name: ".".to_owned(),
+                    file_size: 0,
+                    file_attributes: metadata_to_win32_attrs(&meta),
+                    creation_time_100ns: system_time_to_filetime_100ns(meta.created().ok()),
+                    last_write_time_100ns: system_time_to_filetime_100ns(meta.modified().ok()),
+                });
+                return Ok(matches);
+            }
+        }
+    }
+    let rd = fs::read_dir(&host_dir).map_err(|e| io_err_to_win32(&e))?;
     for entry in rd.flatten() {
         let file_name = entry.file_name().to_string_lossy().into_owned();
         if !wildcard_match(file_pat, &file_name) {
@@ -6559,11 +7015,49 @@ unsafe extern "win64" fn hle_find_first_file_ex_w(
     pattern_w: *const u16,
     _info_level: u32,
     find_data_w: *mut u8,
-    _search_op: u32,
+    search_op: u32,
     _filter: *mut c_void,
     _flags: u32,
 ) -> *mut c_void {
-    hle_find_first_file_w(pattern_w, find_data_w)
+    if find_data_w.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return INVALID_HANDLE_VAL;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return INVALID_HANDLE_VAL;
+    };
+    let Some(pat) = read_wstr(pattern_w) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return INVALID_HANDLE_VAL;
+    };
+    env.recorder.record_hle_call(
+        "KERNEL32.dll",
+        "FindFirstFileExW",
+        HleCallDisposition::Handled,
+    );
+    let mut entries = match enumerate_pattern_entries(&env, &pat) {
+        Ok(list) => list,
+        Err(err) => {
+            set_last_error(err);
+            return INVALID_HANDLE_VAL;
+        }
+    };
+    if search_op == 1 {
+        // FindExSearchLimitToDirectories
+        entries.retain(|e| (e.file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0);
+    }
+    let Some(first) = entries.first() else {
+        set_last_error(ERROR_FILE_NOT_FOUND);
+        return INVALID_HANDLE_VAL;
+    };
+    write_find_data_w(find_data_w, first);
+    let h = env.next_handle.fetch_add(1, Ordering::Relaxed);
+    env.find_handles
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(h, LinuxFindState { entries, cursor: 1 });
+    set_last_error(0);
+    h as usize as *mut c_void
 }
 
 unsafe extern "win64" fn hle_find_next_file_w(h_find: *mut c_void, find_data_w: *mut u8) -> i32 {
@@ -7157,10 +7651,25 @@ unsafe extern "win64" fn hle_get_tick_count() -> u32 {
 }
 
 unsafe extern "win64" fn hle_sleep(ms: u32) {
-    if ms == 0 {
-        std::thread::yield_now();
-    } else {
-        std::thread::sleep(Duration::from_millis(u64::from(ms)));
+    let exited_code = {
+        if let Some(env) = LinuxExecEnv::get_env() {
+            if let Some(code) = process_exit_code_if_exited(&env) {
+                Some(code)
+            } else {
+                env.threading.sleep_interruptible(ms);
+                process_exit_code_if_exited(&env)
+            }
+        } else {
+            if ms == 0 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(Duration::from_millis(u64::from(ms)));
+            }
+            None
+        }
+    };
+    if let Some(code) = exited_code {
+        exit_current_guest_thread(code);
     }
 }
 
@@ -7170,10 +7679,21 @@ unsafe extern "win64" fn hle_sleep_ex(ms: u32, _alertable: i32) -> u32 {
 }
 
 unsafe extern "win64" fn hle_switch_to_thread() -> i32 {
-    if let Some(env) = LinuxExecEnv::get_env() {
-        let _ = env.threading.switch_to_thread(&env.recorder);
-    } else {
-        std::thread::yield_now();
+    let exited_code = {
+        if let Some(env) = LinuxExecEnv::get_env() {
+            if let Some(code) = process_exit_code_if_exited(&env) {
+                Some(code)
+            } else {
+                let _ = env.threading.switch_to_thread(&env.recorder);
+                process_exit_code_if_exited(&env)
+            }
+        } else {
+            std::thread::yield_now();
+            None
+        }
+    };
+    if let Some(code) = exited_code {
+        exit_current_guest_thread(code);
     }
     1
 }
@@ -7740,16 +8260,170 @@ unsafe extern "win64" fn hle_nt_write_file(
     STATUS_SUCCESS
 }
 
+fn read_unicode_string_opt(unicode_str: *const u8) -> Option<String> {
+    if unicode_str.is_null() {
+        return None;
+    }
+    // SAFETY: Caller supplies a Win32 UNICODE_STRING { Length: u16, MaximumLength: u16, Buffer: *const u16 }.
+    unsafe {
+        let len_bytes = ptr::read_unaligned(unicode_str.cast::<u16>()) as usize;
+        let buf_ptr = ptr::read_unaligned(unicode_str.add(8).cast::<usize>()) as *const u16;
+        if len_bytes == 0 || buf_ptr.is_null() {
+            return None;
+        }
+        let units = std::slice::from_raw_parts(buf_ptr, len_bytes / 2);
+        Some(String::from_utf16_lossy(units))
+    }
+}
+
+fn nt_dir_layout_from_class(file_info_class: u32) -> Option<al_hle::DirInfoLayout> {
+    match file_info_class {
+        1 => Some(al_hle::DirInfoLayout::Directory),
+        2 => Some(al_hle::DirInfoLayout::FullDirectory),
+        3 => Some(al_hle::DirInfoLayout::BothDirectory),
+        12 => Some(al_hle::DirInfoLayout::Names),
+        37 => Some(al_hle::DirInfoLayout::IdBothDirectory),
+        38 => Some(al_hle::DirInfoLayout::IdFullDirectory),
+        60 => Some(al_hle::DirInfoLayout::IdExtdDirectory),
+        _ => None,
+    }
+}
+
+unsafe extern "win64" fn hle_nt_query_directory_file(
+    h_file: *mut c_void,
+    event: *mut c_void,
+    _apc_routine: *mut c_void,
+    _apc_context: *mut c_void,
+    io_status_block: *mut [u64; 2],
+    file_information: *mut u8,
+    length: u32,
+    file_info_class: u32,
+    return_single_entry: u8,
+    file_name: *const u8,
+    restart_scan: u8,
+) -> i32 {
+    if io_status_block.is_null() || file_information.is_null() || length == 0 {
+        return STATUS_INVALID_PARAMETER_NT;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        *io_status_block = [STATUS_UNSUCCESSFUL_NT as i64 as u64, 0];
+        return STATUS_UNSUCCESSFUL_NT;
+    };
+    env.recorder.record_hle_call(
+        "ntdll.dll",
+        "NtQueryDirectoryFile",
+        HleCallDisposition::Handled,
+    );
+    let Some(layout) = nt_dir_layout_from_class(file_info_class) else {
+        *io_status_block = [STATUS_NOT_SUPPORTED_NT as i64 as u64, 0];
+        return STATUS_NOT_SUPPORTED_NT;
+    };
+    let h = h_file as usize as u64;
+    let entry = env
+        .files
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&h)
+        .cloned();
+    let Some(entry) = entry else {
+        *io_status_block = [STATUS_INVALID_HANDLE_NT as i64 as u64, 0];
+        return STATUS_INVALID_HANDLE_NT;
+    };
+    let pattern = read_unicode_string_opt(file_name);
+    let mut guard = entry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let out_slice = std::slice::from_raw_parts_mut(file_information, length as usize);
+    let status = match query_dir_handle_entries(
+        &mut guard,
+        layout,
+        restart_scan != 0,
+        return_single_entry != 0,
+        pattern.as_deref(),
+        out_slice,
+    ) {
+        Ok((bytes_written, _)) => {
+            *io_status_block = [0, bytes_written as u64];
+            STATUS_SUCCESS
+        }
+        Err(ERROR_NO_MORE_FILES) => {
+            *io_status_block = [STATUS_NO_MORE_FILES_NT as i64 as u64, 0];
+            STATUS_NO_MORE_FILES_NT
+        }
+        Err(ERROR_FILE_NOT_FOUND) => {
+            *io_status_block = [STATUS_NO_SUCH_FILE_NT as i64 as u64, 0];
+            STATUS_NO_SUCH_FILE_NT
+        }
+        Err(ERROR_MORE_DATA) => {
+            *io_status_block = [STATUS_BUFFER_OVERFLOW_NT as i64 as u64, 0];
+            STATUS_BUFFER_OVERFLOW_NT
+        }
+        Err(ERROR_DIRECTORY) => {
+            *io_status_block = [STATUS_NOT_A_DIRECTORY_NT as i64 as u64, 0];
+            STATUS_NOT_A_DIRECTORY_NT
+        }
+        Err(ERROR_INVALID_HANDLE) => {
+            *io_status_block = [STATUS_INVALID_HANDLE_NT as i64 as u64, 0];
+            STATUS_INVALID_HANDLE_NT
+        }
+        Err(_) => {
+            *io_status_block = [STATUS_UNSUCCESSFUL_NT as i64 as u64, 0];
+            STATUS_UNSUCCESSFUL_NT
+        }
+    };
+    if !event.is_null() {
+        let _ = env
+            .threading
+            .set_event(event as usize as u64, &env.recorder);
+    }
+    status
+}
+
+unsafe extern "win64" fn hle_nt_query_directory_file_ex(
+    h_file: *mut c_void,
+    event: *mut c_void,
+    apc_routine: *mut c_void,
+    apc_context: *mut c_void,
+    io_status_block: *mut [u64; 2],
+    file_information: *mut u8,
+    length: u32,
+    file_info_class: u32,
+    query_flags: u32,
+    file_name: *const u8,
+) -> i32 {
+    // SL_RESTART_SCAN = 0x01, SL_RETURN_SINGLE_ENTRY = 0x02
+    let restart_scan = u8::from((query_flags & 0x01) != 0);
+    let return_single_entry = u8::from((query_flags & 0x02) != 0);
+    hle_nt_query_directory_file(
+        h_file,
+        event,
+        apc_routine,
+        apc_context,
+        io_status_block,
+        file_information,
+        length,
+        file_info_class,
+        return_single_entry,
+        file_name,
+        restart_scan,
+    )
+}
+
 unsafe extern "win64" fn hle_rtl_nt_status_to_dos_error(status: i32) -> u32 {
     match status as u32 {
         0 => 0,
         0x0000_0103 => ERROR_IO_PENDING_ERR, // STATUS_PENDING
+        0x8000_0005 => ERROR_MORE_DATA,      // STATUS_BUFFER_OVERFLOW
+        0x8000_0006 => ERROR_NO_MORE_FILES,  // STATUS_NO_MORE_FILES
+        0xC000_0004 => ERROR_INSUFFICIENT_BUFFER,
         0xC000_0005 | 0xC000_0022 => ERROR_ACCESS_DENIED,
         0xC000_0008 => ERROR_INVALID_HANDLE,
         0xC000_000D => ERROR_INVALID_PARAMETER,
         0xC000_000F | 0xC000_0034 => ERROR_FILE_NOT_FOUND,
         0xC000_0011 => ERROR_HANDLE_EOF,
         0xC000_0035 => ERROR_ALREADY_EXISTS,
+        0xC000_00BB => ERROR_NOT_SUPPORTED,
+        0xC000_0103 => ERROR_DIRECTORY,
         other => other & 0xFFFF,
     }
 }
@@ -11546,6 +12220,7 @@ fn open_crt_fd_by_path(env: &LinuxExecEnv, raw_path: &str, mode_str: &str) -> Re
         cursor: init_cursor,
         host_path,
         delete_on_close: false,
+        dir_enum: None,
     }));
     env.files
         .lock()
@@ -14046,6 +14721,10 @@ fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) -> Option<u64
         }
         ("ntdll.dll", "NtReadFile") => hle_nt_read_file as *const () as usize,
         ("ntdll.dll", "NtWriteFile") => hle_nt_write_file as *const () as usize,
+        ("ntdll.dll", "NtQueryDirectoryFile") => hle_nt_query_directory_file as *const () as usize,
+        ("ntdll.dll", "NtQueryDirectoryFileEx") => {
+            hle_nt_query_directory_file_ex as *const () as usize
+        }
         ("ntdll.dll", "RtlNtStatusToDosError") => {
             hle_rtl_nt_status_to_dos_error as *const () as usize
         }
@@ -15890,6 +16569,9 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("kernel32.dll", "Process32Next"),
     ("ws2_32.dll", "WSAEnumProtocolsW"),
     ("ws2_32.dll", "WSAEnumProtocolsA"),
+    // Entry #145: Go Windows directory listing & NT directory query
+    ("ntdll.dll", "NtQueryDirectoryFile"),
+    ("ntdll.dll", "NtQueryDirectoryFileEx"),
 ];
 
 fn count_linux_wx_violations(mapped: &MappedPe64Image, arena: &ExecutableThunkArena) -> u64 {
@@ -16802,6 +17484,7 @@ fn gfinal_hook_open_fd_flags(raw_path: &str, oflag: i32, _pmode: i32) -> Result<
         cursor: init_cursor,
         host_path,
         delete_on_close,
+        dir_enum: None,
     }));
     env.files
         .lock()
@@ -17373,6 +18056,7 @@ fn uv_hook_open_afd_handle() -> Result<usize, u32> {
                 cursor: 0,
                 host_path,
                 delete_on_close: false,
+                dir_enum: None,
             })),
         );
     Ok(h as usize)
@@ -18277,26 +18961,9 @@ pub(super) fn run_native_linux64(
     // Also covers spawn failure, failed TEB setup and a panicking main thread.
     env.input_runtime.shutdown_output();
     env.guest_exited.store(true, Ordering::Release);
+    env.wake_all_for_process_exit();
     {
-        let gates: Vec<_> = std::mem::take(
-            &mut *env
-                .suspended_threads
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
-        .into_values()
-        .collect();
-        for gate in gates {
-            let mut paused = gate
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *paused = false;
-            gate.1.notify_all();
-        }
-    }
-    {
-        let deadline = Instant::now() + Duration::from_millis(250);
+        let deadline = Instant::now() + Duration::from_millis(2000);
         let mut count = env
             .active_workers
             .0
@@ -18918,6 +19585,9 @@ mod tests {
 
     #[test]
     fn vcruntime_cxx_throw_exception_sets_tls_pointer_and_exits_via_guest_guard() {
+        let _serial = EXEC_SERIAL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _lock = crate::linux_abi::LINUX_SIGNAL_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -24736,5 +25406,485 @@ mod tests {
             );
         }
         arena.finalize_rx().expect("finalize RX");
+    }
+
+    #[test]
+    fn entry145_directory_handle_info_nt_query_and_worker_exit_unwind() {
+        let _serial = EXEC_SERIAL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _sig_lock = crate::linux_abi::LINUX_SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _teb = GuestTeb::install().expect("install GuestTeb");
+        struct ActiveEnvGuard;
+        impl Drop for ActiveEnvGuard {
+            fn drop(&mut self) {
+                al_hle::win64_os_ext::default_os_ext().detach_runtime_hooks();
+                *ACTIVE_ENV
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("al_entry145_dir_unit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("in.ts"), b"console.log(42);\n").unwrap();
+        fs::write(dir.join("math.ts"), b"export const x = 1;\n").unwrap();
+
+        let (synthetic_hmods, hmod_to_canonical) = build_default_synthetic_hmods();
+        let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+            "entry145-linux64-dir-and-exit-unit",
+            "AnotherLayer",
+            build_info().crate_version,
+            detect_host_cpu_features(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+        let next_handle = Arc::new(AtomicU64::new(0x5000_0000));
+        let threading = Arc::new(ThreadingRuntime::new(Arc::clone(&next_handle)));
+        let async_io = Arc::new(AsyncIoManager::new(
+            Arc::clone(&next_handle),
+            Arc::clone(&threading),
+        ));
+        let vfs = Arc::new(VfsRouter::new(Arc::new(AtomicU64::new(0x6000_0000))));
+        vfs.mount_root("T:\\", &dir).expect("mount T:");
+        let sim = SimulatedRhiDevice::vulkan_baseline("Sim", 1024 * 1024 * 1024);
+        let caps = sim.capabilities().clone();
+        let budget = sim.query_memory_budget().expect("budget");
+        let d3d12_com = D3D12ComBridge::new(
+            caps,
+            budget,
+            None,
+            Some(Arc::clone(&threading)),
+            recorder.clone(),
+        )
+        .expect("d3d12 bridge");
+        let dstorage_com = DStorageComBridge::new(
+            Arc::clone(&vfs),
+            Some(Arc::clone(&threading)),
+            Some(Arc::clone(&d3d12_com)),
+            recorder.clone(),
+        );
+        let input_runtime = Arc::new(InputRuntime::new());
+        let audio_input_com = AudioInputComBridge::with_hardware_polling(
+            recorder.clone(),
+            Arc::clone(&input_runtime),
+            false,
+        );
+        let peb = GuestPeb::new(
+            0x1_4000_0000,
+            r"T:\entry145_probe.exe",
+            "entry145_probe.exe",
+            PROCESS_HEAP_HANDLE,
+        );
+        let cmdline_a = Pin::new(b"entry145_probe.exe\0".to_vec().into_boxed_slice());
+        let cmdline_w = Pin::new(to_wide_z("entry145_probe.exe").into_boxed_slice());
+        let exe_c = Pin::new(b"entry145_probe.exe\0".to_vec().into_boxed_slice());
+        let exe_w = Pin::new(to_wide_z("entry145_probe.exe").into_boxed_slice());
+        let argv_ptrs = Pin::new(vec![exe_c.as_ptr() as usize, 0].into_boxed_slice());
+        let argv_w_ptrs = Pin::new(vec![exe_w.as_ptr() as usize, 0].into_boxed_slice());
+        let env_ptrs_a = Pin::new(vec![0usize].into_boxed_slice());
+        let env_ptrs_w = Pin::new(vec![0usize].into_boxed_slice());
+        let crt_data = build_crt_data(&CrtDataInit {
+            cmdline_a: &cmdline_a,
+            cmdline_w: &cmdline_w,
+            exe_cstr: &exe_c,
+            exe_wstr: &exe_w,
+            argc: 1,
+            argv_ptrs: &argv_ptrs,
+            argv_w_ptrs: &argv_w_ptrs,
+            env_ptrs_a: &env_ptrs_a,
+            env_ptrs_w: &env_ptrs_w,
+        });
+
+        let env = Arc::new(LinuxExecEnv {
+            recorder,
+            live_gpu: false,
+            guest_base: 0x1_4000_0000,
+            guest_size: 0x4000,
+            guest_entry_va: 0x1_4000_1000,
+            guest_sections: Vec::new(),
+            guest_exe_path: r"T:\entry145_probe.exe".to_owned(),
+            peb,
+            tls_template: None,
+            tls_callback_vas: Vec::new(),
+            cmdline_a,
+            cmdline_w,
+            _exe_w: exe_w,
+            argv_cstrs: vec![exe_c],
+            _argv_wstrs: Vec::new(),
+            argv_ptrs: Mutex::new(argv_ptrs),
+            argv_w_ptrs: Mutex::new(argv_w_ptrs),
+            _env_cstrs: Vec::new(),
+            _env_wstrs: Vec::new(),
+            _env_ptrs_a: env_ptrs_a,
+            _env_ptrs_w: env_ptrs_w,
+            env_block_a: Pin::new(vec![0u8].into_boxed_slice()),
+            env_block_w: Pin::new(vec![0u16].into_boxed_slice()),
+            crt_data,
+            next_handle,
+            sys_services: Arc::new(SysServicesRuntime::new(
+                Arc::new(AtomicU64::new(0x8000_0000)),
+                Arc::clone(&threading),
+            )),
+            threading: Arc::clone(&threading),
+            async_io,
+            vfs,
+            sandbox_c_root: None,
+            guest_cwd: Mutex::new("T:\\".to_owned()),
+            windows: Arc::new(WindowRuntime::new()),
+            winsock: Arc::new(WinsockSandbox::new()),
+            d3d12_com,
+            dstorage_com,
+            audio_input_com,
+            input_runtime,
+            vmem_regions: Mutex::new(BTreeMap::new()),
+            file_mappings: Mutex::new(BTreeMap::new()),
+            mapped_views: Mutex::new(BTreeMap::new()),
+            crt_fds: Mutex::new(BTreeMap::new()),
+            crt_streams: Mutex::new(BTreeMap::new()),
+            next_crt_fd: AtomicI32::new(3),
+            next_luid_seq: AtomicU64::new(1),
+            heap_allocs: (0..HEAP_ALLOC_SHARDS)
+                .map(|_| Mutex::new(BTreeMap::new()))
+                .collect(),
+            custom_heaps: Mutex::new(BTreeSet::new()),
+            files: Mutex::new(BTreeMap::new()),
+            named_pipes: Mutex::new(BTreeMap::new()),
+            named_pipe_names: Mutex::new(BTreeMap::new()),
+            iocp_file_keys: Mutex::new(BTreeMap::new()),
+            toolhelp_snapshots: Mutex::new(BTreeMap::new()),
+            stack_guarantee: AtomicU32::new(0x2000),
+            find_handles: Mutex::new(BTreeMap::new()),
+            crit_secs: Mutex::new(BTreeMap::new()),
+            window_classes: Mutex::new(BTreeMap::new()),
+            atom_to_wndproc: Mutex::new(BTreeMap::new()),
+            hwnd_procs: Mutex::new(BTreeMap::new()),
+            window_long_ptrs: Mutex::new(BTreeMap::new()),
+            dirty_paint_hwnds: Mutex::new(BTreeSet::new()),
+            getenv_cache: Mutex::new(BTreeMap::new()),
+            tracked_hwnds: Mutex::new(Vec::new()),
+            next_class_atom: AtomicU32::new(0xC001),
+            suspended_threads: Mutex::new(BTreeMap::new()),
+            thread_os_tids: Mutex::new(BTreeMap::new()),
+            terminated_thread_exit_codes: Mutex::new(BTreeMap::new()),
+            active_workers: (Mutex::new(0), Condvar::new()),
+            seh_dispatch: Arc::new(SehDispatcher::new()),
+            hle_thunks: Mutex::new(BTreeMap::new()),
+            synthetic_hmods: Mutex::new(synthetic_hmods),
+            hmod_to_canonical: Mutex::new(hmod_to_canonical),
+            loaded_guest_modules: Mutex::new(BTreeMap::new()),
+            loading_guest_dlls: Mutex::new(BTreeSet::new()),
+            guest_veh_handles: Mutex::new(Vec::new()),
+            guest_onexit_callbacks: Mutex::new(Vec::new()),
+            thread_local_atexit_cb: Mutex::new(0),
+            guest_signal_handlers: Mutex::new(BTreeMap::new()),
+            counters: Mutex::new(Vec::new()),
+            rand_seed: AtomicU32::new(1),
+            dynamic_load_library_calls: AtomicU64::new(0),
+            dynamic_get_proc_address_calls: AtomicU64::new(0),
+            guest_exited: AtomicBool::new(false),
+            guest_exit_code: AtomicU32::new(0),
+            exit_via: Mutex::new("EntryReturn".to_owned()),
+        });
+        *ACTIVE_ENV
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&env));
+        let _active_guard = ActiveEnvGuard;
+
+        // 1. Open directory handle with FILE_FLAG_BACKUP_SEMANTICS + FILE_LIST_DIRECTORY and FILE_READ_ATTRIBUTES.
+        let dot_w: Vec<u16> = ".\0".encode_utf16().collect();
+        let h_dir = unsafe {
+            hle_create_file_w(
+                dot_w.as_ptr(),
+                0x0001, // FILE_LIST_DIRECTORY
+                7,
+                ptr::null_mut(),
+                3, // OPEN_EXISTING
+                FILE_FLAG_BACKUP_SEMANTICS,
+                ptr::null_mut(),
+            )
+        };
+        assert_ne!(h_dir, INVALID_HANDLE_VAL);
+
+        let h_attr_dir = unsafe {
+            hle_create_file_w(
+                dot_w.as_ptr(),
+                0x0080, // FILE_READ_ATTRIBUTES
+                7,
+                ptr::null_mut(),
+                3,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                ptr::null_mut(),
+            )
+        };
+        assert_ne!(h_attr_dir, INVALID_HANDLE_VAL);
+
+        let mut file_id_info = [0u8; 24];
+        assert_eq!(
+            unsafe {
+                hle_get_file_information_by_handle_ex(
+                    h_attr_dir,
+                    18, // FileIdInfo
+                    file_id_info.as_mut_ptr(),
+                    file_id_info.len() as u32,
+                )
+            },
+            1
+        );
+
+        // 2. Small buffer returns ERROR_MORE_DATA (234) without advancing cursor.
+        let mut tiny = [0u8; 32];
+        assert_eq!(
+            unsafe {
+                hle_get_file_information_by_handle_ex(
+                    h_dir,
+                    10, // FileIdBothDirectoryInfo
+                    tiny.as_mut_ptr(),
+                    tiny.len() as u32,
+                )
+            },
+            0
+        );
+        assert_eq!(get_last_error(), ERROR_MORE_DATA);
+
+        // 3. Read all FileIdBothDirectoryInfo entries then expect ERROR_NO_MORE_FILES (18).
+        let mut buf = vec![0u8; 4096];
+        assert_eq!(
+            unsafe {
+                hle_get_file_information_by_handle_ex(h_dir, 10, buf.as_mut_ptr(), buf.len() as u32)
+            },
+            1
+        );
+        let mut names = Vec::new();
+        let mut off = 0usize;
+        loop {
+            let next_off = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+            let name_len = u32::from_le_bytes(buf[off + 60..off + 64].try_into().unwrap()) as usize;
+            let units: Vec<u16> = buf[off + 104..off + 104 + name_len]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            names.push(String::from_utf16(&units).unwrap());
+            if next_off == 0 {
+                break;
+            }
+            off += next_off;
+        }
+        assert_eq!(names, vec![".", "..", "in.ts", "math.ts", "sub"]);
+        assert_eq!(
+            unsafe {
+                hle_get_file_information_by_handle_ex(h_dir, 10, buf.as_mut_ptr(), buf.len() as u32)
+            },
+            0
+        );
+        assert_eq!(get_last_error(), ERROR_NO_MORE_FILES);
+
+        // 4. Restart via FileFullDirectoryRestartInfo (15) and verify FileNormalizedNameInfo (24).
+        assert_eq!(
+            unsafe {
+                hle_get_file_information_by_handle_ex(
+                    h_dir,
+                    15, // FileFullDirectoryRestartInfo
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                )
+            },
+            1
+        );
+        let first_full_name_len = u32::from_le_bytes(buf[60..64].try_into().unwrap()) as usize;
+        assert_eq!(first_full_name_len, 2); // "."
+        assert_eq!(
+            unsafe {
+                hle_get_file_information_by_handle_ex(
+                    h_dir,
+                    24, // FileNormalizedNameInfo
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                )
+            },
+            1
+        );
+
+        // 5. NtQueryDirectoryFile with FileIdBothDirectoryInformation (37) + wildcard filter.
+        let pat_w: Vec<u16> = "*.ts".encode_utf16().collect();
+        #[repr(C)]
+        struct UnicodeStr {
+            len: u16,
+            max_len: u16,
+            _pad: u32,
+            buf: *const u16,
+        }
+        let ustr = UnicodeStr {
+            len: (pat_w.len() * 2) as u16,
+            max_len: (pat_w.len() * 2) as u16,
+            _pad: 0,
+            buf: pat_w.as_ptr(),
+        };
+        let mut iosb = [0u64; 2];
+        let st = unsafe {
+            hle_nt_query_directory_file(
+                h_dir,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &raw mut iosb,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                37, // FileIdBothDirectoryInformation
+                1,  // ReturnSingleEntry
+                (&raw const ustr).cast(),
+                1, // RestartScan
+            )
+        };
+        assert_eq!(st, STATUS_SUCCESS);
+        assert!(iosb[1] > 104);
+        let st2 = unsafe {
+            hle_nt_query_directory_file(
+                h_dir,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &raw mut iosb,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                37,
+                1,
+                (&raw const ustr).cast(),
+                0,
+            )
+        };
+        assert_eq!(st2, STATUS_SUCCESS);
+        let st3 = unsafe {
+            hle_nt_query_directory_file(
+                h_dir,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &raw mut iosb,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                37,
+                1,
+                (&raw const ustr).cast(),
+                0,
+            )
+        };
+        assert_eq!(st3, STATUS_NO_MORE_FILES_NT);
+
+        // 6. FindFirstFileExW on "." and FindExSearchLimitToDirectories.
+        let mut find_data = [0u8; 592];
+        let hf_dot = unsafe {
+            hle_find_first_file_ex_w(
+                dot_w.as_ptr(),
+                1,
+                find_data.as_mut_ptr(),
+                0,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        assert_ne!(hf_dot, INVALID_HANDLE_VAL);
+        assert_eq!(unsafe { hle_find_close(hf_dot) }, 1);
+
+        let star_w: Vec<u16> = "*\0".encode_utf16().collect();
+        let hf_dirs = unsafe {
+            hle_find_first_file_ex_w(
+                star_w.as_ptr(),
+                1,
+                find_data.as_mut_ptr(),
+                1,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        assert_ne!(hf_dirs, INVALID_HANDLE_VAL);
+        assert_eq!(unsafe { hle_find_close(hf_dirs) }, 1);
+
+        // 7. Non-directory file handle returns error on directory info query.
+        let file_w: Vec<u16> = "in.ts\0".encode_utf16().collect();
+        let h_file = unsafe {
+            hle_create_file_w(
+                file_w.as_ptr(),
+                0x8000_0000,
+                7,
+                ptr::null_mut(),
+                3,
+                0,
+                ptr::null_mut(),
+            )
+        };
+        assert_ne!(h_file, INVALID_HANDLE_VAL);
+        assert_eq!(
+            unsafe {
+                hle_get_file_information_by_handle_ex(
+                    h_file,
+                    10,
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                )
+            },
+            0
+        );
+        assert_eq!(get_last_error(), ERROR_INVALID_PARAMETER);
+
+        assert_eq!(unsafe { hle_close_handle(h_file) }, 1);
+        assert_eq!(unsafe { hle_close_handle(h_dir) }, 1);
+        assert_eq!(unsafe { hle_close_handle(h_attr_dir) }, 1);
+
+        // 8. Worker thread calling ExitProcess wakes main thread blocked in WaitForSingleObject(..., INFINITE).
+        let ev_park = threading.create_event(true, false, &env.recorder);
+        let worker_env = Arc::clone(&env);
+        let worker_jh = std::thread::spawn(move || {
+            let _guest_thread = GuestThreadGuard::enter(&worker_env.input_runtime, false);
+            std::thread::sleep(Duration::from_millis(25));
+            LinuxExecEnv::record_exit_and_clean_env(worker_env, 7, "WorkerExitProcess");
+        });
+        unsafe extern "win64" fn parked_wait_entry(ev_raw: u64) -> u32 {
+            unsafe { hle_wait_for_single_object(ev_raw as usize as *mut c_void, al_hle::INFINITE) }
+        }
+        let outcome = unsafe {
+            call_win64_with_exit_guard(parked_wait_entry as *const () as usize as u64, ev_park)
+        };
+        worker_jh.join().unwrap();
+        assert_eq!(outcome, GuestCallOutcome::ExitedViaJump(7));
+        assert!(env.guest_exited.load(Ordering::Acquire));
+        assert_eq!(env.guest_exit_code.load(Ordering::Acquire), 7);
+
+        // 9. VirtualAlloc(MEM_COMMIT) spanning two contiguous MEM_RESERVE regions commits all pages.
+        let r1 =
+            unsafe { hle_virtual_alloc(ptr::null_mut(), 0x1_0000, MEM_RESERVE, PAGE_READWRITE) };
+        assert!(!r1.is_null());
+        let r2_addr = (r1 as usize + 0x1_0000) as *mut c_void;
+        let r2 = unsafe { hle_virtual_alloc(r2_addr, 0x1_0000, MEM_RESERVE, PAGE_READWRITE) };
+        if r2 == r2_addr {
+            let cross_addr = (r1 as usize + 0xE000) as *mut c_void;
+            let committed =
+                unsafe { hle_virtual_alloc(cross_addr, 0x4000, MEM_COMMIT, PAGE_READWRITE) };
+            assert_eq!(committed, cross_addr);
+            unsafe {
+                ptr::write_volatile(committed.cast::<u64>(), 0xDEAD_BEEF_CAFE_BABEu64);
+                ptr::write_volatile(
+                    committed.cast::<u8>().add(0x3000).cast::<u64>(),
+                    0x1234_5678u64,
+                );
+                assert_eq!(
+                    ptr::read_volatile(committed.cast::<u8>().add(0x3000).cast::<u64>()),
+                    0x1234_5678u64
+                );
+            }
+            assert_eq!(
+                unsafe { hle_virtual_free(cross_addr, 0x4000, MEM_DECOMMIT) },
+                1
+            );
+            assert_eq!(unsafe { hle_virtual_free(r2, 0, MEM_RELEASE) }, 1);
+        } else if !r2.is_null() {
+            assert_eq!(unsafe { hle_virtual_free(r2, 0, MEM_RELEASE) }, 1);
+        }
+        assert_eq!(unsafe { hle_virtual_free(r1, 0, MEM_RELEASE) }, 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

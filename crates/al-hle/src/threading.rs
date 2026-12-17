@@ -16,7 +16,7 @@ use al_core::{
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -597,6 +597,8 @@ pub struct ThreadingRuntime {
     named_mutexes: Mutex<BTreeMap<String, Weak<WinMutexState>>>,
     any_signal: Arc<(Mutex<u64>, Condvar)>,
     timer_scheduler: TimerScheduler,
+    exiting: AtomicBool,
+    exit_cv: (Mutex<bool>, Condvar),
 }
 
 impl Default for ThreadingRuntime {
@@ -639,6 +641,155 @@ impl ThreadingRuntime {
             named_mutexes: Mutex::new(BTreeMap::new()),
             any_signal: Arc::new((Mutex::new(0), Condvar::new())),
             timer_scheduler: TimerScheduler::new(),
+            exiting: AtomicBool::new(false),
+            exit_cv: (Mutex::new(false), Condvar::new()),
+        }
+    }
+
+    /// Signals process-wide exit so any guest thread parked in waits, sleeps,
+    /// condition variables, SRW locks, or `WaitOnAddress` wakes immediately.
+    pub fn signal_process_exit(&self) {
+        self.exiting.store(true, Ordering::Release);
+        {
+            let mut flag = self
+                .exit_cv
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *flag = true;
+            self.exit_cv.1.notify_all();
+        }
+        let objs: Vec<SyncObject> = self
+            .sync_objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        for obj in objs {
+            match obj {
+                SyncObject::Event(ev) => {
+                    let _g = ev
+                        .inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    ev.cv.notify_all();
+                }
+                SyncObject::Semaphore(sem) => {
+                    let _g = sem
+                        .inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    sem.cv.notify_all();
+                }
+                SyncObject::Mutex(mtx) => {
+                    let _g = mtx
+                        .inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    mtx.cv.notify_all();
+                }
+                SyncObject::Thread(th) => {
+                    let _g = th
+                        .inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    th.cv.notify_all();
+                }
+                SyncObject::Timer(tm) => {
+                    let _g = tm
+                        .inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    tm.cv.notify_all();
+                }
+            }
+        }
+        self.notify_any_signal();
+        let cvs: Vec<Arc<ConditionVariableState>> = self
+            .cond_vars
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        for cv in cvs {
+            let q = cv
+                .waiters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for w in q.iter() {
+                let _g = w
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                w.cv.notify_all();
+            }
+        }
+        for shard in &self.addr_wait_shards {
+            let map = shard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for q in map.values() {
+                for w in q.iter() {
+                    let _g = w
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    w.cv.notify_all();
+                }
+            }
+        }
+        for shard in &self.srw_locks {
+            let map = shard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for srw in map.values() {
+                let _g = srw
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                srw.writers_cv.notify_all();
+                srw.readers_cv.notify_all();
+            }
+        }
+    }
+
+    /// Reports whether process-wide exit has been signaled.
+    #[must_use]
+    pub fn is_process_exiting(&self) -> bool {
+        self.exiting.load(Ordering::Acquire)
+    }
+
+    /// Sleeps for up to `ms` milliseconds, waking early if [`Self::signal_process_exit`] is called.
+    pub fn sleep_interruptible(&self, ms: u32) {
+        if self.exiting.load(Ordering::Acquire) {
+            return;
+        }
+        if ms == 0 {
+            thread::yield_now();
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_millis(u64::from(ms));
+        let mut flag = self
+            .exit_cv
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !*flag && !self.exiting.load(Ordering::Acquire) {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let (next, tr) = self
+                .exit_cv
+                .1
+                .wait_timeout(flag, rem)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            flag = next;
+            if tr.timed_out() {
+                break;
+            }
         }
     }
 
@@ -1195,6 +1346,10 @@ impl ThreadingRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.waiting_writers += 1;
         while guard.exclusive || guard.shared_readers > 0 {
+            if self.exiting.load(Ordering::Acquire) {
+                guard.waiting_writers -= 1;
+                return;
+            }
             guard = srw
                 .writers_cv
                 .wait(guard)
@@ -1265,6 +1420,9 @@ impl ThreadingRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         while guard.exclusive || guard.waiting_writers > 0 {
+            if self.exiting.load(Ordering::Acquire) {
+                return;
+            }
             guard = srw
                 .readers_cv
                 .wait(guard)
@@ -1364,7 +1522,7 @@ impl ThreadingRuntime {
 
         unlock();
 
-        let woken = wait_on_node(&waiter, timeout_ms, || {
+        let woken = wait_on_node(&waiter, timeout_ms, &self.exiting, || {
             let mut q = cv_state
                 .waiters
                 .lock()
@@ -1672,7 +1830,7 @@ impl ThreadingRuntime {
             node
         };
 
-        let woken = wait_on_node(&waiter, timeout_ms, || {
+        let woken = wait_on_node(&waiter, timeout_ms, &self.exiting, || {
             let mut map = shard
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2549,7 +2707,7 @@ impl ThreadingRuntime {
         };
 
         let caller_tid = self.current_win_tid_silent();
-        let res = wait_single_obj(&obj, timeout_ms, caller_tid);
+        let res = wait_single_obj(&obj, timeout_ms, caller_tid, &self.exiting);
         recorder.record_hle_call(
             "KERNEL32.dll",
             "WaitForSingleObject",
@@ -2603,6 +2761,9 @@ impl ThreadingRuntime {
 
         let res = if wait_all {
             loop {
+                if self.exiting.load(Ordering::Acquire) {
+                    break WAIT_FAILED;
+                }
                 let (lock, cv) = &*self.any_signal;
                 let gen_val = *lock
                     .lock()
@@ -2644,6 +2805,9 @@ impl ThreadingRuntime {
             }
         } else {
             loop {
+                if self.exiting.load(Ordering::Acquire) {
+                    break WAIT_FAILED;
+                }
                 let (lock, cv) = &*self.any_signal;
                 let gen_val = *lock
                     .lock()
@@ -2807,7 +2971,15 @@ impl ThreadingRuntime {
     }
 }
 
-fn wait_single_obj(obj: &SyncObject, timeout_ms: u32, caller_tid: u32) -> u32 {
+fn wait_single_obj(
+    obj: &SyncObject,
+    timeout_ms: u32,
+    caller_tid: u32,
+    exiting: &AtomicBool,
+) -> u32 {
+    if exiting.load(Ordering::Acquire) {
+        return WAIT_FAILED;
+    }
     let deadline = if timeout_ms == INFINITE {
         None
     } else {
@@ -2821,6 +2993,9 @@ fn wait_single_obj(obj: &SyncObject, timeout_ms: u32, caller_tid: u32) -> u32 {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             while !g.signaled {
+                if exiting.load(Ordering::Acquire) {
+                    return WAIT_FAILED;
+                }
                 if timeout_ms == 0 {
                     return WAIT_TIMEOUT;
                 }
@@ -2858,6 +3033,9 @@ fn wait_single_obj(obj: &SyncObject, timeout_ms: u32, caller_tid: u32) -> u32 {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             while g.count <= 0 {
+                if exiting.load(Ordering::Acquire) {
+                    return WAIT_FAILED;
+                }
                 if timeout_ms == 0 {
                     return WAIT_TIMEOUT;
                 }
@@ -2893,6 +3071,9 @@ fn wait_single_obj(obj: &SyncObject, timeout_ms: u32, caller_tid: u32) -> u32 {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             while g.owner_tid.is_some() && g.owner_tid != Some(caller_tid) {
+                if exiting.load(Ordering::Acquire) {
+                    return WAIT_FAILED;
+                }
                 if timeout_ms == 0 {
                     return WAIT_TIMEOUT;
                 }
@@ -2942,6 +3123,9 @@ fn wait_single_obj(obj: &SyncObject, timeout_ms: u32, caller_tid: u32) -> u32 {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             while !g.completed {
+                if exiting.load(Ordering::Acquire) {
+                    return WAIT_FAILED;
+                }
                 if timeout_ms == 0 {
                     return WAIT_TIMEOUT;
                 }
@@ -2976,6 +3160,9 @@ fn wait_single_obj(obj: &SyncObject, timeout_ms: u32, caller_tid: u32) -> u32 {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             while !g.signaled {
+                if exiting.load(Ordering::Acquire) {
+                    return WAIT_FAILED;
+                }
                 if timeout_ms == 0 {
                     return WAIT_TIMEOUT;
                 }
@@ -3010,10 +3197,13 @@ fn wait_single_obj(obj: &SyncObject, timeout_ms: u32, caller_tid: u32) -> u32 {
     }
 }
 
-fn wait_on_node<C>(node: &WaiterNode, timeout_ms: u32, on_timeout: C) -> bool
+fn wait_on_node<C>(node: &WaiterNode, timeout_ms: u32, exiting: &AtomicBool, on_timeout: C) -> bool
 where
     C: FnOnce() -> bool,
 {
+    if exiting.load(Ordering::Acquire) {
+        return on_timeout();
+    }
     if timeout_ms == 0 {
         let st = node
             .state
@@ -3037,6 +3227,10 @@ where
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     while !st.woken {
+        if exiting.load(Ordering::Acquire) {
+            drop(st);
+            return on_timeout();
+        }
         match deadline {
             None => {
                 st = node
@@ -4152,5 +4346,60 @@ mod tests {
         assert!(rt.close_handle(t1, &rec));
         assert_eq!(rt.wait_for_single_object(t2, 2_000, &rec), WAIT_OBJECT_0);
         assert!(rt.close_handle(t2, &rec));
+    }
+
+    #[test]
+    fn signal_process_exit_wakes_all_infinite_waiters_and_sleeps() {
+        let rec = test_recorder();
+        let rt = Arc::new(ThreadingRuntime::default());
+        let ev = rt.create_event(true, false, &rec);
+        let t_timer = rt.create_waitable_timer_ex(0, &rec);
+
+        let rt1 = Arc::clone(&rt);
+        let rec1 = rec.clone();
+        let j1 = thread::spawn(move || rt1.wait_for_single_object(ev, INFINITE, &rec1));
+
+        let rt2 = Arc::clone(&rt);
+        let rec2 = rec.clone();
+        let j2 = thread::spawn(move || {
+            rt2.wait_for_multiple_objects(&[ev, t_timer], false, INFINITE, &rec2)
+        });
+
+        let rt3 = Arc::clone(&rt);
+        let j3 = thread::spawn(move || {
+            rt3.sleep_interruptible(60_000);
+        });
+
+        let rt4 = Arc::clone(&rt);
+        let rec4 = rec.clone();
+        let j4 = thread::spawn(move || {
+            let val = 0x1234u32.to_le_bytes();
+            rt4.wait_on_address_with_reader(
+                0x5000,
+                &val,
+                INFINITE,
+                |_a, dst| {
+                    dst.copy_from_slice(&val);
+                    true
+                },
+                &rec4,
+            )
+        });
+
+        thread::sleep(Duration::from_millis(20));
+        let start = Instant::now();
+        rt.signal_process_exit();
+        assert!(rt.is_process_exiting());
+
+        assert_eq!(j1.join().unwrap(), WAIT_FAILED);
+        assert_eq!(j2.join().unwrap(), WAIT_FAILED);
+        j3.join().unwrap();
+        assert!(!j4.join().unwrap());
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "process exit wakeup took too long"
+        );
+        assert!(rt.close_handle(ev, &rec));
+        assert!(rt.close_handle(t_timer, &rec));
     }
 }

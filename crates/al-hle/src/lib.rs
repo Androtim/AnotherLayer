@@ -178,8 +178,10 @@ pub use veh::{
     STATUS_NONCONTINUABLE_EXCEPTION,
 };
 pub use vfs::{
-    SeekOrigin, VfsFileAttributeData, VfsFindData, VfsFindHandle, VfsHandle, VfsMount, VfsRouter,
-    FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY,
+    enumerate_host_dir_entries, matches_win32_wildcard, pack_dir_info_entries, DirInfoLayout,
+    DirPackResult, SeekOrigin, VfsDirEntry, VfsFileAttributeData, VfsFindData, VfsFindHandle,
+    VfsHandle, VfsMount, VfsRouter, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_SYMLINK,
 };
 pub use video_bridge::{
     bt709_studio_yuv_to_rgba8, decode_nv12_bt709_to_rgba8, decode_yuv420p_bt709_to_rgba8,

@@ -180,6 +180,7 @@ pub struct AsyncIoManager {
     threading: Arc<ThreadingRuntime>,
     work_queue: Arc<(Mutex<WorkQueueInner>, Condvar)>,
     workers: Mutex<Vec<JoinHandle<()>>>,
+    exiting: AtomicBool,
 }
 
 impl std::fmt::Debug for AsyncIoManager {
@@ -235,7 +236,33 @@ impl AsyncIoManager {
             threading,
             work_queue,
             workers: Mutex::new(workers),
+            exiting: AtomicBool::new(false),
         }
+    }
+
+    /// Signals process-wide exit so any thread blocked in IOCP waits wakes immediately.
+    pub fn signal_process_exit(&self) {
+        self.exiting.store(true, Ordering::Release);
+        let ports: Vec<Arc<IocpPortState>> = self
+            .ports
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        for port in ports {
+            let _g = port
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            port.cv.notify_all();
+        }
+    }
+
+    /// Reports whether process-wide exit has been signaled.
+    #[must_use]
+    pub fn is_process_exiting(&self) -> bool {
+        self.exiting.load(Ordering::Acquire)
     }
 
     /// Number of currently open IOCP handles.
@@ -522,6 +549,10 @@ impl AsyncIoManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         loop {
+            if self.exiting.load(Ordering::Acquire) {
+                drop(guard);
+                return Ok(Vec::new());
+            }
             if !guard.queue.is_empty() {
                 let take = guard.queue.len().min(max_entries);
                 let out: Vec<QueuedCompletionStatus> = guard.queue.drain(..take).collect();
