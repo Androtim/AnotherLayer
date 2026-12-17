@@ -1843,11 +1843,11 @@ pub(crate) fn compile_dxbc_container_with_cache(
                     format!("unsupported DXBC stage `{msg}`"),
                 )
             })?;
-        (st, "DXBC-SM5-V6")
+        (st, "DXBC-SM5-V7")
     } else if has_dxil {
         let (dxil_stage, _wg, _bindings) =
             crate::dxil::extract_dxil_spirv_bindings_and_wg(container)?;
-        (dxil_stage, "DXBC-DXIL-V11")
+        (dxil_stage, "DXBC-DXIL-V12")
     } else {
         return Err(AlError::parse(
             "shader::dxbc",

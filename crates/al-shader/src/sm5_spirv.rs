@@ -1238,11 +1238,13 @@ impl<'a> LowerCtx<'a> {
         }
         let (comp_ty, _) = self.ret_vec4_ty(ret);
         let sampled = if is_uav { 2 } else { 1 };
+        // Use Depth=2 ("no indication") for sampled images so both normal Sample and Dref SampleCmp ops validate cleanly.
+        let depth_op = if is_uav { 0 } else { 2 };
         let id = self.b.alloc();
         SpvBuilder::push_inst(
             &mut self.b.types_globals,
             OP_TYPE_IMAGE,
-            &[id, comp_ty, spv_dim, 0, arrayed, ms, sampled, 0],
+            &[id, comp_ty, spv_dim, depth_op, arrayed, ms, sampled, 0],
         );
         self.image_types.insert(key, id);
         id
@@ -4970,6 +4972,107 @@ mod tests {
                 .iter()
                 .any(|(op, ops)| *op == OP_CONSTANT && ops.get(2) == Some(&0xFF80_0000)),
             "expected -Infinity float constant 0xFF800000 for SM5 log(0)"
+        );
+    }
+
+    #[test]
+    fn sm5_depth_sample_and_sample_c_lz_share_depth2_image_and_validate() {
+        let isgn = encode_dxbc_signature_chunk(&[
+            ("SV_Position", 0, 1, 3, 0, 0x0F),
+            ("TEXCOORD", 0, 0, 3, 1, 0x0F),
+        ]);
+        let osgn = encode_dxbc_signature_chunk(&[("SV_Target", 0, 0, 3, 0, 0x0F)]);
+        let dref_bits = 0.5f32.to_bits();
+        let shex = pack_shex(
+            0x0000_0050,
+            &[
+                // dcl_sampler s0, mode_comparison
+                0x0300_085A,
+                0x0010_6000,
+                0,
+                // dcl_sampler s1, mode_default
+                0x0300_005A,
+                0x0010_6000,
+                1,
+                // dcl_resource_texture2d (float4) t0 (dim = 3 << 11 = 0x1800)
+                0x0400_1858,
+                0x0010_7000,
+                0,
+                0x5555,
+                // dcl_input_ps linear v1.xyzw
+                0x0300_1062,
+                0x0010_10F2,
+                1,
+                // dcl_output o0.xyzw
+                0x0300_0065,
+                0x0010_20F2,
+                0,
+                // dcl_temps 2
+                0x0200_0068,
+                2,
+                // sample_c_lz r0.xyzw, v1.xyzw, t0.xyzw, s0, l(0.5)
+                0x0B00_0047,
+                0x0010_00F2,
+                0,
+                0x0010_1E46,
+                1,
+                0x0010_7E46,
+                0,
+                0x0010_6000,
+                0,
+                0x0000_4001,
+                dref_bits,
+                // sample r1.xyzw, v1.xyzw, t0.xyzw, s1
+                0x0900_0045,
+                0x0010_00F2,
+                1,
+                0x0010_1E46,
+                1,
+                0x0010_7E46,
+                0,
+                0x0010_6000,
+                1,
+                // mov r0.y, r1.x
+                0x0500_0036,
+                0x0010_0022,
+                0,
+                0x0010_0006,
+                1,
+                // mov o0.xyzw, r0.xyzw
+                0x0500_0036,
+                0x0010_20F2,
+                0,
+                0x0010_0E46,
+                0,
+                // ret
+                0x0100_003E,
+            ],
+        );
+        let dxbc = build_dxbc_container(&[(b"ISGN", &isgn), (b"OSGN", &osgn), (b"SHEX", &shex)]);
+        let container = parse_dxbc_container(&dxbc).expect("parse sample_c_lz DXBC");
+        let spv = lower_dxbc_to_spirv(&container, "ps_50_shadow_cmp", WaveTarget::Wave32, None)
+            .expect("lower sample_c_lz + sample on shared depth SRV");
+        crate::spirv::validate_spirv(&spv.spirv.words).expect("valid SPIR-V");
+
+        let insts = spv_instructions(&spv.spirv.words);
+        // OpTypeImage operands: [ResultId, SampledType, Dim, Depth, Arrayed, MS, Sampled, Format]
+        assert!(
+            insts
+                .iter()
+                .any(|(op, ops)| *op == OP_TYPE_IMAGE && ops.get(3) == Some(&2)),
+            "expected sampled OpTypeImage with Depth=2 ('no indication') for depth+color compatibility"
+        );
+        assert!(
+            insts
+                .iter()
+                .any(|(op, _)| *op == OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD),
+            "expected OpImageSampleDrefExplicitLod for SM5 sample_c_lz"
+        );
+        assert!(
+            insts
+                .iter()
+                .any(|(op, _)| *op == OP_IMAGE_SAMPLE_IMPLICIT_LOD),
+            "expected OpImageSampleImplicitLod on same Texture2D t0"
         );
     }
 }

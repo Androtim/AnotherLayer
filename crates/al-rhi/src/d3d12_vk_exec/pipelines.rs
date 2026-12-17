@@ -4,9 +4,9 @@
 use super::descriptors::CompiledPsoSetLayout;
 use super::ffi::{
     d3d12_blend_op_to_vk, d3d12_blend_to_vk, d3d12_cmp_to_vk, d3d12_stencil_op_to_vk,
-    d3d12_topology_to_vk, dxgi_format_byte_size, dxgi_to_vk_vertex_format, vk_format_has_stencil,
-    VkComputePipelineCreateInfo, VkDescriptorSetLayout, VK_CULL_MODE_BACK_BIT,
-    VK_CULL_MODE_FRONT_BIT, VK_CULL_MODE_NONE, VK_FRONT_FACE_CLOCKWISE,
+    d3d12_topology_to_vk, dxgi_format_byte_size, dxgi_to_vk_image_format, dxgi_to_vk_vertex_format,
+    vk_format_has_stencil, VkComputePipelineCreateInfo, VkDescriptorSetLayout, VkPipelineCache,
+    VK_CULL_MODE_BACK_BIT, VK_CULL_MODE_FRONT_BIT, VK_CULL_MODE_NONE, VK_FRONT_FACE_CLOCKWISE,
     VK_FRONT_FACE_COUNTER_CLOCKWISE, VK_POLYGON_MODE_FILL, VK_POLYGON_MODE_LINE,
     VK_SHADER_STAGE_ALL_GRAPHICS, VK_SHADER_STAGE_COMPUTE_BIT, VK_SHADER_STAGE_GEOMETRY_BIT,
     VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
@@ -17,19 +17,21 @@ use super::types::{
     D3d12ExecStencilOpDesc,
 };
 use super::D3d12VkExecutor;
+use crate::pso_prewarm::{PipelineKey, PrewarmPriority, PsoCompiler};
 use crate::vulkan::{
-    VkGraphicsPipelineCreateInfo, VkPipeline, VkPipelineColorBlendAttachmentState,
-    VkPipelineColorBlendStateCreateInfo, VkPipelineDepthStencilStateCreateInfo,
-    VkPipelineDynamicStateCreateInfo, VkPipelineInputAssemblyStateCreateInfo, VkPipelineLayout,
-    VkPipelineMultisampleStateCreateInfo, VkPipelineRasterizationStateCreateInfo,
-    VkPipelineRenderingCreateInfo, VkPipelineShaderStageCreateInfo,
-    VkPipelineVertexInputStateCreateInfo, VkPipelineViewportStateCreateInfo, VkShaderModule,
-    VkShaderModuleCreateInfo, VkStencilOpState, VkVertexInputAttributeDescription,
-    VkVertexInputBindingDescription, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
-    VK_DYNAMIC_STATE_DEPTH_BOUNDS, VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR,
-    VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_VIEWPORT,
-    VK_NULL_HANDLE, VK_SAMPLE_COUNT_1_BIT, VK_SHADER_STAGE_FRAGMENT_BIT,
-    VK_SHADER_STAGE_VERTEX_BIT, VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO_VAL,
+    FnCreateGraphicsPipelines, VkDevice, VkGraphicsPipelineCreateInfo, VkPipeline,
+    VkPipelineColorBlendAttachmentState, VkPipelineColorBlendStateCreateInfo,
+    VkPipelineDepthStencilStateCreateInfo, VkPipelineDynamicStateCreateInfo,
+    VkPipelineInputAssemblyStateCreateInfo, VkPipelineLayout, VkPipelineMultisampleStateCreateInfo,
+    VkPipelineRasterizationStateCreateInfo, VkPipelineRenderingCreateInfo,
+    VkPipelineShaderStageCreateInfo, VkPipelineVertexInputStateCreateInfo,
+    VkPipelineViewportStateCreateInfo, VkShaderModule, VkShaderModuleCreateInfo, VkStencilOpState,
+    VkVertexInputAttributeDescription, VkVertexInputBindingDescription,
+    VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_DEPTH_BOUNDS,
+    VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR, VK_DYNAMIC_STATE_SCISSOR,
+    VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_VIEWPORT, VK_NULL_HANDLE,
+    VK_SAMPLE_COUNT_1_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_VERTEX_BIT,
+    VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO_VAL,
     VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO_VAL,
     VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO_VAL,
     VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO_VAL,
@@ -43,7 +45,7 @@ use crate::vulkan::{
     VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO_VAL, VK_SUCCESS, VK_VERTEX_INPUT_RATE_INSTANCE,
     VK_VERTEX_INPUT_RATE_VERTEX,
 };
-use al_core::{AlError, ErrorKind};
+use al_core::{sha256, AlError, ErrorKind};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::ptr;
@@ -80,6 +82,383 @@ pub(super) type ResolvedGfxPipeline = (
     VkDescriptorSetLayout,
     Vec<(u32, u32, u32)>,
 );
+
+#[derive(Clone)]
+pub(super) struct ExecGfxPrewarmDesc {
+    pub spec: D3d12ExecGraphicsPsoSpec,
+    pub pipe_layout: VkPipelineLayout,
+    pub vs_mod: Option<VkShaderModule>,
+    pub gs_mod: Option<VkShaderModule>,
+    pub as_mod: Option<VkShaderModule>,
+    pub ms_mod: Option<VkShaderModule>,
+    pub ps_mod: Option<VkShaderModule>,
+    pub vb_strides: BTreeMap<u32, u32>,
+    pub d3d_topology: u32,
+    pub rt_formats: Vec<u32>,
+    pub depth_format: u32,
+    pub eff_samples: u32,
+}
+
+// SAFETY: Shader modules and pipeline layouts referenced inside `ExecGfxPrewarmDesc` belong to
+// `D3d12VkExecutor` and stay valid until after `D3d12VkExecutor::drop` calls
+// `PsoPrewarmer::cancel_and_shutdown()`, joining all background worker threads.
+unsafe impl Send for ExecGfxPrewarmDesc {}
+
+pub(super) struct ExecGfxPsoCompiler {
+    pub vk_device: VkDevice,
+    pub create_graphics_pipelines: FnCreateGraphicsPipelines,
+    pub pipeline_cache: VkPipelineCache,
+    pub depth_bounds_supported: bool,
+    pub fragment_shading_rate_supported: bool,
+}
+
+// SAFETY: `VkDevice`, `VkPipelineCache`, and `create_graphics_pipelines` remain live until after
+// `D3d12VkExecutor::drop` joins `PsoPrewarmer`. Standard `VkPipelineCache` (flags = 0) is
+// thread-safe for concurrent `vkCreateGraphicsPipelines` calls.
+unsafe impl Send for ExecGfxPsoCompiler {}
+unsafe impl Sync for ExecGfxPsoCompiler {}
+
+impl PsoCompiler for ExecGfxPsoCompiler {
+    type Desc = ExecGfxPrewarmDesc;
+    type Output = VkPipeline;
+
+    fn compile(&self, _key: PipelineKey, desc: &Self::Desc) -> Result<Self::Output, AlError> {
+        compile_graphics_pipeline_raw(
+            self.vk_device,
+            self.create_graphics_pipelines,
+            self.pipeline_cache,
+            self.depth_bounds_supported,
+            self.fragment_shading_rate_supported,
+            &desc.spec,
+            desc.pipe_layout,
+            desc.vs_mod,
+            desc.gs_mod,
+            desc.as_mod,
+            desc.ms_mod,
+            desc.ps_mod,
+            &desc.vb_strides,
+            desc.d3d_topology,
+            &desc.rt_formats,
+            desc.depth_format,
+            desc.eff_samples,
+        )
+    }
+}
+
+pub(super) fn gfx_pipeline_prewarm_key(
+    key: &GfxPipelineKey,
+    spec: &D3d12ExecGraphicsPsoSpec,
+) -> PipelineKey {
+    let mut data = Vec::with_capacity(64 + key.strides.len() * 8 + key.rt_formats.len() * 4);
+    data.extend_from_slice(b"AL-GFX-PSO-PREWARM-V1");
+    data.extend_from_slice(&key.pso_id.to_le_bytes());
+    data.extend_from_slice(&(key.strides.len() as u32).to_le_bytes());
+    for &(slot, stride) in &key.strides {
+        data.extend_from_slice(&slot.to_le_bytes());
+        data.extend_from_slice(&stride.to_le_bytes());
+    }
+    data.extend_from_slice(&key.topology.to_le_bytes());
+    data.extend_from_slice(&(key.rt_formats.len() as u32).to_le_bytes());
+    for &f in &key.rt_formats {
+        data.extend_from_slice(&f.to_le_bytes());
+    }
+    data.extend_from_slice(&key.depth_format.to_le_bytes());
+    data.extend_from_slice(&key.sample_count.to_le_bytes());
+    data.extend_from_slice(&(spec.vs_spirv.len() as u32).to_le_bytes());
+    for &w in spec.vs_spirv.iter().take(16) {
+        data.extend_from_slice(&w.to_le_bytes());
+    }
+    if let Some(ps) = &spec.ps_spirv {
+        data.extend_from_slice(&(ps.len() as u32).to_le_bytes());
+        for &w in ps.iter().take(16) {
+            data.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+    let digest = sha256(&data);
+    let mut raw = [0u8; 16];
+    raw.copy_from_slice(&digest[..16]);
+    PipelineKey::from_le_bytes(raw)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_graphics_pipeline_raw(
+    vk_device: VkDevice,
+    create_graphics_pipelines: FnCreateGraphicsPipelines,
+    pipeline_cache: VkPipelineCache,
+    depth_bounds_supported: bool,
+    fragment_shading_rate_supported: bool,
+    spec: &D3d12ExecGraphicsPsoSpec,
+    pipe_layout: VkPipelineLayout,
+    vs_mod: Option<VkShaderModule>,
+    gs_mod: Option<VkShaderModule>,
+    as_mod: Option<VkShaderModule>,
+    ms_mod: Option<VkShaderModule>,
+    ps_mod: Option<VkShaderModule>,
+    vb_strides: &BTreeMap<u32, u32>,
+    d3d_topology: u32,
+    rt_formats: &[u32],
+    depth_format: u32,
+    eff_samples: u32,
+) -> Result<VkPipeline, AlError> {
+    let is_mesh = ms_mod.is_some();
+    let entry = b"main\0";
+    let mut stages = Vec::with_capacity(4);
+    if let Some(ms) = ms_mod {
+        mesh::append_mesh_shader_stages(&mut stages, entry, as_mod, ms);
+    } else {
+        if let Some(vs) = vs_mod {
+            stages.push(VkPipelineShaderStageCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL,
+                p_next: ptr::null(),
+                flags: 0,
+                stage: VK_SHADER_STAGE_VERTEX_BIT,
+                module: vs,
+                p_name: entry.as_ptr(),
+                p_specialization_info: ptr::null(),
+            });
+        }
+        if let Some(gs) = gs_mod {
+            stages.push(VkPipelineShaderStageCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL,
+                p_next: ptr::null(),
+                flags: 0,
+                stage: VK_SHADER_STAGE_GEOMETRY_BIT,
+                module: gs,
+                p_name: entry.as_ptr(),
+                p_specialization_info: ptr::null(),
+            });
+        }
+    }
+    if let Some(ps) = ps_mod {
+        stages.push(VkPipelineShaderStageCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL,
+            p_next: ptr::null(),
+            flags: 0,
+            stage: VK_SHADER_STAGE_FRAGMENT_BIT,
+            module: ps,
+            p_name: entry.as_ptr(),
+            p_specialization_info: ptr::null(),
+        });
+    }
+
+    let (binding_descs, attr_descs) =
+        build_vertex_input_descs(&spec.input_elements, &spec.vs_inputs, vb_strides);
+
+    let vi = VkPipelineVertexInputStateCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO_VAL,
+        p_next: ptr::null(),
+        flags: 0,
+        vertex_binding_description_count: binding_descs.len() as u32,
+        p_vertex_binding_descriptions: if binding_descs.is_empty() {
+            ptr::null()
+        } else {
+            binding_descs.as_ptr()
+        },
+        vertex_attribute_description_count: attr_descs.len() as u32,
+        p_vertex_attribute_descriptions: if attr_descs.is_empty() {
+            ptr::null()
+        } else {
+            attr_descs.as_ptr()
+        },
+    };
+    let ia = VkPipelineInputAssemblyStateCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO_VAL,
+        p_next: ptr::null(),
+        flags: 0,
+        topology: d3d12_topology_to_vk(d3d_topology),
+        primitive_restart_enable: 0,
+    };
+    let vp = VkPipelineViewportStateCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO_VAL,
+        p_next: ptr::null(),
+        flags: 0,
+        viewport_count: 1,
+        p_viewports: ptr::null(),
+        scissor_count: 1,
+        p_scissors: ptr::null(),
+    };
+    let rs = VkPipelineRasterizationStateCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO_VAL,
+        p_next: ptr::null(),
+        flags: 0,
+        depth_clamp_enable: 0,
+        rasterizer_discard_enable: 0,
+        polygon_mode: if spec.fill_mode == 2 {
+            VK_POLYGON_MODE_LINE
+        } else {
+            VK_POLYGON_MODE_FILL
+        },
+        cull_mode: match spec.cull_mode {
+            1 => VK_CULL_MODE_NONE,
+            2 => VK_CULL_MODE_FRONT_BIT,
+            3 => VK_CULL_MODE_BACK_BIT,
+            _ => VK_CULL_MODE_NONE,
+        },
+        front_face: if spec.front_ccw {
+            VK_FRONT_FACE_COUNTER_CLOCKWISE
+        } else {
+            VK_FRONT_FACE_CLOCKWISE
+        },
+        depth_bias_enable: u32::from(spec.depth_bias != 0 || spec.slope_scaled_depth_bias != 0.0),
+        depth_bias_constant_factor: spec.depth_bias as f32,
+        depth_bias_clamp: 0.0,
+        depth_bias_slope_factor: spec.slope_scaled_depth_bias,
+        line_width: 1.0,
+    };
+    let raster_samples = match eff_samples {
+        2 => 2,
+        4 => 4,
+        8 => 8,
+        16 => 16,
+        _ => VK_SAMPLE_COUNT_1_BIT,
+    };
+    let ms = VkPipelineMultisampleStateCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO_VAL,
+        p_next: ptr::null(),
+        flags: 0,
+        rasterization_samples: raster_samples,
+        sample_shading_enable: 0,
+        min_sample_shading: 1.0,
+        p_sample_mask: ptr::null(),
+        alpha_to_coverage_enable: 0,
+        alpha_to_one_enable: 0,
+    };
+    let has_stencil = vk_format_has_stencil(depth_format);
+    let to_vk_stencil = |op: &D3d12ExecStencilOpDesc| VkStencilOpState {
+        fail_op: d3d12_stencil_op_to_vk(op.fail_op),
+        pass_op: d3d12_stencil_op_to_vk(op.pass_op),
+        depth_fail_op: d3d12_stencil_op_to_vk(op.depth_fail_op),
+        compare_op: d3d12_cmp_to_vk(op.func),
+        compare_mask: u32::from(spec.stencil_read_mask),
+        write_mask: u32::from(spec.stencil_write_mask),
+        reference: 0,
+    };
+    let ds = VkPipelineDepthStencilStateCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO_VAL,
+        p_next: ptr::null(),
+        flags: 0,
+        depth_test_enable: u32::from(spec.depth_enable && depth_format != 0),
+        depth_write_enable: u32::from(spec.depth_write && depth_format != 0),
+        depth_compare_op: d3d12_cmp_to_vk(spec.depth_func),
+        depth_bounds_test_enable: u32::from(
+            spec.depth_bounds_test_enable && depth_bounds_supported,
+        ),
+        stencil_test_enable: u32::from(spec.stencil_enable && has_stencil),
+        front: to_vk_stencil(&spec.front_stencil),
+        back: to_vk_stencil(&spec.back_stencil),
+        min_depth_bounds: 0.0,
+        max_depth_bounds: 1.0,
+    };
+
+    let mut blend_atts = Vec::with_capacity(rt_formats.len());
+    for i in 0..rt_formats.len() {
+        let slot = i.min(7);
+        let wm = u32::from(spec.write_mask[slot] & 0xF);
+        blend_atts.push(VkPipelineColorBlendAttachmentState {
+            blend_enable: u32::from(spec.blend_enable[slot]),
+            src_color_blend_factor: d3d12_blend_to_vk(spec.src_blend[slot]),
+            dst_color_blend_factor: d3d12_blend_to_vk(spec.dst_blend[slot]),
+            color_blend_op: d3d12_blend_op_to_vk(spec.blend_op[slot]),
+            src_alpha_blend_factor: d3d12_blend_to_vk(spec.src_blend_alpha[slot]),
+            dst_alpha_blend_factor: d3d12_blend_to_vk(spec.dst_blend_alpha[slot]),
+            alpha_blend_op: d3d12_blend_op_to_vk(spec.blend_op_alpha[slot]),
+            color_write_mask: wm,
+        });
+    }
+    let cb = VkPipelineColorBlendStateCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO_VAL,
+        p_next: ptr::null(),
+        flags: 0,
+        logic_op_enable: 0,
+        logic_op: 0,
+        attachment_count: blend_atts.len() as u32,
+        p_attachments: if blend_atts.is_empty() {
+            ptr::null()
+        } else {
+            blend_atts.as_ptr()
+        },
+        blend_constants: [0.0; 4],
+    };
+    let mut dyn_states = Vec::with_capacity(6);
+    dyn_states.push(VK_DYNAMIC_STATE_VIEWPORT);
+    dyn_states.push(VK_DYNAMIC_STATE_SCISSOR);
+    dyn_states.push(VK_DYNAMIC_STATE_BLEND_CONSTANTS);
+    dyn_states.push(VK_DYNAMIC_STATE_STENCIL_REFERENCE);
+    if fragment_shading_rate_supported {
+        dyn_states.push(VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR);
+    }
+    if depth_bounds_supported {
+        dyn_states.push(VK_DYNAMIC_STATE_DEPTH_BOUNDS);
+    }
+    let dyn_ci = VkPipelineDynamicStateCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO_VAL,
+        p_next: ptr::null(),
+        flags: 0,
+        dynamic_state_count: dyn_states.len() as u32,
+        p_dynamic_states: dyn_states.as_ptr(),
+    };
+    let rendering_ci = VkPipelineRenderingCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_VAL,
+        p_next: ptr::null(),
+        view_mask: 0,
+        color_attachment_count: rt_formats.len() as u32,
+        p_color_attachment_formats: if rt_formats.is_empty() {
+            ptr::null()
+        } else {
+            rt_formats.as_ptr()
+        },
+        depth_attachment_format: depth_format,
+        stencil_attachment_format: if has_stencil { depth_format } else { 0 },
+    };
+    let gp_ci = VkGraphicsPipelineCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO_VAL,
+        p_next: (&rendering_ci as *const VkPipelineRenderingCreateInfo).cast::<c_void>(),
+        flags: 0,
+        stage_count: stages.len() as u32,
+        p_stages: stages.as_ptr(),
+        p_vertex_input_state: if is_mesh { ptr::null() } else { &vi },
+        p_input_assembly_state: if is_mesh { ptr::null() } else { &ia },
+        p_tessellation_state: ptr::null(),
+        p_viewport_state: &vp,
+        p_rasterization_state: &rs,
+        p_multisample_state: &ms,
+        p_depth_stencil_state: (&ds as *const VkPipelineDepthStencilStateCreateInfo)
+            .cast::<c_void>(),
+        p_color_blend_state: &cb,
+        p_dynamic_state: &dyn_ci,
+        layout: pipe_layout,
+        render_pass: 0,
+        subpass: 0,
+        base_pipeline_handle: 0,
+        base_pipeline_index: -1,
+    };
+    let mut pipeline: VkPipeline = VK_NULL_HANDLE;
+    let vk_res = unsafe {
+        (create_graphics_pipelines)(
+            vk_device,
+            pipeline_cache,
+            1,
+            &gp_ci,
+            ptr::null(),
+            &mut pipeline,
+        )
+    };
+    if vk_res != VK_SUCCESS {
+        return Err(AlError::new(
+            ErrorKind::BackendFailure,
+            "rhi::d3d12_vk_exec",
+            format!(
+                "vkCreateGraphicsPipelines failed (res={vk_res}, pso={}, rts={rt_formats:?}, ds={depth_format}, cull={}, inputs={:?}, attrs={}, binds={})",
+                spec.id,
+                spec.cull_mode,
+                spec.vs_inputs,
+                attr_descs.len(),
+                binding_descs.len()
+            ),
+        ));
+    }
+    Ok(pipeline)
+}
 
 /// Builds Vulkan vertex binding and attribute descriptions from D3D12 input elements,
 /// preserving `PER_INSTANCE_DATA` vs `PER_VERTEX_DATA` input rates per slot.
@@ -304,19 +683,141 @@ impl D3d12VkExecutor {
             }
             None => None,
         };
-        self.gfx_pso_data.insert(
-            spec.id,
-            CachedGraphicsPsoData {
-                spec: spec.clone(),
-                layout,
-                vs_mod,
-                gs_mod,
-                as_mod,
-                ms_mod,
-                ps_mod,
-            },
-        );
+        let pso_data = CachedGraphicsPsoData {
+            spec: spec.clone(),
+            layout,
+            vs_mod,
+            gs_mod,
+            as_mod,
+            ms_mod,
+            ps_mod,
+        };
+        let num_rts = (spec.num_rts as usize).min(spec.rtv_formats.len()).min(8);
+        let rt_formats: Vec<u32> = spec.rtv_formats[..num_rts]
+            .iter()
+            .map(|&f| dxgi_to_vk_image_format(f, false))
+            .collect();
+        let raw_depth = if spec.dsv_format != 0 {
+            dxgi_to_vk_image_format(spec.dsv_format, true)
+        } else {
+            0
+        };
+        let depth_format =
+            if raw_depth == 129 && (self.vk_dev.optimal_tiling_features(129) & 0x0000_0200) == 0 {
+                130
+            } else {
+                raw_depth
+            };
+        if spec.input_elements.is_empty()
+            && ((!rt_formats.is_empty() && !rt_formats.contains(&0)) || depth_format != 0)
+        {
+            let eff_samples = match spec.sample_count {
+                2 | 4 | 8 | 16 => spec.sample_count,
+                _ => 1,
+            };
+            let gkey = GfxPipelineKey {
+                pso_id: spec.id,
+                strides: Vec::new(),
+                topology: if spec.ms_spirv.is_some() { 0 } else { 4 },
+                rt_formats: rt_formats.clone(),
+                depth_format,
+                sample_count: eff_samples,
+            };
+            let pkey = gfx_pipeline_prewarm_key(&gkey, spec);
+            if self.prewarm_submitted.insert(pkey) {
+                let desc = ExecGfxPrewarmDesc {
+                    spec: spec.clone(),
+                    pipe_layout: pso_data.layout.pipe_layout,
+                    vs_mod: pso_data.vs_mod,
+                    gs_mod: pso_data.gs_mod,
+                    as_mod: pso_data.as_mod,
+                    ms_mod: pso_data.ms_mod,
+                    ps_mod: pso_data.ps_mod,
+                    vb_strides: BTreeMap::new(),
+                    d3d_topology: gkey.topology,
+                    rt_formats,
+                    depth_format,
+                    eff_samples,
+                };
+                let _ = self
+                    .prewarmer
+                    .submit(pkey, desc, PrewarmPriority::Background);
+                if let Ok(mut st) = self.cache_stats.lock() {
+                    st.pso_prewarm_submitted += 1;
+                }
+            }
+        }
+        self.gfx_pso_data.insert(spec.id, pso_data);
         Ok(())
+    }
+
+    /// Submits a concrete graphics pipeline variant for background compilation on the
+    /// multi-threaded `PsoPrewarmer` (`ALPW` manifest tracked). Returns `true` if queued.
+    pub fn prewarm_graphics_pipeline(
+        &mut self,
+        pso_id: u64,
+        vb_strides: &BTreeMap<u32, u32>,
+        d3d_topology: u32,
+        rt_formats: &[u32],
+        depth_format: u32,
+        sample_count: u32,
+    ) -> Result<bool, AlError> {
+        let pso_data = self.gfx_pso_data.get(&pso_id).ok_or_else(|| {
+            AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                format!("missing graphics PSO {pso_id}"),
+            )
+        })?;
+        let is_mesh = pso_data.ms_mod.is_some();
+        let mut strides_vec: Vec<(u32, u32)> = if is_mesh {
+            Vec::new()
+        } else {
+            vb_strides.iter().map(|(&k, &v)| (k, v)).collect()
+        };
+        strides_vec.sort_by_key(|x| x.0);
+        let eff_samples = match sample_count {
+            2 | 4 | 8 | 16 => sample_count,
+            _ => match pso_data.spec.sample_count {
+                2 | 4 | 8 | 16 => pso_data.spec.sample_count,
+                _ => 1,
+            },
+        };
+        let key = GfxPipelineKey {
+            pso_id,
+            strides: strides_vec,
+            topology: if is_mesh { 0 } else { d3d_topology },
+            rt_formats: rt_formats.to_vec(),
+            depth_format,
+            sample_count: eff_samples,
+        };
+        if self.gfx_pipelines.contains_key(&key) {
+            return Ok(false);
+        }
+        let pkey = gfx_pipeline_prewarm_key(&key, &pso_data.spec);
+        if !self.prewarm_submitted.insert(pkey) {
+            return Ok(false);
+        }
+        let desc = ExecGfxPrewarmDesc {
+            spec: pso_data.spec.clone(),
+            pipe_layout: pso_data.layout.pipe_layout,
+            vs_mod: pso_data.vs_mod,
+            gs_mod: pso_data.gs_mod,
+            as_mod: pso_data.as_mod,
+            ms_mod: pso_data.ms_mod,
+            ps_mod: pso_data.ps_mod,
+            vb_strides: vb_strides.clone(),
+            d3d_topology: key.topology,
+            rt_formats: key.rt_formats,
+            depth_format,
+            eff_samples,
+        };
+        let _ = self
+            .prewarmer
+            .submit(pkey, desc, PrewarmPriority::Background);
+        if let Ok(mut st) = self.cache_stats.lock() {
+            st.pso_prewarm_submitted += 1;
+        }
+        Ok(true)
     }
 
     pub(super) fn get_or_create_graphics_pipeline(
@@ -363,264 +864,60 @@ impl D3d12VkExecutor {
             return Ok((pipe, pipe_layout, set_layout, binding_defs));
         }
 
-        let spec = &pso_data.spec;
-        let entry = b"main\0";
-        let mut stages = Vec::with_capacity(4);
-        if let Some(ms) = pso_data.ms_mod {
-            mesh::append_mesh_shader_stages(&mut stages, entry, pso_data.as_mod, ms);
+        let pkey = gfx_pipeline_prewarm_key(&key, &pso_data.spec);
+        let pipeline = if self.prewarm_submitted.contains(&pkey) {
+            let was_ready = matches!(self.prewarmer.try_get(pkey), Some(Ok(_)));
+            match self.prewarmer.wait_urgent(pkey) {
+                Ok(pipe) => {
+                    self.prewarm_consumed.insert(pkey);
+                    if was_ready {
+                        if let Ok(mut st) = self.cache_stats.lock() {
+                            st.pso_prewarm_hits += 1;
+                        }
+                    }
+                    pipe
+                }
+                Err(_) => compile_graphics_pipeline_raw(
+                    self.vk_dev.vk_device(),
+                    self.vk_dev.device_fns().create_graphics_pipelines,
+                    self.pipeline_cache,
+                    self.vk_dev.supports_depth_bounds(),
+                    self.vk_dev.supports_fragment_shading_rate(),
+                    &pso_data.spec,
+                    pipe_layout,
+                    pso_data.vs_mod,
+                    pso_data.gs_mod,
+                    pso_data.as_mod,
+                    pso_data.ms_mod,
+                    pso_data.ps_mod,
+                    vb_strides,
+                    d3d_topology,
+                    rt_formats,
+                    depth_format,
+                    eff_samples,
+                )?,
+            }
         } else {
-            if let Some(vs) = pso_data.vs_mod {
-                stages.push(VkPipelineShaderStageCreateInfo {
-                    s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL,
-                    p_next: ptr::null(),
-                    flags: 0,
-                    stage: VK_SHADER_STAGE_VERTEX_BIT,
-                    module: vs,
-                    p_name: entry.as_ptr(),
-                    p_specialization_info: ptr::null(),
-                });
-            }
-            if let Some(gs) = pso_data.gs_mod {
-                stages.push(VkPipelineShaderStageCreateInfo {
-                    s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL,
-                    p_next: ptr::null(),
-                    flags: 0,
-                    stage: VK_SHADER_STAGE_GEOMETRY_BIT,
-                    module: gs,
-                    p_name: entry.as_ptr(),
-                    p_specialization_info: ptr::null(),
-                });
-            }
-        }
-        if let Some(ps) = pso_data.ps_mod {
-            stages.push(VkPipelineShaderStageCreateInfo {
-                s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL,
-                p_next: ptr::null(),
-                flags: 0,
-                stage: VK_SHADER_STAGE_FRAGMENT_BIT,
-                module: ps,
-                p_name: entry.as_ptr(),
-                p_specialization_info: ptr::null(),
-            });
-        }
-
-        let (binding_descs, attr_descs) =
-            build_vertex_input_descs(&spec.input_elements, &spec.vs_inputs, vb_strides);
-
-        let vi = VkPipelineVertexInputStateCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO_VAL,
-            p_next: ptr::null(),
-            flags: 0,
-            vertex_binding_description_count: binding_descs.len() as u32,
-            p_vertex_binding_descriptions: if binding_descs.is_empty() {
-                ptr::null()
-            } else {
-                binding_descs.as_ptr()
-            },
-            vertex_attribute_description_count: attr_descs.len() as u32,
-            p_vertex_attribute_descriptions: if attr_descs.is_empty() {
-                ptr::null()
-            } else {
-                attr_descs.as_ptr()
-            },
-        };
-        let ia = VkPipelineInputAssemblyStateCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO_VAL,
-            p_next: ptr::null(),
-            flags: 0,
-            topology: d3d12_topology_to_vk(d3d_topology),
-            primitive_restart_enable: 0,
-        };
-        let vp = VkPipelineViewportStateCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO_VAL,
-            p_next: ptr::null(),
-            flags: 0,
-            viewport_count: 1,
-            p_viewports: ptr::null(),
-            scissor_count: 1,
-            p_scissors: ptr::null(),
-        };
-        let rs = VkPipelineRasterizationStateCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO_VAL,
-            p_next: ptr::null(),
-            flags: 0,
-            depth_clamp_enable: 0,
-            rasterizer_discard_enable: 0,
-            polygon_mode: if spec.fill_mode == 2 {
-                VK_POLYGON_MODE_LINE
-            } else {
-                VK_POLYGON_MODE_FILL
-            },
-            cull_mode: match spec.cull_mode {
-                1 => VK_CULL_MODE_NONE,
-                2 => VK_CULL_MODE_FRONT_BIT,
-                3 => VK_CULL_MODE_BACK_BIT,
-                _ => VK_CULL_MODE_NONE,
-            },
-            front_face: if spec.front_ccw {
-                VK_FRONT_FACE_COUNTER_CLOCKWISE
-            } else {
-                VK_FRONT_FACE_CLOCKWISE
-            },
-            depth_bias_enable: u32::from(
-                spec.depth_bias != 0 || spec.slope_scaled_depth_bias != 0.0,
-            ),
-            depth_bias_constant_factor: spec.depth_bias as f32,
-            depth_bias_clamp: 0.0,
-            depth_bias_slope_factor: spec.slope_scaled_depth_bias,
-            line_width: 1.0,
-        };
-        let raster_samples = match eff_samples {
-            2 => 2,
-            4 => 4,
-            8 => 8,
-            16 => 16,
-            _ => VK_SAMPLE_COUNT_1_BIT,
-        };
-        let ms = VkPipelineMultisampleStateCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO_VAL,
-            p_next: ptr::null(),
-            flags: 0,
-            rasterization_samples: raster_samples,
-            sample_shading_enable: 0,
-            min_sample_shading: 1.0,
-            p_sample_mask: ptr::null(),
-            alpha_to_coverage_enable: 0,
-            alpha_to_one_enable: 0,
-        };
-        let has_stencil = vk_format_has_stencil(depth_format);
-        let to_vk_stencil = |op: &D3d12ExecStencilOpDesc| VkStencilOpState {
-            fail_op: d3d12_stencil_op_to_vk(op.fail_op),
-            pass_op: d3d12_stencil_op_to_vk(op.pass_op),
-            depth_fail_op: d3d12_stencil_op_to_vk(op.depth_fail_op),
-            compare_op: d3d12_cmp_to_vk(op.func),
-            compare_mask: u32::from(spec.stencil_read_mask),
-            write_mask: u32::from(spec.stencil_write_mask),
-            reference: 0,
-        };
-        let ds = VkPipelineDepthStencilStateCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO_VAL,
-            p_next: ptr::null(),
-            flags: 0,
-            depth_test_enable: u32::from(spec.depth_enable && depth_format != 0),
-            depth_write_enable: u32::from(spec.depth_write && depth_format != 0),
-            depth_compare_op: d3d12_cmp_to_vk(spec.depth_func),
-            depth_bounds_test_enable: u32::from(
-                spec.depth_bounds_test_enable && self.vk_dev.supports_depth_bounds(),
-            ),
-            stencil_test_enable: u32::from(spec.stencil_enable && has_stencil),
-            front: to_vk_stencil(&spec.front_stencil),
-            back: to_vk_stencil(&spec.back_stencil),
-            min_depth_bounds: 0.0,
-            max_depth_bounds: 1.0,
-        };
-
-        let mut blend_atts = Vec::with_capacity(rt_formats.len());
-        for i in 0..rt_formats.len() {
-            let slot = i.min(7);
-            let wm = u32::from(spec.write_mask[slot] & 0xF);
-            blend_atts.push(VkPipelineColorBlendAttachmentState {
-                blend_enable: u32::from(spec.blend_enable[slot]),
-                src_color_blend_factor: d3d12_blend_to_vk(spec.src_blend[slot]),
-                dst_color_blend_factor: d3d12_blend_to_vk(spec.dst_blend[slot]),
-                color_blend_op: d3d12_blend_op_to_vk(spec.blend_op[slot]),
-                src_alpha_blend_factor: d3d12_blend_to_vk(spec.src_blend_alpha[slot]),
-                dst_alpha_blend_factor: d3d12_blend_to_vk(spec.dst_blend_alpha[slot]),
-                alpha_blend_op: d3d12_blend_op_to_vk(spec.blend_op_alpha[slot]),
-                color_write_mask: wm,
-            });
-        }
-        let cb = VkPipelineColorBlendStateCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO_VAL,
-            p_next: ptr::null(),
-            flags: 0,
-            logic_op_enable: 0,
-            logic_op: 0,
-            attachment_count: blend_atts.len() as u32,
-            p_attachments: if blend_atts.is_empty() {
-                ptr::null()
-            } else {
-                blend_atts.as_ptr()
-            },
-            blend_constants: [0.0; 4],
-        };
-        let mut dyn_states = Vec::with_capacity(6);
-        dyn_states.push(VK_DYNAMIC_STATE_VIEWPORT);
-        dyn_states.push(VK_DYNAMIC_STATE_SCISSOR);
-        dyn_states.push(VK_DYNAMIC_STATE_BLEND_CONSTANTS);
-        dyn_states.push(VK_DYNAMIC_STATE_STENCIL_REFERENCE);
-        if self.vk_dev.supports_fragment_shading_rate() {
-            dyn_states.push(VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR);
-        }
-        if self.vk_dev.supports_depth_bounds() {
-            dyn_states.push(VK_DYNAMIC_STATE_DEPTH_BOUNDS);
-        }
-        let dyn_ci = VkPipelineDynamicStateCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO_VAL,
-            p_next: ptr::null(),
-            flags: 0,
-            dynamic_state_count: dyn_states.len() as u32,
-            p_dynamic_states: dyn_states.as_ptr(),
-        };
-        let rendering_ci = VkPipelineRenderingCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_VAL,
-            p_next: ptr::null(),
-            view_mask: 0,
-            color_attachment_count: rt_formats.len() as u32,
-            p_color_attachment_formats: if rt_formats.is_empty() {
-                ptr::null()
-            } else {
-                rt_formats.as_ptr()
-            },
-            depth_attachment_format: depth_format,
-            stencil_attachment_format: if has_stencil { depth_format } else { 0 },
-        };
-        let gp_ci = VkGraphicsPipelineCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO_VAL,
-            p_next: (&rendering_ci as *const VkPipelineRenderingCreateInfo).cast::<c_void>(),
-            flags: 0,
-            stage_count: stages.len() as u32,
-            p_stages: stages.as_ptr(),
-            p_vertex_input_state: if is_mesh { ptr::null() } else { &vi },
-            p_input_assembly_state: if is_mesh { ptr::null() } else { &ia },
-            p_tessellation_state: ptr::null(),
-            p_viewport_state: &vp,
-            p_rasterization_state: &rs,
-            p_multisample_state: &ms,
-            p_depth_stencil_state: (&ds as *const VkPipelineDepthStencilStateCreateInfo)
-                .cast::<c_void>(),
-            p_color_blend_state: &cb,
-            p_dynamic_state: &dyn_ci,
-            layout: pipe_layout,
-            render_pass: 0,
-            subpass: 0,
-            base_pipeline_handle: 0,
-            base_pipeline_index: -1,
-        };
-        let mut pipeline: VkPipeline = VK_NULL_HANDLE;
-        let vk_res = unsafe {
-            (self.vk_dev.device_fns().create_graphics_pipelines)(
+            compile_graphics_pipeline_raw(
                 self.vk_dev.vk_device(),
+                self.vk_dev.device_fns().create_graphics_pipelines,
                 self.pipeline_cache,
-                1,
-                &gp_ci,
-                ptr::null(),
-                &mut pipeline,
-            )
+                self.vk_dev.supports_depth_bounds(),
+                self.vk_dev.supports_fragment_shading_rate(),
+                &pso_data.spec,
+                pipe_layout,
+                pso_data.vs_mod,
+                pso_data.gs_mod,
+                pso_data.as_mod,
+                pso_data.ms_mod,
+                pso_data.ps_mod,
+                vb_strides,
+                d3d_topology,
+                rt_formats,
+                depth_format,
+                eff_samples,
+            )?
         };
-        if vk_res != VK_SUCCESS {
-            return Err(AlError::new(
-                ErrorKind::BackendFailure,
-                "rhi::d3d12_vk_exec",
-                format!(
-                    "vkCreateGraphicsPipelines failed (res={vk_res}, pso={pso_id}, rts={rt_formats:?}, ds={depth_format}, cull={}, inputs={:?}, attrs={}, binds={})",
-                    spec.cull_mode,
-                    spec.vs_inputs,
-                    attr_descs.len(),
-                    binding_descs.len()
-                ),
-            ));
-        }
         self.pipelines_compiled_since_flush += 1;
         if let Ok(mut st) = self.cache_stats.lock() {
             st.pipelines_compiled += 1;

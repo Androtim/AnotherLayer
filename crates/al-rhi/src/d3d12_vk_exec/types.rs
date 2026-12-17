@@ -800,6 +800,7 @@ pub enum D3d12ExecResolvedBinding {
         mip_lod_bias: f32,
         max_anisotropy: u32,
         comparison_func: u32,
+        border_color: u32,
         min_lod: f32,
         max_lod: f32,
     },
@@ -950,9 +951,58 @@ impl D3d12ExecRenderTarget {
     }
 }
 
+/// Global barrier payload lowered from `ID3D12GraphicsCommandList7::Barrier`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct D3d12ExecEnhancedGlobalBarrier {
+    pub sync_before: u32,
+    pub sync_after: u32,
+    pub access_before: u32,
+    pub access_after: u32,
+}
+
+/// Buffer barrier payload lowered from `ID3D12GraphicsCommandList7::Barrier`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct D3d12ExecEnhancedBufferBarrier {
+    pub sync_before: u32,
+    pub sync_after: u32,
+    pub access_before: u32,
+    pub access_after: u32,
+    pub resource_id: u64,
+    pub offset: u64,
+    pub size: u64,
+}
+
+/// Texture barrier payload lowered from `ID3D12GraphicsCommandList7::Barrier`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct D3d12ExecEnhancedTextureBarrier {
+    pub sync_before: u32,
+    pub sync_after: u32,
+    pub access_before: u32,
+    pub access_after: u32,
+    pub layout_before: u32,
+    pub layout_after: u32,
+    pub resource_id: u64,
+    pub subresources: [u32; 6],
+    pub flags: u32,
+}
+
+/// Single barrier item inside [`D3d12ExecCommand::EnhancedBarriers`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum D3d12ExecEnhancedBarrier {
+    Global(D3d12ExecEnhancedGlobalBarrier),
+    Buffer(D3d12ExecEnhancedBufferBarrier),
+    Texture(D3d12ExecEnhancedTextureBarrier),
+}
+
 /// Lowered GPU command emitted by `D3D12ComBridge::execute_recorded_lists` into [`super::D3d12VkExecutor`].
 #[derive(Debug, Clone)]
 pub enum D3d12ExecCommand {
+    EnhancedBarriers(Vec<D3d12ExecEnhancedBarrier>),
+    ResourceBarrier {
+        resource_id: u64,
+        before: u32,
+        after: u32,
+    },
     ClearRtv {
         resource_id: u64,
         mip_slice: u32,

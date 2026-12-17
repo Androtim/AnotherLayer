@@ -58,6 +58,7 @@ pub(super) const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: u32 = 7;
 pub(super) const VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: u32 = 1_000_150_000;
 
 pub(super) const VK_IMAGE_LAYOUT_GENERAL: u32 = 1;
+pub(super) const VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL: u32 = 4;
 pub(super) const VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: u32 = 5;
 pub(super) const VK_ATTACHMENT_LOAD_OP_LOAD: u32 = 0;
 pub(super) const VK_PIPELINE_BIND_POINT_COMPUTE: u32 = 1;
@@ -778,10 +779,10 @@ pub(super) const fn d3d12_stencil_op_to_vk(op: u32) -> u32 {
 pub(super) fn dxgi_to_vk_image_format(dxgi_format: u32, is_depth: bool) -> u32 {
     if is_depth {
         match dxgi_format {
-            53 | 55 => return 124,                  // VK_FORMAT_D16_UNORM
-            39 | 40 => return VK_FORMAT_D32_SFLOAT, // VK_FORMAT_D32_SFLOAT
-            44 | 45 => return 129,                  // VK_FORMAT_D24_UNORM_S8_UINT
-            19 | 20 => return 130,                  // VK_FORMAT_D32_SFLOAT_S8_UINT
+            53 | 55 | 56 => return 124,             // VK_FORMAT_D16_UNORM
+            39..=41 => return VK_FORMAT_D32_SFLOAT, // VK_FORMAT_D32_SFLOAT
+            44..=47 => return 129,                  // VK_FORMAT_D24_UNORM_S8_UINT
+            19..=22 => return 130,                  // VK_FORMAT_D32_SFLOAT_S8_UINT
             _ => {}
         }
     }
@@ -827,11 +828,11 @@ pub(super) fn dxgi_to_vk_image_format(dxgi_format: u32, is_depth: bool) -> u32 {
         1 | 2 => VK_FORMAT_R32G32B32A32_SFLOAT,
         3 => 107, // VK_FORMAT_R32G32B32A32_UINT
         4 => 108, // VK_FORMAT_R32G32B32A32_SINT
-        39 | 41 => VK_FORMAT_R32_SFLOAT,
+        39 | 41 | 21 => VK_FORMAT_R32_SFLOAT,
         40 => VK_FORMAT_D32_SFLOAT,
-        44 | 45 => 129, // VK_FORMAT_D24_UNORM_S8_UINT
+        44..=46 => 129, // VK_FORMAT_D24_UNORM_S8_UINT
         19 | 20 => 130, // VK_FORMAT_D32_SFLOAT_S8_UINT
-        42 => VK_FORMAT_R32_UINT,
+        22 | 42 | 47 => VK_FORMAT_R32_UINT,
         43 => VK_FORMAT_R32_SFLOAT - 1, // VK_FORMAT_R32_SINT (99)
         70 | 71 => 133,                 // VK_FORMAT_BC1_RGBA_UNORM_BLOCK
         72 => 134,                      // VK_FORMAT_BC1_RGBA_SRGB_BLOCK
@@ -1023,6 +1024,7 @@ pub(super) fn d3d12_topology_to_vk(topo: u32) -> u32 {
 pub(super) fn decode_d3d12_shader_4_component_mapping(mapping: u32, dxgi_format: u32) -> [u32; 4] {
     let eff_mapping = if mapping == 0 { 0x1688 } else { mapping };
     let is_a8 = dxgi_format == 65;
+    let is_stencil_g = matches!(dxgi_format, 22 | 47);
     let is_bgrx = matches!(dxgi_format, 88 | 93);
     let mut out = [0u32; 4];
     for (i, dst) in out.iter_mut().enumerate() {
@@ -1031,6 +1033,15 @@ pub(super) fn decode_d3d12_shader_4_component_mapping(mapping: u32, dxgi_format:
             match sel {
                 0 | 1 | 2 | 4 => VK_COMPONENT_SWIZZLE_ZERO,
                 3 => VK_COMPONENT_SWIZZLE_R,
+                5 => VK_COMPONENT_SWIZZLE_ONE,
+                _ => VK_COMPONENT_SWIZZLE_IDENTITY,
+            }
+        } else if is_stencil_g {
+            // D3D12 X24_TYPELESS_G8_UINT / X32_TYPELESS_G8X24_UINT exposes stencil on component 1 (.g),
+            // whereas Vulkan VK_IMAGE_ASPECT_STENCIL_BIT views expose stencil on component 0 (.r).
+            match sel {
+                1 => VK_COMPONENT_SWIZZLE_R,
+                0 | 2 | 3 | 4 => VK_COMPONENT_SWIZZLE_ZERO,
                 5 => VK_COMPONENT_SWIZZLE_ONE,
                 _ => VK_COMPONENT_SWIZZLE_IDENTITY,
             }

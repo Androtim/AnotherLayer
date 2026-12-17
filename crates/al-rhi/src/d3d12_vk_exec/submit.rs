@@ -1,15 +1,17 @@
 //! Queue resolution, timeline fence tracking, command buffer recording & submission,
 //! and batch retirement for [`super::D3d12VkExecutor`].
 
-use super::barriers::transition_image_layout_for_queue;
+use super::barriers::{
+    image_barrier_aspect_mask, srv_image_layout_for_res, transition_image_layout_for_queue,
+};
 use super::descriptors::{for_each_srv_texture_id, for_each_storage_image_id};
 use super::ffi::{
     encode_dxgi_clear_texel, vk_format_has_stencil, VkClearAttachment, VkClearDepthStencilValue,
     VkClearRect, VkConditionalRenderingBeginInfoEXT, VkDescriptorPool, VkImageCopy, VkImageResolve,
     VK_ATTACHMENT_LOAD_OP_LOAD, VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT,
-    VK_IMAGE_ASPECT_STENCIL_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_INDEX_TYPE_UINT16,
-    VK_INDEX_TYPE_UINT32, VK_PIPELINE_BIND_POINT_COMPUTE, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-    VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT,
+    VK_IMAGE_ASPECT_STENCIL_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+    VK_INDEX_TYPE_UINT16, VK_INDEX_TYPE_UINT32, VK_PIPELINE_BIND_POINT_COMPUTE,
+    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT,
 };
 use super::memory::GpuBufferRes;
 use super::timestamps::{
@@ -603,9 +605,49 @@ impl D3d12VkExecutor {
         let mut cur_vbs: BTreeMap<u32, (u64, u64, u32)> = BTreeMap::new();
         let mut cur_ib: Option<(u64, u64, u32)> = None;
         let mut clear_staging_cache: BTreeMap<(u64, [u32; 4], u32), VkBuffer> = BTreeMap::new();
+        let (eb_queue, eb_caps) = self.enhanced_barrier_queue_and_caps(queue_kind);
+        let mut enhanced_translator =
+            crate::enhanced_barriers::EnhancedBarrierTranslator::new(eb_queue, eb_caps);
 
         for command in commands {
             match command {
+                D3d12ExecCommand::EnhancedBarriers(barriers) => {
+                    if in_render_pass {
+                        self.end_render_pass_with_queries(
+                            vk_cmd,
+                            &mut in_render_pass,
+                            &mut active_occlusion_queries,
+                        );
+                    }
+                    self.execute_enhanced_barriers(
+                        &mut enhanced_translator,
+                        vk_cmd,
+                        queue_kind,
+                        barriers,
+                        &mut vk_barriers,
+                    );
+                }
+                D3d12ExecCommand::ResourceBarrier {
+                    resource_id,
+                    before,
+                    after,
+                } => {
+                    if in_render_pass {
+                        self.end_render_pass_with_queries(
+                            vk_cmd,
+                            &mut in_render_pass,
+                            &mut active_occlusion_queries,
+                        );
+                    }
+                    self.execute_legacy_resource_barrier(
+                        vk_cmd,
+                        queue_kind,
+                        *resource_id,
+                        *before,
+                        *after,
+                        &mut vk_barriers,
+                    );
+                }
                 D3d12ExecCommand::SetRenderTargets { rtvs, dsv } => {
                     if in_render_pass {
                         self.end_render_pass_with_queries(
@@ -1624,13 +1666,32 @@ impl D3d12VkExecutor {
                     for_each_srv_texture_id(bindings, |id| srv_ids.push(id));
                     let mut uav_img_ids = Vec::new();
                     for_each_storage_image_id(bindings, |id| uav_img_ids.push(id));
-                    let need_srv_transition = srv_ids.iter().any(|id| {
-                        self.images.get(id).is_some_and(|i| {
-                            i.current_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                        })
+                    let srv_only_ids: Vec<u64> = srv_ids
+                        .iter()
+                        .copied()
+                        .filter(|id| !uav_img_ids.contains(id))
+                        .collect();
+                    let need_srv_transition = srv_only_ids.iter().any(|id| {
+                        self.images
+                            .get(id)
+                            .is_some_and(|i| i.current_layout != srv_image_layout_for_res(i))
+                    });
+                    let dsv_is_sampled_srv =
+                        cur_dsv.is_some_and(|dsv| srv_only_ids.contains(&dsv.resource_id));
+                    let need_dsv_transition = cur_dsv.is_some_and(|dsv| {
+                        let dsv_target_layout = if dsv_is_sampled_srv {
+                            VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                        } else {
+                            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                        };
+                        self.images
+                            .get(&dsv.resource_id)
+                            .is_some_and(|i| i.current_layout != dsv_target_layout)
                     });
                     let need_uav_transition = !uav_img_ids.is_empty();
-                    if (need_srv_transition || need_uav_transition) && in_render_pass {
+                    if (need_srv_transition || need_uav_transition || need_dsv_transition)
+                        && in_render_pass
+                    {
                         self.end_render_pass_with_queries(
                             vk_cmd,
                             &mut in_render_pass,
@@ -1641,7 +1702,7 @@ impl D3d12VkExecutor {
                         self.transition_srv_textures_to_shader_read(
                             vk_cmd,
                             queue_kind,
-                            &srv_ids,
+                            &srv_only_ids,
                             &mut vk_barriers,
                         );
                         if !uav_img_ids.is_empty() {
@@ -1739,6 +1800,11 @@ impl D3d12VkExecutor {
                     let mut depth_format = 0u32;
                     let (depth_att, stencil_att) = if let Some(dsv) = cur_dsv {
                         let dsv_id = dsv.resource_id;
+                        let dsv_layout = if dsv_is_sampled_srv {
+                            VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                        } else {
+                            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                        };
                         let (fmt, w, h, base, bl, lc, sc_cnt) = {
                             let img = self.images.get_mut(&dsv_id).ok_or_else(|| {
                                 AlError::invalid_input(
@@ -1751,7 +1817,7 @@ impl D3d12VkExecutor {
                                     &self.vk_dev,
                                     vk_cmd,
                                     img,
-                                    VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                    dsv_layout,
                                     queue_kind,
                                     &mut vk_barriers,
                                 );
@@ -1799,7 +1865,7 @@ impl D3d12VkExecutor {
                                 s_type: VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_VAL,
                                 p_next: ptr::null(),
                                 image_view: st_view,
-                                image_layout: VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                image_layout: dsv_layout,
                                 resolve_mode: 0,
                                 resolve_image_view: 0,
                                 resolve_image_layout: 0,
@@ -1821,7 +1887,7 @@ impl D3d12VkExecutor {
                                 s_type: VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_VAL,
                                 p_next: ptr::null(),
                                 image_view: depth_view,
-                                image_layout: VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                image_layout: dsv_layout,
                                 resolve_mode: 0,
                                 resolve_image_view: 0,
                                 resolve_image_layout: 0,
@@ -2171,6 +2237,21 @@ impl D3d12VkExecutor {
             &mut in_render_pass,
             &mut active_occlusion_queries,
         );
+        if enhanced_translator.pending_split_count() > 0 {
+            let mut batch = enhanced_translator.flush_pending_splits();
+            let vk_to_id = self
+                .images
+                .iter()
+                .map(|(&id, img)| (img.image, id))
+                .collect();
+            self.flush_translated_barrier_batch(
+                vk_cmd,
+                queue_kind,
+                &mut batch,
+                &vk_to_id,
+                &mut vk_barriers,
+            );
+        }
         Ok((
             draw_calls,
             compute_dispatches,
@@ -2190,8 +2271,8 @@ impl D3d12VkExecutor {
     ) -> Result<(), AlError> {
         let mut uav_ids = Vec::new();
         for_each_storage_image_id(bindings, |id| uav_ids.push(id));
-        for rid in uav_ids {
-            if let Some(img) = self.images.get_mut(&rid) {
+        for rid in &uav_ids {
+            if let Some(img) = self.images.get_mut(rid) {
                 transition_image_layout_for_queue(
                     &self.vk_dev,
                     vk_cmd,
@@ -2203,7 +2284,11 @@ impl D3d12VkExecutor {
             }
         }
         let mut srv_ids = Vec::new();
-        for_each_srv_texture_id(bindings, |id| srv_ids.push(id));
+        for_each_srv_texture_id(bindings, |id| {
+            if !uav_ids.contains(&id) {
+                srv_ids.push(id);
+            }
+        });
         self.transition_srv_textures_to_shader_read(vk_cmd, queue_kind, &srv_ids, vk_barriers);
         self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, vk_barriers);
         let (pipe, pipe_layout, set_layout, binding_defs) = {
@@ -2291,6 +2376,7 @@ impl D3d12VkExecutor {
                 s.mip_levels,
                 s.is_depth,
                 s.image_type,
+                s.vk_format,
             )
         };
         let dst_meta = {
@@ -2312,6 +2398,7 @@ impl D3d12VkExecutor {
                 d.mip_levels,
                 d.is_depth,
                 d.image_type,
+                d.vk_format,
             )
         };
         let sm = src_mip.min(src_meta.5.saturating_sub(1));
@@ -2366,22 +2453,14 @@ impl D3d12VkExecutor {
         }
         let ic = VkImageCopy {
             src_subresource: VkImageSubresourceLayers {
-                aspect_mask: if src_meta.6 {
-                    VK_IMAGE_ASPECT_DEPTH_BIT
-                } else {
-                    VK_IMAGE_ASPECT_COLOR_BIT
-                },
+                aspect_mask: image_barrier_aspect_mask(src_meta.6, src_meta.8),
                 mip_level: sm,
                 base_array_layer: src_base_layer,
                 layer_count: 1,
             },
             src_offset: [src_offset[0] as i32, src_offset[1] as i32, src_z as i32],
             dst_subresource: VkImageSubresourceLayers {
-                aspect_mask: if dst_meta.6 {
-                    VK_IMAGE_ASPECT_DEPTH_BIT
-                } else {
-                    VK_IMAGE_ASPECT_COLOR_BIT
-                },
+                aspect_mask: image_barrier_aspect_mask(dst_meta.6, dst_meta.8),
                 mip_level: dm,
                 base_array_layer: dst_base_layer,
                 layer_count: 1,
@@ -2481,20 +2560,31 @@ impl D3d12VkExecutor {
         dst_box: Option<[u32; 6]>,
         wrote_gpu_work: &mut bool,
     ) -> Result<(), AlError> {
-        let Some((img_handle, dxgi_fmt, iw, ih, idepth, ilayers, imips, is_depth, img_type)) =
-            self.images.get(&dst_id).map(|i| {
-                (
-                    i.image,
-                    i.dxgi_format,
-                    i.width,
-                    i.height,
-                    i.depth,
-                    i.array_layers,
-                    i.mip_levels,
-                    i.is_depth,
-                    i.image_type,
-                )
-            })
+        let Some((
+            img_handle,
+            dxgi_fmt,
+            vk_fmt,
+            iw,
+            ih,
+            idepth,
+            ilayers,
+            imips,
+            is_depth,
+            img_type,
+        )) = self.images.get(&dst_id).map(|i| {
+            (
+                i.image,
+                i.dxgi_format,
+                i.vk_format,
+                i.width,
+                i.height,
+                i.depth,
+                i.array_layers,
+                i.mip_levels,
+                i.is_depth,
+                i.image_type,
+            )
+        })
         else {
             return Ok(());
         };
@@ -2564,7 +2654,7 @@ impl D3d12VkExecutor {
                 stencil: color_bits[1],
             };
             let range = VkImageSubresourceRange {
-                aspect_mask: VK_IMAGE_ASPECT_DEPTH_BIT,
+                aspect_mask: image_barrier_aspect_mask(true, vk_fmt),
                 base_mip_level: base,
                 level_count: 1,
                 base_array_layer: base_layer,
@@ -2647,6 +2737,33 @@ impl D3d12VkExecutor {
         }
         let src_sc = self.images.get(&src_id).map_or(1, |s| s.sample_count);
         let dst_sc = self.images.get(&dst_id).map_or(1, |d| d.sample_count);
+        let src_is_depth = self.images.get(&src_id).is_some_and(|s| s.is_depth);
+        let dst_is_depth = self.images.get(&dst_id).is_some_and(|d| d.is_depth);
+        if src_is_depth || dst_is_depth {
+            if src_sc == dst_sc && src_is_depth == dst_is_depth {
+                let ext = if extent[0] > 0 && extent[1] > 0 {
+                    Some([extent[0], extent[1], 1])
+                } else {
+                    None
+                };
+                self.record_copy_image_region(
+                    vk_cmd,
+                    queue_kind,
+                    vk_barriers,
+                    dst_id,
+                    dst_mip,
+                    dst_array_slice,
+                    [dst_offset[0], dst_offset[1], 0],
+                    src_id,
+                    src_mip,
+                    src_array_slice,
+                    [src_offset[0], src_offset[1], 0],
+                    ext,
+                    wrote_gpu_work,
+                );
+            }
+            return;
+        }
         if src_sc <= 1 || dst_sc > 1 {
             let ext = if extent[0] > 0 && extent[1] > 0 {
                 Some([extent[0], extent[1], 1])

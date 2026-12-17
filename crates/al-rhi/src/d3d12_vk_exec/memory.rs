@@ -390,7 +390,13 @@ impl D3d12VkExecutor {
             is_depth,
             is_rtv,
         } = params;
-        let vk_format = dxgi_to_vk_image_format(dxgi_format, is_depth);
+        let mut vk_format = dxgi_to_vk_image_format(dxgi_format, is_depth);
+        if vk_format == 129
+            && (self.vk_dev.optimal_tiling_features(129) & (0x0000_0001 | 0x0000_0200))
+                != (0x0000_0001 | 0x0000_0200)
+        {
+            vk_format = 130; // Fall back from D24_UNORM_S8_UINT to D32_SFLOAT_S8_UINT when unsupported.
+        }
         let effective_depth = matches!(vk_format, 124..=130);
         let is_sparse = (create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) != 0;
         let image_type = match dimension {
@@ -1864,10 +1870,8 @@ impl D3d12VkExecutor {
         } else {
             level_count.min(max_avail)
         };
-        let aspect = aspect_override.unwrap_or(if img.is_depth {
-            VK_IMAGE_ASPECT_DEPTH_BIT
-        } else {
-            VK_IMAGE_ASPECT_COLOR_BIT
+        let aspect = aspect_override.unwrap_or_else(|| {
+            super::barriers::image_barrier_aspect_mask(img.is_depth, img.vk_format)
         });
         let (view_type, base_layer, layer_count) =
             if is_3d_view && img.image_type == VK_IMAGE_TYPE_3D {

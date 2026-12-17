@@ -120,6 +120,14 @@ const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: u32 = 1_000_059_000;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2: u32 = 1_000_059_001;
 pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2: u32 = 1_000_059_006;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES: u32 = 1_000_071_004;
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct VkFormatProperties {
+    pub(crate) linear_tiling_features: VkFlags,
+    pub(crate) optimal_tiling_features: VkFlags,
+    pub(crate) buffer_features: VkFlags,
+}
+
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceSubgroupProperties.html
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES: u32 = 1_000_094_000;
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceSubgroupSizeControlProperties.html
@@ -1190,6 +1198,8 @@ type FnEnumerateDeviceExtensionProperties = unsafe extern "system" fn(
 ) -> VkResult;
 type FnGetPhysicalDeviceMemoryProperties2 =
     unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceMemoryProperties2);
+type FnGetPhysicalDeviceFormatProperties =
+    unsafe extern "system" fn(VkPhysicalDevice, u32, *mut VkFormatProperties);
 type FnCreateDevice = unsafe extern "system" fn(
     VkPhysicalDevice,
     *const VkDeviceCreateInfo,
@@ -1302,6 +1312,8 @@ type FnCmdPipelineBarrier = unsafe extern "system" fn(
     u32,
     *const VkImageMemoryBarrier,
 );
+pub(crate) type FnCmdPipelineBarrier2 =
+    unsafe extern "system" fn(VkCommandBuffer, *const crate::enhanced_barriers::VkDependencyInfo);
 type FnCmdClearColorImage = unsafe extern "system" fn(
     VkCommandBuffer,
     VkImage,
@@ -1342,7 +1354,7 @@ type FnCreatePipelineLayout = unsafe extern "system" fn(
     *mut VkPipelineLayout,
 ) -> VkResult;
 type FnDestroyPipelineLayout = unsafe extern "system" fn(VkDevice, VkPipelineLayout, *const c_void);
-type FnCreateGraphicsPipelines = unsafe extern "system" fn(
+pub(crate) type FnCreateGraphicsPipelines = unsafe extern "system" fn(
     VkDevice,
     u64,
     u32,
@@ -1595,6 +1607,7 @@ pub(crate) struct InstanceFns {
         FnGetPhysicalDeviceQueueFamilyProperties,
     pub(crate) enumerate_device_extension_properties: FnEnumerateDeviceExtensionProperties,
     pub(crate) get_physical_device_memory_properties2: FnGetPhysicalDeviceMemoryProperties2,
+    pub(crate) get_physical_device_format_properties: FnGetPhysicalDeviceFormatProperties,
     pub(crate) create_device: FnCreateDevice,
     pub(crate) get_device_proc_addr: FnGetDeviceProcAddr,
 }
@@ -1636,6 +1649,7 @@ pub(crate) struct DeviceFns {
     pub(crate) map_memory: FnMapMemory,
     pub(crate) unmap_memory: FnUnmapMemory,
     pub(crate) cmd_pipeline_barrier: FnCmdPipelineBarrier,
+    pub(crate) cmd_pipeline_barrier2: Option<FnCmdPipelineBarrier2>,
     pub(crate) cmd_clear_color_image: FnCmdClearColorImage,
     pub(crate) cmd_copy_buffer: FnCmdCopyBuffer,
     pub(crate) cmd_copy_buffer_to_image: FnCmdCopyBufferToImage,
@@ -1790,6 +1804,8 @@ pub(crate) fn create_instance_and_fns_with_extensions(
                 .instance_proc(instance, b"vkEnumerateDeviceExtensionProperties\0")?,
             get_physical_device_memory_properties2: loader
                 .instance_proc(instance, b"vkGetPhysicalDeviceMemoryProperties2\0")?,
+            get_physical_device_format_properties: loader
+                .instance_proc(instance, b"vkGetPhysicalDeviceFormatProperties\0")?,
             create_device: loader.instance_proc(instance, b"vkCreateDevice\0")?,
             get_device_proc_addr: loader.instance_proc(instance, b"vkGetDeviceProcAddr\0")?,
         })
@@ -2292,6 +2308,9 @@ impl DeviceFns {
             map_memory: device_proc(gdpa, device, b"vkMapMemory\0")?,
             unmap_memory: device_proc(gdpa, device, b"vkUnmapMemory\0")?,
             cmd_pipeline_barrier: device_proc(gdpa, device, b"vkCmdPipelineBarrier\0")?,
+            cmd_pipeline_barrier2: device_proc(gdpa, device, b"vkCmdPipelineBarrier2\0")
+                .or_else(|_| device_proc(gdpa, device, b"vkCmdPipelineBarrier2KHR\0"))
+                .ok(),
             cmd_clear_color_image: device_proc(gdpa, device, b"vkCmdClearColorImage\0")?,
             cmd_copy_buffer: device_proc(gdpa, device, b"vkCmdCopyBuffer\0")?,
             cmd_copy_buffer_to_image: device_proc(gdpa, device, b"vkCmdCopyBufferToImage\0")?,
@@ -3194,6 +3213,19 @@ impl VulkanDevice {
     #[must_use]
     pub(crate) const fn device_fns(&self) -> &DeviceFns {
         &self.device_fns
+    }
+
+    #[must_use]
+    pub(crate) fn optimal_tiling_features(&self, vk_format: u32) -> VkFlags {
+        let mut props = VkFormatProperties::default();
+        unsafe {
+            (self.instance_fns.get_physical_device_format_properties)(
+                self.physical_device,
+                vk_format,
+                &mut props,
+            );
+        }
+        props.optimal_tiling_features
     }
 
     #[must_use]

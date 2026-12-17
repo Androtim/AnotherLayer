@@ -34,7 +34,7 @@ const TRAILER_SHA256_BYTES: usize = 32;
 
 /// Default compiler version tag embedded in persistent DXBC/DXIL -> SPIR-V cache keys.
 pub const DEFAULT_EXEC_SHADER_COMPILER_TAG: &str =
-    concat!("al-rhi-exec-", env!("CARGO_PKG_VERSION"), "-entry100c");
+    concat!("al-rhi-exec-", env!("CARGO_PKG_VERSION"), "-entry107a");
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -140,6 +140,10 @@ pub struct ExecCacheStats {
     pub spirv_cache_hits: u64,
     pub spirv_cache_misses: u64,
     pub corrupt_evictions: u64,
+    pub pso_prewarm_submitted: u64,
+    pub pso_prewarm_hits: u64,
+    pub pso_prewarm_manifest_loaded: bool,
+    pub pso_prewarm_manifest_entries: u64,
 }
 
 /// Zero-dependency, atomic on-disk cache manager for [`super::D3d12VkExecutor`].
@@ -171,6 +175,19 @@ impl ExecDiskCache {
     #[must_use]
     pub fn pipeline_cache_path(&self, key: &PipelineCacheDeviceKey) -> PathBuf {
         self.root.join("pipelines").join(key.file_name())
+    }
+
+    /// Returns the file path for the persistent `ALPW` PSO warm-up manifest matching `key`.
+    #[must_use]
+    pub fn prewarm_manifest_path(&self, key: &PipelineCacheDeviceKey) -> PathBuf {
+        let file = format!(
+            "alpw_{:04x}_{:04x}_{:08x}_{}.alpw",
+            key.vendor_id,
+            key.device_id,
+            key.driver_version,
+            key.uuid_hex()
+        );
+        self.root.join("pipelines").join(file)
     }
 
     /// Loads and verifies a persisted `VkPipelineCache` blob for `key`.

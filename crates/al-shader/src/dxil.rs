@@ -4802,7 +4802,7 @@ impl<'a> DxilSpirvCtx<'a> {
         SpvEmitter::inst(
             &mut spv.types_globals,
             OP_TYPE_IMAGE,
-            &[t_img2d, t_f32, 1, 0, 0, 0, 1, 0],
+            &[t_img2d, t_f32, 1, 2, 0, 0, 1, 0],
         );
         SpvEmitter::inst(&mut spv.types_globals, OP_TYPE_SAMPLER, &[t_sampler]);
         SpvEmitter::inst(
@@ -5278,11 +5278,13 @@ impl<'a> DxilSpirvCtx<'a> {
             self.spv.cap(CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT);
         }
         let sampled = if is_uav { 2 } else { 1 };
+        // Use Depth=2 ("no indication") for sampled images so both normal Sample and Dref SampleCmp ops validate cleanly.
+        let depth_op = if is_uav { 0 } else { 2 };
         let id = self.spv.alloc();
         SpvEmitter::inst(
             &mut self.spv.types_globals,
             OP_TYPE_IMAGE,
-            &[id, comp_ty, dim, 0, arrayed, ms, sampled, img_fmt],
+            &[id, comp_ty, dim, depth_op, arrayed, ms, sampled, img_fmt],
         );
         self.image_types.insert(key, id);
         id
@@ -18674,5 +18676,225 @@ mod tests {
                 .any(|(op, ops)| *op == OP_CONSTANT && ops.get(2) == Some(&0xFF80_0000)),
             "expected -Infinity float constant 0xFF800000 for log(0)"
         );
+    }
+
+    #[test]
+    fn dxil_depth_sample_and_sample_cmp_share_depth2_image_and_validate() {
+        let mut values = Vec::<LlvmValue>::new();
+        let mut push_int = |v: u64, ty: usize| -> usize {
+            let id = values.len();
+            values.push(LlvmValue {
+                ty,
+                name: None,
+                kind: LlvmValueKind::Constant {
+                    ty,
+                    val: LlvmConstant::Int(v),
+                },
+            });
+            id
+        };
+        let push_f32 = |vals: &mut Vec<LlvmValue>, f: f32| -> usize {
+            let id = vals.len();
+            vals.push(LlvmValue {
+                ty: 4,
+                name: None,
+                kind: LlvmValueKind::Constant {
+                    ty: 4,
+                    val: LlvmConstant::FloatBits(f.to_bits()),
+                },
+            });
+            id
+        };
+        let c_false = push_int(0, 1);
+        let op_create = push_int(u64::from(DXOP_CREATE_HANDLE), 3);
+        let op_sample = push_int(u64::from(DXOP_SAMPLE), 3);
+        let op_cmp = push_int(u64::from(DXOP_SAMPLE_CMP), 3);
+        let op_cmp_lz = push_int(u64::from(DXOP_SAMPLE_CMP_LZ), 3);
+        let op_store = push_int(u64::from(DXOP_STORE_OUTPUT), 3);
+        let c0 = push_int(0, 3);
+        let c3 = push_int(3, 3);
+        let f_half = push_f32(&mut values, 0.5);
+        let undef_i = values.len();
+        values.push(LlvmValue {
+            ty: 3,
+            name: None,
+            kind: LlvmValueKind::Constant {
+                ty: 3,
+                val: LlvmConstant::Undef,
+            },
+        });
+        let types = vec![
+            LlvmType::Void,        // 0
+            LlvmType::Integer(1),  // 1
+            LlvmType::Integer(8),  // 2
+            LlvmType::Integer(32), // 3
+            LlvmType::Float,       // 4
+            LlvmType::Struct {
+                name: None,
+                is_packed: false,
+                fields: vec![4, 4, 4, 4, 3],
+            }, // 5: ResRet.f32
+        ];
+        let mut next_vid = values.len();
+        let mut alloc_inst = |ty: usize| -> usize {
+            let id = next_vid;
+            next_vid += 1;
+            values.push(LlvmValue {
+                ty,
+                name: None,
+                kind: LlvmValueKind::Inst { ty },
+            });
+            id
+        };
+        let h_tex = alloc_inst(0);
+        let h_smp_norm = alloc_inst(0);
+        let h_smp_cmp = alloc_inst(0);
+        let r_samp = alloc_inst(5);
+        let r_cmp = alloc_inst(5);
+        let r_cmp_lz = alloc_inst(5);
+        let call = |res_id: Option<usize>, ret_ty: usize, callee: &str, args: Vec<usize>| {
+            IrInstruction::Call {
+                res_id,
+                ret_ty,
+                callee_id: 0,
+                callee_name: callee.to_owned(),
+                args,
+            }
+        };
+        let blk = vec![
+            call(
+                Some(h_tex),
+                0,
+                "dx.op.createHandle",
+                vec![op_create, c0, c0, c0, c_false],
+            ),
+            call(
+                Some(h_smp_norm),
+                0,
+                "dx.op.createHandle",
+                vec![op_create, c3, c0, c0, c_false],
+            ),
+            call(
+                Some(h_smp_cmp),
+                0,
+                "dx.op.createHandle",
+                vec![op_create, c3, c0, c0, c_false],
+            ),
+            call(
+                Some(r_samp),
+                5,
+                "dx.op.sample.f32",
+                vec![
+                    op_sample, h_tex, h_smp_norm, f_half, f_half, undef_i, undef_i, undef_i,
+                    undef_i, undef_i, undef_i,
+                ],
+            ),
+            call(
+                Some(r_cmp),
+                5,
+                "dx.op.sampleCmp.f32",
+                vec![
+                    op_cmp, h_tex, h_smp_cmp, f_half, f_half, undef_i, undef_i, undef_i, undef_i,
+                    undef_i, f_half, undef_i,
+                ],
+            ),
+            call(
+                Some(r_cmp_lz),
+                5,
+                "dx.op.sampleCmpLevelZero.f32",
+                vec![
+                    op_cmp_lz, h_tex, h_smp_cmp, f_half, f_half, undef_i, undef_i, undef_i,
+                    undef_i, undef_i, f_half,
+                ],
+            ),
+            call(
+                None,
+                0,
+                "dx.op.storeOutput.f32",
+                vec![op_store, c0, c0, c0, f_half],
+            ),
+            IrInstruction::Ret { val: None },
+        ];
+        let mut module = ParsedDxilModule {
+            stage: ShaderStage::Fragment,
+            sm_major: 6,
+            sm_minor: 0,
+            workgroup_size: [1, 1, 1],
+            types,
+            module_values: Vec::new(),
+            metadata: Vec::new(),
+            named_metadata: BTreeMap::new(),
+            gs_state: None,
+            ms_state: None,
+            as_state: None,
+            inputs: Vec::new(),
+            outputs: vec![DxilSigElem {
+                sig_id: 0,
+                semantic_name: "SV_TARGET".to_owned(),
+                semantic_index: 0,
+                sys_val_kind: 0,
+                comp_type: 3,
+                rows: 1,
+                cols: 4,
+                start_row: 0,
+                start_col: 0,
+            }],
+            prim_outputs: Vec::new(),
+            resources: vec![
+                DxilResDesc {
+                    class: DxilResClass::Srv,
+                    range_id: 0,
+                    global_val_id: None,
+                    reg: 0,
+                    space: 0,
+                    range_size: 1,
+                    shape: 2, // Texture2D
+                    elem_type: 9,
+                    stride_bytes: 4,
+                },
+                DxilResDesc {
+                    class: DxilResClass::Sampler,
+                    range_id: 0,
+                    global_val_id: None,
+                    reg: 0,
+                    space: 0,
+                    range_size: 1,
+                    shape: 14,
+                    elem_type: 0,
+                    stride_bytes: 0,
+                },
+            ],
+            entry_function: Some(ParsedFunction {
+                fn_val_id: 0,
+                name: "main".to_owned(),
+                fn_ty: 0,
+                values,
+                blocks: vec![blk],
+            }),
+        };
+        let func = module.entry_function.take().unwrap();
+        let mut ctx = DxilSpirvCtx::new(&module);
+        ctx.lower_function(&func)
+            .expect("lower sample + sampleCmp + sampleCmpLevelZero");
+        let words = ctx.spv.finish();
+        validate_spirv(&words).expect("valid SPIR-V for depth sampleCmp");
+
+        let insts = decode_spv_insts(&words);
+        assert!(
+            insts
+                .iter()
+                .any(|(op, ops)| *op == OP_TYPE_IMAGE && ops.get(3) == Some(&2)),
+            "expected sampled OpTypeImage Depth=2 for DXIL Texture2D"
+        );
+        for req_op in [
+            OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+            OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD,
+            OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD,
+        ] {
+            assert!(
+                insts.iter().any(|(op, _)| *op == req_op),
+                "missing DXIL shadow SPIR-V opcode {req_op}"
+            );
+        }
     }
 }

@@ -79,6 +79,7 @@ pub(super) struct SamplerKey {
     pub mip_lod_bias_bits: u32,
     pub max_anisotropy: u32,
     pub comparison_func: u32,
+    pub border_color: u32,
     pub min_lod_bits: u32,
     pub max_lod_bits: u32,
 }
@@ -259,6 +260,7 @@ impl D3d12VkExecutor {
             mip_lod_bias: 0.0,
             max_anisotropy: 1,
             comparison_func: 1,
+            border_color: 0,
             min_lod: 0.0,
             max_lod: 1000.0,
         })?;
@@ -306,12 +308,14 @@ impl D3d12VkExecutor {
             mip_lod_bias,
             max_anisotropy,
             comparison_func,
+            border_color,
             min_lod,
             max_lod,
         } = *samp
         else {
             return Ok(self.default_sampler);
         };
+        let eff_border_color = if border_color <= 5 { border_color } else { 0 };
         let key = SamplerKey {
             filter,
             address_u,
@@ -320,6 +324,7 @@ impl D3d12VkExecutor {
             mip_lod_bias_bits: mip_lod_bias.to_bits(),
             max_anisotropy,
             comparison_func,
+            border_color: eff_border_color,
             min_lod_bits: min_lod.to_bits(),
             max_lod_bits: max_lod.to_bits(),
         };
@@ -329,7 +334,7 @@ impl D3d12VkExecutor {
         let mipmap_mode = u32::from((filter & 0x1) != 0);
         let mag_filter = u32::from(((filter >> 2) & 0x3) != 0);
         let min_filter = u32::from(((filter >> 4) & 0x3) != 0);
-        let compare_enable = u32::from((filter & 0x80) != 0);
+        let compare_enable = u32::from((filter & 0x80) != 0 && comparison_func != 0);
         let aniso_enable = u32::from((filter & 0x40) != 0 && max_anisotropy > 1);
         let ci = VkSamplerCreateInfo {
             s_type: VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
@@ -348,7 +353,7 @@ impl D3d12VkExecutor {
             compare_op: d3d12_cmp_to_vk(comparison_func),
             min_lod: min_lod.clamp(0.0, 1000.0),
             max_lod: max_lod.clamp(min_lod.clamp(0.0, 1000.0), 1000.0),
-            border_color: 0,
+            border_color: eff_border_color,
             unnormalized_coordinates: 0,
         };
         let mut handle: VkSampler = VK_NULL_HANDLE;
@@ -888,8 +893,8 @@ impl D3d12VkExecutor {
                                     array_size,
                                 },
                             ) => {
-                                let view = if self.images.contains_key(resource_id) {
-                                    self.get_or_create_srv_view_for_id(
+                                let (view, layout) = if self.images.contains_key(resource_id) {
+                                    let v = self.get_or_create_srv_view_for_id(
                                         *resource_id,
                                         *dxgi_format,
                                         *view_dimension,
@@ -898,10 +903,18 @@ impl D3d12VkExecutor {
                                         *mip_levels,
                                         *first_array_slice,
                                         *array_size,
-                                    )?
+                                    )?;
+                                    let l = self.images.get(resource_id).map_or(
+                                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                        super::barriers::srv_image_layout_for_res,
+                                    );
+                                    (v, l)
                                 } else {
                                     let dt = self.dummy_tex.as_ref().unwrap();
-                                    *dt.views.values().next().unwrap()
+                                    (
+                                        *dt.views.values().next().unwrap(),
+                                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                    )
                                 };
                                 infos.push((
                                     binding,
@@ -910,7 +923,7 @@ impl D3d12VkExecutor {
                                     InfoKind::Img(VkDescriptorImageInfo {
                                         sampler: 0,
                                         image_view: view,
-                                        image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                        image_layout: layout,
                                     }),
                                 ));
                             }
@@ -1069,7 +1082,7 @@ impl D3d12VkExecutor {
                     infos.push((binding, 0, vk_ty, InfoKind::Buf(info)));
                 }
                 VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE => {
-                    let view = match matched.map(|m| &m.payload) {
+                    let (view, layout) = match matched.map(|m| &m.payload) {
                         Some(D3d12ExecResolvedBinding::TextureSrv {
                             resource_id,
                             most_detailed_mip,
@@ -1079,8 +1092,8 @@ impl D3d12VkExecutor {
                             shader_4_component_mapping,
                             first_array_slice,
                             array_size,
-                        }) if self.images.contains_key(resource_id) => self
-                            .get_or_create_srv_view_for_id(
+                        }) if self.images.contains_key(resource_id) => {
+                            let v = self.get_or_create_srv_view_for_id(
                                 *resource_id,
                                 *dxgi_format,
                                 *view_dimension,
@@ -1089,10 +1102,19 @@ impl D3d12VkExecutor {
                                 *mip_levels,
                                 *first_array_slice,
                                 *array_size,
-                            )?,
+                            )?;
+                            let l = self.images.get(resource_id).map_or(
+                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                super::barriers::srv_image_layout_for_res,
+                            );
+                            (v, l)
+                        }
                         _ => {
                             let dt = self.dummy_tex.as_ref().unwrap();
-                            *dt.views.values().next().unwrap()
+                            (
+                                *dt.views.values().next().unwrap(),
+                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            )
                         }
                     };
                     infos.push((
@@ -1102,7 +1124,7 @@ impl D3d12VkExecutor {
                         InfoKind::Img(VkDescriptorImageInfo {
                             sampler: 0,
                             image_view: view,
-                            image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            image_layout: layout,
                         }),
                     ));
                 }

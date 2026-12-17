@@ -34,15 +34,17 @@ pub use timestamps::{
 pub use types::{
     compile_shader_container_to_spirv, compute_resource_tiling, detect_shader_container_kind,
     dxgi_format_tile_shape, D3d12ExecBatchResult, D3d12ExecBoundSlot, D3d12ExecCommand,
-    D3d12ExecComputePsoSpec, D3d12ExecGraphicsPsoSpec, D3d12ExecHeapSpec, D3d12ExecInputElement,
-    D3d12ExecQueueKind, D3d12ExecRenderTarget, D3d12ExecResolvedBinding, D3d12ExecResolvedQuery,
-    D3d12ExecResourceKind, D3d12ExecResourceSpec, D3d12ExecResourceTiling, D3d12ExecRtAabbGeomSpec,
-    D3d12ExecRtAsInputs, D3d12ExecRtDispatchTableRegion, D3d12ExecRtGeomSpec,
-    D3d12ExecRtHitGroupSpec, D3d12ExecRtPrebuildInfo, D3d12ExecRtPsoSpec, D3d12ExecRtShaderSpec,
-    D3d12ExecRtShaderStage, D3d12ExecRtTriangleGeomSpec, D3d12ExecShaderBindingSpec,
-    D3d12ExecStencilOpDesc, D3d12ExecSubresourceTiling, D3d12ExecTileCoordinate,
-    D3d12ExecTileRange, D3d12ExecTileRangeFlag, D3d12ExecTileRegion, D3d12ExecTileShape,
-    D3d12PackedMipInfo, D3d12ShaderContainerKind, SwapchainEventTuple, AS_SPIRV_BINDING_OFFSET,
+    D3d12ExecComputePsoSpec, D3d12ExecEnhancedBarrier, D3d12ExecEnhancedBufferBarrier,
+    D3d12ExecEnhancedGlobalBarrier, D3d12ExecEnhancedTextureBarrier, D3d12ExecGraphicsPsoSpec,
+    D3d12ExecHeapSpec, D3d12ExecInputElement, D3d12ExecQueueKind, D3d12ExecRenderTarget,
+    D3d12ExecResolvedBinding, D3d12ExecResolvedQuery, D3d12ExecResourceKind, D3d12ExecResourceSpec,
+    D3d12ExecResourceTiling, D3d12ExecRtAabbGeomSpec, D3d12ExecRtAsInputs,
+    D3d12ExecRtDispatchTableRegion, D3d12ExecRtGeomSpec, D3d12ExecRtHitGroupSpec,
+    D3d12ExecRtPrebuildInfo, D3d12ExecRtPsoSpec, D3d12ExecRtShaderSpec, D3d12ExecRtShaderStage,
+    D3d12ExecRtTriangleGeomSpec, D3d12ExecShaderBindingSpec, D3d12ExecStencilOpDesc,
+    D3d12ExecSubresourceTiling, D3d12ExecTileCoordinate, D3d12ExecTileRange,
+    D3d12ExecTileRangeFlag, D3d12ExecTileRegion, D3d12ExecTileShape, D3d12PackedMipInfo,
+    D3d12ShaderContainerKind, SwapchainEventTuple, AS_SPIRV_BINDING_OFFSET,
     D3D12_PACKED_TILE_INDEX, D3D12_STANDARD_TILE_SIZE_BYTES, GS_SPIRV_BINDING_OFFSET,
     PS_SPIRV_BINDING_OFFSET,
 };
@@ -62,10 +64,11 @@ use ffi::{
     VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
 };
 use memory::{ExecMemSlab, GpuBufferRes, GpuHeapRes, GpuImageRes, SparseImageState};
-use pipelines::{CachedComputePipe, CachedGraphicsPsoData, GfxPipelineKey};
+use pipelines::{CachedComputePipe, CachedGraphicsPsoData, ExecGfxPsoCompiler, GfxPipelineKey};
 use submit::{DeferredQueueOp, PendingTimelineSubmit};
 use timestamps::GpuQueryHeapRes;
 
+use crate::pso_prewarm::{PipelineKey, PrewarmConfig, PsoPrewarmer, WarmupManifest};
 use crate::vulkan::{
     VkCommandPool, VkCommandPoolCreateInfo, VkPipeline, VkSemaphore, VulkanDevice,
     VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, VK_NULL_HANDLE, VK_SUCCESS,
@@ -78,7 +81,7 @@ use al_core::{AlError, ErrorKind, FlightRecorder, SubsystemDomain, TelemetryValu
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// Persistent Vulkan 1.4 backend executing real multi-pass D3D12 command lists.
@@ -127,6 +130,9 @@ pub struct D3d12VkExecutor {
     pipeline_cache_key: PipelineCacheDeviceKey,
     disk_cache: ExecDiskCache,
     cache_stats: Mutex<ExecCacheStats>,
+    prewarmer: Arc<PsoPrewarmer<ExecGfxPsoCompiler>>,
+    prewarm_submitted: BTreeSet<PipelineKey>,
+    prewarm_consumed: BTreeSet<PipelineKey>,
     pipelines_compiled_since_flush: usize,
     start_instant: Instant,
 }
@@ -212,6 +218,25 @@ impl D3d12VkExecutor {
         let rt_fns = unsafe { rt::D3d12RtFns::load(&vk_dev) };
         let pipeline_cache =
             create_vk_pipeline_cache(&vk_dev, &fns, &disk_cache, &pipeline_cache_key, &mut stats);
+        let prewarm_compiler = Arc::new(ExecGfxPsoCompiler {
+            vk_device: vk_dev.vk_device(),
+            create_graphics_pipelines: vk_dev.device_fns().create_graphics_pipelines,
+            pipeline_cache,
+            depth_bounds_supported: vk_dev.supports_depth_bounds(),
+            fragment_shading_rate_supported: vk_dev.supports_fragment_shading_rate(),
+        });
+        let prewarmer = Arc::new(PsoPrewarmer::new(
+            prewarm_compiler,
+            PrewarmConfig {
+                max_workers_cap: Some(4),
+                ..PrewarmConfig::default()
+            },
+        )?);
+        let manifest_path = disk_cache.prewarm_manifest_path(&pipeline_cache_key);
+        if let Ok(manifest) = WarmupManifest::load_from_file(&manifest_path) {
+            stats.pso_prewarm_manifest_loaded = true;
+            stats.pso_prewarm_manifest_entries = manifest.entries().len() as u64;
+        }
 
         let mut exec = Self {
             vk_dev,
@@ -253,6 +278,9 @@ impl D3d12VkExecutor {
             pipeline_cache_key,
             disk_cache,
             cache_stats: Mutex::new(stats),
+            prewarmer,
+            prewarm_submitted: BTreeSet::new(),
+            prewarm_consumed: BTreeSet::new(),
             pipelines_compiled_since_flush: 0,
             start_instant: Instant::now(),
         };
@@ -714,7 +742,17 @@ impl D3d12VkExecutor {
 impl Drop for D3d12VkExecutor {
     fn drop(&mut self) {
         let _ = self.wait_all_pending_submissions();
-        if self.pipelines_compiled_since_flush > 0 {
+        let manifest_path = self
+            .disk_cache
+            .prewarm_manifest_path(&self.pipeline_cache_key);
+        let _ = self.prewarmer.save_manifest(&manifest_path);
+        // Join all prewarmer worker threads BEFORE touching VkPipelineCache or shader/layout handles.
+        self.prewarmer.cancel_and_shutdown();
+        let has_unconsumed_prewarm = self.prewarm_submitted.iter().any(|pkey| {
+            !self.prewarm_consumed.contains(pkey)
+                && matches!(self.prewarmer.try_get(*pkey), Some(Ok(_)))
+        });
+        if self.pipelines_compiled_since_flush > 0 || has_unconsumed_prewarm {
             let _ = self.flush_pipeline_cache();
         }
         let sc_ids: Vec<u64> = self.swapchains.keys().copied().collect();
@@ -748,6 +786,13 @@ impl Drop for D3d12VkExecutor {
                     (dfns.destroy_buffer)(dev, b.buffer, ptr::null());
                     if b.owns_memory {
                         (dfns.free_memory)(dev, b.memory, ptr::null());
+                    }
+                }
+            }
+            for &pkey in &self.prewarm_submitted {
+                if !self.prewarm_consumed.contains(&pkey) {
+                    if let Some(Ok(p)) = self.prewarmer.try_get(pkey) {
+                        (dfns.destroy_pipeline)(dev, p, ptr::null());
                     }
                 }
             }
@@ -1185,6 +1230,7 @@ mod tests {
                             mip_lod_bias: 0.0,
                             max_anisotropy: 1,
                             comparison_func: 1,
+                            border_color: 0,
                             min_lod: 0.0,
                             max_lod: 1.0,
                         },
@@ -3138,5 +3184,1014 @@ float4 PSMain() : SV_TARGET { return tint; }
         assert_eq!(layout.binding_remap.get(&1_700_000_000), Some(&1));
         assert_eq!(layout.binding_defs[0], (300_016, 7, 0));
         assert_eq!(layout.binding_defs[1], (1_700_000_000, 6, 1));
+    }
+
+    #[test]
+    fn live_depth_srv_shadow_compare_border_ro_dsv_and_d24s8_stencil() {
+        // Verify stencil .g swizzle remapping to Vulkan .r for depth-stencil plane formats.
+        let swz_default = ffi::decode_d3d12_shader_4_component_mapping(0x0000_1688, 47);
+        assert_eq!(swz_default[1], 3); // VK_COMPONENT_SWIZZLE_R
+        let swz_g_to_r = ffi::decode_d3d12_shader_4_component_mapping(
+            0x0000_1000 | (1) | (1 << 3) | (1 << 6) | (1 << 9),
+            22,
+        );
+        assert_eq!(swz_g_to_r[0], 3); // VK_COMPONENT_SWIZZLE_R
+
+        let _gpu_guard = crate::gpu_test_lock();
+        let Ok(vk_dev) = VulkanDevice::new_best_hardware_wsi(None) else {
+            return;
+        };
+        let mut exec = D3d12VkExecutor::new(vk_dev).expect("executor");
+
+        let pack_shex = |version: u32, body: &[u32]| -> Vec<u8> {
+            let mut words = Vec::with_capacity(2 + body.len());
+            words.push(version);
+            words.push((2 + body.len()) as u32);
+            words.extend_from_slice(body);
+            let mut bytes = Vec::with_capacity(words.len() * 4);
+            for w in words {
+                bytes.extend_from_slice(&w.to_le_bytes());
+            }
+            bytes
+        };
+
+        let vs_dxbc = al_shader::build_m8_3d_vertex_dxbc();
+        let (vs_comp, _) = al_shader::compile_dxbc_to_spirv(
+            &vs_dxbc,
+            "entry107_vs",
+            WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("compile vs");
+
+        // PS 1: shadow compare (`sample_c_lz`, s0 comparison + border white) & raw depth (`sample`, s1).
+        let ps_cmp_isgn = al_shader::encode_dxbc_signature_chunk(&[
+            ("SV_Position", 0, 1, 3, 0, 0x0F),
+            ("TEXCOORD", 0, 0, 3, 1, 0x03),
+            ("COLOR", 0, 0, 3, 2, 0x0F),
+        ]);
+        let ps_osgn = al_shader::encode_dxbc_signature_chunk(&[("SV_Target", 0, 0, 3, 0, 0x0F)]);
+        let ps_cmp_shex = pack_shex(
+            0x0000_0050,
+            &[
+                0x0300_085A,
+                0x0010_6000,
+                0, // dcl_sampler s0, mode_comparison
+                0x0300_005A,
+                0x0010_6000,
+                1, // dcl_sampler s1
+                0x0400_1858,
+                0x0010_7000,
+                0,
+                0x5555, // dcl_resource_texture2d (float4) t0
+                0x0300_1062,
+                0x0010_1032,
+                1, // dcl_input_ps linear v1.xy
+                0x0300_0065,
+                0x0010_20F2,
+                0, // dcl_output o0.xyzw
+                0x0200_0068,
+                2, // dcl_temps 2
+                // sample_c_lz r0.xyzw, v1.xyxx, t0.xyzw, s0, l(0.5)
+                0x0B00_0047,
+                0x0010_00F2,
+                0,
+                0x0010_1046,
+                1,
+                0x0010_7E46,
+                0,
+                0x0010_6000,
+                0,
+                0x0000_4001,
+                0.5f32.to_bits(),
+                // sample r1.xyzw, v1.xyxx, t0.xyzw, s1
+                0x0900_0045,
+                0x0010_00F2,
+                1,
+                0x0010_1046,
+                1,
+                0x0010_7E46,
+                0,
+                0x0010_6000,
+                1,
+                // mov r0.y, r1.x
+                0x0500_0036,
+                0x0010_0022,
+                0,
+                0x0010_0006,
+                1,
+                // mov r0.zw, l(0.0, 0.0, 0.0, 1.0)
+                0x0800_0036,
+                0x0010_00C2,
+                0,
+                0x0000_4002,
+                0,
+                0,
+                0,
+                0x3F80_0000,
+                // mov o0.xyzw, r0.xyzw
+                0x0500_0036,
+                0x0010_20F2,
+                0,
+                0x0010_0E46,
+                0,
+                0x0100_003E,
+            ],
+        );
+        let ps_cmp_dxbc = al_shader::build_dxbc_container(&[
+            (b"ISGN", &ps_cmp_isgn),
+            (b"OSGN", &ps_osgn),
+            (b"SHEX", &ps_cmp_shex),
+        ]);
+        let (ps_cmp, _) = al_shader::compile_dxbc_to_spirv(
+            &ps_cmp_dxbc,
+            "entry107_ps_cmp",
+            WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("compile ps_cmp");
+
+        // PS 2: stencil plane load `ld r0.xyzw, l(0,0,0,0), t0.yyyy` -> o0.r = stencil / 255.0.
+        let ps_st_isgn =
+            al_shader::encode_dxbc_signature_chunk(&[("SV_Position", 0, 1, 3, 0, 0x0F)]);
+        let ps_st_shex = pack_shex(
+            0x0000_0050,
+            &[
+                0x0400_1858,
+                0x0010_7000,
+                0,
+                0x4444, // dcl_resource_texture2d (uint4) t0
+                0x0300_0065,
+                0x0010_20F2,
+                0, // dcl_output o0.xyzw
+                0x0200_0068,
+                1, // dcl_temps 1
+                // ld r0.xyzw, l(0,0,0,0), t0.yyyy
+                0x0A00_002D,
+                0x0010_00F2,
+                0,
+                0x0000_4002,
+                0,
+                0,
+                0,
+                0,
+                0x0010_7556,
+                0,
+                // utof r0.x, r0.x
+                0x0500_0056,
+                0x0010_0012,
+                0,
+                0x0010_0006,
+                0,
+                // mul r0.x, r0.x, l(1.0 / 255.0)
+                0x0700_0038,
+                0x0010_0012,
+                0,
+                0x0010_0006,
+                0,
+                0x0000_4001,
+                (1.0f32 / 255.0).to_bits(),
+                // mov r0.yzw, l(0.0, 0.0, 1.0, 1.0)
+                0x0800_0036,
+                0x0010_00E2,
+                0,
+                0x0000_4002,
+                0,
+                0,
+                0x3F80_0000,
+                0x3F80_0000,
+                // mov o0.xyzw, r0.xyzw
+                0x0500_0036,
+                0x0010_20F2,
+                0,
+                0x0010_0E46,
+                0,
+                0x0100_003E,
+            ],
+        );
+        let ps_st_dxbc = al_shader::build_dxbc_container(&[
+            (b"ISGN", &ps_st_isgn),
+            (b"OSGN", &ps_osgn),
+            (b"SHEX", &ps_st_shex),
+        ]);
+        let (ps_st, _) = al_shader::compile_dxbc_to_spirv(
+            &ps_st_dxbc,
+            "entry107_ps_stencil",
+            WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("compile ps_st");
+
+        let to_spec = |b: &al_shader::DxbcSpirvBinding| D3d12ExecShaderBindingSpec {
+            kind: binding_kind_to_exec_code(b.kind),
+            register: b.register,
+            space: b.space,
+            spirv_binding: b.spirv_binding,
+        };
+        let mut cmp_bindings: Vec<D3d12ExecShaderBindingSpec> = vs_comp
+            .bindings
+            .iter()
+            .chain(ps_cmp.bindings.iter())
+            .map(to_spec)
+            .collect();
+        cmp_bindings.sort_by_key(|b| b.spirv_binding);
+        cmp_bindings.dedup_by_key(|b| b.spirv_binding);
+
+        let st_bindings: Vec<D3d12ExecShaderBindingSpec> =
+            ps_st.bindings.iter().map(to_spec).collect();
+
+        let input_elems = vec![
+            D3d12ExecInputElement {
+                semantic_name: "POSITION".to_owned(),
+                semantic_index: 0,
+                dxgi_format: 2,
+                input_slot: 0,
+                aligned_byte_offset: 0,
+                input_slot_class: 0,
+                instance_data_step_rate: 0,
+            },
+            D3d12ExecInputElement {
+                semantic_name: "TEXCOORD".to_owned(),
+                semantic_index: 0,
+                dxgi_format: 16,
+                input_slot: 0,
+                aligned_byte_offset: 16,
+                input_slot_class: 0,
+                instance_data_step_rate: 0,
+            },
+            D3d12ExecInputElement {
+                semantic_name: "COLOR".to_owned(),
+                semantic_index: 0,
+                dxgi_format: 2,
+                input_slot: 0,
+                aligned_byte_offset: 24,
+                input_slot_class: 0,
+                instance_data_step_rate: 0,
+            },
+        ];
+        let vs_inputs = vec![
+            ("POSITION".to_owned(), 0, 0),
+            ("TEXCOORD".to_owned(), 0, 1),
+            ("COLOR".to_owned(), 0, 2),
+        ];
+
+        let mut rtfs = [0u32; 8];
+        rtfs[0] = 28;
+        let depth_write_pso = D3d12ExecGraphicsPsoSpec {
+            id: 5101,
+            vs_spirv: vs_comp.spirv.words.clone(),
+            gs_spirv: None,
+            as_spirv: None,
+            ms_spirv: None,
+            ps_spirv: None,
+            bindings: Vec::new(),
+            vs_inputs: vs_inputs.clone(),
+            input_elements: input_elems.clone(),
+            fill_mode: 3,
+            cull_mode: 1,
+            front_ccw: false,
+            depth_bias: 0,
+            slope_scaled_depth_bias: 0.0,
+            depth_enable: true,
+            depth_write: true,
+            depth_func: 2, // LESS
+            depth_bounds_test_enable: false,
+            stencil_enable: false,
+            stencil_read_mask: 0xFF,
+            stencil_write_mask: 0xFF,
+            front_stencil: D3d12ExecStencilOpDesc::default(),
+            back_stencil: D3d12ExecStencilOpDesc::default(),
+            sample_count: 1,
+            blend_enable: [false; 8],
+            src_blend: [2; 8],
+            dst_blend: [1; 8],
+            blend_op: [1; 8],
+            src_blend_alpha: [2; 8],
+            dst_blend_alpha: [1; 8],
+            blend_op_alpha: [1; 8],
+            write_mask: [0xF; 8],
+            num_rts: 0,
+            rtv_formats: [0; 8],
+            dsv_format: 55, // D16_UNORM
+        };
+        let shadow_sample_pso = D3d12ExecGraphicsPsoSpec {
+            id: 5102,
+            vs_spirv: vs_comp.spirv.words.clone(),
+            gs_spirv: None,
+            as_spirv: None,
+            ms_spirv: None,
+            ps_spirv: Some(ps_cmp.spirv.words),
+            bindings: cmp_bindings,
+            vs_inputs: vs_inputs.clone(),
+            input_elements: input_elems.clone(),
+            fill_mode: 3,
+            cull_mode: 1,
+            front_ccw: false,
+            depth_bias: 0,
+            slope_scaled_depth_bias: 0.0,
+            depth_enable: true,
+            depth_write: false,
+            depth_func: 8, // ALWAYS (simultaneous read-only DSV + SRV)
+            depth_bounds_test_enable: false,
+            stencil_enable: false,
+            stencil_read_mask: 0xFF,
+            stencil_write_mask: 0xFF,
+            front_stencil: D3d12ExecStencilOpDesc::default(),
+            back_stencil: D3d12ExecStencilOpDesc::default(),
+            sample_count: 1,
+            blend_enable: [false; 8],
+            src_blend: [2; 8],
+            dst_blend: [1; 8],
+            blend_op: [1; 8],
+            src_blend_alpha: [2; 8],
+            dst_blend_alpha: [1; 8],
+            blend_op_alpha: [1; 8],
+            write_mask: [0xF; 8],
+            num_rts: 1,
+            rtv_formats: rtfs,
+            dsv_format: 55,
+        };
+        let stencil_sample_pso = D3d12ExecGraphicsPsoSpec {
+            id: 5103,
+            vs_spirv: vs_comp.spirv.words,
+            gs_spirv: None,
+            as_spirv: None,
+            ms_spirv: None,
+            ps_spirv: Some(ps_st.spirv.words),
+            bindings: st_bindings,
+            vs_inputs,
+            input_elements: input_elems,
+            fill_mode: 3,
+            cull_mode: 1,
+            front_ccw: false,
+            depth_bias: 0,
+            slope_scaled_depth_bias: 0.0,
+            depth_enable: false,
+            depth_write: false,
+            depth_func: 8,
+            depth_bounds_test_enable: false,
+            stencil_enable: false,
+            stencil_read_mask: 0xFF,
+            stencil_write_mask: 0xFF,
+            front_stencil: D3d12ExecStencilOpDesc::default(),
+            back_stencil: D3d12ExecStencilOpDesc::default(),
+            sample_count: 1,
+            blend_enable: [false; 8],
+            src_blend: [2; 8],
+            dst_blend: [1; 8],
+            blend_op: [1; 8],
+            src_blend_alpha: [2; 8],
+            dst_blend_alpha: [1; 8],
+            blend_op_alpha: [1; 8],
+            write_mask: [0xF; 8],
+            num_rts: 1,
+            rtv_formats: rtfs,
+            dsv_format: 0,
+        };
+
+        // Two quads packed into VB 5000:
+        // [0..6]: left half depth quad z=0.2; [6..12]: full-screen sampling quad with u in [0, 2].
+        let mut vb_bytes = Vec::<u8>::with_capacity(12 * 40);
+        let push_vert = |dst: &mut Vec<u8>, p: [f32; 4], uv: [f32; 2]| {
+            for f in p.into_iter().chain(uv).chain([1.0f32, 1.0, 1.0, 1.0]) {
+                dst.extend_from_slice(&f.to_le_bytes());
+            }
+        };
+        for &(x, y) in &[
+            (-1.0f32, -1.0f32),
+            (0.0, -1.0),
+            (0.0, 1.0),
+            (-1.0, -1.0),
+            (0.0, 1.0),
+            (-1.0, 1.0),
+        ] {
+            push_vert(&mut vb_bytes, [x, y, 0.2, 1.0], [0.0, 0.5]);
+        }
+        for &(x, y, u, v) in &[
+            (-1.0f32, -1.0f32, 0.0f32, 0.5f32),
+            (1.0, -1.0, 2.0, 0.5),
+            (1.0, 1.0, 2.0, 0.5),
+            (-1.0, -1.0, 0.0, 0.5),
+            (1.0, 1.0, 2.0, 0.5),
+            (-1.0, 1.0, 0.0, 0.5),
+        ] {
+            push_vert(&mut vb_bytes, [x, y, 0.5, 1.0], [u, v]);
+        }
+
+        let resources = vec![
+            D3d12ExecResourceSpec {
+                id: 5000,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: vb_bytes.len() as u64,
+                    is_upload: true,
+                    is_readback: false,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 5001, // D16_UNORM (created via R16_TYPELESS depth)
+                kind: D3d12ExecResourceKind::Texture2D {
+                    width: 8,
+                    height: 8,
+                    mip_levels: 1,
+                    dxgi_format: 53,
+                    is_depth: true,
+                    is_rtv: false,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 5002,
+                kind: D3d12ExecResourceKind::Texture2D {
+                    width: 8,
+                    height: 8,
+                    mip_levels: 1,
+                    dxgi_format: 28,
+                    is_depth: false,
+                    is_rtv: true,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 5003,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256 * 8,
+                    is_upload: false,
+                    is_readback: true,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 5005, // R24G8_TYPELESS D24S8 depth+stencil
+                kind: D3d12ExecResourceKind::Texture2D {
+                    width: 4,
+                    height: 4,
+                    mip_levels: 1,
+                    dxgi_format: 44,
+                    is_depth: true,
+                    is_rtv: false,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 5006,
+                kind: D3d12ExecResourceKind::Texture2D {
+                    width: 4,
+                    height: 4,
+                    mip_levels: 1,
+                    dxgi_format: 28,
+                    is_depth: false,
+                    is_rtv: true,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 5007,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256 * 4,
+                    is_upload: false,
+                    is_readback: true,
+                },
+                placed_heap: None,
+            },
+        ];
+
+        let rt_5002 = D3d12ExecRenderTarget::mip(5002, 0);
+        let dsv_5001 = D3d12ExecRenderTarget::mip(5001, 0);
+        let rt_5006 = D3d12ExecRenderTarget::mip(5006, 0);
+
+        let cmds = vec![
+            D3d12ExecCommand::ClearDsv {
+                resource_id: 5001,
+                mip_slice: 0,
+                first_array_slice: 0,
+                array_size: 1,
+                clear_flags: 1,
+                depth: 0.8,
+                stencil: 0,
+            },
+            D3d12ExecCommand::SetTopology(4),
+            D3d12ExecCommand::SetViewports(vec![[0.0, 0.0, 8.0, 8.0, 0.0, 1.0]]),
+            D3d12ExecCommand::SetScissors(vec![[0, 0, 8, 8]]),
+            D3d12ExecCommand::SetVertexBuffers {
+                start_slot: 0,
+                views: vec![(5000, 0, 40)],
+            },
+            D3d12ExecCommand::SetRenderTargets {
+                rtvs: Vec::new(),
+                dsv: Some(dsv_5001),
+            },
+            D3d12ExecCommand::DrawInstanced {
+                pso_id: 5101,
+                bindings: Vec::new(),
+                vertex_count: 6,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            // Now test simultaneous read-only DSV + Depth SRV + comparison sampler + opaque white border.
+            D3d12ExecCommand::SetRenderTargets {
+                rtvs: vec![rt_5002],
+                dsv: Some(dsv_5001),
+            },
+            D3d12ExecCommand::DrawInstanced {
+                pso_id: 5102,
+                bindings: vec![
+                    D3d12ExecBoundSlot {
+                        spirv_binding: 16,
+                        kind: 1,
+                        stages: VK_SHADER_STAGE_FRAGMENT_BIT,
+                        payload: D3d12ExecResolvedBinding::TextureSrv {
+                            resource_id: 5001,
+                            most_detailed_mip: 0,
+                            mip_levels: 1,
+                            dxgi_format: 56, // R16_UNORM depth plane
+                            view_dimension: 4,
+                            shader_4_component_mapping: 0x0000_1688,
+                            first_array_slice: 0,
+                            array_size: 1,
+                        },
+                    },
+                    D3d12ExecBoundSlot {
+                        spirv_binding: 48,
+                        kind: 3,
+                        stages: VK_SHADER_STAGE_FRAGMENT_BIT,
+                        payload: D3d12ExecResolvedBinding::Sampler {
+                            filter: 0x95, // COMPARISON_MIN_MAG_MIP_LINEAR
+                            address_u: 4, // BORDER
+                            address_v: 4,
+                            address_w: 4,
+                            mip_lod_bias: 0.0,
+                            max_anisotropy: 1,
+                            comparison_func: 2, // LESS (0.5 < sampled_depth)
+                            border_color: 4,    // FLOAT_OPAQUE_WHITE (1.0)
+                            min_lod: 0.0,
+                            max_lod: 0.0,
+                        },
+                    },
+                    D3d12ExecBoundSlot {
+                        spirv_binding: 49,
+                        kind: 3,
+                        stages: VK_SHADER_STAGE_FRAGMENT_BIT,
+                        payload: D3d12ExecResolvedBinding::Sampler {
+                            filter: 0, // POINT
+                            address_u: 4,
+                            address_v: 4,
+                            address_w: 4,
+                            mip_lod_bias: 0.0,
+                            max_anisotropy: 1,
+                            comparison_func: 1, // non-comparison
+                            border_color: 4,
+                            min_lod: 0.0,
+                            max_lod: 0.0,
+                        },
+                    },
+                ],
+                vertex_count: 6,
+                instance_count: 1,
+                first_vertex: 6,
+                first_instance: 0,
+            },
+            D3d12ExecCommand::CopyTextureToBuffer {
+                dst_buf_id: 5003,
+                dst_offset: 0,
+                row_pitch: 256,
+                width: 8,
+                height: 8,
+                src_tex_id: 5002,
+                src_mip: 0,
+                src_array_slice: 0,
+            },
+            // Clear D24S8 depth+stencil and verify X24_TYPELESS_G8_UINT stencil SRV .g readback.
+            D3d12ExecCommand::ClearDsv {
+                resource_id: 5005,
+                mip_slice: 0,
+                first_array_slice: 0,
+                array_size: 1,
+                clear_flags: 3,
+                depth: 0.25,
+                stencil: 0xAA,
+            },
+            D3d12ExecCommand::SetViewports(vec![[0.0, 0.0, 4.0, 4.0, 0.0, 1.0]]),
+            D3d12ExecCommand::SetScissors(vec![[0, 0, 4, 4]]),
+            D3d12ExecCommand::SetRenderTargets {
+                rtvs: vec![rt_5006],
+                dsv: None,
+            },
+            D3d12ExecCommand::DrawInstanced {
+                pso_id: 5103,
+                bindings: vec![D3d12ExecBoundSlot {
+                    spirv_binding: 16,
+                    kind: 1,
+                    stages: VK_SHADER_STAGE_FRAGMENT_BIT,
+                    payload: D3d12ExecResolvedBinding::TextureSrv {
+                        resource_id: 5005,
+                        most_detailed_mip: 0,
+                        mip_levels: 1,
+                        dxgi_format: 47, // X24_TYPELESS_G8_UINT stencil plane
+                        view_dimension: 4,
+                        shader_4_component_mapping: 0x0000_1688,
+                        first_array_slice: 0,
+                        array_size: 1,
+                    },
+                }],
+                vertex_count: 6,
+                instance_count: 1,
+                first_vertex: 6,
+                first_instance: 0,
+            },
+            D3d12ExecCommand::CopyTextureToBuffer {
+                dst_buf_id: 5007,
+                dst_offset: 0,
+                row_pitch: 256,
+                width: 4,
+                height: 4,
+                src_tex_id: 5006,
+                src_mip: 0,
+                src_array_slice: 0,
+            },
+        ];
+
+        let res = exec
+            .execute_batch(
+                &resources,
+                &[(5000, &vb_bytes)],
+                &[(5003, 256 * 8), (5007, 256 * 4)],
+                &[depth_write_pso, shadow_sample_pso, stencil_sample_pso],
+                &[],
+                &cmds,
+                None,
+            )
+            .expect("live depth SRV + comparison + border + D24S8 stencil batch");
+
+        let shadow_buf = &res
+            .readback_buffers
+            .iter()
+            .find(|(id, _)| *id == 5003)
+            .unwrap()
+            .1;
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let off = y * 256 + x * 4;
+            [
+                shadow_buf[off],
+                shadow_buf[off + 1],
+                shadow_buf[off + 2],
+                shadow_buf[off + 3],
+            ]
+        };
+        let left_shadowed = px(0, 4);
+        assert_eq!(left_shadowed[0], 0, "0.5 < 0.2 must fail shadow compare");
+        assert!(
+            (46..=56).contains(&left_shadowed[1]),
+            "raw depth sample expected ~51 (0.2), got {:?}",
+            left_shadowed
+        );
+        let right_lit = px(3, 4);
+        assert_eq!(right_lit[0], 255, "0.5 < 0.8 must pass shadow compare");
+        assert!(
+            (198..=210).contains(&right_lit[1]),
+            "raw depth sample expected ~204 (0.8), got {:?}",
+            right_lit
+        );
+        let border_lit = px(6, 4);
+        assert_eq!(
+            border_lit[0], 255,
+            "border WHITE (1.0) must satisfy 0.5 < 1.0 shadow compare"
+        );
+        assert_eq!(border_lit[1], 255, "border WHITE raw sample must equal 255");
+
+        let st_buf = &res
+            .readback_buffers
+            .iter()
+            .find(|(id, _)| *id == 5007)
+            .unwrap()
+            .1;
+        let st_check = &st_buf[0..4];
+        assert!(
+            (168..=172).contains(&st_check[0]),
+            "expected X24_TYPELESS_G8_UINT stencil 0xAA (170), got {:?}",
+            st_check
+        );
+    }
+
+    #[test]
+    fn live_enhanced_barriers_and_pso_prewarm_manifest_roundtrip() {
+        let _gpu_guard = crate::gpu_test_lock();
+        let Ok(vk_dev) = VulkanDevice::new_best_hardware_wsi(None) else {
+            return;
+        };
+        let temp_root =
+            std::env::temp_dir().join(format!("al_entry107_prewarm_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_root);
+
+        let (vs, _) = al_shader::compile_dxbc_to_spirv(
+            &al_shader::build_m8_3d_vertex_dxbc(),
+            "entry107_prewarm_vs",
+            WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("vs");
+        let osgn = al_shader::encode_dxbc_signature_chunk(&[("SV_Target", 0, 0, 3, 0, 0x0F)]);
+        let isgn = al_shader::encode_dxbc_signature_chunk(&[("SV_Position", 0, 1, 3, 0, 0x0F)]);
+        let mut shex = vec![
+            0x0000_0050,
+            0,
+            0x0300_0065,
+            0x0010_20F2,
+            0,
+            0x0800_0036,
+            0x0010_20F2,
+            0,
+            0x0000_4002,
+            0x3F80_0000,
+            0,
+            0x3F80_0000,
+            0x3F80_0000,
+            0x0100_003E,
+        ];
+        shex[1] = shex.len() as u32;
+        let mut shex_bytes = Vec::new();
+        for w in shex {
+            shex_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let ps_dxbc = al_shader::build_dxbc_container(&[
+            (b"ISGN", &isgn),
+            (b"OSGN", &osgn),
+            (b"SHEX", &shex_bytes),
+        ]);
+        let (ps, _) = al_shader::compile_dxbc_to_spirv(
+            &ps_dxbc,
+            "entry107_prewarm_ps",
+            WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("ps");
+
+        let mut rtfs = [0u32; 8];
+        rtfs[0] = 28;
+        let pso_spec = D3d12ExecGraphicsPsoSpec {
+            id: 6200,
+            vs_spirv: vs.spirv.words,
+            gs_spirv: None,
+            as_spirv: None,
+            ms_spirv: None,
+            ps_spirv: Some(ps.spirv.words),
+            bindings: Vec::new(),
+            vs_inputs: vec![
+                ("POSITION".to_owned(), 0, 0),
+                ("TEXCOORD".to_owned(), 0, 1),
+                ("COLOR".to_owned(), 0, 2),
+            ],
+            input_elements: vec![
+                D3d12ExecInputElement {
+                    semantic_name: "POSITION".to_owned(),
+                    semantic_index: 0,
+                    dxgi_format: 2,
+                    input_slot: 0,
+                    aligned_byte_offset: 0,
+                    input_slot_class: 0,
+                    instance_data_step_rate: 0,
+                },
+                D3d12ExecInputElement {
+                    semantic_name: "TEXCOORD".to_owned(),
+                    semantic_index: 0,
+                    dxgi_format: 16,
+                    input_slot: 0,
+                    aligned_byte_offset: 16,
+                    input_slot_class: 0,
+                    instance_data_step_rate: 0,
+                },
+                D3d12ExecInputElement {
+                    semantic_name: "COLOR".to_owned(),
+                    semantic_index: 0,
+                    dxgi_format: 2,
+                    input_slot: 0,
+                    aligned_byte_offset: 24,
+                    input_slot_class: 0,
+                    instance_data_step_rate: 0,
+                },
+            ],
+            fill_mode: 3,
+            cull_mode: 1,
+            front_ccw: false,
+            depth_bias: 0,
+            slope_scaled_depth_bias: 0.0,
+            depth_enable: false,
+            depth_write: false,
+            depth_func: 8,
+            depth_bounds_test_enable: false,
+            stencil_enable: false,
+            stencil_read_mask: 0xFF,
+            stencil_write_mask: 0xFF,
+            front_stencil: D3d12ExecStencilOpDesc::default(),
+            back_stencil: D3d12ExecStencilOpDesc::default(),
+            sample_count: 1,
+            blend_enable: [false; 8],
+            src_blend: [2; 8],
+            dst_blend: [1; 8],
+            blend_op: [1; 8],
+            src_blend_alpha: [2; 8],
+            dst_blend_alpha: [1; 8],
+            blend_op_alpha: [1; 8],
+            write_mask: [0xF; 8],
+            num_rts: 1,
+            rtv_formats: rtfs,
+            dsv_format: 0,
+        };
+
+        {
+            let mut exec = D3d12VkExecutor::new_with_cache_dir(vk_dev, &temp_root).expect("exec1");
+            exec.ensure_graphics_pso_data(&pso_spec)
+                .expect("ensure_graphics_pso_data");
+            let mut strides = BTreeMap::new();
+            strides.insert(0, 40);
+            assert!(exec
+                .prewarm_graphics_pipeline(6200, &strides, 4, &[37], 0, 1)
+                .expect("submit prewarm"));
+            // Wait briefly for worker thread to populate prewarm cache before draw hits it.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < deadline {
+                let pkey = pipelines::gfx_pipeline_prewarm_key(
+                    &GfxPipelineKey {
+                        pso_id: 6200,
+                        strides: vec![(0, 40)],
+                        topology: 4,
+                        rt_formats: vec![37],
+                        depth_format: 0,
+                        sample_count: 1,
+                    },
+                    &pso_spec,
+                );
+                if exec.prewarmer.try_get(pkey).is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+
+            let mut vb = Vec::with_capacity(3 * 40);
+            for &(x, y) in &[(-1.0f32, -1.0f32), (3.0, -1.0), (-1.0, 3.0)] {
+                for f in [x, y, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0] {
+                    vb.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+            let resources = vec![
+                D3d12ExecResourceSpec {
+                    id: 6201,
+                    kind: D3d12ExecResourceKind::Buffer {
+                        size_bytes: vb.len() as u64,
+                        is_upload: true,
+                        is_readback: false,
+                    },
+                    placed_heap: None,
+                },
+                D3d12ExecResourceSpec {
+                    id: 6202,
+                    kind: D3d12ExecResourceKind::Texture2D {
+                        width: 4,
+                        height: 4,
+                        mip_levels: 1,
+                        dxgi_format: 28,
+                        is_depth: false,
+                        is_rtv: true,
+                    },
+                    placed_heap: None,
+                },
+                D3d12ExecResourceSpec {
+                    id: 6203,
+                    kind: D3d12ExecResourceKind::Buffer {
+                        size_bytes: 256 * 4,
+                        is_upload: false,
+                        is_readback: true,
+                    },
+                    placed_heap: None,
+                },
+            ];
+            let rt = D3d12ExecRenderTarget::mip(6202, 0);
+            let cmds = vec![
+                D3d12ExecCommand::EnhancedBarriers(vec![
+                    D3d12ExecEnhancedBarrier::Global(D3d12ExecEnhancedGlobalBarrier {
+                        sync_before: 1,
+                        sync_after: 4,
+                        access_before: 4,
+                        access_after: 8,
+                    }),
+                    D3d12ExecEnhancedBarrier::Buffer(D3d12ExecEnhancedBufferBarrier {
+                        sync_before: 1,
+                        sync_after: 4,
+                        access_before: 0,
+                        access_after: 1,
+                        resource_id: 6201,
+                        offset: 0,
+                        size: u64::MAX,
+                    }),
+                    D3d12ExecEnhancedBarrier::Texture(D3d12ExecEnhancedTextureBarrier {
+                        sync_before: 0,
+                        sync_after: 4,
+                        access_before: 0,
+                        access_after: 8,
+                        layout_before: 0xffff_ffff, // UNDEFINED
+                        layout_after: 2,            // RENDER_TARGET
+                        resource_id: 6202,
+                        subresources: [0, 1, 0, 1, 0, 1],
+                        flags: 0,
+                    }),
+                ]),
+                D3d12ExecCommand::SetTopology(4),
+                D3d12ExecCommand::SetViewports(vec![[0.0, 0.0, 4.0, 4.0, 0.0, 1.0]]),
+                D3d12ExecCommand::SetScissors(vec![[0, 0, 4, 4]]),
+                D3d12ExecCommand::SetVertexBuffers {
+                    start_slot: 0,
+                    views: vec![(6201, 0, 40)],
+                },
+                D3d12ExecCommand::SetRenderTargets {
+                    rtvs: vec![rt],
+                    dsv: None,
+                },
+                D3d12ExecCommand::DrawInstanced {
+                    pso_id: 6200,
+                    bindings: Vec::new(),
+                    vertex_count: 3,
+                    instance_count: 1,
+                    first_vertex: 0,
+                    first_instance: 0,
+                },
+                // Split barrier Begin -> End sequence before CopyTextureToBuffer.
+                D3d12ExecCommand::EnhancedBarriers(vec![D3d12ExecEnhancedBarrier::Texture(
+                    D3d12ExecEnhancedTextureBarrier {
+                        sync_before: 4,
+                        sync_after: 0x8000_0000, // SPLIT
+                        access_before: 8,
+                        access_after: 0,
+                        layout_before: 2, // RENDER_TARGET
+                        layout_after: 7,  // COPY_SOURCE
+                        resource_id: 6202,
+                        subresources: [0, 1, 0, 1, 0, 1],
+                        flags: 0,
+                    },
+                )]),
+                D3d12ExecCommand::EnhancedBarriers(vec![D3d12ExecEnhancedBarrier::Texture(
+                    D3d12ExecEnhancedTextureBarrier {
+                        sync_before: 0x8000_0000, // SPLIT
+                        sync_after: 0x0001_0000,  // COPY
+                        access_before: 0,
+                        access_after: 0x2000, // COPY_SOURCE
+                        layout_before: 2,
+                        layout_after: 7,
+                        resource_id: 6202,
+                        subresources: [0, 1, 0, 1, 0, 1],
+                        flags: 0,
+                    },
+                )]),
+                D3d12ExecCommand::CopyTextureToBuffer {
+                    dst_buf_id: 6203,
+                    dst_offset: 0,
+                    row_pitch: 256,
+                    width: 4,
+                    height: 4,
+                    src_tex_id: 6202,
+                    src_mip: 0,
+                    src_array_slice: 0,
+                },
+            ];
+            let res = exec
+                .execute_batch(
+                    &resources,
+                    &[(6201, &vb)],
+                    &[(6203, 256 * 4)],
+                    &[pso_spec],
+                    &[],
+                    &cmds,
+                    None,
+                )
+                .expect("enhanced barriers + prewarm draw batch");
+            let px = &res
+                .readback_buffers
+                .iter()
+                .find(|(id, _)| *id == 6203)
+                .unwrap()
+                .1;
+            assert_eq!(&px[0..4], &[255, 0, 255, 255]);
+            let st = exec.cache_stats();
+            assert!(st.pso_prewarm_submitted >= 1);
+            assert!(st.pso_prewarm_hits >= 1);
+        }
+
+        let vk_dev2 = VulkanDevice::new_best_hardware_wsi(None).expect("vk_dev2");
+        let exec2 = D3d12VkExecutor::new_with_cache_dir(vk_dev2, &temp_root).expect("exec2");
+        let st2 = exec2.cache_stats();
+        assert!(st2.pso_prewarm_manifest_loaded);
+        assert!(st2.pso_prewarm_manifest_entries >= 1);
+        drop(exec2);
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 }

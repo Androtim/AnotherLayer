@@ -28,7 +28,9 @@ use al_rhi::{
     execute_d3d12_translated_command_list, query_external_hwnd_client_extent,
     reference_3d_scene_with_clear_and_mesh_rgba8, validate_and_lower_command_list,
     AdaptiveBudgetConfig, AdaptiveVramController, CapturedSwapchainRgba8, D3d12ExecBoundSlot,
-    D3d12ExecCommand, D3d12ExecComputePsoSpec, D3d12ExecGraphicsPsoSpec, D3d12ExecHeapSpec,
+    D3d12ExecCommand, D3d12ExecComputePsoSpec, D3d12ExecEnhancedBarrier,
+    D3d12ExecEnhancedBufferBarrier, D3d12ExecEnhancedGlobalBarrier,
+    D3d12ExecEnhancedTextureBarrier, D3d12ExecGraphicsPsoSpec, D3d12ExecHeapSpec,
     D3d12ExecInputElement, D3d12ExecQueueKind, D3d12ExecRenderTarget, D3d12ExecResolvedBinding,
     D3d12ExecResourceKind, D3d12ExecResourceSpec, D3d12ExecRtAsInputs,
     D3d12ExecRtDispatchTableRegion, D3d12ExecRtHitGroupSpec, D3d12ExecRtPsoSpec,
@@ -995,6 +997,15 @@ const _: () = assert!(size_of::<D3d12HeapDesc>() == 48);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+pub struct D3d12GlobalBarrier {
+    pub sync_before: u32,
+    pub sync_after: u32,
+    pub access_before: u32,
+    pub access_after: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub struct D3d12TextureBarrier {
     pub sync_before: u32,
     pub sync_after: u32,
@@ -1027,6 +1038,7 @@ pub struct D3d12BarrierGroup {
     pub p_barriers: *const c_void,
 }
 
+const _: () = assert!(size_of::<D3d12GlobalBarrier>() == 16);
 const _: () = assert!(size_of::<D3d12TextureBarrier>() == 64);
 const _: () = assert!(size_of::<D3d12BufferBarrier>() == 40);
 const _: () = assert!(size_of::<D3d12BarrierGroup>() == 16);
@@ -1759,10 +1771,34 @@ struct ParsedStaticSampler {
     mip_lod_bias: f32,
     max_anisotropy: u32,
     comparison_func: u32,
+    border_color: u32,
     min_lod: f32,
     max_lod: f32,
     shader_reg: u32,
     reg_space: u32,
+}
+
+#[inline]
+fn static_border_color_to_vk(d3d_static_border: u32) -> u32 {
+    match d3d_static_border {
+        0 => 0, // D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK -> VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK
+        1 => 2, // D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK -> VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK
+        2 => 4, // D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE -> VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE
+        3 => 3, // D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK_UINT -> VK_BORDER_COLOR_INT_OPAQUE_BLACK
+        4 => 5, // D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE_UINT -> VK_BORDER_COLOR_INT_OPAQUE_WHITE
+        _ => 0,
+    }
+}
+
+#[inline]
+fn sampler_border_floats_to_vk(rgba: [f32; 4]) -> u32 {
+    if rgba[3] < 0.5 {
+        0 // VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK
+    } else if rgba[0] > 0.5 && rgba[1] > 0.5 && rgba[2] > 0.5 {
+        4 // VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE
+    } else {
+        2 // VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1817,6 +1853,7 @@ enum D3d12DescriptorEntry {
         mip_lod_bias: f32,
         max_anisotropy: u32,
         comparison_func: u32,
+        border_color: u32,
         min_lod: f32,
         max_lod: f32,
     },
@@ -1878,6 +1915,7 @@ enum RecordedD3d12Op {
         before: u32,
         after: u32,
     },
+    EnhancedBarriers(Vec<D3d12ExecEnhancedBarrier>),
     AliasingBarrier {
         before_id: u64,
         after_id: u64,
@@ -3137,6 +3175,7 @@ impl D3D12ComBridge {
                     | RecordedD3d12Op::ClearBoundRenderTargetViews { .. }
                     | RecordedD3d12Op::ClearBoundDepthStencilView { .. }
                     | RecordedD3d12Op::ResolveSubresource { .. }
+                    | RecordedD3d12Op::EnhancedBarriers { .. }
             )
         });
 
@@ -3154,6 +3193,16 @@ impl D3D12ComBridge {
                         raw_d3d12_barriers += 1;
                         if let Some(res) = st.resources.get_mut(resource_id) {
                             res.current_state = *after;
+                        }
+                    }
+                    RecordedD3d12Op::EnhancedBarriers(barriers) => {
+                        raw_d3d12_barriers += barriers.len();
+                        for b in barriers {
+                            if let D3d12ExecEnhancedBarrier::Texture(tb) = b {
+                                if let Some(res) = st.resources.get_mut(&tb.resource_id) {
+                                    res.current_state = barrier_layout_to_state(tb.layout_after);
+                                }
+                            }
                         }
                     }
                     RecordedD3d12Op::AliasingBarrier { .. } => raw_d3d12_barriers += 1,
@@ -3210,6 +3259,9 @@ impl D3D12ComBridge {
                                     after: GuestResourceState::ColorAttachment,
                                 });
                             }
+                        }
+                        RecordedD3d12Op::EnhancedBarriers(barriers) => {
+                            raw_d3d12_barriers += barriers.len();
                         }
                         RecordedD3d12Op::AliasingBarrier { .. } => raw_d3d12_barriers += 1,
                         RecordedD3d12Op::SetViewports(vps) => {
@@ -3904,6 +3956,41 @@ impl D3D12ComBridge {
                             gpu_va,
                         } => {
                             cmp_views.insert(*param_idx, (*kind, *gpu_va));
+                        }
+                        RecordedD3d12Op::Barrier {
+                            resource_id,
+                            before,
+                            after,
+                        } => {
+                            if *resource_id != 0 {
+                                referenced_ids.push(*resource_id);
+                                exec_commands.push(D3d12ExecCommand::ResourceBarrier {
+                                    resource_id: *resource_id,
+                                    before: *before,
+                                    after: *after,
+                                });
+                            }
+                        }
+                        RecordedD3d12Op::EnhancedBarriers(barriers) => {
+                            for b in barriers {
+                                match b {
+                                    D3d12ExecEnhancedBarrier::Global(_) => {}
+                                    D3d12ExecEnhancedBarrier::Buffer(bb) => {
+                                        if bb.resource_id != 0 {
+                                            referenced_ids.push(bb.resource_id);
+                                        }
+                                    }
+                                    D3d12ExecEnhancedBarrier::Texture(tb) => {
+                                        if tb.resource_id != 0 {
+                                            referenced_ids.push(tb.resource_id);
+                                        }
+                                    }
+                                }
+                            }
+                            if !barriers.is_empty() {
+                                exec_commands
+                                    .push(D3d12ExecCommand::EnhancedBarriers(barriers.clone()));
+                            }
                         }
                         RecordedD3d12Op::AliasingBarrier {
                             before_id,
@@ -5100,7 +5187,6 @@ impl D3D12ComBridge {
                                 extent: ext,
                             });
                         }
-                        _ => {}
                     }
                 }
 
@@ -5611,6 +5697,7 @@ fn build_bound_slots_for_bindings(
                                     mip_lod_bias,
                                     max_anisotropy,
                                     comparison_func,
+                                    border_color,
                                     min_lod,
                                     max_lod,
                                 },
@@ -5625,6 +5712,7 @@ fn build_bound_slots_for_bindings(
                                         mip_lod_bias: *mip_lod_bias,
                                         max_anisotropy: *max_anisotropy,
                                         comparison_func: *comparison_func,
+                                        border_color: *border_color,
                                         min_lod: *min_lod,
                                         max_lod: *max_lod,
                                     },
@@ -5658,6 +5746,7 @@ fn build_bound_slots_for_bindings(
                             mip_lod_bias: ss.mip_lod_bias,
                             max_anisotropy: ss.max_anisotropy,
                             comparison_func: ss.comparison_func,
+                            border_color: ss.border_color,
                             min_lod: ss.min_lod,
                             max_lod: ss.max_lod,
                         });
@@ -6041,6 +6130,7 @@ fn build_bound_slots_for_bindings(
                                                         mip_lod_bias,
                                                         max_anisotropy,
                                                         comparison_func,
+                                                        border_color,
                                                         min_lod,
                                                         max_lod,
                                                     },
@@ -6054,6 +6144,7 @@ fn build_bound_slots_for_bindings(
                                                             mip_lod_bias: *mip_lod_bias,
                                                             max_anisotropy: *max_anisotropy,
                                                             comparison_func: *comparison_func,
+                                                            border_color: *border_color,
                                                             min_lod: *min_lod,
                                                             max_lod: *max_lod,
                                                         });
@@ -6226,6 +6317,9 @@ unsafe fn parse_root_signature_desc_win64(
                 mip_lod_bias: ptr::read_unaligned(sp.add(16).cast::<f32>()),
                 max_anisotropy: ptr::read_unaligned(sp.add(20).cast::<u32>()),
                 comparison_func: ptr::read_unaligned(sp.add(24).cast::<u32>()),
+                border_color: static_border_color_to_vk(ptr::read_unaligned(
+                    sp.add(28).cast::<u32>(),
+                )),
                 min_lod: ptr::read_unaligned(sp.add(32).cast::<f32>()),
                 max_lod: ptr::read_unaligned(sp.add(36).cast::<f32>()),
                 shader_reg: ptr::read_unaligned(sp.add(40).cast::<u32>()),
@@ -6299,6 +6393,12 @@ fn encode_alrs_v3_blob(version: u32, id: u64, parsed: &ParsedRootSignature) -> V
         out.extend_from_slice(&s.max_lod.to_le_bytes());
         out.extend_from_slice(&s.shader_reg.to_le_bytes());
         out.extend_from_slice(&s.reg_space.to_le_bytes());
+    }
+    if !parsed.static_samplers.is_empty() {
+        out.extend_from_slice(b"ALSB");
+        for s in &parsed.static_samplers {
+            out.extend_from_slice(&s.border_color.to_le_bytes());
+        }
     }
     out
 }
@@ -6431,7 +6531,7 @@ fn decode_rts0_payload(r: &[u8]) -> Option<ParsedRootSignature> {
             mip_lod_bias: read_f32_at(r, s_off + 16)?,
             max_anisotropy: read_u32_at(r, s_off + 20)?,
             comparison_func: read_u32_at(r, s_off + 24)?,
-            // offset +28 is D3D12_STATIC_BORDER_COLOR
+            border_color: static_border_color_to_vk(read_u32_at(r, s_off + 28)?),
             min_lod: read_f32_at(r, s_off + 32)?,
             max_lod: read_f32_at(r, s_off + 36)?,
             shader_reg: read_u32_at(r, s_off + 40)?,
@@ -6604,11 +6704,21 @@ fn decode_alrs_blob(bytes: &[u8]) -> ParsedRootSignature {
                 mip_lod_bias,
                 max_anisotropy,
                 comparison_func,
+                border_color: 0,
                 min_lod,
                 max_lod,
                 shader_reg,
                 reg_space,
             });
+        }
+        if bytes.get(pos..pos + 4) == Some(b"ALSB") {
+            pos += 4;
+            for ss in &mut static_samplers {
+                let Some(bc) = read_u32(&mut pos) else {
+                    break;
+                };
+                ss.border_color = bc;
+            }
         }
     }
     ParsedRootSignature {
@@ -12485,6 +12595,12 @@ unsafe fn d3d12_dev_create_sampler_impl(
     };
     let entry = if !p_desc.is_null() {
         let base = p_desc.cast::<u8>();
+        let border_rgba = [
+            ptr::read_unaligned(base.add(28).cast::<f32>()),
+            ptr::read_unaligned(base.add(32).cast::<f32>()),
+            ptr::read_unaligned(base.add(36).cast::<f32>()),
+            ptr::read_unaligned(base.add(40).cast::<f32>()),
+        ];
         D3d12DescriptorEntry::Sampler {
             filter: ptr::read_unaligned(base.cast::<u32>()),
             address_u: ptr::read_unaligned(base.add(4).cast::<u32>()),
@@ -12493,6 +12609,7 @@ unsafe fn d3d12_dev_create_sampler_impl(
             mip_lod_bias: ptr::read_unaligned(base.add(16).cast::<f32>()),
             max_anisotropy: ptr::read_unaligned(base.add(20).cast::<u32>()),
             comparison_func: ptr::read_unaligned(base.add(24).cast::<u32>()),
+            border_color: sampler_border_floats_to_vk(border_rgba),
             min_lod: ptr::read_unaligned(base.add(44).cast::<f32>()),
             max_lod: ptr::read_unaligned(base.add(48).cast::<f32>()),
         }
@@ -12505,6 +12622,7 @@ unsafe fn d3d12_dev_create_sampler_impl(
             mip_lod_bias: 0.0,
             max_anisotropy: 1,
             comparison_func: 1,
+            border_color: 0,
             min_lod: 0.0,
             max_lod: 1000.0,
         }
@@ -13178,8 +13296,48 @@ fn d3d12_format_support_for_dxgi(fmt: u32) -> (u32, u32) {
                 | TYPED_UAV,
             UAV_TYPED_LOAD | UAV_TYPED_STORE,
         ),
+        // Typeless depth-compatible formats (R32_TYPELESS, R16_TYPELESS)
+        39 | 53 => (
+            BUFFER
+                | TEX1D
+                | TEX2D
+                | TEX3D
+                | TEXCUBE
+                | MIP
+                | SHADER_LOAD
+                | SHADER_SAMPLE
+                | SHADER_SAMPLE_CMP
+                | SHADER_GATHER
+                | SHADER_GATHER_CMP
+                | CAST_LAYOUT,
+            0,
+        ),
+        // Depth-view scalar formats (R32_FLOAT, R16_UNORM) also support comparison sampling
+        41 | 56 => (
+            BUFFER
+                | IA_VB
+                | TEX1D
+                | TEX2D
+                | TEX3D
+                | TEXCUBE
+                | MIP
+                | SHADER_LOAD
+                | SHADER_SAMPLE
+                | SHADER_SAMPLE_CMP
+                | SHADER_GATHER
+                | SHADER_GATHER_CMP
+                | RENDER_TARGET
+                | BLENDABLE
+                | MS_RESOLVE
+                | DISPLAY
+                | CAST_LAYOUT
+                | MS_RT
+                | MS_LOAD
+                | TYPED_UAV,
+            UAV_TYPED_LOAD | UAV_TYPED_STORE,
+        ),
         // Typeless color formats
-        1 | 5 | 9 | 15 | 23 | 27 | 33 | 39 | 48 | 53 | 60 => (
+        1 | 5 | 9 | 15 | 23 | 27 | 33 | 48 | 60 => (
             BUFFER
                 | TEX1D
                 | TEX2D
@@ -16413,6 +16571,7 @@ unsafe fn d3d12_cl7_barrier_impl(
         return;
     }
     let groups = (num_barrier_groups as usize).min(64);
+    let mut exec_barriers = Vec::new();
     for gi in 0..groups {
         let g = ptr::read_unaligned(p_barrier_groups.add(gi));
         if g.num_barriers == 0 || g.p_barriers.is_null() {
@@ -16421,28 +16580,37 @@ unsafe fn d3d12_cl7_barrier_impl(
         let count = (g.num_barriers as usize).min(4096);
         match g.kind {
             0 => {
-                // Global barrier -> emit full ordering barrier
-                record_cmd_op(
-                    this,
-                    RecordedD3d12Op::AliasingBarrier {
-                        before_id: 0,
-                        after_id: 0,
-                    },
-                );
+                let ptr_gb = g.p_barriers.cast::<D3d12GlobalBarrier>();
+                for bi in 0..count {
+                    let gb = ptr::read_unaligned(ptr_gb.add(bi));
+                    exec_barriers.push(D3d12ExecEnhancedBarrier::Global(
+                        D3d12ExecEnhancedGlobalBarrier {
+                            sync_before: gb.sync_before,
+                            sync_after: gb.sync_after,
+                            access_before: gb.access_before,
+                            access_after: gb.access_after,
+                        },
+                    ));
+                }
             }
             1 => {
                 let ptr_tb = g.p_barriers.cast::<D3d12TextureBarrier>();
                 for bi in 0..count {
                     let tb = ptr::read_unaligned(ptr_tb.add(bi));
                     if let Some(res) = valid_obj(tb.p_resource) {
-                        record_cmd_op(
-                            this,
-                            RecordedD3d12Op::Barrier {
+                        exec_barriers.push(D3d12ExecEnhancedBarrier::Texture(
+                            D3d12ExecEnhancedTextureBarrier {
+                                sync_before: tb.sync_before,
+                                sync_after: tb.sync_after,
+                                access_before: tb.access_before,
+                                access_after: tb.access_after,
+                                layout_before: tb.layout_before,
+                                layout_after: tb.layout_after,
                                 resource_id: res.id,
-                                before: barrier_layout_to_state(tb.layout_before),
-                                after: barrier_layout_to_state(tb.layout_after),
+                                subresources: tb.subresources,
+                                flags: tb.flags,
                             },
-                        );
+                        ));
                     }
                 }
             }
@@ -16451,19 +16619,25 @@ unsafe fn d3d12_cl7_barrier_impl(
                 for bi in 0..count {
                     let bb = ptr::read_unaligned(ptr_bb.add(bi));
                     if let Some(res) = valid_obj(bb.p_resource) {
-                        record_cmd_op(
-                            this,
-                            RecordedD3d12Op::Barrier {
+                        exec_barriers.push(D3d12ExecEnhancedBarrier::Buffer(
+                            D3d12ExecEnhancedBufferBarrier {
+                                sync_before: bb.sync_before,
+                                sync_after: bb.sync_after,
+                                access_before: bb.access_before,
+                                access_after: bb.access_after,
                                 resource_id: res.id,
-                                before: 0,
-                                after: 0,
+                                offset: bb.offset,
+                                size: bb.size,
                             },
-                        );
+                        ));
                     }
                 }
             }
             _ => {}
         }
+    }
+    if !exec_barriers.is_empty() {
+        record_cmd_op(this, RecordedD3d12Op::EnhancedBarriers(exec_barriers));
     }
 }
 
@@ -21939,12 +22113,13 @@ mod tests {
                 )));
                 assert!(ops.iter().any(|op| {
                     matches!(
-                        *op,
-                        RecordedD3d12Op::Barrier {
-                            resource_id,
-                            after: 0xC0,
-                            ..
-                        } if resource_id == tex_id
+                        op,
+                        RecordedD3d12Op::EnhancedBarriers(barriers)
+                            if barriers.iter().any(|b| matches!(
+                                b,
+                                D3d12ExecEnhancedBarrier::Texture(tb)
+                                    if tb.resource_id == tex_id && tb.layout_after == 6
+                            ))
                     )
                 }));
             }
@@ -24778,10 +24953,14 @@ mod tests {
 
             let st = bridge.state.lock().unwrap();
             let ops = &st.cmd_lists.get(&(*cl).id).unwrap().ops;
-            let barrier_count = ops
+            let barrier_count: usize = ops
                 .iter()
-                .filter(|op| matches!(op, RecordedD3d12Op::Barrier { .. }))
-                .count();
+                .map(|op| match op {
+                    RecordedD3d12Op::Barrier { .. } => 1,
+                    RecordedD3d12Op::EnhancedBarriers(bs) => bs.len(),
+                    _ => 0,
+                })
+                .sum();
             assert_eq!(barrier_count, 128);
             assert!(ops
                 .iter()
@@ -24920,6 +25099,357 @@ mod tests {
             f_rel(dev);
             f_rel(adapter);
             f_rel(factory);
+        }
+        assert_eq!(bridge.leaked_com_object_count(), 0);
+    }
+
+    #[test]
+    fn sampler_border_colors_alrs_alsb_format_support_and_enhanced_barriers_multigroup() {
+        assert_eq!(static_border_color_to_vk(0), 0);
+        assert_eq!(static_border_color_to_vk(1), 2);
+        assert_eq!(static_border_color_to_vk(2), 4);
+        assert_eq!(sampler_border_floats_to_vk([0.0, 0.0, 0.0, 0.0]), 0);
+        assert_eq!(sampler_border_floats_to_vk([0.0, 0.0, 0.0, 1.0]), 2);
+        assert_eq!(sampler_border_floats_to_vk([1.0, 1.0, 1.0, 1.0]), 4);
+
+        // Verify ALRS + ALSB preserves static sampler border colors cleanly.
+        let parsed = ParsedRootSignature {
+            params: Vec::new(),
+            static_samplers: vec![ParsedStaticSampler {
+                filter: 0x95,
+                address_u: 4,
+                address_v: 4,
+                address_w: 4,
+                mip_lod_bias: 0.0,
+                max_anisotropy: 1,
+                comparison_func: 2,
+                border_color: 4, // FLOAT_OPAQUE_WHITE
+                min_lod: 0.0,
+                max_lod: 0.0,
+                shader_reg: 0,
+                reg_space: 0,
+            }],
+        };
+        let encoded = encode_alrs_v3_blob(1, 42, &parsed);
+        assert!(encoded.starts_with(b"ALRS\x03\x00\x00\x00"));
+        let decoded = decode_alrs_blob(&encoded);
+        assert_eq!(decoded.static_samplers.len(), 1);
+        assert_eq!(decoded.static_samplers[0].border_color, 4);
+
+        // Verify depth scalar/typeless DXGI format support flags include SHADER_SAMPLE_CMP (0x400).
+        for fmt in [20u32, 39, 40, 41, 45, 53, 55, 56] {
+            let (s1, _) = d3d12_format_support_for_dxgi(fmt);
+            assert_ne!(
+                s1 & 0x0000_0400,
+                0,
+                "DXGI format {fmt} missing D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE_COMPARISON"
+            );
+        }
+
+        // Verify ID3D12GraphicsCommandList7::Barrier batches Global + Texture + Buffer groups
+        // cleanly into RecordedD3d12Op::EnhancedBarriers and preserves float border colors in CreateSampler.
+        let rec = FlightRecorder::new(ProvenanceMetadata::new(
+            "d3d12-entry107-test",
+            "AnotherLayer",
+            "test",
+            HostCpuFeatures::default(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+        let sim = SimulatedRhiDevice::vulkan_baseline(
+            "NVIDIA GeForce RTX 4060 Ti",
+            8 * 1024 * 1024 * 1024,
+        );
+        let bridge = D3D12ComBridge::new(
+            sim.capabilities().clone(),
+            sim.query_memory_budget().unwrap(),
+            None,
+            None,
+            rec,
+        )
+        .expect("bridge");
+
+        #[cfg(target_arch = "x86_64")]
+        type AbiRel = unsafe extern "win64" fn(*mut GuestComObject) -> u32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiRel = unsafe extern "system" fn(*mut GuestComObject) -> u32;
+        #[cfg(target_arch = "x86_64")]
+        type AbiCreateCa = unsafe extern "win64" fn(
+            *mut GuestComObject,
+            u32,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiCreateCa = unsafe extern "system" fn(
+            *mut GuestComObject,
+            u32,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type AbiCreateCl = unsafe extern "win64" fn(
+            *mut GuestComObject,
+            u32,
+            u32,
+            *mut GuestComObject,
+            *mut GuestComObject,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiCreateCl = unsafe extern "system" fn(
+            *mut GuestComObject,
+            u32,
+            u32,
+            *mut GuestComObject,
+            *mut GuestComObject,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type AbiCreateHeap = unsafe extern "win64" fn(
+            *mut GuestComObject,
+            *const D3d12DescriptorHeapDesc,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiCreateHeap = unsafe extern "system" fn(
+            *mut GuestComObject,
+            *const D3d12DescriptorHeapDesc,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type AbiCpuStart = unsafe extern "win64" fn(
+            *mut GuestComObject,
+            *mut D3d12CpuDescriptorHandle,
+        ) -> *mut D3d12CpuDescriptorHandle;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiCpuStart = unsafe extern "system" fn(
+            *mut GuestComObject,
+            *mut D3d12CpuDescriptorHandle,
+        ) -> *mut D3d12CpuDescriptorHandle;
+        #[cfg(target_arch = "x86_64")]
+        type AbiCreateSampler =
+            unsafe extern "win64" fn(*mut GuestComObject, *const c_void, D3d12CpuDescriptorHandle);
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiCreateSampler =
+            unsafe extern "system" fn(*mut GuestComObject, *const c_void, D3d12CpuDescriptorHandle);
+        #[cfg(target_arch = "x86_64")]
+        type AbiCommitted = unsafe extern "win64" fn(
+            *mut GuestComObject,
+            *const D3d12HeapProperties,
+            u32,
+            *const D3d12ResourceDesc,
+            u32,
+            *const c_void,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiCommitted = unsafe extern "system" fn(
+            *mut GuestComObject,
+            *const D3d12HeapProperties,
+            u32,
+            *const D3d12ResourceDesc,
+            u32,
+            *const c_void,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type AbiBarrier =
+            unsafe extern "win64" fn(*mut GuestComObject, u32, *const D3d12BarrierGroup);
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiBarrier =
+            unsafe extern "system" fn(*mut GuestComObject, u32, *const D3d12BarrierGroup);
+        #[cfg(target_arch = "x86_64")]
+        type AbiClose = unsafe extern "win64" fn(*mut GuestComObject) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiClose = unsafe extern "system" fn(*mut GuestComObject) -> i32;
+
+        unsafe {
+            let dev = bridge.create_d3d12_device();
+            let mut ca = ptr::null_mut();
+            let mut cl = ptr::null_mut();
+            let mut smp_heap = ptr::null_mut();
+            let mut buf = ptr::null_mut();
+            let mut tex = ptr::null_mut();
+
+            let f_ca: AbiCreateCa = vslot(dev, 9);
+            let f_cl: AbiCreateCl = vslot(dev, 12);
+            let f_heap: AbiCreateHeap = vslot(dev, 14);
+            let f_sampler: AbiCreateSampler = vslot(dev, 22);
+            let f_comm: AbiCommitted = vslot(dev, 27);
+
+            assert_eq!(f_ca(dev, 0, &IID_ID3D12_COMMAND_ALLOCATOR, &mut ca), S_OK);
+            assert_eq!(
+                f_cl(
+                    dev,
+                    0,
+                    0,
+                    ca,
+                    ptr::null_mut(),
+                    &IID_ID3D12_GRAPHICS_COMMAND_LIST7,
+                    &mut cl
+                ),
+                S_OK
+            );
+            let hdesc = D3d12DescriptorHeapDesc {
+                kind: 1, // SAMPLER
+                num_descriptors: 4,
+                flags: 1,
+                node_mask: 0,
+            };
+            assert_eq!(
+                f_heap(dev, &hdesc, &IID_ID3D12_DESCRIPTOR_HEAP, &mut smp_heap),
+                S_OK
+            );
+            let mut h_cpu = D3d12CpuDescriptorHandle::default();
+            let f_cpu_start: AbiCpuStart = vslot(smp_heap, 9);
+            f_cpu_start(smp_heap, &mut h_cpu);
+
+            // 52-byte D3D12_SAMPLER_DESC with BorderColor = (1, 1, 1, 1)
+            let mut sdesc = [0u8; 52];
+            sdesc[0..4].copy_from_slice(&0x95u32.to_le_bytes()); // COMPARISON_MIN_MAG_MIP_LINEAR
+            sdesc[4..8].copy_from_slice(&4u32.to_le_bytes()); // BORDER
+            sdesc[8..12].copy_from_slice(&4u32.to_le_bytes());
+            sdesc[12..16].copy_from_slice(&4u32.to_le_bytes());
+            sdesc[20..24].copy_from_slice(&1u32.to_le_bytes()); // MaxAnisotropy
+            sdesc[24..28].copy_from_slice(&2u32.to_le_bytes()); // LESS
+            for off in [28usize, 32, 36, 40] {
+                sdesc[off..off + 4].copy_from_slice(&1.0f32.to_le_bytes());
+            }
+            sdesc[48..52].copy_from_slice(&1000.0f32.to_le_bytes());
+            f_sampler(dev, sdesc.as_ptr().cast(), h_cpu);
+
+            let hp = D3d12HeapProperties {
+                kind: 1,
+                ..Default::default()
+            };
+            let bdesc = D3d12ResourceDesc {
+                dimension: 1,
+                width: 256,
+                height: 1,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                layout: 1,
+                ..Default::default()
+            };
+            let tdesc = D3d12ResourceDesc {
+                dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                width: 16,
+                height: 16,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format: 55, // D16_UNORM
+                sample_desc: DxgiSampleDesc {
+                    count: 1,
+                    quality: 0,
+                },
+                flags: 2, // ALLOW_DEPTH_STENCIL
+                ..Default::default()
+            };
+            assert_eq!(
+                f_comm(
+                    dev,
+                    &hp,
+                    0,
+                    &bdesc,
+                    0,
+                    ptr::null(),
+                    &IID_ID3D12_RESOURCE,
+                    &mut buf
+                ),
+                S_OK
+            );
+            assert_eq!(
+                f_comm(
+                    dev,
+                    &hp,
+                    0,
+                    &tdesc,
+                    0,
+                    ptr::null(),
+                    &IID_ID3D12_RESOURCE,
+                    &mut tex
+                ),
+                S_OK
+            );
+
+            let gb = D3d12GlobalBarrier {
+                sync_before: 1,
+                sync_after: 4,
+                access_before: 4,
+                access_after: 8,
+            };
+            let tb = D3d12TextureBarrier {
+                sync_before: 1,
+                sync_after: 4,
+                access_before: 4,
+                access_after: 8,
+                layout_before: 1,
+                layout_after: 6,
+                p_resource: tex,
+                subresources: [0, 1, 0, 1, 0, 1],
+                flags: 0,
+            };
+            let bb = D3d12BufferBarrier {
+                sync_before: 2,
+                sync_after: 4,
+                access_before: 8,
+                access_after: 16,
+                p_resource: buf,
+                offset: 0,
+                size: 256,
+            };
+            let grps = [
+                D3d12BarrierGroup {
+                    kind: 0,
+                    num_barriers: 1,
+                    p_barriers: (&raw const gb).cast(),
+                },
+                D3d12BarrierGroup {
+                    kind: 1,
+                    num_barriers: 1,
+                    p_barriers: (&raw const tb).cast(),
+                },
+                D3d12BarrierGroup {
+                    kind: 2,
+                    num_barriers: 1,
+                    p_barriers: (&raw const bb).cast(),
+                },
+            ];
+            let f_bar: AbiBarrier = vslot(cl, 80);
+            let f_close: AbiClose = vslot(cl, 9);
+            f_bar(cl, 3, grps.as_ptr());
+            assert_eq!(f_close(cl), S_OK);
+
+            {
+                let st = bridge.state.lock().unwrap();
+                match st.descriptors.get(&h_cpu.ptr) {
+                    Some(D3d12DescriptorEntry::Sampler {
+                        comparison_func,
+                        border_color,
+                        ..
+                    }) => {
+                        assert_eq!(*comparison_func, 2);
+                        assert_eq!(*border_color, 4);
+                    }
+                    other => panic!("expected sampler descriptor, got {other:?}"),
+                }
+                let ops = &st.cmd_lists[&(*cl).id].ops;
+                assert!(ops.iter().any(|op| {
+                    matches!(op, RecordedD3d12Op::EnhancedBarriers(bs) if bs.len() == 3)
+                }));
+            }
+
+            let f_rel: AbiRel = vslot(dev, 2);
+            for o in [tex, buf, smp_heap, cl, ca, dev] {
+                f_rel(o);
+            }
         }
         assert_eq!(bridge.leaked_com_object_count(), 0);
     }

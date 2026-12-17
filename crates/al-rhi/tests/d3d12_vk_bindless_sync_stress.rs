@@ -755,6 +755,7 @@ fn graphics_bindless_multi_pass_end_to_end_pixel_parity() {
                             mip_lod_bias: 0.0,
                             max_anisotropy: 1,
                             comparison_func: 1,
+                            border_color: 0,
                             min_lod: 0.0,
                             max_lod: 1000.0,
                         },
