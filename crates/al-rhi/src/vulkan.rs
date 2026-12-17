@@ -155,6 +155,7 @@ const VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: u32 = 2;
 pub(crate) const VK_QUEUE_GRAPHICS_BIT: VkFlags = 0x1;
 pub(crate) const VK_QUEUE_COMPUTE_BIT: VkFlags = 0x2;
 const VK_QUEUE_TRANSFER_BIT: VkFlags = 0x4;
+pub(crate) const VK_QUEUE_SPARSE_BINDING_BIT: VkFlags = 0x8;
 
 pub(crate) const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: VkFlags = 0x1;
 pub(crate) const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: VkFlags = 0x2;
@@ -235,7 +236,13 @@ pub(crate) const VK_FRONT_FACE_COUNTER_CLOCKWISE: u32 = 0;
 pub(crate) const VK_COMPARE_OP_LESS: u32 = 1;
 pub(crate) const VK_DYNAMIC_STATE_VIEWPORT: u32 = 0;
 pub(crate) const VK_DYNAMIC_STATE_SCISSOR: u32 = 1;
+pub(crate) const VK_DYNAMIC_STATE_DEPTH_BOUNDS: u32 = 5;
 pub(crate) const VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR: u32 = 1_000_226_000;
+pub(crate) const VK_STRUCTURE_TYPE_BIND_SPARSE_INFO: u32 = 7;
+pub(crate) const VK_BUFFER_CREATE_SPARSE_BINDING_BIT: VkFlags = 0x0000_0001;
+pub(crate) const VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT: VkFlags = 0x0000_0002;
+pub(crate) const VK_IMAGE_CREATE_SPARSE_BINDING_BIT: VkFlags = 0x0000_0001;
+pub(crate) const VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT: VkFlags = 0x0000_0002;
 pub(crate) const VK_ATTACHMENT_LOAD_OP_CLEAR: u32 = 1;
 pub(crate) const VK_ATTACHMENT_STORE_OP_STORE: u32 = 0;
 pub(crate) const VK_INDEX_TYPE_UINT16: u32 = 0;
@@ -1928,7 +1935,12 @@ pub(crate) fn inspect_physical_device(
         && fragment_shading_rate_max_size[0] >= 4
         && fragment_shading_rate_max_size[1] >= 4;
 
-    let caps = VulkanCapabilities {
+    let depth_bounds = feats2.features.features[14] == VK_TRUE;
+    let sparse_binding = feats2.features.features[44] == VK_TRUE;
+    let sparse_residency_buffer = sparse_binding && feats2.features.features[45] == VK_TRUE;
+    let sparse_residency_image_2d = sparse_binding && feats2.features.features[46] == VK_TRUE;
+
+    let mut caps = VulkanCapabilities {
         api_version_major: major,
         api_version_minor: minor,
         descriptor_indexing: vk12.descriptor_indexing == VK_TRUE,
@@ -1946,6 +1958,10 @@ pub(crate) fn inspect_physical_device(
         mesh_shader,
         task_shader,
         fragment_shading_rate,
+        depth_bounds,
+        sparse_binding,
+        sparse_residency_buffer,
+        sparse_residency_image_2d,
         subgroup_size_control,
         subgroup_size: sg_props.subgroup_size,
         min_subgroup_size: sg_ctrl_props.min_subgroup_size,
@@ -1978,6 +1994,12 @@ pub(crate) fn inspect_physical_device(
                 "physical device has no graphics queue family",
             )
         })? as u32;
+
+    if (qfs[graphics_queue_family as usize].queue_flags & VK_QUEUE_SPARSE_BINDING_BIT) == 0 {
+        caps.sparse_binding = false;
+        caps.sparse_residency_buffer = false;
+        caps.sparse_residency_image_2d = false;
+    }
 
     // Prefer dedicated DMA transfer family (TRANSFER without GRAPHICS/COMPUTE, or TRANSFER without GRAPHICS).
     let async_transfer_queue_family = qfs
@@ -2864,6 +2886,7 @@ impl VulkanDevice {
             11, // depthClamp
             12, // depthBiasClamp
             13, // fillModeNonSolid
+            14, // depthBounds
             19, // samplerAnisotropy
             22, // textureCompressionBC
             23, // occlusionQueryPrecise (VUID-vkCmdBeginQuery-queryType-00800)
@@ -2877,6 +2900,9 @@ impl VulkanDevice {
             34, // shaderSampledImageArrayDynamicIndexing
             35, // shaderStorageBufferArrayDynamicIndexing
             36, // shaderStorageImageArrayDynamicIndexing
+            44, // sparseBinding
+            45, // sparseResidencyBuffer
+            46, // sparseResidencyImage2D
         ];
         let mut feats2_enable: VkPhysicalDeviceFeatures2 = unsafe { zeroed() };
         feats2_enable.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
@@ -3095,6 +3121,26 @@ impl VulkanDevice {
     #[must_use]
     pub const fn supports_additional_fragment_shading_rates(&self) -> bool {
         self.adapter_info.fragment_shading_rate_additional_rates
+    }
+
+    #[must_use]
+    pub const fn supports_depth_bounds(&self) -> bool {
+        self.adapter_info.capabilities.depth_bounds
+    }
+
+    #[must_use]
+    pub const fn supports_sparse_binding(&self) -> bool {
+        self.adapter_info.capabilities.sparse_binding
+    }
+
+    #[must_use]
+    pub const fn supports_sparse_residency_buffer(&self) -> bool {
+        self.adapter_info.capabilities.sparse_residency_buffer
+    }
+
+    #[must_use]
+    pub const fn supports_sparse_residency_image_2d(&self) -> bool {
+        self.adapter_info.capabilities.sparse_residency_image_2d
     }
 
     #[must_use]

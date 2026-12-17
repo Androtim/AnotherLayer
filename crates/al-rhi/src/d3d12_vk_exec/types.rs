@@ -21,6 +21,231 @@ pub enum D3d12ExecResourceKind {
     },
 }
 
+/// Standard D3D12 sparse tile byte size (`64 KiB`).
+pub const D3D12_STANDARD_TILE_SIZE_BYTES: u64 = 65_536;
+/// Sentinel subresource start tile index for packed mip-tail subresources (`D3D12_PACKED_TILE`).
+pub const D3D12_PACKED_TILE_INDEX: u32 = u32::MAX;
+
+/// D3D12 tile shape in texels for non-packed mip levels (`D3D12_TILE_SHAPE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct D3d12ExecTileShape {
+    pub width_in_texels: u32,
+    pub height_in_texels: u32,
+    pub depth_in_texels: u32,
+}
+
+/// Packed mip-tail summary (`D3D12_PACKED_MIP_INFO`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct D3d12PackedMipInfo {
+    pub num_standard_mips: u8,
+    pub num_packed_mips: u8,
+    pub num_tiles_for_packed_mips: u32,
+    pub start_tile_index_in_overall_resource: u32,
+}
+
+/// Per-subresource tile grid description (`D3D12_SUBRESOURCE_TILING`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct D3d12ExecSubresourceTiling {
+    pub width_in_tiles: u32,
+    pub height_in_tiles: u16,
+    pub depth_in_tiles: u16,
+    pub start_tile_index_in_overall_resource: u32,
+}
+
+/// Complete sparse/reserved resource tiling layout (`GetResourceTiling`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct D3d12ExecResourceTiling {
+    pub num_tiles_for_entire_resource: u32,
+    pub packed_mip_info: D3d12PackedMipInfo,
+    pub tile_shape: D3d12ExecTileShape,
+    pub subresource_tilings: Vec<D3d12ExecSubresourceTiling>,
+}
+
+/// Tile coordinate (`D3D12_TILED_RESOURCE_COORDINATE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct D3d12ExecTileCoordinate {
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
+    pub subresource: u32,
+}
+
+/// Tile region extent (`D3D12_TILE_REGION_SIZE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct D3d12ExecTileRegion {
+    pub num_tiles: u32,
+    pub use_box: bool,
+    pub width: u32,
+    pub height: u16,
+    pub depth: u16,
+}
+
+/// Tile range mapping mode (`D3D12_TILE_RANGE_FLAGS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum D3d12ExecTileRangeFlag {
+    /// Linearly maps `tile_count` tiles starting from `heap_tile_offset`.
+    None = 0,
+    /// Unmaps `tile_count` tiles (`VK_NULL_HANDLE`).
+    Null = 1,
+    /// Leaves existing mappings for `tile_count` tiles untouched.
+    Skip = 2,
+    /// Maps all `tile_count` tiles to the single tile at `heap_tile_offset`.
+    ReuseSingleTile = 4,
+}
+
+impl D3d12ExecTileRangeFlag {
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Self {
+        match raw {
+            1 => Self::Null,
+            2 => Self::Skip,
+            4 => Self::ReuseSingleTile,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Heap tile range descriptor passed to `UpdateTileMappings`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct D3d12ExecTileRange {
+    pub flag: D3d12ExecTileRangeFlag,
+    pub heap_tile_offset: u32,
+    pub tile_count: u32,
+}
+
+/// Returns the standard 64 KiB tile dimensions in texels for a DXGI format.
+#[must_use]
+pub const fn dxgi_format_tile_shape(dxgi_format: u32) -> D3d12ExecTileShape {
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/direct3d12/volume-tiled-resources#tile-shapes
+    let (w, h) = match dxgi_format {
+        // 128-bit (16 B/texel)
+        1..=4 => (64, 64),
+        // 64-bit (8 B/texel)
+        9..=14 => (128, 64),
+        // 16-bit (2 B/texel)
+        34..=38 | 49..=59 | 85..=86 => (256, 128),
+        // 8-bit (1 B/texel)
+        60..=65 => (256, 256),
+        // BC1 / BC4 (8 B per 4x4 block -> 8192 blocks = 512x256 texels)
+        70..=72 | 79..=81 => (512, 256),
+        // BC2 / BC3 / BC5 / BC6H / BC7 (16 B per 4x4 block -> 4096 blocks = 256x256 texels)
+        73..=78 | 82..=84 | 94..=99 => (256, 256),
+        // 32-bit default (R8G8B8A8, B8G8R8A8, R32, D32_FLOAT, R10G10B10A2, R11G11B10)
+        _ => (128, 128),
+    };
+    D3d12ExecTileShape {
+        width_in_texels: w,
+        height_in_texels: h,
+        depth_in_texels: 1,
+    }
+}
+
+/// Computes spec-accurate D3D12 tiling metadata (`GetResourceTiling`) for a 2D texture or buffer,
+/// optionally refined by live Vulkan `VkSparseImageMemoryRequirements` granularity and mip tail.
+#[must_use]
+pub fn compute_resource_tiling(
+    width: u32,
+    height: u32,
+    mip_levels: u32,
+    dxgi_format: u32,
+    vk_granularity: Option<[u32; 3]>,
+    vk_mip_tail_first_lod: Option<u32>,
+    vk_mip_tail_size: Option<u64>,
+) -> D3d12ExecResourceTiling {
+    let std_shape = dxgi_format_tile_shape(dxgi_format);
+    let tile_shape = if let Some([gw, gh, gd]) = vk_granularity {
+        if gw > 0 && gh > 0 {
+            D3d12ExecTileShape {
+                width_in_texels: gw,
+                height_in_texels: gh,
+                depth_in_texels: gd.max(1),
+            }
+        } else {
+            std_shape
+        }
+    } else {
+        std_shape
+    };
+    let w0 = width.max(1);
+    let h0 = height.max(1);
+    let mips = mip_levels.max(1);
+
+    let bytes_per_pixel = match dxgi_format {
+        1..=4 => 16u64,
+        9..=14 => 8,
+        34..=38 | 49..=59 | 85..=86 => 2,
+        60..=65 => 1,
+        _ => 4,
+    };
+
+    let mut subresource_tilings = Vec::with_capacity(mips as usize);
+    let mut tile_cursor = 0u32;
+    let mut first_packed_mip: Option<u32> = None;
+    let mut packed_bytes_est = 0u64;
+
+    for m in 0..mips {
+        let mw = (w0 >> m).max(1);
+        let mh = (h0 >> m).max(1);
+        let forced_packed = vk_mip_tail_first_lod.is_some_and(|lod| m >= lod);
+        let fits_standard = mw >= tile_shape.width_in_texels && mh >= tile_shape.height_in_texels;
+        if first_packed_mip.is_none() && !forced_packed && fits_standard {
+            let wt = mw.div_ceil(tile_shape.width_in_texels);
+            let ht = mh.div_ceil(tile_shape.height_in_texels) as u16;
+            let dt = 1u16;
+            subresource_tilings.push(D3d12ExecSubresourceTiling {
+                width_in_tiles: wt,
+                height_in_tiles: ht,
+                depth_in_tiles: dt,
+                start_tile_index_in_overall_resource: tile_cursor,
+            });
+            tile_cursor = tile_cursor.saturating_add(wt * u32::from(ht) * u32::from(dt));
+        } else {
+            if first_packed_mip.is_none() {
+                first_packed_mip = Some(m);
+            }
+            packed_bytes_est =
+                packed_bytes_est.saturating_add(u64::from(mw) * u64::from(mh) * bytes_per_pixel);
+            subresource_tilings.push(D3d12ExecSubresourceTiling {
+                width_in_tiles: 0,
+                height_in_tiles: 0,
+                depth_in_tiles: 0,
+                start_tile_index_in_overall_resource: D3D12_PACKED_TILE_INDEX,
+            });
+        }
+    }
+
+    let (num_standard_mips, num_packed_mips, num_tiles_for_packed_mips, start_packed) =
+        if let Some(first_packed) = first_packed_mip {
+            let packed_count = mips - first_packed;
+            let tail_tiles = match vk_mip_tail_size {
+                Some(sz) if sz > 0 => sz.div_ceil(D3D12_STANDARD_TILE_SIZE_BYTES) as u32,
+                _ => packed_bytes_est
+                    .div_ceil(D3D12_STANDARD_TILE_SIZE_BYTES)
+                    .max(1) as u32,
+            };
+            (
+                first_packed as u8,
+                packed_count as u8,
+                tail_tiles,
+                tile_cursor,
+            )
+        } else {
+            (mips as u8, 0, 0, 0)
+        };
+
+    D3d12ExecResourceTiling {
+        num_tiles_for_entire_resource: tile_cursor.saturating_add(num_tiles_for_packed_mips),
+        packed_mip_info: D3d12PackedMipInfo {
+            num_standard_mips,
+            num_packed_mips,
+            num_tiles_for_packed_mips,
+            start_tile_index_in_overall_resource: start_packed,
+        },
+        tile_shape,
+        subresource_tilings,
+    }
+}
+
 /// `(should_close, resized_to, minimized)` tuple returned by swapchain event polling.
 pub type SwapchainEventTuple = (bool, Option<(u32, u32)>, bool);
 
@@ -160,7 +385,7 @@ pub struct D3d12ExecShaderBindingSpec {
 }
 
 /// Input element layout extracted from `D3D12_GRAPHICS_PIPELINE_STATE_DESC`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct D3d12ExecInputElement {
     pub semantic_name: String,
     pub semantic_index: u32,
@@ -193,6 +418,7 @@ pub struct D3d12ExecGraphicsPsoSpec {
     pub depth_enable: bool,
     pub depth_write: bool,
     pub depth_func: u32,
+    pub depth_bounds_test_enable: bool,
     pub blend_enable: [bool; 8],
     pub src_blend: [u32; 8],
     pub dst_blend: [u32; 8],
@@ -204,6 +430,15 @@ pub struct D3d12ExecGraphicsPsoSpec {
     pub num_rts: u32,
     pub rtv_formats: [u32; 8],
     pub dsv_format: u32,
+}
+
+impl D3d12ExecGraphicsPsoSpec {
+    /// Sets `depth_bounds_test_enable` on a constructed graphics PSO specification.
+    #[must_use]
+    pub const fn with_depth_bounds_test(mut self, enable: bool) -> Self {
+        self.depth_bounds_test_enable = enable;
+        self
+    }
 }
 
 /// Complete compute pipeline specification passed from `al-hle`.
@@ -317,6 +552,7 @@ impl D3d12ExecGraphicsPsoSpec {
                 depth_enable,
                 depth_write,
                 depth_func,
+                depth_bounds_test_enable: false,
                 blend_enable,
                 src_blend,
                 dst_blend,
@@ -564,6 +800,10 @@ pub enum D3d12ExecCommand {
         width: u32,
         height: u32,
         combiners: [u32; 2],
+    },
+    SetDepthBounds {
+        min: f32,
+        max: f32,
     },
     SetTopology(u32),
     SetVertexBuffers {

@@ -338,6 +338,10 @@ pub struct VulkanCapabilities {
     pub mesh_shader: bool,
     pub task_shader: bool,
     pub fragment_shading_rate: bool,
+    pub depth_bounds: bool,
+    pub sparse_binding: bool,
+    pub sparse_residency_buffer: bool,
+    pub sparse_residency_image_2d: bool,
     pub subgroup_size_control: bool,
     /// Default subgroup (wave) size reported by the driver; `0` if unknown.
     pub subgroup_size: u32,
@@ -356,6 +360,13 @@ impl VulkanCapabilities {
             || (self.subgroup_size_control
                 && self.min_subgroup_size <= 64
                 && self.max_subgroup_size >= 64)
+    }
+
+    /// Returns `true` when both Vulkan sparse binding and sparse 2D image residency are enabled
+    /// for D3D12 tiled / reserved resource support.
+    #[must_use]
+    pub const fn supports_tiled_resources(&self) -> bool {
+        self.sparse_binding && self.sparse_residency_image_2d
     }
 
     /// Returns `true` when the Vulkan device satisfies the mandatory AnotherLayer baseline:
@@ -797,6 +808,10 @@ mod tests {
                 mesh_shader: true,
                 task_shader: true,
                 fragment_shading_rate: true,
+                depth_bounds: true,
+                sparse_binding: true,
+                sparse_residency_buffer: true,
+                sparse_residency_image_2d: true,
                 subgroup_size_control: true,
                 subgroup_size: 32,
                 min_subgroup_size: 32,
@@ -932,6 +947,10 @@ mod tests {
             mesh_shader: true,
             task_shader: true,
             fragment_shading_rate: true,
+            depth_bounds: true,
+            sparse_binding: true,
+            sparse_residency_buffer: true,
+            sparse_residency_image_2d: true,
             subgroup_size_control: true,
             subgroup_size: 32,
             min_subgroup_size: 32,

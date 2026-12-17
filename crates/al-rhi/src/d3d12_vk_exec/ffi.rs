@@ -2,11 +2,12 @@
 //! used internally by [`super::D3d12VkExecutor`].
 
 use crate::vulkan::{
-    device_proc, VkBuffer, VkClearValue, VkCommandBuffer, VkDevice, VkDeviceSize, VkExtent2D,
-    VkFlags, VkImage, VkImageSubresourceLayers, VkImageSubresourceRange, VkImageView, VkPipeline,
-    VkPipelineLayout, VkPipelineShaderStageCreateInfo, VkRect2D, VkResult, VulkanDevice,
-    VK_FORMAT_D32_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT,
-    VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R8G8B8A8_UNORM, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+    device_proc, VkBuffer, VkClearValue, VkCommandBuffer, VkDevice, VkDeviceMemory, VkDeviceSize,
+    VkExtent2D, VkFence, VkFlags, VkImage, VkImageSubresourceLayers, VkImageSubresourceRange,
+    VkImageView, VkPipeline, VkPipelineLayout, VkPipelineShaderStageCreateInfo, VkQueue, VkRect2D,
+    VkResult, VkSemaphore, VulkanDevice, VK_FORMAT_D32_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
+    VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R8G8B8A8_UNORM,
+    VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
 };
 use al_core::AlError;
 use std::ffi::c_void;
@@ -289,6 +290,106 @@ pub(super) struct VkMemoryBarrierRaw {
     pub dst_access: VkFlags,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(super) struct VkOffset3D {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(super) struct VkExtent3D {
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(super) struct VkImageSubresource {
+    pub aspect_mask: VkFlags,
+    pub mip_level: u32,
+    pub array_layer: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(super) struct VkSparseImageFormatProperties {
+    pub aspect_mask: VkFlags,
+    pub image_granularity: VkExtent3D,
+    pub flags: VkFlags,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(super) struct VkSparseImageMemoryRequirements {
+    pub format_properties: VkSparseImageFormatProperties,
+    pub image_mip_tail_first_lod: u32,
+    pub image_mip_tail_size: VkDeviceSize,
+    pub image_mip_tail_offset: VkDeviceSize,
+    pub image_mip_tail_stride: VkDeviceSize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct VkSparseMemoryBind {
+    pub resource_offset: VkDeviceSize,
+    pub size: VkDeviceSize,
+    pub memory: VkDeviceMemory,
+    pub memory_offset: VkDeviceSize,
+    pub flags: VkFlags,
+}
+
+#[repr(C)]
+pub(super) struct VkSparseBufferMemoryBindInfo {
+    pub buffer: VkBuffer,
+    pub bind_count: u32,
+    pub p_binds: *const VkSparseMemoryBind,
+}
+
+#[repr(C)]
+pub(super) struct VkSparseImageOpaqueMemoryBindInfo {
+    pub image: VkImage,
+    pub bind_count: u32,
+    pub p_binds: *const VkSparseMemoryBind,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct VkSparseImageMemoryBind {
+    pub subresource: VkImageSubresource,
+    pub offset: VkOffset3D,
+    pub extent: VkExtent3D,
+    pub memory: VkDeviceMemory,
+    pub memory_offset: VkDeviceSize,
+    pub flags: VkFlags,
+}
+
+#[repr(C)]
+pub(super) struct VkSparseImageMemoryBindInfo {
+    pub image: VkImage,
+    pub bind_count: u32,
+    pub p_binds: *const VkSparseImageMemoryBind,
+}
+
+#[repr(C)]
+pub(super) struct VkBindSparseInfo {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub wait_semaphore_count: u32,
+    pub p_wait_semaphores: *const VkSemaphore,
+    pub buffer_bind_count: u32,
+    pub p_buffer_binds: *const VkSparseBufferMemoryBindInfo,
+    pub image_opaque_bind_count: u32,
+    pub p_image_opaque_binds: *const VkSparseImageOpaqueMemoryBindInfo,
+    pub image_bind_count: u32,
+    pub p_image_binds: *const VkSparseImageMemoryBindInfo,
+    pub signal_semaphore_count: u32,
+    pub p_signal_semaphores: *const VkSemaphore,
+}
+
 pub(super) type FnCreateSampler = unsafe extern "system" fn(
     VkDevice,
     *const VkSamplerCreateInfo,
@@ -419,6 +520,11 @@ pub(super) type FnCmdClearAttachments = unsafe extern "system" fn(
 );
 pub(super) type FnCmdSetFragmentShadingRateKHR =
     unsafe extern "system" fn(VkCommandBuffer, *const VkExtent2D, *const u32);
+pub(super) type FnCmdSetDepthBounds = unsafe extern "system" fn(VkCommandBuffer, f32, f32);
+pub(super) type FnGetImageSparseMemoryRequirements =
+    unsafe extern "system" fn(VkDevice, VkImage, *mut u32, *mut VkSparseImageMemoryRequirements);
+pub(super) type FnQueueBindSparse =
+    unsafe extern "system" fn(VkQueue, u32, *const VkBindSparseInfo, VkFence) -> VkResult;
 
 pub(super) struct D3d12VkFns {
     pub create_sampler: FnCreateSampler,
@@ -455,6 +561,9 @@ pub(super) struct D3d12VkFns {
     pub cmd_draw_mesh_tasks_ext: Option<FnCmdDrawMeshTasksEXT>,
     pub cmd_clear_attachments: FnCmdClearAttachments,
     pub cmd_set_fragment_shading_rate_khr: Option<FnCmdSetFragmentShadingRateKHR>,
+    pub cmd_set_depth_bounds: Option<FnCmdSetDepthBounds>,
+    pub get_image_sparse_memory_requirements: Option<FnGetImageSparseMemoryRequirements>,
+    pub queue_bind_sparse: Option<FnQueueBindSparse>,
 }
 
 impl D3d12VkFns {
@@ -529,6 +638,21 @@ impl D3d12VkFns {
             cmd_clear_attachments: device_proc(gdpa, dev, b"vkCmdClearAttachments\0")?,
             cmd_set_fragment_shading_rate_khr: if allow_fsr {
                 device_proc(gdpa, dev, b"vkCmdSetFragmentShadingRateKHR\0").ok()
+            } else {
+                None
+            },
+            cmd_set_depth_bounds: if vk_dev.supports_depth_bounds() {
+                device_proc(gdpa, dev, b"vkCmdSetDepthBounds\0").ok()
+            } else {
+                None
+            },
+            get_image_sparse_memory_requirements: if vk_dev.supports_sparse_binding() {
+                device_proc(gdpa, dev, b"vkGetImageSparseMemoryRequirements\0").ok()
+            } else {
+                None
+            },
+            queue_bind_sparse: if vk_dev.supports_sparse_binding() {
+                device_proc(gdpa, dev, b"vkQueueBindSparse\0").ok()
             } else {
                 None
             },

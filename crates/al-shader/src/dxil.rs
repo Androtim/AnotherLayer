@@ -2966,8 +2966,10 @@ fn parse_function_block(
                         let mut cases = Vec::new();
                         let mut c = 3usize;
                         while c + 1 < rec.ops.len() {
-                            let case_val_id =
-                                read_val_id_rel(rec.ops[c], cur_val_id, use_relative, &values)?;
+                            // In LLVM 3.7 bitcode, FUNC_CODE_INST_SWITCH encodes the condition operand
+                            // relative to cur_val_id when use_relative is set, whereas case constants
+                            // are always stored as absolute ValueList indices.
+                            let case_val_id = rec.ops[c] as usize;
                             let case_val = match values.get(case_val_id).map(|v| &v.kind) {
                                 Some(LlvmValueKind::Constant {
                                     val: LlvmConstant::Int(v),
@@ -14849,5 +14851,165 @@ mod tests {
             saw_quad_cap && quad_swap_count == 3 && quad_bcast_count == 1,
             "expected Quad cap + 3 swaps + 1 broadcast: cap={saw_quad_cap} swaps={quad_swap_count} bcast={quad_bcast_count}"
         );
+    }
+
+    #[test]
+    fn dxil_sm6_switch_absolute_case_constants_with_relative_ids() {
+        let mut w = BitcodeWriter::new();
+        let bi = w.enter_subblock(2, BLOCKINFO_BLOCK_ID, 3);
+        w.write_unabbrev(3, BLOCKINFO_CODE_SETBID, &[u64::from(METADATA_BLOCK_ID)]);
+        w.write_abbrev_string_def(3, u64::from(METADATA_STRING));
+        w.end_subblock(3, bi);
+
+        let mb = w.enter_subblock(2, MODULE_BLOCK_ID, 4);
+        w.write_unabbrev(4, MODULE_CODE_VERSION, &[1]); // use_relative = true
+
+        let tb = w.enter_subblock(4, TYPE_BLOCK_ID_NEW, 4);
+        w.write_unabbrev(4, TYPE_CODE_NUMENTRY, &[6]);
+        w.write_unabbrev(4, TYPE_CODE_VOID, &[]); // 0
+        w.write_unabbrev(4, TYPE_CODE_INTEGER, &[32]); // 1: i32
+        w.write_unabbrev(4, TYPE_CODE_INTEGER, &[8]); // 2: i8
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0]); // 3: void()
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 1, 1, 1, 1, 2, 1]); // 4: loadInput.i32
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0, 1, 1, 1, 2, 1]); // 5: storeOutput.i32
+        w.end_subblock(4, tb);
+
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[3, 0, 0, 0]); // 0 ps_main
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[4, 0, 1, 0]); // 1 loadInput.i32
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[5, 0, 1, 0]); // 2 storeOutput.i32
+
+        let mcb = w.enter_subblock(4, CONSTANTS_BLOCK_ID, 4);
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[1]);
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(6)]); // 3: 6
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(0)]); // 4: 0
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(2)]); // 5: case 2
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(5)]); // 6: case 5
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(9)]); // 7: case 9
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(4)]); // 8: LOAD_INPUT
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(5)]); // 9: STORE_OUTPUT
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[2]);
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(0)]); // 10: i8 0
+        w.end_subblock(4, mcb);
+
+        let st = w.enter_subblock(4, VALUE_SYMTAB_BLOCK_ID, 4);
+        for (vid, name) in [
+            (0usize, "ps_main"),
+            (1, "dx.op.loadInput.i32"),
+            (2, "dx.op.storeOutput.i32"),
+        ] {
+            let mut ops = vec![vid as u64];
+            ops.extend(name.as_bytes().iter().map(|&b| u64::from(b)));
+            w.write_unabbrev(4, VST_CODE_ENTRY, &ops);
+        }
+        w.end_subblock(4, st);
+
+        let mdb = w.enter_subblock(4, METADATA_BLOCK_ID, 4);
+        write_str_rec(&mut w, 4, METADATA_STRING, "ps");
+        w.write_unabbrev(4, METADATA_VALUE, &[1, 3]);
+        w.write_unabbrev(4, METADATA_VALUE, &[1, 4]);
+        w.write_unabbrev(4, METADATA_NODE, &[1, 2, 3]);
+        w.write_unabbrev(4, METADATA_NODE, &[0, 0, 0, 0]);
+        write_str_rec(&mut w, 4, METADATA_NAME, "dx.shaderModel");
+        w.write_unabbrev(4, METADATA_NAMED_NODE, &[4]);
+        write_str_rec(&mut w, 4, METADATA_NAME, "dx.entryPoints");
+        w.write_unabbrev(4, METADATA_NAMED_NODE, &[5]);
+        w.end_subblock(4, mdb);
+
+        let fb = w.enter_subblock(4, FUNCTION_BLOCK_ID, 4);
+        w.write_unabbrev(4, FUNC_CODE_DECLAREBLOCKS, &[6]);
+        let rel = |cur: usize, target: usize| -> u64 { (cur - target) as u64 };
+        // Inst 11 (bb0): cond = loadInput(4, sig=0, row=0, col=0, undef=0)
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[
+                0,
+                0,
+                rel(11, 1),
+                rel(11, 8),
+                rel(11, 4),
+                rel(11, 4),
+                rel(11, 10),
+                rel(11, 4),
+            ],
+        );
+        // Terminator (bb0): switch i32 %cond, label %bb4 [ i32 2 -> 1, i32 5 -> 2, i32 9 -> 3 ]
+        // cond uses relative ID (cur_val_id=12 -> rel=1 -> 11); case constants use absolute IDs (5, 6, 7).
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_SWITCH,
+            &[1, rel(12, 11), 4, 5, 1, 6, 2, 7, 3],
+        );
+        // bb1, bb2, bb3, bb4 -> br bb5
+        w.write_unabbrev(4, FUNC_CODE_INST_BR, &[5]);
+        w.write_unabbrev(4, FUNC_CODE_INST_BR, &[5]);
+        w.write_unabbrev(4, FUNC_CODE_INST_BR, &[5]);
+        w.write_unabbrev(4, FUNC_CODE_INST_BR, &[5]);
+        // Inst 12 (bb5): %phi = phi [5, bb1], [6, bb2], [7, bb3], [4, bb4]
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_PHI,
+            &[
+                1,
+                encode_signed_vbr((12isize - 5isize) as i64),
+                1,
+                encode_signed_vbr((12isize - 6isize) as i64),
+                2,
+                encode_signed_vbr((12isize - 7isize) as i64),
+                3,
+                encode_signed_vbr((12isize - 4isize) as i64),
+                4,
+            ],
+        );
+        // Inst 13 (bb5): storeOutput(5, sig=0, row=0, col=0, phi)
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[
+                0,
+                0,
+                rel(13, 2),
+                rel(13, 9),
+                rel(13, 4),
+                rel(13, 4),
+                rel(13, 10),
+                rel(13, 12),
+            ],
+        );
+        w.write_unabbrev(4, FUNC_CODE_INST_RET, &[]);
+        w.end_subblock(4, fb);
+        w.end_subblock(2, mb);
+
+        let raw_bc = w.finish();
+        let dxil_chunk = wrap_bitcode_as_dxil_chunk(DxbcProgramStage::Pixel, 6, 0, &raw_bc);
+        let dxbc = crate::dxbc::build_dxbc_container(&[(b"DXIL", &dxil_chunk)]);
+        let (compiled, _) = compile_dxil_to_spirv(
+            &dxbc,
+            "sm6_switch_abs_cases_ps",
+            WaveTarget::Wave32,
+            None,
+            (0x10DE, 0x2803, 1),
+            None,
+        )
+        .expect("compile SM6.0 switch shader");
+        validate_spirv(&compiled.spirv.words).expect("valid SM6.0 switch SPIR-V");
+
+        let mut switch_literals: Vec<u32> = Vec::new();
+        let mut idx = 5usize;
+        while idx < compiled.spirv.words.len() {
+            let hdr = compiled.spirv.words[idx];
+            let wc = ((hdr >> 16) as usize).max(1);
+            let op = (hdr & 0xFFFF) as u16;
+            if op == OP_SWITCH && wc >= 3 {
+                let pairs = &compiled.spirv.words[idx + 3..idx + wc];
+                if pairs.len() == 6 {
+                    for chunk in pairs.chunks_exact(2) {
+                        switch_literals.push(chunk[0]);
+                    }
+                }
+            }
+            idx += wc;
+        }
+        assert_eq!(switch_literals, vec![2, 5, 9]);
     }
 }

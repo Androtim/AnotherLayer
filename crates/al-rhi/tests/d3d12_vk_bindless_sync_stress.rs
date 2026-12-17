@@ -86,6 +86,7 @@ fn make_gfx_pso_spec(
         depth_enable: false,
         depth_write: false,
         depth_func: 2,
+        depth_bounds_test_enable: false,
         blend_enable: [false; 8],
         src_blend: [2; 8],
         dst_blend: [1; 8],

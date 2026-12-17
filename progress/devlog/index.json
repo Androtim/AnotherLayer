@@ -4,8 +4,8 @@
     {
       "date": "2026-12-17",
       "file": "2026-12-17.json",
-      "title": "Day 3: Build 2 Landmarks — DX12 Modern Rendering Trio (SM6 Wave/Quad Intrinsics, Hardware Tier 1 VRS & HDR Swap Chains) + Mesh Shaders + DXR + 18 DirectX 12 Samples Live Over Vulkan 1.4 (Entries #49–#55)",
-      "stage": "Build 2 Real Hardware DX12 Modern Rendering Trio, Mesh Shaders, DXR 1.0/1.1 & D2D/DWrite UI Overlay Verified (Entries #49–#55)",
+      "title": "Day 3: Build 2 Landmarks — DX12 Memory, Streaming & Depth-Bounds Quartet + Modern Rendering Trio + Mesh Shaders + DXR + 22 DirectX 12 Samples Live Over Vulkan 1.4 (Entries #49–#56)",
+      "stage": "Build 2 Real Hardware DX12 Memory/Streaming/Depth-Bounds Quartet, Trio, Mesh Shaders & DXR Verified (Entries #49–#56)",
       "subsystems": ["Core", "Loader", "RHI", "Bench", "Infra", "Research"]
     },
     {

@@ -593,6 +593,7 @@ impl D3d12VkExecutor {
         let mut cur_viewports: Vec<[f32; 6]> = Vec::new();
         let mut cur_scissors: Vec<[i32; 4]> = Vec::new();
         let mut cur_shading_rate: (u32, u32, [u32; 2]) = (1, 1, [0, 0]);
+        let mut cur_depth_bounds: (f32, f32) = (0.0, 1.0);
         let mut cur_topology: u32 = 4; // TRIANGLELIST
         let mut cur_vbs: BTreeMap<u32, (u64, u64, u32)> = BTreeMap::new();
         let mut cur_ib: Option<(u64, u64, u32)> = None;
@@ -622,6 +623,9 @@ impl D3d12VkExecutor {
                     combiners,
                 } => {
                     cur_shading_rate = (*width, *height, *combiners);
+                }
+                D3d12ExecCommand::SetDepthBounds { min, max } => {
+                    cur_depth_bounds = (*min, *max);
                 }
                 D3d12ExecCommand::SetTopology(t) => {
                     cur_topology = *t;
@@ -1668,6 +1672,13 @@ impl D3d12VkExecutor {
                                 },
                             ];
                             set_fsr(vk_cmd, &extent, combiners.as_ptr());
+                        }
+                        if self.vk_dev.supports_depth_bounds() {
+                            if let Some(set_db) = self.fns.cmd_set_depth_bounds {
+                                let lo = cur_depth_bounds.0.clamp(0.0, 1.0);
+                                let hi = cur_depth_bounds.1.clamp(lo, 1.0);
+                                set_db(vk_cmd, lo, hi);
+                            }
                         }
                         if dset != VK_NULL_HANDLE {
                             (self.fns.cmd_bind_descriptor_sets)(

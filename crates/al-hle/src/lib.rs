@@ -18,6 +18,7 @@ pub mod fidelityfx;
 pub mod input;
 pub mod input_win32;
 pub mod loader_hle;
+pub mod pso_library;
 pub mod resolver;
 pub mod runtime;
 pub mod spatial_audio;

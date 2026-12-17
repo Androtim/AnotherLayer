@@ -947,6 +947,7 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "AcquireSRWLockExclusive"
                 | "AcquireSRWLockShared"
                 | "AddVectoredExceptionHandler"
+                | "AllocConsole"
                 | "CancelIo"
                 | "CancelIoEx"
                 | "CancelWaitableTimer"
@@ -1004,8 +1005,10 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "FlsSetValue"
                 | "FlushFileBuffers"
                 | "FlushInstructionCache"
+                | "FlushViewOfFile"
                 | "FormatMessageA"
                 | "FormatMessageW"
+                | "FreeConsole"
                 | "FreeEnvironmentStringsA"
                 | "FreeEnvironmentStringsW"
                 | "FreeLibrary"
@@ -1290,6 +1293,8 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "LoadCursorW"
                 | "LoadIconA"
                 | "LoadIconW"
+                | "MessageBoxA"
+                | "MessageBoxW"
                 | "MoveWindow"
                 | "PeekMessageA"
                 | "PeekMessageW"
@@ -1369,17 +1374,23 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "_execute_onexit_table"
                 | "_Exit"
                 | "_exit"
+                | "_fdopen"
+                | "_filelengthi64"
+                | "_fileno"
                 | "_flushall"
                 | "_fpreset"
+                | "_fstat64"
                 | "_get_initial_narrow_environment"
                 | "_get_initial_wide_environment"
                 | "_get_fmode"
+                | "_get_osfhandle"
                 | "_initialize_narrow_environment"
                 | "_initialize_onexit_table"
                 | "_initialize_wide_environment"
                 | "_initterm"
                 | "_initterm_e"
                 | "_ismbblead"
+                | "_lseeki64"
                 | "_onexit"
                 | "_purecall"
                 | "_read"
@@ -1398,6 +1409,7 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "_vsnwprintf_s"
                 | "_wassert"
                 | "_wcsnicmp"
+                | "_wfopen"
                 | "_write"
                 | "abort"
                 | "atan2"
@@ -1417,19 +1429,31 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "expf"
                 | "fabs"
                 | "fabsf"
+                | "fclose"
                 | "fflush"
+                | "fgetc"
+                | "fgetpos"
+                | "fgetwc"
                 | "floor"
                 | "floorf"
                 | "fmod"
                 | "fmodf"
+                | "fopen"
                 | "fputc"
                 | "fputs"
+                | "fputwc"
                 | "fprintf"
+                | "fread"
                 | "free"
+                | "freopen_s"
+                | "fsetpos"
                 | "fwrite"
+                | "getc"
                 | "getenv"
+                | "getwc"
                 | "hypot"
                 | "hypotf"
+                | "iswctype"
                 | "ldexp"
                 | "localeconv"
                 | "log"
@@ -1448,12 +1472,16 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "pow"
                 | "powf"
                 | "printf"
+                | "putc"
                 | "putchar"
                 | "puts"
+                | "putwc"
                 | "rand"
                 | "realloc"
                 | "round"
                 | "roundf"
+                | "setlocale"
+                | "setvbuf"
                 | "signal"
                 | "sin"
                 | "sinf"
@@ -1462,27 +1490,37 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "srand"
                 | "strchr"
                 | "strcmp"
+                | "strcoll"
                 | "strdup"
                 | "strerror"
+                | "strftime"
                 | "stricmp"
                 | "strlen"
                 | "strncmp"
                 | "strnlen"
                 | "strtoul"
+                | "strxfrm"
                 | "tan"
                 | "tanf"
                 | "tanh"
                 | "tanhf"
                 | "terminate"
+                | "towlower"
+                | "towupper"
                 | "trunc"
                 | "truncf"
+                | "ungetc"
+                | "ungetwc"
                 | "vfprintf"
                 | "vsnprintf"
                 | "vswprintf_s"
                 | "wcscmp"
+                | "wcscoll"
                 | "wcslen"
+                | "wcsftime"
                 | "wcsnicmp"
                 | "wcsrchr"
+                | "wcsxfrm"
         ),
         "vcruntime140.dll" | "vcruntime140_1.dll" => matches!(
             sym_name,
@@ -1537,7 +1575,8 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
         ),
         "advapi32.dll" => matches!(
             sym_name,
-            "RegCloseKey"
+            "AllocateLocallyUniqueId"
+                | "RegCloseKey"
                 | "RegOpenKeyExA"
                 | "RegOpenKeyExW"
                 | "RegQueryValueExA"
@@ -1689,6 +1728,8 @@ fn is_hle_intercepted_symbol(
                 | "DeleteFiber"
                 | "GetCurrentFiber"
                 | "GetFiberData"
+                | "AllocConsole"
+                | "FreeConsole"
         ),
         "ntdll.dll" => sym_name == "RtlLookupFunctionEntry",
         "msvcrt.dll" | "ucrtbase.dll" => matches!(
@@ -1703,6 +1744,8 @@ fn is_hle_intercepted_symbol(
                 | "_amsg_exit"
                 | "__setusermatherr"
                 | "signal"
+                | "freopen_s"
+                | "fclose"
         ),
         _ => false,
     }
@@ -2604,6 +2647,15 @@ mod win64_exec {
                 *mut c_void,
             ) -> i32,
         >,
+        msvcrt_freopen_s_fn: Option<
+            unsafe extern "win64" fn(*mut *mut c_void, *const u8, *const u8, *mut c_void) -> i32,
+        >,
+        ucrt_freopen_s_fn: Option<
+            unsafe extern "win64" fn(*mut *mut c_void, *const u8, *const u8, *mut c_void) -> i32,
+        >,
+        msvcrt_fclose_fn: Option<unsafe extern "win64" fn(*mut c_void) -> i32>,
+        ucrt_fclose_fn: Option<unsafe extern "win64" fn(*mut c_void) -> i32>,
+        protected_console_streams: Mutex<Vec<usize>>,
         pinned_pdata: Mutex<BTreeMap<u64, Pin<Box<RuntimeFunctionEntry>>>>,
         hle_thunks: Mutex<BTreeMap<(String, String), u64>>,
         synthetic_hmods: Mutex<BTreeMap<String, u64>>,
@@ -3441,6 +3493,160 @@ mod win64_exec {
             return prev as *const c_void;
         }
         ptr::null()
+    }
+
+    unsafe extern "win64" fn hle_alloc_console() -> i32 {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            env.recorder.record_hle_call(
+                "kernel32.dll",
+                "AllocConsole",
+                HleCallDisposition::Handled,
+            );
+        }
+        1
+    }
+
+    unsafe extern "win64" fn hle_free_console() -> i32 {
+        if let Some(env) = ExternalExecEnv::get_env() {
+            env.recorder.record_hle_call(
+                "kernel32.dll",
+                "FreeConsole",
+                HleCallDisposition::Handled,
+            );
+        }
+        1
+    }
+
+    unsafe fn is_console_redirect_path(file_name: *const u8) -> bool {
+        if file_name.is_null() || (file_name as usize) < 0x10000 {
+            return false;
+        }
+        let mut bytes = Vec::with_capacity(32);
+        for i in 0..256usize {
+            let b = *file_name.add(i);
+            if b == 0 {
+                break;
+            }
+            bytes.push(b);
+        }
+        let s = String::from_utf8_lossy(&bytes);
+        let lower = s.trim().to_ascii_lowercase();
+        let trimmed = lower.strip_prefix(r"\\.\").unwrap_or(&lower);
+        matches!(trimmed, "con" | "conout$" | "conin$" | "conerr$")
+    }
+
+    unsafe fn hle_crt_freopen_s(
+        is_ucrt: bool,
+        p_file: *mut *mut c_void,
+        file_name: *const u8,
+        mode: *const u8,
+        stream: *mut c_void,
+    ) -> i32 {
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return 22;
+        };
+        let mod_name = if is_ucrt {
+            "ucrtbase.dll"
+        } else {
+            "msvcrt.dll"
+        };
+        env.recorder
+            .record_hle_call(mod_name, "freopen_s", HleCallDisposition::Handled);
+        if !p_file.is_null() {
+            *p_file = ptr::null_mut();
+        }
+        if p_file.is_null() || stream.is_null() || file_name.is_null() || mode.is_null() {
+            return 22;
+        }
+        if is_console_redirect_path(file_name) {
+            *p_file = stream;
+            let mut protected = env
+                .protected_console_streams
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let addr = stream as usize;
+            if !protected.contains(&addr) {
+                protected.push(addr);
+            }
+            return 0;
+        }
+        {
+            let mut protected = env
+                .protected_console_streams
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            protected.retain(|&x| x != (stream as usize));
+        }
+        let host_fn = if is_ucrt {
+            env.ucrt_freopen_s_fn
+        } else {
+            env.msvcrt_freopen_s_fn
+        };
+        if let Some(f) = host_fn {
+            f(p_file, file_name, mode, stream)
+        } else {
+            22
+        }
+    }
+
+    unsafe extern "win64" fn hle_msvcrt_freopen_s(
+        p_file: *mut *mut c_void,
+        file_name: *const u8,
+        mode: *const u8,
+        stream: *mut c_void,
+    ) -> i32 {
+        hle_crt_freopen_s(false, p_file, file_name, mode, stream)
+    }
+
+    unsafe extern "win64" fn hle_ucrt_freopen_s(
+        p_file: *mut *mut c_void,
+        file_name: *const u8,
+        mode: *const u8,
+        stream: *mut c_void,
+    ) -> i32 {
+        hle_crt_freopen_s(true, p_file, file_name, mode, stream)
+    }
+
+    unsafe fn hle_crt_fclose(is_ucrt: bool, stream: *mut c_void) -> i32 {
+        if stream.is_null() {
+            return -1;
+        }
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return -1;
+        };
+        let mod_name = if is_ucrt {
+            "ucrtbase.dll"
+        } else {
+            "msvcrt.dll"
+        };
+        env.recorder
+            .record_hle_call(mod_name, "fclose", HleCallDisposition::Handled);
+        if env
+            .protected_console_streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&(stream as usize))
+        {
+            return 0;
+        }
+        let host_fn = if is_ucrt {
+            env.ucrt_fclose_fn
+        } else {
+            env.msvcrt_fclose_fn
+        };
+        if let Some(f) = host_fn {
+            f(stream)
+        } else {
+            -1
+        }
+    }
+
+    unsafe extern "win64" fn hle_msvcrt_fclose(stream: *mut c_void) -> i32 {
+        hle_crt_fclose(false, stream)
+    }
+
+    unsafe extern "win64" fn hle_ucrt_fclose(stream: *mut c_void) -> i32 {
+        hle_crt_fclose(true, stream)
     }
 
     unsafe extern "win64" fn hle_msvcrt_getmainargs(
@@ -4778,6 +4984,12 @@ mod win64_exec {
             ("kernel32.dll" | "kernelbase.dll", "GetFiberData") => {
                 hle_get_fiber_data as *const () as usize
             }
+            ("kernel32.dll" | "kernelbase.dll", "AllocConsole") => {
+                hle_alloc_console as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "FreeConsole") => {
+                hle_free_console as *const () as usize
+            }
             ("msvcrt.dll" | "ucrtbase.dll", "exit") => hle_msvcrt_exit as *const () as usize,
             ("msvcrt.dll" | "ucrtbase.dll", "_exit") => {
                 hle_msvcrt_underscore_exit as *const () as usize
@@ -4796,6 +5008,10 @@ mod win64_exec {
                 hle_msvcrt_setusermatherr as *const () as usize
             }
             ("msvcrt.dll" | "ucrtbase.dll", "signal") => hle_msvcrt_signal as *const () as usize,
+            ("msvcrt.dll", "freopen_s") => hle_msvcrt_freopen_s as *const () as usize,
+            ("ucrtbase.dll", "freopen_s") => hle_ucrt_freopen_s as *const () as usize,
+            ("msvcrt.dll", "fclose") => hle_msvcrt_fclose as *const () as usize,
+            ("ucrtbase.dll", "fclose") => hle_ucrt_fclose as *const () as usize,
             ("bcrypt.dll", "BCryptGenRandom") => hle_bcrypt_gen_random as *const () as usize,
             ("xinput1_4.dll" | "xinput1_3.dll" | "xinput9_1_0.dll", "XInputGetState") => {
                 hle_xinput_get_state as *const () as usize
@@ -4965,6 +5181,12 @@ mod win64_exec {
         ("kernel32.dll", "DeleteFiber"),
         ("kernel32.dll", "GetCurrentFiber"),
         ("kernel32.dll", "GetFiberData"),
+        ("kernel32.dll", "AllocConsole"),
+        ("kernel32.dll", "FreeConsole"),
+        ("msvcrt.dll", "freopen_s"),
+        ("msvcrt.dll", "fclose"),
+        ("ucrtbase.dll", "freopen_s"),
+        ("ucrtbase.dll", "fclose"),
         ("ntdll.dll", "RtlLookupFunctionEntry"),
         ("bcrypt.dll", "BCryptGenRandom"),
         ("xinput1_4.dll", "XInputGetState"),
@@ -5256,13 +5478,23 @@ mod win64_exec {
 
         let ws2 = unsafe { Ws2Procs::load() };
         let kernel_procs = unsafe { Win64KernelProcs::load() };
-        let (flushall_fn, getmainargs_fn) = unsafe {
+        let (
+            flushall_fn,
+            getmainargs_fn,
+            msvcrt_freopen_s_fn,
+            msvcrt_fclose_fn,
+            ucrt_freopen_s_fn,
+            ucrt_fclose_fn,
+        ) = unsafe {
             let h_crt = LoadLibraryA(c"msvcrt.dll".as_ptr().cast::<u8>());
-            if h_crt.is_null() {
-                (None, None)
+            let h_ucrt = LoadLibraryA(c"ucrtbase.dll".as_ptr().cast::<u8>());
+            let (fl, gma, m_fr, m_fc) = if h_crt.is_null() {
+                (None, None, None, None)
             } else {
                 let p_flush = GetProcAddress(h_crt, c"_flushall".as_ptr().cast::<u8>());
                 let p_gma = GetProcAddress(h_crt, c"__getmainargs".as_ptr().cast::<u8>());
+                let p_fr = GetProcAddress(h_crt, c"freopen_s".as_ptr().cast::<u8>());
+                let p_fc = GetProcAddress(h_crt, c"fclose".as_ptr().cast::<u8>());
                 (
                     (!p_flush.is_null()).then(|| {
                         std::mem::transmute::<*const c_void, unsafe extern "win64" fn() -> i32>(
@@ -5281,8 +5513,51 @@ mod win64_exec {
                             ) -> i32,
                         >(p_gma)
                     }),
+                    (!p_fr.is_null()).then(|| {
+                        std::mem::transmute::<
+                            *const c_void,
+                            unsafe extern "win64" fn(
+                                *mut *mut c_void,
+                                *const u8,
+                                *const u8,
+                                *mut c_void,
+                            ) -> i32,
+                        >(p_fr)
+                    }),
+                    (!p_fc.is_null()).then(|| {
+                        std::mem::transmute::<
+                            *const c_void,
+                            unsafe extern "win64" fn(*mut c_void) -> i32,
+                        >(p_fc)
+                    }),
                 )
-            }
+            };
+            let (u_fr, u_fc) = if h_ucrt.is_null() {
+                (None, None)
+            } else {
+                let p_fr = GetProcAddress(h_ucrt, c"freopen_s".as_ptr().cast::<u8>());
+                let p_fc = GetProcAddress(h_ucrt, c"fclose".as_ptr().cast::<u8>());
+                (
+                    (!p_fr.is_null()).then(|| {
+                        std::mem::transmute::<
+                            *const c_void,
+                            unsafe extern "win64" fn(
+                                *mut *mut c_void,
+                                *const u8,
+                                *const u8,
+                                *mut c_void,
+                            ) -> i32,
+                        >(p_fr)
+                    }),
+                    (!p_fc.is_null()).then(|| {
+                        std::mem::transmute::<
+                            *const c_void,
+                            unsafe extern "win64" fn(*mut c_void) -> i32,
+                        >(p_fc)
+                    }),
+                )
+            };
+            (fl, gma, m_fr, m_fc, u_fr, u_fc)
         };
 
         let mut synthetic_hmods = BTreeMap::new();
@@ -5335,6 +5610,11 @@ mod win64_exec {
             ws2,
             flushall_fn,
             getmainargs_fn,
+            msvcrt_freopen_s_fn,
+            ucrt_freopen_s_fn,
+            msvcrt_fclose_fn,
+            ucrt_fclose_fn,
+            protected_console_streams: Mutex::new(Vec::new()),
             pinned_pdata: Mutex::new(BTreeMap::new()),
             hle_thunks: Mutex::new(BTreeMap::new()),
             synthetic_hmods: Mutex::new(synthetic_hmods),

@@ -23,6 +23,7 @@ pub use cache::{
     resolve_cache_root, ExecCacheStats, ExecDiskCache, PipelineCacheDeviceKey,
     DEFAULT_EXEC_SHADER_COMPILER_TAG,
 };
+pub use memory::enumerate_region_tile_indices;
 pub use submit::D3d12ExecFenceWaiter;
 pub use timestamps::{
     ticks_to_ms, ticks_to_ns, ticks_to_seconds, timestamp_delta_ticks, timestamp_frequency_hz,
@@ -31,14 +32,18 @@ pub use timestamps::{
     D3D12_QUERY_TYPE_BINARY_OCCLUSION, D3D12_QUERY_TYPE_OCCLUSION, D3D12_QUERY_TYPE_TIMESTAMP,
 };
 pub use types::{
-    compile_shader_container_to_spirv, detect_shader_container_kind, D3d12ExecBatchResult,
-    D3d12ExecBoundSlot, D3d12ExecCommand, D3d12ExecComputePsoSpec, D3d12ExecGraphicsPsoSpec,
-    D3d12ExecHeapSpec, D3d12ExecInputElement, D3d12ExecQueueKind, D3d12ExecResolvedBinding,
-    D3d12ExecResolvedQuery, D3d12ExecResourceKind, D3d12ExecResourceSpec, D3d12ExecRtAsInputs,
+    compile_shader_container_to_spirv, compute_resource_tiling, detect_shader_container_kind,
+    dxgi_format_tile_shape, D3d12ExecBatchResult, D3d12ExecBoundSlot, D3d12ExecCommand,
+    D3d12ExecComputePsoSpec, D3d12ExecGraphicsPsoSpec, D3d12ExecHeapSpec, D3d12ExecInputElement,
+    D3d12ExecQueueKind, D3d12ExecResolvedBinding, D3d12ExecResolvedQuery, D3d12ExecResourceKind,
+    D3d12ExecResourceSpec, D3d12ExecResourceTiling, D3d12ExecRtAsInputs,
     D3d12ExecRtDispatchTableRegion, D3d12ExecRtHitGroupSpec, D3d12ExecRtPrebuildInfo,
     D3d12ExecRtPsoSpec, D3d12ExecRtShaderSpec, D3d12ExecRtShaderStage, D3d12ExecRtTriangleGeomSpec,
-    D3d12ExecShaderBindingSpec, D3d12ShaderContainerKind, SwapchainEventTuple,
-    AS_SPIRV_BINDING_OFFSET, GS_SPIRV_BINDING_OFFSET, PS_SPIRV_BINDING_OFFSET,
+    D3d12ExecShaderBindingSpec, D3d12ExecSubresourceTiling, D3d12ExecTileCoordinate,
+    D3d12ExecTileRange, D3d12ExecTileRangeFlag, D3d12ExecTileRegion, D3d12ExecTileShape,
+    D3d12PackedMipInfo, D3d12ShaderContainerKind, SwapchainEventTuple, AS_SPIRV_BINDING_OFFSET,
+    D3D12_PACKED_TILE_INDEX, D3D12_STANDARD_TILE_SIZE_BYTES, GS_SPIRV_BINDING_OFFSET,
+    PS_SPIRV_BINDING_OFFSET,
 };
 
 use cache::{
@@ -54,7 +59,7 @@ use ffi::{
     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
     VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
 };
-use memory::{GpuBufferRes, GpuHeapRes, GpuImageRes};
+use memory::{ExecMemSlab, GpuBufferRes, GpuHeapRes, GpuImageRes, SparseImageState};
 use pipelines::{CachedComputePipe, CachedGraphicsPsoData, GfxPipelineKey};
 use submit::{DeferredQueueOp, PendingTimelineSubmit};
 use timestamps::GpuQueryHeapRes;
@@ -68,7 +73,7 @@ use crate::wsi_presenter::{
     LiveVkSwapchain, SwapchainPresentOutcome,
 };
 use al_core::{AlError, ErrorKind, FlightRecorder, SubsystemDomain, TelemetryValue};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::ptr;
 use std::sync::Mutex;
@@ -97,6 +102,12 @@ pub struct D3d12VkExecutor {
     placed_fallback_count: u64,
     buffers: BTreeMap<u64, GpuBufferRes>,
     images: BTreeMap<u64, GpuImageRes>,
+    mem_slabs: BTreeMap<u64, ExecMemSlab>,
+    slab_allocs_by_res: BTreeMap<u64, (u64, u64, u64)>,
+    res_allocated_bytes: BTreeMap<u64, u64>,
+    next_slab_id: u64,
+    evicted_resources: BTreeSet<u64>,
+    sparse_images: BTreeMap<u64, SparseImageState>,
     samplers: BTreeMap<SamplerKey, VkSampler>,
     gfx_pso_data: BTreeMap<u64, CachedGraphicsPsoData>,
     gfx_pipelines: BTreeMap<GfxPipelineKey, VkPipeline>,
@@ -216,6 +227,12 @@ impl D3d12VkExecutor {
             placed_fallback_count: 0,
             buffers: BTreeMap::new(),
             images: BTreeMap::new(),
+            mem_slabs: BTreeMap::new(),
+            slab_allocs_by_res: BTreeMap::new(),
+            res_allocated_bytes: BTreeMap::new(),
+            next_slab_id: 1,
+            evicted_resources: BTreeSet::new(),
+            sparse_images: BTreeMap::new(),
             samplers: BTreeMap::new(),
             gfx_pso_data: BTreeMap::new(),
             gfx_pipelines: BTreeMap::new(),
@@ -807,6 +824,9 @@ impl Drop for D3d12VkExecutor {
             for h in self.heaps.values() {
                 (dfns.free_memory)(dev, h.memory, ptr::null());
             }
+            for slab in self.mem_slabs.values() {
+                (dfns.free_memory)(dev, slab.memory, ptr::null());
+            }
             for &(sem, _) in self.fences.values() {
                 self.vk_dev.destroy_semaphore_raw(sem);
             }
@@ -1059,6 +1079,7 @@ mod tests {
             depth_enable: false,
             depth_write: false,
             depth_func: 2,
+            depth_bounds_test_enable: false,
             blend_enable: [false; 8],
             src_blend: [2; 8],
             dst_blend: [1; 8],
@@ -1865,6 +1886,7 @@ float4 PS_UpscaleEasuRcas(QuadOut i) : SV_TARGET {
             depth_enable: false,
             depth_write: false,
             depth_func: 4,
+            depth_bounds_test_enable: false,
             blend_enable: [false; 8],
             src_blend: [2; 8],
             dst_blend: [1; 8],
@@ -2405,5 +2427,376 @@ float4 PSMain() : SV_TARGET { return tint; }
         assert_eq!(&bytes[0..4], &[0, 0, 0, 255]);
         let center_off = (3 * 8 + 3) * 4;
         assert_eq!(&bytes[center_off..center_off + 3], &[255, 64, 0]);
+    }
+
+    #[test]
+    fn tiling_math_and_tile_region_enumeration_match_d3d12_spec() {
+        // 1024x512 R8G8B8A8_UNORM (tile shape 128x128x1), 10 mips:
+        // mip 0: 1024x512 -> 8x4 = 32 tiles (start 0)
+        // mip 1: 512x256  -> 4x2 = 8 tiles  (start 32)
+        // mip 2: 256x128  -> 2x1 = 2 tiles  (start 40)
+        // mip 3..9: 128x64..1x1 -> packed tail (7 packed mips, start 42)
+        let tiling = compute_resource_tiling(1024, 512, 10, 28, None, None, None);
+        assert_eq!(tiling.tile_shape.width_in_texels, 128);
+        assert_eq!(tiling.tile_shape.height_in_texels, 128);
+        assert_eq!(tiling.packed_mip_info.num_standard_mips, 3);
+        assert_eq!(tiling.packed_mip_info.num_packed_mips, 7);
+        assert_eq!(
+            tiling.packed_mip_info.start_tile_index_in_overall_resource,
+            42
+        );
+        assert_eq!(tiling.subresource_tilings[0].width_in_tiles, 8);
+        assert_eq!(tiling.subresource_tilings[0].height_in_tiles, 4);
+        assert_eq!(
+            tiling.subresource_tilings[2].start_tile_index_in_overall_resource,
+            40
+        );
+        assert_eq!(
+            tiling.subresource_tilings[3].start_tile_index_in_overall_resource,
+            0xFFFF_FFFF
+        );
+
+        // Box region on mip 0 at (1, 1), size 3x2:
+        let box_tiles = enumerate_region_tile_indices(
+            &tiling,
+            D3d12ExecTileCoordinate {
+                x: 1,
+                y: 1,
+                z: 0,
+                subresource: 0,
+            },
+            D3d12ExecTileRegion {
+                num_tiles: 6,
+                use_box: true,
+                width: 3,
+                height: 2,
+                depth: 1,
+            },
+        );
+        assert_eq!(box_tiles, vec![9, 10, 11, 17, 18, 19]);
+
+        // Linear region starting on mip 2:
+        let linear_tiles = enumerate_region_tile_indices(
+            &tiling,
+            D3d12ExecTileCoordinate {
+                x: 0,
+                y: 0,
+                z: 0,
+                subresource: 2,
+            },
+            D3d12ExecTileRegion {
+                num_tiles: 2,
+                use_box: false,
+                width: 0,
+                height: 0,
+                depth: 0,
+            },
+        );
+        assert_eq!(linear_tiles, vec![40, 41]);
+
+        // Vulkan-reported granularity & mip tail override refine layout cleanly.
+        let vk_refined =
+            compute_resource_tiling(512, 512, 8, 28, Some([64, 64, 1]), Some(2), Some(2 * 65536));
+        assert_eq!(vk_refined.tile_shape.width_in_texels, 64);
+        assert_eq!(vk_refined.packed_mip_info.num_standard_mips, 2);
+        assert_eq!(vk_refined.packed_mip_info.num_packed_mips, 6);
+        assert_eq!(vk_refined.packed_mip_info.num_tiles_for_packed_mips, 2);
+        let packed_tiles = enumerate_region_tile_indices(
+            &vk_refined,
+            D3d12ExecTileCoordinate {
+                x: 0,
+                y: 0,
+                z: 0,
+                subresource: 2,
+            },
+            D3d12ExecTileRegion {
+                num_tiles: 2,
+                use_box: false,
+                width: 0,
+                height: 0,
+                depth: 0,
+            },
+        );
+        assert_eq!(packed_tiles, vec![80, 81]);
+    }
+
+    #[test]
+    fn depth_bounds_residency_eviction_and_sparse_tile_ops_work_cleanly() {
+        let _gpu_guard = crate::gpu_test_lock();
+        let Ok(vk_dev) = VulkanDevice::new_best_hardware_wsi(None) else {
+            return;
+        };
+        let mut exec = D3d12VkExecutor::new(vk_dev).expect("executor");
+
+        let (vs, _) = compile_dxbc_to_spirv(
+            &build_m8_dxil_vertex_dxbc(),
+            "e56_db_vs",
+            WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("vs");
+        let (ps, _) = compile_dxbc_to_spirv(
+            &build_m8_dxil_pixel_dxbc(),
+            "e56_db_ps",
+            WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("ps");
+
+        let pso_spec = D3d12ExecGraphicsPsoSpec::from_shader_containers(
+            4100,
+            &build_m8_dxil_vertex_dxbc(),
+            Some(&build_m8_dxil_pixel_dxbc()),
+            WaveTarget::Wave32,
+            Vec::new(),
+            3,
+            1,
+            false,
+            0,
+            0.0,
+            true,
+            true,
+            2,
+            [false; 8],
+            [2; 8],
+            [1; 8],
+            [1; 8],
+            [2; 8],
+            [1; 8],
+            [1; 8],
+            [0xF; 8],
+            1,
+            [28, 0, 0, 0, 0, 0, 0, 0],
+            40,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .map(|(s, _, _)| s.with_depth_bounds_test(true))
+        .unwrap_or_else(|_| D3d12ExecGraphicsPsoSpec {
+            id: 4100,
+            vs_spirv: vs.spirv.words.clone(),
+            gs_spirv: None,
+            as_spirv: None,
+            ms_spirv: None,
+            ps_spirv: Some(ps.spirv.words.clone()),
+            bindings: Vec::new(),
+            vs_inputs: Vec::new(),
+            input_elements: Vec::new(),
+            fill_mode: 3,
+            cull_mode: 1,
+            front_ccw: false,
+            depth_bias: 0,
+            slope_scaled_depth_bias: 0.0,
+            depth_enable: true,
+            depth_write: true,
+            depth_func: 2,
+            depth_bounds_test_enable: true,
+            blend_enable: [false; 8],
+            src_blend: [2; 8],
+            dst_blend: [1; 8],
+            blend_op: [1; 8],
+            src_blend_alpha: [2; 8],
+            dst_blend_alpha: [1; 8],
+            blend_op_alpha: [1; 8],
+            write_mask: [0xF; 8],
+            num_rts: 1,
+            rtv_formats: [28, 0, 0, 0, 0, 0, 0, 0],
+            dsv_format: 40,
+        });
+        assert!(pso_spec.depth_bounds_test_enable);
+
+        let resources = vec![
+            D3d12ExecResourceSpec {
+                id: 4101,
+                kind: D3d12ExecResourceKind::Texture2D {
+                    width: 16,
+                    height: 16,
+                    mip_levels: 1,
+                    dxgi_format: 28,
+                    is_depth: false,
+                    is_rtv: true,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 4102,
+                kind: D3d12ExecResourceKind::Texture2D {
+                    width: 16,
+                    height: 16,
+                    mip_levels: 1,
+                    dxgi_format: 40,
+                    is_depth: true,
+                    is_rtv: false,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 4103,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 16 * 16 * 4,
+                    is_upload: false,
+                    is_readback: true,
+                },
+                placed_heap: None,
+            },
+        ];
+        let cmds = vec![
+            D3d12ExecCommand::ClearRtv {
+                resource_id: 4101,
+                mip_slice: 0,
+                color: [0.0, 0.0, 0.0, 1.0],
+                rects: Vec::new(),
+            },
+            D3d12ExecCommand::ClearDsv {
+                resource_id: 4102,
+                mip_slice: 0,
+                depth: 1.0,
+                stencil: 0,
+            },
+            D3d12ExecCommand::SetRenderTargets {
+                rtvs: vec![(4101, 0)],
+                dsv: Some((4102, 0)),
+            },
+            D3d12ExecCommand::SetViewports(vec![[0.0, 0.0, 16.0, 16.0, 0.0, 1.0]]),
+            D3d12ExecCommand::SetScissors(vec![[0, 0, 16, 16]]),
+            D3d12ExecCommand::SetDepthBounds {
+                min: 0.25,
+                max: 0.75,
+            },
+            D3d12ExecCommand::SetTopology(4),
+            D3d12ExecCommand::DrawInstanced {
+                pso_id: 4100,
+                bindings: Vec::new(),
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            D3d12ExecCommand::CopyTextureToBuffer {
+                dst_buf_id: 4103,
+                dst_offset: 0,
+                row_pitch: 16 * 4,
+                width: 16,
+                height: 16,
+                src_tex_id: 4101,
+                src_mip: 0,
+            },
+        ];
+        exec.execute_batch(
+            &resources,
+            &[],
+            &[(4103, 16 * 16 * 4)],
+            &[pso_spec],
+            &[],
+            &cmds,
+            None,
+        )
+        .expect("depth bounds batch");
+
+        // Residency & slab free/coalesce: evict 4101 + 4102, confirm evicted set, re-mark resident.
+        let freed = exec.evict_resources(&[4101, 4102]);
+        assert!(freed > 0);
+        assert!(exec.evicted_resources.contains(&4101));
+        assert!(exec.evicted_resources.contains(&4102));
+        assert!(exec.mem_slabs.is_empty());
+        exec.mark_resources_resident(&[4101, 4102]);
+        assert!(!exec.evicted_resources.contains(&4101));
+
+        // Reserved resources + heap + sparse UpdateTileMappings & CopyTileMappings.
+        exec.create_heap(D3d12ExecHeapSpec {
+            id: 4200,
+            size_bytes: 512 * 1024,
+            host_visible: false,
+        })
+        .expect("create_heap");
+        let tex_kind = D3d12ExecResourceKind::Texture2D {
+            width: 256,
+            height: 256,
+            mip_levels: 4,
+            dxgi_format: 28,
+            is_depth: false,
+            is_rtv: false,
+        };
+        let t1 = exec
+            .create_reserved_resource(4201, &tex_kind)
+            .expect("reserved tex 1");
+        let _t2 = exec
+            .create_reserved_resource(4202, &tex_kind)
+            .expect("reserved tex 2");
+        assert!(t1.num_tiles_for_entire_resource > 0);
+        let region = D3d12ExecTileRegion {
+            num_tiles: 2,
+            use_box: true,
+            width: 2,
+            height: 1,
+            depth: 1,
+        };
+        let coord0 = D3d12ExecTileCoordinate {
+            x: 0,
+            y: 0,
+            z: 0,
+            subresource: 0,
+        };
+        exec.update_tile_mappings(
+            4201,
+            &[(coord0, region)],
+            Some(4200),
+            &[D3d12ExecTileRange {
+                flag: D3d12ExecTileRangeFlag::None,
+                heap_tile_offset: 1,
+                tile_count: 2,
+            }],
+        )
+        .expect("map tiles");
+        assert_eq!(exec.sparse_images[&4201].mappings[0], Some((4200, 1)));
+        assert_eq!(exec.sparse_images[&4201].mappings[1], Some((4200, 2)));
+
+        exec.copy_tile_mappings(4202, coord0, 4201, coord0, region)
+            .expect("copy tiles");
+        assert_eq!(exec.sparse_images[&4202].mappings[0], Some((4200, 1)));
+        assert_eq!(exec.sparse_images[&4202].mappings[1], Some((4200, 2)));
+
+        // Null + Skip + ReuseSingleTile check
+        exec.update_tile_mappings(
+            4201,
+            &[(coord0, region)],
+            Some(4200),
+            &[
+                D3d12ExecTileRange {
+                    flag: D3d12ExecTileRangeFlag::Skip,
+                    heap_tile_offset: 0,
+                    tile_count: 1,
+                },
+                D3d12ExecTileRange {
+                    flag: D3d12ExecTileRangeFlag::Null,
+                    heap_tile_offset: 0,
+                    tile_count: 1,
+                },
+            ],
+        )
+        .expect("skip+null tiles");
+        assert_eq!(exec.sparse_images[&4201].mappings[0], Some((4200, 1)));
+        assert_eq!(exec.sparse_images[&4201].mappings[1], None);
+
+        exec.update_tile_mappings(
+            4201,
+            &[(coord0, region)],
+            Some(4200),
+            &[D3d12ExecTileRange {
+                flag: D3d12ExecTileRangeFlag::ReuseSingleTile,
+                heap_tile_offset: 3,
+                tile_count: 2,
+            }],
+        )
+        .expect("reuse single tile");
+        assert_eq!(exec.sparse_images[&4201].mappings[0], Some((4200, 3)));
+        assert_eq!(exec.sparse_images[&4201].mappings[1], Some((4200, 3)));
+
+        exec.destroy_heap(4200);
     }
 }

@@ -21,10 +21,10 @@ use crate::vulkan::{
     VkPipelineRenderingCreateInfo, VkPipelineShaderStageCreateInfo,
     VkPipelineVertexInputStateCreateInfo, VkPipelineViewportStateCreateInfo, VkShaderModule,
     VkShaderModuleCreateInfo, VkStencilOpState, VkVertexInputAttributeDescription,
-    VkVertexInputBindingDescription, VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR,
-    VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_VIEWPORT, VK_NULL_HANDLE, VK_SAMPLE_COUNT_1_BIT,
-    VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_VERTEX_BIT,
-    VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO_VAL,
+    VkVertexInputBindingDescription, VK_DYNAMIC_STATE_DEPTH_BOUNDS,
+    VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR, VK_DYNAMIC_STATE_SCISSOR,
+    VK_DYNAMIC_STATE_VIEWPORT, VK_NULL_HANDLE, VK_SAMPLE_COUNT_1_BIT, VK_SHADER_STAGE_FRAGMENT_BIT,
+    VK_SHADER_STAGE_VERTEX_BIT, VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO_VAL,
     VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO_VAL,
     VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO_VAL,
     VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO_VAL,
@@ -465,7 +465,9 @@ impl D3d12VkExecutor {
             depth_test_enable: u32::from(spec.depth_enable && depth_format != 0),
             depth_write_enable: u32::from(spec.depth_write && depth_format != 0),
             depth_compare_op: d3d12_cmp_to_vk(spec.depth_func),
-            depth_bounds_test_enable: 0,
+            depth_bounds_test_enable: u32::from(
+                spec.depth_bounds_test_enable && self.vk_dev.supports_depth_bounds(),
+            ),
             stencil_test_enable: 0,
             front: VkStencilOpState::default(),
             back: VkStencilOpState::default(),
@@ -502,22 +504,20 @@ impl D3d12VkExecutor {
             },
             blend_constants: [0.0; 4],
         };
-        let mut dyn_states = [
-            VK_DYNAMIC_STATE_VIEWPORT,
-            VK_DYNAMIC_STATE_SCISSOR,
-            VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR,
-        ];
-        let dyn_count = if self.vk_dev.supports_fragment_shading_rate() {
-            3
-        } else {
-            dyn_states[2] = VK_DYNAMIC_STATE_SCISSOR;
-            2
-        };
+        let mut dyn_states = Vec::with_capacity(4);
+        dyn_states.push(VK_DYNAMIC_STATE_VIEWPORT);
+        dyn_states.push(VK_DYNAMIC_STATE_SCISSOR);
+        if self.vk_dev.supports_fragment_shading_rate() {
+            dyn_states.push(VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR);
+        }
+        if self.vk_dev.supports_depth_bounds() {
+            dyn_states.push(VK_DYNAMIC_STATE_DEPTH_BOUNDS);
+        }
         let dyn_ci = VkPipelineDynamicStateCreateInfo {
             s_type: VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO_VAL,
             p_next: ptr::null(),
             flags: 0,
-            dynamic_state_count: dyn_count,
+            dynamic_state_count: dyn_states.len() as u32,
             p_dynamic_states: dyn_states.as_ptr(),
         };
         let rendering_ci = VkPipelineRenderingCreateInfo {
