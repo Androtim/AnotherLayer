@@ -3556,12 +3556,9 @@ unsafe extern "win64" fn hle_get_fiber_data() -> *mut c_void {
 // ---- File I/O (`CreateFileW`, `ReadFile`, `WriteFile`, `GetFileSizeEx`, `SetFilePointerEx`, `FindFirstFile*`) ----
 
 unsafe extern "win64" fn hle_get_std_handle(std_id: i32) -> *mut c_void {
-    match std_id {
-        -10 => STD_INPUT_SENTINEL as usize as *mut c_void,
-        -11 => STD_OUTPUT_SENTINEL as usize as *mut c_void,
-        -12 => STD_ERROR_SENTINEL as usize as *mut c_void,
-        _ => INVALID_HANDLE_VAL,
-    }
+    al_hle::win64_os_ext::default_os_ext()
+        .godot_kernel32_batch6
+        .get_std_handle(std_id)
 }
 
 unsafe extern "win64" fn hle_get_file_type(h_file: *mut c_void) -> u32 {
@@ -3590,7 +3587,9 @@ unsafe extern "win64" fn hle_get_file_type(h_file: *mut c_void) -> u32 {
 }
 
 unsafe extern "win64" fn hle_get_console_output_cp() -> u32 {
-    65001 // CP_UTF8
+    al_hle::win64_os_ext::default_os_ext()
+        .godot_kernel32_batch6
+        .console_output_cp()
 }
 
 unsafe extern "win64" fn hle_alloc_console() -> i32 {
@@ -12887,6 +12886,35 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("oleaut32.dll", "SafeArrayCreateVector"),
     ("oleaut32.dll", "SafeArrayPutElement"),
     ("oleaut32.dll", "SysAllocStringLen"),
+    ("kernel32.dll", "SetErrorMode"),
+    ("kernel32.dll", "CompareStringOrdinal"),
+    ("kernel32.dll", "GetFileTime"),
+    ("kernel32.dll", "SystemTimeToFileTime"),
+    ("kernel32.dll", "FileTimeToSystemTime"),
+    ("kernel32.dll", "FileTimeToLocalFileTime"),
+    ("kernel32.dll", "CompareFileTime"),
+    ("kernel32.dll", "GetSystemTime"),
+    ("kernel32.dll", "GetLocalTime"),
+    ("kernel32.dll", "GetLongPathNameW"),
+    ("kernel32.dll", "GetShortPathNameW"),
+    ("kernel32.dll", "GetDriveTypeW"),
+    ("kernel32.dll", "GetLogicalDrives"),
+    ("kernel32.dll", "GetVolumeInformationW"),
+    ("kernel32.dll", "SetStdHandle"),
+    ("kernel32.dll", "AttachConsole"),
+    ("kernel32.dll", "GetConsoleScreenBufferInfo"),
+    ("kernel32.dll", "SetConsoleTextAttribute"),
+    ("kernel32.dll", "SetConsoleCP"),
+    ("kernel32.dll", "SetConsoleOutputCP"),
+    ("kernel32.dll", "SetConsoleCtrlHandler"),
+    ("kernel32.dll", "GetConsoleProcessList"),
+    ("kernel32.dll", "GetCurrentProcessorNumber"),
+    ("kernel32.dll", "SetThreadAffinityMask"),
+    ("kernel32.dll", "SetThreadIdealProcessor"),
+    ("kernel32.dll", "AreFileApisANSI"),
+    ("kernel32.dll", "GlobalSize"),
+    ("kernel32.dll", "SetFileAttributesW"),
+    ("kernel32.dll", "GetUserDefaultUILanguage"),
 ];
 
 fn count_linux_wx_violations(mapped: &MappedPe64Image, arena: &ExecutableThunkArena) -> u64 {
@@ -13455,6 +13483,46 @@ impl Drop for LinuxBgfxWgpuHooksGuard {
     }
 }
 
+fn k32_b6_hook_query_file_times(handle: u64) -> Option<(u64, u64, u64)> {
+    gb4_hook_query_open_file_info(handle)
+        .map(|m| (m.created_100ns, m.accessed_100ns, m.modified_100ns))
+}
+
+fn k32_b6_hook_heap_alloc_size(ptr: *const c_void) -> Option<usize> {
+    let env = LinuxExecEnv::get_env()?;
+    let allocs = env
+        .heap_allocs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    allocs
+        .get(&(ptr as usize))
+        .map(|entry| entry.requested_size)
+}
+
+fn k32_b6_hook_current_thread_id() -> u32 {
+    GuestTeb::current_thread_id()
+}
+
+fn k32_b6_hook_current_process_id() -> u32 {
+    std::process::id()
+}
+
+static LINUX_GODOT_KERNEL32_BATCH6_HOOKS:
+    al_hle::win64_os_ext::godot_kernel32_batch6::GodotKernel32Batch6RuntimeHooks =
+    al_hle::win64_os_ext::godot_kernel32_batch6::GodotKernel32Batch6RuntimeHooks {
+        query_file_times: k32_b6_hook_query_file_times,
+        heap_alloc_size: k32_b6_hook_heap_alloc_size,
+        current_thread_id: k32_b6_hook_current_thread_id,
+        current_process_id: k32_b6_hook_current_process_id,
+    };
+
+struct LinuxGodotKernel32Batch6HooksGuard;
+impl Drop for LinuxGodotKernel32Batch6HooksGuard {
+    fn drop(&mut self) {
+        al_hle::win64_os_ext::godot_kernel32_batch6::set_runtime_hooks(None);
+    }
+}
+
 pub(super) fn run_native_linux64(
     pe_bytes: &[u8],
     mut inspection: ExternalPe64Inspection,
@@ -13977,6 +14045,10 @@ pub(super) fn run_native_linux64(
     let _gb4_hooks_guard = LinuxGodotBatch4HooksGuard;
     al_hle::win64_os_ext::bgfx_wgpu_100::set_runtime_hooks(Some(&LINUX_BGFX_WGPU_HOOKS));
     let _bw_hooks_guard = LinuxBgfxWgpuHooksGuard;
+    al_hle::win64_os_ext::godot_kernel32_batch6::set_runtime_hooks(Some(
+        &LINUX_GODOT_KERNEL32_BATCH6_HOOKS,
+    ));
+    let _k32_b6_hooks_guard = LinuxGodotKernel32Batch6HooksGuard;
     let _signal_bridge = GuestSignalBridge::install()?;
 
     let run_env = Arc::clone(&env);

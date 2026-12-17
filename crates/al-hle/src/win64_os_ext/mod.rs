@@ -33,6 +33,7 @@ pub mod godot_batch2;
 pub mod godot_batch3;
 pub mod godot_batch4;
 pub mod godot_batch5;
+pub mod godot_kernel32_batch6;
 pub mod mfplat;
 pub mod ole32;
 pub mod shell32;
@@ -96,6 +97,7 @@ pub struct Win64OsExtContext {
     pub godot_batch2: godot_batch2::GodotBatch2State,
     pub godot_batch3: godot_batch3::GodotBatch3State,
     pub godot_batch4: godot_batch4::GodotBatch4State,
+    pub godot_kernel32_batch6: godot_kernel32_batch6::GodotKernel32Batch6State,
     pub api_set_ext: api_set_ext::ApiSetExtState,
     pub bgfx_wgpu: bgfx_wgpu_100::BgfxWgpu100State,
     pub godot_batch5: godot_batch5::GodotBatch5State,
@@ -123,6 +125,7 @@ impl Win64OsExtContext {
             godot_batch2: godot_batch2::GodotBatch2State::new(),
             godot_batch3: godot_batch3::GodotBatch3State::new(),
             godot_batch4: godot_batch4::GodotBatch4State::new(),
+            godot_kernel32_batch6: godot_kernel32_batch6::GodotKernel32Batch6State::new(),
             api_set_ext: api_set_ext::ApiSetExtState::new(),
             bgfx_wgpu: bgfx_wgpu_100::BgfxWgpu100State::new(),
             godot_batch5: godot_batch5::GodotBatch5State::new(),
@@ -136,6 +139,8 @@ impl Win64OsExtContext {
         self.godot_batch2.attach_recorder(Arc::clone(&recorder));
         self.godot_batch3.attach_recorder(Arc::clone(&recorder));
         self.godot_batch4.attach_recorder(Arc::clone(&recorder));
+        self.godot_kernel32_batch6
+            .attach_recorder(Arc::clone(&recorder));
         self.api_set_ext.attach_recorder(Arc::clone(&recorder));
         self.bgfx_wgpu.attach_recorder(Arc::clone(&recorder));
         self.godot_batch5.attach_recorder(Arc::clone(&recorder));
@@ -151,7 +156,8 @@ impl Win64OsExtContext {
         self.crt_gdi.attach_vfs(Arc::clone(&vfs));
         self.godot_batch3.attach_vfs(Arc::clone(&vfs));
         self.godot_batch5.attach_vfs(Arc::clone(&vfs));
-        self.bgfx_wgpu.attach_vfs(vfs);
+        self.bgfx_wgpu.attach_vfs(Arc::clone(&vfs));
+        self.godot_kernel32_batch6.attach_vfs(vfs);
     }
 
     /// Attaches a [`crate::threading::ThreadingRuntime`] for `CreateEventExA` / `MsgWaitForMultipleObjects`.
@@ -173,6 +179,7 @@ impl Win64OsExtContext {
         self.godot_batch2.attach_last_error_setter(setter);
         self.godot_batch3.attach_last_error_setter(setter);
         self.godot_batch4.attach_last_error_setter(setter);
+        self.godot_kernel32_batch6.attach_last_error_setter(setter);
         self.api_set_ext.attach_last_error_setter(setter);
         self.bgfx_wgpu.attach_last_error_setter(setter);
         self.godot_batch5.attach_last_error_setter(setter);
@@ -184,6 +191,7 @@ impl Win64OsExtContext {
         self.godot_batch2.detach_runtime_hooks();
         self.godot_batch3.detach_runtime_hooks();
         self.godot_batch4.detach_runtime_hooks();
+        self.godot_kernel32_batch6.detach_runtime_hooks();
         self.api_set_ext.detach_runtime_hooks();
         self.bgfx_wgpu.detach_runtime_hooks();
         self.godot_batch5.detach_runtime_hooks();
@@ -542,6 +550,38 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             Some(ImportResolution::HleImplemented)
         }
         (
+            "kernel32.dll" | "kernelbase.dll",
+            "SetErrorMode"
+            | "CompareStringOrdinal"
+            | "GetFileTime"
+            | "SystemTimeToFileTime"
+            | "FileTimeToSystemTime"
+            | "FileTimeToLocalFileTime"
+            | "CompareFileTime"
+            | "GetSystemTime"
+            | "GetLocalTime"
+            | "GetLongPathNameW"
+            | "GetShortPathNameW"
+            | "GetDriveTypeW"
+            | "GetLogicalDrives"
+            | "GetVolumeInformationW"
+            | "SetStdHandle"
+            | "AttachConsole"
+            | "GetConsoleScreenBufferInfo"
+            | "SetConsoleTextAttribute"
+            | "SetConsoleCP"
+            | "SetConsoleOutputCP"
+            | "SetConsoleCtrlHandler"
+            | "GetConsoleProcessList"
+            | "GetCurrentProcessorNumber"
+            | "SetThreadAffinityMask"
+            | "SetThreadIdealProcessor"
+            | "AreFileApisANSI"
+            | "GlobalSize"
+            | "SetFileAttributesW"
+            | "GetUserDefaultUILanguage",
+        ) => Some(ImportResolution::HleImplemented),
+        (
             "opengl32.dll",
             "wglCreateContext"
             | "wglDeleteContext"
@@ -648,6 +688,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| godot_batch3::lookup_export(&canonical, sym_name))
                 .or_else(|| api_set_ext::lookup_export(&canonical, sym_name))
                 .or_else(|| bgfx_wgpu_100::lookup_export(&canonical, sym_name))
+                .or_else(|| godot_kernel32_batch6::lookup_export(&canonical, sym_name))
         }
         "setupapi.dll" | "vcruntime140.dll" | "vcruntime140_1.dll" => {
             bgfx_wgpu_100::lookup_export(&canonical, sym_name)
