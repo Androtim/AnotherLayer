@@ -7,6 +7,7 @@
 pub mod apiset;
 pub mod debug_exports;
 pub mod delay_import;
+pub mod delay_imports;
 pub mod pdata_isa;
 pub mod reloc;
 pub mod resources;
