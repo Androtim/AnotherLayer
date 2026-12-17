@@ -6713,8 +6713,13 @@ unsafe fn create_window_common(
         return ptr::null_mut();
     };
     let state = env.windows.window_state(hwnd);
+    let eff_x = state.as_ref().map_or(0, |s| s.x);
+    let eff_y = state.as_ref().map_or(0, |s| s.y);
     let eff_w = state.as_ref().map_or(1280, |s| s.width);
     let eff_h = state.as_ref().map_or(720, |s| s.height);
+    let eff_visible = state
+        .as_ref()
+        .map_or((style & 0x1000_0000) != 0, |s| s.visible);
     env.hwnd_procs
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -6727,6 +6732,17 @@ unsafe fn create_window_common(
     al_hle::win64_os_ext::default_os_ext()
         .engine_ui
         .note_window_created(hwnd);
+    al_hle::win64_os_ext::default_os_ext()
+        .godot_user32_final_n_z
+        .note_window_created(
+            hwnd,
+            eff_x,
+            eff_y,
+            eff_w as i32,
+            eff_h as i32,
+            eff_visible,
+            h_parent as usize as u64,
+        );
     if !h_parent.is_null() {
         al_hle::win64_os_ext::default_os_ext()
             .godot_user32_batch6
@@ -6895,6 +6911,9 @@ unsafe extern "win64" fn hle_destroy_window(hwnd: *mut c_void) -> i32 {
     al_hle::win64_os_ext::default_os_ext()
         .godot_user32_batch6
         .note_window_destroyed(h);
+    al_hle::win64_os_ext::default_os_ext()
+        .godot_user32_final_n_z
+        .note_window_destroyed(h);
     i32::from(env.windows.destroy_window(h, &env.recorder))
 }
 
@@ -6916,6 +6935,9 @@ unsafe extern "win64" fn hle_show_window(hwnd: *mut c_void, cmd_show: i32) -> i3
     let h = hwnd as usize as u64;
     let prev_visible = env.windows.show_window(h, cmd_show, &env.recorder);
     if env.windows.window_state(h).is_some() {
+        al_hle::win64_os_ext::default_os_ext()
+            .godot_user32_final_n_z
+            .note_window_visibility(h, cmd_show != 0);
         if cmd_show == SW_MINIMIZE || cmd_show == SW_SHOWMINIMIZED {
             update_linux_virtual_hwnd_extent(h, 0, 0);
             env.dirty_paint_hwnds
@@ -7010,6 +7032,34 @@ unsafe extern "win64" fn hle_peek_message_w(
             _pad1: 0,
         };
         return 1;
+    }
+
+    if hwnd.is_null() {
+        if let Some(tmsg) = al_hle::win64_os_ext::default_os_ext()
+            .godot_user32_final_n_z
+            .pop_thread_message(
+                GuestTeb::current_thread_id(),
+                msg_filter_min,
+                msg_filter_max,
+                (remove_msg & PM_REMOVE) != 0,
+            )
+        {
+            al_hle::win64_os_ext::default_os_ext()
+                .godot_user32_batch6
+                .note_message_time(Some(tmsg.time_ms as i32));
+            *lp_msg = Win64Msg {
+                hwnd: 0,
+                message: tmsg.message,
+                _pad0: 0,
+                w_param: tmsg.w_param as u64,
+                l_param: tmsg.l_param as i64,
+                time: tmsg.time_ms,
+                pt_x: 0,
+                pt_y: 0,
+                _pad1: 0,
+            };
+            return 1;
+        }
     }
 
     let quit_code = POSTED_QUIT.with(Cell::get);
@@ -7369,6 +7419,9 @@ unsafe extern "win64" fn hle_set_window_pos(
     al_hle::win64_os_ext::default_os_ext()
         .godot_batch3
         .note_window_pos(h, x, y, cx, cy, flags);
+    al_hle::win64_os_ext::default_os_ext()
+        .godot_user32_final_n_z
+        .note_window_pos(h, x, y, cx, cy, flags);
     if (flags & 0x0001) == 0 && cx > 0 && cy > 0 {
         update_linux_virtual_hwnd_extent(h, cx as u32, cy as u32);
         if let Some(env) = LinuxExecEnv::get_env() {
@@ -7610,28 +7663,52 @@ unsafe extern "win64" fn hle_system_parameters_info_w(
     }
 }
 
-unsafe extern "win64" fn hle_get_dc(_hwnd: *mut c_void) -> *mut c_void {
-    0x0002_0001usize as *mut c_void
+unsafe extern "win64" fn hle_get_dc(hwnd: *mut c_void) -> *mut c_void {
+    let h = hwnd as usize as u64;
+    if h == 0 {
+        return 0x0002_0001usize as *mut c_void;
+    }
+    al_hle::win64_os_ext::default_os_ext()
+        .godot_user32_final_n_z
+        .acquire_window_dc(h)
 }
 
-unsafe extern "win64" fn hle_release_dc(_hwnd: *mut c_void, _hdc: *mut c_void) -> i32 {
+unsafe extern "win64" fn hle_release_dc(_hwnd: *mut c_void, hdc: *mut c_void) -> i32 {
+    let _ = al_hle::win64_os_ext::default_os_ext()
+        .godot_user32_final_n_z
+        .release_window_dc(hdc);
     1
 }
 
 unsafe extern "win64" fn hle_begin_paint(hwnd: *mut c_void, ps: *mut u8) -> *mut c_void {
+    let h = hwnd as usize as u64;
     if let Some(env) = LinuxExecEnv::get_env() {
         env.dirty_paint_hwnds
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&(hwnd as usize as u64));
+            .remove(&h);
     }
+    let hdc = if h == 0 {
+        0x0002_0001usize as *mut c_void
+    } else {
+        al_hle::win64_os_ext::default_os_ext()
+            .godot_user32_final_n_z
+            .acquire_window_dc(h)
+    };
     if !ps.is_null() {
         std::slice::from_raw_parts_mut(ps, 72).fill(0);
+        ptr::write_unaligned(ps.cast::<usize>(), hdc as usize);
     }
-    0x0002_0001usize as *mut c_void
+    hdc
 }
 
-unsafe extern "win64" fn hle_end_paint(_hwnd: *mut c_void, _ps: *const u8) -> i32 {
+unsafe extern "win64" fn hle_end_paint(_hwnd: *mut c_void, ps: *const u8) -> i32 {
+    if !ps.is_null() {
+        let hdc = ptr::read_unaligned(ps.cast::<usize>()) as *mut c_void;
+        let _ = al_hle::win64_os_ext::default_os_ext()
+            .godot_user32_final_n_z
+            .release_window_dc(hdc);
+    }
     1
 }
 
@@ -13149,6 +13226,25 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("gdi32.dll", "SwapBuffers"),
     ("ws2_32.dll", "getaddrinfo"),
     ("ws2_32.dll", "freeaddrinfo"),
+    ("user32.dll", "PhysicalToLogicalPointForPerMonitorDPI"),
+    ("user32.dll", "PostThreadMessageW"),
+    ("user32.dll", "RegisterClipboardFormatA"),
+    ("user32.dll", "RegisterDeviceNotificationW"),
+    ("user32.dll", "RegisterTouchWindow"),
+    ("user32.dll", "RemoveMenu"),
+    ("user32.dll", "SendInput"),
+    ("user32.dll", "SetMenuInfo"),
+    ("user32.dll", "SetMenuItemInfoW"),
+    ("user32.dll", "SetWindowDisplayAffinity"),
+    ("user32.dll", "SetWindowRgn"),
+    ("user32.dll", "SetWindowsHookExA"),
+    ("user32.dll", "SystemParametersInfoA"),
+    ("user32.dll", "ToUnicodeEx"),
+    ("user32.dll", "TrackPopupMenuEx"),
+    ("user32.dll", "UnhookWindowsHookEx"),
+    ("user32.dll", "UnregisterDeviceNotification"),
+    ("user32.dll", "WindowFromDC"),
+    ("user32.dll", "WindowFromPoint"),
 ];
 
 fn count_linux_wx_violations(mapped: &MappedPe64Image, arena: &ExecutableThunkArena) -> u64 {
@@ -14186,6 +14282,18 @@ impl Drop for LinuxGodotMsvcrtGdiFinalHooksGuard {
     }
 }
 
+static LINUX_GODOT_USER32_FINAL_N_Z_HOOKS: al_hle::win64_os_ext::godot_user32_final_n_z::GodotUser32FinalNZRuntimeHooks =
+    al_hle::win64_os_ext::godot_user32_final_n_z::GodotUser32FinalNZRuntimeHooks {
+        current_thread_id: GuestTeb::current_thread_id,
+    };
+
+struct LinuxGodotUser32FinalNZHooksGuard;
+impl Drop for LinuxGodotUser32FinalNZHooksGuard {
+    fn drop(&mut self) {
+        al_hle::win64_os_ext::godot_user32_final_n_z::set_runtime_hooks(None);
+    }
+}
+
 pub(super) fn run_native_linux64(
     pe_bytes: &[u8],
     mut inspection: ExternalPe64Inspection,
@@ -14732,6 +14840,10 @@ pub(super) fn run_native_linux64(
         &LINUX_GODOT_MSVCRT_GDI_FINAL_HOOKS,
     ));
     let _gfinal_hooks_guard = LinuxGodotMsvcrtGdiFinalHooksGuard;
+    al_hle::win64_os_ext::godot_user32_final_n_z::set_runtime_hooks(Some(
+        &LINUX_GODOT_USER32_FINAL_N_Z_HOOKS,
+    ));
+    let _gu_nz_hooks_guard = LinuxGodotUser32FinalNZHooksGuard;
     let _signal_bridge = GuestSignalBridge::install()?;
 
     let run_env = Arc::clone(&env);
