@@ -35,6 +35,7 @@ pub mod godot_batch4;
 pub mod godot_batch5;
 pub mod godot_kernel32_batch6;
 pub mod godot_user32_batch6;
+pub mod godot_kernel32_final;
 pub mod mfplat;
 pub mod ole32;
 pub mod shell32;
@@ -86,7 +87,8 @@ pub const NTSTATUS_NOT_FOUND: i32 = 0xC000_0225u32 as i32;
 /// Godot batch-3 `kernel32`/`user32` extensions, Godot batch-4 `msvcrt`/`gdi32`/`ws2_32`/`ole32`/`ntdll` extensions,
 /// `bgfx`/`wgpu-native` non-WGL standalone HLE extensions,
 /// Godot batch-5 `dwmapi`/`shell32`/`shlwapi`/`oleaut32` extensions,
-/// and Godot `kernel32`/`user32` batch-6 extensions.
+/// Godot `kernel32`/`user32` batch-6 extensions,
+/// and Godot final `kernel32`/`kernelbase` extensions.
 #[derive(Debug)]
 pub struct Win64OsExtContext {
     pub advapi32: advapi32::Advapi32State,
@@ -104,6 +106,7 @@ pub struct Win64OsExtContext {
     pub api_set_ext: api_set_ext::ApiSetExtState,
     pub bgfx_wgpu: bgfx_wgpu_100::BgfxWgpu100State,
     pub godot_batch5: godot_batch5::GodotBatch5State,
+    pub godot_kernel32_final: godot_kernel32_final::GodotKernel32FinalState,
     recorder: RwLock<Option<Arc<FlightRecorder>>>,
 }
 
@@ -133,6 +136,7 @@ impl Win64OsExtContext {
             api_set_ext: api_set_ext::ApiSetExtState::new(),
             bgfx_wgpu: bgfx_wgpu_100::BgfxWgpu100State::new(),
             godot_batch5: godot_batch5::GodotBatch5State::new(),
+            godot_kernel32_final: godot_kernel32_final::GodotKernel32FinalState::new(),
             recorder: RwLock::new(None),
         }
     }
@@ -150,6 +154,8 @@ impl Win64OsExtContext {
         self.api_set_ext.attach_recorder(Arc::clone(&recorder));
         self.bgfx_wgpu.attach_recorder(Arc::clone(&recorder));
         self.godot_batch5.attach_recorder(Arc::clone(&recorder));
+        self.godot_kernel32_final
+            .attach_recorder(Arc::clone(&recorder));
         *self
             .recorder
             .write()
@@ -163,12 +169,14 @@ impl Win64OsExtContext {
         self.godot_batch3.attach_vfs(Arc::clone(&vfs));
         self.godot_batch5.attach_vfs(Arc::clone(&vfs));
         self.bgfx_wgpu.attach_vfs(Arc::clone(&vfs));
-        self.godot_kernel32_batch6.attach_vfs(vfs);
+        self.godot_kernel32_batch6.attach_vfs(Arc::clone(&vfs));
+        self.godot_kernel32_final.attach_vfs(vfs);
     }
 
     /// Attaches a [`crate::threading::ThreadingRuntime`] for `CreateEventExA` / `MsgWaitForMultipleObjects`.
     pub fn attach_threading(&self, threading: Arc<crate::threading::ThreadingRuntime>) {
-        self.engine_ui.attach_threading(threading);
+        self.engine_ui.attach_threading(Arc::clone(&threading));
+        self.godot_kernel32_final.attach_threading(threading);
     }
 
     /// Attaches a [`crate::window::WindowRuntime`] for monitor/focus/DWM/timer integration.
@@ -191,6 +199,7 @@ impl Win64OsExtContext {
         self.api_set_ext.attach_last_error_setter(setter);
         self.bgfx_wgpu.attach_last_error_setter(setter);
         self.godot_batch5.attach_last_error_setter(setter);
+        self.godot_kernel32_final.attach_last_error_setter(setter);
     }
 
     /// Detaches runtime-scoped hooks when guest execution exits.
@@ -204,6 +213,7 @@ impl Win64OsExtContext {
         self.api_set_ext.detach_runtime_hooks();
         self.bgfx_wgpu.detach_runtime_hooks();
         self.godot_batch5.detach_runtime_hooks();
+        self.godot_kernel32_final.detach_runtime_hooks();
         *self
             .recorder
             .write()
@@ -690,6 +700,34 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
         ("oleaut32.dll", "SafeArrayCreateVector" | "SafeArrayPutElement" | "SysAllocStringLen") => {
             Some(ImportResolution::HleImplemented)
         }
+        (
+            "kernel32.dll" | "kernelbase.dll",
+            "ConnectNamedPipe"
+            | "PeekNamedPipe"
+            | "SetNamedPipeHandleState"
+            | "DeviceIoControl"
+            | "CopyFileExW"
+            | "MoveFileW"
+            | "MoveFileExA"
+            | "ReplaceFileW"
+            | "CreateSymbolicLinkW"
+            | "GetTempFileNameA"
+            | "SearchPathW"
+            | "GetLocaleInfoW"
+            | "LCIDToLocaleName"
+            | "LocaleNameToLCID"
+            | "GetUserGeoID"
+            | "GetGeoInfoW"
+            | "K32GetModuleFileNameExA"
+            | "K32GetModuleFileNameExW"
+            | "K32GetModuleInformation"
+            | "K32GetPerformanceInfo"
+            | "QueryFullProcessImageNameW"
+            | "GetProcessTimes"
+            | "GetThreadTimes"
+            | "SetPriorityClass"
+            | "TerminateThread",
+        ) => Some(ImportResolution::HleImplemented),
         _ => None,
     }
 }
@@ -732,6 +770,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| api_set_ext::lookup_export(&canonical, sym_name))
                 .or_else(|| bgfx_wgpu_100::lookup_export(&canonical, sym_name))
                 .or_else(|| godot_kernel32_batch6::lookup_export(&canonical, sym_name))
+                .or_else(|| godot_kernel32_final::lookup_export(&canonical, sym_name))
         }
         "setupapi.dll" | "vcruntime140.dll" | "vcruntime140_1.dll" => {
             bgfx_wgpu_100::lookup_export(&canonical, sym_name)

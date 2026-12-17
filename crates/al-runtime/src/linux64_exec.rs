@@ -373,6 +373,7 @@ struct LinuxExecEnv {
     live_gpu: bool,
     guest_base: u64,
     guest_size: u64,
+    guest_entry_va: u64,
     guest_sections: Vec<(u32, u32, PageProtection)>,
     guest_exe_path: String,
     peb: Arc<GuestPeb>,
@@ -430,6 +431,7 @@ struct LinuxExecEnv {
     next_class_atom: AtomicU32,
     suspended_threads: Mutex<BTreeMap<u64, SuspendedResumeSignal>>,
     thread_os_tids: Mutex<BTreeMap<u64, u32>>,
+    terminated_thread_exit_codes: Mutex<BTreeMap<u64, u32>>,
     active_workers: (Mutex<usize>, Condvar),
     seh_dispatch: Arc<SehDispatcher>,
     hle_thunks: Mutex<BTreeMap<(String, String), u64>>,
@@ -2506,6 +2508,16 @@ unsafe extern "win64" fn hle_get_exit_code_thread(
         return 0;
     };
     let h = h_thread as usize as u64;
+    if let Some(&code) = env
+        .terminated_thread_exit_codes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&h)
+    {
+        *lp_exit_code = code;
+        set_last_error(0);
+        return 1;
+    }
     if let Some(code) = env.threading.thread_exit_code(h) {
         *lp_exit_code = code;
         set_last_error(0);
@@ -2972,8 +2984,17 @@ unsafe extern "win64" fn hle_wait_for_single_object(handle: *mut c_void, timeout
     let Some(env) = LinuxExecEnv::get_env() else {
         return WAIT_FAILED;
     };
+    let h = handle as usize as u64;
+    if env
+        .terminated_thread_exit_codes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&h)
+    {
+        return 0;
+    }
     env.threading
-        .wait_for_single_object(handle as usize as u64, timeout_ms, &env.recorder)
+        .wait_for_single_object(h, timeout_ms, &env.recorder)
 }
 
 unsafe extern "win64" fn hle_wait_for_multiple_objects(
@@ -4354,6 +4375,10 @@ unsafe extern "win64" fn hle_close_handle(h_obj: *mut c_void) -> i32 {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&h);
     env.thread_os_tids
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&h);
+    env.terminated_thread_exit_codes
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&h);
@@ -13059,6 +13084,31 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("user32.dll", "DestroyCaret"),
     ("user32.dll", "CreateIconIndirect"),
     ("user32.dll", "DestroyIcon"),
+    ("kernel32.dll", "ConnectNamedPipe"),
+    ("kernel32.dll", "PeekNamedPipe"),
+    ("kernel32.dll", "SetNamedPipeHandleState"),
+    ("kernel32.dll", "DeviceIoControl"),
+    ("kernel32.dll", "CopyFileExW"),
+    ("kernel32.dll", "MoveFileW"),
+    ("kernel32.dll", "MoveFileExA"),
+    ("kernel32.dll", "ReplaceFileW"),
+    ("kernel32.dll", "CreateSymbolicLinkW"),
+    ("kernel32.dll", "GetTempFileNameA"),
+    ("kernel32.dll", "SearchPathW"),
+    ("kernel32.dll", "GetLocaleInfoW"),
+    ("kernel32.dll", "LCIDToLocaleName"),
+    ("kernel32.dll", "LocaleNameToLCID"),
+    ("kernel32.dll", "GetUserGeoID"),
+    ("kernel32.dll", "GetGeoInfoW"),
+    ("kernel32.dll", "K32GetModuleFileNameExA"),
+    ("kernel32.dll", "K32GetModuleFileNameExW"),
+    ("kernel32.dll", "K32GetModuleInformation"),
+    ("kernel32.dll", "K32GetPerformanceInfo"),
+    ("kernel32.dll", "QueryFullProcessImageNameW"),
+    ("kernel32.dll", "GetProcessTimes"),
+    ("kernel32.dll", "GetThreadTimes"),
+    ("kernel32.dll", "SetPriorityClass"),
+    ("kernel32.dll", "TerminateThread"),
 ];
 
 fn count_linux_wx_violations(mapped: &MappedPe64Image, arena: &ExecutableThunkArena) -> u64 {
@@ -13679,6 +13729,205 @@ impl Drop for LinuxGodotUser32Batch6HooksGuard {
     }
 }
 
+fn k32_final_hook_peek_pipe(handle: u64, out: Option<&mut [u8]>) -> Option<usize> {
+    let env = LinuxExecEnv::get_env()?;
+    let pipe = env
+        .named_pipes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&handle)
+        .cloned()?;
+    let buf = pipe
+        .buffer
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let avail = buf.len();
+    if let Some(dst) = out {
+        for (slot, &b) in dst.iter_mut().zip(buf.iter()) {
+            *slot = b;
+        }
+    }
+    Some(avail)
+}
+
+fn k32_final_hook_is_open_file_or_device_handle(handle: u64) -> bool {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return false;
+    };
+    matches!(
+        handle,
+        STD_INPUT_SENTINEL | STD_OUTPUT_SENTINEL | STD_ERROR_SENTINEL
+    ) || env
+        .files
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&handle)
+        || env
+            .named_pipes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&handle)
+}
+
+fn k32_final_hook_complete_overlapped(
+    file_handle: u64,
+    overlapped: *mut c_void,
+    status: u64,
+    bytes: u32,
+) {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        // SAFETY: `overlapped` is a validated guest `OVERLAPPED` pointer.
+        unsafe {
+            complete_guest_overlapped_status(&env, file_handle, overlapped, status, bytes);
+        }
+    }
+}
+
+fn k32_final_hook_module_file_name(h_module: *mut c_void) -> Option<String> {
+    let env = LinuxExecEnv::get_env()?;
+    module_file_name_str(&env, h_module)
+}
+
+fn k32_final_hook_module_info(h_module: *mut c_void) -> Option<(usize, u32, usize)> {
+    let env = LinuxExecEnv::get_env()?;
+    let h = h_module as usize as u64;
+    if h_module.is_null() || h == env.guest_base {
+        return Some((
+            env.guest_base as usize,
+            env.guest_size as u32,
+            env.guest_entry_va as usize,
+        ));
+    }
+    let has_syn = env
+        .hmod_to_canonical
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&h);
+    has_syn.then_some((h as usize, 0x10000, h as usize))
+}
+
+fn k32_final_hook_is_known_thread_handle(handle: u64) -> bool {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return false;
+    };
+    env.threading.thread_win_tid(handle).is_some()
+        || env
+            .terminated_thread_exit_codes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&handle)
+}
+
+fn k32_final_hook_terminate_thread(handle: u64, exit_code: u32) -> Result<bool, u32> {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return Err(ERROR_INVALID_HANDLE);
+    };
+    let cur_tid = GuestTeb::current_thread_id();
+    let is_self =
+        handle == ((!1usize) as u64) || env.threading.thread_win_tid(handle) == Some(cur_tid);
+    if is_self {
+        let base = env.guest_base;
+        let cbs = env.tls_callback_vas.clone();
+        drop(env);
+        if !THREAD_DETACH_RAN.with(|c| c.replace(true)) {
+            // SAFETY: Running guest TLS thread detach callbacks before exiting current thread.
+            unsafe {
+                run_tls_callbacks(&cbs, base, 3);
+            }
+        }
+        // SAFETY: Unwinds current guest thread cleanly via its exit guard.
+        unsafe { exit_current_guest_thread(exit_code) }
+    }
+    if env.threading.thread_win_tid(handle).is_none() {
+        return Err(ERROR_INVALID_HANDLE);
+    }
+    if let Some(gate) = env
+        .suspended_threads
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&handle)
+    {
+        let mut paused = gate
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *paused = false;
+        gate.1.notify_all();
+    }
+    env.terminated_thread_exit_codes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(handle, exit_code);
+    Ok(true)
+}
+
+fn k32_final_hook_process_handle_thread_counts() -> (u32, u32) {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return (1, 1);
+    };
+    let files = env
+        .files
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .len();
+    let pipes = env
+        .named_pipes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .len();
+    let finds = env
+        .find_handles
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .len();
+    let maps = env
+        .file_mappings
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .len();
+    let workers = *env
+        .active_workers
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let handle_count = (files + pipes + finds + maps + 3).min(u32::MAX as usize) as u32;
+    let thread_count = (1 + workers).min(u32::MAX as usize) as u32;
+    (handle_count, thread_count)
+}
+
+fn k32_final_hook_search_exe_dir() -> Option<String> {
+    let env = LinuxExecEnv::get_env()?;
+    let full = module_file_name_str(&env, ptr::null_mut())?;
+    let dir = full.rsplit_once(['\\', '/']).map_or("T:\\", |(d, _)| d);
+    Some(if dir.is_empty() {
+        "T:\\".to_owned()
+    } else {
+        dir.to_owned()
+    })
+}
+
+static LINUX_GODOT_KERNEL32_FINAL_HOOKS:
+    al_hle::win64_os_ext::godot_kernel32_final::GodotKernel32FinalRuntimeHooks =
+    al_hle::win64_os_ext::godot_kernel32_final::GodotKernel32FinalRuntimeHooks {
+        is_open_pipe_handle: gb3_hook_is_open_pipe_handle,
+        peek_pipe: k32_final_hook_peek_pipe,
+        is_open_file_or_device_handle: k32_final_hook_is_open_file_or_device_handle,
+        complete_overlapped: k32_final_hook_complete_overlapped,
+        module_file_name: k32_final_hook_module_file_name,
+        module_info: k32_final_hook_module_info,
+        is_known_thread_handle: k32_final_hook_is_known_thread_handle,
+        terminate_thread: k32_final_hook_terminate_thread,
+        process_handle_thread_counts: k32_final_hook_process_handle_thread_counts,
+        search_exe_dir: k32_final_hook_search_exe_dir,
+    };
+
+struct LinuxGodotKernel32FinalHooksGuard;
+impl Drop for LinuxGodotKernel32FinalHooksGuard {
+    fn drop(&mut self) {
+        al_hle::win64_os_ext::godot_kernel32_final::set_runtime_hooks(None);
+    }
+}
+
 pub(super) fn run_native_linux64(
     pe_bytes: &[u8],
     mut inspection: ExternalPe64Inspection,
@@ -13982,6 +14231,7 @@ pub(super) fn run_native_linux64(
         live_gpu: config.live_gpu,
         guest_base: actual_base,
         guest_size: u64::from(pe.optional.size_of_image),
+        guest_entry_va: actual_base.saturating_add(u64::from(pe.optional.address_of_entry_point)),
         guest_sections,
         guest_exe_path: guest_exe_path.to_owned(),
         peb: Arc::clone(&peb),
@@ -14039,6 +14289,7 @@ pub(super) fn run_native_linux64(
         next_class_atom: AtomicU32::new(0xC001),
         suspended_threads: Mutex::new(BTreeMap::new()),
         thread_os_tids: Mutex::new(BTreeMap::new()),
+        terminated_thread_exit_codes: Mutex::new(BTreeMap::new()),
         active_workers: (Mutex::new(0), Condvar::new()),
         seh_dispatch: Arc::clone(&seh_dispatch),
         hle_thunks: Mutex::new(BTreeMap::new()),
@@ -14215,6 +14466,10 @@ pub(super) fn run_native_linux64(
         &LINUX_GODOT_USER32_BATCH6_HOOKS,
     ));
     let _gu6_hooks_guard = LinuxGodotUser32Batch6HooksGuard;
+    al_hle::win64_os_ext::godot_kernel32_final::set_runtime_hooks(Some(
+        &LINUX_GODOT_KERNEL32_FINAL_HOOKS,
+    ));
+    let _k32_final_hooks_guard = LinuxGodotKernel32FinalHooksGuard;
     let _signal_bridge = GuestSignalBridge::install()?;
 
     let run_env = Arc::clone(&env);
