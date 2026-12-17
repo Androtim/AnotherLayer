@@ -4743,6 +4743,15 @@ pub fn run_swapchain_demo(
                 unsafe { (sc_api.queue_present)(vk_dev.graphics_queue(), &present_info) };
             gpu_samples_us.push(submit_t0.elapsed().as_secs_f64() * 1_000_000.0);
 
+            // Pace before any capture readback, which would otherwise count as frame time.
+            if let Some(ref mut p) = pacer {
+                p.set_hardware_paced(active_sc.present_mode == PresentMode::Fifo);
+                let _ = p.pace_frame();
+                if cfg.pacer_warmup_frames > 0 && frames_presented + 1 == cfg.pacer_warmup_frames {
+                    p.reset();
+                }
+            }
+
             if let (Some(b), Some(m)) = (cap_buf, cap_mem) {
                 unsafe {
                     let _ = (dfns.wait_for_fences)(dev, 1, &slot.in_flight, VK_TRUE, u64::MAX);
@@ -4786,13 +4795,6 @@ pub fn run_swapchain_demo(
 
             frames_presented += 1;
             slot_idx = (slot_idx + 1) % SWAPCHAIN_FRAMES_IN_FLIGHT;
-            if let Some(ref mut p) = pacer {
-                p.set_hardware_paced(active_sc.present_mode == PresentMode::Fifo);
-                let _ = p.pace_frame();
-                if cfg.pacer_warmup_frames > 0 && frames_presented == cfg.pacer_warmup_frames {
-                    p.reset();
-                }
-            }
         }
         Ok(())
     })();
