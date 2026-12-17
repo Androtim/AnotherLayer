@@ -36,14 +36,14 @@ pub use types::{
     dxgi_format_tile_shape, D3d12ExecBatchResult, D3d12ExecBoundSlot, D3d12ExecCommand,
     D3d12ExecComputePsoSpec, D3d12ExecGraphicsPsoSpec, D3d12ExecHeapSpec, D3d12ExecInputElement,
     D3d12ExecQueueKind, D3d12ExecResolvedBinding, D3d12ExecResolvedQuery, D3d12ExecResourceKind,
-    D3d12ExecResourceSpec, D3d12ExecResourceTiling, D3d12ExecRtAsInputs,
-    D3d12ExecRtDispatchTableRegion, D3d12ExecRtHitGroupSpec, D3d12ExecRtPrebuildInfo,
-    D3d12ExecRtPsoSpec, D3d12ExecRtShaderSpec, D3d12ExecRtShaderStage, D3d12ExecRtTriangleGeomSpec,
-    D3d12ExecShaderBindingSpec, D3d12ExecSubresourceTiling, D3d12ExecTileCoordinate,
-    D3d12ExecTileRange, D3d12ExecTileRangeFlag, D3d12ExecTileRegion, D3d12ExecTileShape,
-    D3d12PackedMipInfo, D3d12ShaderContainerKind, SwapchainEventTuple, AS_SPIRV_BINDING_OFFSET,
-    D3D12_PACKED_TILE_INDEX, D3D12_STANDARD_TILE_SIZE_BYTES, GS_SPIRV_BINDING_OFFSET,
-    PS_SPIRV_BINDING_OFFSET,
+    D3d12ExecResourceSpec, D3d12ExecResourceTiling, D3d12ExecRtAabbGeomSpec, D3d12ExecRtAsInputs,
+    D3d12ExecRtDispatchTableRegion, D3d12ExecRtGeomSpec, D3d12ExecRtHitGroupSpec,
+    D3d12ExecRtPrebuildInfo, D3d12ExecRtPsoSpec, D3d12ExecRtShaderSpec, D3d12ExecRtShaderStage,
+    D3d12ExecRtTriangleGeomSpec, D3d12ExecShaderBindingSpec, D3d12ExecSubresourceTiling,
+    D3d12ExecTileCoordinate, D3d12ExecTileRange, D3d12ExecTileRangeFlag, D3d12ExecTileRegion,
+    D3d12ExecTileShape, D3d12PackedMipInfo, D3d12ShaderContainerKind, SwapchainEventTuple,
+    AS_SPIRV_BINDING_OFFSET, D3D12_PACKED_TILE_INDEX, D3D12_STANDARD_TILE_SIZE_BYTES,
+    GS_SPIRV_BINDING_OFFSET, PS_SPIRV_BINDING_OFFSET,
 };
 
 use cache::{
@@ -2798,5 +2798,257 @@ float4 PSMain() : SV_TARGET { return tint; }
         assert_eq!(exec.sparse_images[&4201].mappings[1], Some((4200, 3)));
 
         exec.destroy_heap(4200);
+    }
+
+    #[test]
+    fn async_cmds_fill_partial_clear_msaa_resolve_and_device_local_queries() {
+        let _gpu_guard = crate::gpu_test_lock();
+        let Ok(vk_dev) = VulkanDevice::new_best_hardware_wsi(None) else {
+            return;
+        };
+        let mut exec = D3d12VkExecutor::new(vk_dev).expect("executor");
+
+        let resources = vec![
+            // Fill destination (device-local) + readback
+            D3d12ExecResourceSpec {
+                id: 4301,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 512,
+                    is_upload: false,
+                    is_readback: false,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 4302,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 512,
+                    is_upload: false,
+                    is_readback: true,
+                },
+                placed_heap: None,
+            },
+            // ClearTextureRegion target + readback (8x8 RGBA8)
+            D3d12ExecResourceSpec {
+                id: 4303,
+                kind: D3d12ExecResourceKind::Texture2D {
+                    width: 8,
+                    height: 8,
+                    mip_levels: 1,
+                    dxgi_format: 28,
+                    is_depth: false,
+                    is_rtv: true,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 4304,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256 * 8,
+                    is_upload: false,
+                    is_readback: true,
+                },
+                placed_heap: None,
+            },
+            // 4x MSAA RTV -> 1x resolve target + readback (8x8 RGBA8)
+            D3d12ExecResourceSpec {
+                id: 4305,
+                kind: D3d12ExecResourceKind::Texture2DMsaa {
+                    width: 8,
+                    height: 8,
+                    mip_levels: 1,
+                    sample_count: 4,
+                    dxgi_format: 28,
+                    is_depth: false,
+                    is_rtv: true,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 4306,
+                kind: D3d12ExecResourceKind::Texture2D {
+                    width: 8,
+                    height: 8,
+                    mip_levels: 1,
+                    dxgi_format: 28,
+                    is_depth: false,
+                    is_rtv: false,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 4307,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256 * 8,
+                    is_upload: false,
+                    is_readback: true,
+                },
+                placed_heap: None,
+            },
+            // Device-local timestamp resolve destination + readback
+            D3d12ExecResourceSpec {
+                id: 4308,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256,
+                    is_upload: false,
+                    is_readback: false,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 4309,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256,
+                    is_upload: false,
+                    is_readback: true,
+                },
+                placed_heap: None,
+            },
+        ];
+
+        let cmds = vec![
+            D3d12ExecCommand::EndQuery {
+                query_heap_id: 4399,
+                query_type: D3D12_QUERY_TYPE_TIMESTAMP,
+                index: 0,
+            },
+            D3d12ExecCommand::FillBuffer {
+                dst_id: 4301,
+                dst_offset: 16,
+                num_bytes: 64,
+                pattern: 0xDEAD_BEEFu32.to_le_bytes().to_vec(),
+            },
+            D3d12ExecCommand::CopyBufferRegion {
+                dst_id: 4302,
+                dst_offset: 0,
+                src_id: 4301,
+                src_offset: 0,
+                num_bytes: 128,
+            },
+            D3d12ExecCommand::ClearTextureRegion {
+                dst_id: 4303,
+                mip_slice: 0,
+                color_bits: [
+                    0.0f32.to_bits(),
+                    0.0f32.to_bits(),
+                    1.0f32.to_bits(),
+                    1.0f32.to_bits(),
+                ],
+                dst_box: None,
+            },
+            D3d12ExecCommand::ClearTextureRegion {
+                dst_id: 4303,
+                mip_slice: 0,
+                color_bits: [
+                    1.0f32.to_bits(),
+                    0.0f32.to_bits(),
+                    0.0f32.to_bits(),
+                    1.0f32.to_bits(),
+                ],
+                dst_box: Some([2, 2, 0, 4, 4, 1]),
+            },
+            D3d12ExecCommand::CopyTextureToBuffer {
+                dst_buf_id: 4304,
+                dst_offset: 0,
+                row_pitch: 256,
+                width: 8,
+                height: 8,
+                src_tex_id: 4303,
+                src_mip: 0,
+            },
+            D3d12ExecCommand::ClearRtv {
+                resource_id: 4305,
+                mip_slice: 0,
+                color: [0.0, 1.0, 0.0, 1.0],
+                rects: Vec::new(),
+            },
+            D3d12ExecCommand::ResolveSubresource {
+                dst_id: 4306,
+                dst_mip: 0,
+                dst_offset: [0, 0],
+                src_id: 4305,
+                src_mip: 0,
+                src_offset: [0, 0],
+                extent: [8, 8],
+            },
+            D3d12ExecCommand::CopyTextureToBuffer {
+                dst_buf_id: 4307,
+                dst_offset: 0,
+                row_pitch: 256,
+                width: 8,
+                height: 8,
+                src_tex_id: 4306,
+                src_mip: 0,
+            },
+            D3d12ExecCommand::EndQuery {
+                query_heap_id: 4399,
+                query_type: D3D12_QUERY_TYPE_TIMESTAMP,
+                index: 1,
+            },
+            D3d12ExecCommand::ResolveQueryData {
+                query_heap_id: 4399,
+                query_type: D3D12_QUERY_TYPE_TIMESTAMP,
+                start_index: 0,
+                num_queries: 2,
+                dst_res_id: 4308,
+                aligned_dst_offset: 0,
+            },
+            D3d12ExecCommand::CopyBufferRegion {
+                dst_id: 4309,
+                dst_offset: 0,
+                src_id: 4308,
+                src_offset: 0,
+                num_bytes: 16,
+            },
+        ];
+
+        let res = exec
+            .execute_batch(
+                &resources,
+                &[],
+                &[(4302, 512), (4304, 256 * 8), (4307, 256 * 8), (4309, 256)],
+                &[],
+                &[],
+                &cmds,
+                None,
+            )
+            .expect("async cmds batch");
+
+        let fill_bytes = &res
+            .readback_buffers
+            .iter()
+            .find(|(id, _)| *id == 4302)
+            .unwrap()
+            .1;
+        assert_eq!(&fill_bytes[16..20], &0xDEAD_BEEFu32.to_le_bytes());
+        assert_eq!(&fill_bytes[76..80], &0xDEAD_BEEFu32.to_le_bytes());
+
+        let clear_bytes = &res
+            .readback_buffers
+            .iter()
+            .find(|(id, _)| *id == 4304)
+            .unwrap()
+            .1;
+        assert_eq!(&clear_bytes[0..4], &[0, 0, 255, 255]);
+        let box_off = 3 * 256 + 3 * 4;
+        assert_eq!(&clear_bytes[box_off..box_off + 4], &[255, 0, 0, 255]);
+
+        let resolve_bytes = &res
+            .readback_buffers
+            .iter()
+            .find(|(id, _)| *id == 4307)
+            .unwrap()
+            .1;
+        assert_eq!(&resolve_bytes[0..4], &[0, 255, 0, 255]);
+
+        let ts_bytes = &res
+            .readback_buffers
+            .iter()
+            .find(|(id, _)| *id == 4309)
+            .unwrap()
+            .1;
+        let t0 = u64::from_le_bytes(ts_bytes[0..8].try_into().unwrap());
+        let t1 = u64::from_le_bytes(ts_bytes[8..16].try_into().unwrap());
+        assert!(t1 >= t0 && (t0 > 0 || t1 > 0));
     }
 }

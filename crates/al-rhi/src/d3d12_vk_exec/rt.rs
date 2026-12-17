@@ -17,7 +17,7 @@ use super::ffi::{
 use super::memory::GpuBufferRes;
 use super::types::{
     D3d12ExecBoundSlot, D3d12ExecQueueKind, D3d12ExecRtAsInputs, D3d12ExecRtDispatchTableRegion,
-    D3d12ExecRtPrebuildInfo, D3d12ExecRtPsoSpec, D3d12ExecRtShaderStage,
+    D3d12ExecRtGeomSpec, D3d12ExecRtPrebuildInfo, D3d12ExecRtPsoSpec, D3d12ExecRtShaderStage,
     D3d12ExecRtTriangleGeomSpec, D3d12ExecShaderBindingSpec,
 };
 use super::D3d12VkExecutor;
@@ -44,6 +44,7 @@ pub(super) type VkDeviceAddress = u64;
 
 const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR: u32 = 1_000_150_000;
 const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR: u32 = 1_000_150_002;
+const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR: u32 = 1_000_150_002;
 const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR: u32 = 1_000_150_004;
 const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR: u32 = 1_000_150_005;
 const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR: u32 = 1_000_150_006;
@@ -56,6 +57,7 @@ const VK_STRUCTURE_TYPE_MEMORY_BARRIER: u32 = 46;
 const VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR: u32 = 1_000_165_000;
 const VK_INDEX_TYPE_NONE_KHR: u32 = 1_000_165_000;
 const VK_GEOMETRY_TYPE_TRIANGLES_KHR: u32 = 0;
+const VK_GEOMETRY_TYPE_AABBS_KHR: u32 = 1;
 const VK_GEOMETRY_TYPE_INSTANCES_KHR: u32 = 2;
 const VK_GEOMETRY_OPAQUE_BIT_KHR: VkFlags = 0x0000_0001;
 const VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR: u32 = 0;
@@ -471,6 +473,143 @@ impl D3d12VkExecutor {
         Ok(unsafe { f(self.vk_dev.vk_device(), &info) })
     }
 
+    fn vk_geom_for_spec(
+        &self,
+        spec: &D3d12ExecRtGeomSpec,
+        resolve_bda: bool,
+    ) -> Result<(VkAccelerationStructureGeometryKHR, u32), AlError> {
+        match spec {
+            D3d12ExecRtGeomSpec::Triangles(t) => {
+                let (v_bda, idx_ty, idx_bda, prims) = if resolve_bda {
+                    let vbuf = self
+                        .buffers
+                        .get(&t.vertex_res_id)
+                        .map(|b| b.buffer)
+                        .ok_or_else(|| {
+                            AlError::invalid_input(
+                                "rhi::d3d12_vk_exec",
+                                format!("missing BLAS vertex buffer {}", t.vertex_res_id),
+                            )
+                        })?;
+                    let v_bda = self
+                        .buffer_device_address(vbuf)?
+                        .wrapping_add(t.vertex_offset);
+                    if let Some(ib_id) = t.index_res_id {
+                        let ibuf = self.buffers.get(&ib_id).map(|b| b.buffer).ok_or_else(|| {
+                            AlError::invalid_input(
+                                "rhi::d3d12_vk_exec",
+                                format!("missing BLAS index buffer {ib_id}"),
+                            )
+                        })?;
+                        let ibda = self
+                            .buffer_device_address(ibuf)?
+                            .wrapping_add(t.index_offset);
+                        (
+                            v_bda,
+                            dxgi_to_vk_rt_index_type(t.index_format),
+                            ibda,
+                            (t.index_count / 3).max(1),
+                        )
+                    } else {
+                        (
+                            v_bda,
+                            VK_INDEX_TYPE_NONE_KHR,
+                            0,
+                            (t.vertex_count / 3).max(1),
+                        )
+                    }
+                } else {
+                    let prims = if t.index_count > 0 {
+                        t.index_count / 3
+                    } else {
+                        t.vertex_count / 3
+                    }
+                    .max(1);
+                    let idx_ty = if t.index_res_id.is_some() {
+                        dxgi_to_vk_rt_index_type(t.index_format)
+                    } else {
+                        VK_INDEX_TYPE_NONE_KHR
+                    };
+                    (0, idx_ty, 0, prims)
+                };
+                Ok((
+                    VkAccelerationStructureGeometryKHR {
+                        s_type: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+                        p_next: ptr::null(),
+                        geometry_type: VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+                        geometry: VkAccelerationStructureGeometryDataKHR {
+                            triangles: VkAccelerationStructureGeometryTrianglesDataKHR {
+                                s_type:
+                                    VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR,
+                                p_next: ptr::null(),
+                                vertex_format: dxgi_to_vk_rt_vertex_format(t.vertex_format),
+                                vertex_data: VkDeviceOrHostAddressConstKHR {
+                                    device_address: v_bda,
+                                },
+                                vertex_stride: u64::from(t.vertex_stride.max(12)),
+                                max_vertex: t.vertex_count.saturating_sub(1),
+                                index_type: idx_ty,
+                                index_data: VkDeviceOrHostAddressConstKHR {
+                                    device_address: idx_bda,
+                                },
+                                transform_data: VkDeviceOrHostAddressConstKHR { device_address: 0 },
+                            },
+                        },
+                        flags: if t.opaque {
+                            VK_GEOMETRY_OPAQUE_BIT_KHR
+                        } else {
+                            0
+                        },
+                    },
+                    prims,
+                ))
+            }
+            D3d12ExecRtGeomSpec::Aabbs(a) => {
+                let a_bda = if resolve_bda {
+                    let abuf = self
+                        .buffers
+                        .get(&a.aabb_res_id)
+                        .map(|b| b.buffer)
+                        .ok_or_else(|| {
+                            AlError::invalid_input(
+                                "rhi::d3d12_vk_exec",
+                                format!("missing BLAS AABB buffer {}", a.aabb_res_id),
+                            )
+                        })?;
+                    self.buffer_device_address(abuf)?
+                        .wrapping_add(a.aabb_offset)
+                } else {
+                    0
+                };
+                let prims = a.aabb_count.max(1);
+                Ok((
+                    VkAccelerationStructureGeometryKHR {
+                        s_type: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+                        p_next: ptr::null(),
+                        geometry_type: VK_GEOMETRY_TYPE_AABBS_KHR,
+                        geometry: VkAccelerationStructureGeometryDataKHR {
+                            aabbs: VkAccelerationStructureGeometryAabbsDataKHR {
+                                s_type:
+                                    VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR,
+                                p_next: ptr::null(),
+                                data: VkDeviceOrHostAddressConstKHR {
+                                    device_address: a_bda,
+                                },
+                                stride: u64::from(a.aabb_stride.max(24)),
+                            },
+                        },
+                        flags: if a.opaque {
+                            VK_GEOMETRY_OPAQUE_BIT_KHR
+                        } else {
+                            0
+                        },
+                    },
+                    prims,
+                ))
+            }
+        }
+    }
+
     /// Queries real Vulkan acceleration structure storage & scratch sizes (`vkGetAccelerationStructureBuildSizesKHR`).
     pub fn query_rt_as_prebuild_info(
         &self,
@@ -478,18 +617,34 @@ impl D3d12VkExecutor {
         tri_specs: &[D3d12ExecRtTriangleGeomSpec],
         instance_count: u32,
     ) -> Result<D3d12ExecRtPrebuildInfo, AlError> {
+        let geom_specs: Vec<D3d12ExecRtGeomSpec> = tri_specs
+            .iter()
+            .cloned()
+            .map(D3d12ExecRtGeomSpec::Triangles)
+            .collect();
+        self.query_rt_as_prebuild_info_geoms(is_tlas, &geom_specs, instance_count)
+    }
+
+    /// Queries real Vulkan acceleration structure storage & scratch sizes across triangle & AABB BLAS geometries.
+    pub fn query_rt_as_prebuild_info_geoms(
+        &self,
+        is_tlas: bool,
+        geom_specs: &[D3d12ExecRtGeomSpec],
+        instance_count: u32,
+    ) -> Result<D3d12ExecRtPrebuildInfo, AlError> {
         let Some(get_sizes) = self.rt_fns.get_as_build_sizes else {
             let count = if is_tlas {
                 u64::from(instance_count.max(1))
             } else {
-                tri_specs
+                geom_specs
                     .iter()
-                    .map(|g| {
-                        u64::from(if g.index_count > 0 {
-                            g.index_count / 3
+                    .map(|g| match g {
+                        D3d12ExecRtGeomSpec::Triangles(t) => u64::from(if t.index_count > 0 {
+                            t.index_count / 3
                         } else {
-                            g.vertex_count / 3
-                        })
+                            t.vertex_count / 3
+                        }),
+                        D3d12ExecRtGeomSpec::Aabbs(a) => u64::from(a.aabb_count.max(1)),
                     })
                     .sum::<u64>()
                     .max(1)
@@ -521,41 +676,9 @@ impl D3d12VkExecutor {
             });
             prim_counts.push(instance_count.max(1));
         } else {
-            for g in tri_specs {
-                let prims = if g.index_count > 0 {
-                    g.index_count / 3
-                } else {
-                    g.vertex_count / 3
-                }
-                .max(1);
-                geoms.push(VkAccelerationStructureGeometryKHR {
-                    s_type: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
-                    p_next: ptr::null(),
-                    geometry_type: VK_GEOMETRY_TYPE_TRIANGLES_KHR,
-                    geometry: VkAccelerationStructureGeometryDataKHR {
-                        triangles: VkAccelerationStructureGeometryTrianglesDataKHR {
-                            s_type:
-                                VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR,
-                            p_next: ptr::null(),
-                            vertex_format: dxgi_to_vk_rt_vertex_format(g.vertex_format),
-                            vertex_data: VkDeviceOrHostAddressConstKHR { device_address: 0 },
-                            vertex_stride: u64::from(g.vertex_stride.max(12)),
-                            max_vertex: g.vertex_count.saturating_sub(1),
-                            index_type: if g.index_res_id.is_some() {
-                                dxgi_to_vk_rt_index_type(g.index_format)
-                            } else {
-                                VK_INDEX_TYPE_NONE_KHR
-                            },
-                            index_data: VkDeviceOrHostAddressConstKHR { device_address: 0 },
-                            transform_data: VkDeviceOrHostAddressConstKHR { device_address: 0 },
-                        },
-                    },
-                    flags: if g.opaque {
-                        VK_GEOMETRY_OPAQUE_BIT_KHR
-                    } else {
-                        0
-                    },
-                });
+            for spec in geom_specs {
+                let (geom, prims) = self.vk_geom_for_spec(spec, false)?;
+                geoms.push(geom);
                 prim_counts.push(prims);
             }
         }
@@ -970,65 +1093,26 @@ impl D3d12VkExecutor {
                 let mut r_vec = Vec::with_capacity(tris.len());
                 let mut c_vec = Vec::with_capacity(tris.len());
                 for t in tris {
-                    let vbuf = self
-                        .buffers
-                        .get(&t.vertex_res_id)
-                        .map(|b| b.buffer)
-                        .ok_or_else(|| {
-                            AlError::invalid_input(
-                                "rhi::d3d12_vk_exec",
-                                format!("missing BLAS vertex buffer {}", t.vertex_res_id),
-                            )
-                        })?;
-                    let v_bda = self
-                        .buffer_device_address(vbuf)?
-                        .wrapping_add(t.vertex_offset);
-                    let (idx_ty, idx_bda, prims) = if let Some(ib_id) = t.index_res_id {
-                        let ibuf = self.buffers.get(&ib_id).map(|b| b.buffer).ok_or_else(|| {
-                            AlError::invalid_input(
-                                "rhi::d3d12_vk_exec",
-                                format!("missing BLAS index buffer {ib_id}"),
-                            )
-                        })?;
-                        let ibda = self
-                            .buffer_device_address(ibuf)?
-                            .wrapping_add(t.index_offset);
-                        (
-                            dxgi_to_vk_rt_index_type(t.index_format),
-                            ibda,
-                            (t.index_count / 3).max(1),
-                        )
-                    } else {
-                        (VK_INDEX_TYPE_NONE_KHR, 0, (t.vertex_count / 3).max(1))
-                    };
-                    g_vec.push(VkAccelerationStructureGeometryKHR {
-                        s_type: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
-                        p_next: ptr::null(),
-                        geometry_type: VK_GEOMETRY_TYPE_TRIANGLES_KHR,
-                        geometry: VkAccelerationStructureGeometryDataKHR {
-                            triangles: VkAccelerationStructureGeometryTrianglesDataKHR {
-                                s_type:
-                                    VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR,
-                                p_next: ptr::null(),
-                                vertex_format: dxgi_to_vk_rt_vertex_format(t.vertex_format),
-                                vertex_data: VkDeviceOrHostAddressConstKHR {
-                                    device_address: v_bda,
-                                },
-                                vertex_stride: u64::from(t.vertex_stride.max(12)),
-                                max_vertex: t.vertex_count.saturating_sub(1),
-                                index_type: idx_ty,
-                                index_data: VkDeviceOrHostAddressConstKHR {
-                                    device_address: idx_bda,
-                                },
-                                transform_data: VkDeviceOrHostAddressConstKHR { device_address: 0 },
-                            },
-                        },
-                        flags: if t.opaque {
-                            VK_GEOMETRY_OPAQUE_BIT_KHR
-                        } else {
-                            0
-                        },
+                    let (geom, prims) =
+                        self.vk_geom_for_spec(&D3d12ExecRtGeomSpec::Triangles(t.clone()), true)?;
+                    g_vec.push(geom);
+                    r_vec.push(VkAccelerationStructureBuildRangeInfoKHR {
+                        primitive_count: prims,
+                        primitive_offset: 0,
+                        first_vertex: 0,
+                        transform_offset: 0,
                     });
+                    c_vec.push(prims);
+                }
+                (false, g_vec, r_vec, c_vec)
+            }
+            D3d12ExecRtAsInputs::BottomLevelGeometries(geoms) => {
+                let mut g_vec = Vec::with_capacity(geoms.len());
+                let mut r_vec = Vec::with_capacity(geoms.len());
+                let mut c_vec = Vec::with_capacity(geoms.len());
+                for spec in geoms {
+                    let (geom, prims) = self.vk_geom_for_spec(spec, true)?;
+                    g_vec.push(geom);
                     r_vec.push(VkAccelerationStructureBuildRangeInfoKHR {
                         primitive_count: prims,
                         primitive_offset: 0,
@@ -1766,5 +1850,124 @@ mod tests {
             center[0] > 200 && center[2] < 20,
             "center pixel (8,9) must hit triangle orange-red, got {center:?}"
         );
+    }
+
+    #[test]
+    fn live_vk_aabb_blas_prebuild_and_procedural_build() {
+        let _gpu_guard = crate::gpu_test_lock();
+        let Ok(dev) = VulkanDevice::new_best_hardware_wsi(None) else {
+            return;
+        };
+        if !dev.adapter_info().capabilities.ray_tracing_pipeline {
+            return;
+        }
+        let mut exec = D3d12VkExecutor::new(dev).expect("executor init");
+
+        let aabb_geom = [D3d12ExecRtGeomSpec::Aabbs(D3d12ExecRtAabbGeomSpec {
+            aabb_res_id: 9601,
+            aabb_offset: 0,
+            aabb_count: 1,
+            aabb_stride: 24,
+            opaque: true,
+        })];
+        let blas_info = exec
+            .query_rt_as_prebuild_info_geoms(false, &aabb_geom, 0)
+            .expect("aabb blas prebuild");
+        let tlas_info = exec
+            .query_rt_as_prebuild_info_geoms(true, &[], 1)
+            .expect("tlas prebuild");
+        assert!(blas_info.result_data_max_size_bytes >= 256);
+        assert!(tlas_info.result_data_max_size_bytes >= 256);
+
+        let aabbs: [f32; 6] = [-1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
+        let aabb_bytes: Vec<u8> = aabbs.iter().flat_map(|f| f.to_le_bytes()).collect();
+        let mut inst_bytes = vec![0u8; 64];
+        inst_bytes[0..4].copy_from_slice(&1.0f32.to_le_bytes());
+        inst_bytes[20..24].copy_from_slice(&1.0f32.to_le_bytes());
+        inst_bytes[40..44].copy_from_slice(&1.0f32.to_le_bytes());
+        inst_bytes[48..52].copy_from_slice(&(0xFFu32 << 24).to_le_bytes());
+
+        let resources = vec![
+            D3d12ExecResourceSpec {
+                id: 9601,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256,
+                    is_upload: true,
+                    is_readback: false,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 9602,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: blas_info.result_data_max_size_bytes.max(4096),
+                    is_upload: false,
+                    is_readback: false,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 9603,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: tlas_info.result_data_max_size_bytes.max(4096),
+                    is_upload: false,
+                    is_readback: false,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 9604,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: blas_info
+                        .scratch_data_size_bytes
+                        .max(tlas_info.scratch_data_size_bytes)
+                        .max(65536),
+                    is_upload: false,
+                    is_readback: false,
+                },
+                placed_heap: None,
+            },
+            D3d12ExecResourceSpec {
+                id: 9605,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256,
+                    is_upload: true,
+                    is_readback: false,
+                },
+                placed_heap: None,
+            },
+        ];
+
+        let cmds = vec![
+            D3d12ExecCommand::BuildRaytracingAs {
+                dst_res_id: 9602,
+                dst_offset: 0,
+                scratch_res_id: 9604,
+                scratch_offset: 0,
+                inputs: D3d12ExecRtAsInputs::BottomLevelGeometries(aabb_geom.to_vec()),
+            },
+            D3d12ExecCommand::BuildRaytracingAs {
+                dst_res_id: 9603,
+                dst_offset: 0,
+                scratch_res_id: 9604,
+                scratch_offset: 0,
+                inputs: D3d12ExecRtAsInputs::TopLevelInstances {
+                    instance_buf_id: 9605,
+                    instance_buf_offset: 0,
+                    instance_count: 1,
+                    instance_blas_targets: vec![(9602, 0)],
+                },
+            },
+        ];
+        exec.execute_batch(
+            &resources,
+            &[(9601, &aabb_bytes), (9605, &inst_bytes)],
+            &[],
+            &[],
+            &[],
+            &cmds,
+            None,
+        )
+        .expect("AABB BLAS + TLAS build succeeds on live Vulkan");
     }
 }

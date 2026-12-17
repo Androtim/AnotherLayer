@@ -37,6 +37,7 @@ const OP_TYPE_BOOL: u16 = 20;
 const OP_TYPE_INT: u16 = 21;
 const OP_TYPE_FLOAT: u16 = 22;
 const OP_TYPE_VECTOR: u16 = 23;
+const OP_TYPE_MATRIX: u16 = 24;
 const OP_TYPE_IMAGE: u16 = 25;
 const OP_TYPE_SAMPLER: u16 = 26;
 const OP_TYPE_SAMPLED_IMAGE: u16 = 27;
@@ -168,6 +169,7 @@ const OP_TYPE_RAY_QUERY_KHR: u16 = 4472;
 const OP_RAY_QUERY_INITIALIZE_KHR: u16 = 4473;
 const OP_RAY_QUERY_PROCEED_KHR: u16 = 4477;
 const OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR: u16 = 4479;
+const OP_REPORT_INTERSECTION_KHR: u16 = 5334;
 const OP_TYPE_ACCELERATION_STRUCTURE_KHR: u16 = 5341;
 const OP_RAY_QUERY_GET_INTERSECTION_T_KHR: u16 = 6018;
 const OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR: u16 = 6024;
@@ -3055,7 +3057,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             OP_TYPE_ACCELERATION_STRUCTURE_KHR => {
                 uses_accel_type = true;
             }
-            OP_TRACE_RAY_KHR => {
+            OP_TRACE_RAY_KHR | OP_REPORT_INTERSECTION_KHR => {
                 uses_ray_tracing = true;
             }
             OP_GROUP_NON_UNIFORM_ELECT
@@ -3124,6 +3126,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_TYPE_INT
             | OP_TYPE_FLOAT
             | OP_TYPE_VECTOR
+            | OP_TYPE_MATRIX
             | OP_TYPE_IMAGE
             | OP_TYPE_SAMPLER
             | OP_TYPE_SAMPLED_IMAGE
@@ -3230,7 +3233,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR
             | OP_RAY_QUERY_GET_INTERSECTION_T_KHR
             | OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR
-            | OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR => ops.get(1).copied(),
+            | OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR
+            | OP_REPORT_INTERSECTION_KHR => ops.get(1).copied(),
             _ => None,
         };
         if let Some(id) = result_id {

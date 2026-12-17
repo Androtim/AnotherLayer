@@ -22,6 +22,7 @@ use al_rhi::d3d12_vk_exec::{
     compute_resource_tiling, D3d12ExecResourceTiling, D3d12ExecTileCoordinate, D3d12ExecTileRange,
     D3d12ExecTileRangeFlag, D3d12ExecTileRegion,
 };
+use al_rhi::d3d12_vk_exec::{D3d12ExecRtAabbGeomSpec, D3d12ExecRtGeomSpec};
 use al_rhi::{
     build_m4_3d_texture_rgba8, compile_shader_container_to_spirv,
     execute_d3d12_translated_command_list, query_external_hwnd_client_extent,
@@ -39,10 +40,11 @@ use al_rhi::{
     SwapchainPresentOutcome, SwapchainSurfaceTarget, Vertex3d, VulkanDevice,
 };
 use al_shader::{
-    compile_dxil_library_entry_to_spirv, inspect_dxil_library_entries, spirv_binding_for_cbv,
-    spirv_binding_for_sampler, spirv_binding_for_srv, spirv_binding_for_uav, DxbcBindingKind,
-    DxbcSpirvBinding, LocalShaderCache, ShaderStage, WaveTarget, SPIRV_BINDING_BINDLESS_BUF_ARRAY,
-    SPIRV_BINDING_BINDLESS_SAMPLER_ARRAY, SPIRV_BINDING_BINDLESS_TEX_ARRAY,
+    compile_dxil_library_entry_to_spirv, inspect_dxil_library_entries, parse_dxil_rdat_subobjects,
+    spirv_binding_for_cbv, spirv_binding_for_sampler, spirv_binding_for_srv, spirv_binding_for_uav,
+    DxbcBindingKind, DxbcSpirvBinding, DxilRdatSubobjectKind, LocalShaderCache, ShaderStage,
+    WaveTarget, SPIRV_BINDING_BINDLESS_BUF_ARRAY, SPIRV_BINDING_BINDLESS_SAMPLER_ARRAY,
+    SPIRV_BINDING_BINDLESS_TEX_ARRAY,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
@@ -381,6 +383,18 @@ pub const IID_ID3D12_GRAPHICS_COMMAND_LIST10: Guid = Guid::new(
     0x4b63,
     [0xa0, 0x8c, 0x23, 0x85, 0x52, 0xdd, 0x8a, 0xcc],
 );
+pub const IID_ID3D12_GRAPHICS_COMMAND_LIST11: Guid = Guid::new(
+    0x823a_ee5b,
+    0xc932,
+    0x4b15,
+    [0xb4, 0xc4, 0x4a, 0x28, 0xe7, 0xc3, 0x4d, 0xea],
+);
+pub const IID_ID3D12_GRAPHICS_COMMAND_LIST12: Guid = Guid::new(
+    0x9524_ea5e,
+    0xc1b0,
+    0x4fe5,
+    [0xa2, 0x03, 0xa7, 0x5a, 0xbc, 0x5d, 0x8e, 0x3a],
+);
 pub const IID_ID3D12_DESCRIPTOR_HEAP: Guid = Guid::new(
     0x8efb_471d,
     0x616c,
@@ -594,6 +608,16 @@ pub struct DxgiModeDesc {
     pub format: u32,
     pub scanline_ordering: u32,
     pub scaling: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DxgiSwapChainFullscreenDesc {
+    pub refresh_rate_num: u32,
+    pub refresh_rate_den: u32,
+    pub scanline_ordering: u32,
+    pub scaling: u32,
+    pub windowed: i32,
 }
 
 #[repr(C)]
@@ -1206,6 +1230,19 @@ pub struct D3d12RaytracingGeometryDesc {
     pub triangles: D3d12RaytracingGeometryTrianglesDesc,
 }
 
+impl D3d12RaytracingGeometryDesc {
+    /// Extracts `(aabb_count, start_address, stride_in_bytes)` when `kind == 1`
+    /// (`D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS`).
+    #[inline]
+    unsafe fn aabbs_desc(&self) -> (u64, u64, u64) {
+        let base = (&raw const *self).cast::<u8>();
+        let count = ptr::read_unaligned(base.add(8).cast::<u64>());
+        let start = ptr::read_unaligned(base.add(16).cast::<u64>());
+        let stride = ptr::read_unaligned(base.add(24).cast::<u64>());
+        (count, start, stride)
+    }
+}
+
 const _: () = assert!(size_of::<D3d12RaytracingGeometryDesc>() == 56);
 
 #[repr(C)]
@@ -1301,6 +1338,91 @@ pub struct D3d12SubobjectToExportsAssociation {
     pub num_exports: u32,
     pub p_exports: *const *const u16,
 }
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3d12DxilSubobjectToExportsAssociation {
+    pub subobject_to_associate: *const u16,
+    pub num_exports: u32,
+    pub p_exports: *const *const u16,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3d12ExistingCollectionDesc {
+    pub p_existing_collection: *mut GuestComObject,
+    pub num_exports: u32,
+    pub p_exports: *const D3d12ExportDesc,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3d12TextureCopyRegion {
+    pub dest_x: u32,
+    pub dest_y: u32,
+    pub dest_z: u32,
+    pub p_source_box: *const D3d12Box,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3d12TextureTextureCopyDesc {
+    pub p_dest: *mut GuestComObject,
+    pub dest_subresource_index: u32,
+    pub p_source: *mut GuestComObject,
+    pub source_subresource_index: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3d12BufferTextureCopyDesc {
+    pub p_buffer: *mut GuestComObject,
+    pub p_texture: *mut GuestComObject,
+    pub subresource_index: u32,
+    pub placed_footprint: D3d12PlacedSubresourceFootprint,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union D3d12TextureCopyDescUnion {
+    pub tex_tex: D3d12TextureTextureCopyDesc,
+    pub buf_tex: D3d12BufferTextureCopyDesc,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct D3d12TextureCopyDesc {
+    pub kind: u32,
+    pub num_regions: u32,
+    pub p_copy_regions: *const D3d12TextureCopyRegion,
+    pub u: D3d12TextureCopyDescUnion,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3d12ClearTextureDesc {
+    pub p_texture: *mut GuestComObject,
+    pub subresource_index: u32,
+    pub clear_value: [u32; 4],
+    pub format: u32,
+    pub p_region: *const D3d12Box,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3d12FillBufferDesc {
+    pub p_buffer: *mut GuestComObject,
+    pub offset: u64,
+    pub fill_value: [u32; 4],
+    pub format: u32,
+    pub raw_pattern_size_in_bytes: u32,
+    pub repeat_count: u32,
+}
+
+const _: () = assert!(size_of::<D3d12TextureCopyRegion>() == 24);
+const _: () = assert!(size_of::<D3d12TextureCopyDesc>() == 72);
+const _: () = assert!(size_of::<D3d12ClearTextureDesc>() == 40);
+const _: () = assert!(size_of::<D3d12FillBufferDesc>() == 48);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -1670,12 +1792,26 @@ struct RecordedRtTriangleGeom {
 }
 
 #[derive(Debug, Clone)]
+struct RecordedRtAabbGeom {
+    aabb_va: u64,
+    aabb_count: u32,
+    aabb_stride: u32,
+    opaque: bool,
+}
+
+#[derive(Debug, Clone)]
+enum RecordedRtGeom {
+    Triangles(RecordedRtTriangleGeom),
+    Aabbs(RecordedRtAabbGeom),
+}
+
+#[derive(Debug, Clone)]
 enum RecordedRtAsInputs {
     TopLevel {
         instance_descs_va: u64,
         num_instances: u32,
     },
-    BottomLevel(Vec<RecordedRtTriangleGeom>),
+    BottomLevel(Vec<RecordedRtGeom>),
 }
 
 #[derive(Debug, Clone)]
@@ -1683,6 +1819,12 @@ struct DecodedShaderInfo {
     words: Vec<u32>,
     bindings: Vec<DxbcSpirvBinding>,
     inputs: Vec<(String, u32, u32)>,
+}
+
+#[derive(Debug, Clone)]
+struct ClearBoundRtvsPayload {
+    clear_values: [[u32; 4]; 8],
+    regions: [Option<[u32; 6]>; 8],
 }
 
 #[derive(Debug, Clone)]
@@ -1736,10 +1878,41 @@ enum RecordedD3d12Op {
         dst_footprint: D3d12PlacedSubresourceFootprint,
         dst_x: u32,
         dst_y: u32,
+        dst_z: u32,
         src_id: u64,
         src_subresource: u32,
         src_is_footprint: bool,
         src_footprint: D3d12PlacedSubresourceFootprint,
+        src_box: Option<[u32; 6]>,
+    },
+    FillBuffer {
+        dst_id: u64,
+        dst_offset: u64,
+        num_bytes: u64,
+        pattern: Vec<u8>,
+    },
+    ClearTextureRegion {
+        dst_id: u64,
+        subresource: u32,
+        color_bits: [u32; 4],
+        dst_box: Option<[u32; 6]>,
+    },
+    ClearBoundRenderTargetViews {
+        mask: u32,
+        payload: Box<ClearBoundRtvsPayload>,
+    },
+    ClearBoundDepthStencilView {
+        depth: f32,
+        stencil: u8,
+    },
+    ResolveSubresource {
+        dst_id: u64,
+        dst_subresource: u32,
+        dst_x: u32,
+        dst_y: u32,
+        src_id: u64,
+        src_subresource: u32,
+        src_rect: Option<[i32; 4]>,
     },
     CopyResource {
         dst_id: u64,
@@ -1860,6 +2033,8 @@ struct StateObjectEntry {
     bindings: Vec<D3d12ExecShaderBindingSpec>,
     pipeline_stack_size: u64,
     shader_identifiers: BTreeMap<String, Box<[u8; 32]>>,
+    exports: Vec<D3d12ExecRtShaderSpec>,
+    hit_groups: Vec<D3d12ExecRtHitGroupSpec>,
 }
 
 #[derive(Debug, Clone)]
@@ -1873,6 +2048,8 @@ struct SwapChainEntry {
     hwnd: u64,
     is_managed_os_window: bool,
     minimized: bool,
+    fullscreen: bool,
+    flags: u32,
     present_count: u64,
     waitable_event: Option<u64>,
     color_space: u32,
@@ -2021,6 +2198,8 @@ struct BridgeState {
     fallback_budget: MemoryBudgetSnapshot,
     vram_ctrl: AdaptiveVramController,
     swapchains: BTreeMap<u64, SwapChainEntry>,
+    window_associations: BTreeMap<u64, u32>,
+    last_window_association: Option<(u64, u32)>,
     queues: BTreeMap<u64, D3d12CommandQueueDesc>,
     pending_queue_waits: BTreeMap<u64, Vec<(u64, u64)>>,
     allocators: BTreeMap<u64, u32>,
@@ -2160,6 +2339,8 @@ impl D3D12ComBridge {
                 fallback_budget,
                 vram_ctrl,
                 swapchains: BTreeMap::new(),
+                window_associations: BTreeMap::new(),
+                last_window_association: None,
                 queues: BTreeMap::new(),
                 pending_queue_waits: BTreeMap::new(),
                 allocators: BTreeMap::new(),
@@ -2345,31 +2526,7 @@ impl D3D12ComBridge {
                 }
             });
             let r = &st.resources[&res_id];
-            let spec = if r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-                D3d12ExecResourceSpec {
-                    id: res_id,
-                    kind: D3d12ExecResourceKind::Buffer {
-                        size_bytes: r.desc.width.max(256),
-                        is_upload: r.heap_kind == 2,
-                        is_readback: r.heap_kind == 3 || r.heap_kind == 4,
-                    },
-                    placed_heap: r.placed_heap.map(|(hid, o)| (hid, o as u64)),
-                }
-            } else {
-                D3d12ExecResourceSpec {
-                    id: res_id,
-                    kind: D3d12ExecResourceKind::Texture2D {
-                        width: (r.desc.width as u32).max(1),
-                        height: r.desc.height.max(1),
-                        mip_levels: u32::from(r.desc.mip_levels.max(1)),
-                        dxgi_format: r.desc.format,
-                        is_depth: (r.desc.flags & 0x2) != 0
-                            || matches!(r.desc.format, 40 | 45 | 55),
-                        is_rtv: (r.desc.flags & 0x1) != 0 || r.is_swapchain_backbuffer,
-                    },
-                    placed_heap: r.placed_heap.map(|(hid, o)| (hid, o as u64)),
-                }
-            };
+            let spec = make_exec_resource_spec(res_id, r, false);
             let full = read_resource_bytes(&st, res_id);
             (spec, full)
         };
@@ -2916,6 +3073,11 @@ impl D3D12ComBridge {
                     | RecordedD3d12Op::CopyBufferRegion { .. }
                     | RecordedD3d12Op::CopyTextureRegion { .. }
                     | RecordedD3d12Op::CopyResource { .. }
+                    | RecordedD3d12Op::FillBuffer { .. }
+                    | RecordedD3d12Op::ClearTextureRegion { .. }
+                    | RecordedD3d12Op::ClearBoundRenderTargetViews { .. }
+                    | RecordedD3d12Op::ClearBoundDepthStencilView { .. }
+                    | RecordedD3d12Op::ResolveSubresource { .. }
             )
         });
 
@@ -3555,6 +3717,8 @@ impl D3D12ComBridge {
         let mut active_rt_pso: Option<u64> = None;
         let mut active_gfx_rs: Option<u64> = None;
         let mut active_cmp_rs: Option<u64> = None;
+        let mut active_rtv_ptrs: Vec<u64> = Vec::new();
+        let mut active_dsv_ptr: Option<u64> = None;
         let mut gfx_tables = BTreeMap::<u32, u64>::new();
         let mut cmp_tables = BTreeMap::<u32, u64>::new();
         let mut gfx_consts = BTreeMap::<u32, Vec<u32>>::new();
@@ -3594,6 +3758,8 @@ impl D3D12ComBridge {
                             cmp_consts.clear();
                             gfx_views.clear();
                             cmp_views.clear();
+                            active_rtv_ptrs.clear();
+                            active_dsv_ptr = None;
                             split_render_state.clear();
                             split_exec_scan_start = exec_commands.len();
                             if let Some(pid) = *maybe_pso {
@@ -3740,6 +3906,8 @@ impl D3D12ComBridge {
                             });
                         }
                         RecordedD3d12Op::SetRenderTargets { rtvs, dsv } => {
+                            active_rtv_ptrs.clone_from(rtvs);
+                            active_dsv_ptr = *dsv;
                             let mut resolved_rtvs = Vec::with_capacity(rtvs.len());
                             for &ptr_val in rtvs {
                                 if let Some(&rid) = st.rtv_bindings.get(&ptr_val) {
@@ -3855,10 +4023,12 @@ impl D3D12ComBridge {
                             dst_footprint,
                             dst_x,
                             dst_y,
+                            dst_z,
                             src_id,
                             src_subresource,
                             src_is_footprint,
                             src_footprint,
+                            src_box,
                         } => {
                             referenced_ids.push(*dst_id);
                             referenced_ids.push(*src_id);
@@ -3879,12 +4049,12 @@ impl D3D12ComBridge {
                                         )
                                     });
                                 let mip = *dst_subresource % dst_mips.max(1);
-                                let mw = if src_footprint.footprint.width > 0 {
+                                let fp_w = if src_footprint.footprint.width > 0 {
                                     src_footprint.footprint.width
                                 } else {
                                     (dst_w >> mip).max(1)
                                 };
-                                let mh = if src_footprint.footprint.height > 0 {
+                                let fp_h = if src_footprint.footprint.height > 0 {
                                     src_footprint.footprint.height
                                 } else {
                                     (dst_h >> mip).max(1)
@@ -3894,19 +4064,33 @@ impl D3D12ComBridge {
                                 } else {
                                     dst_fmt
                                 };
-                                let min_pitch = if let Some(bb) = bc_block_bytes_for_format(fmt) {
-                                    mw.div_ceil(4) * bb
+                                let (mw, mh, bx, by) = if let Some([l, t, _, r, b, _]) = *src_box {
+                                    (r.saturating_sub(l).max(1), b.saturating_sub(t).max(1), l, t)
                                 } else {
-                                    mw * bytes_per_pixel_for_format(fmt)
+                                    (fp_w, fp_h, 0, 0)
+                                };
+                                let min_pitch = if let Some(bb) = bc_block_bytes_for_format(fmt) {
+                                    fp_w.div_ceil(4) * bb
+                                } else {
+                                    fp_w * bytes_per_pixel_for_format(fmt)
                                 };
                                 let pitch = src_footprint.footprint.row_pitch.max(min_pitch);
+                                let box_byte_shift = if let Some(bb) =
+                                    bc_block_bytes_for_format(fmt)
+                                {
+                                    u64::from(by / 4) * u64::from(pitch)
+                                        + u64::from(bx / 4) * u64::from(bb)
+                                } else {
+                                    u64::from(by) * u64::from(pitch)
+                                        + u64::from(bx) * u64::from(bytes_per_pixel_for_format(fmt))
+                                };
                                 exec_commands.push(D3d12ExecCommand::CopyBufferToTexture {
                                     dst_tex_id: *dst_id,
                                     dst_mip: mip,
                                     dst_x: *dst_x,
                                     dst_y: *dst_y,
                                     src_buf_id: *src_id,
-                                    src_offset: src_footprint.offset,
+                                    src_offset: src_footprint.offset.saturating_add(box_byte_shift),
                                     row_pitch: pitch,
                                     width: mw,
                                     height: mh,
@@ -3922,15 +4106,20 @@ impl D3D12ComBridge {
                                         )
                                     });
                                 let mip = *src_subresource % src_mips.max(1);
-                                let mw = if dst_footprint.footprint.width > 0 {
+                                let fp_w = if dst_footprint.footprint.width > 0 {
                                     dst_footprint.footprint.width
                                 } else {
                                     (src_w >> mip).max(1)
                                 };
-                                let mh = if dst_footprint.footprint.height > 0 {
+                                let fp_h = if dst_footprint.footprint.height > 0 {
                                     dst_footprint.footprint.height
                                 } else {
                                     (src_h >> mip).max(1)
+                                };
+                                let (mw, mh) = if let Some([l, t, _, r, b, _]) = *src_box {
+                                    (r.saturating_sub(l).max(1), b.saturating_sub(t).max(1))
+                                } else {
+                                    (fp_w, fp_h)
                                 };
                                 let fmt = if dst_footprint.footprint.format != 0 {
                                     dst_footprint.footprint.format
@@ -3953,12 +4142,58 @@ impl D3D12ComBridge {
                                     src_mip: mip,
                                 });
                             } else if !dst_is_footprint && !src_is_footprint {
-                                exec_commands.push(D3d12ExecCommand::CopyTextureToTexture {
-                                    dst_id: *dst_id,
-                                    src_id: *src_id,
-                                    dst_mip: *dst_subresource,
-                                    src_mip: *src_subresource,
-                                });
+                                let dst_mips = st
+                                    .resources
+                                    .get(dst_id)
+                                    .map_or(1, |r| u32::from(r.desc.mip_levels.max(1)));
+                                let src_mips = st
+                                    .resources
+                                    .get(src_id)
+                                    .map_or(1, |r| u32::from(r.desc.mip_levels.max(1)));
+                                let dm = *dst_subresource % dst_mips;
+                                let sm = *src_subresource % src_mips;
+                                if let Some([l, t, f, r, b, k]) = *src_box {
+                                    exec_commands.push(
+                                        D3d12ExecCommand::CopyTextureToTextureRegion {
+                                            dst_id: *dst_id,
+                                            dst_mip: dm,
+                                            dst_offset: [*dst_x, *dst_y, *dst_z],
+                                            src_id: *src_id,
+                                            src_mip: sm,
+                                            src_offset: [l, t, f],
+                                            extent: [
+                                                r.saturating_sub(l).max(1),
+                                                b.saturating_sub(t).max(1),
+                                                k.saturating_sub(f).max(1),
+                                            ],
+                                        },
+                                    );
+                                } else if *dst_x != 0 || *dst_y != 0 || *dst_z != 0 {
+                                    let (sw, sh) = st.resources.get(src_id).map_or((1, 1), |r| {
+                                        (
+                                            ((r.desc.width as u32) >> sm).max(1),
+                                            (r.desc.height >> sm).max(1),
+                                        )
+                                    });
+                                    exec_commands.push(
+                                        D3d12ExecCommand::CopyTextureToTextureRegion {
+                                            dst_id: *dst_id,
+                                            dst_mip: dm,
+                                            dst_offset: [*dst_x, *dst_y, *dst_z],
+                                            src_id: *src_id,
+                                            src_mip: sm,
+                                            src_offset: [0, 0, 0],
+                                            extent: [sw, sh, 1],
+                                        },
+                                    );
+                                } else {
+                                    exec_commands.push(D3d12ExecCommand::CopyTextureToTexture {
+                                        dst_id: *dst_id,
+                                        src_id: *src_id,
+                                        dst_mip: dm,
+                                        src_mip: sm,
+                                    });
+                                }
                             }
                         }
                         RecordedD3d12Op::CopyResource { dst_id, src_id } => {
@@ -4337,40 +4572,64 @@ impl D3D12ComBridge {
                             referenced_ids.push(dst_res_id);
                             referenced_ids.push(scratch_res_id);
                             match inputs {
-                                RecordedRtAsInputs::BottomLevel(tris) => {
-                                    let mut specs = Vec::with_capacity(tris.len());
-                                    for t in tris {
-                                        let Some((v_rid, v_off)) =
-                                            resolve_gpu_va(&st.resources, t.vertex_va)
-                                        else {
-                                            continue;
-                                        };
-                                        referenced_ids.push(v_rid);
-                                        let (i_rid, i_off) = if t.index_va != 0 && t.index_count > 0
-                                        {
-                                            if let Some((ir, io)) =
-                                                resolve_gpu_va(&st.resources, t.index_va)
-                                            {
-                                                referenced_ids.push(ir);
-                                                (Some(ir), io)
-                                            } else {
-                                                (None, 0)
+                                RecordedRtAsInputs::BottomLevel(geoms) => {
+                                    let mut specs = Vec::with_capacity(geoms.len());
+                                    for g in geoms {
+                                        match g {
+                                            RecordedRtGeom::Triangles(t) => {
+                                                let Some((v_rid, v_off)) =
+                                                    resolve_gpu_va(&st.resources, t.vertex_va)
+                                                else {
+                                                    continue;
+                                                };
+                                                referenced_ids.push(v_rid);
+                                                let (i_rid, i_off) = if t.index_va != 0
+                                                    && t.index_count > 0
+                                                {
+                                                    if let Some((ir, io)) =
+                                                        resolve_gpu_va(&st.resources, t.index_va)
+                                                    {
+                                                        referenced_ids.push(ir);
+                                                        (Some(ir), io)
+                                                    } else {
+                                                        (None, 0)
+                                                    }
+                                                } else {
+                                                    (None, 0)
+                                                };
+                                                specs.push(D3d12ExecRtGeomSpec::Triangles(
+                                                    D3d12ExecRtTriangleGeomSpec {
+                                                        vertex_res_id: v_rid,
+                                                        vertex_offset: v_off,
+                                                        vertex_count: t.vertex_count,
+                                                        vertex_stride: t.vertex_stride,
+                                                        vertex_format: t.vertex_format,
+                                                        index_res_id: i_rid,
+                                                        index_offset: i_off,
+                                                        index_count: t.index_count,
+                                                        index_format: t.index_format,
+                                                        opaque: t.opaque,
+                                                    },
+                                                ));
                                             }
-                                        } else {
-                                            (None, 0)
-                                        };
-                                        specs.push(D3d12ExecRtTriangleGeomSpec {
-                                            vertex_res_id: v_rid,
-                                            vertex_offset: v_off,
-                                            vertex_count: t.vertex_count,
-                                            vertex_stride: t.vertex_stride,
-                                            vertex_format: t.vertex_format,
-                                            index_res_id: i_rid,
-                                            index_offset: i_off,
-                                            index_count: t.index_count,
-                                            index_format: t.index_format,
-                                            opaque: t.opaque,
-                                        });
+                                            RecordedRtGeom::Aabbs(a) => {
+                                                let Some((a_rid, a_off)) =
+                                                    resolve_gpu_va(&st.resources, a.aabb_va)
+                                                else {
+                                                    continue;
+                                                };
+                                                referenced_ids.push(a_rid);
+                                                specs.push(D3d12ExecRtGeomSpec::Aabbs(
+                                                    D3d12ExecRtAabbGeomSpec {
+                                                        aabb_res_id: a_rid,
+                                                        aabb_offset: a_off,
+                                                        aabb_count: a.aabb_count,
+                                                        aabb_stride: a.aabb_stride,
+                                                        opaque: a.opaque,
+                                                    },
+                                                ));
+                                            }
+                                        }
                                     }
                                     st.built_blas_vas.insert(*dst_va, (dst_res_id, dst_offset));
                                     exec_commands.push(D3d12ExecCommand::BuildRaytracingAs {
@@ -4378,7 +4637,7 @@ impl D3D12ComBridge {
                                         dst_offset,
                                         scratch_res_id,
                                         scratch_offset,
-                                        inputs: D3d12ExecRtAsInputs::BottomLevelTriangles(specs),
+                                        inputs: D3d12ExecRtAsInputs::BottomLevelGeometries(specs),
                                     });
                                 }
                                 RecordedRtAsInputs::TopLevel {
@@ -4499,6 +4758,133 @@ impl D3D12ComBridge {
                                 buffer_res_id: *buffer_res_id,
                                 offset: *offset,
                                 op: *op,
+                            });
+                        }
+                        RecordedD3d12Op::FillBuffer {
+                            dst_id,
+                            dst_offset,
+                            num_bytes,
+                            pattern,
+                        } => {
+                            referenced_ids.push(*dst_id);
+                            maybe_queue_readback(
+                                &st.resources,
+                                *dst_id,
+                                &mut seen_readback_ids,
+                                &mut readback_targets,
+                            );
+                            exec_commands.push(D3d12ExecCommand::FillBuffer {
+                                dst_id: *dst_id,
+                                dst_offset: *dst_offset,
+                                num_bytes: *num_bytes,
+                                pattern: pattern.clone(),
+                            });
+                        }
+                        RecordedD3d12Op::ClearTextureRegion {
+                            dst_id,
+                            subresource,
+                            color_bits,
+                            dst_box,
+                        } => {
+                            referenced_ids.push(*dst_id);
+                            let dst_mips = st
+                                .resources
+                                .get(dst_id)
+                                .map_or(1, |r| u32::from(r.desc.mip_levels.max(1)));
+                            let mip = *subresource % dst_mips;
+                            exec_commands.push(D3d12ExecCommand::ClearTextureRegion {
+                                dst_id: *dst_id,
+                                mip_slice: mip,
+                                color_bits: *color_bits,
+                                dst_box: *dst_box,
+                            });
+                        }
+                        RecordedD3d12Op::ClearBoundRenderTargetViews { mask, payload } => {
+                            for slot in 0..8usize {
+                                if (*mask & (1u32 << slot)) == 0 {
+                                    continue;
+                                }
+                                let Some(&rtv_ptr) = active_rtv_ptrs.get(slot) else {
+                                    continue;
+                                };
+                                let Some(&rid) = st.rtv_bindings.get(&rtv_ptr) else {
+                                    continue;
+                                };
+                                let mip = st.rtv_mips.get(&rtv_ptr).copied().unwrap_or(0);
+                                referenced_ids.push(rid);
+                                if let Some(b) = payload.regions[slot] {
+                                    exec_commands.push(D3d12ExecCommand::ClearTextureRegion {
+                                        dst_id: rid,
+                                        mip_slice: mip,
+                                        color_bits: payload.clear_values[slot],
+                                        dst_box: Some(b),
+                                    });
+                                } else {
+                                    let floats = [
+                                        f32::from_bits(payload.clear_values[slot][0]),
+                                        f32::from_bits(payload.clear_values[slot][1]),
+                                        f32::from_bits(payload.clear_values[slot][2]),
+                                        f32::from_bits(payload.clear_values[slot][3]),
+                                    ];
+                                    last_clear_color = floats;
+                                    exec_commands.push(D3d12ExecCommand::ClearRtv {
+                                        resource_id: rid,
+                                        mip_slice: mip,
+                                        color: floats,
+                                        rects: Vec::new(),
+                                    });
+                                }
+                            }
+                        }
+                        RecordedD3d12Op::ClearBoundDepthStencilView { depth, stencil } => {
+                            if let Some(dptr) = active_dsv_ptr {
+                                if let Some(&(rid, mip)) = st.dsv_bindings.get(&dptr) {
+                                    referenced_ids.push(rid);
+                                    exec_commands.push(D3d12ExecCommand::ClearDsv {
+                                        resource_id: rid,
+                                        mip_slice: mip,
+                                        depth: *depth,
+                                        stencil: *stencil,
+                                    });
+                                }
+                            }
+                        }
+                        RecordedD3d12Op::ResolveSubresource {
+                            dst_id,
+                            dst_subresource,
+                            dst_x,
+                            dst_y,
+                            src_id,
+                            src_subresource,
+                            src_rect,
+                        } => {
+                            referenced_ids.push(*dst_id);
+                            referenced_ids.push(*src_id);
+                            let dm = *dst_subresource
+                                % st.resources
+                                    .get(dst_id)
+                                    .map_or(1, |r| u32::from(r.desc.mip_levels.max(1)));
+                            let sm = *src_subresource
+                                % st.resources
+                                    .get(src_id)
+                                    .map_or(1, |r| u32::from(r.desc.mip_levels.max(1)));
+                            let (src_off, ext) = if let Some([l, t, r, b]) = *src_rect {
+                                let sx = l.max(0) as u32;
+                                let sy = t.max(0) as u32;
+                                let w = (r - l).max(0) as u32;
+                                let h = (b - t).max(0) as u32;
+                                ([sx, sy], [w, h])
+                            } else {
+                                ([0, 0], [0, 0])
+                            };
+                            exec_commands.push(D3d12ExecCommand::ResolveSubresource {
+                                dst_id: *dst_id,
+                                dst_mip: dm,
+                                dst_offset: [*dst_x, *dst_y],
+                                src_id: *src_id,
+                                src_mip: sm,
+                                src_offset: src_off,
+                                extent: ext,
                             });
                         }
                         _ => {}
@@ -5588,8 +5974,6 @@ fn decode_dxbc_rts0(container: &[u8]) -> Option<ParsedRootSignature> {
         let chunk: [u8; 4] = buf.get(off..end)?.try_into().ok()?;
         Some(u32::from_le_bytes(chunk))
     };
-    let read_f32_at =
-        |buf: &[u8], off: usize| -> Option<f32> { Some(f32::from_bits(read_u32_at(buf, off)?)) };
     let num_chunks = read_u32_at(container, 28)? as usize;
     let mut rts_payload: Option<&[u8]> = None;
     for i in 0..num_chunks.min(64) {
@@ -5606,6 +5990,18 @@ fn decode_dxbc_rts0(container: &[u8]) -> Option<ParsedRootSignature> {
         }
     }
     let r = rts_payload?;
+    decode_rts0_payload(r)
+}
+
+/// Decodes a raw `RTS0` root-signature byte payload (v1.0 or v1.1).
+fn decode_rts0_payload(r: &[u8]) -> Option<ParsedRootSignature> {
+    let read_u32_at = |buf: &[u8], off: usize| -> Option<u32> {
+        let end = off.checked_add(4)?;
+        let chunk: [u8; 4] = buf.get(off..end)?.try_into().ok()?;
+        Some(u32::from_le_bytes(chunk))
+    };
+    let read_f32_at =
+        |buf: &[u8], off: usize| -> Option<f32> { Some(f32::from_bits(read_u32_at(buf, off)?)) };
     if r.len() < 24 {
         return None;
     }
@@ -5630,13 +6026,20 @@ fn decode_dxbc_rts0(container: &[u8]) -> Option<ParsedRootSignature> {
                 let ro = read_u32_at(r, payload_off + 4)? as usize;
                 let stride = if version >= 2 { 24usize } else { 20usize };
                 let mut ranges = Vec::with_capacity(nr);
+                let mut running_offset = 0u32;
                 for j in 0..nr {
                     let item_off = ro.checked_add(j * stride)?;
                     let rt = read_u32_at(r, item_off)?;
                     let nd = read_u32_at(r, item_off + 4)?;
                     let br = read_u32_at(r, item_off + 8)?;
                     let rs = read_u32_at(r, item_off + 12)?;
-                    let ot = read_u32_at(r, item_off + if version >= 2 { 20 } else { 16 })?;
+                    let raw_ot = read_u32_at(r, item_off + if version >= 2 { 20 } else { 16 })?;
+                    let ot = if raw_ot == u32::MAX {
+                        running_offset
+                    } else {
+                        raw_ot
+                    };
+                    running_offset = ot.saturating_add(nd);
                     ranges.push(ParsedDescriptorRange {
                         range_type: rt,
                         num_descriptors: nd,
@@ -5706,6 +6109,27 @@ fn decode_alrs_blob(bytes: &[u8]) -> ParsedRootSignature {
         if let Some(parsed) = decode_dxbc_rts0(bytes) {
             return parsed;
         }
+        if let Ok(rdat_subobjs) = parse_dxil_rdat_subobjects(bytes) {
+            let mut local_fallback: Option<ParsedRootSignature> = None;
+            for sub in rdat_subobjs {
+                match sub.kind {
+                    DxilRdatSubobjectKind::GlobalRootSignature { serialized_rts0 } => {
+                        if let Some(parsed) = decode_rts0_payload(&serialized_rts0) {
+                            return parsed;
+                        }
+                    }
+                    DxilRdatSubobjectKind::LocalRootSignature { serialized_rts0 }
+                        if local_fallback.is_none() =>
+                    {
+                        local_fallback = decode_rts0_payload(&serialized_rts0);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(parsed) = local_fallback {
+                return parsed;
+            }
+        }
     }
     if bytes.len() < 24 || &bytes[0..4] != b"ALRS" {
         return ParsedRootSignature::default();
@@ -5747,8 +6171,9 @@ fn decode_alrs_blob(bytes: &[u8]) -> ParsedRootSignature {
                     return ParsedRootSignature::default();
                 };
                 let mut ranges = Vec::new();
+                let mut running_offset = 0u32;
                 for _ in 0..nr.min(128) {
-                    let (Some(rt), Some(nd), Some(br), Some(rs), Some(ot)) = (
+                    let (Some(rt), Some(nd), Some(br), Some(rs), Some(raw_ot)) = (
                         read_u32(&mut pos),
                         read_u32(&mut pos),
                         read_u32(&mut pos),
@@ -5757,6 +6182,12 @@ fn decode_alrs_blob(bytes: &[u8]) -> ParsedRootSignature {
                     ) else {
                         return ParsedRootSignature::default();
                     };
+                    let ot = if raw_ot == u32::MAX {
+                        running_offset
+                    } else {
+                        raw_ot
+                    };
+                    running_offset = ot.saturating_add(nd);
                     ranges.push(ParsedDescriptorRange {
                         range_type: rt,
                         num_descriptors: nd,
@@ -6290,36 +6721,61 @@ fn collect_exec_resource_specs_for_batch(
         {
             continue;
         }
-        if res.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-            specs.push(D3d12ExecResourceSpec {
-                id: rid,
-                kind: D3d12ExecResourceKind::Buffer {
-                    size_bytes: res.desc.width.max(256),
-                    is_upload: res.heap_kind == 2
-                        || res.heap_kind == 4
-                        || (res.heap_kind != 3 && res.dirty_from_cpu),
-                    is_readback: res.heap_kind == 3 || res.heap_kind == 4,
-                },
-                placed_heap: res.placed_heap.map(|(hid, off)| (hid, off as u64)),
-            });
-        } else {
-            let is_depth = (res.desc.flags & 0x2) != 0 || matches!(res.desc.format, 40 | 45 | 55);
-            let is_rtv = (res.desc.flags & 0x1) != 0 || res.is_swapchain_backbuffer;
-            specs.push(D3d12ExecResourceSpec {
-                id: rid,
-                kind: D3d12ExecResourceKind::Texture2D {
-                    width: (res.desc.width as u32).max(1),
-                    height: res.desc.height.max(1),
-                    mip_levels: u32::from(res.desc.mip_levels.max(1)),
-                    dxgi_format: res.desc.format,
-                    is_depth,
-                    is_rtv,
-                },
-                placed_heap: res.placed_heap.map(|(hid, off)| (hid, off as u64)),
-            });
-        }
+        specs.push(make_exec_resource_spec(rid, res, true));
     }
     specs
+}
+
+fn make_exec_resource_spec(
+    rid: u64,
+    res: &ResourceEntry,
+    allow_cpu_upload_promotion: bool,
+) -> D3d12ExecResourceSpec {
+    if res.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        let is_upload = if allow_cpu_upload_promotion {
+            res.heap_kind == 2 || res.heap_kind == 4 || (res.heap_kind != 3 && res.dirty_from_cpu)
+        } else {
+            res.heap_kind == 2
+        };
+        D3d12ExecResourceSpec {
+            id: rid,
+            kind: D3d12ExecResourceKind::Buffer {
+                size_bytes: res.desc.width.max(256),
+                is_upload,
+                is_readback: res.heap_kind == 3 || res.heap_kind == 4,
+            },
+            placed_heap: res.placed_heap.map(|(hid, off)| (hid, off as u64)),
+        }
+    } else {
+        let is_depth = (res.desc.flags & 0x2) != 0 || matches!(res.desc.format, 40 | 45 | 55);
+        let is_rtv = (res.desc.flags & 0x1) != 0 || res.is_swapchain_backbuffer;
+        let sample_count = res.desc.sample_desc.count.max(1);
+        let kind = if sample_count > 1 {
+            D3d12ExecResourceKind::Texture2DMsaa {
+                width: (res.desc.width as u32).max(1),
+                height: res.desc.height.max(1),
+                mip_levels: u32::from(res.desc.mip_levels.max(1)),
+                sample_count,
+                dxgi_format: res.desc.format,
+                is_depth,
+                is_rtv,
+            }
+        } else {
+            D3d12ExecResourceKind::Texture2D {
+                width: (res.desc.width as u32).max(1),
+                height: res.desc.height.max(1),
+                mip_levels: u32::from(res.desc.mip_levels.max(1)),
+                dxgi_format: res.desc.format,
+                is_depth,
+                is_rtv,
+            }
+        };
+        D3d12ExecResourceSpec {
+            id: rid,
+            kind,
+            placed_heap: res.placed_heap.map(|(hid, off)| (hid, off as u64)),
+        }
+    }
 }
 
 fn bytes_per_pixel_for_format(format: u32) -> u32 {
@@ -7078,6 +7534,8 @@ fn supports_iid(kind: ComObjectKind, iid: &Guid) -> bool {
                 || *iid == IID_ID3D12_GRAPHICS_COMMAND_LIST8
                 || *iid == IID_ID3D12_GRAPHICS_COMMAND_LIST9
                 || *iid == IID_ID3D12_GRAPHICS_COMMAND_LIST10
+                || *iid == IID_ID3D12_GRAPHICS_COMMAND_LIST11
+                || *iid == IID_ID3D12_GRAPHICS_COMMAND_LIST12
         }
         ComObjectKind::D3d12DescriptorHeap => {
             *iid == IID_ID3D12_OBJECT
@@ -7492,19 +7950,34 @@ unsafe fn dxgi_factory_enum_adapter_by_luid_impl(
     S_OK
 }
 
-unsafe fn create_swapchain_common(
-    factory: &GuestComObject,
+struct DxgiSwapChainCreateSpec {
     hwnd: u64,
     width: u32,
     height: u32,
     format: u32,
     buffer_count: u32,
+    fullscreen: bool,
+    flags: u32,
+}
+
+unsafe fn create_swapchain_common(
+    factory: &GuestComObject,
+    spec: DxgiSwapChainCreateSpec,
     pp_swapchain: *mut *mut GuestComObject,
 ) -> i32 {
     if pp_swapchain.is_null() {
         return E_POINTER;
     }
     *pp_swapchain = ptr::null_mut();
+    let DxgiSwapChainCreateSpec {
+        hwnd,
+        width,
+        height,
+        format,
+        buffer_count,
+        fullscreen,
+        flags,
+    } = spec;
     let w = width.max(64);
     let h = height.max(64);
     let fmt = if format == 0 {
@@ -7596,6 +8069,8 @@ unsafe fn create_swapchain_common(
             hwnd,
             is_managed_os_window,
             minimized: false,
+            fullscreen,
+            flags,
             present_count: 0,
             waitable_event: None,
             color_space: 0,
@@ -7691,11 +8166,15 @@ unsafe fn dxgi_factory_create_swapchain_impl(
     let desc = ptr::read_unaligned(p_desc);
     create_swapchain_common(
         obj,
-        desc.output_window,
-        desc.buffer_desc.width,
-        desc.buffer_desc.height,
-        desc.buffer_desc.format,
-        desc.buffer_count,
+        DxgiSwapChainCreateSpec {
+            hwnd: desc.output_window,
+            width: desc.buffer_desc.width,
+            height: desc.buffer_desc.height,
+            format: desc.buffer_desc.format,
+            buffer_count: desc.buffer_count,
+            fullscreen: desc.windowed == 0,
+            flags: desc.flags,
+        },
         pp_swapchain,
     )
 }
@@ -7705,7 +8184,7 @@ unsafe fn dxgi_factory_create_swapchain_for_hwnd_impl(
     _p_device: *mut GuestComObject,
     hwnd: u64,
     p_desc: *const DxgiSwapChainDesc1,
-    _p_fs_desc: *const c_void,
+    p_fs_desc: *const c_void,
     _p_output: *mut c_void,
     pp_swapchain: *mut *mut GuestComObject,
 ) -> i32 {
@@ -7716,13 +8195,22 @@ unsafe fn dxgi_factory_create_swapchain_for_hwnd_impl(
         return E_INVALIDARG;
     }
     let desc = ptr::read_unaligned(p_desc);
+    let fullscreen = if !p_fs_desc.is_null() {
+        ptr::read_unaligned(p_fs_desc.cast::<DxgiSwapChainFullscreenDesc>()).windowed == 0
+    } else {
+        false
+    };
     create_swapchain_common(
         obj,
-        hwnd,
-        desc.width,
-        desc.height,
-        desc.format,
-        desc.buffer_count,
+        DxgiSwapChainCreateSpec {
+            hwnd,
+            width: desc.width,
+            height: desc.height,
+            format: desc.format,
+            buffer_count: desc.buffer_count,
+            fullscreen,
+            flags: desc.flags,
+        },
         pp_swapchain,
     )
 }
@@ -7744,13 +8232,61 @@ unsafe fn dxgi_factory_create_swapchain_for_core_window_impl(
     let desc = ptr::read_unaligned(p_desc);
     create_swapchain_common(
         obj,
-        p_window as usize as u64,
-        desc.width,
-        desc.height,
-        desc.format,
-        desc.buffer_count,
+        DxgiSwapChainCreateSpec {
+            hwnd: p_window as usize as u64,
+            width: desc.width,
+            height: desc.height,
+            format: desc.format,
+            buffer_count: desc.buffer_count,
+            fullscreen: false,
+            flags: desc.flags,
+        },
         pp_swapchain,
     )
+}
+
+unsafe fn dxgi_factory_make_window_association_impl(
+    this: *mut GuestComObject,
+    hwnd: u64,
+    flags: u32,
+) -> i32 {
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    let mut st = obj
+        .bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    st.window_associations.insert(hwnd, flags);
+    st.last_window_association = Some((hwnd, flags));
+    drop(st);
+    obj.bridge.recorder.record_hle_call(
+        "dxgi.dll",
+        "IDXGIFactory::MakeWindowAssociation",
+        HleCallDisposition::Handled,
+    );
+    S_OK
+}
+
+unsafe fn dxgi_factory_get_window_association_impl(
+    this: *mut GuestComObject,
+    p_hwnd: *mut u64,
+) -> i32 {
+    if p_hwnd.is_null() {
+        return E_POINTER;
+    }
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    let st = obj
+        .bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let hwnd = st.last_window_association.map_or(0, |(h, _)| h);
+    ptr::write_unaligned(p_hwnd, hwnd);
+    S_OK
 }
 
 unsafe fn dxgi_factory5_check_feature_support_impl(
@@ -7794,6 +8330,8 @@ unsafe fn dxgi_factory6_enum_adapter_by_gpu_preference_impl(
 }
 
 com_fn!(dxgi_factory_enum_adapters1(this: *mut GuestComObject, idx: u32, pp: *mut *mut GuestComObject) -> i32 => dxgi_factory_enum_adapters1_impl);
+com_fn!(dxgi_factory_make_window_association(this: *mut GuestComObject, hwnd: u64, flags: u32) -> i32 => dxgi_factory_make_window_association_impl);
+com_fn!(dxgi_factory_get_window_association(this: *mut GuestComObject, p_hwnd: *mut u64) -> i32 => dxgi_factory_get_window_association_impl);
 com_fn!(dxgi_factory_enum_adapter_by_luid(this: *mut GuestComObject, luid: DxgiLuid, riid: *const Guid, pp: *mut *mut GuestComObject) -> i32 => dxgi_factory_enum_adapter_by_luid_impl);
 com_fn!(dxgi_factory_create_swapchain(this: *mut GuestComObject, dev: *mut GuestComObject, desc: *const DxgiSwapChainDesc, pp: *mut *mut GuestComObject) -> i32 => dxgi_factory_create_swapchain_impl);
 com_fn!(dxgi_factory_create_swapchain_for_hwnd(this: *mut GuestComObject, dev: *mut GuestComObject, hwnd: u64, desc: *const DxgiSwapChainDesc1, fs: *const c_void, out: *mut c_void, pp: *mut *mut GuestComObject) -> i32 => dxgi_factory_create_swapchain_for_hwnd_impl);
@@ -8369,9 +8907,9 @@ unsafe fn dxgi_swapchain_get_desc_impl(
         buffer_usage: 0x20,
         buffer_count: sc.buffer_count,
         output_window: sc.hwnd,
-        windowed: 1,
+        windowed: i32::from(!sc.fullscreen),
         swap_effect: 4,
-        flags: 0,
+        flags: sc.flags,
     };
     ptr::write_unaligned(p_desc, desc);
     S_OK
@@ -8409,9 +8947,100 @@ unsafe fn dxgi_swapchain_get_desc1_impl(
         scaling: 0,
         swap_effect: 4,
         alpha_mode: 0,
-        flags: 0,
+        flags: sc.flags,
     };
     ptr::write_unaligned(p_desc, desc);
+    S_OK
+}
+
+unsafe fn dxgi_swapchain_set_fullscreen_state_impl(
+    this: *mut GuestComObject,
+    fullscreen: i32,
+    _p_target: *mut GuestComObject,
+) -> i32 {
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    let mut st = obj
+        .bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(sc) = st.swapchains.get_mut(&obj.id) else {
+        return E_INVALIDARG;
+    };
+    sc.fullscreen = fullscreen != 0;
+    drop(st);
+    obj.bridge.recorder.record_hle_call(
+        "dxgi.dll",
+        "IDXGISwapChain::SetFullscreenState",
+        HleCallDisposition::Handled,
+    );
+    S_OK
+}
+
+unsafe fn dxgi_swapchain_get_fullscreen_state_impl(
+    this: *mut GuestComObject,
+    p_fullscreen: *mut i32,
+    pp_target: *mut *mut GuestComObject,
+) -> i32 {
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    let fullscreen = obj
+        .bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .swapchains
+        .get(&obj.id)
+        .is_some_and(|sc| sc.fullscreen);
+    if !p_fullscreen.is_null() {
+        ptr::write_unaligned(p_fullscreen, i32::from(fullscreen));
+    }
+    if !pp_target.is_null() {
+        *pp_target = if fullscreen {
+            obj.bridge.alloc_com(ComObjectKind::DxgiOutput6, 1)
+        } else {
+            ptr::null_mut()
+        };
+    }
+    obj.bridge.recorder.record_hle_call(
+        "dxgi.dll",
+        "IDXGISwapChain::GetFullscreenState",
+        HleCallDisposition::Handled,
+    );
+    S_OK
+}
+
+unsafe fn dxgi_swapchain_get_fullscreen_desc_impl(
+    this: *mut GuestComObject,
+    p_desc: *mut DxgiSwapChainFullscreenDesc,
+) -> i32 {
+    if p_desc.is_null() {
+        return E_POINTER;
+    }
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    let fullscreen = obj
+        .bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .swapchains
+        .get(&obj.id)
+        .is_some_and(|sc| sc.fullscreen);
+    ptr::write_unaligned(
+        p_desc,
+        DxgiSwapChainFullscreenDesc {
+            refresh_rate_num: 60,
+            refresh_rate_den: 1,
+            scanline_ordering: 0,
+            scaling: 0,
+            windowed: i32::from(!fullscreen),
+        },
+    );
     S_OK
 }
 
@@ -8421,7 +9050,7 @@ unsafe fn dxgi_swapchain_resize_buffers_impl(
     width: u32,
     height: u32,
     new_format: u32,
-    _flags: u32,
+    flags: u32,
 ) -> i32 {
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
@@ -8473,6 +9102,7 @@ unsafe fn dxgi_swapchain_resize_buffers_impl(
         if new_format != 0 {
             sc.format = new_format;
         }
+        sc.flags = flags;
         sc.current_backbuffer = 0;
 
         let target_len = sc.buffer_count as usize;
@@ -8870,6 +9500,9 @@ com_fn!(dxgi_sc_present1(this: *mut GuestComObject, sync: u32, flags: u32, p: *c
 com_fn!(dxgi_sc_get_buffer(this: *mut GuestComObject, buf: u32, riid: *const Guid, pp: *mut *mut GuestComObject) -> i32 => dxgi_swapchain_get_buffer_impl);
 com_fn!(dxgi_sc_get_desc(this: *mut GuestComObject, p: *mut DxgiSwapChainDesc) -> i32 => dxgi_swapchain_get_desc_impl);
 com_fn!(dxgi_sc_get_desc1(this: *mut GuestComObject, p: *mut DxgiSwapChainDesc1) -> i32 => dxgi_swapchain_get_desc1_impl);
+com_fn!(dxgi_sc_set_fullscreen_state(this: *mut GuestComObject, fs: i32, tgt: *mut GuestComObject) -> i32 => dxgi_swapchain_set_fullscreen_state_impl);
+com_fn!(dxgi_sc_get_fullscreen_state(this: *mut GuestComObject, p_fs: *mut i32, pp_tgt: *mut *mut GuestComObject) -> i32 => dxgi_swapchain_get_fullscreen_state_impl);
+com_fn!(dxgi_sc_get_fullscreen_desc(this: *mut GuestComObject, p: *mut DxgiSwapChainFullscreenDesc) -> i32 => dxgi_swapchain_get_fullscreen_desc_impl);
 com_fn!(dxgi_sc_get_hwnd(this: *mut GuestComObject, p: *mut u64) -> i32 => dxgi_swapchain_get_hwnd_impl);
 com_fn!(dxgi_sc_resize_buffers(this: *mut GuestComObject, cnt: u32, w: u32, h: u32, fmt: u32, fl: u32) -> i32 => dxgi_swapchain_resize_buffers_impl);
 com_fn!(dxgi_sc_get_bb_index(this: *mut GuestComObject) -> u32 => dxgi_swapchain_get_current_backbuffer_index_impl);
@@ -11320,12 +11953,20 @@ unsafe fn d3d12_dev8_create_committed_resource2_impl(
 
 fn barrier_layout_to_state(layout: u32) -> u32 {
     match layout {
-        3 => D3D12_RESOURCE_STATE_RENDER_TARGET,
-        4 => D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        5 => D3D12_RESOURCE_STATE_DEPTH_WRITE,
-        7 => D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-        8 => D3D12_RESOURCE_STATE_COPY_SOURCE,
-        9 => D3D12_RESOURCE_STATE_COPY_DEST,
+        1 | 19 | 25 => D3D12_RESOURCE_STATE_GENERIC_READ,
+        2 => D3D12_RESOURCE_STATE_RENDER_TARGET,
+        3 | 20 | 26 => D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        4 => D3D12_RESOURCE_STATE_DEPTH_WRITE,
+        5 => D3D12_RESOURCE_STATE_DEPTH_READ,
+        6 | 21 | 27 => {
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        }
+        7 | 22 | 28 => D3D12_RESOURCE_STATE_COPY_SOURCE,
+        8 | 23 | 29 => D3D12_RESOURCE_STATE_COPY_DEST,
+        9 => 0x2000,       // D3D12_RESOURCE_STATE_RESOLVE_SOURCE
+        10 => 0x1000,      // D3D12_RESOURCE_STATE_RESOLVE_DEST
+        11 => 0x0100_0000, // D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE
         _ => D3D12_RESOURCE_STATE_COMMON,
     }
 }
@@ -11731,13 +12372,21 @@ unsafe fn d3d12_dev_check_feature_support_impl(
             ptr::write_unaligned(p_feature_support_data.cast(), opts7);
             S_OK
         }
-        // D3D12_FEATURE_D3D12_OPTIONS12 (41): EnhancedBarriersSupported = FALSE (zero-init)
+        // D3D12_FEATURE_D3D12_OPTIONS12 (41): EnhancedBarriersSupported (+4 BOOL = 1)
         41 if feature_support_data_size > 0 => {
             ptr::write_bytes(
                 p_feature_support_data.cast::<u8>(),
                 0,
                 (feature_support_data_size as usize).min(64),
             );
+            if (feature_support_data_size as usize) >= 8 {
+                ptr::write_unaligned(p_feature_support_data.cast::<u32>().add(1), 1);
+            }
+            S_OK
+        }
+        // D3D12_FEATURE_ASYNC_COMMANDS (63): D3D12_ASYNC_COMMANDS_IMPL_NATIVE = 2
+        63 if (feature_support_data_size as usize) >= size_of::<u32>() => {
+            ptr::write_unaligned(p_feature_support_data.cast::<u32>(), 2);
             S_OK
         }
         _ => S_OK,
@@ -11771,13 +12420,27 @@ unsafe fn d3d12_dev_get_resource_allocation_info_impl(
                         is_readback: false,
                     }
                 } else {
-                    D3d12ExecResourceKind::Texture2D {
-                        width: (desc.width as u32).max(1),
-                        height: desc.height.max(1),
-                        mip_levels: u32::from(desc.mip_levels.max(1)),
-                        dxgi_format: desc.format,
-                        is_depth: (desc.flags & 0x2) != 0 || matches!(desc.format, 40 | 45 | 55),
-                        is_rtv: (desc.flags & 0x1) != 0,
+                    let is_depth = (desc.flags & 0x2) != 0 || matches!(desc.format, 40 | 45 | 55);
+                    let is_rtv = (desc.flags & 0x1) != 0;
+                    if desc.sample_desc.count > 1 {
+                        D3d12ExecResourceKind::Texture2DMsaa {
+                            width: (desc.width as u32).max(1),
+                            height: desc.height.max(1),
+                            mip_levels: u32::from(desc.mip_levels.max(1)),
+                            sample_count: desc.sample_desc.count,
+                            dxgi_format: desc.format,
+                            is_depth,
+                            is_rtv,
+                        }
+                    } else {
+                        D3d12ExecResourceKind::Texture2D {
+                            width: (desc.width as u32).max(1),
+                            height: desc.height.max(1),
+                            mip_levels: u32::from(desc.mip_levels.max(1)),
+                            dxgi_format: desc.format,
+                            is_depth,
+                            is_rtv,
+                        }
                     }
                 };
                 exec.0.query_resource_allocation_info(&kind).ok()
@@ -12996,9 +13659,7 @@ unsafe fn read_widestring_guest(p_str: *const u16) -> Option<String> {
     Some(String::from_utf16_lossy(&units))
 }
 
-unsafe fn parse_rt_triangle_geoms(
-    inputs: &D3d12BuildRaytracingAsInputs,
-) -> Vec<RecordedRtTriangleGeom> {
+unsafe fn parse_rt_geoms(inputs: &D3d12BuildRaytracingAsInputs) -> Vec<RecordedRtGeom> {
     let mut out = Vec::new();
     if inputs.kind != 1 || inputs.num_descs == 0 || inputs.instance_descs_or_ptr < 0x10000 {
         return out;
@@ -13017,8 +13678,9 @@ unsafe fn parse_rt_triangle_geoms(
             let p = inputs.instance_descs_or_ptr as usize as *const D3d12RaytracingGeometryDesc;
             ptr::read_unaligned(p.add(i))
         };
+        let opaque = (g.flags & 0x1) != 0;
         if g.kind == 0 {
-            out.push(RecordedRtTriangleGeom {
+            out.push(RecordedRtGeom::Triangles(RecordedRtTriangleGeom {
                 vertex_va: g.triangles.vertex_buffer_start,
                 vertex_count: g.triangles.vertex_count,
                 vertex_stride: (g.triangles.vertex_buffer_stride as u32).max(12),
@@ -13026,8 +13688,16 @@ unsafe fn parse_rt_triangle_geoms(
                 index_va: g.triangles.index_buffer,
                 index_count: g.triangles.index_count,
                 index_format: g.triangles.index_format,
-                opaque: (g.flags & 0x1) != 0,
-            });
+                opaque,
+            }));
+        } else if g.kind == 1 {
+            let (aabb_count, aabb_va, aabb_stride) = g.aabbs_desc();
+            out.push(RecordedRtGeom::Aabbs(RecordedRtAabbGeom {
+                aabb_va,
+                aabb_count: (aabb_count as u32).max(1),
+                aabb_stride: (aabb_stride as u32).max(24),
+                opaque,
+            }));
         }
     }
     out
@@ -13053,28 +13723,39 @@ unsafe fn d3d12_dev5_get_rt_prebuild_info_impl(
     let raw_geoms = if is_tlas {
         Vec::new()
     } else {
-        parse_rt_triangle_geoms(&inputs)
+        parse_rt_geoms(&inputs)
     };
-    let tri_specs: Vec<D3d12ExecRtTriangleGeomSpec> = raw_geoms
+    let geom_specs: Vec<D3d12ExecRtGeomSpec> = raw_geoms
         .iter()
-        .map(|g| D3d12ExecRtTriangleGeomSpec {
-            vertex_res_id: 0,
-            vertex_offset: 0,
-            vertex_count: g.vertex_count.max(3),
-            vertex_stride: g.vertex_stride,
-            vertex_format: g.vertex_format,
-            index_res_id: if g.index_count > 0 { Some(0) } else { None },
-            index_offset: 0,
-            index_count: g.index_count,
-            index_format: g.index_format,
-            opaque: g.opaque,
+        .map(|g| match g {
+            RecordedRtGeom::Triangles(t) => {
+                D3d12ExecRtGeomSpec::Triangles(D3d12ExecRtTriangleGeomSpec {
+                    vertex_res_id: 0,
+                    vertex_offset: 0,
+                    vertex_count: t.vertex_count.max(3),
+                    vertex_stride: t.vertex_stride,
+                    vertex_format: t.vertex_format,
+                    index_res_id: if t.index_count > 0 { Some(0) } else { None },
+                    index_offset: 0,
+                    index_count: t.index_count,
+                    index_format: t.index_format,
+                    opaque: t.opaque,
+                })
+            }
+            RecordedRtGeom::Aabbs(a) => D3d12ExecRtGeomSpec::Aabbs(D3d12ExecRtAabbGeomSpec {
+                aabb_res_id: 0,
+                aabb_offset: 0,
+                aabb_count: a.aabb_count,
+                aabb_stride: a.aabb_stride,
+                opaque: a.opaque,
+            }),
         })
         .collect();
 
     let hw_info = obj.bridge.vk_exec.lock().ok().and_then(|g| {
         g.as_ref().and_then(|exec| {
             exec.0
-                .query_rt_as_prebuild_info(is_tlas, &tri_specs, inputs.num_descs)
+                .query_rt_as_prebuild_info_geoms(is_tlas, &geom_specs, inputs.num_descs)
                 .ok()
         })
     });
@@ -13188,11 +13869,21 @@ unsafe fn d3d12_dev5_create_state_object_impl(
         stage: ShaderStage,
         dxil_bytes: &'a [u8],
     }
+    #[derive(Clone)]
+    enum LocalRsRef {
+        Id(u64),
+        Embedded(String),
+    }
     let mut lib_exports: Vec<RawLibExport<'_>> = Vec::new();
+    let mut precompiled_specs: Vec<D3d12ExecRtShaderSpec> = Vec::new();
     let mut hit_groups: Vec<D3d12ExecRtHitGroupSpec> = Vec::new();
     let mut global_root_sig_id = 0u64;
     let mut local_rs_by_ptr: BTreeMap<usize, u64> = BTreeMap::new();
-    let mut associations: Vec<(usize, Vec<String>)> = Vec::new();
+    let mut local_rs_by_name: BTreeMap<String, LocalRsRef> = BTreeMap::new();
+    let mut parsed_embedded_global_rs: Option<(ParsedRootSignature, Vec<u8>)> = None;
+    let mut parsed_embedded_local_rs: BTreeMap<String, ParsedRootSignature> = BTreeMap::new();
+    let mut ptr_associations: Vec<(usize, Vec<String>)> = Vec::new();
+    let mut name_associations: Vec<(String, Vec<String>)> = Vec::new();
     let mut max_recursion_depth = 1u32;
 
     let sub_count = desc.num_subobjects as usize;
@@ -13203,6 +13894,9 @@ unsafe fn d3d12_dev5_create_state_object_impl(
             continue;
         }
         match sub.kind {
+            0 | 3 | 9 => {
+                // STATE_OBJECT_CONFIG (0), NODE_MASK (3), RAYTRACING_SHADER_CONFIG (9)
+            }
             1 => {
                 // D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE
                 let rs_obj = ptr::read_unaligned(sub.p_desc.cast::<*mut GuestComObject>());
@@ -13230,16 +13924,8 @@ unsafe fn d3d12_dev5_create_state_object_impl(
                 let Ok(entries) = inspect_dxil_library_entries(bytes) else {
                     return E_INVALIDARG;
                 };
-                if lib.num_exports == 0 || lib.p_exports.is_null() {
-                    for e in entries {
-                        lib_exports.push(RawLibExport {
-                            export_name: e.export_name,
-                            raw_name: e.raw_name,
-                            stage: e.stage,
-                            dxil_bytes: bytes,
-                        });
-                    }
-                } else {
+                let mut export_defs: Vec<(String, String)> = Vec::new();
+                if lib.num_exports > 0 && !lib.p_exports.is_null() {
                     for ei in 0..lib.num_exports as usize {
                         let exp = ptr::read_unaligned(lib.p_exports.add(ei));
                         let Some(name) = read_widestring_guest(exp.name) else {
@@ -13247,16 +13933,152 @@ unsafe fn d3d12_dev5_create_state_object_impl(
                         };
                         let source_name = read_widestring_guest(exp.export_to_rename)
                             .unwrap_or_else(|| name.clone());
+                        export_defs.push((name, source_name));
+                    }
+                }
+                if export_defs.is_empty() {
+                    for e in &entries {
+                        lib_exports.push(RawLibExport {
+                            export_name: e.export_name.clone(),
+                            raw_name: e.raw_name.clone(),
+                            stage: e.stage,
+                            dxil_bytes: bytes,
+                        });
+                    }
+                } else {
+                    for (name, source_name) in &export_defs {
                         if let Some(matched) = entries
                             .iter()
-                            .find(|e| e.export_name == source_name || e.raw_name == source_name)
+                            .find(|e| e.export_name == *source_name || e.raw_name == *source_name)
                         {
                             lib_exports.push(RawLibExport {
-                                export_name: name,
+                                export_name: name.clone(),
                                 raw_name: matched.raw_name.clone(),
                                 stage: matched.stage,
                                 dxil_bytes: bytes,
                             });
+                        }
+                    }
+                }
+
+                if let Ok(rdat_subobjs) = parse_dxil_rdat_subobjects(bytes) {
+                    let resolve_export_name = |raw: &str| -> Option<String> {
+                        if export_defs.is_empty() {
+                            Some(raw.to_owned())
+                        } else {
+                            export_defs
+                                .iter()
+                                .find(|(_, src)| src == raw)
+                                .map(|(dst, _)| dst.clone())
+                        }
+                    };
+                    let rename_ref = |raw: &str| -> String {
+                        export_defs
+                            .iter()
+                            .find(|(_, src)| src == raw)
+                            .map_or_else(|| raw.to_owned(), |(dst, _)| dst.clone())
+                    };
+                    for rsub in rdat_subobjs {
+                        let Some(eff_name) = resolve_export_name(&rsub.name) else {
+                            continue;
+                        };
+                        match rsub.kind {
+                            DxilRdatSubobjectKind::GlobalRootSignature { serialized_rts0 } => {
+                                if let Some(parsed) = decode_rts0_payload(&serialized_rts0) {
+                                    parsed_embedded_global_rs = Some((parsed, serialized_rts0));
+                                }
+                            }
+                            DxilRdatSubobjectKind::LocalRootSignature { serialized_rts0 } => {
+                                if let Some(parsed) = decode_rts0_payload(&serialized_rts0) {
+                                    parsed_embedded_local_rs.insert(eff_name.clone(), parsed);
+                                    local_rs_by_name
+                                        .insert(eff_name.clone(), LocalRsRef::Embedded(eff_name));
+                                }
+                            }
+                            DxilRdatSubobjectKind::SubobjectToExportsAssociation {
+                                subobject_to_associate,
+                                exports,
+                            } => {
+                                let assoc_name = rename_ref(&subobject_to_associate);
+                                let renamed_exps = exports.iter().map(|s| rename_ref(s)).collect();
+                                name_associations.push((assoc_name, renamed_exps));
+                            }
+                            DxilRdatSubobjectKind::HitGroup {
+                                hit_group_type,
+                                closest_hit_export,
+                                any_hit_export,
+                                intersection_export,
+                            } => {
+                                hit_groups.push(D3d12ExecRtHitGroupSpec {
+                                    name: eff_name,
+                                    group_type: hit_group_type,
+                                    closest_hit_export: closest_hit_export
+                                        .as_deref()
+                                        .map(&rename_ref),
+                                    any_hit_export: any_hit_export.as_deref().map(&rename_ref),
+                                    intersection_export: intersection_export
+                                        .as_deref()
+                                        .map(&rename_ref),
+                                });
+                            }
+                            DxilRdatSubobjectKind::RaytracingPipelineConfig {
+                                max_trace_recursion_depth,
+                                ..
+                            } => {
+                                max_recursion_depth =
+                                    max_recursion_depth.max(max_trace_recursion_depth.max(1));
+                            }
+                            DxilRdatSubobjectKind::RaytracingShaderConfig { .. }
+                            | DxilRdatSubobjectKind::StateObjectConfig { .. } => {}
+                        }
+                    }
+                }
+            }
+            6 => {
+                // D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION
+                let ec = ptr::read_unaligned(sub.p_desc.cast::<D3d12ExistingCollectionDesc>());
+                if let Some(coll_obj) = valid_obj(ec.p_existing_collection) {
+                    let mut filter: Vec<(String, String)> = Vec::new();
+                    if ec.num_exports > 0 && !ec.p_exports.is_null() {
+                        for ei in 0..ec.num_exports as usize {
+                            let exp = ptr::read_unaligned(ec.p_exports.add(ei));
+                            if let Some(name) = read_widestring_guest(exp.name) {
+                                let src = read_widestring_guest(exp.export_to_rename)
+                                    .unwrap_or_else(|| name.clone());
+                                filter.push((name, src));
+                            }
+                        }
+                    }
+                    let st = obj
+                        .bridge
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(prev) = st.state_objects.get(&coll_obj.id) {
+                        if global_root_sig_id == 0 {
+                            global_root_sig_id = prev.root_signature_id;
+                        }
+                        for spec in &prev.exports {
+                            if filter.is_empty() {
+                                precompiled_specs.push(spec.clone());
+                            } else if let Some((dst, _)) =
+                                filter.iter().find(|(_, src)| *src == spec.export_name)
+                            {
+                                let mut renamed = spec.clone();
+                                renamed.export_name = dst.clone();
+                                precompiled_specs.push(renamed);
+                            }
+                        }
+                        for hg in &prev.hit_groups {
+                            if filter.is_empty() {
+                                hit_groups.push(hg.clone());
+                            } else if let Some((dst, _)) =
+                                filter.iter().find(|(_, src)| *src == hg.name)
+                            {
+                                let mut renamed = hg.clone();
+                                renamed.name = dst.clone();
+                                hit_groups.push(renamed);
+                            }
                         }
                     }
                 }
@@ -13277,12 +14099,30 @@ unsafe fn d3d12_dev5_create_state_object_impl(
                         }
                     }
                 }
-                associations.push((assoc.p_subobject as usize, exps));
+                ptr_associations.push((assoc.p_subobject as usize, exps));
+            }
+            8 => {
+                // D3D12_STATE_SUBOBJECT_TYPE_DXIL_SUBOBJECT_TO_EXPORTS_ASSOCIATION
+                let assoc = ptr::read_unaligned(
+                    sub.p_desc.cast::<D3d12DxilSubobjectToExportsAssociation>(),
+                );
+                if let Some(sub_name) = read_widestring_guest(assoc.subobject_to_associate) {
+                    let mut exps = Vec::new();
+                    if assoc.num_exports > 0 && !assoc.p_exports.is_null() {
+                        for ei in 0..assoc.num_exports as usize {
+                            let wptr = ptr::read_unaligned(assoc.p_exports.add(ei));
+                            if let Some(s) = read_widestring_guest(wptr) {
+                                exps.push(s);
+                            }
+                        }
+                    }
+                    name_associations.push((sub_name, exps));
+                }
             }
             10 | 12 => {
                 // RAYTRACING_PIPELINE_CONFIG / CONFIG1
                 let cfg = ptr::read_unaligned(sub.p_desc.cast::<D3d12RaytracingPipelineConfig>());
-                max_recursion_depth = cfg.max_trace_recursion_depth.max(1);
+                max_recursion_depth = max_recursion_depth.max(cfg.max_trace_recursion_depth.max(1));
             }
             11 => {
                 // D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP
@@ -13301,29 +14141,60 @@ unsafe fn d3d12_dev5_create_state_object_impl(
         }
     }
 
-    let mut export_local_rs: BTreeMap<String, u64> = BTreeMap::new();
-    let mut default_local_rs: Option<u64> = None;
-    for (sub_ptr_val, exp_names) in associations {
-        if let Some(&rs_id) = local_rs_by_ptr.get(&sub_ptr_val) {
-            if exp_names.is_empty() {
-                default_local_rs = Some(rs_id);
-            } else {
-                for name in exp_names {
-                    export_local_rs.insert(name.clone(), rs_id);
-                    if let Some(hg) = hit_groups.iter().find(|h| h.name == name) {
-                        for import_name in [
-                            hg.closest_hit_export.as_ref(),
-                            hg.any_hit_export.as_ref(),
-                            hg.intersection_export.as_ref(),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        {
-                            export_local_rs.insert(import_name.clone(), rs_id);
-                        }
+    if global_root_sig_id == 0 {
+        if let Some((parsed_rs, raw_rts0)) = parsed_embedded_global_rs {
+            let mut st = obj
+                .bridge
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let rs_id = st.next_id;
+            st.next_id += 1;
+            st.root_sigs.insert(rs_id, raw_rts0);
+            st.parsed_root_sigs.insert(rs_id, parsed_rs);
+            global_root_sig_id = rs_id;
+        }
+    }
+
+    let mut export_local_rs: BTreeMap<String, LocalRsRef> = BTreeMap::new();
+    let mut default_local_rs: Option<LocalRsRef> = None;
+    let mut apply_assoc = |rs_ref: LocalRsRef, exp_names: Vec<String>| {
+        if exp_names.is_empty() {
+            default_local_rs = Some(rs_ref);
+        } else {
+            for name in exp_names {
+                export_local_rs.insert(name.clone(), rs_ref.clone());
+                if let Some(hg) = hit_groups.iter().find(|h| h.name == name) {
+                    for import_name in [
+                        hg.closest_hit_export.as_ref(),
+                        hg.any_hit_export.as_ref(),
+                        hg.intersection_export.as_ref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        export_local_rs.insert(import_name.clone(), rs_ref.clone());
                     }
                 }
             }
+        }
+    };
+    for (sub_ptr_val, exp_names) in ptr_associations {
+        if let Some(&rs_id) = local_rs_by_ptr.get(&sub_ptr_val) {
+            apply_assoc(LocalRsRef::Id(rs_id), exp_names);
+        }
+    }
+    for (sub_name, exp_names) in name_associations {
+        if let Some(rs_ref) = local_rs_by_name.get(&sub_name) {
+            apply_assoc(rs_ref.clone(), exp_names);
+        }
+    }
+    if default_local_rs.is_none()
+        && export_local_rs.is_empty()
+        && parsed_embedded_local_rs.len() == 1
+    {
+        if let Some(only_name) = parsed_embedded_local_rs.keys().next() {
+            default_local_rs = Some(LocalRsRef::Embedded(only_name.clone()));
         }
     }
 
@@ -13336,14 +14207,22 @@ unsafe fn d3d12_dev5_create_state_object_impl(
         lib_exports
             .iter()
             .map(|e| {
-                let rs_id = export_local_rs
+                let rs_ref = export_local_rs
                     .get(&e.export_name)
-                    .copied()
-                    .or(default_local_rs);
-                rs_id
-                    .and_then(|id| st.parsed_root_sigs.get(&id))
-                    .map(compute_local_cbv_byte_offsets)
-                    .unwrap_or_default()
+                    .cloned()
+                    .or_else(|| default_local_rs.clone());
+                match rs_ref {
+                    Some(LocalRsRef::Id(id)) => st
+                        .parsed_root_sigs
+                        .get(&id)
+                        .map(compute_local_cbv_byte_offsets)
+                        .unwrap_or_default(),
+                    Some(LocalRsRef::Embedded(ref name)) => parsed_embedded_local_rs
+                        .get(name)
+                        .map(compute_local_cbv_byte_offsets)
+                        .unwrap_or_default(),
+                    None => BTreeMap::new(),
+                }
             })
             .collect()
     };
@@ -13363,7 +14242,8 @@ unsafe fn d3d12_dev5_create_state_object_impl(
     let (vendor, dev_id, drv) = vk_ids.unwrap_or((0, 0, 1));
     let wave_target = obj.bridge.wave_target();
 
-    let mut shader_specs: Vec<D3d12ExecRtShaderSpec> = Vec::with_capacity(lib_exports.len());
+    let mut shader_specs: Vec<D3d12ExecRtShaderSpec> = precompiled_specs;
+    shader_specs.reserve(lib_exports.len());
     let mut all_dxbc_bindings: Vec<DxbcSpirvBinding> = Vec::new();
     for (idx, exp) in lib_exports.iter().enumerate() {
         let Some(rt_stage) = rt_stage_from_shader_stage(exp.stage) else {
@@ -13504,6 +14384,8 @@ unsafe fn d3d12_dev5_create_state_object_impl(
                 bindings: merged_bindings,
                 pipeline_stack_size: 4096,
                 shader_identifiers,
+                exports: shader_specs,
+                hit_groups,
             },
         );
     }
@@ -14392,7 +15274,7 @@ unsafe fn d3d12_cl_resource_barrier_impl(
     if num_barriers == 0 || p_barriers.is_null() {
         return;
     }
-    let count = (num_barriers as usize).min(32);
+    let count = (num_barriers as usize).min(4096);
     for i in 0..count {
         let b = ptr::read_unaligned(p_barriers.add(i));
         if b.kind == 0 {
@@ -14425,19 +15307,6 @@ unsafe fn d3d12_cl_resource_barrier_impl(
     }
 }
 
-fn map_barrier_layout_to_state(layout: u32) -> u32 {
-    match layout {
-        1 => 0,                    // COMMON
-        2 | 6 | 7 | 8 | 9 => 0xC0, // SHADER_RESOURCE (NON_PIXEL | PIXEL)
-        3 | 10 => 4,               // RENDER_TARGET
-        4 | 11 => 8,               // UNORDERED_ACCESS
-        5 => 0x10,                 // DEPTH_STENCIL_WRITE
-        12 | 14 => 0x800,          // COPY_SOURCE
-        13 | 15 => 0x400,          // COPY_DEST
-        _ => 0,                    // PRESENT / GENERIC / UNDEFINED
-    }
-}
-
 unsafe fn d3d12_cl7_barrier_impl(
     this: *mut GuestComObject,
     num_barrier_groups: u32,
@@ -14446,13 +15315,13 @@ unsafe fn d3d12_cl7_barrier_impl(
     if num_barrier_groups == 0 || p_barrier_groups.is_null() {
         return;
     }
-    let groups = (num_barrier_groups as usize).min(16);
+    let groups = (num_barrier_groups as usize).min(64);
     for gi in 0..groups {
         let g = ptr::read_unaligned(p_barrier_groups.add(gi));
         if g.num_barriers == 0 || g.p_barriers.is_null() {
             continue;
         }
-        let count = (g.num_barriers as usize).min(64);
+        let count = (g.num_barriers as usize).min(4096);
         match g.kind {
             0 => {
                 // Global barrier -> emit full ordering barrier
@@ -14473,8 +15342,8 @@ unsafe fn d3d12_cl7_barrier_impl(
                             this,
                             RecordedD3d12Op::Barrier {
                                 resource_id: res.id,
-                                before: map_barrier_layout_to_state(tb.layout_before),
-                                after: map_barrier_layout_to_state(tb.layout_after),
+                                before: barrier_layout_to_state(tb.layout_before),
+                                after: barrier_layout_to_state(tb.layout_after),
                             },
                         );
                     }
@@ -14842,9 +15711,9 @@ unsafe fn d3d12_cl_copy_texture_region_impl(
     p_dst: *const D3d12TextureCopyLocation,
     dst_x: u32,
     dst_y: u32,
-    _dst_z: u32,
+    dst_z: u32,
     p_src: *const D3d12TextureCopyLocation,
-    _p_src_box: *const D3d12Box,
+    p_src_box: *const D3d12Box,
 ) {
     if p_dst.is_null() || p_src.is_null() {
         return;
@@ -14873,6 +15742,12 @@ unsafe fn d3d12_cl_copy_texture_region_impl(
             D3d12PlacedSubresourceFootprint::default(),
         )
     };
+    let src_box = if !p_src_box.is_null() {
+        let b = ptr::read_unaligned(p_src_box);
+        Some([b.left, b.top, b.front, b.right, b.bottom, b.back])
+    } else {
+        None
+    };
     record_cmd_op(
         this,
         RecordedD3d12Op::CopyTextureRegion {
@@ -14882,10 +15757,12 @@ unsafe fn d3d12_cl_copy_texture_region_impl(
             dst_footprint: dst_fp,
             dst_x,
             dst_y,
+            dst_z,
             src_id: src.id,
             src_subresource,
             src_is_footprint: src_is_fp,
             src_footprint: src_fp,
+            src_box,
         },
     );
 }
@@ -14959,7 +15836,7 @@ unsafe fn d3d12_cl4_build_raytracing_as_impl(
             num_instances: desc.inputs.num_descs,
         }
     } else {
-        RecordedRtAsInputs::BottomLevel(parse_rt_triangle_geoms(&desc.inputs))
+        RecordedRtAsInputs::BottomLevel(parse_rt_geoms(&desc.inputs))
     };
     record_cmd_op(
         this,
@@ -15141,9 +16018,546 @@ com_fn!(d3d12_cl6_dispatch_mesh(this: *mut GuestComObject, x: u32, y: u32, z: u3
 com_fn!(d3d12_cl5_rs_set_shading_rate(this: *mut GuestComObject, r: u32, c: *const [u32; 2]) => d3d12_cl5_rs_set_shading_rate_impl);
 com_fn!(d3d12_cl5_rs_set_shading_rate_image(this: *mut GuestComObject, img: *mut GuestComObject) => d3d12_cl5_rs_set_shading_rate_image_impl);
 com_fn!(d3d12_cl1_om_set_depth_bounds(this: *mut GuestComObject, min: f32, max: f32) => d3d12_cl1_om_set_depth_bounds_impl);
+unsafe fn d3d12_cl_copy_tiles_impl(
+    this: *mut GuestComObject,
+    p_tiled_resource: *mut GuestComObject,
+    p_coord: *const D3d12TiledResourceCoordinate,
+    p_region: *const D3d12TileRegionSize,
+    p_buffer: *mut GuestComObject,
+    buffer_offset: u64,
+    flags: u32,
+) {
+    let (Some(tiled), Some(buf)) = (valid_obj(p_tiled_resource), valid_obj(p_buffer)) else {
+        return;
+    };
+    if p_coord.is_null() || p_region.is_null() {
+        return;
+    }
+    let coord = ptr::read_unaligned(p_coord);
+    let region = ptr::read_unaligned(p_region);
+    let num_tiles = if region.num_tiles > 0 {
+        region.num_tiles
+    } else if region.use_box != 0 {
+        region.width.max(1) * u32::from(region.height.max(1)) * u32::from(region.depth.max(1))
+    } else {
+        1
+    };
+    let linear_to_tiled = (flags & 0x2) != 0;
+    let is_buf = tiled
+        .bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .resources
+        .get(&tiled.id)
+        .is_some_and(|r| r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
+    if is_buf {
+        let tile_off = u64::from(coord.x).saturating_mul(65_536);
+        let copy_bytes = u64::from(num_tiles).saturating_mul(65_536);
+        let (dst_id, dst_offset, src_id, src_offset) = if linear_to_tiled {
+            (tiled.id, tile_off, buf.id, buffer_offset)
+        } else {
+            (buf.id, buffer_offset, tiled.id, tile_off)
+        };
+        record_cmd_op(
+            this,
+            RecordedD3d12Op::CopyBufferRegion {
+                dst_id,
+                dst_offset,
+                src_id,
+                src_offset,
+                num_bytes: copy_bytes,
+            },
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn d3d12_cl_resolve_subresource_impl(
+    this: *mut GuestComObject,
+    p_dst: *mut GuestComObject,
+    dst_subresource: u32,
+    p_src: *mut GuestComObject,
+    src_subresource: u32,
+    _format: u32,
+) {
+    let (Some(dst), Some(src)) = (valid_obj(p_dst), valid_obj(p_src)) else {
+        return;
+    };
+    record_cmd_op(
+        this,
+        RecordedD3d12Op::ResolveSubresource {
+            dst_id: dst.id,
+            dst_subresource,
+            dst_x: 0,
+            dst_y: 0,
+            src_id: src.id,
+            src_subresource,
+            src_rect: None,
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn d3d12_cl1_resolve_subresource_region_impl(
+    this: *mut GuestComObject,
+    p_dst: *mut GuestComObject,
+    dst_subresource: u32,
+    dst_x: u32,
+    dst_y: u32,
+    p_src: *mut GuestComObject,
+    src_subresource: u32,
+    p_src_rect: *const D3d12Rect,
+    _format: u32,
+    _resolve_mode: u32,
+) {
+    let (Some(dst), Some(src)) = (valid_obj(p_dst), valid_obj(p_src)) else {
+        return;
+    };
+    let src_rect = if !p_src_rect.is_null() {
+        let r = ptr::read_unaligned(p_src_rect);
+        Some([r.left, r.top, r.right, r.bottom])
+    } else {
+        None
+    };
+    record_cmd_op(
+        this,
+        RecordedD3d12Op::ResolveSubresource {
+            dst_id: dst.id,
+            dst_subresource,
+            dst_x,
+            dst_y,
+            src_id: src.id,
+            src_subresource,
+            src_rect,
+        },
+    );
+}
+
+unsafe fn d3d12_cl_clear_uav_bits_impl(
+    this: *mut GuestComObject,
+    _gpu_handle: u64,
+    cpu_handle: u64,
+    p_resource: *mut GuestComObject,
+    p_values: *const [u32; 4],
+    num_rects: u32,
+    p_rects: *const D3d12Rect,
+) {
+    let Some(res) = valid_obj(p_resource) else {
+        return;
+    };
+    if p_values.is_null() {
+        return;
+    }
+    let vals = ptr::read_unaligned(p_values);
+    let (is_buf, buf_width, uav_info) = {
+        let st = res
+            .bridge
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let r = st.resources.get(&res.id);
+        let is_buf = r.is_some_and(|e| e.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
+        let width = r.map_or(0, |e| e.desc.width);
+        let uav = match st.descriptors.get(&cpu_handle) {
+            Some(D3d12DescriptorEntry::Uav {
+                mip_slice,
+                first_element,
+                num_elements,
+                struct_stride,
+                ..
+            }) => Some((*mip_slice, *first_element, *num_elements, *struct_stride)),
+            _ => None,
+        };
+        (is_buf, width, uav)
+    };
+    if is_buf {
+        let (off, bytes, pattern) = if let Some((_, first, num, stride)) = uav_info {
+            let s = u64::from(stride.max(4));
+            let o = first.saturating_mul(s);
+            let n = if num > 0 {
+                u64::from(num)
+                    .saturating_mul(s)
+                    .min(buf_width.saturating_sub(o))
+            } else {
+                buf_width.saturating_sub(o)
+            };
+            let pat = if vals[0] == vals[1] && vals[1] == vals[2] && vals[2] == vals[3] || s <= 4 {
+                vals[0].to_le_bytes().to_vec()
+            } else {
+                vals.iter().flat_map(|w| w.to_le_bytes()).collect()
+            };
+            (o, n, pat)
+        } else {
+            (0, buf_width, vals[0].to_le_bytes().to_vec())
+        };
+        record_cmd_op(
+            this,
+            RecordedD3d12Op::FillBuffer {
+                dst_id: res.id,
+                dst_offset: off,
+                num_bytes: bytes,
+                pattern,
+            },
+        );
+    } else {
+        let mip = uav_info.map_or(0, |(m, _, _, _)| m);
+        if num_rects > 0 && !p_rects.is_null() {
+            for ri in 0..(num_rects as usize).min(256) {
+                let r = ptr::read_unaligned(p_rects.add(ri));
+                let b = [
+                    r.left.max(0) as u32,
+                    r.top.max(0) as u32,
+                    0,
+                    (r.right - r.left).max(0) as u32,
+                    (r.bottom - r.top).max(0) as u32,
+                    1,
+                ];
+                record_cmd_op(
+                    this,
+                    RecordedD3d12Op::ClearTextureRegion {
+                        dst_id: res.id,
+                        subresource: mip,
+                        color_bits: vals,
+                        dst_box: Some(b),
+                    },
+                );
+            }
+        } else {
+            record_cmd_op(
+                this,
+                RecordedD3d12Op::ClearTextureRegion {
+                    dst_id: res.id,
+                    subresource: mip,
+                    color_bits: vals,
+                    dst_box: None,
+                },
+            );
+        }
+    }
+}
+
+unsafe fn d3d12_cl11_wait_barrier_impl(
+    this: *mut GuestComObject,
+    num_barrier_groups: u32,
+    p_barrier_groups: *const D3d12BarrierGroup,
+    _num_fences: u32,
+    _pp_fences: *const *mut GuestComObject,
+    _p_fence_values: *const u64,
+) {
+    d3d12_cl7_barrier_impl(this, num_barrier_groups, p_barrier_groups);
+}
+
+unsafe fn d3d12_cl11_signal_barrier_impl(
+    this: *mut GuestComObject,
+    num_barrier_groups: u32,
+    p_barrier_groups: *const D3d12BarrierGroup,
+    _p_fence: *mut GuestComObject,
+    _fence_value: u64,
+) {
+    d3d12_cl7_barrier_impl(this, num_barrier_groups, p_barrier_groups);
+}
+
+unsafe fn d3d12_cl12_copy_buffer_regions_impl(
+    this: *mut GuestComObject,
+    num_regions: u32,
+    pp_dst: *const *mut GuestComObject,
+    p_dst_offsets: *const u64,
+    pp_src: *const *mut GuestComObject,
+    p_src_offsets: *const u64,
+    p_sizes: *const u64,
+) {
+    if num_regions == 0
+        || pp_dst.is_null()
+        || p_dst_offsets.is_null()
+        || pp_src.is_null()
+        || p_src_offsets.is_null()
+        || p_sizes.is_null()
+    {
+        return;
+    }
+    for i in 0..(num_regions as usize).min(4096) {
+        let p_dst = ptr::read_unaligned(pp_dst.add(i));
+        let p_src = ptr::read_unaligned(pp_src.add(i));
+        let dst_off = ptr::read_unaligned(p_dst_offsets.add(i));
+        let src_off = ptr::read_unaligned(p_src_offsets.add(i));
+        let sz = ptr::read_unaligned(p_sizes.add(i));
+        d3d12_cl_copy_buffer_region_impl(this, p_dst, dst_off, p_src, src_off, sz);
+    }
+}
+
+unsafe fn d3d12_cl12_copy_texture_regions_impl(
+    this: *mut GuestComObject,
+    num_copy_descs: u32,
+    p_copy_descs: *const D3d12TextureCopyDesc,
+) {
+    if num_copy_descs == 0 || p_copy_descs.is_null() {
+        return;
+    }
+    for i in 0..(num_copy_descs as usize).min(4096) {
+        let desc = ptr::read_unaligned(p_copy_descs.add(i));
+        if desc.num_regions == 0 || desc.p_copy_regions.is_null() {
+            continue;
+        }
+        let (
+            dst_id,
+            dst_subresource,
+            dst_is_fp,
+            dst_fp,
+            src_id,
+            src_subresource,
+            src_is_fp,
+            src_fp,
+        ) = match desc.kind {
+            0 => {
+                let tt = desc.u.tex_tex;
+                let (Some(d), Some(s)) = (valid_obj(tt.p_dest), valid_obj(tt.p_source)) else {
+                    continue;
+                };
+                (
+                    d.id,
+                    tt.dest_subresource_index,
+                    false,
+                    D3d12PlacedSubresourceFootprint::default(),
+                    s.id,
+                    tt.source_subresource_index,
+                    false,
+                    D3d12PlacedSubresourceFootprint::default(),
+                )
+            }
+            1 => {
+                let bt = desc.u.buf_tex;
+                let (Some(t), Some(b)) = (valid_obj(bt.p_texture), valid_obj(bt.p_buffer)) else {
+                    continue;
+                };
+                (
+                    t.id,
+                    bt.subresource_index,
+                    false,
+                    D3d12PlacedSubresourceFootprint::default(),
+                    b.id,
+                    0,
+                    true,
+                    bt.placed_footprint,
+                )
+            }
+            2 => {
+                let bt = desc.u.buf_tex;
+                let (Some(b), Some(t)) = (valid_obj(bt.p_buffer), valid_obj(bt.p_texture)) else {
+                    continue;
+                };
+                (
+                    b.id,
+                    0,
+                    true,
+                    bt.placed_footprint,
+                    t.id,
+                    bt.subresource_index,
+                    false,
+                    D3d12PlacedSubresourceFootprint::default(),
+                )
+            }
+            _ => continue,
+        };
+        for ri in 0..(desc.num_regions as usize).min(256) {
+            let reg = ptr::read_unaligned(desc.p_copy_regions.add(ri));
+            let src_box = if !reg.p_source_box.is_null() {
+                let b = ptr::read_unaligned(reg.p_source_box);
+                Some([b.left, b.top, b.front, b.right, b.bottom, b.back])
+            } else {
+                None
+            };
+            record_cmd_op(
+                this,
+                RecordedD3d12Op::CopyTextureRegion {
+                    dst_id,
+                    dst_subresource,
+                    dst_is_footprint: dst_is_fp,
+                    dst_footprint: dst_fp,
+                    dst_x: reg.dest_x,
+                    dst_y: reg.dest_y,
+                    dst_z: reg.dest_z,
+                    src_id,
+                    src_subresource,
+                    src_is_footprint: src_is_fp,
+                    src_footprint: src_fp,
+                    src_box,
+                },
+            );
+        }
+    }
+}
+
+unsafe fn d3d12_cl12_copy_resources_impl(
+    this: *mut GuestComObject,
+    num_pairs: u32,
+    pp_dst: *const *mut GuestComObject,
+    pp_src: *const *mut GuestComObject,
+) {
+    if num_pairs == 0 || pp_dst.is_null() || pp_src.is_null() {
+        return;
+    }
+    for i in 0..(num_pairs as usize).min(4096) {
+        let p_dst = ptr::read_unaligned(pp_dst.add(i));
+        let p_src = ptr::read_unaligned(pp_src.add(i));
+        d3d12_cl_copy_resource_impl(this, p_dst, p_src);
+    }
+}
+
+unsafe fn d3d12_cl12_clear_bound_dsv_impl(
+    this: *mut GuestComObject,
+    _clear_flags: u32,
+    depth: f32,
+    stencil: u8,
+    _num_regions: u32,
+    _p_regions: *const D3d12Box,
+) {
+    record_cmd_op(
+        this,
+        RecordedD3d12Op::ClearBoundDepthStencilView { depth, stencil },
+    );
+}
+
+unsafe fn d3d12_cl12_clear_bound_rtvs_impl(
+    this: *mut GuestComObject,
+    rt_mask: u32,
+    p_clear_values: *const [u32; 4],
+    p_num_regions: *const u32,
+    pp_regions: *const *const D3d12Box,
+) {
+    if rt_mask == 0 || p_clear_values.is_null() {
+        return;
+    }
+    let mut clear_values = [[0u32; 4]; 8];
+    let mut regions: [Option<[u32; 6]>; 8] = [None; 8];
+    for slot in 0..8usize {
+        if (rt_mask & (1u32 << slot)) == 0 {
+            continue;
+        }
+        clear_values[slot] = ptr::read_unaligned(p_clear_values.add(slot));
+        if !p_num_regions.is_null() && !pp_regions.is_null() {
+            let n = ptr::read_unaligned(p_num_regions.add(slot));
+            let reg_ptr = ptr::read_unaligned(pp_regions.add(slot));
+            if n > 0 && !reg_ptr.is_null() {
+                let b = ptr::read_unaligned(reg_ptr);
+                regions[slot] = Some([
+                    b.left,
+                    b.top,
+                    b.front,
+                    b.right.saturating_sub(b.left),
+                    b.bottom.saturating_sub(b.top),
+                    b.back.saturating_sub(b.front).max(1),
+                ]);
+            }
+        }
+    }
+    record_cmd_op(
+        this,
+        RecordedD3d12Op::ClearBoundRenderTargetViews {
+            mask: rt_mask,
+            payload: Box::new(ClearBoundRtvsPayload {
+                clear_values,
+                regions,
+            }),
+        },
+    );
+}
+
+unsafe fn d3d12_cl12_clear_texture_subresources_impl(
+    this: *mut GuestComObject,
+    num_clear_descs: u32,
+    p_clear_descs: *const D3d12ClearTextureDesc,
+) {
+    if num_clear_descs == 0 || p_clear_descs.is_null() {
+        return;
+    }
+    for i in 0..(num_clear_descs as usize).min(4096) {
+        let d = ptr::read_unaligned(p_clear_descs.add(i));
+        let Some(tex) = valid_obj(d.p_texture) else {
+            continue;
+        };
+        let dst_box = if !d.p_region.is_null() {
+            let b = ptr::read_unaligned(d.p_region);
+            Some([
+                b.left,
+                b.top,
+                b.front,
+                b.right.saturating_sub(b.left),
+                b.bottom.saturating_sub(b.top),
+                b.back.saturating_sub(b.front).max(1),
+            ])
+        } else {
+            None
+        };
+        record_cmd_op(
+            this,
+            RecordedD3d12Op::ClearTextureRegion {
+                dst_id: tex.id,
+                subresource: d.subresource_index,
+                color_bits: d.clear_value,
+                dst_box,
+            },
+        );
+    }
+}
+
+unsafe fn d3d12_cl12_fill_buffers_impl(
+    this: *mut GuestComObject,
+    num_fill_descs: u32,
+    p_fill_descs: *const D3d12FillBufferDesc,
+) {
+    if num_fill_descs == 0 || p_fill_descs.is_null() {
+        return;
+    }
+    for i in 0..(num_fill_descs as usize).min(4096) {
+        let d = ptr::read_unaligned(p_fill_descs.add(i));
+        let Some(buf) = valid_obj(d.p_buffer) else {
+            continue;
+        };
+        let raw_bytes: [u8; 16] = {
+            let mut b = [0u8; 16];
+            for (wi, &w) in d.fill_value.iter().enumerate() {
+                b[wi * 4..wi * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            b
+        };
+        let elem_sz = if d.raw_pattern_size_in_bytes > 0 {
+            (d.raw_pattern_size_in_bytes as usize).min(16)
+        } else {
+            (bytes_per_pixel_for_format(d.format) as usize).min(16)
+        };
+        let num_bytes = (elem_sz as u64).saturating_mul(u64::from(d.repeat_count));
+        if elem_sz == 0 || num_bytes == 0 {
+            continue;
+        }
+        record_cmd_op(
+            this,
+            RecordedD3d12Op::FillBuffer {
+                dst_id: buf.id,
+                dst_offset: d.offset,
+                num_bytes,
+                pattern: raw_bytes[..elem_sz].to_vec(),
+            },
+        );
+    }
+}
+
 com_fn!(d3d12_cl_copy_buffer_region(this: *mut GuestComObject, dst: *mut GuestComObject, doff: u64, src: *mut GuestComObject, soff: u64, n: u64) => d3d12_cl_copy_buffer_region_impl);
 com_fn!(d3d12_cl_copy_texture_region(this: *mut GuestComObject, dst: *const D3d12TextureCopyLocation, dx: u32, dy: u32, dz: u32, src: *const D3d12TextureCopyLocation, sb: *const D3d12Box) => d3d12_cl_copy_texture_region_impl);
 com_fn!(d3d12_cl_copy_resource(this: *mut GuestComObject, dst: *mut GuestComObject, src: *mut GuestComObject) => d3d12_cl_copy_resource_impl);
+com_fn!(d3d12_cl_copy_tiles(this: *mut GuestComObject, tr: *mut GuestComObject, c: *const D3d12TiledResourceCoordinate, rs: *const D3d12TileRegionSize, buf: *mut GuestComObject, boff: u64, fl: u32) => d3d12_cl_copy_tiles_impl);
+com_fn!(d3d12_cl_resolve_subresource(this: *mut GuestComObject, dst: *mut GuestComObject, ds: u32, src: *mut GuestComObject, ss: u32, fmt: u32) => d3d12_cl_resolve_subresource_impl);
+com_fn!(d3d12_cl1_resolve_subresource_region(this: *mut GuestComObject, dst: *mut GuestComObject, ds: u32, dx: u32, dy: u32, src: *mut GuestComObject, ss: u32, sr: *const D3d12Rect, fmt: u32, mode: u32) => d3d12_cl1_resolve_subresource_region_impl);
+com_fn!(d3d12_cl_clear_uav_bits(this: *mut GuestComObject, gpu: u64, cpu: u64, res: *mut GuestComObject, vals: *const [u32; 4], nr: u32, pr: *const D3d12Rect) => d3d12_cl_clear_uav_bits_impl);
+com_fn!(d3d12_cl11_wait_barrier(this: *mut GuestComObject, nb: u32, pb: *const D3d12BarrierGroup, nf: u32, ppf: *const *mut GuestComObject, pfv: *const u64) => d3d12_cl11_wait_barrier_impl);
+com_fn!(d3d12_cl11_signal_barrier(this: *mut GuestComObject, nb: u32, pb: *const D3d12BarrierGroup, pf: *mut GuestComObject, fv: u64) => d3d12_cl11_signal_barrier_impl);
+com_fn!(d3d12_cl12_copy_buffer_regions(this: *mut GuestComObject, nr: u32, pd: *const *mut GuestComObject, pdo: *const u64, ps: *const *mut GuestComObject, pso: *const u64, psz: *const u64) => d3d12_cl12_copy_buffer_regions_impl);
+com_fn!(d3d12_cl12_copy_texture_regions(this: *mut GuestComObject, nc: u32, pc: *const D3d12TextureCopyDesc) => d3d12_cl12_copy_texture_regions_impl);
+com_fn!(d3d12_cl12_copy_resources(this: *mut GuestComObject, np: u32, pd: *const *mut GuestComObject, ps: *const *mut GuestComObject) => d3d12_cl12_copy_resources_impl);
+com_fn!(d3d12_cl12_clear_bound_dsv(this: *mut GuestComObject, f: u32, d: f32, s: u8, nr: u32, pr: *const D3d12Box) => d3d12_cl12_clear_bound_dsv_impl);
+com_fn!(d3d12_cl12_clear_bound_rtvs(this: *mut GuestComObject, m: u32, pv: *const [u32; 4], pnr: *const u32, ppr: *const *const D3d12Box) => d3d12_cl12_clear_bound_rtvs_impl);
+com_fn!(d3d12_cl12_clear_texture_subresources(this: *mut GuestComObject, nc: u32, pc: *const D3d12ClearTextureDesc) => d3d12_cl12_clear_texture_subresources_impl);
+com_fn!(d3d12_cl12_fill_buffers(this: *mut GuestComObject, nf: u32, pf: *const D3d12FillBufferDesc) => d3d12_cl12_fill_buffers_impl);
 com_fn!(d3d12_cl_ia_set_topology(this: *mut GuestComObject, topo: u32) => d3d12_cl_ia_set_topology_impl);
 com_fn!(d3d12_cl_rs_set_viewports(this: *mut GuestComObject, n: u32, p: *const D3d12Viewport) => d3d12_cl_rs_set_viewports_impl);
 com_fn!(d3d12_cl_rs_set_scissors(this: *mut GuestComObject, n: u32, p: *const D3d12Rect) => d3d12_cl_rs_set_scissor_rects_impl);
@@ -15547,18 +16961,18 @@ static VTBL_DXGI_FACTORY4: ComVTable<32> = ComVTable([
     qi(),                                                                        // 0: QueryInterface
     ar(),                                                                        // 1: AddRef
     rl(),                                                                        // 2: Release
-    pd_set(),                                                    // 3: SetPrivateData
-    pd_set_iface(),                                              // 4: SetPrivateDataInterface
-    pd_get(),                                                    // 5: GetPrivateData
-    s_ni(),                                                      // 6: GetParent
-    dxgi_factory_enum_adapters1 as *const () as *const c_void,   // 7: EnumAdapters
-    s_hr(),                                                      // 8: MakeWindowAssociation
-    s_hr(),                                                      // 9: GetWindowAssociation
+    pd_set(),                                                           // 3: SetPrivateData
+    pd_set_iface(), // 4: SetPrivateDataInterface
+    pd_get(),       // 5: GetPrivateData
+    s_ni(),         // 6: GetParent
+    dxgi_factory_enum_adapters1 as *const () as *const c_void, // 7: EnumAdapters
+    dxgi_factory_make_window_association as *const () as *const c_void, // 8: MakeWindowAssociation
+    dxgi_factory_get_window_association as *const () as *const c_void, // 9: GetWindowAssociation
     dxgi_factory_create_swapchain as *const () as *const c_void, // 10: CreateSwapChain
-    s_ni(),                                                      // 11: CreateSoftwareAdapter
-    dxgi_factory_enum_adapters1 as *const () as *const c_void,   // 12: EnumAdapters1
-    s_true(),                                                    // 13: IsCurrent
-    s_hr(),                                                      // 14: IsWindowedStereoEnabled
+    s_ni(),         // 11: CreateSoftwareAdapter
+    dxgi_factory_enum_adapters1 as *const () as *const c_void, // 12: EnumAdapters1
+    s_true(),       // 13: IsCurrent
+    s_hr(),         // 14: IsWindowedStereoEnabled
     dxgi_factory_create_swapchain_for_hwnd as *const () as *const c_void, // 15: CreateSwapChainForHwnd
     dxgi_factory_create_swapchain_for_core_window as *const () as *const c_void, // 16: CreateSwapChainForCoreWindow
     s_ni(), // 17: GetSharedResourceAdapterLuid
@@ -15642,8 +17056,8 @@ static VTBL_DXGI_SWAPCHAIN3: ComVTable<41> = ComVTable([
     gd(),                                                        // 7: GetDevice
     dxgi_sc_present as *const () as *const c_void,               // 8: Present
     dxgi_sc_get_buffer as *const () as *const c_void,            // 9: GetBuffer
-    s_hr(),                                                      // 10: SetFullscreenState
-    s_hr(),                                                      // 11: GetFullscreenState
+    dxgi_sc_set_fullscreen_state as *const () as *const c_void,  // 10: SetFullscreenState
+    dxgi_sc_get_fullscreen_state as *const () as *const c_void,  // 11: GetFullscreenState
     dxgi_sc_get_desc as *const () as *const c_void,              // 12: GetDesc
     dxgi_sc_resize_buffers as *const () as *const c_void,        // 13: ResizeBuffers
     s_hr(),                                                      // 14: ResizeTarget
@@ -15651,7 +17065,7 @@ static VTBL_DXGI_SWAPCHAIN3: ComVTable<41> = ComVTable([
     s_hr(),                                                      // 16: GetFrameStatistics
     dxgi_sc_get_last_present as *const () as *const c_void,      // 17: GetLastPresentCount
     dxgi_sc_get_desc1 as *const () as *const c_void,             // 18: GetDesc1
-    s_hr(),                                                      // 19: GetFullscreenDesc
+    dxgi_sc_get_fullscreen_desc as *const () as *const c_void,   // 19: GetFullscreenDesc
     dxgi_sc_get_hwnd as *const () as *const c_void,              // 20: GetHwnd
     s_hr(),                                                      // 21: GetCoreWindow
     dxgi_sc_present1 as *const () as *const c_void,              // 22: Present1
@@ -15792,36 +17206,36 @@ static VTBL_D3D12_COMMAND_ALLOCATOR: ComVTable<9> = ComVTable([
     d3d12_alloc_reset as *const () as *const c_void, // 8: Reset
 ]);
 
-static VTBL_D3D12_GRAPHICS_COMMAND_LIST: ComVTable<86> = ComVTable([
-    qi(),                                                              // 0
-    ar(),                                                              // 1
-    rl(),                                                              // 2
-    pd_get(),                                                          // 3
-    pd_set(),                                                          // 4
-    pd_set_iface(),                                                    // 5
-    s_hr(),                                                            // 6
-    gd(),                                                              // 7
-    d3d12_cl_get_type as *const () as *const c_void,                   // 8: GetType
-    d3d12_cl_close as *const () as *const c_void,                      // 9: Close
-    d3d12_cl_reset as *const () as *const c_void,                      // 10: Reset
-    d3d12_cl_clear_state as *const () as *const c_void,                // 11: ClearState
-    d3d12_cl_draw_instanced as *const () as *const c_void,             // 12: DrawInstanced
-    d3d12_cl_draw_indexed_instanced as *const () as *const c_void,     // 13: DrawIndexedInstanced
-    d3d12_cl_dispatch as *const () as *const c_void,                   // 14: Dispatch
-    d3d12_cl_copy_buffer_region as *const () as *const c_void,         // 15: CopyBufferRegion
-    d3d12_cl_copy_texture_region as *const () as *const c_void,        // 16: CopyTextureRegion
-    d3d12_cl_copy_resource as *const () as *const c_void,              // 17: CopyResource
-    s_vd(),                                                            // 18: CopyTiles
-    s_vd(),                                                            // 19: ResolveSubresource
-    d3d12_cl_ia_set_topology as *const () as *const c_void,            // 20: IASetPrimitiveTopology
-    d3d12_cl_rs_set_viewports as *const () as *const c_void,           // 21: RSSetViewports
-    d3d12_cl_rs_set_scissors as *const () as *const c_void,            // 22: RSSetScissorRects
-    s_vd(),                                                            // 23: OMSetBlendFactor
-    s_vd(),                                                            // 24: OMSetStencilRef
-    d3d12_cl_set_pso as *const () as *const c_void,                    // 25: SetPipelineState
-    d3d12_cl_resource_barrier as *const () as *const c_void,           // 26: ResourceBarrier
-    d3d12_cl_execute_bundle as *const () as *const c_void,             // 27: ExecuteBundle
-    d3d12_cl_set_descriptor_heaps as *const () as *const c_void,       // 28: SetDescriptorHeaps
+static VTBL_D3D12_GRAPHICS_COMMAND_LIST: ComVTable<98> = ComVTable([
+    qi(),                                                                // 0
+    ar(),                                                                // 1
+    rl(),                                                                // 2
+    pd_get(),                                                            // 3
+    pd_set(),                                                            // 4
+    pd_set_iface(),                                                      // 5
+    s_hr(),                                                              // 6
+    gd(),                                                                // 7
+    d3d12_cl_get_type as *const () as *const c_void,                     // 8: GetType
+    d3d12_cl_close as *const () as *const c_void,                        // 9: Close
+    d3d12_cl_reset as *const () as *const c_void,                        // 10: Reset
+    d3d12_cl_clear_state as *const () as *const c_void,                  // 11: ClearState
+    d3d12_cl_draw_instanced as *const () as *const c_void,               // 12: DrawInstanced
+    d3d12_cl_draw_indexed_instanced as *const () as *const c_void,       // 13: DrawIndexedInstanced
+    d3d12_cl_dispatch as *const () as *const c_void,                     // 14: Dispatch
+    d3d12_cl_copy_buffer_region as *const () as *const c_void,           // 15: CopyBufferRegion
+    d3d12_cl_copy_texture_region as *const () as *const c_void,          // 16: CopyTextureRegion
+    d3d12_cl_copy_resource as *const () as *const c_void,                // 17: CopyResource
+    d3d12_cl_copy_tiles as *const () as *const c_void,                   // 18: CopyTiles
+    d3d12_cl_resolve_subresource as *const () as *const c_void,          // 19: ResolveSubresource
+    d3d12_cl_ia_set_topology as *const () as *const c_void, // 20: IASetPrimitiveTopology
+    d3d12_cl_rs_set_viewports as *const () as *const c_void, // 21: RSSetViewports
+    d3d12_cl_rs_set_scissors as *const () as *const c_void, // 22: RSSetScissorRects
+    s_vd(),                                                 // 23: OMSetBlendFactor
+    s_vd(),                                                 // 24: OMSetStencilRef
+    d3d12_cl_set_pso as *const () as *const c_void,         // 25: SetPipelineState
+    d3d12_cl_resource_barrier as *const () as *const c_void, // 26: ResourceBarrier
+    d3d12_cl_execute_bundle as *const () as *const c_void,  // 27: ExecuteBundle
+    d3d12_cl_set_descriptor_heaps as *const () as *const c_void, // 28: SetDescriptorHeaps
     d3d12_cl_set_cmp_root_sig as *const () as *const c_void, // 29: SetComputeRootSignature
     d3d12_cl_set_gfx_root_sig as *const () as *const c_void, // 30: SetGraphicsRootSignature
     d3d12_cl_set_cmp_root_table as *const () as *const c_void, // 31: SetComputeRootDescriptorTable
@@ -15842,8 +17256,8 @@ static VTBL_D3D12_GRAPHICS_COMMAND_LIST: ComVTable<86> = ComVTable([
     d3d12_cl_om_set_rts as *const () as *const c_void,       // 46: OMSetRenderTargets
     d3d12_cl_clear_dsv as *const () as *const c_void,        // 47: ClearDepthStencilView
     d3d12_cl_clear_rtv as *const () as *const c_void,        // 48: ClearRenderTargetView
-    s_vd(),                                                  // 49: DiscardResource? / UAV clear
-    s_vd(),                                                  // 50
+    d3d12_cl_clear_uav_bits as *const () as *const c_void,   // 49: ClearUnorderedAccessViewUint
+    d3d12_cl_clear_uav_bits as *const () as *const c_void,   // 50: ClearUnorderedAccessViewFloat
     s_vd(),                                                  // 51: DiscardResource
     d3d12_cl_begin_query as *const () as *const c_void,      // 52: BeginQuery
     d3d12_cl_end_query as *const () as *const c_void,        // 53: EndQuery
@@ -15857,14 +17271,14 @@ static VTBL_D3D12_GRAPHICS_COMMAND_LIST: ComVTable<86> = ComVTable([
     s_vd(),                                                  // 61: AtomicCopyBufferUINT64
     d3d12_cl1_om_set_depth_bounds as *const () as *const c_void, // 62: OMSetDepthBounds
     s_vd(),                                                  // 63: SetSamplePositions
-    s_vd(),                                                  // 64: ResolveSubresourceRegion
-    s_vd(),                                                  // 65: SetViewInstanceMask
-    s_vd(),                                                  // 66: WriteBufferImmediate
-    s_vd(),                                                  // 67: SetProtectedResourceSession
-    s_vd(),                                                  // 68: BeginRenderPass
-    s_vd(),                                                  // 69: EndRenderPass
-    s_vd(),                                                  // 70: InitializeMetaCommand
-    s_vd(),                                                  // 71: ExecuteMetaCommand
+    d3d12_cl1_resolve_subresource_region as *const () as *const c_void, // 64: ResolveSubresourceRegion
+    s_vd(),                                                             // 65: SetViewInstanceMask
+    s_vd(),                                                             // 66: WriteBufferImmediate
+    s_vd(),                                                 // 67: SetProtectedResourceSession
+    s_vd(),                                                 // 68: BeginRenderPass
+    s_vd(),                                                 // 69: EndRenderPass
+    s_vd(),                                                 // 70: InitializeMetaCommand
+    s_vd(),                                                 // 71: ExecuteMetaCommand
     d3d12_cl4_build_rt_as as *const () as *const c_void, // 72: BuildRaytracingAccelerationStructure
     d3d12_cl4_emit_postbuild as *const () as *const c_void, // 73: EmitRaytracingAccelerationStructurePostbuildInfo
     d3d12_cl4_copy_rt_as as *const () as *const c_void, // 74: CopyRaytracingAccelerationStructure
@@ -15875,10 +17289,22 @@ static VTBL_D3D12_GRAPHICS_COMMAND_LIST: ComVTable<86> = ComVTable([
     d3d12_cl6_dispatch_mesh as *const () as *const c_void, // 79: DispatchMesh
     d3d12_cl7_barrier as *const () as *const c_void,    // 80: ID3D12GraphicsCommandList7::Barrier
     s_vd(),                                             // 81: OMSetFrontAndBackStencilRef
-    s_vd(),                                             // 82: SetDepthBounds / List9
-    s_vd(),                                             // 83: List9
-    s_vd(),                                             // 84: List10
-    s_vd(),                                             // 85: List10
+    s_vd(),                                             // 82: RSSetDepthBias
+    s_vd(),                                             // 83: IASetIndexBufferStripCutValue
+    s_vd(),                                             // 84: SetProgram
+    s_vd(),                                             // 85: DispatchGraph
+    d3d12_cl11_wait_barrier as *const () as *const c_void, // 86: ID3D12GraphicsCommandList11::WaitBarrier
+    d3d12_cl11_signal_barrier as *const () as *const c_void, // 87: ID3D12GraphicsCommandList11::SignalBarrier
+    d3d12_cl12_copy_buffer_regions as *const () as *const c_void, // 88: ID3D12GraphicsCommandList12::CopyBufferRegions
+    d3d12_cl12_copy_texture_regions as *const () as *const c_void, // 89: ID3D12GraphicsCommandList12::CopyTextureRegions
+    d3d12_cl12_copy_resources as *const () as *const c_void, // 90: ID3D12GraphicsCommandList12::CopyResources
+    d3d12_cl_copy_tiles as *const () as *const c_void, // 91: ID3D12GraphicsCommandList12::CopyTilesAsync
+    d3d12_cl1_resolve_subresource_region as *const () as *const c_void, // 92: ID3D12GraphicsCommandList12::ResolveSubresourceRegionAsync
+    d3d12_cl_resolve_query as *const () as *const c_void, // 93: ID3D12GraphicsCommandList12::ResolveQueryDataAsync
+    d3d12_cl12_clear_bound_dsv as *const () as *const c_void, // 94: ID3D12GraphicsCommandList12::ClearBoundDepthStencilView
+    d3d12_cl12_clear_bound_rtvs as *const () as *const c_void, // 95: ID3D12GraphicsCommandList12::ClearBoundRenderTargetViews
+    d3d12_cl12_clear_texture_subresources as *const () as *const c_void, // 96: ID3D12GraphicsCommandList12::ClearTextureSubresources
+    d3d12_cl12_fill_buffers as *const () as *const c_void, // 97: ID3D12GraphicsCommandList12::FillBuffers
 ]);
 
 static VTBL_D3D12_DESCRIPTOR_HEAP: ComVTable<11> = ComVTable([
@@ -18950,11 +20376,11 @@ mod tests {
             let dev = bridge.create_d3d12_device();
             let f_rel: AbiFnRel = vslot(dev, 2);
 
-            // D3D12_FEATURE_D3D12_OPTIONS12 (41): EnhancedBarriersSupported = FALSE (zeroed)
+            // D3D12_FEATURE_D3D12_OPTIONS12 (41): EnhancedBarriersSupported = TRUE at offset +4
             let f_feat: AbiFnCheckFeat = vslot(dev, 13);
-            let mut opts12 = [0xFFu8; 16];
+            let mut opts12 = [0xFFu32; 4];
             assert_eq!(f_feat(dev, 41, opts12.as_mut_ptr().cast(), 16), S_OK);
-            assert!(opts12.iter().all(|&b| b == 0));
+            assert_eq!(opts12, [0, 1, 0, 0]);
 
             let mut alloc = ptr::null_mut();
             let f_ca: AbiFnAlloc = vslot(dev, 9);
@@ -21683,6 +23109,574 @@ mod tests {
                 dev,
                 adapter,
                 factory,
+            ] {
+                f_rel(o);
+            }
+        }
+        assert_eq!(bridge.leaked_com_object_count(), 0);
+    }
+
+    #[test]
+    fn dxgi_fullscreen_async_cmds_barriers_rdat_and_aabb_blas_hle_roundtrip() {
+        #[cfg(target_arch = "x86_64")]
+        type AbiMakeAssoc = unsafe extern "win64" fn(*mut GuestComObject, u64, u32) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiMakeAssoc = unsafe extern "system" fn(*mut GuestComObject, u64, u32) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type AbiGetAssoc = unsafe extern "win64" fn(*mut GuestComObject, *mut u64) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiGetAssoc = unsafe extern "system" fn(*mut GuestComObject, *mut u64) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type AbiCreateScHwnd = unsafe extern "win64" fn(
+            *mut GuestComObject,
+            *mut GuestComObject,
+            u64,
+            *const DxgiSwapChainDesc1,
+            *const c_void,
+            *mut c_void,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiCreateScHwnd = unsafe extern "system" fn(
+            *mut GuestComObject,
+            *mut GuestComObject,
+            u64,
+            *const DxgiSwapChainDesc1,
+            *const c_void,
+            *mut c_void,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type AbiSetFs =
+            unsafe extern "win64" fn(*mut GuestComObject, i32, *mut GuestComObject) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiSetFs =
+            unsafe extern "system" fn(*mut GuestComObject, i32, *mut GuestComObject) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type AbiGetFs = unsafe extern "win64" fn(
+            *mut GuestComObject,
+            *mut i32,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiGetFs = unsafe extern "system" fn(
+            *mut GuestComObject,
+            *mut i32,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type AbiGetFsDesc =
+            unsafe extern "win64" fn(*mut GuestComObject, *mut DxgiSwapChainFullscreenDesc) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiGetFsDesc =
+            unsafe extern "system" fn(*mut GuestComObject, *mut DxgiSwapChainFullscreenDesc) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type AbiGetDesc1 =
+            unsafe extern "win64" fn(*mut GuestComObject, *mut DxgiSwapChainDesc1) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiGetDesc1 =
+            unsafe extern "system" fn(*mut GuestComObject, *mut DxgiSwapChainDesc1) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type AbiCheckFeat =
+            unsafe extern "win64" fn(*mut GuestComObject, u32, *mut c_void, u32) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiCheckFeat =
+            unsafe extern "system" fn(*mut GuestComObject, u32, *mut c_void, u32) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type AbiCq = unsafe extern "win64" fn(
+            *mut GuestComObject,
+            *const D3d12CommandQueueDesc,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiCq = unsafe extern "system" fn(
+            *mut GuestComObject,
+            *const D3d12CommandQueueDesc,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type AbiCa = unsafe extern "win64" fn(
+            *mut GuestComObject,
+            u32,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiCa = unsafe extern "system" fn(
+            *mut GuestComObject,
+            u32,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type AbiCl = unsafe extern "win64" fn(
+            *mut GuestComObject,
+            u32,
+            u32,
+            *mut GuestComObject,
+            *mut GuestComObject,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiCl = unsafe extern "system" fn(
+            *mut GuestComObject,
+            u32,
+            u32,
+            *mut GuestComObject,
+            *mut GuestComObject,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type AbiComm = unsafe extern "win64" fn(
+            *mut GuestComObject,
+            *const D3d12HeapProperties,
+            u32,
+            *const D3d12ResourceDesc,
+            u32,
+            *const c_void,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiComm = unsafe extern "system" fn(
+            *mut GuestComObject,
+            *const D3d12HeapProperties,
+            u32,
+            *const D3d12ResourceDesc,
+            u32,
+            *const c_void,
+            *const Guid,
+            *mut *mut GuestComObject,
+        ) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type AbiGetVa = unsafe extern "win64" fn(*mut GuestComObject) -> u64;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiGetVa = unsafe extern "system" fn(*mut GuestComObject) -> u64;
+        #[cfg(target_arch = "x86_64")]
+        type AbiBarrier =
+            unsafe extern "win64" fn(*mut GuestComObject, u32, *const D3d12BarrierGroup);
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiBarrier =
+            unsafe extern "system" fn(*mut GuestComObject, u32, *const D3d12BarrierGroup);
+        #[cfg(target_arch = "x86_64")]
+        type AbiFillBuffers =
+            unsafe extern "win64" fn(*mut GuestComObject, u32, *const D3d12FillBufferDesc);
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiFillBuffers =
+            unsafe extern "system" fn(*mut GuestComObject, u32, *const D3d12FillBufferDesc);
+        #[cfg(target_arch = "x86_64")]
+        type AbiClearTex =
+            unsafe extern "win64" fn(*mut GuestComObject, u32, *const D3d12ClearTextureDesc);
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiClearTex =
+            unsafe extern "system" fn(*mut GuestComObject, u32, *const D3d12ClearTextureDesc);
+        #[cfg(target_arch = "x86_64")]
+        type AbiPrebuild = unsafe extern "win64" fn(
+            *mut GuestComObject,
+            *const D3d12BuildRaytracingAsInputs,
+            *mut D3d12RaytracingAsPrebuildInfo,
+        );
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiPrebuild = unsafe extern "system" fn(
+            *mut GuestComObject,
+            *const D3d12BuildRaytracingAsInputs,
+            *mut D3d12RaytracingAsPrebuildInfo,
+        );
+        #[cfg(target_arch = "x86_64")]
+        type AbiBuildAs = unsafe extern "win64" fn(
+            *mut GuestComObject,
+            *const D3d12BuildRaytracingAsDesc,
+            u32,
+            *const c_void,
+        );
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiBuildAs = unsafe extern "system" fn(
+            *mut GuestComObject,
+            *const D3d12BuildRaytracingAsDesc,
+            u32,
+            *const c_void,
+        );
+        #[cfg(target_arch = "x86_64")]
+        type AbiQi =
+            unsafe extern "win64" fn(*mut GuestComObject, *const Guid, *mut *mut c_void) -> i32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiQi =
+            unsafe extern "system" fn(*mut GuestComObject, *const Guid, *mut *mut c_void) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        type AbiRel = unsafe extern "win64" fn(*mut GuestComObject) -> u32;
+        #[cfg(not(target_arch = "x86_64"))]
+        type AbiRel = unsafe extern "system" fn(*mut GuestComObject) -> u32;
+
+        // 1. Decode RTS0 with D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND (0xFFFF_FFFF) cumulative offsets.
+        let mut rts = vec![0u8; 24 + 12 + 8 + 48];
+        rts[0..4].copy_from_slice(&1u32.to_le_bytes()); // v1.0
+        rts[4..8].copy_from_slice(&1u32.to_le_bytes()); // 1 param
+        rts[8..12].copy_from_slice(&24u32.to_le_bytes()); // params_off
+        let p = 24;
+        rts[p..p + 4].copy_from_slice(&0u32.to_le_bytes()); // DescriptorTable
+        rts[p + 4..p + 8].copy_from_slice(&0u32.to_le_bytes()); // VIS_ALL
+        rts[p + 8..p + 12].copy_from_slice(&36u32.to_le_bytes()); // payload_off
+        let tbl = 36;
+        rts[tbl..tbl + 4].copy_from_slice(&2u32.to_le_bytes()); // 2 ranges
+        rts[tbl + 4..tbl + 8].copy_from_slice(&44u32.to_le_bytes()); // ranges_off
+        for (i, (rt, num, base_reg)) in [(1u32, 2u32, 0u32), (0u32, 3u32, 1u32)].iter().enumerate()
+        {
+            let r = 44 + i * 20;
+            rts[r..r + 4].copy_from_slice(&rt.to_le_bytes());
+            rts[r + 4..r + 8].copy_from_slice(&num.to_le_bytes());
+            rts[r + 8..r + 12].copy_from_slice(&base_reg.to_le_bytes());
+            rts[r + 12..r + 16].copy_from_slice(&0u32.to_le_bytes());
+            rts[r + 16..r + 20].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // OFFSET_APPEND
+        }
+        let parsed = decode_rts0_payload(&rts).expect("decode RTS0 OFFSET_APPEND");
+        assert_eq!(parsed.params.len(), 1);
+        match &parsed.params[0] {
+            ParsedRootParam::DescriptorTable { ranges, .. } => {
+                assert_eq!(ranges[0].offset_in_table, 0);
+                assert_eq!(ranges[1].offset_in_table, 2);
+            }
+            _ => panic!("expected descriptor table"),
+        }
+
+        let rec = FlightRecorder::new(ProvenanceMetadata::new(
+            "d3d12-entry58-test",
+            "AnotherLayer",
+            "test",
+            HostCpuFeatures::default(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+        let sim = SimulatedRhiDevice::vulkan_baseline(
+            "AnotherLayer Simulated Adapter",
+            8 * 1024 * 1024 * 1024,
+        );
+        let caps = sim.capabilities().clone();
+        let budget = sim.query_memory_budget().unwrap();
+        let bridge = D3D12ComBridge::new(caps, budget, None, None, rec).expect("bridge");
+        unsafe {
+            let factory = bridge.create_dxgi_factory4();
+            let dev = bridge.create_d3d12_device();
+            let f_cq: AbiCq = vslot(dev, 8);
+            let mut q = ptr::null_mut();
+            assert_eq!(
+                f_cq(
+                    dev,
+                    &D3d12CommandQueueDesc::default(),
+                    &IID_ID3D12_COMMAND_QUEUE,
+                    &mut q
+                ),
+                S_OK
+            );
+
+            // 2. MakeWindowAssociation + SetFullscreenState + GetFullscreenState + GetFullscreenDesc
+            let f_mk_assoc: AbiMakeAssoc = vslot(factory, 8);
+            let f_gt_assoc: AbiGetAssoc = vslot(factory, 9);
+            assert_eq!(f_mk_assoc(factory, 0xCAFE_u64, 0x1), S_OK);
+            let mut got_hwnd = 0u64;
+            assert_eq!(f_gt_assoc(factory, &mut got_hwnd), S_OK);
+            assert_eq!(got_hwnd, 0xCAFE_u64);
+
+            let sc_desc = DxgiSwapChainDesc1 {
+                width: 320,
+                height: 240,
+                format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                buffer_count: 2,
+                ..Default::default()
+            };
+            let f_sc: AbiCreateScHwnd = vslot(factory, 15);
+            let mut sc = ptr::null_mut();
+            assert_eq!(
+                f_sc(
+                    factory,
+                    q,
+                    0xCAFE_u64,
+                    &sc_desc,
+                    ptr::null(),
+                    ptr::null_mut(),
+                    &mut sc
+                ),
+                S_OK
+            );
+            let f_set_fs: AbiSetFs = vslot(sc, 10);
+            let f_get_fs: AbiGetFs = vslot(sc, 11);
+            let f_get_desc1: AbiGetDesc1 = vslot(sc, 18);
+            let f_get_fs_desc: AbiGetFsDesc = vslot(sc, 19);
+            assert_eq!(f_set_fs(sc, 1, ptr::null_mut()), S_OK);
+            let mut is_fs = 0i32;
+            let mut fs_out = ptr::null_mut();
+            assert_eq!(f_get_fs(sc, &mut is_fs, &mut fs_out), S_OK);
+            assert_eq!(is_fs, 1);
+            assert!(!fs_out.is_null());
+            let mut fs_desc = DxgiSwapChainFullscreenDesc::default();
+            assert_eq!(f_get_fs_desc(sc, &mut fs_desc), S_OK);
+            assert_eq!(fs_desc.windowed, 0);
+            let mut out_d1 = DxgiSwapChainDesc1::default();
+            assert_eq!(f_get_desc1(sc, &mut out_d1), S_OK);
+            assert_eq!(out_d1.width, 320);
+
+            // 3. CheckFeatureSupport(63 AsyncCommands == NATIVE 2) + Options12(41 EnhancedBarriers == 1)
+            let f_chk: AbiCheckFeat = vslot(dev, 13);
+            let mut async_tier = 0u32;
+            assert_eq!(
+                f_chk(
+                    dev,
+                    63,
+                    (&raw mut async_tier).cast(),
+                    size_of::<u32>() as u32
+                ),
+                S_OK
+            );
+            assert_eq!(async_tier, 2);
+            let mut opts12 = [0u32; 4];
+            assert_eq!(f_chk(dev, 41, opts12.as_mut_ptr().cast(), 16), S_OK);
+            assert_eq!(opts12[1], 1);
+
+            // 4. ID3D12GraphicsCommandList12 + >64 EnhancedBarriers + FillBuffers + ClearTexture + AABB BLAS
+            let f_ca: AbiCa = vslot(dev, 9);
+            let f_cl: AbiCl = vslot(dev, 12);
+            let mut ca = ptr::null_mut();
+            let mut cl = ptr::null_mut();
+            assert_eq!(f_ca(dev, 0, &IID_ID3D12_COMMAND_ALLOCATOR, &mut ca), S_OK);
+            assert_eq!(
+                f_cl(
+                    dev,
+                    0,
+                    0,
+                    ca,
+                    ptr::null_mut(),
+                    &IID_ID3D12_GRAPHICS_COMMAND_LIST,
+                    &mut cl
+                ),
+                S_OK
+            );
+            let mut cl12_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                vslot::<AbiQi>(cl, 0)(cl, &IID_ID3D12_GRAPHICS_COMMAND_LIST12, &mut cl12_raw),
+                S_OK
+            );
+            let cl12 = cl12_raw.cast::<GuestComObject>();
+
+            let f_comm: AbiComm = vslot(dev, 27);
+            let mut buf = ptr::null_mut();
+            let mut tex = ptr::null_mut();
+            let mut blas = ptr::null_mut();
+            let mut scratch = ptr::null_mut();
+            assert_eq!(
+                f_comm(
+                    dev,
+                    &D3d12HeapProperties {
+                        kind: 1,
+                        ..Default::default()
+                    },
+                    0,
+                    &D3d12ResourceDesc {
+                        dimension: 1,
+                        width: 256,
+                        height: 1,
+                        depth_or_array_size: 1,
+                        mip_levels: 1,
+                        layout: 1,
+                        ..Default::default()
+                    },
+                    0,
+                    ptr::null(),
+                    &IID_ID3D12_RESOURCE,
+                    &mut buf
+                ),
+                S_OK
+            );
+            assert_eq!(
+                f_comm(
+                    dev,
+                    &D3d12HeapProperties {
+                        kind: 1,
+                        ..Default::default()
+                    },
+                    0,
+                    &D3d12ResourceDesc {
+                        dimension: 3,
+                        width: 16,
+                        height: 16,
+                        depth_or_array_size: 1,
+                        mip_levels: 1,
+                        format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        sample_desc: DxgiSampleDesc {
+                            count: 1,
+                            quality: 0
+                        },
+                        ..Default::default()
+                    },
+                    0,
+                    ptr::null(),
+                    &IID_ID3D12_RESOURCE,
+                    &mut tex
+                ),
+                S_OK
+            );
+            assert_eq!(
+                f_comm(
+                    dev,
+                    &D3d12HeapProperties {
+                        kind: 1,
+                        ..Default::default()
+                    },
+                    0,
+                    &D3d12ResourceDesc {
+                        dimension: 1,
+                        width: 8192,
+                        height: 1,
+                        depth_or_array_size: 1,
+                        mip_levels: 1,
+                        layout: 1,
+                        ..Default::default()
+                    },
+                    0,
+                    ptr::null(),
+                    &IID_ID3D12_RESOURCE,
+                    &mut blas
+                ),
+                S_OK
+            );
+            assert_eq!(
+                f_comm(
+                    dev,
+                    &D3d12HeapProperties {
+                        kind: 1,
+                        ..Default::default()
+                    },
+                    0,
+                    &D3d12ResourceDesc {
+                        dimension: 1,
+                        width: 8192,
+                        height: 1,
+                        depth_or_array_size: 1,
+                        mip_levels: 1,
+                        layout: 1,
+                        ..Default::default()
+                    },
+                    0,
+                    ptr::null(),
+                    &IID_ID3D12_RESOURCE,
+                    &mut scratch
+                ),
+                S_OK
+            );
+
+            let barriers = vec![
+                D3d12TextureBarrier {
+                    sync_before: 0,
+                    sync_after: 1,
+                    access_before: 0,
+                    access_after: 1,
+                    layout_before: 0,
+                    layout_after: 2,
+                    p_resource: tex,
+                    subresources: [0; 6],
+                    flags: 0,
+                };
+                128
+            ];
+            let grp = D3d12BarrierGroup {
+                kind: 1, // TEXTURE
+                num_barriers: 128,
+                p_barriers: barriers.as_ptr().cast(),
+            };
+            let f_barrier: AbiBarrier = vslot(cl12, 80);
+            f_barrier(cl12, 1, &grp);
+
+            let f_fill: AbiFillBuffers = vslot(cl12, 97);
+            let fill_d = D3d12FillBufferDesc {
+                p_buffer: buf,
+                offset: 0,
+                fill_value: [0x1234_5678, 0, 0, 0],
+                format: 42,
+                raw_pattern_size_in_bytes: 4,
+                repeat_count: 16,
+            };
+            f_fill(cl12, 1, &fill_d);
+
+            let f_clear_tex: AbiClearTex = vslot(cl12, 96);
+            let clr_d = D3d12ClearTextureDesc {
+                p_texture: tex,
+                subresource_index: 0,
+                clear_value: [10, 20, 30, 40],
+                format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                p_region: ptr::null(),
+            };
+            f_clear_tex(cl12, 1, &clr_d);
+
+            // AABB procedural geometry BLAS prebuild & build
+            let f_va: AbiGetVa = vslot(buf, 11);
+            let buf_va = f_va(buf);
+            let blas_va = f_va(blas);
+            let scratch_va = f_va(scratch);
+            let aabb_geom = D3d12RaytracingGeometryDesc {
+                kind: 1, // PROCEDURAL_PRIMITIVE_AABBS
+                flags: 1,
+                triangles: D3d12RaytracingGeometryTrianglesDesc {
+                    transform3x4: 2, // AABBCount
+                    index_format: buf_va as u32,
+                    vertex_format: (buf_va >> 32) as u32,
+                    index_count: 24, // StrideInBytes
+                    vertex_count: 0,
+                    index_buffer: 0,
+                    vertex_buffer_start: 0,
+                    vertex_buffer_stride: 0,
+                },
+            };
+            let aabb_inputs = D3d12BuildRaytracingAsInputs {
+                kind: 1,
+                flags: 4,
+                num_descs: 1,
+                descs_layout: 0,
+                instance_descs_or_ptr: (&raw const aabb_geom) as u64,
+            };
+            let mut pre = D3d12RaytracingAsPrebuildInfo::default();
+            let f_pre: AbiPrebuild = vslot(dev, 63);
+            f_pre(dev, &aabb_inputs, &mut pre);
+            assert!(pre.result_data_max_size_in_bytes >= 256);
+
+            let build_d = D3d12BuildRaytracingAsDesc {
+                dst_as_data: blas_va,
+                inputs: aabb_inputs,
+                src_as_data: 0,
+                scratch_as_data: scratch_va,
+            };
+            let f_build: AbiBuildAs = vslot(cl12, 72);
+            f_build(cl12, &build_d, 0, ptr::null());
+
+            let st = bridge.state.lock().unwrap();
+            let ops = &st.cmd_lists.get(&(*cl).id).unwrap().ops;
+            let barrier_count = ops
+                .iter()
+                .filter(|op| matches!(op, RecordedD3d12Op::Barrier { .. }))
+                .count();
+            assert_eq!(barrier_count, 128);
+            assert!(ops
+                .iter()
+                .any(|op| matches!(op, RecordedD3d12Op::FillBuffer { .. })));
+            assert!(ops
+                .iter()
+                .any(|op| matches!(op, RecordedD3d12Op::ClearTextureRegion { .. })));
+            let saw_aabb = ops.iter().any(|op| {
+                matches!(
+                    op,
+                    RecordedD3d12Op::BuildRaytracingAs {
+                        inputs: RecordedRtAsInputs::BottomLevel(geoms),
+                        ..
+                    } if matches!(geoms.as_slice(), [RecordedRtGeom::Aabbs(a)] if a.aabb_count == 2 && a.aabb_stride == 24)
+                )
+            });
+            assert!(saw_aabb);
+            drop(st);
+
+            let f_rel: AbiRel = vslot(dev, 2);
+            for o in [
+                scratch, blas, tex, buf, cl12, cl, ca, fs_out, sc, q, dev, factory,
             ] {
                 f_rel(o);
             }

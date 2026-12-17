@@ -263,6 +263,15 @@ pub(super) struct VkImageCopy {
 }
 
 #[repr(C)]
+pub(super) struct VkImageResolve {
+    pub src_subresource: VkImageSubresourceLayers,
+    pub src_offset: [i32; 3],
+    pub dst_subresource: VkImageSubresourceLayers,
+    pub dst_offset: [i32; 3],
+    pub extent: [u32; 3],
+}
+
+#[repr(C)]
 pub(super) struct VkClearDepthStencilValue {
     pub depth: f32,
     pub stencil: u32,
@@ -525,6 +534,17 @@ pub(super) type FnGetImageSparseMemoryRequirements =
     unsafe extern "system" fn(VkDevice, VkImage, *mut u32, *mut VkSparseImageMemoryRequirements);
 pub(super) type FnQueueBindSparse =
     unsafe extern "system" fn(VkQueue, u32, *const VkBindSparseInfo, VkFence) -> VkResult;
+pub(super) type FnCmdFillBuffer =
+    unsafe extern "system" fn(VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, u32);
+pub(super) type FnCmdResolveImage = unsafe extern "system" fn(
+    VkCommandBuffer,
+    VkImage,
+    u32,
+    VkImage,
+    u32,
+    u32,
+    *const VkImageResolve,
+);
 
 pub(super) struct D3d12VkFns {
     pub create_sampler: FnCreateSampler,
@@ -553,6 +573,8 @@ pub(super) struct D3d12VkFns {
     pub cmd_dispatch: FnCmdDispatch,
     pub cmd_dispatch_indirect: FnCmdDispatchIndirect,
     pub cmd_copy_image: FnCmdCopyImage,
+    pub cmd_resolve_image: FnCmdResolveImage,
+    pub cmd_fill_buffer: FnCmdFillBuffer,
     pub cmd_clear_depth_stencil_image: FnCmdClearDepthStencilImage,
     pub cmd_draw_indirect: FnCmdDrawIndexedIndirect,
     pub cmd_draw_indexed_indirect: FnCmdDrawIndexedIndirect,
@@ -613,6 +635,8 @@ impl D3d12VkFns {
             cmd_dispatch: device_proc(gdpa, dev, b"vkCmdDispatch\0")?,
             cmd_dispatch_indirect: device_proc(gdpa, dev, b"vkCmdDispatchIndirect\0")?,
             cmd_copy_image: device_proc(gdpa, dev, b"vkCmdCopyImage\0")?,
+            cmd_resolve_image: device_proc(gdpa, dev, b"vkCmdResolveImage\0")?,
+            cmd_fill_buffer: device_proc(gdpa, dev, b"vkCmdFillBuffer\0")?,
             cmd_clear_depth_stencil_image: device_proc(
                 gdpa,
                 dev,
@@ -675,9 +699,11 @@ pub(super) fn dxgi_to_vk_image_format(dxgi_format: u32, is_depth: bool) -> u32 {
     match dxgi_format {
         28 => VK_FORMAT_R8G8B8A8_UNORM,
         29 => VK_FORMAT_R8G8B8A8_SRGB,
+        30 => 41, // VK_FORMAT_R8G8B8A8_UINT
         87 => VK_FORMAT_B8G8R8A8_UNORM,
         91 => 50, // VK_FORMAT_B8G8R8A8_SRGB
         10 => VK_FORMAT_R16G16B16A16_SFLOAT,
+        16 => 103, // VK_FORMAT_R32G32_SFLOAT
         24 => 64,  // VK_FORMAT_A2B10G10R10_UNORM_PACK32
         25 => 68,  // VK_FORMAT_A2B10G10R10_UINT_PACK32
         26 => 122, // VK_FORMAT_B10G11R11_UFLOAT_PACK32
@@ -687,6 +713,8 @@ pub(super) fn dxgi_to_vk_image_format(dxgi_format: u32, is_depth: bool) -> u32 {
         61 => 9,   // VK_FORMAT_R8_UNORM
         62 => 13,  // VK_FORMAT_R8_UINT
         2 => VK_FORMAT_R32G32B32A32_SFLOAT,
+        3 => 107, // VK_FORMAT_R32G32B32A32_UINT
+        4 => 108, // VK_FORMAT_R32G32B32A32_SINT
         39 | 41 => VK_FORMAT_R32_SFLOAT,
         40 | 44 | 45 => VK_FORMAT_D32_SFLOAT,
         42 => VK_FORMAT_R32_UINT,
@@ -705,6 +733,93 @@ pub(super) fn dxgi_to_vk_image_format(dxgi_format: u32, is_depth: bool) -> u32 {
         97 | 98 => 145, // VK_FORMAT_BC7_UNORM_BLOCK
         99 => 146,      // VK_FORMAT_BC7_SRGB_BLOCK
         _ => VK_FORMAT_R8G8B8A8_UNORM,
+    }
+}
+
+fn f32_to_f16_bits(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x7f_ffff;
+    if exp == 0xff {
+        if mant == 0 {
+            return sign | 0x7c00;
+        }
+        return sign | 0x7e00 | ((mant >> 13) as u16).max(1);
+    }
+    let unbiased = exp - 127;
+    if unbiased < -14 {
+        return sign;
+    }
+    if unbiased > 15 {
+        return sign | 0x7c00;
+    }
+    let h_exp = ((unbiased + 15) as u16) << 10;
+    let h_mant = (mant >> 13) as u16;
+    sign | h_exp | h_mant
+}
+
+pub(super) fn encode_dxgi_clear_texel(dxgi_format: u32, color_bits: [u32; 4]) -> Vec<u8> {
+    let f = [
+        f32::from_bits(color_bits[0]),
+        f32::from_bits(color_bits[1]),
+        f32::from_bits(color_bits[2]),
+        f32::from_bits(color_bits[3]),
+    ];
+    let unorm8 = |v: f32| -> u8 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 };
+    let unorm16 = |v: f32| -> u16 { (v.clamp(0.0, 1.0) * 65535.0).round() as u16 };
+    match dxgi_format {
+        2..=4 => color_bits.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        6..=8 => color_bits[..3]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect(),
+        10 => f
+            .iter()
+            .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
+            .collect(),
+        11 => f.iter().flat_map(|&v| unorm16(v).to_le_bytes()).collect(),
+        12..=14 => color_bits
+            .iter()
+            .flat_map(|&w| (w as u16).to_le_bytes())
+            .collect(),
+        16..=18 => color_bits[..2]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect(),
+        24 => {
+            let r = (f[0].clamp(0.0, 1.0) * 1023.0).round() as u32;
+            let g = (f[1].clamp(0.0, 1.0) * 1023.0).round() as u32;
+            let b = (f[2].clamp(0.0, 1.0) * 1023.0).round() as u32;
+            let a = (f[3].clamp(0.0, 1.0) * 3.0).round() as u32;
+            (r | (g << 10) | (b << 20) | (a << 30))
+                .to_le_bytes()
+                .to_vec()
+        }
+        28 | 29 => vec![unorm8(f[0]), unorm8(f[1]), unorm8(f[2]), unorm8(f[3])],
+        30 => vec![
+            color_bits[0] as u8,
+            color_bits[1] as u8,
+            color_bits[2] as u8,
+            color_bits[3] as u8,
+        ],
+        87 | 91 => vec![unorm8(f[2]), unorm8(f[1]), unorm8(f[0]), unorm8(f[3])],
+        34 => f[..2]
+            .iter()
+            .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
+            .collect(),
+        35 => f[..2]
+            .iter()
+            .flat_map(|&v| unorm16(v).to_le_bytes())
+            .collect(),
+        39..=45 => color_bits[0].to_le_bytes().to_vec(),
+        49 => vec![unorm8(f[0]), unorm8(f[1])],
+        54 => f32_to_f16_bits(f[0]).to_le_bytes().to_vec(),
+        56 => unorm16(f[0]).to_le_bytes().to_vec(),
+        57 | 59 => (color_bits[0] as u16).to_le_bytes().to_vec(),
+        61 => vec![unorm8(f[0])],
+        62 | 64 => vec![color_bits[0] as u8],
+        _ => vec![unorm8(f[0]), unorm8(f[1]), unorm8(f[2]), unorm8(f[3])],
     }
 }
 
@@ -728,12 +843,12 @@ pub(super) fn dxgi_to_vk_vertex_format(dxgi_format: u32) -> u32 {
 
 pub(super) fn dxgi_format_byte_size(dxgi_format: u32) -> u32 {
     match dxgi_format {
-        2 => 16,
-        6 => 12,
-        10 | 16 | 17 => 8,
-        24 | 25 | 26 | 28 | 29 | 34 | 39 | 40 | 41 | 42 | 44 | 45 | 87 | 91 => 4,
-        49 | 54 | 57 => 2,
-        61 | 62 => 1,
+        2..=4 => 16,
+        6..=8 => 12,
+        10..=18 => 8,
+        24..=31 | 34..=45 | 87 | 91 => 4,
+        49 | 54..=59 => 2,
+        61..=65 => 1,
         _ => 4,
     }
 }

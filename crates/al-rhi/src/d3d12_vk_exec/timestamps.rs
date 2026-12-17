@@ -555,7 +555,35 @@ impl D3d12VkExecutor {
         qh.written[slot] = true;
     }
 
-    pub(super) fn record_resolve_occlusion_queries(
+    pub(super) fn can_resolve_queries_on_gpu(
+        &self,
+        query_heap_id: u64,
+        start_index: u32,
+        num_queries: u32,
+        dst_res_id: u64,
+        device_local_only: bool,
+        valid_bits: u32,
+    ) -> bool {
+        if num_queries == 0 || valid_bits == 0 {
+            return false;
+        }
+        let Some(qh) = self.query_heaps.get(&query_heap_id) else {
+            return false;
+        };
+        if qh.pool == VK_NULL_HANDLE {
+            return false;
+        }
+        let Some(dst_buf) = self.buffers.get(&dst_res_id) else {
+            return false;
+        };
+        if device_local_only && dst_buf.host_visible {
+            return false;
+        }
+        let end = (start_index as usize).saturating_add(num_queries as usize);
+        end <= qh.count as usize && qh.written[start_index as usize..end].iter().all(|&w| w)
+    }
+
+    pub(super) fn record_resolve_queries_to_buffer(
         &self,
         vk_cmd: VkCommandBuffer,
         query_heap_id: u64,

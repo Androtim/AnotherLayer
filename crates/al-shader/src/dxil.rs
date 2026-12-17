@@ -220,13 +220,21 @@ const DXOP_WAVE_ALL_BIT_COUNT: u32 = 135;
 const DXOP_WAVE_PREFIX_BIT_COUNT: u32 = 136;
 const DXOP_RAW_BUFFER_LOAD: u32 = 139;
 const DXOP_RAW_BUFFER_STORE: u32 = 140;
+const DXOP_INSTANCE_ID: u32 = 142;
+const DXOP_HIT_KIND: u32 = 143;
+const DXOP_RAY_FLAGS: u32 = 144;
 const DXOP_DISPATCH_RAYS_INDEX: u32 = 145;
 const DXOP_DISPATCH_RAYS_DIMENSIONS: u32 = 146;
 const DXOP_WORLD_RAY_ORIGIN: u32 = 147;
 const DXOP_WORLD_RAY_DIRECTION: u32 = 148;
+const DXOP_OBJECT_RAY_ORIGIN: u32 = 149;
+const DXOP_OBJECT_RAY_DIRECTION: u32 = 150;
+const DXOP_OBJECT_TO_WORLD: u32 = 151;
+const DXOP_WORLD_TO_OBJECT: u32 = 152;
 const DXOP_RAY_TMIN: u32 = 153;
 const DXOP_RAY_TCURRENT: u32 = 154;
 const DXOP_TRACE_RAY: u32 = 157;
+const DXOP_REPORT_HIT: u32 = 158;
 const DXOP_CREATE_HANDLE_FOR_LIB: u32 = 160;
 const DXOP_PRIMITIVE_INDEX: u32 = 161;
 const DXOP_SET_MESH_OUTPUT_COUNTS: u32 = 168;
@@ -254,6 +262,7 @@ const OP_TYPE_BOOL: u16 = 20;
 const OP_TYPE_INT: u16 = 21;
 const OP_TYPE_FLOAT: u16 = 22;
 const OP_TYPE_VECTOR: u16 = 23;
+const OP_TYPE_MATRIX: u16 = 24;
 const OP_TYPE_IMAGE: u16 = 25;
 const OP_TYPE_SAMPLER: u16 = 26;
 const OP_TYPE_SAMPLED_IMAGE: u16 = 27;
@@ -374,6 +383,7 @@ const OP_GROUP_NON_UNIFORM_QUAD_SWAP: u16 = 366;
 const OP_TRACE_RAY_KHR: u16 = 4445;
 const OP_EMIT_MESH_TASKS_EXT: u16 = 5294;
 const OP_SET_MESH_OUTPUTS_EXT: u16 = 5295;
+const OP_REPORT_INTERSECTION_KHR: u16 = 5334;
 const OP_TYPE_ACCELERATION_STRUCTURE_KHR: u16 = 5341;
 
 const GLSL_ROUND_EVEN: u32 = 2;
@@ -493,8 +503,15 @@ const BUILTIN_LAUNCH_ID_KHR: u32 = 5319;
 const BUILTIN_LAUNCH_SIZE_KHR: u32 = 5320;
 const BUILTIN_WORLD_RAY_ORIGIN_KHR: u32 = 5321;
 const BUILTIN_WORLD_RAY_DIRECTION_KHR: u32 = 5322;
+const BUILTIN_OBJECT_RAY_ORIGIN_KHR: u32 = 5323;
+const BUILTIN_OBJECT_RAY_DIRECTION_KHR: u32 = 5324;
 const BUILTIN_RAY_TMIN_KHR: u32 = 5325;
 const BUILTIN_RAY_TMAX_KHR: u32 = 5326;
+const BUILTIN_INSTANCE_CUSTOM_INDEX_KHR: u32 = 5327;
+const BUILTIN_OBJECT_TO_WORLD_KHR: u32 = 5330;
+const BUILTIN_WORLD_TO_OBJECT_KHR: u32 = 5331;
+const BUILTIN_HIT_KIND_KHR: u32 = 5333;
+const BUILTIN_INCOMING_RAY_FLAGS_KHR: u32 = 5351;
 
 const SCOPE_DEVICE: u32 = 1;
 const SCOPE_WORKGROUP: u32 = 2;
@@ -4311,6 +4328,7 @@ struct DxilSpirvCtx<'a> {
     t_sampler: u32,
     t_sampled_img2d: u32,
     t_accel: Option<u32>,
+    t_mat4x3f32: Option<u32>,
     u32_consts: BTreeMap<u32, u32>,
     i32_consts: BTreeMap<u32, u32>,
     f32_consts: BTreeMap<u32, u32>,
@@ -4353,9 +4371,17 @@ struct DxilSpirvCtx<'a> {
     in_launch_size: Option<u32>,
     in_world_ray_origin: Option<u32>,
     in_world_ray_direction: Option<u32>,
+    in_object_ray_origin: Option<u32>,
+    in_object_ray_direction: Option<u32>,
+    in_object_to_world: Option<u32>,
+    in_world_to_object: Option<u32>,
     in_ray_tmin: Option<u32>,
     in_ray_tmax: Option<u32>,
     in_primitive_id: Option<u32>,
+    in_ray_flags: Option<u32>,
+    in_hit_kind: Option<u32>,
+    in_instance_id_custom: Option<u32>,
+    out_hit_attr_var: Option<(u32, u32)>,
     out_shadows: BTreeMap<u32, u32>, // loc -> Function vec4 variable written during shader, copied before return
 
     val_map: BTreeMap<usize, DxilLoweredVal>,
@@ -4445,6 +4471,7 @@ impl<'a> DxilSpirvCtx<'a> {
             t_sampler,
             t_sampled_img2d,
             t_accel: None,
+            t_mat4x3f32: None,
             u32_consts: BTreeMap::new(),
             i32_consts: BTreeMap::new(),
             f32_consts: BTreeMap::new(),
@@ -4485,9 +4512,17 @@ impl<'a> DxilSpirvCtx<'a> {
             in_launch_size: None,
             in_world_ray_origin: None,
             in_world_ray_direction: None,
+            in_object_ray_origin: None,
+            in_object_ray_direction: None,
+            in_object_to_world: None,
+            in_world_to_object: None,
             in_ray_tmin: None,
             in_ray_tmax: None,
             in_primitive_id: None,
+            in_ray_flags: None,
+            in_hit_kind: None,
+            in_instance_id_custom: None,
+            out_hit_attr_var: None,
             out_shadows: BTreeMap::new(),
             val_map: BTreeMap::new(),
             phi_vars: BTreeMap::new(),
@@ -4972,12 +5007,20 @@ impl<'a> DxilSpirvCtx<'a> {
         let mut uses_launch_size = false;
         let mut uses_world_origin = false;
         let mut uses_world_dir = false;
+        let mut uses_object_origin = false;
+        let mut uses_object_dir = false;
+        let mut uses_object_to_world = false;
+        let mut uses_world_to_object = false;
         let mut uses_ray_tmin = false;
         let mut uses_ray_tmax = false;
         let mut uses_prim_id = false;
+        let mut uses_ray_flags = false;
+        let mut uses_hit_kind = false;
+        let mut uses_instance_id_custom = false;
         let mut uses_trace_ray = false;
         let mut uses_tex_store = false;
         let mut payload_alloca_ids: BTreeSet<usize> = BTreeSet::new();
+        let mut hit_attr_pointee: Option<usize> = None;
         let mut task_payload_globals: BTreeSet<usize> = BTreeSet::new();
         let mut mesh_payload_pointee: Option<usize> = None;
         let mut gep_roots: BTreeMap<usize, usize> = BTreeMap::new();
@@ -5013,12 +5056,38 @@ impl<'a> DxilSpirvCtx<'a> {
                         uses_world_origin = true;
                     } else if op_scan == DXOP_WORLD_RAY_DIRECTION {
                         uses_world_dir = true;
+                    } else if op_scan == DXOP_OBJECT_RAY_ORIGIN {
+                        uses_object_origin = true;
+                    } else if op_scan == DXOP_OBJECT_RAY_DIRECTION {
+                        uses_object_dir = true;
+                    } else if op_scan == DXOP_OBJECT_TO_WORLD {
+                        uses_object_to_world = true;
+                    } else if op_scan == DXOP_WORLD_TO_OBJECT {
+                        uses_world_to_object = true;
                     } else if op_scan == DXOP_RAY_TMIN {
                         uses_ray_tmin = true;
                     } else if op_scan == DXOP_RAY_TCURRENT {
                         uses_ray_tmax = true;
                     } else if op_scan == DXOP_PRIMITIVE_INDEX {
                         uses_prim_id = true;
+                    } else if op_scan == DXOP_RAY_FLAGS {
+                        uses_ray_flags = true;
+                    } else if op_scan == DXOP_HIT_KIND {
+                        uses_hit_kind = true;
+                    } else if op_scan == DXOP_INSTANCE_ID {
+                        uses_instance_id_custom = true;
+                    } else if op_scan == DXOP_REPORT_HIT {
+                        if hit_attr_pointee.is_none() {
+                            if let Some(&attr_arg) = args.get(3) {
+                                if let Some(val) = func.values.get(attr_arg) {
+                                    if let Some(LlvmType::Pointer { pointee, .. }) =
+                                        self.module.types.get(val.ty)
+                                    {
+                                        hit_attr_pointee = Some(*pointee);
+                                    }
+                                }
+                            }
+                        }
                     } else if op_scan == DXOP_TEXTURE_STORE {
                         uses_tex_store = true;
                     } else if op_scan == DXOP_DISPATCH_MESH {
@@ -5508,6 +5577,109 @@ impl<'a> DxilSpirvCtx<'a> {
                 self.in_primitive_id = Some(v);
                 iface_vars.push(v);
             }
+            if uses_object_origin {
+                let v = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.types_globals,
+                    OP_VARIABLE,
+                    &[ptr_in_v3f32, v, SC_INPUT],
+                );
+                self.spv
+                    .dec(v, DEC_BUILTIN, &[BUILTIN_OBJECT_RAY_ORIGIN_KHR]);
+                self.in_object_ray_origin = Some(v);
+                iface_vars.push(v);
+            }
+            if uses_object_dir {
+                let v = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.types_globals,
+                    OP_VARIABLE,
+                    &[ptr_in_v3f32, v, SC_INPUT],
+                );
+                self.spv
+                    .dec(v, DEC_BUILTIN, &[BUILTIN_OBJECT_RAY_DIRECTION_KHR]);
+                self.in_object_ray_direction = Some(v);
+                iface_vars.push(v);
+            }
+            if uses_object_to_world || uses_world_to_object {
+                let t_mat = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.types_globals,
+                    OP_TYPE_MATRIX,
+                    &[t_mat, self.t_v3f32, 4],
+                );
+                self.t_mat4x3f32 = Some(t_mat);
+                let ptr_in_mat = self.ptr_type(SC_INPUT, t_mat);
+                if uses_object_to_world {
+                    let v = self.spv.alloc();
+                    SpvEmitter::inst(
+                        &mut self.spv.types_globals,
+                        OP_VARIABLE,
+                        &[ptr_in_mat, v, SC_INPUT],
+                    );
+                    self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_OBJECT_TO_WORLD_KHR]);
+                    self.in_object_to_world = Some(v);
+                    iface_vars.push(v);
+                }
+                if uses_world_to_object {
+                    let v = self.spv.alloc();
+                    SpvEmitter::inst(
+                        &mut self.spv.types_globals,
+                        OP_VARIABLE,
+                        &[ptr_in_mat, v, SC_INPUT],
+                    );
+                    self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_WORLD_TO_OBJECT_KHR]);
+                    self.in_world_to_object = Some(v);
+                    iface_vars.push(v);
+                }
+            }
+            if uses_ray_flags {
+                let v = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.types_globals,
+                    OP_VARIABLE,
+                    &[ptr_in_u32, v, SC_INPUT],
+                );
+                self.spv
+                    .dec(v, DEC_BUILTIN, &[BUILTIN_INCOMING_RAY_FLAGS_KHR]);
+                self.in_ray_flags = Some(v);
+                iface_vars.push(v);
+            }
+            if uses_hit_kind {
+                let v = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.types_globals,
+                    OP_VARIABLE,
+                    &[ptr_in_u32, v, SC_INPUT],
+                );
+                self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_HIT_KIND_KHR]);
+                self.in_hit_kind = Some(v);
+                iface_vars.push(v);
+            }
+            if uses_instance_id_custom {
+                let v = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.types_globals,
+                    OP_VARIABLE,
+                    &[ptr_in_u32, v, SC_INPUT],
+                );
+                self.spv
+                    .dec(v, DEC_BUILTIN, &[BUILTIN_INSTANCE_CUSTOM_INDEX_KHR]);
+                self.in_instance_id_custom = Some(v);
+                iface_vars.push(v);
+            }
+            if let Some(attr_pt_ty) = hit_attr_pointee {
+                let attr_spv_ty = self.materialize_spv_type(attr_pt_ty);
+                let ptr_ty = self.ptr_type(SC_HIT_ATTRIBUTE_KHR, attr_spv_ty);
+                let var_id = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.types_globals,
+                    OP_VARIABLE,
+                    &[ptr_ty, var_id, SC_HIT_ATTRIBUTE_KHR],
+                );
+                iface_vars.push(var_id);
+                self.out_hit_attr_var = Some((var_id, attr_spv_ty));
+            }
         }
 
         if matches!(
@@ -5996,6 +6168,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 }
             }
         }
+        let mut next_payload_loc = 0u32;
         for blk in &func.blocks {
             for inst in blk {
                 if let IrInstruction::Alloca {
@@ -6011,7 +6184,8 @@ impl<'a> DxilSpirvCtx<'a> {
                             OP_VARIABLE,
                             &[ptr_ty, var_id, SC_RAY_PAYLOAD_KHR],
                         );
-                        self.spv.dec(var_id, DEC_LOCATION, &[0]);
+                        self.spv.dec(var_id, DEC_LOCATION, &[next_payload_loc]);
+                        next_payload_loc += 1;
                         iface_vars.push(var_id);
                         self.alloca_vars.insert(*res_id, (var_id, spv_ty));
                         self.val_map.insert(
@@ -7854,42 +8028,105 @@ impl<'a> DxilSpirvCtx<'a> {
                                 .and_then(|(v, p, m)| m.get(&reg).map(|&bo| (*v, *p, bo)))
                             {
                                 let c0 = self.const_u32(0);
-                                let eff_vec_idx = if (byte_off / 16) > 0 {
-                                    let off_c = self.const_u32(byte_off / 16);
-                                    let sum = self.spv.alloc();
+                                if byte_off % 16 == 0 {
+                                    let eff_vec_idx = if (byte_off / 16) > 0 {
+                                        let off_c = self.const_u32(byte_off / 16);
+                                        let sum = self.spv.alloc();
+                                        SpvEmitter::inst(
+                                            &mut self.spv.body,
+                                            OP_I_ADD,
+                                            &[self.t_u32, sum, vec_idx, off_c],
+                                        );
+                                        sum
+                                    } else {
+                                        vec_idx
+                                    };
+                                    let ptr = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_ACCESS_CHAIN,
+                                        &[ptr_v4, ptr, srb_var, c0, eff_vec_idx],
+                                    );
+                                    let v4u = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_LOAD,
+                                        &[self.t_v4u32, v4u, ptr],
+                                    );
+                                    for c in 0..4u32 {
+                                        let sc_u = self.spv.alloc();
+                                        SpvEmitter::inst(
+                                            &mut self.spv.body,
+                                            OP_COMPOSITE_EXTRACT,
+                                            &[self.t_u32, sc_u, v4u, c],
+                                        );
+                                        let sc = self.bitcast_to(elem_spv_ty, sc_u, self.t_u32);
+                                        comps.push(DxilLoweredVal::Scalar {
+                                            spv_id: sc,
+                                            spv_ty: elem_spv_ty,
+                                        });
+                                    }
+                                } else {
+                                    let ptr_u =
+                                        self.ptr_type(SC_SHADER_RECORD_BUFFER_KHR, self.t_u32);
+                                    let c4 = self.const_u32(4);
+                                    let base_dw = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_I_MUL,
+                                        &[self.t_u32, base_dw, vec_idx, c4],
+                                    );
+                                    let off_dw_c = self.const_u32(byte_off / 4);
+                                    let start_dw = self.spv.alloc();
                                     SpvEmitter::inst(
                                         &mut self.spv.body,
                                         OP_I_ADD,
-                                        &[self.t_u32, sum, vec_idx, off_c],
+                                        &[self.t_u32, start_dw, base_dw, off_dw_c],
                                     );
-                                    sum
-                                } else {
-                                    vec_idx
-                                };
-                                let ptr = self.spv.alloc();
-                                SpvEmitter::inst(
-                                    &mut self.spv.body,
-                                    OP_ACCESS_CHAIN,
-                                    &[ptr_v4, ptr, srb_var, c0, eff_vec_idx],
-                                );
-                                let v4u = self.spv.alloc();
-                                SpvEmitter::inst(
-                                    &mut self.spv.body,
-                                    OP_LOAD,
-                                    &[self.t_v4u32, v4u, ptr],
-                                );
-                                for c in 0..4u32 {
-                                    let sc_u = self.spv.alloc();
-                                    SpvEmitter::inst(
-                                        &mut self.spv.body,
-                                        OP_COMPOSITE_EXTRACT,
-                                        &[self.t_u32, sc_u, v4u, c],
-                                    );
-                                    let sc = self.bitcast_to(elem_spv_ty, sc_u, self.t_u32);
-                                    comps.push(DxilLoweredVal::Scalar {
-                                        spv_id: sc,
-                                        spv_ty: elem_spv_ty,
-                                    });
+                                    let c3 = self.const_u32(3);
+                                    for c in 0..4u32 {
+                                        let dw = if c == 0 {
+                                            start_dw
+                                        } else {
+                                            let cc = self.const_u32(c);
+                                            let d = self.spv.alloc();
+                                            SpvEmitter::inst(
+                                                &mut self.spv.body,
+                                                OP_I_ADD,
+                                                &[self.t_u32, d, start_dw, cc],
+                                            );
+                                            d
+                                        };
+                                        let v_idx = self.spv.alloc();
+                                        SpvEmitter::inst(
+                                            &mut self.spv.body,
+                                            OP_U_DIV,
+                                            &[self.t_u32, v_idx, dw, c4],
+                                        );
+                                        let lane = self.spv.alloc();
+                                        SpvEmitter::inst(
+                                            &mut self.spv.body,
+                                            OP_BITWISE_AND,
+                                            &[self.t_u32, lane, dw, c3],
+                                        );
+                                        let ptr = self.spv.alloc();
+                                        SpvEmitter::inst(
+                                            &mut self.spv.body,
+                                            OP_ACCESS_CHAIN,
+                                            &[ptr_u, ptr, srb_var, c0, v_idx, lane],
+                                        );
+                                        let sc_u = self.spv.alloc();
+                                        SpvEmitter::inst(
+                                            &mut self.spv.body,
+                                            OP_LOAD,
+                                            &[self.t_u32, sc_u, ptr],
+                                        );
+                                        let sc = self.bitcast_to(elem_spv_ty, sc_u, self.t_u32);
+                                        comps.push(DxilLoweredVal::Scalar {
+                                            spv_id: sc,
+                                            spv_ty: elem_spv_ty,
+                                        });
+                                    }
                                 }
                             } else if let Some(&(cb_var, ptr_v4)) = self.cb_vars.get(&reg) {
                                 let c0 = self.const_u32(0);
@@ -9259,7 +9496,9 @@ impl<'a> DxilSpirvCtx<'a> {
             DXOP_DISPATCH_RAYS_INDEX
             | DXOP_DISPATCH_RAYS_DIMENSIONS
             | DXOP_WORLD_RAY_ORIGIN
-            | DXOP_WORLD_RAY_DIRECTION => {
+            | DXOP_WORLD_RAY_DIRECTION
+            | DXOP_OBJECT_RAY_ORIGIN
+            | DXOP_OBJECT_RAY_DIRECTION => {
                 if let Some(rid) = res_id {
                     let comp = args
                         .get(1)
@@ -9275,7 +9514,13 @@ impl<'a> DxilSpirvCtx<'a> {
                         DXOP_WORLD_RAY_ORIGIN => {
                             (self.in_world_ray_origin, self.t_v3f32, self.t_f32)
                         }
-                        _ => (self.in_world_ray_direction, self.t_v3f32, self.t_f32),
+                        DXOP_WORLD_RAY_DIRECTION => {
+                            (self.in_world_ray_direction, self.t_v3f32, self.t_f32)
+                        }
+                        DXOP_OBJECT_RAY_ORIGIN => {
+                            (self.in_object_ray_origin, self.t_v3f32, self.t_f32)
+                        }
+                        _ => (self.in_object_ray_direction, self.t_v3f32, self.t_f32),
                     };
                     let val = if let Some(var_id) = vec_var {
                         let v3 = self.spv.alloc();
@@ -9287,6 +9532,49 @@ impl<'a> DxilSpirvCtx<'a> {
                             &[comp_ty, sc, v3, comp],
                         );
                         self.bitcast_to(spv_ty, sc, comp_ty)
+                    } else {
+                        let cu = self.const_u32(0);
+                        self.bitcast_to(spv_ty, cu, self.t_u32)
+                    };
+                    self.body_ops += 1;
+                    self.val_map.insert(
+                        rid,
+                        DxilLoweredVal::Scalar {
+                            spv_id: val,
+                            spv_ty,
+                        },
+                    );
+                }
+            }
+            DXOP_OBJECT_TO_WORLD | DXOP_WORLD_TO_OBJECT => {
+                if let Some(rid) = res_id {
+                    let (row_id, _) = self.resolve_val_scalar(
+                        args.get(1).copied().unwrap_or(0),
+                        func_values,
+                        Some(self.t_u32),
+                    );
+                    let (col_id, _) = self.resolve_val_scalar(
+                        args.get(2).copied().unwrap_or(0),
+                        func_values,
+                        Some(self.t_u32),
+                    );
+                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let mat_var = if opcode == DXOP_OBJECT_TO_WORLD {
+                        self.in_object_to_world
+                    } else {
+                        self.in_world_to_object
+                    };
+                    let val = if let Some(var_id) = mat_var {
+                        let ptr_in_f32 = self.ptr_type(SC_INPUT, self.t_f32);
+                        let elem_ptr = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.body,
+                            OP_ACCESS_CHAIN,
+                            &[ptr_in_f32, elem_ptr, var_id, col_id, row_id],
+                        );
+                        let f = self.spv.alloc();
+                        SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_f32, f, elem_ptr]);
+                        self.bitcast_to(spv_ty, f, self.t_f32)
                     } else {
                         let cu = self.const_u32(0);
                         self.bitcast_to(spv_ty, cu, self.t_u32)
@@ -9327,10 +9615,16 @@ impl<'a> DxilSpirvCtx<'a> {
                     );
                 }
             }
-            DXOP_PRIMITIVE_INDEX => {
+            DXOP_PRIMITIVE_INDEX | DXOP_RAY_FLAGS | DXOP_HIT_KIND | DXOP_INSTANCE_ID => {
                 if let Some(rid) = res_id {
                     let spv_ty = self.llvm_ty_to_spv(ret_ty);
-                    let val = if let Some(var_id) = self.in_primitive_id {
+                    let var_opt = match opcode {
+                        DXOP_PRIMITIVE_INDEX => self.in_primitive_id,
+                        DXOP_RAY_FLAGS => self.in_ray_flags,
+                        DXOP_HIT_KIND => self.in_hit_kind,
+                        _ => self.in_instance_id_custom,
+                    };
+                    let val = if let Some(var_id) = var_opt {
                         let u = self.spv.alloc();
                         SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_u32, u, var_id]);
                         self.bitcast_to(spv_ty, u, self.t_u32)
@@ -9343,6 +9637,55 @@ impl<'a> DxilSpirvCtx<'a> {
                         rid,
                         DxilLoweredVal::Scalar {
                             spv_id: val,
+                            spv_ty,
+                        },
+                    );
+                }
+            }
+            DXOP_REPORT_HIT => {
+                let (t_hit, _) = self.resolve_val_scalar(
+                    args.get(1).copied().unwrap_or(0),
+                    func_values,
+                    Some(self.t_f32),
+                );
+                let (hit_kind, _) = self.resolve_val_scalar(
+                    args.get(2).copied().unwrap_or(0),
+                    func_values,
+                    Some(self.t_u32),
+                );
+                if let Some((attr_var, attr_spv_ty)) = self.out_hit_attr_var {
+                    let attr_arg = args.get(3).copied().unwrap_or(0);
+                    if let Some((src_var, src_elem_ty, _)) =
+                        self.resolve_ptr_val(attr_arg, func_values)
+                    {
+                        let loaded = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.body,
+                            OP_LOAD,
+                            &[src_elem_ty, loaded, src_var],
+                        );
+                        let val_to_store = if src_elem_ty != attr_spv_ty {
+                            self.bitcast_to(attr_spv_ty, loaded, src_elem_ty)
+                        } else {
+                            loaded
+                        };
+                        SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[attr_var, val_to_store]);
+                    }
+                }
+                let hit_b = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_REPORT_INTERSECTION_KHR,
+                    &[self.t_bool, hit_b, t_hit, hit_kind],
+                );
+                self.body_ops += 1;
+                if let Some(rid) = res_id {
+                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let out = self.bitcast_to(spv_ty, hit_b, self.t_bool);
+                    self.val_map.insert(
+                        rid,
+                        DxilLoweredVal::Scalar {
+                            spv_id: out,
                             spv_ty,
                         },
                     );
@@ -9713,6 +10056,22 @@ fn infer_dxop_from_name(name: &str) -> u32 {
         DXOP_WORLD_RAY_ORIGIN
     } else if name.starts_with("dx.op.worldRayDirection") {
         DXOP_WORLD_RAY_DIRECTION
+    } else if name.starts_with("dx.op.objectRayOrigin") {
+        DXOP_OBJECT_RAY_ORIGIN
+    } else if name.starts_with("dx.op.objectRayDirection") {
+        DXOP_OBJECT_RAY_DIRECTION
+    } else if name.starts_with("dx.op.objectToWorld") {
+        DXOP_OBJECT_TO_WORLD
+    } else if name.starts_with("dx.op.worldToObject") {
+        DXOP_WORLD_TO_OBJECT
+    } else if name.starts_with("dx.op.rayFlags") {
+        DXOP_RAY_FLAGS
+    } else if name.starts_with("dx.op.hitKind") {
+        DXOP_HIT_KIND
+    } else if name.starts_with("dx.op.instanceID") {
+        DXOP_INSTANCE_ID
+    } else if name.starts_with("dx.op.reportHit") {
+        DXOP_REPORT_HIT
     } else if name.starts_with("dx.op.rayTMin") {
         DXOP_RAY_TMIN
     } else if name.starts_with("dx.op.rayTCurrent") {
@@ -15011,5 +15370,393 @@ mod tests {
             idx += wc;
         }
         assert_eq!(switch_literals, vec![2, 5, 9]);
+    }
+
+    #[test]
+    fn dxil_is_6_3_intersection_and_multi_payload_compile_and_validate() {
+        let mut w = BitcodeWriter::new();
+        let mb = w.enter_subblock(2, MODULE_BLOCK_ID, 4);
+        w.write_unabbrev(4, MODULE_CODE_VERSION, &[1]);
+
+        // Types (0..24):
+        let tb = w.enter_subblock(4, TYPE_BLOCK_ID_NEW, 4);
+        w.write_unabbrev(4, TYPE_CODE_NUMENTRY, &[25]);
+        w.write_unabbrev(4, TYPE_CODE_VOID, &[]); // 0: void
+        w.write_unabbrev(4, TYPE_CODE_FLOAT, &[]); // 1: f32
+        w.write_unabbrev(4, TYPE_CODE_INTEGER, &[32]); // 2: i32
+        w.write_unabbrev(4, TYPE_CODE_INTEGER, &[8]); // 3: i8
+        w.write_unabbrev(4, TYPE_CODE_INTEGER, &[1]); // 4: i1
+        w.write_unabbrev(4, TYPE_CODE_VECTOR, &[3, 1]); // 5: <3 x f32>
+        write_str_rec(
+            &mut w,
+            4,
+            TYPE_CODE_STRUCT_NAME,
+            "struct.ProceduralPrimitiveAttributes",
+        );
+        w.write_unabbrev(4, TYPE_CODE_STRUCT_NAMED, &[0, 5]); // 6
+        write_str_rec(&mut w, 4, TYPE_CODE_STRUCT_NAME, "struct.RayPayload");
+        w.write_unabbrev(4, TYPE_CODE_STRUCT_NAMED, &[0, 5]); // 7
+        write_str_rec(&mut w, 4, TYPE_CODE_STRUCT_NAME, "struct.ShadowRayPayload");
+        w.write_unabbrev(4, TYPE_CODE_STRUCT_NAMED, &[0, 2]); // 8
+        write_str_rec(
+            &mut w,
+            4,
+            TYPE_CODE_STRUCT_NAME,
+            "struct.RaytracingAccelerationStructure",
+        );
+        w.write_unabbrev(4, TYPE_CODE_STRUCT_NAMED, &[0, 2]); // 9
+        w.write_unabbrev(4, TYPE_CODE_POINTER, &[9, 0]); // 10: Scene*
+        w.write_unabbrev(4, TYPE_CODE_POINTER, &[6, 0]); // 11: Attrib*
+        w.write_unabbrev(4, TYPE_CODE_POINTER, &[5, 0]); // 12: <3 x f32>*
+        w.write_unabbrev(4, TYPE_CODE_POINTER, &[7, 0]); // 13: RayPayload*
+        w.write_unabbrev(4, TYPE_CODE_POINTER, &[8, 0]); // 14: ShadowRayPayload*
+        write_str_rec(&mut w, 4, TYPE_CODE_STRUCT_NAME, "dx.types.Handle");
+        w.write_unabbrev(4, TYPE_CODE_STRUCT_NAMED, &[0, 2]); // 15
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0]); // 16: void()
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 1, 2, 3]); // 17: f32(i32, i8)
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 1, 2, 2, 3]); // 18: f32(i32, i32, i8)
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 2, 2]); // 19: i32(i32)
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 4, 2, 1, 2, 11]); // 20: reportHit
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 15, 2, 9]); // 21: createHandleForLib
+        w.write_unabbrev(
+            4,
+            TYPE_CODE_FUNCTION,
+            &[0, 0, 2, 15, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 13],
+        ); // 22: traceRay RayPayload
+        w.write_unabbrev(
+            4,
+            TYPE_CODE_FUNCTION,
+            &[0, 0, 2, 15, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 14],
+        ); // 23: traceRay ShadowRayPayload
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0, 13, 11]); // 24: chs(Payload*, Attrib*)
+        w.end_subblock(4, tb);
+
+        // Global (0) and functions (1..10):
+        w.write_unabbrev(4, MODULE_CODE_GLOBALVAR, &[10, 0, 0, 0, 0, 0]); // 0: @Scene
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[16, 0, 0, 0]); // 1: MyIntersectionShader
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[24, 0, 0, 0]); // 2: MyClosestHitRecursive
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[21, 0, 1, 0]); // 3: createHandleForLib
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[17, 0, 1, 0]); // 4: objectRayOrigin
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[17, 0, 1, 0]); // 5: objectRayDirection
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[18, 0, 1, 0]); // 6: objectToWorld
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[19, 0, 1, 0]); // 7: rayFlags
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[20, 0, 1, 0]); // 8: reportHit
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[22, 0, 1, 0]); // 9: traceRay RayPayload
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[23, 0, 1, 0]); // 10: traceRay ShadowRayPayload
+
+        // Module constants (11..30):
+        let cb = w.enter_subblock(4, CONSTANTS_BLOCK_ID, 4);
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[2]); // i32
+        for iv in [
+            0i64, 1, 2, 3, 6, 8, 9, 10, 16, 144, 149, 150, 151, 157, 158, 160, 255,
+        ] {
+            w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(iv)]);
+        }
+        // 11:0, 12:1, 13:2, 14:3, 15:6, 16:8, 17:9, 18:10, 19:16, 20:144, 21:149, 22:150, 23:151, 24:157, 25:158, 26:160, 27:255
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[3]); // i8
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(0)]); // 28: i8 0
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[1]); // f32
+        for fv in [0.0f32, 1.0, 100.0] {
+            w.write_unabbrev(4, CST_CODE_FLOAT, &[u64::from(fv.to_bits())]);
+        }
+        // 29:0.0, 30:1.0, 31:100.0
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[5]); // <3 x f32>
+        w.write_unabbrev(4, CST_CODE_UNDEF, &[]); // 32: <3 x f32> undef
+        w.end_subblock(4, cb);
+
+        let is_mangled = "\u{1}?MyIntersectionShader@@YAXXZ";
+        let ch_mangled =
+            "\u{1}?MyClosestHitRecursive@@YAXURayPayload@@UProceduralPrimitiveAttributes@@@Z";
+        let vst = w.enter_subblock(4, VALUE_SYMTAB_BLOCK_ID, 4);
+        for (vid, sname) in [
+            (0u64, "Scene"),
+            (1, is_mangled),
+            (2, ch_mangled),
+            (
+                3,
+                "dx.op.createHandleForLib.struct.RaytracingAccelerationStructure",
+            ),
+            (4, "dx.op.objectRayOrigin.f32"),
+            (5, "dx.op.objectRayDirection.f32"),
+            (6, "dx.op.objectToWorld.f32"),
+            (7, "dx.op.rayFlags.i32"),
+            (8, "dx.op.reportHit.struct.ProceduralPrimitiveAttributes"),
+            (9, "dx.op.traceRay.struct.RayPayload"),
+            (10, "dx.op.traceRay.struct.ShadowRayPayload"),
+        ] {
+            let mut ops = vec![vid];
+            ops.extend(sname.bytes().map(u64::from));
+            w.write_unabbrev(4, VST_CODE_ENTRY, &ops);
+        }
+        w.end_subblock(4, vst);
+
+        let rel = |c: u64, id: u64| c - id;
+
+        // Body 0: MyIntersectionShader (cur starts at 33)
+        let fb0 = w.enter_subblock(4, FUNCTION_BLOCK_ID, 4);
+        w.write_unabbrev(4, FUNC_CODE_DECLAREBLOCKS, &[1]);
+        let mut cur = 33u64;
+        w.write_unabbrev(4, FUNC_CODE_INST_ALLOCA, &[6, 5, 11, 3]); // 33: attr
+        let attr_ptr = cur;
+        cur += 1;
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[0, 0, rel(cur, 4), rel(cur, 21), rel(cur, 28)],
+        ); // 34: objectRayOrigin
+        let ox = cur;
+        cur += 1;
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[0, 0, rel(cur, 5), rel(cur, 22), rel(cur, 28)],
+        ); // 35: objectRayDirection
+        let dx = cur;
+        cur += 1;
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[0, 0, rel(cur, 6), rel(cur, 23), rel(cur, 11), rel(cur, 28)],
+        ); // 36: objectToWorld
+        let m00 = cur;
+        cur += 1;
+        w.write_unabbrev(4, FUNC_CODE_INST_CALL, &[0, 0, rel(cur, 7), rel(cur, 20)]); // 37: rayFlags
+        cur += 1;
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_INSERTELT,
+            &[rel(cur, 32), rel(cur, ox), rel(cur, 11)],
+        ); // 38
+        let v1 = cur;
+        cur += 1;
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_INSERTELT,
+            &[rel(cur, v1), rel(cur, dx), rel(cur, 12)],
+        ); // 39
+        let v2 = cur;
+        cur += 1;
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_INSERTELT,
+            &[rel(cur, v2), rel(cur, m00), rel(cur, 13)],
+        ); // 40
+        let norm_v = cur;
+        cur += 1;
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_GEP,
+            &[1, 6, rel(cur, attr_ptr), rel(cur, 11), rel(cur, 11)],
+        ); // 41
+        let field_ptr = cur;
+        cur += 1;
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_STORE,
+            &[rel(cur, field_ptr), rel(cur, norm_v), 0, 0],
+        );
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[
+                0,
+                0,
+                rel(cur, 8),
+                rel(cur, 25),
+                rel(cur, 30),
+                rel(cur, 11),
+                rel(cur, attr_ptr),
+            ],
+        ); // 42: reportHit -> i1
+        w.write_unabbrev(4, FUNC_CODE_INST_RET, &[]);
+        w.end_subblock(4, fb0);
+
+        // Body 1: MyClosestHitRecursive (args 33, 34; cur starts at 35)
+        let fb1 = w.enter_subblock(4, FUNCTION_BLOCK_ID, 4);
+        w.write_unabbrev(4, FUNC_CODE_DECLAREBLOCKS, &[1]);
+        let mut cur1 = 35u64;
+        w.write_unabbrev(4, FUNC_CODE_INST_ALLOCA, &[7, 5, 13, 3]); // 35: RayPayload
+        let rp = cur1;
+        cur1 += 1;
+        w.write_unabbrev(4, FUNC_CODE_INST_ALLOCA, &[8, 2, 14, 3]); // 36: ShadowRayPayload
+        let sp = cur1;
+        cur1 += 1;
+        w.write_unabbrev(4, FUNC_CODE_INST_LOAD, &[rel(cur1, 0), 9, 0, 0]); // 37: @Scene
+        let sc = cur1;
+        cur1 += 1;
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[0, 0, rel(cur1, 3), rel(cur1, 26), rel(cur1, sc)],
+        ); // 38: Handle
+        let h_as = cur1;
+        cur1 += 1;
+        for (fn_id, pl_id) in [(9u64, rp), (10u64, sp)] {
+            w.write_unabbrev(
+                4,
+                FUNC_CODE_INST_CALL,
+                &[
+                    0,
+                    0,
+                    rel(cur1, fn_id),
+                    rel(cur1, 24),
+                    rel(cur1, h_as),
+                    rel(cur1, 11),
+                    rel(cur1, 27),
+                    rel(cur1, 11),
+                    rel(cur1, 12),
+                    rel(cur1, 11),
+                    rel(cur1, 29),
+                    rel(cur1, 29),
+                    rel(cur1, 29),
+                    rel(cur1, 29),
+                    rel(cur1, 29),
+                    rel(cur1, 29),
+                    rel(cur1, 30),
+                    rel(cur1, 31),
+                    rel(cur1, pl_id),
+                ],
+            );
+        }
+        w.write_unabbrev(4, FUNC_CODE_INST_RET, &[]);
+        w.end_subblock(4, fb1);
+
+        // Metadata (1-based MD node IDs)
+        let mdb = w.enter_subblock(4, METADATA_BLOCK_ID, 4);
+        write_str_rec(&mut w, 4, METADATA_STRING, "lib"); // 0 (1)
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 15]); // 1 (2): i32 6
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 14]); // 2 (3): i32 3
+        w.write_unabbrev(4, METADATA_NODE, &[1, 2, 3]); // 3 (4): dx.shaderModel
+        w.write_unabbrev(4, METADATA_VALUE, &[10, 0]); // 4 (5): @Scene
+        write_str_rec(&mut w, 4, METADATA_STRING, "Scene"); // 5 (6)
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 11]); // 6 (7): i32 0
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 12]); // 7 (8): i32 1
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 19]); // 8 (9): i32 16 (RTAS)
+        w.write_unabbrev(4, METADATA_NODE, &[7, 5, 6, 7, 7, 8, 9, 0]); // 9 (10): srv0
+        w.write_unabbrev(4, METADATA_NODE, &[10]); // 10 (11): srvs
+        w.write_unabbrev(4, METADATA_NODE, &[11, 0, 0, 0]); // 11 (12): res
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 16]); // 12 (13): i32 8 (ShaderKind & Intersection)
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 18]); // 13 (14): i32 10 (ClosestHit)
+        w.write_unabbrev(4, METADATA_NODE, &[13, 13]); // 14 (15): is props {8, 8}
+        w.write_unabbrev(4, METADATA_NODE, &[13, 14]); // 15 (16): ch props {8, 10}
+        w.write_unabbrev(4, METADATA_VALUE, &[16, 1]); // 16 (17): fn MyIntersectionShader
+        write_str_rec(&mut w, 4, METADATA_STRING, is_mangled); // 17 (18)
+        w.write_unabbrev(4, METADATA_NODE, &[17, 18, 0, 12, 15]); // 18 (19): ep is
+        w.write_unabbrev(4, METADATA_VALUE, &[24, 2]); // 19 (20): fn MyClosestHitRecursive
+        write_str_rec(&mut w, 4, METADATA_STRING, ch_mangled); // 20 (21)
+        w.write_unabbrev(4, METADATA_NODE, &[20, 21, 0, 12, 16]); // 21 (22): ep ch
+        write_str_rec(&mut w, 4, METADATA_NAME, "dx.shaderModel");
+        w.write_unabbrev(4, METADATA_NAMED_NODE, &[3]);
+        write_str_rec(&mut w, 4, METADATA_NAME, "dx.resources");
+        w.write_unabbrev(4, METADATA_NAMED_NODE, &[11]);
+        write_str_rec(&mut w, 4, METADATA_NAME, "dx.entryPoints");
+        w.write_unabbrev(4, METADATA_NAMED_NODE, &[18, 21]);
+        w.end_subblock(4, mdb);
+        w.end_subblock(2, mb);
+
+        let bitcode = w.finish();
+        let dxil_chunk = wrap_bitcode_as_dxil_chunk(DxbcProgramStage::Library, 6, 3, &bitcode);
+        let dxbc = crate::dxbc::build_dxbc_container(&[(b"DXIL", &dxil_chunk)]);
+
+        let entries = inspect_dxil_library_entries(&dxbc).expect("inspect is_6_3 lib");
+        assert_eq!(entries.len(), 2);
+
+        let no_local = BTreeMap::new();
+        let (is_comp, _) = compile_dxil_library_entry_to_spirv(
+            &dxbc,
+            "MyIntersectionShader",
+            &no_local,
+            WaveTarget::Wave32,
+            None,
+            (0x10DE, 0x2803, 1),
+            None,
+        )
+        .expect("compile MyIntersectionShader");
+        assert_eq!(is_comp.stage, ShaderStage::Intersection);
+        validate_spirv(&is_comp.spirv.words).expect("valid Intersection SPIR-V");
+
+        let mut saw_is_ep = false;
+        let mut saw_report = false;
+        let mut saw_mat = false;
+        let mut saw_obj_orig = false;
+        let mut saw_obj_dir = false;
+        let mut saw_obj_to_world = false;
+        let mut saw_ray_flags = false;
+        let mut saw_hit_attr = false;
+        let mut idx = 5usize;
+        while idx < is_comp.spirv.words.len() {
+            let hdr = is_comp.spirv.words[idx];
+            let wc = ((hdr >> 16) as usize).max(1);
+            let op = (hdr & 0xFFFF) as u16;
+            let ops = &is_comp.spirv.words[idx + 1..idx + wc];
+            if op == OP_ENTRY_POINT && ops.first() == Some(&EXEC_MODEL_INTERSECTION_KHR) {
+                saw_is_ep = true;
+            } else if op == OP_REPORT_INTERSECTION_KHR {
+                saw_report = true;
+            } else if op == OP_TYPE_MATRIX {
+                saw_mat = true;
+            } else if op == OP_DECORATE && ops.get(1) == Some(&DEC_BUILTIN) {
+                match ops.get(2) {
+                    Some(&v) if v == BUILTIN_OBJECT_RAY_ORIGIN_KHR => saw_obj_orig = true,
+                    Some(&v) if v == BUILTIN_OBJECT_RAY_DIRECTION_KHR => saw_obj_dir = true,
+                    Some(&v) if v == BUILTIN_OBJECT_TO_WORLD_KHR => saw_obj_to_world = true,
+                    Some(&v) if v == BUILTIN_INCOMING_RAY_FLAGS_KHR => saw_ray_flags = true,
+                    _ => {}
+                }
+            } else if op == OP_VARIABLE && ops.get(2) == Some(&SC_HIT_ATTRIBUTE_KHR) {
+                saw_hit_attr = true;
+            }
+            idx += wc;
+        }
+        assert!(
+            saw_is_ep
+                && saw_report
+                && saw_mat
+                && saw_obj_orig
+                && saw_obj_dir
+                && saw_obj_to_world
+                && saw_ray_flags
+                && saw_hit_attr
+        );
+
+        let (ch_comp, _) = compile_dxil_library_entry_to_spirv(
+            &dxbc,
+            "MyClosestHitRecursive",
+            &no_local,
+            WaveTarget::Wave32,
+            None,
+            (0x10DE, 0x2803, 1),
+            None,
+        )
+        .expect("compile MyClosestHitRecursive");
+        assert_eq!(ch_comp.stage, ShaderStage::ClosestHit);
+        validate_spirv(&ch_comp.spirv.words).expect("valid recursive ClosestHit SPIR-V");
+
+        let mut payload_vars = Vec::new();
+        let mut payload_locs = BTreeMap::new();
+        let mut trace_count = 0usize;
+        idx = 5;
+        while idx < ch_comp.spirv.words.len() {
+            let hdr = ch_comp.spirv.words[idx];
+            let wc = ((hdr >> 16) as usize).max(1);
+            let op = (hdr & 0xFFFF) as u16;
+            let ops = &ch_comp.spirv.words[idx + 1..idx + wc];
+            if op == OP_VARIABLE && ops.get(2) == Some(&SC_RAY_PAYLOAD_KHR) {
+                if let Some(&vid) = ops.get(1) {
+                    payload_vars.push(vid);
+                }
+            } else if op == OP_DECORATE && ops.get(1) == Some(&DEC_LOCATION) {
+                if let (Some(&vid), Some(&loc)) = (ops.first(), ops.get(2)) {
+                    payload_locs.insert(vid, loc);
+                }
+            } else if op == OP_TRACE_RAY_KHR {
+                trace_count += 1;
+            }
+            idx += wc;
+        }
+        assert_eq!(trace_count, 2);
+        assert_eq!(payload_vars.len(), 2);
+        assert_eq!(payload_locs.get(&payload_vars[0]), Some(&0));
+        assert_eq!(payload_locs.get(&payload_vars[1]), Some(&1));
     }
 }

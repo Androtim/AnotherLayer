@@ -264,6 +264,45 @@ pub struct DxilHeaderInfo {
     pub has_llvm_bitcode_magic: bool,
 }
 
+/// Library-embedded DXR subobject decoded from a DXBC `RDAT` chunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DxilRdatSubobject {
+    pub name: String,
+    pub kind: DxilRdatSubobjectKind,
+}
+
+/// Typed payload of a DXIL `RDAT` subobject table entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DxilRdatSubobjectKind {
+    StateObjectConfig {
+        flags: u32,
+    },
+    GlobalRootSignature {
+        serialized_rts0: Vec<u8>,
+    },
+    LocalRootSignature {
+        serialized_rts0: Vec<u8>,
+    },
+    SubobjectToExportsAssociation {
+        subobject_to_associate: String,
+        exports: Vec<String>,
+    },
+    RaytracingShaderConfig {
+        max_payload_size_bytes: u32,
+        max_attribute_size_bytes: u32,
+    },
+    RaytracingPipelineConfig {
+        max_trace_recursion_depth: u32,
+        flags: u32,
+    },
+    HitGroup {
+        hit_group_type: u32,
+        any_hit_export: Option<String>,
+        closest_hit_export: Option<String>,
+        intersection_export: Option<String>,
+    },
+}
+
 /// Parsed `DXBC` shader container.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DxbcContainer {
@@ -552,6 +591,213 @@ fn read_c_str(bytes: &[u8], off: usize) -> Result<String, AlError> {
         .position(|&b| b == 0)
         .ok_or_else(|| AlError::parse("shader::dxbc", "unterminated string in DXBC chunk"))?;
     Ok(String::from_utf8_lossy(&tail[..nul]).into_owned())
+}
+
+fn non_empty_c_str(bytes: &[u8], off: usize) -> Result<Option<String>, AlError> {
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let s = read_c_str(bytes, off)?;
+    if s.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(s))
+    }
+}
+
+/// Parses DXIL `RDAT` (Runtime Data) library subobjects from a `DXBC` container.
+///
+/// Returns `Ok(Vec::new())` when the container has no `RDAT` chunk or no subobject table.
+pub fn parse_dxil_rdat_subobjects(dxbc_bytes: &[u8]) -> Result<Vec<DxilRdatSubobject>, AlError> {
+    let container = parse_dxbc_container(dxbc_bytes)?;
+    let Some(rdat_chunk) = container.chunks.iter().find(|c| &c.fourcc == b"RDAT") else {
+        return Ok(Vec::new());
+    };
+    parse_rdat_subobjects_payload(&rdat_chunk.payload)
+}
+
+/// Parses DXIL `RDAT` subobjects directly from an `RDAT` chunk payload.
+// Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/include/dxc/DxilContainer/DxilRuntimeReflection.h
+pub fn parse_rdat_subobjects_payload(payload: &[u8]) -> Result<Vec<DxilRdatSubobject>, AlError> {
+    if payload.len() < 8 {
+        return Err(AlError::parse(
+            "shader::dxbc",
+            "DXIL RDAT chunk shorter than 8-byte header",
+        ));
+    }
+    let version = read_u32_le(payload, 0)?;
+    if version < 0x10 {
+        return Ok(Vec::new());
+    }
+    let part_count = read_u32_le(payload, 4)? as usize;
+    if part_count > 64 {
+        return Err(AlError::parse(
+            "shader::dxbc",
+            format!("DXIL RDAT part_count {part_count} exceeds limit"),
+        ));
+    }
+    let table_end = 8usize
+        .checked_add(
+            part_count
+                .checked_mul(4)
+                .ok_or_else(|| AlError::parse("shader::dxbc", "DXIL RDAT part table overflow"))?,
+        )
+        .ok_or_else(|| AlError::parse("shader::dxbc", "DXIL RDAT header overflow"))?;
+    if table_end > payload.len() {
+        return Err(AlError::parse(
+            "shader::dxbc",
+            "DXIL RDAT part offset table exceeds chunk bounds",
+        ));
+    }
+
+    let mut string_buf: &[u8] = &[];
+    let mut index_arrays: Vec<u32> = Vec::new();
+    let mut raw_bytes: &[u8] = &[];
+    let mut subobject_table: Option<&[u8]> = None;
+
+    for idx in 0..part_count {
+        let part_off = read_u32_le(payload, 8 + idx * 4)? as usize;
+        if part_off < table_end || part_off.saturating_add(8) > payload.len() {
+            return Err(AlError::parse(
+                "shader::dxbc",
+                format!("DXIL RDAT part[{idx}] header at 0x{part_off:x} out of bounds"),
+            ));
+        }
+        let part_type = read_u32_le(payload, part_off)?;
+        let part_size = read_u32_le(payload, part_off + 4)? as usize;
+        let data_start = part_off + 8;
+        let data_end = data_start
+            .checked_add(part_size)
+            .ok_or_else(|| AlError::parse("shader::dxbc", "DXIL RDAT part size overflow"))?;
+        if data_end > payload.len() {
+            return Err(AlError::parse(
+                "shader::dxbc",
+                format!("DXIL RDAT part[{idx}] payload exceeds chunk bounds"),
+            ));
+        }
+        let part_data = &payload[data_start..data_end];
+        match part_type {
+            1 => string_buf = part_data, // RuntimeDataPartType::StringBuffer
+            2 => {
+                // RuntimeDataPartType::IndexArrays
+                let u32_count = part_data.len() / 4;
+                index_arrays.reserve(u32_count);
+                for wi in 0..u32_count {
+                    index_arrays.push(read_u32_le(part_data, wi * 4)?);
+                }
+            }
+            5 => raw_bytes = part_data, // RuntimeDataPartType::RawBytes
+            6 => subobject_table = Some(part_data), // RuntimeDataPartType::SubobjectTable
+            _ => {}
+        }
+    }
+
+    let Some(table) = subobject_table else {
+        return Ok(Vec::new());
+    };
+    if table.len() < 8 {
+        return Err(AlError::parse(
+            "shader::dxbc",
+            "DXIL RDAT SubobjectTable shorter than 8-byte table header",
+        ));
+    }
+    let record_count = read_u32_le(table, 0)? as usize;
+    let record_stride = read_u32_le(table, 4)? as usize;
+    if record_count == 0 {
+        return Ok(Vec::new());
+    }
+    if record_stride < 24 {
+        return Err(AlError::parse(
+            "shader::dxbc",
+            format!("DXIL RDAT SubobjectTable stride {record_stride} < 24"),
+        ));
+    }
+    let needed = 8usize
+        .checked_add(record_count.checked_mul(record_stride).ok_or_else(|| {
+            AlError::parse("shader::dxbc", "DXIL RDAT SubobjectTable size overflow")
+        })?)
+        .ok_or_else(|| {
+            AlError::parse("shader::dxbc", "DXIL RDAT SubobjectTable offset overflow")
+        })?;
+    if needed > table.len() {
+        return Err(AlError::parse(
+            "shader::dxbc",
+            "DXIL RDAT SubobjectTable extends past part bounds",
+        ));
+    }
+
+    let mut out = Vec::with_capacity(record_count);
+    for ri in 0..record_count {
+        let rec = 8 + ri * record_stride;
+        let kind_raw = read_u32_le(table, rec)?;
+        let name_off = read_u32_le(table, rec + 4)? as usize;
+        let name = read_c_str(string_buf, name_off)?;
+        let w0 = read_u32_le(table, rec + 8)?;
+        let w1 = read_u32_le(table, rec + 12)?;
+        let w2 = read_u32_le(table, rec + 16)?;
+        let w3 = read_u32_le(table, rec + 20)?;
+        let kind = match kind_raw {
+            0 => DxilRdatSubobjectKind::StateObjectConfig { flags: w0 },
+            1 | 2 => {
+                let raw_off = w0 as usize;
+                let raw_sz = w1 as usize;
+                let raw_end = raw_off.checked_add(raw_sz).ok_or_else(|| {
+                    AlError::parse("shader::dxbc", "DXIL RDAT root signature range overflow")
+                })?;
+                let slice = raw_bytes.get(raw_off..raw_end).ok_or_else(|| {
+                    AlError::parse(
+                        "shader::dxbc",
+                        format!("DXIL RDAT root signature [{raw_off}..{raw_end}] out of RawBytes"),
+                    )
+                })?;
+                if kind_raw == 1 {
+                    DxilRdatSubobjectKind::GlobalRootSignature {
+                        serialized_rts0: slice.to_vec(),
+                    }
+                } else {
+                    DxilRdatSubobjectKind::LocalRootSignature {
+                        serialized_rts0: slice.to_vec(),
+                    }
+                }
+            }
+            7 | 8 => {
+                let target_name = read_c_str(string_buf, w0 as usize)?;
+                let mut exports = Vec::new();
+                let idx_pos = w1 as usize;
+                if let Some(&exp_count) = index_arrays.get(idx_pos) {
+                    let count = exp_count as usize;
+                    for ei in 0..count {
+                        if let Some(&str_off) = index_arrays.get(idx_pos + 1 + ei) {
+                            if let Some(exp_name) = non_empty_c_str(string_buf, str_off as usize)? {
+                                exports.push(exp_name);
+                            }
+                        }
+                    }
+                }
+                DxilRdatSubobjectKind::SubobjectToExportsAssociation {
+                    subobject_to_associate: target_name,
+                    exports,
+                }
+            }
+            9 => DxilRdatSubobjectKind::RaytracingShaderConfig {
+                max_payload_size_bytes: w0,
+                max_attribute_size_bytes: w1,
+            },
+            10 | 12 => DxilRdatSubobjectKind::RaytracingPipelineConfig {
+                max_trace_recursion_depth: w0.max(1),
+                flags: if kind_raw == 12 { w1 } else { 0 },
+            },
+            11 => DxilRdatSubobjectKind::HitGroup {
+                hit_group_type: w0,
+                any_hit_export: non_empty_c_str(string_buf, w1 as usize)?,
+                closest_hit_export: non_empty_c_str(string_buf, w2 as usize)?,
+                intersection_export: non_empty_c_str(string_buf, w3 as usize)?,
+            },
+            _ => continue,
+        };
+        out.push(DxilRdatSubobject { name, kind });
+    }
+    Ok(out)
 }
 
 /// Parses a standard Microsoft `DXBC` container and extracts `ISGN`/`OSGN`/`RDEF`/`SHEX`/`SHDR`/`DXIL`.
@@ -2121,5 +2367,124 @@ mod tests {
         assert_eq!(prog.instructions[1].opcode, Sm5Opcode::Mov);
         assert_eq!(prog.instructions[1].operands[1].indices, vec![0, 5]);
         assert_eq!(prog.instructions[2].opcode, Sm5Opcode::Ret);
+    }
+
+    #[test]
+    fn dxil_rdat_library_subobjects_parse_all_dxr_kinds() {
+        // Build a valid RDAT v0x10 payload with StringBuffer(1), IndexArrays(2),
+        // RawBytes(5), and SubobjectTable(6).
+        let mut strings = Vec::new();
+        let mut push_str = |s: &str| -> u32 {
+            let off = strings.len() as u32;
+            strings.extend_from_slice(s.as_bytes());
+            strings.push(0);
+            off
+        };
+        let off_empty = push_str("");
+        let off_global_rs = push_str("MyGlobalRS");
+        let off_local_rs = push_str("MyLocalRS");
+        let off_hg = push_str("MyHitGroup");
+        let off_assoc = push_str("MyAssoc");
+        let off_scfg = push_str("MyShaderCfg");
+        let off_pcfg = push_str("MyPipeCfg");
+        let off_chit = push_str("MyClosestHit");
+        while strings.len() % 4 != 0 {
+            strings.push(0);
+        }
+
+        let idx_arr_words: [u32; 2] = [1, off_hg];
+        let mut idx_bytes = Vec::new();
+        for w in idx_arr_words {
+            idx_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+
+        let global_rts0 = vec![
+            2u8, 0, 0, 0, 0, 0, 0, 0, 24, 0, 0, 0, 0, 0, 0, 0, 24, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let local_rts0 = vec![
+            2u8, 0, 0, 0, 0, 0, 0, 0, 24, 0, 0, 0, 0, 0, 0, 0, 24, 0, 0, 0, 0x80, 0, 0, 0,
+        ];
+        let mut raw_bytes = Vec::new();
+        let g_off = raw_bytes.len() as u32;
+        raw_bytes.extend_from_slice(&global_rts0);
+        let l_off = raw_bytes.len() as u32;
+        raw_bytes.extend_from_slice(&local_rts0);
+
+        let mut sub_table = Vec::new();
+        sub_table.extend_from_slice(&6u32.to_le_bytes()); // 6 records
+        sub_table.extend_from_slice(&24u32.to_le_bytes()); // stride = 24
+        let mut push_rec = |kind: u32, name: u32, w0: u32, w1: u32, w2: u32, w3: u32| {
+            for w in [kind, name, w0, w1, w2, w3] {
+                sub_table.extend_from_slice(&w.to_le_bytes());
+            }
+        };
+        push_rec(1, off_global_rs, g_off, global_rts0.len() as u32, 0, 0);
+        push_rec(2, off_local_rs, l_off, local_rts0.len() as u32, 0, 0);
+        push_rec(11, off_hg, 0, off_empty, off_chit, off_empty);
+        push_rec(8, off_assoc, off_local_rs, 0, 0, 0);
+        push_rec(9, off_scfg, 16, 8, 0, 0);
+        push_rec(10, off_pcfg, 2, 0, 0, 0);
+
+        let parts: [(u32, &[u8]); 4] = [
+            (1, &strings),
+            (2, &idx_bytes),
+            (5, &raw_bytes),
+            (6, &sub_table),
+        ];
+        let mut rdat = Vec::new();
+        rdat.extend_from_slice(&0x10u32.to_le_bytes());
+        rdat.extend_from_slice(&(parts.len() as u32).to_le_bytes());
+        let off_base = 8 + parts.len() * 4;
+        let mut cursor = off_base;
+        for &(_, data) in &parts {
+            rdat.extend_from_slice(&(cursor as u32).to_le_bytes());
+            cursor += 8 + data.len();
+        }
+        for &(pt, data) in &parts {
+            rdat.extend_from_slice(&pt.to_le_bytes());
+            rdat.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            rdat.extend_from_slice(data);
+        }
+
+        let dxbc = build_dxbc_container(&[(b"RDAT", &rdat)]);
+        let parsed = parse_dxil_rdat_subobjects(&dxbc).expect("parse RDAT");
+        assert_eq!(parsed.len(), 6);
+        assert_eq!(parsed[0].name, "MyGlobalRS");
+        assert_eq!(
+            parsed[0].kind,
+            DxilRdatSubobjectKind::GlobalRootSignature {
+                serialized_rts0: global_rts0
+            }
+        );
+        assert_eq!(
+            parsed[2].kind,
+            DxilRdatSubobjectKind::HitGroup {
+                hit_group_type: 0,
+                any_hit_export: None,
+                closest_hit_export: Some("MyClosestHit".to_owned()),
+                intersection_export: None,
+            }
+        );
+        assert_eq!(
+            parsed[3].kind,
+            DxilRdatSubobjectKind::SubobjectToExportsAssociation {
+                subobject_to_associate: "MyLocalRS".to_owned(),
+                exports: vec!["MyHitGroup".to_owned()],
+            }
+        );
+        assert_eq!(
+            parsed[4].kind,
+            DxilRdatSubobjectKind::RaytracingShaderConfig {
+                max_payload_size_bytes: 16,
+                max_attribute_size_bytes: 8,
+            }
+        );
+        assert_eq!(
+            parsed[5].kind,
+            DxilRdatSubobjectKind::RaytracingPipelineConfig {
+                max_trace_recursion_depth: 2,
+                flags: 0,
+            }
+        );
     }
 }

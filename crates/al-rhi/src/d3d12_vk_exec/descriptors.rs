@@ -253,6 +253,7 @@ impl D3d12VkExecutor {
             width: 1,
             height: 1,
             mip_levels: 1,
+            sample_count: 1,
             is_depth: false,
             current_layout: VK_IMAGE_LAYOUT_UNDEFINED,
             views: BTreeMap::new(),

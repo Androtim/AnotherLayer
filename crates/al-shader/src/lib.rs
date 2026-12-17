@@ -29,11 +29,12 @@ pub use cache::{
 pub use dxbc::{
     build_dxbc_container, build_m8_3d_pixel_dxbc, build_m8_3d_vertex_dxbc,
     build_m8_compute_mad_dxbc, compile_dxbc_to_spirv, encode_dxbc_rdef_chunk,
-    encode_dxbc_signature_chunk, lower_dxbc_to_spirv, parse_dxbc_container, parse_sm5_program,
+    encode_dxbc_signature_chunk, lower_dxbc_to_spirv, parse_dxbc_container,
+    parse_dxil_rdat_subobjects, parse_rdat_subobjects_payload, parse_sm5_program,
     CompiledDxbcShader, DxbcBindingKind, DxbcChunk, DxbcConstantBufferDesc, DxbcContainer,
     DxbcProgramStage, DxbcResourceBindingDesc, DxbcSignatureElement, DxbcSpirvBinding,
-    DxilHeaderInfo, Sm5Instruction, Sm5Opcode, Sm5Operand, Sm5Program, Sm5RegType, DXBC_MAGIC,
-    DXIL_LLVM_BITCODE_MAGIC, DXIL_PROGRAM_MAGIC,
+    DxilHeaderInfo, DxilRdatSubobject, DxilRdatSubobjectKind, Sm5Instruction, Sm5Opcode,
+    Sm5Operand, Sm5Program, Sm5RegType, DXBC_MAGIC, DXIL_LLVM_BITCODE_MAGIC, DXIL_PROGRAM_MAGIC,
 };
 pub use dxil::{
     build_m10_dxil_raytracing_lib_dxbc, build_m8_dxil_compute_dxbc, build_m8_dxil_pixel_dxbc,

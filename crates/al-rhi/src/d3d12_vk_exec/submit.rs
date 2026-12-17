@@ -4,11 +4,12 @@
 use super::barriers::transition_image_layout_for_queue;
 use super::descriptors::{for_each_srv_texture_id, for_each_storage_image_id};
 use super::ffi::{
-    VkClearAttachment, VkClearDepthStencilValue, VkClearRect, VkConditionalRenderingBeginInfoEXT,
-    VkDescriptorPool, VkImageCopy, VK_ATTACHMENT_LOAD_OP_LOAD,
-    VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-    VK_INDEX_TYPE_UINT16, VK_INDEX_TYPE_UINT32, VK_PIPELINE_BIND_POINT_COMPUTE,
-    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT,
+    encode_dxgi_clear_texel, VkClearAttachment, VkClearDepthStencilValue, VkClearRect,
+    VkConditionalRenderingBeginInfoEXT, VkDescriptorPool, VkImageCopy, VkImageResolve,
+    VK_ATTACHMENT_LOAD_OP_LOAD, VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT,
+    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_INDEX_TYPE_UINT16, VK_INDEX_TYPE_UINT32,
+    VK_PIPELINE_BIND_POINT_COMPUTE, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+    VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT,
 };
 use super::memory::GpuBufferRes;
 use super::timestamps::{
@@ -18,8 +19,8 @@ use super::timestamps::{
 use super::types::{D3d12ExecBoundSlot, D3d12ExecCommand, D3d12ExecQueueKind};
 use super::D3d12VkExecutor;
 use crate::vulkan::{
-    FnWaitSemaphores, VkClearColorValue, VkClearValue, VkCommandBuffer, VkCommandPool, VkExtent2D,
-    VkFlags, VkImageSubresourceLayers, VkImageSubresourceRange, VkQueue, VkRect2D,
+    FnWaitSemaphores, VkBuffer, VkClearColorValue, VkClearValue, VkCommandBuffer, VkCommandPool,
+    VkExtent2D, VkFlags, VkImageSubresourceLayers, VkImageSubresourceRange, VkQueue, VkRect2D,
     VkRenderingAttachmentInfo, VkRenderingInfo, VkSemaphore, VkSemaphoreWaitInfo, VkViewport,
     VK_ATTACHMENT_STORE_OP_STORE, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_DEPTH_BIT,
     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
@@ -597,6 +598,7 @@ impl D3d12VkExecutor {
         let mut cur_topology: u32 = 4; // TRIANGLELIST
         let mut cur_vbs: BTreeMap<u32, (u64, u64, u32)> = BTreeMap::new();
         let mut cur_ib: Option<(u64, u64, u32)> = None;
+        let mut clear_staging_cache: BTreeMap<(u64, [u32; 4], u32), VkBuffer> = BTreeMap::new();
 
         for command in commands {
             match command {
@@ -703,7 +705,7 @@ impl D3d12VkExecutor {
                             &mut in_render_pass,
                             &mut active_occlusion_queries,
                         );
-                        self.record_resolve_occlusion_queries(
+                        self.record_resolve_queries_to_buffer(
                             vk_cmd,
                             *query_heap_id,
                             (*start_index, *num_queries),
@@ -713,15 +715,39 @@ impl D3d12VkExecutor {
                         );
                         wrote_gpu_work = true;
                     } else if *query_type == D3D12_QUERY_TYPE_TIMESTAMP {
-                        pending_query_resolves.push(PendingQueryResolve {
-                            query_heap_id: *query_heap_id,
-                            query_type: *query_type,
-                            start_index: *start_index,
-                            num_queries: *num_queries,
-                            dst_res_id: *dst_res_id,
-                            aligned_dst_offset: *aligned_dst_offset,
-                            valid_bits: ts_valid_bits,
-                        });
+                        if self.can_resolve_queries_on_gpu(
+                            *query_heap_id,
+                            *start_index,
+                            *num_queries,
+                            *dst_res_id,
+                            true,
+                            ts_valid_bits,
+                        ) {
+                            self.end_render_pass_with_queries(
+                                vk_cmd,
+                                &mut in_render_pass,
+                                &mut active_occlusion_queries,
+                            );
+                            self.record_resolve_queries_to_buffer(
+                                vk_cmd,
+                                *query_heap_id,
+                                (*start_index, *num_queries),
+                                *dst_res_id,
+                                *aligned_dst_offset,
+                                &mut vk_barriers,
+                            );
+                            wrote_gpu_work = true;
+                        } else {
+                            pending_query_resolves.push(PendingQueryResolve {
+                                query_heap_id: *query_heap_id,
+                                query_type: *query_type,
+                                start_index: *start_index,
+                                num_queries: *num_queries,
+                                dst_res_id: *dst_res_id,
+                                aligned_dst_offset: *aligned_dst_offset,
+                                valid_bits: ts_valid_bits,
+                            });
+                        }
                     }
                 }
                 D3d12ExecCommand::SetPredication {
@@ -1206,78 +1232,128 @@ impl D3d12VkExecutor {
                             &mut active_occlusion_queries,
                         );
                     }
-                    self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, &mut vk_barriers);
-                    if dst_id != src_id
-                        && self.images.contains_key(dst_id)
-                        && self.images.contains_key(src_id)
-                    {
-                        let src_meta = {
-                            let s = self.images.get_mut(src_id).unwrap();
-                            transition_image_layout_for_queue(
-                                &self.vk_dev,
-                                vk_cmd,
-                                s,
-                                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                queue_kind,
-                                &mut vk_barriers,
-                            );
-                            (s.image, s.width, s.height, s.mip_levels, s.is_depth)
-                        };
-                        let dst_meta = {
-                            let d = self.images.get_mut(dst_id).unwrap();
-                            transition_image_layout_for_queue(
-                                &self.vk_dev,
-                                vk_cmd,
-                                d,
-                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                queue_kind,
-                                &mut vk_barriers,
-                            );
-                            (d.image, d.width, d.height, d.mip_levels, d.is_depth)
-                        };
-                        let sm = (*src_mip).min(src_meta.3.saturating_sub(1));
-                        let dm = (*dst_mip).min(dst_meta.3.saturating_sub(1));
-                        let cw = (src_meta.1 >> sm).max(1).min((dst_meta.1 >> dm).max(1));
-                        let ch = (src_meta.2 >> sm).max(1).min((dst_meta.2 >> dm).max(1));
-                        let ic = VkImageCopy {
-                            src_subresource: VkImageSubresourceLayers {
-                                aspect_mask: if src_meta.4 {
-                                    VK_IMAGE_ASPECT_DEPTH_BIT
-                                } else {
-                                    VK_IMAGE_ASPECT_COLOR_BIT
-                                },
-                                mip_level: sm,
-                                base_array_layer: 0,
-                                layer_count: 1,
-                            },
-                            src_offset: [0, 0, 0],
-                            dst_subresource: VkImageSubresourceLayers {
-                                aspect_mask: if dst_meta.4 {
-                                    VK_IMAGE_ASPECT_DEPTH_BIT
-                                } else {
-                                    VK_IMAGE_ASPECT_COLOR_BIT
-                                },
-                                mip_level: dm,
-                                base_array_layer: 0,
-                                layer_count: 1,
-                            },
-                            dst_offset: [0, 0, 0],
-                            extent: [cw, ch, 1],
-                        };
-                        unsafe {
-                            (self.fns.cmd_copy_image)(
-                                vk_cmd,
-                                src_meta.0,
-                                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                dst_meta.0,
-                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                1,
-                                &ic,
-                            );
-                        }
-                        self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, &mut vk_barriers);
-                        wrote_gpu_work = true;
+                    self.record_copy_image_region(
+                        vk_cmd,
+                        queue_kind,
+                        &mut vk_barriers,
+                        *dst_id,
+                        *dst_mip,
+                        [0, 0, 0],
+                        *src_id,
+                        *src_mip,
+                        [0, 0, 0],
+                        None,
+                        &mut wrote_gpu_work,
+                    );
+                }
+                D3d12ExecCommand::CopyTextureToTextureRegion {
+                    dst_id,
+                    dst_mip,
+                    dst_offset,
+                    src_id,
+                    src_mip,
+                    src_offset,
+                    extent,
+                } => {
+                    if in_render_pass {
+                        self.end_render_pass_with_queries(
+                            vk_cmd,
+                            &mut in_render_pass,
+                            &mut active_occlusion_queries,
+                        );
                     }
+                    self.record_copy_image_region(
+                        vk_cmd,
+                        queue_kind,
+                        &mut vk_barriers,
+                        *dst_id,
+                        *dst_mip,
+                        *dst_offset,
+                        *src_id,
+                        *src_mip,
+                        *src_offset,
+                        Some(*extent),
+                        &mut wrote_gpu_work,
+                    );
+                }
+                D3d12ExecCommand::FillBuffer {
+                    dst_id,
+                    dst_offset,
+                    num_bytes,
+                    pattern,
+                } => {
+                    if in_render_pass {
+                        self.end_render_pass_with_queries(
+                            vk_cmd,
+                            &mut in_render_pass,
+                            &mut active_occlusion_queries,
+                        );
+                    }
+                    self.record_fill_buffer(
+                        vk_cmd,
+                        queue_kind,
+                        &mut vk_barriers,
+                        *dst_id,
+                        *dst_offset,
+                        *num_bytes,
+                        pattern,
+                        &mut wrote_gpu_work,
+                    )?;
+                }
+                D3d12ExecCommand::ClearTextureRegion {
+                    dst_id,
+                    mip_slice,
+                    color_bits,
+                    dst_box,
+                } => {
+                    if in_render_pass {
+                        self.end_render_pass_with_queries(
+                            vk_cmd,
+                            &mut in_render_pass,
+                            &mut active_occlusion_queries,
+                        );
+                    }
+                    self.record_clear_texture_region(
+                        vk_cmd,
+                        queue_kind,
+                        &mut vk_barriers,
+                        &mut clear_staging_cache,
+                        *dst_id,
+                        *mip_slice,
+                        *color_bits,
+                        *dst_box,
+                        &mut wrote_gpu_work,
+                    )?;
+                }
+                D3d12ExecCommand::ResolveSubresource {
+                    dst_id,
+                    dst_mip,
+                    dst_offset,
+                    src_id,
+                    src_mip,
+                    src_offset,
+                    extent,
+                } => {
+                    if in_render_pass {
+                        self.end_render_pass_with_queries(
+                            vk_cmd,
+                            &mut in_render_pass,
+                            &mut active_occlusion_queries,
+                        );
+                    }
+                    self.record_resolve_subresource(
+                        vk_cmd,
+                        queue_kind,
+                        &mut vk_barriers,
+                        *dst_id,
+                        *dst_mip,
+                        *dst_offset,
+                        *src_id,
+                        *src_mip,
+                        *src_offset,
+                        *extent,
+                        &mut wrote_gpu_work,
+                    );
                 }
                 D3d12ExecCommand::Dispatch {
                     pso_id,
@@ -1921,5 +1997,439 @@ impl D3d12VkExecutor {
             }
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_copy_image_region(
+        &mut self,
+        vk_cmd: VkCommandBuffer,
+        queue_kind: D3d12ExecQueueKind,
+        vk_barriers: &mut usize,
+        dst_id: u64,
+        dst_mip: u32,
+        dst_offset: [u32; 3],
+        src_id: u64,
+        src_mip: u32,
+        src_offset: [u32; 3],
+        extent: Option<[u32; 3]>,
+        wrote_gpu_work: &mut bool,
+    ) {
+        self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, vk_barriers);
+        if dst_id == src_id
+            || !self.images.contains_key(&dst_id)
+            || !self.images.contains_key(&src_id)
+        {
+            return;
+        }
+        let src_meta = {
+            let s = self.images.get_mut(&src_id).unwrap();
+            transition_image_layout_for_queue(
+                &self.vk_dev,
+                vk_cmd,
+                s,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                queue_kind,
+                vk_barriers,
+            );
+            (s.image, s.width, s.height, s.mip_levels, s.is_depth)
+        };
+        let dst_meta = {
+            let d = self.images.get_mut(&dst_id).unwrap();
+            transition_image_layout_for_queue(
+                &self.vk_dev,
+                vk_cmd,
+                d,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                queue_kind,
+                vk_barriers,
+            );
+            (d.image, d.width, d.height, d.mip_levels, d.is_depth)
+        };
+        let sm = src_mip.min(src_meta.3.saturating_sub(1));
+        let dm = dst_mip.min(dst_meta.3.saturating_sub(1));
+        let max_sw = (src_meta.1 >> sm).max(1).saturating_sub(src_offset[0]);
+        let max_sh = (src_meta.2 >> sm).max(1).saturating_sub(src_offset[1]);
+        let max_dw = (dst_meta.1 >> dm).max(1).saturating_sub(dst_offset[0]);
+        let max_dh = (dst_meta.2 >> dm).max(1).saturating_sub(dst_offset[1]);
+        let (rw, rh) = if let Some(ext) = extent {
+            (
+                ext[0].min(max_sw).min(max_dw),
+                ext[1].min(max_sh).min(max_dh),
+            )
+        } else {
+            (max_sw.min(max_dw), max_sh.min(max_dh))
+        };
+        if rw == 0 || rh == 0 {
+            return;
+        }
+        let ic = VkImageCopy {
+            src_subresource: VkImageSubresourceLayers {
+                aspect_mask: if src_meta.4 {
+                    VK_IMAGE_ASPECT_DEPTH_BIT
+                } else {
+                    VK_IMAGE_ASPECT_COLOR_BIT
+                },
+                mip_level: sm,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            src_offset: [src_offset[0] as i32, src_offset[1] as i32, 0],
+            dst_subresource: VkImageSubresourceLayers {
+                aspect_mask: if dst_meta.4 {
+                    VK_IMAGE_ASPECT_DEPTH_BIT
+                } else {
+                    VK_IMAGE_ASPECT_COLOR_BIT
+                },
+                mip_level: dm,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            dst_offset: [dst_offset[0] as i32, dst_offset[1] as i32, 0],
+            extent: [rw, rh, 1],
+        };
+        unsafe {
+            (self.fns.cmd_copy_image)(
+                vk_cmd,
+                src_meta.0,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                dst_meta.0,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                1,
+                &ic,
+            );
+        }
+        self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, vk_barriers);
+        *wrote_gpu_work = true;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_fill_buffer(
+        &mut self,
+        vk_cmd: VkCommandBuffer,
+        queue_kind: D3d12ExecQueueKind,
+        vk_barriers: &mut usize,
+        dst_id: u64,
+        dst_offset: u64,
+        num_bytes: u64,
+        pattern: &[u8],
+        wrote_gpu_work: &mut bool,
+    ) -> Result<(), AlError> {
+        self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, vk_barriers);
+        let Some((dst_buf, dst_size)) = self.buffers.get(&dst_id).map(|b| (b.buffer, b.size_bytes))
+        else {
+            return Ok(());
+        };
+        let fill_len = num_bytes.min(dst_size.saturating_sub(dst_offset));
+        if fill_len == 0 {
+            return Ok(());
+        }
+        let pat_word = match pattern.len() {
+            0 => Some(0u32),
+            1 => Some(u32::from_le_bytes([pattern[0]; 4])),
+            2 => Some(u32::from_le_bytes([
+                pattern[0], pattern[1], pattern[0], pattern[1],
+            ])),
+            4 => Some(u32::from_le_bytes([
+                pattern[0], pattern[1], pattern[2], pattern[3],
+            ])),
+            16 => {
+                let d0 = u32::from_le_bytes([pattern[0], pattern[1], pattern[2], pattern[3]]);
+                let d1 = u32::from_le_bytes([pattern[4], pattern[5], pattern[6], pattern[7]]);
+                let d2 = u32::from_le_bytes([pattern[8], pattern[9], pattern[10], pattern[11]]);
+                let d3 = u32::from_le_bytes([pattern[12], pattern[13], pattern[14], pattern[15]]);
+                if d0 == d1 && d1 == d2 && d2 == d3 {
+                    Some(d0)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(word) = pat_word {
+            if queue_kind != D3d12ExecQueueKind::Copy && dst_offset % 4 == 0 && fill_len % 4 == 0 {
+                unsafe {
+                    (self.fns.cmd_fill_buffer)(vk_cmd, dst_buf, dst_offset, fill_len, word);
+                }
+                self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, vk_barriers);
+                *wrote_gpu_work = true;
+                return Ok(());
+            }
+        }
+        let staging = self.alloc_staging_fill_buffer(fill_len, pattern)?;
+        let region = [0u64, dst_offset, fill_len];
+        unsafe {
+            (self.vk_dev.device_fns().cmd_copy_buffer)(vk_cmd, staging, dst_buf, 1, &region);
+        }
+        self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, vk_barriers);
+        *wrote_gpu_work = true;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_clear_texture_region(
+        &mut self,
+        vk_cmd: VkCommandBuffer,
+        queue_kind: D3d12ExecQueueKind,
+        vk_barriers: &mut usize,
+        clear_staging_cache: &mut BTreeMap<(u64, [u32; 4], u32), VkBuffer>,
+        dst_id: u64,
+        mip_slice: u32,
+        color_bits: [u32; 4],
+        dst_box: Option<[u32; 6]>,
+        wrote_gpu_work: &mut bool,
+    ) -> Result<(), AlError> {
+        let Some((img_handle, dxgi_fmt, iw, ih, imips, is_depth)) =
+            self.images.get(&dst_id).map(|i| {
+                (
+                    i.image,
+                    i.dxgi_format,
+                    i.width,
+                    i.height,
+                    i.mip_levels,
+                    i.is_depth,
+                )
+            })
+        else {
+            return Ok(());
+        };
+        let base = mip_slice.min(imips.saturating_sub(1));
+        let mw = (iw >> base).max(1);
+        let mh = (ih >> base).max(1);
+        let (x, y, cw, ch) = if let Some(b) = dst_box {
+            let ox = b[0].min(mw);
+            let oy = b[1].min(mh);
+            (ox, oy, b[3].min(mw - ox), b[4].min(mh - oy))
+        } else {
+            (0, 0, mw, mh)
+        };
+        if cw == 0 || ch == 0 {
+            return Ok(());
+        }
+        self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, vk_barriers);
+        {
+            let img_ref = self.images.get_mut(&dst_id).unwrap();
+            transition_image_layout_for_queue(
+                &self.vk_dev,
+                vk_cmd,
+                img_ref,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                queue_kind,
+                vk_barriers,
+            );
+        }
+        if x == 0 && y == 0 && cw == mw && ch == mh && !is_depth {
+            let floats = [
+                f32::from_bits(color_bits[0]),
+                f32::from_bits(color_bits[1]),
+                f32::from_bits(color_bits[2]),
+                f32::from_bits(color_bits[3]),
+            ];
+            let cv = VkClearColorValue { float32: floats };
+            let range = VkImageSubresourceRange {
+                aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                base_mip_level: base,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            };
+            unsafe {
+                (self.vk_dev.device_fns().cmd_clear_color_image)(
+                    vk_cmd,
+                    img_handle,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    &cv,
+                    1,
+                    &range,
+                );
+            }
+        } else if is_depth {
+            let cd = VkClearDepthStencilValue {
+                depth: f32::from_bits(color_bits[0]),
+                stencil: color_bits[1],
+            };
+            let range = VkImageSubresourceRange {
+                aspect_mask: VK_IMAGE_ASPECT_DEPTH_BIT,
+                base_mip_level: base,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            };
+            unsafe {
+                (self.fns.cmd_clear_depth_stencil_image)(
+                    vk_cmd,
+                    img_handle,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    &cd,
+                    1,
+                    &range,
+                );
+            }
+        } else {
+            let texel = encode_dxgi_clear_texel(dxgi_fmt, color_bits);
+            let px_count = u64::from(cw) * u64::from(ch);
+            let total_bytes = px_count * (texel.len() as u64);
+            let key = (px_count, color_bits, dxgi_fmt);
+            let staging = if let Some(&existing) = clear_staging_cache.get(&key) {
+                existing
+            } else {
+                let buf = self.alloc_staging_fill_buffer(total_bytes, &texel)?;
+                clear_staging_cache.insert(key, buf);
+                buf
+            };
+            let bic = crate::vulkan::VkBufferImageCopy {
+                buffer_offset: 0,
+                buffer_row_length: cw,
+                buffer_image_height: ch,
+                image_subresource: VkImageSubresourceLayers {
+                    aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                    mip_level: base,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                image_offset: [x as i32, y as i32, 0],
+                image_extent: [cw, ch, 1],
+            };
+            unsafe {
+                (self.vk_dev.device_fns().cmd_copy_buffer_to_image)(
+                    vk_cmd,
+                    staging,
+                    img_handle,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    1,
+                    &bic,
+                );
+            }
+        }
+        self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, vk_barriers);
+        *wrote_gpu_work = true;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_resolve_subresource(
+        &mut self,
+        vk_cmd: VkCommandBuffer,
+        queue_kind: D3d12ExecQueueKind,
+        vk_barriers: &mut usize,
+        dst_id: u64,
+        dst_mip: u32,
+        dst_offset: [u32; 2],
+        src_id: u64,
+        src_mip: u32,
+        src_offset: [u32; 2],
+        extent: [u32; 2],
+        wrote_gpu_work: &mut bool,
+    ) {
+        self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, vk_barriers);
+        if dst_id == src_id
+            || !self.images.contains_key(&dst_id)
+            || !self.images.contains_key(&src_id)
+        {
+            return;
+        }
+        let src_sc = self.images.get(&src_id).map_or(1, |s| s.sample_count);
+        let dst_sc = self.images.get(&dst_id).map_or(1, |d| d.sample_count);
+        if src_sc <= 1 || dst_sc > 1 {
+            let ext = if extent[0] > 0 && extent[1] > 0 {
+                Some([extent[0], extent[1], 1])
+            } else {
+                None
+            };
+            self.record_copy_image_region(
+                vk_cmd,
+                queue_kind,
+                vk_barriers,
+                dst_id,
+                dst_mip,
+                [dst_offset[0], dst_offset[1], 0],
+                src_id,
+                src_mip,
+                [src_offset[0], src_offset[1], 0],
+                ext,
+                wrote_gpu_work,
+            );
+            return;
+        }
+        let src_meta = {
+            let s = self.images.get_mut(&src_id).unwrap();
+            transition_image_layout_for_queue(
+                &self.vk_dev,
+                vk_cmd,
+                s,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                queue_kind,
+                vk_barriers,
+            );
+            (s.image, s.width, s.height, s.mip_levels, s.is_depth)
+        };
+        let dst_meta = {
+            let d = self.images.get_mut(&dst_id).unwrap();
+            transition_image_layout_for_queue(
+                &self.vk_dev,
+                vk_cmd,
+                d,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                queue_kind,
+                vk_barriers,
+            );
+            (d.image, d.width, d.height, d.mip_levels, d.is_depth)
+        };
+        let sm = src_mip.min(src_meta.3.saturating_sub(1));
+        let dm = dst_mip.min(dst_meta.3.saturating_sub(1));
+        let max_sw = (src_meta.1 >> sm).max(1).saturating_sub(src_offset[0]);
+        let max_sh = (src_meta.2 >> sm).max(1).saturating_sub(src_offset[1]);
+        let max_dw = (dst_meta.1 >> dm).max(1).saturating_sub(dst_offset[0]);
+        let max_dh = (dst_meta.2 >> dm).max(1).saturating_sub(dst_offset[1]);
+        let cw = if extent[0] > 0 {
+            extent[0].min(max_sw).min(max_dw)
+        } else {
+            max_sw.min(max_dw)
+        };
+        let ch = if extent[1] > 0 {
+            extent[1].min(max_sh).min(max_dh)
+        } else {
+            max_sh.min(max_dh)
+        };
+        if cw == 0 || ch == 0 {
+            return;
+        }
+        let region = VkImageResolve {
+            src_subresource: VkImageSubresourceLayers {
+                aspect_mask: if src_meta.4 {
+                    VK_IMAGE_ASPECT_DEPTH_BIT
+                } else {
+                    VK_IMAGE_ASPECT_COLOR_BIT
+                },
+                mip_level: sm,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            src_offset: [src_offset[0] as i32, src_offset[1] as i32, 0],
+            dst_subresource: VkImageSubresourceLayers {
+                aspect_mask: if dst_meta.4 {
+                    VK_IMAGE_ASPECT_DEPTH_BIT
+                } else {
+                    VK_IMAGE_ASPECT_COLOR_BIT
+                },
+                mip_level: dm,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            dst_offset: [dst_offset[0] as i32, dst_offset[1] as i32, 0],
+            extent: [cw, ch, 1],
+        };
+        unsafe {
+            (self.fns.cmd_resolve_image)(
+                vk_cmd,
+                src_meta.0,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                dst_meta.0,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                1,
+                &region,
+            );
+        }
+        self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, vk_barriers);
+        *wrote_gpu_work = true;
     }
 }

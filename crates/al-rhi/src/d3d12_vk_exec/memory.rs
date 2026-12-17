@@ -55,6 +55,7 @@ pub(super) struct GpuImageRes {
     pub width: u32,
     pub height: u32,
     pub mip_levels: u32,
+    pub sample_count: u32,
     pub is_depth: bool,
     pub current_layout: u32,
     pub views: BTreeMap<(u32, u32), VkImageView>, // (base_mip, level_count) -> VkImageView
@@ -275,7 +276,16 @@ impl D3d12VkExecutor {
         is_depth: bool,
         is_rtv: bool,
     ) -> Result<(VkImage, u32, bool, VkMemoryRequirements), AlError> {
-        self.alloc_raw_image_with_flags(width, height, mip_levels, dxgi_format, is_depth, is_rtv, 0)
+        self.alloc_raw_image_with_samples_and_flags(
+            width,
+            height,
+            mip_levels,
+            1,
+            dxgi_format,
+            is_depth,
+            is_rtv,
+            0,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -289,9 +299,42 @@ impl D3d12VkExecutor {
         is_rtv: bool,
         create_flags: VkFlags,
     ) -> Result<(VkImage, u32, bool, VkMemoryRequirements), AlError> {
+        self.alloc_raw_image_with_samples_and_flags(
+            width,
+            height,
+            mip_levels,
+            1,
+            dxgi_format,
+            is_depth,
+            is_rtv,
+            create_flags,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn alloc_raw_image_with_samples_and_flags(
+        &self,
+        width: u32,
+        height: u32,
+        mip_levels: u32,
+        sample_count: u32,
+        dxgi_format: u32,
+        is_depth: bool,
+        is_rtv: bool,
+        create_flags: VkFlags,
+    ) -> Result<(VkImage, u32, bool, VkMemoryRequirements), AlError> {
         let vk_format = dxgi_to_vk_image_format(dxgi_format, is_depth);
         let effective_depth = is_depth || vk_format == VK_FORMAT_D32_SFLOAT;
         let is_sparse = (create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) != 0;
+        let sc = sample_count.max(1);
+        let is_msaa = sc > 1;
+        let vk_samples = match sc {
+            2 => 2,
+            4 => 4,
+            8 => 8,
+            16 => 16,
+            _ => VK_SAMPLE_COUNT_1_BIT,
+        };
         let mut usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT
             | VK_IMAGE_USAGE_TRANSFER_DST_BIT
             | VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -299,12 +342,13 @@ impl D3d12VkExecutor {
             usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
         } else {
             if is_rtv
+                || is_msaa
                 || (!is_sparse
                     && matches!(vk_format, 37 | 43 | 44 | 50 | 64 | 97 | 100 | 109 | 122))
             {
                 usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
             }
-            if !is_sparse && matches!(vk_format, 37 | 97 | 98 | 100 | 109) {
+            if !is_sparse && !is_msaa && matches!(vk_format, 37 | 97 | 98 | 100 | 109) {
                 usage |= crate::vulkan::VK_IMAGE_USAGE_STORAGE_BIT;
             }
         }
@@ -318,7 +362,7 @@ impl D3d12VkExecutor {
             extent: [width.max(1), height.max(1), 1],
             mip_levels: mip_levels.max(1),
             array_layers: 1,
-            samples: VK_SAMPLE_COUNT_1_BIT,
+            samples: vk_samples,
             tiling: VK_IMAGE_TILING_OPTIMAL,
             usage,
             sharing_mode,
@@ -381,6 +425,30 @@ impl D3d12VkExecutor {
                     *dxgi_format,
                     *is_depth,
                     *is_rtv,
+                )?;
+                unsafe {
+                    (dfns.destroy_image)(dev, img, ptr::null());
+                }
+                Ok((reqs.size.max(4096), reqs.alignment.max(4096)))
+            }
+            D3d12ExecResourceKind::Texture2DMsaa {
+                width,
+                height,
+                mip_levels,
+                sample_count,
+                dxgi_format,
+                is_depth,
+                is_rtv,
+            } => {
+                let (img, _, _, reqs) = self.alloc_raw_image_with_samples_and_flags(
+                    *width,
+                    *height,
+                    *mip_levels,
+                    *sample_count,
+                    *dxgi_format,
+                    *is_depth,
+                    *is_rtv,
+                    0,
                 )?;
                 unsafe {
                     (dfns.destroy_image)(dev, img, ptr::null());
@@ -777,6 +845,15 @@ impl D3d12VkExecutor {
                 dxgi_format,
                 is_depth,
                 is_rtv,
+            }
+            | D3d12ExecResourceKind::Texture2DMsaa {
+                width,
+                height,
+                mip_levels,
+                dxgi_format,
+                is_depth,
+                is_rtv,
+                ..
             } => self.create_reserved_texture_2d_inner(
                 res_id,
                 width,
@@ -958,6 +1035,7 @@ impl D3d12VkExecutor {
                 width: w,
                 height: h,
                 mip_levels: mips,
+                sample_count: 1,
                 is_depth: eff_depth,
                 current_layout: VK_IMAGE_LAYOUT_UNDEFINED,
                 views: BTreeMap::new(),
@@ -1443,13 +1521,29 @@ impl D3d12VkExecutor {
                 dxgi_format,
                 is_depth,
                 is_rtv,
+            }
+            | D3d12ExecResourceKind::Texture2DMsaa {
+                width,
+                height,
+                mip_levels,
+                dxgi_format,
+                is_depth,
+                is_rtv,
+                ..
             } => {
+                let sc = match &spec.kind {
+                    D3d12ExecResourceKind::Texture2DMsaa { sample_count, .. } => {
+                        (*sample_count).max(1)
+                    }
+                    _ => 1,
+                };
                 let w = (*width).max(1);
                 let h = (*height).max(1);
                 let mips = (*mip_levels).max(1);
                 if let Some(existing) = self.images.get(&spec.id) {
                     if existing.width == w
                         && existing.height == h
+                        && existing.sample_count == sc
                         && existing.dxgi_format == *dxgi_format
                     {
                         return Ok(());
@@ -1460,8 +1554,17 @@ impl D3d12VkExecutor {
                 let dev = self.vk_dev.vk_device();
                 if let Some((heap_id, heap_offset)) = spec.placed_heap {
                     if let Some(heap) = self.heaps.get(&heap_id) {
-                        let (img, vk_format, eff_depth, reqs) =
-                            self.alloc_raw_image(w, h, mips, *dxgi_format, *is_depth, *is_rtv)?;
+                        let (img, vk_format, eff_depth, reqs) = self
+                            .alloc_raw_image_with_samples_and_flags(
+                                w,
+                                h,
+                                mips,
+                                sc,
+                                *dxgi_format,
+                                *is_depth,
+                                *is_rtv,
+                                0,
+                            )?;
                         let compat = (reqs.memory_type_bits & (1u32 << heap.memory_type_index))
                             != 0
                             && (heap_offset % reqs.alignment.max(1) == 0)
@@ -1483,6 +1586,7 @@ impl D3d12VkExecutor {
                                     width: w,
                                     height: h,
                                     mip_levels: mips,
+                                    sample_count: sc,
                                     is_depth: eff_depth,
                                     current_layout: VK_IMAGE_LAYOUT_UNDEFINED,
                                     views: BTreeMap::new(),
@@ -1496,8 +1600,17 @@ impl D3d12VkExecutor {
                         self.placed_fallback_count += 1;
                     }
                 }
-                let (img, vk_format, eff_depth, reqs) =
-                    self.alloc_raw_image(w, h, mips, *dxgi_format, *is_depth, *is_rtv)?;
+                let (img, vk_format, eff_depth, reqs) = self
+                    .alloc_raw_image_with_samples_and_flags(
+                        w,
+                        h,
+                        mips,
+                        sc,
+                        *dxgi_format,
+                        *is_depth,
+                        *is_rtv,
+                        0,
+                    )?;
                 let mem_idx = match self.vk_dev.find_memory_type(
                     reqs.memory_type_bits,
                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
@@ -1544,6 +1657,7 @@ impl D3d12VkExecutor {
                         width: w,
                         height: h,
                         mip_levels: mips,
+                        sample_count: sc,
                         is_depth: eff_depth,
                         current_layout: VK_IMAGE_LAYOUT_UNDEFINED,
                         views: BTreeMap::new(),
@@ -1829,17 +1943,22 @@ impl D3d12VkExecutor {
         self.map_and_read_memory(buf.memory, buf.memory_offset, read_len)
     }
 
-    pub(super) fn alloc_inline_ubo(&mut self, words: &[u32]) -> Result<VkBuffer, AlError> {
-        let needed = (words.len() * 4).max(256) as u64;
-        let usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    fn alloc_transient_host_buffer(
+        &mut self,
+        needed: u64,
+        usage: VkFlags,
+        label: &str,
+        fill_fn: impl FnOnce(&mut [u8]),
+    ) -> Result<VkBuffer, AlError> {
+        let alloc_bytes = needed.max(256);
         let props = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         let (buf, mem) = self
             .vk_dev
-            .create_buffer_with_memory(needed, usage, props, props)?;
+            .create_buffer_with_memory(alloc_bytes, usage, props, props)?;
         let dfns = self.vk_dev.device_fns();
         let dev = self.vk_dev.vk_device();
         let mut mapped: *mut c_void = ptr::null_mut();
-        let map_res = unsafe { (dfns.map_memory)(dev, mem, 0, needed, 0, &mut mapped) };
+        let map_res = unsafe { (dfns.map_memory)(dev, mem, 0, alloc_bytes, 0, &mut mapped) };
         if map_res != VK_SUCCESS {
             unsafe {
                 (dfns.destroy_buffer)(dev, buf, ptr::null());
@@ -1848,18 +1967,13 @@ impl D3d12VkExecutor {
             return Err(AlError::new(
                 ErrorKind::BackendFailure,
                 "rhi::d3d12_vk_exec",
-                format!("vkMapMemory(inline_ubo) failed: {map_res}"),
+                format!("vkMapMemory({label}) failed: {map_res}"),
             ));
         }
         unsafe {
-            ptr::write_bytes(mapped.cast::<u8>(), 0, needed as usize);
-            if !words.is_empty() {
-                ptr::copy_nonoverlapping(
-                    words.as_ptr().cast::<u8>(),
-                    mapped.cast::<u8>(),
-                    words.len() * 4,
-                );
-            }
+            let slice = std::slice::from_raw_parts_mut(mapped.cast::<u8>(), alloc_bytes as usize);
+            slice.fill(0);
+            fill_fn(slice);
             (dfns.unmap_memory)(dev, mem);
         }
         self.inline_ubo_bufs.push(GpuBufferRes {
@@ -1867,10 +1981,52 @@ impl D3d12VkExecutor {
             memory: mem,
             memory_offset: 0,
             owns_memory: true,
-            size_bytes: needed,
+            size_bytes: alloc_bytes,
             host_visible: true,
         });
         Ok(buf)
+    }
+
+    pub(super) fn alloc_inline_ubo(&mut self, words: &[u32]) -> Result<VkBuffer, AlError> {
+        let needed = (words.len() * 4).max(256) as u64;
+        self.alloc_transient_host_buffer(
+            needed,
+            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            "inline_ubo",
+            |dst| {
+                if !words.is_empty() {
+                    let src_bytes = unsafe {
+                        std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 4)
+                    };
+                    dst[..src_bytes.len()].copy_from_slice(src_bytes);
+                }
+            },
+        )
+    }
+
+    pub(super) fn alloc_staging_fill_buffer(
+        &mut self,
+        total_bytes: u64,
+        pattern: &[u8],
+    ) -> Result<VkBuffer, AlError> {
+        let len = total_bytes as usize;
+        self.alloc_transient_host_buffer(
+            total_bytes.max(4),
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            "staging_fill",
+            |dst| {
+                if pattern.is_empty() || len == 0 {
+                    return;
+                }
+                let p_len = pattern.len();
+                let mut off = 0usize;
+                while off < len {
+                    let chunk = (len - off).min(p_len);
+                    dst[off..off + chunk].copy_from_slice(&pattern[..chunk]);
+                    off += chunk;
+                }
+            },
+        )
     }
 
     pub(super) fn clear_inline_ubos(&mut self) {

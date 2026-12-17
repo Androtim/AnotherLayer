@@ -19,6 +19,15 @@ pub enum D3d12ExecResourceKind {
         is_depth: bool,
         is_rtv: bool,
     },
+    Texture2DMsaa {
+        width: u32,
+        height: u32,
+        mip_levels: u32,
+        sample_count: u32,
+        dxgi_format: u32,
+        is_depth: bool,
+        is_rtv: bool,
+    },
 }
 
 /// Standard D3D12 sparse tile byte size (`64 KiB`).
@@ -706,8 +715,24 @@ pub struct D3d12ExecRtTriangleGeomSpec {
 }
 
 #[derive(Debug, Clone)]
+pub struct D3d12ExecRtAabbGeomSpec {
+    pub aabb_res_id: u64,
+    pub aabb_offset: u64,
+    pub aabb_count: u32,
+    pub aabb_stride: u32,
+    pub opaque: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum D3d12ExecRtGeomSpec {
+    Triangles(D3d12ExecRtTriangleGeomSpec),
+    Aabbs(D3d12ExecRtAabbGeomSpec),
+}
+
+#[derive(Debug, Clone)]
 pub enum D3d12ExecRtAsInputs {
     BottomLevelTriangles(Vec<D3d12ExecRtTriangleGeomSpec>),
+    BottomLevelGeometries(Vec<D3d12ExecRtGeomSpec>),
     TopLevelInstances {
         instance_buf_id: u64,
         instance_buf_offset: u64,
@@ -789,6 +814,36 @@ pub enum D3d12ExecCommand {
         src_id: u64,
         dst_mip: u32,
         src_mip: u32,
+    },
+    CopyTextureToTextureRegion {
+        dst_id: u64,
+        dst_mip: u32,
+        dst_offset: [u32; 3],
+        src_id: u64,
+        src_mip: u32,
+        src_offset: [u32; 3],
+        extent: [u32; 3],
+    },
+    FillBuffer {
+        dst_id: u64,
+        dst_offset: u64,
+        num_bytes: u64,
+        pattern: Vec<u8>,
+    },
+    ClearTextureRegion {
+        dst_id: u64,
+        mip_slice: u32,
+        color_bits: [u32; 4],
+        dst_box: Option<[u32; 6]>,
+    },
+    ResolveSubresource {
+        dst_id: u64,
+        dst_mip: u32,
+        dst_offset: [u32; 2],
+        src_id: u64,
+        src_mip: u32,
+        src_offset: [u32; 2],
+        extent: [u32; 2],
     },
     SetRenderTargets {
         rtvs: Vec<(u64, u32)>,
