@@ -26,6 +26,7 @@ macro_rules! win64_abi_fn {
 pub mod advapi32;
 pub mod api_set_ext;
 pub mod bcrypt;
+pub mod bgfx_wgpu_100;
 pub mod crt_gdi_ext;
 pub mod engine_ui_sys;
 pub mod godot_batch2;
@@ -79,7 +80,8 @@ pub const NTSTATUS_NOT_FOUND: i32 = 0xC000_0225u32 as i32;
 /// Combined per-instance Win64 OS HLE context covering `advapi32`, `bcrypt`, `ole32`/`combase`,
 /// `shell32`/`shlwapi`, `mfplat`, Win64 engine UI/system extensions, standalone `msvcrt`/`gdi32`/`shell32` extensions,
 /// Godot batch-2 OS extensions (`winmm`, `dbghelp`, `imm32`, `crypt32`, `hid`, `avrt`, `iphlpapi`, `uxtheme`),
-/// Godot batch-3 `kernel32`/`user32` extensions, and Godot batch-4 `msvcrt`/`gdi32`/`ws2_32`/`ole32`/`ntdll` extensions.
+/// Godot batch-3 `kernel32`/`user32` extensions, Godot batch-4 `msvcrt`/`gdi32`/`ws2_32`/`ole32`/`ntdll` extensions,
+/// and `bgfx`/`wgpu-native` non-WGL standalone HLE extensions.
 #[derive(Debug)]
 pub struct Win64OsExtContext {
     pub advapi32: advapi32::Advapi32State,
@@ -93,6 +95,7 @@ pub struct Win64OsExtContext {
     pub godot_batch3: godot_batch3::GodotBatch3State,
     pub godot_batch4: godot_batch4::GodotBatch4State,
     pub api_set_ext: api_set_ext::ApiSetExtState,
+    pub bgfx_wgpu: bgfx_wgpu_100::BgfxWgpu100State,
     recorder: RwLock<Option<Arc<FlightRecorder>>>,
 }
 
@@ -118,6 +121,7 @@ impl Win64OsExtContext {
             godot_batch3: godot_batch3::GodotBatch3State::new(),
             godot_batch4: godot_batch4::GodotBatch4State::new(),
             api_set_ext: api_set_ext::ApiSetExtState::new(),
+            bgfx_wgpu: bgfx_wgpu_100::BgfxWgpu100State::new(),
             recorder: RwLock::new(None),
         }
     }
@@ -129,6 +133,7 @@ impl Win64OsExtContext {
         self.godot_batch3.attach_recorder(Arc::clone(&recorder));
         self.godot_batch4.attach_recorder(Arc::clone(&recorder));
         self.api_set_ext.attach_recorder(Arc::clone(&recorder));
+        self.bgfx_wgpu.attach_recorder(Arc::clone(&recorder));
         *self
             .recorder
             .write()
@@ -139,7 +144,8 @@ impl Win64OsExtContext {
     pub fn attach_vfs(&self, vfs: Arc<VfsRouter>) {
         self.shell.attach_vfs(Arc::clone(&vfs));
         self.crt_gdi.attach_vfs(Arc::clone(&vfs));
-        self.godot_batch3.attach_vfs(vfs);
+        self.godot_batch3.attach_vfs(Arc::clone(&vfs));
+        self.bgfx_wgpu.attach_vfs(vfs);
     }
 
     /// Attaches a [`crate::threading::ThreadingRuntime`] for `CreateEventExA` / `MsgWaitForMultipleObjects`.
@@ -150,7 +156,8 @@ impl Win64OsExtContext {
     /// Attaches a [`crate::window::WindowRuntime`] for monitor/focus/DWM/timer integration.
     pub fn attach_windows(&self, windows: Arc<crate::window::WindowRuntime>) {
         self.engine_ui.attach_windows(Arc::clone(&windows));
-        self.godot_batch3.attach_windows(windows);
+        self.godot_batch3.attach_windows(Arc::clone(&windows));
+        self.bgfx_wgpu.attach_windows(windows);
     }
 
     /// Attaches an optional guest `SetLastError` callback.
@@ -160,6 +167,7 @@ impl Win64OsExtContext {
         self.godot_batch3.attach_last_error_setter(setter);
         self.godot_batch4.attach_last_error_setter(setter);
         self.api_set_ext.attach_last_error_setter(setter);
+        self.bgfx_wgpu.attach_last_error_setter(setter);
     }
 
     /// Detaches runtime-scoped hooks when guest execution exits.
@@ -169,6 +177,7 @@ impl Win64OsExtContext {
         self.godot_batch3.detach_runtime_hooks();
         self.godot_batch4.detach_runtime_hooks();
         self.api_set_ext.detach_runtime_hooks();
+        self.bgfx_wgpu.detach_runtime_hooks();
         *self
             .recorder
             .write()
@@ -531,6 +540,46 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             | "wglGetProcAddress"
             | "wglMakeCurrent",
         ) => Some(ImportResolution::HleStubbed),
+        (
+            "msvcrt.dll" | "ucrtbase.dll",
+            "_close" | "_localtime64" | "_lock" | "_open_osfhandle" | "_strtoi64" | "_strtoui64"
+            | "_time64" | "_unlock" | "_wmkdir" | "_wremove" | "_wrmdir" | "isprint" | "isxdigit"
+            | "mbstowcs" | "wcstombs" | "_hypot" | "cosh" | "coshf" | "fma" | "fmaf" | "log1p"
+            | "log1pf" | "sinh" | "sinhf",
+        ) => Some(ImportResolution::HleImplemented),
+        ("msvcrt.dll" | "ucrtbase.dll", "_seh_filter_dll") => Some(ImportResolution::HleStubbed),
+        ("kernel32.dll" | "kernelbase.dll", "CreateProcessA" | "CreateProcessW") => {
+            Some(ImportResolution::HleStubbed)
+        }
+        (
+            "kernel32.dll" | "kernelbase.dll",
+            "DeleteProcThreadAttributeList"
+            | "GetConsoleWindow"
+            | "GetExitCodeProcess"
+            | "GetLargePageMinimum"
+            | "InitializeProcThreadAttributeList"
+            | "K32EnumProcessModules"
+            | "K32GetMappedFileNameW"
+            | "K32GetModuleBaseNameA"
+            | "QueryDosDeviceW"
+            | "SetDllDirectoryA"
+            | "SetHandleInformation"
+            | "UpdateProcThreadAttribute"
+            | "DisableThreadLibraryCalls"
+            | "SetThreadErrorMode",
+        ) => Some(ImportResolution::HleImplemented),
+        (
+            "setupapi.dll",
+            "SetupDiDestroyDeviceInfoList"
+            | "SetupDiEnumDeviceInfo"
+            | "SetupDiGetClassDevsW"
+            | "SetupDiGetDeviceRegistryPropertyW",
+        ) => Some(ImportResolution::HleStubbed),
+        ("oleaut32.dll", "GetErrorInfo" | "SetErrorInfo") => Some(ImportResolution::HleImplemented),
+        ("user32.dll", "GetClassInfoExA") => Some(ImportResolution::HleImplemented),
+        ("vcruntime140.dll" | "vcruntime140_1.dll", "__std_type_info_destroy_list") => {
+            Some(ImportResolution::HleImplemented)
+        }
         _ => None,
     }
 }
@@ -551,18 +600,25 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
         "msvcrt.dll" | "ucrtbase.dll" | "gdi32.dll" => {
             crt_gdi_ext::lookup_export(&canonical, sym_name)
                 .or_else(|| godot_batch4::lookup_export(&canonical, sym_name))
+                .or_else(|| bgfx_wgpu_100::lookup_export(&canonical, sym_name))
         }
         "ws2_32.dll" | "wsock32.dll" | "ntdll.dll" => {
             godot_batch4::lookup_export(&canonical, sym_name)
         }
         "mfplat.dll" => mfplat::lookup_export(sym_name),
-        "comdlg32.dll" | "uiautomationcore.dll" | "shcore.dll" | "dwmapi.dll" | "oleaut32.dll" => {
+        "comdlg32.dll" | "uiautomationcore.dll" | "shcore.dll" | "dwmapi.dll" => {
             engine_ui_sys::lookup_export(&canonical, sym_name)
         }
+        "oleaut32.dll" => engine_ui_sys::lookup_export(&canonical, sym_name)
+            .or_else(|| bgfx_wgpu_100::lookup_export(&canonical, sym_name)),
         "user32.dll" | "kernel32.dll" | "kernelbase.dll" => {
             engine_ui_sys::lookup_export(&canonical, sym_name)
                 .or_else(|| godot_batch3::lookup_export(&canonical, sym_name))
                 .or_else(|| api_set_ext::lookup_export(&canonical, sym_name))
+                .or_else(|| bgfx_wgpu_100::lookup_export(&canonical, sym_name))
+        }
+        "setupapi.dll" | "vcruntime140.dll" | "vcruntime140_1.dll" => {
+            bgfx_wgpu_100::lookup_export(&canonical, sym_name)
         }
         "winmm.dll" | "dbghelp.dll" | "imm32.dll" | "crypt32.dll" | "hid.dll" | "avrt.dll"
         | "iphlpapi.dll" | "uxtheme.dll" => godot_batch2::lookup_export(&canonical, sym_name),

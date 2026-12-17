@@ -12822,6 +12822,55 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("opengl32.dll", "wglGetCurrentContext"),
     ("opengl32.dll", "wglGetProcAddress"),
     ("opengl32.dll", "wglMakeCurrent"),
+    ("msvcrt.dll", "_close"),
+    ("msvcrt.dll", "_localtime64"),
+    ("msvcrt.dll", "_lock"),
+    ("msvcrt.dll", "_open_osfhandle"),
+    ("msvcrt.dll", "_strtoi64"),
+    ("msvcrt.dll", "_strtoui64"),
+    ("msvcrt.dll", "_time64"),
+    ("msvcrt.dll", "_unlock"),
+    ("msvcrt.dll", "_wmkdir"),
+    ("msvcrt.dll", "_wremove"),
+    ("msvcrt.dll", "_wrmdir"),
+    ("msvcrt.dll", "isprint"),
+    ("msvcrt.dll", "isxdigit"),
+    ("msvcrt.dll", "mbstowcs"),
+    ("msvcrt.dll", "wcstombs"),
+    ("ucrtbase.dll", "_seh_filter_dll"),
+    ("ucrtbase.dll", "_hypot"),
+    ("ucrtbase.dll", "cosh"),
+    ("ucrtbase.dll", "coshf"),
+    ("ucrtbase.dll", "fma"),
+    ("ucrtbase.dll", "fmaf"),
+    ("ucrtbase.dll", "log1p"),
+    ("ucrtbase.dll", "log1pf"),
+    ("ucrtbase.dll", "sinh"),
+    ("ucrtbase.dll", "sinhf"),
+    ("kernel32.dll", "CreateProcessA"),
+    ("kernel32.dll", "CreateProcessW"),
+    ("kernel32.dll", "DeleteProcThreadAttributeList"),
+    ("kernel32.dll", "GetConsoleWindow"),
+    ("kernel32.dll", "GetExitCodeProcess"),
+    ("kernel32.dll", "GetLargePageMinimum"),
+    ("kernel32.dll", "InitializeProcThreadAttributeList"),
+    ("kernel32.dll", "K32EnumProcessModules"),
+    ("kernel32.dll", "K32GetMappedFileNameW"),
+    ("kernel32.dll", "K32GetModuleBaseNameA"),
+    ("kernel32.dll", "QueryDosDeviceW"),
+    ("kernel32.dll", "SetDllDirectoryA"),
+    ("kernel32.dll", "SetHandleInformation"),
+    ("kernel32.dll", "UpdateProcThreadAttribute"),
+    ("kernel32.dll", "DisableThreadLibraryCalls"),
+    ("kernel32.dll", "SetThreadErrorMode"),
+    ("setupapi.dll", "SetupDiDestroyDeviceInfoList"),
+    ("setupapi.dll", "SetupDiEnumDeviceInfo"),
+    ("setupapi.dll", "SetupDiGetClassDevsW"),
+    ("setupapi.dll", "SetupDiGetDeviceRegistryPropertyW"),
+    ("oleaut32.dll", "GetErrorInfo"),
+    ("oleaut32.dll", "SetErrorInfo"),
+    ("user32.dll", "GetClassInfoExA"),
+    ("vcruntime140.dll", "__std_type_info_destroy_list"),
 ];
 
 fn count_linux_wx_violations(mapped: &MappedPe64Image, arena: &ExecutableThunkArena) -> u64 {
@@ -13196,6 +13245,200 @@ impl Drop for LinuxGodotBatch4HooksGuard {
     }
 }
 
+fn bw_hook_open_osfhandle(osfhandle: isize, _flags: i32) -> Result<Option<i32>, i32> {
+    if osfhandle == 0 || osfhandle == -1 {
+        return Err(22);
+    }
+    let env = LinuxExecEnv::get_env().ok_or(22)?;
+    let h = osfhandle as usize as u64;
+    let file_arc = env
+        .files
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&h)
+        .cloned();
+    if let Some(open_arc) = file_arc {
+        let fd = env.next_crt_fd.fetch_add(1, Ordering::Relaxed);
+        env.crt_fds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                fd,
+                CrtFdEntry {
+                    file: open_arc,
+                    win_handle: h,
+                },
+            );
+        return Ok(Some(fd));
+    }
+    if matches!(
+        h,
+        STD_INPUT_SENTINEL | STD_OUTPUT_SENTINEL | STD_ERROR_SENTINEL
+    ) || env
+        .named_pipes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&h)
+    {
+        return Ok(None);
+    }
+    Err(9)
+}
+
+fn bw_hook_close_fd(fd: i32) -> Result<bool, i32> {
+    let env = LinuxExecEnv::get_env().ok_or(9)?;
+    let removed_fd = env
+        .crt_fds
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&fd);
+    let Some(entry) = removed_fd else {
+        return Ok(false);
+    };
+    {
+        let mut f = entry
+            .file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = f.file.flush();
+    }
+    if Arc::strong_count(&entry.file) <= 2 {
+        let removed_file = env
+            .files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&entry.win_handle);
+        drop(entry);
+        if let Some(arc) = removed_file {
+            if Arc::strong_count(&arc) == 1 {
+                let g = arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if g.delete_on_close {
+                    let _ = fs::remove_file(&g.host_path);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn bw_hook_enum_modules() -> Vec<usize> {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return Vec::new();
+    };
+    let mut out = vec![env.guest_base as usize];
+    let hmods = env
+        .hmod_to_canonical
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for &h in hmods.keys() {
+        out.push(h as usize);
+    }
+    out
+}
+
+fn bw_hook_module_base_name(h_module: *mut c_void) -> Option<String> {
+    let env = LinuxExecEnv::get_env()?;
+    let full = module_file_name_str(&env, h_module)?;
+    let base = full.rsplit(['\\', '/']).next().unwrap_or(&full);
+    Some(base.to_owned())
+}
+
+fn bw_hook_mapped_file_guest_path(addr: usize) -> Option<String> {
+    let env = LinuxExecEnv::get_env()?;
+    let a = addr as u64;
+    if a >= env.guest_base && a < env.guest_base.saturating_add(env.guest_size) {
+        return module_file_name_str(&env, ptr::null_mut());
+    }
+    {
+        let hmods = env
+            .hmod_to_canonical
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (&base, canon) in hmods.iter() {
+            if a >= base && a < base.saturating_add(0x10000) {
+                return Some(format!("C:\\Windows\\System32\\{canon}"));
+            }
+        }
+    }
+    let views = env
+        .mapped_views
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (&base, view) in views.iter() {
+        if a >= base && a < base.saturating_add(view.view_len as u64) {
+            if let Some(ref f_arc) = view.file {
+                let guard = f_arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let fname = guard
+                    .host_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("mapped.bin");
+                return Some(format!("T:\\{fname}"));
+            }
+        }
+    }
+    None
+}
+
+fn bw_hook_lookup_window_class(
+    key: Result<&str, u16>,
+) -> Option<al_hle::win64_os_ext::bgfx_wgpu_100::RuntimeWindowClassMeta> {
+    let env = LinuxExecEnv::get_env()?;
+    match key {
+        Ok(name) => {
+            let classes = env
+                .window_classes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let &(atom, wndproc) = classes.get(&name.to_ascii_lowercase())?;
+            Some(
+                al_hle::win64_os_ext::bgfx_wgpu_100::RuntimeWindowClassMeta {
+                    atom,
+                    wndproc,
+                    class_name: name.to_owned(),
+                },
+            )
+        }
+        Err(atom) => {
+            let wndproc = env
+                .atom_to_wndproc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&atom)
+                .copied()?;
+            Some(
+                al_hle::win64_os_ext::bgfx_wgpu_100::RuntimeWindowClassMeta {
+                    atom,
+                    wndproc,
+                    class_name: format!("atom#{atom}"),
+                },
+            )
+        }
+    }
+}
+
+static LINUX_BGFX_WGPU_HOOKS: al_hle::win64_os_ext::bgfx_wgpu_100::BgfxWgpuRuntimeHooks =
+    al_hle::win64_os_ext::bgfx_wgpu_100::BgfxWgpuRuntimeHooks {
+        set_errno: crt_hook_set_errno,
+        open_osfhandle: bw_hook_open_osfhandle,
+        close_fd: bw_hook_close_fd,
+        enum_modules: bw_hook_enum_modules,
+        module_base_name: bw_hook_module_base_name,
+        mapped_file_guest_path: bw_hook_mapped_file_guest_path,
+        lookup_window_class: bw_hook_lookup_window_class,
+    };
+
+struct LinuxBgfxWgpuHooksGuard;
+impl Drop for LinuxBgfxWgpuHooksGuard {
+    fn drop(&mut self) {
+        al_hle::win64_os_ext::bgfx_wgpu_100::set_runtime_hooks(None);
+    }
+}
+
 pub(super) fn run_native_linux64(
     pe_bytes: &[u8],
     mut inspection: ExternalPe64Inspection,
@@ -13455,6 +13698,7 @@ pub(super) fn run_native_linux64(
         "iphlpapi.dll",
         "uxtheme.dll",
         "opengl32.dll",
+        "setupapi.dll",
         "d3d12.dll",
         "d3d12core.dll",
         "d3d12_x.dll",
@@ -13714,6 +13958,8 @@ pub(super) fn run_native_linux64(
     let _gb3_hooks_guard = LinuxGodotBatch3HooksGuard;
     al_hle::win64_os_ext::godot_batch4::set_runtime_hooks(Some(&LINUX_GODOT_BATCH4_HOOKS));
     let _gb4_hooks_guard = LinuxGodotBatch4HooksGuard;
+    al_hle::win64_os_ext::bgfx_wgpu_100::set_runtime_hooks(Some(&LINUX_BGFX_WGPU_HOOKS));
+    let _bw_hooks_guard = LinuxBgfxWgpuHooksGuard;
     let _signal_bridge = GuestSignalBridge::install()?;
 
     let run_env = Arc::clone(&env);
