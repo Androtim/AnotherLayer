@@ -15350,6 +15350,40 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("wininet.dll", "InternetCloseHandle"),
     ("wininet.dll", "InternetCrackUrlA"),
     ("wininet.dll", "InternetCrackUrlW"),
+    ("secur32.dll", "GetUserNameExA"),
+    ("secur32.dll", "GetUserNameExW"),
+    ("secur32.dll", "GetComputerObjectNameA"),
+    ("secur32.dll", "GetComputerObjectNameW"),
+    ("secur32.dll", "AcquireCredentialsHandleA"),
+    ("secur32.dll", "AcquireCredentialsHandleW"),
+    ("secur32.dll", "FreeCredentialsHandle"),
+    ("secur32.dll", "InitializeSecurityContextA"),
+    ("secur32.dll", "InitializeSecurityContextW"),
+    ("secur32.dll", "DeleteSecurityContext"),
+    ("secur32.dll", "QueryContextAttributesA"),
+    ("secur32.dll", "QueryContextAttributesW"),
+    ("secur32.dll", "EnumerateSecurityPackagesA"),
+    ("secur32.dll", "EnumerateSecurityPackagesW"),
+    ("secur32.dll", "QuerySecurityPackageInfoA"),
+    ("secur32.dll", "QuerySecurityPackageInfoW"),
+    ("secur32.dll", "FreeContextBuffer"),
+    ("sspicli.dll", "GetUserNameExA"),
+    ("sspicli.dll", "GetUserNameExW"),
+    ("sspicli.dll", "GetComputerObjectNameA"),
+    ("sspicli.dll", "GetComputerObjectNameW"),
+    ("sspicli.dll", "AcquireCredentialsHandleA"),
+    ("sspicli.dll", "AcquireCredentialsHandleW"),
+    ("sspicli.dll", "FreeCredentialsHandle"),
+    ("sspicli.dll", "InitializeSecurityContextA"),
+    ("sspicli.dll", "InitializeSecurityContextW"),
+    ("sspicli.dll", "DeleteSecurityContext"),
+    ("sspicli.dll", "QueryContextAttributesA"),
+    ("sspicli.dll", "QueryContextAttributesW"),
+    ("sspicli.dll", "EnumerateSecurityPackagesA"),
+    ("sspicli.dll", "EnumerateSecurityPackagesW"),
+    ("sspicli.dll", "QuerySecurityPackageInfoA"),
+    ("sspicli.dll", "QuerySecurityPackageInfoW"),
+    ("sspicli.dll", "FreeContextBuffer"),
 ];
 
 fn count_linux_wx_violations(mapped: &MappedPe64Image, arena: &ExecutableThunkArena) -> u64 {
@@ -16521,6 +16555,8 @@ fn build_default_synthetic_hmods() -> (BTreeMap<String, u64>, BTreeMap<u64, Stri
         "mfreadwrite.dll",
         "winhttp.dll",
         "wininet.dll",
+        "secur32.dll",
+        "sspicli.dll",
     ] {
         let h = next_syn;
         next_syn += 0x10000;
@@ -17059,6 +17095,7 @@ pub(super) fn run_native_linux64(
     os_ext.kernel32_rsrc.clear();
     os_ext.winhttp_ext.reset();
     os_ext.wininet_ext.reset();
+    os_ext.secur32_ext.reset();
     os_ext.attach_vfs(Arc::clone(&env.vfs));
     os_ext.attach_recorder(Arc::new(env.recorder.clone()));
     os_ext.attach_threading(Arc::clone(&env.threading));
@@ -21342,5 +21379,421 @@ mod tests {
         drop(active_guard);
         assert_eq!(os_ext.wininet_ext.open_handle_count(), 0);
         assert_eq!(os_ext.wininet_ext.last_error(), 0);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn linux64_secur32_and_sspicli_resolve_thunks_and_invoke_offline_lifecycle() {
+        use al_hle::win64_os_ext::secur32_ext::{SecHandle, NAME_DISPLAY, SEC_E_OK};
+
+        let _serial = EXEC_SERIAL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct ActiveEnvGuard;
+        impl Drop for ActiveEnvGuard {
+            fn drop(&mut self) {
+                al_hle::win64_os_ext::default_os_ext().detach_runtime_hooks();
+                *ACTIVE_ENV
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            }
+        }
+
+        let secur32_syms = [
+            "GetUserNameExA",
+            "GetUserNameExW",
+            "GetComputerObjectNameA",
+            "GetComputerObjectNameW",
+            "AcquireCredentialsHandleA",
+            "AcquireCredentialsHandleW",
+            "FreeCredentialsHandle",
+            "InitializeSecurityContextA",
+            "InitializeSecurityContextW",
+            "DeleteSecurityContext",
+            "QueryContextAttributesA",
+            "QueryContextAttributesW",
+            "EnumerateSecurityPackagesA",
+            "EnumerateSecurityPackagesW",
+            "QuerySecurityPackageInfoA",
+            "QuerySecurityPackageInfoW",
+            "FreeContextBuffer",
+        ];
+
+        // 1. Verify PRE_EMIT_HLE_CATALOG has zero duplicates and resolves all secur32/sspicli exports.
+        let mut seen = BTreeSet::new();
+        for &(dll, sym) in PRE_EMIT_HLE_CATALOG {
+            assert!(
+                seen.insert((dll, sym)),
+                "duplicate PRE_EMIT_HLE_CATALOG entry: {dll}!{sym}"
+            );
+        }
+        for dll in ["secur32.dll", "sspicli.dll"] {
+            for sym in secur32_syms {
+                assert!(
+                    seen.contains(&(dll, sym)),
+                    "missing ({dll}, {sym}) in PRE_EMIT_HLE_CATALOG"
+                );
+                assert_ne!(
+                    hle_target_addr_for_symbol(dll, sym).unwrap_or(0),
+                    0,
+                    "expected non-null target for {dll}!{sym}"
+                );
+            }
+        }
+
+        let (synthetic_hmods, hmod_to_canonical) = build_default_synthetic_hmods();
+        for dll in ["secur32.dll", "sspicli.dll"] {
+            assert!(
+                synthetic_hmods.contains_key(dll),
+                "missing {dll} in build_default_synthetic_hmods()"
+            );
+        }
+
+        let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+            "entry116-linux64-secur32-unit",
+            "AnotherLayer",
+            build_info().crate_version,
+            detect_host_cpu_features(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+        let next_handle = Arc::new(AtomicU64::new(0x5000_0000));
+        let threading = Arc::new(ThreadingRuntime::new(Arc::clone(&next_handle)));
+        let async_io = Arc::new(AsyncIoManager::new(
+            Arc::clone(&next_handle),
+            Arc::clone(&threading),
+        ));
+        let vfs = Arc::new(VfsRouter::new(Arc::new(AtomicU64::new(0x6000_0000))));
+        let sim = SimulatedRhiDevice::vulkan_baseline("Sim", 1024 * 1024 * 1024);
+        let caps = sim.capabilities().clone();
+        let budget = sim.query_memory_budget().expect("budget");
+        let d3d12_com = D3D12ComBridge::new(
+            caps,
+            budget,
+            None,
+            Some(Arc::clone(&threading)),
+            recorder.clone(),
+        )
+        .expect("d3d12 bridge");
+        let dstorage_com = DStorageComBridge::new(
+            Arc::clone(&vfs),
+            Some(Arc::clone(&threading)),
+            Some(Arc::clone(&d3d12_com)),
+            recorder.clone(),
+        );
+        let input_runtime = Arc::new(InputRuntime::new());
+        let audio_input_com = AudioInputComBridge::with_hardware_polling(
+            recorder.clone(),
+            Arc::clone(&input_runtime),
+            false,
+        );
+        let peb = GuestPeb::new(
+            0x1_4000_0000,
+            r"T:\secur32_probe.exe",
+            "secur32_probe.exe",
+            PROCESS_HEAP_HANDLE,
+        );
+        let cmdline_a = Pin::new(b"secur32_probe.exe\0".to_vec().into_boxed_slice());
+        let cmdline_w = Pin::new(to_wide_z("secur32_probe.exe").into_boxed_slice());
+        let exe_c = Pin::new(b"secur32_probe.exe\0".to_vec().into_boxed_slice());
+        let exe_w = Pin::new(to_wide_z("secur32_probe.exe").into_boxed_slice());
+        let argv_ptrs = Pin::new(vec![exe_c.as_ptr() as usize, 0].into_boxed_slice());
+        let argv_w_ptrs = Pin::new(vec![exe_w.as_ptr() as usize, 0].into_boxed_slice());
+        let env_ptrs_a = Pin::new(vec![0usize].into_boxed_slice());
+        let env_ptrs_w = Pin::new(vec![0usize].into_boxed_slice());
+        let crt_data = build_crt_data(&CrtDataInit {
+            cmdline_a: &cmdline_a,
+            cmdline_w: &cmdline_w,
+            exe_cstr: &exe_c,
+            exe_wstr: &exe_w,
+            argc: 1,
+            argv_ptrs: &argv_ptrs,
+            argv_w_ptrs: &argv_w_ptrs,
+            env_ptrs_a: &env_ptrs_a,
+            env_ptrs_w: &env_ptrs_w,
+        });
+
+        let env = Arc::new(LinuxExecEnv {
+            recorder,
+            live_gpu: false,
+            guest_base: 0x1_4000_0000,
+            guest_size: 0x4000,
+            guest_entry_va: 0x1_4000_1000,
+            guest_sections: Vec::new(),
+            guest_exe_path: r"T:\secur32_probe.exe".to_owned(),
+            peb,
+            tls_template: None,
+            tls_callback_vas: Vec::new(),
+            cmdline_a,
+            cmdline_w,
+            _exe_w: exe_w,
+            argv_cstrs: vec![exe_c],
+            _argv_wstrs: Vec::new(),
+            argv_ptrs: Mutex::new(argv_ptrs),
+            argv_w_ptrs: Mutex::new(argv_w_ptrs),
+            _env_cstrs: Vec::new(),
+            _env_wstrs: Vec::new(),
+            _env_ptrs_a: env_ptrs_a,
+            _env_ptrs_w: env_ptrs_w,
+            env_block_a: Pin::new(vec![0u8].into_boxed_slice()),
+            env_block_w: Pin::new(vec![0u16].into_boxed_slice()),
+            crt_data,
+            next_handle,
+            sys_services: Arc::new(SysServicesRuntime::new(
+                Arc::new(AtomicU64::new(0x8000_0000)),
+                Arc::clone(&threading),
+            )),
+            threading,
+            async_io,
+            vfs,
+            sandbox_c_root: None,
+            guest_cwd: Mutex::new("T:\\".to_owned()),
+            windows: Arc::new(WindowRuntime::new()),
+            winsock: Arc::new(WinsockSandbox::new()),
+            d3d12_com,
+            dstorage_com,
+            audio_input_com,
+            input_runtime,
+            vmem_regions: Mutex::new(BTreeMap::new()),
+            file_mappings: Mutex::new(BTreeMap::new()),
+            mapped_views: Mutex::new(BTreeMap::new()),
+            crt_fds: Mutex::new(BTreeMap::new()),
+            crt_streams: Mutex::new(BTreeMap::new()),
+            next_crt_fd: AtomicI32::new(3),
+            next_luid_seq: AtomicU64::new(1),
+            heap_allocs: (0..HEAP_ALLOC_SHARDS)
+                .map(|_| Mutex::new(BTreeMap::new()))
+                .collect(),
+            custom_heaps: Mutex::new(BTreeSet::new()),
+            files: Mutex::new(BTreeMap::new()),
+            named_pipes: Mutex::new(BTreeMap::new()),
+            named_pipe_names: Mutex::new(BTreeMap::new()),
+            iocp_file_keys: Mutex::new(BTreeMap::new()),
+            toolhelp_snapshots: Mutex::new(BTreeMap::new()),
+            stack_guarantee: AtomicU32::new(0x2000),
+            find_handles: Mutex::new(BTreeMap::new()),
+            crit_secs: Mutex::new(BTreeMap::new()),
+            window_classes: Mutex::new(BTreeMap::new()),
+            atom_to_wndproc: Mutex::new(BTreeMap::new()),
+            hwnd_procs: Mutex::new(BTreeMap::new()),
+            window_long_ptrs: Mutex::new(BTreeMap::new()),
+            dirty_paint_hwnds: Mutex::new(BTreeSet::new()),
+            getenv_cache: Mutex::new(BTreeMap::new()),
+            tracked_hwnds: Mutex::new(Vec::new()),
+            next_class_atom: AtomicU32::new(0xC001),
+            suspended_threads: Mutex::new(BTreeMap::new()),
+            thread_os_tids: Mutex::new(BTreeMap::new()),
+            terminated_thread_exit_codes: Mutex::new(BTreeMap::new()),
+            active_workers: (Mutex::new(0), Condvar::new()),
+            seh_dispatch: Arc::new(SehDispatcher::new()),
+            hle_thunks: Mutex::new(BTreeMap::new()),
+            synthetic_hmods: Mutex::new(synthetic_hmods),
+            hmod_to_canonical: Mutex::new(hmod_to_canonical),
+            loaded_guest_modules: Mutex::new(BTreeMap::new()),
+            loading_guest_dlls: Mutex::new(BTreeSet::new()),
+            guest_veh_handles: Mutex::new(Vec::new()),
+            guest_onexit_callbacks: Mutex::new(Vec::new()),
+            thread_local_atexit_cb: Mutex::new(0),
+            guest_signal_handlers: Mutex::new(BTreeMap::new()),
+            counters: Mutex::new(Vec::new()),
+            rand_seed: AtomicU32::new(1),
+            dynamic_load_library_calls: AtomicU64::new(0),
+            dynamic_get_proc_address_calls: AtomicU64::new(0),
+            guest_exited: AtomicBool::new(false),
+            guest_exit_code: AtomicU32::new(0),
+            exit_via: Mutex::new("EntryReturn".to_owned()),
+        });
+
+        let mut arena =
+            ExecutableThunkArena::new((PRE_EMIT_HLE_CATALOG.len() + 8) * 48).expect("thunk arena");
+        {
+            let mut thunks = env
+                .hle_thunks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for &(dll, sym) in PRE_EMIT_HLE_CATALOG {
+                let target = hle_target_addr_for(&env, dll, sym)
+                    .unwrap_or_else(|| panic!("missing hle_target_addr_for({dll}, {sym})"));
+                let ctr = env.alloc_counter(dll, sym, ExternalSymbolBindingKind::HleIntercepted);
+                let addr = emit_counter_tail_jump(&mut arena, ctr, target).expect("emit");
+                thunks.insert((dll.to_owned(), sym.to_owned()), addr);
+            }
+        }
+        arena.finalize_rx().expect("finalize RX");
+
+        let os_ext = al_hle::win64_os_ext::default_os_ext();
+        os_ext.secur32_ext.reset();
+        os_ext.attach_vfs(Arc::clone(&env.vfs));
+        os_ext.attach_recorder(Arc::new(env.recorder.clone()));
+        os_ext.attach_threading(Arc::clone(&env.threading));
+        os_ext.attach_windows(Arc::clone(&env.windows));
+        os_ext.attach_input(Arc::clone(&env.input_runtime));
+        os_ext.attach_last_error_setter(Some(set_last_error));
+
+        *ACTIVE_ENV
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&env));
+        let active_guard = ActiveEnvGuard;
+
+        // 2. Verify resolve_runtime_export resolves every secur32.dll and sspicli.dll export to a non-null RX thunk.
+        let hle_lookup = LinuxHleLookup { env: &env };
+        let guests = env.snapshot_guest_export_records();
+        for dll in ["secur32.dll", "sspicli.dll"] {
+            for sym in secur32_syms {
+                let resolved = resolve_runtime_export(
+                    ExportLookupStart::SyntheticHle(dll),
+                    &ForwardedSymbol::Name(sym.to_owned()),
+                    &guests,
+                    synthetic_hle_forwarders(),
+                    &hle_lookup,
+                )
+                .unwrap_or_else(|e| panic!("resolve_runtime_export({dll}!{sym}) failed: {e:?}"));
+                assert_eq!(resolved.hops(), 0);
+                assert_ne!(resolved.address(), 0);
+                assert_eq!(
+                    Some(resolved.address()),
+                    env.hle_thunk_exact_for(dll, sym),
+                    "{dll}!{sym} should resolve to pre-emitted RX thunk"
+                );
+            }
+        }
+
+        // 3. LoadLibrary/GetModuleHandle/GetProcAddress and invoke GetUserNameExW + AcquireCredentialsHandleW -> FreeCredentialsHandle.
+        unsafe {
+            let h_secur32_load = hle_load_library_a(c"secur32.dll".as_ptr().cast());
+            let h_secur32_get = hle_get_module_handle_a(c"secur32.dll".as_ptr().cast());
+            assert!(!h_secur32_load.is_null());
+            assert_eq!(h_secur32_load, h_secur32_get);
+
+            let h_sspicli_load = hle_load_library_a(c"sspicli.dll".as_ptr().cast());
+            let h_sspicli_get = hle_get_module_handle_a(c"sspicli.dll".as_ptr().cast());
+            assert!(!h_sspicli_load.is_null());
+            assert_eq!(h_sspicli_load, h_sspicli_get);
+            assert_ne!(h_secur32_load, h_sspicli_load);
+
+            for (dll, h_mod) in [
+                ("secur32.dll", h_secur32_load),
+                ("sspicli.dll", h_sspicli_load),
+            ] {
+                for sym in secur32_syms {
+                    let sym_c = std::ffi::CString::new(sym).expect("CString");
+                    let proc_ptr = hle_get_proc_address(h_mod, sym_c.as_ptr().cast());
+                    assert!(
+                        !proc_ptr.is_null(),
+                        "GetProcAddress({dll}, {sym}) returned null"
+                    );
+                    assert_eq!(
+                        Some(proc_ptr as usize as u64),
+                        env.hle_thunk_exact_for(dll, sym)
+                    );
+                }
+            }
+
+            let p_get_user_w =
+                hle_get_proc_address(h_secur32_load, c"GetUserNameExW".as_ptr().cast());
+            let p_acq_cred_w =
+                hle_get_proc_address(h_secur32_load, c"AcquireCredentialsHandleW".as_ptr().cast());
+            let p_free_cred =
+                hle_get_proc_address(h_secur32_load, c"FreeCredentialsHandle".as_ptr().cast());
+            let p_sspicli_acq_cred_w =
+                hle_get_proc_address(h_sspicli_load, c"AcquireCredentialsHandleW".as_ptr().cast());
+
+            let f_get_user_w: unsafe extern "win64" fn(u32, *mut u16, *mut u32) -> u8 =
+                std::mem::transmute(p_get_user_w);
+            let f_acq_cred_w: unsafe extern "win64" fn(
+                *const u16,
+                *const u16,
+                u32,
+                *const c_void,
+                *const c_void,
+                *const c_void,
+                *const c_void,
+                *mut SecHandle,
+                *mut i64,
+            ) -> i32 = std::mem::transmute(p_acq_cred_w);
+            let f_free_cred: unsafe extern "win64" fn(*const SecHandle) -> i32 =
+                std::mem::transmute(p_free_cred);
+            let f_sspicli_acq_cred_w: unsafe extern "win64" fn(
+                *const u16,
+                *const u16,
+                u32,
+                *const c_void,
+                *const c_void,
+                *const c_void,
+                *const c_void,
+                *mut SecHandle,
+                *mut i64,
+            ) -> i32 = std::mem::transmute(p_sspicli_acq_cred_w);
+
+            let mut name_buf = [0u16; 64];
+            let mut name_len = name_buf.len() as u32;
+            assert_eq!(
+                f_get_user_w(NAME_DISPLAY, name_buf.as_mut_ptr(), &raw mut name_len),
+                1
+            );
+            assert_eq!(hle_get_last_error(), 0);
+            let user = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            assert_eq!(user, "AnotherLayerUser");
+            assert_eq!(name_buf[name_len as usize], 0);
+
+            let pkg_w = to_wide_z("Schannel");
+            let mut cred = SecHandle::default();
+            let mut expiry = 0i64;
+            assert_eq!(
+                f_acq_cred_w(
+                    ptr::null(),
+                    pkg_w.as_ptr(),
+                    2,
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    &raw mut cred,
+                    &raw mut expiry,
+                ),
+                SEC_E_OK
+            );
+            assert_eq!(expiry, i64::MAX);
+            assert_eq!(os_ext.secur32_ext.open_cred_count(), 1);
+            assert_eq!(f_free_cred(&raw const cred), SEC_E_OK);
+            assert_eq!(os_ext.secur32_ext.open_cred_count(), 0);
+
+            // Acquire one credential handle via sspicli.dll without freeing to confirm guard cleanup resets secur32_ext.
+            let mut leaked_cred = SecHandle::default();
+            assert_eq!(
+                f_sspicli_acq_cred_w(
+                    ptr::null(),
+                    pkg_w.as_ptr(),
+                    2,
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    &raw mut leaked_cred,
+                    ptr::null_mut(),
+                ),
+                SEC_E_OK
+            );
+            assert_eq!(os_ext.secur32_ext.open_cred_count(), 1);
+        }
+
+        let counters = env
+            .counters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count_for = |dll: &str, sym: &str| -> u64 {
+            counters
+                .iter()
+                .find(|c| c.dll_name == dll && c.symbol_name == sym)
+                .map_or(0, |c| c.counter.load(Ordering::Relaxed))
+        };
+        assert_eq!(count_for("secur32.dll", "GetUserNameExW"), 1);
+        assert_eq!(count_for("secur32.dll", "AcquireCredentialsHandleW"), 1);
+        assert_eq!(count_for("secur32.dll", "FreeCredentialsHandle"), 1);
+        assert_eq!(count_for("sspicli.dll", "AcquireCredentialsHandleW"), 1);
+
+        drop(active_guard);
+        assert_eq!(os_ext.secur32_ext.open_cred_count(), 0);
+        assert_eq!(os_ext.secur32_ext.last_error(), 0);
     }
 }
