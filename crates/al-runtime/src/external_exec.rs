@@ -1158,6 +1158,7 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "RtlEncodePointer"
                 | "RtlLookupFunctionEntry"
                 | "RtlRestoreContext"
+                | "RtlUnwind"
                 | "RtlUnwindEx"
                 | "RtlVirtualUnwind"
                 | "SetConsoleMode"
@@ -1263,6 +1264,7 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "RtlTryAcquireSRWLockExclusive"
                 | "RtlTryAcquireSRWLockShared"
                 | "RtlTryEnterCriticalSection"
+                | "RtlUnwind"
                 | "RtlUnwindEx"
                 | "RtlVirtualUnwind"
                 | "RtlWakeAllConditionVariable"
@@ -1966,6 +1968,7 @@ mod x64_shared {
             sym_name,
             "RtlCaptureContext"
                 | "RtlRestoreContext"
+                | "RtlUnwind"
                 | "RtlUnwindEx"
                 | "RtlVirtualUnwind"
                 | "__C_specific_handler"
@@ -6613,6 +6616,7 @@ mod tests {
             "___chkstk_ms",
             "RtlRestoreContext",
             "RtlCaptureContext",
+            "RtlUnwind",
             "RtlUnwindEx",
             "RtlVirtualUnwind",
             "__C_specific_handler",
@@ -6623,6 +6627,56 @@ mod tests {
             );
         }
         assert!(!x64_shared::is_direct_unwind_intrinsic("GetTickCount64"));
+    }
+
+    #[test]
+    fn seh_linux_hle_catalog_covers_unwind_ex_and_c_specific_handler() {
+        let (img, _slots) = build_custom_pe64(
+            &[
+                (
+                    "KERNEL32.dll",
+                    &[
+                        "RtlCaptureContext",
+                        "RtlUnwind",
+                        "RtlUnwindEx",
+                        "__C_specific_handler",
+                    ],
+                ),
+                (
+                    "KERNELBASE.dll",
+                    &[
+                        "RtlCaptureContext",
+                        "RtlUnwind",
+                        "RtlUnwindEx",
+                        "__C_specific_handler",
+                    ],
+                ),
+                (
+                    "ntdll.dll",
+                    &[
+                        "RtlCaptureContext",
+                        "RtlUnwind",
+                        "RtlUnwindEx",
+                        "__C_specific_handler",
+                    ],
+                ),
+                ("VCRUNTIME140.dll", &["__C_specific_handler"]),
+                ("msvcrt.dll", &["__C_specific_handler"]),
+            ],
+            None,
+        );
+        let inspection = inspect_external_pe64_bytes(&img, "seh_catalog_probe.exe", false)
+            .expect("inspect synthetic SEH catalog PE64");
+        assert_eq!(inspection.unresolved_imports, 0);
+        assert_eq!(
+            inspection.linux_unresolved_imports, 0,
+            "unexpected Linux unresolved SEH imports: {:?}",
+            inspection.linux_unresolved_symbols
+        );
+        assert_eq!(
+            inspection.linux_hle_handled_imports,
+            inspection.total_imports
+        );
     }
 
     fn build_custom_pe64(
@@ -8655,6 +8709,207 @@ mod tests {
             assert_eq!(rep.guest_exit_code, 91);
             assert_eq!(rep.wx_violations, 0);
             assert_eq!(rep.inspection.linux_unresolved_imports, 0);
+        }
+
+        #[test]
+        fn linux_x86_64_pe64_seh_capture_unwind_ex_and_c_specific_handler_e2e() {
+            let (mut img, slots) = build_custom_pe64(
+                &[
+                    (
+                        "KERNEL32.dll",
+                        &[
+                            "GetModuleHandleA",
+                            "GetProcAddress",
+                            "RtlCaptureContext",
+                            "ExitProcess",
+                        ],
+                    ),
+                    ("KERNELBASE.dll", &["RtlUnwindEx"]),
+                    ("ntdll.dll", &["RtlUnwind"]),
+                    ("VCRUNTIME140.dll", &["__C_specific_handler"]),
+                    ("msvcrt.dll", &["__C_specific_handler"]),
+                ],
+                None,
+            );
+            let kiat = |sym: &str| slots[&("KERNEL32.dll".to_owned(), sym.to_owned())];
+            let kbiat = |sym: &str| slots[&("KERNELBASE.dll".to_owned(), sym.to_owned())];
+            let niat = |sym: &str| slots[&("ntdll.dll".to_owned(), sym.to_owned())];
+            let viat = |sym: &str| slots[&("VCRUNTIME140.dll".to_owned(), sym.to_owned())];
+            let miat = |sym: &str| slots[&("msvcrt.dll".to_owned(), sym.to_owned())];
+
+            write_cstr(&mut img, 0x2200, "kernelbase.dll");
+            write_cstr(&mut img, 0x2220, "RtlCaptureContext");
+            write_cstr(&mut img, 0x2240, "RtlUnwind");
+            write_cstr(&mut img, 0x2250, "RtlUnwindEx");
+            write_cstr(&mut img, 0x2270, "__C_specific_handler");
+
+            // EntryPoint UNWIND_INFO @ 0x2300: UNW_FLAG_NHANDLER, prolog=13, 6 codes
+            let entry_uw: [u8; 16] = [
+                1, // Version 1, flags 0
+                13, 6, 0, 13, 0x01, 21, 0, // ALLOC_LARGE (21 * 8 = 0xA8)
+                7, 0x70, // PUSH_NONVOL RDI
+                6, 0x60, // PUSH_NONVOL RSI
+                5, 0x30, // PUSH_NONVOL RBX
+                1, 0x50, // PUSH_NONVOL RBP
+            ];
+            img[0x2300..0x2300 + entry_uw.len()].copy_from_slice(&entry_uw);
+
+            // Worker UNWIND_INFO @ 0x2340: UNW_FLAG_UHANDLER, prolog=4, ALLOC_SMALL(8 -> 0x48),
+            // handler @ 0x1500, SCOPE_TABLE with __finally [0x1400, 0x1500) -> 0x1520.
+            let mut worker_uw = vec![
+                1 | (0x02 << 3), // UNW_FLAG_UHANDLER
+                4,
+                1,
+                0,
+                4,
+                0x82, // UWOP_ALLOC_SMALL (8*8 + 8 = 0x48)
+                0,
+                0,
+            ];
+            worker_uw.extend_from_slice(&0x1500u32.to_le_bytes());
+            worker_uw.extend_from_slice(&1u32.to_le_bytes()); // SCOPE_TABLE Count = 1
+            worker_uw.extend_from_slice(&0x1400u32.to_le_bytes());
+            worker_uw.extend_from_slice(&0x1500u32.to_le_bytes());
+            worker_uw.extend_from_slice(&0x1520u32.to_le_bytes());
+            worker_uw.extend_from_slice(&0u32.to_le_bytes());
+            img[0x2340..0x2340 + worker_uw.len()].copy_from_slice(&worker_uw);
+
+            // Handler trampoline @ 0x1500 -> jmp [VCRUNTIME140!__C_specific_handler]
+            {
+                let mut ha = X64Asm::new(&mut img, 0x1500, 0x1500);
+                ha.emit_rip_disp32(&[0xFF, 0x25], viat("__C_specific_handler"));
+            }
+            // __finally @ 0x1520 -> store (0x600DF1F0 | abnormal) at .data 0x3100
+            {
+                let mut fa = X64Asm::new(&mut img, 0x1520, 0x1520);
+                fa.emit(&[0x0F, 0xB6, 0xC1, 0x0D]); // movzx eax, cl; or eax, imm32
+                fa.emit(&0x600D_F1F0u32.to_le_bytes());
+                fa.emit_rip_disp32(&[0x89, 0x05], 0x3100);
+                fa.emit(&[0xC3]);
+            }
+
+            // Worker @ 0x1400..0x1500
+            let worker_len = {
+                let mut wa = X64Asm::new(&mut img, 0x1400, 0x1400);
+                wa.emit(&[0x48, 0x83, 0xEC, 0x48]); // sub rsp, 0x48
+                wa.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x3200); // rcx = &ctx
+                wa.emit_rip_disp32(&[0xFF, 0x15], kiat("RtlCaptureContext"));
+
+                // rcx = target_frame = ctx.Rsp + 0x50; rdx = target_ip = [0x3110]
+                wa.emit_rip_disp32(&[0x48, 0x8B, 0x0D], 0x3298);
+                wa.emit(&[0x48, 0x83, 0xC1, 0x50]);
+                wa.emit_rip_disp32(&[0x48, 0x8B, 0x15], 0x3110);
+                wa.emit_rip_disp32(&[0x4C, 0x8D, 0x05], 0x3700); // r8 = &exc_rec
+                wa.emit(&[0x41, 0xB9, 0x37, 0x13, 0x00, 0x00]); // r9d = 0x1337
+                wa.emit_rip_disp32(&[0x48, 0x8D, 0x05], 0x3200); // [rsp+0x20] = &ctx
+                wa.emit(&[0x48, 0x89, 0x44, 0x24, 0x20]);
+                wa.emit_rip_disp32(&[0x48, 0x8D, 0x05], 0x3800); // [rsp+0x28] = &hist
+                wa.emit(&[0x48, 0x89, 0x44, 0x24, 0x28]);
+                wa.emit_rip_disp32(&[0xFF, 0x15], kbiat("RtlUnwindEx"));
+                wa.emit(&[0x48, 0x83, 0xC4, 0x48, 0xC3]);
+                wa.cursor as u32
+            };
+            assert!(worker_len <= 0x100);
+
+            // EntryPoint @ 0x1000
+            let entry_len = {
+                let mut asm = X64Asm::new(&mut img, 0x1000, 0x1000);
+                let frame = 0xA8u32;
+                emit_prolog(&mut asm, frame);
+
+                // 1. Dynamic GetProcAddress on kernelbase.dll for all 4 SEH exports
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x0D], 0x2200);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("GetModuleHandleA"));
+                asm.emit(&[0x48, 0x89, 0xC3, 0x48, 0x85, 0xDB]);
+                asm.jcc_fail(0x84, 1);
+                for (step, str_rva) in [0x2220u32, 0x2240, 0x2250, 0x2270].into_iter().enumerate() {
+                    asm.emit(&[0x48, 0x89, 0xD9]);
+                    asm.emit_rip_disp32(&[0x48, 0x8D, 0x15], str_rva);
+                    asm.emit_rip_disp32(&[0xFF, 0x15], kiat("GetProcAddress"));
+                    asm.emit(&[0x48, 0x85, 0xC0]);
+                    asm.jcc_fail(0x84, 2 + step as u32);
+                }
+
+                // 2. Store synthetic target_ip = actual_base + 0x1000 in 0x3110 and call worker
+                asm.emit_rip_disp32(&[0x48, 0x8D, 0x05], 0x1000);
+                asm.emit_rip_disp32(&[0x48, 0x89, 0x05], 0x3110);
+                let call_disp = 0x1400i32 - (asm.cur_rva() as i32 + 5);
+                asm.emit(&[0xE8]);
+                asm.emit(&call_disp.to_le_bytes());
+
+                // 3. Verify __finally cookie, ContextFlags, Rax==0x1337, Rip==[0x3110], ExceptionFlags, HistoryTable
+                asm.emit_rip_disp32(&[0x8B, 0x05], 0x3100);
+                asm.emit(&[0x3D]);
+                asm.emit(&0x600D_F1F1u32.to_le_bytes());
+                asm.jcc_fail(0x85, 10);
+
+                asm.emit_rip_disp32(&[0x8B, 0x05], 0x3230); // ContextFlags
+                asm.emit(&[0x3D]);
+                asm.emit(&0x0010_000Bu32.to_le_bytes());
+                asm.jcc_fail(0x85, 11);
+
+                asm.emit_rip_disp32(&[0x48, 0x8B, 0x05], 0x3278); // ctx.Rax
+                asm.emit(&[0x48, 0x3D, 0x37, 0x13, 0x00, 0x00]);
+                asm.jcc_fail(0x85, 12);
+
+                asm.emit_rip_disp32(&[0x48, 0x8B, 0x05], 0x32F8); // ctx.Rip
+                asm.emit_rip_disp32(&[0x48, 0x3B, 0x05], 0x3110);
+                asm.jcc_fail(0x85, 13);
+
+                asm.emit_rip_disp32(&[0x8B, 0x05], 0x3704); // exc_rec.ExceptionFlags
+                asm.emit(&[0x83, 0xE0, 0x22, 0x83, 0xF8, 0x22]);
+                asm.jcc_fail(0x85, 14);
+
+                asm.emit_rip_disp32(&[0x8B, 0x05], 0x3800); // hist.Count
+                asm.emit(&[0x85, 0xC0]);
+                asm.jcc_fail(0x84, 15);
+
+                // 4. Exercise ntdll!RtlUnwind and msvcrt!__C_specific_handler null safety
+                asm.emit(&[
+                    0x31, 0xC9, 0x31, 0xD2, 0x45, 0x31, 0xC0, 0x41, 0xB9, 0x99, 0, 0, 0,
+                ]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], niat("RtlUnwind"));
+
+                asm.emit(&[0x31, 0xC9, 0x31, 0xD2, 0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], miat("__C_specific_handler"));
+                asm.emit(&[0x83, 0xF8, 0x01]);
+                asm.jcc_fail(0x85, 16);
+
+                asm.emit(&[0xB9, 99, 0, 0, 0]);
+                asm.emit_rip_disp32(&[0xFF, 0x15], kiat("ExitProcess"));
+                emit_ret_code(&mut asm, frame, 0);
+                emit_fail_blocks(&mut asm, frame);
+                asm.cursor as u32
+            };
+            assert!(entry_len <= 0x380);
+
+            // Register 2 RUNTIME_FUNCTION entries in .pdata (size 24)
+            write_u32(&mut img, 0x80 + 24 + 112 + 3 * 8 + 4, 24);
+            write_u32(&mut img, 0x5000, 0x1000);
+            write_u32(&mut img, 0x5004, 0x1000 + entry_len);
+            write_u32(&mut img, 0x5008, 0x2300);
+            write_u32(&mut img, 0x500C, 0x1400);
+            write_u32(&mut img, 0x5010, 0x1400 + worker_len);
+            write_u32(&mut img, 0x5014, 0x2340);
+
+            let cfg = ExternalExecConfig {
+                live_gpu: false,
+                host_dx_passthrough: false,
+                ..ExternalExecConfig::default()
+            };
+            let rep = execute_external_pe64_bytes(
+                &img,
+                "entry99_seh_e2e.exe",
+                "entry99_seh_e2e.exe",
+                &cfg,
+            )
+            .expect("Linux Entry99 SEH E2E execution succeeds");
+            assert!(rep.native_executed);
+            assert_eq!(rep.guest_exit_code, 99);
+            assert_eq!(rep.exit_intercepted_via, "ExitProcess");
+            assert_eq!(rep.wx_violations, 0);
+            assert_eq!(rep.inspection.linux_unresolved_imports, 0);
+            assert!(rep.hle_calls_recorded >= 6);
         }
     }
 

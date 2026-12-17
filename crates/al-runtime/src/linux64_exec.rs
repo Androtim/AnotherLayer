@@ -26,7 +26,14 @@ use crate::linux_abi::{
 };
 use crate::mapper::{ExecutableThunkArena, MappedPe64Image, PageProtection};
 use crate::seh::{RuntimeFunctionEntry, SehUnwindTable};
-use crate::seh_dispatch::{GuestMemAccess, HostCheckedMemory, SehDispatcher};
+use crate::seh_dispatch::{
+    c_specific_handler_dispatch, context_bytes_to_unwind, rtl_capture_context,
+    CSpecificHandlerOutcome, CaptureContextSnapshot, ExceptionDisposition, GuestMemAccess,
+    HostCheckedMemory, ScopeFilterOutcome, ScopeTerminationOutcome, SehDispatcher,
+    UnwindHandlerInvocation, Win64DispatcherContext, Win64ExceptionRecord, MAX_VALID_USER_ADDR,
+    MIN_VALID_GUEST_ADDR, WIN64_CONTEXT_SIZE, WIN64_DISPATCHER_CONTEXT_SIZE,
+};
+use crate::seh_unwind::GuestMemReader;
 use al_core::{
     build_info, AlError, ErrorKind, FlightRecorder, HleCallDisposition, ProvenanceMetadata,
     RunKind, SubsystemDomain, TelemetryValue,
@@ -6621,20 +6628,80 @@ unsafe extern "win64" fn hle_is_valid_locale_name(_name: *const u16) -> i32 {
     1
 }
 
+fn parse_linux_exec_spans(maps: &str) -> Vec<(u64, u64)> {
+    let mut spans: Vec<(u64, u64)> = Vec::new();
+    for line in maps.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(range) = parts.next() else {
+            continue;
+        };
+        let Some(perms) = parts.next() else {
+            continue;
+        };
+        if perms.as_bytes().get(2) != Some(&b'x') {
+            continue;
+        }
+        if matches!(parts.clone().last(), Some("[vvar]" | "[vsyscall]")) {
+            continue;
+        }
+        let Some((low_s, high_s)) = range.split_once('-') else {
+            continue;
+        };
+        let (Ok(low), Ok(high)) = (
+            u64::from_str_radix(low_s, 16),
+            u64::from_str_radix(high_s, 16),
+        ) else {
+            continue;
+        };
+        let start = low.max(MIN_VALID_GUEST_ADDR);
+        let end = high.min(MAX_VALID_USER_ADDR);
+        if start < end {
+            spans.push((start, end));
+        }
+    }
+    spans.sort_by_key(|&(s, e)| (s, e));
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
 struct LinuxExecMem {
-    proc_maps: std::cell::OnceCell<HostCheckedMemory>,
+    state: std::cell::OnceCell<(HostCheckedMemory, Vec<(u64, u64)>)>,
 }
 
 impl LinuxExecMem {
     fn new() -> Self {
         Self {
-            proc_maps: std::cell::OnceCell::new(),
+            state: std::cell::OnceCell::new(),
         }
     }
 
+    fn init_state() -> (HostCheckedMemory, Vec<(u64, u64)>) {
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+        let mem = HostCheckedMemory::parse_proc_maps_str(&maps);
+        let exec_spans = parse_linux_exec_spans(&maps);
+        (mem, exec_spans)
+    }
+
     fn maps(&self) -> &HostCheckedMemory {
-        self.proc_maps
-            .get_or_init(HostCheckedMemory::from_linux_proc_maps)
+        &self.state.get_or_init(Self::init_state).0
+    }
+
+    fn is_executable(&self, addr: u64) -> bool {
+        if !(MIN_VALID_GUEST_ADDR..MAX_VALID_USER_ADDR).contains(&addr) {
+            return false;
+        }
+        let spans = &self.state.get_or_init(Self::init_state).1;
+        let idx = spans.partition_point(|&(start, _)| start <= addr);
+        idx > 0 && addr < spans[idx - 1].1
     }
 }
 
@@ -6651,6 +6718,530 @@ impl GuestMemAccess for LinuxExecMem {
 
     fn write_bytes(&self, addr: u64, src: &[u8]) -> bool {
         self.maps().write_bytes(addr, src)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SEH_DISPATCHER: std::cell::RefCell<Option<Arc<SehDispatcher>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn active_seh_dispatcher() -> Option<Arc<SehDispatcher>> {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        return Some(Arc::clone(&env.seh_dispatch));
+    }
+    #[cfg(test)]
+    if let Some(disp) = TEST_SEH_DISPATCHER.with(|c| c.borrow().clone()) {
+        return Some(disp);
+    }
+    None
+}
+
+#[repr(C, align(16))]
+struct CapturedRegisters {
+    gpr: [u64; 16],
+    rip: u64,
+    eflags: u32,
+    mxcsr: u32,
+    seg_cs: u16,
+    seg_ds: u16,
+    seg_es: u16,
+    seg_fs: u16,
+    seg_gs: u16,
+    seg_ss: u16,
+    _pad: u32,
+    xmm: [u128; 16],
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<CapturedRegisters>() == 0x1A0);
+    assert!(std::mem::offset_of!(CapturedRegisters, gpr) == 0x00);
+    assert!(std::mem::offset_of!(CapturedRegisters, rip) == 0x80);
+    assert!(std::mem::offset_of!(CapturedRegisters, eflags) == 0x88);
+    assert!(std::mem::offset_of!(CapturedRegisters, mxcsr) == 0x8C);
+    assert!(std::mem::offset_of!(CapturedRegisters, seg_cs) == 0x90);
+    assert!(std::mem::offset_of!(CapturedRegisters, seg_ss) == 0x9A);
+    assert!(std::mem::offset_of!(CapturedRegisters, xmm) == 0xA0);
+};
+
+impl CapturedRegisters {
+    fn to_snapshot(&self) -> CaptureContextSnapshot {
+        let mut unwind = crate::seh_unwind::UnwindContext {
+            rip: self.rip,
+            eflags: self.eflags,
+            ..Default::default()
+        };
+        for (reg, &val) in self.gpr.iter().enumerate() {
+            let _ = unwind.set_gp(reg as u8, val);
+        }
+        for reg in 6..=15u8 {
+            let _ = unwind.set_xmm(reg, self.xmm[usize::from(reg)]);
+        }
+        let mut snap = CaptureContextSnapshot::from_unwind_context(unwind);
+        snap.xmm0 = self.xmm[0];
+        snap.xmm1 = self.xmm[1];
+        snap.xmm2 = self.xmm[2];
+        snap.xmm3 = self.xmm[3];
+        snap.xmm4 = self.xmm[4];
+        snap.xmm5 = self.xmm[5];
+        snap.mxcsr = self.mxcsr;
+        if self.seg_cs != 0 {
+            snap.seg_cs = self.seg_cs;
+        }
+        if self.seg_ds != 0 {
+            snap.seg_ds = self.seg_ds;
+        }
+        if self.seg_es != 0 {
+            snap.seg_es = self.seg_es;
+        }
+        if self.seg_fs != 0 {
+            snap.seg_fs = self.seg_fs;
+        }
+        if self.seg_gs != 0 {
+            snap.seg_gs = self.seg_gs;
+        }
+        if self.seg_ss != 0 {
+            snap.seg_ss = self.seg_ss;
+        }
+        snap
+    }
+}
+
+unsafe extern "win64" fn hle_rtl_capture_context_inner(
+    context_record: *mut u8,
+    regs: *const CapturedRegisters,
+) {
+    if regs.is_null() {
+        return;
+    }
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.recorder.record_hle_call(
+            "ntdll.dll",
+            "RtlCaptureContext",
+            HleCallDisposition::Handled,
+        );
+    }
+    let mem = LinuxExecMem::new();
+    let snap = (*regs).to_snapshot();
+    let context_addr = context_record as usize as u64;
+    if let Some(disp) = active_seh_dispatcher() {
+        let _ = disp.rtl_capture_context(&mem, context_addr, &snap);
+    } else {
+        let _ = rtl_capture_context(&mem, context_addr, &snap);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+unsafe extern "win64" fn hle_rtl_capture_context(_context_record: *mut u8) {
+    core::arch::naked_asm!(
+        "pushfq",
+        "sub rsp, 0x1D0",
+        "mov [rsp + 0x20], rax",
+        "mov [rsp + 0x28], rcx",
+        "mov [rsp + 0x30], rdx",
+        "mov [rsp + 0x38], rbx",
+        "lea rax, [rsp + 0x1E0]",
+        "mov [rsp + 0x40], rax",
+        "mov [rsp + 0x48], rbp",
+        "mov [rsp + 0x50], rsi",
+        "mov [rsp + 0x58], rdi",
+        "mov [rsp + 0x60], r8",
+        "mov [rsp + 0x68], r9",
+        "mov [rsp + 0x70], r10",
+        "mov [rsp + 0x78], r11",
+        "mov [rsp + 0x80], r12",
+        "mov [rsp + 0x88], r13",
+        "mov [rsp + 0x90], r14",
+        "mov [rsp + 0x98], r15",
+        "mov rax, [rsp + 0x1D8]",
+        "mov [rsp + 0xA0], rax",
+        "mov eax, dword ptr [rsp + 0x1D0]",
+        "mov dword ptr [rsp + 0xA8], eax",
+        "stmxcsr dword ptr [rsp + 0xAC]",
+        "mov eax, cs",
+        "mov word ptr [rsp + 0xB0], ax",
+        "mov eax, ds",
+        "mov word ptr [rsp + 0xB2], ax",
+        "mov eax, es",
+        "mov word ptr [rsp + 0xB4], ax",
+        "mov eax, fs",
+        "mov word ptr [rsp + 0xB6], ax",
+        "mov eax, gs",
+        "mov word ptr [rsp + 0xB8], ax",
+        "mov eax, ss",
+        "mov word ptr [rsp + 0xBA], ax",
+        "mov dword ptr [rsp + 0xBC], 0",
+        "movdqu [rsp + 0xC0], xmm0",
+        "movdqu [rsp + 0xD0], xmm1",
+        "movdqu [rsp + 0xE0], xmm2",
+        "movdqu [rsp + 0xF0], xmm3",
+        "movdqu [rsp + 0x100], xmm4",
+        "movdqu [rsp + 0x110], xmm5",
+        "movdqu [rsp + 0x120], xmm6",
+        "movdqu [rsp + 0x130], xmm7",
+        "movdqu [rsp + 0x140], xmm8",
+        "movdqu [rsp + 0x150], xmm9",
+        "movdqu [rsp + 0x160], xmm10",
+        "movdqu [rsp + 0x170], xmm11",
+        "movdqu [rsp + 0x180], xmm12",
+        "movdqu [rsp + 0x190], xmm13",
+        "movdqu [rsp + 0x1A0], xmm14",
+        "movdqu [rsp + 0x1B0], xmm15",
+        "lea rdx, [rsp + 0x20]",
+        "cld",
+        "call {inner}",
+        "add rsp, 0x1D8",
+        "ret",
+        inner = sym hle_rtl_capture_context_inner,
+    );
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+unsafe extern "win64" fn hle_rtl_capture_context(context_record: *mut u8) {
+    let zeroed = CapturedRegisters {
+        gpr: [0; 16],
+        rip: 0,
+        eflags: 0x0202,
+        mxcsr: 0x1F80,
+        seg_cs: 0x0033,
+        seg_ds: 0x002B,
+        seg_es: 0x002B,
+        seg_fs: 0x0053,
+        seg_gs: 0x002B,
+        seg_ss: 0x002B,
+        _pad: 0,
+        xmm: [0; 16],
+    };
+    hle_rtl_capture_context_inner(context_record, &raw const zeroed);
+}
+
+fn invoke_unwind_language_handler(
+    mem: &LinuxExecMem,
+    inv: &mut UnwindHandlerInvocation<'_>,
+) -> ExceptionDisposition {
+    let handler_addr = inv.dispatcher.language_handler;
+    if handler_addr == 0 || !mem.is_executable(handler_addr) {
+        return ExceptionDisposition::ExceptionContinueSearch;
+    }
+
+    let mut exc_raw = inv.exception_record.to_bytes();
+    let mut dc_raw = inv.dispatcher.to_bytes();
+    let mut tmp_ctx_raw = [0u8; WIN64_CONTEXT_SIZE];
+    let ctx_ptr = if inv.context_addr != 0 {
+        inv.context_addr as usize as *mut u8
+    } else {
+        CaptureContextSnapshot::from_unwind_context(*inv.context)
+            .populate_context_bytes(&mut tmp_ctx_raw);
+        tmp_ctx_raw.as_mut_ptr()
+    };
+
+    // SAFETY: `handler_addr` was verified executable via `/proc/self/maps`; `exc_raw`,
+    // `dc_raw`, and `ctx_ptr` point to valid 152/80/1232-byte Win64 ABI structs.
+    let raw_disp = unsafe {
+        let handler_fn: unsafe extern "win64" fn(*mut u8, u64, *mut u8, *mut u8) -> i32 =
+            std::mem::transmute(handler_addr as usize);
+        handler_fn(
+            exc_raw.as_mut_ptr(),
+            inv.establisher_frame,
+            ctx_ptr,
+            dc_raw.as_mut_ptr(),
+        )
+    };
+
+    *inv.exception_record = Win64ExceptionRecord::from_bytes(&exc_raw);
+    let prev_fn_entry = inv.dispatcher.function_entry;
+    let mut updated_dc = Win64DispatcherContext::from_bytes(&dc_raw);
+    if updated_dc.function_entry_addr == inv.dispatcher.function_entry_addr
+        && updated_dc.control_pc == inv.dispatcher.control_pc
+        && updated_dc.image_base == inv.dispatcher.image_base
+    {
+        updated_dc.function_entry = prev_fn_entry;
+    }
+    *inv.dispatcher = updated_dc;
+
+    if inv.context_addr == 0 || mem.read_bytes(inv.context_addr, &mut tmp_ctx_raw) {
+        *inv.context = context_bytes_to_unwind(&tmp_ctx_raw);
+    }
+
+    match raw_disp {
+        0 => ExceptionDisposition::ExceptionContinueExecution,
+        1 => ExceptionDisposition::ExceptionContinueSearch,
+        2 => ExceptionDisposition::ExceptionNestedException,
+        3 => ExceptionDisposition::ExceptionCollidedUnwind,
+        _ => ExceptionDisposition::ExceptionContinueExecution,
+    }
+}
+
+unsafe extern "win64" fn hle_rtl_unwind_inner(
+    target_frame: u64,
+    target_ip: u64,
+    exception_record: *mut u8,
+    return_value: u64,
+    regs: *const CapturedRegisters,
+) {
+    if regs.is_null() {
+        return;
+    }
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.recorder
+            .record_hle_call("ntdll.dll", "RtlUnwind", HleCallDisposition::Handled);
+    }
+    let Some(disp) = active_seh_dispatcher() else {
+        return;
+    };
+    let mem = LinuxExecMem::new();
+    let snap = (*regs).to_snapshot();
+    let _ = disp.rtl_unwind(
+        &mem,
+        target_frame,
+        target_ip,
+        exception_record as usize as u64,
+        return_value,
+        &snap,
+        |inv| invoke_unwind_language_handler(&mem, inv),
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+unsafe extern "win64" fn hle_rtl_unwind(
+    _target_frame: u64,
+    _target_ip: u64,
+    _exception_record: *mut u8,
+    _return_value: u64,
+) {
+    core::arch::naked_asm!(
+        "pushfq",
+        "sub rsp, 0x1E0",
+        "mov [rsp + 0x30], rax",
+        "mov [rsp + 0x38], rcx",
+        "mov [rsp + 0x40], rdx",
+        "mov [rsp + 0x48], rbx",
+        "lea rax, [rsp + 0x1F0]",
+        "mov [rsp + 0x50], rax",
+        "mov [rsp + 0x58], rbp",
+        "mov [rsp + 0x60], rsi",
+        "mov [rsp + 0x68], rdi",
+        "mov [rsp + 0x70], r8",
+        "mov [rsp + 0x78], r9",
+        "mov [rsp + 0x80], r10",
+        "mov [rsp + 0x88], r11",
+        "mov [rsp + 0x90], r12",
+        "mov [rsp + 0x98], r13",
+        "mov [rsp + 0xA0], r14",
+        "mov [rsp + 0xA8], r15",
+        "mov rax, [rsp + 0x1E8]",
+        "mov [rsp + 0xB0], rax",
+        "mov eax, dword ptr [rsp + 0x1E0]",
+        "mov dword ptr [rsp + 0xB8], eax",
+        "stmxcsr dword ptr [rsp + 0xBC]",
+        "mov eax, cs",
+        "mov word ptr [rsp + 0xC0], ax",
+        "mov eax, ds",
+        "mov word ptr [rsp + 0xC2], ax",
+        "mov eax, es",
+        "mov word ptr [rsp + 0xC4], ax",
+        "mov eax, fs",
+        "mov word ptr [rsp + 0xC6], ax",
+        "mov eax, gs",
+        "mov word ptr [rsp + 0xC8], ax",
+        "mov eax, ss",
+        "mov word ptr [rsp + 0xCA], ax",
+        "mov dword ptr [rsp + 0xCC], 0",
+        "movdqu [rsp + 0xD0], xmm0",
+        "movdqu [rsp + 0xE0], xmm1",
+        "movdqu [rsp + 0xF0], xmm2",
+        "movdqu [rsp + 0x100], xmm3",
+        "movdqu [rsp + 0x110], xmm4",
+        "movdqu [rsp + 0x120], xmm5",
+        "movdqu [rsp + 0x130], xmm6",
+        "movdqu [rsp + 0x140], xmm7",
+        "movdqu [rsp + 0x150], xmm8",
+        "movdqu [rsp + 0x160], xmm9",
+        "movdqu [rsp + 0x170], xmm10",
+        "movdqu [rsp + 0x180], xmm11",
+        "movdqu [rsp + 0x190], xmm12",
+        "movdqu [rsp + 0x1A0], xmm13",
+        "movdqu [rsp + 0x1B0], xmm14",
+        "movdqu [rsp + 0x1C0], xmm15",
+        "lea rax, [rsp + 0x30]",
+        "mov [rsp + 0x20], rax",
+        "cld",
+        "call {inner}",
+        "add rsp, 0x1E8",
+        "ret",
+        inner = sym hle_rtl_unwind_inner,
+    );
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+unsafe extern "win64" fn hle_rtl_unwind(
+    target_frame: u64,
+    target_ip: u64,
+    exception_record: *mut u8,
+    return_value: u64,
+) {
+    let zeroed = CapturedRegisters {
+        gpr: [0; 16],
+        rip: 0,
+        eflags: 0x0202,
+        mxcsr: 0x1F80,
+        seg_cs: 0x0033,
+        seg_ds: 0x002B,
+        seg_es: 0x002B,
+        seg_fs: 0x0053,
+        seg_gs: 0x002B,
+        seg_ss: 0x002B,
+        _pad: 0,
+        xmm: [0; 16],
+    };
+    hle_rtl_unwind_inner(
+        target_frame,
+        target_ip,
+        exception_record,
+        return_value,
+        &raw const zeroed,
+    );
+}
+
+unsafe extern "win64" fn hle_rtl_unwind_ex(
+    target_frame: u64,
+    target_ip: u64,
+    exception_record: *mut u8,
+    return_value: u64,
+    context_record: *mut u8,
+    history_table: *mut u8,
+) {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.recorder
+            .record_hle_call("ntdll.dll", "RtlUnwindEx", HleCallDisposition::Handled);
+    }
+    let Some(disp) = active_seh_dispatcher() else {
+        return;
+    };
+    let mem = LinuxExecMem::new();
+    let _ = disp.rtl_unwind_ex(
+        &mem,
+        target_frame,
+        target_ip,
+        exception_record as usize as u64,
+        return_value,
+        context_record as usize as u64,
+        history_table as usize as u64,
+        |inv| invoke_unwind_language_handler(&mem, inv),
+    );
+}
+
+unsafe extern "win64" fn hle_c_specific_handler(
+    exception_record: *mut u8,
+    establisher_frame: u64,
+    context_record: *mut u8,
+    dispatcher_context: *mut u8,
+) -> i32 {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.recorder.record_hle_call(
+            "ntdll.dll",
+            "__C_specific_handler",
+            HleCallDisposition::Handled,
+        );
+    }
+    let continue_search = ExceptionDisposition::ExceptionContinueSearch as i32;
+    let mem = LinuxExecMem::new();
+
+    let exc_addr = exception_record as usize as u64;
+    let ctx_addr = context_record as usize as u64;
+    let dc_addr = dispatcher_context as usize as u64;
+
+    let Some(exc_rec) = Win64ExceptionRecord::read_from_guest(&mem, exc_addr) else {
+        return continue_search;
+    };
+    if dc_addr == 0 || !mem.can_write(dc_addr, WIN64_DISPATCHER_CONTEXT_SIZE) {
+        return continue_search;
+    }
+    let mut dc_raw = [0u8; WIN64_DISPATCHER_CONTEXT_SIZE];
+    if !mem.read_bytes(dc_addr, &mut dc_raw) {
+        return continue_search;
+    }
+    if ctx_addr == 0 || !mem.can_write(ctx_addr, WIN64_CONTEXT_SIZE) {
+        return continue_search;
+    }
+
+    let mut dc = Win64DispatcherContext::from_bytes(&dc_raw);
+    #[repr(C)]
+    struct LocalExceptionPointers {
+        exception_record: u64,
+        context_record: u64,
+    }
+
+    let disp_opt = active_seh_dispatcher();
+    let on_filter = |filter_va: u64, frame: u64, _idx: u32, _entry| -> ScopeFilterOutcome {
+        if !mem.is_executable(filter_va) {
+            return ScopeFilterOutcome::ContinueSearch;
+        }
+        let mut ptrs = LocalExceptionPointers {
+            exception_record: exc_addr,
+            context_record: ctx_addr,
+        };
+        let filter_fn: unsafe extern "win64" fn(*mut LocalExceptionPointers, u64) -> i32 =
+            std::mem::transmute(filter_va as usize);
+        ScopeFilterOutcome::from_filter_code(filter_fn(&raw mut ptrs, frame))
+    };
+    let on_termination =
+        |term_va: u64, abnormal: bool, frame: u64, _idx: u32, _entry| -> ScopeTerminationOutcome {
+            if mem.is_executable(term_va) {
+                let term_fn: unsafe extern "win64" fn(u8, u64) =
+                    std::mem::transmute(term_va as usize);
+                term_fn(u8::from(abnormal), frame);
+            }
+            ScopeTerminationOutcome::Completed
+        };
+
+    let outcome = if let Some(ref disp) = disp_opt {
+        disp.c_specific_handler_dispatch(
+            &mem,
+            &exc_rec,
+            establisher_frame,
+            &mut dc,
+            on_filter,
+            on_termination,
+        )
+    } else {
+        c_specific_handler_dispatch(
+            &mem,
+            &exc_rec,
+            establisher_frame,
+            &mut dc,
+            on_filter,
+            on_termination,
+        )
+    };
+
+    let _ = mem.write_bytes(dc_addr + 0x48, &dc.scope_index.to_le_bytes());
+
+    match outcome {
+        CSpecificHandlerOutcome::Disposition(d) => d as i32,
+        CSpecificHandlerOutcome::ExecuteHandler { jump_target_va, .. } => {
+            let Some(disp) = disp_opt else {
+                return continue_search;
+            };
+            let report = disp.rtl_unwind_ex(
+                &mem,
+                establisher_frame,
+                jump_target_va,
+                exc_addr,
+                u64::from(exc_rec.exception_code),
+                ctx_addr,
+                dc.history_table,
+                |inv| invoke_unwind_language_handler(&mem, inv),
+            );
+            if report.target_reached {
+                ExceptionDisposition::ExceptionContinueExecution as i32
+            } else {
+                continue_search
+            }
+        }
     }
 }
 
@@ -11753,6 +12344,10 @@ fn hle_crt_data_addr_for(env: &LinuxExecEnv, sym_name: &str) -> Option<u64> {
 }
 
 fn hle_target_addr_for(_env: &LinuxExecEnv, canonical_dll: &str, sym_name: &str) -> Option<u64> {
+    hle_target_addr_for_symbol(canonical_dll, sym_name)
+}
+
+fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) -> Option<u64> {
     let addr: usize = match (canonical_dll, sym_name) {
         ("kernel32.dll" | "kernelbase.dll", "GetModuleHandleA") => {
             hle_get_module_handle_a as *const () as usize
@@ -12480,10 +13075,21 @@ fn hle_target_addr_for(_env: &LinuxExecEnv, canonical_dll: &str, sym_name: &str)
             "kernel32.dll" | "kernelbase.dll" | "ntdll.dll",
             "__chkstk" | "_chkstk" | "___chkstk_ms",
         ) => chkstk_stub_addr() as usize,
-        (
-            "kernel32.dll" | "kernelbase.dll" | "ntdll.dll",
-            "__C_specific_handler" | "RtlUnwindEx" | "RtlCaptureContext" | "RtlRestoreContext",
-        ) => hle_crt_ret_zero as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll" | "ntdll.dll", "RtlCaptureContext") => {
+            hle_rtl_capture_context as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll" | "ntdll.dll", "RtlUnwind") => {
+            hle_rtl_unwind as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll" | "ntdll.dll", "RtlUnwindEx") => {
+            hle_rtl_unwind_ex as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll" | "ntdll.dll", "__C_specific_handler") => {
+            hle_c_specific_handler as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll" | "ntdll.dll", "RtlRestoreContext") => {
+            hle_crt_ret_zero as *const () as usize
+        }
         // USER32 & GDI32
         ("user32.dll", "RegisterClassExW" | "RegisterClassW") => {
             hle_register_class_ex_w as *const () as usize
@@ -12923,7 +13529,11 @@ fn hle_target_addr_for(_env: &LinuxExecEnv, canonical_dll: &str, sym_name: &str)
         }
         (
             "msvcrt.dll" | "ucrtbase.dll" | "vcruntime140.dll" | "vcruntime140_1.dll",
-            "__C_specific_handler" | "_purecall",
+            "__C_specific_handler",
+        ) => hle_c_specific_handler as *const () as usize,
+        (
+            "msvcrt.dll" | "ucrtbase.dll" | "vcruntime140.dll" | "vcruntime140_1.dll",
+            "_purecall",
         ) => hle_crt_ret_zero as *const () as usize,
         (
             "msvcrt.dll" | "ucrtbase.dll" | "vcruntime140.dll" | "vcruntime140_1.dll",
@@ -13017,6 +13627,14 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("kernel32.dll", "OutputDebugStringA"),
     ("kernel32.dll", "OutputDebugStringW"),
     ("kernel32.dll", "RtlLookupFunctionEntry"),
+    ("kernel32.dll", "RtlCaptureContext"),
+    ("kernel32.dll", "RtlUnwind"),
+    ("kernel32.dll", "RtlUnwindEx"),
+    ("kernel32.dll", "__C_specific_handler"),
+    ("kernelbase.dll", "RtlCaptureContext"),
+    ("kernelbase.dll", "RtlUnwind"),
+    ("kernelbase.dll", "RtlUnwindEx"),
+    ("kernelbase.dll", "__C_specific_handler"),
     ("user32.dll", "RegisterClassExW"),
     ("user32.dll", "CreateWindowExW"),
     ("user32.dll", "ShowWindow"),
@@ -13030,6 +13648,10 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("kernel32.dll", "CreateFile2"),
     ("kernel32.dll", "GetStartupInfoA"),
     ("ntdll.dll", "RtlLookupFunctionEntry"),
+    ("ntdll.dll", "RtlCaptureContext"),
+    ("ntdll.dll", "RtlUnwind"),
+    ("ntdll.dll", "RtlUnwindEx"),
+    ("ntdll.dll", "__C_specific_handler"),
     ("bcrypt.dll", "BCryptGenRandom"),
     ("xinput1_4.dll", "XInputGetState"),
     ("msvcrt.dll", "setlocale"),
@@ -13113,9 +13735,11 @@ const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("ws2_32.dll", "gethostbyaddr"),
     ("vcruntime140.dll", "__current_exception"),
     ("vcruntime140.dll", "__current_exception_context"),
+    ("vcruntime140.dll", "__C_specific_handler"),
     ("vcruntime140.dll", "__CxxFrameHandler3"),
     ("vcruntime140.dll", "__CxxFrameHandler4"),
     ("vcruntime140.dll", "_CxxThrowException"),
+    ("msvcrt.dll", "__C_specific_handler"),
     ("kernel32.dll", "FlushViewOfFile"),
     ("kernel32.dll", "AllocConsole"),
     ("kernel32.dll", "FreeConsole"),
@@ -16132,6 +16756,465 @@ mod tests {
             assert!(!al_hle::win64_os_ext::default_os_ext()
                 .com
                 .is_tracked_ptr(p2));
+        }
+    }
+
+    #[test]
+    fn seh_unwind_ex_thunks_catalog_lookup_capture_and_synthetic_frame() {
+        use crate::seh_dispatch::{
+            read_captured_context_snapshot, CScopeEntry, CScopeTable, CONTEXT_FULL,
+            EXCEPTION_TARGET_UNWIND, EXCEPTION_UNWINDING, WIN64_CONTEXT_SIZE,
+            WIN64_DISPATCHER_CONTEXT_SIZE, WIN64_EXCEPTION_RECORD_SIZE,
+            WIN64_UNWIND_HISTORY_TABLE_SIZE,
+        };
+        use crate::seh_unwind::{
+            UNW_FLAG_EHANDLER, UNW_FLAG_NHANDLER, UNW_FLAG_UHANDLER, UWOP_ALLOC_SMALL,
+            UWOP_PUSH_NONVOL,
+        };
+        use al_loader::RuntimeFunction;
+
+        // 1. Verify PRE_EMIT_HLE_CATALOG has 0 duplicates and includes all requested SEH symbols.
+        let mut seen_catalog = BTreeSet::new();
+        for &(dll, sym) in PRE_EMIT_HLE_CATALOG {
+            assert!(
+                seen_catalog.insert((dll, sym)),
+                "duplicate PRE_EMIT_HLE_CATALOG entry: {dll}!{sym}"
+            );
+        }
+
+        let expected_seh_pairs = [
+            ("kernel32.dll", "RtlCaptureContext"),
+            ("kernel32.dll", "RtlUnwind"),
+            ("kernel32.dll", "RtlUnwindEx"),
+            ("kernel32.dll", "__C_specific_handler"),
+            ("kernelbase.dll", "RtlCaptureContext"),
+            ("kernelbase.dll", "RtlUnwind"),
+            ("kernelbase.dll", "RtlUnwindEx"),
+            ("kernelbase.dll", "__C_specific_handler"),
+            ("ntdll.dll", "RtlCaptureContext"),
+            ("ntdll.dll", "RtlUnwind"),
+            ("ntdll.dll", "RtlUnwindEx"),
+            ("ntdll.dll", "__C_specific_handler"),
+            ("vcruntime140.dll", "__C_specific_handler"),
+            ("msvcrt.dll", "__C_specific_handler"),
+        ];
+        for &(dll, sym) in &expected_seh_pairs {
+            assert!(
+                seen_catalog.contains(&(dll, sym)),
+                "missing ({dll}, {sym}) in PRE_EMIT_HLE_CATALOG"
+            );
+            let resolved = hle_target_addr_for_symbol(dll, sym)
+                .unwrap_or_else(|| panic!("missing hle_target_addr_for_symbol({dll}, {sym})"));
+            assert_ne!(
+                resolved, hle_crt_ret_zero as *const () as usize as u64,
+                "{dll}!{sym} must not still route to hle_crt_ret_zero"
+            );
+        }
+        assert_eq!(
+            hle_target_addr_for_symbol("ucrtbase.dll", "__C_specific_handler"),
+            Some(hle_c_specific_handler as *const () as usize as u64)
+        );
+        assert_eq!(
+            hle_target_addr_for_symbol("vcruntime140_1.dll", "__C_specific_handler"),
+            Some(hle_c_specific_handler as *const () as usize as u64)
+        );
+
+        let f_capture: unsafe extern "win64" fn(*mut u8) = unsafe {
+            std::mem::transmute(
+                hle_target_addr_for_symbol("kernel32.dll", "RtlCaptureContext").unwrap() as usize,
+            )
+        };
+        let f_unwind: unsafe extern "win64" fn(u64, u64, *mut u8, u64) = unsafe {
+            std::mem::transmute(
+                hle_target_addr_for_symbol("ntdll.dll", "RtlUnwind").unwrap() as usize,
+            )
+        };
+        let f_unwind_ex: unsafe extern "win64" fn(u64, u64, *mut u8, u64, *mut u8, *mut u8) = unsafe {
+            std::mem::transmute(
+                hle_target_addr_for_symbol("kernelbase.dll", "RtlUnwindEx").unwrap() as usize,
+            )
+        };
+        let f_c_handler: unsafe extern "win64" fn(*mut u8, u64, *mut u8, *mut u8) -> i32 = unsafe {
+            std::mem::transmute(
+                hle_target_addr_for_symbol("vcruntime140.dll", "__C_specific_handler").unwrap()
+                    as usize,
+            )
+        };
+
+        // 2. Verify RtlCaptureContext rejects null, low, read-only, and truncated buffers,
+        // and populates a valid 1232-byte CONTEXT_FULL buffer preserving caller registers/RIP.
+        let ro_map = LinuxVmMapping::map_with_prot(None, PAGE_SIZE, LinuxVmProt::ReadOnly)
+            .expect("RO mapping");
+        let mut guard_map = LinuxVmMapping::map_rw(PAGE_SIZE * 2).expect("2-page mapping");
+        guard_map.as_mut_slice()[..PAGE_SIZE].fill(0xBB);
+        guard_map
+            .protect_range(PAGE_SIZE, PAGE_SIZE, LinuxVmProt::NoAccess)
+            .expect("arm guard page");
+        let trunc_ctx_ptr = (guard_map.base_addr() + PAGE_SIZE as u64 - 512) as usize as *mut u8;
+
+        unsafe {
+            f_capture(ptr::null_mut());
+            f_capture(0x1000usize as *mut u8);
+            f_capture(ro_map.base_addr() as usize as *mut u8);
+            f_capture(trunc_ctx_ptr);
+        }
+        assert!(guard_map.as_slice()[PAGE_SIZE - 512..PAGE_SIZE]
+            .iter()
+            .all(|&b| b == 0xBB));
+
+        #[repr(C, align(16))]
+        struct AlignedContext([u8; WIN64_CONTEXT_SIZE]);
+        let mut ctx_buf = AlignedContext([0xAAu8; WIN64_CONTEXT_SIZE]);
+        let mut probe_code = Vec::new();
+        probe_code.extend_from_slice(&[0x53, 0x41, 0x54, 0x48, 0x83, 0xEC, 0x28]);
+        probe_code.extend_from_slice(&[0x48, 0xBB]);
+        probe_code.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        probe_code.extend_from_slice(&[0x49, 0xBC]);
+        probe_code.extend_from_slice(&0x99AA_BBCC_DDEE_FF00u64.to_le_bytes());
+        probe_code.extend_from_slice(&[0xFF, 0xD2]); // call rdx (rcx = ctx_ptr)
+        let call_ret_offset = probe_code.len() as u64;
+        probe_code.extend_from_slice(&[0x48, 0xB8]);
+        probe_code.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        probe_code.extend_from_slice(&[0x48, 0x39, 0xC3, 0x75, 0x16]);
+        probe_code.extend_from_slice(&[0x48, 0xB8]);
+        probe_code.extend_from_slice(&0x99AA_BBCC_DDEE_FF00u64.to_le_bytes());
+        probe_code.extend_from_slice(&[0x49, 0x39, 0xC4, 0x75, 0x07]);
+        probe_code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0xEB, 0x02]);
+        probe_code.extend_from_slice(&[0x31, 0xC0]);
+        probe_code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28, 0x41, 0x5C, 0x5B, 0xC3]);
+
+        let mut probe_arena = ExecutableThunkArena::new(probe_code.len()).expect("probe arena");
+        let probe_entry = probe_arena.emit_stub(&probe_code).expect("emit probe");
+        probe_arena.finalize_rx().expect("finalize probe RX");
+        let run_probe: unsafe extern "win64" fn(*mut u8, u64) -> u32 =
+            unsafe { std::mem::transmute(probe_entry as usize) };
+        let nonvol_ok = unsafe {
+            run_probe(
+                ctx_buf.0.as_mut_ptr(),
+                hle_rtl_capture_context as *const () as usize as u64,
+            )
+        };
+        assert_eq!(
+            nonvol_ok, 1,
+            "RtlCaptureContext must preserve Win64 nonvolatiles"
+        );
+
+        let mem_check = LinuxExecMem::new();
+        let (ctx_flags, captured) =
+            read_captured_context_snapshot(&mem_check, ctx_buf.0.as_ptr() as usize as u64)
+                .expect("valid 1232-byte CONTEXT");
+        assert_eq!(ctx_flags, CONTEXT_FULL);
+        assert_eq!(captured.unwind.rip, probe_entry + call_ret_offset);
+        assert_eq!(captured.unwind.rbx, 0x1122_3344_5566_7788);
+        assert_eq!(captured.unwind.r12, 0x99AA_BBCC_DDEE_FF00);
+        assert_ne!(captured.unwind.rsp, 0);
+        assert_eq!(captured.seg_cs, 0x0033);
+        assert_eq!(captured.seg_ss, 0x002B);
+        assert!(ctx_buf.0[..0x30].iter().all(|&b| b == 0));
+
+        // 3. Serialize dispatcher tests and test null/invalid pointer safety + valid synthetic frame.
+        let _serial = EXEC_SERIAL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct TestDispGuard;
+        impl Drop for TestDispGuard {
+            fn drop(&mut self) {
+                TEST_SEH_DISPATCHER.with(|c| *c.borrow_mut() = None);
+            }
+        }
+        let disp = Arc::new(SehDispatcher::new());
+        TEST_SEH_DISPATCHER.with(|c| *c.borrow_mut() = Some(Arc::clone(&disp)));
+        let _disp_guard = TestDispGuard;
+
+        let mut small_rw = [0u8; 64];
+        let snapshot_ctx_before = ctx_buf.0;
+        unsafe {
+            f_unwind(0, 0, ptr::null_mut(), 0);
+            f_unwind(0, 0, trunc_ctx_ptr, 0);
+            f_unwind_ex(0, 0, ptr::null_mut(), 0, ptr::null_mut(), ptr::null_mut());
+            f_unwind_ex(
+                0,
+                0,
+                ptr::null_mut(),
+                0,
+                ro_map.base_addr() as usize as *mut u8,
+                ptr::null_mut(),
+            );
+            f_unwind_ex(
+                0,
+                0,
+                small_rw.as_mut_ptr(),
+                0,
+                ctx_buf.0.as_mut_ptr(),
+                ptr::null_mut(),
+            );
+            f_unwind_ex(
+                0,
+                0,
+                ptr::null_mut(),
+                0,
+                ctx_buf.0.as_mut_ptr(),
+                small_rw.as_mut_ptr(),
+            );
+        }
+        assert_eq!(ctx_buf.0, snapshot_ctx_before);
+
+        unsafe {
+            assert_eq!(
+                f_c_handler(ptr::null_mut(), 0, ptr::null_mut(), ptr::null_mut()),
+                1
+            );
+            let mut exc_tmp = [0u8; WIN64_EXCEPTION_RECORD_SIZE];
+            let mut dc_tmp = [0u8; WIN64_DISPATCHER_CONTEXT_SIZE];
+            assert_eq!(
+                f_c_handler(
+                    exc_tmp.as_mut_ptr(),
+                    0x10000,
+                    ptr::null_mut(),
+                    dc_tmp.as_mut_ptr()
+                ),
+                1
+            );
+            assert_eq!(
+                f_c_handler(
+                    exc_tmp.as_mut_ptr(),
+                    0x10000,
+                    ctx_buf.0.as_mut_ptr(),
+                    ro_map.base_addr() as usize as *mut u8,
+                ),
+                1
+            );
+        }
+
+        // 4. Valid synthetic 2-frame layout in W^X LinuxVmMapping (RX .text / RO .pdata+.rdata / RW stack+structs).
+        let mut synth = LinuxVmMapping::map_rw(PAGE_SIZE * 3).expect("3-page synthetic image");
+        let base = synth.base_addr();
+        let ro_rva = PAGE_SIZE;
+        let rw_rva = PAGE_SIZE * 2;
+        let rw_base = base + rw_rva as u64;
+
+        let finally_flag_addr = rw_base + 0x800;
+        let finally_frame_addr = rw_base + 0x808;
+        let filter_exc_ptr_addr = rw_base + 0x810;
+
+        {
+            let slice = synth.as_mut_slice();
+            // RX stub @ 0x0100: mov rax, hle_c_specific_handler; jmp rax
+            let mut s0 = vec![0x48, 0xB8];
+            s0.extend_from_slice(
+                &(hle_c_specific_handler as *const () as usize as u64).to_le_bytes(),
+            );
+            s0.extend_from_slice(&[0xFF, 0xE0]);
+            slice[0x0100..0x0100 + s0.len()].copy_from_slice(&s0);
+
+            // RX __finally @ 0x0200: records (abnormal: u8, establisher_frame: u64)
+            let mut fin = vec![0x0F, 0xB6, 0xC1, 0x49, 0xB8];
+            fin.extend_from_slice(&finally_flag_addr.to_le_bytes());
+            fin.extend_from_slice(&[0x49, 0x89, 0x00, 0x49, 0xB8]);
+            fin.extend_from_slice(&finally_frame_addr.to_le_bytes());
+            fin.extend_from_slice(&[0x49, 0x89, 0x10, 0xC3]);
+            slice[0x0200..0x0200 + fin.len()].copy_from_slice(&fin);
+
+            // RX __except filter @ 0x0260: checks ExceptionPointers != null, records *exc_ptrs, returns 1
+            let mut filter_code = vec![
+                0x31, 0xC0, 0x48, 0x85, 0xC9, 0x74, 0x15, 0x48, 0x8B, 0x01, 0x49, 0xB8,
+            ];
+            filter_code.extend_from_slice(&filter_exc_ptr_addr.to_le_bytes());
+            filter_code.extend_from_slice(&[0x49, 0x89, 0x00, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]);
+            slice[0x0260..0x0260 + filter_code.len()].copy_from_slice(&filter_code);
+
+            // RO UNWIND_INFO + SCOPE_TABLE for Frame 0 @ ro_rva (0x1000)
+            let scope = CScopeTable {
+                entries: vec![
+                    CScopeEntry {
+                        begin_address: 0x0010,
+                        end_address: 0x0060,
+                        handler_address: 0x0200,
+                        jump_target: 0,
+                    },
+                    CScopeEntry {
+                        begin_address: 0x0000,
+                        end_address: 0x0080,
+                        handler_address: 0x0260,
+                        jump_target: 0x0090,
+                    },
+                ],
+            };
+            let mut uw0 = vec![
+                1 | ((UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER) << 3),
+                8,
+                2,
+                0,
+                8,
+                UWOP_ALLOC_SMALL | (3 << 4), // 0x20 bytes
+                1,
+                UWOP_PUSH_NONVOL | (3 << 4), // RBX
+            ];
+            uw0.extend_from_slice(&0x0100u32.to_le_bytes());
+            let scope_rva = ro_rva + uw0.len();
+            uw0.extend_from_slice(&scope.to_bytes());
+            slice[ro_rva..ro_rva + uw0.len()].copy_from_slice(&uw0);
+
+            // RO UNWIND_INFO for Frame 1 @ ro_rva + 0x400 (0x1400)
+            let uw1 = [
+                1 | (UNW_FLAG_NHANDLER << 3),
+                4,
+                1,
+                0,
+                4,
+                UWOP_ALLOC_SMALL | (1 << 4), // 0x10 bytes
+                0,
+                0,
+            ];
+            slice[ro_rva + 0x400..ro_rva + 0x400 + uw1.len()].copy_from_slice(&uw1);
+
+            // Malformed SCOPE_TABLE @ ro_rva + 0x500 for negative __C_specific_handler test
+            slice[ro_rva + 0x500..ro_rva + 0x504].copy_from_slice(&u32::MAX.to_le_bytes());
+            let _ = scope_rva;
+        }
+        synth
+            .protect_range(0, PAGE_SIZE, LinuxVmProt::ExecuteRead)
+            .expect("RX page");
+        synth
+            .protect_range(ro_rva, PAGE_SIZE, LinuxVmProt::ReadOnly)
+            .expect("RO page");
+        synth
+            .protect_range(rw_rva, PAGE_SIZE, LinuxVmProt::ReadWrite)
+            .expect("RW page");
+
+        let _pdata_guard = disp.register_image_guard(
+            base,
+            (PAGE_SIZE * 3) as u64,
+            &[
+                RuntimeFunction {
+                    begin_rva: 0x0000,
+                    end_rva: 0x00F0,
+                    unwind_info_rva: ro_rva as u32,
+                },
+                RuntimeFunction {
+                    begin_rva: 0x0300,
+                    end_rva: 0x03F0,
+                    unwind_info_rva: (ro_rva + 0x400) as u32,
+                },
+            ],
+        );
+
+        let rsp0 = rw_base + 0x100;
+        let rsp1 = rsp0 + 0x30;
+        let ctx_addr = rw_base + 0x200;
+        let exc_addr = rw_base + 0x700;
+        let hist_addr = rw_base + 0x880;
+        let dc_addr = rw_base + 0x980;
+        let frame1_rbx = 0x5566_7788_1122_3344u64;
+
+        let fresh_mem = LinuxExecMem::new();
+        assert!(fresh_mem.write_u64(rsp0 + 0x20, frame1_rbx));
+        assert!(fresh_mem.write_u64(rsp0 + 0x28, base + 0x0320));
+        assert!(fresh_mem.write_u64(rsp1 + 0x10, 0));
+
+        // 4a. RtlUnwindEx unwinds Frame 0 -> Frame 1, invokes __C_specific_handler -> __finally,
+        // updates CONTEXT (Rax, Rip, Rsp, Rbx), ExceptionFlags, and HistoryTable.
+        let init_snap =
+            CaptureContextSnapshot::from_unwind_context(crate::seh_unwind::UnwindContext {
+                rip: base + 0x0020,
+                rsp: rsp0,
+                rbx: 0xDEAD,
+                ..Default::default()
+            });
+        assert!(disp.rtl_capture_context(&fresh_mem, ctx_addr, &init_snap));
+        let exc = Win64ExceptionRecord::new(0xC000_0005, 0, base + 0x0020, &[]);
+        assert!(exc.write_to_guest(&fresh_mem, exc_addr));
+
+        unsafe {
+            f_unwind_ex(
+                rsp1,
+                base + 0x0380,
+                exc_addr as usize as *mut u8,
+                0xCAFE_1234,
+                ctx_addr as usize as *mut u8,
+                hist_addr as usize as *mut u8,
+            );
+        }
+
+        assert_eq!(fresh_mem.read_u64(finally_flag_addr), Some(1));
+        assert_eq!(fresh_mem.read_u64(finally_frame_addr), Some(rsp0));
+        let (_, post_unwind_ctx) = read_captured_context_snapshot(&fresh_mem, ctx_addr).unwrap();
+        assert_eq!(post_unwind_ctx.unwind.rax, 0xCAFE_1234);
+        assert_eq!(post_unwind_ctx.unwind.rip, base + 0x0380);
+        assert_eq!(post_unwind_ctx.unwind.rsp, rsp1);
+        assert_eq!(post_unwind_ctx.unwind.rbx, frame1_rbx);
+        let updated_exc = Win64ExceptionRecord::read_from_guest(&fresh_mem, exc_addr).unwrap();
+        assert_eq!(
+            updated_exc.exception_flags,
+            EXCEPTION_UNWINDING | EXCEPTION_TARGET_UNWIND
+        );
+        let mut hist_raw = [0u8; WIN64_UNWIND_HISTORY_TABLE_SIZE];
+        assert!(fresh_mem.read_bytes(hist_addr, &mut hist_raw));
+        assert!(u32::from_le_bytes(hist_raw[0..4].try_into().unwrap()) >= 1);
+
+        // 4b. __C_specific_handler exception pass matches executable filter -> unwinds to jump_target.
+        assert!(fresh_mem.write_u64(finally_flag_addr, 0));
+        assert!(fresh_mem.write_u64(finally_frame_addr, 0));
+        assert!(fresh_mem.write_u64(filter_exc_ptr_addr, 0));
+        assert!(disp.rtl_capture_context(&fresh_mem, ctx_addr, &init_snap));
+        assert!(exc.write_to_guest(&fresh_mem, exc_addr));
+
+        // Scope table sits immediately after handler_rva (4 + 2*2 + 4 = 12 bytes into ro_rva).
+        let scope_addr = base + ro_rva as u64 + 12;
+        let dc = Win64DispatcherContext {
+            control_pc: base + 0x0020,
+            image_base: base,
+            handler_data: scope_addr,
+            history_table: hist_addr,
+            scope_index: 0,
+            ..Default::default()
+        };
+        assert!(fresh_mem.write_bytes(dc_addr, &dc.to_bytes()));
+
+        let disp_out = unsafe {
+            f_c_handler(
+                exc_addr as usize as *mut u8,
+                rsp0,
+                ctx_addr as usize as *mut u8,
+                dc_addr as usize as *mut u8,
+            )
+        };
+        assert_eq!(disp_out, 0); // ExceptionContinueExecution
+        assert_eq!(fresh_mem.read_u64(filter_exc_ptr_addr), Some(exc_addr));
+        assert_eq!(fresh_mem.read_u64(finally_flag_addr), Some(1));
+        assert_eq!(fresh_mem.read_u64(finally_frame_addr), Some(rsp0));
+
+        let mut dc_after_raw = [0u8; WIN64_DISPATCHER_CONTEXT_SIZE];
+        assert!(fresh_mem.read_bytes(dc_addr, &mut dc_after_raw));
+        let dc_after = Win64DispatcherContext::from_bytes(&dc_after_raw);
+        assert_eq!(dc_after.scope_index, 2);
+
+        let (_, post_except_ctx) = read_captured_context_snapshot(&fresh_mem, ctx_addr).unwrap();
+        assert_eq!(post_except_ctx.unwind.rip, base + 0x0090);
+        assert_eq!(post_except_ctx.unwind.rax, 0xC000_0005);
+
+        // 4c. __C_specific_handler malformed SCOPE_TABLE returns ExceptionContinueSearch (1).
+        let bad_dc = Win64DispatcherContext {
+            control_pc: base + 0x0020,
+            image_base: base,
+            handler_data: base + ro_rva as u64 + 0x500,
+            ..Default::default()
+        };
+        assert!(fresh_mem.write_bytes(dc_addr, &bad_dc.to_bytes()));
+        let bad_out = unsafe {
+            f_c_handler(
+                exc_addr as usize as *mut u8,
+                rsp0,
+                ctx_addr as usize as *mut u8,
+                dc_addr as usize as *mut u8,
+            )
+        };
+        assert_eq!(bad_out, 1);
+
+        // 4d. RtlUnwind handles a valid ExceptionRecord without crashing.
+        assert!(exc.write_to_guest(&fresh_mem, exc_addr));
+        unsafe {
+            f_unwind(0, 0, exc_addr as usize as *mut u8, 0x77);
         }
     }
 }
